@@ -1,15 +1,4 @@
 export const MIGRATION_001_INIT_SQL = `
-PRAGMA journal_mode = WAL;
-PRAGMA synchronous = NORMAL;
-PRAGMA foreign_keys = ON;
-PRAGMA busy_timeout = 5000;
-
-CREATE TABLE schema_version (
-  version     INTEGER PRIMARY KEY,
-  applied_at  TEXT NOT NULL,
-  description TEXT
-);
-
 CREATE TABLE session (
   id                 TEXT PRIMARY KEY,
   parent_session_id  TEXT REFERENCES session(id) ON DELETE SET NULL,

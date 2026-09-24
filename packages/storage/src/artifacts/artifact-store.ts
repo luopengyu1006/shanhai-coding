@@ -42,10 +42,8 @@ export class ArtifactStore {
     const path = this.filePath(input.sessionId, id, input.mimeType);
 
     const externalized = bytes > this.opts.inlineThreshold || lines > 200;
-    if (externalized) {
-      mkdirSync(dirname(path), { recursive: true });
-      writeFileSync(path, input.content, 'utf-8');
-    }
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, input.content, 'utf-8');
 
     const preview = makePreview(input.content);
     const summary = makeSummary(input.toolName, input.content);
@@ -141,10 +139,10 @@ export class ArtifactStore {
   private findArtifactFile(artifactId: string): string | null {
     if (!existsSync(this.opts.baseDir)) return null;
     for (const sid of readdirSync(this.opts.baseDir)) {
-      const candidate = join(this.opts.baseDir, sid, `${artifactId}.txt`);
-      if (existsSync(candidate)) return candidate;
-      const cand2 = join(this.opts.baseDir, sid, `${artifactId}.json`);
-      if (existsSync(cand2)) return cand2;
+      for (const ext of ['txt', 'json', 'png']) {
+        const candidate = join(this.opts.baseDir, sid, `${artifactId}.${ext}`);
+        if (existsSync(candidate)) return candidate;
+      }
     }
     return null;
   }

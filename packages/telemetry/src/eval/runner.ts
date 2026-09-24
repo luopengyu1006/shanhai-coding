@@ -10,7 +10,7 @@ import {
   ToolRegistry,
 } from '@shanhai/kernel';
 import { MockProvider } from '@shanhai/providers';
-import { EventStore, openDb, runMigrations, SessionRepository } from '@shanhai/storage';
+import { closeDb, EventStore, openDb, runMigrations, SessionRepository } from '@shanhai/storage';
 import { readFileTool, writeFileTool } from '@shanhai/tools-builtin';
 import { MEMORY_EVAL_FIXTURE } from './memory-fixtures.ts';
 
@@ -309,132 +309,136 @@ export async function runEval(opts: EvalRunnerOptions): Promise<EvalReport[]> {
 
   const dbPath = `${opts.dataDir}/eval-${Date.now()}.db`;
   const db = openDb({ readonly: false, filePath: dbPath });
-  runMigrations(db);
-  const sessionRepo = new SessionRepository(db);
-  const eventStore = new EventStore(db);
+  try {
+    runMigrations(db);
+    const sessionRepo = new SessionRepository(db);
+    const eventStore = new EventStore(db);
 
-  for (const fx of fixtures) {
-    for (const c of fx.cases) {
-      const start = Date.now();
-      const errors: string[] = [];
-      const sessionId = asSessionId(`eval_${c.id}`);
-      sessionRepo.create({
-        id: sessionId,
-        workspaceRoot: '/tmp',
-        projectKey: 'eval',
-        profileId: asProviderId('mock'),
-        budget: {
-          maxTokensPerRun: null,
-          maxCostUsdPerRun: null,
-          maxTokensPerSession: null,
-          maxCostUsdPerSession: null,
-          maxToolCallsPerRun: null,
-          maxWallClockMsPerRun: null,
-          onExceed: 'warn',
-        },
-      });
+    for (const fx of fixtures) {
+      for (const c of fx.cases) {
+        const start = Date.now();
+        const errors: string[] = [];
+        const sessionId = asSessionId(`eval_${c.id}`);
+        sessionRepo.create({
+          id: sessionId,
+          workspaceRoot: '/tmp',
+          projectKey: 'eval',
+          profileId: asProviderId('mock'),
+          budget: {
+            maxTokensPerRun: null,
+            maxCostUsdPerRun: null,
+            maxTokensPerSession: null,
+            maxCostUsdPerSession: null,
+            maxToolCallsPerRun: null,
+            maxWallClockMsPerRun: null,
+            onExceed: 'warn',
+          },
+        });
 
-      const mockSteps = c.steps.map((s) => {
-        if (s.kind === 'text') return { kind: 'text' as const, text: s.text ?? '' };
-        if (s.kind === 'finish') {
+        const mockSteps = c.steps.map((s) => {
+          if (s.kind === 'text') return { kind: 'text' as const, text: s.text ?? '' };
+          if (s.kind === 'finish') {
+            return {
+              kind: 'tool_calls' as const,
+              calls: [
+                {
+                  id: 'finish_1',
+                  name: 'finish_run',
+                  args: {
+                    summary: s.reason === 'error' ? 'error' : 'done',
+                    reason: s.reason ?? 'success',
+                  },
+                },
+              ],
+            };
+          }
           return {
             kind: 'tool_calls' as const,
-            calls: [
-              {
-                id: 'finish_1',
-                name: 'finish_run',
-                args: {
-                  summary: s.reason === 'error' ? 'error' : 'done',
-                  reason: s.reason ?? 'success',
-                },
-              },
-            ],
+            calls: (s.calls ?? []).map((c) => ({ id: c.id, name: c.name, args: c.args })),
           };
-        }
-        return {
-          kind: 'tool_calls' as const,
-          calls: (s.calls ?? []).map((c) => ({ id: c.id, name: c.name, args: c.args })),
-        };
-      });
-      const provider = opts.provider
-        ? opts.provider({ id: c.id, steps: mockSteps })
-        : new MockProvider({ scenario: { id: c.id, steps: mockSteps } });
+        });
+        const provider = opts.provider
+          ? opts.provider({ id: c.id, steps: mockSteps })
+          : new MockProvider({ scenario: { id: c.id, steps: mockSteps } });
 
-      const toolRegistry = new ToolRegistry();
-      toolRegistry.register(readFileTool as never);
-      toolRegistry.register(writeFileTool as never);
+        const toolRegistry = new ToolRegistry();
+        toolRegistry.register(readFileTool as never);
+        toolRegistry.register(writeFileTool as never);
 
-      const pipeline = new ToolPipeline({
-        authorize: {
-          async authorize() {
-            return { allowed: true };
+        const pipeline = new ToolPipeline({
+          authorize: {
+            async authorize() {
+              return { allowed: true };
+            },
           },
-        },
-        snapshot: makeNoopSnapshot(),
-      });
+          snapshot: makeNoopSnapshot(),
+        });
 
-      const orchestrator = new Orchestrator({
-        eventStore,
-        tools: toolRegistry.all() as unknown as never,
-        pipeline,
-        snapshot: makeNoopSnapshot(),
-        chat: (req) =>
-          provider.chatStream({
-            role: 'executor',
-            messages: [],
-            meta: req.meta,
-          }),
-        now: () => '2026-09-23T10:00:00.000Z',
-        stateOf: async () => 'await_input',
-        publish: () => undefined,
-      });
+        const orchestrator = new Orchestrator({
+          eventStore,
+          tools: toolRegistry.all() as unknown as never,
+          pipeline,
+          snapshot: makeNoopSnapshot(),
+          chat: (req) =>
+            provider.chatStream({
+              role: 'executor',
+              messages: [],
+              meta: req.meta,
+            }),
+          now: () => '2026-09-23T10:00:00.000Z',
+          stateOf: async () => 'await_input',
+          publish: () => undefined,
+        });
 
-      let finalText = '';
-      const observedTools: string[] = [];
-      orchestrator.subscribe(sessionId, (ev: AgentEvent) => {
-        if (ev.kind === 'text.delta') finalText += ev.text;
-        if (ev.kind === 'tool.call.started') observedTools.push(ev.name);
-      });
+        let finalText = '';
+        const observedTools: string[] = [];
+        orchestrator.subscribe(sessionId, (ev: AgentEvent) => {
+          if (ev.kind === 'text.delta') finalText += ev.text;
+          if (ev.kind === 'tool.call.started') observedTools.push(ev.name);
+        });
 
-      const handle = await orchestrator.start({ sessionId, trigger: 'user' });
-      await handle.done;
-      const state = orchestrator.getState(sessionId);
+        const handle = await orchestrator.start({ sessionId, trigger: 'user' });
+        await handle.done;
+        const state = orchestrator.getState(sessionId);
 
-      if (c.expect.finalTextContains && !finalText.includes(c.expect.finalTextContains)) {
-        errors.push(
-          `expected text to contain "${c.expect.finalTextContains}" but got "${finalText}"`,
-        );
-      }
-      if (c.expect.toolCalls) {
-        for (const expected of c.expect.toolCalls) {
-          if (!observedTools.includes(expected)) errors.push(`expected tool call ${expected}`);
+        if (c.expect.finalTextContains && !finalText.includes(c.expect.finalTextContains)) {
+          errors.push(
+            `expected text to contain "${c.expect.finalTextContains}" but got "${finalText}"`,
+          );
         }
-      }
-      if (c.expect.finishState && state !== c.expect.finishState) {
-        errors.push(`expected finishState=${c.expect.finishState}, got ${state}`);
-      }
+        if (c.expect.toolCalls) {
+          for (const expected of c.expect.toolCalls) {
+            if (!observedTools.includes(expected)) errors.push(`expected tool call ${expected}`);
+          }
+        }
+        if (c.expect.finishState && state !== c.expect.finishState) {
+          errors.push(`expected finishState=${c.expect.finishState}, got ${state}`);
+        }
 
-      reports.push({
-        caseId: c.id,
-        category: c.category,
-        passed: errors.length === 0,
-        description: c.description,
-        actual: {
-          finalTextContains: c.expect.finalTextContains
-            ? finalText.includes(c.expect.finalTextContains)
-              ? c.expect.finalTextContains
-              : null
-            : null,
-          toolCalls: observedTools,
-          finishState: state,
-          durationMs: Date.now() - start,
-        },
-        errors,
-      });
-      void emptyUsage();
+        reports.push({
+          caseId: c.id,
+          category: c.category,
+          passed: errors.length === 0,
+          description: c.description,
+          actual: {
+            finalTextContains: c.expect.finalTextContains
+              ? finalText.includes(c.expect.finalTextContains)
+                ? c.expect.finalTextContains
+                : null
+              : null,
+            toolCalls: observedTools,
+            finishState: state,
+            durationMs: Date.now() - start,
+          },
+          errors,
+        });
+        void emptyUsage();
+      }
     }
+    return reports;
+  } finally {
+    closeDb(db);
   }
-  return reports;
 }
 
 export async function loadFixturesFromDir(dir: string): Promise<EvalFixture[]> {

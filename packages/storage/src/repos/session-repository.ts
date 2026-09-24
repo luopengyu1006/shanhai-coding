@@ -52,7 +52,8 @@ export class SessionRepository extends Repository {
       `INSERT INTO session (
         id, parent_session_id, title, workspace_root, project_key, profile_id, status,
         created_at, updated_at, last_event_seq, budget_json, totals_json, tags_json
-      ) VALUES (?, ?, ?, ?, ?, ?, 'idle', ?, ?, 0, ?, ?, '[]')`,
+      ) VALUES ($id, $parent_session_id, $title, $workspace_root, $project_key, $profile_id,
+        'idle', $created_at, $updated_at, 0, $budget_json, $totals_json, '[]')`,
       {
         $id: input.id,
         $parent_session_id: input.parentSessionId ?? null,

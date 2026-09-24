@@ -75,32 +75,30 @@ export class EventStore extends Repository {
     let rows: EventRow[];
     if (types) {
       const placeholders = types.map((_, i) => `$t${i}`).join(',');
-      rows = this.db
-        .prepare(
-          `SELECT * FROM session_event
-           WHERE session_id = $sid AND seq >= $from AND seq <= $to AND type IN (${placeholders})
-           ORDER BY seq ASC LIMIT $limit`,
-        )
-        .all({
+      rows = this.all<EventRow>(
+        `SELECT * FROM session_event
+         WHERE session_id = $sid AND seq >= $from AND seq <= $to AND type IN (${placeholders})
+         ORDER BY seq ASC LIMIT $limit`,
+        {
           $sid: sessionId,
           $from: fromSeq,
           $to: toSeq,
           $limit: limit,
           ...Object.fromEntries(types.map((t, i) => [`$t${i}`, t])),
-        }) as unknown as EventRow[];
+        },
+      );
     } else {
-      rows = this.db
-        .prepare(
-          `SELECT * FROM session_event
-           WHERE session_id = $sid AND seq >= $from AND seq <= $to
-           ORDER BY seq ASC LIMIT $limit`,
-        )
-        .all({
+      rows = this.all<EventRow>(
+        `SELECT * FROM session_event
+         WHERE session_id = $sid AND seq >= $from AND seq <= $to
+         ORDER BY seq ASC LIMIT $limit`,
+        {
           $sid: sessionId,
           $from: fromSeq,
           $to: toSeq,
           $limit: limit,
-        }) as unknown as EventRow[];
+        },
+      );
     }
     return rows.map(rowToEvent);
   }
