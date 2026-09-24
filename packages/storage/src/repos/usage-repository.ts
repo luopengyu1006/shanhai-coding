@@ -10,6 +10,7 @@
 //                attempt / status / error_code)
 
 import type { IsoTimestamp, Usd } from '@shanhai/contracts';
+import { Repository } from './repository.ts';
 
 // ─── 1. 行结构 ─────────────────────────────────────
 export interface UsageRow extends Record<string, unknown> {

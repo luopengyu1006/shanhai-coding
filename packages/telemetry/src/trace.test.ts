@@ -1,5 +1,6 @@
 import { asRunId, asSessionId } from '@shanhai/contracts';
 import { describe, expect, it } from 'vitest';
+import { Tracer } from './trace.ts';
 
 describe('Tracer', () => {
   it('start/finish produces a span with duration and tokens', async () => {

@@ -4,6 +4,7 @@ import { closeDb, openDb } from './../db/connection.ts';
 import { runMigrations } from './../db/migration-runner.ts';
 import {
   VectorIndexRepository,
+  type VectorIndexSpecRow,
   verifyVectorIndexCompatibility,
 } from './vector-index-repository.ts';
 

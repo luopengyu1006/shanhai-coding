@@ -8,6 +8,12 @@ import {
 } from '@shanhai/contracts';
 import { describe, expect, it } from 'vitest';
 import {
+  type Language,
+  type ParsedSymbol,
+  RegexBackend,
+  WebTreeSitterBackend,
+} from '../tree-sitter/parser.ts';
+import {
   chunkContent,
   enforceTokenLimit,
   estimateLinesPerWindow,

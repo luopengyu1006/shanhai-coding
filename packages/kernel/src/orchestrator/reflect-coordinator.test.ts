@@ -1,7 +1,11 @@
 // SPEC §7.6 + §10.5 + §19 M3-12 — ReflectCoordinator 单测
 import type { MemoryEntry, ReflectContext } from '@shanhai/contracts';
 import { describe, expect, it } from 'vitest';
-import { createReflectCoordinator, ReflectCoordinator } from './reflect-coordinator.ts';
+import {
+  createReflectCoordinator,
+  ReflectCoordinator,
+  type ReflectCoordinatorMemoryPort,
+} from './reflect-coordinator.ts';
 
 interface StubMemory extends ReflectCoordinatorMemoryPort {
   written: ReflectContext[];

@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { CircuitBreaker } from './circuit-breaker.ts';
 import { classifyError, DEFAULT_RETRY_POLICY, parseRetryAfter } from './policy.ts';
 
 describe('retry policy', () => {

@@ -12,6 +12,7 @@ import {
 import { MockProvider } from '@shanhai/providers';
 import { EventStore, openDb, runMigrations, SessionRepository } from '@shanhai/storage';
 import { readFileTool, writeFileTool } from '@shanhai/tools-builtin';
+import { MEMORY_EVAL_FIXTURE } from './memory-fixtures.ts';
 
 export interface EvalCase {
   id: string;

@@ -2,6 +2,7 @@
 // 仅暴露白名单方法 + 通道校验。
 
 import type { IpcChannel, IpcRequestEnvelope, IpcResponseEnvelope } from '@shanhai/contracts';
+import { IPC_WHITELIST } from '@shanhai/contracts';
 
 export interface PreloadBridge {
   invoke<TParams = unknown, TResult = unknown>(

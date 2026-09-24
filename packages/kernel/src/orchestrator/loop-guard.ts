@@ -14,6 +14,7 @@
 // 所有触发都产生 loop.guard.triggered 事件，UI 以醒目但非阻断的方式展示
 // nudge 消息作为 user role 注入，标记 meta.injectedFrom=['loop_guard']，不计入用户可见对话流
 
+import { EventEmitter } from 'node:events';
 import type {
   LoopGuardAction,
   LoopGuardKind,

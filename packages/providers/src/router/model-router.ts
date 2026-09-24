@@ -7,6 +7,7 @@ import type {
   RoutingContext,
   RoutingPolicy,
 } from '@shanhai/contracts';
+import { ModelNoFallbackError } from '@shanhai/contracts';
 
 export interface ModelRouterOptions {
   policy: RoutingPolicy;

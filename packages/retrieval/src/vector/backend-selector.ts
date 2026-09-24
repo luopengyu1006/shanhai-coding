@@ -11,6 +11,8 @@ import {
   type VectorIndexSpec,
 } from '@shanhai/contracts';
 import type { DbHandle } from '@shanhai/storage';
+import { CosineFallbackBackend } from './cosine-backend.ts';
+import { SqliteVecBackend } from './sqlite-vec-backend.ts';
 
 export interface SelectBackendOptions {
   // 期望的后端配置（来自 §5.6.4 三向维度校验落库结果）

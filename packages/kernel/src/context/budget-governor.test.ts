@@ -1,5 +1,6 @@
 import { asRunId, asSessionId } from '@shanhai/contracts';
 import { describe, expect, it } from 'vitest';
+import { BudgetGovernor } from './budget-governor.ts';
 
 describe('budget governor (M2-05)', () => {
   // 提取 BudgetEvent 的 action（仅 budget.alert / budget.exceeded 有 action）

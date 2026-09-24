@@ -1,4 +1,5 @@
 import type { DbHandle } from './connection.ts';
+import { MIGRATION_001_INIT_SQL } from './migrations/001_init.ts';
 
 export interface Migration {
   version: number;

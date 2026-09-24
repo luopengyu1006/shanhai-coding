@@ -6,6 +6,7 @@ import {
 import { closeDb, openDb } from '@shanhai/storage';
 import { describe, expect, it } from 'vitest';
 import { selectVectorBackend } from './backend-selector.ts';
+import { SqliteVecBackend } from './sqlite-vec-backend.ts';
 
 describe('SqliteVecBackend (M3-01 §18.3 加载 + 降级)', () => {
   it('create() returns err when extensionPath does not exist (VectorBackendUnavailableError)', () => {

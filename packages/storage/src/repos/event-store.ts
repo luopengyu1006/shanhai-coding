@@ -7,6 +7,7 @@ import type {
   SessionState,
 } from '@shanhai/contracts';
 import { canonicalStringify, EMPTY_RUN_USAGE, newEventId } from '@shanhai/contracts';
+import { Repository } from './repository.ts';
 
 export interface EventRow {
   session_id: string;

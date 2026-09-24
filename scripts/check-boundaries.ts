@@ -21,7 +21,7 @@ const ALLOWED_DEPS: Record<string, readonly string[]> = {
   'tools-builtin': ['contracts', 'guard', 'retrieval'],
   kernel: ['contracts', 'config', 'storage', 'guard', 'providers', 'tools-builtin', 'telemetry'],
   cli: ['contracts', 'kernel'],
-  desktop: ['contracts', 'storage', 'guard', 'kernel'],
+  desktop: ['contracts', 'storage', 'guard', 'kernel', 'tools-builtin'],
   renderer: ['contracts'],
 };
 

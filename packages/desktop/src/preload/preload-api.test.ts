@@ -1,3 +1,4 @@
+import { IPC_WHITELIST } from '@shanhai/contracts';
 import { describe, expect, it, vi } from 'vitest';
 import { assertWhitelisted, createPreloadBridge } from './preload-api.ts';
 

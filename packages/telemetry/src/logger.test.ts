@@ -2,6 +2,7 @@ import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { Logger } from './logger.ts';
 
 function tempDir(): string {
   return mkdtempSync(join(tmpdir(), 'shanhai-log-'));

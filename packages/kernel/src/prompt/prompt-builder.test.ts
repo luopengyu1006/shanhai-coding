@@ -1,6 +1,7 @@
 import type { Session, ToolManifest } from '@shanhai/contracts';
 import { asSessionId } from '@shanhai/contracts';
 import { describe, expect, it } from 'vitest';
+import { PromptBuilder } from './prompt-builder.ts';
 
 function buildSession(): Session {
   return {

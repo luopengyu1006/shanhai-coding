@@ -21,6 +21,8 @@ import {
   ALL_MEMORY_TOOLS,
   getMemoryService,
   MEMORY_TOOL_NAMES,
+  type MemoryServiceHandle,
+  type MemoryWriteResultLike,
   memoryArchiveTool,
   memoryListTool,
   memoryPinTool,

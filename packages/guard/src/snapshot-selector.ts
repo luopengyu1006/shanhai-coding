@@ -141,6 +141,7 @@ class DisabledSnapshot implements SnapshotPort {
 }
 const DISABLED_SNAPSHOT_PORT_FALLBACK: SnapshotPort = new DisabledSnapshot();
 
+import { FileBackupSnapshot } from './file-backup-snapshot.ts';
 // ─── 5. 默认 factory（直接 new + 占位 ShadowGit）──────
 import { createShadowGit } from './shadow-git.ts';
 

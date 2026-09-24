@@ -11,7 +11,11 @@
 
 import type { CheckpointId, CheckpointReason, RunId, SessionId } from '@shanhai/contracts';
 import { describe, expect, it } from 'vitest';
-import { createSnapshotTimingScheduler, SNAPSHOT_TRIGGERS } from './snapshot-timing.ts';
+import {
+  createSnapshotTimingScheduler,
+  SNAPSHOT_TRIGGERS,
+  type SnapshotPortLike,
+} from './snapshot-timing.ts';
 
 function mkPort(
   ready = true,

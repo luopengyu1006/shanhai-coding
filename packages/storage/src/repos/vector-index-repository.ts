@@ -14,6 +14,7 @@ import {
   VectorIndexIncompatibleError,
 } from '@shanhai/contracts';
 import type { DbHandle } from '../db/connection.ts';
+import { Repository } from './repository.ts';
 
 export interface VectorIndexMeta {
   projectKey: string;

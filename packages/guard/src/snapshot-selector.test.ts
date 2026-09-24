@@ -8,7 +8,11 @@
 
 import type { CheckpointId, RestoreReport, SnapshotPort } from '@shanhai/contracts';
 import { describe, expect, it } from 'vitest';
-import { createSnapshotSelector, SnapshotSelector } from './snapshot-selector.ts';
+import {
+  createSnapshotSelector,
+  type SnapshotBackendFactory,
+  SnapshotSelector,
+} from './snapshot-selector.ts';
 
 function mkPort(backend: 'shadow_git' | 'file_backup' | 'disabled', ready = true): SnapshotPort {
   return {

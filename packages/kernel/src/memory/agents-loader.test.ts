@@ -11,6 +11,7 @@
 
 import { describe, expect, it } from 'vitest';
 import {
+  type AgentsDoc,
   createAgentsLoader,
   listKnowledge,
   loadAll,

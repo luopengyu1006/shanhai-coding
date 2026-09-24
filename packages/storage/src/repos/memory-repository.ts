@@ -29,6 +29,7 @@ import type {
   TodoPriority,
   TodoStatus,
 } from '@shanhai/contracts';
+import { Repository } from './repository.ts';
 
 // ─── 1. memory 表行结构（§12.1）─────────────────────
 export interface MemoryRow {

@@ -30,6 +30,10 @@ import type {
   WorkingMemoryRow,
 } from '@shanhai/storage';
 import { describe, expect, it } from 'vitest';
+import { DefaultMarkdownWriter, InMemoryFileSystem } from './markdown-serializer.ts';
+import { MemoryService } from './memory-service.ts';
+import { MemoryStore } from './memory-store.ts';
+import { WorkingMemoryService } from './working-memory.ts';
 
 // ─── Mocks (复用 memory-store.test.ts 的最小集) ──────────────
 function makeScope(): MemoryScope {

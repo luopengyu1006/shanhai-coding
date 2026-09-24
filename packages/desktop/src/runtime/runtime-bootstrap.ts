@@ -56,6 +56,7 @@ import {
   UsageRepository,
   WorkingMemoryRepository,
 } from '@shanhai/storage';
+import { ALL_M1_TOOLS } from '@shanhai/tools-builtin';
 
 export type RuntimeState = 'init' | 'boot' | 'ready' | 'shutdown' | 'exited';
 

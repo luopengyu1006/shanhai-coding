@@ -5,6 +5,7 @@ import {
   type VectorSearchQuery,
 } from '@shanhai/contracts';
 import { describe, expect, it } from 'vitest';
+import { CosineFallbackBackend } from './cosine-backend.ts';
 import { l2normalizeInPlace } from './vec-similarity.ts';
 
 function vec(v: number[]): number[] {

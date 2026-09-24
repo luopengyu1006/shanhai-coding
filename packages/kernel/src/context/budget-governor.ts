@@ -5,6 +5,7 @@
 //   ≥ 100%  按 budget.onExceed 执行 pause（默认，写入事件并等待用户批准追加预算）或 abort
 // observe(usage) 累积本 run 统计；evaluate(session, run) 给决策；subscribe 接收事件
 
+import { EventEmitter } from 'node:events';
 import type {
   BudgetAction,
   BudgetEvent,
