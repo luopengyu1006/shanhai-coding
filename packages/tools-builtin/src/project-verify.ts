@@ -10,7 +10,6 @@ import { resolve } from 'node:path';
 import { promisify } from 'node:util';
 import {
   err,
-  makeManifest,
   ok,
   type Result,
   type Tool,
@@ -18,6 +17,7 @@ import {
   ToolValidationError,
 } from '@shanhai/contracts';
 import { analyzeCommand } from '@shanhai/guard';
+import { makeManifest } from './manifest.ts';
 
 const execFileP = promisify(execFile);
 

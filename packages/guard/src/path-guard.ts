@@ -1,7 +1,8 @@
 import { existsSync, lstatSync, realpathSync } from 'node:fs';
 import { isAbsolute, resolve, sep } from 'node:path';
 import type { PathOperation, PathVerdict } from '@shanhai/contracts';
-import { normalizePath, PathOutOfWorkspaceError, PathSymlinkEscapeError } from '@shanhai/contracts';
+import { PathOutOfWorkspaceError, PathSymlinkEscapeError } from '@shanhai/contracts';
+import { normalizePath } from './guard.ts';
 
 export interface PathGuardOptions {
   workspaceRoot: string;

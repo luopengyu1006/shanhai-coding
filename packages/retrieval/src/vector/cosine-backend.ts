@@ -6,7 +6,6 @@
 // 调用方负责在 init 时检测 sqlite-vec 不可用并降级。
 
 import {
-  cosineSimilarity,
   err,
   ok,
   type Result,
@@ -18,6 +17,7 @@ import {
   type VectorSearchHit,
   type VectorSearchQuery,
 } from '@shanhai/contracts';
+import { cosineSimilarity } from './vec-similarity.ts';
 
 interface InternalRecord {
   vector: readonly number[];

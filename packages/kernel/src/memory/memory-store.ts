@@ -12,7 +12,6 @@
 //
 // §3.2 DI：repo + writer 都从 kernel runtime 注入；本类只是组合层。
 
-import type { MarkdownWriter } from '@shanhai/contracts';
 import {
   type IsoTimestamp,
   type MemoryEntry,
@@ -26,6 +25,7 @@ import {
   newMemoryId,
 } from '@shanhai/contracts';
 import type { MemoryRepository } from '@shanhai/storage';
+import type { MarkdownWriter } from './markdown-serializer.ts';
 
 export interface MemoryStoreOptions {
   root: string; // <userData>/memory 根目录

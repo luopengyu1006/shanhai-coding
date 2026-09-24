@@ -7,15 +7,13 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import {
   err,
-  externalizedRef,
-  inlineResult,
-  makeManifest,
   ok,
   type Result,
   type Tool,
   ToolExecutionError,
   ToolValidationError,
 } from '@shanhai/contracts';
+import { externalizedRef, inlineResult, makeManifest } from './manifest.ts';
 
 const execFileP = promisify(execFile);
 

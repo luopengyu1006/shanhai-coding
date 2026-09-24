@@ -11,12 +11,12 @@
 //     且标记 `[任务目标·未压缩]`
 
 import type { Message, TokenCount, TruncationPolicy } from '@shanhai/contracts';
+import { estimateCharsToTokens } from '@shanhai/contracts';
 import {
   checkInvariants,
-  estimateCharsToTokens,
   findRecentTurnBoundary,
   isValidOpenAiSequence,
-} from '@shanhai/contracts';
+} from '../compactor/invariants.ts';
 
 export interface ApplyTruncationInput {
   messages: Message[];

@@ -32,7 +32,6 @@ import {
   MemoryNotFoundError,
   type MemoryPolicy,
   type MemoryQuery,
-  type MemoryRelevance,
   type MemoryUpdate,
   type MemoryWriteInput,
   type MemoryWriteResult,
@@ -40,11 +39,11 @@ import {
   ok,
   type ReflectContext,
   type Result,
-  sortForInjection,
 } from '@shanhai/contracts';
 import type { MemoryRepository } from '@shanhai/storage';
-import { checkDuplicate, detectConflict, evaluateMemoryWrite } from '@shanhai/storage';
+import { checkDuplicate, detectConflict, evaluateMemoryWrite } from './memory-dedup.ts';
 import { patternMine } from './memory-extractor.ts';
+import { type MemoryRelevance, sortForInjection } from './memory-injector.ts';
 import { guardMemoryWrite } from './memory-secret-scanner.ts';
 import type { MemoryStore } from './memory-store.ts';
 import type { WorkingMemoryService } from './working-memory.ts';

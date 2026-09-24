@@ -22,12 +22,10 @@ import {
   exceedsChunkLimit,
   type Language,
   type LineWindowOptions,
-  type ParsedSymbol,
-  type ParserBackend,
-  RegexBackend,
   type Result,
   recordChunk,
 } from '@shanhai/contracts';
+import { type ParsedSymbol, type ParserBackend, RegexBackend } from '../tree-sitter/parser.ts';
 
 // 重新导出 contracts 工具
 export { createChunkStats, DEFAULT_LINE_WINDOW_OPTIONS, exceedsChunkLimit };

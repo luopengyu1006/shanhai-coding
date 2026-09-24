@@ -6,13 +6,13 @@
 import { type ChildProcess, spawn } from 'node:child_process';
 import {
   err,
-  makeManifest,
   ok,
   type Result,
   type Tool,
   ToolNotFoundError,
   ToolValidationError,
 } from '@shanhai/contracts';
+import { makeManifest } from './manifest.ts';
 
 export interface TerminalCreateInput {
   command: string;

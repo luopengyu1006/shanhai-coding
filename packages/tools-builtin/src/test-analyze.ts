@@ -2,14 +2,8 @@
 // 避免把海量原始输出塞进上下文
 // 字段：{passed, failed, cases:[{name,status,error,location}]}
 
-import {
-  err,
-  makeManifest,
-  ok,
-  type Result,
-  type Tool,
-  ToolValidationError,
-} from '@shanhai/contracts';
+import { err, ok, type Result, type Tool, ToolValidationError } from '@shanhai/contracts';
+import { makeManifest } from './manifest.ts';
 
 export interface TestAnalyzeInput {
   output: string;

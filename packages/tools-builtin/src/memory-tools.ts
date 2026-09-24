@@ -27,13 +27,13 @@ import {
   type MemoryStatus,
   type MemoryUpdate,
   type MemoryWriteInput,
-  makeManifest,
   ok,
   type Result,
   type Tool,
   type ToolCallId,
   ToolValidationError,
 } from '@shanhai/contracts';
+import { makeManifest } from './manifest.ts';
 
 // ─── 1. MemoryServiceHandle 接口（避免循环依赖）─────
 export interface MemoryWriteResultLike {

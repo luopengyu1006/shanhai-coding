@@ -11,12 +11,8 @@
 // 全过程记录 error.occurred + context.compacted 事件，并在 UI 上以非阻断提示条展示
 
 import type { ContentPart, Message, MessageId, TokenCount } from '@shanhai/contracts';
-import {
-  checkInvariants,
-  isValidOpenAiSequence,
-  newArtifactId,
-  newMessageId,
-} from '@shanhai/contracts';
+import { newArtifactId, newMessageId } from '@shanhai/contracts';
+import { checkInvariants, isValidOpenAiSequence } from '../compactor/invariants.ts';
 
 export type HealerStep = 1 | 2 | 3 | 4 | 5;
 

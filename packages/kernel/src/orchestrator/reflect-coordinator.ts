@@ -26,7 +26,7 @@ import {
   type ExtractInput,
   type ExtractOutputItem,
   extractMemoryCandidates,
-} from '@shanhai/contracts';
+} from '../memory/memory-extractor.ts';
 
 // ─── 1. 松耦合接口（§3.2 DI：coordinator 不直接 import MemoryService）───
 /**

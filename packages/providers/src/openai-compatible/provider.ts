@@ -9,13 +9,8 @@ import type {
   ProviderConfig,
   ProviderHealth,
 } from '@shanhai/contracts';
-import {
-  buildOpenAiChatBody,
-  createSseState,
-  finalizeAccumulator,
-  parseSseLine,
-} from '@shanhai/contracts';
 import { request } from 'undici';
+import { buildOpenAiChatBody, createSseState, finalizeAccumulator, parseSseLine } from './sse.ts';
 
 export interface OpenAiCompatibleProviderOptions {
   config: ProviderConfig;

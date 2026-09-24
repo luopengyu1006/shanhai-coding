@@ -19,7 +19,6 @@ import {
   type CheckpointReason,
   err,
   type FileDiff,
-  makeManifest,
   ok,
   type RestoreReport,
   type Result,
@@ -27,6 +26,7 @@ import {
   type Tool,
   ToolValidationError,
 } from '@shanhai/contracts';
+import { makeManifest } from './manifest.ts';
 
 // ─── 1. SnapshotPortHandle（避免循环依赖）────────────
 export interface CheckpointListItem {

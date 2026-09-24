@@ -1,21 +1,21 @@
 import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
-import type {
-  AskUserInput,
-  AskUserOutput,
-  FinishRunInput,
-  FinishRunOutput,
-  ReportProgressInput,
-  ReportProgressOutput,
-  RunCommandInput,
-  RunCommandOutput,
-  ScratchpadWriteInput,
-  ScratchpadWriteOutput,
-  TodoWriteInput,
-  TodoWriteOutput,
-} from '@shanhai/contracts';
+import type { ScratchpadWriteInput } from '@shanhai/contracts';
 import { err, ok, type Result, type Tool, ToolValidationError } from '@shanhai/contracts';
-import { makeManifest } from './manifest.ts';
+import {
+  type AskUserInput,
+  type AskUserOutput,
+  type FinishRunInput,
+  type FinishRunOutput,
+  makeManifest,
+  type ReportProgressInput,
+  type ReportProgressOutput,
+  type RunCommandInput,
+  type RunCommandOutput,
+  type ScratchpadWriteOutput,
+  type TodoWriteInput,
+  type TodoWriteOutput,
+} from './manifest.ts';
 
 const execFileP = promisify(execFile);
 

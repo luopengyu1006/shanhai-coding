@@ -15,7 +15,6 @@ import {
   computeChannelMetrics,
   type EmbeddingBackend,
   type EmbeddingModelSpec,
-  type FusedItem,
   type Result,
   type RetrievalHit,
   type RetrievalInternalError,
@@ -23,11 +22,13 @@ import {
   RetrievalQueryInvalidError,
   type RetrievalSearchOptions,
   type RetrievalSearchResult,
-  reciprocalRankFusion,
-  type SemanticChannelSource,
-  tryCreateSemanticSource,
   type VectorBackend,
 } from '@shanhai/contracts';
+import { type FusedItem, reciprocalRankFusion } from '../fusion/rrf.ts';
+import {
+  type SemanticChannelSource,
+  tryCreateSemanticSource,
+} from '../semantic/semantic-search.ts';
 
 // ─── 1. lexical source（rg / ripgrep 包装）──────────────────
 //   M2-10 已实现 RgAdapter.search，返回 AsyncIterable<RgHit>。

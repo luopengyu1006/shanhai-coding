@@ -13,7 +13,6 @@ import type {
   IsoTimestamp,
   Message,
   MessageId,
-  Orchestrator,
   RunId,
   SessionId,
   TokenCount,
@@ -21,6 +20,7 @@ import type {
   ToolResult,
 } from '@shanhai/contracts';
 import { newMessageId, newRunId } from '@shanhai/contracts';
+import type { Orchestrator } from './orchestrator.ts';
 
 export interface SubagentSpec {
   task: string;

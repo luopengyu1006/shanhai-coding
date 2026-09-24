@@ -18,11 +18,12 @@ import type {
   StartInput,
   Tool,
   ToolCallId,
-  ToolPipeline,
 } from '@shanhai/contracts';
 import { newMessageId, newRunId, newToolCallId } from '@shanhai/contracts';
-import type { EventStore, SnapshotTimingScheduler } from '@shanhai/storage';
+import type { EventStore } from '@shanhai/storage';
 import type { CapDecision, GlobalCostCap } from './../cost/global-cost-cap.ts';
+import type { SnapshotTimingScheduler } from '../tools/snapshot-timing.ts';
+import type { ToolPipeline } from '../tools/tool-pipeline.ts';
 
 export interface OrchestratorDeps {
   eventStore: EventStore;

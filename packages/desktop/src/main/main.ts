@@ -19,16 +19,18 @@ import {
   app,
   BrowserWindow,
   CONTENT_SECURITY_POLICY,
-  DEFAULT_ALLOWED_EXTERNAL_DOMAINS,
-  isAllowedExternalUrl,
   Menu,
-  SECURITY_PRESET_WEB_PREFERENCES,
   session,
   shell,
   type WebContents,
 } from 'electron';
 import { IpcRouter, type IpcRouterHandle } from '../ipc/ipc-router.ts';
 import { bootstrapRuntime, type RuntimeHandle } from '../runtime/runtime-bootstrap.ts';
+import {
+  DEFAULT_ALLOWED_EXTERNAL_DOMAINS,
+  isAllowedExternalUrl,
+  SECURITY_PRESET_WEB_PREFERENCES,
+} from './window-security.ts';
 
 export interface ShanhaiDesktopOptions {
   rendererEntry: string;

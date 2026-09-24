@@ -5,7 +5,6 @@ import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import {
   err,
-  makeManifest,
   ok,
   type Result,
   type Tool,
@@ -255,3 +254,4 @@ function walkForReferences(
 }
 
 import { isAbsolute } from 'node:path';
+import { makeManifest } from './manifest.ts';

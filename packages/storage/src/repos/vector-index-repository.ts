@@ -6,7 +6,6 @@
 // 本 repo 不直接持有向量；它管理 index_meta 的「元数据三元组」与「当前期望三元组」对比。
 // 实际向量写入与查询由 @shanhai/retrieval 的 VectorBackend 负责。
 
-import type { DbHandle } from '@shanhai/contracts';
 import {
   err,
   ok,
@@ -14,6 +13,7 @@ import {
   type VectorBackendKind,
   VectorIndexIncompatibleError,
 } from '@shanhai/contracts';
+import type { DbHandle } from '../db/connection.ts';
 
 export interface VectorIndexMeta {
   projectKey: string;

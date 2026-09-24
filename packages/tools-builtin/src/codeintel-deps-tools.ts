@@ -6,7 +6,6 @@
 import { readFileSync } from 'node:fs';
 import {
   err,
-  makeManifest,
   ok,
   type Result,
   type Tool,
@@ -14,6 +13,7 @@ import {
   ToolValidationError,
 } from '@shanhai/contracts';
 import type { IndexedSymbol, SymbolIndexer } from '@shanhai/retrieval';
+import { makeManifest } from './manifest.ts';
 
 export interface CodeintelDependenciesInput {
   path: string;

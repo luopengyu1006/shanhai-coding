@@ -5,7 +5,6 @@
 import type {
   HookHandler,
   HookPoint,
-  HookRegistry,
   IsoTimestamp,
   LlmRequest,
   LlmStreamChunk,
@@ -15,6 +14,7 @@ import type {
   SkillDefinition,
   ToolManifest,
 } from '@shanhai/contracts';
+import type { HookRegistry } from './hook-registry.ts';
 
 // ─── 1. PluginHost 实现 ────────────────────────────
 export interface DefaultPluginHostOptions {

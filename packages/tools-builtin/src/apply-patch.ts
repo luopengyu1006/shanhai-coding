@@ -24,7 +24,6 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import {
   err,
-  makeManifest,
   ok,
   type Result,
   sha256Hex,
@@ -32,6 +31,7 @@ import {
   ToolExecutionError,
   ToolValidationError,
 } from '@shanhai/contracts';
+import { makeManifest } from './manifest.ts';
 
 export type PatchErrorCode =
   | 'malformed_patch'
