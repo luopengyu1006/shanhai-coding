@@ -143,7 +143,7 @@ describe('VectorIndexRepository (M3-01 §5.6.4 三向维度校验)', () => {
         expect(r.error).toBeInstanceOf(VectorIndexIncompatibleError);
         expect(r.error.code).toBe('E_VECTOR_INDEX_INCOMPATIBLE');
         const details = r.error.details as Record<string, unknown>;
-        expect(details.action).toBe('rebuild_index');
+        expect(details['action']).toBe('rebuild_index');
       }
     });
 

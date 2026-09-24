@@ -299,7 +299,7 @@ export async function run(argv: string[]): Promise<number> {
 // ─── 输出 helper ─────────────────────────────────────────────
 function emit(payload: unknown): number {
   const out = process.stdout;
-  const fmt: OutputFormat = (process.env.SHANHAI_FORMAT as OutputFormat) || 'text';
+  const fmt: OutputFormat = (process.env['SHANHAI_FORMAT'] as OutputFormat) || 'text';
   if (fmt === 'json') {
     out.write(`${JSON.stringify(payload, null, 2)}\n`);
   } else if (fmt === 'ndjson') {
@@ -351,19 +351,19 @@ function formatText(payload: unknown): string {
   if (payload && typeof payload === 'object') {
     const obj = payload as Record<string, unknown>;
     if ('version' in obj) {
-      return `shanhai ${String(obj.version)} (node ${String(obj.node)}, ${String(obj.platform)})`;
+      return `shanhai ${String(obj['version'])} (node ${String(obj['node'])}, ${String(obj['platform'])})`;
     }
-    if ('commands' in obj && Array.isArray(obj.commands)) {
+    if ('commands' in obj && Array.isArray(obj['commands'])) {
       const lines = ['shanhai — 可用命令：', ''];
-      for (const c of obj.commands as Array<{ name: string; description: string }>) {
+      for (const c of obj['commands'] as Array<{ name: string; description: string }>) {
         lines.push(`  ${c.name.padEnd(12)}  ${c.description}`);
       }
       return lines.join('\n');
     }
-    if ('checks' in obj && Array.isArray(obj.checks)) {
-      const checks = obj.checks as Array<{ name: string; ok: boolean; detail: string }>;
-      const sum = obj.summary as { total: number; ok: number; failed: number };
-      const lines: string[] = [`shanhai doctor${obj.dryRun ? ' (dry-run)' : ''}:`, ''];
+    if ('checks' in obj && Array.isArray(obj['checks'])) {
+      const checks = obj['checks'] as Array<{ name: string; ok: boolean; detail: string }>;
+      const sum = obj['summary'] as { total: number; ok: number; failed: number };
+      const lines: string[] = [`shanhai doctor${obj['dryRun'] ? ' (dry-run)' : ''}:`, ''];
       for (const c of checks) {
         const mark = c.ok === true ? 'OK  ' : c.ok === false ? 'FAIL' : 'SKIP';
         lines.push(`  [${mark}] ${c.name.padEnd(18)}  ${c.detail}`);

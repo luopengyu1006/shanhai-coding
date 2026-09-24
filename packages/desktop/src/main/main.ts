@@ -179,20 +179,20 @@ function focusMainWindow(): void {
 export const IS_ELECTRON_ENTRY =
   typeof process !== 'undefined' &&
   typeof process.versions === 'object' &&
-  Boolean(process.versions.electron);
+  Boolean(process.versions['electron']);
 
 export async function bootstrapElectronEntry(): Promise<void> {
   if (!IS_ELECTRON_ENTRY) return;
   // 通过环境变量 / argv 拿到 renderer 与 preload 路径
-  const rendererEntry = process.env.SHANHAI_RENDERER_URL ?? 'http://localhost:5173';
-  const preloadEntry = process.env.SHANHAI_PRELOAD_ENTRY ?? join(process.cwd(), 'preload.js');
+  const rendererEntry = process.env['SHANHAI_RENDERER_URL'] ?? 'http://localhost:5173';
+  const preloadEntry = process.env['SHANHAI_PRELOAD_ENTRY'] ?? join(process.cwd(), 'preload.js');
 
   try {
     await startDesktop({
       rendererEntry,
       preloadEntry,
-      dataDir: process.env.SHANHAI_DATA_DIR ?? app.getPath('userData'),
-      devTools: process.env.SHANHAI_DEVTOOLS === '1',
+      dataDir: process.env['SHANHAI_DATA_DIR'] ?? app.getPath('userData'),
+      devTools: process.env['SHANHAI_DEVTOOLS'] === '1',
     });
   } catch (e) {
     console.error('[shanhai] desktop failed to start:', e);

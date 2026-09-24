@@ -193,11 +193,11 @@ export const testAnalyzeTool: Tool<TestAnalyzeInput, TestAnalyzeOutput> = {
     if (!input || typeof input !== 'object')
       return err(new ToolValidationError({ message: 'invalid input' }));
     const i = input as Record<string, unknown>;
-    if (typeof i.output !== 'string')
+    if (typeof i['output'] !== 'string')
       return err(new ToolValidationError({ message: 'output required' }));
     return ok({
-      output: i.output,
-      framework: (i.framework as TestAnalyzeInput['framework']) ?? 'auto',
+      output: i['output'],
+      framework: (i['framework'] as TestAnalyzeInput['framework']) ?? 'auto',
     });
   },
   async execute(input): Promise<Result<TestAnalyzeOutput>> {

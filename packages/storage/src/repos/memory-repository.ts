@@ -154,19 +154,19 @@ export class MemoryRepository extends Repository {
     }
     if (filter.scope?.projectKey) {
       where.push(`json_extract(scope_json,'$.projectKey') = $proj`);
-      params.$proj = filter.scope.projectKey;
+      params['$proj'] = filter.scope.projectKey;
     }
     if (filter.scope?.userId) {
       where.push(`json_extract(scope_json,'$.userId') = $user`);
-      params.$user = filter.scope.userId;
+      params['$user'] = filter.scope.userId;
     }
     if (filter.searchText && filter.searchText.trim().length > 0) {
       where.push('(content LIKE $search OR detail LIKE $search OR tags_json LIKE $search)');
-      params.$search = `%${filter.searchText.trim()}%`;
+      params['$search'] = `%${filter.searchText.trim()}%`;
     }
     const whereClause = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
     const limit = filter.limit ?? 100;
-    params.$limit = limit;
+    params['$limit'] = limit;
     const rows = this.all<MemoryRow>(
       `SELECT * FROM memory ${whereClause} ORDER BY updated_at DESC LIMIT $limit`,
       params,
@@ -197,13 +197,13 @@ export class MemoryRepository extends Repository {
     }
     if (opts.scope.projectKey) {
       where.push(`json_extract(scope_json,'$.projectKey') = $proj`);
-      params.$proj = opts.scope.projectKey;
+      params['$proj'] = opts.scope.projectKey;
     }
     if (opts.scope.userId) {
       where.push(`json_extract(scope_json,'$.userId') = $user`);
-      params.$user = opts.scope.userId;
+      params['$user'] = opts.scope.userId;
     }
-    params.$limit = opts.limit ?? 200;
+    params['$limit'] = opts.limit ?? 200;
     const rows = this.all<MemoryRow>(
       `SELECT * FROM memory WHERE ${where.join(' AND ')} ORDER BY updated_at DESC LIMIT $limit`,
       params,
@@ -221,10 +221,10 @@ export class MemoryRepository extends Repository {
     const where: string[] = ['layer = $layer'];
     if (scope.projectKey) {
       where.push(`json_extract(scope_json,'$.projectKey') = $proj`);
-      params.$proj = scope.projectKey;
+      params['$proj'] = scope.projectKey;
     } else if (scope.userId) {
       where.push(`json_extract(scope_json,'$.userId') = $user`);
-      params.$user = scope.userId;
+      params['$user'] = scope.userId;
     }
     const rows = this.all<MemoryRow>(
       `SELECT * FROM memory WHERE ${where.join(' AND ')}
@@ -292,23 +292,23 @@ export class MemoryRepository extends Repository {
     const params: Record<string, unknown> = { $now: now, $id: id };
     if (patch.content !== undefined) {
       sets.push('content = $content');
-      params.$content = patch.content;
+      params['$content'] = patch.content;
     }
     if (patch.detail !== undefined) {
       sets.push('detail = $detail');
-      params.$detail = patch.detail;
+      params['$detail'] = patch.detail;
     }
     if (patch.status !== undefined) {
       sets.push('status = $status');
-      params.$status = patch.status;
+      params['$status'] = patch.status;
     }
     if (patch.confidence !== undefined) {
       sets.push('confidence = $confidence');
-      params.$confidence = patch.confidence;
+      params['$confidence'] = patch.confidence;
     }
     if (patch.tags !== undefined) {
       sets.push('tags_json = $tags');
-      params.$tags = JSON.stringify(patch.tags);
+      params['$tags'] = JSON.stringify(patch.tags);
     }
     this.run(`UPDATE memory SET ${sets.join(', ')} WHERE id = $id`, params);
   }
@@ -340,11 +340,11 @@ export class MemoryRepository extends Repository {
     const where: string[] = ['layer = $layer', `status = 'active'`];
     if (scope.projectKey) {
       where.push(`json_extract(scope_json,'$.projectKey') = $proj`);
-      params.$proj = scope.projectKey;
+      params['$proj'] = scope.projectKey;
     }
     if (scope.userId) {
       where.push(`json_extract(scope_json,'$.userId') = $user`);
-      params.$user = scope.userId;
+      params['$user'] = scope.userId;
     }
     const row = this.get<{ n: number }>(
       `SELECT COUNT(*) AS n FROM memory WHERE ${where.join(' AND ')}`,
@@ -362,11 +362,11 @@ export class MemoryRepository extends Repository {
     const where: string[] = ['layer = $layer', `status IN ('active','pinned')`];
     if (scope.projectKey) {
       where.push(`json_extract(scope_json,'$.projectKey') = $proj`);
-      params.$proj = scope.projectKey;
+      params['$proj'] = scope.projectKey;
     }
     if (scope.userId) {
       where.push(`json_extract(scope_json,'$.userId') = $user`);
-      params.$user = scope.userId;
+      params['$user'] = scope.userId;
     }
     const rows = this.all<MemoryRow>(
       `SELECT * FROM memory WHERE ${where.join(' AND ')}

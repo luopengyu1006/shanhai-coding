@@ -121,7 +121,7 @@ describe('RRF (M2-13)', () => {
   it('ranks for items in single channel are recorded', () => {
     const items = [{ id: 'x' }, { id: 'y' }] as Doc[];
     const fused = reciprocalRankFusion<Doc>({ channels: [{ name: 'l', items: items }] });
-    expect(fused[0]?.ranks.l).toBe(1);
-    expect(fused[1]?.ranks.l).toBe(2);
+    expect(fused[0]?.ranks['l']).toBe(1);
+    expect(fused[1]?.ranks['l']).toBe(2);
   });
 });

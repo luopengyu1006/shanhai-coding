@@ -73,10 +73,10 @@ describe('UsageRepository — record', () => {
     expect(r.changes).toBe(1);
     expect(db.rows.length).toBe(1);
     const row = db.rows[0]!;
-    expect(row.at).toBe('2026-09-23T12:00:00.000Z');
-    expect(row.cost_usd).toBe(0.001);
-    expect(row.provider_id).toBe('openai');
-    expect(row.role).toBe('executor');
+    expect(row['at']).toBe('2026-09-23T12:00:00.000Z');
+    expect(row['cost_usd']).toBe(0.001);
+    expect(row['provider_id']).toBe('openai');
+    expect(row['role']).toBe('executor');
   });
 
   it('默认值：cached_tokens=0, attempt=1', () => {
@@ -93,10 +93,10 @@ describe('UsageRepository — record', () => {
       costUsd: 0,
       status: 'ok',
     });
-    expect(db.rows[0]?.cached_tokens).toBe(0);
-    expect(db.rows[0]?.attempt).toBe(1);
-    expect(db.rows[0]?.session_id).toBe(null);
-    expect(db.rows[0]?.run_id).toBe(null);
+    expect(db.rows[0]?.['cached_tokens']).toBe(0);
+    expect(db.rows[0]?.['attempt']).toBe(1);
+    expect(db.rows[0]?.['session_id']).toBe(null);
+    expect(db.rows[0]?.['run_id']).toBe(null);
   });
 
   it('可选字段透传', () => {
@@ -120,12 +120,12 @@ describe('UsageRepository — record', () => {
       errorCode: null,
     });
     const row = db.rows[0]!;
-    expect(row.purpose).toBe('reasoning');
-    expect(row.cached_tokens).toBe(80);
-    expect(row.latency_ms).toBe(250);
-    expect(row.ttft_ms).toBe(120);
-    expect(row.attempt).toBe(3);
-    expect(row.error_code).toBe(null);
+    expect(row['purpose']).toBe('reasoning');
+    expect(row['cached_tokens']).toBe(80);
+    expect(row['latency_ms']).toBe(250);
+    expect(row['ttft_ms']).toBe(120);
+    expect(row['attempt']).toBe(3);
+    expect(row['error_code']).toBe(null);
   });
 });
 

@@ -273,9 +273,9 @@ function extractWriteTargets(args: unknown): string[] {
   if (!args || typeof args !== 'object') return [];
   const a = args as Record<string, unknown>;
   const targets: string[] = [];
-  const singlePath = a.path;
-  const pathsArr = a.paths;
-  const targetsArr = a.targets;
+  const singlePath = a['path'];
+  const pathsArr = a['paths'];
+  const targetsArr = a['targets'];
   if (typeof singlePath === 'string') targets.push(singlePath);
   if (Array.isArray(pathsArr)) targets.push(...(pathsArr as string[]));
   if (Array.isArray(targetsArr)) targets.push(...(targetsArr as string[]));

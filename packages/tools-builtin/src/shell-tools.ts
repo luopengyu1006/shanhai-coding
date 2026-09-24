@@ -48,15 +48,15 @@ export const runCommandTool: Tool<RunCommandInput, RunCommandOutput> = {
     if (!input || typeof input !== 'object')
       return err(new ToolValidationError({ message: 'invalid input' }));
     const i = input as Record<string, unknown>;
-    if (typeof i.command !== 'string')
+    if (typeof i['command'] !== 'string')
       return err(new ToolValidationError({ message: 'command required' }));
     return {
       ok: true,
       value: {
-        command: i.command as string,
-        ...(typeof i.cwd === 'string' ? { cwd: i.cwd as string } : {}),
-        ...(typeof i.timeoutMs === 'number' ? { timeoutMs: i.timeoutMs as number } : {}),
-        ...(typeof i.blocking === 'boolean' ? { blocking: i.blocking as boolean } : {}),
+        command: i['command'] as string,
+        ...(typeof i['cwd'] === 'string' ? { cwd: i['cwd'] as string } : {}),
+        ...(typeof i['timeoutMs'] === 'number' ? { timeoutMs: i['timeoutMs'] as number } : {}),
+        ...(typeof i['blocking'] === 'boolean' ? { blocking: i['blocking'] as boolean } : {}),
       },
     };
   },
@@ -130,9 +130,9 @@ export const todoWriteTool: Tool<TodoWriteInput, TodoWriteOutput> = {
     if (!input || typeof input !== 'object')
       return err(new ToolValidationError({ message: 'invalid input' }));
     const i = input as Record<string, unknown>;
-    if (!Array.isArray(i.items))
+    if (!Array.isArray(i['items']))
       return err(new ToolValidationError({ message: 'items must be array' }));
-    return ok({ items: i.items as TodoWriteInput['items'] });
+    return ok({ items: i['items'] as TodoWriteInput['items'] });
   },
   async execute(input, ctx): Promise<Result<TodoWriteOutput>> {
     todoStore.set(ctx.sessionId, input.items);
@@ -163,9 +163,9 @@ export const askUserTool: Tool<AskUserInput, AskUserOutput> = {
     if (!input || typeof input !== 'object')
       return err(new ToolValidationError({ message: 'invalid input' }));
     const i = input as Record<string, unknown>;
-    if (!Array.isArray(i.questions))
+    if (!Array.isArray(i['questions']))
       return err(new ToolValidationError({ message: 'questions must be array' }));
-    return ok({ questions: i.questions as AskUserInput['questions'] });
+    return ok({ questions: i['questions'] as AskUserInput['questions'] });
   },
   async execute(input, ctx): Promise<Result<AskUserOutput>> {
     const answers = await ctx.requestPermission({
@@ -209,12 +209,12 @@ export const finishRunTool: Tool<FinishRunInput, FinishRunOutput> = {
     if (!input || typeof input !== 'object')
       return err(new ToolValidationError({ message: 'invalid input' }));
     const i = input as Record<string, unknown>;
-    if (typeof i.summary !== 'string')
+    if (typeof i['summary'] !== 'string')
       return err(new ToolValidationError({ message: 'summary required' }));
     return ok({
-      summary: i.summary as string,
-      ...(i.status === 'completed' || i.status === 'failed'
-        ? { status: i.status as 'completed' | 'failed' }
+      summary: i['summary'] as string,
+      ...(i['status'] === 'completed' || i['status'] === 'failed'
+        ? { status: i['status'] as 'completed' | 'failed' }
         : {}),
     } as FinishRunInput);
   },
@@ -250,13 +250,13 @@ export const reportProgressTool: Tool<ReportProgressInput, ReportProgressOutput>
     if (!input || typeof input !== 'object')
       return err(new ToolValidationError({ message: 'invalid input' }));
     const i = input as Record<string, unknown>;
-    if (typeof i.label !== 'string')
+    if (typeof i['label'] !== 'string')
       return err(new ToolValidationError({ message: 'label required' }));
     return ok({
-      label: i.label as string,
-      ...(typeof i.done === 'number' ? { done: i.done as number } : {}),
-      ...(i.total === null || typeof i.total === 'number'
-        ? { total: (i.total as number | null) ?? null }
+      label: i['label'] as string,
+      ...(typeof i['done'] === 'number' ? { done: i['done'] as number } : {}),
+      ...(i['total'] === null || typeof i['total'] === 'number'
+        ? { total: (i['total'] as number | null) ?? null }
         : {}),
     } as ReportProgressInput);
   },
@@ -292,9 +292,9 @@ export const scratchpadWriteTool: Tool<ScratchpadWriteInput, ScratchpadWriteOutp
     if (!input || typeof input !== 'object')
       return err(new ToolValidationError({ message: 'invalid input' }));
     const i = input as Record<string, unknown>;
-    if (typeof i.content !== 'string')
+    if (typeof i['content'] !== 'string')
       return err(new ToolValidationError({ message: 'content required' }));
-    return ok({ content: i.content as string });
+    return ok({ content: i['content'] as string });
   },
   async execute(input, ctx): Promise<Result<ScratchpadWriteOutput>> {
     scratchpadStore.set(ctx.sessionId, input.content);

@@ -78,13 +78,13 @@ export const codeintelDependenciesTool: Tool<
     if (!input || typeof input !== 'object')
       return err(new ToolValidationError({ message: 'invalid input' }));
     const i = input as Record<string, unknown>;
-    if (typeof i.path !== 'string')
+    if (typeof i['path'] !== 'string')
       return err(new ToolValidationError({ message: 'path required' }));
     return ok({
-      path: i.path,
-      direction: (i.direction as CodeintelDependenciesInput['direction']) ?? 'both',
-      ...(i.maxDepth !== undefined ? { maxDepth: i.maxDepth as number } : {}),
-      ...(i.maxResults !== undefined ? { maxResults: i.maxResults as number } : {}),
+      path: i['path'],
+      direction: (i['direction'] as CodeintelDependenciesInput['direction']) ?? 'both',
+      ...(i['maxDepth'] !== undefined ? { maxDepth: i['maxDepth'] as number } : {}),
+      ...(i['maxResults'] !== undefined ? { maxResults: i['maxResults'] as number } : {}),
     });
   },
   async execute(input, ctx): Promise<Result<CodeintelDependenciesOutput>> {
@@ -173,13 +173,13 @@ export const codeintelImpactTool: Tool<CodeintelImpactInput, CodeintelImpactOutp
     if (!input || typeof input !== 'object')
       return err(new ToolValidationError({ message: 'invalid input' }));
     const i = input as Record<string, unknown>;
-    if (typeof i.symbolName !== 'string')
+    if (typeof i['symbolName'] !== 'string')
       return err(new ToolValidationError({ message: 'symbolName required' }));
     return ok({
-      symbolName: i.symbolName,
-      ...(i.path !== undefined ? { path: i.path as string } : {}),
-      ...(i.maxDepth !== undefined ? { maxDepth: i.maxDepth as number } : {}),
-      ...(i.maxResults !== undefined ? { maxResults: i.maxResults as number } : {}),
+      symbolName: i['symbolName'],
+      ...(i['path'] !== undefined ? { path: i['path'] as string } : {}),
+      ...(i['maxDepth'] !== undefined ? { maxDepth: i['maxDepth'] as number } : {}),
+      ...(i['maxResults'] !== undefined ? { maxResults: i['maxResults'] as number } : {}),
     });
   },
   async execute(input, ctx): Promise<Result<CodeintelImpactOutput>> {

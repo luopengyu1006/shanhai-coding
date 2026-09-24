@@ -201,7 +201,7 @@ export class ShadowGitImpl implements ShadowGit {
 
   async snapshot(reason: CheckpointReason, meta?: Record<string, unknown>): Promise<Checkpoint> {
     // 默认行为：捕获整个工作区
-    const workspaceRoot = meta?.workspaceRoot as string | undefined;
+    const workspaceRoot = meta?.['workspaceRoot'] as string | undefined;
     if (!workspaceRoot) {
       throw new Error('ShadowGit.snapshot: workspaceRoot required in meta');
     }
@@ -231,7 +231,7 @@ export class ShadowGitImpl implements ShadowGit {
     const sha = await this.git.commit(
       repoPath,
       `checkpoint: ${reason}`,
-      meta?.author as string | undefined,
+      meta?.['author'] as string | undefined,
     );
     const id = `ckp_${sha.slice(0, 7)}` as CheckpointId;
     return {

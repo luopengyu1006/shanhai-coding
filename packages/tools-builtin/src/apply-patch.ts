@@ -632,13 +632,13 @@ export const applyPatchTopTool: Tool<ApplyPatchInput, ApplyPatchOutput> = {
     if (!input || typeof input !== 'object')
       return err(new ToolValidationError({ message: 'invalid input' }));
     const i = input as Record<string, unknown>;
-    if (typeof i.workspaceRoot !== 'string' || typeof i.patch !== 'string')
+    if (typeof i['workspaceRoot'] !== 'string' || typeof i['patch'] !== 'string')
       return err(new ToolValidationError({ message: 'workspaceRoot and patch required' }));
     return ok({
-      workspaceRoot: i.workspaceRoot,
-      patch: i.patch,
-      ...(i.dryRun !== undefined ? { dryRun: i.dryRun as boolean } : {}),
-      ...(i.readFiles !== undefined ? { readFiles: i.readFiles as string[] } : {}),
+      workspaceRoot: i['workspaceRoot'],
+      patch: i['patch'],
+      ...(i['dryRun'] !== undefined ? { dryRun: i['dryRun'] as boolean } : {}),
+      ...(i['readFiles'] !== undefined ? { readFiles: i['readFiles'] as string[] } : {}),
     });
   },
   async execute(input): Promise<Result<ApplyPatchOutput>> {

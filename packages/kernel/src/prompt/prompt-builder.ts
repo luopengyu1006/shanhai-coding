@@ -169,16 +169,17 @@ export class PromptBuilder {
     return parts
       .map((p) => {
         const part = p as Record<string, unknown>;
-        const partType = part.type;
-        if (partType === 'text' && typeof part.text === 'string') return part.text as string;
+        const partType = part['type'];
+        if (partType === 'text' && typeof part['text'] === 'string') return part['text'] as string;
         if (partType === 'image') return '[image]';
         if (partType === 'audio') return '[audio]';
-        if (partType === 'artifact_ref') return `[artifact_ref ${String(part.artifactId ?? '')}]`;
-        if (partType === 'reasoning' && typeof part.text === 'string')
-          return `[reasoning]\n${part.text as string}`;
-        if (partType === 'tool_use') return `[tool_use ${String(part.name ?? '')}]`;
+        if (partType === 'artifact_ref')
+          return `[artifact_ref ${String(part['artifactId'] ?? '')}]`;
+        if (partType === 'reasoning' && typeof part['text'] === 'string')
+          return `[reasoning]\n${part['text'] as string}`;
+        if (partType === 'tool_use') return `[tool_use ${String(part['name'] ?? '')}]`;
         if (partType === 'tool_result') {
-          const content = part.content as { kind?: string; text?: string } | undefined;
+          const content = part['content'] as { kind?: string; text?: string } | undefined;
           return content?.text ?? '';
         }
         return '';

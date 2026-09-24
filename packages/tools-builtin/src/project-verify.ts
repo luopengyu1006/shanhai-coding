@@ -111,14 +111,14 @@ export const projectVerifyTool: Tool<ProjectVerifyInput, ProjectVerifyOutput> = 
     if (!input || typeof input !== 'object')
       return err(new ToolValidationError({ message: 'invalid input' }));
     const i = input as Record<string, unknown>;
-    if (typeof i.workspaceRoot !== 'string')
+    if (typeof i['workspaceRoot'] !== 'string')
       return err(new ToolValidationError({ message: 'workspaceRoot required' }));
     return ok({
-      workspaceRoot: i.workspaceRoot,
-      ...(i.path !== undefined ? { path: i.path as string } : {}),
-      ...(i.timeoutMs !== undefined ? { timeoutMs: i.timeoutMs as number } : {}),
-      ...(i.stopOnFirstFailure !== undefined
-        ? { stopOnFirstFailure: i.stopOnFirstFailure as boolean }
+      workspaceRoot: i['workspaceRoot'],
+      ...(i['path'] !== undefined ? { path: i['path'] as string } : {}),
+      ...(i['timeoutMs'] !== undefined ? { timeoutMs: i['timeoutMs'] as number } : {}),
+      ...(i['stopOnFirstFailure'] !== undefined
+        ? { stopOnFirstFailure: i['stopOnFirstFailure'] as boolean }
         : {}),
     });
   },

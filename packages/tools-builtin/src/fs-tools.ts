@@ -33,15 +33,16 @@ function readAfterArgsValidation(input: unknown): Result<ReadFileInput> {
   if (!input || typeof input !== 'object')
     return err(new ToolValidationError({ message: 'invalid input' }));
   const i = input as Record<string, unknown>;
-  if (typeof i.path !== 'string') return err(new ToolValidationError({ message: 'path required' }));
-  if (i.offset != null && typeof i.offset !== 'number')
+  if (typeof i['path'] !== 'string')
+    return err(new ToolValidationError({ message: 'path required' }));
+  if (i['offset'] != null && typeof i['offset'] !== 'number')
     return err(new ToolValidationError({ message: 'offset must be number' }));
-  if (i.limit != null && typeof i.limit !== 'number')
+  if (i['limit'] != null && typeof i['limit'] !== 'number')
     return err(new ToolValidationError({ message: 'limit must be number' }));
   return ok({
-    path: i.path,
-    ...(i.offset !== undefined ? { offset: i.offset as number } : {}),
-    ...(i.limit !== undefined ? { limit: i.limit as number } : {}),
+    path: i['path'],
+    ...(i['offset'] !== undefined ? { offset: i['offset'] as number } : {}),
+    ...(i['limit'] !== undefined ? { limit: i['limit'] as number } : {}),
   });
 }
 
@@ -126,11 +127,11 @@ export const writeFileTool: Tool<WriteFileInput, WriteFileOutput> = {
     if (!input || typeof input !== 'object')
       return err(new ToolValidationError({ message: 'invalid input' }));
     const i = input as Record<string, unknown>;
-    if (typeof i.path !== 'string')
+    if (typeof i['path'] !== 'string')
       return err(new ToolValidationError({ message: 'path required' }));
-    if (typeof i.content !== 'string')
+    if (typeof i['content'] !== 'string')
       return err(new ToolValidationError({ message: 'content required' }));
-    return ok({ path: i.path, content: i.content });
+    return ok({ path: i['path'], content: i['content'] });
   },
   async execute(input, ctx): Promise<Result<WriteFileOutput>> {
     const abs = isAbsolute(input.path) ? input.path : resolve(ctx.workspaceRoot, input.path);
@@ -178,17 +179,17 @@ export const searchReplaceTool: Tool<SearchReplaceInput, SearchReplaceOutput> = 
       return err(new ToolValidationError({ message: 'invalid input' }));
     const i = input as Record<string, unknown>;
     if (
-      typeof i.path !== 'string' ||
-      typeof i.oldString !== 'string' ||
-      typeof i.newString !== 'string'
+      typeof i['path'] !== 'string' ||
+      typeof i['oldString'] !== 'string' ||
+      typeof i['newString'] !== 'string'
     ) {
       return err(new ToolValidationError({ message: 'path/oldString/newString required' }));
     }
     return ok({
-      path: i.path,
-      oldString: i.oldString,
-      newString: i.newString,
-      ...(i.replaceAll !== undefined ? { replaceAll: i.replaceAll as boolean } : {}),
+      path: i['path'],
+      oldString: i['oldString'],
+      newString: i['newString'],
+      ...(i['replaceAll'] !== undefined ? { replaceAll: i['replaceAll'] as boolean } : {}),
     });
   },
   async execute(input, ctx): Promise<Result<SearchReplaceOutput>> {
@@ -263,12 +264,12 @@ export const listDirTool: Tool<ListDirInput, ListDirOutput> = {
     if (!input || typeof input !== 'object')
       return err(new ToolValidationError({ message: 'invalid input' }));
     const i = input as Record<string, unknown>;
-    if (typeof i.path !== 'string')
+    if (typeof i['path'] !== 'string')
       return err(new ToolValidationError({ message: 'path required' }));
     return ok({
-      path: i.path,
-      ...(i.depth !== undefined ? { depth: i.depth as number } : {}),
-      ...(i.ignore !== undefined ? { ignore: i.ignore as string[] } : {}),
+      path: i['path'],
+      ...(i['depth'] !== undefined ? { depth: i['depth'] as number } : {}),
+      ...(i['ignore'] !== undefined ? { ignore: i['ignore'] as string[] } : {}),
     });
   },
   async execute(input, ctx): Promise<Result<ListDirOutput>> {
@@ -331,13 +332,13 @@ export const globTool: Tool<GlobInput, GlobOutput> = {
     if (!input || typeof input !== 'object')
       return err(new ToolValidationError({ message: 'invalid input' }));
     const i = input as Record<string, unknown>;
-    if (typeof i.pattern !== 'string')
+    if (typeof i['pattern'] !== 'string')
       return err(new ToolValidationError({ message: 'pattern required' }));
     return {
       ok: true,
       value: {
-        pattern: i.pattern as string,
-        ...(typeof i.path === 'string' ? { path: i.path as string } : {}),
+        pattern: i['pattern'] as string,
+        ...(typeof i['path'] === 'string' ? { path: i['path'] as string } : {}),
       },
     };
   },
@@ -424,14 +425,16 @@ export const grepTool: Tool<GrepInput, GrepOutput> = {
     if (!input || typeof input !== 'object')
       return err(new ToolValidationError({ message: 'invalid input' }));
     const i = input as Record<string, unknown>;
-    if (typeof i.pattern !== 'string')
+    if (typeof i['pattern'] !== 'string')
       return err(new ToolValidationError({ message: 'pattern required' }));
     return ok({
-      pattern: i.pattern,
-      ...(i.path !== undefined ? { path: i.path as string } : {}),
-      ...(i.glob !== undefined ? { glob: i.glob as string } : {}),
-      ...(i.caseInsensitive !== undefined ? { caseInsensitive: i.caseInsensitive as boolean } : {}),
-      ...(i.maxResults !== undefined ? { maxResults: i.maxResults as number } : {}),
+      pattern: i['pattern'],
+      ...(i['path'] !== undefined ? { path: i['path'] as string } : {}),
+      ...(i['glob'] !== undefined ? { glob: i['glob'] as string } : {}),
+      ...(i['caseInsensitive'] !== undefined
+        ? { caseInsensitive: i['caseInsensitive'] as boolean }
+        : {}),
+      ...(i['maxResults'] !== undefined ? { maxResults: i['maxResults'] as number } : {}),
     });
   },
   async execute(input, ctx): Promise<Result<GrepOutput>> {
@@ -481,9 +484,9 @@ export const fileInfoTool: Tool<FileInfoInput, FileInfoOutput> = {
     if (!input || typeof input !== 'object')
       return err(new ToolValidationError({ message: 'invalid input' }));
     const i = input as Record<string, unknown>;
-    if (typeof i.path !== 'string')
+    if (typeof i['path'] !== 'string')
       return err(new ToolValidationError({ message: 'path required' }));
-    return ok({ path: i.path });
+    return ok({ path: i['path'] });
   },
   async execute(input, ctx): Promise<Result<FileInfoOutput>> {
     const abs = isAbsolute(input.path) ? input.path : resolve(ctx.workspaceRoot, input.path);
@@ -529,12 +532,12 @@ export const artifactReadTool: Tool<ArtifactReadInput, ArtifactReadOutput> = {
     if (!input || typeof input !== 'object')
       return err(new ToolValidationError({ message: 'invalid input' }));
     const i = input as Record<string, unknown>;
-    if (typeof i.artifactId !== 'string')
+    if (typeof i['artifactId'] !== 'string')
       return err(new ToolValidationError({ message: 'artifactId required' }));
     return ok({
-      artifactId: i.artifactId,
-      ...(i.offset !== undefined ? { offset: i.offset as number } : {}),
-      ...(i.limit !== undefined ? { limit: i.limit as number } : {}),
+      artifactId: i['artifactId'],
+      ...(i['offset'] !== undefined ? { offset: i['offset'] as number } : {}),
+      ...(i['limit'] !== undefined ? { limit: i['limit'] as number } : {}),
     });
   },
   async execute(input): Promise<Result<ArtifactReadOutput>> {
@@ -582,7 +585,7 @@ export const artifactListTool: Tool<ArtifactListInput, ArtifactListOutput> = {
     return {
       ok: true,
       value: {
-        ...(typeof i.sessionId === 'string' ? { sessionId: i.sessionId as string } : {}),
+        ...(typeof i['sessionId'] === 'string' ? { sessionId: i['sessionId'] as string } : {}),
       },
     };
   },

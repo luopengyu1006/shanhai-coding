@@ -127,7 +127,7 @@ describe('git tools (M2-18)', () => {
     const r = await runTool(gitShowTool, { workspaceRoot: dir, ref: 'HEAD' }, {} as never);
     expect(r.ok).toBe(true);
     if (r.ok) {
-      expect(r.value.metadata.commit).toBeDefined();
+      expect(r.value.metadata['commit']).toBeDefined();
     }
   });
 

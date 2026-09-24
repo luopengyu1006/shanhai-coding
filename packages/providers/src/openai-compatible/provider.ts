@@ -182,7 +182,7 @@ function defaultCapabilities(): ModelCapabilities {
 
 function jsonHeaders(c: ProviderConfig): Record<string, string> {
   const h: Record<string, string> = { 'content-type': 'application/json' };
-  if (c.apiKey) h.authorization = `Bearer ${c.apiKey}`;
+  if (c.apiKey) h['authorization'] = `Bearer ${c.apiKey}`;
   if (c.headers) Object.assign(h, c.headers);
   return h;
 }

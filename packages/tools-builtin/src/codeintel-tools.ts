@@ -80,13 +80,15 @@ export const codeintelSymbolsTool: Tool<CodeintelSymbolsInput, CodeintelSymbolsO
     if (!input || typeof input !== 'object')
       return err(new ToolValidationError({ message: 'invalid input' }));
     const i = input as Record<string, unknown>;
-    if (typeof i.path !== 'string')
+    if (typeof i['path'] !== 'string')
       return err(new ToolValidationError({ message: 'path required' }));
     return {
       ok: true,
       value: {
-        path: i.path as string,
-        ...(typeof i.kind === 'string' ? { kind: i.kind as CodeintelSymbolsInput['kind'] } : {}),
+        path: i['path'] as string,
+        ...(typeof i['kind'] === 'string'
+          ? { kind: i['kind'] as CodeintelSymbolsInput['kind'] }
+          : {}),
       },
     } as Result<CodeintelSymbolsInput>;
   },
@@ -131,13 +133,13 @@ export const codeintelDefinitionTool: Tool<CodeintelDefinitionInput, CodeintelDe
     if (!input || typeof input !== 'object')
       return err(new ToolValidationError({ message: 'invalid input' }));
     const i = input as Record<string, unknown>;
-    if (typeof i.symbolName !== 'string')
+    if (typeof i['symbolName'] !== 'string')
       return err(new ToolValidationError({ message: 'symbolName required' }));
     return {
       ok: true,
       value: {
-        symbolName: i.symbolName as string,
-        ...(typeof i.path === 'string' ? { path: i.path as string } : {}),
+        symbolName: i['symbolName'] as string,
+        ...(typeof i['path'] === 'string' ? { path: i['path'] as string } : {}),
       },
     };
   },
@@ -183,12 +185,12 @@ export const codeintelReferencesTool: Tool<CodeintelReferencesInput, CodeintelRe
     if (!input || typeof input !== 'object')
       return err(new ToolValidationError({ message: 'invalid input' }));
     const i = input as Record<string, unknown>;
-    if (typeof i.symbolName !== 'string')
+    if (typeof i['symbolName'] !== 'string')
       return err(new ToolValidationError({ message: 'symbolName required' }));
     return ok({
-      symbolName: i.symbolName,
-      ...(i.path !== undefined ? { path: i.path as string } : {}),
-      ...(i.maxResults !== undefined ? { maxResults: i.maxResults as number } : {}),
+      symbolName: i['symbolName'],
+      ...(i['path'] !== undefined ? { path: i['path'] as string } : {}),
+      ...(i['maxResults'] !== undefined ? { maxResults: i['maxResults'] as number } : {}),
     });
   },
   async execute(input, ctx): Promise<Result<CodeintelReferencesOutput>> {

@@ -59,42 +59,43 @@ export function parseSseLine({ rawLine, state }: ParseSseChunkInput): ParseSseCh
     return { chunks: out };
   }
 
-  const choices = (json.choices as Array<Record<string, unknown>> | undefined) ?? [];
+  const choices = (json['choices'] as Array<Record<string, unknown>> | undefined) ?? [];
   for (const choice of choices) {
-    const delta = (choice.delta as Record<string, unknown> | undefined) ?? {};
-    const message = (choice.message as Record<string, unknown> | undefined) ?? {};
+    const delta = (choice['delta'] as Record<string, unknown> | undefined) ?? {};
+    const message = (choice['message'] as Record<string, unknown> | undefined) ?? {};
 
     const content =
-      (delta.content as string | undefined) ?? (message.content as string | undefined);
+      (delta['content'] as string | undefined) ?? (message['content'] as string | undefined);
     if (typeof content === 'string' && content.length > 0) {
       state.textBuf += content;
       out.push({ type: 'text_delta', text: content });
     }
 
     const reasoning =
-      (delta.reasoning_content as string | undefined) ??
-      (delta.reasoning as string | undefined) ??
-      (message.reasoning_content as string | undefined);
+      (delta['reasoning_content'] as string | undefined) ??
+      (delta['reasoning'] as string | undefined) ??
+      (message['reasoning_content'] as string | undefined);
     if (typeof reasoning === 'string' && reasoning.length > 0) {
       state.reasoningBuf += reasoning;
       out.push({ type: 'reasoning_delta', text: reasoning });
     }
 
-    const deltaToolCalls = (delta.tool_calls as Array<Record<string, unknown>> | undefined) ?? [];
+    const deltaToolCalls =
+      (delta['tool_calls'] as Array<Record<string, unknown>> | undefined) ?? [];
     for (const tcall of deltaToolCalls) {
-      const rawIndex = typeof tcall.index === 'number' ? (tcall.index as number) : 0;
+      const rawIndex = typeof tcall['index'] === 'number' ? (tcall['index'] as number) : 0;
       let acc = state.tools.get(rawIndex);
       if (!acc) {
         acc = { id: null, name: null, argsBuffer: '' };
         state.tools.set(rawIndex, acc);
       }
-      if (typeof tcall.id === 'string' && tcall.id) {
-        acc.id = tcall.id as string;
+      if (typeof tcall['id'] === 'string' && tcall['id']) {
+        acc.id = tcall['id'] as string;
       }
-      if (typeof tcall.function === 'object' && tcall.function != null) {
-        const fn = tcall.function as Record<string, unknown>;
-        if (typeof fn.name === 'string' && fn.name) acc.name = fn.name as string;
-        if (typeof fn.arguments === 'string') acc.argsBuffer += fn.arguments as string;
+      if (typeof tcall['function'] === 'object' && tcall['function'] != null) {
+        const fn = tcall['function'] as Record<string, unknown>;
+        if (typeof fn['name'] === 'string' && fn['name']) acc.name = fn['name'] as string;
+        if (typeof fn['arguments'] === 'string') acc.argsBuffer += fn['arguments'] as string;
       }
       out.push({
         type: 'tool_call_delta',
@@ -105,12 +106,12 @@ export function parseSseLine({ rawLine, state }: ParseSseChunkInput): ParseSseCh
       });
     }
 
-    if (typeof choice.finish_reason === 'string' && choice.finish_reason) {
-      state.finishReason = choice.finish_reason as string;
+    if (typeof choice['finish_reason'] === 'string' && choice['finish_reason']) {
+      state.finishReason = choice['finish_reason'] as string;
     }
   }
 
-  const usage = json.usage;
+  const usage = json['usage'];
   if (usage && typeof usage === 'object') {
     state.usageBuf = usage;
   }
@@ -156,15 +157,16 @@ export function finalizeAccumulator(
 
   if (state.usageBuf) {
     const u = state.usageBuf as Record<string, unknown>;
-    const cachedTokens = (u.prompt_tokens_details as Record<string, unknown> | undefined)
-      ?.cached_tokens;
+    const cachedTokens = (u['prompt_tokens_details'] as Record<string, unknown> | undefined)?.[
+      'cached_tokens'
+    ];
     chunks.push({
       type: 'usage',
       usage: {
-        promptTokens: numberOr(u.prompt_tokens, 0),
-        completionTokens: numberOr(u.completion_tokens, 0),
-        cachedPromptTokens: numberOr(u.cached_prompt_tokens ?? cachedTokens, 0),
-        costUsd: numberOr(u.cost_usd, 0),
+        promptTokens: numberOr(u['prompt_tokens'], 0),
+        completionTokens: numberOr(u['completion_tokens'], 0),
+        cachedPromptTokens: numberOr(u['cached_prompt_tokens'] ?? cachedTokens, 0),
+        costUsd: numberOr(u['cost_usd'], 0),
         modelId,
         providerId,
         latencyMs: 0,

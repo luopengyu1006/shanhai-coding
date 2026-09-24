@@ -281,8 +281,8 @@ export function parseMemoryMarkdown(text: string): ParseMemoryMarkdownResult {
       fields[m[1]] = m[2].trim();
     }
   }
-  const id = fields.id;
-  const kind = fields.kind;
+  const id = fields['id'];
+  const kind = fields['kind'];
   if (!id)
     return { ok: false, reason: 'missing_id', field: 'id', message: 'frontmatter.id is required' };
   if (!kind) {
@@ -293,12 +293,12 @@ export function parseMemoryMarkdown(text: string): ParseMemoryMarkdownResult {
       message: 'frontmatter.kind is required',
     };
   }
-  const layer = (fields.layer as MemoryLayer) || 'longterm';
-  const status = (fields.status as MemoryStatus) || 'active';
-  const confidence = Number(fields.confidence ?? 0.5);
-  const created = fields.created ?? new Date().toISOString();
-  const updated = fields.updated ?? created;
-  const tagsStr = fields.tags ?? '[]';
+  const layer = (fields['layer'] as MemoryLayer) || 'longterm';
+  const status = (fields['status'] as MemoryStatus) || 'active';
+  const confidence = Number(fields['confidence'] ?? 0.5);
+  const created = fields['created'] ?? new Date().toISOString();
+  const updated = fields['updated'] ?? created;
+  const tagsStr = fields['tags'] ?? '[]';
   let tags: string[];
   try {
     tags = JSON.parse(tagsStr) as string[];

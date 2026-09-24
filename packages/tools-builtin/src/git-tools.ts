@@ -163,9 +163,9 @@ export const gitStatusTool: Tool<GitStatusInput, GitStatusOutput> = {
     if (!input || typeof input !== 'object')
       return err(new ToolValidationError({ message: 'invalid input' }));
     const i = input as Record<string, unknown>;
-    if (typeof i.workspaceRoot !== 'string')
+    if (typeof i['workspaceRoot'] !== 'string')
       return err(new ToolValidationError({ message: 'workspaceRoot required' }));
-    return ok({ workspaceRoot: i.workspaceRoot });
+    return ok({ workspaceRoot: i['workspaceRoot'] });
   },
   async execute(input): Promise<Result<GitStatusOutput>> {
     const r1 = await runGit(['rev-parse', '--abbrev-ref', 'HEAD'], input.workspaceRoot);
@@ -222,14 +222,14 @@ export const gitDiffTool: Tool<GitDiffInput, GitDiffOutput> = {
     if (!input || typeof input !== 'object')
       return err(new ToolValidationError({ message: 'invalid input' }));
     const i = input as Record<string, unknown>;
-    if (typeof i.workspaceRoot !== 'string')
+    if (typeof i['workspaceRoot'] !== 'string')
       return err(new ToolValidationError({ message: 'workspaceRoot required' }));
     return ok({
-      workspaceRoot: i.workspaceRoot,
-      ...(i.staged !== undefined ? { staged: i.staged as boolean } : {}),
-      ...(i.path !== undefined ? { path: i.path as string } : {}),
-      ...(i.ref !== undefined ? { ref: i.ref as string } : {}),
-      ...(i.maxBytes !== undefined ? { maxBytes: i.maxBytes as number } : {}),
+      workspaceRoot: i['workspaceRoot'],
+      ...(i['staged'] !== undefined ? { staged: i['staged'] as boolean } : {}),
+      ...(i['path'] !== undefined ? { path: i['path'] as string } : {}),
+      ...(i['ref'] !== undefined ? { ref: i['ref'] as string } : {}),
+      ...(i['maxBytes'] !== undefined ? { maxBytes: i['maxBytes'] as number } : {}),
     });
   },
   async execute(input): Promise<Result<GitDiffOutput>> {
@@ -298,13 +298,13 @@ export const gitLogTool: Tool<GitLogInput, GitLogOutput> = {
     if (!input || typeof input !== 'object')
       return err(new ToolValidationError({ message: 'invalid input' }));
     const i = input as Record<string, unknown>;
-    if (typeof i.workspaceRoot !== 'string')
+    if (typeof i['workspaceRoot'] !== 'string')
       return err(new ToolValidationError({ message: 'workspaceRoot required' }));
     return ok({
-      workspaceRoot: i.workspaceRoot,
-      ...(i.n !== undefined ? { n: i.n as number } : {}),
-      ...(i.path !== undefined ? { path: i.path as string } : {}),
-      ...(i.author !== undefined ? { author: i.author as string } : {}),
+      workspaceRoot: i['workspaceRoot'],
+      ...(i['n'] !== undefined ? { n: i['n'] as number } : {}),
+      ...(i['path'] !== undefined ? { path: i['path'] as string } : {}),
+      ...(i['author'] !== undefined ? { author: i['author'] as string } : {}),
     });
   },
   async execute(input): Promise<Result<GitLogOutput>> {
@@ -356,9 +356,9 @@ export const gitBlameTool: Tool<GitBlameInput, GitBlameOutput> = {
     if (!input || typeof input !== 'object')
       return err(new ToolValidationError({ message: 'invalid input' }));
     const i = input as Record<string, unknown>;
-    if (typeof i.workspaceRoot !== 'string' || typeof i.path !== 'string')
+    if (typeof i['workspaceRoot'] !== 'string' || typeof i['path'] !== 'string')
       return err(new ToolValidationError({ message: 'workspaceRoot and path required' }));
-    return ok({ workspaceRoot: i.workspaceRoot, path: i.path });
+    return ok({ workspaceRoot: i['workspaceRoot'], path: i['path'] });
   },
   async execute(input): Promise<Result<GitBlameOutput>> {
     const r = await runGit(['blame', '--line-porcelain', input.path], input.workspaceRoot);
@@ -420,9 +420,9 @@ export const gitShowTool: Tool<GitShowInput, GitShowOutput> = {
     if (!input || typeof input !== 'object')
       return err(new ToolValidationError({ message: 'invalid input' }));
     const i = input as Record<string, unknown>;
-    if (typeof i.workspaceRoot !== 'string' || typeof i.ref !== 'string')
+    if (typeof i['workspaceRoot'] !== 'string' || typeof i['ref'] !== 'string')
       return err(new ToolValidationError({ message: 'workspaceRoot and ref required' }));
-    return ok({ workspaceRoot: i.workspaceRoot, ref: i.ref });
+    return ok({ workspaceRoot: i['workspaceRoot'], ref: i['ref'] });
   },
   async execute(input): Promise<Result<GitShowOutput>> {
     const r = await runGit(['show', '--no-color', input.ref], input.workspaceRoot);
@@ -469,12 +469,12 @@ export const gitCommitTool: Tool<GitCommitInput, GitCommitOutput> = {
     if (!input || typeof input !== 'object')
       return err(new ToolValidationError({ message: 'invalid input' }));
     const i = input as Record<string, unknown>;
-    if (typeof i.workspaceRoot !== 'string' || typeof i.message !== 'string')
+    if (typeof i['workspaceRoot'] !== 'string' || typeof i['message'] !== 'string')
       return err(new ToolValidationError({ message: 'workspaceRoot and message required' }));
     return ok({
-      workspaceRoot: i.workspaceRoot,
-      message: i.message,
-      ...(i.paths !== undefined ? { paths: i.paths as string[] } : {}),
+      workspaceRoot: i['workspaceRoot'],
+      message: i['message'],
+      ...(i['paths'] !== undefined ? { paths: i['paths'] as string[] } : {}),
     });
   },
   async execute(input): Promise<Result<GitCommitOutput>> {
@@ -520,21 +520,21 @@ export const gitBranchTool: Tool<GitBranchInput, GitBranchOutput> = {
     if (!input || typeof input !== 'object')
       return err(new ToolValidationError({ message: 'invalid input' }));
     const i = input as Record<string, unknown>;
-    if (typeof i.workspaceRoot !== 'string')
+    if (typeof i['workspaceRoot'] !== 'string')
       return err(new ToolValidationError({ message: 'workspaceRoot required' }));
-    const action = i.action;
+    const action = i['action'];
     if (action !== 'list' && action !== 'create' && action !== 'switch' && action !== 'delete')
       return err(new ToolValidationError({ message: 'action must be list/create/switch/delete' }));
     if (
       (action === 'create' || action === 'switch' || action === 'delete') &&
-      typeof i.name !== 'string'
+      typeof i['name'] !== 'string'
     )
       return err(new ToolValidationError({ message: 'name required for create/switch/delete' }));
     return ok({
-      workspaceRoot: i.workspaceRoot,
+      workspaceRoot: i['workspaceRoot'],
       action,
-      ...(i.name !== undefined ? { name: i.name as string } : {}),
-      ...(i.startPoint !== undefined ? { startPoint: i.startPoint as string } : {}),
+      ...(i['name'] !== undefined ? { name: i['name'] as string } : {}),
+      ...(i['startPoint'] !== undefined ? { startPoint: i['startPoint'] as string } : {}),
     });
   },
   async execute(input): Promise<Result<GitBranchOutput>> {
@@ -592,16 +592,16 @@ export const gitStashTool: Tool<GitStashInput, GitStashOutput> = {
     if (!input || typeof input !== 'object')
       return err(new ToolValidationError({ message: 'invalid input' }));
     const i = input as Record<string, unknown>;
-    if (typeof i.workspaceRoot !== 'string')
+    if (typeof i['workspaceRoot'] !== 'string')
       return err(new ToolValidationError({ message: 'workspaceRoot required' }));
-    const action = i.action;
+    const action = i['action'];
     if (action !== 'push' && action !== 'pop' && action !== 'list' && action !== 'drop')
       return err(new ToolValidationError({ message: 'action must be push/pop/list/drop' }));
     return ok({
-      workspaceRoot: i.workspaceRoot,
+      workspaceRoot: i['workspaceRoot'],
       action,
-      ...(i.message !== undefined ? { message: i.message as string } : {}),
-      ...(i.stashId !== undefined ? { stashId: i.stashId as string } : {}),
+      ...(i['message'] !== undefined ? { message: i['message'] as string } : {}),
+      ...(i['stashId'] !== undefined ? { stashId: i['stashId'] as string } : {}),
     });
   },
   async execute(input): Promise<Result<GitStashOutput>> {

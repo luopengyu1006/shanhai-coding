@@ -41,12 +41,12 @@ export function defaultWellKnownPaths(platform: RgPlatform): string[] {
     'darwin-x64': ['/opt/homebrew/bin/rg', '/usr/local/bin/rg'],
     'darwin-arm64': ['/opt/homebrew/bin/rg', '/usr/local/bin/rg'],
     'win32-x64': [
-      `${process.env.LOCALAPPDATA ?? 'C:\\Users\\Default\\AppData\\Local'}\\shanhai\\bin\\${exe}`,
-      `${process.env.ProgramFiles ?? 'C:\\Program Files'}\\Ripgrep\\${exe}`,
+      `${process.env['LOCALAPPDATA'] ?? 'C:\\Users\\Default\\AppData\\Local'}\\shanhai\\bin\\${exe}`,
+      `${process.env['ProgramFiles'] ?? 'C:\\Program Files'}\\Ripgrep\\${exe}`,
     ],
     'win32-arm64': [
-      `${process.env.LOCALAPPDATA ?? 'C:\\Users\\Default\\AppData\\Local'}\\shanhai\\bin\\${exe}`,
-      `${process.env.ProgramFiles ?? 'C:\\Program Files'}\\Ripgrep\\${exe}`,
+      `${process.env['LOCALAPPDATA'] ?? 'C:\\Users\\Default\\AppData\\Local'}\\shanhai\\bin\\${exe}`,
+      `${process.env['ProgramFiles'] ?? 'C:\\Program Files'}\\Ripgrep\\${exe}`,
     ],
   };
   return candidates[platform];

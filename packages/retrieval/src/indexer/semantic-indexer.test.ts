@@ -232,7 +232,7 @@ describe('SemanticIndexer (M3-04 §5.6.2/§5.6.4/§16.2/§19)', () => {
         expect(r.error).toBeInstanceOf(IndexBackendMismatchError);
         // §5.6.4「切换后端后旧库被拒并要求显式重建」
         const details = r.error.details as Record<string, unknown>;
-        expect(details.action).toBe('rebuild_index');
+        expect(details['action']).toBe('rebuild_index');
       }
     });
 
@@ -447,7 +447,7 @@ describe('SemanticIndexer end-to-end switching backend (M3-04 §5.6.4)', () => {
       expect(r.error).toBeInstanceOf(IndexBackendMismatchError);
       // §5.6.4 action = 'rebuild_index'：强制用户显式重建
       const details = r.error.details as Record<string, unknown>;
-      expect(details.action).toBe('rebuild_index');
+      expect(details['action']).toBe('rebuild_index');
     }
   });
 });

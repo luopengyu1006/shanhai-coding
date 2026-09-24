@@ -171,15 +171,15 @@ export const memoryRecallTool: Tool<MemoryRecallInput, MemoryRecallOutput> = {
     if (!input || typeof input !== 'object')
       return err(new ToolValidationError({ message: 'invalid input' }));
     const i = input as Record<string, unknown>;
-    if (typeof i.text !== 'string')
+    if (typeof i['text'] !== 'string')
       return err(new ToolValidationError({ message: 'text required' }));
     return ok({
-      text: i.text as string,
-      ...(i.layer !== undefined ? { layer: i.layer as MemoryLayer[] } : {}),
-      ...(i.kind !== undefined ? { kind: i.kind as MemoryKind[] } : {}),
-      ...(i.status !== undefined ? { status: i.status as MemoryStatus[] } : {}),
-      ...(i.limit !== undefined ? { limit: i.limit as number } : {}),
-      ...(i.minConfidence !== undefined ? { minConfidence: i.minConfidence as number } : {}),
+      text: i['text'] as string,
+      ...(i['layer'] !== undefined ? { layer: i['layer'] as MemoryLayer[] } : {}),
+      ...(i['kind'] !== undefined ? { kind: i['kind'] as MemoryKind[] } : {}),
+      ...(i['status'] !== undefined ? { status: i['status'] as MemoryStatus[] } : {}),
+      ...(i['limit'] !== undefined ? { limit: i['limit'] as number } : {}),
+      ...(i['minConfidence'] !== undefined ? { minConfidence: i['minConfidence'] as number } : {}),
     });
   },
   async execute(input, ctx): Promise<Result<MemoryRecallOutput>> {
@@ -251,25 +251,25 @@ export const memoryWriteTool: Tool<MemoryWriteToolInput, MemoryWriteToolOutput> 
     if (!input || typeof input !== 'object')
       return err(new ToolValidationError({ message: 'invalid input' }));
     const i = input as Record<string, unknown>;
-    if (typeof i.layer !== 'string')
+    if (typeof i['layer'] !== 'string')
       return err(new ToolValidationError({ message: 'layer required' }));
-    if (typeof i.kind !== 'string')
+    if (typeof i['kind'] !== 'string')
       return err(new ToolValidationError({ message: 'kind required' }));
-    if (typeof i.content !== 'string')
+    if (typeof i['content'] !== 'string')
       return err(new ToolValidationError({ message: 'content required' }));
-    const contentVal = i.content as string;
+    const contentVal = i['content'] as string;
     if (contentVal.length === 0)
       return err(new ToolValidationError({ message: 'content cannot be empty' }));
     if (contentVal.length > 300)
       return err(new ToolValidationError({ message: 'content exceeds 300 chars' }));
     return ok({
-      layer: i.layer as MemoryLayer,
-      kind: i.kind as MemoryKind,
+      layer: i['layer'] as MemoryLayer,
+      kind: i['kind'] as MemoryKind,
       content: contentVal,
-      ...(i.detail !== undefined ? { detail: i.detail as string } : {}),
-      ...(i.confidence !== undefined ? { confidence: i.confidence as number } : {}),
-      ...(i.scope !== undefined ? { scope: i.scope as MemoryScope } : {}),
-      ...(i.tags !== undefined ? { tags: i.tags as string[] } : {}),
+      ...(i['detail'] !== undefined ? { detail: i['detail'] as string } : {}),
+      ...(i['confidence'] !== undefined ? { confidence: i['confidence'] as number } : {}),
+      ...(i['scope'] !== undefined ? { scope: i['scope'] as MemoryScope } : {}),
+      ...(i['tags'] !== undefined ? { tags: i['tags'] as string[] } : {}),
     });
   },
   async execute(input, ctx): Promise<Result<MemoryWriteToolOutput>> {
@@ -328,11 +328,11 @@ export const memoryListTool: Tool<MemoryListInput, MemoryListOutput> = {
       return err(new ToolValidationError({ message: 'invalid input' }));
     const i = input as Record<string, unknown>;
     return ok({
-      ...(i.layer !== undefined ? { layer: i.layer as MemoryLayer[] } : {}),
-      ...(i.kind !== undefined ? { kind: i.kind as MemoryKind[] } : {}),
-      ...(i.status !== undefined ? { status: i.status as MemoryStatus[] } : {}),
-      ...(i.searchText !== undefined ? { searchText: i.searchText as string } : {}),
-      ...(i.limit !== undefined ? { limit: i.limit as number } : {}),
+      ...(i['layer'] !== undefined ? { layer: i['layer'] as MemoryLayer[] } : {}),
+      ...(i['kind'] !== undefined ? { kind: i['kind'] as MemoryKind[] } : {}),
+      ...(i['status'] !== undefined ? { status: i['status'] as MemoryStatus[] } : {}),
+      ...(i['searchText'] !== undefined ? { searchText: i['searchText'] as string } : {}),
+      ...(i['limit'] !== undefined ? { limit: i['limit'] as number } : {}),
     });
   },
   execute(input, ctx): Promise<Result<MemoryListOutput>> {
@@ -396,14 +396,15 @@ export const memoryUpdateTool: Tool<MemoryUpdateInput, { entryId: MemoryId }> = 
     if (!input || typeof input !== 'object')
       return err(new ToolValidationError({ message: 'invalid input' }));
     const i = input as Record<string, unknown>;
-    if (typeof i.id !== 'string') return err(new ToolValidationError({ message: 'id required' }));
+    if (typeof i['id'] !== 'string')
+      return err(new ToolValidationError({ message: 'id required' }));
     return ok({
-      id: i.id as MemoryId,
-      ...(i.content !== undefined ? { content: i.content as string } : {}),
-      ...(i.detail !== undefined ? { detail: i.detail as string } : {}),
-      ...(i.status !== undefined ? { status: i.status as MemoryStatus } : {}),
-      ...(i.confidence !== undefined ? { confidence: i.confidence as number } : {}),
-      ...(i.tags !== undefined ? { tags: i.tags as string[] } : {}),
+      id: i['id'] as MemoryId,
+      ...(i['content'] !== undefined ? { content: i['content'] as string } : {}),
+      ...(i['detail'] !== undefined ? { detail: i['detail'] as string } : {}),
+      ...(i['status'] !== undefined ? { status: i['status'] as MemoryStatus } : {}),
+      ...(i['confidence'] !== undefined ? { confidence: i['confidence'] as number } : {}),
+      ...(i['tags'] !== undefined ? { tags: i['tags'] as string[] } : {}),
     });
   },
   async execute(input, ctx): Promise<Result<{ entryId: MemoryId }>> {
@@ -440,8 +441,9 @@ export const memoryRemoveTool: Tool<MemoryIdInput, { removed: true }> = {
     if (!input || typeof input !== 'object')
       return err(new ToolValidationError({ message: 'invalid input' }));
     const i = input as Record<string, unknown>;
-    if (typeof i.id !== 'string') return err(new ToolValidationError({ message: 'id required' }));
-    return ok({ id: i.id as MemoryId });
+    if (typeof i['id'] !== 'string')
+      return err(new ToolValidationError({ message: 'id required' }));
+    return ok({ id: i['id'] as MemoryId });
   },
   async execute(input, ctx): Promise<Result<{ removed: true }>> {
     const svc = getMemoryService(ctx);
@@ -471,8 +473,9 @@ export const memoryPromoteTool: Tool<MemoryIdInput, { entryId: MemoryId }> = {
     if (!input || typeof input !== 'object')
       return err(new ToolValidationError({ message: 'invalid input' }));
     const i = input as Record<string, unknown>;
-    if (typeof i.id !== 'string') return err(new ToolValidationError({ message: 'id required' }));
-    return ok({ id: i.id as MemoryId });
+    if (typeof i['id'] !== 'string')
+      return err(new ToolValidationError({ message: 'id required' }));
+    return ok({ id: i['id'] as MemoryId });
   },
   async execute(input, ctx): Promise<Result<{ entryId: MemoryId }>> {
     const svc = getMemoryService(ctx);
@@ -502,8 +505,9 @@ export const memoryRejectTool: Tool<MemoryIdInput, { entryId: MemoryId }> = {
     if (!input || typeof input !== 'object')
       return err(new ToolValidationError({ message: 'invalid input' }));
     const i = input as Record<string, unknown>;
-    if (typeof i.id !== 'string') return err(new ToolValidationError({ message: 'id required' }));
-    return ok({ id: i.id as MemoryId });
+    if (typeof i['id'] !== 'string')
+      return err(new ToolValidationError({ message: 'id required' }));
+    return ok({ id: i['id'] as MemoryId });
   },
   async execute(input, ctx): Promise<Result<{ entryId: MemoryId }>> {
     const svc = getMemoryService(ctx);
@@ -533,8 +537,9 @@ export const memoryPinTool: Tool<MemoryIdInput, { entryId: MemoryId }> = {
     if (!input || typeof input !== 'object')
       return err(new ToolValidationError({ message: 'invalid input' }));
     const i = input as Record<string, unknown>;
-    if (typeof i.id !== 'string') return err(new ToolValidationError({ message: 'id required' }));
-    return ok({ id: i.id as MemoryId });
+    if (typeof i['id'] !== 'string')
+      return err(new ToolValidationError({ message: 'id required' }));
+    return ok({ id: i['id'] as MemoryId });
   },
   async execute(input, ctx): Promise<Result<{ entryId: MemoryId }>> {
     const svc = getMemoryService(ctx);
@@ -564,8 +569,9 @@ export const memoryArchiveTool: Tool<MemoryIdInput, { entryId: MemoryId }> = {
     if (!input || typeof input !== 'object')
       return err(new ToolValidationError({ message: 'invalid input' }));
     const i = input as Record<string, unknown>;
-    if (typeof i.id !== 'string') return err(new ToolValidationError({ message: 'id required' }));
-    return ok({ id: i.id as MemoryId });
+    if (typeof i['id'] !== 'string')
+      return err(new ToolValidationError({ message: 'id required' }));
+    return ok({ id: i['id'] as MemoryId });
   },
   async execute(input, ctx): Promise<Result<{ entryId: MemoryId }>> {
     const svc = getMemoryService(ctx);

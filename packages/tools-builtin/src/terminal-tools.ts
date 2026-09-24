@@ -125,14 +125,14 @@ export const terminalCreateTool: Tool<TerminalCreateInput, TerminalCreateOutput>
     if (!input || typeof input !== 'object')
       return err(new ToolValidationError({ message: 'invalid input' }));
     const i = input as Record<string, unknown>;
-    if (typeof i.command !== 'string')
+    if (typeof i['command'] !== 'string')
       return err(new ToolValidationError({ message: 'command required' }));
     return ok({
-      command: i.command,
-      ...(i.cwd !== undefined ? { cwd: i.cwd as string } : {}),
-      ...(i.env !== undefined ? { env: i.env as Record<string, string> } : {}),
-      ...(i.cols !== undefined ? { cols: i.cols as number } : {}),
-      ...(i.rows !== undefined ? { rows: i.rows as number } : {}),
+      command: i['command'],
+      ...(i['cwd'] !== undefined ? { cwd: i['cwd'] as string } : {}),
+      ...(i['env'] !== undefined ? { env: i['env'] as Record<string, string> } : {}),
+      ...(i['cols'] !== undefined ? { cols: i['cols'] as number } : {}),
+      ...(i['rows'] !== undefined ? { rows: i['rows'] as number } : {}),
     });
   },
   async execute(input, ctx): Promise<Result<TerminalCreateOutput>> {
@@ -191,9 +191,9 @@ export const terminalSendTool: Tool<TerminalSendInput, TerminalSendOutput> = {
     if (!input || typeof input !== 'object')
       return err(new ToolValidationError({ message: 'invalid input' }));
     const i = input as Record<string, unknown>;
-    if (typeof i.terminalId !== 'string' || typeof i.data !== 'string')
+    if (typeof i['terminalId'] !== 'string' || typeof i['data'] !== 'string')
       return err(new ToolValidationError({ message: 'terminalId and data required' }));
-    return ok({ terminalId: i.terminalId, data: i.data });
+    return ok({ terminalId: i['terminalId'], data: i['data'] });
   },
   async execute(input, ctx): Promise<Result<TerminalSendOutput>> {
     const reg = registryOf(ctx);
@@ -234,13 +234,13 @@ export const terminalReadTool: Tool<TerminalReadInput, TerminalReadOutput> = {
     if (!input || typeof input !== 'object')
       return err(new ToolValidationError({ message: 'invalid input' }));
     const i = input as Record<string, unknown>;
-    if (typeof i.terminalId !== 'string')
+    if (typeof i['terminalId'] !== 'string')
       return err(new ToolValidationError({ message: 'terminalId required' }));
     return ok({
-      terminalId: i.terminalId,
-      outputPriority: (i.outputPriority as TerminalReadInput['outputPriority']) ?? 'bottom',
-      skipCharCount: (i.skipCharCount as number | undefined) ?? 0,
-      ...(i.filter !== undefined ? { filter: i.filter as string } : {}),
+      terminalId: i['terminalId'],
+      outputPriority: (i['outputPriority'] as TerminalReadInput['outputPriority']) ?? 'bottom',
+      skipCharCount: (i['skipCharCount'] as number | undefined) ?? 0,
+      ...(i['filter'] !== undefined ? { filter: i['filter'] as string } : {}),
     });
   },
   async execute(input, ctx): Promise<Result<TerminalReadOutput>> {
@@ -300,9 +300,9 @@ export const terminalStatusTool: Tool<TerminalStatusInput, TerminalStatusOutput>
     if (!input || typeof input !== 'object')
       return err(new ToolValidationError({ message: 'invalid input' }));
     const i = input as Record<string, unknown>;
-    if (typeof i.terminalId !== 'string')
+    if (typeof i['terminalId'] !== 'string')
       return err(new ToolValidationError({ message: 'terminalId required' }));
-    return ok({ terminalId: i.terminalId });
+    return ok({ terminalId: i['terminalId'] });
   },
   async execute(input, ctx): Promise<Result<TerminalStatusOutput>> {
     const reg = registryOf(ctx);
@@ -339,11 +339,11 @@ export const terminalKillTool: Tool<TerminalKillInput, TerminalKillOutput> = {
     if (!input || typeof input !== 'object')
       return err(new ToolValidationError({ message: 'invalid input' }));
     const i = input as Record<string, unknown>;
-    if (typeof i.terminalId !== 'string')
+    if (typeof i['terminalId'] !== 'string')
       return err(new ToolValidationError({ message: 'terminalId required' }));
     return ok({
-      terminalId: i.terminalId,
-      signal: (i.signal as TerminalKillInput['signal']) ?? 'SIGTERM',
+      terminalId: i['terminalId'],
+      signal: (i['signal'] as TerminalKillInput['signal']) ?? 'SIGTERM',
     });
   },
   async execute(input, ctx): Promise<Result<TerminalKillOutput>> {

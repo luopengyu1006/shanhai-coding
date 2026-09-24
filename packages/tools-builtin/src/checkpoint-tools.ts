@@ -201,9 +201,9 @@ export const checkpointCreateTool: Tool<CheckpointCreateInput, CheckpointCreateO
       return err(new ToolValidationError({ message: 'invalid input' }));
     const i = input as Record<string, unknown>;
     return ok({
-      ...(i.reason !== undefined ? { reason: i.reason as CheckpointReason } : {}),
-      ...(i.paths !== undefined ? { paths: i.paths as string[] } : {}),
-      ...(i.note !== undefined ? { note: i.note as string } : {}),
+      ...(i['reason'] !== undefined ? { reason: i['reason'] as CheckpointReason } : {}),
+      ...(i['paths'] !== undefined ? { paths: i['paths'] as string[] } : {}),
+      ...(i['note'] !== undefined ? { note: i['note'] as string } : {}),
     });
   },
   async execute(input, ctx): Promise<Result<CheckpointCreateOutput>> {
@@ -262,8 +262,8 @@ export const checkpointListTool: Tool<CheckpointListInput, CheckpointListOutput>
       return err(new ToolValidationError({ message: 'invalid input' }));
     const i = input as Record<string, unknown>;
     return ok({
-      ...(i.limit !== undefined ? { limit: i.limit as number } : {}),
-      ...(i.reason !== undefined ? { reason: i.reason as CheckpointReason[] } : {}),
+      ...(i['limit'] !== undefined ? { limit: i['limit'] as number } : {}),
+      ...(i['reason'] !== undefined ? { reason: i['reason'] as CheckpointReason[] } : {}),
     });
   },
   async execute(input, ctx): Promise<Result<CheckpointListOutput>> {
@@ -324,13 +324,13 @@ export const checkpointRestoreTool: Tool<CheckpointRestoreInput, CheckpointResto
     if (!input || typeof input !== 'object')
       return err(new ToolValidationError({ message: 'invalid input' }));
     const i = input as Record<string, unknown>;
-    if (typeof i.checkpointId !== 'string')
+    if (typeof i['checkpointId'] !== 'string')
       return err(new ToolValidationError({ message: 'checkpointId required' }));
     return ok({
-      checkpointId: i.checkpointId as CheckpointId,
-      ...(i.paths !== undefined ? { paths: i.paths as string[] } : {}),
-      ...(i.dryRun !== undefined ? { dryRun: i.dryRun as boolean } : {}),
-      ...(i.confirm !== undefined ? { confirm: i.confirm as boolean } : {}),
+      checkpointId: i['checkpointId'] as CheckpointId,
+      ...(i['paths'] !== undefined ? { paths: i['paths'] as string[] } : {}),
+      ...(i['dryRun'] !== undefined ? { dryRun: i['dryRun'] as boolean } : {}),
+      ...(i['confirm'] !== undefined ? { confirm: i['confirm'] as boolean } : {}),
     });
   },
   async execute(input, ctx): Promise<Result<CheckpointRestoreOutput>> {
@@ -391,13 +391,15 @@ export const checkpointDiffTool: Tool<CheckpointDiffInput, CheckpointDiffOutput>
     if (!input || typeof input !== 'object')
       return err(new ToolValidationError({ message: 'invalid input' }));
     const i = input as Record<string, unknown>;
-    if (typeof i.from !== 'string')
+    if (typeof i['from'] !== 'string')
       return err(new ToolValidationError({ message: 'from required' }));
     return ok({
-      from: i.from as CheckpointId,
-      ...(i.to !== undefined ? { to: i.to as CheckpointId } : {}),
-      ...(i.pathFilter !== undefined ? { pathFilter: i.pathFilter as string } : {}),
-      ...(i.includeUnified !== undefined ? { includeUnified: i.includeUnified as boolean } : {}),
+      from: i['from'] as CheckpointId,
+      ...(i['to'] !== undefined ? { to: i['to'] as CheckpointId } : {}),
+      ...(i['pathFilter'] !== undefined ? { pathFilter: i['pathFilter'] as string } : {}),
+      ...(i['includeUnified'] !== undefined
+        ? { includeUnified: i['includeUnified'] as boolean }
+        : {}),
     });
   },
   async execute(input, ctx): Promise<Result<CheckpointDiffOutput>> {
