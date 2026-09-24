@@ -5,7 +5,7 @@ export default mergeConfig(
   sharedTestConfig(),
   defineConfig({
     test: {
-      include: ['check-boundaries.test.ts'],
+      include: ['*.test.ts'],
       environment: 'node',
     },
   }),

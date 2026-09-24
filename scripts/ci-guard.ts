@@ -7,9 +7,10 @@
 // 三条守卫必须用 Node 实现，§3.3 明确禁止裸用 PS 5.1 Get-Content（GBK 解码使正则匹配静默失真）。
 
 import { execFileSync } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { dirname, extname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isMainModule } from './is-main-module';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -69,7 +70,14 @@ export function guardPnpmConfig(): GuardResult {
   const details: string[] = [];
   let stdout = '';
   try {
-    stdout = execFileSync('pnpm', ['config', 'list', '--json'], { cwd: ROOT, encoding: 'utf-8' });
+    // 正确性论证：Windows 下 pnpm 是 .cmd 垫片，execFileSync 直接 spawn 会 ENOENT；
+    // 而 Node >= 20.12 出于 CVE-2024-27980 又禁止无 shell 地 spawn .bat/.cmd（EINVAL）。
+    // 故仅在 win32 走 shell，且参数全为静态字面量，不存在注入面。
+    stdout = execFileSync('pnpm', ['config', 'list', '--json'], {
+      cwd: ROOT,
+      encoding: 'utf-8',
+      shell: process.platform === 'win32',
+    });
   } catch (e) {
     return {
       name: 'pnpm-config-effective',
@@ -147,9 +155,7 @@ export function runAllGuards(): AllGuards {
   };
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
-  const statSyncHit = statSync;
-  void statSyncHit;
+if (isMainModule(import.meta.url, process.argv[1])) {
   const result = runAllGuards();
   for (const g of [result.noNpmrc, result.pnpmConfig, result.encoding]) {
     for (const d of g.details) {

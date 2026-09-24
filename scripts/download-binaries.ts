@@ -4,7 +4,8 @@
 // 真实下载放在 M6 与 ripgrep 资源打包同步，避免将 github releases 写入 §15.5
 // 隐私断言白名单。运行此脚本会明确报 "not yet implemented"。
 
-import { err, InternalError, ok, type Result } from '@shanhai/contracts';
+import { err, InternalError, type Result } from '@shanhai/contracts';
+import { isMainModule } from './is-main-module';
 
 export interface DownloadRequest {
   url: string;
@@ -36,6 +37,7 @@ export function buildManifestEntry(req: DownloadRequest): {
   return { url: req.url, sha256: req.expectedSha256, dest: req.destPath };
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
-  const _r = ok({ status: 'noop', reason: 'M0-14: skeleton only' });
+if (isMainModule(import.meta.url, process.argv[1])) {
+  console.error('download-binaries: not yet implemented（M0-14 骨架，真实下载见 M6-02 / M6-03）');
+  process.exit(1);
 }

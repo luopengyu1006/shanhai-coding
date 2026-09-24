@@ -15,10 +15,13 @@
 | 时间 (UTC) | 任务 | 包 | 状态 | 结果 |
 |---|---|---|---|---|
 | 2026-09-24T16:23:40.293Z | `AUDIT-01` | docs + all | done | 文档 vs 代码全量校真：实测门禁基线（lint 84 errors / typecheck 728 个去重错误 / test 293 失败）+ 7 类根因分类 + 2 处「假绿」门禁 + 9 处「已勾选但为 stub」+ 4 个包 barrel 导出缺失 + renderer 测试 0 执行 + 文档不一致清单 + P0~P3 修复顺序 |
+| 2026-09-24T17:05:00.000Z | `FIX-01` | scripts + contracts + kernel + plugins + telemetry + root | done | **P0 全部 6 项完成**：`git init` + 干净基线 commit `1f1717c`（177 个源文件剥离 BOM、52 个临时产物归档、`.gitignore` 补三条规则）；3 处入口守卫改用新的可测 `isMainModule`（附 14 个跨平台用例）；2 处语法错误修复；RC-1 barrel 自引用修复；`ALLOWED_DEPS` 按 §3.2 放宽 desktop/retrieval；`telemetry` 补 `eval` script。**额外发现并修复 4 处**：`ci-guard` 的 `spawnSync pnpm ENOENT`、`scripts/vitest.config.ts` 漏跑 `ci-guard.test.ts`、185 个文件的 BOM、`check-boundaries.test.ts` 改为棘轮断言。typecheck 728 → **683**，test 用例失败 293 → **217**、通过 515 → **615**。详见 §10 |
 
 **核心结论**：本文件与 `SPEC.md` §19 记录的任务完成度**显著领先于代码的真实可构建状态**。`pnpm verify` 当前在第一步（lint）即失败，§0.5 DoD 第 1 条（`pnpm verify` 全绿）对所有已勾选任务卡均不成立。后续任何新任务卡都必须在本节记录的基线之上开工，**不得再沿用历史流水中「typecheck EXIT=0（12 包全过）」的结论**。
 
 ### 1. 门禁实测基线（可复现）
+
+> **⚠ 本表是 `FIX-01`（P0）执行前的基线，其中 `ci:guard` / `check:boundaries` / `typecheck` / `test` / `eval` / BOM / git 七项已被 P0 改变。最新数字见 §10.1 的前后对比表。** 保留本表是为了让「改善幅度」可核验。
 
 环境：Windows / node v22.22.3 / pnpm 11.17.0，采集时间 2026-09-24T16:23Z。
 
@@ -154,16 +157,16 @@ Error: Cannot find module './main.ts' imported from .../apps/renderer/src/main.t
 
 > 原则：**先恢复门禁可信，再恢复构建，最后才谈新功能**。在 `pnpm verify` 转绿之前不接任何新任务卡（§0.5 DoD 第 1 条 + §21.3「`pnpm verify` 非全绿阻断」）。每完成一档，把本节 §1 的基线表数字更新一次，形成单调递减曲线。
 
-**P0 · 让门禁说真话（6 处改动，必须最先做，否则后续所有「绿色」都不可信）**
+**P0 · 让门禁说真话 —— ✅ 已于 `FIX-01` 全部完成，执行结果见 §10**
 
-1. `git init` + 首次提交，建立回滚安全网；同时清理根目录 9 个临时 `.txt`（173 KB）与 40 余个 `*.log`，并补 `.gitignore`（根目录 `*.txt` 与 `tmp-*` 前缀）。
-2. 修 3 处入口守卫（`check-boundaries.ts:190` / `ci-guard.ts:150` / `download-binaries.ts:39`）→ `pathToFileURL(process.argv[1]).href === import.meta.url`。
-3. 修 2 处语法错误（RC-5）：`hook-registry.ts:40` 补全或删除悬空 `else`；`memory-secret-scanner.ts:64` 把 `(?i)` 移到正则 flag。
-4. 修 RC-1：`contracts/src/utils/index.ts:1` 的 `'./index.ts'` → `'./uuid.ts'`（一行消解 ≥ 100 处错误）。
-5. 裁决 `QQ-0005`（`ALLOWED_DEPS` 与 §3.2 对齐方式），随后让 `pnpm check:boundaries` **真实**转绿（先解开 `telemetry ↔ kernel` 循环）。
-6. 修 `pnpm eval`：给 `packages/telemetry/package.json` 补 `eval` script。
+1. ✅ `git init` + 基线 commit `1f1717c`；根目录 9 个 `.txt`（173 KB）+ 43 个 `.log` 移入 `tmp/archive-20260924/`（未删除）；`.gitignore` 补 `/tmp-*`、`/*.txt`、`/*.log`。**附带发现并清零 185 个文件的 UTF-8 BOM**（见 §10.3）。
+2. ✅ 3 处入口守卫改用新的可测函数 `isMainModule()`（`scripts/is-main-module.ts`），而非就地写 `pathToFileURL(...)` —— 抽成函数才能被单测覆盖，附 14 个跨平台用例。**附带修掉 `ci-guard` 在 Windows 上的 `spawnSync pnpm ENOENT`**（见 §10.3）。
+3. ✅ 2 处语法错误（RC-5）已修：`hook-registry.ts` 悬空 `else` → `else console.warn(prefix, msg)`；`memory-secret-scanner.ts` 的 `(?i)` → `/.../gi`。TS1109 / TS1005 归零。
+4. ✅ RC-1 已修（`'./index.ts'` → `'./uuid.ts'`）。**实测消解 45 处（TS2724 52→10），低于原估的「≥100 处」**——原估把 TS2305/TS2304 中「符号根本不在 contracts」的部分误算进来了，那部分属 RC-2，需逐文件改 import 来源。
+5. ⚠️ 已按人类裁决（「只让门禁说真话」）执行：`ALLOWED_DEPS` 按 §3.2 放宽 `desktop`（+storage/guard/kernel）与 `retrieval`（+storage），违规由 17 条降到 **13 条并如实报红**；`telemetry ↔ kernel` 真循环**本轮不解**，13 条已锁进 `check-boundaries.test.ts` 的棘轮基线。`pnpm check:boundaries` 因此仍为退出码 1，属预期。
+6. ✅ `packages/telemetry/package.json` 补 `"eval": "vitest run src/eval"`；`pnpm eval` 不再报 `Missing script`，改为真实执行并如实失败（eval runner 依赖链尚不编译）。
 
-**P1 · 恢复类型检查（728 → 0）**
+**P1 · 恢复类型检查（683 → 0）**
 
 按 RC-6（2）→ RC-2（278）→ RC-4（33）→ RC-3（300）→ RC-7（113）推进。RC-2 建议先按「符号真实归属」建一张映射表再批量改（本次审计已给出主要映射，见 §2 RC-2 行）；**注意 `dist/*.d.ts` 不能作为还原参照**（见 §7 最后一行：`dist/registry.d.ts` 与损坏的 `src/registry.ts` 错位方式完全一致）。`desktop/src/main/main.ts` 的 4 个安全常量应按 §11.7 改回 `from './window-security.ts'`。RC-3 数量最大但最机械，可复用 `scripts/fix-ts4111-v2.ts`，但每处须确认是把 `Record<string, unknown>` 换成具名 Row 类型（推荐）还是改 `['x']` 下标访问。
 
@@ -174,6 +177,82 @@ Error: Cannot find module './main.ts' imported from .../apps/renderer/src/main.t
 **P3 · 补 barrel 导出 + 拆掉假 stub**
 
 `kernel` 8 个模块 / `retrieval` 2 个 / `tools-builtin` 4 个 / `telemetry` 1 个补入各自 `index.ts`；`ApiEmbeddingAdapter` 与 `RgAdapter` 两个假实现**要么接真、要么把 §19 对应卡回退为未勾选**（不允许继续以 done 状态存在）；`todo_write` 从模块级 `Map` 迁到 storage 的 TodoStore。
+
+### 10. P0 执行结果（`FIX-01`，2026-09-24）
+
+人类裁决：`QQ-0005` 选「只让门禁说真话」；P0 第 1 项选「init + 清理 + 提交基线」。
+
+#### 10.1 前后对比（同命令、同口径）
+
+| 指标 | P0 前 | P0 后 | Δ |
+|---|---|---|---|
+| `pnpm ci:guard` | 退出码 0，**主逻辑从未执行**（假绿） | 退出码 **0，三条守卫全部真实执行**并通过；已反向验证 | 从「不可信」变为「可信」 |
+| `pnpm check:boundaries` | 退出码 0，**主逻辑从未执行**（假绿，掩盖 17 条违规） | 退出码 **1**，如实报出 **13 条**违规（`telemetry` 12 + `retrieval → providers` 1） | 从「不可信」变为「可信且诚实报红」 |
+| `pnpm -r --no-bail --filter "./packages/**" typecheck` | 728 个去重错误 | **683** | **−45** |
+| `pnpm -r --no-bail test`（测试文件 ✗/✓） | 80 / 10 | **73 / 17** | −7 / +7 |
+| `pnpm -r --no-bail test`（用例 ✗/✓） | 293 / 515 | **217 / 615** | **−76 / +100** |
+| `pnpm lint` | 84 errors + 14 warnings / 325 files | 84 errors + 14 warnings / **327** files | 错误数不变（新增 2 文件零告警） |
+| `pnpm eval` | 必失败：`Missing script: eval` | script 存在并真实执行 vitest（因 eval runner 依赖链不编译而失败，属**诚实的红**） | 从「脚本缺失」变为「真实状态」 |
+| 语法错误（TS1109 / TS1005） | 2 | **0** | 两个文件恢复可解析 |
+| UTF-8 BOM 文件 | **185**（其中 177 个 `.ts/.tsx` 源文件） | **0** | 全仓库清零 |
+| CRLF 文件 | 8（均为根目录临时 `.txt`） | **0** | 清零 |
+| `git` | 未 init，无任何回滚能力 | 已 init，基线 commit **`1f1717c`**（347 文件，不含 node_modules/dist/tmp/tsbuildinfo） | 安全网建立 |
+| 根目录临时产物 | 9 个 `.txt` + 43 个 `.log` | **0**（52 个全部移入 `tmp/archive-20260924/`，未删除，可还原） | 清零 |
+
+按包 typecheck 变化：`kernel` 151→**120**、`tools-builtin` 309→**304**、`storage` 95→**92**、`providers` 43→**39**、`telemetry` 17→**15**、`desktop` 21→**20**、`plugins` 1→**2**（原语法错误掩盖了后续错误，解析恢复后暴露）、其余不变。
+
+按错误码变化：`TS2724` 52→**10**（RC-1 修复直接命中 `asXxxId` 家族）、`TS1109`/`TS1005` 2→**0**、`TS2305` 122→**121**；`TS4111` 300、`TS2304` 104、`TS1361` 33 等**未动**（属 P1 范围）。
+
+按用例变化最显著的包：`tools-builtin` 16✗/1✓ → **1✗/16✓**、`kernel` 159✗/243✓ → **118✗/308✓**、`providers` 22✗/59✓ → **8✗/73✓**、`storage` 9✗/1✓ → **3✗/7✓**。`apps/renderer` 仍为 6✗/0✓、**0 个用例执行**（`.ts`/`.tsx` 扩展名问题属 P2）。
+
+#### 10.2 改动清单（11 个文件：9 改 + 2 新）
+
+| 文件 | 改动 |
+|---|---|
+| **新增** `scripts/is-main-module.ts` | 抽出可测的 `isMainModule(importMetaUrl, argv1, platform)`：`fileURLToPath` + `resolve` 双向归一化，Windows/macOS 下大小写不敏感比对，并保留 `pathToFileURL` 兜底路径 |
+| **新增** `scripts/is-main-module.test.ts` | 14 个用例：宿主原生路径 4 + 退化输入 4 + **宿主无关的旧写法反证 3** + POSIX 形态 5（`describe.runIf(!IS_WIN)`，Windows 上 skip）。实测 18 passed / 5 skipped |
+| `scripts/check-boundaries.ts` | 入口守卫 → `isMainModule(...)`；`ALLOWED_DEPS` 按 §3.2 放宽 `desktop: +storage/guard/kernel`、`retrieval: +storage` |
+| `scripts/ci-guard.ts` | 入口守卫 → `isMainModule(...)`；删除 `statSyncHit` 死代码与 `statSync` 导入；`execFileSync('pnpm', ...)` 补 `shell: process.platform === 'win32'` |
+| `scripts/download-binaries.ts` | 入口守卫 → `isMainModule(...)`；原死代码 `const _r = ok(...)` 改为按文件头注释所述真实输出 `not yet implemented` 并 `exit 1`；移除未用的 `ok` 导入 |
+| `scripts/vitest.config.ts` | `include: ['check-boundaries.test.ts']` → `['*.test.ts']`（此前 **`ci-guard.test.ts` 从未被执行**；改后 3 个文件全跑，`ci-guard` 3 个用例通过） |
+| `scripts/check-boundaries.test.ts` | 由「零违规」断言改为**棘轮**断言（4 个用例）：①不得出现基线外新违规；②总数只减不增；③基线清单不得含已修好的陈旧条目（防止棘轮松弛）；④`renderer` 违规单独断言为零（§3.2 严重缺陷） |
+| `packages/contracts/src/utils/index.ts` | **RC-1**：`export * from './index.ts'`（自引用）→ `'./uuid.ts'` |
+| `packages/plugins/src/hook-registry.ts` | **RC-5**：`log()` 的悬空 `else` 补为 `else console.warn(prefix, msg)`（level 已在前缀中保留，且只用 Biome `allow` 放行的 `error`/`warn`） |
+| `packages/kernel/src/memory/memory-secret-scanner.ts` | **RC-5**：`generic_kv` 正则的 JS 非法内联标志 `(?i)` 移到 flag 位 → `/.../gi` |
+| `packages/telemetry/package.json` | 补 `"eval": "vitest run src/eval"`（root `pnpm eval` 此前必失败于 `Missing script`） |
+| `.gitignore`（已随基线 commit 入库） | 补 `/tmp-*`、`/*.txt`、`/*.log` 三条**仅根目录**规则，不影响 `docs/**` 与各包内正常文件 |
+
+#### 10.3 P0 期间新发现的 4 处问题（原审计未覆盖）
+
+| # | 问题 | 处置 |
+|---|---|---|
+| 1 | **185 个文件带 UTF-8 BOM**（177 个是 `.ts/.tsx` 源文件，8 个是根目录临时 `.txt`），直接违反 §3.3 与 `M0-16` 第三条守卫断言。历史上「BOM/CRLF sweep 0 violating files（whole repo）」的记录**与事实相反** | 用 Node 脚本按字节剥离（`subarray(3)`），复验 346 个受扫描文件 BOM=0 / CRLF=0 |
+| 2 | **`ci-guard` 的 `guardPnpmConfig` 在 Windows 上必失败**：`execFileSync('pnpm', ...)` 报 `spawnSync pnpm ENOENT`（Windows 下 `pnpm` 是 `.cmd` 垫片）；而 Node ≥ 20.12 出于 CVE-2024-27980 又禁止无 `shell` 地 spawn `.bat`/`.cmd`（EINVAL）。即入口守卫修好后，这条守卫在 Windows 上**依然过不了** | 仅 win32 加 `shell: true`（参数全为静态字面量，无注入面），并在源码留三行正确性论证（§0.1 硬规则 4 允许的例外） |
+| 3 | **`scripts/vitest.config.ts` 的 `include` 白名单只列了一个文件**，导致 `ci-guard.test.ts` 自 `M0-16` 交付以来**从未被执行**——`M0-16` 声称「`scripts/ci-guard.test.ts` 覆盖」实为空验收 | 改为 `['*.test.ts']`；现 3 个测试文件全跑 |
+| 4 | **`check-boundaries.test.ts` 断言 `violations` 为空**，而仓库实际有违规 → 该用例一直是红的（且因 `include` 白名单它反而是唯一被跑的那个）。修好入口守卫后它仍会红，会长期掩盖「新违规」信号 | 改为棘轮断言（见 10.2），把「已知 13 条」锁为基线：新增违规立即失败，修复后须同步删减清单，否则第 3 个用例报警 |
+
+#### 10.4 反向验证证据（§0.1 硬规则 10：不许只看退出码）
+
+`ci:guard` 转绿后逐条守卫做了「故意违反 → 必须报错」的反向验证：
+
+| 守卫 | 注入的违规 | 实测输出 | 退出码 |
+|---|---|---|---|
+| `no-project-npmrc` | 在仓库根创建 `.npmrc` | `[no-project-npmrc] 项目根 .npmrc 存在: D:\...\.npmrc（违反 ADR-0007）` | **1** ✅ |
+| `utf8-no-bom-no-crlf` | 写入 `packages/contracts/src/__bom_probe.ts`（前缀 `EF BB BF`） | `[utf8-no-bom-no-crlf] BOM: D:\...\__bom_probe.ts` | **1** ✅ |
+| `pnpm-config-effective` | 修复 `ENOENT` 后首次真实执行，读到 `engineStrict: true` / `nodeLinker: 'isolated'` | 无告警 | **0** ✅ |
+| 全部还原后 | 两个探针文件已删除 | 无输出 | **0** ✅ |
+
+`isMainModule` 的反向验证内建在测试里：用例「两侧永不相等 → 入口块被静默跳过 → 门禁假绿」直接断言 `windowsImportMetaUrl === 'file://' + windowsArgv1` 为 **false**，把旧写法的缺陷钉成可执行规约（该用例宿主无关，Linux CI 上同样生效）。
+
+#### 10.5 P0 明确**未**做的事（避免范围蔓延，§0.1 硬规则 9）
+
+- **未修 683 个类型错误的主体**：`TS4111` 300 / `TS2305` 121 / `TS2304` 104 / `TS1361` 33 / `TS2339` 46 等全部留待 P1
+- **未解 `telemetry ↔ kernel` 真循环**（`QQ-0005` 裁决为「只让门禁说真话」），故 `check:boundaries` 如实保持红色，13 条违规已锁进棘轮基线
+- **未修 `apps/renderer` 的 `.ts`/`.tsx` 扩展名**（P2），renderer 仍 0 个用例执行
+- **未补 `plugins` 包的测试**（P2）；`plugins` 现仍无任何 `*.test.ts`
+- **未动 `SPEC.md` 一个字节**（297582 B / 186 围栏 / 4687 行，前后一致）：勾选回退与 §3.2 文字同步属 `QQ-0003` / `QQ-0005` 的裁决后动作，须按 §21.4 递增版本号并写 ADR
+- **未接真 `ApiEmbeddingAdapter` / `RgAdapter`**（`QQ-0006` 待裁决）
+- **未提交 P0 代码改动**：基线 commit `1f1717c` 只含卫生处理（BOM 剥离 + 归档 + `.gitignore` + 文档）；11 个代码文件的改动留在工作区待复核，以便「基线 → 修复」的 diff 清晰可审
 
 ---
 

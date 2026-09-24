@@ -70,6 +70,17 @@
 
 **倾向**：(a) 立即 init；(b) 先补 `.gitignore`（加 `tmp-*`、`/*.txt` 并保留 `!docs/**/*.txt` 之类白名单）再提交，避免噪声进历史；(c) 移入 `scripts/codemods/` 并同步 §3.1；(d) 暂不补，`pnpm build` 已能覆盖，若补则须写清与 `tsc -b` 的分工。
 
+**裁决进度（2026-09-24，`FIX-01` 执行时）**
+
+| 子项 | 状态 | 结果 |
+|---|---|---|
+| (a) `git init` | ✅ 已裁决并执行 | 已 init 到 `main` 分支，基线 commit **`1f1717c`**（347 文件；不含 `node_modules` / `dist` / `tmp` / `*.tsbuildinfo`） |
+| (b) 清理与提交顺序 | ✅ 已裁决并执行 | 采「先清理再提交」：`.gitignore` 补 `/tmp-*`、`/*.txt`、`/*.log` 三条仅根目录规则；9 个 `.txt` + 43 个 `.log` 共 52 个文件**移入 `tmp/archive-20260924/`（未删除，可还原）**；同时剥离 177 个源文件的 BOM |
+| (c) 5 个一次性 codemod 的去留 | ⏳ **仍待裁决** | 未动。注意 `fix-ts4111-v2.ts` 对 `FIX-02`（RC-3 的 300 处 TS4111）有复用价值，裁决前建议保留原位 |
+| (d) 是否补 `scripts/build.ts` | ⏳ **仍待裁决** | 未动 |
+
+> 因 (c)(d) 未决，本条**不移入「已裁决」表**；且按 ADR-0001 流程，(a)(b) 的执行属卫生处理、未改变任何规范性定义，故本轮未写 ADR。若后续裁决 (c) 需要改 §3.1 目录树，则必须补 ADR 并递增 SPEC 版本号。
+
 ---
 
 ### QQ-0005 · `ALLOWED_DEPS` 与 `SPEC.md` §3.2 依赖图不一致（含 `telemetry ↔ kernel` 真实循环）
@@ -108,6 +119,19 @@ contracts ← 所有包
 - (c) 三处入口守卫（`check-boundaries.ts:190` / `ci-guard.ts:150` / `download-binaries.ts:39`）的 Windows 失效属**明确缺陷**，无需裁决即可修；但是否同时给 `scripts/check-boundaries.test.ts` 补一条「入口守卫在 Windows 路径形态下必须命中」的回归测试，以防再次假绿？
 
 **倾向**：(a) 是，按图放宽并回写 §3.2 文字；(b) 新建 `eval/` workspace 项目（最干净，且与 §3.1 既有目录吻合），`telemetry` 回归纯日志/trace/metrics；(c) 必须补回归测试——这是本项目第三次踩「退出码 0 ≠ 检查生效」（前两次为 ADR-0007、ADR-0011），应升级为 §0.1 硬规则 10 的一条明确子条款：**所有 Node 入口脚本的 `import.meta.url` 守卫必须用 `pathToFileURL` 且有跨平台单测覆盖**。此条建议写入 ADR。
+
+**裁决进度（2026-09-24）**：人类选择「**只让门禁说真话**」，即本轮不追求 `check:boundaries` 转绿，只求它诚实。
+
+| 子项 | 状态 | 结果 |
+|---|---|---|
+| 入口守卫缺陷（无需裁决部分） | ✅ 已修 | 3 处守卫改用新抽出的 `scripts/is-main-module.ts` 的 `isMainModule()`；附 `scripts/is-main-module.test.ts` 14 个跨平台用例（Windows 上 18 passed / 5 skipped）。修后 `check:boundaries` 如实报出违规、`ci:guard` 三条守卫首次真实执行 |
+| (a) 按 §3.2 放宽 `ALLOWED_DEPS` | ✅ 已执行（**代码侧**） | `desktop: ['contracts','storage','guard','kernel']`、`retrieval: ['contracts','storage']`；违规 17 → **13** |
+| (a) 回写 §3.2 文字 | ⏳ **未做** | `SPEC.md` 本轮零字节改动。§3.2 的图本身已允许这两条边，属脚本未跟随，故严格说无需改图；但若要显式写明「同层不得互相依赖」以覆盖 `retrieval → providers`，则需改 §3.2 并递增版本号 |
+| (b) `telemetry ↔ kernel` 真循环 / Eval runner 归属 | ⏳ **仍待裁决，本轮不解** | 13 条违规（`telemetry` 12 + `retrieval → providers` 1）已锁进 `scripts/check-boundaries.test.ts` 的**棘轮基线**：新增违规立即失败、总数只减不增、修好后须同步删减清单否则第 3 个用例报警。`pnpm check:boundaries` 因此保持退出码 1，属预期 |
+| (c) 跨平台回归测试 | ✅ 已做 | 除 `is-main-module.test.ts` 外，另修 `scripts/vitest.config.ts` 的 `include` 白名单（原只列 `check-boundaries.test.ts`，导致 **`ci-guard.test.ts` 自 M0-16 交付以来从未被执行**）→ 改为 `['*.test.ts']` |
+| 升级为 §0.1 硬规则 10 子条款 + 写 ADR | ⏳ **待办** | 建议条目：「所有 Node 入口脚本的 `import.meta.url` 守卫必须走统一的 `isMainModule()`，禁止就地拼 `file://` 字符串；且必须有覆盖 Windows 路径形态的单测」。需按 ADR-0001 新建 ADR 并回写 §0.1 |
+
+> **P0 期间额外发现（与本条同源，同属「Windows 专属假绿」）**：`ci-guard` 的 `guardPnpmConfig` 用 `execFileSync('pnpm', ...)`，在 Windows 上报 `spawnSync pnpm ENOENT`（`pnpm` 是 `.cmd` 垫片），而 Node ≥ 20.12 出于 CVE-2024-27980 又禁止无 `shell` 地 spawn `.bat`/`.cmd`。即**入口守卫修好后这条守卫在 Windows 上依然过不了**。已修（仅 win32 加 `shell: true`，参数全为静态字面量故无注入面），并对三条守卫逐条做了反向验证（造 `.npmrc` → `[no-project-npmrc]` 报错退出 1；造 BOM 探针文件 → `[utf8-no-bom-no-crlf]` 报错退出 1；还原后退出 0）。证据见 `PROGRESS.md` §10.4。
 
 ---
 

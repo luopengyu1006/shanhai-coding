@@ -3,6 +3,7 @@
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isMainModule } from './is-main-module';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -14,13 +15,13 @@ const ALLOWED_DEPS: Record<string, readonly string[]> = {
   telemetry: ['contracts'],
   storage: ['contracts'],
   guard: ['contracts'],
-  retrieval: ['contracts'],
+  retrieval: ['contracts', 'storage'],
   providers: ['contracts'],
   plugins: ['contracts'],
   'tools-builtin': ['contracts', 'guard', 'retrieval'],
   kernel: ['contracts', 'config', 'storage', 'guard', 'providers', 'tools-builtin', 'telemetry'],
   cli: ['contracts', 'kernel'],
-  desktop: ['contracts'],
+  desktop: ['contracts', 'storage', 'guard', 'kernel'],
   renderer: ['contracts'],
 };
 
@@ -187,7 +188,7 @@ function checkBoundaries(): Violation[] {
 
 export { ALLOWED_DEPS, checkBoundaries, discoverPackages };
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (isMainModule(import.meta.url, process.argv[1])) {
   const violations = checkBoundaries();
   if (violations.length === 0) {
     process.exit(0);

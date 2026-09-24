@@ -61,7 +61,7 @@ const REGEX_PATTERNS: ReadonlyArray<{
   },
   {
     kind: 'generic_kv',
-    re: /(?i)(api[_-]?key|secret|token|password|passwd|pwd)\s*[:=]\s*([^\s,;"]{6,})/g,
+    re: /(api[_-]?key|secret|token|password|passwd|pwd)\s*[:=]\s*([^\s,;"]{6,})/gi,
     redaction: '<REDACTED:KV>',
   },
 ];

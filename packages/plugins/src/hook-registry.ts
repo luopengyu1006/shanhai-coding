@@ -36,8 +36,7 @@ function makeHookControl(_abortSignal: { aborted: boolean }): HookControl {
     log(level: string, msg: string): void {
       const prefix = `[hook ${level}]`;
       if (level === 'error') console.error(prefix, msg);
-      else if (level === 'warn') console.warn(prefix, msg);
-      else 
+      else console.warn(prefix, msg);
     },
   };
   return control;
