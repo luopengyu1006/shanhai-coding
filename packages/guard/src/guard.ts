@@ -115,7 +115,7 @@ export class Guard {
       hitCount: 0,
     };
     this.rules.set(rule.id, rule);
-    return rule;
+    return { ...rule };
   }
 
   async removeRule(id: string): Promise<void> {
@@ -227,9 +227,11 @@ function normalizeArgs(args: unknown): unknown {
         .replace(/(?:[A-Z]:)?[/\\][^\s'")\]]+/g, (m) =>
           m
             .replace(/users\/[^/]+/i, 'users/<user>')
+            .replace(/home\/[^/]+/i, 'home/<user>')
             .replace(/\d{4}-\d{2}-\d{2}T[\d:.]+Z?/g, '<ts>'),
         )
-        .replace(/users\/[^/]+/i, 'users/<user>');
+        .replace(/users\/[^/]+/i, 'users/<user>')
+        .replace(/home\/[^/]+/i, 'home/<user>');
       out[k] = cleaned;
     } else {
       out[k] = v;

@@ -40,6 +40,10 @@ export class PathGuard {
 
   checkPath(op: PathOperation): PathVerdict {
     const abs = isAbsolute(op.path) ? resolve(op.path) : resolve(this.workspaceRoot, op.path);
+
+    const absOutside = this.outsideVerdict(op, abs);
+    if (absOutside) return absOutside;
+
     if (!existsSync(abs)) {
       return { ok: false, code: 'nonexistent' };
     }
@@ -51,25 +55,12 @@ export class PathGuard {
       resolved = abs;
     }
 
-    const isSymlink = this.isSymlink(abs);
-    if (isSymlink) {
-      const realIsInside = this.isInsideAllowedRoots(resolved);
-      const linkIsInside = this.isInsideAllowedRoots(abs);
-      if (linkIsInside && !realIsInside) {
-        return { ok: false, code: 'symlink_escape' };
-      }
-      if (!linkIsInside && realIsInside) {
-        return { ok: false, code: 'symlink_escape' };
-      }
+    if (this.isSymlink(abs) && !this.isInsideAllowedRoots(resolved)) {
+      return { ok: false, code: 'symlink_escape' };
     }
 
-    const inWorkspace = this.isInsideAllowedRoots(resolved);
-    if (!inWorkspace) {
-      if (op.kind === 'read' && this.allowReadOutsideWorkspace) {
-        return { ok: true, resolved };
-      }
-      return { ok: false, code: 'outside_workspace' };
-    }
+    const resolvedOutside = this.outsideVerdict(op, resolved);
+    if (resolvedOutside) return resolvedOutside;
 
     if (op.kind === 'write' || op.kind === 'delete') {
       if (this.isSystemProtected(resolved)) {
@@ -82,6 +73,14 @@ export class PathGuard {
     }
 
     return { ok: true, resolved };
+  }
+
+  private outsideVerdict(op: PathOperation, path: string): PathVerdict | null {
+    if (this.isInsideAllowedRoots(path)) return null;
+    if (op.kind === 'read' && this.allowReadOutsideWorkspace) {
+      return { ok: true, resolved: path };
+    }
+    return { ok: false, code: 'outside_workspace' };
   }
 
   enforce(op: PathOperation): PathVerdict {

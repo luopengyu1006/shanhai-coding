@@ -13,7 +13,8 @@
 
 import { spawn } from 'node:child_process';
 import { copyFileSync, existsSync, mkdirSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { homedir } from 'node:os';
+import { dirname, join } from 'node:path';
 import type {
   Bytes,
   Checkpoint,
@@ -169,6 +170,15 @@ export class ShellGitExecutor implements GitExecutor {
 }
 
 // ─── 2. ShadowGit 主类 ────────────────────────────────
+function resolveStorageDir(dir?: string): string {
+  const base = dir ?? '<userData>/shadow-git';
+  if (!base.includes('<userData>')) return base;
+  // `<userData>` 是应用层占位符（Electron userData）；未替换时回退到真实目录，
+  // 否则在 Windows 上 `<`/`>` 是非法路径字符，mkdir 直接失败。
+  const userData = process.env['SHANHAI_USER_DATA'] ?? join(homedir(), '.shanhai');
+  return base.replace('<userData>', userData);
+}
+
 export class ShadowGitImpl implements ShadowGit {
   private readonly opts: Required<Omit<ShadowGitOptions, 'storageDir' | 'gitExec'>> & {
     storageDir: string;
@@ -183,7 +193,7 @@ export class ShadowGitImpl implements ShadowGit {
       defaultKeepDays: opts.defaultKeepDays ?? 7,
       defaultKeepMax: opts.defaultKeepMax ?? 50,
       incrementalBudgetMs: opts.incrementalBudgetMs ?? 2000,
-      storageDir: opts.storageDir ?? '<userData>/shadow-git',
+      storageDir: resolveStorageDir(opts.storageDir),
       gitExec: opts.gitExec ?? new ShellGitExecutor(),
     };
     this.git = this.opts.gitExec;
@@ -375,6 +385,8 @@ export class ShadowGitImpl implements ShadowGit {
   }
 
   private async copyFileTo(from: string, to: string): Promise<void> {
+    // 目标文件可能已被删除/移动：跳过缺失源，避免整次快照失败
+    if (!existsSync(from)) return;
     mkdirSync(dirname(to), { recursive: true });
     copyFileSync(from, to);
   }

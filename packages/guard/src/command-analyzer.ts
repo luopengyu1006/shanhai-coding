@@ -62,7 +62,7 @@ const DESTRUCTIVE_PATTERNS: Array<{ re: RegExp; flag: CommandRiskFlag }> = [
   { re: /\brmdir\s+\/s/i, flag: 'destructive_rm' },
   { re: /\bdel\s+\/[sfq]/i, flag: 'destructive_rm' },
   { re: /\bRemove-Item\s+.*-Recurse/i, flag: 'destructive_rm' },
-  { re: /\b(mkfs|diskpart|format(\.exe)?|dd\s+if=)\b/i, flag: 'destructive_disk' },
+  { re: /\b(?:mkfs|diskpart|format(?:\.exe)?)\b|\bdd\s+if=/i, flag: 'destructive_disk' },
   { re: /:\(\)\s*\{.*\};\s*:/, flag: 'destructive_disk' },
   { re: /\bchmod\s+(-R\s+)?777\b/i, flag: 'permission_change' },
   { re: /\bchown\s+-R\b/i, flag: 'permission_change' },

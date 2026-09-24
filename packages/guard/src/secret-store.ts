@@ -36,7 +36,7 @@ const SECRET_PATTERNS: Array<{ name: string; re: RegExp; placeholder: string }> 
   { name: 'aws', re: /\bAKIA[0-9A-Z]{16}\b/g, placeholder: '<REDACTED:AWS_ACCESS_KEY>' },
   {
     name: 'generic',
-    re: /(api[_-]?key|secret|token|password|passwd|pwd)\s*[:=]\s*\S{6,}/gi,
+    re: /(api[_-]?key|secret|token|password|passwd|pwd)\s*[:=]\s*(?!<REDACTED)\S{6,}/gi,
     placeholder: '<REDACTED:GENERIC_SECRET>',
   },
   {
@@ -75,10 +75,15 @@ export function detectSecrets(text: string): Array<{ name: string; match: string
 export class SecretStore {
   private readonly opts: SecretStoreOptions;
   private readonly cache = new Map<string, string>();
+  private memEntries: SecretEntry[] = [];
 
   constructor(opts: SecretStoreOptions) {
     this.opts = opts;
     if (opts.fallbackWarning) opts.fallbackWarning();
+  }
+
+  private get inMemory(): boolean {
+    return this.opts.filePath === ':memory:';
   }
 
   async set(key: string, value: string, scope: 'global' | 'project'): Promise<void> {
@@ -131,6 +136,7 @@ export class SecretStore {
   }
 
   private readAll(): SecretEntry[] {
+    if (this.inMemory) return [...this.memEntries];
     if (!existsSync(this.opts.filePath)) return [];
     try {
       return JSON.parse(readFileSync(this.opts.filePath, 'utf-8')) as SecretEntry[];
@@ -140,6 +146,10 @@ export class SecretStore {
   }
 
   private writeAll(entries: SecretEntry[]): void {
+    if (this.inMemory) {
+      this.memEntries = [...entries];
+      return;
+    }
     const dir = dirname(this.opts.filePath);
     if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
     writeFileSync(this.opts.filePath, JSON.stringify(entries, null, 2), { encoding: 'utf-8' });
@@ -183,7 +193,6 @@ export function createLocalSecretStore(filePath: string, password: string): Secr
 }
 
 export function createInMemorySecretStore(): SecretStore {
-  const _mem = new Map<string, string>();
   return new SecretStore({
     filePath: ':memory:',
     encrypt(plain) {
