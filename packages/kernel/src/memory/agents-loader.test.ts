@@ -26,7 +26,7 @@ import {
   SHANHAI_LOCAL_MD,
   SHANHAI_RULES_DIR,
 } from './agents-loader.ts';
-import type { InMemoryFileSystem } from './markdown-serializer.ts';
+import { InMemoryFileSystem } from './markdown-serializer.ts';
 
 const WORKSPACE = '/workspace';
 

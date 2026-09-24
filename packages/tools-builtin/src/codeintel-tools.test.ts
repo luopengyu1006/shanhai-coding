@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ToolExecutionContext } from '@shanhai/contracts';
 import { asRunId, asSessionId, asToolCallId, runTool } from '@shanhai/contracts';
-import type { InMemoryIndexWriter, SymbolIndexer } from '@shanhai/retrieval';
+import { InMemoryIndexWriter, SymbolIndexer } from '@shanhai/retrieval';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   codeintelDefinitionTool,

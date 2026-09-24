@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, unlinkSync, utimesSync, writeFileSync }
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import type { InMemoryIndexWriter, SymbolIndexer } from './symbol-index.ts';
+import { InMemoryIndexWriter, SymbolIndexer } from './symbol-index.ts';
 
 describe('SymbolIndexer (M2-10)', () => {
   let dir: string;

@@ -3,7 +3,7 @@ import { closeDb, EventStore, openDb, runMigrations, SessionRepository } from '@
 import { readFileTool } from '@shanhai/tools-builtin';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { makeNoopSnapshot, ToolPipeline } from './../tools/tool-pipeline.ts';
-import type { Orchestrator } from './orchestrator.ts';
+import { Orchestrator } from './orchestrator.ts';
 import { buildSubagentSpec, SubagentManager } from './subagent-manager.ts';
 
 describe('SubagentManager (M2-07)', () => {

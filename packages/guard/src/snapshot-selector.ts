@@ -112,7 +112,7 @@ export async function requireSnapshotPort(opts: SnapshotSelectorOptions): Promis
 
 // ─── 4. disabled 后端 fallback（避免循环依赖）────────
 import type { CheckpointId, RestoreReport } from '@shanhai/contracts';
-import type { ShadowGitSnapshotPort } from './shadow-git.ts';
+import { ShadowGitSnapshotPort } from './shadow-git.ts';
 
 class DisabledSnapshot implements SnapshotPort {
   readonly backend: SnapshotBackend = 'disabled';

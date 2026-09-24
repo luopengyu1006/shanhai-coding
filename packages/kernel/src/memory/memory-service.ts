@@ -45,7 +45,7 @@ import { checkDuplicate, detectConflict, evaluateMemoryWrite } from './memory-de
 import { patternMine } from './memory-extractor.ts';
 import { type MemoryRelevance, sortForInjection } from './memory-injector.ts';
 import { guardMemoryWrite } from './memory-secret-scanner.ts';
-import type { MemoryStore } from './memory-store.ts';
+import { MemoryStore } from './memory-store.ts';
 import type { WorkingMemoryService } from './working-memory.ts';
 
 // ─── 1. 去重与相似度（占位；M3-09 接 embedding）──────

@@ -22,7 +22,7 @@ import type {
 } from '@shanhai/contracts';
 import type { WorkingMemoryPayload } from '@shanhai/storage';
 import { describe, expect, it } from 'vitest';
-import type { WorkingMemoryService } from './working-memory.ts';
+import { WorkingMemoryService } from './working-memory.ts';
 import {
   backfillPreservedFacts,
   defaultInjectorOptions,

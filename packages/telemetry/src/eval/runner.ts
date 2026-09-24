@@ -9,7 +9,7 @@ import {
   ToolPipeline,
   ToolRegistry,
 } from '@shanhai/kernel';
-import type { MockProvider } from '@shanhai/providers';
+import { MockProvider } from '@shanhai/providers';
 import { EventStore, openDb, runMigrations, SessionRepository } from '@shanhai/storage';
 import { readFileTool, writeFileTool } from '@shanhai/tools-builtin';
 

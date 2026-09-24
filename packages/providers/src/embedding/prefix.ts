@@ -143,7 +143,7 @@ export class MockLocalEmbeddingAdapter implements EmbeddingBackend {
 // Api Embedding Adapter（stub；真实 fetch 在 M3-04 / M5-22 接入）
 //   - prefix=null 时 §5.6.2 约束 1：绝不拼 prefix
 //   - dims = spec.dimensions；返回失败时抛 E_EMBEDDING_DIM_MISMATCH（§5.6.4）
-import type { EmbeddingDimMismatchError } from '@shanhai/contracts';
+import { EmbeddingDimMismatchError } from '@shanhai/contracts';
 
 export interface ApiEmbeddingAdapterOptions {
   spec: EmbeddingModelSpec;

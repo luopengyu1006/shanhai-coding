@@ -12,19 +12,19 @@
 //   3) PreservedFact 回填 idempotent（已存在的 todo/file_changed 不重复添加）
 //   4) FileTouchSet 只记录路径摘要不记录全文（§7.3 抗压缩遗忘的最后一道防线）
 
-import type {
-  FileTouchItem,
-  FileTouchOp,
-  IsoTimestamp,
-  OpenQuestionItem,
-  PreservedFact,
-  ScratchpadItem,
-  SessionId,
-  TodoItem,
-  TodoPriority,
-  TodoStatus,
+import {
+  type FileTouchItem,
+  type FileTouchOp,
+  type IsoTimestamp,
+  type OpenQuestionItem,
+  type PreservedFact,
+  type ScratchpadItem,
+  type SessionId,
+  type TodoItem,
+  type TodoPriority,
+  type TodoStatus,
   WorkingMemoryService,
-  WorkingMemorySnapshot,
+  type WorkingMemorySnapshot,
 } from '@shanhai/contracts';
 import type { WorkingMemoryRepository } from '@shanhai/storage';
 

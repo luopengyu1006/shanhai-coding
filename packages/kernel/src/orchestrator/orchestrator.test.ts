@@ -1,5 +1,5 @@
 import { asProviderId, asSessionId } from '@shanhai/contracts';
-import type { MockProvider } from '@shanhai/providers';
+import { MockProvider } from '@shanhai/providers';
 import { closeDb, EventStore, openDb, runMigrations, SessionRepository } from '@shanhai/storage';
 import { readFileTool } from '@shanhai/tools-builtin';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
