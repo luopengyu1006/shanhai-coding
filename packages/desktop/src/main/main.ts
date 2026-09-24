@@ -15,18 +15,11 @@
  */
 
 import { join } from 'node:path';
-import {
-  app,
-  BrowserWindow,
-  CONTENT_SECURITY_POLICY,
-  Menu,
-  session,
-  shell,
-  type WebContents,
-} from 'electron';
+import { app, BrowserWindow, Menu, session, shell, type WebContents } from 'electron';
 import { IpcRouter, type IpcRouterHandle } from '../ipc/ipc-router.ts';
 import { bootstrapRuntime, type RuntimeHandle } from '../runtime/runtime-bootstrap.ts';
 import {
+  CONTENT_SECURITY_POLICY,
   DEFAULT_ALLOWED_EXTERNAL_DOMAINS,
   isAllowedExternalUrl,
   SECURITY_PRESET_WEB_PREFERENCES,

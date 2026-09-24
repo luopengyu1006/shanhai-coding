@@ -10,14 +10,9 @@
 //   4) score 计算确定性（同输入两次结果一致）
 //   5) 衰减完成后 emit 事件（用于 UI 实时反馈）
 
-import type {
-  IsoTimestamp,
-  MemoryEntry,
-  MemoryLayer,
-  MemoryStatus,
-  MemoryStore,
-} from '@shanhai/contracts';
+import type { IsoTimestamp, MemoryEntry, MemoryLayer, MemoryStatus } from '@shanhai/contracts';
 import type { MemoryRepository } from '@shanhai/storage';
+import type { MemoryStore } from './memory-store.ts';
 
 // ─── 1. score 公式 ──────────────────────────────────
 // §7.4 规范性公式：confidence*0.4 + recency(lastHitAt)*0.3 + hitCount_norm*0.3

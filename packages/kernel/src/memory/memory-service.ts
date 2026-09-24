@@ -27,8 +27,6 @@ import {
   type MemoryFilter,
   type MemoryId,
   type MemoryInjection,
-  type MemoryInjectionBudget,
-  MemoryInjector,
   MemoryNotFoundError,
   type MemoryPolicy,
   type MemoryQuery,
@@ -43,7 +41,12 @@ import {
 import type { MemoryRepository } from '@shanhai/storage';
 import { checkDuplicate, detectConflict, evaluateMemoryWrite } from './memory-dedup.ts';
 import { patternMine } from './memory-extractor.ts';
-import { type MemoryRelevance, sortForInjection } from './memory-injector.ts';
+import {
+  type MemoryInjectionBudget,
+  MemoryInjector,
+  type MemoryRelevance,
+  sortForInjection,
+} from './memory-injector.ts';
 import { guardMemoryWrite } from './memory-secret-scanner.ts';
 import { MemoryStore } from './memory-store.ts';
 import type { WorkingMemoryService } from './working-memory.ts';

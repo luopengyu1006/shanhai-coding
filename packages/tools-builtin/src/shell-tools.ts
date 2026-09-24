@@ -1,7 +1,7 @@
 import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
-import type { ScratchpadWriteInput } from '@shanhai/contracts';
 import { err, ok, type Result, type Tool, ToolValidationError } from '@shanhai/contracts';
+import type { ScratchpadWriteInput } from './manifest.ts';
 import {
   type AskUserInput,
   type AskUserOutput,

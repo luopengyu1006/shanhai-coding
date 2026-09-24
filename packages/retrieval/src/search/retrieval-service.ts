@@ -12,7 +12,6 @@ import {
   type ChannelMetrics,
   type ChannelName,
   type ChannelSource,
-  computeChannelMetrics,
   type EmbeddingBackend,
   type EmbeddingModelSpec,
   type Result,
@@ -24,7 +23,7 @@ import {
   type RetrievalSearchResult,
   type VectorBackend,
 } from '@shanhai/contracts';
-import { type FusedItem, reciprocalRankFusion } from '../fusion/rrf.ts';
+import { computeChannelMetrics, type FusedItem, reciprocalRankFusion } from '../fusion/rrf.ts';
 import {
   type SemanticChannelSource,
   tryCreateSemanticSource,

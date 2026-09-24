@@ -12,21 +12,21 @@
 //   3) PreservedFact 回填 idempotent（已存在的 todo/file_changed 不重复添加）
 //   4) FileTouchSet 只记录路径摘要不记录全文（§7.3 抗压缩遗忘的最后一道防线）
 
-import {
-  type FileTouchItem,
-  type FileTouchOp,
-  type IsoTimestamp,
-  type OpenQuestionItem,
-  type PreservedFact,
-  type ScratchpadItem,
-  type SessionId,
-  type TodoItem,
-  type TodoPriority,
-  type TodoStatus,
-  WorkingMemoryService,
-  type WorkingMemorySnapshot,
+import type {
+  FileTouchItem,
+  FileTouchOp,
+  IsoTimestamp,
+  OpenQuestionItem,
+  PreservedFact,
+  ScratchpadItem,
+  SessionId,
+  TodoItem,
+  TodoPriority,
+  TodoStatus,
+  WorkingMemorySnapshot,
 } from '@shanhai/contracts';
 import type { WorkingMemoryRepository } from '@shanhai/storage';
+import { WorkingMemoryService } from './working-memory.ts';
 
 // ─── 1. PreservedFact → WorkingMemory 回填 ────────────
 // §6.2 / §7.3：压缩后的事实必须落进 working memory，

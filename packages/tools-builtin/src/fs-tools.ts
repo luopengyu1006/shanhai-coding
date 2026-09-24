@@ -1,6 +1,5 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
-import type { ArtifactListInput, ArtifactListOutput, ArtifactReadInput } from '@shanhai/contracts';
 import {
   err,
   ok,
@@ -10,6 +9,7 @@ import {
   ToolNotFoundError,
   ToolValidationError,
 } from '@shanhai/contracts';
+import type { ArtifactListInput, ArtifactListOutput, ArtifactReadInput } from './manifest.ts';
 import {
   type ArtifactReadOutput,
   type FileInfoInput,
