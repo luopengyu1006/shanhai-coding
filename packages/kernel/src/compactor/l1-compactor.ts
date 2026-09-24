@@ -33,18 +33,20 @@ export class L1Compactor {
   constructor(private readonly deps: L1CompactorDeps) {}
 
   async compact(input: CompactInput): Promise<CompactorOutput> {
+    if (input.messages.length === 0) {
+      return { summary: '', tokens: 0, preservedFacts: [], droppedMessageIds: [], confidence: 1 };
+    }
     const safeMessages = input.messages.slice(-Math.max(1, 6 - 0));
     const safeIdx = input.messages.length - safeMessages.length;
     const compactable = input.messages.slice(0, safeIdx);
-    if (compactable.length === 0) {
-      return { summary: '', tokens: 0, preservedFacts: [], droppedMessageIds: [], confidence: 1 };
-    }
     const flat = compactable.map((m) => ({ role: m.role, content: serializeParts(m.parts) }));
     const out = await this.deps.summarize(flat, input.sessionGoal);
     const dropped = compactable.map((m) => m.id);
-    const tokens = Math.ceil(out.summary.length / 3.6);
+    // SPEC §6.2：压缩产出的摘要必须带前缀标记；tokens 按最终注入文本（含前缀）计算
+    const summary = `[L1 轮次摘要] ${out.summary}`;
+    const tokens = Math.ceil(summary.length / 3.6);
     return {
-      summary: `[L1 轮次摘要] ${out.summary}`,
+      summary,
       tokens,
       preservedFacts: out.preservedFacts,
       droppedMessageIds: dropped,

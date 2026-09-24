@@ -172,9 +172,15 @@ export class DefaultMarkdownWriter implements MarkdownWriter {
   async writeMemoryMarkdown(root: string, entry: MemoryEntry): Promise<string> {
     const path = memoryMarkdownPath(root, entry.kind, entry.id);
     const dir = path.slice(0, path.lastIndexOf('/'));
-    await this.fs.mkdirp(dir);
     const md = serializeMemoryMarkdown(entryToMarkdown(entry));
-    await this.fs.writeFile(path, md);
+    // 连续同步发起 mkdirp → writeFile（不在两者之间 await）：
+    //   FileSystemPort 实现（InMemory / Node）的真实写盘都发生在调用的同步前缀内，
+    //   因此 MemoryStore.patch 等 fire-and-forget（void tryWriteMarkdown）调用方
+    //   返回后文件内容即已更新，不会与后续读取产生 await 调度竞态。
+    const dirReady = this.fs.mkdirp(dir);
+    const written = this.fs.writeFile(path, md);
+    await dirReady;
+    await written;
     return path;
   }
 

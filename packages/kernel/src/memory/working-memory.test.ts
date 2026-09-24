@@ -70,6 +70,7 @@ class MockWorkingMemoryRepository
     sessionId: string;
     path: string;
     op: 'read' | 'write' | 'delete' | 'move';
+    summary?: string;
   }): void {
     const key = `${opts.path}::${opts.op}`;
     const existing = this.rows.get(`${opts.sessionId}::file_touch::${key}`);
@@ -77,6 +78,8 @@ class MockWorkingMemoryRepository
       const parsed = JSON.parse(existing.payload) as FileTouchItem;
       parsed.count++;
       parsed.lastAt = new Date().toISOString() as IsoTimestamp;
+      // 与真实 storage repo 对齐：summary = COALESCE(excluded.summary, summary)
+      if (opts.summary !== undefined) parsed.summary = opts.summary;
       existing.payload = JSON.stringify(parsed);
       existing.updated_at = new Date().toISOString();
     } else {
@@ -85,6 +88,7 @@ class MockWorkingMemoryRepository
         op: opts.op,
         count: 1,
         lastAt: new Date().toISOString() as IsoTimestamp,
+        ...(opts.summary !== undefined ? { summary: opts.summary } : {}),
       };
       this.upsert(opts.sessionId, { component: 'file_touch', item });
     }
@@ -295,8 +299,8 @@ describe('renderWorkingMemory (M3-06 §7.3)', () => {
     const { svc } = setup();
     const a = svc.upsertTodo(SESSION, 'pending task');
     const b = svc.upsertTodo(SESSION, 'in progress task');
-    svc.upsertTodo(SESSION, 'done task');
-    svc.upsertTodo(SESSION, 'cancelled task');
+    svc.upsertTodo(SESSION, 'done task', { status: 'done' });
+    svc.upsertTodo(SESSION, 'cancelled task', { status: 'cancelled' });
     svc.updateTodoStatus(SESSION, b.id, 'in_progress');
     void a;
     const snap = svc.snapshot(SESSION);

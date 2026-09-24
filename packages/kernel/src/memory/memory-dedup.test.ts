@@ -193,8 +193,11 @@ describe('resolveConflict', () => {
     }
   });
 
-  it('lower confidence → keep_existing', () => {
-    const existing = mkEntry({ confidence: 0.95 });
+  it('both non-explicit but diff ≥ threshold → new_supersedes (§7.6 守则 2 默认)', () => {
+    const existing = mkEntry({
+      confidence: 0.95,
+      source: { type: 'agent_reflection', runId: 'r_old' as never },
+    });
     const r = resolveConflict(
       {
         content: 'new',
@@ -203,7 +206,9 @@ describe('resolveConflict', () => {
       },
       existing,
     );
-    expect(r.strategy).toBe('keep_existing');
+    // SPEC §7.6 守则 2：语义矛盾默认「新条目 supersedes 旧条目」；
+    //   ask_user 仅适用于 confidence 差 < 0.2 且来源都非 user_explicit
+    expect(r.strategy).toBe('new_supersedes');
   });
 });
 

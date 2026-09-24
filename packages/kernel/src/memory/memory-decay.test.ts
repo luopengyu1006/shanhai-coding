@@ -362,7 +362,12 @@ describe('DecayGovernor', () => {
     const repo = makeRepoWith([mkEntry({ id: id('a') })]);
     const store = new StubStore();
     const gov = new DecayGovernor(repo, store as unknown as MemoryStore);
-    gov.trigger({ policy: { longtermMaxActive: 0, archiveRatio: 1.0 }, debounceMs: 100 });
+    // 第一次治理为 dry-run：执行并计入防抖计时，但不落档（条目仍是 active）
+    gov.trigger({
+      policy: { longtermMaxActive: 0, archiveRatio: 1.0 },
+      debounceMs: 100,
+      dryRun: true,
+    });
     const r = gov.forceRun({
       policy: { longtermMaxActive: 0, archiveRatio: 1.0 },
       debounceMs: 100,

@@ -154,7 +154,9 @@ describe('estimateEntryTokens', () => {
   it('CJK content produces smaller char/token ratio', () => {
     const en = estimateEntryTokens(mkEntry({ content: 'a'.repeat(100) }));
     const cn = estimateEntryTokens(mkEntry({ content: '中'.repeat(100) }));
-    expect(cn).toBeLessThan(en);
+    // §5.5 估算器保守（宁高不低）：CJK 按 chars/1.6、英文按 chars/3.6，
+    //   即 CJK 的 char/token 比更小 → 同字符数下 CJK token 数更大
+    expect(cn).toBeGreaterThan(en);
   });
 });
 

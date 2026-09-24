@@ -194,6 +194,8 @@ async function assembleResult(
 }
 
 function messageTokens(m: Message, estimate: (s: string) => number): TokenCount {
+  // Message.tokens 是内核维护的权威计数；仅在其缺失/非法时退回字符估算（估算会漏掉非 text part，严重低估）
+  if (typeof m.tokens === 'number' && Number.isFinite(m.tokens) && m.tokens > 0) return m.tokens;
   const text = (m.parts as Array<{ type?: string; text?: string }>)
     .map((p) => (p.type === 'text' ? (p.text ?? '') : ''))
     .join('\n');

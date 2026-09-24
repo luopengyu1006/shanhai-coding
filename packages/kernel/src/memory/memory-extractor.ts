@@ -68,14 +68,14 @@ const CORRECTION_RULES: ReadonlyArray<ExplicitRule> = [
 ];
 
 const PROJECT_FACT_RULES: ReadonlyArray<ExplicitRule> = [
-  // §7.6 项目事实：我们用 xxx / xxx 是我们的标准
+  // §7.6 项目事实：我们用 xxx / 我们公司用 xxx / xxx 是我们（项目）的标准
   {
-    re: /我们(?:的?项目)?(?:用|使用|采用)\s*(.+?)(?:[，,；;]|$)/,
+    re: /我们(?:的?(?:项目|公司|团队))?(?:用|使用|采用)\s*(.+?)(?:[，,；;]|$)/,
     kind: 'project_convention',
     captureGroup: 1,
   },
   {
-    re: /(.+?)\s*是(?:我们|这个项目)?的标准\s*(?:[，,；;]|$)/,
+    re: /(.+?)\s*是(?:我们|这个)?(?:项目)?的标准\s*(?:[，,；;]|$)/,
     kind: 'project_convention',
     captureGroup: 1,
   },

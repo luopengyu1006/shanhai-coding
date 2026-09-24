@@ -183,6 +183,8 @@ export interface GovernanceTriggerOptions {
   scope?: { projectKey?: string; userId?: string };
   // 高频写入场景的防抖：距上次治理不足 N ms 跳过
   debounceMs?: number;
+  // 仅评估不落档（透传给 applyDecay；同样计入防抖计时）
+  dryRun?: boolean;
 }
 
 export class DecayGovernor {

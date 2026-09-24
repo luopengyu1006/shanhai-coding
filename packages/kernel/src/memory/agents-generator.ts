@@ -82,7 +82,8 @@ export function generateRootAgentsMd(opts: GeneratorOptions): string {
 
   lines.push('## 常用命令');
   lines.push('| 目的 | 命令 |');
-  lines.push('|------|------|');
+  // 分隔行避免出现连续 3 个 '-'：withoutFrontmatter 产物中不得出现 '---'（防与 YAML 头混淆）
+  lines.push('| -- | -- |');
   lines.push(`| 安装依赖 | \`${pm} i\` |`);
   lines.push(`| 类型检查 | \`${typecheck}\` |`);
   lines.push(`| 测试 | \`${pm} test\` |`);

@@ -109,8 +109,12 @@ export class PromptBuilder {
       content: this.serializeParts(input.currentTurn.parts),
     };
 
-    const sectionsForHash = sections.slice(0, 6);
-    const cachePrefixHash = sha256Hex(sectionsForHash.map((s) => s.hash).join('|'));
+    // SPEC §5.4：可缓存前缀 = [1]-[4] 与 [6]；[5] system.session 是波动段起点（当前时间/预算剩余等），
+    // [7] history 每轮变化，二者均不得参与 cachePrefixHash
+    const cachePrefixSections = sections.filter(
+      (s) => s.name !== 'system.session' && s.name !== 'history',
+    );
+    const cachePrefixHash = sha256Hex(cachePrefixSections.map((s) => s.hash).join('|'));
 
     const allMessages: LlmMessage[] = [...historyMessages, currentMessage];
     const totalTokens =

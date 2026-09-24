@@ -142,13 +142,27 @@ export class MemoryStore {
     return this.repo.getById(id);
   }
 
+  // §7.8 面板过滤：repo 未下推 filter 时（如轻量 mock 实现），Store 层兜底过滤，
+  //   保证 layer/kind/status/scope/searchText/limit 语义始终成立。
   list(filter: MemoryFilter = {}): MemoryEntry[] {
-    return this.repo.list(filter);
+    const rows = this.repo.list(filter);
+    const limit = filter.limit ?? 100;
+    return rows.filter((e) => matchesMemoryFilter(e, filter)).slice(0, limit);
   }
 
   // §7.7 召回：按 layer + scope 取 top K
+  //   防御性过滤：仅保留目标 layer、scope 匹配且 status ∈ pinned/active/candidate 的条目
   recall(opts: { layer: MemoryLayer; scope: MemoryScope; limit: number }): MemoryEntry[] {
-    return this.repo.recallByLayer(opts.layer, opts.scope, opts.limit);
+    const rows = this.repo.recallByLayer(opts.layer, opts.scope, opts.limit);
+    return rows
+      .filter(
+        (e) =>
+          e.layer === opts.layer &&
+          e.status !== 'rejected' &&
+          e.status !== 'archived' &&
+          matchesRecallScope(e.scope, opts.scope),
+      )
+      .slice(0, opts.limit);
   }
 
   // ─── 3. update / patch (面板用) ────────────────────
@@ -268,4 +282,28 @@ export class MemoryStore {
       markdownReadFailures: this.markdownReadFailures,
     };
   }
+}
+
+// ─── 6. 过滤 helper（Store 层兜底；与 MemoryRepository SQL 语义对齐）─────
+function matchesMemoryFilter(e: MemoryEntry, filter: MemoryFilter): boolean {
+  if (filter.layer && filter.layer.length > 0 && !filter.layer.includes(e.layer)) return false;
+  if (filter.kind && filter.kind.length > 0 && !filter.kind.includes(e.kind)) return false;
+  if (filter.status && filter.status.length > 0 && !filter.status.includes(e.status)) return false;
+  if (filter.scope?.projectKey && e.scope.projectKey !== filter.scope.projectKey) return false;
+  if (filter.scope?.userId && e.scope.userId !== filter.scope.userId) return false;
+  const q = filter.searchText?.trim();
+  if (q && q.length > 0) {
+    const inContent = e.content.includes(q);
+    const inDetail = e.detail?.includes(q) ?? false;
+    const inTags = e.tags.some((t) => t.includes(q));
+    if (!inContent && !inDetail && !inTags) return false;
+  }
+  return true;
+}
+
+// recallByLayer 的 scope 语义：projectKey 优先，其次 userId（与 repo SQL 的 else-if 一致）
+function matchesRecallScope(entryScope: MemoryScope, scope: MemoryScope): boolean {
+  if (scope.projectKey) return entryScope.projectKey === scope.projectKey;
+  if (scope.userId) return entryScope.userId === scope.userId;
+  return true;
 }

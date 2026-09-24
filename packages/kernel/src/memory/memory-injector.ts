@@ -51,7 +51,8 @@ export const MEMORY_INJECTION_CAP_RATIO_DEFAULT = 0.05;
 export const PROJECT_KNOWLEDGE_CAP_RATIO_DEFAULT = 0.08;
 
 // ─── 1. 排序 ─────────────────────────────────────────
-// §7.7 确定性排序：先 pinned，再按 layer 优先级 project > longterm，再 id 升序
+// §7.7 确定性排序：pinned 最先（组内按 id 升序，保证缓存前缀字节稳定），
+//   非 pinned 再按 layer 优先级 project > longterm，同层按 id 升序
 export function sortForInjection(entries: readonly MemoryEntry[]): MemoryEntry[] {
   return [...entries].sort(compareForInjection);
 }
@@ -60,9 +61,18 @@ function compareForInjection(a: MemoryEntry, b: MemoryEntry): number {
   const pa = a.status === 'pinned' ? 0 : 1;
   const pb = b.status === 'pinned' ? 0 : 1;
   if (pa !== pb) return pa - pb;
+  if (pa === 0) return compareIdAsc(a, b);
+  return compareLayerThenId(a, b);
+}
+
+function compareLayerThenId(a: MemoryEntry, b: MemoryEntry): number {
   const la = layerPriority(a.layer);
   const lb = layerPriority(b.layer);
   if (la !== lb) return la - lb;
+  return compareIdAsc(a, b);
+}
+
+function compareIdAsc(a: MemoryEntry, b: MemoryEntry): number {
   return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
 }
 
@@ -168,7 +178,8 @@ function labelFor(kind: MemoryKind): string {
 // ─── 4. 预算裁剪 ─────────────────────────────────────
 // §7.7 注入预算裁剪：
 //   1) pinned 条目无条件保留（除非超过硬上限 capTokens * 2）
-//   2) 其余按 score 排序取 top，累加 token 数，超 cap 即停
+//   2) 其余按 score 排序取 top（score 相同则按 layer 优先级 + id 升序保证确定性），
+//      累加 token 数，超 cap 即停；kept 保持 score 序（高 relevance 在前）
 //   3) 被裁条目计入 omittedCount + omittedIds（用于 trace / 调优）
 export interface PruneResult {
   kept: MemoryEntry[];
@@ -192,29 +203,26 @@ export function pruneByBudget(
     else others.push(e);
   }
 
-  // 2. 计算 score（others）
+  // 2. 计算 score（others）；同分用 layer + id 兜底，保证同输入两次结果一致
   const relMap = new Map<string, number>();
   for (const r of opts.relevance ?? []) relMap.set(r.entryId, r.relevance);
   const scored = others
     .map((e) => ({ entry: e, score: computeScore(e, relMap.get(e.id) ?? 0, nowMs) }))
-    .sort((a, b) => b.score - a.score);
+    .sort((a, b) => b.score - a.score || compareLayerThenId(a.entry, b.entry));
 
   // 3. pinned 先按确定性顺序入 kept（强约束：cap*2 硬上限以防 prompt cache 全炸）
   const hardCap = capTokens * 2;
-  const kept: MemoryEntry[] = [];
+  const keptPinned: MemoryEntry[] = [];
+  const keptOthers: MemoryEntry[] = [];
   const omitted: MemoryEntry[] = [];
   let usedTokens = 0;
   for (const e of sortForInjection(pinned)) {
     const t = estimateEntryTokens(e);
-    if (kept.length === 0 && usedTokens + t > hardCap) {
-      omitted.push(e);
-      continue;
-    }
     if (usedTokens + t > hardCap) {
       omitted.push(e);
       continue;
     }
-    kept.push(e);
+    keptPinned.push(e);
     usedTokens += t;
   }
 
@@ -225,12 +233,12 @@ export function pruneByBudget(
       omitted.push(s.entry);
       continue;
     }
-    kept.push(s.entry);
+    keptOthers.push(s.entry);
     usedTokens += t;
   }
 
   return {
-    kept: sortForInjection(kept),
+    kept: [...keptPinned, ...keptOthers],
     omitted,
     omittedIds: omitted.map((e) => e.id),
   };

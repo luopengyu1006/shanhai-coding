@@ -61,15 +61,21 @@ const REGEX_PATTERNS: ReadonlyArray<{
   },
   {
     kind: 'generic_kv',
-    re: /(api[_-]?key|secret|token|password|passwd|pwd)\s*[:=]\s*([^\s,;"]{6,})/gi,
+    // 记忆写入场景比 §11.6 通用脱敏库（\S{6,}）更严格：短值（≥4）同样可能是密钥，宁误勿漏
+    re: /(api[_-]?key|secret|token|password|passwd|pwd)\s*[:=]\s*([^\s,;"]{4,})/gi,
     redaction: '<REDACTED:KV>',
   },
 ];
 
-// ─── 3. 高熵检测（Shannon entropy）────────────────────
+// ─── 3. 高熵检测（Shannon entropy + 编码形态分类）─────────
 // §11.6 entropy 阈值：4.5（足够区分 base64/hex 与自然语言）
 const ENTROPY_THRESHOLD = 4.5;
 const MIN_HIGH_ENTROPY_LEN = 40;
+
+// 编码形态候选字符集：base64 / hex 及其 padding（真实密钥几乎都落在此集合内）
+const ENCODED_BLOB_RE = /^[A-Za-z0-9+/=]+$/;
+// 顺序结构判定阈值：≥ 75% 的相邻字符对是 ±1 顺序（字母表/数字序列）→ 视为结构化常量
+const SEQUENTIAL_RATIO = 0.75;
 
 function shannonEntropy(s: string): number {
   if (s.length === 0) return 0;
@@ -84,15 +90,43 @@ function shannonEntropy(s: string): number {
   return h;
 }
 
-// 候选：连续非空白字符串 ≥ 40 字符
-function scanHighEntropy(text: string): SecretHit[] {
+// 顺序结构排除：'abcdefghijklmnopqrstuvwxyz0123456789...' 这类串
+//   Shannon 熵极高但完全可预测，不是随机密钥，必须排除以避免误报
+function isSequentialCharset(s: string): boolean {
+  if (s.length < 2) return false;
+  let seq = 0;
+  for (let i = 1; i < s.length; i++) {
+    const diff = s.charCodeAt(i) - s.charCodeAt(i - 1);
+    if (diff === 1 || diff === -1) seq++;
+  }
+  return seq / (s.length - 1) >= SEQUENTIAL_RATIO;
+}
+
+// 出现的字符类数量（小写/大写/数字）；编码形态要求至少两类混合
+function countCharClasses(s: string): number {
+  let n = 0;
+  if (/[a-z]/.test(s)) n++;
+  if (/[A-Z]/.test(s)) n++;
+  if (/[0-9]/.test(s)) n++;
+  return n;
+}
+
+// 候选：连续非空白字符串 ≥ minLen 字符
+function scanHighEntropy(text: string, threshold: number, minLen: number): SecretHit[] {
   const hits: SecretHit[] = [];
-  const re = /\S{40,}/g;
+  const re = new RegExp(`\\S{${minLen},}`, 'g');
   let m: RegExpExecArray | null;
   while ((m = re.exec(text))) {
     const candidate = m[0];
     const entropy = shannonEntropy(candidate);
-    if (entropy >= ENTROPY_THRESHOLD) {
+    const sequential = isSequentialCharset(candidate);
+    // 1) 编码形态启发式：base64/hex 样长串（≥2 字符类混合、非顺序结构）。
+    //    真实密钥常带重复字符尾段（padding/填充），会拉低 Shannon 熵，
+    //    不能只依赖熵阈值，否则漏报
+    const encodedBlob =
+      ENCODED_BLOB_RE.test(candidate) && countCharClasses(candidate) >= 2 && !sequential;
+    // 2) 经典高熵路径：Shannon 熵达阈值且非顺序结构
+    if (encodedBlob || (entropy >= threshold && !sequential)) {
       hits.push({
         kind: 'high_entropy',
         redacted:
@@ -130,7 +164,7 @@ export function scanMemoryContent(content: string, opts: MemoryScanOptions = {})
   const hits: SecretHit[] = [];
   const kinds = new Set<SecretPatternKind>();
 
-  // 1) 正则匹配
+  // 1) 正则匹配（命中一律用占位符替换；短命中同样可能携带密钥值，不得回显原文）
   for (const { kind, re, redaction } of REGEX_PATTERNS) {
     if (opts.disableGenericKv && kind === 'generic_kv') continue;
     const r = new RegExp(re.source, re.flags.includes('g') ? re.flags : `${re.flags}g`);
@@ -138,7 +172,7 @@ export function scanMemoryContent(content: string, opts: MemoryScanOptions = {})
     while ((m = r.exec(content))) {
       hits.push({
         kind,
-        redacted: m[0].length > 12 ? redaction : m[0],
+        redacted: redaction,
         index: m.index,
         length: m[0].length,
       });
@@ -150,10 +184,7 @@ export function scanMemoryContent(content: string, opts: MemoryScanOptions = {})
   if (opts.enableHighEntropy !== false) {
     const threshold = opts.entropyThreshold ?? ENTROPY_THRESHOLD;
     const minLen = opts.minHighEntropyLength ?? MIN_HIGH_ENTROPY_LEN;
-    const entropyHits = scanHighEntropy(content).filter(
-      (h) => (h.entropy ?? 0) >= threshold && h.length >= minLen,
-    );
-    for (const h of entropyHits) {
+    for (const h of scanHighEntropy(content, threshold, minLen)) {
       hits.push(h);
       kinds.add(h.kind);
     }

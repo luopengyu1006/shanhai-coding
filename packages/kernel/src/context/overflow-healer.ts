@@ -11,7 +11,7 @@
 // 全过程记录 error.occurred + context.compacted 事件，并在 UI 上以非阻断提示条展示
 
 import type { ContentPart, Message, MessageId, TokenCount } from '@shanhai/contracts';
-import { newArtifactId, newMessageId } from '@shanhai/contracts';
+import { asArtifactId, newArtifactId, newMessageId } from '@shanhai/contracts';
 import { checkInvariants, isValidOpenAiSequence } from '../compactor/invariants.ts';
 
 export type HealerStep = 1 | 2 | 3 | 4 | 5;
@@ -56,7 +56,7 @@ export async function healOverflow(input: HealerInput): Promise<HealerResult> {
 
   if (input.notifyUser) await input.notifyUser('正在自愈上下文溢出：步骤 1 应急外部化');
 
-  const step1 = step1Externalize(messages, inlineThreshold, input.artifactize);
+  const step1 = await step1Externalize(messages, inlineThreshold, input.artifactize);
   if (step1.changed > 0) {
     externalized = step1.changed;
     messages = step1.messages;
@@ -99,7 +99,9 @@ export async function healOverflow(input: HealerInput): Promise<HealerResult> {
 
   const step3 = step3HardTruncate(messages, 2);
   messages = step3.messages;
+  // 若硬截断没有实际丢弃任何消息，上下文并未变小，重试必然再次溢出 → 视为未恢复
   if (
+    step3.dropped > 0 &&
     checkInvariants({ messages, protectRecentTurns: protect }).ok &&
     isValidOpenAiSequence(messages)
   ) {
@@ -147,27 +149,29 @@ export async function healOverflow(input: HealerInput): Promise<HealerResult> {
   };
 }
 
-function step1Externalize(
+async function step1Externalize(
   messages: Message[],
   threshold: number,
   artifactize?: HealerInput['artifactize'],
-): { changed: number; messages: Message[] } {
-  if (!artifactize) return { changed: 0, messages };
+): Promise<{ changed: number; messages: Message[] }> {
   let changed = 0;
-  const next = messages.map((m) => {
-    if (m.role !== 'tool') return m;
+  const next: Message[] = [];
+  for (const m of messages) {
+    if (m.role !== 'tool') {
+      next.push(m);
+      continue;
+    }
     const parts: ContentPart[] = [];
     for (const part of m.parts as ContentPart[]) {
-      if (part.type === 'tool_result') {
-        const content = part.content as { kind: string; text?: string };
-        const text = content?.text ?? '';
+      if (part.type === 'tool_result' && part.content.kind === 'inline') {
+        const text = part.content.text;
         if (text.length > threshold) {
           changed += 1;
+          // SPEC §6.6 Step 1 为无条件动作：未提供外部存储回调时，本地生成 artifactId 兜底
+          const stored = artifactize ? await artifactize(text) : null;
           parts.push({
             type: 'artifact_ref',
-            artifactId: newArtifactId() as unknown as ContentPart extends { type: 'artifact_ref' }
-              ? string
-              : never,
+            artifactId: stored ? asArtifactId(stored.artifactId) : newArtifactId(),
             summary: text.slice(0, 200),
             bytes: text.length,
             preview: text.slice(0, 200),
@@ -177,8 +181,8 @@ function step1Externalize(
       }
       parts.push(part);
     }
-    return { ...m, parts };
-  });
+    next.push({ ...m, parts });
+  }
   return { changed, messages: next };
 }
 
@@ -194,6 +198,8 @@ async function step2Compact(
   const compactable = messages.slice(0, Math.max(firstUserIdx + 1, keepFrom));
   if (compactable.length === 0) return { ok: false, compacted: 0, messages };
   const summaries = await summarizer(compactable);
+  // 摘要器返回空 = 可压缩消息被白白丢弃且没有产出任何摘要 → 视为应急压缩失败
+  if (summaries.length === 0) return { ok: false, compacted: 0, messages };
   const half = Math.floor(compactable.length / 2);
   const l1s = summaries.slice(0, half);
   const l2s = summaries.slice(half, half + maxL2);
@@ -208,11 +214,17 @@ async function step2Compact(
   return { ok: true, compacted: compactable.length, messages: summarized };
 }
 
-function step3HardTruncate(messages: Message[], keepRecentTurns: number): { messages: Message[] } {
+function step3HardTruncate(
+  messages: Message[],
+  keepRecentTurns: number,
+): { messages: Message[]; dropped: number } {
   const firstUserIdx = messages.findIndex((m) => m.role === 'user');
   const head = firstUserIdx >= 0 ? [messages[firstUserIdx] as Message] : [];
-  const tail = messages.slice(Math.max(0, messages.length - keepRecentTurns * 2));
-  return { messages: [...head, ...tail] };
+  // 首条用户消息已落在最近窗口内时不重复保留（避免头部消息被注入两次）
+  const tailStart = Math.max(firstUserIdx + 1, messages.length - keepRecentTurns * 2);
+  const tail = messages.slice(tailStart);
+  const kept = [...head, ...tail];
+  return { messages: kept, dropped: messages.length - kept.length };
 }
 
 function makeSummaryMessage(role: 'assistant' | 'user', summary: string, label: string): Message {

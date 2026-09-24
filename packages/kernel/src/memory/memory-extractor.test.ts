@@ -159,7 +159,8 @@ describe('patternMine (§7.6 promotion rule)', () => {
   });
 
   it('自定义 threshold', () => {
-    const existing = Array.from({ length: 9 }, (_, i) =>
+    // occurrences = 已有条目数 + 1（本次）= 9 < threshold 10 → 不晋升
+    const existing = Array.from({ length: 8 }, (_, i) =>
       mkEntry({ id: id(`e${i}`), content: 'use pnpm' }),
     );
     const r = patternMine(existing, 'use pnpm', 'user_preference', 10);

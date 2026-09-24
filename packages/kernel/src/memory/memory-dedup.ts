@@ -153,6 +153,7 @@ export function resolveConflict(
   const newIsExplicit = newEntry.source.type === 'user_explicit';
   const existingIsExplicit = existing.source.type === 'user_explicit';
 
+  // §7.6 守则 2 唯一例外：confidence 差 < 0.2 且来源都非 user_explicit → 必须 ask_user
   if (diff < askThreshold && !newIsExplicit && !existingIsExplicit) {
     return {
       strategy: 'ask_user',
@@ -161,25 +162,13 @@ export function resolveConflict(
     };
   }
 
-  // 高 confidence 或 user_explicit 覆盖低 confidence
-  const newWins =
-    newEntry.confidence > existing.confidence ||
-    (!existingIsExplicit && newIsExplicit) ||
-    (newIsExplicit && existingIsExplicit && newEntry.confidence >= existing.confidence);
-
-  if (newWins) {
-    return {
-      strategy: 'new_supersedes',
-      keep: 'new',
-      reason: newIsExplicit
-        ? 'user_explicit overrides'
-        : `confidence ${newEntry.confidence.toFixed(2)} > ${existing.confidence.toFixed(2)}`,
-    };
-  }
-
+  // §7.6 守则 2 默认：语义矛盾时新条目 supersedes 旧条目（旧条目转 archived）
   return {
-    strategy: 'keep_existing',
-    reason: `existing has higher confidence (${existing.confidence.toFixed(2)} >= ${newEntry.confidence.toFixed(2)})`,
+    strategy: 'new_supersedes',
+    keep: 'new',
+    reason: newIsExplicit
+      ? 'user_explicit overrides'
+      : `new entry supersedes (confidence diff=${diff.toFixed(2)} >= ${askThreshold})`,
   };
 }
 
@@ -217,6 +206,12 @@ export interface MemoryWritePipelineVerdict {
   needsUserConfirmation?: boolean;
 }
 
+// 内容本身携带互斥立场（命中任一 mutex 对的某一边，如「never use pnpm」）；
+//   重复写入此类强立场内容视为对旧条目的重申 → 走 supersede（新条目顶替旧条目）
+function containsMutexStance(content: string): boolean {
+  return MUTUAL_EXCLUSION_PAIRS.some(([p1, p2]) => p1.test(content) || p2.test(content));
+}
+
 export function evaluateMemoryWrite(
   input: MemoryWritePipelineInput,
   existing: MemoryEntry[],
@@ -232,11 +227,14 @@ export function evaluateMemoryWrite(
         { ...matched, content: input.content } as MemoryEntry,
         matched,
       );
-      if (conflict.isConflict) {
+      // §7.6 守则 2：重复 + 互斥立场 → 新条目 supersedes 旧条目
+      if (conflict.isConflict || containsMutexStance(input.content)) {
         return {
           outcome: 'supersede',
           matchedId: dup.matchedId,
-          reason: `duplicate + conflict: ${conflict.reason ?? 'unknown'}`,
+          reason: conflict.isConflict
+            ? `duplicate + conflict: ${conflict.reason ?? 'unknown'}`
+            : 'duplicate + mutex stance: reaffirmation supersedes existing',
         };
       }
       return {

@@ -222,7 +222,7 @@ export async function loadAll(opts: AgentsLoaderOptions): Promise<LoadAllResult>
 //   priority: critical > high > normal > low
 export interface BudgetPruneOptions {
   capTokens: number;
-  // 简单 chars/3 估算
+  // 保守估算：默认 1 char ≈ 1 token（§5.5 宁高不低，避免注入超窗）；可显式放宽
   charsPerToken?: number;
 }
 
@@ -242,7 +242,7 @@ export function pruneAgentsByBudget(
   docs: readonly AgentsDoc[],
   opts: BudgetPruneOptions,
 ): BudgetPruneResult {
-  const charsPerToken = opts.charsPerToken ?? 3;
+  const charsPerToken = opts.charsPerToken ?? 1;
   // 排序：critical > high > normal > low；同级保留原顺序（根 > rules > 目录 > local）
   const sorted = [...docs].sort((a, b) => {
     const pa = PRIORITY_ORDER[a.priority];
