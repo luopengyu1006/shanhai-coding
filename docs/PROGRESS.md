@@ -15,7 +15,8 @@
 | 时间 (UTC) | 任务 | 包 | 状态 | 结果 |
 |---|---|---|---|---|
 | 2026-09-24T16:23:40.293Z | `AUDIT-01` | docs + all | done | 文档 vs 代码全量校真：实测门禁基线（lint 84 errors / typecheck 728 个去重错误 / test 293 失败）+ 7 类根因分类 + 2 处「假绿」门禁 + 9 处「已勾选但为 stub」+ 4 个包 barrel 导出缺失 + renderer 测试 0 执行 + 文档不一致清单 + P0~P3 修复顺序 |
-| 2026-09-24T17:05:00.000Z | `FIX-01` | scripts + contracts + kernel + plugins + telemetry + root | done | **P0 全部 6 项完成**：`git init` + 干净基线 commit `1f1717c`（177 个源文件剥离 BOM、52 个临时产物归档、`.gitignore` 补三条规则）；3 处入口守卫改用新的可测 `isMainModule`（附 14 个跨平台用例）；2 处语法错误修复；RC-1 barrel 自引用修复；`ALLOWED_DEPS` 按 §3.2 放宽 desktop/retrieval；`telemetry` 补 `eval` script。**额外发现并修复 4 处**：`ci-guard` 的 `spawnSync pnpm ENOENT`、`scripts/vitest.config.ts` 漏跑 `ci-guard.test.ts`、185 个文件的 BOM、`check-boundaries.test.ts` 改为棘轮断言。typecheck 728 → **683**，test 用例失败 293 → **217**、通过 515 → **615**。详见 §10 |
+| 2026-09-24T17:05:00.000Z | `FIX-01` | scripts + contracts + kernel + plugins + telemetry + root | done | **P0 全部 6 项完成**：`git init` + 干净基线 commit `1f1717c`（177 个源文件剥离 BOM、52 个临时产物归档、`.gitignore` 补三条规则）；3 处入口守卫改用新的可测 `isMainModule`（附 14 个跨平台用例）；2 处语法错误修复；RC-1 barrel 自引用修复；`ALLOWED_DEPS` 按 §3.2 放宽 desktop/retrieval；`telemetry` 补 `eval` script。**额外发现并修复 4 处**：`ci-guard` 的 `spawnSync pnpm ENOENT`、`scripts/vitest.config.ts` 漏跑 `ci-guard.test.ts`、185 个文件的 BOM、`check-boundaries.test.ts` 改为棘轮断言。typecheck 728 → **683**，test 用例失败 293 → **217**、通过 515 → **615**。详见 §10。已提交为 `1973c82` |
+| 2026-09-24T17:40:00.000Z | `FIX-02` | config + tools-builtin | done | **P1 首批：RC-6 清零 + `registry.ts` 53 错全清 + `@shanhai/config` 成为第一个全绿包**。① `config/src/loader.ts` 的 `AppConfig` / `DEFAULT_CONFIG` 由误引 `@shanhai/contracts` 改回 `./defaults.ts`，补 `type AppConfigInput` 导入，并删掉与 `index.ts` 的 `export * from './defaults.ts'` 撞车的两行冗余转出；`loader.test.ts` 补上缺失的 `DEFAULT_CONFIG` 导入（该文件用了它却从未 import，是 TS2304 + 用例 ReferenceError 的双成因）→ **`config` 包 typecheck 5 错降至 0、测试 4/4 全过**；② `tools-builtin/src/registry.ts` 的 5 条错位 re-export 重构：30 个 manifest 类型 / `CORE_M1_TOOL_NAMES` / `memory_*` / `checkpoint_*` 一律**删除转出**（包根 `index.ts` 已直接 `export *` 其归属模块，重复转出正是 TS2308 的成因），改为按需 `import { ALL_MEMORY_TOOLS }` / `import { ALL_CHECKPOINT_TOOLS }` 供内部 `withRun` 包装使用；仅保留 `getReadTracker` / `markRead` 一条转出并修正路径（`fs-tools` 未被 `index.ts` 直接导出，这是唯一公开路径）→ `registry.ts` 53 错降至 **0**，`tools-builtin` 304 → **250**。typecheck 683 → **624**（累计 728 → 624，**−104 / −14.3%**）；`TS2308` 2 → **0**；`TS2305` 121 → **70**；`TS2304` 104 → **102**；测试文件 ✗73→**72**、用例 ✗217→**215**；lint 零回归（84 err / 14 warn / 327 files 完全一致）。详见 §11 |
 
 **核心结论**：本文件与 `SPEC.md` §19 记录的任务完成度**显著领先于代码的真实可构建状态**。`pnpm verify` 当前在第一步（lint）即失败，§0.5 DoD 第 1 条（`pnpm verify` 全绿）对所有已勾选任务卡均不成立。后续任何新任务卡都必须在本节记录的基线之上开工，**不得再沿用历史流水中「typecheck EXIT=0（12 包全过）」的结论**。
 
@@ -252,7 +253,76 @@ Error: Cannot find module './main.ts' imported from .../apps/renderer/src/main.t
 - **未补 `plugins` 包的测试**（P2）；`plugins` 现仍无任何 `*.test.ts`
 - **未动 `SPEC.md` 一个字节**（297582 B / 186 围栏 / 4687 行，前后一致）：勾选回退与 §3.2 文字同步属 `QQ-0003` / `QQ-0005` 的裁决后动作，须按 §21.4 递增版本号并写 ADR
 - **未接真 `ApiEmbeddingAdapter` / `RgAdapter`**（`QQ-0006` 待裁决）
-- **未提交 P0 代码改动**：基线 commit `1f1717c` 只含卫生处理（BOM 剥离 + 归档 + `.gitignore` + 文档）；11 个代码文件的改动留在工作区待复核，以便「基线 → 修复」的 diff 清晰可审
+- **未提交 P0 代码改动**：基线 commit `1f1717c` 只含卫生处理（BOM 剥离 + 归档 + `.gitignore` + 文档）；11 个代码文件的改动留在工作区待复核，以便「基线 → 修复」的 diff 清晰可审 → **已于 `1973c82` 提交**
+
+### 11. P1 首批执行结果（`FIX-02`，2026-09-24）
+
+范围：§9 P1 建议的前两步 —— RC-6（barrel 重复导出，2 处）与 RC-2 中单文件收益最大的 `tools-builtin/src/registry.ts`（53 错）。
+
+#### 11.1 前后对比
+
+| 指标 | P0 后 | FIX-02 后 | Δ |
+|---|---|---|---|
+| typecheck 去重错误 | 683 | **624** | **−59**（累计 728 → 624，**−104 / −14.3%**） |
+| `TS2308`（barrel 重复导出） | 2 | **0** | RC-6 **清零** |
+| `TS2305`（模块无此导出成员） | 121 | **70** | −51 |
+| `TS2304`（找不到名字） | 104 | **102** | −2 |
+| `TS7006` / `TS2552` | 27 / 7 | **25 / 5** | 连带修正 |
+| **`config` 包错误** | 5 | **0** | ✅ **第一个 typecheck 清零的包** |
+| `tools-builtin` 包错误 | 304 | **250** | −54 |
+| 其中 `registry.ts` | 53 | **0** | **全清** |
+| `pnpm lint` | 84 err + 14 warn / 327 files | **完全一致** | 零回归 |
+| 测试文件 ✗/✓ | 73 / 17 | **72 / 18** | −1 / +1 |
+| 测试用例 ✗/✓ | 217 / 615 | **215 / 617** | −2 / +2 |
+| **`config` 包测试** | 2✗ / 2✓ | **4 passed (4)** | ✅ **第一个测试全绿的包** |
+
+`@shanhai/config` 因此成为**第一个同时满足「typecheck 0 错 + 测试全过」的包**（`contracts` 尚有 8 个 TS4111、`cli` 8 个、`plugins` 2 个且无测试）。两个转绿的用例是 `returns defaults when only builtin layer present` 与 `returns ConfigInvalidError for invalid value`——前者因 `DEFAULT_CONFIG` 此前从 `@shanhai/contracts` 误引而在运行时为 `undefined`，后者因 `loader.test.ts` 从未 import `DEFAULT_CONFIG` 而抛 ReferenceError（注意 `schema.ts:58` 的 `dimensions: z.number().int().positive()` **本身是正确的**，问题纯在测试文件的缺失导入）。
+
+未动的错误码（仍留待 P1 后续）：`TS4111` **300**、`TS2304` **102**、`TS2305` **70**、`TS2339` **46**、`TS1361` **33**、`TS7006` 25、`TS2554` 14、`TS2724` 10、`TS18046` 6、`TS2552` 5、`TS2739` 5、`TS2345` 4、`TS2532` 2、`TS2353` 2。
+
+按包剩余分布：`tools-builtin` **250**、`kernel` **120**、`storage` **92**、`retrieval` **58**、`providers` **39**、`desktop` **20**、`telemetry` **15**、`guard` **12**、`contracts` **8**、`cli` **8**、`plugins` **2**、`config` **0**。
+
+#### 11.2 关键设计判断：为什么是「删除转出」而不是「修正路径」
+
+`registry.ts` 的 5 条 re-export 是整体错位一位（`@shanhai/contracts` → 应为 `./core.ts`；`./checkpoint-tools.ts` → 应为 `./manifest.ts`；`./core.ts` → 应为 `./fs-tools.ts`；`./fs-tools.ts` → 应为 `./memory-tools.ts`；`./memory-tools.ts` → 应为 `./checkpoint-tools.ts`）。**只把路径改对会引入约 48 个新的 TS2308**，因为包根 `index.ts` 已经 `export * from './checkpoint-tools.ts' / './core.ts' / './manifest.ts' / './memory-tools.ts'`，`registry.ts` 再转出一遍就构成歧义导出——这正是 RC-6 第 2 条的成因。
+
+故采取的方案是：
+
+| 原 re-export | 处置 | 理由 |
+|---|---|---|
+| `CORE_M1_TOOL_NAMES` | **删除** | `index.ts` 已 `export * from './core.ts'` |
+| 30 个 `*Input` / `*Output` 类型 | **删除** | `index.ts` 已 `export * from './manifest.ts'` |
+| `ALL_MEMORY_TOOLS` / `MEMORY_TOOL_NAMES` / 9 个 `memory*Tool` | **删除转出**，改为 `import { ALL_MEMORY_TOOLS } from './memory-tools.ts'` | `index.ts` 已 `export * from './memory-tools.ts'`；而 `registry.ts` 内部第 150 行 `ALL_MEMORY_TOOLS.map(withRun)` **需要本地绑定** —— 原写法用 `export ... from` 根本不产生本地绑定，这才是 TS2304 的真正来源 |
+| `ALL_CHECKPOINT_TOOLS` / `CHECKPOINT_TOOL_NAMES` / 4 个 `checkpoint*Tool` | 同上，改为 `import { ALL_CHECKPOINT_TOOLS } from './checkpoint-tools.ts'` | 同理，第 151 行需要本地绑定 |
+| `getReadTracker` / `markRead` | **保留转出，仅修正路径** `./core.ts` → `./fs-tools.ts` | `fs-tools.ts` **未被** `index.ts` 直接 `export *`（因为 `registry.ts` 要用 `withRun` 包装后的版本遮蔽裸工具），所以这是二者唯一的公开路径 |
+
+#### 11.3 验证（§0.1 硬规则 10：不只看错误数下降）
+
+错误数下降**不等于** API 面没被削掉，故额外做了两项正向验证：
+
+1. **barrel 冲突扫描**：用 Node 脚本沿 `index.ts` 的 `export *` 链收集全部导出名并查重 —— `tools-builtin` 110 个符号 **0 冲突**、`config` 29 个 **0 冲突**、`kernel` 74 个 **0 冲突**（顺带确认 `kernel` barrel 目前也没有歧义导出）。
+2. **公开 API 可达性断言**：抽查 25 个 `tools-builtin` 关键符号（`CORE_M1_TOOL_NAMES` / `getReadTracker` / `markRead` / `ALL_MEMORY_TOOLS` / `memoryWriteTool` / `ALL_CHECKPOINT_TOOLS` / `checkpointRestoreTool` / 6 个 manifest 类型 / `readFileTool` / `terminalCreateTool` / `codeintelImpactTool` / `withRun` / `ALL_M1_TOOLS` / `ALL_M3_TOOLS` / `ALL_M5_TOOLS` / `ALL_TOOLS` 等）+ 9 个 `config` 符号（`AppConfig` / `DEFAULT_CONFIG` / `AppConfigSchema` / `AppConfigInput` / `loadConfig` / `mergeLayers` / `parseLayer` / `validate` / `ConfigLayer`），**全部可达**。
+
+> 这两项验证应固化为脚本（建议 `scripts/check-barrel.ts` + 纳入 `pnpm verify`）。理由：barrel 重复导出与「符号意外从公开面消失」都是**静默失效**——前者只在下游 import 时报错，后者连报错都没有，直到某个消费者取不到符号。本轮 `registry.ts` 同时踩了这两类。
+
+#### 11.4 FIX-02 未做的事
+
+- **`config` 包已完全清零**（typecheck 0 错 + 测试 4/4），无残留
+- **未修 `tools-builtin` 残留 250 错**：主体在 `fs-tools.ts` 56 / `memory-tools.ts` 40 / `git-tools.ts` 35 / `shell-tools.ts` 32 / `terminal-tools.ts` 19 / `checkpoint-tools.ts` 16，绝大多数是 RC-3（TS4111）
+- **未补 `index.ts` 的 barrel 缺口**（审计 §5：`git-tools` / `apply-patch` / `project-verify` / `test-analyze` 仍未从包根导出）—— 属 P3，且补的时候必须同步跑 11.3 的冲突扫描，否则会把 `readFileTool` 这类被 `withRun` 遮蔽的名字重新变成歧义导出
+- **未动 `kernel` 的 8 个未导出模块**（P3）
+- **未动 `SPEC.md`**（仍 297582 B / 186 围栏 / 4687 行）
+
+#### 11.5 P1 剩余工作的建议切法
+
+按「单文件收益 ÷ 改动风险」排序：
+
+| 批次 | 目标 | 预计消解 | 风险 |
+|---|---|---|---|
+| P1-a | RC-2 剩余 70 处 `TS2305`：按 11.2 的方法逐包把 import 指回真实归属模块（`providers/openai-compatible/provider.ts` 的 4 个 sse 符号、`retrieval/search/retrieval-service.ts` 的 5 个 rrf/semantic 符号、`plugins/plugin-host.ts` 的 `HookRegistry`、`kernel/memory/memory-service.ts` 的 dedup/injector 符号、`guard/path-guard.ts` 的 `normalizePath`） | ~70 | 低（纯 import 改向，且多数只需把跨包 import 改为同包相对 import） |
+| P1-b | RC-4 的 33 处 `TS1361`：`import type` → `import`（被 `new` 的类） | ~33 | 低（机械） |
+| P1-c | RC-7 的 102 处 `TS2304`（多为测试文件缺 import，`config/src/loader.test.ts` 即为此类且已修）+ 46 处 `TS2339`（`EventStore.db` 等基类字段名不符） | ~148 | 中（需逐个确认意图） |
+| P1-d | RC-3 的 300 处 `TS4111`：**放最后**。优先把 `Record<string, unknown>` 换成具名 Row 类型而非改 `['x']` 下标，否则等于把类型安全问题藏进索引访问里 | ~300 | 中高（`storage/src/repos/memory-repository.ts` 44 处、`tools-builtin/src/fs-tools.ts` 56 处集中，可批量但须逐处核对） |
 
 ---
 

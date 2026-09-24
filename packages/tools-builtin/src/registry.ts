@@ -3,64 +3,11 @@
 
 import type { Tool, ToolExecutionContext, ToolResult } from '@shanhai/contracts';
 
-export { CORE_M1_TOOL_NAMES } from '@shanhai/contracts';
-export type {
-  ArtifactListInput,
-  ArtifactListOutput,
-  ArtifactReadInput,
-  ArtifactReadOutput,
-  AskUserInput,
-  AskUserOutput,
-  FileInfoInput,
-  FileInfoOutput,
-  FinishRunInput,
-  FinishRunOutput,
-  GlobInput,
-  GlobOutput,
-  GrepInput,
-  GrepOutput,
-  ListDirInput,
-  ListDirOutput,
-  ReadFileInput,
-  ReadFileOutput,
-  ReportProgressInput,
-  ReportProgressOutput,
-  RunCommandInput,
-  RunCommandOutput,
-  ScratchpadWriteInput,
-  ScratchpadWriteOutput,
-  SearchReplaceInput,
-  SearchReplaceOutput,
-  TodoWriteInput,
-  TodoWriteOutput,
-  WriteFileInput,
-  WriteFileOutput,
-} from './checkpoint-tools.ts';
-export { getReadTracker, markRead } from './core.ts';
-export {
-  ALL_MEMORY_TOOLS,
-  MEMORY_TOOL_NAMES,
-  memoryArchiveTool,
-  memoryListTool,
-  memoryPinTool,
-  memoryPromoteTool,
-  memoryRecallTool,
-  memoryRejectTool,
-  memoryRemoveTool,
-  memoryUpdateTool,
-  memoryWriteTool,
-} from './fs-tools.ts';
-export {
-  ALL_CHECKPOINT_TOOLS,
-  CHECKPOINT_TOOL_NAMES,
-  checkpointCreateTool,
-  checkpointDiffTool,
-  checkpointListTool,
-  checkpointRestoreTool,
-} from './memory-tools.ts';
-
 // 注：readFileTool / writeFileTool / ... 等在下方用 withRun 包过后再 export。
+// CORE_M1_TOOL_NAMES / manifest 的 Input-Output 类型 / memory_* / checkpoint_* 由包根
+// index.ts 直接从各自归属模块 export *；此处不重复转出，否则触发 TS2308 歧义导出。
 
+import { ALL_CHECKPOINT_TOOLS } from './checkpoint-tools.ts';
 import { codeintelDependenciesTool, codeintelImpactTool } from './codeintel-deps-tools.ts';
 import {
   codeintelDefinitionTool,
@@ -78,6 +25,7 @@ import {
   searchReplaceTool,
   writeFileTool,
 } from './fs-tools.ts';
+import { ALL_MEMORY_TOOLS } from './memory-tools.ts';
 import {
   askUserTool,
   finishRunTool,
@@ -93,6 +41,9 @@ import {
   terminalSendTool,
   terminalStatusTool,
 } from './terminal-tools.ts';
+
+// fs-tools 未被包根 index.ts 直接 export *，写前必读追踪器只能经此转出。
+export { getReadTracker, markRead } from './fs-tools.ts';
 
 // 包装器：通过 Proxy 在保留原 tool 全部字段的同时补一个 .run(input, ctx) 方法。
 //   Tool 接口要求 run 必填（contracts/src/types/tool.ts）；本包装层确保所有

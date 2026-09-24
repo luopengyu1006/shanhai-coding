@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { isOk } from '@shanhai/contracts';
 import { describe, expect, it } from 'vitest';
+import { DEFAULT_CONFIG } from './defaults.ts';
 import { loadConfig, mergeLayers, parseLayer } from './loader.ts';
 
 describe('@shanhai/config loader', () => {

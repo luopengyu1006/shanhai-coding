@@ -1,13 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs';
-import {
-  type AppConfig,
-  ConfigInvalidError,
-  DEFAULT_CONFIG,
-  err,
-  ok,
-  type Result,
-} from '@shanhai/contracts';
-import { AppConfigSchema } from './schema.ts';
+import { ConfigInvalidError, err, ok, type Result } from '@shanhai/contracts';
+import { type AppConfig, DEFAULT_CONFIG } from './defaults.ts';
+import { type AppConfigInput, AppConfigSchema } from './schema.ts';
 
 export type ConfigLayer = 'builtin' | 'global' | 'project' | 'session';
 
@@ -102,6 +96,3 @@ export function loadConfig(sources: LayerSources): Result<AppConfig> {
   const merged = mergeLayers(sources);
   return validate(merged);
 }
-
-export type { AppConfig };
-export { DEFAULT_CONFIG };
