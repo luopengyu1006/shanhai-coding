@@ -95,7 +95,7 @@ export class MockLocalEmbeddingAdapter implements EmbeddingBackend {
     for (const raw of req.inputs) {
       const prefix = prefixFor(this.spec, req.purpose);
       const joined = prefix + raw;
-      const tokenLen = estimateCharsToTokens(joined, 1.0);
+      const tokenLen = estimateCharsToTokens(joined.length, 1.0);
       if (exceedsMaxInput(this.spec, raw, prefix, tokenLen)) {
         throw new EmbeddingChunkTooLongError({
           message: `embedding chunk exceeds maxInputTokens=${this.spec.maxInputTokens} (input chars=${raw.length}, est tokens=${tokenLen})`,
@@ -190,7 +190,7 @@ export class ApiEmbeddingAdapter implements EmbeddingBackend {
     }
     // §5.6.3 长度校验（API 通道仍受 spec.maxInputTokens 约束）
     for (const raw of inputs) {
-      const tokenLen = estimateCharsToTokens(raw, 1.0);
+      const tokenLen = estimateCharsToTokens(raw.length, 1.0);
       if (exceedsMaxInput(this.spec, raw, '', tokenLen)) {
         throw new EmbeddingChunkTooLongError({
           message: `embedding input exceeds maxInputTokens=${this.spec.maxInputTokens} (api, input chars=${raw.length})`,

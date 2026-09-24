@@ -238,16 +238,7 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
         return list.map((s) => s.id);
       },
     },
-    ...(kernelSnapshotPort.backend !== 'disabled'
-      ? {
-          snapshot: {
-            backend: kernelSnapshotPort.backend,
-            isReady: (ws: string): Promise<boolean> => kernelSnapshotPort.isReady(ws),
-            capture: (r: string, t: string[]): Promise<never> =>
-              kernelSnapshotPort.capture(r, t) as Promise<never>,
-          },
-        }
-      : {}),
+    ...(kernelSnapshotPort.backend !== 'disabled' ? { snapshot: kernelSnapshotPort } : {}),
     workspaceRoot,
   });
   try {
@@ -293,28 +284,9 @@ export async function heartbeat(rt: RuntimeHandle): Promise<'ready' | 'shutdown'
   return rt.state() === 'ready' ? 'ready' : 'shutdown';
 }
 
-// M5-03.1：把 contracts.SnapshotPort 适配为 kernel 内嵌的 SnapshotPort。
-// kernel 包内嵌的 SnapshotPort 缺 list/diff（仅 capture/isReady/restore）；
-// meta 在 capture 时丢弃（kernel 调用约定无 meta 入参）。
-// M5-02.1 复用：SnapshotTimingScheduler 的 SnapshotPortLike 接受 capture(reason, targets, meta?)，
-//   本 adapter 的 capture 签名虽然不显式接 meta，但额外参数被忽略，结构上仍兼容 duck-type。
+// M5-03.1 起 kernel 不再自定义 SnapshotPort，而是转发 §11.5 在 contracts 的唯一定义，
+// 两份定义的分歧（kernel 缺 list/diff、capture 用 string 而非 CheckpointReason）随之消失。
+// 本函数因此退化为恒等透传；保留导出以维持既有 API 与调用点不变。
 export function adapterToKernelSnapshotPort(input: ContractsSnapshotPort): KernelSnapshotPort {
-  return {
-    backend: input.backend,
-    async isReady(workspaceRoot: string): Promise<boolean> {
-      return await input.isReady(workspaceRoot);
-    },
-    async capture(reason: string, targets: string[]): Promise<string> {
-      const id = await input.capture(reason as never, targets);
-      return id as unknown as string;
-    },
-    async restore(checkpointId, opts) {
-      const report = await input.restore(checkpointId as never, opts);
-      return {
-        restoredPaths: report.restoredPaths,
-        failedPaths: report.failedPaths,
-        dryRun: report.dryRun,
-      };
-    },
-  };
+  return input;
 }

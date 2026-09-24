@@ -21,6 +21,7 @@ import {
   ALL_MEMORY_TOOLS,
   getMemoryService,
   MEMORY_TOOL_NAMES,
+  type MemoryInjectionLike,
   type MemoryServiceHandle,
   type MemoryWriteResultLike,
   memoryArchiveTool,

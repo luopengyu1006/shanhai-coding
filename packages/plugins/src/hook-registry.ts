@@ -80,12 +80,9 @@ export class HookRegistry {
       this.handlers.set(point, list);
     }
     list.push(reg);
-    // §9.7 排序：priority 降序；同 priority 保持插入顺序（orderCounter）
-    list.sort((a, b) => {
-      if (a.priority !== b.priority) return b.priority - a.priority;
-      return 0;
-    });
-    this.orderCounter++;
+    // §9.7：同点 hook 按 priority 降序串行。Array.prototype.sort 自 ES2019 起稳定，
+    // 故同 priority 自然保持注册顺序，无需额外序号字段。
+    list.sort((a, b) => b.priority - a.priority);
   }
 
   unregister(id: string): boolean {
@@ -160,14 +157,23 @@ export class HookRegistry {
       }
       const elapsedMs = Date.now() - start;
       if (elapsedMs > this.defaultTimeoutMs && this.onTimeout) {
-        this.onTimeout({ id: reg.id, point, elapsedMs, at: new Date().toISOString() as IsoTimestamp });
+        this.onTimeout({
+          id: reg.id,
+          point,
+          elapsedMs,
+          at: new Date().toISOString() as IsoTimestamp,
+        });
       }
 
       if (!result) continue;
 
       // §9.7：block 立即停
       if (result.action === 'block') {
-        return { blocked: true, reason: result.reason, ...(result.userMessage ? { userMessage: result.userMessage } : {}) };
+        return {
+          blocked: true,
+          reason: result.reason,
+          ...(result.userMessage ? { userMessage: result.userMessage } : {}),
+        };
       }
 
       // §9.7：continue + payload 改写

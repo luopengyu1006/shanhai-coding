@@ -1,11 +1,16 @@
-import type {
-  AuthorizeRequest,
-  PermissionDecision,
-  PermissionDetail,
-  Tool,
-  ToolCallRecord,
-  ToolExecutionContext,
+import {
+  type AuthorizeRequest,
+  asCheckpointId,
+  type PermissionDecision,
+  type PermissionDetail,
+  type SnapshotPort,
+  type Tool,
+  type ToolCallRecord,
+  type ToolExecutionContext,
 } from '@shanhai/contracts';
+
+// §11.5 的 SnapshotPort 唯一权威定义在 contracts；此处仅转发，避免双份定义漂移。
+export type { SnapshotPort };
 
 export interface ToolPipelineHooks {
   before?(ctx: ToolExecutionContext, args: unknown): Promise<void> | void;
@@ -20,20 +25,6 @@ export interface AuthorizeAdapter {
     | { allowed: 'ask'; request: PermissionDetail }
     | { allowed: false; reason: string }
   >;
-}
-
-export interface SnapshotPort {
-  readonly backend: 'shadow_git' | 'file_backup' | 'disabled';
-  isReady(workspaceRoot: string): Promise<boolean>;
-  capture(reason: string, targets: string[]): Promise<string>;
-  restore(
-    checkpointId: string,
-    opts?: { paths?: string[]; dryRun?: boolean },
-  ): Promise<{
-    restoredPaths: string[];
-    failedPaths: Array<{ path: string; reason: string }>;
-    dryRun: boolean;
-  }>;
 }
 
 export interface PipelineOptions {
@@ -289,10 +280,21 @@ export function makeNoopSnapshot(): SnapshotPort {
       return false;
     },
     async capture() {
-      return '';
+      return asCheckpointId('');
+    },
+    async list() {
+      return [];
+    },
+    async diff() {
+      return [];
     },
     async restore() {
-      return { restoredPaths: [], failedPaths: [], dryRun: false };
+      return {
+        checkpointId: asCheckpointId(''),
+        restoredPaths: [],
+        failedPaths: [],
+        dryRun: false,
+      };
     },
   };
 }

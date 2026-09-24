@@ -224,7 +224,7 @@ describe('ApiEmbeddingAdapter (M3-02 §5.6.2 API 通道)', () => {
       model: OPENAI_SPEC.id,
     });
     expect(vectors[0]).toHaveLength(OPENAI_SPEC.dimensions);
-    const sum = vectors[0]?.reduce((s, x) => s + x * x, 0);
+    const sum = vectors[0]?.reduce((s, x) => s + x * x, 0) ?? 0;
     expect(Math.sqrt(sum)).toBeCloseTo(1, 6);
   });
 

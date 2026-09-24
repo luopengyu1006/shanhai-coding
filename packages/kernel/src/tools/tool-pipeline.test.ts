@@ -1,5 +1,6 @@
 import type { Tool, ToolExecutionContext, ToolProgressEvent } from '@shanhai/contracts';
 import {
+  asCheckpointId,
   asRunId,
   asSessionId,
   asToolCallId,
@@ -229,10 +230,21 @@ describe('ToolPipeline', () => {
         },
         async capture(_reason, _targets) {
           captured = true;
-          return 'ckp_1';
+          return asCheckpointId('ckp_1');
+        },
+        async list() {
+          return [];
+        },
+        async diff() {
+          return [];
         },
         async restore() {
-          return { restoredPaths: [], failedPaths: [], dryRun: false };
+          return {
+            checkpointId: asCheckpointId('ckp_1'),
+            restoredPaths: [],
+            failedPaths: [],
+            dryRun: false,
+          };
         },
       },
     });
@@ -261,10 +273,21 @@ describe('ToolPipeline', () => {
         },
         async capture() {
           called = true;
-          return 'x';
+          return asCheckpointId('x');
+        },
+        async list() {
+          return [];
+        },
+        async diff() {
+          return [];
         },
         async restore() {
-          return { restoredPaths: [], failedPaths: [], dryRun: false };
+          return {
+            checkpointId: asCheckpointId('x'),
+            restoredPaths: [],
+            failedPaths: [],
+            dryRun: false,
+          };
         },
       },
     });

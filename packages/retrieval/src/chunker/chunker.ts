@@ -263,7 +263,7 @@ export function enforceTokenLimit(chunk: Chunk, opts: TokenLimitOptions): Chunk[
         details: { chunkStartLine: chunk.startLine, lines: lines.length },
       });
     }
-    const lineLen = lines[i]?.length + 1; // +1 for \n
+    const lineLen = (lines[i]?.length ?? 0) + 1; // +1 for \n
     if (charsInWindow + lineLen > maxChars && i > windowStart) {
       // 切一段
       const segment = lines.slice(windowStart, i).join('\n');
@@ -282,7 +282,7 @@ export function enforceTokenLimit(chunk: Chunk, opts: TokenLimitOptions): Chunk[
       windowStart = i - overlapLines;
       if (windowStart < 0) windowStart = 0;
       charsInWindow = 0;
-      for (let j = windowStart; j < i; j += 1) charsInWindow += lines[j]?.length + 1;
+      for (let j = windowStart; j < i; j += 1) charsInWindow += (lines[j]?.length ?? 0) + 1;
     }
     charsInWindow += lineLen;
   }

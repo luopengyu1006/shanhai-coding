@@ -4,6 +4,7 @@ import { describe, expect, it } from 'vitest';
 import {
   createReflectCoordinator,
   ReflectCoordinator,
+  type ReflectCoordinatorDeps,
   type ReflectCoordinatorMemoryPort,
 } from './reflect-coordinator.ts';
 
