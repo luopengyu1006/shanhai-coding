@@ -7,7 +7,7 @@ import {
   SessionList,
   ToolCard,
   YoloBanner,
-} from './app/layout.ts';
+} from './app/layout.tsx';
 
 export interface AppProps {
   sessions: Array<{ id: string; title: string; updatedAt: string }>;
@@ -91,6 +91,7 @@ export function App(props: AppProps): ReactNode {
           </div>
           <div className="tools">
             {props.tools.map((t, i) => (
+              // biome-ignore lint/suspicious/noArrayIndexKey: ToolCard 无唯一 id，name+index 组合保证唯一
               <ToolCard key={`${t.name}-${i}`} {...t} />
             ))}
           </div>

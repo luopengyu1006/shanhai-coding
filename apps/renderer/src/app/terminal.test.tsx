@@ -1,7 +1,7 @@
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
-import type { TerminalPanelState, TerminalTab } from './terminal.ts';
-import { reduceTerminal, TerminalInput, TerminalTabs, TerminalView } from './terminal.ts';
+import type { TerminalPanelState, TerminalTab } from './terminal.tsx';
+import { reduceTerminal, TerminalInput, TerminalTabs, TerminalView } from './terminal.tsx';
 
 function mkTab(id: string, title: string): TerminalTab {
   return { id, title, terminalId: id, alive: true, output: [], inputDraft: '' };

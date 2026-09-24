@@ -5,7 +5,7 @@ import {
   InjectionPreview,
   initialInjectionPreviewState,
   injectionPreviewReducer,
-} from './injection-preview.ts';
+} from './injection-preview.tsx';
 
 const SAMPLE: InjectedMemoryView[] = [
   {

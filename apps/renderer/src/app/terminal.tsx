@@ -144,7 +144,7 @@ export function TerminalInput(props: {
   function handle(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
     props.onSubmit();
-    e.currentTarget.value = '';
+    props.onChange('');
   }
   return (
     <form onSubmit={handle} className="terminal-input">

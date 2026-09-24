@@ -126,32 +126,79 @@ export interface DiffHunk {
   deletions: number;
 }
 
+type DiffOp = { kind: 'equal' | 'del' | 'add'; oIdx: number; mIdx: number };
+
+function buildLcsTable(o: string[], m: string[]): number[][] {
+  const n = o.length;
+  const mm = m.length;
+  const dp: number[][] = Array.from({ length: n + 1 }, () => new Array<number>(mm + 1).fill(0));
+  for (let i = n - 1; i >= 0; i -= 1) {
+    const row = dp[i];
+    const next = dp[i + 1];
+    if (!row || !next) continue;
+    for (let j = mm - 1; j >= 0; j -= 1) {
+      row[j] = o[i] === m[j] ? (next[j + 1] ?? 0) + 1 : Math.max(next[j] ?? 0, row[j + 1] ?? 0);
+    }
+  }
+  return dp;
+}
+
+function buildEditScript(o: string[], m: string[], dp: number[][]): DiffOp[] {
+  const ops: DiffOp[] = [];
+  let i = 0;
+  let j = 0;
+  while (i < o.length && j < m.length) {
+    if (o[i] === m[j]) {
+      ops.push({ kind: 'equal', oIdx: i, mIdx: j });
+      i += 1;
+      j += 1;
+    } else if ((dp[i + 1]?.[j] ?? 0) >= (dp[i]?.[j + 1] ?? 0)) {
+      ops.push({ kind: 'del', oIdx: i, mIdx: j });
+      i += 1;
+    } else {
+      ops.push({ kind: 'add', oIdx: i, mIdx: j });
+      j += 1;
+    }
+  }
+  while (i < o.length) {
+    ops.push({ kind: 'del', oIdx: i, mIdx: j });
+    i += 1;
+  }
+  while (j < m.length) {
+    ops.push({ kind: 'add', oIdx: i, mIdx: j });
+    j += 1;
+  }
+  return ops;
+}
+
+function groupHunks(ops: DiffOp[]): DiffHunk[] {
+  const hunks: DiffHunk[] = [];
+  let current: DiffHunk | null = null;
+  for (const op of ops) {
+    if (op.kind === 'equal') {
+      if (current) hunks.push(current);
+      current = null;
+      continue;
+    }
+    if (!current) {
+      current = { startLine: op.mIdx + 1, endLine: op.mIdx, additions: 0, deletions: 0 };
+    }
+    if (op.kind === 'add') {
+      current.additions += 1;
+      current.endLine = op.mIdx + 1;
+    } else {
+      current.deletions += 1;
+    }
+  }
+  if (current) hunks.push(current);
+  return hunks;
+}
+
 export function computeHunks(original: string, modified: string): DiffHunk[] {
   const o = original.split('\n');
   const m = modified.split('\n');
-  const hunks: DiffHunk[] = [];
-  let i = 0;
-  let j = 0;
-  while (i < o.length || j < m.length) {
-    if (o[i] === m[j]) {
-      i += 1;
-      j += 1;
-      continue;
-    }
-    const start = j + 1;
-    let additions = 0;
-    let deletions = 0;
-    while (i < o.length && o[i] !== m[j]) {
-      deletions += 1;
-      i += 1;
-    }
-    while (j < m.length && (i >= o.length || o[i] !== m[j])) {
-      additions += 1;
-      j += 1;
-    }
-    hunks.push({ startLine: start, endLine: j, additions, deletions });
-  }
-  return hunks;
+  const dp = buildLcsTable(o, m);
+  return groupHunks(buildEditScript(o, m, dp));
 }
 
 export function DiffViewer({
@@ -178,6 +225,7 @@ export function DiffViewer({
       <table>
         <tbody>
           {original.split('\n').map((line, i) => (
+            // biome-ignore lint/suspicious/noArrayIndexKey: diff 行按位置对齐，索引即稳定标识
             <tr key={`o-${i}`} className="diff-row-deleted">
               <td className="line-no">{i + 1}</td>
               <td className="marker">-</td>
@@ -185,6 +233,7 @@ export function DiffViewer({
             </tr>
           ))}
           {modified.split('\n').map((line, i) => (
+            // biome-ignore lint/suspicious/noArrayIndexKey: diff 行按位置对齐，索引即稳定标识
             <tr key={`m-${i}`} className="diff-row-added">
               <td className="line-no">{i + 1}</td>
               <td className="marker">+</td>
@@ -195,6 +244,7 @@ export function DiffViewer({
       </table>
       <footer>
         {hunks.map((h, idx) => (
+          // biome-ignore lint/suspicious/noArrayIndexKey: hunk 序号即其稳定标识
           <div className="hunk-controls" key={idx}>
             <span>
               hunk {idx + 1}: +{h.additions}/-{h.deletions}
@@ -229,14 +279,16 @@ export function InputBox({
 }: InputBoxProps): ReactNode {
   function handleSubmit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
-    const value = e.currentTarget.value.trim();
+    const form = e.currentTarget;
+    const raw = new FormData(form).get('input');
+    const value = typeof raw === 'string' ? raw.trim() : '';
     if (!value) return;
     onSend(value);
-    e.currentTarget.value = '';
+    form.reset();
   }
   return (
     <form onSubmit={handleSubmit} className="input-box">
-      <textarea placeholder={placeholder} rows={multiLine ? 3 : 1} />
+      <textarea name="input" placeholder={placeholder} rows={multiLine ? 3 : 1} />
       <div className="input-actions">
         <button type="submit" disabled={busy}>
           发送

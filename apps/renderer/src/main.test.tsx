@@ -1,6 +1,6 @@
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
-import { App } from './main.ts';
+import { App } from './main.tsx';
 
 describe('App composition', () => {
   it('renders all key panels', () => {
