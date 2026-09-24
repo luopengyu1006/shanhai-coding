@@ -1,0 +1,27 @@
+{
+  "name": "@shanhai/kernel",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -b",
+    "typecheck": "tsc -b",
+    "test": "vitest run",
+    "lint": "biome check ."
+  },
+  "dependencies": {
+    "@shanhai/contracts": "workspace:*",
+    "@shanhai/storage": "workspace:*",
+    "@shanhai/guard": "workspace:*",
+    "@shanhai/providers": "workspace:*",
+    "@shanhai/tools-builtin": "workspace:*",
+    "@shanhai/config": "workspace:*",
+    "@shanhai/telemetry": "workspace:*"
+  }
+}

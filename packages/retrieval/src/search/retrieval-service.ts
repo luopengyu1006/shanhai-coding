@@ -1,0 +1,319 @@
+// SPEC §8.1 / §8.3 / §16.2 / §19 M3-05 — retrieval_search 三通道融合顶层
+//   入口：接收 RetrievalSearchOptions，组装 3 个 ChannelSource，
+//     调 retrieval.fusion.reciprocalRankFusion 融合
+//     输出 RetrievalSearchResult（含每通道命中分布指标 metrics）
+//
+// 设计：contracts 提供 ChannelSource 接口 + RetrievalSearchOptions/Result；
+//   retrieval 提供具体 ChannelSource（lexical / syntax / semantic）和顶层入口。
+//   §3.2 DI：依赖（embedding / vector backend / ripgrep / symbol-indexer）
+//   在 kernel runtime bootstrap（M1-21）注入。
+
+import {
+  type ChannelMetrics,
+  type ChannelName,
+  type ChannelSource,
+  computeChannelMetrics,
+  type EmbeddingBackend,
+  type EmbeddingModelSpec,
+  type FusedItem,
+  type Result,
+  type RetrievalHit,
+  type RetrievalInternalError,
+  RetrievalNoBackendError,
+  RetrievalQueryInvalidError,
+  type RetrievalSearchOptions,
+  type RetrievalSearchResult,
+  reciprocalRankFusion,
+  type SemanticChannelSource,
+  tryCreateSemanticSource,
+  type VectorBackend,
+} from '@shanhai/contracts';
+
+// ─── 1. lexical source（rg / ripgrep 包装）──────────────────
+//   M2-10 已实现 RgAdapter.search，返回 AsyncIterable<RgHit>。
+//   本卡不重复 ripgrep 集成测试，只做 ChannelSource 接口适配。
+export interface LexicalSourceOptions {
+  // 由 runtime 注入 ripgrep adapter；本卡不直接 import @shanhai/retrieval/rg/ripgrep.ts
+  //   因为那个文件是适配器（副作用 spawn ripgrep），单测层用 InMemoryLexicalSource
+  fetchItems: (query: string, topK: number) => Promise<Array<{ id: string; payload: unknown }>>;
+}
+
+export class LexicalChannelSource implements ChannelSource {
+  readonly name = 'lexical' as const;
+  enabled: boolean;
+  private readonly fetchItems: LexicalSourceOptions['fetchItems'];
+  constructor(opts: LexicalSourceOptions) {
+    this.fetchItems = opts.fetchItems;
+    this.enabled = true;
+  }
+  setEnabled(v: boolean): void {
+    this.enabled = v;
+  }
+  async fetch(
+    query: string,
+    topK: number,
+  ): Promise<Result<Array<{ id: string; payload: unknown }>, never>> {
+    if (!this.enabled) return { ok: true, value: [] };
+    return { ok: true, value: await this.fetchItems(query, topK) };
+  }
+}
+
+// ─── 2. syntax source（SymbolIndexer.listSymbolsByName/PathPrefix 包装）───
+//   同 lexical：本卡用回调方式注入，让单测可独立构造 InMemorySyntaxSource。
+export interface SyntaxSourceOptions {
+  fetchItems: (query: string, topK: number) => Promise<Array<{ id: string; payload: unknown }>>;
+}
+
+export class SyntaxChannelSource implements ChannelSource {
+  readonly name = 'syntax' as const;
+  enabled: boolean;
+  private readonly fetchItems: SyntaxSourceOptions['fetchItems'];
+  constructor(opts: SyntaxSourceOptions) {
+    this.fetchItems = opts.fetchItems;
+    this.enabled = true;
+  }
+  setEnabled(v: boolean): void {
+    this.enabled = v;
+  }
+  async fetch(
+    query: string,
+    topK: number,
+  ): Promise<Result<Array<{ id: string; payload: unknown }>, never>> {
+    if (!this.enabled) return { ok: true, value: [] };
+    return { ok: true, value: await this.fetchItems(query, topK) };
+  }
+}
+
+// ─── 3. semantic source：直接用 M3-05 的 SemanticChannelSource
+//    （与 semantic-search.ts 同名类合并；此处 re-export 给检索层使用）
+
+// ─── 4. RetrievalService 顶层 ────────────────────────────────
+export interface RetrievalServiceOptions {
+  lexical: ChannelSource | null;
+  syntax: ChannelSource | null;
+  semantic: ChannelSource | null;
+  defaultRrfK?: number;
+  // 用于 §5.6.4 通道状态决策（运行时注入；若未提供则跳过三向校验）
+  reconcileSemantic?: () => boolean;
+}
+
+export class RetrievalService {
+  private readonly opts: RetrievalServiceOptions;
+  private readonly defaultRrfK: number;
+
+  constructor(opts: RetrievalServiceOptions) {
+    this.opts = opts;
+    this.defaultRrfK = opts.defaultRrfK ?? 60;
+  }
+
+  // §8.3 / §16.2 / §19 M3-05 验收：通道命中分布指标可见
+  async search(
+    options: RetrievalSearchOptions,
+  ): Promise<
+    Result<
+      RetrievalSearchResult,
+      InstanceType<
+        | typeof RetrievalInternalError
+        | typeof RetrievalNoBackendError
+        | typeof RetrievalQueryInvalidError
+      >
+    >
+  > {
+    // 0) 参数校验
+    if (!options.query || options.query.trim().length === 0) {
+      return {
+        ok: false,
+        error: new RetrievalQueryInvalidError({
+          message: 'retrieval_search query is empty',
+        }),
+      };
+    }
+
+    // 1) 通道开关（§5.6.4）：channels.semantic=false → 强制 semantic 通道 disabled；
+    //   §5.6.4 不一致 → reconcile 回调返回 false → 同样 disabled。
+    const lexicalEnabled = (this.opts.lexical?.enabled ?? false) && options.channels.lexical;
+    const syntaxEnabled = (this.opts.syntax?.enabled ?? false) && options.channels.syntax;
+    let semanticEnabled = (this.opts.semantic?.enabled ?? false) && options.channels.semantic;
+    let degradationReason:
+      | 'channel_disabled'
+      | 'backend_unavailable'
+      | 'index_incompatible'
+      | undefined;
+    if (options.channels.semantic && this.opts.semantic && !semanticEnabled) {
+      // channels.semantic=true 但 source 不可用 → backend_unavailable
+      degradationReason = 'backend_unavailable';
+    } else if (!options.channels.semantic && this.opts.semantic) {
+      // channels.semantic=false 是用户/配置显式选择 → channel_disabled
+      degradationReason = 'channel_disabled';
+    }
+    if (this.opts.reconcileSemantic && options.channels.semantic) {
+      const ok = this.opts.reconcileSemantic();
+      if (!ok) {
+        semanticEnabled = false;
+        degradationReason = 'index_incompatible';
+      }
+    }
+
+    // 2) 至少一个通道 enabled（否则返回 NO_BACKEND）
+    if (!lexicalEnabled && !syntaxEnabled && !semanticEnabled) {
+      return {
+        ok: false,
+        error: new RetrievalNoBackendError({
+          message: 'retrieval_search has no enabled channel',
+          details: { channels: options.channels },
+        }),
+      };
+    }
+
+    // 3) 拉取三通道数据（每通道 topK）
+    const topK = options.topK;
+    const promises: Array<
+      Promise<{ name: ChannelName; items: Array<{ id: string; payload: unknown }> }>
+    > = [];
+    if (lexicalEnabled && this.opts.lexical) {
+      promises.push(
+        this.opts.lexical.fetch(options.query, topK).then((r) => ({
+          name: 'lexical' as const,
+          items: r.ok ? r.value : [],
+        })),
+      );
+    } else {
+      promises.push(Promise.resolve({ name: 'lexical' as const, items: [] }));
+    }
+    if (syntaxEnabled && this.opts.syntax) {
+      promises.push(
+        this.opts.syntax.fetch(options.query, topK).then((r) => ({
+          name: 'syntax' as const,
+          items: r.ok ? r.value : [],
+        })),
+      );
+    } else {
+      promises.push(Promise.resolve({ name: 'syntax' as const, items: [] }));
+    }
+    if (semanticEnabled && this.opts.semantic) {
+      promises.push(
+        this.opts.semantic.fetch(options.query, topK).then((r) => ({
+          name: 'semantic' as const,
+          items: r.ok ? r.value : [],
+        })),
+      );
+    } else {
+      promises.push(Promise.resolve({ name: 'semantic' as const, items: [] }));
+    }
+    const channels = await Promise.all(promises);
+
+    // 4) §8.3 RRF 融合
+    const itemsById = new Map<string, { item: { id: string; payload: unknown } }>();
+    for (const ch of channels) {
+      for (const it of ch.items) {
+        const cur = itemsById.get(it.id);
+        if (!cur) itemsById.set(it.id, { item: it });
+      }
+    }
+    const fused: FusedItem<{ id: string; payload: unknown }>[] = reciprocalRankFusion({
+      channels: channels
+        .filter((c) => c.items.length > 0)
+        .map((c) => ({ name: c.name, items: [...itemsById.values()].map((v) => v.item) })),
+      k: options.rrfK ?? this.defaultRrfK,
+      weights: options.weights,
+      topK,
+    });
+
+    // 5) 命中分布指标（§8.3 / §16.2 channel_hit_distribution）
+    const metricsInput = channels.map((c) => ({ name: c.name, items: c.items }));
+    const rawMetrics = computeChannelMetrics({
+      channels: metricsInput,
+      fused,
+    });
+    const metrics: ChannelMetrics[] = rawMetrics.map((m) => ({
+      channel: m.channel as ChannelName,
+      enabled: this.channelEnabled(
+        m.channel as ChannelName,
+        lexicalEnabled,
+        syntaxEnabled,
+        semanticEnabled,
+      ),
+      totalRanked: m.totalRanked,
+      inTopK: m.inTopK,
+      topScore: m.topScore,
+    }));
+
+    // 6) 拼成 RetrievalHit[]（payload 含 file/line/snippet）
+    const hits: RetrievalHit[] = fused.slice(0, topK).map((f) => this.toHit(f));
+    return {
+      ok: true,
+      value: {
+        hits,
+        metrics,
+        degraded: semanticEnabled === false && options.channels.semantic === true,
+        ...(degradationReason !== undefined ? { degradationReason } : {}),
+      },
+    };
+  }
+
+  private channelEnabled(name: ChannelName, l: boolean, sy: boolean, sm: boolean): boolean {
+    switch (name) {
+      case 'lexical':
+        return l;
+      case 'syntax':
+        return sy;
+      case 'semantic':
+        return sm;
+    }
+  }
+
+  // payload 由 lexical / syntax / semantic source 自定义；这里只提取常见字段
+  private toHit(f: FusedItem<{ id: string; payload: unknown }>): RetrievalHit {
+    const p = (f.item.payload ?? {}) as {
+      filePath?: string;
+      startLine?: number;
+      endLine?: number;
+      snippet?: string;
+      symbol?: { name: string; kind: string; container?: string };
+    };
+    const channelScores: { lexical?: number; syntax?: number; semantic?: number } = {};
+    if (f.channels.includes('lexical')) channelScores.lexical = f.score;
+    if (f.channels.includes('syntax')) channelScores.syntax = f.score;
+    if (f.channels.includes('semantic')) channelScores.semantic = f.score;
+    return {
+      id: f.item.id,
+      filePath: p.filePath ?? '',
+      startLine: p.startLine ?? 0,
+      endLine: p.endLine ?? 0,
+      snippet: p.snippet ?? '',
+      score: f.score,
+      channelScores,
+      ...(p.symbol !== undefined ? { symbol: p.symbol } : {}),
+    };
+  }
+}
+
+// ─── 5. 工厂：标准三通道装配（§3.2 DI 入口）───────────────────
+export interface CreateRetrievalServiceOptions {
+  lexical?: ChannelSource | null;
+  syntax?: ChannelSource | null;
+  semantic?: ChannelSource | null;
+  defaultRrfK?: number;
+  reconcileSemantic?: () => boolean;
+}
+
+export function createRetrievalService(opts: CreateRetrievalServiceOptions): RetrievalService {
+  return new RetrievalService({
+    lexical: opts.lexical ?? null,
+    syntax: opts.syntax ?? null,
+    semantic: opts.semantic ?? null,
+    ...(opts.defaultRrfK !== undefined ? { defaultRrfK: opts.defaultRrfK } : {}),
+    ...(opts.reconcileSemantic !== undefined ? { reconcileSemantic: opts.reconcileSemantic } : {}),
+  });
+}
+
+export function createSemanticSourceFromContext(
+  ctx: {
+    embedding?: EmbeddingBackend;
+    embeddingSpec?: EmbeddingModelSpec;
+    vector?: VectorBackend;
+  },
+  projectKey: string,
+): SemanticChannelSource | null {
+  return tryCreateSemanticSource(ctx, projectKey);
+}

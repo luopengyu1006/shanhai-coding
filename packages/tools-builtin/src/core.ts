@@ -1,0 +1,17 @@
+export const CORE_M1_TOOL_NAMES = [
+  'read_file',
+  'write_file',
+  'search_replace',
+  'list_dir',
+  'glob',
+  'grep',
+  'file_info',
+  'run_command',
+  'todo_write',
+  'ask_user',
+  'finish_run',
+  'artifact_read',
+  'artifact_list',
+  'report_progress',
+  'scratchpad_write',
+] as const;

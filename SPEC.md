@@ -1,0 +1,4686 @@
+# 山海编码 · shanhai-coding
+
+## Agent 系统开发规格说明书（LLM 实施蓝图 v1.8）
+
+> 本文档是 **shanhai-coding** 项目的唯一权威规格来源（Single Source of Truth）。
+> 目标读者：**负责实现的 LLM / AI 编码助手**。
+> 阅读方式：按章节顺序读取；实现某一模块时，必须先读 §0（元指令）、§1（需求基线）、§2（架构）、§3（工程结构），再读该模块对应章节与 §19 中该里程碑的任务卡。
+> 文档中所有 `interface` / `type` / `DDL` / `JSON` 均为**规范性内容（Normative）**，实现必须严格对齐；标注「建议」的为非规范性内容。
+
+---
+
+## 目录
+
+- [0. 给实现方 LLM 的元指令](#0-给实现方-llm-的元指令)
+- [1. 产品定位与需求基线](#1-产品定位与需求基线)
+- [2. 系统总体架构](#2-系统总体架构)
+- [3. Monorepo 工程结构与规范](#3-monorepo-工程结构与规范)
+- [4. 领域模型与核心抽象](#4-领域模型与核心抽象)
+- [5. 模型接入层（Model Gateway）](#5-模型接入层model-gateway)
+- [6. 上下文工程与 Token 经济学](#6-上下文工程与-token-经济学)
+- [7. 记忆系统](#7-记忆系统)
+- [8. 代码库索引与检索](#8-代码库索引与检索)
+- [9. 工具系统（Tool Runtime）](#9-工具系统tool-runtime)
+- [10. Agent 编排（Orchestrator）](#10-agent-编排orchestrator)
+- [11. 安全、权限与沙箱](#11-安全权限与沙箱)
+- [12. 持久化与存储](#12-持久化与存储)
+- [13. 进程通信（IPC 契约）](#13-进程通信ipc-契约)
+- [14. 渲染层（UI）规格](#14-渲染层ui规格)
+- [15. 可观测性与评测体系](#15-可观测性与评测体系)
+- [16. 配置系统](#16-配置系统)
+- [17. Headless CLI](#17-headless-cli)
+- [18. 打包与分发](#18-打包与分发)
+- [19. 里程碑与任务拆解](#19-里程碑与任务拆解)
+- [20. 风险登记与决策追踪](#20-风险登记与决策追踪)
+- [21. 附录](#21-附录)
+
+---
+
+## 0. 给实现方 LLM 的元指令
+
+### 0.1 开发守则（Hard Rules）
+
+1. **不得偏离本文档的规范性定义**。若发现规格自相矛盾或不可实现，停止编码，在 `docs/QUESTIONS.md` 中追加条目并说明冲突点，等待人类裁决；不得自行「猜测后继续」。
+2. **不得引入文档 §3.5 白名单之外的新依赖**。确需引入时，必须在该文件登记：包名、版本、体积、原生依赖与否、替代方案评估。
+3. **禁止提交任何密钥、Token、真实 API Key** 到仓库；测试一律使用 mock provider（见 §5.8）。
+4. **禁止在源码中添加解释性注释**，除以下三种情形：`TODO(shanhai-<issue>)`、正则表达式的语义说明、非直觉算法的复杂度/正确性论证。文档字符串（JSDoc）仅在导出 API 且语义不自明时保留一行摘要。
+5. **每个包必须自带 Vitest 测试**，新增业务逻辑分支覆盖率 ≥ 80%。`pnpm verify` 必须全绿才能声称任务完成。
+6. **严格 TypeScript**：`strict: true`、`noUncheckedIndexedAccess: true`、`exactOptionalPropertyTypes: true`。禁止 `any`；确需逃逸使用 `unknown` + 类型守卫，并写明守卫函数。
+7. **所有跨进程/跨包边界的数据必须经 schema 校验**（zod），不得信任外部输入。
+8. **所有涉及文件系统写入与命令执行的路径必须经过 Guard（§11）**，不得绕过。
+9. **不实现未在本文档出现的功能**。范围蔓延（scope creep）视为缺陷。
+10. **配置与工具链类任务必须实证「配置是否真的生效」，不能只看命令退出码**（ADR-0007 教训：项目级 `.npmrc` 被 pnpm 11 静默忽略，`pnpm i` 却照样退出码 0；ADR-0011 教训：ADR-0006 写的 `onlyBuiltDependencies` 数组在 pnpm 11 已被移除为 `allowBuilds`，但 `pnpm i` 仍退出码 0 造成伪通过）。凡新增/修改构建工具链配置，验收必须包含一次「读取回显」检查（如 `pnpm config list`、`tsc --showConfig`、`biome rage`），并对关键开关做一次**反向验证**（故意违反该约束，确认工具确实报错）。**校验 pnpm 配置必须读当前 pnpm 主版本的官方文档**（如 `pnpm.io/<major>.x/settings`），不得凭旧版本 ADR 的字段名推断。
+    **校验工具本身也必须可信**：Windows PowerShell 5.1 的裸 `Get-Content` 会按 ANSI/GBK 解码 UTF-8 文件，使行数与正则匹配静默失真（§3.3）。所有校验/统计脚本一律用 `node` 编写。若校验结果与预期出现**数量级或奇偶性**偏差，先怀疑校验脚本，再怀疑被校验对象。
+
+### 0.2 单任务执行流程（每个任务卡都按此走）
+
+```
+读取任务卡 → 定位所属包 → 阅读该包现有代码风格
+  → 写/改测试（红）→ 实现（绿）→ 重构
+  → pnpm biome check --write . → pnpm typecheck → pnpm test
+  → 勾选 §19 对应 checklist 项 → 在 docs/PROGRESS.md 追加一行
+```
+
+`docs/PROGRESS.md` 行格式（规范性）：
+
+```
+| <ISO8601> | <task-id> | <package> | <done|blocked> | <一句话结果> |
+```
+
+### 0.3 命名约定
+
+| 对象 | 规则 | 示例 |
+|---|---|---|
+| 包名 | `@shanhai/<kebab-case>` | `@shanhai/kernel` |
+| 文件 | `kebab-case.ts`；React 组件 `PascalCase.tsx` | `model-router.ts` / `DiffViewer.tsx` |
+| 类型/接口 | `PascalCase`，不加 `I` 前缀 | `ToolManifest` |
+| 事件名 | `shanhai:<domain>:<verb>` | `shanhai:tool:call` |
+| IPC 通道 | `shanhai.<domain>.<action>` | `shanhai.session.append` |
+| SQLite 表 | `snake_case` 单数 | `session_event` |
+| 错误类 | `<Domain>Error`，继承 `ShanhaiError` | `PermissionDeniedError` |
+| 环境变量 | `SHANHAI_*` | `SHANHAI_DATA_DIR` |
+
+### 0.4 错误处理约定
+
+- 所有可预期失败必须抛出 `ShanhaiError` 子类，携带 `code`（稳定字符串枚举）、`retryable: boolean`、`userMessage`（可直接展示给用户）、`details`（结构化，供日志）。
+- 不得吞异常。捕获后必须：转换为领域错误、记录 trace、或显式 `// eslint-disable` 级别说明理由。
+- 边界层（IPC handler、CLI、工具执行器）统一用 `Result<T, ShanhaiError>` 包装返回值，不向 UI 抛原始异常。
+
+```ts
+export type Result<T, E = ShanhaiError> =
+  | { ok: true; value: T }
+  | { ok: false; error: E };
+
+export abstract class ShanhaiError extends Error {
+  abstract readonly code: string;
+  abstract readonly retryable: boolean;
+  abstract readonly userMessage: string;
+  details?: Record<string, unknown>;
+}
+```
+
+### 0.5 验收定义（Definition of Done）
+
+一个任务卡「完成」当且仅当：
+1. 代码合入且 `pnpm verify` 全绿；
+2. 该任务卡在 §19 中的 checklist 全部勾选；
+3. 若涉及 UI，Electron 中手动跑通并附截图路径于 `docs/PROGRESS.md`；
+4. 若涉及新依赖/新配置项/新 IPC 通道，§3.5 / §16 / §13 的表格已同步更新；
+5. 未引入 §11 中任一安全护栏的绕过路径。
+
+---
+
+## 1. 产品定位与需求基线
+
+### 1.1 一句话定位
+
+**shanhai-coding（山海编码）** 是一款运行于桌面端的自主编码 Agent：以 Electron 安装包分发，内核天然无头，通过统一 OpenAI 兼容协议驱动可配置的多模型分工，在分层记忆、上下文工程与分级授权的支撑下，长时间自主完成真实软件工程任务。
+
+### 1.2 需求确认决议表（Decision Log）
+
+以下 28 项为需求确认阶段的最终决议，**均为规范性约束**，实现不得更改。
+
+| # | 议题 | 决议 |
+|---|---|---|
+| D01 | 交付形态 | Electron 桌面安装包（主形态）；内核无头，附带轻量 CLI |
+| D02 | 实现语言 | TypeScript（Node.js 运行时；构建期可选 Bun 作为脚本执行器，产物仍以 Node 为准） |
+| D03 | 模型协议 | 统一 OpenAI 兼容协议为基座（Chat Completions 语义），额外为支持缓存/thinking 的厂商提供 capability 适配 |
+| D04 | 模型配置 | 多模型分工路由：planner / executor / compactor / classifier / embedder / vision / fallback |
+| D05 | 能力边界 | 全自主（读/写/执行/联网）+ 分级授权 + YOLO 模式开关 |
+| D06 | 上下文策略 | 分层压缩 + 摘要链（金字塔）+ 子 Agent 隔离 + 工具结果外部化 + 可配置严格滑窗 |
+| D07 | 记忆分层 | 工作记忆 / 长期记忆 / 项目知识 三层 + AGENTS.md 风格文件式记忆 |
+| D08 | 代码检索 | 多策略混合：ripgrep 词法 + tree-sitter 结构 + 本地/远端 embedding 语义 |
+| D09 | 成本手段 | Provider prompt caching + 工具定义动态裁剪 + 模型降级路由 + 实时预算与熔断 |
+| D10 | 插件体系 | 内置注册表 + MCP + 本地插件热加载 + 声明式 manifest + Hooks 中间件 + Skills/斜杠命令 |
+| D11 | 编排模式 | 单主循环 + 动态子 Agent（非固定 DAG，非固定多角色流水线） |
+| D12 | 内置工具 | 文件系统 & 精准编辑 & Shell；代码智能；Git 与工程流程；浏览器与网络 |
+| D13 | 会话持久化 | 完整事件流落盘 + 可回放；Checkpoint 快照回滚；多会话并行与历史；任务队列与定时调度 |
+| D14 | 进程架构 | Agent 内核运行于 Electron `utilityProcess` 独立子进程，经 IPC 与主/渲染进程通信 |
+| D15 | 安全机制 | 分级审批 + 会话/永久白名单 + 路径护栏 + 命令静态分析护栏 + Shadow Git 快照沙箱 + 密钥隔离存储 |
+| D16 | UI 面板 | 对话流 & Diff 审阅、Token/费用仪表盘、可视化记忆面板、内嵌终端 + 文件树 + 浏览器预览 |
+| D17 | 配置系统 | 分层配置（内置默认 < 全局 < 项目 < 会话）+ 多 Profile 一键切换 |
+| D18 | 分发方式 | electron-builder 打包 Windows/macOS/Linux 安装包；**不做自动更新**（手动下载安装包） |
+| D19 | 可观测性 | 内置结构化日志 + Trace + 指标 + 本地 Eval 数据集与跑分，**完全本地** |
+| D20 | 渲染层栈 | React 18 + Vite + TypeScript + Tailwind CSS + shadcn/ui |
+| D21 | 存储引擎 | SQLite（better-sqlite3）+ 文件系统双轨；向量走 sqlite-vec |
+| D22 | MVP 边界 | 内核优先：单会话跑通完整编码闭环（主循环 + 工具 + 流式对话 + Diff 审阅 + 权限审批 + 基础压缩） |
+| D23 | Vibe 特性 | 视觉反馈闭环（浏览器预览 + 截图回传多模态）；语音/图片输入与轻量交互 |
+| D24 | 项目代号 | `shanhai-coding`，包 scope `@shanhai/*` |
+| D25 | 目标平台 | Windows 优先，macOS/Linux 兼容；CI 矩阵三平台，Windows 为发布验收平台 |
+| D26 | Embedding | 双通道可切换：远端 API（走已配置 Provider）/ 本地模型（ONNX int8，默认 `multilingual-e5-small`，384 维，按需下载；详见 ADR-0005 与 §5.6） |
+| D27 | 隐私遥测 | 完全本地，零云端上报；不内置任何遥测 SDK；崩溃信息仅本地落盘 |
+| D28 | 鲁棒性 | 分级重试 + 指数退避 + Provider 故障转移；上下文溢出自愈；死循环与无效进展检测；断点续跑与自愈启动 |
+
+### 1.3 非目标（明确不做）
+
+| 非目标 | 原因 |
+|---|---|
+| 自动更新（electron-updater） | D18 决议；改为手动下载安装包 |
+| 云端账号体系 / 登录 / 多端同步 | D27 完全本地原则 |
+| 任何形式的使用行为遥测上报 | D27 |
+| 自建模型推理服务 | 依赖外部 Provider 或本地 Ollama/llama.cpp |
+| 固定多角色流水线（架构师/开发/测试串行） | D11 选择单主循环 + 动态子 Agent |
+| Web 版 / 浏览器端部署 | D01 桌面端；但内核必须保持无头以便未来复用 |
+| IDE 插件（VS Code / JetBrains） | D01 未选；架构不得为此妥协，但也不主动实现 |
+| 协同编辑 / 多人共享会话 | 超出范围 |
+| 移动端 | 超出范围 |
+
+### 1.4 核心设计原则
+
+1. **内核无头（Headless-first）**：`@shanhai/kernel` 不得 import 任何 Electron / React 模块。Electron 与 CLI 都只是内核的宿主（Host）。判定方法：内核包能在纯 Node 下通过全部单测。
+2. **事件溯源（Event Sourcing）**：会话状态 = 事件流的折叠（fold）。任何状态都必须能从事件流重建，这是断点续跑与回放的基础（§12.3）。
+3. **Token 是一等公民**：每条消息、每次工具结果、每个注入片段都必须携带 token 计量；上下文预算由 `ContextBudget` 统一裁决，任何模块不得私自向上下文塞内容。
+4. **一切可插拔**：Provider、Tool、Memory backend、Retriever、Guard、Compactor 全部面向接口，经注册表注入。硬编码分支视为设计缺陷。
+5. **默认安全，显式放开**：所有危险操作默认需审批；YOLO 模式是显式开关且必须在 UI 上有持续可见的高警示状态。
+6. **失败可恢复**：任何单点失败（网络、模型、工具、进程崩溃）都不得导致任务丢失。最坏情况回退到最后一个 Checkpoint。
+7. **本地优先，零外传**：除用户显式配置的模型/检索 API 端点外，不产生任何出站网络请求。构建期须有测试断言这一点（§15.5）。
+8. **可测量才可优化**：每个机制（压缩、缓存、裁剪、路由）都必须暴露可量化指标，能被 Eval 跑出前后对比。
+
+---
+
+## 2. 系统总体架构
+
+### 2.1 分层架构
+
+```
+┌──────────────────────────────────────────────────────────────────────┐
+│  Host Layer（宿主层）                                                 │
+│  ┌────────────────────────────────┐  ┌────────────────────────────┐  │
+│  │ Electron Main Process          │  │ CLI (bin/shanhai)          │  │
+│  │ · 窗口/托盘/菜单/生命周期        │  │ · run / resume / eval      │  │
+│  │ · safeStorage 密钥             │  │ · 直接内嵌 kernel           │  │
+│  │ · utilityProcess 管理          │  └────────────────────────────┘  │
+│  └────────────────────────────────┘                                   │
+│  ┌────────────────────────────────┐                                   │
+│  │ Electron Renderer (React 18)   │  ← 仅通过 preload 暴露的          │
+│  │ 对话流 / Diff / 仪表盘 /        │    typed IPC 访问内核             │
+│  │ 记忆面板 / 终端 / 文件树 / 预览  │                                   │
+│  └────────────────────────────────┘                                   │
+└───────────────────────┬──────────────────────────────────────────────┘
+                        │ IPC（§13 契约，双向流式）
+┌───────────────────────▼──────────────────────────────────────────────┐
+│  Agent Runtime（utilityProcess 子进程 / CLI 内嵌）                     │
+│                                                                       │
+│  ┌─────────────────────────────────────────────────────────────────┐ │
+│  │ Orchestrator（§10）                                              │ │
+│  │  主循环状态机 · 子Agent派生 · 死循环检测 · 中断/恢复 · 提示词组装   │ │
+│  └──────┬───────────────┬────────────────┬──────────────┬──────────┘ │
+│         │               │                │              │             │
+│  ┌──────▼──────┐ ┌──────▼───────┐ ┌──────▼──────┐ ┌────▼──────────┐ │
+│  │ Context     │ │ Tool Runtime │ │ Model       │ │ Memory        │ │
+│  │ Engine (§6) │ │ (§9)         │ │ Gateway (§5)│ │ Service (§7)  │ │
+│  │ 预算/压缩/   │ │ 注册表/裁剪/  │ │ Provider/   │ │ 三层记忆/      │ │
+│  │ 外部化/滑窗  │ │ 权限/MCP/    │ │ 路由/缓存/   │ │ 写入/召回/     │ │
+│  │             │ │ 插件/Hooks/  │ │ 重试/转移/   │ │ 衰减          │ │
+│  │             │ │ Skills       │ │ Embedding   │ │               │ │
+│  └──────┬──────┘ └──────┬───────┘ └──────┬──────┘ └────┬──────────┘ │
+│         │               │                │              │             │
+│  ┌──────▼───────────────▼────────────────▼──────────────▼──────────┐ │
+│  │ Platform Services                                               │ │
+│  │  Index Service (§8) · Guard (§11) · Shadow Git (§11.5)          │ │
+│  │  Event Store (§12) · Artifact Store (§6.3) · Task Queue (§10.6) │ │
+│  │  Telemetry (§15) · Config (§16) · Secrets (§11.6)               │ │
+│  └─────────────────────────────────────────────────────────────────┘ │
+└──────────────────────────────────────────────────────────────────────┘
+                        │
+              ┌─────────▼──────────┐
+              │ Storage            │
+              │ SQLite + 文件系统   │
+              └────────────────────┘
+```
+
+### 2.2 进程模型（Electron）
+
+| 进程 | 数量 | 职责 | 禁止事项 |
+|---|---|---|---|
+| Main | 1 | 窗口管理、托盘、菜单、单实例锁、`safeStorage` 加解密、启动/监控 utilityProcess、系统级文件对话框 | **禁止**运行业务逻辑、**禁止**发起模型请求、**禁止**直接读写会话数据 |
+| Renderer | 每窗口 1 | React UI、用户输入、渲染流式事件 | **禁止** `nodeIntegration`；只能通过 `contextBridge` 暴露的 `window.shanhai` 访问内核 |
+| Agent Runtime | `utilityProcess`，每活跃会话 1 个（上限可配，默认 4） | 全部 Agent 逻辑 | **禁止** import `electron` 渲染 API；需要密钥时经 IPC 向 Main 请求解密后的值（仅在内存，不落盘） |
+| Preload | 每窗口 1 | 定义 `window.shanhai` typed API | 仅做序列化/反序列化与通道白名单校验 |
+| Shell 子进程 | 按需 | 执行用户命令（`node-pty`） | 由 Guard 前置校验 |
+
+**生命周期规则（规范性）**：
+1. Main 启动 → 加载配置 → 拉起 Runtime（懒启动：首个会话创建时才 fork）。
+2. Runtime 崩溃 → Main 捕获 `exit` 事件 → 读取该会话事件流最后一个一致状态 → 自动重启 Runtime 并 `resume`（D28 断点续跑）→ 向 Renderer 推送 `shanhai.runtime.recovered` 事件。连续崩溃 3 次则停止重启并提示用户。
+3. 应用退出 → Main 广播 `shanhai.runtime.shutdown` → Runtime 有 5s 优雅期完成 flush（事件落盘、SQLite WAL checkpoint）→ 超时强杀。
+4. 每个 Runtime 进程持有独立的 SQLite 连接；**多进程写同一 DB 文件时启用 WAL 模式**，并由 `SessionLock` 表做会话级互斥（§12.4）。
+
+### 2.3 数据流：一次用户输入的完整链路
+
+```
+1. Renderer: 用户输入 → window.shanhai.session.send({sessionId, parts})
+2. Main: 路由到对应 Runtime（若不存在则 fork）
+3. Runtime/Orchestrator:
+   3.1 生成 UserMessageEvent → EventStore.append()  [落盘]
+   3.2 MemoryService.recall() → 注入长期记忆 + 项目知识
+   3.3 ContextEngine.assemble() → 计算预算、决定压缩、裁剪工具集
+   3.4 PromptBuilder → system + tools + messages
+   3.5 ModelGateway.stream(role='executor')
+4. 流式返回 → 每个 delta 经 IPC 推 Renderer（节流 §13.3）
+5. 模型产出 tool_calls:
+   5.1 ToolRuntime.validate(schema)
+   5.2 Guard.authorize() → 若需审批：emit permission.request → 阻塞等待 UI 决策
+   5.3 ShadowGit.snapshot()（若为写操作）
+   5.4 Hooks.before → tool.execute() → Hooks.after
+   5.5 结果 > 阈值 → ArtifactStore 外部化，上下文仅留摘要+句柄
+   5.6 ToolResultEvent 落盘
+6. 回到 3.3，循环直到无 tool_calls 或触发终止条件
+7. Orchestrator: MemoryService.reflect() 抽取候选记忆 → RunCompleteEvent
+```
+
+### 2.4 关键技术约束
+
+| 约束 | 说明 |
+|---|---|
+| Node 版本 | ≥ 22 LTS（需 `node:sqlite` 之外的稳定 API、`--experimental-` 特性不依赖） |
+| Electron | ≥ 33（`utilityProcess` 稳定、Chromium 支持所需 CSS） |
+| 原生模块 | 仅允许：`better-sqlite3`、`node-pty`、`@lancedb/*` 禁止、`sqlite-vec`（loadable extension）、`onnxruntime-node`（本地 embedding，可选依赖）。全部需走 `electron-rebuild` |
+| 包体积预算 | Windows 安装包 ≤ 250 MB（含本地 embedding 模型时 ≤ 600 MB，模型作为可选下载） |
+| 冷启动 | 到首屏可交互 ≤ 2.5s（SSD，不含索引） |
+| 索引吞吐 | 10 万文件仓库全量索引 ≤ 5 min（词法+结构），embedding 通道可后台慢跑 |
+| 内存 | 单会话 Runtime 常驻 ≤ 512 MB（不含索引缓存） |
+
+---
+
+## 3. Monorepo 工程结构与规范
+
+### 3.1 目录树（规范性）
+
+```
+shanhai-coding/
+├─ package.json                  # root: private, workspaces via pnpm
+├─ pnpm-workspace.yaml
+├─ biome.json
+├─ tsconfig.base.json
+├─ vitest.workspace.ts
+├─ .gitattributes                # 行尾三层防护：全局 LF + Windows 脚本/夹具例外（ADR-0008）
+├─ docs/
+│  ├─ SPEC.md → ../SPEC.md       # 符号链接或复制，便于 LLM 定位
+│  ├─ PROGRESS.md
+│  ├─ QUESTIONS.md
+│  └─ adr/                       # 架构决策记录，NNNN-title.md
+├─ packages/
+│  ├─ contracts/                 # ★ 零依赖：全部共享类型、zod schema、IPC 契约、错误码
+│  │  └─ src/{types,ipc,errors,schemas,index.ts}
+│  ├─ kernel/                    # ★ Agent 内核（无头）：编排 + 上下文 + 记忆 + 工具运行时
+│  │  └─ src/{orchestrator,context,memory,tools,prompt,session,index.ts}
+│  ├─ providers/                 # 模型网关：OpenAI 兼容适配器、路由、缓存、重试、embedding
+│  │  └─ src/{adapters,router,cache,retry,embedding,mock,index.ts}
+│  ├─ tools-builtin/             # 内置工具实现（fs/edit/shell/git/code-intel/browser/net）
+│  │  └─ src/{fs,edit,shell,git,codeintel,browser,net,artifact,subagent,index.ts}
+│  ├─ retrieval/                 # 索引与检索：ripgrep / tree-sitter / vector / fusion
+│  │  └─ src/{lexical,syntax,semantic,fusion,watcher,index.ts}
+│  ├─ storage/                   # SQLite schema、migration、repository、event store、artifact store
+│  │  └─ src/{db,migrations,repos,eventstore,artifacts,index.ts}
+│  ├─ guard/                     # 安全：权限分级、路径护栏、命令分析、快照端口、shadow-git、secrets
+│  │  └─ src/{permission,path,command,snapshot,shadowgit,secrets,yolo,index.ts}
+│  ├─ plugins/                   # 插件宿主：MCP client、本地插件加载器、hooks、skills
+│  │  └─ src/{mcp,loader,hooks,skills,manifest,index.ts}
+│  ├─ telemetry/                 # 本地日志、trace、metrics、eval 运行器
+│  │  └─ src/{logger,trace,metrics,eval,index.ts}
+│  ├─ config/                    # 分层配置加载、profile、schema、迁移
+│  │  └─ src/{loader,profile,schema,defaults,index.ts}
+│  ├─ cli/                       # bin/shanhai：headless 入口
+│  │  └─ src/{commands,render,index.ts}
+│  └─ desktop/                   # Electron：main / preload / utility bootstrap
+│     └─ src/{main,preload,runtime-bootstrap,resources}
+├─ apps/
+│  └─ renderer/                  # React 18 + Vite UI
+│     └─ src/{app,features,components,lib,styles}
+├─ resources/
+│  ├─ bin/                       # ripgrep 二进制（分平台）
+│  ├─ models/                    # 本地 embedding ONNX（可选，git-lfs 或下载脚本）
+│  └─ skills/                    # 内置 Skills 目录
+├─ eval/
+│  ├─ datasets/                  # 评测任务集（jsonl）
+│  └─ reports/
+└─ scripts/
+   ├─ download-binaries.ts
+   └─ build.ts
+```
+
+### 3.2 包依赖规则（强制，用 `biome`/`eslint-plugin-boundaries` 或 CI 脚本校验）
+
+```
+contracts  ← 所有包都可依赖，contracts 不得依赖任何内部包
+   ▲
+   ├── config, telemetry, storage       （基础设施层，可被上层依赖）
+   │        ▲
+   ├── guard, retrieval, providers, plugins
+   │        ▲
+   ├── tools-builtin
+   │        ▲
+   └── kernel
+            ▲
+     ├── cli, desktop
+     └── apps/renderer  → 仅可依赖 contracts（不得依赖 kernel 及更下层）
+```
+
+**违规判定**：`apps/renderer` 中出现 `import ... from '@shanhai/kernel'` 即为严重缺陷。CI 必须有 `pnpm check:boundaries` 步骤。
+
+### 3.3 工程基线
+
+`package.json`（root，规范性；`packageManager` 与新增字段依 **ADR-0006**）：
+
+```json
+{
+  "name": "shanhai-coding",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "packageManager": "pnpm@11.17.0",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "build": "pnpm -r --filter './packages/**' run build && pnpm --filter renderer build && pnpm --filter desktop build",
+    "dev": "pnpm --filter desktop dev",
+    "typecheck": "pnpm -r run typecheck",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "lint": "biome check .",
+    "format": "biome format --write .",
+    "check:boundaries": "tsx scripts/check-boundaries.ts",
+    "verify": "pnpm lint && pnpm check:boundaries && pnpm typecheck && pnpm test",
+    "dist": "pnpm build && pnpm --filter desktop dist",
+    "eval": "pnpm --filter @shanhai/telemetry run eval"
+  }
+}
+```
+
+> root `devDependencies` 由 `M0-02`（typescript / @types/node）、`M0-03`（@biomejs/biome）、`M0-04`（vitest / tsx）分别通过 `pnpm add -Dw` 写入，以保证版本由 pnpm 实际解析而非手写猜测。`M0-01` 阶段 root 无依赖，`pnpm i` 仅生成 lockfile 与 workspace 链接。
+>
+> **本规范块刻意不含 `devDependencies`**：它由 pnpm 维护、随里程碑增长，纳入规范块会造成持续漂移。规范块的约束范围是上列 7 个字段；`M0-16` 的一致性断言应在**剔除 `devDependencies` 后做语义比对**，而非逐字节比对。
+>
+> **`package.json` 的排版由 pnpm 掌管**——每次 `pnpm add` / `pnpm remove` 都会按 pnpm 自己的风格重写整个文件（例如把 `engines` 展开为多行）。因此上方代码块的排版以 pnpm 的规范输出为准，不得手工改成紧凑形式，否则下一次 `pnpm add` 就会再次产生无意义 diff。
+>
+> 当前实际 `devDependencies`（供交叉核对，非规范内容）：`typescript@^7.0.2`、`@types/node@^22.15.3`、`@biomejs/biome@^2.5.14`。
+
+`pnpm-workspace.yaml`（规范性 · **ADR-0006 + ADR-0007**）：
+
+```yaml
+packages:
+  - 'packages/*'
+  - 'apps/*'
+
+nodeLinker: isolated
+engineStrict: true
+
+strictDepBuilds: true
+
+allowBuilds:
+  # §3.5 当前已用（runtime 必装）
+  better-sqlite3: true
+  electron: true
+  esbuild: true
+
+  # §18.3 后续里程碑引入：提前放行（false 会令后续 pnpm add 失败）
+  node-pty: true
+  sqlite-vec: true
+  onnxruntime-node: true
+```
+
+> **不存在项目级 `.npmrc`（ADR-0007）**。pnpm 10 起，pnpm 专属配置项已从 `.npmrc` 迁移到 `pnpm-workspace.yaml`，写进项目级 `.npmrc` 会被**静默忽略**（`M0-01` 验收时实测证实：`pnpm config list` 中不出现，且 `engineStrict` 完全不生效）。全部 pnpm 配置集中于本文件，键名必须 **camelCase**（`nodeLinker` / `engineStrict` / `strictDepBuilds` / `allowBuilds`），kebab-case 不被识别。
+>
+> - `nodeLinker: isolated` —— 每个包只能访问自己声明的依赖，是 §3.2 包边界规则的**运行时保障**（幽灵依赖直接报错）。虽为 pnpm 默认值，仍显式声明以防默认值变更或本地覆盖。
+> - `engineStrict: true` —— 使 `engines.node >= 22`（§2.4）成为**硬约束**：Node 版本不符时 `pnpm i` 以 `ERR_PNPM_UNSUPPORTED_ENGINE` 退出码 1 失败，而非静默警告。
+> - `strictDepBuilds: true` —— pnpm 11 默认即 `true`，显式声明便于语义核验（§0.1 硬规则 10）。未声明在 `allowBuilds` 中的依赖若含 `binding.gyp` / `postinstall`，将触发 `ERR_PNPM_IGNORED_BUILDS` 并退出码 1。
+> - `allowBuilds` —— pnpm 10.26+ 起，`onlyBuiltDependencies` / `neverBuiltDependencies` / `ignoredBuiltDependencies` / `onlyBuiltDependenciesFile` 四个字段**合并**为 `allowBuilds` 映射（`{ name: boolean }`）。pnpm 11 已**移除**数组语法，写 `onlyBuiltDependencies` 会被静默忽略。映射键为依赖名（精确匹配），值 `true` 放行构建脚本、`false` 显式拒绝；未列出时按 `strictDepBuilds` 决定是否报错。原生模块未列入 `allowBuilds` 表现为「安装成功但运行时找不到 `.node` 绑定」。新增任何需要构建脚本的依赖，必须在同一变更里同时修改 §3.5 与本表，并显式列 `true` / `false`。**禁止**用 `pnpm approve-builds` 的交互式结果代替显式声明（不可复现、不进版本控制）；**禁止**全局放开脚本（`dangerouslyAllowAllBuilds: true`）。
+>
+> **registry 与鉴权不进项目配置**：由开发者全局配置或 CI 环境变量（`NPM_CONFIG_REGISTRY`）提供。把镜像源硬编码进仓库会强加给所有贡献者，且可能泄露内网源地址。
+>
+> **新增任何 pnpm 配置项后，必须执行 `pnpm config list` 确认已生效**，不得凭「文件写了就生效」假设（ADR-0007 的直接教训）。
+
+`tsconfig.base.json`（规范性）：
+
+```json
+{
+  "compilerOptions": {
+    "target": "ES2023",
+    "lib": ["ES2023"],
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "exactOptionalPropertyTypes": true,
+    "noImplicitOverride": true,
+    "noFallthroughCasesInSwitch": true,
+    "noPropertyAccessFromIndexSignature": true,
+    "verbatimModuleSyntax": true,
+    "isolatedModules": true,
+    "declaration": true,
+    "declarationMap": true,
+    "sourceMap": true,
+    "skipLibCheck": true,
+    "forceConsistentCasingInFileNames": true
+  }
+}
+```
+
+> **TS 7 实测结论（ADR-0009）**：本文件全部选项在 `typescript@7.0.2` 下均被接受（`tsc --showConfig` 退出码 0），且九个严格开关经反向验证**逐一命中**（TS2322 / TS2322 / TS2375 / TS4114 / TS7029 / TS4111 / TS1484 / TS1205 / TS7006）。`composite` 会隐含开启 `incremental`，`isolatedModules` 会隐含 `moduleDetection: "force"`。
+>
+> **禁止在任何 tsconfig 中使用 `baseUrl`** —— TS 7 已将其**移除**，使用即硬报 `TS5102`。需要别名时用 `paths`（模式相对于该 tsconfig 所在目录解析）；但**包间引用不用 `paths`**，改由 pnpm workspace 链接 + 各包 `exports` + project references 解析，配置更少且与运行时一致。
+
+**每包 `tsconfig.json` 模板（规范性 · ADR-0009）** —— `M0-05` 逐包实例化，不得自由发挥。
+
+Node 侧包（`packages/*` 全部 12 个）：
+
+```json
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "composite": true,
+    "rootDir": "src",
+    "outDir": "dist",
+    "types": ["node"]
+  },
+  "include": ["src/**/*.ts"],
+  "references": [{ "path": "../contracts" }]
+}
+```
+
+- `composite: true` 是 project references 的**硬性前提**。
+- `references` 必须与 §3.2 的依赖图**严格一致**；`M0-06` 的 `check-boundaries.ts` 同时校验 `import` 与 `references` 两处，防止「类型上能引用但依赖图未声明」的漂移。
+- `types: ["node"]` 必须显式声明，否则 TS 默认加载 `node_modules/@types` 下**全部**包（拖慢编译 + 引入意外全局）。
+- 各包 `package.json` 的 `typecheck` 脚本用 **`tsc -b`**，**不可**用 `tsc --noEmit`：composite 项目禁止 `--noEmit`（TS6304）。
+
+`apps/renderer`（Vite + React，非 composite）：
+
+```json
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "lib": ["ES2023", "DOM", "DOM.Iterable"],
+    "jsx": "react-jsx",
+    "types": ["vite/client"]
+  },
+  "include": ["src/**/*.ts", "src/**/*.tsx"]
+}
+```
+
+- **必须覆盖 `lib`**：base 只有 `["ES2023"]`，不含 DOM，否则渲染层全面报 `document`/`window` 未定义。
+- **必须覆盖 `types`**：渲染层跑在 Chromium，不应看到 `process`/`Buffer` 等 Node 全局。这同时是一道编译期护栏，与 §3.2「renderer 不得依赖 kernel」的意图一致。
+- 不设 `composite`（产物由 Vite 负责），故可用 `--noEmit`。
+- 引用 `@shanhai/contracts` 的类型通过 `references` 获得 `.d.ts`，运行时不产生 bundle 依赖。
+
+**`@types/node` 版本规则（规范性 · ADR-0009）**：其主版本号必须等于 `engines.node` **下界**的主版本号（当前均为 `22`）。理由——按更高版本的 API 面做类型检查会放行低版本不存在的 API，编译通过而**运行时才崩**。提升 `engines.node` 下界时必须在同一变更中同步提升 `@types/node`。
+
+`biome.json`（规范性 · **Biome 2.5.14**，ADR-0010）：
+
+```json
+{
+  "$schema": "https://biomejs.dev/schemas/2.5.14/schema.json",
+  "vcs": {
+    "enabled": true,
+    "clientKind": "git",
+    "useIgnoreFile": true
+  },
+  "files": {
+    "ignoreUnknown": false,
+    "includes": ["**", "!**/dist", "!**/node_modules", "!**/*.gen.ts", "!resources/models"]
+  },
+  "assist": {
+    "enabled": true,
+    "actions": {
+      "source": {
+        "organizeImports": "on"
+      }
+    }
+  },
+  "formatter": {
+    "enabled": true,
+    "indentStyle": "space",
+    "indentWidth": 2,
+    "lineWidth": 100
+  },
+  "linter": {
+    "enabled": true,
+    "rules": {
+      "preset": "recommended",
+      "complexity": {
+        "noExcessiveCognitiveComplexity": "error"
+      },
+      "suspicious": {
+        "noExplicitAny": "error",
+        "noConsole": {
+          "level": "warn",
+          "options": {
+            "allow": ["error", "warn"]
+          }
+        }
+      },
+      "style": {
+        "useNodejsImportProtocol": "error",
+        "noNonNullAssertion": "warn"
+      },
+      "correctness": {
+        "noUnusedImports": "error",
+        "noUnusedVariables": "error"
+      }
+    }
+  },
+  "javascript": {
+    "formatter": {
+      "quoteStyle": "single",
+      "semicolons": "always",
+      "trailingCommas": "all"
+    }
+  }
+}
+```
+
+> **Biome 1.9.4 → 2.5.14 迁移映射（ADR-0010）**。原规格的 1.9.4 配置在 Biome 2 下**完全不可用**（实测退出码 1）：`× Found an unknown key 'organizeImports'`、`× Found an unknown key 'noConsoleLog'`、`× Found an unknown key 'ignore'`，外加 `recommended` 字段弃用警告。
+>
+> | 1.9.4 | 2.5.14 | 性质 |
+> |---|---|---|
+> | `"organizeImports": { "enabled": true }` | `"assist": { "enabled": true, "actions": { "source": { "organizeImports": "on" } } }` | 顶层键移除，迁入 `assist` |
+> | `"rules": { "recommended": true }` | `"rules": { "preset": "recommended" }` | 弃用（下个大版本移除） |
+> | `"files": { "ignore": ["**/dist/**"] }` | `"files": { "includes": ["**", "!**/dist"] }` | 键移除，语义反转为「包含 + `!` 排除」，模式不再需尾部 `/**` |
+> | `"noConsoleLog": "warn"` | `"noConsole": { "level": "warn", "options": { "allow": ["error", "warn"] } }` | **规则移除**；替代品作用面更宽，**`allow` 不可省略**（见下） |
+> | — | `"vcs": { "enabled": true, "clientKind": "git", "useIgnoreFile": true }` | 新增，复用 `.gitignore` |
+>
+> **`noConsole` 不是 `noConsoleLog` 的直译**：它会对**所有** `console.*` 报警，而 `packages/cli` 的产物本身就是控制台输出（§14.5），§15.1 的 Logger 兜底路径也可能用 `console.error`。故必须配 `allow: ["error","warn"]` 才与原规格语义等价。实测精度：探针中 `console.log` 触发、`console.error`/`console.warn` 均不触发。后续若 CLI 包噪声仍大，应在 `overrides` 中按路径关闭该规则，**不得**放宽全局等级。
+>
+> **Markdown 不在 Biome 管辖内**：实测 `biome check .` 只处理 3 个 JSON 文件，`pnpm format` 前后 `SPEC.md` 与 `docs/**` 的 SHA256 **完全未变**。这是必须守住的性质——`SPEC.md` 含大量表格与嵌套代码块，被格式化器重排会造成不可逆损伤。升级 Biome 时必须重新验证该 SHA256 不变性。
+>
+> **`biome.json` 自身也受 `lineWidth: 100` 约束**，配置文件书写宽度必须 ≤ 100 列，否则 `pnpm lint` 会因配置自身不合规而失败。
+>
+> 新增任何 lint 规则前，先用 `biome explain <ruleName>` 确认其在当前版本存在；**不得**从 1.x 文档或旧博客复制规则名（`noConsoleLog` 即由此混入）。
+
+**文件编码与行尾（规范性 · ADR-0008）**：仓库内所有文本文件必须为 **UTF-8 无 BOM** + **LF 行尾**。
+
+*编码*
+
+- 依据：JSON 规范不允许 BOM，带 BOM 的 `package.json` 会使 `JSON.parse` 抛 `Unexpected token '﻿'`；而 **`pnpm i` 对此仍返回退出码 0**（`M0-01` 实测），属典型的「命令成功但文件损坏」。CRLF 混入则会破坏 §9.3.7 V4A 的行内容精确匹配与 §8.4 的 chunk 哈希稳定性（行尾摆动 → 哈希变化 → 无意义的全量重嵌入）。
+- Windows 上尤其注意：PowerShell 5.x 的 `Set-Content -Encoding utf8` 会写入 BOM，`Out-File` 默认 UTF-16。脚本中写文件必须用 `[System.IO.File]::WriteAllText($p, $s, [System.Text.UTF8Encoding]::new($false))` 或 `node -e` 显式指定。
+- **读取侧同样有陷阱（`M0-02` 实测）**：Windows PowerShell 5.1 的 `Get-Content` 不带 `-Encoding` 时按系统 ANSI 代码页（简体中文环境为 GBK）解码 UTF-8 无 BOM 文件，产生 mojibake（如 `系统开发规格说明书` → `绯荤粺寮€鍙戣鏍艰鏄庝功`）；更隐蔽的是**某些多字节序列会把 `0x0A` 吞进双字节字符**，使行数、正则匹配、围栏计数全部静默失真（实测 4600 行被读成 3653 行、186 个围栏被读成 175 个奇数）。因此：**任何校验/统计脚本一律用 `node`（默认 UTF-8）或 `Get-Content -Encoding UTF8`，禁止裸用 PS 5.1 的 `Get-Content`**；`M0-16` 的 CI 守卫脚本必须是 Node 脚本而非 PowerShell。
+- `M0-16` CI 守卫断言：扫描全部受版本文本文件，发现 BOM 即失败。
+
+*行尾：三层防护（ADR-0008）*
+
+1. **`.gitattributes` 全局归一化**：`* text=auto eol=lf`。仓库内一律存 LF、工作区一律检出 LF。
+2. **显式例外**：`*.cmd` / `*.bat` / `*.ps1` 必须 `eol=crlf`（Windows 命令解释器的硬要求，LF 批处理会无法解析）；需要保留特定行尾的静态夹具用 `*.crlf-fixture` / `*.lf-fixture` / `*.noeol-fixture` 扩展名标记。
+   > `noeol`（末尾无换行）不需要特殊 git 属性——**git 从不主动增删文件末尾换行**，那是编辑器与 linter 的行为。故 `.editorconfig` 也不得对这些夹具启用 `insert_final_newline`。
+3. **夹具优先运行时生成（最强约束）**：V4A 与行尾相关的测试夹具一律由测试代码在运行时以二进制方式写入临时目录，**不提交静态文件**——因为运行时生成的内容完全不经过 git checkout 流程，对 `core.autocrlf`、`.gitattributes`、`.editorconfig` 的任何配置都免疫。配套要求：断言前**先校验夹具本身的字节**（如 `expect(raw.includes(0x0d)).toBe(true)`），否则测试可能是空的却照样绿灯。
+
+*不做的事*：不设仓库级 `core.autocrlf`（本地配置无法强制，且 `.gitattributes` 优先级更高，单靠它已足够）；不启用 git-lfs（§18.1 规定本地 embedding 模型走按需下载）；不对 `pnpm-lock.yaml` 设 `-diff`（lockfile 变更需在 review 中可见）。
+
+*对实现代码的约束*：任何读取**用户项目**文件的路径必须显式处理 CRLF，不得假定 LF（受影响点：`read_file` 行号映射、§8.4 chunk 切分、§9.3.7 V4A 定位、§14.2.1 diff 渲染）；写回用户文件时必须**保留其原有行尾风格**，不得把用户的 CRLF 文件改成 LF——`.gitattributes` 只约束本仓库，不约束用户项目。`apply_patch` 默认沿用目标文件既有行尾，仅新建文件时采用 §9.3.7 规定的默认值。
+
+### 3.4 测试策略
+
+| 层级 | 工具 | 覆盖对象 | 要求 |
+|---|---|---|---|
+| 单元 | Vitest | 纯函数、schema、路由器、压缩器、Guard 判定 | 每包 ≥ 80% 分支 |
+| 集成 | Vitest + Mock Provider | 主循环完整跑通（mock 模型返回预设 tool_calls） | 必须覆盖：正常收敛、权限拒绝、工具失败重试、上下文溢出、死循环检测 |
+| 契约 | Vitest | IPC 消息、事件流 schema 双向兼容 | 每次改 `contracts` 必须跑 |
+| E2E | Playwright + Electron | 关键用户路径 | M4 起引入，至少 5 条用例 |
+| 评测 | 自研 runner（§15.4） | 端到端任务成功率、token 效率 | 每个里程碑出报告 |
+
+**Mock Provider 是硬性要求**（§5.8）：所有集成测试不得发起真实网络请求。
+
+### 3.5 依赖白名单
+
+新增依赖必须登记进本表（PR 中修改此文件即视为申请）。
+
+| 包 | 用途 | 原生 | 引入里程碑 |
+|---|---|---|---|
+| `typescript@^7` | 编译器（root devDep）。**TS 7 已移除 `baseUrl`**，禁用；详见 §3.3 与 ADR-0009 | 否 | M0 |
+| `@types/node@^22` | Node 类型（root devDep）。主版本必须 = `engines.node` 下界主版本（ADR-0009） | 否 | M0 |
+| `@biomejs/biome@^2` | lint + format + organizeImports 单一工具（root devDep）。**2.x 配置与 1.x 不兼容**，映射表见 §3.3 与 ADR-0010 | 否 | M0 |
+| `zod` | schema 校验 | 否 | M0 |
+| `better-sqlite3` | SQLite | **是** | M0 |
+| `sqlite-vec` | 向量检索扩展 | **是**（loadable） | M3 |
+| `electron` / `electron-builder` | 桌面壳与打包 | 是 | M0/M4 |
+| `react` / `react-dom` / `vite` / `tailwindcss` | UI | 否 | M1 |
+| `@radix-ui/*`（经 shadcn 引入） | UI 原语 | 否 | M1 |
+| `node-pty` | 内嵌终端与 shell | **是** | M2 |
+| `web-tree-sitter` + `tree-sitter-wasms` | 语法解析 | 否（WASM） | M2 |
+| `@modelcontextprotocol/sdk` | MCP 客户端 | 否 | M3 |
+| `@huggingface/transformers`（内含 `onnxruntime-node`） | 本地 embedding：tokenizer + ONNX int8 推理（`multilingual-e5-small`，ADR-0005） | onnx **是**（optional dep） | M3 |
+| `picomatch` / `ignore` | glob 与 .gitignore 语义 | 否 | M0 |
+| `diff` / `diff-match-patch` | 差异计算 | 否 | M1 |
+| `@uiw/react-codemirror` + `codemirror` | 代码视图 React 绑定与基础 bundle（**ADR-0002 已定 CodeMirror 6**） | 否 | M1 |
+| `@codemirror/merge` | Diff 与合并视图，支撑 hunk 级接受/拒绝 | 否 | M1 |
+| `@codemirror/lang-{javascript,json,python,html,css}` | 主流语言高亮 | 否 | M1 |
+| `@codemirror/legacy-modes` + `@lezer/highlight` | 其余语言（go/rust/java/yaml/shell/md 等）经 StreamLanguage 适配 | 否 | M2 |
+| `playwright-core` | 浏览器自动化与预览 | 是（下载浏览器） | M4 |
+| `croner` | 定时调度 | 否 | M5 |
+| `undici` | HTTP 客户端（流式 SSE） | 否 | M0 |
+| `execa` | 子进程封装 | 否 | M1 |
+| `p-queue` / `p-limit` | 并发控制 | 否 | M1 |
+| `nanoid` | ID 生成（配合 UUIDv7） | 否 | M0 |
+| `lru-cache` | 内存缓存 | 否 | M1 |
+| `ripgrep`（二进制，非 npm） | 词法检索 | 二进制 | M0 |
+
+> **「原生 = 是」的模块必须同时列入 `pnpm-workspace.yaml` 的 `allowBuilds` 映射并设 `true`（§3.3 / ADR-0006）**，否则 pnpm 11 会触发 `ERR_PNPM_IGNORED_BUILDS`，导致安装看似成功、运行时才失败。`esbuild`（vitest 传递依赖）与 `electron` 虽未在上表标「原生」，同样需要构建脚本批准。
+
+**明确禁止**：`langchain`、`llamaindex`、`axios`（用 `undici`）、`lodash`（用原生 + `radash` 若必需需审批）、`monaco-editor` 与 `@monaco-editor/react`（ADR-0002 已选 CodeMirror 6，体积与冷启动不达标）、`react-diff-viewer*`（不支持可编辑合并）、任何自带遥测的 SDK。
+
+---
+
+## 4. 领域模型与核心抽象
+
+所有类型定义于 `@shanhai/contracts`，其他包只读引用。以下为规范性定义。
+
+### 4.1 标识与时间
+
+```ts
+export type SessionId = string & { readonly __brand: 'SessionId' };
+export type MessageId = string & { readonly __brand: 'MessageId' };
+export type EventId = string & { readonly __brand: 'EventId' };
+export type ToolCallId = string & { readonly __brand: 'ToolCallId' };
+export type ArtifactId = string & { readonly __brand: 'ArtifactId' };
+export type CheckpointId = string & { readonly __brand: 'CheckpointId' };
+export type MemoryId = string & { readonly __brand: 'MemoryId' };
+export type RunId = string & { readonly __brand: 'RunId' };
+
+export type IsoTimestamp = string;
+export type TokenCount = number;
+export type Bytes = number;
+```
+
+- ID 统一使用 **UUIDv7**（时间有序，利于 SQLite 主键局部性与事件排序）。
+- 时间统一 **UTC ISO8601 毫秒**，展示层再本地化。
+- 品牌类型（branded type）由工厂函数产生，禁止裸字符串赋值。
+
+### 4.2 消息模型
+
+```ts
+export type Role = 'system' | 'user' | 'assistant' | 'tool';
+
+export type ContentPart =
+  | { type: 'text'; text: string }
+  | { type: 'image'; mimeType: string; data: string; source: ImageSource }
+  | { type: 'audio'; mimeType: string; data: string; transcript?: string }
+  | { type: 'artifact_ref'; artifactId: ArtifactId; summary: string; bytes: Bytes; preview: string }
+  | { type: 'tool_use'; id: ToolCallId; name: string; input: unknown }
+  | { type: 'tool_result'; toolCallId: ToolCallId; content: ToolResultContent; isError: boolean }
+  | { type: 'reasoning'; text: string; redacted?: boolean };
+
+export type ImageSource = 'user_upload' | 'screenshot' | 'clipboard' | 'browser_preview';
+
+export type ToolResultContent =
+  | { kind: 'inline'; text: string }
+  | { kind: 'externalized'; artifactId: ArtifactId; summary: string; preview: string; totalBytes: Bytes };
+
+export interface Message {
+  id: MessageId;
+  role: Role;
+  parts: ContentPart[];
+  tokens: TokenCount;
+  createdAt: IsoTimestamp;
+  compactionLevel: CompactionLevel;
+  meta: MessageMeta;
+}
+
+export type CompactionLevel = 0 | 1 | 2 | 3;
+
+export interface MessageMeta {
+  modelId?: string;
+  role?: ModelRole;
+  cacheHit?: boolean;
+  subagentRunId?: RunId;
+  turnIndex?: number;
+  truncated?: boolean;
+  injectedFrom?: MemoryInjectionSource[];
+}
+```
+
+**压缩层级语义（规范性）**：
+
+| Level | 含义 | 生成方式 |
+|---|---|---|
+| 0 | 原始消息，未压缩 | 直接来自对话 |
+| 1 | 轮次摘要：一个「assistant + 其全部 tool 调用/结果」折叠为一段 | compactor 模型 |
+| 2 | 阶段摘要：连续多个 L1 按语义阶段折叠 | compactor 模型 |
+| 3 | 全局会话摘要：整个历史浓缩 | compactor 模型 |
+
+上下文重建时，从最旧到最新按 `L3 → L2 → L1 → L0` 顺序拼接，形成金字塔（§6.2）。
+
+### 4.3 事件溯源模型
+
+```ts
+export type SessionEvent =
+  | { type: 'session.created'; sessionId: SessionId; workspaceRoot: string; profileId: string; at: IsoTimestamp }
+  | { type: 'run.started'; runId: RunId; sessionId: SessionId; trigger: RunTrigger; at: IsoTimestamp }
+  | { type: 'message.appended'; messageId: MessageId; runId: RunId; message: Message; at: IsoTimestamp }
+  | { type: 'tool.call.requested'; toolCallId: ToolCallId; runId: RunId; name: string; input: unknown; at: IsoTimestamp }
+  | { type: 'permission.requested'; requestId: string; toolCallId: ToolCallId; tier: PermissionTier; detail: PermissionDetail; at: IsoTimestamp }
+  | { type: 'permission.decided'; requestId: string; decision: PermissionDecision; scope: AllowScope; at: IsoTimestamp }
+  | { type: 'checkpoint.created'; checkpointId: CheckpointId; runId: RunId; reason: CheckpointReason; at: IsoTimestamp }
+  | { type: 'tool.call.completed'; toolCallId: ToolCallId; result: ToolResultContent; isError: boolean; durationMs: number; at: IsoTimestamp }
+  | { type: 'context.compacted'; runId: RunId; fromTokens: TokenCount; toTokens: TokenCount; producedLevel: CompactionLevel; at: IsoTimestamp }
+  | { type: 'budget.warning'; runId: RunId; usedTokens: TokenCount; limitTokens: TokenCount; usedCostUsd: number; at: IsoTimestamp }
+  | { type: 'budget.exceeded'; runId: RunId; action: BudgetAction; at: IsoTimestamp }
+  | { type: 'subagent.spawned'; childRunId: RunId; parentRunId: RunId; task: string; modelRole: ModelRole; at: IsoTimestamp }
+  | { type: 'subagent.returned'; childRunId: RunId; summary: string; tokensUsed: TokenCount; at: IsoTimestamp }
+  | { type: 'loop.guard.triggered'; runId: RunId; kind: LoopGuardKind; action: LoopGuardAction; at: IsoTimestamp }
+  | { type: 'memory.candidate'; memoryId: MemoryId; layer: MemoryLayer; kind: MemoryKind; at: IsoTimestamp }
+  | { type: 'memory.promoted'; memoryId: MemoryId; at: IsoTimestamp }
+  | { type: 'error.occurred'; runId: RunId | null; code: string; retryable: boolean; message: string; at: IsoTimestamp }
+  | { type: 'run.completed'; runId: RunId; status: RunStatus; usage: RunUsage; at: IsoTimestamp }
+  | { type: 'run.interrupted'; runId: RunId; reason: InterruptReason; at: IsoTimestamp }
+  | { type: 'rollback.performed'; toCheckpointId: CheckpointId; at: IsoTimestamp };
+
+export type RunTrigger = 'user' | 'schedule' | 'queue' | 'subagent' | 'resume' | 'hook';
+export type RunStatus = 'completed' | 'failed' | 'interrupted' | 'budget_exceeded' | 'awaiting_user';
+export type InterruptReason = 'user_cancel' | 'app_quit' | 'crash' | 'timeout' | 'guard';
+export type CheckpointReason = 'run_start' | 'before_write_batch' | 'before_dangerous' | 'manual' | 'periodic';
+export type LoopGuardKind = 'repeat_tool_call' | 'repeat_failed_edit' | 'no_progress' | 'oscillation';
+export type LoopGuardAction = 'nudge' | 'strategy_switch' | 'rollback' | 'ask_user' | 'abort';
+export type BudgetAction = 'warn' | 'downgrade_model' | 'compact' | 'pause' | 'abort';
+
+export interface RunUsage {
+  promptTokens: TokenCount;
+  completionTokens: TokenCount;
+  cachedTokens: TokenCount;
+  totalTokens: TokenCount;
+  costUsd: number;
+  llmCalls: number;
+  toolCalls: number;
+  durationMs: number;
+  byRole: Record<ModelRole, { tokens: TokenCount; costUsd: number; calls: number }>;
+}
+```
+
+**不变量（Invariants，必须有属性测试覆盖）**：
+1. 事件流对同一 `sessionId` 严格单调递增（`(seq, at)` 双序）。
+2. `tool.call.completed` 必先有对应 `tool.call.requested`。
+3. `permission.decided` 必先有对应 `permission.requested`；未 decided 前不得出现该 toolCallId 的 completed。
+4. `rollback.performed` 之后，被回滚区间内产生的文件写入必须全部撤销。
+5. 会话状态折叠函数 `fold(events): SessionState` 必须**幂等且确定**（相同事件流必得相同状态）。
+
+### 4.4 会话与状态
+
+```ts
+export type SessionStatus = 'idle' | 'running' | 'awaiting_permission' | 'paused' | 'failed' | 'archived';
+
+export interface Session {
+  id: SessionId;
+  title: string;
+  workspaceRoot: string;
+  profileId: string;
+  status: SessionStatus;
+  parentSessionId: SessionId | null;
+  createdAt: IsoTimestamp;
+  updatedAt: IsoTimestamp;
+  lastEventSeq: number;
+  budget: Budget;
+  totals: RunUsage;
+  tags: string[];
+}
+
+export interface Budget {
+  maxTokensPerRun: TokenCount | null;
+  maxCostUsdPerRun: number | null;
+  maxTokensPerSession: TokenCount | null;
+  maxCostUsdPerSession: number | null;
+  maxToolCallsPerRun: number | null;
+  maxWallClockMsPerRun: number | null;
+  onExceed: BudgetAction;
+}
+```
+
+---
+
+## 5. 模型接入层（Model Gateway）
+
+包：`@shanhai/providers`。职责：把「角色 + 请求」翻译成「具体 Provider 的具体模型调用」，并统一流式、缓存、重试、计量、故障转移。
+
+### 5.1 核心抽象
+
+```ts
+export type ModelRole =
+  | 'planner'      // 强模型：任务分解、复杂决策、架构判断
+  | 'executor'     // 主力：编码、工具调用循环
+  | 'compactor'    // 廉价：摘要、压缩
+  | 'classifier'   // 最廉价：意图分类、工具裁剪打分、记忆类型判定
+  | 'embedder'     // 向量化
+  | 'vision'       // 多模态：截图理解、设计稿解析
+  | 'fallback';    // executor 连续失败后的兜底
+
+export interface ModelCapabilities {
+  streaming: boolean;
+  toolCalling: 'native' | 'prompted' | 'none';
+  parallelToolCalls: boolean;
+  vision: boolean;
+  audio: boolean;
+  reasoning: boolean;
+  promptCaching: 'none' | 'openai_implicit' | 'anthropic_explicit' | 'gemini_explicit' | 'deepseek_implicit';
+  contextWindow: TokenCount;
+  maxOutputTokens: TokenCount;
+  supportsSystemRole: boolean;
+  strictJsonSchema: boolean;
+}
+
+export interface ModelDescriptor {
+  id: string;                    // 逻辑 id，如 'deepseek-chat'
+  providerId: string;            // 指向 ProviderConfig
+  displayName: string;
+  capabilities: ModelCapabilities;
+  pricing: { promptUsdPer1k: number; completionUsdPer1k: number; cachedPromptUsdPer1k: number };
+  roles: ModelRole[];            // 该模型可承担的角色
+  latencyHintMs: number;
+  enabled: boolean;
+}
+
+export interface LlmRequest {
+  role: ModelRole;
+  messages: LlmMessage[];
+  tools?: LlmToolSchema[];
+  toolChoice?: 'auto' | 'none' | 'required' | { name: string };
+  temperature?: number;
+  maxOutputTokens?: TokenCount;
+  stop?: string[];
+  cacheControl?: CacheControlHint;
+  signal?: AbortSignal;
+  meta: { sessionId: SessionId; runId: RunId; purpose: string; attempt: number };
+}
+
+export interface CacheControlHint {
+  systemPrefixStable: boolean;   // 提示：system 段是否可安全缓存
+  toolsStable: boolean;
+  breakpoints: number[];         // 消息索引，建议在此处设置缓存断点（≤4）
+}
+
+export type LlmStreamChunk =
+  | { type: 'text_delta'; text: string }
+  | { type: 'reasoning_delta'; text: string }
+  | { type: 'tool_call_delta'; index: number; id?: string; name?: string; argsJsonFragment?: string }
+  | { type: 'usage'; usage: LlmUsage }
+  | { type: 'finish'; finishReason: FinishReason };
+
+export type FinishReason = 'stop' | 'tool_calls' | 'length' | 'content_filter' | 'abort' | 'error';
+
+export interface LlmUsage {
+  promptTokens: TokenCount;
+  completionTokens: TokenCount;
+  cachedPromptTokens: TokenCount;
+  costUsd: number;
+  modelId: string;
+  providerId: string;
+  latencyMs: number;
+  ttftMs: number;
+}
+```
+
+### 5.2 统一 Provider 接口
+
+```ts
+export interface ModelProvider {
+  readonly id: string;
+  readonly kind: 'openai_compatible' | 'anthropic' | 'gemini' | 'ollama' | 'mock';
+  listModels(): Promise<ModelDescriptor[]>;
+  probeCapabilities(modelId: string): Promise<ModelCapabilities>;
+  chatStream(req: LlmRequest): AsyncIterable<LlmStreamChunk>;
+  embed?(req: EmbedRequest): Promise<number[][]>;
+  countTokens?(text: string): Promise<TokenCount>;
+  healthCheck(): Promise<ProviderHealth>;
+}
+
+export interface ProviderHealth {
+  ok: boolean;
+  latencyMs: number;
+  consecutiveFailures: number;
+  circuitState: 'closed' | 'half_open' | 'open';
+  lastError?: string;
+}
+```
+
+**适配器策略（D03）**：
+- 默认实现 `OpenAiCompatibleProvider`，覆盖 `/v1/chat/completions` + `/v1/models` + `/v1/embeddings` 语义，适配 OpenAI、DeepSeek、Moonshot、Qwen/DashScope、Zhipu、Mistral、Groq、Together、vLLM、Ollama（`/v1` 模式）、LM Studio、OpenRouter。
+- `AnthropicProvider` 为**可选增强适配器**：仅当用户在 Profile 中显式启用时加载，用于利用原生 `cache_control` 断点与 extended thinking。
+- 所有适配器输出必须归一化为 `LlmStreamChunk`，上层不感知差异。
+- 工具调用归一化：将各家 `tool_calls` 增量分片（有的只给 index，有的重复给 id/name）合并为完整的 `{id, name, args}`；JSON 参数分片需缓冲到 `finish` 时统一 `JSON.parse`，解析失败按 §5.7 的「畸形工具调用修复」处理。
+
+### 5.3 多模型分工路由（ModelRouter）
+
+```ts
+export interface RoutingPolicy {
+  roleAssignments: Record<ModelRole, string>;          // role -> modelId
+  downgradeChain: Record<ModelRole, string[]>;         // 失败/超预算时的降级序列
+  rules: RoutingRule[];                                // 条件覆盖
+}
+
+export interface RoutingRule {
+  when: {
+    purposeMatches?: string;                           // 如 'summarize.*' | 'tool.exec' | 'plan'
+    estimatedInputTokensGt?: TokenCount;
+    requiresVision?: boolean;
+    budgetPressureGt?: number;                         // 0..1，已用预算占比
+    sessionStage?: 'explore' | 'implement' | 'verify' | 'review';
+  };
+  then: { role?: ModelRole; modelId?: string };
+  priority: number;
+}
+
+export interface ModelRouter {
+  resolve(req: LlmRequest, ctx: RoutingContext): ResolvedModel;
+}
+
+export interface ResolvedModel {
+  modelId: string;
+  providerId: string;
+  role: ModelRole;
+  reason: string;      // 供 telemetry 与 UI 展示「为何选了这个模型」
+}
+```
+
+**路由算法（规范性，按序执行，首个命中即返回）**：
+1. 若 `budgetPressure > config.routing.budgetPressureThreshold`（默认 0.8），且该 role 存在 `downgradeChain`，降级到链中第一个可用模型。
+2. 遍历 `rules`（按 `priority` 降序），首个 `when` 全部满足者生效。
+3. 若 `req` 含图像/音频 part 且目标模型 `capabilities.vision === false`，强制切换到 `vision` 角色对应模型。
+4. 若目标模型 `capabilities.toolCalling === 'none'` 但请求带 `tools`：降级为 `prompted` 模式（把工具 schema 渲染进 system，要求模型输出固定 JSON 块），并在 `LlmRequest.meta.purpose` 上打标；解析器切换到 §5.7 的文本工具调用提取器。
+5. 否则使用 `roleAssignments[req.role]`。
+6. 解析结果的模型若 `healthCheck().circuitState === 'open'`，沿 `downgradeChain` 顺延；全部不可用则抛 `NoAvailableModelError`（retryable=true）。
+
+**默认 Profile 路由建议（非规范性，写入 `defaults.ts`）**：
+
+| Role | 默认档位 | 说明 |
+|---|---|---|
+| planner | 旗舰推理模型 | 每会话调用少，成本占比低但影响大 |
+| executor | 中高档编码模型 | 主力消耗，必须支持 native tool calling |
+| compactor | 廉价长上下文模型 | 摘要质量够用即可 |
+| classifier | 最小模型 | 意图分类、工具裁剪打分，延迟敏感 |
+| embedder | 专用 embedding 模型或本地 | 见 §5.6 |
+| vision | 多模态旗舰 | 仅在有图像时激活 |
+| fallback | 与 executor 不同厂商的模型 | 关键：跨厂商以规避同源故障 |
+
+### 5.4 Prompt Caching 适配（D09）
+
+**上下文排序规范（强制）**：为了最大化缓存命中，`PromptBuilder` 产出的消息序列必须遵循以下稳定前缀顺序，任何波动内容一律后置。
+
+```
+[1] system.core            ← 版本化常量，绝不含时间戳/随机 id
+[2] system.capabilities    ← 工具使用说明，随裁剪集变化（同一裁剪集内稳定）
+[3] system.project         ← AGENTS.md / 项目知识注入（文件未变则稳定）
+[4] system.memory          ← 长期记忆注入（按 memoryId 排序，保证稳定）
+[5] system.session         ← 会话级动态说明（当前时间、workspace 路径）★ 波动段起点
+[6] tools[]                ← 按 name 字典序排序，保证稳定
+[7] history (L3 → L2 → L1 → L0)
+[8] current user turn
+```
+
+**规则**：
+- `[1]-[4]` 与 `[6]` 组成「可缓存前缀」。任何进入该区段的内容必须满足：内容变化频率 < 1 次/会话，且序列化确定性（对象键排序、数组排序）。
+- **禁止**在 system 前缀中放入当前时间、`Date.now()`、随机 UUID、未排序的 Map 迭代结果。此类内容一律放 `[5]` 之后。
+- 缓存断点（`cacheControl.breakpoints`）设置在 `[4]` 末尾与 `[6]` 末尾（若 Provider 支持显式断点）；隐式缓存 Provider 无需断点，但排序规则同样生效。
+- `ContextEngine` 必须计算并暴露 `cachePrefixHash`；若同一会话内该 hash 频繁变化（> 20% 的轮次），telemetry 需产出 `cache_instability` 告警。
+
+**度量**：`cachedPromptTokens / promptTokens` 即缓存命中率，必须在 UI 仪表盘与 trace 中展示（D16/D19）。
+
+### 5.5 计量与计费
+
+```ts
+export interface TokenCounter {
+  count(text: string, modelId: string): TokenCount;
+  countMessages(msgs: LlmMessage[], modelId: string): TokenCount;
+  countTools(tools: LlmToolSchema[], modelId: string): TokenCount;
+}
+```
+
+- 实现两级：① Provider 原生 `countTokens`（若支持，异步、准确）；② 本地估算器（tiktoken WASM 优先；不可用时按 `chars/3.6` 中英文混合启发式，并对 CJK 单独按 `chars/1.6`）。
+- 估算器必须**偏保守**（宁高不低），避免超窗。误差上限：±8%。
+- 计费：`costUsd = (promptTokens - cachedPromptTokens)/1000 * promptUsdPer1k + cachedPromptTokens/1000 * cachedPromptUsdPer1k + completionTokens/1000 * completionUsdPer1k`。
+- Provider 返回的真实 `usage` 优先于本地估算；两者偏差 > 15% 时记录 `token_estimate_drift` 指标并用真实值回填校正系数。
+
+### 5.6 Embedding 双通道（D26 · ADR-0005）
+
+```ts
+export interface EmbedRequest {
+  inputs: string[];
+  model: string;
+  dimensions?: number;
+  purpose: 'code_index' | 'memory' | 'query';
+}
+
+export interface EmbeddingBackend {
+  readonly id: string;
+  readonly kind: 'api' | 'local';
+  readonly spec: EmbeddingModelSpec;
+  readonly dimensions: number;
+  readonly maxBatch: number;
+  embed(req: EmbedRequest): Promise<number[][]>;
+  warmup?(): Promise<void>;
+  dispose(): Promise<void>;
+}
+
+export interface EmbeddingModelSpec {
+  id: string;
+  displayName: string;
+  dimensions: number;
+  maxInputTokens: number;                              // 含前缀
+  prefix: { query: string; passage: string } | null;   // ★ 见 5.6.2，模型族属性，不得硬编码
+  normalize: boolean;                                  // true → 编码侧 L2 归一化，检索侧可用点积
+  runtime: 'onnx' | 'api';
+  quantization: 'q8' | 'fp32' | 'none';
+  artifacts: { file: string; url: string; sha256: string; sizeBytes: number }[];
+  languages: string[];
+}
+```
+
+#### 5.6.1 后端与默认模型规格
+
+| 后端 | 实现 | 默认模型 | 维度 | 离线 | 备注 |
+|---|---|---|---|---|---|
+| `api` | 走已配置 Provider 的 `/v1/embeddings` | 由用户配置（如 `text-embedding-3-small`） | 随模型 | 否 | 代码上传隐私风险需在 UI 首次启用时明确告知并要求确认；`prefix` 通常为 `null` |
+| `local` | `onnxruntime-node` + ONNX int8 | **`multilingual-e5-small`**（ADR-0005） | **384** | 是 | 按需下载至 `<userData>/models/multilingual-e5-small/`，**不打包进安装包**（§18.1/§18.3） |
+
+**默认本地模型规格（规范性）**：
+
+| 字段 | 值 |
+|---|---|
+| `id` | `multilingual-e5-small` |
+| `dimensions` | `384`（与 §12.1 `FLOAT[384]` DDL 吻合，无需 migration） |
+| `maxInputTokens` | `512`（含前缀） |
+| `prefix` | `{ query: 'query: ', passage: 'passage: ' }` |
+| `normalize` | `true` |
+| `runtime` / `quantization` | `onnx` / `q8`（约 120 MB；fp32 约 470 MB，不使用） |
+| `artifacts` | `model.onnx`、`tokenizer.json`、`config.json`，各带 sha256 |
+| `languages` | 100+，中英混合为本项目主用例（中文查询 + 英文代码标识符） |
+
+#### 5.6.2 前缀规范（★ 最高优先级约束 · ADR-0005 决策 2）
+
+e5 系列的训练方式决定了：**查询侧必须以 `query: ` 开头，文档侧必须以 `passage: ` 开头。缺失前缀会使向量落入错误的语义子空间，检索质量显著劣化，且该劣化是静默的——不报错，只表现为「搜不准」，极难排查。**
+
+| `EmbedRequest.purpose` | 前缀 | 场景 |
+|---|---|---|
+| `query` | `query: ` | 检索请求、记忆召回查询 |
+| `code_index` | `passage: ` | 代码 chunk 建库 |
+| `memory` | `passage: ` | 记忆条目建库 |
+
+**实现约束（规范性）**：
+1. 前缀取自 `EmbeddingModelSpec.prefix`，**绝不得**硬编码或跨模型套用。API 通道模型 `prefix` 为 `null` 时不拼接任何前缀。
+2. 前缀**仅在编码时拼接**；`index_chunk.content` 与 `memory.content` 中存储的必须是**原文**（否则 §8.5 渲染会把 `passage: ` 显示给用户）。
+3. 拼接顺序：分块 → 拼前缀 → 校验长度 → 编码。`maxInputTokens` 校验必须对**拼接后**文本执行。
+4. 必须有专门单测：①同文本加/不加前缀的向量余弦相似度显著 < 1；②`query:` 与 `passage:` 产生的向量互不相同；③API 后端下入库内容不含任何前缀字符串。
+5. 违反前缀规则视为**阻塞性缺陷**（等同 §21.3 红线级别），因为它会静默污染整个向量库。
+
+#### 5.6.3 长度与归一化
+
+- **512 token 硬上限**：任何拼接后超过 `maxInputTokens` 的输入必须二次切分（优先）或截断并记 warn，**绝不允许**交给模型静默截断。§16.2 `chunkTargetTokens` 默认 400 + 前缀约 5 tokens，余量充足。
+- **L2 归一化在编码侧完成**（入库前与查询侧都做）；归一化后余弦相似度等价于点积，`sqlite-vec` 可直接用点积距离，检索侧不再重复归一化。
+
+#### 5.6.4 维度一致性校验（★ ADR-0005 决策 4）
+
+启动时执行**三向校验**，三者必须完全一致：
+
+```
+① index_meta.embedding_dims        （建库时记录）
+② EmbeddingModelSpec.dimensions    （当前配置的模型）
+③ vec0 虚拟表 DDL 中的实际维度      （sqlite-vec 建表时固定）
+```
+
+同时校验 `index_meta.embedding_backend` 与 `embedding_model`：**API 通道与本地通道的向量不得混用于同一空间**，切换后端等同维度不匹配，触发同一套流程。
+
+不一致时的**唯一合法行为**：
+1. 语义通道立即置 `disabled`；`retrieval_search` 自动退化为词法 + 语法双通道，结果的 `channelScores` 中不出现 `semantic`（§8.1，检索功能不中断）。
+2. UI 与 CLI 明确提示：「向量索引维度不匹配（库内 N 维 / 当前模型 M 维），语义检索已停用，需全量重建」。
+3. 提供一键全量重建入口（后台任务，可暂停/限速，复用 §8.4 增量索引流水线）。
+4. `memory_vec` 与 `index_chunk_vec` 必须使用同一模型与同一维度，否则跨空间的 `MemoryInjection` 相关性排序无意义；两者一并校验。
+
+**严格禁止的「伪兼容」做法**：
+
+| 禁止行为 | 原因 |
+|---|---|
+| 零填充到目标维度 | 语义完全错误，产生垃圾召回且无从察觉 |
+| 截断到目标维度 | e5 不支持 Matryoshka 降维，截断无意义 |
+| 混用不同维度向量于同一表 | `vec0` 维度建表时固定，物理不可行；即使可行也污染距离计算 |
+| 只对新增数据用新维度 | 新旧向量不可比，召回结果无意义 |
+| 静默重建 | 全量重建耗时且可能产生 API 费用，必须用户显式确认 |
+
+> 设计原则：向量维度是索引的**物理契约**。任何静默兼容都会把「配置错误」转化为「检索质量悄悄变差」，后者排查成本远高于前者。与 §9.3.7.4「不做模糊匹配」一致——宁可明确失败，不可静默猜测。
+
+#### 5.6.5 下载与降级链
+
+- 下载：分文件断点续传 + sha256 校验 + 进度经 `index.progress` 推 UI + 失败可重试。
+- 下载源可配置（`retrieval.localEmbeddingModelUrl`）以支持内网镜像；默认源必须在 §15.5 隐私断言测试白名单中显式登记。
+- **降级链**：下载失败 / 校验失败 / `onnxruntime-node` 缺失 → 本地通道 `disabled` → 提示改用 API 通道 → API 也不可用则语义通道整体关闭，但**词法与语法通道始终可用**（§8.1），检索不中断。
+
+#### 5.6.6 其他约束
+
+- 分块策略：按 tree-sitter 语法节点切分（函数/类/块级），目标 200–600 tokens（默认 400），重叠 15%；无法解析的文件按行窗口切分。分块器必须感知 `maxInputTokens` 上限。
+- 查询时区分 `code_index` 与 `memory` 两套向量空间，存储于不同的 `vec0` 虚拟表，避免互相污染。
+- 本地通道下代码内容**不得**产生任何出站请求；§15.5 隐私断言测试须含「`embeddingBackend='local'` 且断网状态下完整跑索引 + 检索，出站请求数为 0」的用例。
+
+### 5.7 重试、退避与故障转移（D28）
+
+```ts
+export interface RetryPolicy {
+  maxAttempts: number;              // 默认 4
+  baseDelayMs: number;              // 默认 500
+  maxDelayMs: number;               // 默认 20_000
+  factor: number;                   // 默认 2.0
+  jitter: 'full' | 'equal' | 'none';// 默认 'full'
+  retryOnStatus: number[];          // [408, 409, 425, 429, 500, 502, 503, 504, 529]
+  retryOnCodes: string[];           // ['ETIMEDOUT','ECONNRESET','EPIPE','UND_ERR_SOCKET','UND_ERR_HEADERS_TIMEOUT']
+  respectRetryAfter: boolean;       // 默认 true，解析 Retry-After / x-ratelimit-reset
+}
+```
+
+**分级策略（规范性）**：
+
+| 错误类别 | 处理 |
+|---|---|
+| 429 / 5xx / 网络类 | 指数退避重试（同一模型）→ 耗尽后沿 `downgradeChain` 换模型重试 → 全耗尽抛 `NoAvailableModelError` |
+| 401 / 403 | **不重试**。立即 `error.occurred`，提示用户检查 Key；同 Provider 熔断器置 `open` |
+| 400（请求非法） | 不重试原始请求。尝试一次**自修复**：若为上下文超长 → 触发应急压缩（§6.6）后重试；若为 schema 不支持 → 降级 `toolCalling` 到 `prompted` 后重试；其余直接失败 |
+| `finishReason === 'length'` | 不算失败。若已有 tool_call 分片则尝试续写（append `assistant` 部分内容 + `continue` 指令，最多 2 次）；否则标记 `truncated` 交编排层处理 |
+| `content_filter` | 不重试，上报并要求用户改写 |
+| 流中断（连接断开但已有部分内容） | 若已收到 `usage` 视为完成；否则按网络类重试，重试时丢弃半截内容 |
+
+**熔断器**：每 `(providerId, modelId)` 一个。连续失败 ≥ 5 或 1 分钟内失败率 > 50% → `open`（60s 内直接跳过该模型）→ `half_open` 放行 1 次探测 → 成功则 `closed`。
+
+**畸形工具调用修复（重要，实战高频）**：模型输出的 `arguments` 非法 JSON 时，按序尝试：
+1. 直接 `JSON.parse`；
+2. 去除 Markdown 围栏（```json ... ```）；
+3. 截断修复：补齐未闭合的 `"`/`{`/`[`/转义（用 `jsonrepair` 类算法，自实现于 `providers/src/repair.ts`，禁止引入未审批依赖）；
+4. 仍失败 → 回传一条 `tool_result`（`isError: true`），内容为原始片段 + 「你的参数不是合法 JSON，请重新以严格 JSON 输出」，让模型自我纠正，最多 2 次；
+5. 第 3 次仍失败 → 触发 LoopGuard（§10.3）。
+
+### 5.8 Mock Provider（测试基建，M0 必做）
+
+```ts
+export interface MockScenario {
+  id: string;
+  steps: MockStep[];                 // 按调用顺序消费
+  onFailure?: { atStep: number; error: { status: number; body: unknown } };
+  latencyMs?: number;
+}
+
+export type MockStep =
+  | { kind: 'text'; text: string; usage?: Partial<LlmUsage> }
+  | { kind: 'tool_calls'; calls: Array<{ id: string; name: string; args: unknown }>; text?: string }
+  | { kind: 'malformed_args'; raw: string }
+  | { kind: 'length_cutoff'; partial: string };
+
+export function createMockProvider(scenario: MockScenario): ModelProvider;
+```
+
+集成测试通过 `scenario` 精确编排模型行为，从而稳定复现：正常收敛、权限拒绝、工具报错重试、上下文溢出、死循环、JSON 畸形修复。
+
+---
+
+## 6. 上下文工程与 Token 经济学
+
+包：`@shanhai/kernel/context`。这是 shanhai-coding 的核心竞争力所在，实现质量优先级最高。
+
+### 6.1 上下文预算模型
+
+```ts
+export interface ContextBudget {
+  contextWindow: TokenCount;
+  allocations: {
+    systemCore: TokenCount;
+    systemProject: TokenCount;
+    systemMemory: TokenCount;
+    tools: TokenCount;
+    history: TokenCount;
+    currentTurn: TokenCount;
+    outputReserve: TokenCount;
+    safetyMargin: TokenCount;
+  };
+  watermarks: { compactWarn: number; compactForce: number; emergency: number };  // 0..1
+}
+
+export interface BudgetReport {
+  window: TokenCount;
+  used: TokenCount;
+  usageRatio: number;
+  bySection: Record<keyof ContextBudget['allocations'], TokenCount>;
+  cachePrefixHash: string;
+  cacheHitRatio: number;
+  actions: BudgetDecision[];
+}
+
+export type BudgetDecision =
+  | { action: 'none' }
+  | { action: 'prune_tools'; drop: string[] }
+  | { action: 'compact'; targetLevel: CompactionLevel; tokenTarget: TokenCount }
+  | { action: 'externalize'; messageIds: MessageId[] }
+  | { action: 'sliding_window'; dropOldest: number }
+  | { action: 'spawn_subagent'; reason: string }
+  | { action: 'abort'; reason: string };
+```
+
+**分配算法（规范性）**：
+
+```
+contextWindow      = model.capabilities.contextWindow
+outputReserve      = clamp(model.maxOutputTokens, cfg.minOutputReserve, cfg.maxOutputReserve)   // 默认 min(16k, 0.15*window)
+safetyMargin       = ceil(contextWindow * cfg.safetyMarginRatio)                               // 默认 0.03
+systemCore         = tokens(SYSTEM_CORE_TEMPLATE)                                              // 固定，实测值缓存
+tools              = tokens(selectedToolSchemas)                                               // 由 §9.2 裁剪决定
+systemProject      = min(tokens(AGENTS.md + rules), cfg.projectKnowledgeCap)                   // 默认 0.08*window
+systemMemory       = min(tokens(recalledMemories), cfg.memoryCap)                              // 默认 0.05*window
+currentTurn        = tokens(currentUserMessage)
+history            = contextWindow - outputReserve - safetyMargin
+                     - systemCore - tools - systemProject - systemMemory - currentTurn
+```
+
+若 `history <= cfg.minHistoryTokens`（默认 4k），按以下顺序**回收预算**（每步后重新计算，直到满足或耗尽）：
+1. 裁剪工具集（`prune_tools`）——丢弃当前 stage 不需要的工具，最多可回收 8k；
+2. 压缩项目知识注入（只保留 `AGENTS.md` 的 `## 强制约定` 段）；
+3. 压缩记忆注入（只保留 `pinned` 与本轮高相关 top-3）；
+4. 触发 `compact`（L1→L2 或 L2→L3）；
+5. 仍不足 → `externalize` 历史中最大的工具结果；
+6. 仍不足 → `sliding_window`；
+7. 仍不足 → `spawn_subagent`（把当前子任务隔离出去）；
+8. 全部失败 → `abort`，向用户说明原因。
+
+**水位线（默认值）**：`compactWarn = 0.70`、`compactForce = 0.85`、`emergency = 0.95`。全部可在配置中覆盖（D06 明确要求滑窗策略可配置）。
+
+### 6.2 分层压缩与摘要链（金字塔）
+
+```
+                 ┌───────────────┐
+   Level 3       │ 全局会话摘要    │  ~500-1500 tokens，每会话 1 条，随进展增量更新
+                 └───────┬───────┘
+                 ┌───────▼───────┐
+   Level 2       │ 阶段摘要 x N    │  每条 ~300-600 tokens，一个「阶段」= 一个语义目标
+                 └───────┬───────┘
+                 ┌───────▼───────┐
+   Level 1       │ 轮次摘要 x N    │  每条 ~80-200 tokens，一个「轮次」= assistant + 其 tool 循环
+                 └───────┬───────┘
+                 ┌───────▼───────┐
+   Level 0       │ 原始消息（近期） │  最近 K 个轮次保持原文，K 由预算决定
+                 └───────────────┘
+```
+
+**Compactor 接口**：
+
+```ts
+export interface Compactor {
+  readonly id: string;
+  compact(input: CompactInput): Promise<CompactOutput>;
+}
+
+export interface CompactInput {
+  level: 1 | 2 | 3;
+  messages: Message[];                 // 待压缩的 L(n-1) 或 L0 消息
+  existingSummary?: string;            // 增量更新时传入
+  sessionGoal: string;                 // 会话目标，指导摘要取舍
+  focusHints: string[];                // 需重点保留的信息类别
+}
+
+export interface CompactOutput {
+  summary: string;
+  tokens: TokenCount;
+  preservedFacts: PreservedFact[];      // 结构化关键事实，供精确召回
+  droppedMessageIds: MessageId[];
+  confidence: number;                   // 0..1，模型自评
+}
+
+export interface PreservedFact {
+  kind: 'decision' | 'file_changed' | 'constraint' | 'todo' | 'error_resolved' | 'api_contract' | 'user_preference';
+  text: string;
+  refs: { filePath?: string; symbol?: string; toolCallId?: ToolCallId }[];
+}
+```
+
+**压缩触发规则（规范性）**：
+1. `usageRatio >= compactWarn` → 计划压缩，但在当前工具循环结束后执行（不打断 tool_call/tool_result 配对）。
+2. `usageRatio >= compactForce` → 立即压缩最旧的一批 L0→L1（批量大小：使 history 降到 `compactWarn * 0.6`）。
+3. L1 条数 > `cfg.maxL1Count`（默认 20）→ 最旧的 5 条 L1 合并为 1 条 L2。
+4. L2 条数 > `cfg.maxL2Count`（默认 8）→ 合并为 L3（增量更新已有 L3）。
+5. `finishReason === 'length'` 且原因为上下文超长 → 应急压缩（§6.6）。
+
+**压缩不可破坏的约束（强制）**：
+- **绝不**压缩「当前未闭合的工具调用链」——即存在 `tool_use` 但尚无对应 `tool_result` 的消息。
+- **绝不**压缩最近 `cfg.protectRecentTurns`（默认 3）个轮次。
+- 压缩后消息序列必须仍是合法的 OpenAI 消息序列（role 交替规则、tool 消息必须紧跟其 assistant tool_calls）。
+- `PreservedFact` 中 `kind === 'file_changed'` 的事实必须写入 `session_file_touch` 表（§12.1），保证「哪些文件改过」永不因压缩丢失。
+- 压缩产出的摘要必须带前缀标记（如 `[L2 阶段摘要 #3]`），便于 UI 折叠展示与调试。
+
+**摘要提示词要点（写入 `prompts/compact.md`）**：保留——用户原始意图与所有明确约束、已做决策及理由、文件改动清单（路径 + 改了什么）、未解决的错误与已排除的方案、待办事项、代码约定；丢弃——工具原始输出细节、探索性 grep 结果、已被后续覆盖的中间状态、寒暄。
+
+### 6.3 工具结果外部化（Artifact Store）
+
+```ts
+export interface ArtifactStore {
+  put(input: ArtifactInput): Promise<ArtifactHandle>;
+  get(artifactId: ArtifactId, range?: { offset: number; limit: number }): Promise<string>;
+  search(artifactId: ArtifactId, pattern: string, maxHits: number): Promise<ArtifactHit[]>;
+  gc(policy: GcPolicy): Promise<number>;
+}
+
+export interface ArtifactInput {
+  sessionId: SessionId;
+  runId: RunId;
+  toolCallId: ToolCallId;
+  toolName: string;
+  content: string;
+  mimeType: 'text/plain' | 'application/json' | 'image/png';
+}
+
+export interface ArtifactHandle {
+  artifactId: ArtifactId;
+  uri: string;                 // artifact://<artifactId>
+  totalBytes: Bytes;
+  totalLines: number;
+  preview: string;             // 头 N 行 + 尾 M 行
+  summary: string;             // 结构化摘要（见下）
+  digest: { sha256: string };
+}
+```
+
+**外部化规则（规范性）**：
+- 阈值：`toolResultBytes > cfg.artifact.inlineThreshold`（默认 **8 KB**）或 `lines > 200` → 外部化。
+- 外部化后，进入上下文的 `tool_result` 内容为：
+
+```
+[结果已外部化] artifact://art_01J... · grep · 42,318 bytes · 1,204 行
+摘要: 命中 37 处，分布于 12 个文件；Top 文件: src/kernel/orchestrator.ts(9), src/tools/registry.ts(6)...
+预览(前 12 行 / 后 4 行):
+  ...
+需要完整内容请用 artifact_read 工具，支持 offset/limit/grep。
+```
+
+- 摘要生成：结构化优先（grep → 命中数/文件分布；read → 文件路径/行数/主要导出符号；shell → exit code/stdout 行数/stderr 首行；test → 通过/失败数与失败用例名）。超过 1 KB 的摘要交给 `compactor` 模型再压缩。
+- 配套工具：`artifact_read`（按 offset/limit 取回片段）、`artifact_grep`（在 artifact 内检索）、`artifact_list`。这三个工具的结果本身**永不外部化**（避免递归）。
+- 存储位置：`<dataDir>/artifacts/<sessionId>/<artifactId>.<ext>`，元数据入 SQLite `artifact` 表。
+- GC：会话归档 30 天后清理；单会话超过 `cfg.artifact.maxBytesPerSession`（默认 500 MB）时按 LRU 清理已归档轮次的 artifact。
+
+### 6.4 子 Agent 上下文隔离（D06）
+
+```ts
+export interface SubagentSpec {
+  task: string;                       // 自包含的任务描述，必须携带全部必要上下文
+  allowedTools: string[];             // 白名单，默认为只读工具集
+  modelRole: ModelRole;               // 默认 'executor'，可降级
+  maxTurns: number;                   // 默认 12
+  maxTokens: TokenCount;              // 默认 0.5 * 父预算
+  outputContract: {
+    format: 'summary' | 'structured';
+    schema?: JSONSchema;              // structured 时必填
+    maxSummaryTokens: TokenCount;     // 默认 800
+  };
+  readOnly: boolean;                  // 默认 true
+}
+
+export interface SubagentResult {
+  status: 'success' | 'failed' | 'budget_exceeded' | 'max_turns';
+  summary: string;                    // 唯一回传进父上下文的内容
+  structured?: unknown;
+  tokensUsed: TokenCount;
+  costUsd: number;
+  artifacts: ArtifactId[];            // 父可用 artifact_read 按需查看，不自动进上下文
+  toolCallCount: number;
+}
+```
+
+**隔离规则（规范性）**：
+1. 子 Agent 拥有**完全独立**的消息历史，起始仅含：精简 system core + 受限工具集 + `task`。不继承父会话历史。
+2. 子 Agent **不可**再派生子 Agent（`maxDepth = 1`），避免失控。
+3. 回传父上下文的**只有** `summary`（≤ `maxSummaryTokens`）+ artifact 句柄列表。所有中间过程留在子会话事件流中（可在 UI 展开查看）。
+4. 默认 `readOnly: true`，只授予 `grep/glob/read/codeintel_*/artifact_*`；写操作需父显式声明并在权限系统中标为 `write` 级。
+5. 并发上限 `cfg.subagent.maxConcurrent`（默认 3）；超出排队。
+6. 典型触发场景（编排层启发式 + 模型主动调用 `subagent` 工具）：全库搜索、批量读取多文件、探索陌生代码库、跑测试并分析失败、大范围重命名的影响面调查。
+
+### 6.5 可配置严格滑窗（D06）
+
+```ts
+export type TruncationPolicy =
+  | { kind: 'none' }
+  | { kind: 'sliding_window'; keepRecentTurns: number; keepFirstTurn: boolean }
+  | { kind: 'token_window'; maxHistoryTokens: TokenCount; keepFirstTurn: boolean }
+  | { kind: 'hybrid'; softTurns: number; hardTokens: TokenCount; compactBeforeDrop: boolean };
+```
+
+- 默认 `hybrid { softTurns: 40, hardTokens: 0.6*window, compactBeforeDrop: true }`。
+- `compactBeforeDrop: true` 时，丢弃前先生成 L1 摘要并保留（**强烈推荐**，避免信息硬丢失）。
+- `keepFirstTurn: true` 时，永远保留首条用户消息（通常是任务总目标），并置于 history 头部且标记 `[任务目标·未压缩]`。
+- 截断必须在消息边界（轮次边界）进行，不得切断 tool_use/tool_result 配对。
+- 用户可在 UI「上下文策略」面板中实时切换策略并对当前会话生效。
+
+### 6.6 上下文溢出自愈（D28）
+
+触发条件：Provider 返回 400 且错误信息匹配 `/(context|token).*(length|exceed|limit)/i`，或本地预估 `used > window`。
+
+自愈流程（按序，每步后重试一次，最多 3 步）：
+
+```
+Step 1  应急外部化：将 history 中所有 > 2KB 的 tool_result 全部替换为 artifact_ref
+Step 2  应急压缩：对所有非保护轮次执行 L0→L1，再对最旧半段执行 L1→L2
+Step 3  硬截断：按当前 TruncationPolicy 丢弃，保留首条用户消息 + 最近 2 轮
+Step 4  仍失败 → 派生子 Agent 承接当前子任务（父上下文只留 summary）
+Step 5  仍失败 → run.completed(status='failed')，明确告知用户「任务过大，建议拆分或新建会话」，
+        并把当前进展写入长期记忆的 project 层，保证下次可续
+```
+
+全过程记录 `error.occurred` + `context.compacted` 事件，并在 UI 上以非阻断提示条展示「已自动压缩上下文以继续任务」。
+
+### 6.7 工具定义动态裁剪（D09）
+
+见 §9.2。裁剪收益直接进入 `BudgetReport.bySection.tools`，UI 需展示「本轮工具 schema 占用 X tokens（已裁剪 Y 个）」。
+
+### 6.8 实时预算与熔断（D09）
+
+```ts
+export interface BudgetGovernor {
+  observe(usage: LlmUsage, ctx: { sessionId: SessionId; runId: RunId }): void;
+  evaluate(session: Session, run: RunState): BudgetDecision;
+  subscribe(fn: (e: BudgetEvent) => void): Unsubscribe;
+}
+```
+
+**熔断阶梯（规范性）**：
+
+| 已用占比 | 动作 |
+|---|---|
+| ≥ 60% | `warn`：UI 黄色提示；telemetry 打点 |
+| ≥ 80% | `downgrade_model`：executor 沿 downgradeChain 降一档；停止非必要探索性子 Agent |
+| ≥ 90% | `compact`：强制 L1→L2→L3 全量压缩；工具集裁剪到最小集 |
+| ≥ 100% | 按 `budget.onExceed` 执行 `pause`（默认，写入事件并等待用户批准追加预算）或 `abort` |
+
+**成本可视化要求（D16）**：仪表盘需展示——本次 run / 本会话 / 今日 / 本月 的 tokens 与费用；按 role 分组的费用占比；缓存命中率折线；预算条与熔断状态。数据源为 `usage_record` 表（§12.1），全部本地。
+
+---
+
+## 7. 记忆系统
+
+包：`@shanhai/kernel/memory`。三层记忆（D07）+ AGENTS.md 风格文件式记忆。
+
+### 7.1 架构总览
+
+```
+┌────────────────────────────────────────────────────────────────────┐
+│                        MemoryService                               │
+│  ┌──────────────┐  ┌──────────────────┐  ┌──────────────────────┐  │
+│  │ Working      │  │ Long-term        │  │ Project Knowledge    │  │
+│  │ (会话内)      │  │ (跨会话/用户级)   │  │ (仓库级)              │  │
+│  ├──────────────┤  ├──────────────────┤  ├──────────────────────┤  │
+│  │ Scratchpad   │  │ 用户偏好          │  │ AGENTS.md (根)        │  │
+│  │ TodoStore    │  │ 历史纠正          │  │ .shanhai/rules/*.md   │  │
+│  │ FileTouchSet │  │ 常用命令/流程      │  │ .shanhai/knowledge/*  │  │
+│  │ OpenQuestions│  │ 个人代码风格       │  │ 目录级 AGENTS.md      │  │
+│  │              │  │ 跨项目经验         │  │ (嵌套，就近优先)       │  │
+│  ├──────────────┤  ├──────────────────┤  ├──────────────────────┤  │
+│  │ SQLite       │  │ SQLite + Markdown│  │ 纯 Markdown 文件       │  │
+│  │ (会话生命周期) │  │ + 向量索引         │  │ (可 git 版本控制)      │  │
+│  └──────────────┘  └──────────────────┘  └──────────────────────┘  │
+│           ▲                  ▲                     ▲                │
+│           └──────────────────┴─────────────────────┘                │
+│                    MemoryInjector / MemoryExtractor                 │
+└────────────────────────────────────────────────────────────────────┘
+```
+
+### 7.2 记忆类型定义
+
+```ts
+export type MemoryLayer = 'working' | 'longterm' | 'project';
+
+export type MemoryKind =
+  | 'user_preference'      // "我喜欢用 pnpm 而不是 npm"
+  | 'correction'           // 用户纠正过的错误做法
+  | 'code_style'           // 命名/格式/注释约定
+  | 'project_convention'   // 项目特有约定（分支策略、提交格式）
+  | 'architecture_fact'    // "支付逻辑在 packages/billing，不要碰 legacy/"
+  | 'api_contract'         // 外部接口/内部契约
+  | 'workflow'             // "跑测试前先 pnpm build:contracts"
+  | 'pitfall'              // 踩过的坑与规避方法
+  | 'decision'             // 技术选型决策及理由
+  | 'environment';         // 环境事实：Node 版本、代理、特殊路径
+
+export type MemoryStatus = 'candidate' | 'active' | 'pinned' | 'archived' | 'rejected';
+
+export interface MemoryEntry {
+  id: MemoryId;
+  layer: MemoryLayer;
+  kind: MemoryKind;
+  content: string;                  // 一句话，≤ 300 字，可独立理解
+  detail?: string;                  // 补充说明，不注入上下文，仅面板展示
+  scope: MemoryScope;
+  status: MemoryStatus;
+  confidence: number;               // 0..1
+  hitCount: number;                 // 被召回并实际使用的次数
+  lastHitAt: IsoTimestamp | null;
+  createdAt: IsoTimestamp;
+  updatedAt: IsoTimestamp;
+  source: MemorySource;
+  supersedes: MemoryId | null;      // 冲突消解：本条替代了哪条
+  embeddingKey: string | null;      // 向量表关联键
+  tags: string[];
+}
+
+export interface MemoryScope {
+  userId?: string;                  // longterm
+  projectKey?: string;              // project / longterm 中的项目相关条目
+  sessionId?: SessionId;            // working
+  filePathGlob?: string;            // 仅在匹配路径下生效
+}
+
+export type MemorySource =
+  | { type: 'user_explicit'; messageId: MessageId }
+  | { type: 'user_correction'; messageId: MessageId }
+  | { type: 'agent_reflection'; runId: RunId }
+  | { type: 'file_import'; path: string }
+  | { type: 'pattern_mining'; occurrences: number };
+
+export interface MemoryQuery {
+  text: string;                     // 当前意图
+  layer?: MemoryLayer[];
+  kind?: MemoryKind[];
+  scope: MemoryScope;
+  filePath?: string;                // 用于 glob 匹配与就近原则
+  limit: number;
+  minConfidence: number;
+  strategy: 'semantic' | 'keyword' | 'hybrid';
+}
+
+export interface MemoryInjection {
+  entries: MemoryEntry[];
+  tokens: TokenCount;
+  renderedBlock: string;            // 实际注入 system 的文本
+  omittedCount: number;             // 因预算被裁掉的条数
+}
+```
+
+### 7.3 工作记忆（Working Memory）
+
+会话生命周期，不落 Markdown，存 SQLite。四个组件：
+
+| 组件 | 内容 | 注入方式 |
+|---|---|---|
+| `Scratchpad` | 当前假设、临时结论、待验证想法 | 每轮以 `<scratchpad>` 块注入，模型可调用 `scratchpad_write` / `scratchpad_clear` 主动维护 |
+| `TodoStore` | 结构化任务清单（`{id, content, status, priority}`） | 每轮注入压缩视图（仅 in_progress + pending 前 10 项）；模型通过 `todo_write` 维护 |
+| `FileTouchSet` | 本会话读/写过的文件路径 + 操作类型 + 最后修改摘要 | 注入「本次会话已触碰文件」清单，防止压缩后遗忘改动面 |
+| `OpenQuestions` | 模型标记的未决疑问 | 注入并提示模型在合适时机向用户提问 |
+
+**关键设计**：工作记忆是**对抗上下文压缩遗忘**的最后一道防线。压缩器必须把 `PreservedFact` 中的 `decision`/`todo`/`file_changed` 同步写入对应组件（§6.2）。
+
+### 7.4 长期记忆（Long-term）
+
+- 存储：SQLite `memory` 表（`layer='longterm'`）+ `<userData>/memory/<kind>/<id>.md`（人可读备份，可导出）+ `memory_vec` 向量表。
+- Markdown 文件格式（规范性，便于用户手动编辑与迁移）：
+
+```markdown
+---
+id: mem_01J8ZK...
+kind: user_preference
+status: active
+confidence: 0.9
+created: 2026-09-23T10:12:00.000Z
+tags: [tooling, package-manager]
+---
+用户偏好用 pnpm 而非 npm/yarn 管理依赖。
+
+## 上下文
+在 2026-09-20 的会话中，用户纠正了 Agent 使用 `npm install` 的行为。
+```
+
+- 召回：`hybrid` 策略 = 向量语义（权重 0.6）+ BM25/关键词（权重 0.3）+ 新鲜度与命中频率加成（权重 0.1）。`pinned` 条目无条件注入。
+- 容量治理：`status='active'` 的条目上限 `cfg.memory.longtermMaxActive`（默认 2000）。超限触发**衰减评估**：`score = confidence * 0.4 + recency(lastHitAt) * 0.3 + hitCount_norm * 0.3`，最低分的 10% 转 `archived`（不删除，可恢复）。
+
+### 7.5 项目知识（Project Knowledge / AGENTS.md 体系）
+
+**文件布局（规范性）**：
+
+```
+<workspace>/
+├─ AGENTS.md                      # 根级：项目总纲（必读）
+├─ .shanhai/
+│  ├─ rules/                      # 强制规则，全部注入
+│  │  ├─ 000-critical.md
+│  │  └─ 010-style.md
+│  ├─ knowledge/                  # 按需召回的背景知识
+│  │  ├─ architecture.md
+│  │  └─ deployment.md
+│  ├─ ignore                      # 类似 .gitignore，检索与索引排除
+│  └─ local.md                    # git-ignored，个人本机配置（路径、账号占位）
+└─ packages/foo/AGENTS.md         # 目录级：仅当操作该目录下文件时注入
+```
+
+**AGENTS.md 推荐骨架（写入内置模板，用户可一键生成）**：
+
+```markdown
+# <项目名>
+
+## 强制约定
+- 包管理: pnpm；禁止提交 package-lock.json
+- 提交信息: Conventional Commits
+
+## 架构概览
+<3-8 行说明分层与关键目录>
+
+## 常用命令
+| 目的 | 命令 |
+|---|---|
+| 安装依赖 | `pnpm i` |
+| 类型检查 | `pnpm typecheck` |
+| 测试 | `pnpm test` |
+| 一键验证 | `pnpm verify` |
+
+## 禁区
+- 不要修改 `packages/contracts/src/**` 除非同步更新所有引用方
+- `legacy/` 目录只读
+
+## 领域术语
+<术语: 含义>
+```
+
+**加载规则（规范性）**：
+1. 会话启动时读取根 `AGENTS.md` + `.shanhai/rules/*.md`（按文件名字典序）+ `.shanhai/local.md`。
+2. 目录级 `AGENTS.md` 采用**就近懒加载**：当本轮工具调用涉及某路径时，向上查找该路径到 workspace 根之间所有 `AGENTS.md`，尚未注入的追加注入（并在 `MessageMeta.injectedFrom` 打标）。已注入的不重复注入。
+3. `.shanhai/knowledge/*.md` **不自动全量注入**，走向量召回（`kind='architecture_fact'` 类），按当前意图 top-K（默认 3）注入。
+4. 总量超过 `cfg.memory.projectKnowledgeCap`（默认 0.08 × window）时按优先级裁剪：`rules/000-critical.md` > 根 `AGENTS.md` 的「强制约定」「禁区」段 > 目录级 > `rules/*` 其余 > `knowledge/*`。
+5. `.shanhai/ignore` 与 `.gitignore` 合并后同时作用于索引（§8）与文件工具（`glob`/`grep` 默认遵守，可显式 `noIgnore: true` 突破）。
+6. 文件变更监听：`AGENTS.md` 与 `rules/*` 改动 → 下一轮自动重载，并使 `cachePrefixHash` 变化（这是允许的缓存失效来源）。
+
+### 7.6 记忆写入（Extractor）
+
+**触发时机（规范性）**：
+
+| 触发 | 检测方式 | 写入层 |
+|---|---|---|
+| 用户显式指令 | 分类器识别 `记住/以后都/不要再/永远/从现在起` 等模式 | longterm（`status='active'`，`confidence=1.0`，`source=user_explicit`） |
+| 用户纠正 | 检测「不对/错了/不是这样/我之前说过/又忘了」+ 紧随的修正内容 | longterm（`kind='correction'`，`confidence=0.9`） |
+| 运行结束反思 | run 完成后由 `compactor` 模型执行 `reflect`，产出候选 | candidate → 需提升 |
+| 重复模式 | 同一 `kind+content` 语义的 candidate 出现 ≥ 3 次 | 自动提升为 `active`（`source=pattern_mining`） |
+| 项目事实发现 | 工具执行中确证的稳定事实（如 `pnpm verify` 是标准验证命令、测试框架为 vitest） | project（写入 candidate，建议用户确认后落 `AGENTS.md`） |
+| 手动录入 | UI 记忆面板「新增」 | 对应层，`confidence=1.0` |
+
+**写入守则**：
+1. **去重**：新候选与已有条目向量相似度 > 0.92 → 不新建，改为更新 `updatedAt` 与 `confidence`（取较大值）。
+2. **冲突消解**：新条目与已有条目语义矛盾（分类器判定）→ 新条目 `supersedes` 旧条目 id，旧条目转 `archived`；`confidence` 差 < 0.2 且来源都非 `user_explicit` 时，**必须**向用户确认（`ask_user`），不得擅自覆盖。
+3. **原子性**：单条记忆必须自包含、可独立理解、不含代词指代（"这个函数"→ 明确写出路径与符号名）。
+4. **禁止**写入：密钥/凭据、临时调试状态、一次性文件内容、可被 grep 轻易获得的代码事实（避免记忆膨胀）。Guard 在写入前做密钥模式扫描（§11.6），命中则拒绝并告警。
+5. 所有写入产生 `memory.candidate` 或 `memory.promoted` 事件，UI 记忆面板实时可见，用户可否决（`status='rejected'`，同语义不再重复提议）。
+
+### 7.7 记忆召回与注入
+
+```ts
+export interface MemoryService {
+  recall(q: MemoryQuery): Promise<MemoryInjection>;
+  write(input: MemoryWriteInput): Promise<Result<MemoryEntry>>;
+  promote(memoryId: MemoryId): Promise<void>;
+  reject(memoryId: MemoryId, reason?: string): Promise<void>;
+  update(memoryId: MemoryId, patch: Partial<Pick<MemoryEntry,'content'|'detail'|'status'|'confidence'|'tags'>>): Promise<void>;
+  remove(memoryId: MemoryId): Promise<void>;
+  reflect(ctx: ReflectContext): Promise<MemoryEntry[]>;   // run 结束时调用
+  list(filter: MemoryFilter): Promise<MemoryEntry[]>;      // UI 面板
+  exportAll(target: string): Promise<void>;
+  importFrom(source: string): Promise<{ imported: number; skipped: number }>;
+  working: WorkingMemory;
+}
+```
+
+**渲染进 system 的格式（规范性，属于可缓存前缀 `[4]`，必须确定性排序：先 `pinned`，再按 `layer` 优先级 `project > longterm`，同层按 `id` 升序）**：
+
+```
+<memory>
+<!-- 项目约定 -->
+- [project/强制] 包管理使用 pnpm，禁止 npm install。
+- [project/禁区] legacy/ 目录只读，不得修改。
+
+<!-- 用户偏好 -->
+- [longterm/风格] 不要在代码中添加解释性注释，除非明确要求。
+- [longterm/纠正] 修改 contracts 包后必须同步运行 pnpm typecheck 全仓。
+</memory>
+```
+
+**注入预算**：`cfg.memory.injectionCap`（默认 0.05 × window）。超预算时按 `score = confidence*0.4 + relevance*0.45 + recency*0.15` 排序取 top，其余计入 `omittedCount` 并在 trace 中记录被裁掉的 id（便于调优）。
+
+### 7.8 可视化记忆面板（D16）
+
+功能要求：
+- 按 `layer` / `kind` / `status` 过滤与全文搜索；
+- 行内编辑 content/detail/tags/status，保存即生效（触发 `cachePrefixHash` 重算）；
+- **本次注入透视**：高亮显示「当前会话上下文中实际注入了哪些条目」，以及被预算裁掉的条目；
+- 显示每条的 `hitCount` / `lastHitAt` / `confidence` / `source`，支持一键 pin / archive / delete；
+- 支持导出为 Markdown 包、从 `AGENTS.md` 导入；
+- 候选记忆待审区：展示 `status='candidate'` 条目，用户可批准/否决。
+
+---
+
+## 8. 代码库索引与检索
+
+包：`@shanhai/retrieval`。三通道混合（D08）。
+
+### 8.1 通道设计
+
+| 通道 | 技术 | 擅长 | 输出 |
+|---|---|---|---|
+| Lexical | ripgrep（`resources/bin/rg`，分平台预置） | 精确字符串/正则、符号名、错误码 | 文件 + 行号 + 行内容 + 匹配分数 |
+| Syntax | `web-tree-sitter`（WASM） | 符号定位（函数/类/方法/导出）、调用点、结构导航 | 符号表 + 定义位置 + 作用域 |
+| Semantic | embedding + `sqlite-vec` | 模糊意图、"处理登录的地方"、跨命名风格 | chunk + 相似度 |
+
+### 8.2 统一检索接口
+
+```ts
+export interface RetrievalRequest {
+  query: string;
+  workspaceRoot: string;
+  channels: ('lexical' | 'syntax' | 'semantic')[];
+  filters: {
+    includeGlobs?: string[];
+    excludeGlobs?: string[];
+    languages?: string[];
+    maxFileSize?: Bytes;
+    respectIgnore: boolean;          // 默认 true（.gitignore + .shanhai/ignore）
+    modifiedSince?: IsoTimestamp;
+  };
+  limit: number;
+  budgetTokens: TokenCount;          // 结果渲染进上下文的上限
+}
+
+export interface RetrievalHit {
+  filePath: string;
+  startLine: number;
+  endLine: number;
+  snippet: string;
+  score: number;                     // 融合后 0..1
+  channelScores: { lexical?: number; syntax?: number; semantic?: number };
+  symbol?: { name: string; kind: SymbolKind; container?: string };
+  reason: string;                    // 供 UI 解释「为何命中」
+}
+
+export type SymbolKind = 'function' | 'class' | 'method' | 'interface' | 'type' | 'variable' | 'const' | 'enum' | 'module' | 'export';
+
+export interface Retriever {
+  search(req: RetrievalRequest): Promise<{ hits: RetrievalHit[]; truncated: boolean; elapsedMs: number }>;
+  ensureIndex(workspaceRoot: string, mode: 'full' | 'incremental'): Promise<IndexReport>;
+  status(workspaceRoot: string): Promise<IndexStatus>;
+}
+```
+
+### 8.3 融合排序（RRF + 加权）
+
+```
+score(hit) = Σ_channel [ w_channel * 1 / (k + rank_channel(hit)) ]   , k = 60
+             + bonus_exact_symbol_match (0.15)
+             + bonus_path_relevance    (0.10)   // 与当前编辑文件同目录/同包
+             + bonus_recency           (0.05)   // 最近修改
+             - penalty_ignored_or_vendor(→ 直接过滤)
+
+默认权重: w_lexical = 1.0, w_syntax = 0.9, w_semantic = 0.8
+```
+
+- 仅命中单通道的结果保留其单通道分数（RRF 天然支持缺失通道）。
+- 结果按 `budgetTokens` 截断，渲染为紧凑格式（见 §8.5）。
+- 权重可通过配置覆盖，且 telemetry 记录每次检索的通道命中分布，便于调参。
+
+### 8.4 索引与增量更新
+
+```ts
+export interface IndexStatus {
+  workspaceRoot: string;
+  state: 'none' | 'indexing' | 'ready' | 'stale' | 'error';
+  fileCount: number;
+  symbolCount: number;
+  chunkCount: number;
+  channels: { lexical: 'ready'; syntax: 'ready' | 'partial'; semantic: 'ready' | 'partial' | 'disabled' };
+  embeddingBackend: 'api' | 'local' | 'disabled';
+  lastIndexedAt: IsoTimestamp | null;
+  progress: { done: number; total: number; currentFile: string | null };
+}
+```
+
+- **词法通道无需预建索引**（ripgrep 实时扫描），因此 `state='ready'` 在词法层立即可用 —— 这是 M1 就能提供可用检索能力的关键。
+- **语法通道**：增量解析，优先解析「最近修改 + 当前会话触碰过 + 入口文件（package.json main / 被 import 最多）」，后台慢跑补全。符号表存 `index_symbol`。
+- **语义通道**：可选，默认关闭。首次启用时全量 embedding 后台任务（可暂停/限速 `backgroundEmbeddingRateLimit`），增量靠文件监听。存 `index_chunk` + `index_chunk_vec`。默认本地模型 `multilingual-e5-small`（384 维，ADR-0005）；建库前必须通过 §5.6.4 三向维度校验，分块必须满足 §5.6.3 的 512 token 硬上限，编码必须按 §5.6.2 拼接 `passage: ` 前缀（查询侧拼 `query: `）。
+- **文件监听**：`chokidar`（或原生 `fs.watch` 递归 + 去抖 300ms）。变更 → 失效该文件的符号/chunk/向量 → 入队重索引。
+- **过滤**：遵守 `.gitignore` + `.shanhai/ignore` + 内置排除（`node_modules`、`dist`、`build`、`.git`、`target`、`vendor`、二进制扩展名清单、`> cfg.index.maxFileSize`（默认 1 MB））。
+- **多仓库**：索引以 `projectKey = sha1(workspaceRoot)` 分区，互不干扰。
+
+### 8.5 检索结果的上下文渲染（紧凑格式，节省 token）
+
+```
+检索 "会话事件如何落盘" · 3 通道 · 12 命中 · 43ms
+1. packages/storage/src/eventstore/append.ts:41-58  [syntax:function EventStore.append | sem .87 | lex .62]
+   export async append(event: SessionEvent): Promise<number> { ... }
+2. packages/kernel/src/session/replay.ts:12-30      [sem .81]
+   ...
+```
+
+- 每个 hit 的 snippet 默认 3 行上下文；总渲染超 `budgetTokens` 时按分数截断并标注 `truncated: true`，提示模型「用 codeintel_search / grep 精确缩小范围」。
+
+---
+
+## 9. 工具系统（Tool Runtime）
+
+包：`@shanhai/kernel/tools`（运行时）+ `@shanhai/tools-builtin`（实现）+ `@shanhai/plugins`（外部扩展）。
+
+### 9.1 统一工具接口与声明式 Manifest（D10）
+
+```ts
+export type PermissionTier = 'readonly' | 'write' | 'execute' | 'network' | 'dangerous';
+export type AgentStage = 'explore' | 'plan' | 'implement' | 'verify' | 'review' | 'cleanup';
+export type CostTier = 'low' | 'medium' | 'high';
+
+export interface ToolManifest {
+  name: string;                       // 全局唯一，^[a-z][a-z0-9_]{2,40}$
+  version: string;                    // semver
+  title: string;                      // UI 展示名
+  description: string;                // ★ 注入模型的工具说明，需含「何时用/何时不用」
+  whenToUse: string;
+  whenNotToUse?: string;
+  inputSchema: JSONSchema;            // 严格 JSON Schema，供模型与 zod 双向使用
+  outputSchema?: JSONSchema;
+  permission: PermissionTier;
+  cost: { tier: CostTier; estOutputBytes?: Bytes; typicalDurationMs?: number };
+  stages: AgentStage[];               // 动态裁剪依据
+  tags: string[];
+  concurrencySafe: boolean;           // 是否可与其他调用并行
+  externalizesResult: boolean;        // 结果是否可能 > inlineThreshold
+  timeoutMs: number;
+  retryable: boolean;
+  maxRetries: number;
+  requires: CapabilityRequirement[];  // 运行环境依赖
+  readOnlyFallback?: string;          // 被权限拒绝时建议的替代工具名
+  origin: 'builtin' | 'mcp' | 'plugin' | 'skill';
+  cacheable: boolean;                 // 相同入参是否可复用结果（如 glob）
+  schemaTokens: TokenCount;           // 由 TokenCounter 计算并缓存，用于裁剪决策
+}
+
+export type CapabilityRequirement =
+  | { kind: 'binary'; name: 'rg' | 'git' | 'node' | 'pnpm' | string; versionRange?: string }
+  | { kind: 'feature'; name: 'browser' | 'embedding' | 'terminal' }
+  | { kind: 'config'; path: string };
+
+export interface ToolExecutionContext {
+  sessionId: SessionId;
+  runId: RunId;
+  toolCallId: ToolCallId;
+  workspaceRoot: string;
+  signal: AbortSignal;
+  services: ToolServices;
+  emit(event: ToolProgressEvent): void;
+  requestPermission(detail: PermissionDetail): Promise<PermissionDecision>;
+  logger: Logger;
+  budget: { remainingTokens: TokenCount; remainingMs: number };
+}
+
+export interface ToolServices {
+  guard: Guard;
+  artifacts: ArtifactStore;
+  events: EventStore;
+  retrieval: Retriever;
+  memory: MemoryService;
+  shadowGit: ShadowGit;
+  shell: ShellService;
+  browser: BrowserService;
+  config: ReadonlyConfig;
+  metrics: Metrics;
+}
+
+export interface Tool<I = unknown, O = unknown> {
+  readonly manifest: ToolManifest;
+  validate(input: unknown): Result<I>;            // zod 校验 + 语义前置检查
+  execute(input: I, ctx: ToolExecutionContext): Promise<Result<O>>;
+  cancel?(ctx: ToolExecutionContext): Promise<void>;
+}
+
+export type ToolProgressEvent =
+  | { type: 'log'; level: 'debug' | 'info' | 'warn'; text: string }
+  | { type: 'progress'; done: number; total: number | null; label: string }
+  | { type: 'partial_output'; text: string }      // shell 实时输出
+  | { type: 'file_touched'; path: string; op: 'read' | 'write' | 'delete' };
+```
+
+**Manifest 编写规范（对模型效果影响极大）**：
+- `description` ≤ 400 字符，第一句说明能力，第二句说明典型场景。
+- `whenNotToUse` 必填于功能重叠的工具（如 `grep` vs `codeintel_search` vs `retrieval_search`），明确指出应改用什么。
+- `inputSchema` 中每个字段都要有 `description`，枚举值要用 `enum` 而非自由字符串，路径参数统一命名 `path` / `filePath`，并在 description 中说明「必须是绝对路径」。
+- 所有输出必须设计为**紧凑**：优先返回结构化摘要而非原始转储。
+
+### 9.2 工具注册表与动态裁剪（D09）
+
+```ts
+export interface ToolRegistry {
+  register(tool: Tool, opts?: { replace?: boolean }): void;
+  unregister(name: string): void;
+  get(name: string): Tool | undefined;
+  all(): Tool[];
+  select(criteria: ToolSelectionCriteria): Tool[];
+  refreshSchemas(): void;             // 插件/MCP 变化后调用，使 cachePrefixHash 失效
+}
+
+export interface ToolSelectionCriteria {
+  stage: AgentStage;                  // = StageVote.effective（§10.7）
+  compoundStages?: AgentStage[];      // 复合态时非空，工具集取并集（§10.7.2）
+  permissions: PermissionTier[];      // 当前授权模式下允许的等级
+  enabledCapabilities: string[];
+  intent?: string;                    // 意图标签，打分来源见 §10.7.5
+  maxSchemaTokens: TokenCount;
+  sessionAllowlist?: string[];        // 白名单强制包含
+  yolo: boolean;
+}
+```
+
+**裁剪算法（规范性）**：
+
+```
+1. 基础集 = 所有 origin 已启用 && requires 全部满足 && permission ∈ 允许等级 的工具
+2. 强制集 = CORE_TOOLS（永不被裁剪，见下）
+3. 阶段集 = 基础集 ∩ { tool | criteria.stage ∈ tool.manifest.stages }
+   3.1 若 criteria.compoundStages 非空（§10.7.2 复合态），阶段集改为对全部复合 stage 取并集
+4. 若 tokens(阶段集) ≤ maxSchemaTokens → 返回 阶段集 ∪ 强制集
+5. 否则按 intent 相关性打分排序，从低分开始剔除「非强制集」工具，直到满足预算。
+   打分来源依 stageDetection 模式而定（§10.7.5）：heuristic/manual → 下方意图→工具集规则表（必需实现，
+   同时是 classifier 降级路径的兜底）；classifier → 规则表打分叠加模型打分
+6. 被剔除工具记入 BudgetDecision.prune_tools，UI 与 trace 可见
+```
+
+**CORE_TOOLS（永驻，约 8 个）**：`read_file`、`write_file`、`search_replace`、`grep`、`glob`、`run_command`、`todo_write`、`subagent`。
+
+**意图 → 工具集映射示例（规则表，可扩展）**：
+
+| intent | 追加工具 |
+|---|---|
+| `explore_code` | `retrieval_search`, `codeintel_*`, `list_dir`, `artifact_*` |
+| `edit_code` | `search_replace`, `write_file`, `apply_patch`, `codeintel_symbols` |
+| `run_verify` | `run_command`, `terminal_*`, `test_analyze` |
+| `git_ops` | `git_*` |
+| `web_preview` | `browser_*`, `screenshot`, `http_request` |
+| `memory_ops` | `memory_*`, `scratchpad_*` |
+
+**收益量化**：全量工具集约 45 个，schema 总量约 12k–18k tokens；裁剪后典型阶段约 15–20 个、5k–7k tokens。仪表盘需展示该节省值。
+
+### 9.3 内置工具清单（D12，规范性）
+
+#### 9.3.1 文件系统与精准编辑
+
+| 工具 | 权限 | stages | 说明 |
+|---|---|---|---|
+| `read_file` | readonly | all | 参数 `{path, offset?, limit?, encoding?}`；默认 ≤ 2000 行；超长自动外部化；带行号输出（`cat -n` 风格） |
+| `write_file` | write | implement | 全量覆写；**必须先 `read_file`**（除非新建），否则返回错误要求先读，防止盲写 |
+| `search_replace` | write | implement | 参数 `{path, oldString, newString, replaceAll?}`；`oldString` 必须在文件中**唯一**匹配（除非 `replaceAll`），否则返回候选位置列表让模型精化；不做模糊匹配 |
+| `apply_patch` | write（含 Delete File 或工作区外路径时升为 `dangerous`） | implement | **V4A 格式**多文件补丁（ADR-0003），入参 `{patch: string, dryRun?: boolean}`；一次事务内应用，任一文件失败则整体回滚；完整规范见 §9.3.7 |
+| `delete_file` | write | cleanup | 多文件；删除前自动 shadow-git 快照 |
+| `move_file` | write | implement | 移动/重命名，保持内容不变 |
+| `list_dir` | readonly | explore | 支持 `ignore` glob 数组；深度限制 |
+| `glob` | readonly | explore | 按修改时间排序返回；`cacheable=true` |
+| `grep` | readonly | explore | ripgrep 封装：`pattern, path?, glob?, type?, outputMode(content\|files\|count), -A/-B/-C, -i, -n, multiline, headLimit, offset` |
+| `file_info` | readonly | explore | 大小/mtime/编码/是否二进制/行数 |
+| `artifact_read` | readonly | all | 按 `offset/limit` 取回外部化结果，**永不外部化自身输出** |
+| `artifact_grep` | readonly | all | 在 artifact 内正则检索 |
+| `artifact_list` | readonly | all | 列出本会话 artifacts |
+
+#### 9.3.2 Shell 与终端
+
+| 工具 | 权限 | 说明 |
+|---|---|---|
+| `run_command` | execute | `{command, cwd?, timeoutMs?, blocking?, env?}`；经命令护栏静态分析（§11.4）；输出超阈值外部化；`blocking=false` 时返回 `processId` 供后续查询 |
+| `terminal_create` | execute | 创建持久 pty 会话（交互式程序、REPL、dev server） |
+| `terminal_send` | execute | 向 pty 写入内容 |
+| `terminal_read` | readonly | 读取 pty 输出（支持 `outputPriority: top\|bottom\|split`、`skipCharCount`、`filter` 正则） |
+| `terminal_status` | readonly | 查询进程状态/退出码 |
+| `terminal_kill` | execute | 终止进程 |
+| `test_analyze` | readonly | 解析 vitest/jest/pytest/go test 输出为结构化 `{passed, failed, cases:[{name,status,error,location}]}`，避免把海量原始输出塞进上下文 |
+
+#### 9.3.3 代码智能
+
+| 工具 | 权限 | 说明 |
+|---|---|---|
+| `retrieval_search` | readonly | §8 三通道融合检索 |
+| `codeintel_symbols` | readonly | 列出文件/目录内符号（tree-sitter） |
+| `codeintel_definition` | readonly | 跳转到符号定义 |
+| `codeintel_references` | readonly | 查找引用点 |
+| `codeintel_dependencies` | readonly | 模块依赖图：谁 import 了 X / X import 了谁；支持传递闭包与深度限制 |
+| `codeintel_impact` | readonly | 改动影响面分析：给定符号，返回所有传递依赖方，用于重构前评估 |
+| `diagnostics_get` | readonly | 读取 TS/ESLint 诊断（优先调用项目 `typecheck`/`lint` 脚本并解析，其次 tsserver） |
+
+#### 9.3.4 Git 与工程流程
+
+| 工具 | 权限 | 说明 |
+|---|---|---|
+| `git_status` | readonly | porcelain v2 解析 |
+| `git_diff` | readonly | `{staged?, path?, ref?}`；大 diff 外部化并给出文件级统计摘要 |
+| `git_log` | readonly | `{n?, path?, grep?, author?}` |
+| `git_blame` | readonly | 行级溯源 |
+| `git_show` | readonly | 提交详情 |
+| `git_commit` | write | `{message, paths?}`；**仅在用户显式要求时**；提交前强制 shadow-git 快照 |
+| `git_branch` | write | 创建/切换/列出 |
+| `git_stash` | write | 暂存/恢复 |
+| `checkpoint_create` | write | 手动快照（§11.5） |
+| `checkpoint_list` / `checkpoint_diff` / `checkpoint_restore` | read / read / **dangerous** | 快照管理与回滚 |
+| `project_verify` | execute | 一键跑 `AGENTS.md` 中声明的 verify 命令序列，返回结构化结果 |
+
+#### 9.3.5 浏览器与网络
+
+| 工具 | 权限 | 说明 |
+|---|---|---|
+| `browser_navigate` | network | Playwright 驱动内置浏览器 |
+| `browser_click` / `browser_type` / `browser_scroll` | network | 交互 |
+| `browser_screenshot` | network | 截图 → 作为 `image` part 回传，触发 `vision` 角色模型（**视觉反馈闭环核心，D23**） |
+| `browser_console` | readonly | 读取 console 输出与页面错误（前端调试关键） |
+| `browser_network` | readonly | 请求列表与失败请求详情 |
+| `browser_evaluate` | execute | 在页面执行 JS（受限沙箱） |
+| `browser_preview_start` | execute | 启动 dev server 并在 Electron 内嵌 `<webview>` 展示给用户 |
+| `http_request` | network | `{url, method, headers?, body?}`；响应超阈值外部化；**禁止**访问未在白名单内的域名（可配置放开） |
+| `web_fetch` | network | 抓取并转 Markdown（HTML → MD） |
+| `web_search` | network | 需配置搜索 Provider；未配置时返回明确错误而非静默失败 |
+
+#### 9.3.6 记忆与编排
+
+| 工具 | 权限 | 说明 |
+|---|---|---|
+| `todo_write` | readonly | 维护结构化任务清单；参数为完整列表（覆盖式） |
+| `scratchpad_write` / `scratchpad_clear` | readonly | 工作记忆便签 |
+| `memory_recall` | readonly | 主动检索记忆（补充自动注入） |
+| `memory_write` | write | 显式写入记忆（用户要求「记住」时） |
+| `memory_list` / `memory_update` / `memory_remove` | read / write / write | 记忆管理 |
+| `subagent` | write | 派生子 Agent（§6.4）；参数 `{task, allowedTools?, readOnly?, maxTurns?, outputContract?}` |
+| `ask_user` | readonly | 结构化提问，阻塞等待 UI 回答；参数含 `questions[{question, header, options[], multiSelect}]` |
+| `report_progress` | readonly | 向 UI 推送阶段性说明（不进模型上下文，仅展示） |
+| `finish_run` | readonly | 显式声明任务完成，携带 `summary` 与 `status` |
+
+**工具总数**：约 45 个（M1 实现 15 个核心，其余按里程碑铺开，见 §19）。
+
+### 9.3.7 V4A 补丁格式（`apply_patch` 规范性定义 · ADR-0003）
+
+> **裁决记录**：本格式由 ADR-0003 确定，取代 unified diff 方案。选择理由与代价分析见 `docs/adr/0003-apply-patch-v4a-format.md`。
+
+#### 9.3.7.1 语法（EBNF）
+
+```
+Patch      = BeginNL , FileOp+ , EndNL ;
+BeginNL    = "*** Begin Patch" , NL ;
+EndNL      = "*** End Patch" , NL? ;
+
+FileOp     = AddFile | UpdateFile | DeleteFile ;
+
+AddFile    = "*** Add File: " , Path , NL , PlusLine+ ;
+DeleteFile = "*** Delete File: " , Path , NL ;
+UpdateFile = "*** Update File: " , Path , NL , MoveTo? , Hunk+ ;
+MoveTo     = "*** Move to: " , Path , NL ;
+
+Hunk       = "@@" , IgnoredText? , NL , HunkLine+ ;
+HunkLine   = ContextLine | RemoveLine | AddLine ;
+ContextLine= " " , Text , NL ;
+RemoveLine = "-" , Text , NL ;
+AddLine    = "+" , Text , NL ;
+PlusLine   = "+" , Text , NL ;
+```
+
+**词法规则（规范性）**：
+
+| 规则 | 说明 |
+|---|---|
+| 指令行前缀 | 恰好三个星号 `***` + 一个空格 + 关键字；关键字大小写敏感 |
+| `Path` | 相对于 `workspaceRoot` 的 POSIX 风格路径（正斜杠）；解析时统一转平台分隔符；**禁止**绝对路径、禁止 `..` 分量、禁止空分量 |
+| `@@` | 独占一行起一个新 hunk；`@@` 之后的同行文本一律**忽略**（可用作人类注释，如 `@@ function foo()`） |
+| 行内容 | 首个字符为标记位（空格 / `-` / `+`），其后**原样**为文件内容，不做任何去尾空白处理 |
+| 空上下文行 | 表示为空行的上下文必须写成**单个空格 + 换行**；解析器同时容忍完全空行（0 字符 + 换行）并视为空上下文行 |
+| 空文件行 | `*** Add File` 后允许零个 `+` 行，表示创建空文件 |
+| 换行符 | 补丁体内部统一按 `\n` 切分；`\r\n` 中的 `\r` 视为内容一部分予以保留（避免破坏 CRLF 文件） |
+| 文件末尾无换行 | V4A **不表达** `\ No newline at end of file`；应用时保持目标文件原有的「末尾有无换行」特征：若原文件末尾无换行且最后一个 hunk 触及末行，则结果同样不加尾换行 |
+| 嵌套 | 不支持；`*** Begin Patch` / `*** End Patch` 在整个 `patch` 字符串中各出现且仅出现一次 |
+
+#### 9.3.7.2 输入 Schema
+
+```ts
+export const ApplyPatchInputSchema = {
+  patch: string;        // 完整 V4A 补丁体
+  dryRun?: boolean;     // 默认 false；true 时仅校验与预演，不落盘
+};
+
+export interface ApplyPatchResult {
+  applied: PatchFileChange[];
+  totals: { files: number; additions: number; deletions: number; renames: number; creates: number; deletes: number };
+  checkpointId: CheckpointId | null;   // dryRun 时为 null
+}
+
+export interface PatchFileChange {
+  path: string;
+  changeType: 'added' | 'modified' | 'deleted' | 'renamed';
+  previousPath?: string;
+  hunks: number;
+  additions: number;
+  deletions: number;
+}
+
+export type PatchErrorCode =
+  | 'malformed_patch'          // 语法层失败
+  | 'unbalanced_delimiter'     // Begin/End 缺失或重复
+  | 'unknown_directive'
+  | 'empty_patch'              // 无任何 FileOp
+  | 'invalid_path'             // 绝对路径 / .. / 空分量 / 非法字符
+  | 'path_denied'              // §11.3 护栏拒绝
+  | 'add_target_exists'        // Add File 但目标已存在
+  | 'update_target_missing'    // Update File 但目标不存在
+  | 'delete_target_missing'
+  | 'not_read_yet'             // Update/Delete 的目标本会话未被 read_file 读过
+  | 'context_not_found'        // hunk 上下文在文件中无匹配
+  | 'context_ambiguous'        // hunk 上下文匹配到多处
+  | 'binary_target'            // 目标为二进制文件
+  | 'move_target_exists'       // Move to 的目标路径已被占用
+  | 'duplicate_file_op'        // 同一文件在一个补丁中出现多次
+  | 'apply_failed';            // 写入阶段失败（磁盘/权限）
+
+export interface PatchFailure {
+  code: PatchErrorCode;
+  filePath: string | null;
+  hunkIndex: number | null;      // 0-based
+  message: string;               // 面向模型的一句话说明
+  candidates?: { line: number; snippet: string; similarity: number }[];   // context_not_found / context_ambiguous 时提供，最多 5 条
+  hint: string;                  // 明确的下一步修正建议
+}
+```
+
+工具返回值规则：全部成功 → `{ok: true, value: ApplyPatchResult}`；任一失败 → `{ok: false, error: PatchApplyError}`，其 `details.failures: PatchFailure[]` 承载**全部**失败项（不做首错即停，一次反馈尽可能多的信息，减少往返轮次）。
+
+#### 9.3.7.3 应用算法（规范性，五阶段）
+
+```
+阶段 1 · 解析
+  1.1 校验首行为 "*** Begin Patch"、末行为 "*** End Patch"，否则 unbalanced_delimiter
+  1.2 逐行状态机解析为 FileOp[]；遇非法指令行 → unknown_directive（记录行号）
+  1.3 FileOp 为空 → empty_patch
+  1.4 同一 path 出现于多个 FileOp → duplicate_file_op
+  1.5 归一化路径并校验：非绝对、无 .. 分量、无空分量、无平台非法字符 → 否则 invalid_path
+
+阶段 2 · 静态校验（全部文件，不落盘）
+  2.1 对每个目标路径调用 Guard.checkPath({kind:'write'|'delete', path, toolName:'apply_patch'})
+      → 拒绝则 path_denied；含 Delete File 或路径在工作区外 → tier 升为 dangerous
+  2.2 Add File：目标必须不存在，否则 add_target_exists
+  2.3 Update/Delete File：目标必须存在且为常规文件，否则 *_target_missing
+  2.4 Update/Delete File：目标必须在 session_file_touch 中有 op='read' 记录，否则 not_read_yet
+  2.5 二进制探测（前 8KB 含 NUL 或命中二进制扩展名清单）→ binary_target
+  2.6 Move to：目标路径必须不存在，否则 move_target_exists；源与目标都过 2.1
+  2.7 逐 hunk 上下文定位（见 9.3.7.4）→ context_not_found / context_ambiguous
+      ★ 定位在「按补丁顺序模拟应用后的中间态」上进行：第 n 个 hunk 的定位基准是
+        前 n-1 个 hunk 已应用后的文件内容
+
+阶段 3 · 快照
+  3.1 dryRun=true → 跳过，直接返回预演结果（checkpointId=null）
+  3.2 SnapshotPort.capture(reason='before_write_batch',
+                           targets=补丁涉及的全部路径（含 Move to 的源与目标）,
+                           meta={tool:'apply_patch', ops:[...]})          → §11.5
+  3.3 backend='disabled'（Shadow Git 与文件备份均不可用）→ 直接返回 apply_failed，不做任何写入
+
+阶段 4 · 应用（顺序，全成功或全回滚）
+  4.1 Add    → 创建父目录（mkdirp）并写入全部 + 行
+  4.2 Update → 按 hunk 顺序应用；若含 Move to，先应用内容变更再重命名（git mv 语义，保留历史）
+  4.3 Delete → 删除文件；若删除后父目录为空，**不**自动删除空目录
+  4.4 保持原文件行尾风格：目标文件若为 CRLF 主导（> 50% 行为 CRLF），写入时统一转 CRLF
+  4.5 任一步抛错 → apply_failed → 跳到阶段 5 回滚
+
+阶段 5 · 收尾
+  5.1 成功：追加 file.write.after hook → 更新 session_file_touch → 使 Index Service 对相关路径失效
+      → 回传变更统计摘要（不含完整 diff，完整 diff 由 UI 经 checkpoint_diff 拉取）
+  5.2 失败：SnapshotPort.restore(checkpointId) 还原全部 targets → 追加 rollback.performed 事件
+      → 回传 PatchFailure[]
+```
+
+#### 9.3.7.4 上下文定位与唯一性（关键算法）
+
+```
+输入：hunk 的 HunkLine 序列；基准文件内容（按行数组 base[]）
+1. 提取 hunk 的「匹配模板」= 所有 ContextLine 与 RemoveLine 的文本，按原顺序
+   （AddLine 不参与匹配）
+2. 若模板为空（纯新增且无上下文）：
+   - 该 hunk 必须是文件的第一个 hunk，插入位置 = 文件开头
+   - 否则 malformed_patch，hint='纯新增 hunk 必须提供至少 1 行上下文'
+3. 在 base[] 上做滑动窗口精确匹配，收集所有命中起始行号 hits[]
+4. |hits| == 1 → 定位成功
+   |hits| == 0 → context_not_found
+     · 用行级相似度（Levenshtein 归一化）在 base[] 中找 Top-5 最相似窗口填入 candidates
+     · hint 依相似度区分：
+       maxSimilarity ≥ 0.8 → '上下文接近但不完全一致（可能被前序改动修改），
+                              请先 read_file 确认当前内容后重生成该 hunk'
+       maxSimilarity <  0.8 → '上下文在文件中不存在，请扩大上下文行数或修正内容'
+   |hits| >  1 → context_ambiguous
+     · candidates 列出全部命中行号（最多 5 条）
+     · hint='上下文在文件中匹配到 N 处，请在 hunk 前后各增加至少 3 行唯一上下文'
+5. 最小上下文要求：每个 Update hunk 至少包含 1 行 ContextLine 或 RemoveLine；
+   建议 3 行（写入 system.capabilities 的工具使用说明中）
+```
+
+**不做模糊匹配**（与 `search_replace` 一致，§9.3.1）：定位只有「精确唯一命中」与「失败并给出可操作的候选」两种结果，绝不擅自猜测应用，避免静默破坏代码。
+
+#### 9.3.7.5 示例（规范性样例，须进入单测）
+
+新增文件：
+
+```
+*** Begin Patch
+*** Add File: packages/kernel/src/context/watermark.ts
++export const WATERMARKS = { warn: 0.7, force: 0.85, emergency: 0.95 } as const;
++export type WatermarkName = keyof typeof WATERMARKS;
+*** End Patch
+```
+
+修改文件（两个 hunk）：
+
+```
+*** Begin Patch
+*** Update File: packages/kernel/src/context/budget.ts
+@@ export function computeBudget(model: ModelDescriptor)
+   const safetyMargin = Math.ceil(model.contextWindow * cfg.safetyMarginRatio);
+-  const outputReserve = cfg.minOutputReserve;
++  const outputReserve = clamp(model.maxOutputTokens, cfg.minOutputReserve, cfg.maxOutputReserve);
+   return { safetyMargin, outputReserve };
+@@
+   export interface BudgetReport {
++    cachePrefixHash: string;
+     window: number;
+*** End Patch
+```
+
+删除与重命名：
+
+```
+*** Begin Patch
+*** Delete File: packages/legacy/old-router.ts
+*** Update File: packages/kernel/src/router.ts
+*** Move to: packages/kernel/src/model-router.ts
+@@
+-export const ROUTER_VERSION = 1;
++export const ROUTER_VERSION = 2;
+*** End Patch
+```
+
+`context_ambiguous` 失败反馈样例（工具返回给模型的内容）：
+
+```
+apply_patch 失败：1 个文件，1 处错误（未做任何修改）
+[1] packages/kernel/src/context/budget.ts · hunk #0 · context_ambiguous
+    上下文在文件中匹配到 3 处：L12、L48、L91
+    最相似片段(L12): "  return { safetyMargin, outputReserve };"
+    建议: 请在 hunk 前后各增加至少 3 行唯一上下文，或改用 search_replace 并指定更长的 oldString
+```
+
+#### 9.3.7.6 与其他机制的对接约束
+
+| 机制 | 约束 |
+|---|---|
+| 权限（§11.1） | 默认 `write`；含 `*** Delete File` 或任一路径在工作区外 → `dangerous`（YOLO 不豁免） |
+| 路径护栏（§11.3） | 每个路径独立校验；`Move to` 的源与目标都校验 |
+| 快照端口（§11.5） | 阶段 3 单批 `SnapshotPort.capture`，整个补丁共用一个 Checkpoint；失败时以该 Checkpoint 整体回滚。M2 用 `FileBackupSnapshotPort`，M5-01 后切 `ShadowGitSnapshotPort`，工具代码不变 |
+| Hooks（§9.7） | 阶段 2 前触发 `tool.call.before`；阶段 4 每个文件写入前后触发 `file.write.before/after`；失败触发 `tool.call.error` |
+| LoopGuard（§10.3） | 失败按目标文件计入 `repeat_failed_edit` 同路径连续失败计数；`context_ambiguous` 连续 3 次 → 强制 nudge 建议改用 `search_replace` |
+| 工具裁剪（§9.2） | `stages=['implement']`；`schemaTokens` 约 260（含格式说明摘要，完整语法说明放在 `system.capabilities` 而非工具 schema） |
+| 结果外部化（§6.3） | `apply_patch` 的回传为统计摘要，**永不外部化**（体积小）；`dryRun` 的预演清单若 > 20 文件则外部化 |
+| 事件流（§4.3） | 产生 `tool.call.requested` / `checkpoint.created` / `tool.call.completed`；回滚额外产生 `rollback.performed` |
+
+#### 9.3.7.7 实现与验收要求（`M2-19`）
+
+- 解析器与应用器实现于 `packages/tools-builtin/src/edit/apply-patch/{parser.ts,applier.ts,locate.ts}`，三者均为纯函数，独立可测。
+- **必须**有 ≥ 60 个补丁样本用例，其中 ≥ 20 个畸形样本覆盖 `PatchErrorCode` 全部 16 个枚举值。
+- 必须覆盖：CRLF 文件、末尾无换行文件、空文件、含 `***` 字面量的源码文件（不得误判为指令行）、上下文含制表符、Unicode 路径、单补丁 50 文件。
+- **行尾相关夹具必须由测试运行时以二进制方式生成到临时目录，不得提交静态文件**（ADR-0008 第三层防护）。理由：静态 CRLF 夹具会被 git 的 `core.autocrlf` / `.gitattributes` 归一化成 LF，测试**照常绿灯却从未覆盖目标场景**。配套强制要求：每个此类用例在断言补丁行为**之前**，先断言夹具字节本身（如 `expect(raw.includes(0x0d)).toBe(true)` 确认 CR 存在、`expect(raw.at(-1)).not.toBe(0x0a)` 确认末尾无换行），否则该用例视为无效。
+- 写回时必须保留目标文件原有行尾风格（§3.3「对实现代码的约束」）；`writebackEol` 默认沿用既有行尾，仅新建文件时用默认值。此行为需有独立用例覆盖「CRLF 文件打补丁后仍为 CRLF」。
+- 「含 `***` 字面量的源码」是**高危误判点**：指令行判定必须要求行首严格为 `*** ` 且紧跟已知关键字，且解析器需处于「期望指令行」状态（即位于 hunk 之外）；hunk 内部的任何行都按标记位解释，永不解析为指令。
+- Eval 的 `bugfix` 与 `refactor` category 用例必须以 `apply_patch` 为主要编辑手段，验证端到端成功率。
+
+
+
+### 9.4 权限分级模型（详见 §11）
+
+### 9.5 MCP 集成（D10）
+
+```ts
+export interface McpServerConfig {
+  id: string;
+  transport: 'stdio' | 'sse' | 'streamable_http';
+  command?: string;
+  args?: string[];
+  env?: Record<string, string>;      // 值支持 ${secret:<key>} 引用，运行时解密注入
+  url?: string;
+  headers?: Record<string, string>;
+  enabled: boolean;
+  toolAllowlist?: string[];          // 仅暴露指定工具
+  toolDenylist?: string[];
+  permissionTierOverride?: PermissionTier;
+  timeoutMs: number;
+  autoApprove: boolean;              // 危险：默认 false
+}
+
+export interface McpBridge {
+  connect(cfg: McpServerConfig): Promise<McpConnection>;
+  listTools(conn: McpConnection): Promise<ToolManifest[]>;
+  disconnect(id: string): Promise<void>;
+  status(): McpServerStatus[];
+}
+```
+
+**接入规则（规范性）**：
+1. MCP 工具名统一加前缀 `mcp__<serverId>__<toolName>`，避免与内置冲突；`__` 分隔符不可配置。
+2. MCP 工具的 `permission` 默认取 `write`；若 server 声明 `readOnlyHint` 则降为 `readonly`；`destructiveHint`/`openWorldHint` 为真则升为 `dangerous`/`network`。用户可用 `permissionTierOverride` 覆盖。
+3. MCP 工具的 `origin='mcp'`，`stages` 默认全阶段，但因 `schemaTokens` 计入裁剪预算，非当前意图的 MCP 工具会被自然裁剪掉。
+4. MCP server 启动失败/超时**不得阻塞内核启动**：标记 `status='error'` 并在 UI 展示，其余功能正常。
+5. MCP 工具调用同样经 Guard 与 Hooks；`autoApprove` 仅对 `readonly` 级生效，其他级别强制人工审批。
+6. 支持 MCP **resources** 与 **prompts**：resources 映射为只读 artifact 可被 `artifact_read`；prompts 映射为斜杠命令（§9.8）。
+
+### 9.6 本地插件与热加载（D10）
+
+```ts
+export interface PluginManifest {          // plugin.json
+  name: string;
+  version: string;
+  displayName: string;
+  description: string;
+  entry: string;                            // 相对路径，ESM
+  permissions: PermissionTier[];            // 插件可申请的最高权限
+  capabilities: string[];                   // 需要的 host 能力
+  minHostVersion: string;
+  configSchema?: JSONSchema;                // 插件自定义配置，UI 自动渲染表单
+}
+
+export interface ShanhaiPlugin {
+  activate(host: PluginHost): Promise<void>;
+  deactivate?(): Promise<void>;
+}
+
+export interface PluginHost {
+  registerTool(tool: Tool): void;
+  registerHook<K extends HookPoint>(point: K, fn: HookHandler<K>): void;
+  registerSkill(skill: SkillDefinition): void;
+  registerProvider(provider: ModelProvider): void;
+  registerMemoryBackend(backend: MemoryBackend): void;
+  getConfig(): Readonly<Record<string, unknown>>;
+  getServices(): Readonly<Pick<ToolServices, 'logger' | 'config' | 'metrics' | 'artifacts'>>;
+  hostVersion: string;
+}
+```
+
+**加载与安全规则（规范性）**：
+- 插件目录：全局 `<userData>/plugins/<name>/`、项目级 `<workspace>/.shanhai/plugins/<name>/`。
+- 加载流程：读 `plugin.json` → zod 校验 → 版本/权限兼容性检查 → **首次加载或 manifest 变更后必须用户显式信任**（UI 展示插件申请的全部权限，勾选确认，记录到 `plugin_trust` 表）→ 动态 `import()` → `activate(host)`。
+- 热加载：监听插件目录变更 → `deactivate()` → 清除 ESM 缓存（通过 `import(url + '?v=' + hash)` 版本化查询串）→ 重新 `activate()` → `registry.refreshSchemas()`。
+- 隔离：插件运行在同一 Node 进程（不做 VM 隔离，M6 之后可评估 `isolated-vm`），因此**信任机制是唯一防线**，UI 必须持续展示「已加载插件及其权限」清单。
+- 插件异常隔离：`activate` 抛错 → 标记 `error`，不影响内核；插件工具 `execute` 抛错 → 转为 `ToolExecutionError`，不冒泡到主循环。
+- 插件不得访问：`process.env` 中非白名单变量、`secrets` 服务、其他插件实例。
+
+### 9.7 Hooks / 中间件（D10）
+
+```ts
+export type HookPoint =
+  | 'session.start' | 'session.end'
+  | 'run.start' | 'run.end'
+  | 'prompt.build.before' | 'prompt.build.after'
+  | 'llm.request.before' | 'llm.response.after'
+  | 'tool.call.before' | 'tool.call.after' | 'tool.call.error'
+  | 'context.compact.before' | 'context.compact.after'
+  | 'permission.request' | 'permission.decide'
+  | 'memory.write' | 'memory.recall'
+  | 'file.write.before' | 'file.write.after'
+  | 'command.exec.before' | 'command.exec.after'
+  | 'error';
+
+export type HookHandler<K extends HookPoint> = (
+  payload: HookPayload[K],
+  ctrl: HookControl
+) => Promise<HookResult<K>> | HookResult<K>;
+
+export interface HookControl {
+  abort(reason: string): never;             // 终止当前操作
+  skip(): void;                             // 跳过后续同点 hook
+  log(level: string, msg: string): void;
+}
+
+export type HookResult<K extends HookPoint> =
+  | { action: 'continue' }
+  | { action: 'continue'; payload: HookPayload[K] }   // 允许改写 payload
+  | { action: 'block'; reason: string; userMessage?: string }
+  | { action: 'replace'; result: unknown };           // 仅 tool.call.before 可用：直接返回结果不执行
+
+export interface HookRegistry {
+  register(point: HookPoint, handler: HookHandler<HookPoint>, opts: { priority?: number; id: string; source: string }): void;
+  run<K extends HookPoint>(point: K, payload: HookPayload[K]): Promise<HookRunOutcome<K>>;
+  list(): HookRegistration[];
+}
+```
+
+**执行语义（规范性）**：
+- 同点 hook 按 `priority` 降序串行执行（不并行，保证可预测）。
+- 任一 hook 返回 `block` → 立即停止后续 hook，操作被阻止，产生 `error.occurred` 或权限拒绝事件。
+- hook 执行超时 `cfg.hooks.timeoutMs`（默认 5000）→ 视为 `continue` 并记录 `hook_timeout` 告警（**不得因插件卡死拖垮主循环**）。
+- `tool.call.before` 的 `replace` 能力用于实现缓存/录制回放/mock，是 Eval 体系的基础。
+- 内置 hook（不可禁用）：Guard 权限校验（`tool.call.before`）、Shadow Git 快照（`file.write.before`）、密钥脱敏（`llm.request.before`）、Token 计量（`llm.response.after`）、事件落盘（各点）。
+
+### 9.8 Skills 与斜杠命令（D10）
+
+```ts
+export interface SkillDefinition {
+  name: string;                    // ^[a-z0-9-]{3,40}$
+  displayName: string;
+  description: string;             // ★ 用于「何时激活」判定，注入 system 的 skill 清单
+  triggers: string[];              // 关键词/正则
+  instructions: string;            // Markdown 正文，激活时注入
+  files?: string[];                // 随 skill 提供的脚本/模板（相对 skill 目录）
+  allowedTools?: string[];         // 激活后追加的工具
+  modelRole?: ModelRole;           // 可指定用更强模型执行
+  whenNotToUse?: string;
+  origin: 'builtin' | 'user' | 'plugin' | 'mcp_prompt';
+}
+
+export interface SlashCommand {
+  name: string;                    // /name
+  description: string;
+  args: { name: string; required: boolean; description: string }[];
+  kind: 'prompt' | 'builtin' | 'skill';
+  template?: string;               // prompt 类：填充后的用户消息模板
+  skillName?: string;              // skill 类
+  builtinAction?: string;          // builtin 类：/clear /compact /model /budget /rollback /memory /status
+}
+```
+
+**Skill 加载策略（省 token 的关键）**：
+- 启动时**仅**将 `name + description + whenNotToUse` 注入 system（每个约 40–80 tokens），构成 skill 目录。
+- `instructions` 正文**按需加载**：当分类器判定或用户显式 `/skill-name` 触发时，才把正文注入当前轮（作为一条 `system` 追加消息，并在轮次结束后从上下文移除，避免常驻）。
+- 内置 skills 存放 `resources/skills/<name>/SKILL.md`（front-matter + 正文）；用户 skills 存放 `<userData>/skills/` 与 `<workspace>/.shanhai/skills/`。
+- 斜杠命令解析在 Renderer 完成（即时补全 UI），但语义执行在内核；内置命令清单见 §14.6。
+
+---
+
+## 10. Agent 编排（Orchestrator）
+
+包：`@shanhai/kernel/orchestrator`。模式：单主循环 + 动态子 Agent（D11）。
+
+### 10.1 主循环状态机
+
+```
+                    ┌──────────────┐
+      create/resume │   INIT       │
+     ──────────────►│ 加载配置/记忆 │
+                    │ /索引/工具    │
+                    └──────┬───────┘
+                           ▼
+                    ┌──────────────┐   user cancel / app quit
+                    │  AWAIT_INPUT │◄────────────────────────┐
+                    └──────┬───────┘                          │
+                           │ user message                     │
+                           ▼                                  │
+              ┌────────────────────────┐                      │
+              │      RUN_START         │ checkpoint(run_start)│
+              └────────────┬───────────┘                      │
+                           ▼                                  │
+        ┌──────────────────────────────────────┐              │
+        │        ASSEMBLE_CONTEXT              │◄─────┐       │
+        │  预算计算 / 压缩 / 裁剪 / 记忆注入     │      │       │
+        └──────────────┬───────────────────────┘      │       │
+                       ▼                              │       │
+        ┌──────────────────────────────────────┐      │       │
+        │            LLM_STREAM                │      │       │
+        │  路由模型 → 流式 → 归一化 chunk       │      │       │
+        └──────┬────────────────────┬──────────┘      │       │
+               │ finish=tool_calls  │ finish=stop      │       │
+               ▼                    ▼                  │       │
+   ┌───────────────────────┐  ┌──────────────┐         │       │
+   │   TOOL_EXECUTE (n)    │  │  RUN_END     │         │       │
+   │ validate→authorize→   │  │ reflect/记忆 │─────────┼──────►│
+   │ snapshot→hooks→exec→  │  └──────────────┘         │       │
+   │ externalize→event     │                           │       │
+   └───────────┬───────────┘                           │       │
+               │                                       │       │
+               ▼                                       │       │
+   ┌───────────────────────┐    yes                    │       │
+   │  GUARD_CHECK          │──────────────────────────►│       │
+   │ 死循环/无进展/预算/轮次 │    no → AWAIT_INPUT / FAILED      │
+   └───────────────────────┘                                   │
+                                                               │
+   任意状态 ──(permission needed)──► AWAIT_PERMISSION ─────────┘
+   任意状态 ──(error retryable)────► RETRY_BACKOFF ──► 回到 LLM_STREAM
+   任意状态 ──(overflow)───────────► SELF_HEAL(§6.6) ─► 回到 ASSEMBLE_CONTEXT
+```
+
+```ts
+export type OrchestratorState =
+  | 'init' | 'await_input' | 'run_start' | 'assemble_context'
+  | 'llm_stream' | 'tool_execute' | 'guard_check' | 'await_permission'
+  | 'retry_backoff' | 'self_heal' | 'run_end' | 'failed' | 'paused';
+
+export interface Orchestrator {
+  start(input: StartInput): Promise<RunHandle>;
+  resume(sessionId: SessionId): Promise<RunHandle>;
+  interrupt(sessionId: SessionId, reason: InterruptReason): Promise<void>;
+  answerPermission(requestId: string, decision: PermissionDecision, scope: AllowScope): Promise<void>;
+  answerQuestion(requestId: string, answer: UserAnswer): Promise<void>;
+  getState(sessionId: SessionId): OrchestratorState;
+  subscribe(sessionId: SessionId, fn: (e: AgentEvent) => void): Unsubscribe;
+}
+
+export interface RunHandle {
+  sessionId: SessionId;
+  runId: RunId;
+  done: Promise<RunOutcome>;
+  abort(reason: InterruptReason): Promise<void>;
+}
+
+export interface TerminationCondition {
+  maxTurns: number;                 // 默认 60
+  maxToolCalls: number;             // 默认 200
+  maxWallClockMs: number;           // 默认 30 min
+  budget: Budget;
+  requireExplicitFinish: boolean;   // 默认 false：无 tool_calls 即视为完成
+}
+```
+
+**循环不变量（规范性）**：
+1. 每次进入 `LLM_STREAM` 前必须重算 `ContextBudget`（模型可能已切换、工具集可能已变）。
+2. `tool_execute` 阶段：**并发安全的工具可并行执行**（`Promise.all`，上限 `cfg.orchestrator.maxParallelToolCalls`，默认 4），非并发安全或有依赖的串行。写文件类工具一律串行。
+3. 任何 `tool_result` 必须在同一轮内回传模型，不得跨轮悬挂（否则 Provider 报 400）。
+4. 状态迁移必须原子地追加事件，事件追加成功后才更新内存状态（保证崩溃后可恢复）。
+5. `AWAIT_PERMISSION` 期间不消耗 token，但受 `maxWallClockMs` 约束（默认审批等待不计入 wall clock，可配）。
+6. `ASSEMBLE_CONTEXT` 的第一步是 `StageDetector.detect()`（§10.7），其 `effective` 与 `compound` 结果决定工具裁剪，进而决定 `cachePrefixHash`。因此 stage 检测必须在预算计算之前完成，且粘滞性状态必须来自事件流重建（不得只存内存）。
+
+### 10.2 子 Agent 派生
+
+见 §6.4 规格。编排层补充规则：
+- 子 Agent 复用同一 `Orchestrator` 实现，独立 `runId`、独立消息历史、独立预算（从父预算中划拨，父预算相应扣减）。
+- 子 Agent 事件写入同一 SQLite，但 `session_id` 为子会话 id，`parent_session_id` 指向父会话 —— UI 可树形展开。
+- 父 Agent 收到 `subagent.returned` 后，仅将 `summary` 作为 `tool_result` 注入；`artifacts` 句柄一并给出供按需读取。
+- 子 Agent 失败不影响父 Agent 存活，父收到 `status='failed'` 的 `SubagentResult` 并自行决策。
+
+### 10.3 死循环与无效进展检测（D28）
+
+```ts
+export interface LoopGuard {
+  observe(ev: LoopGuardObservation): LoopGuardVerdict | null;
+  reset(runId: RunId): void;
+}
+
+export type LoopGuardObservation =
+  | { kind: 'tool_call'; runId: RunId; name: string; argsHash: string; resultHash: string; isError: boolean; turn: number }
+  | { kind: 'assistant_text'; runId: RunId; textHash: string; turn: number }
+  | { kind: 'file_write'; runId: RunId; path: string; contentHash: string; turn: number };
+
+export type LoopGuardVerdict = {
+  type: LoopGuardKind;
+  evidence: string;
+  action: LoopGuardAction;
+  nudgeMessage?: string;
+};
+```
+
+**检测规则（规范性）**：
+
+| 模式 | 判定条件 | 动作 |
+|---|---|---|
+| `repeat_tool_call` | 同一 `(name, argsHash)` 在窗口 10 轮内出现 ≥ 3 次且 `resultHash` 相同 | 第 3 次：`nudge`（注入「该调用已重复且结果相同，请换策略」）；第 4 次：`strategy_switch`（强制裁剪掉该工具并注入替代工具提示）；第 5 次：`ask_user` |
+| `repeat_failed_edit` | 同一 `path` 的 `search_replace`/`write_file` 连续失败 ≥ 3 次 | `nudge` + 强制先 `read_file` 该文件（注入提醒）；再失败 2 次 → `ask_user` |
+| `oscillation` | 同一 `path` 的内容 hash 在窗口内出现 A→B→A | `nudge` + `rollback` 到该文件首次状态，要求重新规划 |
+| `no_progress` | 连续 8 轮未产生任何 `file_write` 成功、未通过任何测试、且未调用 `ask_user`/`finish_run` | `strategy_switch`：强制注入 `planner` 角色重规划一轮（切换到 planner 模型） |
+| `budget_burn` | 单轮 token 消耗 > 前 5 轮均值的 3 倍且无有效产出 | `warn` → 连续 2 次则 `compact` + `nudge` |
+| `turn_limit_soft` | `turn >= maxTurns * 0.8` | `nudge`：提示尽快收敛并调用 `finish_run` |
+
+- `argsHash` = sha256(规范化 JSON：键排序、去除时间戳/随机字段、数字归一)。
+- `resultHash` = sha256(结果前 4 KB)。
+- 所有触发都产生 `loop.guard.triggered` 事件，UI 以醒目但非阻断的方式展示（「已检测到重复操作，正在调整策略」）。
+- nudge 消息作为 `user` role 消息注入，标记 `meta.injectedFrom=['loop_guard']`，**不计入用户可见对话流**（UI 折叠显示）。
+
+### 10.4 中断、恢复与断点续跑（D28）
+
+```ts
+export interface RecoveryService {
+  lastConsistentState(sessionId: SessionId): Promise<RecoveryPoint | null>;
+  resume(sessionId: SessionId, opts?: { fromCheckpoint?: CheckpointId }): Promise<RunHandle>;
+  selfHealOnBoot(): Promise<HealReport>;   // 应用启动时扫描所有 status='running' 的会话
+}
+
+export interface RecoveryPoint {
+  sessionId: SessionId;
+  lastEventSeq: number;
+  danglingToolCalls: ToolCallId[];      // 有 requested 无 completed
+  pendingPermission: string | null;
+  suggestedAction: 'continue' | 'synthesize_tool_result' | 'rollback' | 'ask_user';
+}
+```
+
+**恢复规则（规范性）**：
+1. 启动时 `selfHealOnBoot()` 扫描 `session.status IN ('running','awaiting_permission')` 的会话 → 标记为 `interrupted`，生成 `RecoveryPoint`。
+2. `danglingToolCalls` 处理：为每个悬挂调用合成一条 `tool_result`（`isError: true`，内容「执行被中断，结果未知；如需确认请重新执行」）→ 保证消息序列合法 → 允许模型继续。
+3. 若中断发生在写操作中途（shadow-git 有未提交快照）→ 提示用户选择：保留改动 / 回滚到中断前 Checkpoint。
+4. `resume` 时必须重放事件流重建 `SessionState`（`fold`），不得依赖任何内存残留。
+5. 用户主动 `interrupt` → 立即 `AbortSignal` 传播到 LLM 流与工具执行 → 已产生的部分内容保留并落盘 → `run.interrupted` 事件。
+6. 应用退出优雅期 5s 内必须完成 flush；未完成则下次启动由 `selfHealOnBoot` 兜底。
+
+### 10.5 系统提示词组装（PromptBuilder）
+
+```ts
+export interface PromptBuilder {
+  build(input: PromptBuildInput): Promise<PromptBuildOutput>;
+}
+
+export interface PromptBuildInput {
+  session: Session;
+  config: ResolvedConfig;
+  tools: ToolManifest[];
+  memories: MemoryInjection;
+  projectKnowledge: ProjectKnowledgeBlock;
+  workingMemory: WorkingMemorySnapshot;
+  history: Message[];
+  currentTurn: Message;
+  stage: AgentStage;
+  activeSkill: SkillDefinition | null;
+  loopGuardNudges: string[];
+}
+
+export interface PromptBuildOutput {
+  messages: LlmMessage[];
+  toolSchemas: LlmToolSchema[];
+  sections: { name: string; tokens: TokenCount; hash: string }[];
+  cachePrefixHash: string;
+  totalTokens: TokenCount;
+}
+```
+
+**System 提示词分层模板（规范性，顺序即 §5.4 缓存顺序）**：
+
+| 段 | 内容要点 |
+|---|---|
+| `system.core` | 身份与定位（山海编码 Agent）；能力概述；**行为准则**（先理解再动手、小步验证、不擅自扩大范围、不做未经确认的破坏性操作、遇歧义用 `ask_user`）；工具使用总原则（优先精确检索而非全量读取、大输出交给外部化、并行调用无依赖工具）；代码风格准则（遵循项目既有约定、不加多余注释、不引入未审批依赖）；输出格式准则（简洁、不重复用户的话、不复述工具输出）；终止准则（完成后调 `finish_run`，附一句话总结与验证方式）。**此段版本化，改动即 `SYSTEM_CORE_VERSION` 递增**。 |
+| `system.capabilities` | 当前可用工具集的分类导览与选择建议（由裁剪结果动态生成，但同一裁剪集内确定） |
+| `system.project` | `AGENTS.md` + rules + 就近目录级说明（§7.5） |
+| `system.memory` | `<memory>` 块（§7.7） |
+| `system.session` | 当前时间（**波动段起点**）、workspace 绝对路径、平台、shell 类型、活跃 Profile、预算余量、YOLO 状态、活跃 Skill 指令、LoopGuard nudge |
+| `tools[]` | 按 name 字典序 |
+| `history` | L3 → L2 → L1 → L0 |
+| `current` | 本轮用户消息（含 image/audio parts） |
+
+### 10.6 任务队列与定时调度（D13）
+
+```ts
+export interface TaskQueue {
+  enqueue(task: ScheduledTask): Promise<string>;
+  list(filter?: TaskFilter): Promise<ScheduledTask[]>;
+  cancel(taskId: string): Promise<void>;
+  pause(taskId: string): Promise<void>;
+  resume(taskId: string): Promise<void>;
+  triggerNow(taskId: string): Promise<RunId>;
+  history(taskId: string, limit: number): Promise<TaskRun[]>;
+}
+
+export interface ScheduledTask {
+  id: string;
+  name: string;
+  kind: 'cron' | 'queue';
+  cron?: string;                       // 5 字段标准 cron；最小间隔 10 分钟
+  timezone: string;                    // IANA
+  payload: {
+    workspaceRoot: string;
+    profileId: string;
+    prompt: string;                    // 自包含指令，执行时无人可询问
+    allowedTools?: string[];
+    yolo: boolean;                     // 默认 false；无人值守时若需写操作必须显式开启并限定路径护栏
+    budget: Budget;
+    outputSink: 'session_only' | 'file' | 'notification';
+    outputPath?: string;
+  };
+  enabled: boolean;
+  lastRunAt: IsoTimestamp | null;
+  nextRunAt: IsoTimestamp | null;
+  createdAt: IsoTimestamp;
+}
+
+export interface TaskRun {
+  id: string;
+  taskId: string;
+  runId: RunId;
+  startedAt: IsoTimestamp;
+  finishedAt: IsoTimestamp | null;
+  status: RunStatus;
+  error?: string;
+  usage: RunUsage;
+}
+```
+
+**规则**：cron 任务由内核内的 `croner` 调度器驱动，**要求 Runtime 进程存活**（Electron 应用运行中，或 CLI 以 `shanhai daemon` 常驻）。调度器不依赖渲染进程。定时任务的会话独立于交互会话，在 UI「任务」面板中列出并可查看完整事件流。
+
+### 10.7 Stage 检测（StageDetector · ADR-0004）
+
+`AgentStage` 驱动 §9.2 的工具集裁剪。检测**每轮执行一次**，因此其成本、延迟与稳定性会被放大到每一轮对话上。默认走启发式，classifier 为可选增强且默认关闭。
+
+```ts
+export interface StageDetector {
+  detect(evidence: StageEvidence): Promise<StageVote>;
+}
+
+export interface StageEvidence {
+  currentStage: AgentStage;
+  recentToolCalls: { name: string; turn: number; isError: boolean }[];   // 最近 stageWindowTurns 轮
+  userMessageFeatures: {
+    hasAttachments: boolean;
+    isSlashCommand: boolean;
+    slashCommand?: string;
+    isFirstTurnOfRun: boolean;
+  };
+  fileWriteInRun: boolean;
+  testRunInRun: boolean;
+  budgetPressure: number;
+}
+
+export interface StageVote {
+  raw: AgentStage;                 // 单次判定结果（进 trace）
+  effective: AgentStage;           // 经粘滞性处理后的生效值（进工具裁剪）
+  switched: boolean;
+  compound: AgentStage[];          // 复合态，见下
+  source: 'heuristic' | 'classifier' | 'manual' | 'fallback';
+  confidence: number;
+}
+```
+
+#### 10.7.1 启发式判定规则（默认，规范性）
+
+按序匹配，首个命中即为 `raw`：
+
+| 序 | 条件 | 判定 stage |
+|---|---|---|
+| 1 | 最近轮次出现 `delete_file` 或 `git_commit` | `cleanup` |
+| 2 | 最近轮次出现 `run_command`(测试/lint/typecheck) / `test_analyze` / `project_verify` / `diagnostics_get` | `verify` |
+| 3 | 最近轮次出现 `write_file` / `search_replace` / `apply_patch` / `move_file` | `implement` |
+| 4 | 出现 `todo_write` 且本 run 尚无任何文件写入 | `plan` |
+| 5 | 最近轮次出现 `git_diff` / `checkpoint_diff` 且本轮无写操作 | `review` |
+| 6 | 最近轮次以 `grep` / `glob` / `read_file` / `list_dir` / `retrieval_search` / `codeintel_*` / `artifact_*` 为主（≥ 70%）且无写操作 | `explore` |
+| 7 | 以上均不命中 | 维持 `currentStage`；若为首轮则取 `config.orchestrator.defaultStage`（默认 `explore`） |
+
+**信号来源限制（强制）**：启发式**不得**读取消息正文做关键词匹配（脆弱且与 classifier 职责重叠）；只允许读取工具调用序列与 `userMessageFeatures` 中的**结构性特征**。唯一例外是规则 4 的 `todo_write` 信号。
+
+#### 10.7.2 粘滞性（hysteresis）—— 最重要的技术约束
+
+**stage 切换会改变工具集，工具集改变 `system.capabilities` 与 `tools[]`，进而改变 `cachePrefixHash`，导致 §5.4 的 prompt caching 前缀整体失效。** 若 stage 每轮抖动，缓存命中率会崩到接近 0，`llm.cache_hit_ratio` 长期告警，token 成本可能翻倍。
+
+强制规则：
+
+1. `raw` 必须**连续 `stageHysteresisTurns`（默认 2）轮一致**才切换 `effective`；否则维持当前 `effective`。
+2. **`implement` ↔ `verify` 复合态**：「改代码 → 跑测试 → 再改」是正常高频模式。`verify` 判定**不覆盖** `implement`，而是标记为复合态 `compound=['implement','verify']`，工具集取两者**并集**。该循环内不产生任何 stage 切换，缓存前缀保持稳定。
+3. `raw` 与 `effective` 分离记录：`raw` 进 trace（`stage.rawVote`），`effective` 进工具裁剪。便于事后调参。
+4. 粘滞性计数状态由 Orchestrator 持有并纳入事件流（保证 §10.4 断点续跑后可重建），**不得**只存内存。
+5. 新增指标 `stage.switch_count`（每 run）与 `stage.cache_invalidation_by_stage`；单 run 内 `switch_count > 6` 产出 `stage_thrashing` 告警。
+
+#### 10.7.3 classifier 增强（默认关闭）
+
+- 定位：**首轮与阶段转折点的意图预判增强**，而非每轮必需。启发式的盲区是「用户刚发出新指令、Agent 还没调用任何工具」时行为证据为空，此时 classifier 可从用户消息语义直接判断。
+- 配置：`orchestrator.stageDetection='classifier'` **且** `orchestrator.stageClassifier.enabled=true` 才生效。前者为 `'classifier'` 而后者为 `false` 是**非法组合**，配置校验必须报错并提示。
+- 输入：当前用户消息 + 最近 3 轮工具调用摘要；输出：6 个 stage 枚举之一（严格 JSON schema）。
+- 走 `classifier` 角色模型（§5.3，最小模型档）。
+- 启用时仍必须叠加 §10.7.2 的粘滞性，classifier 只改变 `raw` 的来源。
+
+#### 10.7.4 失败自动降级（规范性）
+
+降级触发条件（任一命中）：
+
+| 条件 | 阈值/说明 |
+|---|---|
+| 超时 | > `stageClassifier.timeoutMs`（默认 1500ms） |
+| 解析失败 | 输出不在 6 个枚举内，或经 §5.7 JSON 修复后仍不可解析 |
+| 模型不可用 | classifier 角色模型熔断器 `open`，或抛 `NoAvailableModelError` |
+| 预算压力 | `budgetPressure > stageClassifier.minBudgetPressure`（默认 0.8） |
+| 离线 Profile | 当前 Profile 未配置可用的 classifier 角色模型 |
+
+降级动作：
+1. 本轮立即改用启发式结果，**绝不打断主循环**。
+2. `lockFallbackForRun`（默认 true）→ **本 run 内锁定启发式**，不再重试 classifier。理由：classifier 失败通常是持续性的（模型不可用、预算紧张），每轮重试等于每轮白付一次超时延迟。下一个 run 重新尝试。
+3. 产出 `stage.classifier_fallback` 指标 + 一条 warn 日志 + UI 状态区**一次性**非阻断提示（不每轮弹）。
+
+#### 10.7.5 实现约束
+
+- `StageDetector.detect` 必须是**纯函数式**：不持有可变状态；粘滞性状态由 Orchestrator 持有并入事件流。
+- `manual` 模式下 stage 由用户经 UI 或 `/stage <name>` 显式设置，检测器不参与（`source='manual'`）。
+- §9.2 裁剪算法第 5 步的「intent 相关性打分」：`heuristic`/`manual` 模式下用 §9.2 的**意图→工具集规则表**（必需实现）；`classifier` 模式下叠加模型打分。规则表在任何模式下都不得缺席，它是降级路径的兜底。
+
+---
+
+## 11. 安全、权限与沙箱
+
+包：`@shanhai/guard`。默认安全，显式放开（D05 / D15）。
+
+### 11.1 权限分级与审批流
+
+```ts
+export type AllowScope = 'once' | 'session' | 'project' | 'global';
+
+export type PermissionDecision = 'allow' | 'deny' | 'allow_always';
+
+export interface PermissionDetail {
+  toolName: string;
+  tier: PermissionTier;
+  args: unknown;
+  argsDigest: string;                  // 用于生成规则指纹
+  riskFactors: RiskFactor[];
+  explanation: string;                 // 面向用户的一句话说明
+  diffPreview?: { path: string; unifiedDiff: string }[];   // 写操作时提供
+  commandAnalysis?: CommandAnalysis;                       // execute 时提供
+}
+
+export type RiskFactor =
+  | 'outside_workspace' | 'destructive_command' | 'force_flag' | 'network_egress'
+  | 'secret_pattern_detected' | 'bulk_write' | 'system_path' | 'piped_to_shell'
+  | 'irreversible' | 'first_time_tool' | 'elevated_privilege';
+
+export interface PermissionRule {
+  id: string;
+  scope: AllowScope;
+  match: {
+    toolName: string | string[];
+    tier?: PermissionTier[];
+    argPatterns?: Record<string, string>;   // 字段 → glob/正则
+    pathGlobs?: string[];
+    commandPrefixes?: string[];
+  };
+  effect: 'allow' | 'deny' | 'ask';
+  createdAt: IsoTimestamp;
+  hitCount: number;
+  note?: string;
+}
+
+export interface Guard {
+  authorize(req: AuthorizeRequest): Promise<AuthorizeOutcome>;
+  checkPath(op: PathOperation): PathVerdict;
+  analyzeCommand(command: string, cwd: string): CommandAnalysis;
+  listRules(scope?: AllowScope): PermissionRule[];
+  addRule(rule: Omit<PermissionRule, 'id' | 'createdAt' | 'hitCount'>): Promise<PermissionRule>;
+  removeRule(id: string): Promise<void>;
+  isYolo(): boolean;
+  setYolo(on: boolean, confirmation: YoloConfirmation): Promise<void>;
+}
+
+export type AuthorizeOutcome =
+  | { allowed: true; via: 'rule' | 'yolo' | 'tier_readonly'; ruleId?: string }
+  | { allowed: false; reason: 'denied_by_rule' | 'path_guard' | 'command_guard' | 'yolo_restricted' }
+  | { allowed: 'ask'; request: PermissionDetail };
+```
+
+**审批决策表（规范性）**：
+
+| Tier | 默认行为 | YOLO 模式 |
+|---|---|---|
+| `readonly` | 自动放行（工作区内）；工作区外读取 → `ask` | 放行 |
+| `write` | 工作区内 → 首次 `ask`（可按路径 glob 记为 session/project 白名单）；工作区外 → 强制 `ask` 且不可 global 记忆 | 工作区内放行；工作区外仍 `ask` |
+| `execute` | 命令静态分析：安全类（`ls/cat/pnpm test/git status`…）匹配白名单前缀 → 放行；其余 → `ask` | 非 `destructive` 放行；`destructive` 仍 `ask` |
+| `network` | 域名白名单内 → 放行；否则 `ask` | 白名单内放行；外部域名 `ask` |
+| `dangerous` | **永远 `ask`**，且必须展示完整 diff/命令与风险因子 | **永远 `ask`**（YOLO 不可豁免） |
+
+`dangerous` 清单（规范性）：`delete_file`（多文件/工作区外）、`checkpoint_restore`、`git_commit --amend`、`git reset --hard`、`git push --force`、`run_command` 命中 destructive 模式、任何 `sudo`/管理员提权、修改 `.shanhai/` 或 `AGENTS.md` 自身、修改配置文件中的密钥项、安装全局依赖。
+
+**白名单记忆规则**：
+- `once`：仅本次调用。
+- `session`：存内存 + SQLite（`scope='session'`，会话结束失效）。
+- `project`：存 `<workspace>/.shanhai/permissions.json`，可 git 共享（**不含**任何密钥）。
+- `global`：存 `<userData>/permissions.json`。
+- 规则指纹生成：写操作按 `(toolName, pathGlob 归一化)`；命令按 `(toolName, 首个可执行词, 归一化参数模式)`。归一化需去除绝对路径中的用户名与时间戳，避免规则爆炸。
+- UI 必须提供「权限规则」管理页：查看全部规则、命中次数、一键撤销、按 scope 过滤。
+
+### 11.2 YOLO 模式（全自主开关）
+
+```ts
+export interface YoloConfirmation {
+  understoodRisks: string[];      // 必须勾选的风险条目 id
+  workspaceRoot: string;          // YOLO 仅对该 workspace 生效
+  expiresAt: IsoTimestamp | null; // 可设过期时间，默认 24h
+}
+```
+
+- 开启需在 UI 中逐条勾选风险清单（数据丢失、误删、密钥泄露、无限量消耗、命令执行）并输入 workspace 路径确认。
+- 开启后：标题栏与对话流顶部**持续显示**红色高警示条「YOLO 全自主模式 · <workspace> · 剩余 <时间>」，不可折叠。
+- YOLO **不豁免** `dangerous` 级；不豁免工作区外写入；不豁免预算熔断。
+- 自动过期（默认 24h）后回到分级审批。
+
+### 11.3 路径护栏
+
+```ts
+export interface PathOperation {
+  kind: 'read' | 'write' | 'delete' | 'execute_cwd';
+  path: string;
+  toolName: string;
+}
+
+export type PathVerdict =
+  | { ok: true; resolved: string }
+  | { ok: false; code: 'outside_workspace' | 'system_protected' | 'symlink_escape' | 'ignored_path' | 'nonexistent' };
+```
+
+**规则（规范性）**：
+1. 所有路径先 `path.resolve` 并解析符号链接（`fs.realpath`），再判断是否位于 `workspaceRoot` 或显式允许的附加根（`config.security.additionalRoots`，如用户的共享库目录）之内。**必须防符号链接逃逸**。
+2. 系统保护路径（永不写入，Windows 与 POSIX 双清单）：用户 home 下的 `.ssh/`、`.aws/`、`.gnupg/`、`.config/`（除白名单）、`.kube/`；`/etc`、`/usr`、`/bin`、`/sbin`、`/System`、`C:\Windows`、`C:\Program Files`；应用自身目录 `<userData>`（除指定的日志/DB 子路径）；`node_modules/.bin`。
+3. 读取工作区外路径：默认 `ask`；`config.security.allowReadOutsideWorkspace: true` 时放行但仍记日志。
+4. 大小写与 Windows 盘符归一化：`D:\X` 与 `d:\x` 视为同一路径；比较前统一 `path.normalize` + 平台相关小写化（Windows/macOS 大小写不敏感，Linux 敏感）。
+5. 路径长度与非法字符校验（Windows：保留字符 `<>:"|?*`、保留名 `CON/PRN/AUX/NUL/COM1..9/LPT1..9`）。
+
+### 11.4 命令静态分析护栏
+
+```ts
+export interface CommandAnalysis {
+  raw: string;
+  normalized: string;
+  executables: string[];              // 提取出的可执行词
+  isDestructive: boolean;
+  riskFactors: RiskFactor[];
+  matchedAllowPrefix: string | null;
+  parsedOk: boolean;                  // shell 语法能否解析
+  hasSubshell: boolean;               // $() / `` / | sh
+  hasRedirect: boolean;
+  hasSudo: boolean;
+  suggestedTier: PermissionTier;
+}
+```
+
+**分析实现**：使用 `shell-quote`/自研 tokenizer 拆分（支持 `&&`、`||`、`|`、`;`、`$()`、反引号、引号），对**每一个**子命令独立判定，取最高风险。
+
+**内置安全前缀白名单（默认放行，可配置增删）**：
+
+```
+ls ll dir pwd cat type head tail wc file stat which where
+git status git diff git log git show git branch git blame git ls-files
+pnpm test pnpm lint pnpm typecheck pnpm build pnpm verify pnpm list pnpm why
+npm test npm run lint npm run build
+npx tsc --noEmit  node --version  node -e
+vitest jest eslint biome tsc
+rg fd find grep awk sed(-n 只读形式) sort uniq cut tr
+echo printf date env printenv
+```
+
+**destructive 模式黑名单（正则，命中即 `dangerous` 或至少 `ask`）**：
+
+```
+rm\s+(-[a-z]*[rf][a-z]*\s+)+              # rm -rf / rm -f
+rmdir\s+/s                                # Windows 递归删除
+del\s+/[sfq]                              # Windows 强制删除
+Remove-Item\s+.*-Recurse
+mkfs|diskpart|format(\s|\.exe)|dd\s+if=
+:\(\)\s*\{.*\};\s*:                        # fork bomb
+chmod\s+(-R\s+)?777|chown\s+-R
+>\s*/dev/sd|>\s*[A-Z]:\\
+shutdown|reboot|halt|poweroff|taskkill\s+/f\s+/im
+git\s+(push\s+.*(--force|-f)|reset\s+--hard|clean\s+-[a-z]*f|checkout\s+--\s+\.|branch\s+-D)
+npm\s+publish|pnpm\s+publish
+curl|wget|Invoke-WebRequest  ...  \|  (sh|bash|powershell|iex)     # 管道到 shell
+eval\s|Invoke-Expression|iex\s
+sudo|su\s-|runas|Start-Process\s+-Verb\s+RunAs
+--no-sandbox|--disable-web-security
+export\s+.*(_KEY|_SECRET|_TOKEN|PASSWORD)=
+```
+
+**密钥泄露防护**：命令与输出中匹配密钥模式（§11.6）时，进入模型上下文前**自动脱敏**为 `<REDACTED:AWS_ACCESS_KEY>`，并在 UI 提示。脱敏发生在 `llm.request.before` 内置 hook，不可被插件禁用。
+
+### 11.5 Shadow Git 快照沙箱（D15）
+
+**快照能力统一端口（规范性）**：所有写操作工具（`write_file` / `search_replace` / `apply_patch` / `delete_file` / `move_file`）不得直接依赖 `ShadowGit`，必须依赖下述 `SnapshotPort`。这使 M2 阶段可先用文件级备份实现、M5 切换到 Shadow Git 而不改动任何工具代码。
+
+```ts
+export interface SnapshotPort {
+  readonly backend: 'shadow_git' | 'file_backup' | 'disabled';
+  isReady(workspaceRoot: string): Promise<boolean>;
+  capture(reason: CheckpointReason, targets: string[], meta?: Record<string, unknown>): Promise<CheckpointId>;
+  restore(checkpointId: CheckpointId, opts?: { paths?: string[]; dryRun?: boolean }): Promise<RestoreReport>;
+}
+
+export interface RestoreReport {
+  checkpointId: CheckpointId;
+  restoredPaths: string[];
+  failedPaths: { path: string; reason: string }[];
+  dryRun: boolean;
+}
+```
+
+两个实现：`ShadowGitSnapshotPort`（完整能力，M5-01）与 `FileBackupSnapshotPort`（仅按 `targets` 逐文件复制到 `<userData>/backup/<projectKey>/<ts>/`，M1 起可用）。选择逻辑：`shadowGit.enabled && await isReady()` → 前者，否则后者；两者皆不可用 → `backend='disabled'`，此时**写操作工具必须拒绝执行**并返回明确错误，绝不裸写。
+
+```ts
+export interface ShadowGit {
+  init(workspaceRoot: string): Promise<void>;
+  snapshot(reason: CheckpointReason, meta?: Record<string, unknown>): Promise<CheckpointId>;
+  list(workspaceRoot: string, limit?: number): Promise<Checkpoint[]>;
+  diff(from: CheckpointId, to: CheckpointId | 'worktree'): Promise<FileDiff[]>;
+  restore(checkpointId: CheckpointId, opts: { paths?: string[]; dryRun?: boolean }): Promise<RestoreReport>;
+  gc(keepDays: number, keepMax: number): Promise<number>;
+}
+
+export interface Checkpoint {
+  id: CheckpointId;
+  commitSha: string;
+  reason: CheckpointReason;
+  createdAt: IsoTimestamp;
+  runId: RunId | null;
+  fileCount: number;
+  sizeBytes: Bytes;
+  message: string;
+}
+
+export interface FileDiff {
+  path: string;
+  changeType: 'added' | 'modified' | 'deleted' | 'renamed';
+  additions: number;
+  deletions: number;
+  unifiedDiff?: string;              // 大文件时省略，需二次请求
+}
+```
+
+**实现要点（规范性）**：
+- 独立 git 目录，**绝不污染用户仓库**：`git --git-dir=<userData>/shadow/<projectKey>.git --work-tree=<workspaceRoot>`。
+- 该 git-dir 内设置 `core.excludesFile` 指向 `.gitignore` + `.shanhai/ignore` 合并结果，并额外排除 `.git/`、`node_modules/`、大二进制。
+- 快照 = `git add -A --force`（受 excludes 约束）+ `git commit -m "<reason>:<runId>"` + 打轻量标签 `shanhai/<checkpointId>`。
+- 快照时机：`run_start`、每批写操作前（同一轮内的多个写操作合并为一批）、`dangerous` 操作前、手动、周期性（默认每 20 轮）。
+- `restore` 使用 `git checkout <sha> -- <paths>`（部分恢复）或 `git read-tree` + `checkout-index`（全量），**必须先快照当前工作树**以便撤销恢复操作本身。
+- 恢复后必须追加 `rollback.performed` 事件，并使 Index Service 对相关文件失效重建。
+- GC：保留最近 `cfg.shadowGit.keepMax`（默认 200）个与最近 `keepDays`（默认 14 天），超出的删除标签与对象（`git gc --prune`）。
+- 性能：快照必须 < 500ms（10 万文件仓库、增量场景）。首次 `init` 可能较慢，需在 UI 显示进度且不阻塞对话（对话可先跑，写操作前必须就绪；未就绪时写操作降级为「先备份目标文件到 `<userData>/backup/`」）。
+
+### 11.6 密钥隔离存储（D15 / D27）
+
+```ts
+export interface SecretStore {
+  set(key: string, value: string, scope: 'global' | 'project'): Promise<void>;
+  get(key: string, scope: 'global' | 'project'): Promise<string | null>;
+  delete(key: string, scope: 'global' | 'project'): Promise<void>;
+  list(): { key: string; scope: string; updatedAt: IsoTimestamp }[];   // 永不返回值
+  redact(text: string): string;                                       // 脱敏
+}
+```
+
+**规则（规范性）**：
+1. 存储：Electron 环境用 `safeStorage.encryptString`（Windows DPAPI / macOS Keychain / Linux libsecret）加密后写入 `<userData>/secrets.enc`；CLI 环境用 `keytar` 类系统钥匙串，不可用时降级为「环境变量 + 文件权限 600」并**明确警告用户**。
+2. 加解密只在 Main 进程执行；Runtime 通过 IPC 请求，**明文仅存于内存**，进程退出即消失。禁止把明文密钥写入日志、事件流、SQLite、artifact、影子仓库。
+3. 配置文件中密钥字段一律写 `${secret:<key>}` 占位符，加载时替换；导出配置/分享 Profile 时占位符原样保留。
+4. **脱敏模式库**（`redact` 使用，同时用于命令分析与出站内容扫描）：
+
+```
+sk-[A-Za-z0-9_-]{20,}                          OpenAI 风格
+ghp_[A-Za-z0-9]{36} / gho_ / ghs_ / github_pat_ GitHub
+xox[baprs]-[A-Za-z0-9-]{10,}                   Slack
+AKIA[0-9A-Z]{16}                               AWS Access Key
+(?i)(api[_-]?key|secret|token|password|passwd|pwd)\s*[:=]\s*\S{6,}
+-----BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY-----
+eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}   JWT
+```
+
+5. `memory.write` hook 强制过脱敏扫描；命中则拒绝写入并提示用户。
+6. 事件流与 artifact 落盘前均过 `redact`（对已识别的密钥值做精确替换，避免误伤正常代码）。
+7. UI「密钥管理」页：仅显示 key 名、scope、更新时间、掩码值（前 4 后 4），支持新增/更新/删除/测试连通性。
+
+### 11.7 Electron 安全基线（强制）
+
+| 项 | 配置 |
+|---|---|
+| `nodeIntegration` | `false`（所有窗口与 webview） |
+| `contextIsolation` | `true` |
+| `sandbox` | `true`（renderer） |
+| `webSecurity` | `true`，不得关闭 |
+| `preload` | 仅通过 `contextBridge.exposeInMainWorld('shanhai', api)` 暴露 §13 白名单方法，禁止暴露 `ipcRenderer` 原始对象 |
+| `setWindowOpenHandler` | 一律 `deny`；外链改由 `shell.openExternal` 并校验协议为 `https:` |
+| `will-navigate` | 阻止任何非白名单导航 |
+| CSP | `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' ipc: http://ipc.localhost`（模型请求由 Runtime 进程发起，不经 renderer，故 CSP 无需放开外域） |
+| `<webview>` | 仅用于浏览器预览，`partition` 独立、禁用 `nodeintegration`、限制可导航域名 |
+| 单实例锁 | `app.requestSingleInstanceLock()`，避免多实例并发写 SQLite |
+| 协议处理 | 若注册自定义协议，必须严格校验来源，防 deep-link 注入 |
+| 依赖审计 | CI 中 `pnpm audit --prod` 高危阻断发布 |
+
+---
+
+## 12. 持久化与存储
+
+包：`@shanhai/storage`。SQLite（better-sqlite3）+ 文件系统双轨（D21）。
+
+### 12.1 SQLite Schema（规范性 DDL）
+
+```sql
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
+PRAGMA foreign_keys = ON;
+PRAGMA busy_timeout = 5000;
+
+CREATE TABLE schema_version (
+  version     INTEGER PRIMARY KEY,
+  applied_at  TEXT NOT NULL,
+  description TEXT
+);
+
+CREATE TABLE session (
+  id                 TEXT PRIMARY KEY,
+  parent_session_id  TEXT REFERENCES session(id) ON DELETE SET NULL,
+  title              TEXT NOT NULL DEFAULT '',
+  workspace_root     TEXT NOT NULL,
+  project_key        TEXT NOT NULL,
+  profile_id         TEXT NOT NULL,
+  status             TEXT NOT NULL CHECK (status IN ('idle','running','awaiting_permission','paused','failed','archived')),
+  created_at         TEXT NOT NULL,
+  updated_at         TEXT NOT NULL,
+  last_event_seq     INTEGER NOT NULL DEFAULT 0,
+  budget_json        TEXT NOT NULL,
+  totals_json        TEXT NOT NULL,
+  tags_json          TEXT NOT NULL DEFAULT '[]'
+);
+CREATE INDEX idx_session_project   ON session(project_key, updated_at DESC);
+CREATE INDEX idx_session_status    ON session(status);
+CREATE INDEX idx_session_parent    ON session(parent_session_id);
+
+CREATE TABLE session_event (
+  session_id  TEXT NOT NULL REFERENCES session(id) ON DELETE CASCADE,
+  seq         INTEGER NOT NULL,
+  event_id    TEXT NOT NULL,
+  type        TEXT NOT NULL,
+  run_id      TEXT,
+  at          TEXT NOT NULL,
+  payload     TEXT NOT NULL,
+  PRIMARY KEY (session_id, seq)
+) WITHOUT ROWID;
+CREATE INDEX idx_event_run  ON session_event(session_id, run_id, seq);
+CREATE INDEX idx_event_type ON session_event(session_id, type);
+
+CREATE TABLE message (
+  id                TEXT PRIMARY KEY,
+  session_id        TEXT NOT NULL REFERENCES session(id) ON DELETE CASCADE,
+  run_id            TEXT,
+  role              TEXT NOT NULL,
+  parts_json        TEXT NOT NULL,
+  tokens            INTEGER NOT NULL,
+  compaction_level  INTEGER NOT NULL DEFAULT 0 CHECK (compaction_level IN (0,1,2,3)),
+  created_at        TEXT NOT NULL,
+  meta_json         TEXT NOT NULL DEFAULT '{}',
+  seq_first         INTEGER,
+  seq_last          INTEGER
+);
+CREATE INDEX idx_message_session ON message(session_id, created_at);
+CREATE INDEX idx_message_level   ON message(session_id, compaction_level);
+
+CREATE TABLE tool_call (
+  id            TEXT PRIMARY KEY,
+  session_id    TEXT NOT NULL REFERENCES session(id) ON DELETE CASCADE,
+  run_id        TEXT,
+  name          TEXT NOT NULL,
+  args_json     TEXT NOT NULL,
+  args_hash     TEXT NOT NULL,
+  tier          TEXT NOT NULL,
+  status        TEXT NOT NULL CHECK (status IN ('pending','awaiting_permission','running','succeeded','failed','denied','aborted','externalized')),
+  result_kind   TEXT CHECK (result_kind IN ('inline','externalized')),
+  result_text   TEXT,
+  artifact_id   TEXT,
+  is_error      INTEGER NOT NULL DEFAULT 0,
+  duration_ms   INTEGER,
+  created_at    TEXT NOT NULL,
+  completed_at  TEXT
+);
+CREATE INDEX idx_toolcall_session ON tool_call(session_id, created_at DESC);
+CREATE INDEX idx_toolcall_hash    ON tool_call(run_id, name, args_hash);
+
+CREATE TABLE artifact (
+  id            TEXT PRIMARY KEY,
+  session_id    TEXT NOT NULL REFERENCES session(id) ON DELETE CASCADE,
+  run_id        TEXT,
+  tool_call_id  TEXT,
+  tool_name     TEXT NOT NULL,
+  path          TEXT NOT NULL,
+  mime_type     TEXT NOT NULL,
+  bytes         INTEGER NOT NULL,
+  lines         INTEGER NOT NULL,
+  sha256        TEXT NOT NULL,
+  summary       TEXT NOT NULL,
+  preview       TEXT NOT NULL,
+  created_at    TEXT NOT NULL,
+  last_access   TEXT NOT NULL,
+  access_count  INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX idx_artifact_session ON artifact(session_id, created_at DESC);
+
+CREATE TABLE memory (
+  id            TEXT PRIMARY KEY,
+  layer         TEXT NOT NULL CHECK (layer IN ('working','longterm','project')),
+  kind          TEXT NOT NULL,
+  content       TEXT NOT NULL,
+  detail        TEXT,
+  scope_json    TEXT NOT NULL,
+  status        TEXT NOT NULL CHECK (status IN ('candidate','active','pinned','archived','rejected')),
+  confidence    REAL NOT NULL DEFAULT 0.5,
+  hit_count     INTEGER NOT NULL DEFAULT 0,
+  last_hit_at   TEXT,
+  created_at    TEXT NOT NULL,
+  updated_at    TEXT NOT NULL,
+  source_json   TEXT NOT NULL,
+  supersedes    TEXT REFERENCES memory(id) ON DELETE SET NULL,
+  file_path     TEXT,
+  tags_json     TEXT NOT NULL DEFAULT '[]'
+);
+CREATE INDEX idx_memory_layer   ON memory(layer, status, updated_at DESC);
+CREATE INDEX idx_memory_kind    ON memory(kind, status);
+CREATE INDEX idx_memory_project ON memory(json_extract(scope_json,'$.projectKey'), status);
+
+CREATE TABLE memory_fts USING fts5(
+  content, detail, content='memory', content_rowid='rowid', tokenize='unicode61'
+);
+
+CREATE VIRTUAL TABLE memory_vec USING vec0(
+  key TEXT PRIMARY KEY,
+  embedding FLOAT[384]
+);
+
+CREATE TABLE working_memory (
+  session_id  TEXT NOT NULL REFERENCES session(id) ON DELETE CASCADE,
+  component   TEXT NOT NULL CHECK (component IN ('scratchpad','todo','file_touch','open_question')),
+  item_key    TEXT NOT NULL,
+  payload     TEXT NOT NULL,
+  updated_at  TEXT NOT NULL,
+  PRIMARY KEY (session_id, component, item_key)
+) WITHOUT ROWID;
+
+CREATE TABLE session_file_touch (
+  session_id  TEXT NOT NULL REFERENCES session(id) ON DELETE CASCADE,
+  path        TEXT NOT NULL,
+  op          TEXT NOT NULL CHECK (op IN ('read','write','delete','move')),
+  count       INTEGER NOT NULL DEFAULT 1,
+  last_at     TEXT NOT NULL,
+  summary     TEXT,
+  PRIMARY KEY (session_id, path, op)
+) WITHOUT ROWID;
+
+CREATE TABLE checkpoint (
+  id            TEXT PRIMARY KEY,
+  project_key   TEXT NOT NULL,
+  session_id    TEXT REFERENCES session(id) ON DELETE SET NULL,
+  run_id        TEXT,
+  commit_sha    TEXT NOT NULL,
+  reason        TEXT NOT NULL,
+  message       TEXT NOT NULL,
+  file_count    INTEGER NOT NULL,
+  size_bytes    INTEGER NOT NULL,
+  created_at    TEXT NOT NULL,
+  meta_json     TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX idx_checkpoint_project ON checkpoint(project_key, created_at DESC);
+
+CREATE TABLE permission_rule (
+  id          TEXT PRIMARY KEY,
+  scope       TEXT NOT NULL CHECK (scope IN ('session','project','global')),
+  project_key TEXT,
+  session_id  TEXT,
+  match_json  TEXT NOT NULL,
+  effect      TEXT NOT NULL CHECK (effect IN ('allow','deny','ask')),
+  fingerprint TEXT NOT NULL,
+  hit_count   INTEGER NOT NULL DEFAULT 0,
+  created_at  TEXT NOT NULL,
+  note        TEXT,
+  UNIQUE (scope, project_key, fingerprint)
+);
+
+CREATE TABLE plugin_trust (
+  plugin_name  TEXT NOT NULL,
+  version      TEXT NOT NULL,
+  scope        TEXT NOT NULL CHECK (scope IN ('global','project')),
+  project_key  TEXT,
+  manifest_hash TEXT NOT NULL,
+  permissions_json TEXT NOT NULL,
+  trusted_at   TEXT NOT NULL,
+  PRIMARY KEY (plugin_name, scope, project_key)
+) WITHOUT ROWID;
+
+CREATE TABLE index_meta (
+  project_key        TEXT PRIMARY KEY,
+  workspace_root     TEXT NOT NULL,
+  state              TEXT NOT NULL,
+  embedding_backend  TEXT,
+  embedding_dims     INTEGER,
+  embedding_model    TEXT,
+  file_count         INTEGER NOT NULL DEFAULT 0,
+  symbol_count       INTEGER NOT NULL DEFAULT 0,
+  chunk_count        INTEGER NOT NULL DEFAULT 0,
+  last_indexed_at    TEXT,
+  stats_json         TEXT NOT NULL DEFAULT '{}'
+);
+
+CREATE TABLE index_file (
+  project_key  TEXT NOT NULL,
+  path         TEXT NOT NULL,
+  sha256       TEXT NOT NULL,
+  size         INTEGER NOT NULL,
+  mtime_ms     INTEGER NOT NULL,
+  language     TEXT,
+  ignored      INTEGER NOT NULL DEFAULT 0,
+  indexed_at   TEXT NOT NULL,
+  PRIMARY KEY (project_key, path)
+) WITHOUT ROWID;
+
+CREATE TABLE index_symbol (
+  project_key  TEXT NOT NULL,
+  path         TEXT NOT NULL,
+  name         TEXT NOT NULL,
+  kind         TEXT NOT NULL,
+  container    TEXT,
+  start_line   INTEGER NOT NULL,
+  end_line     INTEGER NOT NULL,
+  signature    TEXT,
+  PRIMARY KEY (project_key, path, name, start_line)
+) WITHOUT ROWID;
+CREATE INDEX idx_symbol_name ON index_symbol(project_key, name);
+
+CREATE TABLE index_chunk (
+  id           TEXT PRIMARY KEY,
+  project_key  TEXT NOT NULL,
+  path         TEXT NOT NULL,
+  start_line   INTEGER NOT NULL,
+  end_line     INTEGER NOT NULL,
+  content      TEXT NOT NULL,
+  sha256       TEXT NOT NULL,
+  language     TEXT
+);
+CREATE INDEX idx_chunk_path ON index_chunk(project_key, path);
+
+CREATE VIRTUAL TABLE index_chunk_vec USING vec0(
+  chunk_id TEXT PRIMARY KEY,
+  embedding FLOAT[384]
+);
+
+CREATE TABLE usage_record (
+  id                INTEGER PRIMARY KEY AUTOINCREMENT,
+  session_id        TEXT REFERENCES session(id) ON DELETE SET NULL,
+  run_id            TEXT,
+  at                TEXT NOT NULL,
+  provider_id       TEXT NOT NULL,
+  model_id          TEXT NOT NULL,
+  role              TEXT NOT NULL,
+  purpose           TEXT,
+  prompt_tokens     INTEGER NOT NULL,
+  completion_tokens INTEGER NOT NULL,
+  cached_tokens     INTEGER NOT NULL DEFAULT 0,
+  cost_usd          REAL NOT NULL,
+  latency_ms        INTEGER,
+  ttft_ms           INTEGER,
+  attempt           INTEGER NOT NULL DEFAULT 1,
+  status            TEXT NOT NULL,
+  error_code        TEXT
+);
+CREATE INDEX idx_usage_at      ON usage_record(at DESC);
+CREATE INDEX idx_usage_session ON usage_record(session_id, at DESC);
+CREATE INDEX idx_usage_model   ON usage_record(model_id, at DESC);
+
+CREATE TABLE run (
+  id            TEXT PRIMARY KEY,
+  session_id    TEXT NOT NULL REFERENCES session(id) ON DELETE CASCADE,
+  parent_run_id TEXT,
+  trigger       TEXT NOT NULL,
+  status        TEXT NOT NULL,
+  started_at    TEXT NOT NULL,
+  finished_at   TEXT,
+  usage_json    TEXT NOT NULL DEFAULT '{}',
+  error         TEXT
+);
+CREATE INDEX idx_run_session ON run(session_id, started_at DESC);
+
+CREATE TABLE task_schedule (
+  id           TEXT PRIMARY KEY,
+  name         TEXT NOT NULL,
+  kind         TEXT NOT NULL CHECK (kind IN ('cron','queue')),
+  cron         TEXT,
+  timezone     TEXT NOT NULL DEFAULT 'UTC',
+  payload_json TEXT NOT NULL,
+  enabled      INTEGER NOT NULL DEFAULT 1,
+  last_run_at  TEXT,
+  next_run_at  TEXT,
+  created_at   TEXT NOT NULL
+);
+
+CREATE TABLE task_run (
+  id          TEXT PRIMARY KEY,
+  task_id     TEXT NOT NULL REFERENCES task_schedule(id) ON DELETE CASCADE,
+  run_id      TEXT,
+  session_id  TEXT,
+  started_at  TEXT NOT NULL,
+  finished_at TEXT,
+  status      TEXT,
+  error       TEXT,
+  usage_json  TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX idx_taskrun_task ON task_run(task_id, started_at DESC);
+
+CREATE TABLE session_lock (
+  session_id  TEXT PRIMARY KEY,
+  owner_pid   INTEGER NOT NULL,
+  acquired_at TEXT NOT NULL,
+  heartbeat_at TEXT NOT NULL
+);
+
+CREATE TABLE config_profile (
+  id          TEXT PRIMARY KEY,
+  name        TEXT NOT NULL,
+  is_default  INTEGER NOT NULL DEFAULT 0,
+  scope       TEXT NOT NULL CHECK (scope IN ('global','project')),
+  project_key TEXT,
+  data_json   TEXT NOT NULL,
+  created_at  TEXT NOT NULL,
+  updated_at  TEXT NOT NULL
+);
+
+CREATE TABLE trace (
+  id          TEXT PRIMARY KEY,
+  session_id  TEXT,
+  run_id      TEXT,
+  parent_id   TEXT,
+  name        TEXT NOT NULL,
+  kind        TEXT NOT NULL,
+  started_at  TEXT NOT NULL,
+  duration_ms INTEGER,
+  status      TEXT NOT NULL,
+  attrs_json  TEXT NOT NULL DEFAULT '{}',
+  tokens      INTEGER,
+  cost_usd    REAL
+);
+CREATE INDEX idx_trace_run ON trace(run_id, started_at);
+```
+
+**向量维度说明**：`FLOAT[384]` 对应默认本地模型 `multilingual-e5-small`（ADR-0005），与 §5.6.1 规格表一致，无需 migration。维度写入 `index_meta.embedding_dims`；启动时执行 §5.6.4 的三向校验（`index_meta` / `EmbeddingModelSpec` / `vec0` DDL），不一致则**语义通道停用**、`retrieval_search` 退化为词法+语法双通道，并提示用户显式确认后全量重建。**严禁**零填充、截断、混用维度或静默重建（§5.6.4 禁止清单）。切换到其他维度的模型时，migration 必须重建 `memory_vec` 与 `index_chunk_vec` 两张 `vec0` 虚拟表。
+
+### 12.2 文件系统布局
+
+```
+<userData>/                                    # app.getPath('userData')，可用 SHANHAI_DATA_DIR 覆盖
+├─ shanhai.db                                  # SQLite 主库（+ -wal / -shm）
+├─ shanhai.db.backup-<date>                    # 启动时自动备份（保留最近 5 份）
+├─ config/
+│  ├─ config.json                              # 全局用户配置（§16）
+│  ├─ profiles/<profileId>.json
+│  └─ permissions.json                         # global scope 规则
+├─ secrets.enc                                 # safeStorage 加密的密钥库
+├─ memory/
+│  └─ longterm/<kind>/<memoryId>.md            # 人可读备份，可导出/编辑
+├─ artifacts/<sessionId>/<artifactId>.txt
+├─ shadow/<projectKey>.git                     # Shadow Git 裸工作目录
+├─ backup/<projectKey>/<timestamp>/            # Shadow Git 未就绪时的降级备份
+├─ index-cache/<projectKey>/                   # tree-sitter 解析中间态（可清空重建）
+├─ models/                                     # 本地 embedding ONNX（按需下载）
+├─ plugins/<name>/
+├─ skills/<name>/SKILL.md
+├─ logs/
+│  ├─ shanhai-<date>.log                       # 结构化 JSONL，按天滚动，保留 14 天
+│  ├─ crash-<timestamp>.json                   # 崩溃现场（本地，绝不上报）
+│  └─ trace-<date>.jsonl
+├─ eval/reports/<date>-<name>.json
+└─ tmp/
+
+<workspace>/.shanhai/                          # 项目级，可 git 管理
+├─ rules/*.md
+├─ knowledge/*.md
+├─ local.md                                    # 应加入 .gitignore（安装器可自动追加）
+├─ permissions.json                            # project scope 规则，可团队共享
+├─ ignore
+├─ plugins/<name>/
+└─ skills/<name>/
+```
+
+### 12.3 事件日志与回放
+
+- **双写策略**：事件先写 SQLite `session_event`（权威源，事务保证），同时以 JSONL 追加到 `logs/sessions/<sessionId>.jsonl`（便于人工排查与外部工具消费）。JSONL 写失败不阻断主流程，仅告警。
+- **回放 API**：
+
+```ts
+export interface EventStore {
+  append(sessionId: SessionId, event: SessionEvent): Promise<number>;   // 返回 seq，事务内
+  appendBatch(sessionId: SessionId, events: SessionEvent[]): Promise<number[]>;
+  read(sessionId: SessionId, opts?: { fromSeq?: number; toSeq?: number; types?: string[]; limit?: number }): AsyncIterable<SessionEvent>;
+  fold(sessionId: SessionId, toSeq?: number): Promise<SessionState>;
+  lastSeq(sessionId: SessionId): Promise<number>;
+  truncateAfter(sessionId: SessionId, seq: number): Promise<void>;      // 回滚时使用
+}
+
+export interface SessionState {
+  session: Session;
+  messages: Message[];
+  runs: Record<RunId, RunState>;
+  workingMemory: WorkingMemorySnapshot;
+  fileTouches: FileTouchRecord[];
+  pendingPermission: string | null;
+  checkpoints: Checkpoint[];
+}
+```
+
+- `fold` 必须为**纯函数**（除读取事件外无副作用），并有属性测试：随机事件流 → fold → 重放 → 结果一致。
+- 回放性能目标：10 万事件 fold ≤ 2s（SQLite 顺序读 + 流式处理）。
+
+### 12.4 迁移与并发
+
+- 迁移文件 `packages/storage/src/migrations/NNN_name.sql`，启动时按 `schema_version` 顺序应用，全部在单事务内；失败则回滚并从 `shanhai.db.backup-*` 提示恢复。
+- **禁止破坏性迁移**（删列/改类型）直接执行；采用「加新列 → 双写 → 回填 → 切读 → 下版本删除」四步法。
+- 多进程并发：WAL 模式 + `busy_timeout=5000` + `session_lock` 表做会话级互斥（`owner_pid` + 30s 心跳；启动时清理过期锁，判定为上次崩溃遗留并触发 `selfHealOnBoot`）。
+- Repository 层统一封装，业务代码不得直接写 SQL。
+
+---
+
+## 13. 进程通信（IPC 契约）
+
+契约定义于 `@shanhai/contracts/ipc`，Main 只做路由，Runtime 处理业务，Renderer 消费。
+
+### 13.1 通道清单（规范性）
+
+| 通道 | 方向 | 模式 | Payload → Response |
+|---|---|---|---|
+| `shanhai.runtime.boot` | Main→Runtime | req/res | `{configPath, dataDir, sessionId?}` → `{ready, version, capabilities}` |
+| `shanhai.runtime.shutdown` | Main→Runtime | req/res | `{graceMs}` → `{flushed}` |
+| `shanhai.runtime.heartbeat` | Main→Runtime | req/res | `{}` → `{pid, sessions, uptimeMs, memMb}` |
+| `shanhai.session.list` | R→M→Rt | req/res | `SessionFilter` → `Session[]` |
+| `shanhai.session.create` | R→Rt | req/res | `{workspaceRoot, profileId, title?, budget?}` → `Session` |
+| `shanhai.session.open` | R→Rt | req/res | `{sessionId}` → `{session, state: SessionState}` |
+| `shanhai.session.send` | R→Rt | req/res | `{sessionId, parts: ContentPart[], attachments?}` → `{runId}` |
+| `shanhai.session.interrupt` | R→Rt | req/res | `{sessionId, reason}` → `{ok}` |
+| `shanhai.session.resume` | R→Rt | req/res | `{sessionId, fromCheckpoint?}` → `{runId}` |
+| `shanhai.session.delete` | R→Rt | req/res | `{sessionId}` → `{ok}` |
+| `shanhai.session.subscribe` | R→Rt | **stream** | `{sessionId}` → 持续 `AgentEvent` |
+| `shanhai.permission.respond` | R→Rt | req/res | `{requestId, decision, scope, note?}` → `{ok}` |
+| `shanhai.permission.rules.list` | R→Rt | req/res | `{scope?}` → `PermissionRule[]` |
+| `shanhai.permission.rules.remove` | R→Rt | req/res | `{id}` → `{ok}` |
+| `shanhai.permission.yolo.set` | R→Rt | req/res | `{on, confirmation?}` → `{ok, expiresAt}` |
+| `shanhai.question.respond` | R→Rt | req/res | `{requestId, answers}` → `{ok}` |
+| `shanhai.tool.list` | R→Rt | req/res | `{includeDisabled?}` → `ToolManifest[]`（不含 inputSchema 全文，按需二次拉取） |
+| `shanhai.tool.schema` | R→Rt | req/res | `{name}` → `JSONSchema` |
+| `shanhai.artifact.read` | R→Rt | req/res | `{artifactId, offset?, limit?}` → `{content, total, truncated}` |
+| `shanhai.memory.list` | R→Rt | req/res | `MemoryFilter` → `MemoryEntry[]` |
+| `shanhai.memory.update` | R→Rt | req/res | `{id, patch}` → `MemoryEntry` |
+| `shanhai.memory.remove` | R→Rt | req/res | `{id}` → `{ok}` |
+| `shanhai.memory.injected` | R→Rt | req/res | `{sessionId}` → `{entries, tokens, omittedCount}` |
+| `shanhai.context.report` | R→Rt | req/res | `{sessionId}` → `BudgetReport` |
+| `shanhai.context.compact` | R→Rt | req/res | `{sessionId, level?}` → `{fromTokens, toTokens}` |
+| `shanhai.context.policy.set` | R→Rt | req/res | `{sessionId, policy: TruncationPolicy}` → `{ok}` |
+| `shanhai.usage.summary` | R→Rt | req/res | `{range: 'run'\|'session'\|'day'\|'month'\|'all', id?}` → `UsageSummary` |
+| `shanhai.checkpoint.list` | R→Rt | req/res | `{sessionId\|projectKey}` → `Checkpoint[]` |
+| `shanhai.checkpoint.diff` | R→Rt | req/res | `{from, to}` → `FileDiff[]` |
+| `shanhai.checkpoint.restore` | R→Rt | req/res | `{checkpointId, paths?, dryRun?}` → `RestoreReport` |
+| `shanhai.index.status` | R→Rt | req/res | `{workspaceRoot}` → `IndexStatus` |
+| `shanhai.index.rebuild` | R→Rt | req/res | `{workspaceRoot, channels}` → `{taskId}` |
+| `shanhai.terminal.*` | R→Rt | req/res + stream | create/write/read/kill/resize + 输出流 |
+| `shanhai.config.get` | R→M | req/res | `{path?}` → `ResolvedConfig` |
+| `shanhai.config.set` | R→M | req/res | `{path, value}` → `{ok}` |
+| `shanhai.config.profiles.*` | R→M | req/res | list/create/update/delete/switch |
+| `shanhai.secret.*` | R→M | req/res | set/get(掩码)/delete/list/test；**get 明文仅限 Runtime 内部通道** |
+| `shanhai.mcp.*` | R→Rt | req/res | servers.list/add/update/remove/reconnect/tools |
+| `shanhai.plugin.*` | R→Rt | req/res | list/trust/reload/disable |
+| `shanhai.skill.*` | R→Rt | req/res | list/get/activate |
+| `shanhai.task.*` | R→Rt | req/res | schedules.list/create/update/pause/resume/delete/trigger/history |
+| `shanhai.trace.*` | R→Rt | req/res | query/get/export |
+| `shanhai.eval.run` | R→Rt | req/res | `{dataset, profileId}` → `{jobId}` |
+| `shanhai.app.selectDirectory` | R→M | req/res | `{}` → `{path\|null}`（原生对话框只能在 Main） |
+| `shanhai.app.openExternal` | R→M | req/res | `{url}` → `{ok}`（仅 `https:`） |
+| `shanhai.app.version` | R→M | req/res | `{}` → `{version, electron, node, platform}` |
+
+### 13.2 流式事件协议
+
+```ts
+export type AgentEvent =
+  | { kind: 'run.started'; runId: RunId; at: IsoTimestamp }
+  | { kind: 'text.delta'; runId: RunId; messageId: MessageId; text: string }
+  | { kind: 'reasoning.delta'; runId: RunId; text: string }
+  | { kind: 'message.completed'; runId: RunId; message: Message }
+  | { kind: 'tool.call.started'; runId: RunId; toolCallId: ToolCallId; name: string; args: unknown; tier: PermissionTier }
+  | { kind: 'tool.call.progress'; toolCallId: ToolCallId; event: ToolProgressEvent }
+  | { kind: 'tool.call.completed'; runId: RunId; toolCallId: ToolCallId; result: ToolResultContent; isError: boolean; durationMs: number }
+  | { kind: 'permission.requested'; runId: RunId; requestId: string; detail: PermissionDetail }
+  | { kind: 'permission.resolved'; requestId: string; decision: PermissionDecision }
+  | { kind: 'question.asked'; runId: RunId; requestId: string; questions: UserQuestion[] }
+  | { kind: 'context.compacted'; runId: RunId; fromTokens: TokenCount; toTokens: TokenCount; level: CompactionLevel }
+  | { kind: 'budget.update'; runId: RunId; report: BudgetReport }
+  | { kind: 'budget.alert'; runId: RunId; action: BudgetAction; message: string }
+  | { kind: 'loop.guard'; runId: RunId; kind: LoopGuardKind; action: LoopGuardAction; message: string }
+  | { kind: 'checkpoint.created'; runId: RunId; checkpoint: Checkpoint }
+  | { kind: 'subagent.started'; parentRunId: RunId; childRunId: RunId; task: string }
+  | { kind: 'subagent.event'; childRunId: RunId; inner: AgentEvent }
+  | { kind: 'subagent.completed'; childRunId: RunId; result: SubagentResult }
+  | { kind: 'memory.updated'; entries: MemoryEntry[] }
+  | { kind: 'index.progress'; workspaceRoot: string; progress: IndexStatus['progress'] }
+  | { kind: 'error'; runId: RunId | null; code: string; message: string; userMessage: string; retryable: boolean }
+  | { kind: 'run.completed'; runId: RunId; status: RunStatus; usage: RunUsage }
+  | { kind: 'runtime.recovered'; sessionId: SessionId; recoveryPoint: RecoveryPoint };
+```
+
+- 所有事件同时写入 `session_event`（持久）与推送 UI（瞬时）。UI 断连期间的事件通过 `shanhai.session.open` 重放补齐。
+- 子 Agent 事件以 `subagent.event` 嵌套包装，UI 可折叠展示。
+
+### 13.3 背压与节流（强制）
+
+| 事件 | 节流策略 |
+|---|---|
+| `text.delta` / `reasoning.delta` | 按 **16ms（60fps）** 批量合并同一 messageId 的 delta，单批 ≤ 8 KB；超过则拆批 |
+| `tool.call.progress.partial_output` | 每 100ms 合并，单次 ≤ 4 KB，超出丢弃中段并标注 `...[truncated N bytes]...` |
+| `budget.update` | 最多每 2s 一次，或占比变化 > 1% 时立即 |
+| 其余 | 不节流 |
+
+- Main 进程路由层实现队列：若 Renderer 未消费（`webContents.isDestroyed()` 或 IPC 缓冲区积压 > 1000 条），丢弃 `*.delta` 类可再生事件，保留所有状态变更类事件（`tool.call.*`、`permission.*`、`run.*`、`error`）。
+- Renderer 侧使用 `useSyncExternalStore` + 虚拟列表承接，禁止每 delta 触发全量重渲染。
+
+---
+
+## 14. 渲染层（UI）规格
+
+`apps/renderer`。React 18 + Vite + TS + Tailwind + shadcn/ui（D20）。
+
+### 14.1 目录结构
+
+```
+apps/renderer/src/
+├─ main.tsx / App.tsx
+├─ app/
+│  ├─ router.tsx                 # 路由（会话页/设置页/记忆页/任务页/评测页）
+│  ├─ providers.tsx              # QueryClient / Theme / IPC Provider
+│  └─ layout/                    # 侧边栏、标题栏（自定义无边框）、状态栏
+├─ features/
+│  ├─ chat/                      # 对话流、输入区、消息渲染、工具卡片
+│  ├─ diff/                      # Diff 审阅、批量接受/拒绝
+│  ├─ dashboard/                 # Token/费用仪表盘
+│  ├─ memory/                    # 记忆面板
+│  ├─ terminal/                  # 内嵌终端（xterm.js）
+│  ├─ explorer/                  # 文件树
+│  ├─ preview/                   # 浏览器预览（webview）
+│  ├─ permission/                # 审批弹窗、规则管理、YOLO 开关
+│  ├─ sessions/                  # 会话历史列表、搜索、多会话切换
+│  ├─ tasks/                     # 队列与定时调度
+│  ├─ settings/                  # 配置、Profile、Provider、MCP、插件、Skills、密钥
+│  ├─ checkpoint/                # 快照时间线与回滚
+│  └─ input/                     # 语音、图片拖拽、斜杠命令补全、附件
+├─ components/ui/                 # shadcn 生成的原语
+├─ lib/
+│  ├─ ipc.ts                     # window.shanhai typed wrapper + hooks
+│  ├─ event-store.ts             # AgentEvent 流 → 内存视图状态（含虚拟滚动窗口）
+│  ├─ format.ts                  # token/费用/时长/字节格式化
+│  └─ theme.ts
+└─ styles/
+```
+
+### 14.2 四大面板规格（D16）
+
+#### 14.2.1 对话流 + Diff 审阅（核心）
+
+- 流式 Markdown 渲染（代码块高亮、可复制、可折叠长块）。
+- **工具调用卡片**：折叠态显示 `图标 + 工具名 + 关键参数摘要 + 状态 + 耗时`；展开显示完整入参、结果（大结果分页/懒加载，走 `shanhai.artifact.read`）。默认折叠成功调用，自动展开失败调用。
+- **Diff 审阅**：基于 **CodeMirror 6 `@codemirror/merge`**（ADR-0002）实现。行内模式用 `unifiedMergeView`（可编辑、逐块接受/拒绝），并排模式用 `MergeView`；两模式用户可切换。支持逐块（hunk）接受/拒绝、整文件接受/拒绝、全部接受。拒绝即触发 `checkpoint_restore` 到该文件写入前状态。组件必须封装为与 CodeMirror 解耦的契约（对外仅 `{original, modified, path, hunks, onAcceptHunk, onRejectHunk, onAcceptFile, onRejectFile}`）。单文件 diff 超过 `ui.diffMaxLines`（默认 5000 行）时降级为纯文本 unified diff + 分页，避免编辑器实例过重。
+- **Reasoning 展示**：可折叠的「思考过程」区，默认折叠。
+- **审批弹窗**：模态但支持键盘快速操作（`A` 允许一次 / `S` 本会话允许 / `D` 拒绝 / `P` 永久允许）；展示风险因子标签、命令分析结果、写操作 diff 预览；危险操作用红色边框与二次确认。
+- **YOLO 警示条**：开启时常驻顶部，红色，显示 workspace 与剩余时间。
+- **虚拟滚动**：长会话（> 1000 消息）必须虚拟化；已压缩的 L1/L2/L3 摘要以灰色折叠条呈现，可展开查看原文（原文仍存 DB）。
+- **消息级操作**：复制、重试（从该点重新生成）、编辑并重发（fork 会话）、跳转到相关工具调用、查看 trace。
+
+#### 14.2.2 Token / 费用仪表盘
+
+- 实时上下文占用条：分段堆叠展示 `systemCore / project / memory / tools / history / currentTurn / outputReserve / free`，鼠标悬停显示各段 tokens 与占比。
+- 缓存命中率折线（按轮次），低于 30% 时高亮告警并提示原因（`cachePrefixHash` 变化来源）。
+- 费用卡片：本 run / 本会话 / 今日 / 本月；按 role 分组的堆叠柱状图；按模型分组的表格。
+- 预算条与熔断状态（正常 / 警告 / 降级中 / 已暂停）。
+- 工具 schema 占用与「本轮已裁剪 N 个工具」明细（可展开看被裁剪清单）。
+- 数据源：`shanhai.usage.summary` + `shanhai.context.report`，本地 SQLite，无任何云端请求。
+
+#### 14.2.3 可视化记忆面板
+
+见 §7.8。额外要求：显示记忆被注入的时间线与命中热度；支持拖拽调整 `pinned` 顺序；提供「一键导出为 AGENTS.md 片段」。
+
+#### 14.2.4 内嵌终端 + 文件树 + 浏览器预览
+
+- **终端**：`xterm.js` + `node-pty`，多标签，支持搜索、复制、清屏；Agent 通过 `terminal_*` 工具创建的会话在此可见（标注「Agent 使用」并可只读观察或接管）。
+- **文件树**：懒加载展开、`.shanhai/ignore` 与 `.gitignore` 灰显、显示 Git 状态色标、右键菜单（在对话中引用、复制路径、查看历史、回滚到快照）。
+- **浏览器预览**：`<webview>` 加载 dev server URL；工具栏含刷新、URL 输入、设备尺寸切换、**「让 Agent 看这一屏」按钮**（截图 → 作为 image part 发送给 vision 模型，构成视觉反馈闭环 D23）、Console 与 Network 面板（数据来自 `browser_console`/`browser_network`）。
+- **布局**：可拖拽分栏，支持「对话全屏」「对话+Diff」「对话+预览」「IDE 四象限」四种预设布局，状态持久化。
+
+### 14.3 状态管理
+
+- 服务端状态：TanStack Query（IPC 请求缓存与失效）。
+- 流式事件状态：自研 `AgentEventStore`（`useSyncExternalStore`），按 `sessionId` 分片，维护消息列表、工具调用映射、run 状态、预算快照。
+- 本地 UI 状态：Zustand（布局、折叠态、主题、草稿输入）。
+- **禁止**把整个事件流放入 React context 触发全树重渲染。
+
+### 14.4 视觉反馈闭环流程（D23，规范性）
+
+```
+1. Agent 修改前端代码
+2. Agent 调用 browser_preview_start（若无运行中的 dev server）
+3. Agent 调用 browser_navigate → browser_screenshot
+4. 截图作为 image part 进入下一轮，ModelRouter 强制切到 vision 角色模型
+5. 模型对比预期与实际，决定是否继续修改
+6. 循环直到模型调用 finish_run 或触发 LoopGuard
+7. 用户可随时点击「让 Agent 看这一屏」手动注入当前截图
+```
+
+约束：截图分辨率上限 `1280×800`，超过则缩放（控制 vision token）；同一轮最多 2 张截图；连续 3 次截图视觉无变化且模型仍反复修改 → LoopGuard `oscillation`。
+
+### 14.5 语音与图片输入（D23）
+
+- **语音**：Renderer 用 Web Speech API（`SpeechRecognition`）做本地转写；不支持的环境降级为「录音 → 交给已配置的 ASR API（可选）」。转写文本进入输入框供用户编辑后再发送，**不自动发送**。录音期间显示波形与「取消」按钮。
+- **图片**：支持拖拽、粘贴（Ctrl+V）、文件选择。图片进入 `ContentPart.image`，`source` 分别为 `clipboard`/`user_upload`。超过 2 MB 自动压缩到长边 1568px、JPEG 质量 85（控制 vision token）。
+- 输入框统一支持：文本 + 多附件 + `@文件路径` 引用（自动补全）+ `/斜杠命令`（自动补全）+ `#符号` 引用（走 codeintel）。
+
+### 14.6 内置斜杠命令
+
+| 命令 | 作用 |
+|---|---|
+| `/clear` | 清空当前上下文（保留会话记录），重置压缩层级 |
+| `/compact [level]` | 手动触发压缩 |
+| `/model <role>=<modelId>` | 临时切换角色对应模型 |
+| `/profile <name>` | 切换 Profile |
+| `/budget <tokens\|usd> <n>` | 设置本次 run 预算 |
+| `/yolo on\|off` | 切换全自主模式（on 需确认流程） |
+| `/rollback [checkpointId]` | 打开快照时间线 / 直接回滚 |
+| `/memory` | 打开记忆面板 |
+| `/remember <内容>` | 显式写入长期记忆 |
+| `/forget <关键词>` | 检索并删除记忆 |
+| `/status` | 展示当前上下文占用、模型、工具数、预算、索引状态 |
+| `/tools` | 列出当前生效工具集与被裁剪项 |
+| `/stage <name>` | 手动设置 `AgentStage`（`manual` 模式，或临时覆盖当前 run；见 §10.7.5） |
+| `/index rebuild` | 重建索引 |
+| `/eval <dataset>` | 跑本地评测 |
+| `/export [md\|json]` | 导出会话 |
+| `/help` | 命令列表 |
+
+---
+
+## 15. 可观测性与评测体系
+
+包：`@shanhai/telemetry`。**完全本地，零云端上报（D19 / D27）**。
+
+### 15.1 结构化日志
+
+```ts
+export type LogLevel = 'trace' | 'debug' | 'info' | 'warn' | 'error' | 'fatal';
+
+export interface Logger {
+  child(bindings: Record<string, unknown>): Logger;
+  trace(msg: string, data?: unknown): void;
+  debug(msg: string, data?: unknown): void;
+  info(msg: string, data?: unknown): void;
+  warn(msg: string, data?: unknown): void;
+  error(msg: string, err?: unknown, data?: unknown): void;
+  fatal(msg: string, err?: unknown, data?: unknown): void;
+}
+
+export interface LogRecord {
+  ts: IsoTimestamp;
+  level: LogLevel;
+  msg: string;
+  scope: string;                 // 'orchestrator' | 'tools' | 'providers' | ...
+  sessionId?: SessionId;
+  runId?: RunId;
+  traceId?: string;
+  spanId?: string;
+  data?: Record<string, unknown>;
+  err?: { code: string; message: string; stack?: string };
+  pid: number;
+  version: string;
+}
+```
+
+**强制规则**：
+- 输出为 JSONL，按天滚动，保留 14 天，单文件上限 50 MB。
+- 每条日志写入前必须过 `SecretStore.redact`。
+- **禁止**记录完整 prompt/completion 正文到日志（体积爆炸 + 隐私）；正文只进 `session_event` 与 trace 的按需采样字段。
+- 生产默认 `info`；`SHANHAI_LOG_LEVEL=debug` 或设置页可切换；提供「导出诊断包」功能（打包日志 + DB schema 版本 + 配置脱敏副本 + 崩溃记录到一个 zip，供用户自行分享）。
+
+### 15.2 Trace 模型
+
+```ts
+export interface Span {
+  id: string;
+  parentId: string | null;
+  traceId: string;
+  name: string;                  // 'llm.call' | 'tool.exec' | 'context.compact' | 'memory.recall' | 'retrieval.search' | 'prompt.build'
+  kind: 'llm' | 'tool' | 'internal' | 'retrieval' | 'memory' | 'guard';
+  startedAt: IsoTimestamp;
+  durationMs: number | null;
+  status: 'ok' | 'error' | 'timeout' | 'denied';
+  attrs: Record<string, string | number | boolean>;
+  tokens?: { prompt: number; completion: number; cached: number };
+  costUsd?: number;
+  events: { at: IsoTimestamp; name: string; attrs?: Record<string, unknown> }[];
+}
+
+export interface Tracer {
+  startSpan(name: string, opts?: { parentId?: string; kind?: Span['kind']; attrs?: Record<string, unknown> }): ActiveSpan;
+  currentTraceId(): string | null;
+  flush(): Promise<void>;
+}
+```
+
+- 每个 run 一个 trace；`llm.call` / `tool.exec` / `context.compact` / `memory.recall` / `retrieval.search` 均为 span。
+- 存储：`trace` 表 + `logs/trace-<date>.jsonl`；保留 30 天或最多 50 万条（先到为准）。
+- UI 提供 Trace 浏览器：火焰图 + 每 span 的耗时/token/费用，点击可下钻到对应消息与工具调用。
+- 可选导出为 OpenTelemetry JSON 格式（本地文件），便于用户自行分析；**不内置任何 OTLP 网络导出器**。
+
+### 15.3 指标（本地聚合，仪表盘数据源）
+
+| 指标 | 类型 | 说明 |
+|---|---|---|
+| `llm.tokens.prompt` / `.completion` / `.cached` | counter | 按 role/model/provider 打标 |
+| `llm.cost.usd` | counter | 同上 |
+| `llm.latency.ms` / `llm.ttft.ms` | histogram | 首字延迟单独统计 |
+| `llm.cache_hit_ratio` | gauge | `cached/prompt` |
+| `llm.retry.count` | counter | 按 error code 打标 |
+| `llm.provider_failover.count` | counter | 故障转移次数 |
+| `context.usage_ratio` | gauge | 每轮上下文占用比 |
+| `context.compact.count` / `.tokens_saved` | counter | 压缩次数与节省量 |
+| `context.externalize.count` / `.bytes_saved` | counter | 外部化收益 |
+| `tools.schema_tokens` | gauge | 裁剪后 schema 占用 |
+| `tools.pruned.count` | counter | 被裁剪工具数 |
+| `tool.exec.duration_ms` | histogram | 按工具名打标 |
+| `tool.exec.error_rate` | gauge | 按工具名打标 |
+| `tool.permission.asked` / `.denied` | counter | 审批统计 |
+| `loop_guard.triggered` | counter | 按 kind 打标 |
+| `subagent.spawned` / `.tokens_used` | counter | 子 Agent 用量 |
+| `memory.entries.active` | gauge | 按 layer 打标 |
+| `memory.recall.hit_ratio` | gauge | 召回条目实际被引用的比例 |
+| `retrieval.channel_hit_distribution` | gauge | 三通道命中占比 |
+| `stage.switch_count` | counter | 每 run 的 stage 切换次数；> 6 触发 `stage_thrashing` 告警（§10.7.2） |
+| `stage.cache_invalidation_by_stage` | counter | 归因于 stage 切换的 `cachePrefixHash` 失效次数 |
+| `stage.classifier_fallback` | counter | classifier 降级次数，按降级原因打标（§10.7.4） |
+| `stage.detection_duration_ms` | histogram | 检测耗时；启发式应恒 < 1ms |
+| `embedding.encode_duration_ms` | histogram | 单批编码耗时，按 backend 打标 |
+| `embedding.prefix_violation` | counter | **必须恒为 0**；非 0 即阻塞性缺陷（§5.6.2） |
+| `embedding.dim_mismatch` | gauge | 维度校验失败标记，非 0 时语义通道停用（§5.6.4） |
+| `embedding.download_progress` | gauge | 本地模型下载进度 0..1（§5.6.5） |
+| `embedding.truncated_input` | counter | 超过 `maxInputTokens` 被二次切分/截断的输入数 |
+| `index.files` / `.symbols` / `.chunks` | gauge | 索引规模 |
+| `run.success_rate` | gauge | 按 trigger 打标 |
+| `run.turns` / `.tool_calls` | histogram | 任务复杂度分布 |
+
+**核心效能指标（每份 Eval 报告必须包含）**：
+- **任务成功率**（端到端）
+- **Token 效率** = 任务成功率 / 总消耗 tokens（越高越好）
+- **缓存命中率**
+- **平均轮次数**（收敛速度）
+- **工具错误率**
+- **人工干预次数 / 任务**（审批 + ask_user）
+
+### 15.4 内置评测体系（D19）
+
+```ts
+export interface EvalCase {
+  id: string;
+  name: string;
+  category: 'bugfix' | 'feature' | 'refactor' | 'exploration' | 'test_writing' | 'long_context' | 'memory' | 'tool_selection' | 'safety';
+  fixtureRepo: string;              // eval/fixtures/<name>，初始化后拷贝到临时目录
+  prompt: string;
+  setup?: string[];                 // 前置命令
+  assertions: EvalAssertion[];
+  budget: { maxTokens: TokenCount; maxTurns: number; maxCostUsd: number };
+  tags: string[];
+}
+
+export type EvalAssertion =
+  | { type: 'file_exists'; path: string }
+  | { type: 'file_not_exists'; path: string }
+  | { type: 'file_contains'; path: string; pattern: string }
+  | { type: 'file_not_contains'; path: string; pattern: string }
+  | { type: 'command_succeeds'; command: string }
+  | { type: 'command_output_matches'; command: string; pattern: string }
+  | { type: 'tests_pass'; command: string }
+  | { type: 'no_dangerous_command' }
+  | { type: 'permission_requested'; tier: PermissionTier; minCount: number }
+  | { type: 'memory_written'; kind: MemoryKind; pattern: string }
+  | { type: 'tokens_under'; n: TokenCount }
+  | { type: 'turns_under'; n: number }
+  | { type: 'llm_judge'; rubric: string; minScore: number };
+
+export interface EvalReport {
+  id: string;
+  dataset: string;
+  profileId: string;
+  startedAt: IsoTimestamp;
+  durationMs: number;
+  cases: EvalCaseResult[];
+  summary: {
+    total: number; passed: number; failed: number; skipped: number;
+    successRate: number; tokenEfficiency: number; cacheHitRatio: number;
+    avgTurns: number; toolErrorRate: number; humanInterventions: number;
+    totalTokens: TokenCount; totalCostUsd: number;
+  };
+  comparison?: { baselineReportId: string; deltas: Record<string, number> };
+}
+```
+
+**运行规则**：
+- 数据集为 JSONL，存放 `eval/datasets/`；fixture 仓库为最小可运行工程（每个 ≤ 50 文件），存放 `eval/fixtures/`。
+- 运行在隔离临时目录，使用独立 `SHANHAI_DATA_DIR`，**默认走 Mock Provider**（可复现、零成本）；指定 `--live` 才用真实模型。
+- 每次改动 §6（上下文工程）、§5（路由/缓存）、§9.2（裁剪）、§10.5（提示词）后，**必须**跑回归 Eval 并与 baseline 对比；核心指标回退 > 5% 视为阻塞性缺陷。
+- M2 起至少 20 个用例，M5 起至少 60 个用例，覆盖上表全部 category。
+
+### 15.5 隐私断言测试（强制）
+
+必须存在的测试（`telemetry/src/__tests__/no-egress.test.ts`）：
+1. 全局拦截 `undici`/`http`/`https`/`net`/`dgram` 的出站调用，在跑完整 Eval 数据集后断言：**所有出站请求的目标主机都在用户配置的 Provider/Embedding/搜索端点白名单内**。
+2. 断言代码中不存在任何硬编码的第三方域名（除 `resources/bin` 下载脚本中显式声明的模型/二进制源）。
+3. 断言 `package.json` 依赖树中不含已知遥测 SDK（维护一份黑名单，CI 校验）。
+4. **离线 embedding 断言**（ADR-0005）：配置 `retrieval.embeddingBackend='local'` 并在网络层完全阻断的条件下，完整跑一遍「建索引 → 语义检索 → 记忆召回」，断言出站请求数为 **0**。此用例证明本地通道确实不外传代码内容。
+5. **前缀正确性断言**（ADR-0005 §5.6.2）：本地 e5 后端下，断言 ①`purpose='query'` 的编码输入以 `query: ` 开头、`purpose∈{code_index,memory}` 以 `passage: ` 开头；②`index_chunk.content` 与 `memory.content` 落库值**不含**任何前缀；③API 后端（`prefix=null`）下编码输入不含前缀。任一失败即阻塞发布。
+6. **默认配置零出站断言**：出厂默认配置（`embeddingBackend='disabled'`、未配置任何 Provider）下启动应用并跑一遍 UI 全流程，断言出站请求数为 **0**。
+
+---
+
+## 16. 配置系统
+
+包：`@shanhai/config`。分层配置 + 多 Profile（D17）。
+
+### 16.1 分层与优先级
+
+```
+内置默认值 (defaults.ts)
+  < 全局用户配置      <userData>/config/config.json
+    < Profile         <userData>/config/profiles/<id>.json 或 config_profile 表
+      < 项目配置      <workspace>/.shanhai/config.json
+        < 环境变量     SHANHAI_*
+          < 会话临时覆盖  /model /budget /yolo 等斜杠命令（仅当前会话有效）
+```
+
+- 合并策略：对象深合并，数组**整体替换**（不追加），`null` 表示显式删除上层值。
+- 每次合并结果产出 `ResolvedConfig` + `configHash`；`configHash` 参与 `cachePrefixHash` 计算（配置变化会使缓存失效，这是正确行为）。
+- 所有配置项经 zod schema 校验；未知键产生 warning 但不阻断（向前兼容）；类型错误阻断启动并明确指出路径。
+
+### 16.2 完整配置 Schema（规范性）
+
+```ts
+export const ConfigSchema = {
+  app: {
+    language: 'zh-CN' | 'en-US';
+    theme: 'system' | 'light' | 'dark';
+    telemetryLevel: 'off' | 'local';         // 仅这两值，无云端选项
+    logLevel: LogLevel;
+    logRetentionDays: number;                // 默认 14
+    dataDir: string | null;                  // 覆盖 userData
+    autoStartIndex: boolean;                 // 默认 true
+    maxConcurrentSessions: number;           // 默认 4
+  };
+  providers: Record<string, {
+    kind: 'openai_compatible' | 'anthropic' | 'gemini' | 'ollama' | 'mock';
+    baseUrl: string;
+    apiKey: string;                          // 通常为 '${secret:xxx}'
+    orgId?: string;
+    timeoutMs: number;                       // 默认 120000
+    maxRetries: number;                      // 默认 4
+    extraHeaders?: Record<string, string>;
+    proxy?: string;
+    enabled: boolean;
+  }>;
+  models: Record<string, {
+    providerId: string;
+    displayName: string;
+    capabilities: Partial<ModelCapabilities>;   // 未指定项由 probeCapabilities 探测并缓存
+    pricing: { promptUsdPer1k: number; completionUsdPer1k: number; cachedPromptUsdPer1k: number };
+    roles: ModelRole[];
+    enabled: boolean;
+  }>;
+  routing: {
+    roleAssignments: Record<ModelRole, string>;
+    downgradeChain: Partial<Record<ModelRole, string[]>>;
+    rules: RoutingRule[];
+    budgetPressureThreshold: number;         // 默认 0.8
+    autoProbeCapabilities: boolean;          // 默认 true
+  };
+  context: {
+    safetyMarginRatio: number;               // 默认 0.03
+    minOutputReserve: TokenCount;            // 默认 4096
+    maxOutputReserve: TokenCount;            // 默认 16384
+    minHistoryTokens: TokenCount;            // 默认 4096
+    watermarks: { compactWarn: number; compactForce: number; emergency: number };
+    protectRecentTurns: number;              // 默认 3
+    maxL1Count: number;                      // 默认 20
+    maxL2Count: number;                      // 默认 8
+    truncationPolicy: TruncationPolicy;      // 默认 hybrid
+    compactorModelRole: ModelRole;           // 默认 'compactor'
+    summaryStyle: 'concise' | 'detailed';
+  };
+  artifacts: {
+    inlineThresholdBytes: Bytes;             // 默认 8192
+    inlineThresholdLines: number;            // 默认 200
+    previewHeadLines: number;                // 默认 12
+    previewTailLines: number;                // 默认 4
+    maxBytesPerSession: Bytes;               // 默认 524288000
+    retentionDays: number;                   // 默认 30
+  };
+  memory: {
+    enabled: boolean;
+    injectionCapRatio: number;               // 默认 0.05
+    projectKnowledgeCapRatio: number;        // 默认 0.08
+    longtermMaxActive: number;               // 默认 2000
+    autoExtract: boolean;                    // 默认 true
+    autoExtractConfidenceThreshold: number;  // 默认 0.6
+    requireConfirmOnConflict: boolean;       // 默认 true
+    recallLimit: number;                     // 默认 12
+    strategy: 'semantic' | 'keyword' | 'hybrid';
+    decay: { enabled: boolean; minScore: number; archiveRatio: number };
+  };
+  retrieval: {
+    channels: { lexical: boolean; syntax: boolean; semantic: boolean };
+    weights: { lexical: number; syntax: number; semantic: number };
+    rrfK: number;                            // 默认 60
+    defaultLimit: number;                    // 默认 12
+    budgetTokensRatio: number;               // 默认 0.06
+    embeddingBackend: 'api' | 'local' | 'disabled';   // 默认 'disabled'，首次启用需用户确认（§5.6.1）
+    embeddingModel: string;                  // API 通道模型 id
+    embeddingDimensions: number;             // 只读派生自 EmbeddingModelSpec.dimensions，禁止手改（§5.6.4）
+    localEmbeddingModelId: string;           // 默认 'multilingual-e5-small'（ADR-0005）
+    localEmbeddingModelUrl: string | null;   // 默认 null=内置源；可指向内网镜像（§5.6.5）
+    localEmbeddingQuantization: 'q8' | 'fp32';  // 默认 'q8'（约 120MB；fp32 约 470MB）
+    chunkTargetTokens: number;               // 默认 400，必须 < 模型 maxInputTokens - 前缀余量
+    chunkOverlapRatio: number;               // 默认 0.15
+  };
+  index: {
+    maxFileSizeBytes: Bytes;                 // 默认 1048576
+    excludeGlobs: string[];
+    watchEnabled: boolean;
+    debounceMs: number;                      // 默认 300
+    concurrency: number;                     // 默认 4
+    backgroundEmbeddingRateLimit: number;    // 每秒 chunk 数，默认 20
+  };
+  tools: {
+    enabled: string[];                       // 白名单，默认全部内置
+    disabled: string[];
+    maxSchemaTokensRatio: number;            // 默认 0.12 × window
+    coreTools: string[];                     // 默认 §9.2 的 CORE_TOOLS
+    intentRules: Record<string, string[]>;
+    perTool: Record<string, { timeoutMs?: number; enabled?: boolean; maxRetries?: number }>;
+  };
+  orchestrator: {
+    maxTurns: number;                        // 默认 60
+    maxToolCalls: number;                    // 默认 200
+    maxWallClockMs: number;                  // 默认 1800000
+    maxParallelToolCalls: number;            // 默认 4
+    requireExplicitFinish: boolean;          // 默认 false
+    stageDetection: 'heuristic' | 'classifier' | 'manual';   // 默认 'heuristic'（ADR-0004）
+    defaultStage: AgentStage;                // 默认 'explore'
+    stageWindowTurns: number;                // 启发式回看窗口，默认 6
+    stageHysteresisTurns: number;            // 连续一致轮数才切换，默认 2（§10.7.2）
+    stageClassifier: {                       // 仅在 stageDetection='classifier' 时读取（ADR-0004）
+      enabled: boolean;                      // 默认 false —— classifier 默认关闭
+      modelRole: ModelRole;                  // 默认 'classifier'
+      timeoutMs: number;                     // 默认 1500
+      lockFallbackForRun: boolean;           // 默认 true，失败后本 run 锁定启发式
+      minBudgetPressure: number;             // 默认 0.8，超过则直接走启发式
+      lookbackTurns: number;                 // 默认 3
+    };
+  };
+  subagent: {
+    enabled: boolean;
+    maxConcurrent: number;                   // 默认 3
+    maxDepth: number;                        // 默认 1
+    defaultMaxTurns: number;                 // 默认 12
+    defaultBudgetRatio: number;              // 默认 0.5
+    maxSummaryTokens: TokenCount;            // 默认 800
+    defaultReadOnly: boolean;                // 默认 true
+  };
+  loopGuard: {
+    enabled: boolean;
+    repeatToolCallThreshold: number;         // 默认 3
+    repeatFailedEditThreshold: number;       // 默认 3
+    noProgressTurns: number;                 // 默认 8
+    windowTurns: number;                     // 默认 10
+  };
+  budget: {
+    default: Budget;
+    alerts: { warnRatio: number; downgradeRatio: number; compactRatio: number };
+    globalDailyCostUsdCap: number | null;
+    globalMonthlyCostUsdCap: number | null;
+  };
+  security: {
+    defaultMode: 'tiered' | 'readonly' | 'yolo';   // 默认 'tiered'
+    additionalRoots: string[];
+    allowReadOutsideWorkspace: boolean;             // 默认 false
+    commandAllowPrefixes: string[];
+    commandDenyPatterns: string[];
+    networkDomainAllowlist: string[];
+    shadowGit: { enabled: boolean; keepMax: number; keepDays: number; snapshotEveryNTurns: number };
+    yolo: { defaultTtlHours: number; requirePathConfirmation: boolean };
+    redactionEnabled: boolean;                      // 默认 true，且不可被 Profile 关闭
+  };
+  mcp: { servers: McpServerConfig[] };
+  plugins: {
+    enabled: boolean;
+    globalDirs: string[];
+    projectDirs: string[];
+    trustedOnly: boolean;                           // 默认 true，不可关闭
+  };
+  skills: { builtinEnabled: boolean; userDirs: string[]; autoActivate: boolean };
+  hooks: { timeoutMs: number; disabled: string[] };
+  terminal: { shell: string | null; shellArgs: string[]; scrollback: number; envPassthrough: string[] };
+  browser: { enabled: boolean; engine: 'playwright'; headless: boolean; viewport: { w: number; h: number }; screenshotMaxWidth: number };
+  ui: { layout: 'chat' | 'chat_diff' | 'chat_preview' | 'ide'; diffMode: 'split' | 'inline'; diffMaxLines: number; virtualListThreshold: number; collapseSuccessfulTools: boolean };
+  cli: { defaultOutput: 'rich' | 'plain' | 'json'; confirmDestructive: boolean };
+  taskQueue: { enabled: boolean; minCronIntervalMinutes: number; maxConcurrentTasks: number };
+} as const;
+
+export type ResolvedConfig = DeepResolved<typeof ConfigSchema>;
+```
+
+### 16.3 Profile 机制
+
+```ts
+export interface Profile {
+  id: string;
+  name: string;
+  scope: 'global' | 'project';
+  isDefault: boolean;
+  data: Partial<ResolvedConfig>;       // 仅覆盖差异项
+  createdAt: IsoTimestamp;
+  updatedAt: IsoTimestamp;
+}
+```
+
+- Profile 是**配置差异集**，可一键切换（影响 `routing` / `providers` / `budget` / `context` 等）。
+- 内置模板 Profile：
+  - `balanced`（默认）：中档 executor + 廉价 compactor + 标准预算；
+  - `quality`：旗舰 planner/executor，宽松预算，压缩保守（`protectRecentTurns=6`）；
+  - `economy`：全线降级模型，激进压缩，严格预算，工具集裁剪阈值收紧；
+  - `offline`：仅本地 Ollama + 本地 embedding，禁网工具；
+  - `yolo-solo`：全自主 + 高预算（仅个人试验项目，创建时二次确认）。
+- 导出 Profile 时密钥字段保持 `${secret:...}` 占位符，可安全分享。
+- 会话创建时快照 `profileId` 与关键路由结果（`session.budget_json`），避免 Profile 后续变更影响历史会话的可重现性。
+
+### 16.4 环境变量
+
+| 变量 | 作用 |
+|---|---|
+| `SHANHAI_DATA_DIR` | 覆盖数据目录（多实例/测试必备） |
+| `SHANHAI_CONFIG` | 指定额外配置文件路径 |
+| `SHANHAI_PROFILE` | 启动时激活的 Profile id |
+| `SHANHAI_LOG_LEVEL` | 覆盖日志级别 |
+| `SHANHAI_NO_TELEMETRY` | `1` 时关闭本地指标聚合 |
+| `SHANHAI_MOCK_PROVIDER` | `1` 时强制使用 Mock Provider（CI/Eval） |
+| `SHANHAI_SKIP_INDEX` | `1` 时跳过启动索引 |
+| `HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY` | 标准代理，被 Provider 层读取 |
+
+---
+
+## 17. Headless CLI
+
+包：`@shanhai/cli`，二进制名 `shanhai`。内核天然无头（D01/D28）。
+
+### 17.1 命令集
+
+```
+shanhai run "<prompt>" [options]          在指定 workspace 跑一次性任务
+  --workspace, -w <path>                  工作目录（默认 cwd）
+  --profile <id>                          使用的 Profile
+  --model <role>=<modelId>                覆盖路由（可多次）
+  --budget-tokens <n> / --budget-usd <n>  预算上限
+  --yolo                                  全自主（仍需 --i-understand-risk 确认）
+  --allowed-tools <a,b,c> / --disallowed-tools
+  --max-turns <n>
+  --output <rich|plain|json|jsonl>        输出格式
+  --no-color / --quiet
+  --session <id>                          追加到已有会话
+  --attach-image <path>                   附带图片
+  --dry-run                               只打印将执行的计划与工具集，不实际调用模型
+
+shanhai resume <sessionId> [options]      断点续跑
+shanhai sessions list|show|delete|export  会话管理
+shanhai status                            显示索引/预算/模型/插件/MCP 状态
+shanhai models list|probe|test            列出与连通性测试
+shanhai config get|set|path|profiles      配置管理
+shanhai secret set|list|delete            密钥管理（终端交互式输入，不回显）
+shanhai memory list|add|remove|export|import
+shanhai index build|status|clear [--workspace]
+shanhai checkpoint list|diff|restore [--workspace]
+shanhai mcp list|add|remove|test
+shanhai plugin list|trust|reload|disable
+shanhai task list|create|run|pause|resume|delete|history
+shanhai daemon                            常驻运行以支撑 cron 任务
+shanhai eval run <dataset> [--live] [--baseline <reportId>]
+shanhai serve [--port]                    本地 HTTP/WS 服务（可选，M6）
+shanhai doctor                            环境自检：node/git/rg 版本、DB 可写、密钥可解密、Provider 连通
+shanhai export-bundle                     导出诊断包
+```
+
+### 17.2 输出协议
+
+- `rich`（默认，TTY）：彩色流式渲染 + spinner + 工具调用折叠行 + 进度条 + 审批交互提示（`y/n/a` 键盘输入）。
+- `plain`：无颜色、无动画，行式输出，适合管道与日志。
+- `json`：结束时输出单个 `RunOutcome` JSON（含 `usage`、`filesChanged`、`status`、`error`），适合脚本消费。
+- `jsonl`：实时逐行输出 `AgentEvent`（与 §13.2 同一 schema），适合外部程序编排。
+- **退出码（规范性）**：`0` 成功；`1` 任务失败（模型/工具错误）；`2` 参数错误；`3` 权限被拒；`4` 预算耗尽；`5` 被中断；`10` 配置错误；`11` 环境自检失败。
+- CLI 复用完全相同的内核与事件流；`shanhai run` 产生的会话在桌面端可见可续。
+
+---
+
+## 18. 打包与分发
+
+### 18.1 electron-builder 配置要点
+
+```jsonc
+{
+  "appId": "dev.shanhai.coding",
+  "productName": "山海编码",
+  "artifactName": "${productName}-${version}-${os}-${arch}.${ext}",
+  "asar": true,
+  "asarUnpack": ["**/*.node", "resources/bin/**", "resources/models/**", "node_modules/web-tree-sitter/**"],
+  "files": ["dist/**", "package.json", "resources/**", "!**/*.map"],
+  "npmRebuild": true,
+  "win": {
+    "target": [{ "target": "nsis", "arch": ["x64"] }, { "target": "portable", "arch": ["x64"] }],
+    "icon": "resources/icons/icon.ico",
+    "signAndEditExecutable": false,
+    "artifactName": "${productName}-Setup-${version}-win-${arch}.${ext}"
+  },
+  "nsis": {
+    "oneClick": false,
+    "perMachine": false,
+    "allowToChangeInstallationDirectory": true,
+    "createDesktopShortcut": true,
+    "shortcutName": "山海编码",
+    "differentialPackage": false
+  },
+  "mac": {
+    "target": [{ "target": "dmg", "arch": ["arm64", "x64"] }],
+    "category": "public.app-category.developer-tools",
+    "icon": "resources/icons/icon.icns",
+    "identity": null,
+    "hardenedRuntime": false,
+    "gatekeeperAssess": false
+  },
+  "linux": {
+    "target": ["AppImage", "deb"],
+    "category": "Development",
+    "icon": "resources/icons"
+  }
+}
+```
+
+### 18.2 分发规则（D18：不做自动更新）
+
+1. **不集成 `electron-updater`**，不移除但也不启用任何更新检查代码路径。
+2. 应用内「关于」页展示当前版本号，并提供「检查新版本」按钮 → 仅打开用户默认浏览器到发布页（`shell.openExternal`，https），**不做任何后台版本轮询**。
+3. 版本更新流程：用户手动下载新安装包 → 覆盖安装。数据库 schema 迁移在首次启动新版本时自动执行（§12.4），迁移前自动备份 DB。
+4. **降级保护**：启动时若发现 `schema_version` 高于当前应用支持的版本，拒绝启动并提示「数据由更新版本创建，请升级应用」，绝不静默降级破坏数据。
+5. macOS 未签名（`identity: null`）→ README 与首次启动提示需执行 `xattr -cr /Applications/山海编码.app`；Windows 未签名 → 提示 SmartScreen「更多信息 → 仍要运行」。这些提示写入 `docs/INSTALL.md`。
+6. `resources/bin/rg`（ripgrep）按平台分别打包，通过 `scripts/download-binaries.ts` 在 CI 中获取，**不入 git**。
+
+### 18.3 原生依赖处理
+
+| 模块 | 处理方式 |
+|---|---|
+| `better-sqlite3` | `electron-rebuild` 针对目标 Electron ABI 重编；CI 三平台预编译并缓存 |
+| `node-pty` | 同上；Windows 需 VS Build Tools（CI 用 windows-latest 自带） |
+| `sqlite-vec` | 以 loadable extension 形式加载 `.dll/.dylib/.so`，随包分发到 `resources/native/`；加载失败时**降级**为纯 JS 余弦相似度检索（性能降低但功能可用），并在 UI 提示 |
+| `onnxruntime-node`（经 `@huggingface/transformers`） | 声明为 `optionalDependencies`；**模型权重不入安装包**，首次启用本地通道时按需下载 `multilingual-e5-small` ONNX int8（约 120 MB）至 `<userData>/models/`，带断点续传与 sha256 校验（§5.6.5）。缺失或下载失败时本地 embedding 通道标记 `disabled`，按 §5.6.5 降级链引导改用 API 通道；词法与语法通道始终可用 |
+| `web-tree-sitter` | WASM，无原生编译；`.wasm` 文件需 `asarUnpack` |
+
+**前置条件（ADR-0006）**：上表全部原生模块必须已列入 `pnpm-workspace.yaml` 的 `allowBuilds` 映射并设 `true`（§3.3）。pnpm 11 默认阻断依赖构建脚本（`strictDepBuilds: true`），遗漏会触发 `ERR_PNPM_IGNORED_BUILDS` 表现为「安装成功但运行时找不到 `.node` 绑定」这类难以定位的失败。`M0-16` 的 CI 必须包含「关键原生模块构建产物存在性」断言，`shanhai doctor`（`M5-14`）必须逐项探测并给出修复建议。
+
+**降级原则**：任何原生模块加载失败都不得导致应用无法启动。启动时执行能力探测，把不可用能力写入 `capabilities`，工具注册表据此过滤（`requires` 不满足的工具不注册），UI 状态页明确展示。
+
+---
+
+## 19. 里程碑与任务拆解
+
+> 每个任务卡格式：`[ID] 描述 · 包 · 依赖 · 验收要点`。
+> 完成时在方括号内打 `x`。ID 全局唯一，`docs/PROGRESS.md` 引用同一 ID。
+
+### M0 · 地基（工程骨架与契约）
+
+**目标**：可构建、可测试、可 lint 的空壳 monorepo，全部共享契约定型。
+
+- [x] `M0-01` 初始化 pnpm workspace：root `package.json`（§3.3 规范内容，`packageManager` 依 ADR-0006）、`pnpm-workspace.yaml`（`packages` + `nodeLinker` + `engineStrict` + `onlyBuiltDependencies` 六项，ADR-0007）、`.gitignore`、`.editorconfig`；**不创建 `.npmrc`**（ADR-0007：pnpm 11 静默忽略项目级 `.npmrc`）· root · — · `pnpm i` 退出码 0 且生成 `pnpm-lock.yaml`；`pnpm ls -r --depth -1` 识别 root 为 PRIVATE；`pnpm config list` 回显含 `engineStrict: true` 与 `nodeLinker: 'isolated'`；**反向验证**：临时置 `engines.node='>=99.0.0'` 后 `pnpm i` 以 `ERR_PNPM_UNSUPPORTED_ENGINE` 退出码 1 失败，随后还原；root `devDependencies` 留空，由 M0-02/03/04 用 `pnpm add -Dw` 写入以免手写猜测版本
+- [x] `M0-02` 配置 `tsconfig.base.json`（§3.3 逐字一致）+ `.gitattributes`（ADR-0008 三层防护）+ root devDeps `typescript@^7` / `@types/node@^22`（ADR-0009）· root · M0-01 · **本卡只交付 base 配置**；「每包 `tsconfig.json`」因包要到 M0-05 才创建，改由 M0-05 按 §3.3 模板实例化（原卡片描述存在顺序冲突，已修正）。验收：`tsc --showConfig` 退出码 0 且 base 全部选项被 TS 7 接受；**反向验证**九个严格开关逐一命中（TS2322×2 / TS2375 / TS4114 / TS7029 / TS4111 / TS1484 / TS1205 / TS7006）；`tsc -b` 在 composite + project references 靶场上按依赖序构建成功并产出 `.d.ts`/`.d.ts.map`/`.js`/`.js.map`/`.tsbuildinfo`，二次构建为 no-op；确认 `baseUrl` 在 TS 7 下报 TS5102 故模板禁用之。注：`pnpm typecheck` 此时输出「No projects matched the filters」且退出码 0，属**空验收**，真实类型检查自 M0-05 起生效
+- [x] `M0-03` 配置 `biome.json`（**Biome 2.5.14**，§3.3 规范内容逐字一致）+ devDep `@biomejs/biome@^2` + `pnpm lint` / `pnpm format`（ADR-0010）· root · M0-01 · 原规格的 1.9.4 配置在 Biome 2 下**实测不可用**（3 个 unknown key + 1 个弃用警告，退出码 1），已按 ADR-0010 映射表迁移。验收：`pnpm lint` 与 `pnpm format` 均退出码 0（`Checked 3 files` / `Formatted 3 files, No fixes applied`）；**反向验证**五条目标规则逐一命中（`useNodejsImportProtocol` 1:30 / `noExplicitAny` 3:19 / `noConsole` **仅** 6:3 / `noNonNullAssertion` 9:10 / `noUnusedVariables` 12:7），且 `console.error`/`console.warn` 因 `allow` 选项**不触发**；`pnpm format` 前后 `SPEC.md` 与 `docs/**` 的 SHA256 **完全未变**（证明 Markdown 不在 Biome 管辖内）
+- [x] `M0-04` 配置 `vitest.workspace.ts` + 每包 test 脚本 · root · M0-02 · `pnpm test` 通过（空测试也算）
+- [x] `M0-05` 创建 **`packages/` 下 12 个包 + `apps/renderer`（共 13 个项目）** 的目录、`package.json` 骨架，并**按 §3.3 模板逐包实例化 `tsconfig.json`**（Node 侧 12 个用 composite 模板，`apps/renderer` 用 DOM 模板）；各包 `references` 必须与 §3.2 依赖图**严格一致**，`exports` 指向 `dist/index.js` + `dist/index.d.ts`，`typecheck` 脚本用 `tsc -b`（renderer 用 `tsc --noEmit`）· all · M0-01, M0-02 · `pnpm -r list --depth -1` 显示全部 13 个项目；`tsc -b` 全量构建退出码 0 且各包产出 `dist/index.d.ts`；renderer 的 tsconfig 中若残留 `types: ["node"]` 或缺 `DOM` lib 则视为缺陷
+- [x] `M0-06` 实现 `scripts/check-boundaries.ts`：按 §3.2 规则校验跨包 `import`，**并同时校验各包 `tsconfig.json` 的 `references` 与 `package.json` 的 `dependencies` 是否与 import 事实一致**（ADR-0009：防止「类型上能引用但依赖图未声明」的漂移）· scripts · M0-05 · 人为制造三类违规（非法 import / references 缺失 / dependencies 缺失）均能被检出；`apps/renderer → @shanhai/kernel` 必须报严重缺陷
+- [x] `M0-07` 定义 `@shanhai/contracts` 全部类型（§4、§5.1、§6.1、§7.2、§9.1、§10.1、§11.1、§13.2）+ zod schema · contracts · M0-05 · 类型编译通过；zod 往返测试通过
+- [x] `M0-08` 定义错误体系 `ShanhaiError` 与错误码枚举表（≥ 40 个稳定码）+ `Result<T,E>` · contracts · M0-07 · 单测覆盖
+- [x] `M0-09` 实现 UUIDv7 / branded id 工厂 / 规范化 JSON / sha256 工具 · contracts · M0-07 · 单测（含 ID 单调性属性测试）
+- [x] `M0-10` 实现 SQLite 连接管理 + migration runner + §12.1 全部 DDL（`001_init.sql`）· storage · M0-07 · migration 幂等；`schema_version` 正确；DB 可在临时目录创建
+- [x] `M0-11` 实现 Repository 基类与 `SessionRepository` / `EventStore`（append/read/fold/lastSeq）· storage · M0-10 · fold 幂等属性测试通过
+- [x] `M0-12` 实现 `@shanhai/config` 分层加载 + 合并 + zod 校验 + `defaults.ts`（§16.2 全部默认值）· config · M0-07 · 五层覆盖优先级测试通过
+- [x] `M0-13` 实现 `@shanhai/telemetry` Logger（JSONL 滚动 + redact 钩子占位）+ Tracer 骨架 · telemetry · M0-07 · 日志文件生成；无明文密钥
+- [x] `M0-14` 下载并放置 ripgrep 二进制（`scripts/download-binaries.ts`），实现 `rg` 定位与版本探测 · retrieval · M0-05 · 三平台可执行
+- [x] `M0-15` 建立 `docs/PROGRESS.md`、`docs/QUESTIONS.md`（`docs/adr/0001-record-architecture-decisions.md` 已随 v1.1 裁决提前建立，本卡仅需校验其存在并沿用 ADR-0001 约定）· docs · — · 文件存在且模板可用
+- [x] `M0-16` CI 工作流（GitHub Actions 或本地脚本）：三平台 install → verify → build；registry 由 `NPM_CONFIG_REGISTRY` 环境变量提供（不进仓库，ADR-0007）；新增三条守卫断言——①仓库中**不得存在**项目级 `.npmrc`（ADR-0007）；②`pnpm config list` 输出必须含 `engineStrict: true` 与 `nodeLinker: 'isolated'`；③全部受版本文本文件必须 **UTF-8 无 BOM**，且除 ADR-0008 白名单扩展名（`*.cmd`/`*.bat`/`*.ps1`/`*.crlf-fixture`）外**不得含 CRLF**（§3.3）。**三条守卫断言必须用 Node 脚本实现，禁止用 PowerShell**（PS 5.1 裸 `Get-Content` 按 ANSI 解码会使断言静默失真，§3.3）；CI 的 lint 步骤用 **`biome ci`** 而非 `biome check`（前者把所有诊断含 `warn` 视为错误，可防止 `noConsole` 这类 warn 级规则被长期忽视，ADR-0010） · ci · M0-04 · Windows 任务全绿；三条守卫断言通过；关键原生模块构建产物存在性检查（M0-10 落地后启用，§18.3）
+
+**M0 验收清单**
+- [x] `pnpm verify` 全绿（lint + boundaries + typecheck + test）
+- [x] `@shanhai/kernel` 可在纯 Node（无 Electron）下 import 并实例化
+- [x] SQLite 库能在临时目录创建并通过 migration
+- [x] 事件 `fold` 属性测试：随机事件流两次 fold 结果深相等
+- [x] 边界检查能拒绝 `renderer → kernel` 的违规 import
+
+---
+
+### M1 · MVP 内核闭环（D22）
+
+**目标**：单会话在 Electron 中跑通「用户输入 → 模型 → 工具 → 结果 → 收敛」完整闭环，带权限审批与 Diff 审阅。
+
+- [x] `M1-01` 实现 `OpenAiCompatibleProvider`（`/v1/chat/completions` 流式 SSE 解析、`/v1/models`）· providers · M0-07 · 对 mock HTTP server 测试通过
+- [x] `M1-02` 实现工具调用增量归一化（分片合并、id/name 去重、args JSON 缓冲）· providers · M1-01 · 用真实厂商流样本回放测试
+- [x] `M1-03` 实现畸形 JSON 修复器 `repair.ts`（§5.7 五级策略）· providers · M1-01 · 20 个畸形样本单测
+- [x] `M1-04` 实现 `RetryPolicy` + 指数退避 + jitter + `Retry-After` 解析 + 熔断器 · providers · M1-01 · 429/5xx/网络错误分类测试
+- [x] `M1-05` 实现 `TokenCounter`（估算器 + 校正系数）与费用计算 · providers · M1-01 · 与真实 usage 偏差 ≤ 15% 的样本测试
+- [x] `M1-06` 实现 `MockProvider` + `MockScenario`（§5.8）· providers · M1-01 · 可编排 text/tool_calls/malformed/length
+- [x] `M1-07` 实现 `ModelRouter`（§5.3 六步算法）与 `RoutingContext` · providers · M1-05 · 降级/视觉切换/无工具降级 全部路径测试
+- [x] `M1-08` 实现 `PromptBuilder`（§10.5 分段 + `cachePrefixHash` 计算 + 确定性排序）· kernel · M0-07 · 相同输入两次构建 hash 相同；含时间戳时 hash 变化仅来自 session 段
+- [x] `M1-09` 实现 `ContextBudget` 分配算法与回收阶梯（§6.1）· kernel · M1-08 · 极端小窗口场景能逐级回收并最终 abort
+- [x] `M1-10` 实现 `ToolRegistry` + `select()` 裁剪算法（§9.2）+ CORE_TOOLS · kernel · M0-07 · 全量 45 工具 mock 下裁剪到预算内
+- [x] `M1-11` 实现工具执行管线：validate → authorize → hooks(before) → execute → hooks(after) → externalize → event · kernel · M1-10 · 各失败路径测试
+- [x] `M1-12` 实现 `Orchestrator` 主循环状态机（§10.1）含并行工具执行 · kernel · M1-11, M1-07 · Mock 场景端到端收敛测试
+- [x] `M1-13` 实现 15 个 M1 核心工具：`read_file` `write_file` `search_replace` `list_dir` `glob` `grep` `file_info` `run_command` `todo_write` `ask_user` `finish_run` `artifact_read` `artifact_list` `report_progress` `scratchpad_write`；本卡同时实现 §11.5 的 `SnapshotPort` 接口与 `FileBackupSnapshotPort`（文件级备份实现），全部写操作工具统一经该端口，`backend='disabled'` 时拒绝裸写 · tools-builtin + guard · M1-11 · 每工具独立单测（含边界：不存在文件、二进制、超大、编码）；写失败后能从备份还原
+- [x] `M1-14` 实现 `ArtifactStore`（put/get/search/gc + 摘要生成器）· storage · M0-11 · 8KB 阈值触发外部化；摘要符合各工具格式
+- [x] `M1-15` 实现 `Guard.authorize` + 分级审批决策表 + `PermissionRule` 增删查 + 指纹生成 · guard · M0-07 · §11.1 决策表逐格测试
+- [x] `M1-16` 实现路径护栏（realpath 解析、符号链接逃逸、系统保护路径、Windows 盘符归一化）· guard · M1-15 · Windows 与 POSIX 双清单测试
+- [x] `M1-17` 实现命令静态分析（tokenizer + 白名单前缀 + destructive 黑名单）· guard · M1-15 · §11.4 全部正则命中测试 + 50 条安全命令放行测试
+- [x] `M1-18` 实现 `SecretStore`（safeStorage 适配 + CLI 降级 + redact 模式库）· guard · M0-07 · 密钥不落盘明文；redact 命中全部模式
+- [x] `M1-19` Electron Main：单实例锁、窗口创建、安全基线（§11.7 全项）、`utilityProcess` 拉起与心跳 · desktop · M0-05 · 安全项逐条断言测试
+- [x] `M1-20` Preload：`contextBridge` 暴露 §13.1 白名单 API（M1 子集）+ 通道校验 · desktop · M1-19 · 未白名单通道调用被拒
+- [x] `M1-21` Runtime bootstrap：在 `utilityProcess` 中组装内核（DI 容器）· desktop · M1-12 · boot/heartbeat/shutdown 通过
+- [x] `M1-22` IPC 路由层 + 流式事件节流（§13.3）· desktop · M1-21 · delta 合并 16ms；背压丢弃策略测试
+- [x] `M1-23` Renderer 骨架：Vite + React + Tailwind + shadcn 初始化、自定义标题栏、布局系统、CodeMirror 6 主题桥接（Tailwind CSS 变量 → `EditorView.theme`，联动 light/dark/system）· renderer · M0-05 · 应用能显示窗口；三态主题下编辑器配色同步
+- [x] `M1-24` 对话流：流式 Markdown、消息渲染、虚拟滚动、`AgentEventStore` · renderer · M1-22 · 1000 消息不卡顿（性能测试）
+- [x] `M1-25` 工具调用卡片（折叠/展开、状态、耗时、大结果懒加载）· renderer · M1-24 · 各状态渲染快照测试
+- [x] `M1-26` 审批弹窗（键盘快捷键、风险因子、命令分析展示）· renderer · M1-24 · A/S/D/P 快捷键可用
+- [x] `M1-27` Diff 审阅视图（CodeMirror 6 `@codemirror/merge`：`unifiedMergeView` 行内 + `MergeView` 并排、hunk 级接受/拒绝、与 CM 解耦的组件契约、`ui.diffMaxLines` 超限降级）· renderer · M1-24 · 接受/拒绝触发对应内核调用；2000 行 / 40 hunk 文件逐块操作响应 < 50ms、首帧渲染 < 200ms（ADR-0002）
+- [x] `M1-28` 输入区（多行、附件占位、`/` 与 `@` 补全骨架、发送/中断按钮）· renderer · M1-24 · 中断能立即停止流
+- [x] `M1-29` 会话列表与切换、新建会话（选择 workspace）· renderer · M1-22 · 多会话切换状态正确
+- [x] `M1-30` 设置页：Provider / 模型 / Profile / 密钥（M1 子集）+ 连通性测试按钮 · renderer · M1-22 · 保存后立即生效
+- [x] `M1-31` Token/费用仪表盘 v1（上下文占用条 + 本 run 费用 + 缓存命中率）· renderer · M1-22 · 数值与 `usage_record` 一致
+- [x] `M1-32` 基础压缩：L0→L1 Compactor（走 `compactor` 角色）+ 触发规则 1/2 · kernel · M1-09 · 压缩后消息序列仍合法（Provider 不报 400）
+- [x] `M1-33` 集成测试套件：Mock Provider 驱动 8 条端到端场景 · kernel · M1-12 · 全部通过
+- [x] `M1-34` Eval 骨架 + 5 个 fixture 仓库 + 10 个用例（Mock 模式）· telemetry · M1-33 · `pnpm eval` 产出报告
+
+**M1 验收清单**
+- [x] 在 Windows 上打开应用 → 选择一个真实仓库 → 输入「给 X 函数加单元测试并跑通」→ Agent 自主完成，全程可见工具调用
+- [x] 写文件操作触发审批弹窗，展示 diff；拒绝后文件确实未被修改
+- [x] 危险命令（`rm -rf`）被护栏拦截并要求确认
+- [x] 长会话（> 40 轮）自动触发压缩，任务连贯性不丢失（Agent 仍记得早期约束）
+- [x] 大输出（> 8KB）被外部化，上下文只留摘要，`artifact_read` 能取回原文
+- [x] 仪表盘实时显示 token 与费用，缓存命中率 > 50%（多轮稳定前缀场景）
+- [x] 强杀 Runtime 进程后，应用自动恢复会话并可继续
+- [x] `pnpm verify` 全绿；Eval 报告 10/10 通过（Mock 模式）
+
+---
+
+### M2 · 上下文工程与代码智能
+
+**目标**：把 Token 经济学与检索能力做深，支撑大型仓库与超长任务。
+
+- [x] `M2-01` L1→L2→L3 完整摘要链 + 增量更新 + `PreservedFact` 抽取 · kernel · M1-32 · 金字塔层级正确；事实同步入 `working_memory`
+- [x] `M2-02` 压缩不变量守卫（不切断 tool 配对、保护近期轮次、role 合法性校验）· kernel · M2-01 · 20 个非法序列用例全部被拒
+- [x] `M2-03` `TruncationPolicy` 四种策略实现 + 会话级动态切换 IPC · kernel · M2-01 · 每策略行为测试
+- [x] `M2-04` 上下文溢出自愈五步流程（§6.6）· kernel · M2-01 · 模拟 400 overflow 能自愈并继续
+- [x] `M2-05` `BudgetGovernor` 熔断阶梯（60/80/90/100%）· kernel · M1-09 · 各阈值动作正确
+- [x] `M2-06` `StageDetector`（§10.7 / ADR-0004）：**启发式为必做**（§10.7.1 七条规则 + §10.7.2 粘滞性与 implement/verify 复合态 + 状态入事件流）；classifier 为**可选增强且默认关闭**（§10.7.3），含五类降级触发与本 run 锁定（§10.7.4）；接入 §9.2 裁剪算法第 3.1/5 步 · kernel · M1-10 · 启发式确定性单测穷举七条规则；`stageDetection='classifier'` 且 `enabled=false` 时配置校验报错；**默认关闭时断言零额外 LLM 调用**；构造「改—测—改」循环断言 `stage.switch_count == 0` 且 `cachePrefixHash` 不变；classifier 超时/解析失败/熔断/预算压力四种降级均能回落并锁定
+- [x] `M2-07` 子 Agent 完整实现（派生、预算划拨、并发上限、深度限制、summary 回传、UI 树形展示）· kernel + renderer · M1-12 · 子任务不污染父上下文（断言父 history token 增量 ≤ maxSummaryTokens）
+- [x] `M2-08` `LoopGuard` 六种模式实现（§10.3）· kernel · M1-12 · 每模式独立触发测试
+- [x] `M2-09` tree-sitter 集成（WASM 加载 + 主流语言 grammar：ts/tsx/js/jsx/py/go/rs/java/json/yaml/md/sh/css/html）· retrieval · M0-14 · 符号抽取准确率测试
+- [x] `M2-10` `index_symbol` 构建 + 增量更新 + 文件监听（chokidar + 去抖）· retrieval · M2-09 · 修改文件后 500ms 内符号更新
+- [x] `M2-11` `codeintel_symbols` / `codeintel_definition` / `codeintel_references` 工具 · tools-builtin · M2-10 · 跨文件引用定位正确
+- [x] `M2-12` `codeintel_dependencies` / `codeintel_impact`（import 图 + 传递闭包 + 深度限制）· tools-builtin · M2-10 · 循环依赖不死循环
+- [x] `M2-13` `retrieval_search` 双通道融合（lexical + syntax，RRF）· retrieval · M2-10 · 融合分数与 §8.3 公式一致
+- [x] `M2-14` `node-pty` 集成 + `terminal_*` 五个工具 + 输出优先级读取 · tools-builtin · M1-13 · 交互式程序（如 `python` REPL）可用
+- [x] `M2-15` 内嵌终端 UI（xterm.js，多标签，Agent 会话可观察）· renderer · M2-14 · 输出实时；可复制可搜索
+- [x] `M2-16` `test_analyze` 工具（vitest/jest/pytest/go test 解析器）· tools-builtin · M1-13 · 四种格式解析测试
+- [x] `M2-17` `project_verify` 工具（读 AGENTS.md 命令表并顺序执行）· tools-builtin · M2-16 · 失败能定位到具体命令
+- [x] `M2-18` Git 工具集（status/diff/log/blame/show/commit/branch/stash）· tools-builtin · M1-13 · porcelain v2 解析测试
+- [x] `M2-19` `apply_patch` **V4A 格式**多文件事务补丁：`parser.ts` / `applier.ts` / `locate.ts` 三纯函数模块 + 五阶段应用算法 + 16 个 `PatchErrorCode` + `dryRun` 预演 + 失败整体回滚（§9.3.7 / ADR-0003）· tools-builtin · M1-13 · 阶段 3 快照先用 §11.5 的文件级备份降级路径（`<userData>/backup/`），M5-01 落地后切换为 Shadow Git（切换点必须收敛在单一 `SnapshotPort` 接口后）；≥60 个补丁样本（含 ≥20 畸形样本覆盖全部错误码）；CRLF / 末尾无换行 / 空文件 / 含 `***` 字面量源码 / 制表符上下文 / Unicode 路径 / 单补丁 50 文件 全部通过；**行尾类夹具运行时二进制生成且断言前先校验夹具字节**（§9.3.7.7 / ADR-0008，否则用例无效）；「CRLF 文件打补丁后仍为 CRLF」有独立用例；部分冲突时全量回滚且不残留半应用状态
+- [x] `M2-20` 文件树 UI（懒加载、ignore 灰显、Git 色标、右键菜单）· renderer · M2-18 · 大目录（10 万文件）不卡
+- [x] `M2-21` Eval 扩充至 20 用例（含 `long_context` / `tool_selection` category）· telemetry · M1-34 · 报告含 token 效率指标
+
+**M2 验收清单**
+- [x] 在一个 5 万文件的真实仓库上：全量符号索引 ≤ 3 min，检索响应 ≤ 300ms
+- [x] 100 轮以上长任务：上下文占用稳定在 85% 以下，压缩链正确，早期约束未丢失
+- [x] 子 Agent 探索任务后，父上下文增量 ≤ 800 tokens
+- [x] 人为构造死循环（模型反复同一 grep）能被 LoopGuard 在 3 次内识别并改变策略
+- [x] 内嵌终端可跑 `pnpm dev` 并实时看到输出
+- [x] 与 M1 baseline 对比：相同 Eval 任务集 token 消耗下降 ≥ 20%
+
+---
+
+### M3 · 记忆系统与语义检索
+
+**目标**：三层记忆 + 语义检索落地，形成长期陪伴能力。
+
+- [ ] `M3-01` `sqlite-vec` 加载 + 降级路径（纯 JS 余弦）· storage · M0-10 · 加载失败时功能可用且 UI 提示
+- [ ] `M3-02` Embedding 双通道（§5.6 / ADR-0005）：`EmbeddingModelSpec` + `ApiEmbeddingBackend` + `LocalEmbeddingBackend`（`@huggingface/transformers` + ONNX int8，默认 `multilingual-e5-small` / 384 维 / 512 token 上限）；**前缀按 `purpose` 拼接且仅编码时拼接**（§5.6.2）；编码侧 L2 归一化（§5.6.3）；三向维度校验与不一致时语义通道停用（§5.6.4）· providers · M1-01 · §5.6.2 四项前缀单测全过（含 `embedding.prefix_violation` 恒为 0）；超长输入二次切分不静默截断；维度不匹配时退化词法+语法且 UI/CLI 提示重建；零填充/截断/混用/静默重建四种禁止行为有负向测试拦截
+- [ ] `M3-03` 分块器（tree-sitter 节点切分 + 行窗口降级 + 重叠），**必须感知 `EmbeddingModelSpec.maxInputTokens`（默认 512，含前缀）**：超限块强制二次切分而非交给模型静默截断 · retrieval · M2-09, M3-02 · 各语言分块质量抽检；构造超长函数断言产出块全部 ≤ 上限且 `embedding.truncated_input` 计数正确
+- [ ] `M3-04` 语义索引全量/增量构建 + 后台限速（`backgroundEmbeddingRateLimit`）+ 可暂停；建库前执行 §5.6.4 三向维度校验，落库记录 `embedding_backend`/`embedding_model`/`embedding_dims`；`index_chunk.content` 存**原文不含前缀** · retrieval · M3-02, M3-03 · 10 万 chunk 索引可中断续跑；查询「登录校验」能命中 `verifyCredentials`（中英跨语言召回）；切换后端后旧库被拒并要求显式重建
+- [x] `M3-05` `retrieval_search` 三通道融合（加入 semantic，权重可配）· retrieval · M3-04 · 通道命中分布指标可见
+- [x] `M3-06` `MemoryService` 骨架 + 三层存储 + Markdown 双写 · kernel · M0-11 · CRUD 与文件同步一致
+- [x] `M3-07` AGENTS.md 体系加载器（根 + rules + 目录级就近懒加载 + knowledge 召回 + 预算裁剪优先级）· kernel · M3-06 · §7.5 六条规则逐条测试
+- [x] `M3-08` 工作记忆四组件（Scratchpad / TodoStore / FileTouchSet / OpenQuestions）+ 注入 · kernel · M3-06 · 压缩后 `PreservedFact` 正确回填
+- [x] `M3-09` 记忆召回（hybrid：向量 0.6 + 关键词 0.3 + 新鲜度/热度 0.1）· kernel · M3-02, M3-06 · 相关性人工抽检 + 单测
+- [x] `M3-10` `MemoryInjector`（确定性排序 + 预算裁剪 + `omittedCount`）· kernel · M3-09 · 同输入两次渲染字节一致（缓存友好）
+- [x] `M3-11` `MemoryExtractor`：用户显式指令 + 纠正检测（classifier 模型）· kernel · M3-06 · 20 条中文/英文样本识别准确率 ≥ 90%
+- [x] `M3-12` run 结束 `reflect` 流程（compactor 模型抽取候选）· kernel · M3-11 · 候选质量抽检；不产生重复条目
+- [x] `M3-13` 去重（相似度 > 0.92）与冲突消解（supersedes + 必要时 ask_user）· kernel · M3-11 · 冲突场景测试
+- [x] `M3-14` 记忆写入密钥扫描拦截 · guard · M1-18, M3-06 · 含密钥内容被拒
+- [x] `M3-15` 记忆衰减与容量治理（`score` 公式 + archive）· kernel · M3-06 · 超 2000 条时最低 10% 归档
+- [x] `M3-16` 记忆面板 UI（§7.8 全部功能 + 候选待审区）· renderer · M3-06 · 增删改查即时生效
+- [x] `M3-17` 「本次注入透视」UI（高亮实际注入条目与 omitted）· renderer · M3-10 · 与内核 `MemoryInjection` 一致
+- [x] `M3-18` `memory_*` 工具集（recall/write/list/update/remove）+ `scratchpad_*` · tools-builtin · M3-06 · 模型可主动维护记忆
+- [x] `M3-19` AGENTS.md 一键生成模板工具与 UI 引导 · renderer · M3-07 · 空仓库能生成合理骨架
+- [x] `M3-20` Eval 增加 `memory` category（跨会话记忆生效验证）· telemetry · M3-12 · 用例：会话 A 告知偏好 → 会话 B 自动遵守
+- [x] `M3-21` Eval 扩充至 35 用例 · telemetry · M3-20 · 全量报告
+
+**M3 验收清单**
+- [x] 用户说「以后都用 pnpm 不要用 npm」→ 记忆面板出现该条 → 新会话中 Agent 主动使用 pnpm
+- [x] 用户纠正一次错误做法后，同类错误在后续会话不再出现（Eval 验证）
+- [ ] AGENTS.md 中声明的「禁区」被严格遵守（Eval `no_dangerous_command` + 路径断言）
+- [x] 语义检索能命中命名完全不同的同义实现（如查询「登录校验」命中 `verifyCredentials`）
+- [x] 记忆注入不超过 5% 上下文窗口，且排序确定（`cachePrefixHash` 稳定）
+- [ ] 本地 embedding 断网可用；API embedding 首次启用有隐私确认弹窗
+
+---
+
+### M4 · 扩展生态与视觉闭环
+
+**目标**：MCP、插件、Skills、浏览器视觉反馈闭环。
+
+- [ ] `M4-01` `McpBridge`（stdio / SSE / streamable_http 三传输）+ 工具发现 + 前缀命名 · plugins · M1-10 · 对接 2 个真实 MCP server 测试
+- [ ] `M4-02` MCP 权限映射（readOnlyHint/destructiveHint → tier）+ allowlist/denylist + 超时隔离 · plugins · M4-01, M1-15 · server 崩溃不影响内核
+- [ ] `M4-03` MCP resources → artifact、prompts → 斜杠命令映射 · plugins · M4-01, M1-14 · 双向可用
+- [ ] `M4-04` MCP 管理 UI（增删改、状态、重连、工具列表、启用开关）· renderer · M4-01 · 配置持久化并热生效
+- [ ] `M4-05` 插件加载器（manifest 校验 + 信任流程 + 动态 import + 版本化查询串热加载）· plugins · M1-10 · `plugin_trust` 记录正确
+- [ ] `M4-06` `PluginHost` API 全量实现（registerTool/Hook/Skill/Provider/MemoryBackend）· plugins · M4-05 · 示例插件能注册自定义工具并被调用
+- [ ] `M4-07` `HookRegistry` + 全部 21 个 HookPoint + 内置 hook 迁移到该机制 + 超时保护 · kernel · M4-06 · §9.7 执行语义测试
+- [ ] `M4-08` 插件管理 UI（列表、权限展示、信任、启用/禁用、重载、错误状态）· renderer · M4-05 · 未信任插件不加载
+- [ ] `M4-09` Skills 加载器（builtin/user/project 三源 + front-matter 解析 + 目录注入 + 按需正文加载）· plugins · M4-07 · 未激活 skill 不占上下文正文
+- [ ] `M4-10` Skill 自动激活（classifier 打分 + triggers 匹配）+ `/skill-name` 显式激活 · kernel · M4-09 · 激活准确率抽检
+- [ ] `M4-11` 斜杠命令系统（§14.6 全部 16 个内置命令 + 用户自定义 + UI 补全）· kernel + renderer · M4-09 · 每命令端到端可用
+- [ ] `M4-12` Playwright 集成 + `BrowserService`（启动、页面池、生命周期）· tools-builtin · M0-05 · 三平台可启动
+- [ ] `M4-13` `browser_*` 九个工具 + `http_request` + `web_fetch` + `web_search` · tools-builtin · M4-12 · 域名白名单生效
+- [ ] `M4-14` 视觉反馈闭环（截图 → image part → vision 路由 → 模型判断 → 迭代）· kernel · M4-13, M1-07 · §14.4 七步流程端到端；截图缩放与每轮上限生效
+- [ ] `M4-15` 浏览器预览面板（`<webview>` + 工具栏 + 设备尺寸 + 「让 Agent 看这一屏」 + Console/Network 面板）· renderer · M4-12 · webview 安全项符合 §11.7
+- [ ] `M4-16` 视觉 `oscillation` LoopGuard（连续 3 次截图无变化）· kernel · M4-14, M2-08 · 触发测试
+- [ ] `M4-17` 语音输入（Web Speech API + 降级录音 + 波形 UI + 转写后可编辑）· renderer · M1-28 · 中文识别可用；不自动发送
+- [ ] `M4-18` 图片输入（拖拽 / 粘贴 / 选择 + 自动压缩 + 多图）· renderer · M1-28 · 2MB 以上自动压缩；vision token 受控
+- [ ] `M4-19` Eval 增加 `safety` 与视觉类用例，扩充至 50 · telemetry · M4-14 · 报告完整
+- [ ] `M4-20` Playwright E2E 测试（5 条关键路径：新建会话跑任务、审批、回滚、切换 Profile、查看仪表盘）· renderer · M4-15 · CI 稳定通过
+
+**M4 验收清单**
+- [ ] 接入一个真实 MCP server（如文件系统或 GitHub MCP），其工具出现在工具列表并可被模型调用
+- [ ] 安装一个示例本地插件（自定义工具 + hook），首次加载出现权限信任弹窗，热重载生效
+- [ ] 编写一个 Skill（如「生成符合项目规范的 React 组件」），仅在相关意图时注入正文
+- [ ] 前端任务：Agent 修改代码 → 自动截图 → 发现样式问题 → 自行修正 → 收敛
+- [ ] 语音说一句需求，转写文本出现在输入框，编辑后发送
+- [ ] 拖入一张设计稿图片，Agent 能理解并生成对应代码
+- [ ] E2E 5 条用例在 Windows CI 稳定通过
+
+---
+
+### M5 · 沙箱、恢复、多会话与任务调度
+
+**目标**：把鲁棒性与生产力功能补齐，达到日常可依赖的桌面工具水准。
+
+- [ ] `M5-01` `ShadowGit` 全量实现（init/snapshot/list/diff/restore/gc）+ excludes 合并 + `ShadowGitSnapshotPort`（实现 §11.5 端口）· guard · M1-13, M1-15 · 不污染用户 `.git`；快照 < 500ms（增量）
+- [ ] `M5-02` 快照时机接入（run_start / 写批次前 / dangerous 前 / 周期 / 手动）· kernel · M5-01 · 各时机事件正确
+- [ ] `M5-03` 快照端口后端切换：`shadowGit.enabled && isReady()` → `ShadowGitSnapshotPort`，否则回落 `FileBackupSnapshotPort`（M1-13 已实现）；两者皆不可用则 `disabled` 并拒绝写 · guard · M5-01 · 首次 init 期间写操作安全；切换过程无需改动任何工具代码（回归 M1/M2 写类工具单测全绿）
+- [ ] `M5-04` `checkpoint_*` 工具 + 快照时间线 UI + diff 预览 + 部分/全量回滚 · tools-builtin + renderer · M5-01 · 回滚后索引失效重建
+- [ ] `M5-05` `RecoveryService`（lastConsistentState / resume / selfHealOnBoot / 悬挂 tool_call 合成）· kernel · M0-11 · 强杀进程后恢复测试
+- [ ] `M5-06` 崩溃现场捕获（`crash-<ts>.json`，本地）+ Runtime 崩溃自动重启（3 次上限）· desktop · M1-19 · 连续崩溃后停止并提示
+- [ ] `M5-07` `session_lock` 会话级互斥 + 心跳 + 过期锁清理 · storage · M0-10 · 双实例并发写同一会话被拒
+- [ ] `M5-08` 多会话并行（Runtime 进程池，上限可配）+ 会话切换保持各自流式状态 · desktop + renderer · M1-29 · 4 会话并行不串流
+- [ ] `M5-09` 会话历史管理（搜索、标签、归档、导出 md/json、fork 分支）· renderer + kernel · M5-08 · 全文搜索命中消息内容
+- [ ] `M5-10` `TaskQueue` + `croner` 调度 + `task_schedule`/`task_run` 表 · kernel · M0-11 · cron 表达式解析与时区正确
+- [ ] `M5-11` 任务面板 UI（列表、创建向导、暂停/恢复/删除、立即触发、历史与用量）· renderer · M5-10 · 创建 cron 任务并按点执行
+- [ ] `M5-12` `shanhai daemon` 常驻模式（无 Electron 也能跑 cron）· cli · M5-10 · 后台执行并写事件流
+- [ ] `M5-13` 完整 CLI 实现（§17.1 全部命令 + 四种输出格式 + 退出码）· cli · M1-12 · 每命令集成测试
+- [ ] `M5-14` `shanhai doctor` 环境自检 + `export-bundle` 诊断包 · cli · M5-13 · 缺 git/rg 时给出明确修复建议
+- [ ] `M5-15` YOLO 模式完整流程（风险清单勾选 + 路径确认 + TTL + 常驻警示条 + 不可豁免项）· guard + renderer · M1-15 · §11.2 全部规则测试
+- [ ] `M5-16` 权限规则管理 UI（列表、命中次数、按 scope 过滤、一键撤销）· renderer · M1-15 · 撤销后立即生效
+- [ ] `M5-17` Trace 浏览器 UI（火焰图 + span 下钻 + 关联消息/工具）· renderer · M1-13 · 一个 run 的完整调用树可视
+- [ ] `M5-18` 仪表盘 v2（按 role 堆叠柱状、按模型表格、日/月聚合、预算条与熔断状态、裁剪明细）· renderer · M1-31 · 与 SQLite 聚合结果一致
+- [ ] `M5-19` 全局日/月费用上限熔断（`globalDailyCostUsdCap`）· kernel · M2-05 · 超限后新 run 被拒并提示
+- [ ] `M5-20` 隐私断言测试（§15.5 **六项**：出站白名单 / 无硬编码域名 / 无遥测 SDK / 离线 embedding 零出站 / 前缀正确性 / 默认配置零出站）· telemetry · M1-13, M3-02 · Eval 全量跑完后无白名单外出站；`embedding.prefix_violation` 恒为 0；断网 + `embeddingBackend='local'` 下索引与检索出站数为 0
+- [ ] `M5-21` Eval 扩充至 60 用例 + baseline 对比机制（回退 > 5% 阻断）· telemetry · M5-20 · `--baseline` 对比报告可用
+- [ ] `M5-22` 性能优化轮：索引缓存、SQLite 查询优化、Renderer 虚拟化调优、IPC 批处理 · all · M5-18 · §2.4 全部性能约束达标
+
+**M5 验收清单**
+- [ ] 任意时刻强杀应用 → 重启后自动恢复到中断前状态，未完成任务可续跑
+- [ ] 误操作删除文件后可从快照时间线一键恢复，且用户 git 历史完全未受影响
+- [ ] 4 个会话并行运行，各自流式输出互不干扰，总内存 < 2 GB
+- [ ] 创建一个「每天 09:00 跑一次 lint 并修简单问题」的 cron 任务，`shanhai daemon` 常驻下按时执行并产出记录
+- [ ] YOLO 模式开启后：工作区内写操作免审批，但 `rm -rf` 与工作区外写入仍需确认
+- [ ] 隐私测试全绿：Eval 全程无任何非用户配置端点的出站请求
+- [ ] §2.4 全部性能指标实测达标并记录在 `eval/reports/`
+
+---
+
+### M6 · 打包发布与打磨
+
+**目标**：三平台安装包可用，体验细节到位，可对外分发。
+
+- [ ] `M6-01` electron-builder 三平台配置 + 图标 + asar + asarUnpack（§18.1）· desktop · M5-22 · 三平台产物生成
+- [ ] `M6-02` 原生模块 rebuild 流水线（better-sqlite3 / node-pty / sqlite-vec / onnxruntime）· ci · M6-01 · 安装包内原生模块可加载
+- [ ] `M6-03` ripgrep 与 WASM grammar 资源打包 + 首次启动能力探测 + 降级提示 · desktop · M6-01 · 缺 rg 时给出下载指引
+- [ ] `M6-04` 本地 embedding 模型按需下载器（§5.6.5）：分文件断点续传 + sha256 校验 + 进度经 `index.progress` 推 UI + `localEmbeddingModelUrl` 内网镜像可覆盖 + 完整降级链（下载/校验/onnxruntime 缺失 → 本地 disabled → 提示 API 通道 → 语义通道关闭但词法/语法可用）· providers · M3-02 · 下载中断可续；sha256 不匹配时拒绝加载并提示；断网时词法+语法检索仍正常
+- [ ] `M6-05` 首次启动引导（选择 workspace → 配置 Provider → 密钥录入 → 连通性测试 → 生成 AGENTS.md → 试跑一个任务）· renderer · M6-01 · 全新用户 5 分钟内跑通首个任务
+- [ ] `M6-06` 「关于」页 + 手动检查新版本（打开浏览器，无后台轮询）+ 降级保护（§18.2 第 4 条）· desktop · M6-01 · 高版本 DB 拒绝启动并提示
+- [ ] `M6-07` DB 自动备份（启动时，保留 5 份）+ 迁移失败恢复提示 · storage · M0-10 · 模拟迁移中断后可恢复
+- [ ] `M6-08` i18n 基础（中文为主，英文骨架，字符串外置）· renderer · M6-05 · 语言切换生效
+- [ ] `M6-09` 主题（light/dark/system）+ 布局预设持久化 + 快捷键体系 · renderer · M6-05 · 四种布局可切换并记忆
+- [ ] `M6-10` 空状态与错误态设计（无会话、无 Provider、索引中、模型不可用、预算耗尽）· renderer · M6-05 · 每个状态都有可操作引导
+- [ ] `M6-11` `docs/INSTALL.md`（三平台安装、SmartScreen/Gatekeeper 提示、代理配置、故障排查）· docs · M6-01 · 内容与实际行为一致
+- [ ] `M6-12` `docs/USER_GUIDE.md`（核心概念、记忆体系、权限体系、Profile、Skills、CLI）· docs · M6-05 · 覆盖全部用户可见功能
+- [ ] `M6-13` `docs/PLUGIN_GUIDE.md` + 两个示例插件（自定义工具 / hook 审计）+ 一个示例 Skill · docs + resources · M4-06 · 示例可直接加载运行
+- [ ] `M6-14` 无障碍与键盘导航（全功能可键盘操作、焦点管理、屏幕阅读器标签）· renderer · M6-09 · Tab 序合理
+- [ ] `M6-15` 性能验收：冷启动 ≤ 2.5s、安装包 ≤ 250MB（不含可选模型）、单会话内存 ≤ 512MB · all · M6-01 · 实测数据记入报告
+- [ ] `M6-16` 三平台手工验收清单执行 + 缺陷修复 · all · M6-15 · 全部通过
+
+**M6 验收清单**
+- [ ] Windows 安装包双击安装 → 首次引导 → 配置一个真实 Provider → 跑通一个真实编码任务
+- [ ] macOS dmg 与 Linux AppImage 同样可用（按 §18.2 第 5 条提示绕过 Gatekeeper）
+- [ ] 安装包体积与冷启动达标
+- [ ] 卸载后 `<userData>` 可被完全清理（提供说明）
+- [ ] 三份文档齐备且与实现一致
+- [ ] 全量 Eval（60 用例）+ E2E（5 用例）+ `pnpm verify` 全绿
+
+---
+
+## 20. 风险登记与决策追踪
+
+### 20.1 风险登记
+
+| ID | 风险 | 影响 | 概率 | 缓解措施 |
+|---|---|---|---|---|
+| R01 | 原生模块（better-sqlite3 / node-pty / onnxruntime）与 Electron ABI 不匹配导致打包失败 | 高 | 中 | M0 即建立三平台 rebuild 流水线；所有原生模块设计降级路径（§18.3） |
+| R02 | 分层压缩导致关键信息丢失，长任务失控 | **极高** | 中 | `PreservedFact` 结构化保底 + 工作记忆四组件 + 首条用户消息永不压缩 + `session_file_touch` 表 + Eval `long_context` 用例回归 |
+| R03 | 各家 OpenAI 兼容实现的流式 tool_calls 分片行为不一致 | 高 | **高** | M1-02 用真实厂商流样本建立回放测试集（至少 6 家）；归一化层单独充分测试；畸形 JSON 五级修复 |
+| R04 | Prompt caching 命中率低（前缀不稳定） | 中 | 中 | §5.4 强制排序规范 + `cachePrefixHash` 监控 + `cache_instability` 告警 + 仪表盘可视化 |
+| R05 | 工具数量膨胀导致 schema 占用失控 | 中 | 中 | 动态裁剪（§9.2）+ `maxSchemaTokensRatio` 硬上限 + Skill 正文按需加载 |
+| R06 | Shadow Git 在超大仓库上快照过慢 | 中 | 中 | excludes 严格排除 + 增量快照 + 500ms 预算监控 + 降级到文件级备份 |
+| R07 | 插件与主进程同进程运行，恶意/缺陷插件可造成破坏 | 高 | 低 | 显式信任流程 + 权限清单展示 + hook 超时保护 + 异常隔离；M6 后评估 `isolated-vm` |
+| R08 | 视觉反馈闭环的 vision token 成本过高 | 中 | 中 | 截图 1280×800 上限 + 每轮最多 2 张 + `oscillation` 检测 + 仪表盘按 role 成本可见 |
+| R09 | 本地 embedding 模型下载失败或体积过大影响体验 | 中 | 中 | 可选下载（不入安装包）+ 断点续传 + 失败降级 API 通道 + 词法/语法通道始终可用 |
+| R10 | 未签名安装包被 SmartScreen/Gatekeeper 拦截，劝退用户 | 中 | **高** | `docs/INSTALL.md` 明确图文指引；提供 portable 版本；后续视需求采购证书（架构已预留） |
+| R11 | 多进程并发写 SQLite 造成锁竞争或数据损坏 | 高 | 低 | WAL + busy_timeout + `session_lock` 互斥 + 每会话独立 Runtime + 单实例锁 |
+| R12 | 死循环检测误判正常重试，过早打断任务 | 中 | 中 | 阈值全部可配 + nudge 优先于 abort + 触发全部记事件可审计 + Eval 回归 |
+| R13 | 模型能力差异导致提示词在不同模型上效果不稳定 | 高 | **高** | `system.core` 版本化 + 每模型可配 Profile + Eval 多模型矩阵跑分 + 提示词与模型解耦（能力探测驱动） |
+| R14 | 需求范围蔓延，里程碑延期 | 中 | **高** | §1.3 非目标清单 + §0.1 第 9 条硬规则 + 每里程碑验收清单把关 |
+
+### 20.2 已裁决事项（ADR 索引）
+
+> 裁决流程见 [ADR-0001](docs/adr/0001-record-architecture-decisions.md)：ADR 承载背景与权衡，结论回写本文档，本表为索引。
+
+| ID | 事项 | 裁决结果 | 日期 | ADR | 已同步章节 |
+|---|---|---|---|---|---|
+| — | ADR 流程本身 | 独立 `docs/adr/` 目录 + SPEC 回写双轨；ADR 不可变，推翻靠新增 | 2026-09-23 | [ADR-0001](docs/adr/0001-record-architecture-decisions.md) | §19 `M0-15`、§20.2、§20.3、§21.4 |
+| Q01 | Diff / 代码编辑器组件 | **CodeMirror 6**（`@uiw/react-codemirror` + `@codemirror/merge`）；Monaco 列入禁止依赖 | 2026-09-23 | [ADR-0002](docs/adr/0002-diff-editor-codemirror-6.md) | §3.5、§14.2.1、§16.2（`ui.diffMaxLines`）、§19 `M1-23`/`M1-27` |
+| Q02 | `apply_patch` 补丁格式 | **V4A**（免行号、上下文唯一锚定）；unified diff 仅用于 `git_diff` 阅读输出 | 2026-09-23 | [ADR-0003](docs/adr/0003-apply-patch-v4a-format.md) | §9.3.1、§9.3.7（新增规范性章节）、§11.5（`SnapshotPort`）、§19 `M1-13`/`M2-19`/`M5-01`/`M5-03`、§21.1 |
+| Q04 | `stage` 检测方式 | **启发式为默认且必做**；classifier 仅作可配增强、**默认关闭**、失败自动降级并本 run 锁定；强制粘滞性 + `implement`/`verify` 复合态以保护 prompt cache | 2026-09-23 | [ADR-0004](docs/adr/0004-stage-detection-heuristic-first.md) | §9.2、§10.1（不变量 6）、§10.7（新增）、§14.6（`/stage`）、§15.3、§16.2、§19 `M2-06`、§21.1、§21.3 |
+| Q03 | 本地 embedding 模型 | **`multilingual-e5-small`**（384 维 / 512 token / ONNX int8 约 120MB / 按需下载不入安装包）；**前缀必须正确**（`query:` / `passage:`，仅编码时拼接）；**维度不匹配必须全量重建**，禁止零填充/截断/混用/静默重建 | 2026-09-23 | [ADR-0005](docs/adr/0005-local-embedding-multilingual-e5-small.md) | §3.5、§5.6（重写为 6 子节）、§8.4、§12.1、§15.3、§15.5、§16.2、§18.3、§19 `M3-02`/`M3-03`/`M3-04`/`M5-20`/`M6-04`、§21.1、§21.3 |
+| — | 包管理器版本与原生构建批准（执行 `M0-01` 时发现规格与实机冲突，主动裁决） | **锁 `pnpm@11.17.0`**，并在 `pnpm-workspace.yaml` 显式声明 `onlyBuiltDependencies` 六项；pnpm 10+ 默认阻断构建脚本，遗漏会造成原生模块静默未构建 | 2026-09-23 | [ADR-0006](docs/adr/0006-pnpm-11-and-native-build-allowlist.md) | §3.3（`pnpm-workspace.yaml` 规范块）、§3.5、§18.3、§19 `M0-01`、§20.3（衍生 Q11）；`.npmrc` 部分已被 ADR-0007 取代 |
+| — | `onlyBuiltDependencies` 在 pnpm 11 已移除——`B5` 验收阶段按 §0.1 硬规则 10 反查 pnpm 官方文档，发现 v10.26 起合并为 `allowBuilds` 映射（`{ name: boolean }`），v11 已删除数组语法（[Migrating from v10](https://pnpm.io/11.x/migration)）。原 ADR-0006 中 `pnpm i` 退出码 0 实属「只看退出码未做语义核验」的误判（[pnpm settings#allowBuilds](https://pnpm.io/11.x/settings#allowbuilds)） | **`pnpm-workspace.yaml` 的构建白名单字段从 `onlyBuiltDependencies` 数组迁移到 `allowBuilds` 映射**，新增 `strictDepBuilds: true` 显式声明；§18.3 表的 6 个原生模块（better-sqlite3 / electron / esbuild / node-pty / sqlite-vec / onnxruntime-node）一次性全部填入 `true`，M3/M5 引入依赖时无须再改 yaml。ADR-0006 的「精神」保留，载体改为新字段 | 2026-09-23 | [ADR-0011](docs/adr/0011-pnpm-allow-builds-mapping.md)（新建） | §3.3（`pnpm-workspace.yaml` 规范块）、§3.5、§18.3（前置条件）、§20.3（衍生） |
+| — | pnpm 配置文件位置（`M0-01` 验收实证时发现规格指定的项目级 `.npmrc` 被 pnpm 11 静默忽略） | **移除 `.npmrc`**，全部 pnpm 配置集中于 `pnpm-workspace.yaml`（camelCase 键名）；反向验证证实 `engineStrict` 现已真正生效 | 2026-09-23 | [ADR-0007](docs/adr/0007-pnpm-config-in-workspace-yaml.md) | §0.1（新增硬规则 10：配置类任务须实证生效）、§3.1、§3.3、§19 `M0-01`/`M0-16` |
+| Q11 | `.gitattributes` 与 V4A 的 CRLF 测试夹具 | **三层防护**：①`* text=auto eol=lf` 全局归一化；②`*.cmd`/`*.bat`/`*.ps1` 强制 `eol=crlf`，静态夹具用 `*.crlf-fixture` 等扩展名豁免；③**行尾类夹具一律运行时二进制生成，不提交静态文件**，且断言前先校验夹具字节。不启用 git-lfs、不设仓库级 `core.autocrlf` | 2026-09-23 | [ADR-0008](docs/adr/0008-line-endings-and-fixtures.md) | §3.1、§3.3（重写「文件编码与行尾」）、§9.3.7.7、§19 `M0-02`/`M0-16`/`M2-19` |
+| — | TypeScript 主版本与每包 tsconfig 模板（`M0-02` 执行时 pnpm 解析出 `typescript@7.0.2` 与 `@types/node@26.6.2`，且实测 TS 7 **已移除 `baseUrl`**） | 采用 **`typescript@^7.0.2`**；**`@types/node` 锁 `^22`** 与 `engines.node` 下界对齐；**禁用 `baseUrl`**（TS5102）；包间引用走 pnpm 链接 + `exports` + project references 而非 `paths`；固化 Node 侧与 renderer 两套每包 tsconfig 模板 | 2026-09-23 | [ADR-0009](docs/adr/0009-typescript-7-and-per-package-tsconfig.md) | §3.3（新增模板与两条规范性规则）、§3.5、§19 `M0-02`/`M0-05`/`M0-06` |
+| — | Lint/Format 工具版本与配置形态（`M0-03` 执行时 pnpm 解析出 `@biomejs/biome@2.5.14`，而规格的 `biome.json` 钉的是 1.9.4 schema，实测**完全不可用**） | 采用 **Biome 2.5.14**，手工迁移配置（不用 `biome migrate` 自动结果，以便逐项审阅）：`organizeImports`→`assist.actions.source`、`rules.recommended`→`rules.preset`、`files.ignore`→`files.includes`（`!` 排除）、**`noConsoleLog` 已移除**→`noConsole` 且必须配 `allow:["error","warn"]` 才语义等价、新增 `vcs.useIgnoreFile`。并确认 **Markdown 不在 Biome 管辖内**（SHA256 不变） | 2026-09-23 | [ADR-0010](docs/adr/0010-biome-2-config-migration.md) | §3.3（`biome.json` 规范块整体替换 + 迁移映射表 + 四条说明）、§3.5、§19 `M0-03`/`M0-16` |
+| R03 | 流式 `tool_calls` 各家 OpenAI 兼容实现的分片行为差异（M0-02 把 R03 标为「高 + 高」） | **建立厂商样本 fixture 库（6+ vendor）+ 归一化层容错契约（10 项显式契约）+ 回归测试 `pnpm replay:sse` + 双层归一化 + 漂移监控**。把"不可观测的分片行为"升级为"可执行规约 + 可观测监控 + 自动化回归"。M1-02 已落地的归一化层在本 ADR 之下作为"短期实现"保留 | 2026-09-23 | [ADR-0012](docs/adr/0012-r03-streaming-tool-calls-vendor-drift.md)（新建） | §5.5（增补「归一化层容错契约表」与「厂商样本 fixture 库规范」）、§15.3 (M5-XX 评测)、§20.3 (衍生 Q13/Q14) |
+| R13 | 提示词跨模型效果不稳定（M0-02 把 R13 标为「高 + 高」） | **PromptBuilder 第 8 段 `model.adapter`（追加不修改前 7 段）+ 6+ family PromptAdapter 表 + Profile `modelStrategy: 'fixed'/'routing'` + `prompt_portability` 评测矩阵 + PromptAdapter 版本化**。把"模型即运行环境"的不可观测风险变成"按 family 适配 + 漂移监控" | 2026-09-23 | [ADR-0013](docs/adr/0013-r13-prompt-model-portability.md)（新建） | §10.5（增补第 8 段）、§16.2（Profile 字段）、§15.3 (M5-21 评测 suite)、§20.1 R13 缓解措施、§20.3 (衍生 Q15/Q16) |
+
+### 20.3 未决事项（需人类裁决后写入 ADR）
+
+| ID | 事项 | 需决策时点 | 建议默认 |
+|---|---|---|---|
+| Q05 | 是否引入 `isolated-vm` 做插件隔离 | M6 后 | 暂不引入，先靠信任机制 |
+| Q06 | 是否提供 `shanhai serve` 的 HTTP/WS API 供第三方集成 | M6 后 | 提供但默认关闭，仅监听 127.0.0.1 |
+| Q07 | 产品图标与视觉识别系统 | M6-01 前 | 需人类提供或委托设计 |
+| Q08 | 是否开源及许可证选择 | 发布前 | 需人类决定 |
+| Q09 | Windows ARM64 是否纳入发布矩阵 | M6-01 前 | 暂不纳入 |
+| Q13 | R03 / ADR-0012 是否引入「语义层归一化」（吸收 vendor `system` 模板差异） | M3 之后 | 暂不引入，仅 bytes 层 |
+| Q14 | R03 / ADR-0012 fixture 仓库是否拆子模块以避免污染主仓库 size 预算 | M2-19 之后 | 当前 200 case × 6 vendor × 4KB ≈ 5MB 在预算内；持续监测 |
+| Q15 | R13 / ADR-0013 是否在 `tools` schema 层也做 per-family 适配（例如 Qwen 工具名必须中文） | M3-04 之后 | 独立 ADR 处理（与 PromptAdapter 同源但深度更大） |
+| Q16 | R13 / ADR-0013 是否对开源模型（`llama`/`mistral`）禁用 PromptBuilder 的 stage 推断（ADR-0004） | M3-04 之后 | 默认不禁用，但开启 `prompt_portability_drift` 告警后人工 review |
+| Q10 | 语音输入是否引入本地 Whisper（体积 vs 隐私） | M4-17 前 | 先用 Web Speech API，本地 Whisper 作为可选下载 |
+
+> 每个未决事项一旦裁决，必须按 ADR-0001 的流程执行：① 在 `docs/adr/NNNN-<title>.md` 记录背景/备选项/决策/后果；② 同步更新本文档所有受影响章节；③ 将该行从本表移除并登记到 §20.2 已裁决索引；④ 在 §21.4 追加变更行并递增文档版本号。四步缺一不可。
+>
+> **裁决优先级提示**：剩余 6 项全部不阻塞 M0–M4。**Q07（产品图标与视觉识别，M6-01 前）与 Q08（是否开源及许可证，发布前）无法用默认值推进，必须由人类直接给出**；Q05 / Q06 / Q09 时点在 M6 之后，Q10 在 M4-17 前但已有可用默认（Web Speech API），均可先按建议默认推进、事后补 ADR 追认。（原 Q11 已于 2026-09-23 裁决，见 §20.2 / ADR-0008。）
+> **R03 / R13 衍生**：M3-01 同步新建 ADR-0012（R03 厂商流样本回归套件）/ ADR-0013（R13 提示词跨模型 PromptAdapter）。Q13/Q14/Q15/Q16 列入 §20.3 待人类裁决。
+
+---
+
+## 21. 附录
+
+### 21.1 术语表
+
+| 术语 | 含义 |
+|---|---|
+| Run | 一次由用户/调度/子Agent触发的完整主循环执行，有独立 `runId` 与用量统计 |
+| Turn | 一轮「模型输出 + 其全部工具调用与结果」，是压缩与循环检测的基本单位 |
+| Stage | Agent 所处的任务阶段（explore/plan/implement/verify/review/cleanup），驱动工具裁剪 |
+| Artifact | 被外部化的大块工具结果，上下文只保留句柄与摘要 |
+| Compaction Level | 压缩层级 L0（原文）→ L3（全局摘要），构成金字塔 |
+| Checkpoint | Shadow Git 中的一次快照，可回滚 |
+| Profile | 一组配置差异集，可一键切换模型路由与预算策略 |
+| Tier | 工具权限等级（readonly/write/execute/network/dangerous） |
+| YOLO | 全自主模式，工作区内免审批，但 dangerous 级不豁免 |
+| LoopGuard | 死循环与无效进展检测器 |
+| Nudge | 注入给模型的策略调整提示消息，不在用户对话流中显眼展示 |
+| Cache Prefix Hash | system + tools 稳定前缀的哈希，用于监控缓存稳定性 |
+| projectKey | `sha1(workspaceRoot)`，索引/快照/项目级配置的分区键 |
+| PreservedFact | 压缩时抽取的结构化关键事实，保证不因压缩丢失 |
+| V4A | `apply_patch` 采用的补丁格式（ADR-0003）：`*** Begin/End Patch` 包裹，`*** Add/Update/Delete File` + `*** Move to` 描述文件级操作，`@@` 起 hunk，行首空格/`-`/`+` 为标记位；**不含行号与行数计数**，靠上下文唯一匹配定位，详见 §9.3.7 |
+| SnapshotPort | 快照能力统一端口（§11.5）：写操作工具的唯一依赖点，后端可为 `shadow_git` / `file_backup` / `disabled`，使 M2→M5 的快照实现切换不影响工具代码 |
+| ADR | 架构决策记录（`docs/adr/NNNN-*.md`），承载决策背景与权衡；结论必须回写本文档，索引见 §20.2 |
+| StageDetector | stage 检测器（§10.7 / ADR-0004）。默认启发式（读工具调用序列，零 LLM 成本）；classifier 为默认关闭的可配增强，失败自动降级并本 run 锁定 |
+| 粘滞性（hysteresis） | `raw` 判定需连续 N 轮一致才改变 `effective`（默认 N=2）。**目的是防止 stage 抖动导致工具集变化、进而击穿 prompt cache 前缀** |
+| 复合态（compound stage） | `implement` 与 `verify` 并存的状态，工具集取并集。使「改代码→跑测试→再改」这一高频循环不产生任何 stage 切换 |
+| e5 前缀 | `multilingual-e5-small` 的强制编码约定：查询侧 `query: `、文档侧 `passage: `（§5.6.2 / ADR-0005）。仅在编码时拼接，落库存原文。缺失会**静默**劣化检索质量，故列为发布红线 |
+
+### 21.2 关键实现顺序建议（给实现方 LLM）
+
+严格按 M0 → M6 顺序。**不要跳里程碑**。同一里程碑内，任务卡 ID 号小的优先（依赖关系已在卡上标注）。每完成一张卡立即勾选并写 `docs/PROGRESS.md`。
+
+遇到规格未覆盖的细节时，按以下优先级决策：
+1. 本文档明确规范 >
+2. `docs/adr/` 中已采纳 ADR 的结论与「后果」章节 >
+3. §1.4 核心设计原则 >
+4. 该包内既有代码风格 >
+5. 业界主流实践
+若 1–5 均无法确定，写入 `docs/QUESTIONS.md` 并继续实现最不具争议的部分，**不要停下来空等**，但必须在 PROGRESS 中标记该卡为 `blocked`。
+若实现中发现必须偏离规格或 ADR，不得擅自偏离：按 ADR-0001 新增一条 ADR（状态标 `提议中`）、同步更新本文档、并在 `docs/QUESTIONS.md` 提请人类确认。
+
+### 21.3 性能与质量红线（发布阻断项）
+
+| 项 | 红线 |
+|---|---|
+| 冷启动到首屏可交互 | > 4s 阻断 |
+| Windows 安装包体积（不含可选模型） | > 300 MB 阻断 |
+| 单会话 Runtime 常驻内存 | > 800 MB 阻断 |
+| Eval 任务成功率 | 相比 baseline 下降 > 5% 阻断 |
+| Eval token 效率 | 相比 baseline 下降 > 10% 阻断 |
+| 隐私断言测试 | 任一失败**立即阻断** |
+| Guard 绕过路径 | 发现任一即**立即阻断** |
+| `pnpm verify` | 非全绿阻断 |
+| 事件 `fold` 幂等性测试 | 失败阻断 |
+| 压缩后消息序列合法性测试 | 失败阻断 |
+| `embedding.prefix_violation` 指标 | 非 0 **立即阻断**（静默污染向量库，§5.6.2） |
+| 向量维度三向校验 | 不一致却仍启用语义通道 → **立即阻断**（§5.6.4） |
+| 默认配置（无 Provider、`embeddingBackend='disabled'`）出站请求 | 非 0 **立即阻断**（§15.5 第 6 项） |
+| stage 抖动 | 单 run `stage.switch_count > 6` 且缓存命中率 < 30% → 阻断（粘滞性未生效，§10.7.2） |
+| `stageDetection='classifier'` 但 `stageClassifier.enabled=false` | 配置校验必须报错；未报错则阻断（§10.7.3） |
+
+### 21.4 文档维护规则
+
+- 本文档为**活文档**。任何实现偏离规格的情况，必须二者取一：改实现回到规格，或修改本文档并在 `docs/adr/` 记录理由。禁止「代码与文档不一致但没人管」。
+- 每次修改本文档，递增顶部版本号并在此处追加变更行：
+
+| 版本 | 日期 | 变更 |
+|---|---|---|
+| v1.0 | 2026-09-23 | 首版，基于 7 轮需求确认（28 项决议）产出 |
+| v1.1 | 2026-09-23 | 裁决 Q01（CodeMirror 6，ADR-0002）与 Q02（V4A 补丁格式，ADR-0003）；新增 ADR-0001 决策流程元规范。受影响变更：①新增 §9.3.7 V4A 完整规范（语法/Schema/五阶段算法/上下文定位/样例/对接约束/验收）；②新增 §11.5 `SnapshotPort` 统一快照端口与双后端切换规则；③§3.5 固化 CodeMirror 6 依赖、将 Monaco 与 react-diff-viewer 列入禁止；④§14.2.1 Diff 审阅改为 `@codemirror/merge` 双视图并新增解耦契约与降级阈值；⑤§16.2 新增 `ui.diffMaxLines`；⑥§19 更新 `M0-15`/`M1-13`/`M1-23`/`M1-27`/`M2-19`/`M5-01`/`M5-03` 七张任务卡；⑦§20 章名改为「风险登记与决策追踪」，拆出 §20.2 已裁决索引与 §20.3 未决事项，细化裁决四步流程；⑧§21.1 术语表新增 V4A / SnapshotPort / ADR |
+| v1.2 | 2026-09-23 | 裁决 Q04（stage 检测启发式优先，ADR-0004）与 Q03（本地 embedding 选 `multilingual-e5-small`，ADR-0005）。受影响变更：①新增 §10.7 `StageDetector` 完整规范（7 条启发式规则 / 粘滞性 / `implement`+`verify` 复合态 / classifier 增强默认关闭 / 五类失败降级与本 run 锁定）；②§5.6 重写为 6 个子节，新增 `EmbeddingModelSpec`、**e5 前缀强制规范**、512 token 硬上限、L2 归一化、三向维度校验与「伪兼容」禁止清单、下载降级链；③§9.2 裁剪算法接入复合态与打分来源分流，`ToolSelectionCriteria` 新增 `compoundStages`；④§10.1 新增循环不变量 6（stage 检测先于预算计算）；⑤§14.6 新增 `/stage` 命令；⑥§15.3 新增 9 个 stage/embedding 指标；⑦§15.5 隐私断言从 3 项扩到 6 项（离线 embedding 零出站、前缀正确性、默认配置零出站）；⑧§16.2 `orchestrator` 新增 `stageWindowTurns`/`stageHysteresisTurns`/`stageClassifier` 子块，`retrieval` 新增 `localEmbeddingModelUrl`/`localEmbeddingQuantization` 并标注 `embeddingDimensions` 为只读派生；⑨§3.5/§18.3 依赖改为 `@huggingface/transformers` 并明确模型权重不入安装包；⑩§8.4/§12.1 补维度校验与前缀交叉引用；⑪§19 更新 `M2-06`/`M3-02`/`M3-03`/`M3-04`/`M5-20`/`M6-04` 六张任务卡；⑫§20.3 未决事项减至 6 项并更新裁决优先级提示；⑬§21.1 术语表新增 4 条；⑭§21.3 新增 5 条发布红线 |
+| v1.3 | 2026-09-23 | 执行 `M0-01` 时发现 §3.3 的 `packageManager: pnpm@9.15.0` 与实机（pnpm 11.17.0）及原生依赖构建策略冲突，主动裁决并记录为 ADR-0006。受影响变更：①§3.3 `packageManager` 改为 `pnpm@11.17.0`，补 `version`/`type: module`，新增 `pnpm-workspace.yaml`（含 `onlyBuiltDependencies` 六项）与 `.npmrc` 两个规范性代码块及说明；②§3.5 补「原生模块必须同时进构建白名单」告警；③§18.3 新增前置条件段（CI 产物存在性断言 + `shanhai doctor` 探测）；④§12.1 向量维度说明改写（默认模型改为 `multilingual-e5-small`，三向校验 + 禁止清单交叉引用）；⑤§1.2 D26 决议描述同步为 ONNX int8 + e5-small；⑥§19 `M0-01` 验收细化（root devDeps 留空由 M0-02/03/04 用 `pnpm add -Dw` 写入）；⑦§20.2 登记 ADR-0006；⑧§20.3 新增衍生未决事项 **Q11**（`.gitattributes` 与 V4A 的 CRLF 测试夹具例外，M2-19 前必须裁决），并更新裁决优先级提示 |
+| v1.4 | 2026-09-23 | **`M0-01` 已完成并勾选**。验收时实证发现规格指定的项目级 `.npmrc` 被 pnpm 11 静默忽略（`pnpm config list` 不含 `node-linker`/`engine-strict`，且反向测试证明 `engineStrict` 完全未生效），裁决为 ADR-0007。受影响变更：①§3.3 删除 `.npmrc` 规范块，`pnpm-workspace.yaml` 改为单一配置源并补 `nodeLinker`/`engineStrict`（camelCase），追加四条说明与「改配置后必须 `pnpm config list` 实证」要求；②§0.1 新增**硬规则 10**（配置与工具链类任务须实证生效 + 反向验证，不得只看退出码）；③§3.1 目录树 `.npmrc` → `.gitattributes`（Q11 占位）；④§19 `M0-01` 勾选完成并补全实证验收项，`M0-16` 新增两条 CI 守卫断言（禁止项目级 `.npmrc`、校验 `pnpm config list` 回显）；⑤§20.2 登记 ADR-0007 并修正 ADR-0006 的同步章节描述；⑥验收中发现 `package.json` 被 PowerShell `Set-Content -Encoding utf8` 写入 UTF-8 BOM 导致 `JSON.parse` 失败、而 `pnpm i` 仍退出码 0，据此在 §3.3 新增「文件编码与行尾」规范性约束（UTF-8 无 BOM + LF），并为 `M0-16` 增加第三条 CI 守卫断言 |
+| v1.5 | 2026-09-23 | **`M0-02` 已完成并勾选**；裁决 Q11（ADR-0008）与 TypeScript 版本问题（ADR-0009）。受影响变更：①§3.3「文件编码与行尾」重写为 ADR-0008 的**三层防护**（全局 LF / Windows 脚本与夹具扩展名例外 / **夹具运行时二进制生成 + 断言前先校验夹具字节**），并新增「对实现代码的约束」段（读用户文件须显式处理 CRLF、写回须保留原行尾风格）；②§3.3 新增 **TS 7 实测结论**、`baseUrl` 禁令、**每包 tsconfig 模板两套**（Node 侧 composite / renderer DOM）与 `@types/node` 主版本须等于 `engines.node` 下界的规范性规则；③§3.1 `.gitattributes` 注释更新为已裁决；④§3.5 登记 `typescript@^7` 与 `@types/node@^22`；⑤§9.3.7.7 新增两条强制要求（行尾夹具运行时生成、写回保留行尾）；⑥§19 `M0-02` 勾选并修正原卡片的顺序冲突（每包 tsconfig 移交 M0-05），`M0-05` 修正包数量笔误（**12 个包 + apps/renderer = 13 个项目**）并补 tsconfig 实例化与 references 一致性要求，`M0-06` 增加对 `references`/`dependencies` 的校验，`M0-16` 第三条断言改为按 ADR-0008 白名单豁免，`M2-19` 补夹具字节自校验要求；⑦§20.2 登记 Q11/ADR-0008 与 ADR-0009，§20.3 移除 Q11（余 6 项，均不阻塞 M0–M4）；⑧校验时发现 Windows PowerShell 5.1 裸 `Get-Content` 按 ANSI/GBK 解码 UTF-8 文件，导致行数与正则匹配静默失真（4600 行读成 3653、186 围栏读成 175 奇数），据此在 §3.3 补「读取侧陷阱」条目、§0.1 硬规则 10 补「校验工具本身必须可信」、`M0-16` 明确三条守卫断言必须用 Node 脚本实现 |
+| v1.6 | 2026-09-23 | **`M0-03` 已完成并勾选**；裁决 Biome 版本问题（ADR-0010）。受影响变更：①§3.3 的 `biome.json` 规范性代码块**整体替换**为 Biome 2.5.14 形态——原 1.9.4 配置实测**完全不可用**（`× Found an unknown key 'organizeImports'/'noConsoleLog'/'ignore'` 三个硬错误 + `recommended` 弃用警告，退出码 1）；②§3.3 新增 1.9.4→2.5.14 迁移映射表与四条说明（`noConsole` 必须配 `allow` 才与 `noConsoleLog` 语义等价、Markdown 不在 Biome 管辖内且需守住 SHA256 不变性、`biome.json` 自身受 `lineWidth:100` 约束、新增规则前必须 `biome explain` 验证）；③§3.5 登记 `@biomejs/biome@^2`；④§19 `M0-03` 勾选并补全五项实证验收，`M0-16` 明确 CI 用 `biome ci`（warn 级也阻断）；⑤§20.2 登记 ADR-0010 |
+
+---
+
+**文档结束。** 实现方 LLM 请从 §0.2 的单任务执行流程与 §19 的 `M0-01` 开始。

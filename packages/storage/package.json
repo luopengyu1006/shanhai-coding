@@ -1,0 +1,22 @@
+{
+  "name": "@shanhai/storage",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -b",
+    "typecheck": "tsc -b",
+    "test": "vitest run",
+    "lint": "biome check ."
+  },
+  "dependencies": {
+    "@shanhai/contracts": "workspace:*",
+    "better-sqlite3": "^11.3.0"
+  }
+}

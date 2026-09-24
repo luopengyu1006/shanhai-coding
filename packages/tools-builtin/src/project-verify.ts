@@ -1,0 +1,201 @@
+// SPEC §9.3.4 project_verify：读 AGENTS.md 中声明的 verify 命令并顺序执行
+//   - 解析 markdown 表格 "目的 | 命令"
+//   - 顺序执行（每步 fail 能定位到具体命令）
+//   - 默认从 cwd 找 AGENTS.md，可通过 path 覆盖
+//   - 跳过危险命令（rm -rf / dd / mkfs / chmod 777）—— 通过 guard.analyzeCommand
+
+import { execFile } from 'node:child_process';
+import { existsSync, readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { promisify } from 'node:util';
+import {
+  err,
+  makeManifest,
+  ok,
+  type Result,
+  type Tool,
+  ToolExecutionError,
+  ToolValidationError,
+} from '@shanhai/contracts';
+import { analyzeCommand } from '@shanhai/guard';
+
+const execFileP = promisify(execFile);
+
+export interface ProjectVerifyInput {
+  workspaceRoot: string;
+  path?: string;
+  timeoutMs?: number;
+  stopOnFirstFailure?: boolean;
+}
+
+export interface VerifyStepResult {
+  purpose: string;
+  command: string;
+  exitCode: number;
+  durationMs: number;
+  stdout: string;
+  stderr: string;
+  passed: boolean;
+  skipped: boolean;
+  skipReason?: string;
+}
+
+export interface ProjectVerifyOutput {
+  total: number;
+  passed: number;
+  failed: number;
+  skipped: number;
+  steps: VerifyStepResult[];
+  agentMdPath: string;
+}
+
+interface ParsedStep {
+  purpose: string;
+  command: string;
+}
+
+const _AGENT_SECTION_RE = /\|[^\n]*?(?:^|\n)\|[^\n]*?(?:^|\n)\|/g;
+
+export function parseAgentMd(md: string): ParsedStep[] {
+  const lines = md.split('\n');
+  const out: ParsedStep[] = [];
+  let inTable = false;
+  for (const line of lines) {
+    if (line.trim().startsWith('|')) {
+      if (!inTable) {
+        inTable = true;
+        continue;
+      }
+      const cells = line
+        .split('|')
+        .map((c) => c.trim())
+        .filter(Boolean);
+      if (cells.length < 2) continue;
+      if (/^[-:|\s]+$/.test(line)) continue;
+      const purpose = cells[0] ?? '';
+      const command = (cells[1] ?? '').replace(/`/g, '');
+      if (!command) continue;
+      out.push({ purpose, command });
+    } else if (inTable) {
+      inTable = false;
+    }
+  }
+  return out;
+}
+
+export const projectVerifyTool: Tool<ProjectVerifyInput, ProjectVerifyOutput> = {
+  manifest: makeManifest({
+    name: 'project_verify',
+    title: 'Project Verify',
+    description: '读 AGENTS.md 中"常用命令"表，按顺序执行验证命令；失败时定位到具体命令。',
+    whenToUse: '改完代码后一键跑全套验证',
+    permission: 'execute',
+    stages: ['verify'],
+    tags: ['project', 'verify'],
+    concurrencySafe: false,
+    externalizesResult: false,
+    cost: { tier: 'medium' },
+    schema: {
+      type: 'object',
+      required: ['workspaceRoot'],
+      properties: {
+        workspaceRoot: { type: 'string' },
+        path: { type: 'string' },
+        timeoutMs: { type: 'number' },
+        stopOnFirstFailure: { type: 'boolean' },
+      },
+    },
+    origin: 'builtin',
+  }),
+  validate(input) {
+    if (!input || typeof input !== 'object')
+      return err(new ToolValidationError({ message: 'invalid input' }));
+    const i = input as Record<string, unknown>;
+    if (typeof i.workspaceRoot !== 'string')
+      return err(new ToolValidationError({ message: 'workspaceRoot required' }));
+    return ok({
+      workspaceRoot: i.workspaceRoot,
+      ...(i.path !== undefined ? { path: i.path as string } : {}),
+      ...(i.timeoutMs !== undefined ? { timeoutMs: i.timeoutMs as number } : {}),
+      ...(i.stopOnFirstFailure !== undefined
+        ? { stopOnFirstFailure: i.stopOnFirstFailure as boolean }
+        : {}),
+    });
+  },
+  async execute(input): Promise<Result<ProjectVerifyOutput>> {
+    const mdPath = resolve(input.workspaceRoot, input.path ?? 'AGENTS.md');
+    if (!existsSync(mdPath))
+      return err(new ToolExecutionError({ message: `AGENTS.md not found: ${mdPath}` }));
+    const md = readFileSync(mdPath, 'utf-8');
+    const steps = parseAgentMd(md);
+    const results: VerifyStepResult[] = [];
+    let passed = 0;
+    let failed = 0;
+    let skipped = 0;
+    const timeout = input.timeoutMs ?? 60_000;
+
+    for (const step of steps) {
+      const analysis = analyzeCommand(step.command, input.workspaceRoot);
+      if (analysis.isDestructive) {
+        const r: VerifyStepResult = {
+          purpose: step.purpose,
+          command: step.command,
+          exitCode: 0,
+          durationMs: 0,
+          stdout: '',
+          stderr: '',
+          passed: false,
+          skipped: true,
+          skipReason: `destructive command refused: ${analysis.riskFactors.join(',')}`,
+        };
+        results.push(r);
+        skipped += 1;
+        continue;
+      }
+      const start = Date.now();
+      try {
+        const { stdout, stderr } = await execFileP(step.command, {
+          cwd: input.workspaceRoot,
+          timeout,
+          shell: true,
+        });
+        const r: VerifyStepResult = {
+          purpose: step.purpose,
+          command: step.command,
+          exitCode: 0,
+          durationMs: Date.now() - start,
+          stdout,
+          stderr,
+          passed: true,
+          skipped: false,
+        };
+        results.push(r);
+        passed += 1;
+      } catch (e) {
+        const err_ = e as { stdout?: string; stderr?: string; code?: number; message: string };
+        const r: VerifyStepResult = {
+          purpose: step.purpose,
+          command: step.command,
+          exitCode: typeof err_.code === 'number' ? err_.code : 1,
+          durationMs: Date.now() - start,
+          stdout: err_.stdout ?? '',
+          stderr: err_.stderr ?? err_.message,
+          passed: false,
+          skipped: false,
+        };
+        results.push(r);
+        failed += 1;
+        if (input.stopOnFirstFailure) break;
+      }
+    }
+
+    return ok({
+      total: steps.length,
+      passed,
+      failed,
+      skipped,
+      steps: results,
+      agentMdPath: mdPath,
+    });
+  },
+};

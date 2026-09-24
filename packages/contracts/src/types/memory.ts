@@ -1,0 +1,400 @@
+import type { IsoTimestamp, MemoryId, MessageId, RunId, SessionId, TokenCount } from './ids.ts';
+
+export type MemoryLayer = 'working' | 'longterm' | 'project';
+
+export type MemoryKind =
+  | 'user_preference'
+  | 'correction'
+  | 'code_style'
+  | 'project_convention'
+  | 'architecture_fact'
+  | 'api_contract'
+  | 'workflow'
+  | 'pitfall'
+  | 'decision'
+  | 'environment';
+
+export type MemoryStatus = 'candidate' | 'active' | 'pinned' | 'archived' | 'rejected';
+
+export interface MemoryScope {
+  userId?: string;
+  projectKey?: string;
+  sessionId?: SessionId;
+  filePathGlob?: string;
+}
+
+export type MemorySource =
+  | { type: 'user_explicit'; messageId: MessageId }
+  | { type: 'user_correction'; messageId: MessageId }
+  | { type: 'agent_reflection'; runId: RunId }
+  | { type: 'file_import'; path: string }
+  | { type: 'pattern_mining'; occurrences: number };
+
+export interface MemoryEntry {
+  id: MemoryId;
+  layer: MemoryLayer;
+  kind: MemoryKind;
+  content: string;
+  detail?: string;
+  scope: MemoryScope;
+  status: MemoryStatus;
+  confidence: number;
+  hitCount: number;
+  lastHitAt: IsoTimestamp | null;
+  createdAt: IsoTimestamp;
+  updatedAt: IsoTimestamp;
+  source: MemorySource;
+  supersedes: MemoryId | null;
+  embeddingKey: string | null;
+  tags: string[];
+}
+
+export interface MemoryQuery {
+  text: string;
+  layer?: MemoryLayer[];
+  kind?: MemoryKind[];
+  scope: MemoryScope;
+  filePath?: string;
+  limit: number;
+  minConfidence: number;
+  strategy: 'semantic' | 'keyword' | 'hybrid';
+}
+
+export interface MemoryInjection {
+  entries: MemoryEntry[];
+  tokens: TokenCount;
+  renderedBlock: string;
+  omittedCount: number;
+}
+
+// ─── 1. 写入输入（§7.6 / §19 M3-06）──────────────────────
+// §7.6 写入触发 5 种源 + 4 种写入守则（去重/冲突消解/原子性/禁止）
+export interface MemoryWriteInput {
+  layer: MemoryLayer;
+  kind: MemoryKind;
+  content: string;
+  detail?: string;
+  scope: MemoryScope;
+  status?: MemoryStatus;
+  confidence?: number;
+  source: MemorySource;
+  tags?: string[];
+  // §7.6 去重阈值（默认 0.92）；高相似度命中已有条目 → 更新而非新建
+  dedupeThreshold?: number;
+}
+
+export interface MemoryWriteResult {
+  entry: MemoryEntry;
+  // 'created' = 新建；'updated' = 命中已有条目后更新（§7.6 去重守则 1）
+  action: 'created' | 'updated';
+  // 更新时原条目 id（updated 时返回；created 时 = entry.id）
+  previousId?: MemoryId;
+}
+
+export interface MemoryUpdate {
+  content?: string;
+  detail?: string;
+  status?: MemoryStatus;
+  confidence?: number;
+  tags?: string[];
+}
+
+// ─── 2. 列表/过滤（§7.8 记忆面板 + UI）────────────────
+export interface MemoryFilter {
+  layer?: MemoryLayer[];
+  kind?: MemoryKind[];
+  status?: MemoryStatus[];
+  scope?: MemoryScope;
+  searchText?: string;
+  limit?: number;
+}
+
+// ─── 3. Markdown 双写（§7.4 / §19 M3-06）──────────────────
+// §7.4 长期记忆规范性格式：YAML frontmatter + 正文（content/detail）
+//   持久化到 `<userData>/memory/<kind>/<id>.md`，与 SQLite memory 表双写
+//   解析与序列化是双向可逆的纯函数（不依赖文件系统 / 数据库）
+export interface MemoryMarkdown {
+  frontmatter: {
+    id: MemoryId;
+    layer: MemoryLayer;
+    kind: MemoryKind;
+    status: MemoryStatus;
+    confidence: number;
+    created: IsoTimestamp;
+    updated: IsoTimestamp;
+    tags: string[];
+  };
+  content: string;
+  detail?: string;
+}
+
+// ─── 4. 反射输入（§7.6 / §19 M3-12 / M3-06）─────────────
+// run 结束时 compactor 抽取候选；本卡先实现 extract skeleton（产 candidate 列表）
+export interface ReflectContext {
+  runId: RunId;
+  sessionId: SessionId;
+  projectKey?: string;
+  userId?: string;
+  // 由 compactor 输出的候选条目（§7.6 触发「运行结束反思」）
+  candidates: MemoryWriteInput[];
+}
+
+// ─── 5. 工作记忆组件（§7.3 / M3-08 / M3-06 骨架）──────
+// §7.3 四组件：Scratchpad / TodoStore / FileTouchSet / OpenQuestions
+export type WorkingMemoryComponent = 'scratchpad' | 'todo' | 'file_touch' | 'open_question';
+
+// §7.3 Scratchpad 条目（自由文本，最长 300 字）
+export interface ScratchpadItem {
+  id: string;
+  text: string;
+  updatedAt: IsoTimestamp;
+}
+
+// §7.3 TodoStore 条目
+export type TodoStatus = 'pending' | 'in_progress' | 'done' | 'cancelled';
+export type TodoPriority = 'low' | 'medium' | 'high';
+export interface TodoItem {
+  id: string;
+  content: string;
+  status: TodoStatus;
+  priority: TodoPriority;
+  updatedAt: IsoTimestamp;
+}
+
+// §7.3 FileTouchSet 条目
+export type FileTouchOp = 'read' | 'write' | 'delete' | 'move';
+export interface FileTouchItem {
+  path: string;
+  op: FileTouchOp;
+  count: number;
+  lastAt: IsoTimestamp;
+  summary?: string;
+}
+
+// §7.3 OpenQuestions 条目
+export interface OpenQuestionItem {
+  id: string;
+  question: string;
+  context?: string;
+  updatedAt: IsoTimestamp;
+}
+
+// 单组件的 union（避免运行时根据 component 字符串动态分发类型）
+export type WorkingMemoryItem =
+  | { component: 'scratchpad'; key: string; payload: ScratchpadItem }
+  | { component: 'todo'; key: string; payload: TodoItem }
+  | { component: 'file_touch'; key: string; payload: FileTouchItem }
+  | { component: 'open_question'; key: string; payload: OpenQuestionItem };
+
+export interface WorkingMemorySnapshot {
+  sessionId: SessionId;
+  scratchpad: ScratchpadItem[];
+  todos: TodoItem[];
+  fileTouches: FileTouchItem[];
+  openQuestions: OpenQuestionItem[];
+  updatedAt: IsoTimestamp;
+}
+
+// ─── 6. 配置默认值（§16.2 / §19 M3-06）────────────────
+export interface MemoryPolicy {
+  // §16.2 默认值
+  longtermMaxActive: number; // 默认 2000
+  archiveRatio: number; // 默认 0.10（最低 10% 归档）
+  injectionCapRatio: number; // 默认 0.05 × window
+  projectKnowledgeCapRatio: number; // 默认 0.08 × window
+  dedupeThreshold: number; // 默认 0.92
+  maxContentChars: number; // 默认 300
+}
+
+export const DEFAULT_MEMORY_POLICY: MemoryPolicy = {
+  longtermMaxActive: 2000,
+  archiveRatio: 0.1,
+  injectionCapRatio: 0.05,
+  projectKnowledgeCapRatio: 0.08,
+  dedupeThreshold: 0.92,
+  maxContentChars: 300,
+};
+
+// ─── 7. Markdown 双写解析（§7.4 / §19 M3-06）────────────
+// §7.4 长期记忆 Markdown 格式示例（§7.4 规范性）
+// ---
+// id: mem_01J8ZK...
+// kind: user_preference
+// status: active
+// confidence: 0.9
+// created: 2026-09-23T10:12:00.000Z
+// updated: 2026-09-23T10:12:00.000Z
+// tags: [tooling, package-manager]
+// ---
+// 用户偏好用 pnpm 而非 npm/yarn 管理依赖。
+//
+// ## 上下文
+// 在 2026-09-20 的会话中，用户纠正了 Agent 使用 `npm install` 的行为。
+//
+// 单条记忆解析：
+//   * `## 上下文` 段（不区分大小写、空格变体）以下为 detail 字段
+//   * 其余（含 ## 上文）作为 content 字段
+export interface ParsedMemoryMarkdown {
+  ok: true;
+  value: MemoryMarkdown;
+}
+
+export interface ParseMemoryMarkdownError {
+  ok: false;
+  reason:
+    | 'missing_frontmatter'
+    | 'invalid_frontmatter'
+    | 'missing_id'
+    | 'missing_kind'
+    | 'invalid_value';
+  field?: string;
+  message: string;
+}
+
+export type ParseMemoryMarkdownResult = ParsedMemoryMarkdown | ParseMemoryMarkdownError;
+
+// 纯函数：解析 MemoryMarkdown 文本 → 结构化对象
+export function parseMemoryMarkdown(text: string): ParseMemoryMarkdownResult {
+  if (!text.includes('---')) {
+    return { ok: false, reason: 'missing_frontmatter', message: 'no frontmatter delimiter found' };
+  }
+  // 简单 frontmatter 解析（首两个 --- 之间的 YAML）
+  const parts = text.split(/^---\s*$/m);
+  if (parts.length < 3) {
+    return {
+      ok: false,
+      reason: 'invalid_frontmatter',
+      message: 'frontmatter must be enclosed by --- delimiters',
+    };
+  }
+  const fm = parts[1];
+  if (!fm) {
+    return { ok: false, reason: 'invalid_frontmatter', message: 'empty frontmatter' };
+  }
+  const body = parts.slice(2).join('\n---\n').trim();
+
+  // 解析 frontmatter 行
+  const fields: Record<string, string> = {};
+  for (const line of fm.split('\n')) {
+    const m = line.match(/^([a-zA-Z_]+)\s*:\s*(.*)$/);
+    if (m?.[1] && m[2] !== undefined) {
+      fields[m[1]] = m[2].trim();
+    }
+  }
+  const id = fields.id;
+  const kind = fields.kind;
+  if (!id)
+    return { ok: false, reason: 'missing_id', field: 'id', message: 'frontmatter.id is required' };
+  if (!kind) {
+    return {
+      ok: false,
+      reason: 'missing_kind',
+      field: 'kind',
+      message: 'frontmatter.kind is required',
+    };
+  }
+  const layer = (fields.layer as MemoryLayer) || 'longterm';
+  const status = (fields.status as MemoryStatus) || 'active';
+  const confidence = Number(fields.confidence ?? 0.5);
+  const created = fields.created ?? new Date().toISOString();
+  const updated = fields.updated ?? created;
+  const tagsStr = fields.tags ?? '[]';
+  let tags: string[];
+  try {
+    tags = JSON.parse(tagsStr) as string[];
+  } catch {
+    return {
+      ok: false,
+      reason: 'invalid_value',
+      field: 'tags',
+      message: `tags must be a JSON array, got: ${tagsStr}`,
+    };
+  }
+
+  // 拆分 content 与 detail（## 上下文 / ## Context 段以下为 detail）
+  const contextMatch = body.match(/^##\s*(?:上下文|Context|context)\s*$/m);
+  let content = body;
+  let detail: string | undefined;
+  if (contextMatch && contextMatch.index !== undefined) {
+    const idx = contextMatch.index;
+    content = body.slice(0, idx).trim();
+    detail = body.slice(idx + contextMatch[0].length).trim();
+    if (detail === '') detail = undefined;
+  }
+
+  return {
+    ok: true,
+    value: {
+      frontmatter: {
+        id: id as MemoryId,
+        layer,
+        kind: kind as MemoryKind,
+        status,
+        confidence,
+        created: created as IsoTimestamp,
+        updated: updated as IsoTimestamp,
+        tags,
+      },
+      content,
+      ...(detail !== undefined ? { detail } : {}),
+    },
+  };
+}
+
+// 纯函数：MemoryMarkdown → Markdown 文本
+export function serializeMemoryMarkdown(m: MemoryMarkdown): string {
+  const lines: string[] = ['---'];
+  lines.push(`id: ${m.frontmatter.id}`);
+  lines.push(`layer: ${m.frontmatter.layer}`);
+  lines.push(`kind: ${m.frontmatter.kind}`);
+  lines.push(`status: ${m.frontmatter.status}`);
+  lines.push(`confidence: ${m.frontmatter.confidence}`);
+  lines.push(`created: ${m.frontmatter.created}`);
+  lines.push(`updated: ${m.frontmatter.updated}`);
+  lines.push(`tags: ${JSON.stringify(m.frontmatter.tags)}`);
+  lines.push('---');
+  lines.push('');
+  lines.push(m.content);
+  if (m.detail) {
+    lines.push('');
+    lines.push('## 上下文');
+    lines.push(m.detail);
+  }
+  return lines.join('\n');
+}
+
+// ─── 8. 记忆判定 helper ─────────────────────────────────
+export function isLongtermLayer(layer: MemoryLayer): boolean {
+  return layer === 'longterm';
+}
+
+export function isProjectLayer(layer: MemoryLayer): boolean {
+  return layer === 'project';
+}
+
+export function isWorkingLayer(layer: MemoryLayer): boolean {
+  return layer === 'working';
+}
+
+export const MEMORY_LAYERS: readonly MemoryLayer[] = ['working', 'longterm', 'project'];
+export const MEMORY_KINDS: readonly MemoryKind[] = [
+  'user_preference',
+  'correction',
+  'code_style',
+  'project_convention',
+  'architecture_fact',
+  'api_contract',
+  'workflow',
+  'pitfall',
+  'decision',
+  'environment',
+];
+export const MEMORY_STATUSES: readonly MemoryStatus[] = [
+  'candidate',
+  'active',
+  'pinned',
+  'archived',
+  'rejected',
+];
+
+export type CompactionLevel = 0 | 1 | 2 | 3;

@@ -1,0 +1,17 @@
+export type SessionId = string & { readonly __brand: 'SessionId' };
+export type MessageId = string & { readonly __brand: 'MessageId' };
+export type EventId = string & { readonly __brand: 'EventId' };
+export type ToolCallId = string & { readonly __brand: 'ToolCallId' };
+export type ArtifactId = string & { readonly __brand: 'ArtifactId' };
+export type CheckpointId = string & { readonly __brand: 'CheckpointId' };
+export type MemoryId = string & { readonly __brand: 'MemoryId' };
+export type RunId = string & { readonly __brand: 'RunId' };
+export type ProviderId = string & { readonly __brand: 'ProviderId' };
+export type ProfileId = string & { readonly __brand: 'ProfileId' };
+export type PluginId = string & { readonly __brand: 'PluginId' };
+
+export type IsoTimestamp = string;
+export type TokenCount = number;
+export type Bytes = number;
+export type Milliseconds = number;
+export type Usd = number;

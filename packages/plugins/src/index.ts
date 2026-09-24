@@ -1,0 +1,7 @@
+export const VERSION = '0.0.0';
+
+export * from './hook-registry.ts';
+export * from './mcp-bridge.ts';
+export * from './plugin-host.ts';
+export * from './plugin-loader.ts';
+export * from './skills-loader.ts';

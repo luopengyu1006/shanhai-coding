@@ -1,0 +1,199 @@
+#!/usr/bin/env tsx
+
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = dirname(__filename);
+const ROOT = resolve(__dirname, '..');
+
+const ALLOWED_DEPS: Record<string, readonly string[]> = {
+  contracts: [],
+  config: ['contracts'],
+  telemetry: ['contracts'],
+  storage: ['contracts'],
+  guard: ['contracts'],
+  retrieval: ['contracts'],
+  providers: ['contracts'],
+  plugins: ['contracts'],
+  'tools-builtin': ['contracts', 'guard', 'retrieval'],
+  kernel: ['contracts', 'config', 'storage', 'guard', 'providers', 'tools-builtin', 'telemetry'],
+  cli: ['contracts', 'kernel'],
+  desktop: ['contracts'],
+  renderer: ['contracts'],
+};
+
+interface PackageInfo {
+  name: string;
+  dir: string;
+  pkgJsonPath: string;
+  tsconfigPath: string;
+  pkgDeps: Set<string>;
+  tsRefs: Set<string>;
+  imports: Set<string>;
+}
+
+interface Violation {
+  pkg: string;
+  kind: 'import' | 'ts-ref' | 'pkg-dep';
+  message: string;
+}
+
+function findFiles(dir: string, ext: readonly string[]): string[] {
+  if (!existsSync(dir)) return [];
+  const out: string[] = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    if (entry.name === 'node_modules' || entry.name === 'dist' || entry.name.startsWith('.'))
+      continue;
+    const p = resolve(dir, entry.name);
+    if (entry.isDirectory()) {
+      out.push(...findFiles(p, ext));
+    } else if (ext.some((e) => entry.name.endsWith(e))) {
+      out.push(p);
+    }
+  }
+  return out;
+}
+
+function parsePkgDeps(pkgJsonPath: string): Set<string> {
+  const deps = new Set<string>();
+  if (!existsSync(pkgJsonPath)) return deps;
+  const data = JSON.parse(readFileSync(pkgJsonPath, 'utf-8')) as {
+    dependencies?: Record<string, string>;
+  };
+  for (const name of Object.keys(data.dependencies ?? {})) {
+    if (name.startsWith('@shanhai/')) {
+      deps.add(name.slice('@shanhai/'.length));
+    }
+  }
+  return deps;
+}
+
+function parseTsRefs(tsconfigPath: string): Set<string> {
+  const refs = new Set<string>();
+  if (!existsSync(tsconfigPath)) return refs;
+  const data = JSON.parse(readFileSync(tsconfigPath, 'utf-8')) as {
+    references?: Array<{ path: string }>;
+  };
+  for (const ref of data.references ?? []) {
+    const segments = ref.path.split('/').filter((s) => s && s !== '..');
+    const last = segments[segments.length - 1];
+    if (last) refs.add(last);
+  }
+  return refs;
+}
+
+function extractShanhaiImports(file: string): string[] {
+  const content = readFileSync(file, 'utf-8');
+  const re = /from\s+['"](@shanhai\/[^'"]+)['"]/g;
+  const out: string[] = [];
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(content))) {
+    out.push(m[1].slice('@shanhai/'.length));
+  }
+  return out;
+}
+
+function discoverPackages(): PackageInfo[] {
+  const packages: PackageInfo[] = [];
+
+  const pkgsDir = resolve(ROOT, 'packages');
+  if (existsSync(pkgsDir)) {
+    for (const name of readdirSync(pkgsDir)) {
+      const dir = resolve(pkgsDir, name);
+      const pkgJsonPath = resolve(dir, 'package.json');
+      if (!existsSync(pkgJsonPath)) continue;
+      packages.push({
+        name,
+        dir,
+        pkgJsonPath,
+        tsconfigPath: resolve(dir, 'tsconfig.json'),
+        pkgDeps: parsePkgDeps(pkgJsonPath),
+        tsRefs: parseTsRefs(resolve(dir, 'tsconfig.json')),
+        imports: new Set(),
+      });
+    }
+  }
+
+  const rendererDir = resolve(ROOT, 'apps', 'renderer');
+  if (existsSync(resolve(rendererDir, 'package.json'))) {
+    packages.push({
+      name: 'renderer',
+      dir: rendererDir,
+      pkgJsonPath: resolve(rendererDir, 'package.json'),
+      tsconfigPath: resolve(rendererDir, 'tsconfig.json'),
+      pkgDeps: parsePkgDeps(resolve(rendererDir, 'package.json')),
+      tsRefs: parseTsRefs(resolve(rendererDir, 'tsconfig.json')),
+      imports: new Set(),
+    });
+  }
+
+  return packages;
+}
+
+function checkBoundaries(): Violation[] {
+  const violations: Violation[] = [];
+  const packages = discoverPackages();
+
+  for (const pkg of packages) {
+    const files = findFiles(resolve(pkg.dir, 'src'), ['.ts', '.tsx']);
+    for (const f of files) {
+      for (const dep of extractShanhaiImports(f)) {
+        pkg.imports.add(dep);
+      }
+    }
+  }
+
+  for (const pkg of packages) {
+    const allowed = new Set(ALLOWED_DEPS[pkg.name] ?? []);
+    for (const dep of pkg.imports) {
+      if (!allowed.has(dep)) {
+        violations.push({
+          pkg: pkg.name,
+          kind: 'import',
+          message: `forbidden import '@shanhai/${dep}'; allowed: [${[...allowed].join(', ') || '(none)'}]`,
+        });
+      }
+    }
+  }
+
+  for (const pkg of packages) {
+    for (const dep of pkg.imports) {
+      if (!pkg.tsRefs.has(dep)) {
+        violations.push({
+          pkg: pkg.name,
+          kind: 'ts-ref',
+          message: `tsconfig.json missing reference '../${dep}' (imported but not declared in references)`,
+        });
+      }
+    }
+  }
+
+  for (const pkg of packages) {
+    for (const dep of pkg.imports) {
+      if (!pkg.pkgDeps.has(dep)) {
+        violations.push({
+          pkg: pkg.name,
+          kind: 'pkg-dep',
+          message: `package.json missing dependency '@shanhai/${dep}' (imported but not declared)`,
+        });
+      }
+    }
+  }
+
+  return violations;
+}
+
+export { ALLOWED_DEPS, checkBoundaries, discoverPackages };
+
+if (import.meta.url === `file://${process.argv[1]}`) {
+  const violations = checkBoundaries();
+  if (violations.length === 0) {
+    process.exit(0);
+  }
+  for (const v of violations) {
+    console.error(`[${v.kind}] ${v.pkg}: ${v.message}`);
+  }
+  process.exit(1);
+}

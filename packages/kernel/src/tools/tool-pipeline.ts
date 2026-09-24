@@ -1,0 +1,298 @@
+import type {
+  AuthorizeRequest,
+  PermissionDecision,
+  PermissionDetail,
+  Tool,
+  ToolCallRecord,
+  ToolExecutionContext,
+} from '@shanhai/contracts';
+
+export interface ToolPipelineHooks {
+  before?(ctx: ToolExecutionContext, args: unknown): Promise<void> | void;
+  after?(ctx: ToolExecutionContext, result: unknown): Promise<void> | void;
+}
+
+export interface AuthorizeAdapter {
+  authorize(
+    req: AuthorizeRequest,
+  ): Promise<
+    | { allowed: true }
+    | { allowed: 'ask'; request: PermissionDetail }
+    | { allowed: false; reason: string }
+  >;
+}
+
+export interface SnapshotPort {
+  readonly backend: 'shadow_git' | 'file_backup' | 'disabled';
+  isReady(workspaceRoot: string): Promise<boolean>;
+  capture(reason: string, targets: string[]): Promise<string>;
+  restore(
+    checkpointId: string,
+    opts?: { paths?: string[]; dryRun?: boolean },
+  ): Promise<{
+    restoredPaths: string[];
+    failedPaths: Array<{ path: string; reason: string }>;
+    dryRun: boolean;
+  }>;
+}
+
+export interface PipelineOptions {
+  hooks?: ToolPipelineHooks;
+  authorize: AuthorizeAdapter;
+  snapshot: SnapshotPort;
+  artifactWriter?: (
+    ctx: ToolExecutionContext,
+    content: string,
+  ) => Promise<{
+    artifactId: string;
+    uri: string;
+    preview: string;
+    summary: string;
+    totalBytes: number;
+  }>;
+  requestPermissionDecision?: (detail: PermissionDetail) => Promise<PermissionDecision>;
+}
+
+export interface PipelineInput {
+  tool: Tool;
+  args: unknown;
+  ctx: ToolExecutionContext;
+}
+
+export interface PipelineOutput {
+  status: 'ok' | 'failed' | 'denied' | 'aborted';
+  value?: unknown;
+  error?: { code: string; message: string };
+  artifactRef?: { artifactId: string; summary: string; preview: string; totalBytes: number };
+  snapshotId?: string;
+  durationMs: number;
+  record: ToolCallRecord;
+}
+
+export class ToolPipeline {
+  constructor(private readonly opts: PipelineOptions) {}
+
+  async run(input: PipelineInput): Promise<PipelineOutput> {
+    const start = Date.now();
+    const validate = input.tool.validate(input.args);
+    if (!validate.ok) {
+      return this.fail(input, 'E_TOOL_VALIDATION', validate.error.message, start);
+    }
+
+    const detail: PermissionDetail = {
+      toolName: input.tool.manifest.name,
+      tool: input.tool.manifest.name,
+      tier: input.tool.manifest.permission,
+      argsSummary: summarizeArgs(input.args),
+      args: input.args as Record<string, unknown>,
+    };
+
+    const authResult = await this.opts.authorize.authorize({ detail });
+    if (authResult.allowed === false) {
+      return this.fail(input, 'E_PERMISSION_DENIED', authResult.reason, start, 'denied');
+    }
+    if (authResult.allowed === 'ask') {
+      if (!this.opts.requestPermissionDecision) {
+        return this.fail(
+          input,
+          'E_PERMISSION_REQUIRED',
+          'no permission resolver provided',
+          start,
+          'denied',
+        );
+      }
+      const decision = await this.opts.requestPermissionDecision(authResult.request);
+      if (decision.effect === 'deny') {
+        return this.fail(input, 'E_PERMISSION_DENIED', 'denied by user', start, 'denied');
+      }
+    }
+
+    if (input.ctx.signal.aborted) return this.abort(input, start);
+
+    let snapshotId: string | undefined;
+    if (
+      input.tool.manifest.permission === 'write' ||
+      input.tool.manifest.permission === 'destructive'
+    ) {
+      const targets = extractWriteTargets(input.args);
+      if (targets.length > 0 && (await this.opts.snapshot.isReady(input.ctx.workspaceRoot))) {
+        snapshotId = await this.opts.snapshot.capture('before_write_batch', targets);
+      }
+    }
+
+    if (this.opts.hooks?.before) {
+      await this.opts.hooks.before(input.ctx, input.args);
+    }
+
+    let result: unknown;
+    try {
+      const runFn = input.tool.run ?? defaultRun;
+      result = await Promise.race([runFn(input.args, input.ctx), abortAfter(input.ctx.signal)]);
+    } catch (e) {
+      if (this.opts.hooks?.after) {
+        try {
+          await this.opts.hooks.after(input.ctx, undefined);
+        } catch {
+          /* ignore */
+        }
+      }
+      return this.fail(input, 'E_TOOL_EXECUTION', (e as Error).message, start, 'failed');
+    }
+    if (result === ABORTED) {
+      return this.abort(input, start);
+    }
+    if (this.opts.hooks?.after) {
+      await this.opts.hooks.after(input.ctx, result);
+    }
+
+    let artifactRef: PipelineOutput['artifactRef'];
+    if (
+      this.opts.artifactWriter &&
+      input.tool.manifest.externalizesResult &&
+      typeof result === 'string'
+    ) {
+      const handle = await this.opts.artifactWriter(input.ctx, result);
+      artifactRef = {
+        artifactId: handle.artifactId,
+        summary: handle.summary,
+        preview: handle.preview,
+        totalBytes: handle.totalBytes,
+      };
+    }
+
+    const durationMs = Date.now() - start;
+    const record: ToolCallRecord = {
+      id: input.ctx.toolCallId,
+      sessionId: input.ctx.sessionId,
+      runId: input.ctx.runId,
+      name: input.tool.manifest.name,
+      args: input.args,
+      argsHash: hashArgs(input.args),
+      tier: input.tool.manifest.permission,
+      status: 'succeeded',
+      isError: false,
+      durationMs,
+      createdAt: new Date(input.ctx.startTime).toISOString(),
+      completedAt: new Date().toISOString(),
+      ...(artifactRef
+        ? { resultKind: 'externalized', artifactId: artifactRef.artifactId }
+        : { resultKind: 'inline', resultText: stringifyResult(result) }),
+    };
+    return {
+      status: 'ok',
+      value: result,
+      record,
+      durationMs,
+      ...(artifactRef ? { artifactRef } : {}),
+      ...(snapshotId ? { snapshotId } : {}),
+    };
+  }
+
+  private fail(
+    input: PipelineInput,
+    code: string,
+    message: string,
+    start: number,
+    status: 'failed' | 'denied' = 'failed',
+  ): PipelineOutput {
+    const durationMs = Date.now() - start;
+    return {
+      status,
+      error: { code, message },
+      durationMs,
+      record: {
+        id: input.ctx.toolCallId,
+        sessionId: input.ctx.sessionId,
+        runId: input.ctx.runId,
+        name: input.tool.manifest.name,
+        args: input.args,
+        argsHash: hashArgs(input.args),
+        tier: input.tool.manifest.permission,
+        status: status === 'denied' ? 'denied' : 'failed',
+        isError: true,
+        durationMs,
+        createdAt: new Date(input.ctx.startTime).toISOString(),
+        completedAt: new Date().toISOString(),
+      },
+    };
+  }
+
+  private abort(input: PipelineInput, start: number): PipelineOutput {
+    return this.fail(input, 'E_TOOL_ABORTED', 'aborted by signal', start, 'failed');
+  }
+}
+
+const ABORTED = Symbol('aborted');
+
+// 缺省 run 实现：validate + execute（M1-11 Tool 协议允许仅暴露 validate/execute）
+async function defaultRun(args: unknown, ctx: ToolExecutionContext): Promise<unknown> {
+  // 取不到 tool 引用 — 由 pipeline 调用方注入；这里占位仅做语义占位
+  void args;
+  void ctx;
+  return undefined;
+}
+
+async function abortAfter(signal: AbortSignal): Promise<typeof ABORTED> {
+  if (signal.aborted) return ABORTED;
+  await new Promise<void>((resolve) => {
+    const onAbort = () => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    };
+    signal.addEventListener('abort', onAbort);
+  });
+  return ABORTED;
+}
+
+function summarizeArgs(args: unknown): string {
+  try {
+    const s = JSON.stringify(args);
+    return s.length > 200 ? `${s.slice(0, 200)}...` : s;
+  } catch {
+    return '<unserializable>';
+  }
+}
+
+function hashArgs(args: unknown): string {
+  const { sha256Hex, canonicalStringify } =
+    require('@shanhai/contracts') as typeof import('@shanhai/contracts');
+  return sha256Hex(canonicalStringify(args));
+}
+
+function stringifyResult(result: unknown): string {
+  if (result == null) return '';
+  if (typeof result === 'string') return result;
+  try {
+    return JSON.stringify(result);
+  } catch {
+    return String(result);
+  }
+}
+
+function extractWriteTargets(args: unknown): string[] {
+  if (!args || typeof args !== 'object') return [];
+  const a = args as Record<string, unknown>;
+  const targets: string[] = [];
+  const singlePath = a.path;
+  const pathsArr = a.paths;
+  const targetsArr = a.targets;
+  if (typeof singlePath === 'string') targets.push(singlePath);
+  if (Array.isArray(pathsArr)) targets.push(...(pathsArr as string[]));
+  if (Array.isArray(targetsArr)) targets.push(...(targetsArr as string[]));
+  return targets.filter((t) => typeof t === 'string');
+}
+
+export function makeNoopSnapshot(): SnapshotPort {
+  return {
+    backend: 'disabled',
+    async isReady() {
+      return false;
+    },
+    async capture() {
+      return '';
+    },
+    async restore() {
+      return { restoredPaths: [], failedPaths: [], dryRun: false };
+    },
+  };
+}

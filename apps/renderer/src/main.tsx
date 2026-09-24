@@ -1,0 +1,120 @@
+import type { ReactNode } from 'react';
+import {
+  ChatMessage,
+  Dashboard,
+  InputBox,
+  PermissionDialog,
+  SessionList,
+  ToolCard,
+  YoloBanner,
+} from './app/layout.ts';
+
+export interface AppProps {
+  sessions: Array<{ id: string; title: string; updatedAt: string }>;
+  activeSessionId: string | null;
+  busy: boolean;
+  yolo: { visible: boolean; workspace: string | null; remainingMs: number | null };
+  dashboard: {
+    contextUsageRatio: number;
+    cachedRatio: number;
+    promptCost: number;
+    completionCost: number;
+    cachedCost: number;
+    totalCost: number;
+  };
+  messages: Array<{
+    id: string;
+    role: 'system' | 'user' | 'assistant' | 'tool';
+    text: string;
+    timestamp: string;
+    streaming?: boolean;
+  }>;
+  tools: Array<{
+    name: string;
+    argsSummary: string;
+    status:
+      | 'pending'
+      | 'awaiting_permission'
+      | 'running'
+      | 'succeeded'
+      | 'failed'
+      | 'denied'
+      | 'aborted'
+      | 'externalized';
+    durationMs?: number;
+    resultPreview?: string;
+    isError: boolean;
+  }>;
+  pendingPermission?: {
+    tool: string;
+    tier: 'read' | 'write' | 'execute' | 'network' | 'destructive';
+    argsSummary: string;
+    diffPreview?: string;
+    command?: string;
+  } | null;
+  onSend(text: string): void;
+  onInterrupt(): void;
+  onDecidePermission(
+    decision: 'allow' | 'deny' | 'allow_session' | 'allow_project' | 'allow_global',
+  ): void;
+  onSelectSession(id: string): void;
+  onCreateSession(): void;
+}
+
+export function App(props: AppProps): ReactNode {
+  return (
+    <div className="shanhai-app" data-theme="system">
+      <YoloBanner
+        visible={props.yolo.visible}
+        workspace={props.yolo.workspace}
+        remainingMs={props.yolo.remainingMs}
+      />
+      <div className="layout">
+        <SessionList
+          sessions={props.sessions}
+          activeSessionId={props.activeSessionId}
+          onSelect={props.onSelectSession}
+          onCreate={props.onCreateSession}
+        />
+        <main>
+          <div className="messages">
+            {props.messages.map((m) => (
+              <ChatMessage
+                key={m.id}
+                id={m.id}
+                role={m.role}
+                text={m.text}
+                timestamp={m.timestamp}
+                {...(m.streaming ? { streaming: true } : {})}
+              />
+            ))}
+          </div>
+          <div className="tools">
+            {props.tools.map((t, i) => (
+              <ToolCard key={`${t.name}-${i}`} {...t} />
+            ))}
+          </div>
+          <InputBox
+            placeholder="输入你的请求…"
+            onSend={props.onSend}
+            onInterrupt={props.onInterrupt}
+            busy={props.busy}
+            multiLine
+          />
+        </main>
+        <Dashboard {...props.dashboard} />
+      </div>
+      <PermissionDialog
+        visible={!!props.pendingPermission}
+        tool={props.pendingPermission?.tool ?? ''}
+        tier={props.pendingPermission?.tier ?? 'read'}
+        argsSummary={props.pendingPermission?.argsSummary ?? ''}
+        {...(props.pendingPermission?.diffPreview
+          ? { diffPreview: props.pendingPermission.diffPreview }
+          : {})}
+        {...(props.pendingPermission?.command ? { command: props.pendingPermission.command } : {})}
+        onDecide={props.onDecidePermission}
+      />
+    </div>
+  );
+}

@@ -1,0 +1,111 @@
+import type { IsoTimestamp, TokenCount, Usd } from './ids.ts';
+import type { ModelRole } from './model.ts';
+
+export type RunTrigger = 'user' | 'schedule' | 'queue' | 'subagent' | 'resume' | 'hook';
+export type RunStatus =
+  | 'completed'
+  | 'failed'
+  | 'interrupted'
+  | 'budget_exceeded'
+  | 'awaiting_user';
+
+export interface RoleUsage {
+  tokens: TokenCount;
+  costUsd: Usd;
+  calls: number;
+}
+
+export interface RunUsage {
+  promptTokens: TokenCount;
+  completionTokens: TokenCount;
+  cachedTokens: TokenCount;
+  totalTokens: TokenCount;
+  costUsd: Usd;
+  llmCalls: number;
+  toolCalls: number;
+  durationMs: number;
+  byRole: Record<ModelRole, RoleUsage>;
+}
+
+export interface RunRecord {
+  id: string;
+  sessionId: string;
+  parentRunId: string | null;
+  trigger: RunTrigger;
+  status: RunStatus;
+  startedAt: IsoTimestamp;
+  finishedAt: IsoTimestamp | null;
+  usage: RunUsage;
+  error: string | null;
+}
+
+export const EMPTY_RUN_USAGE: RunUsage = {
+  promptTokens: 0,
+  completionTokens: 0,
+  cachedTokens: 0,
+  totalTokens: 0,
+  costUsd: 0,
+  llmCalls: 0,
+  toolCalls: 0,
+  durationMs: 0,
+  byRole: {
+    planner: { tokens: 0, costUsd: 0, calls: 0 },
+    executor: { tokens: 0, costUsd: 0, calls: 0 },
+    compactor: { tokens: 0, costUsd: 0, calls: 0 },
+    classifier: { tokens: 0, costUsd: 0, calls: 0 },
+    embedder: { tokens: 0, costUsd: 0, calls: 0 },
+    vision: { tokens: 0, costUsd: 0, calls: 0 },
+    fallback: { tokens: 0, costUsd: 0, calls: 0 },
+  },
+};
+
+export type OrchestratorState =
+  | 'await_input'
+  | 'run_start'
+  | 'assemble_context'
+  | 'llm_stream'
+  | 'tool_execute'
+  | 'guard_check'
+  | 'await_permission'
+  | 'retry_backoff'
+  | 'self_heal'
+  | 'run_end'
+  | 'failed'
+  | 'paused';
+
+export interface StartInput {
+  sessionId: import('./ids.ts').SessionId;
+  workspaceRoot?: string;
+  trigger?: RunTrigger;
+  initialMessage?: string;
+  // 可选历史消息（M1-12 Orchestrator runLoop 续跑 / resume 时携带）
+  history?: Array<{
+    role: 'system' | 'user' | 'assistant' | 'tool';
+    content: string;
+    toolCalls?: Array<{ id: string; name: string; args: unknown }>;
+  }>;
+  // LLM 请求 purpose（M1-12 LlmRequest meta 用；M5 Profile 也消费）
+  purpose?: 'execute' | 'plan' | 'compact' | 'classify' | 'embed' | 'vision';
+}
+
+export interface RunHandle {
+  sessionId: import('./ids.ts').SessionId;
+  runId: import('./ids.ts').RunId;
+  abort(): Promise<void>;
+  done: Promise<RunOutcome>;
+  rejection?: CapDecision;
+}
+
+export type RunOutcome = {
+  status: RunStatus | 'rejected' | 'interrupted';
+  runId: import('./ids.ts').RunId;
+  error?: string;
+};
+
+export interface CapDecision {
+  allowed: boolean;
+  scope: 'daily' | 'monthly';
+  usedCostUsd: Usd;
+  capCostUsd: Usd | null;
+  reason: string;
+}

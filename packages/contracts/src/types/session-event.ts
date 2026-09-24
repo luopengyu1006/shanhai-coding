@@ -1,0 +1,191 @@
+import type { CheckpointReason } from './checkpoint.ts';
+import type { BudgetAction } from './context.ts';
+import type {
+  CheckpointId,
+  IsoTimestamp,
+  MemoryId,
+  MessageId,
+  RunId,
+  SessionId,
+  TokenCount,
+  ToolCallId,
+  Usd,
+} from './ids.ts';
+import type { LoopGuardAction, LoopGuardKind } from './loopguard.ts';
+import type { CompactionLevel, MemoryKind, MemoryLayer } from './memory.ts';
+import type { Message } from './message.ts';
+import type { ModelRole } from './model.ts';
+import type {
+  AllowScope,
+  PermissionDecision,
+  PermissionDetail,
+  PermissionTier,
+} from './permission.ts';
+import type { RunStatus, RunTrigger, RunUsage } from './run.ts';
+
+export type InterruptReason = 'user_cancel' | 'app_quit' | 'crash' | 'timeout' | 'guard';
+
+export type SessionEvent =
+  | {
+      type: 'session.created';
+      sessionId: SessionId;
+      workspaceRoot: string;
+      profileId: string;
+      at: IsoTimestamp;
+    }
+  | {
+      type: 'run.started';
+      runId: RunId;
+      sessionId: SessionId;
+      trigger: RunTrigger;
+      at: IsoTimestamp;
+    }
+  | {
+      type: 'message.appended';
+      messageId: MessageId;
+      runId: RunId;
+      message: Message;
+      at: IsoTimestamp;
+    }
+  | {
+      type: 'tool.call.requested';
+      toolCallId: ToolCallId;
+      runId: RunId;
+      name: string;
+      input: unknown;
+      at: IsoTimestamp;
+    }
+  | {
+      type: 'permission.requested';
+      requestId: string;
+      toolCallId: ToolCallId;
+      tier: PermissionTier;
+      detail: PermissionDetail;
+      at: IsoTimestamp;
+    }
+  | {
+      type: 'permission.decided';
+      requestId: string;
+      decision: PermissionDecision;
+      scope: AllowScope;
+      at: IsoTimestamp;
+    }
+  | {
+      type: 'checkpoint.created';
+      checkpointId: CheckpointId;
+      runId: RunId;
+      reason: CheckpointReason;
+      at: IsoTimestamp;
+    }
+  | {
+      type: 'tool.call.completed';
+      toolCallId: ToolCallId;
+      result:
+        | { kind: 'inline'; text: string }
+        | {
+            kind: 'externalized';
+            artifactId: string;
+            summary: string;
+            preview: string;
+            totalBytes: number;
+          };
+      isError: boolean;
+      durationMs: number;
+      at: IsoTimestamp;
+    }
+  | {
+      type: 'context.compacted';
+      runId: RunId;
+      fromTokens: TokenCount;
+      toTokens: TokenCount;
+      producedLevel: CompactionLevel;
+      at: IsoTimestamp;
+    }
+  | {
+      type: 'budget.warning';
+      runId: RunId;
+      usedTokens: TokenCount;
+      limitTokens: TokenCount;
+      usedCostUsd: Usd;
+      at: IsoTimestamp;
+    }
+  | {
+      type: 'budget.exceeded';
+      runId: RunId;
+      action: BudgetAction;
+      at: IsoTimestamp;
+    }
+  | {
+      // SPEC §16.2 / §19 M5-19 — 全局日 / 月费用上限熔断
+      // 触发：globalDailyCostUsdCap / globalMonthlyCostUsdCap 已超；新 run 被拒。
+      // 不携带 runId 因为被拒时 run 还未创建。
+      type: 'cost.cap.exceeded';
+      scope: 'daily' | 'monthly';
+      usedCostUsd: Usd;
+      capCostUsd: Usd;
+      sessionId: SessionId;
+      reason: string;
+      at: IsoTimestamp;
+    }
+  | {
+      type: 'subagent.spawned';
+      childRunId: RunId;
+      parentRunId: RunId;
+      task: string;
+      modelRole: ModelRole;
+      at: IsoTimestamp;
+    }
+  | {
+      type: 'subagent.returned';
+      childRunId: RunId;
+      summary: string;
+      tokensUsed: TokenCount;
+      at: IsoTimestamp;
+    }
+  | {
+      type: 'loop.guard.triggered';
+      runId: RunId;
+      kind: LoopGuardKind;
+      action: LoopGuardAction;
+      at: IsoTimestamp;
+    }
+  | {
+      type: 'memory.candidate';
+      memoryId: MemoryId;
+      layer: MemoryLayer;
+      kind: MemoryKind;
+      at: IsoTimestamp;
+    }
+  | {
+      type: 'memory.promoted';
+      memoryId: MemoryId;
+      at: IsoTimestamp;
+    }
+  | {
+      type: 'error.occurred';
+      runId: RunId | null;
+      code: string;
+      retryable: boolean;
+      message: string;
+      at: IsoTimestamp;
+    }
+  | {
+      type: 'run.completed';
+      runId: RunId;
+      status: RunStatus;
+      usage: RunUsage;
+      at: IsoTimestamp;
+    }
+  | {
+      type: 'run.interrupted';
+      runId: RunId;
+      reason: InterruptReason;
+      at: IsoTimestamp;
+    }
+  | {
+      type: 'rollback.performed';
+      toCheckpointId: CheckpointId;
+      at: IsoTimestamp;
+    };
+
+export type SessionEventType = SessionEvent['type'];

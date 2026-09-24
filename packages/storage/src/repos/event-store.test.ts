@@ -1,0 +1,142 @@
+import type { SessionEvent } from '@shanhai/contracts';
+import { asProviderId, asRunId, asSessionId } from '@shanhai/contracts';
+import { describe, expect, it } from 'vitest';
+import { closeDb, openDb } from './../db/connection.ts';
+import { runMigrations } from './../db/migration-runner.ts';
+
+describe('EventStore', () => {
+  function setup() {
+    const db = openDb({ readonly: false, filePath: ':memory:' });
+    runMigrations(db);
+    const sessionRepo = new SessionRepository(db);
+    const store = new EventStore(db);
+    const sid = asSessionId('s_test_0000000000000000000000000000');
+    sessionRepo.create({
+      id: sid,
+      workspaceRoot: '/tmp',
+      projectKey: 'p',
+      profileId: asProviderId('default'),
+      budget: {
+        maxTokensPerRun: null,
+        maxCostUsdPerRun: null,
+        maxTokensPerSession: null,
+        maxCostUsdPerSession: null,
+        maxToolCallsPerRun: null,
+        maxWallClockMsPerRun: null,
+        onExceed: 'warn',
+      },
+    });
+    return { db, sid, store, sessionRepo };
+  }
+
+  it('append assigns monotonically increasing seqs and lastSeq matches', () => {
+    const { db, sid, store } = setup();
+    const runId = asRunId('r1');
+    const ev1: SessionEvent = {
+      type: 'run.started',
+      runId,
+      sessionId: sid,
+      trigger: 'user',
+      at: '2026-09-23T10:00:00.000Z',
+    };
+    const ev2: SessionEvent = {
+      type: 'run.completed',
+      runId,
+      status: 'completed',
+      usage: {
+        promptTokens: 0,
+        completionTokens: 0,
+        cachedTokens: 0,
+        totalTokens: 0,
+        costUsd: 0,
+        llmCalls: 0,
+        toolCalls: 0,
+        durationMs: 0,
+        byRole: {
+          planner: { tokens: 0, costUsd: 0, calls: 0 },
+          executor: { tokens: 0, costUsd: 0, calls: 0 },
+          compactor: { tokens: 0, costUsd: 0, calls: 0 },
+          classifier: { tokens: 0, costUsd: 0, calls: 0 },
+          embedder: { tokens: 0, costUsd: 0, calls: 0 },
+          vision: { tokens: 0, costUsd: 0, calls: 0 },
+          fallback: { tokens: 0, costUsd: 0, calls: 0 },
+        },
+      },
+      at: '2026-09-23T10:00:01.000Z',
+    };
+    const s1 = store.append(sid, ev1);
+    const s2 = store.append(sid, ev2);
+    expect(s2).toBe(s1 + 1);
+    expect(store.lastSeq(sid)).toBe(s2);
+
+    const all = store.read(sid);
+    expect(all.length).toBe(2);
+    expect(all[0]?.type).toBe('run.started');
+    expect(all[1]?.type).toBe('run.completed');
+    closeDb(db);
+  });
+
+  it('fold is idempotent and reflects event stream', () => {
+    const { db, sid, store } = setup();
+    const runId = asRunId('r2');
+    store.append(sid, {
+      type: 'run.started',
+      runId,
+      sessionId: sid,
+      trigger: 'user',
+      at: '2026-09-23T10:00:00.000Z',
+    });
+    store.append(sid, {
+      type: 'permission.requested',
+      requestId: 'p1',
+      toolCallId: 'tc1' as never,
+      tier: 'write',
+      detail: { toolName: 'write_file', tier: 'write', argsSummary: '' },
+      at: '2026-09-23T10:00:00.500Z',
+    });
+    const state1 = store.fold(sid);
+    const state2 = store.fold(sid);
+    expect(state1).toEqual(state2);
+    expect(state1.status).toBe('awaiting_permission');
+
+    store.append(sid, {
+      type: 'permission.decided',
+      requestId: 'p1',
+      decision: { effect: 'allow', scope: 'once', remembered: false },
+      scope: 'once',
+      at: '2026-09-23T10:00:01.000Z',
+    });
+    const state3 = store.fold(sid);
+    expect(state3.status).toBe('running');
+    closeDb(db);
+  });
+
+  it('truncateAfter removes events strictly greater than seq', () => {
+    const { db, sid, store } = setup();
+    store.append(sid, {
+      type: 'session.created',
+      sessionId: sid,
+      workspaceRoot: '/tmp',
+      profileId: 'default',
+      at: '2026-09-23T10:00:00.000Z',
+    });
+    store.append(sid, {
+      type: 'session.created',
+      sessionId: sid,
+      workspaceRoot: '/tmp',
+      profileId: 'default',
+      at: '2026-09-23T10:00:00.000Z',
+    });
+    store.append(sid, {
+      type: 'session.created',
+      sessionId: sid,
+      workspaceRoot: '/tmp',
+      profileId: 'default',
+      at: '2026-09-23T10:00:00.000Z',
+    });
+    expect(store.lastSeq(sid)).toBe(3);
+    store.truncateAfter(sid, 2);
+    expect(store.lastSeq(sid)).toBe(2);
+    closeDb(db);
+  });
+});

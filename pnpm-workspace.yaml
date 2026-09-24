@@ -1,0 +1,30 @@
+packages:
+  - 'packages/*'
+  - 'apps/*'
+
+nodeLinker: isolated
+engineStrict: true
+
+# 未声明依赖的构建脚本默认拒绝并报错（默认 true，显式列出便于 §0.1 硬规则 10 核验）
+strictDepBuilds: true
+
+# §18.3 原生模块构建白名单（ADR-0006，pnpm 11 合并字段 allowBuilds）
+#   pnpm 10.26+ 起，onlyBuiltDependencies / neverBuiltDependencies / ignoredBuiltDependencies
+#   全部合并为 allowBuilds 映射（{ name: boolean }）。v11 已移除数组语法。
+#   未列入的依赖若含 binding.gyp / postinstall 会触发 ERR_PNPM_IGNORED_BUILDS。
+#   引入时机（与 §18.3 表对应）：
+#     M0-10  better-sqlite3    ← 已在 @shanhai/storage，硬依赖
+#     M2-14  node-pty          ← M5 才实际使用（M2 terminal_* 用 child_process），后续接入时无须再改本表
+#     M3-01  sqlite-vec        ← loadable extension，独立 .dll/.dylib/.so
+#     M3-02  onnxruntime-node  ← 经 @huggingface/transformers，本地 embedding
+#   维护规则：新增任何需要构建脚本的依赖，必须在同一变更里同时修改 §3.5 与本表，并显式列 true / false。
+allowBuilds:
+  # §3.5 当前已用（runtime 必装）
+  better-sqlite3: true
+  electron: true
+  esbuild: true
+
+  # §18.3 后续里程碑引入：提前放行（false 会令后续 pnpm add 失败）
+  node-pty: true
+  sqlite-vec: true
+  onnxruntime-node: true

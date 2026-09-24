@@ -1,0 +1,145 @@
+import type { Checkpoint } from './checkpoint.ts';
+import type { BudgetAction, BudgetReport } from './context.ts';
+import type {
+  IsoTimestamp,
+  MessageId,
+  RunId,
+  SessionId,
+  TokenCount,
+  ToolCallId,
+  Usd,
+} from './ids.ts';
+import type { LoopGuardAction, LoopGuardKind } from './loopguard.ts';
+import type { CompactionLevel, MemoryLayer } from './memory.ts';
+import type { Message } from './message.ts';
+import type { PermissionDecision, PermissionDetail, UserQuestion } from './permission.ts';
+import type { RunStatus, RunUsage } from './run.ts';
+import type { RecoveryPoint } from './session.ts';
+import type { ToolProgressEventPayload } from './tool.ts';
+
+export type AgentEvent =
+  | { kind: 'run.started'; runId: RunId; at: IsoTimestamp }
+  | {
+      kind: 'text.delta';
+      runId: RunId;
+      messageId: MessageId;
+      text: string;
+    }
+  | { kind: 'reasoning.delta'; runId: RunId; text: string }
+  | { kind: 'message.completed'; runId: RunId; message: Message }
+  | {
+      kind: 'tool.call.started';
+      runId: RunId;
+      toolCallId: ToolCallId;
+      name: string;
+      args: unknown;
+      tier: string;
+    }
+  | { kind: 'tool.call.progress'; toolCallId: ToolCallId; event: ToolProgressEventPayload }
+  | {
+      kind: 'tool.call.completed';
+      runId: RunId;
+      toolCallId: ToolCallId;
+      result:
+        | { kind: 'inline'; text: string }
+        | {
+            kind: 'externalized';
+            artifactId: string;
+            summary: string;
+            preview: string;
+            totalBytes: number;
+          };
+      isError: boolean;
+      durationMs: number;
+    }
+  | {
+      kind: 'permission.requested';
+      runId: RunId;
+      requestId: string;
+      detail: PermissionDetail;
+    }
+  | { kind: 'permission.resolved'; requestId: string; decision: PermissionDecision }
+  | { kind: 'question.asked'; runId: RunId; requestId: string; questions: UserQuestion[] }
+  | {
+      kind: 'context.compacted';
+      runId: RunId;
+      fromTokens: TokenCount;
+      toTokens: TokenCount;
+      level: CompactionLevel;
+    }
+  | { kind: 'budget.update'; runId: RunId; report: BudgetReport }
+  | {
+      kind: 'budget.alert';
+      runId: RunId;
+      action: BudgetAction;
+      message: string;
+    }
+  | {
+      kind: 'loop.guard';
+      runId: RunId;
+      loopGuardKind: LoopGuardKind;
+      action: LoopGuardAction;
+      message: string;
+    }
+  | { kind: 'checkpoint.created'; runId: RunId; checkpoint: Checkpoint }
+  | {
+      kind: 'subagent.spawned';
+      parentRunId: RunId;
+      childRunId: RunId;
+      task: string;
+      modelRole?: string;
+      at?: IsoTimestamp;
+    }
+  | {
+      kind: 'subagent.started';
+      parentRunId: RunId;
+      childRunId: RunId;
+      task: string;
+      modelRole?: string;
+      at?: IsoTimestamp;
+    }
+  | { kind: 'subagent.event'; childRunId: RunId; inner: AgentEvent }
+  | {
+      kind: 'subagent.completed';
+      childRunId: RunId;
+      result: {
+        status: 'success' | 'failed' | 'budget_exceeded' | 'max_turns';
+        summary: string;
+        structured?: unknown;
+        tokensUsed: TokenCount;
+        costUsd: Usd;
+        artifacts: string[];
+        toolCallCount: number;
+      };
+    }
+  | {
+      kind: 'memory.updated';
+      entries: Array<{ id: string; layer: MemoryLayer; kind: string; content: string }>;
+    }
+  | {
+      kind: 'index.progress';
+      workspaceRoot: string;
+      progress: {
+        phase: 'scanning' | 'parsing' | 'embedding' | 'finalizing' | 'idle';
+        filesDone: number;
+        filesTotal: number;
+        chunksDone: number;
+        chunksTotal: number;
+      };
+    }
+  | {
+      kind: 'error';
+      runId: RunId | null;
+      code: string;
+      message: string;
+      userMessage: string;
+      retryable: boolean;
+    }
+  | { kind: 'run.completed'; runId: RunId; status: RunStatus; usage: RunUsage }
+  | {
+      kind: 'runtime.recovered';
+      sessionId: SessionId;
+      recoveryPoint: RecoveryPoint;
+    };
+
+export type AgentEventKind = AgentEvent['kind'];

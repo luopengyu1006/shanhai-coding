@@ -1,0 +1,312 @@
+// SPEC §7.8 / §19 M3-18 — memory_* 工具集单测
+//   覆盖：
+//     1. 9 个 memory_* 工具全部注册到 ALL_MEMORY_TOOLS
+//     2. validate：合法输入返回 ok；缺失字段返回 err
+//     3. execute：service 不存在时返回 err；service 存在时正常返回结果
+
+import type {
+  MemoryEntry,
+  MemoryFilter,
+  MemoryId,
+  MemoryInjection,
+  MemoryQuery,
+  MemoryScope,
+  MemoryUpdate,
+  MemoryWriteInput,
+  Result,
+  Tool,
+} from '@shanhai/contracts';
+import { describe, expect, it } from 'vitest';
+import {
+  ALL_MEMORY_TOOLS,
+  getMemoryService,
+  MEMORY_TOOL_NAMES,
+  memoryArchiveTool,
+  memoryListTool,
+  memoryPinTool,
+  memoryPromoteTool,
+  memoryRecallTool,
+  memoryRejectTool,
+  memoryRemoveTool,
+  memoryUpdateTool,
+  memoryWriteTool,
+} from './memory-tools.ts';
+
+const NOW = '2026-09-23T12:00:00.000Z';
+const id = (s: string): MemoryId => s as MemoryId;
+
+function mkEntry(overrides: Partial<MemoryEntry> = {}): MemoryEntry {
+  return {
+    id: overrides.id ?? id('mem_test'),
+    layer: 'longterm',
+    kind: 'user_preference',
+    content: 'use pnpm',
+    scope: {},
+    status: 'active',
+    confidence: 0.9,
+    hitCount: 0,
+    lastHitAt: null,
+    createdAt: NOW as never,
+    updatedAt: NOW as never,
+    source: { type: 'user_explicit', messageId: 'm' as never },
+    supersedes: null,
+    embeddingKey: null,
+    tags: [],
+    ...overrides,
+  };
+}
+
+class StubMemoryService implements MemoryServiceHandle {
+  entries: MemoryEntry[] = [];
+  writes: MemoryWriteInput[] = [];
+  recalls: MemoryQuery[] = [];
+  updates: Array<{ id: MemoryId; patch: MemoryUpdate }> = [];
+  removes: MemoryId[] = [];
+  async recall(q: MemoryQuery): Promise<MemoryInjectionLike> {
+    this.recalls.push(q);
+    const injection: MemoryInjection = {
+      entries: this.entries,
+      tokens: 100,
+      renderedBlock: '<memory></memory>',
+      omittedCount: 0,
+    };
+    return injection;
+  }
+  async write(input: MemoryWriteInput): Promise<Result<MemoryWriteResultLike, Error>> {
+    this.writes.push(input);
+    const entry = mkEntry({
+      id: id('mem_new'),
+      content: input.content,
+      kind: input.kind,
+      layer: input.layer,
+    });
+    this.entries.push(entry);
+    return { ok: true, value: { entry, action: 'created' } };
+  }
+  list(_filter?: MemoryFilter): MemoryEntry[] {
+    return this.entries;
+  }
+  getById(mid: MemoryId): MemoryEntry | null {
+    return this.entries.find((e) => e.id === mid) ?? null;
+  }
+  async update(mid: MemoryId, patch: MemoryUpdate): Promise<Result<MemoryEntry, Error>> {
+    this.updates.push({ id: mid, patch });
+    const existing = this.getById(mid);
+    if (!existing) return { ok: false, error: new Error('not found') };
+    return { ok: true, value: existing };
+  }
+  async remove(mid: MemoryId): Promise<Result<true, Error>> {
+    this.removes.push(mid);
+    this.entries = this.entries.filter((e) => e.id !== mid);
+    return { ok: true, value: true };
+  }
+  async promote(mid: MemoryId): Promise<Result<MemoryEntry, Error>> {
+    const e = this.getById(mid);
+    if (!e) return { ok: false, error: new Error('not found') };
+    return { ok: true, value: { ...e, status: 'active' } };
+  }
+  async reject(mid: MemoryId): Promise<Result<MemoryEntry, Error>> {
+    const e = this.getById(mid);
+    if (!e) return { ok: false, error: new Error('not found') };
+    return { ok: true, value: { ...e, status: 'rejected' } };
+  }
+  async archive(mid: MemoryId): Promise<Result<MemoryEntry, Error>> {
+    const e = this.getById(mid);
+    if (!e) return { ok: false, error: new Error('not found') };
+    return { ok: true, value: { ...e, status: 'archived' } };
+  }
+  async pin(mid: MemoryId): Promise<Result<MemoryEntry, Error>> {
+    const e = this.getById(mid);
+    if (!e) return { ok: false, error: new Error('not found') };
+    return { ok: true, value: { ...e, status: 'pinned' } };
+  }
+}
+
+function mkCtx(svc: unknown): {
+  services: { memory: unknown };
+  sessionId: MemoryScope['sessionId'];
+  toolCallId: string;
+} {
+  return {
+    services: { memory: svc },
+    sessionId: 'sess_test' as never,
+    toolCallId: 'tc_test',
+  };
+}
+
+describe('ALL_MEMORY_TOOLS registry', () => {
+  it('contains all 9 expected tool names', () => {
+    const names = ALL_MEMORY_TOOLS.map((t: Tool) => t.manifest.name);
+    expect(MEMORY_TOOL_NAMES).toHaveLength(9);
+    for (const n of MEMORY_TOOL_NAMES) {
+      expect(names).toContain(n);
+    }
+  });
+
+  it('each tool has required manifest fields', () => {
+    for (const t of ALL_MEMORY_TOOLS) {
+      expect(t.manifest.name).toBeTruthy();
+      expect(t.manifest.title).toBeTruthy();
+      expect(t.manifest.description).toBeTruthy();
+      expect(typeof t.validate).toBe('function');
+      expect(typeof t.execute).toBe('function');
+    }
+  });
+});
+
+describe('getMemoryService', () => {
+  it('returns null when no memory service', () => {
+    expect(getMemoryService({ services: { memory: null } })).toBeNull();
+  });
+
+  it('returns the handle when service is present', () => {
+    const svc = new StubMemoryService();
+    expect(getMemoryService(mkCtx(svc))).toBe(svc);
+  });
+});
+
+describe('memoryRecallTool', () => {
+  it('validate: empty input → err', () => {
+    const r = memoryRecallTool.validate({});
+    expect(r.ok).toBe(false);
+  });
+
+  it('validate: text required', () => {
+    const r = memoryRecallTool.validate({ layer: ['longterm'] });
+    expect(r.ok).toBe(false);
+  });
+
+  it('validate: text only → ok', () => {
+    const r = memoryRecallTool.validate({ text: 'pnpm' });
+    expect(r.ok).toBe(true);
+  });
+
+  it('execute: no service → err', async () => {
+    const r = await memoryRecallTool.execute({ text: 'x' }, mkCtx(null) as never);
+    expect(r.ok).toBe(false);
+  });
+
+  it('execute: invokes svc.recall', async () => {
+    const svc = new StubMemoryService();
+    const r = await memoryRecallTool.execute({ text: 'pnpm', limit: 5 }, mkCtx(svc) as never);
+    expect(r.ok).toBe(true);
+    expect(svc.recalls).toHaveLength(1);
+    expect(svc.recalls[0]?.text).toBe('pnpm');
+    expect(svc.recalls[0]?.limit).toBe(5);
+  });
+});
+
+describe('memoryWriteTool', () => {
+  it('validate: missing layer → err', () => {
+    const r = memoryWriteTool.validate({ kind: 'user_preference', content: 'x' });
+    expect(r.ok).toBe(false);
+  });
+
+  it('validate: empty content → err', () => {
+    const r = memoryWriteTool.validate({ layer: 'longterm', kind: 'user_preference', content: '' });
+    expect(r.ok).toBe(false);
+  });
+
+  it('validate: > 300 chars → err', () => {
+    const r = memoryWriteTool.validate({
+      layer: 'longterm',
+      kind: 'user_preference',
+      content: 'x'.repeat(301),
+    });
+    expect(r.ok).toBe(false);
+  });
+
+  it('validate: ok', () => {
+    const r = memoryWriteTool.validate({
+      layer: 'longterm',
+      kind: 'user_preference',
+      content: 'use pnpm',
+    });
+    expect(r.ok).toBe(true);
+  });
+
+  it('execute: invokes svc.write with proper scope', async () => {
+    const svc = new StubMemoryService();
+    const r = await memoryWriteTool.execute(
+      { layer: 'longterm', kind: 'user_preference', content: 'use pnpm' },
+      mkCtx(svc) as never,
+    );
+    expect(r.ok).toBe(true);
+    expect(svc.writes).toHaveLength(1);
+    expect(svc.writes[0]?.content).toBe('use pnpm');
+    expect(svc.writes[0]?.scope.sessionId).toBeDefined();
+  });
+});
+
+describe('memoryListTool', () => {
+  it('validate: empty → ok', () => {
+    expect(memoryListTool.validate({}).ok).toBe(true);
+  });
+
+  it('execute: returns count + entries', () => {
+    const svc = new StubMemoryService();
+    svc.entries = [mkEntry({ id: id('e1') }), mkEntry({ id: id('e2') })];
+    const r = memoryListTool.execute({}, mkCtx(svc) as never);
+    return r.then((out: Result<{ count: number; entries: unknown[] }, Error>) => {
+      expect(out.ok).toBe(true);
+      if (out.ok) expect(out.value.count).toBe(2);
+    });
+  });
+});
+
+describe('memoryUpdateTool', () => {
+  it('validate: missing id → err', () => {
+    expect(memoryUpdateTool.validate({ content: 'x' }).ok).toBe(false);
+  });
+
+  it('execute: invokes svc.update', async () => {
+    const svc = new StubMemoryService();
+    svc.entries = [mkEntry({ id: id('e1') })];
+    const r = await memoryUpdateTool.execute(
+      { id: id('e1'), content: 'updated content' },
+      mkCtx(svc) as never,
+    );
+    expect(r.ok).toBe(true);
+    expect(svc.updates).toHaveLength(1);
+  });
+});
+
+describe('memoryRemoveTool', () => {
+  it('execute: invokes svc.remove', async () => {
+    const svc = new StubMemoryService();
+    svc.entries = [mkEntry({ id: id('e1') })];
+    const r = await memoryRemoveTool.execute({ id: id('e1') }, mkCtx(svc) as never);
+    expect(r.ok).toBe(true);
+    expect(svc.removes).toContain(id('e1'));
+  });
+});
+
+describe('memoryPromoteTool / memoryRejectTool / memoryPinTool / memoryArchiveTool', () => {
+  it('promote', async () => {
+    const svc = new StubMemoryService();
+    svc.entries = [mkEntry({ id: id('e1'), status: 'candidate' })];
+    const r = await memoryPromoteTool.execute({ id: id('e1') }, mkCtx(svc) as never);
+    expect(r.ok).toBe(true);
+  });
+
+  it('reject', async () => {
+    const svc = new StubMemoryService();
+    svc.entries = [mkEntry({ id: id('e1') })];
+    const r = await memoryRejectTool.execute({ id: id('e1') }, mkCtx(svc) as never);
+    expect(r.ok).toBe(true);
+  });
+
+  it('pin', async () => {
+    const svc = new StubMemoryService();
+    svc.entries = [mkEntry({ id: id('e1') })];
+    const r = await memoryPinTool.execute({ id: id('e1') }, mkCtx(svc) as never);
+    expect(r.ok).toBe(true);
+  });
+
+  it('archive', async () => {
+    const svc = new StubMemoryService();
+    svc.entries = [mkEntry({ id: id('e1') })];
+    const r = await memoryArchiveTool.execute({ id: id('e1') }, mkCtx(svc) as never);
+    expect(r.ok).toBe(true);
+  });
+});

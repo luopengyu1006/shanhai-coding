@@ -1,0 +1,160 @@
+#!/usr/bin/env tsx
+
+// SPEC §0.1 硬规则 10 + §M0-16 守卫断言：
+//   ① 不得存在项目级 .npmrc（ADR-0007）
+//   ② pnpm config list 必须含 engineStrict: true 与 nodeLinker: 'isolated'
+//   ③ 全部受版本文本文件必须 UTF-8 无 BOM；除 ADR-0008 白名单扩展名外不得含 CRLF
+// 三条守卫必须用 Node 实现，§3.3 明确禁止裸用 PS 5.1 Get-Content（GBK 解码使正则匹配静默失真）。
+
+import { execFileSync } from 'node:child_process';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { dirname, extname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = dirname(__filename);
+const ROOT = resolve(__dirname, '..');
+
+interface GuardResult {
+  name: string;
+  ok: boolean;
+  details: string[];
+}
+
+const IGNORE_DIRS = new Set(['node_modules', 'dist', '.git', 'tmp']);
+const ALLOW_CRLF_EXTS = new Set(['.cmd', '.bat', '.ps1', '.crlf-fixture']);
+const TEXT_EXTS_FOR_BOM_SCAN = new Set([
+  '.ts',
+  '.tsx',
+  '.js',
+  '.jsx',
+  '.mjs',
+  '.cjs',
+  '.json',
+  '.md',
+  '.yaml',
+  '.yml',
+  '.txt',
+  '.css',
+  '.html',
+]);
+
+function walk(dir: string): string[] {
+  const out: string[] = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    if (IGNORE_DIRS.has(entry.name) || entry.name.startsWith('.')) {
+      if (entry.isDirectory() && !entry.name.startsWith('.')) continue;
+      if (entry.name.startsWith('.')) continue;
+    }
+    const p = resolve(dir, entry.name);
+    if (entry.isDirectory()) {
+      out.push(...walk(p));
+    } else if (entry.isFile()) {
+      out.push(p);
+    }
+  }
+  return out;
+}
+
+export function guardNoNpmrc(): GuardResult {
+  const p = resolve(ROOT, '.npmrc');
+  return {
+    name: 'no-project-npmrc',
+    ok: !existsSync(p),
+    details: existsSync(p) ? [`项目根 .npmrc 存在: ${p}（违反 ADR-0007）`] : [],
+  };
+}
+
+export function guardPnpmConfig(): GuardResult {
+  const details: string[] = [];
+  let stdout = '';
+  try {
+    stdout = execFileSync('pnpm', ['config', 'list', '--json'], { cwd: ROOT, encoding: 'utf-8' });
+  } catch (e) {
+    return {
+      name: 'pnpm-config-effective',
+      ok: false,
+      details: [`pnpm config list --json 执行失败: ${(e as Error).message}`],
+    };
+  }
+
+  let parsed: Record<string, unknown> = {};
+  try {
+    parsed = JSON.parse(stdout) as Record<string, unknown>;
+  } catch (e) {
+    return {
+      name: 'pnpm-config-effective',
+      ok: false,
+      details: [`pnpm config 输出无法解析为 JSON: ${(e as Error).message}`],
+    };
+  }
+
+  const engineStrict = parsed.engineStrict === true || parsed['engine-strict'] === true;
+  const nodeLinker = parsed.nodeLinker === 'isolated' || parsed['node-linker'] === 'isolated';
+  if (!engineStrict)
+    details.push(
+      `engineStrict 必须为 true（当前: ${String(parsed.engineStrict)} / ${String(parsed['engine-strict'])}）`,
+    );
+  if (!nodeLinker)
+    details.push(
+      `nodeLinker 必须为 'isolated'（当前: ${String(parsed.nodeLinker)} / ${String(parsed['node-linker'])}）`,
+    );
+
+  return { name: 'pnpm-config-effective', ok: engineStrict && nodeLinker, details };
+}
+
+export function guardEncoding(): GuardResult {
+  const details: string[] = [];
+  const files = walk(ROOT);
+  for (const f of files) {
+    const ext = extname(f);
+    const buf = readFileSync(f);
+    if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) {
+      details.push(`BOM: ${f}`);
+      continue;
+    }
+    if (ALLOW_CRLF_EXTS.has(ext)) continue;
+    if (!TEXT_EXTS_FOR_BOM_SCAN.has(ext)) continue;
+    let hasCr = false;
+    for (let i = 0; i < buf.length; i += 1) {
+      if (buf[i] === 0x0d) {
+        hasCr = true;
+        break;
+      }
+    }
+    if (hasCr) details.push(`CRLF: ${f}`);
+  }
+  return { name: 'utf8-no-bom-no-crlf', ok: details.length === 0, details };
+}
+
+export interface AllGuards {
+  noNpmrc: GuardResult;
+  pnpmConfig: GuardResult;
+  encoding: GuardResult;
+  overall: { ok: boolean; failed: string[] };
+}
+
+export function runAllGuards(): AllGuards {
+  const noNpmrc = guardNoNpmrc();
+  const pnpmConfig = guardPnpmConfig();
+  const encoding = guardEncoding();
+  const failed = [noNpmrc, pnpmConfig, encoding].filter((g) => !g.ok).map((g) => g.name);
+  return {
+    noNpmrc,
+    pnpmConfig,
+    encoding,
+    overall: { ok: failed.length === 0, failed },
+  };
+}
+
+if (import.meta.url === `file://${process.argv[1]}`) {
+  const statSyncHit = statSync;
+  void statSyncHit;
+  const result = runAllGuards();
+  for (const g of [result.noNpmrc, result.pnpmConfig, result.encoding]) {
+    for (const d of g.details) {
+      console.error(`[${g.name}] ${d}`);
+    }
+  }
+  process.exit(result.overall.ok ? 0 : 1);
+}

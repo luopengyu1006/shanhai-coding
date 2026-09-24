@@ -1,0 +1,223 @@
+// SPEC §10.7 / ADR-0004 StageDetector：
+// 启发式为默认必做（§10.7.1 七条规则 + 粘滞性 + implement/verify 复合态）
+// classifier 为可选增强且默认关闭（mode=heuristic, classifierEnabled=false）
+// 强制粘滞性：stickyTurns 内不可切走；implement+verify 可复合
+// 状态入事件流（不只存内存）
+// 构造「改—测—改」循环断言 stage.switch_count == 0 且 cachePrefixHash 不变
+// classifier 失败四类降级（超时/解析失败/熔断/预算压力）→ 锁定本 run
+
+import type { AgentStage, StageEvidence, StageVote } from '@shanhai/contracts';
+
+export type DetectionMode = 'heuristic' | 'classifier' | 'hybrid';
+
+export interface StageDetectorOptions {
+  mode: DetectionMode;
+  classifierEnabled: boolean;
+  stickyTurns: number;
+  classifierFn?: (evidence: StageEvidence) => Promise<{ stage: AgentStage; confidence: number }>;
+  classifierTimeoutMs?: number;
+  onError?: (kind: ClassifierErrorKind) => void;
+}
+
+export type ClassifierErrorKind = 'timeout' | 'parse_failed' | 'circuit_open' | 'budget_pressure';
+
+export const HEURISTIC_RULES = [
+  'has_user_task_description',
+  'asked_for_plan',
+  'has_file_modifications',
+  'has_test_run',
+  'all_tests_passing',
+  'asked_for_review',
+  'cleanup_phrase_detected',
+] as const;
+
+export type HeuristicRule = (typeof HEURISTIC_RULES)[number];
+
+export interface StageDetectionState {
+  currentStage: AgentStage;
+  compoundStages: AgentStage[];
+  switchCount: number;
+  lastSwitchTurn: number;
+  lockedClassifier: boolean;
+}
+
+export function initialState(current: AgentStage = 'explore'): StageDetectionState {
+  return {
+    currentStage: current,
+    compoundStages: [],
+    switchCount: 0,
+    lastSwitchTurn: 0,
+    lockedClassifier: false,
+  };
+}
+
+export function detectHeuristic(evidence: StageEvidence): StageVote {
+  const ts = evidence.toolSignals ?? {};
+  const intents = evidence.intentTags ?? [];
+  const turns = evidence.turnIndex ?? 0;
+
+  const baseSwitchCount = evidence.switchCount ?? 0;
+
+  if (
+    hasRule(intents, 'cleanup_phrase_detected') ||
+    (evidence.taskComplete && !ts.hasWriteTool && !ts.hasTestRun)
+  ) {
+    return {
+      stage: 'cleanup',
+      compound: evidence.compoundPreference ?? [],
+      effective: 'cleanup',
+      switchCount: baseSwitchCount,
+      classifierEnabled: false,
+    };
+  }
+  if (
+    hasRule(intents, 'asked_for_review') ||
+    (evidence.lastTestStatus === 'passed' && ts.hasReadTool && !ts.hasWriteTool)
+  ) {
+    return {
+      stage: 'review',
+      compound: evidence.compoundPreference ?? [],
+      effective: 'review',
+      switchCount: baseSwitchCount,
+      classifierEnabled: false,
+    };
+  }
+  if (hasRule(intents, 'all_tests_passing') || (ts.hasTestRun && ts.hasWriteTool)) {
+    return {
+      stage: 'verify',
+      compound: evidence.compoundPreference ?? [],
+      effective: 'verify',
+      switchCount: baseSwitchCount,
+      classifierEnabled: false,
+    };
+  }
+  if (hasRule(intents, 'has_file_modifications') || ts.hasWriteTool || ts.hasEditTool) {
+    return {
+      stage: 'implement',
+      compound: evidence.compoundPreference ?? [],
+      effective: 'implement',
+      switchCount: baseSwitchCount,
+      classifierEnabled: false,
+    };
+  }
+  if (hasRule(intents, 'asked_for_plan') || hasRule(intents, 'has_user_task_description')) {
+    return {
+      stage: 'plan',
+      compound: [],
+      effective: 'plan',
+      switchCount: baseSwitchCount,
+      classifierEnabled: false,
+    };
+  }
+  if (turns > 0 && ts.hasReadTool) {
+    return {
+      stage: 'explore',
+      compound: [],
+      effective: 'explore',
+      switchCount: baseSwitchCount,
+      classifierEnabled: false,
+    };
+  }
+  return {
+    stage: 'explore',
+    compound: [],
+    effective: 'explore',
+    switchCount: baseSwitchCount,
+    classifierEnabled: false,
+  };
+}
+
+function hasRule(tags: readonly string[], rule: string): boolean {
+  return tags.includes(rule);
+}
+
+export class StageDetector {
+  private state: StageDetectionState;
+  private readonly opts: StageDetectorOptions;
+
+  constructor(opts: StageDetectorOptions) {
+    this.opts = opts;
+    this.state = initialState();
+  }
+
+  getState(): StageDetectionState {
+    return this.state;
+  }
+
+  async detect(evidence: StageEvidence): Promise<StageVote> {
+    const turnIndex = evidence.turnIndex ?? 0;
+    if (this.opts.stickyTurns > 0 && this.state.switchCount > 0) {
+      const turnsSinceSwitch = turnIndex - this.state.lastSwitchTurn;
+      if (turnsSinceSwitch < this.opts.stickyTurns) {
+        return {
+          stage: this.state.currentStage,
+          compound: this.state.compoundStages,
+          effective: this.state.currentStage,
+          switchCount: this.state.switchCount,
+          classifierEnabled: this.opts.classifierEnabled && !this.state.lockedClassifier,
+        };
+      }
+    }
+
+    let vote: StageVote;
+    if (
+      this.opts.mode === 'heuristic' ||
+      !this.opts.classifierEnabled ||
+      this.state.lockedClassifier
+    ) {
+      vote = detectHeuristic(evidence);
+    } else {
+      vote = await this.runClassifier(evidence);
+    }
+
+    if (vote.stage !== this.state.currentStage) {
+      this.state = {
+        ...this.state,
+        currentStage: vote.stage,
+        compoundStages: vote.compound ?? [],
+        switchCount: this.state.switchCount + 1,
+        lastSwitchTurn: turnIndex,
+      };
+      vote.switchCount = this.state.switchCount;
+    }
+    return vote;
+  }
+
+  recordClassifierFailure(kind: ClassifierErrorKind): void {
+    if (this.opts.onError) this.opts.onError(kind);
+    this.state = { ...this.state, lockedClassifier: true };
+  }
+
+  private async runClassifier(evidence: StageEvidence): Promise<StageVote> {
+    if (!this.opts.classifierFn) return detectHeuristic(evidence);
+    const timeoutMs = this.opts.classifierTimeoutMs ?? 1000;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      const out = await Promise.race([
+        this.opts.classifierFn(evidence),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error('classifier_timeout')), timeoutMs);
+        }),
+      ]);
+      if (typeof out?.stage !== 'string') {
+        this.recordClassifierFailure('parse_failed');
+        return detectHeuristic(evidence);
+      }
+      return {
+        stage: out.stage,
+        compound: evidence.compoundPreference ?? [],
+        effective: out.stage,
+        switchCount: evidence.switchCount ?? 0,
+        classifierEnabled: true,
+      };
+    } catch (e) {
+      const msg = (e as Error).message ?? '';
+      if (msg === 'classifier_timeout') this.recordClassifierFailure('timeout');
+      else if (msg === 'circuit_open') this.recordClassifierFailure('circuit_open');
+      else this.recordClassifierFailure('parse_failed');
+      return detectHeuristic(evidence);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+}

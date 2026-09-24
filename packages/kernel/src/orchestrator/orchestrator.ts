@@ -1,0 +1,567 @@
+import type {
+  AgentEvent,
+  IsoTimestamp,
+  LlmMessage,
+  LlmRequest,
+  LlmStreamChunk,
+  MemoryEntry,
+  MemoryLayer,
+  Message,
+  MessageId,
+  OrchestratorState,
+  ReflectContext,
+  RunHandle,
+  RunId,
+  RunOutcome,
+  SessionId,
+  SnapshotPort,
+  StartInput,
+  Tool,
+  ToolCallId,
+  ToolPipeline,
+} from '@shanhai/contracts';
+import { newMessageId, newRunId, newToolCallId } from '@shanhai/contracts';
+import type { EventStore, SnapshotTimingScheduler } from '@shanhai/storage';
+import type { CapDecision, GlobalCostCap } from './../cost/global-cost-cap.ts';
+
+export interface OrchestratorDeps {
+  eventStore: EventStore;
+  tools: ReadonlyMap<string, Tool>;
+  pipeline: ToolPipeline;
+  snapshot: SnapshotPort;
+  // M5-02：可选快照时机调度器；未提供则不触发 snapshot capture
+  snapshotTiming?: SnapshotTimingScheduler;
+  // M5-19：可选全局日 / 月费用上限熔断；未提供则不检查
+  usageRepo?: UsageRepositoryHandle;
+  costCap?: GlobalCostCap;
+  // M3-12：可选 run-end reflect 流程；未注入则不触发
+  memory?: {
+    reflect(ctx: ReflectContext): Promise<MemoryEntry[]>;
+    list(filter: { layer?: MemoryLayer[]; status?: string[] }): MemoryEntry[];
+  };
+  chat(req: LlmRequest): AsyncIterable<LlmStreamChunk>;
+  now: () => IsoTimestamp;
+  stateOf(sessionId: SessionId): Promise<OrchestratorState>;
+  publish(event: AgentEvent): void;
+}
+
+export class Orchestrator {
+  private readonly deps: OrchestratorDeps;
+  private readonly states = new Map<SessionId, OrchestratorState>();
+  private readonly aborts = new Map<RunId, AbortController>();
+  private readonly handlers = new Map<SessionId, Set<(e: AgentEvent) => void>>();
+
+  constructor(deps: OrchestratorDeps) {
+    this.deps = deps;
+  }
+
+  async start(input: StartInput): Promise<RunHandle> {
+    // M5-19：先检查全局费用上限；超限则拒收并发 cost.cap.exceeded 事件
+    const capDecision = await this.checkCostCap(input.sessionId);
+    if (capDecision && !capDecision.allowed) {
+      const at = this.deps.now();
+      await this.appendEvent(input.sessionId, {
+        type: 'cost.cap.exceeded',
+        scope: capDecision.scope ?? 'daily',
+        usedCostUsd: capDecision.usedCostUsd,
+        capCostUsd: capDecision.capCostUsd ?? (0 as never),
+        sessionId: input.sessionId,
+        reason: capDecision.reason,
+        at,
+      });
+      this.states.set(input.sessionId, 'await_input');
+      // 拒绝：不分配 runId / abort controller
+      return {
+        sessionId: input.sessionId,
+        runId: '' as RunId,
+        abort: async () => undefined,
+        done: Promise.resolve({ status: 'rejected' as never, runId: '' as RunId }),
+        rejection: capDecision,
+      } as RunHandle;
+    }
+    const runId = newRunId();
+    const ac = new AbortController();
+    this.aborts.set(runId, ac);
+    this.states.set(input.sessionId, 'run_start');
+    await this.appendEvent(input.sessionId, {
+      type: 'run.started',
+      runId,
+      sessionId: input.sessionId,
+      trigger: input.trigger ?? 'user',
+      at: this.deps.now(),
+    });
+    // M5-02：run_start 时机 capture（fire-and-forget）
+    void this.deps.snapshotTiming?.onRunStart({
+      sessionId: input.sessionId,
+      runId,
+      workspaceRoot: input.workspaceRoot ?? '',
+    });
+    this.runLoop(input, runId, ac.signal).catch((e) => {
+      this.deps.publish({
+        kind: 'error',
+        runId,
+        code: 'E_INTERNAL',
+        message: (e as Error).message,
+        userMessage: 'Orchestrator 内部错误',
+        retryable: false,
+      });
+    });
+    return {
+      sessionId: input.sessionId,
+      runId,
+      abort: async () => ac.abort(),
+      done: this.makeDonePromise(input.sessionId, runId),
+    };
+  }
+
+  // M5-19：调用 GlobalCostCap；未注入时不检查（返回 null）
+  private async checkCostCap(sessionId: SessionId): Promise<CapDecision | null> {
+    if (!this.deps.costCap || !this.deps.usageRepo) return null;
+    try {
+      return this.deps.costCap.check(this.deps.usageRepo);
+    } catch (e) {
+      // §3.2 DI 失败不应阻塞 run；记错误并放行
+      this.deps.publish({
+        kind: 'error',
+        runId: '' as RunId,
+        code: 'E_COST_CAP_EXCEEDED',
+        message: `cost cap check failed: ${(e as Error).message}`,
+        userMessage: '费用上限检查失败；本次 run 已放行',
+        retryable: false,
+      });
+      void sessionId;
+      return null;
+    }
+  }
+
+  async resume(sessionId: SessionId): Promise<RunHandle> {
+    return this.start({ sessionId, trigger: 'resume' });
+  }
+
+  getState(sessionId: SessionId): OrchestratorState {
+    return this.states.get(sessionId) ?? 'await_input';
+  }
+
+  subscribe(sessionId: SessionId, fn: (e: AgentEvent) => void): () => void {
+    let set = this.handlers.get(sessionId);
+    if (!set) {
+      set = new Set();
+      this.handlers.set(sessionId, set);
+    }
+    set.add(fn);
+    return () => {
+      set?.delete(fn);
+    };
+  }
+
+  private emit(sessionId: SessionId, ev: AgentEvent): void {
+    const set = this.handlers.get(sessionId);
+    if (set) for (const fn of set) fn(ev);
+    this.deps.publish(ev);
+  }
+
+  private async runLoop(input: StartInput, runId: RunId, signal: AbortSignal): Promise<void> {
+    const sessionId = input.sessionId;
+    this.states.set(sessionId, 'assemble_context');
+
+    // M3-12：本 run 收集的 user/assistant 文本，供 run-end reflect 使用
+    const runMessages: Array<{ role: 'user' | 'assistant' | 'system' | 'tool'; content: string }> =
+      (input.history ?? []).map((h) => ({
+        role: h.role,
+        content: h.content,
+      }));
+    const pushRunMessage = (
+      role: 'user' | 'assistant' | 'system' | 'tool',
+      content: string,
+    ): void => {
+      if (!content) return;
+      runMessages.push({ role, content });
+      // 限定 run 内消息总长度，避免 reflector 触发器在长 run 上扫描过大
+      const max = 200;
+      if (runMessages.length > max) runMessages.splice(0, runMessages.length - max);
+    };
+    for (const h of input.history ?? []) {
+      if (h.content) pushRunMessage(h.role, h.content);
+    }
+
+    let turnIndex = 0;
+    while (!signal.aborted) {
+      const startMs = Date.now();
+      const toolCalls: Array<{ id: ToolCallId; name: string; args: unknown }> = [];
+
+      const historyMessages: LlmMessage[] = (input.history ?? []).map((h) => ({
+        role: h.role,
+        content: h.content,
+        ...(h.toolCalls
+          ? { toolCalls: h.toolCalls.map((c) => ({ ...c, id: c.id as ToolCallId })) }
+          : {}),
+      }));
+      const req: LlmRequest = {
+        role: 'executor',
+        messages: historyMessages,
+        meta: { sessionId, runId, purpose: input.purpose ?? 'execute', attempt: 1 },
+      };
+
+      this.states.set(sessionId, 'llm_stream');
+      let finishReason: 'stop' | 'tool_calls' | 'length' | 'error' = 'stop';
+      let fullText = '';
+      for await (const chunk of this.deps.chat(req)) {
+        if (signal.aborted) break;
+        if (chunk.type === 'text_delta') {
+          fullText += chunk.text;
+          this.emit(sessionId, {
+            kind: 'text.delta',
+            runId,
+            messageId: this.makeMessageId(),
+            text: chunk.text,
+          });
+        } else if (chunk.type === 'finish') {
+          if (chunk.finishReason === 'tool_calls') finishReason = 'tool_calls';
+          else if (chunk.finishReason === 'length') finishReason = 'length';
+          else if (chunk.finishReason === 'error') finishReason = 'error';
+        }
+      }
+      // M3-12：本轮的 assistant 文本入消息流
+      if (fullText.length > 0) pushRunMessage('assistant', fullText);
+      if (fullText.length > 0) {
+        const msg = this.assembleAssistantMessage(fullText, toolCalls);
+        await this.appendEvent(sessionId, {
+          type: 'message.appended',
+          messageId: msg.id,
+          runId,
+          message: msg,
+          at: this.deps.now(),
+        });
+        this.emit(sessionId, { kind: 'message.completed', runId, message: msg });
+      }
+
+      if (finishReason === 'tool_calls' && toolCalls.length > 0) {
+        this.states.set(sessionId, 'tool_execute');
+        await this.executeTools(sessionId, runId, toolCalls, signal, turnIndex);
+        // M5-02：每轮结束调用 periodic 触发（如果满足 N 轮阈值）
+        void this.deps.snapshotTiming?.onTurnComplete({
+          sessionId,
+          runId,
+          workspaceRoot: this.getWorkspaceRoot(input),
+        });
+        turnIndex += 1;
+        continue;
+      }
+
+      await this.appendEvent(sessionId, {
+        type: 'run.completed',
+        runId,
+        status: 'completed',
+        usage: {
+          promptTokens: 0,
+          completionTokens: 0,
+          cachedTokens: 0,
+          totalTokens: 0,
+          costUsd: 0,
+          llmCalls: 1,
+          toolCalls: toolCalls.length,
+          durationMs: Date.now() - startMs,
+          byRole: emptyByRole(),
+        },
+        at: this.deps.now(),
+      });
+      this.emit(sessionId, {
+        kind: 'run.completed',
+        runId,
+        status: 'completed',
+        usage: emptyUsage(),
+      });
+      this.states.set(sessionId, 'await_input');
+
+      // M3-12：run-end reflect 流程（§7.6 + §10.5）
+      //   fire-and-forget；失败不阻塞 run.completed 收尾
+      if (this.deps.memory) {
+        void this.runEndReflect(input, runId, runMessages).catch(() => undefined);
+      }
+
+      break;
+    }
+    this.aborts.delete(runId);
+  }
+
+  /**
+   * M3-12 run-end reflect 流程入口：
+   *   1. 用 ReflectCoordinator 抽取候选 → 调 memory.reflect 落地
+   *   2. emit memory.updated 事件
+   *   3. 失败/超时降级，不影响 run 主链路
+   */
+  private async runEndReflect(
+    input: StartInput,
+    runId: RunId,
+    messages: ReadonlyArray<{ role: 'user' | 'assistant' | 'system' | 'tool'; content: string }>,
+  ): Promise<void> {
+    if (!this.deps.memory) return;
+    const sessionId = input.sessionId;
+    // §7.6 reflect 流程：scope 默认按当前 session 的 projectKey/userId
+    const reflectCtx: ReflectContext = {
+      runId,
+      sessionId,
+      candidates: this.buildReflectCandidates(messages, runId),
+    };
+    try {
+      const written = await this.deps.memory.reflect(reflectCtx);
+      // 二次查 promoted（pattern_mining 自动 promote）
+      const promoted = this.deps.memory
+        .list({ status: ['active', 'pinned'] })
+        .filter((e) => written.some((w) => w.id === e.id && w.status === 'candidate'));
+      void promoted;
+      // emit memory.updated 事件（与 contracts 对齐）
+      this.deps.publish({
+        kind: 'memory.updated',
+        entries: written.map((e) => ({
+          id: String(e.id),
+          layer: e.layer,
+          kind: String(e.kind),
+          content: e.content,
+        })),
+      });
+    } catch {
+      // reflect 失败不影响 run 主链路
+    }
+  }
+
+  /**
+   * M3-12：从本 run 消息流构建 ReflectContext.candidates
+   *   简单关键字扫描（与 MemoryExtractor 默认规则对齐），后续 M5-22 接 LLM classifier
+   */
+  private buildReflectCandidates(
+    messages: ReadonlyArray<{ role: 'user' | 'assistant' | 'system' | 'tool'; content: string }>,
+    runId: RunId,
+  ): ReflectContext['candidates'] {
+    const recent = messages.filter((m) => m.role === 'user' || m.role === 'assistant').slice(-20);
+    const out: ReflectContext['candidates'] = [];
+    const seen = new Set<string>();
+    const EXPLICIT = [
+      { re: /记住[：:，,]?\s*(.+?)(?:[。.!！]|$)/, kind: 'user_preference' as const },
+      { re: /以后都?\s*(?:用|要|使用)\s*(.+?)(?:[。.!！]|$)/, kind: 'user_preference' as const },
+      { re: /不要再?\s*(.+?)(?:[。.!！]|$)/, kind: 'user_preference' as const },
+      { re: /永远(都?)?\s*(.+?)(?:[。.!！]|$)/, kind: 'user_preference' as const },
+      { re: /从现在起\s*,?\s*(.+?)(?:[。.!！]|$)/, kind: 'user_preference' as const },
+      { re: /提醒我\s*(.+?)(?:[。.!！]|$)/, kind: 'user_preference' as const },
+      { re: /(?:禁止|永远不要|不允许)\s*(.+?)(?:[。.!！]|$)/, kind: 'user_preference' as const },
+      { re: /(?:不要|不应该)\s+(.+?)(?:[。.!！]|$)/, kind: 'correction' as const },
+    ];
+    for (const m of recent) {
+      for (const r of EXPLICIT) {
+        const match = r.re.exec(m.content);
+        if (!match) continue;
+        const captured = (match[1] ?? '').trim();
+        if (!captured || captured.length > 300) continue;
+        const key = `${r.kind}::${captured}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push({
+          layer: 'longterm',
+          kind: r.kind,
+          content: captured,
+          scope: {},
+          status: 'candidate',
+          confidence: r.kind === 'user_preference' ? 1.0 : 0.9,
+          source: { type: 'agent_reflection', runId },
+          tags: ['reflect', r.kind],
+        });
+      }
+    }
+    return out;
+  }
+
+  private async executeTools(
+    sessionId: SessionId,
+    runId: RunId,
+    calls: Array<{ id: ToolCallId; name: string; args: unknown }>,
+    signal: AbortSignal,
+    _turnIndex: number,
+  ): Promise<void> {
+    for (const c of calls) {
+      if (signal.aborted) break;
+      const tool = this.deps.tools.get(c.name);
+      if (!tool) {
+        await this.appendEvent(sessionId, {
+          type: 'error.occurred',
+          runId,
+          code: 'E_TOOL_NOT_FOUND',
+          retryable: false,
+          message: `tool not found: ${c.name}`,
+          at: this.deps.now(),
+        });
+        continue;
+      }
+      const tcid = newToolCallId();
+      // M5-02：before_dangerous 时机 — 危险工具调用前 capture
+      if (tool.manifest.permission === 'destructive') {
+        const targets = this.extractDangerTargets(c.args);
+        void this.deps.snapshotTiming?.onDangerousTool(
+          {
+            sessionId,
+            runId,
+            workspaceRoot: this.getWorkspaceRoot({ sessionId, workspaceRoot: '' }),
+          },
+          targets,
+        );
+      }
+      await this.appendEvent(sessionId, {
+        type: 'tool.call.requested',
+        toolCallId: tcid,
+        runId,
+        name: c.name,
+        input: c.args,
+        at: this.deps.now(),
+      });
+      this.emit(sessionId, {
+        kind: 'tool.call.started',
+        runId,
+        toolCallId: tcid,
+        name: c.name,
+        args: c.args,
+        tier: tool.manifest.permission,
+      });
+      const out = await this.deps.pipeline.run({
+        tool,
+        args: c.args,
+        ctx: {
+          sessionId,
+          runId,
+          toolCallId: tcid,
+          workspaceRoot: '',
+          signal,
+          services: {} as never,
+          emit: () => undefined,
+          async requestPermission() {
+            return { effect: 'allow', scope: 'once', remembered: false };
+          },
+          logger: { info() {}, warn() {}, error() {}, debug() {} } as never,
+          budget: { remainingTokens: 0, remainingMs: 0 },
+          startTime: Date.now(),
+        },
+      });
+      await this.appendEvent(sessionId, {
+        type: 'tool.call.completed',
+        toolCallId: tcid,
+        result: out.artifactRef
+          ? {
+              kind: 'externalized',
+              artifactId: out.artifactRef.artifactId,
+              summary: out.artifactRef.summary,
+              preview: out.artifactRef.preview,
+              totalBytes: out.artifactRef.totalBytes,
+            }
+          : { kind: 'inline', text: out.value != null ? JSON.stringify(out.value) : '' },
+        isError: out.status !== 'ok',
+        durationMs: out.durationMs,
+        at: this.deps.now(),
+      });
+      this.emit(sessionId, {
+        kind: 'tool.call.completed',
+        runId,
+        toolCallId: tcid,
+        result: out.artifactRef
+          ? {
+              kind: 'externalized',
+              artifactId: out.artifactRef.artifactId,
+              summary: out.artifactRef.summary,
+              preview: out.artifactRef.preview,
+              totalBytes: out.artifactRef.totalBytes,
+            }
+          : { kind: 'inline', text: out.value != null ? JSON.stringify(out.value) : '' },
+        isError: out.status !== 'ok',
+        durationMs: out.durationMs,
+      });
+    }
+  }
+
+  private async appendEvent(
+    sessionId: SessionId,
+    event: Parameters<EventStore['append']>[1],
+  ): Promise<void> {
+    await this.deps.eventStore.append(sessionId, event);
+  }
+
+  private makeMessageId(): MessageId {
+    return newMessageId();
+  }
+
+  private assembleAssistantMessage(
+    text: string,
+    toolCalls: Array<{ id: ToolCallId; name: string; args: unknown }>,
+  ): Message {
+    return {
+      id: newMessageId(),
+      role: 'assistant',
+      parts: [
+        ...(text ? ([{ type: 'text', text }] as const) : []),
+        ...toolCalls.map(
+          (c) => ({ type: 'tool_use', id: c.id, name: c.name, input: c.args }) as const,
+        ),
+      ] as Message['parts'],
+      tokens: Math.ceil(text.length / 3.6),
+      createdAt: this.deps.now(),
+      compactionLevel: 0,
+      meta: {},
+    };
+  }
+
+  private makeDonePromise(sessionId: SessionId, runId: RunId): Promise<RunOutcome> {
+    return new Promise<RunOutcome>((resolve) => {
+      const off = this.subscribe(sessionId, (ev) => {
+        if (ev.kind === 'run.completed' && ev.runId === runId) {
+          off();
+          resolve({ status: ev.status, runId });
+        }
+      });
+    });
+  }
+
+  // ─── M5-02 助手：提取 workspaceRoot + dangerous targets ───
+  private getWorkspaceRoot(input: { sessionId: SessionId; workspaceRoot?: string }): string {
+    return input.workspaceRoot ?? '';
+  }
+
+  private extractDangerTargets(args: unknown): string[] {
+    // 提取 args.path / args.file_path / args.target 等
+    if (!args || typeof args !== 'object') return [];
+    const a = args as Record<string, unknown>;
+    const targets: string[] = [];
+    for (const key of ['path', 'file_path', 'target', 'paths', 'files']) {
+      const v = a[key];
+      if (typeof v === 'string') targets.push(v);
+      if (Array.isArray(v)) {
+        for (const item of v) if (typeof item === 'string') targets.push(item);
+      }
+    }
+    return targets;
+  }
+}
+
+export function emptyByRole(): Record<
+  import('@shanhai/contracts').ModelRole,
+  { tokens: number; costUsd: number; calls: number }
+> {
+  return {
+    planner: { tokens: 0, costUsd: 0, calls: 0 },
+    executor: { tokens: 0, costUsd: 0, calls: 0 },
+    compactor: { tokens: 0, costUsd: 0, calls: 0 },
+    classifier: { tokens: 0, costUsd: 0, calls: 0 },
+    embedder: { tokens: 0, costUsd: 0, calls: 0 },
+    vision: { tokens: 0, costUsd: 0, calls: 0 },
+    fallback: { tokens: 0, costUsd: 0, calls: 0 },
+  };
+}
+
+export function emptyUsage(): import('@shanhai/contracts').RunUsage {
+  return {
+    promptTokens: 0,
+    completionTokens: 0,
+    cachedTokens: 0,
+    totalTokens: 0,
+    costUsd: 0,
+    llmCalls: 0,
+    toolCalls: 0,
+    durationMs: 0,
+    byRole: emptyByRole(),
+  };
+}

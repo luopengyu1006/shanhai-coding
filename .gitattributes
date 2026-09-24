@@ -1,0 +1,42 @@
+* text=auto eol=lf
+
+*.cmd text eol=crlf
+*.bat text eol=crlf
+*.ps1 text eol=crlf
+
+*.crlf-fixture text eol=crlf
+*.lf-fixture text eol=lf
+*.noeol-fixture text eol=lf
+
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.ico binary
+*.icns binary
+
+*.onnx binary
+*.wasm binary
+*.node binary
+*.bin binary
+
+*.zip binary
+*.gz binary
+*.tgz binary
+*.7z binary
+
+*.ttf binary
+*.otf binary
+*.woff binary
+*.woff2 binary
+
+*.exe binary
+*.dll binary
+*.dylib binary
+*.so binary
+*.pdb binary
+
+*.pdf binary
+*.mp3 binary
+*.wav binary

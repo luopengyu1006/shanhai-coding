@@ -1,0 +1,101 @@
+import type {
+  Milliseconds,
+  ProviderId,
+  RunId,
+  SessionId,
+  TokenCount,
+  ToolCallId,
+  Usd,
+} from './ids.ts';
+import type { FinishReason, ModelRole } from './model.ts';
+
+export interface LlmToolSchema {
+  name: string;
+  description: string;
+  parameters: unknown;
+}
+
+export type LlmMessagePart =
+  | { type: 'text'; text: string }
+  | { type: 'image'; mimeType: string; data: string };
+
+export interface LlmMessage {
+  role: 'system' | 'user' | 'assistant' | 'tool';
+  parts?: LlmMessagePart[];
+  content?: string;
+  name?: string;
+  toolCallId?: ToolCallId;
+  toolCalls?: Array<{ id: ToolCallId; name: string; args: unknown }>;
+}
+
+export interface CacheControlHint {
+  systemPrefixStable: boolean;
+  toolsStable: boolean;
+  breakpoints: number[];
+}
+
+export interface LlmRequestMeta {
+  sessionId: SessionId;
+  runId: RunId;
+  purpose: string;
+  attempt: number;
+}
+
+export interface LlmRequest {
+  role: ModelRole;
+  messages: LlmMessage[];
+  tools?: LlmToolSchema[];
+  toolChoice?: 'auto' | 'none' | 'required' | { name: string };
+  temperature?: number;
+  maxOutputTokens?: TokenCount;
+  stop?: string[];
+  cacheControl?: CacheControlHint;
+  signal?: AbortSignal;
+  meta: LlmRequestMeta;
+}
+
+export interface LlmUsage {
+  promptTokens: TokenCount;
+  completionTokens: TokenCount;
+  cachedPromptTokens: TokenCount;
+  costUsd: Usd;
+  modelId: string;
+  providerId: ProviderId;
+  latencyMs: Milliseconds;
+  ttftMs: Milliseconds;
+}
+
+export type LlmStreamChunk =
+  | { type: 'text_delta'; text: string }
+  | { type: 'reasoning_delta'; text: string }
+  | {
+      type: 'tool_call_delta';
+      index: number;
+      id?: ToolCallId;
+      name?: string;
+      argsJsonFragment?: string;
+    }
+  | { type: 'usage'; usage: LlmUsage }
+  | { type: 'finish'; finishReason: FinishReason };
+
+export interface RoutingPolicy {
+  roleAssignments: Record<ModelRole, string>;
+  downgradeChain: Record<ModelRole, string[]>;
+  rules: Array<{
+    when: {
+      purposeMatches?: string;
+      estimatedInputTokensGt?: TokenCount;
+      requiresVision?: boolean;
+      budgetPressureGt?: number;
+      sessionStage?: 'explore' | 'implement' | 'verify' | 'review';
+    };
+    apply: { role?: ModelRole; modelId?: string };
+    priority: number;
+  }>;
+}
+
+export interface TokenCounter {
+  count(text: string, modelId: string): TokenCount;
+  countMessages(msgs: LlmMessage[], modelId: string): TokenCount;
+  countTools(tools: LlmToolSchema[], modelId: string): TokenCount;
+}
