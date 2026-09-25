@@ -42,7 +42,10 @@ export class Tracer {
       runId: input.runId ?? null,
     };
     this.spans.push(span);
-    return span;
+    // 返回快照副本：调用方持有的 span 是「开始时刻」的视图，
+    // 不得随后续 finish() 对内部记录的改写而漂移（避免内部可变引用外泄）。
+    // 需要观察最新状态请调用 list()。
+    return { ...span, attrs: { ...span.attrs } };
   }
 
   finish(

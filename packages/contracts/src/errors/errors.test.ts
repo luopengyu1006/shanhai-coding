@@ -22,7 +22,10 @@ describe('@shanhai/contracts errors', () => {
     expect(e.ok).toBe(false);
 
     const m = map(ok(2), (n) => n * 3);
-    expect(m.ok && m.value).toBe(3);
+    expect(m.ok && m.value).toBe(6);
+    // map 语义：成功值只经过映射函数一次（ok(2) → 2 * 3 = 6），失败值原样透传
+    const mErr = map(err(new GenericError({ message: 'boom' })), (n: number) => n * 3);
+    expect(mErr.ok).toBe(false);
   });
 
   it('concrete error carries code/retryable/userMessage', () => {

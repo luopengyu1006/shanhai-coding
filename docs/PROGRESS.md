@@ -17,12 +17,26 @@
 | 2026-09-24T16:23:40.293Z | `AUDIT-01` | docs + all | done | 文档 vs 代码全量校真：实测门禁基线（lint 84 errors / typecheck 728 个去重错误 / test 293 失败）+ 7 类根因分类 + 2 处「假绿」门禁 + 9 处「已勾选但为 stub」+ 4 个包 barrel 导出缺失 + renderer 测试 0 执行 + 文档不一致清单 + P0~P3 修复顺序 |
 | 2026-09-24T17:05:00.000Z | `FIX-01` | scripts + contracts + kernel + plugins + telemetry + root | done | **P0 全部 6 项完成**：`git init` + 干净基线 commit `1f1717c`（177 个源文件剥离 BOM、52 个临时产物归档、`.gitignore` 补三条规则）；3 处入口守卫改用新的可测 `isMainModule`（附 14 个跨平台用例）；2 处语法错误修复；RC-1 barrel 自引用修复；`ALLOWED_DEPS` 按 §3.2 放宽 desktop/retrieval；`telemetry` 补 `eval` script。**额外发现并修复 4 处**：`ci-guard` 的 `spawnSync pnpm ENOENT`、`scripts/vitest.config.ts` 漏跑 `ci-guard.test.ts`、185 个文件的 BOM、`check-boundaries.test.ts` 改为棘轮断言。typecheck 728 → **683**，test 用例失败 293 → **217**、通过 515 → **615**。详见 §10。已提交为 `1973c82` |
 | 2026-09-24T17:40:00.000Z | `FIX-02` | config + tools-builtin | done | **P1 首批：RC-6 清零 + `registry.ts` 53 错全清 + `@shanhai/config` 成为第一个全绿包**。① `config/src/loader.ts` 的 `AppConfig` / `DEFAULT_CONFIG` 由误引 `@shanhai/contracts` 改回 `./defaults.ts`，补 `type AppConfigInput` 导入，并删掉与 `index.ts` 的 `export * from './defaults.ts'` 撞车的两行冗余转出；`loader.test.ts` 补上缺失的 `DEFAULT_CONFIG` 导入（该文件用了它却从未 import，是 TS2304 + 用例 ReferenceError 的双成因）→ **`config` 包 typecheck 5 错降至 0、测试 4/4 全过**；② `tools-builtin/src/registry.ts` 的 5 条错位 re-export 重构：30 个 manifest 类型 / `CORE_M1_TOOL_NAMES` / `memory_*` / `checkpoint_*` 一律**删除转出**（包根 `index.ts` 已直接 `export *` 其归属模块，重复转出正是 TS2308 的成因），改为按需 `import { ALL_MEMORY_TOOLS }` / `import { ALL_CHECKPOINT_TOOLS }` 供内部 `withRun` 包装使用；仅保留 `getReadTracker` / `markRead` 一条转出并修正路径（`fs-tools` 未被 `index.ts` 直接导出，这是唯一公开路径）→ `registry.ts` 53 错降至 **0**，`tools-builtin` 304 → **250**。typecheck 683 → **624**（累计 728 → 624，**−104 / −14.3%**）；`TS2308` 2 → **0**；`TS2305` 121 → **70**；`TS2304` 104 → **102**；测试文件 ✗73→**72**、用例 ✗217→**215**；lint 零回归（84 err / 14 warn / 327 files 完全一致）。详见 §11 |
+| 2026-09-24T17:45:32Z | `FIX-03` | all | done | （补记）RC-2 跨包导入漂移清零：TS2305 70 → 0，26 文件 72 处符号引用改指真实归属（全仓 export 扫描核实，非人工猜测）；typecheck 624 → 548、用例 ✓617 → 726；commit `9fd7314`，详见 §12.2 |
+| 2026-09-24T17:48:00Z | `FIX-04` | all | done | （补记）RC-4 `import type` 被当值使用清零：TS1361 33 → 0（13 文件 17 处）；typecheck 548 → 515、用例 ✗224 → 179 / ✓726 → 758；`cli` 成为第二个全绿包；commit `5611a45`，详见 §12.2 |
+| 2026-09-24T17:52:30Z | `FIX-05` | all | done | （补记）补齐缺失导入：35 文件 45 符号（全仓索引扫描，0 歧义 0 缺失），TS2304 102 → 0、TS2339 46 → 1，连带消解 TS18046/TS2554/TS7006；typecheck 515 → 333、用例 ✗173 / ✓873；`ALLOWED_DEPS` 补 `desktop → tools-builtin`；commit `59e2217`，详见 §12.2 |
+| 2026-09-24T18:04:16Z | `FIX-06` | all | done | （补记）RC-3 index-signature 点访问清零：TS4111 301 → 0（28 文件 403 处 `obj.prop` → `obj['prop']`，100% 由 tsc 坐标定位）；typecheck 331 → 30，测试 ✗173 / ✓873 逐位不变（语义无损）；**新增 403 条 info 级 `useLiteralKeys`，暴露 SPEC §3.3 tsconfig 与 biome 规范互斥 → 登记 QQ-0007（QUESTIONS.md 缺条目，见 §12.5）**；commit `3c96a1d`，详见 §12.2 |
+| 2026-09-24T18:09:05Z | `FIX-07` | all | done | （补记）RC-2 残余 TS2724 清零（8 → 0）：根因为 FIX-03 正则只覆盖 TS2305 报文格式；改用全仓 symbol→file 自动归属索引，7 文件 10 处迁移；typecheck 32 → 18；commit `ea0f142`，详见 §12.2 |
+| 2026-09-24T18:23:10Z | `FIX-08` | all | done | （补记）**typecheck 全绿：12 包 0 错误（P1 完成），累计 728 → 0，本仓库第一次真正通过类型检查门禁**；长尾 18 错含 SnapshotPort 统一到单一权威定义（**登记 QQ-0008，QUESTIONS.md 缺条目，见 §12.5**）、embedding 长度校验因 NaN 从未生效的真实缺陷修复、hook-registry 死代码清理；用例 ✗155 / ✓891，`cli`+`config` 测试全绿；commit `11785f8`，详见 §12.2 |
+| 2026-09-24T18:42:12Z | `FIX-09` | apps/renderer | done | （补记）恢复 renderer 测试执行（`.ts` → `.tsx` 扩展名修复）：0 → 54 用例全绿；并修复真实缺陷——`computeHunks` 重写为 LCS 行级 diff（原贪心算法单行变更吞并相邻行）、InputBox 从 form 读 `.value` 的逻辑错误、TerminalInput 受控草稿清空；renderer biome 0 err + tsc 0 err；commit `35c684b`，详见 §12.2 |
+| 2026-09-24T19:10:11Z | `FIX-10` | test 基建 + storage + telemetry | done | （补记）恢复 vitest 工程化收集：**Vitest 5 已移除 `vitest.workspace.ts` 支持**（静默被忽略 → 仅 451 用例被执行、76 文件收集失败），改由根 `vitest.config.ts` 的 `test.projects` 接管（**SPEC §M0-04 与 §3.1 目录树仍写 workspace 文件，属未登记漂移，见 §12.5**）；收集恢复至 1123 用例；better-sqlite3 v11 命名参数「裸名」约定的系统性修复（`normalizeParams` 集中剥前缀）；storage 39/39 全绿；全量 ✗155 → 107 / ✓963 → 1011；commit `677747d`，详见 §12.2 |
+| 2026-09-24T20:05:21Z | `FIX-11` | guard | done | （补记）guard 包 11 处测试失败全修复（84/84 绿）：path-guard 先包含性后存在性、`dd` 危险命令正则 `\b` 边界、secret-store 脱敏二次匹配 + `:memory:` 真内存化、guard 指纹归一化 `<user>`、shadow-git `<userData>` 占位符解析；commit `20eecc2`，详见 §12.2 |
+| 2026-09-24T23:09:59Z | `FIX-12` | kernel | done | （补记）kernel memory + context/compactor/prompt 簇 31 处测试失败修复（21 文件全绿）：memory-store 防御性过滤、markdown 双写竞态、injector 确定性排序、secret-scanner 双路径高熵检测、dedup 按 §7.6 守则 2 重写、overflow-healer 三步修复、truncation 权威 token 计数、cachePrefixHash 排除波动段；commit `5897f50`，详见 §12.2 |
+| 2026-09-25T00:00:57Z | `FIX-13` | kernel + telemetry + desktop | done | （补记）kernel orchestrator/tools 簇修复 + ToolResult 信封对齐：runLoop 补 `tool_call_delta` 分片归并（此前 toolCalls 恒空、executeTools 是死代码）、`start()` 补 settle RunHandle.done（原实现内部异常令调用方永久挂起）、loop-guard 观察字段丢失致两模式永久哑火、tool-registry `enabled` 误判把内置工具全部过滤、tool-pipeline ESM 下 `require()` 修复；**kernel 32/32 文件全绿**；telemetry ✗3 → 2；commit `af2c831`，详见 §12.2 |
+| 2026-09-25T16:31:43Z | `FIX-14` | contracts + desktop + guard + providers + storage + telemetry | done | 六包剩余测试失败修复（8 文件，明细与验证见 §12.3）：ipc-router 修复 `partial_output` 被静默全丢与 `'__placeholder__'` sessionId、window-security 白名单 origin 归一化（此前外链全部被拒）、event-store fold 去挂钟读取、repair 尾逗号跨空白判定、trace span 快照副本防内部引用外泄 + 三个测试自身缺陷修复；**六包 268/268 用例全绿**；全量 35✗ / 1083✓ / 5skip、typecheck 0 错、lint 零新增回归；**本提交同时补记 FIX-03~13 流水（§12.2）并更新当前状态快照，恢复「文档与代码同 commit」纪律** |
 
-**核心结论**：本文件与 `SPEC.md` §19 记录的任务完成度**显著领先于代码的真实可构建状态**。`pnpm verify` 当前在第一步（lint）即失败，§0.5 DoD 第 1 条（`pnpm verify` 全绿）对所有已勾选任务卡均不成立。后续任何新任务卡都必须在本节记录的基线之上开工，**不得再沿用历史流水中「typecheck EXIT=0（12 包全过）」的结论**。
+**核心结论（第一版，2026-09-24 审计）**：本文件与 `SPEC.md` §19 记录的任务完成度**显著领先于代码的真实可构建状态**。历史流水中「typecheck EXIT=0（12 包全过）」的结论**不可信、不得沿用**。
+
+**核心结论（第二版，2026-09-25 FIX-14 后更新）**：修复期已取得阶段性胜利——**typecheck 728 → 0（12 包全绿，门禁第一次真实通过）**；测试用例失败 293 → 35（通过率 63.8% → 96.9%），contracts / config / cli / guard / providers / storage / telemetry / kernel / renderer 九个包测试全绿（desktop 仅剩 `main.test.ts` 因 `electron` 依赖缺失无法收集）。但 **`pnpm verify` 仍在第一步（lint，78 errors）失败**，`check:boundaries` 保持 13 条棘轮违规（QQ-0005(b) 待裁决），`plugins` 仍零测试，快照 §4 的 9 处功能性 stub 均未接真，故 **§0.5 DoD 第 1 条对所有已勾选任务卡仍不成立**。最新实测数字与剩余缺口见 §12；在 `pnpm verify` 转绿之前，不接任何新功能卡（快照 §9 原则不变）。
 
 ### 1. 门禁实测基线（可复现）
 
-> **⚠ 本表是 `FIX-01`（P0）执行前的基线，其中 `ci:guard` / `check:boundaries` / `typecheck` / `test` / `eval` / BOM / git 七项已被 P0 改变。最新数字见 §10.1 的前后对比表。** 保留本表是为了让「改善幅度」可核验。
+> **⚠ 本表是 `FIX-01`（P0）执行前的基线，其中 `ci:guard` / `check:boundaries` / `typecheck` / `test` / `eval` / BOM / git 七项已被 P0 改变。最新数字见 §10.1（P0 后）与 §12.1（FIX-14 后，当前有效）的前后对比表。** 保留本表是为了让「改善幅度」可核验。
 
 环境：Windows / node v22.22.3 / pnpm 11.17.0，采集时间 2026-09-24T16:23Z。
 
@@ -167,15 +181,15 @@ Error: Cannot find module './main.ts' imported from .../apps/renderer/src/main.t
 5. ⚠️ 已按人类裁决（「只让门禁说真话」）执行：`ALLOWED_DEPS` 按 §3.2 放宽 `desktop`（+storage/guard/kernel）与 `retrieval`（+storage），违规由 17 条降到 **13 条并如实报红**；`telemetry ↔ kernel` 真循环**本轮不解**，13 条已锁进 `check-boundaries.test.ts` 的棘轮基线。`pnpm check:boundaries` 因此仍为退出码 1，属预期。
 6. ✅ `packages/telemetry/package.json` 补 `"eval": "vitest run src/eval"`；`pnpm eval` 不再报 `Missing script`，改为真实执行并如实失败（eval runner 依赖链尚不编译）。
 
-**P1 · 恢复类型检查（683 → 0）**
+**P1 · 恢复类型检查（683 → 0）—— ✅ 已于 `FIX-03`~`FIX-08` 全部完成（624 → 0，12 包全绿），执行结果见 §12**
 
 按 RC-6（2）→ RC-2（278）→ RC-4（33）→ RC-3（300）→ RC-7（113）推进。RC-2 建议先按「符号真实归属」建一张映射表再批量改（本次审计已给出主要映射，见 §2 RC-2 行）；**注意 `dist/*.d.ts` 不能作为还原参照**（见 §7 最后一行：`dist/registry.d.ts` 与损坏的 `src/registry.ts` 错位方式完全一致）。`desktop/src/main/main.ts` 的 4 个安全常量应按 §11.7 改回 `from './window-security.ts'`。RC-3 数量最大但最机械，可复用 `scripts/fix-ts4111-v2.ts`，但每处须确认是把 `Record<string, unknown>` 换成具名 Row 类型（推荐）还是改 `['x']` 下标访问。
 
-**P2 · 恢复测试（293 失败 → 0）**
+**P2 · 恢复测试（293 失败 → 0）—— ⚠ 大部分完成（`FIX-09`~`FIX-14`：293 → 35，通过率 63.8% → 96.9%），剩余清单见 §12.4**
 
-先修 `apps/renderer` 的 `.ts`→`.tsx`（一次性恢复 6 个文件），再按 `storage`(9/1) → `tools-builtin`(16/1) → `telemetry`(4/0) → `desktop`(7/16) 的通过率升序推进；`plugins` 补第一份测试文件（§0.1 硬规则 5：每包必须自带 Vitest 测试）。
+先修 `apps/renderer` 的 `.ts`→`.tsx`（✅ FIX-09 已恢复 6 文件 54 用例），再按 `storage`(9/1) → `tools-builtin`(16/1) → `telemetry`(4/0) → `desktop`(7/16) 的通过率升序推进（✅ storage/telemetry/desktop/guard/kernel/cli/config/contracts/renderer 已全绿，见 §12.1）；剩余 35 失败集中在 `tools-builtin`(7 文件) / `retrieval`(6 文件) / `desktop main.test.ts`(electron 缺失)。**`plugins` 补第一份测试文件仍未做（§0.1 硬规则 5：每包必须自带 Vitest 测试）。**
 
-**P3 · 补 barrel 导出 + 拆掉假 stub**
+**P3 · 补 barrel 导出 + 拆掉假 stub —— ❌ 未开工**
 
 `kernel` 8 个模块 / `retrieval` 2 个 / `tools-builtin` 4 个 / `telemetry` 1 个补入各自 `index.ts`；`ApiEmbeddingAdapter` 与 `RgAdapter` 两个假实现**要么接真、要么把 §19 对应卡回退为未勾选**（不允许继续以 done 状态存在）；`todo_write` 从模块级 `Map` 迁到 storage 的 TodoStore。
 
@@ -323,6 +337,91 @@ Error: Cannot find module './main.ts' imported from .../apps/renderer/src/main.t
 | P1-b | RC-4 的 33 处 `TS1361`：`import type` → `import`（被 `new` 的类） | ~33 | 低（机械） |
 | P1-c | RC-7 的 102 处 `TS2304`（多为测试文件缺 import，`config/src/loader.test.ts` 即为此类且已修）+ 46 处 `TS2339`（`EventStore.db` 等基类字段名不符） | ~148 | 中（需逐个确认意图） |
 | P1-d | RC-3 的 300 处 `TS4111`：**放最后**。优先把 `Record<string, unknown>` 换成具名 Row 类型而非改 `['x']` 下标，否则等于把类型安全问题藏进索引访问里 | ~300 | 中高（`storage/src/repos/memory-repository.ts` 44 处、`tools-builtin/src/fs-tools.ts` 56 处集中，可批量但须逐处核对） |
+
+---
+
+### 12. P1 完成、P2 冲刺结果与流水补记（`FIX-03`~`FIX-14`，2026-09-25）
+
+> **补记声明（§21.4 自查）**：`FIX-03` ~ `FIX-13` 共 11 个 commit 在提交时**均未回写本文件流水**——git 中含本文件的最后一次提交停在 `668940a`（FIX-02）。这是本仓库第二次发生「代码-文档漂移」（第一次为审计前的「纸面 done」期）。本节依据各 commit message 全文与 `--shortstat` 补记索引；各卡的完整改动明细与验证证据**以 git 提交信息为权威来源**（下表均附 hash，`git show <hash>` 可复核）。自 `FIX-14` 起恢复「文档与代码同 commit」纪律。
+>
+> **裁决登记册同样漂移**：commit message 中登记的 `QQ-0007`（FIX-06）、`QQ-0008`（FIX-08）与一处未编号漂移（FIX-10 的 `vitest.workspace.ts`）**均未写入 `docs/QUESTIONS.md`**，处置建议见 §12.5。
+
+#### 12.1 前后对比（FIX-14 后实测，采样 2026-09-25T16:31Z）
+
+环境同 §1（Windows / node v22.22.3 / pnpm 11.17.0）。本节数字为本次回写时**重新实测**所得，非沿用 commit message。
+
+| 指标 | FIX-02 后（§11.1） | FIX-14 后（实测） | Δ |
+|---|---|---|---|
+| typecheck 去重错误 | 624 | **0（`pnpm typecheck` EXIT=0，12 包）** | **−624，P1 完成** |
+| 测试文件 ✗/✓ | 72 / 18 | **14 / 79（共 93）** | −58 / +61 |
+| 测试用例 ✗/✓ | 215 / 617 | **35 / 1083（另 5 skipped，共 1123）** | **−180 / +466** |
+| 用例通过率 | 74.2% | **96.9%** | +22.7pp |
+| `pnpm lint` | 84 err + 14 warn / 327 files | **78 err + 14 warn + 404 info / 327 files** | −6 err（主体未动，属阶段 1 范围） |
+| `pnpm check:boundaries` | 13 条违规（棘轮基线，EXIT=1 属预期） | **13 条违规（未变，EXIT=1）** | 0 |
+| `pnpm ci:guard` | 三条守卫真实执行并通过 | **同左（通过）** | 0 |
+| `pnpm verify` | 第一步 lint 即失败 | **仍在第一步 lint 失败** | DoD 未达成 |
+| `apps/renderer` 用例执行 | 0（`.ts`/`.tsx` 扩展名问题） | **54 个用例执行且全绿**（FIX-09） | 恢复 |
+
+用例总数口径说明：832 → 1123 不是新增了用例，而是 FIX-09（renderer 6 文件）与 FIX-10（`vitest.workspace.ts` 在 Vitest 5 下静默失效 → 根 `vitest.config.ts` 的 `test.projects` 接管，76 个收集失败文件恢复）让**此前根本未被执行**的文件进入收集。
+
+#### 12.2 FIX-03 ~ FIX-13 补记索引（明细以 git 提交信息为准）
+
+| 任务 | commit | 时间 (UTC) | 规模 | typecheck | 用例 ✗/✓ | 关键结果 |
+|---|---|---|---|---|---|---|
+| `FIX-03`（P1-a） | `9fd7314` | 09-24T17:45Z | 26 文件 | 624→548 | —/726 | RC-2 跨包导入漂移清零（TS2305 70→0）：72 处符号引用改指真实归属，数据驱动 codemod + 全仓 export 扫描核实；diff 过滤确认 100% 为 import 行 |
+| `FIX-04`（P1-b） | `5611a45` | 09-24T17:48Z | 13 文件 | 548→515 | 179/758 | RC-4 清零（TS1361 33→0，17 处 type-only 标记解除）；`cli` 成为第二个测试全绿包 |
+| `FIX-05`（P1-c） | `59e2217` | 09-24T17:52Z | 36 文件 | 515→333 | 173/873 | 补齐 45 个缺失导入（0 歧义 0 缺失）；TS2304 102→0、TS2339 46→1、连带 TS18046/TS2554/TS7006 消解（原被误判为零散缺陷，实为同批缺失导入的下游表现）；`ALLOWED_DEPS` 补 `desktop → tools-builtin` |
+| `FIX-06`（P1-d） | `3c96a1d` | 09-24T18:04Z | 28 文件 | 331→30 | 173/873（逐位不变） | TS4111 301→0：403 处 `obj.prop` → `obj['prop']`，100% 由 tsc 坐标定位；**登记 QQ-0007**（§3.3 tsconfig 与 biome 规范互斥）；教训：首版 codemod 在 4 文件引入 8 个 parse 错误（`?.prop` 须改 `?.['prop']`），位置级改写必须配语法级复验 |
+| `FIX-07`（P1-a 补完） | `ea0f142` | 09-24T18:09Z | 7 文件 | 32→18 | — | TS2724 8→0；根因：其报文格式与 TS2305 不同致 FIX-03 正则漏配；改用全仓 symbol→file 自动归属索引 |
+| `FIX-08`（P1 完成） | `11785f8` | 09-24T18:23Z | 11 文件 | **18→0** | 155/891 | **typecheck 12 包全绿（本仓库第一次）**；SnapshotPort 统一到 contracts 单一权威定义（**登记 QQ-0008**）；修复 `estimateCharsToTokens` 传参错误致 §5.6.3 长度校验从未生效（NaN 比较恒 false）的真实缺陷；hook-registry `orderCounter` 死代码清理；lint 84→83 |
+| `FIX-09`（P2） | `35c684b` | 09-24T18:42Z | 9 文件 | — | renderer 54/54 | renderer 测试恢复执行（0→54 用例）；修复真实缺陷：`computeHunks` 重写为 LCS 行级 diff（原贪心吞并相邻行）、InputBox 表单读取、TerminalInput 受控清空；biome 0 err + tsc 0 err |
+| `FIX-10`（P2） | `677747d` | 09-24T19:10Z | 8 文件 | — | 107/1011 | **Vitest 5 已移除 `vitest.workspace.ts` 支持**（静默失效 → 仅 451 用例执行），根 config `test.projects` 接管 → 收集恢复 1123 用例；better-sqlite3 v11 命名参数「裸名」约定系统性修复（`normalizeParams` 集中剥 `$`/`:`/`@` 前缀）；storage 39/39 全绿；telemetry ✗16→3；eval runner db 句柄泄漏修复（Windows EBUSY） |
+| `FIX-11`（P2） | `20eecc2` | 09-24T20:05Z | 5 文件 | — | guard 84/84 | guard 包全绿：path-guard 先包含性后存在性、`dd` 正则 `\b` 边界、secret-store 脱敏二次匹配 + `:memory:` 真内存化、指纹归一化、shadow-git `<userData>` 占位符解析 |
+| `FIX-12`（P2） | `5897f50` | 09-24T23:09Z | 18 文件 | — | kernel memory 簇 21 文件绿 | 31 处失败修复；实现侧缺陷（零测试改动）：overflow-healer 外部化/推进/重复注入三步、truncation 权威 token 计数、l1-compactor 保护态仍产出摘要、cachePrefixHash 排除波动段；测试夹具修正 5 处（断言意图均保留） |
+| `FIX-13`（P2） | `af2c831` | 09-25T00:00Z | 11 文件 | 0（保持） | kernel 32/32 文件绿 | runLoop 补 `tool_call_delta` 分片归并（**此前 toolCalls 恒空、executeTools 是死代码**）；`start()` 补 settle `RunHandle.done`（原任何内部异常令调用方永久挂起）；loop-guard 观察字段丢失致 repeat_failed_edit/budget_burn 永久哑火；tool-registry `enabled` 误判把内置工具全部过滤；tool-pipeline ESM 下 `require()` 抛 ReferenceError（该测试文件无法收集的真正根因）+ ToolResult 信封解包；连带 telemetry/desktop 的 `as never` 类型逃逸改真实 Map；telemetry ✗3→2 |
+
+#### 12.3 FIX-14 改动明细与验证（与本回写同 commit）
+
+范围：FIX-13 后剩余的 contracts / desktop / guard / providers / storage / telemetry 六包测试失败（`tools-builtin` / `retrieval` / `plugins` 不在本卡范围）。
+
+| 文件 | 修复内容 |
+|---|---|
+| `packages/desktop/src/ipc/ipc-router.ts` | **四个真实缺陷（§13.3）**：① `flushAllProgress` 原为空循环——100ms 窗口内合并的 `partial_output` **全部被静默丢弃**，现真实下发；② `text.delta` 缓冲超 8KB 拆批时「先判阈值后写回」导致整批在 `flushTextBuffer` 查不到缓冲而丢失，改为先写回再判断；③ 转发事件 `sessionId` 硬编码 `'__placeholder__'`、`runId` 强转 `'r' as never`，现缓冲区携带真实 `sessionId/runId/toolCallId`（类型用 branded id）；④ `bufferProgress` 截断分支未回写 `bytes` |
+| `packages/desktop/src/main/window-security.ts` | `matchDomain` 支持 origin 形态白名单条目（`https://github.com`、`https://*.openai.com`）归一化：原实现拿含协议的 pattern 直接比对不含协议的 `URL.host`，**任何此类条目都匹配不上（外链一律被拒）**；条目自带协议时强制与 `https:` 一致（§11.7） |
+| `packages/storage/src/repos/event-store.ts` | fold 时间戳确定性：`createdAt/updatedAt` 依次从首/末事件 `at` → 已持久化 session 行 → 纪元占位解析，**不再读挂钟**（§4.3 不变量 5「相同事件流 → 相同状态」、§12.3 fold 纯函数要求） |
+| `packages/providers/src/repair.ts` | `repairUnbalanced` 尾逗号判定抽出 `isTrailingComma`：跳过空白后再判闭合符/输入结束，修复 `", }"`（逗号与闭合符间有空白）不被清理 |
+| `packages/telemetry/src/trace.ts` | `startSpan` 返回快照副本（`{ ...span, attrs: { ...span.attrs } }`），内部可变引用不再外泄——调用方持有的 span 不随后续 `finish()` 改写漂移 |
+| `packages/contracts/src/errors/errors.test.ts` | 断言修正：`map(ok(2), n => n * 3)` 期望值 3 → 6（原断言与 map 语义矛盾，属测试自身缺陷）；补失败值透传用例 |
+| `packages/telemetry/src/eval/runner.test.ts` | `mkdtempSync` 只创建目录本身，写 fixture 子目录前补 `mkdirSync(fxDir, { recursive: true })`（修 ENOENT） |
+| `packages/guard/src/shadow-git.test.ts` | 每用例注入一次性临时 `storageDir` + `afterEach` 清理：原用例共用默认 `~/.shanhai`，前一用例建目录导致后续用例 `pathExists` 命中、`initCalls` 恒 0，且污染用户主目录 |
+
+验证（§0.1 硬规则 10，不只看退出码）：
+
+- 分包测试（contracts / guard / providers / storage / telemetry / desktop 六包）：**268 passed / 0 failed**；desktop 唯一未收集文件为 `src/main/main.test.ts`（`Cannot find package 'electron'`——electron 真实依赖缺失的既有缺陷，见快照 §4 与 §12.4，不属本卡范围）
+- 全量 `pnpm test`：**35✗ / 1083✓ / 5skip**；剩余失败全部位于 tools-builtin（7 文件）/ retrieval（6 文件）/ desktop main.test（1 文件），清单见 §12.4
+- `pnpm typecheck` EXIT=0（12 包，含本卡改动）
+- **lint 零新增回归**：8 个改动文件单独 biome 检查，唯一报告为 `repair.ts:73` 的 `noExcessiveCognitiveComplexity`；已用 HEAD 版本探针文件（`git show HEAD:... > probe.ts` 后检查并删除）证实**该错误在 FIX-14 之前即存在**，留待阶段 1 lint 清理
+
+#### 12.4 剩余红信号（转绿前的诚实盘点，2026-09-25 实测）
+
+1. **35 个测试用例失败 / 14 个文件**：
+   - `tools-builtin` 7 文件（约 22 用例）：`apply-patch`（CRLF 保留、Move to 重命名）、`codeintel-deps-tools` ×4、`git-tools` ×4、`project-verify` ×4、`terminal-tools` ×7、`test-analyze` ×1、`tools.test` glob ×1——多为行为断言与实现不一致（如 `expected 'a\r\nb\r\nc\r\n' to contain 'changed'`）
+   - `retrieval` 6 文件（约 12 用例）：`chunker` ×3、`rrf` ×1、`semantic-indexer` ×4、`symbol-index` ×2、`retrieval-service` ×1、`tree-sitter/parser` ×1
+   - `desktop` 1 文件：`main.test.ts` 整文件收集失败（`electron` 依赖缺失——M1-19 验收与 M6-01 的共同硬前置）
+2. **lint 78 errors + 14 warnings + 404 infos**（`biome check . --reporter=summary` 实测）：errors 主体为 `noExcessiveCognitiveComplexity` **57** + `noAssignInExpressions` **14**，余 `noControlCharactersInRegex` ×2、`useIterableCallbackReturn` / `noUnsafeOptionalChaining` / `noDuplicateElseIf` / `noRedeclare` / `organizeImports` 各 ×1；warnings 为 `noNonNullAssertion` 11 + `noTemplateCurlyInString` 2 + `noArguments` 1。**404 条 `useLiteralKeys`（info 级）是 FIX-06 的直接产物**（QQ-0007 冲突），不阻断门禁但须一并裁决
+3. **`check:boundaries` 13 条违规**（telemetry 12 + retrieval→providers 1）：棘轮基线锁定中，解除依赖 QQ-0005(b) 裁决（审计倾向：新建 `eval/` workspace 项目安置 Eval runner）
+4. **`plugins` 包仍零测试文件**（违反 §0.1 硬规则 5，自审计发现至今未补）
+5. **`pnpm verify` 仍在第一步（lint）失败** → §0.5 DoD 第 1 条对所有已勾选任务卡仍不成立；快照 §4 的 9 处功能性 stub（假 embedding、空 ripgrep、NOOP 文件监听、todo_write 内存 Map、ShadowGit gc 等）全部未接真
+
+#### 12.5 本轮新发现的文档漂移与待办
+
+| # | 事项 | 处置建议 |
+|---|---|---|
+| 1 | **QQ-0007 未写入 `QUESTIONS.md`**（仅存在于 FIX-06 commit message）：SPEC §3.3 的 tsconfig 要求 `noPropertyAccessFromIndexSignature: true`（强制 `obj['prop']`），而 §3.3 的 biome.json 用 `preset recommended`（含 `useLiteralKeys`，要求 `obj.prop`），二者对 `Record<string, unknown>` 的访问**互斥**；biome.json 与 SPEC 规范块逐字一致，实现方不得单方面改动 | 下一步按 commit `3c96a1d` 原文补录进 QUESTIONS.md 并裁决（候选：biome 关闭该规则 / tsconfig 放宽开关 / 改用具名 Row 类型后批量还原点访问） |
+| 2 | **QQ-0008 未写入 `QUESTIONS.md`**（仅存在于 FIX-08 commit message）：`contracts/types/snapshot.ts` 的 `SnapshotPort` 比 §11.5 规范定义多出 `list/diff`（M5-04 checkpoint 工具需要）；FIX-08 为消除 kernel 内嵌窄版双定义而统一到该宽版，**事实采纳但 §11.5 正文仍是窄版**，属实现偏离规格 | 下一步补录进 QUESTIONS.md 并裁决（回写 §11.5 + ADR，或改回窄版 + 另立 CheckpointPort） |
+| 3 | **一处未编号 SPEC 漂移**（FIX-10 commit message 注记）：SPEC §19 `M0-04` 与 §3.1 目录树仍写 `vitest.workspace.ts`，而 Vitest 5 已移除其支持、实际由根 `vitest.config.ts` 的 `test.projects` 承担 | 与 QQ-0003 / QQ-0007 / QQ-0008 一并裁决后回写 SPEC（须递增版本号） |
+| 4 | FIX-06 的修法与本文件 §11.5 P1-d 建议（「优先具名 Row 类型」）**相反**：实际选择了下标访问（403 处），并直接导致 QQ-0007 的 404 条 info；若裁决倾向具名 Row 类型，需预算 403 处回改 | 供 QQ-0007 裁决时权衡 |
+| 5 | `SPEC.md` 本轮仍零字节改动；§19 勾选处置仍待 QQ-0003 裁决（审计倾向 A+C 组合不变） | 保持 blocked，不擅自回写 |
 
 ---
 

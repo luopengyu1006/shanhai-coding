@@ -48,16 +48,41 @@ export function isAllowedExternalUrl(input: ExternalUrlCheckInput): boolean {
     return false;
   }
   if (u.protocol !== 'https:') return false;
-  return allowed.some((pattern) => matchDomain(pattern, u.host));
+  return allowed.some((pattern) => matchDomain(pattern, u.host, u.protocol));
 }
 
-function matchDomain(pattern: string, host: string): boolean {
-  if (pattern === host) return true;
-  if (pattern.startsWith('*.')) {
-    const suffix = pattern.slice(2);
+// 白名单条目允许写成 origin（`https://github.com`）、通配 origin（`https://*.openai.com`）或裸主机名，
+// 而 URL.host 不含协议，故必须先归一化为主机模式再比较；否则任何条目都匹配不上（外链全部被拒）。
+function matchDomain(pattern: string, host: string, protocol: string): boolean {
+  const normalized = normalizeDomainPattern(pattern);
+  if (normalized === null) return false;
+  // 条目自带协议时要求协议一致（§11.7：外链只放行 https:）
+  if (normalized.protocol !== null && normalized.protocol !== protocol) return false;
+  const hostPattern = normalized.host;
+  if (hostPattern === host) return true;
+  if (hostPattern.startsWith('*.')) {
+    const suffix = hostPattern.slice(2);
     return host === suffix || host.endsWith(`.${suffix}`);
   }
   return false;
+}
+
+function normalizeDomainPattern(pattern: string): { protocol: string | null; host: string } | null {
+  const trimmed = pattern.trim().toLowerCase();
+  if (trimmed.length === 0) return null;
+  const schemeSep = trimmed.indexOf('://');
+  if (schemeSep < 0) {
+    const bareHost = stripPathAndQuery(trimmed);
+    return bareHost.length === 0 ? null : { protocol: null, host: bareHost };
+  }
+  const protocol = trimmed.slice(0, schemeSep + 1);
+  const host = stripPathAndQuery(trimmed.slice(schemeSep + 3));
+  return host.length === 0 ? null : { protocol, host };
+}
+
+function stripPathAndQuery(value: string): string {
+  const cut = value.search(/[/?#]/);
+  return cut < 0 ? value : value.slice(0, cut);
 }
 
 export interface NavigationCheckInput {

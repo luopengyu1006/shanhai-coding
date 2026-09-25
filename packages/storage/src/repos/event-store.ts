@@ -9,6 +9,9 @@ import type {
 import { canonicalStringify, EMPTY_RUN_USAGE, newEventId } from '@shanhai/contracts';
 import { Repository } from './repository.ts';
 
+// 无事件且无持久化 session 行时的确定性时间戳占位（避免折叠退化为读挂钟）
+const EPOCH_ISO = '1970-01-01T00:00:00.000Z';
+
 export interface EventRow {
   session_id: string;
   seq: number;
@@ -132,6 +135,10 @@ export class EventStore extends Repository {
       if (row.type === 'permission.decided') status = 'running';
     }
 
+    // fold 必须「相同事件流 → 相同状态」（SPEC §4.3 不变量 5、§12.3 纯函数要求），
+    // 时间戳只能来自事件流本身，绝不在折叠过程中读挂钟（否则两次 fold 相差数毫秒，幂等被破坏）。
+    const { createdAt, updatedAt } = this.resolveFoldTimestamps(sessionId, rows);
+
     return {
       session: {
         id: sessionId,
@@ -140,8 +147,8 @@ export class EventStore extends Repository {
         profileId: '',
         status,
         parentSessionId: null,
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
+        createdAt,
+        updatedAt,
         lastEventSeq: foldedSeq,
         budget: {
           maxTokensPerRun: null,
@@ -158,6 +165,27 @@ export class EventStore extends Repository {
       foldedSeq,
       totals: EMPTY_RUN_USAGE,
       status,
+    };
+  }
+
+  // 折叠时间戳解析：首/末事件的 at 即权威时间；事件流为空（或被 toSeq 截断到 0 条）时
+  // 回退到已持久化的 session 行，仍缺失则用纪元占位，保证 fold 结果确定可复现。
+  private resolveFoldTimestamps(
+    sessionId: SessionId,
+    rows: EventRow[],
+  ): { createdAt: IsoTimestamp; updatedAt: IsoTimestamp } {
+    const firstAt = rows[0]?.at ?? null;
+    const lastAt = rows[rows.length - 1]?.at ?? null;
+    if (firstAt !== null && lastAt !== null) {
+      return { createdAt: firstAt as IsoTimestamp, updatedAt: lastAt as IsoTimestamp };
+    }
+    const persisted = this.get<{ created_at: string; updated_at: string }>(
+      'SELECT created_at, updated_at FROM session WHERE id = $id',
+      { $id: sessionId },
+    );
+    return {
+      createdAt: (firstAt ?? persisted?.created_at ?? EPOCH_ISO) as IsoTimestamp,
+      updatedAt: (lastAt ?? persisted?.updated_at ?? EPOCH_ISO) as IsoTimestamp,
     };
   }
 

@@ -6,9 +6,31 @@
 //     3) ShadowGitSnapshotPort 适配器：isReady/capture/restore
 //     4) 端口选择：shadowGit 优先 → fileBackup 兜底
 
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import type { GitExecutor } from '@shanhai/contracts';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import { createShadowGit, createShadowGitSnapshotPort, ShellGitExecutor } from './shadow-git.ts';
+
+// ShadowGitImpl 在未显式传入 storageDir 时会回退到 ~/.shanhai（FIX-11 引入）。
+// 若用例共用该默认目录：前一个用例已创建 repo 目录 → 后一个用例 pathExists 命中 →
+// 不再调用 git.init（initCalls 恒为 0），并且会污染用户主目录。
+// 因此每个用例都注入一次性临时 storageDir，afterEach 统一清理。
+const tempStorageDirs: string[] = [];
+
+function tempStorageDir(): string {
+  const dir = mkdtempSync(join(tmpdir(), 'shanhai-shadow-git-'));
+  tempStorageDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempStorageDirs.length > 0) {
+    const dir = tempStorageDirs.pop();
+    if (dir) rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 class MockGitExecutor implements GitExecutor {
   public readonly calls: Array<{ method: string; args: unknown[] }> = [];
@@ -61,24 +83,34 @@ describe('ShellGitExecutor', () => {
 
 describe('createShadowGit + ShadowGitSnapshotPort', () => {
   it('createShadowGit 返回 ShadowGit 实例', () => {
-    const git = createShadowGit({ excludes: ['node_modules', '.git'] });
+    const git = createShadowGit({
+      excludes: ['node_modules', '.git'],
+      storageDir: tempStorageDir(),
+    });
     expect(git).toBeDefined();
   });
 
   it('createShadowGitSnapshotPort 端口 backend = shadow_git', () => {
-    const git = createShadowGit({ excludes: [] });
+    const git = createShadowGit({ excludes: [], storageDir: tempStorageDir() });
     const port = createShadowGitSnapshotPort(git, '/ws');
     expect(port.backend).toBe('shadow_git');
   });
 
   it('isReady 返回 true（Mock 默认 ready）', async () => {
-    const port = createShadowGitSnapshotPort(createShadowGit({ excludes: [] }), '/ws');
+    const port = createShadowGitSnapshotPort(
+      createShadowGit({ excludes: [], storageDir: tempStorageDir() }),
+      '/ws',
+    );
     expect(await port.isReady()).toBe(true);
   });
 
   it('capture: 调用 captureWithTargets + 反射 commit', async () => {
     const mock = new MockGitExecutor();
-    const git = createShadowGit({ excludes: [], gitExec: mock as unknown as GitExecutor });
+    const git = createShadowGit({
+      excludes: [],
+      gitExec: mock as unknown as GitExecutor,
+      storageDir: tempStorageDir(),
+    });
     const port = createShadowGitSnapshotPort(git, '/ws');
     const id = await port.capture('manual', ['/ws/foo.ts']);
     expect(typeof id).toBe('string');
@@ -98,7 +130,11 @@ new file mode 100644
 +line2
 +line3
 `;
-    const git = createShadowGit({ excludes: [], gitExec: mock as unknown as GitExecutor });
+    const git = createShadowGit({
+      excludes: [],
+      gitExec: mock as unknown as GitExecutor,
+      storageDir: tempStorageDir(),
+    });
     const diffs = await git.diff('ckp_a' as never, 'ckp_b' as never, '/ws');
     expect(diffs.length).toBe(1);
     expect(diffs[0]?.path).toBe('foo.ts');
@@ -116,7 +152,11 @@ deleted file mode 100644
 -removed1
 -removed2
 `;
-    const git = createShadowGit({ excludes: [], gitExec: mock as unknown as GitExecutor });
+    const git = createShadowGit({
+      excludes: [],
+      gitExec: mock as unknown as GitExecutor,
+      storageDir: tempStorageDir(),
+    });
     const diffs = await git.diff('ckp_a' as never, 'ckp_b' as never, '/ws');
     expect(diffs.length).toBe(1);
     expect(diffs[0]?.changeType).toBe('deleted');
@@ -126,7 +166,11 @@ deleted file mode 100644
   it('空 diff → 空数组', async () => {
     const mock = new MockGitExecutor();
     mock.diffResult = '';
-    const git = createShadowGit({ excludes: [], gitExec: mock as unknown as GitExecutor });
+    const git = createShadowGit({
+      excludes: [],
+      gitExec: mock as unknown as GitExecutor,
+      storageDir: tempStorageDir(),
+    });
     const diffs = await git.diff('ckp_a' as never, 'ckp_b' as never, '/ws');
     expect(diffs).toEqual([]);
   });
@@ -135,7 +179,11 @@ deleted file mode 100644
 describe('ShadowGitSnapshotPort.excludes 过滤', () => {
   it('excludes 命中时该 path 不进入 commit', async () => {
     const mock = new MockGitExecutor();
-    const git = createShadowGit({ excludes: ['.git'], gitExec: mock as unknown as GitExecutor });
+    const git = createShadowGit({
+      excludes: ['.git'],
+      gitExec: mock as unknown as GitExecutor,
+      storageDir: tempStorageDir(),
+    });
     // 注：实际 captureWithTargets 不会调用占位 helper（ensureDir/pathExists 是空）
     // 但 createShadowGitSnapshotPort 的 capture 仍能调用 captureWithTargets
     const port = createShadowGitSnapshotPort(git, '/ws');

@@ -5,7 +5,7 @@
 //   其余 → 不节流
 // 背压：webContents 未消费或缓冲区积压 > 1000 条 → 丢弃 *.delta，保留状态变更类事件
 
-import type { AgentEvent } from '@shanhai/contracts';
+import type { AgentEvent, MessageId, RunId, ToolCallId } from '@shanhai/contracts';
 
 export interface RouterSink {
   isConsumerHealthy(): boolean;
@@ -35,10 +35,21 @@ const BUDGET_MIN_INTERVAL_MS_DEFAULT = 2000;
 const BUDGET_SIGNIFICANT_DELTA_DEFAULT = 0.01;
 const PARTIAL_OUTPUT_MAX_BYTES_DEFAULT = 4 * 1024;
 const PENDING_BACKPRESSER_THRESHOLD = 1000;
+// §13.3：text.delta / reasoning.delta 单批 ≤ 8 KB，超过立即拆批下发
+const TEXT_BATCH_MAX_BYTES = 8 * 1024;
 
 interface PendingTextDelta {
-  messageId: string;
+  sessionId: string;
+  messageId: MessageId;
+  runId: RunId;
   text: string;
+  bytes: number;
+}
+
+interface PendingProgress {
+  sessionId: string;
+  toolCallId: ToolCallId;
+  partialOutput: string;
   bytes: number;
 }
 
@@ -53,8 +64,7 @@ export class IpcRouter {
   private textBuffers = new Map<string, PendingTextDelta>();
   private textFlushTimer: NodeJS.Timeout | null = null;
 
-  private progressLastFlushAt = 0;
-  private progressBuffer = new Map<string, { partialOutput: string; bytes: number }>();
+  private progressBuffer = new Map<string, PendingProgress>();
   private progressFlushTimer: NodeJS.Timeout | null = null;
 
   private budgetLastFlushAt = 0;
@@ -105,12 +115,12 @@ export class IpcRouter {
       case 'text.delta':
       case 'reasoning.delta': {
         if (backpressured) return;
-        this.bufferText(ev);
+        this.bufferText(env.sessionId, ev);
         return;
       }
       case 'tool.call.progress': {
         if (backpressured) return;
-        this.bufferProgress(ev);
+        this.bufferProgress(env.sessionId, ev);
         return;
       }
       case 'budget.update': {
@@ -133,20 +143,23 @@ export class IpcRouter {
     }
   }
 
-  private bufferText(ev: AgentEvent): void {
+  private bufferText(sessionId: string, ev: AgentEvent): void {
     if (ev.kind !== 'text.delta') return;
     const buf = this.textBuffers.get(ev.messageId) ?? {
+      sessionId,
       messageId: ev.messageId,
+      runId: ev.runId,
       text: '',
       bytes: 0,
     };
     buf.text += ev.text;
     buf.bytes += Buffer.byteLength(ev.text, 'utf-8');
-    if (buf.bytes >= 8 * 1024) {
+    // 必须先写回缓冲区再判断阈值：否则超批内容在 flushTextBuffer 里查不到缓冲区，整批被静默丢弃
+    this.textBuffers.set(ev.messageId, buf);
+    if (buf.bytes >= TEXT_BATCH_MAX_BYTES) {
       this.flushTextBuffer(ev.messageId);
       return;
     }
-    this.textBuffers.set(ev.messageId, buf);
     if (!this.textFlushTimer) {
       this.textFlushTimer = setTimeout(() => this.flushAllTextBuffers(), this.textBatchMs);
     }
@@ -158,11 +171,11 @@ export class IpcRouter {
     this.textBuffers.delete(messageId);
     if (buf.text.length === 0) return;
     this.forward({
-      sessionId: '__placeholder__',
+      sessionId: buf.sessionId,
       event: {
         kind: 'text.delta',
-        runId: 'r' as never,
-        messageId: messageId as never,
+        runId: buf.runId,
+        messageId: buf.messageId,
         text: buf.text,
       },
     });
@@ -175,10 +188,15 @@ export class IpcRouter {
     }
   }
 
-  private bufferProgress(ev: AgentEvent): void {
+  private bufferProgress(sessionId: string, ev: AgentEvent): void {
     if (ev.kind !== 'tool.call.progress') return;
     if (ev.event.type !== 'partial_output' || !ev.event.text) return;
-    const cur = this.progressBuffer.get(ev.toolCallId) ?? { partialOutput: '', bytes: 0 };
+    const cur = this.progressBuffer.get(ev.toolCallId) ?? {
+      sessionId,
+      toolCallId: ev.toolCallId,
+      partialOutput: '',
+      bytes: 0,
+    };
     const newText = cur.partialOutput + ev.event.text;
     let bytes = Buffer.byteLength(newText, 'utf-8');
     if (bytes > this.partialOutputMaxBytes) {
@@ -189,6 +207,7 @@ export class IpcRouter {
     } else {
       cur.partialOutput = newText;
     }
+    cur.bytes = bytes;
     this.progressBuffer.set(ev.toolCallId, cur);
     if (!this.progressFlushTimer) {
       this.progressFlushTimer = setTimeout(() => this.flushAllProgress(), this.progressBatchMs);
@@ -197,12 +216,20 @@ export class IpcRouter {
 
   private flushAllProgress(): void {
     this.progressFlushTimer = null;
-    const lastFlush = this.progressLastFlushAt;
-    this.progressLastFlushAt = Date.now();
-    for (const [_toolCallId, _state] of this.progressBuffer) {
-      void lastFlush;
-    }
+    // §13.3：100ms 窗口内合并的 partial_output 必须真的下发，否则工具流式输出全部丢失
+    const pending = [...this.progressBuffer.values()];
     this.progressBuffer.clear();
+    for (const state of pending) {
+      if (state.partialOutput.length === 0) continue;
+      this.forward({
+        sessionId: state.sessionId,
+        event: {
+          kind: 'tool.call.progress',
+          toolCallId: state.toolCallId,
+          event: { type: 'partial_output', text: state.partialOutput },
+        },
+      });
+    }
   }
 
   private forward(env: { sessionId: string; event: AgentEvent }): void {

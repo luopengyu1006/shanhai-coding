@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -65,6 +65,8 @@ describe('Eval runner (M1-34)', () => {
 
   it('loadFixturesFromDir loads JSON files', async () => {
     const fxDir = join(dir, 'fx');
+    // mkdtempSync 只创建 dir 本身，子目录必须先建好，否则 writeFileSync 直接 ENOENT
+    mkdirSync(fxDir, { recursive: true });
     writeFileSync(join(fxDir, 'a.json'), JSON.stringify({ id: 'a', name: 'A', cases: [] }));
     const fx = await loadFixturesFromDir(fxDir);
     expect(fx.length).toBe(1);

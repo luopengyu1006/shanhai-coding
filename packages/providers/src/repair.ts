@@ -79,7 +79,6 @@ function repairUnbalanced(input: string): string {
 
   while (i < len) {
     const ch = input[i] ?? '';
-    const next = input[i + 1] ?? '';
     if (stringOpen.quote) {
       if (stringOpen.escape) {
         stringOpen.escape = false;
@@ -124,8 +123,8 @@ function repairUnbalanced(input: string): string {
       i += 1;
       continue;
     }
-    if (ch === ',' && (next === '}' || next === ']' || next === '')) {
-      out += ch;
+    if (ch === ',' && isTrailingComma(input, i)) {
+      // 尾逗号清理：JSON 不允许 `,}` / `,]` / 以逗号结尾，直接丢弃该逗号
       i += 1;
       continue;
     }
@@ -141,6 +140,18 @@ function repairUnbalanced(input: string): string {
     out += stringOpen.quote;
   }
   return out;
+}
+
+// 判定 input[index] 处的逗号是否为「尾逗号」：跳过其后的空白即遇闭合符或输入结束
+function isTrailingComma(input: string, index: number): boolean {
+  let j = index + 1;
+  while (j < input.length) {
+    const gap = input[j] ?? '';
+    if (gap !== ' ' && gap !== '\t' && gap !== '\n' && gap !== '\r') break;
+    j += 1;
+  }
+  const next = input[j] ?? '';
+  return next === '}' || next === ']' || next === '';
 }
 
 export type RepairLevel = 'direct' | 'fenced' | 'truncated';
