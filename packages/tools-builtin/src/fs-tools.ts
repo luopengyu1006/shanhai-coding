@@ -347,7 +347,6 @@ export const globTool: Tool<GlobInput, GlobOutput> = {
     const base = isAbsolute(path) ? path : resolve(ctx.workspaceRoot, path);
     const re = globToRegExp(input.pattern);
     const out: GlobOutput['files'] = [];
-    walkDir(base, 6, new Set(['node_modules', 'dist', '.git']), [], 0);
     collectMatches(base, 6, new Set(['node_modules', 'dist', '.git']), re, out);
     out.sort((a, b) => b.mtimeMs - a.mtimeMs);
     return ok({ files: out });
@@ -372,17 +371,18 @@ function collectMatches(
   for (const e of entries) {
     if (ignore.has(e.name)) continue;
     const full = join(p, e.name);
-    if (e.isFile()) {
-      if (re.test(full)) {
-        try {
-          out.push({ path: full, mtimeMs: statSync(full).mtimeMs });
-        } catch {
-          /* skip */
-        }
-      }
-    } else if (e.isDirectory()) {
-      collectMatches(full, maxDepth, ignore, re, out, depth + 1);
-    }
+    if (e.isFile()) collectGlobMatch(full, re, out);
+    else if (e.isDirectory()) collectMatches(full, maxDepth, ignore, re, out, depth + 1);
+  }
+}
+
+function collectGlobMatch(full: string, re: RegExp, out: GlobOutput['files']): void {
+  // glob 模式以 / 为分隔符书写，Windows 上 join() 产出反斜杠，需先归一化再匹配
+  if (!re.test(full.replace(/\\/g, '/'))) return;
+  try {
+    out.push({ path: full, mtimeMs: statSync(full).mtimeMs });
+  } catch {
+    /* skip */
   }
 }
 

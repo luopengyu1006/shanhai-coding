@@ -289,33 +289,38 @@ export async function loadIgnorePatterns(
 
 // ─── 10. Front-matter 解析（简化）────────────────────
 // 仅支持 # Title / tags: [a, b] / ---
-function parseFrontmatter(content: string): { title?: string; tags: string[] } {
-  let title: string | undefined;
+function parseTagList(raw: string | undefined): string[] {
   const tags: string[] = [];
-
-  // 1) --- YAML 头（简化：只读 title + tags）
-  if (content.startsWith('---')) {
-    const end = content.indexOf('\n---', 3);
-    if (end > 0) {
-      const fm = content.slice(3, end);
-      const titleMatch = fm.match(/^title:\s*(.+)$/m);
-      if (titleMatch) title = titleMatch[1]?.trim();
-      const tagsMatch = fm.match(/^tags:\s*\[(.+)\]$/m);
-      if (tagsMatch) {
-        for (const t of (tagsMatch[1] ?? '').split(',').map((t) => t.trim())) {
-          if (t) tags.push(t);
-        }
-      }
-    }
+  for (const t of (raw ?? '').split(',').map((t) => t.trim())) {
+    if (t) tags.push(t);
   }
+  return tags;
+}
+
+function parseYamlHead(content: string): { title?: string; tags: string[] } {
+  if (!content.startsWith('---')) return { tags: [] };
+  const end = content.indexOf('\n---', 3);
+  if (end <= 0) return { tags: [] };
+  const fm = content.slice(3, end);
+  const titleMatch = fm.match(/^title:\s*(.+)$/m);
+  const title = titleMatch ? titleMatch[1]?.trim() : undefined;
+  const tagsMatch = fm.match(/^tags:\s*\[(.+)\]$/m);
+  const tags = tagsMatch ? parseTagList(tagsMatch[1]) : [];
+  return { ...(title ? { title } : {}), tags };
+}
+
+function parseFrontmatter(content: string): { title?: string; tags: string[] } {
+  // 1) --- YAML 头（简化：只读 title + tags）
+  const head = parseYamlHead(content);
 
   // 2) 第一个 # 一级标题作为 title 兜底
+  let title = head.title;
   if (!title) {
     const m = content.match(/^#\s+(.+)$/m);
     if (m) title = m[1]?.trim();
   }
 
-  return { ...(title ? { title } : {}), tags };
+  return { ...(title ? { title } : {}), tags: head.tags };
 }
 
 // ─── 11. 注入块渲染 ──────────────────────────────────

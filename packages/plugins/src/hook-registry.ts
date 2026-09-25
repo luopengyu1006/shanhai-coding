@@ -21,6 +21,25 @@ import type {
 
 export const DEFAULT_HOOK_TIMEOUT_MS = 5000;
 
+interface HookStep<K extends HookPoint> {
+  outcome: HookRunOutcome<K> | null;
+  payload: HookPayload[K];
+}
+
+function isHookAbort(e: unknown): boolean {
+  return Boolean(e && typeof e === 'object' && (e as { __hook_abort?: boolean }).__hook_abort);
+}
+
+function rewrittenPayload<K extends HookPoint>(
+  result: HookResult<K>,
+  payload: HookPayload[K],
+): HookPayload[K] {
+  if (result.action === 'continue' && 'payload' in result && result.payload) {
+    return result.payload as HookPayload[K];
+  }
+  return payload;
+}
+
 // ─── 1. HookControl 实现 ────────────────────────────
 function makeHookControl(_abortSignal: { aborted: boolean }): HookControl {
   let _skipped = false;
@@ -129,68 +148,76 @@ export class HookRegistry {
     }
     let currentPayload = payload;
     for (const reg of regs) {
-      const start = Date.now();
-      const ctrl = makeHookControl({ aborted: false });
-      let result: HookResult<K> | undefined;
-      try {
-        const _timeoutMs = this.defaultTimeoutMs;
-        result = await this.runOne(reg.handler, currentPayload, ctrl);
-      } catch (e) {
-        // §9.7：aborted = 用户/前置 hook 主动终止 → 视为 block
-        if (e && typeof e === 'object' && (e as { __hook_abort?: boolean }).__hook_abort) {
-          return {
-            blocked: true,
-            reason: (e as Error).message,
-            ...(currentPayload !== payload ? {} : {}),
-          };
-        }
-        // 其他错误：视为 continue + 记录（不冒泡主循环）
-        if (this.onTimeout) {
-          this.onTimeout({
-            id: reg.id,
-            point,
-            elapsedMs: Date.now() - start,
-            at: new Date().toISOString() as IsoTimestamp,
-          });
-        }
-        continue;
-      }
-      const elapsedMs = Date.now() - start;
-      if (elapsedMs > this.defaultTimeoutMs && this.onTimeout) {
-        this.onTimeout({
-          id: reg.id,
-          point,
-          elapsedMs,
-          at: new Date().toISOString() as IsoTimestamp,
-        });
-      }
-
-      if (!result) continue;
-
-      // §9.7：block 立即停
-      if (result.action === 'block') {
-        return {
-          blocked: true,
-          reason: result.reason,
-          ...(result.userMessage ? { userMessage: result.userMessage } : {}),
-        };
-      }
-
-      // §9.7：continue + payload 改写
-      if (result.action === 'continue' && 'payload' in result && result.payload) {
-        currentPayload = result.payload as HookPayload[K];
-      }
-
-      // §9.7：tool.call.before 的 replace 能力（仅此点可用）
-      if (result.action === 'replace' && point === 'tool.call.before') {
-        return {
-          blocked: false,
-          payload: currentPayload,
-          replaced: result.result,
-        };
-      }
+      const step = await this.runStep(point, reg, currentPayload);
+      if (step.outcome !== null) return step.outcome;
+      currentPayload = step.payload;
     }
     return { blocked: false, payload: currentPayload };
+  }
+
+  private async runStep<K extends HookPoint>(
+    point: K,
+    reg: HookRegistration,
+    payload: HookPayload[K],
+  ): Promise<HookStep<K>> {
+    const start = Date.now();
+    const ctrl = makeHookControl({ aborted: false });
+    let result: HookResult<K> | undefined;
+    try {
+      result = await this.runOne(reg.handler, payload, ctrl);
+    } catch (e) {
+      // §9.7：aborted = 用户/前置 hook 主动终止 → 视为 block
+      if (isHookAbort(e)) {
+        return { outcome: { blocked: true, reason: (e as Error).message }, payload };
+      }
+      // 其他错误：视为 continue + 记录（不冒泡主循环）
+      this.reportTimeout(point, reg, Date.now() - start);
+      return { outcome: null, payload };
+    }
+    const elapsedMs = Date.now() - start;
+    if (elapsedMs > this.defaultTimeoutMs) this.reportTimeout(point, reg, elapsedMs);
+    if (!result) return { outcome: null, payload };
+    return this.stepFromResult(point, result, payload);
+  }
+
+  private stepFromResult<K extends HookPoint>(
+    point: K,
+    result: HookResult<K>,
+    payload: HookPayload[K],
+  ): HookStep<K> {
+    // §9.7：block 立即停
+    if (result.action === 'block') {
+      const outcome: HookRunOutcome<K> = {
+        blocked: true,
+        reason: result.reason,
+        ...(result.userMessage ? { userMessage: result.userMessage } : {}),
+      };
+      return { outcome, payload };
+    }
+
+    // §9.7：continue + payload 改写
+    const next = rewrittenPayload(result, payload);
+
+    // §9.7：tool.call.before 的 replace 能力（仅此点可用）
+    if (result.action === 'replace' && point === 'tool.call.before') {
+      const outcome: HookRunOutcome<K> = {
+        blocked: false,
+        payload: next,
+        replaced: result.result,
+      };
+      return { outcome, payload: next };
+    }
+    return { outcome: null, payload: next };
+  }
+
+  private reportTimeout(point: HookPoint, reg: HookRegistration, elapsedMs: number): void {
+    if (!this.onTimeout) return;
+    this.onTimeout({
+      id: reg.id,
+      point,
+      elapsedMs,
+      at: new Date().toISOString() as IsoTimestamp,
+    });
   }
 
   private async runOne<K extends HookPoint>(

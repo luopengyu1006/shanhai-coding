@@ -9,13 +9,16 @@
  *   5) 控制应用生命周期（quit / second-instance / window-all-closed）
  *
  * electron 包未安装到 dependencies，因此本文件仅在编译期被 tsc
- *   检查；运行时由 Electron 二进制以 shanhai 项目根为 cwd 启动本入口。
- *   当 electron 不存在时（如纯 typecheck 环境），本模块仅导出 startDesktop
- *   函数而不自执行。
+ *   检查（类型来自 electron-ambient.d.ts）；运行时由 Electron 二进制以
+ *   shanhai 项目根为 cwd 启动本入口。electron 的全部值导入都在
+ *   startDesktop / bootstrapElectronEntry 内部经动态 import() 惰性加载，
+ *   顶层只有 import type（verbatimModuleSyntax 下运行时被完全擦除）——
+ *   这保证 electron 不存在的环境（纯 Node 单测 / typecheck）也能安全
+ *   import 本模块，兑现「仅导出函数而不自执行」的契约。
  */
 
 import { join } from 'node:path';
-import { app, BrowserWindow, Menu, session, shell, type WebContents } from 'electron';
+import type { BrowserWindow, WebContents } from 'electron';
 import { IpcRouter, type IpcRouterHandle } from '../ipc/ipc-router.ts';
 import { bootstrapRuntime, type RuntimeHandle } from '../runtime/runtime-bootstrap.ts';
 import {
@@ -43,6 +46,9 @@ export interface ShanhaiDesktopHandle {
  * 装配并启动 shanhai 桌面端。返回的 ready promise 解析后即可拿到窗口、Runtime、IPC。
  */
 export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<ShanhaiDesktopHandle> {
+  // 惰性加载 electron 值绑定：仅在真实 Electron 主进程内被调用（见文件头契约）
+  const { app, BrowserWindow: BrowserWindowCtor, Menu, session, shell } = await import('electron');
+
   // §11.7：单实例锁
   if (!app.requestSingleInstanceLock()) {
     app.quit();
@@ -116,7 +122,7 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
   });
 
   // 主窗口
-  const window = new BrowserWindow({
+  const window = new BrowserWindowCtor({
     width: 1280,
     height: 800,
     show: false,
@@ -176,6 +182,8 @@ export const IS_ELECTRON_ENTRY =
 
 export async function bootstrapElectronEntry(): Promise<void> {
   if (!IS_ELECTRON_ENTRY) return;
+  // 已确认运行在 Electron 主进程内，此时动态 import 才能取到真实 app 绑定
+  const { app } = await import('electron');
   // 通过环境变量 / argv 拿到 renderer 与 preload 路径
   const rendererEntry = process.env['SHANHAI_RENDERER_URL'] ?? 'http://localhost:5173';
   const preloadEntry = process.env['SHANHAI_PRELOAD_ENTRY'] ?? join(process.cwd(), 'preload.js');

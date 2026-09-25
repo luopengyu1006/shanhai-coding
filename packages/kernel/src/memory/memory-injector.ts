@@ -112,6 +112,19 @@ function clamp01(v: number): number {
 //   - [longterm/风格] ...
 //   </memory>
 // 确定性字符串构造；不允许随机或时间戳进入 block
+function pushMemorySection(
+  buf: string[],
+  comment: string,
+  entries: readonly MemoryEntry[],
+  tagFor: (e: MemoryEntry) => string,
+  trailingBlank: boolean,
+): void {
+  if (entries.length === 0) return;
+  buf.push(comment);
+  for (const e of entries) buf.push(formatLine(e, tagFor(e)));
+  if (trailingBlank) buf.push('');
+}
+
 export function renderMemoryBlock(entries: readonly MemoryEntry[]): string {
   if (entries.length === 0) return '<memory></memory>';
 
@@ -131,24 +144,15 @@ export function renderMemoryBlock(entries: readonly MemoryEntry[]): string {
   const buf: string[] = ['<memory>'];
 
   // pinned 段：单独标签，便于 UI 高亮
-  if (pinned.length > 0) {
-    buf.push('<!-- 永久保留 -->');
-    for (const e of pinned) {
-      buf.push(formatLine(e, `pinned/${labelFor(e.kind)}`));
-    }
-    buf.push('');
-  }
-
-  if (projects.length > 0) {
-    buf.push('<!-- 项目约定 -->');
-    for (const e of projects) buf.push(formatLine(e, 'project/强制'));
-    buf.push('');
-  }
-
-  if (longterm.length > 0) {
-    buf.push('<!-- 用户偏好 -->');
-    for (const e of longterm) buf.push(formatLine(e, `longterm/${labelFor(e.kind)}`));
-  }
+  pushMemorySection(buf, '<!-- 永久保留 -->', pinned, (e) => `pinned/${labelFor(e.kind)}`, true);
+  pushMemorySection(buf, '<!-- 项目约定 -->', projects, () => 'project/强制', true);
+  pushMemorySection(
+    buf,
+    '<!-- 用户偏好 -->',
+    longterm,
+    (e) => `longterm/${labelFor(e.kind)}`,
+    false,
+  );
 
   buf.push('</memory>');
   return buf.join('\n');

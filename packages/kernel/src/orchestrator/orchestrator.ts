@@ -1,5 +1,6 @@
 import type {
   AgentEvent,
+  FinishReason,
   IsoTimestamp,
   LlmMessage,
   LlmRequest,
@@ -179,81 +180,24 @@ export class Orchestrator {
     this.states.set(sessionId, 'assemble_context');
 
     // M3-12：本 run 收集的 user/assistant 文本，供 run-end reflect 使用
-    const runMessages: Array<{ role: 'user' | 'assistant' | 'system' | 'tool'; content: string }> =
-      (input.history ?? []).map((h) => ({
-        role: h.role,
-        content: h.content,
-      }));
-    const pushRunMessage = (
-      role: 'user' | 'assistant' | 'system' | 'tool',
-      content: string,
-    ): void => {
-      if (!content) return;
-      runMessages.push({ role, content });
-      // 限定 run 内消息总长度，避免 reflector 触发器在长 run 上扫描过大
-      const max = 200;
-      if (runMessages.length > max) runMessages.splice(0, runMessages.length - max);
-    };
-    for (const h of input.history ?? []) {
-      if (h.content) pushRunMessage(h.role, h.content);
-    }
+    const { runMessages, pushRunMessage } = this.createRunMessageCollector(input.history);
 
     let turnIndex = 0;
     while (!signal.aborted) {
       const startMs = Date.now();
-      const toolCalls: Array<{ id: ToolCallId; name: string; args: unknown }> = [];
+      const toolCalls: ToolCallDraft[] = [];
 
-      const historyMessages: LlmMessage[] = (input.history ?? []).map((h) => ({
-        role: h.role,
-        content: h.content,
-        ...(h.toolCalls
-          ? { toolCalls: h.toolCalls.map((c) => ({ ...c, id: c.id as ToolCallId })) }
-          : {}),
-      }));
-      const req: LlmRequest = {
-        role: 'executor',
-        messages: historyMessages,
-        meta: { sessionId, runId, purpose: input.purpose ?? 'execute', attempt: 1 },
-      };
+      const req = this.buildExecuteRequest(input, sessionId, runId);
 
       this.states.set(sessionId, 'llm_stream');
-      let finishReason: 'stop' | 'tool_calls' | 'length' | 'error' = 'stop';
-      let fullText = '';
-      // §5.2 / R03：流式 tool_calls 分片按 index 归并——id/name 通常只在首片出现，
-      //   args 以 JSON 片段逐片到达，需先拼接再解析
-      const argsBuffers: string[] = [];
-      for await (const chunk of this.deps.chat(req)) {
-        if (signal.aborted) break;
-        if (chunk.type === 'text_delta') {
-          fullText += chunk.text;
-          this.emit(sessionId, {
-            kind: 'text.delta',
-            runId,
-            messageId: this.makeMessageId(),
-            text: chunk.text,
-          });
-        } else if (chunk.type === 'tool_call_delta') {
-          const idx = chunk.index;
-          while (toolCalls.length <= idx) {
-            toolCalls.push({ id: newToolCallId(), name: '', args: {} });
-            argsBuffers.push('');
-          }
-          const call = toolCalls[idx];
-          if (call) {
-            if (chunk.id) call.id = chunk.id;
-            if (chunk.name) call.name = chunk.name;
-            argsBuffers[idx] = `${argsBuffers[idx] ?? ''}${chunk.argsJsonFragment ?? ''}`;
-          }
-        } else if (chunk.type === 'finish') {
-          if (chunk.finishReason === 'tool_calls') finishReason = 'tool_calls';
-          else if (chunk.finishReason === 'length') finishReason = 'length';
-          else if (chunk.finishReason === 'error') finishReason = 'error';
-        }
-      }
-      for (let i = 0; i < toolCalls.length; i += 1) {
-        const call = toolCalls[i];
-        if (call) call.args = parseToolArgs(argsBuffers[i] ?? '');
-      }
+      const { fullText, finishReason } = await this.consumeChatStream(
+        sessionId,
+        runId,
+        req,
+        signal,
+        toolCalls,
+      );
+
       // M3-12：本轮的 assistant 文本入消息流
       if (fullText.length > 0) pushRunMessage('assistant', fullText);
       if (fullText.length > 0) {
@@ -281,23 +225,7 @@ export class Orchestrator {
         continue;
       }
 
-      await this.appendEvent(sessionId, {
-        type: 'run.completed',
-        runId,
-        status: 'completed',
-        usage: {
-          promptTokens: 0,
-          completionTokens: 0,
-          cachedTokens: 0,
-          totalTokens: 0,
-          costUsd: 0,
-          llmCalls: 1,
-          toolCalls: toolCalls.length,
-          durationMs: Date.now() - startMs,
-          byRole: emptyByRole(),
-        },
-        at: this.deps.now(),
-      });
+      await this.appendRunCompletedEvent(sessionId, runId, toolCalls.length, startMs);
       this.emit(sessionId, {
         kind: 'run.completed',
         runId,
@@ -315,6 +243,100 @@ export class Orchestrator {
       break;
     }
     this.aborts.delete(runId);
+  }
+
+  private createRunMessageCollector(history: StartInput['history']): {
+    runMessages: RunMessage[];
+    pushRunMessage: (role: RunMessageRole, content: string) => void;
+  } {
+    const runMessages: RunMessage[] = (history ?? []).map((h) => ({
+      role: h.role,
+      content: h.content,
+    }));
+    const pushRunMessage = (role: RunMessageRole, content: string): void => {
+      if (!content) return;
+      runMessages.push({ role, content });
+      // 限定 run 内消息总长度，避免 reflector 触发器在长 run 上扫描过大
+      const max = 200;
+      if (runMessages.length > max) runMessages.splice(0, runMessages.length - max);
+    };
+    for (const h of history ?? []) {
+      if (h.content) pushRunMessage(h.role, h.content);
+    }
+    return { runMessages, pushRunMessage };
+  }
+
+  private buildExecuteRequest(input: StartInput, sessionId: SessionId, runId: RunId): LlmRequest {
+    const historyMessages: LlmMessage[] = (input.history ?? []).map((h) => ({
+      role: h.role,
+      content: h.content,
+      ...(h.toolCalls
+        ? { toolCalls: h.toolCalls.map((c) => ({ ...c, id: c.id as ToolCallId })) }
+        : {}),
+    }));
+    return {
+      role: 'executor',
+      messages: historyMessages,
+      meta: { sessionId, runId, purpose: input.purpose ?? 'execute', attempt: 1 },
+    };
+  }
+
+  // §5.2 / R03：流式 tool_calls 分片按 index 归并——id/name 通常只在首片出现，
+  //   args 以 JSON 片段逐片到达，需先拼接再解析
+  private async consumeChatStream(
+    sessionId: SessionId,
+    runId: RunId,
+    req: LlmRequest,
+    signal: AbortSignal,
+    toolCalls: ToolCallDraft[],
+  ): Promise<{ fullText: string; finishReason: StreamFinishReason }> {
+    let finishReason: StreamFinishReason = 'stop';
+    let fullText = '';
+    const argsBuffers: string[] = [];
+    for await (const chunk of this.deps.chat(req)) {
+      if (signal.aborted) break;
+      if (chunk.type === 'text_delta') {
+        fullText += chunk.text;
+        this.emit(sessionId, {
+          kind: 'text.delta',
+          runId,
+          messageId: this.makeMessageId(),
+          text: chunk.text,
+        });
+      } else if (chunk.type === 'tool_call_delta') {
+        applyToolCallDelta(chunk, toolCalls, argsBuffers);
+      } else if (chunk.type === 'finish') {
+        const mapped = mapFinishReason(chunk.finishReason);
+        if (mapped) finishReason = mapped;
+      }
+    }
+    finalizeToolCallArgs(toolCalls, argsBuffers);
+    return { fullText, finishReason };
+  }
+
+  private async appendRunCompletedEvent(
+    sessionId: SessionId,
+    runId: RunId,
+    toolCallCount: number,
+    startMs: number,
+  ): Promise<void> {
+    await this.appendEvent(sessionId, {
+      type: 'run.completed',
+      runId,
+      status: 'completed',
+      usage: {
+        promptTokens: 0,
+        completionTokens: 0,
+        cachedTokens: 0,
+        totalTokens: 0,
+        costUsd: 0,
+        llmCalls: 1,
+        toolCalls: toolCallCount,
+        durationMs: Date.now() - startMs,
+        byRole: emptyByRole(),
+      },
+      at: this.deps.now(),
+    });
   }
 
   /**
@@ -363,42 +385,14 @@ export class Orchestrator {
    *   简单关键字扫描（与 MemoryExtractor 默认规则对齐），后续 M5-22 接 LLM classifier
    */
   private buildReflectCandidates(
-    messages: ReadonlyArray<{ role: 'user' | 'assistant' | 'system' | 'tool'; content: string }>,
+    messages: ReadonlyArray<RunMessage>,
     runId: RunId,
   ): ReflectContext['candidates'] {
     const recent = messages.filter((m) => m.role === 'user' || m.role === 'assistant').slice(-20);
     const out: ReflectContext['candidates'] = [];
     const seen = new Set<string>();
-    const EXPLICIT = [
-      { re: /记住[：:，,]?\s*(.+?)(?:[。.!！]|$)/, kind: 'user_preference' as const },
-      { re: /以后都?\s*(?:用|要|使用)\s*(.+?)(?:[。.!！]|$)/, kind: 'user_preference' as const },
-      { re: /不要再?\s*(.+?)(?:[。.!！]|$)/, kind: 'user_preference' as const },
-      { re: /永远(都?)?\s*(.+?)(?:[。.!！]|$)/, kind: 'user_preference' as const },
-      { re: /从现在起\s*,?\s*(.+?)(?:[。.!！]|$)/, kind: 'user_preference' as const },
-      { re: /提醒我\s*(.+?)(?:[。.!！]|$)/, kind: 'user_preference' as const },
-      { re: /(?:禁止|永远不要|不允许)\s*(.+?)(?:[。.!！]|$)/, kind: 'user_preference' as const },
-      { re: /(?:不要|不应该)\s+(.+?)(?:[。.!！]|$)/, kind: 'correction' as const },
-    ];
     for (const m of recent) {
-      for (const r of EXPLICIT) {
-        const match = r.re.exec(m.content);
-        if (!match) continue;
-        const captured = (match[1] ?? '').trim();
-        if (!captured || captured.length > 300) continue;
-        const key = `${r.kind}::${captured}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        out.push({
-          layer: 'longterm',
-          kind: r.kind,
-          content: captured,
-          scope: {},
-          status: 'candidate',
-          confidence: r.kind === 'user_preference' ? 1.0 : 0.9,
-          source: { type: 'agent_reflection', runId },
-          tags: ['reflect', r.kind],
-        });
-      }
+      collectExplicitCandidates(m, runId, seen, out);
     }
     return out;
   }
@@ -406,116 +400,113 @@ export class Orchestrator {
   private async executeTools(
     sessionId: SessionId,
     runId: RunId,
-    calls: Array<{ id: ToolCallId; name: string; args: unknown }>,
+    calls: ToolCallDraft[],
     signal: AbortSignal,
     _turnIndex: number,
   ): Promise<void> {
     for (const c of calls) {
       if (signal.aborted) break;
-      const tool = this.deps.tools.get(c.name);
-      if (!tool) {
-        // §10.2：工具缺失是可恢复错误——落 error.occurred 事件 + 广播 error 事件，
-        //   但不中断本 run（模型下一轮可自行纠正）
-        const message = `tool not found: ${c.name}`;
-        await this.appendEvent(sessionId, {
-          type: 'error.occurred',
-          runId,
-          code: 'E_TOOL_NOT_FOUND',
-          retryable: false,
-          message,
-          at: this.deps.now(),
-        });
-        this.emit(sessionId, {
-          kind: 'error',
-          runId,
-          code: 'E_TOOL_NOT_FOUND',
-          message,
-          userMessage: `模型请求了未注册的工具 ${c.name}，本次调用已跳过`,
-          retryable: false,
-        });
-        continue;
-      }
-      const tcid = newToolCallId();
-      // M5-02：before_dangerous 时机 — 危险工具调用前 capture
-      if (tool.manifest.permission === 'destructive') {
-        const targets = this.extractDangerTargets(c.args);
-        void this.deps.snapshotTiming?.onDangerousTool(
-          {
-            sessionId,
-            runId,
-            workspaceRoot: this.getWorkspaceRoot({ sessionId, workspaceRoot: '' }),
-          },
-          targets,
-        );
-      }
-      await this.appendEvent(sessionId, {
-        type: 'tool.call.requested',
-        toolCallId: tcid,
-        runId,
-        name: c.name,
-        input: c.args,
-        at: this.deps.now(),
-      });
-      this.emit(sessionId, {
-        kind: 'tool.call.started',
-        runId,
-        toolCallId: tcid,
-        name: c.name,
-        args: c.args,
-        tier: tool.manifest.permission,
-      });
-      const out = await this.deps.pipeline.run({
-        tool,
-        args: c.args,
-        ctx: {
+      await this.executeToolCall(sessionId, runId, c, signal);
+    }
+  }
+
+  // §10.2：工具缺失是可恢复错误——落 error.occurred 事件 + 广播 error 事件，
+  //   但不中断本 run（模型下一轮可自行纠正）
+  private async emitToolNotFound(sessionId: SessionId, runId: RunId, name: string): Promise<void> {
+    const message = `tool not found: ${name}`;
+    await this.appendEvent(sessionId, {
+      type: 'error.occurred',
+      runId,
+      code: 'E_TOOL_NOT_FOUND',
+      retryable: false,
+      message,
+      at: this.deps.now(),
+    });
+    this.emit(sessionId, {
+      kind: 'error',
+      runId,
+      code: 'E_TOOL_NOT_FOUND',
+      message,
+      userMessage: `模型请求了未注册的工具 ${name}，本次调用已跳过`,
+      retryable: false,
+    });
+  }
+
+  private async executeToolCall(
+    sessionId: SessionId,
+    runId: RunId,
+    c: ToolCallDraft,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const tool = this.deps.tools.get(c.name);
+    if (!tool) {
+      await this.emitToolNotFound(sessionId, runId, c.name);
+      return;
+    }
+    const tcid = newToolCallId();
+    // M5-02：before_dangerous 时机 — 危险工具调用前 capture
+    if (tool.manifest.permission === 'destructive') {
+      const targets = this.extractDangerTargets(c.args);
+      void this.deps.snapshotTiming?.onDangerousTool(
+        {
           sessionId,
           runId,
-          toolCallId: tcid,
-          workspaceRoot: '',
-          signal,
-          services: {} as never,
-          emit: () => undefined,
-          async requestPermission() {
-            return { effect: 'allow', scope: 'once', remembered: false };
-          },
-          logger: { info() {}, warn() {}, error() {}, debug() {} } as never,
-          budget: { remainingTokens: 0, remainingMs: 0 },
-          startTime: Date.now(),
+          workspaceRoot: this.getWorkspaceRoot({ sessionId, workspaceRoot: '' }),
         },
-      });
-      await this.appendEvent(sessionId, {
-        type: 'tool.call.completed',
-        toolCallId: tcid,
-        result: out.artifactRef
-          ? {
-              kind: 'externalized',
-              artifactId: out.artifactRef.artifactId,
-              summary: out.artifactRef.summary,
-              preview: out.artifactRef.preview,
-              totalBytes: out.artifactRef.totalBytes,
-            }
-          : { kind: 'inline', text: out.value != null ? JSON.stringify(out.value) : '' },
-        isError: out.status !== 'ok',
-        durationMs: out.durationMs,
-        at: this.deps.now(),
-      });
-      this.emit(sessionId, {
-        kind: 'tool.call.completed',
+        targets,
+      );
+    }
+    await this.appendEvent(sessionId, {
+      type: 'tool.call.requested',
+      toolCallId: tcid,
+      runId,
+      name: c.name,
+      input: c.args,
+      at: this.deps.now(),
+    });
+    this.emit(sessionId, {
+      kind: 'tool.call.started',
+      runId,
+      toolCallId: tcid,
+      name: c.name,
+      args: c.args,
+      tier: tool.manifest.permission,
+    });
+    const out = await this.deps.pipeline.run({
+      tool,
+      args: c.args,
+      ctx: {
+        sessionId,
         runId,
         toolCallId: tcid,
-        result: out.artifactRef
-          ? {
-              kind: 'externalized',
-              artifactId: out.artifactRef.artifactId,
-              summary: out.artifactRef.summary,
-              preview: out.artifactRef.preview,
-              totalBytes: out.artifactRef.totalBytes,
-            }
-          : { kind: 'inline', text: out.value != null ? JSON.stringify(out.value) : '' },
-        isError: out.status !== 'ok',
-        durationMs: out.durationMs,
-      });
-    }
+        workspaceRoot: '',
+        signal,
+        services: {} as never,
+        emit: () => undefined,
+        async requestPermission() {
+          return { effect: 'allow', scope: 'once', remembered: false };
+        },
+        logger: { info() {}, warn() {}, error() {}, debug() {} } as never,
+        budget: { remainingTokens: 0, remainingMs: 0 },
+        startTime: Date.now(),
+      },
+    });
+    await this.appendEvent(sessionId, {
+      type: 'tool.call.completed',
+      toolCallId: tcid,
+      result: toolCallResultPayload(out),
+      isError: out.status !== 'ok',
+      durationMs: out.durationMs,
+      at: this.deps.now(),
+    });
+    this.emit(sessionId, {
+      kind: 'tool.call.completed',
+      runId,
+      toolCallId: tcid,
+      result: toolCallResultPayload(out),
+      isError: out.status !== 'ok',
+      durationMs: out.durationMs,
+    });
   }
 
   private async appendEvent(
@@ -592,6 +583,98 @@ function parseToolArgs(raw: string): unknown {
   } catch {
     return { __raw: text };
   }
+}
+
+type ToolCallDraft = { id: ToolCallId; name: string; args: unknown };
+type RunMessageRole = 'user' | 'assistant' | 'system' | 'tool';
+type RunMessage = { role: RunMessageRole; content: string };
+type StreamFinishReason = 'stop' | 'tool_calls' | 'length' | 'error';
+type PipelineRunOutput = Awaited<ReturnType<ToolPipeline['run']>>;
+
+// §5.2 / R03：流式 tool_calls 分片按 index 归并——id/name 通常只在首片出现，
+//   args 以 JSON 片段逐片到达，需先拼接再解析
+function applyToolCallDelta(
+  chunk: Extract<LlmStreamChunk, { type: 'tool_call_delta' }>,
+  toolCalls: ToolCallDraft[],
+  argsBuffers: string[],
+): void {
+  const idx = chunk.index;
+  while (toolCalls.length <= idx) {
+    toolCalls.push({ id: newToolCallId(), name: '', args: {} });
+    argsBuffers.push('');
+  }
+  const call = toolCalls[idx];
+  if (call) {
+    if (chunk.id) call.id = chunk.id;
+    if (chunk.name) call.name = chunk.name;
+    argsBuffers[idx] = `${argsBuffers[idx] ?? ''}${chunk.argsJsonFragment ?? ''}`;
+  }
+}
+
+// 仅 tool_calls / length / error 覆盖默认值；其余（stop/content_filter/abort）维持原状
+function mapFinishReason(reason: FinishReason): StreamFinishReason | null {
+  if (reason === 'tool_calls') return 'tool_calls';
+  if (reason === 'length') return 'length';
+  if (reason === 'error') return 'error';
+  return null;
+}
+
+function finalizeToolCallArgs(toolCalls: ToolCallDraft[], argsBuffers: string[]): void {
+  for (let i = 0; i < toolCalls.length; i += 1) {
+    const call = toolCalls[i];
+    if (call) call.args = parseToolArgs(argsBuffers[i] ?? '');
+  }
+}
+
+const EXPLICIT_INTENT_PATTERNS = [
+  { re: /记住[：:，,]?\s*(.+?)(?:[。.!！]|$)/, kind: 'user_preference' as const },
+  { re: /以后都?\s*(?:用|要|使用)\s*(.+?)(?:[。.!！]|$)/, kind: 'user_preference' as const },
+  { re: /不要再?\s*(.+?)(?:[。.!！]|$)/, kind: 'user_preference' as const },
+  { re: /永远(都?)?\s*(.+?)(?:[。.!！]|$)/, kind: 'user_preference' as const },
+  { re: /从现在起\s*,?\s*(.+?)(?:[。.!！]|$)/, kind: 'user_preference' as const },
+  { re: /提醒我\s*(.+?)(?:[。.!！]|$)/, kind: 'user_preference' as const },
+  { re: /(?:禁止|永远不要|不允许)\s*(.+?)(?:[。.!！]|$)/, kind: 'user_preference' as const },
+  { re: /(?:不要|不应该)\s+(.+?)(?:[。.!！]|$)/, kind: 'correction' as const },
+];
+
+// M3-12：简单关键字扫描（与 MemoryExtractor 默认规则对齐），后续 M5-22 接 LLM classifier
+function collectExplicitCandidates(
+  m: RunMessage,
+  runId: RunId,
+  seen: Set<string>,
+  out: ReflectContext['candidates'],
+): void {
+  for (const r of EXPLICIT_INTENT_PATTERNS) {
+    const match = r.re.exec(m.content);
+    if (!match) continue;
+    const captured = (match[1] ?? '').trim();
+    if (!captured || captured.length > 300) continue;
+    const key = `${r.kind}::${captured}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({
+      layer: 'longterm',
+      kind: r.kind,
+      content: captured,
+      scope: {},
+      status: 'candidate',
+      confidence: r.kind === 'user_preference' ? 1.0 : 0.9,
+      source: { type: 'agent_reflection', runId },
+      tags: ['reflect', r.kind],
+    });
+  }
+}
+
+function toolCallResultPayload(out: PipelineRunOutput) {
+  return out.artifactRef
+    ? {
+        kind: 'externalized' as const,
+        artifactId: out.artifactRef.artifactId,
+        summary: out.artifactRef.summary,
+        preview: out.artifactRef.preview,
+        totalBytes: out.artifactRef.totalBytes,
+      }
+    : { kind: 'inline' as const, text: out.value != null ? JSON.stringify(out.value) : '' };
 }
 
 // 零值常量：空 byRole 全局共享同一引用（稳定零值）。

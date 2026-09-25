@@ -64,9 +64,8 @@ export function detectSecrets(text: string): Array<{ name: string; match: string
   const hits: Array<{ name: string; match: string; index: number }> = [];
   for (const { name, re } of SECRET_PATTERNS) {
     const r = new RegExp(re.source, re.flags.includes('g') ? re.flags : `${re.flags}g`);
-    let m: RegExpExecArray | null;
-    while ((m = r.exec(text))) {
-      hits.push({ name, match: m[0], index: m.index });
+    for (const m of text.matchAll(r)) {
+      hits.push({ name, match: m[0] ?? '', index: m.index });
     }
   }
   return hits;

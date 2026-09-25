@@ -86,43 +86,17 @@ const DESTRUCTIVE_PATTERNS: Array<{ re: RegExp; flag: CommandRiskFlag }> = [
 ];
 
 const SECRET_ENV_PATTERN = /\$\{?(SECRET|TOKEN|KEY|PASSWORD|PASSWD|PWD)\}?/i;
+const SUBSHELL_PATTERN = /\$\(.+\)/;
+const NETWORK_EXECUTABLE_PATTERN = /(curl|wget|http|Invoke-WebRequest)/i;
 
 export function analyzeCommand(raw: string, _cwd: string): CommandAnalysis {
   const tokens = tokenize(raw);
   const executables = tokens.filter((t) => t.kind === 'word').map((t) => t.value);
-
-  const flags: CommandRiskFlag[] = [];
-  let isDestructive = false;
-  let matchedAllowPrefix: string | null = null;
-
-  for (const { re, flag } of DESTRUCTIVE_PATTERNS) {
-    if (re.test(raw)) {
-      isDestructive = true;
-      if (!flags.includes(flag)) flags.push(flag);
-    }
-  }
-
-  if (tokens.some((t) => t.kind === 'pipeline' || t.kind === 'subshell'))
-    flags.push('background_daemon');
-  if (tokens.some((t) => t.kind === 'redirect')) flags.push('background_daemon');
-  if (/\$\(.+\)/.test(raw)) flags.push('background_daemon');
-  if (executables.some((e) => /(curl|wget|http|Invoke-WebRequest)/i.test(e)))
-    flags.push('network_call');
-
-  for (const prefix of ALLOW_PREFIX) {
-    if (raw.trimStart().startsWith(prefix)) {
-      matchedAllowPrefix = prefix.trimEnd();
-      break;
-    }
-  }
-
+  const patternFlags = collectPatternFlags(raw);
+  const tokenFlags = collectTokenFlags(tokens, raw, executables);
+  const flags: CommandRiskFlag[] = [...patternFlags, ...tokenFlags];
   if (SECRET_ENV_PATTERN.test(raw)) flags.push('env_modification');
-
-  const suggestedTier: PermissionTier = isDestructive
-    ? 'destructive'
-    : executables.length > 0
-      ? 'execute'
-      : 'read';
+  const isDestructive = patternFlags.length > 0;
 
   return {
     raw,
@@ -136,15 +110,15 @@ export function analyzeCommand(raw: string, _cwd: string): CommandAnalysis {
     executables,
     isDestructive,
     riskFactors: flags,
-    matchedAllowPrefix,
+    matchedAllowPrefix: matchAllowPrefix(raw),
     parsedOk: true,
-    hasSubshell: tokens.some((t) => t.kind === 'subshell'),
-    hasRedirect: tokens.some((t: { kind: string }) => t.kind === 'redirect'),
+    hasSubshell: hasKind(tokens, 'subshell'),
+    hasRedirect: hasKind(tokens, 'redirect'),
     hasSudo: flags.includes('elevated_shell'),
     hasSecretEnv: SECRET_ENV_PATTERN.test(raw),
-    suggestedTier,
-    subshellCount: tokens.filter((t) => t.kind === 'subshell').length,
-    redirectCount: tokens.filter((t: { kind: string }) => t.kind === 'redirect').length,
+    suggestedTier: suggestTier(isDestructive, executables.length),
+    subshellCount: countKind(tokens, 'subshell'),
+    redirectCount: countKind(tokens, 'redirect'),
   };
 }
 
@@ -156,149 +130,187 @@ type Token =
   | { kind: 'redirect'; value: string }
   | { kind: 'quote'; value: string };
 
+interface Scan {
+  tokens: Token[];
+  buf: string;
+}
+
+function collectPatternFlags(raw: string): CommandRiskFlag[] {
+  const flags: CommandRiskFlag[] = [];
+  for (const { re, flag } of DESTRUCTIVE_PATTERNS) {
+    if (re.test(raw) && !flags.includes(flag)) flags.push(flag);
+  }
+  return flags;
+}
+
+function collectTokenFlags(
+  tokens: readonly Token[],
+  raw: string,
+  executables: readonly string[],
+): CommandRiskFlag[] {
+  const flags: CommandRiskFlag[] = [];
+  if (hasKind(tokens, 'pipeline') || hasKind(tokens, 'subshell')) flags.push('background_daemon');
+  if (hasKind(tokens, 'redirect')) flags.push('background_daemon');
+  if (SUBSHELL_PATTERN.test(raw)) flags.push('background_daemon');
+  if (executables.some((e) => NETWORK_EXECUTABLE_PATTERN.test(e))) flags.push('network_call');
+  return flags;
+}
+
+function matchAllowPrefix(raw: string): string | null {
+  const trimmed = raw.trimStart();
+  for (const prefix of ALLOW_PREFIX) {
+    if (trimmed.startsWith(prefix)) return prefix.trimEnd();
+  }
+  return null;
+}
+
+function suggestTier(isDestructive: boolean, executableCount: number): PermissionTier {
+  if (isDestructive) return 'destructive';
+  return executableCount > 0 ? 'execute' : 'read';
+}
+
+function hasKind(tokens: readonly Token[], kind: Token['kind']): boolean {
+  return tokens.some((t) => t.kind === kind);
+}
+
+function countKind(tokens: readonly Token[], kind: Token['kind']): number {
+  return tokens.filter((t) => t.kind === kind).length;
+}
+
 export function tokenize(input: string): Token[] {
-  const tokens: Token[] = [];
+  const scan: Scan = { tokens: [], buf: '' };
   let i = 0;
-  let buf = '';
-  let inSingle = false;
-  let inDouble = false;
-
-  const flush = () => {
-    if (buf.length > 0) {
-      tokens.push({ kind: 'word', value: buf });
-      buf = '';
-    }
-  };
-
   while (i < input.length) {
-    const ch = input[i] ?? '';
-    if (inSingle) {
-      if (ch === "'") {
-        inSingle = false;
-        buf += ch;
-        i += 1;
-        continue;
-      }
-      buf += ch;
-      i += 1;
-      continue;
-    }
-    if (inDouble) {
-      if (ch === '"') {
-        inDouble = false;
-        buf += ch;
-        i += 1;
-        continue;
-      }
-      if (ch === '\\') {
-        buf += ch + (input[i + 1] ?? '');
-        i += 2;
-        continue;
-      }
-      buf += ch;
-      i += 1;
-      continue;
-    }
-    if (ch === "'") {
-      inSingle = true;
-      buf += ch;
-      i += 1;
-      continue;
-    }
-    if (ch === '"') {
-      inDouble = true;
-      buf += ch;
-      i += 1;
-      continue;
-    }
-    if (ch === '$' && input[i + 1] === '(') {
-      flush();
-      const end = findMatchingParen(input, i + 1);
-      const inner = input.slice(i + 2, end);
-      tokens.push({ kind: 'subshell', value: inner });
-      i = end + 1;
-      continue;
-    }
-    if (ch === '`') {
-      flush();
-      const end = input.indexOf('`', i + 1);
-      const inner = end === -1 ? input.slice(i + 1) : input.slice(i + 1, end);
-      tokens.push({ kind: 'subshell', value: inner });
-      i = end === -1 ? input.length : end + 1;
-      continue;
-    }
-    if (ch === '|' && input[i + 1] === '|') {
-      flush();
-      tokens.push({ kind: 'op', value: '||' });
-      i += 2;
-      continue;
-    }
-    if (ch === '&' && input[i + 1] === '&') {
-      flush();
-      tokens.push({ kind: 'op', value: '&&' });
-      i += 2;
-      continue;
-    }
-    if (ch === '|' || ch === ';') {
-      flush();
-      tokens.push({ kind: 'op', value: ch });
-      i += 1;
-      continue;
-    }
-    if (ch === '>' || ch === '<') {
-      flush();
-      tokens.push({ kind: 'redirect', value: ch });
-      i += 1;
-      continue;
-    }
-    if (ch === ' ' || ch === '\t' || ch === '\n') {
-      flush();
-      i += 1;
-      continue;
-    }
-    buf += ch;
+    i = scanOne(input, i, scan);
+  }
+  flushWord(scan);
+  return scan.tokens;
+}
+
+type QuoteState = 'none' | 'single' | 'double';
+
+function flushWord(scan: Scan): void {
+  if (scan.buf.length === 0) return;
+  scan.tokens.push({ kind: 'word', value: scan.buf });
+  scan.buf = '';
+}
+
+function scanOne(input: string, i: number, scan: Scan): number {
+  const ch = input[i] ?? '';
+  if (ch === "'") {
+    const quoted = consumeSingleQuoted(input, i);
+    scan.buf += quoted.text;
+    return quoted.next;
+  }
+  if (ch === '"') {
+    const quoted = consumeDoubleQuoted(input, i);
+    scan.buf += quoted.text;
+    return quoted.next;
+  }
+  const special = scanSpecial(input, i);
+  if (special !== null) {
+    flushWord(scan);
+    scan.tokens.push(special.token);
+    return special.next;
+  }
+  if (ch === ' ' || ch === '\t' || ch === '\n') {
+    flushWord(scan);
+    return i + 1;
+  }
+  scan.buf += ch;
+  return i + 1;
+}
+
+interface Quoted {
+  text: string;
+  next: number;
+}
+
+function consumeSingleQuoted(input: string, start: number): Quoted {
+  let i = start + 1;
+  while (i < input.length) {
+    if (input[i] === "'") return { text: input.slice(start, i + 1), next: i + 1 };
     i += 1;
   }
-  flush();
-  return tokens;
+  return { text: input.slice(start), next: input.length };
+}
+
+function consumeDoubleQuoted(input: string, start: number): Quoted {
+  let i = start + 1;
+  while (i < input.length) {
+    const c = input[i] ?? '';
+    if (c === '"') return { text: input.slice(start, i + 1), next: i + 1 };
+    i += c === '\\' ? 2 : 1;
+  }
+  return { text: input.slice(start), next: input.length };
+}
+
+function scanSpecial(input: string, i: number): { token: Token; next: number } | null {
+  const ch = input[i] ?? '';
+  if (ch === '$' && input[i + 1] === '(') {
+    const end = findMatchingParen(input, i + 1);
+    return { token: { kind: 'subshell', value: input.slice(i + 2, end) }, next: end + 1 };
+  }
+  if (ch === '`') {
+    const end = input.indexOf('`', i + 1);
+    const value = end === -1 ? input.slice(i + 1) : input.slice(i + 1, end);
+    return { token: { kind: 'subshell', value }, next: end === -1 ? input.length : end + 1 };
+  }
+  const pair = input.slice(i, i + 2);
+  if (pair === '||') return { token: { kind: 'op', value: '||' }, next: i + 2 };
+  if (pair === '&&') return { token: { kind: 'op', value: '&&' }, next: i + 2 };
+  if (ch === '|' || ch === ';') return { token: { kind: 'op', value: ch }, next: i + 1 };
+  if (ch === '>' || ch === '<') return { token: { kind: 'redirect', value: ch }, next: i + 1 };
+  return null;
 }
 
 function findMatchingParen(input: string, openIdx: number): number {
   let depth = 1;
+  let quote: QuoteState = 'none';
   let i = openIdx + 1;
-  let inSingle = false;
-  let inDouble = false;
   while (i < input.length) {
-    const c = input[i] ?? '';
-    if (inSingle) {
-      if (c === "'") inSingle = false;
+    if (quote !== 'none') {
+      const stepped = stepQuote(input, i, quote);
+      quote = stepped.quote;
+      i = stepped.next;
+      continue;
+    }
+    if (opensQuote(input, i)) {
+      quote = (input[i] ?? '') === "'" ? 'single' : 'double';
       i += 1;
       continue;
     }
-    if (inDouble) {
-      if (c === '\\') i += 2;
-      else if (c === '"') inDouble = false;
-      else i += 1;
-      continue;
-    }
-    if (c === "'") {
-      inSingle = true;
-      i += 1;
-      continue;
-    }
-    if (c === '"') {
-      inDouble = true;
-      i += 1;
-      continue;
-    }
-    if (c === '(') depth += 1;
-    else if (c === ')') {
-      depth -= 1;
-      if (depth === 0) return i;
-    }
+    const paren = stepParen(input, i, depth);
+    if (paren.closed) return i;
+    depth = paren.depth;
     i += 1;
   }
   return input.length - 1;
+}
+
+function stepQuote(
+  input: string,
+  i: number,
+  quote: QuoteState,
+): { next: number; quote: QuoteState } {
+  const c = input[i] ?? '';
+  if (quote === 'single') return { next: i + 1, quote: c === "'" ? 'none' : 'single' };
+  if (c === '\\') return { next: i + 2, quote: 'double' };
+  if (c === '"') return { next: i, quote: 'none' };
+  return { next: i + 1, quote: 'double' };
+}
+
+function opensQuote(input: string, i: number): boolean {
+  const c = input[i] ?? '';
+  return c === "'" || c === '"';
+}
+
+function stepParen(input: string, i: number, depth: number): { depth: number; closed: boolean } {
+  const c = input[i] ?? '';
+  if (c === '(') return { depth: depth + 1, closed: false };
+  if (c !== ')') return { depth, closed: false };
+  const next = depth - 1;
+  return { depth: next, closed: next === 0 };
 }
 
 function normalize(input: string): string {

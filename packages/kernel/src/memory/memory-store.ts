@@ -285,19 +285,25 @@ export class MemoryStore {
 }
 
 // ─── 6. 过滤 helper（Store 层兜底；与 MemoryRepository SQL 语义对齐）─────
+function includesFilterMatch<T>(allowed: readonly T[] | undefined, value: T): boolean {
+  return !allowed || allowed.length === 0 || allowed.includes(value);
+}
+
+function matchesSearchText(e: MemoryEntry, q: string): boolean {
+  const inContent = e.content.includes(q);
+  const inDetail = e.detail?.includes(q) ?? false;
+  const inTags = e.tags.some((t) => t.includes(q));
+  return inContent || inDetail || inTags;
+}
+
 function matchesMemoryFilter(e: MemoryEntry, filter: MemoryFilter): boolean {
-  if (filter.layer && filter.layer.length > 0 && !filter.layer.includes(e.layer)) return false;
-  if (filter.kind && filter.kind.length > 0 && !filter.kind.includes(e.kind)) return false;
-  if (filter.status && filter.status.length > 0 && !filter.status.includes(e.status)) return false;
+  if (!includesFilterMatch(filter.layer, e.layer)) return false;
+  if (!includesFilterMatch(filter.kind, e.kind)) return false;
+  if (!includesFilterMatch(filter.status, e.status)) return false;
   if (filter.scope?.projectKey && e.scope.projectKey !== filter.scope.projectKey) return false;
   if (filter.scope?.userId && e.scope.userId !== filter.scope.userId) return false;
   const q = filter.searchText?.trim();
-  if (q && q.length > 0) {
-    const inContent = e.content.includes(q);
-    const inDetail = e.detail?.includes(q) ?? false;
-    const inTags = e.tags.some((t) => t.includes(q));
-    if (!inContent && !inDetail && !inTags) return false;
-  }
+  if (q && q.length > 0 && !matchesSearchText(e, q)) return false;
   return true;
 }
 

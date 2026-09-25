@@ -42,12 +42,16 @@ describe('git tools (M2-18)', () => {
 
   it('git_status returns staged/unstaged/untracked', async () => {
     tryGit('-C', dir, 'add', 'b.txt');
+    // b.txt 已 git add → porcelain v2 记为 `1 A.`，属 staged；它不可能同时是 untracked。
+    // untracked 桶需要一个从未进 index 的文件（porcelain v2 记为 `? <path>`）。
+    writeFileSync(join(dir, 'c.txt'), 'untracked\n');
     const r = await runTool(gitStatusTool, { workspaceRoot: dir }, {} as never);
     expect(r.ok).toBe(true);
     if (r.ok) {
       expect(r.value.staged.some((s) => s.path === 'b.txt')).toBe(true);
       expect(r.value.unstaged.some((s) => s.path === 'a.txt')).toBe(true);
-      expect(r.value.untracked).toContain('b.txt');
+      expect(r.value.untracked).toContain('c.txt');
+      expect(r.value.untracked).not.toContain('b.txt');
       expect(r.value.branch).toMatch(/.+/);
     }
   });

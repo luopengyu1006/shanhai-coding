@@ -46,7 +46,8 @@ describe('SSE parser', () => {
     const r = finalizeAccumulator(s, 'm', asProviderId('p'));
     expect(r.toolCalls.length).toBe(0);
     expect(r.argsErrors.length).toBe(1);
-    expect((r.argsErrors[0]?.error as { code?: string }).code).toBe('E_MODEL_TOOL_ARGS_INVALID');
+    const err = r.argsErrors[0]?.error as { code?: string } | undefined;
+    expect(err?.code).toBe('E_MODEL_TOOL_ARGS_INVALID');
   });
 
   it('ignores [DONE] sentinel and produces finish when none set', () => {

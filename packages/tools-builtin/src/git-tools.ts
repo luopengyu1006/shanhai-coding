@@ -4,6 +4,8 @@
 //   git 命令依赖：环境层负责安装 git（M0 已加入 onlyBuiltDependencies）
 
 import { execFile } from 'node:child_process';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { promisify } from 'node:util';
 import {
   err,
@@ -170,28 +172,55 @@ export const gitStatusTool: Tool<GitStatusInput, GitStatusOutput> = {
   async execute(input): Promise<Result<GitStatusOutput>> {
     const r1 = await runGit(['rev-parse', '--abbrev-ref', 'HEAD'], input.workspaceRoot);
     const branch = r1.stdout.trim() || 'HEAD (detached)';
-    const r2 = await runGit(['status', '--porcelain=v2', '--branch'], input.workspaceRoot);
+    const r2 = await runGit(
+      ['status', '--porcelain=v2', '--branch', '--untracked-files=all'],
+      input.workspaceRoot,
+    );
     if (r2.code !== 0) return err(new ToolExecutionError({ message: r2.stderr }));
-    const staged: GitStatusOutput['staged'] = [];
-    const unstaged: GitStatusOutput['unstaged'] = [];
-    const untracked: string[] = [];
-    for (const ln of r2.stdout.split('\n')) {
-      if (!ln) continue;
-      if (ln.startsWith('1') || ln.startsWith('2')) {
-        const m = /^(\d)\s+\S+\s+\S+\s+(\S+)\s+(\S+)/.exec(ln);
-        if (!m) continue;
-        const x = m[3]?.[0];
-        const y = m[3]?.[1];
-        const path = m[2] ?? '';
-        if (x && x !== '.') staged.push({ path, status: x });
-        if (y && y !== '.') unstaged.push({ path, status: y });
-      } else if (ln.startsWith('?')) {
-        untracked.push(ln.slice(2).trim());
-      }
-    }
+    const { staged, unstaged, untracked } = parsePorcelainV2(r2.stdout);
     return ok({ branch, staged, unstaged, untracked });
   },
 };
+
+function parsePorcelainV2(stdout: string): {
+  staged: GitStatusOutput['staged'];
+  unstaged: GitStatusOutput['unstaged'];
+  untracked: string[];
+} {
+  const staged: GitStatusOutput['staged'] = [];
+  const unstaged: GitStatusOutput['unstaged'] = [];
+  const untracked: string[] = [];
+  for (const raw of stdout.split(/\r?\n/)) {
+    const ln = raw.trimEnd();
+    if (!ln) continue;
+    if (ln[0] === '?') {
+      untracked.push(ln.slice(2));
+      continue;
+    }
+    collectPorcelainChange(ln, staged, unstaged);
+  }
+  return { staged, unstaged, untracked };
+}
+
+// porcelain v2 记录类型：'1' 普通变更 / '2' 重命名或复制 / 'u' 未合并 / '?' 未跟踪 / '!' 被忽略 / '#' 分支头
+function collectPorcelainChange(
+  ln: string,
+  staged: GitStatusOutput['staged'],
+  unstaged: GitStatusOutput['unstaged'],
+): void {
+  const kind = ln[0];
+  if (kind !== '1' && kind !== '2' && kind !== 'u') return;
+  const f = ln.split(' ');
+  const xy = f[1] ?? '..';
+  // 1/u: "1 XY sub mH mI mW hH hI path"（path 可含空格 → 取第 9 段起的剩余部分）
+  // 2:   "2 XY sub mH mI mW hH hI Xscore path origPath"（path 在第 10 段）
+  const path = (kind === '2' ? f[9] : f.slice(8).join(' ')) ?? '';
+  if (!path) return;
+  const x = xy[0];
+  const y = xy[1];
+  if (x && x !== '.') staged.push({ path, status: x });
+  if (y && y !== '.') unstaged.push({ path, status: y });
+}
 
 export const gitDiffTool: Tool<GitDiffInput, GitDiffOutput> = {
   manifest: makeManifest({
@@ -233,43 +262,95 @@ export const gitDiffTool: Tool<GitDiffInput, GitDiffOutput> = {
     });
   },
   async execute(input): Promise<Result<GitDiffOutput>> {
-    const args = ['diff', '--numstat', '--no-color'];
-    if (input.staged) args.push('--cached');
-    if (input.ref) args.push(input.ref);
-    if (input.path) args.push('--', input.path);
     const maxBytes = input.maxBytes ?? 256 * 1024;
-    const r = await runGit(args, input.workspaceRoot, maxBytes);
+    const r = await runGit(buildNumstatArgs(input), input.workspaceRoot, maxBytes);
     if (r.code !== 0) return err(new ToolExecutionError({ message: r.stderr }));
-    const files: GitDiffOutput['files'] = [];
-    for (const ln of r.stdout.split('\n')) {
-      const m = /^(\d+|-)\s+(\d+|-)\s+(\S+)$/.exec(ln);
-      if (!m) continue;
-      const additions = m[1] === '-' ? 0 : Number(m[1]);
-      const deletions = m[2] === '-' ? 0 : Number(m[2]);
-      files.push({
-        path: m[3] ?? '',
-        additions,
-        deletions,
-        changeType: additions + deletions === 0 ? 'unchanged' : 'modified',
-      });
+    const files = parseNumstat(r.stdout);
+    if (!input.staged && !input.ref) {
+      await appendUntrackedFiles(input.workspaceRoot, input.path, files);
     }
-    const r2 = await runGit(
-      [
-        'diff',
-        '--no-color',
-        ...(input.staged ? ['--cached'] : []),
-        ...(input.ref ? [input.ref] : []),
-        ...(input.path ? ['--', input.path] : []),
-      ],
-      input.workspaceRoot,
-      maxBytes,
-    );
+    const r2 = await runGit(buildUnifiedDiffArgs(input), input.workspaceRoot, maxBytes);
     const unifiedDiff = r2.stdout;
     const truncated = unifiedDiff.length >= maxBytes - 1;
     void inlineResult;
     return ok({ files, unifiedDiff, truncated });
   },
 };
+
+function buildNumstatArgs(input: GitDiffInput): string[] {
+  const args = ['diff', '--numstat', '--no-color'];
+  if (input.staged) args.push('--cached');
+  if (input.ref) args.push(input.ref);
+  if (input.path) args.push('--', input.path);
+  return args;
+}
+
+function buildUnifiedDiffArgs(input: GitDiffInput): string[] {
+  return [
+    'diff',
+    '--no-color',
+    ...(input.staged ? ['--cached'] : []),
+    ...(input.ref ? [input.ref] : []),
+    ...(input.path ? ['--', input.path] : []),
+  ];
+}
+
+const NUMSTAT_LINE_RE = /^(\d+|-)\s+(\d+|-)\s+(\S+)$/;
+
+function parseNumstat(stdout: string): GitDiffOutput['files'] {
+  const files: GitDiffOutput['files'] = [];
+  for (const ln of stdout.split('\n')) {
+    const m = NUMSTAT_LINE_RE.exec(ln);
+    if (!m) continue;
+    const additions = m[1] === '-' ? 0 : Number(m[1]);
+    const deletions = m[2] === '-' ? 0 : Number(m[2]);
+    files.push({
+      path: m[3] ?? '',
+      additions,
+      deletions,
+      changeType: additions + deletions === 0 ? 'unchanged' : 'modified',
+    });
+  }
+  return files;
+}
+
+// git diff 只比较「工作区 ↔ index ↔ ref」，未跟踪的新文件不会出现在 numstat 里；
+// 但对 Agent 而言新建文件同样属于「本次改动」，故在工作区级 diff（未指定 staged/ref）时补入文件级统计。
+async function appendUntrackedFiles(
+  workspaceRoot: string,
+  pathFilter: string | undefined,
+  files: GitDiffOutput['files'],
+): Promise<void> {
+  const args = ['status', '--porcelain=v2', '--untracked-files=all'];
+  if (pathFilter) args.push('--', pathFilter);
+  const r = await runGit(args, workspaceRoot);
+  if (r.code !== 0) return;
+  const seen = new Set(files.map((f) => f.path));
+  for (const raw of r.stdout.split(/\r?\n/)) {
+    const ln = raw.trimEnd();
+    if (!ln.startsWith('? ')) continue;
+    const p = ln.slice(2);
+    if (!p || seen.has(p)) continue;
+    seen.add(p);
+    files.push({
+      path: p,
+      additions: countLines(workspaceRoot, p),
+      deletions: 0,
+      changeType: 'added',
+    });
+  }
+}
+
+function countLines(workspaceRoot: string, relPath: string): number {
+  let text: string;
+  try {
+    text = readFileSync(resolve(workspaceRoot, relPath), 'utf-8');
+  } catch {
+    return 0;
+  }
+  if (text === '') return 0;
+  return text.split('\n').length - (text.endsWith('\n') ? 1 : 0);
+}
 
 export const gitLogTool: Tool<GitLogInput, GitLogOutput> = {
   manifest: makeManifest({
@@ -363,39 +444,38 @@ export const gitBlameTool: Tool<GitBlameInput, GitBlameOutput> = {
   async execute(input): Promise<Result<GitBlameOutput>> {
     const r = await runGit(['blame', '--line-porcelain', input.path], input.workspaceRoot);
     if (r.code !== 0) return err(new ToolExecutionError({ message: r.stderr }));
-    const lines: GitBlameLine[] = [];
-    let pending: Partial<GitBlameLine> = {};
-    for (const ln of r.stdout.split('\n')) {
-      if (!ln) continue;
-      const tab = ln.indexOf('\t');
-      if (tab === -1) continue;
-      const header = ln.slice(0, tab);
-      const parts = header.split(' ');
-      if (parts.length >= 3) {
-        pending = { sha: parts[0] ?? '', author: parts[1] ?? '', date: '', content: '' };
-      }
-      const rest = ln.slice(tab + 1);
-      if (
-        rest.startsWith('author-time ') ||
-        rest.startsWith('author-mail ') ||
-        rest.startsWith('author ')
-      ) {
-        pending.author = rest.split(' ').slice(1).join(' ');
-      } else if (rest.startsWith('author-time ')) {
-        pending.date = rest.split(' ')[1] ?? '';
-      } else if (rest.startsWith('\t')) {
-        pending.content = rest.slice(1);
-        lines.push({
-          sha: pending.sha ?? '',
-          author: pending.author ?? '',
-          date: pending.date ?? '',
-          content: pending.content ?? '',
-        });
-      }
-    }
-    return ok({ lines });
+    return ok({ lines: parseLinePorcelain(r.stdout) });
   },
 };
+
+const BLAME_RECORD_HEAD_RE = /^([0-9a-f]{7,40}) \d+ \d+(?: \d+)?$/;
+
+function parseLinePorcelain(stdout: string): GitBlameLine[] {
+  const lines: GitBlameLine[] = [];
+  let pending: GitBlameLine | null = null;
+  for (const raw of stdout.split(/\r?\n/)) {
+    // line-porcelain 每条记录：头部 "<sha> <origLine> <finalLine>[ <numLines>]"，
+    // 其后是若干 "key value" 元数据行，最终以 TAB 开头的源码内容行收尾。
+    const head = BLAME_RECORD_HEAD_RE.exec(raw);
+    if (head) {
+      pending = { sha: head[1] ?? '', author: '', date: '', content: '' };
+      continue;
+    }
+    if (raw.startsWith('\t')) {
+      if (pending) lines.push({ ...pending, content: raw.slice(1) });
+      pending = null;
+      continue;
+    }
+    applyBlameMetadata(raw, pending);
+  }
+  return lines;
+}
+
+function applyBlameMetadata(raw: string, pending: GitBlameLine | null): void {
+  if (!pending) return;
+  if (raw.startsWith('author ')) pending.author = raw.slice('author '.length);
+  else if (raw.startsWith('author-time ')) pending.date = raw.slice('author-time '.length);
+}
 
 export const gitShowTool: Tool<GitShowInput, GitShowOutput> = {
   manifest: makeManifest({
@@ -549,13 +629,17 @@ export const gitBranchTool: Tool<GitBranchInput, GitBranchOutput> = {
         .filter(Boolean);
       return ok({ current, branches });
     }
-    const args: string[] = [];
-    if (input.action === 'create') args.push('branch');
-    if (input.action === 'switch') args.push('switch');
-    if (input.action === 'delete') args.push('branch', '-D');
-    if (input.action === 'switch') args.push('-c');
-    args.push(input.name ?? '');
-    if (input.action === 'create' && input.startPoint) args.push(input.startPoint);
+    const name = input.name ?? '';
+    let args: string[];
+    if (input.action === 'create') {
+      args = ['branch', name, ...(input.startPoint ? [input.startPoint] : [])];
+    } else if (input.action === 'switch') {
+      // switch 的目标是「已存在分支」；只有显式给了 startPoint 才 -c 新建并切换，
+      // 否则 `git switch -c <已存在分支>` 必然 fatal: a branch named ... already exists
+      args = input.startPoint ? ['switch', '-c', name, input.startPoint] : ['switch', name];
+    } else {
+      args = ['branch', '-D', name];
+    }
     const r = await runGit(args, input.workspaceRoot);
     if (r.code !== 0) return err(new ToolExecutionError({ message: r.stderr }));
     const after = await runGit(['rev-parse', '--abbrev-ref', 'HEAD'], input.workspaceRoot);
@@ -605,31 +689,45 @@ export const gitStashTool: Tool<GitStashInput, GitStashOutput> = {
     });
   },
   async execute(input): Promise<Result<GitStashOutput>> {
-    if (input.action === 'push') {
-      const args = ['stash', 'push', '-u'];
-      if (input.message) args.push('-m', input.message);
-      const r = await runGit(args, input.workspaceRoot);
-      if (r.code !== 0) return err(new ToolExecutionError({ message: r.stderr }));
-    } else if (input.action === 'pop') {
-      const args = ['stash', 'pop'];
-      if (input.stashId) args.push(input.stashId);
-      const r = await runGit(args, input.workspaceRoot);
-      if (r.code !== 0) return err(new ToolExecutionError({ message: r.stderr }));
-    } else if (input.action === 'drop') {
-      const args = ['stash', 'drop'];
-      if (input.stashId) args.push(input.stashId);
-      const r = await runGit(args, input.workspaceRoot);
-      if (r.code !== 0) return err(new ToolExecutionError({ message: r.stderr }));
-    }
+    const failure = await runStashAction(input);
+    if (failure !== null) return err(new ToolExecutionError({ message: failure }));
     const list = await runGit(['stash', 'list', '--pretty=format:%gd %s'], input.workspaceRoot);
-    const stashes: Array<{ id: string; message: string }> = [];
-    for (const ln of list.stdout.split('\n')) {
-      if (!ln) continue;
-      const [id, ...rest] = ln.split(' ');
-      stashes.push({ id: id ?? '', message: rest.join(' ') });
-    }
-    return ok({ stashes });
+    return ok({ stashes: parseStashList(list.stdout) });
   },
 };
+
+// list 无副作用，只返回需要执行的 stash 子命令参数
+function buildStashArgs(input: GitStashInput): string[] | null {
+  if (input.action === 'push') {
+    const args = ['stash', 'push', '-u'];
+    if (input.message) args.push('-m', input.message);
+    return args;
+  }
+  if (input.action === 'pop') return withOptionalStashId(['stash', 'pop'], input.stashId);
+  if (input.action === 'drop') return withOptionalStashId(['stash', 'drop'], input.stashId);
+  return null;
+}
+
+function withOptionalStashId(args: string[], stashId: string | undefined): string[] {
+  return stashId ? [...args, stashId] : args;
+}
+
+// 返回 null 表示成功，否则返回 git 的 stderr
+async function runStashAction(input: GitStashInput): Promise<string | null> {
+  const args = buildStashArgs(input);
+  if (args === null) return null;
+  const r = await runGit(args, input.workspaceRoot);
+  return r.code === 0 ? null : r.stderr;
+}
+
+function parseStashList(stdout: string): GitStashOutput['stashes'] {
+  const stashes: GitStashOutput['stashes'] = [];
+  for (const ln of stdout.split('\n')) {
+    if (!ln) continue;
+    const [id, ...rest] = ln.split(' ');
+    stashes.push({ id: id ?? '', message: rest.join(' ') });
+  }
+  return stashes;
+}
 
 void externalizedRef;

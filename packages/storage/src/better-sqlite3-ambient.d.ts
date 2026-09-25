@@ -19,20 +19,13 @@ declare module 'better-sqlite3' {
     source: string;
   }
 
-  export interface Database {
-    prepare<TParams = unknown[], TRow = Row>(sql: string): Statement<TRow, TParams>;
-    exec(sql: string): void;
-    transaction<T>(fn: () => T): () => T;
-    pragma(source: string): unknown;
-    loadExtension(path: string, entryPoint?: string): void;
-    close(): void;
-  }
-
   export interface DatabaseOptions {
     readonly?: boolean;
     fileMustExist?: boolean;
   }
 
+  // 类声明同时提供值与实例类型：具名 `Database`（类型位）与默认导出（构造器）共用同一份声明，
+  // 避免 interface + class 声明合并被 lint 判为重复声明。
   export default class Database {
     constructor(filename: string, options?: DatabaseOptions);
     prepare<TParams = unknown[], TRow = Row>(sql: string): Statement<TRow, TParams>;
@@ -42,4 +35,6 @@ declare module 'better-sqlite3' {
     loadExtension(path: string, entryPoint?: string): void;
     close(): void;
   }
+
+  export { Database };
 }

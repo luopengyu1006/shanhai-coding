@@ -20,65 +20,99 @@ export class ModelRouter {
 
   resolve(req: LlmRequest, ctx: RoutingContext): ResolvedModel {
     const policy = this.opts.policy;
-    const catalog = this.opts.catalog;
-
-    let candidateId = policy.roleAssignments[req.role];
-
-    if (
-      ctx.budgetPressure > this.opts.budgetPressureThreshold &&
-      policy.downgradeChain[req.role]?.length
-    ) {
-      const downgraded = this.pickFirstAvailable(policy.downgradeChain[req.role]);
-      if (downgraded) candidateId = downgraded;
-    }
-
-    const rules = [...policy.rules].sort((a, b) => b.priority - a.priority);
-    for (const r of rules) {
-      if (this.matchesRule(r, ctx, req)) {
-        if (r.apply.modelId) candidateId = r.apply.modelId;
-        else if (r.apply.role && policy.roleAssignments[r.apply.role])
-          candidateId = policy.roleAssignments[r.apply.role];
-      }
-    }
+    let candidateId = this.applyBudgetDowngrade(policy, req, ctx);
+    candidateId = this.applyRules(policy, candidateId, req, ctx);
 
     if (ctx.requiresVision) {
       const visionModel = this.findByCapability('vision');
       if (visionModel) candidateId = visionModel;
     }
 
-    if (req.tools && req.tools.length > 0) {
-      const model = catalog.get(candidateId ?? '');
-      if (model && model.capabilities.toolCalling === 'none') {
-        // 降级为 prompted 模式：保持 candidateId，但调用方负责把 schema 渲染进 system
-        // 本类不感知 prompt 内容
-      }
-    }
+    this.noteToolCallingDowngrade(candidateId, req);
 
-    let finalId = candidateId ?? '';
-    if (!catalog.has(finalId)) {
-      const fallback = policy.downgradeChain[req.role] ?? [];
-      for (const f of fallback) {
-        if (catalog.has(f)) {
-          finalId = f;
-          break;
-        }
-      }
-    }
-
-    const descriptor = catalog.get(finalId);
-    if (!descriptor) {
-      throw new ModelNoFallbackError({
-        message: `no available model for role=${req.role}`,
-        userMessage: '无可用模型',
-        details: { role: req.role, attempted: finalId },
-      });
-    }
+    const finalId = this.resolveFinalId(policy, candidateId, req);
+    const descriptor = this.opts.catalog.get(finalId);
+    if (!descriptor) throw this.noFallbackError(req, finalId);
     return {
       modelId: descriptor.id,
       providerId: descriptor.providerId as ProviderId,
       role: req.role,
       reason: this.composeReason(req, ctx, finalId),
     };
+  }
+
+  private applyBudgetDowngrade(
+    policy: RoutingPolicy,
+    req: LlmRequest,
+    ctx: RoutingContext,
+  ): string | undefined {
+    const candidateId = policy.roleAssignments[req.role];
+    const chain = policy.downgradeChain[req.role];
+    if (ctx.budgetPressure <= this.opts.budgetPressureThreshold || !chain?.length) {
+      return candidateId;
+    }
+    return this.pickFirstAvailable(chain) ?? candidateId;
+  }
+
+  private applyRules(
+    policy: RoutingPolicy,
+    candidateId: string | undefined,
+    req: LlmRequest,
+    ctx: RoutingContext,
+  ): string | undefined {
+    const rules = [...policy.rules].sort((a, b) => b.priority - a.priority);
+    let resolved = candidateId;
+    for (const r of rules) {
+      if (!this.matchesRule(r, ctx, req)) continue;
+      resolved = this.applyRule(r, policy, resolved);
+    }
+    return resolved;
+  }
+
+  private applyRule(
+    r: RoutingPolicy['rules'][number],
+    policy: RoutingPolicy,
+    candidateId: string | undefined,
+  ): string | undefined {
+    if (r.apply.modelId) return r.apply.modelId;
+    if (r.apply.role && policy.roleAssignments[r.apply.role]) {
+      return policy.roleAssignments[r.apply.role];
+    }
+    return candidateId;
+  }
+
+  private noteToolCallingDowngrade(candidateId: string | undefined, req: LlmRequest): void {
+    if (!req.tools || req.tools.length === 0) return;
+    const model = this.opts.catalog.get(candidateId ?? '');
+    if (model && model.capabilities.toolCalling === 'none') {
+      // 降级为 prompted 模式：保持 candidateId，但调用方负责把 schema 渲染进 system
+      // 本类不感知 prompt 内容
+    }
+  }
+
+  private resolveFinalId(
+    policy: RoutingPolicy,
+    candidateId: string | undefined,
+    req: LlmRequest,
+  ): string {
+    const finalId = candidateId ?? '';
+    if (this.opts.catalog.has(finalId)) return finalId;
+    const fallback = policy.downgradeChain[req.role] ?? [];
+    for (const f of fallback) {
+      if (this.opts.catalog.has(f)) return f;
+    }
+    return finalId;
+  }
+
+  private noFallbackError(
+    req: LlmRequest,
+    finalId: string,
+  ): InstanceType<typeof ModelNoFallbackError> {
+    return new ModelNoFallbackError({
+      message: `no available model for role=${req.role}`,
+      userMessage: '无可用模型',
+      details: { role: req.role, attempted: finalId },
+    });
   }
 
   private matchesRule(

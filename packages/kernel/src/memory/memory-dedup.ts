@@ -212,6 +212,65 @@ function containsMutexStance(content: string): boolean {
   return MUTUAL_EXCLUSION_PAIRS.some(([p1, p2]) => p1.test(content) || p2.test(content));
 }
 
+function verdictForDuplicate(
+  input: MemoryWritePipelineInput,
+  matched: MemoryEntry,
+  matchedId: MemoryId,
+  similarity: number,
+): MemoryWritePipelineVerdict {
+  // 命中已有条目时还要看是否构成冲突（相似但不矛盾）
+  const conflict = detectConflict({ ...matched, content: input.content } as MemoryEntry, matched);
+  // §7.6 守则 2：重复 + 互斥立场 → 新条目 supersedes 旧条目
+  if (conflict.isConflict || containsMutexStance(input.content)) {
+    return {
+      outcome: 'supersede',
+      matchedId,
+      reason: conflict.isConflict
+        ? `duplicate + conflict: ${conflict.reason ?? 'unknown'}`
+        : 'duplicate + mutex stance: reaffirmation supersedes existing',
+    };
+  }
+  return {
+    outcome: 'update',
+    matchedId,
+    reason: `duplicate (similarity=${similarity.toFixed(3)})`,
+  };
+}
+
+function verdictForConflict(
+  input: MemoryWritePipelineInput,
+  existing: MemoryEntry[],
+  opts: DedupOptions & ConflictResolveOptions,
+): MemoryWritePipelineVerdict | null {
+  for (const e of existing) {
+    const conflict = detectConflict({ ...e, content: input.content } as MemoryEntry, e);
+    if (!conflict.isConflict) continue;
+    const resolution = resolveConflict(input, e, opts);
+    if (resolution.strategy === 'ask_user') {
+      return {
+        outcome: 'reject',
+        matchedId: e.id,
+        reason: resolution.reason,
+        needsUserConfirmation: true,
+      };
+    }
+    if (resolution.strategy === 'new_supersedes') {
+      return {
+        outcome: 'supersede',
+        matchedId: e.id,
+        reason: resolution.reason,
+      };
+    }
+    // keep_existing → 拒收
+    return {
+      outcome: 'reject',
+      matchedId: e.id,
+      reason: resolution.reason,
+    };
+  }
+  return null;
+}
+
 export function evaluateMemoryWrite(
   input: MemoryWritePipelineInput,
   existing: MemoryEntry[],
@@ -222,57 +281,13 @@ export function evaluateMemoryWrite(
   if (dup.isDuplicate && dup.matchedId) {
     const matched = existing.find((e) => e.id === dup.matchedId);
     if (matched) {
-      // 命中已有条目时还要看是否构成冲突（相似但不矛盾）
-      const conflict = detectConflict(
-        { ...matched, content: input.content } as MemoryEntry,
-        matched,
-      );
-      // §7.6 守则 2：重复 + 互斥立场 → 新条目 supersedes 旧条目
-      if (conflict.isConflict || containsMutexStance(input.content)) {
-        return {
-          outcome: 'supersede',
-          matchedId: dup.matchedId,
-          reason: conflict.isConflict
-            ? `duplicate + conflict: ${conflict.reason ?? 'unknown'}`
-            : 'duplicate + mutex stance: reaffirmation supersedes existing',
-        };
-      }
-      return {
-        outcome: 'update',
-        matchedId: dup.matchedId,
-        reason: `duplicate (similarity=${dup.similarity.toFixed(3)})`,
-      };
+      return verdictForDuplicate(input, matched, dup.matchedId, dup.similarity);
     }
   }
 
   // 2) 冲突检测（去重未命中时，仍可能存在低相似但语义冲突的旧条目）
-  for (const e of existing) {
-    const conflict = detectConflict({ ...e, content: input.content } as MemoryEntry, e);
-    if (conflict.isConflict) {
-      const resolution = resolveConflict(input, e, opts);
-      if (resolution.strategy === 'ask_user') {
-        return {
-          outcome: 'reject',
-          matchedId: e.id,
-          reason: resolution.reason,
-          needsUserConfirmation: true,
-        };
-      }
-      if (resolution.strategy === 'new_supersedes') {
-        return {
-          outcome: 'supersede',
-          matchedId: e.id,
-          reason: resolution.reason,
-        };
-      }
-      // keep_existing → 拒收
-      return {
-        outcome: 'reject',
-        matchedId: e.id,
-        reason: resolution.reason,
-      };
-    }
-  }
+  const conflictVerdict = verdictForConflict(input, existing, opts);
+  if (conflictVerdict) return conflictVerdict;
 
   return { outcome: 'create', reason: 'no duplicate, no conflict' };
 }

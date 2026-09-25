@@ -43,61 +43,40 @@ export class Guard {
 
   async authorize(req: AuthorizeRequest): Promise<AuthorizeOutcome> {
     const detail = req.detail;
+    const viaYolo = this.authorizeViaYolo(req);
+    if (viaYolo !== null) return viaYolo;
 
-    if (this.isYolo() && this.yoloAppliesForWorkspace()) {
-      if (detail.tier === 'destructive') {
-        return { allowed: 'ask', request: detail };
-      }
-      if (this.isOutsideWorkspace(req)) {
-        return { allowed: 'ask', request: detail };
-      }
-      if (detail.tier === 'execute') {
-        return { allowed: true, via: 'yolo' };
-      }
-      if (detail.tier === 'write' || detail.tier === 'network' || detail.tier === 'read') {
-        return { allowed: true, via: 'yolo' };
-      }
-    }
+    const viaRule = this.authorizeViaRule(detail);
+    if (viaRule !== null) return viaRule;
 
-    for (const r of this.rules.values()) {
-      if (this.matchesRule(r, detail)) {
-        if (r.effect === 'allow') {
-          r.hitCount += 1;
-          return { allowed: true, via: 'rule', ruleId: r.id };
-        }
-        if (r.effect === 'deny') {
-          return { allowed: false, reason: 'denied_by_rule' };
-        }
-      }
-    }
-
-    if (detail.tier === 'read') {
-      if (this.isOutsideWorkspace(req)) {
-        return { allowed: 'ask', request: detail };
-      }
+    if (detail.tier === 'read' && !this.isOutsideWorkspace(req)) {
       return { allowed: true, via: 'tier_readonly' };
     }
-
-    if (detail.tier === 'write') {
-      if (this.isOutsideWorkspace(req)) {
-        return { allowed: 'ask', request: detail };
-      }
-      return { allowed: 'ask', request: detail };
-    }
-
-    if (detail.tier === 'execute') {
-      return { allowed: 'ask', request: detail };
-    }
-
-    if (detail.tier === 'network') {
-      return { allowed: 'ask', request: detail };
-    }
-
-    if (detail.tier === 'destructive') {
-      return { allowed: 'ask', request: detail };
-    }
-
     return { allowed: 'ask', request: detail };
+  }
+
+  private authorizeViaYolo(req: AuthorizeRequest): AuthorizeOutcome | null {
+    if (!this.isYolo() || !this.yoloAppliesForWorkspace()) return null;
+    const detail = req.detail;
+    if (detail.tier === 'destructive') return { allowed: 'ask', request: detail };
+    if (this.isOutsideWorkspace(req)) return { allowed: 'ask', request: detail };
+    if (detail.tier === 'execute') return { allowed: true, via: 'yolo' };
+    if (detail.tier === 'write' || detail.tier === 'network' || detail.tier === 'read') {
+      return { allowed: true, via: 'yolo' };
+    }
+    return null;
+  }
+
+  private authorizeViaRule(detail: PermissionDetail): AuthorizeOutcome | null {
+    for (const r of this.rules.values()) {
+      if (!this.matchesRule(r, detail)) continue;
+      if (r.effect === 'allow') {
+        r.hitCount += 1;
+        return { allowed: true, via: 'rule', ruleId: r.id };
+      }
+      if (r.effect === 'deny') return { allowed: false, reason: 'denied_by_rule' };
+    }
+    return null;
   }
 
   listRules(scope?: AllowScope): PermissionRule[] {
@@ -165,26 +144,39 @@ export class Guard {
   }
 
   private matchesRule(r: PermissionRule, detail: PermissionDetail): boolean {
-    if (Array.isArray(r.match.toolName)) {
-      if (!(r.match.toolName as readonly string[]).includes(detail.toolName)) return false;
-    } else if (r.match.toolName !== detail.toolName) {
-      return false;
+    return (
+      this.matchesToolName(r, detail) &&
+      this.matchesArgPatterns(r, detail) &&
+      this.matchesPathGlobs(r, detail)
+    );
+  }
+
+  private matchesToolName(r: PermissionRule, detail: PermissionDetail): boolean {
+    const expected = r.match.toolName;
+    if (Array.isArray(expected)) {
+      return (expected as readonly string[]).includes(detail.toolName);
     }
-    if (r.match.argPatterns) {
-      const args = detail.args as Record<string, unknown>;
-      for (const [k, pat] of Object.entries(r.match.argPatterns)) {
-        const v = args?.[k];
-        if (typeof v !== 'string') return false;
-        if (!new RegExp(pat).test(v)) return false;
-      }
-    }
-    if (r.match.pathGlobs && r.match.pathGlobs.length > 0) {
-      const args = detail.args as { path?: string };
-      if (!args?.path) return false;
-      const ok = r.match.pathGlobs.some((g) => picomatchLite(g, args.path as string));
-      if (!ok) return false;
+    return expected === detail.toolName;
+  }
+
+  private matchesArgPatterns(r: PermissionRule, detail: PermissionDetail): boolean {
+    if (!r.match.argPatterns) return true;
+    const args = detail.args as Record<string, unknown>;
+    for (const [k, pat] of Object.entries(r.match.argPatterns)) {
+      const v = args?.[k];
+      if (typeof v !== 'string') return false;
+      if (!new RegExp(pat).test(v)) return false;
     }
     return true;
+  }
+
+  private matchesPathGlobs(r: PermissionRule, detail: PermissionDetail): boolean {
+    const globs = r.match.pathGlobs;
+    if (!globs || globs.length === 0) return true;
+    const args = detail.args as { path?: string };
+    const path = args?.path;
+    if (!path) return false;
+    return globs.some((g) => picomatchLite(g, path));
   }
 }
 

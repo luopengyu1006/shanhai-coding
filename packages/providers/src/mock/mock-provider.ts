@@ -81,11 +81,8 @@ export class MockProvider implements ModelProvider {
   }
 
   async *chatStream(_req: LlmRequest): AsyncIterable<LlmStreamChunk> {
-    if (this.scenario.latencyMs && this.scenario.latencyMs > 0) {
-      await new Promise((r) => setTimeout(r, this.scenario.latencyMs));
-    }
-    const failure = this.scenario.onFailure;
-    if (failure && this.stepIndex >= failure.atStep) {
+    await this.applyLatency();
+    if (this.shouldFail()) {
       yield { type: 'finish', finishReason: 'error' };
       return;
     }
@@ -93,56 +90,82 @@ export class MockProvider implements ModelProvider {
       const step = this.scenario.steps[this.stepIndex];
       this.stepIndex += 1;
       if (!step) break;
-      switch (step.kind) {
-        case 'text':
-          yield { type: 'text_delta', text: step.text };
-          if (step.usage) {
-            yield {
-              type: 'usage',
-              usage: {
-                promptTokens: step.usage.promptTokens ?? 0,
-                completionTokens: step.usage.completionTokens ?? 0,
-                cachedPromptTokens: step.usage.cachedPromptTokens ?? 0,
-                costUsd: 0,
-                modelId: this.scenario.modelId ?? 'mock',
-                providerId: this.id,
-                latencyMs: 0,
-                ttftMs: 0,
-              },
-            };
-          }
-          break;
-        case 'tool_calls':
-          if (step.text) yield { type: 'text_delta', text: step.text };
-          for (let i = 0; i < step.calls.length; i += 1) {
-            const c = step.calls[i];
-            if (!c) continue;
-            yield {
-              type: 'tool_call_delta',
-              index: i,
-              id: c.id as unknown as LlmMessage['role'] extends never ? never : never,
-              name: c.name,
-              argsJsonFragment: JSON.stringify(c.args),
-            };
-          }
-          yield { type: 'finish', finishReason: 'tool_calls' };
-          break;
-        case 'malformed_args':
-          yield { type: 'tool_call_delta', index: 0, name: 'broken', argsJsonFragment: step.raw };
-          yield { type: 'finish', finishReason: 'tool_calls' };
-          break;
-        case 'length_cutoff':
-          yield { type: 'text_delta', text: step.partial };
-          yield { type: 'finish', finishReason: 'length' };
-          break;
-        case 'finish':
-          yield { type: 'finish', finishReason: step.reason };
-          break;
-      }
+      yield* this.emitStep(step);
     }
     if (this.stepIndex >= this.scenario.steps.length) {
       yield { type: 'finish', finishReason: 'stop' };
     }
+  }
+
+  private async applyLatency(): Promise<void> {
+    if (this.scenario.latencyMs && this.scenario.latencyMs > 0) {
+      await new Promise((r) => setTimeout(r, this.scenario.latencyMs));
+    }
+  }
+
+  private shouldFail(): boolean {
+    const failure = this.scenario.onFailure;
+    return Boolean(failure && this.stepIndex >= failure.atStep);
+  }
+
+  private async *emitStep(step: MockStep): AsyncGenerator<LlmStreamChunk, void, unknown> {
+    switch (step.kind) {
+      case 'text':
+        yield* this.emitText(step);
+        break;
+      case 'tool_calls':
+        yield* this.emitToolCalls(step);
+        break;
+      case 'malformed_args':
+        yield { type: 'tool_call_delta', index: 0, name: 'broken', argsJsonFragment: step.raw };
+        yield { type: 'finish', finishReason: 'tool_calls' };
+        break;
+      case 'length_cutoff':
+        yield { type: 'text_delta', text: step.partial };
+        yield { type: 'finish', finishReason: 'length' };
+        break;
+      case 'finish':
+        yield { type: 'finish', finishReason: step.reason };
+        break;
+    }
+  }
+
+  private async *emitText(
+    step: Extract<MockStep, { kind: 'text' }>,
+  ): AsyncGenerator<LlmStreamChunk, void, unknown> {
+    yield { type: 'text_delta', text: step.text };
+    if (!step.usage) return;
+    yield {
+      type: 'usage',
+      usage: {
+        promptTokens: step.usage.promptTokens ?? 0,
+        completionTokens: step.usage.completionTokens ?? 0,
+        cachedPromptTokens: step.usage.cachedPromptTokens ?? 0,
+        costUsd: 0,
+        modelId: this.scenario.modelId ?? 'mock',
+        providerId: this.id,
+        latencyMs: 0,
+        ttftMs: 0,
+      },
+    };
+  }
+
+  private async *emitToolCalls(
+    step: Extract<MockStep, { kind: 'tool_calls' }>,
+  ): AsyncGenerator<LlmStreamChunk, void, unknown> {
+    if (step.text) yield { type: 'text_delta', text: step.text };
+    for (let i = 0; i < step.calls.length; i += 1) {
+      const c = step.calls[i];
+      if (!c) continue;
+      yield {
+        type: 'tool_call_delta',
+        index: i,
+        id: c.id as unknown as LlmMessage['role'] extends never ? never : never,
+        name: c.name,
+        argsJsonFragment: JSON.stringify(c.args),
+      };
+    }
+    yield { type: 'finish', finishReason: 'tool_calls' };
   }
 }
 

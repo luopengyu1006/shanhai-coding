@@ -462,24 +462,57 @@ export function createShadowGitSnapshotPort(
 
 // ─── 6. 解析统一 diff（§11.5 FileDiff）───────────────────
 function parseUnifiedDiff(raw: string): FileDiff[] {
-  const out: FileDiff[] = [];
-  const files = raw.split(/^diff --git /m).slice(1);
-  for (const f of files) {
-    const pathLine = f.split('\n')[0] ?? '';
-    const path = pathLine.match(/a\/(.+?)\s+b\//)?.[1] ?? pathLine;
-    let adds = 0;
-    let dels = 0;
-    let changeType: FileDiff['changeType'] = 'modified';
-    for (const line of f.split('\n')) {
-      if (line.startsWith('+') && !line.startsWith('+++')) adds++;
-      if (line.startsWith('-') && !line.startsWith('---')) dels++;
-      if (line.startsWith('new file')) changeType = 'added';
-      if (line.startsWith('deleted file')) changeType = 'deleted';
-      if (line.startsWith('rename')) changeType = 'renamed';
-    }
-    out.push({ path, changeType, additions: adds, deletions: dels, unifiedDiff: f });
+  return raw
+    .split(/^diff --git /m)
+    .slice(1)
+    .map(parseFileDiff);
+}
+
+function parseFileDiff(f: string): FileDiff {
+  const lines = f.split('\n');
+  const pathLine = lines[0] ?? '';
+  const path = pathLine.match(/a\/(.+?)\s+b\//)?.[1] ?? pathLine;
+  const counts = countDiffLines(lines);
+  return {
+    path,
+    changeType: detectChangeType(lines),
+    additions: counts.additions,
+    deletions: counts.deletions,
+    unifiedDiff: f,
+  };
+}
+
+function countDiffLines(lines: readonly string[]): { additions: number; deletions: number } {
+  let additions = 0;
+  let deletions = 0;
+  for (const line of lines) {
+    if (isAddedLine(line)) additions += 1;
+    if (isDeletedLine(line)) deletions += 1;
   }
-  return out;
+  return { additions, deletions };
+}
+
+function isAddedLine(line: string): boolean {
+  return line.startsWith('+') && !line.startsWith('+++');
+}
+
+function isDeletedLine(line: string): boolean {
+  return line.startsWith('-') && !line.startsWith('---');
+}
+
+function detectChangeType(lines: readonly string[]): FileDiff['changeType'] {
+  let changeType: FileDiff['changeType'] = 'modified';
+  for (const line of lines) {
+    changeType = changeTypeFromLine(line, changeType);
+  }
+  return changeType;
+}
+
+function changeTypeFromLine(line: string, current: FileDiff['changeType']): FileDiff['changeType'] {
+  if (line.startsWith('new file')) return 'added';
+  if (line.startsWith('deleted file')) return 'deleted';
+  if (line.startsWith('rename')) return 'renamed';
+  return current;
 }
 
 // 抑制 unused import 警告

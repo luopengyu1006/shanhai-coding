@@ -34,21 +34,54 @@ interface FrameworkParser {
   summary(r: { passed: number; failed: number; skipped: number }): string;
 }
 
+// vitest 默认 reporter：每个用例独占一行，行首是状态符号（✓ 通过 / ×✗✕ 失败 / ↓○ 跳过），
+// 也兼容整行以 PASS / FAIL 前缀开头的输出；行尾可能带 "(12ms)" 耗时后缀。
+const VITEST_SYMBOL_LINE = /^([✓√×✗✕↓○])\s+(.+)$/;
+const VITEST_WORD_LINE = /^(PASS|FAIL)\s+(.+)$/;
+const VITEST_DURATION = /\((\d+(?:\.\d+)?)\s*ms\)$/;
+const VITEST_SYMBOL_STATUS: Record<string, TestCaseResult['status']> = {
+  '✓': 'passed',
+  '√': 'passed',
+  '×': 'failed',
+  '✗': 'failed',
+  '✕': 'failed',
+  '↓': 'skipped',
+  '○': 'skipped',
+};
+
+function vitestStatus(
+  mark: string | undefined,
+  word: string | undefined,
+): TestCaseResult['status'] {
+  if (mark) return VITEST_SYMBOL_STATUS[mark] ?? 'failed';
+  return word === 'PASS' ? 'passed' : 'failed';
+}
+
+function parseVitestLine(line: string): TestCaseResult | null {
+  const sym = VITEST_SYMBOL_LINE.exec(line);
+  const word = sym === null ? VITEST_WORD_LINE.exec(line) : null;
+  const mark = sym?.[1];
+  const rawName = (sym?.[2] ?? word?.[2] ?? '').trim();
+  if ((!mark && word === null) || !rawName) return null;
+  const status = vitestStatus(mark, word?.[1]);
+  const dur = VITEST_DURATION.exec(rawName);
+  if (dur === null) return { name: rawName, status };
+  return { name: rawName.slice(0, dur.index).trim(), status, durationMs: Number(dur[1]) };
+}
+
 const VITEST: FrameworkParser = {
   matches: (s) => /vitest|Test Files|Tests\s+\d+/i.test(s),
   parse(s) {
     const out: TestCaseResult[] = [];
-    const re = /✓|✗|×|×\s+([^\n]+)|FAIL\s+([^\n]+)|PASS\s+([^\n]+)/g;
-    let m: RegExpExecArray | null;
-    while ((m = re.exec(s))) {
-      const text = m[0];
-      const name = (m[2] ?? m[3] ?? '').trim();
-      if (text.startsWith('✓') || text.includes('PASS')) {
-        out.push({ name, status: 'passed' });
-      } else if (text.includes('FAIL') || text.startsWith('✗') || text.startsWith('×')) {
-        const error = extractError(s, name);
-        out.push({ name, status: 'failed', ...(error ? { error } : {}) });
+    for (const raw of s.split('\n')) {
+      const c = parseVitestLine(raw.trim());
+      if (c === null) continue;
+      if (c.status !== 'failed') {
+        out.push(c);
+        continue;
       }
+      const error = extractError(s, c.name);
+      out.push(error === undefined ? c : { ...c, error });
     }
     return dedupByName(out);
   },
@@ -62,8 +95,7 @@ const JEST: FrameworkParser = {
   parse(s) {
     const out: TestCaseResult[] = [];
     const re = /✓\s+(.+)|✕\s+(.+)|×\s+(.+)|FAIL\s+([^\n]+)|PASS\s+([^\n]+)/g;
-    let m: RegExpExecArray | null;
-    while ((m = re.exec(s))) {
+    for (const m of s.matchAll(re)) {
       const text = m[0];
       const name = (m[2] ?? m[3] ?? m[4] ?? m[5] ?? '').trim();
       if (text.includes('✓') || text.includes('PASS')) out.push({ name, status: 'passed' });
@@ -83,8 +115,7 @@ const PYTEST: FrameworkParser = {
     const out: TestCaseResult[] = [];
     const re =
       /(\S+::[\w_]+)\s+(PASSED|FAILED|ERROR|SKIPPED)|(PASSED|FAILED|ERROR)\s+(\S+::[\w_]+)/g;
-    let m: RegExpExecArray | null;
-    while ((m = re.exec(s))) {
+    for (const m of s.matchAll(re)) {
       const name = (m[1] ?? m[4] ?? '').trim();
       const status = (m[2] ?? m[3] ?? '').toLowerCase();
       if (!name || !status) continue;
@@ -111,8 +142,7 @@ const GOTEST: FrameworkParser = {
   parse(s) {
     const out: TestCaseResult[] = [];
     const re = /=== RUN\s+([^\n]+)|--- (PASS|FAIL|SKIP):\s+([^\n]+)/g;
-    let m: RegExpExecArray | null;
-    while ((m = re.exec(s))) {
+    for (const m of s.matchAll(re)) {
       const name = (m[1] ?? m[3] ?? '').trim();
       const status = m[2]?.toLowerCase();
       if (!name || !status) continue;

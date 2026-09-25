@@ -27,6 +27,15 @@ const SYSTEM_PROTECTED_PATTERNS = [
 
 const WINDOWS_RESERVED_NAMES = /^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\..*)?$/i;
 
+const INVALID_NAME_CHARS = '<>:"|?*';
+
+function hasInvalidNameChar(base: string): boolean {
+  for (let i = 0; i < base.length; i += 1) {
+    if (base.charCodeAt(i) <= 0x1f || INVALID_NAME_CHARS.includes(base[i] ?? '')) return true;
+  }
+  return false;
+}
+
 export class PathGuard {
   private readonly workspaceRoot: string;
   private readonly additionalRoots: string[];
@@ -119,7 +128,7 @@ export class PathGuard {
 
   private isInvalidName(p: string): boolean {
     const base = p.split(sep).pop() ?? '';
-    return WINDOWS_RESERVED_NAMES.test(base) || /[<>:"|?*\x00-\x1f]/.test(base);
+    return WINDOWS_RESERVED_NAMES.test(base) || hasInvalidNameChar(base);
   }
 
   private isSymlink(p: string): boolean {

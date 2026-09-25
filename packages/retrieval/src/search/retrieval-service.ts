@@ -97,6 +97,32 @@ export interface RetrievalServiceOptions {
   reconcileSemantic?: () => boolean;
 }
 
+type DegradationReason = 'channel_disabled' | 'backend_unavailable' | 'index_incompatible';
+
+interface ChannelGating {
+  lexical: boolean;
+  syntax: boolean;
+  semantic: boolean;
+  degradationReason: DegradationReason | undefined;
+}
+
+interface ChannelFetch {
+  name: ChannelName;
+  items: Array<{ id: string; payload: unknown }>;
+}
+
+function initialDegradationReason(
+  semanticRequested: boolean,
+  semanticEnabled: boolean,
+  semanticSource: ChannelSource | null,
+): DegradationReason | undefined {
+  // channels.semantic=true 但 source 缺失（null）或 source.enabled=false → backend_unavailable
+  if (semanticRequested && !semanticEnabled) return 'backend_unavailable';
+  // channels.semantic=false 是用户/配置显式选择 → channel_disabled
+  if (!semanticRequested && semanticSource) return 'channel_disabled';
+  return undefined;
+}
+
 export class RetrievalService {
   private readonly opts: RetrievalServiceOptions;
   private readonly defaultRrfK: number;
@@ -129,33 +155,11 @@ export class RetrievalService {
       };
     }
 
-    // 1) 通道开关（§5.6.4）：channels.semantic=false → 强制 semantic 通道 disabled；
-    //   §5.6.4 不一致 → reconcile 回调返回 false → 同样 disabled。
-    const lexicalEnabled = (this.opts.lexical?.enabled ?? false) && options.channels.lexical;
-    const syntaxEnabled = (this.opts.syntax?.enabled ?? false) && options.channels.syntax;
-    let semanticEnabled = (this.opts.semantic?.enabled ?? false) && options.channels.semantic;
-    let degradationReason:
-      | 'channel_disabled'
-      | 'backend_unavailable'
-      | 'index_incompatible'
-      | undefined;
-    if (options.channels.semantic && this.opts.semantic && !semanticEnabled) {
-      // channels.semantic=true 但 source 不可用 → backend_unavailable
-      degradationReason = 'backend_unavailable';
-    } else if (!options.channels.semantic && this.opts.semantic) {
-      // channels.semantic=false 是用户/配置显式选择 → channel_disabled
-      degradationReason = 'channel_disabled';
-    }
-    if (this.opts.reconcileSemantic && options.channels.semantic) {
-      const ok = this.opts.reconcileSemantic();
-      if (!ok) {
-        semanticEnabled = false;
-        degradationReason = 'index_incompatible';
-      }
-    }
+    // 1) 通道开关（§5.6.4）
+    const gating = this.resolveChannels(options);
 
     // 2) 至少一个通道 enabled（否则返回 NO_BACKEND）
-    if (!lexicalEnabled && !syntaxEnabled && !semanticEnabled) {
+    if (!gating.lexical && !gating.syntax && !gating.semantic) {
       return {
         ok: false,
         error: new RetrievalNoBackendError({
@@ -167,42 +171,78 @@ export class RetrievalService {
 
     // 3) 拉取三通道数据（每通道 topK）
     const topK = options.topK;
-    const promises: Array<
-      Promise<{ name: ChannelName; items: Array<{ id: string; payload: unknown }> }>
-    > = [];
-    if (lexicalEnabled && this.opts.lexical) {
-      promises.push(
-        this.opts.lexical.fetch(options.query, topK).then((r) => ({
-          name: 'lexical' as const,
-          items: r.ok ? r.value : [],
-        })),
-      );
-    } else {
-      promises.push(Promise.resolve({ name: 'lexical' as const, items: [] }));
-    }
-    if (syntaxEnabled && this.opts.syntax) {
-      promises.push(
-        this.opts.syntax.fetch(options.query, topK).then((r) => ({
-          name: 'syntax' as const,
-          items: r.ok ? r.value : [],
-        })),
-      );
-    } else {
-      promises.push(Promise.resolve({ name: 'syntax' as const, items: [] }));
-    }
-    if (semanticEnabled && this.opts.semantic) {
-      promises.push(
-        this.opts.semantic.fetch(options.query, topK).then((r) => ({
-          name: 'semantic' as const,
-          items: r.ok ? r.value : [],
-        })),
-      );
-    } else {
-      promises.push(Promise.resolve({ name: 'semantic' as const, items: [] }));
-    }
-    const channels = await Promise.all(promises);
+    const channels = await this.fetchChannels(options.query, topK, gating);
 
     // 4) §8.3 RRF 融合
+    const fused = this.fuseChannels(channels, options, topK);
+
+    // 5) 命中分布指标（§8.3 / §16.2 channel_hit_distribution）
+    const metrics = this.buildMetrics(channels, fused, gating);
+
+    // 6) 拼成 RetrievalHit[]（payload 含 file/line/snippet）
+    const hits: RetrievalHit[] = fused.slice(0, topK).map((f) => this.toHit(f));
+    const degradationReason = gating.degradationReason;
+    return {
+      ok: true,
+      value: {
+        hits,
+        metrics,
+        degraded: gating.semantic === false && options.channels.semantic === true,
+        ...(degradationReason !== undefined ? { degradationReason } : {}),
+      },
+    };
+  }
+
+  // §5.6.4：channels.semantic=false → 强制 semantic 通道 disabled；
+  //   §5.6.4 不一致 → reconcile 回调返回 false → 同样 disabled。
+  private resolveChannels(options: RetrievalSearchOptions): ChannelGating {
+    const semanticRequested = options.channels.semantic;
+    let semantic = (this.opts.semantic?.enabled ?? false) && semanticRequested;
+    let degradationReason = initialDegradationReason(
+      semanticRequested,
+      semantic,
+      this.opts.semantic,
+    );
+    if (this.opts.reconcileSemantic && semanticRequested && !this.opts.reconcileSemantic()) {
+      semantic = false;
+      degradationReason = 'index_incompatible';
+    }
+    return {
+      lexical: (this.opts.lexical?.enabled ?? false) && options.channels.lexical,
+      syntax: (this.opts.syntax?.enabled ?? false) && options.channels.syntax,
+      semantic,
+      degradationReason,
+    };
+  }
+
+  private async fetchChannels(
+    query: string,
+    topK: number,
+    gating: ChannelGating,
+  ): Promise<ChannelFetch[]> {
+    return Promise.all([
+      this.fetchChannel('lexical', gating.lexical ? this.opts.lexical : null, query, topK),
+      this.fetchChannel('syntax', gating.syntax ? this.opts.syntax : null, query, topK),
+      this.fetchChannel('semantic', gating.semantic ? this.opts.semantic : null, query, topK),
+    ]);
+  }
+
+  private async fetchChannel(
+    name: ChannelName,
+    source: ChannelSource | null,
+    query: string,
+    topK: number,
+  ): Promise<ChannelFetch> {
+    if (!source) return { name, items: [] };
+    const r = await source.fetch(query, topK);
+    return { name, items: r.ok ? r.value : [] };
+  }
+
+  private fuseChannels(
+    channels: readonly ChannelFetch[],
+    options: RetrievalSearchOptions,
+    topK: number,
+  ): FusedItem<{ id: string; payload: unknown }>[] {
     const itemsById = new Map<string, { item: { id: string; payload: unknown } }>();
     for (const ch of channels) {
       for (const it of ch.items) {
@@ -210,7 +250,7 @@ export class RetrievalService {
         if (!cur) itemsById.set(it.id, { item: it });
       }
     }
-    const fused: FusedItem<{ id: string; payload: unknown }>[] = reciprocalRankFusion({
+    return reciprocalRankFusion({
       channels: channels
         .filter((c) => c.items.length > 0)
         .map((c) => ({ name: c.name, items: [...itemsById.values()].map((v) => v.item) })),
@@ -218,36 +258,31 @@ export class RetrievalService {
       weights: options.weights,
       topK,
     });
+  }
 
-    // 5) 命中分布指标（§8.3 / §16.2 channel_hit_distribution）
-    const metricsInput = channels.map((c) => ({ name: c.name, items: c.items }));
+  private buildMetrics(
+    channels: readonly ChannelFetch[],
+    fused: FusedItem<{ id: string; payload: unknown }>[],
+    gating: ChannelGating,
+  ): ChannelMetrics[] {
     const rawMetrics = computeChannelMetrics({
-      channels: metricsInput,
+      channels: channels.map((c) => ({ name: c.name, items: c.items })),
       fused,
     });
-    const metrics: ChannelMetrics[] = rawMetrics.map((m) => ({
-      channel: m.channel as ChannelName,
-      enabled: this.channelEnabled(
-        m.channel as ChannelName,
-        lexicalEnabled,
-        syntaxEnabled,
-        semanticEnabled,
-      ),
+    return rawMetrics.map((m) => this.toChannelMetric(m, gating));
+  }
+
+  private toChannelMetric(
+    m: ReturnType<typeof computeChannelMetrics>[number],
+    gating: ChannelGating,
+  ): ChannelMetrics {
+    const channel = m.channel as ChannelName;
+    return {
+      channel,
+      enabled: this.channelEnabled(channel, gating.lexical, gating.syntax, gating.semantic),
       totalRanked: m.totalRanked,
       inTopK: m.inTopK,
       topScore: m.topScore,
-    }));
-
-    // 6) 拼成 RetrievalHit[]（payload 含 file/line/snippet）
-    const hits: RetrievalHit[] = fused.slice(0, topK).map((f) => this.toHit(f));
-    return {
-      ok: true,
-      value: {
-        hits,
-        metrics,
-        degraded: semanticEnabled === false && options.channels.semantic === true,
-        ...(degradationReason !== undefined ? { degradationReason } : {}),
-      },
     };
   }
 

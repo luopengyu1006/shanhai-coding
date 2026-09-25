@@ -40,7 +40,14 @@ describe('RRF (M2-13)', () => {
     });
     const fused60Top = fused60[0]?.score ?? 0;
     const fused10Top = fused10[0]?.score ?? 0;
-    expect(fused60Top).toBeGreaterThan(fused10Top);
+    // §8.3 RRF(d) = Σ_r w_r / (k + rank_r(d))：k 是「阻尼项」，k 越大分数越小、
+    //   名次差异被压得越平。此处 'a' 在两个通道都是 rank=1 → 分数恰为 2/(k+1)。
+    //   （分数绝对值由 retrieval-service.test「weight=0 → 仅 1/(k+1)」用例共同钉住）
+    expect(fused60[0]?.item.id).toBe('a');
+    expect(fused10[0]?.item.id).toBe('a');
+    expect(fused60Top).toBeCloseTo(2 / (60 + 1), 10);
+    expect(fused10Top).toBeCloseTo(2 / (10 + 1), 10);
+    expect(fused60Top).toBeLessThan(fused10Top);
   });
 
   it('applies per-channel weights', () => {

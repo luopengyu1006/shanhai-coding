@@ -55,20 +55,27 @@ export class L1Compactor {
   }
 }
 
+type LoosePart = {
+  type?: unknown;
+  text?: unknown;
+  name?: unknown;
+  content?: unknown;
+};
+
 function serializeParts(parts: unknown[]): string {
   if (!Array.isArray(parts)) return '';
   return parts
     .map((p) => {
-      const part = p as Record<string, unknown>;
-      const partType = part['type'];
-      if (partType === 'text' && typeof part['text'] === 'string') return part['text'] as string;
-      if (partType === 'tool_use') return `[tool_use ${String(part['name'] ?? '')}]`;
+      const part = p as LoosePart;
+      const partType = part.type;
+      if (partType === 'text' && typeof part.text === 'string') return part.text as string;
+      if (partType === 'tool_use') return `[tool_use ${String(part.name ?? '')}]`;
       if (partType === 'tool_result') {
-        const c = part['content'] as { kind?: string; text?: string } | undefined;
+        const c = part.content as { kind?: string; text?: string } | undefined;
         return c?.text ?? '';
       }
-      if (partType === 'reasoning' && typeof part['text'] === 'string')
-        return `[reasoning] ${part['text'] as string}`;
+      if (partType === 'reasoning' && typeof part.text === 'string')
+        return `[reasoning] ${part.text as string}`;
       return '';
     })
     .filter((s) => s.length > 0)

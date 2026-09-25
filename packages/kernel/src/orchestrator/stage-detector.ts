@@ -51,74 +51,80 @@ export function initialState(current: AgentStage = 'explore'): StageDetectionSta
   };
 }
 
+interface HeuristicContext {
+  evidence: StageEvidence;
+  ts: NonNullable<StageEvidence['toolSignals']>;
+  intents: readonly string[];
+  turns: number;
+}
+
+interface HeuristicStageCheck {
+  stage: AgentStage;
+  /** true → compound 取 evidence.compoundPreference ?? []；false → compound 恒为 [] */
+  withCompoundPreference: boolean;
+  test: (ctx: HeuristicContext) => boolean;
+}
+
+// §10.7.1 七条规则按优先级排列；首个命中的规则决定 stage
+const HEURISTIC_STAGE_CHECKS: HeuristicStageCheck[] = [
+  {
+    stage: 'cleanup',
+    withCompoundPreference: true,
+    test: ({ evidence, ts, intents }) =>
+      hasRule(intents, 'cleanup_phrase_detected') ||
+      Boolean(evidence.taskComplete && !ts.hasWriteTool && !ts.hasTestRun),
+  },
+  {
+    stage: 'review',
+    withCompoundPreference: true,
+    test: ({ evidence, ts, intents }) =>
+      hasRule(intents, 'asked_for_review') ||
+      Boolean(evidence.lastTestStatus === 'passed' && ts.hasReadTool && !ts.hasWriteTool),
+  },
+  // §10.7.1 规则 2：最近轮次出现测试 / lint / typecheck 运行即判 verify，
+  //   不要求同一轮还有写操作（「改—测—改」循环里的测试轮同样属于 verify 信号）
+  {
+    stage: 'verify',
+    withCompoundPreference: true,
+    test: ({ ts, intents }) => hasRule(intents, 'all_tests_passing') || Boolean(ts.hasTestRun),
+  },
+  {
+    stage: 'implement',
+    withCompoundPreference: true,
+    test: ({ ts, intents }) =>
+      hasRule(intents, 'has_file_modifications') || Boolean(ts.hasWriteTool || ts.hasEditTool),
+  },
+  {
+    stage: 'plan',
+    withCompoundPreference: false,
+    test: ({ intents }) =>
+      hasRule(intents, 'asked_for_plan') || hasRule(intents, 'has_user_task_description'),
+  },
+  {
+    stage: 'explore',
+    withCompoundPreference: false,
+    test: ({ ts, turns }) => turns > 0 && Boolean(ts.hasReadTool),
+  },
+];
+
 export function detectHeuristic(evidence: StageEvidence): StageVote {
   const ts = evidence.toolSignals ?? {};
   const intents = evidence.intentTags ?? [];
   const turns = evidence.turnIndex ?? 0;
 
   const baseSwitchCount = evidence.switchCount ?? 0;
+  const ctx: HeuristicContext = { evidence, ts, intents, turns };
 
-  if (
-    hasRule(intents, 'cleanup_phrase_detected') ||
-    (evidence.taskComplete && !ts.hasWriteTool && !ts.hasTestRun)
-  ) {
-    return {
-      stage: 'cleanup',
-      compound: evidence.compoundPreference ?? [],
-      effective: 'cleanup',
-      switchCount: baseSwitchCount,
-      classifierEnabled: false,
-    };
-  }
-  if (
-    hasRule(intents, 'asked_for_review') ||
-    (evidence.lastTestStatus === 'passed' && ts.hasReadTool && !ts.hasWriteTool)
-  ) {
-    return {
-      stage: 'review',
-      compound: evidence.compoundPreference ?? [],
-      effective: 'review',
-      switchCount: baseSwitchCount,
-      classifierEnabled: false,
-    };
-  }
-  // §10.7.1 规则 2：最近轮次出现测试 / lint / typecheck 运行即判 verify，
-  //   不要求同一轮还有写操作（「改—测—改」循环里的测试轮同样属于 verify 信号）
-  if (hasRule(intents, 'all_tests_passing') || ts.hasTestRun) {
-    return {
-      stage: 'verify',
-      compound: evidence.compoundPreference ?? [],
-      effective: 'verify',
-      switchCount: baseSwitchCount,
-      classifierEnabled: false,
-    };
-  }
-  if (hasRule(intents, 'has_file_modifications') || ts.hasWriteTool || ts.hasEditTool) {
-    return {
-      stage: 'implement',
-      compound: evidence.compoundPreference ?? [],
-      effective: 'implement',
-      switchCount: baseSwitchCount,
-      classifierEnabled: false,
-    };
-  }
-  if (hasRule(intents, 'asked_for_plan') || hasRule(intents, 'has_user_task_description')) {
-    return {
-      stage: 'plan',
-      compound: [],
-      effective: 'plan',
-      switchCount: baseSwitchCount,
-      classifierEnabled: false,
-    };
-  }
-  if (turns > 0 && ts.hasReadTool) {
-    return {
-      stage: 'explore',
-      compound: [],
-      effective: 'explore',
-      switchCount: baseSwitchCount,
-      classifierEnabled: false,
-    };
+  for (const check of HEURISTIC_STAGE_CHECKS) {
+    if (check.test(ctx)) {
+      return {
+        stage: check.stage,
+        compound: check.withCompoundPreference ? (evidence.compoundPreference ?? []) : [],
+        effective: check.stage,
+        switchCount: baseSwitchCount,
+        classifierEnabled: false,
+      };
+    }
   }
   return {
     stage: 'explore',

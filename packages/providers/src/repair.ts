@@ -66,80 +66,67 @@ export function tryTruncatedRepair(raw: string): RepairResult {
   }
 }
 
-function isStringOpen(open: { quote: '"' | "'" | null }): boolean {
-  return open.quote !== null;
+interface RepairState {
+  out: string;
+  stack: string[];
+  quote: '"' | "'" | null;
+  escape: boolean;
 }
 
 function repairUnbalanced(input: string): string {
-  let out = '';
-  let i = 0;
-  const stack: string[] = [];
-  const stringOpen: { quote: '"' | "'" | null; escape: boolean } = { quote: null, escape: false };
-  const len = input.length;
+  const s: RepairState = { out: '', stack: [], quote: null, escape: false };
+  for (let i = 0; i < input.length; i += 1) {
+    stepRepair(input, i, s);
+  }
+  closeOpenStructures(s);
+  return s.out;
+}
 
-  while (i < len) {
-    const ch = input[i] ?? '';
-    if (stringOpen.quote) {
-      if (stringOpen.escape) {
-        stringOpen.escape = false;
-      } else if (ch === '\\') {
-        stringOpen.escape = true;
-      } else if (ch === stringOpen.quote) {
-        stringOpen.quote = null;
-      }
-      out += ch;
-      i += 1;
-      continue;
-    }
-    if (ch === '"' || ch === "'") {
-      stringOpen.quote = ch;
-      out += ch;
-      i += 1;
-      continue;
-    }
-    if (ch === '{') {
-      stack.push('}');
-      out += ch;
-      i += 1;
-      continue;
-    }
-    if (ch === '[') {
-      stack.push(']');
-      out += ch;
-      i += 1;
-      continue;
-    }
-    if (ch === '}' || ch === ']') {
-      const top = stack.pop();
-      if (top !== ch) {
-        if (top) {
-          out += ch;
-        } else {
-          out += ch;
-        }
-      } else {
-        out += ch;
-      }
-      i += 1;
-      continue;
-    }
-    if (ch === ',' && isTrailingComma(input, i)) {
-      // 尾逗号清理：JSON 不允许 `,}` / `,]` / 以逗号结尾，直接丢弃该逗号
-      i += 1;
-      continue;
-    }
-    out += ch;
-    i += 1;
+function stepRepair(input: string, i: number, s: RepairState): void {
+  const ch = input[i] ?? '';
+  if (s.quote !== null) {
+    updateStringState(s, ch);
+    s.out += ch;
+    return;
   }
+  if (ch === '"' || ch === "'") {
+    s.quote = ch;
+    s.out += ch;
+    return;
+  }
+  if (ch === '{' || ch === '[') {
+    s.stack.push(ch === '{' ? '}' : ']');
+    s.out += ch;
+    return;
+  }
+  if (ch === '}' || ch === ']') {
+    s.stack.pop();
+    s.out += ch;
+    return;
+  }
+  // 尾逗号清理：JSON 不允许 `,}` / `,]` / 以逗号结尾，直接丢弃该逗号
+  if (ch === ',' && isTrailingComma(input, i)) return;
+  s.out += ch;
+}
 
-  while (stack.length > 0) {
-    const closer = stack.pop();
-    if (closer) out += closer;
+function updateStringState(s: RepairState, ch: string): void {
+  if (s.escape) {
+    s.escape = false;
+    return;
   }
-  if (isStringOpen(stringOpen)) {
-    out += stringOpen.quote;
+  if (ch === '\\') {
+    s.escape = true;
+    return;
   }
-  return out;
+  if (ch === s.quote) s.quote = null;
+}
+
+function closeOpenStructures(s: RepairState): void {
+  while (s.stack.length > 0) {
+    const closer = s.stack.pop();
+    if (closer) s.out += closer;
+  }
+  if (s.quote !== null) s.out += s.quote;
 }
 
 // 判定 input[index] 处的逗号是否为「尾逗号」：跳过其后的空白即遇闭合符或输入结束

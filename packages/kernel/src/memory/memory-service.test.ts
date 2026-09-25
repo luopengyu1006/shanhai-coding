@@ -268,7 +268,8 @@ describe('MemoryService.write / dedupe (M3-06 §7.6)', () => {
     expect(isErr(r)).toBe(true);
     if (!r.ok) {
       expect(r.error).toBeInstanceOf(MemoryDuplicateError);
-      expect(r.error.details?.['threshold']).toBe(0.92);
+      const details = r.error.details as { threshold?: number } | undefined;
+      expect(details?.threshold).toBe(0.92);
     }
   });
 

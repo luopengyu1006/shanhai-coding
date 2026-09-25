@@ -110,52 +110,21 @@ export class RecoveryService {
     }
 
     // §10.4 规则 2：danglingToolCalls（requested 无 completed）
-    const requested = new Set<string>();
-    const completed = new Set<string>();
-    const permissionsPending = new Set<string>();
-    const permissionsDecided = new Set<string>();
-    let lastSeq = 0;
-
-    for (const e of events) {
-      lastSeq = Math.max(lastSeq, eventSeq(e));
-      if (e.type === 'tool.call.requested') {
-        const tcid = (e as { toolCallId?: string }).toolCallId;
-        if (tcid) requested.add(tcid);
-      } else if (e.type === 'tool.call.completed') {
-        const tcid = (e as { toolCallId?: string }).toolCallId;
-        if (tcid) completed.add(tcid);
-      } else if (e.type === 'permission.requested') {
-        const reqId = (e as { requestId?: string }).requestId;
-        if (reqId) permissionsPending.add(reqId);
-      } else if (e.type === 'permission.decided') {
-        const reqId = (e as { requestId?: string }).requestId;
-        if (reqId) permissionsDecided.add(reqId);
-      }
-    }
-
-    const danglingToolCalls: ToolCallId[] = [];
-    for (const tcid of requested) {
-      if (!completed.has(tcid)) {
-        danglingToolCalls.push(tcid as ToolCallId);
-      }
-    }
-    // 按 eventSeq 排序（§10.4 规则 4）
-    danglingToolCalls.sort();
+    const scan = scanRecoveryEvents(events);
+    const danglingToolCalls = collectDanglingToolCalls(scan.requested, scan.completed);
 
     const pendingPermission =
-      [...permissionsPending].find((id) => !permissionsDecided.has(id)) ?? null;
+      [...scan.permissionsPending].find((id) => !scan.permissionsDecided.has(id)) ?? null;
 
     // §10.4 建议 action 决策
-    let suggestedAction: RecoveryPoint['suggestedAction'] = 'continue';
-    if (danglingToolCalls.length > 0) suggestedAction = 'synthesize_tool_result';
-    if (pendingPermission !== null) suggestedAction = 'ask_user';
-    if (pendingPermission === null && danglingToolCalls.length === 0) {
-      suggestedAction = 'continue';
-    }
+    const suggestedAction = decideSuggestedAction(
+      danglingToolCalls.length,
+      pendingPermission !== null,
+    );
 
     const recoveryPoint: RecoveryPoint = {
       sessionId,
-      lastEventSeq: lastSeq,
+      lastEventSeq: scan.lastSeq,
       danglingToolCalls: danglingToolCalls as string[],
       pendingPermission,
       suggestedAction,
@@ -298,6 +267,65 @@ export class RecoveryService {
 function eventSeq(e: SessionEvent): number {
   // 事件本身没存 seq 字段（seq 在 EventRow）；这里用 at 时间戳作排序 fallback
   return Date.parse((e as { at: string }).at);
+}
+
+interface RecoveryScan {
+  requested: Set<string>;
+  completed: Set<string>;
+  permissionsPending: Set<string>;
+  permissionsDecided: Set<string>;
+  lastSeq: number;
+}
+
+function trackEventId(e: SessionEvent, set: Set<string>, key: 'toolCallId' | 'requestId'): void {
+  const id = (e as { toolCallId?: string; requestId?: string })[key];
+  if (id) set.add(id);
+}
+
+// §10.4 规则 2：单遍扫描事件流，收集 tool_call / permission 的配对状态
+function scanRecoveryEvents(events: SessionEvent[]): RecoveryScan {
+  const requested = new Set<string>();
+  const completed = new Set<string>();
+  const permissionsPending = new Set<string>();
+  const permissionsDecided = new Set<string>();
+  let lastSeq = 0;
+
+  for (const e of events) {
+    lastSeq = Math.max(lastSeq, eventSeq(e));
+    if (e.type === 'tool.call.requested') {
+      trackEventId(e, requested, 'toolCallId');
+    } else if (e.type === 'tool.call.completed') {
+      trackEventId(e, completed, 'toolCallId');
+    } else if (e.type === 'permission.requested') {
+      trackEventId(e, permissionsPending, 'requestId');
+    } else if (e.type === 'permission.decided') {
+      trackEventId(e, permissionsDecided, 'requestId');
+    }
+  }
+
+  return { requested, completed, permissionsPending, permissionsDecided, lastSeq };
+}
+
+function collectDanglingToolCalls(requested: Set<string>, completed: Set<string>): ToolCallId[] {
+  const danglingToolCalls: ToolCallId[] = [];
+  for (const tcid of requested) {
+    if (!completed.has(tcid)) {
+      danglingToolCalls.push(tcid as ToolCallId);
+    }
+  }
+  // 按 eventSeq 排序（§10.4 规则 4）
+  danglingToolCalls.sort();
+  return danglingToolCalls;
+}
+
+// §10.4 建议 action 决策：pending permission 优先于 dangling tool calls
+function decideSuggestedAction(
+  danglingCount: number,
+  hasPendingPermission: boolean,
+): RecoveryPoint['suggestedAction'] {
+  if (hasPendingPermission) return 'ask_user';
+  if (danglingCount > 0) return 'synthesize_tool_result';
+  return 'continue';
 }
 
 // ─── 5. 工厂 ─────────────────────────────────────────

@@ -171,24 +171,40 @@ export class PromptBuilder {
   private serializeParts(parts: unknown[]): string {
     if (!Array.isArray(parts)) return '';
     return parts
-      .map((p) => {
-        const part = p as Record<string, unknown>;
-        const partType = part['type'];
-        if (partType === 'text' && typeof part['text'] === 'string') return part['text'] as string;
-        if (partType === 'image') return '[image]';
-        if (partType === 'audio') return '[audio]';
-        if (partType === 'artifact_ref')
-          return `[artifact_ref ${String(part['artifactId'] ?? '')}]`;
-        if (partType === 'reasoning' && typeof part['text'] === 'string')
-          return `[reasoning]\n${part['text'] as string}`;
-        if (partType === 'tool_use') return `[tool_use ${String(part['name'] ?? '')}]`;
-        if (partType === 'tool_result') {
-          const content = part['content'] as { kind?: string; text?: string } | undefined;
-          return content?.text ?? '';
-        }
-        return '';
-      })
+      .map((p) => serializePart(p))
       .filter((s) => s.length > 0)
       .join('\n');
+  }
+}
+
+type LoosePart = {
+  type?: unknown;
+  text?: unknown;
+  name?: unknown;
+  content?: unknown;
+  artifactId?: unknown;
+};
+
+function serializePart(p: unknown): string {
+  const part = p as LoosePart;
+  switch (part.type) {
+    case 'text':
+      return typeof part.text === 'string' ? part.text : '';
+    case 'image':
+      return '[image]';
+    case 'audio':
+      return '[audio]';
+    case 'artifact_ref':
+      return `[artifact_ref ${String(part.artifactId ?? '')}]`;
+    case 'reasoning':
+      return typeof part.text === 'string' ? `[reasoning]\n${part.text}` : '';
+    case 'tool_use':
+      return `[tool_use ${String(part.name ?? '')}]`;
+    case 'tool_result': {
+      const content = part.content as { kind?: string; text?: string } | undefined;
+      return content?.text ?? '';
+    }
+    default:
+      return '';
   }
 }

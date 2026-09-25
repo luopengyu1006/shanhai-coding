@@ -92,43 +92,34 @@ export class ArtifactStore {
   }
 
   async gc(sessionIds?: SessionId[]): Promise<GcReport> {
-    let removed = 0;
-    let reclaimed = 0;
     if (!existsSync(this.opts.baseDir)) return { removedFiles: 0, reclaimedBytes: 0 };
-    const subs = readdirSync(this.opts.baseDir);
-    for (const sid of subs) {
+    const report: GcReport = { removedFiles: 0, reclaimedBytes: 0 };
+    for (const sid of readdirSync(this.opts.baseDir)) {
       if (sessionIds && !sessionIds.includes(sid as SessionId)) continue;
-      const dir = join(this.opts.baseDir, sid);
-      if (!existsSync(dir)) continue;
-      const files = readdirSync(dir);
-      let total = 0;
-      for (const f of files) {
-        const p = join(dir, f);
-        try {
-          total += statSync(p).size;
-        } catch {
-          // skip
-        }
-      }
-      if (total > this.opts.maxBytesPerSession) {
-        const sorted = files
-          .map((f) => ({ f, path: join(dir, f), mtime: statSync(join(dir, f)).mtimeMs }))
-          .sort((a, b) => a.mtime - b.mtime);
-        for (const e of sorted) {
-          try {
-            const sz = statSync(e.path).size;
-            unlinkSync(e.path);
-            reclaimed += sz;
-            removed += 1;
-            total -= sz;
-            if (total <= this.opts.maxBytesPerSession) break;
-          } catch {
-            // skip
-          }
-        }
-      }
+      const partial = this.gcSessionDir(join(this.opts.baseDir, sid));
+      report.removedFiles += partial.removedFiles;
+      report.reclaimedBytes += partial.reclaimedBytes;
     }
-    return { removedFiles: removed, reclaimedBytes: reclaimed };
+    return report;
+  }
+
+  // 单会话目录的配额回收：仅当目录总字节超过 maxBytesPerSession 时，
+  // 按 mtime 由旧到新逐个删除，直到回落至配额内。
+  private gcSessionDir(dir: string): GcReport {
+    const report: GcReport = { removedFiles: 0, reclaimedBytes: 0 };
+    if (!existsSync(dir)) return report;
+    const files = readdirSync(dir);
+    let total = measureDirBytes(dir, files);
+    if (total <= this.opts.maxBytesPerSession) return report;
+    for (const path of sortPathsByMtimeAsc(dir, files)) {
+      if (total <= this.opts.maxBytesPerSession) break;
+      const reclaimed = removeFileSafely(path);
+      if (reclaimed === null) continue;
+      total -= reclaimed;
+      report.removedFiles += 1;
+      report.reclaimedBytes += reclaimed;
+    }
+    return report;
   }
 
   filePath(sessionId: string, artifactId: string, mimeType: string): string {
@@ -144,6 +135,35 @@ export class ArtifactStore {
         if (existsSync(candidate)) return candidate;
       }
     }
+    return null;
+  }
+}
+
+function measureDirBytes(dir: string, files: string[]): number {
+  let total = 0;
+  for (const f of files) {
+    try {
+      total += statSync(join(dir, f)).size;
+    } catch {
+      // skip
+    }
+  }
+  return total;
+}
+
+function sortPathsByMtimeAsc(dir: string, files: string[]): string[] {
+  return files
+    .map((f) => ({ path: join(dir, f), mtime: statSync(join(dir, f)).mtimeMs }))
+    .sort((a, b) => a.mtime - b.mtime)
+    .map((e) => e.path);
+}
+
+function removeFileSafely(path: string): number | null {
+  try {
+    const size = statSync(path).size;
+    unlinkSync(path);
+    return size;
+  } catch {
     return null;
   }
 }

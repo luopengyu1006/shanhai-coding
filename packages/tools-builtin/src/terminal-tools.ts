@@ -3,7 +3,7 @@
 // M2 使用子进程 backend（环境无 node-pty）；M5 runtime 可切换到 PTY
 // 关键属性：outputPriority (top/bottom/split), skipCharCount, filter (regex)
 
-import { type ChildProcess, spawn } from 'node:child_process';
+import { type ChildProcess, type SpawnOptions, spawn, spawnSync } from 'node:child_process';
 import {
   err,
   ok,
@@ -125,7 +125,7 @@ export const terminalCreateTool: Tool<TerminalCreateInput, TerminalCreateOutput>
     if (!input || typeof input !== 'object')
       return err(new ToolValidationError({ message: 'invalid input' }));
     const i = input as Record<string, unknown>;
-    if (typeof i['command'] !== 'string')
+    if (typeof i['command'] !== 'string' || i['command'].trim() === '')
       return err(new ToolValidationError({ message: 'command required' }));
     return ok({
       command: i['command'],
@@ -138,10 +138,11 @@ export const terminalCreateTool: Tool<TerminalCreateInput, TerminalCreateOutput>
   async execute(input, ctx): Promise<Result<TerminalCreateOutput>> {
     const reg = registryOf(ctx);
     const id = nextId();
-    const proc = spawn(input.command, {
-      cwd: input.cwd,
+    const proc = spawnTerminal(input.command, {
+      ...(input.cwd !== undefined ? { cwd: input.cwd } : {}),
       env: { ...process.env, ...(input.env ?? {}) },
       stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
     });
     const state: TerminalState = {
       proc,
@@ -153,6 +154,12 @@ export const terminalCreateTool: Tool<TerminalCreateInput, TerminalCreateOutput>
     };
     proc.stdout?.on('data', (chunk: Buffer) => appendBuf(state, chunk.toString('utf-8')));
     proc.stderr?.on('data', (chunk: Buffer) => appendBuf(state, chunk.toString('utf-8')));
+    // stdin 在子进程已退出时写入会触发 EPIPE；无监听者会变成 uncaught exception
+    proc.stdin?.on('error', () => {});
+    proc.on('error', (e: Error) => {
+      state.alive = false;
+      appendBuf(state, `spawn error: ${e.message}\n`);
+    });
     proc.on('exit', (code) => {
       state.alive = false;
       state.exitCode = code;
@@ -163,7 +170,7 @@ export const terminalCreateTool: Tool<TerminalCreateInput, TerminalCreateOutput>
       pid: state.pid,
       cols: input.cols ?? 80,
       rows: input.rows ?? 24,
-      alive: true,
+      alive: state.alive,
     });
   },
 };
@@ -252,7 +259,8 @@ export const terminalReadTool: Tool<TerminalReadInput, TerminalReadOutput> = {
     if (input.skipCharCount && input.skipCharCount > 0) data = data.slice(input.skipCharCount);
     if (input.filter) {
       try {
-        const re = new RegExp(input.filter, 'gm');
+        // 不能带 g 标志：RegExp.test 会推进 lastIndex，导致逐行过滤时漏匹配
+        const re = new RegExp(input.filter, 'm');
         data = data
           .split('\n')
           .filter((l) => re.test(l))
@@ -350,7 +358,7 @@ export const terminalKillTool: Tool<TerminalKillInput, TerminalKillOutput> = {
     const reg = registryOf(ctx);
     const t = reg.get(input.terminalId);
     if (!t?.proc || !t.alive) return ok({ killed: false });
-    t.proc.kill(input.signal ?? 'SIGTERM');
+    killTree(t.proc, input.signal ?? 'SIGTERM');
     t.alive = false;
     return ok({ killed: true });
   },
@@ -359,4 +367,101 @@ export const terminalKillTool: Tool<TerminalKillInput, TerminalKillOutput> = {
 function appendBuf(state: TerminalState, chunk: string): void {
   state.buffer += chunk;
   if (state.buffer.length > state.maxBuffer) state.buffer = state.buffer.slice(-state.maxBuffer);
+}
+
+// shell:true 时直接子进程是 cmd.exe / sh，仅 kill 它会遗留真正的工作进程；
+// win32 无信号语义（proc.kill('SIGKILL') 对已退出/无效句柄抛 EINVAL），改用 taskkill /t /f 结束整棵进程树。
+function killTree(proc: ChildProcess, signal: NodeJS.Signals): void {
+  const pid = proc.pid;
+  if (process.platform === 'win32') {
+    if (pid == null) return;
+    try {
+      spawnSync('taskkill', ['/pid', String(pid), '/t', '/f'], {
+        stdio: 'ignore',
+        windowsHide: true,
+      });
+    } catch {
+      // ignore
+    }
+    return;
+  }
+  try {
+    proc.kill(signal);
+  } catch {
+    // ignore
+  }
+}
+
+// command 是「完整命令行」（含参数与引号），不能直接当可执行文件名 spawn（否则 ENOENT / 'file' cannot be empty）。
+// 默认交给 shell（win32: cmd.exe /d /s /c；POSIX: /bin/sh -c）以保留管道、重定向、&& 等语义；
+// 唯一例外是 win32 上的多行命令：cmd.exe 按行解析，跨行引号字符串会被截断，故降级为 argv 直启。
+function spawnTerminal(command: string, options: SpawnOptions): ChildProcess {
+  if (/[\r\n]/.test(command) && process.platform === 'win32') {
+    const argv = splitArgv(command);
+    if (argv.length > 0) {
+      const [file, ...args] = argv;
+      return spawn(file ?? command, args, options);
+    }
+    return spawn(command.replace(/[\r\n]+/g, ' '), { ...options, shell: true });
+  }
+  return spawn(command, { ...options, shell: true });
+}
+
+const SHELL_METACHAR = /[|&<>()$*?;^%!]/;
+const ARGV_WHITESPACE = /[ \t\r\n]/;
+
+interface ArgvScanState {
+  args: string[];
+  cur: string;
+  started: boolean;
+  quote: string;
+  escaped: boolean;
+}
+
+// 按 POSIX / CommandLineToArgvW 兼容的引号规则把完整命令行切成 argv。
+// 返回空数组表示引号外出现了 shell 元字符，该行命令必须交给 shell 解释。
+function splitArgv(command: string): string[] {
+  const st: ArgvScanState = { args: [], cur: '', started: false, quote: '', escaped: false };
+  for (const ch of command) {
+    if (!stepArgv(st, ch)) return [];
+  }
+  flushArgv(st);
+  return st.args;
+}
+
+function stepArgv(st: ArgvScanState, ch: string): boolean {
+  if (st.escaped) {
+    st.escaped = false;
+  } else if (st.quote) {
+    if (ch === st.quote) {
+      st.quote = '';
+      return true;
+    }
+    if (ch === '\\' && st.quote === '"') {
+      st.escaped = true;
+      return true;
+    }
+  } else if (ch === '"' || ch === "'") {
+    st.quote = ch;
+    st.started = true;
+    return true;
+  } else if (ch === '\\') {
+    st.escaped = true;
+    return true;
+  } else if (ARGV_WHITESPACE.test(ch)) {
+    flushArgv(st);
+    return true;
+  } else if (SHELL_METACHAR.test(ch)) {
+    return false;
+  }
+  st.cur += ch;
+  st.started = true;
+  return true;
+}
+
+function flushArgv(st: ArgvScanState): void {
+  if (!st.started) return;
+  st.args.push(st.cur);
+  st.cur = '';
+  st.started = false;
 }

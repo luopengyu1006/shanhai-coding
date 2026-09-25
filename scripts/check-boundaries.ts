@@ -89,9 +89,9 @@ function extractShanhaiImports(file: string): string[] {
   const content = readFileSync(file, 'utf-8');
   const re = /from\s+['"](@shanhai\/[^'"]+)['"]/g;
   const out: string[] = [];
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(content))) {
-    out.push(m[1].slice('@shanhai/'.length));
+  for (const m of content.matchAll(re)) {
+    const dep = m[1];
+    if (dep !== undefined) out.push(dep.slice('@shanhai/'.length));
   }
   return out;
 }
@@ -133,10 +133,7 @@ function discoverPackages(): PackageInfo[] {
   return packages;
 }
 
-function checkBoundaries(): Violation[] {
-  const violations: Violation[] = [];
-  const packages = discoverPackages();
-
+function collectImports(packages: PackageInfo[]): void {
   for (const pkg of packages) {
     const files = findFiles(resolve(pkg.dir, 'src'), ['.ts', '.tsx']);
     for (const f of files) {
@@ -145,7 +142,10 @@ function checkBoundaries(): Violation[] {
       }
     }
   }
+}
 
+function checkImportViolations(packages: PackageInfo[]): Violation[] {
+  const violations: Violation[] = [];
   for (const pkg of packages) {
     const allowed = new Set(ALLOWED_DEPS[pkg.name] ?? []);
     for (const dep of pkg.imports) {
@@ -158,7 +158,11 @@ function checkBoundaries(): Violation[] {
       }
     }
   }
+  return violations;
+}
 
+function checkTsRefViolations(packages: PackageInfo[]): Violation[] {
+  const violations: Violation[] = [];
   for (const pkg of packages) {
     for (const dep of pkg.imports) {
       if (!pkg.tsRefs.has(dep)) {
@@ -170,7 +174,11 @@ function checkBoundaries(): Violation[] {
       }
     }
   }
+  return violations;
+}
 
+function checkPkgDepViolations(packages: PackageInfo[]): Violation[] {
+  const violations: Violation[] = [];
   for (const pkg of packages) {
     for (const dep of pkg.imports) {
       if (!pkg.pkgDeps.has(dep)) {
@@ -182,8 +190,18 @@ function checkBoundaries(): Violation[] {
       }
     }
   }
-
   return violations;
+}
+
+// 违规顺序契约：import → ts-ref → pkg-dep，各类内按包发现顺序（check-boundaries.test.ts 棘轮基线依赖稳定输出）
+function checkBoundaries(): Violation[] {
+  const packages = discoverPackages();
+  collectImports(packages);
+  return [
+    ...checkImportViolations(packages),
+    ...checkTsRefViolations(packages),
+    ...checkPkgDepViolations(packages),
+  ];
 }
 
 export { ALLOWED_DEPS, checkBoundaries, discoverPackages };

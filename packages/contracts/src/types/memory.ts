@@ -253,8 +253,8 @@ export interface ParseMemoryMarkdownError {
 
 export type ParseMemoryMarkdownResult = ParsedMemoryMarkdown | ParseMemoryMarkdownError;
 
-// 纯函数：解析 MemoryMarkdown 文本 → 结构化对象
-export function parseMemoryMarkdown(text: string): ParseMemoryMarkdownResult {
+// 拆分 frontmatter 分隔符：返回 { fm, body } 或结构化解析错误（降低 parseMemoryMarkdown 认知复杂度）
+function splitFrontmatter(text: string): { fm: string; body: string } | ParseMemoryMarkdownError {
   if (!text.includes('---')) {
     return { ok: false, reason: 'missing_frontmatter', message: 'no frontmatter delimiter found' };
   }
@@ -271,9 +271,10 @@ export function parseMemoryMarkdown(text: string): ParseMemoryMarkdownResult {
   if (!fm) {
     return { ok: false, reason: 'invalid_frontmatter', message: 'empty frontmatter' };
   }
-  const body = parts.slice(2).join('\n---\n').trim();
+  return { fm, body: parts.slice(2).join('\n---\n').trim() };
+}
 
-  // 解析 frontmatter 行
+function parseFrontmatterFields(fm: string): Record<string, string> {
   const fields: Record<string, string> = {};
   for (const line of fm.split('\n')) {
     const m = line.match(/^([a-zA-Z_]+)\s*:\s*(.*)$/);
@@ -281,6 +282,39 @@ export function parseMemoryMarkdown(text: string): ParseMemoryMarkdownResult {
       fields[m[1]] = m[2].trim();
     }
   }
+  return fields;
+}
+
+function parseTagsField(tagsStr: string): string[] | ParseMemoryMarkdownError {
+  try {
+    return JSON.parse(tagsStr) as string[];
+  } catch {
+    return {
+      ok: false,
+      reason: 'invalid_value',
+      field: 'tags',
+      message: `tags must be a JSON array, got: ${tagsStr}`,
+    };
+  }
+}
+
+// 拆分 content 与 detail（## 上下文 / ## Context 段以下为 detail）
+function splitContentDetail(body: string): { content: string; detail?: string } {
+  const contextMatch = body.match(/^##\s*(?:上下文|Context|context)\s*$/m);
+  if (!contextMatch || contextMatch.index === undefined) {
+    return { content: body };
+  }
+  const idx = contextMatch.index;
+  const content = body.slice(0, idx).trim();
+  const detail = body.slice(idx + contextMatch[0].length).trim();
+  return detail === '' ? { content } : { content, detail };
+}
+
+// 纯函数：解析 MemoryMarkdown 文本 → 结构化对象
+export function parseMemoryMarkdown(text: string): ParseMemoryMarkdownResult {
+  const split = splitFrontmatter(text);
+  if ('ok' in split) return split;
+  const fields = parseFrontmatterFields(split.fm);
   const id = fields['id'];
   const kind = fields['kind'];
   if (!id)
@@ -298,29 +332,9 @@ export function parseMemoryMarkdown(text: string): ParseMemoryMarkdownResult {
   const confidence = Number(fields['confidence'] ?? 0.5);
   const created = fields['created'] ?? new Date().toISOString();
   const updated = fields['updated'] ?? created;
-  const tagsStr = fields['tags'] ?? '[]';
-  let tags: string[];
-  try {
-    tags = JSON.parse(tagsStr) as string[];
-  } catch {
-    return {
-      ok: false,
-      reason: 'invalid_value',
-      field: 'tags',
-      message: `tags must be a JSON array, got: ${tagsStr}`,
-    };
-  }
-
-  // 拆分 content 与 detail（## 上下文 / ## Context 段以下为 detail）
-  const contextMatch = body.match(/^##\s*(?:上下文|Context|context)\s*$/m);
-  let content = body;
-  let detail: string | undefined;
-  if (contextMatch && contextMatch.index !== undefined) {
-    const idx = contextMatch.index;
-    content = body.slice(0, idx).trim();
-    detail = body.slice(idx + contextMatch[0].length).trim();
-    if (detail === '') detail = undefined;
-  }
+  const tags = parseTagsField(fields['tags'] ?? '[]');
+  if ('ok' in tags) return tags;
+  const { content, detail } = splitContentDetail(split.body);
 
   return {
     ok: true,

@@ -285,7 +285,7 @@ describe('MemoryInjector.inject', () => {
 describe('deriveOmittedEntries', () => {
   it('returns diff candidates - kept', () => {
     const all = [mkEntry({ id: 'a' }), mkEntry({ id: 'b' }), mkEntry({ id: 'c' })];
-    const kept = [all[0]!, all[1]!];
+    const kept = all.slice(0, 2);
     const omitted = deriveOmittedEntries(all, kept);
     expect(omitted.map((e) => e.id)).toEqual([id('c')]);
   });

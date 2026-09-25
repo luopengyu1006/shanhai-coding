@@ -20,7 +20,7 @@
 //   delete_target_missing | not_read_yet | context_not_found | context_ambiguous |
 //   binary_target | move_target_exists | duplicate_file_op | apply_failed
 
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import {
   err,
@@ -115,172 +115,207 @@ interface Hunk {
 
 type FileOp = AddOp | DeleteOp | UpdateOp;
 
+// 解析游标：body 为 *** Begin/End Patch 之间的行，i 为当前读取位置。
+interface ParseState {
+  body: string[];
+  i: number;
+  ops: FileOp[];
+  failures: PatchFailure[];
+  seenPaths: Set<string>;
+}
+
+interface MoveToResult {
+  valid: boolean;
+  moveTo?: string;
+}
+
 export function parsePatch(patch: string): { ops: FileOp[]; failures: PatchFailure[] } {
   const failures: PatchFailure[] = [];
   if (typeof patch !== 'string') {
     failures.push(mkFailure('malformed_patch', null, null, 'patch is not a string'));
     return { ops: [], failures };
   }
-  const normalized = patch.replace(/\r\n/g, '\n');
-  const lines = normalized.split('\n');
+  const body = extractPatchBody(patch, failures);
+  if (body === null) return { ops: [], failures };
+  const state: ParseState = { body, i: 0, ops: [], failures, seenPaths: new Set<string>() };
+  while (state.i < state.body.length) parseFileOp(state);
+  return { ops: state.ops, failures };
+}
+
+// 校验 *** Begin Patch / *** End Patch 定界并取出补丁体；失败时写入 failures 并返回 null。
+function extractPatchBody(patch: string, failures: PatchFailure[]): string[] | null {
+  const lines = patch.replace(/\r\n/g, '\n').split('\n');
   if (lines.length === 0 || lines[0] !== '*** Begin Patch') {
     failures.push(mkFailure('unbalanced_delimiter', null, null, 'missing *** Begin Patch'));
-    return { ops: [], failures };
+    return null;
   }
   const endIdx = lines.findIndex((l, i) => i > 0 && l === '*** End Patch');
   if (endIdx < 0) {
     failures.push(mkFailure('unbalanced_delimiter', null, null, 'missing *** End Patch'));
-    return { ops: [], failures };
+    return null;
   }
   const body = lines.slice(1, endIdx);
   if (body.length === 0) {
     failures.push(mkFailure('empty_patch', null, null, 'no FileOp'));
-    return { ops: [], failures };
+    return null;
   }
+  return body;
+}
 
-  const ops: FileOp[] = [];
-  const seenPaths = new Set<string>();
-  let i = 0;
-  while (i < body.length) {
-    const line = body[i] ?? '';
-    if (line === '') {
-      i += 1;
+// 单行分派：空行跳过，*** 前缀进入对应 FileOp 解析，其余行记为 malformed。
+function parseFileOp(state: ParseState): void {
+  const line = state.body[state.i] ?? '';
+  if (line === '') {
+    state.i += 1;
+    return;
+  }
+  if (!line.startsWith('*** ')) {
+    state.failures.push(
+      mkFailure('malformed_patch', null, null, `unexpected line: ${line.slice(0, 40)}`),
+    );
+    state.i += 1;
+    return;
+  }
+  if (line.startsWith('*** Add File: ')) {
+    parseAddFileOp(state, line);
+    return;
+  }
+  if (line.startsWith('*** Delete File: ')) {
+    parseDeleteFileOp(state, line);
+    return;
+  }
+  if (line.startsWith('*** Update File: ')) {
+    parseUpdateFileOp(state, line);
+    return;
+  }
+  state.failures.push(mkFailure('unknown_directive', null, null, line));
+  state.i += 1;
+}
+
+// 路径合法性 + 同一补丁内路径去重；失败时写入 failure 并推进游标。
+function claimPath(state: ParseState, path: string, kind: 'Add' | 'Delete' | 'Update'): boolean {
+  if (!isValidPath(path)) {
+    state.failures.push(mkFailure('invalid_path', path, null, `invalid ${kind} path`));
+    state.i += 1;
+    return false;
+  }
+  if (state.seenPaths.has(path)) {
+    state.failures.push(mkFailure('duplicate_file_op', path, null, 'duplicate FileOp'));
+    state.i += 1;
+    return false;
+  }
+  state.seenPaths.add(path);
+  return true;
+}
+
+function parseAddFileOp(state: ParseState, line: string): void {
+  const path = line.slice('*** Add File: '.length).trim();
+  if (!claimPath(state, path, 'Add')) return;
+  state.i += 1;
+  const lines: string[] = [];
+  while (state.i < state.body.length && !(state.body[state.i] ?? '').startsWith('*** ')) {
+    const ln = state.body[state.i] ?? '';
+    if (ln === '') {
+      state.i += 1;
       continue;
     }
-    if (line.startsWith('*** ')) {
-      if (line.startsWith('*** Add File: ')) {
-        const path = line.slice('*** Add File: '.length).trim();
-        if (!isValidPath(path)) {
-          failures.push(mkFailure('invalid_path', path, null, 'invalid Add path'));
-          i += 1;
-          continue;
-        }
-        if (seenPaths.has(path)) {
-          failures.push(mkFailure('duplicate_file_op', path, null, 'duplicate FileOp'));
-          i += 1;
-          continue;
-        }
-        seenPaths.add(path);
-        i += 1;
-        const lines2: string[] = [];
-        while (i < body.length && !(body[i] ?? '').startsWith('*** ')) {
-          const ln = body[i] ?? '';
-          if (ln === '') {
-            i += 1;
-            continue;
-          }
-          if (ln.startsWith('+')) lines2.push(ln.slice(1));
-          else if (ln === ' ') lines2.push('');
-          else {
-            failures.push(
-              mkFailure(
-                'malformed_patch',
-                path,
-                null,
-                `expected + at line ${i}: ${ln.slice(0, 40)}`,
-              ),
-            );
-            break;
-          }
-          i += 1;
-        }
-        ops.push({ kind: 'add', path, lines: lines2 });
-      } else if (line.startsWith('*** Delete File: ')) {
-        const path = line.slice('*** Delete File: '.length).trim();
-        if (!isValidPath(path)) {
-          failures.push(mkFailure('invalid_path', path, null, 'invalid Delete path'));
-          i += 1;
-          continue;
-        }
-        if (seenPaths.has(path)) {
-          failures.push(mkFailure('duplicate_file_op', path, null, 'duplicate FileOp'));
-          i += 1;
-          continue;
-        }
-        seenPaths.add(path);
-        ops.push({ kind: 'delete', path });
-        i += 1;
-      } else if (line.startsWith('*** Update File: ')) {
-        const path = line.slice('*** Update File: '.length).trim();
-        if (!isValidPath(path)) {
-          failures.push(mkFailure('invalid_path', path, null, 'invalid Update path'));
-          i += 1;
-          continue;
-        }
-        if (seenPaths.has(path)) {
-          failures.push(mkFailure('duplicate_file_op', path, null, 'duplicate FileOp'));
-          i += 1;
-          continue;
-        }
-        seenPaths.add(path);
-        i += 1;
-        let moveTo: string | undefined;
-        if ((body[i] ?? '').startsWith('*** Move to: ')) {
-          moveTo = (body[i] ?? '').slice('*** Move to: '.length).trim();
-          if (!isValidPath(moveTo)) {
-            failures.push(mkFailure('invalid_path', moveTo, null, 'invalid Move to path'));
-            i += 1;
-            continue;
-          }
-          i += 1;
-        }
-        const hunks: Hunk[] = [];
-        let bad = false;
-        while (i < body.length && (body[i] ?? '').startsWith('@@')) {
-          i += 1;
-          const oldLines: string[] = [];
-          const newLines: string[] = [];
-          while (
-            i < body.length &&
-            !(body[i] ?? '').startsWith('@@') &&
-            !(body[i] ?? '').startsWith('*** ')
-          ) {
-            const ln = body[i] ?? '';
-            if (ln === '') {
-              i += 1;
-              continue;
-            }
-            const marker = ln[0];
-            const text = ln.slice(1);
-            if (marker === ' ') {
-              oldLines.push(text);
-              newLines.push(text);
-            } else if (marker === '-') oldLines.push(text);
-            else if (marker === '+') newLines.push(text);
-            else {
-              failures.push(
-                mkFailure(
-                  'malformed_patch',
-                  path,
-                  hunks.length,
-                  `invalid hunk line: ${ln.slice(0, 40)}`,
-                ),
-              );
-              bad = true;
-              break;
-            }
-            i += 1;
-          }
-          if (bad) break;
-          if (oldLines.length === 0 && newLines.length === 0) {
-            failures.push(mkFailure('malformed_patch', path, hunks.length, 'empty hunk'));
-          }
-          hunks.push({ oldLines, newLines });
-        }
-        if (bad) continue;
-        ops.push({ kind: 'update', path, ...(moveTo ? { moveTo } : {}), hunks });
-      } else {
-        failures.push(mkFailure('unknown_directive', null, null, line));
-        i += 1;
-      }
-    } else {
-      failures.push(
-        mkFailure('malformed_patch', null, null, `unexpected line: ${line.slice(0, 40)}`),
+    if (ln.startsWith('+')) lines.push(ln.slice(1));
+    else if (ln === ' ') lines.push('');
+    else {
+      state.failures.push(
+        mkFailure(
+          'malformed_patch',
+          path,
+          null,
+          `expected + at line ${state.i}: ${ln.slice(0, 40)}`,
+        ),
       );
-      i += 1;
+      break;
     }
+    state.i += 1;
   }
-  return { ops, failures };
+  state.ops.push({ kind: 'add', path, lines });
+}
+
+function parseDeleteFileOp(state: ParseState, line: string): void {
+  const path = line.slice('*** Delete File: '.length).trim();
+  if (!claimPath(state, path, 'Delete')) return;
+  state.ops.push({ kind: 'delete', path });
+  state.i += 1;
+}
+
+function parseUpdateFileOp(state: ParseState, line: string): void {
+  const path = line.slice('*** Update File: '.length).trim();
+  if (!claimPath(state, path, 'Update')) return;
+  state.i += 1;
+  const move = parseMoveTo(state);
+  if (!move.valid) return;
+  const hunks = parseHunks(state, path);
+  if (hunks === null) return;
+  state.ops.push({ kind: 'update', path, ...(move.moveTo ? { moveTo: move.moveTo } : {}), hunks });
+}
+
+// *** Move to: 是 Update File 的可选后继指令；路径非法时整个 FileOp 作废。
+function parseMoveTo(state: ParseState): MoveToResult {
+  const line = state.body[state.i] ?? '';
+  if (!line.startsWith('*** Move to: ')) return { valid: true };
+  const moveTo = line.slice('*** Move to: '.length).trim();
+  if (!isValidPath(moveTo)) {
+    state.failures.push(mkFailure('invalid_path', moveTo, null, 'invalid Move to path'));
+    state.i += 1;
+    return { valid: false };
+  }
+  state.i += 1;
+  return { valid: true, moveTo };
+}
+
+// 连续的 @@ 块；任一块 malformed 则返回 null，让上层放弃整个 Update File。
+function parseHunks(state: ParseState, path: string): Hunk[] | null {
+  const hunks: Hunk[] = [];
+  while (state.i < state.body.length && (state.body[state.i] ?? '').startsWith('@@')) {
+    state.i += 1;
+    const hunk = parseHunkBody(state, path, hunks.length);
+    if (hunk === null) return null;
+    if (hunk.oldLines.length === 0 && hunk.newLines.length === 0) {
+      state.failures.push(mkFailure('malformed_patch', path, hunks.length, 'empty hunk'));
+    }
+    hunks.push(hunk);
+  }
+  return hunks;
+}
+
+// ' ' 上下文同时进 old/new，'-' 只进 old，'+' 只进 new；其它行首字符为 malformed。
+function parseHunkBody(state: ParseState, path: string, hunkIndex: number): Hunk | null {
+  const oldLines: string[] = [];
+  const newLines: string[] = [];
+  while (
+    state.i < state.body.length &&
+    !(state.body[state.i] ?? '').startsWith('@@') &&
+    !(state.body[state.i] ?? '').startsWith('*** ')
+  ) {
+    const ln = state.body[state.i] ?? '';
+    if (ln === '') {
+      state.i += 1;
+      continue;
+    }
+    const marker = ln[0];
+    const text = ln.slice(1);
+    if (marker === ' ') {
+      oldLines.push(text);
+      newLines.push(text);
+    } else if (marker === '-') {
+      oldLines.push(text);
+    } else if (marker === '+') {
+      newLines.push(text);
+    } else {
+      state.failures.push(
+        mkFailure('malformed_patch', path, hunkIndex, `invalid hunk line: ${ln.slice(0, 40)}`),
+      );
+      return null;
+    }
+    state.i += 1;
+  }
+  return { oldLines, newLines };
 }
 
 function isValidPath(p: string): boolean {
@@ -343,9 +378,15 @@ interface OpResult {
   failure?: PatchFailure;
 }
 
+interface ApplyContext {
+  workspaceRoot: string;
+  dryRun: boolean;
+  readFiles: Set<string>;
+}
+
 export function applyPatch(
   parsed: ReturnType<typeof parsePatch>,
-  input: { workspaceRoot: string; dryRun: boolean; readFiles: Set<string> },
+  input: ApplyContext,
 ): { applied: PatchFileChange[]; failures: PatchFailure[] } {
   const applied: PatchFileChange[] = [];
   const failures = [...parsed.failures];
@@ -359,143 +400,168 @@ export function applyPatch(
   return { applied, failures };
 }
 
-function applyOp(
-  op: FileOp,
-  input: { workspaceRoot: string; dryRun: boolean; readFiles: Set<string> },
+function applyOp(op: FileOp, input: ApplyContext, failures: PatchFailure[]): OpResult {
+  // Update + Move to 时：op.path 才是要读取/校验的源文件，moveTo 只是写入目标
+  const absPath = resolve(input.workspaceRoot, op.path);
+  const destPath =
+    op.kind === 'update' && op.moveTo ? resolve(input.workspaceRoot, op.moveTo) : absPath;
+
+  if (op.kind === 'add') return applyAddOp(op, absPath, input);
+  if (op.kind === 'delete') return applyDeleteOp(op, absPath, input);
+  if (op.kind === 'update') return applyUpdateOp(op, absPath, destPath, input, failures);
+  return { ok: false, failure: mkFailure('malformed_patch', null, null, 'unknown op kind') };
+}
+
+function applyAddOp(op: AddOp, absPath: string, input: ApplyContext): OpResult {
+  if (existsSync(absPath)) {
+    return {
+      ok: false,
+      failure: mkFailure('add_target_exists', op.path, null, `target exists: ${absPath}`),
+    };
+  }
+  if (!input.dryRun) {
+    try {
+      mkdirSync(dirname(absPath), { recursive: true });
+      writeFileSync(absPath, op.lines.join('\n') + (op.lines.length > 0 ? '\n' : ''), 'utf-8');
+    } catch (e) {
+      return {
+        ok: false,
+        failure: mkFailure('apply_failed', op.path, null, (e as Error).message),
+      };
+    }
+  }
+  return {
+    ok: true,
+    change: {
+      path: op.path,
+      changeType: 'added',
+      hunks: 0,
+      additions: op.lines.length,
+      deletions: 0,
+    },
+  };
+}
+
+function applyDeleteOp(op: DeleteOp, absPath: string, input: ApplyContext): OpResult {
+  if (!existsSync(absPath)) {
+    return {
+      ok: false,
+      failure: mkFailure('delete_target_missing', op.path, null, `target missing: ${absPath}`),
+    };
+  }
+  if (!input.readFiles.has(absPath)) {
+    return {
+      ok: false,
+      failure: mkFailure('not_read_yet', op.path, null, 'must read_file first'),
+    };
+  }
+  if (!input.dryRun) {
+    try {
+      writeFileSync(absPath, '', 'utf-8');
+    } catch (e) {
+      return {
+        ok: false,
+        failure: mkFailure('apply_failed', op.path, null, (e as Error).message),
+      };
+    }
+  }
+  return {
+    ok: true,
+    change: { path: op.path, changeType: 'deleted', hunks: 0, additions: 0, deletions: 0 },
+  };
+}
+
+function applyUpdateOp(
+  op: UpdateOp,
+  absPath: string,
+  destPath: string,
+  input: ApplyContext,
   failures: PatchFailure[],
 ): OpResult {
-  const absPath = resolve(
-    input.workspaceRoot,
-    op.kind === 'update' && op.moveTo ? op.moveTo : op.path,
-  );
+  const blocked = checkUpdatePreconditions(op, absPath, destPath, input);
+  if (blocked !== null) return blocked;
 
-  if (op.kind === 'add') {
-    if (existsSync(absPath)) {
-      return {
-        ok: false,
-        failure: mkFailure('add_target_exists', op.path, null, `target exists: ${absPath}`),
-      };
-    }
-    if (!input.dryRun) {
-      try {
-        mkdirSync(dirname(absPath), { recursive: true });
-        writeFileSync(absPath, op.lines.join('\n') + (op.lines.length > 0 ? '\n' : ''), 'utf-8');
-      } catch (e) {
-        return {
-          ok: false,
-          failure: mkFailure('apply_failed', op.path, null, (e as Error).message),
-        };
-      }
-    }
+  const buf = readFileSync(absPath, 'utf-8');
+  if (buf.includes('\u0000')) {
+    return { ok: false, failure: mkFailure('binary_target', op.path, null, 'binary file') };
+  }
+  // 行尾保留：CRLF 文件按 \r?\n 拆行（hunk 文本本身不含行尾），回写时沿用原文件的 EOL
+  const eol = buf.includes('\r\n') ? '\r\n' : '\n';
+  const result = applyHunks(buf.split(/\r?\n/), op.hunks, op.path, failures);
+  if (!result.ok || !result.lines) {
     return {
-      ok: true,
-      change: {
-        path: op.path,
-        changeType: 'added',
-        hunks: 0,
-        additions: op.lines.length,
-        deletions: 0,
-      },
+      ok: false,
+      failure: result.failure ?? mkFailure('apply_failed', op.path, null, 'hunks failed'),
     };
   }
+  if (!input.dryRun) {
+    const message = writeUpdatedContent(absPath, destPath, result.lines.join(eol));
+    if (message !== null) {
+      return { ok: false, failure: mkFailure('apply_failed', op.path, null, message) };
+    }
+  }
+  return { ok: true, change: buildUpdateChange(op) };
+}
 
-  if (op.kind === 'delete') {
-    if (!existsSync(absPath)) {
-      return {
-        ok: false,
-        failure: mkFailure('delete_target_missing', op.path, null, `target missing: ${absPath}`),
-      };
-    }
-    if (!input.readFiles.has(absPath)) {
-      return {
-        ok: false,
-        failure: mkFailure('not_read_yet', op.path, null, 'must read_file first'),
-      };
-    }
-    if (!input.dryRun) {
-      try {
-        writeFileSync(absPath, '', 'utf-8');
-      } catch (e) {
-        return {
-          ok: false,
-          failure: mkFailure('apply_failed', op.path, null, (e as Error).message),
-        };
-      }
-    }
+function checkUpdatePreconditions(
+  op: UpdateOp,
+  absPath: string,
+  destPath: string,
+  input: ApplyContext,
+): OpResult | null {
+  if (!existsSync(absPath)) {
     return {
-      ok: true,
-      change: { path: op.path, changeType: 'deleted', hunks: 0, additions: 0, deletions: 0 },
+      ok: false,
+      failure: mkFailure('update_target_missing', op.path, null, 'target missing'),
     };
   }
-
-  if (op.kind === 'update') {
-    if (!existsSync(absPath)) {
-      return {
-        ok: false,
-        failure: mkFailure('update_target_missing', op.path, null, 'target missing'),
-      };
-    }
-    if (!input.readFiles.has(absPath)) {
-      return {
-        ok: false,
-        failure: mkFailure('not_read_yet', op.path, null, 'must read_file first'),
-      };
-    }
-    if (
-      op.moveTo &&
-      existsSync(resolve(input.workspaceRoot, op.moveTo)) &&
-      resolve(input.workspaceRoot, op.moveTo) !== absPath
-    ) {
-      return {
-        ok: false,
-        failure: mkFailure('move_target_exists', op.moveTo, null, 'move target exists'),
-      };
-    }
-    const buf = readFileSync(absPath, 'utf-8');
-    const lines = buf.split('\n');
-    if (buf.includes('\u0000')) {
-      return { ok: false, failure: mkFailure('binary_target', op.path, null, 'binary file') };
-    }
-    const result = applyHunks(lines, op.hunks, op.path, failures);
-    if (!result.ok || !result.lines) {
-      return {
-        ok: false,
-        failure: result.failure ?? mkFailure('apply_failed', op.path, null, 'hunks failed'),
-      };
-    }
-    if (!input.dryRun) {
-      try {
-        writeFileSync(absPath, result.lines.join('\n'), 'utf-8');
-        if (op.moveTo) {
-          writeFileSync(resolve(input.workspaceRoot, op.moveTo), result.lines.join('\n'), 'utf-8');
-        }
-      } catch (e) {
-        return {
-          ok: false,
-          failure: mkFailure('apply_failed', op.path, null, (e as Error).message),
-        };
-      }
-    }
-    let adds = 0,
-      dels = 0;
-    for (const h of op.hunks) {
-      adds += h.newLines.length;
-      dels += h.oldLines.length;
-    }
+  if (!input.readFiles.has(absPath)) {
     return {
-      ok: true,
-      change: {
-        path: op.moveTo ?? op.path,
-        changeType: op.moveTo ? 'renamed' : 'modified',
-        ...(op.moveTo ? { previousPath: op.path } : {}),
-        hunks: op.hunks.length,
-        additions: adds,
-        deletions: dels,
-      },
+      ok: false,
+      failure: mkFailure('not_read_yet', op.path, null, 'must read_file first'),
     };
   }
+  if (op.moveTo && destPath !== absPath && existsSync(destPath)) {
+    return {
+      ok: false,
+      failure: mkFailure('move_target_exists', op.moveTo, null, 'move target exists'),
+    };
+  }
+  return null;
+}
 
-  return { ok: false, failure: mkFailure('malformed_patch', null, null, 'unknown op kind') };
+// 落盘：destPath 与 absPath 不同即视为重命名（写新文件 + 删旧文件）。
+// 返回 null 表示成功，否则返回底层错误信息。
+function writeUpdatedContent(absPath: string, destPath: string, content: string): string | null {
+  try {
+    if (destPath !== absPath) {
+      mkdirSync(dirname(destPath), { recursive: true });
+      writeFileSync(destPath, content, 'utf-8');
+      unlinkSync(absPath);
+    } else {
+      writeFileSync(absPath, content, 'utf-8');
+    }
+    return null;
+  } catch (e) {
+    return (e as Error).message;
+  }
+}
+
+function buildUpdateChange(op: UpdateOp): PatchFileChange {
+  let adds = 0;
+  let dels = 0;
+  for (const h of op.hunks) {
+    adds += h.newLines.length;
+    dels += h.oldLines.length;
+  }
+  return {
+    path: op.moveTo ?? op.path,
+    changeType: op.moveTo ? 'renamed' : 'modified',
+    ...(op.moveTo ? { previousPath: op.path } : {}),
+    hunks: op.hunks.length,
+    additions: adds,
+    deletions: dels,
+  };
 }
 
 function applyHunks(
@@ -550,20 +616,19 @@ function findHunkContext(lines: string[], from: number, ctx: string[]): number {
   let firstHit = -1;
   let count = 0;
   for (let i = from; i <= lines.length - ctx.length; i += 1) {
-    let match = true;
-    for (let j = 0; j < ctx.length; j += 1) {
-      if ((lines[i + j] ?? '') !== ctx[j]) {
-        match = false;
-        break;
-      }
-    }
-    if (match) {
-      if (firstHit === -1) firstHit = i;
-      count += 1;
-      if (count > 1) return -2;
-    }
+    if (!matchesContextAt(lines, i, ctx)) continue;
+    if (firstHit === -1) firstHit = i;
+    count += 1;
+    if (count > 1) return -2;
   }
   return firstHit;
+}
+
+function matchesContextAt(lines: string[], start: number, ctx: string[]): boolean {
+  for (let j = 0; j < ctx.length; j += 1) {
+    if ((lines[start + j] ?? '') !== ctx[j]) return false;
+  }
+  return true;
 }
 
 function suggestHunk(

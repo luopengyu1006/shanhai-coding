@@ -44,96 +44,33 @@ const DEFAULT_INLINE_THRESHOLD = 2048;
 const DEFAULT_MAX_L2_COUNT = 8;
 const DEFAULT_PROTECT_TURNS = 3;
 
-export async function healOverflow(input: HealerInput): Promise<HealerResult> {
-  const inlineThreshold = input.inlineThreshold ?? DEFAULT_INLINE_THRESHOLD;
-  const protect = input.protectRecentTurns ?? DEFAULT_PROTECT_TURNS;
-  let messages = input.messages.slice();
-  let externalized = 0;
-  let compacted = 0;
-  let subagentSummary: string | null = null;
-
-  const startLen = messages.length;
-
-  if (input.notifyUser) await input.notifyUser('正在自愈上下文溢出：步骤 1 应急外部化');
-
-  const step1 = await step1Externalize(messages, inlineThreshold, input.artifactize);
-  if (step1.changed > 0) {
-    externalized = step1.changed;
-    messages = step1.messages;
-    if (isValidOpenAiSequence(messages)) {
-      return {
-        ok: true,
-        step: 1,
-        messages,
-        externalized,
-        compacted,
-        subagentSummary: null,
-        failedReason: null,
-      };
-    }
-  }
-
-  if (input.notifyUser) await input.notifyUser('步骤 2 应急压缩');
-
-  const step2 = await step2Compact(
+function healOk(
+  step: HealerStep,
+  messages: Message[],
+  externalized: number,
+  compacted: number,
+  subagentSummary: string | null,
+): HealerResult {
+  return {
+    ok: true,
+    step,
     messages,
-    input.summarizer,
-    protect,
-    input.maxL2Count ?? DEFAULT_MAX_L2_COUNT,
-  );
-  compacted = step2.compacted;
-  messages = step2.messages;
-  if (step2.ok && isValidOpenAiSequence(messages)) {
-    return {
-      ok: true,
-      step: 2,
-      messages,
-      externalized,
-      compacted,
-      subagentSummary: null,
-      failedReason: null,
-    };
-  }
+    externalized,
+    compacted,
+    subagentSummary,
+    failedReason: null,
+  };
+}
 
-  if (input.notifyUser) await input.notifyUser('步骤 3 硬截断（保留首条用户消息 + 最近 2 轮）');
-
-  const step3 = step3HardTruncate(messages, 2);
-  messages = step3.messages;
-  // 若硬截断没有实际丢弃任何消息，上下文并未变小，重试必然再次溢出 → 视为未恢复
-  if (
-    step3.dropped > 0 &&
-    checkInvariants({ messages, protectRecentTurns: protect }).ok &&
-    isValidOpenAiSequence(messages)
-  ) {
-    return {
-      ok: true,
-      step: 3,
-      messages,
-      externalized,
-      compacted,
-      subagentSummary: null,
-      failedReason: null,
-    };
-  }
-
-  if (input.notifyUser) await input.notifyUser('步骤 4 派生子 Agent 承接当前子任务');
-
-  if (input.spawnSubagent) {
-    const r = await input.spawnSubagent(`任务过大，承接父上下文 ${startLen} 条消息`);
-    subagentSummary = r.summary;
-    if (input.notifyUser) await input.notifyUser(`子 Agent 已就绪，summary=${subagentSummary}`);
-    return {
-      ok: true,
-      step: 4,
-      messages,
-      externalized,
-      compacted,
-      subagentSummary,
-      failedReason: null,
-    };
-  }
-
-  if (input.notifyUser) await input.notifyUser('步骤 5 写入长期记忆并失败');
+async function step5Fail(
+  input: HealerInput,
+  notify: (msg: string) => Promise<void>,
+  messages: Message[],
+  externalized: number,
+  compacted: number,
+  startLen: number,
+): Promise<HealerResult> {
+  await notify('步骤 5 写入长期记忆并失败');
   const note = `context_overflow ${input.trigger} messages=${startLen}`;
   if (input.persistLongTerm) await input.persistLongTerm(note);
   if (input.fail) await input.fail('任务过大，建议拆分或新建会话');
@@ -149,6 +86,108 @@ export async function healOverflow(input: HealerInput): Promise<HealerResult> {
   };
 }
 
+export async function healOverflow(input: HealerInput): Promise<HealerResult> {
+  const inlineThreshold = input.inlineThreshold ?? DEFAULT_INLINE_THRESHOLD;
+  const protect = input.protectRecentTurns ?? DEFAULT_PROTECT_TURNS;
+  let messages = input.messages.slice();
+  let externalized = 0;
+  let compacted = 0;
+
+  const startLen = messages.length;
+  const notify = async (msg: string): Promise<void> => {
+    if (input.notifyUser) await input.notifyUser(msg);
+  };
+
+  await notify('正在自愈上下文溢出：步骤 1 应急外部化');
+
+  const step1 = await step1Externalize(messages, inlineThreshold, input.artifactize);
+  if (step1.changed > 0) {
+    externalized = step1.changed;
+    messages = step1.messages;
+    if (isValidOpenAiSequence(messages)) {
+      return healOk(1, messages, externalized, compacted, null);
+    }
+  }
+
+  await notify('步骤 2 应急压缩');
+
+  const step2 = await step2Compact(
+    messages,
+    input.summarizer,
+    protect,
+    input.maxL2Count ?? DEFAULT_MAX_L2_COUNT,
+  );
+  compacted = step2.compacted;
+  messages = step2.messages;
+  if (step2.ok && isValidOpenAiSequence(messages)) {
+    return healOk(2, messages, externalized, compacted, null);
+  }
+
+  await notify('步骤 3 硬截断（保留首条用户消息 + 最近 2 轮）');
+
+  const step3 = step3HardTruncate(messages, 2);
+  messages = step3.messages;
+  // 若硬截断没有实际丢弃任何消息，上下文并未变小，重试必然再次溢出 → 视为未恢复
+  if (
+    step3.dropped > 0 &&
+    checkInvariants({ messages, protectRecentTurns: protect }).ok &&
+    isValidOpenAiSequence(messages)
+  ) {
+    return healOk(3, messages, externalized, compacted, null);
+  }
+
+  await notify('步骤 4 派生子 Agent 承接当前子任务');
+
+  if (input.spawnSubagent) {
+    const r = await input.spawnSubagent(`任务过大，承接父上下文 ${startLen} 条消息`);
+    const subagentSummary = r.summary;
+    await notify(`子 Agent 已就绪，summary=${subagentSummary}`);
+    return healOk(4, messages, externalized, compacted, subagentSummary);
+  }
+
+  return step5Fail(input, notify, messages, externalized, compacted, startLen);
+}
+
+async function externalizePart(
+  part: ContentPart,
+  threshold: number,
+  artifactize?: HealerInput['artifactize'],
+): Promise<{ part: ContentPart; externalized: boolean }> {
+  if (part.type === 'tool_result' && part.content.kind === 'inline') {
+    const text = part.content.text;
+    if (text.length > threshold) {
+      // SPEC §6.6 Step 1 为无条件动作：未提供外部存储回调时，本地生成 artifactId 兜底
+      const stored = artifactize ? await artifactize(text) : null;
+      return {
+        part: {
+          type: 'artifact_ref',
+          artifactId: stored ? asArtifactId(stored.artifactId) : newArtifactId(),
+          summary: text.slice(0, 200),
+          bytes: text.length,
+          preview: text.slice(0, 200),
+        },
+        externalized: true,
+      };
+    }
+  }
+  return { part, externalized: false };
+}
+
+async function externalizeToolMessage(
+  m: Message,
+  threshold: number,
+  artifactize?: HealerInput['artifactize'],
+): Promise<{ message: Message; changed: number }> {
+  let changed = 0;
+  const parts: ContentPart[] = [];
+  for (const part of m.parts as ContentPart[]) {
+    const r = await externalizePart(part, threshold, artifactize);
+    if (r.externalized) changed += 1;
+    parts.push(r.part);
+  }
+  return { message: { ...m, parts }, changed };
+}
+
 async function step1Externalize(
   messages: Message[],
   threshold: number,
@@ -161,27 +200,9 @@ async function step1Externalize(
       next.push(m);
       continue;
     }
-    const parts: ContentPart[] = [];
-    for (const part of m.parts as ContentPart[]) {
-      if (part.type === 'tool_result' && part.content.kind === 'inline') {
-        const text = part.content.text;
-        if (text.length > threshold) {
-          changed += 1;
-          // SPEC §6.6 Step 1 为无条件动作：未提供外部存储回调时，本地生成 artifactId 兜底
-          const stored = artifactize ? await artifactize(text) : null;
-          parts.push({
-            type: 'artifact_ref',
-            artifactId: stored ? asArtifactId(stored.artifactId) : newArtifactId(),
-            summary: text.slice(0, 200),
-            bytes: text.length,
-            preview: text.slice(0, 200),
-          });
-          continue;
-        }
-      }
-      parts.push(part);
-    }
-    next.push({ ...m, parts });
+    const r = await externalizeToolMessage(m, threshold, artifactize);
+    changed += r.changed;
+    next.push(r.message);
   }
   return { changed, messages: next };
 }

@@ -43,10 +43,14 @@ describe('SymbolIndexer (M2-10)', () => {
     const r = await idx.indexFile(target);
     expect(r).toBeGreaterThan(0);
     const after = writer.total();
-    expect(after).not.toBe(before);
+    // 重建是「替换」而非「累积」：a.ts 前后都只贡献 2 个符号（alpha/Beta → alphaV2/BetaV2），
+    //   所以总数不变才是正确结果；旧符号必须被 deleteSymbolsByFile 清干净（无幽灵残留）。
+    expect(after).toBe(before);
     const names = writer.listSymbols('p').map((s) => s.name);
     expect(names).toContain('alphaV2');
     expect(names).toContain('BetaV2');
+    expect(names).not.toContain('alpha');
+    expect(names).not.toContain('Beta');
   });
 
   it('removeFile clears symbols and cache', async () => {

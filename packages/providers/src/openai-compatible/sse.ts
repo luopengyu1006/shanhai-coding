@@ -46,77 +46,129 @@ export function parseSseLine({ rawLine, state }: ParseSseChunkInput): ParseSseCh
   const out: LlmStreamChunk[] = [];
   if (rawLine.length === 0) return { chunks: out };
 
-  let payload = rawLine;
-  if (payload.startsWith('data:')) payload = payload.slice(5).trimStart();
+  const payload = stripDataPrefix(rawLine);
   if (payload === '[DONE]') {
     if (state.finishReason == null) state.finishReason = 'stop';
     return { chunks: out };
   }
-  let json: Record<string, unknown>;
-  try {
-    json = JSON.parse(payload) as Record<string, unknown>;
-  } catch {
-    return { chunks: out };
+  const json = tryParseJson(payload);
+  if (json === null) return { chunks: out };
+
+  for (const choice of choicesOf(json)) {
+    out.push(...parseChoice(choice, state));
   }
-
-  const choices = (json['choices'] as Array<Record<string, unknown>> | undefined) ?? [];
-  for (const choice of choices) {
-    const delta = (choice['delta'] as Record<string, unknown> | undefined) ?? {};
-    const message = (choice['message'] as Record<string, unknown> | undefined) ?? {};
-
-    const content =
-      (delta['content'] as string | undefined) ?? (message['content'] as string | undefined);
-    if (typeof content === 'string' && content.length > 0) {
-      state.textBuf += content;
-      out.push({ type: 'text_delta', text: content });
-    }
-
-    const reasoning =
-      (delta['reasoning_content'] as string | undefined) ??
-      (delta['reasoning'] as string | undefined) ??
-      (message['reasoning_content'] as string | undefined);
-    if (typeof reasoning === 'string' && reasoning.length > 0) {
-      state.reasoningBuf += reasoning;
-      out.push({ type: 'reasoning_delta', text: reasoning });
-    }
-
-    const deltaToolCalls =
-      (delta['tool_calls'] as Array<Record<string, unknown>> | undefined) ?? [];
-    for (const tcall of deltaToolCalls) {
-      const rawIndex = typeof tcall['index'] === 'number' ? (tcall['index'] as number) : 0;
-      let acc = state.tools.get(rawIndex);
-      if (!acc) {
-        acc = { id: null, name: null, argsBuffer: '' };
-        state.tools.set(rawIndex, acc);
-      }
-      if (typeof tcall['id'] === 'string' && tcall['id']) {
-        acc.id = tcall['id'] as string;
-      }
-      if (typeof tcall['function'] === 'object' && tcall['function'] != null) {
-        const fn = tcall['function'] as Record<string, unknown>;
-        if (typeof fn['name'] === 'string' && fn['name']) acc.name = fn['name'] as string;
-        if (typeof fn['arguments'] === 'string') acc.argsBuffer += fn['arguments'] as string;
-      }
-      out.push({
-        type: 'tool_call_delta',
-        index: rawIndex,
-        ...(acc.id != null ? { id: asToolCallId(acc.id) } : {}),
-        ...(acc.name != null ? { name: acc.name } : {}),
-        ...(acc.argsBuffer ? { argsJsonFragment: acc.argsBuffer } : {}),
-      });
-    }
-
-    if (typeof choice['finish_reason'] === 'string' && choice['finish_reason']) {
-      state.finishReason = choice['finish_reason'] as string;
-    }
-  }
-
-  const usage = json['usage'];
-  if (usage && typeof usage === 'object') {
-    state.usageBuf = usage;
-  }
+  captureUsage(json, state);
 
   return { chunks: out };
+}
+
+function stripDataPrefix(rawLine: string): string {
+  if (!rawLine.startsWith('data:')) return rawLine;
+  return rawLine.slice(5).trimStart();
+}
+
+function tryParseJson(payload: string): Record<string, unknown> | null {
+  try {
+    return JSON.parse(payload) as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+}
+
+function choicesOf(json: Record<string, unknown>): Array<Record<string, unknown>> {
+  return (json['choices'] as Array<Record<string, unknown>> | undefined) ?? [];
+}
+
+function captureUsage(json: Record<string, unknown>, state: SseAccumulatorState): void {
+  const usage = json['usage'];
+  if (usage && typeof usage === 'object') state.usageBuf = usage;
+}
+
+function parseChoice(
+  choice: Record<string, unknown>,
+  state: SseAccumulatorState,
+): LlmStreamChunk[] {
+  const out: LlmStreamChunk[] = [];
+  const delta = (choice['delta'] as Record<string, unknown> | undefined) ?? {};
+  const message = (choice['message'] as Record<string, unknown> | undefined) ?? {};
+
+  const content =
+    (delta['content'] as string | undefined) ?? (message['content'] as string | undefined);
+  if (typeof content === 'string' && content.length > 0) {
+    state.textBuf += content;
+    out.push({ type: 'text_delta', text: content });
+  }
+
+  const reasoning = pickReasoning(delta, message);
+  if (typeof reasoning === 'string' && reasoning.length > 0) {
+    state.reasoningBuf += reasoning;
+    out.push({ type: 'reasoning_delta', text: reasoning });
+  }
+
+  out.push(...parseToolCalls(delta, state));
+
+  const finishReason = choice['finish_reason'];
+  if (typeof finishReason === 'string' && finishReason) state.finishReason = finishReason;
+
+  return out;
+}
+
+function pickReasoning(
+  delta: Record<string, unknown>,
+  message: Record<string, unknown>,
+): string | undefined {
+  return (
+    (delta['reasoning_content'] as string | undefined) ??
+    (delta['reasoning'] as string | undefined) ??
+    (message['reasoning_content'] as string | undefined)
+  );
+}
+
+function parseToolCalls(
+  delta: Record<string, unknown>,
+  state: SseAccumulatorState,
+): LlmStreamChunk[] {
+  const deltaToolCalls = (delta['tool_calls'] as Array<Record<string, unknown>> | undefined) ?? [];
+  return deltaToolCalls.map((tcall) => applyToolCallDelta(tcall, state));
+}
+
+function applyToolCallDelta(
+  tcall: Record<string, unknown>,
+  state: SseAccumulatorState,
+): LlmStreamChunk {
+  const rawIndex = typeof tcall['index'] === 'number' ? (tcall['index'] as number) : 0;
+  const acc = ensureAccumulator(state, rawIndex);
+  mergeToolCallFields(acc, tcall);
+  return {
+    type: 'tool_call_delta',
+    index: rawIndex,
+    ...(acc.id != null ? { id: asToolCallId(acc.id) } : {}),
+    ...(acc.name != null ? { name: acc.name } : {}),
+    ...(acc.argsBuffer ? { argsJsonFragment: acc.argsBuffer } : {}),
+  };
+}
+
+function ensureAccumulator(state: SseAccumulatorState, index: number): SseToolCallAccumulator {
+  const existing = state.tools.get(index);
+  if (existing) return existing;
+  const acc: SseToolCallAccumulator = { id: null, name: null, argsBuffer: '' };
+  state.tools.set(index, acc);
+  return acc;
+}
+
+function mergeToolCallFields(acc: SseToolCallAccumulator, tcall: Record<string, unknown>): void {
+  const id = tcall['id'];
+  if (typeof id === 'string' && id) acc.id = id;
+  const fn = tcall['function'];
+  if (typeof fn !== 'object' || fn == null) return;
+  mergeFunctionFields(acc, fn as Record<string, unknown>);
+}
+
+function mergeFunctionFields(acc: SseToolCallAccumulator, fn: Record<string, unknown>): void {
+  const name = fn['name'];
+  const args = fn['arguments'];
+  if (typeof name === 'string' && name) acc.name = name;
+  if (typeof args === 'string') acc.argsBuffer += args;
 }
 
 export function finalizeAccumulator(

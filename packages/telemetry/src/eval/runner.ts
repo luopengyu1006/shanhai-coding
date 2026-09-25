@@ -316,132 +316,175 @@ export async function runEval(opts: EvalRunnerOptions): Promise<EvalReport[]> {
 
     for (const fx of fixtures) {
       for (const c of fx.cases) {
-        const start = Date.now();
-        const errors: string[] = [];
-        const sessionId = asSessionId(`eval_${c.id}`);
-        sessionRepo.create({
-          id: sessionId,
-          workspaceRoot: '/tmp',
-          projectKey: 'eval',
-          profileId: asProviderId('mock'),
-          budget: {
-            maxTokensPerRun: null,
-            maxCostUsdPerRun: null,
-            maxTokensPerSession: null,
-            maxCostUsdPerSession: null,
-            maxToolCallsPerRun: null,
-            maxWallClockMsPerRun: null,
-            onExceed: 'warn',
-          },
-        });
-
-        const mockSteps = c.steps.map((s) => {
-          if (s.kind === 'text') return { kind: 'text' as const, text: s.text ?? '' };
-          if (s.kind === 'finish') {
-            return {
-              kind: 'tool_calls' as const,
-              calls: [
-                {
-                  id: 'finish_1',
-                  name: 'finish_run',
-                  args: {
-                    summary: s.reason === 'error' ? 'error' : 'done',
-                    reason: s.reason ?? 'success',
-                  },
-                },
-              ],
-            };
-          }
-          return {
-            kind: 'tool_calls' as const,
-            calls: (s.calls ?? []).map((c) => ({ id: c.id, name: c.name, args: c.args })),
-          };
-        });
-        const provider = opts.provider
-          ? opts.provider({ id: c.id, steps: mockSteps })
-          : new MockProvider({ scenario: { id: c.id, steps: mockSteps } });
-
-        const toolRegistry = new ToolRegistry();
-        toolRegistry.register(readFileTool as never);
-        toolRegistry.register(writeFileTool as never);
-        // OrchestratorDeps.tools 契约是 ReadonlyMap<name, Tool>；
-        //   直接传 all() 数组会让 tool_execute 阶段 this.deps.tools.get() 抛 TypeError
-        const tools = new Map(toolRegistry.all().map((t) => [t.manifest.name, t] as const));
-
-        const pipeline = new ToolPipeline({
-          authorize: {
-            async authorize() {
-              return { allowed: true };
-            },
-          },
-          snapshot: makeNoopSnapshot(),
-        });
-
-        const orchestrator = new Orchestrator({
-          eventStore,
-          tools,
-          pipeline,
-          snapshot: makeNoopSnapshot(),
-          chat: (req) =>
-            provider.chatStream({
-              role: 'executor',
-              messages: [],
-              meta: req.meta,
-            }),
-          now: () => '2026-09-23T10:00:00.000Z',
-          stateOf: async () => 'await_input',
-          publish: () => undefined,
-        });
-
-        let finalText = '';
-        const observedTools: string[] = [];
-        orchestrator.subscribe(sessionId, (ev: AgentEvent) => {
-          if (ev.kind === 'text.delta') finalText += ev.text;
-          if (ev.kind === 'tool.call.started') observedTools.push(ev.name);
-        });
-
-        const handle = await orchestrator.start({ sessionId, trigger: 'user' });
-        await handle.done;
-        const state = orchestrator.getState(sessionId);
-
-        if (c.expect.finalTextContains && !finalText.includes(c.expect.finalTextContains)) {
-          errors.push(
-            `expected text to contain "${c.expect.finalTextContains}" but got "${finalText}"`,
-          );
-        }
-        if (c.expect.toolCalls) {
-          for (const expected of c.expect.toolCalls) {
-            if (!observedTools.includes(expected)) errors.push(`expected tool call ${expected}`);
-          }
-        }
-        if (c.expect.finishState && state !== c.expect.finishState) {
-          errors.push(`expected finishState=${c.expect.finishState}, got ${state}`);
-        }
-
-        reports.push({
-          caseId: c.id,
-          category: c.category,
-          passed: errors.length === 0,
-          description: c.description,
-          actual: {
-            finalTextContains: c.expect.finalTextContains
-              ? finalText.includes(c.expect.finalTextContains)
-                ? c.expect.finalTextContains
-                : null
-              : null,
-            toolCalls: observedTools,
-            finishState: state,
-            durationMs: Date.now() - start,
-          },
-          errors,
-        });
-        void emptyUsage();
+        reports.push(await runEvalCase(opts, c, sessionRepo, eventStore));
       }
     }
     return reports;
   } finally {
     closeDb(db);
   }
+}
+
+interface ObservedRun {
+  finalText: string;
+  tools: string[];
+}
+
+type EvalMockStep =
+  | { kind: 'text'; text: string }
+  | { kind: 'tool_calls'; calls: Array<{ id: string; name: string; args: unknown }> };
+
+async function runEvalCase(
+  opts: EvalRunnerOptions,
+  c: EvalCase,
+  sessionRepo: SessionRepository,
+  eventStore: EventStore,
+): Promise<EvalReport> {
+  const start = Date.now();
+  const sessionId = asSessionId(`eval_${c.id}`);
+  sessionRepo.create({
+    id: sessionId,
+    workspaceRoot: '/tmp',
+    projectKey: 'eval',
+    profileId: asProviderId('mock'),
+    budget: {
+      maxTokensPerRun: null,
+      maxCostUsdPerRun: null,
+      maxTokensPerSession: null,
+      maxCostUsdPerSession: null,
+      maxToolCallsPerRun: null,
+      maxWallClockMsPerRun: null,
+      onExceed: 'warn',
+    },
+  });
+
+  const mockSteps = c.steps.map(toMockStep);
+  const provider = opts.provider
+    ? opts.provider({ id: c.id, steps: mockSteps })
+    : new MockProvider({ scenario: { id: c.id, steps: mockSteps } });
+
+  const toolRegistry = new ToolRegistry();
+  toolRegistry.register(readFileTool as never);
+  toolRegistry.register(writeFileTool as never);
+  // OrchestratorDeps.tools 契约是 ReadonlyMap<name, Tool>；
+  //   直接传 all() 数组会让 tool_execute 阶段 this.deps.tools.get() 抛 TypeError
+  const tools = new Map(toolRegistry.all().map((t) => [t.manifest.name, t] as const));
+
+  const pipeline = new ToolPipeline({
+    authorize: {
+      async authorize() {
+        return { allowed: true };
+      },
+    },
+    snapshot: makeNoopSnapshot(),
+  });
+
+  const orchestrator = new Orchestrator({
+    eventStore,
+    tools,
+    pipeline,
+    snapshot: makeNoopSnapshot(),
+    chat: (req) =>
+      provider.chatStream({
+        role: 'executor',
+        messages: [],
+        meta: req.meta,
+      }),
+    now: () => '2026-09-23T10:00:00.000Z',
+    stateOf: async () => 'await_input',
+    publish: () => undefined,
+  });
+
+  const observed: ObservedRun = { finalText: '', tools: [] };
+  orchestrator.subscribe(sessionId, (ev: AgentEvent) => recordEvent(observed, ev));
+
+  const handle = await orchestrator.start({ sessionId, trigger: 'user' });
+  await handle.done;
+  const state = orchestrator.getState(sessionId);
+
+  const errors = collectExpectationErrors(c, observed.finalText, observed.tools, state);
+  const report = buildEvalReport(
+    c,
+    observed.finalText,
+    observed.tools,
+    state,
+    errors,
+    Date.now() - start,
+  );
+  void emptyUsage();
+  return report;
+}
+
+function toMockStep(s: EvalCase['steps'][number]): EvalMockStep {
+  if (s.kind === 'text') return { kind: 'text', text: s.text ?? '' };
+  if (s.kind === 'finish') return { kind: 'tool_calls', calls: [finishRunCall(s.reason)] };
+  return {
+    kind: 'tool_calls',
+    calls: (s.calls ?? []).map((c) => ({ id: c.id, name: c.name, args: c.args })),
+  };
+}
+
+function finishRunCall(reason: 'success' | 'error' | undefined): {
+  id: string;
+  name: string;
+  args: { summary: string; reason: 'success' | 'error' };
+} {
+  return {
+    id: 'finish_1',
+    name: 'finish_run',
+    args: {
+      summary: reason === 'error' ? 'error' : 'done',
+      reason: reason ?? 'success',
+    },
+  };
+}
+
+function recordEvent(observed: ObservedRun, ev: AgentEvent): void {
+  if (ev.kind === 'text.delta') observed.finalText += ev.text;
+  if (ev.kind === 'tool.call.started') observed.tools.push(ev.name);
+}
+
+function collectExpectationErrors(
+  c: EvalCase,
+  finalText: string,
+  observedTools: readonly string[],
+  state: string,
+): string[] {
+  const errors: string[] = [];
+  if (c.expect.finalTextContains && !finalText.includes(c.expect.finalTextContains)) {
+    errors.push(`expected text to contain "${c.expect.finalTextContains}" but got "${finalText}"`);
+  }
+  for (const expected of c.expect.toolCalls ?? []) {
+    if (!observedTools.includes(expected)) errors.push(`expected tool call ${expected}`);
+  }
+  if (c.expect.finishState && state !== c.expect.finishState) {
+    errors.push(`expected finishState=${c.expect.finishState}, got ${state}`);
+  }
+  return errors;
+}
+
+function buildEvalReport(
+  c: EvalCase,
+  finalText: string,
+  observedTools: string[],
+  state: string,
+  errors: string[],
+  durationMs: number,
+): EvalReport {
+  const expected = c.expect.finalTextContains;
+  return {
+    caseId: c.id,
+    category: c.category,
+    passed: errors.length === 0,
+    description: c.description,
+    actual: {
+      finalTextContains: expected && finalText.includes(expected) ? expected : null,
+      toolCalls: observedTools,
+      finishState: state,
+      durationMs,
+    },
+    errors,
+  };
 }
 
 export async function loadFixturesFromDir(dir: string): Promise<EvalFixture[]> {

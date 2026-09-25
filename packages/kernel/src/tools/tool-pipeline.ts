@@ -80,6 +80,45 @@ export class ToolPipeline {
       args: input.args as Record<string, unknown>,
     };
 
+    const denied = await this.checkPermission(input, detail, start);
+    if (denied) return denied;
+
+    if (input.ctx.signal.aborted) return this.abort(input, start);
+
+    const snapshotId = await this.capturePreSnapshot(input);
+
+    if (this.opts.hooks?.before) {
+      await this.opts.hooks.before(input.ctx, input.args);
+    }
+
+    const executed = await this.executeTool(input, start);
+    if (!executed.ok) return executed.output;
+    const result = executed.value;
+
+    if (result === ABORTED) {
+      return this.abort(input, start);
+    }
+    if (this.opts.hooks?.after) {
+      await this.opts.hooks.after(input.ctx, result);
+    }
+
+    // M1-11 Tool 协议：run/execute 返回 ToolResult 信封（{ok,value} | {ok:false,error}）
+    const unwrapped = unwrapToolResult(result);
+    if (!unwrapped.ok) {
+      return this.fail(input, 'E_TOOL_EXECUTION', unwrapped.message, start, 'failed');
+    }
+    const value = unwrapped.value;
+
+    const artifactRef = await this.externalizeValue(input, value);
+
+    return this.successOutput(input, value, artifactRef, snapshotId, start);
+  }
+
+  private async checkPermission(
+    input: PipelineInput,
+    detail: PermissionDetail,
+    start: number,
+  ): Promise<PipelineOutput | null> {
     const authResult = await this.opts.authorize.authorize({ detail });
     if (authResult.allowed === false) {
       return this.fail(input, 'E_PERMISSION_DENIED', authResult.reason, start, 'denied');
@@ -99,28 +138,34 @@ export class ToolPipeline {
         return this.fail(input, 'E_PERMISSION_DENIED', 'denied by user', start, 'denied');
       }
     }
+    return null;
+  }
 
-    if (input.ctx.signal.aborted) return this.abort(input, start);
-
-    let snapshotId: string | undefined;
+  private async capturePreSnapshot(input: PipelineInput): Promise<string | undefined> {
     if (
-      input.tool.manifest.permission === 'write' ||
-      input.tool.manifest.permission === 'destructive'
+      input.tool.manifest.permission !== 'write' &&
+      input.tool.manifest.permission !== 'destructive'
     ) {
-      const targets = extractWriteTargets(input.args);
-      if (targets.length > 0 && (await this.opts.snapshot.isReady(input.ctx.workspaceRoot))) {
-        snapshotId = await this.opts.snapshot.capture('before_write_batch', targets);
-      }
+      return undefined;
     }
-
-    if (this.opts.hooks?.before) {
-      await this.opts.hooks.before(input.ctx, input.args);
+    const targets = extractWriteTargets(input.args);
+    if (targets.length > 0 && (await this.opts.snapshot.isReady(input.ctx.workspaceRoot))) {
+      return await this.opts.snapshot.capture('before_write_batch', targets);
     }
+    return undefined;
+  }
 
-    let result: unknown;
+  private async executeTool(
+    input: PipelineInput,
+    start: number,
+  ): Promise<{ ok: true; value: unknown } | { ok: false; output: PipelineOutput }> {
     try {
       const runFn = input.tool.run ?? defaultRun;
-      result = await Promise.race([runFn(input.args, input.ctx), abortAfter(input.ctx.signal)]);
+      const value = await Promise.race([
+        runFn(input.args, input.ctx),
+        abortAfter(input.ctx.signal),
+      ]);
+      return { ok: true, value };
     } catch (e) {
       if (this.opts.hooks?.after) {
         try {
@@ -129,37 +174,40 @@ export class ToolPipeline {
           /* ignore */
         }
       }
-      return this.fail(input, 'E_TOOL_EXECUTION', (e as Error).message, start, 'failed');
+      return {
+        ok: false,
+        output: this.fail(input, 'E_TOOL_EXECUTION', (e as Error).message, start, 'failed'),
+      };
     }
-    if (result === ABORTED) {
-      return this.abort(input, start);
-    }
-    if (this.opts.hooks?.after) {
-      await this.opts.hooks.after(input.ctx, result);
-    }
+  }
 
-    // M1-11 Tool 协议：run/execute 返回 ToolResult 信封（{ok,value} | {ok:false,error}）
-    const unwrapped = unwrapToolResult(result);
-    if (!unwrapped.ok) {
-      return this.fail(input, 'E_TOOL_EXECUTION', unwrapped.message, start, 'failed');
-    }
-    const value = unwrapped.value;
-
-    let artifactRef: PipelineOutput['artifactRef'];
+  private async externalizeValue(
+    input: PipelineInput,
+    value: unknown,
+  ): Promise<PipelineOutput['artifactRef']> {
     if (
       this.opts.artifactWriter &&
       input.tool.manifest.externalizesResult &&
       typeof value === 'string'
     ) {
       const handle = await this.opts.artifactWriter(input.ctx, value);
-      artifactRef = {
+      return {
         artifactId: handle.artifactId,
         summary: handle.summary,
         preview: handle.preview,
         totalBytes: handle.totalBytes,
       };
     }
+    return undefined;
+  }
 
+  private successOutput(
+    input: PipelineInput,
+    value: unknown,
+    artifactRef: PipelineOutput['artifactRef'],
+    snapshotId: string | undefined,
+    start: number,
+  ): PipelineOutput {
     const durationMs = Date.now() - start;
     const record: ToolCallRecord = {
       id: input.ctx.toolCallId,
@@ -287,11 +335,11 @@ function unwrapToolResult(
 
 function extractWriteTargets(args: unknown): string[] {
   if (!args || typeof args !== 'object') return [];
-  const a = args as Record<string, unknown>;
+  const a = args as { path?: unknown; paths?: unknown; targets?: unknown };
   const targets: string[] = [];
-  const singlePath = a['path'];
-  const pathsArr = a['paths'];
-  const targetsArr = a['targets'];
+  const singlePath = a.path;
+  const pathsArr = a.paths;
+  const targetsArr = a.targets;
   if (typeof singlePath === 'string') targets.push(singlePath);
   if (Array.isArray(pathsArr)) targets.push(...(pathsArr as string[]));
   if (Array.isArray(targetsArr)) targets.push(...(targetsArr as string[]));

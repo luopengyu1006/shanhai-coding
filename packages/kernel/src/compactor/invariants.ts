@@ -3,7 +3,7 @@
 //   2) 不压缩最近 protectRecentTurns 轮次
 //   3) 压缩后序列仍合法 OpenAI 序列（tool 消息紧跟其 assistant tool_calls）
 
-import type { ContentPart, Message, Role } from '@shanhai/contracts';
+import type { ContentPart, Message } from '@shanhai/contracts';
 
 export type InvariantViolation =
   | 'open_tool_call_pair'
@@ -39,6 +39,22 @@ export interface ToolResultCall {
   toolCallId: string;
 }
 
+function scanToolCallsInMessage(
+  m: Message,
+  open: Map<string, ToolUseCall>,
+  orphans: ToolResultCall[],
+): void {
+  for (const part of m.parts) {
+    const p = part as { type?: string; id?: string; toolCallId?: string };
+    if (p.type === 'tool_use' && typeof p.id === 'string') {
+      open.set(p.id, { messageId: m.id, toolCallId: p.id });
+    } else if (p.type === 'tool_result' && typeof p.toolCallId === 'string') {
+      if (open.has(p.toolCallId)) open.delete(p.toolCallId);
+      else orphans.push({ messageId: m.id, toolCallId: p.toolCallId });
+    }
+  }
+}
+
 export function findOpenToolCalls(messages: Message[]): {
   open: ToolUseCall[];
   orphans: ToolResultCall[];
@@ -46,15 +62,7 @@ export function findOpenToolCalls(messages: Message[]): {
   const open = new Map<string, ToolUseCall>();
   const orphans: ToolResultCall[] = [];
   for (const m of messages) {
-    for (const part of m.parts) {
-      const p = part as { type?: string; id?: string; toolCallId?: string };
-      if (p.type === 'tool_use' && typeof p.id === 'string') {
-        open.set(p.id, { messageId: m.id, toolCallId: p.id });
-      } else if (p.type === 'tool_result' && typeof p.toolCallId === 'string') {
-        if (open.has(p.toolCallId)) open.delete(p.toolCallId);
-        else orphans.push({ messageId: m.id, toolCallId: p.toolCallId });
-      }
-    }
+    scanToolCallsInMessage(m, open, orphans);
   }
   return { open: Array.from(open.values()), orphans };
 }
@@ -77,84 +85,86 @@ export function findRecentTurnBoundary(messages: Message[]): number {
   return last;
 }
 
-export function checkInvariants(input: InvariantCheckInput): InvariantCheckResult {
+function collectToolCallViolations(messages: Message[]): InvariantCheckResult['violations'] {
   const violations: InvariantCheckResult['violations'] = [];
+  const { open, orphans } = findOpenToolCalls(messages);
+  for (const u of open) {
+    violations.push({
+      code: 'open_tool_call_pair',
+      messageId: u.messageId,
+      index: -1,
+      detail: u.toolCallId,
+    });
+  }
+  for (const o of orphans) {
+    violations.push({
+      code: 'orphan_tool_result',
+      messageId: o.messageId,
+      index: -1,
+      detail: o.toolCallId,
+    });
+  }
+  return violations;
+}
 
+function collectProtectedTurnViolations(
+  messages: Message[],
+  boundary: number,
+  protectRecentTurns: number,
+): InvariantCheckResult['violations'] {
+  const violations: InvariantCheckResult['violations'] = [];
+  if (boundary >= messages.length) return violations;
+  for (let i = boundary; i < messages.length; i += 1) {
+    const m = messages[i];
+    if (!m) continue;
+    const turnsFromEnd = messages.length - 1 - i;
+    if (turnsFromEnd < protectRecentTurns * 2 && m.compactionLevel !== 0) {
+      violations.push({
+        code: 'protected_recent_turn',
+        messageId: m.id,
+        index: i,
+        detail: `turn ${Math.floor(turnsFromEnd / 2)} within protectRecentTurns=${protectRecentTurns}`,
+      });
+    }
+  }
+  return violations;
+}
+
+function collectToolSequenceViolations(messages: Message[]): InvariantCheckResult['violations'] {
+  const violations: InvariantCheckResult['violations'] = [];
+  let lastAssistantHasToolUse = false;
+  for (let i = 0; i < messages.length; i += 1) {
+    const m = messages[i];
+    if (!m) continue;
+    // 多轮 assistant 合法（不同 turn）；tool 消息必须紧跟带 tool_use 的 assistant
+    const before = i > 0 ? messages[i - 1] : undefined;
+    if (before && m.role === 'tool' && !lastAssistantHasToolUse) {
+      violations.push({
+        code: 'mixed_tool_use_without_assistant',
+        messageId: m.id,
+        index: i,
+        detail: 'tool message not preceded by assistant with tool_use',
+      });
+    }
+    lastAssistantHasToolUse =
+      m.role === 'assistant' && m.parts.some((p) => (p as { type?: string }).type === 'tool_use');
+  }
+  return violations;
+}
+
+export function checkInvariants(input: InvariantCheckInput): InvariantCheckResult {
   if (input.messages.length === 0) {
     return { ok: true, violations: [] };
   }
 
-  const { open, orphans } = findOpenToolCalls(input.messages);
-  if (open.length > 0) {
-    for (const u of open) {
-      violations.push({
-        code: 'open_tool_call_pair',
-        messageId: u.messageId,
-        index: -1,
-        detail: u.toolCallId,
-      });
-    }
-  }
-  if (orphans.length > 0) {
-    for (const o of orphans) {
-      violations.push({
-        code: 'orphan_tool_result',
-        messageId: o.messageId,
-        index: -1,
-        detail: o.toolCallId,
-      });
-    }
-  }
+  const violations: InvariantCheckResult['violations'] = collectToolCallViolations(input.messages);
 
   const boundary = input.boundary ?? findRecentTurnBoundary(input.messages);
-  if (boundary < input.messages.length) {
-    for (let i = boundary; i < input.messages.length; i += 1) {
-      const m = input.messages[i];
-      if (!m) continue;
-      const turnsFromEnd = input.messages.length - 1 - i;
-      if (turnsFromEnd < input.protectRecentTurns * 2) {
-        if (m.compactionLevel !== 0) {
-          violations.push({
-            code: 'protected_recent_turn',
-            messageId: m.id,
-            index: i,
-            detail: `turn ${Math.floor(turnsFromEnd / 2)} within protectRecentTurns=${input.protectRecentTurns}`,
-          });
-        }
-      }
-    }
-  }
+  violations.push(
+    ...collectProtectedTurnViolations(input.messages, boundary, input.protectRecentTurns),
+  );
 
-  if (input.messages.length > 0) {
-    const prev: Role | null = null;
-    let lastAssistantHasToolUse = false;
-    for (let i = 0; i < input.messages.length; i += 1) {
-      const m = input.messages[i];
-      if (!m) continue;
-      if (i > 0) {
-        const before = input.messages[i - 1];
-        if (before) {
-          if (m.role === 'tool' && !lastAssistantHasToolUse) {
-            violations.push({
-              code: 'mixed_tool_use_without_assistant',
-              messageId: m.id,
-              index: i,
-              detail: 'tool message not preceded by assistant with tool_use',
-            });
-          }
-          if (m.role === 'assistant' && before.role === 'assistant') {
-            // 多轮 assistant 合法（不同 turn）
-          }
-        }
-      }
-      if (m.role === 'assistant') {
-        lastAssistantHasToolUse = m.parts.some((p) => (p as { type?: string }).type === 'tool_use');
-      } else {
-        lastAssistantHasToolUse = false;
-      }
-    }
-    void prev;
-  }
+  violations.push(...collectToolSequenceViolations(input.messages));
 
   return { ok: violations.length === 0, violations };
 }

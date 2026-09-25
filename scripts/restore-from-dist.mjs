@@ -54,8 +54,7 @@ for (const file of allFiles) {
   // Get all `export ... from '...'` from dist (in order)
   const distImportRe = /(?:export\s+.*?\s+from|import\s+)\s+(['"])([^'"]+)\1/g;
   const distImports = [];
-  let m;
-  while ((m = distImportRe.exec(distContent)) !== null) {
+  for (const m of distContent.matchAll(distImportRe)) {
     const p = m[2];
     // Convert .ts path to relative source path
     if (p.endsWith('.ts') || p.endsWith('.tsx')) {

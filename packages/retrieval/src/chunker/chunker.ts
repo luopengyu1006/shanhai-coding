@@ -31,6 +31,18 @@ import { type ParsedSymbol, type ParserBackend, RegexBackend } from '../tree-sit
 export { createChunkStats, DEFAULT_LINE_WINDOW_OPTIONS, exceedsChunkLimit };
 
 // ────────────────────────────────────────────────────────────────
+//  0. 行切分（行号语义统一）
+// ────────────────────────────────────────────────────────────────
+//
+// 末尾换行**不**产生「幻影空行」：'a\nb\n' 是 2 行（行号 0..1），与编辑器 / §5.6.6
+// 的行号语义一致。若直接用 split('\n')，最后一行的换行会多出一个空元素，
+// 使 endLine 指向源码中并不存在的行（并把空行计入 chunk 长度）。
+function splitSourceLines(source: string): string[] {
+  const raw = source.split('\n');
+  return source.endsWith('\n') ? raw.slice(0, -1) : raw;
+}
+
+// ────────────────────────────────────────────────────────────────
 //  1. 行窗口切分（降级路径 / 不可解析语言 / 单个 chunk 仍过长）
 // ────────────────────────────────────────────────────────────────
 
@@ -39,7 +51,7 @@ export function splitByLineWindow(
   language: Language,
   opts: { linesPerWindow: number; overlapLines: number },
 ): Chunk[] {
-  const lines = source.split('\n');
+  const lines = splitSourceLines(source);
   if (lines.length === 0) {
     return [];
   }
@@ -143,7 +155,7 @@ export function splitBySyntaxNodes(
   language: Language,
   symbols: readonly ParsedSymbol[],
 ): Chunk[] {
-  const lines = source.split('\n');
+  const lines = splitSourceLines(source);
   if (lines.length === 0) return [];
   if (symbols.length === 0) return [];
 
@@ -158,48 +170,29 @@ export function splitBySyntaxNodes(
     if (symStart > symEnd) continue;
 
     // 间隙（cursor..symStart-1）作为独立 block（import / 类型别名 / 顶层注释）
-    if (symStart - 1 >= cursor) {
-      const gapContent = lines.slice(cursor, symStart).join('\n');
-      if (gapContent.trim().length > 0) {
-        out.push({
-          content: gapContent,
-          startLine: cursor,
-          endLine: symStart - 1,
-          language,
-          reason: 'window', // 间隙视为「无主」片段，沿用 window reason
-          truncated: false,
-        });
-      }
-    }
+    // 间隙视为「无主」片段，沿用 window reason
+    pushLineRange(out, lines, cursor, symStart - 1, language, 'window');
     // 符号本体
-    const content = lines.slice(symStart, symEnd + 1).join('\n');
-    if (content.trim().length > 0) {
-      out.push({
-        content,
-        startLine: symStart,
-        endLine: symEnd,
-        language,
-        reason: 'syntax',
-        truncated: false,
-      });
-    }
+    pushLineRange(out, lines, symStart, symEnd, language, 'syntax');
     cursor = symEnd + 1;
   }
   // 尾部剩余
-  if (cursor < lines.length) {
-    const tail = lines.slice(cursor).join('\n');
-    if (tail.trim().length > 0) {
-      out.push({
-        content: tail,
-        startLine: cursor,
-        endLine: lines.length - 1,
-        language,
-        reason: 'window',
-        truncated: false,
-      });
-    }
-  }
+  pushLineRange(out, lines, cursor, lines.length - 1, language, 'window');
   return out;
+}
+
+function pushLineRange(
+  out: Chunk[],
+  lines: readonly string[],
+  startLine: number,
+  endLine: number,
+  language: Language,
+  reason: ChunkReason,
+): void {
+  if (startLine > endLine) return;
+  const content = lines.slice(startLine, endLine + 1).join('\n');
+  if (content.trim().length === 0) return;
+  out.push({ content, startLine, endLine, language, reason, truncated: false });
 }
 
 // ────────────────────────────────────────────────────────────────
@@ -229,6 +222,13 @@ export interface TokenLimitOptions {
   charsPerToken: number;
 }
 
+const ENFORCE_TOKEN_LIMIT_SAFETY_BOUND = 100_000;
+
+interface LineWindow {
+  start: number;
+  chars: number;
+}
+
 export function enforceTokenLimit(chunk: Chunk, opts: TokenLimitOptions): Chunk[] {
   const { prefix, maxInputTokens, overlapRatio, charsPerToken } = opts;
   const totalLen = chunk.content.length + prefix.length;
@@ -241,69 +241,93 @@ export function enforceTokenLimit(chunk: Chunk, opts: TokenLimitOptions): Chunk[
   if (lines.length === 0) return [{ ...chunk, content: '' }];
 
   // 计算每段最大字符数（保守按 charsPerToken）
-  const maxChars =
-    opts.maxCharsPerChunk ??
-    Math.max(1, Math.floor(maxInputTokens * charsPerToken) - prefix.length);
+  const maxChars = resolveMaxChars(opts, prefix.length);
   // overlap 比例换算成「行」
   const overlapRatioClamped = Math.max(0, Math.min(0.5, overlapRatio));
 
   const out: Chunk[] = [];
-  const _start = 0;
-  let safety = 0;
-  let charsInWindow = 0;
-  let windowStart = 0;
+  const window: LineWindow = { start: 0, chars: 0 };
 
   // 计算「每段最大行数」：尽量填到 maxChars 但不超
   //   用贪心：累积行直到接近 maxChars，下一段起点回退 overlap
   // 这里采用「先按行累积 → 再切字符」的双层逻辑，避免单行超过 maxChars 时切出空字符串。
   for (let i = 0; i < lines.length; i += 1) {
-    if (++safety > 100_000) {
-      throw new ChunkingFailedError({
-        message: 'enforceTokenLimit exceeded safety bound (infinite loop guard)',
-        details: { chunkStartLine: chunk.startLine, lines: lines.length },
-      });
-    }
-    const lineLen = (lines[i]?.length ?? 0) + 1; // +1 for \n
-    if (charsInWindow + lineLen > maxChars && i > windowStart) {
-      // 切一段
-      const segment = lines.slice(windowStart, i).join('\n');
-      if (segment.length > 0) {
-        out.push({
-          content: segment,
-          startLine: chunk.startLine + windowStart,
-          endLine: chunk.startLine + i - 1,
-          language: chunk.language,
-          reason: 'split',
-          truncated: true,
-        });
-      }
-      // 起点回退 overlap
-      const overlapLines = Math.max(0, Math.round((i - windowStart) * overlapRatioClamped));
-      windowStart = i - overlapLines;
-      if (windowStart < 0) windowStart = 0;
-      charsInWindow = 0;
-      for (let j = windowStart; j < i; j += 1) charsInWindow += (lines[j]?.length ?? 0) + 1;
-    }
-    charsInWindow += lineLen;
+    assertSafetyBound(i, chunk.startLine, lines.length);
+    stepLineWindow(lines, i, window, maxChars, overlapRatioClamped, chunk, out);
   }
   // 尾部
-  const tail = lines.slice(windowStart).join('\n');
-  if (tail.length > 0) {
-    out.push({
-      content: tail,
-      startLine: chunk.startLine + windowStart,
-      endLine: chunk.startLine + lines.length - 1,
-      language: chunk.language,
-      reason: 'split',
-      truncated: true,
-    });
-  }
+  pushSplitSegment(out, lines, window.start, lines.length - 1, chunk);
 
   // 兜底：万一还有单行就超 maxChars（极端情况），按字符切
   // 这里不动 chunks 列表，因为 enforceTokenLimit 的目标是**多输出多个 chunk**，
   // 单行超长属于「无法继续切」的边界 case，由调用方按 §5.6.3 抛 EmbeddingChunkTooLongError。
   // 我们用 truncated=true 标记上游处理。
   return out;
+}
+
+function resolveMaxChars(opts: TokenLimitOptions, prefixLen: number): number {
+  const { maxInputTokens, charsPerToken } = opts;
+  return (
+    opts.maxCharsPerChunk ?? Math.max(1, Math.floor(maxInputTokens * charsPerToken) - prefixLen)
+  );
+}
+
+function assertSafetyBound(i: number, chunkStartLine: number, lineCount: number): void {
+  if (i < ENFORCE_TOKEN_LIMIT_SAFETY_BOUND) return;
+  throw new ChunkingFailedError({
+    message: 'enforceTokenLimit exceeded safety bound (infinite loop guard)',
+    details: { chunkStartLine, lines: lineCount },
+  });
+}
+
+function stepLineWindow(
+  lines: readonly string[],
+  i: number,
+  window: LineWindow,
+  maxChars: number,
+  overlapRatioClamped: number,
+  chunk: Chunk,
+  out: Chunk[],
+): void {
+  const lineLen = (lines[i]?.length ?? 0) + 1; // +1 for \n
+  if (window.chars + lineLen > maxChars && i > window.start) {
+    // 切一段
+    pushSplitSegment(out, lines, window.start, i - 1, chunk);
+    // 起点回退 overlap
+    rewindWindow(lines, window, i, overlapRatioClamped);
+  }
+  window.chars += lineLen;
+}
+
+function rewindWindow(
+  lines: readonly string[],
+  window: LineWindow,
+  i: number,
+  overlapRatioClamped: number,
+): void {
+  const overlapLines = Math.max(0, Math.round((i - window.start) * overlapRatioClamped));
+  window.start = Math.max(0, i - overlapLines);
+  window.chars = 0;
+  for (let j = window.start; j < i; j += 1) window.chars += (lines[j]?.length ?? 0) + 1;
+}
+
+function pushSplitSegment(
+  out: Chunk[],
+  lines: readonly string[],
+  from: number,
+  toInclusive: number,
+  chunk: Chunk,
+): void {
+  const content = lines.slice(from, toInclusive + 1).join('\n');
+  if (content.length === 0) return;
+  out.push({
+    content,
+    startLine: chunk.startLine + from,
+    endLine: chunk.startLine + toInclusive,
+    language: chunk.language,
+    reason: 'split',
+    truncated: true,
+  });
 }
 
 // ────────────────────────────────────────────────────────────────
@@ -334,34 +358,14 @@ export async function chunkContent(
   const prefix = opts.prefix ?? '';
   const charsPerToken = opts.chunker.charsPerToken ?? 3.5;
   const windowOpts = opts.window ?? DEFAULT_LINE_WINDOW_OPTIONS;
-
-  let chunks: Chunk[] = [];
-  let path: 'syntax' | 'window' = 'syntax';
-  let stats = createChunkStats();
-
   const lang: Language = opts.chunker.language;
-  if (lang === 'unknown') {
-    // 未知语言直接降级
-    chunks = splitByLineWindow(opts.source, lang, windowOpts);
-    path = 'window';
-  } else {
-    const parseResult = await parseByTreeSitter(opts.source, lang, parser);
-    if (!parseResult.ok || !parseResult.value.parseOk) {
-      chunks = splitByLineWindow(opts.source, lang, windowOpts);
-      path = 'window';
-    } else {
-      chunks = splitBySyntaxNodes(opts.source, lang, parseResult.value.symbols);
-      if (chunks.length === 0) {
-        // parser 没找到任何 symbol → 降级
-        chunks = splitByLineWindow(opts.source, lang, windowOpts);
-        path = 'window';
-      }
-    }
-  }
+
+  const selected = await selectChunks(opts.source, lang, parser, windowOpts);
+  let stats = createChunkStats();
 
   // §5.6.6 + §5.6.3 二次切分
   const enforced: Chunk[] = [];
-  for (const c of chunks) {
+  for (const c of selected.chunks) {
     const pieces = enforceTokenLimit(c, {
       prefix,
       maxInputTokens: opts.chunker.maxInputTokens,
@@ -369,32 +373,71 @@ export async function chunkContent(
       charsPerToken,
     });
     for (const p of pieces) {
-      const reason: ChunkReason = p.reason;
-      stats = recordChunk(stats, reason, p.truncated);
-      // 跳过空内容
-      if (p.content.trim().length === 0) {
-        // 标记为 'empty' reason
-        stats = {
-          ...stats,
-          byReason: { ...stats.byReason, empty: stats.byReason.empty + 1 },
-        };
-        continue;
-      }
-      enforced.push(p);
+      stats = recordPiece(stats, p);
+      if (!isEmptyContent(p)) enforced.push(p);
     }
   }
 
-  // §5.6.6 硬约束：所有 chunk 拼接 prefix 后 ≤ maxInputTokens
-  //  这里做最后一道断言（enforceTokenLimit 已经保证，但加一道防御性校验）。
-  for (const c of enforced) {
-    if (exceedsChunkLimit(c.content, prefix, opts.chunker.maxInputTokens, charsPerToken)) {
-      // 极端：单行就 > 上限（已 truncated=true）。保留但记 truncatedInputs。
-      // 上层在 embed 时会再抛 EmbeddingChunkTooLongError（§5.6.3）。
-      stats = { ...stats, truncatedInputs: stats.truncatedInputs + 1 };
+  stats = countOversized(enforced, stats, prefix, opts.chunker.maxInputTokens, charsPerToken);
+
+  return { ok: true, value: { chunks: enforced, stats, path: selected.path } };
+}
+
+async function selectChunks(
+  source: string,
+  lang: Language,
+  parser: ParserBackend,
+  windowOpts: LineWindowOptions,
+): Promise<{ chunks: Chunk[]; path: ChunkContentResult['path'] }> {
+  // 未知语言直接降级
+  if (lang === 'unknown') {
+    return { chunks: splitByLineWindow(source, lang, windowOpts), path: 'window' };
+  }
+  const parseResult = await parseByTreeSitter(source, lang, parser);
+  if (!parseResult.ok || !parseResult.value.parseOk) {
+    return { chunks: splitByLineWindow(source, lang, windowOpts), path: 'window' };
+  }
+  const chunks = splitBySyntaxNodes(source, lang, parseResult.value.symbols);
+  // parser 没找到任何 symbol → 降级
+  if (chunks.length === 0) {
+    return { chunks: splitByLineWindow(source, lang, windowOpts), path: 'window' };
+  }
+  return { chunks, path: 'syntax' };
+}
+
+function isEmptyContent(chunk: Chunk): boolean {
+  return chunk.content.trim().length === 0;
+}
+
+function recordPiece(stats: ChunkStats, chunk: Chunk): ChunkStats {
+  const reason: ChunkReason = chunk.reason;
+  const recorded = recordChunk(stats, reason, chunk.truncated);
+  if (!isEmptyContent(chunk)) return recorded;
+  // 标记为 'empty' reason
+  return {
+    ...recorded,
+    byReason: { ...recorded.byReason, empty: recorded.byReason.empty + 1 },
+  };
+}
+
+// §5.6.6 硬约束：所有 chunk 拼接 prefix 后 ≤ maxInputTokens
+//  这里做最后一道断言（enforceTokenLimit 已经保证，但加一道防御性校验）。
+// 极端：单行就 > 上限（已 truncated=true）。保留但记 truncatedInputs。
+// 上层在 embed 时会再抛 EmbeddingChunkTooLongError（§5.6.3）。
+function countOversized(
+  chunks: readonly Chunk[],
+  stats: ChunkStats,
+  prefix: string,
+  maxInputTokens: number,
+  charsPerToken: number,
+): ChunkStats {
+  let next = stats;
+  for (const c of chunks) {
+    if (exceedsChunkLimit(c.content, prefix, maxInputTokens, charsPerToken)) {
+      next = { ...next, truncatedInputs: next.truncatedInputs + 1 };
     }
   }
-
-  return { ok: true, value: { chunks: enforced, stats, path } };
+  return next;
 }
 
 // 便捷：行窗口估算的「行数」计算（§5.6.6 默认 400 tokens / charsPerToken ≈ 114 → 取整 100）

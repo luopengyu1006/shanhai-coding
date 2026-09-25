@@ -35,6 +35,16 @@ import {
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
+// paused 状态下轮询 resume()/stop() 的间隔
+const PAUSE_POLL_MS = 50;
+
+// §16.2 限速器：一次 run 的计划时刻表（起点 + 每条应耗时长）
+interface RateLimiter {
+  enabled: boolean;
+  perItemMs: number;
+  startedAt: number;
+}
+
 // ─── 1. 内存 sink（M3-04 阶段用于单测；M1-21 阶段会被真 sqliteSink 替代）───
 export class InMemorySink implements IndexSinkBatch {
   readonly chunks = new Map<string, { item: IndexInputItem; content: string }>();
@@ -150,8 +160,9 @@ export class SemanticIndexer implements SemanticIndexService {
       succeeded: 0,
       failed: 0,
     };
-    this.pausedFlag = false;
-    this.stoppedFlag = false;
+    // 注意：这里**不**清 pausedFlag / stoppedFlag——
+    //   §5.6.4 IndexState 明确「stopped 不可恢复」（需显式 reset()），
+    //   而 run 之前的 pause() 也必须被尊重，否则用户控制信号会被静默吞掉。
     const promise = this.execute(items, mode);
     this.running = promise;
     try {
@@ -176,44 +187,28 @@ export class SemanticIndexer implements SemanticIndexService {
     items: readonly IndexInputItem[],
     mode: 'all' | 'append',
   ): Promise<Result<IndexProgress, IndexErrorInstance>> {
+    // §5.6.4：建库（含增量）前先做三向维度校验；stored=null 时写入 meta
+    //   ——「落库记录 embedding_backend/model/dims」是 §19 M3-04 的验收点，
+    //   只在显式 init() 里写会让「直接 buildAll」的路径丢掉 meta，
+    //   后续切换后端时无法拒绝（旧库被误认为兼容）。
+    const initResult = await this.init();
+    if (!initResult.ok) return initResult;
+
     const purpose: 'code_index' = 'code_index';
     const prefix = prefixFor(this.spec, purpose);
-    const interval = rateLimitIntervalMs(this.rateLimit);
+    const limiter = this.createLimiter();
 
     for (let i = 0; i < items.length; i += 1) {
       // 用户暂停/停止信号
-      if (this.stoppedFlag) {
-        this._progress = { ...this._progress, state: 'stopped' };
-        return {
-          ok: false,
-          error: new IndexBackendMismatchError({
-            message: `indexing stopped by user (mode=${mode})`,
-            details: { mode, reason: 'user_stop' },
-          }),
-        };
-      }
-      while (this.pausedFlag && !this.stoppedFlag) {
-        this._progress = { ...this._progress, state: 'paused' };
-        await sleep(50);
-      }
-      if (this.stoppedFlag) {
-        this._progress = { ...this._progress, state: 'stopped' };
-        return {
-          ok: false,
-          error: new IndexBackendMismatchError({
-            message: `indexing stopped while paused (mode=${mode})`,
-            details: { mode, reason: 'user_stop_paused' },
-          }),
-        };
-      }
+      const gate = await this.awaitControlGate(mode);
+      if (gate !== null) return gate;
       this._progress = { ...this._progress, state: 'running' };
 
       const item = items[i]!;
       const result = await this.processOne(item, prefix);
       this._progress = advanceProgress(this._progress, result.ok);
 
-      // 限速
-      if (interval > 0 && i + 1 < items.length) await sleep(interval);
+      await this.throttle(limiter, i, items.length);
 
       // 中断续跑点：每条处理后写一次 snapshot()，便于外部 polling 恢复
       //   这里用 throw + catch 把状态留在内存中；M3-04 不引入持久化 checkpoint
@@ -223,6 +218,55 @@ export class SemanticIndexer implements SemanticIndexService {
     // mode=all 完成：标记 idle；append 完成：保留 running（等下一次）
     this._progress = { ...this._progress, state: mode === 'all' ? 'idle' : 'running' };
     return { ok: true, value: this._progress };
+  }
+
+  // §16.2 后台限速：stopped/paused 之外的「节奏」由计划时刻表决定。
+  //   rateLimitIntervalMs 有 1ms 下限，若每条都固定 sleep，高 rateLimit（如 50k/s）下
+  //   1000 条会被定时器最小粒度累积成秒级延迟（§19 性能包络直接爆掉）；
+  //   因此只在「跑得比计划快」时补等与时刻表的差值。
+  private createLimiter(): RateLimiter {
+    return {
+      enabled: rateLimitIntervalMs(this.rateLimit) > 0,
+      perItemMs: this.rateLimit > 0 ? 1000 / this.rateLimit : 0,
+      startedAt: Date.now(),
+    };
+  }
+
+  private async throttle(limiter: RateLimiter, index: number, total: number): Promise<void> {
+    if (!limiter.enabled || index + 1 >= total) return;
+    const wait = limiter.startedAt + (index + 1) * limiter.perItemMs - Date.now();
+    if (wait > 0) await sleep(wait);
+  }
+
+  // 控制闸门：stopped → 立刻返回 err（stopped 不可恢复，需 reset()）；paused → 原地等 resume。
+  //   返回 null 表示「可以继续处理下一条」。
+  private async awaitControlGate(
+    mode: 'all' | 'append',
+  ): Promise<Result<IndexProgress, IndexErrorInstance> | null> {
+    if (this.stoppedFlag) return this.stoppedResult(mode, 'user_stop');
+    while (this.pausedFlag && !this.stoppedFlag) {
+      this._progress = { ...this._progress, state: 'paused' };
+      await sleep(PAUSE_POLL_MS);
+    }
+    if (this.stoppedFlag) return this.stoppedResult(mode, 'user_stop_paused');
+    return null;
+  }
+
+  private stoppedResult(
+    mode: 'all' | 'append',
+    reason: 'user_stop' | 'user_stop_paused',
+  ): Result<IndexProgress, IndexErrorInstance> {
+    this._progress = { ...this._progress, state: 'stopped' };
+    return {
+      ok: false,
+      error: new IndexBackendMismatchError({
+        message:
+          reason === 'user_stop'
+            ? `indexing stopped by user (mode=${mode})`
+            : `indexing stopped while paused (mode=${mode})`,
+        details: { mode, reason },
+      }),
+    };
   }
 
   private async processOne(

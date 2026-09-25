@@ -30,10 +30,13 @@
 | 2026-09-25T00:00:57Z | `FIX-13` | kernel + telemetry + desktop | done | （补记）kernel orchestrator/tools 簇修复 + ToolResult 信封对齐：runLoop 补 `tool_call_delta` 分片归并（此前 toolCalls 恒空、executeTools 是死代码）、`start()` 补 settle RunHandle.done（原实现内部异常令调用方永久挂起）、loop-guard 观察字段丢失致两模式永久哑火、tool-registry `enabled` 误判把内置工具全部过滤、tool-pipeline ESM 下 `require()` 修复；**kernel 32/32 文件全绿**；telemetry ✗3 → 2；commit `af2c831`，详见 §12.2 |
 | 2026-09-25T16:31:43Z | `FIX-14` | contracts + desktop + guard + providers + storage + telemetry | done | 六包剩余测试失败修复（8 文件，明细与验证见 §12.3）：ipc-router 修复 `partial_output` 被静默全丢与 `'__placeholder__'` sessionId、window-security 白名单 origin 归一化（此前外链全部被拒）、event-store fold 去挂钟读取、repair 尾逗号跨空白判定、trace span 快照副本防内部引用外泄 + 三个测试自身缺陷修复；**六包 268/268 用例全绿**；全量 35✗ / 1083✓ / 5skip、typecheck 0 错、lint 零新增回归；**本提交同时补记 FIX-03~13 流水（§12.2）并更新当前状态快照，恢复「文档与代码同 commit」纪律** |
 | 2026-09-25T16:55:22Z | `DOC-01` | docs | done | 按 FIX-06/FIX-08 commit message 原文把 **QQ-0007**（`useLiteralKeys` 与 `noPropertyAccessFromIndexSignature` 规范性互斥）与 **QQ-0008**（`SnapshotPort` 宽版 vs §11.5 窄版）补录进 `QUESTIONS.md`（消除 §12.5 第 1、2 条漂移）；补录前逐项核验事实：SPEC L448/L540/L2994-3008/L3013-3020、磁盘 `biome.json` L29、`tsconfig.base.json` L12、`snapshot.ts` L13-33/L42-57、`tool-pipeline.ts` L14-15 转发注释、`FileBackupSnapshot.list/diff` 真实实现；**补充发现**：contracts 的 `ShadowGit` 接口相对 §11.5 亦有签名漂移（`workspaceRoot` 参数化 + `snapshot()` 返回 `Checkpoint`），已并入 QQ-0008 条目；实测 `biome ci . --reporter=summary` 确认 404 条 `useLiteralKeys` 在 ci 模式下仍为 info 级不升级（QQ-0007「现状」段的证据） |
+| 2026-09-25T20:10:00Z | `FIX-15` | tools-builtin + retrieval + desktop + plugins + 全仓 lint | done | **阶段 1（`pnpm verify` 转绿冲刺，boundaries 除外）完成**：① 测试失败 35 → **0**（`Test Files 94 passed`、`Tests 1161✓ / 5skip`）——tools-builtin 7 文件 23 用例（Windows 进程语义系统性根因：spawn 不走 shell 致 ENOENT、`kill('SIGKILL')` 抛 EINVAL 改 `taskkill /pid /t /f`、porcelain v2 解析）、retrieval 6 文件 12 用例（含 3 处测试夹具缺陷分轨处置：rrf 断言方向与 §8.3 公式矛盾等）、desktop `main.test.ts` 以惰性动态 `import('electron')` 恢复收集（30/30）；② `plugins` 首份测试 `plugins.test.ts` 40 用例全绿（§0.1 硬规则 5 补洞，零测试包清零）；③ **lint errors 78 → 0（本仓库第一次）**，零 `biome-ignore`，全部行为保持重构（表驱动、抽函数、`matchAll`；kernel 以 `LoosePart` 具名类型顺带化解 26 条 `useLiteralKeys` info）；④ typecheck 0 错保持、`ci:guard` 绿、`check:boundaries` 维持 13 条棘轮逐位不变（`check-boundaries.ts` 重构未破坏顺序契约，待 QQ-0005(b)）；**`pnpm verify` 第一次真实通过第一步（lint），现停在第二步 boundaries（预期红）**。55 文件 +3660/−2528 另新增 1 测试文件；详见 §13 |
 
 **核心结论（第一版，2026-09-24 审计）**：本文件与 `SPEC.md` §19 记录的任务完成度**显著领先于代码的真实可构建状态**。历史流水中「typecheck EXIT=0（12 包全过）」的结论**不可信、不得沿用**。
 
 **核心结论（第二版，2026-09-25 FIX-14 后更新）**：修复期已取得阶段性胜利——**typecheck 728 → 0（12 包全绿，门禁第一次真实通过）**；测试用例失败 293 → 35（通过率 63.8% → 96.9%），contracts / config / cli / guard / providers / storage / telemetry / kernel / renderer 九个包测试全绿（desktop 仅剩 `main.test.ts` 因 `electron` 依赖缺失无法收集）。但 **`pnpm verify` 仍在第一步（lint，78 errors）失败**，`check:boundaries` 保持 13 条棘轮违规（QQ-0005(b) 待裁决），`plugins` 仍零测试，快照 §4 的 9 处功能性 stub 均未接真，故 **§0.5 DoD 第 1 条对所有已勾选任务卡仍不成立**。最新实测数字与剩余缺口见 §12；在 `pnpm verify` 转绿之前，不接任何新功能卡（快照 §9 原则不变）。
+
+**核心结论（第三版，2026-09-25 FIX-15 / 阶段 1 后更新）**：阶段 1 目标全部达成——测试失败 **35 → 0**（1161 通过 / 5 跳过，94 个测试文件全绿，desktop `main.test.ts` 恢复收集）、`plugins` 补上首份测试 40 用例（**零测试包清零**，§0.1 硬规则 5 不再有违反者）、**lint errors 78 → 0（本仓库第一次）**、typecheck 保持 0 错、`ci:guard` 绿。`pnpm verify`（`lint && check:boundaries && ci:guard && typecheck && test`）**第一次真实通过第一步，现停在第二步 `check:boundaries`**——13 条棘轮违规的解除依赖 QQ-0005(b) 裁决，属待裁决事项而非代码缺陷。剩余缺口收敛为三类：**7 项待裁决**（QQ-0002~0008）、**9 处功能性 stub 未接真**（快照 §4）、**SPEC §19 勾选处置未回写**（待 QQ-0003）。在 QQ-0005(b) 裁决并解除 boundaries 之前，§0.5 DoD 第 1 条仍不成立；「verify 未全绿不接新功能卡」原则继续有效。详见 §13。
 
 ### 1. 门禁实测基线（可复现）
 
@@ -423,6 +426,85 @@ Error: Cannot find module './main.ts' imported from .../apps/renderer/src/main.t
 | 3 | **一处未编号 SPEC 漂移**（FIX-10 commit message 注记）：SPEC §19 `M0-04` 与 §3.1 目录树仍写 `vitest.workspace.ts`，而 Vitest 5 已移除其支持、实际由根 `vitest.config.ts` 的 `test.projects` 承担 | 与 QQ-0003 / QQ-0007 / QQ-0008 一并裁决后回写 SPEC（须递增版本号） |
 | 4 | FIX-06 的修法与本文件 §11.5 P1-d 建议（「优先具名 Row 类型」）**相反**：实际选择了下标访问（403 处），并直接导致 QQ-0007 的 404 条 info；若裁决倾向具名 Row 类型，需预算 403 处回改 | 供 QQ-0007 裁决时权衡 |
 | 5 | `SPEC.md` 本轮仍零字节改动；§19 勾选处置仍待 QQ-0003 裁决（审计倾向 A+C 组合不变） | 保持 blocked，不擅自回写 |
+
+### 13. 阶段 1 执行结果（`FIX-15`，2026-09-25/26）
+
+> **范围声明（与开工承诺一致）**：只做不依赖裁决的三件事——① 修 35 个测试失败；② `plugins` 补首份测试；③ lint errors 78 → 0。`check:boundaries` 的 13 条违规依赖 QQ-0005(b)，本轮**明确不动**；404 条 `useLiteralKeys` info 依赖 QQ-0007，不做批量处置（kernel 簇以具名类型顺带化解 26 条，属 QQ-0007 候选 (c)「优先具名 Row 类型」的局部实践，**不构成事实裁决**）。
+
+#### 13.1 前后对比（FIX-15 后实测，采样 2026-09-25T20:05Z）
+
+环境同 §1。本节数字为提交前**重新实测**所得。
+
+| 指标 | FIX-14 后（§12.1） | FIX-15 后（实测） | Δ |
+|---|---|---|---|
+| 测试文件 ✗/✓ | 14 / 79（共 93） | **0 / 94（共 94，全绿）** | 失败清零 |
+| 测试用例 ✗/✓ | 35 / 1083（+5 skip，共 1123） | **0 / 1161（+5 skip，共 1166）** | −35 / +78 |
+| 用例通过率 | 96.9% | **100%** | +3.1pp |
+| `pnpm lint` | 78 err + 14 warn + 404 info / 327 files | **0 err + 12 warn + 378 info / 328 files（EXIT=0，第一次）** | **−78 err** |
+| `pnpm typecheck` | EXIT=0（12 包） | EXIT=0（保持） | 0 |
+| `pnpm ci:guard` | 通过 | 通过 | 0 |
+| `pnpm check:boundaries` | 13 条违规（棘轮，EXIT=1 属预期） | 13 条违规（**内容与输出顺序逐位不变**） | 0（待 QQ-0005(b)） |
+| `pnpm verify` | 第一步 lint 即失败 | **第一步 lint 首次真实通过，停在第二步 boundaries（预期红）** | 实质推进 |
+| `plugins` 测试 | 0 文件（违反 §0.1 硬规则 5） | **`plugins.test.ts` 40 用例全绿** | 零测试包清零 |
+
+用例总数口径：1123 → 1166，其中 `plugins` 首测贡献 +40；余 +3 为 tools-builtin / retrieval 测试修复中的用例净增（详见本提交 diff 中的测试文件）。
+
+#### 13.2 测试修复明细（35 → 0，实现/测试分轨惯例同 FIX-14）
+
+**tools-builtin（7 文件 23 用例 → 135/135 绿）**——实现侧修改 8 个文件（`terminal-tools` / `project-verify` / `git-tools` / `codeintel-deps-tools` / `apply-patch` / `test-analyze` / `fs-tools` / `shell-tools`），测试夹具仅修 1 处：
+
+- `terminal-tools`（7 用例）系统性根因全部为 **Windows 进程语义**：`spawn('node -e "..."')` 把整条命令行当可执行文件名 → ENOENT（修为 shell 直启 + Windows 多行命令 argv 降级）；`child.kill('SIGKILL')` 在 Windows 抛 EINVAL（改 `taskkill /pid <pid> /t /f` 杀进程树）；spawn 失败路径缺 `error` 事件监听产生 7 个 unhandled errors（补监听）
+- `git-tools`（4 用例）：porcelain v2 输出解析修正；另处置 1 处**测试夹具自身缺陷**——用例先 `git add b.txt` 又断言 untracked 列表含 `b.txt`，porcelain v2 语义下二者互斥，修测试并写明理由
+- 其余（`apply-patch` CRLF 保留与 Move-to 重命名、`codeintel-deps-tools` ×4、`project-verify` ×4、`test-analyze`、`tools.test` glob）：行为断言与实现不一致，按 SPEC 语义修实现侧
+
+**retrieval（6 文件 12 用例 → 167/167 绿）**——实现侧 4 个文件（`chunker`、`tree-sitter/parser`、`semantic-indexer`、`search/retrieval-service`）+ 测试夹具修正 3 处：`rrf.test` 断言方向与 §8.3 RRF 公式矛盾、`chunker.test` 两用例互相矛盾、`symbol-index` 夹具修正。断言意图均保留或有 SPEC 依据。
+
+**desktop `main.test.ts`（整文件收集失败 → desktop 30/30 绿）**——根因不是「装个 electron」而是 `main.ts` 顶层**值导入** `electron` 使纯 Node 测试环境 import 即抛。修法（Electron 惰性加载模式）：顶层改 `import type { BrowserWindow, WebContents } from 'electron'`（`verbatimModuleSyntax` 下运行时擦除），`startDesktop` / `bootstrapElectronEntry` 函数体内改 `await import('electron')` 惰性取值。生产行为不变（Electron 主进程本就运行在 electron runtime 内），测试环境不再被 `Cannot find package 'electron'` 硬阻断。快照 §4 与 §12.4 中「desktop 1 文件无法收集」条目就此关闭。
+
+#### 13.3 `plugins` 首份测试（§0.1 硬规则 5 补洞）
+
+新增 `packages/plugins/src/plugins.test.ts`（约 640 行，40 用例，5 个 describe）：
+
+- **HookRegistry**（§9.7 执行语义逐条落测）：priority 降序串行、block 短路后续、continue 改写 payload、replace 仅允许 `tool.call.before`、超时/抛错视为 continue、`ctrl.abort` 视为 block、`BUILTIN_HOOKS` 7 条内置钩子存在性
+- **SlashCommandRegistry**：16 个默认命令、`invoke` 路由、handler 注册覆盖、必填参数校验、MCP prompt 映射
+- **SkillsLoader**：front-matter 解析、origin 推断、`matchTrigger` jaccard 相似度、activate 状态迁移
+- **PluginLoader**：strictTrust 拒绝未信任插件、trust 写 sha256 hash、版本化查询串、hash 变更强制重新信任、版本兼容判定、加载异常隔离、revoke/unload、`InMemoryTrustStore`
+- **DefaultPluginHost**：注册面完整性、`getConfig` 返回冻结对象
+
+测试基建：内存文件系统夹具（`memSkillsFs` / `memPluginFs`）+ `makeLoader` 工厂注入 `dynamicImport` mock（不触真实磁盘/模块图）。**边界声明**：`McpBridge` 为占位实现（M4-01~03 未完成），测试刻意不断言其行为，防止把 stub 钉成契约。
+
+#### 13.4 lint 78 errors → 0（第一次，零 `biome-ignore`）
+
+策略：按规则分簇、**全部行为保持重构**（抽函数、表驱动、状态机拆分、`yield*` 委托），未新增任何一条 `biome-ignore`：
+
+| 规则（§12.4 盘点口径） | 原条数 | 修法代表 |
+|---|---|---|
+| `noExcessiveCognitiveComplexity` | 57 | cli `parse` 改 `GLOBAL_VALUE_FLAGS` / `GLOBAL_BOOL_FLAGS` 表驱动 + `consumeGenericFlag`；`formatText` 拆 `formatVersionInfo` / `formatCommandList` / `formatDoctorReport`；contracts `parseMemoryMarkdown` 拆 `splitFrontmatter` / `parseFrontmatterFields` / `parseTagsField` / `splitContentDetail` 四纯函数；kernel / guard / providers / tools-builtin / storage / telemetry / plugins / retrieval 同法分簇 |
+| `noAssignInExpressions` | 14 | `while ((m = re.exec(s)))` → `for (const m of s.matchAll(re))`（`scripts/check-boundaries.ts`、`fix-broken-imports.mjs`、`restore-from-dist.mjs` 及各包实现） |
+| `noControlCharactersInRegex` ×2、`useIterableCallbackReturn` / `noUnsafeOptionalChaining` / `noDuplicateElseIf` / `noRedeclare` / `organizeImports` 各 ×1 | 7 | 逐条修复（contracts `utils/index.ts` 用 `biome check --write` 仅做 import 整理） |
+
+连带变化：warnings 14 → 12；infos 404 → 378——kernel 簇用 `LoosePart` 具名类型替代 `Record<string, unknown>` 下标访问，消解 26 条 `useLiteralKeys`（QQ-0007 候选 (c) 的局部实践）；其余 378 条仍待 QQ-0007 裁决，未动。
+
+**顺序契约保护**：`scripts/check-boundaries.ts` 因复杂度重构拆为 `collectImports` + `checkImportViolations` / `checkTsRefViolations` / `checkPkgDepViolations`，主函数以注释显式声明违规输出顺序契约（import → ts-ref → pkg-dep，各类内按包发现顺序），棘轮测试 `check-boundaries.test.ts` 通过，13 条违规输出与 §12.4 第 3 条逐位一致。
+
+**过程教训（记录在案）**：kernel 簇曾把 `emit('run.completed')` 抽进 helper 导致多一次 await 跳转、5 个测试失败——**同步块内的副作用顺序本身就是契约**，复杂度重构必须保持微任务时序；后改为保持原时序的抽法通过。
+
+#### 13.5 验证证据（§0.1 硬规则 10，不只看退出码）
+
+- 全量 `pnpm test`：`Test Files 94 passed (94)`、`Tests 1161 passed | 5 skipped (1166)`、EXIT=0
+- `pnpm typecheck`：EXIT=0（12 包，含全部本轮改动）
+- `pnpm lint`：EXIT=0，汇总 `0 errors / 12 warnings / 378 infos`（328 files）
+- `pnpm ci:guard`：EXIT=0
+- `pnpm check:boundaries`：EXIT=1，13 条违规内容与顺序逐位不变（预期红，待 QQ-0005(b)）
+- `pnpm verify`：**诚实记录——未全绿**。第一次通过第一步 lint，停在第二步 `check:boundaries`；§0.5 DoD 第 1 条仍不成立，但缺口性质已从「代码缺陷」收敛为「待裁决事项」
+
+#### 13.6 遗留与移交
+
+1. `check:boundaries` 13 条违规解除 → 依赖 **QQ-0005(b)**（审计倾向：新建 `eval/` workspace 项目安置 Eval runner，使其脱离 telemetry 的 `contracts`-only 白名单）
+2. 378 条 `useLiteralKeys` info → 依赖 **QQ-0007**（本轮 kernel 簇已示范候选 (c) 的修法与成本）
+3. 9 处功能性 stub 未接真（快照 §4）→ 阶段 2 及以后范围，不在本轮承诺内
+4. 7 项待裁决清单不变：QQ-0002、QQ-0003（枢纽，决定 SPEC §19 勾选处置与回写）、QQ-0004(c)(d)、QQ-0005(b)、QQ-0006、QQ-0007、QQ-0008
+5. **仓库外临时产物待人工清理**（沙箱限制，工具无法删除工作目录之外的文件）：`D:\Agent\deerflow-local-code\baseline-wt\`（git worktree 注册已解除，仅剩目录）与 `D:\Agent\deerflow-local-code\fix15-backup.patch`（子代理改动备份，改动已提交后即为无用），手动执行 `Remove-Item ..\baseline-wt -Recurse -Force; Remove-Item ..\fix15-backup.patch -Force` 即可
 
 ---
 

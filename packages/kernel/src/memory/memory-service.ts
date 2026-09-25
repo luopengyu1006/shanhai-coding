@@ -39,7 +39,12 @@ import {
   type Result,
 } from '@shanhai/contracts';
 import type { MemoryRepository } from '@shanhai/storage';
-import { checkDuplicate, detectConflict, evaluateMemoryWrite } from './memory-dedup.ts';
+import {
+  checkDuplicate,
+  detectConflict,
+  evaluateMemoryWrite,
+  type MemoryWritePipelineVerdict,
+} from './memory-dedup.ts';
 import { patternMine } from './memory-extractor.ts';
 import {
   type MemoryInjectionBudget,
@@ -79,6 +84,23 @@ export interface MemoryServiceDeps {
   working: WorkingMemoryService;
   policy?: MemoryPolicy;
   now?: () => IsoTimestamp;
+}
+
+type MemoryWriteError = InstanceType<typeof MemoryDuplicateError | typeof MemoryConflictError>;
+type MemoryWriteOutcome = Result<MemoryWriteResult, MemoryWriteError>;
+
+// 2) 冲突检测（互斥关键词 / 反向否定）：返回首个冲突候选
+function findConflictingCandidate<T extends MemoryEntry>(
+  input: MemoryWriteInput,
+  candidates: readonly T[],
+): { candidate: T; reason: string | undefined } | null {
+  for (const c of candidates) {
+    const conflict = detectConflict({ ...c, content: input.content } as typeof c, c);
+    if (conflict.isConflict) {
+      return { candidate: c, reason: conflict.reason };
+    }
+  }
+  return null;
 }
 
 export class MemoryService {
@@ -134,14 +156,7 @@ export class MemoryService {
   // §7.6 守则 1（去重）+ 守则 2（冲突消解）+ 守则 4（禁止密钥）
   //   M3-13 接入 memory-dedup 模块：checkDuplicate + detectConflict + evaluateMemoryWrite
   //   M3-14 接入 memory-secret-scanner：guardMemoryWrite 前置扫描
-  async write(
-    input: MemoryWriteInput,
-  ): Promise<
-    Result<
-      MemoryWriteResult,
-      InstanceType<typeof MemoryDuplicateError | typeof MemoryConflictError>
-    >
-  > {
+  async write(input: MemoryWriteInput): Promise<MemoryWriteOutcome> {
     const threshold = input.dedupeThreshold ?? this.policy.dedupeThreshold;
 
     // 0) §7.6 守则 4：密钥扫描（前置拦截）
@@ -175,16 +190,14 @@ export class MemoryService {
 
     // 2) 冲突检测（互斥关键词 / 反向否定）
     //   M3-11 接分类器后会替换为更准确的语义判定
-    for (const c of candidates) {
-      const conflict = detectConflict({ ...c, content: input.content } as typeof c, c);
-      if (conflict.isConflict) {
-        return err(
-          new MemoryConflictError({
-            message: `memory conflict: ${conflict.reason ?? 'unknown'}`,
-            details: { existingId: c.id, reason: conflict.reason },
-          }),
-        );
-      }
+    const hit = findConflictingCandidate(input, candidates);
+    if (hit) {
+      return err(
+        new MemoryConflictError({
+          message: `memory conflict: ${hit.reason ?? 'unknown'}`,
+          details: { existingId: hit.candidate.id, reason: hit.reason },
+        }),
+      );
     }
 
     // 3) 合并判定（兜底：未来 M3-11 classifier 接进来后细化）
@@ -194,24 +207,31 @@ export class MemoryService {
       { threshold },
     );
     if (verdict.outcome === 'reject') {
-      if (verdict.needsUserConfirmation) {
-        return err(
-          new MemoryConflictError({
-            message: `memory conflict requires user confirmation: ${verdict.reason}`,
-            details: {
-              needsUserConfirmation: true,
-              ...(verdict.matchedId !== undefined ? { existingId: verdict.matchedId } : {}),
-              reason: verdict.reason,
-            },
-          }),
-        );
-      }
-      // keep_existing：静默拒收（返回 ok 但 entry 为空）
-      const written = await this.store.write({ ...input, status: 'rejected' });
-      return ok(written);
+      return this.rejectFromVerdict(input, verdict);
     }
 
     const written = await this.store.write(input);
+    return ok(written);
+  }
+
+  private async rejectFromVerdict(
+    input: MemoryWriteInput,
+    verdict: MemoryWritePipelineVerdict,
+  ): Promise<MemoryWriteOutcome> {
+    if (verdict.needsUserConfirmation) {
+      return err(
+        new MemoryConflictError({
+          message: `memory conflict requires user confirmation: ${verdict.reason}`,
+          details: {
+            needsUserConfirmation: true,
+            ...(verdict.matchedId !== undefined ? { existingId: verdict.matchedId } : {}),
+            reason: verdict.reason,
+          },
+        }),
+      );
+    }
+    // keep_existing：静默拒收（返回 ok 但 entry 为空）
+    const written = await this.store.write({ ...input, status: 'rejected' });
     return ok(written);
   }
 

@@ -105,8 +105,9 @@ describe('splitByLineWindow (M3-03 §5.6.6 行窗降级)', () => {
 // ─── 2. 节点切分（splitBySyntaxNodes）─────────────────────
 describe('splitBySyntaxNodes (M3-03 §5.6.6 节点切分)', () => {
   it('splits TypeScript source by function/class declarations', () => {
-    const src = `import { foo } from 'x';
-function alpha() { return 1; }
+    // ParsedSymbol 行号是 0-based（RegexBackend 用 lines 下标、tree-sitter 用 row），
+    //   fixture 必须与源码逐行对齐；本用例首行即 symbol（头部夹缝由下一个用例覆盖）
+    const src = `function alpha() { return 1; }
 function beta() { return 2; }
 class Gamma {}
 `;
@@ -115,32 +116,32 @@ class Gamma {}
         name: 'alpha',
         kind: 'function',
         container: null,
-        startLine: 2,
-        endLine: 2,
+        startLine: 0,
+        endLine: 0,
         signature: 'function alpha()',
       },
       {
         name: 'beta',
         kind: 'function',
         container: null,
-        startLine: 3,
-        endLine: 3,
+        startLine: 1,
+        endLine: 1,
         signature: 'function beta()',
       },
       {
         name: 'Gamma',
         kind: 'class',
         container: null,
-        startLine: 4,
-        endLine: 4,
+        startLine: 2,
+        endLine: 2,
         signature: 'class Gamma',
       },
     ];
     const chunks = splitBySyntaxNodes(src, TYPESCRIPT_LANG, symbols);
     // 3 个 symbol + 0 个 gap（无空行夹缝内容）
     expect(chunks).toHaveLength(3);
-    expect(chunks[0]?.startLine).toBe(2);
-    expect(chunks[2]?.startLine).toBe(4);
+    expect(chunks[0]?.startLine).toBe(0);
+    expect(chunks[2]?.startLine).toBe(2);
     for (const c of chunks) expect(c.reason).toBe('syntax');
   });
 
@@ -154,14 +155,14 @@ function alpha() { return FOO; }
         name: 'alpha',
         kind: 'function',
         container: null,
-        startLine: 3,
-        endLine: 3,
+        startLine: 2,
+        endLine: 2,
         signature: 'function alpha()',
       },
     ];
     const chunks = splitBySyntaxNodes(src, TYPESCRIPT_LANG, symbols);
     expect(chunks).toHaveLength(2);
-    expect(chunks[0]?.reason).toBe('window'); // gap (line 0..2)
+    expect(chunks[0]?.reason).toBe('window'); // gap (line 0..1)
     expect(chunks[1]?.reason).toBe('syntax'); // alpha
   });
 

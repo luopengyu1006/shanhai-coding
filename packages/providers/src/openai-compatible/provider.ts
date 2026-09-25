@@ -10,11 +10,69 @@ import type {
   ProviderHealth,
 } from '@shanhai/contracts';
 import { request } from 'undici';
-import { buildOpenAiChatBody, createSseState, finalizeAccumulator, parseSseLine } from './sse.ts';
+import {
+  buildOpenAiChatBody,
+  createSseState,
+  finalizeAccumulator,
+  type OpenAiChatRequestBody,
+  parseSseLine,
+  type SseAccumulatorState,
+} from './sse.ts';
 
 export interface OpenAiCompatibleProviderOptions {
   config: ProviderConfig;
   fetchImpl?: typeof fetch;
+}
+
+interface StreamTiming {
+  ttftMs: number;
+  firstDelta: boolean;
+}
+
+class SseLineBuffer {
+  private buffer = '';
+
+  push(text: string): string[] {
+    this.buffer += text;
+    const lines: string[] = [];
+    let sep = this.buffer.indexOf('\n');
+    while (sep !== -1) {
+      const line = this.buffer.slice(0, sep).replace(/\r$/, '');
+      this.buffer = this.buffer.slice(sep + 1);
+      if (isParsableLine(line)) lines.push(line);
+      sep = this.buffer.indexOf('\n');
+    }
+    return lines;
+  }
+}
+
+function isParsableLine(line: string): boolean {
+  return line.startsWith('data:') || line.startsWith('event:') || line.length > 0;
+}
+
+function buildChatRequestBody(req: LlmRequest): OpenAiChatRequestBody {
+  const body = buildOpenAiChatBody(req, '', req.tools);
+  body.model = req.meta.purpose ?? body.model;
+  if (body.model.length === 0) body.model = 'default';
+  return body;
+}
+
+function trackFirstDelta(timing: StreamTiming, chunk: LlmStreamChunk, startMs: number): void {
+  if (!timing.firstDelta || chunk.type !== 'text_delta') return;
+  timing.ttftMs = Date.now() - startMs;
+  timing.firstDelta = false;
+}
+
+function withUsageTiming(chunk: LlmStreamChunk, ttftMs: number, startMs: number): LlmStreamChunk {
+  if (chunk.type !== 'usage') return chunk;
+  return {
+    type: 'usage',
+    usage: { ...chunk.usage, latencyMs: Date.now() - startMs, ttftMs },
+  };
+}
+
+function shouldEmitToolCallsFinish(toolCallCount: number, finishReason: string | null): boolean {
+  return toolCallCount > 0 && (finishReason == null || finishReason === 'stop');
 }
 
 export class OpenAiCompatibleProvider implements ModelProvider {
@@ -54,12 +112,9 @@ export class OpenAiCompatibleProvider implements ModelProvider {
 
   async *chatStream(req: LlmRequest): AsyncIterable<LlmStreamChunk> {
     const url = `${this.config.baseUrl.replace(/\/$/, '')}/v1/chat/completions`;
-    const body = buildOpenAiChatBody(req, req.meta.attempt === 0 ? '' : '', req.tools);
-    body.model = req.meta.purpose ?? body.model;
-    if (body.model.length === 0) body.model = 'default';
+    const body = buildChatRequestBody(req);
     const startMs = Date.now();
-    let ttft = 0;
-    let firstDelta = true;
+    const timing: StreamTiming = { ttftMs: 0, firstDelta: true };
 
     const res = await this.fetchImpl(url, {
       method: 'POST',
@@ -77,50 +132,33 @@ export class OpenAiCompatibleProvider implements ModelProvider {
 
     const state = createSseState();
     const decoder = new TextDecoder();
-    let buffer = '';
-
+    const lineBuffer = new SseLineBuffer();
     const reader = res.body.getReader();
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      let sep = buffer.indexOf('\n');
-      while (sep !== -1) {
-        const line = buffer.slice(0, sep).replace(/\r$/, '');
-        buffer = buffer.slice(sep + 1);
-        if (line.startsWith('data:') || line.startsWith('event:') || line.length > 0) {
-          const { chunks } = parseSseLine({ rawLine: line, state });
-          for (const c of chunks) {
-            if (firstDelta && c.type === 'text_delta') {
-              ttft = Date.now() - startMs;
-              firstDelta = false;
-            }
-            yield c;
-          }
+      for (const line of lineBuffer.push(decoder.decode(value, { stream: true }))) {
+        for (const c of parseSseLine({ rawLine: line, state }).chunks) {
+          trackFirstDelta(timing, c, startMs);
+          yield c;
         }
-        sep = buffer.indexOf('\n');
       }
     }
 
-    const finalized = finalizeAccumulator(state, body.model, this.id);
+    yield* this.finalizeStream(state, body.model, timing, startMs);
+  }
+
+  private *finalizeStream(
+    state: SseAccumulatorState,
+    model: string,
+    timing: StreamTiming,
+    startMs: number,
+  ): Generator<LlmStreamChunk> {
+    const finalized = finalizeAccumulator(state, model, this.id);
     for (const c of finalized.chunks) {
-      if (c.type === 'usage') {
-        yield {
-          type: 'usage',
-          usage: {
-            ...c.usage,
-            latencyMs: Date.now() - startMs,
-            ttftMs: ttft,
-          },
-        };
-      } else {
-        yield c;
-      }
+      yield withUsageTiming(c, timing.ttftMs, startMs);
     }
-    if (
-      finalized.toolCalls.length > 0 &&
-      (state.finishReason == null || state.finishReason === 'stop')
-    ) {
+    if (shouldEmitToolCallsFinish(finalized.toolCalls.length, state.finishReason)) {
       yield { type: 'finish', finishReason: 'tool_calls' };
     }
   }
@@ -196,30 +234,34 @@ function classifyHttpError(status: number): FinishReason {
 }
 
 async function undiciFetch(url: string, init: RequestInit | undefined): Promise<Response> {
-  const headers: Record<string, string> = {};
-  if (init?.headers) {
-    const h = init.headers;
-    if (h instanceof Headers) {
-      for (const [k, v] of h.entries()) headers[k] = v;
-    } else if (Array.isArray(h)) {
-      for (const pair of h) {
-        if (Array.isArray(pair) && pair.length === 2) {
-          const k = pair[0];
-          const v = pair[1];
-          if (typeof k === 'string') headers[k] = String(v);
-        }
-      }
-    } else {
-      Object.assign(headers, h as Record<string, string>);
-    }
-  }
   const res = await request(url, {
     method: ((init?.method as string | undefined) ?? 'GET') as 'GET',
-    headers,
+    headers: normalizeHeaders(init?.headers),
     ...(init?.body != null ? { body: init.body as string } : {}),
   });
   return new Response(res.body, {
     status: res.statusCode,
     headers: res.headers as unknown as Record<string, string>,
   });
+}
+
+function normalizeHeaders(h: RequestInit['headers']): Record<string, string> {
+  const headers: Record<string, string> = {};
+  if (!h) return headers;
+  if (h instanceof Headers) {
+    for (const [k, v] of h.entries()) headers[k] = v;
+    return headers;
+  }
+  if (Array.isArray(h)) {
+    for (const pair of h) mergeHeaderPair(headers, pair);
+    return headers;
+  }
+  Object.assign(headers, h as Record<string, string>);
+  return headers;
+}
+
+function mergeHeaderPair(headers: Record<string, string>, pair: unknown): void {
+  if (!Array.isArray(pair) || pair.length !== 2) return;
+  const k: unknown = pair[0];
+  if (typeof k === 'string') headers[k] = String(pair[1]);
 }

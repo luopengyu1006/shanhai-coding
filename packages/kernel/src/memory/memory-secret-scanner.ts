@@ -115,8 +115,8 @@ function countCharClasses(s: string): number {
 function scanHighEntropy(text: string, threshold: number, minLen: number): SecretHit[] {
   const hits: SecretHit[] = [];
   const re = new RegExp(`\\S{${minLen},}`, 'g');
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(text))) {
+  let m = re.exec(text);
+  while (m !== null) {
     const candidate = m[0];
     const entropy = shannonEntropy(candidate);
     const sequential = isSequentialCharset(candidate);
@@ -136,6 +136,7 @@ function scanHighEntropy(text: string, threshold: number, minLen: number): Secre
         entropy,
       });
     }
+    m = re.exec(text);
   }
   return hits;
 }
@@ -168,8 +169,8 @@ export function scanMemoryContent(content: string, opts: MemoryScanOptions = {})
   for (const { kind, re, redaction } of REGEX_PATTERNS) {
     if (opts.disableGenericKv && kind === 'generic_kv') continue;
     const r = new RegExp(re.source, re.flags.includes('g') ? re.flags : `${re.flags}g`);
-    let m: RegExpExecArray | null;
-    while ((m = r.exec(content))) {
+    let m = r.exec(content);
+    while (m !== null) {
       hits.push({
         kind,
         redacted: redaction,
@@ -177,6 +178,7 @@ export function scanMemoryContent(content: string, opts: MemoryScanOptions = {})
         length: m[0].length,
       });
       kinds.add(kind);
+      m = r.exec(content);
     }
   }
 

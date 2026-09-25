@@ -3,7 +3,8 @@
 //   - impact: 改动影响面分析：给定符号，返回所有传递依赖方
 //   - 循环依赖不死循环（visited 集合）
 
-import { readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
 import {
   err,
   ok,
@@ -12,7 +13,7 @@ import {
   ToolNotFoundError,
   ToolValidationError,
 } from '@shanhai/contracts';
-import type { IndexedSymbol, SymbolIndexer } from '@shanhai/retrieval';
+import type { SymbolIndexer } from '@shanhai/retrieval';
 import { makeManifest } from './manifest.ts';
 
 export interface CodeintelDependenciesInput {
@@ -99,52 +100,68 @@ export const codeintelDependenciesTool: Tool<
     } catch {
       return ok({ edges: [] });
     }
-    const directImports = extractImports(content, input.path);
     const out: DependencyEdge[] = [];
 
     if (direction === 'imports' || direction === 'both') {
-      const seen = new Set<string>();
-      const stack: Array<{ path: string; depth: number }> = directImports.map((p) => ({
-        path: p,
-        depth: 0,
-      }));
-      while (stack.length > 0 && out.length < maxResults) {
-        const cur = stack.shift();
-        if (!cur || seen.has(cur.path) || cur.depth > maxDepth) continue;
-        seen.add(cur.path);
-        try {
-          const nested = readFileSync(cur.path, 'utf-8');
-          const nestedImports = extractImports(nested, cur.path);
-          out.push({ from: input.path, to: cur.path, symbols: extractUsedSymbols(nested) });
-          for (const ni of nestedImports) stack.push({ path: ni, depth: cur.depth + 1 });
-        } catch {
-          // ignore
-        }
-      }
+      collectForwardEdges(
+        input.path,
+        extractImports(content, input.path),
+        maxDepth,
+        maxResults,
+        out,
+      );
     }
     if (direction === 'importers' || direction === 'both') {
-      const importPath = input.path;
-      const all: IndexedSymbol[] = [];
-      const allFiles = new Set<string>();
-      svc.indexer.listSymbols('p').forEach((s) => allFiles.add(s.path));
-      for (const f of allFiles) {
-        if (f === importPath) continue;
-        try {
-          const src = readFileSync(f, 'utf-8');
-          if (src.includes(importPath.replace(/\\/g, '/'))) {
-            const syms = extractUsedSymbols(src);
-            out.push({ from: f, to: importPath, symbols: syms });
-            void all;
-            if (out.length >= maxResults) break;
-          }
-        } catch {
-          // ignore
-        }
-      }
+      // 不能依赖符号索引枚举文件：indexAll 未必已执行过；直接按工作区源文件扫反向依赖
+      const root = ctx.workspaceRoot || dirname(input.path);
+      collectBackwardEdges(input.path, root, maxResults, out);
     }
     return ok({ edges: out.slice(0, maxResults) });
   },
 };
+
+// 正向依赖：从入口文件的直接 import 出发做 BFS，深度受 maxDepth 限制，
+// visited 集合保证循环依赖不会死循环。
+function collectForwardEdges(
+  entryPath: string,
+  directImports: string[],
+  maxDepth: number,
+  maxResults: number,
+  out: DependencyEdge[],
+): void {
+  const seen = new Set<string>();
+  const stack: Array<{ path: string; from: string; depth: number }> = directImports.map((p) => ({
+    path: p,
+    from: entryPath,
+    depth: 0,
+  }));
+  while (stack.length > 0 && out.length < maxResults) {
+    const cur = stack.shift();
+    if (!cur || cur.depth > maxDepth) continue;
+    const key = normalizePath(cur.path);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const nested = readSource(cur.path);
+    if (nested === null) continue;
+    out.push({ from: cur.from, to: cur.path, symbols: extractUsedSymbols(nested) });
+    for (const ni of extractImports(nested, cur.path)) {
+      stack.push({ path: ni, from: cur.path, depth: cur.depth + 1 });
+    }
+  }
+}
+
+// 反向依赖：扫描工作区源文件，凡 import 了 entryPath 者产出一条 f → entryPath 边。
+function collectBackwardEdges(
+  entryPath: string,
+  root: string,
+  maxResults: number,
+  out: DependencyEdge[],
+): void {
+  for (const f of findImporters(entryPath, root)) {
+    if (out.length >= maxResults) break;
+    out.push({ from: f, to: entryPath, symbols: extractUsedSymbols(readSource(f) ?? '') });
+  }
+}
 
 export const codeintelImpactTool: Tool<CodeintelImpactInput, CodeintelImpactOutput> = {
   manifest: makeManifest({
@@ -195,23 +212,8 @@ export const codeintelImpactTool: Tool<CodeintelImpactInput, CodeintelImpactOutp
 
     const impacted = new Map<string, { path: string; via: string[]; depth: number }>();
     for (const def of defs) {
-      const seen = new Set<string>([def.path]);
-      const queue: Array<{ path: string; via: string[]; depth: number }> = [
-        { path: def.path, via: [def.path], depth: 0 },
-      ];
-      while (queue.length > 0 && impacted.size < maxResults) {
-        const cur = queue.shift();
-        if (!cur) break;
-        if (cur.depth > 0) {
-          impacted.set(cur.path, cur);
-        }
-        if (cur.depth >= maxDepth) continue;
-        for (const f of filesImporting(cur.path)) {
-          if (seen.has(f)) continue;
-          seen.add(f);
-          queue.push({ path: f, via: [...cur.via, f], depth: cur.depth + 1 });
-        }
-      }
+      const root = ctx.workspaceRoot || dirname(def.path);
+      collectImpactedFiles(def.path, root, maxDepth, maxResults, impacted);
     }
     return ok({
       impactedFiles: Array.from(impacted.values()).slice(0, maxResults),
@@ -219,100 +221,142 @@ export const codeintelImpactTool: Tool<CodeintelImpactInput, CodeintelImpactOutp
   },
 };
 
+// 从单个定义点出发反向 BFS：depth 0 是定义文件自身（不计入影响面），
+// 其后每一层都是「import 了上一层某个文件」的传递依赖方。
+function collectImpactedFiles(
+  defPath: string,
+  root: string,
+  maxDepth: number,
+  maxResults: number,
+  impacted: Map<string, { path: string; via: string[]; depth: number }>,
+): void {
+  const seen = new Set<string>([normalizePath(defPath)]);
+  const queue: Array<{ path: string; via: string[]; depth: number }> = [
+    { path: defPath, via: [defPath], depth: 0 },
+  ];
+  while (queue.length > 0 && impacted.size < maxResults) {
+    const cur = queue.shift();
+    if (!cur) break;
+    if (cur.depth > 0) {
+      impacted.set(normalizePath(cur.path), cur);
+    }
+    if (cur.depth >= maxDepth) continue;
+    for (const f of findImporters(cur.path, root)) {
+      const key = normalizePath(f);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      queue.push({ path: f, via: [...cur.via, f], depth: cur.depth + 1 });
+    }
+  }
+}
+
+const IGNORED_DIRS = new Set([
+  'node_modules',
+  'dist',
+  '.git',
+  'out',
+  '.next',
+  '.cache',
+  'coverage',
+]);
+const SOURCE_FILE_RE = /\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs)$/;
+const RESOLVE_EXTENSIONS = ['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs'];
+const MAX_SCAN_DEPTH = 8;
+
+// 路径一律经 resolve 归一（Windows 下为反斜杠 + 盘符大写），比较时再按平台忽略大小写。
+function normalizePath(p: string): string {
+  const abs = resolve(p);
+  return process.platform === 'win32' ? abs.toLowerCase() : abs;
+}
+
+function samePath(a: string, b: string): boolean {
+  return normalizePath(a) === normalizePath(b);
+}
+
+function readSource(file: string): string | null {
+  try {
+    return readFileSync(file, 'utf-8');
+  } catch {
+    return null;
+  }
+}
+
 function extractImports(source: string, fromPath: string): string[] {
-  const dir = fromPath.replace(/\/[^/]*$/, '');
   const out: string[] = [];
-  const re = /(?:import|from)\s+["']([^"']+)["']/g;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(source))) {
+  // 每次新建正则：带 g 的模块级正则会因 lastIndex 残留而漏匹配
+  const re = /(?:\bfrom|\bimport|\brequire)\s*\(?\s*["']([^"']+)["']/g;
+  for (const m of source.matchAll(re)) {
     const spec = m[1];
-    if (!spec) continue;
-    if (!spec.startsWith('.')) continue;
-    const resolved = resolveImport(spec, dir);
+    if (!spec?.startsWith('.')) continue;
+    const resolved = resolveImport(spec, fromPath);
     if (resolved) out.push(resolved);
   }
   return out;
 }
 
-function resolveImport(spec: string, dir: string): string {
-  const base = `${dir}/${spec}`;
-  if (exists(base)) return base;
-  for (const ext of ['', '.ts', '.tsx', '.js', '.jsx']) {
-    const p = `${base}${ext}`;
-    if (exists(p)) return p;
+// 相对 import 说明符 → 磁盘上的真实文件；定位不到时返回 null（避免产出悬空依赖边）
+function resolveImport(spec: string, fromPath: string): string | null {
+  const base = resolve(dirname(fromPath), spec);
+  if (existsFile(base)) return base;
+  for (const ext of RESOLVE_EXTENSIONS) {
+    if (existsFile(`${base}${ext}`)) return `${base}${ext}`;
   }
-  if (exists(`${base}/index.ts`)) return `${base}/index.ts`;
-  return base;
+  for (const ext of RESOLVE_EXTENSIONS) {
+    const indexFile = resolve(base, `index${ext}`);
+    if (existsFile(indexFile)) return indexFile;
+  }
+  return null;
 }
 
-function exists(p: string): boolean {
+function existsFile(p: string): boolean {
   try {
-    const fs = require('node:fs') as typeof import('node:fs');
-    return fs.existsSync(p);
+    return existsSync(p) && statSync(p).isFile();
   } catch {
     return false;
   }
 }
 
+function collectSourceFiles(dir: string, out: string[], depth = 0): void {
+  if (depth > MAX_SCAN_DEPTH) return;
+  let entries: import('node:fs').Dirent[];
+  try {
+    entries = readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const e of entries) {
+    if (IGNORED_DIRS.has(e.name) || e.name.startsWith('.')) continue;
+    const full = resolve(dir, e.name);
+    if (e.isDirectory()) collectSourceFiles(full, out, depth + 1);
+    else if (e.isFile() && SOURCE_FILE_RE.test(e.name)) out.push(full);
+  }
+}
+
+// 反向依赖：扫描 root 下所有源文件，凡其相对 import 解析后指向 target 者即为 importer
+function findImporters(target: string, root: string): string[] {
+  const files: string[] = [];
+  collectSourceFiles(root, files);
+  const out: string[] = [];
+  for (const f of files) {
+    if (samePath(f, target)) continue;
+    const src = readSource(f);
+    if (src === null) continue;
+    if (extractImports(src, f).some((p) => samePath(p, target))) out.push(f);
+  }
+  return out;
+}
+
 function extractUsedSymbols(source: string): string[] {
   const out = new Set<string>();
   const re = /\b(?:import|export)\s+(?:\{([^}]+)\}|(\w+))/g;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(source))) {
+  for (const m of source.matchAll(re)) {
     const named = m[1] ?? m[2];
     if (!named) continue;
     if (m[1]) {
-      for (const s of named.split(',').map((s) => s.trim())) out.add(s);
+      for (const s of named.split(',').map((x) => x.trim())) out.add(s);
     } else {
       out.add(named);
     }
   }
   return [...out];
-}
-
-function filesImporting(path: string): string[] {
-  const dir = path.replace(/\/[^/]*$/, '');
-  const out: string[] = [];
-  const fs = require('node:fs') as typeof import('node:fs');
-  walkForImporters(dir, path, out, fs, new Set());
-  return out;
-}
-
-function walkForImporters(
-  dir: string,
-  target: string,
-  out: string[],
-  fs: typeof import('node:fs'),
-  visited: Set<string>,
-): void {
-  if (visited.has(dir)) return;
-  visited.add(dir);
-  let entries: import('node:fs').Dirent[];
-  try {
-    entries = fs.readdirSync(dir, { withFileTypes: true });
-  } catch {
-    return;
-  }
-  const ignore = new Set(['node_modules', 'dist', '.git']);
-  for (const e of entries) {
-    if (ignore.has(e.name)) continue;
-    const full = `${dir}/${e.name}`;
-    if (e.isDirectory()) {
-      walkForImporters(full, target, out, fs, visited);
-    } else if (e.isFile() && /\.(ts|tsx|js|jsx)$/.test(e.name)) {
-      try {
-        const src = fs.readFileSync(full, 'utf-8');
-        if (src.includes(target) && hasImportShape(src, target)) {
-          out.push(full);
-        }
-      } catch {
-        // ignore
-      }
-    }
-  }
-}
-
-function hasImportShape(src: string, target: string): boolean {
-  const re = /from\s+['"]\.\.?\/[^'"]*['"]/;
-  return re.test(src) && src.includes(target.replace(/\\/g, '/'));
 }

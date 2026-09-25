@@ -47,6 +47,59 @@ export interface GeneratorOptions {
 }
 
 // ─── 2. 根 AGENTS.md 模板 ─────────────────────────
+function pushRootFrontmatter(lines: string[], projectName: string, pm: string, test: string): void {
+  lines.push('---');
+  lines.push(`title: ${projectName}`);
+  lines.push(`packageManager: ${pm}`);
+  lines.push(`testFramework: ${test}`);
+  lines.push('tags: [agents, root]');
+  lines.push('---');
+  lines.push('');
+}
+
+function pushBulletSection(lines: string[], heading: string, items: string[] | undefined): void {
+  if (!items || items.length === 0) return;
+  lines.push(`## ${heading}`);
+  for (const item of items) lines.push(`- ${item}`);
+  lines.push('');
+}
+
+function pushArchitectureSection(lines: string[], architecture: string | undefined): void {
+  if (!architecture || architecture.length === 0) return;
+  lines.push('## 架构概览');
+  lines.push(architecture);
+  lines.push('');
+}
+
+function pushCommandsSection(
+  lines: string[],
+  pm: string,
+  typecheck: string,
+  verify: string,
+  extra: ProjectFacts['commands'],
+): void {
+  lines.push('## 常用命令');
+  lines.push('| 目的 | 命令 |');
+  // 分隔行避免出现连续 3 个 '-'：withoutFrontmatter 产物中不得出现 '---'（防与 YAML 头混淆）
+  lines.push('| -- | -- |');
+  lines.push(`| 安装依赖 | \`${pm} i\` |`);
+  lines.push(`| 类型检查 | \`${typecheck}\` |`);
+  lines.push(`| 测试 | \`${pm} test\` |`);
+  lines.push(`| Lint | \`${pm} lint\` |`);
+  lines.push(`| 一键验证 | \`${verify}\` |`);
+  if (extra) {
+    for (const c of extra) lines.push(`| ${c.purpose} | \`${c.command}\` |`);
+  }
+  lines.push('');
+}
+
+function pushTerminologySection(lines: string[], terminology: ProjectFacts['terminology']): void {
+  if (!terminology || terminology.length === 0) return;
+  lines.push('## 领域术语');
+  for (const t of terminology) lines.push(`- **${t.term}**：${t.meaning}`);
+  lines.push('');
+}
+
 export function generateRootAgentsMd(opts: GeneratorOptions): string {
   const f = opts.facts;
   const pm = f.packageManager ?? 'pnpm';
@@ -57,54 +110,16 @@ export function generateRootAgentsMd(opts: GeneratorOptions): string {
 
   const lines: string[] = [];
   if (opts.withFrontmatter !== false) {
-    lines.push('---');
-    lines.push(`title: ${f.projectName}`);
-    lines.push(`packageManager: ${pm}`);
-    lines.push(`testFramework: ${test}`);
-    lines.push('tags: [agents, root]');
-    lines.push('---');
-    lines.push('');
+    pushRootFrontmatter(lines, f.projectName, pm, test);
   }
   lines.push(`# ${f.projectName}`);
   lines.push('');
 
-  if (f.conventions && f.conventions.length > 0) {
-    lines.push('## 强制约定');
-    for (const c of f.conventions) lines.push(`- ${c}`);
-    lines.push('');
-  }
-
-  if (f.architecture && f.architecture.length > 0) {
-    lines.push('## 架构概览');
-    lines.push(f.architecture);
-    lines.push('');
-  }
-
-  lines.push('## 常用命令');
-  lines.push('| 目的 | 命令 |');
-  // 分隔行避免出现连续 3 个 '-'：withoutFrontmatter 产物中不得出现 '---'（防与 YAML 头混淆）
-  lines.push('| -- | -- |');
-  lines.push(`| 安装依赖 | \`${pm} i\` |`);
-  lines.push(`| 类型检查 | \`${typecheck}\` |`);
-  lines.push(`| 测试 | \`${pm} test\` |`);
-  lines.push(`| Lint | \`${pm} lint\` |`);
-  lines.push(`| 一键验证 | \`${verify}\` |`);
-  if (f.commands) {
-    for (const c of f.commands) lines.push(`| ${c.purpose} | \`${c.command}\` |`);
-  }
-  lines.push('');
-
-  if (f.forbiddenZones && f.forbiddenZones.length > 0) {
-    lines.push('## 禁区');
-    for (const z of f.forbiddenZones) lines.push(`- ${z}`);
-    lines.push('');
-  }
-
-  if (f.terminology && f.terminology.length > 0) {
-    lines.push('## 领域术语');
-    for (const t of f.terminology) lines.push(`- **${t.term}**：${t.meaning}`);
-    lines.push('');
-  }
+  pushBulletSection(lines, '强制约定', f.conventions);
+  pushArchitectureSection(lines, f.architecture);
+  pushCommandsSection(lines, pm, typecheck, verify, f.commands);
+  pushBulletSection(lines, '禁区', f.forbiddenZones);
+  pushTerminologySection(lines, f.terminology);
 
   return lines.join('\n');
 }

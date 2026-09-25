@@ -107,24 +107,40 @@ export interface TreeSitterLike {
   parse(input: string): { rootNode: TreeNode };
 }
 
+interface LanguageRule {
+  suffixes: readonly string[];
+  language: Language;
+  excludeSuffixes?: readonly string[];
+}
+
+const LANGUAGE_RULES: readonly LanguageRule[] = [
+  { suffixes: ['.ts'], language: 'typescript', excludeSuffixes: ['.d.ts'] },
+  { suffixes: ['.tsx'], language: 'tsx' },
+  { suffixes: ['.js', '.cjs', '.mjs'], language: 'javascript' },
+  { suffixes: ['.jsx'], language: 'jsx' },
+  { suffixes: ['.py', '.pyi'], language: 'python' },
+  { suffixes: ['.go'], language: 'go' },
+  { suffixes: ['.rs'], language: 'rust' },
+  { suffixes: ['.java'], language: 'java' },
+  { suffixes: ['.json'], language: 'json' },
+  { suffixes: ['.yml', '.yaml'], language: 'yaml' },
+  { suffixes: ['.md', '.markdown'], language: 'markdown' },
+  { suffixes: ['.sh', '.bash', '.zsh'], language: 'shell' },
+  { suffixes: ['.css'], language: 'css' },
+  { suffixes: ['.html', '.htm'], language: 'html' },
+];
+
 export function detectLanguage(filePath: string): Language {
   const lower = filePath.toLowerCase();
-  if (lower.endsWith('.ts') && !lower.endsWith('.d.ts')) return 'typescript';
-  if (lower.endsWith('.tsx')) return 'tsx';
-  if (lower.endsWith('.js') || lower.endsWith('.cjs') || lower.endsWith('.mjs'))
-    return 'javascript';
-  if (lower.endsWith('.jsx')) return 'jsx';
-  if (lower.endsWith('.py') || lower.endsWith('.pyi')) return 'python';
-  if (lower.endsWith('.go')) return 'go';
-  if (lower.endsWith('.rs')) return 'rust';
-  if (lower.endsWith('.java')) return 'java';
-  if (lower.endsWith('.json')) return 'json';
-  if (lower.endsWith('.yml') || lower.endsWith('.yaml')) return 'yaml';
-  if (lower.endsWith('.md') || lower.endsWith('.markdown')) return 'markdown';
-  if (lower.endsWith('.sh') || lower.endsWith('.bash') || lower.endsWith('.zsh')) return 'shell';
-  if (lower.endsWith('.css')) return 'css';
-  if (lower.endsWith('.html') || lower.endsWith('.htm')) return 'html';
+  for (const rule of LANGUAGE_RULES) {
+    if (matchesLanguageRule(lower, rule)) return rule.language;
+  }
   return 'unknown';
+}
+
+function matchesLanguageRule(lower: string, rule: LanguageRule): boolean {
+  if (rule.excludeSuffixes?.some((s) => lower.endsWith(s))) return false;
+  return rule.suffixes.some((s) => lower.endsWith(s));
 }
 
 export class RegexBackend implements ParserBackend {
@@ -273,72 +289,70 @@ function lineAt(source: string, lineIdx: number): string {
   return source.split('\n')[lineIdx] ?? '';
 }
 
+interface JsSymbolRule {
+  re: RegExp;
+  kind: ParsedSymbol['kind'];
+  container: string | null;
+  guard?: (line: string) => boolean;
+}
+
+const JS_LIKE_SYMBOL_RULES: readonly JsSymbolRule[] = [
+  {
+    re: /^(?:export\s+)?(?:async\s+)?function\s+([A-Za-z_$][\w$]*)/,
+    kind: 'function',
+    container: null,
+  },
+  {
+    re: /^(?:export\s+)?(?:abstract\s+)?class\s+([A-Za-z_$][\w$]*)/,
+    kind: 'class',
+    container: null,
+  },
+  {
+    re: /^(?:export\s+)?interface\s+([A-Za-z_$][\w$]*)/,
+    kind: 'interface',
+    container: null,
+  },
+  {
+    re: /^(?:export\s+)?type\s+([A-Za-z_$][\w$]*)/,
+    kind: 'type',
+    container: null,
+  },
+  {
+    // class 成员方法：允许前置修饰符（public/static/get/set/... 以及显式 `method` 标记），
+    //   方法名 = 紧邻 '(' 的标识符（原来只认「缩进 + 单个标识符 + (」，
+    //   导致 `method m1() {}` / `public static m1() {}` 这类成员一个都抽不到）
+    re: /^\s+(?:async\s+)?(?:(?:public|private|protected|static|readonly|abstract|override|declare|get|set|method)\s+)*([A-Za-z_$][\w$]*)\s*\(/,
+    kind: 'method',
+    container: '(class)',
+    guard: (ln) => /^\s/.test(ln) && !ln.includes('=>'),
+  },
+];
+
 function extractJsLikeSymbols(source: string): ParsedSymbol[] {
   const out: ParsedSymbol[] = [];
   const lines = source.split('\n');
   for (let i = 0; i < lines.length; i += 1) {
-    const ln = lines[i] ?? '';
-    const fnDecl = /^(?:export\s+)?(?:async\s+)?function\s+([A-Za-z_$][\w$]*)/.exec(ln);
-    if (fnDecl) {
-      out.push({
-        name: fnDecl[1] ?? '',
-        kind: 'function',
-        container: null,
-        startLine: i,
-        endLine: i,
-        signature: ln.trim().slice(0, 200),
-      });
-      continue;
-    }
-    const classDecl = /^(?:export\s+)?(?:abstract\s+)?class\s+([A-Za-z_$][\w$]*)/.exec(ln);
-    if (classDecl) {
-      out.push({
-        name: classDecl[1] ?? '',
-        kind: 'class',
-        container: null,
-        startLine: i,
-        endLine: i,
-        signature: ln.trim().slice(0, 200),
-      });
-      continue;
-    }
-    const ifaceDecl = /^(?:export\s+)?interface\s+([A-Za-z_$][\w$]*)/.exec(ln);
-    if (ifaceDecl) {
-      out.push({
-        name: ifaceDecl[1] ?? '',
-        kind: 'interface',
-        container: null,
-        startLine: i,
-        endLine: i,
-        signature: ln.trim().slice(0, 200),
-      });
-      continue;
-    }
-    const typeDecl = /^(?:export\s+)?type\s+([A-Za-z_$][\w$]*)/.exec(ln);
-    if (typeDecl) {
-      out.push({
-        name: typeDecl[1] ?? '',
-        kind: 'type',
-        container: null,
-        startLine: i,
-        endLine: i,
-        signature: ln.trim().slice(0, 200),
-      });
-      continue;
-    }
-    const methodDecl = /^\s+(?:async\s+)?([A-Za-z_$][\w$]*)\s*\(/.exec(ln);
-    if (methodDecl && /^\s/.test(ln) && !ln.includes('=>')) {
-      out.push({
-        name: methodDecl[1] ?? '',
-        kind: 'method',
-        container: '(class)',
-        startLine: i,
-        endLine: i,
-        signature: ln.trim().slice(0, 200),
-      });
-    }
+    const symbol = matchJsLikeSymbol(lines[i] ?? '', i);
+    if (symbol) out.push(symbol);
   }
   return out;
+}
+
+function matchJsLikeSymbol(ln: string, line: number): ParsedSymbol | null {
+  for (const rule of JS_LIKE_SYMBOL_RULES) {
+    const m = rule.re.exec(ln);
+    if (!m) continue;
+    if (rule.guard && !rule.guard(ln)) continue;
+    return {
+      name: m[1] ?? '',
+      kind: rule.kind,
+      container: rule.container,
+      startLine: line,
+      endLine: line,
+      signature: ln.trim().slice(0, 200),
+    };
+  }
+  return null;
 }
 
 function extractPythonSymbols(source: string): ParsedSymbol[] {
@@ -387,7 +401,8 @@ function extractGoSymbols(source: string): ParsedSymbol[] {
         endLine: i,
         signature: ln.trim().slice(0, 200),
       });
-    const c = /^(?:type\s+)?struct\s+([A-Za-z_]\w*)/.exec(ln);
+    // Go 的结构体声明形如 `type S struct { ... }`（名字在 type 与 struct 之间）
+    const c = /^type\s+([A-Za-z_]\w*)\s+struct\b/.exec(ln);
     if (c)
       out.push({
         name: c[1] ?? '',

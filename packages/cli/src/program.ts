@@ -196,6 +196,56 @@ const program: CommandSpec[] = [
   },
 ];
 
+// 全局旗标表驱动：带值旗标与布尔旗标分表，parse 主循环只做查表（降低认知复杂度）
+const GLOBAL_VALUE_FLAGS: Record<string, (globals: GlobalOptions, value: string) => void> = {
+  '--format': (g, v) => {
+    g.format = v as OutputFormat;
+  },
+  '--cwd': (g, v) => {
+    g.cwd = v;
+  },
+  '--data-dir': (g, v) => {
+    g.dataDir = v;
+  },
+  '--config': (g, v) => {
+    g.configPath = v;
+  },
+};
+
+const GLOBAL_BOOL_FLAGS: Record<string, (globals: GlobalOptions) => void> = {
+  '--verbose': (g) => {
+    g.verbose = true;
+  },
+  '-v': (g) => {
+    g.verbose = true;
+  },
+  '--quiet': (g) => {
+    g.quiet = true;
+  },
+  '-q': (g) => {
+    g.quiet = true;
+  },
+  '--no-color': (g) => {
+    g.noColor = true;
+  },
+};
+
+// 未知旗标：后随非 - 开头 token 则取其值，否则视为布尔真；返回新游标位置
+function consumeGenericFlag(
+  argv: string[],
+  i: number,
+  tok: string,
+  flags: Record<string, string | boolean>,
+): number {
+  const next = argv[i + 1];
+  if (next !== undefined && !next.startsWith('-')) {
+    flags[tok] = next;
+    return i + 2;
+  }
+  flags[tok] = true;
+  return i + 1;
+}
+
 export function parse(argv: string[]): ParsedCommand {
   const globals: GlobalOptions = {
     format: 'text',
@@ -212,56 +262,26 @@ export function parse(argv: string[]): ParsedCommand {
   let i = 0;
   while (i < argv.length) {
     const tok = argv[i] ?? '';
-    if (tok === '--format' && argv[i + 1]) {
-      globals.format = argv[i + 1] as OutputFormat;
-      i += 2;
-      continue;
-    }
     if (tok.startsWith('--format=')) {
       globals.format = tok.slice('--format='.length) as OutputFormat;
       i += 1;
       continue;
     }
-    if (tok === '--cwd' && argv[i + 1]) {
-      globals.cwd = argv[i + 1] ?? '';
+    const next = argv[i + 1];
+    const applyValue = GLOBAL_VALUE_FLAGS[tok];
+    if (applyValue && next) {
+      applyValue(globals, next);
       i += 2;
       continue;
     }
-    if (tok === '--data-dir' && argv[i + 1]) {
-      globals.dataDir = argv[i + 1] ?? null;
-      i += 2;
-      continue;
-    }
-    if (tok === '--config' && argv[i + 1]) {
-      globals.configPath = argv[i + 1] ?? null;
-      i += 2;
-      continue;
-    }
-    if (tok === '--verbose' || tok === '-v') {
-      globals.verbose = true;
-      i += 1;
-      continue;
-    }
-    if (tok === '--quiet' || tok === '-q') {
-      globals.quiet = true;
-      i += 1;
-      continue;
-    }
-    if (tok === '--no-color') {
-      globals.noColor = true;
+    const applyBool = GLOBAL_BOOL_FLAGS[tok];
+    if (applyBool) {
+      applyBool(globals);
       i += 1;
       continue;
     }
     if (tok.startsWith('--') || (tok.startsWith('-') && tok.length > 1)) {
-      const key = tok;
-      const next = argv[i + 1];
-      if (next !== undefined && !next.startsWith('-')) {
-        flags[key] = next;
-        i += 2;
-      } else {
-        flags[key] = true;
-        i += 1;
-      }
+      i = consumeGenericFlag(argv, i, tok, flags);
       continue;
     }
     positional.push(tok);
@@ -347,30 +367,37 @@ function emitDoctor(input: { dryRun: boolean; cwd: string }): number {
   });
 }
 
+// text 输出按 payload 形态分派到三个专属 formatter（降低 formatText 认知复杂度）
+function formatVersionInfo(obj: Record<string, unknown>): string {
+  return `shanhai ${String(obj['version'])} (node ${String(obj['node'])}, ${String(obj['platform'])})`;
+}
+
+function formatCommandList(obj: Record<string, unknown>): string {
+  const lines = ['shanhai — 可用命令：', ''];
+  for (const c of obj['commands'] as Array<{ name: string; description: string }>) {
+    lines.push(`  ${c.name.padEnd(12)}  ${c.description}`);
+  }
+  return lines.join('\n');
+}
+
+function formatDoctorReport(obj: Record<string, unknown>): string {
+  const checks = obj['checks'] as Array<{ name: string; ok: boolean; detail: string }>;
+  const sum = obj['summary'] as { total: number; ok: number; failed: number };
+  const lines: string[] = [`shanhai doctor${obj['dryRun'] ? ' (dry-run)' : ''}:`, ''];
+  for (const c of checks) {
+    const mark = c.ok === true ? 'OK  ' : c.ok === false ? 'FAIL' : 'SKIP';
+    lines.push(`  [${mark}] ${c.name.padEnd(18)}  ${c.detail}`);
+  }
+  lines.push('', `  ${sum.ok}/${sum.total} passed, ${sum.failed} failed`);
+  return lines.join('\n');
+}
+
 function formatText(payload: unknown): string {
   if (payload && typeof payload === 'object') {
     const obj = payload as Record<string, unknown>;
-    if ('version' in obj) {
-      return `shanhai ${String(obj['version'])} (node ${String(obj['node'])}, ${String(obj['platform'])})`;
-    }
-    if ('commands' in obj && Array.isArray(obj['commands'])) {
-      const lines = ['shanhai — 可用命令：', ''];
-      for (const c of obj['commands'] as Array<{ name: string; description: string }>) {
-        lines.push(`  ${c.name.padEnd(12)}  ${c.description}`);
-      }
-      return lines.join('\n');
-    }
-    if ('checks' in obj && Array.isArray(obj['checks'])) {
-      const checks = obj['checks'] as Array<{ name: string; ok: boolean; detail: string }>;
-      const sum = obj['summary'] as { total: number; ok: number; failed: number };
-      const lines: string[] = [`shanhai doctor${obj['dryRun'] ? ' (dry-run)' : ''}:`, ''];
-      for (const c of checks) {
-        const mark = c.ok === true ? 'OK  ' : c.ok === false ? 'FAIL' : 'SKIP';
-        lines.push(`  [${mark}] ${c.name.padEnd(18)}  ${c.detail}`);
-      }
-      lines.push('', `  ${sum.ok}/${sum.total} passed, ${sum.failed} failed`);
-      return lines.join('\n');
-    }
+    if ('version' in obj) return formatVersionInfo(obj);
+    if ('commands' in obj && Array.isArray(obj['commands'])) return formatCommandList(obj);
+    if ('checks' in obj && Array.isArray(obj['checks'])) return formatDoctorReport(obj);
   }
   return JSON.stringify(payload);
 }

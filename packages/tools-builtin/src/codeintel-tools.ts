@@ -214,44 +214,54 @@ function escapeRegex(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-function walkForReferences(
-  dir: string,
-  re: RegExp,
-  out: Array<{ path: string; line: number; column: number; text: string }>,
-  limit: number,
-): void {
-  if (out.length >= limit) return;
-  const { readdirSync, statSync } = require('node:fs') as typeof import('node:fs');
-  let entries: import('node:fs').Dirent[];
+const REFERENCE_IGNORED_DIRS = new Set(['node_modules', 'dist', '.git']);
+const REFERENCE_SOURCE_RE = /\.(ts|tsx|js|jsx|py|go|rs|java)$/;
+
+type ReferenceHit = CodeintelReferencesOutput['references'][number];
+
+function readDirEntries(dir: string): import('node:fs').Dirent[] {
+  const { readdirSync } = require('node:fs') as typeof import('node:fs');
   try {
-    entries = readdirSync(dir, { withFileTypes: true });
+    return readdirSync(dir, { withFileTypes: true });
   } catch {
-    return;
+    return [];
   }
-  const ignore = new Set(['node_modules', 'dist', '.git']);
-  for (const e of entries) {
-    if (ignore.has(e.name)) continue;
+}
+
+function walkForReferences(dir: string, re: RegExp, out: ReferenceHit[], limit: number): void {
+  if (out.length >= limit) return;
+  for (const e of readDirEntries(dir)) {
+    if (REFERENCE_IGNORED_DIRS.has(e.name)) continue;
     const full = `${dir}/${e.name}`;
     if (e.isDirectory()) {
       walkForReferences(full, re, out, limit);
-      if (out.length >= limit) return;
-    } else if (e.isFile() && /\.(ts|tsx|js|jsx|py|go|rs|java)$/.test(e.name)) {
-      try {
-        const content = readFileSync(full, 'utf-8');
-        const lines = content.split('\n');
-        for (let i = 0; i < lines.length; i += 1) {
-          const line = lines[i] ?? '';
-          const m = re.exec(line);
-          if (m) {
-            out.push({ path: full, line: i + 1, column: m.index + 1, text: line });
-            if (out.length >= limit) return;
-          }
-        }
-      } catch {
-        // ignore
-      }
+      continue;
     }
-    void statSync;
+    if (e.isFile() && REFERENCE_SOURCE_RE.test(e.name))
+      collectReferencesInFile(full, re, out, limit);
+  }
+}
+
+function collectReferencesInFile(
+  file: string,
+  re: RegExp,
+  out: ReferenceHit[],
+  limit: number,
+): void {
+  if (out.length >= limit) return;
+  let content: string;
+  try {
+    content = readFileSync(file, 'utf-8');
+  } catch {
+    return;
+  }
+  const lines = content.split('\n');
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i] ?? '';
+    const m = re.exec(line);
+    if (!m) continue;
+    out.push({ path: file, line: i + 1, column: m.index + 1, text: line });
+    if (out.length >= limit) return;
   }
 }
 

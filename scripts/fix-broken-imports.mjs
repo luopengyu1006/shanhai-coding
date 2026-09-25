@@ -25,13 +25,12 @@ function getExportsFromDist(distPath) {
   // Match: export (declare|interface|type|const|function|...) X
   const re =
     /export\s+(?:declare\s+)?(?:interface|type|const|function|class|enum|abstract\s+class|namespace)\s+(\w+)/g;
-  let m;
-  while ((m = re.exec(content)) !== null) {
+  for (const m of content.matchAll(re)) {
     exports.add(m[1]);
   }
   // Match: export { A, B, C }
   const re2 = /export\s*\{([^}]+)\}/g;
-  while ((m = re2.exec(content)) !== null) {
+  for (const m of content.matchAll(re2)) {
     m[1].split(',').forEach((n) => {
       const name = n
         .trim()
@@ -89,8 +88,7 @@ for (const file of allFiles) {
 
   // Fix all `import { X, Y, Z } from 'path'` where X/Y/Z don't exist in path
   const importRe = /import\s+(?:type\s+)?\{([^}]+)\}\s+from\s+(['"])([^'"]+)\2/g;
-  let m;
-  while ((m = importRe.exec(src)) !== null) {
+  for (const m of src.matchAll(importRe)) {
     const names = m[1]
       .split(',')
       .map((n) => n.trim())
