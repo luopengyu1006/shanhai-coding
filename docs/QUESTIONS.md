@@ -158,6 +158,72 @@ contracts ← 所有包
 
 ---
 
+### QQ-0007 · `useLiteralKeys`（Biome recommended）与 `noPropertyAccessFromIndexSignature`（tsconfig）规范性互斥
+
+- 提出时间：2026-09-24（首次登记于 `FIX-06` commit `3c96a1d` message）；**2026-09-25 补录进本文件**——登记与补录之间的漂移经过见 `PROGRESS.md` §12.5 第 1 条
+- 提出时机：执行 `FIX-06`（P1-d，清零 300 处 TS4111）
+- 阻塞任务卡：无硬阻塞（info 级诊断不使门禁失败）；软阻塞阶段 1 lint 清理的方向选择，以及 403 处括号访问是否回改为具名 Row 类型的决策
+
+**问题**
+
+`SPEC.md` §3.3 内的两个规范性代码块对同一代码形态的要求**互斥**：
+
+1. **tsconfig 模板**（SPEC.md L448，磁盘 `tsconfig.base.json` L12 与其逐字一致）：`"noPropertyAccessFromIndexSignature": true` —— `Record<string, unknown>` 等索引签名对象的属性访问**必须**用 `obj['prop']`，点号访问报 TS4111。该开关是 ADR-0009 九个严格开关之一，M0-02 靶场曾反向验证其生效。
+2. **biome.json 模板**（SPEC.md L540，磁盘 `biome.json` L29 与其逐字一致）：`"preset": "recommended"` —— 含 `lint/complexity/useLiteralKeys`，要求相反：能写成 `obj.prop` 的**不得**写 `obj['prop']`。
+
+即：对索引签名对象，tsc 强制括号、Biome 推荐点号，**二者不可能同时满足**。
+
+**现状（2026-09-25 实测）**
+
+- `FIX-06` 按 tsc 一侧执行：28 文件 403 处 `obj.prop` → `obj['prop']`（TS4111 301 → 0，typecheck 由此走向全绿）；`FIX-11` 又按全库惯例新增 1 处（`process.env['SHANHAI_USER_DATA']`），合计 **404 处**。
+- 这 404 处表现为 `useLiteralKeys` 诊断，**info 级**：实测 `pnpm lint`（`biome check .`）与 `biome ci . --reporter=summary` 均将其计为 `404 infos` 而非 error（ci 模式下亦未升级），**不阻断门禁**。当前 lint 的 78 errors 属另一批规则（`noExcessiveCognitiveComplexity` 57 + `noAssignInExpressions` 14 等），与本条无关。
+- `biome.json` 与 SPEC 规范块逐字一致，按 §0.1 硬规则 1，实现方**不得单方面改动任何一侧**。
+- 注意：`PROGRESS.md` §11.5 P1-d 原本建议「优先把 `Record<string, unknown>` 换成具名 Row 类型而非改 `['x']` 下标」，`FIX-06` 实际选择了下标方案（更快且机械可验证），与本条 (c) 选项的关系需裁决时一并权衡。
+
+**需裁决（三选一或组合）**
+
+- (a) `biome.json` 显式 `"complexity": { "useLiteralKeys": "off" }` —— 改 §3.3 规范块 + 写 ADR + 递增 SPEC 版本号；404 条诊断清零，括号访问正式成为全库约定。
+- (b) tsconfig 去掉 `noPropertyAccessFromIndexSignature` —— 削弱 ADR-0009 九开关之一（该开关正是防「索引签名对象被当具名类型误用」的类型安全防线），需 ADR 部分推翻 ADR-0009 结论。
+- (c) 维持双规则，把高频 `Record<string, unknown>` 行对象替换为**具名 Row 类型**（如 `MemoryRow`、`EventRow`——storage 已有先例），具名类型不受索引签名约束，可全部还原点号访问；需预算 404 处回改 + 逐文件定义 Row 类型。
+
+**倾向（补录方，供裁决参考）**：短期 (a)——显式关闭 `useLiteralKeys` 并写 ADR，一次消除 404 条噪声（info 虽不阻断，但长期堆积会淹没真实信号，重演「退出码 0 ≠ 没问题」）；中期对错误密集文件（`storage/src/repos/memory-repository.ts` 44 处、`tools-builtin/src/fs-tools.ts` 56 处）渐进落实 (c)，每还原一个文件即减少一批 info，可做成棘轮。**不推荐 (b)**：它降低的是类型安全下限，而 (a)/(c) 降低的只是风格一致性上限。
+
+---
+
+### QQ-0008 · `SnapshotPort` 宽版（contracts 现状）vs §11.5 窄版（规范正文）
+
+- 提出时间：2026-09-24（首次登记于 `FIX-08` commit `11785f8` message）；**2026-09-25 补录进本文件**——登记与补录之间的漂移经过见 `PROGRESS.md` §12.5 第 2 条
+- 提出时机：执行 `FIX-08`（P1 收尾，统一 SnapshotPort 双份定义）
+- 阻塞任务卡：`M5-01` / `M5-03` / `M5-04`（ShadowGit 全量实现、端口切换、checkpoint 工具组）的设计基线；§21.4「禁止代码与文档不一致但没人管」
+
+**问题**
+
+1. **SPEC §11.5（L2994-3008，规范性）**定义的 `SnapshotPort` 是**窄版四成员**：`backend` / `isReady` / `capture` / `restore`。设计意图：写操作工具只依赖「打快照 + 还原」的最小面。
+2. **`packages/contracts/src/types/snapshot.ts` L13-33** 的 `SnapshotPort` 多出两个成员：`list()`（注释「M5-04：checkpoint_list 工具需要」）与 `diff()`（注释「M5-04：checkpoint_diff 工具需要」）。
+3. **`FIX-08` 事实上采纳了宽版**：kernel `tool-pipeline.ts` 原内嵌一份窄版 `SnapshotPort`（5 处 TS2739 的根因），为消除双份定义已改为 `export type { SnapshotPort } from '@shanhai/contracts'` 转发（L14-15 注释：「§11.5 的 SnapshotPort 唯一权威定义在 contracts；此处仅转发，避免双份定义漂移」）。**但 §11.5 规范正文仍是窄版**——实现偏离规格，属 §21.4 必须消除的不一致。
+
+**补录核验补充（2026-09-25 发现，非原 commit 登记内容，建议并入同一次裁决）**
+
+同文件 `ShadowGit` 接口（`snapshot.ts` L42-57）相对 §11.5 规范块（SPEC L3013-3020）亦有签名漂移：
+
+| 成员 | SPEC §11.5 | contracts 现状 |
+|---|---|---|
+| `snapshot()` 返回 | `Promise<CheckpointId>` | `Promise<Checkpoint>` |
+| `diff()` 参数 | `(from, to)` | `(from, to, workspaceRoot)` |
+| `restore()` 参数 | `(checkpointId, opts)` | `(checkpointId, workspaceRoot, opts)` |
+| `gc()` 参数 | `(keepDays, keepMax)` | `(workspaceRoot, keepDays, keepMax)` |
+
+contracts 版为全部方法追加了 `workspaceRoot`（与快照库按 `<userData>/shadow-git/<projectKey>/` 隔离的存储布局一致），`snapshot()` 返回值放宽为完整 `Checkpoint` 对象。
+
+**需裁决**
+
+- (a) **回写 SPEC 采纳现状**：把 §11.5 的 `SnapshotPort`（加 `list`/`diff`）与 `ShadowGit`（含 `workspaceRoot` 参数与 `Checkpoint` 返回值）两个代码块改为 contracts 现版本 + 写 ADR + 递增版本号。依据：M5-04 验收明确要「快照时间线 UI + diff 预览」，查询能力本就是快照体系的一部分；且 `FileBackupSnapshot` 的 `list()` 已是真实实现（扫描 `_manifest.json`，`file-backup-snapshot.ts` L114-153）、`diff()` 是显式降级实现（返回受影响 path 列表而非精确 diff，L156 起）——宽接口在两个后端上都**非纯占位**。
+- (b) **改回窄版 + 另立查询端口**：`SnapshotPort` 还原 §11.5 四成员；`list`/`diff` 拆出独立 `CheckpointQueryPort`，仅 `checkpoint_list` / `checkpoint_diff` 工具与时间线 UI 依赖它。依据：接口隔离——写工具无需查询面，`DisabledSnapshotPort` 也不必携带空 `list`/`diff`。代价：contracts / guard / kernel / desktop 四包的实现与装配链需要重构。
+
+**倾向（补录方，供裁决参考）**：(a)。理由：① 宽版已是事实标准且有两个后端的真实实现与测试覆盖（FIX-08~FIX-14 期间 guard 84/84、kernel 32/32 全绿均基于宽版）；② (b) 的接口隔离收益集中在「`DisabledSnapshotPort` 少两个空方法」，而重构要动四包装配链，代价大于收益；③ 漂移的 `ShadowGit` 签名（`workspaceRoot` 参数化）是存储布局的必然结果，回写规格比削足适履更诚实。裁决后按 ADR-0001 四步执行：写 ADR → 回写 §11.5 → 更新 §20.2/§20.3 → 递增版本号；**建议与 QQ-0003（勾选口径）及 vitest.workspace 漂移（`PROGRESS.md` §12.5 第 3 条）合并为同一批 SPEC 回写**，减少版本号抖动。
+
+---
+
 ## 已裁决
 
 | 编号 | 问题 | 裁决 | ADR |
