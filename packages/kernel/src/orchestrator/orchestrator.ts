@@ -8,18 +8,21 @@ import type {
   MemoryLayer,
   Message,
   MessageId,
+  ModelRole,
   OrchestratorState,
   ReflectContext,
+  RoleUsage,
   RunHandle,
   RunId,
   RunOutcome,
+  RunUsage,
   SessionId,
   SnapshotPort,
   StartInput,
   Tool,
   ToolCallId,
 } from '@shanhai/contracts';
-import { newMessageId, newRunId, newToolCallId } from '@shanhai/contracts';
+import { EMPTY_RUN_USAGE, newMessageId, newRunId, newToolCallId } from '@shanhai/contracts';
 import type { EventStore, UsageRepositoryHandle } from '@shanhai/storage';
 import type { CapDecision, GlobalCostCap } from './../cost/global-cost-cap.ts';
 import type { SnapshotTimingScheduler } from '../tools/snapshot-timing.ts';
@@ -106,6 +109,16 @@ export class Orchestrator {
         userMessage: 'Orchestrator 内部错误',
         retryable: false,
       });
+      // 主循环异常也必须收尾：置 failed 并广播 run.completed，
+      //   否则 RunHandle.done 永不 settle，调用方只能一直等（§10.2）
+      this.states.set(input.sessionId, 'failed');
+      this.emit(input.sessionId, {
+        kind: 'run.completed',
+        runId,
+        status: 'failed',
+        usage: emptyUsage(),
+      });
+      this.aborts.delete(runId);
     });
     return {
       sessionId: input.sessionId,
@@ -206,6 +219,9 @@ export class Orchestrator {
       this.states.set(sessionId, 'llm_stream');
       let finishReason: 'stop' | 'tool_calls' | 'length' | 'error' = 'stop';
       let fullText = '';
+      // §5.2 / R03：流式 tool_calls 分片按 index 归并——id/name 通常只在首片出现，
+      //   args 以 JSON 片段逐片到达，需先拼接再解析
+      const argsBuffers: string[] = [];
       for await (const chunk of this.deps.chat(req)) {
         if (signal.aborted) break;
         if (chunk.type === 'text_delta') {
@@ -216,11 +232,27 @@ export class Orchestrator {
             messageId: this.makeMessageId(),
             text: chunk.text,
           });
+        } else if (chunk.type === 'tool_call_delta') {
+          const idx = chunk.index;
+          while (toolCalls.length <= idx) {
+            toolCalls.push({ id: newToolCallId(), name: '', args: {} });
+            argsBuffers.push('');
+          }
+          const call = toolCalls[idx];
+          if (call) {
+            if (chunk.id) call.id = chunk.id;
+            if (chunk.name) call.name = chunk.name;
+            argsBuffers[idx] = `${argsBuffers[idx] ?? ''}${chunk.argsJsonFragment ?? ''}`;
+          }
         } else if (chunk.type === 'finish') {
           if (chunk.finishReason === 'tool_calls') finishReason = 'tool_calls';
           else if (chunk.finishReason === 'length') finishReason = 'length';
           else if (chunk.finishReason === 'error') finishReason = 'error';
         }
+      }
+      for (let i = 0; i < toolCalls.length; i += 1) {
+        const call = toolCalls[i];
+        if (call) call.args = parseToolArgs(argsBuffers[i] ?? '');
       }
       // M3-12：本轮的 assistant 文本入消息流
       if (fullText.length > 0) pushRunMessage('assistant', fullText);
@@ -382,13 +414,24 @@ export class Orchestrator {
       if (signal.aborted) break;
       const tool = this.deps.tools.get(c.name);
       if (!tool) {
+        // §10.2：工具缺失是可恢复错误——落 error.occurred 事件 + 广播 error 事件，
+        //   但不中断本 run（模型下一轮可自行纠正）
+        const message = `tool not found: ${c.name}`;
         await this.appendEvent(sessionId, {
           type: 'error.occurred',
           runId,
           code: 'E_TOOL_NOT_FOUND',
           retryable: false,
-          message: `tool not found: ${c.name}`,
+          message,
           at: this.deps.now(),
+        });
+        this.emit(sessionId, {
+          kind: 'error',
+          runId,
+          code: 'E_TOOL_NOT_FOUND',
+          message,
+          userMessage: `模型请求了未注册的工具 ${c.name}，本次调用已跳过`,
+          retryable: false,
         });
         continue;
       }
@@ -538,31 +581,38 @@ export class Orchestrator {
   }
 }
 
-export function emptyByRole(): Record<
-  import('@shanhai/contracts').ModelRole,
-  { tokens: number; costUsd: number; calls: number }
-> {
-  return {
-    planner: { tokens: 0, costUsd: 0, calls: 0 },
-    executor: { tokens: 0, costUsd: 0, calls: 0 },
-    compactor: { tokens: 0, costUsd: 0, calls: 0 },
-    classifier: { tokens: 0, costUsd: 0, calls: 0 },
-    embedder: { tokens: 0, costUsd: 0, calls: 0 },
-    vision: { tokens: 0, costUsd: 0, calls: 0 },
-    fallback: { tokens: 0, costUsd: 0, calls: 0 },
-  };
+// 流式 args 片段拼接完成后的解析：
+//   空串视为无参数；畸形 JSON 不在此处抛（§5.7 修复链属于 provider 层职责），
+//   保留原文交给工具 validate 判失败，避免静默丢参数。
+function parseToolArgs(raw: string): unknown {
+  const text = raw.trim();
+  if (text.length === 0) return {};
+  try {
+    return JSON.parse(text) as unknown;
+  } catch {
+    return { __raw: text };
+  }
 }
 
-export function emptyUsage(): import('@shanhai/contracts').RunUsage {
-  return {
-    promptTokens: 0,
-    completionTokens: 0,
-    cachedTokens: 0,
-    totalTokens: 0,
-    costUsd: 0,
-    llmCalls: 0,
-    toolCalls: 0,
-    durationMs: 0,
-    byRole: emptyByRole(),
-  };
+// 零值常量：空 byRole 全局共享同一引用（稳定零值）。
+//   每轮 run.completed 都要带一份 byRole，共享常量既省分配，也让调用方能用引用相等
+//   快速判定「本 run 没有任何 role 消耗」；freeze 防止共享对象被就地改写。
+const EMPTY_ROLE_USAGE: RoleUsage = Object.freeze({ tokens: 0, costUsd: 0, calls: 0 });
+
+const EMPTY_BY_ROLE: Record<ModelRole, RoleUsage> = Object.freeze({
+  planner: EMPTY_ROLE_USAGE,
+  executor: EMPTY_ROLE_USAGE,
+  compactor: EMPTY_ROLE_USAGE,
+  classifier: EMPTY_ROLE_USAGE,
+  embedder: EMPTY_ROLE_USAGE,
+  vision: EMPTY_ROLE_USAGE,
+  fallback: EMPTY_ROLE_USAGE,
+});
+
+export function emptyByRole(): Record<ModelRole, RoleUsage> {
+  return EMPTY_BY_ROLE;
+}
+
+export function emptyUsage(): RunUsage {
+  return { ...EMPTY_RUN_USAGE, byRole: EMPTY_BY_ROLE };
 }

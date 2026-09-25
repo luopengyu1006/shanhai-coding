@@ -95,39 +95,41 @@ export class ToolRegistry {
     const allowedTiers = new Set(criteria.permissions);
     const enabledCaps = new Set(criteria.enabledCapabilities);
 
+    // §9.2 步骤 1：基础集 = origin 已启用 && requires 全部满足 && permission ∈ 允许等级
     const base = this.all().filter((t) => {
-      if (!t.manifest.enabled) return false;
+      // manifest.enabled 是可选字段（仅 MCP / plugin 热重载时显式置 false）；
+      // 未显式关闭即视为启用，否则内置工具会被整体过滤掉
+      if (t.manifest.enabled === false) return false;
       if (!allowedTiers.has(t.manifest.permission)) return false;
       if (!this.requirementsSatisfied(t.manifest.requires, enabledCaps)) return false;
       return true;
     });
+    const baseByName = new Map(base.map((t) => [t.manifest.name, t]));
 
+    // §9.2 步骤 2：强制集 = CORE_TOOLS ∩ 基础集（永不被裁剪）
     const forced = base.filter((t) =>
       (CORE_TOOL_NAMES as readonly string[]).includes(t.manifest.name),
     );
 
+    // §9.2 步骤 3 / 3.1：阶段集；复合态时对全部 stage 取并集
     const stages = new Set<AgentStage>([criteria.stage, ...(criteria.compoundStages ?? [])]);
     const stageSet = base.filter((t) => t.manifest.stages.some((s) => stages.has(s)));
 
+    // §9.2：sessionAllowlist 强制包含 + intent→工具集追加。
+    //   两者都只能从基础集里取，否则会绕过 permission / requires 过滤造成越权
     const allow = new Set<string>(criteria.sessionAllowlist ?? []);
     const intentAdd = (criteria.intent && INTENT_TOOL_MAP[criteria.intent]) ?? [];
     for (const name of intentAdd) allow.add(name);
-    for (const t of base) if (allow.has(t.manifest.name)) allow.add(t.manifest.name);
+    const allowSet = [...allow].map((n) => baseByName.get(n)).filter((t): t is Tool => t != null);
 
     const candidate = [
-      ...new Map(
-        [
-          ...forced,
-          ...stageSet,
-          ...[...allow].map((n) => this.tools.get(n)).filter((t): t is Tool => t != null),
-        ].map((t) => [t.manifest.name, t]),
-      ).values(),
+      ...new Map([...forced, ...stageSet, ...allowSet].map((t) => [t.manifest.name, t])).values(),
     ];
 
     let selected = candidate;
     let tokens = estimateToolsTokens(toselectedSchemas(selected));
-    const dropped: string[] = [];
 
+    // §9.2 步骤 5：超预算时按 intent 相关性打分，从低分开始剔除「非强制集」工具
     if (tokens > criteria.maxSchemaTokens) {
       const protectedNames = new Set<string>(forced.map((t) => t.manifest.name));
       const ranked = candidate
@@ -137,11 +139,16 @@ export class ToolRegistry {
       while (tokens > criteria.maxSchemaTokens && ranked.length > 0) {
         const removed = ranked.shift();
         if (!removed) break;
-        dropped.push(removed.tool.manifest.name);
         selected = selected.filter((s) => s.manifest.name !== removed.tool.manifest.name);
         tokens = estimateToolsTokens(toselectedSchemas(selected));
       }
     }
+
+    // §9.2 步骤 6：被剔除工具记入 dropped（阶段裁剪 + 预算裁剪），UI 与 trace 可见
+    const selectedNames = new Set(selected.map((t) => t.manifest.name));
+    const dropped = base
+      .filter((t) => !selectedNames.has(t.manifest.name))
+      .map((t) => t.manifest.name);
 
     return {
       tools: selected,

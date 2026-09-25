@@ -65,6 +65,34 @@ describe('LoopGuard (M2-08)', () => {
 
   it('strategy_switch on 4th', () => {
     const g = new LoopGuard();
+    // §10.3：第 4 次相同调用 → strategy_switch（先观察 3 次，第 4 次取判定）
+    for (let i = 0; i < 3; i += 1)
+      g.observe(
+        obs({
+          kind: 'tool_call',
+          turn: i,
+          name: 'x',
+          argsHash: 'a',
+          resultHash: 'b',
+          isError: false,
+        }),
+      );
+    const v = g.observe(
+      obs({
+        kind: 'tool_call',
+        turn: 3,
+        name: 'x',
+        argsHash: 'a',
+        resultHash: 'b',
+        isError: false,
+      }),
+    );
+    expect(v?.action).toBe('strategy_switch');
+  });
+
+  it('ask_user on 5th', () => {
+    const g = new LoopGuard();
+    // §10.3：第 5 次相同调用 → ask_user（先观察 4 次，第 5 次取判定）
     for (let i = 0; i < 4; i += 1)
       g.observe(
         obs({
@@ -80,32 +108,6 @@ describe('LoopGuard (M2-08)', () => {
       obs({
         kind: 'tool_call',
         turn: 4,
-        name: 'x',
-        argsHash: 'a',
-        resultHash: 'b',
-        isError: false,
-      }),
-    );
-    expect(v?.action).toBe('strategy_switch');
-  });
-
-  it('ask_user on 5th', () => {
-    const g = new LoopGuard();
-    for (let i = 0; i < 5; i += 1)
-      g.observe(
-        obs({
-          kind: 'tool_call',
-          turn: i,
-          name: 'x',
-          argsHash: 'a',
-          resultHash: 'b',
-          isError: false,
-        }),
-      );
-    const v = g.observe(
-      obs({
-        kind: 'tool_call',
-        turn: 5,
         name: 'x',
         argsHash: 'a',
         resultHash: 'b',

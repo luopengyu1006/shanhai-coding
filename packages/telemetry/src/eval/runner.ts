@@ -364,6 +364,9 @@ export async function runEval(opts: EvalRunnerOptions): Promise<EvalReport[]> {
         const toolRegistry = new ToolRegistry();
         toolRegistry.register(readFileTool as never);
         toolRegistry.register(writeFileTool as never);
+        // OrchestratorDeps.tools 契约是 ReadonlyMap<name, Tool>；
+        //   直接传 all() 数组会让 tool_execute 阶段 this.deps.tools.get() 抛 TypeError
+        const tools = new Map(toolRegistry.all().map((t) => [t.manifest.name, t] as const));
 
         const pipeline = new ToolPipeline({
           authorize: {
@@ -376,7 +379,7 @@ export async function runEval(opts: EvalRunnerOptions): Promise<EvalReport[]> {
 
         const orchestrator = new Orchestrator({
           eventStore,
-          tools: toolRegistry.all() as unknown as never,
+          tools,
           pipeline,
           snapshot: makeNoopSnapshot(),
           chat: (req) =>

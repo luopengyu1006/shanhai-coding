@@ -46,6 +46,9 @@ export interface SessionRepoLike {
   listByStatus(status: 'running' | 'awaiting_permission'): SessionId[];
 }
 
+// §10.4 规则 4：resume 时纯事件流 fold 出的会话状态（取值与 SessionRepoLike.setStatus 对齐）
+export type FoldedSessionStatus = 'idle' | 'running' | 'awaiting_permission' | 'interrupted';
+
 export interface SnapshotPortLikeRecovery {
   readonly backend: 'shadow_git' | 'file_backup' | 'disabled';
   isReady(workspaceRoot: string): Promise<boolean>;
@@ -251,7 +254,7 @@ export class RecoveryService {
     events: SessionEvent[];
     foldedState: {
       lastEventSeq: number;
-      status: 'idle' | 'running' | 'awaiting_permission' | 'interrupted';
+      status: FoldedSessionStatus;
     };
   }> {
     // §10.4 规则 3：检查 snapshot 是否有未提交（占位）
@@ -262,20 +265,32 @@ export class RecoveryService {
     }
     const events = this.eventStore.read(sessionId);
     let lastSeq = 0;
-    let status: 'idle' | 'running' | 'awaiting_permission' | 'interrupted' = 'idle';
+    // §10.4 规则 4：resume 必须重放事件流重建 SessionState（不得依赖内存残留）
+    let status: FoldedSessionStatus = 'idle';
     for (const e of events) {
       lastSeq = Math.max(lastSeq, eventSeq(e));
-      if (e.type === 'session.created') status = 'running';
-      if (e.type === 'run.completed') status = 'idle';
-      if (e.type === 'run.interrupted') status = 'interrupted';
+      switch (e.type) {
+        case 'run.started':
+          status = 'running';
+          break;
+        case 'permission.requested':
+          status = 'awaiting_permission';
+          break;
+        case 'permission.decided':
+          // 权限已裁决 → 回到运行态（若该 run 已结束，后续 run.completed 会再覆盖）
+          status = 'running';
+          break;
+        case 'run.completed':
+          status = 'idle';
+          break;
+        case 'run.interrupted':
+          status = 'interrupted';
+          break;
+        default:
+          break;
+      }
     }
-    // status 在此分支上只可能是 'idle' | 'running' | 'interrupted'（缺 awaiting_permission 路径）
-    const typedStatus: 'idle' | 'running' | 'awaiting_permission' | 'interrupted' = status as
-      | 'idle'
-      | 'running'
-      | 'awaiting_permission'
-      | 'interrupted';
-    return { sessionId, events, foldedState: { lastEventSeq: lastSeq, status: typedStatus } };
+    return { sessionId, events, foldedState: { lastEventSeq: lastSeq, status } };
   }
 }
 

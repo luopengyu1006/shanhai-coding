@@ -82,7 +82,9 @@ export function detectHeuristic(evidence: StageEvidence): StageVote {
       classifierEnabled: false,
     };
   }
-  if (hasRule(intents, 'all_tests_passing') || (ts.hasTestRun && ts.hasWriteTool)) {
+  // §10.7.1 规则 2：最近轮次出现测试 / lint / typecheck 运行即判 verify，
+  //   不要求同一轮还有写操作（「改—测—改」循环里的测试轮同样属于 verify 信号）
+  if (hasRule(intents, 'all_tests_passing') || ts.hasTestRun) {
     return {
       stage: 'verify',
       compound: evidence.compoundPreference ?? [],
@@ -168,6 +170,28 @@ export class StageDetector {
       vote = detectHeuristic(evidence);
     } else {
       vote = await this.runClassifier(evidence);
+    }
+
+    // §10.7.2 规则 2：implement ↔ verify 复合态。
+    //   「改代码 → 跑测试 → 再改」是正常高频模式，verify 判定不覆盖 implement（反之亦然），
+    //   只标记 compound=['implement','verify'] 让 §9.2 取工具并集：
+    //   该循环内不产生任何 stage 切换，cachePrefixHash 与 prompt 缓存前缀保持稳定。
+    const current = this.state.currentStage;
+    if (
+      (current === 'implement' && vote.stage === 'verify') ||
+      (current === 'verify' && vote.stage === 'implement')
+    ) {
+      const compound = [
+        ...new Set<AgentStage>([...this.state.compoundStages, 'implement', 'verify']),
+      ];
+      this.state = { ...this.state, compoundStages: compound };
+      return {
+        ...vote,
+        stage: current,
+        compound,
+        effective: current,
+        switchCount: this.state.switchCount,
+      };
     }
 
     if (vote.stage !== this.state.currentStage) {

@@ -1,9 +1,11 @@
 import {
   type AuthorizeRequest,
   asCheckpointId,
+  canonicalStringify,
   type PermissionDecision,
   type PermissionDetail,
   type SnapshotPort,
+  sha256Hex,
   type Tool,
   type ToolCallRecord,
   type ToolExecutionContext,
@@ -136,13 +138,20 @@ export class ToolPipeline {
       await this.opts.hooks.after(input.ctx, result);
     }
 
+    // M1-11 Tool 协议：run/execute 返回 ToolResult 信封（{ok,value} | {ok:false,error}）
+    const unwrapped = unwrapToolResult(result);
+    if (!unwrapped.ok) {
+      return this.fail(input, 'E_TOOL_EXECUTION', unwrapped.message, start, 'failed');
+    }
+    const value = unwrapped.value;
+
     let artifactRef: PipelineOutput['artifactRef'];
     if (
       this.opts.artifactWriter &&
       input.tool.manifest.externalizesResult &&
-      typeof result === 'string'
+      typeof value === 'string'
     ) {
-      const handle = await this.opts.artifactWriter(input.ctx, result);
+      const handle = await this.opts.artifactWriter(input.ctx, value);
       artifactRef = {
         artifactId: handle.artifactId,
         summary: handle.summary,
@@ -167,11 +176,11 @@ export class ToolPipeline {
       completedAt: new Date().toISOString(),
       ...(artifactRef
         ? { resultKind: 'externalized', artifactId: artifactRef.artifactId }
-        : { resultKind: 'inline', resultText: stringifyResult(result) }),
+        : { resultKind: 'inline', resultText: stringifyResult(value) }),
     };
     return {
       status: 'ok',
-      value: result,
+      value,
       record,
       durationMs,
       ...(artifactRef ? { artifactRef } : {}),
@@ -244,9 +253,10 @@ function summarizeArgs(args: unknown): string {
   }
 }
 
+// §10.3：argsHash = sha256(规范化 JSON)。
+//   ESM 下没有 require，必须走顶层静态导入（否则本函数在运行时抛 ReferenceError，
+//   导致 pipeline 的成功/失败两条路径全部炸掉）。
 function hashArgs(args: unknown): string {
-  const { sha256Hex, canonicalStringify } =
-    require('@shanhai/contracts') as typeof import('@shanhai/contracts');
   return sha256Hex(canonicalStringify(args));
 }
 
@@ -258,6 +268,21 @@ function stringifyResult(result: unknown): string {
   } catch {
     return String(result);
   }
+}
+
+// ToolResult 信封解包：{ok:true,value} → value；{ok:false,error} → 失败；
+// 非信封（历史/宽松实现直接返回裸值）→ 原样透传。
+function unwrapToolResult(
+  result: unknown,
+): { ok: true; value: unknown } | { ok: false; message: string } {
+  if (result !== null && typeof result === 'object' && 'ok' in result) {
+    const r = result as { ok: unknown; value?: unknown; error?: { message?: string } };
+    if (r.ok === true) return { ok: true, value: r.value };
+    if (r.ok === false) {
+      return { ok: false, message: r.error?.message ?? 'tool returned a failure result' };
+    }
+  }
+  return { ok: true, value: result };
 }
 
 function extractWriteTargets(args: unknown): string[] {

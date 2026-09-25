@@ -181,6 +181,23 @@ export class ReflectCoordinator {
     const candidates: MemoryWriteInput[] = uniqueItems.map((it) =>
       toMemoryWriteInput(it, scope, input.runId),
     );
+
+    // 无候选 → 不调 memory.reflect（空转写入既无意义，也会污染 §15.3 的 reflect 指标）
+    if (candidates.length === 0) {
+      const durationMs = Date.now() - startMs;
+      this.emitFn({
+        kind: 'memory.reflected',
+        runId: input.runId,
+        sessionId: input.sessionId,
+        at: this.now(),
+        written: [],
+        promoted: [],
+        skipped: [],
+        durationMs,
+      });
+      return { written: [], promoted: [], skippedCount: 0, durationMs, degraded: false };
+    }
+
     const ctx: ReflectContext = {
       runId: input.runId,
       sessionId: input.sessionId,

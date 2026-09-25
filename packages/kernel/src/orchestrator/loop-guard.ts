@@ -30,6 +30,10 @@ export interface LoopGuardOptions {
   repeatThresholdNudge?: number;
   repeatThresholdStrategy?: number;
   repeatThresholdAsk?: number;
+  // 同一 path 的编辑尝试次数阈值（§10.3 repeat_failed_edit：≥3 次仍失败 → nudge）
+  failedEditThreshold?: number;
+  // 同一 path 的失败次数阈值（§10.3：再失败 2 次即累计 5 次 → ask_user）
+  failedEditAskThreshold?: number;
   noProgressThreshold?: number;
   budgetBurnMultiplier?: number;
   budgetBurnWindow?: number;
@@ -41,6 +45,8 @@ const DEFAULTS = {
   repeatThresholdNudge: 3,
   repeatThresholdStrategy: 4,
   repeatThresholdAsk: 5,
+  failedEditThreshold: 3,
+  failedEditAskThreshold: 5,
   noProgressThreshold: 8,
   budgetBurnMultiplier: 3,
   budgetBurnWindow: 5,
@@ -67,6 +73,8 @@ export class LoopGuard {
   private readonly opts: Required<LoopGuardOptions>;
   private readonly buffer: ObservationRecord[] = [];
   private readonly emitter = new EventEmitter();
+  // §10.3 budget_burn：连续触发次数（首次 warn，连续 2 次 compact + nudge）
+  private budgetBurnStreak = 0;
 
   constructor(opts: Partial<LoopGuardOptions> = {}) {
     this.opts = { ...DEFAULTS, ...opts };
@@ -142,21 +150,26 @@ export class LoopGuard {
   }
 
   private checkFailedEdit(rec: ObservationRecord): LoopGuardVerdict | null {
-    if (rec.kind !== 'file_write' || rec.isError !== true) return null;
-    const recent = this.buffer.filter(
-      (r) => r.kind === 'file_write' && r.path === rec.path && r.isError === true,
-    );
-    if (recent.length >= 3) {
-      return {
-        triggered: true,
-        observation: null,
-        type: 'repeat_failed_edit',
-        evidence: `path=${rec.path} failedEdits=${recent.length}`,
-        action: 'nudge',
-        nudgeMessage: `对 ${rec.path} 的连续编辑失败，请先 read_file 该文件`,
-      };
-    }
-    return null;
+    // §10.3：同一 path 的 search_replace/write_file 连续失败 ≥3 次 → nudge + 强制先 read_file
+    //   本次必须是失败（isError），否则视为已恢复，交给 oscillation 等其它检测器
+    if (rec.kind !== 'file_write' || rec.isError !== true || !rec.path) return null;
+    const attempts = this.buffer.filter((r) => r.kind === 'file_write' && r.path === rec.path);
+    if (attempts.length < this.opts.failedEditThreshold) return null;
+    const failures = attempts.filter((r) => r.isError === true).length;
+    // §10.3：再失败 2 次（累计 5 次）→ ask_user
+    const action: LoopGuardAction =
+      failures >= this.opts.failedEditAskThreshold ? 'ask_user' : 'nudge';
+    return {
+      triggered: true,
+      observation: null,
+      type: 'repeat_failed_edit',
+      evidence: `path=${rec.path} attempts=${attempts.length} failedEdits=${failures}`,
+      action,
+      nudgeMessage:
+        action === 'ask_user'
+          ? `对 ${rec.path} 的编辑已累计失败 ${failures} 次，请确认意图或改用其它方案`
+          : `对 ${rec.path} 的连续编辑失败，请先 read_file 该文件`,
+    };
   }
 
   private checkOscillation(rec: ObservationRecord): LoopGuardVerdict | null {
@@ -196,6 +209,7 @@ export class LoopGuard {
   }
 
   private checkBudgetBurn(rec: ObservationRecord): LoopGuardVerdict | null {
+    // 无 token 信号的观察不参与本检测，也不打断「连续 burn」计数
     if (rec.kind !== 'tool_call' || rec.promptTokens == null || rec.completionTokens == null)
       return null;
     const recent = this.buffer
@@ -208,30 +222,31 @@ export class LoopGuard {
       recent.reduce((s, r) => s + (r.promptTokens ?? 0) + (r.completionTokens ?? 0), 0) /
       recent.length;
     const cur = (rec.promptTokens ?? 0) + (rec.completionTokens ?? 0);
-    if (cur > avg * this.opts.budgetBurnMultiplier) {
-      const repeat = recent.filter((r) => r.kind === 'tool_call' && !r.isError).length;
-      if (repeat === 0) {
-        return {
-          triggered: true,
-          observation: null,
-          type: 'budget_burn',
-          evidence: `cur=${cur} avg=${avg}`,
-          action: 'warn',
-          nudgeMessage: '本轮 token 消耗异常且无有效产出',
-        };
-      }
-      if (repeat >= 2) {
-        return {
-          triggered: true,
-          observation: null,
-          type: 'budget_burn',
-          evidence: `cur=${cur} repeats=${repeat}`,
-          action: 'strategy_switch',
-          nudgeMessage: '连续消耗过高，触发 compact',
-        };
-      }
+    if (cur <= avg * this.opts.budgetBurnMultiplier) {
+      this.budgetBurnStreak = 0;
+      return null;
     }
-    return null;
+    // §10.3：单轮消耗 > 前 5 轮均值的 3 倍 → warn；连续 2 次 → compact + nudge
+    this.budgetBurnStreak += 1;
+    const streak = this.budgetBurnStreak;
+    if (streak >= 2) {
+      return {
+        triggered: true,
+        observation: null,
+        type: 'budget_burn',
+        evidence: `cur=${cur} avg=${avg} streak=${streak}`,
+        action: 'nudge',
+        nudgeMessage: `连续 ${streak} 轮 token 消耗超均值 ${this.opts.budgetBurnMultiplier} 倍，已触发 compact 并重新规划`,
+      };
+    }
+    return {
+      triggered: true,
+      observation: null,
+      type: 'budget_burn',
+      evidence: `cur=${cur} avg=${avg}`,
+      action: 'warn',
+      nudgeMessage: '本轮 token 消耗异常且无有效产出',
+    };
   }
 
   private checkTurnSoftLimit(rec: ObservationRecord): LoopGuardVerdict | null {
@@ -260,34 +275,32 @@ export class LoopGuard {
 
   reset(): void {
     this.buffer.length = 0;
+    this.budgetBurnStreak = 0;
   }
 }
 
 function toRecord(obs: LoopGuardObservation): ObservationRecord {
   const turn = obs.turn ?? 0;
-  if (obs.kind === 'tool_call') {
-    return {
-      kind: 'tool_call',
-      name: obs.name,
-      argsHash: sha256Hex(canonicalStringify(obs.argsHash)),
-      resultHash: obs.resultHash,
-      isError: obs.isError,
-      turn,
-    };
-  }
-  if (obs.kind === 'file_write') {
-    return {
-      kind: 'file_write',
-      path: obs.path,
-      contentHash: obs.contentHash,
-      turn,
-    };
-  }
-  return {
-    kind: 'assistant_text',
+  // LoopGuardObservation 是扁平结构：三类 kind 共用同一批可选信号字段。
+  // 这里必须逐字段透传，否则 file_write 的 isError / 任意 kind 的 token 信号
+  // 会在入 buffer 时丢失，导致 repeat_failed_edit 与 budget_burn 永远无法触发。
+  const rec: ObservationRecord = {
+    kind: obs.kind,
+    name: obs.name,
+    resultHash: obs.resultHash,
+    isError: obs.isError,
+    path: obs.path,
+    contentHash: obs.contentHash,
     textHash: obs.textHash,
+    promptTokens: obs.promptTokens,
+    completionTokens: obs.completionTokens,
     turn,
   };
+  // §10.3：argsHash = sha256(规范化 JSON)，仅工具调用层需要归一化
+  if (obs.kind === 'tool_call') {
+    rec.argsHash = sha256Hex(canonicalStringify(obs.argsHash));
+  }
+  return rec;
 }
 
 export function makeNudgeMessage(text: string): Message {

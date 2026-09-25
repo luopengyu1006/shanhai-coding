@@ -193,7 +193,9 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
 
   const orchestrator = new Orchestrator({
     eventStore,
-    tools: toolRegistry.all() as unknown as never,
+    // OrchestratorDeps.tools 契约是 ReadonlyMap<name, Tool>；
+    //   传 all() 数组会让 tool_execute 阶段 this.deps.tools.get() 抛 TypeError
+    tools: new Map(toolRegistry.all().map((t) => [t.manifest.name, t] as const)),
     pipeline,
     snapshot: kernelSnapshotPort,
     // M5-02.1

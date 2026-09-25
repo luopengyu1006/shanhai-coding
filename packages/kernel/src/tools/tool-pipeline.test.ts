@@ -1,4 +1,4 @@
-import type { Tool, ToolExecutionContext, ToolProgressEvent } from '@shanhai/contracts';
+import type { Tool, ToolExecutionContext, ToolProgressEvent, ToolResult } from '@shanhai/contracts';
 import {
   asCheckpointId,
   asRunId,
@@ -33,9 +33,7 @@ function buildTool(
   name: string,
   permission: 'read' | 'write' | 'execute' | 'destructive',
   run: (input: unknown, ctx: ToolExecutionContext) => Promise<{ ok: true; value: unknown }>,
-  _validate: (
-    i: unknown,
-  ) => { ok: true; value: unknown } | { ok: false; error: { message: string } } = (i) => ok(i),
+  validate: (i: unknown) => ToolResult<unknown> = (i) => ok(i),
 ): Tool {
   return {
     manifest: {
@@ -59,7 +57,7 @@ function buildTool(
       cacheable: false,
       schemaTokens: 0,
     } as Tool['manifest'],
-    validate: (i) => ok(i),
+    validate,
     execute: run,
     run,
   };
