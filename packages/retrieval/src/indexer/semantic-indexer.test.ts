@@ -1,20 +1,62 @@
 import {
+  DEFAULT_LOCAL_EMBEDDING_SPEC,
   type EmbeddingBackend,
   type EmbeddingModelSpec,
+  type EmbedRequest,
   IndexBackendMismatchError,
   type IndexInputItem,
   isErr,
   isOk,
+  l2NormalizeInPlace,
   makeApiEmbeddingSpec,
   prefixFor,
   verifyIndexDimensionTriple,
 } from '@shanhai/contracts';
-// 复用 M3-02 的 MockLocalEmbeddingAdapter 行为：确定性 hash → unit-length vector
-import { DEFAULT_LOCAL_EMBEDDING_SPEC, MockLocalEmbeddingAdapter } from '@shanhai/providers';
 import { describe, expect, it } from 'vitest';
 import { createSemanticIndexer, InMemorySink, SemanticIndexer } from './semantic-indexer.ts';
 
 const LOCAL_SPEC: EmbeddingModelSpec = DEFAULT_LOCAL_EMBEDDING_SPEC;
+
+// QQ-0005 边界裁决（ADR-0015）：retrieval 不得依赖 providers（§3.2 同层）。
+// 本替身复刻 MockLocalEmbeddingAdapter 的确定性语义（FNV-1a hash → LCG 伪向量 → L2 归一化），
+// 仅覆盖 SemanticIndexer 消费的面（embed 返回 dimensions 维归一化向量）。
+function fnv1a(text: string): number {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < text.length; i += 1) {
+    h ^= text.charCodeAt(i);
+    h = (h + ((h << 1) + (h << 4) + (h << 7) + (h << 8) + (h << 24))) >>> 0;
+  }
+  return h >>> 0;
+}
+
+class DeterministicEmbeddingDouble implements EmbeddingBackend {
+  readonly id: string;
+  readonly kind = 'local' as const;
+  readonly spec: EmbeddingModelSpec;
+  readonly dimensions: number;
+  readonly maxBatch = 16;
+
+  constructor(spec: EmbeddingModelSpec = DEFAULT_LOCAL_EMBEDDING_SPEC) {
+    this.spec = spec;
+    this.id = spec.id;
+    this.dimensions = spec.dimensions;
+  }
+
+  async embed(req: EmbedRequest): Promise<number[][]> {
+    return req.inputs.map((input) => {
+      const v = new Array<number>(this.dimensions);
+      let seed = fnv1a(input);
+      for (let i = 0; i < this.dimensions; i += 1) {
+        seed = (seed * 1664525 + 1013904223) >>> 0;
+        v[i] = (seed / 0xffffffff) * 2 - 1;
+      }
+      if (this.spec.normalize) l2NormalizeInPlace(v);
+      return v;
+    });
+  }
+
+  async dispose(): Promise<void> {}
+}
 
 function makeItem(id: string, source: string, idx = 0): IndexInputItem {
   return {
@@ -29,7 +71,7 @@ function makeItem(id: string, source: string, idx = 0): IndexInputItem {
 }
 
 function createEmbedBackend(): EmbeddingBackend {
-  return new MockLocalEmbeddingAdapter();
+  return new DeterministicEmbeddingDouble();
 }
 
 describe('SemanticIndexer (M3-04 §5.6.2/§5.6.4/§16.2/§19)', () => {

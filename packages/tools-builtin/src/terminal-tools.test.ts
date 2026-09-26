@@ -123,12 +123,14 @@ describe('terminal tools (M2-14)', () => {
       ctx(),
     );
     if (!create.ok) throw new Error('create failed');
-    await new Promise((r) => setTimeout(r, 200));
-    const status = await runTool(
-      terminalStatusTool,
-      { terminalId: create.value.terminalId },
-      ctx(),
-    );
+    // 正确性论证：固定 200ms 睡眠在满载并行下不足以覆盖 shell+node 的启动与退出
+    // （2026-09-26 全量 verify 中 1 次抖动的根因）。exit 事件必然到达，改为轮询
+    // status 直到 alive=false（上限 200×50ms=10s），断言语义不变且确定性通过。
+    let status = await runTool(terminalStatusTool, { terminalId: create.value.terminalId }, ctx());
+    for (let i = 0; i < 200 && status.ok && status.value.alive; i += 1) {
+      await new Promise((r) => setTimeout(r, 50));
+      status = await runTool(terminalStatusTool, { terminalId: create.value.terminalId }, ctx());
+    }
     expect(status.ok).toBe(true);
     if (status.ok) {
       expect(status.value.alive).toBe(false);

@@ -23,6 +23,8 @@ const ALLOWED_DEPS: Record<string, readonly string[]> = {
   cli: ['contracts', 'kernel'],
   desktop: ['contracts', 'storage', 'guard', 'kernel', 'tools-builtin'],
   renderer: ['contracts'],
+  // ADR-0015（QQ-0005(b) 裁决）：eval 是顶层评测基建项目，允许依赖其装配所需的任意内部包
+  eval: ['contracts', 'kernel', 'providers', 'storage', 'tools-builtin'],
 };
 
 interface PackageInfo {
@@ -126,6 +128,19 @@ function discoverPackages(): PackageInfo[] {
       tsconfigPath: resolve(rendererDir, 'tsconfig.json'),
       pkgDeps: parsePkgDeps(resolve(rendererDir, 'package.json')),
       tsRefs: parseTsRefs(resolve(rendererDir, 'tsconfig.json')),
+      imports: new Set(),
+    });
+  }
+
+  const evalDir = resolve(ROOT, 'eval');
+  if (existsSync(resolve(evalDir, 'package.json'))) {
+    packages.push({
+      name: 'eval',
+      dir: evalDir,
+      pkgJsonPath: resolve(evalDir, 'package.json'),
+      tsconfigPath: resolve(evalDir, 'tsconfig.json'),
+      pkgDeps: parsePkgDeps(resolve(evalDir, 'package.json')),
+      tsRefs: parseTsRefs(resolve(evalDir, 'tsconfig.json')),
       imports: new Set(),
     });
   }

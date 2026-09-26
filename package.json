@@ -19,7 +19,7 @@
     "ci:guard": "tsx scripts/ci-guard.ts",
     "verify": "pnpm lint && pnpm check:boundaries && pnpm ci:guard && pnpm typecheck && pnpm test",
     "dist": "pnpm build && pnpm --filter desktop dist",
-    "eval": "pnpm --filter @shanhai/telemetry run eval"
+    "eval": "pnpm --filter @shanhai/eval run eval"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.5.14",

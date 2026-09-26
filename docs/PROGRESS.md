@@ -31,12 +31,15 @@
 | 2026-09-25T16:31:43Z | `FIX-14` | contracts + desktop + guard + providers + storage + telemetry | done | 六包剩余测试失败修复（8 文件，明细与验证见 §12.3）：ipc-router 修复 `partial_output` 被静默全丢与 `'__placeholder__'` sessionId、window-security 白名单 origin 归一化（此前外链全部被拒）、event-store fold 去挂钟读取、repair 尾逗号跨空白判定、trace span 快照副本防内部引用外泄 + 三个测试自身缺陷修复；**六包 268/268 用例全绿**；全量 35✗ / 1083✓ / 5skip、typecheck 0 错、lint 零新增回归；**本提交同时补记 FIX-03~13 流水（§12.2）并更新当前状态快照，恢复「文档与代码同 commit」纪律** |
 | 2026-09-25T16:55:22Z | `DOC-01` | docs | done | 按 FIX-06/FIX-08 commit message 原文把 **QQ-0007**（`useLiteralKeys` 与 `noPropertyAccessFromIndexSignature` 规范性互斥）与 **QQ-0008**（`SnapshotPort` 宽版 vs §11.5 窄版）补录进 `QUESTIONS.md`（消除 §12.5 第 1、2 条漂移）；补录前逐项核验事实：SPEC L448/L540/L2994-3008/L3013-3020、磁盘 `biome.json` L29、`tsconfig.base.json` L12、`snapshot.ts` L13-33/L42-57、`tool-pipeline.ts` L14-15 转发注释、`FileBackupSnapshot.list/diff` 真实实现；**补充发现**：contracts 的 `ShadowGit` 接口相对 §11.5 亦有签名漂移（`workspaceRoot` 参数化 + `snapshot()` 返回 `Checkpoint`），已并入 QQ-0008 条目；实测 `biome ci . --reporter=summary` 确认 404 条 `useLiteralKeys` 在 ci 模式下仍为 info 级不升级（QQ-0007「现状」段的证据） |
 | 2026-09-25T20:10:00Z | `FIX-15` | tools-builtin + retrieval + desktop + plugins + 全仓 lint | done | **阶段 1（`pnpm verify` 转绿冲刺，boundaries 除外）完成**：① 测试失败 35 → **0**（`Test Files 94 passed`、`Tests 1161✓ / 5skip`）——tools-builtin 7 文件 23 用例（Windows 进程语义系统性根因：spawn 不走 shell 致 ENOENT、`kill('SIGKILL')` 抛 EINVAL 改 `taskkill /pid /t /f`、porcelain v2 解析）、retrieval 6 文件 12 用例（含 3 处测试夹具缺陷分轨处置：rrf 断言方向与 §8.3 公式矛盾等）、desktop `main.test.ts` 以惰性动态 `import('electron')` 恢复收集（30/30）；② `plugins` 首份测试 `plugins.test.ts` 40 用例全绿（§0.1 硬规则 5 补洞，零测试包清零）；③ **lint errors 78 → 0（本仓库第一次）**，零 `biome-ignore`，全部行为保持重构（表驱动、抽函数、`matchAll`；kernel 以 `LoosePart` 具名类型顺带化解 26 条 `useLiteralKeys` info）；④ typecheck 0 错保持、`ci:guard` 绿、`check:boundaries` 维持 13 条棘轮逐位不变（`check-boundaries.ts` 重构未破坏顺序契约，待 QQ-0005(b)）；**`pnpm verify` 第一次真实通过第一步（lint），现停在第二步 boundaries（预期红）**。55 文件 +3660/−2528 另新增 1 测试文件；详见 §13 |
+| 2026-09-26T17:18:00Z | `DEC-01` | eval(新) + telemetry + retrieval + scripts + docs + SPEC | done | **第一批 4 项裁决执行完毕，`pnpm verify` 本仓库历史首次全绿（VERIFY_EXIT=0）**：① QQ-0005(b)→新建顶层 `eval/` workspace 项目（`@shanhai/eval`），`git mv` 迁移 Eval runner 三文件，telemetry 回归 contracts-only；`retrieval → providers`（测试文件）以本地 `DeterministicEmbeddingDouble` 消除；棘轮基线 13 → **0**（`check:boundaries` EXIT=0 首次）；② QQ-0007(a)→biome.json 显式 `"useLiteralKeys": "off"`，378 条 info 实测清零（0 err / 12 warn / 332 files）；③ QQ-0003(A+C)+QQ-0008(a)+vitest.workspace 漂移→**SPEC v1.9** 回写批次（§0.1 硬规则 10 入口守卫子条款、§3.1/§3.2/§3.3、§11.5 宽版两块、§19 前言口径脚注 + 8 张 stub 卡「（部分）」脚注 + M3 验收「语义检索」回退 + M0-04 文字更正、§20.2 登记 4 行、§21.4 补正 v1.7/v1.8 缺失行 + v1.9 行）；④ 新建 **ADR-0014~0017**，QUESTIONS.md 4 项移入已裁决表；⑤ 顺带修复 verify 实测暴露的 1 处测试竞态（`terminal_status detects dead process` 固定 200ms 睡眠 → 确定性轮询，断言语义不变）。最终实测：`Test Files 94 passed (94)`、`Tests 1161 passed | 5 skipped (1166)`；详见 §14 |
 
 **核心结论（第一版，2026-09-24 审计）**：本文件与 `SPEC.md` §19 记录的任务完成度**显著领先于代码的真实可构建状态**。历史流水中「typecheck EXIT=0（12 包全过）」的结论**不可信、不得沿用**。
 
 **核心结论（第二版，2026-09-25 FIX-14 后更新）**：修复期已取得阶段性胜利——**typecheck 728 → 0（12 包全绿，门禁第一次真实通过）**；测试用例失败 293 → 35（通过率 63.8% → 96.9%），contracts / config / cli / guard / providers / storage / telemetry / kernel / renderer 九个包测试全绿（desktop 仅剩 `main.test.ts` 因 `electron` 依赖缺失无法收集）。但 **`pnpm verify` 仍在第一步（lint，78 errors）失败**，`check:boundaries` 保持 13 条棘轮违规（QQ-0005(b) 待裁决），`plugins` 仍零测试，快照 §4 的 9 处功能性 stub 均未接真，故 **§0.5 DoD 第 1 条对所有已勾选任务卡仍不成立**。最新实测数字与剩余缺口见 §12；在 `pnpm verify` 转绿之前，不接任何新功能卡（快照 §9 原则不变）。
 
 **核心结论（第三版，2026-09-25 FIX-15 / 阶段 1 后更新）**：阶段 1 目标全部达成——测试失败 **35 → 0**（1161 通过 / 5 跳过，94 个测试文件全绿，desktop `main.test.ts` 恢复收集）、`plugins` 补上首份测试 40 用例（**零测试包清零**，§0.1 硬规则 5 不再有违反者）、**lint errors 78 → 0（本仓库第一次）**、typecheck 保持 0 错、`ci:guard` 绿。`pnpm verify`（`lint && check:boundaries && ci:guard && typecheck && test`）**第一次真实通过第一步，现停在第二步 `check:boundaries`**——13 条棘轮违规的解除依赖 QQ-0005(b) 裁决，属待裁决事项而非代码缺陷。剩余缺口收敛为三类：**7 项待裁决**（QQ-0002~0008）、**9 处功能性 stub 未接真**（快照 §4）、**SPEC §19 勾选处置未回写**（待 QQ-0003）。在 QQ-0005(b) 裁决并解除 boundaries 之前，§0.5 DoD 第 1 条仍不成立；「verify 未全绿不接新功能卡」原则继续有效。详见 §13。
+
+**核心结论（第四版，2026-09-26 DEC-01 / 第一批裁决执行后更新）**：**`pnpm verify` 本仓库历史首次全绿（VERIFY_EXIT=0）**——lint 0 errors（332 files / 12 warnings）、`check:boundaries` 0 违规（棘轮基线 13 → 0 并清零锁定）、`ci:guard` 通过、typecheck 0 错（现 14 个 workspace 项目）、test `94 files / 1161 passed / 5 skipped / 0 failed`。§0.5 DoD 第 1 条**自此可真实达成**：历史勾选按 ADR-0014 口径脚注处理，新工作一律以全绿 DoD 执行。第一批 4 项裁决（QQ-0003 / QQ-0005(b) / QQ-0007 / QQ-0008）已按 ADR-0001 四步流程完整落地：**ADR-0014~0017 新建 + SPEC v1.9 回写 + §20.2 索引 + QUESTIONS.md 移入已裁决表**。剩余缺口收敛为：**3 项待裁决**（QQ-0002、QQ-0004(c)(d)、QQ-0006——后者是 B 线 stub 接真的策略前置）、**9 处功能性 stub 未接真**（B 线/阶段 2 范围，「verify 未全绿不接新功能卡」的闸门已开）、**1 处新发现漂移**（§19 M0-16 要求 CI lint 用 `biome ci`（warn 亦阻断），而 `.github/workflows/ci.yml` 实跑 `pnpm verify`（`biome check`，warn 不失败）——现存 12 条 warnings 在 `biome ci` 下会全红，见 §14.6）。详见 §14。
 
 ### 1. 门禁实测基线（可复现）
 
@@ -505,6 +508,61 @@ Error: Cannot find module './main.ts' imported from .../apps/renderer/src/main.t
 3. 9 处功能性 stub 未接真（快照 §4）→ 阶段 2 及以后范围，不在本轮承诺内
 4. 7 项待裁决清单不变：QQ-0002、QQ-0003（枢纽，决定 SPEC §19 勾选处置与回写）、QQ-0004(c)(d)、QQ-0005(b)、QQ-0006、QQ-0007、QQ-0008
 5. **仓库外临时产物待人工清理**（沙箱限制，工具无法删除工作目录之外的文件）：`D:\Agent\deerflow-local-code\baseline-wt\`（git worktree 注册已解除，仅剩目录）与 `D:\Agent\deerflow-local-code\fix15-backup.patch`（子代理改动备份，改动已提交后即为无用），手动执行 `Remove-Item ..\baseline-wt -Recurse -Force; Remove-Item ..\fix15-backup.patch -Force` 即可
+
+### 14. 第一批裁决执行（`DEC-01`，2026-09-26/27）——`pnpm verify` 历史首次全绿
+
+> **裁决记录**：用户批准 A 线逐项裁决，第一批 4 项全部采登记倾向——QQ-0003 = **A+C 组合**、QQ-0005(b) = **新建 eval/ 项目**、QQ-0007 = **(a)+(c) 组合**、QQ-0008 = **(a) 回写采纳现状**。第二批 3 项（QQ-0002、QQ-0004(c)(d)、QQ-0006）**仍待裁决**，本轮未动、未替用户假设。执行遵循 ADR-0001 四步：写 ADR → 回写 SPEC → 更新 §20.2 → 递增版本号（v1.8 → **v1.9**）。
+
+#### 14.1 QQ-0005(b)：`eval/` 顶层项目迁移（ADR-0015）
+
+- `git mv packages/telemetry/src/eval → eval/src`（`runner.ts` 474 行 / `memory-fixtures.ts` 656 行 / `runner.test.ts` 154 行，rename 保留历史）；新增 `eval/src/index.ts` barrel（顺带修复快照 §5「telemetry barrel 未导出 memory-fixtures」条目——现两者均导出）
+- 新建 `@shanhai/eval` 包：`package.json`（5 个 workspace 依赖：contracts/kernel/providers/storage/tools-builtin）、`tsconfig.json`（composite，references 与依赖严格一致）、`vitest.config.ts`（复用 `sharedTestConfig`）
+- 接线四处：`pnpm-workspace.yaml` packages 增 `'eval'`；根 `vitest.config.ts` 的 `test.projects` 增 `'eval'`；根 `package.json` 的 `eval` script 改指 `@shanhai/eval`；telemetry 删 `eval` script 与 barrel 转出（回归 contracts-only，12 条违规源头消除）
+- `check-boundaries.ts`：`ALLOWED_DEPS.eval` 显式五包 + `discoverPackages` 增 eval 目录；`check-boundaries.test.ts` 棘轮基线 `KNOWN_VIOLATIONS` **13 → 0**（恢复零违规断言语义）
+- **最后 1 条违规（`retrieval → providers`）**：源头是 `semantic-indexer.test.ts` 借用 providers 的 `MockLocalEmbeddingAdapter`。改为本地 `DeterministicEmbeddingDouble`（复刻 FNV-1a → LCG → L2 归一化的确定性语义，仅覆盖 `SemanticIndexer` 消费面）；`DEFAULT_LOCAL_EMBEDDING_SPEC` 本就由 contracts 导出，直接改从 contracts 取。断言语义零变化，167 用例保持全绿
+- 实测：`pnpm check:boundaries` → **EXIT=0（本仓库首次，违规 13 → 0）**
+
+#### 14.2 QQ-0007(a)：`useLiteralKeys` 显式关闭（ADR-0016）
+
+- `biome.json` 的 `linter.rules.complexity` 增 `"useLiteralKeys": "off"`；SPEC §3.3 规范块同步（保持逐字一致纪律）+ 新增互斥缘由与中期 (c) 棘轮说明段
+- 实测：`Checked 332 files`、**0 errors / 12 warnings**，378 条 info 清零（warnings 12 条为既有 `noNonNullAssertion`/`noTemplateCurlyInString`/`noArguments`，不属本条范围）
+
+#### 14.3 SPEC v1.9 回写批次（ADR-0014/0015/0016/0017 合并，一次版本号递增）
+
+| 章节 | 变更 |
+|---|---|
+| 文首 | v1.8 → **v1.9** |
+| §0.1 硬规则 10 | 新增子条款：入口守卫必须走统一 `isMainModule()`，禁止就地拼 `file://`，须有 Windows 路径形态单测（ADR-0015） |
+| §3.1 | 根 `vitest.workspace.ts` 更正为 `vitest.config.ts`（`test.projects`，消除 §12.5 第 3 条漂移）；telemetry 描述去 eval；`eval/` 增 `src/` 与项目定位注释 |
+| §3.2 | 新增「补充规则（ADR-0015）」：同层不得互依（测试文件也不例外）、eval 项目边界（可依赖任意内部包/任何包不得依赖它）、`ALLOWED_DEPS` 同步与棘轮零基线 |
+| §3.3 | biome.json 规范块 `useLiteralKeys: "off"` + 说明段（见 §14.2） |
+| §11.5 | `SnapshotPort` 与 `ShadowGit` 两个规范块替换为 contracts 现版本（查询面 `list`/`diff` 并入端口、`workspaceRoot` 参数化、`snapshot()` 返回 `Checkpoint`）+ 实现要点增签名说明（ADR-0017） |
+| §19 | 前言增「勾选口径」（ADR-0014）与「Eval 载体迁移」（ADR-0015）两条脚注；8 张 stub 卡（M0-14/M1-13/M1-19/M1-21/M2-10/M2-13/M3-05/M3-08）追加「（部分：见 PROGRESS 当前状态快照 §4）」；**M3 验收「语义检索能命中同义实现」回退为 `[ ]`**（常量向量占位下不可能真实通过）；M0-04 卡文字更正 |
+| §20.2 | 登记 QQ-0003/0005/0007/0008 四行（ADR-0014~0017） |
+| §21.4 | **补正 v1.7/v1.8 缺失变更行**（版本号曾在入库前递增但变更表未记，git 历史无法还原，如实登记）+ v1.9 完整变更行 |
+
+- 新建 ADR 四份：`0014-checklist-semantics-and-stub-annotations.md`、`0015-eval-workspace-and-entry-guard.md`、`0016-use-literal-keys-off.md`、`0017-snapshot-port-wide-version.md`
+- `QUESTIONS.md`：QQ-0003/0005/0007/0008 移入「已裁决」表（含裁决要点与 ADR 链接）；QQ-0004(c) 补「复用价值已消失」更新；QQ-0006 补「文档侧诚实化已由 ADR-0014 部分完成」关联更新；待裁决仅剩 QQ-0002、QQ-0004(c)(d)、QQ-0006 三项
+
+#### 14.4 verify 实测暴露并修复的 1 处测试竞态（如实记录）
+
+第一次全量 `pnpm verify`：`Tests 1160 passed | 1 failed`——`terminal_status detects dead process`（tools-builtin）断言 `alive=false` 失败。根因：测试用**固定 200ms 睡眠**等待 `node -e "process.exit(0)"` 退出，满载并行（verify 全量）下 shell+node 的启动与退出可能超过 200ms；FIX-15 全绿属低负载下未触发。实现侧 `exit` 事件必然置位 `alive=false`，故修为**确定性轮询**（50ms × 最多 200 次 = 10s 上限），断言语义不变。修后单文件 10/10、全量恢复 1161✓/0✗。此为本轮唯一实现侧改动之外的测试修正，按分轨惯例记录。
+
+#### 14.5 门禁证据（ADR-0014 新纪律：附可复现命令与实际输出片段）
+
+- `pnpm --config.verify-deps-before-run=false verify` → **`VERIFY_EXIT=0`**；关键输出片段：
+  - lint 步：`Checked 332 files in 885ms. No fixes applied.` / `Found 12 warnings.`（0 errors）
+  - test 步：`Test Files  94 passed (94)` / `Tests  1161 passed | 5 skipped (1166)`
+- **网络环境注记**：本轮执行时外网 DNS 不可达（`EAI_FAIL`），pnpm 11 的运行前依赖自检（`verify-deps-before-run`）会因元数据拉取失败而使任何 `pnpm run` 以 `ERR_PNPM_META_FETCH_FAIL` 退出（与门禁本身无关）；故以 `--config.verify-deps-before-run=false` 绕过自检执行，**该 flag 不改变 verify 五步的任何内容与判定**。依赖安装走本地 store 缓存完成（`pnpm install --no-frozen-lockfile` → `Already up to date`，lockfile 已含 `eval` importer）。网络恢复后可裸跑 `pnpm verify` 复核，预期同样全绿。
+- `pnpm typecheck` 口径变化：workspace 项目 13 → **14**（新增 `@shanhai/eval`），typecheck 步在 verify 内通过（0 错）
+
+#### 14.6 遗留与移交
+
+1. **新发现漂移（待裁决/待办）**：§19 `M0-16` 明确要求「CI 的 lint 步骤用 `biome ci` 而非 `biome check`（warn 亦阻断）」，而 `.github/workflows/ci.yml` 实跑 `pnpm verify`（其 lint 步是 `biome check .`，warn 不失败）。现存 12 条 warnings（`noNonNullAssertion` ×9、`noTemplateCurlyInString` ×2、`noArguments` ×1）在 `biome ci` 语义下会全红。需裁决：清掉 12 条 warnings 后把 lint script 切到 `biome ci`，或修订 M0-16 表述。**本轮未擅自处置**（改 lint script 属规范性变更）
+2. **QQ-0006（假实现处置策略）**是 B 线（stub 接真）的前置裁决——ADR-0014 已回退 M3 验收项并给 8 卡加脚注，剩余裁决点为「现在接真 vs 排期 M6」与「抛错护栏 + 负向断言」
+3. **QQ-0002、QQ-0004(c)(d)** 仍待裁决（均为低成本卫生项）
+4. **B 线（阶段 2）闸门已开**：「verify 未全绿不接新功能卡」的前提已满足，9 处 stub 接真可按 QQ-0006 裁决后的策略启动
+5. 仓库外临时产物清理仍待人工（§13.6 第 5 条，未变化）；`pnpm eval` 现指向 `@shanhai/eval`，M1-34/M2-21/M3-20/M3-21 的复跑入口不变
 
 ---
 

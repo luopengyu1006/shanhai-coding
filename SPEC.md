@@ -1,6 +1,6 @@
 # 山海编码 · shanhai-coding
 
-## Agent 系统开发规格说明书（LLM 实施蓝图 v1.8）
+## Agent 系统开发规格说明书（LLM 实施蓝图 v1.9）
 
 > 本文档是 **shanhai-coding** 项目的唯一权威规格来源（Single Source of Truth）。
 > 目标读者：**负责实现的 LLM / AI 编码助手**。
@@ -51,6 +51,7 @@
 9. **不实现未在本文档出现的功能**。范围蔓延（scope creep）视为缺陷。
 10. **配置与工具链类任务必须实证「配置是否真的生效」，不能只看命令退出码**（ADR-0007 教训：项目级 `.npmrc` 被 pnpm 11 静默忽略，`pnpm i` 却照样退出码 0；ADR-0011 教训：ADR-0006 写的 `onlyBuiltDependencies` 数组在 pnpm 11 已被移除为 `allowBuilds`，但 `pnpm i` 仍退出码 0 造成伪通过）。凡新增/修改构建工具链配置，验收必须包含一次「读取回显」检查（如 `pnpm config list`、`tsc --showConfig`、`biome rage`），并对关键开关做一次**反向验证**（故意违反该约束，确认工具确实报错）。**校验 pnpm 配置必须读当前 pnpm 主版本的官方文档**（如 `pnpm.io/<major>.x/settings`），不得凭旧版本 ADR 的字段名推断。
     **校验工具本身也必须可信**：Windows PowerShell 5.1 的裸 `Get-Content` 会按 ANSI/GBK 解码 UTF-8 文件，使行数与正则匹配静默失真（§3.3）。所有校验/统计脚本一律用 `node` 编写。若校验结果与预期出现**数量级或奇偶性**偏差，先怀疑校验脚本，再怀疑被校验对象。
+    **所有 Node 入口脚本的 `import.meta.url` 守卫必须走统一的 `scripts/is-main-module.ts` 的 `isMainModule()`**，禁止就地拼 `file://` 字符串；且必须有覆盖 Windows 路径形态的单测（ADR-0015：三处入口守卫曾因 Windows 路径形态永不匹配而使 `check:boundaries` / `ci:guard` 假绿）。
 
 ### 0.2 单任务执行流程（每个任务卡都按此走）
 
@@ -292,7 +293,7 @@ shanhai-coding/
 ├─ pnpm-workspace.yaml
 ├─ biome.json
 ├─ tsconfig.base.json
-├─ vitest.workspace.ts
+├─ vitest.config.ts              # root：test.projects 接管工作区测试收集（Vitest 5 已移除 vitest.workspace.ts 支持）
 ├─ .gitattributes                # 行尾三层防护：全局 LF + Windows 脚本/夹具例外（ADR-0008）
 ├─ docs/
 │  ├─ SPEC.md → ../SPEC.md       # 符号链接或复制，便于 LLM 定位
@@ -316,8 +317,8 @@ shanhai-coding/
 │  │  └─ src/{permission,path,command,snapshot,shadowgit,secrets,yolo,index.ts}
 │  ├─ plugins/                   # 插件宿主：MCP client、本地插件加载器、hooks、skills
 │  │  └─ src/{mcp,loader,hooks,skills,manifest,index.ts}
-│  ├─ telemetry/                 # 本地日志、trace、metrics、eval 运行器
-│  │  └─ src/{logger,trace,metrics,eval,index.ts}
+│  ├─ telemetry/                 # 本地日志、trace、metrics（eval 运行器已迁至顶层 eval/，ADR-0015）
+│  │  └─ src/{logger,trace,metrics,index.ts}
 │  ├─ config/                    # 分层配置加载、profile、schema、迁移
 │  │  └─ src/{loader,profile,schema,defaults,index.ts}
 │  ├─ cli/                       # bin/shanhai：headless 入口
@@ -331,8 +332,9 @@ shanhai-coding/
 │  ├─ bin/                       # ripgrep 二进制（分平台）
 │  ├─ models/                    # 本地 embedding ONNX（可选，git-lfs 或下载脚本）
 │  └─ skills/                    # 内置 Skills 目录
-├─ eval/
-│  ├─ datasets/                  # 评测任务集（jsonl）
+├─ eval/                          # 顶层评测基建项目 @shanhai/eval（ADR-0015）：可依赖任意内部包，任何包不得依赖它
+│  ├─ src/                        # Eval runner 与 fixtures（runner / memory-fixtures / index.ts）
+│  ├─ datasets/                   # 评测任务集（jsonl）
 │  └─ reports/
 └─ scripts/
    ├─ download-binaries.ts
@@ -357,6 +359,8 @@ contracts  ← 所有包都可依赖，contracts 不得依赖任何内部包
 ```
 
 **违规判定**：`apps/renderer` 中出现 `import ... from '@shanhai/kernel'` 即为严重缺陷。CI 必须有 `pnpm check:boundaries` 步骤。
+
+**补充规则（ADR-0015）**：① **同层包不得互相依赖**（如 `retrieval` 与 `providers`、`guard` 与 `retrieval`），测试文件也不例外——测试应使用本地测试替身而非跨层借用实现；② 顶层 `eval/` 项目不参与分层图：评测基建允许依赖装配所需的任意内部包（当前为 contracts / kernel / providers / storage / tools-builtin，须在 `scripts/check-boundaries.ts` 的 `ALLOWED_DEPS.eval` 显式列出），**任何包不得依赖 `eval`**；③ `ALLOWED_DEPS` 必须与本节依赖图保持同步，`check-boundaries.test.ts` 的棘轮基线为零——任何违规即失败。
 
 ### 3.3 工程基线
 
@@ -539,7 +543,8 @@ Node 侧包（`packages/*` 全部 12 个）：
     "rules": {
       "preset": "recommended",
       "complexity": {
-        "noExcessiveCognitiveComplexity": "error"
+        "noExcessiveCognitiveComplexity": "error",
+        "useLiteralKeys": "off"
       },
       "suspicious": {
         "noExplicitAny": "error",
@@ -587,6 +592,8 @@ Node 侧包（`packages/*` 全部 12 个）：
 > **`biome.json` 自身也受 `lineWidth: 100` 约束**，配置文件书写宽度必须 ≤ 100 列，否则 `pnpm lint` 会因配置自身不合规而失败。
 >
 > 新增任何 lint 规则前，先用 `biome explain <ruleName>` 确认其在当前版本存在；**不得**从 1.x 文档或旧博客复制规则名（`noConsoleLog` 即由此混入）。
+>
+> **`useLiteralKeys: "off"`（v1.9 / ADR-0016）**：该规则与上方 tsconfig 模板的 `noPropertyAccessFromIndexSignature: true` **规范性互斥**——tsc 强制索引签名对象写 `obj['prop']`（TS4111），`useLiteralKeys` 却要求写 `obj.prop`。裁决为 (a)+(c) 组合：显式关闭该规则以消除 378 条 info 级噪声（括号访问是索引签名对象的唯一合法形态）；中期对下标访问密集文件（如 `tools-builtin/src/fs-tools.ts`、`storage/src/repos/memory-repository.ts`）渐进以**具名 Row 类型**替换 `Record<string, unknown>` 并还原点号访问，棘轮式推进、不回退（kernel 的 `LoosePart` 已示范修法）。不采纳移除 `noPropertyAccessFromIndexSignature`（那削弱的是 ADR-0009 的类型安全下限）。
 
 **文件编码与行尾（规范性 · ADR-0008）**：仓库内所有文本文件必须为 **UTF-8 无 BOM** + **LF 行尾**。
 
@@ -2993,10 +3000,16 @@ export\s+.*(_KEY|_SECRET|_TOKEN|PASSWORD)=
 **快照能力统一端口（规范性）**：所有写操作工具（`write_file` / `search_replace` / `apply_patch` / `delete_file` / `move_file`）不得直接依赖 `ShadowGit`，必须依赖下述 `SnapshotPort`。这使 M2 阶段可先用文件级备份实现、M5 切换到 Shadow Git 而不改动任何工具代码。
 
 ```ts
+export type SnapshotBackend = 'shadow_git' | 'file_backup' | 'disabled';
+
 export interface SnapshotPort {
-  readonly backend: 'shadow_git' | 'file_backup' | 'disabled';
+  readonly backend: SnapshotBackend;
   isReady(workspaceRoot: string): Promise<boolean>;
   capture(reason: CheckpointReason, targets: string[], meta?: Record<string, unknown>): Promise<CheckpointId>;
+  // M5-04：checkpoint_list 工具与快照时间线 UI 需要（v1.9 / ADR-0017 并入端口）
+  list(workspaceRoot: string, limit?: number): Promise<Checkpoint[]>;
+  // M5-04：checkpoint_diff 工具与 diff 预览需要（v1.9 / ADR-0017 并入端口）
+  diff(from: CheckpointId, to: CheckpointId | 'worktree', workspaceRoot: string): Promise<FileDiff[]>;
   restore(checkpointId: CheckpointId, opts?: { paths?: string[]; dryRun?: boolean }): Promise<RestoreReport>;
 }
 
@@ -3008,16 +3021,16 @@ export interface RestoreReport {
 }
 ```
 
-两个实现：`ShadowGitSnapshotPort`（完整能力，M5-01）与 `FileBackupSnapshotPort`（仅按 `targets` 逐文件复制到 `<userData>/backup/<projectKey>/<ts>/`，M1 起可用）。选择逻辑：`shadowGit.enabled && await isReady()` → 前者，否则后者；两者皆不可用 → `backend='disabled'`，此时**写操作工具必须拒绝执行**并返回明确错误，绝不裸写。
+两个实现：`ShadowGitSnapshotPort`（完整能力，M5-01）与 `FileBackupSnapshotPort`（仅按 `targets` 逐文件复制到 `<userData>/backup/<projectKey>/<ts>/`，M1 起可用）。选择逻辑：`shadowGit.enabled && await isReady()` → 前者，否则后者；两者皆不可用 → `backend='disabled'`，此时**写操作工具必须拒绝执行**并返回明确错误，绝不裸写。查询面（`list`/`diff`）按 ADR-0017 裁决并入端口——M5-04 验收要求「快照时间线 UI + diff 预览」，且 `FileBackupSnapshotPort` 的 `list()` 为真实实现（扫描 `_manifest.json`）、`diff()` 为显式降级实现；本块唯一权威定义位于 `packages/contracts/src/types/snapshot.ts`，任何一侧修改必须同步另一侧。
 
 ```ts
 export interface ShadowGit {
   init(workspaceRoot: string): Promise<void>;
-  snapshot(reason: CheckpointReason, meta?: Record<string, unknown>): Promise<CheckpointId>;
+  snapshot(reason: CheckpointReason, meta?: Record<string, unknown>): Promise<Checkpoint>;
   list(workspaceRoot: string, limit?: number): Promise<Checkpoint[]>;
-  diff(from: CheckpointId, to: CheckpointId | 'worktree'): Promise<FileDiff[]>;
-  restore(checkpointId: CheckpointId, opts: { paths?: string[]; dryRun?: boolean }): Promise<RestoreReport>;
-  gc(keepDays: number, keepMax: number): Promise<number>;
+  diff(from: CheckpointId, to: CheckpointId | 'worktree', workspaceRoot: string): Promise<FileDiff[]>;
+  restore(checkpointId: CheckpointId, workspaceRoot: string, opts: { paths?: string[]; dryRun?: boolean }): Promise<RestoreReport>;
+  gc(workspaceRoot: string, keepDays: number, keepMax: number): Promise<number>;
 }
 
 export interface Checkpoint {
@@ -3041,6 +3054,7 @@ export interface FileDiff {
 ```
 
 **实现要点（规范性）**：
+- 签名说明（v1.9 / ADR-0017）：`snapshot()` 返回完整 `Checkpoint`（含 `commitSha`/`sizeBytes` 等，供时间线 UI 直接消费）；`diff`/`restore`/`gc` 均以 `workspaceRoot` 参数化——快照库按 `<userData>/shadow-git/<projectKey>/` 隔离，调用方必须显式指明工作区。
 - 独立 git 目录，**绝不污染用户仓库**：`git --git-dir=<userData>/shadow/<projectKey>.git --work-tree=<workspaceRoot>`。
 - 该 git-dir 内设置 `core.excludesFile` 指向 `.gitignore` + `.shanhai/ignore` 合并结果，并额外排除 `.git/`、`node_modules/`、大二进制。
 - 快照 = `git add -A --force`（受 excludes 约束）+ `git commit -m "<reason>:<runId>"` + 打轻量标签 `shanhai/<checkpointId>`。
@@ -4283,6 +4297,9 @@ shanhai export-bundle                     导出诊断包
 
 > 每个任务卡格式：`[ID] 描述 · 包 · 依赖 · 验收要点`。
 > 完成时在方括号内打 `x`。ID 全局唯一，`docs/PROGRESS.md` 引用同一 ID。
+>
+> **勾选口径（v1.9 / ADR-0014）**：勾选记录的是任务卡的**实现交付范围**；构建健康度门禁以 `docs/PROGRESS.md`「当前状态快照」为准。标注 `（部分：见 PROGRESS 当前状态快照 §4）` 的卡存在功能性 stub 残留，在 stub 接真并移除脚注前，不得据勾选声称该卡满足 §0.5 DoD。
+> **Eval 载体迁移（v1.9 / ADR-0015）**：`M1-34` / `M2-21` / `M3-20` / `M3-21` 的交付载体当时为 `telemetry` 包内的 eval 运行器，代码现已迁至顶层 `eval/` 项目（`@shanhai/eval`）；卡面 `· telemetry ·` 标注为历史记录，不重写。
 
 ### M0 · 地基（工程骨架与契约）
 
@@ -4291,7 +4308,7 @@ shanhai export-bundle                     导出诊断包
 - [x] `M0-01` 初始化 pnpm workspace：root `package.json`（§3.3 规范内容，`packageManager` 依 ADR-0006）、`pnpm-workspace.yaml`（`packages` + `nodeLinker` + `engineStrict` + `onlyBuiltDependencies` 六项，ADR-0007）、`.gitignore`、`.editorconfig`；**不创建 `.npmrc`**（ADR-0007：pnpm 11 静默忽略项目级 `.npmrc`）· root · — · `pnpm i` 退出码 0 且生成 `pnpm-lock.yaml`；`pnpm ls -r --depth -1` 识别 root 为 PRIVATE；`pnpm config list` 回显含 `engineStrict: true` 与 `nodeLinker: 'isolated'`；**反向验证**：临时置 `engines.node='>=99.0.0'` 后 `pnpm i` 以 `ERR_PNPM_UNSUPPORTED_ENGINE` 退出码 1 失败，随后还原；root `devDependencies` 留空，由 M0-02/03/04 用 `pnpm add -Dw` 写入以免手写猜测版本
 - [x] `M0-02` 配置 `tsconfig.base.json`（§3.3 逐字一致）+ `.gitattributes`（ADR-0008 三层防护）+ root devDeps `typescript@^7` / `@types/node@^22`（ADR-0009）· root · M0-01 · **本卡只交付 base 配置**；「每包 `tsconfig.json`」因包要到 M0-05 才创建，改由 M0-05 按 §3.3 模板实例化（原卡片描述存在顺序冲突，已修正）。验收：`tsc --showConfig` 退出码 0 且 base 全部选项被 TS 7 接受；**反向验证**九个严格开关逐一命中（TS2322×2 / TS2375 / TS4114 / TS7029 / TS4111 / TS1484 / TS1205 / TS7006）；`tsc -b` 在 composite + project references 靶场上按依赖序构建成功并产出 `.d.ts`/`.d.ts.map`/`.js`/`.js.map`/`.tsbuildinfo`，二次构建为 no-op；确认 `baseUrl` 在 TS 7 下报 TS5102 故模板禁用之。注：`pnpm typecheck` 此时输出「No projects matched the filters」且退出码 0，属**空验收**，真实类型检查自 M0-05 起生效
 - [x] `M0-03` 配置 `biome.json`（**Biome 2.5.14**，§3.3 规范内容逐字一致）+ devDep `@biomejs/biome@^2` + `pnpm lint` / `pnpm format`（ADR-0010）· root · M0-01 · 原规格的 1.9.4 配置在 Biome 2 下**实测不可用**（3 个 unknown key + 1 个弃用警告，退出码 1），已按 ADR-0010 映射表迁移。验收：`pnpm lint` 与 `pnpm format` 均退出码 0（`Checked 3 files` / `Formatted 3 files, No fixes applied`）；**反向验证**五条目标规则逐一命中（`useNodejsImportProtocol` 1:30 / `noExplicitAny` 3:19 / `noConsole` **仅** 6:3 / `noNonNullAssertion` 9:10 / `noUnusedVariables` 12:7），且 `console.error`/`console.warn` 因 `allow` 选项**不触发**；`pnpm format` 前后 `SPEC.md` 与 `docs/**` 的 SHA256 **完全未变**（证明 Markdown 不在 Biome 管辖内）
-- [x] `M0-04` 配置 `vitest.workspace.ts` + 每包 test 脚本 · root · M0-02 · `pnpm test` 通过（空测试也算）
+- [x] `M0-04` 配置根 `vitest.config.ts` 的 `test.projects`（原指定 `vitest.workspace.ts`，Vitest 5 已移除其支持，v1.9 更正文字，见 PROGRESS §12.5 第 3 条）+ 每包 test 脚本 · root · M0-02 · `pnpm test` 通过（空测试也算）
 - [x] `M0-05` 创建 **`packages/` 下 12 个包 + `apps/renderer`（共 13 个项目）** 的目录、`package.json` 骨架，并**按 §3.3 模板逐包实例化 `tsconfig.json`**（Node 侧 12 个用 composite 模板，`apps/renderer` 用 DOM 模板）；各包 `references` 必须与 §3.2 依赖图**严格一致**，`exports` 指向 `dist/index.js` + `dist/index.d.ts`，`typecheck` 脚本用 `tsc -b`（renderer 用 `tsc --noEmit`）· all · M0-01, M0-02 · `pnpm -r list --depth -1` 显示全部 13 个项目；`tsc -b` 全量构建退出码 0 且各包产出 `dist/index.d.ts`；renderer 的 tsconfig 中若残留 `types: ["node"]` 或缺 `DOM` lib 则视为缺陷
 - [x] `M0-06` 实现 `scripts/check-boundaries.ts`：按 §3.2 规则校验跨包 `import`，**并同时校验各包 `tsconfig.json` 的 `references` 与 `package.json` 的 `dependencies` 是否与 import 事实一致**（ADR-0009：防止「类型上能引用但依赖图未声明」的漂移）· scripts · M0-05 · 人为制造三类违规（非法 import / references 缺失 / dependencies 缺失）均能被检出；`apps/renderer → @shanhai/kernel` 必须报严重缺陷
 - [x] `M0-07` 定义 `@shanhai/contracts` 全部类型（§4、§5.1、§6.1、§7.2、§9.1、§10.1、§11.1、§13.2）+ zod schema · contracts · M0-05 · 类型编译通过；zod 往返测试通过
@@ -4301,7 +4318,7 @@ shanhai export-bundle                     导出诊断包
 - [x] `M0-11` 实现 Repository 基类与 `SessionRepository` / `EventStore`（append/read/fold/lastSeq）· storage · M0-10 · fold 幂等属性测试通过
 - [x] `M0-12` 实现 `@shanhai/config` 分层加载 + 合并 + zod 校验 + `defaults.ts`（§16.2 全部默认值）· config · M0-07 · 五层覆盖优先级测试通过
 - [x] `M0-13` 实现 `@shanhai/telemetry` Logger（JSONL 滚动 + redact 钩子占位）+ Tracer 骨架 · telemetry · M0-07 · 日志文件生成；无明文密钥
-- [x] `M0-14` 下载并放置 ripgrep 二进制（`scripts/download-binaries.ts`），实现 `rg` 定位与版本探测 · retrieval · M0-05 · 三平台可执行
+- [x] `M0-14` 下载并放置 ripgrep 二进制（`scripts/download-binaries.ts`），实现 `rg` 定位与版本探测 · retrieval · M0-05 · 三平台可执行（部分：见 PROGRESS 当前状态快照 §4）
 - [x] `M0-15` 建立 `docs/PROGRESS.md`、`docs/QUESTIONS.md`（`docs/adr/0001-record-architecture-decisions.md` 已随 v1.1 裁决提前建立，本卡仅需校验其存在并沿用 ADR-0001 约定）· docs · — · 文件存在且模板可用
 - [x] `M0-16` CI 工作流（GitHub Actions 或本地脚本）：三平台 install → verify → build；registry 由 `NPM_CONFIG_REGISTRY` 环境变量提供（不进仓库，ADR-0007）；新增三条守卫断言——①仓库中**不得存在**项目级 `.npmrc`（ADR-0007）；②`pnpm config list` 输出必须含 `engineStrict: true` 与 `nodeLinker: 'isolated'`；③全部受版本文本文件必须 **UTF-8 无 BOM**，且除 ADR-0008 白名单扩展名（`*.cmd`/`*.bat`/`*.ps1`/`*.crlf-fixture`）外**不得含 CRLF**（§3.3）。**三条守卫断言必须用 Node 脚本实现，禁止用 PowerShell**（PS 5.1 裸 `Get-Content` 按 ANSI 解码会使断言静默失真，§3.3）；CI 的 lint 步骤用 **`biome ci`** 而非 `biome check`（前者把所有诊断含 `warn` 视为错误，可防止 `noConsole` 这类 warn 级规则被长期忽视，ADR-0010） · ci · M0-04 · Windows 任务全绿；三条守卫断言通过；关键原生模块构建产物存在性检查（M0-10 落地后启用，§18.3）
 
@@ -4330,15 +4347,15 @@ shanhai export-bundle                     导出诊断包
 - [x] `M1-10` 实现 `ToolRegistry` + `select()` 裁剪算法（§9.2）+ CORE_TOOLS · kernel · M0-07 · 全量 45 工具 mock 下裁剪到预算内
 - [x] `M1-11` 实现工具执行管线：validate → authorize → hooks(before) → execute → hooks(after) → externalize → event · kernel · M1-10 · 各失败路径测试
 - [x] `M1-12` 实现 `Orchestrator` 主循环状态机（§10.1）含并行工具执行 · kernel · M1-11, M1-07 · Mock 场景端到端收敛测试
-- [x] `M1-13` 实现 15 个 M1 核心工具：`read_file` `write_file` `search_replace` `list_dir` `glob` `grep` `file_info` `run_command` `todo_write` `ask_user` `finish_run` `artifact_read` `artifact_list` `report_progress` `scratchpad_write`；本卡同时实现 §11.5 的 `SnapshotPort` 接口与 `FileBackupSnapshotPort`（文件级备份实现），全部写操作工具统一经该端口，`backend='disabled'` 时拒绝裸写 · tools-builtin + guard · M1-11 · 每工具独立单测（含边界：不存在文件、二进制、超大、编码）；写失败后能从备份还原
+- [x] `M1-13` 实现 15 个 M1 核心工具：`read_file` `write_file` `search_replace` `list_dir` `glob` `grep` `file_info` `run_command` `todo_write` `ask_user` `finish_run` `artifact_read` `artifact_list` `report_progress` `scratchpad_write`；本卡同时实现 §11.5 的 `SnapshotPort` 接口与 `FileBackupSnapshotPort`（文件级备份实现），全部写操作工具统一经该端口，`backend='disabled'` 时拒绝裸写 · tools-builtin + guard · M1-11 · 每工具独立单测（含边界：不存在文件、二进制、超大、编码）；写失败后能从备份还原（部分：见 PROGRESS 当前状态快照 §4）
 - [x] `M1-14` 实现 `ArtifactStore`（put/get/search/gc + 摘要生成器）· storage · M0-11 · 8KB 阈值触发外部化；摘要符合各工具格式
 - [x] `M1-15` 实现 `Guard.authorize` + 分级审批决策表 + `PermissionRule` 增删查 + 指纹生成 · guard · M0-07 · §11.1 决策表逐格测试
 - [x] `M1-16` 实现路径护栏（realpath 解析、符号链接逃逸、系统保护路径、Windows 盘符归一化）· guard · M1-15 · Windows 与 POSIX 双清单测试
 - [x] `M1-17` 实现命令静态分析（tokenizer + 白名单前缀 + destructive 黑名单）· guard · M1-15 · §11.4 全部正则命中测试 + 50 条安全命令放行测试
 - [x] `M1-18` 实现 `SecretStore`（safeStorage 适配 + CLI 降级 + redact 模式库）· guard · M0-07 · 密钥不落盘明文；redact 命中全部模式
-- [x] `M1-19` Electron Main：单实例锁、窗口创建、安全基线（§11.7 全项）、`utilityProcess` 拉起与心跳 · desktop · M0-05 · 安全项逐条断言测试
+- [x] `M1-19` Electron Main：单实例锁、窗口创建、安全基线（§11.7 全项）、`utilityProcess` 拉起与心跳 · desktop · M0-05 · 安全项逐条断言测试（部分：见 PROGRESS 当前状态快照 §4）
 - [x] `M1-20` Preload：`contextBridge` 暴露 §13.1 白名单 API（M1 子集）+ 通道校验 · desktop · M1-19 · 未白名单通道调用被拒
-- [x] `M1-21` Runtime bootstrap：在 `utilityProcess` 中组装内核（DI 容器）· desktop · M1-12 · boot/heartbeat/shutdown 通过
+- [x] `M1-21` Runtime bootstrap：在 `utilityProcess` 中组装内核（DI 容器）· desktop · M1-12 · boot/heartbeat/shutdown 通过（部分：见 PROGRESS 当前状态快照 §4）
 - [x] `M1-22` IPC 路由层 + 流式事件节流（§13.3）· desktop · M1-21 · delta 合并 16ms；背压丢弃策略测试
 - [x] `M1-23` Renderer 骨架：Vite + React + Tailwind + shadcn 初始化、自定义标题栏、布局系统、CodeMirror 6 主题桥接（Tailwind CSS 变量 → `EditorView.theme`，联动 light/dark/system）· renderer · M0-05 · 应用能显示窗口；三态主题下编辑器配色同步
 - [x] `M1-24` 对话流：流式 Markdown、消息渲染、虚拟滚动、`AgentEventStore` · renderer · M1-22 · 1000 消息不卡顿（性能测试）
@@ -4378,10 +4395,10 @@ shanhai export-bundle                     导出诊断包
 - [x] `M2-07` 子 Agent 完整实现（派生、预算划拨、并发上限、深度限制、summary 回传、UI 树形展示）· kernel + renderer · M1-12 · 子任务不污染父上下文（断言父 history token 增量 ≤ maxSummaryTokens）
 - [x] `M2-08` `LoopGuard` 六种模式实现（§10.3）· kernel · M1-12 · 每模式独立触发测试
 - [x] `M2-09` tree-sitter 集成（WASM 加载 + 主流语言 grammar：ts/tsx/js/jsx/py/go/rs/java/json/yaml/md/sh/css/html）· retrieval · M0-14 · 符号抽取准确率测试
-- [x] `M2-10` `index_symbol` 构建 + 增量更新 + 文件监听（chokidar + 去抖）· retrieval · M2-09 · 修改文件后 500ms 内符号更新
+- [x] `M2-10` `index_symbol` 构建 + 增量更新 + 文件监听（chokidar + 去抖）· retrieval · M2-09 · 修改文件后 500ms 内符号更新（部分：见 PROGRESS 当前状态快照 §4）
 - [x] `M2-11` `codeintel_symbols` / `codeintel_definition` / `codeintel_references` 工具 · tools-builtin · M2-10 · 跨文件引用定位正确
 - [x] `M2-12` `codeintel_dependencies` / `codeintel_impact`（import 图 + 传递闭包 + 深度限制）· tools-builtin · M2-10 · 循环依赖不死循环
-- [x] `M2-13` `retrieval_search` 双通道融合（lexical + syntax，RRF）· retrieval · M2-10 · 融合分数与 §8.3 公式一致
+- [x] `M2-13` `retrieval_search` 双通道融合（lexical + syntax，RRF）· retrieval · M2-10 · 融合分数与 §8.3 公式一致（部分：见 PROGRESS 当前状态快照 §4）
 - [x] `M2-14` `node-pty` 集成 + `terminal_*` 五个工具 + 输出优先级读取 · tools-builtin · M1-13 · 交互式程序（如 `python` REPL）可用
 - [x] `M2-15` 内嵌终端 UI（xterm.js，多标签，Agent 会话可观察）· renderer · M2-14 · 输出实时；可复制可搜索
 - [x] `M2-16` `test_analyze` 工具（vitest/jest/pytest/go test 解析器）· tools-builtin · M1-13 · 四种格式解析测试
@@ -4409,10 +4426,10 @@ shanhai export-bundle                     导出诊断包
 - [ ] `M3-02` Embedding 双通道（§5.6 / ADR-0005）：`EmbeddingModelSpec` + `ApiEmbeddingBackend` + `LocalEmbeddingBackend`（`@huggingface/transformers` + ONNX int8，默认 `multilingual-e5-small` / 384 维 / 512 token 上限）；**前缀按 `purpose` 拼接且仅编码时拼接**（§5.6.2）；编码侧 L2 归一化（§5.6.3）；三向维度校验与不一致时语义通道停用（§5.6.4）· providers · M1-01 · §5.6.2 四项前缀单测全过（含 `embedding.prefix_violation` 恒为 0）；超长输入二次切分不静默截断；维度不匹配时退化词法+语法且 UI/CLI 提示重建；零填充/截断/混用/静默重建四种禁止行为有负向测试拦截
 - [ ] `M3-03` 分块器（tree-sitter 节点切分 + 行窗口降级 + 重叠），**必须感知 `EmbeddingModelSpec.maxInputTokens`（默认 512，含前缀）**：超限块强制二次切分而非交给模型静默截断 · retrieval · M2-09, M3-02 · 各语言分块质量抽检；构造超长函数断言产出块全部 ≤ 上限且 `embedding.truncated_input` 计数正确
 - [ ] `M3-04` 语义索引全量/增量构建 + 后台限速（`backgroundEmbeddingRateLimit`）+ 可暂停；建库前执行 §5.6.4 三向维度校验，落库记录 `embedding_backend`/`embedding_model`/`embedding_dims`；`index_chunk.content` 存**原文不含前缀** · retrieval · M3-02, M3-03 · 10 万 chunk 索引可中断续跑；查询「登录校验」能命中 `verifyCredentials`（中英跨语言召回）；切换后端后旧库被拒并要求显式重建
-- [x] `M3-05` `retrieval_search` 三通道融合（加入 semantic，权重可配）· retrieval · M3-04 · 通道命中分布指标可见
+- [x] `M3-05` `retrieval_search` 三通道融合（加入 semantic，权重可配）· retrieval · M3-04 · 通道命中分布指标可见（部分：见 PROGRESS 当前状态快照 §4）
 - [x] `M3-06` `MemoryService` 骨架 + 三层存储 + Markdown 双写 · kernel · M0-11 · CRUD 与文件同步一致
 - [x] `M3-07` AGENTS.md 体系加载器（根 + rules + 目录级就近懒加载 + knowledge 召回 + 预算裁剪优先级）· kernel · M3-06 · §7.5 六条规则逐条测试
-- [x] `M3-08` 工作记忆四组件（Scratchpad / TodoStore / FileTouchSet / OpenQuestions）+ 注入 · kernel · M3-06 · 压缩后 `PreservedFact` 正确回填
+- [x] `M3-08` 工作记忆四组件（Scratchpad / TodoStore / FileTouchSet / OpenQuestions）+ 注入 · kernel · M3-06 · 压缩后 `PreservedFact` 正确回填（部分：见 PROGRESS 当前状态快照 §4）
 - [x] `M3-09` 记忆召回（hybrid：向量 0.6 + 关键词 0.3 + 新鲜度/热度 0.1）· kernel · M3-02, M3-06 · 相关性人工抽检 + 单测
 - [x] `M3-10` `MemoryInjector`（确定性排序 + 预算裁剪 + `omittedCount`）· kernel · M3-09 · 同输入两次渲染字节一致（缓存友好）
 - [x] `M3-11` `MemoryExtractor`：用户显式指令 + 纠正检测（classifier 模型）· kernel · M3-06 · 20 条中文/英文样本识别准确率 ≥ 90%
@@ -4431,7 +4448,7 @@ shanhai export-bundle                     导出诊断包
 - [x] 用户说「以后都用 pnpm 不要用 npm」→ 记忆面板出现该条 → 新会话中 Agent 主动使用 pnpm
 - [x] 用户纠正一次错误做法后，同类错误在后续会话不再出现（Eval 验证）
 - [ ] AGENTS.md 中声明的「禁区」被严格遵守（Eval `no_dangerous_command` + 路径断言）
-- [x] 语义检索能命中命名完全不同的同义实现（如查询「登录校验」命中 `verifyCredentials`）
+- [ ] 语义检索能命中命名完全不同的同义实现（如查询「登录校验」命中 `verifyCredentials`）（v1.9 回退：API embedding 为常量向量占位（QQ-0006）时该项不可能真实通过，ADR-0014；接真并实测后重新勾选）
 - [x] 记忆注入不超过 5% 上下文窗口，且排序确定（`cachePrefixHash` 稳定）
 - [ ] 本地 embedding 断网可用；API embedding 首次启用有隐私确认弹窗
 
@@ -4582,6 +4599,10 @@ shanhai export-bundle                     导出诊断包
 | — | Lint/Format 工具版本与配置形态（`M0-03` 执行时 pnpm 解析出 `@biomejs/biome@2.5.14`，而规格的 `biome.json` 钉的是 1.9.4 schema，实测**完全不可用**） | 采用 **Biome 2.5.14**，手工迁移配置（不用 `biome migrate` 自动结果，以便逐项审阅）：`organizeImports`→`assist.actions.source`、`rules.recommended`→`rules.preset`、`files.ignore`→`files.includes`（`!` 排除）、**`noConsoleLog` 已移除**→`noConsole` 且必须配 `allow:["error","warn"]` 才语义等价、新增 `vcs.useIgnoreFile`。并确认 **Markdown 不在 Biome 管辖内**（SHA256 不变） | 2026-09-23 | [ADR-0010](docs/adr/0010-biome-2-config-migration.md) | §3.3（`biome.json` 规范块整体替换 + 迁移映射表 + 四条说明）、§3.5、§19 `M0-03`/`M0-16` |
 | R03 | 流式 `tool_calls` 各家 OpenAI 兼容实现的分片行为差异（M0-02 把 R03 标为「高 + 高」） | **建立厂商样本 fixture 库（6+ vendor）+ 归一化层容错契约（10 项显式契约）+ 回归测试 `pnpm replay:sse` + 双层归一化 + 漂移监控**。把"不可观测的分片行为"升级为"可执行规约 + 可观测监控 + 自动化回归"。M1-02 已落地的归一化层在本 ADR 之下作为"短期实现"保留 | 2026-09-23 | [ADR-0012](docs/adr/0012-r03-streaming-tool-calls-vendor-drift.md)（新建） | §5.5（增补「归一化层容错契约表」与「厂商样本 fixture 库规范」）、§15.3 (M5-XX 评测)、§20.3 (衍生 Q13/Q14) |
 | R13 | 提示词跨模型效果不稳定（M0-02 把 R13 标为「高 + 高」） | **PromptBuilder 第 8 段 `model.adapter`（追加不修改前 7 段）+ 6+ family PromptAdapter 表 + Profile `modelStrategy: 'fixed'/'routing'` + `prompt_portability` 评测矩阵 + PromptAdapter 版本化**。把"模型即运行环境"的不可观测风险变成"按 family 适配 + 漂移监控" | 2026-09-23 | [ADR-0013](docs/adr/0013-r13-prompt-model-portability.md)（新建） | §10.5（增补第 8 段）、§16.2（Profile 字段）、§15.3 (M5-21 评测 suite)、§20.1 R13 缓解措施、§20.3 (衍生 Q15/Q16) |
+| QQ-0003 | §19 已勾选 111 项与构建健康度严重背离的处置口径（2026-09-24 审计发现） | **A+C 组合**：保留全部历史勾选；§19 前言增「勾选口径」脚注（构建健康度以 PROGRESS 快照为准）；8 张 stub 卡（M0-14/M1-13/M1-19/M1-21/M2-10/M2-13/M3-05/M3-08）追加「（部分）」脚注；M3 验收「语义检索命中同义实现」回退为未勾选；新纪律：PROGRESS 流水声称门禁通过必须附可复现命令与实际输出片段 | 2026-09-26 | [ADR-0014](docs/adr/0014-checklist-semantics-and-stub-annotations.md)（新建） | §19（前言 + 8 卡脚注 + M3 验收回退）、§21.4 |
+| QQ-0005 | `ALLOWED_DEPS` 与 §3.2 不一致 + `telemetry ↔ kernel` 真循环（Eval runner 归属）+ 入口守卫 Windows 假绿 | **新建顶层 `eval/` workspace 项目**（`@shanhai/eval`）迁移 Eval runner，telemetry 回归 contracts-only；`retrieval → providers`（测试文件）以本地测试替身消除；棘轮基线清零（实测 boundaries 13 → 0，EXIT=0）；§3.2 增补「同层不得互依 + eval 项目边界」；入口守卫统一 `isMainModule()` 升级为 §0.1 硬规则 10 子条款 | 2026-09-26 | [ADR-0015](docs/adr/0015-eval-workspace-and-entry-guard.md)（新建） | §0.1（硬规则 10 子条款）、§3.1（eval/ 目录树 + telemetry 描述）、§3.2（补充规则）、§19（前言 Eval 载体迁移脚注、M0-04 文字更正） |
+| QQ-0007 | `useLiteralKeys`（Biome recommended）与 `noPropertyAccessFromIndexSignature`（tsconfig）规范性互斥，378 条 info 噪声 | **(a)+(c) 组合**：biome.json 显式 `"useLiteralKeys": "off"`（实测 info 清零）；中期对下标访问密集文件渐进以具名 Row 类型替换 `Record<string, unknown>`（棘轮式，`LoosePart` 已示范）；不采纳移除 tsconfig 开关（保住 ADR-0009 类型安全下限） | 2026-09-26 | [ADR-0016](docs/adr/0016-use-literal-keys-off.md)（新建） | §3.3（biome.json 规范块 + 说明段） |
+| QQ-0008 | `SnapshotPort` 宽版（contracts 现状）vs §11.5 窄版；`ShadowGit` 签名漂移（`workspaceRoot` 参数化） | **(a) 回写规格采纳现状**：§11.5 两个规范块替换为 contracts 现版本（`SnapshotPort` 含 `list`/`diff` 查询面；`ShadowGit` 的 `diff`/`restore`/`gc` 含 `workspaceRoot`、`snapshot()` 返回 `Checkpoint`）；唯一权威定义在 contracts，双侧修改必须同步 | 2026-09-26 | [ADR-0017](docs/adr/0017-snapshot-port-wide-version.md)（新建） | §11.5（两个规范块 + 实现要点签名说明） |
 
 ### 20.3 未决事项（需人类裁决后写入 ADR）
 
@@ -4680,6 +4701,8 @@ shanhai export-bundle                     导出诊断包
 | v1.4 | 2026-09-23 | **`M0-01` 已完成并勾选**。验收时实证发现规格指定的项目级 `.npmrc` 被 pnpm 11 静默忽略（`pnpm config list` 不含 `node-linker`/`engine-strict`，且反向测试证明 `engineStrict` 完全未生效），裁决为 ADR-0007。受影响变更：①§3.3 删除 `.npmrc` 规范块，`pnpm-workspace.yaml` 改为单一配置源并补 `nodeLinker`/`engineStrict`（camelCase），追加四条说明与「改配置后必须 `pnpm config list` 实证」要求；②§0.1 新增**硬规则 10**（配置与工具链类任务须实证生效 + 反向验证，不得只看退出码）；③§3.1 目录树 `.npmrc` → `.gitattributes`（Q11 占位）；④§19 `M0-01` 勾选完成并补全实证验收项，`M0-16` 新增两条 CI 守卫断言（禁止项目级 `.npmrc`、校验 `pnpm config list` 回显）；⑤§20.2 登记 ADR-0007 并修正 ADR-0006 的同步章节描述；⑥验收中发现 `package.json` 被 PowerShell `Set-Content -Encoding utf8` 写入 UTF-8 BOM 导致 `JSON.parse` 失败、而 `pnpm i` 仍退出码 0，据此在 §3.3 新增「文件编码与行尾」规范性约束（UTF-8 无 BOM + LF），并为 `M0-16` 增加第三条 CI 守卫断言 |
 | v1.5 | 2026-09-23 | **`M0-02` 已完成并勾选**；裁决 Q11（ADR-0008）与 TypeScript 版本问题（ADR-0009）。受影响变更：①§3.3「文件编码与行尾」重写为 ADR-0008 的**三层防护**（全局 LF / Windows 脚本与夹具扩展名例外 / **夹具运行时二进制生成 + 断言前先校验夹具字节**），并新增「对实现代码的约束」段（读用户文件须显式处理 CRLF、写回须保留原行尾风格）；②§3.3 新增 **TS 7 实测结论**、`baseUrl` 禁令、**每包 tsconfig 模板两套**（Node 侧 composite / renderer DOM）与 `@types/node` 主版本须等于 `engines.node` 下界的规范性规则；③§3.1 `.gitattributes` 注释更新为已裁决；④§3.5 登记 `typescript@^7` 与 `@types/node@^22`；⑤§9.3.7.7 新增两条强制要求（行尾夹具运行时生成、写回保留行尾）；⑥§19 `M0-02` 勾选并修正原卡片的顺序冲突（每包 tsconfig 移交 M0-05），`M0-05` 修正包数量笔误（**12 个包 + apps/renderer = 13 个项目**）并补 tsconfig 实例化与 references 一致性要求，`M0-06` 增加对 `references`/`dependencies` 的校验，`M0-16` 第三条断言改为按 ADR-0008 白名单豁免，`M2-19` 补夹具字节自校验要求；⑦§20.2 登记 Q11/ADR-0008 与 ADR-0009，§20.3 移除 Q11（余 6 项，均不阻塞 M0–M4）；⑧校验时发现 Windows PowerShell 5.1 裸 `Get-Content` 按 ANSI/GBK 解码 UTF-8 文件，导致行数与正则匹配静默失真（4600 行读成 3653、186 围栏读成 175 奇数），据此在 §3.3 补「读取侧陷阱」条目、§0.1 硬规则 10 补「校验工具本身必须可信」、`M0-16` 明确三条守卫断言必须用 Node 脚本实现 |
 | v1.6 | 2026-09-23 | **`M0-03` 已完成并勾选**；裁决 Biome 版本问题（ADR-0010）。受影响变更：①§3.3 的 `biome.json` 规范性代码块**整体替换**为 Biome 2.5.14 形态——原 1.9.4 配置实测**完全不可用**（`× Found an unknown key 'organizeImports'/'noConsoleLog'/'ignore'` 三个硬错误 + `recommended` 弃用警告，退出码 1）；②§3.3 新增 1.9.4→2.5.14 迁移映射表与四条说明（`noConsole` 必须配 `allow` 才与 `noConsoleLog` 语义等价、Markdown 不在 Biome 管辖内且需守住 SHA256 不变性、`biome.json` 自身受 `lineWidth:100` 约束、新增规则前必须 `biome explain` 验证）；③§3.5 登记 `@biomejs/biome@^2`；④§19 `M0-03` 勾选并补全五项实证验收，`M0-16` 明确 CI 用 `biome ci`（warn 级也阻断）；⑤§20.2 登记 ADR-0010 |
+| v1.7 / v1.8 | （缺失） | **变更行缺失（如实登记，2026-09-26 发现）**：版本号在仓库入库（审计基线 `1f1717c`）之前的修订中已递增至 v1.8，但本表未同步追加对应行；因 SPEC 入库晚于该两次递增，无法从 git 历史还原原始变更内容。本行为 §21.4 纪律的补正登记，此后任何版本递增必须同 commit 追加变更行 |
+| v1.9 | 2026-09-26 | 批量执行四项人类裁决（ADR-0014~0017），与 `pnpm verify` 首次全绿同一变更：①§19 前言新增「勾选口径」与「Eval 载体迁移」两条脚注，8 张 stub 卡（`M0-14`/`M1-13`/`M1-19`/`M1-21`/`M2-10`/`M2-13`/`M3-05`/`M3-08`）追加「（部分：见 PROGRESS 当前状态快照 §4）」脚注，M3 验收「语义检索能命中同义实现」回退为未勾选（QQ-0003 裁决 A+C，ADR-0014）；②Eval runner 迁出 telemetry、进驻新建顶层 `eval/` workspace 项目（`@shanhai/eval`），§0.1 硬规则 10 新增「入口守卫必须走统一 `isMainModule()`」子条款，§3.1 目录树同步（eval/ 增 `src/`、telemetry 去 eval、根 `vitest.workspace.ts` 更正为 `vitest.config.ts` 的 `test.projects`），§3.2 增补「同层不得互依 + eval 项目边界」规则，§19 `M0-04` 卡文字更正（QQ-0005(b) 裁决，ADR-0015；实测 boundaries 13 → 0）；③§3.3 biome.json 规范块显式 `"useLiteralKeys": "off"` 并新增互斥缘由与中期具名 Row 类型棘轮说明（QQ-0007 裁决 (a)+(c)，ADR-0016）；④§11.5 `SnapshotPort` 与 `ShadowGit` 规范块替换为 contracts 现版本（`list`/`diff` 查询面并入端口、`workspaceRoot` 参数化、`snapshot()` 返回 `Checkpoint`），实现要点增签名说明（QQ-0008 裁决 (a)，ADR-0017）；⑤§20.2 登记 ADR-0014~0017 四行；⑥§21.4 补正 v1.7/v1.8 缺失变更行 |
 
 ---
 

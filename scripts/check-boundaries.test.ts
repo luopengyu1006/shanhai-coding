@@ -1,24 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import { checkBoundaries } from './check-boundaries.js';
 
-// QQ-0005 裁决（2026-09-24）：本轮只让门禁「说真话」，不修 telemetry ↔ kernel 的真循环。
-// 故本文件由「零违规」断言改为**棘轮**断言：已知违规锁定为基线，新增违规立即失败，
-// 修复后基线数下降亦视为通过（但须同步删减下方清单，否则第 3 个用例会提醒）。
-const KNOWN_VIOLATIONS: readonly string[] = [
-  "import | retrieval | forbidden import '@shanhai/providers'; allowed: [contracts, storage]",
-  "import | telemetry | forbidden import '@shanhai/kernel'; allowed: [contracts]",
-  "import | telemetry | forbidden import '@shanhai/providers'; allowed: [contracts]",
-  "import | telemetry | forbidden import '@shanhai/storage'; allowed: [contracts]",
-  "import | telemetry | forbidden import '@shanhai/tools-builtin'; allowed: [contracts]",
-  "ts-ref | telemetry | tsconfig.json missing reference '../kernel' (imported but not declared in references)",
-  "ts-ref | telemetry | tsconfig.json missing reference '../providers' (imported but not declared in references)",
-  "ts-ref | telemetry | tsconfig.json missing reference '../storage' (imported but not declared in references)",
-  "ts-ref | telemetry | tsconfig.json missing reference '../tools-builtin' (imported but not declared in references)",
-  "pkg-dep | telemetry | package.json missing dependency '@shanhai/kernel' (imported but not declared)",
-  "pkg-dep | telemetry | package.json missing dependency '@shanhai/providers' (imported but not declared)",
-  "pkg-dep | telemetry | package.json missing dependency '@shanhai/storage' (imported but not declared)",
-  "pkg-dep | telemetry | package.json missing dependency '@shanhai/tools-builtin' (imported but not declared)",
-];
+// QQ-0005(b) 裁决（2026-09-26，ADR-0015）：Eval runner 迁出 telemetry、进驻顶层 eval/ 项目，
+// telemetry ↔ kernel 真循环消除；retrieval 测试文件改用本地测试替身，retrieval → providers 消除。
+// 棘轮基线清零：任何新违规立即失败。历史上曾锁定 13 条已知违规（见 FIX-15 前的版本）。
+const KNOWN_VIOLATIONS: readonly string[] = [];
 
 function actual(): string[] {
   return checkBoundaries().map((v) => `${v.kind} | ${v.pkg} | ${v.message}`);

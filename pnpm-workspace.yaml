@@ -1,6 +1,7 @@
 packages:
   - 'packages/*'
   - 'apps/*'
+  - 'eval'
 
 nodeLinker: isolated
 engineStrict: true

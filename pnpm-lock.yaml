@@ -46,6 +46,24 @@ importers:
         specifier: ^18.3.1
         version: 18.3.1
 
+  eval:
+    dependencies:
+      '@shanhai/contracts':
+        specifier: workspace:*
+        version: link:../packages/contracts
+      '@shanhai/kernel':
+        specifier: workspace:*
+        version: link:../packages/kernel
+      '@shanhai/providers':
+        specifier: workspace:*
+        version: link:../packages/providers
+      '@shanhai/storage':
+        specifier: workspace:*
+        version: link:../packages/storage
+      '@shanhai/tools-builtin':
+        specifier: workspace:*
+        version: link:../packages/tools-builtin
+
   packages/cli:
     dependencies:
       '@shanhai/contracts':

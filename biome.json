@@ -28,7 +28,8 @@
     "rules": {
       "preset": "recommended",
       "complexity": {
-        "noExcessiveCognitiveComplexity": "error"
+        "noExcessiveCognitiveComplexity": "error",
+        "useLiteralKeys": "off"
       },
       "suspicious": {
         "noExplicitAny": "error",
