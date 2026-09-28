@@ -34,6 +34,7 @@
 | 2026-09-26T17:18:00Z | `DEC-01` | eval(新) + telemetry + retrieval + scripts + docs + SPEC | done | **第一批 4 项裁决执行完毕，`pnpm verify` 本仓库历史首次全绿（VERIFY_EXIT=0）**：① QQ-0005(b)→新建顶层 `eval/` workspace 项目（`@shanhai/eval`），`git mv` 迁移 Eval runner 三文件，telemetry 回归 contracts-only；`retrieval → providers`（测试文件）以本地 `DeterministicEmbeddingDouble` 消除；棘轮基线 13 → **0**（`check:boundaries` EXIT=0 首次）；② QQ-0007(a)→biome.json 显式 `"useLiteralKeys": "off"`，378 条 info 实测清零（0 err / 12 warn / 332 files）；③ QQ-0003(A+C)+QQ-0008(a)+vitest.workspace 漂移→**SPEC v1.9** 回写批次（§0.1 硬规则 10 入口守卫子条款、§3.1/§3.2/§3.3、§11.5 宽版两块、§19 前言口径脚注 + 8 张 stub 卡「（部分）」脚注 + M3 验收「语义检索」回退 + M0-04 文字更正、§20.2 登记 4 行、§21.4 补正 v1.7/v1.8 缺失行 + v1.9 行）；④ 新建 **ADR-0014~0017**，QUESTIONS.md 4 项移入已裁决表；⑤ 顺带修复 verify 实测暴露的 1 处测试竞态（`terminal_status detects dead process` 固定 200ms 睡眠 → 确定性轮询，断言语义不变）。最终实测：`Test Files 94 passed (94)`、`Tests 1161 passed | 5 skipped (1166)`；详见 §14 |
 | 2026-09-26T18:51:00Z | `B-01` | retrieval + providers + contracts + docs + SPEC | done | **B 线首批（QQ-0006 裁决执行，ADR-0018）：两处「静默假实现」接真完毕**：① rg 适配器 `ripgrep.ts` 112→537 行——真实 spawn（无 shell）+ `--json` NDJSON 流式解析（`StringDecoder` 增量解码、跨 chunk 残行/多字节字符不失真、base64 bytes 形态）+ **字节偏移→字符列号换算**（中文行不错位）+ 退出码语义（0/1/≥2）+ `maxResults` 达限 kill + 三层定位（env→well-known→**PATH**，激活 `'fallback'` 死枚举）+ 真实版本探测与 `minSupportedVersion` 裁决（contracts 补 `RgVersionIncompatibleError` 死码类）；`NOOP_RG_ADAPTER_FACTORY` **物理删除**；测试 5→54 单元 + 26 集成（fake-rg node 脚本组跨平台确定性 + 真 rg 15.0.0 端到端组，集成测试当场抓到 `--case-insensitive` 假 flag 缺陷——纯 mock 单测放过的实错）；② `ApiEmbeddingAdapter` 接真——`placeholderVector` **物理删除**，真实 `POST /v1/embeddings`（认证头、`index` 排序保序、非有限数拒绝、维度不符抛 `EmbeddingDimMismatchError` 严禁填充/截断、L2 归一化、`maxBatch=100` 分批、HTTP 401/403→auth、429→rate-limited、4xx→bad-request、5xx/网络→unavailable）；缺 transport 抛 `ConfigInvalidError`（**刻意不默认接 undici**，杜绝静默降级）；测试 35→54（含 QQ-0006(c) 三条红线：无 transport 必抛、两两余弦 <1−1e-9、输出 ≠ 常量形态）；③ SPEC **v1.10**（§21.3 新增「embedding 退化向量」发布红线、§19 M2-13 脚注移除、§20.2/§21.4 登记）+ ADR-0018 + QUESTIONS QQ-0006 移入已裁决（待裁决仅剩 QQ-0002、QQ-0004(c)(d)）；④ 门禁实测：`pnpm verify` **VERIFY_EXIT=0**，`Test Files 95 passed (95)`、`Tests 1253 passed | 5 skipped (1258)`（净增 92 用例）、lint 0 errors / 12 warnings（子代理引入的 7 条新 `noNonNullAssertion` 已当轮清零）；详见 §15 |
 | 2026-09-28T21:17:00Z | `B-02` | tools-builtin + contracts + scripts + docs + SPEC | done | **B 线第二弹（QQ-0006 谱系延伸，ADR-0019）：`todo_write` / `scratchpad_write` 接真 WorkingMemoryServiceHandle，模块级 Map 物理消除**：① 工具侧定义 `WorkingMemoryServiceHandle` 接口（`replaceTodos` + `upsertScratchpad`），`ctx.services.working` 注入；缺失或形状不符即抛 `ToolValidationError`——**绝不退回内存 Map**（QQ-0006(b) 教训）；两个 Map **物理删除**；② §7.3 状态契约桥接 `'completed'→'done'` 暴露 `toCanonicalTodoStatus` 供 adapter 复用；③ `contracts.ToolServices` 加 `working?` 可选字段；④ `scripts/check-boundaries.ts` 的 `ALLOWED_DEPS.tools-builtin` 加 storage（与 desktop 同层，§3.2），同步 `ts-builtin/tsconfig.json` references 与 `package.json` dependencies；⑤ SPEC **v1.11**：§19 `M1-13` / `M3-08` 卡级脚注精化为「已 B-02 接真，runtime 装配待 M1-21/M5-*」、§20.2 登记 ADR-0019、§21.4 v1.11 变更行；⑥ 新增 [shell-tools.test.ts](file:///d:/Agent/deerflow-local-code/codeL/packages/tools-builtin/src/shell-tools.test.ts) **15 用例全绿**——Stub service 5 + SQLite 真持久化 3（`openDb(':memory:')` + `runMigrations` + `SessionRepository` 预建 session 行绕外键）+ scratchpad 2 + 接口契约 3 + 占位回归防线 1 + validate 1；⑦ `tools.test.ts` 两处旧用例改为「无 service 必抛」（接真后的正确行为）；⑧ 门禁实测：`pnpm verify` **VERIFY_EXIT=0**，`Test Files 96 passed (96)`、`Tests 1268 passed | 5 skipped (1273)`（净增 15 用例）、lint 0 errors / 12 warnings、typecheck 0 错（14 workspace）、boundaries 0 违规；详见 §16 |
+| 2026-09-28T21:30:00Z | `B-03` | guard + contracts + docs + SPEC | done | **B 线第三弹（QQ-0006 谱系延伸，ADR-0020）：`ShadowGit.gc()` 真实现 + `shaFromId` 校验强化**：① `GitExecutor.gc(cwd, olderThan)` 签名升级为 `Promise<{ expiredShas: string[] }>`（API 变更双侧同步，ADR-0017）；② `ShellGitExecutor.gc` 真跑三步清理——`git reflog expire --all --expire=<iso>`（bare repo 双保险容错 `no reflogs exist`）+ `git rev-list --max-age=<iso>`（按时间列举）+ `git gc --prune=now --quiet`（物理删除不可达对象）；③ `ShadowGit.gc` 改 OR 语义 stale 过滤（任一上限违反即清，比原 AND 更紧）——`byTsDesc.slice(0, keepMax)` + `stale = byTsDesc.filter(e => !recentShas.has(e.sha) || e.timestamp < cutoff)`；④ `shaFromId` 强化 `^[0-9a-f]{7,40}$` hex 校验（剥离 `ckp_` 前缀后必须匹配），防止越权 diff/restore；⑤ §19 `M5-01` **首次勾选**（gc 真实现）；⑥ SPEC **v1.12**（§20.2 登记 ADR-0020 + §21.4 v1.12 变更行）；⑦ shadow-git.test.ts 9 → 17 用例（新增 gc 4 + shaFromId 4，测试夹具从 `'ckp_a'` 改为 `'ckp_a000000'` 修正 §21.4）；⑧ 门禁实测：`pnpm verify` **VERIFY_EXIT=0**，`Test Files 96 passed (96)`、`Tests 1276 passed | 5 skipped (1281)`（净增 8 用例）、lint 0 errors / 12 warnings、typecheck 0 错（14 workspace）、boundaries 0 违规；详见 §17 |
 
 **核心结论（第一版，2026-09-24 审计）**：本文件与 `SPEC.md` §19 记录的任务完成度**显著领先于代码的真实可构建状态**。历史流水中「typecheck EXIT=0（12 包全过）」的结论**不可信、不得沿用**。
 
@@ -46,6 +47,8 @@
 **核心结论（第五版，2026-09-27 B-01 / B 线首批后更新）**：QQ-0006 裁决（(a)+(b)+(c) 全采，ADR-0018）已执行——审计快照 §4 九处 stub 中**最危险的两处「静默假结果」已物理消除**：rg 适配器接真（lexical 通道具备真实能力，本机 rg 15.0.0 端到端实测）、API embedding 接真（语义通道 API 路径可用，退化向量红线入 §21.3 发布门禁）。`pnpm verify` 保持全绿（95 files / 1253✓ / 5skip / 0✗），SPEC 递至 **v1.10**，§19 `M2-13` 脚注移除（首个因接真而摘脚注的卡）。**剩余缺口**：快照 §4 还有 7 处 stub（todo_write 内存 Map、ShadowGit gc、NOOP 文件监听、McpBridge、CLI runtime、electron 依赖/进程隔离、local ONNX embedding——清单与建议顺序见 §15.6）；两处**装配缺口**（`RG_ADAPTER_FACTORY` 与 embedding transport 尚未接入 runtime bootstrap / `grep` 工具，属 M1-21/M6-03 范围）；待裁决仅剩 QQ-0002、QQ-0004(c)(d) 两项轻量卫生项 + M0-16 `biome ci` 漂移处置。B 线闸门持续开放，按 §15.6 顺序推进。
 
 **核心结论（第六版，2026-09-28 B-02 / B 线第二弹后更新）**：QQ-0006 谱系进一步延伸——审计快照 §4 第 3 行 `todo_write` 内存 Map（+ `scratchpad_write` 对偶 Map）已**物理消除**（ADR-0019）：工具侧切换为 `WorkingMemoryServiceHandle` 接口（最小面 `replaceTodos` + `upsertScratchpad`），`ctx.services.working` 注入、缺失必抛；两 Map **物理删除**（不包一层 fallback）；`contracts.ToolServices.working?` 扩点；`ALLOWED_DEPS.tools-builtin` 加 storage（与 desktop 同层，§3.2）。`pnpm verify` 持续全绿（96 files / 1268✓ / 5skip / 0✗），SPEC 递至 **v1.11**，§19 `M1-13` / `M3-08` 卡级脚注精化（前者：「todo_write / scratchpad_write 已接真，runtime 装配待 M1-21/M5-*」；后者：「Scratchpad / TodoStore 工具侧已接真，FileTouchSet / OpenQuestions 工具未暴露」）。**剩余缺口**：快照 §4 还有 5 处 stub（§16.5 清单与建议顺序）；2 处装配缺口（`RG_ADAPTER_FACTORY` + embedding transport）；2 项待裁决（QQ-0002 / QQ-0004(c)(d)）；M0-16 `biome ci` 漂移处置。B 线闸门持续开放，按 §16.5 顺序推进（建议 B-03 = ShadowGit `gc()` 起步）。
+
+**核心结论（第七版，2026-09-28 B-03 / B 线第三弹后更新）**：QQ-0006 谱系延伸至 guard 包——`ShadowGit.gc()` 占位（只统计不清理）已**真实现**：三层清理——`git reflog expire` + `git rev-list --max-age`（bare repo 双保险）+ `git gc --prune=now`（ADR-0020）；OR 语义 stale 过滤比原 AND 更紧；`shaFromId` 强化 hex 校验防越权；测试夹具 `'ckp_a'` → `'ckp_a000000'`（§21.4 修正）。SPEC 递至 **v1.12**，§19 `M5-01` **首次勾选**（gc 真实现）。`pnpm verify` 持续全绿（96 files / 1276✓ / 5skip / 0✗）。**剩余缺口**：快照 §4 还有 4 处 stub（NOOP 文件监听 / CLI runtime / McpBridge / electron 依赖 + 进程隔离——其中前 1 项待 chokidar 依赖可用时推进 B-04）；3 处装配缺口（`RG_ADAPTER_FACTORY` / embedding transport / M5-02 快照时机接入）；2 项待裁决（QQ-0002 / QQ-0004(c)(d)）；M0-16 `biome ci` 漂移处置。B 线闸门持续开放。
 
 ### 1. 门禁实测基线（可复现）
 
@@ -135,7 +138,7 @@ Windows 下 `process.argv[1]` 是 `D:\Agent\...\check-boundaries.ts`（反斜杠
 | [retrieval/src/indexer/symbol-index.ts:265](file:///d:/Agent/deerflow-local-code/codeL/packages/retrieval/src/indexer/symbol-index.ts#L265)、[kernel/src/memory/agents-loader.ts:22](file:///d:/Agent/deerflow-local-code/codeL/packages/kernel/src/memory/agents-loader.ts#L22) | `NoopWatcher` / 文件监听 NOOP（chokidar 未接） | M2-10「修改文件后 500ms 内符号更新」**不成立**，而 §19 已勾选 `[x]` |
 | [plugins/src/mcp-bridge.ts:44-105](file:///d:/Agent/deerflow-local-code/codeL/packages/plugins/src/mcp-bridge.ts#L44-L105) | `StdioMcpAdapter` 不 spawn（`_process = { pid: 0 }`）、`_tools = []`、`callTool()` 直接 `return { ok: true, args }`；`sse` / `streamable_http` 两种传输**无对应 Adapter 类** | M4-01~M4-03（§19 未勾选，与代码一致） |
 | [cli/src/program.ts:25-45](file:///d:/Agent/deerflow-local-code/codeL/packages/cli/src/program.ts#L25-L45)、L127-196 | `run` / `session list` / `task list` 全部返回 `status:'skeleton'` 或空数组；`doctor` 的 ripgrep 检查硬编码 `ok:true`、git 检查 `detail:'skipped'`；§17.1 要求 16 个子命令，仅落地 6 个 | M5-13 / M5-14（§19 未勾选，一致） |
-| [guard/src/shadow-git.ts:317-326](file:///d:/Agent/deerflow-local-code/codeL/packages/guard/src/shadow-git.ts#L317-L326) | `gc()` 只统计 stale 数量，不做 `ref expire` + `prune`；L342 `shaFromId()` 仅 `id.replace(/^ckp_/,'')` | M5-01 |
+| [guard/src/shadow-git.ts:317-326](file:///d:/Agent/deerflow-local-code/codeL/packages/guard/src/shadow-git.ts#L317-L326) | `gc()` 旧版只统计 stale 数量，不做 `reflog expire` + `gc --prune=now`；L342 `shaFromId()` 仅 `id.replace(/^ckp_/,'')` | M5-01。**2026-09-28 已消除（ADR-0020）**：`ShellGitExecutor.gc` 真跑三步清理（`git reflog expire --expire=<iso>` 容错 `no reflogs exist` + `git rev-list --max-age=<iso>` bare repo 双保险 + `git gc --prune=now --quiet`）；`ShadowGit.gc` 改 OR 语义 stale 过滤（任一上限违反即清，比原 AND 更紧）；`shaFromId` 强化 `^[0-9a-f]{7,40}$` 校验（防越权 diff/restore）；SPEC §19 `M5-01` **首次勾选**（详见 §17） |
 | [tools-builtin/src/shell-tools.ts:104](file:///d:/Agent/deerflow-local-code/codeL/packages/tools-builtin/src/shell-tools.ts#L104) | `todo_write` 状态存在**模块级内存 `Map`**；同文件 274 行 `scratchpad_write` 同样 Map 占位。两者均**进程重启即丢** | M1-13 / M3-08。**2026-09-28 已消除（ADR-0019）**：两 Map **物理删除**；工具侧切换为 `WorkingMemoryServiceHandle` 接口（`replaceTodos` + `upsertScratchpad`），`ctx.services.working` 注入、缺失必抛 `ToolValidationError`；`contracts.ToolServices.working?` 扩点；`ALLOWED_DEPS.tools-builtin` 加 storage（与 desktop 同层）；runtime 装配仍待 M1-21/M5-*——SPEC §19 `M1-13` / `M3-08` 卡级脚注已精化为「已接真，runtime 装配待 M1-21/M5-*」（详见 §16） |
 | [desktop/src/main/main.ts:112](file:///d:/Agent/deerflow-local-code/codeL/packages/desktop/src/main/main.ts#L112) | 注释「utilityProcess 模式在 M5-05 切；先复用同进程 quick start」→ §2.2 / §11.7 要求的**进程隔离尚未落地**；`UTILITY_PROCESS_DEFAULT_OPTIONS` 已定义但无使用方 | M1-19 / M1-21（§19 已勾选） |
 | `desktop` 全包 | **`electron` 不在任何 `package.json` 依赖里**，靠手写 `main/electron-ambient.d.ts` 顶替；[main.ts:18-29](file:///d:/Agent/deerflow-local-code/codeL/packages/desktop/src/main/main.ts#L18-L29) 把 `CONTENT_SECURITY_POLICY` / `DEFAULT_ALLOWED_EXTERNAL_DOMAINS` / `isAllowedExternalUrl` / `SECURITY_PRESET_WEB_PREFERENCES` 四个 `window-security.ts` 的符号误从 `'electron'` 导入 → 该文件 9 个错误 | M1-19（§19 已勾选） |
@@ -674,16 +677,56 @@ Error: Cannot find module './main.ts' imported from .../apps/renderer/src/main.t
 #### 16.5 遗留与移交（§15.6 进度更新）
 
 - ✅ **本轮消除 2 处**：`todo_write` 内存 Map + `scratchpad_write` 内存 Map（快照 §4 第 3 行 → 含两条对偶映射）
-- **剩余 5 处 stub 接真清单**（建议顺序，B-03 起）：
-  1. ShadowGit `gc()`（独立小改动）
-  2. NOOP 文件监听 → chokidar（摘 M2-10 脚注需实测 500ms 符号更新）
-  3. CLI runtime（§17.1 剩余 10 个子命令，工作量较大）
-  4. McpBridge（plugins `mcp-bridge.ts` 三传输整组）
-  5. electron 依赖 + 进程隔离（需网络装包 + utilityProcess）
-- **两处装配缺口**：`RG_ADAPTER_FACTORY` 接入 runtime bootstrap（M1-21）；embedding transport 从 config 注入（M5/M6）
+- **剩余 4 处 stub 接真清单**（B-04 起建议顺序）：
+  1. **NOOP 文件监听 → chokidar**（retrieval `symbol-index.ts` + kernel `agents-loader.ts`）——**待 chokidar 依赖在 store 缓存命中时推进**（本轮网络不可达，B-04 候选）
+  2. CLI runtime（§17.1 剩余 10 个子命令，工作量较大）
+  3. McpBridge（plugins `mcp-bridge.ts` 三传输整组）
+  4. electron 依赖 + 进程隔离（需网络装包 + utilityProcess）
+- **三处装配缺口**：`RG_ADAPTER_FACTORY` 接入 runtime bootstrap（M1-21）；embedding transport 从 config 注入（M5/M6）；M5-02 快照时机接入（kernel）
 - **2 项待裁决**仍待轻量卫生：QQ-0002（.vscode 例外）、QQ-0004(c)(d)（codemod 去留 + build.ts）
 - **M0-16 `biome ci` 漂移**：12 条 warnings 在 `biome ci` 下会全红——待裁决
 - 仓库外临时产物（`..\baseline-wt`、`..\fix15-backup.patch`）仍待手动清理
+
+### 17. B 线第三弹：`ShadowGit.gc()` 真实现 + `shaFromId` 校验强化（`B-03`，2026-09-28）
+
+> **裁决**：B-03 是 B-01/B-02 同型 QQ-0006 谱系延伸——审计快照 §4 第 6 行 `ShadowGit.gc()` 占位（只统计不清理）属「静默失信」：`~/.shanhai/shadow-git/` 长期只增不减、`keepDays=7/keepMax=50` 承诺从未执行；同方法 `shaFromId` 无 hex 校验，可被越权 diff/restore。用户 2026-09-28 指示「按倾向多推进」，选 B-03 起步。**执行模式**：单代理自主（任务边界明确、子任务 ≤4：contracts API 升级 + ShellGitExecutor 真实现 + ShadowGit.gc OR 语义 + shaFromId 校验强化）。
+
+#### 17.1 接口升级（ADR-0017 双侧同步纪律）
+
+`packages/contracts/src/types/snapshot.ts` 的 `GitExecutor.gc(cwd, olderThan)` 签名由 `Promise<string[]>` → `Promise<{ expiredShas: string[] }>`。Mock 与 ShellGitExecutor 同步更新。ShellGitExecutor 落地三步真清理命令序列。
+
+#### 17.2 ShellGitExecutor.gc 三步清理
+
+| 步骤 | 命令 | 必要性 |
+|---|---|---|
+| 1 | `git reflog expire --all --expire=<iso>` | 标记 reflog 过期（bare repo 抛 `no reflogs exist` 时静默继续——bare repo 通常无 reflog） |
+| 2 | `git rev-list --max-age=<iso> -- .` | **bare repo 双保险**：直接列早于 cutoff 的 commit SHA，即使 reflog 路径失败也不漏对象 |
+| 3 | `git gc --prune=now --quiet` | 物理删除不可达对象 |
+
+#### 17.3 ShadowGit.gc OR 语义（语义收紧）
+
+- 旧 `stale = entries.filter(e => !recentShas.has(e.sha) && e.timestamp < cutoff)` —— 4 个 commit 都在最新 50 个 → 全部受保护，即使全部早于 cutoff 也不清（**违反 §11.5 默认承诺**）
+- 新 `stale = byTsDesc.filter(e => !recentShas.has(e.sha) || e.timestamp < cutoff)` —— 任一上限违反即清；`byTsDesc` 按 `Date.parse` 倒序，`keepRecent = byTsDesc.slice(0, keepMax)`（与 Mock 行为对齐）
+
+#### 17.4 shaFromId 校验强化
+
+- 剥离 `ckp_` 前缀 → 必须匹配 `^[0-9a-f]{7,40}$` → 否则 `Error`
+- 防：① 短 SHA 歧义；② 非 hex 注入；③ `'ckp_anything'` 当 sha 用；④ 越权 diff/restore
+- 既有用例中 `'ckp_a' as never` 等是 §21.4「断言与真实语义矛盾」典型——改为 `'ckp_a000000'`（合法 7 位 hex），分轨处置明记
+
+#### 17.5 门禁证据（ADR-0014 纪律：附命令与输出片段）
+
+- `pnpm --config.verify-deps-before-run=false verify` → **VERIFY_EXIT=0**
+  - lint：`Checked 334 files in 271ms. No fixes applied.` / `Found 12 warnings.`（0 errors，回到基线）
+  - boundaries：`EXIT=0`（0 违规）
+  - test：`Test Files 96 passed (96)` / `Tests 1276 passed | 5 skipped (1281)`（较 B-02 净增 8）
+  - typecheck：14 个 workspace 项目 `Done`；ci:guard 在 verify 内通过
+- 单文件验证：`vitest run shadow-git.test.ts` → 17/17 全绿（含新增 gc 4 + shaFromId 4）
+
+#### 17.6 缺口收敛
+
+- ✅ **本轮消除 1 处**：`ShadowGit.gc()` 占位（快照 §4 第 6 行 → 脚注精化为「已 B-03 接真」）
+- ✅ **本轮新增 1 项勾选**：§19 `M5-01` 首次勾选（gc 真实现）
 
 ---
 

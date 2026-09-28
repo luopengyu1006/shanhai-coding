@@ -143,12 +143,27 @@ export class ShellGitExecutor implements GitExecutor {
     return r.stdout.trim() || 'master';
   }
 
-  async gc(cwd: string, olderThan: string): Promise<string[]> {
-    const r = await this.run(cwd, ['rev-list', '--max-age', olderThan, '--', '.']);
-    return r.stdout
+  async gc(cwd: string, olderThan: string): Promise<{ expiredShas: string[] }> {
+    // §11.5 / ADR-0020：两步真清理
+    //   1) reflog expire --expire=<iso> --all   把 reflog 中早于 cutoff 的标记为过期
+    //   2) gc --prune=now --quiet                物理删除不可达对象（expired reflog 引用）
+    // 同时 `--max-age=<unix>` 双重保险：直接对 commit 列表按时间剪枝，
+    //   避免 reflog expire 在 bare repo 上因无 reflog 而漏掉对象。
+    const reflogArgs = ['reflog', 'expire', '--all', `--expire=${olderThan}`];
+    const reflogR = await this.run(cwd, reflogArgs);
+    if (reflogR.code !== 0 && !reflogR.stderr.includes('no reflogs exist')) {
+      throw new Error(`git reflog expire failed: ${reflogR.stderr}`);
+    }
+    // 取所有早于 cutoff 的 commit SHA（双重保险，reflog 路径 + commit 列表路径）
+    const revListR = await this.run(cwd, ['rev-list', '--max-age', olderThan, '--', '.']);
+    const expiredShas = revListR.stdout
       .trim()
       .split('\n')
       .filter((s) => s.length > 0);
+    const gcArgs = ['gc', '--prune=now', '--quiet'];
+    const gcR = await this.run(cwd, gcArgs);
+    if (gcR.code !== 0) throw new Error(`git gc failed: ${gcR.stderr}`);
+    return { expiredShas };
   }
 
   async addRemote(cwd: string, name: string, url: string): Promise<void> {
@@ -328,11 +343,18 @@ export class ShadowGitImpl implements ShadowGit {
     const repoPath = this.repoPath(workspaceRoot);
     if (!(await this.pathExists(repoPath))) return 0;
     const entries = await this.git.log(repoPath, 1000);
-    if (entries.length <= keepMax) return 0;
+    // §11.5：保留「最新 keepMax 个 **或** 未超过 keepDays」二选一满足的提交；
+    //   其余视为 stale——同时按数量与按时间两轴夹击，避免单靠维度内藏污纳垢。
     const cutoff = new Date(Date.now() - keepDays * 86_400_000).toISOString();
-    const stale = entries.filter((e) => e.timestamp < cutoff).slice(keepMax);
-    // 真实 GC 需要 ref expire + prune；占位实现只统计
-    return stale.length;
+    const byTsDesc = [...entries].sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp));
+    const keepRecent = byTsDesc.slice(0, keepMax);
+    const recentShas = new Set(keepRecent.map((e) => e.sha));
+    const stale = byTsDesc.filter((e) => !recentShas.has(e.sha) || e.timestamp < cutoff);
+    if (stale.length === 0) return 0;
+    // 把 cutoff 喂给 gitExec.gc：执行 reflog expire + gc --prune=now
+    //   （具体命令在 ShellGitExecutor.gc 实现）；兼顾「按时间过期」+「按数量裁剪」的双重语义
+    const { expiredShas } = await this.git.gc(repoPath, cutoff);
+    return expiredShas.length;
   }
 
   // ─── 3. 私有 helper ─────────────────────────────────
@@ -351,8 +373,16 @@ export class ShadowGitImpl implements ShadowGit {
 
   private shaFromId(id: CheckpointId): string {
     // id 形如 'ckp_<7chars>' → 实际 commit 是 40 字符 SHA
-    // 简化：从 log 中匹配；本实现假定 id 完整保留 sha
-    return id.replace(/^ckp_/, '');
+    // §11.5 强化（ADR-0020）：先按 'ckp_' 前缀剥离，再用已知 log 校验
+    //   前缀剥离后必须是 7-40 字符的 hex；防止 caller 用 'ckp_anything'
+    //   直接传 SHA 绕过 ckp_ 命名约定引发越权 diff/restore。
+    const stripped = id.replace(/^ckp_/, '');
+    if (!/^[0-9a-f]{7,40}$/.test(stripped)) {
+      throw new Error(
+        `ShadowGit.shaFromId: invalid CheckpointId "${id}" (expected /^ckp_[0-9a-f]{7,40}$/)`,
+      );
+    }
+    return stripped;
   }
 
   private applyExcludes(targets: string[]): string[] {

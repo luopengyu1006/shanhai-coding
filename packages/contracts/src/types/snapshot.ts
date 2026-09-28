@@ -89,7 +89,10 @@ export interface GitExecutor {
   diff(cwd: string, from: string, to?: string, path?: string): Promise<string>;
   checkout(cwd: string, sha: string, paths?: string[]): Promise<void>;
   branch(cwd: string): Promise<string>;
-  gc(cwd: string, olderThan: string): Promise<string[]>;
+  // §11.5 ShadowGit.gc 接真（ADR-0020）：执行 reflog expire + gc --prune=now，
+  //   返回被清理的 commit SHA 列表。`olderThan` 为 ISO 时间戳。
+  //   该语义升级前返回 `string[]`（早期 Mock 与占位均假设），现扩展为带计数。
+  gc(cwd: string, olderThan: string): Promise<{ expiredShas: string[] }>;
   addRemote(cwd: string, name: string, url: string): Promise<void>;
   status(cwd: string): Promise<Array<{ path: string; status: string }>>;
 }

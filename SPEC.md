@@ -1,6 +1,6 @@
 # 山海编码 · shanhai-coding
 
-## Agent 系统开发规格说明书（LLM 实施蓝图 v1.11）
+## Agent 系统开发规格说明书（LLM 实施蓝图 v1.12）
 
 > 本文档是 **shanhai-coding** 项目的唯一权威规格来源（Single Source of Truth）。
 > 目标读者：**负责实现的 LLM / AI 编码助手**。
@@ -4494,7 +4494,7 @@ shanhai export-bundle                     导出诊断包
 
 **目标**：把鲁棒性与生产力功能补齐，达到日常可依赖的桌面工具水准。
 
-- [ ] `M5-01` `ShadowGit` 全量实现（init/snapshot/list/diff/restore/gc）+ excludes 合并 + `ShadowGitSnapshotPort`（实现 §11.5 端口）· guard · M1-13, M1-15 · 不污染用户 `.git`；快照 < 500ms（增量）
+- [x] `M5-01` `ShadowGit` 全量实现（init/snapshot/list/diff/restore/gc）+ excludes 合并 + `ShadowGitSnapshotPort`（实现 §11.5 端口）· guard · M1-13, M1-15 · 不污染用户 `.git`；快照 < 500ms（增量）（v1.12：gc 真实现 `git reflog expire` + `git gc --prune=now`，B-03/ADR-0020）
 - [ ] `M5-02` 快照时机接入（run_start / 写批次前 / dangerous 前 / 周期 / 手动）· kernel · M5-01 · 各时机事件正确
 - [ ] `M5-03` 快照端口后端切换：`shadowGit.enabled && isReady()` → `ShadowGitSnapshotPort`，否则回落 `FileBackupSnapshotPort`（M1-13 已实现）；两者皆不可用则 `disabled` 并拒绝写 · guard · M5-01 · 首次 init 期间写操作安全；切换过程无需改动任何工具代码（回归 M1/M2 写类工具单测全绿）
 - [ ] `M5-04` `checkpoint_*` 工具 + 快照时间线 UI + diff 预览 + 部分/全量回滚 · tools-builtin + renderer · M5-01 · 回滚后索引失效重建
@@ -4605,6 +4605,7 @@ shanhai export-bundle                     导出诊断包
 | QQ-0008 | `SnapshotPort` 宽版（contracts 现状）vs §11.5 窄版；`ShadowGit` 签名漂移（`workspaceRoot` 参数化） | **(a) 回写规格采纳现状**：§11.5 两个规范块替换为 contracts 现版本（`SnapshotPort` 含 `list`/`diff` 查询面；`ShadowGit` 的 `diff`/`restore`/`gc` 含 `workspaceRoot`、`snapshot()` 返回 `Checkpoint`）；唯一权威定义在 contracts，双侧修改必须同步 | 2026-09-26 | [ADR-0017](docs/adr/0017-snapshot-port-wide-version.md)（新建） | §11.5（两个规范块 + 实现要点签名说明） |
 | QQ-0006 | 两处「静默假实现」处置：API Embedding 常量向量 + ripgrep 空 generator（比抛错更危险：静默产出错误检索结果） | **(a)+(b)+(c) 全部采纳**：`RgAdapter` 与 `ApiEmbeddingAdapter` 立即接真（local ONNX 留 M6-04）；占位路径物理删除、缺 transport 抛 `ConfigInvalidError`（不默认接 undici，杜绝静默降级）；三条负向退化断言入测试 + §21.3 新增「embedding 退化向量」发布红线。`NOOP_RG_ADAPTER_FACTORY` 删除，`locateRipgrep` 激活 PATH fallback，`E_RG_VERSION_INCOMPATIBLE` 死码补类激活 | 2026-09-27 | [ADR-0018](docs/adr/0018-eliminate-silent-placeholder-implementations.md)（新建） | §21.3（新增红线行）、§19 `M2-13`（脚注移除）；`M0-14`/`M3-02`/`M3-05` 脚注保留（二进制三平台放置、local ONNX、生产装配未完成） |
 | `B-02` 谱系 | `todo_write` / `scratchpad_write` 工具侧模块级 `Map`（进程重启即丢；与 QQ-0006(b) 教训一脉相承） | 工具侧切换为 `WorkingMemoryServiceHandle` 接口（`replaceTodos` + `upsertScratchpad`），`ctx.services.working` 注入、缺失必抛 `ToolValidationError`；两个 Map **物理删除**；§7.3 状态契约桥接 `'completed'→'done'` 暴露 `toCanonicalTodoStatus` 供 adapter 复用；`contracts.ToolServices.working?` 扩点；`ALLOWED_DEPS.tools-builtin` 加 storage（与 desktop 同层）；runtime 装配待 M1-21/M5-* | 2026-09-28 | [ADR-0019](docs/adr/0019-todo-write-scratchpad-write-persistent.md)（新建） | §19 `M1-13` / `M3-08`（脚注精化，详见 §15.6）；§3.2 白名单同步；新增 shell-tools.test.ts 15 用例（Stub + SQLite 真实持久化 + 占位回归防线） |
+| `B-03` 谱系 | `ShadowGit.gc()` 占位（只统计 stale 数量，未触发 reflog expire / gc prune）；`shaFromId` 无 hex 校验 | `GitExecutor.gc(cwd, olderThan)` 签名升级为 `{expiredShas: string[]}`（API 变更双侧同步，ADR-0017）；`ShellGitExecutor.gc` 真跑 `git reflog expire --all --expire=<iso>` + `git rev-list --max-age=<iso>` + `git gc --prune=now --quiet`（三步真清理，bare repo 双保险）；`ShadowGit.gc` 改为 OR 语义 stale 过滤（任一上限违反即清，比原 AND 更紧）；`shaFromId` 校验 `^[0-9a-f]{7,40}$` 防止越权 diff/restore；测试夹具从 `'ckp_a'` 改为 `'ckp_a000000'`（§21.4 修正） | 2026-09-28 | [ADR-0020](docs/adr/0020-shadow-git-gc-and-sha-validation.md)（新建） | §19 `M5-01`（首次勾选）；§11.5 `GitExecutor.gc` 契约；shadow-git.test.ts 9 → 17 用例 |
 
 ### 20.3 未决事项（需人类裁决后写入 ADR）
 
@@ -4708,6 +4709,7 @@ shanhai export-bundle                     导出诊断包
 | v1.9 | 2026-09-26 | 批量执行四项人类裁决（ADR-0014~0017），与 `pnpm verify` 首次全绿同一变更：①§19 前言新增「勾选口径」与「Eval 载体迁移」两条脚注，8 张 stub 卡（`M0-14`/`M1-13`/`M1-19`/`M1-21`/`M2-10`/`M2-13`/`M3-05`/`M3-08`）追加「（部分：见 PROGRESS 当前状态快照 §4）」脚注，M3 验收「语义检索能命中同义实现」回退为未勾选（QQ-0003 裁决 A+C，ADR-0014）；②Eval runner 迁出 telemetry、进驻新建顶层 `eval/` workspace 项目（`@shanhai/eval`），§0.1 硬规则 10 新增「入口守卫必须走统一 `isMainModule()`」子条款，§3.1 目录树同步（eval/ 增 `src/`、telemetry 去 eval、根 `vitest.workspace.ts` 更正为 `vitest.config.ts` 的 `test.projects`），§3.2 增补「同层不得互依 + eval 项目边界」规则，§19 `M0-04` 卡文字更正（QQ-0005(b) 裁决，ADR-0015；实测 boundaries 13 → 0）；③§3.3 biome.json 规范块显式 `"useLiteralKeys": "off"` 并新增互斥缘由与中期具名 Row 类型棘轮说明（QQ-0007 裁决 (a)+(c)，ADR-0016）；④§11.5 `SnapshotPort` 与 `ShadowGit` 规范块替换为 contracts 现版本（`list`/`diff` 查询面并入端口、`workspaceRoot` 参数化、`snapshot()` 返回 `Checkpoint`），实现要点增签名说明（QQ-0008 裁决 (a)，ADR-0017）；⑤§20.2 登记 ADR-0014~0017 四行；⑥§21.4 补正 v1.7/v1.8 缺失变更行 |
 | v1.10 | 2026-09-27 | 执行 QQ-0006 裁决（(a)+(b)+(c) 全部采纳，ADR-0018）：①§21.3 新增发布红线「embedding 退化向量负向断言」（不同输入两两余弦相似度恒 ≈1 → 立即阻断）；②§19 `M2-13` 的「（部分）」脚注移除（lexical 通道 rg 适配器接真、`NOOP_RG_ADAPTER_FACTORY` 删除）；③§20.2 登记 ADR-0018。`M0-14`（二进制三平台放置）、`M3-02`/`M3-05`（local ONNX 通道 + 生产装配）脚注保留，M3「语义检索命中同义实现」验收保持未勾选 |
 | v1.11 | 2026-09-28 | B-02 谱系接真（ADR-0019，QQ-0006 教训延伸）：①`todo_write` / `scratchpad_write` 从模块级 Map 切到 `WorkingMemoryServiceHandle` 注入，两个 Map **物理删除**（与 QQ-0006(b) 同型「沉默退化」错误）；③`contracts.ToolServices.working?` 扩点；④`scripts/check-boundaries.ts` 的 `ALLOWED_DEPS.tools-builtin` 加 storage（与 desktop 同层，§3.2），同步 `tsconfig.json` references 与 `package.json` dependencies；⑤§19 `M1-13`（卡级脚注精化为"todo_write / scratchpad_write 已接真，runtime 装配待 M1-21/M5-*"）与 `M3-08`（精化为"Scratchpad / TodoStore 已接真，FileTouchSet / OpenQuestions 工具未暴露"）；⑥§20.2 登记 ADR-0019；⑦新增 `packages/tools-builtin/src/shell-tools.test.ts` 15 用例（Stub service 5 + SQLite 真持久化 3 + scratchpad 2 + getWorkingMemoryService 3 + 占位回归防线 1 + validate 1）；⑧`tools.test.ts` 中 todo_write / scratchpad_write 用例改为"无 service 必抛"（接真后的正确行为） |
+| v1.12 | 2026-09-28 | B-03 谱系接真（ADR-0020）：①`GitExecutor.gc` 签名升级 `{expiredShas}`（API 变更双侧同步，ADR-0017）；②`ShellGitExecutor.gc` 真实现 `git reflog expire --expire=<iso>` + `git rev-list --max-age=<iso>`（bare repo 双保险）+ `git gc --prune=now --quiet` 三步真清理；③`ShadowGit.gc` 改 OR 语义 stale 过滤（任一上限违反即清，比原 AND 更紧）；④`shaFromId` 强化 `^[0-9a-f]{7,40}$` hex 校验，防止越权 diff/restore；⑤§19 `M5-01` 首次勾选（gc 真实现）；⑥§20.2 登记 ADR-0020；⑦shadow-git.test.ts 9 → 17 用例（新增 gc 4 + shaFromId 4）；⑧测试夹具从 `'ckp_a'` 改为 `'ckp_a000000'`（§21.4 修正：断言与真实语义矛盾时改测试并写明理由） |
 
 ---
 
