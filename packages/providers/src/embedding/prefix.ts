@@ -1,7 +1,10 @@
-// SPEC §5.6.2 / ADR-0005 — Embedding 通道实现骨架
+// SPEC §5.6.2 / ADR-0005 — Embedding 通道实现
 //   * MockLocalEmbeddingAdapter: 确定性 hash→vector，保留 prefix 生效的真实统计
 //     验证（prefix_violation 计数、归一化、dims 校验）
-//   * ApiEmbeddingAdapter: stub，封装 provider.embed 的双通道归一化
+//   * ApiEmbeddingAdapter: 已接真（QQ-0006）——真实 POST /v1/embeddings +
+//     维度校验（§5.6.4）+ L2 归一化（§5.6.3）+ maxBatch 分批；
+//     未注入 transport（fetchImpl + baseUrl）时抛 ConfigInvalidError，
+//     绝不返回常量占位向量
 //   * EmbeddingRouter: 合并 spec + channel-state 决策 + prefix 计数器
 //
 // 设计：M3-02 验收点是「逻辑与契约」——不引入 onnxruntime-node 或
@@ -140,15 +143,44 @@ export class MockLocalEmbeddingAdapter implements EmbeddingBackend {
   }
 }
 
-// Api Embedding Adapter（stub；真实 fetch 在 M3-04 / M5-22 接入）
-//   - prefix=null 时 §5.6.2 约束 1：绝不拼 prefix
-//   - dims = spec.dimensions；返回失败时抛 E_EMBEDDING_DIM_MISMATCH（§5.6.4）
-import { EmbeddingDimMismatchError } from '@shanhai/contracts';
+// Api Embedding Adapter（QQ-0006 接真：真实 HTTP POST /v1/embeddings）
+//   - prefix=null 时 §5.6.2 约束 1：绝不拼 prefix，原文直发
+//   - transport（fetchImpl + baseUrl）缺失 → 抛 ConfigInvalidError（ShanhaiError），
+//     静默返回常量占位向量被永久禁止（占位会让语义检索「看起来合理但全错」）
+//   - dims ≠ spec.dimensions → 抛 E_EMBEDDING_DIM_MISMATCH（§5.6.4 禁零填充/截断）
+//   - spec.normalize=true → 对返回向量做 L2 归一化（§5.6.3 编码侧完成）
+//   - inputs 超过 maxBatch → 按 maxBatch 分批串行 POST，保持输入顺序
+import {
+  ConfigInvalidError,
+  EmbeddingDimMismatchError,
+  ProviderAuthError,
+  ProviderBadRequestError,
+  ProviderRateLimitedError,
+  ProviderUnavailableError,
+  type ShanhaiError,
+} from '@shanhai/contracts';
 
-export interface ApiEmbeddingAdapterOptions {
-  spec: EmbeddingModelSpec;
-  // 注入真实 fetch 函数（默认 fetch 上层未传则抛 unimplemented）
+export interface ApiEmbeddingTransportOptions {
+  // OpenAI 兼容服务根地址（如 https://api.openai.com）；实际请求 {baseUrl}/v1/embeddings
+  baseUrl?: string;
+  apiKey?: string;
+  headers?: Record<string, string>;
+  // 注入真实 fetch 函数；未注入时 embed() 抛 ConfigInvalidError（无静默降级）
   fetchImpl?: typeof fetch;
+}
+
+export interface ApiEmbeddingAdapterOptions extends ApiEmbeddingTransportOptions {
+  spec: EmbeddingModelSpec;
+}
+
+interface HttpTransport {
+  fetchImpl: typeof fetch;
+  baseUrl: string;
+}
+
+interface EmbeddingsApiResponseItem {
+  index?: number;
+  embedding?: unknown;
 }
 
 export class ApiEmbeddingAdapter implements EmbeddingBackend {
@@ -157,6 +189,9 @@ export class ApiEmbeddingAdapter implements EmbeddingBackend {
   readonly spec: EmbeddingModelSpec;
   readonly dimensions: number;
   readonly maxBatch: number;
+  private readonly baseUrl: string | undefined;
+  private readonly apiKey: string | undefined;
+  private readonly extraHeaders: Record<string, string> | undefined;
   private readonly fetchImpl: typeof fetch | undefined;
   private readonly counter: PrefixComplianceCounter;
 
@@ -165,6 +200,9 @@ export class ApiEmbeddingAdapter implements EmbeddingBackend {
     this.id = this.spec.id;
     this.dimensions = this.spec.dimensions;
     this.maxBatch = 100;
+    this.baseUrl = opts.baseUrl;
+    this.apiKey = opts.apiKey;
+    this.extraHeaders = opts.headers;
     this.fetchImpl = opts.fetchImpl;
     this.counter = createPrefixComplianceCounter();
     // §5.6.2 约束 1: API 通道 spec.prefix 必须是 null
@@ -181,15 +219,10 @@ export class ApiEmbeddingAdapter implements EmbeddingBackend {
   }
 
   async embed(req: EmbedRequest): Promise<number[][]> {
+    const transport = this.requireTransport();
     // §5.6.2 约束 3: API 通道前缀拼接函数返回空串；直接传原文本
-    const inputs = req.inputs;
-    if (this.fetchImpl === undefined) {
-      // 没有真实 fetch：返回 stub（每个 input 一个全 0 向量 + L2 归一化）
-      //   让上层在「接口契约」层验证；M3-04 / M5-22 替换为真实 HTTP 调用
-      return inputs.map(() => this.placeholderVector());
-    }
     // §5.6.3 长度校验（API 通道仍受 spec.maxInputTokens 约束）
-    for (const raw of inputs) {
+    for (const raw of req.inputs) {
       const tokenLen = estimateCharsToTokens(raw.length, 1.0);
       if (exceedsMaxInput(this.spec, raw, '', tokenLen)) {
         throw new EmbeddingChunkTooLongError({
@@ -199,19 +232,121 @@ export class ApiEmbeddingAdapter implements EmbeddingBackend {
       }
       this.counter.total += 1;
     }
-    // 真实 fetch 由 M3-04 / M5-22 注入；这里不实现（避免引外部依赖）
-    return inputs.map(() => this.placeholderVector());
+    const out: number[][] = [];
+    for (let offset = 0; offset < req.inputs.length; offset += this.maxBatch) {
+      const batch = req.inputs.slice(offset, offset + this.maxBatch);
+      const vectors = await this.postEmbeddings(transport, req, batch);
+      for (const v of vectors) out.push(v);
+    }
+    return out;
   }
 
   async warmup(): Promise<void> {}
 
   async dispose(): Promise<void> {}
 
-  private placeholderVector(): number[] {
-    const v = new Array<number>(this.dimensions).fill(1 / Math.sqrt(this.dimensions));
+  private requireTransport(): HttpTransport {
+    if (this.fetchImpl === undefined || this.baseUrl === undefined) {
+      throw new ConfigInvalidError({
+        message:
+          'ApiEmbeddingAdapter has no HTTP transport: inject fetchImpl + baseUrl before calling embed (constant placeholder vectors are forbidden, see QQ-0006)',
+        details: {
+          specId: this.spec.id,
+          hasFetchImpl: this.fetchImpl !== undefined,
+          hasBaseUrl: this.baseUrl !== undefined,
+        },
+      });
+    }
+    return { fetchImpl: this.fetchImpl, baseUrl: this.baseUrl };
+  }
+
+  private async postEmbeddings(
+    transport: HttpTransport,
+    req: EmbedRequest,
+    batch: string[],
+  ): Promise<number[][]> {
+    const url = `${transport.baseUrl.replace(/\/$/, '')}/v1/embeddings`;
+    let res: Response;
+    try {
+      res = await transport.fetchImpl(url, {
+        method: 'POST',
+        headers: this.buildHeaders(),
+        body: JSON.stringify({
+          model: req.model,
+          input: batch,
+          ...(req.dimensions !== undefined ? { dimensions: req.dimensions } : {}),
+        }),
+      });
+    } catch (e) {
+      throw new ProviderUnavailableError({
+        message: `POST ${url} transport failure: ${(e as Error).message}`,
+        cause: e,
+      });
+    }
+    if (!res.ok) throw await toHttpError(res, url);
+    const json = (await res.json()) as { data?: unknown };
+    return this.parseResponse(json.data, batch.length, url);
+  }
+
+  private buildHeaders(): Record<string, string> {
+    const h: Record<string, string> = { 'content-type': 'application/json' };
+    if (this.apiKey !== undefined) h['authorization'] = `Bearer ${this.apiKey}`;
+    if (this.extraHeaders !== undefined) Object.assign(h, this.extraHeaders);
+    return h;
+  }
+
+  private parseResponse(data: unknown, expectedCount: number, url: string): number[][] {
+    if (!Array.isArray(data) || data.length !== expectedCount) {
+      throw new ProviderUnavailableError({
+        message: `malformed ${url} response: expected data.length=${expectedCount}, got ${Array.isArray(data) ? data.length : typeof data}`,
+        details: { expectedCount, actual: Array.isArray(data) ? data.length : null },
+      });
+    }
+    const items = data as EmbeddingsApiResponseItem[];
+    const ordered = [...items].sort((a, b) => (a.index ?? 0) - (b.index ?? 0));
+    return ordered.map((item, position) => this.validateVector(item.embedding, position, url));
+  }
+
+  private validateVector(embedding: unknown, position: number, url: string): number[] {
+    if (!Array.isArray(embedding)) {
+      throw new ProviderUnavailableError({
+        message: `malformed ${url} response: data[${position}].embedding is not an array`,
+        details: { position },
+      });
+    }
+    const raw = embedding as unknown[];
+    for (const x of raw) {
+      if (typeof x !== 'number' || !Number.isFinite(x)) {
+        throw new ProviderUnavailableError({
+          message: `malformed ${url} response: data[${position}].embedding contains non-finite value`,
+          details: { position },
+        });
+      }
+    }
+    // §5.6.4: 返回维度 ≠ spec.dimensions → 抛 E_EMBEDDING_DIM_MISMATCH；严禁零填充/截断
+    if (raw.length !== this.dimensions) {
+      throw new EmbeddingDimMismatchError({
+        message: `embedding dim mismatch: ${url} returned dims=${raw.length}, spec expects ${this.dimensions} (pad/truncate forbidden by §5.6.4)`,
+        details: { returnedDims: raw.length, expectedDims: this.dimensions, specId: this.spec.id },
+      });
+    }
+    const v = raw as number[];
+    // §5.6.3: L2 归一化在编码侧完成，保证 cosine ≡ dot（sqlite-vec 直接点积）
     if (this.spec.normalize) l2NormalizeInPlace(v);
     return v;
   }
+}
+
+async function toHttpError(res: Response, url: string): Promise<ShanhaiError> {
+  const bodyText = await res.text().catch(() => '');
+  const init = {
+    message: `POST ${url} failed: HTTP ${res.status} ${res.statusText}`.trimEnd(),
+    details: { status: res.status, body: bodyText.slice(0, 512) },
+  };
+  if (res.status === 401 || res.status === 403) return new ProviderAuthError(init);
+  if (res.status === 429) return new ProviderRateLimitedError(init);
+  if (res.status >= 400 && res.status < 500) return new ProviderBadRequestError(init);
+  return new ProviderUnavailableError(init);
 }
 
 // EmbeddingRouter: 合并 spec + channel-state + compliance
@@ -281,17 +416,17 @@ export class EmbeddingRouter {
   }
 }
 
-// 工厂函数：按 spec.backend 选 MockLocal / ApiEmbeddingAdapter
+// 工厂函数：按 spec.runtime 选 MockLocal / ApiEmbeddingAdapter
+//   api 通道未传 transport（fetchImpl + baseUrl）时构造仍成功（kind='api'），
+//   但 embed() 会抛 ConfigInvalidError —— 与 QQ-0006「无静默占位」口径一致
 export function createEmbeddingBackend(
   spec: EmbeddingModelSpec,
-  fetchImpl?: typeof fetch,
+  api: ApiEmbeddingTransportOptions = {},
 ): EmbeddingBackend {
   if (spec.runtime === 'onnx') {
     return new MockLocalEmbeddingAdapter({ spec });
   }
-  return fetchImpl === undefined
-    ? new ApiEmbeddingAdapter({ spec })
-    : new ApiEmbeddingAdapter({ spec, fetchImpl });
+  return new ApiEmbeddingAdapter({ spec, ...api });
 }
 
 // 「embedding.prefix_violation 恒为 0」的语义层契约：

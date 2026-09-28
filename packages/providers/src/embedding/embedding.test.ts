@@ -1,10 +1,15 @@
 import {
+  ConfigInvalidError,
   EmbeddingChunkTooLongError,
   EmbeddingDimMismatchError,
   type EmbeddingModelSpec,
   EmbeddingPrefixViolationError,
   type EmbedRequest,
   makeApiEmbeddingSpec,
+  ProviderAuthError,
+  ProviderRateLimitedError,
+  ProviderUnavailableError,
+  ShanhaiError,
 } from '@shanhai/contracts';
 import { describe, expect, it } from 'vitest';
 import {
@@ -27,6 +32,89 @@ const OPENAI_SPEC: EmbeddingModelSpec = makeApiEmbeddingSpec('text-embedding-3-s
 
 function req(purpose: EmbedRequest['purpose'], inputs: string[]): EmbedRequest {
   return { purpose, inputs, model: LOCAL_SPEC.id };
+}
+
+// ---------- QQ-0006 接真：mock HTTP transport（记录调用 + 按输入派生确定性向量） ----------
+
+const API_BASE = 'https://embeddings.test';
+
+function fnv1a(text: string): number {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < text.length; i += 1) {
+    h ^= text.charCodeAt(i);
+    h = (h + ((h << 1) + (h << 4) + (h << 7) + (h << 8) + (h << 24))) >>> 0;
+  }
+  return h >>> 0;
+}
+
+// 与 MockLocalEmbeddingAdapter.encoding 同源的确定性伪向量（未归一化）
+function seededVector(text: string, dims: number): number[] {
+  let seed = fnv1a(text);
+  const v = new Array<number>(dims);
+  for (let i = 0; i < dims; i += 1) {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    v[i] = (seed / 0xffffffff) * 2 - 1;
+  }
+  return v;
+}
+
+interface RecordedCall {
+  url: string;
+  method: string;
+  headers: Record<string, string>;
+  body: { model?: string; input?: string[]; dimensions?: number };
+}
+
+interface MockTransportOptions {
+  dims?: number;
+  fixedVector?: number[];
+  status?: number;
+}
+
+function mockEmbeddingsTransport(opts: MockTransportOptions = {}): {
+  fetchImpl: typeof fetch;
+  calls: RecordedCall[];
+} {
+  const dims = opts.dims ?? OPENAI_SPEC.dimensions;
+  const status = opts.status ?? 200;
+  const calls: RecordedCall[] = [];
+  const fetchImpl: typeof fetch = async (url, init) => {
+    const rawBody = typeof init?.body === 'string' ? init.body : '';
+    const parsed =
+      rawBody.length > 0
+        ? (JSON.parse(rawBody) as RecordedCall['body'])
+        : ({} as RecordedCall['body']);
+    const headers: Record<string, string> = {};
+    const h = init?.headers;
+    if (h != null && !(h instanceof Headers) && !Array.isArray(h)) Object.assign(headers, h);
+    calls.push({ url: String(url), method: init?.method ?? 'GET', headers, body: parsed });
+    if (status !== 200) {
+      return new Response(JSON.stringify({ error: { message: 'mock failure' } }), { status });
+    }
+    const inputs = Array.isArray(parsed.input) ? parsed.input : [];
+    const data = inputs.map((text, index) => ({
+      index,
+      ...(opts.fixedVector !== undefined
+        ? { embedding: opts.fixedVector }
+        : { embedding: seededVector(text, dims) }),
+    }));
+    return new Response(JSON.stringify({ data }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+  };
+  return { fetchImpl, calls };
+}
+
+function apiReq(purpose: EmbedRequest['purpose'], inputs: string[]): EmbedRequest {
+  return { purpose, inputs, model: OPENAI_SPEC.id };
+}
+
+function cosine(a: number[], b: number[]): number {
+  let dot = 0;
+  const n = Math.min(a.length, b.length);
+  for (let i = 0; i < n; i += 1) dot += (a[i] ?? 0) * (b[i] ?? 0);
+  return dot;
 }
 
 describe('embedding / prefix tools (M3-02 §5.6.2)', () => {
@@ -209,35 +297,248 @@ describe('MockLocalEmbeddingAdapter (M3-02 §5.6.2 / §5.6.3)', () => {
   });
 });
 
-describe('ApiEmbeddingAdapter (M3-02 §5.6.2 API 通道)', () => {
+describe('ApiEmbeddingAdapter (M3-02 §5.6.2 API 通道 · QQ-0006 接真)', () => {
   it('rejects constructor when spec.prefix is not null', () => {
     expect(() => new ApiEmbeddingAdapter({ spec: LOCAL_SPEC })).toThrow(
       EmbeddingPrefixViolationError,
     );
   });
 
-  it('embeds and produces unit-length vectors via stub when fetch not provided', async () => {
+  it('throws ShanhaiError when no transport is injected (不再返回常量占位向量)', async () => {
     const adapter = new ApiEmbeddingAdapter({ spec: OPENAI_SPEC });
-    const vectors = await adapter.embed({
-      purpose: 'query',
-      inputs: ['api side'],
-      model: OPENAI_SPEC.id,
+    await expect(adapter.embed(apiReq('query', ['api side']))).rejects.toBeInstanceOf(ShanhaiError);
+  });
+
+  it('throws ConfigInvalidError when fetchImpl injected but baseUrl missing', async () => {
+    const t = mockEmbeddingsTransport();
+    const adapter = new ApiEmbeddingAdapter({ spec: OPENAI_SPEC, fetchImpl: t.fetchImpl });
+    await expect(adapter.embed(apiReq('query', ['api side']))).rejects.toBeInstanceOf(
+      ConfigInvalidError,
+    );
+    expect(t.calls).toHaveLength(0);
+  });
+
+  it('POSTs to {baseUrl}/v1/embeddings with model/input, json + auth headers', async () => {
+    const t = mockEmbeddingsTransport();
+    const adapter = new ApiEmbeddingAdapter({
+      spec: OPENAI_SPEC,
+      baseUrl: `${API_BASE}/`,
+      apiKey: 'sk-test',
+      fetchImpl: t.fetchImpl,
     });
+    await adapter.embed({ ...apiReq('query', ['hello']), dimensions: 1536 });
+    expect(t.calls).toHaveLength(1);
+    const call = t.calls[0];
+    expect(call?.url).toBe(`${API_BASE}/v1/embeddings`);
+    expect(call?.method).toBe('POST');
+    expect(call?.headers['content-type']).toBe('application/json');
+    expect(call?.headers['authorization']).toBe('Bearer sk-test');
+    expect(call?.body.model).toBe(OPENAI_SPEC.id);
+    expect(call?.body.input).toEqual(['hello']);
+    expect(call?.body.dimensions).toBe(1536);
+  });
+
+  it('produces unit-length vectors via real HTTP path (L2 归一化 §5.6.3)', async () => {
+    const t = mockEmbeddingsTransport();
+    const adapter = new ApiEmbeddingAdapter({
+      spec: OPENAI_SPEC,
+      baseUrl: API_BASE,
+      fetchImpl: t.fetchImpl,
+    });
+    const vectors = await adapter.embed(apiReq('query', ['api side']));
     expect(vectors[0]).toHaveLength(OPENAI_SPEC.dimensions);
     const sum = vectors[0]?.reduce((s, x) => s + x * x, 0) ?? 0;
     expect(Math.sqrt(sum)).toBeCloseTo(1, 6);
   });
 
-  it('does NOT prepend prefix when spec.prefix=null', async () => {
-    const adapter = new ApiEmbeddingAdapter({ spec: OPENAI_SPEC });
-    const counter = adapter.getPrefixComplianceCounter();
-    await adapter.embed({
-      purpose: 'code_index',
-      inputs: ['should stay plain'],
-      model: OPENAI_SPEC.id,
+  it('keeps raw vectors untouched when spec.normalize=false', async () => {
+    const spec: EmbeddingModelSpec = { ...OPENAI_SPEC, dimensions: 4, normalize: false };
+    const t = mockEmbeddingsTransport({ fixedVector: [3, 4, 0, 0] });
+    const adapter = new ApiEmbeddingAdapter({ spec, baseUrl: API_BASE, fetchImpl: t.fetchImpl });
+    const vectors = await adapter.embed({ purpose: 'query', inputs: ['v'], model: spec.id });
+    expect(vectors[0]).toEqual([3, 4, 0, 0]);
+  });
+
+  it('L2-normalizes non-unit response vectors when spec.normalize=true', async () => {
+    const spec: EmbeddingModelSpec = { ...OPENAI_SPEC, dimensions: 4 };
+    const t = mockEmbeddingsTransport({ fixedVector: [3, 4, 0, 0] });
+    const adapter = new ApiEmbeddingAdapter({ spec, baseUrl: API_BASE, fetchImpl: t.fetchImpl });
+    const vectors = await adapter.embed({ purpose: 'query', inputs: ['v'], model: spec.id });
+    expect(vectors[0]).toEqual([0.6, 0.8, 0, 0]);
+  });
+
+  it('does NOT prepend prefix when spec.prefix=null (请求体原文直发)', async () => {
+    const t = mockEmbeddingsTransport();
+    const adapter = new ApiEmbeddingAdapter({
+      spec: OPENAI_SPEC,
+      baseUrl: API_BASE,
+      fetchImpl: t.fetchImpl,
     });
+    const counter = adapter.getPrefixComplianceCounter();
+    await adapter.embed(apiReq('code_index', ['should stay plain']));
+    expect(t.calls[0]?.body.input).toEqual(['should stay plain']);
     // API 通道不会因缺 prefix 而增加 violation（isPrefixCompliant 在 prefix=null 时返回 true）
+    expect(counter.total).toBe(1);
     expect(counter.violations).toBe(0);
+  });
+
+  it('splits inputs into ceil(n/maxBatch) POSTs and preserves input order', async () => {
+    const t = mockEmbeddingsTransport();
+    const adapter = new ApiEmbeddingAdapter({
+      spec: OPENAI_SPEC,
+      baseUrl: API_BASE,
+      fetchImpl: t.fetchImpl,
+    });
+    const inputs = Array.from({ length: 250 }, (_, i) => `chunk-${i}`);
+    const vectors = await adapter.embed(apiReq('code_index', inputs));
+    expect(t.calls).toHaveLength(3);
+    expect(t.calls.map((c) => c.body.input?.length)).toEqual([100, 100, 50]);
+    expect(vectors).toHaveLength(250);
+    expect(vectors[0]).toEqual(l2NormalizeInPlace(seededVector('chunk-0', OPENAI_SPEC.dimensions)));
+    expect(vectors[249]).toEqual(
+      l2NormalizeInPlace(seededVector('chunk-249', OPENAI_SPEC.dimensions)),
+    );
+  });
+
+  it('throws EmbeddingDimMismatchError when API returns wrong dims (§5.6.4 禁零填充/截断)', async () => {
+    const t = mockEmbeddingsTransport({ dims: OPENAI_SPEC.dimensions - 1 });
+    const adapter = new ApiEmbeddingAdapter({
+      spec: OPENAI_SPEC,
+      baseUrl: API_BASE,
+      fetchImpl: t.fetchImpl,
+    });
+    await expect(adapter.embed(apiReq('query', ['a']))).rejects.toBeInstanceOf(
+      EmbeddingDimMismatchError,
+    );
+  });
+
+  it('throws EmbeddingChunkTooLongError before any HTTP call when input exceeds maxInputTokens', async () => {
+    const t = mockEmbeddingsTransport();
+    const adapter = new ApiEmbeddingAdapter({
+      spec: OPENAI_SPEC,
+      baseUrl: API_BASE,
+      fetchImpl: t.fetchImpl,
+    });
+    await expect(adapter.embed(apiReq('code_index', ['x'.repeat(20_000)]))).rejects.toBeInstanceOf(
+      EmbeddingChunkTooLongError,
+    );
+    expect(t.calls).toHaveLength(0);
+  });
+
+  it('maps HTTP 401 to ProviderAuthError', async () => {
+    const t = mockEmbeddingsTransport({ status: 401 });
+    const adapter = new ApiEmbeddingAdapter({
+      spec: OPENAI_SPEC,
+      baseUrl: API_BASE,
+      fetchImpl: t.fetchImpl,
+    });
+    await expect(adapter.embed(apiReq('query', ['a']))).rejects.toBeInstanceOf(ProviderAuthError);
+  });
+
+  it('maps HTTP 429 to ProviderRateLimitedError', async () => {
+    const t = mockEmbeddingsTransport({ status: 429 });
+    const adapter = new ApiEmbeddingAdapter({
+      spec: OPENAI_SPEC,
+      baseUrl: API_BASE,
+      fetchImpl: t.fetchImpl,
+    });
+    await expect(adapter.embed(apiReq('query', ['a']))).rejects.toBeInstanceOf(
+      ProviderRateLimitedError,
+    );
+  });
+
+  it('maps HTTP 500 to ProviderUnavailableError', async () => {
+    const t = mockEmbeddingsTransport({ status: 500 });
+    const adapter = new ApiEmbeddingAdapter({
+      spec: OPENAI_SPEC,
+      baseUrl: API_BASE,
+      fetchImpl: t.fetchImpl,
+    });
+    await expect(adapter.embed(apiReq('query', ['a']))).rejects.toBeInstanceOf(
+      ProviderUnavailableError,
+    );
+  });
+
+  it('wraps transport-level fetch failure into ProviderUnavailableError', async () => {
+    const fetchImpl: typeof fetch = async () => {
+      throw new Error('ECONNREFUSED');
+    };
+    const adapter = new ApiEmbeddingAdapter({ spec: OPENAI_SPEC, baseUrl: API_BASE, fetchImpl });
+    await expect(adapter.embed(apiReq('query', ['a']))).rejects.toBeInstanceOf(
+      ProviderUnavailableError,
+    );
+  });
+
+  it('throws ProviderUnavailableError on malformed response (data count mismatch)', async () => {
+    const fetchImpl: typeof fetch = async () =>
+      new Response(JSON.stringify({ data: [] }), { status: 200 });
+    const adapter = new ApiEmbeddingAdapter({ spec: OPENAI_SPEC, baseUrl: API_BASE, fetchImpl });
+    await expect(adapter.embed(apiReq('query', ['a']))).rejects.toBeInstanceOf(
+      ProviderUnavailableError,
+    );
+  });
+
+  it('throws ProviderUnavailableError when embedding contains non-finite value', async () => {
+    // JSON 无法表达 NaN：服务端返回 null 即视为退化响应
+    const fetchImpl: typeof fetch = async () =>
+      new Response(JSON.stringify({ data: [{ index: 0, embedding: [null, 1] }] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    const spec: EmbeddingModelSpec = { ...OPENAI_SPEC, dimensions: 2 };
+    const adapter = new ApiEmbeddingAdapter({ spec, baseUrl: API_BASE, fetchImpl });
+    await expect(
+      adapter.embed({ purpose: 'query', inputs: ['a'], model: spec.id }),
+    ).rejects.toBeInstanceOf(ProviderUnavailableError);
+  });
+});
+
+describe('ApiEmbeddingAdapter 负向退化断言红线 (QQ-0006(c) · §15.5 风格)', () => {
+  // 红线：占位实现（常量向量）一旦回归，本组测试必须失败。
+
+  it('红线 1: 无 transport 时 embed 必须抛 ShanhaiError，绝不静默返回向量', async () => {
+    const adapter = new ApiEmbeddingAdapter({ spec: OPENAI_SPEC });
+    let returned: number[][] | null = null;
+    try {
+      returned = await adapter.embed(apiReq('query', ['a', 'b']));
+    } catch (e) {
+      expect(e).toBeInstanceOf(ShanhaiError);
+      expect((e as ShanhaiError).retryable).toBe(false);
+    }
+    expect(returned).toBeNull();
+  });
+
+  it('红线 2: 不同输入的向量两两余弦相似度不得全为 1（常量占位检测）', async () => {
+    const t = mockEmbeddingsTransport();
+    const adapter = new ApiEmbeddingAdapter({
+      spec: OPENAI_SPEC,
+      baseUrl: API_BASE,
+      fetchImpl: t.fetchImpl,
+    });
+    const vectors = await adapter.embed(
+      apiReq('query', ['login handler', 'database migration', 'retry policy']),
+    );
+    expect(vectors).toHaveLength(3);
+    // 若实现退回 placeholderVector（全 1/√dims），任意两向量 cos ≡ 1，此断言必炸
+    const [v0, v1, v2] = vectors as [number[], number[], number[]];
+    expect(cosine(v0, v1)).toBeLessThan(1 - 1e-9);
+    expect(cosine(v0, v2)).toBeLessThan(1 - 1e-9);
+    expect(cosine(v1, v2)).toBeLessThan(1 - 1e-9);
+    expect(vectors[0]).not.toEqual(vectors[1]);
+  });
+
+  it('红线 3: 输出不得等于常量填充向量 1/√dims（旧占位形态）', async () => {
+    const t = mockEmbeddingsTransport();
+    const adapter = new ApiEmbeddingAdapter({
+      spec: OPENAI_SPEC,
+      baseUrl: API_BASE,
+      fetchImpl: t.fetchImpl,
+    });
+    const vectors = await adapter.embed(apiReq('query', ['anything']));
+    const placeholder = new Array<number>(OPENAI_SPEC.dimensions).fill(
+      1 / Math.sqrt(OPENAI_SPEC.dimensions),
+    );
+    expect(vectors[0]).not.toEqual(placeholder);
   });
 });
 
@@ -321,28 +622,22 @@ describe('M3-02 §5.6.2 prefix 关键不变性 (5.6.2 单测)', () => {
 
   it('with-prefix vs no-prefix vector are NOT cos-equal (significantly < 1)', async () => {
     const withPrefix = await adapter.embed(req('query', ['search "database migration"']));
-    const _noPrefix = await adapter.embed({
-      purpose: 'query',
-      inputs: ['search "database migration"'],
-      model: LOCAL_SPEC.id,
-    });
     // 注：Mock 端对 noPrefix 调用会因 prefix_violation 抛错；
-    //   此处用 API 通道（prefix=null）产生 noPrefix 视角的向量对比
-    const apiAdapter = new ApiEmbeddingAdapter({ spec: OPENAI_SPEC });
+    //   此处用 API 通道（prefix=null + mock transport）产生 noPrefix 视角的向量对比
+    const t = mockEmbeddingsTransport();
+    const apiAdapter = new ApiEmbeddingAdapter({
+      spec: OPENAI_SPEC,
+      baseUrl: API_BASE,
+      fetchImpl: t.fetchImpl,
+    });
     const apiNoPrefix = await apiAdapter.embed({
       purpose: 'query',
       inputs: ['search "database migration"'],
       model: OPENAI_SPEC.id,
     });
-    const cos = (a: number[], b: number[]) => {
-      let dot = 0;
-      const n = Math.min(a.length, b.length);
-      for (let i = 0; i < n; i += 1) dot += (a[i] ?? 0) * (b[i] ?? 0);
-      return dot;
-    };
     // Mock 端的 withPrefix 与 API 端的 noPrefix 应显著不同（cos < 0.5）
     //   因为 hash seed 不同（一个含 prefix 一个不含），向量方向必然差异
-    const c = cos(withPrefix[0]!, apiNoPrefix[0]!);
+    const c = cosine(withPrefix[0]!, apiNoPrefix[0]!);
     expect(Math.abs(c)).toBeLessThan(0.5);
   });
 

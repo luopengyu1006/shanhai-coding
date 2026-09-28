@@ -1,6 +1,6 @@
 # 山海编码 · shanhai-coding
 
-## Agent 系统开发规格说明书（LLM 实施蓝图 v1.9）
+## Agent 系统开发规格说明书（LLM 实施蓝图 v1.10）
 
 > 本文档是 **shanhai-coding** 项目的唯一权威规格来源（Single Source of Truth）。
 > 目标读者：**负责实现的 LLM / AI 编码助手**。
@@ -4398,7 +4398,7 @@ shanhai export-bundle                     导出诊断包
 - [x] `M2-10` `index_symbol` 构建 + 增量更新 + 文件监听（chokidar + 去抖）· retrieval · M2-09 · 修改文件后 500ms 内符号更新（部分：见 PROGRESS 当前状态快照 §4）
 - [x] `M2-11` `codeintel_symbols` / `codeintel_definition` / `codeintel_references` 工具 · tools-builtin · M2-10 · 跨文件引用定位正确
 - [x] `M2-12` `codeintel_dependencies` / `codeintel_impact`（import 图 + 传递闭包 + 深度限制）· tools-builtin · M2-10 · 循环依赖不死循环
-- [x] `M2-13` `retrieval_search` 双通道融合（lexical + syntax，RRF）· retrieval · M2-10 · 融合分数与 §8.3 公式一致（部分：见 PROGRESS 当前状态快照 §4）
+- [x] `M2-13` `retrieval_search` 双通道融合（lexical + syntax，RRF）· retrieval · M2-10 · 融合分数与 §8.3 公式一致（v1.10：lexical 通道 rg 适配器已接真并删除 NOOP 占位，「（部分）」脚注移除，ADR-0018）
 - [x] `M2-14` `node-pty` 集成 + `terminal_*` 五个工具 + 输出优先级读取 · tools-builtin · M1-13 · 交互式程序（如 `python` REPL）可用
 - [x] `M2-15` 内嵌终端 UI（xterm.js，多标签，Agent 会话可观察）· renderer · M2-14 · 输出实时；可复制可搜索
 - [x] `M2-16` `test_analyze` 工具（vitest/jest/pytest/go test 解析器）· tools-builtin · M1-13 · 四种格式解析测试
@@ -4603,6 +4603,7 @@ shanhai export-bundle                     导出诊断包
 | QQ-0005 | `ALLOWED_DEPS` 与 §3.2 不一致 + `telemetry ↔ kernel` 真循环（Eval runner 归属）+ 入口守卫 Windows 假绿 | **新建顶层 `eval/` workspace 项目**（`@shanhai/eval`）迁移 Eval runner，telemetry 回归 contracts-only；`retrieval → providers`（测试文件）以本地测试替身消除；棘轮基线清零（实测 boundaries 13 → 0，EXIT=0）；§3.2 增补「同层不得互依 + eval 项目边界」；入口守卫统一 `isMainModule()` 升级为 §0.1 硬规则 10 子条款 | 2026-09-26 | [ADR-0015](docs/adr/0015-eval-workspace-and-entry-guard.md)（新建） | §0.1（硬规则 10 子条款）、§3.1（eval/ 目录树 + telemetry 描述）、§3.2（补充规则）、§19（前言 Eval 载体迁移脚注、M0-04 文字更正） |
 | QQ-0007 | `useLiteralKeys`（Biome recommended）与 `noPropertyAccessFromIndexSignature`（tsconfig）规范性互斥，378 条 info 噪声 | **(a)+(c) 组合**：biome.json 显式 `"useLiteralKeys": "off"`（实测 info 清零）；中期对下标访问密集文件渐进以具名 Row 类型替换 `Record<string, unknown>`（棘轮式，`LoosePart` 已示范）；不采纳移除 tsconfig 开关（保住 ADR-0009 类型安全下限） | 2026-09-26 | [ADR-0016](docs/adr/0016-use-literal-keys-off.md)（新建） | §3.3（biome.json 规范块 + 说明段） |
 | QQ-0008 | `SnapshotPort` 宽版（contracts 现状）vs §11.5 窄版；`ShadowGit` 签名漂移（`workspaceRoot` 参数化） | **(a) 回写规格采纳现状**：§11.5 两个规范块替换为 contracts 现版本（`SnapshotPort` 含 `list`/`diff` 查询面；`ShadowGit` 的 `diff`/`restore`/`gc` 含 `workspaceRoot`、`snapshot()` 返回 `Checkpoint`）；唯一权威定义在 contracts，双侧修改必须同步 | 2026-09-26 | [ADR-0017](docs/adr/0017-snapshot-port-wide-version.md)（新建） | §11.5（两个规范块 + 实现要点签名说明） |
+| QQ-0006 | 两处「静默假实现」处置：API Embedding 常量向量 + ripgrep 空 generator（比抛错更危险：静默产出错误检索结果） | **(a)+(b)+(c) 全部采纳**：`RgAdapter` 与 `ApiEmbeddingAdapter` 立即接真（local ONNX 留 M6-04）；占位路径物理删除、缺 transport 抛 `ConfigInvalidError`（不默认接 undici，杜绝静默降级）；三条负向退化断言入测试 + §21.3 新增「embedding 退化向量」发布红线。`NOOP_RG_ADAPTER_FACTORY` 删除，`locateRipgrep` 激活 PATH fallback，`E_RG_VERSION_INCOMPATIBLE` 死码补类激活 | 2026-09-27 | [ADR-0018](docs/adr/0018-eliminate-silent-placeholder-implementations.md)（新建） | §21.3（新增红线行）、§19 `M2-13`（脚注移除）；`M0-14`/`M3-02`/`M3-05` 脚注保留（二进制三平台放置、local ONNX、生产装配未完成） |
 
 ### 20.3 未决事项（需人类裁决后写入 ADR）
 
@@ -4682,6 +4683,7 @@ shanhai export-bundle                     导出诊断包
 | 事件 `fold` 幂等性测试 | 失败阻断 |
 | 压缩后消息序列合法性测试 | 失败阻断 |
 | `embedding.prefix_violation` 指标 | 非 0 **立即阻断**（静默污染向量库，§5.6.2） |
+| embedding 退化向量负向断言 | embed 输出对不同输入两两余弦相似度恒 ≈1（常量向量占位形态）→ **立即阻断**（§5.6 / ADR-0018：防「静默假实现」冒充真实能力；任何 embedding 后端接真必须通过该断言） |
 | 向量维度三向校验 | 不一致却仍启用语义通道 → **立即阻断**（§5.6.4） |
 | 默认配置（无 Provider、`embeddingBackend='disabled'`）出站请求 | 非 0 **立即阻断**（§15.5 第 6 项） |
 | stage 抖动 | 单 run `stage.switch_count > 6` 且缓存命中率 < 30% → 阻断（粘滞性未生效，§10.7.2） |
@@ -4703,6 +4705,7 @@ shanhai export-bundle                     导出诊断包
 | v1.6 | 2026-09-23 | **`M0-03` 已完成并勾选**；裁决 Biome 版本问题（ADR-0010）。受影响变更：①§3.3 的 `biome.json` 规范性代码块**整体替换**为 Biome 2.5.14 形态——原 1.9.4 配置实测**完全不可用**（`× Found an unknown key 'organizeImports'/'noConsoleLog'/'ignore'` 三个硬错误 + `recommended` 弃用警告，退出码 1）；②§3.3 新增 1.9.4→2.5.14 迁移映射表与四条说明（`noConsole` 必须配 `allow` 才与 `noConsoleLog` 语义等价、Markdown 不在 Biome 管辖内且需守住 SHA256 不变性、`biome.json` 自身受 `lineWidth:100` 约束、新增规则前必须 `biome explain` 验证）；③§3.5 登记 `@biomejs/biome@^2`；④§19 `M0-03` 勾选并补全五项实证验收，`M0-16` 明确 CI 用 `biome ci`（warn 级也阻断）；⑤§20.2 登记 ADR-0010 |
 | v1.7 / v1.8 | （缺失） | **变更行缺失（如实登记，2026-09-26 发现）**：版本号在仓库入库（审计基线 `1f1717c`）之前的修订中已递增至 v1.8，但本表未同步追加对应行；因 SPEC 入库晚于该两次递增，无法从 git 历史还原原始变更内容。本行为 §21.4 纪律的补正登记，此后任何版本递增必须同 commit 追加变更行 |
 | v1.9 | 2026-09-26 | 批量执行四项人类裁决（ADR-0014~0017），与 `pnpm verify` 首次全绿同一变更：①§19 前言新增「勾选口径」与「Eval 载体迁移」两条脚注，8 张 stub 卡（`M0-14`/`M1-13`/`M1-19`/`M1-21`/`M2-10`/`M2-13`/`M3-05`/`M3-08`）追加「（部分：见 PROGRESS 当前状态快照 §4）」脚注，M3 验收「语义检索能命中同义实现」回退为未勾选（QQ-0003 裁决 A+C，ADR-0014）；②Eval runner 迁出 telemetry、进驻新建顶层 `eval/` workspace 项目（`@shanhai/eval`），§0.1 硬规则 10 新增「入口守卫必须走统一 `isMainModule()`」子条款，§3.1 目录树同步（eval/ 增 `src/`、telemetry 去 eval、根 `vitest.workspace.ts` 更正为 `vitest.config.ts` 的 `test.projects`），§3.2 增补「同层不得互依 + eval 项目边界」规则，§19 `M0-04` 卡文字更正（QQ-0005(b) 裁决，ADR-0015；实测 boundaries 13 → 0）；③§3.3 biome.json 规范块显式 `"useLiteralKeys": "off"` 并新增互斥缘由与中期具名 Row 类型棘轮说明（QQ-0007 裁决 (a)+(c)，ADR-0016）；④§11.5 `SnapshotPort` 与 `ShadowGit` 规范块替换为 contracts 现版本（`list`/`diff` 查询面并入端口、`workspaceRoot` 参数化、`snapshot()` 返回 `Checkpoint`），实现要点增签名说明（QQ-0008 裁决 (a)，ADR-0017）；⑤§20.2 登记 ADR-0014~0017 四行；⑥§21.4 补正 v1.7/v1.8 缺失变更行 |
+| v1.10 | 2026-09-27 | 执行 QQ-0006 裁决（(a)+(b)+(c) 全部采纳，ADR-0018）：①§21.3 新增发布红线「embedding 退化向量负向断言」（不同输入两两余弦相似度恒 ≈1 → 立即阻断）；②§19 `M2-13` 的「（部分）」脚注移除（lexical 通道 rg 适配器接真、`NOOP_RG_ADAPTER_FACTORY` 删除）；③§20.2 登记 ADR-0018。`M0-14`（二进制三平台放置）、`M3-02`/`M3-05`（local ONNX 通道 + 生产装配）脚注保留，M3「语义检索命中同义实现」验收保持未勾选 |
 
 ---
 

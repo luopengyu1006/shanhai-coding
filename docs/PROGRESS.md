@@ -32,6 +32,7 @@
 | 2026-09-25T16:55:22Z | `DOC-01` | docs | done | 按 FIX-06/FIX-08 commit message 原文把 **QQ-0007**（`useLiteralKeys` 与 `noPropertyAccessFromIndexSignature` 规范性互斥）与 **QQ-0008**（`SnapshotPort` 宽版 vs §11.5 窄版）补录进 `QUESTIONS.md`（消除 §12.5 第 1、2 条漂移）；补录前逐项核验事实：SPEC L448/L540/L2994-3008/L3013-3020、磁盘 `biome.json` L29、`tsconfig.base.json` L12、`snapshot.ts` L13-33/L42-57、`tool-pipeline.ts` L14-15 转发注释、`FileBackupSnapshot.list/diff` 真实实现；**补充发现**：contracts 的 `ShadowGit` 接口相对 §11.5 亦有签名漂移（`workspaceRoot` 参数化 + `snapshot()` 返回 `Checkpoint`），已并入 QQ-0008 条目；实测 `biome ci . --reporter=summary` 确认 404 条 `useLiteralKeys` 在 ci 模式下仍为 info 级不升级（QQ-0007「现状」段的证据） |
 | 2026-09-25T20:10:00Z | `FIX-15` | tools-builtin + retrieval + desktop + plugins + 全仓 lint | done | **阶段 1（`pnpm verify` 转绿冲刺，boundaries 除外）完成**：① 测试失败 35 → **0**（`Test Files 94 passed`、`Tests 1161✓ / 5skip`）——tools-builtin 7 文件 23 用例（Windows 进程语义系统性根因：spawn 不走 shell 致 ENOENT、`kill('SIGKILL')` 抛 EINVAL 改 `taskkill /pid /t /f`、porcelain v2 解析）、retrieval 6 文件 12 用例（含 3 处测试夹具缺陷分轨处置：rrf 断言方向与 §8.3 公式矛盾等）、desktop `main.test.ts` 以惰性动态 `import('electron')` 恢复收集（30/30）；② `plugins` 首份测试 `plugins.test.ts` 40 用例全绿（§0.1 硬规则 5 补洞，零测试包清零）；③ **lint errors 78 → 0（本仓库第一次）**，零 `biome-ignore`，全部行为保持重构（表驱动、抽函数、`matchAll`；kernel 以 `LoosePart` 具名类型顺带化解 26 条 `useLiteralKeys` info）；④ typecheck 0 错保持、`ci:guard` 绿、`check:boundaries` 维持 13 条棘轮逐位不变（`check-boundaries.ts` 重构未破坏顺序契约，待 QQ-0005(b)）；**`pnpm verify` 第一次真实通过第一步（lint），现停在第二步 boundaries（预期红）**。55 文件 +3660/−2528 另新增 1 测试文件；详见 §13 |
 | 2026-09-26T17:18:00Z | `DEC-01` | eval(新) + telemetry + retrieval + scripts + docs + SPEC | done | **第一批 4 项裁决执行完毕，`pnpm verify` 本仓库历史首次全绿（VERIFY_EXIT=0）**：① QQ-0005(b)→新建顶层 `eval/` workspace 项目（`@shanhai/eval`），`git mv` 迁移 Eval runner 三文件，telemetry 回归 contracts-only；`retrieval → providers`（测试文件）以本地 `DeterministicEmbeddingDouble` 消除；棘轮基线 13 → **0**（`check:boundaries` EXIT=0 首次）；② QQ-0007(a)→biome.json 显式 `"useLiteralKeys": "off"`，378 条 info 实测清零（0 err / 12 warn / 332 files）；③ QQ-0003(A+C)+QQ-0008(a)+vitest.workspace 漂移→**SPEC v1.9** 回写批次（§0.1 硬规则 10 入口守卫子条款、§3.1/§3.2/§3.3、§11.5 宽版两块、§19 前言口径脚注 + 8 张 stub 卡「（部分）」脚注 + M3 验收「语义检索」回退 + M0-04 文字更正、§20.2 登记 4 行、§21.4 补正 v1.7/v1.8 缺失行 + v1.9 行）；④ 新建 **ADR-0014~0017**，QUESTIONS.md 4 项移入已裁决表；⑤ 顺带修复 verify 实测暴露的 1 处测试竞态（`terminal_status detects dead process` 固定 200ms 睡眠 → 确定性轮询，断言语义不变）。最终实测：`Test Files 94 passed (94)`、`Tests 1161 passed | 5 skipped (1166)`；详见 §14 |
+| 2026-09-26T18:51:00Z | `B-01` | retrieval + providers + contracts + docs + SPEC | done | **B 线首批（QQ-0006 裁决执行，ADR-0018）：两处「静默假实现」接真完毕**：① rg 适配器 `ripgrep.ts` 112→537 行——真实 spawn（无 shell）+ `--json` NDJSON 流式解析（`StringDecoder` 增量解码、跨 chunk 残行/多字节字符不失真、base64 bytes 形态）+ **字节偏移→字符列号换算**（中文行不错位）+ 退出码语义（0/1/≥2）+ `maxResults` 达限 kill + 三层定位（env→well-known→**PATH**，激活 `'fallback'` 死枚举）+ 真实版本探测与 `minSupportedVersion` 裁决（contracts 补 `RgVersionIncompatibleError` 死码类）；`NOOP_RG_ADAPTER_FACTORY` **物理删除**；测试 5→54 单元 + 26 集成（fake-rg node 脚本组跨平台确定性 + 真 rg 15.0.0 端到端组，集成测试当场抓到 `--case-insensitive` 假 flag 缺陷——纯 mock 单测放过的实错）；② `ApiEmbeddingAdapter` 接真——`placeholderVector` **物理删除**，真实 `POST /v1/embeddings`（认证头、`index` 排序保序、非有限数拒绝、维度不符抛 `EmbeddingDimMismatchError` 严禁填充/截断、L2 归一化、`maxBatch=100` 分批、HTTP 401/403→auth、429→rate-limited、4xx→bad-request、5xx/网络→unavailable）；缺 transport 抛 `ConfigInvalidError`（**刻意不默认接 undici**，杜绝静默降级）；测试 35→54（含 QQ-0006(c) 三条红线：无 transport 必抛、两两余弦 <1−1e-9、输出 ≠ 常量形态）；③ SPEC **v1.10**（§21.3 新增「embedding 退化向量」发布红线、§19 M2-13 脚注移除、§20.2/§21.4 登记）+ ADR-0018 + QUESTIONS QQ-0006 移入已裁决（待裁决仅剩 QQ-0002、QQ-0004(c)(d)）；④ 门禁实测：`pnpm verify` **VERIFY_EXIT=0**，`Test Files 95 passed (95)`、`Tests 1253 passed | 5 skipped (1258)`（净增 92 用例）、lint 0 errors / 12 warnings（子代理引入的 7 条新 `noNonNullAssertion` 已当轮清零）；详见 §15 |
 
 **核心结论（第一版，2026-09-24 审计）**：本文件与 `SPEC.md` §19 记录的任务完成度**显著领先于代码的真实可构建状态**。历史流水中「typecheck EXIT=0（12 包全过）」的结论**不可信、不得沿用**。
 
@@ -40,6 +41,8 @@
 **核心结论（第三版，2026-09-25 FIX-15 / 阶段 1 后更新）**：阶段 1 目标全部达成——测试失败 **35 → 0**（1161 通过 / 5 跳过，94 个测试文件全绿，desktop `main.test.ts` 恢复收集）、`plugins` 补上首份测试 40 用例（**零测试包清零**，§0.1 硬规则 5 不再有违反者）、**lint errors 78 → 0（本仓库第一次）**、typecheck 保持 0 错、`ci:guard` 绿。`pnpm verify`（`lint && check:boundaries && ci:guard && typecheck && test`）**第一次真实通过第一步，现停在第二步 `check:boundaries`**——13 条棘轮违规的解除依赖 QQ-0005(b) 裁决，属待裁决事项而非代码缺陷。剩余缺口收敛为三类：**7 项待裁决**（QQ-0002~0008）、**9 处功能性 stub 未接真**（快照 §4）、**SPEC §19 勾选处置未回写**（待 QQ-0003）。在 QQ-0005(b) 裁决并解除 boundaries 之前，§0.5 DoD 第 1 条仍不成立；「verify 未全绿不接新功能卡」原则继续有效。详见 §13。
 
 **核心结论（第四版，2026-09-26 DEC-01 / 第一批裁决执行后更新）**：**`pnpm verify` 本仓库历史首次全绿（VERIFY_EXIT=0）**——lint 0 errors（332 files / 12 warnings）、`check:boundaries` 0 违规（棘轮基线 13 → 0 并清零锁定）、`ci:guard` 通过、typecheck 0 错（现 14 个 workspace 项目）、test `94 files / 1161 passed / 5 skipped / 0 failed`。§0.5 DoD 第 1 条**自此可真实达成**：历史勾选按 ADR-0014 口径脚注处理，新工作一律以全绿 DoD 执行。第一批 4 项裁决（QQ-0003 / QQ-0005(b) / QQ-0007 / QQ-0008）已按 ADR-0001 四步流程完整落地：**ADR-0014~0017 新建 + SPEC v1.9 回写 + §20.2 索引 + QUESTIONS.md 移入已裁决表**。剩余缺口收敛为：**3 项待裁决**（QQ-0002、QQ-0004(c)(d)、QQ-0006——后者是 B 线 stub 接真的策略前置）、**9 处功能性 stub 未接真**（B 线/阶段 2 范围，「verify 未全绿不接新功能卡」的闸门已开）、**1 处新发现漂移**（§19 M0-16 要求 CI lint 用 `biome ci`（warn 亦阻断），而 `.github/workflows/ci.yml` 实跑 `pnpm verify`（`biome check`，warn 不失败）——现存 12 条 warnings 在 `biome ci` 下会全红，见 §14.6）。详见 §14。
+
+**核心结论（第五版，2026-09-27 B-01 / B 线首批后更新）**：QQ-0006 裁决（(a)+(b)+(c) 全采，ADR-0018）已执行——审计快照 §4 九处 stub 中**最危险的两处「静默假结果」已物理消除**：rg 适配器接真（lexical 通道具备真实能力，本机 rg 15.0.0 端到端实测）、API embedding 接真（语义通道 API 路径可用，退化向量红线入 §21.3 发布门禁）。`pnpm verify` 保持全绿（95 files / 1253✓ / 5skip / 0✗），SPEC 递至 **v1.10**，§19 `M2-13` 脚注移除（首个因接真而摘脚注的卡）。**剩余缺口**：快照 §4 还有 7 处 stub（todo_write 内存 Map、ShadowGit gc、NOOP 文件监听、McpBridge、CLI runtime、electron 依赖/进程隔离、local ONNX embedding——清单与建议顺序见 §15.6）；两处**装配缺口**（`RG_ADAPTER_FACTORY` 与 embedding transport 尚未接入 runtime bootstrap / `grep` 工具，属 M1-21/M6-03 范围）；待裁决仅剩 QQ-0002、QQ-0004(c)(d) 两项轻量卫生项 + M0-16 `biome ci` 漂移处置。B 线闸门持续开放，按 §15.6 顺序推进。
 
 ### 1. 门禁实测基线（可复现）
 
@@ -124,8 +127,8 @@ Windows 下 `process.argv[1]` 是 `D:\Agent\...\check-boundaries.ts`（反斜杠
 
 | 位置 | 现状 | 受影响任务卡 |
 |---|---|---|
-| [providers/src/embedding/prefix.ts:202-203](file:///d:/Agent/deerflow-local-code/codeL/packages/providers/src/embedding/prefix.ts#L202-L203) | `ApiEmbeddingAdapter.embed()` **即使注入了 `fetchImpl` 也仍返回 `placeholderVector()`**（全 `1/√d` 常量向量）；L150 注释声称「未传 fetch 则抛 unimplemented」，与实现不符 | M3-02 / M3-04 / M3-05 的语义通道**实际不可用**；§19 M3 验收清单「查询『登录校验』命中 `verifyCredentials`」**不可能通过** |
-| [retrieval/src/rg/ripgrep.ts:95-112](file:///d:/Agent/deerflow-local-code/codeL/packages/retrieval/src/rg/ripgrep.ts#L95-L112) | `NOOP_RG_ADAPTER_FACTORY.search()` 是**空 generator**，`version()` 返回 `'0.0.0-placeholder'`；`locateRipgrep()` 只做路径探测，无子进程调用 | M0-14 记为 done；M2-13 / M3-05 的 **lexical 通道无真实 rg 能力** |
+| [providers/src/embedding/prefix.ts:202-203](file:///d:/Agent/deerflow-local-code/codeL/packages/providers/src/embedding/prefix.ts#L202-L203) | `ApiEmbeddingAdapter.embed()` **即使注入了 `fetchImpl` 也仍返回 `placeholderVector()`**（全 `1/√d` 常量向量）；L150 注释声称「未传 fetch 则抛 unimplemented」，与实现不符。**2026-09-27 已消除（ADR-0018 / §15）**：占位物理删除，真实 `POST /v1/embeddings` 接入（维度校验抛错不填充 + L2 归一化 + 分批保序 + HTTP 状态四类映射），缺 transport 抛 `ConfigInvalidError`；三条退化向量红线测试落地。local ONNX 通道仍留 M6-04（见本表第 7 行语义通道依赖） | M3-02 / M3-04 / M3-05 的语义通道**实际不可用**；§19 M3 验收清单「查询『登录校验』命中 `verifyCredentials`」**不可能通过**（API 通道已接真，验收重测需 transport 装配 + 真实后端，保持未勾选） |
+| [retrieval/src/rg/ripgrep.ts:95-112](file:///d:/Agent/deerflow-local-code/codeL/packages/retrieval/src/rg/ripgrep.ts#L95-L112) | `NOOP_RG_ADAPTER_FACTORY.search()` 是**空 generator**，`version()` 返回 `'0.0.0-placeholder'`；`locateRipgrep()` 只做路径探测，无子进程调用。**2026-09-27 已消除（ADR-0018 / §15）**：NOOP 工厂删除，`RG_ADAPTER_FACTORY` 真实 spawn + `--json` NDJSON 流式解析（字节偏移→字符列号换算）+ 退出码语义 + 三层定位（env→well-known→PATH，激活 `'fallback'` 死枚举）+ 真实版本探测与 `minSupportedVersion` 裁决；本机 rg 15.0.0 端到端 26 条集成用例全绿。**M0-14「下载并放置二进制（三平台）」仍未完成**（`resources/bin` 不存在，本轮网络不可达），脚注保留 | M0-14 记为 done；M2-13 / M3-05 的 **lexical 通道无真实 rg 能力**（M2-13 脚注已随接真移除；runtime 装配 `RG_ADAPTER_FACTORY` 属 M1-21/M6-03 范围，尚未接线） |
 | [retrieval/src/indexer/symbol-index.ts:265](file:///d:/Agent/deerflow-local-code/codeL/packages/retrieval/src/indexer/symbol-index.ts#L265)、[kernel/src/memory/agents-loader.ts:22](file:///d:/Agent/deerflow-local-code/codeL/packages/kernel/src/memory/agents-loader.ts#L22) | `NoopWatcher` / 文件监听 NOOP（chokidar 未接） | M2-10「修改文件后 500ms 内符号更新」**不成立**，而 §19 已勾选 `[x]` |
 | [plugins/src/mcp-bridge.ts:44-105](file:///d:/Agent/deerflow-local-code/codeL/packages/plugins/src/mcp-bridge.ts#L44-L105) | `StdioMcpAdapter` 不 spawn（`_process = { pid: 0 }`）、`_tools = []`、`callTool()` 直接 `return { ok: true, args }`；`sse` / `streamable_http` 两种传输**无对应 Adapter 类** | M4-01~M4-03（§19 未勾选，与代码一致） |
 | [cli/src/program.ts:25-45](file:///d:/Agent/deerflow-local-code/codeL/packages/cli/src/program.ts#L25-L45)、L127-196 | `run` / `session list` / `task list` 全部返回 `status:'skeleton'` 或空数组；`doctor` 的 ripgrep 检查硬编码 `ok:true`、git 检查 `detail:'skipped'`；§17.1 要求 16 个子命令，仅落地 6 个 | M5-13 / M5-14（§19 未勾选，一致） |
@@ -563,6 +566,59 @@ Error: Cannot find module './main.ts' imported from .../apps/renderer/src/main.t
 3. **QQ-0002、QQ-0004(c)(d)** 仍待裁决（均为低成本卫生项）
 4. **B 线（阶段 2）闸门已开**：「verify 未全绿不接新功能卡」的前提已满足，9 处 stub 接真可按 QQ-0006 裁决后的策略启动
 5. 仓库外临时产物清理仍待人工（§13.6 第 5 条，未变化）；`pnpm eval` 现指向 `@shanhai/eval`，M1-34/M2-21/M3-20/M3-21 的复跑入口不变
+
+### 15. B 线首批：QQ-0006 执行——两处「静默假实现」接真（`B-01`，2026-09-27）
+
+> **裁决**：QQ-0006 = (a)+(b)+(c) 全部采纳（用户 2026-09-27 批准，`ADR-0018` 登记）。**执行分工**：两个子代理分别负责 retrieval/rg 与 providers/embedding（附行为规格与验证命令），主代理负责裁决登记文档与合并验证；子代理引入的 7 条新增 `noNonNullAssertion` warnings 已当轮清零（维持「新增 lint 噪声当轮清零」纪律）。
+
+#### 15.1 rg 适配器接真（retrieval）
+
+- `ripgrep.ts` 112 → 537 行：真实 `spawn`（无 shell、直连二进制路径）+ `rg --json` NDJSON **流式**解析（`StringDecoder` 增量解码，跨 chunk 残行与被切断的多字节字符不失真；`{bytes: base64}` 文件名形态支持）+ **字节偏移→字符列号换算**（rg 的 `submatches[].start` 是行内 UTF-8 字节偏移，中文行 naive +1 会错 5 列，实测校正）+ 退出码语义（0=有命中 / 1=无命中正常 / ≥2 抛 `E_RETRIEVAL_INTERNAL` 携 stderr）+ `maxResults` 全局上限达限 `kill()` + `finally` 兜底回收（消费者 `break` 不留僵尸）+ stdout/stderr 并发收集各带 64KiB 上限（防管道写满死锁）
+- `locateRipgrep` 三层定位：env(`SHANHAI_RG_PATH`) → well-known → **PATH 扫描**（按平台 delimiter 切分、剥 Windows 引号条目），激活从未产出的 `'fallback'` 枚举；`minSupportedVersion` 死字段由真实 `rg --version` 探测激活，contracts 补一直缺失的 `RgVersionIncompatibleError`（`E_RG_VERSION_INCOMPATIBLE` 死码转正）
+- `NOOP_RG_ADAPTER_FACTORY` **物理删除**，`RG_ADAPTER_FACTORY` 取代；测试断言模块不再导出任何 `NOOP*` 工厂（占位回归防线）
+- 测试 5 → 54 单元 + 26 集成（新文件 `ripgrep.integration.test.ts`）：**A 组**（11 条）运行时生成严格遵循 rg `--json` 契约的 node 脚本作「假 rg」真实 spawn（Windows 无法无 shell spawn `.cmd`——CVE-2024-27980 限制，故用 node 承载、argv 与真 rg 一致），覆盖 7 字节切片流式、中文列号、退出码 1/2/64、maxResults/break 后**子进程确实终止**；**B 组**（15 条）真 rg 端到端，`describe.skipIf` 无 rg 显式跳过而非假绿，本机 **rg 15.0.0 实际执行**：命中四元组精确对齐、2000 命中 ≈400KB 跨多 chunk 行号严格递增、`-i`/glob/字面量、非法正则、版本下限、PATH fallback 定位结果真实可用
+- **集成测试当场抓到实错**：初版用了 `--case-insensitive` 假 flag（ripgrep 不存在该长选项），mock 单测全放过、真 rg 一跑退出码 2 即炸 → 修正为 `-i`/`--ignore-case` 并补负向断言防回退。「纯 mock 单测无法替代真二进制集成测试」的又一实证（同 §12.3 教训 1 谱系）
+
+#### 15.2 `ApiEmbeddingAdapter` 接真（providers）
+
+- `placeholderVector()` **物理删除**（连同两处调用点）——「所有向量余弦相似度恒 1」的静默假结果源头不复存在
+- transport 契约：`ApiEmbeddingTransportOptions`（`baseUrl`/`apiKey`/`headers`/`fetchImpl`）；**刻意不默认接 undici**——无注入即显式失败，杜绝静默降级；缺 transport 抛 `ConfigInvalidError`（`E_CONFIG_INVALID`，`retryable=false`：装配错误重试无意义，与瞬时故障 `E_PROVIDER_UNAVAILABLE` 语义严格区分）
+- 真实 `POST {baseUrl}/v1/embeddings`：`content-type` + `Bearer` 认证头（与 `OpenAiCompatibleProvider` 同风格）；响应校验（`data.length === batch.length`、按 `index` 排序保序、非数组/非有限数拒绝）；**维度不符抛 `EmbeddingDimMismatchError`，严禁零填充/截断**（§5.6.4 四类禁止行为）；`spec.normalize` 时编码侧 L2 归一化（§5.6.3，cosine ≡ dot）；`maxBatch=100` 串行分批保序；HTTP 状态映射 401/403→auth、429→rate-limited、其余 4xx→bad-request、5xx/网络异常→unavailable（携 cause，§0.4）
+- `createEmbeddingBackend(spec, api?)` 第二参从裸 `fetchImpl` 改为 transport 对象（全仓无其他调用方，已核实）
+- 测试 35 → 54：更新 3 处钉死占位行为的旧用例（**分轨说明**：此改动由裁决驱动——行为规格变了，测试跟随）；新增 14 条正向接真用例（请求形状、归一化数值 `[3,4,0,0]→[0.6,0.8,0,0]`、250 输入→3 次 POST 精确保序、六类错误映射、超长输入零 HTTP 调用）；**QQ-0006(c) 三条红线**：①无 transport 必抛 `ShanhaiError` 且无返回值；②不同输入两两余弦 < 1−1e-9（退回常量向量即炸）；③输出 ≠ `fill(1/√dims)` 旧占位形态
+
+#### 15.3 文档与规格同步
+
+- SPEC **v1.10**：§21.3 新增「embedding 退化向量负向断言」发布红线行；§19 `M2-13`「（部分）」脚注移除（**首个因接真而摘脚注的卡**，ADR-0014 预设的生命周期首次走完）；§20.2 登记 ADR-0018；§21.4 v1.10 变更行。`M0-14`/`M3-02`/`M3-05` 脚注**保留**（二进制三平台放置、local ONNX、生产装配未完成，理由见 ADR-0018「后果」节）
+- ADR-0018 新建（五段式）；QUESTIONS.md QQ-0006 移入已裁决表——**待裁决仅剩 QQ-0002、QQ-0004(c)(d)**
+- 快照 §4 第 1、2 行追加「已消除」注记（审计原文保留，行内追加，不重写历史）
+
+#### 15.4 门禁证据（ADR-0014 纪律：附命令与输出片段）
+
+- `pnpm --config.verify-deps-before-run=false verify` → **`VERIFY_EXIT=0`**（网络注记同 §14.5）
+- lint：`Checked 333 files in 842ms. No fixes applied.` / `Found 12 warnings.`（0 errors，回到基线）
+- test：`Test Files  95 passed (95)` / `Tests  1253 passed | 5 skipped (1258)`（较 DEC-01 净增 92）
+- typecheck：14 个 workspace 项目全 `Done`；boundaries / ci:guard 在 verify 内通过
+- rg 集成 B 组在本机真实执行（rg 15.0.0，非 skip）；`vitest run src/rg` 连跑 3 次无抖动（80/80）
+
+#### 15.5 遗留（诚实记录）
+
+1. **装配缺口**：`RG_ADAPTER_FACTORY` 尚未接入 runtime bootstrap / `grep` 工具（tools-builtin 经 `ctx.services.retrieval.search()` 注入点取 lexical 能力）；embedding transport 尚未从 config（§16.2 Provider 配置）注入——两者均属 M1-21/M6-03 装配范围，**接真能力当前还没有生产调用方**，这是 B 线下一批（装配）或 M5/M6 任务卡的工作
+2. `M0-14`「下载并放置 ripgrep 二进制（三平台）」：本轮网络不可达，`download-binaries.ts` 三平台产物无法实证；`resources/bin` 不存在；当前真实可用依赖 env/well-known/PATH 定位
+3. M3 验收「语义检索命中同义实现」保持未勾选：重测需 transport 装配 + 真实 embedding 后端端到端
+4. local ONNX 通道按裁决留 M6-04（`MockLocalEmbeddingAdapter` 是 §5.8 合法测试基建，不属「假实现」——确定性 hash 语义且不冒充真实能力）
+
+#### 15.6 剩余 7 处 stub 接真清单（B 线后续批次；建议顺序，待用户排序确认）
+
+| # | stub | 位置 | 建议与理由 | 关联卡 |
+|---|---|---|---|---|
+| 1 | `todo_write` 内存 Map | tools-builtin `shell-tools.ts` | **成本最低、收益直接**：接 storage SQLite repository（基建已就绪），进程重启不丢；摘 M1-13/M3-08 脚注 | M1-13 / M3-08 |
+| 2 | NOOP 文件监听 | retrieval `symbol-index.ts` / kernel `agents-loader.ts` | 接 chokidar（§2.5 已裁决；`node-watch` 被否）+ 去抖；摘 M2-10 脚注需实测「500ms 内符号更新」 | M2-10 |
+| 3 | ShadowGit `gc()` | guard `shadow-git.ts` | `ref expire` + `prune` 真实现 + `shaFromId` 校验强化；独立小改动 | M5-01 |
+| 4 | CLI runtime | cli `program.ts` | `run`/`session`/`task` 接 kernel + §17.1 剩余 10 个子命令；工作量较大 | M5-13 / M5-14 |
+| 5 | electron 依赖 + 进程隔离 | desktop | 真实安装 electron（需网络）+ `utilityProcess` 切换（M5-05）；摘 M1-19/M1-21 脚注 | M1-19 / M1-21 |
+| 6 | McpBridge | plugins `mcp-bridge.ts` | `@modelcontextprotocol/sdk` + spawn；stdio/sse/streamable_http 三传输整组 | M4-01~03 |
+| 7 | local ONNX embedding | providers | `onnxruntime-node` + 模型下载器（sha256 校验）；依赖面最大，维持 M6-04 原排期 | M3-02 / M6-04 |
 
 ---
 

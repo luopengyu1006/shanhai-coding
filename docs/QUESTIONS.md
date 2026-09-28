@@ -57,31 +57,6 @@
 
 ---
 
-### QQ-0006 · 两处「假实现」的处置：API Embedding 与 ripgrep 适配器
-
-- 提出时间：2026-09-24
-- 提出时机：执行 `AUDIT-01`
-- 阻塞任务卡：`M3-02` / `M3-04` / `M3-05` / `M2-13` 的验收有效性；§21.3 发布红线（`embedding.prefix_violation` 与向量维度三向校验均依赖真实 embedding）
-
-**问题**
-
-两个被记为 `done` 的能力实际是占位，且**占位方式会静默产出错误结果**（比抛错更危险）：
-
-1. **`ApiEmbeddingAdapter.embed()` 恒返回常量向量**。`packages/providers/src/embedding/prefix.ts:202-203` 即使调用方注入了 `fetchImpl`，实现体仍是 `return inputs.map(() => this.placeholderVector())`（全 `1/√dims`）。后果：所有向量互相余弦相似度为 1，语义检索会**返回一批看起来合理但完全无关的结果**，且不报任何错。同文件 L150 的注释声称「未传 fetch 则抛 unimplemented」，与实现不符。
-2. **`NOOP_RG_ADAPTER_FACTORY.search()` 是空 generator**。`packages/retrieval/src/rg/ripgrep.ts:95-112` 的 `version()` 返回 `'0.0.0-placeholder'`；`locateRipgrep()` 只做路径探测，从不 spawn 子进程。后果：`retrieval_search` 的 lexical 通道恒返回 0 命中，三通道融合实际只剩 syntax 一路。`M0-14` 的验收要点是「三平台可执行」，与此不符。
-
-**需裁决**
-
-- (a) 是现在就接真（`ApiEmbeddingAdapter` 补真实 `fetch`；`RgAdapter` 补 `child_process.spawn` + `--json` 解析），还是先把 §19 中 `M0-14` / `M3-02` 的勾选回退、按里程碑顺序排到 `M6-03` / `M6-04`？
-- (b) 若暂不接真，是否至少把「静默返回占位结果」改为**显式抛错或返回 `degraded` 标记**？`retrieval` 侧已有 `degradationReason: 'backend_unavailable'` 的契约（M3-05 落地），但 embedding 侧没有任何降级信号，调用方无从判断结果是否可信。
-- (c) 是否给这两处加一条 §15.5 风格的**负向断言测试**（「若 embed 返回的所有向量两两余弦相似度均为 1，则测试失败」），防止占位实现被误当成真实能力？
-
-**倾向**：(a) `RgAdapter` 现在就接真（纯 `child_process`，无新依赖，且 lexical 通道是检索的基座）；`ApiEmbeddingAdapter` 的真实 `fetch` 也现在接（`undici` 已在 `providers` 使用），但 **local ONNX 通道按原计划留到 `M6-04`**（需 `onnxruntime-node` + 模型下载器）。(b) 必须加：在未接真之前，占位实现必须抛 `ShanhaiError` 而非返回常量向量，否则违反 §0.4「不得吞异常」的精神。(c) 加，并把该断言写入 §21.3 发布红线。
-
-**2026-09-26 关联更新**：QQ-0003 裁决（ADR-0014）已把 §19 M3 验收「语义检索能命中同义实现」回退为未勾选，并给 `M0-14` / `M2-13` / `M3-05` 等 8 张 stub 卡加「（部分）」脚注——本条的「文档侧诚实化」已部分完成；剩余裁决点是**接真策略本身**（现在接 vs 排期到 M6 + 是否加抛错护栏与负向断言）。
-
----
-
 ## 已裁决
 
 | 编号 | 问题 | 裁决 | ADR |
@@ -94,3 +69,4 @@
 | QQ-0005 | `ALLOWED_DEPS` 与 §3.2 依赖图不一致（含 `telemetry ↔ kernel` 真实循环 / Eval runner 归属 / 入口守卫 Windows 假绿） | **新建顶层 `eval/` workspace 项目**（`@shanhai/eval`）迁移 Eval runner，telemetry 回归 contracts-only；`retrieval → providers`（测试文件）以本地测试替身消除；棘轮基线清零（2026-09-26 实测 `pnpm check:boundaries` 13 → 0，EXIT=0）；§3.2 增补「同层不得互依 + eval 项目边界」规则；入口守卫统一 `isMainModule()` 升级为 §0.1 硬规则 10 子条款（含 Windows 路径形态单测要求） | [ADR-0015](adr/0015-eval-workspace-and-entry-guard.md) |
 | QQ-0007 | `useLiteralKeys`（Biome recommended）与 `noPropertyAccessFromIndexSignature`（tsconfig，ADR-0009 九开关之一）规范性互斥，378 条 info 噪声 | **(a)+(c) 组合**（2026-09-26 裁决）：biome.json 显式 `"useLiteralKeys": "off"`（实测 info 清零、lint 保持 0 errors）；中期对下标访问密集文件（fs-tools 56 处、memory-repository 44 处）渐进以具名 Row 类型替换 `Record<string, unknown>`，棘轮式不回退（kernel 的 `LoosePart` 已示范修法）；**不采纳 (b)**（移除 tsconfig 开关会削弱类型安全下限） | [ADR-0016](adr/0016-use-literal-keys-off.md) |
 | QQ-0008 | `SnapshotPort` 宽版（contracts 现状，多 `list`/`diff`）vs §11.5 窄版；`ShadowGit` 签名漂移（`workspaceRoot` 参数化 + `snapshot()` 返回 `Checkpoint`） | **(a) 回写 SPEC 采纳现状**（2026-09-26 裁决）：§11.5 两个规范块替换为 contracts 现版本；查询面并入端口的依据是 M5-04 验收（时间线 UI + diff 预览）且两后端均非纯占位；唯一权威定义在 `packages/contracts/src/types/snapshot.ts`，双侧修改必须同步；与 QQ-0003、vitest.workspace 漂移合并为同一批 SPEC 回写（v1.9） | [ADR-0017](adr/0017-snapshot-port-wide-version.md) |
+| QQ-0006 | 两处「静默假实现」：`ApiEmbeddingAdapter` 恒返回常量向量（余弦相似度恒 1，语义检索静默产出无关结果）+ `NOOP_RG_ADAPTER_FACTORY` 空 generator（lexical 通道恒 0 命中） | **(a)+(b)+(c) 全部采纳**（2026-09-27 裁决）：两处立即接真（rg 真实 spawn + `--json` NDJSON 流式解析 + PATH 三层定位 + 版本探测；API embedding 真实 `POST /v1/embeddings` + 维度校验抛错不填充 + L2 归一化 + 分批保序；local ONNX 留 M6-04）；占位路径**物理删除**（`placeholderVector` / `NOOP_RG_ADAPTER_FACTORY`），缺 transport 抛 `ConfigInvalidError`（不默认接 undici，杜绝静默降级）；三条负向退化断言入测试 + §21.3 新增「embedding 退化向量」发布红线。SPEC v1.10；`M2-13` 脚注移除，`M0-14`/`M3-02`/`M3-05` 脚注保留（二进制三平台放置、local ONNX、生产装配未完成） | [ADR-0018](adr/0018-eliminate-silent-placeholder-implementations.md) |

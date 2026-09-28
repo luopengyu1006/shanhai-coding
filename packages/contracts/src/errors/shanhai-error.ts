@@ -369,6 +369,12 @@ export const RgNotFoundError = defineError(
   false,
   'ripgrep 未安装',
 );
+export const RgVersionIncompatibleError = defineError(
+  'RgVersionIncompatibleError',
+  'E_RG_VERSION_INCOMPATIBLE',
+  false,
+  'ripgrep 版本过低',
+);
 export const VectorBackendUnavailableError = defineError(
   'VectorBackendUnavailableError',
   'E_VECTOR_BACKEND_UNAVAILABLE',
