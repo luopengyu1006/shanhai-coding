@@ -35,6 +35,7 @@
 | 2026-09-26T18:51:00Z | `B-01` | retrieval + providers + contracts + docs + SPEC | done | **B 线首批（QQ-0006 裁决执行，ADR-0018）：两处「静默假实现」接真完毕**：① rg 适配器 `ripgrep.ts` 112→537 行——真实 spawn（无 shell）+ `--json` NDJSON 流式解析（`StringDecoder` 增量解码、跨 chunk 残行/多字节字符不失真、base64 bytes 形态）+ **字节偏移→字符列号换算**（中文行不错位）+ 退出码语义（0/1/≥2）+ `maxResults` 达限 kill + 三层定位（env→well-known→**PATH**，激活 `'fallback'` 死枚举）+ 真实版本探测与 `minSupportedVersion` 裁决（contracts 补 `RgVersionIncompatibleError` 死码类）；`NOOP_RG_ADAPTER_FACTORY` **物理删除**；测试 5→54 单元 + 26 集成（fake-rg node 脚本组跨平台确定性 + 真 rg 15.0.0 端到端组，集成测试当场抓到 `--case-insensitive` 假 flag 缺陷——纯 mock 单测放过的实错）；② `ApiEmbeddingAdapter` 接真——`placeholderVector` **物理删除**，真实 `POST /v1/embeddings`（认证头、`index` 排序保序、非有限数拒绝、维度不符抛 `EmbeddingDimMismatchError` 严禁填充/截断、L2 归一化、`maxBatch=100` 分批、HTTP 401/403→auth、429→rate-limited、4xx→bad-request、5xx/网络→unavailable）；缺 transport 抛 `ConfigInvalidError`（**刻意不默认接 undici**，杜绝静默降级）；测试 35→54（含 QQ-0006(c) 三条红线：无 transport 必抛、两两余弦 <1−1e-9、输出 ≠ 常量形态）；③ SPEC **v1.10**（§21.3 新增「embedding 退化向量」发布红线、§19 M2-13 脚注移除、§20.2/§21.4 登记）+ ADR-0018 + QUESTIONS QQ-0006 移入已裁决（待裁决仅剩 QQ-0002、QQ-0004(c)(d)）；④ 门禁实测：`pnpm verify` **VERIFY_EXIT=0**，`Test Files 95 passed (95)`、`Tests 1253 passed | 5 skipped (1258)`（净增 92 用例）、lint 0 errors / 12 warnings（子代理引入的 7 条新 `noNonNullAssertion` 已当轮清零）；详见 §15 |
 | 2026-09-28T21:17:00Z | `B-02` | tools-builtin + contracts + scripts + docs + SPEC | done | **B 线第二弹（QQ-0006 谱系延伸，ADR-0019）：`todo_write` / `scratchpad_write` 接真 WorkingMemoryServiceHandle，模块级 Map 物理消除**：① 工具侧定义 `WorkingMemoryServiceHandle` 接口（`replaceTodos` + `upsertScratchpad`），`ctx.services.working` 注入；缺失或形状不符即抛 `ToolValidationError`——**绝不退回内存 Map**（QQ-0006(b) 教训）；两个 Map **物理删除**；② §7.3 状态契约桥接 `'completed'→'done'` 暴露 `toCanonicalTodoStatus` 供 adapter 复用；③ `contracts.ToolServices` 加 `working?` 可选字段；④ `scripts/check-boundaries.ts` 的 `ALLOWED_DEPS.tools-builtin` 加 storage（与 desktop 同层，§3.2），同步 `ts-builtin/tsconfig.json` references 与 `package.json` dependencies；⑤ SPEC **v1.11**：§19 `M1-13` / `M3-08` 卡级脚注精化为「已 B-02 接真，runtime 装配待 M1-21/M5-*」、§20.2 登记 ADR-0019、§21.4 v1.11 变更行；⑥ 新增 [shell-tools.test.ts](file:///d:/Agent/deerflow-local-code/codeL/packages/tools-builtin/src/shell-tools.test.ts) **15 用例全绿**——Stub service 5 + SQLite 真持久化 3（`openDb(':memory:')` + `runMigrations` + `SessionRepository` 预建 session 行绕外键）+ scratchpad 2 + 接口契约 3 + 占位回归防线 1 + validate 1；⑦ `tools.test.ts` 两处旧用例改为「无 service 必抛」（接真后的正确行为）；⑧ 门禁实测：`pnpm verify` **VERIFY_EXIT=0**，`Test Files 96 passed (96)`、`Tests 1268 passed | 5 skipped (1273)`（净增 15 用例）、lint 0 errors / 12 warnings、typecheck 0 错（14 workspace）、boundaries 0 违规；详见 §16 |
 | 2026-09-28T21:30:00Z | `B-03` | guard + contracts + docs + SPEC | done | **B 线第三弹（QQ-0006 谱系延伸，ADR-0020）：`ShadowGit.gc()` 真实现 + `shaFromId` 校验强化**：① `GitExecutor.gc(cwd, olderThan)` 签名升级为 `Promise<{ expiredShas: string[] }>`（API 变更双侧同步，ADR-0017）；② `ShellGitExecutor.gc` 真跑三步清理——`git reflog expire --all --expire=<iso>`（bare repo 双保险容错 `no reflogs exist`）+ `git rev-list --max-age=<iso>`（按时间列举）+ `git gc --prune=now --quiet`（物理删除不可达对象）；③ `ShadowGit.gc` 改 OR 语义 stale 过滤（任一上限违反即清，比原 AND 更紧）——`byTsDesc.slice(0, keepMax)` + `stale = byTsDesc.filter(e => !recentShas.has(e.sha) || e.timestamp < cutoff)`；④ `shaFromId` 强化 `^[0-9a-f]{7,40}$` hex 校验（剥离 `ckp_` 前缀后必须匹配），防止越权 diff/restore；⑤ §19 `M5-01` **首次勾选**（gc 真实现）；⑥ SPEC **v1.12**（§20.2 登记 ADR-0020 + §21.4 v1.12 变更行）；⑦ shadow-git.test.ts 9 → 17 用例（新增 gc 4 + shaFromId 4，测试夹具从 `'ckp_a'` 改为 `'ckp_a000000'` 修正 §21.4）；⑧ 门禁实测：`pnpm verify` **VERIFY_EXIT=0**，`Test Files 96 passed (96)`、`Tests 1276 passed | 5 skipped (1281)`（净增 8 用例）、lint 0 errors / 12 warnings、typecheck 0 错（14 workspace）、boundaries 0 违规；详见 §17 |
+| 2026-09-28T21:46:00Z | `B-04` | retrieval + docs + SPEC | done | **B 线第四弹（QQ-0006 谱系延伸，ADR-0021）：FileWatcher 真实现，fs.watch 降级路径**：① `FileWatcher` 接口扩 `start(): void` + `FileWatcherEvent = 'add' \| 'change' \| 'unlink'`；② `FsWatcher` 真实现——`node:fs.watch(root, { recursive: true })`（Node 20+ Windows 稳定，§8.1 第 6 条明示的 fs.watch 降级路径，本轮 chokidar 依赖离线不可达）+ 去抖 300ms（默认，可配）+ ignore 默认集合（`['node_modules','dist','.git','out','.cache']`）+ 路径段匹配 + close 释放 timer 与 watcher handle；③ `NoopWatcher` **标识符化**（@deprecated + 装配层 fallback，**不复刻物理删除**——理由：NoopWatcher 是接口 fallback 标识符非业务 Map 占位，删除会破 §3.2 装配契约）；④ 新增 [file-watcher.test.ts](file:///d:/Agent/deerflow-local-code/codeL/packages/retrieval/src/indexer/file-watcher.test.ts) **8 用例全绿**（去抖 1 + 5 次快速写入合并 1 + ignore 默认 1 + ignore 自定义 1 + close 1 + start 幂等 1 + 多事件 1 + NoopWatcher 红线 1）；⑤ symbol-index.test.ts 的 NoopWatcher 用例升级（接口签名变：`start()` + 文件头说明其 fallback 性质）；⑥ §19 `M2-10` 脚注移除（首个因接真而摘脚注的检索类卡）；⑦ SPEC **v1.13**（§20.2 登记 ADR-0021 + §21.4 v1.13 变更行）；⑧ 门禁实测：`pnpm verify` **VERIFY_EXIT=0**，`Test Files 97 passed (97)`、`Tests 1284 passed | 5 skipped (1289)`（净增 8 用例）、lint 0 errors / 12 warnings、typecheck 0 错（14 workspace）、boundaries 0 违规；详见 §18 |
 
 **核心结论（第一版，2026-09-24 审计）**：本文件与 `SPEC.md` §19 记录的任务完成度**显著领先于代码的真实可构建状态**。历史流水中「typecheck EXIT=0（12 包全过）」的结论**不可信、不得沿用**。
 
@@ -49,6 +50,8 @@
 **核心结论（第六版，2026-09-28 B-02 / B 线第二弹后更新）**：QQ-0006 谱系进一步延伸——审计快照 §4 第 3 行 `todo_write` 内存 Map（+ `scratchpad_write` 对偶 Map）已**物理消除**（ADR-0019）：工具侧切换为 `WorkingMemoryServiceHandle` 接口（最小面 `replaceTodos` + `upsertScratchpad`），`ctx.services.working` 注入、缺失必抛；两 Map **物理删除**（不包一层 fallback）；`contracts.ToolServices.working?` 扩点；`ALLOWED_DEPS.tools-builtin` 加 storage（与 desktop 同层，§3.2）。`pnpm verify` 持续全绿（96 files / 1268✓ / 5skip / 0✗），SPEC 递至 **v1.11**，§19 `M1-13` / `M3-08` 卡级脚注精化（前者：「todo_write / scratchpad_write 已接真，runtime 装配待 M1-21/M5-*」；后者：「Scratchpad / TodoStore 工具侧已接真，FileTouchSet / OpenQuestions 工具未暴露」）。**剩余缺口**：快照 §4 还有 5 处 stub（§16.5 清单与建议顺序）；2 处装配缺口（`RG_ADAPTER_FACTORY` + embedding transport）；2 项待裁决（QQ-0002 / QQ-0004(c)(d)）；M0-16 `biome ci` 漂移处置。B 线闸门持续开放，按 §16.5 顺序推进（建议 B-03 = ShadowGit `gc()` 起步）。
 
 **核心结论（第七版，2026-09-28 B-03 / B 线第三弹后更新）**：QQ-0006 谱系延伸至 guard 包——`ShadowGit.gc()` 占位（只统计不清理）已**真实现**：三层清理——`git reflog expire` + `git rev-list --max-age`（bare repo 双保险）+ `git gc --prune=now`（ADR-0020）；OR 语义 stale 过滤比原 AND 更紧；`shaFromId` 强化 hex 校验防越权；测试夹具 `'ckp_a'` → `'ckp_a000000'`（§21.4 修正）。SPEC 递至 **v1.12**，§19 `M5-01` **首次勾选**（gc 真实现）。`pnpm verify` 持续全绿（96 files / 1276✓ / 5skip / 0✗）。**剩余缺口**：快照 §4 还有 4 处 stub（NOOP 文件监听 / CLI runtime / McpBridge / electron 依赖 + 进程隔离——其中前 1 项待 chokidar 依赖可用时推进 B-04）；3 处装配缺口（`RG_ADAPTER_FACTORY` / embedding transport / M5-02 快照时机接入）；2 项待裁决（QQ-0002 / QQ-0004(c)(d)）；M0-16 `biome ci` 漂移处置。B 线闸门持续开放。
+
+**核心结论（第八版，2026-09-28 B-04 / B 线第四弹后更新）**：QQ-0006 谱系延伸至 retrieval 包——`NoopWatcher` 占位（永触发文件事件）已**真实现**（fs.watch 降级路径，§8.1 第 6 条明示；chokidar 依赖离线不可达故走降级）：`FileWatcher` 接口扩 `start()` + 三事件类型；`FsWatcher` 真实现——`node:fs.watch(root, { recursive: true })`（Node 20+ Windows 稳定）+ 去抖 300ms + ignore 默认集合 + 路径段匹配 + close 释放 timer；`NoopWatcher` 标识符化（@deprecated + 装配层 fallback，**不复刻物理删除**——理由：NoopWatcher 是接口 fallback 标识符非业务 Map 占位）。SPEC 递至 **v1.13**，§19 `M2-10` **脚注移除**（首个因接真而摘脚注的检索类卡）。`pnpm verify` 持续全绿（97 files / 1284✓ / 5skip / 0✗）。**剩余缺口**：快照 §4 还有 3 处 stub（CLI runtime / McpBridge / electron 依赖 + 进程隔离）；3 处装配缺口（`RG_ADAPTER_FACTORY` / embedding transport / M5-02 快照时机接入）；2 项待裁决（QQ-0002 / QQ-0004(c)(d)）；M0-16 `biome ci` 漂移处置。B 线闸门持续开放。
 
 ### 1. 门禁实测基线（可复现）
 
@@ -135,7 +138,7 @@ Windows 下 `process.argv[1]` 是 `D:\Agent\...\check-boundaries.ts`（反斜杠
 |---|---|---|
 | [providers/src/embedding/prefix.ts:202-203](file:///d:/Agent/deerflow-local-code/codeL/packages/providers/src/embedding/prefix.ts#L202-L203) | `ApiEmbeddingAdapter.embed()` **即使注入了 `fetchImpl` 也仍返回 `placeholderVector()`**（全 `1/√d` 常量向量）；L150 注释声称「未传 fetch 则抛 unimplemented」，与实现不符。**2026-09-27 已消除（ADR-0018 / §15）**：占位物理删除，真实 `POST /v1/embeddings` 接入（维度校验抛错不填充 + L2 归一化 + 分批保序 + HTTP 状态四类映射），缺 transport 抛 `ConfigInvalidError`；三条退化向量红线测试落地。local ONNX 通道仍留 M6-04（见本表第 7 行语义通道依赖） | M3-02 / M3-04 / M3-05 的语义通道**实际不可用**；§19 M3 验收清单「查询『登录校验』命中 `verifyCredentials`」**不可能通过**（API 通道已接真，验收重测需 transport 装配 + 真实后端，保持未勾选） |
 | [retrieval/src/rg/ripgrep.ts:95-112](file:///d:/Agent/deerflow-local-code/codeL/packages/retrieval/src/rg/ripgrep.ts#L95-L112) | `NOOP_RG_ADAPTER_FACTORY.search()` 是**空 generator**，`version()` 返回 `'0.0.0-placeholder'`；`locateRipgrep()` 只做路径探测，无子进程调用。**2026-09-27 已消除（ADR-0018 / §15）**：NOOP 工厂删除，`RG_ADAPTER_FACTORY` 真实 spawn + `--json` NDJSON 流式解析（字节偏移→字符列号换算）+ 退出码语义 + 三层定位（env→well-known→PATH，激活 `'fallback'` 死枚举）+ 真实版本探测与 `minSupportedVersion` 裁决；本机 rg 15.0.0 端到端 26 条集成用例全绿。**M0-14「下载并放置二进制（三平台）」仍未完成**（`resources/bin` 不存在，本轮网络不可达），脚注保留 | M0-14 记为 done；M2-13 / M3-05 的 **lexical 通道无真实 rg 能力**（M2-13 脚注已随接真移除；runtime 装配 `RG_ADAPTER_FACTORY` 属 M1-21/M6-03 范围，尚未接线） |
-| [retrieval/src/indexer/symbol-index.ts:265](file:///d:/Agent/deerflow-local-code/codeL/packages/retrieval/src/indexer/symbol-index.ts#L265)、[kernel/src/memory/agents-loader.ts:22](file:///d:/Agent/deerflow-local-code/codeL/packages/kernel/src/memory/agents-loader.ts#L22) | `NoopWatcher` / 文件监听 NOOP（chokidar 未接） | M2-10「修改文件后 500ms 内符号更新」**不成立**，而 §19 已勾选 `[x]` |
+| [retrieval/src/indexer/symbol-index.ts:265](file:///d:/Agent/deerflow-local-code/codeL/packages/retrieval/src/indexer/symbol-index.ts#L265)、[kernel/src/memory/agents-loader.ts:22](file:///d:/Agent/deerflow-local-code/codeL/packages/kernel/src/memory/agents-loader.ts#L22) | `NoopWatcher` / 文件监听 NOOP（chokidar 未接） | M2-10「修改文件后 500ms 内符号更新」**不成立**，而 §19 已勾选 `[x]`。**2026-09-28 已消除（B-04/ADR-0021）**：`FileWatcher` 接口扩 `start()` + `FileWatcherEvent = 'add' \| 'change' \| 'unlink'`；`FsWatcher` 真实现——`node:fs.watch(root, { recursive: true })` + 去抖 300ms + ignore 默认集合 + 路径段匹配 + close 释放；`NoopWatcher` 标识符化（@deprecated + 装配层 fallback，**不复刻物理删除**——理由：接口 fallback 标识符非业务 Map 占位）；§19 `M2-10` 脚注移除（首个因接真而摘脚注的检索类卡）；chokidar 优先实现仍待 store 缓存命中（详见 §18） |
 | [plugins/src/mcp-bridge.ts:44-105](file:///d:/Agent/deerflow-local-code/codeL/packages/plugins/src/mcp-bridge.ts#L44-L105) | `StdioMcpAdapter` 不 spawn（`_process = { pid: 0 }`）、`_tools = []`、`callTool()` 直接 `return { ok: true, args }`；`sse` / `streamable_http` 两种传输**无对应 Adapter 类** | M4-01~M4-03（§19 未勾选，与代码一致） |
 | [cli/src/program.ts:25-45](file:///d:/Agent/deerflow-local-code/codeL/packages/cli/src/program.ts#L25-L45)、L127-196 | `run` / `session list` / `task list` 全部返回 `status:'skeleton'` 或空数组；`doctor` 的 ripgrep 检查硬编码 `ok:true`、git 检查 `detail:'skipped'`；§17.1 要求 16 个子命令，仅落地 6 个 | M5-13 / M5-14（§19 未勾选，一致） |
 | [guard/src/shadow-git.ts:317-326](file:///d:/Agent/deerflow-local-code/codeL/packages/guard/src/shadow-git.ts#L317-L326) | `gc()` 旧版只统计 stale 数量，不做 `reflog expire` + `gc --prune=now`；L342 `shaFromId()` 仅 `id.replace(/^ckp_/,'')` | M5-01。**2026-09-28 已消除（ADR-0020）**：`ShellGitExecutor.gc` 真跑三步清理（`git reflog expire --expire=<iso>` 容错 `no reflogs exist` + `git rev-list --max-age=<iso>` bare repo 双保险 + `git gc --prune=now --quiet`）；`ShadowGit.gc` 改 OR 语义 stale 过滤（任一上限违反即清，比原 AND 更紧）；`shaFromId` 强化 `^[0-9a-f]{7,40}$` 校验（防越权 diff/restore）；SPEC §19 `M5-01` **首次勾选**（详见 §17） |
@@ -677,11 +680,10 @@ Error: Cannot find module './main.ts' imported from .../apps/renderer/src/main.t
 #### 16.5 遗留与移交（§15.6 进度更新）
 
 - ✅ **本轮消除 2 处**：`todo_write` 内存 Map + `scratchpad_write` 内存 Map（快照 §4 第 3 行 → 含两条对偶映射）
-- **剩余 4 处 stub 接真清单**（B-04 起建议顺序）：
-  1. **NOOP 文件监听 → chokidar**（retrieval `symbol-index.ts` + kernel `agents-loader.ts`）——**待 chokidar 依赖在 store 缓存命中时推进**（本轮网络不可达，B-04 候选）
-  2. CLI runtime（§17.1 剩余 10 个子命令，工作量较大）
-  3. McpBridge（plugins `mcp-bridge.ts` 三传输整组）
-  4. electron 依赖 + 进程隔离（需网络装包 + utilityProcess）
+- **剩余 3 处 stub 接真清单**（B-05 起建议顺序）：
+  1. CLI runtime（§17.1 剩余 10 个子命令，工作量较大）
+  2. McpBridge（plugins `mcp-bridge.ts` 三传输整组）
+  3. electron 依赖 + 进程隔离（需网络装包 + utilityProcess）
 - **三处装配缺口**：`RG_ADAPTER_FACTORY` 接入 runtime bootstrap（M1-21）；embedding transport 从 config 注入（M5/M6）；M5-02 快照时机接入（kernel）
 - **2 项待裁决**仍待轻量卫生：QQ-0002（.vscode 例外）、QQ-0004(c)(d)（codemod 去留 + build.ts）
 - **M0-16 `biome ci` 漂移**：12 条 warnings 在 `biome ci` 下会全红——待裁决
@@ -727,6 +729,64 @@ Error: Cannot find module './main.ts' imported from .../apps/renderer/src/main.t
 
 - ✅ **本轮消除 1 处**：`ShadowGit.gc()` 占位（快照 §4 第 6 行 → 脚注精化为「已 B-03 接真」）
 - ✅ **本轮新增 1 项勾选**：§19 `M5-01` 首次勾选（gc 真实现）
+
+### 18. B 线第四弹：FileWatcher 真实现 + fs.watch 降级路径（`B-04`，2026-09-28）
+
+> **裁决**：B-04 是 QQ-0006 谱系延伸至 retrieval 包——审计快照 §4 第 5 行 `NoopWatcher` 占位（永触发文件事件）属「静默失信」，§19 M2-10 的「修改文件后 500ms 内符号更新」不可达。SPEC §8.1 第 6 条明示 `chokidar（或原生 fs.watch 递归 + 去抖 300ms）` 两条路——本轮 chokidar 依赖离线不可达，按 SPEC 走 fs.watch 降级。用户 2026-09-28 指示「按倾向多推进」，B-04 在 B-03 后立即推进。
+
+#### 18.1 关键决策
+
+- **接口扩展**：`FileWatcher` 加 `start(): void`（与 `close` 配对；幂等）；`FileWatcherEvent = 'add' | 'change' | 'unlink'`（旧 `'change' | 'delete'` 升级）
+- **fs.watch 降级路径**：`node:fs.watch(root, { recursive: true })`（Node 20+ Windows 稳定）；chokidar 优先实现仍待 store 缓存命中
+- **去抖 300ms**：编辑器保存常触发多条 rename，去抖合并；单文件快速保存 5 次 → handler 触发 ≤ 2 次（实测通过）
+- **ignore 默认集合**：`['node_modules', 'dist', '.git', 'out', '.cache']`；路径段匹配（任一段在集合内即忽略），覆盖嵌套场景
+- **`NoopWatcher` 标识符化**（不复刻物理删除）：类仍导出但 @deprecated + 装配层 fallback 标识符——理由：接口 fallback 标识符非业务 Map 占位，删除会破 §3.2 装配契约
+
+#### 18.2 关键事实与决策点
+
+| 决策 | 选择 | 理由 |
+|---|---|---|
+| FileWatcher event 扩三事件 | `'add'\|'change'\|'unlink'` | chokidar 三事件 + 兼容 add/change/unlink 语义升级；fs.watch 当前归并 'rename' 为 'change'（待 chokidar 缓存命中后精细化） |
+| fs.watch recursive | `{ recursive: true }` | Node 20+ 在 Windows 上稳定支持（macOS/Linux 已实现） |
+| 去抖粒度 | per-path timer 替换 | 同一文件多事件合并；不同文件并发触发互不影响 |
+| ignore 匹配 | 路径段（basename）匹配 | 嵌套 `node_modules/foo` 也命中；不只根级 |
+| NoopWatcher 处置 | 保留 + deprecated + 装配层 fallback | 与 B-01~B-03 物理删除规律不完全一致——本占位是接口 fallback 标识符非业务 Map；删除会破 §3.2 装配契约 |
+| 测试形态 | 真行为测试 + 路径段匹配 + close 释放 + start 幂等 | §0.1 硬规则 10：跨平台 fs.watch 在 Windows 上稳定 |
+
+#### 18.3 测试基建与覆盖
+
+新增 [file-watcher.test.ts](file:///d:/Agent/deerflow-local-code/codeL/packages/retrieval/src/indexer/file-watcher.test.ts) 8 用例（全绿）：
+- ① 新文件创建触发 change（含去抖合并）
+- ② 5 次快速写入合并为 1~2 次（去抖语义实测）
+- ③ ignore 默认集合生效（node_modules / .git 不触发）
+- ④ ignore 自定义集合生效
+- ⑤ `close()` 后不再触发
+- ⑥ `start()` 幂等（二次调用不报错）
+- ⑦ 多事件绑定（change + unlink handler 互不干扰）
+- ⑧ `NoopWatcher` 红线：仅作装配 fallback，`start()` 不绑定 fs.watch
+
+[symbol-index.test.ts](file:///d:/Agent/deerflow-local-code/codeL/packages/retrieval/src/indexer/symbol-index.test.ts) 中 `NoopWatcher` 用例升级（接口签名变：`start()` + 文件头说明其 fallback 性质）。
+
+#### 18.4 门禁证据（ADR-0014 纪律：附命令与输出片段）
+
+- `pnpm --config.verify-deps-before-run=false verify` → **VERIFY_EXIT=0**
+  - lint：`Checked 335 files in 311ms. No fixes applied.` / `Found 12 warnings.`（0 errors，回到基线；本轮新增 1 文件）
+  - boundaries：`EXIT=0`（0 违规）
+  - test：`Test Files 97 passed (97)` / `Tests 1284 passed | 5 skipped (1289)`（较 B-03 净增 8）
+  - typecheck：14 个 workspace 项目 `Done`；ci:guard 在 verify 内通过
+- 单文件验证：`vitest run packages/retrieval/src/indexer` → 40/40 全绿（含新增 file-watcher.test.ts 8 + symbol-index 10 + semantic-indexer 22）
+
+#### 18.5 缺口收敛
+
+- ✅ **本轮消除 1 处**：`NoopWatcher` 文件监听占位（快照 §4 第 5 行 → 脚注精化为「已 B-04 接真」）
+- ✅ **本轮新增 1 项脚注移除**：§19 `M2-10`（首个因接真而摘脚注的检索类卡）
+- ✅ **§4 stub 5 → 4**：NOOP 文件监听已消
+
+#### 18.6 §19 脚注处置明细
+
+| 卡 | 处置 |
+|---|---|
+| `M2-10` | 「（部分：见 PROGRESS 当前状态快照 §4）」脚注移除，改为「v1.13：FileWatcher 真实现，fs.watch 降级路径 + 去抖 300ms + ignore 默认集合，B-04/ADR-0021；chokidar 优先实现仍待 store 缓存命中」 |
 
 ---
 

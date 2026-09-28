@@ -1,6 +1,6 @@
 # 山海编码 · shanhai-coding
 
-## Agent 系统开发规格说明书（LLM 实施蓝图 v1.12）
+## Agent 系统开发规格说明书（LLM 实施蓝图 v1.13）
 
 > 本文档是 **shanhai-coding** 项目的唯一权威规格来源（Single Source of Truth）。
 > 目标读者：**负责实现的 LLM / AI 编码助手**。
@@ -4395,7 +4395,7 @@ shanhai export-bundle                     导出诊断包
 - [x] `M2-07` 子 Agent 完整实现（派生、预算划拨、并发上限、深度限制、summary 回传、UI 树形展示）· kernel + renderer · M1-12 · 子任务不污染父上下文（断言父 history token 增量 ≤ maxSummaryTokens）
 - [x] `M2-08` `LoopGuard` 六种模式实现（§10.3）· kernel · M1-12 · 每模式独立触发测试
 - [x] `M2-09` tree-sitter 集成（WASM 加载 + 主流语言 grammar：ts/tsx/js/jsx/py/go/rs/java/json/yaml/md/sh/css/html）· retrieval · M0-14 · 符号抽取准确率测试
-- [x] `M2-10` `index_symbol` 构建 + 增量更新 + 文件监听（chokidar + 去抖）· retrieval · M2-09 · 修改文件后 500ms 内符号更新（部分：见 PROGRESS 当前状态快照 §4）
+- [x] `M2-10` `index_symbol` 构建 + 增量更新 + 文件监听（chokidar + 去抖）· retrieval · M2-09 · 修改文件后 500ms 内符号更新（v1.13：FileWatcher 真实现，fs.watch 降级路径 + 去抖 300ms + ignore 默认集合，B-04/ADR-0021；chokidar 优先实现仍待 store 缓存命中）
 - [x] `M2-11` `codeintel_symbols` / `codeintel_definition` / `codeintel_references` 工具 · tools-builtin · M2-10 · 跨文件引用定位正确
 - [x] `M2-12` `codeintel_dependencies` / `codeintel_impact`（import 图 + 传递闭包 + 深度限制）· tools-builtin · M2-10 · 循环依赖不死循环
 - [x] `M2-13` `retrieval_search` 双通道融合（lexical + syntax，RRF）· retrieval · M2-10 · 融合分数与 §8.3 公式一致（v1.10：lexical 通道 rg 适配器已接真并删除 NOOP 占位，「（部分）」脚注移除，ADR-0018）
@@ -4606,6 +4606,7 @@ shanhai export-bundle                     导出诊断包
 | QQ-0006 | 两处「静默假实现」处置：API Embedding 常量向量 + ripgrep 空 generator（比抛错更危险：静默产出错误检索结果） | **(a)+(b)+(c) 全部采纳**：`RgAdapter` 与 `ApiEmbeddingAdapter` 立即接真（local ONNX 留 M6-04）；占位路径物理删除、缺 transport 抛 `ConfigInvalidError`（不默认接 undici，杜绝静默降级）；三条负向退化断言入测试 + §21.3 新增「embedding 退化向量」发布红线。`NOOP_RG_ADAPTER_FACTORY` 删除，`locateRipgrep` 激活 PATH fallback，`E_RG_VERSION_INCOMPATIBLE` 死码补类激活 | 2026-09-27 | [ADR-0018](docs/adr/0018-eliminate-silent-placeholder-implementations.md)（新建） | §21.3（新增红线行）、§19 `M2-13`（脚注移除）；`M0-14`/`M3-02`/`M3-05` 脚注保留（二进制三平台放置、local ONNX、生产装配未完成） |
 | `B-02` 谱系 | `todo_write` / `scratchpad_write` 工具侧模块级 `Map`（进程重启即丢；与 QQ-0006(b) 教训一脉相承） | 工具侧切换为 `WorkingMemoryServiceHandle` 接口（`replaceTodos` + `upsertScratchpad`），`ctx.services.working` 注入、缺失必抛 `ToolValidationError`；两个 Map **物理删除**；§7.3 状态契约桥接 `'completed'→'done'` 暴露 `toCanonicalTodoStatus` 供 adapter 复用；`contracts.ToolServices.working?` 扩点；`ALLOWED_DEPS.tools-builtin` 加 storage（与 desktop 同层）；runtime 装配待 M1-21/M5-* | 2026-09-28 | [ADR-0019](docs/adr/0019-todo-write-scratchpad-write-persistent.md)（新建） | §19 `M1-13` / `M3-08`（脚注精化，详见 §15.6）；§3.2 白名单同步；新增 shell-tools.test.ts 15 用例（Stub + SQLite 真实持久化 + 占位回归防线） |
 | `B-03` 谱系 | `ShadowGit.gc()` 占位（只统计 stale 数量，未触发 reflog expire / gc prune）；`shaFromId` 无 hex 校验 | `GitExecutor.gc(cwd, olderThan)` 签名升级为 `{expiredShas: string[]}`（API 变更双侧同步，ADR-0017）；`ShellGitExecutor.gc` 真跑 `git reflog expire --all --expire=<iso>` + `git rev-list --max-age=<iso>` + `git gc --prune=now --quiet`（三步真清理，bare repo 双保险）；`ShadowGit.gc` 改为 OR 语义 stale 过滤（任一上限违反即清，比原 AND 更紧）；`shaFromId` 校验 `^[0-9a-f]{7,40}$` 防止越权 diff/restore；测试夹具从 `'ckp_a'` 改为 `'ckp_a000000'`（§21.4 修正） | 2026-09-28 | [ADR-0020](docs/adr/0020-shadow-git-gc-and-sha-validation.md)（新建） | §19 `M5-01`（首次勾选）；§11.5 `GitExecutor.gc` 契约；shadow-git.test.ts 9 → 17 用例 |
+| `B-04` 谱系 | `NoopWatcher` 占位（进程内永不触发文件事件，§8.1 / §19 M2-10 的「500ms 内符号更新」不可达） | `FileWatcher` 接口扩 `start(): void` + `FileWatcherEvent = 'add' \| 'change' \| 'unlink'`；`FsWatcher` 真实现（`node:fs.watch(root, { recursive: true })` Node 20+ Windows 稳定 + 去抖 300ms + ignore 默认集合 + 路径段匹配 + close 释放 timer）+ 7 用例真行为测（去抖/ignore/close/idempotent/multi-event）；`NoopWatcher` 标识符化（@deprecated + 装配层 fallback，**不复刻物理删除**——理由：NoopWatcher 是接口 fallback 标识符非业务 Map 占位，删除会破 §3.2 装配契约） | 2026-09-28 | [ADR-0021](docs/adr/0021-file-watcher-real-implementation.md)（新建） | §19 `M2-10`（脚注移除）；§8.1 第 6 条 chokidar 优先 + fs.watch 降级路径明示生效；file-watcher.test.ts 新增 8 用例 |
 
 ### 20.3 未决事项（需人类裁决后写入 ADR）
 
@@ -4710,6 +4711,7 @@ shanhai export-bundle                     导出诊断包
 | v1.10 | 2026-09-27 | 执行 QQ-0006 裁决（(a)+(b)+(c) 全部采纳，ADR-0018）：①§21.3 新增发布红线「embedding 退化向量负向断言」（不同输入两两余弦相似度恒 ≈1 → 立即阻断）；②§19 `M2-13` 的「（部分）」脚注移除（lexical 通道 rg 适配器接真、`NOOP_RG_ADAPTER_FACTORY` 删除）；③§20.2 登记 ADR-0018。`M0-14`（二进制三平台放置）、`M3-02`/`M3-05`（local ONNX 通道 + 生产装配）脚注保留，M3「语义检索命中同义实现」验收保持未勾选 |
 | v1.11 | 2026-09-28 | B-02 谱系接真（ADR-0019，QQ-0006 教训延伸）：①`todo_write` / `scratchpad_write` 从模块级 Map 切到 `WorkingMemoryServiceHandle` 注入，两个 Map **物理删除**（与 QQ-0006(b) 同型「沉默退化」错误）；③`contracts.ToolServices.working?` 扩点；④`scripts/check-boundaries.ts` 的 `ALLOWED_DEPS.tools-builtin` 加 storage（与 desktop 同层，§3.2），同步 `tsconfig.json` references 与 `package.json` dependencies；⑤§19 `M1-13`（卡级脚注精化为"todo_write / scratchpad_write 已接真，runtime 装配待 M1-21/M5-*"）与 `M3-08`（精化为"Scratchpad / TodoStore 已接真，FileTouchSet / OpenQuestions 工具未暴露"）；⑥§20.2 登记 ADR-0019；⑦新增 `packages/tools-builtin/src/shell-tools.test.ts` 15 用例（Stub service 5 + SQLite 真持久化 3 + scratchpad 2 + getWorkingMemoryService 3 + 占位回归防线 1 + validate 1）；⑧`tools.test.ts` 中 todo_write / scratchpad_write 用例改为"无 service 必抛"（接真后的正确行为） |
 | v1.12 | 2026-09-28 | B-03 谱系接真（ADR-0020）：①`GitExecutor.gc` 签名升级 `{expiredShas}`（API 变更双侧同步，ADR-0017）；②`ShellGitExecutor.gc` 真实现 `git reflog expire --expire=<iso>` + `git rev-list --max-age=<iso>`（bare repo 双保险）+ `git gc --prune=now --quiet` 三步真清理；③`ShadowGit.gc` 改 OR 语义 stale 过滤（任一上限违反即清，比原 AND 更紧）；④`shaFromId` 强化 `^[0-9a-f]{7,40}$` hex 校验，防止越权 diff/restore；⑤§19 `M5-01` 首次勾选（gc 真实现）；⑥§20.2 登记 ADR-0020；⑦shadow-git.test.ts 9 → 17 用例（新增 gc 4 + shaFromId 4）；⑧测试夹具从 `'ckp_a'` 改为 `'ckp_a000000'`（§21.4 修正：断言与真实语义矛盾时改测试并写明理由） |
+| v1.13 | 2026-09-28 | B-04 谱系接真（ADR-0021）：①`FileWatcher` 接口扩 `start(): void` + `FileWatcherEvent = 'add' \| 'change' \| 'unlink'`；②`FsWatcher` 真实现——`node:fs.watch(root, { recursive: true })`（Node 20+ Windows 稳定，§8.1 第 6 条明示的 fs.watch 降级路径，本轮 chokidar 依赖离线不可达）+ 去抖 300ms（默认，可配）+ ignore 默认集合（`['node_modules','dist','.git','out','.cache']`）+ 路径段匹配（路径任一段在 ignore 集合内即忽略）+ close 释放 timer 与 watcher handle；③`NoopWatcher` 标识符化（@deprecated + 装配层 fallback，**不复刻物理删除**——理由：NoopWatcher 是接口 fallback 标识符非业务 Map 占位）；④新增 [file-watcher.test.ts](file:///d:/Agent/deerflow-local-code/codeL/packages/retrieval/src/indexer/file-watcher.test.ts) 8 用例真行为测（去抖/ignore/close/idempotent/multi-event + NoopWatcher 红线）；⑤symbol-index.test.ts 中 NoopWatcher 用例升级（接口签名变）；⑥§19 `M2-10` 脚注移除（首个因接真而摘脚注的检索类卡）；⑦§20.2 登记 ADR-0021；⑧§21.4 v1.13 完整变更行 |
 
 ---
 

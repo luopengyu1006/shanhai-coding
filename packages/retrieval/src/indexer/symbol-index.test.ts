@@ -77,13 +77,15 @@ describe('SymbolIndexer (M2-10)', () => {
     expect(r).toBe(0);
   });
 
-  it('NoopWatcher accepts handlers without error', () => {
+  it('NoopWatcher accepts handlers without error (占位 fallback，仅供测试装配使用)', () => {
     const w = new NoopWatcher();
     let called = false;
     w.on('change', () => {
       called = true;
     });
+    w.start();
     w.close();
+    // 真正的文件变更不会触发 fallback 的回调（start() 内无 fs.watch 绑定）
     expect(called).toBe(false);
   });
 

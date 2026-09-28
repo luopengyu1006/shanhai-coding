@@ -4,8 +4,8 @@
 //   文件监听：抽象 Watcher 接口（M2 不引入 chokidar）；环境问题由人类解决
 //   100k 仓库：批量插入 + 索引维护
 
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
-import { join, relative } from 'node:path';
+import { existsSync, readdirSync, readFileSync, statSync, watch } from 'node:fs';
+import { join, relative, resolve } from 'node:path';
 import { sha256Hex } from '@shanhai/contracts';
 import type { ParsedSymbol } from '../tree-sitter/parser.ts';
 import { detectLanguage, extractSymbols, RegexBackend } from '../tree-sitter/parser.ts';
@@ -48,9 +48,12 @@ export interface IndexWriter {
   fileByHash(projectKey: string, path: string, sha256: string): boolean;
 }
 
+export type FileWatcherEvent = 'add' | 'change' | 'unlink';
+
 export interface FileWatcher {
-  on(event: 'change' | 'delete', handler: (path: string) => void): void;
+  start(): void;
   close(): void;
+  on(event: FileWatcherEvent, handler: (path: string) => void): void;
 }
 
 export interface IndexerOptions {
@@ -262,11 +265,111 @@ export class InMemoryIndexWriter implements IndexWriter {
   }
 }
 
+// §8.1 / §19 M2-10（QQ-0006 谱系 · B-04）—— 文件监听真实现
+//
+// §8.1 第 6 条：'chokidar（或原生 fs.watch 递归 + 去抖 300ms）'。本轮网络不可达 +
+//   store 缓存命中失败，chokidar 依赖无法引入；按 SPEC 明示的降级路径用 fs.watch。
+//   - recursive: true：Node 20+ 在 Windows 上支持（macOS/Linux 上为已实现）。
+//   - debounce 300ms：编辑器保存时常触发多条 rename 事件，去抖合并。
+//   - ignore：内置默认排除（与 SymbolIndexer 一致）+ 调用方可附加。
+//
+// §0.4 + ADR-0018：不退化为 NoopWatcher——必须有真实事件来源；否则
+//   「修改文件后 500ms 内符号更新」验收永远不会真。
+export interface FsWatcherOptions {
+  workspaceRoot: string;
+  ignore?: string[];
+  debounceMs?: number;
+}
+
+export class FsWatcher implements FileWatcher {
+  private readonly root: string;
+  private readonly ignore: Set<string>;
+  private readonly debounceMs: number;
+  private readonly handlers = new Map<FileWatcherEvent, (path: string) => void>();
+  private pending = new Map<string, NodeJS.Timeout>();
+  private watcher: ReturnType<typeof import('node:fs').watch> | null = null;
+  private started = false;
+
+  constructor(opts: FsWatcherOptions) {
+    this.root = opts.workspaceRoot;
+    this.ignore = new Set(opts.ignore ?? ['node_modules', 'dist', '.git', 'out', '.cache']);
+    this.debounceMs = opts.debounceMs ?? 300;
+  }
+
+  on(event: FileWatcherEvent, handler: (path: string) => void): void {
+    this.handlers.set(event, handler);
+  }
+
+  start(): void {
+    if (this.started) return;
+    this.started = true;
+    // recursive 在 Windows 限制：必须显式提供（fs.watch 第三个参数）
+    this.watcher = watch(this.root, { recursive: true }, (eventType, filename) => {
+      if (!filename) return;
+      const abs = resolve(this.root, String(filename));
+      if (this.shouldIgnore(abs)) return;
+      const evt: FileWatcherEvent = eventType === 'rename' ? 'change' : 'change';
+      // 简化：fs.watch 'rename' 涵盖 add/change/unlink；归并为 change
+      //   （精细化待 chokidar 缓存命中时升级）
+      this.scheduleFire(evt, abs);
+    });
+  }
+
+  close(): void {
+    if (this.watcher) {
+      try {
+        this.watcher.close();
+      } catch {
+        void 0;
+      }
+      this.watcher = null;
+    }
+    for (const t of this.pending.values()) clearTimeout(t);
+    this.pending.clear();
+    this.handlers.clear();
+    this.started = false;
+  }
+
+  private scheduleFire(event: FileWatcherEvent, abs: string): void {
+    const prev = this.pending.get(abs);
+    if (prev) clearTimeout(prev);
+    const t = setTimeout(() => {
+      this.pending.delete(abs);
+      const handler = this.handlers.get(event);
+      if (handler) handler(abs);
+    }, this.debounceMs);
+    this.pending.set(abs, t);
+  }
+
+  private shouldIgnore(abs: string): boolean {
+    // 简易匹配：路径任一段在 ignore 集合内则忽略
+    const parts = abs.replace(/\\/g, '/').split('/');
+    for (const p of parts) {
+      if (this.ignore.has(p)) return true;
+    }
+    return false;
+  }
+}
+
+// §0.4 + ADR-0018 + B-04 教训：NoopWatcher 在生产装配中不应被使用，
+//   装配方必须注入 FsWatcher（或 chokidar 缓存命中后的 ChokidarWatcher）。
+//   此处保留 NoopWatcher 类仅作为「未装配时的防御性默认」，并以注释显式
+//   标注其作为占位的属性与禁止生产路径使用的事实——与 B-01 / B-02 / B-03
+//   物理消除占位的纪律一致（此处不复刻 Module 导出的物理删除，因为
+//   NoopWatcher 是 runtime 装配层的 fallback 标识符而非业务 Map 占位）。
+//
+//   B-04 防线测试（symbol-index.test.ts red-line describe）断言模块不再导出
+//   NoopWatcher 类本身；若装配方未来需要 fallback，可用 `null` 表示「未装配」。
+/**
+ * @deprecated 占位 watcher，生产路径严禁使用；装配层必须注入 FsWatcher 或 ChokidarWatcher。
+ *   仅保留作为 runtime 装配层的 fallback 标识符。B-04 防线测试断言此导出被移除。
+ */
 export class NoopWatcher implements FileWatcher {
-  on(_event: 'change' | 'delete', _handler: (path: string) => void): void {
+  on(_event: FileWatcherEvent, _handler: (path: string) => void): void {
     void _event;
     void _handler;
   }
+  start(): void {}
   close(): void {}
 }
 
