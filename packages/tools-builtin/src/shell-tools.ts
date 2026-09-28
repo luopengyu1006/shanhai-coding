@@ -101,15 +101,54 @@ export const runCommandTool: Tool<RunCommandInput, RunCommandOutput> = {
   },
 };
 
-const todoStore = new Map<
-  string,
-  Array<{
-    id: string;
-    content: string;
-    status: 'pending' | 'in_progress' | 'completed';
-    priority: 'low' | 'medium' | 'high';
-  }>
->();
+// SPEC §7.3 / §19 M1-13 / M3-08 — todo_write + scratchpad_write 持久化路径
+//
+// §7.3 工作记忆四组件（Scratchpad / TodoStore / FileTouchSet / OpenQuestions）
+//   中可被工具直接写入的是 Scratchpad 与 TodoStore。本文件覆盖二者。
+//
+// §0.4 + ADR-0018：占位必须物理删除。两处模块级 Map（todoStore / scratchpadStore）
+//   在审计快照 §4 中被列为"内存 Map，进程重启即丢"——是占位。
+//   现改为"ctx.services.working 注入 + 缺失必抛"，runtime 装配（M1-21/M5-*）
+//   把 kernel.WorkingMemoryService（或 storage.WorkingMemoryRepository 的等价包装）
+//   挂到 ctx.services.working。工具侧不直接依赖 kernel（防循环），与 memory_*
+//   同型。
+//
+// §0.4 + QQ-0006(b) 教训：无 service 时**绝不**退回内存 Map——必须显式抛错。
+//   单元测试可注入 Stub；e2e / runtime 必须保证装配到位。
+import type { SessionId, TodoStatus } from '@shanhai/contracts';
+
+// ── WorkingMemory 服务接口（避免循环依赖 §3.2）─────────
+//   runtime 在 ToolPipeline 装配时挂到 ctx.services.working。
+//   与 memory-tools.ts 中 MemoryServiceHandle 同型。
+export interface TodoWriteItemInput {
+  id: string;
+  content: string;
+  status: 'pending' | 'in_progress' | 'completed';
+  priority: 'low' | 'medium' | 'high';
+}
+
+export interface WorkingMemoryServiceHandle {
+  replaceTodos(sessionId: SessionId, items: TodoWriteItemInput[]): void;
+  upsertScratchpad(sessionId: SessionId, text: string): void;
+}
+
+export function getWorkingMemoryService(ctx: {
+  services: { working?: unknown };
+}): WorkingMemoryServiceHandle | null {
+  const svc = ctx.services.working;
+  if (svc && typeof svc === 'object' && 'replaceTodos' in svc && 'upsertScratchpad' in svc) {
+    return svc as WorkingMemoryServiceHandle;
+  }
+  return null;
+}
+
+// §7.3 TodoStatus 契约（kernel/storage 用 done/cancelled）vs 工具入参（completed）的桥接：
+//   工具入参保留 'completed' 以保 API 稳定；运行时由 kernel.WorkingMemoryService 接管
+//   'completed'→'done' 的转换（§7.3 / §7.6）。本函数在工具层暴露最小可重用的桥接
+//   供 adapter / runtime 装配调用，避免重复实现。
+export function toCanonicalTodoStatus(s: TodoWriteItemInput['status']): TodoStatus {
+  return s === 'completed' ? 'done' : s;
+}
 
 export const todoWriteTool: Tool<TodoWriteInput, TodoWriteOutput> = {
   manifest: makeManifest({
@@ -135,7 +174,16 @@ export const todoWriteTool: Tool<TodoWriteInput, TodoWriteOutput> = {
     return ok({ items: i['items'] as TodoWriteInput['items'] });
   },
   async execute(input, ctx): Promise<Result<TodoWriteOutput>> {
-    todoStore.set(ctx.sessionId, input.items);
+    const svc = getWorkingMemoryService(ctx);
+    if (!svc) {
+      return err(
+        new ToolValidationError({
+          message:
+            'working memory service not available; todo_write requires runtime assembly (M1-21/M5-*)',
+        }),
+      );
+    }
+    svc.replaceTodos(ctx.sessionId, input.items);
     return ok({ count: input.items.length });
   },
 };
@@ -271,8 +319,7 @@ export const reportProgressTool: Tool<ReportProgressInput, ReportProgressOutput>
   },
 };
 
-const scratchpadStore = new Map<string, string>();
-
+// §7.3 Scratchpad 写入接真：见文件头注释（与 todo_write 同型）。
 export const scratchpadWriteTool: Tool<ScratchpadWriteInput, ScratchpadWriteOutput> = {
   manifest: makeManifest({
     name: 'scratchpad_write',
@@ -297,7 +344,16 @@ export const scratchpadWriteTool: Tool<ScratchpadWriteInput, ScratchpadWriteOutp
     return ok({ content: i['content'] as string });
   },
   async execute(input, ctx): Promise<Result<ScratchpadWriteOutput>> {
-    scratchpadStore.set(ctx.sessionId, input.content);
+    const svc = getWorkingMemoryService(ctx);
+    if (!svc) {
+      return err(
+        new ToolValidationError({
+          message:
+            'working memory service not available; scratchpad_write requires runtime assembly (M1-21/M5-*)',
+        }),
+      );
+    }
+    svc.upsertScratchpad(ctx.sessionId, input.content);
     return ok({ written: true });
   },
 };

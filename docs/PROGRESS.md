@@ -33,6 +33,7 @@
 | 2026-09-25T20:10:00Z | `FIX-15` | tools-builtin + retrieval + desktop + plugins + 全仓 lint | done | **阶段 1（`pnpm verify` 转绿冲刺，boundaries 除外）完成**：① 测试失败 35 → **0**（`Test Files 94 passed`、`Tests 1161✓ / 5skip`）——tools-builtin 7 文件 23 用例（Windows 进程语义系统性根因：spawn 不走 shell 致 ENOENT、`kill('SIGKILL')` 抛 EINVAL 改 `taskkill /pid /t /f`、porcelain v2 解析）、retrieval 6 文件 12 用例（含 3 处测试夹具缺陷分轨处置：rrf 断言方向与 §8.3 公式矛盾等）、desktop `main.test.ts` 以惰性动态 `import('electron')` 恢复收集（30/30）；② `plugins` 首份测试 `plugins.test.ts` 40 用例全绿（§0.1 硬规则 5 补洞，零测试包清零）；③ **lint errors 78 → 0（本仓库第一次）**，零 `biome-ignore`，全部行为保持重构（表驱动、抽函数、`matchAll`；kernel 以 `LoosePart` 具名类型顺带化解 26 条 `useLiteralKeys` info）；④ typecheck 0 错保持、`ci:guard` 绿、`check:boundaries` 维持 13 条棘轮逐位不变（`check-boundaries.ts` 重构未破坏顺序契约，待 QQ-0005(b)）；**`pnpm verify` 第一次真实通过第一步（lint），现停在第二步 boundaries（预期红）**。55 文件 +3660/−2528 另新增 1 测试文件；详见 §13 |
 | 2026-09-26T17:18:00Z | `DEC-01` | eval(新) + telemetry + retrieval + scripts + docs + SPEC | done | **第一批 4 项裁决执行完毕，`pnpm verify` 本仓库历史首次全绿（VERIFY_EXIT=0）**：① QQ-0005(b)→新建顶层 `eval/` workspace 项目（`@shanhai/eval`），`git mv` 迁移 Eval runner 三文件，telemetry 回归 contracts-only；`retrieval → providers`（测试文件）以本地 `DeterministicEmbeddingDouble` 消除；棘轮基线 13 → **0**（`check:boundaries` EXIT=0 首次）；② QQ-0007(a)→biome.json 显式 `"useLiteralKeys": "off"`，378 条 info 实测清零（0 err / 12 warn / 332 files）；③ QQ-0003(A+C)+QQ-0008(a)+vitest.workspace 漂移→**SPEC v1.9** 回写批次（§0.1 硬规则 10 入口守卫子条款、§3.1/§3.2/§3.3、§11.5 宽版两块、§19 前言口径脚注 + 8 张 stub 卡「（部分）」脚注 + M3 验收「语义检索」回退 + M0-04 文字更正、§20.2 登记 4 行、§21.4 补正 v1.7/v1.8 缺失行 + v1.9 行）；④ 新建 **ADR-0014~0017**，QUESTIONS.md 4 项移入已裁决表；⑤ 顺带修复 verify 实测暴露的 1 处测试竞态（`terminal_status detects dead process` 固定 200ms 睡眠 → 确定性轮询，断言语义不变）。最终实测：`Test Files 94 passed (94)`、`Tests 1161 passed | 5 skipped (1166)`；详见 §14 |
 | 2026-09-26T18:51:00Z | `B-01` | retrieval + providers + contracts + docs + SPEC | done | **B 线首批（QQ-0006 裁决执行，ADR-0018）：两处「静默假实现」接真完毕**：① rg 适配器 `ripgrep.ts` 112→537 行——真实 spawn（无 shell）+ `--json` NDJSON 流式解析（`StringDecoder` 增量解码、跨 chunk 残行/多字节字符不失真、base64 bytes 形态）+ **字节偏移→字符列号换算**（中文行不错位）+ 退出码语义（0/1/≥2）+ `maxResults` 达限 kill + 三层定位（env→well-known→**PATH**，激活 `'fallback'` 死枚举）+ 真实版本探测与 `minSupportedVersion` 裁决（contracts 补 `RgVersionIncompatibleError` 死码类）；`NOOP_RG_ADAPTER_FACTORY` **物理删除**；测试 5→54 单元 + 26 集成（fake-rg node 脚本组跨平台确定性 + 真 rg 15.0.0 端到端组，集成测试当场抓到 `--case-insensitive` 假 flag 缺陷——纯 mock 单测放过的实错）；② `ApiEmbeddingAdapter` 接真——`placeholderVector` **物理删除**，真实 `POST /v1/embeddings`（认证头、`index` 排序保序、非有限数拒绝、维度不符抛 `EmbeddingDimMismatchError` 严禁填充/截断、L2 归一化、`maxBatch=100` 分批、HTTP 401/403→auth、429→rate-limited、4xx→bad-request、5xx/网络→unavailable）；缺 transport 抛 `ConfigInvalidError`（**刻意不默认接 undici**，杜绝静默降级）；测试 35→54（含 QQ-0006(c) 三条红线：无 transport 必抛、两两余弦 <1−1e-9、输出 ≠ 常量形态）；③ SPEC **v1.10**（§21.3 新增「embedding 退化向量」发布红线、§19 M2-13 脚注移除、§20.2/§21.4 登记）+ ADR-0018 + QUESTIONS QQ-0006 移入已裁决（待裁决仅剩 QQ-0002、QQ-0004(c)(d)）；④ 门禁实测：`pnpm verify` **VERIFY_EXIT=0**，`Test Files 95 passed (95)`、`Tests 1253 passed | 5 skipped (1258)`（净增 92 用例）、lint 0 errors / 12 warnings（子代理引入的 7 条新 `noNonNullAssertion` 已当轮清零）；详见 §15 |
+| 2026-09-28T21:17:00Z | `B-02` | tools-builtin + contracts + scripts + docs + SPEC | done | **B 线第二弹（QQ-0006 谱系延伸，ADR-0019）：`todo_write` / `scratchpad_write` 接真 WorkingMemoryServiceHandle，模块级 Map 物理消除**：① 工具侧定义 `WorkingMemoryServiceHandle` 接口（`replaceTodos` + `upsertScratchpad`），`ctx.services.working` 注入；缺失或形状不符即抛 `ToolValidationError`——**绝不退回内存 Map**（QQ-0006(b) 教训）；两个 Map **物理删除**；② §7.3 状态契约桥接 `'completed'→'done'` 暴露 `toCanonicalTodoStatus` 供 adapter 复用；③ `contracts.ToolServices` 加 `working?` 可选字段；④ `scripts/check-boundaries.ts` 的 `ALLOWED_DEPS.tools-builtin` 加 storage（与 desktop 同层，§3.2），同步 `ts-builtin/tsconfig.json` references 与 `package.json` dependencies；⑤ SPEC **v1.11**：§19 `M1-13` / `M3-08` 卡级脚注精化为「已 B-02 接真，runtime 装配待 M1-21/M5-*」、§20.2 登记 ADR-0019、§21.4 v1.11 变更行；⑥ 新增 [shell-tools.test.ts](file:///d:/Agent/deerflow-local-code/codeL/packages/tools-builtin/src/shell-tools.test.ts) **15 用例全绿**——Stub service 5 + SQLite 真持久化 3（`openDb(':memory:')` + `runMigrations` + `SessionRepository` 预建 session 行绕外键）+ scratchpad 2 + 接口契约 3 + 占位回归防线 1 + validate 1；⑦ `tools.test.ts` 两处旧用例改为「无 service 必抛」（接真后的正确行为）；⑧ 门禁实测：`pnpm verify` **VERIFY_EXIT=0**，`Test Files 96 passed (96)`、`Tests 1268 passed | 5 skipped (1273)`（净增 15 用例）、lint 0 errors / 12 warnings、typecheck 0 错（14 workspace）、boundaries 0 违规；详见 §16 |
 
 **核心结论（第一版，2026-09-24 审计）**：本文件与 `SPEC.md` §19 记录的任务完成度**显著领先于代码的真实可构建状态**。历史流水中「typecheck EXIT=0（12 包全过）」的结论**不可信、不得沿用**。
 
@@ -43,6 +44,8 @@
 **核心结论（第四版，2026-09-26 DEC-01 / 第一批裁决执行后更新）**：**`pnpm verify` 本仓库历史首次全绿（VERIFY_EXIT=0）**——lint 0 errors（332 files / 12 warnings）、`check:boundaries` 0 违规（棘轮基线 13 → 0 并清零锁定）、`ci:guard` 通过、typecheck 0 错（现 14 个 workspace 项目）、test `94 files / 1161 passed / 5 skipped / 0 failed`。§0.5 DoD 第 1 条**自此可真实达成**：历史勾选按 ADR-0014 口径脚注处理，新工作一律以全绿 DoD 执行。第一批 4 项裁决（QQ-0003 / QQ-0005(b) / QQ-0007 / QQ-0008）已按 ADR-0001 四步流程完整落地：**ADR-0014~0017 新建 + SPEC v1.9 回写 + §20.2 索引 + QUESTIONS.md 移入已裁决表**。剩余缺口收敛为：**3 项待裁决**（QQ-0002、QQ-0004(c)(d)、QQ-0006——后者是 B 线 stub 接真的策略前置）、**9 处功能性 stub 未接真**（B 线/阶段 2 范围，「verify 未全绿不接新功能卡」的闸门已开）、**1 处新发现漂移**（§19 M0-16 要求 CI lint 用 `biome ci`（warn 亦阻断），而 `.github/workflows/ci.yml` 实跑 `pnpm verify`（`biome check`，warn 不失败）——现存 12 条 warnings 在 `biome ci` 下会全红，见 §14.6）。详见 §14。
 
 **核心结论（第五版，2026-09-27 B-01 / B 线首批后更新）**：QQ-0006 裁决（(a)+(b)+(c) 全采，ADR-0018）已执行——审计快照 §4 九处 stub 中**最危险的两处「静默假结果」已物理消除**：rg 适配器接真（lexical 通道具备真实能力，本机 rg 15.0.0 端到端实测）、API embedding 接真（语义通道 API 路径可用，退化向量红线入 §21.3 发布门禁）。`pnpm verify` 保持全绿（95 files / 1253✓ / 5skip / 0✗），SPEC 递至 **v1.10**，§19 `M2-13` 脚注移除（首个因接真而摘脚注的卡）。**剩余缺口**：快照 §4 还有 7 处 stub（todo_write 内存 Map、ShadowGit gc、NOOP 文件监听、McpBridge、CLI runtime、electron 依赖/进程隔离、local ONNX embedding——清单与建议顺序见 §15.6）；两处**装配缺口**（`RG_ADAPTER_FACTORY` 与 embedding transport 尚未接入 runtime bootstrap / `grep` 工具，属 M1-21/M6-03 范围）；待裁决仅剩 QQ-0002、QQ-0004(c)(d) 两项轻量卫生项 + M0-16 `biome ci` 漂移处置。B 线闸门持续开放，按 §15.6 顺序推进。
+
+**核心结论（第六版，2026-09-28 B-02 / B 线第二弹后更新）**：QQ-0006 谱系进一步延伸——审计快照 §4 第 3 行 `todo_write` 内存 Map（+ `scratchpad_write` 对偶 Map）已**物理消除**（ADR-0019）：工具侧切换为 `WorkingMemoryServiceHandle` 接口（最小面 `replaceTodos` + `upsertScratchpad`），`ctx.services.working` 注入、缺失必抛；两 Map **物理删除**（不包一层 fallback）；`contracts.ToolServices.working?` 扩点；`ALLOWED_DEPS.tools-builtin` 加 storage（与 desktop 同层，§3.2）。`pnpm verify` 持续全绿（96 files / 1268✓ / 5skip / 0✗），SPEC 递至 **v1.11**，§19 `M1-13` / `M3-08` 卡级脚注精化（前者：「todo_write / scratchpad_write 已接真，runtime 装配待 M1-21/M5-*」；后者：「Scratchpad / TodoStore 工具侧已接真，FileTouchSet / OpenQuestions 工具未暴露」）。**剩余缺口**：快照 §4 还有 5 处 stub（§16.5 清单与建议顺序）；2 处装配缺口（`RG_ADAPTER_FACTORY` + embedding transport）；2 项待裁决（QQ-0002 / QQ-0004(c)(d)）；M0-16 `biome ci` 漂移处置。B 线闸门持续开放，按 §16.5 顺序推进（建议 B-03 = ShadowGit `gc()` 起步）。
 
 ### 1. 门禁实测基线（可复现）
 
@@ -133,7 +136,7 @@ Windows 下 `process.argv[1]` 是 `D:\Agent\...\check-boundaries.ts`（反斜杠
 | [plugins/src/mcp-bridge.ts:44-105](file:///d:/Agent/deerflow-local-code/codeL/packages/plugins/src/mcp-bridge.ts#L44-L105) | `StdioMcpAdapter` 不 spawn（`_process = { pid: 0 }`）、`_tools = []`、`callTool()` 直接 `return { ok: true, args }`；`sse` / `streamable_http` 两种传输**无对应 Adapter 类** | M4-01~M4-03（§19 未勾选，与代码一致） |
 | [cli/src/program.ts:25-45](file:///d:/Agent/deerflow-local-code/codeL/packages/cli/src/program.ts#L25-L45)、L127-196 | `run` / `session list` / `task list` 全部返回 `status:'skeleton'` 或空数组；`doctor` 的 ripgrep 检查硬编码 `ok:true`、git 检查 `detail:'skipped'`；§17.1 要求 16 个子命令，仅落地 6 个 | M5-13 / M5-14（§19 未勾选，一致） |
 | [guard/src/shadow-git.ts:317-326](file:///d:/Agent/deerflow-local-code/codeL/packages/guard/src/shadow-git.ts#L317-L326) | `gc()` 只统计 stale 数量，不做 `ref expire` + `prune`；L342 `shaFromId()` 仅 `id.replace(/^ckp_/,'')` | M5-01 |
-| [tools-builtin/src/shell-tools.ts:104](file:///d:/Agent/deerflow-local-code/codeL/packages/tools-builtin/src/shell-tools.ts#L104) | `todo_write` 状态存在**模块级内存 `Map`**，未接 storage 的 TodoStore，进程重启即丢 | M1-13 / M3-08 |
+| [tools-builtin/src/shell-tools.ts:104](file:///d:/Agent/deerflow-local-code/codeL/packages/tools-builtin/src/shell-tools.ts#L104) | `todo_write` 状态存在**模块级内存 `Map`**；同文件 274 行 `scratchpad_write` 同样 Map 占位。两者均**进程重启即丢** | M1-13 / M3-08。**2026-09-28 已消除（ADR-0019）**：两 Map **物理删除**；工具侧切换为 `WorkingMemoryServiceHandle` 接口（`replaceTodos` + `upsertScratchpad`），`ctx.services.working` 注入、缺失必抛 `ToolValidationError`；`contracts.ToolServices.working?` 扩点；`ALLOWED_DEPS.tools-builtin` 加 storage（与 desktop 同层）；runtime 装配仍待 M1-21/M5-*——SPEC §19 `M1-13` / `M3-08` 卡级脚注已精化为「已接真，runtime 装配待 M1-21/M5-*」（详见 §16） |
 | [desktop/src/main/main.ts:112](file:///d:/Agent/deerflow-local-code/codeL/packages/desktop/src/main/main.ts#L112) | 注释「utilityProcess 模式在 M5-05 切；先复用同进程 quick start」→ §2.2 / §11.7 要求的**进程隔离尚未落地**；`UTILITY_PROCESS_DEFAULT_OPTIONS` 已定义但无使用方 | M1-19 / M1-21（§19 已勾选） |
 | `desktop` 全包 | **`electron` 不在任何 `package.json` 依赖里**，靠手写 `main/electron-ambient.d.ts` 顶替；[main.ts:18-29](file:///d:/Agent/deerflow-local-code/codeL/packages/desktop/src/main/main.ts#L18-L29) 把 `CONTENT_SECURITY_POLICY` / `DEFAULT_ALLOWED_EXTERNAL_DOMAINS` / `isAllowedExternalUrl` / `SECURITY_PRESET_WEB_PREFERENCES` 四个 `window-security.ts` 的符号误从 `'electron'` 导入 → 该文件 9 个错误 | M1-19（§19 已勾选） |
 
@@ -619,6 +622,68 @@ Error: Cannot find module './main.ts' imported from .../apps/renderer/src/main.t
 | 5 | electron 依赖 + 进程隔离 | desktop | 真实安装 electron（需网络）+ `utilityProcess` 切换（M5-05）；摘 M1-19/M1-21 脚注 | M1-19 / M1-21 |
 | 6 | McpBridge | plugins `mcp-bridge.ts` | `@modelcontextprotocol/sdk` + spawn；stdio/sse/streamable_http 三传输整组 | M4-01~03 |
 | 7 | local ONNX embedding | providers | `onnxruntime-node` + 模型下载器（sha256 校验）；依赖面最大，维持 M6-04 原排期 | M3-02 / M6-04 |
+
+---
+
+### 16. B 线第二弹：`todo_write` / `scratchpad_write` 接真（`B-02`，2026-09-28）
+
+> **裁决**：B-02 是 QQ-0006 谱系延伸——审计快照 §4 第 3 行 `todo_write` 的模块级 Map 同样属「静默退化」，与 rg/embedding 同性质。用户 2026-09-28 指示「启动 B-02 接真」。**执行模式**：单代理自主完成（任务范围明确、子任务≤3：实现 + 测试 + SPEC/ADR 文档同步，无需子代理拆分）。
+
+#### 16.1 实施策略
+
+不直接 `import` `@shanhai/kernel` 的 `WorkingMemoryService`（§3.2 防循环）——**采用与 `memory_*` 工具同型的接口契约模式**：
+
+- 工具侧导出 `WorkingMemoryServiceHandle`（最小面：`replaceTodos` + `upsertScratchpad`），与 `MemoryServiceHandle` 镜像
+- `ctx.services.working` 注入；缺失或形状不符（缺任一方法）即 `ToolValidationError`
+- runtime 装配（M1-21 / M5-*）负责把 `kernel.WorkingMemoryService` 包成该接口挂上——属后续装配卡，本 ADR 不交付
+- `toCanonicalTodoStatus`（已 export）作为 §7.3 状态契约桥接（`'completed' → 'done'`），供 adapter 复用——保持工具入参 API 稳定不破坏 LLM/前端
+
+#### 16.2 关键事实与决策点
+
+| 决策 | 选择 | 理由 |
+|---|---|---|
+| 占位处理 | **物理删除**两个 Map | 与 QQ-0006(b)/ADR-0018 同型——沉默留下占位尾巴是最大失信；包一层 fallback 不在考虑范围 |
+| 接口命名 | `WorkingMemoryServiceHandle` | 与 `MemoryServiceHandle` 同型；最小面而非全量 WorkingMemoryService 复制（避免接口膨胀） |
+| contracts 扩点 | `ToolServices.working?: unknown` | 可选字段，runtime 装配前其他工具不受影响 |
+| 白名单扩展 | `ALLOWED_DEPS.tools-builtin` 加 storage | §3.2 同层依赖图：tools-builtin 与 desktop 同层；desktop 早已依赖 storage。同步 `tsconfig.json` references + `package.json` dependencies |
+| 状态桥接 | 暴露 `toCanonicalTodoStatus` | API 稳定（`'completed'` 不破坏现有调用方），运行时一次性转换；不重复 `toCanonicalTodoItem` 全量转换（已被放弃） |
+| 契约类型 | `TodoWriteItemInput`（工具入参局部）vs `contracts.TodoItem`（存储侧） | 工具入参保留 `'completed'`；桥接后转 `TodoItem.status: 'done'` |
+
+#### 16.3 测试基建与覆盖
+
+新增 [shell-tools.test.ts](file:///d:/Agent/deerflow-local-code/codeL/packages/tools-builtin/src/shell-tools.test.ts) 15 用例（全绿）：
+
+- **Stub service 形态（5）**：`replaceTodos` 调用、`count` 返回、覆盖式语义（第二次彻底替换前一次）、session 隔离（不同 `sessionId` 互不污染）
+- **SQLite 真持久化（3）**：`openDb(':memory:')` + `runMigrations` + `SessionRepository` 预建 session 行（绕外键约束 `working_memory.session_id REFERENCES session(id)`），验证写入确实落盘 + reloadFromDb 可读 + `completed→done` 桥接
+- **scratchpad_write（2）**：无 service 必抛、Stub service 调用正常
+- **`getWorkingMemoryService` 接口契约（3）**：缺失/形状不符返回 null；正常 handle 返回引用
+- **占位回归防线（1）**：`import * as mod from './shell-tools.ts'` 后断言 `todoStore` / `scratchpadStore` **不在 module 导出**——QQ-0006(b) 教训的契约化
+- **validate（1）**：非数组 items 拒绝
+
+[tools.test.ts](file:///d:/Agent/deerflow-local-code/codeL/packages/tools-builtin/src/tools.test.ts) 中两处旧用例改为「无 service 必抛」（接真后的正确行为；测试与 §0.4 显式失败契约一致）。
+
+#### 16.4 门禁证据（ADR-0014 纪律：附命令与输出片段）
+
+- `pnpm --config.verify-deps-before-run=false verify` → **VERIFY_EXIT=0**
+  - lint：`Checked 334 files in 276ms. No fixes applied.` / `Found 12 warnings.`（0 errors，回到基线）
+  - boundaries：`EXIT=0`（0 违规）
+  - test：`Test Files  96 passed (96)` / `Tests  1268 passed | 5 skipped (1273)`（较 B-01 净增 15）
+  - typecheck：14 个 workspace 项目 `Done`；ci:guard 在 verify 内通过
+- 单文件验证：`vitest run shell-tools.test.ts` → 15/15 全绿；TS-`b -b` 0 错
+
+#### 16.5 遗留与移交（§15.6 进度更新）
+
+- ✅ **本轮消除 2 处**：`todo_write` 内存 Map + `scratchpad_write` 内存 Map（快照 §4 第 3 行 → 含两条对偶映射）
+- **剩余 5 处 stub 接真清单**（建议顺序，B-03 起）：
+  1. ShadowGit `gc()`（独立小改动）
+  2. NOOP 文件监听 → chokidar（摘 M2-10 脚注需实测 500ms 符号更新）
+  3. CLI runtime（§17.1 剩余 10 个子命令，工作量较大）
+  4. McpBridge（plugins `mcp-bridge.ts` 三传输整组）
+  5. electron 依赖 + 进程隔离（需网络装包 + utilityProcess）
+- **两处装配缺口**：`RG_ADAPTER_FACTORY` 接入 runtime bootstrap（M1-21）；embedding transport 从 config 注入（M5/M6）
+- **2 项待裁决**仍待轻量卫生：QQ-0002（.vscode 例外）、QQ-0004(c)(d)（codemod 去留 + build.ts）
+- **M0-16 `biome ci` 漂移**：12 条 warnings 在 `biome ci` 下会全红——待裁决
+- 仓库外临时产物（`..\baseline-wt`、`..\fix15-backup.patch`）仍待手动清理
 
 ---
 

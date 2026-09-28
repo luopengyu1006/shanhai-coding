@@ -18,7 +18,11 @@ const ALLOWED_DEPS: Record<string, readonly string[]> = {
   retrieval: ['contracts', 'storage'],
   providers: ['contracts'],
   plugins: ['contracts'],
-  'tools-builtin': ['contracts', 'guard', 'retrieval'],
+  // §3.2 同层依赖图：tools-builtin 与 desktop 同层（都是面向用户的工具/UI 装配层），
+  //  允许依赖 storage（用于接真 WorkingMemory / EventStore 等持久化基元，
+  //  ADR-0019 接真 todo_write / scratchpad_write 即此例）。
+  // 不允许反向依赖（任何包不得依赖 tools-builtin）；见 ADR-0015 同层规则。
+  'tools-builtin': ['contracts', 'storage', 'guard', 'retrieval'],
   kernel: ['contracts', 'config', 'storage', 'guard', 'providers', 'tools-builtin', 'telemetry'],
   cli: ['contracts', 'kernel'],
   desktop: ['contracts', 'storage', 'guard', 'kernel', 'tools-builtin'],

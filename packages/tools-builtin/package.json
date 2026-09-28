@@ -18,6 +18,7 @@
   "dependencies": {
     "@shanhai/contracts": "workspace:*",
     "@shanhai/guard": "workspace:*",
-    "@shanhai/retrieval": "workspace:*"
+    "@shanhai/retrieval": "workspace:*",
+    "@shanhai/storage": "workspace:*"
   }
 }

@@ -142,6 +142,10 @@ export interface ToolServices {
   retrieval: unknown;
   indexer?: unknown;
   memory: unknown;
+  // §7.3 工作记忆四组件（Scratchpad / TodoStore / FileTouchSet / OpenQuestions）
+  //   中可被工具直接写入的是 Scratchpad 与 TodoStore。
+  //   B-02（ADR-0019）接真后挂入；runtime 装配（M1-21/M5-*）负责解析类型。
+  working?: unknown;
   shadowGit: unknown;
   snapshot: unknown;
   shell: unknown;

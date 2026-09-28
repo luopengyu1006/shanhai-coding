@@ -161,15 +161,16 @@ describe('M1 core tools', () => {
     if (r.ok) expect(r.value.stdout).toMatch(/^v\d/);
   });
 
-  it('todo_write stores and reports count', async () => {
+  it('todo_write returns err when working-memory service is not assembled (B-02)', async () => {
     const { ctx } = makeCtx(dir);
     const r = await runTool(
       todoWriteTool,
       { items: [{ id: '1', content: 'a', status: 'pending', priority: 'high' }] },
       ctx,
     );
-    expect(r.ok).toBe(true);
-    if (r.ok) expect(r.value.count).toBe(1);
+    // B-02 接真后必须显式抛错（QQ-0006(b) · §0.4），不再静默写内存 Map
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.error.message).toMatch(/working memory service not available/);
   });
 
   it('finish_run returns the status', async () => {
@@ -177,10 +178,11 @@ describe('M1 core tools', () => {
     expect(r.ok).toBe(true);
   });
 
-  it('scratchpad_write stores content', async () => {
+  it('scratchpad_write returns err when working-memory service is not assembled (B-02)', async () => {
     const { ctx } = makeCtx(dir);
     const r = await runTool(scratchpadWriteTool, { content: 'tmp' }, ctx);
-    expect(r.ok).toBe(true);
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.error.message).toMatch(/working memory service not available/);
   });
 
   it('report_progress emits via ctx.emit', async () => {

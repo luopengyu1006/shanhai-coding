@@ -1,6 +1,6 @@
 # 山海编码 · shanhai-coding
 
-## Agent 系统开发规格说明书（LLM 实施蓝图 v1.10）
+## Agent 系统开发规格说明书（LLM 实施蓝图 v1.11）
 
 > 本文档是 **shanhai-coding** 项目的唯一权威规格来源（Single Source of Truth）。
 > 目标读者：**负责实现的 LLM / AI 编码助手**。
@@ -4347,7 +4347,7 @@ shanhai export-bundle                     导出诊断包
 - [x] `M1-10` 实现 `ToolRegistry` + `select()` 裁剪算法（§9.2）+ CORE_TOOLS · kernel · M0-07 · 全量 45 工具 mock 下裁剪到预算内
 - [x] `M1-11` 实现工具执行管线：validate → authorize → hooks(before) → execute → hooks(after) → externalize → event · kernel · M1-10 · 各失败路径测试
 - [x] `M1-12` 实现 `Orchestrator` 主循环状态机（§10.1）含并行工具执行 · kernel · M1-11, M1-07 · Mock 场景端到端收敛测试
-- [x] `M1-13` 实现 15 个 M1 核心工具：`read_file` `write_file` `search_replace` `list_dir` `glob` `grep` `file_info` `run_command` `todo_write` `ask_user` `finish_run` `artifact_read` `artifact_list` `report_progress` `scratchpad_write`；本卡同时实现 §11.5 的 `SnapshotPort` 接口与 `FileBackupSnapshotPort`（文件级备份实现），全部写操作工具统一经该端口，`backend='disabled'` 时拒绝裸写 · tools-builtin + guard · M1-11 · 每工具独立单测（含边界：不存在文件、二进制、超大、编码）；写失败后能从备份还原（部分：见 PROGRESS 当前状态快照 §4）
+- [x] `M1-13` 实现 15 个 M1 核心工具：`read_file` `write_file` `search_replace` `list_dir` `glob` `grep` `file_info` `run_command` `todo_write` `ask_user` `finish_run` `artifact_read` `artifact_list` `report_progress` `scratchpad_write`；本卡同时实现 §11.5 的 `SnapshotPort` 接口与 `FileBackupSnapshotPort`（文件级备份实现），全部写操作工具统一经该端口，`backend='disabled'` 时拒绝裸写 · tools-builtin + guard · M1-11 · 每工具独立单测（含边界：不存在文件、二进制、超大、编码）；写失败后能从备份还原（v1.11：`todo_write` / `scratchpad_write` 已 B-02 接真 WorkingMemoryServiceHandle，runtime 装配待 M1-21/M5-*）
 - [x] `M1-14` 实现 `ArtifactStore`（put/get/search/gc + 摘要生成器）· storage · M0-11 · 8KB 阈值触发外部化；摘要符合各工具格式
 - [x] `M1-15` 实现 `Guard.authorize` + 分级审批决策表 + `PermissionRule` 增删查 + 指纹生成 · guard · M0-07 · §11.1 决策表逐格测试
 - [x] `M1-16` 实现路径护栏（realpath 解析、符号链接逃逸、系统保护路径、Windows 盘符归一化）· guard · M1-15 · Windows 与 POSIX 双清单测试
@@ -4429,7 +4429,7 @@ shanhai export-bundle                     导出诊断包
 - [x] `M3-05` `retrieval_search` 三通道融合（加入 semantic，权重可配）· retrieval · M3-04 · 通道命中分布指标可见（部分：见 PROGRESS 当前状态快照 §4）
 - [x] `M3-06` `MemoryService` 骨架 + 三层存储 + Markdown 双写 · kernel · M0-11 · CRUD 与文件同步一致
 - [x] `M3-07` AGENTS.md 体系加载器（根 + rules + 目录级就近懒加载 + knowledge 召回 + 预算裁剪优先级）· kernel · M3-06 · §7.5 六条规则逐条测试
-- [x] `M3-08` 工作记忆四组件（Scratchpad / TodoStore / FileTouchSet / OpenQuestions）+ 注入 · kernel · M3-06 · 压缩后 `PreservedFact` 正确回填（部分：见 PROGRESS 当前状态快照 §4）
+- [x] `M3-08` 工作记忆四组件（Scratchpad / TodoStore / FileTouchSet / OpenQuestions）+ 注入 · kernel · M3-06 · 压缩后 `PreservedFact` 正确回填（v1.11：Scratchpad / TodoStore 工具侧已 B-02 接真；FileTouchSet / OpenQuestions 工具未暴露，kernel 接口完整）
 - [x] `M3-09` 记忆召回（hybrid：向量 0.6 + 关键词 0.3 + 新鲜度/热度 0.1）· kernel · M3-02, M3-06 · 相关性人工抽检 + 单测
 - [x] `M3-10` `MemoryInjector`（确定性排序 + 预算裁剪 + `omittedCount`）· kernel · M3-09 · 同输入两次渲染字节一致（缓存友好）
 - [x] `M3-11` `MemoryExtractor`：用户显式指令 + 纠正检测（classifier 模型）· kernel · M3-06 · 20 条中文/英文样本识别准确率 ≥ 90%
@@ -4604,6 +4604,7 @@ shanhai export-bundle                     导出诊断包
 | QQ-0007 | `useLiteralKeys`（Biome recommended）与 `noPropertyAccessFromIndexSignature`（tsconfig）规范性互斥，378 条 info 噪声 | **(a)+(c) 组合**：biome.json 显式 `"useLiteralKeys": "off"`（实测 info 清零）；中期对下标访问密集文件渐进以具名 Row 类型替换 `Record<string, unknown>`（棘轮式，`LoosePart` 已示范）；不采纳移除 tsconfig 开关（保住 ADR-0009 类型安全下限） | 2026-09-26 | [ADR-0016](docs/adr/0016-use-literal-keys-off.md)（新建） | §3.3（biome.json 规范块 + 说明段） |
 | QQ-0008 | `SnapshotPort` 宽版（contracts 现状）vs §11.5 窄版；`ShadowGit` 签名漂移（`workspaceRoot` 参数化） | **(a) 回写规格采纳现状**：§11.5 两个规范块替换为 contracts 现版本（`SnapshotPort` 含 `list`/`diff` 查询面；`ShadowGit` 的 `diff`/`restore`/`gc` 含 `workspaceRoot`、`snapshot()` 返回 `Checkpoint`）；唯一权威定义在 contracts，双侧修改必须同步 | 2026-09-26 | [ADR-0017](docs/adr/0017-snapshot-port-wide-version.md)（新建） | §11.5（两个规范块 + 实现要点签名说明） |
 | QQ-0006 | 两处「静默假实现」处置：API Embedding 常量向量 + ripgrep 空 generator（比抛错更危险：静默产出错误检索结果） | **(a)+(b)+(c) 全部采纳**：`RgAdapter` 与 `ApiEmbeddingAdapter` 立即接真（local ONNX 留 M6-04）；占位路径物理删除、缺 transport 抛 `ConfigInvalidError`（不默认接 undici，杜绝静默降级）；三条负向退化断言入测试 + §21.3 新增「embedding 退化向量」发布红线。`NOOP_RG_ADAPTER_FACTORY` 删除，`locateRipgrep` 激活 PATH fallback，`E_RG_VERSION_INCOMPATIBLE` 死码补类激活 | 2026-09-27 | [ADR-0018](docs/adr/0018-eliminate-silent-placeholder-implementations.md)（新建） | §21.3（新增红线行）、§19 `M2-13`（脚注移除）；`M0-14`/`M3-02`/`M3-05` 脚注保留（二进制三平台放置、local ONNX、生产装配未完成） |
+| `B-02` 谱系 | `todo_write` / `scratchpad_write` 工具侧模块级 `Map`（进程重启即丢；与 QQ-0006(b) 教训一脉相承） | 工具侧切换为 `WorkingMemoryServiceHandle` 接口（`replaceTodos` + `upsertScratchpad`），`ctx.services.working` 注入、缺失必抛 `ToolValidationError`；两个 Map **物理删除**；§7.3 状态契约桥接 `'completed'→'done'` 暴露 `toCanonicalTodoStatus` 供 adapter 复用；`contracts.ToolServices.working?` 扩点；`ALLOWED_DEPS.tools-builtin` 加 storage（与 desktop 同层）；runtime 装配待 M1-21/M5-* | 2026-09-28 | [ADR-0019](docs/adr/0019-todo-write-scratchpad-write-persistent.md)（新建） | §19 `M1-13` / `M3-08`（脚注精化，详见 §15.6）；§3.2 白名单同步；新增 shell-tools.test.ts 15 用例（Stub + SQLite 真实持久化 + 占位回归防线） |
 
 ### 20.3 未决事项（需人类裁决后写入 ADR）
 
@@ -4706,6 +4707,7 @@ shanhai export-bundle                     导出诊断包
 | v1.7 / v1.8 | （缺失） | **变更行缺失（如实登记，2026-09-26 发现）**：版本号在仓库入库（审计基线 `1f1717c`）之前的修订中已递增至 v1.8，但本表未同步追加对应行；因 SPEC 入库晚于该两次递增，无法从 git 历史还原原始变更内容。本行为 §21.4 纪律的补正登记，此后任何版本递增必须同 commit 追加变更行 |
 | v1.9 | 2026-09-26 | 批量执行四项人类裁决（ADR-0014~0017），与 `pnpm verify` 首次全绿同一变更：①§19 前言新增「勾选口径」与「Eval 载体迁移」两条脚注，8 张 stub 卡（`M0-14`/`M1-13`/`M1-19`/`M1-21`/`M2-10`/`M2-13`/`M3-05`/`M3-08`）追加「（部分：见 PROGRESS 当前状态快照 §4）」脚注，M3 验收「语义检索能命中同义实现」回退为未勾选（QQ-0003 裁决 A+C，ADR-0014）；②Eval runner 迁出 telemetry、进驻新建顶层 `eval/` workspace 项目（`@shanhai/eval`），§0.1 硬规则 10 新增「入口守卫必须走统一 `isMainModule()`」子条款，§3.1 目录树同步（eval/ 增 `src/`、telemetry 去 eval、根 `vitest.workspace.ts` 更正为 `vitest.config.ts` 的 `test.projects`），§3.2 增补「同层不得互依 + eval 项目边界」规则，§19 `M0-04` 卡文字更正（QQ-0005(b) 裁决，ADR-0015；实测 boundaries 13 → 0）；③§3.3 biome.json 规范块显式 `"useLiteralKeys": "off"` 并新增互斥缘由与中期具名 Row 类型棘轮说明（QQ-0007 裁决 (a)+(c)，ADR-0016）；④§11.5 `SnapshotPort` 与 `ShadowGit` 规范块替换为 contracts 现版本（`list`/`diff` 查询面并入端口、`workspaceRoot` 参数化、`snapshot()` 返回 `Checkpoint`），实现要点增签名说明（QQ-0008 裁决 (a)，ADR-0017）；⑤§20.2 登记 ADR-0014~0017 四行；⑥§21.4 补正 v1.7/v1.8 缺失变更行 |
 | v1.10 | 2026-09-27 | 执行 QQ-0006 裁决（(a)+(b)+(c) 全部采纳，ADR-0018）：①§21.3 新增发布红线「embedding 退化向量负向断言」（不同输入两两余弦相似度恒 ≈1 → 立即阻断）；②§19 `M2-13` 的「（部分）」脚注移除（lexical 通道 rg 适配器接真、`NOOP_RG_ADAPTER_FACTORY` 删除）；③§20.2 登记 ADR-0018。`M0-14`（二进制三平台放置）、`M3-02`/`M3-05`（local ONNX 通道 + 生产装配）脚注保留，M3「语义检索命中同义实现」验收保持未勾选 |
+| v1.11 | 2026-09-28 | B-02 谱系接真（ADR-0019，QQ-0006 教训延伸）：①`todo_write` / `scratchpad_write` 从模块级 Map 切到 `WorkingMemoryServiceHandle` 注入，两个 Map **物理删除**（与 QQ-0006(b) 同型「沉默退化」错误）；③`contracts.ToolServices.working?` 扩点；④`scripts/check-boundaries.ts` 的 `ALLOWED_DEPS.tools-builtin` 加 storage（与 desktop 同层，§3.2），同步 `tsconfig.json` references 与 `package.json` dependencies；⑤§19 `M1-13`（卡级脚注精化为"todo_write / scratchpad_write 已接真，runtime 装配待 M1-21/M5-*"）与 `M3-08`（精化为"Scratchpad / TodoStore 已接真，FileTouchSet / OpenQuestions 工具未暴露"）；⑥§20.2 登记 ADR-0019；⑦新增 `packages/tools-builtin/src/shell-tools.test.ts` 15 用例（Stub service 5 + SQLite 真持久化 3 + scratchpad 2 + getWorkingMemoryService 3 + 占位回归防线 1 + validate 1）；⑧`tools.test.ts` 中 todo_write / scratchpad_write 用例改为"无 service 必抛"（接真后的正确行为） |
 
 ---
 
