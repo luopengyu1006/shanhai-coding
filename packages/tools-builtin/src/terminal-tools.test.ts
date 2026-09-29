@@ -9,6 +9,21 @@ import {
   terminalStatusTool,
 } from './terminal-tools.ts';
 
+// 通用等待 helper：按 intervalMs 轮询 cond()，超时 timeoutMs 抛错。
+//   替代固定 setTimeout sleep，避免 CI 并行负载下偶发 flaky。
+async function waitFor(
+  cond: () => Promise<boolean> | boolean,
+  opts: { timeoutMs: number; intervalMs?: number },
+): Promise<void> {
+  const interval = opts.intervalMs ?? 50;
+  const deadline = Date.now() + opts.timeoutMs;
+  while (Date.now() < deadline) {
+    if (await cond()) return;
+    await new Promise((r) => setTimeout(r, interval));
+  }
+  throw new Error(`waitFor timeout after ${opts.timeoutMs}ms`);
+}
+
 function ctx(): ToolExecutionContext {
   const ac = new AbortController();
   return {
@@ -62,7 +77,14 @@ describe('terminal tools (M2-14)', () => {
     );
     if (!create.ok) throw new Error('create failed');
     const tid = create.value.terminalId;
-    await new Promise((r) => setTimeout(r, 200));
+    // 等到 output 包含 'two' 才读（取代固定 200ms sleep，CI 并行负载下稳定）
+    await waitFor(
+      async () => {
+        const r = await runTool(terminalReadTool, { terminalId: tid }, ctx());
+        return r.ok && r.value.data.includes('two');
+      },
+      { timeoutMs: 5000, intervalMs: 50 },
+    );
     const read = await runTool(terminalReadTool, { terminalId: tid, filter: '^t' }, ctx());
     expect(read.ok).toBe(true);
     if (read.ok) {
@@ -82,7 +104,18 @@ describe('terminal tools (M2-14)', () => {
     );
     if (!create.ok) throw new Error('create failed');
     const tid = create.value.terminalId;
-    await new Promise((r) => setTimeout(r, 200));
+    // 等到 L99 出现（轮询取代固定 200ms sleep，CI 并行负载下也稳定）
+    await waitFor(
+      async () => {
+        const r = await runTool(
+          terminalReadTool,
+          { terminalId: tid, outputPriority: 'bottom' },
+          ctx(),
+        );
+        return r.ok && r.value.data.includes('L99');
+      },
+      { timeoutMs: 5000, intervalMs: 50 },
+    );
     const read = await runTool(
       terminalReadTool,
       { terminalId: tid, outputPriority: 'bottom' },

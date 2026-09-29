@@ -90,6 +90,8 @@ export const readFileTool: Tool<ReadFileInput, ReadFileOutput> = {
     const content = joinLines(text, offset, limit);
     const totalLines = text.split('\n').length;
     const totalBytes = Buffer.byteLength(text, 'utf-8');
+    // 标记该文件已读，后续 write_file 的 read-first 检查可以放行
+    markRead(ctx.sessionId, abs);
     return ok({ content, totalLines, totalBytes });
   },
 };

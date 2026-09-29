@@ -126,7 +126,7 @@ export class Orchestrator {
     void this.deps.snapshotTiming?.onRunStart({
       sessionId: input.sessionId,
       runId,
-      workspaceRoot: input.workspaceRoot ?? '',
+      workspaceRoot: this.getWorkspaceRoot(input),
     });
     this.runLoop(input, runId, ac.signal).catch((e) => {
       this.deps.publish({
@@ -241,7 +241,7 @@ export class Orchestrator {
 
       if (finishReason === 'tool_calls' && toolCalls.length > 0) {
         this.states.set(sessionId, 'tool_execute');
-        await this.executeTools(sessionId, runId, toolCalls, signal, turnIndex);
+        await this.executeTools(input, runId, toolCalls, signal, turnIndex);
         // M5-02：每轮结束调用 periodic 触发（如果满足 N 轮阈值）
         void this.deps.snapshotTiming?.onTurnComplete({
           sessionId,
@@ -425,15 +425,16 @@ export class Orchestrator {
   }
 
   private async executeTools(
-    sessionId: SessionId,
+    input: StartInput,
     runId: RunId,
     calls: ToolCallDraft[],
     signal: AbortSignal,
     _turnIndex: number,
   ): Promise<void> {
+    const workspaceRoot = this.getWorkspaceRoot(input);
     for (const c of calls) {
       if (signal.aborted) break;
-      await this.executeToolCall(sessionId, runId, c, signal);
+      await this.executeToolCall(input.sessionId, runId, c, signal, workspaceRoot);
     }
   }
 
@@ -464,6 +465,7 @@ export class Orchestrator {
     runId: RunId,
     c: ToolCallDraft,
     signal: AbortSignal,
+    workspaceRoot: string,
   ): Promise<void> {
     const tool = this.deps.tools.get(c.name);
     if (!tool) {
@@ -506,7 +508,10 @@ export class Orchestrator {
         sessionId,
         runId,
         toolCallId: tcid,
-        workspaceRoot: '',
+        // P0-3 / ADR-0032：ctx.workspaceRoot 用 start() 时的 workspaceRoot（之前硬编码 ''，
+        //   导致 write_file 等工具有相对路径 resolve 到 process.cwd()，与 read_file
+        //   实际文件路径不一致，read-first 校验误判为「未读」并 deny）。
+        workspaceRoot,
         signal,
         // A-1 / ADR-0022：tools 装配面（retrieval / memory / working / shadowGit 等）
         //   由 OrchestratorDeps.services 注入；runtime（M1-21）保证关键面已挂上。

@@ -33,7 +33,7 @@ import {
   type ProviderConfig,
 } from '@shanhai/contracts';
 import { bootstrapRuntime, type RuntimeHandle } from '@shanhai/kernel';
-import { MockProvider, OpenAiCompatibleProvider } from '@shanhai/providers';
+import { OpenAiCompatibleProvider } from '@shanhai/providers';
 import { closeDb, openDb, SessionRepository } from '@shanhai/storage';
 import {
   configPath,
@@ -70,8 +70,11 @@ async function executeRun(input: {
   format: 'text' | 'json' | 'ndjson' | 'yaml';
   resume: string | null;
   budgetUsd: string | null;
+  // P0-1 / ADR-0032：headless YOLO（§11.2 + §19 M5-15）
+  yolo: boolean;
+  understoodRisks: string[];
 }): Promise<number> {
-  const { prompt, workspace, format, resume, budgetUsd } = input;
+  const { prompt, workspace, format, resume, budgetUsd, yolo, understoodRisks } = input;
   // 路径归一化（bug-3）：--data-dir 在 PowerShell 下可能残留双反斜杠
   const dataDir = normalizeDataDir(input.dataDir);
 
@@ -112,6 +115,15 @@ async function executeRun(input: {
     providers: {
       chat: chatAdapter(provider),
     },
+    // P0-1 / ADR-0032：headless YOLO + 默认 ask → allow_once（详见 runtime-bootstrap.ts 注释）
+    ...(yolo
+      ? {
+          yolo: {
+            enabled: true,
+            understoodRisks,
+          },
+        }
+      : {}),
   });
 
   const sessionId = createSession(rt, safePrompt, workspace);
@@ -308,30 +320,70 @@ function emitSummary(
 
 // ─── provider 选型：profile + env 合并后决定（profile 由 config 走 env 优先级）
 //   真实 provider 链路：profile.apiKey + profile.baseUrl → OpenAiCompatibleProvider
-//   无 apiKey → MockProvider（echo + 提示用户配 OPENAI_API_KEY 或 `shanhai config init`）
+//   无 apiKey → MultiRoundMockProvider（多轮工具调用场景；P0-3 端到端验证）
+//
+// P0-3 / ADR-0032：MultiRoundMockProvider 模拟一个真实 AI 编码任务的最小循环——
+//   轮 1：text 试探 + 调 read_file tool_call（finish='tool_calls'）
+//   轮 2：text + 调 write_file tool_call（finish='tool_calls'）
+//   轮 3：text + finish='stop'
+//   让 shanhai run 在不接真 LLM 时也能跑通「模型 → tool → 模型 → ... → 完成」完整链路。
+//   真 OpenAI 端到端：export OPENAI_API_KEY=sk-... 即可走 OpenAiCompatibleProvider 路径。
+class MultiRoundMockProvider implements ModelProviderLike {
+  private callIndex = 0;
+  async *chatStream(_req: LlmRequest): AsyncIterable<LlmStreamChunk> {
+    const round = this.callIndex;
+    this.callIndex += 1;
+    if (round === 0) {
+      // 轮 1：text + 调 read_file
+      yield { type: 'text_delta', text: 'I will read the file first.\n' };
+      yield {
+        type: 'tool_call_delta',
+        index: 0,
+        id: 'call_read_1' as never,
+        name: 'read_file',
+        argsJsonFragment: JSON.stringify({ path: 'src/example.ts' }),
+      };
+      yield { type: 'finish', finishReason: 'tool_calls' };
+    } else if (round === 1) {
+      // 轮 2：text + 调 write_file（拿到 read_file 结果后继续）
+      yield { type: 'text_delta', text: 'Got it. Now I will write the fix.\n' };
+      yield {
+        type: 'tool_call_delta',
+        index: 0,
+        id: 'call_write_1' as never,
+        name: 'write_file',
+        argsJsonFragment: JSON.stringify({
+          path: 'src/example.ts',
+          content: '// fixed by mock round-trip\n',
+        }),
+      };
+      yield { type: 'finish', finishReason: 'tool_calls' };
+    } else {
+      // 轮 3：完成
+      yield { type: 'text_delta', text: 'Done.\n' };
+      yield { type: 'finish', finishReason: 'stop' };
+    }
+  }
+}
+
+// ─── provider 选型：profile + env 合并后决定（profile 由 config 走 env 优先级）
+//   真实 provider 链路：profile.apiKey + profile.baseUrl → OpenAiCompatibleProvider
+//   无 apiKey → MultiRoundMockProvider（多轮工具调用场景；P0-3 端到端验证）
+//
+// P0-3 / ADR-0032：MultiRoundMockProvider 模拟一个真实 AI 编码任务的最小循环——
+//   轮 1：text 试探 + 调 read_file tool_call（finish='tool_calls'）
+//   轮 2：text + 调 write_file tool_call（finish='tool_calls'）
+//   轮 3：text + finish='stop'
+//   让 shanhai run 在不接真 LLM 时也能跑通「模型 → tool → 模型 → ... → 完成」完整链路。
+//   真 OpenAI 端到端：export OPENAI_API_KEY=sk-... 即可走 OpenAiCompatibleProvider 路径。
 function selectProvider(profile: ProfileConfig): { provider: ModelProviderLike; source: string } {
   const model = profile.model;
   const baseUrl = profile.baseUrl;
 
   if (profile.provider === 'mock' || !profile.apiKey) {
     return {
-      provider: new MockProvider({
-        scenario: {
-          id: 'cli-default',
-          modelId: 'mock-cli',
-          steps: [
-            { kind: 'text', text: 'Hello! I am shanhai CLI (mock provider).\n' },
-            {
-              kind: 'text',
-              text:
-                'Set OPENAI_API_KEY env or run `shanhai config init` to use a real LLM.\n' +
-                `Active profile: ${profile.provider} (apiKey=${profile.apiKey === null ? 'none' : 'set'})`,
-            },
-            { kind: 'finish', reason: 'stop' },
-          ],
-        },
-      }),
-      source: `mock (profile.apiKey=${profile.apiKey === null ? 'null' : 'present'})`,
+      provider: new MultiRoundMockProvider(),
+      source: `mock-multi-round (profile.apiKey=${profile.apiKey === null ? 'null' : 'present'})`,
     };
   }
 
@@ -1407,12 +1459,34 @@ const program: CommandSpec[] = [
       '--workspace': { type: 'string', description: '工作区根（默认 cwd）' },
       '--resume': { type: 'string', description: '从历史 session 续跑（待 M5-13.3）' },
       '--budget-usd': { type: 'string', description: '本次 run 美元上限（待 M5-13.3）' },
+      // P0-1 / ADR-0032：headless YOLO 模式（§11.2 规则 5 + §19 M5-15）
+      //   启用后：工作区内 write/execute 静默放行；destructive + workspace-out 仍 ask。
+      //   headless 下 ask → allow_once + stderr 警告（避免模型写文件被卡死）。
+      //   语义与 Cursor --yolo / Claude --dangerously-skip-permissions 同型。
+      '--yolo': {
+        type: 'boolean',
+        description: 'headless YOLO 模式：工作区写/执行静默放行；destructive 仍 ask',
+      },
+      // 显式接受风险清单（多值，逗号分隔）
+      '--yolo-understood-risks': {
+        type: 'string',
+        description: 'YOLO 风险清单（逗号分隔；默认 ["workspace-writes","process-execute"]）',
+      },
     },
     async run(cmd) {
       const format = cmd.globals.format;
       const workspace = (cmd.flags['--workspace'] as string | undefined) ?? cmd.globals.cwd;
       const resume = (cmd.flags['--resume'] as string | undefined) ?? null;
       const budgetUsd = (cmd.flags['--budget-usd'] as string | undefined) ?? null;
+      const yolo = cmd.flags['--yolo'] === true;
+      const yoloRisksRaw = cmd.flags['--yolo-understood-risks'] as string | undefined;
+      const understoodRisks =
+        yoloRisksRaw !== undefined && yoloRisksRaw.length > 0
+          ? yoloRisksRaw
+              .split(',')
+              .map((s) => s.trim())
+              .filter((s) => s.length > 0)
+          : ['workspace-writes', 'process-execute'];
       const prompt = cmd.args.join(' ') || null;
       const dataDir = cmd.globals.dataDir ?? join(workspace, '.shanhai');
 
@@ -1423,6 +1497,8 @@ const program: CommandSpec[] = [
         format,
         resume,
         budgetUsd,
+        yolo,
+        understoodRisks,
       });
     },
   },
