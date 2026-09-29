@@ -86,28 +86,35 @@ export interface BuildServerInput {
   toolDenylist?: string[];
   permissionTierOverride?: PermissionTier;
   transport?: McpTransport;
+  url?: string;
+  headers?: Record<string, string>;
 }
 
 export function buildServerConfig(input: BuildServerInput): McpServerConfig {
-  return {
+  const out: McpServerConfig = {
     id: input.id,
     transport: input.transport ?? 'stdio',
-    ...(input.command.length > 0 ? { command: input.command } : {}),
-    ...(input.args.length > 0 ? { args: input.args } : {}),
-    ...(input.env !== undefined && Object.keys(input.env).length > 0 ? { env: input.env } : {}),
     enabled: input.enabled,
-    ...(input.toolAllowlist !== undefined && input.toolAllowlist.length > 0
-      ? { toolAllowlist: input.toolAllowlist }
-      : {}),
-    ...(input.toolDenylist !== undefined && input.toolDenylist.length > 0
-      ? { toolDenylist: input.toolDenylist }
-      : {}),
-    ...(input.permissionTierOverride !== undefined
-      ? { permissionTierOverride: input.permissionTierOverride }
-      : {}),
     timeoutMs: input.timeoutMs,
     autoApprove: input.autoApprove,
   };
+  if (input.command.length > 0) out.command = input.command;
+  if (input.url !== undefined && input.url.length > 0) out.url = input.url;
+  if (input.args.length > 0) out.args = input.args;
+  if (input.env !== undefined && Object.keys(input.env).length > 0) out.env = input.env;
+  if (input.headers !== undefined && Object.keys(input.headers).length > 0) {
+    out.headers = input.headers;
+  }
+  if (input.toolAllowlist !== undefined && input.toolAllowlist.length > 0) {
+    out.toolAllowlist = input.toolAllowlist;
+  }
+  if (input.toolDenylist !== undefined && input.toolDenylist.length > 0) {
+    out.toolDenylist = input.toolDenylist;
+  }
+  if (input.permissionTierOverride !== undefined) {
+    out.permissionTierOverride = input.permissionTierOverride;
+  }
+  return out;
 }
 
 // ─── 校验 + 标准化（不可信 JSON → 合法 McpConfigFile） ──────────────────
@@ -130,27 +137,48 @@ function normalizeServer(raw: unknown): McpServerConfig | null {
     toolDenylist?: unknown;
     env?: unknown;
     args?: unknown;
+    headers?: unknown;
+    url?: unknown;
   };
   if (typeof o.id !== 'string' || o.id.length === 0) return null;
   const transport = normalizeTransport(o.transport);
-  if (transport !== 'stdio') return null; // H-2 才放开
-  if (typeof o.command !== 'string' || o.command.length === 0) return null;
+  if (!validateTransportRequirements(o, transport)) return null;
   const out: McpServerConfig = {
     id: o.id,
     transport,
-    command: o.command,
     enabled: o.enabled !== false,
     timeoutMs: typeof o.timeoutMs === 'number' && o.timeoutMs > 0 ? o.timeoutMs : 30000,
     autoApprove: o.autoApprove === true,
   };
+  applyOptionalString(out, 'command', o.command);
+  applyOptionalString(out, 'url', o.url);
   attachOptionalStringArray(out, 'args', normalizeStringArray(o.args));
   const env = normalizeEnvMaybe(o.env);
   if (env !== null) out.env = env;
+  const headers = normalizeHeadersMaybe(o.headers);
+  if (headers !== null) out.headers = headers;
   attachOptionalStringArray(out, 'toolAllowlist', normalizeStringArray(o.toolAllowlist));
   attachOptionalStringArray(out, 'toolDenylist', normalizeStringArray(o.toolDenylist));
   const override = normalizePermissionTier(o.permissionTierOverride);
   if (override !== undefined) out.permissionTierOverride = override;
   return out;
+}
+
+function validateTransportRequirements(
+  o: { command?: unknown; url?: unknown },
+  transport: McpTransport,
+): boolean {
+  if (transport === 'stdio') {
+    return typeof o.command === 'string' && o.command.length > 0;
+  }
+  // sse / streamable_http（ADR-0029）需要 url
+  return typeof o.url === 'string' && o.url.length > 0;
+}
+
+function applyOptionalString(out: McpServerConfig, key: 'command' | 'url', raw: unknown): void {
+  if (typeof raw === 'string' && raw.length > 0) {
+    out[key] = raw;
+  }
 }
 
 function normalizeTransport(raw: unknown): McpTransport {
@@ -177,6 +205,16 @@ function normalizeEnvMaybe(raw: unknown): Record<string, string> | null {
   if (raw === undefined) return null;
   if (typeof raw !== 'object' || raw === null) return null;
   return normalizeEnv(raw);
+}
+
+function normalizeHeadersMaybe(raw: unknown): Record<string, string> | null {
+  if (raw === undefined) return null;
+  if (typeof raw !== 'object' || raw === null) return null;
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (typeof v === 'string') out[k] = v;
+  }
+  return Object.keys(out).length > 0 ? out : null;
 }
 
 function normalizePermissionTier(raw: unknown): PermissionTier | undefined {
@@ -207,6 +245,9 @@ export function describeServer(s: McpServerConfig): {
   transport: string;
   command: string;
   args: string[];
+  url: string;
+  headerCount: number;
+  envCount: number;
   enabled: boolean;
   timeoutMs: number;
   autoApprove: boolean;
@@ -219,6 +260,9 @@ export function describeServer(s: McpServerConfig): {
     transport: s.transport,
     command: s.command ?? '(none)',
     args: s.args ?? [],
+    url: s.url ?? '(none)',
+    headerCount: s.headers ? Object.keys(s.headers).length : 0,
+    envCount: s.env ? Object.keys(s.env).length : 0,
     enabled: s.enabled,
     timeoutMs: s.timeoutMs,
     autoApprove: s.autoApprove,

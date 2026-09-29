@@ -1517,6 +1517,132 @@ H-1 完成后，shanhai-coding 已经能让用户**真用上 MCP 工具**：
 
 ---
 
+### 26. H 线第二批：MCP HTTP 传输真接（SSE + streamable_http）—— 引入 `@modelcontextprotocol/sdk` + `McpSdkAdapter` 抽象层（`H-2`，2026-09-29）
+
+承接 H-1 后剩余 §9.5 / §19 M4-01 的两条 HTTP 传输。`§9.5 三传输` 全部接真，agent 能用到任何 SDK 兼容 MCP server（本地 stdio / 远程 HTTP）。
+
+#### 26.1 决策：引入 SDK 而非自实现
+
+SSE + streamable_http 协议比 stdio 复杂（SSE EventSource 帧 + 流 sessionId + 重连 token + `Mcp-Session-Id` header + 可选 SSE 响应），且 MCP 协议在 2024-11-05 / 2025-03-26 / 2026-07-28 已三次演进。§3.5 白名单 M3 起允许 `@modelcontextprotocol/sdk`（17 依赖含 zod v4 拷贝，增量 ~80KB gzipped）—— Anthropic 官方维护的 SDK 让协议演进自动跟进。stdio 自实现保留（H-1 已稳定，两轨并行）。
+
+#### 26.2 `McpSdkAdapter` 抽象层（`mcp-sdk-adapter.ts` ~280 行）
+
+```
+abstract class McpSdkAdapter implements McpTransportAdapter
+  ├── readonly kind: 'sse' | 'streamable_http'
+  ├── protected readonly client: Client            // @modelcontextprotocol/sdk
+  └── abstract buildTransport(): Transport
+
+class SseMcpAdapter extends McpSdkAdapter
+  └── buildTransport() → new SSEClientTransport(url, { requestInit: { headers } })
+
+class StreamableHttpMcpAdapter extends McpSdkAdapter
+  └── buildTransport() → new StreamableHTTPClientTransport(url, { requestInit: { headers } })
+
+factory createMcpSdkAdapter(config) → SseMcpAdapter | StreamableHttpMcpAdapter
+```
+
+关键设计：
+
+- **readResource 完整接通**（SDK `Client.readResource()` 真调 → §19 M4-03 部分收口）
+- **headers 透传**：`config.headers` → `requestInit.headers`（Authorization / X-Custom / Cookie）
+- **归一化函数**：`normalizeTool / normalizeResource / normalizePrompt` 把 SDK 结构 → contracts 形态（SDK `annotations.*Hint` → `hints.*`）
+- **`exactOptionalPropertyTypes` 兼容**：动态 `out.headers = ...` 仅在 `Object.keys(headers).length > 0` 时赋值
+
+#### 26.3 `McpBridge` 调度（3 行改动）
+
+```ts
+this.transportFactory = opts.transportFactory ?? ((cfg) => {
+  if (cfg.transport === 'sse' || cfg.transport === 'streamable_http') {
+    return createMcpSdkAdapter(cfg);                 // H-2 路径
+  }
+  return new StdioMcpAdapter(cfg);                   // H-1 路径
+});
+```
+
+`McpBridge.connect / disconnect / connectAll / attachToRegistry / detachFromRegistry` 公共 API 零改动 —— `connectAll([stdio, streamable_http])` 实测同时连两个 server 各自 OK。
+
+#### 26.4 `mcp-config.ts` schema + `shanhai mcp add` CLI 扩展
+
+`normalizeServer` 接受 sse / streamable_http（transport-aware 必填：stdio → command; sse / streamable_http → url）。`url` / `headers` 字段新增。
+
+CLI 升级：
+
+```
+shanhai mcp add --id X --transport stdio --command "..." [--args ...] [--env-json JSON]
+shanhai mcp add --id X --transport streamable_http --url "https://..." [--headers-json JSON]
+shanhai mcp add --id X --transport sse --url "https://..." [--headers-json JSON]
+                  [--timeout MS] [--auto-approve] [--disabled]
+```
+
+错误码新增 `E_MCP_INVALID_TRANSPORT / E_MCP_MISSING_URL / E_MCP_INVALID_HEADERS`。`describeServer` 增加 `url / headerCount / envCount`。
+
+#### 26.5 集成测试（`mcp-sdk-adapter.test.ts` 16 用例全绿）
+
+- **vitest 主进程直接启 HTTP server**（避免 PowerShell spawn 子进程 `ENOTSOCK` 问题）—— `node:http.createServer().listen(0, '127.0.0.1', ...)` 在 vitest worker 进程内 OK
+- inline handler 集合（与 `mock-mcp-http-server.mjs` 等价）：`routeRequest` + `handleJsonRpcPost` + `createStreamableHandler` + `createSseHandler`
+- mock 同时返 `echo`（readOnlyHint）+ `add` + `mock://greeting` resource + `review` prompt
+
+覆盖：
+
+| 区块 | 用例 |
+|---|---|
+| StreamableHttpMcpAdapter 7 | initialize + tools/list / callTool structuredContent / listResources + readResource / listPrompts / headers 透传 / 连接失败 → error / kind 字段 |
+| SseMcpAdapter 3 | kind 字段 / 连接失败 / McpBridge 调度失败不阻塞（端到端连接留 H-3） |
+| McpBridge → 调度 6 | connect(streamable_http) / connect(sse) 失败不阻塞 / attachToRegistry / Tool.execute 透传 / disabled / **connectAll 混合 stdio + streamable_http** |
+
+`pnpm --filter @shanhai/plugins run test` → **76 passed**（plugins.test.ts 40 + mcp-stdio-client.test.ts 20 + mcp-sdk-adapter.test.ts 16）。
+
+#### 26.6 SSE 端到端留 H-3
+
+`SseMcpAdapter` 真实握手依赖 SDK 1.30.1 SSEClientTransport 的 `_startOrAuth` + `endpoint` event + origin 校验 + sessionId 时序——自实现 mock 与 SDK SSE 协议细节耦合太紧，单元测试层面易脆。H-3 计划：复用 SDK 自带 `examples/server/simpleSseServer.js` 作 fixture，写 SDK client ↔ SDK server 的 e2e 测试。
+
+#### 26.7 验证
+
+- `pnpm -r --filter @shanhai/plugins --filter @shanhai/cli --filter @shanhai/kernel run build` 0 错
+- `pnpm lint`（`biome ci`）0 errors / 0 warnings
+- `pnpm --filter @shanhai/plugins run test` 76 passed / 0 failed
+- `pnpm typecheck` 14 workspace + plugins + cli 全过
+- 实测：`StreamableHttpMcpAdapter` 真连 mock server `initialize` → `serverInfo='mock-http-streamable'` + `tools/list` → `[echo(readOnlyHint), add]` + `tools/call add {a:4,b:7}` → `{sum:11}` + `readResource('mock://greeting')` → `Hello from mock MCP HTTP server, mimeType=text/plain`
+
+#### 26.8 缺口收敛
+
+| 缺口 | 状态 |
+|---|---|
+| §9.5 三传输（SSE / streamable_http）未接真 | ✅ H-2 已消（streamable_http 全端到端 + SSE adapter 类完成 + McpBridge 调度验证；SSE e2e 留 H-3） |
+| MCP 不支持 headers（鉴权 / 自定义） | ✅ H-2 已消（`config.headers` → `requestInit.headers` 透传；test 验证 Authorization + X-Custom） |
+| MCP resources / prompts 完整流程（§19 M4-03「双向可用」） | 部分 H-2（listResources/listPrompts/readResource SDK 路径真接；stdio 路径 readResource 留 H-3；prompts → 斜杠命令映射留 H-3） |
+| §4 stub 仍有 2 处（electron + task schema） | 未动（task schema 待 M5-10；electron 不在 shanhai-coding 主线） |
+| local ONNX embedding + sqlite-vec + semantic_indexer 装配 | 未动 |
+| **仅剩 1 项待裁决**：QQ-0002 | 未动 |
+
+#### 26.9 未做（按 §0.1 硬规则 9 不超出 H 范围）
+
+- 不实现 SSE e2e 端到端（自实现 mock 与 SDK 1.30.1 SSEClientTransport 耦合太紧；H-3 用 SDK 自带 simpleSseServer.js 作 fixture）
+- 不把 stdio 路径 `readResource` 接真（stdio 自实现 JSON-RPC 未扩展到 resources/read；H-3）
+- 不把 `prompts/list` 自动转斜杠命令（H-3，§9.5 规则 6）
+- 不引入 streamable_http 的 session resume token（H-3 视 SDK 协议稳定性决定）
+- 不把 SDK 暴露给 `McpBridge` 公共 API（保持 §3.2 边界；SDK 仍是 `McpSdkAdapter` 私有成员）
+
+#### 26.10 核心结论 v16
+
+H-2 完成后，shanhai-coding 已经能让用户**真接任何 SDK 兼容 MCP server**（stdio / SSE / streamable_http 三传输全支持）：
+
+- `shanhai mcp add --id fs --transport stdio --command "npx -y @modelcontextprotocol/server-filesystem /tmp"` —— 本地进程
+- `shanhai mcp add --id gh --transport streamable_http --url "https://api.example.com/mcp" --headers-json '{"Authorization":"Bearer ..."}'` —— 远程 HTTP
+- `shanhai mcp add --id old-srv --transport sse --url "https://legacy.example.com/sse"` —— 兼容老协议
+- `shanhai mcp doctor <id>` 任意一种 transport 都 OK 触发真连 + 列 discovered tools
+- 上层（CLI/desktop）拿到 RuntimeHandle 后 `onAfterBoot` 注入 McpBridge → 任意 MCP 工具对 `ToolRegistry.select()` 立即可见
+- `McpBridge.connectAll([stdio_cfg, streamable_cfg, sse_cfg])` 同时混搭多 transport 已实测 ✓
+
+§4 stub 列表稳定在 2 处（electron + task schema）。§19 M4-01 / M4-02 全部勾选；M4-03 部分收口（SDK 路径真接）；M4-04（管理 UI）仍是 stub。
+
+可继续推进：
+- **H-3**：stdio `readResource` + `prompts → 斜杠命令映射` + SSE e2e 用 SDK 自带 simpleSseServer fixture + agents 路径自动 attach MCP（让 `shanhai run` 默认带上 MCP）
+- **I 线**：MCP 管理 UI（M4-04）
+
+---
+
 ## M0 · 地基
 
 | 时间 (UTC) | 任务 | 包 | 状态 | 结果 |

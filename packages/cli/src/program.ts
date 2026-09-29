@@ -820,44 +820,23 @@ function mcpConfigPathForLog(): string {
 }
 
 async function cmdMcpAdd(cmd: ParsedCommand): Promise<number> {
-  const id = cmd.flags['--id'] as string | undefined;
-  const commandRaw = cmd.flags['--command'] as string | undefined;
-  const argsRaw = cmd.flags['--args'] as string | undefined;
-  const envJsonRaw = cmd.flags['--env-json'] as string | undefined;
-  const timeoutRaw = cmd.flags['--timeout'] as string | undefined;
-  if (!id) {
-    return emitError({
-      code: 'E_MCP_MISSING_ID',
-      message: 'mcp add requires --id',
-      hint: 'usage: shanhai mcp add --id <id> --command "<cmd> <args>"',
-    });
-  }
-  if (!commandRaw) {
-    return emitError({
-      code: 'E_MCP_MISSING_COMMAND',
-      message: 'mcp add requires --command',
-      hint: 'usage: shanhai mcp add --id <id> --command "<cmd> <args>"',
-    });
-  }
-  const split = splitCmdFlag(commandRaw);
-  const extraArgs =
-    argsRaw !== undefined && argsRaw.length > 0
+  const validation = validateMcpAddArgs(cmd);
+  if ('error' in validation) return validation.error;
+  const { id, transport } = validation;
+  const { commandRaw, urlRaw, argsRaw, envJsonRaw, headersJsonRaw, timeoutRaw } =
+    parseMcpAddArgs(cmd);
+  const split = commandRaw !== undefined ? splitCmdFlag(commandRaw) : { command: '', args: [] };
+  const args = [
+    ...split.args,
+    ...(argsRaw !== undefined && argsRaw.length > 0
       ? argsRaw.split(/\s+/).filter((s) => s.length > 0)
-      : [];
-  const args = [...split.args, ...extraArgs];
-  let env: Record<string, string> | undefined;
-  if (envJsonRaw !== undefined && envJsonRaw.length > 0) {
-    try {
-      env = JSON.parse(envJsonRaw) as Record<string, string>;
-    } catch (e) {
-      return emitError({
-        code: 'E_MCP_INVALID_ENV',
-        message: `mcp add --env-json parse error: ${(e as Error).message}`,
-      });
-    }
-  }
-  const timeoutMs =
-    timeoutRaw !== undefined && /^\d+$/.test(timeoutRaw) ? Number(timeoutRaw) : 30000;
+      : []),
+  ];
+  const env = parseJsonFlag(envJsonRaw, 'env', 'E_MCP_INVALID_ENV');
+  if ('error' in env) return env.error;
+  const headers = parseJsonFlag(headersJsonRaw, 'headers', 'E_MCP_INVALID_HEADERS');
+  if ('error' in headers) return headers.error;
+  const timeoutMs = /^\d+$/.test(timeoutRaw ?? '') ? Number(timeoutRaw) : 30000;
   const cfg = loadMcpConfig();
   if (findServer(cfg, id) !== undefined) {
     return emitError({
@@ -869,9 +848,12 @@ async function cmdMcpAdd(cmd: ParsedCommand): Promise<number> {
     cfg,
     buildServerConfig({
       id,
+      transport,
       command: split.command,
       args,
-      ...(env !== undefined ? { env } : {}),
+      ...(env.value !== undefined ? { env: env.value } : {}),
+      ...(urlRaw !== undefined ? { url: urlRaw } : {}),
+      ...(headers.value !== undefined ? { headers: headers.value } : {}),
       enabled: cmd.flags['--disabled'] !== true,
       timeoutMs,
       autoApprove: cmd.flags['--auto-approve'] === true,
@@ -889,6 +871,90 @@ async function cmdMcpAdd(cmd: ParsedCommand): Promise<number> {
     command: 'mcp add',
     added: describeServer(added),
   });
+}
+
+// ─── cmdMcpAdd helpers（cognitive complexity 拆分） ────────────
+type McpTransportFlag = 'stdio' | 'sse' | 'streamable_http';
+
+function parseMcpAddArgs(cmd: ParsedCommand) {
+  return {
+    commandRaw: cmd.flags['--command'] as string | undefined,
+    urlRaw: cmd.flags['--url'] as string | undefined,
+    argsRaw: cmd.flags['--args'] as string | undefined,
+    envJsonRaw: cmd.flags['--env-json'] as string | undefined,
+    headersJsonRaw: cmd.flags['--headers-json'] as string | undefined,
+    timeoutRaw: cmd.flags['--timeout'] as string | undefined,
+  };
+}
+
+function validateMcpAddArgs(
+  cmd: ParsedCommand,
+): { id: string; transport: McpTransportFlag } | { error: number } {
+  const id = cmd.flags['--id'] as string | undefined;
+  if (!id) {
+    return {
+      error: emitError({
+        code: 'E_MCP_MISSING_ID',
+        message: 'mcp add requires --id',
+        hint: 'usage: shanhai mcp add --id <id> --transport stdio --command "<cmd> <args>"',
+      }),
+    };
+  }
+  const transportRaw = cmd.flags['--transport'] as string | undefined;
+  const transport = normalizeTransportFlag(transportRaw);
+  if (transport === null) {
+    return {
+      error: emitError({
+        code: 'E_MCP_INVALID_TRANSPORT',
+        message: `mcp add --transport must be stdio | sse | streamable_http (got '${transportRaw}')`,
+      }),
+    };
+  }
+  if (transport === 'stdio' && !cmd.flags['--command']) {
+    return {
+      error: emitError({
+        code: 'E_MCP_MISSING_COMMAND',
+        message: 'mcp add --transport stdio requires --command',
+        hint: 'usage: shanhai mcp add --id <id> --transport stdio --command "<cmd> <args>"',
+      }),
+    };
+  }
+  if (transport !== 'stdio' && !cmd.flags['--url']) {
+    return {
+      error: emitError({
+        code: 'E_MCP_MISSING_URL',
+        message: `mcp add --transport ${transport} requires --url`,
+        hint: `usage: shanhai mcp add --id <id> --transport ${transport} --url <endpoint>`,
+      }),
+    };
+  }
+  return { id, transport };
+}
+
+function parseJsonFlag(
+  raw: string | undefined,
+  _label: string,
+  errorCode: 'E_MCP_INVALID_ENV' | 'E_MCP_INVALID_HEADERS',
+): { value: Record<string, string> | undefined } | { error: number } {
+  if (raw === undefined || raw.length === 0) return { value: undefined };
+  try {
+    return { value: JSON.parse(raw) as Record<string, string> };
+  } catch (e) {
+    return {
+      error: emitError({
+        code: errorCode,
+        message: `mcp add JSON parse error: ${(e as Error).message}`,
+      }),
+    };
+  }
+}
+
+function normalizeTransportFlag(
+  raw: string | undefined,
+): 'stdio' | 'sse' | 'streamable_http' | null {
+  if (raw === undefined) return 'stdio';
+  if (raw === 'stdio' || raw === 'sse' || raw === 'streamable_http') return raw;
+  return null;
 }
 
 // 命令字符串切分：保留双引号保护空格；不做完整 shell 解析（MCP server 常见 npx/uvx/python）。
@@ -1292,12 +1358,21 @@ const program: CommandSpec[] = [
   //   加载 McpBridge 真连只对 `doctor` / `call` 触发；list/add/remove 不连。
   {
     name: 'mcp',
-    description: 'MCP servers 管理（§9.5 / H-1）',
+    description: 'MCP servers 管理（§9.5 / H-1+H-2）',
     flags: {
       '--id': { type: 'string', description: 'server id（add 时必填）' },
-      '--command': { type: 'string', description: 'add：可执行命令（含参数字符串）' },
-      '--args': { type: 'string', description: 'add：额外参数（空格分隔）' },
-      '--env-json': { type: 'string', description: 'add：env JSON 字符串' },
+      '--transport': {
+        type: 'string',
+        description: 'add：transport（stdio | sse | streamable_http；默认 stdio）',
+      },
+      '--command': { type: 'string', description: 'add：stdio 用的可执行命令' },
+      '--args': { type: 'string', description: 'add：stdio 额外参数（空格分隔）' },
+      '--env-json': { type: 'string', description: 'add：stdio env JSON 字符串' },
+      '--url': { type: 'string', description: 'add：sse / streamable_http 端点 URL' },
+      '--headers-json': {
+        type: 'string',
+        description: 'add：sse / streamable_http 自定义请求头 JSON',
+      },
       '--timeout': { type: 'string', description: 'add/connect：超时（ms；默认 30000）' },
       '--auto-approve': {
         type: 'boolean',

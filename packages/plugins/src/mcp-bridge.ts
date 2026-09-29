@@ -28,6 +28,7 @@ import type {
   ToolManifest,
   ToolResult,
 } from '@shanhai/contracts';
+import { createMcpSdkAdapter } from './mcp-sdk-adapter.ts';
 import { StdioMcpClient, type StdioSpawnFn } from './mcp-stdio-client.ts';
 
 // §9.5 + §9.6 桥接：MCP 工具被包成 Tool<I, O> 后才能挂到 kernel 的 ToolRegistry。
@@ -121,7 +122,15 @@ export class McpBridge {
 
   constructor(opts: McpBridgeOptions = {}) {
     this.defaultTimeoutMs = opts.defaultTimeoutMs ?? 30000;
-    this.transportFactory = opts.transportFactory ?? ((cfg) => new StdioMcpAdapter(cfg));
+    this.transportFactory =
+      opts.transportFactory ??
+      ((cfg) => {
+        // §9.5 三传输调度：stdio 走自实现薄壳（ADR-0028）；SSE / streamable_http 走 SDK 适配层（ADR-0029）
+        if (cfg.transport === 'sse' || cfg.transport === 'streamable_http') {
+          return createMcpSdkAdapter(cfg);
+        }
+        return new StdioMcpAdapter(cfg);
+      });
   }
 
   // §9.5：connect + 工具发现 + 前缀命名
