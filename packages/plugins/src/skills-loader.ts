@@ -283,7 +283,7 @@ export type SlashCommandHandlerResult = {
 
 export type SlashCommandHandler = (
   cmd: SlashCommand,
-  args: string[],
+  args: readonly string[],
 ) => Promise<SlashCommandHandlerResult>;
 
 export interface SlashCommandRegistryOptions {
@@ -300,6 +300,9 @@ export class SlashCommandRegistry {
     import('@shanhai/contracts').BuiltinSlashAction,
     SlashCommandHandler
   > = new Map();
+  // H-3 / ADR-0030：MCP prompt kind 的斜杠命令专用 handler —— invoke 时直调 bridge.getPrompt
+  //   渲染真实 messages 文本（不是只返 `/<name>` template）
+  private readonly promptHandlers = new Map<string, SlashCommandHandler>();
 
   constructor(opts: SlashCommandRegistryOptions = {}) {
     for (const c of DEFAULT_SLASH_COMMANDS) this.commands.set(c.name, c);
@@ -346,6 +349,25 @@ export class SlashCommandRegistry {
     });
   }
 
+  // H-3 / ADR-0030：注册 MCP prompt 斜杠命令 + 渲染 handler
+  //   handler 在 invoke('/mcp__<serverId>__<prompt>') 时被调，输入 args=token 数组，返 {text: '...'}
+  //   通常 handler 包一层解析 token → { [arg.name]: value } → bridge.getPrompt(serverId, name, args)
+  //   → 把 messages[] 文本拼成单字符串返回。
+  registerFromMcpPromptWithHandler(
+    promptName: string,
+    description: string,
+    args: Array<{ name: string; required: boolean; description: string }>,
+    handler: SlashCommandHandler,
+  ): void {
+    this.registerFromMcpPrompt(promptName, description, args);
+    this.promptHandlers.set(promptName, handler);
+  }
+
+  // 测试 / 内部用：取出已注册的 prompt handler
+  getPromptHandler(name: string): SlashCommandHandler | undefined {
+    return this.promptHandlers.get(name);
+  }
+
   // M4-11：注册/替换某个 builtinAction 的 handler
   registerHandler(action: BuiltinSlashAction, handler: SlashCommandHandler): void {
     this.handlers.set(action, handler);
@@ -368,23 +390,21 @@ export class SlashCommandRegistry {
     if (!cmd) {
       return { text: `unknown command: /${name}. Try /help.` };
     }
-    if (cmd.kind === 'prompt' && cmd.template) {
-      // prompt 类：直接返回模板让调用方渲染
-      return { text: cmd.template };
-    }
+    const handled = await this.dispatchCmd(cmd, name, args);
+    if (handled) return handled;
     if (cmd.kind === 'skill' && cmd.skillName) {
       return { text: `activate skill: ${cmd.skillName}` };
     }
     if (!cmd.builtinAction) {
       return { text: `no builtin action for /${name}` };
     }
-    // 校验必填参数
-    for (const arg of cmd.args) {
-      if (arg.required && !args.includes(arg.name) && args.length < cmd.args.length) {
-        return {
-          text: `missing required arg: ${arg.name}\nusage: /${name} ${cmd.args.map((a) => (a.required ? `<${a.name}>` : `[${a.name}]`)).join(' ')}`,
-        };
-      }
+    const missing = findFirstMissingRequired(cmd, args);
+    if (missing !== null) {
+      return {
+        text: `missing required arg: ${missing}\nusage: /${name} ${cmd.args
+          .map((a) => (a.required ? `<${a.name}>` : `[${a.name}]`))
+          .join(' ')}`,
+      };
     }
     const handler = this.handlers.get(cmd.builtinAction);
     if (!handler) {
@@ -392,6 +412,30 @@ export class SlashCommandRegistry {
     }
     return await handler(cmd, args);
   }
+
+  // H-3 / ADR-0030：拆 cognitive complexity
+  //   优先尝试 prompt handler（真渲染 messages），fallback 旧 template 路径
+  private async dispatchCmd(
+    cmd: SlashCommand,
+    name: string,
+    args: readonly string[],
+  ): Promise<SlashCommandHandlerResult | null> {
+    if (cmd.kind !== 'prompt') return null;
+    const promptHandler = this.promptHandlers.get(name);
+    if (promptHandler) return await promptHandler(cmd, args);
+    if (cmd.template) return { text: cmd.template };
+    return null;
+  }
+}
+
+// H-3 / ADR-0030：拆 cognitive complexity —— required args 校验独立函数
+function findFirstMissingRequired(cmd: SlashCommand, args: readonly string[]): string | null {
+  for (const arg of cmd.args) {
+    if (arg.required && !args.includes(arg.name) && args.length < cmd.args.length) {
+      return arg.name;
+    }
+  }
+  return null;
 }
 
 // ─── 4. 工具函数 ─────────────────────────────────────

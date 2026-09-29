@@ -1,13 +1,12 @@
 #!/usr/bin/env node
-// H-1 / ADR-0028：test 用的 mock MCP server（stdio 传输）
+// H-1 / ADR-0028 + H-3 / ADR-0030：test 用的 mock MCP stdio server
 //   用法：node mock-mcp-server.mjs [scenario]
 //     scenario = 'echo'（默认）：tools/list 返两个工具（echo / add）；call 时直接 echo 入参
 //     scenario = 'slow'           ：tools/list 返 echo_slow（每次响应 sleep 200ms），用于测超时
 //     scenario = 'crash'          ：tools/list 后立即 exit（不送任何响应）→ 测 child.on('exit')
-//   实现要点：
-//     - 标准 MCP JSON-RPC 2.0 over stdio；line-delimited JSON；server 端不写 src 头部
-//     - 启动时 set encoding + row-mode 防止 chunk 边界切碎一行
-//     - 收到 tools/call 时按 arguments 字段返回；故意把 result 写成 {content:[{type:'text',text:...}]}
+//
+//   H-3 加：resources/list + resources/read + prompts/list + prompts/get
+//   实现最小 MCP JSON-RPC over stdio 子集。
 //
 //   这是 plugins 包的集成测试辅助脚本；不是产品代码。
 
@@ -38,11 +37,15 @@ function routeRequest(msg) {
     case 'tools/list':
       return handleToolsList(id);
     case 'tools/call':
-      return handleToolsCall(id, params);
+      return handleToolsCall(id, params); // async; rl.on('line') 已处理 Promise
     case 'resources/list':
       return handleResourcesList(id);
+    case 'resources/read':
+      return handleResourcesRead(id, params);
     case 'prompts/list':
       return handlePromptsList(id);
+    case 'prompts/get':
+      return handlePromptsGet(id, params);
     default:
       return handleMethodNotFound(id, method);
   }
@@ -126,12 +129,96 @@ async function handleToolsCall(id, params) {
 }
 
 function handleResourcesList(id) {
-  send({ jsonrpc: '2.0', id, result: { resources: [] } });
+  send({
+    jsonrpc: '2.0',
+    id,
+    result: {
+      resources: [
+        {
+          uri: 'mock://greeting',
+          name: 'greeting',
+          description: 'a sample greeting',
+          mimeType: 'text/plain',
+        },
+      ],
+    },
+  });
+  return null;
+}
+
+function handleResourcesRead(id, params) {
+  if (params?.uri !== 'mock://greeting') {
+    send({
+      jsonrpc: '2.0',
+      id,
+      error: { code: -32602, message: `resource not found: ${String(params?.uri)}` },
+    });
+    return null;
+  }
+  send({
+    jsonrpc: '2.0',
+    id,
+    result: {
+      contents: [
+        {
+          uri: 'mock://greeting',
+          mimeType: 'text/plain',
+          text: 'Hello from mock MCP stdio server',
+        },
+      ],
+    },
+  });
   return null;
 }
 
 function handlePromptsList(id) {
-  send({ jsonrpc: '2.0', id, result: { prompts: [] } });
+  send({
+    jsonrpc: '2.0',
+    id,
+    result: {
+      prompts: [
+        {
+          name: 'review',
+          description: 'code review prompt',
+          arguments: [
+            { name: 'path', required: true, description: 'file path to review' },
+            { name: 'focus', required: false, description: 'review focus area' },
+          ],
+        },
+      ],
+    },
+  });
+  return null;
+}
+
+function handlePromptsGet(id, params) {
+  const name = params?.name;
+  if (name !== 'review') {
+    send({
+      jsonrpc: '2.0',
+      id,
+      error: { code: -32602, message: `prompt not found: ${String(name)}` },
+    });
+    return null;
+  }
+  send({
+    jsonrpc: '2.0',
+    id,
+    result: {
+      description: 'Review the code at the given path',
+      messages: [
+        {
+          role: 'user',
+          content: {
+            type: 'text',
+            text:
+              `Please review the code at: ${String(params?.arguments?.path ?? 'unknown')}` +
+              (params?.arguments?.focus ? `\nFocus on: ${String(params.arguments.focus)}` : ''),
+          },
+        },
+      ],
+    },
+  });
   return null;
 }
 

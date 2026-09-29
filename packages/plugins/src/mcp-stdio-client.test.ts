@@ -23,7 +23,7 @@ const mockServerPath = join(here, '..', 'test', 'mock-mcp-server.mjs');
 
 // 用 node 直接跑 mock 脚本（纯 ESM）
 function makeConfig(
-  scenario: 'echo' | 'slow' | 'crash',
+  scenario: string = 'echo',
   id = `mock-${scenario}`,
   timeoutMs = 30000,
 ): McpServerConfig {
@@ -400,6 +400,93 @@ describe('McpBridge 单元行为（不连真子进程）', () => {
     expect(mapPermissionTier({ openWorldHint: true }, undefined)).toBe('network');
     expect(mapPermissionTier(undefined, 'execute')).toBe('execute'); // override 优先
     expect(mapPermissionTier({}, undefined)).toBe('write'); // 默认
+  });
+});
+
+// ─── H-3 / ADR-0030：stdio readResource + prompts → SlashCommand ───
+describe('H-3：stdio readResource + prompts/get + registerPrompts', () => {
+  function makeH3Bridge() {
+    return new McpBridge();
+  }
+
+  it('readResource（真接 JSON-RPC resources/read）→ 返 {content, mimeType}', async () => {
+    const bridge = makeH3Bridge();
+    const conn = await bridge.connect(makeConfig('h3-resource'));
+    expect(conn.status).toBe('connected');
+    const out = await bridge.readResource(conn.serverId, 'mock://greeting');
+    expect(out).not.toBeNull();
+    expect(out?.content).toContain('Hello from mock MCP stdio server');
+    expect(out?.mimeType).toBe('text/plain');
+    await bridge.disconnect('h3-resource');
+  });
+
+  it('readResource（不存在 URI）→ 抛错', async () => {
+    const bridge = makeH3Bridge();
+    const conn = await bridge.connect(makeConfig('h3-resource-bad'));
+    expect(conn.status).toBe('connected');
+    await expect(bridge.readResource(conn.serverId, 'mock://missing')).rejects.toThrow(
+      /resource not found/,
+    );
+    await bridge.disconnect('h3-resource-bad');
+  });
+
+  it('McpConnection.prompts 在 connect() 阶段已缓存', async () => {
+    const bridge = makeH3Bridge();
+    const conn = await bridge.connect(makeConfig('h3-prompt-cache'));
+    expect(conn.prompts).toBeDefined();
+    const review = conn.prompts?.find((p) => p.name === 'review');
+    expect(review?.description).toContain('code review prompt');
+    expect(review?.arguments?.length).toBe(2);
+    await bridge.disconnect('h3-prompt-cache');
+  });
+
+  it('bridge.getPrompt(serverId, name, args) → 渲染 messages', async () => {
+    const bridge = makeH3Bridge();
+    const conn = await bridge.connect(makeConfig('h3-prompt-get'));
+    const result = await bridge.getPrompt(conn.serverId, 'review', {
+      path: '/tmp/foo.ts',
+      focus: '性能',
+    });
+    expect(result).not.toBeNull();
+    expect(result?.description).toContain('Review');
+    expect(result?.messages[0]?.role).toBe('user');
+    const msg = result?.messages[0]?.content;
+    if (typeof msg === 'object' && msg !== null && 'text' in msg) {
+      expect(String(msg.text)).toContain('/tmp/foo.ts');
+      expect(String(msg.text)).toContain('性能');
+    }
+    await bridge.disconnect('h3-prompt-get');
+  });
+
+  it('registerPrompts(slashRegistry) → 把 MCP prompts 注册为 SlashCommand + 真渲染', async () => {
+    const bridge = makeH3Bridge();
+    await bridge.connect(makeConfig('h3-prompts-register'));
+    const storedHandlers = new Map<
+      string,
+      (cmd: unknown, tokens: readonly string[]) => Promise<{ text: string }>
+    >();
+    const fakeRegistry = {
+      registerFromMcpPromptWithHandler: (
+        name: string,
+        _description: string,
+        _args: Array<{ name: string; required: boolean; description: string }>,
+        handler: (cmd: unknown, tokens: readonly string[]) => Promise<{ text: string }>,
+      ) => {
+        storedHandlers.set(name, handler);
+      },
+    };
+    const count = bridge.registerPrompts(fakeRegistry);
+    expect(count).toBe(1);
+    expect(storedHandlers.size).toBe(1);
+    const handler = storedHandlers.get('mcp__mock-h3-prompts-register__review');
+    expect(handler).toBeDefined();
+    if (!handler) throw new Error('test setup: prompt handler missing');
+    const out = await handler({}, ['path=/tmp/bar.ts', 'focus=安全']);
+    expect(out.text).toContain('description: Review the code at the given path');
+    expect(out.text).toContain('[user]');
+    expect(out.text).toContain('/tmp/bar.ts');
+    expect(out.text).toContain('安全');
+    await bridge.disconnect('h3-prompts-register');
   });
 });
 

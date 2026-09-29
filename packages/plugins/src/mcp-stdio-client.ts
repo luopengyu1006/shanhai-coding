@@ -93,6 +93,23 @@ interface McpPromptsListResult {
   }>;
 }
 
+interface McpReadResourceResult {
+  contents: Array<{
+    uri: string;
+    mimeType?: string;
+    text?: string;
+    blob?: string;
+  }>;
+}
+
+interface McpGetPromptResult {
+  description?: string;
+  messages: Array<{
+    role: 'user' | 'assistant';
+    content: { type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string };
+  }>;
+}
+
 // ─── 工具 spawn 抽象（允许测试注入 fake spawn）────────────────
 export type StdioSpawnFn = (
   command: string,
@@ -252,6 +269,35 @@ export class StdioMcpClient {
 
   async listPrompts(): Promise<McpPromptInfo[]> {
     return this._prompts;
+  }
+
+  async readResource(uri: string): Promise<{ content: string; mimeType?: string }> {
+    if (this._status !== 'connected') {
+      throw new Error(`mcp server not connected: ${this.config.id} (status=${this._status})`);
+    }
+    const result = (await this._request('resources/read', { uri })) as McpReadResourceResult;
+    const first = result.contents[0];
+    if (!first) throw new Error(`mcp readResource returned empty contents for ${uri}`);
+    if (typeof first.text === 'string') {
+      return {
+        content: first.text,
+        ...(first.mimeType ? { mimeType: first.mimeType } : {}),
+      };
+    }
+    if (typeof first.blob === 'string') {
+      return {
+        content: first.blob,
+        ...(first.mimeType ? { mimeType: first.mimeType } : {}),
+      };
+    }
+    throw new Error(`mcp readResource contents[0] has neither text nor blob`);
+  }
+
+  async getPrompt(name: string, args: Record<string, unknown> = {}): Promise<McpGetPromptResult> {
+    if (this._status !== 'connected') {
+      throw new Error(`mcp server not connected: ${this.config.id} (status=${this._status})`);
+    }
+    return (await this._request('prompts/get', { name, arguments: args })) as McpGetPromptResult;
   }
 
   async callTool(name: string, args: unknown): Promise<unknown> {

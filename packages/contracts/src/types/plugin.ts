@@ -41,6 +41,8 @@ export interface McpConnection {
   connectedAt?: IsoTimestamp;
   errorMessage?: string;
   tools: ToolManifest[];
+  // H-3 / ADR-0030：MCP server 暴露的 prompts 列表（§9.5 规则 6 + §9.8 斜杠命令映射）
+  prompts?: McpPromptInfo[];
 }
 
 export interface McpServerStatusEntry {

@@ -152,6 +152,23 @@ export abstract class McpSdkAdapter implements McpTransportAdapter {
     throw new Error(`mcp readResource contents[0] has neither text nor blob`);
   }
 
+  async getPrompt(
+    name: string,
+    args: Record<string, unknown>,
+  ): Promise<{
+    description?: string;
+    messages: Array<{ role: 'user' | 'assistant'; content: unknown }>;
+  }> {
+    const result = (await this.client.getPrompt({
+      name,
+      arguments: args as Record<string, string>,
+    })) as {
+      description?: string;
+      messages: Array<{ role: 'user' | 'assistant'; content: unknown }>;
+    };
+    return result;
+  }
+
   status(): McpServerStatus {
     return this._status;
   }

@@ -45,6 +45,14 @@ export interface McpTransportAdapter {
   listPrompts(): Promise<McpPromptInfo[]>;
   callTool(name: string, args: unknown): Promise<unknown>;
   readResource?(uri: string): Promise<{ content: string; mimeType?: string }>;
+  // H-3 / ADR-0030：§9.5 规则 6 prompts → 斜杠命令映射需要按名渲染
+  getPrompt?(
+    name: string,
+    args: Record<string, unknown>,
+  ): Promise<{
+    description?: string;
+    messages: Array<{ role: 'user' | 'assistant'; content: unknown }>;
+  }>;
   status(): McpServerStatus;
   startedAt(): IsoTimestamp | undefined;
   errorMessage(): string | undefined;
@@ -86,11 +94,19 @@ export class StdioMcpAdapter implements McpTransportAdapter {
     return this.client.callTool(name, args);
   }
   async readResource(uri: string): Promise<{ content: string; mimeType?: string }> {
-    const resources = await this.client.listResources();
-    const resource = resources.find((r) => r.uri === uri);
-    if (!resource) throw new Error(`mcp resource not found: ${uri}`);
-    // McpTransportAdapter.readResource 在 §9.5 规则 6 留给 H-2；本卡只返元数据
-    throw new Error(`mcp readResource not yet implemented for ${uri} (H-2)`);
+    // H-3 / ADR-0030：stdio 路径真接 JSON-RPC `resources/read` —— 与 SDK 路径（SSE/streamable_http）
+    //   行为对齐；不再抛 'not yet implemented (H-2)'。
+    return this.client.readResource(uri);
+  }
+
+  async getPrompt(
+    name: string,
+    args: Record<string, unknown>,
+  ): Promise<{
+    description?: string;
+    messages: Array<{ role: 'user' | 'assistant'; content: unknown }>;
+  }> {
+    return this.client.getPrompt(name, args);
   }
   status(): McpServerStatus {
     return this.client.status();
@@ -152,6 +168,7 @@ export class McpBridge {
     try {
       await this.startWithTimeout(adapter, cfg.timeoutMs || this.defaultTimeoutMs);
       const tools = await this.discoverTools(adapter, cfg);
+      const prompts = await this.discoverPrompts(adapter);
       const startedAt = adapter.startedAt();
       const errorMessage = adapter.errorMessage();
       const conn: McpConnection = {
@@ -161,6 +178,7 @@ export class McpBridge {
         ...(startedAt ? { connectedAt: startedAt as IsoTimestamp } : {}),
         ...(errorMessage !== undefined ? { errorMessage } : {}),
         tools,
+        ...(prompts.length > 0 ? { prompts } : {}),
       };
       this.connections.set(conn.id, conn);
       return conn;
@@ -236,6 +254,15 @@ export class McpBridge {
     return this.connections.get(connId)?.tools ?? [];
   }
 
+  // H-3 / ADR-0030：拉取 server 暴露的 prompts（best-effort；server 可不实现）
+  private async discoverPrompts(adapter: McpTransportAdapter): Promise<McpPromptInfo[]> {
+    try {
+      return await adapter.listPrompts();
+    } catch {
+      return [];
+    }
+  }
+
   async disconnect(serverId: string): Promise<void> {
     const adapter = this.adapters.get(serverId);
     if (adapter) {
@@ -294,6 +321,67 @@ export class McpBridge {
     const adapter = this.adapters.get(serverId);
     if (!adapter) throw new Error(`mcp server not connected: ${serverId}`);
     return adapter.callTool(name, args);
+  }
+
+  // §9.5 规则 6 + §9.8：prompts/get —— 斜杠命令触发时调
+  async getPrompt(
+    serverId: string,
+    name: string,
+    args: Record<string, unknown>,
+  ): Promise<{
+    description?: string;
+    messages: Array<{ role: 'user' | 'assistant'; content: unknown }>;
+  } | null> {
+    const adapter = this.adapters.get(serverId);
+    if (!adapter?.getPrompt) return null;
+    return adapter.getPrompt(name, args);
+  }
+
+  // H-3 / ADR-0030：把所有 connection 的 prompts 一次性注册为 SlashCommand
+  //   - 命令名 `mcp__<serverId>__<promptName>`（与 §9.5 规则 1 工具前缀命名一致）
+  //   - invoke 时通过 registerFromMcpPromptWithHandler 注入的 handler 真正调
+  //     bridge.getPrompt(serverId, name, args) —— 渲染 messages 文本返回
+  //   - token → 命名参数解析：argv-style（`/prompt k1=v1 k2=v2`）简单 key=value
+  //   返回注册数量
+  registerPrompts(slashRegistry: SlashCommandRegistryLike): number {
+    let count = 0;
+    for (const conn of this.connections.values()) {
+      for (const p of conn.prompts ?? []) {
+        const slashName = `mcp__${conn.serverId}__${p.name}`;
+        const promptArgs = (p.arguments ?? []).map((a) => ({
+          name: a.name,
+          required: a.required === true,
+          description: a.description ?? '',
+        }));
+        const serverId = conn.serverId;
+        const originalName = p.name;
+        slashRegistry.registerFromMcpPromptWithHandler(
+          slashName,
+          p.description ?? `MCP prompt from ${serverId}`,
+          promptArgs,
+          async (_cmd, tokens) => {
+            const args = parsePromptTokens(tokens, promptArgs);
+            const result = await this.getPrompt(serverId, originalName, args);
+            if (result === null) {
+              return { text: `mcp prompt ${serverId}:${originalName} unavailable` };
+            }
+            const out = formatDescribe({ description: result.description });
+            const body = result.messages
+              .map((m) => {
+                const c = m.content;
+                if (typeof c === 'object' && c !== null && 'text' in c) {
+                  return `[${m.role}] ${String((c as { text: unknown }).text)}`;
+                }
+                return `[${m.role}] ${JSON.stringify(c)}`;
+              })
+              .join('\n\n');
+            return { text: out ? `${out}\n\n${body}` : body };
+          },
+        );
+        count += 1;
+      }
+    }
+    return count;
   }
 
   // §9.5：批量 connect（顺序执行；一个 server 启动失败不阻塞其他 server —— connect 已自带 try/catch）
@@ -372,6 +460,42 @@ export class McpBridge {
   private makeConnId(): string {
     return `mcp_conn_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
   }
+}
+
+// ─── 3.5. SlashCommandRegistry 适配 + helpers ─────────────
+export interface SlashCommandRegistryLike {
+  registerFromMcpPromptWithHandler(
+    name: string,
+    description: string,
+    args: Array<{ name: string; required: boolean; description: string }>,
+    handler: (cmd: unknown, tokens: readonly string[]) => Promise<{ text: string }>,
+  ): void;
+}
+
+// argv-style key=value 解析；只收集 promptArgs 中声明过的命名参数，未声明或格式错误的 token 忽略。
+export function parsePromptTokens(
+  tokens: readonly string[],
+  promptArgs: ReadonlyArray<{ name: string; required: boolean; description: string }>,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  if (!Array.isArray(tokens)) return out;
+  const declared = new Set(promptArgs.map((a) => a.name));
+  for (const raw of tokens) {
+    if (typeof raw !== 'string') continue;
+    const eq = raw.indexOf('=');
+    if (eq <= 0) continue;
+    const key = raw.slice(0, eq).trim();
+    if (key.length === 0 || !declared.has(key)) continue;
+    out[key] = raw.slice(eq + 1);
+  }
+  return out;
+}
+
+// 把 MCP prompt 返回的 description 渲染成可前缀；空描述返回空串，方便调用方拼接。
+export function formatDescribe(input: { description?: string | undefined }): string {
+  const d = input?.description;
+  if (typeof d !== 'string' || d.length === 0) return '';
+  return `description: ${d}`;
 }
 
 // ─── 4. 权限映射（§9.5 规则 2）────────────────────────

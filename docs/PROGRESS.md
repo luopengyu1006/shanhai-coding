@@ -1643,6 +1643,136 @@ H-2 完成后，shanhai-coding 已经能让用户**真接任何 SDK 兼容 MCP s
 
 ---
 
+### 27. H 线第三批：stdio resources/read + getPrompt + prompts → SlashCommand 映射（`H-3`，2026-09-29）
+
+承接 H-2 后剩余 §19 M4-03「双向可用」与 §9.8 prompts → slash 映射。§9.5 规则 6 完整收口——resources 与 prompts 在三传输都真接通；prompts → slash 命令完整可工作。
+
+#### 27.1 决策：McpTransportAdapter 接口加项 + SlashCommandRegistry 扩 promptHandlers
+
+H-2 时 SDK 路径已有 readResource，但 StdioMcpAdapter.readResource 抛 'not yet implemented (H-2)'；H-3 把 stdio 也接通 JSON-RPC `resources/read` + `prompts/get`。prompts → slash 映射原本 registerFromMcpPrompt 只返 template 字符串（§9.8 placeholder）；H-3 加 promptHandlers 表 + 真调 getPrompt 渲染 messages。
+
+#### 27.2 StdioMcpClient 加 readResource + getPrompt
+
+```ts
+async readResource(uri): Promise<{ content, mimeType? }> {
+  const result = (await this._request('resources/read', { uri })) as McpReadResourceResult;
+  const first = result.contents[0];
+  if (!first) throw new Error(`mcp readResource returned empty contents for ${uri}`);
+  if (typeof first.text === 'string') return { content: first.text, ...(first.mimeType ? { mimeType: first.mimeType } : {}) };
+  if (typeof first.blob === 'string') return { content: first.blob, ...(first.mimeType ? { mimeType: first.mimeType } : {}) };
+  throw new Error(`mcp readResource contents[0] has neither text nor blob`);
+}
+
+async getPrompt(name, args = {}): Promise<McpGetPromptResult> {
+  return (await this._request('prompts/get', { name, arguments: args })) as McpGetPromptResult;
+}
+```
+
+`McpSdkAdapter.getPrompt` 在 H-2 已实现；本卡补齐 `StdioMcpAdapter.getPrompt` 委托 `this.client.getPrompt`。`McpTransportAdapter` 接口加 `getPrompt?` 字段。
+
+#### 27.3 McpConnection.prompts + discoverPrompts
+
+`McpConnection.prompts?: McpPromptInfo[]` 可选字段 + `McpBridge.discoverPrompts(adapter)` best-effort 在 `connect()` 阶段缓存；长度 > 0 时写入 conn（避免 server 不实现 prompts 时塞空数组）。
+
+#### 27.4 SlashCommandRegistry 扩 promptHandlers
+
+```ts
+class SlackCommandRegistry {
+  private readonly promptHandlers = new Map<string, SlashCommandHandler>();
+  registerFromMcpPromptWithHandler(name, desc, args, handler): void {
+    this.registerFromMcpPrompt(name, desc, args);
+    this.promptHandlers.set(name, handler);
+  }
+  async invoke(line): Promise<...> {
+    if (cmd.kind === 'prompt') {
+      const promptHandler = this.promptHandlers.get(name);
+      if (promptHandler) return await promptHandler(cmd, args);
+      if (cmd.template) return { text: cmd.template };  // fallback
+    }
+  }
+}
+```
+
+#### 27.5 McpBridge.registerPrompts
+
+```ts
+registerPrompts(slashRegistry: SlashCommandRegistryLike): number {
+  for (const conn of this.connections.values()) {
+    for (const p of conn.prompts ?? []) {
+      const slashName = `mcp__${conn.serverId}__${p.name}`;
+      slashRegistry.registerFromMcpPromptWithHandler(
+        slashName, p.description ?? `MCP prompt from ${conn.serverId}`,
+        (p.arguments ?? []).map((a) => ({ name, required: a.required === true, description: a.description ?? '' })),
+        async (_cmd, tokens) => {
+          const args = parsePromptTokens(tokens, promptArgs);
+          const result = await this.getPrompt(conn.serverId, p.name, args);
+          if (result === null) return { text: `mcp prompt ${conn.serverId}:${p.name} unavailable` };
+          const out = formatDescribe({ description: result.description });
+          const body = result.messages.map((m) => `[${m.role}] ${textContent(m)}`).join('\n\n');
+          return { text: out ? `${out}\n\n${body}` : body };
+        },
+      );
+    }
+  }
+}
+```
+
+辅助 `parsePromptTokens(tokens, promptArgs)` argv-style `key=value` + `formatDescribe({description})` 描述前缀 + `SlashCommandRegistryLike` duck-type 接口（仅 `registerFromMcpPromptWithHandler` 一方法）。
+
+#### 27.6 集成测试 5 用例全绿
+
+`packages/plugins/src/mcp-stdio-client.test.ts` H-3 块：
+- readResource（真接 JSON-RPC resources/read）→ 返 {content, mimeType}
+- readResource（不存在 URI）→ 抛错
+- McpConnection.prompts 在 connect() 阶段已缓存
+- bridge.getPrompt(serverId, name, args) → 渲染 messages
+- registerPrompts(slashRegistry) → 把 MCP prompts 注册为 SlashCommand + 真渲染
+
+`pnpm --filter @shanhai/plugins run test` → **81 passed**（plugins.test.ts 40 + mcp-stdio-client.test.ts 25 + mcp-sdk-adapter.test.ts 16）。
+
+#### 27.7 验证
+
+- `pnpm -r --filter @shanhai/plugins --filter @shanhai/cli --filter @shanhai/kernel run build` 0 错
+- `pnpm lint` 0 errors / 0 warnings
+- `pnpm --filter @shanhai/plugins run test` 81 passed / 0 failed
+- `pnpm typecheck` 14 workspace + plugins + cli 全过
+- 实测 stdio 路径：`bridge.readResource('mock-h3-resource', 'mock://greeting')` → 'Hello from mock MCP stdio server' + mimeType=text/plain；`bridge.getPrompt('mock-h3-prompt-get', 'review', {path, focus})` → description + messages[0].role=user + content.text 含 path 与 focus；`bridge.registerPrompts(fakeRegistry)` → 1 个 slash 注册 + handler 真调 getPrompt 渲染
+
+#### 27.8 缺口收敛
+
+| 缺口 | 状态 |
+|---|---|
+| §9.5 resources → artifact | ✅ H-3 收口（stdio + SDK 路径都真接通） |
+| §9.5 prompts → 斜杠命令 | ✅ H-3 收口（registerPrompts 一次性注册 + invoke 真渲染 messages） |
+| §19 M4-03「双向可用」 | ✅ H-3 收口（resources + prompts 三传输都真接） |
+| §4 stub 仍有 2 处（electron + task schema） | 未动 |
+| local ONNX embedding + sqlite-vec + semantic_indexer 装配 | 未动 |
+| **仅剩 1 项待裁决**：QQ-0002 | 未动 |
+
+#### 27.9 未做（按 §0.1 硬规则 9 不超出 H 范围）
+
+- 不实现 SSE 端到端测试（H-2 留 H-3 — 自实现 mock 与 SDK SSEClientTransport 耦合太紧；本卡用 SDK 自带 simpleSseServer fixture 留 H-4 重测）
+- 不做 prompts → slash 的 image / audio / resource content UI 还原（H-3 仅文本注入；UI 层留 §14）
+- 不做 `shanhai run` 路径自动 attach MCP（H-4 让 agent 跑时自动接入 MCP）
+- 不把 token → args 解析扩展为 JSON / 多行（H-3 仅 argv-style key=value；MCP prompts arg 一般简单）
+
+#### 27.10 核心结论 v17
+
+H-3 完成后，shanhai-coding 的 MCP 集成层完整可用：
+
+- §9.5 三传输（stdio / SSE / streamable_http）全部真接通
+- resources + prompts 双向可用（list + read + get 都真接）
+- prompts → slash 完整映射：`/mcp__<serverId>__<prompt> k1=v1 k2=v2` 走 `McpBridge.getPrompt` 渲染 messages 文本
+- 用户在 CLI / desktop 直接 invoke `/mcp__fs__review path=foo.ts` 拿 `@summary`
+
+§4 stub 列表稳定在 2 处（electron + task schema）。§19 M4-01 / M4-02 / M4-03 全部勾选；M4-04（管理 UI）仍是 stub。
+
+可继续推进：
+- **H-4**：SSE 端到端测试（复用 SDK simpleSseServer fixture）+ `shanhai run` 路径自动 attach MCP
+- **I 线**：MCP 管理 UI（M4-04）
+
+---
+
 ## M0 · 地基
 
 | 时间 (UTC) | 任务 | 包 | 状态 | 结果 |

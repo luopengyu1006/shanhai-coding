@@ -259,7 +259,7 @@ describe('SlashCommandRegistry（M4-11 部分实现）', () => {
 
   it('registerHandler 后正确路由并透传 args', async () => {
     const reg = createSlashCommandRegistry();
-    const handler = vi.fn(async (_cmd: SlashCommand, _args: string[]) => ({
+    const handler = vi.fn(async (_cmd: SlashCommand, _args: readonly string[]) => ({
       text: 'model switched',
     }));
     reg.registerHandler('model', handler);
