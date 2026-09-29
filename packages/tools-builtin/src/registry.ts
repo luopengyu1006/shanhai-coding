@@ -26,6 +26,7 @@ import {
   writeFileTool,
 } from './fs-tools.ts';
 import { ALL_MEMORY_TOOLS } from './memory-tools.ts';
+import { retrievalSearchTool } from './retrieval-search-tool.ts';
 import {
   askUserTool,
   finishRunTool,
@@ -95,6 +96,7 @@ const _terminalSendTool = withRun(terminalSendTool);
 const _terminalReadTool = withRun(terminalReadTool);
 const _terminalStatusTool = withRun(terminalStatusTool);
 const _terminalKillTool = withRun(terminalKillTool);
+const _retrievalSearchTool = withRun(retrievalSearchTool);
 
 // Memory & checkpoint 工具集本身已定义为 Tool 类型，但其内部对象不显式带 run。
 //   我们改写 ALL_MEMORY_TOOLS / ALL_CHECKPOINT_TOOLS 为包过 run 的版本。
@@ -158,8 +160,9 @@ export const ALL_M1_TOOLS: readonly Tool[] = [
   _terminalKillTool,
 ];
 
-// M3-18 memory_* 工具集
-export const ALL_M3_TOOLS: readonly Tool[] = [..._ALL_MEMORY_TOOLS];
+// A-2 / ADR-0023：retrieval_search 工具已落地；归 ALL_M3_TOOLS（语义通道属 M3 范畴）
+//   但与 M3 记忆工具不冲突——ALL_M3_TOOLS 现包含 retrieval_search + memory_* 两类。
+export const ALL_M3_TOOLS: readonly Tool[] = [..._ALL_MEMORY_TOOLS, _retrievalSearchTool];
 
 // M5-04 checkpoint_* 工具集
 export const ALL_M5_TOOLS: readonly Tool[] = [..._ALL_CHECKPOINT_TOOLS];

@@ -16,7 +16,9 @@ import {
   searchReplaceTool,
   writeFileTool,
 } from './fs-tools.ts';
+import { retrievalSearchTool } from './retrieval-search-tool.ts';
 import { InMemoryRipgrepSearchService } from './services/ripgrep-search.ts';
+import { InMemorySemanticSearchService } from './services/semantic-search.ts';
 import {
   askUserTool,
   finishRunTool,
@@ -260,6 +262,76 @@ describe('M1 core tools', () => {
     const r = await runTool(artifactListTool, {}, ctx);
     expect(r.ok).toBe(true);
     if (r.ok) expect(r.value.artifacts).toEqual([]);
+  });
+
+  it('retrieval_search returns err when semantic service not provided (A-2)', async () => {
+    const { ctx } = makeCtx(dir);
+    const r = await runTool(retrievalSearchTool, { query: 'login' }, ctx);
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.error.message).toMatch(/semantic service not provided/);
+  });
+
+  it('retrieval_search returns hits when semantic service is provided (A-2 assembly path)', async () => {
+    const { ctx } = makeCtx(dir);
+    const svc = new InMemorySemanticSearchService([
+      {
+        id: 'cred1',
+        filePath: '/repo/auth.ts',
+        startLine: 10,
+        endLine: 10,
+        snippet: 'verifyCredentials checks user login',
+        score: 0.92,
+      },
+      {
+        id: 'cred2',
+        filePath: '/repo/util.ts',
+        startLine: 1,
+        endLine: 1,
+        snippet: 'unrelated',
+        score: 0.5,
+      },
+    ]);
+    (ctx as { services: { semantic?: unknown } }).services.semantic = svc;
+    const r = await runTool(retrievalSearchTool, { query: 'login' }, ctx);
+    expect(r.ok).toBe(true);
+    if (r.ok) {
+      expect(r.value.channelEnabled).toBe(true);
+      expect(r.value.hits.length).toBeGreaterThan(0);
+      expect(r.value.hits[0]?.id).toBe('cred1');
+      // 字段透传
+      expect(r.value.hits[0]?.filePath).toBe('/repo/auth.ts');
+      expect(r.value.hits[0]?.snippet).toContain('verifyCredentials');
+    }
+  });
+
+  it('retrieval_search returns channelEnabled=false when semantic service is disabled (A-2)', async () => {
+    const { ctx } = makeCtx(dir);
+    const svc = new InMemorySemanticSearchService(
+      [
+        {
+          id: 'x',
+          filePath: '/a',
+          startLine: 1,
+          endLine: 1,
+          snippet: 'should not return',
+          score: 1,
+        },
+      ],
+      { enabled: false },
+    );
+    (ctx as { services: { semantic?: unknown } }).services.semantic = svc;
+    const r = await runTool(retrievalSearchTool, { query: 'login' }, ctx);
+    expect(r.ok).toBe(true);
+    if (r.ok) {
+      expect(r.value.channelEnabled).toBe(false);
+      expect(r.value.hits).toEqual([]);
+    }
+  });
+
+  it('retrieval_search rejects empty query (validate)', async () => {
+    const { ctx } = makeCtx(dir);
+    const r = await runTool(retrievalSearchTool, { query: '' }, ctx);
+    expect(r.ok).toBe(false);
   });
 
   it('all 15 core tools have manifests', async () => {

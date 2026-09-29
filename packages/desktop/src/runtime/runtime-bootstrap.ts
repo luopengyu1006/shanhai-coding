@@ -25,9 +25,14 @@
 
 import type {
   SnapshotPort as ContractsSnapshotPort,
+  EmbeddingBackend,
+  EmbeddingModelSpec,
+  SemanticSearchService,
   SessionId,
   SnapshotConfig,
+  VectorBackend,
 } from '@shanhai/contracts';
+import { DEFAULT_LOCAL_EMBEDDING_SPEC } from '@shanhai/contracts';
 import { createSnapshotSelector, Guard, type SnapshotSelector } from '@shanhai/guard';
 import type { SnapshotPort as KernelSnapshotPort } from '@shanhai/kernel';
 import {
@@ -46,6 +51,8 @@ import {
   ToolRegistry,
   WorkingMemoryService,
 } from '@shanhai/kernel';
+import { MockLocalEmbeddingAdapter } from '@shanhai/providers';
+import { CosineFallbackBackend } from '@shanhai/retrieval';
 import {
   closeDb,
   EventStore,
@@ -56,7 +63,12 @@ import {
   UsageRepository,
   WorkingMemoryRepository,
 } from '@shanhai/storage';
-import { ALL_M1_TOOLS, createRipgrepSearchService } from '@shanhai/tools-builtin';
+import {
+  ALL_M1_TOOLS,
+  ALL_M3_TOOLS,
+  createRipgrepSearchService,
+  createSemanticSearchService,
+} from '@shanhai/tools-builtin';
 
 export type RuntimeState = 'init' | 'boot' | 'ready' | 'shutdown' | 'exited';
 
@@ -79,6 +91,12 @@ export interface RuntimeHandle {
   recoveryService: RecoveryService;
   // M5-15.1：Guard（权限决策 + YOLO 三要素 + 不可豁免项）
   guard: Guard;
+  // A-2 / ADR-0023：语义通道（mock embedding + cosine-js 后端）。可被上层 / 测试访问
+  semanticService: SemanticSearchService;
+  // A-2 / ADR-0023：vector 后端（cosine-js）；semantic indexer 装配（M5-22）时直接写入
+  vectorBackend: VectorBackend;
+  // A-2 / ADR-0023：embedding 后端（mock）；M6-04 接真后替换
+  embeddingBackend: EmbeddingBackend;
   shutdown: () => Promise<void>;
 }
 
@@ -92,6 +110,11 @@ export interface RuntimeBootstrapOptions {
   // M5-19.1：全局日 / 月费用上限（Usd；null = 不限制）
   dailyCostUsdCap?: number | null;
   monthlyCostUsdCap?: number | null;
+  // A-2 / ADR-0023：embedding 配置（spec 决定 MockLocalEmbeddingAdapter 的 prefix / dims）；
+  //   缺省 = DEFAULT_LOCAL_EMBEDDING_SPEC（multilingual-e5-small，384 dim）
+  embeddingSpec?: EmbeddingModelSpec;
+  // A-2：项目键（semantic channel 索引键）；缺省 = 'default'
+  projectKey?: string;
   providers?: {
     chat(req: {
       role: string;
@@ -113,6 +136,10 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
 
   const toolRegistry = new ToolRegistry();
   for (const tool of ALL_M1_TOOLS) {
+    toolRegistry.register(tool);
+  }
+  // A-2 / ADR-0023：注册 retrieval_search 工具（M3 范畴，依赖 services.semantic 装配）
+  for (const tool of ALL_M3_TOOLS) {
     toolRegistry.register(tool);
   }
 
@@ -175,6 +202,37 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
     defaultCwd: workspaceRoot,
   });
 
+  // A-2 / ADR-0023：装配 semantic 通道三件套（EmbeddingBackend + VectorBackend +
+  //   SemanticChannelSource → SemanticSearchService），挂到 ctx.services.semantic 让
+  //   retrieval_search 工具（fs-tools.ts/retrieval-search-tool.ts）真实可用。
+  //
+  //   设计要点：
+  //     ① MockLocalEmbeddingAdapter 是 §3.2 测试基建（确定性 hash→vector），
+  //        M6-04 接真 ONNX 后只需替换实现类。
+  //     ② CosineFallbackBackend（§18.3 降级路径）进程内 Map 存储；sqlite-vec 加载失败时
+  //        仍是合法后端，不阻塞 semantic 通道。
+  //     ③ §5.6.4 三向校验缺失（embeddingBackend / vectorBackend 任一为 null）→ channel disabled，
+  //        retrieval_search 工具按 §0.4 显式抛错。
+  //     ④ 真实使用时需先建索引（semantic indexer 写满 cosine-js / sqlite-vec 后再查询）。
+  //        当前 MockLocalEmbeddingAdapter + 零索引 = 检索始终返空，与 mock 阶段一致；
+  //        装配链路才是本卡的核心交付。
+  const embeddingSpec: EmbeddingModelSpec = opts.embeddingSpec ?? DEFAULT_LOCAL_EMBEDDING_SPEC;
+  const projectKey = opts.projectKey ?? 'default';
+  const embeddingBackend = new MockLocalEmbeddingAdapter({ spec: embeddingSpec });
+  const vectorBackend = new CosineFallbackBackend(embeddingSpec.dimensions);
+  const semanticService = createSemanticSearchService({
+    projectKey,
+    embedding: embeddingBackend,
+    vector: vectorBackend,
+    expectedTriple: {
+      backend: embeddingSpec.runtime === 'api' ? 'api' : 'local',
+      model: embeddingSpec.id,
+      dims: embeddingSpec.dimensions,
+    },
+    // storedTriple 留 undefined：本卡不读落库 spec，§5.6.4 dim mismatch 校验由上层 semantic_indexer
+    //   完成（M3-04 / M5-22），本卡只保证 channel 装配通。
+  });
+
   // M5-02.1：SnapshotTimingScheduler（接管 run_start / periodic / before_dangerous / manual）
   //  duck-type：kernelSnapshotPort 暴露 capture(reason, targets) 接口，结构上兼容 SnapshotPortLike。
   const snapshotTiming = new SnapshotTimingScheduler(kernelSnapshotPort as never);
@@ -219,12 +277,14 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
       // MemoryFilter.status 是 MemoryStatus[] 强类型；这里 cast 兼容。
       list: (filter) => memoryService.list(filter as Parameters<MemoryService['list']>[0]),
     },
-    // A-1 / ADR-0022：把 ctx.services.retrieval 注入；后续（A-2）会再扩 working / memory / guard 等面。
+    // A-1 / ADR-0022：把 ctx.services.retrieval 注入；A-2 / ADR-0023 加 semantic；
+    //   后续（A-3）会再扩 working / memory / guard 等面的类型。
     services: {
       guard,
       artifacts: undefined,
       events: eventStore,
       retrieval: retrievalService,
+      semantic: semanticService,
       indexer: undefined,
       memory: memoryService,
       working: workingMemory,
@@ -294,9 +354,25 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
     memoryService,
     recoveryService,
     guard,
+    semanticService,
+    vectorBackend,
+    embeddingBackend,
     async shutdown() {
       state = 'shutdown';
       if (heartbeatTimer) clearInterval(heartbeatTimer);
+      try {
+        // §18.3 / §8.4：vector backend 是 cosine-js（进程内 Map），关闭清空即可
+        await vectorBackend.close();
+      } catch {
+        // ignore
+      }
+      try {
+        // §3.2 DI：MockLocalEmbeddingAdapter 无外部资源，dispose 是 no-op（接口仍保留，
+        //   M6-04 接真后 ONNX session / worker 释放走该路径）
+        await embeddingBackend.dispose();
+      } catch {
+        // ignore
+      }
       try {
         closeDb(db);
       } catch {

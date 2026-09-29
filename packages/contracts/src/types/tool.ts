@@ -163,12 +163,43 @@ export interface RipgrepSearchService {
   search(opts: RipgrepSearchOptions): Promise<RipgrepSearchHit[]>;
 }
 
+// A-2 / ADR-0023：tools-builtin 的 retrieval_search 工具经 ctx.services.semantic 注入 semantic
+//   通道能力。接口与 RipgrepSearchService 同型（最小面而非全量搬运），由 runtime 装配时
+//   把 @shanhai/retrieval 的 SemanticChannelSource（包 EmbeddingBackend + VectorBackend）包成
+//   该接口挂上；多通道融合（lexical + syntax + semantic 的 RRF）由 RetrievalService
+//   （@shanhai/retrieval）提供，留待 M3-05 + M5-05 检索层工具接入；本接口只暴露 semantic
+//   单通道子集，供 retrieval_search 工具直接调用。
+export interface SemanticSearchHit {
+  id: string;
+  filePath: string;
+  startLine: number;
+  endLine: number;
+  snippet: string;
+  score: number;
+}
+
+export interface SemanticSearchOptions {
+  query: string;
+  topK?: number;
+  /** 触发语义通道的最小相似度阈值；缺省不设（向量后端默认 0..1 范围全留） */
+  minScore?: number;
+}
+
+export interface SemanticSearchService {
+  /** 语义通道当前是否启用；§5.6.4 dim mismatch / 后端缺失时 = false */
+  readonly enabled: boolean;
+  search(opts: SemanticSearchOptions): Promise<SemanticSearchHit[]>;
+}
+
 export interface ToolServices {
   guard: unknown;
   artifacts: unknown;
   events: unknown;
   // A-1 / ADR-0022：可选；runtime（M1-21）未装配 RipgrepAdapter 时 grepTool 按 §0.4 显式抛错。
   retrieval?: RipgrepSearchService;
+  // A-2 / ADR-0023：可选；runtime 未装配 EmbeddingBackend + VectorBackend 时
+  //   retrieval_search 工具按 §0.4 显式抛错。
+  semantic?: SemanticSearchService;
   indexer?: unknown;
   memory: unknown;
   // §7.3 工作记忆四组件（Scratchpad / TodoStore / FileTouchSet / OpenQuestions）

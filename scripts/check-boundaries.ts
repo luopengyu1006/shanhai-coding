@@ -25,7 +25,7 @@ const ALLOWED_DEPS: Record<string, readonly string[]> = {
   'tools-builtin': ['contracts', 'storage', 'guard', 'retrieval'],
   kernel: ['contracts', 'config', 'storage', 'guard', 'providers', 'tools-builtin', 'telemetry'],
   cli: ['contracts', 'kernel'],
-  desktop: ['contracts', 'storage', 'guard', 'kernel', 'tools-builtin'],
+  desktop: ['contracts', 'storage', 'guard', 'kernel', 'providers', 'retrieval', 'tools-builtin'],
   renderer: ['contracts'],
   // ADR-0015（QQ-0005(b) 裁决）：eval 是顶层评测基建项目，允许依赖其装配所需的任意内部包
   eval: ['contracts', 'kernel', 'providers', 'storage', 'tools-builtin'],

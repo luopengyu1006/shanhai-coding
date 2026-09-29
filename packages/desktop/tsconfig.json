@@ -11,6 +11,8 @@
     { "path": "../contracts" },
     { "path": "../guard" },
     { "path": "../kernel" },
+    { "path": "../providers" },
+    { "path": "../retrieval" },
     { "path": "../storage" },
     { "path": "../tools-builtin" }
   ]

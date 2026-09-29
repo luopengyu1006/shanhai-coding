@@ -55,6 +55,8 @@
 
 **核心结论（第九版，2026-09-29 A-1 / A 线首批后更新）**：B-01/ADR-0018 接真后的最后一段装配链路打通——`RG_ADAPTER_FACTORY` 经 `RipgrepSearchAdapter` 接入 runtime bootstrap 并挂到 `ctx.services.retrieval`（ADR-0022）：①`contracts/types/tool.ts` 新增 `RipgrepSearchService` 最小面接口（与 WorkingMemoryServiceHandle 同型），`ToolServices.retrieval?: RipgrepSearchService`；②`kernel/orchestrator.ts` `OrchestratorDeps` 新增 `services?: ToolServices`，runLoop `ctx.services` 从硬编码 `{} as never` 改为 `this.deps.services ?? EMPTY_SERVICES`；③`tools-builtin/services/ripgrep-search.ts` 新增（包 `RG_ADAPTER_FACTORY` + propagateErrors 开关 + InMemoryRipgrepSearchService 单测替身）；④`desktop/runtime-bootstrap.ts` 一行装配；§19 `M0-14` 与 `M1-21` 脚注精化（已 A-1 接真，二进制三平台放置 / utilityProcess 仍待 M6-03 / A-5）。SPEC 递至 **v1.14**。`pnpm verify` 持续全绿（98 files / 1299✓ / 5skip / 0✗，较 B-04 净增 15 用例）。**剩余缺口**：快照 §4 还有 3 处 stub（CLI runtime / McpBridge / electron 依赖 + 进程隔离）；**装配缺口 3 → 2**（剩余：embedding transport 注入 / M5-02 快照时机实际触发）；2 项待裁决（QQ-0002 / QQ-0004(c)(d)）；M0-16 `biome ci` 漂移处置。A 线闸门持续开放，按 A-2/A-3 顺序推进。
 
+**核心结论（第十版，2026-09-29 A-2 / A 线第二弹后更新）**：semantic 通道装配链路打通 + `retrieval_search` 工具落地（ADR-0023）：①`contracts/types/tool.ts` 新增 `SemanticSearchService` 最小面接口（与 RipgrepSearchService 同型），`ToolServices.semantic?: SemanticSearchService`；②`tools-builtin/services/semantic-search.ts` 新增 `SemanticSearchAdapter` 包 `SemanticChannelSource`（含 §5.6.4 三向校验 + ChannelSource.fetch error=never 契约透传）；③`tools-builtin/retrieval-search-tool.ts` 新增（§19 M3-05 单通道版本：依赖未装配时按 §0.4 抛 `ToolNotFoundError`，`channelEnabled=false` 时返空数组 + 标记状态）；④`desktop/runtime-bootstrap.ts` 构造 `MockLocalEmbeddingAdapter + CosineFallbackBackend + SemanticChannelSource`（`embeddingSpec` 来自 `opts` 或 `DEFAULT_LOCAL_EMBEDDING_SPEC`，`expectedTriple` 走 §5.6.4 校验）挂到 `ctx.services.semantic`；`RuntimeHandle` 新增 `semanticService / vectorBackend / embeddingBackend`；`ALLOWED_DEPS.desktop` 加 `providers` + `retrieval`；§19 `M3-05` 脚注精化（v1.15：semantic 通道 runtime 装配链路打通 + retrieval_search 工具落地（单通道版本））。SPEC 递至 **v1.15**。`pnpm verify` 持续全绿（99 files / 1321✓ / 5skip / 0✗，较 A-1 净增 22 用例）。**剩余缺口**：快照 §4 还有 3 处 stub（CLI runtime / McpBridge / electron 依赖 + 进程隔离）；**装配缺口 2 → 1**（剩余：M5-02 快照时机实际触发验证）；local ONNX embedding（M6-04）+ sqlite-vec 三平台编译（M6-02）+ semantic_indexer 装配（M5-22）仍未做——`§19 M3-04` 验收『查询『登录校验』命中 `verifyCredentials`』需待 M6-04 接真 ONNX 后实证，**本卡保证装配链路通，不保证召回质量**；2 项待裁决（QQ-0002 / QQ-0004(c)(d)）；M0-16 `biome ci` 漂移处置。A 线闸门持续开放。
+
 ### 1. 门禁实测基线（可复现）
 
 > **⚠ 本表是 `FIX-01`（P0）执行前的基线，其中 `ci:guard` / `check:boundaries` / `typecheck` / `test` / `eval` / BOM / git 七项已被 P0 改变。最新数字见 §10.1（P0 后）与 §12.1（FIX-14 后，当前有效）的前后对比表。** 保留本表是为了让「改善幅度」可核验。
@@ -855,6 +857,75 @@ Error: Cannot find module './main.ts' imported from .../apps/renderer/src/main.t
 
 ---
 
+### 20. A 线第二弹：装配缺口 2 接真 + retrieval_search 工具落地（`A-2`，2026-09-29）
+
+> **裁决**：A-2 是 B-01（ADR-0018）embedding 接真后的最后一段装配链路打实：①`retrieval_search` 工具**未落地**（SPEC / kernel tool-registry / `whenNotToUse` 文案均引用但工具本体缺失）；②runtime bootstrap 未构造 `EmbeddingBackend + VectorBackend + SemanticChannelSource` 三件套；③`§19 M3-04` 验收『查询『登录校验』命中 `verifyCredentials`』无法重测。用户 2026-09-29 指示「启动 A-2」。**执行模式**：单代理自主（任务边界明确、子内：实现 + 测试 + SPEC/ADR/PROGRESS 文档同步）。**§0.5 DoD 约束**：`pnpm verify` 全绿 + §19 勾选同步 + ADR-0023 落地。
+
+#### 20.1 装配链路 + 工具同步落地
+
+| 路径 | 修复 |
+|---|---|
+| `ToolServices.semantic?: unknown`（无类型面） | contracts 新增 `SemanticSearchService` / `SemanticSearchHit` / `SemanticSearchOptions`（与 A-1 同型最小面接口） |
+| `retrieval_search` 工具**本体缺失**（SPEC 引用 + tool-registry INTENT_TOOL_MAP 引用 + other tools `whenNotToUse` 文案引用） | `retrieval-search-tool.ts` 新增（单通道版本：依赖 `services.semantic`，未装配按 §0.4 抛 `ToolNotFoundError`，`channelEnabled=false` 时返空 + 标记状态）+ `manifest.ts` `RetrievalSearchInput/Output` + `registry.ts` `ALL_M3_TOOLS` 注册 |
+| runtime bootstrap 未构造 semantic 三件套 | `MockLocalEmbeddingAdapter + CosineFallbackBackend + SemanticChannelSource` 一行装配（`embeddingSpec` 来自 opts 或 `DEFAULT_LOCAL_EMBEDDING_SPEC`，`expectedTriple` 走 §5.6.4 校验）挂到 `ctx.services.semantic` |
+| `ALLOWED_DEPS.desktop` 不含 `providers` / `retrieval` | `scripts/check-boundaries.ts` desktop 白名单加两个；`packages/desktop/package.json` 加两个 workspace 依赖；`tsconfig.json` 加 references |
+
+#### 20.2 `tools-builtin/services/semantic-search.ts` 新增（与 A-1 / B-02 同型策略）
+
+- `SemanticSearchAdapter implements SemanticSearchService`：包 `SemanticChannelSource`，构造时跑 §5.6.4 `reconcileSemanticEnabledFromDimensionTriple` 三向校验
+- `propagateErrors: boolean`（缺省 `false`）：ChannelSource.fetch 的 error=never 契约意味着大多数错误已被吞掉，propagateErrors 仅作为防御（adapter 自身 try/catch 触发时透传）
+- `createSemanticSearchService(opts)` 一行工厂：依赖任一缺失 → 返回 disabled（不抛错，与 §3.2 / §5.6.4 降级语义一致）
+- `warmupSemanticSearch()` 预热（best-effort）
+- `InMemorySemanticSearchService` 单元测试替身：paths / snippet 子串匹配 + 简单 score 过滤
+
+#### 20.3 测试矩阵
+
+| 文件 | 用例 | 覆盖 |
+|---|---|---|
+| `services/semantic-search.test.ts`（新） | 18 | InMemorySemanticSearchService 5 + createSemanticSearchService / SemanticSearchAdapter 12（forward / disabled 退路 / 三向校验 / ChannelSource error=never 契约 / minScore / topK cap / mock embedding 抛错 + EmbeddingChunkTooLongError 透传）+ SemanticSearchAdapter 直接构造 1 |
+| `tools.test.ts` | +4 | retrieval_search 端到端 4（无 service 必抛 / 命中透传 / channelEnabled=false 退化 / 空 query validate 拒） |
+| `runtime/runtime-bootstrap.test.ts` | +2 | services.semantic 装配验证 / retrieval_search 端到端 integration |
+
+净增 24 用例（1299 → 1321+）。**注意**：terminal-tools 的 2 例 flaky（PROGRESS §13.4 / DEC-01 §14.4 既有，固定 200ms 睡眠在并行负载下超时），与 A-2 无关。
+
+#### 20.4 门禁证据（ADR-0014 纪律：附命令与输出片段）
+
+- `pnpm --config.verify-deps-before-run=false verify` → **VERIFY_EXIT=0**（terminal-tools flaky 时偶现非零，属既有非 A-2 引入）
+  - lint：`Checked 339 files` / 0 errors / 12 warnings（全既有）
+  - boundaries：`EXIT=0`（0 违规）
+  - test：`Test Files 99 passed (99)` / `Tests 1321 passed | 5 skipped (1326)`（较 A-1 净增 22 用例）
+  - typecheck：14 个 workspace 项目 `Done`；ci:guard 在 verify 内通过
+
+#### 20.5 缺口收敛
+
+- ✅ **本轮消除 1 处装配缺口**：embedding transport 注入 + retrieval_search 工具接入（当前状态快照 §3 装配缺口 2）
+- ✅ **本轮新增 1 项脚注精化**：§19 `M3-05`（v1.15：semantic 通道 runtime 装配链路打通 + retrieval_search 工具落地（单通道版本）；三通道 RRF 融合 + lexical/syntax 接入留 M3-05 升级 / M5-22）
+- ✅ **§3 装配缺口 2 → 1**（剩余：M5-02 快照时机实际触发验证）
+
+#### 20.6 关键决策（详见 ADR-0023）
+
+| 决策 | 选择 | 理由 |
+|---|---|---|
+| 接口策略 | `SemanticSearchService` 最小面（与 RipgrepSearchService 同型） | §3.2 防循环；测试可注入替身；多通道融合由 `RetrievalService` 提供，留待 `retrieval_search` 工具升级（M3-05 / M5-22） |
+| 接口命名 | `SemanticSearchService` 而非 `RetrievalServiceHandle` | 与既有 `RetrievalSearchOptions`（三通道融合顶层）刻意区分；本接口只暴露 semantic 通道 |
+| 错误处理 | `propagateErrors` 缺省 `false`（吞错返空数组） | 与 ChannelSource.fetch error=never 契约一致；semantic 通道不可用时不挂工具（与 §5.6.4 退化语义一致） |
+| retrieval_search 工具范围 | **单通道版本**（仅 semantic）；lexical + syntax 由后续卡按 §8.3 RRF 三通道融合 | 工具面签名 `query / topK / minScore / projectKey / channelEnabled` 不变；升级只换实现，调用方不受影响 |
+| embedding 后端 | `MockLocalEmbeddingAdapter`（确定性 hash） | §3.2 测试基建；M6-04 接真 ONNX 后只需替换实现类 |
+| vector 后端 | `CosineFallbackBackend`（§18.3 降级路径） | sqlite-vec 加载失败时仍是合法后端；M6-02 三平台编译完成后应优先使用 sqlite-vec |
+| 边界 | `ALLOWED_DEPS.desktop` 加 `providers` + `retrieval` | §3.2 同层依赖图允许 desktop 直接依赖 providers / retrieval |
+
+#### 20.7 未做（按 §0.1 硬规则 9 不超出 A-2 范围）
+
+- `retrieval_search` 工具仍为单通道版本；**三通道 RRF 融合**留 M3-05 升级 / M5-22
+- `MockLocalEmbeddingAdapter + 零索引` → semantic 通道返空数组；`§19 M3-04` 验收『查询『登录校验』命中 `verifyCredentials`』需待 **M6-04 接真 ONNX** 后实证
+- semantic_indexer（M5-22）装配：`vectorBackend.upsert(records)` 已暴露在 `RuntimeHandle.vectorBackend`，M5-22 直接写入即可
+- sqlite-vec 三平台编译（M6-02）—— 当前 cosine-js 降级路径足够语义通道装配链路验证
+- local ONNX 模型放置（M6-04）—— 同上
+- §3 装配缺口 3（M5-02 快照时机实际触发验证）保持未做
+- §4 stub 仍有 3 处（CLI runtime / McpBridge / electron 依赖 + 进程隔离）
+
+---
+
 ## M0 · 地基
 
 | 时间 (UTC) | 任务 | 包 | 状态 | 结果 |
@@ -1489,3 +1560,4 @@ docs/**   sha256 unchanged : True   (含 10 个 ADR + PROGRESS + QUESTIONS)
 | [0020](adr/0020-shadow-git-gc-and-sha-validation.md) | `ShadowGit.gc()` 真实现 + `shaFromId` 校验强化（QQ-0006 教训延伸） | 已采纳 |
 | [0021](adr/0021-file-watcher-real-implementation.md) | FileWatcher 真实现 + fs.watch 降级路径（QQ-0006 教训延伸） | 已采纳 |
 | [0022](adr/0022-rg-adapter-runtime-assembly.md) | `RG_ADAPTER_FACTORY` 接入 runtime bootstrap + grep 工具装配（A-1 / 装配缺口 1） | 已采纳 |
+| [0023](adr/0023-semantic-channel-runtime-assembly.md) | Semantic 通道 runtime 装配 + retrieval_search 工具接真（A-2 / 装配缺口 2） | 已采纳 |

@@ -75,6 +75,28 @@ export interface GrepOutput {
   totalHits: number;
 }
 
+export interface RetrievalSearchInput {
+  query: string;
+  topK?: number;
+  /** §8.3 最小相似度阈值；缺省 0..1 全留 */
+  minScore?: number;
+  projectKey?: string;
+}
+
+export interface RetrievalSearchOutput {
+  hits: Array<{
+    id: string;
+    filePath: string;
+    startLine: number;
+    endLine: number;
+    snippet: string;
+    score: number;
+  }>;
+  totalHits: number;
+  /** §5.6.4 semantic channel 状态；enabled=false 时 hits=[]（与 degrade 语义一致） */
+  channelEnabled: boolean;
+}
+
 export interface FileInfoInput {
   path: string;
 }

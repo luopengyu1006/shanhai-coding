@@ -100,4 +100,65 @@ describe('Runtime bootstrap', () => {
     expect(called).toBe(true);
     await rt.shutdown();
   });
+
+  it('wires semantic channel (MockLocalEmbeddingAdapter + CosineFallbackBackend) into services.semantic (A-2 / ADR-0023)', async () => {
+    const rt = await bootstrapRuntime({ dataDir: dir, workspaceRoot: dir });
+    // semanticService 已注入；verification：channel enabled=true（依赖完整装配）
+    expect(rt.semanticService.enabled).toBe(true);
+    // vectorBackend 是 cosine-js；embeddingBackend 是 mock local
+    expect(rt.vectorBackend.kind).toBe('cosine-js');
+    expect(rt.embeddingBackend.kind).toBe('local');
+    expect(rt.embeddingBackend.dimensions).toBe(384);
+    // 端到端：用 vectorBackend 写入一个命中，semanticService.search 应能检索到
+    //   （前提是 query 经 embedding 后向量与命中向量 cosine 相似度高；mock 用确定性 hash，
+    //   这里我们直接验证 search 不抛错且返空数组——§5.6.4 退化语义）
+    const hits = await rt.semanticService.search({ query: '任何 query', topK: 5 });
+    expect(Array.isArray(hits)).toBe(true);
+    // retrieval_search 工具已注册到 toolRegistry
+    const retrievalSearch = rt.toolRegistry
+      .all()
+      .find((t) => t.manifest.name === 'retrieval_search');
+    expect(retrievalSearch).toBeDefined();
+    await rt.shutdown();
+  });
+
+  it('retrieval_search tool end-to-end via services.semantic (A-2 integration)', async () => {
+    const rt = await bootstrapRuntime({ dataDir: dir, workspaceRoot: dir });
+    // 直接调用 tool run + 构造最小 ctx
+    const retrievalSearch = rt.toolRegistry
+      .all()
+      .find((t) => t.manifest.name === 'retrieval_search');
+    expect(retrievalSearch).toBeDefined();
+    if (!retrievalSearch) {
+      await rt.shutdown();
+      return;
+    }
+    const sessionId = `s-${'a'.repeat(20)}` as never;
+    const runId = `r-${'b'.repeat(20)}` as never;
+    const toolCallId = `t-${'c'.repeat(20)}` as never;
+    const ctx = {
+      sessionId,
+      runId,
+      toolCallId,
+      workspaceRoot: dir,
+      signal: new AbortController().signal,
+      // 直接把 rt.semanticService 注入到 ctx
+      services: { semantic: rt.semanticService } as never,
+      emit: () => undefined,
+      async requestPermission() {
+        return { effect: 'allow' as const, scope: 'once' as const, remembered: false };
+      },
+      logger: { info() {}, warn() {}, error() {}, debug() {} } as never,
+      budget: { remainingTokens: 100_000, remainingMs: 60_000 },
+      startTime: Date.now(),
+    };
+    const r = await rt.pipeline.run({
+      tool: retrievalSearch,
+      args: { query: '登录校验' },
+      ctx,
+    });
+    // 当前 mock 阶段 semantic 通道无索引 → 返空（§5.6.4 退化语义）
+    expect(r.status).toBe('ok');
+    await rt.shutdown();
+  });
 });

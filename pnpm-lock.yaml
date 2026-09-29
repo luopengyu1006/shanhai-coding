@@ -99,6 +99,12 @@ importers:
       '@shanhai/kernel':
         specifier: workspace:*
         version: link:../kernel
+      '@shanhai/providers':
+        specifier: workspace:*
+        version: link:../providers
+      '@shanhai/retrieval':
+        specifier: workspace:*
+        version: link:../retrieval
       '@shanhai/storage':
         specifier: workspace:*
         version: link:../storage
