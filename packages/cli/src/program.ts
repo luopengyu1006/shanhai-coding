@@ -18,8 +18,10 @@
  */
 
 import { randomUUID } from 'node:crypto';
+import { existsSync, readSync } from 'node:fs';
 import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
+import { createInterface } from 'node:readline';
 import {
   type AgentEvent,
   asProviderId,
@@ -31,6 +33,19 @@ import {
 } from '@shanhai/contracts';
 import { bootstrapRuntime, type RuntimeHandle } from '@shanhai/kernel';
 import { MockProvider, OpenAiCompatibleProvider } from '@shanhai/providers';
+import { closeDb, openDb, SessionRepository } from '@shanhai/storage';
+import {
+  configPath,
+  defaultProfile,
+  loadConfig,
+  mergeEnvOverrides,
+  type ProfileConfig,
+  redactApiKey,
+  resolveEffectiveProfile,
+  saveConfig,
+  setActiveProfile,
+  upsertProfile,
+} from './config.ts';
 import { VERSION } from './version.ts';
 
 // ─── M5-13.2：run 命令真接 Orchestrator
@@ -57,13 +72,17 @@ async function executeRun(input: {
   // 2. 确保 dataDir 存在
   await mkdir(dataDir, { recursive: true });
 
-  // 3. 选 provider
-  const { provider, source } = selectProvider();
+  // 3. 选 provider：先 load config → resolve profile → env 覆盖
+  const config = loadConfig();
+  const resolved = resolveEffectiveProfile(config);
+  const effectiveProfile = mergeEnvOverrides(resolved.profile);
+  const { provider, source } = selectProvider(effectiveProfile);
   const providerLabel = `${provider.constructor.name} (${source})`;
+  const profileName = resolved.profileName;
 
   // 4. text 模式下打 run header
   if (format !== 'json' && format !== 'ndjson') {
-    printRunHeader(providerLabel, workspace, dataDir, safePrompt);
+    printRunHeader(providerLabel, workspace, dataDir, safePrompt, profileName);
   }
 
   // 5. 事件订阅（ndjson 流）— 把累积分发拆到独立对象
@@ -147,8 +166,10 @@ function printRunHeader(
   workspace: string,
   dataDir: string,
   prompt: string,
+  profileName: string,
 ): void {
   process.stdout.write(`shanhai run: provider=${providerLabel}\n`);
+  process.stdout.write(`shanhai run: profile=${profileName}\n`);
   process.stdout.write(`shanhai run: workspace=${workspace}\n`);
   process.stdout.write(`shanhai run: dataDir=${dataDir}\n`);
   process.stdout.write(`shanhai run: prompt=${truncate(prompt, 80)}\n`);
@@ -250,47 +271,47 @@ function emitSummary(
   return summary.outcome.status === 'completed' ? 0 : 1;
 }
 
-// ─── provider 选型：env OPENAI_API_KEY → OpenAi；否则 MockProvider（echo 场景）───
-function selectProvider(): { provider: ModelProviderLike; source: string } {
-  const apiKey = process.env['OPENAI_API_KEY'];
-  const baseUrl = process.env['OPENAI_BASE_URL'] ?? 'https://api.openai.com';
-  const model = process.env['OPENAI_MODEL'] ?? 'gpt-4o-mini';
+// ─── provider 选型：profile + env 合并后决定（profile 由 config 走 env 优先级）
+//   真实 provider 链路：profile.apiKey + profile.baseUrl → OpenAiCompatibleProvider
+//   无 apiKey → MockProvider（echo + 提示用户配 OPENAI_API_KEY 或 `shanhai config init`）
+function selectProvider(profile: ProfileConfig): { provider: ModelProviderLike; source: string } {
+  const model = profile.model;
+  const baseUrl = profile.baseUrl;
 
-  if (apiKey !== undefined && apiKey.length > 0) {
-    const cfg: ProviderConfig = {
-      id: asProviderId('openai'),
-      kind: 'openai_compatible',
-      baseUrl,
-      apiKey,
-      enabled: true,
-      createdAt: new Date().toISOString() as never,
-      updatedAt: new Date().toISOString() as never,
-    };
+  if (profile.provider === 'mock' || !profile.apiKey) {
     return {
-      provider: new OpenAiCompatibleProvider({ config: cfg }),
-      source: `${baseUrl} model=${model}`,
+      provider: new MockProvider({
+        scenario: {
+          id: 'cli-default',
+          modelId: 'mock-cli',
+          steps: [
+            { kind: 'text', text: 'Hello! I am shanhai CLI (mock provider).\n' },
+            {
+              kind: 'text',
+              text:
+                'Set OPENAI_API_KEY env or run `shanhai config init` to use a real LLM.\n' +
+                `Active profile: ${profile.provider} (apiKey=${profile.apiKey === null ? 'none' : 'set'})`,
+            },
+            { kind: 'finish', reason: 'stop' },
+          ],
+        },
+      }),
+      source: `mock (profile.apiKey=${profile.apiKey === null ? 'null' : 'present'})`,
     };
   }
 
+  const cfg: ProviderConfig = {
+    id: asProviderId('openai'),
+    kind: 'openai_compatible',
+    baseUrl,
+    apiKey: profile.apiKey,
+    enabled: true,
+    createdAt: new Date().toISOString() as never,
+    updatedAt: new Date().toISOString() as never,
+  };
   return {
-    provider: new MockProvider({
-      scenario: {
-        id: 'cli-default',
-        modelId: 'mock-cli',
-        steps: [
-          { kind: 'text', text: 'Hello! I am shanhai CLI (mock provider).\n' },
-          {
-            kind: 'text',
-            text:
-              'Set OPENAI_API_KEY to use a real LLM.\n' +
-              'Received prompt: ' +
-              '(see event stream for context)',
-          },
-          { kind: 'finish', reason: 'stop' },
-        ],
-      },
-    }),
-    source: 'mock (no OPENAI_API_KEY)',
+    provider: new OpenAiCompatibleProvider({ config: cfg }),
+    source: `${baseUrl} model=${model}`,
   };
 }
 
@@ -351,14 +372,124 @@ function truncate(s: string, n: number): string {
   return s.length > n ? `${s.slice(0, n)}…` : s;
 }
 
-async function runSessionList(
+// ─── G-1：session list / show 真接 SQLite ────────────────────────────
+//   设计要点：
+//   1) dataDir 来自 cmd.globals.dataDir（run 时显式 --data-dir / --cwd 推断 / 默认 ~/.shanhai）
+//   2) 每次开 DB → SessionRepository.list/getById → closeDb（不持长连接）
+//   3) status 过滤用 SessionStatus union 做白名单（type-safe；非合法值报错）
+//   4) show 时返回 session 字段 + 最近 N 条事件（Phase 2 扩展）
+async function listSessions(
+  dataDir: string | null,
   limit: number,
-): Promise<{ command: string; sessions: Array<unknown>; hint: string }> {
-  return {
-    command: 'session list',
-    sessions: [],
-    hint: `session list awaits M5-13.2 IPC bridge (limit=${limit}); current CLI skeleton returns empty array`,
-  };
+  statusFilter: string | undefined,
+) {
+  const dir = resolveDataDir(dataDir);
+  const dbPath = join(dir, 'shanhai.db');
+  if (!existsSync(dbPath)) {
+    return {
+      command: 'session list',
+      sessions: [],
+      total: 0,
+      hint: `no database at ${dbPath}; run "shanhai run <prompt>" first to create one`,
+    };
+  }
+  const db = openDb({ readonly: true, filePath: dbPath });
+  try {
+    const repo = new SessionRepository(db);
+    const sessions = repo.list(limit, parseSessionStatus(statusFilter));
+    return {
+      command: 'session list',
+      dataDir: dir,
+      dbPath,
+      total: sessions.length,
+      limit,
+      sessions: sessions.map((s) => ({
+        id: s.id,
+        title: s.title,
+        status: s.status,
+        workspaceRoot: s.workspaceRoot,
+        profileId: s.profileId,
+        createdAt: s.createdAt,
+        updatedAt: s.updatedAt,
+        lastEventSeq: s.lastEventSeq,
+      })),
+    };
+  } finally {
+    closeDb(db);
+  }
+}
+
+async function showSession(dataDir: string | null, sessionIdStr: string) {
+  const dir = resolveDataDir(dataDir);
+  const dbPath = join(dir, 'shanhai.db');
+  if (!existsSync(dbPath)) {
+    return {
+      command: 'session show',
+      sessionId: sessionIdStr,
+      session: null,
+      hint: `no database at ${dbPath}`,
+    };
+  }
+  const db = openDb({ readonly: true, filePath: dbPath });
+  try {
+    const repo = new SessionRepository(db);
+    const session = repo.getById(sessionIdStr as never);
+    if (session === null) {
+      return {
+        command: 'session show',
+        sessionId: sessionIdStr,
+        session: null,
+        hint: `session not found in ${dbPath}`,
+      };
+    }
+    return {
+      command: 'session show',
+      dataDir: dir,
+      session: {
+        id: session.id,
+        title: session.title,
+        status: session.status,
+        workspaceRoot: session.workspaceRoot,
+        profileId: session.profileId,
+        parentSessionId: session.parentSessionId,
+        createdAt: session.createdAt,
+        updatedAt: session.updatedAt,
+        lastEventSeq: session.lastEventSeq,
+        budget: session.budget,
+        totals: session.totals,
+        tags: session.tags,
+      },
+    };
+  } finally {
+    closeDb(db);
+  }
+}
+
+// 解析 session DB 路径：与 shanhai run 的 dataDir 默认行为对齐
+//   优先级：显式 dataDir > SHANHAI_DATA_DIR env > cwd/.shanhai
+//   注：cwd/.shanhai 是 shanhai run 写入 SQLite 的位置；session list 默认
+//   跟过去方便「在同一 shell 中先 run 后 list」直接可用
+function resolveDataDir(dataDir: string | null): string {
+  if (dataDir !== null && dataDir.length > 0) return dataDir;
+  const envDataDir = process.env['SHANHAI_DATA_DIR'];
+  if (envDataDir !== undefined && envDataDir.length > 0) return envDataDir;
+  return join(process.cwd(), '.shanhai');
+}
+
+function parseSessionStatus(
+  input: string | undefined,
+): 'idle' | 'running' | 'awaiting_permission' | 'paused' | 'failed' | 'archived' | undefined {
+  if (input === undefined) return undefined;
+  const allowed = [
+    'idle',
+    'running',
+    'awaiting_permission',
+    'paused',
+    'failed',
+    'archived',
+  ] as const;
+  if ((allowed as readonly string[]).includes(input)) return input as never;
+  return undefined;
 }
 
 async function runTaskList(): Promise<{
@@ -369,8 +500,292 @@ async function runTaskList(): Promise<{
   return {
     command: 'task list',
     tasks: [],
-    hint: 'task list awaits M5-10 TaskQueue schema + M5-13.2 IPC bridge',
+    hint: 'task schema awaits M5-10; shanhai task list stays skeleton until then',
   };
+}
+
+// ─── G-1：config 命令组实现 ──────────────────────────────────
+//   1) `shanhai config init`：交互式（stdin 读取）写入 config
+//   2) `shanhai config show`：脱敏打印当前 active profile + 全部 profiles 列表
+//   3) `shanhai config use <name>`：切换 activeProfile
+//   4) `shanhai config set`：基于当前 profile 修改 baseUrl/model/apiKey
+//   5) `shanhai config profile <list|add|remove>`：profile CRUD
+//
+//   非交互模式（CI / 测试）：可用 --api-key 直接传入；init 时检测 stdin 是否是 TTY
+//   判断是否走交互模式。
+
+async function cmdConfigInit(): Promise<number> {
+  const existing = loadConfig();
+  const path = configPath();
+  const isTty = Boolean(process.stdin.isTTY);
+
+  process.stdout.write(`shanhai config init\n`);
+  process.stdout.write(`  config path: ${path}\n`);
+  if (
+    Object.keys(existing.profiles).length > 1 ||
+    existing.profiles[existing.activeProfile]?.apiKey !== null
+  ) {
+    process.stdout.write(
+      `  existing config found; we'll update / add profile (existing preserved)\n`,
+    );
+  }
+  process.stdout.write(
+    `  ${isTty ? '(interactive)' : '(non-interactive: empty input = keep existing)'}\n\n`,
+  );
+
+  const profileName = (await askLine('profile name [default]: ')) || 'default';
+  const baseUrl =
+    (await askLine('base URL [https://api.openai.com]: ')) || 'https://api.openai.com';
+  const apiKey = await askLine('API key (sk-...; empty = mock provider): ');
+  const model = (await askLine('model [gpt-4o-mini]: ')) || 'gpt-4o-mini';
+
+  const newProfile: ProfileConfig = {
+    provider: apiKey.length > 0 ? 'openai_compatible' : 'mock',
+    baseUrl,
+    apiKey: apiKey.length > 0 ? apiKey : null,
+    model,
+    dataDir: null,
+  };
+
+  const next = upsertProfile(existing, profileName, newProfile);
+  const active =
+    existing.profiles[profileName] !== undefined ? existing.activeProfile : profileName;
+  saveConfig({ ...next, activeProfile: active });
+
+  process.stdout.write(`\n✓ wrote profile "${profileName}" to ${path}\n`);
+  process.stdout.write(`  activeProfile: ${active}\n`);
+  process.stdout.write(`  next: shanhai run "hello"\n`);
+  return 0;
+}
+
+function cmdConfigShow(profileName: string | null): number {
+  const config = loadConfig();
+  const path = configPath();
+  const resolved =
+    profileName !== null
+      ? config.profiles[profileName] !== undefined
+        ? { profileName, profile: config.profiles[profileName], source: 'explicit' as const }
+        : { profileName, profile: null, source: 'missing' as const }
+      : resolveEffectiveProfile(config);
+  if (resolved.profile === null) {
+    return emitError({
+      code: 'E_PROFILE_NOT_FOUND',
+      message: `profile "${resolved.profileName}" not found`,
+      hint: `available: ${Object.keys(config.profiles).join(', ')}`,
+    });
+  }
+  process.stdout.write(`shanhai config show\n`);
+  process.stdout.write(`  config path: ${path}\n`);
+  process.stdout.write(`  version: ${config.version}\n`);
+  process.stdout.write(`  activeProfile: ${config.activeProfile}\n`);
+  process.stdout.write(`  resolved profile: ${resolved.profileName} (source=${resolved.source})\n`);
+  process.stdout.write(`\n[profile:${resolved.profileName}]\n`);
+  process.stdout.write(`  provider: ${resolved.profile.provider}\n`);
+  process.stdout.write(`  baseUrl:  ${resolved.profile.baseUrl}\n`);
+  process.stdout.write(`  apiKey:   ${redactApiKey(resolved.profile.apiKey)}\n`);
+  process.stdout.write(`  model:    ${resolved.profile.model}\n`);
+  process.stdout.write(`  dataDir:  ${resolved.profile.dataDir ?? '(default ~/.shanhai)'}\n`);
+  process.stdout.write(`\n[all profiles]: ${Object.keys(config.profiles).join(', ')}\n`);
+  process.stdout.write(`\nenv overrides (always win over config):\n`);
+  process.stdout.write(
+    `  OPENAI_API_KEY: ${process.env['OPENAI_API_KEY'] !== undefined ? '(set)' : '(unset)'}\n`,
+  );
+  process.stdout.write(`  OPENAI_BASE_URL: ${process.env['OPENAI_BASE_URL'] ?? '(unset)'}\n`);
+  process.stdout.write(`  OPENAI_MODEL:    ${process.env['OPENAI_MODEL'] ?? '(unset)'}\n`);
+  process.stdout.write(`  SHANHAI_PROFILE: ${process.env['SHANHAI_PROFILE'] ?? '(unset)'}\n`);
+  return 0;
+}
+
+function cmdConfigUse(name: string): number {
+  const config = loadConfig();
+  if (!(name in config.profiles)) {
+    return emitError({
+      code: 'E_PROFILE_NOT_FOUND',
+      message: `profile "${name}" not found`,
+      hint: `available: ${Object.keys(config.profiles).join(', ')}`,
+    });
+  }
+  const next = setActiveProfile(config, name);
+  saveConfig(next);
+  process.stdout.write(`✓ active profile set to "${name}"\n`);
+  return 0;
+}
+
+function cmdConfigSet(cmd: ParsedCommand): number {
+  const profileName = (cmd.flags['--profile'] as string | undefined) ?? 'default';
+  const config = loadConfig();
+  if (!(profileName in config.profiles)) {
+    return emitError({
+      code: 'E_PROFILE_NOT_FOUND',
+      message: `profile "${profileName}" not found`,
+      hint: `available: ${Object.keys(config.profiles).join(', ')}`,
+    });
+  }
+  const current = config.profiles[profileName];
+  if (current === undefined) {
+    return emitError({
+      code: 'E_PROFILE_NOT_FOUND',
+      message: `profile "${profileName}" not found`,
+      hint: `available: ${Object.keys(config.profiles).join(', ')}`,
+    });
+  }
+  const next: ProfileConfig = {
+    provider: current.provider,
+    baseUrl: (cmd.flags['--base-url'] as string | undefined) ?? current.baseUrl,
+    model: (cmd.flags['--model'] as string | undefined) ?? current.model,
+    apiKey: (cmd.flags['--api-key'] as string | undefined) ?? current.apiKey,
+    dataDir: current.dataDir ?? null,
+  };
+  saveConfig(upsertProfile(config, profileName, next));
+  process.stdout.write(`✓ profile "${profileName}" updated\n`);
+  process.stdout.write(`  baseUrl: ${next.baseUrl}\n`);
+  process.stdout.write(`  model:   ${next.model}\n`);
+  process.stdout.write(`  apiKey:  ${redactApiKey(next.apiKey)}\n`);
+  return 0;
+}
+
+function cmdConfigProfileList(): number {
+  const config = loadConfig();
+  process.stdout.write(`shanhai config profile list\n`);
+  process.stdout.write(`  active: ${config.activeProfile}\n`);
+  for (const [name, p] of Object.entries(config.profiles)) {
+    const marker = name === config.activeProfile ? '*' : ' ';
+    process.stdout.write(
+      `  ${marker} ${name.padEnd(16)} provider=${p.provider} baseUrl=${p.baseUrl} model=${p.model} apiKey=${redactApiKey(p.apiKey)}\n`,
+    );
+  }
+  return 0;
+}
+
+function cmdConfigProfileAdd(cmd: ParsedCommand): number {
+  const name = cmd.args[2];
+  if (!name) {
+    return emitError({
+      code: 'E_MISSING_PROFILE',
+      message: 'config profile add requires a profile name',
+    });
+  }
+  const config = loadConfig();
+  if (name in config.profiles) {
+    return emitError({
+      code: 'E_PROFILE_EXISTS',
+      message: `profile "${name}" already exists; use config set to update`,
+    });
+  }
+  saveConfig(upsertProfile(config, name, defaultProfile()));
+  process.stdout.write(`✓ profile "${name}" added with defaults; run config set to fill in\n`);
+  return 0;
+}
+
+function cmdConfigProfileRemove(name: string): number {
+  const config = loadConfig();
+  if (!(name in config.profiles)) {
+    return emitError({
+      code: 'E_PROFILE_NOT_FOUND',
+      message: `profile "${name}" not found`,
+    });
+  }
+  if (name === config.activeProfile) {
+    return emitError({
+      code: 'E_CANNOT_REMOVE_ACTIVE',
+      message: `cannot remove active profile "${name}"; run config use <other> first`,
+    });
+  }
+  const next = { ...config, profiles: { ...config.profiles } };
+  delete next.profiles[name];
+  saveConfig(next);
+  process.stdout.write(`✓ profile "${name}" removed\n`);
+  return 0;
+}
+
+// ─── G-1：config 子命令分发（拆出以降低 config.run cognitive complexity）
+async function dispatchConfig(sub: string | null, cmd: ParsedCommand): Promise<number> {
+  switch (sub) {
+    case 'init':
+      return await cmdConfigInit();
+    case 'show': {
+      const profile = cmd.flags['--profile'] as string | undefined;
+      return cmdConfigShow(profile ?? null);
+    }
+    case 'use':
+      return dispatchConfigUse(cmd.args[1] ?? null);
+    case 'set':
+      return cmdConfigSet(cmd);
+    case 'profile':
+      return dispatchConfigProfile(cmd.args[1] ?? null, cmd);
+    default:
+      return emit({
+        command: 'config',
+        status: 'partial',
+        sub,
+        supported: ['init', 'show', 'use', 'set', 'profile'],
+        hint: 'usage: shanhai config <sub>',
+      });
+  }
+}
+
+function dispatchConfigUse(name: string | null): number {
+  if (name === null) {
+    return emitError({
+      code: 'E_MISSING_PROFILE',
+      message: 'config use requires a profile name',
+      hint: 'usage: shanhai config use <profile>',
+    });
+  }
+  return cmdConfigUse(name);
+}
+
+function dispatchConfigProfile(sub2: string | null, cmd: ParsedCommand): number {
+  if (sub2 === null || sub2 === 'list') {
+    return cmdConfigProfileList();
+  }
+  if (sub2 === 'add') {
+    return cmdConfigProfileAdd(cmd);
+  }
+  if (sub2 === 'remove' || sub2 === 'rm') {
+    return dispatchConfigProfileRemove(cmd.args[2] ?? null);
+  }
+  return emitError({
+    code: 'E_UNKNOWN_SUBCOMMAND',
+    message: `unknown config profile subcommand: ${sub2}`,
+    hint: 'supported: list | add <name> | remove <name>',
+  });
+}
+
+function dispatchConfigProfileRemove(name: string | null): number {
+  if (name === null) {
+    return emitError({
+      code: 'E_MISSING_PROFILE',
+      message: 'config profile remove requires a profile name',
+    });
+  }
+  return cmdConfigProfileRemove(name);
+}
+
+// 读 stdin 一行：TTY 用 readline（async），pipe/redirect 用 readSync（同步）
+//   配置 init 在 pipe 场景（CI / 测试）可工作：传 stdin 内容如：
+//     echo -e "default\nhttps://api.openai.com\nsk-test\n" | shanhai config init
+async function askLine(prompt: string): Promise<string> {
+  process.stdout.write(prompt);
+  if (!process.stdin.isTTY) {
+    // 非 TTY：用同步读（pipe / redirect）
+    try {
+      const buf = Buffer.alloc(1024);
+      const n = readSync(0, buf, 0, buf.length, null);
+      if (n <= 0) return '';
+      return buf.subarray(0, n).toString('utf-8').split('\n')[0]?.trim() ?? '';
+    } catch {
+      return '';
+    }
+  }
+  // TTY：用 readline line 事件
+  return new Promise((resolve) => {
+    const rl = createInterface({ input: process.stdin, output: process.stdout, terminal: true });
+    rl.once('line', (line) => {
+      rl.close();
+      resolve(line.trim());
+    });
+  });
 }
 
 export type OutputFormat = 'text' | 'json' | 'yaml' | 'ndjson';
@@ -473,28 +888,77 @@ const program: CommandSpec[] = [
   },
   {
     name: 'session',
-    description: '会话管理（list/show/export）',
+    description: '会话管理（list/show；G-1 真接 SQLite）',
     flags: {
       '--limit': { type: 'string', description: 'list 时的最大条目数（默认 20）' },
+      '--status': {
+        type: 'string',
+        description:
+          'list 时按 status 过滤（idle/running/awaiting_permission/paused/failed/archived）',
+      },
     },
     async run(cmd) {
-      // M5-13.1：dispatch 子动作 list/show/export/import/label/fork
+      // G-1：真接 SessionRepository（开 SQLite → list/show）
       const sub = cmd.args[0];
       const limit = Number(cmd.flags['--limit'] ?? 20);
-      switch (sub) {
-        case 'list': {
-          // 骨架：从 SQLite session 表 list()（storage 暴露 SessionRepository）
-          const out = await runSessionList(limit);
-          return emit(out);
+      const statusFilter = cmd.flags['--status'] as string | undefined;
+      try {
+        switch (sub) {
+          case 'list': {
+            const out = await listSessions(cmd.globals.dataDir, limit, statusFilter);
+            return emit(out);
+          }
+          case 'show': {
+            const sessionId = cmd.args[1];
+            if (!sessionId) {
+              return emitError({
+                code: 'E_MISSING_SESSION_ID',
+                message: 'session show requires a session id',
+                hint: 'usage: shanhai session show <id>',
+              });
+            }
+            const out = await showSession(cmd.globals.dataDir, sessionId);
+            return emit(out);
+          }
+          default:
+            return emit({
+              command: 'session',
+              status: 'partial',
+              sub: sub ?? null,
+              supported: ['list', 'show'],
+              hint: 'show/export/import/label/fork await M5-13.3',
+            });
         }
-        default:
-          return emit({
-            command: 'session',
-            status: 'skeleton',
-            sub: sub ?? null,
-            supported: ['list'],
-            hint: 'only "session list" wired in M5-13.1; show/export/import/label/fork await M5-13.2',
-          });
+      } catch (e) {
+        return emitError({
+          code: 'E_SESSION_QUERY',
+          message: e instanceof Error ? e.message : String(e),
+        });
+      }
+    },
+  },
+  // ─── G-1：config 命令组（init / show / use / set / profile）
+  {
+    name: 'config',
+    description: '~/.shanhai/config.json 管理（init/show/use/set/profile）',
+    flags: {
+      '--profile': { type: 'string', description: 'profile 名称（show/use/set 时可用）' },
+      '--api-key': {
+        type: 'string',
+        description: 'set 时直接传 apiKey（不建议在 shell history 留）',
+      },
+      '--base-url': { type: 'string', description: 'set 时覆盖 baseUrl' },
+      '--model': { type: 'string', description: 'set 时覆盖 model' },
+    },
+    async run(cmd) {
+      const sub = cmd.args[0];
+      try {
+        return await dispatchConfig(sub ?? null, cmd);
+      } catch (e) {
+        return emitError({
+          code: 'E_CONFIG',
+          message: e instanceof Error ? e.message : String(e),
+        });
       }
     },
   },

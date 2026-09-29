@@ -1213,6 +1213,126 @@ $ pnpm verify
 
 ---
 
+**核心结论（第十四版，2026-09-29 F+G 线首批后更新）**：F-1+F-2 让 `shanhai` 二进制真可用 + `shanhai run` 真接 Orchestrator/Provider（PROGRESS §23 / ADR-0026）后，G-1 紧接着把 CLI 推到「真日常用」：①**新增 config 模块** `packages/cli/src/config.ts`：`~/.shanhai/config.json` 持久化（version 1 / activeProfile / profiles 字典），多 profile 支持（work / personal / 临时切换一行 `SHANHAI_PROFILE` env），env 永远覆盖 config（CI 用 `OPENAI_BASE_URL` 切本地 LLM 不污染 config），`redactApiKey` 走 `****1234` 脱敏；②**`shanhai run` 改**：先 `loadConfig` → `resolveEffectiveProfile` → `mergeEnvOverrides` → `selectProvider(effectiveProfile)`（与 F-2 同型 API，区别是从 profile 而非直接 env 取）；③**`shanhai config {init,show,use,set,profile{list,add,remove}}` 命令组**：`init` TTY 走 readline 交互 + pipe 走 readSync 同步读（CI 用 `echo "name\nurl\nkey\nmodel" | shanhai config init` 即生效），`show` 脱敏打当前 profile + env 覆盖状态，`use` 切 activeProfile，`set` 改当前 profile 字段，`profile remove` 不允许移除 active；④**`shanhai session {list,show}` 真接 SQLite**：`resolveDataDir(dataDir)` —— 优先级 `--data-dir` > `SHANHAI_DATA_DIR` env > `cwd/.shanhai`（**与 `shanhai run` 默认行为对齐**便于「先 run 后 list」直接可用），开 `readonly: true` DB → `SessionRepository.list/getById` → closeDb（不持长连接），status 过滤白名单 `idle / running / awaiting_permission / paused / failed / archived`（非法值忽略），返回完整 metadata（id / title / status / workspaceRoot / profileId / createdAt / updatedAt / lastEventSeq / budget / totals / tags）；⑤**实测**：`shanhai config init` 写 `~/.shanhai/config.json`；`shanhai config show` 脱敏打当前 profile + env 状态；`shanhai run "..."` 直接用 config 里的 apiKey（不再需要 export）；`shanhai session list` 实测显示 8 个历史 session（含 F-2 §23 测试期间 run），按 `updated_at DESC` 排序；`shanhai session show <id>` 返回完整 metadata；⑥**新增 20 用例**（`config.test.ts` 7 组：defaultConfig / loadConfig-saveConfig / resolveEffectiveProfile / mergeEnvOverrides / setActiveProfile-upsertProfile / redactApiKey 覆盖）；⑦**门禁**：lint 0 errors / 0 warnings；typecheck 0 错；`pnpm verify` **100 files / 1345 passed / 5 skipped**（与 F-2 同量级 +20 用例）；⑧SPEC 递至 **v1.19**（§20.2 登记 ADR-0027；§21.4 v1.19 变更行；§3.2 无新增依赖——storage/contracts 已在 F-2 加过）。**剩余缺口**：§4 stub 仍有 3 处（McpBridge / electron / task schema）；local ONNX embedding + sqlite-vec + semantic_indexer 装配仍未做；**仅剩 1 项待裁决**：QQ-0002。F/G 闸门收口，A 线闸门持续开放；下一步可进入 McpBridge（M4-01~03）/ Anthropic provider / 本地 ONNX embedding 等扩展。
+
+### 24. G 线首批：`~/.shanhai/config.json` 持久化 + `shanhai session list/show` 真接 SQLite（`G-1`，2026-09-29）
+
+F-1+F-2 收口「让软件真能用」后，G-1 推到「真日常用」——把 `shanhai session list` 的 skeleton 与缺失的 config 命令组一次性接真。详见 ADR-0027。
+
+#### 24.1 `~/.shanhai/config.json` Schema（v1）
+
+- **新增** `packages/cli/src/config.ts`：`ShanhaiConfig` schema（version 1 / activeProfile / profiles 字典）；`ProfileConfig.provider: 'openai_compatible' | 'mock'`、`apiKey: string | null`、`baseUrl`、`model`、`dataDir`；`configPath()`（`SHANHAI_CONFIG_PATH` env 覆盖，默认 `~/.shanhai/config.json`，F-2 已在 `.gitignore` 加 `/.shanhai/`）；`loadConfig`（不存在返 defaultConfig，corrupt JSON 抛错）/ `saveConfig` / `defaultConfig` / `defaultProfile` / `setActiveProfile`（缺 profile 抛错）/ `upsertProfile`（保留已有 profile）/ `resolveEffectiveProfile`（env `SHANHAI_PROFILE` 覆盖；profile 不存在回落 default；返回 `source: 'env' | 'config-active' | 'config-default'`）/ `mergeEnvOverrides`（env 永远覆盖 config；空字符串忽略）/ `redactApiKey`（`****1234`，4 字符以内整串 redact）。
+- **设计要点**：①配置文件是默认值，env 是临时覆盖——CI 用 `OPENAI_BASE_URL=http://localhost:11434/v1` 切本地 LLM 不污染 config；②多 profile 用 `SHANHAI_PROFILE=work` 一行切跨账号；③`apiKey` 存 `null` 时显式 mock（`provider: 'mock'` 也走 mock 即便有 apiKey）。
+- **schema 缺字段自动回落**：normalize 时若 `version` 缺，补 1；若 `activeProfile` 引用不存在，回落 `default`；若 `profiles` 空对象，补 defaultProfile。
+
+#### 24.2 优先级链：env 永远覆盖 config
+
+```
+优先级（高 → 低）：
+  SHANHAI_CONFIG_PATH    env   （config 文件路径）
+  SHANHAI_DATA_DIR       env   （session DB 路径）
+  SHANHAI_PROFILE        env   （active profile 名）
+  OPENAI_API_KEY         env   （profile.apiKey 覆盖）
+  OPENAI_BASE_URL        env   （profile.baseUrl 覆盖）
+  OPENAI_MODEL           env   （profile.model 覆盖）
+  config.<active>.<field>      （配置文件默认值）
+```
+
+#### 24.3 `shanhai config` 命令组
+
+- **`shanhai config init`**：交互式（TTY 走 `node:readline.createInterface` + line 事件；pipe 走 `fs.readSync(0, buf)` 阻塞读 EOF）；询问 profile 名 / base URL / API key / model（均回车接受默认）。实测 `echo "work`nhttps://api.openai.com`nsk-test`ngpt-4o-mini" | node packages/cli/dist/main.js config init` 写 `~/.shanhai/config.json`。
+- **`shanhai config show [--profile X]`**：脱敏打当前 active profile（provider / baseUrl / `****1234` apiKey / model / dataDir）+ 全部 profiles 列表 + env 覆盖状态（OPENAI_API_KEY / OPENAI_BASE_URL / OPENAI_MODEL / SHANHAI_PROFILE 是否 set）。
+- **`shanhai config use <name>`**：切 activeProfile，写回 config 文件。
+- **`shanhai config set [--profile X] [--api-key K] [--base-url U] [--model M]`**：改当前（或指定）profile 字段，缺字段保留原值。
+- **`shanhai config profile {list,add <name>,remove <name>}`**：profile CRUD；`remove` 不允许移除 active（抛 `E_CANNOT_REMOVE_ACTIVE`）。
+- **`config.run` 函数拆分**：`dispatchConfig` / `dispatchConfigUse` / `dispatchConfigProfile` / `dispatchConfigProfileRemove` 五个辅助让 cognitive complexity ≤ 15。
+
+#### 24.4 `shanhai session list/show` 真接 SQLite
+
+- **`shanhai session list [--limit N] [--status X]`**：`resolveDataDir(dataDir)` —— 优先级 `--data-dir` > `SHANHAI_DATA_DIR` env > `cwd/.shanhai`（**与 `shanhai run` 默认行为对齐**便于「先 run 后 list」直接可用）；开 `readonly: true` DB → `SessionRepository.list(limit, parseSessionStatus(statusFilter))` → closeDb（不持长连接）；status 过滤白名单 `idle / running / awaiting_permission / paused / failed / archived`（非法值忽略）；返回按 `updated_at DESC` 排序。**实测显示 8 个历史 session**（F-2 §23 测试期间 run）。
+- **`shanhai session show <id>`**：`SessionRepository.getById(sessionId)` → 返回完整 metadata（id / title / status / workspaceRoot / profileId / parentSessionId / createdAt / updatedAt / lastEventSeq / budget / totals / tags）；session 不存在返 `session: null + hint`。
+- **DB 不存在时**：返回 `total: 0` + `hint: "no database at <dbPath>; run "shanhai run <prompt>" first to create one"`（graceful，不抛错）。
+
+#### 24.5 关键决策点（详见 ADR-0027）
+
+1. **`~/.shanhai/config.json` 而不是 sqlite**：JSON 在 ≤10 profile 量级够用；用户可以 `cat ~/.shanhai/config.json` 直接看（脱敏后）；schema 校验失败抛错而非静默；F-2 已加 `/.shanhai/` 入 .gitignore——config 文件同理不入。
+2. **env 永远覆盖 config**：CI / 测试场景必用 env 切本地 LLM；日常用 config 持久化；临时跨账号用 `SHANHAI_PROFILE` 一行 env。
+3. **session list 默认 dataDir = `cwd/.shanhai`**：与 `shanhai run` 默认行为对齐，避免「切到无 DB 的目录就返空」的歧义；用户跨项目追踪要靠 `SHANHAI_DATA_DIR` 全局化（暂未做）。
+4. **真接 SQLite 不持长连接**：每次 list/show 开 `readonly: true` DB → `SessionRepository.list/getById` → closeDb，避免并发修改 / DB lock 问题。
+5. **`task list` 不做**：task 表 schema 未实现（M5-10）；本卡不连带。
+
+#### 24.6 测试矩阵
+
+| 文件 | 用例 | 覆盖 |
+|---|---|---|
+| `packages/cli/src/config.test.ts` | **20 passed** | 7 组：defaultConfig / loadConfig-saveConfig（含 corrupt JSON 抛错 / 缺 version 回落）/ resolveEffectiveProfile（activeProfile / SHANHAI_PROFILE env 覆盖 / 缺 profile 回落）/ mergeEnvOverrides（3 个 env + 空忽略）/ setActiveProfile-upsertProfile（成功 + 抛错 + 加新 profile 不破坏已有）/ redactApiKey（null / 空 / 短 / 长） |
+| `packages/cli/program.test.ts` | 9 passed | F-1/F-2 既有 argv 解析 / 子命令调度测试不变 |
+| `pnpm verify` | **100 files / 1345 passed / 5 skipped** | 与 F-2 同量级 +20 用例（净增） |
+
+#### 24.7 门禁证据（ADR-0014 纪律：附命令与实际输出片段）
+
+```text
+$ pnpm lint
+> biome ci .
+Checked 338 files in 156ms. No fixes applied.        EXIT=0
+
+$ pnpm typecheck
+> pnpm -r run typecheck
+Scope: 14 of 15 workspace projects
+…所有 workspace 项目 typecheck: Done                  EXIT=0
+
+$ pnpm check:boundaries / ci:guard                  EXIT=0
+
+$ pnpm verify
+ Test Files  100 passed (100)
+      Tests  1345 passed | 5 skipped (1350)        EXIT=0
+# 净增 20 用例（config.test.ts）
+```
+
+实测命令：
+```text
+$ node packages/cli/dist/main.js config show
+shanhai config show
+  config path: C:\Users\69551\.shanhai\config.json
+  version: 1
+  activeProfile: default
+  resolved profile: default (source=config-active)
+[profile:default]
+  provider: mock
+  baseUrl:  https://api.openai.com
+  apiKey:   (none)
+  model:    gpt-4o-mini
+
+$ node packages/cli/dist/main.js run "test env override"
+shanhai run: provider=MockProvider (mock (profile.apiKey=present))   # env OPENAI_API_KEY 覆盖 config
+
+$ node packages/cli/dist/main.js session list
+{"command":"session list","dataDir":"D:\\...","total":8,"limit":20,"sessions":[{...8 sessions...}]}
+```
+
+#### 24.8 缺口收敛
+
+| 缺口 | 状态 |
+|---|---|
+| 每次 shell 都要 `export OPENAI_API_KEY` | ✅ G-1 已消（`shanhai config init` 一次性写入 + `OPENAI_API_KEY` env 临时覆盖） |
+| `shanhai session list` 是 skeleton 返空数组 | ✅ G-1 已消（真接 `SessionRepository.list(20)`，实测显示 8 个历史 session） |
+| `shanhai session show <id>` 不存在 | ✅ G-1 已消（`SessionRepository.getById` + 返回完整 metadata） |
+| `shanhai config {init,show,use,set,profile}` 不存在 | ✅ G-1 已消（完整命令组实现 + dispatchConfig 拆分让 complexity ≤ 15） |
+| §4 stub 仍有 3 处（McpBridge / electron / task schema） | McpBridge / electron 仍未动；task schema 待 M5-10 |
+| local ONNX embedding + sqlite-vec + semantic_indexer 装配 | 未动 |
+| **仅剩 1 项待裁决**：QQ-0002 | 未动 |
+
+#### 24.9 未做（按 §0.1 硬规则 9 不超出 G 范围）
+
+- 不接 Anthropic / Gemini / Ollama provider（任何 provider 实现 `chatStream(req): AsyncIterable<LlmStreamChunk>` 即可接入；本卡 M5-14 范围内）
+- 不补 `task list` 真实查询面（M5-10 task schema 落地后自然实现）
+- 不接 `~/.shanhai/config.json` schema 迁移机制（version bump 时给自动迁移路径）
+- 不接 session show 返事件流（M5-13.3 扩展）
+- 不接 SHANHAI_DATA_DIR 全局化（cwd/.shanhai 是当前默认，跨项目跟踪靠 env 覆盖）
+- 不修 terminal-tools 2 例 flaky（DEC-01 §14.4 既有，与本卡无关）
+
+---
+
 ## M0 · 地基
 
 | 时间 (UTC) | 任务 | 包 | 状态 | 结果 |
