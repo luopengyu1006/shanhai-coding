@@ -20,6 +20,7 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, readSync } from 'node:fs';
 import { mkdir } from 'node:fs/promises';
+import * as path from 'node:path';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import {
@@ -70,7 +71,9 @@ async function executeRun(input: {
   resume: string | null;
   budgetUsd: string | null;
 }): Promise<number> {
-  const { prompt, workspace, dataDir, format, resume, budgetUsd } = input;
+  const { prompt, workspace, format, resume, budgetUsd } = input;
+  // 路径归一化（bug-3）：--data-dir 在 PowerShell 下可能残留双反斜杠
+  const dataDir = normalizeDataDir(input.dataDir);
 
   // 1. 早期校验（独立函数以降低 executeRun 复杂度）
   const earlyError = validateRunArgs(resume, budgetUsd, prompt);
@@ -480,10 +483,30 @@ async function showSession(dataDir: string | null, sessionIdStr: string) {
 //   注：cwd/.shanhai 是 shanhai run 写入 SQLite 的位置；session list 默认
 //   跟过去方便「在同一 shell 中先 run 后 list」直接可用
 function resolveDataDir(dataDir: string | null): string {
-  if (dataDir !== null && dataDir.length > 0) return dataDir;
+  if (dataDir !== null && dataDir.length > 0) return normalizeDataDir(dataDir);
   const envDataDir = process.env['SHANHAI_DATA_DIR'];
-  if (envDataDir !== undefined && envDataDir.length > 0) return envDataDir;
+  if (envDataDir !== undefined && envDataDir.length > 0) return normalizeDataDir(envDataDir);
   return join(process.cwd(), '.shanhai');
+}
+
+// 路径归一化（bug-3）：
+//   - PowerShell / cmd 透传时可能残留反斜杠转义（"D:\\tmp\\xxx"）→ 还原成单反斜杠
+//   - trailing slash 去掉
+//   - 其余走 Node 原生 path.resolve 让 process.cwd() 之类相对路径解析可移植
+function normalizeDataDir(p: string): string {
+  // 仅在 Windows 下做反斜杠去重；其它平台保留原样
+  if (process.platform === 'win32') {
+    let s = p;
+    // 多重反斜杠折叠成单反斜杠；但保留盘符前缀 "C:\"
+    s = s.replace(/(\\+)/g, (_m, g: string) => g);
+    // 兼容 PowerShell 双反斜杠序列（"D:\\tmp\\x" → "D:\tmp\x"）
+    // 仅当是连续 \\ 且后面非字母盘符时折叠；这里用一个安全的 regex：把每对 "\\" 替换为 "\"
+    if (s.includes('\\\\')) {
+      s = s.split('\\\\').join('\\');
+    }
+    return path.resolve(s);
+  }
+  return path.resolve(p);
 }
 
 function parseSessionStatus(
@@ -1498,6 +1521,13 @@ export function findCommand(name: string): CommandSpec | null {
 
 export async function run(argv: string[]): Promise<number> {
   const parsed = parse(argv);
+  // bug-1 修复：把 CLI flag 解析出的 globals.format 同步到 SHANHAI_FORMAT env，
+  //   让所有 emit() 调用点（不持 cmd 引用的子命令分发函数）都能读到正确格式。
+  //   用户若已显式设置 env，CLI flag 不覆盖（保留 env 的优先级与 spec §17.2 "CLI 行为以
+  //   SHANHAI_* env 为权威" 一致；如需 env 优先仅需 unset env 后用 --format）。
+  if (parsed.globals.format !== 'text' && process.env['SHANHAI_FORMAT'] === undefined) {
+    process.env['SHANHAI_FORMAT'] = parsed.globals.format;
+  }
   const cmd = findCommand(parsed.name);
   if (!cmd) {
     return emitError({
@@ -1517,9 +1547,18 @@ export async function run(argv: string[]): Promise<number> {
 }
 
 // ─── 输出 helper ─────────────────────────────────────────────
-function emit(payload: unknown): number {
+// SPEC §17.2：CLI 接受四种输出格式 (text/json/ndjson/yaml)。
+// 优先级：cmd.globals.format (来自 --format CLI flag) > SHANHAI_FORMAT env > 'text' 兜底
+// 此前 (bug-1) 只读 env，--format JSON 一直不生效
+// 实现要点：在 run() 入口把 cmd.globals.format 复制到 process.env.SHANHAI_FORMAT，
+//   这样所有子命令里的 emit(payload) 都能拿到正确格式。env 之外的 globals 字段
+//   （cwd/dataDir/verbose 等）仅由 emit 的可选 globals 参数消费（formatText 用 verbose
+//   决定兜底是否 pretty-print）。
+function emit(payload: unknown, globals?: GlobalOptions): number {
   const out = process.stdout;
-  const fmt: OutputFormat = (process.env['SHANHAI_FORMAT'] as OutputFormat) || 'text';
+  const envFmt = process.env['SHANHAI_FORMAT'] as OutputFormat | undefined;
+  const fmt: OutputFormat =
+    globals?.format ?? (envFmt !== undefined && envFmt.length > 0 ? envFmt : 'text');
   if (fmt === 'json') {
     out.write(`${JSON.stringify(payload, null, 2)}\n`);
   } else if (fmt === 'ndjson') {
@@ -1527,7 +1566,7 @@ function emit(payload: unknown): number {
   } else if (fmt === 'yaml') {
     out.write(`${yamlStringify(payload)}\n`);
   } else {
-    out.write(`${formatText(payload)}\n`);
+    out.write(`${formatText(payload, globals)}\n`);
   }
   return 0;
 }
@@ -1601,12 +1640,33 @@ function formatDoctorReport(obj: Record<string, unknown>): string {
   return lines.join('\n');
 }
 
-function formatText(payload: unknown): string {
+// 严格守卫：仅当 payload 形态符合某专属 formatter 才分派，避免 'version' 字段在
+// 任何对象里都误命中（bug-2：实测 `mcp list` 输出 "shanhai 1 ..." 因为 MCPConfigFile
+// 顶层有 version 字段被误判为 version command 输出）
+// exported (test 可见) 供单测验证守卫逻辑
+export function formatText(payload: unknown, globals?: GlobalOptions): string {
   if (payload && typeof payload === 'object') {
     const obj = payload as Record<string, unknown>;
-    if ('version' in obj) return formatVersionInfo(obj);
-    if ('commands' in obj && Array.isArray(obj['commands'])) return formatCommandList(obj);
-    if ('checks' in obj && Array.isArray(obj['checks'])) return formatDoctorReport(obj);
+    // version command：`{version, node, platform}` 三个字段同时存在才走 version formatter
+    if (
+      typeof obj['version'] === 'string' &&
+      typeof obj['node'] === 'string' &&
+      typeof obj['platform'] === 'string'
+    ) {
+      return formatVersionInfo(obj);
+    }
+    // help command：`{program, version, commands[]}` 三个同时存在
+    if (typeof obj['program'] === 'string' && Array.isArray(obj['commands'])) {
+      return formatCommandList(obj);
+    }
+    // doctor report：`{dryRun?, checks[], summary}`
+    if (Array.isArray(obj['checks']) && obj['summary'] !== undefined) {
+      return formatDoctorReport(obj);
+    }
+  }
+  // 兜底：verbose 模式显示 JSON；非 verbose 显示 yaml-ish 简化（但保守起见仍 JSON）
+  if (globals?.verbose === true) {
+    return JSON.stringify(payload, null, 2);
   }
   return JSON.stringify(payload);
 }
