@@ -151,25 +151,34 @@ function validateRunArgs(
   prompt: string | null,
 ): number | null {
   if (resume !== null) {
-    return emitError({
-      code: 'E_RESUME_UNSUPPORTED',
-      message: 'shanhai run --resume is not yet implemented in M5-13.2',
-      hint: '后续 M5-13.3 卡：session history 接入 StartInput.history',
-    });
+    return emitError(
+      {
+        code: 'E_RESUME_UNSUPPORTED',
+        message: 'shanhai run --resume is not yet implemented in M5-13.2',
+        hint: '后续 M5-13.3 卡：session history 接入 StartInput.history',
+      },
+      EXIT.USAGE_ERROR,
+    );
   }
   if (budgetUsd !== null) {
-    return emitError({
-      code: 'E_BUDGET_UNSUPPORTED',
-      message: 'shanhai run --budget-usd is not yet implemented in M5-13.2',
-      hint: '后续 M5-13.3 卡：CostCap 接入 StartInput',
-    });
+    return emitError(
+      {
+        code: 'E_BUDGET_UNSUPPORTED',
+        message: 'shanhai run --budget-usd is not yet implemented in M5-13.2',
+        hint: '后续 M5-13.3 卡：CostCap 接入 StartInput',
+      },
+      EXIT.USAGE_ERROR,
+    );
   }
   if (prompt === null || prompt.length === 0) {
-    return emitError({
-      code: 'E_EMPTY_PROMPT',
-      message: 'shanhai run requires a prompt argument',
-      hint: 'usage: shanhai run "<prompt>"',
-    });
+    return emitError(
+      {
+        code: 'E_EMPTY_PROMPT',
+        message: 'shanhai run requires a prompt argument',
+        hint: 'usage: shanhai run "<prompt>"',
+      },
+      EXIT.USAGE_ERROR,
+    );
   }
   return null;
 }
@@ -256,19 +265,32 @@ function buildSummary(input: {
   };
 }
 
+// SPEC §17.2: RunOutcome.status → 退出码
+//   'completed' / undefined → 0 (SUCCESS)
+//   'budget_exceeded'      → 4 (BUDGET_EXCEEDED)
+//   'interrupted' / 'rejected' → 5 (INTERRUPTED)
+//   其它（含 'failed' / 未知）→ 1 (TASK_FAILED)
+function exitCodeForRunOutcome(status: string | undefined): ExitCode {
+  if (status === 'completed' || status === undefined) return EXIT.SUCCESS;
+  if (status === 'budget_exceeded') return EXIT.BUDGET_EXCEEDED;
+  if (status === 'interrupted' || status === 'rejected') return EXIT.INTERRUPTED;
+  return EXIT.TASK_FAILED;
+}
+
 function emitSummary(
   format: 'text' | 'json' | 'ndjson' | 'yaml',
   summary: ReturnType<typeof buildSummary>,
 ): number {
+  const code = exitCodeForRunOutcome(summary.outcome.status);
   if (format === 'ndjson') {
     process.stdout.write(
       `${JSON.stringify({ kind: 'run.summary', ts: Date.now(), data: summary })}\n`,
     );
-    return summary.outcome.status === 'completed' ? 0 : 1;
+    return code;
   }
   if (format === 'json') {
     process.stdout.write(`${JSON.stringify(summary, null, 2)}\n`);
-    return summary.outcome.status === 'completed' ? 0 : 1;
+    return code;
   }
   // text 模式（默认）
   if (summary.text.length > 0) {
@@ -281,7 +303,7 @@ function emitSummary(
   process.stdout.write(
     `\nrun ${summary.outcome.status} in ${summary.durationMs}ms (provider=${summary.provider}, toolCalls=${summary.toolCallCount}, events=${summary.eventCount})\n`,
   );
-  return summary.outcome.status === 'completed' ? 0 : 1;
+  return code;
 }
 
 // ─── provider 选型：profile + env 合并后决定（profile 由 config 走 env 优先级）
@@ -601,11 +623,14 @@ function cmdConfigShow(profileName: string | null): number {
         : { profileName, profile: null, source: 'missing' as const }
       : resolveEffectiveProfile(config);
   if (resolved.profile === null) {
-    return emitError({
-      code: 'E_PROFILE_NOT_FOUND',
-      message: `profile "${resolved.profileName}" not found`,
-      hint: `available: ${Object.keys(config.profiles).join(', ')}`,
-    });
+    return emitError(
+      {
+        code: 'E_PROFILE_NOT_FOUND',
+        message: `profile "${resolved.profileName}" not found`,
+        hint: `available: ${Object.keys(config.profiles).join(', ')}`,
+      },
+      EXIT.CONFIG_ERROR,
+    );
   }
   process.stdout.write(`shanhai config show\n`);
   process.stdout.write(`  config path: ${path}\n`);
@@ -632,11 +657,14 @@ function cmdConfigShow(profileName: string | null): number {
 function cmdConfigUse(name: string): number {
   const config = loadConfig();
   if (!(name in config.profiles)) {
-    return emitError({
-      code: 'E_PROFILE_NOT_FOUND',
-      message: `profile "${name}" not found`,
-      hint: `available: ${Object.keys(config.profiles).join(', ')}`,
-    });
+    return emitError(
+      {
+        code: 'E_PROFILE_NOT_FOUND',
+        message: `profile "${name}" not found`,
+        hint: `available: ${Object.keys(config.profiles).join(', ')}`,
+      },
+      EXIT.CONFIG_ERROR,
+    );
   }
   const next = setActiveProfile(config, name);
   saveConfig(next);
@@ -648,19 +676,25 @@ function cmdConfigSet(cmd: ParsedCommand): number {
   const profileName = (cmd.flags['--profile'] as string | undefined) ?? 'default';
   const config = loadConfig();
   if (!(profileName in config.profiles)) {
-    return emitError({
-      code: 'E_PROFILE_NOT_FOUND',
-      message: `profile "${profileName}" not found`,
-      hint: `available: ${Object.keys(config.profiles).join(', ')}`,
-    });
+    return emitError(
+      {
+        code: 'E_PROFILE_NOT_FOUND',
+        message: `profile "${profileName}" not found`,
+        hint: `available: ${Object.keys(config.profiles).join(', ')}`,
+      },
+      EXIT.CONFIG_ERROR,
+    );
   }
   const current = config.profiles[profileName];
   if (current === undefined) {
-    return emitError({
-      code: 'E_PROFILE_NOT_FOUND',
-      message: `profile "${profileName}" not found`,
-      hint: `available: ${Object.keys(config.profiles).join(', ')}`,
-    });
+    return emitError(
+      {
+        code: 'E_PROFILE_NOT_FOUND',
+        message: `profile "${profileName}" not found`,
+        hint: `available: ${Object.keys(config.profiles).join(', ')}`,
+      },
+      EXIT.CONFIG_ERROR,
+    );
   }
   const next: ProfileConfig = {
     provider: current.provider,
@@ -693,17 +727,23 @@ function cmdConfigProfileList(): number {
 function cmdConfigProfileAdd(cmd: ParsedCommand): number {
   const name = cmd.args[2];
   if (!name) {
-    return emitError({
-      code: 'E_MISSING_PROFILE',
-      message: 'config profile add requires a profile name',
-    });
+    return emitError(
+      {
+        code: 'E_MISSING_PROFILE',
+        message: 'config profile add requires a profile name',
+      },
+      EXIT.USAGE_ERROR,
+    );
   }
   const config = loadConfig();
   if (name in config.profiles) {
-    return emitError({
-      code: 'E_PROFILE_EXISTS',
-      message: `profile "${name}" already exists; use config set to update`,
-    });
+    return emitError(
+      {
+        code: 'E_PROFILE_EXISTS',
+        message: `profile "${name}" already exists; use config set to update`,
+      },
+      EXIT.CONFIG_ERROR,
+    );
   }
   saveConfig(upsertProfile(config, name, defaultProfile()));
   process.stdout.write(`✓ profile "${name}" added with defaults; run config set to fill in\n`);
@@ -713,16 +753,22 @@ function cmdConfigProfileAdd(cmd: ParsedCommand): number {
 function cmdConfigProfileRemove(name: string): number {
   const config = loadConfig();
   if (!(name in config.profiles)) {
-    return emitError({
-      code: 'E_PROFILE_NOT_FOUND',
-      message: `profile "${name}" not found`,
-    });
+    return emitError(
+      {
+        code: 'E_PROFILE_NOT_FOUND',
+        message: `profile "${name}" not found`,
+      },
+      EXIT.CONFIG_ERROR,
+    );
   }
   if (name === config.activeProfile) {
-    return emitError({
-      code: 'E_CANNOT_REMOVE_ACTIVE',
-      message: `cannot remove active profile "${name}"; run config use <other> first`,
-    });
+    return emitError(
+      {
+        code: 'E_CANNOT_REMOVE_ACTIVE',
+        message: `cannot remove active profile "${name}"; run config use <other> first`,
+      },
+      EXIT.CONFIG_ERROR,
+    );
   }
   const next = { ...config, profiles: { ...config.profiles } };
   delete next.profiles[name];
@@ -759,11 +805,14 @@ async function dispatchConfig(sub: string | null, cmd: ParsedCommand): Promise<n
 
 function dispatchConfigUse(name: string | null): number {
   if (name === null) {
-    return emitError({
-      code: 'E_MISSING_PROFILE',
-      message: 'config use requires a profile name',
-      hint: 'usage: shanhai config use <profile>',
-    });
+    return emitError(
+      {
+        code: 'E_MISSING_PROFILE',
+        message: 'config use requires a profile name',
+        hint: 'usage: shanhai config use <profile>',
+      },
+      EXIT.USAGE_ERROR,
+    );
   }
   return cmdConfigUse(name);
 }
@@ -778,19 +827,25 @@ function dispatchConfigProfile(sub2: string | null, cmd: ParsedCommand): number 
   if (sub2 === 'remove' || sub2 === 'rm') {
     return dispatchConfigProfileRemove(cmd.args[2] ?? null);
   }
-  return emitError({
-    code: 'E_UNKNOWN_SUBCOMMAND',
-    message: `unknown config profile subcommand: ${sub2}`,
-    hint: 'supported: list | add <name> | remove <name>',
-  });
+  return emitError(
+    {
+      code: 'E_UNKNOWN_SUBCOMMAND',
+      message: `unknown config profile subcommand: ${sub2}`,
+      hint: 'supported: list | add <name> | remove <name>',
+    },
+    EXIT.USAGE_ERROR,
+  );
 }
 
 function dispatchConfigProfileRemove(name: string | null): number {
   if (name === null) {
-    return emitError({
-      code: 'E_MISSING_PROFILE',
-      message: 'config profile remove requires a profile name',
-    });
+    return emitError(
+      {
+        code: 'E_MISSING_PROFILE',
+        message: 'config profile remove requires a profile name',
+      },
+      EXIT.USAGE_ERROR,
+    );
   }
   return cmdConfigProfileRemove(name);
 }
@@ -862,10 +917,13 @@ async function cmdMcpAdd(cmd: ParsedCommand): Promise<number> {
   const timeoutMs = /^\d+$/.test(timeoutRaw ?? '') ? Number(timeoutRaw) : 30000;
   const cfg = loadMcpConfig();
   if (findServer(cfg, id) !== undefined) {
-    return emitError({
-      code: 'E_MCP_DUPLICATE',
-      message: `server id "${id}" already exists; use mcp remove first`,
-    });
+    return emitError(
+      {
+        code: 'E_MCP_DUPLICATE',
+        message: `server id "${id}" already exists; use mcp remove first`,
+      },
+      EXIT.CONFIG_ERROR,
+    );
   }
   const next = upsertServer(
     cfg,
@@ -885,10 +943,13 @@ async function cmdMcpAdd(cmd: ParsedCommand): Promise<number> {
   saveMcpConfig(next);
   const added = findServer(next, id);
   if (added === undefined) {
-    return emitError({
-      code: 'E_INTERNAL',
-      message: 'mcp add: server not found after upsert',
-    });
+    return emitError(
+      {
+        code: 'E_INTERNAL',
+        message: 'mcp add: server not found after upsert',
+      },
+      EXIT.TASK_FAILED,
+    );
   }
   return emit({
     command: 'mcp add',
@@ -916,39 +977,51 @@ function validateMcpAddArgs(
   const id = cmd.flags['--id'] as string | undefined;
   if (!id) {
     return {
-      error: emitError({
-        code: 'E_MCP_MISSING_ID',
-        message: 'mcp add requires --id',
-        hint: 'usage: shanhai mcp add --id <id> --transport stdio --command "<cmd> <args>"',
-      }),
+      error: emitError(
+        {
+          code: 'E_MCP_MISSING_ID',
+          message: 'mcp add requires --id',
+          hint: 'usage: shanhai mcp add --id <id> --transport stdio --command "<cmd> <args>"',
+        },
+        EXIT.USAGE_ERROR,
+      ),
     };
   }
   const transportRaw = cmd.flags['--transport'] as string | undefined;
   const transport = normalizeTransportFlag(transportRaw);
   if (transport === null) {
     return {
-      error: emitError({
-        code: 'E_MCP_INVALID_TRANSPORT',
-        message: `mcp add --transport must be stdio | sse | streamable_http (got '${transportRaw}')`,
-      }),
+      error: emitError(
+        {
+          code: 'E_MCP_INVALID_TRANSPORT',
+          message: `mcp add --transport must be stdio | sse | streamable_http (got '${transportRaw}')`,
+        },
+        EXIT.USAGE_ERROR,
+      ),
     };
   }
   if (transport === 'stdio' && !cmd.flags['--command']) {
     return {
-      error: emitError({
-        code: 'E_MCP_MISSING_COMMAND',
-        message: 'mcp add --transport stdio requires --command',
-        hint: 'usage: shanhai mcp add --id <id> --transport stdio --command "<cmd> <args>"',
-      }),
+      error: emitError(
+        {
+          code: 'E_MCP_MISSING_COMMAND',
+          message: 'mcp add --transport stdio requires --command',
+          hint: 'usage: shanhai mcp add --id <id> --transport stdio --command "<cmd> <args>"',
+        },
+        EXIT.USAGE_ERROR,
+      ),
     };
   }
   if (transport !== 'stdio' && !cmd.flags['--url']) {
     return {
-      error: emitError({
-        code: 'E_MCP_MISSING_URL',
-        message: `mcp add --transport ${transport} requires --url`,
-        hint: `usage: shanhai mcp add --id <id> --transport ${transport} --url <endpoint>`,
-      }),
+      error: emitError(
+        {
+          code: 'E_MCP_MISSING_URL',
+          message: `mcp add --transport ${transport} requires --url`,
+          hint: `usage: shanhai mcp add --id <id> --transport ${transport} --url <endpoint>`,
+        },
+        EXIT.USAGE_ERROR,
+      ),
     };
   }
   return { id, transport };
@@ -964,10 +1037,13 @@ function parseJsonFlag(
     return { value: JSON.parse(raw) as Record<string, string> };
   } catch (e) {
     return {
-      error: emitError({
-        code: errorCode,
-        message: `mcp add JSON parse error: ${(e as Error).message}`,
-      }),
+      error: emitError(
+        {
+          code: errorCode,
+          message: `mcp add JSON parse error: ${(e as Error).message}`,
+        },
+        EXIT.USAGE_ERROR,
+      ),
     };
   }
 }
@@ -1009,18 +1085,24 @@ function splitCmdFlag(cmd: string): { command: string; args: string[] } {
 
 function dispatchMcpRemove(id: string | null): number {
   if (!id) {
-    return emitError({
-      code: 'E_MCP_MISSING_ID',
-      message: 'mcp remove requires a server id',
-      hint: 'usage: shanhai mcp remove <id>',
-    });
+    return emitError(
+      {
+        code: 'E_MCP_MISSING_ID',
+        message: 'mcp remove requires a server id',
+        hint: 'usage: shanhai mcp remove <id>',
+      },
+      EXIT.USAGE_ERROR,
+    );
   }
   const cfg = loadMcpConfig();
   if (findServer(cfg, id) === undefined) {
-    return emitError({
-      code: 'E_MCP_NOT_FOUND',
-      message: `server "${id}" not found`,
-    });
+    return emitError(
+      {
+        code: 'E_MCP_NOT_FOUND',
+        message: `server "${id}" not found`,
+      },
+      EXIT.CONFIG_ERROR,
+    );
   }
   saveMcpConfig(removeServer(cfg, id));
   return emit({ command: 'mcp remove', removed: id });
@@ -1029,22 +1111,31 @@ function dispatchMcpRemove(id: string | null): number {
 // 真连一次 → 列 discovered tools。status=connected 返 0；其它返 1。
 async function cmdMcpDoctor(id: string | null): Promise<number> {
   if (!id) {
-    return emitError({
-      code: 'E_MCP_MISSING_ID',
-      message: 'mcp doctor requires a server id',
-      hint: 'usage: shanhai mcp doctor <id>',
-    });
+    return emitError(
+      {
+        code: 'E_MCP_MISSING_ID',
+        message: 'mcp doctor requires a server id',
+        hint: 'usage: shanhai mcp doctor <id>',
+      },
+      EXIT.USAGE_ERROR,
+    );
   }
   const cfg = loadMcpConfig();
   const server = findServer(cfg, id);
   if (server === undefined) {
-    return emitError({ code: 'E_MCP_NOT_FOUND', message: `server "${id}" not found` });
+    return emitError(
+      { code: 'E_MCP_NOT_FOUND', message: `server "${id}" not found` },
+      EXIT.CONFIG_ERROR,
+    );
   }
   if (!server.enabled) {
-    return emitError({
-      code: 'E_MCP_DISABLED',
-      message: `server "${id}" is disabled (enabled=false)`,
-    });
+    return emitError(
+      {
+        code: 'E_MCP_DISABLED',
+        message: `server "${id}" is disabled (enabled=false)`,
+      },
+      EXIT.CONFIG_ERROR,
+    );
   }
   // 动态 import：@shanhai/plugins 仅在 doctor / call 真连时载入
   const { McpBridge } = await import('@shanhai/plugins');
@@ -1074,23 +1165,32 @@ async function cmdMcpCall(cmd: ParsedCommand): Promise<number> {
   const id = cmd.args[1];
   const tool = (cmd.args[2] ?? (cmd.flags['--tool'] as string | undefined)) as string | undefined;
   if (!id) {
-    return emitError({
-      code: 'E_MCP_MISSING_ID',
-      message: 'mcp call requires a server id',
-      hint: 'usage: shanhai mcp call <id> <tool> [--args-json JSON]',
-    });
+    return emitError(
+      {
+        code: 'E_MCP_MISSING_ID',
+        message: 'mcp call requires a server id',
+        hint: 'usage: shanhai mcp call <id> <tool> [--args-json JSON]',
+      },
+      EXIT.USAGE_ERROR,
+    );
   }
   if (!tool) {
-    return emitError({
-      code: 'E_MCP_MISSING_TOOL',
-      message: 'mcp call requires a tool name',
-      hint: 'usage: shanhai mcp call <id> <tool> [--args-json JSON]',
-    });
+    return emitError(
+      {
+        code: 'E_MCP_MISSING_TOOL',
+        message: 'mcp call requires a tool name',
+        hint: 'usage: shanhai mcp call <id> <tool> [--args-json JSON]',
+      },
+      EXIT.USAGE_ERROR,
+    );
   }
   const cfg = loadMcpConfig();
   const server = findServer(cfg, id);
   if (server === undefined) {
-    return emitError({ code: 'E_MCP_NOT_FOUND', message: `server "${id}" not found` });
+    return emitError(
+      { code: 'E_MCP_NOT_FOUND', message: `server "${id}" not found` },
+      EXIT.CONFIG_ERROR,
+    );
   }
   const argsJsonRaw = cmd.flags['--args-json'] as string | undefined;
   let args: Record<string, unknown> = {};
@@ -1098,17 +1198,23 @@ async function cmdMcpCall(cmd: ParsedCommand): Promise<number> {
     try {
       const parsed = JSON.parse(argsJsonRaw) as unknown;
       if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
-        return emitError({
-          code: 'E_MCP_INVALID_ARGS',
-          message: 'mcp call --args-json must be a JSON object',
-        });
+        return emitError(
+          {
+            code: 'E_MCP_INVALID_ARGS',
+            message: 'mcp call --args-json must be a JSON object',
+          },
+          EXIT.USAGE_ERROR,
+        );
       }
       args = parsed as Record<string, unknown>;
     } catch (e) {
-      return emitError({
-        code: 'E_MCP_INVALID_ARGS',
-        message: `mcp call --args-json parse error: ${(e as Error).message}`,
-      });
+      return emitError(
+        {
+          code: 'E_MCP_INVALID_ARGS',
+          message: `mcp call --args-json parse error: ${(e as Error).message}`,
+        },
+        EXIT.USAGE_ERROR,
+      );
     }
   }
   const { McpBridge } = await import('@shanhai/plugins');
@@ -1116,10 +1222,13 @@ async function cmdMcpCall(cmd: ParsedCommand): Promise<number> {
   const conn = await bridge.connect(server);
   try {
     if (conn.status === 'error') {
-      return emitError({
-        code: 'E_MCP_CONNECT_FAILED',
-        message: conn.errorMessage ?? 'mcp connect failed',
-      });
+      return emitError(
+        {
+          code: 'E_MCP_CONNECT_FAILED',
+          message: conn.errorMessage ?? 'mcp connect failed',
+        },
+        EXIT.TASK_FAILED,
+      );
     }
     const result = await bridge.callTool(id, tool, args);
     return emit({
@@ -1166,6 +1275,60 @@ async function askLine(prompt: string): Promise<string> {
 }
 
 export type OutputFormat = 'text' | 'json' | 'yaml' | 'ndjson';
+
+// SPEC §17.2 输出格式别名映射（I-1 / ADR-0031）：
+//   SPEC 名 → CLI 内部名
+//   rich  → text（默认；CLI text 不带颜色，与 SPEC rich 默认 TTY 等价差异由 §17.2 注脚解释）
+//   plain → text（无颜色，与 SPEC plain 等价；alias 提供 SPEC 字面合规）
+//   jsonl → ndjson（schema 相同，仅命名差异——SPEC 写 jsonl，CLI 沿用 ndjson）
+//   text / json / ndjson / yaml → 原样保留（CLI 内部名，向后兼容）
+// 未知值原样返回，由 emit() 兜底走 text 分支。
+export function normalizeFormat(input: string): string {
+  const v = input.toLowerCase();
+  switch (v) {
+    case 'rich':
+    case 'plain':
+      return 'text';
+    case 'jsonl':
+      return 'ndjson';
+    case 'text':
+    case 'json':
+    case 'ndjson':
+    case 'yaml':
+      return v;
+    default:
+      return input;
+  }
+}
+
+// SPEC §17.2 退出码表（I-1 / ADR-0031）：
+//   0  成功
+//   1  任务失败（模型/工具错误）
+//   2  参数错误
+//   3  权限被拒
+//   4  预算耗尽
+//   5  被中断（SIGINT）
+//   10 配置错误
+//   11 环境自检失败
+//
+// 此前 (main.ts 旧注释) 退出码表是 0/1/2/3/64/65/70/130，与 §17.2 完全不同；
+// emitError 全部返回 1；本次（批 B / I-1）按上表打标。
+export const EXIT = {
+  SUCCESS: 0,
+  TASK_FAILED: 1,
+  USAGE_ERROR: 2,
+  PERMISSION_DENIED: 3,
+  BUDGET_EXCEEDED: 4,
+  INTERRUPTED: 5,
+  CONFIG_ERROR: 10,
+  ENV_HEALTH: 11,
+} as const;
+export type ExitCode = (typeof EXIT)[keyof typeof EXIT];
+
+// 退出码工具：未知 / 超出范围 / 自定义 / 130 (SIGINT unhandled) 都按兜底走
+export function isExitCode(n: number): n is ExitCode {
+  return n === 0 || (n >= 1 && n <= 11);
+}
 
 export interface GlobalOptions {
   format: OutputFormat;
@@ -1288,11 +1451,14 @@ const program: CommandSpec[] = [
           case 'show': {
             const sessionId = cmd.args[1];
             if (!sessionId) {
-              return emitError({
-                code: 'E_MISSING_SESSION_ID',
-                message: 'session show requires a session id',
-                hint: 'usage: shanhai session show <id>',
-              });
+              return emitError(
+                {
+                  code: 'E_MISSING_SESSION_ID',
+                  message: 'session show requires a session id',
+                  hint: 'usage: shanhai session show <id>',
+                },
+                EXIT.USAGE_ERROR,
+              );
             }
             const out = await showSession(cmd.globals.dataDir, sessionId);
             return emit(out);
@@ -1307,10 +1473,13 @@ const program: CommandSpec[] = [
             });
         }
       } catch (e) {
-        return emitError({
-          code: 'E_SESSION_QUERY',
-          message: e instanceof Error ? e.message : String(e),
-        });
+        return emitError(
+          {
+            code: 'E_SESSION_QUERY',
+            message: e instanceof Error ? e.message : String(e),
+          },
+          EXIT.TASK_FAILED,
+        );
       }
     },
   },
@@ -1332,10 +1501,13 @@ const program: CommandSpec[] = [
       try {
         return await dispatchConfig(sub ?? null, cmd);
       } catch (e) {
-        return emitError({
-          code: 'E_CONFIG',
-          message: e instanceof Error ? e.message : String(e),
-        });
+        return emitError(
+          {
+            code: 'E_CONFIG',
+            message: e instanceof Error ? e.message : String(e),
+          },
+          EXIT.CONFIG_ERROR,
+        );
       }
     },
   },
@@ -1410,10 +1582,13 @@ const program: CommandSpec[] = [
       try {
         return await dispatchMcp(sub ?? null, cmd);
       } catch (e) {
-        return emitError({
-          code: 'E_MCP',
-          message: e instanceof Error ? e.message : String(e),
-        });
+        return emitError(
+          {
+            code: 'E_MCP',
+            message: e instanceof Error ? e.message : String(e),
+          },
+          EXIT.TASK_FAILED,
+        );
       }
     },
   },
@@ -1486,14 +1661,14 @@ export function parse(argv: string[]): ParsedCommand {
   while (i < argv.length) {
     const tok = argv[i] ?? '';
     if (tok.startsWith('--format=')) {
-      globals.format = tok.slice('--format='.length) as OutputFormat;
+      globals.format = normalizeFormat(tok.slice('--format='.length)) as OutputFormat;
       i += 1;
       continue;
     }
     const next = argv[i + 1];
     const applyValue = GLOBAL_VALUE_FLAGS[tok];
     if (applyValue && next) {
-      applyValue(globals, next);
+      applyValue(globals, normalizeFormat(next));
       i += 2;
       continue;
     }
@@ -1530,19 +1705,25 @@ export async function run(argv: string[]): Promise<number> {
   }
   const cmd = findCommand(parsed.name);
   if (!cmd) {
-    return emitError({
-      code: 'E_UNKNOWN_COMMAND',
-      message: `unknown command: ${parsed.name}`,
-      hint: `try "shanhai help"`,
-    });
+    return emitError(
+      {
+        code: 'E_UNKNOWN_COMMAND',
+        message: `unknown command: ${parsed.name}`,
+        hint: `try "shanhai help"`,
+      },
+      EXIT.USAGE_ERROR,
+    );
   }
   try {
     return (await cmd.run?.(parsed)) ?? 0;
   } catch (e) {
-    return emitError({
-      code: 'E_INTERNAL',
-      message: (e as Error).message,
-    });
+    return emitError(
+      {
+        code: 'E_INTERNAL',
+        message: (e as Error).message,
+      },
+      EXIT.TASK_FAILED,
+    );
   }
 }
 
@@ -1571,9 +1752,12 @@ function emit(payload: unknown, globals?: GlobalOptions): number {
   return 0;
 }
 
-function emitError(payload: { code: string; message: string; hint?: string }): number {
+function emitError(
+  payload: { code: string; message: string; hint?: string },
+  exitCode: ExitCode = EXIT.TASK_FAILED,
+): number {
   process.stderr.write(`${JSON.stringify({ level: 'error', ...payload }, null, 2)}\n`);
-  return 1;
+  return exitCode;
 }
 
 function emitDoctor(input: { dryRun: boolean; cwd: string }): number {
@@ -1604,15 +1788,18 @@ function emitDoctor(input: { dryRun: boolean; cwd: string }): number {
         ? `OPENAI_API_KEY 已设置（${process.env['OPENAI_BASE_URL'] ?? 'https://api.openai.com'}）`
         : '未设置 OPENAI_API_KEY；shanhai run 走 MockProvider',
   });
-  return emit({
+  // SPEC §17.2：doctor 检测失败返 11 (ENV_HEALTH)
+  const failed = checks.filter((c) => !c.ok).length;
+  emit({
     dryRun: input.dryRun,
     checks,
     summary: {
       total: checks.length,
       ok: checks.filter((c) => c.ok).length,
-      failed: checks.filter((c) => !c.ok).length,
+      failed,
     },
   });
+  return failed === 0 ? EXIT.SUCCESS : EXIT.ENV_HEALTH;
 }
 
 // text 输出按 payload 形态分派到三个专属 formatter（降低 formatText 认知复杂度）
