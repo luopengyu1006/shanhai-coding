@@ -13,6 +13,8 @@ import type {
   TodoItem,
   TodoPriority,
   TodoStatus,
+  TodoWriteItemInput,
+  WorkingMemoryServiceHandle,
 } from '@shanhai/contracts';
 import {
   asProviderId,
@@ -25,13 +27,7 @@ import {
 import type { DbHandle } from '@shanhai/storage';
 import { closeDb, openDb, runMigrations, SessionRepository } from '@shanhai/storage';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import {
-  getWorkingMemoryService,
-  scratchpadWriteTool,
-  type TodoWriteItemInput,
-  todoWriteTool,
-  type WorkingMemoryServiceHandle,
-} from './shell-tools.ts';
+import { getWorkingMemoryService, scratchpadWriteTool, todoWriteTool } from './shell-tools.ts';
 
 // ─── 1. 真实持久化适配器：把 storage.WorkingMemoryRepository 包成工具所需最小面 ──
 //   覆盖式语义 = clear(sessionId, 'todo') 后逐条 upsert。
@@ -169,9 +165,21 @@ describe('getWorkingMemoryService', () => {
   });
 
   it('returns null when working is an object missing one of the two methods', () => {
-    expect(getWorkingMemoryService({ services: { working: { replaceTodos() {} } } })).toBeNull();
+    // 运行时校验：duck-typing 同时需要 replaceTodos + upsertScratchpad；
+    //   单方法对象应被识别为不合法 shape 返 null
     expect(
-      getWorkingMemoryService({ services: { working: { upsertScratchpad() {} } } }),
+      getWorkingMemoryService({
+        services: {
+          working: { replaceTodos: () => undefined } as unknown as WorkingMemoryServiceHandle,
+        },
+      }),
+    ).toBeNull();
+    expect(
+      getWorkingMemoryService({
+        services: {
+          working: { upsertScratchpad: () => undefined } as unknown as WorkingMemoryServiceHandle,
+        },
+      }),
     ).toBeNull();
   });
 });

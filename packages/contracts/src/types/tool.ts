@@ -1,4 +1,14 @@
-import type { IsoTimestamp, TokenCount, ToolCallId } from './ids.ts';
+import type { Result } from '../errors/result.ts';
+import type { ShanhaiError } from '../errors/shanhai-error.ts';
+import type { IsoTimestamp, MemoryId, SessionId, TokenCount, ToolCallId } from './ids.ts';
+import type {
+  MemoryEntry,
+  MemoryFilter,
+  MemoryQuery,
+  MemoryScope,
+  MemoryUpdate,
+  MemoryWriteInput,
+} from './memory.ts';
 import type { PermissionTier } from './permission.ts';
 
 export type ToolStatus =
@@ -191,7 +201,60 @@ export interface SemanticSearchService {
   search(opts: SemanticSearchOptions): Promise<SemanticSearchHit[]>;
 }
 
+// A-3 / ADR-0024：tools-builtin 的 todoWriteTool / scratchpadWriteTool 经
+//   ctx.services.working 注入工作记忆（S scratchpad + T todo）写入能力。
+//   接口最小面（仅暴露工具实际调用的两个方法；FileTouchSet / OpenQuestions 由 kernel 内部
+//   维护，工具不直接调用）；runtime（M1-21）装配时把 @shanhai/kernel 的 WorkingMemoryService
+//   包成该接口挂上。Pre-B-02：todo_write / scratchpad_write 工具侧模块级 Map 占位由 B-02
+//   物理删除（ADR-0019），本接口延续同名保证（§0.5 工具面契约不变）。
+export interface TodoWriteItemInput {
+  id: string;
+  content: string;
+  status: 'pending' | 'in_progress' | 'completed';
+  priority: 'low' | 'medium' | 'high';
+}
+
+export interface WorkingMemoryServiceHandle {
+  replaceTodos(sessionId: SessionId, items: TodoWriteItemInput[]): void;
+  upsertScratchpad(sessionId: SessionId, text: string): void;
+}
+
+// A-3 / ADR-0024：tools-builtin 的 memory_* 工具集经 ctx.services.memory 注入长期记忆
+//   CRUD 能力。最小面（仅暴露 recall / write / list / getById / update / remove / promote /
+//   reject / archive / pin + 可选 reflect）；runtime 把 @shanhai/kernel 的 MemoryService
+//   包成该接口挂上。MemoryInjectionLike / MemoryWriteResultLike 与 contracts 中的完整
+//   MemoryInjection / MemoryWriteResult 兼容（subset 即可被工具消费）。
+
+export interface MemoryInjectionLike {
+  entries: MemoryEntry[];
+  renderedBlock: string;
+  omittedCount: number;
+}
+
+export interface MemoryWriteResultLike {
+  entry: MemoryEntry;
+  action: 'created' | 'updated';
+  previousId?: MemoryId;
+}
+
+export interface MemoryServiceHandle {
+  recall(q: MemoryQuery): Promise<MemoryInjectionLike>;
+  write(input: MemoryWriteInput): Promise<Result<MemoryWriteResultLike, ShanhaiError | Error>>;
+  // §7.7 渲染 + 命中列表均经 SQLite 异步查；接口统一 async。
+  list(filter?: MemoryFilter): Promise<MemoryEntry[]>;
+  getById(id: MemoryId): Promise<MemoryEntry | null>;
+  update(id: MemoryId, patch: MemoryUpdate): Promise<Result<MemoryEntry, ShanhaiError | Error>>;
+  remove(id: MemoryId): Promise<Result<true, ShanhaiError | Error>>;
+  promote(id: MemoryId): Promise<Result<MemoryEntry, ShanhaiError | Error>>;
+  reject(id: MemoryId): Promise<Result<MemoryEntry, ShanhaiError | Error>>;
+  archive(id: MemoryId): Promise<Result<MemoryEntry, ShanhaiError | Error>>;
+  pin(id: MemoryId): Promise<Result<MemoryEntry, ShanhaiError | Error>>;
+  reflect?(candidates: MemoryWriteInput[], scope: MemoryScope): Promise<MemoryEntry[]>;
+}
+
 export interface ToolServices {
+  // A-3 / ADR-0024：guard / shadowGit / snapshot 等面已挂上 runtime bootstrap 装配，
+  //   当前无 builtin 工具直接消费；保持未知以避免误导（Phase 2 后续卡按需收紧）。
   guard: unknown;
   artifacts: unknown;
   events: unknown;
@@ -201,13 +264,18 @@ export interface ToolServices {
   //   retrieval_search 工具按 §0.4 显式抛错。
   semantic?: SemanticSearchService;
   indexer?: unknown;
-  memory: unknown;
-  // §7.3 工作记忆四组件（Scratchpad / TodoStore / FileTouchSet / OpenQuestions）
-  //   中可被工具直接写入的是 Scratchpad 与 TodoStore。
-  //   B-02（ADR-0019）接真后挂入；runtime 装配（M1-21/M5-*）负责解析类型。
-  working?: unknown;
+  // A-3 / ADR-0024：可选。memory_* 工具集直接消费 MemoryServiceHandle（recall / write / list / CRUD），
+  //   runtime 把 @shanhai/kernel 的 MemoryService 包成该接口挂上；未注入时工具按 §0.4 显式抛错
+  //   （与 grepTool / retrieval_searchTool / todoWriteTool 同型）。
+  memory?: MemoryServiceHandle;
+  // A-3 / ADR-0024：具名收紧。todo_write / scratchpad_write 工具经 WorkingMemoryServiceHandle
+  //   写入（S scratchpad + T todo）；runtime 把 @shanhai/kernel 的 WorkingMemoryService 包成该接口挂上。
+  //   缺失时工具按 §0.4 显式抛错（与 A-2 接真后的「working 注入」语义一致）。
+  working?: WorkingMemoryServiceHandle;
   shadowGit: unknown;
   snapshot: unknown;
+  // shell / browser / config / metrics 暂留 unknown——备实现尚未落地（M4-12 / M5-08 / ...）；
+  //   builtin 工具亦不直接消费。
   shell: unknown;
   browser: unknown;
   config: unknown;

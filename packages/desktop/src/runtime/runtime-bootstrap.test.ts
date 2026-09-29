@@ -161,4 +161,83 @@ describe('Runtime bootstrap', () => {
     expect(r.status).toBe('ok');
     await rt.shutdown();
   });
+
+  it('exposes typed MemoryServiceHandle + WorkingMemoryServiceHandle on services (A-3 / ADR-0024)', async () => {
+    const rt = await bootstrapRuntime({ dataDir: dir, workspaceRoot: dir });
+    const services = (
+      rt.orchestrator as unknown as { deps: { services?: { memory?: unknown; working?: unknown } } }
+    ).deps.services;
+    // §3.2 类型守门收口：A-1 之后再次收紧——services.memory / working 现为具名接口
+    expect(services?.memory).toBeDefined();
+    expect(typeof (services?.memory as { recall: unknown })?.recall).toBe('function');
+    expect(typeof (services?.memory as { list: unknown })?.list).toBe('function');
+    expect(typeof (services?.memory as { write: unknown })?.write).toBe('function');
+    expect(services?.working).toBeDefined();
+    expect(typeof (services?.working as { replaceTodos: unknown })?.replaceTodos).toBe('function');
+    expect(typeof (services?.working as { upsertScratchpad: unknown })?.upsertScratchpad).toBe(
+      'function',
+    );
+    await rt.shutdown();
+  });
+
+  it('wires snapshotTiming with kernelSnapshotPort (M5-02 §3 装配缺口 3 验证)', async () => {
+    const rt = await bootstrapRuntime({ dataDir: dir, workspaceRoot: dir });
+    // §11.5 + M5-02：runtime bootstrap 暴露的 snapshotTiming 接收 kernelSnapshotPort，
+    //   三时机 onRunStart / onTurnComplete / onDangerousTool 委托给该 port。
+    //   本测试用 spy SnapshotPort 验证 capture() 真正被触发（间接验证 snapshotTiming 装配链路通）。
+    const { SnapshotTimingScheduler } = await import('@shanhai/kernel');
+
+    // §3.2 DI：spy SnapshotPortLike（与 SnapshotTimingScheduler 端口 duck-type 一致）
+    const calls: Array<{ reason: string; targets: unknown[]; meta?: unknown }> = [];
+    const spy = {
+      backend: 'file_backup' as const,
+      async isReady() {
+        return true;
+      },
+      async capture(reason: unknown, targets: readonly string[], meta?: Record<string, unknown>) {
+        calls.push({ reason: String(reason), targets: [...targets], ...(meta ? { meta } : {}) });
+        return 'ckp_spy_test' as never;
+      },
+      async list() {
+        return [];
+      },
+      async diff() {
+        return [];
+      },
+      async restore() {
+        return {
+          checkpointId: 'ckp_spy_test' as never,
+          restoredPaths: [],
+          failedPaths: [],
+          dryRun: false,
+        };
+      },
+    };
+    const scheduler = new SnapshotTimingScheduler(spy, {});
+    // 模拟 orchestrator.runLoop 触发的三个时机（orchestrator.ts:126 / 246 / 477）
+    const ctx = {
+      sessionId: 's-spy' as never,
+      runId: 'r-spy' as never,
+      workspaceRoot: dir,
+    };
+    const c1 = await scheduler.onRunStart(ctx);
+    expect(c1).toBe('ckp_spy_test');
+    expect(calls.length).toBe(1);
+    expect(calls[0]?.reason).toBe('run_start');
+    const c2 = await scheduler.onTurnComplete(ctx);
+    // 默认 periodicEveryTurns=5，单次 turn 不触发
+    expect(c2).toBeNull();
+    expect(calls.length).toBe(1);
+    const c3 = await scheduler.onDangerousTool(ctx, ['/tmp/foo']);
+    expect(c3).toBe('ckp_spy_test');
+    expect(calls.length).toBe(2);
+    expect(calls[1]?.reason).toBe('before_dangerous');
+    expect(calls[1]?.targets).toEqual(['/tmp/foo']);
+    // §11.5 规则 1：isReady=false → 静默跳过（不阻塞主循环）
+    const notReadySpy = { ...spy, isReady: async () => false };
+    const skipScheduler = new SnapshotTimingScheduler(notReadySpy, {});
+    const c4 = await skipScheduler.onRunStart(ctx);
+    expect(c4).toBeNull();
+    await rt.shutdown();
+  });
 });

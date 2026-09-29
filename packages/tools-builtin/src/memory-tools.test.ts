@@ -9,10 +9,13 @@ import type {
   MemoryFilter,
   MemoryId,
   MemoryInjection,
+  MemoryInjectionLike,
   MemoryQuery,
   MemoryScope,
+  MemoryServiceHandle,
   MemoryUpdate,
   MemoryWriteInput,
+  MemoryWriteResultLike,
   Result,
   Tool,
 } from '@shanhai/contracts';
@@ -21,9 +24,6 @@ import {
   ALL_MEMORY_TOOLS,
   getMemoryService,
   MEMORY_TOOL_NAMES,
-  type MemoryInjectionLike,
-  type MemoryServiceHandle,
-  type MemoryWriteResultLike,
   memoryArchiveTool,
   memoryListTool,
   memoryPinTool,
@@ -86,15 +86,15 @@ class StubMemoryService implements MemoryServiceHandle {
     this.entries.push(entry);
     return { ok: true, value: { entry, action: 'created' } };
   }
-  list(_filter?: MemoryFilter): MemoryEntry[] {
+  async list(_filter?: MemoryFilter): Promise<MemoryEntry[]> {
     return this.entries;
   }
-  getById(mid: MemoryId): MemoryEntry | null {
+  async getById(mid: MemoryId): Promise<MemoryEntry | null> {
     return this.entries.find((e) => e.id === mid) ?? null;
   }
   async update(mid: MemoryId, patch: MemoryUpdate): Promise<Result<MemoryEntry, Error>> {
     this.updates.push({ id: mid, patch });
-    const existing = this.getById(mid);
+    const existing = await this.getById(mid);
     if (!existing) return { ok: false, error: new Error('not found') };
     return { ok: true, value: existing };
   }
@@ -104,29 +104,29 @@ class StubMemoryService implements MemoryServiceHandle {
     return { ok: true, value: true };
   }
   async promote(mid: MemoryId): Promise<Result<MemoryEntry, Error>> {
-    const e = this.getById(mid);
+    const e = await this.getById(mid);
     if (!e) return { ok: false, error: new Error('not found') };
     return { ok: true, value: { ...e, status: 'active' } };
   }
   async reject(mid: MemoryId): Promise<Result<MemoryEntry, Error>> {
-    const e = this.getById(mid);
+    const e = await this.getById(mid);
     if (!e) return { ok: false, error: new Error('not found') };
     return { ok: true, value: { ...e, status: 'rejected' } };
   }
   async archive(mid: MemoryId): Promise<Result<MemoryEntry, Error>> {
-    const e = this.getById(mid);
+    const e = await this.getById(mid);
     if (!e) return { ok: false, error: new Error('not found') };
     return { ok: true, value: { ...e, status: 'archived' } };
   }
   async pin(mid: MemoryId): Promise<Result<MemoryEntry, Error>> {
-    const e = this.getById(mid);
+    const e = await this.getById(mid);
     if (!e) return { ok: false, error: new Error('not found') };
     return { ok: true, value: { ...e, status: 'pinned' } };
   }
 }
 
-function mkCtx(svc: unknown): {
-  services: { memory: unknown };
+function mkCtx(svc: MemoryServiceHandle | null | undefined): {
+  services: { memory: MemoryServiceHandle | null | undefined };
   sessionId: MemoryScope['sessionId'];
   toolCallId: string;
 } {
@@ -158,13 +158,18 @@ describe('ALL_MEMORY_TOOLS registry', () => {
 });
 
 describe('getMemoryService', () => {
-  it('returns null when no memory service', () => {
-    expect(getMemoryService({ services: { memory: null } })).toBeNull();
+  it('returns null when memory service is missing / not an object', () => {
+    expect(
+      getMemoryService({ services: { memory: undefined as unknown as MemoryServiceHandle } }),
+    ).toBeNull();
+    expect(
+      getMemoryService({ services: { memory: null as unknown as MemoryServiceHandle } }),
+    ).toBeNull();
   });
 
   it('returns the handle when service is present', () => {
     const svc = new StubMemoryService();
-    expect(getMemoryService(mkCtx(svc))).toBe(svc);
+    expect(getMemoryService(mkCtx(svc) as never)).toBe(svc);
   });
 });
 

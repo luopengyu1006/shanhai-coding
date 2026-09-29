@@ -37,13 +37,13 @@ import type { ToolPipeline } from '../tools/tool-pipeline.ts';
 
 // A-1 / ADR-0022：tools 装配面（ctx.services）的兜底；未注入时关键 service 字段为 undefined，
 //   触发工具按 §0.4 显式抛错（参考 B-02 todo_write 无 service 必抛）。
+// A-3 / ADR-0024：`memory` / `retrieval` / `semantic` / `working` 改为可选；EMPTY_SERVICES 不预设它们（让工具以
+//   `ctx.services.memory === undefined` 自行判断并抛 ToolNotFoundError）。
 const EMPTY_SERVICES: ToolServices = {
   guard: undefined,
   artifacts: undefined,
   events: undefined,
   indexer: undefined,
-  memory: undefined,
-  working: undefined,
   shadowGit: undefined,
   snapshot: undefined,
   shell: undefined,

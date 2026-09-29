@@ -12,21 +12,20 @@
 //   scratchpad_* 已由 shell-tools.ts 实现（M1-13）；本卡不重复
 //
 // §3.2 DI：MemoryService 通过 ctx.services.memory 注入（runtime 在 ToolPipeline 装配时挂载）。
-//   本文件用轻量接口 MemoryServiceHandle，避免直接依赖 @shanhai/kernel 形成循环。
+//   A-3 / ADR-0024：MemoryServiceHandle / MemoryInjectionLike / MemoryWriteResultLike 已迁到
+//   contracts/tool.ts（§3.2），工具侧直接 import contracts 版本（消除本地重复定义）。
 
 import {
   err,
   type IsoTimestamp,
   type MemoryEntry,
-  type MemoryFilter,
   type MemoryId,
   type MemoryKind,
   type MemoryLayer,
-  type MemoryQuery,
   type MemoryScope,
+  type MemoryServiceHandle,
   type MemoryStatus,
   type MemoryUpdate,
-  type MemoryWriteInput,
   ok,
   type Result,
   type Tool,
@@ -35,39 +34,12 @@ import {
 } from '@shanhai/contracts';
 import { makeManifest } from './manifest.ts';
 
-// ─── 1. MemoryServiceHandle 接口（避免循环依赖）─────
-export interface MemoryWriteResultLike {
-  entry: MemoryEntry;
-  action: 'created' | 'updated';
-  previousId?: MemoryId;
-}
-
-export interface MemoryInjectionLike {
-  entries: MemoryEntry[];
-  renderedBlock: string;
-  omittedCount: number;
-}
-
-export interface MemoryServiceHandle {
-  recall(q: MemoryQuery): Promise<MemoryInjectionLike>;
-  write(input: MemoryWriteInput): Promise<Result<MemoryWriteResultLike, Error>>;
-  list(filter?: MemoryFilter): MemoryEntry[];
-  getById(id: MemoryId): MemoryEntry | null;
-  update(id: MemoryId, patch: MemoryUpdate): Promise<Result<MemoryEntry, Error>>;
-  remove(id: MemoryId): Promise<Result<true, Error>>;
-  promote(id: MemoryId): Promise<Result<MemoryEntry, Error>>;
-  reject(id: MemoryId): Promise<Result<MemoryEntry, Error>>;
-  archive(id: MemoryId): Promise<Result<MemoryEntry, Error>>;
-  pin(id: MemoryId): Promise<Result<MemoryEntry, Error>>;
-  reflect?(candidates: MemoryWriteInput[], scope: MemoryScope): Promise<MemoryEntry[]>;
-}
-
 export function getMemoryService(ctx: {
-  services: { memory: unknown };
+  services: { memory?: MemoryServiceHandle };
 }): MemoryServiceHandle | null {
   const svc = ctx.services.memory;
   if (svc && typeof svc === 'object' && 'write' in svc && 'list' in svc) {
-    return svc as MemoryServiceHandle;
+    return svc;
   }
   return null;
 }
@@ -335,34 +307,29 @@ export const memoryListTool: Tool<MemoryListInput, MemoryListOutput> = {
       ...(i['limit'] !== undefined ? { limit: i['limit'] as number } : {}),
     });
   },
-  execute(input, ctx): Promise<Result<MemoryListOutput>> {
+  async execute(input, ctx): Promise<Result<MemoryListOutput>> {
     const svc = getMemoryService(ctx);
-    if (!svc)
-      return Promise.resolve(
-        err(new ToolValidationError({ message: 'memory service not available' })),
-      );
-    const entries = svc.list({
+    if (!svc) return err(new ToolValidationError({ message: 'memory service not available' }));
+    const entries = await svc.list({
       ...(input.layer ? { layer: input.layer } : {}),
       ...(input.kind ? { kind: input.kind } : {}),
       ...(input.status ? { status: input.status } : {}),
       ...(input.searchText ? { searchText: input.searchText } : {}),
       ...(input.limit ? { limit: input.limit } : {}),
     });
-    return Promise.resolve(
-      ok({
-        count: entries.length,
-        entries: entries.map((e) => ({
-          id: e.id,
-          layer: e.layer,
-          kind: e.kind,
-          content: e.content,
-          status: e.status,
-          confidence: e.confidence,
-          hitCount: e.hitCount,
-          updatedAt: e.updatedAt,
-        })),
-      }),
-    );
+    return ok({
+      count: entries.length,
+      entries: entries.map((e) => ({
+        id: e.id,
+        layer: e.layer,
+        kind: e.kind,
+        content: e.content,
+        status: e.status,
+        confidence: e.confidence,
+        hitCount: e.hitCount,
+        updatedAt: e.updatedAt,
+      })),
+    });
   },
 };
 

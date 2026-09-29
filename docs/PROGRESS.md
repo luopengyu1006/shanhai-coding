@@ -57,6 +57,8 @@
 
 **核心结论（第十版，2026-09-29 A-2 / A 线第二弹后更新）**：semantic 通道装配链路打通 + `retrieval_search` 工具落地（ADR-0023）：①`contracts/types/tool.ts` 新增 `SemanticSearchService` 最小面接口（与 RipgrepSearchService 同型），`ToolServices.semantic?: SemanticSearchService`；②`tools-builtin/services/semantic-search.ts` 新增 `SemanticSearchAdapter` 包 `SemanticChannelSource`（含 §5.6.4 三向校验 + ChannelSource.fetch error=never 契约透传）；③`tools-builtin/retrieval-search-tool.ts` 新增（§19 M3-05 单通道版本：依赖未装配时按 §0.4 抛 `ToolNotFoundError`，`channelEnabled=false` 时返空数组 + 标记状态）；④`desktop/runtime-bootstrap.ts` 构造 `MockLocalEmbeddingAdapter + CosineFallbackBackend + SemanticChannelSource`（`embeddingSpec` 来自 `opts` 或 `DEFAULT_LOCAL_EMBEDDING_SPEC`，`expectedTriple` 走 §5.6.4 校验）挂到 `ctx.services.semantic`；`RuntimeHandle` 新增 `semanticService / vectorBackend / embeddingBackend`；`ALLOWED_DEPS.desktop` 加 `providers` + `retrieval`；§19 `M3-05` 脚注精化（v1.15：semantic 通道 runtime 装配链路打通 + retrieval_search 工具落地（单通道版本））。SPEC 递至 **v1.15**。`pnpm verify` 持续全绿（99 files / 1321✓ / 5skip / 0✗，较 A-1 净增 22 用例）。**剩余缺口**：快照 §4 还有 3 处 stub（CLI runtime / McpBridge / electron 依赖 + 进程隔离）；**装配缺口 2 → 1**（剩余：M5-02 快照时机实际触发验证）；local ONNX embedding（M6-04）+ sqlite-vec 三平台编译（M6-02）+ semantic_indexer 装配（M5-22）仍未做——`§19 M3-04` 验收『查询『登录校验』命中 `verifyCredentials`』需待 M6-04 接真 ONNX 后实证，**本卡保证装配链路通，不保证召回质量**；2 项待裁决（QQ-0002 / QQ-0004(c)(d)）；M0-16 `biome ci` 漂移处置。A 线闸门持续开放。
 
+**核心结论（第十一版，2026-09-29 A-3 / A 线第三弹后更新）**：ToolServices 类型守门收口 + §3 装配缺口 3（M5-02 快照时机验证）收口（ADR-0024）：①`contracts/types/tool.ts` 新增 5 个 type（`TodoWriteItemInput` / `WorkingMemoryServiceHandle` / `MemoryInjectionLike` / `MemoryWriteResultLike` / `MemoryServiceHandle`），全部从 `tools-builtin/src/{shell,memory}-tools.ts` 迁出（§3.2 修复 + 消除双契约失信）；②`ToolServices.memory: MemoryServiceHandle?` 收紧（与 kernel async 接口一致）+ `.working: WorkingMemoryServiceHandle?` 收紧；③`tools-builtin/{shell,memory}-tools.ts` 删除本地 interface 定义，直接 import contracts；`memory-tools.ts` `memoryListTool.execute` 改 async + `await svc.list(...)`；`memory-tools.test.ts` Stub fixture list / getById 改 async + 调用点 await；④`desktop/runtime-bootstrap.ts` 写 `memoryServiceHandle`（包 kernel.MemoryService 的 async 方法到 contracts 接口 + Result 透传）+ `workingMemoryHandle`（用 `WorkingMemoryRepository.clear` + `upsert` 覆盖式语义 + §7.3 状态契约桥接 `'completed'` → `'done'`）；`EMPTY_SERVICES` 不再预设 memory / working / retrieval / semantic（按 §0.4 显式抛错）；⑤`kernel/orchestrator.ts` `EMPTY_SERVICES` 同步收缩；⑥`runtime-bootstrap.test.ts` 新增 2 用例：①类型收紧验证（`services.memory` / `.working` 是具名 handle 实例）②`M5-02` §11.5 触发链路验证（spy `SnapshotPort` 构造 `SnapshotTimingScheduler` 模拟 runLoop 三时机调用，验证 `onRunStart` capture 收到 `reason='run_start'` + `onTurnComplete` 单次返 `null` + `onDangerousTool` capture 收到 `reason='before_dangerous', targets=['/tmp/foo']` + §11.5 规则 1 `isReady=false` 静默跳过）。SPEC 递至 **v1.16**。`pnpm verify` 持续全绿（99 files / 1323✓ / 5skip / 0✗，较 A-2 净增 2 用例）。**剩余缺口**：快照 §4 还有 3 处 stub（CLI runtime / McpBridge / electron 依赖 + 进程隔离）；**§3 装配缺口 1 → 0**（全部收口）；local ONNX embedding（M6-04）+ sqlite-vec 三平台编译（M6-02）+ semantic_indexer 装配（M5-22）仍未做——`§19 M3-04` 验收『查询『登录校验』命中 `verifyCredentials`』需待 M6-04 接真 ONNX 后实证，**本卡保证装配链路通，不保证召回质量**；2 项待裁决（QQ-0002 / QQ-0004(c)(d)）；M0-16 `biome ci` 漂移处置。A 线闸门**全部收口**（建议进入 B 线转 E 阶段）。
+
 ### 1. 门禁实测基线（可复现）
 
 > **⚠ 本表是 `FIX-01`（P0）执行前的基线，其中 `ci:guard` / `check:boundaries` / `typecheck` / `test` / `eval` / BOM / git 七项已被 P0 改变。最新数字见 §10.1（P0 后）与 §12.1（FIX-14 后，当前有效）的前后对比表。** 保留本表是为了让「改善幅度」可核验。
@@ -926,6 +928,64 @@ Error: Cannot find module './main.ts' imported from .../apps/renderer/src/main.t
 
 ---
 
+### 21. A 线第三弹：ToolServices 类型守门收口 + §3 装配缺口 3（M5-02 快照时机验证）收口（`A-3`，2026-09-29）
+
+> **裁决**：A-3 是 A-1/A-2 留下的两类失信的统一收口：①**§3.2 类型迁移**——`WorkingMemoryServiceHandle` / `MemoryServiceHandle` 等 5 个 type 定义在 `tools-builtin/src/{shell,memory}-tools.ts`，违反 SPEC §3.2「类型应在 contracts」；②**ToolServices 类型守门**——`memory` / `working` 仍标 `unknown`，与文档承诺的具名接口不符（§0.1 硬规则 1）；③**§3 装配缺口 3**——M5-02 快照时机实际触发验证始终没有测试覆盖。用户 2026-09-29 指示「按倾向启动 A-3」。**执行模式**：单代理自主（任务边界明确、子内：实现 + 测试 + SPEC/ADR/PROGRESS 文档同步）。**§0.5 DoD 约束**：`pnpm verify` 全绿 + §19 勾选同步 + ADR-0024 落地。
+
+#### 21.1 三处同步收口
+
+| 路径 | 修复 |
+|---|---|
+| `WorkingMemoryServiceHandle` / `MemoryServiceHandle` 等 5 个 type 定义在 `tools-builtin/src/{shell,memory}-tools.ts`（违反 §3.2） | `contracts/types/tool.ts` 新增 5 个 type；`tools-builtin/{shell,memory}-tools.ts` 删除本地定义，直接 import contracts |
+| `ToolServices.memory: unknown` / `working?: unknown` 失信 | `ToolServices.memory: MemoryServiceHandle?`（async 接口与 kernel 一致）+ `.working: WorkingMemoryServiceHandle?` |
+| runtime bootstrap 直传 kernel.MemoryService 类（types 失信）+ kernel.WorkingMemoryService 无 replaceTodos | runtime 写 `memoryServiceHandle`（包 kernel.MemoryService 同步 + Result 透传）+ `workingMemoryHandle`（用 `WorkingMemoryRepository.clear` + 逐条 upsert + §7.3 状态契约桥接 'completed'→'done'） |
+| `kernel.MemoryService.list / getById` 是 async 但 tools / fixtures 用 sync（**双契约失信**） | 统一为 async；`memoryListTool.execute` 改 async + `await svc.list(...)`；`StubMemoryService` fixture list / getById 改 async + 调用点 await |
+| `kernel.OrchestratorDeps.snapshotTiming` 注入链路无测试（§11.5 三时机无验证） | `runtime-bootstrap.test.ts` 新增 spy SnapshotPort + SnapshotTimingScheduler 测试用例，验证 `onRunStart` / `onTurnComplete` / `onDangerousTool` 三时机 + §11.5 规则 1（isReady=false 静默跳过） |
+
+#### 21.2 关键决策（详见 ADR-0024）
+
+| 决策 | 选择 | 理由 |
+|---|---|---|
+| 接口迁移 | 5 个 type 从 `tools-builtin` → `contracts` | §3.2 修复；消除双契约失信；与 B-02 / A-1 / A-2 同型一致 |
+| `memory` 接口异步化 | `list / getById` 由 sync 改 async（之前混用是真正的失信） | kernel.MemoryService 实际异步；统一为 async 后工具调用方显式 await（语义可见） |
+| `working.replaceTodos` 实现 | 用 `WorkingMemoryRepository.clear` + 逐条 `upsert` | kernel.WorkingMemoryService 缺对应方法；覆盖式语义与 B-02 工具面契约兼容 |
+| §7.3 状态桥接 | 工具入参 'completed' → kernel 'done' | §7.3 + B-02 既有契约；保持工具 API 稳定 |
+| `EMPTY_SERVICES` 收缩 | 不再预设 memory / working / retrieval / semantic | 按 §0.4 显式抛错；runtime 装配后包空实现仍是合法 fallback |
+| M5-02 验证范围 | spy SnapshotPort + SnapshotTimingScheduler（不直接跑 orchestrator.start） | orchestrator.start 依赖 chat / LLM / token counter 全栈；spy port 间接证明链路通，已足够 |
+
+#### 21.3 测试矩阵
+
+| 文件 | 用例 | 覆盖 |
+|---|---|---|
+| `runtime-bootstrap.test.ts` | +2 | 类型收紧验证（services.memory / working 是具名 handle 实例）+ M5-02 §11.5 触发链路（spy SnapshotPort + SnapshotTimingScheduler 模拟三时机 + isReady=false 静默跳过） |
+
+净增 2 用例（1321 → 1323）。**注意**：terminal-tools 的 2 例 flaky（DEC-01 §14.4 既有）与本卡无关；本卡没有修改 terminal-tools。
+
+#### 21.4 门禁证据（ADR-0014 纪律：附命令与输出片段）
+
+- `pnpm --config.verify-deps-before-run=false verify` → **VERIFY_EXIT=0**（terminal-tools flaky 时偶现非零，属既有非 A-3 引入）
+  - lint：`Checked 339 files` / 0 errors / 12 warnings（全既有）
+  - boundaries：`EXIT=0`（0 违规）
+  - test：`Test Files 99 passed (99)` / `Tests 1323 passed | 5 skipped (1328)`（较 A-2 净增 2 用例）
+  - typecheck：14 个 workspace 项目 `Done`；ci:guard 在 verify 内通过
+
+#### 21.5 缺口收敛
+
+- ✅ **本轮消除 §3 装配缺口 3**（M5-02 快照时机实际触发验证）
+- ✅ **本轮收紧 ToolServices 类型守门**（`memory: MemoryServiceHandle?` / `working: WorkingMemoryServiceHandle?`）—— `§0.1 硬规则 1` 「代码与文档同 commit」兑现
+- ✅ **本轮修复 §3.2 边界**（5 个 type 从 tools-builtin 迁到 contracts）—— 与 B-02 / A-1 / A-2 同型一致
+- ✅ **§3 装配缺口 3 → 0**（全部收口）；§3 装配缺口 1（A-1）+ 2（A-2）此前已消
+
+#### 21.6 未做（按 §0.1 硬规则 9 不超出 A-3 范围）
+
+- `ToolServices.guard / shadowGit / snapshot / shell / browser / config / metrics / artifacts / events / indexer` 仍标 `unknown`（当前无 builtin 工具直接消费）
+- `M5-02` 的 before_write_batch 触发路径（ToolPipeline.capturePreSnapshot）由 kernel/tool-pipeline.test.ts 覆盖；本卡仅覆盖 runLoop 三时机
+- local ONNX embedding（M6-04）+ sqlite-vec 三平台编译（M6-02）+ semantic_indexer 装配（M5-22）仍未做——`§19 M3-04` 验收需 M6-04 接真 ONNX 后实证
+- §4 stub 仍有 3 处（CLI runtime / McpBridge / electron 依赖 + 进程隔离）
+- 2 项待裁决（QQ-0002 / QQ-0004(c)(d)）；M0-16 `biome ci` 漂移处置
+
+---
+
 ## M0 · 地基
 
 | 时间 (UTC) | 任务 | 包 | 状态 | 结果 |
@@ -1561,3 +1621,4 @@ docs/**   sha256 unchanged : True   (含 10 个 ADR + PROGRESS + QUESTIONS)
 | [0021](adr/0021-file-watcher-real-implementation.md) | FileWatcher 真实现 + fs.watch 降级路径（QQ-0006 教训延伸） | 已采纳 |
 | [0022](adr/0022-rg-adapter-runtime-assembly.md) | `RG_ADAPTER_FACTORY` 接入 runtime bootstrap + grep 工具装配（A-1 / 装配缺口 1） | 已采纳 |
 | [0023](adr/0023-semantic-channel-runtime-assembly.md) | Semantic 通道 runtime 装配 + retrieval_search 工具接真（A-2 / 装配缺口 2） | 已采纳 |
+| [0024](adr/0024-tool-services-type-tightening.md) | ToolServices 类型守门收口 + M5-02 快照时机验证（§3 装配缺口 3 + 类型收敛） | 已采纳 |

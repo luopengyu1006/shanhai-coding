@@ -1,6 +1,14 @@
 import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
-import { err, ok, type Result, type Tool, ToolValidationError } from '@shanhai/contracts';
+import {
+  err,
+  ok,
+  type Result,
+  type TodoWriteItemInput,
+  type Tool,
+  ToolValidationError,
+  type WorkingMemoryServiceHandle,
+} from '@shanhai/contracts';
 import type { ScratchpadWriteInput } from './manifest.ts';
 import {
   type AskUserInput,
@@ -115,25 +123,15 @@ export const runCommandTool: Tool<RunCommandInput, RunCommandOutput> = {
 //
 // §0.4 + QQ-0006(b) 教训：无 service 时**绝不**退回内存 Map——必须显式抛错。
 //   单元测试可注入 Stub；e2e / runtime 必须保证装配到位。
-import type { SessionId, TodoStatus } from '@shanhai/contracts';
+import type { TodoStatus } from '@shanhai/contracts';
 
 // ── WorkingMemory 服务接口（避免循环依赖 §3.2）─────────
 //   runtime 在 ToolPipeline 装配时挂到 ctx.services.working。
 //   与 memory-tools.ts 中 MemoryServiceHandle 同型。
-export interface TodoWriteItemInput {
-  id: string;
-  content: string;
-  status: 'pending' | 'in_progress' | 'completed';
-  priority: 'low' | 'medium' | 'high';
-}
-
-export interface WorkingMemoryServiceHandle {
-  replaceTodos(sessionId: SessionId, items: TodoWriteItemInput[]): void;
-  upsertScratchpad(sessionId: SessionId, text: string): void;
-}
-
+//   A-3 / ADR-0024：TodoWriteItemInput / WorkingMemoryServiceHandle 已迁到 contracts/tool.ts（§3.2），
+//   工具侧直接 import contracts 版本（消除本地重复定义）。
 export function getWorkingMemoryService(ctx: {
-  services: { working?: unknown };
+  services: { working?: WorkingMemoryServiceHandle };
 }): WorkingMemoryServiceHandle | null {
   const svc = ctx.services.working;
   if (svc && typeof svc === 'object' && 'replaceTodos' in svc && 'upsertScratchpad' in svc) {

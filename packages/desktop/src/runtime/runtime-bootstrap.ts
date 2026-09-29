@@ -27,10 +27,13 @@ import type {
   SnapshotPort as ContractsSnapshotPort,
   EmbeddingBackend,
   EmbeddingModelSpec,
+  MemoryInjectionLike,
+  MemoryServiceHandle,
   SemanticSearchService,
   SessionId,
   SnapshotConfig,
   VectorBackend,
+  WorkingMemoryServiceHandle,
 } from '@shanhai/contracts';
 import { DEFAULT_LOCAL_EMBEDDING_SPEC } from '@shanhai/contracts';
 import { createSnapshotSelector, Guard, type SnapshotSelector } from '@shanhai/guard';
@@ -186,6 +189,116 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
     policy: createDefaultMemoryPolicy(),
   });
 
+  // A-3 / ADR-0024：把 @shanhai/kernel 的 MemoryService（async 方法）包成 contracts 同步接口
+  //   MemoryServiceHandle。runtime 与 kernel 之间最小面装配（与 A-1/A-2 同型策略）：
+  //   工具层只消费 contracts 接口，不知道 kernel 实现细节。
+  //   §0.4 显式失败契约：未注入时工具按 `getMemoryService(ctx)` 返 null 走 ToolValidationError。
+  const memoryServiceHandle: MemoryServiceHandle = {
+    async recall(q) {
+      const r = await memoryService.recall(q);
+      // contracts.MemoryService.recall 返回 MemoryInjection；kernel 返回类型对齐
+      const inj: MemoryInjectionLike = {
+        entries: r.entries,
+        renderedBlock: r.renderedBlock,
+        omittedCount: r.omittedCount,
+      };
+      return inj;
+    },
+    async write(input) {
+      const r = await memoryService.write(input);
+      if (!r.ok) return { ok: false, error: r.error };
+      const inner = r.value;
+      return {
+        ok: true,
+        value: {
+          entry: inner.entry,
+          action: inner.action,
+          ...(inner.previousId ? { previousId: inner.previousId } : {}),
+        },
+      };
+    },
+    async list(filter) {
+      // §3.2 兜底：kernel.MemoryService.list 接受 MemoryFilter，但 contracts 的最小面不再含 status filter
+      //   的强类型（实际工具仅传 layer / kind / searchText 等）。这里 cast。
+      return memoryService.list((filter ?? {}) as Parameters<MemoryService['list']>[0]);
+    },
+    async getById(id) {
+      return memoryService.getById(id);
+    },
+    async update(id, patch) {
+      const r = await memoryService.update(id, patch);
+      return r.ok ? { ok: true, value: r.value } : { ok: false, error: r.error };
+    },
+    async remove(id) {
+      const r = await memoryService.remove(id);
+      return r.ok ? { ok: true, value: true } : { ok: false, error: r.error };
+    },
+    async promote(id) {
+      const r = await memoryService.promote(id);
+      return r.ok ? { ok: true, value: r.value } : { ok: false, error: r.error };
+    },
+    async reject(id) {
+      const r = await memoryService.reject(id);
+      return r.ok ? { ok: true, value: r.value } : { ok: false, error: r.error };
+    },
+    async archive(id) {
+      const r = await memoryService.archive(id);
+      return r.ok ? { ok: true, value: r.value } : { ok: false, error: r.error };
+    },
+    async pin(id) {
+      const r = await memoryService.pin(id);
+      return r.ok ? { ok: true, value: r.value } : { ok: false, error: r.error };
+    },
+  };
+
+  // A-3 / ADR-0024：把 @shanhai/kernel 的 WorkingMemoryService 包成 contracts 同步接口
+  //   WorkingMemoryServiceHandle。工具层只消费 contracts 接口（todo_writeTool /
+  //   scratchpadWriteTool 经 ctx.services.working 拿到此 handle）；runtime 装配时把
+  //   kernel 工作记忆四组件中的两个（S scratchpad + T todo）暴露为 replaceTodos /
+  //   upsertScratchpad —— FileTouchSet / OpenQuestions 由 kernel 内部维护，工具不直接调用。
+  const workingMemoryHandle: WorkingMemoryServiceHandle = {
+    replaceTodos(sessionId, items) {
+      // §7.3 状态契约桥接：工具入参保留 'completed'；runtime 一次性转 'done' 后调 kernel
+      //   （kernel.WorkingMemoryService 内部以 'done' 为合法状态）。映射规则见 §7.6。
+      const nowIso = new Date().toISOString() as never;
+      const kernelItems = items.map((it) => {
+        const status: 'pending' | 'in_progress' | 'done' | 'cancelled' =
+          it.status === 'completed' ? 'done' : (it.status as 'pending' | 'in_progress');
+        return {
+          id: it.id,
+          content: it.content,
+          status,
+          priority: it.priority,
+          updatedAt: nowIso,
+        };
+      });
+      // kernel 的 WorkingMemoryService 不直接暴露 replaceTodos；用底层 repo + todos.
+      //   Session-scoped 覆盖式语义：clear(sessionId, 'todo') 后逐条 upsert。
+      workingRepo.clear(sessionId, 'todo');
+      for (const it of kernelItems) {
+        workingRepo.upsert(sessionId, { component: 'todo', item: it });
+      }
+    },
+    upsertScratchpad(sessionId, text) {
+      // kernel 路由 + 长度校验（§7.3 scratchpad ≤ 300 字；超长由 kernel 抛错或 trim —— 这里直透）
+      const trimmed = text.trim();
+      const nowIso = new Date().toISOString() as never;
+      const idStr = `sp_${trimmed.length}_${Date.now()}`;
+      if (trimmed.length === 0) return;
+      if (trimmed.length > 300) {
+        workingRepo.upsert(sessionId, {
+          component: 'scratchpad',
+          item: { id: idStr, text: trimmed.slice(0, 300), updatedAt: nowIso },
+        });
+        return;
+      }
+      workingRepo.upsert(sessionId, {
+        component: 'scratchpad',
+        item: { id: idStr, text: trimmed, updatedAt: nowIso },
+      });
+    },
+  };
+
   // M5-15.1：构造 Guard（§11.2 权限决策 + YOLO 完整流程 + 不可豁免项）
   //   YOLO 三要素：风险清单（understoodRisks[]）+ 路径（workspaceRoot）+ TTL（expiresAt）
   //   不可豁免项：destructive 类工具永远 ask，即使 YOLO（§11.2 规则 4）
@@ -286,8 +399,9 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
       retrieval: retrievalService,
       semantic: semanticService,
       indexer: undefined,
-      memory: memoryService,
-      working: workingMemory,
+      // A-3 / ADR-0024：用 contracts 桥接 handle 取代 kernel 类直传；类型守门收口
+      memory: memoryServiceHandle,
+      working: workingMemoryHandle,
       shadowGit: undefined,
       snapshot: kernelSnapshotPort,
       shell: undefined,
