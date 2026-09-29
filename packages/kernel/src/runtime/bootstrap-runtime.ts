@@ -1,0 +1,509 @@
+// M1-21：Runtime bootstrap —— 在 utilityProcess 中组装内核。
+// boot/heartbeat/shutdown 状态机。
+//
+// M5-03.1：接入 SnapshotSelector（§11.5 / §19 M5-03）：
+//   1) 把 ToolPipeline / Orchestrator 的 noop snapshot 替换为 SnapshotSelector.select().port
+//   2) 默认配置走 FileBackup（ShadowGit 未启用，避免 L3 stub 在生产触发）
+//   3) 提供 adapterToKernelSnapshotPort 把 contracts.SnapshotPort（带 list/diff/meta）桥接为
+//      kernel 内嵌的 SnapshotPort（仅 capture/isReady/restore 三方法）
+//   4) SnapshotSelector 抛错时回落 makeNoopSnapshot() —— 不阻塞内核启动（§11.5 规则 4）
+//
+// M5-19.1：接入 GlobalCostCap + UsageRepository（§16.2 / §19 M5-19）：
+//   Orchestrator.start 在 run 启动前先 check cap；超限拒收并发 cost.cap.exceeded 事件。
+//
+// M3-12.2：完整装配 MemoryService（§7.1-7.8 / §19 M3-06 / M3-12）：
+//   MemoryStore(repo, writer, {root}) + WorkingMemoryService(workingRepo) + createMemoryService({...})。
+//   OrchestratorDeps.memory 仅需 {reflect, list}，从 MemoryService 取对应方法。
+//
+// M5-02.1：接入 SnapshotTimingScheduler（§11.5 / §19 M5-02）：
+//   接管 run_start / periodic / before_dangerous / manual 四时机；fire-and-forget。
+//   Orchestrator.runLoop 已调 onRunStart / onTurnComplete / onDangerousTool；本卡确保 deps 注入链路通。
+//
+// M5-05.1：接入 RecoveryService（§10.4 / §19 M5-05）：
+//   bootstrap 启动时调 selfHealOnBoot() 扫描 running/awaiting_permission 会话并合成 danglingToolCall。
+//   异常不阻塞内核启动。
+
+import type {
+  SnapshotPort as ContractsSnapshotPort,
+  EmbeddingBackend,
+  EmbeddingModelSpec,
+  MemoryInjectionLike,
+  MemoryServiceHandle,
+  SemanticSearchService,
+  SessionId,
+  SnapshotConfig,
+  VectorBackend,
+  WorkingMemoryServiceHandle,
+} from '@shanhai/contracts';
+import { DEFAULT_LOCAL_EMBEDDING_SPEC } from '@shanhai/contracts';
+import { createSnapshotSelector, Guard, type SnapshotSelector } from '@shanhai/guard';
+import { MockLocalEmbeddingAdapter } from '@shanhai/providers';
+import { CosineFallbackBackend } from '@shanhai/retrieval';
+import {
+  closeDb,
+  EventStore,
+  MemoryRepository,
+  openDb,
+  runMigrations,
+  SessionRepository,
+  UsageRepository,
+  WorkingMemoryRepository,
+} from '@shanhai/storage';
+import {
+  ALL_M1_TOOLS,
+  ALL_M3_TOOLS,
+  createRipgrepSearchService,
+  createSemanticSearchService,
+} from '@shanhai/tools-builtin';
+import {
+  createDefaultMemoryPolicy,
+  createMemoryService,
+  DefaultMarkdownWriter,
+  GlobalCostCap,
+  type SnapshotPort as KernelSnapshotPort,
+  type MemoryService,
+  MemoryStore,
+  makeNoopSnapshot,
+  NodeFileSystem,
+  Orchestrator,
+  RecoveryService,
+  SnapshotTimingScheduler,
+  ToolPipeline,
+  ToolRegistry,
+  WorkingMemoryService,
+} from '../index.ts';
+
+export type RuntimeState = 'init' | 'boot' | 'ready' | 'shutdown' | 'exited';
+
+export interface RuntimeHandle {
+  state: () => RuntimeState;
+  sessionRepo: SessionRepository;
+  eventStore: EventStore;
+  toolRegistry: ToolRegistry;
+  pipeline: ToolPipeline;
+  orchestrator: Orchestrator;
+  snapshotSelector: SnapshotSelector;
+  // M5-02.1：快照时机调度器（构造完成待 orchestrator 接入）
+  snapshotTiming: SnapshotTimingScheduler;
+  // M5-19.1：费用熔断 + UsageRepository
+  costCap: GlobalCostCap;
+  usageRepo: UsageRepository;
+  // M3-12.2：完整 MemoryService
+  memoryService: MemoryService;
+  // M5-05.1：RecoveryService（已在 boot 阶段自愈）
+  recoveryService: RecoveryService;
+  // M5-15.1：Guard（权限决策 + YOLO 三要素 + 不可豁免项）
+  guard: Guard;
+  // A-2 / ADR-0023：语义通道（mock embedding + cosine-js 后端）。可被上层 / 测试访问
+  semanticService: SemanticSearchService;
+  // A-2 / ADR-0023：vector 后端（cosine-js）；semantic indexer 装配（M5-22）时直接写入
+  vectorBackend: VectorBackend;
+  // A-2 / ADR-0023：embedding 后端（mock）；M6-04 接真后替换
+  embeddingBackend: EmbeddingBackend;
+  shutdown: () => Promise<void>;
+}
+
+export interface RuntimeBootstrapOptions {
+  dataDir: string;
+  // M5-03.1：当前工作区根（影响 SnapshotSelector 的 isReady/capture/restore）
+  // 缺省 = process.cwd()
+  workspaceRoot?: string;
+  // M5-03.1：快照配置；缺省仅启用 fileBackup
+  snapshotConfig?: SnapshotConfig;
+  // M5-19.1：全局日 / 月费用上限（Usd；null = 不限制）
+  dailyCostUsdCap?: number | null;
+  monthlyCostUsdCap?: number | null;
+  // A-2 / ADR-0023：embedding 配置（spec 决定 MockLocalEmbeddingAdapter 的 prefix / dims）；
+  //   缺省 = DEFAULT_LOCAL_EMBEDDING_SPEC（multilingual-e5-small，384 dim）
+  embeddingSpec?: EmbeddingModelSpec;
+  // A-2：项目键（semantic channel 索引键）；缺省 = 'default'
+  projectKey?: string;
+  providers?: {
+    chat(req: {
+      role: string;
+      messages: unknown[];
+      tools?: unknown[];
+      meta: { sessionId: string; runId: string; purpose: string; attempt: number };
+    }): AsyncIterable<unknown>;
+  };
+}
+
+export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<RuntimeHandle> {
+  let state: RuntimeState = 'init';
+  const dbPath = `${opts.dataDir}/shanhai.db`;
+  const db = openDb({ readonly: false, filePath: dbPath });
+  runMigrations(db);
+
+  const sessionRepo = new SessionRepository(db);
+  const eventStore = new EventStore(db);
+
+  const toolRegistry = new ToolRegistry();
+  for (const tool of ALL_M1_TOOLS) {
+    toolRegistry.register(tool);
+  }
+  // A-2 / ADR-0023：注册 retrieval_search 工具（M3 范畴，依赖 services.semantic 装配）
+  for (const tool of ALL_M3_TOOLS) {
+    toolRegistry.register(tool);
+  }
+
+  // M5-03.1：解析 workspaceRoot + snapshotConfig 缺省值
+  const workspaceRoot = opts.workspaceRoot ?? process.cwd();
+  const snapshotConfig: SnapshotConfig =
+    opts.snapshotConfig ??
+    ({
+      fileBackup: {
+        dataDir: opts.dataDir,
+        projectKey: 'default',
+      },
+    } satisfies SnapshotConfig);
+
+  // M5-03.1：构造 selector + 选择（失败回落 makeNoopSnapshot，不阻塞内核启动）
+  let kernelSnapshotPort: KernelSnapshotPort = makeNoopSnapshot();
+  const snapshotSelector = createSnapshotSelector({ workspaceRoot, config: snapshotConfig });
+  try {
+    const selected = await snapshotSelector.select();
+    kernelSnapshotPort = adapterToKernelSnapshotPort(selected.port);
+  } catch {
+    // §11.5 规则 4：启动失败不阻塞内核；保持 noop 让 §11.5 拒绝裸写继续在 ToolPipeline 触发
+  }
+
+  // M5-19.1：UsageRepository（聚合查询）+ GlobalCostCap（决策）
+  const usageRepo = new UsageRepository(db);
+  const costCap = new GlobalCostCap({
+    dailyCapUsd: (opts.dailyCostUsdCap ?? null) as never,
+    monthlyCapUsd: (opts.monthlyCostUsdCap ?? null) as never,
+  });
+
+  // M3-12.2：完整装配 MemoryService（MemoryStore + MarkdownWriter + WorkingMemoryService）
+  const memoryRepo = new MemoryRepository(db);
+  const workingRepo = new WorkingMemoryRepository(db);
+  const memoryFs = new NodeFileSystem();
+  const memoryRoot = `${opts.dataDir}/memory`;
+  const memoryWriter = new DefaultMarkdownWriter(memoryFs);
+  const memoryStore = new MemoryStore(memoryRepo, memoryWriter, { root: memoryRoot });
+  const workingMemory = new WorkingMemoryService(workingRepo);
+  const memoryService: MemoryService = createMemoryService({
+    store: memoryStore,
+    repo: memoryRepo,
+    working: workingMemory,
+    policy: createDefaultMemoryPolicy(),
+  });
+
+  // A-3 / ADR-0024：把 @shanhai/kernel 的 MemoryService（async 方法）包成 contracts 同步接口
+  //   MemoryServiceHandle。runtime 与 kernel 之间最小面装配（与 A-1/A-2 同型策略）：
+  //   工具层只消费 contracts 接口，不知道 kernel 实现细节。
+  //   §0.4 显式失败契约：未注入时工具按 `getMemoryService(ctx)` 返 null 走 ToolValidationError。
+  const memoryServiceHandle: MemoryServiceHandle = {
+    async recall(q) {
+      const r = await memoryService.recall(q);
+      // contracts.MemoryService.recall 返回 MemoryInjection；kernel 返回类型对齐
+      const inj: MemoryInjectionLike = {
+        entries: r.entries,
+        renderedBlock: r.renderedBlock,
+        omittedCount: r.omittedCount,
+      };
+      return inj;
+    },
+    async write(input) {
+      const r = await memoryService.write(input);
+      if (!r.ok) return { ok: false, error: r.error };
+      const inner = r.value;
+      return {
+        ok: true,
+        value: {
+          entry: inner.entry,
+          action: inner.action,
+          ...(inner.previousId ? { previousId: inner.previousId } : {}),
+        },
+      };
+    },
+    async list(filter) {
+      // §3.2 兜底：kernel.MemoryService.list 接受 MemoryFilter，但 contracts 的最小面不再含 status filter
+      //   的强类型（实际工具仅传 layer / kind / searchText 等）。这里 cast。
+      return memoryService.list((filter ?? {}) as Parameters<MemoryService['list']>[0]);
+    },
+    async getById(id) {
+      return memoryService.getById(id);
+    },
+    async update(id, patch) {
+      const r = await memoryService.update(id, patch);
+      return r.ok ? { ok: true, value: r.value } : { ok: false, error: r.error };
+    },
+    async remove(id) {
+      const r = await memoryService.remove(id);
+      return r.ok ? { ok: true, value: true } : { ok: false, error: r.error };
+    },
+    async promote(id) {
+      const r = await memoryService.promote(id);
+      return r.ok ? { ok: true, value: r.value } : { ok: false, error: r.error };
+    },
+    async reject(id) {
+      const r = await memoryService.reject(id);
+      return r.ok ? { ok: true, value: r.value } : { ok: false, error: r.error };
+    },
+    async archive(id) {
+      const r = await memoryService.archive(id);
+      return r.ok ? { ok: true, value: r.value } : { ok: false, error: r.error };
+    },
+    async pin(id) {
+      const r = await memoryService.pin(id);
+      return r.ok ? { ok: true, value: r.value } : { ok: false, error: r.error };
+    },
+  };
+
+  // A-3 / ADR-0024：把 @shanhai/kernel 的 WorkingMemoryService 包成 contracts 同步接口
+  //   WorkingMemoryServiceHandle。工具层只消费 contracts 接口（todo_writeTool /
+  //   scratchpadWriteTool 经 ctx.services.working 拿到此 handle）；runtime 装配时把
+  //   kernel 工作记忆四组件中的两个（S scratchpad + T todo）暴露为 replaceTodos /
+  //   upsertScratchpad —— FileTouchSet / OpenQuestions 由 kernel 内部维护，工具不直接调用。
+  const workingMemoryHandle: WorkingMemoryServiceHandle = {
+    replaceTodos(sessionId, items) {
+      // §7.3 状态契约桥接：工具入参保留 'completed'；runtime 一次性转 'done' 后调 kernel
+      //   （kernel.WorkingMemoryService 内部以 'done' 为合法状态）。映射规则见 §7.6。
+      const nowIso = new Date().toISOString() as never;
+      const kernelItems = items.map((it) => {
+        const status: 'pending' | 'in_progress' | 'done' | 'cancelled' =
+          it.status === 'completed' ? 'done' : (it.status as 'pending' | 'in_progress');
+        return {
+          id: it.id,
+          content: it.content,
+          status,
+          priority: it.priority,
+          updatedAt: nowIso,
+        };
+      });
+      // kernel 的 WorkingMemoryService 不直接暴露 replaceTodos；用底层 repo + todos.
+      //   Session-scoped 覆盖式语义：clear(sessionId, 'todo') 后逐条 upsert。
+      workingRepo.clear(sessionId, 'todo');
+      for (const it of kernelItems) {
+        workingRepo.upsert(sessionId, { component: 'todo', item: it });
+      }
+    },
+    upsertScratchpad(sessionId, text) {
+      // kernel 路由 + 长度校验（§7.3 scratchpad ≤ 300 字；超长由 kernel 抛错或 trim —— 这里直透）
+      const trimmed = text.trim();
+      const nowIso = new Date().toISOString() as never;
+      const idStr = `sp_${trimmed.length}_${Date.now()}`;
+      if (trimmed.length === 0) return;
+      if (trimmed.length > 300) {
+        workingRepo.upsert(sessionId, {
+          component: 'scratchpad',
+          item: { id: idStr, text: trimmed.slice(0, 300), updatedAt: nowIso },
+        });
+        return;
+      }
+      workingRepo.upsert(sessionId, {
+        component: 'scratchpad',
+        item: { id: idStr, text: trimmed, updatedAt: nowIso },
+      });
+    },
+  };
+
+  // M5-15.1：构造 Guard（§11.2 权限决策 + YOLO 完整流程 + 不可豁免项）
+  //   YOLO 三要素：风险清单（understoodRisks[]）+ 路径（workspaceRoot）+ TTL（expiresAt）
+  //   不可豁免项：destructive 类工具永远 ask，即使 YOLO（§11.2 规则 4）
+  //   工作区外：永远 ask（§11.2 规则 3）
+  //   集成：runtime-bootstrap 暴露 guard 字段给上层调用 setYolo / revoke / 添加规则
+  const guard = new Guard({ workspaceRoot });
+
+  // A-1 / ADR-0022：把 RipgrepAdapter 包成 RetrievalServiceHandle，挂到 ctx.services.retrieval
+  //   让 grepTool（fs-tools.ts:399-466）真正接入 lexical 检索能力。
+  //   装配失败时（rg 缺失/版本不兼容）—— RipgrepSearchAdapter 默认吞错返回空数组，
+  //   等价于"rg 不可用时 grep 返回无命中"，与 §11.4 / M0-14 注释一致（缺 rg 时给下载指引，
+  //   不让工具直接挂掉）。
+  const retrievalService = createRipgrepSearchService({
+    defaultCwd: workspaceRoot,
+  });
+
+  // A-2 / ADR-0023：装配 semantic 通道三件套（EmbeddingBackend + VectorBackend +
+  //   SemanticChannelSource → SemanticSearchService），挂到 ctx.services.semantic 让
+  //   retrieval_search 工具（fs-tools.ts/retrieval-search-tool.ts）真实可用。
+  //
+  //   设计要点：
+  //     ① MockLocalEmbeddingAdapter 是 §3.2 测试基建（确定性 hash→vector），
+  //        M6-04 接真 ONNX 后只需替换实现类。
+  //     ② CosineFallbackBackend（§18.3 降级路径）进程内 Map 存储；sqlite-vec 加载失败时
+  //        仍是合法后端，不阻塞 semantic 通道。
+  //     ③ §5.6.4 三向校验缺失（embeddingBackend / vectorBackend 任一为 null）→ channel disabled，
+  //        retrieval_search 工具按 §0.4 显式抛错。
+  //     ④ 真实使用时需先建索引（semantic indexer 写满 cosine-js / sqlite-vec 后再查询）。
+  //        当前 MockLocalEmbeddingAdapter + 零索引 = 检索始终返空，与 mock 阶段一致；
+  //        装配链路才是本卡的核心交付。
+  const embeddingSpec: EmbeddingModelSpec = opts.embeddingSpec ?? DEFAULT_LOCAL_EMBEDDING_SPEC;
+  const projectKey = opts.projectKey ?? 'default';
+  const embeddingBackend = new MockLocalEmbeddingAdapter({ spec: embeddingSpec });
+  const vectorBackend = new CosineFallbackBackend(embeddingSpec.dimensions);
+  const semanticService = createSemanticSearchService({
+    projectKey,
+    embedding: embeddingBackend,
+    vector: vectorBackend,
+    expectedTriple: {
+      backend: embeddingSpec.runtime === 'api' ? 'api' : 'local',
+      model: embeddingSpec.id,
+      dims: embeddingSpec.dimensions,
+    },
+    // storedTriple 留 undefined：本卡不读落库 spec，§5.6.4 dim mismatch 校验由上层 semantic_indexer
+    //   完成（M3-04 / M5-22），本卡只保证 channel 装配通。
+  });
+
+  // M5-02.1：SnapshotTimingScheduler（接管 run_start / periodic / before_dangerous / manual）
+  //  duck-type：kernelSnapshotPort 暴露 capture(reason, targets) 接口，结构上兼容 SnapshotPortLike。
+  const snapshotTiming = new SnapshotTimingScheduler(kernelSnapshotPort as never);
+
+  // M5-03.1：构造 pipeline / orchestrator，注入 5 个内核能力 + 完整 memory + Guard
+  //   ToolPipeline.authorize 调 Guard.authorize — §11.2 五级决策表（read/write/destructive/network/execute）。
+  //   runtime / orchestrator 默认 allow_once（无 requestPermissionDecision 注入时 YOLO/规则放行直接通过）。
+  const pipeline = new ToolPipeline({
+    authorize: {
+      async authorize(req) {
+        const outcome = await guard.authorize({ detail: req.detail });
+        if (outcome.allowed === true) {
+          return { allowed: true };
+        }
+        if (outcome.allowed === false) {
+          return { allowed: false, reason: outcome.reason };
+        }
+        // 'ask' — 当前 runtime 未注入 requestPermissionDecision；走 confirm-yolo 等价路径
+        //   让上层（IPC renderer）后续再接 confirmation UI。本卡只保证链路通，命中 ask 时返回 deny + 原因。
+        return { allowed: false, reason: `permission_required: ${outcome.request.tier}` };
+      },
+    },
+    snapshot: kernelSnapshotPort,
+  });
+
+  const orchestrator = new Orchestrator({
+    eventStore,
+    // OrchestratorDeps.tools 契约是 ReadonlyMap<name, Tool>；
+    //   传 all() 数组会让 tool_execute 阶段 this.deps.tools.get() 抛 TypeError
+    tools: new Map(toolRegistry.all().map((t) => [t.manifest.name, t] as const)),
+    pipeline,
+    snapshot: kernelSnapshotPort,
+    // M5-02.1
+    snapshotTiming,
+    // M5-19.1
+    costCap,
+    usageRepo,
+    // M3-12.2：完整 MemoryService（带 MarkdownWriter / WorkingMemoryService）
+    memory: {
+      reflect: (ctx) => memoryService.reflect(ctx),
+      // OrchestratorDeps.memory.list 期望 {layer?, status?: string[]}；
+      // MemoryFilter.status 是 MemoryStatus[] 强类型；这里 cast 兼容。
+      list: (filter) => memoryService.list(filter as Parameters<MemoryService['list']>[0]),
+    },
+    // A-1 / ADR-0022：把 ctx.services.retrieval 注入；A-2 / ADR-0023 加 semantic；
+    //   后续（A-3）会再扩 working / memory / guard 等面的类型。
+    services: {
+      guard,
+      artifacts: undefined,
+      events: eventStore,
+      retrieval: retrievalService,
+      semantic: semanticService,
+      indexer: undefined,
+      // A-3 / ADR-0024：用 contracts 桥接 handle 取代 kernel 类直传；类型守门收口
+      memory: memoryServiceHandle,
+      working: workingMemoryHandle,
+      shadowGit: undefined,
+      snapshot: kernelSnapshotPort,
+      shell: undefined,
+      browser: undefined,
+      config: undefined,
+      metrics: undefined,
+    },
+    chat: (req): AsyncIterable<never> => {
+      const iter = opts.providers?.chat(req as never);
+      return (iter ?? (async function* (): AsyncIterable<never> {})()) as AsyncIterable<never>;
+    },
+    now: () => new Date().toISOString(),
+    stateOf: async () => 'await_input',
+    publish: () => undefined,
+  });
+
+  // M5-05.1：RecoveryService — 启动期 selfHealOnBoot
+  // §10.4 依赖 duck-type SessionRepoLike：getStatus / setStatus / listByStatus 三方法。
+  //   SessionRepository 没显式提供 getStatus/listByStatus，用包一层 adapter 实现。
+  const recoveryService = new RecoveryService({
+    eventStore,
+    sessionRepo: {
+      getStatus: (sid: SessionId): 'idle' | 'running' | 'awaiting_permission' | null => {
+        const s = sessionRepo.getById(sid);
+        return s ? (s.status as 'idle' | 'running' | 'awaiting_permission') : null;
+      },
+      setStatus: (
+        sid: SessionId,
+        status: 'idle' | 'running' | 'awaiting_permission' | 'interrupted',
+      ): void => {
+        sessionRepo.setStatus(sid, status as never);
+      },
+      listByStatus: (status: 'running' | 'awaiting_permission'): SessionId[] => {
+        const list = sessionRepo.list(100, status as never);
+        return list.map((s) => s.id);
+      },
+    },
+    ...(kernelSnapshotPort.backend !== 'disabled' ? { snapshot: kernelSnapshotPort } : {}),
+    workspaceRoot,
+  });
+  try {
+    await recoveryService.selfHealOnBoot();
+  } catch {
+    // §10.4 规则 5：自愈不抛出；不阻塞内核启动
+  }
+
+  state = 'ready';
+  let heartbeatTimer: NodeJS.Timeout | null = null;
+  heartbeatTimer = setInterval(() => {
+    // 心跳占位：可写 last_heartbeat_at / 推送 Runtime 健康状态
+  }, 5000);
+
+  return {
+    state: () => state,
+    sessionRepo,
+    eventStore,
+    toolRegistry,
+    pipeline,
+    orchestrator,
+    snapshotSelector,
+    snapshotTiming,
+    costCap,
+    usageRepo,
+    memoryService,
+    recoveryService,
+    guard,
+    semanticService,
+    vectorBackend,
+    embeddingBackend,
+    async shutdown() {
+      state = 'shutdown';
+      if (heartbeatTimer) clearInterval(heartbeatTimer);
+      try {
+        // §18.3 / §8.4：vector backend 是 cosine-js（进程内 Map），关闭清空即可
+        await vectorBackend.close();
+      } catch {
+        // ignore
+      }
+      try {
+        // §3.2 DI：MockLocalEmbeddingAdapter 无外部资源，dispose 是 no-op（接口仍保留，
+        //   M6-04 接真后 ONNX session / worker 释放走该路径）
+        await embeddingBackend.dispose();
+      } catch {
+        // ignore
+      }
+      try {
+        closeDb(db);
+      } catch {
+        // ignore
+      }
+      state = 'exited';
+    },
+  };
+}
+
+export async function heartbeat(rt: RuntimeHandle): Promise<'ready' | 'shutdown'> {
+  return rt.state() === 'ready' ? 'ready' : 'shutdown';
+}
+
+// M5-03.1 起 kernel 不再自定义 SnapshotPort，而是转发 §11.5 在 contracts 的唯一定义，
+// 两份定义的分歧（kernel 缺 list/diff、capture 用 string 而非 CheckpointReason）随之消失。
+// 本函数因此退化为恒等透传；保留导出以维持既有 API 与调用点不变。
+export function adapterToKernelSnapshotPort(input: ContractsSnapshotPort): KernelSnapshotPort {
+  return input;
+}

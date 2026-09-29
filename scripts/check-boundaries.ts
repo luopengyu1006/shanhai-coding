@@ -23,8 +23,20 @@ const ALLOWED_DEPS: Record<string, readonly string[]> = {
   //  ADR-0019 接真 todo_write / scratchpad_write 即此例）。
   // 不允许反向依赖（任何包不得依赖 tools-builtin）；见 ADR-0015 同层规则。
   'tools-builtin': ['contracts', 'storage', 'guard', 'retrieval'],
-  kernel: ['contracts', 'config', 'storage', 'guard', 'providers', 'tools-builtin', 'telemetry'],
-  cli: ['contracts', 'kernel'],
+  kernel: [
+    'contracts',
+    'config',
+    'storage',
+    'guard',
+    'providers',
+    'retrieval',
+    'tools-builtin',
+    'telemetry',
+  ],
+  // F-2 / ADR-0026：CLI 与 desktop 同为 app 层（headless vs GUI）；F-2 后 shanhai run 真接
+  //  runtime bootstrapRuntime（已在 kernel），需 providers / retrieval / storage / tools-builtin
+  //  在 Node ESM 解析时直连；与 desktop 获相同的 allowed deps（不再受「cli 只看 contracts」早期 M5-13 约束）。
+  cli: ['contracts', 'storage', 'guard', 'kernel', 'providers', 'retrieval', 'tools-builtin'],
   desktop: ['contracts', 'storage', 'guard', 'kernel', 'providers', 'retrieval', 'tools-builtin'],
   renderer: ['contracts'],
   // ADR-0015（QQ-0005(b) 裁决）：eval 是顶层评测基建项目，允许依赖其装配所需的任意内部包

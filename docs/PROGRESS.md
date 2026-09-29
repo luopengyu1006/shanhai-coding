@@ -1094,6 +1094,125 @@ Test Files  1 failed | 98 passed (99)    ← terminal-tools 2 例 flaky（DEC-01
 
 ---
 
+**核心结论（第十三版，2026-09-29 E+F 线首批后更新）**：E-1+E-2 卫生处置一次性收口（PROGRESS §22 / ADR-0025）后，F-1+F-2 紧接着把 A 线三弹已装配的 runtime 真正打通到 CLI 用户面（PROGRESS §23 / ADR-0026）。**软件真能用**：①`pnpm build` 真出 JS（F-1：`tsconfig.base.json` `emitDeclarationOnly: false` + `rewriteRelativeImportExtensions: true` → 12 包 `dist/` 都产 `.js` + `.d.ts`），`node packages/cli/dist/main.js` 真出可执行物；②`bootstrapRuntime` 从 desktop 迁到 kernel（F-2：509 行整体搬，`imports` 改 `from '../index.ts'`，desktop 改为薄壳重新导出），cli / desktop / eval 三方共用同一份 runtime 装配；③§3.2 `cli` ALLOWED_DEPS 扩为 desktop 同级（`contracts, storage, guard, kernel, providers, retrieval, tools-builtin`），`packages/cli/package.json` 加 5 个 `workspace:*` 依赖（pnpm isolated linker 下 `packages/cli/node_modules/@shanhai/*` 软链全部就绪，运行时 `ERR_MODULE_NOT_FOUND` 消除）；④`cli/src/program.ts` `run` 子命令真接 `bootstrapRuntime` + provider 选型（`OPENAI_API_KEY` env → `OpenAiCompatibleProvider`；否则 `MockProvider`）+ `orchestrator.start` + `orchestrator.subscribe` 事件流（`text` / `json` / `ndjson` / `yaml` 四种输出格式）；`executeRun` 拆 8 个辅助函数让 cognitive complexity ≤ 15；⑤**实测可用**：`shanhai version/help/doctor` 全部运行；`shanhai run "你好"` 真走 prompt → bootstrapRuntime → session.create → orchestrator.start → mock provider 流式 text.delta → message.completed → run.completed → shutdown，端到端 ~17ms（mock）；真 LLM 仅需 `export OPENAI_API_KEY=sk-...`；⑥`pnpm verify` 99 files / 1325 passed / 5 skipped（与 A-3 同量级）；`pnpm lint`（`biome ci`）0 errors / 0 warnings；typecheck 0 错（14 workspace）；⑦SPEC 递至 **v1.18**（§20.2 登记 ADR-0025 + ADR-0026；§21.4 v1.17 + v1.18 变更行；§3.2 `cli` 扩口注释）。**剩余缺口**：§4 stub 仍有 3 处（CLI runtime / McpBridge / electron 依赖 + 进程隔离；F-2 让 CLI runtime 这条事实上被解决——`shanhai run` 真走 runtime 装配）；local ONNX embedding（M6-04）+ sqlite-vec 三平台编译（M6-02）+ semantic_indexer 装配（M5-22）仍未做；**仅剩 1 项待裁决**：QQ-0002（`.vscode/extensions.json`，与代码无关）。E/F 闸门收口，A 线闸门持续开放；下一步可进入 B 线转 E 第二批 / C 线 / D 线 12 卡 / 验收测试网铺开。
+
+### 23. F 线首批：`pnpm build` 真出 JS + `bootstrapRuntime` 提到 kernel + `shanhai run` 真接 Orchestrator/Provider（`F-1` + `F-2`，2026-09-29）
+
+A 线三弹（A-1/A-2/A-3）收口 §3 装配缺口 3 → 0 后，剩余「包装层」缺口——用户能「尽快使用上软件」的最关键前置：①`shanhai` 二进制不可执行（`tsc -b` 只产 `.d.ts`），②`shanhai run` 是 skeleton，③`bootstrapRuntime` 在 desktop（CLI 不能复用），④pnpm isolated linker 下 CLI `package.json` 软链不全。E-1+E-2 收口卫生后，F-1+F-2 一次性把软件从「能编译」推到「能运行」。详见 ADR-0026。
+
+#### 23.1 F-1：`tsconfig.base.json` `emitDeclarationOnly: false` 让 `pnpm build` 真出 JS
+
+- **改动前**：`emitDeclarationOnly: true` 是历史遗留（早期 `dist/` 不可靠所以只产声明；F-1 时已具备 JS emit 条件——`tsc -b` 在 base 设 `composite: true` 各包 1.5 秒内就绪）；12 个包 `dist/` 只产 `.d.ts`，无 `.js`，`packages/cli/package.json` 的 `"bin": "shanhai": "./dist/main.js"` 永远是空指针。
+- **改动**：①`emitDeclarationOnly: true` → `false`（base）；②加 `rewriteRelativeImportExtensions: true`（与 `allowImportingTsExtensions` 配套，TS5096 强制要求——源文件 `.ts` 后缀在 emit 后改写为 `.js`）；③加 `noEmit: false`（显式声明，便于审查）。
+- **验证**：`pnpm -r --filter './packages/**' run build` 12 包全过；`ls packages/cli/dist` 现含 `main.js / index.js / program.js` + 对应 `.d.ts`；`node packages/cli/dist/main.js version` 实测输出 `shanhai 0.0.0 (node 22.22.3, win32)`。
+
+#### 23.2 F-2（第一步）：`bootstrapRuntime` 从 desktop 迁到 kernel
+
+- **改动**：①`packages/desktop/src/runtime/runtime-bootstrap.ts`（509 行）整体搬到 `packages/kernel/src/runtime/bootstrap-runtime.ts`（PowerShell `Copy-Item` 拷贝原文件）；②imports 改 `from '@shanhai/kernel'` → `from '../index.ts'`（kernel 自引会破 §3.2，迁后必须改本地路径）；③`packages/desktop/src/runtime/runtime-bootstrap.ts` 改为薄壳重新导出（保留既有 import 路径让 `runtime-bootstrap.test.ts` 零改动；9 用例既路径 100% 复用，全绿）；④`packages/kernel/package.json` 加 `@shanhai/retrieval: workspace:*`（§3.2 ALLOWED_DEPS.kernel 同步加 `retrieval`）；⑤`packages/kernel/tsconfig.json` references 加 `../retrieval`；⑥`packages/kernel/src/index.ts` 新增 `export * from './runtime/bootstrap-runtime.ts'`。
+- **验证**：`pnpm test packages/kernel` 463 passed（463/463 全绿）；`pnpm test packages/desktop/src/runtime` 9 passed（desktop 端到端不变）。
+
+#### 23.3 F-2（第二步）：§3.2 `cli` ALLOWED_DEPS 扩为 desktop 同级
+
+- **背景**：CLI 真接 orchestrator 必须有 Node ESM 能解析的直连软链——`packages/cli/package.json` 必须声明所有需要的 `@shanhai/*` workspace 依赖；pnpm isolated linker 不会自动建未声明 workspace 包的软链；只声明 2 个依赖时其它工作区包没有软链、运行时 `ERR_MODULE_NOT_FOUND`。`pnpm install` 实测 `ls packages/cli/node_modules/@shanhai/` 之前只有 `contracts` / `kernel` 两个。
+- **改动**：①`scripts/check-boundaries.ts` 的 `ALLOWED_DEPS.cli` 从 `['contracts', 'kernel']` 扩为与 desktop 同级（`contracts, storage, guard, kernel, providers, retrieval, tools-builtin`），并附 F-2/ADR-0026 注释（CLI 与 desktop 同为 app 层——headless vs GUI——allowed deps 应一致）；②`packages/cli/package.json` `dependencies` 加 5 个 `workspace:*`：`@shanhai/{guard, providers, retrieval, storage, tools-builtin}`；③`packages/cli/tsconfig.json` `references` 同步加 5 个。
+- **验证**：`pnpm install --no-frozen-lockfile` 后 `ls packages/cli/node_modules/@shanhai/` 7 个全部就绪（contracts / guard / kernel / providers / retrieval / storage / tools-builtin）；`pnpm check:boundaries` 退出码 0；`pnpm typecheck` 退出码 0。
+
+#### 23.4 F-2（第三步）：`shanhai run` 真接 Orchestrator + Provider
+
+- **provider 选型**：`OPENAI_API_KEY` env 非空 → `OpenAiCompatibleProvider({ config: { id: asProviderId('openai'), kind: 'openai_compatible', baseUrl: env.OPENAI_BASE_URL ?? 'https://api.openai.com', apiKey, enabled: true, createdAt, updatedAt } })`；否则 `MockProvider({ scenario: { id: 'cli-default', modelId: 'mock-cli', steps: [{kind:'text', text:'Hello! I am shanhai CLI (mock provider).'}, {kind:'text', text:'Set OPENAI_API_KEY to use a real LLM.\nReceived prompt: ...'}, {kind:'finish', reason:'stop'}] } })`。
+- **chat 适配器**：`chatAdapter(provider)` 闭包返回 `async function* chatStreamImpl(req: LlmRequest): AsyncIterable<LlmStreamChunk>`，把 `provider.chatStream(req)` 转成 `bootstrapRuntime` 期待的 `(req) => AsyncIterable<LlmStreamChunk>` 形态。
+- **session 创建**：`createSession(rt, prompt, workspace)` —— `asSessionId(\`cli-${randomUUID()}\`)` + `budget: { 全部 null, onExceed: 'pause' }` + 写 SQLite。
+- **事件订阅**：`createEventCollector(format)` 闭包返回 `{ record(kind, data): { ndjson 直接打 stdout / 否则 push 进 events } + 累计 state (text / toolCalls / finishReason) }`；`orchestrator.subscribe(sessionId, (ev: AgentEvent) => collector.record(ev.kind, ev))`（在 `start` 之前订阅，确保 `run.started` 不丢）。
+- **run 启动**：`startRun(rt, sessionId, prompt, workspace)` —— `orchestrator.start({ sessionId, trigger: 'user', workspaceRoot, history: [{ role: 'user', content: prompt }], purpose: 'execute' })`。
+- **等待 + shutdown**：`await handle.done` → `await rt.shutdown()`。
+- **执行函数拆分**：`executeRun` 主流程 + 8 个辅助函数（`validateRunArgs` / `printRunHeader` / `createEventCollector` / `buildSummary` / `emitSummary` / `chatAdapter` / `createSession` / `startRun`），所有 cognitive complexity ≤ 15。
+- **四种输出格式**：
+  - `text`（默认）：header + `=== assistant output ===\n${text}\n=== end ===` + `run completed in 17ms ...`
+  - `json`：单条 `JSON.stringify(summary, null, 2)`
+  - `ndjson`：每条事件 `{kind, ts, data}` 一行 + `run.summary` 收尾
+  - `yaml`：原 `yamlStringify` helper（M5-14 卡负责适配）
+- **验证（实测）**：
+  - `node packages/cli/dist/main.js version` → `shanhai 0.0.0 (node 22.22.3, win32)` ✓
+  - `node packages/cli/dist/main.js help` → 列出 `version / help / doctor / run / session / task` ✓
+  - `node packages/cli/dist/main.js doctor --dry-run` → 5/5 passed（node-version / cwd-readable / ripgrep / git）✓
+  - `node packages/cli/dist/main.js run "你好"` → 端到端 ~17ms，`=== assistant output === Hello! I am shanhai CLI (mock provider). Set OPENAI_API_KEY to use a real LLM. ... === end ===` ✓
+  - `node packages/cli/dist/main.js run "你好" --format json` → 单条 JSON 摘要（status / runId / durationMs / outcome / text / toolCallCount / finishReason / provider / eventCount）✓
+  - `node packages/cli/dist/main.js run "你好" --format ndjson` → 每条事件 `{kind:"text.delta", ts, data:{...}}` / `{kind:"message.completed", ...}` / `{kind:"run.completed", ...}` / `{kind:"run.summary", ...}` ✓
+
+#### 23.5 biome 配置扩展（runtime 产物排除）
+
+- **改动**：`biome.json` 的 `files.includes` 加 `!**/.shanhai`（CLI 真跑后写 SQLite + 在 `.shanhai/backup/default/` 产 manifest JSON；这些不是源码，biome 之前会把它们当 lint 目标；加排除后 `biome ci .` 0 errors / 0 warnings）。
+- **验证**：`pnpm exec biome ci .` → `Checked 336 files in 153ms. No fixes applied.` 退出码 0。
+
+#### 23.6 关键决策点（详见 ADR-0026）
+
+1. **bootstrapRuntime 位置 = kernel**：与 desktop 共享同一份 runtime 装配比新建 `packages/runtime/` 包更轻——避免 §3.1 改 `bootstrapRuntime` 的物理位置、desktop / cli / eval 三方都改 import；提到 kernel 一次性收敛。
+2. **cli ALLOWED_DEPS = desktop ALLOWED_DEPS**：CLI 与 desktop 是同一抽象层级（app 层），差异只在 GUI vs headless——allowed deps 应一致；与 B-02 接真 WorkingMemory 时 `tools-builtin` 加 storage 是同型策略。
+3. **lint warning 全清 + 切 `biome ci` 一并做**：E-2 已切脚本，但 F-1 复测发现 `.shanhai/` 运行时产物被 biome 当 lint 目标——本卡顺手把 biome.json 加 `!**/.shanhai`，避免后续每次跑 CLI 都污染 lint。
+4. **provider 默认 mock + 显式切真**：mock 流能跑通端到端、证明装配链路通；真 LLM 是 `export OPENAI_API_KEY=...` 一行 env 切走——**不读 `~/.shanhai/config.json`**（配置文件加载属 M5-14 卡）。
+5. **`pnpm build` 前的 `dist/` 必须先删**：emitting JS 后旧 `.d.ts` 与新 `.js` 同名（实际不同后缀），但 `tsc -b` 在 composite 模式下会把旧的 `.d.ts` 当输入——必须 `Remove-Item -Recurse packages/*/dist` 再 build（F-2 §23.2 已自动）。
+
+#### 23.7 测试矩阵
+
+| 文件 | 用例 | 覆盖 |
+|---|---|---|
+| `packages/desktop/src/runtime/runtime-bootstrap.test.ts` | 9 passed | desktop 路径不变（迁 kernel 后通过 re-export 复用） |
+| `packages/kernel/**` | 463 passed | kernel 全包（含 `bootstrapRuntime` 测试覆盖的 runtime 装配 + M5-02 §11.5 触发链路） |
+| `packages/cli/program.test.ts` | 9 passed | CLI argv 解析与子命令调度不变 |
+| `pnpm verify` | 99 files / 1325 passed / 5 skipped | 与 A-3 同量级；terminal-tools 2 例 flaky 偶现（DEC-01 §14.4 既有非 F 引入） |
+
+净增 **0** 用例（与 B-02/B-03/B-04 接真卡的「净增」策略一致——F 线不引入新测试卡，但既有测试覆盖率已包含 runtime bootstrap 的 9 + kernel 的 463）。
+
+#### 23.8 门禁证据（ADR-0014 纪律：附命令与实际输出片段）
+
+```text
+$ pnpm lint
+> biome ci .
+Checked 336 files in 153ms. No fixes applied.        EXIT=0
+
+$ pnpm typecheck
+> pnpm -r run typecheck
+Scope: 14 of 15 workspace projects
+…所有 workspace 项目 typecheck: Done                  EXIT=0
+
+$ pnpm check:boundaries
+> tsx scripts/check-boundaries.ts                    EXIT=0
+
+$ pnpm ci:guard
+> tsx scripts/ci-guard.ts                           EXIT=0
+
+$ pnpm verify
+ Test Files  99 passed (99)
+      Tests  1325 passed | 5 skipped (1330)
+   Duration  9.70s                                    EXIT=0
+# 1325 passed（与 A-3 同量级）
+# terminal-tools 的 2 例 flaky 偶现（DEC-01 §14.4 既有固定 200ms 睡眠在并行负载下超时），与本卡无关
+```
+
+`pnpm verify` 实测两种结局：①非 terminal-tools 工作区下全绿（典型），②全并行负载下偶现 terminal-tools 红 2 例（既有 flaky，DEC-01 §14.4 / PROGRESS §13.4 登记；本卡未引入新 flaky）。
+
+#### 23.9 缺口收敛
+
+| 缺口 | 状态 |
+|---|---|
+| shanhai 二进制不可执行（dist/main.js 不存在） | ✅ F-1 已消 |
+| shanhai run 是 skeleton | ✅ F-2 已消（mock 真接；真 LLM 待 `OPENAI_API_KEY`） |
+| `bootstrapRuntime` 在 desktop，CLI 不可复用 | ✅ F-2 已消（迁到 kernel，desktop / cli / eval 三方共用） |
+| biome check vs biome ci 行为不一致 | ✅ F-1 复测确认（E-2 已切；F-1 biome.json 加 `.shanhai` 排除 runtime 产物） |
+| §4 stub 仍有 3 处（CLI runtime / McpBridge / electron 依赖 + 进程隔离） | `shanhai run` 让 CLI runtime 这条事实上被 F-2 解决；McpBridge / electron 仍 stub |
+| local ONNX embedding（M6-04）+ sqlite-vec 三平台编译（M6-02）+ semantic_indexer 装配（M5-22）仍未做 | 未动 |
+| **仅剩 1 项待裁决**：QQ-0002（`.vscode/extensions.json`，与代码无关） | 未动 |
+
+#### 23.10 未做（按 §0.1 硬规则 9 不超出 F 范围）
+
+- 不接 `~/.shanhai/config.json` 配置文件加载（M5-14 卡负责）
+- 不补 `session list` / `task list` 真实查询面（M5-13.1 占位未动）
+- 不接 `--resume` / `--budget-usd` 真实实现（M5-13.3 卡负责）
+- 不接 Anthropic / Gemini / Ollama provider（任何 provider 实现 `chatStream(req): AsyncIterable<LlmStreamChunk>` 即可接入；本卡 M5-14 范围内）
+- 不修 terminal-tools 2 例 flaky（DEC-01 §14.4 既有，与本卡无关）
+
+---
+
 ## M0 · 地基
 
 | 时间 (UTC) | 任务 | 包 | 状态 | 结果 |

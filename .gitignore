@@ -54,3 +54,6 @@ blob-report/
 playwright/.cache/
 
 stats.html
+
+# F-2：shanhai run 真跑后的运行时产物（SQLite + backup manifest JSON）
+/.shanhai/

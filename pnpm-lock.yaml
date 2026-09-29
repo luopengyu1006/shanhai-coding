@@ -69,6 +69,24 @@ importers:
       '@shanhai/contracts':
         specifier: workspace:*
         version: link:../contracts
+      '@shanhai/guard':
+        specifier: workspace:*
+        version: link:../guard
+      '@shanhai/kernel':
+        specifier: workspace:*
+        version: link:../kernel
+      '@shanhai/providers':
+        specifier: workspace:*
+        version: link:../providers
+      '@shanhai/retrieval':
+        specifier: workspace:*
+        version: link:../retrieval
+      '@shanhai/storage':
+        specifier: workspace:*
+        version: link:../storage
+      '@shanhai/tools-builtin':
+        specifier: workspace:*
+        version: link:../tools-builtin
 
   packages/config:
     dependencies:
@@ -132,6 +150,9 @@ importers:
       '@shanhai/providers':
         specifier: workspace:*
         version: link:../providers
+      '@shanhai/retrieval':
+        specifier: workspace:*
+        version: link:../retrieval
       '@shanhai/storage':
         specifier: workspace:*
         version: link:../storage

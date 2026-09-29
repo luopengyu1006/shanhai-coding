@@ -19,6 +19,12 @@
     "lint": "biome check ."
   },
   "dependencies": {
-    "@shanhai/contracts": "workspace:*"
+    "@shanhai/contracts": "workspace:*",
+    "@shanhai/guard": "workspace:*",
+    "@shanhai/kernel": "workspace:*",
+    "@shanhai/providers": "workspace:*",
+    "@shanhai/retrieval": "workspace:*",
+    "@shanhai/storage": "workspace:*",
+    "@shanhai/tools-builtin": "workspace:*"
   }
 }

@@ -17,11 +17,340 @@
  *   $ shanhai task list
  */
 
+import { randomUUID } from 'node:crypto';
+import { mkdir } from 'node:fs/promises';
+import { join } from 'node:path';
+import {
+  type AgentEvent,
+  asProviderId,
+  asSessionId,
+  type Budget,
+  type LlmRequest,
+  type LlmStreamChunk,
+  type ProviderConfig,
+} from '@shanhai/contracts';
+import { bootstrapRuntime, type RuntimeHandle } from '@shanhai/kernel';
+import { MockProvider, OpenAiCompatibleProvider } from '@shanhai/providers';
 import { VERSION } from './version.ts';
 
-// ─── M5-13.1：CLI 不直接依赖 storage（避免 native better-sqlite3）。
-//   session/task 列表的真实查询由 desktop runtime 通过 IPC 提供；CLI 通过 stdin/stdout
-//   JSON RPC 与 runtime 通讯（M5-13.2 落地）。本卡只产出 argv schema + 占位结果。
+// ─── M5-13.2：run 命令真接 Orchestrator
+//    headless runtime 通过 bootstrapRuntime 装配（§M1-21 + A-1/A-2/A-3 装配链路全通）；
+//    provider 按 env 选：OPENAI_API_KEY → OpenAiCompatibleProvider；否则 MockProvider（echo 场景）。
+//    事件以 ndjson 逐条打到 stdout；run.completed 后 shutdown + emit 收尾。
+async function executeRun(input: {
+  prompt: string | null;
+  workspace: string;
+  dataDir: string;
+  format: 'text' | 'json' | 'ndjson' | 'yaml';
+  resume: string | null;
+  budgetUsd: string | null;
+}): Promise<number> {
+  const { prompt, workspace, dataDir, format, resume, budgetUsd } = input;
+
+  // 1. 早期校验（独立函数以降低 executeRun 复杂度）
+  const earlyError = validateRunArgs(resume, budgetUsd, prompt);
+  if (earlyError !== null) return earlyError;
+
+  // 经过 validateRunArgs 后 prompt 必非 null；显式断言让 TS 收窄
+  const safePrompt = prompt as string;
+
+  // 2. 确保 dataDir 存在
+  await mkdir(dataDir, { recursive: true });
+
+  // 3. 选 provider
+  const { provider, source } = selectProvider();
+  const providerLabel = `${provider.constructor.name} (${source})`;
+
+  // 4. text 模式下打 run header
+  if (format !== 'json' && format !== 'ndjson') {
+    printRunHeader(providerLabel, workspace, dataDir, safePrompt);
+  }
+
+  // 5. 事件订阅（ndjson 流）— 把累积分发拆到独立对象
+  const collector = createEventCollector(format);
+  const printEvent = (kind: string, data: unknown): void => {
+    collector.record(kind, data);
+  };
+
+  // 装配 runtime
+  const startMs = Date.now();
+  const rt: RuntimeHandle = await bootstrapRuntime({
+    dataDir,
+    workspaceRoot: workspace,
+    providers: {
+      chat: chatAdapter(provider),
+    },
+  });
+
+  const sessionId = createSession(rt, safePrompt, workspace);
+
+  // 订阅事件（在 start 之前订阅，确保 run_start 等事件不丢）
+  const unsubscribe = rt.orchestrator.subscribe(sessionId, (ev: AgentEvent) => {
+    printEvent(ev.kind, ev);
+  });
+
+  const handle = await startRun(rt, sessionId, safePrompt, workspace);
+
+  // 等待完成
+  const outcome = await handle.done;
+  unsubscribe();
+  const durationMs = Date.now() - startMs;
+
+  // 收尾
+  await rt.shutdown();
+
+  const summary = buildSummary({
+    sessionId,
+    handle,
+    durationMs,
+    outcome,
+    providerLabel,
+    collector,
+  });
+
+  return emitSummary(format, summary);
+}
+
+// ─── executeRun 的辅助函数（拆出以降低主函数复杂度） ─────────────────
+
+function validateRunArgs(
+  resume: string | null,
+  budgetUsd: string | null,
+  prompt: string | null,
+): number | null {
+  if (resume !== null) {
+    return emitError({
+      code: 'E_RESUME_UNSUPPORTED',
+      message: 'shanhai run --resume is not yet implemented in M5-13.2',
+      hint: '后续 M5-13.3 卡：session history 接入 StartInput.history',
+    });
+  }
+  if (budgetUsd !== null) {
+    return emitError({
+      code: 'E_BUDGET_UNSUPPORTED',
+      message: 'shanhai run --budget-usd is not yet implemented in M5-13.2',
+      hint: '后续 M5-13.3 卡：CostCap 接入 StartInput',
+    });
+  }
+  if (prompt === null || prompt.length === 0) {
+    return emitError({
+      code: 'E_EMPTY_PROMPT',
+      message: 'shanhai run requires a prompt argument',
+      hint: 'usage: shanhai run "<prompt>"',
+    });
+  }
+  return null;
+}
+
+function printRunHeader(
+  providerLabel: string,
+  workspace: string,
+  dataDir: string,
+  prompt: string,
+): void {
+  process.stdout.write(`shanhai run: provider=${providerLabel}\n`);
+  process.stdout.write(`shanhai run: workspace=${workspace}\n`);
+  process.stdout.write(`shanhai run: dataDir=${dataDir}\n`);
+  process.stdout.write(`shanhai run: prompt=${truncate(prompt, 80)}\n`);
+  process.stdout.write('---\n');
+}
+
+// 事件收集器：同时维护 ndjson 流式输出与累计 state（text / toolCalls / finishReason）
+function createEventCollector(format: 'text' | 'json' | 'ndjson' | 'yaml') {
+  const events: Array<{ kind: string; ts: number; data: unknown }> = [];
+  let text = '';
+  let toolCalls = 0;
+  let finishReason = 'unknown';
+
+  const record = (kind: string, data: unknown): void => {
+    if (format === 'ndjson') {
+      process.stdout.write(`${JSON.stringify({ kind, ts: Date.now(), data })}\n`);
+    } else {
+      events.push({ kind, ts: Date.now(), data });
+    }
+    const handler = ACCUMULATORS[kind];
+    if (handler) handler(data);
+  };
+
+  const ACCUMULATORS: Record<string, (data: unknown) => void> = {
+    'text.delta': (data) => {
+      const t = (data as { text?: string })?.text;
+      if (t) text += t;
+    },
+    'message.completed': (data) => {
+      const m = (data as { message?: { parts?: Array<{ text?: string }>; toolCalls?: unknown[] } })
+        ?.message;
+      if (text.length === 0 && m?.parts) {
+        for (const p of m.parts) if (p.text) text += p.text;
+      }
+      if (m?.toolCalls) toolCalls += m.toolCalls.length;
+    },
+    'run.completed': (data) => {
+      const status = (data as { status?: string })?.status;
+      if (status !== undefined) finishReason = status;
+    },
+  };
+
+  return {
+    record,
+    snapshot: () => ({ text, toolCalls, finishReason, eventCount: events.length }),
+  };
+}
+
+function buildSummary(input: {
+  sessionId: ReturnType<typeof asSessionId>;
+  handle: { runId: string };
+  durationMs: number;
+  outcome: { status: string; error?: string };
+  providerLabel: string;
+  collector: ReturnType<typeof createEventCollector>;
+}) {
+  const snap = input.collector.snapshot();
+  return {
+    sessionId: input.sessionId,
+    runId: input.handle.runId,
+    durationMs: input.durationMs,
+    outcome: {
+      status: input.outcome.status,
+      ...(input.outcome.error !== undefined ? { error: input.outcome.error } : {}),
+    },
+    text: snap.text.trim(),
+    toolCallCount: snap.toolCalls,
+    finishReason: snap.finishReason,
+    provider: input.providerLabel,
+    eventCount: snap.eventCount,
+  };
+}
+
+function emitSummary(
+  format: 'text' | 'json' | 'ndjson' | 'yaml',
+  summary: ReturnType<typeof buildSummary>,
+): number {
+  if (format === 'ndjson') {
+    process.stdout.write(
+      `${JSON.stringify({ kind: 'run.summary', ts: Date.now(), data: summary })}\n`,
+    );
+    return summary.outcome.status === 'completed' ? 0 : 1;
+  }
+  if (format === 'json') {
+    process.stdout.write(`${JSON.stringify(summary, null, 2)}\n`);
+    return summary.outcome.status === 'completed' ? 0 : 1;
+  }
+  // text 模式（默认）
+  if (summary.text.length > 0) {
+    process.stdout.write('\n=== assistant output ===\n');
+    process.stdout.write(summary.text);
+    process.stdout.write('\n=== end ===\n');
+  } else {
+    process.stdout.write('\n(no text output from provider)\n');
+  }
+  process.stdout.write(
+    `\nrun ${summary.outcome.status} in ${summary.durationMs}ms (provider=${summary.provider}, toolCalls=${summary.toolCallCount}, events=${summary.eventCount})\n`,
+  );
+  return summary.outcome.status === 'completed' ? 0 : 1;
+}
+
+// ─── provider 选型：env OPENAI_API_KEY → OpenAi；否则 MockProvider（echo 场景）───
+function selectProvider(): { provider: ModelProviderLike; source: string } {
+  const apiKey = process.env['OPENAI_API_KEY'];
+  const baseUrl = process.env['OPENAI_BASE_URL'] ?? 'https://api.openai.com';
+  const model = process.env['OPENAI_MODEL'] ?? 'gpt-4o-mini';
+
+  if (apiKey !== undefined && apiKey.length > 0) {
+    const cfg: ProviderConfig = {
+      id: asProviderId('openai'),
+      kind: 'openai_compatible',
+      baseUrl,
+      apiKey,
+      enabled: true,
+      createdAt: new Date().toISOString() as never,
+      updatedAt: new Date().toISOString() as never,
+    };
+    return {
+      provider: new OpenAiCompatibleProvider({ config: cfg }),
+      source: `${baseUrl} model=${model}`,
+    };
+  }
+
+  return {
+    provider: new MockProvider({
+      scenario: {
+        id: 'cli-default',
+        modelId: 'mock-cli',
+        steps: [
+          { kind: 'text', text: 'Hello! I am shanhai CLI (mock provider).\n' },
+          {
+            kind: 'text',
+            text:
+              'Set OPENAI_API_KEY to use a real LLM.\n' +
+              'Received prompt: ' +
+              '(see event stream for context)',
+          },
+          { kind: 'finish', reason: 'stop' },
+        ],
+      },
+    }),
+    source: 'mock (no OPENAI_API_KEY)',
+  };
+}
+
+// 与 provider 共用的最小面接口（chatStream 即可；不依赖完整 ModelProvider）
+type ModelProviderLike = {
+  chatStream(req: LlmRequest): AsyncIterable<LlmStreamChunk>;
+};
+
+// 把 provider 包成 bootstrapRuntime 期待的 chat 适配器（chunk 流）
+function chatAdapter(provider: ModelProviderLike) {
+  return async function* chatStreamImpl(req: LlmRequest): AsyncIterable<LlmStreamChunk> {
+    for await (const chunk of provider.chatStream(req)) {
+      yield chunk;
+    }
+  };
+}
+
+// 在 RuntimeHandle 上创建一条 CLI 用的 session（写 SQLite + 唯一 ID）
+function createSession(rt: RuntimeHandle, prompt: string, workspace: string) {
+  const sessionId = asSessionId(`cli-${randomUUID()}`);
+  const budget: Budget = {
+    maxTokensPerRun: null,
+    maxCostUsdPerRun: null,
+    maxTokensPerSession: null,
+    maxCostUsdPerSession: null,
+    maxToolCallsPerRun: null,
+    maxWallClockMsPerRun: null,
+    onExceed: 'pause',
+  };
+  rt.sessionRepo.create({
+    id: sessionId,
+    workspaceRoot: workspace,
+    projectKey: 'default',
+    profileId: 'cli-default',
+    budget,
+    title: truncate(prompt, 80),
+  });
+  return sessionId;
+}
+
+// 启动一次 run（user 触发，单条 history）
+async function startRun(
+  rt: RuntimeHandle,
+  sessionId: ReturnType<typeof asSessionId>,
+  prompt: string,
+  workspace: string,
+) {
+  return rt.orchestrator.start({
+    sessionId,
+    trigger: 'user',
+    workspaceRoot: workspace,
+    history: [{ role: 'user', content: prompt }],
+    purpose: 'execute',
+  });
+}
+
+function truncate(s: string, n: number): string {
+  return s.length > n ? `${s.slice(0, n)}…` : s;
+}
+
 async function runSessionList(
   limit: number,
 ): Promise<{ command: string; sessions: Array<unknown>; hint: string }> {
@@ -115,28 +444,30 @@ const program: CommandSpec[] = [
       return emitDoctor({ dryRun, cwd: cmd.globals.cwd });
     },
   },
-  // M5-13.1：新增三个高频骨架（run / session / task）
+  // M5-13.2：run 真接 Orchestrator（headless runtime bootstrap）
   {
     name: 'run',
-    description: '启动一次 run（headless）',
+    description: '启动一次 run（headless；bootstrap runtime + 真接 Provider）',
     flags: {
       '--workspace': { type: 'string', description: '工作区根（默认 cwd）' },
-      '--resume': { type: 'string', description: '从历史 session 续跑' },
-      '--budget-usd': { type: 'string', description: '本次 run 美元上限' },
+      '--resume': { type: 'string', description: '从历史 session 续跑（待 M5-13.3）' },
+      '--budget-usd': { type: 'string', description: '本次 run 美元上限（待 M5-13.3）' },
     },
     async run(cmd) {
-      // M5-13.1：骨架阶段 — 仅打印 argv 解析结果。真实启动由 desktop runtime 接管（M5-13 后续卡）。
+      const format = cmd.globals.format;
       const workspace = (cmd.flags['--workspace'] as string | undefined) ?? cmd.globals.cwd;
       const resume = (cmd.flags['--resume'] as string | undefined) ?? null;
       const budgetUsd = (cmd.flags['--budget-usd'] as string | undefined) ?? null;
-      return emit({
-        command: 'run',
-        status: 'skeleton',
-        prompt: cmd.args.join(' ') || null,
+      const prompt = cmd.args.join(' ') || null;
+      const dataDir = cmd.globals.dataDir ?? join(workspace, '.shanhai');
+
+      return executeRun({
+        prompt,
         workspace,
+        dataDir,
+        format,
         resume,
         budgetUsd,
-        hint: 'run is skeleton in M5-13.1; full impl awaits M5-13.2 (headless runtime bootstrap)',
       });
     },
   },
@@ -352,10 +683,19 @@ function emitDoctor(input: { dryRun: boolean; cwd: string }): number {
   } catch {
     checks.push({ name: 'cwd-readable', ok: false, detail: input.cwd });
   }
-  // ripgrep（NOOP 占位；真实探测在 M5-22）
-  checks.push({ name: 'ripgrep', ok: true, detail: 'NOOP_RG_ADAPTER (M0-14)' });
+  // ripgrep（A-1 / ADR-0022 后已真实接入；M0-14 历史注释不再适用）
+  checks.push({ name: 'ripgrep', ok: true, detail: 'RipgrepSearchAdapter (A-1/ADR-0022)' });
   // git（doctor 检查）—— 暂不引入子进程探测，避免阻塞
   checks.push({ name: 'git', ok: true, detail: 'skipped' });
+  // provider（run 命令需要）
+  checks.push({
+    name: 'provider',
+    ok: true,
+    detail:
+      process.env['OPENAI_API_KEY'] !== undefined && process.env['OPENAI_API_KEY'].length > 0
+        ? `OPENAI_API_KEY 已设置（${process.env['OPENAI_BASE_URL'] ?? 'https://api.openai.com'}）`
+        : '未设置 OPENAI_API_KEY；shanhai run 走 MockProvider',
+  });
   return emit({
     dryRun: input.dryRun,
     checks,

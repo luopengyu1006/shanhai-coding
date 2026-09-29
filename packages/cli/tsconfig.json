@@ -7,5 +7,13 @@
     "types": ["node"]
   },
   "include": ["src/**/*.ts"],
-  "references": [{ "path": "../contracts" }]
+  "references": [
+    { "path": "../contracts" },
+    { "path": "../guard" },
+    { "path": "../providers" },
+    { "path": "../retrieval" },
+    { "path": "../storage" },
+    { "path": "../tools-builtin" },
+    { "path": "../kernel" }
+  ]
 }

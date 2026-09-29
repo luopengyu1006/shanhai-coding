@@ -20,6 +20,7 @@
     "@shanhai/storage": "workspace:*",
     "@shanhai/guard": "workspace:*",
     "@shanhai/providers": "workspace:*",
+    "@shanhai/retrieval": "workspace:*",
     "@shanhai/tools-builtin": "workspace:*",
     "@shanhai/config": "workspace:*",
     "@shanhai/telemetry": "workspace:*"

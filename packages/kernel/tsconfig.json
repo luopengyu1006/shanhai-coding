@@ -13,6 +13,7 @@
     { "path": "../storage" },
     { "path": "../guard" },
     { "path": "../providers" },
+    { "path": "../retrieval" },
     { "path": "../tools-builtin" },
     { "path": "../telemetry" }
   ]

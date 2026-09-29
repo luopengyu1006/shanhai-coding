@@ -7,7 +7,14 @@
   },
   "files": {
     "ignoreUnknown": false,
-    "includes": ["**", "!**/dist", "!**/node_modules", "!**/*.gen.ts", "!resources/models"]
+    "includes": [
+      "**",
+      "!**/dist",
+      "!**/node_modules",
+      "!**/*.gen.ts",
+      "!resources/models",
+      "!**/.shanhai"
+    ]
   },
   "assist": {
     "enabled": true,
