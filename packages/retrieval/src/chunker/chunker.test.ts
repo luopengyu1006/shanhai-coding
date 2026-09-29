@@ -284,8 +284,8 @@ describe('enforceTokenLimit (M3-03 §5.6.3 强制二次切分)', () => {
     };
     const out = enforceTokenLimit(chunk, baseOpts);
     if (out.length >= 2) {
-      const first = out[0]!;
-      const second = out[1]!;
+      const [first, second] = out;
+      if (!first || !second) throw new Error('expected non-empty out[0..1]');
       // 第二块起点 ≤ 第一块 end（重叠）
       expect(second.startLine).toBeLessThanOrEqual(first.endLine);
     }

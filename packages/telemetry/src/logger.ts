@@ -117,9 +117,9 @@ export class Logger {
     };
     const redacted = redact(rec, this.redactKeys);
     const line = `${JSON.stringify(redacted)}\n`;
-    const placeholder = '${date}';
+    const placeholder = '$' + '{date}';
     const filePath = this.opts.filePath.includes(placeholder)
-      ? this.opts.filePath.replace('${date}', this.currentDate)
+      ? this.opts.filePath.replace(placeholder, this.currentDate)
       : this.opts.filePath;
     try {
       appendFileSync(filePath, line, 'utf-8');

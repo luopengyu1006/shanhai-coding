@@ -13,7 +13,7 @@
     "typecheck": "pnpm -r run typecheck",
     "test": "vitest run",
     "test:watch": "vitest",
-    "lint": "biome check .",
+    "lint": "biome ci .",
     "format": "biome format --write .",
     "check:boundaries": "tsx scripts/check-boundaries.ts",
     "ci:guard": "tsx scripts/ci-guard.ts",

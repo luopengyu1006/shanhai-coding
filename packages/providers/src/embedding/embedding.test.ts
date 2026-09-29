@@ -256,7 +256,9 @@ describe('MockLocalEmbeddingAdapter (M3-02 §5.6.2 / §5.6.3)', () => {
   it('returns unit-length vectors when spec.normalize=true', async () => {
     const adapter = new MockLocalEmbeddingAdapter();
     const vectors = await adapter.embed(req('query', ['hello']));
-    const v = vectors[0]!;
+    expect(vectors).toHaveLength(1);
+    const [v] = vectors;
+    if (!v) throw new Error('expected non-empty vectors');
     const sum = v.reduce((s, x) => s + x * x, 0);
     expect(Math.sqrt(sum)).toBeCloseTo(1, 6);
   });
@@ -637,7 +639,7 @@ describe('M3-02 §5.6.2 prefix 关键不变性 (5.6.2 单测)', () => {
     });
     // Mock 端的 withPrefix 与 API 端的 noPrefix 应显著不同（cos < 0.5）
     //   因为 hash seed 不同（一个含 prefix 一个不含），向量方向必然差异
-    const c = cosine(withPrefix[0]!, apiNoPrefix[0]!);
+    const c = cosine(withPrefix[0] as number[], apiNoPrefix[0] as number[]);
     expect(Math.abs(c)).toBeLessThan(0.5);
   });
 

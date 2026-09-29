@@ -72,7 +72,8 @@ describe('UsageRepository — record', () => {
     });
     expect(r.changes).toBe(1);
     expect(db.rows.length).toBe(1);
-    const row = db.rows[0]!;
+    const [row] = db.rows;
+    if (!row) throw new Error('expected row[0]');
     expect(row['at']).toBe('2026-09-23T12:00:00.000Z');
     expect(row['cost_usd']).toBe(0.001);
     expect(row['provider_id']).toBe('openai');
@@ -119,7 +120,9 @@ describe('UsageRepository — record', () => {
       status: 'ok',
       errorCode: null,
     });
-    const row = db.rows[0]!;
+    expect(db.rows.length).toBe(1);
+    const [row] = db.rows;
+    if (!row) throw new Error('expected row[0]');
     expect(row['purpose']).toBe('reasoning');
     expect(row['cached_tokens']).toBe(80);
     expect(row['latency_ms']).toBe(250);

@@ -412,9 +412,8 @@ export const checkpointDiffTool: Tool<CheckpointDiffInput, CheckpointDiffOutput>
     const to: CheckpointId | 'worktree' = input.to ?? 'worktree';
     try {
       const all = await port.diff(input.from, to, ctx.workspaceRoot);
-      const filtered = input.pathFilter
-        ? all.filter((f) => f.path.includes(input.pathFilter!))
-        : all;
+      const pathFilter = input.pathFilter;
+      const filtered = pathFilter ? all.filter((f) => f.path.includes(pathFilter)) : all;
       const includeUnified = input.includeUnified ?? false;
       let totalAdditions = 0;
       let totalDeletions = 0;

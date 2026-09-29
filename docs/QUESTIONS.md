@@ -23,37 +23,9 @@
 
 ---
 
-### QQ-0004 · 仓库 `git init` 与根目录临时产物处置
+### QQ-0004 · 仓库 `git init` 与根目录临时产物处置 — ✅ 已裁决（见「已裁决」表 ADR-0025）
 
-- 提出时间：2026-09-24（`PROGRESS.md` 自 2026-09-23 `M0-03` 起即列为「遗留」，至今未处理）
-- 提出时机：执行 `AUDIT-01`
-- 阻塞任务卡：`FIX-01`（P0 第 1 条）；间接阻塞全部修复工作
-
-**问题**
-
-1. **仓库至今未 `git init`**（`git rev-parse` 返回 `fatal: not a git repository`）。后果：① ADR-0001 规定的「ADR 一经采纳即为不可变历史」**无法执行**；② `.gitattributes`（ADR-0008 三层行尾防护）与 `.gitignore` **完全不生效**；③ 修复 728 个类型错误的过程**没有任何回滚安全网**，改坏即不可恢复。
-2. **根目录堆积 9 个未被忽略的临时 `.txt`（共 173 KB）**：`test-output.txt`(108 KB)、`lint-out.txt`(17.7 KB)、`lint.txt`(17.5 KB)、`d.txt`(16.8 KB)、`lintout.txt`(7.0 KB)、`test-output2.txt`(6.0 KB)、`rt-test.txt`(1.9 KB)、`rt2.txt`(1.9 KB)、`test-out3.txt`(0 B)。`.gitignore` 含 `*.log` 与 `tmp/`，但**不含根目录 `*.txt`**，一旦 init 会被整体提交。另有 **43 个 `*.log`（共 412 KB）** 已被 `*.log` 规则覆盖、不会入库，但同样应清理。
-3. **`scripts/` 混入 5 个一次性 codemod**（`add-run-imports.ts`、`add-run-to-tests.ts`、`fix-ts4111.ts`、`fix-ts4111-v2.ts`、`fix-validate-returns.ts`），不属 §3.1 规范的 `scripts/` 内容（规范只列 `download-binaries.ts` 与 `build.ts`）；而规范要求的 **`build.ts` 反而缺失**。
-
-**需裁决**
-
-- (a) 是否现在执行 `git init` + 首次提交？（`PROGRESS.md` 原记录为「等待人类明确指示后再执行 init 与首次提交」）
-- (b) 首次提交前是否先清理根目录临时产物，还是先原样提交一个「审计基线」commit 再清理？
-- (c) 5 个一次性 codemod 是删除、移入 `scripts/codemods/`（需同步修 §3.1 目录树），还是保留在原位？其中 `fix-ts4111-v2.ts` 对 `FIX-02`（RC-3 的 300 处 TS4111）仍有复用价值。
-- (d) 是否需要补 `scripts/build.ts`（§3.1 规范要求但缺失）？
-
-**倾向**：(a) 立即 init；(b) 先补 `.gitignore`（加 `tmp-*`、`/*.txt` 并保留 `!docs/**/*.txt` 之类白名单）再提交，避免噪声进历史；(c) 移入 `scripts/codemods/` 并同步 §3.1；(d) 暂不补，`pnpm build` 已能覆盖，若补则须写清与 `tsc -b` 的分工。
-
-**裁决进度（2026-09-24，`FIX-01` 执行时）**
-
-| 子项 | 状态 | 结果 |
-|---|---|---|
-| (a) `git init` | ✅ 已裁决并执行 | 已 init 到 `main` 分支，基线 commit **`1f1717c`**（347 文件；不含 `node_modules` / `dist` / `tmp` / `*.tsbuildinfo`） |
-| (b) 清理与提交顺序 | ✅ 已裁决并执行 | 采「先清理再提交」：`.gitignore` 补 `/tmp-*`、`/*.txt`、`/*.log` 三条仅根目录规则；9 个 `.txt` + 43 个 `.log` 共 52 个文件**移入 `tmp/archive-20260924/`（未删除，可还原）**；同时剥离 177 个源文件的 BOM |
-| (c) 5 个一次性 codemod 的去留 | ⏳ **仍待裁决** | 未动。**2026-09-26 更新**：`FIX-06` 已把 TS4111 清零，`fix-ts4111-v2.ts` 的复用价值已消失；5 个 codemod 的历史使命全部完成，「删除（git 历史可找回）」成为新的最低成本选项 |
-| (d) 是否补 `scripts/build.ts` | ⏳ **仍待裁决** | 未动 |
-
-> 因 (c)(d) 未决，本条**不移入「已裁决」表**；且按 ADR-0001 流程，(a)(b) 的执行属卫生处理、未改变任何规范性定义，故本轮未写 ADR。若后续裁决 (c) 需要改 §3.1 目录树，则必须补 ADR 并递增 SPEC 版本号。
+（QQ-0004 全部 4 个子项 (a)(b)(c)(d) 已于 2026-09-29 裁决完成，移入下方「已裁决」表 ADR-0025 行。原始问题描述保留在 git 历史中——本节仅作行级 placeholder 以保持 §20 编号连续性。）
 
 ---
 
@@ -70,3 +42,4 @@
 | QQ-0007 | `useLiteralKeys`（Biome recommended）与 `noPropertyAccessFromIndexSignature`（tsconfig，ADR-0009 九开关之一）规范性互斥，378 条 info 噪声 | **(a)+(c) 组合**（2026-09-26 裁决）：biome.json 显式 `"useLiteralKeys": "off"`（实测 info 清零、lint 保持 0 errors）；中期对下标访问密集文件（fs-tools 56 处、memory-repository 44 处）渐进以具名 Row 类型替换 `Record<string, unknown>`，棘轮式不回退（kernel 的 `LoosePart` 已示范修法）；**不采纳 (b)**（移除 tsconfig 开关会削弱类型安全下限） | [ADR-0016](adr/0016-use-literal-keys-off.md) |
 | QQ-0008 | `SnapshotPort` 宽版（contracts 现状，多 `list`/`diff`）vs §11.5 窄版；`ShadowGit` 签名漂移（`workspaceRoot` 参数化 + `snapshot()` 返回 `Checkpoint`） | **(a) 回写 SPEC 采纳现状**（2026-09-26 裁决）：§11.5 两个规范块替换为 contracts 现版本；查询面并入端口的依据是 M5-04 验收（时间线 UI + diff 预览）且两后端均非纯占位；唯一权威定义在 `packages/contracts/src/types/snapshot.ts`，双侧修改必须同步；与 QQ-0003、vitest.workspace 漂移合并为同一批 SPEC 回写（v1.9） | [ADR-0017](adr/0017-snapshot-port-wide-version.md) |
 | QQ-0006 | 两处「静默假实现」：`ApiEmbeddingAdapter` 恒返回常量向量（余弦相似度恒 1，语义检索静默产出无关结果）+ `NOOP_RG_ADAPTER_FACTORY` 空 generator（lexical 通道恒 0 命中） | **(a)+(b)+(c) 全部采纳**（2026-09-27 裁决）：两处立即接真（rg 真实 spawn + `--json` NDJSON 流式解析 + PATH 三层定位 + 版本探测；API embedding 真实 `POST /v1/embeddings` + 维度校验抛错不填充 + L2 归一化 + 分批保序；local ONNX 留 M6-04）；占位路径**物理删除**（`placeholderVector` / `NOOP_RG_ADAPTER_FACTORY`），缺 transport 抛 `ConfigInvalidError`（不默认接 undici，杜绝静默降级）；三条负向退化断言入测试 + §21.3 新增「embedding 退化向量」发布红线。SPEC v1.10；`M2-13` 脚注移除，`M0-14`/`M3-02`/`M3-05` 脚注保留（二进制三平台放置、local ONNX、生产装配未完成） | [ADR-0018](adr/0018-eliminate-silent-placeholder-implementations.md) |
+| QQ-0004 | 仓库 `git init` 与根目录临时产物处置 + `scripts/` 一次性 codemod 残留 + 12 条 lint warning 残留 | **(c) 采「删除」（2026-09-29 E-1 裁决）**：5 个一次性 codemod 全仓 grep 无 import 引用后**物理删除**（`add-run-imports.ts` / `add-run-to-tests.ts` / `fix-ts4111.ts` / `fix-ts4111-v2.ts` / `fix-validate-returns.ts`）；`scripts/check-boundaries.ts` 仍按既有 ALLOWED_DEPS 把 `scripts/` 排除在外，删除不破 §3.2。**(d) 采「改源码消 warning + 不补 build.ts + `biome ci` 漂移收口」（2026-09-29 E-2 裁决）**：12 条 lint warning（`noNonNullAssertion × 9` + `noTemplateCurlyInString × 2` + `noArguments × 1`）**全部改源码**（不加 `biome-ignore`，延续 §13.4 / DEC-01 §14 纪律）——三类类型断言偏好 + `for-of entries` 根除 + 字符串拼接避 `${...}` + `arguments[0]` 改 `ctx.services`（修复潜在 latent bug：`tools-builtin` 唯一 `arguments[]` 用法，artifactReadTool 永远走错分支）；`scripts/build.ts` **不补**——`pnpm build` 已能覆盖；root `package.json` `lint` 脚本 `biome check .` → `biome ci .`（与 §19 `M0-16` 字面对齐，warn 亦阻断 CI）。SPEC v1.17 + §3.1 `scripts/` 目录树注释更新 + §20.2 ADR-0025 登记 | [ADR-0025](adr/0025-e-line-codemod-removal-and-lint-cleanup.md) |

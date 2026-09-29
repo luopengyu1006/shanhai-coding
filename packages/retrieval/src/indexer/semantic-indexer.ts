@@ -198,13 +198,12 @@ export class SemanticIndexer implements SemanticIndexService {
     const prefix = prefixFor(this.spec, purpose);
     const limiter = this.createLimiter();
 
-    for (let i = 0; i < items.length; i += 1) {
+    for (const [i, item] of items.entries()) {
       // 用户暂停/停止信号
       const gate = await this.awaitControlGate(mode);
       if (gate !== null) return gate;
       this._progress = { ...this._progress, state: 'running' };
 
-      const item = items[i]!;
       const result = await this.processOne(item, prefix);
       this._progress = advanceProgress(this._progress, result.ok);
 

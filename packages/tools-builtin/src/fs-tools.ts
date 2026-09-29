@@ -531,20 +531,14 @@ export const artifactReadTool: Tool<ArtifactReadInput, ArtifactReadOutput> = {
       ...(i['limit'] !== undefined ? { limit: i['limit'] as number } : {}),
     });
   },
-  async execute(input): Promise<Result<ArtifactReadOutput>> {
-    const art = (
-      arguments[0] as unknown as {
-        ctx?: {
-          services?: {
-            artifacts?: {
-              get(id: string, range?: { offset: number; limit: number }): Promise<string>;
-            };
-          };
-        };
-      }
-    ).ctx?.services?.artifacts;
-    if (!art) return err(new ToolExecutionError({ message: 'artifact store not provided' }));
-    const content = await art.get(
+  async execute(input, ctx): Promise<Result<ArtifactReadOutput>> {
+    const artifacts = ctx.services.artifacts as
+      | {
+          get(id: string, range?: { offset: number; limit: number }): Promise<string>;
+        }
+      | undefined;
+    if (!artifacts) return err(new ToolExecutionError({ message: 'artifact store not provided' }));
+    const content = await artifacts.get(
       input.artifactId,
       input.offset != null && input.limit != null
         ? { offset: input.offset, limit: input.limit }
