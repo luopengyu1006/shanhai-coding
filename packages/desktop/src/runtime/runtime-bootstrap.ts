@@ -56,7 +56,7 @@ import {
   UsageRepository,
   WorkingMemoryRepository,
 } from '@shanhai/storage';
-import { ALL_M1_TOOLS } from '@shanhai/tools-builtin';
+import { ALL_M1_TOOLS, createRipgrepSearchService } from '@shanhai/tools-builtin';
 
 export type RuntimeState = 'init' | 'boot' | 'ready' | 'shutdown' | 'exited';
 
@@ -166,6 +166,15 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
   //   集成：runtime-bootstrap 暴露 guard 字段给上层调用 setYolo / revoke / 添加规则
   const guard = new Guard({ workspaceRoot });
 
+  // A-1 / ADR-0022：把 RipgrepAdapter 包成 RetrievalServiceHandle，挂到 ctx.services.retrieval
+  //   让 grepTool（fs-tools.ts:399-466）真正接入 lexical 检索能力。
+  //   装配失败时（rg 缺失/版本不兼容）—— RipgrepSearchAdapter 默认吞错返回空数组，
+  //   等价于"rg 不可用时 grep 返回无命中"，与 §11.4 / M0-14 注释一致（缺 rg 时给下载指引，
+  //   不让工具直接挂掉）。
+  const retrievalService = createRipgrepSearchService({
+    defaultCwd: workspaceRoot,
+  });
+
   // M5-02.1：SnapshotTimingScheduler（接管 run_start / periodic / before_dangerous / manual）
   //  duck-type：kernelSnapshotPort 暴露 capture(reason, targets) 接口，结构上兼容 SnapshotPortLike。
   const snapshotTiming = new SnapshotTimingScheduler(kernelSnapshotPort as never);
@@ -209,6 +218,22 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
       // OrchestratorDeps.memory.list 期望 {layer?, status?: string[]}；
       // MemoryFilter.status 是 MemoryStatus[] 强类型；这里 cast 兼容。
       list: (filter) => memoryService.list(filter as Parameters<MemoryService['list']>[0]),
+    },
+    // A-1 / ADR-0022：把 ctx.services.retrieval 注入；后续（A-2）会再扩 working / memory / guard 等面。
+    services: {
+      guard,
+      artifacts: undefined,
+      events: eventStore,
+      retrieval: retrievalService,
+      indexer: undefined,
+      memory: memoryService,
+      working: workingMemory,
+      shadowGit: undefined,
+      snapshot: kernelSnapshotPort,
+      shell: undefined,
+      browser: undefined,
+      config: undefined,
+      metrics: undefined,
     },
     chat: (req): AsyncIterable<never> => {
       const iter = opts.providers?.chat(req as never);

@@ -4,6 +4,7 @@ import {
   err,
   ok,
   type Result,
+  type RipgrepSearchService,
   type Tool,
   ToolExecutionError,
   ToolNotFoundError,
@@ -438,18 +439,7 @@ export const grepTool: Tool<GrepInput, GrepOutput> = {
     });
   },
   async execute(input, ctx): Promise<Result<GrepOutput>> {
-    const rg = (
-      ctx.services as {
-        retrieval?: {
-          search(opts: {
-            pattern: string;
-            paths: string[];
-            caseInsensitive?: boolean;
-            maxResults?: number;
-          }): Promise<Array<{ file: string; line: number; column: number; text: string }>>;
-        };
-      }
-    ).retrieval;
+    const rg: RipgrepSearchService | undefined = ctx.services.retrieval;
     if (!rg) {
       return err(new ToolNotFoundError({ message: 'retrieval service not provided' }));
     }
@@ -459,6 +449,7 @@ export const grepTool: Tool<GrepInput, GrepOutput> = {
     const hits = await rg.search({
       pattern: input.pattern,
       paths: [base],
+      ...(input.glob !== undefined ? { glob: [input.glob] } : {}),
       ...(input.caseInsensitive !== undefined ? { caseInsensitive: input.caseInsensitive } : {}),
       maxResults: input.maxResults ?? 50,
     });

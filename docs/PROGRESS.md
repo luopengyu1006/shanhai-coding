@@ -53,6 +53,8 @@
 
 **核心结论（第八版，2026-09-28 B-04 / B 线第四弹后更新）**：QQ-0006 谱系延伸至 retrieval 包——`NoopWatcher` 占位（永触发文件事件）已**真实现**（fs.watch 降级路径，§8.1 第 6 条明示；chokidar 依赖离线不可达故走降级）：`FileWatcher` 接口扩 `start()` + 三事件类型；`FsWatcher` 真实现——`node:fs.watch(root, { recursive: true })`（Node 20+ Windows 稳定）+ 去抖 300ms + ignore 默认集合 + 路径段匹配 + close 释放 timer；`NoopWatcher` 标识符化（@deprecated + 装配层 fallback，**不复刻物理删除**——理由：NoopWatcher 是接口 fallback 标识符非业务 Map 占位）。SPEC 递至 **v1.13**，§19 `M2-10` **脚注移除**（首个因接真而摘脚注的检索类卡）。`pnpm verify` 持续全绿（97 files / 1284✓ / 5skip / 0✗）。**剩余缺口**：快照 §4 还有 3 处 stub（CLI runtime / McpBridge / electron 依赖 + 进程隔离）；3 处装配缺口（`RG_ADAPTER_FACTORY` / embedding transport / M5-02 快照时机接入）；2 项待裁决（QQ-0002 / QQ-0004(c)(d)）；M0-16 `biome ci` 漂移处置。B 线闸门持续开放。
 
+**核心结论（第九版，2026-09-29 A-1 / A 线首批后更新）**：B-01/ADR-0018 接真后的最后一段装配链路打通——`RG_ADAPTER_FACTORY` 经 `RipgrepSearchAdapter` 接入 runtime bootstrap 并挂到 `ctx.services.retrieval`（ADR-0022）：①`contracts/types/tool.ts` 新增 `RipgrepSearchService` 最小面接口（与 WorkingMemoryServiceHandle 同型），`ToolServices.retrieval?: RipgrepSearchService`；②`kernel/orchestrator.ts` `OrchestratorDeps` 新增 `services?: ToolServices`，runLoop `ctx.services` 从硬编码 `{} as never` 改为 `this.deps.services ?? EMPTY_SERVICES`；③`tools-builtin/services/ripgrep-search.ts` 新增（包 `RG_ADAPTER_FACTORY` + propagateErrors 开关 + InMemoryRipgrepSearchService 单测替身）；④`desktop/runtime-bootstrap.ts` 一行装配；§19 `M0-14` 与 `M1-21` 脚注精化（已 A-1 接真，二进制三平台放置 / utilityProcess 仍待 M6-03 / A-5）。SPEC 递至 **v1.14**。`pnpm verify` 持续全绿（98 files / 1299✓ / 5skip / 0✗，较 B-04 净增 15 用例）。**剩余缺口**：快照 §4 还有 3 处 stub（CLI runtime / McpBridge / electron 依赖 + 进程隔离）；**装配缺口 3 → 2**（剩余：embedding transport 注入 / M5-02 快照时机实际触发）；2 项待裁决（QQ-0002 / QQ-0004(c)(d)）；M0-16 `biome ci` 漂移处置。A 线闸门持续开放，按 A-2/A-3 顺序推进。
+
 ### 1. 门禁实测基线（可复现）
 
 > **⚠ 本表是 `FIX-01`（P0）执行前的基线，其中 `ci:guard` / `check:boundaries` / `typecheck` / `test` / `eval` / BOM / git 七项已被 P0 改变。最新数字见 §10.1（P0 后）与 §12.1（FIX-14 后，当前有效）的前后对比表。** 保留本表是为了让「改善幅度」可核验。
@@ -790,6 +792,69 @@ Error: Cannot find module './main.ts' imported from .../apps/renderer/src/main.t
 
 ---
 
+### 19. A 线首批：装配缺口 1 接真（`A-1`，2026-09-29）
+
+> **裁决**：A-1 是 B-01/ADR-0018 接真后的最后一段装配链路打实——B-01 已把 ripgrep 适配器从「空 generator 占位」接真，但 grepTool 仍始终走到 `ToolNotFoundError` 分支（`Orchestrator.runLoop` 硬编码 `services: {} as never`、`runtime-bootstrap.ts` 没构造 `RipgrepAdapter`、`ToolServices.retrieval` 还是 `unknown`）。用户 2026-09-29 指示「按倾向启动 A-1」。**执行模式**：单代理自主（任务边界明确、子内：实现 + 测试 + SPEC/ADR/PROGRESS 文档同步）。**§0.5 DoD 约束**：`pnpm verify` 全绿 + §19 勾选同步 + ADR-0022 落地。
+
+#### 19.1 三处断链一次打通
+
+| 断链点 | 修复 |
+|---|---|
+| `contracts/types/tool.ts` 的 `ToolServices.retrieval: unknown`（grepTool 在 fs-tools.ts 内鸭子类型硬转） | 新增 `RipgrepSearchService` / `RipgrepSearchHit` / `RipgrepSearchOptions`（最小面接口）；`ToolServices.retrieval?: RipgrepSearchService` |
+| `kernel/orchestrator.ts:484` 硬编码 `services: {} as never`（ctx.services 永远空对象） | `OrchestratorDeps` 新增 `services?: ToolServices`；runLoop 改为 `this.deps.services ?? EMPTY_SERVICES`（未注入时按 §0.4 显式抛错） |
+| `desktop/runtime-bootstrap.ts` 未构造 `RipgrepAdapter`、未注入 `services.retrieval` | 新增 `createRipgrepSearchService({defaultCwd: workspaceRoot})`，挂到 `ctx.services.retrieval` |
+
+#### 19.2 `tools-builtin/services/ripgrep-search.ts` 新增（与 B-02 WorkingMemoryServiceHandle 同型策略）
+
+- `RipgrepSearchAdapter implements RipgrepSearchService`：包 `RgAdapter`，把 `Promise<AsyncIterable<RgHit>>` 折叠为 `Promise<RipgrepSearchHit[]>`；maxResults 提前 break
+- `propagateErrors: boolean`（缺省 `false`）：默认 rg 不可用时返回 `[]` 与 grepTool「无命中 = 空数组」语义对齐
+- `createRipgrepSearchService(opts)` 一行工厂：`opts.adapter ?? opts.factory?.create() ?? RG_ADAPTER_FACTORY.create()`
+- `warmupRipgrepSearch(handle)` 预热（best-effort）
+- `InMemoryRipgrepSearchService` 单元测试替身：paths 前缀匹配 + 简单正则匹配
+
+#### 19.3 测试矩阵
+
+| 文件 | 用例 | 覆盖 |
+|---|---|---|
+| `services/ripgrep-search.test.ts`（新） | 11 | InMemoryRipgrepSearchService 5 例 + RipgrepSearchAdapter 6 例（forward / factory / 默认吞错 / propagateErrors / 流中错误 / 全链路） |
+| `tools.test.ts` | +3 | grepTool 端到端命中 / maxResults cap / caseInsensitive + glob 透传 |
+| `runtime/runtime-bootstrap.test.ts` | +1 | spy service 注入到 `orchestrator.services.retrieval`，grepTool 真实调用 |
+
+净增 15 用例（1284 → 1299）。
+
+#### 19.4 门禁证据（ADR-0014 纪律：附命令与输出片段）
+
+- `pnpm --config.verify-deps-before-run=false verify` → **VERIFY_EXIT=0**
+  - lint：`Checked 337 files` / 0 errors / 12 warnings（均为既有：noNonNullAssertion ×9 + noTemplateCurlyInString ×2 + noArguments ×1）
+  - boundaries：`EXIT=0`（0 违规）
+  - test：`Test Files 98 passed (98)` / `Tests 1299 passed | 5 skipped (1304)`（较 B-04 净增 15）
+  - typecheck：14 个 workspace 项目 `Done`；ci:guard 在 verify 内通过
+
+#### 19.5 缺口收敛
+
+- ✅ **本轮消除 1 处装配缺口**：`RG_ADAPTER_FACTORY` 接入 runtime bootstrap + grep 工具（当前状态快照 §3 装配缺口 1）
+- ✅ **本轮新增 2 项脚注精化**：§19 `M0-14`（已 A-1 接真 + runtime 装配；三平台二进制放置仍待 M6-03 网络可达）与 `M1-21`（已 A-1 接真 services 装配；utilityProcess 进程隔离 + 真实 electron 依赖仍待 A-5/M6-01）
+- ✅ **§3 装配缺口 3 → 2**（剩余：embedding transport 注入 / M5-02 快照时机实际触发）
+
+#### 19.6 关键决策（详见 ADR-0022）
+
+| 决策 | 选择 | 理由 |
+|---|---|---|
+| 接口策略 | `RipgrepSearchService` 最小面（与 WorkingMemoryServiceHandle 同型） | §3.2 防循环；测试可注入替身；多通道融合由 `RetrievalService` 提供，留待 `retrieval_search` 工具接入（M3-05） |
+| 接口命名 | `RipgrepSearchService` 而非 `RetrievalServiceHandle` | 与既有 `RetrievalSearchOptions`（三通道融合顶层）刻意区分；本接口只暴露 lexical 通道 |
+| 错误处理 | `propagateErrors` 缺省 `false`（吞 ShanhaiError 返空数组） | 与 grepTool「无命中 = 空数组」语义对齐；rg 缺失时不挂工具（与 §11.4 / M0-14「缺 rg 时给下载指引」一致） |
+| 边界 | `ALLOWED_DEPS` 无变化 | tools-builtin 已在白名单含 retrieval；desktop 经 tools-builtin 转出即可 |
+| 全局 services 兜底 | `EMPTY_SERVICES`（关键 service 字段为 undefined） | 未注入时按 §0.4 显式抛错（grepTool 已 `if (!rg) return err`），不静默退化 |
+
+#### 19.7 未做（按 §0.1 硬规则 9 不超出 A-1 范围）
+
+- `RipgrepSearchService` 之外的 `services.*` 字段仍为 `undefined`（仅 retrieval / events / memory / working / snapshot / guard 已挂）；A-2 / A-3 / A-5 / A-6 顺次补齐
+- `RgAdapter.minSupportedVersion` 默认不限；M6-03 rg 二进制三平台放置时同步设下限
+- 真 ripgrep 集成测试需 rg 本机存在；PATH fallback 路径已在 `ripgrep.ts` 落地（单元测试用 InMemory 替身，跨平台确定性）
+- semantic 通道装配（A-2）、memory / working / guard 全装配（A-3）等其余装配缺口保持未做
+
+---
+
 ## M0 · 地基
 
 | 时间 (UTC) | 任务 | 包 | 状态 | 结果 |
@@ -1415,3 +1480,12 @@ docs/**   sha256 unchanged : True   (含 10 个 ADR + PROGRESS + QUESTIONS)
 | [0011](adr/0011-pnpm-allow-builds-mapping.md) | pnpm 构建白名单字段迁移 `onlyBuiltDependencies` → `allowBuilds` | 已采纳 |
 | [0012](adr/0012-r03-streaming-tool-calls-vendor-drift.md) | R03 厂商流样本回归套件 + 归一化层容错契约 | 已采纳 |
 | [0013](adr/0013-r13-prompt-model-portability.md) | R13 PromptBuilder 第 8 段 `model.adapter` + Profile `modelStrategy` | 已采纳 |
+| [0014](adr/0014-checklist-semantics-and-stub-annotations.md) | §19 勾选口径与 stub 卡脚注（QQ-0003 裁决 A+C） | 已采纳 |
+| [0015](adr/0015-eval-workspace-and-entry-guard.md) | 新建顶层 `eval/` workspace 项目 + 入口守卫统一 `isMainModule()`（QQ-0005(b) 裁决） | 已采纳 |
+| [0016](adr/0016-use-literal-keys-off.md) | biome.json `useLiteralKeys: "off"`（QQ-0007 裁决 (a)+(c)） | 已采纳 |
+| [0017](adr/0017-snapshot-port-wide-version.md) | §11.5 `SnapshotPort` / `ShadowGit` 回写采纳 contracts 现版本（QQ-0008 裁决 (a)） | 已采纳 |
+| [0018](adr/0018-eliminate-silent-placeholder-implementations.md) | 消除 `ApiEmbeddingAdapter` 常量向量 + `NOOP_RG_ADAPTER_FACTORY`（QQ-0006 (a)+(b)+(c)） | 已采纳 |
+| [0019](adr/0019-todo-write-scratchpad-write-persistent.md) | `todo_write` / `scratchpad_write` 接真 WorkingMemoryServiceHandle（QQ-0006 教训延伸） | 已采纳 |
+| [0020](adr/0020-shadow-git-gc-and-sha-validation.md) | `ShadowGit.gc()` 真实现 + `shaFromId` 校验强化（QQ-0006 教训延伸） | 已采纳 |
+| [0021](adr/0021-file-watcher-real-implementation.md) | FileWatcher 真实现 + fs.watch 降级路径（QQ-0006 教训延伸） | 已采纳 |
+| [0022](adr/0022-rg-adapter-runtime-assembly.md) | `RG_ADAPTER_FACTORY` 接入 runtime bootstrap + grep 工具装配（A-1 / 装配缺口 1） | 已采纳 |

@@ -189,6 +189,9 @@ importers:
       '@shanhai/retrieval':
         specifier: workspace:*
         version: link:../retrieval
+      '@shanhai/storage':
+        specifier: workspace:*
+        version: link:../storage
 
 packages:
 

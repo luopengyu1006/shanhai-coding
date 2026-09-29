@@ -135,11 +135,40 @@ export interface ArtifactHandle {
 
 export type AgentStage = 'explore' | 'plan' | 'implement' | 'verify' | 'review' | 'cleanup';
 
+// A-1 / ADR-0022：tools-builtin 的 grepTool 经 ctx.services.retrieval 注入 lexical 检索能力。
+//   接口与 WorkingMemoryServiceHandle 同型（最小面而非全量搬运），由 runtime（M1-21）装配时
+//   把 @shanhai/retrieval 的 RipgrepAdapter 包成该接口挂上。
+//
+//   注意：与 retrieval-search.ts 的 RetrievalSearchOptions（三通道融合顶层）刻意区分。
+//   本接口只暴露 lexical 通道的 ripgrep 子集，供 grep 工具直接调用；多通道融合由
+//   RetrievalService（@shanhai/retrieval）提供，留待 M3-05/M5-05 的 retrieval_search 工具接入。
+export interface RipgrepSearchHit {
+  file: string;
+  line: number;
+  column: number;
+  text: string;
+}
+
+export interface RipgrepSearchOptions {
+  pattern: string;
+  paths: string[];
+  glob?: string[];
+  caseInsensitive?: boolean;
+  maxResults?: number;
+  cwd?: string;
+  fixedStrings?: boolean;
+}
+
+export interface RipgrepSearchService {
+  search(opts: RipgrepSearchOptions): Promise<RipgrepSearchHit[]>;
+}
+
 export interface ToolServices {
   guard: unknown;
   artifacts: unknown;
   events: unknown;
-  retrieval: unknown;
+  // A-1 / ADR-0022：可选；runtime（M1-21）未装配 RipgrepAdapter 时 grepTool 按 §0.4 显式抛错。
+  retrieval?: RipgrepSearchService;
   indexer?: unknown;
   memory: unknown;
   // §7.3 工作记忆四组件（Scratchpad / TodoStore / FileTouchSet / OpenQuestions）

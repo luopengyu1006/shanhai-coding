@@ -16,6 +16,7 @@ import {
   searchReplaceTool,
   writeFileTool,
 } from './fs-tools.ts';
+import { InMemoryRipgrepSearchService } from './services/ripgrep-search.ts';
 import {
   askUserTool,
   finishRunTool,
@@ -137,6 +138,64 @@ describe('M1 core tools', () => {
     const { ctx } = makeCtx(dir);
     const r = await runTool(grepTool, { pattern: 'foo', path: dir }, ctx);
     expect(r.ok).toBe(false);
+  });
+
+  it('grep returns hits when retrieval service is provided (A-1 assembly path)', async () => {
+    const aTs = join(dir, 'src/a.ts');
+    const svc = new InMemoryRipgrepSearchService([
+      { file: aTs, line: 1, column: 1, text: 'foo bar' },
+      { file: aTs, line: 3, column: 5, text: 'foo baz' },
+      { file: join(dir, 'src/skip.txt'), line: 1, column: 1, text: 'foo other' },
+    ]);
+    const { ctx } = makeCtx(dir);
+    (ctx as { services: { retrieval?: unknown } }).services.retrieval = svc;
+    const r = await runTool(grepTool, { pattern: 'foo', path: dir }, ctx);
+    expect(r.ok).toBe(true);
+    if (r.ok) {
+      expect(r.value.hits.length).toBe(3);
+      expect(r.value.totalHits).toBe(3);
+      // 所有命中 file 字段都被 grepTool 透传
+      expect(r.value.hits.every((h) => typeof h.file === 'string' && h.file.length > 0)).toBe(true);
+    }
+  });
+
+  it('grep respects maxResults cap (A-1 cap propagation)', async () => {
+    const aTs = join(dir, 'src/a.ts');
+    const svc = new InMemoryRipgrepSearchService(
+      Array.from({ length: 20 }, (_, i) => ({
+        file: aTs,
+        line: i + 1,
+        column: 1,
+        text: 'foo',
+      })),
+    );
+    const { ctx } = makeCtx(dir);
+    (ctx as { services: { retrieval?: unknown } }).services.retrieval = svc;
+    const r = await runTool(grepTool, { pattern: 'foo', path: dir, maxResults: 5 }, ctx);
+    expect(r.ok).toBe(true);
+    if (r.ok) expect(r.value.hits.length).toBe(5);
+  });
+
+  it('grep forwards caseInsensitive flag (A-1 param propagation)', async () => {
+    const aTs = join(dir, 'src/a.ts');
+    let receivedOpts: { pattern: string; caseInsensitive?: boolean; maxResults?: number } | null =
+      null;
+    const svc = {
+      async search(opts: { pattern: string; caseInsensitive?: boolean; maxResults?: number }) {
+        receivedOpts = opts;
+        return [{ file: aTs, line: 1, column: 1, text: 'FOO' }];
+      },
+    };
+    const { ctx } = makeCtx(dir);
+    (ctx as { services: { retrieval?: unknown } }).services.retrieval = svc;
+    const r = await runTool(grepTool, { pattern: 'foo', path: dir, caseInsensitive: true }, ctx);
+    expect(r.ok).toBe(true);
+    const captured: { pattern?: string; caseInsensitive?: boolean; maxResults?: number } =
+      receivedOpts ?? {};
+    expect(captured.caseInsensitive).toBe(true);
+    expect(captured.pattern).toBe('foo');
+    // maxResults 缺省 = 50（grepTool 内部 fallback）
+    expect(captured.maxResults).toBe(50);
   });
 
   it('file_info returns size and encoding', async () => {

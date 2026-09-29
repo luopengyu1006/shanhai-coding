@@ -23,11 +23,34 @@ import type {
   Tool,
   ToolCallId,
 } from '@shanhai/contracts';
-import { EMPTY_RUN_USAGE, newMessageId, newRunId, newToolCallId } from '@shanhai/contracts';
+import {
+  EMPTY_RUN_USAGE,
+  newMessageId,
+  newRunId,
+  newToolCallId,
+  type ToolServices,
+} from '@shanhai/contracts';
 import type { EventStore, UsageRepositoryHandle } from '@shanhai/storage';
 import type { CapDecision, GlobalCostCap } from './../cost/global-cost-cap.ts';
 import type { SnapshotTimingScheduler } from '../tools/snapshot-timing.ts';
 import type { ToolPipeline } from '../tools/tool-pipeline.ts';
+
+// A-1 / ADR-0022：tools 装配面（ctx.services）的兜底；未注入时关键 service 字段为 undefined，
+//   触发工具按 §0.4 显式抛错（参考 B-02 todo_write 无 service 必抛）。
+const EMPTY_SERVICES: ToolServices = {
+  guard: undefined,
+  artifacts: undefined,
+  events: undefined,
+  indexer: undefined,
+  memory: undefined,
+  working: undefined,
+  shadowGit: undefined,
+  snapshot: undefined,
+  shell: undefined,
+  browser: undefined,
+  config: undefined,
+  metrics: undefined,
+};
 
 export interface OrchestratorDeps {
   eventStore: EventStore;
@@ -44,6 +67,10 @@ export interface OrchestratorDeps {
     reflect(ctx: ReflectContext): Promise<MemoryEntry[]>;
     list(filter: { layer?: MemoryLayer[]; status?: string[] }): MemoryEntry[];
   };
+  // A-1 / ADR-0022：tools 装配层（ctx.services）依赖；未注入则 tools 看到空 services（仅
+  //   service.working=undefined / service.retrieval=undefined 等）；
+  //   runtime（M1-21）应保证检索/记忆/守卫等关键面已挂上。
+  services?: ToolServices;
   chat(req: LlmRequest): AsyncIterable<LlmStreamChunk>;
   now: () => IsoTimestamp;
   stateOf(sessionId: SessionId): Promise<OrchestratorState>;
@@ -481,7 +508,10 @@ export class Orchestrator {
         toolCallId: tcid,
         workspaceRoot: '',
         signal,
-        services: {} as never,
+        // A-1 / ADR-0022：tools 装配面（retrieval / memory / working / shadowGit 等）
+        //   由 OrchestratorDeps.services 注入；runtime（M1-21）保证关键面已挂上。
+        //   未注入时退化为「全部 unknown」的兜底，让工具按 §0.4 显式抛错。
+        services: this.deps.services ?? EMPTY_SERVICES,
         emit: () => undefined,
         async requestPermission() {
           return { effect: 'allow', scope: 'once', remembered: false };
