@@ -34,9 +34,19 @@ const ALLOWED_DEPS: Record<string, readonly string[]> = {
     'telemetry',
   ],
   // F-2 / ADR-0026：CLI 与 desktop 同为 app 层（headless vs GUI）；F-2 后 shanhai run 真接
-  //  runtime bootstrapRuntime（已在 kernel），需 providers / retrieval / storage / tools-builtin
-  //  在 Node ESM 解析时直连；与 desktop 获相同的 allowed deps（不再受「cli 只看 contracts」早期 M5-13 约束）。
-  cli: ['contracts', 'storage', 'guard', 'kernel', 'providers', 'retrieval', 'tools-builtin'],
+  //   runtime bootstrapRuntime（已在 kernel），需 providers / retrieval / storage / tools-builtin
+  //   在 Node ESM 解析时直连；与 desktop 获相同的 allowed deps（不再受「cli 只看 contracts」早期 M5-13 约束）。
+  // H-1 / ADR-0028：新增 `plugins` 依赖 —— `shanhai mcp` 子命令组走 McpBridge（§9.5 / §19 M4-01~03）。
+  cli: [
+    'contracts',
+    'storage',
+    'guard',
+    'kernel',
+    'providers',
+    'retrieval',
+    'tools-builtin',
+    'plugins',
+  ],
   desktop: ['contracts', 'storage', 'guard', 'kernel', 'providers', 'retrieval', 'tools-builtin'],
   renderer: ['contracts'],
   // ADR-0015（QQ-0005(b) 裁决）：eval 是顶层评测基建项目，允许依赖其装配所需的任意内部包

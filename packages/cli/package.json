@@ -22,6 +22,7 @@
     "@shanhai/contracts": "workspace:*",
     "@shanhai/guard": "workspace:*",
     "@shanhai/kernel": "workspace:*",
+    "@shanhai/plugins": "workspace:*",
     "@shanhai/providers": "workspace:*",
     "@shanhai/retrieval": "workspace:*",
     "@shanhai/storage": "workspace:*",

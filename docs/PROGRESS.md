@@ -145,7 +145,7 @@ Windows 下 `process.argv[1]` 是 `D:\Agent\...\check-boundaries.ts`（反斜杠
 | [providers/src/embedding/prefix.ts:202-203](file:///d:/Agent/deerflow-local-code/codeL/packages/providers/src/embedding/prefix.ts#L202-L203) | `ApiEmbeddingAdapter.embed()` **即使注入了 `fetchImpl` 也仍返回 `placeholderVector()`**（全 `1/√d` 常量向量）；L150 注释声称「未传 fetch 则抛 unimplemented」，与实现不符。**2026-09-27 已消除（ADR-0018 / §15）**：占位物理删除，真实 `POST /v1/embeddings` 接入（维度校验抛错不填充 + L2 归一化 + 分批保序 + HTTP 状态四类映射），缺 transport 抛 `ConfigInvalidError`；三条退化向量红线测试落地。local ONNX 通道仍留 M6-04（见本表第 7 行语义通道依赖） | M3-02 / M3-04 / M3-05 的语义通道**实际不可用**；§19 M3 验收清单「查询『登录校验』命中 `verifyCredentials`」**不可能通过**（API 通道已接真，验收重测需 transport 装配 + 真实后端，保持未勾选） |
 | [retrieval/src/rg/ripgrep.ts:95-112](file:///d:/Agent/deerflow-local-code/codeL/packages/retrieval/src/rg/ripgrep.ts#L95-L112) | `NOOP_RG_ADAPTER_FACTORY.search()` 是**空 generator**，`version()` 返回 `'0.0.0-placeholder'`；`locateRipgrep()` 只做路径探测，无子进程调用。**2026-09-27 已消除（ADR-0018 / §15）**：NOOP 工厂删除，`RG_ADAPTER_FACTORY` 真实 spawn + `--json` NDJSON 流式解析（字节偏移→字符列号换算）+ 退出码语义 + 三层定位（env→well-known→PATH，激活 `'fallback'` 死枚举）+ 真实版本探测与 `minSupportedVersion` 裁决；本机 rg 15.0.0 端到端 26 条集成用例全绿。**M0-14「下载并放置二进制（三平台）」仍未完成**（`resources/bin` 不存在，本轮网络不可达），脚注保留 | M0-14 记为 done；M2-13 / M3-05 的 **lexical 通道无真实 rg 能力**（M2-13 脚注已随接真移除；runtime 装配 `RG_ADAPTER_FACTORY` 属 M1-21/M6-03 范围，尚未接线） |
 | [retrieval/src/indexer/symbol-index.ts:265](file:///d:/Agent/deerflow-local-code/codeL/packages/retrieval/src/indexer/symbol-index.ts#L265)、[kernel/src/memory/agents-loader.ts:22](file:///d:/Agent/deerflow-local-code/codeL/packages/kernel/src/memory/agents-loader.ts#L22) | `NoopWatcher` / 文件监听 NOOP（chokidar 未接） | M2-10「修改文件后 500ms 内符号更新」**不成立**，而 §19 已勾选 `[x]`。**2026-09-28 已消除（B-04/ADR-0021）**：`FileWatcher` 接口扩 `start()` + `FileWatcherEvent = 'add' \| 'change' \| 'unlink'`；`FsWatcher` 真实现——`node:fs.watch(root, { recursive: true })` + 去抖 300ms + ignore 默认集合 + 路径段匹配 + close 释放；`NoopWatcher` 标识符化（@deprecated + 装配层 fallback，**不复刻物理删除**——理由：接口 fallback 标识符非业务 Map 占位）；§19 `M2-10` 脚注移除（首个因接真而摘脚注的检索类卡）；chokidar 优先实现仍待 store 缓存命中（详见 §18） |
-| [plugins/src/mcp-bridge.ts:44-105](file:///d:/Agent/deerflow-local-code/codeL/packages/plugins/src/mcp-bridge.ts#L44-L105) | `StdioMcpAdapter` 不 spawn（`_process = { pid: 0 }`）、`_tools = []`、`callTool()` 直接 `return { ok: true, args }`；`sse` / `streamable_http` 两种传输**无对应 Adapter 类** | M4-01~M4-03（§19 未勾选，与代码一致） |
+| [plugins/src/mcp-bridge.ts](file:///d:/Agent/deerflow-local-code/codeL/packages/plugins/src/mcp-bridge.ts) | `StdioMcpAdapter` 不 spawn（`_process = { pid: 0 }`）、`_tools = []`、`callTool()` 直接 `return { ok: true, args }`；`sse` / `streamable_http` 两种传输**无对应 Adapter 类**。**2026-09-29 已消除（H-1 / ADR-0028 / §25）**：`StdioMcpClient` 自实现 JSON-RPC 2.0 over stdio（spawn + NDJSON + 单流互斥 + per-request timeout + 子进程 exit reject pending + `_started` 守门）；`McpBridge.connectAll` / `attachToRegistry` / `detachFromRegistry` / `buildTool` 把每个 manifest 包成 `Tool<Record<string,unknown>, unknown>` 注册到 kernel ToolRegistry（duck-type 接口）；`kernel.bootstrapRuntime` 新增 `onAfterBoot` 留口（保持 §3.2 分层）；`shanhai mcp {list,add,remove,doctor,call}` 命令组 + `~/.shanhai/mcp.json` 持久化（`mcp-config.ts`）；`mock-mcp-server.mjs` + `mcp-stdio-client.test.ts` **20 用例全绿**（plugins 60/60）。§19 `M4-01` / `M4-02` 勾选；`M4-03` 脚注精化（listResources/listPrompts 已调，完整读取流留 H-3）；`sse` / `streamable_http` 留 H-2；`@modelcontextprotocol/sdk` 暂未引入（§3.5 白名单 M3 起允许；M5-14 / H-2 时再评估替换） | M4-01（**已勾选**，stdio 部分）；M4-02（**已勾选**，权限映射+allowlist/denylist+超时隔离+启动失败不阻塞内核）；M4-03（脚注精化，listResources/listPrompts 已调，完整读取流留 H-3） |
 | [cli/src/program.ts:25-45](file:///d:/Agent/deerflow-local-code/codeL/packages/cli/src/program.ts#L25-L45)、L127-196 | `run` / `session list` / `task list` 全部返回 `status:'skeleton'` 或空数组；`doctor` 的 ripgrep 检查硬编码 `ok:true`、git 检查 `detail:'skipped'`；§17.1 要求 16 个子命令，仅落地 6 个 | M5-13 / M5-14（§19 未勾选，一致） |
 | [guard/src/shadow-git.ts:317-326](file:///d:/Agent/deerflow-local-code/codeL/packages/guard/src/shadow-git.ts#L317-L326) | `gc()` 旧版只统计 stale 数量，不做 `reflog expire` + `gc --prune=now`；L342 `shaFromId()` 仅 `id.replace(/^ckp_/,'')` | M5-01。**2026-09-28 已消除（ADR-0020）**：`ShellGitExecutor.gc` 真跑三步清理（`git reflog expire --expire=<iso>` 容错 `no reflogs exist` + `git rev-list --max-age=<iso>` bare repo 双保险 + `git gc --prune=now --quiet`）；`ShadowGit.gc` 改 OR 语义 stale 过滤（任一上限违反即清，比原 AND 更紧）；`shaFromId` 强化 `^[0-9a-f]{7,40}$` 校验（防越权 diff/restore）；SPEC §19 `M5-01` **首次勾选**（详见 §17） |
 | [tools-builtin/src/shell-tools.ts:104](file:///d:/Agent/deerflow-local-code/codeL/packages/tools-builtin/src/shell-tools.ts#L104) | `todo_write` 状态存在**模块级内存 `Map`**；同文件 274 行 `scratchpad_write` 同样 Map 占位。两者均**进程重启即丢** | M1-13 / M3-08。**2026-09-28 已消除（ADR-0019）**：两 Map **物理删除**；工具侧切换为 `WorkingMemoryServiceHandle` 接口（`replaceTodos` + `upsertScratchpad`），`ctx.services.working` 注入、缺失必抛 `ToolValidationError`；`contracts.ToolServices.working?` 扩点；`ALLOWED_DEPS.tools-builtin` 加 storage（与 desktop 同层）；runtime 装配仍待 M1-21/M5-*——SPEC §19 `M1-13` / `M3-08` 卡级脚注已精化为「已接真，runtime 装配待 M1-21/M5-*」（详见 §16） |
@@ -1330,6 +1330,190 @@ $ node packages/cli/dist/main.js session list
 - 不接 session show 返事件流（M5-13.3 扩展）
 - 不接 SHANHAI_DATA_DIR 全局化（cwd/.shanhai 是当前默认，跨项目跟踪靠 env 覆盖）
 - 不修 terminal-tools 2 例 flaky（DEC-01 §14.4 既有，与本卡无关）
+
+---
+
+### 25. H 线首批：McpBridge stdio 传输真接 + ToolRegistry 接线 + `shanhai mcp` 命令组（`H-1`，2026-09-29）
+
+承接 G-1 后剩余 §9.5 / §19 M4-01~03 三张 stub 卡。`§4 stub` 列表第 1 项 McpBridge 占位终于接真，CLI 用户能日常管理 MCP server 配置。
+
+#### 25.1 真实 stdio MCP 客户端（`mcp-stdio-client.ts` 新增）
+
+`packages/plugins/src/mcp-stdio-client.ts` ~390 行，`StdioMcpClient` 自实现 JSON-RPC 2.0 over stdio（MCP "2024-11-05" 协议版本）：
+
+- **`spawn(child_process)`**：用 `node:child_process.spawn` 启动 MCP server 子进程，stdio 三管道；`StdioSpawnFn` 注入接口允许测试用 fake spawn
+- **NDJSON 帧同步**：`_stdoutBuf` 累加 chunk，`indexOf('\n')` 切片；`crlfDelay: Infinity`（mock server 端）
+- **单流互斥**：`private _chain: Promise<unknown>` + `_enqueue(fn)` 串行化所有 `_request` —— 保证请求不交错（MCP stdio 单流）
+- **per-request timeout**：每个 `_request` 用 `setTimeout(..., timeoutMs)`，response 到达 `clearTimeout` 并从 `_pending` map 移除；超时 reject
+- **子进程 `exit` 事件**：reject 所有 pending + `_status='error'` + `_error='mcp child exited (code=X, signal=Y)'`
+- **stderr 转发**：`[mcp:<id>] <line>` 写到 `process.stderr`（避免引入 logger 依赖）
+- **`_started` 守门**：修复 latent bug——原版用 `_status='connecting'` 守门导致**首次 start() 直接 short-circuit 漏过 initialize**；改为 `private _started = false`，start() 顶部 `if (this._started) return; this._started = true;`；stop() 复位
+- **响应 vs notification 分发**：`'id' in msg && typeof msg.id === 'number'` → 走 `_pending.get(id)` 分发；否则为 notification 忽略
+
+握手流程（start() 内串行）：
+1. `initialize` 请求 → 等响应 → 缓存 `serverInfo`
+2. `notifications/initialized` 通知（无需响应）
+3. `tools/list` 请求 → 缓存到 `_tools`
+4. `resources/list`（best-effort，try/catch 兜底）→ 缓存到 `_resources`
+5. `prompts/list`（best-effort）→ 缓存到 `_prompts`
+6. `_status = 'connected'`
+
+任何阶段失败：catch + `_status = 'error'` + `_error = message`，**不抛出**（§9.5 规则 4 启动失败不阻塞内核）。
+
+callTool：发 `tools/call {name, arguments}` → 响应：
+- `result.structuredContent` 优先返回（强类型）
+- 否则把 `content[].text` 用 `\n` 连接返回
+- `result.isError === true` 时拼 content 文本抛错
+
+#### 25.2 McpBridge 接线（`mcp-bridge.ts` 扩展）
+
+新增 4 个公开方法 + 1 个私有：
+
+```ts
+async connectAll(configs: readonly McpServerConfig[]): Promise<McpConnection[]>
+attachToRegistry(registry: { register(tool, opts?): void; unregister(name): void }): number
+detachFromRegistry(registry: { unregister(name): void }): number
+private buildTool(manifest, serverId, originalName): Tool<Record<string, unknown>, unknown>
+private toolIndex: Map<manifestName, {serverId, originalName}>  // toManifest 时同步写入
+```
+
+- `connectAll`：顺序执行 `connect(cfg)`；一个 server 失败不阻塞（connect 内置 try/catch 转 status='error'）
+- `attachToRegistry`：遍历所有 `McpConnection.tools`，每个 manifest 包成 `Tool` 调 `registry.register(tool, { replace: true })` —— 重复 attach 不抛
+- `detachFromRegistry`：遍历 `toolIndex` keys 调 `registry.unregister(name)`
+- `buildTool`：构造 `Tool<Record<string, unknown>, unknown>`
+  - `validate(input)`: null/undefined → `{}`；非 object（含 Array）→ reject；普通 object → pass through
+  - `execute(input, ctx)`: 调 `self.callTool(serverId, originalName, input)` → 包成 `ToolResult<unknown>`（成功 ok / 失败 error）
+
+`McpBridge` duck-type 接受 `{register, unregister}` —— 既兼容 kernel 真 ToolRegistry，也兼容单测假 registry（test 内构造的 Map-based fake）。
+
+#### 25.3 kernel bootstrapRuntime 留口（§3.2 分层保持）
+
+`packages/kernel/src/runtime/bootstrap-runtime.ts`：
+
+```ts
+interface RuntimeBootstrapOptions {
+  // ... 既有
+  onAfterBoot?: (rt: ToolRegistry) => void | Promise<void>;
+}
+// bootstrapRuntime 内：
+//   state = 'ready';
+//   if (opts.onAfterBoot) await opts.onAfterBoot(toolRegistry);  // 异常被吞
+```
+
+**设计意图**：kernel 不依赖 plugins（§3.2 边界规则）。上层（CLI/desktop）在拿到 `RuntimeHandle` 后自行：
+```ts
+const bridge = new McpBridge();
+await bridge.connectAll(mcpConfigs);
+bridge.attachToRegistry(rt.toolRegistry);
+```
+
+#### 25.4 `~/.shanhai/mcp.json` 持久化（`packages/cli/src/mcp-config.ts` 新增）
+
+`McpConfigFile` schema v1：`{ version: 1, servers: McpServerConfig[] }`。路径 `~/.shanhai/mcp.json`（`SHANHAI_MCP_CONFIG_PATH` env 覆盖）。
+
+CRUD：`loadMcpConfig`（不存在 / corrupt → default）/ `saveMcpConfig`（mkdir recursive）/ `findServer` / `upsertServer` / `removeServer` / `buildServerConfig` / `describeServer` / `splitCommand`（双引号保护空格，不做 shell 解析）。
+
+`normalizeServer` 拒绝非 stdio 传输 + 字段不全的整条丢弃；不让坏数据污染配置。
+
+#### 25.5 `shanhai mcp {list,add,remove,doctor,call}` CLI 子命令组
+
+`packages/cli/src/program.ts` 新增：
+
+```
+shanhai mcp list
+  → loadMcpConfig → emit {command, configPath, version, count, servers[]}
+
+shanhai mcp add --id X --command "npx -y @foo/bar" [--args ...] [--env-json JSON]
+                [--timeout MS] [--auto-approve] [--disabled]
+  → splitCmdFlag 双引号保护空格 → findServer 校验未存在 → saveMcpConfig
+
+shanhai mcp remove <id> | rm <id>
+  → findServer 校验存在 → saveMcpConfig(removeServer)
+
+shanhai mcp doctor <id>
+  → lazy import @shanhai/plugins → McpBridge → connect(cfg) → 列 discovered tools → disconnect
+
+shanhai mcp call <id> <tool> [--args-json JSON]
+  → lazy import @shanhai/plugins → McpBridge → connect + callTool → emit result
+```
+
+错误码（10 个）：`E_MCP_{MISSING_ID, MISSING_COMMAND, INVALID_ENV, DUPLICATE, NOT_FOUND, DISABLED, MISSING_TOOL, INVALID_ARGS, CONNECT_FAILED, INTERNAL}`。
+
+`doctor/call` 走 `await import('@shanhai/plugins')` lazy import —— 用户没真连时 plugins 不载入。
+
+#### 25.6 mock MCP server + 集成测试（20 用例全绿）
+
+`packages/plugins/test/mock-mcp-server.mjs`：纯 ESM Node 脚本，3 个 scenario：
+- `echo`（默认）：tools/list 返 `echo`（readOnlyHint）+ `add` 两工具；call 时透传入参或返回 `{sum}`
+- `slow`：tools/list 返 `echo_slow`（每次响应 sleep 200ms），用于测 timeout
+- `crash`：tools/list 后立即 `process.exit(2)`，不响应 —— 测子进程异常退出
+
+`packages/plugins/src/mcp-stdio-client.test.ts` **20 用例**（用真子进程，不 mock）：
+
+| 区块 | 用例 |
+|---|---|
+| StdioMcpClient 真子进程 5 | initialize 握手 + tools/list；tools/call echo 透传；tools/call add structuredContent；timeout（slow+50ms）；子进程异常退出（crash→status=error） |
+| McpBridge §9.5 接线 7 | 前缀命名 + permission 映射（readOnlyHint→read / 默认→write）；disabled server；toolAllowlist 过滤；toolDenylist 过滤；crash 不阻塞内核；callTool 透传；status() 列全部 |
+| McpBridge → ToolRegistry 接线 5 | attachToRegistry（2 个 manifest 注册到 fake registry）；Tool.execute 透传 callTool；validate 拒非 object；detachFromRegistry；attach 重复调用 replace=true 不抛 |
+| McpBridge 单元行为 3 | disabled server 的 status()；自定义 transportFactory 注入（不真 spawn）；mapPermissionTier 优先级（readOnlyHint < destructiveHint / override 优先 / 默认 write） |
+
+`pnpm --filter @shanhai/plugins run test` → **60 passed**（plugins.test.ts 40 + mcp-stdio-client.test.ts 20）。
+
+#### 25.7 §3.2 边界 & 依赖更新
+
+- `packages/cli/package.json` 加 `@shanhai/plugins: workspace:*`
+- `scripts/check-boundaries.ts` `cli.ALLOWED_DEPS` 加 `plugins`
+- `packages/cli/tsconfig.json` references 加 `../plugins`（check-boundaries 自动检测）
+- pnpm install（`--no-frozen-lockfile` 因新增依赖） → lockfile 更新
+
+#### 25.8 SPEC §19 任务卡更新
+
+- `M4-01`（**已勾选**，脚注）stdio 部分接真；SSE / streamable_http 留 H-2
+- `M4-02`（**已勾选**，脚注）权限映射 + allowlist/denylist + 超时隔离 + 启动失败不阻塞；autoApprove 仅 readonly 联动未做
+- `M4-03`（脚注精化）listResources/listPrompts 已调；完整资源读取流留 H-3
+
+SPEC 顶部版本号 `v1.19 → v1.20`，§20.2 已裁决索引 + `v1.20` 变更行追加。
+
+#### 25.9 验证
+
+- `pnpm install --no-frozen-lockfile` 0 错
+- `pnpm -r --filter @shanhai/plugins --filter @shanhai/kernel --filter @shanhai/cli run build` 0 错
+- `pnpm --filter @shanhai/plugins run test` **60 passed**（plugins.test.ts 40 + mcp-stdio-client.test.ts 20）
+- `pnpm lint`（`biome ci`）0 errors / 0 warnings
+- 实测（手动 node 脚本）：
+  - `node packages/plugins/test/mock-mcp-server.mjs echo` 喂 initialize 返 `serverInfo={name:'mock-echo', version:'0.0.0'}`
+  - `StdioMcpClient` 真连 + `tools/list` 返 `['add','echo']`
+  - `StdioMcpClient.callTool('add', {a:2,b:3})` 返 `{sum:5}`
+
+#### 25.10 缺口收敛
+
+| 缺口 | 状态 |
+|---|---|
+| §4 stub 第 1 项：McpBridge stdio 占位 | ✅ H-1 已消（真实 spawn + JSON-RPC + 工具发现 + callTool + ToolRegistry 接线） |
+| `shanhai mcp` 命令组不存在 | ✅ H-1 已消（`list/add/remove/doctor/call` 五子命令 + `~/.shanhai/mcp.json` 持久化） |
+| MCP 工具无法注入到 ToolRegistry | ✅ H-1 已消（`attachToRegistry` + `kernel.bootstrapRuntime` 的 `onAfterBoot` 留口） |
+| §4 stub 仍有 3 处 | 收 1：McpBridge 已接真。剩 2：electron + task schema（task schema 待 M5-10；electron 不在 shanhai-coding 主线） |
+| local ONNX embedding + sqlite-vec + semantic_indexer 装配 | 未动 |
+| **仅剩 1 项待裁决**：QQ-0002 | 未动 |
+
+#### 25.11 未做（按 §0.1 硬规则 9 不超出 H 范围）
+
+- 不实现 SSE / streamable_http 传输（H-2）
+- 不把 MCP 工具自动 attach 到 `shanhai run` 路径（用户需显式在 `bootstrapRuntime({ onAfterBoot })` 注入；H-3）
+- 不接 `resources/read` 完整读取流（`StdioMcpAdapter.readResource` 抛 'not yet implemented (H-3)'）
+- 不把 `prompts/list` 自动转斜杠命令（H-3，§9.5 规则 6）
+- 不引入 `@modelcontextprotocol/sdk`（§3.5 白名单 M3 起允许；本卡阶段自实现 ≤ 400 行已够覆盖成本；M5-14/H-2 时再评估替换）
+
+#### 25.12 核心结论 v15
+
+H-1 完成后，shanhai-coding 已经能让用户**真用上 MCP 工具**：
+- `shanhai mcp add --id fs --command "npx -y @modelcontextprotocol/server-filesystem /tmp"` 写入配置
+- `shanhai mcp doctor fs` 真连 + 列 discovered tools（实测 mock server 返回 `add` + `echo`）
+- `shanhai mcp call fs echo --args-json '{"text":"hi"}'` 真调一次
+- 上层（CLI/desktop）拿到 RuntimeHandle 后 `onAfterBoot` 注入 McpBridge → MCP 工具对 `ToolRegistry.select()` 立即可见
+- agent 路径走 H-3（attachToRegistry 接线点已就绪）
+
+§4 stub 列表从 3 处降到 2 处（electron + task schema）。§19 M4-01 / M4-02 勾选；M4-03 / M4-04 仍是 stub。CLI 实测从「能跑、能日常用」迈入「能接外部工具」——这是软件面向用户「尽可能快能用上完整功能进行开发」的下一站。
 
 ---
 

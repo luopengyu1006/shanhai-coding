@@ -75,6 +75,9 @@ importers:
       '@shanhai/kernel':
         specifier: workspace:*
         version: link:../kernel
+      '@shanhai/plugins':
+        specifier: workspace:*
+        version: link:../plugins
       '@shanhai/providers':
         specifier: workspace:*
         version: link:../providers

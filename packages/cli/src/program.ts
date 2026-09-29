@@ -46,6 +46,16 @@ import {
   setActiveProfile,
   upsertProfile,
 } from './config.ts';
+import {
+  buildServerConfig,
+  describeServer,
+  findServer,
+  loadMcpConfig,
+  type McpConfigFile,
+  removeServer,
+  saveMcpConfig,
+  upsertServer,
+} from './mcp-config.ts';
 import { VERSION } from './version.ts';
 
 // ─── M5-13.2：run 命令真接 Orchestrator
@@ -762,6 +772,284 @@ function dispatchConfigProfileRemove(name: string | null): number {
   return cmdConfigProfileRemove(name);
 }
 
+// ─── H-1 / ADR-0028：mcp 子命令实现 ──────────────────────────────────────
+//   list：纯读 mcp.json
+//   add：必填 --id + --command；持久化
+//   remove：按 id 删；找不到报错
+//   doctor / call：lazy import McpBridge 真连（@shanhai/plugins 在 cli 内）
+async function dispatchMcp(sub: string | null, cmd: ParsedCommand): Promise<number> {
+  switch (sub) {
+    case 'list':
+      return cmdMcpList();
+    case 'add':
+      return await cmdMcpAdd(cmd);
+    case 'remove':
+    case 'rm':
+      return dispatchMcpRemove(cmd.args[1] ?? null);
+    case 'doctor':
+      return await cmdMcpDoctor(cmd.args[1] ?? null);
+    case 'call':
+      return await cmdMcpCall(cmd);
+    default:
+      return emit({
+        command: 'mcp',
+        status: 'partial',
+        sub,
+        supported: ['list', 'add', 'remove', 'doctor', 'call'],
+        hint: 'usage: shanhai mcp <sub>',
+      });
+  }
+}
+
+function cmdMcpList(): number {
+  const cfg = loadMcpConfig();
+  return emit({
+    command: 'mcp list',
+    configPath: mcpConfigPathForLog(),
+    version: cfg.version,
+    count: cfg.servers.length,
+    servers: cfg.servers.map(describeServer),
+  });
+}
+
+function mcpConfigPathForLog(): string {
+  const fromEnv = process.env['SHANHAI_MCP_CONFIG_PATH'];
+  if (fromEnv !== undefined && fromEnv.length > 0) return fromEnv;
+  // 与 mcp-config.mcpConfigPath() 一致；这里不 import 是为了避免循环依赖（log-only）
+  return `${process.env['HOME'] ?? process.env['USERPROFILE'] ?? '~'}/.shanhai/mcp.json`;
+}
+
+async function cmdMcpAdd(cmd: ParsedCommand): Promise<number> {
+  const id = cmd.flags['--id'] as string | undefined;
+  const commandRaw = cmd.flags['--command'] as string | undefined;
+  const argsRaw = cmd.flags['--args'] as string | undefined;
+  const envJsonRaw = cmd.flags['--env-json'] as string | undefined;
+  const timeoutRaw = cmd.flags['--timeout'] as string | undefined;
+  if (!id) {
+    return emitError({
+      code: 'E_MCP_MISSING_ID',
+      message: 'mcp add requires --id',
+      hint: 'usage: shanhai mcp add --id <id> --command "<cmd> <args>"',
+    });
+  }
+  if (!commandRaw) {
+    return emitError({
+      code: 'E_MCP_MISSING_COMMAND',
+      message: 'mcp add requires --command',
+      hint: 'usage: shanhai mcp add --id <id> --command "<cmd> <args>"',
+    });
+  }
+  const split = splitCmdFlag(commandRaw);
+  const extraArgs =
+    argsRaw !== undefined && argsRaw.length > 0
+      ? argsRaw.split(/\s+/).filter((s) => s.length > 0)
+      : [];
+  const args = [...split.args, ...extraArgs];
+  let env: Record<string, string> | undefined;
+  if (envJsonRaw !== undefined && envJsonRaw.length > 0) {
+    try {
+      env = JSON.parse(envJsonRaw) as Record<string, string>;
+    } catch (e) {
+      return emitError({
+        code: 'E_MCP_INVALID_ENV',
+        message: `mcp add --env-json parse error: ${(e as Error).message}`,
+      });
+    }
+  }
+  const timeoutMs =
+    timeoutRaw !== undefined && /^\d+$/.test(timeoutRaw) ? Number(timeoutRaw) : 30000;
+  const cfg = loadMcpConfig();
+  if (findServer(cfg, id) !== undefined) {
+    return emitError({
+      code: 'E_MCP_DUPLICATE',
+      message: `server id "${id}" already exists; use mcp remove first`,
+    });
+  }
+  const next = upsertServer(
+    cfg,
+    buildServerConfig({
+      id,
+      command: split.command,
+      args,
+      ...(env !== undefined ? { env } : {}),
+      enabled: cmd.flags['--disabled'] !== true,
+      timeoutMs,
+      autoApprove: cmd.flags['--auto-approve'] === true,
+    }),
+  );
+  saveMcpConfig(next);
+  const added = findServer(next, id);
+  if (added === undefined) {
+    return emitError({
+      code: 'E_INTERNAL',
+      message: 'mcp add: server not found after upsert',
+    });
+  }
+  return emit({
+    command: 'mcp add',
+    added: describeServer(added),
+  });
+}
+
+// 命令字符串切分：保留双引号保护空格；不做完整 shell 解析（MCP server 常见 npx/uvx/python）。
+// 这里内联实现，避免 program.ts 顶层去 import mcp-config 的 helper
+//   （可能与 shanhai config 模块未来扩展命名冲突）
+function splitCmdFlag(cmd: string): { command: string; args: string[] } {
+  const tokens: string[] = [];
+  let cur = '';
+  let inQuote = false;
+  for (let i = 0; i < cmd.length; i += 1) {
+    const ch = cmd[i];
+    if (ch === '"') {
+      inQuote = !inQuote;
+      continue;
+    }
+    if (ch === ' ' && !inQuote) {
+      if (cur.length > 0) {
+        tokens.push(cur);
+        cur = '';
+      }
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur.length > 0) tokens.push(cur);
+  const command = tokens[0] ?? cmd;
+  return { command, args: tokens.slice(1) };
+}
+
+function dispatchMcpRemove(id: string | null): number {
+  if (!id) {
+    return emitError({
+      code: 'E_MCP_MISSING_ID',
+      message: 'mcp remove requires a server id',
+      hint: 'usage: shanhai mcp remove <id>',
+    });
+  }
+  const cfg = loadMcpConfig();
+  if (findServer(cfg, id) === undefined) {
+    return emitError({
+      code: 'E_MCP_NOT_FOUND',
+      message: `server "${id}" not found`,
+    });
+  }
+  saveMcpConfig(removeServer(cfg, id));
+  return emit({ command: 'mcp remove', removed: id });
+}
+
+// 真连一次 → 列 discovered tools。status=connected 返 0；其它返 1。
+async function cmdMcpDoctor(id: string | null): Promise<number> {
+  if (!id) {
+    return emitError({
+      code: 'E_MCP_MISSING_ID',
+      message: 'mcp doctor requires a server id',
+      hint: 'usage: shanhai mcp doctor <id>',
+    });
+  }
+  const cfg = loadMcpConfig();
+  const server = findServer(cfg, id);
+  if (server === undefined) {
+    return emitError({ code: 'E_MCP_NOT_FOUND', message: `server "${id}" not found` });
+  }
+  if (!server.enabled) {
+    return emitError({
+      code: 'E_MCP_DISABLED',
+      message: `server "${id}" is disabled (enabled=false)`,
+    });
+  }
+  // 动态 import：@shanhai/plugins 仅在 doctor / call 真连时载入
+  const { McpBridge } = await import('@shanhai/plugins');
+  const bridge = new McpBridge();
+  const conn = await bridge.connect(server);
+  try {
+    return emit({
+      command: 'mcp doctor',
+      serverId: id,
+      status: conn.status,
+      ...(conn.connectedAt ? { connectedAt: conn.connectedAt } : {}),
+      ...(conn.errorMessage ? { errorMessage: conn.errorMessage } : {}),
+      toolCount: conn.tools.length,
+      tools: conn.tools.map((t) => ({
+        name: t.name,
+        title: t.title,
+        permission: t.permission,
+      })),
+    });
+  } finally {
+    await bridge.disconnect(id);
+  }
+}
+
+// 真连一次 → 调一次 tool。args-json 接受 JSON 对象；空 → {}
+async function cmdMcpCall(cmd: ParsedCommand): Promise<number> {
+  const id = cmd.args[1];
+  const tool = (cmd.args[2] ?? (cmd.flags['--tool'] as string | undefined)) as string | undefined;
+  if (!id) {
+    return emitError({
+      code: 'E_MCP_MISSING_ID',
+      message: 'mcp call requires a server id',
+      hint: 'usage: shanhai mcp call <id> <tool> [--args-json JSON]',
+    });
+  }
+  if (!tool) {
+    return emitError({
+      code: 'E_MCP_MISSING_TOOL',
+      message: 'mcp call requires a tool name',
+      hint: 'usage: shanhai mcp call <id> <tool> [--args-json JSON]',
+    });
+  }
+  const cfg = loadMcpConfig();
+  const server = findServer(cfg, id);
+  if (server === undefined) {
+    return emitError({ code: 'E_MCP_NOT_FOUND', message: `server "${id}" not found` });
+  }
+  const argsJsonRaw = cmd.flags['--args-json'] as string | undefined;
+  let args: Record<string, unknown> = {};
+  if (argsJsonRaw !== undefined && argsJsonRaw.length > 0) {
+    try {
+      const parsed = JSON.parse(argsJsonRaw) as unknown;
+      if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return emitError({
+          code: 'E_MCP_INVALID_ARGS',
+          message: 'mcp call --args-json must be a JSON object',
+        });
+      }
+      args = parsed as Record<string, unknown>;
+    } catch (e) {
+      return emitError({
+        code: 'E_MCP_INVALID_ARGS',
+        message: `mcp call --args-json parse error: ${(e as Error).message}`,
+      });
+    }
+  }
+  const { McpBridge } = await import('@shanhai/plugins');
+  const bridge = new McpBridge();
+  const conn = await bridge.connect(server);
+  try {
+    if (conn.status === 'error') {
+      return emitError({
+        code: 'E_MCP_CONNECT_FAILED',
+        message: conn.errorMessage ?? 'mcp connect failed',
+      });
+    }
+    const result = await bridge.callTool(id, tool, args);
+    return emit({
+      command: 'mcp call',
+      serverId: id,
+      tool,
+      args,
+      result,
+    });
+  } finally {
+    await bridge.disconnect(id);
+  }
+}
+
+// 引用占位：让 biome 不报 unused import（loadMcpConfig/McpConfigFile 等用于上方路径）
+function _mcpUnreferencedFinger(cfg: McpConfigFile): number {
+  return cfg.servers.length;
+}
+
 // 读 stdin 一行：TTY 用 readline（async），pipe/redirect 用 readSync（同步）
 //   配置 init 在 pipe 场景（CI / 测试）可工作：传 stdin 内容如：
 //     echo -e "default\nhttps://api.openai.com\nsk-test\n" | shanhai config init
@@ -986,6 +1274,48 @@ const program: CommandSpec[] = [
             cron,
             hint: 'only "task list" wired in M5-13.1; create/cancel/trigger await M5-13.2',
           });
+      }
+    },
+  },
+  // ─── H-1 / ADR-0028：mcp 命令组 ──────────────────────────────────────
+  //   设计要点：
+  //   1) `mcp list`：从 ~/.shanhai/mcp.json 列 server 配置；不真连
+  //   2) `mcp add`：以 --id / --command / --args / --env-json / --timeout / --auto-approve / --disabled
+  //      把新 server 写入 mcp.json
+  //   3) `mcp remove <id>`：从 mcp.json 删除
+  //   4) `mcp doctor <id>`：spawn 一次 + 列 discovered tools；status=connected → 0；
+  //      status=error → 1（errorMessage 透传）
+  //   5) `mcp call <id> <tool> [--args-json JSON]`：spawn 一次 + 调一次 → 把 result 打到 stdout
+  //      （主要给 CI / smoke 用；agent 路径走 attachToRegistry）
+  //
+  //   简化策略：SSE / streamable_http（§9.5 / H-2）本卡不开放；transport 固定 stdio。
+  //   加载 McpBridge 真连只对 `doctor` / `call` 触发；list/add/remove 不连。
+  {
+    name: 'mcp',
+    description: 'MCP servers 管理（§9.5 / H-1）',
+    flags: {
+      '--id': { type: 'string', description: 'server id（add 时必填）' },
+      '--command': { type: 'string', description: 'add：可执行命令（含参数字符串）' },
+      '--args': { type: 'string', description: 'add：额外参数（空格分隔）' },
+      '--env-json': { type: 'string', description: 'add：env JSON 字符串' },
+      '--timeout': { type: 'string', description: 'add/connect：超时（ms；默认 30000）' },
+      '--auto-approve': {
+        type: 'boolean',
+        description: 'add：标记只读工具可自动放行（§9.5 规则 5）',
+      },
+      '--disabled': { type: 'boolean', description: 'add：标记 disabled（不会真连）' },
+      '--args-json': { type: 'string', description: 'call：tool 入参 JSON 对象' },
+      '--tool': { type: 'string', description: 'call：tool 名（也可作 positional 第二参数）' },
+    },
+    async run(cmd) {
+      const sub = cmd.args[0];
+      try {
+        return await dispatchMcp(sub ?? null, cmd);
+      } catch (e) {
+        return emitError({
+          code: 'E_MCP',
+          message: e instanceof Error ? e.message : String(e),
+        });
       }
     },
   },

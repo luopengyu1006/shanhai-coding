@@ -126,6 +126,12 @@ export interface RuntimeBootstrapOptions {
       meta: { sessionId: string; runId: string; purpose: string; attempt: number };
     }): AsyncIterable<unknown>;
   };
+  // §9.5 接线：H-1 / ADR-0028；MCP 工具经由外部 McpBridge.attachToRegistry() 注入。
+  //   kernel 不依赖 @shanhai/plugins（保持 §3.2 分层），由 CLI/desktop 拿到
+  //   RuntimeHandle.toolRegistry 后自行连 MCP。这里只保留一个晚于 boot 的 hook：
+  //   runtime 已经 ready、toolRegistry 已注册 builtin，但 orchestrator 还没消费任何事件，
+  //   此时挂上 MCP 工具会让后续 select()/orchestrator 立即看到。
+  onAfterBoot?: (rt: ToolRegistry) => void | Promise<void>;
 }
 
 export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<RuntimeHandle> {
@@ -449,6 +455,15 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
   }
 
   state = 'ready';
+  // §9.5：MCP 桥接时机点。runtime 已 ready、toolRegistry 已注册 builtin 但 orchestrator 还未消费；
+  //   CLI/desktop 在这里连 McpBridge + attachToRegistry(registry) → MCP 工具对后续 select() 立即可见
+  if (opts.onAfterBoot) {
+    try {
+      await opts.onAfterBoot(toolRegistry);
+    } catch {
+      // §9.5 规则 4：MCP 启动失败不阻塞内核（与 connect() 内置 try/catch 同语义）
+    }
+  }
   let heartbeatTimer: NodeJS.Timeout | null = null;
   heartbeatTimer = setInterval(() => {
     // 心跳占位：可写 last_heartbeat_at / 推送 Runtime 健康状态

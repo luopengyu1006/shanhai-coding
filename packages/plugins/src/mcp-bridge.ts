@@ -8,7 +8,8 @@
 //     5) 工具经 Guard + Hooks；autoApprove 仅 readonly
 //     6) resources→artifact；prompts→斜杠命令
 //
-// 本文件实现 McpBridge 抽象接口 + 传输抽象（stdio 占位实现）。
+// H-1 / ADR-0028：stdio 传输由 ./mcp-stdio-client.ts 真实实现（spawn + JSON-RPC）；
+//   SSE / streamable_http 留待 H-2。
 
 import type {
   IsoTimestamp,
@@ -22,8 +23,16 @@ import type {
   McpToolInfo,
   McpTransport,
   PermissionTier,
+  Tool,
+  ToolExecutionContext,
   ToolManifest,
+  ToolResult,
 } from '@shanhai/contracts';
+import { StdioMcpClient, type StdioSpawnFn } from './mcp-stdio-client.ts';
+
+// §9.5 + §9.6 桥接：MCP 工具被包成 Tool<I, O> 后才能挂到 kernel 的 ToolRegistry。
+//   registry 没有直接依赖，但下游 runtime/CLI/Hooks 都消费 contracts.Tool 接口。
+//   此处仅做最小面适配：导入 Tool / ToolExecutionContext / ToolResult。
 
 // ─── 1. 传输抽象 ──────────────────────────────────────
 export interface McpTransportAdapter {
@@ -40,80 +49,56 @@ export interface McpTransportAdapter {
   errorMessage(): string | undefined;
 }
 
+// ─── 2. Stdio 适配器（薄壳，包装 StdioMcpClient）────────
 export interface StdioAdapterOptions {
-  // 真实启动子进程；默认 noop（用于测试与降级）
-  spawn?: (command: string, args: string[], env: Record<string, string>) => number;
+  // 真实启动子进程；默认用 StdioMcpClient 内部 spawn
+  spawn?: StdioSpawnFn;
 }
 
-// ─── 2. Stdio 适配器（占位实现）───────────────────────
 export class StdioMcpAdapter implements McpTransportAdapter {
   readonly kind: McpTransport = 'stdio';
-  private _status: McpServerStatus = 'connecting';
-  private _startedAt?: IsoTimestamp;
-  private _error?: string;
-  private _tools: McpToolInfo[] = [];
-  private _process?: { pid: number };
-  private readonly options: StdioAdapterOptions;
-  private readonly config: McpServerConfig;
+  private readonly client: StdioMcpClient;
 
   constructor(config: McpServerConfig, options: StdioAdapterOptions = {}) {
-    this.config = config;
-    this.options = options;
+    this.client = new StdioMcpClient({
+      config,
+      ...(options.spawn !== undefined ? { spawn: options.spawn } : {}),
+    });
   }
 
   async start(): Promise<void> {
-    if (!this.config.command) {
-      this._status = 'error';
-      this._error = 'stdio transport requires command';
-      return;
-    }
-    try {
-      const pid =
-        this.options.spawn?.(this.config.command, this.config.args ?? [], this.config.env ?? {}) ??
-        0;
-      this._process = { pid };
-      this._status = 'connected';
-      this._startedAt = new Date().toISOString() as IsoTimestamp;
-      // §9.5：MCP 工具发现（占位：等待真实 SDK 接入）
-      this._tools = [];
-    } catch (e) {
-      this._status = 'error';
-      this._error = (e as Error).message;
-    }
+    await this.client.start();
   }
-
   async stop(): Promise<void> {
-    delete (this as unknown as { _process?: unknown })._process;
-    this._status = 'disabled';
+    await this.client.stop();
   }
-
   async listTools(): Promise<McpToolInfo[]> {
-    return this._tools;
+    return this.client.listTools();
   }
-
   async listResources(): Promise<McpResourceInfo[]> {
-    return [];
+    return this.client.listResources();
   }
-
   async listPrompts(): Promise<McpPromptInfo[]> {
-    return [];
+    return this.client.listPrompts();
   }
-
-  async callTool(_name: string, args: unknown): Promise<unknown> {
-    // §9.5：实际 MCP SDK 接入在此处
-    return { ok: true, args };
+  async callTool(name: string, args: unknown): Promise<unknown> {
+    return this.client.callTool(name, args);
   }
-
+  async readResource(uri: string): Promise<{ content: string; mimeType?: string }> {
+    const resources = await this.client.listResources();
+    const resource = resources.find((r) => r.uri === uri);
+    if (!resource) throw new Error(`mcp resource not found: ${uri}`);
+    // McpTransportAdapter.readResource 在 §9.5 规则 6 留给 H-2；本卡只返元数据
+    throw new Error(`mcp readResource not yet implemented for ${uri} (H-2)`);
+  }
   status(): McpServerStatus {
-    return this._status;
+    return this.client.status();
   }
-
-  errorMessage(): string | undefined {
-    return this._error;
-  }
-
   startedAt(): IsoTimestamp | undefined {
-    return this._startedAt;
+    return this.client.startedAt();
+  }
+  errorMessage(): string | undefined {
+    return this.client.errorMessage();
   }
 }
 
@@ -130,6 +115,9 @@ export class McpBridge {
   private readonly configs = new Map<string, McpServerConfig>();
   private readonly defaultTimeoutMs: number;
   private readonly transportFactory: (cfg: McpServerConfig) => McpTransportAdapter;
+  // §9.5 规则 1：manifestName `mcp__<serverId>__<toolName>` → (serverId, originalName)
+  //   attachToRegistry 时按这个索引回查 → 构造 Tool.execute 调 callTool(serverId, originalName, args)
+  private readonly toolIndex = new Map<string, { serverId: string; originalName: string }>();
 
   constructor(opts: McpBridgeOptions = {}) {
     this.defaultTimeoutMs = opts.defaultTimeoutMs ?? 30000;
@@ -211,6 +199,7 @@ export class McpBridge {
   private toManifest(cfg: McpServerConfig, info: McpToolInfo): ToolManifest {
     const baseName = `mcp__${cfg.id}__${info.name}`;
     const tier = mapPermissionTier(info.hints, cfg.permissionTierOverride);
+    this.toolIndex.set(baseName, { serverId: cfg.id, originalName: info.name });
     return {
       name: baseName,
       version: '1.0.0',
@@ -296,6 +285,79 @@ export class McpBridge {
     const adapter = this.adapters.get(serverId);
     if (!adapter) throw new Error(`mcp server not connected: ${serverId}`);
     return adapter.callTool(name, args);
+  }
+
+  // §9.5：批量 connect（顺序执行；一个 server 启动失败不阻塞其他 server —— connect 已自带 try/catch）
+  async connectAll(configs: readonly McpServerConfig[]): Promise<McpConnection[]> {
+    const out: McpConnection[] = [];
+    for (const cfg of configs) {
+      out.push(await this.connect(cfg));
+    }
+    return out;
+  }
+
+  // §9.5 接线：把所有成功连接的 manifest 包成 Tool<Record<string,unknown>, unknown>，
+  //   注册到 kernel ToolRegistry；status='error' / 'disabled' 的连接无 tools 可注册（已空）。
+  //   重复调用去重：以 manifest.name 为键，registry.register(replace) 兜底。
+  attachToRegistry(registry: { register(tool: Tool, opts?: { replace?: boolean }): void }): number {
+    let count = 0;
+    for (const conn of this.connections.values()) {
+      for (const manifest of conn.tools) {
+        const idx = this.toolIndex.get(manifest.name);
+        if (!idx) continue;
+        registry.register(this.buildTool(manifest, idx.serverId, idx.originalName), {
+          replace: true,
+        });
+        count++;
+      }
+    }
+    return count;
+  }
+
+  // §9.5 拆卸：disconnect + 从 registry 反注册；count = 实际从 registry 移除的工具数
+  detachFromRegistry(registry: { unregister(name: string): void }): number {
+    let count = 0;
+    for (const manifestName of this.toolIndex.keys()) {
+      registry.unregister(manifestName);
+      count++;
+    }
+    return count;
+  }
+
+  // §9.5：单个 manifest → Tool 适配器。validate 接受 object/null（schema 由 MCP server 端校验，
+  //   本层只做最小面类型守门）；execute 调 mcpBridge.callTool(serverId, originalName, args)，
+  //   并把 result 统一包成 ToolResult<unknown>。
+  private buildTool(
+    manifest: ToolManifest,
+    serverId: string,
+    originalName: string,
+  ): Tool<Record<string, unknown>, unknown> {
+    const self = this;
+    return {
+      manifest,
+      validate(input: unknown): ToolResult<Record<string, unknown>> {
+        // MCP 工具入参约定：JSON object（部分 server 也接受 null）；非 object 一律拒绝
+        if (input === null || input === undefined) return { ok: true, value: {} };
+        if (typeof input !== 'object' || Array.isArray(input)) {
+          return {
+            ok: false,
+            error: new Error(`mcp tool ${serverId}:${originalName} expects object input`),
+          };
+        }
+        return { ok: true, value: input as Record<string, unknown> };
+      },
+      async execute(
+        input: Record<string, unknown>,
+        _ctx: ToolExecutionContext,
+      ): Promise<ToolResult<unknown>> {
+        try {
+          const result = await self.callTool(serverId, originalName, input);
+          return { ok: true, value: result };
+        } catch (e) {
+          return { ok: false, error: e as Error };
+        }
+      },
+    };
   }
 
   private makeConnId(): string {
