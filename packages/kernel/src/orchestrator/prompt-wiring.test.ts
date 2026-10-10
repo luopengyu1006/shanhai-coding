@@ -230,6 +230,76 @@ describe('Orchestrator prompt wiring (J-1/L0.1+L0.2)', () => {
     expect(sessionMsgs).toContain('修 greeting');
   });
 
+  it('renders memories section when assembleContext provides it (L1.3)', async () => {
+    // L1.3：memoryService.recall(last user prompt[:200]) → system.memory 段
+    const captured: LlmRequest[] = [];
+    const assembleCtx = (): PromptBuildInput => ({
+      session: {} as never,
+      now: '2026-10-10T00:00:00.000Z',
+      tools: [],
+      // L1.3 标记：memories.renderedBlock 由 memoryService.recall 喂入
+      memories: {
+        renderedBlock:
+          '# 长期记忆（命中 2/4）\n- 用户偏好 pnpm over npm\n- AGENTS.md 强制规定走 ts\n',
+      },
+      projectKnowledge: { renderedBlock: '' },
+      workingMemory: { renderedBlock: '' },
+      history: [],
+      currentTurn: {
+        role: 'user',
+        parts: [{ type: 'text', text: 'x' }],
+        createdAt: '2026-10-10T00:00:00.000Z',
+      },
+      stage: 'explore',
+      activeSkill: null,
+      loopGuardNudges: [],
+      workspaceRoot: '/tmp',
+      platform: 'linux',
+      shellType: 'bash',
+      profileId: 'default',
+      yoloActive: false,
+      budgetRemaining: 0,
+    });
+    const store = new EventStore(db);
+    const pipeline = new ToolPipeline({
+      authorize: {
+        async authorize() {
+          return { allowed: true };
+        },
+      },
+      snapshot: makeNoopSnapshot(),
+    });
+    const o = new Orchestrator({
+      eventStore: store,
+      tools: new Map(),
+      pipeline,
+      snapshot: makeNoopSnapshot(),
+      chat: (req): AsyncIterable<{ type: 'finish'; finishReason: 'stop' }> => {
+        captured.push(req);
+        return (async function* () {
+          yield { type: 'finish', finishReason: 'stop' as const };
+        })();
+      },
+      now: () => '2026-10-10T00:00:00.000Z',
+      stateOf: async () => 'await_input',
+      publish: () => undefined,
+      assembleContext: assembleCtx,
+    });
+    const handle = await o.start({
+      sessionId,
+      trigger: 'user',
+      history: [{ role: 'user', content: 'use pnpm' }],
+    });
+    await handle.done;
+    const sessionMsgs = (captured[0] as LlmRequest).messages
+      .filter((m) => m.role === 'system')
+      .map((m) => m.content)
+      .join('\n');
+    expect(sessionMsgs).toContain('长期记忆');
+    expect(sessionMsgs).toContain('pnpm');
+    expect(sessionMsgs).toContain('AGENTS.md');
+  });
+
   it('embeds session context (workspaceRoot / profileId / stage) in prompt', async () => {
     const captured: LlmRequest[] = [];
     const o = buildOrchestrator({ tools: buildTools(), capturedReq: captured });

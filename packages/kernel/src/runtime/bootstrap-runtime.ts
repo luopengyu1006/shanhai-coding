@@ -707,7 +707,7 @@ function buildAssembleContext(opts: {
   // L1.5 workingMemory 真实装配：snapshotWorkingMemory + renderWorkingMemoryForInjection
   const { memoryService, sessionRepo, toolRegistry, workspaceRoot, workingRepo } = opts;
   void workingRepo; // L1.5 待定（render path 仅需 memoryService.snapshotWorkingMemory）
-  return (input, _session) => {
+  return async (input, _session) => {
     // 注：assembleContext 内部未读 _session（已通过 sessionRepo.getById 取真 session），
     //   留形参以满足 Orchestrator.assembleLlmRequest 调用契约
     void _session;
@@ -733,14 +733,33 @@ function buildAssembleContext(opts: {
       parts: lastHistory?.content ? [{ type: 'text', text: lastHistory.content }] : [],
       createdAt: now,
     };
+    // L1.3 memory recall query 触发：从 user prompt 末尾取 top-200 字符作 query
+    const recallMemoryBlock = async (): Promise<string> => {
+      try {
+        const lastUser = (input.history ?? []).filter((h) => h.role === 'user').pop();
+        const queryText = (lastUser?.content ?? '').slice(-200);
+        if (queryText.length === 0) return '';
+        const result = await memoryService.recall({
+          text: queryText,
+          scope: { sessionId: input.sessionId },
+          limit: 10,
+          minConfidence: 0.3,
+          strategy: 'hybrid',
+        });
+        return result.renderedBlock;
+      } catch {
+        // §3.2 失败降级：recall 失败不阻塞 run；return 空字符串
+        return '';
+      }
+    };
     return {
       session,
       now,
       tools: toolRegistry.all().map((t) => t.manifest),
+      // L1.3 memories 段：memoryService.recall(last user prompt[:200]) 返 renderedBlock
+      memories: { renderedBlock: await recallMemoryBlock() },
       // L1.1 projectKnowledge loader 已实装（AGENTS.md + .shanhai/rules/*.md + package.json）
       //   预算由 loader 内部 enforce（12000 chars cap + 8000 chars cut for AGENTS/Agent）
-      memories: { renderedBlock: '' },
-      // L1.1 projectKnowledge loader 已实装
       projectKnowledge: loadProjectKnowledge({ workspaceRoot }),
       // L1.5 workingMemory render helper（MemoryService.snapshotWorkingMemory +
       //   renderWorkingMemoryForInjection 输出 §7.3 压缩视图）
