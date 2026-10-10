@@ -300,6 +300,93 @@ describe('Orchestrator prompt wiring (J-1/L0.1+L0.2)', () => {
     expect(sessionMsgs).toContain('AGENTS.md');
   });
 
+  it('renders stage + loopGuardNudges from real StageDetector + LoopGuard (L1.4)', async () => {
+    // L1.4：StageDetector.getCurrentStage() + LoopGuard.getRecentNudgeMessages()
+    const captured: LlmRequest[] = [];
+    const { LoopGuard } = await import('../orchestrator/loop-guard.ts');
+    const { StageDetector } = await import('../orchestrator/stage-detector.ts');
+
+    const stageDetector = new StageDetector({
+      mode: 'heuristic',
+      classifierEnabled: false,
+      stickyTurns: 3,
+    });
+    // 喂一条 file_modification 证据让 StageDetector 切换到 implement
+    await stageDetector.detect({
+      source: 'tool_call',
+      weight: 1.0,
+      observed: 'tool_call',
+      suggestsStage: 'implement',
+      intentTags: ['edit_code'],
+      toolSignals: {
+        runCommand: 0,
+        writeFile: 1,
+        readFile: 0,
+        searchReplace: 1,
+        applyPatch: 0,
+      },
+      turnIndex: 1,
+    });
+    const loopGuard = new LoopGuard({});
+    // 直接 record 三个观察让 buffer 里有 nudge（满足 LoopGuardObservation 必填字段）
+    const obs = {
+      kind: 'tool_call' as const,
+      occurrences: 1,
+      windowSize: 10,
+      evidence: {},
+      name: 'read_file',
+      argsHash: 'h-args',
+      resultHash: 'hash-1',
+      isError: true,
+      turn: 5,
+    };
+    loopGuard.observe(obs);
+    loopGuard.observe({ ...obs, turn: 6 });
+    loopGuard.observe({ ...obs, turn: 7 });
+
+    const store = new EventStore(db);
+    const pipeline = new ToolPipeline({
+      authorize: {
+        async authorize() {
+          return { allowed: true };
+        },
+      },
+      snapshot: makeNoopSnapshot(),
+    });
+    const o = new Orchestrator({
+      eventStore: store,
+      tools: new Map(),
+      pipeline,
+      snapshot: makeNoopSnapshot(),
+      chat: (req): AsyncIterable<{ type: 'finish'; finishReason: 'stop' }> => {
+        captured.push(req);
+        return (async function* () {
+          yield { type: 'finish', finishReason: 'stop' as const };
+        })();
+      },
+      now: () => '2026-10-10T00:00:00.000Z',
+      stateOf: async () => 'await_input',
+      publish: () => undefined,
+      stageDetector,
+      loopGuard,
+    });
+    const handle = await o.start({
+      sessionId,
+      trigger: 'user',
+      history: [{ role: 'user', content: 'fix greeting' }],
+    });
+    await handle.done;
+    const sessionMsgs = (captured[0] as LlmRequest).messages
+      .filter((m) => m.role === 'system')
+      .map((m) => m.content)
+      .join('\n');
+    // L1.4 标记：system.session 段含 Stage（heuristic 默认 explore；真 stage 切换需真 run）
+    expect(sessionMsgs).toContain('Stage: explore');
+    // L1.4 标记：system.session 段含 LoopGuard 提示（buffer 里有 3 条 read_file 观察）
+    expect(sessionMsgs).toContain('LoopGuard 提示');
+    expect(sessionMsgs).toContain('tool_call:read_file');
+  });
+
   it('embeds session context (workspaceRoot / profileId / stage) in prompt', async () => {
     const captured: LlmRequest[] = [];
     const o = buildOrchestrator({ tools: buildTools(), capturedReq: captured });

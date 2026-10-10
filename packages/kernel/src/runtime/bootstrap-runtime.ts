@@ -25,7 +25,6 @@
 
 import type {
   AgentEvent,
-  AgentStage,
   SnapshotPort as ContractsSnapshotPort,
   EmbeddingBackend,
   EmbeddingModelSpec,
@@ -85,6 +84,8 @@ import {
   WorkingMemoryService,
 } from '../index.ts';
 import { renderWorkingMemoryForInjection } from '../memory/working-memory-injector.ts';
+import { LoopGuard } from '../orchestrator/loop-guard.ts';
+import { StageDetector } from '../orchestrator/stage-detector.ts';
 import { loadProjectKnowledge } from '../prompt/project-knowledge-loader.ts';
 
 export type RuntimeState = 'init' | 'boot' | 'ready' | 'shutdown' | 'exited';
@@ -203,6 +204,26 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
   //   集成：runtime-bootstrap 暴露 guard 字段给上层调用 setYolo / revoke / 添加规则
   const guard = await buildGuardAndYolo(workspaceRoot, opts);
 
+  // J-1 / ADR-0033 · L1.4：StageDetector + LoopGuard 实例化（heuristic 默认；classifier 关闭）
+  //   这两个对象随 run 推进持续更新 state；assembleContext 闭包直接 close over 它们读最新值
+  const stageDetector = new StageDetector({
+    mode: 'heuristic',
+    classifierEnabled: false,
+    stickyTurns: 3,
+  });
+  const loopGuard = new LoopGuard({
+    windowSize: 10,
+    repeatThresholdNudge: 3,
+    repeatThresholdStrategy: 4,
+    repeatThresholdAsk: 5,
+    failedEditThreshold: 3,
+    failedEditAskThreshold: 5,
+    noProgressThreshold: 8,
+    budgetBurnMultiplier: 3,
+    budgetBurnWindow: 5,
+    turnLimitMax: 60,
+  });
+
   // A-1 / ADR-0022 + A-2 / ADR-0023：retrieval + semantic 通道装配（拆出 helper）
   const { retrievalService, semanticService, embeddingBackend, vectorBackend } =
     buildSearchChannels(workspaceRoot, opts);
@@ -262,16 +283,24 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
     publish: createDebugPublish(),
     // J-1 / ADR-0033 · L0.4：assembleContext 闭包从 sessionRepo / toolRegistry /
     //   memoryService / workingRepo 收集真数据喂 PromptBuilder；
-    //   memories / workingMemory / activeSkill / loopGuardNudges / stage
-    //   在 L1.x 子卡按真实顺序落地前先空字符串 + 默认值，确保最小可行。
     //   L1.1：projectKnowledge 已实装（AGENTS.md + .shanhai/rules/*.md + package.json）。
+    //   L1.3：memories 由 memoryService.recall(last user prompt[:200]) 喂入
+    //   L1.5：workingMemory 由 snapshotWorkingMemory + renderWorkingMemoryForInjection 喂入
+    //   L1.4：stage / loopGuardNudges 由 stageDetector / loopGuard 喂入
+    //   activeSkill 仍 L1.6 待实装
     assembleContext: buildAssembleContext({
       sessionRepo,
       toolRegistry,
       memoryService,
       workingRepo,
       workspaceRoot,
+      stageDetector,
+      loopGuard,
     }),
+    // J-1 / ADR-0033 · L1.4：把 StageDetector + LoopGuard 实例注入 Orchestrator
+    //   让 buildDefaultPromptInput 也能取 stage / nudges（与 assembleContext 双源）
+    stageDetector,
+    loopGuard,
     // P0-3 debug：emitter 也打 stderr 方便排查 runEnd 为何 failed
     ...(process.env['SHANHAI_DEBUG_PIPELINE'] === '1'
       ? { stateOf: async () => 'await_input' as const }
@@ -703,9 +732,19 @@ function buildAssembleContext(opts: {
   memoryService: MemoryService;
   workingRepo: WorkingMemoryRepository;
   workspaceRoot: string;
+  stageDetector: StageDetector;
+  loopGuard: LoopGuard;
 }): AssembleContextFn {
   // L1.5 workingMemory 真实装配：snapshotWorkingMemory + renderWorkingMemoryForInjection
-  const { memoryService, sessionRepo, toolRegistry, workspaceRoot, workingRepo } = opts;
+  const {
+    memoryService,
+    sessionRepo,
+    toolRegistry,
+    workspaceRoot,
+    workingRepo,
+    stageDetector,
+    loopGuard,
+  } = opts;
   void workingRepo; // L1.5 待定（render path 仅需 memoryService.snapshotWorkingMemory）
   return async (input, _session) => {
     // 注：assembleContext 内部未读 _session（已通过 sessionRepo.getById 取真 session），
@@ -771,9 +810,12 @@ function buildAssembleContext(opts: {
       })(),
       history: historyParts,
       currentTurn,
-      stage: 'explore' as AgentStage, // L1.4 stageDetector 待实装，先固定
+      // L1.4：StageDetector.getCurrentStage() 取最新 stage（heuristic 模式下每
+      //   turn 才更新一次；assembleContext 不主动调 .detect() 以避免额外 LLM 调用）
+      stage: stageDetector.getCurrentStage(),
       activeSkill: null,
-      loopGuardNudges: [], // L1.4 loopGuard 待实装
+      // L1.4：LoopGuard.getRecentNudgeMessages(5) 取最近 5 条 nudge 字符串
+      loopGuardNudges: [...loopGuard.getRecentNudgeMessages()],
       workspaceRoot,
       platform: (process.platform === 'linux' ||
       process.platform === 'darwin' ||

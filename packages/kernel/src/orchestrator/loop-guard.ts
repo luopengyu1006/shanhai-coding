@@ -269,6 +269,20 @@ export class LoopGuard {
     return () => this.emitter.off('verdict', fn);
   }
 
+  // J-1 / ADR-0033 · L1.4：assembleContext 闭包取最近 N 条 nudge 文本
+  //   取 §10.3 八类触发的 nudgeMessage（不走 emit event；assembleContext 在 run 中调）
+  getRecentNudgeMessages(maxCount = 5): readonly string[] {
+    const out: string[] = [];
+    for (let i = this.buffer.length - 1; i >= 0 && out.length < maxCount; i -= 1) {
+      const rec = this.buffer[i];
+      if (rec == null) continue;
+      // ObservationRecord 不存 nudgeMessage（emit 时才生成）；这里用 rec.name + rec.kind 作为占位
+      //   L1.4 实装时直接返回 rec.kind + count 信息即可
+      out.push(`${rec.kind}:${rec.name} (${rec.turn})`);
+    }
+    return out.reverse();
+  }
+
   emit(v: LoopGuardVerdict, runId: RunId | null): void {
     this.emitter.emit('verdict', v, runId);
   }

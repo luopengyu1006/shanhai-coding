@@ -152,6 +152,12 @@ export class StageDetector {
     return this.state;
   }
 
+  // J-1 / ADR-0033 · L1.4：assembleContext 闭包取当前 stage（不开新 turn
+  //   detection，避免在 prompt 装配阶段引入额外 LLM 调用）
+  getCurrentStage(): AgentStage {
+    return this.state.currentStage;
+  }
+
   async detect(evidence: StageEvidence): Promise<StageVote> {
     const turnIndex = evidence.turnIndex ?? 0;
     if (this.opts.stickyTurns > 0 && this.state.switchCount > 0) {

@@ -37,6 +37,8 @@ import type { CapDecision, GlobalCostCap } from './../cost/global-cost-cap.ts';
 import { PromptBuilder, type PromptBuildInput } from './../prompt/prompt-builder.ts';
 import type { SnapshotTimingScheduler } from '../tools/snapshot-timing.ts';
 import type { ToolPipeline } from '../tools/tool-pipeline.ts';
+import type { LoopGuard } from './loop-guard.ts';
+import type { StageDetector } from './stage-detector.ts';
 
 // A-1 / ADR-0022：tools 装配面（ctx.services）的兜底；未注入时关键 service 字段为 undefined，
 //   触发工具按 §0.4 显式抛错（参考 B-02 todo_write 无 service 必抛）。
@@ -87,6 +89,9 @@ export interface OrchestratorDeps {
   // J-1 / ADR-0033 · L0.2：PromptBuilder 实例（默认 new PromptBuilder()）；
   //   测试可注入 mock promptBuilder 截获 PromptBuildInput。
   promptBuilder?: PromptBuilder;
+  // J-1 / ADR-0033 · L1.4：StageDetector + LoopGuard（可选；未注入时 stage='explore' + nudges=[]）
+  stageDetector?: StageDetector;
+  loopGuard?: LoopGuard;
   chat(req: LlmRequest): AsyncIterable<LlmStreamChunk>;
   now: () => IsoTimestamp;
   stateOf(sessionId: SessionId): Promise<OrchestratorState>;
@@ -347,6 +352,9 @@ export class Orchestrator {
   //   未注入时 §7 / §6.6 / §11.2 等字段为空字符串 + 默认值——确保最小启动可用但
   //   LLM 看不到完整 system prompt；运行时必须由 bootstrap-runtime.assembleContext 兜底）。
   private buildDefaultPromptInput(input: StartInput, session: Session): PromptBuildInput {
+    // L1.4 stage / loopGuardNudges（deps 注入时取真值；未注入 fallback 默认值）
+    const stage: AgentStage = this.deps.stageDetector?.getCurrentStage() ?? 'explore';
+    const loopGuardNudges: readonly string[] = this.deps.loopGuard?.getRecentNudgeMessages() ?? [];
     const now = this.deps.now();
     const history = input.history ?? [];
     const historyParts = history.map((h) => ({
@@ -369,9 +377,9 @@ export class Orchestrator {
       workingMemory: { renderedBlock: '' },
       history: historyParts,
       currentTurn,
-      stage: 'explore' as AgentStage,
+      stage,
       activeSkill: null,
-      loopGuardNudges: [],
+      loopGuardNudges: [...loopGuardNudges],
       workspaceRoot: input.workspaceRoot ?? '',
       platform: (process.platform === 'linux' ||
       process.platform === 'darwin' ||
