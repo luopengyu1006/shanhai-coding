@@ -59,6 +59,10 @@ import {
 } from './mcp-config.ts';
 import { VERSION } from './version.ts';
 
+// §19 M5-04：onCheckpointRestore 钩子的项目键（CLI 层固定 'default'，
+//   与 createSession() 中写 SessionRepository.projectKey 一致）
+const CLI_DEFAULT_PROJECT_KEY = 'default';
+
 // ─── M5-13.2：run 命令真接 Orchestrator
 //    headless runtime 通过 bootstrapRuntime 装配（§M1-21 + A-1/A-2/A-3 装配链路全通）；
 //    provider 按 env 选：OPENAI_API_KEY → OpenAiCompatibleProvider；否则 MockProvider（echo 场景）。
@@ -129,8 +133,18 @@ async function executeRun(input: {
   const sessionId = createSession(rt, safePrompt, workspace);
 
   // 订阅事件（在 start 之前订阅，确保 run_start 等事件不丢）
+  // §19 M5-04：CLI 层 wiring — 监听 tool.call.started/completed 配对识别 checkpoint_restore，
+  //   executed=true → 调 rt.onCheckpointRestore 清理索引
+  const toolNameByCallId = new Map<string, string>();
   const unsubscribe = rt.orchestrator.subscribe(sessionId, (ev: AgentEvent) => {
     printEvent(ev.kind, ev);
+    if (ev.kind === 'tool.call.started') {
+      toolNameByCallId.set(ev.toolCallId, ev.name);
+      return;
+    }
+    if (ev.kind === 'tool.call.completed') {
+      handleCheckpointRestoreCompleted(rt, toolNameByCallId, ev);
+    }
   });
 
   const handle = await startRun(rt, sessionId, safePrompt, workspace);
@@ -1957,3 +1971,75 @@ function yamlStringify(payload: unknown, indent = 0): string {
   }
   return String(payload);
 }
+
+// §19 M5-04 CLI wiring：解析 checkpoint_restore 工具的 result.text
+//   ToolPipeline.stringifyResult(value) 会 JSON.stringify 整个 Result 信封，
+//   外层是 {kind:'inline', text: JSON}；text 是 JSON 字符串，结构为
+//   {ok:true, value:{checkpointId, restoredPaths, failedPaths, dryRun, executed}}。
+//   我们只关心 executed 字段；其它字段类型 / 缺失都走「不触发」（§0.4 显式失败）。
+interface ParsedRestoreResult {
+  executed: boolean;
+  restoredPaths?: unknown;
+}
+
+function tryParseRestoreResult(
+  result: { kind: string; text?: string; [k: string]: unknown } | unknown,
+): ParsedRestoreResult | null {
+  if (!result || typeof result !== 'object') return null;
+  const r = result as { kind?: string; text?: string };
+  if (r.kind !== 'inline' || typeof r.text !== 'string') return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(r.text);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== 'object') return null;
+  const obj = parsed as { ok?: boolean; value?: { executed?: unknown; restoredPaths?: unknown } };
+  if (obj.ok !== true) return null;
+  const value = obj.value;
+  if (!value || typeof value !== 'object') return null;
+  if (typeof value.executed !== 'boolean') return null;
+  return {
+    executed: value.executed,
+    restoredPaths: value.restoredPaths,
+  };
+}
+
+// §19 M5-04 CLI wiring：tool.call.completed 的 checkpoint_restore 分支处理
+//   抽出独立函数以控制 executeRun 中 orchestrator.subscribe 回调的认知复杂度。
+//   §11.5 安全性：restore 默认 dryRun=true → executed=false，不动索引；
+//   只在显式 confirm=true 才触发 onCheckpointRestore。
+function handleCheckpointRestoreCompleted(
+  rt: RuntimeHandle,
+  toolNameByCallId: Map<string, string>,
+  ev: AgentEvent,
+): void {
+  if (ev.kind !== 'tool.call.completed') return;
+  const name = toolNameByCallId.get(ev.toolCallId);
+  if (name !== 'checkpoint_restore') return;
+  const parsed = tryParseRestoreResult(ev.result);
+  if (parsed === null) return;
+  if (parsed.executed !== true) return;
+  const restoredPaths = Array.isArray(parsed.restoredPaths)
+    ? (parsed.restoredPaths as unknown[]).filter((p): p is string => typeof p === 'string')
+    : [];
+  rt.onCheckpointRestore(CLI_DEFAULT_PROJECT_KEY, restoredPaths)
+    .then((result) => {
+      process.stderr.write(
+        `[onCheckpointRestore] project=${CLI_DEFAULT_PROJECT_KEY} deleted=${result.deletedPaths} remaining=${result.remainingChunks}\n`,
+      );
+    })
+    .catch((err: unknown) => {
+      // §0.1 硬规则 10：不阻塞主流程；索引重建失败仅 stderr 记录
+      process.stderr.write(
+        `[onCheckpointRestore] failed: ${err instanceof Error ? err.message : String(err)}\n`,
+      );
+    });
+}
+
+// §19 M5-04 CLI wiring：导出关键 helpers 供 unit test 校验
+//   * tryParseRestoreResult — Result<T> 信封解析边界
+//   * handleCheckpointRestoreCompleted — checkpoint_restore 触发 onCheckpointRestore 的边界
+//   放到本文件末尾以确保 TDZ 顺序（const 声明按文件顺序求值）
+export const _testables = { tryParseRestoreResult, handleCheckpointRestoreCompleted };
