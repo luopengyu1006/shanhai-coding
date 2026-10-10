@@ -2027,6 +2027,111 @@ $ pnpm verify
 
 ---
 
+### 32. v25 全绿后 v18 审计复测 — I 线 E2E 是 mock-only，38 个待完成卡点全名（`docs/adr/0033`，2026-10-10）
+
+承接 §31 后第一轮主动审计：用真 OPENAI_API_KEY 试跑 `shanhai run "fix the greeting"` 时模型"不会调工具 / 不知道自己是谁 / 多轮失忆"的根因追查。每条结论对应可执行 repro + 源码定位 + 修复路径（详见 ADR-0033 §2）。
+
+#### 32.1 三处硬伤（接通 OPENAI 立即爆发）
+
+| # | 现象 | 实证根因（行号） |
+|---|---|---|
+| 1 | **system prompt 不进 LLM** | `packages/kernel/src/prompt/prompt-builder.ts` 180 行实现完整 + `kernel/src/index.ts:9` export，但 grep 全仓 0 调用方；`orchestrator.ts:296-309` `buildExecuteRequest` 只读 `input.history` 拼 messages，从不调 `new PromptBuilder().build(...)` |
+| 2 | **tools 不进 LLM** | `LlmRequest.tools?: LlmToolSchema[]` 类型存在但 orchestrator 不填；`sse.ts:305-310` 把 `r.tools` 转 OpenAI format 正确实现，但 `r.tools` 永远 undefined；`tool-registry.ts:174 toselectedSchemas` 全仓无人调用（又一死代码） |
+| 3 | **多轮 LLM-tool 失忆** | `orchestrator.ts:213` `while(!signal.aborted)` 循环每次都 `buildExecuteRequest(input, ...)`，重读 `input.history` 原始 user prompt；assistant(tool_calls) 消息 + tool result 消息**无任何写入路径**进下一轮 |
+
+**false positive 来源**：`packages/cli/src/program.ts:329-367` `MultiRoundMockProvider` 是写死脚本——round 0/1/2 直接 yield `tool_call_delta('read_file'/'write_file')` + 文本 delta + finish，根本不依赖 orchestrator 喂 tools / system prompt。Mock E2E 绿不代表真 LLM 能跑通。
+
+#### 32.2 六级 38 项待完成卡点（按依赖顺序）
+
+| 等级 | 卡点数 | 工时估 | 触发条件 |
+|---|---|---|---|
+| **L0** J-1 自身（orchestrator.assembleLlmRequest + runLoop 切到 promptBuilder + toselectedSchemas export + bootstrapRuntime.assembleContext 闭包） | 4 | 10h | 接通 LLM 必走的第一步 |
+| **L1** J-1 接通立即暴露（projectKnowledge loader 整个仓库没有 / shellType/platform/profileId OrchestratorDeps 没字段 / memory.recall query 谁给 / stage+loopGuardNudges 没调 / workingMemory render helper 缺 / activeSkill 数据源整个仓库没有 / token 回 UsageRepository） | 7 | 17h | L0 一接立刻爆 |
+| **L2** 多轮 LLM-tool 链路（assistant 回灌 + tool 回灌 + 回合顺序保证 + parallel tool_calls 串行化 + 工具错误反馈 LLM + abort cleanup + cacheControl 没填 + usage chunk 真值化） | 8 | 21h | 真 LLM 第一次调用工具就全暴露 |
+| **L3** context overflow（ContextBudget.runLoop 接入 + TruncationPolicy + OverflowHealer + L1/L2 trigger + tool result 截断标记） | 5 | 14h | 长会话 / 超大输出 |
+| **L4** multi-provider（Anthropic 真接 + schema strict 对齐 + stream chunk 语义差 + cost cap + usage 真联动） | 4 | 13h | 切 provider 即崩 |
+| **L5** session / multi（writeFileReadTracker 全局 Map 永不清理 + project key 来源 + session.metadata 字段契约 + 多 RuntimeHandle 并行 + resume() + chat restart） | 6 | 21h | desktop 真多 tab |
+| **L6** observability（真 LLM Eval fixture + UsageRepo telemetry + reflect 自然语言强化 + LLM span/Trace） | 4 | 14h | 验收 §19 M3-04 必备 |
+| **合计** | **38** | **~16 天** | |
+
+#### 32.3 推进路径（5 阶段）
+
+- **Phase 1（已落地）**：v1.26 登记 27 个待完成卡点 + ADR-0033 + 本 §32；纪律先行
+- **Phase 2（最小可行"真 LLM 端到端可用"）**：L0 + L1 + L2 + L3 + L4.4 = **约 10 天**；目标 `OPENAI_API_KEY=sk-...` 接通后模型能调 read_file/write_file + 多轮不失忆 + cacheControl 生效 + cost cap 真生效
+- **Phase 3**：L4.1~4.3 multi-provider 真接；ADR-0034/0035/0036 候选
+- **Phase 4**：L5 session/multi；ADR-0037 候选
+- **Phase 5**：L6 observability；ADR-0038 候选
+
+#### 32.4 SPEC 处理决策（避免 §19 膨胀）
+
+按 QQ-0003 / ADR-0014 教训——§19 任务卡已经在 v1.9 起历经多轮"卡片累积 vs 实际进展"漂移。**v1.26 不增 §19 卡**而仅做"代码真实缺口登记"，把 38 项账搬到 ADR-0033 §2「待完成卡点 6 级清单」上。这样：
+
+1. §19 不再被新增卡膨胀（QQ-0003 教训）；
+2. 每张卡具体定位、估时、依赖关系都在 ADR-0033（每次实施某条卡片时附子 PR / 子 commit 但不引入新 ADR 层级）；
+3. Phase 2 完成时，仅在 SPEC §21.4 / §19 任务卡勾选状态里反映"已完成"，不显示 §19 新增卡的 trail。
+
+#### 32.5 反向验证证据（§0.1 硬规则 10）
+
+- 实证 1：`grep -r 'PromptBuilder' packages/` → 仅 `prompt-builder.ts` / `prompt-builder.test.ts` / `kernel/src/index.ts:9` 三处出现（包括 export 段）
+- 实证 2：`grep -r 'toselectedSchemas' packages/` → 仅 `tools/tool-registry.ts:174` 定义 + `index.ts` re-export，无任何调用
+- 实证 3：`grep -r 'memory.recall' packages/` → `bootstrap-runtime.ts:524`（`memoryServiceHandle.recall`）已实现，但**没有 caller 把 query 喂给它**（CLI 也没喂 prompt）
+- 实证 4：`grep -r 'session.platform\|platform:' packages/` → 0 命中（OrchestratorDeps / bootstrapRuntime 都没有 platform 字段）
+- 实证 5：`grep -r 'activeSkill' packages/` → 0 命中（整个仓库无 activeSkill 概念）
+- 实证 6：`grep -r 'projectRules\|projectKnowledge\|projectKnowledge.loader\|AGENTS.md' packages/` → 0 命中（无装载机制）
+- 实证 7：`grep -r 'UsageRepository.addRecord\|.addUsage' packages/` → 0 命中（UsageRepository 实现但 `usageRepo.addRecord` 无 caller；UsageRepository 永远为 0 → GlobalCostCap 永远允许）
+
+#### 32.6 与当前状态（v18）的关联
+
+| 状态项 | 现实 |
+|---|---|
+| `pnpm verify` 全绿 | ✅ — 但**全是 mock-only**；真 LLM 接不上 |
+| §4 stub 仍 2 处（electron + task schema） | ⚠️ 仍成立 |
+| QQ-0002 唯一待裁决 | ✅ 仍成立 |
+| §19 M3-04 验收 | ⚠️ 之前就未勾选（v1.10 即声明）；v1.26 + ADR-0033 后**真正解锁条件**明确：M6-04 ONNX（语义通道真向量） + J-1（system prompt + tools + 多轮）+ L4.x（multi-provider）三件齐备才能勾 |
+| I 线 mock E2E 跑通 | ⚠️ v1.24 实证可跑 + 实测磁盘改动；**但仅在 mock provider 下**；ADR-0032 §12「headless `shanhai run` 真端到端」措辞需在 v1.26 后**限定为 mock E2E** |
+
+#### 32.7 反向验证：mock provider 实测仍端到端跑通（Phase 2 完成的判定前置）
+
+```text
+$ node packages/cli/dist/main.js run "fix the greeting" \
+    --workspace <ws> --yolo --format=text
+
+=== assistant output ===
+Reading file... <1 round>
+Writing fix...   <2 round>
+Done.            <3 round>
+=== end ===
+run completed ... status=completed provider=MockProvider
+```
+
+—— Phase 2 完成的判定条件：上述输出不变 + 改 OPENAI_API_KEY 后输出形态不崩。
+
+#### 32.8 缺口收敛
+
+| 缺口 | 状态 |
+|---|---|
+| v18 审计发现的 6 条硬伤 | ✅ §32 + ADR-0033 全部记账 |
+| 38 项待完成卡点 | ✅ ADR-0033 §2 锁定 |
+| 后续如何走（Phase 2-5） | ✅ ADR-0033 §3-7 路径锁定 |
+| Phase 1 文档债（本节） | ✅ 已落地 |
+| 是否新增 §19 卡？ | ❌ 刻意不增（QQ-0003 教训） |
+
+#### 32.9 核心结论 v19
+
+v18 的"CLI 真端到端可用"判断**仅在 mock provider 前提下成立**。v1.26 + ADR-0033 明确了真 LLM 接通的全部前置依赖——**Phase 2 是必走的下一步**，约 10 个工作日。否则项目继续推 M5/M6 任一张卡都会在这条裸露的真 LLM 链上反复踩坑（每次问"为什么不工作？"都得回到 ADR-0033 §2 找）。
+
+#### 32.10 未做（按 §0.1 硬规则 9 不超出 §32 范围）
+
+- 不写任何代码改动；Phase 2 由独立 commit 实施
+- 不增 §19 任务卡（QQ-0003 纪律）；一切记账在 ADR-0033
+- 不重跑 pnpm verify（本卡纯文档债；v1.25 收口时已确认 0 errors）
+
+#### 32.11 与 §0.5 DoD 的关系
+
+本卡不影响 §0.5 DoD 状态——v1.25 后 `pnpm verify` 已全绿，文档债记账属 §21.4 维护规则而非功能交付。Phase 1 完成后允许开 Phase 2（条件：5 阶段路径前两条 L0 + L1 + L2 必走，§0.5 DoD 第 1 条在 Phase 2 完工后才再次成为约束）。
+
+---
+
 ## M0 · 地基
 
 | 时间 (UTC) | 任务 | 包 | 状态 | 结果 |
