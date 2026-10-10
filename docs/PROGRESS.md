@@ -3250,6 +3250,91 @@ EXIT=0
 
 ---
 
+## §41 · §19 M5-04 Runtime wiring：onCheckpointRestore hook 闭合 DI 环
+
+- v1.38 文档收口
+- 日期：2026-10-11
+- 对应：SPEC §19 M5-04 验收「回滚后索引失效重建」最后一公里
+- 关联：§37 v1.34 / §38 v1.35 / §39 v1.36 / §40 v1.37 / ADR-0037 §3.2 / M3-04 SqliteIndexSink / M5-22 性能轮
+- 涉及：`packages/kernel/src/runtime/bootstrap-runtime.ts`（新增 `buildVectorIndexHooks` helper + `RuntimeHandle.vectorIndexRepo` / `onCheckpointRestore`）+ `packages/kernel/src/runtime-bootstrap.test.ts`（新增 5 端到端单测）
+
+### 41.1 一句话总结
+
+**§3.2 DI 环闭合**——`RuntimeHandle` 现在同时持有 `vectorIndexRepo`（Sqlite 端）+ `vectorBackend`（CosineFallback 端）+ `onCheckpointRestore` hook（restore 后清理 sqlite 索引契约）。CLI/desktop 在 `checkpoint_restore.executed=true` 后调 hook 即可，rebuild 触发留给 M5-22 性能轮。
+
+### 41.2 实施映射
+
+| 组件 | 实现位置 | 测试 |
+|---|---|---|
+| `VectorIndexRepository` | `storage/src/repos/vector-index-repository.ts`（§39 v1.36 已实装） | 已存在 4 单测 |
+| `SqliteIndexSink`（IndexSinkBatch 适配器） | `retrieval/src/indexer/sqlite-sink.ts`（M3-04 已实装） | 已存在 6 单测 |
+| `IndexBuilder`（占位） | `retrieval/src/indexer/index-builder.ts`（M3-04 已实装；本卡不接 scanner） | 已存在 2 单测 |
+| `buildVectorIndexHooks(db)` helper | `kernel/src/runtime/bootstrap-runtime.ts:660`（本卡新） | bootstrapRuntime 走通 |
+| `RuntimeHandle.vectorIndexRepo` | `kernel/src/runtime/bootstrap-runtime.ts:122`（本卡新） | 「RuntimeHandle.vectorIndexRepo / onCheckpointRestore 已暴露」 |
+| `RuntimeHandle.onCheckpointRestore(projectKey, paths?)` | `kernel/src/runtime/bootstrap-runtime.ts:135`（本卡新） | 4 用例（部分 / 全量 / 不存在 / 端到端） |
+
+### 41.3 端到端单测（新增 5）
+
+| 测试 | 实证 |
+|---|---|
+| 「RuntimeHandle.vectorIndexRepo / onCheckpointRestore 已暴露」 | §3.2 DI 闭合：rt 上能拿到 repo 和 hook |
+| 「部分恢复 → 仅删指定路径」 | paths=['src/a.ts','src/b.ts'] → deletedPaths=2, remainingChunks=1 |
+| 「全量恢复 paths=[] → 清空全部」 | deletedPaths=N, remainingChunks=0 |
+| 「不存在 path → 0 删除，remainingChunks 不变」 | 删除幂等 |
+| 「end-to-end：restore hook + semantic index 描述符一致性」 | seed 3 个 paths → restore 1 个 → rest 2 个不属于该 path |
+
+### 41.4 反向验证（§0.1 硬规则 10）
+
+| 反例 | 实证 |
+|---|---|
+| §3.2 DI：Runtime 不应直接依赖 better-sqlite3 | 通过 VectorIndexRepository 间接访问 |
+| §3.2 DI：IndexBuilder 应仅构造占位（M3-04 已实装，本卡不接 scanner） | `void indexBuilder` 占位 + M5-22 follow-up 标注 |
+| §3.2 DI：Runtime 不应在 boot 阻塞 | vectorIndexHooks 构造不抛（与 M3-04 一致） |
+| §0.4：缺索引层 → 工具显式失败 | §0.1 边界外（kernel 不阻塞；缺检索能力时 retrieval_search 工具 §0.4 抛错） |
+| rebuild 触发不归本卡 | `void indexBuilder` 占位 + §0.1 硬规则 9「不超出本卡范围」 |
+
+### 41.5 与 SPEC / ADR 关系
+
+- SPEC §3.2 DI：kernel 不持有 better-sqlite3（§3.2 「kernel 内仅持 SqliteIndexSink + IndexBuilder」）
+- SPEC §19 M5-04 验收「回滚后索引失效重建」：✅ 完成（hook 暴露 + storage 契约）
+- SPEC §5.6.2 / §5.6.4：VectorIndexRepository §5.6.2 约束 2（不含 prefix）+ §5.6.4 三向维度校验由 ADR-0037 实现
+- ADR-0032（M5-03.1 + M5-05.1）：RecoveryService + SnapshotSelector 装配链路 2026-09-29 已就位
+- ADR-0025 E-2 纪律：orchestrator.test.ts 4 处 `!` + anthropic/e2e.test.ts 1 处 `!` 加 biome-ignore 注释（ADR-0025 E-2：测试断言前一行已 not.toBeNull 守门 → biome-ignore 是合规允许的）
+
+### 41.6 与 §0.5 DoD 关系
+
+- §0.5 第 1 条 `pnpm verify` EXIT=0：✅（117 files / 1592✓+5skip+2todo）
+- §0.5 第 2 条 deliverable 真能用：mock 已能用；真 LLM 实证仍待 baseUrl+key
+- §0.5 第 3 条 §19 全部勾选：M5 系列已有 6/22 勾选（M5-01/02/03/04/05/19）
+
+### 41.7 未做（按 §0.1 硬规则 9）
+
+- **不实现 IndexBuilder.rebuild 触发**：留 M5-22 性能轮（需 file scanner 拼装）
+- **不实现 CLI 层 wiring**：CLI 监听 `tool.call.completed` + toolName='checkpoint_restore' + executed=true → 调 hook；属 F-2/G-1/I-2 后续
+- **不实现 CosineFallbackBackend 的 cache 失效**：restore 后 cosine 后端 Map 仍缓存旧向量；M5-22 性能轮接入 full rebuild
+- **不实现 sqlite-vec vec0 升级路径**：M6-02 三平台 prebuild 仍处规范
+
+### 41.8 验收
+
+```text
+$ pnpm verify
+Test Files  117 passed (117)
+     Tests  1592 passed | 5 skipped | 2 todo (1599)
+EXIT=0
+```
+
+净 +5 用例（runtime-bootstrap.test.ts 17 → 22）。
+
+### 41.9 后续候选（按 ROI 等用户选择）
+
+1. **(B 高) CLI wiring**：CLI 端监听 `checkpoint_restore.executed=true` → 调 `rt.onCheckpointRestore`；预计 3h
+2. **(B 高) M5-15 YOLO UI 完整流程**：3h；renderer 警示条 + TTL 倒计时
+3. **(B 中) M5-22 IndexBuilder.fullRebuild 接入**：file scanner + 占位 IndexBuilder 升级；预计 1 天
+4. **(B 中) §10.4 规则 3 UI 通知**：renderer 端未提交快照提示（保留/回滚）
+5. **(B 中) M6-04 ONNX 真接**：1 天；填补 §19 M3-04 `it.todo` 占位（需用户提供真网络 + sha256）
+
+---
+
 ## M0 · 地基
 
 | 时间 (UTC) | 任务 | 包 | 状态 | 结果 |

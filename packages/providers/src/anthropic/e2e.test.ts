@@ -242,7 +242,7 @@ describe('AnthropicProvider HTTP-recording E2E (L4.1 / ADR-0033 §2 L4.1)', () =
       }
     })();
     expect(recorded.length).toBe(2);
-    const secondBody = recorded[1]!.body as {
+    const secondBody = recorded[1]?.body as {
       messages: Array<Record<string, unknown>>;
     };
     // 第二轮 messages 末位必须是 user（role:'tool' 已合并为 user message + tool_result blocks）

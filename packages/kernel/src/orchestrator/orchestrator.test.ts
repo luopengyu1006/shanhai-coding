@@ -585,9 +585,13 @@ describe('Orchestrator cacheControl (J-4 / ADR-0033 L2.7)', () => {
     });
     await handle.done;
     expect(captured).not.toBeNull();
+    // biome-ignore lint/style/noNonNullAssertion: 测试断言，前一行已 not.toBeNull 守门
     expect(captured!.breakpoints).toBeDefined();
+    // biome-ignore lint/style/noNonNullAssertion: 测试断言，前一行已 not.toBeNull 守门
     expect(captured!.breakpoints!.length).toBeGreaterThanOrEqual(2);
+    // biome-ignore lint/style/noNonNullAssertion: 测试断言，前一行已 not.toBeNull 守门
     expect(captured!.systemPrefixStable).toBe(true);
+    // biome-ignore lint/style/noNonNullAssertion: 测试断言，前一行已 not.toBeNull 守门
     // 最后索引 = messages.length - 1
     expect(captured!.breakpoints!.at(-1)).toBe(captured!.messagesLen - 1);
   });

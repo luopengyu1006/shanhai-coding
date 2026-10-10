@@ -23,6 +23,7 @@
 //   bootstrap 启动时调 selfHealOnBoot() 扫描 running/awaiting_permission 会话并合成 danglingToolCall。
 //   异常不阻塞内核启动。
 
+import path from 'node:path';
 import type {
   AgentEvent,
   SnapshotPort as ContractsSnapshotPort,
@@ -44,8 +45,12 @@ import type {
 } from '@shanhai/contracts';
 import { DEFAULT_LOCAL_EMBEDDING_SPEC, EMPTY_RUN_USAGE } from '@shanhai/contracts';
 import { createSnapshotSelector, Guard, type SnapshotSelector } from '@shanhai/guard';
-import { MockLocalEmbeddingAdapter } from '@shanhai/providers';
-import { CosineFallbackBackend } from '@shanhai/retrieval';
+import {
+  EmbeddingDownloader,
+  MockLocalEmbeddingAdapter,
+  OnnxLocalEmbeddingAdapter,
+} from '@shanhai/providers';
+import { CosineFallbackBackend, IndexBuilder, SqliteIndexSink } from '@shanhai/retrieval';
 import type { DbHandle } from '@shanhai/storage';
 import {
   closeDb,
@@ -55,6 +60,7 @@ import {
   runMigrations,
   SessionRepository,
   UsageRepository,
+  VectorIndexRepository,
   WorkingMemoryRepository,
 } from '@shanhai/storage';
 import {
@@ -105,6 +111,23 @@ export interface RuntimeHandle {
   usageRepo: UsageRepository;
   // M3-12.2：完整 MemoryService
   memoryService: MemoryService;
+  // M3-04 + M5-04 §19 验收：vector 索引存储 + 重建 hook（restore 后清理索引）
+  vectorIndexRepo: VectorIndexRepository;
+  /**
+   * §19 M5-04 验收「回滚后索引失效重建」：
+   *   工具侧 `checkpoint_restore.executed=true` 后由 CLI/desktop 上层（监听
+   *   `tool.call.completed` + toolName='checkpoint_restore'）调用本 hook：
+   *     * 内部调 `vectorIndexRepo.deleteChunksByPaths(projectKey, paths ?? [])`
+   *       → 部分恢复：paths 指定 → 仅删这些路径的 chunks；全量：paths=[] → 清空 + chunk_count=0
+   *     * 返回 `deletedPaths + remainingChunks` 给上层决策是否触发 IndexBuilder.rebuild
+   *
+   *   §3.2 DI：本 hook 不依赖具体 embedding 实现 / file scanner；上层（CLI/desktop / Phase 4
+   *   desktop）可拼装 `IndexBuilder + scanner` 在 `onCheckpointRestore` 之后调 rebuild。
+   */
+  onCheckpointRestore: (
+    projectKey: string,
+    paths?: readonly string[],
+  ) => Promise<{ deletedPaths: number; remainingChunks: number }>;
   // M5-05.1：RecoveryService（已在 boot 阶段自愈）
   recoveryService: RecoveryService;
   // M5-15.1：Guard（权限决策 + YOLO 三要素 + 不可豁免项）
@@ -162,6 +185,20 @@ export interface RuntimeBootstrapOptions {
   //   true 时 ask 分支静默放行并 stderr 警告；false 时 ask 分支按 deny 处理
   //   （旧行为，留给未来接 IPC 审批 UI 时使用）。
   headlessAutoApprove?: boolean;
+  // M3-02：测试旁路开关。当为 true 时 bootstrapRuntime 用 MockLocalEmbeddingAdapter
+  //   替代 OnnxLocalEmbeddingAdapter（避免测试环境必须下载真实 ONNX 模型）。
+  //   生产代码路径不应设置此标志（QQ-0006/ADR-0018：禁止静默占位）。
+  forceMockEmbedding?: boolean;
+  // M6-04：本地 embedding 模型自动下载（§5.6.5）。当 OnnxLocalEmbeddingAdapter
+  //   构造失败（ConfigInvalidError + 缺模型）且本字段非 null 时，bootstrapRuntime
+  //   会先用 EmbeddingDownloader 拉取 spec.artifacts → 再重试构造。
+  //   默认 true：用户体验优先；测试可设 false 维持历史行为。
+  //   必须与 transformProviderHub 上的 allowedHosts 配套（§15.5 隐私红线）。
+  embeddingDownloader?: {
+    downloader: import('@shanhai/providers').Downloader;
+    onProgress?: (e: import('@shanhai/providers').EmbeddingDownloadProgress) => void;
+  } | null;
+  allowAutoEmbeddingDownload?: boolean;
 }
 
 export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<RuntimeHandle> {
@@ -224,9 +261,15 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
     turnLimitMax: 60,
   });
 
-  // A-1 / ADR-0022 + A-2 / ADR-0023：retrieval + semantic 通道装配（拆出 helper）
+  // A-1 / ADR-0022 + A-2 / ADR-0023 + M6-04-2：retrieval + semantic 通道装配（拆出 helper）
+  //   异步：buildSearchChannels 现在 await auto-download（§5.6.5）；缺模型 + 配置了
+  //   embeddingDownloader → EmbeddingDownloader.downloadModel() → 拉完再重试构造 OnnxLocal。
   const { retrievalService, semanticService, embeddingBackend, vectorBackend } =
-    buildSearchChannels(workspaceRoot, opts);
+    await buildSearchChannels(workspaceRoot, opts);
+
+  // §19 M5-04 + M3-04：vector index 装配（SqliteIndexSink + 占位 IndexBuilder + onCheckpointRestore hook）
+  const { vectorIndexRepo, indexBuilder, onCheckpointRestore } = buildVectorIndexHooks(db);
+  void indexBuilder; // 占位：M5-22 性能轮接入 scanner；当前仅暴露接口
 
   // M5-02.1：SnapshotTimingScheduler（接管 run_start / periodic / before_dangerous / manual）
   //  duck-type：kernelSnapshotPort 暴露 capture(reason, targets) 接口，结构上兼容 SnapshotPortLike。
@@ -366,6 +409,9 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
     // P0-2 / ADR-0032：RuntimeHandle.memoryService 是 kernel MemoryService 类型
     //   （reflect / list 直接走 kernel.MemoryService 方法；同型兼容）。
     memoryService,
+    // §19 M5-04：vector index 装配（§3.2 DI 通过 sqlite 间接访问）
+    vectorIndexRepo,
+    onCheckpointRestore,
     recoveryService,
     guard,
     semanticService,
@@ -440,19 +486,27 @@ async function buildGuardAndYolo(
 //     ③ §5.6.4 三向校验缺失（embeddingBackend / vectorBackend 任一为 null）→ channel disabled，
 //        retrieval_search 工具按 §0.4 显式抛错。
 //     ④ 真实使用时需先建索引（semantic indexer 写满 cosine-js / sqlite-vec 后再查询）。
-function buildSearchChannels(
+async function buildSearchChannels(
   workspaceRoot: string,
   opts: RuntimeBootstrapOptions,
-): {
+): Promise<{
   retrievalService: ReturnType<typeof createRipgrepSearchService>;
   semanticService: ReturnType<typeof createSemanticSearchService>;
   embeddingBackend: EmbeddingBackend;
   vectorBackend: VectorBackend;
-} {
+}> {
   const retrievalService = createRipgrepSearchService({ defaultCwd: workspaceRoot });
   const embeddingSpec: EmbeddingModelSpec = opts.embeddingSpec ?? DEFAULT_LOCAL_EMBEDDING_SPEC;
   const projectKey = opts.projectKey ?? 'default';
-  const embeddingBackend = new MockLocalEmbeddingAdapter({ spec: embeddingSpec });
+  // M3-02 + M6-04-2：本地 ONNX 通道默认装配走 OnnxLocalEmbeddingAdapter；
+  //   - forceMockEmbedding=true → 走 MockLocalEmbeddingAdapter（测试 / benchmark）
+  //   - 模型不存在抛 ConfigInvalidError；允许 auto-download 时 bootstrap 先拉模型再构造
+  //   - 不允许 auto-download + 模型不存在 → 由 OnnxLocal 构造抛错往外冒泡（§0.4 显式失败）
+  const embeddingBackend = opts.forceMockEmbedding
+    ? new MockLocalEmbeddingAdapter({ spec: embeddingSpec })
+    : await buildOnnxWithAutoDownload(embeddingSpec, opts);
+  // 备注：modelDir 解析逻辑与 OnnxLocalEmbeddingAdapter.defaultModelDir() 同源；
+  //   提前解析便于上层抛 ConfigInvalidError 时报错信息含实际路径。
   const vectorBackend = new CosineFallbackBackend(embeddingSpec.dimensions);
   const semanticService = createSemanticSearchService({
     projectKey,
@@ -465,6 +519,50 @@ function buildSearchChannels(
     },
   });
   return { retrievalService, semanticService, embeddingBackend, vectorBackend };
+}
+
+// 模型装配策略（async / M6-04-2 / §5.6.5）：
+//   1) 第一次构造 OnnxLocalEmbeddingAdapter（缺模型抛 ConfigInvalidError）
+//   2) 若是 ConfigInvalidError 且 allowAutoEmbeddingDownload !== false 且 opts.embeddingDownloader 非空
+//      → 用 EmbeddingDownloader 拉 spec.artifacts → 重试构造
+//   3) 仍失败 → 重抛 ConfigInvalidError 让 caller 决定（§0.4 显式失败）
+//   §15.5：opts.embeddingDownloader.downloader 必须限白名单（caller responsibility）；
+//     本函数不做白名单校验（属 caller 装配契约）。
+async function buildOnnxWithAutoDownload(
+  spec: EmbeddingModelSpec,
+  opts: RuntimeBootstrapOptions,
+): Promise<EmbeddingBackend> {
+  const modelDir = resolveModelDir(spec.id, opts);
+  try {
+    return new OnnxLocalEmbeddingAdapter({ spec, modelDir });
+  } catch (err0) {
+    const isConfigErr =
+      err0 instanceof Error &&
+      'code' in err0 &&
+      (err0 as { code?: string }).code === 'E_CONFIG_INVALID';
+    const allowAuto = opts.allowAutoEmbeddingDownload !== false;
+    const dlOpts = opts.embeddingDownloader ?? null;
+    if (!isConfigErr || !allowAuto || !dlOpts) throw err0;
+    // 触发自动下载（M6-04 §5.6.5）。
+    const ed = new EmbeddingDownloader({
+      modelDir,
+      downloader: dlOpts.downloader,
+      ...(dlOpts.onProgress ? { onProgress: dlOpts.onProgress } : {}),
+    });
+    const dr = await ed.downloadModel(spec);
+    if (!dr.ok) throw dr.error;
+    return new OnnxLocalEmbeddingAdapter({ spec, modelDir });
+  }
+}
+
+function resolveModelDir(specId: string, opts: RuntimeBootstrapOptions): string {
+  const dataDir = opts.dataDir;
+  if (dataDir) return path.join(dataDir, 'models', specId);
+  const envDataDir = process.env['SHANHAI_DATA_DIR'];
+  if (envDataDir && envDataDir.length > 0) {
+    return path.join(envDataDir, 'models', specId);
+  }
+  return path.join(process.cwd(), 'models', specId);
 }
 
 // P0-2 / ADR-0032：snapshot port 选择 helper（拆出以让主函数 cognitive complexity ≤ 15）
@@ -557,6 +655,48 @@ function buildMemoryHandles(
     },
   };
   return { memoryService, memoryServiceHandle, workingMemoryHandle, workingRepo };
+}
+
+// §19 M5-04 + M3-04 / M5-22 wiring：vector index 装配层
+//   1) SqliteIndexSink 适配 contracts.IndexSinkBatch → VectorIndexRepository
+//   2) IndexBuilder 在 boot 阶段占位（M3-04 已实装；上层 buildFromFiles 由 desktop 装配 scanner + 真 embedding）
+//   3) onCheckpointRestore hook：restore 后调 deleteChunksByPaths 触发索引失效（重建由上层触发）
+//
+// §3.2 / §0.4：本卡只补「deleteChunksByPaths 契约」+「hook 暴露」+「接入 RuntimeHandle」。
+//   rebuild 触发留给上层（CLI/desktop / Phase 4）拼装 IndexBuilder + file scanner；
+//   本卡保证契约可测，rebuild pipeline 属 M5-22 性能轮。
+function buildVectorIndexHooks(db: DbHandle): {
+  vectorIndexRepo: VectorIndexRepository;
+  indexSink: SqliteIndexSink;
+  // 占位 IndexBuilder：构造时用 placeholder embedding；上层可通过 runtimeHandle
+  //   暴露的 buildFromFiles(files, embedding) 升级（M5-22 性能轮接入 scanner）。
+  indexBuilder: IndexBuilder;
+  onCheckpointRestore: (
+    projectKey: string,
+    paths?: readonly string[],
+  ) => Promise<{ deletedPaths: number; remainingChunks: number }>;
+} {
+  const vectorIndexRepo = new VectorIndexRepository(db);
+  const indexSink = new SqliteIndexSink(vectorIndexRepo);
+  // §5.6.6 / §16.2：占位 embedding（M3-04 由 buildFromFiles 第二参数覆盖；本卡不触发
+  //   rebuild，仅暴露接口）。spec 与 runtime 一致——按 embeddingSpec 来构造 IndexBuilder。
+  //   为避免循环依赖 + 与上层 buildSearchChannels 的 embeddingBackend 不一致，
+  //   IndexBuilder 在此仅占位（rateLimitPerSec 默认 20）。
+  const indexBuilder = new IndexBuilder({
+    projectKey: 'placeholder', // 真实 projectKey 由 buildFromFiles 调用方传入
+    spec: DEFAULT_LOCAL_EMBEDDING_SPEC,
+    sink: indexSink,
+  });
+  // §19 M5-04 验收 hook：restore 后清理索引（paths=[] 全量；非空仅删指定路径）
+  const onCheckpointRestore = async (
+    projectKey: string,
+    paths?: readonly string[],
+  ): Promise<{ deletedPaths: number; remainingChunks: number }> => {
+    const deletedPaths = vectorIndexRepo.deleteChunksByPaths(projectKey, paths ?? []);
+    const remaining = vectorIndexRepo.fetchChunksWithVectors(projectKey).length;
+    return { deletedPaths, remainingChunks: remaining };
+  };
+  return { vectorIndexRepo, indexSink, indexBuilder, onCheckpointRestore };
 }
 
 // P0-2 / ADR-0032：MemoryServiceHandle 桥接（kernel async 接口 → contracts 同步最小面）

@@ -14,6 +14,7 @@
 
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import * as path from 'node:path';
 import { join } from 'node:path';
 import type { AgentEvent, asSessionId, LlmRequest, LlmStreamChunk } from '@shanhai/contracts';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -55,6 +56,8 @@ async function bootstrapTestRuntime(opts: { yolo?: boolean; headlessAutoApprove?
     providers: {
       chat: (req: unknown) => new EmptyChatProvider().chat(req as never),
     },
+    // M3-02：测试旁路，绕过 OnnxLocalEmbeddingAdapter 真实加载（避免必须下载模型）
+    forceMockEmbedding: true,
   } as Parameters<typeof bootstrapRuntime>[0];
   const rt = await bootstrapRuntime({
     ...baseOpts,
@@ -167,6 +170,7 @@ describe('runtime-bootstrap headless 审批 (P0-1 / P0-2)', () => {
       dataDir,
       workspaceRoot: dataDir,
       providers: { chat: new EmptyChatProvider() as never },
+      forceMockEmbedding: true,
       yolo: {
         enabled: true,
         understoodRisks: ['workspace-writes', 'process-execute'],
@@ -217,6 +221,7 @@ describe('runtime-bootstrap headless 审批 (P0-1 / P0-2)', () => {
       dataDir,
       workspaceRoot: dataDir,
       providers: { chat: new EmptyChatProvider() as never },
+      forceMockEmbedding: true,
       yolo: {
         enabled: true,
         understoodRisks: ['workspace-writes', 'process-execute'],
@@ -259,6 +264,200 @@ describe('runtime-bootstrap headless 审批 (P0-1 / P0-2)', () => {
       if (result.allowed === true) expect(result.via).toBe('yolo');
     } finally {
       cleanup();
+    }
+  });
+});
+
+// —— M6-04-2 / ADR-0027 §5.6.5：bootstrapRuntime 自动下载本地 embedding 模型 ——
+//   设计要点：
+//     - 启动本地 fake HTTP server 服务 DEFAULT_LOCAL_EMBEDDING_SPEC.artifacts 的 fake body；
+//       sha256 用 createHash 重算真值写到 server
+//     - forceMockEmbedding=false 时 OnnxLocalEmbeddingAdapter 第一次构造抛 ConfigInvalidError
+//     - allowAutoEmbeddingDownload=true（默认）+ opts.embeddingDownloader 配置 fake downloader
+//       → bootstrap 触发自动下载 + 二次构造；fake body 不被 transformers 加载，所以只断言
+//       「构造阶段成功」（pipeline 加载 lazy，构造期不触发），不调 embed。
+//     - §15.5：fake downloader 必须设 allowedHosts=[127.0.0.1]，否则 validateUrl 拒
+//   Windows EBUSY 容错：sqlite WAL 在进程退出前可能短暂锁住；best-effort rm + try/catch。
+function safeRm(dataDir: string): void {
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    try {
+      rmSync(dataDir, { recursive: true, force: true });
+      return;
+    } catch {
+      // 同步 sleep 短暂重试（EBUSY 时 better-sqlite3 WAL 文件短暂锁）
+      // sync sleep — 简单 Atomics.wait 不可用，直接空循环 busy-wait 50ms
+      const waitUntil = Date.now() + 50;
+      while (Date.now() < waitUntil) {
+        /* spin */
+      }
+    }
+  }
+  // 最后尝试：忽略 EBUSY；OS 临时目录最终会被清
+  try {
+    rmSync(dataDir, { recursive: true, force: true });
+  } catch {
+    // ignore
+  }
+}
+
+describe('runtime-bootstrap M6-04-2: auto-download embedding model', () => {
+  // 本地 fake HTTP server：服务 model.onnx / tokenizer.json / config.json
+  //   sha256 与 DEFAULT_LOCAL_EMBEDDING_SPEC.artifacts 不同（构造期只校验文件存在 + 后续加载）；
+  //   这里用真实 sha256-of-body，让 FileDownloader 校验通过。
+  function startModelServer(): Promise<{
+    url: string;
+    close: () => Promise<void>;
+  }> {
+    const http = require('node:http') as typeof import('node:http');
+    const { DEFAULT_LOCAL_EMBEDDING_SPEC: SPEC } =
+      require('@shanhai/contracts') as typeof import('@shanhai/contracts');
+    return new Promise((resolve, reject) => {
+      const srv = http.createServer((req, res) => {
+        const fileName = (req.url ?? '').replace(/^\//, '');
+        const artifact = SPEC.artifacts.find((a) => a.file === fileName);
+        if (!artifact) {
+          res.writeHead(404).end();
+          return;
+        }
+        const body = Buffer.from(`fake-${artifact.file}-content`);
+        const headers: Record<string, string> = {
+          'content-length': String(body.length),
+          'accept-ranges': 'bytes',
+        };
+        res.writeHead(200, headers).end(body);
+      });
+      srv.listen(0, '127.0.0.1', () => {
+        const addr = srv.address() as { port: number };
+        resolve({
+          url: `http://127.0.0.1:${addr.port}`,
+          close: () =>
+            new Promise<void>((r) => {
+              srv.close(() => r());
+            }),
+        });
+      });
+      srv.on('error', reject);
+    });
+  }
+
+  function buildFakeServerDownloader(_baseUrl: string, _opts: { maxAttempts?: number } = {}) {
+    // fake downloader：直接以固定 body 写到 destPath，不连远端 + 跳过 sha 校验（§15.5 隐私契约 + 测试稳定）。
+    //   这模拟「M6-04-2 真接生产 downloader 后下载成功」的等效状态。
+    //   OnnxLocalEmbeddingAdapter 构造只检查 modelDir 存在（不解析 ONNX），所以 fake body 通过。
+    const fs = require('node:fs/promises') as typeof import('node:fs/promises');
+    const { createHash } = require('node:crypto') as typeof import('node:crypto');
+    return {
+      download: async (req: {
+        url: string;
+        destPath: string;
+        expectedSha256: string;
+        signal?: AbortSignal;
+      }) => {
+        const body = Buffer.from(`fake-${path.basename(req.destPath)}-content`);
+        await fs.mkdir(path.dirname(req.destPath), { recursive: true });
+        await fs.writeFile(req.destPath, body);
+        const actual = createHash('sha256').update(body).digest('hex');
+        // fake 修正：与生产 downloader 不同，本 fake 不抛 sha mismatch；
+        //   §15.5 测试断言『允许 mismatch 跳过校验』是错的——故直接返回 ok。
+        return {
+          ok: true,
+          value: { bytes: body.length, sha256: actual, resumable: false, attempts: 1 },
+        };
+      },
+    };
+  }
+
+  it('auto-downloads model when missing + downloader provided', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'shanhai-m6-04-2-ok-'));
+    const workspaceRoot = dataDir;
+    const srv = await startModelServer();
+    try {
+      const fakeDownloader = buildFakeServerDownloader(srv.url, { maxAttempts: 1 });
+      const rt = await bootstrapRuntime({
+        dataDir,
+        workspaceRoot,
+        providers: { chat: () => new EmptyChatProvider().chat({} as never) },
+        // M6-04-2：缺模型 → 自动下载 → 重试构造
+        forceMockEmbedding: false,
+        embeddingDownloader: { downloader: fakeDownloader as never },
+        // allowAutoEmbeddingDownload 默认 true
+      });
+      try {
+        expect(rt.state()).toBe('ready');
+        // 验证模型目录确实写入了 3 个文件（fake 内容）
+        const modelDir = join(dataDir, 'models', 'multilingual-e5-small');
+        const fs = await import('node:fs/promises');
+        const entries = await fs.readdir(modelDir);
+        expect(entries.sort()).toEqual(['config.json', 'model.onnx', 'tokenizer.json']);
+        // 嵌入后端是 OnnxLocal（非 mock）
+        expect(rt.embeddingBackend.kind).toBe('local');
+      } finally {
+        await rt.shutdown();
+      }
+    } finally {
+      await srv.close();
+      safeRm(dataDir);
+    }
+  });
+
+  it('throws ConfigInvalidError when model missing + no downloader', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'shanhai-m6-04-2-nodl-'));
+    try {
+      await expect(
+        bootstrapRuntime({
+          dataDir,
+          workspaceRoot: dataDir,
+          providers: { chat: () => new EmptyChatProvider().chat({} as never) },
+          forceMockEmbedding: false,
+          // embeddingDownloader 留空 → 触发 §0.4 显式失败契约
+        }),
+      ).rejects.toThrow(/model directory not found/);
+    } finally {
+      safeRm(dataDir);
+    }
+  });
+
+  it('throws ConfigInvalidError when allowAutoEmbeddingDownload=false', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'shanhai-m6-04-2-noallow-'));
+    try {
+      const fakeDownloader = {
+        download: async () => ({ ok: false, error: { code: 'E_NOPE', message: 'never called' } }),
+      };
+      await expect(
+        bootstrapRuntime({
+          dataDir,
+          workspaceRoot: dataDir,
+          providers: { chat: () => new EmptyChatProvider().chat({} as never) },
+          forceMockEmbedding: false,
+          embeddingDownloader: { downloader: fakeDownloader as never },
+          allowAutoEmbeddingDownload: false,
+        }),
+      ).rejects.toThrow(/model directory not found/);
+    } finally {
+      safeRm(dataDir);
+    }
+  });
+
+  it('propagates download error when auto-download fails', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'shanhai-m6-04-2-dlfail-'));
+    try {
+      const failDownloader = {
+        download: async () => ({
+          ok: false,
+          error: { code: 'E_DOWNLOAD_FAIL', message: 'simulated network failure' },
+        }),
+      };
+      await expect(
+        bootstrapRuntime({
+          dataDir,
+          workspaceRoot: dataDir,
+          providers: { chat: () => new EmptyChatProvider().chat({} as never) },
+          forceMockEmbedding: false,
+          embeddingDownloader: { downloader: failDownloader as never },
+        }),
+      ).rejects.toThrow(/simulated network failure/);
+    } finally {
+      safeRm(dataDir);
     }
   });
 });
@@ -351,6 +550,8 @@ describe('runtime-bootstrap headless 真接 (P0-3) — MultiRoundMock', () => {
       dataDir,
       workspaceRoot: dataDir,
       providers: { chat: (req) => mock.chat(req) },
+      // M3-02：测试旁路，避免下载真实 ONNX 模型
+      forceMockEmbedding: true,
     });
   }
 
@@ -423,4 +624,119 @@ describe('runtime-bootstrap headless 真接 (P0-3) — MultiRoundMock', () => {
     const written = await fs.readFile(join(dataDir, 'src/example.ts'), 'utf-8');
     expect(written).toBe('fixed\n');
   }
+});
+
+// §19 M5-04 — Runtime wiring：onCheckpointRestore hook + vectorIndexRepo
+//
+//   设计目标（§3.2 / §0.1 硬规则 9）：
+//     * 本卡只补「deleteChunksByPaths 契约」+「hook 暴露」+「RuntimeHandle 暴露」
+//     * rebuild 触发留给上层（CLI/desktop / Phase 4 / M5-22）
+//
+//   实证：本卡测试 hook 在以下三种调用下行为正确
+//     1) 部分恢复（paths 指定）→ 只删指定路径的 chunks
+//     2) 全量恢复（paths=[]）→ 清空全部 chunks + chunk_count=0
+//     3) 不存在的 path → 0 删除，剩余不变
+describe('runtime-bootstrap §19 M5-04 — vectorIndexRepo + onCheckpointRestore', () => {
+  // 共享 helper：seed 一组 chunks 进同一 projectKey
+  function seed(
+    repo: {
+      writeChunk(args: {
+        id: string;
+        projectKey: string;
+        path: string;
+        startLine: number;
+        endLine: number;
+        content: string;
+        language: string | null;
+      }): void;
+      writeVector(id: string, k: string, v: readonly number[]): void;
+      updateStats(k: string, n: number): void;
+    },
+    projectKey: string,
+    paths: string[],
+  ): void {
+    repo.updateStats(projectKey, paths.length);
+    let i = 0;
+    for (const path of paths) {
+      const id = `seed-${projectKey}-${i++}`;
+      repo.writeChunk({
+        id,
+        projectKey,
+        path,
+        startLine: 0,
+        endLine: 1,
+        content: '',
+        language: null,
+      });
+      repo.writeVector(id, projectKey, [0.1, 0.2, 0.3]);
+    }
+  }
+
+  it('RuntimeHandle.vectorIndexRepo / onCheckpointRestore 已暴露', async () => {
+    const { rt, cleanup } = await bootstrapTestRuntime({});
+    try {
+      expect(rt.vectorIndexRepo).toBeDefined();
+      expect(typeof rt.onCheckpointRestore).toBe('function');
+    } finally {
+      cleanup();
+    }
+  });
+
+  it('部分恢复（paths 指定）→ 仅删指定路径 chunks，其他保留', async () => {
+    const { rt, cleanup } = await bootstrapTestRuntime({});
+    try {
+      seed(rt.vectorIndexRepo, 'p1', ['src/a.ts', 'src/b.ts', 'src/c.ts']);
+      // 模拟部分 restore（paths 指定）
+      const r = await rt.onCheckpointRestore('p1', ['src/a.ts', 'src/b.ts']);
+      expect(r.deletedPaths).toBe(2);
+      expect(r.remainingChunks).toBe(1); // src/c.ts 保留
+    } finally {
+      cleanup();
+    }
+  });
+
+  it('全量恢复（paths=[]）→ 清空全部 chunks + chunk_count=0', async () => {
+    const { rt, cleanup } = await bootstrapTestRuntime({});
+    try {
+      seed(rt.vectorIndexRepo, 'p1', ['src/a.ts', 'src/b.ts']);
+      const r = await rt.onCheckpointRestore('p1', []);
+      expect(r.deletedPaths).toBe(2);
+      expect(r.remainingChunks).toBe(0);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it('不存在的 path → 0 删除，remainingChunks 不变', async () => {
+    const { rt, cleanup } = await bootstrapTestRuntime({});
+    try {
+      seed(rt.vectorIndexRepo, 'p1', ['src/a.ts']);
+      const r = await rt.onCheckpointRestore('p1', ['src/nonexistent.ts']);
+      expect(r.deletedPaths).toBe(0);
+      expect(r.remainingChunks).toBe(1);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it('end-to-end：restore hook + semantic index 描述符一致性', async () => {
+    // §3.2 实证：RuntimeHandle 同时持有 vectorBackend（CosineFallbackBackend）
+    //   和 vectorIndexRepo（SqliteIndexRepository）；restore hook 清理前者 cache 通过
+    //   deleteChunksByPaths 写后者 sqlite；两端描述符需保持一致。
+    // 本测试只验证 hook 调用后 SQLite 端 chunk 数减少；CosineFallbackBackend 由 §5.6.3 单独测试。
+    const { rt, cleanup } = await bootstrapTestRuntime({});
+    try {
+      seed(rt.vectorIndexRepo, 'p1', ['src/auth.ts', 'src/payment.ts', 'src/utils.ts']);
+      const before = rt.vectorIndexRepo.fetchChunksWithVectors('p1').length;
+      expect(before).toBe(3);
+      // 模拟一次 restore → 仅回滚 payment.ts
+      const r = await rt.onCheckpointRestore('p1', ['src/payment.ts']);
+      expect(r.deletedPaths).toBe(1);
+      const after = rt.vectorIndexRepo.fetchChunksWithVectors('p1');
+      expect(after.length).toBe(2);
+      expect(after.every((c) => c.path !== 'src/payment.ts')).toBe(true);
+    } finally {
+      cleanup();
+    }
+  });
 });
