@@ -28,6 +28,7 @@ import type {
 } from '@shanhai/contracts';
 import {
   EMPTY_RUN_USAGE,
+  estimateMessagesTokens,
   newMessageId,
   newRunId,
   newToolCallId,
@@ -71,6 +72,14 @@ export type AssembleContextFn = (
   opts?: { messageLog?: ReadonlyArray<LlmMessage> },
 ) => PromptBuildInput | Promise<PromptBuildInput>;
 
+// J-3 / ADR-0033 §2 L3.1 / L3.2：上下文溢出默认值。
+//   windowTokens 120000 与 gpt-4o 128k 窗口对齐；truncationRatio 0.8
+//   对齐 §6.8 BudgetGovernor 的 downgradeThreshold；keepRecentTurns=8
+//   与 TruncationPolicy hybrid 默认 softTurns 一致。
+const DEFAULT_WINDOW_TOKENS = 120000;
+const DEFAULT_TRUNCATION_RATIO = 0.8;
+const DEFAULT_KEEP_RECENT_TURNS = 8;
+
 export interface OrchestratorDeps {
   eventStore: EventStore;
   tools: ReadonlyMap<string, Tool>;
@@ -99,6 +108,15 @@ export interface OrchestratorDeps {
   // J-1 / ADR-0033 · L1.4：StageDetector + LoopGuard（可选；未注入时 stage='explore' + nudges=[]）
   stageDetector?: StageDetector;
   loopGuard?: LoopGuard;
+  // J-3 / ADR-0033 · L3.1 / L3.2：上下文溢出保护。
+  //   - windowTokens：LLM 上下文窗口（tokens）；未注入时默认 120000（与 gpt-4o 对齐）
+  //   - truncationRatio：messageLog tokens / windowTokens 超过此比例触发截断；
+  //     默认 0.8（§6.8 BudgetGovernor 的 downgradeThreshold）
+  //   - keepRecentTurns：sliding_window 保留最近 N 轮；默认 8（每轮 2 条消息）
+  //   触发后 emit 'context.compacted' 事件（与 §6.6 同语义）。
+  windowTokens?: number;
+  truncationRatio?: number;
+  keepRecentTurns?: number;
   chat(req: LlmRequest): AsyncIterable<LlmStreamChunk>;
   now: () => IsoTimestamp;
   stateOf(sessionId: SessionId): Promise<OrchestratorState>;
@@ -261,6 +279,14 @@ export class Orchestrator {
     while (!signal.aborted) {
       const startMs = Date.now();
       const toolCalls: ToolCallDraft[] = [];
+
+      // J-3 / ADR-0033 · L3.1 / L3.2：每轮 chat 前 token 估算 + 截断。
+      //   入口：messageLog token 估算（用 contracts.estimateMessagesTokens）
+      //   触发：tokens > windowTokens * truncationRatio → sliding_window 截断
+      //   出口：emit context.compacted 事件 + 把新 messageLog 回写（OpenAI 序列
+      //   valid，tool 永远紧跟 assistant(tool_calls)）。
+      //   注意：首轮（input.history）通常不会超阈值；后续累积触发。
+      messageLog = this.maybeTruncateMessageLog(sessionId, runId, messageLog);
 
       // J-DIAG / ADR-0033 §1：用阶段标签包住 assembleLlmRequest，定位真接 LLM
       //   失败在「assemble」段还是「chat」段。两段 stack 形态差异巨大：
@@ -494,6 +520,32 @@ export class Orchestrator {
   // - 文本与 tool_calls 同时存在时，content + tool_calls 都填，OpenAI 兼容
   // - 仅文本：只填 content
   // - 仅 tool_calls：content 为空字符串，OpenAI 接受
+  // J-3 / ADR-0033 · L3.1 / L3.2：每轮 chat 前 token 估算 + 截断决策。
+  //   估算超过 windowTokens * truncationRatio 时调 truncateLlmMessages 滑窗
+  //   保留首条 user + 最近 N 轮。emit context.compacted 事件让 trace 可见。
+  //   返回新数组（runLoop messageLog 重新赋值），未触发返回原引用。
+  private maybeTruncateMessageLog(
+    sessionId: SessionId,
+    runId: RunId,
+    log: LlmMessage[],
+  ): LlmMessage[] {
+    const windowTokens = this.deps.windowTokens ?? DEFAULT_WINDOW_TOKENS;
+    const ratio = this.deps.truncationRatio ?? DEFAULT_TRUNCATION_RATIO;
+    const keepRecentTurns = this.deps.keepRecentTurns ?? DEFAULT_KEEP_RECENT_TURNS;
+    const tokens = estimateMessagesTokens(log);
+    if (tokens <= windowTokens * ratio) return log;
+    const truncated = truncateLlmMessages(log, keepRecentTurns);
+    if (truncated.length === log.length) return log;
+    this.emit(sessionId, {
+      kind: 'context.compacted',
+      runId,
+      fromTokens: tokens,
+      toTokens: estimateMessagesTokens(truncated),
+      level: 1,
+    });
+    return truncated;
+  }
+
   private buildAssistantLlmMessage(
     fullText: string,
     toolCalls: ReadonlyArray<{ id: ToolCallId; name: string; args: unknown }>,
@@ -839,12 +891,16 @@ export class Orchestrator {
     //   - failed/denied：返回错误消息，让模型下一轮知道该工具这次没成功（OpenAI
     //     / Anthropic 都建议把工具失败回灌 LLM，便于自行调整）
     if (payload.kind === 'inline') {
-      return payload.text;
+      // J-3 / ADR-0033 §2 L3.5：工具结果 > 8KB 截断 + 注脚。
+      //   避免巨型 read_file / grep 结果占满上下文窗口。
+      return truncateToolResultText(payload.text);
     }
     if (payload.kind === 'externalized') {
       const preview =
         payload.preview.length > 500 ? `${payload.preview.slice(0, 500)}…` : payload.preview;
-      return `[artifact ${payload.artifactId}] ${payload.summary}\n${preview}`;
+      return truncateToolResultText(
+        `[artifact ${payload.artifactId}] ${payload.summary}\n${preview}`,
+      );
     }
     return null;
   }
@@ -981,6 +1037,68 @@ const EXPLICIT_INTENT_PATTERNS = [
 //   - role 透传
 //   - content 字符串 → 单 text part；tool_calls 序列化为「[tool_use name]」前缀
 //   - tool result（role:'tool', toolCallId）→ 单 text part（OpenAI 格式约定）
+// J-3 / ADR-0033 §2 L3.1 / L3.2：LlmMessage[] 截断（保留首条 user + 最近 N 轮）。
+//   入口：messageLog token 估算超过 windowTokens * ratioThreshold。
+//   出口：返回截断后的新 log（OpenAI tool_use/tool_result 配对保持完整）。
+//   简化版 §6.5 sliding_window：head=首条 user（任务目标），tail=最近
+//   `keepRecentTurns * 2` 条消息。从末尾倒着累积，遇 role:'tool' 把其
+//   触发的 assistant(tool_calls) 一起保留；遇 assistant(无 tool_calls)
+//   单独保留。OpenAI sequence valid（tool 永远紧跟 assistant(tool_calls)）。
+function truncateLlmMessages(
+  log: ReadonlyArray<LlmMessage>,
+  keepRecentTurns: number,
+): LlmMessage[] {
+  if (log.length === 0) return [];
+  const firstUserIdx = log.findIndex((m) => m.role === 'user');
+  const head: LlmMessage[] = firstUserIdx >= 0 ? [log[firstUserIdx] as LlmMessage] : [];
+  const tailCapacity = Math.max(0, keepRecentTurns * 2);
+  const startIdx = firstUserIdx + 1;
+  const candidate = log.slice(startIdx);
+  const tail = candidate.slice(Math.max(0, candidate.length - tailCapacity));
+
+  // 校验 tail 起始若是 role:'tool'，必须把其触发的 assistant(tool_calls) 也带上
+  // （从 startIdx 往左回溯最多 keepRecentTurns * 2 步找到那个 assistant）。
+  const finalTail = ensureToolPairPrefixed(log, startIdx, tail);
+
+  const combined = [...head, ...finalTail];
+  if (combined.length === log.length) return [...log];
+  return combined;
+}
+
+// ensureToolPairPrefixed：若 tail[0] 是 role:'tool'，从 log[tailStartIdx..] 反向
+//   查找最近的 assistant(tool_calls)，把它插到 tail 头部以维持 OpenAI 序列。
+function ensureToolPairPrefixed(
+  log: ReadonlyArray<LlmMessage>,
+  startIdx: number,
+  tail: LlmMessage[],
+): LlmMessage[] {
+  if (tail.length === 0) return tail;
+  const first = tail[0];
+  if (!first || first.role !== 'tool') return tail;
+  // 反向在 [0, startIdx) 范围内找最近的 assistant(tool_calls)
+  for (let i = startIdx - 1; i >= 0; i -= 1) {
+    const m = log[i];
+    if (!m) continue;
+    if (m.role === 'assistant' && m.toolCalls && m.toolCalls.length > 0) {
+      return [m, ...tail];
+    }
+  }
+  return tail;
+}
+
+// J-3 / ADR-0033 §2 L3.5：工具结果截断标记（> 8KB 截断 + 注脚）。
+//   避免巨型 read_file 结果占满上下文。文本超过 maxBytes 则按 bytesPerToken
+//   估算 token 截断 + 标 truncation marker。
+const TOOL_RESULT_MAX_BYTES = 8 * 1024;
+const TOOL_RESULT_TRUNCATION_MARKER =
+  '\n\n…[truncated at {BYTES} bytes; use offset/limit to read more]';
+
+function truncateToolResultText(text: string): string {
+  if (text.length <= TOOL_RESULT_MAX_BYTES) return text;
+  const truncated = text.slice(0, TOOL_RESULT_MAX_BYTES);
+  return `${truncated}${TOOL_RESULT_TRUNCATION_MARKER.replace('{BYTES}', String(text.length))}`;
+}
+
 // J-2.8 / ADR-0033 §2 L2.8：把 usage chunk 落 usage_record（best-effort）。
 //   之前此分支缺失 → UsageRepository 永远为 0 → GlobalCostCap 形同虚设，
 //   与 §19 M5-19 承诺冲突。本卡补 addRecord（失败不阻塞 run，telemetry 后续补）。

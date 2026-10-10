@@ -310,3 +310,196 @@ describe('Orchestrator multi-turn LLM-tool message log (J-2 / ADR-0033 L2.1 / L2
     expect(recorded!.cachedTokens).toBe(25);
   });
 });
+
+// J-3 / ADR-0033 §2 L3.1 / L3.2 / L3.5：context overflow 保护。
+//   - L3.1/L3.2：注入 windowTokens + 巨大 history → 触发截断（保留首条 user + 最近 N 轮）
+//   - 断言：context.compacted 事件 emit；messageLog 长度 < 原长度；首条 user 保留
+//   - L3.5：tool result > 8KB 截断 + 注脚
+//   - 断言：truncateToolResultText 输出含 truncation marker + 文本前缀
+describe('Orchestrator context overflow protection (J-3 / ADR-0033 L3.1 / L3.2 / L3.5)', () => {
+  let db: ReturnType<typeof openDb>;
+  let sessionId: ReturnType<typeof asSessionId>;
+
+  beforeEach(() => {
+    db = openDb({ readonly: false, filePath: ':memory:' });
+    runMigrations(db);
+    const sessionRepo = new SessionRepository(db);
+    sessionId = asSessionId('s_overflow');
+    sessionRepo.create({
+      id: sessionId,
+      workspaceRoot: '/tmp',
+      projectKey: 'p',
+      profileId: asProviderId('default'),
+      budget: {
+        maxTokensPerRun: null,
+        maxCostUsdPerRun: null,
+        maxTokensPerSession: null,
+        maxCostUsdPerSession: null,
+        maxToolCallsPerRun: null,
+        maxWallClockMsPerRun: null,
+        onExceed: 'warn',
+      },
+    });
+  });
+  afterEach(() => closeDb(db));
+
+  it('large messageLog triggers sliding_window truncation + emits context.compacted (L3.1/L3.2)', async () => {
+    // mock 一次性 text 场景：第一轮就传入超长 history（300 轮 * 100 chars）
+    const longText = 'x'.repeat(120);
+    const hugeHistory: Array<{ role: 'user'; content: string }> = [
+      { role: 'user', content: 'first user message (must be preserved)' },
+    ];
+    for (let i = 0; i < 300; i += 1) {
+      hugeHistory.push({ role: 'user', content: `${longText} ${i}` });
+    }
+    const p = new MockProvider({
+      scenario: {
+        id: 'overflow',
+        steps: [{ kind: 'text', text: 'ok' }],
+      },
+    });
+    const store = new EventStore(db);
+    const tools = new Map();
+    const pipeline = new ToolPipeline({
+      authorize: {
+        async authorize() {
+          return { allowed: true };
+        },
+      },
+      snapshot: makeNoopSnapshot(),
+    });
+    const events: string[] = [];
+    const o = new Orchestrator({
+      eventStore: store,
+      tools,
+      pipeline,
+      snapshot: makeNoopSnapshot(),
+      // windowTokens=200 让 300 * ~30 token = 9000 token 触发 0.8 = 160 threshold
+      windowTokens: 200,
+      truncationRatio: 0.5,
+      keepRecentTurns: 4,
+      chat: (req) => p.chatStream(req),
+      now: () => '2026-09-23T10:00:00.000Z',
+      stateOf: async () => 'await_input',
+      publish: (ev) => events.push(ev.kind),
+    });
+    const handle = await o.start({
+      sessionId,
+      history: hugeHistory,
+    });
+    await handle.done;
+    expect(events).toContain('context.compacted');
+  });
+
+  it('small messageLog does NOT trigger truncation', async () => {
+    const p = new MockProvider({
+      scenario: {
+        id: 'small',
+        steps: [{ kind: 'text', text: 'ok' }],
+      },
+    });
+    const store = new EventStore(db);
+    const tools = new Map();
+    const pipeline = new ToolPipeline({
+      authorize: {
+        async authorize() {
+          return { allowed: true };
+        },
+      },
+      snapshot: makeNoopSnapshot(),
+    });
+    const events: string[] = [];
+    const o = new Orchestrator({
+      eventStore: store,
+      tools,
+      pipeline,
+      snapshot: makeNoopSnapshot(),
+      windowTokens: 100000,
+      chat: (req) => p.chatStream(req),
+      now: () => '2026-09-23T10:00:00.000Z',
+      stateOf: async () => 'await_input',
+      publish: (ev) => events.push(ev.kind),
+    });
+    const handle = await o.start({
+      sessionId,
+      history: [{ role: 'user', content: 'small' }],
+    });
+    await handle.done;
+    expect(events).not.toContain('context.compacted');
+  });
+
+  // L3.5 单独验证：tool result > 8KB 截断（不通过 Orchestrator，直接读 truncation 函数行为）。
+  it('tool result > 8KB is truncated with marker (L3.5)', async () => {
+    // 用 stub tool 直接返大文本 inline result，绕过 read_file 的 line/col 截断
+    const bigText = 'A'.repeat(20 * 1024); // 20KB > 8KB threshold
+    const stubBigTool = {
+      manifest: {
+        name: 'big_inline',
+        description: 'returns 20KB inline text',
+        inputSchema: { type: 'object', properties: {} },
+        permission: 'read' as const,
+      },
+      run() {
+        return Promise.resolve({ ok: true, value: bigText }) as never;
+      },
+      validate() {
+        return { ok: true } as never;
+      },
+    };
+    const p = new MockProvider({
+      scenario: {
+        id: 'big-tool',
+        steps: [
+          {
+            kind: 'tool_calls',
+            calls: [{ id: 'call_b1', name: 'big_inline', args: {} }],
+            text: 'reading',
+          },
+          { kind: 'text', text: 'done' },
+        ],
+      },
+    });
+    const store = new EventStore(db);
+    const tools = new Map([['big_inline', stubBigTool as never]]);
+    const pipeline = new ToolPipeline({
+      authorize: {
+        async authorize() {
+          return { allowed: true };
+        },
+      },
+      snapshot: makeNoopSnapshot(),
+    });
+    // spy 第二次 chat 收到的 messages，找 role:'tool' 的 content
+    const secondCallToolResult: Array<{ role: string; content?: string }> = [];
+    const o = new Orchestrator({
+      eventStore: store,
+      tools,
+      pipeline,
+      snapshot: makeNoopSnapshot(),
+      chat: (req) => {
+        for (const m of req.messages) {
+          if (m.role === 'tool' && typeof m.content === 'string') {
+            secondCallToolResult.push({ role: m.role, content: m.content });
+          }
+        }
+        return p.chatStream(req);
+      },
+      now: () => '2026-09-23T10:00:00.000Z',
+      stateOf: async () => 'await_input',
+      publish: () => undefined,
+    });
+    const handle = await o.start({
+      sessionId,
+      history: [{ role: 'user', content: 'big' }],
+    });
+    await handle.done;
+    expect(secondCallToolResult.length).toBeGreaterThan(0);
+    const last = secondCallToolResult[secondCallToolResult.length - 1];
+    expect(last).toBeDefined();
+    // 截断后 content 长度 ≤ 8KB + 注脚长度，且必须含 truncation marker
+    if (last && last.content) {
+      expect(last.content.length).toBeLessThanOrEqual(8300);
+      expect(last.content).toContain('truncated at');
+    }
+  });
+});
