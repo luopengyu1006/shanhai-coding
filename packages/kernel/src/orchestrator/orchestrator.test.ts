@@ -218,7 +218,9 @@ describe('Orchestrator multi-turn LLM-tool message log (J-2 / ADR-0033 L2.1 / L2
     }>;
     const last = secondCallMessages[secondCallMessages.length - 1];
     expect(last).toBeDefined();
+    // biome-ignore lint/style/noNonNullAssertion: 测试断言，前一行已 toBeDefined 守门
     expect(last!.role).toBe('tool');
+    // biome-ignore lint/style/noNonNullAssertion: 测试断言，前一行已 toBeDefined 守门
     expect(last!.toolCallId).toBe('call_r1');
 
     // 在 role:'tool' 之前必须有 assistant(tool_calls) 消息
@@ -305,8 +307,11 @@ describe('Orchestrator multi-turn LLM-tool message log (J-2 / ADR-0033 L2.1 / L2
     const handle = await o.start({ sessionId });
     await handle.done;
     expect(recorded).not.toBeNull();
+    // biome-ignore lint/style/noNonNullAssertion: 测试断言，前一行已 not.toBeNull 守门
     expect(recorded!.promptTokens).toBe(100);
+    // biome-ignore lint/style/noNonNullAssertion: 测试断言，前一行已 not.toBeNull 守门
     expect(recorded!.completionTokens).toBe(50);
+    // biome-ignore lint/style/noNonNullAssertion: 测试断言，前一行已 not.toBeNull 守门
     expect(recorded!.cachedTokens).toBe(25);
   });
 });
@@ -497,7 +502,7 @@ describe('Orchestrator context overflow protection (J-3 / ADR-0033 L3.1 / L3.2 /
     const last = secondCallToolResult[secondCallToolResult.length - 1];
     expect(last).toBeDefined();
     // 截断后 content 长度 ≤ 8KB + 注脚长度，且必须含 truncation marker
-    if (last && last.content) {
+    if (last?.content) {
       expect(last.content.length).toBeLessThanOrEqual(8300);
       expect(last.content).toContain('truncated at');
     }

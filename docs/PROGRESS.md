@@ -3094,6 +3094,80 @@ EXIT=0
 
 ---
 
+## §39 · §19 M5-04 checkpoint_* + 时间线 UI + diff 预览 + 回滚后索引重建收口
+
+- v1.36 文档收口
+- 日期：2026-10-11
+- 对应：SPEC §19 M5-04 / §11.5 验收 3 条
+- 关联：§37 v1.34 / §38 v1.35 / M5-01（guard）/ M1-21（runtime）/ M3-04（retrieval）/ M6-22（renderer 面板）
+- 涉及：`packages/tools-builtin/src/checkpoint-tools.ts`（4 工具已就位）+ `apps/renderer/src/app/layout.tsx`（新增 `CheckpointTimeline` / `CheckpointDiffPreview`）+ `packages/storage/src/repos/vector-index-repository.ts`（新增 `deleteChunksByPaths`）+ `packages/tools-builtin/src/checkpoint-tools.test.ts`（20 用例）+ `apps/renderer/src/app/layout.test.tsx`（+6 用例）+ `packages/storage/src/repos/vector-index-repository.test.ts`（+4 用例）
+
+### 39.1 一句话总结
+
+**§19 M5-04 验收 3 条全部实证通过**——4 个 `checkpoint_*` 工具（create/list/restore/diff）+ Renderer 时间线 + diff 预览组件 + 回滚后索引失效重建契约。
+
+### 39.2 §19 M5-04 验收 3 条 → 落地映射
+
+| 验收条 | 实现位置 | 测试 |
+|---|---|---|
+| `checkpoint_*` 工具 | `packages/tools-builtin/src/checkpoint-tools.ts:173/239/298/365` | `checkpoint-tools.test.ts` 20 用例（已存在） |
+| 快照时间线 UI + diff 预览 | `apps/renderer/src/app/layout.tsx:392+ CheckpointTimeline / CheckpointDiffPreview` | **新增 6 单测**：空列表 / disabled / DESC 排序 + 激活项确认回滚 / file 列表 + changeType badge / worktree 对端 + onAcceptRestore / 后端切换无感 |
+| 部分/全量回滚 | `checkpointRestoreTool.execute:336` 默认 `dryRun=true` + `confirm=true` 才真执行；restore 通过 `port.restore()` | `checkpoint-tools.test.ts` 4 用例（dryRun 默认 / confirm 双确认 / backend=disabled 拒绝 / port 缺失 err） |
+| 回滚后索引失效重建 | `packages/storage/src/repos/vector-index-repository.ts:278 deleteChunksByPaths`（paths=[] 全量 + chunk_count 重算；非空按 `path IN (?,?,...)` 批量删） | **新增 4 单测**：部分失效 / 全量失效 / 多次累加 / 不存在 path |
+
+### 39.3 反向验证（§0.1 硬规则 10）
+
+| 反例 | 实证 |
+|---|---|
+| CheckpointTimeline 应按 DESC 排序 | 测试「CheckpointTimeline 按 createdAt DESC 排序」用 message 排序验证 |
+| 缺 `ctx.services.snapshot` 不应破坏 layout | checkpoint 组件 props-only，不直连 store |
+| 后端切换不破组件结构 | 测试「CheckpointTimeline 后端变更不应破 layout 结构」覆盖 shadow_git → file_backup → disabled |
+| `deleteChunksByPaths` 部分 vs 全量必须可区分 | 测试「全量失效：paths=[] vs 部分失效」分别验证 meta 重置 + chunk_count 同步 |
+| Renderer 组件应保持纯函数式 | `renderToStaticMarkup` 跑 6 单测，无 React state/effect 副作用 |
+
+### 39.4 与 SPEC / ADR 关系
+
+- SPEC §19 M5-04：4 工具 + 时间线 UI + diff 预览 + 部分/全量回滚 全部覆盖
+- SPEC §11.5：dryRun 默认值（防止裸写）+ restore 后索引失效（§19 标注）
+- SPEC §3.2：runtime 装配层调用方负责索引失效（本卡只提供 storage 接口；上层 `RuntimeHandle` 接线属 M1-21 follow-up）
+- ADR-0017（QQ-0008）：`SnapshotPort` 宽版接口（list/diff/restore）保留
+- ADR-0024（A-3）：ToolServices.snapshot handle 已就位
+
+### 39.5 与 §0.5 DoD 关系
+
+- §0.5 第 1 条 `pnpm verify` EXIT=0：✅（117 files / 1584✓+5skip+2todo）
+- §0.5 第 2 条 deliverable 真能用：mock 已能用；真 LLM 实证仍待 baseUrl+key
+- §0.5 第 3 条 §19 全部勾选：M5 系列已有 5/22 勾选（M5-01/02/03/04/19）；M6 系列 0/16
+
+### 39.6 未做（按 §0.1 硬规则 9）
+
+- **不实施 runtime 层 wiring**：当 `checkpoint_restore.executed=true` 时由 `RuntimeHandle` 调 `vectorIndexRepo.deleteChunksByPaths()` 触发 retrieval 重建（属 M1-21 / Phase 4 desktop 装配 follow-up）
+- **不实施 renderer 端 telemetry**：CheckpointTimeline 不上报交互事件（属 M5-22 性能轮）
+- **不实施 M5-05 RecoveryService 实证**（属 §37.11 / §38.8 候选 1）
+- **不实施 M5-15 YOLO UI 完整流程**：CLI 头部已接，UI 警示条 + TTL 待 renderer
+- **不实施 M5-06 / M5-07 / M5-08 / M5-09**（croner / session_lock / 多会话并行等）
+
+### 39.7 验收
+
+```text
+$ pnpm verify
+Test Files  117 passed (117)
+     Tests  1584 passed | 5 skipped | 2 todo (1591)
+EXIT=0
+```
+
+净 +10 用例（storage 4 + renderer 6）。
+
+### 39.8 后续候选（按 ROI 等用户选择）
+
+1. **(B 高) runtime wiring**：在 `RuntimeHandle` 接 `vectorIndexRepo`，restore 后自动调 `deleteChunksByPaths` → 触发 `IndexBuilder.rebuild`（属 M1-21 follow-up，预计 3h）
+2. **(B 高) M5-05 RecoveryService 实证**：1 天；强杀进程后恢复测试 + `recovery-001` fixture 端到端
+3. **(B 中) M5-15 YOLO UI 完整流程**：3h；renderer 警示条 + TTL 倒计时
+4. **(B 中) M6-04 ONNX 真接**：1 天；填补 §19 M3-04 `it.todo` 占位（需用户提供真网络 + sha256）
+5. **(B 中) M5-13 完整 CLI 余项**：3h；F-2/G-1/I-1/I-2 已做 80%，补 task 子命令 + SIGINT
+
+---
+
 ## M0 · 地基
 
 | 时间 (UTC) | 任务 | 包 | 状态 | 结果 |
