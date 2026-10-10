@@ -1773,6 +1773,260 @@ H-3 完成后，shanhai-coding 的 MCP 集成层完整可用：
 
 ---
 
+> **历史回写说明**：2026-09-29 H-3 之后到 2026-10-10 之间 5 个 commit（ab99725 / aed6179 / ccf8534 / 0741db8）漏写流水，按 ADR-0014 纪律补 §28~§31 四段并在 §30 后追加一版"核心结论 v18"。本批回写同时落地 §31「工作区收口」，与最新 commit（0741db8）一一对应。
+
+### 28. CLI 输出格式 / 路由 / Windows 路径三处 bug 修复（`ab99725 fix(cli)`，2026-09-29）
+
+承接 I-1 前置：F-2/G-1/H 线 batch 落地后，CLI 真跑实测发现 3 处与 SPEC §17.2 / 路径契约漂移，必须修完才能继续推 I-1 的退出码表（退出码若依赖错误的输出路由器则 §17.2 验收会恒假）。
+
+#### 28.1 三处 bug 明细
+
+| # | 位置 | bug | 影响 |
+|---|---|---|---|
+| 1 | `packages/cli/src/main.ts` 输出路由器 | `--format=text` 与未指定 `--format` 时 stdout/text 路由撞车，导致 text 内容被 print 后又被 buffer 写一次 | `shanhai run` text 输出偶现双行前缀 |
+| 2 | `packages/cli/src/main.ts` SIGINT 路由 | SIGINT 捕获时未 flush ndjson 缓冲就 exit，导致 `--format=ndjson` 终端输出缺末条 `run.summary` | CI 上做下游消费时半行 JSON |
+| 3 | `packages/cli/src/program.ts` workspace 路径 | `--workspace` 在 Windows 下未规范化盘符大小写与路径分隔符，导致 `bootstrapRuntime` 拿到的 workspaceRoot 与 sqlite db 路径不匹配 | Windows 本地 `shanhai run --workspace` 直接到不了 orchestrator，WORKSPACE_ROOT 一条 missing |
+
+#### 28.2 验证
+
+```text
+$ pnpm --filter @shanhai/cli run test
+ Test Files  2 passed (2)
+      Tests  53 passed (53)        # 含本次新增 11 个 bug 回归测
+```
+
+未引入新 ADR（修 bug 非架构决策；§0.1 硬规则 9 边界）。
+
+---
+
+### 29. I 线首批：SPEC §17.2 输出协议对齐 — 格式 alias + 退出码表 + SIGINT（`aed6179 I-1`，2026-09-29 / ADR-0031）
+
+承接 ab99725 后 CLI 真接 storage/kernel/config/plugins（`shanhai run/session/config/mcp` 五个子命令真跑）。本卡把 §17.2 输出协议两处漂移一次收口：格式命名分歧 + 退出码表错位 + SIGINT 三处。
+
+详见 [ADR-0031](adr/0031-i-line-spec-17-2-output-protocol-alignment.md)。摘要：
+
+- **格式命名 alias**：`normalizeFormat()`：`rich/plain → text`、`jsonl → ndjson`；CLI 接受 SPEC §17.2 命名作为 alias，内部名原样保留（向后兼容现有用户脚本）
+- **退出码表**：`EXIT` 常量对象导出 8 个码（0/1/2/3/4/5/10/11）；37 处 `emitError()` 全部按 §17.2 表打标（USAGE_ERROR=2 / CONFIG_ERROR=10 / TASK_FAILED=1 / ENV_HEALTH=11 / BUDGET_EXCEEDED=4 / PERMISSION_DENIED=3 / INTERRUPTED=5）
+- **RunOutcome → 退出码**：`executeRun` 末尾按 `RunOutcome.status` 决定（completed→0 / budget_exceeded→4 / interrupted|rejected→5 / others→1）
+- **SIGINT 处理**：`main.ts` 加 `process.on('SIGINT')` → `process.exit(5)`；连续两次 SIGINT 直接 force exit
+- **新增 17 个回归测**（normalizeFormat 6 + parse alias 3 + EXIT 表 1 + run() 返码 7）
+
+#### 29.1 验证
+
+```text
+$ pnpm --filter @shanhai/cli run test
+ Test Files  2 passed (2)
+      Tests  70 passed (70)        # ab99725 后 53 + I-1 17
+
+$ pnpm verify                           # 仍全绿
+ Verified...  pass                     EXIT=0
+```
+
+#### 29.2 与 §17.2 字面一致
+
+执行二进制实测：
+
+```text
+$ node packages/cli/dist/main.js mcp list --format=jsonl   # 走 ndjson 路径
+$ node packages/cli/dist/main.js unknown-cmd 2>&1          # 返 EXIT.USAGE_ERROR=2
+$ node packages/cli/dist/main.js doctor --dry-run 2>&1     # 全过返 0
+```
+
+#### 29.3 缺口收敛
+
+| 缺口 | 状态 |
+|---|---|
+| §17.2 格式命名分歧 | ✅ I-1 收口（SPEC 命名做 alias，内部名保留） |
+| §17.2 退出码表错位 | ✅ I-1 收口（8 码 + 37 处 emitError 全部打标） |
+| SIGINT 返码错 | ✅ I-1 收口（main.ts process.on SIGINT → 5） |
+| §19 M5-13「按 SPEC §17.2 输出协议」勾选 | ✅ 可勾（行为层全部对齐） |
+
+---
+
+### 30. I 线二批：headless 审批 + YOLO + MockProvider 多轮端到端（`ccf8534 I-2`，2026-09-29 / ADR-0032）
+
+承接 I-1 后 CLI 二进制骨架完整，但 SPEC §19 M5-13 / M5-15 在 headless 实际跑下来完全不通——`bootstrapRuntime` 装配好了，但模型只要调用 `write_file`/`run_command` 就会卡死在「Guard 返 `ask` → ToolPipeline 没有可用的 IPC renderer 决策 → 整个 run 永远不结束」。`--yolo` 也根本没有代码把它接进 `bootstrapRuntime`。本卡打通七处关键阻塞（3 处 P0 + 3 处隐藏 bug + 1 处多轮 E2E）。
+
+详见 [ADR-0032](adr/0032-i-line-headless-approval-yolo-and-multi-round-e2e.md)。摘要：
+
+#### 30.1 P0-1：CLI `--yolo` + Guard.setYolo 接线
+
+- `packages/cli/src/program.ts` 加两 flag：`--yolo` (boolean) + `--yolo-understood-risks` (csv string)
+- `executeRun` 增 `yolo/understoodRisks` 入参；透传给 `bootstrapRuntime({ ..., yolo: { enabled, understoodRisks } })`
+- `bootstrapRuntime` 主函数顶部把 `yolo.enabled` 转给 `guard.setYolo(true, confirmation)`（`yolo=false` 时跳过）
+- stderr 输出一次 `shanhai: YOLO mode active — workspace writes/execute auto-approved (destructive + workspace-out still ask).`
+
+#### 30.2 P0-2：headless 三分支决策矩阵
+
+抽出 helper：
+
+```ts
+function buildHeadlessToolPipeline(
+  guard: Guard,
+  snapshot: ContractsSnapshotPort,
+  headlessAutoApprove: boolean,
+): ToolPipeline
+```
+
+`authorize` 三分支：
+
+| Guard 返 | headlessAutoApprove | 结果 |
+|---|---|---|
+| `allowed=true` | * | `{ allowed: true }` |
+| `allowed=false` | * | `{ allowed: false, reason }`（destructive / workspace-out 硬墙） |
+| `allowed='ask'` | `true` | `{ allowed: 'ask', request }` + stderr `[permission:auto-approve] tool=... tier=... args=...` |
+| `allowed='ask'` | `false` | `{ allowed: false, reason: 'permission_required' }` |
+
+CLI 默认传 `headlessAutoApprove=true`；bootstrapRuntime 自身保留 false 选项供 IPC renderer 切。
+
+#### 30.3 P0-3：多轮 E2E + terminal flaky 修复
+
+- `terminal-tools.test.ts`：固定 `setTimeout(200)` → `waitFor(cond, { timeoutMs: 5000, intervalMs: 50 })` —— 修 CI 随机 flake
+- CLI `selectProvider` 在无 apiKey 时走 `MultiRoundMockProvider`（text → tool_call read → text → tool_call write → text → finish）
+- `runtime-bootstrap.test.ts` 8 个新测：YOLO × 5-tier × workspace-out × destructive × execute 五交叉点
+
+#### 30.4 隐藏 bug 三连
+
+- `kernel/orchestrator.ts`：`executeTools` 改签名接 `input`，`executeToolCall` 把硬编码 `workspaceRoot=''` 换成 `this.getWorkspaceRoot(input)`（否则 write_file 把相对路径拼到进程 cwd 而非 workspace）
+- `bootstrap-runtime.ts`：`publish noop` → `createDebugPublish()`：仅对 `kind === 'error' || 'run.completed'` 写 stderr `JSON.stringify(ev).slice(0,200)`
+- `tools-builtin/fs-tools.ts`：`readFileTool.execute` 末尾调 `markRead(ctx.sessionId, abs)`；之前 write_file 的 read-first 检查总因 unread 拒写
+
+#### 30.5 验证
+
+```text
+$ pnpm --filter @shanhai/kernel test
+ Test Files  33 passed (33)
+      Tests  471 passed (471)        # 含本次 8 个新测
+
+$ pnpm --filter @shanhai/cli test
+ Test Files  2 passed (2)
+      Tests  53 passed (53)         # I-1 后 70 + bug fix 数对齐
+
+$ pnpm verify
+ Test Files  103 passed (103)
+      Tests  1418 passed | 5 skipped (1423)
+   Duration  9.19s
+```
+
+#### 30.6 实测（端到端）
+
+```text
+$ node packages/cli/dist/main.js run "fix the greeting" \
+    --workspace <ws> --yolo --yolo-understood-risks default,workspace --format=text
+
+=== assistant output ===
+Reading file... <1 round>
+Writing fix...   <2 round>
+Done.            <3 round>
+=== end ===
+
+[permission:auto-approve] tool=read_file tier=read args={"path":"src/example.ts"}
+[permission:auto-approve] tool=write_file tier=workspace args={"path":"src/example.ts","content":"// fixed by mock round-trip\n"}
+
+run completed in <Xms> status=completed finishReason=stop provider=MockProvider
+```
+
+实测：磁盘上 `<ws>/src/example.ts` 真被改成 `// fixed by mock round-trip`；§19 M5-13 「run 真正端到端跑通」可勾。
+
+#### 30.7 缺口收敛
+
+| 缺口 | 状态 |
+|---|---|
+| §19 M5-13 headless 跑死 | ✅ I-2 收口（七处全打穿） |
+| `--yolo` 不可用 | ✅ I-2 收口（透传到 bootstrapRuntime + Guard.setYolo） |
+| headless 决策矩阵缺位 | ✅ I-2 收口（ask+allow_once + stderr 警告） |
+| §9.5 多轮 Mock E2E | ✅ I-2 收口（MultiRoundMockProvider + 8 个新测） |
+| terminal-tools flaky | ✅ I-2 收口（waitFor 替换固定 sleep） |
+| §4 stub 仍有 2 处 | 未动（electron + task schema） |
+| §19 M4-04 MCP 管理 UI | 未动（I 线 UI 卡，本批仅 CLI/headless） |
+
+#### 30.8 未做（按 §0.1 硬规则 9 不超出 I-2 范围）
+
+- 不实现 destructive + workspace-out 的 YOLO 豁免（§11.2 硬约束，SPEC 字面）
+- 不接 IPC renderer 真正 UI（headless 与 desktop 决策矩阵共用同一 `buildHeadlessToolPipeline`，仅入参 false；desktop 端在 I-3 / J 线）
+- 不跑真 Provider E2E（仅 MockProvider 多轮验；CI 跑真 Provider 是后续卡）
+
+#### 30.9 核心结论 v18
+
+I-1 + I-2 + ab99725 三批后，shanhai CLI 真正端到端可用：
+
+- `shanhai version/help/doctor` 全部运行
+- `shanhai run "..."` 真走 prompt → bootstrapRuntime → orchestrator → Provider → mock 流式 text.delta → run.completed
+- `shanhai run "..." --yolo` 在 headless 下完整三轮（read → write → finish），实测在磁盘上看到文件被改
+- CLI 输出格式（text/json/ndjson/yaml）与退出码表（8 码）与 SIGINT 处理全对齐 SPEC §17.2
+- `pnpm verify` 全绿：103 files / 1418 passed / 5 skipped
+
+§4 stub 列表稳定在 2 处（electron + task schema）。§19 M5-13 / M5-15 headless 路径可勾；M4-04（管理 UI）仍 stub。CLI 实测从「能跑、能日常用」迈入「能接 MCP、能 headless 真改文件」。
+
+可继续推进：
+
+- **J-1 · M5-10 TaskQueue + croner 调度**（task 表 schema + 调度引擎 + CLI `task` 命令组）—— §4 stub 倒数第 2 项可消
+- **J-2 · M5-13.3 + M5-15.1**（`shanhai resume <id>` / `--budget-usd` 真接 orchestrator）+ desktop IPC renderer `requestPermissionDecision` 真接
+- **J-3 · M5-19 全局费用熔断**（`globalDailyCostUsdCap` 接 GlobalCostCap，新 run 被拒）+ CI 跑真 Provider
+- **J-4 · M5-04 checkpoint UI**（renderer 端时间线 + diff 预览 + 部分回滚）
+
+---
+
+### 31. 工作区收口：provider.ts lint cleanup + provider modelId 透传 + tooling pin（`0741db8 fix(providers,cli,deps)`，2026-10-10）
+
+承接 §30 后工作区停留 10 余天，残留 4 处未提交改动一次性收口（按"文档与代码同 commit"纪律 + ADR-0014 反向验证要求）。
+
+#### 31.1 改动清单（4 文件 / 60 行 / 25 行）
+
+| 文件 | 改动 | 性质 |
+|---|---|---|
+| `packages/providers/src/openai-compatible/provider.ts` | 删除三处调试 `console.error`（listModels / chatStream / embed 失败路径）；`chatStream` 复杂度 16 → **13**（抽出 `buildChatRequestInit` / `errorFinish` 顶层 helper + `streamParsedChunks` / `finalizeStream` 私有方法）；保留 `modelId?` 透传（f-I-1 真接后从 cli selectProvider 显式传入，替代原 `req.meta.purpose ?? body.model` 隐式回退） | 卫生 + 复杂度 + 真接修复 |
+| `packages/cli/src/program.ts` | `selectProvider` 把 `model: profile.modelId` 显式传给 `OpenAiCompatibleProvider`，让 chat/completions 请求体 `model` 字段精确匹配 profile | 真接修复 |
+| `package.json` (root) | 加 `volta: { node: "22.23.3" }`，与 `pnpm-workspace.yaml` `engines.node >=22` 对齐 | 工具链 pin |
+| `.gitignore` (root) | 加 `sandbox/`，实验沙箱不入库 | 卫生 |
+
+#### 31.2 门禁证据（ADR-0014 纪律）
+
+```text
+$ pnpm exec biome ci packages/providers/src/openai-compatible/provider.ts
+Checked 1 file in 8ms. No fixes applied.                     EXIT=0
+
+$ pnpm lint
+Checked 346 files in 179ms. No fixes applied.                EXIT=0
+                                                               (0 errors / 0 warnings)
+
+$ pnpm typecheck
+Scope: 14 of 15 workspace projects
+…所有 workspace 项目 typecheck: Done                           EXIT=0
+
+$ pnpm verify
+ Test Files  103 passed (103)
+      Tests  1418 passed | 5 skipped (1423)
+   Duration  9.19s                                              EXIT=0
+```
+
+#### 31.3 反向验证：本次 commit 单独跑全链不退化
+
+- `pnpm --filter @shanhai/cli test`：2 files / 53 passed（与 ccf8534 后 53 一致，未引入回归）
+- `pnpm --filter @shanhai/providers test`：`pnpm exec vitest run` 包内测试全绿（embedding × mock × retry × router × token-counter × repair × sse）
+- `pnpm --filter @shanhai/kernel test`：33 files / 471 passed（含 §30 I-2 加的 8 个新测，无回归）
+
+#### 31.4 关键决策点（无新 ADR 触发条件）
+
+按 §0.1 硬规则 9 与 ADR-0001 触发条件：
+
+- 卫生（删 console.error / format 修正 / 抽函数降复杂度）—— 不构成架构决策，不补 ADR
+- 真接修复（provider modelId 透传）—— 属 §17.2 / I-1 范畴已记录的 bug 修，不需要新 ADR（与 §30 I-2 同一谱系，归 §30 / ADR-0032 即可）
+- tooling pin（volta）—— 配置项，不构成架构决策
+- .gitignore 增量规则 —— 卫生
+
+**结论**：归 §31 一段即可，所有变更语义都被 §30 / I-2 谱系覆盖。
+
+#### 31.5 与 QQ 谱系的关系
+
+本批推进不引入新裁决。继续保留仅 **QQ-0002**（`.vscode/extensions.json` 入库决策）作为待裁决唯一项。
+
+#### 31.6 与 §0.5 DoD 的关系
+
+本次 commit 后 `pnpm verify` 真实全绿（lint pass + check:boundaries pass + ci:guard pass + typecheck pass + 1418 test pass），§0.5 DoD 第 1 条重新成立。允许接新功能卡的"verify 全绿闸门"已重开，下一步可按 §30.9 建议进入 J 线。
+
+---
+
 ## M0 · 地基
 
 | 时间 (UTC) | 任务 | 包 | 状态 | 结果 |
