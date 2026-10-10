@@ -21,6 +21,7 @@ import {
 
 export interface OpenAiCompatibleProviderOptions {
   config: ProviderConfig;
+  modelId?: string;
   fetchImpl?: typeof fetch;
 }
 
@@ -28,6 +29,8 @@ interface StreamTiming {
   ttftMs: number;
   firstDelta: boolean;
 }
+
+const DEFAULT_MODEL = 'default';
 
 class SseLineBuffer {
   private buffer = '';
@@ -50,10 +53,9 @@ function isParsableLine(line: string): boolean {
   return line.startsWith('data:') || line.startsWith('event:') || line.length > 0;
 }
 
-function buildChatRequestBody(req: LlmRequest): OpenAiChatRequestBody {
-  const body = buildOpenAiChatBody(req, '', req.tools);
-  body.model = req.meta.purpose ?? body.model;
-  if (body.model.length === 0) body.model = 'default';
+function buildChatRequestBody(req: LlmRequest, modelId: string): OpenAiChatRequestBody {
+  const body = buildOpenAiChatBody(req, modelId, req.tools);
+  if (body.model.length === 0) body.model = DEFAULT_MODEL;
   return body;
 }
 
@@ -75,15 +77,34 @@ function shouldEmitToolCallsFinish(toolCallCount: number, finishReason: string |
   return toolCallCount > 0 && (finishReason == null || finishReason === 'stop');
 }
 
+function buildChatRequestInit(
+  config: ProviderConfig,
+  body: OpenAiChatRequestBody,
+  signal: AbortSignal | undefined,
+): RequestInit {
+  return {
+    method: 'POST',
+    headers: jsonHeaders(config),
+    body: JSON.stringify(body),
+    ...(signal ? { signal } : {}),
+  };
+}
+
+function errorFinish(status: number): LlmStreamChunk {
+  return { type: 'finish', finishReason: classifyHttpError(status) satisfies FinishReason };
+}
+
 export class OpenAiCompatibleProvider implements ModelProvider {
   readonly id: ProviderConfig['id'];
   readonly kind = 'openai_compatible' as const;
   private readonly config: ProviderConfig;
+  private readonly modelId: string;
   private readonly fetchImpl: typeof fetch;
 
   constructor(opts: OpenAiCompatibleProviderOptions) {
     this.id = opts.config.id;
     this.config = opts.config;
+    this.modelId = opts.modelId ?? '';
     this.fetchImpl = opts.fetchImpl ?? ((u, init) => undiciFetch(String(u), init));
   }
 
@@ -112,28 +133,33 @@ export class OpenAiCompatibleProvider implements ModelProvider {
 
   async *chatStream(req: LlmRequest): AsyncIterable<LlmStreamChunk> {
     const url = `${this.config.baseUrl.replace(/\/$/, '')}/v1/chat/completions`;
-    const body = buildChatRequestBody(req);
+    const body = buildChatRequestBody(req, this.modelId);
     const startMs = Date.now();
-    const timing: StreamTiming = { ttftMs: 0, firstDelta: true };
 
-    const res = await this.fetchImpl(url, {
-      method: 'POST',
-      headers: jsonHeaders(this.config),
-      body: JSON.stringify(body),
-      ...(req.signal ? { signal: req.signal } : {}),
-    });
+    const res = await this.fetchImpl(url, buildChatRequestInit(this.config, body, req.signal));
     if (!res.ok || res.body == null) {
-      yield {
-        type: 'finish',
-        finishReason: classifyHttpError(res.status) satisfies FinishReason,
-      };
+      yield errorFinish(res.status);
       return;
     }
 
+    yield* this.streamParsedChunks(res.body, startMs);
+    yield* this.finalizeStream(this.createSseState(), body.model, startMs);
+  }
+
+  private createSseState(): SseAccumulatorState {
+    return createSseState();
+  }
+
+  private async *streamParsedChunks(
+    body: ReadableStream<Uint8Array>,
+    startMs: number,
+  ): AsyncGenerator<LlmStreamChunk> {
+    const timing: StreamTiming = { ttftMs: 0, firstDelta: true };
     const state = createSseState();
     const decoder = new TextDecoder();
     const lineBuffer = new SseLineBuffer();
-    const reader = res.body.getReader();
+    const reader = body.getReader();
+
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
@@ -144,16 +170,14 @@ export class OpenAiCompatibleProvider implements ModelProvider {
         }
       }
     }
-
-    yield* this.finalizeStream(state, body.model, timing, startMs);
   }
 
   private *finalizeStream(
     state: SseAccumulatorState,
     model: string,
-    timing: StreamTiming,
     startMs: number,
   ): Generator<LlmStreamChunk> {
+    const timing: StreamTiming = { ttftMs: 0, firstDelta: true };
     const finalized = finalizeAccumulator(state, model, this.id);
     for (const c of finalized.chunks) {
       yield withUsageTiming(c, timing.ttftMs, startMs);
@@ -168,11 +192,13 @@ export class OpenAiCompatibleProvider implements ModelProvider {
       const res = await this.fetchImpl(`${this.config.baseUrl.replace(/\/$/, '')}/v1/models`, {
         method: 'GET',
       });
+      const ok = res.ok;
       return {
-        ok: res.ok,
+        ok,
         latencyMs: 0,
-        consecutiveFailures: res.ok ? 0 : 1,
+        consecutiveFailures: ok ? 0 : 1,
         circuitState: 'closed',
+        ...(ok ? {} : { lastError: `${res.status} ${res.statusText}` }),
       };
     } catch (e) {
       return {
@@ -196,7 +222,9 @@ export class OpenAiCompatibleProvider implements ModelProvider {
         ...(req.dimensions ? { dimensions: req.dimensions } : {}),
       }),
     });
-    if (!res.ok) throw new Error(`embed failed: ${res.status}`);
+    if (!res.ok) {
+      throw new Error(`embed failed: ${res.status}`);
+    }
     const json = (await res.json()) as { data: Array<{ embedding: number[] }> };
     return json.data.map((d) => d.embedding);
   }
@@ -234,8 +262,9 @@ function classifyHttpError(status: number): FinishReason {
 }
 
 async function undiciFetch(url: string, init: RequestInit | undefined): Promise<Response> {
+  const method = (init?.method as string | undefined) ?? 'GET';
   const res = await request(url, {
-    method: ((init?.method as string | undefined) ?? 'GET') as 'GET',
+    method: method as 'GET' | 'POST' | 'PUT' | 'DELETE' | 'PATCH' | 'HEAD' | 'OPTIONS',
     headers: normalizeHeaders(init?.headers),
     ...(init?.body != null ? { body: init.body as string } : {}),
   });

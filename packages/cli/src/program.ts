@@ -397,7 +397,7 @@ function selectProvider(profile: ProfileConfig): { provider: ModelProviderLike; 
     updatedAt: new Date().toISOString() as never,
   };
   return {
-    provider: new OpenAiCompatibleProvider({ config: cfg }),
+    provider: new OpenAiCompatibleProvider({ config: cfg, modelId: model }),
     source: `${baseUrl} model=${model}`,
   };
 }
