@@ -84,6 +84,7 @@ import {
   ToolRegistry,
   WorkingMemoryService,
 } from '../index.ts';
+import { loadProjectKnowledge } from '../prompt/project-knowledge-loader.ts';
 
 export type RuntimeState = 'init' | 'boot' | 'ready' | 'shutdown' | 'exited';
 
@@ -260,8 +261,9 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
     publish: createDebugPublish(),
     // J-1 / ADR-0033 · L0.4：assembleContext 闭包从 sessionRepo / toolRegistry /
     //   memoryService / workingRepo 收集真数据喂 PromptBuilder；
-    //   memories / projectKnowledge / workingMemory / activeSkill / loopGuardNudges /
-    //   stage 在 L1.x（6 张子卡）实装前先空字符串 + 默认值，确保最小可行
+    //   memories / workingMemory / activeSkill / loopGuardNudges / stage
+    //   在 L1.x 子卡按真实顺序落地前先空字符串 + 默认值，确保最小可行。
+    //   L1.1：projectKnowledge 已实装（AGENTS.md + .shanhai/rules/*.md + package.json）。
     assembleContext: buildAssembleContext({
       sessionRepo,
       toolRegistry,
@@ -729,10 +731,11 @@ function buildAssembleContext(opts: {
       session,
       now,
       tools: opts.toolRegistry.all().map((t) => t.manifest),
-      // L1.1 projectKnowledge loader 待实装，留空
+      // L1.1 projectKnowledge loader 已实装（AGENTS.md + .shanhai/rules/*.md + package.json）
+      //   预算由 loader 内部 enforce（12000 chars cap + 8000 chars cut for AGENTS/Agent）
       memories: { renderedBlock: '' },
-      // L1.1 projectKnowledge loader 待实装，留空
-      projectKnowledge: { renderedBlock: '' },
+      // L1.1 projectKnowledge loader 已实装
+      projectKnowledge: loadProjectKnowledge({ workspaceRoot: opts.workspaceRoot }),
       // L1.5 workingMemory render helper 待实装，留空
       workingMemory: { renderedBlock: '' },
       history: historyParts,
