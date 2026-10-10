@@ -1,6 +1,11 @@
 import type { Tool, ToolManifest } from '@shanhai/contracts';
 import { describe, expect, it } from 'vitest';
-import { CORE_TOOL_NAMES, makeDefaultCriteria, ToolRegistry } from './tool-registry.ts';
+import {
+  CORE_TOOL_NAMES,
+  makeDefaultCriteria,
+  ToolRegistry,
+  toolsToLlmSchemas,
+} from './tool-registry.ts';
 
 function tool(
   name: string,
@@ -181,5 +186,46 @@ describe('ToolRegistry.select', () => {
     r.register(tool('x', 'read', ['explore']));
     expect(() => r.register(tool('x', 'read', ['explore']))).toThrow();
     expect(() => r.register(tool('x', 'read', ['explore']), { replace: true })).not.toThrow();
+  });
+});
+
+// J-1 / ADR-0033 · L0.3：toolsToLlmSchemas 是 toselectedSchemas 的 export alias，
+//   orchestrator.assembleLlmRequest 必须直接调它。本测试保证导出可用 + 字段形状稳定。
+describe('toolsToLlmSchemas', () => {
+  it('maps Tool[] to LlmToolSchema[] preserving name/description/parameters', () => {
+    const r = buildRegistry();
+    const tools = r.all();
+    const schemas = toolsToLlmSchemas(tools);
+    expect(schemas.length).toBe(tools.length);
+    for (let i = 0; i < tools.length; i += 1) {
+      const t = tools[i] as Tool;
+      const s = schemas[i];
+      expect(s).toBeDefined();
+      expect(s?.name).toBe(t.manifest.name);
+      expect(s?.description).toBe(t.manifest.description);
+      expect(s?.parameters).toBe(t.manifest.inputSchema);
+    }
+  });
+
+  it('returns empty array for empty input', () => {
+    expect(toolsToLlmSchemas([])).toEqual([]);
+  });
+
+  it('every schema has name/description/parameters (LlmToolSchema contract)', () => {
+    const r = buildRegistry();
+    const schemas = toolsToLlmSchemas(r.all());
+    for (const s of schemas) {
+      expect(typeof s.name).toBe('string');
+      expect(s.name.length).toBeGreaterThan(0);
+      expect(typeof s.description).toBe('string');
+      expect(s.parameters).toBeDefined();
+    }
+  });
+
+  it('result ordering matches input tools ordering', () => {
+    const r = buildRegistry();
+    const tools = r.all();
+    const schemas = toolsToLlmSchemas(tools);
+    expect(schemas.map((s) => s.name)).toEqual(tools.map((t) => t.manifest.name));
   });
 });

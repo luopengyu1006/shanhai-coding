@@ -179,6 +179,15 @@ function toselectedSchemas(tools: Tool[]): LlmToolSchema[] {
   }));
 }
 
+// J-1 / ADR-0033 · L0.3：把 toselectedSchemas 从内部 helper 升为 export，
+//   让 orchestrator.assembleLlmRequest 能直接消费 — 之前因 §13.4 死代码纪律
+//   与 §21.4 文档一致性要求被搁置，现在接真 LLM 的 prerequisite 故复活。
+//   注意：保持原顺序与字段形状，让 ToolRegistry.select() 第 130/143/155 行的
+//   内部调用零迁移成本。
+export function toolsToLlmSchemas(tools: Tool[]): LlmToolSchema[] {
+  return toselectedSchemas(tools);
+}
+
 function scoreIntent(
   manifest: ToolManifest,
   intent: string | undefined,
