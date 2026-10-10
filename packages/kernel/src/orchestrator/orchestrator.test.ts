@@ -127,3 +127,104 @@ describe('Orchestrator main loop', () => {
     expect(u.llmCalls).toBe(0);
   });
 });
+
+// J-2 / ADR-0033 · L2.1 / L2.2：多轮回灌测试。
+//   - 第一轮：mock yield tool_calls(read_file) → readFileTool 跑 → role:'tool' push
+//   - 第二轮：mock yield text "done" → finish='stop'
+//   - 关键断言：第二次 chat 调用收到 messages 末尾是 role:'tool' + toolCallId
+//   - 同时验证 messageLog 顺序不变量（assistant(tool_calls) 后面紧跟 role:'tool'）。
+describe('Orchestrator multi-turn LLM-tool message log (J-2 / ADR-0033 L2.1 / L2.2)', () => {
+  let db: ReturnType<typeof openDb>;
+  let sessionId: ReturnType<typeof asSessionId>;
+
+  beforeEach(() => {
+    db = openDb({ readonly: false, filePath: ':memory:' });
+    runMigrations(db);
+    const sessionRepo = new SessionRepository(db);
+    sessionId = asSessionId('s_multiturn');
+    sessionRepo.create({
+      id: sessionId,
+      workspaceRoot: '/tmp',
+      projectKey: 'p',
+      profileId: asProviderId('default'),
+      budget: {
+        maxTokensPerRun: null,
+        maxCostUsdPerRun: null,
+        maxTokensPerSession: null,
+        maxCostUsdPerSession: null,
+        maxToolCallsPerRun: null,
+        maxWallClockMsPerRun: null,
+        onExceed: 'warn',
+      },
+    });
+  });
+  afterEach(() => closeDb(db));
+
+  it('second chat call receives prior assistant(tool_calls) + role:tool messages (L2.1 / L2.2)', async () => {
+    // mock 场景：轮 1 text + tool_call(read_file, path='/tmp/a.txt')
+    //         轮 2 text "all good" + finish=stop
+    const p = new MockProvider({
+      scenario: {
+        id: 'multi',
+        steps: [
+          {
+            kind: 'tool_calls',
+            calls: [{ id: 'call_r1', name: 'read_file', args: { path: '/tmp/a.txt' } }],
+            text: 'reading',
+          },
+          { kind: 'text', text: 'all good' },
+        ],
+      },
+    });
+    const store = new EventStore(db);
+    const tools = new Map([['read_file', readFileTool as never]]);
+    const pipeline = new ToolPipeline({
+      authorize: {
+        async authorize() {
+          return { allowed: true };
+        },
+      },
+      snapshot: makeNoopSnapshot(),
+    });
+    // spy chat: 把每次收到的 LlmRequest.messages 序列记到 recordHistory 中
+    const recordHistory: Array<unknown[]> = [];
+    const o = new Orchestrator({
+      eventStore: store,
+      tools,
+      pipeline,
+      snapshot: makeNoopSnapshot(),
+      chat: (req) => {
+        recordHistory.push(req.messages);
+        return p.chatStream(req);
+      },
+      now: () => '2026-09-23T10:00:00.000Z',
+      stateOf: async () => 'await_input',
+      publish: () => undefined,
+    });
+    const handle = await o.start({
+      sessionId,
+      history: [{ role: 'user', content: '请读 a.txt' }],
+    });
+    await handle.done;
+
+    // 期望 chat 被调 2 次（轮 1 + 轮 2）
+    expect(recordHistory.length).toBeGreaterThanOrEqual(2);
+
+    // 第 2 次 chat 收到 messages 末尾必须是 role:'tool' + toolCallId='call_r1'
+    const secondCallMessages = recordHistory[1] as Array<{
+      role: string;
+      toolCallId?: string;
+      toolCalls?: unknown[];
+    }>;
+    const last = secondCallMessages[secondCallMessages.length - 1];
+    expect(last).toBeDefined();
+    expect(last!.role).toBe('tool');
+    expect(last!.toolCallId).toBe('call_r1');
+
+    // 在 role:'tool' 之前必须有 assistant(tool_calls) 消息
+    const assistant = secondCallMessages.find(
+      (m) => m.role === 'assistant' && Array.isArray(m.toolCalls) && m.toolCalls.length > 0,
+    );
+    expect(assistant).toBeDefined();
+  });
+});

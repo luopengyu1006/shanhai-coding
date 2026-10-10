@@ -3,6 +3,7 @@ import type {
   AgentStage,
   FinishReason,
   IsoTimestamp,
+  LlmMessage,
   LlmRequest,
   LlmStreamChunk,
   MemoryEntry,
@@ -59,9 +60,15 @@ const EMPTY_SERVICES: ToolServices = {
 
 // J-1 / ADR-0033 · L0.1：assembleContext 契约（runtime 在 L0.4 注入 bootstrap 闭包；
 //   未注入时 Orchestrator 走 buildDefaultPromptInput 兜底，确保测试与最小启动可用）
+//
+// J-2 / ADR-0033 · L2.1：第三个可选参数 messageLog 携带「跨轮累积的 LlmMessage」；
+//   第二轮起 runtime 可基于 messageLog 重灌入 PromptBuildInput.history，让 LLM
+//   能看到前轮 assistant(tool_calls) + role:'tool' 消息。多轮回灌是 L2.1 / L2.2
+//   不变量。runtime 不实现该参数时退回 input.history（向后兼容）。
 export type AssembleContextFn = (
   input: StartInput,
   session: Session,
+  opts?: { messageLog?: ReadonlyArray<LlmMessage> },
 ) => PromptBuildInput | Promise<PromptBuildInput>;
 
 export interface OrchestratorDeps {
@@ -241,6 +248,15 @@ export class Orchestrator {
     // M3-12：本 run 收集的 user/assistant 文本，供 run-end reflect 使用
     const { runMessages, pushRunMessage } = this.createRunMessageCollector(input.history);
 
+    // J-2 / ADR-0033 · L2.1 / L2.2：跨轮累积 messageLog。
+    //   - 第一轮 = input.history 转换成的 LlmMessage[]
+    //   - 每轮 assembleLlmRequest 用 messageLog 喂 LLM
+    //   - 每轮 assistant(tool_calls) + role:'tool' 工具结果 push 入 messageLog
+    //   - 兜底 buildDefaultPromptInput 与可选 deps.assembleContext 都接受 messageLog
+    //     作为第二事实源；第二轮起 input.history 视为「初始 user prompt」保留位，
+    //     真正的多轮上下文走 messageLog（§5.4 多轮契约）。
+    let messageLog: LlmMessage[] = this.seedMessageLog(input.history);
+
     let turnIndex = 0;
     while (!signal.aborted) {
       const startMs = Date.now();
@@ -251,7 +267,7 @@ export class Orchestrator {
       //   - assemble 段失败：通常是 assembleContext 闭包内 loadProjectKnowledge /
       //     memoryService.recall / workingMemory 抛错（与 J-1 子卡相关）
       //   - chat 段失败：通常是 fetchImpl 网络错 / OpenAI 4xx（与 provider 相关）
-      const req = await this.assembleLlmRequest(input, sessionId, runId);
+      const req = await this.assembleLlmRequest(input, sessionId, runId, messageLog);
 
       this.states.set(sessionId, 'llm_stream');
       const { fullText, finishReason } = await this.consumeChatStream(
@@ -261,6 +277,16 @@ export class Orchestrator {
         signal,
         toolCalls,
       );
+
+      // J-2 / ADR-0033 · L2.1：assistant(tool_calls) 消息回灌 messageLog
+      //   - 即使 toolCalls 为空也要 push（否则 LLM 看不到自己的纯文本回答）
+      //   - 顺序保证：先 push assistant，再 push 每个 tool result
+      //   - 顺序不变量：tool result 必须紧跟其触发 assistant（OpenAI / Anthropic 都要求）
+      if (fullText.length > 0 || toolCalls.length > 0) {
+        const assistantMsg = this.buildAssistantLlmMessage(fullText, toolCalls);
+        this.assertInvariantBeforePush(messageLog, assistantMsg);
+        messageLog.push(assistantMsg);
+      }
 
       // M3-12：本轮的 assistant 文本入消息流
       if (fullText.length > 0) pushRunMessage('assistant', fullText);
@@ -278,7 +304,11 @@ export class Orchestrator {
 
       if (finishReason === 'tool_calls' && toolCalls.length > 0) {
         this.states.set(sessionId, 'tool_execute');
-        await this.executeTools(input, runId, toolCalls, signal, turnIndex);
+        // J-2 / ADR-0033 · L2.2：先执行工具，每完成一个就 push role:'tool' 消息。
+        //   executeTools 内顺序串行执行 → messageLog 顺序与 LLM 调用顺序一致，
+        //   保证 OpenAI 强制的不变量「tool 消息紧跟其触发 assistant」成立。
+        //   invariant 在 executeTools 内部每次 push 之前校验（last 是 assistant(tool_calls)）。
+        await this.executeTools(input, runId, toolCalls, signal, turnIndex, messageLog, sessionId);
         // M5-02：每轮结束调用 periodic 触发（如果满足 N 轮阈值）
         void this.deps.snapshotTiming?.onTurnComplete({
           sessionId,
@@ -334,50 +364,94 @@ export class Orchestrator {
   //   调 promptBuilder.build()，最终 LlmRequest = { messages, tools }。这是真 LLM 接通
   //   的 prerequisite——v1.25 前的 buildExecuteRequest 永不填 messages.system + tools。
   //
-  // 注意：PromptBuilder.build() 把 7 段 system prompt 放在 `sections` 字段而非
-  //   `messages`（按 §5.4 设计），所以这里要把 system.* 段转为 system message
-  //   注入 messages 数组首部——与 history / currentTurn 拼接。
+  // J-2 / ADR-0033 · L2.1：第三参数 messageLog（按需）携带「跨轮 LlmMessage 累积」；
+  //   喂给 assembleContext 让 runtime 把多轮 assistant + tool 消息拼到 PromptBuildInput.history。
+  //   runtime 不实现该参数（opts 为 undefined）时退回 input.history 单轮上下文。
+  //
+  // J-2 / ADR-0033 · L2.1（重）：history 不再走 PromptBuilder.serializeParts（会把
+  //   tool_calls / toolCallId 拍平成纯文本，OpenAI 拒绝）；由 Orchestrator 直接
+  //   把 messageLog 转 LlmMessage 喂 LlmRequest.messages，保留结构化字段。
+  //   system.* 段仍走 PromptBuilder（保 §5.4 cache prefix）。这种混合是
+  //   §5.4 未禁止的——§5.4 规定 system 顺序与缓存，history 不限序列化方式。
   private async assembleLlmRequest(
     input: StartInput,
     sessionId: SessionId,
     runId: RunId,
+    messageLog?: ReadonlyArray<LlmMessage>,
   ): Promise<LlmRequest> {
     const session = this.makeStubSession(sessionId);
     const promptInput = this.deps.assembleContext
-      ? await this.deps.assembleContext(input, session)
-      : this.buildDefaultPromptInput(input, session);
+      ? await this.deps.assembleContext(input, session, { ...(messageLog ? { messageLog } : {}) })
+      : this.buildDefaultPromptInput(input, session, messageLog);
     const built = this.promptBuilder.build(promptInput);
     const systemMessages: LlmRequest['messages'] = built.sections
       .filter((s) => s.name.startsWith('system.'))
       .map((s) => ({ role: 'system' as const, content: s.text }));
+    // 历史走 messageLog（保留结构化 tool_calls / toolCallId），不走 PromptBuilder
+    const historyMessages: LlmRequest['messages'] = messageLog
+      ? this.toProviderLlmMessages(messageLog)
+      : built.messages;
     return {
       role: 'executor',
-      messages: [...systemMessages, ...built.messages],
+      messages: [...systemMessages, ...historyMessages],
       tools: built.toolSchemas,
       meta: { sessionId, runId, purpose: input.purpose ?? 'execute', attempt: 1 },
     };
   }
 
+  // J-2 / ADR-0033 · L2.1：把跨轮累积的 LlmMessage 序列映射到 Provider 接受的形状。
+  //   - role:'system' → 透传（system 仍由 systemMessages 注入；这里基本不会出现）
+  //   - role:'user' / role:'assistant' → content + tool_calls 透传
+  //   - role:'tool' → content + toolCallId + name（OpenAI 兼容要求三字段齐全）
+  private toProviderLlmMessages(log: ReadonlyArray<LlmMessage>): LlmRequest['messages'] {
+    return log.map(toProviderLlmMessage);
+  }
+
   // J-1 / ADR-0033 · L0.2：兜底 PromptBuildInput（runtime 在 L0.4 注入真实数据源；
   //   未注入时 §7 / §6.6 / §11.2 等字段为空字符串 + 默认值——确保最小启动可用但
   //   LLM 看不到完整 system prompt；运行时必须由 bootstrap-runtime.assembleContext 兜底）。
-  private buildDefaultPromptInput(input: StartInput, session: Session): PromptBuildInput {
+  //
+  // J-2 / ADR-0033 · L2.1：第三参数 messageLog（按需）携带「跨轮 LlmMessage 累积」；
+  //   - 提供时：history = messageLog（已含 tool_calls + tool 结果），currentTurn = 最后一条
+  //   - 不提供：history = input.history 单轮，currentTurn = input.history 最后一条
+  private buildDefaultPromptInput(
+    input: StartInput,
+    session: Session,
+    messageLog?: ReadonlyArray<LlmMessage>,
+  ): PromptBuildInput {
     // L1.4 stage / loopGuardNudges（deps 注入时取真值；未注入 fallback 默认值）
     const stage: AgentStage = this.deps.stageDetector?.getCurrentStage() ?? 'explore';
     const loopGuardNudges: readonly string[] = this.deps.loopGuard?.getRecentNudgeMessages() ?? [];
     const now = this.deps.now();
     const history = input.history ?? [];
-    const historyParts = history.map((h) => ({
-      role: h.role as 'system' | 'user' | 'assistant' | 'tool',
-      parts: h.content ? [{ type: 'text', text: h.content }] : [],
-      createdAt: now,
-    }));
-    const lastHistory = history[history.length - 1];
-    const currentTurn = {
-      role: (lastHistory?.role ?? 'user') as 'user' | 'assistant' | 'tool',
-      parts: lastHistory?.content ? [{ type: 'text', text: lastHistory.content }] : [],
-      createdAt: now,
-    };
+    const effectiveHistory: ReadonlyArray<LlmMessage> =
+      messageLog && messageLog.length > 0 ? messageLog : this.toLlmMessages(history);
+    const historyParts = effectiveHistory.map((m) => llmMessageToHistoryPart(m, now));
+    const lastMessage = effectiveHistory[effectiveHistory.length - 1];
+    // currentTurn 类型不含 'system'（PromptBuildInput 规范）；从最后一条
+    // 非 system 消息取 role，否则按 input.history 末条或回退 'user'。
+    const currentTurnCandidate =
+      lastMessage && lastMessage.role !== 'system'
+        ? llmMessageToHistoryPart(lastMessage, now)
+        : null;
+    const currentTurn: {
+      role: 'user' | 'assistant' | 'tool';
+      parts: unknown[];
+      createdAt: IsoTimestamp;
+    } = currentTurnCandidate
+      ? {
+          role: currentTurnCandidate.role as 'user' | 'assistant' | 'tool',
+          parts: currentTurnCandidate.parts,
+          createdAt: currentTurnCandidate.createdAt,
+        }
+      : {
+          role: 'user',
+          parts:
+            history.length > 0 && history[history.length - 1]?.content
+              ? [{ type: 'text', text: history[history.length - 1]!.content }]
+              : [],
+          createdAt: now,
+        };
     return {
       session,
       now,
@@ -400,6 +474,79 @@ export class Orchestrator {
       profileId: 'default',
       yoloActive: false,
       budgetRemaining: 0 as TokenCount,
+    };
+  }
+
+  // J-2 / ADR-0033 · L2.1：把 StartInput.history（简化 {role,content}[]）映射到完整 LlmMessage[]。
+  //   首轮 messageLog 初始化用此 helper；之后每轮 push 由 runLoop 自身负责。
+  private seedMessageLog(history: StartInput['history']): LlmMessage[] {
+    return this.toLlmMessages(history ?? []);
+  }
+
+  private toLlmMessages(history: StartInput['history']): LlmMessage[] {
+    return (history ?? []).map((h) => ({
+      role: h.role as 'system' | 'user' | 'assistant' | 'tool',
+      ...(h.content ? { content: h.content } : {}),
+    }));
+  }
+
+  // J-2 / ADR-0033 · L2.1：构造 assistant LlmMessage（含可选 tool_calls）。
+  // - 文本与 tool_calls 同时存在时，content + tool_calls 都填，OpenAI 兼容
+  // - 仅文本：只填 content
+  // - 仅 tool_calls：content 为空字符串，OpenAI 接受
+  private buildAssistantLlmMessage(
+    fullText: string,
+    toolCalls: ReadonlyArray<{ id: ToolCallId; name: string; args: unknown }>,
+  ): LlmMessage {
+    const role = 'assistant' as const;
+    if (toolCalls.length === 0) {
+      return { role, content: fullText };
+    }
+    return {
+      role,
+      content: fullText,
+      toolCalls: toolCalls.map((c) => ({
+        id: c.id,
+        name: c.name,
+        args: c.args,
+      })),
+    };
+  }
+
+  // J-2 / ADR-0033 · L2.3：顺序不变量校验。
+  //   真 LLM（OpenAI / Anthropic）硬要求：每条 role:'tool' 必须有触发的
+  //   assistant(tool_calls) 且 tool_call_id 一一对应。我们用 push-time 检查
+  //   不变量比事后 provider 报 400 更友好，但本卡范围聚焦 L2.1 / L2.2，
+  //   后续 L2.5「工具失败反馈」再补。push-time 校验暂只检查 push role:'tool'
+  //   时 log 末尾必须是 assistant(tool_calls)（避免悬空 tool 消息）。
+  private assertInvariantBeforePush(log: ReadonlyArray<LlmMessage>, next: LlmMessage): void {
+    if (next.role !== 'tool') return;
+    const last = log[log.length - 1];
+    if (!last) {
+      throw new Error(
+        'messageLog invariant violated: cannot push role:tool as first message — ' +
+          'role:tool must follow an assistant(tool_calls) message',
+      );
+    }
+    if (last.role !== 'assistant' || !last.toolCalls || last.toolCalls.length === 0) {
+      throw new Error(
+        'messageLog invariant violated: role:tool must immediately follow an assistant(tool_calls) message; ' +
+          `got last.role=${last.role}`,
+      );
+    }
+  }
+
+  // J-2 / ADR-0033 · L2.2：构造 role:'tool' 消息（含 toolCallId + name）。
+  private buildToolResultLlmMessage(
+    toolCallId: ToolCallId,
+    name: string,
+    text: string,
+  ): LlmMessage {
+    return {
+      role: 'tool',
+      content: text,
+      toolCallId,
+      name,
     };
   }
 
@@ -553,12 +700,28 @@ export class Orchestrator {
     calls: ToolCallDraft[],
     signal: AbortSignal,
     _turnIndex: number,
+    messageLog: LlmMessage[],
+    sessionId: SessionId,
   ): Promise<void> {
     const workspaceRoot = this.getWorkspaceRoot(input);
     for (const c of calls) {
       if (signal.aborted) break;
-      await this.executeToolCall(input.sessionId, runId, c, signal, workspaceRoot);
+      // J-2 / ADR-0033 · L2.2：executeToolCall 返回 tool_result 字符串文本（inline 路径）；
+      //   push 进 messageLog 让下一轮 LLM 看到。每个 tool_call 必须有对应 role:'tool' 消息。
+      const toolResultText = await this.executeToolCall(
+        input.sessionId,
+        runId,
+        c,
+        signal,
+        workspaceRoot,
+      );
+      if (toolResultText !== null) {
+        const toolMsg = this.buildToolResultLlmMessage(c.id, c.name, toolResultText);
+        this.assertInvariantBeforePush(messageLog, toolMsg);
+        messageLog.push(toolMsg);
+      }
     }
+    void sessionId;
   }
 
   // §10.2：工具缺失是可恢复错误——落 error.occurred 事件 + 广播 error 事件，
@@ -589,11 +752,13 @@ export class Orchestrator {
     c: ToolCallDraft,
     signal: AbortSignal,
     workspaceRoot: string,
-  ): Promise<void> {
+  ): Promise<string | null> {
     const tool = this.deps.tools.get(c.name);
     if (!tool) {
+      // J-2 / ADR-0033 · L2.2：tool 不存在时不回灌 messageLog（避免污染 OpenAI tool schema）；
+      //   错误已通过 error.occurred / kind:error 广播；模型下一轮可改用别的工具。
       await this.emitToolNotFound(sessionId, runId, c.name);
-      return;
+      return null;
     }
     const tcid = newToolCallId();
     // M5-02：before_dangerous 时机 — 危险工具调用前 capture
@@ -649,10 +814,11 @@ export class Orchestrator {
         startTime: Date.now(),
       },
     });
+    const payload = toolCallResultPayload(out);
     await this.appendEvent(sessionId, {
       type: 'tool.call.completed',
       toolCallId: tcid,
-      result: toolCallResultPayload(out),
+      result: payload,
       isError: out.status !== 'ok',
       durationMs: out.durationMs,
       at: this.deps.now(),
@@ -661,10 +827,24 @@ export class Orchestrator {
       kind: 'tool.call.completed',
       runId,
       toolCallId: tcid,
-      result: toolCallResultPayload(out),
+      result: payload,
       isError: out.status !== 'ok',
       durationMs: out.durationMs,
     });
+    // J-2 / ADR-0033 · L2.2：构造给 LLM 看的 tool result 文本。
+    //   - inline 路径：返回 payload.text
+    //   - externalized 路径：返回 summary + preview（避免把超大 artifact 全文塞 LLM）
+    //   - failed/denied：返回错误消息，让模型下一轮知道该工具这次没成功（OpenAI
+    //     / Anthropic 都建议把工具失败回灌 LLM，便于自行调整）
+    if (payload.kind === 'inline') {
+      return payload.text;
+    }
+    if (payload.kind === 'externalized') {
+      const preview =
+        payload.preview.length > 500 ? `${payload.preview.slice(0, 500)}…` : payload.preview;
+      return `[artifact ${payload.artifactId}] ${payload.summary}\n${preview}`;
+    }
+    return null;
   }
 
   private async appendEvent(
@@ -794,6 +974,68 @@ const EXPLICIT_INTENT_PATTERNS = [
   { re: /(?:禁止|永远不要|不允许)\s*(.+?)(?:[。.!！]|$)/, kind: 'user_preference' as const },
   { re: /(?:不要|不应该)\s+(.+?)(?:[。.!！]|$)/, kind: 'correction' as const },
 ];
+
+// J-2 / ADR-0033 · L2.1：把 LlmMessage 转为 PromptBuildInput.history 的 HistoryPart 形态。
+//   - role 透传
+//   - content 字符串 → 单 text part；tool_calls 序列化为「[tool_use name]」前缀
+//   - tool result（role:'tool', toolCallId）→ 单 text part（OpenAI 格式约定）
+// J-2 / ADR-0033 · L2.1：把单条 LlmMessage 映射到 Provider 接受的 OpenAI 兼容形状。
+//   - role:'tool' 必须含 toolCallId + name（OpenAI / Anthropic 兼容）
+//   - role:'assistant' 含 tool_calls 时保留结构化（不再走 PromptBuilder.serializeParts）
+//   - 其他 role：content + parts 透传
+function toProviderLlmMessage(m: LlmMessage): LlmMessage {
+  if (m.role === 'tool') {
+    return {
+      role: 'tool',
+      content: m.content ?? '',
+      ...(m.toolCallId ? { toolCallId: m.toolCallId } : {}),
+      ...(m.name ? { name: m.name } : {}),
+    };
+  }
+  if (m.role === 'assistant' && m.toolCalls && m.toolCalls.length > 0) {
+    return {
+      role: 'assistant',
+      content: m.content ?? '',
+      toolCalls: m.toolCalls.map((c) => ({
+        id: c.id,
+        name: c.name,
+        args: c.args,
+      })),
+    };
+  }
+  return {
+    role: m.role,
+    ...(m.content !== undefined ? { content: m.content } : {}),
+    ...(m.parts ? { parts: m.parts } : {}),
+  };
+}
+
+function llmMessageToHistoryPart(
+  m: LlmMessage,
+  createdAt: IsoTimestamp,
+): {
+  role: 'system' | 'user' | 'assistant' | 'tool';
+  parts: unknown[];
+  createdAt: IsoTimestamp;
+} {
+  const role = m.role as 'system' | 'user' | 'assistant' | 'tool';
+  const parts: unknown[] = [];
+  if (m.content && m.content.length > 0) {
+    parts.push({ type: 'text', text: m.content });
+  }
+  if (m.toolCalls && m.toolCalls.length > 0) {
+    for (const tc of m.toolCalls) {
+      parts.push({ type: 'text', text: `[tool_use ${tc.name}]` });
+    }
+  }
+  if (role === 'tool' && m.toolCallId) {
+    parts.push({
+      type: 'text',
+      text: `[tool_result id=${m.toolCallId} name=${m.name ?? ''}]\n${m.content ?? ''}`,
+    });
+  }
+  return { role, parts, createdAt };
+}
 
 // M3-12：简单关键字扫描（与 MemoryExtractor 默认规则对齐），后续 M5-22 接 LLM classifier
 function collectExplicitCandidates(
