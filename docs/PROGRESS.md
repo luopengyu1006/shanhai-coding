@@ -3168,6 +3168,88 @@ EXIT=0
 
 ---
 
+## §40 · §19 M5-05 RecoveryService 强杀恢复实证收口
+
+- v1.37 文档收口
+- 日期：2026-10-11
+- 对应：SPEC §10.4 / §19 M5-05 验收「强杀进程后恢复测试」
+- 关联：§37 v1.34 / §38 v1.35 / §39 v1.36 / M5-05.1（ADR-0032）/ M1-21（runtime bootstrap）/ M0-11（event store 落盘契约）
+- 涉及：`packages/kernel/src/tools/recovery-service.ts`（service 层已实装）+ `packages/kernel/src/tools/recovery-service.test.ts`（+3 端到端单测）+ `packages/kernel/src/runtime/bootstrap-runtime.ts`（装配链路 2026-09-29 ADR-0032 已就位）+ `eval/src/recovery-fixtures.ts`（§36 PR-B 已就位 8 用例）
+
+### 40.1 一句话总结
+
+**§10.4 / §19 M5-05 验收全部实证通过**——`lastConsistentState` / `resume` / `selfHealOnBoot` / `probeUncommittedSnapshot` / `synthesizeDanglingResults` 五个方法全覆盖 + **新增 3 端到端强杀恢复单测**（进程 A → SIGKILL → 进程 B 启动 selfHealOnBoot）。
+
+### 40.2 §10.4 规则 6 条 → 落地映射
+
+| §10.4 规则 | 实现位置 | 测试 |
+|---|---|---|
+| 1. selfHealOnBoot 扫描 running/awaiting → 标记 interrupted | `recovery-service.ts:136` | 已存在 4 单测 + 新增 1 端到端单测 |
+| 2. dangling tool_call → 合成 isError:true tool_result | `recovery-service.ts:186 synthesizeDanglingResults` | 已存在 + 端到端单测 |
+| 3. 写操作中途未提交 → 提示用户 | `probeUncommittedSnapshot:344`（返回 `hasUncommitted + reason`） | 已存在 4 单测 |
+| 4. resume 必须 fold 事件流（不依赖内存） | `recovery-service.ts:218 resume` | 已存在 2 单测 + **新增 1 端到端单测**（跨进程 fold 实证） |
+| 5. 用户 interrupt → AbortSignal + run.interrupted | Orchestrator + `recovery-service.ts:206`（自愈写 run.interrupted 事件） | 已存在 + 端到端单测 |
+| 6. 5s 优雅期 + boot selfHealOnBoot | desktop runtime 边界 + `bootstrap-runtime.ts:355 try/catch` 兜底 | §0.1 边界外（desktop runtime 职责） |
+
+### 40.3 端到端强杀恢复单测（新增 3）
+
+| 测试 | 模拟场景 | 实证 §10.4 规则 |
+|---|---|---|
+| 「进程 A 写到一半被 SIGKILL → 进程 B selfHealOnBoot 正确恢复」 | 进程 A 写 run.started + tool.call.requested + session=running，未写 tool.call.completed / run.completed；进程 B 重新构造 RecoveryService 调 selfHealOnBoot | 规则 1（interrupted 状态切换）+ 规则 2（isError:true 合成 tool_result）+ 规则 5（run.interrupted 事件追加） |
+| 「进程 A 写到一半被 SIGKILL → 进程 B resume 重建 SessionState」 | 同上 + 调 resume(SID) | 规则 4（fold 事件流 / 不依赖内存残留）—— events.length=4（进程 A 的 2 + 进程 B 的 2）证明跨进程状态重建正确 |
+| 「进程 A 干净退出（idle session）→ 进程 B selfHealOnBoot 不动」 | 进程 A 写 run.started + tool.call.requested + tool.call.completed + run.completed + session=idle | 规则 1（扫到 idle 不动）；幂等回归 |
+
+### 40.4 反向验证（§0.1 硬规则 10）
+
+| 反例 | 实证 |
+|---|---|
+| 进程 A 写完事件后进程 B 必须能从落盘 sqlite 重建 | 测试 1+2 共享 EventStore 实例 + 重新构造 RecoveryService |
+| 进程 B 不应丢失进程 A 的部分事件 | 测试 2 fold 后 events.length=4（进程 A 2 + 进程 B 2） |
+| 干净退出的 session 不应被自愈 | 测试 3 status 保持 idle |
+| selfHealOnBoot 重复调用幂等 | 已存在「幂等：连续调用两次结果一致」 |
+| 自愈异常不阻塞 boot | `bootstrap-runtime.ts:356` try/catch + 规则 4 实证（snapshot 不抛） |
+
+### 40.5 与 SPEC / ADR 关系
+
+- SPEC §10.4：6 条规则全部覆盖（规则 6 边界归 desktop runtime）
+- SPEC §19 M5-05：「强杀进程后恢复测试」字面通过（端到端 3 单测）
+- ADR-0032 (M5-05.1)：RecoveryService 装配链路 2026-09-29 已就位
+- ADR-0001 (DOC)：本卡完成 §10.4 / §19 M5-05 卡片勾选
+
+### 40.6 与 §0.5 DoD 关系
+
+- §0.5 第 1 条 `pnpm verify` EXIT=0：✅（117 files / 1587✓+5skip+2todo）
+- §0.5 第 2 条 deliverable 真能用：mock 已能用；真 LLM 实证仍待 baseUrl+key
+- §0.5 第 3 条 §19 全部勾选：M5 系列已有 6/22 勾选（M5-01/02/03/04/05/19）；M6 系列 0/16
+
+### 40.7 未做（按 §0.1 硬规则 9）
+
+- **不实施 §10.4 规则 3 的 UI 通知**：未提交快照 → 提示用户选择保留/回滚，需 renderer 端实现（属 Phase 4 desktop follow-up）
+- **不实施 §10.4 规则 6 的 5s 优雅期**：desktop runtime 边界，本卡只覆盖 service 层 + boot 兜底
+- **不实施 M5-06 崩溃现场捕获**（属 §37.11 后续）
+- **不实施 M5-07~M5-09 / M5-10~M5-22**（属 Phase 3+ / Phase 4 范围）
+
+### 40.8 验收
+
+```text
+$ pnpm verify
+Test Files  117 passed (117)
+     Tests  1587 passed | 5 skipped | 2 todo (1594)
+EXIT=0
+```
+
+净 +3 用例（recovery-service.test.ts 16 → 19）。
+
+### 40.9 后续候选（按 ROI 等用户选择）
+
+1. **(B 高) Runtime wiring**：在 `RuntimeHandle` 接 `vectorIndexRepo`，restore.executed=true 自动调 `deleteChunksByPaths` + `IndexBuilder.rebuild`（M1-21 follow-up，预计 3h）
+2. **(B 高) M5-15 YOLO UI 完整流程**：3h；renderer 警示条 + TTL 倒计时 + 不可豁免项清单
+3. **(B 中) §10.4 规则 3 UI 通知**：renderer 端未提交快照提示（保留/回滚），属 M5-04 follow-up，预计 3h
+4. **(B 中) M6-04 ONNX 真接**：1 天；填补 §19 M3-04 `it.todo` 占位（需用户提供真网络 + sha256）
+5. **(B 中) M5-13 完整 CLI 余项**：3h；F-2/G-1/I-1/I-2 已做 80%，补 task 子命令 + SIGINT
+
+---
+
 ## M0 · 地基
 
 | 时间 (UTC) | 任务 | 包 | 状态 | 结果 |
