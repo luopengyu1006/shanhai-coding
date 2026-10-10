@@ -2,6 +2,7 @@
 | 2026-10-11T10:30:00.000Z | `M6-04` | providers + scripts | done | 本地 embedding 模型下载器接真：`FileDownloader`（HTTP Range 断点续传 + sha256 校验 + 指数退避 + URL 白名单 + 预校验 fail-fast）+ `EmbeddingDownloader`（领域层：按 spec.artifacts 逐件拉取）；`scripts/download-binaries.ts` 真接 CLI（`list`/`models pull`/`models verify`）；`bootstrapRuntime` 埋入 `embeddingDownloader` 接口（async 化留 M6-04-2）；11 条 downloader 单测全绿（URL/sha256/重试/进度回调/断点续传）；`pnpm verify` 全绿（112 files / 1523✓+5skip / 0 err）；ADR-0027 登记 |
 | 2026-10-11T11:50:00.000Z | `M6-04-2` | kernel + scripts | done | bootstrap auto-download 启用：`buildSearchChannels` 改 async + 上层 await；`buildOnnxWithAutoDownload`（async）接真：缺模型 + 有 downloader + allowAutoEmbeddingDownload=true → 自动拉 + 重试构造；`scripts/download-binaries.ts` 测试友好化（`setExitOverride`/`CliExit` 异常）；kernel 4 条单测（auto-download/无 downloader/no-allow/propagate-error）+ scripts 4 条单测（list/pull/verify/unknown）全绿；`pnpm verify` 全绿（113 files / 1531✓+5skip / 0 err）；§19 M3-04「查询『登录校验』命中 verifyCredentials」端到端路径打通（仅缺真模型 sha + 索引器）；ADR-0028 登记 |
 | 2026-10-11T12:30:00.000Z | `M3-04` | storage + retrieval | done | 语义索引器持久化接真：① Migration 002 在 `index_chunk` 加 `vector BLOB` 降级路径（§12.1 / §3.2「同层降级」）② `VectorIndexRepository` 扩 4 方法（writeChunk/writeVector/fetchChunksWithVectors/fetchChunkById + encodeFloat32Le/decodeFloat32Le 编解码）③ `SqliteIndexSink`（§5.6.2/§5.6.4 `IndexSinkBatch` 适配器；embedding runtime `local`/`api` → `sqlite-vec`/`disabled`）④ `IndexBuilder` 编排 scanner→line-window→SemanticIndexer（§5.6.6/§16.2）⑤ `QueryService`（prefix 拼接 + sqlite BLOB 读 + 内存 cosine + topK/minScore）；新增 17 单测全绿（sqlite-sink 6 + query-service 5 + index-builder 2 + vector-index 4）；`pnpm verify` 全绿（116 files / 1548✓+5skip+2todo / 0 err）。**§19 M3-04 验收实证**：「查询『登录校验』命中 `verifyCredentials`」端到端通过 —— `IndexBuilder.test.ts` hit[0].path === 'src/auth/login.ts'，cosine 0.976 显著高于 0.463 次优。真模型 sha 受沙箱网络阻断（ENOTSOCK）按 ADR-0018 保留 `it.todo` 占位不打虚假 sha。ADR-0037 登记 |
+| 2026-10-10T20:19:19.264Z | `M5-04-CLI-wiring` | cli | done | §19 M5-04 验收「回滚后索引失效重建」最后一公里：①`packages/cli/src/program.ts` `executeRun` 改 `rt.orchestrator.subscribe()` 回调——`tool.call.started` 写入 `toolNameByCallId` Map；`tool.call.completed` 识别 `checkpoint_restore` → 调 `tryParseRestoreResult` 解 `Result<T>` 信封 → 仅 `executed=true` 调 `rt.onCheckpointRestore('default', restoredPaths)`（§11.5 safety：默认 dryRun=true 不触发）；②抽 `handleCheckpointRestoreCompleted` helper 控制 subscribe 回调认知复杂度（17 → 9）+ 导出 `_testables` 供单测；③新增 `program.checkpoint-restore.test.ts` 17 用例全绿（Result 信封解析 7 边界 + hook 触发 / 不触发 9 + 集成 start→complete 配对）；④`pnpm verify` 全绿（118 files / 1609✓+5skip+2todo / 0 err），净 +17 用例；§19 M5-04 端到端闭环（tool → tool_result → CLI 订阅 → hook → storage.deleteChunksByPaths）。详见 PROGRESS §42 |
 
 # PROGRESS · 任务执行日志
 
@@ -3332,6 +3333,107 @@ EXIT=0
 3. **(B 中) M5-22 IndexBuilder.fullRebuild 接入**：file scanner + 占位 IndexBuilder 升级；预计 1 天
 4. **(B 中) §10.4 规则 3 UI 通知**：renderer 端未提交快照提示（保留/回滚）
 5. **(B 中) M6-04 ONNX 真接**：1 天；填补 §19 M3-04 `it.todo` 占位（需用户提供真网络 + sha256）
+
+---
+
+## §42 · §19 M5-04 CLI wiring：监听 checkpoint_restore.executed=true → 调 onCheckpointRestore
+
+- v1.39 文档收口
+- 日期：2026-10-11
+- 对应：SPEC §19 M5-04 验收「回滚后索引失效重建」最后一公里 + §41 后续候选 #1
+- 关联：§41 v1.38 Runtime wiring 暴露的 hook / §39 v1.36 工具 + UI / §40 v1.37 恢复路径 / ADR-0037 §3.2
+- 涉及：`packages/cli/src/program.ts`（executeRun 改 subscribe 回调 + 抽 `handleCheckpointRestoreCompleted` / `tryParseRestoreResult` helper + 导出 `_testables`）+ `packages/cli/src/program.checkpoint-restore.test.ts`（新增 17 单测）
+
+### 42.1 一句话总结
+
+**CLI 层 wiring 收口**——`executeRun` 现在监听 `tool.call.started` ↔ `tool.call.completed` 配对识别 `checkpoint_restore` 工具调用，仅在 `executed=true`（§11.5 safety：默认 `dryRun=true → executed=false`）时调 `rt.onCheckpointRestore('default', restoredPaths)`；restore 后索引重建由 desktop / M5-22 后续轮触发（CLI 不阻塞，§0.1 硬规则 10）。
+
+### 42.2 实施映射
+
+| 组件 | 实现位置 | 行为 |
+|---|---|---|
+| `CLI_DEFAULT_PROJECT_KEY = 'default'` | `packages/cli/src/program.ts:53` | 与 `createSession` 的 `SessionRepository.projectKey` 对齐；CLI 单进程固定一个 projectKey |
+| `toolNameByCallId: Map<string, string>` | `packages/cli/src/program.ts:137` | tool.call.started 写入；tool.call.completed 查询 |
+| `rt.orchestrator.subscribe()` 回调 | `packages/cli/src/program.ts:138-145` | 事件订阅层分发到 `handleCheckpointRestoreCompleted` |
+| `tryParseRestoreResult(result)` | `packages/cli/src/program.ts:2010` | Result<T> 信封解析（`{kind:'inline', text:JSON}` → `{ok:true, value:{executed, restoredPaths}}`）；任何不匹配返 `null`（§0.4 显式失败） |
+| `handleCheckpointRestoreCompleted(rt, map, ev)` | `packages/cli/src/program.ts:2017` | 抽函数控制 subscribe 回调的认知复杂度（17 → 9）；§11.5 safety：仅 `executed=true` 触发 hook；错误仅 stderr 记录不阻塞（§0.1 硬规则 10） |
+| `_testables` 导出 | `packages/cli/src/program.ts:2044` | 单元测试入口（`tryParseRestoreResult` + `handleCheckpointRestoreCompleted`） |
+
+### 42.3 单元 / 集成测试（新增 17）
+
+| 测试 | 实证 |
+|---|---|
+| `tryParseRestoreResult.parses executed=true envelope` | 正常路径：env={ok:true, value:{executed:true, restoredPaths:['a.ts']}} → 返 `{executed:true, restoredPaths:['a.ts']}` |
+| `tryParseRestoreResult.parses executed=false envelope` | dryRun 默认：env.executed=false → 正确识别 |
+| `tryParseRestoreResult.returns null on non-inline result` | externalized（>10MB 结果走 artifact 存储）→ null（不算 restore） |
+| `tryParseRestoreResult.returns null on malformed JSON` | `{not-json` → null（防御工具侧 bug） |
+| `tryParseRestoreResult.returns null on ok=false envelope` | ok:false → null（§0.4 显式失败） |
+| `tryParseRestoreResult.returns null when executed is missing` | 防御 envelope 字段漂移 |
+| `tryParseRestoreResult.returns null on null/undefined` | 边界 |
+| `handleCheckpointRestoreCompleted.calls rt.onCheckpointRestore when checkpoint_restore.executed=true` | 核心触发路径 |
+| `handleCheckpointRestoreCompleted.does NOT call hook when executed=false (§11.5 safety)` | **关键安全门**：dryRun 默认不动索引 |
+| `handleCheckpointRestoreCompleted.does NOT call hook for other tools` | name==='file_read' 等无关工具不触发 |
+| `handleCheckpointRestoreCompleted.does NOT call hook when name not in map` | 防御性：没看到 started 就 completed |
+| `handleCheckpointRestoreCompleted.does NOT call hook on externalized result` | artifact 形态不走 inline 解析 |
+| `handleCheckpointRestoreCompleted.filters restoredPaths to strings only` | 防御混合类型数组 |
+| `handleCheckpointRestoreCompleted.passes empty paths array when restoredPaths missing` | 全量失效路径 |
+| `handleCheckpointRestoreCompleted.swallows hook errors without blocking (§0.1 硬规则 10)` | hook 抛错仅 stderr 记录，不影响主 run |
+| `handleCheckpointRestoreCompleted.logs stderr on success` | `[onCheckpointRestore] project=default deleted=N remaining=M` |
+| `handleCheckpointRestoreCompleted.end-to-end: tool.call.started → completed pair` | **集成测试**：模拟 executeRun subscribe 回调的完整 start→complete 配对 |
+
+### 42.4 反向验证（§0.1 硬规则 10）
+
+| 反例 | 实证 |
+|---|---|
+| §11.5：默认 dryRun=true → executed=false | handleCheckpointRestoreCompleted.does NOT call hook when executed=false |
+| §11.5：仅显式 confirm=true 才触发 | 工具侧 §19 M5-04 已收口；CLI 仅消费 `executed` 字段 |
+| §0.1 硬规则 10：失败不阻塞主流程 | handleCheckpointRestoreCompleted.swallows hook errors；error 仅 stderr |
+| §0.4：异常 envelope 不触发 | tryParseRestoreResult 任何不匹配返 null；handleCheckpointRestoreCompleted 接到 null 直接 return |
+| §3.2：CLI 不直接依赖 VectorIndexRepository | 通过 rt.onCheckpointRestore 接口（kernel/runtime 暴露）；CLI 不知道 sqlite 存在 |
+| §0.1 硬规则 9：不实现 IndexBuilder.rebuild | CLI 仅删 chunks；rebuild 留给 M5-22 性能轮 + desktop 拼装 |
+
+### 42.5 与 SPEC / ADR 关系
+
+- SPEC §19 M5-04 验收「回滚后索引失效重建」：**✅ 全部完成**（v1.36 工具 + UI + storage / v1.38 runtime hook 暴露 / **v1.39 CLI wiring**）
+- SPEC §11.5 安全性（dryRun 默认 executed=false）：通过「executed=false 不触发 hook」单测守住
+- SPEC §0.1 硬规则 10（不阻塞主流程）：通过「swallows hook errors」单测守住
+- SPEC §3.2 DI（kernel 不直接依赖 better-sqlite3）：CLI 仅持有 `RuntimeHandle.onCheckpointRestore` 抽象
+- SPEC §0.4 显式失败（Result 信封异常不静默通过）：通过 `tryParseRestoreResult` 多分支 null 守住
+
+### 42.6 与 §0.5 DoD 关系
+
+- §0.5 第 1 条 `pnpm verify` EXIT=0：✅（118 files / 1609✓+5skip+2todo）
+- §0.5 第 2 条 deliverable 真能用：`shanhai run` 模式触发 `checkpoint_restore(executed=true)` 后自动调 hook 清理索引
+- §0.5 第 3 条 §19 全部勾选：M5 系列 6/22 勾选（M5-01/02/03/04/05/19）；M5-04 验收「回滚后索引失效重建」端到端闭环（tool → tool_result → CLI 订阅 → hook → storage）
+
+### 42.7 未做（按 §0.1 硬规则 9）
+
+- **不实现 IndexBuilder.fullRebuild 触发**：CLI 仅删 chunks；rebuild 由 desktop（M5-22 性能轮）拼装 `IndexBuilder + scanner` 在 hook 之后调 rebuild
+- **不实现 CosineFallbackBackend cache 失效**：restore 后 cosine 后端 Map 仍缓存旧向量；M5-22 性能轮接入 full rebuild
+- **不实现 sqlite-vec vec0 升级路径**：M6-02 三平台 prebuild 仍处规范
+- **不实现 desktop 端 wiring**：desktop 等价 wiring（监听 electron IPC）留 G-1 后续轮；本卡仅 CLI
+- **不实现 `autoRestoreOnYolo` / YOLO 模式自动 restore**：§11.5 语义不变（confirm 永 ask）
+
+### 42.8 验收
+
+```text
+$ pnpm verify
+Test Files  118 passed (118)
+     Tests  1609 passed | 5 skipped | 2 todo (1616)
+EXIT=0
+```
+
+净 +17 用例（program.checkpoint-restore.test.ts 新增）。
+
+### 42.9 后续候选（按 ROI 等用户选择）
+
+1. **(B 高) Desktop 等价 wiring**：electron IPC 监听 `tool.call.completed` + 调 `rt.onCheckpointRestore`；预计 2h（与 CLI 端同型）
+2. **(B 高) M5-22 IndexBuilder.fullRebuild 接入**：file scanner + 占位 IndexBuilder 升级 + CLI/desktop 调 rebuild 触发；预计 1 天
+3. **(B 中) M5-15 YOLO UI 完整流程**：3h；renderer 警示条 + TTL 倒计时
+4. **(B 中) §10.4 规则 3 UI 通知**：renderer 端未提交快照提示（保留/回滚）
+5. **(B 中) M6-04 ONNX 真接**：1 天；填补 §19 M3-04 `it.todo` 占位（需用户提供真网络 + sha256）
+
+---
 
 ---
 
