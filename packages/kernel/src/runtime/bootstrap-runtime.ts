@@ -25,6 +25,7 @@
 
 import type {
   AgentEvent,
+  AgentStage,
   SnapshotPort as ContractsSnapshotPort,
   EmbeddingBackend,
   EmbeddingModelSpec,
@@ -36,12 +37,13 @@ import type {
   PermissionDetail,
   ReflectContext,
   SemanticSearchService,
+  Session,
   SessionId,
   SnapshotConfig,
   VectorBackend,
   WorkingMemoryServiceHandle,
 } from '@shanhai/contracts';
-import { DEFAULT_LOCAL_EMBEDDING_SPEC } from '@shanhai/contracts';
+import { DEFAULT_LOCAL_EMBEDDING_SPEC, EMPTY_RUN_USAGE } from '@shanhai/contracts';
 import { createSnapshotSelector, Guard, type SnapshotSelector } from '@shanhai/guard';
 import { MockLocalEmbeddingAdapter } from '@shanhai/providers';
 import { CosineFallbackBackend } from '@shanhai/retrieval';
@@ -63,6 +65,7 @@ import {
   createSemanticSearchService,
 } from '@shanhai/tools-builtin';
 import {
+  type AssembleContextFn,
   type AuthorizeAdapter,
   createDefaultMemoryPolicy,
   createMemoryService,
@@ -180,10 +183,8 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
 
   // M3-12.2：完整装配 MemoryService（MemoryStore + MarkdownWriter + WorkingMemoryService）
   //   拆出 helper 以让主函数 cognitive complexity ≤ 15
-  const { memoryService, memoryServiceHandle, workingMemoryHandle } = buildMemoryHandles(
-    db,
-    opts.dataDir,
-  );
+  const { memoryService, memoryServiceHandle, workingMemoryHandle, workingRepo } =
+    buildMemoryHandles(db, opts.dataDir);
 
   // A-3 / ADR-0024：把 @shanhai/kernel 的 WorkingMemoryService 包成 contracts 同步接口
   //   WorkingMemoryServiceHandle。工具层只消费 contracts 接口（todo_writeTool /
@@ -257,6 +258,17 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
     now: () => new Date().toISOString(),
     stateOf: async () => 'await_input',
     publish: createDebugPublish(),
+    // J-1 / ADR-0033 · L0.4：assembleContext 闭包从 sessionRepo / toolRegistry /
+    //   memoryService / workingRepo 收集真数据喂 PromptBuilder；
+    //   memories / projectKnowledge / workingMemory / activeSkill / loopGuardNudges /
+    //   stage 在 L1.x（6 张子卡）实装前先空字符串 + 默认值，确保最小可行
+    assembleContext: buildAssembleContext({
+      sessionRepo,
+      toolRegistry,
+      memoryService,
+      workingRepo,
+      workspaceRoot,
+    }),
     // P0-3 debug：emitter 也打 stderr 方便排查 runEnd 为何 failed
     ...(process.env['SHANHAI_DEBUG_PIPELINE'] === '1'
       ? { stateOf: async () => 'await_input' as const }
@@ -459,6 +471,7 @@ function buildMemoryHandles(
   memoryService: MemoryService;
   memoryServiceHandle: MemoryServiceHandle;
   workingMemoryHandle: WorkingMemoryServiceHandle;
+  workingRepo: WorkingMemoryRepository;
 } {
   const memoryRepo = new MemoryRepository(db);
   const workingRepo = new WorkingMemoryRepository(db);
@@ -511,7 +524,7 @@ function buildMemoryHandles(
       });
     },
   };
-  return { memoryService, memoryServiceHandle, workingMemoryHandle };
+  return { memoryService, memoryServiceHandle, workingMemoryHandle, workingRepo };
 }
 
 // P0-2 / ADR-0032：MemoryServiceHandle 桥接（kernel async 接口 → contracts 同步最小面）
@@ -669,4 +682,100 @@ function buildHeadlessToolPipeline(
 // 本函数因此退化为恒等透传；保留导出以维持既有 API 与调用点不变。
 export function adapterToKernelSnapshotPort(input: ContractsSnapshotPort): KernelSnapshotPort {
   return input;
+}
+
+// J-1 / ADR-0033 · L0.4：bootstrapRuntime 注入到 Orchestrator 的 assembleContext 闭包。
+//   当前 (v1.27) 实现的最小子集：
+//   - session 从 sessionRepo.getById 拿真数据
+//   - tools 从 toolRegistry.all() 拿全 7 段 system.capabilities / tools[] 的真实列表
+//   - now / workspaceRoot / shellType / platform / profileId / yoloActive 从环境 + opts
+//   - memories / projectKnowledge / workingMemory / activeSkill / loopGuardNudges / stage
+//     暂留空（L1.x 子卡按真实顺序落地前不伪造）
+//
+//   注意：user prompt 入口是 StartInput.history (CLI 已把 user prompt 作为
+//   { role: 'user', content } 喂入)，PromptBuilder.history 已包含；不需重复。
+function buildAssembleContext(opts: {
+  sessionRepo: SessionRepository;
+  toolRegistry: ToolRegistry;
+  memoryService: MemoryService;
+  workingRepo: WorkingMemoryRepository;
+  workspaceRoot: string;
+}): AssembleContextFn {
+  return (input, _session) => {
+    // 注：assembleContext 内部未读 _session（已通过 sessionRepo.getById 取真 session），
+    //   留形参以满足 Orchestrator.assembleLlmRequest 调用契约
+    void _session;
+    void opts.memoryService;
+    void opts.workingRepo;
+    // J-1 / ADR-0033 · L0.4：从 sessionRepo 拿真 session（兜底：拿不到时
+    //   用 stub Session 保证 Orchestrator.assembleLlmRequest 不抛）
+    const session: Session =
+      (opts.sessionRepo.getById(input.sessionId) as Session | null) ??
+      makeStubSessionFromInput(input.sessionId, opts.workspaceRoot);
+    const now = new Date().toISOString();
+    const history = input.history ?? [];
+    const historyParts = history.map((h) => ({
+      role: h.role as 'system' | 'user' | 'assistant' | 'tool',
+      parts: h.content ? [{ type: 'text', text: h.content }] : [],
+      createdAt: now,
+    }));
+    const lastHistory = history[history.length - 1];
+    const currentTurn = {
+      role: (lastHistory?.role ?? 'user') as 'user' | 'assistant' | 'tool',
+      parts: lastHistory?.content ? [{ type: 'text', text: lastHistory.content }] : [],
+      createdAt: now,
+    };
+    return {
+      session,
+      now,
+      tools: opts.toolRegistry.all().map((t) => t.manifest),
+      // L1.1 projectKnowledge loader 待实装，留空
+      memories: { renderedBlock: '' },
+      // L1.1 projectKnowledge loader 待实装，留空
+      projectKnowledge: { renderedBlock: '' },
+      // L1.5 workingMemory render helper 待实装，留空
+      workingMemory: { renderedBlock: '' },
+      history: historyParts,
+      currentTurn,
+      stage: 'explore' as AgentStage, // L1.4 stageDetector 待实装，先固定
+      activeSkill: null,
+      loopGuardNudges: [], // L1.4 loopGuard 待实装
+      workspaceRoot: opts.workspaceRoot,
+      platform: (process.platform === 'linux' ||
+      process.platform === 'darwin' ||
+      process.platform === 'win32'
+        ? process.platform
+        : 'linux') as 'linux' | 'darwin' | 'win32',
+      shellType: process.env['SHELL'] ?? '',
+      profileId: 'default',
+      yoloActive: false,
+      budgetRemaining: 0,
+    };
+  };
+}
+
+function makeStubSessionFromInput(sessionId: SessionId, workspaceRoot: string): Session {
+  const now = new Date().toISOString();
+  return {
+    id: sessionId,
+    title: 'stub-session',
+    workspaceRoot,
+    profileId: 'default',
+    status: 'idle',
+    parentSessionId: null,
+    createdAt: now,
+    updatedAt: now,
+    lastEventSeq: 0,
+    budget: {
+      maxTokensPerRun: null,
+      maxCostUsdPerRun: null,
+      maxTokensPerSession: null,
+      maxCostUsdPerSession: null,
+      maxToolCallsPerRun: null,
+      maxWallClockMsPerRun: null,
+      onExceed: 'warn',
+    },
+    totals: { ...EMPTY_RUN_USAGE, byRole: {} as never },
+    tags: [],
+  };
 }
