@@ -650,7 +650,10 @@ function buildMemoryReflectAdapter(memoryService: MemoryService): {
 function createDebugPublish(): (ev: AgentEvent) => void {
   return (ev) => {
     if (ev.kind === 'error' || ev.kind === 'run.completed') {
-      process.stderr.write(`[shanhai:publish] ${JSON.stringify(ev).slice(0, 200)}\n`);
+      // J-DIAG / ADR-0033 §1：截断长度从 200 → 1200 字节，让 stack 不被吞
+      //   （E_INTERNAL.message 现在含完整 stack；之前 .slice(0,200) 把第一行
+      //   Error: xxx 之外全部丢掉，根因无法反向求证）
+      process.stderr.write(`[shanhai:publish] ${JSON.stringify(ev).slice(0, 1200)}\n`);
     }
   };
 }

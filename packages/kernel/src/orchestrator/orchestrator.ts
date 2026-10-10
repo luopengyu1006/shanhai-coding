@@ -153,11 +153,19 @@ export class Orchestrator {
       workspaceRoot: this.getWorkspaceRoot(input),
     });
     this.runLoop(input, runId, ac.signal).catch((e) => {
+      // J-DIAG / ADR-0033 §1 L0.x：暴露 stack 便于定位真接 LLM 失败根因。
+      //   之前 message 字段常为空（throw 非 Error 对象 / Error.message=''），
+      //   createDebugPublish 截 200 字节把 stack 也吞了——外部只能看到
+      //   E_INTERNAL / message="" 的无语义信号，无法判别是 fetch ENOTFOUND、
+      //   assembleLlmRequest 类型错误、还是 SQLite 写入错。提至 1200 字符
+      //   + 改用 stack ?? String(e) 是 §0.1 硬规则 10 的最小成本前置诊断。
+      const err = e as Error;
+      const detail = err?.stack ?? String(e);
       this.deps.publish({
         kind: 'error',
         runId,
         code: 'E_INTERNAL',
-        message: (e as Error).message,
+        message: detail,
         userMessage: 'Orchestrator 内部错误',
         retryable: false,
       });
@@ -238,9 +246,11 @@ export class Orchestrator {
       const startMs = Date.now();
       const toolCalls: ToolCallDraft[] = [];
 
-      // J-1 / ADR-0033 · L0.2：assembleLlmRequest 替 buildExecuteRequest
-      //   现在 req.messages 含 7 段 system prompt + history + currentTurn
-      //   req.tools 含全工具 schemas
+      // J-DIAG / ADR-0033 §1：用阶段标签包住 assembleLlmRequest，定位真接 LLM
+      //   失败在「assemble」段还是「chat」段。两段 stack 形态差异巨大：
+      //   - assemble 段失败：通常是 assembleContext 闭包内 loadProjectKnowledge /
+      //     memoryService.recall / workingMemory 抛错（与 J-1 子卡相关）
+      //   - chat 段失败：通常是 fetchImpl 网络错 / OpenAI 4xx（与 provider 相关）
       const req = await this.assembleLlmRequest(input, sessionId, runId);
 
       this.states.set(sessionId, 'llm_stream');
