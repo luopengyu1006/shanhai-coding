@@ -2877,11 +2877,9 @@ EXIT=1  # 因 runner 命中 memory-fixture 历史故障（非本卡 bug）
 
 | # | commit | 标题 | 覆盖 ADR-0036 / §19 卡点 |
 |---|---|---|---|
-| 1 | `xxx` | L6.1.a mode 三模式 dispatch | L6.1.a |
-| 2 | `xxx` | L6.1.c 60 用例扩充 + memory fixture 修复 | L6.1.c + §36.9 |
-| 3 | `xxx` | docs: §19 M5-02 + M5-21 勾选 + PROGRESS §37 | §19 任务卡 |
+| 1 | `7fc735a` | feat(eval): J 线 Phase 3 PR-B 落地 + M5-02/M5-21 收口 | L6.1.a + L6.1.b (合并) + L6.1.c + §19 M5-02 + M5-21 |
 
-共 3 commit / L6.1.a + L6.1.c + 文档债收口（PR-A 在 §36 已落地，本卡仅承接 PR-B）。
+共 1 commit（`7fc735a`）合并 L6.1.a + L6.1.b (PR-A，未独立提交) + L6.1.c + §19 文档债收口。PR-B 与 PR-A 同 commit 是因 §36 PR-A 在 PROGRESS 落笔后未独立提交，本卡一并承接以保 §0.1 硬规则 9「代码与文档同 commit」。
 
 ### 37.3 关键 API 边界（v1.31 后不变面）
 
