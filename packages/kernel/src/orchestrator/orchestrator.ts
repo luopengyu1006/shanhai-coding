@@ -1,8 +1,8 @@
 import type {
   AgentEvent,
+  AgentStage,
   FinishReason,
   IsoTimestamp,
-  LlmMessage,
   LlmRequest,
   LlmStreamChunk,
   MemoryEntry,
@@ -17,9 +17,11 @@ import type {
   RunId,
   RunOutcome,
   RunUsage,
+  Session,
   SessionId,
   SnapshotPort,
   StartInput,
+  TokenCount,
   Tool,
   ToolCallId,
 } from '@shanhai/contracts';
@@ -32,6 +34,7 @@ import {
 } from '@shanhai/contracts';
 import type { EventStore, UsageRepositoryHandle } from '@shanhai/storage';
 import type { CapDecision, GlobalCostCap } from './../cost/global-cost-cap.ts';
+import { PromptBuilder, type PromptBuildInput } from './../prompt/prompt-builder.ts';
 import type { SnapshotTimingScheduler } from '../tools/snapshot-timing.ts';
 import type { ToolPipeline } from '../tools/tool-pipeline.ts';
 
@@ -52,6 +55,13 @@ const EMPTY_SERVICES: ToolServices = {
   metrics: undefined,
 };
 
+// J-1 / ADR-0033 · L0.1：assembleContext 契约（runtime 在 L0.4 注入 bootstrap 闭包；
+//   未注入时 Orchestrator 走 buildDefaultPromptInput 兜底，确保测试与最小启动可用）
+export type AssembleContextFn = (
+  input: StartInput,
+  session: Session,
+) => PromptBuildInput | Promise<PromptBuildInput>;
+
 export interface OrchestratorDeps {
   eventStore: EventStore;
   tools: ReadonlyMap<string, Tool>;
@@ -71,6 +81,12 @@ export interface OrchestratorDeps {
   //   service.working=undefined / service.retrieval=undefined 等）；
   //   runtime（M1-21）应保证检索/记忆/守卫等关键面已挂上。
   services?: ToolServices;
+  // J-1 / ADR-0033 · L0.1：assembleContext 闭包（runtime 在 L0.4 注入）；
+  //   未注入时 Orchestrator 走 buildDefaultPromptInput 兜底。
+  assembleContext?: AssembleContextFn;
+  // J-1 / ADR-0033 · L0.2：PromptBuilder 实例（默认 new PromptBuilder()）；
+  //   测试可注入 mock promptBuilder 截获 PromptBuildInput。
+  promptBuilder?: PromptBuilder;
   chat(req: LlmRequest): AsyncIterable<LlmStreamChunk>;
   now: () => IsoTimestamp;
   stateOf(sessionId: SessionId): Promise<OrchestratorState>;
@@ -79,12 +95,15 @@ export interface OrchestratorDeps {
 
 export class Orchestrator {
   private readonly deps: OrchestratorDeps;
+  private readonly promptBuilder: PromptBuilder;
   private readonly states = new Map<SessionId, OrchestratorState>();
   private readonly aborts = new Map<RunId, AbortController>();
   private readonly handlers = new Map<SessionId, Set<(e: AgentEvent) => void>>();
 
   constructor(deps: OrchestratorDeps) {
     this.deps = deps;
+    // J-1 / ADR-0033 · L0.2：默认 new PromptBuilder()，runtime 在 L0.4 注入装配数据
+    this.promptBuilder = deps.promptBuilder ?? new PromptBuilder();
   }
 
   async start(input: StartInput): Promise<RunHandle> {
@@ -214,7 +233,10 @@ export class Orchestrator {
       const startMs = Date.now();
       const toolCalls: ToolCallDraft[] = [];
 
-      const req = this.buildExecuteRequest(input, sessionId, runId);
+      // J-1 / ADR-0033 · L0.2：assembleLlmRequest 替 buildExecuteRequest
+      //   现在 req.messages 含 7 段 system prompt + history + currentTurn
+      //   req.tools 含全工具 schemas
+      const req = await this.assembleLlmRequest(input, sessionId, runId);
 
       this.states.set(sessionId, 'llm_stream');
       const { fullText, finishReason } = await this.consumeChatStream(
@@ -293,18 +315,101 @@ export class Orchestrator {
     return { runMessages, pushRunMessage };
   }
 
-  private buildExecuteRequest(input: StartInput, sessionId: SessionId, runId: RunId): LlmRequest {
-    const historyMessages: LlmMessage[] = (input.history ?? []).map((h) => ({
-      role: h.role,
-      content: h.content,
-      ...(h.toolCalls
-        ? { toolCalls: h.toolCalls.map((c) => ({ ...c, id: c.id as ToolCallId })) }
-        : {}),
-    }));
+  // J-1 / ADR-0033 · L0.2：从 deps.assembleContext 取 PromptBuildInput（或用兜底），
+  //   调 promptBuilder.build()，最终 LlmRequest = { messages, tools }。这是真 LLM 接通
+  //   的 prerequisite——v1.25 前的 buildExecuteRequest 永不填 messages.system + tools。
+  //
+  // 注意：PromptBuilder.build() 把 7 段 system prompt 放在 `sections` 字段而非
+  //   `messages`（按 §5.4 设计），所以这里要把 system.* 段转为 system message
+  //   注入 messages 数组首部——与 history / currentTurn 拼接。
+  private async assembleLlmRequest(
+    input: StartInput,
+    sessionId: SessionId,
+    runId: RunId,
+  ): Promise<LlmRequest> {
+    const session = this.makeStubSession(sessionId);
+    const promptInput = this.deps.assembleContext
+      ? await this.deps.assembleContext(input, session)
+      : this.buildDefaultPromptInput(input, session);
+    const built = this.promptBuilder.build(promptInput);
+    const systemMessages: LlmRequest['messages'] = built.sections
+      .filter((s) => s.name.startsWith('system.'))
+      .map((s) => ({ role: 'system' as const, content: s.text }));
     return {
       role: 'executor',
-      messages: historyMessages,
+      messages: [...systemMessages, ...built.messages],
+      tools: built.toolSchemas,
       meta: { sessionId, runId, purpose: input.purpose ?? 'execute', attempt: 1 },
+    };
+  }
+
+  // J-1 / ADR-0033 · L0.2：兜底 PromptBuildInput（runtime 在 L0.4 注入真实数据源；
+  //   未注入时 §7 / §6.6 / §11.2 等字段为空字符串 + 默认值——确保最小启动可用但
+  //   LLM 看不到完整 system prompt；运行时必须由 bootstrap-runtime.assembleContext 兜底）。
+  private buildDefaultPromptInput(input: StartInput, session: Session): PromptBuildInput {
+    const now = this.deps.now();
+    const history = input.history ?? [];
+    const historyParts = history.map((h) => ({
+      role: h.role as 'system' | 'user' | 'assistant' | 'tool',
+      parts: h.content ? [{ type: 'text', text: h.content }] : [],
+      createdAt: now,
+    }));
+    const lastHistory = history[history.length - 1];
+    const currentTurn = {
+      role: (lastHistory?.role ?? 'user') as 'user' | 'assistant' | 'tool',
+      parts: lastHistory?.content ? [{ type: 'text', text: lastHistory.content }] : [],
+      createdAt: now,
+    };
+    return {
+      session,
+      now,
+      tools: [...this.deps.tools.values()].map((t) => t.manifest),
+      memories: { renderedBlock: '' },
+      projectKnowledge: { renderedBlock: '' },
+      workingMemory: { renderedBlock: '' },
+      history: historyParts,
+      currentTurn,
+      stage: 'explore' as AgentStage,
+      activeSkill: null,
+      loopGuardNudges: [],
+      workspaceRoot: input.workspaceRoot ?? '',
+      platform: (process.platform === 'linux' ||
+      process.platform === 'darwin' ||
+      process.platform === 'win32'
+        ? process.platform
+        : 'linux') as 'linux' | 'darwin' | 'win32',
+      shellType: process.env['SHELL'] ?? '',
+      profileId: 'default',
+      yoloActive: false,
+      budgetRemaining: 0 as TokenCount,
+    };
+  }
+
+  // J-1 / ADR-0033 · L0.2：默认 Session（runtime 在 L0.4 注入真 session 后废弃）。
+  //   必需字段全填合法值（类型断言在所难免——stub 阶段不写 SQLite 即可）。
+  private makeStubSession(sessionId: SessionId): Session {
+    const now = this.deps.now();
+    return {
+      id: sessionId,
+      title: 'stub-session',
+      workspaceRoot: '',
+      profileId: 'default',
+      status: 'idle' as Session['status'],
+      parentSessionId: null,
+      createdAt: now,
+      updatedAt: now,
+      lastEventSeq: 0,
+      budget: {
+        maxTokensPerRun: null,
+        maxCostUsdPerRun: null,
+        maxTokensPerSession: null,
+        maxCostUsdPerSession: null,
+        maxToolCallsPerRun: null,
+        maxWallClockMsPerRun: null,
+        onExceed: 'warn',
+      },
+      totals: { ...EMPTY_RUN_USAGE, byRole: {} as never },
+      tags: [],
     };
   }
 
