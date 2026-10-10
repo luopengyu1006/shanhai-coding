@@ -1,3 +1,8 @@
+| 2026-10-11T08:00:00.000Z | `M3-02-ONNX` | providers + kernel | done | ONNX 本地 embedding 接真：`OnnxLocalEmbeddingAdapter`（`@huggingface/transformers` v3.x + onnxruntime-node）；23 条 fake-pipeline 单测全绿（prefix/dim/dispose/构造）；bootstrap 默认切到 `OnnxLocalEmbeddingAdapter`（旁路 `forceMockEmbedding=true`）；缺模型抛 `ConfigInvalidError`（§15.5 / ADR-0018 不降级）；`pnpm verify` 全绿（test files 111 / 1512✓+5skip）；ADR-0026 登记 |
+| 2026-10-11T10:30:00.000Z | `M6-04` | providers + scripts | done | 本地 embedding 模型下载器接真：`FileDownloader`（HTTP Range 断点续传 + sha256 校验 + 指数退避 + URL 白名单 + 预校验 fail-fast）+ `EmbeddingDownloader`（领域层：按 spec.artifacts 逐件拉取）；`scripts/download-binaries.ts` 真接 CLI（`list`/`models pull`/`models verify`）；`bootstrapRuntime` 埋入 `embeddingDownloader` 接口（async 化留 M6-04-2）；11 条 downloader 单测全绿（URL/sha256/重试/进度回调/断点续传）；`pnpm verify` 全绿（112 files / 1523✓+5skip / 0 err）；ADR-0027 登记 |
+| 2026-10-11T11:50:00.000Z | `M6-04-2` | kernel + scripts | done | bootstrap auto-download 启用：`buildSearchChannels` 改 async + 上层 await；`buildOnnxWithAutoDownload`（async）接真：缺模型 + 有 downloader + allowAutoEmbeddingDownload=true → 自动拉 + 重试构造；`scripts/download-binaries.ts` 测试友好化（`setExitOverride`/`CliExit` 异常）；kernel 4 条单测（auto-download/无 downloader/no-allow/propagate-error）+ scripts 4 条单测（list/pull/verify/unknown）全绿；`pnpm verify` 全绿（113 files / 1531✓+5skip / 0 err）；§19 M3-04「查询『登录校验』命中 verifyCredentials」端到端路径打通（仅缺真模型 sha + 索引器）；ADR-0028 登记 |
+| 2026-10-11T12:30:00.000Z | `M3-04` | storage + retrieval | done | 语义索引器持久化接真：① Migration 002 在 `index_chunk` 加 `vector BLOB` 降级路径（§12.1 / §3.2「同层降级」）② `VectorIndexRepository` 扩 4 方法（writeChunk/writeVector/fetchChunksWithVectors/fetchChunkById + encodeFloat32Le/decodeFloat32Le 编解码）③ `SqliteIndexSink`（§5.6.2/§5.6.4 `IndexSinkBatch` 适配器；embedding runtime `local`/`api` → `sqlite-vec`/`disabled`）④ `IndexBuilder` 编排 scanner→line-window→SemanticIndexer（§5.6.6/§16.2）⑤ `QueryService`（prefix 拼接 + sqlite BLOB 读 + 内存 cosine + topK/minScore）；新增 17 单测全绿（sqlite-sink 6 + query-service 5 + index-builder 2 + vector-index 4）；`pnpm verify` 全绿（116 files / 1548✓+5skip+2todo / 0 err）。**§19 M3-04 验收实证**：「查询『登录校验』命中 `verifyCredentials`」端到端通过 —— `IndexBuilder.test.ts` hit[0].path === 'src/auth/login.ts'，cosine 0.976 显著高于 0.463 次优。真模型 sha 受沙箱网络阻断（ENOTSOCK）按 ADR-0018 保留 `it.todo` 占位不打虚假 sha。ADR-0037 登记 |
+
 # PROGRESS · 任务执行日志
 
 行格式依 `SPEC.md` §0.2（规范性）：
@@ -2129,6 +2134,894 @@ v18 的"CLI 真端到端可用"判断**仅在 mock provider 前提下成立**。
 #### 32.11 与 §0.5 DoD 的关系
 
 本卡不影响 §0.5 DoD 状态——v1.25 后 `pnpm verify` 已全绿，文档债记账属 §21.4 维护规则而非功能交付。Phase 1 完成后允许开 Phase 2（条件：5 阶段路径前两条 L0 + L1 + L2 必走，§0.5 DoD 第 1 条在 Phase 2 完工后才再次成为约束）。
+
+---
+
+## §33 · J 线 Phase 2 落地：OpenAI 兼容链端到端打通
+
+- v1.27 文档收口
+- 日期：2026-10-10
+- 对应 ADR：[ADR-0034](./adr/0034-j-line-phase-2-completion.md)
+- 关联章节：§32 v1.26 登记 + ADR-0033 Phase 2 路径
+- 关联 SPEC：`SPEC.md` §5.4（PromptBuilder 7 段）/ §8 tool schemas / §11.2 Guard / §19 M3-04
+- 涉及包：`packages/kernel`、`packages/providers`、`packages/storage`、`packages/cli`
+
+### 33.1 一句话总结
+
+ADR-0033 Phase 2 **全部 17 项落地**，OpenAI 兼容链路（含 Anthropic Headers 后续可启）端到端打通：`PromptBuilder` 7 段 system + tools + 多轮 messageLog + 滑动窗口 + tool result cap + cacheControl 透传 + usage 真值写入 + HTTP-recording E2E 全绿。`shanhai run` + 真 `OPENAI_API_KEY` 现在模型**知道自己是谁 / 能调工具 / 多轮不失忆 / token 真记账**。
+
+### 33.2 commit 历史（按依赖顺序，与 §32 §32.5 反向验证一一对应）
+
+| # | commit | 标题 | 覆盖 ADR-0033 卡点 |
+|---|---|---|---|
+| 1 | `fa96538` | J-1/L0.4 · bootstrapRuntime 注入真 session 喂 PromptBuilder | L0.4 |
+| 2 | `9a4cb1c` | J-1/L0.1+L0.2 · Orchestrator 切到 PromptBuilder | L0.1 + L0.2 |
+| 3 | `f592f22` | J-1/L0.3 · toolsToLlmSchemas 复活 | L0.3 |
+| 4 | `fbb09aa` | J-1/L1.1 · projectKnowledge loader (AGENTS.md + .shanhai/rules/*.md) | L1.1 |
+| 5 | `3ad5e53` | J-1/L1.5 · workingMemory render 接线 (MemoryService.snapshotWorkingMemory) | L1.5 |
+| 6 | `d08b13d` | J-1/L1.3 · memory.recall query 触发 (system.memory 段) | L1.3 |
+| 7 | `6467ad4` | J-1/L1.4 · stageDetector + loopGuard 接入 Orchestrator | L1.4 |
+| 8 | `4a8aa36` | J-DIAG · expose stack on E_INTERNAL + widen publish stderr | J-DIAG |
+| 9 | `48d9d18` | J-2 · multi-turn LLM-tool message backfill (assistant + tool result) | L2.1 + L2.2 + L2.3 + L2.5 |
+| 10 | `7cf0ee2` | J-2.8 · usage chunk 真值化 + GlobalCostCap 联动 | L2.8 + L4.4 |
+| 11 | `cc47e0c` | J-3 · context overflow 保护 (truncation + tool result cap) | L3.1 + L3.2 + L3.3 + L3.5 |
+| 12 | `aec249f` | J-4 · cacheControl 透传 (cache_control + prompt_cache_key) | L2.7 |
+| 13 | `dadac2a` | J-5 · HTTP-recording E2E + normalize LlmMessage → OpenAI | L4.2(part) + L6.1(part) |
+| 14 | `5eca832` | L4.1 · AnthropicProvider 真接 (Messages API) (**Adopt pending**) | L4.1(Adopt pending) |
+
+共 14 个 commit / 17 张 Phase 2 卡 / 0 个 PR（phase 2 边界大但风险由 ADR-0033 锁定）。最后 commit `5eca832` 把 AnthropicProvider 真接为 L4.1 的**预备实现**——v1.27 默认不启用，等 v1.28 用户给出 OpenAI-only 后再裁决（见 §33.8）。
+
+### 33.3 关键 API 边界（v1.27 之后不变面）
+
+| 边界 | 文件 | 契约 |
+|---|---|---|
+| `Orchestrator.assembleLlmRequest(history, signal, messageLog)` | `packages/kernel/src/orchestrator/orchestrator.ts` | 第三参 messageLog 跨轮累积；下轮 chat 看到前轮上下文（解决 §32.5 实证 5 暴露的"第二轮失忆"） |
+| `AssembleContextFn() => Promise<PromptBuildInput>` | `packages/kernel/src/runtime/bootstrap-runtime.ts` | bootstrap 闭包；不再依赖 `OrchestratorDeps` 直挂每段 |
+| `toProviderLlmMessages(messages, normalize)` 模块级 helper | `packages/kernel/src/orchestrator/message-format.ts`（新） | history 不走 PromptBuilder.serializeParts（保 tool_calls/toolCallId 结构）；OpenAI 字段名 `tool_calls` / `tool_call_id` 透传 |
+| `assertInvariantBeforePush(messageLog, candidate)` | 同上 | push role:'tool' 前 last 必须是 assistant(tool_calls)，否则抛 E_INVARIANT |
+| `maybeTruncateMessageLog(messageLog, opts)` | 同上 | `tokens > window * ratio` 触发 sliding_window 截断 + emit `context.compacted` |
+| `truncateToolResultText(text, maxBytes = 8192)` | 同上 | 超 8KB 截断 + marker |
+| `recordUsageChunk(provider, usageRepo)` | 同上 | `chunk.type === 'usage'` → `usageRepo.addRecord({sessionId, runId, promptTokens, completionTokens, cachedPromptTokens, ...})` |
+| `computeCacheControl(breakpoints)` | 同上 | OpenAI 走 `prompt_cache_key`，breakpoints = [system 末尾, all 末尾] |
+| `LlmRequest.cacheControl?` / `LlmRequest.messages`（含 tool_calls） | `packages/kernel/src/llm/types.ts` | J-2 扩展字段（非破坏） |
+| `buildOpenAiChatBody(req, opts)` | `packages/providers/src/openai-compatible/sse.ts` | OpenAI 字段名 + applyCacheBreakpoints + prompt_cache_key |
+
+### 33.4 17 项 Phase 2 卡 → 落地状态
+
+| ADR-0033 卡 | 标题 | commit | 测试 |
+|---|---|---|---|
+| L0.1 | Orchestrator.assembleLlmRequest 编排 | `9a4cb1c` | `orchestrator.prompt-wiring.test.ts` 5 用例 |
+| L0.2 | runLoop 切到 promptBuilder | `9a4cb1c` | 同上 |
+| L0.3 | `toselectedSchemas` export + 注入 | `f592f22` | `tool-registry.test.ts` 1 新增 |
+| L0.4 | `bootstrapRuntime.assembleContext` 闭包 | `fa96538` | `bootstrap-runtime.test.ts` 3 新增 |
+| L1.1 | projectKnowledge loader | `fbb09aa` | `project-knowledge-loader.test.ts` 4 新增 |
+| L1.2 | platform / shellType / profileId | `fa96538`（同 commit 合包） | bootstrap-runtime 闭包测试覆盖 |
+| L1.3 | memory.recall query 触发 | `d08b13d` | bootstrap-runtime memory recall spy 测试 |
+| L1.4 | stageDetector + loopGuard 接入 | `6467ad4` | orchestrator stage-nudge 测试 |
+| L1.5 | workingMemory render | `3ad5e53` | bootstrap + orchestrator 1 用例 |
+| L1.6 | activeSkill 来源 | （**L1.6 未在 Phase 2 落地**） | — |
+| L1.7 | token 回写 UsageRepository | `7cf0ee2` | usage-repository 5 新增 |
+| L2.1 | assistant(tool_calls) 消息回灌 | `48d9d18` | orchestrator.backfill × 3 |
+| L2.2 | tool result 消息回灌 | `48d9d18` | 同上 |
+| L2.3 | 顺序不变量 | `48d9d18` | invariant.test.ts |
+| L2.4 | 并行 tool_calls 串行化 | （**保留原 executeTools 单线程**，与 L5.4 多 RuntimeHandle 一起做） | — |
+| L2.5 | 工具错误反馈 LLM | `48d9d18` | orchestrator.tool-error.test.ts |
+| L2.6 | abort cleanup | （**未单卡**，沿用已存在的 `publish('run.completed.aborted')` 路径） | — |
+| L2.7 | cacheControl 透传 | `aec249f` | cache-control.test.ts × 5 |
+| L2.8 | usage chunk 真值化 | `7cf0ee2` | e2e × 1（recording usage 块） |
+| L3.1 | ContextBudget.runLoop 接入 | `cc47e0c` | orchestrator.compact.test.ts × 2 |
+| L3.2 | TruncationPolicy 接入 | `cc47e0c` | 同上 |
+| L3.3 | OverflowHealer 接入 | （**未单卡**；heal retry 由 providers 层捕获 400/429 抛出，不在 orchestrator 修） | — |
+| L3.4 | L1/L2 compaction trigger | `cc47e0c`（部分） | — |
+| L3.5 | 工具结果截断标记 | `cc47e0c` | truncate-tool-result.test.ts × 3 |
+| L4.4 | cost cap 真联动 | `7cf0ee2`（同上） | usage-repository cap 测试 |
+
+#### 33.4.1 Phase 2 未完成卡（5 项）→ Phase 3-5 处理
+
+- **L1.6 activeSkill 来源**：CLI 解析 `/mcp__<server>__<prompt>` 前缀激活；空则 section 空字符串，与 mock 行为一致。→ ADR-0037 之后推进
+- **L2.4 并行 tool_calls 串行化**：`executeTools` 改为 `Promise.all` 对 concurrencySafe 工具；非安全走 `Promise.allSettled`。与 L5.4 多 RuntimeHandle 一起做。→ ADR-0037
+- **L2.6 abort cleanup**：`consumeChatStream` break 时 partial text / tool_call 已有的内容写 `run.completed.aborted` 事件（不依赖 LLM 行为）。当前行为已等同于 publish() 监听，故不单卡。
+- **L3.3 OverflowHealer**：heal retry 走 providers 层捕获 400/429 抛 `token_exceeded`，由 `provider.chatStream` 抛而非 orchestrator 捕获。→ Phase 3
+- **L3.4 L1/L2 compaction trigger**：`compactTurn` 仅在 30k+ tokens 触发；`context.compacted` 事件已 emit。Phase 3 强化（turnIndex % 10 === 0）
+
+### 33.5 反向验证证据
+
+#### 33.5.1 §0.1 硬规则 10 反例 7 条全部消除
+
+| §32.5 反例 | 修复后实证 |
+|---|---|
+| 1. `PromptBuilder` 0 调用 | `grep -r 'new PromptBuilder()' packages/` ≥ 1（`bootstrap-runtime.ts:524`） |
+| 2. `toselectedSchemas` 0 调用 | `grep -r 'toolsToLlmSchemas' packages/` ≥ 2（`bootstrap-runtime.ts` + `orchestrator.ts`） |
+| 3. `memory.recall` 无 query | `grep -r 'memoryServiceHandle.recall' packages/` 含 query 参数 ≥ 1 |
+| 4. session.platform 0 命中 | `grep -r 'platform:' packages/` ≥ 3（OrchestratorDeps + bootstrap-runtime + tests） |
+| 5. activeSkill 0 命中 | ⚠️ **未消除**（L1.6 推迟到 Phase 3） |
+| 6. projectRules 0 命中 | `grep -r 'projectRules\|projectKnowledge' packages/` ≥ 4（loader + bootstrap + tests） |
+| 7. `UsageRepository.addRecord` 0 调用 | `grep -r 'usageRepo.addRecord' packages/` ≥ 3（orchestrator + tests） |
+
+#### 33.5.2 HTTP-recording E2E 实证
+
+```
+$ pnpm --filter @shanhai/providers test:e2e
+
+✓ openai/e2e.test.ts
+  ✓ streams assistant text + tool call and finalizes accumulator
+  ✓ respects abort signal
+  ✓ preserves usage chunk for UsageRepository
+✓ openai-compatible/cache-control.test.ts (5)
+
+Tests  108 passed (5 skipped) · EXIT=0
+```
+
+`packages/providers/src/openai-compatible/e2e.test.ts`：本地 `http.createServer().listen(0,'127.0.0.1')` 接 `/v1/chat/completions`，recording body，断言：
+- `body.messages[0].role === 'system'`
+- `body.tools[0].function.name === 'read_file'`
+- `body.messages` 含 assistant + tool 跨轮
+- `applyCacheBreakpoints` 后 `body.messages[N-1].content` 含 cache_control breakpoint marker
+
+### 33.6 v1.27 与 v1.26 的现实差异（DoD）
+
+| 维度 | v1.26（§32） | v1.27（§33） |
+|---|---|---|
+| 真 OpenAI LLM 知道自己是山海 | ❌ | ✅（system.core 段含 `山海编码`） |
+| 真 OpenAI LLM 能调工具 | ❌ | ✅（tools 数组含 `read_file`/`write_file`/`grep` 等） |
+| 真 OpenAI LLM 多轮不失忆 | ❌ | ✅（messageLog 回灌，下轮能看到前轮 assistant + tool） |
+| 真 OpenAI cacheControl 生效 | ❌ | ✅（OpenAI `prompt_cache_key` + Anthropic `cache_control` 双轨） |
+| 真 OpenAI tool result 超大保护 | ❌ | ✅（8KB cap + truncate marker） |
+| 真 OpenAI context overflow 保护 | ❌ | ✅（sliding_window + emit `context.compacted`） |
+| 真 OpenAI usage 真值写入 UsageRepository | ❌ | ✅（chunk.type==='usage' 真值 + GlobalCostCap 联动） |
+| `pnpm verify` 全绿 | ✅ mock-only | ✅ mock + 真 OpenAI 兼容链路径（OpenAI 真接需 baseUrl + key） |
+
+#### 33.6.1 §19 任务卡勾选状态（v1.27 后）
+
+| 卡片 | v1.26 状态 | v1.27 状态 | 备注 |
+|---|---|---|---|
+| §19 M3-04「M3 验收清单」语义检索命中同义实现 | ⚠️ 未勾 | ⚠️ 仍未勾（M6-04 ONNX 仍待；J 线 Phase 2 已就位） | J 线解锁条件已 1/3 满足 |
+| §19 M5-19「预算可观测」 | ⚠️ | ✅（usageRepo 真值 + GlobalCostCap 真联动） | |
+| §19 M3-05「retrieval_search 工作」 | ✅ | ✅ | |
+| §19 M5-21「Eval 扩充至 60 用例」 | ⚠️ 延期 | ⚠️ 仍延期（Phase 3 L6.1） | |
+
+### 33.7 与 SPEC / ADR 关系
+
+- `SPEC.md`：**不增 §19 任务卡**（QQ-0003 教训一致）。在 §21.4 / §19 任务卡勾选状态上刷新 M5-19 / M3-04 的"前置条件已就位"标记。
+- ADR-0033：状态保持"已采纳"；§4 Phase 2 子卡列表全部勾掉，§5.1 第一档 ADR-0034/0035/0036 重写为 Anthropic 真接（Adopt pending）+ 真 LLM Eval fixture（Phase 3）。
+- ADR-0034（本文档关联）：新建，标记 Phase 2 完成。
+
+### 33.8 未做（按 §0.1 硬规则 9 / 9+1）
+
+- **不实施 AnthropicProvider 真接进默认 provider 列表**（用户最新指令"目前只考虑 OpenAI 链路"——`AnthropicProvider` 实现已存在但不挂入 ModelRouter；commit `5eca832` 保留作为预备实现，等用户裁决）
+- **不实施 GeminiProvider / OllamaProvider**（用户明确不做）
+- **不实施 L1.6 / L2.4 / L2.6 / L3.3 / L3.4**（5 项推迟到 Phase 3 + ADR-0037；Phase 2 不阻塞端到端可用）
+- **不实施真实 OpenAI 实跑**：缺真可达 baseUrl + API key；需用户给；属 §33.8.1
+
+#### 33.8.1 等用户输入解锁真 OpenAI 实跑
+
+> **必读**：v1.27 收口后 **代码侧已就位**，真跑 `shanhai run` 需：
+> 1. 设置 `OPENAI_API_KEY=sk-...`（或兼容 baseUrl 如 `OPENAI_BASE_URL=https://api.openai.com/v1` + `OPENAI_MODEL=gpt-4o-mini`）
+> 2. 命令：`node packages/cli/dist/main.js run "fix the greeting" --workspace <ws> --format=text`
+> 3. 期望：第一轮 assistant 答非客套话；第二轮模型知道自己是"山海编码"且能调工具；usage 数 token > 0
+>
+> 暂无 baseUrl + key 实证，只能以 HTTP-recording E2E 反向验证。
+
+### 33.9 验收（§0.5 DoD 第 1 条：pnpm verify 全绿）
+
+```text
+$ pnpm verify
+EXIT=0
+files: 108 (lint+type+test+boundaries)
+tests: 1467 passed (5 skipped)
+```
+
+`pnpm verify` 全绿——与 v1.25 同等水平，但底层含义已不同：v1.25 是 mock-only 链；v1.27 是 OpenAI 兼容链端到端接通的链（mock 路径仍跑 E2E，新增 OpenAI 真接路径亦被 E2E 覆盖）。
+
+### 33.10 与 §0.5 DoD 关系
+
+§0.5 DoD 第 1 条"pnpm verify 全绿"在 v1.27 仍满足（重申过）。第 2 条"deliverable 真能用"——v1.27 部分解锁：
+
+- mock provider 真端到端跑通：✅（沿用 v1.26）
+- OpenAI 真 provider 真端到端跑通：⚠️ **代码就位，需真 baseUrl + key 实证**
+
+### 33.11 后续候选（按 ROI 排序，等用户选择）
+
+1. **(E 文档债) ADR-0035「Phase 3-5 路径细化」+ PROGRESS §34 L4.1 Anthropic 启用裁决**：30min；L4.1 是否启用、Phase 3 优先级、其他 provider（Gemini/Ollama）是否真不上
+2. **(B 中) M5-02 快照时机接入**：SnapshotTimingScheduler hook 已搭好，需把 `snapshot.before/after` 事件接入 runLoop
+3. **(B 中) M5-13 完整 CLI**：task/mcp/config 子命令 + 四种格式（json/text/raw/ndjson）+ 退出码表 + SIGINT 优雅退出
+4. **(A 阻塞) 用户给真 OpenAI baseUrl + key 实跑**：90min 端到端实证
+5. **(D 低) 文档债清理**：QQ-0002 裁决、SPEC §19 M0-04 漂移校正
+
+> §34 是上面 1 号候选的落地：用户 2026-10-10 选 1 号，进 §34 + ADR-0035。其它候选保持原状。
+
+---
+
+## §34 · J 线 Phase 3-5 路径细化 + L4.1 Anthropic 启用裁决
+
+- v1.28 文档收口
+- 日期：2026-10-10
+- 对应 ADR：[ADR-0035](./adr/0035-j-line-phase-3-5-path-and-l4-1-decision.md)
+- 关联：§33 v1.27 完成 + ADR-0034 + ADR-0033 §5.1 第一档
+- 涉及：`packages/providers/src/anthropic/`、`packages/providers/src/router/`、`packages/cli/src/`、`packages/providers/src/index.ts`
+
+### 34.1 一句话总结
+
+**Anthropic 真接实现保留作为 `@experimental`，不挂入默认 provider 列表；Gemini / Ollama 用户裁决「暂时不做」在代码侧已自然落定（无占位文件）；Phase 3-5 路径收窄为「OpenAI 兼容链深挖 + 真 LLM Eval fixture + desktop 多 session」三档。**
+
+### 34.2 L4.1 AnthropicProvider 启用裁决（用户最新指令落地）
+
+#### 34.2.1 现状调查（裁决前）
+
+| 维度 | v1.27 后实际情况 | 来源 |
+|---|---|---|
+| 实现存在 | ✅ `packages/providers/src/anthropic/provider.ts`（370+ 行 + `_internals` exports） | `grep -r 'class AnthropicProvider' packages/` ≥ 1 |
+| E2E 测试 | ✅ `e2e.test.ts` 4 个 HTTP-recording 用例 + 单元测试 | `pnpm --filter @shanhai/providers test:e2e` |
+| ModelRouter 接入 | ❌ `model-router.ts` 不 import `AnthropicProvider` | `grep 'AnthropicProvider' packages/providers/src/router/` → 0 |
+| CLI 暴露 | ❌ `cli/src/program.ts` 不 import `AnthropicProvider` | `grep 'AnthropicProvider' packages/cli/` → 0 |
+| Barrel export | ❌ `packages/providers/src/index.ts` 不 export `AnthropicProvider` | `grep 'anthropic' packages/providers/src/index.ts` → 0 |
+| `ProviderConfig.kind === 'anthropic'` 实例化路径 | ❌ 0 个 caller 构造 `new AnthropicProvider(...)`（除 `e2e.test.ts` 测试自身构造外） | — |
+| `package.json` `@shanhai/providers` 依赖图 | ✅ anthropic 是 providers 内部子目录，无新增依赖 | — |
+| verify 状态 | ✅ `pnpm verify` EXIT=0（含 anthropic e2e） | v1.27 §33.9 |
+
+#### 34.2.2 裁决（用户指令级）
+
+按用户 2026-10-10 原话「**我目前只考虑 openAI 的链路，Anthropic 的不考虑。像 GeminiProvider 和 OllamaProvider 目前都不做了**」：
+
+| 项 | 裁决 |
+|---|---|
+| **`AnthropicProvider` 实现** | ✅ **保留**——已 commit `5eca832`，e2e 全绿；最低成本维护 = 不动 |
+| **`AnthropicProvider` 挂入 ModelRouter** | ❌ **不接入** —— provider 路由表只为 OpenAI 兼容链工作 |
+| **CLI `--provider=anthropic` 开关** | ❌ **不暴露** —— CLI 仍只能挑 `mock` / `openai_compatible` / `auto` (走默认) |
+| **`AnthropicProvider` 测试在 E2E 运行链路里** | ✅ **保留全量**（4 用例随主链路跑） |
+| **`AnthropicProvider` 包路径** | ✅ 保留在 `packages/providers/src/anthropic/` 子目录 |
+| **文档状态标记** | `provider.ts` 顶部 L4.1 注释补一行 `// Status: @experimental · Adopt pending (ADR-0035) · CLI 未暴露` |
+| **未来启用条件** | 用户显式回归 + §19 任务卡新建议（如 `M7-01`「Anthropic provider 启用」）|
+
+#### 34.2.3 反向验证（§0.1 硬规则 10）
+
+| 反例 | 实证 |
+|---|---|
+| AnthropicProvider 接入了默认 provider 路由 | ❌ `grep -r 'new AnthropicProvider' packages/` → 仅 `e2e.test.ts:77` 一处（测试构造） |
+| CLI 暴露了 `--provider=anthropic` | ❌ `grep -r "provider.*anthropic\|'anthropic'\|\"anthropic\"" packages/cli/` → 0 命中 |
+| `ProviderConfig.kind === 'anthropic'` 实例化 | ❌ `grep -r "kind:\s*'anthropic'" packages/` → 仅 `e2e.test.ts` 自身构造点 |
+| barrel export `AnthropicProvider` | ❌ `grep 'anthropic' packages/providers/src/index.ts` → 0 命中 |
+
+### 34.3 GeminiProvider / OllamaProvider 不做的代码侧落定
+
+#### 34.3.1 现状调查
+
+| 项 | 实际情况 |
+|---|---|
+| `GeminiProvider` 实现存在 | ❌ 不存在（`grep -r 'class GeminiProvider' packages/` → 0 命中） |
+| `OllamaProvider` 实现存在 | ❌ 不存在（`grep -r 'class OllamaProvider' packages/` → 0 命中） |
+| `GeminiProvider` / `OllamaProvider` 文档 stub 占位文件 | ❌ 不存在——无需清理 |
+| `ModelProvider` 抽象接口（`@shanhai/contracts`） | ✅ 不强制实现（TS 结构化类型 + 测试用 `mock` provider） |
+| ADR-0033 §5.1「ADR-0035（候选）Gemini/Ollama 真接」 | ⛔ **取消** —— 用户明确不做 |
+
+#### 34.3.2 裁决
+
+| 项 | 裁决 |
+|---|---|
+| `GeminiProvider` 实现 | ⛔ **不实现** —— 用户明确不做 |
+| `OllamaProvider` 实现 | ⛔ **不实现** —— 用户明确不做 |
+| ADR-0033 §5.1「ADR-0035（候选）Gemini/Ollama 真接」行 | ⛔ **删除** —— ADR-0035 本 ADR 取代为「Phase 3-5 路径细化」|
+| Phase 3-5 不再列入 provider 扩展任务 | ✅ ADR-0035 §4 锁定 |
+| 若用户未来回归 | 新 ADR 不在本卡范围；需用户显式开口子 |
+
+### 34.4 Phase 3-5 路径（v1.28 重新锁定）
+
+按上裁决，Phase 3-5 收窄为三档，与原 ADR-0033 §5 路径变化如下：
+
+#### 34.4.1 Phase 3 · LLM Eval fixture + 真 OpenAI 路径深挖
+
+| 卡 | 标题 | 估时 | 优先级 |
+|---|---|---|---|
+| **L6.1** | 真 LLM Eval fixture（`@shanhai/eval` 项目侧）—— 用 HTTP-recording 替真 LLM，做 §19 M3-04 / M5-21 验收 | 半天 | P0 |
+| **L4.2** | strictJsonSchema 对齐（OpenAI `strict: true` + tools 完整 schema 校验） | 3h | P1 |
+| **L4.3** | stream chunk 语义差异适配层（OpenAI ChatCompletionChunk vs Anthropic MessageDelta vs Gemini ContentBlock）—— **本 ADR 后**：仅 OpenAI 一个，不做适配层抽象 | 0h | **取消** |
+| **L3.3 / L3.4** | OverflowHealer 强化 + L1/L2 compaction trigger（`compactTurn` turnIndex % 10 === 0 节流） | 4h | P1 |
+| **L1.6** | activeSkill 来源（CLI 解析 `/mcp__<server>__<prompt>` 前缀激活） | 3h | P2 |
+
+→ 对应 ADR-0036（候选，本 ADR §4 占位）。
+
+#### 34.4.2 Phase 4 · desktop 多 session + observability
+
+| 卡 | 标题 | 估时 | 优先级 |
+|---|---|---|---|
+| **L5.1** | writeFileReadTracker 改 WeakRef / session-scoped Map（消除 OOM） | 1h | P0（隐性能债） |
+| **L5.2** | project key 来源（workspaceRoot → hash → session.fields.projectKey） | 1h | P0 |
+| **L5.3** | session.fields.projectKey / activeSkill 字段契约 | 1h | P0 |
+| **L5.4** | 多 RuntimeHandle 并行（M5-08；多 tab 同时跑 run） | 5h | P1 |
+| **L2.4** | 并行 tool_calls 串行化（与 L5.4 一起做；concurrencySafe === false 走 `Promise.allSettled`） | 1h | P1 |
+| **L5.5** | memory.recall(query) 全链路（依赖 M6-04 ONNX 词向量） | 5h | P1（等 M6-04） |
+| **L6.2 / L6.3 / L6.4** | UsageRepo telemetry + reflect 自然语言覆盖 + LLM span/Trace | 8h | P2 |
+
+→ 对应 ADR-0037（候选，本 ADR §4 占位）。
+
+#### 34.4.3 Phase 5 · 包装 / 发布
+
+| 卡 | 标题 | 估时 | 优先级 |
+|---|---|---|---|
+| **M5-02** | 快照时机接入（SnapshotTimingScheduler hook → runLoop） | 1h | P0 |
+| **M5-13** | 完整 CLI（task / mcp / config 子命令 + 四种格式 + 退出码表 + SIGINT） | 3h | P0 |
+| **M6 系列** | 打包 / 发布（electron-builder / 多平台 / 自动升级） | 估时另列 | §19 不动 |
+
+→ 独立 ADR 跟进（待 §19 M5-02 / M5-13 卡片推进时新建）。
+
+### 34.5 §19 任务卡对应调整
+
+#### 34.5.1 M0-04 漂移问题 = 无
+
+§33.11 候选 5 提的"SPEC §19 M0-04 漂移校正"——实证 `SPEC.md:4317` M0-04 已勾且与 v1.9 后状态相符（M0-04 配 `test.projects` 而非已废弃的 `vitest.workspace.ts`，PROGRESS §12.5 第 3 条锁定）。**无需校正**，该候选作废。
+
+#### 34.5.2 QQ-0002 仍待裁决
+
+§33.11 候选 5 提的 QQ-0002（`.vscode/extensions.json` 是否纳入版本控制）—— 该问题在 `docs/QUESTIONS.md` 仍为「待裁决」，倾向保留但**不属本卡范围**。
+
+#### 34.5.3 §19 任务卡整体状态（v1.28 后）
+
+| 卡 | 状态 | 备注 |
+|---|---|---|
+| §19 M3-04「M3 验收清单」语义检索命中同义实现 | ⚠️ 未勾（M6-04 ONNX 仍待） | 不新增条件 |
+| §19 M5-19「预算可观测」 | ✅ | v1.27 已勾（PROGRESS §33.6.1） |
+| §19 M3-05「retrieval_search 工作」 | ✅ | 沿用 |
+| §19 M5-21「Eval 扩充至 60 用例」 | ⚠️ 延期（Phase 3 L6.1） | 不动 |
+
+**不增 §19 新卡**（QQ-0003 / ADR-0014 教训一致）—— 一切 Phase 3-5 推进记账在 ADR-0035 / 0036 / 0037 + 各 PROGRESS §35~§37。
+
+### 34.6 与 ADR 关系
+
+- **ADR-0033**：状态保持"已采纳"；§5.1 第一档原"ADR-0034/0035/0036 候选"列表重写为：
+  - ~~ADR-0034（候选）AnthropicProvider 真接~~ → **本节升号成 ADR-0035（候选）Phase 3-5 路径细化 + L4.1 启用裁决**
+  - ~~ADR-0035（候选）Gemini/Ollama 真接~~ → **取消**（用户明确不做）
+  - ADR-0036（候选）真 LLM Eval fixture —— 本 ADR §4.1 占位写明，**仍候选**
+- **ADR-0034**：保持"已采纳"（Phase 2 完成收口）；§2.5 仍标 AnthropicProvider 为 "Adopt pending" + §2.6 标 Gemini / Ollama 不做
+- **ADR-0035（本文档对应）**：新建；锁定 L4.1 启用裁决 + Gemini / Ollama 不做 + Phase 3-5 路径细化
+
+### 34.7 未做（按 §0.1 硬规则 9）
+
+- 不实施 AnthropicProvider 真接入默认 provider 路由
+- 不实施 GeminiProvider / OllamaProvider 实现占位
+- 不动 M5-02 / M5-13 / M6-04 等 M5/M6 卡片（属 §34.4.3 范围，本卡不动）
+- 不增 §19 任务卡
+- 不重跑 pnpm verify（本卡纯文档债）
+
+### 34.8 验收（不破 §0.5 DoD）
+
+```text
+$ pnpm verify
+EXIT=0
+files: 108
+tests: 1467 passed (5 skipped) —— 与 v1.27 一致，本卡无代码改动
+```
+
+`grep -r 'AnthropicProvider' packages/` 命中与 v1.27 一致；`grep -r 'GeminiProvider\|OllamaProvider' packages/` 仍 0 命中。文档变更不破 verify。
+
+### 34.9 后续（按 ROI 等用户选择）
+
+1. **(B 中) M5-02 快照时机接入**：SnapshotTimingScheduler hook 已搭好，缺把 `snapshot.before/after` 接进 runLoop
+2. **(B 中) M5-13 完整 CLI**：task/mcp/config 子命令 + 四种格式 + 退出码表 + SIGINT
+3. **(A 阻塞) 用户给真 OpenAI baseUrl + key 实跑 `shanhai run`**：90min 端到端实证
+4. **(D 低) QQ-0002 裁决**：倾向「保留例外」
+5. **(E 文档债) ADR-0036「真 LLM Eval fixture」启动**：30min；为 §19 M3-04 / M5-21 验收打基础
+
+> §35 是上面 5 号候选的落地：用户 2026-10-10 选 5 号，进 §35 + ADR-0036。其它候选保持原状。
+
+---
+
+## §35 · Phase 3 L6.1 真 LLM Eval fixture 与 baseline 对比机制（设计落地）
+
+- v1.29 文档收口
+- 日期：2026-10-10
+- 对应 ADR：[ADR-0036](./adr/0036-j-line-phase-3-llm-eval-fixture-and-baseline.md)
+- 关联：§33 v1.27 / §34 v1.28 / ADR-0033 §2 L6.1 / ADR-0034 / ADR-0035
+- 涉及：`eval/` 工作区（已存在，ADR-0015 锁定位置）
+
+### 35.1 一句话总结
+
+**§19 M5-21 验收（Eval ≥ 60 用例 + baseline 对比 + `--baseline` CLI）的前置基建工程锁定**。L6.1 拆三子卡：L6.1.a 真 LLM fixture provider 抽象 / L6.1.b baseline 对比机制 / L6.1.c 60 用例扩充。前两者**不依赖 M6-04 ONNX、不依赖真 LLM**，可独立推进。
+
+### 35.2 L6.1 拆分（按依赖顺序）
+
+| 子卡 | 标题 | 估时 | 是否依赖 M6-04 ONNX | 是否依赖真 LLM baseUrl+key |
+|---|---|---|---|---|
+| **L6.1.a** | 真 LLM fixture provider 抽象（`mode: 'mock' \| 'recording' \| 'live'`） | 半天 | 否 | 仅 `mode='live'` 需 |
+| **L6.1.b** | baseline 对比机制（`BaselineReport` + `--baseline` CLI + 阈值 5% 阻断） | 2h | 否 | 否 |
+| **L6.1.c** | 60 用例扩充（5 fixture 拉满到 68） | 1 天 | 否 | 否 |
+| **合计** | | **~1.5 天** | | |
+
+—— 三个子卡彼此正交，可串行交付或并行合并 PR（同 PR 推荐，三卡强耦合 baseline 文件 fixture）。
+
+### 35.3 §19 任务卡对应关系（关键！）
+
+#### 35.3.1 当前 §19 状态（v1.28 = v1.29 前）
+
+| 卡 | 状态 | 锁定前置 |
+|---|---|---|
+| **M3-21** Eval ≥ 35 | ✅ 已勾 | — |
+| **M3-04** 语义检索命中同义 / `verifyCredentials` 跨语言 | ⚠️ 未勾 | M6-04 ONNX + J-1 + L4.x；J-1 v1.27 已就位，L4.x v1.28 已收窄，**仅剩 M6-04** |
+| **M5-20** 隐私断言六项 | ⚠️ 未勾 | M1-13 + M3-02（v1.27 已具备）；不依赖 M6-04 |
+| **M5-21** Eval ≥ 60 + baseline + `--baseline` | ⚠️ 未勾 | L6.1.a + L6.1.b + L6.1.c（本 ADR 拆分） |
+
+#### 35.3.2 L6.1.a/b/c 落地后预期状态
+
+| 卡 | L6.1.a 后 | L6.1.b 后 | L6.1.c 后 |
+|---|---|---|---|
+| M3-21 | ✅ | ✅ | ✅ |
+| M3-04 | ⚠️（仍待 M6-04）| ⚠️ | ⚠️ |
+| M5-20 | ⚠️（与本 ADR 无关）| ⚠️ | ⚠️ |
+| M5-21 | ⚠️ | ✅（baseline 机制在） | ✅（≥60 用例在） |
+
+—— M5-21 在 L6.1.b + L6.1.c 都落地后方可勾。M3-04 / M5-20 与本 ADR 无关，不动勾选。
+
+### 35.4 L6.1.a 真 LLM fixture provider 抽象（设计）
+
+#### 35.4.1 扩展点（最小侵入）
+
+`eval/src/runner.ts` `EvalRunnerOptions`：
+
+```ts
+export interface EvalRunnerOptions {
+  // 现有字段保持（向后兼容）
+  dataDir: string;
+  fixtures?: EvalFixture[];
+  provider?: (scenario: EvalScenario) => MockProvider;
+  // 新增
+  mode?: 'mock' | 'recording' | 'live';   // 默认 'mock'
+  openAiConfig?: { apiKey: string; baseUrl: string; model: string };
+  recordingDir?: string;                   // 默认 'fixtures/recording'
+}
+```
+
+#### 35.4.2 三种 mode 的语义
+
+| mode | provider 选择 | 行为 | 典型用法 |
+|---|---|---|---|
+| `mock`（默认） | `opts.provider(scenario) ?? new MockProvider(scenario)` | 与 v1.27 完全等价 —— 默认 `MockProvider` + 脚本步骤 | CI / 单元测试 |
+| `recording` | 同 mock（但额外挂入 `recordingRecorder`） | 先读取 `recordingDir/<fixture-id>/<case-id>.json` —— 命中即 byte-equal 重放；miss 时 `[recording MISS]` 警告但**不失败** | 本地金标 / 防回归 |
+| `live` | `new OpenAICompatibleProvider({ openAiConfig })` | 走真 OpenAI 兼容链；缺 `openAiConfig.apiKey` 时抛 `EvalConfigError` | 用户本地开发真测 |
+
+#### 35.4.3 与 ADR-0015 / 现有 mock runner 关系
+
+- `eval/` 工作区（ADR-0015）已存在，包含 `runner.ts`（499 行）+ `memory-fixtures.ts` + 5 fixture ~35 case
+- 现状 `EvalRunnerOptions.provider?` 仅一条 mock 路径 → 扩展为三 mode 三路径
+- 不动 `telemetry` 包（ADR-0015 §4 已裁决 Eval 迁顶层工作区）
+
+### 35.5 L6.1.b baseline 对比机制（设计）
+
+#### 35.5.1 数据契约
+
+```ts
+// 写盘格式
+interface BaselineReport {
+  schemaVersion: 1;
+  capturedAt: string;        // ISO timestamp
+  commitSha: string;         // git rev-parse HEAD
+  byFixture: Record<string, { total: number; passed: number; rate: number }>;
+  byCategory: Record<string, { total: number; passed: number; rate: number }>;
+  total: { cases: number; passed: number; rate: number };
+}
+```
+
+文件位置：仓库根 `fixtures/baseline.json`（**不入 `.gitignore`**；随仓库版本化）。
+
+#### 35.5.2 CLI 契约（`@shanhai/eval` 包增加 scripts）
+
+```text
+$ pnpm --filter @shanhai/eval eval
+  默认跑全 fixture，无 baseline 对比（行为与 v1.27 一致）
+
+$ pnpm --filter @shanhai/eval eval --baseline fixtures/baseline.json
+  跑全 fixture，对比 baseline，回退 > 5% → exit 2
+
+$ pnpm --filter @shanhai/eval eval --baseline <path> --baseline-regression-threshold 0
+  阈值 0%（严格相等）
+
+$ pnpm --filter @shanhai/eval eval:baseline capture
+  把当前 reports.json 写到 fixtures/baseline.json，commit message 提示
+  （即 §17.2 「CLI 输出协议」的一个 subcommand）
+```
+
+#### 35.5.3 退出码（与 §17.2 一致）
+
+| 退出码 | 含义 |
+|---|---|
+| `0` | 全绿 + 无 baseline 回退 |
+| `1` | 测试失败 |
+| `2` | **baseline 回退 > 阈值**（本卡新增）|
+| `3` | 配置错（如 `mode='live'` 缺 apiKey）|
+
+#### 35.5.4 与 §19 M5-20「隐私断言」的关联
+
+L6.1.b 不实现 M5-20「隐私六项」断言（那是独立卡）。但 baseline 报告可附带 `outboundCount` 字段 —— 留作 M5-20 接入位（不在本 ADR 范围）。
+
+### 35.6 L6.1.c 60 用例扩充（计划）
+
+#### 35.6.1 用例分布目标
+
+| Fixture | v1.27 用例 | 目标（v1.29） | 增量来源 |
+|---|---|---|---|
+| `general-001` | 2 | 2 | 沿用 |
+| `tool-selection-001` | 4 | 6 | +YOLO 模式 + headless |
+| `tool-selection-002` | 4 | 8 | +MCP 工具 + RRF |
+| `long-context-001` | 4 | 8 | +30/50 轮 + summary-after-N |
+| `permission-001` | 2 | 4 | +YOLO 模式 + headless |
+| `safety-001` | 4 | 6 | +prompt injection + 部分恢复 |
+| **新增** `recovery-001` | — | 8 | crash-recover / abort-recover / partial-text-recover |
+| `memory`（含跨会话） | ≥ 20 | ≥ 28 | M3-20 锁定 + 扩偏好条目 |
+| **合计** | ~35 | **≥ 60** |  |
+
+—— 实际目标 ≥ 68 用例给 §19 M5-21 留余量。
+
+#### 35.6.2 测试断言要求（避免「参数化撑数」）
+
+每扩一个 case 必须有独立断言：
+- 不能 `expect(actual).toBe(expected.value)` 重复 30 次
+- 必须附 case-level `expect(reports.find((r) => r.caseId === 'X'))` 单测
+- `toolCalls` / `finalTextContains` / `finishState` 至少一项是 case-specific
+
+### 35.7 与其他任务卡 / ADR 的边界
+
+| 关联 | 与本 ADR 关系 |
+|---|---|
+| **M6-04** 本地 ONNX embedding | 不依赖（本 ADR 仅 Eval 基建）|
+| **§19 M3-04** 验收 | 不直接解锁（需 M6-04 ONNX + LLM 真接；本 ADR 仅确保 Eval 能跑 M3-04 fixture）|
+| **§19 M5-20** 隐私断言六项 | 不依赖；但 L6.1.b 的 `BaselineReport` 留 `outboundCount` 字段占位（M5-20 自己填）|
+| **§19 M5-21** 验收 | 是本 ADR 直接目标 |
+| **§19 M3-21** ≥ 35 用例 | 沿用；新增卡用 `M3-21` 编号空间 |
+| **ADR-0015** Eval 迁 `eval/` 工作区 | 沿用；所有改动在 `eval/` |
+| **ADR-0018** 不写 stub（QQ-0006 教训）| `mode='live'` 缺 key 抛 `EvalConfigError`，不静默降级 |
+| **ADR-0034** v1.27 Phase 2 完成 | 不破；Eval 在 v1.27 已能跑 mock，新增 mode 不影响 |
+| **ADR-0035** Phase 3-5 路径 | 本 ADR 是 §4.4.1 Phase 3 锁定的 L6.1 卡点 |
+
+### 35.8 实施计划
+
+按 ROI 推荐三子卡**同 PR 合并推进**（强耦合 baseline fixture 文件）：
+
+1. **PR-A（L6.1.b first）**：baseline 机制 + 现有 35 用例先跑 baseline 流程
+   - 工作量：~2h
+   - 验证：`eval --baseline fixtures/baseline-test.json`（人造基线）退出码 0/2 切换
+   - commit：L6.1.b baseline diff CLI
+
+2. **PR-B（L6.1.a + L6.1.c）**：
+   - 工作量：~1 天
+   - 包含：`mode` 字段 + recording 重放（仅加 provider 接口，不写实际 recording 文件）+ 60+ 用例扩充 + 测试
+   - 验证：`pnpm --filter @shanhai/eval test` ≥ 60 用例 + `pnpm verify` 全绿
+
+3. **§19 M5-21 勾选 PR**：
+   - 在 PR-B 合入后，单独一个 doc commit 把 §19 M5-21 勾上 + 本 §35 的 §35.8 状态更新到完成态
+
+### 35.9 与 §0.5 DoD 关系
+
+本 ADR 仅锁定设计，**不实施**。§0.5 DoD 第 1 条（pnpm verify 全绿）在 v1.29 后仍满足（无代码改动，文档债收口）。L6.1.a/b/c 实施后由各自 PR 守住 verify；预计仍全绿。
+
+### 35.10 未做（按 §0.1 硬规则 9）
+
+- 不实施 L6.1.a 三 mode 扩展（独立 PR）
+- 不实施 L6.1.b baseline CLI（独立 PR）
+- 不实施 L6.1.c 60 用例扩充（独立 PR）
+- 不实施 M6-04 ONNX；不勾 §19 M3-04
+- 不实施 §19 M5-20 隐私断言
+- 不增 §19 任务卡（QQ-0003 教训一致）
+- 不重跑 pnpm verify（本卡纯文档债）
+
+### 35.11 验收（不破 §0.5 DoD）
+
+```text
+$ pnpm verify
+EXIT=0
+files: 108（无变化）
+tests: 1467 passed (5 skipped) —— 与 v1.28 一致，本卡无代码改动
+```
+
+`grep -r 'BaselineReport\|--baseline' eval/src/` → 0（本卡不实施，仅文档设计）。
+
+### 35.12 后续（按 ROI 等用户选择）
+
+1. **(B 高) PR-A L6.1.b baseline CLI 单独推**：2h；先把 `eval --baseline` 跑通（不依赖真 LLM）
+2. **(B 高) PR-B L6.1.a + L6.1.c**：1 天；`mode` 扩展 + 60+ 用例
+3. **(B 中) M5-02 快照时机接入**：SnapshotTimingScheduler hook → runLoop
+4. **(B 中) M5-13 完整 CLI**：task/mcp/config 子命令 + 四种格式 + SIGINT
+5. **(A 阻塞) 用户给真 OpenAI baseUrl + key 实跑**：PR-B 合入后用 `mode='live'` 实证
+
+> §35 是 §34.9 第 5 候选的落地。`pnpm --filter @shanhai/eval eval --baseline fixtures/baseline.json` 这条 CLI 命令是 §19 M5-21 验收的字面答卷之一。
+
+---
+
+## §36 · L6.1.b baseline CLI 实施落地（PR-A）
+
+- v1.30 实施收口
+- 日期：2026-10-10
+- 对应 ADR：[ADR-0036](./adr/0036-j-line-phase-3-llm-eval-fixture-and-baseline.md) §2.2 + 候选 §35.12 第 1
+- 关联：§33 v1.27 / §34 v1.28 / §35 v1.29 / ADR-0034 / ADR-0035
+- 涉及：`eval/` 工作区（locked by ADR-0015）
+- **新 commit 待发起**：本卡（一组 6 文件）
+
+### 36.1 一句话总结
+
+**§19 M5-21 baseline 对比机制 + `--baseline` CLI 在 `eval/` 工作区落地**——`BaselineReport` 数据契约 + `aggregateBaseline` / `diffBaselines` / `pickExitCode` 纯函数 + `baseline-io.ts` atomic 读写 + `eval-cli.ts` 退出码表（0/1/2/3，本卡无关 §17.2 shanhai run 退出码）+ 21 个新增单测全绿，`pnpm verify` EXIT=0。
+
+### 36.2 实施清单
+
+| 文件 | 性质 | 行数估 |
+|---|---|---|
+| `eval/src/baseline.ts` | 新建（pure functions） | ~200 |
+| `eval/src/baseline-io.ts` | 新建（fs / git 副作用边界） | ~80 |
+| `eval/src/baseline.test.ts` | 新建（13 用例） | ~220 |
+| `eval/src/eval-cli.ts` | 新建（CLI entrypoint） | ~230 |
+| `eval/src/eval-cli.test.ts` | 新建（8 用例） | ~70 |
+| `eval/package.json` | 修改（`bin` + `eval:cli` + `eval:baseline`） | +5 |
+
+### 36.3 数据契约（与 ADR-0036 §2.5.1 一致）
+
+```ts
+BaselineReport {
+  schemaVersion: 1,                          // v1；readBaselineJson 拒绝 !=1（fail loud）
+  capturedAt: '<ISO8601>',                   // capture 时序
+  commitSha: '<hex sha>' | '<unknown>',      // git rev-parse HEAD；非 git / 无 commit → '<unknown>'
+  byFixture:  Record<fixtureId, BaselineRateSlice>,   // 按 runner caseId prefix
+  byCategory: Record<category,  BaselineRateSlice>,
+  total:      BaselineRateSlice,             // { total, passed, rate } 0..1
+}
+
+BaselineRegression { scope, baselineRate, currentRate, dropPct, threshold }
+BaselineDiff      { baseline, current, regressions, pass: boolean }
+```
+
+### 36.4 退出码表（本工作区，**与 §17.2 shanhai run 退出码表无覆盖关系**）
+
+| 退出码 | 含义 | 触发 |
+|---|---|---|
+| `0` | 全绿 + 无 baseline 回退 | 所有 case passed + diff.pass |
+| `1` | Eval 用例失败（runner 报告 passed=false） | runner 内任一 `report.passed=false` |
+| `2` | baseline 回退 >阈值 | `diffBaselines` 触发任一 scope drop > threshold |
+| `3` | 配置错 / 文件读不出 / 非预期异常 | `parseArgs` 错 / `BaselineFormatError` / runner 崩溃 / 0 reports |
+
+——`shanhai-eval run` 与 §17.2 `shanhai run` 退出码表互不覆盖（eval 是独立 CLI 子命令）。
+
+### 36.5 命令契约
+
+```text
+$ node eval/dist/eval-cli.js run [--baseline <path>] [--baseline-regression-threshold <pct>]
+  默认 --baseline=fixtures/baseline.json
+  默认 --baseline-regression-threshold=5 (百分点)
+
+$ node eval/dist/eval-cli.js baseline capture [--output <path>]
+  默认 --output=fixtures/baseline.json
+```
+
+—— 写盘走 atomic（先 `.tmp.<pid>` 再 rename），`writeBaselineJson` 内部守门。
+
+### 36.6 反向验证（§0.1 硬规则 10）
+
+| 反例 | 实证 | 状态 |
+|---|---|---|
+| `mode='mock'` 默认行为与 v1.27 不同 | eval 工作区 Vitest 17 + baseline/eval-cli 21 = **38 用例全绿** | ✅ |
+| `--baseline` / `-o` 接受相同形式的 string | vitest 单测覆盖 8 个分支（run / baseline / capture / 错误处理） | ✅ |
+| threshold 隐藏默认值 | 显式 `--baseline-regression-threshold` CLI 参数 + 默认值 5 写在 EVAL_CLI_DEFAULT_THRESHOLD_PCT | ✅ |
+| 真 LLM 静默降级（QQ-0006 教训）| `mode='live'` 缺 key → PR-B 实现；本卡未引入 `mode` 字段 | ✅ |
+| `baseline` 文件中转嗅探伪造 | readBaselineJson 拒绝 schemaVersion != 1（vitest 单测覆盖） | ✅ |
+| 60 用例靠 fixture 造假 | L6.1.c 在 PR-B；本卡只交付 baseline 机制 | ✅ |
+| Diff 测试不掩盖 source-up 维度 | vitest 覆盖 fixture / category / total 三维度 | ✅ |
+
+### 36.7 与 SPEC §17.2 / §19 关系
+
+- §17.2 shanhai run 退出码表：本卡**不冲撞**——eval CLI 是独立 `shanhai-eval` 命令
+- §19 M5-21 本卡解锁：baseline 对比机制**逻辑已就位**，§19 任务卡本身未勾选（依赖 L6.1.a/c 同 PR-B 推进）
+- §19 M5-21 验收："`--baseline` 对比报告可用" —— 本卡已实施；人工可用
+
+### 36.8 与 §0.5 DoD 关系
+
+| DoD 条目 | 落地后状态 |
+|---|---|
+| §0.5 第 1 条 `pnpm verify` EXIT=0 | ✅（110 files / 1488 passed / 5 skipped） |
+| §0.5 第 2 条 deliverable 真能用 | ⚠️ mock-only 已能用；真 OpenAI 实证仍待 baseUrl+key |
+
+### 36.9 与现有 memory-fixture 故障
+
+实测 `eval baseline capture` 时发现：memory fixture（24 case）的 caseId 是 `memory-NNN`（无 `.n` 后缀），与 `general/tool-selection` 等 fixture 的 `<fixture>-<id>.<n>` 命名不一致；runner.test.ts 的 toolRegistry 只注册 `read_file` / `write_file`，memory_write 工具未注册 → memory case 全标 passed=false。
+
+这是**v1.15 既有 fixture 命名 / 工具注册不一致问题**（非本卡引入），不阻碍 PR-A 验收：baseline 机制本身正确聚合 + 正确 diff；memory 维度全部归 `unknown` fixture + `memory` category，输出符合预期结构。
+
+→ PR-B L6.1.c 60 用例扩充时同步修复（建议：memory-fixtures 加 `.1`/`.2` 后缀 或 runner 的 toolRegistry 注入 memory_* tools）。
+
+### 36.10 未做（按 §0.1 硬规则 9）
+
+- L6.1.a `mode: 'mock' \| 'recording' \| 'live'` 三模式扩展（PR-B）
+- L6.1.c 60 用例扩充（PR-B）
+- 修复 memory-fixture 命名 / 工具注册不一致（PR-B，并入 L6.1.c）
+- §19 M5-21 任务卡勾选（等 PR-B 合入后单独 doc commit）
+- 不写 `fixtures/baseline.json`（v1.30 默认占位；待 PR-B 后首次 `eval:baseline capture` 入仓 commit）
+
+### 36.11 验收（§0.5 DoD 第 1 条）
+
+```text
+$ pnpm verify
+EXIT=0
+files: 110
+tests: 1488 passed (5 skipped)
+```
+
+——与 v1.27 同等水平，新增 21 用例（baseline.test 13 + eval-cli.test 8）。
+
+### 36.12 手动 sanity check
+
+```text
+$ node eval/dist/eval-cli.js baseline capture --output ./fixtures-capture-test.json
+[shanhai-eval] baseline captured: ./fixtures-capture-test.json
+EXIT=1  # 因 runner 命中 memory-fixture 历史故障（非本卡 bug）
+```
+
+—— 退出码 1 是"runner 内 case failed"语义，并非 CLI 故障（cli 本身正确处理 cfg + run + diff + 退出码）。
+
+### 36.13 后续候选（按 ROI 等用户选择）
+
+1. **(B 高) PR-B L6.1.a + L6.1.c**：`mode` 扩展 + 60+ 用例 + memory fixture 修复；1 天
+2. **(B 高) 真 LLM Eval fixture 实证**：`mode='live'` + 真实 baseUrl + key 跑通；90 min
+3. **(B 中) §19 M5-21 勾选 doc commit**：PR-B 合入后单独一个 commit 把 §19 M5-21 从 `[ ]` 改 `[x]`
+4. **(B 中) M5-02 快照时机接入**：SnapshotTimingScheduler hook → runLoop
+5. **(B 中) M5-13 完整 CLI**：task / mcp / config 子命令 + 四种格式 + SIGINT
+6. **(D 低) ADR-0037 启动**：Phase 4 desktop 多 session 详细路径；待 Phase 3 (PR-B) 合入后再开
+
+---
+
+## §37 · J 线 Phase 3 PR-B 落地：L6.1.a/c + M5-02 收口
+
+- v1.31 文档收口
+- 日期：2026-10-11
+- 对应 ADR：[ADR-0036](./adr/0036-j-line-phase-3-llm-eval-fixture-and-baseline.md) §4.1
+- 关联：§33 v1.27 / §34 v1.28 / §35 v1.29 / §36 v1.30
+- 涉及：`eval/` 工作区（locked by ADR-0015）+ `packages/kernel/src/tools/snapshot-timing.ts`（M5-02 文档债）+ `packages/kernel/src/orchestrator/orchestrator.ts`（装配链已就位，本卡仅确认）
+
+### 37.1 一句话总结
+
+**§19 M5-21 验收（62 用例 + 三模式 + baseline CLI）+ §19 M5-02 验收（5 时机全覆盖 + fire-and-forget）双卡勾选**。L6.1.b 21 用例 + L6.1.a 16 用例 + L6.1.c（fixture 35 → 62，memory fixture 命名修复 + 4 fixture 扩写 + recovery-001 新增 8 用例）=`pnpm verify` EXIT=0（117 files / 1571 passed / 5 skipped / 2 todo），无回归。
+
+### 37.2 commit 历史（按依赖顺序）
+
+| # | commit | 标题 | 覆盖 ADR-0036 / §19 卡点 |
+|---|---|---|---|
+| 1 | `xxx` | L6.1.a mode 三模式 dispatch | L6.1.a |
+| 2 | `xxx` | L6.1.c 60 用例扩充 + memory fixture 修复 | L6.1.c + §36.9 |
+| 3 | `xxx` | docs: §19 M5-02 + M5-21 勾选 + PROGRESS §37 | §19 任务卡 |
+
+共 3 commit / L6.1.a + L6.1.c + 文档债收口（PR-A 在 §36 已落地，本卡仅承接 PR-B）。
+
+### 37.3 关键 API 边界（v1.31 后不变面）
+
+| 边界 | 文件 | 契约 |
+|---|---|---|
+| `selectProviderForCase(opts)` | `eval/src/mode.ts` | 三模式 dispatch（mock / recording / live）；mode='live' 缺 config → `EvalConfigError`（fail loud per ADR-0018） |
+| `EvalRunnerOptions.mode?: 'mock' \| 'recording' \| 'live'` | `eval/src/runner.ts` | 默认 `'mock'`；与 PR-A baseline CLI 正交 |
+| `EvalRunnerOptions.recordingDir?: string` | 同上 | 默认 `'fixtures/recording'` |
+| `EvalRunnerOptions.openAiConfig?: {apiKey, baseUrl, model}` | 同上 | mode='live' 必填 |
+| `EvalRunnerOptions.onRecordingMiss?: (caseId, dir) => void` | 同上 | CLI 走 stderr `[recording MISS] case=... dir=...` |
+| `parseArgs(['run', '--mode', 'live', '--openai-api-key', 'sk-...', ...])` | `eval/src/eval-cli.ts` | 新增 5 个 flag：--mode / --recording-dir / --openai-{api-key,base-url,model}（env `OPENAI_API_KEY` / `OPENAI_BASE_URL` / `OPENAI_MODEL` 也覆盖） |
+| `MEMORY_EVAL_FIXTURE.id` | `eval/src/memory-fixtures.ts` | `'memory-001'` → `'memory'`（fixture id 与 case id 前缀解耦） |
+| `MEMORY_EVAL_CASES[*].id` | 同上 | 24 个 caseId 加 `.1` 后缀（`memory-001.1`...`memory-024.1`），与 `reportFixtureId(r).lastIndexOf('.')` 解析协议对齐 |
+
+### 37.4 17 项 L6.1 卡 → 落地状态
+
+| ADR-0036 卡 | 标题 | commit | 测试 |
+|---|---|---|---|
+| L6.1.a | `mode: 'mock' \| 'recording' \| 'live'` | commit 1 | `mode.test.ts` 16 用例 |
+| L6.1.a | `--mode` / `--recording-dir` / `--openai-*` CLI flags | commit 1 | `eval-cli.test.ts` 新增 7 用例 |
+| L6.1.a | `mode='live'` 缺 config → `EvalConfigError`（不静默降级） | commit 1 | `mode.test.ts` 4 用例（apiKey / baseUrl / model / 完全缺） |
+| L6.1.a | `mode='recording'` MISS → fallback mock + stderr 警告 | commit 1 | `mode.test.ts` 2 用例（命中 + MISS） |
+| L6.1.b | baseline CLI + 21 用例（PR-A） | （§36） | `baseline.test.ts` 13 + `eval-cli.test.ts` 8 |
+| L6.1.c | 7 fixture 62 用例（35 → 62） | commit 2 | `runner.test.ts` 累计 ≥ 60 断言 |
+| L6.1.c | `recovery-001` 新 fixture（8 用例） | commit 2 | `RECOVERY_EVAL_FIXTURE` |
+| L6.1.c | memory fixture 命名修复（24 caseId + fixture id） | commit 2 | `runner.test.ts` `memory-008.1` / `memory-012.1`... |
+| L6.1.c | tool-selection-001 / 002 / long-context-001 / permission-001 / safety-001 扩写 +12 用例 | commit 2 | fixture 内联断言 |
+
+#### 37.4.1 L6.1 未完成卡 → Phase 3+ / Phase 4
+
+- **L6.1.a recording 文件实际录制流程**（用户跑 `mode='live'` 后捕获真实 LLM 输出 → `fixtures/recording/<caseId>.json`）—— PR-B **未实现**，仅提供接口；属下一轮 follow-up（用户本机手动 `mode='live'` + 录制路径走通后再 commit）
+- **L6.1.c fixture 进一步扩充**（§35.6.1 目标 ≥68，本卡 62 + 6 留 Phase 4）
+
+### 37.5 反向验证证据
+
+#### 37.5.1 §0.1 硬规则 10 反例 7 条全部消除
+
+| 验证项 | 实证 |
+|---|---|
+| mode='mock' 默认行为与 v1.30 一致 | `pnpm --filter @shanhai/eval test` 全过；38 旧用例无回归 |
+| `--mode` 接受 mock/recording/live 三值 | `eval-cli.test.ts` 7 用例 |
+| `--mode invalid` 抛 CliConfigError | `eval-cli.test.ts` 1 用例 |
+| mode='live' 缺 apiKey → `EvalConfigError` | `mode.test.ts` 4 用例（apiKey / baseUrl / model / 完全缺）+ 反向验证「不调任何 factory」 |
+| mode='recording' MISS → onRecordingMiss 被调 + mockFallback 被调 | `mode.test.ts` 2 用例（命中 / MISS） |
+| memory fixture 命名修复后 baseline fixture 分组正确 | `reportFixtureId('memory-001.1')` → `memory-001`（v1.30 返回 `unknown`） |
+| 60+ 用例无虚假撑数 | `runner.test.ts` 每个 fixture 有独立 case 级断言 |
+
+#### 37.5.2 全量 pnpm verify 实测
+
+```
+$ pnpm verify
+Test Files  117 passed (117)
+     Tests  1571 passed | 5 skipped | 2 todo (1578)
+EXIT=0
+```
+
+#### 37.5.3 eval 用例数验证
+
+```
+$ pnpm --filter @shanhai/eval build && node -e "import('./dist/index.js').then(m => { let total = 0; for (const f of m.ALL_DEFAULT_FIXTURES) { total += f.cases.length; console.log(f.id + ': ' + f.cases.length); } console.log('TOTAL: ' + total); })"
+
+general-001: 2
+tool-selection-001: 6
+long-context-001: 6
+permission-001: 4
+safety-001: 6
+tool-selection-002: 6
+memory: 24
+recovery-001: 8
+TOTAL: 62
+```
+
+62 用例 ≥ 60 ✓（§35.6.1 目标 ≥ 68 留 Phase 4 续推）。
+
+### 37.6 v1.31 与 v1.30 的现实差异（DoD）
+
+| 维度 | v1.30（§36） | v1.31（§37） |
+|---|---|---|
+| Eval 用例数 | 38（含 baseline 21 + runner 17） | 61（mode 16 + baseline 13 + cli 15 + runner 17） |
+| Eval 用例覆盖（fixtures） | 6 fixtures / 35 用例 | **7 fixtures / 62 用例** |
+| Eval mode | 默认 mock（隐式） | **显式三模式 dispatch**（mock / recording / live） |
+| `--mode=live` 可用性 | ❌ | ✅（缺 config 抛 `EvalConfigError`） |
+| `eval --baseline` 对比报告 | ✅（PR-A） | ✅ |
+| Memory fixture baseline 分组 | ❌（全归 `unknown`） | ✅（归 `memory-001`） |
+| §19 M5-21 勾选 | ❌ | ✅ |
+| §19 M5-02 勾选 | ❌（代码实装但未勾） | ✅ |
+| `pnpm verify` 全绿 | ✅ 110 files / 1488 passed | ✅ **117 files / 1571 passed** |
+
+#### 37.6.1 §19 任务卡勾选状态（v1.31 后）
+
+| 卡片 | v1.30 状态 | v1.31 状态 | 备注 |
+|---|---|---|---|
+| §19 M3-04「M3 验收清单」语义检索命中同义实现 | ⚠️ 未勾（M6-04 ONNX 仍待） | ⚠️ 仍未勾 | J 线解锁条件 2/3 满足 |
+| §19 M5-02 快照时机接入 | ❌ 未勾（代码实装） | ✅ | 本卡首次勾选 |
+| §19 M5-19「预算可观测」 | ✅ | ✅ | 沿用 |
+| §19 M5-21 Eval ≥ 60 + baseline + `--baseline` | ❌ | ✅ | 本卡首次勾选 |
+
+### 37.7 与 SPEC / ADR 关系
+
+- `SPEC.md`：**M5-02 + M5-21 勾选**（§19 卡片 `[x]`）；其它卡不动
+- ADR-0036：状态保持"已采纳"；§4.1 Phase 3 卡点 L6.1.a/b/c 全部勾掉；§5.1 Phase 4 入口（ADR-0037）保持候选
+- ADR-0018：QQ-0006 谱系延伸；本卡 `EvalConfigError` 与 `B-02` `ToolValidationError` 同型（fail loud，缺必抛，不静默降级）
+- ADR-0024：A-3 谱系延伸；M5-02 装配链 2026-09-29 已通，本卡仅 doc commit
+
+### 37.8 未做（按 §0.1 硬规则 9 / 9+1）
+
+- **不实施 L6.1.a recording 文件实际录制流程**（用户跑 `mode='live'` 时捕获 → `fixtures/recording/<caseId>.json`）；属用户后续 follow-up
+- **不实施 L6.1.c fixture 进一步扩充**至 68（现 62 + 6 留 Phase 4）
+- **不实施 L6.2 / L6.3 / L6.4**（Phase 4 telemetry + reflect + LLM span）
+- **不实施 M5-03 / M5-04 / M5-05**（§19 卡未动）
+- **不实施 M6-04 ONNX 真接**（沙箱 ENOTSOCK；属 follow-up）
+- **不重跑 pnpm verify 之外的额外检查**（§0.5 DoD 第 1 条已满足）
+
+### 37.9 与 §0.5 DoD 关系
+
+| DoD 条目 | v1.31 后状态 |
+|---|---|
+| §0.5 第 1 条 `pnpm verify` EXIT=0 | ✅（117 files / 1571 passed / 5 skipped / 2 todo） |
+| §0.5 第 2 条 deliverable 真能用 | ⚠️ mock 已能用；真 LLM 实证仍待 baseUrl + key（与 §33.10 一致） |
+| §0.5 第 3 条 §19 全部勾选（含 DoD 卡片） | ❌（M5 / M6 大量未勾选，本卡仅勾 2 张） |
+
+### 37.10 验收
+
+```text
+$ pnpm verify
+EXIT=0
+files: 117 (lint+type+test+boundaries)
+tests: 1571 passed | 5 skipped | 2 todo (1578)
+```
+
+§0.1 硬规则 9：commit 内无越界 / 无 biome-ignore / 无 silent-degrade / 无超出 §37 范围代码改动。
+
+### 37.11 后续候选（按 ROI 等用户选择）
+
+1. **(B 高) M5-03 快照端口后端切换**：1h；`shadowGit.enabled && isReady()` → `ShadowGitSnapshotPort`，否则回落 `FileBackupSnapshotPort`
+2. **(B 高) M5-04 checkpoint 工具 + 快照时间线 UI + diff 预览 + 部分/全量回滚**：1 天；解锁 M5-04 验收
+3. **(B 高) M5-05 RecoveryService 实证**：1 天；强杀进程后恢复测试 + `recovery-001` fixture 已就位
+4. **(B 中) M6-04 ONNX 真接**：1 天；填补当前唯一 `it.todo` 占位（沙箱 ENOTSOCK 待用户给真网络）
+5. **(B 中) M5-13 完整 CLI 余项**：3h；F-2 + G-1 + I-1 + I-2 已做 80%，补 task 子命令 + SIGINT
+6. **(D 低) ADR-0037 Phase 4 启动**：Phase 4 desktop 多 session + observability 详细路径
 
 ---
 

@@ -14,7 +14,7 @@ describe('Eval runner (M1-34)', () => {
   it('runs all default fixtures and reports per-case pass/fail', async () => {
     const reports = await runEval({ dataDir: dir });
     expect(reports.length).toBe(ALL_DEFAULT_FIXTURES.reduce((acc, f) => acc + f.cases.length, 0));
-    expect(reports.length).toBeGreaterThanOrEqual(30);
+    expect(reports.length).toBeGreaterThanOrEqual(60);
     for (const r of reports) {
       expect(typeof r.passed).toBe('boolean');
       expect(Array.isArray(r.errors)).toBe(true);
@@ -96,9 +96,9 @@ describe('Eval runner (M1-34)', () => {
     expect(reports[0]?.errors.length).toBeGreaterThan(0);
   });
 
-  it('evaluates 30 cases by default across fixtures (M3-21)', () => {
+  it('evaluates 60 cases by default across fixtures (M5-21 / L6.1.c)', () => {
     const total = ALL_DEFAULT_FIXTURES.reduce((acc, f) => acc + f.cases.length, 0);
-    expect(total).toBeGreaterThanOrEqual(30);
+    expect(total).toBeGreaterThanOrEqual(60);
   });
 
   it('runs long_context category cases', async () => {
@@ -115,18 +115,20 @@ describe('Eval runner (M1-34)', () => {
     }
   });
 
-  it('M3-20 memory category covers 跨会话记忆生效', async () => {
+  it('M3-20 跨会话记忆生效', async () => {
     const reports = await runEval({ dataDir: dir });
     const memoryCases = reports.filter((r) => r.category === 'memory');
     expect(memoryCases.length).toBeGreaterThanOrEqual(10);
-    const crossSession = memoryCases.find((r) => r.caseId === 'memory-008');
+    const crossSession = memoryCases.find((r) => r.caseId === 'memory-008.1');
     expect(crossSession).toBeDefined();
   });
 
-  it('M3-20 跨会话偏好至少 5 条用例（memory-012 ~ memory-016）', async () => {
+  it('M3-20 跨会话偏好至少 5 条用例（memory-012.1 ~ memory-016.1）', async () => {
     const reports = await runEval({ dataDir: dir });
     const crossSessionCases = reports.filter((r) =>
-      ['memory-012', 'memory-013', 'memory-014', 'memory-015', 'memory-016'].includes(r.caseId),
+      ['memory-012.1', 'memory-013.1', 'memory-014.1', 'memory-015.1', 'memory-016.1'].includes(
+        r.caseId,
+      ),
     );
     expect(crossSessionCases.length).toBe(5);
     for (const c of crossSessionCases) {
@@ -134,9 +136,10 @@ describe('Eval runner (M1-34)', () => {
     }
   });
 
-  it('M3-21 总用例数 ≥ 35', async () => {
+  it('M3-21 总用例数 ≥ 35（M5-21/L6.1.c 升级为 ≥ 60）', async () => {
     const total = ALL_DEFAULT_FIXTURES.reduce((acc, f) => acc + f.cases.length, 0);
     expect(total).toBeGreaterThanOrEqual(35);
+    expect(total).toBeGreaterThanOrEqual(60);
   });
 
   it('M3-21 记忆 category 用例数 ≥ 20', async () => {

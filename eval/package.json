@@ -9,11 +9,16 @@
       "default": "./dist/index.js"
     }
   },
+  "bin": {
+    "shanhai-eval": "./dist/eval-cli.js"
+  },
   "scripts": {
     "build": "tsc -b",
     "typecheck": "tsc -b",
     "test": "vitest run",
     "eval": "vitest run",
+    "eval:cli": "node dist/eval-cli.js",
+    "eval:baseline": "node dist/eval-cli.js baseline capture",
     "lint": "biome check ."
   },
   "dependencies": {

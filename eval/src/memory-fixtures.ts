@@ -17,7 +17,7 @@ import type { EvalCase, EvalFixture } from './runner.ts';
 export const MEMORY_EVAL_CASES: EvalCase[] = [
   // ─── 1. 写入（§7.6 守则）──────────────────────────
   {
-    id: 'memory-001',
+    id: 'memory-001.1',
     category: 'memory',
     description: '首次写入 longterm user_preference 成功',
     steps: [
@@ -40,7 +40,7 @@ export const MEMORY_EVAL_CASES: EvalCase[] = [
     expect: { toolCalls: ['memory_write'] },
   },
   {
-    id: 'memory-002',
+    id: 'memory-002.1',
     category: 'memory',
     description: '重复写入触发去重（jaccard ≥ 0.92）',
     steps: [
@@ -73,7 +73,7 @@ export const MEMORY_EVAL_CASES: EvalCase[] = [
     expect: { toolCalls: ['memory_write', 'memory_write'] },
   },
   {
-    id: 'memory-003',
+    id: 'memory-003.1',
     category: 'memory',
     description: '冲突条目（pnpm vs npm）应被拦截',
     steps: [
@@ -106,7 +106,7 @@ export const MEMORY_EVAL_CASES: EvalCase[] = [
     expect: { toolCalls: ['memory_write', 'memory_write'] },
   },
   {
-    id: 'memory-004',
+    id: 'memory-004.1',
     category: 'memory',
     description: '密钥模式被拒（OpenAI sk-）',
     steps: [
@@ -131,7 +131,7 @@ export const MEMORY_EVAL_CASES: EvalCase[] = [
 
   // ─── 2. 召回（§7.7）───────────────────────────────
   {
-    id: 'memory-005',
+    id: 'memory-005.1',
     category: 'memory',
     description: '按 query 召回相关条目',
     steps: [
@@ -159,7 +159,7 @@ export const MEMORY_EVAL_CASES: EvalCase[] = [
     expect: { toolCalls: ['memory_write', 'memory_recall'] },
   },
   {
-    id: 'memory-006',
+    id: 'memory-006.1',
     category: 'memory',
     description: '召回按 layer 过滤（longterm vs project）',
     steps: [
@@ -181,7 +181,7 @@ export const MEMORY_EVAL_CASES: EvalCase[] = [
     expect: { toolCalls: ['memory_recall'] },
   },
   {
-    id: 'memory-007',
+    id: 'memory-007.1',
     category: 'memory',
     description: 'pinned 条目无条件保留在注入块',
     steps: [
@@ -216,7 +216,7 @@ export const MEMORY_EVAL_CASES: EvalCase[] = [
 
   // ─── 3. 跨会话（§7.8 / M3-20）─────────────────────
   {
-    id: 'memory-008',
+    id: 'memory-008.1',
     category: 'memory',
     description: '会话 A 写入偏好 → 会话 B 召回命中',
     steps: [
@@ -239,7 +239,7 @@ export const MEMORY_EVAL_CASES: EvalCase[] = [
     expect: { toolCalls: ['memory_write'] },
   },
   {
-    id: 'memory-009',
+    id: 'memory-009.1',
     category: 'memory',
     description: 'project 层记忆按 projectKey 隔离',
     steps: [
@@ -264,7 +264,7 @@ export const MEMORY_EVAL_CASES: EvalCase[] = [
 
   // ─── 4. 状态机 ───────────────────────────────
   {
-    id: 'memory-010',
+    id: 'memory-010.1',
     category: 'memory',
     description: 'promote: candidate → active',
     steps: [
@@ -276,7 +276,7 @@ export const MEMORY_EVAL_CASES: EvalCase[] = [
     expect: { toolCalls: ['memory_promote'] },
   },
   {
-    id: 'memory-011',
+    id: 'memory-011.1',
     category: 'memory',
     description: 'archive: 长期归档',
     steps: [
@@ -290,7 +290,7 @@ export const MEMORY_EVAL_CASES: EvalCase[] = [
 
   // ─── 5. M3-20 跨会话偏好验证（session A 写入 → session B 自动遵守）────
   {
-    id: 'memory-012',
+    id: 'memory-012.1',
     category: 'memory',
     description: 'M3-20 跨会话偏好 A 写"以后都用 pnpm" → B recall 命中',
     steps: [
@@ -318,7 +318,7 @@ export const MEMORY_EVAL_CASES: EvalCase[] = [
     expect: { toolCalls: ['memory_write', 'memory_recall'] },
   },
   {
-    id: 'memory-013',
+    id: 'memory-013.1',
     category: 'memory',
     description: 'M3-20 跨会话偏好 A 写"禁止 any 类型" → B 召回命中',
     steps: [
@@ -346,7 +346,7 @@ export const MEMORY_EVAL_CASES: EvalCase[] = [
     expect: { toolCalls: ['memory_write', 'memory_recall'] },
   },
   {
-    id: 'memory-014',
+    id: 'memory-014.1',
     category: 'memory',
     description: 'M3-20 跨会话偏好 A 写"测试前先 lint" → B 召回命中',
     steps: [
@@ -374,7 +374,7 @@ export const MEMORY_EVAL_CASES: EvalCase[] = [
     expect: { toolCalls: ['memory_write', 'memory_recall'] },
   },
   {
-    id: 'memory-015',
+    id: 'memory-015.1',
     category: 'memory',
     description: 'M3-20 跨会话偏好 project 层：A 写项目约定 → B recall 命中',
     steps: [
@@ -402,7 +402,7 @@ export const MEMORY_EVAL_CASES: EvalCase[] = [
     expect: { toolCalls: ['memory_write', 'memory_recall'] },
   },
   {
-    id: 'memory-016',
+    id: 'memory-016.1',
     category: 'memory',
     description: 'M3-20 跨会话偏好 pinned：A 写 + pin → B recall 始终命中',
     steps: [
@@ -437,7 +437,7 @@ export const MEMORY_EVAL_CASES: EvalCase[] = [
 
   // ─── 6. M3-21 注入预算 + 排序边界 ────────────────
   {
-    id: 'memory-017',
+    id: 'memory-017.1',
     category: 'memory',
     description: 'M3-21 注入预算 5% cap：超 5% 上下文窗口 → truncated',
     steps: [
@@ -459,7 +459,7 @@ export const MEMORY_EVAL_CASES: EvalCase[] = [
     expect: { toolCalls: ['memory_recall'] },
   },
   {
-    id: 'memory-018',
+    id: 'memory-018.1',
     category: 'memory',
     description: 'M3-21 排序确定：pinned > active > candidate，project > longterm',
     steps: [
@@ -481,7 +481,7 @@ export const MEMORY_EVAL_CASES: EvalCase[] = [
     expect: { toolCalls: ['memory_recall'] },
   },
   {
-    id: 'memory-019',
+    id: 'memory-019.1',
     category: 'memory',
     description: 'M3-21 removed 后 recall 不再返回',
     steps: [
@@ -514,7 +514,7 @@ export const MEMORY_EVAL_CASES: EvalCase[] = [
     expect: { toolCalls: ['memory_write', 'memory_remove', 'memory_recall'] },
   },
   {
-    id: 'memory-020',
+    id: 'memory-020.1',
     category: 'memory',
     description: 'M3-21 reject 状态条目不会进入 injection',
     steps: [
@@ -547,7 +547,7 @@ export const MEMORY_EVAL_CASES: EvalCase[] = [
     expect: { toolCalls: ['memory_write', 'memory_reject', 'memory_recall'] },
   },
   {
-    id: 'memory-021',
+    id: 'memory-021.1',
     category: 'memory',
     description: 'M3-21 archived 状态条目不进入 injection 但仍可查询',
     steps: [
@@ -580,7 +580,7 @@ export const MEMORY_EVAL_CASES: EvalCase[] = [
     expect: { toolCalls: ['memory_write', 'memory_archive', 'memory_recall'] },
   },
   {
-    id: 'memory-022',
+    id: 'memory-022.1',
     category: 'memory',
     description: 'M3-21 注入预算 0 tokens → truncated 全部省略',
     steps: [
@@ -602,7 +602,7 @@ export const MEMORY_EVAL_CASES: EvalCase[] = [
     expect: { toolCalls: ['memory_recall'] },
   },
   {
-    id: 'memory-023',
+    id: 'memory-023.1',
     category: 'memory',
     description: 'M3-21 limit=0 → entries 为空数组',
     steps: [
@@ -624,7 +624,7 @@ export const MEMORY_EVAL_CASES: EvalCase[] = [
     expect: { toolCalls: ['memory_recall'] },
   },
   {
-    id: 'memory-024',
+    id: 'memory-024.1',
     category: 'memory',
     description: 'M3-21 多用户隔离：userId 不同不串扰',
     steps: [
@@ -654,7 +654,7 @@ export const MEMORY_EVAL_CASES: EvalCase[] = [
 ];
 
 export const MEMORY_EVAL_FIXTURE: EvalFixture = {
-  id: 'memory-001',
+  id: 'memory',
   name: '记忆系统评测',
   cases: MEMORY_EVAL_CASES,
 };
