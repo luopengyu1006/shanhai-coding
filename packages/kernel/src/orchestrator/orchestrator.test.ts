@@ -503,3 +503,87 @@ describe('Orchestrator context overflow protection (J-3 / ADR-0033 L3.1 / L3.2 /
     }
   });
 });
+
+// J-4 / ADR-0033 §2 L2.7：cacheControl.breakpoints 注入 LlmRequest。
+//   验证 chat spy 收到 req.cacheControl.breakpoints 含 system 末尾索引 + 全部末尾索引。
+describe('Orchestrator cacheControl (J-4 / ADR-0033 L2.7)', () => {
+  let db: ReturnType<typeof openDb>;
+  let sessionId: ReturnType<typeof asSessionId>;
+
+  beforeEach(() => {
+    db = openDb({ readonly: false, filePath: ':memory:' });
+    runMigrations(db);
+    const sessionRepo = new SessionRepository(db);
+    sessionId = asSessionId('s_cache');
+    sessionRepo.create({
+      id: sessionId,
+      workspaceRoot: '/tmp',
+      projectKey: 'p',
+      profileId: asProviderId('default'),
+      budget: {
+        maxTokensPerRun: null,
+        maxCostUsdPerRun: null,
+        maxTokensPerSession: null,
+        maxCostUsdPerSession: null,
+        maxToolCallsPerRun: null,
+        maxWallClockMsPerRun: null,
+        onExceed: 'warn',
+      },
+    });
+  });
+  afterEach(() => closeDb(db));
+
+  it('first chat request has cacheControl.breakpoints covering system + full', async () => {
+    const p = new MockProvider({
+      scenario: {
+        id: 'cache',
+        steps: [{ kind: 'text', text: 'ok' }],
+      },
+    });
+    const store = new EventStore(db);
+    const tools = new Map();
+    const pipeline = new ToolPipeline({
+      authorize: {
+        async authorize() {
+          return { allowed: true };
+        },
+      },
+      snapshot: makeNoopSnapshot(),
+    });
+    let captured: {
+      breakpoints?: number[];
+      systemPrefixStable?: boolean;
+      messagesLen: number;
+    } | null = null;
+    const o = new Orchestrator({
+      eventStore: store,
+      tools,
+      pipeline,
+      snapshot: makeNoopSnapshot(),
+      chat: (req) => {
+        captured = {
+          ...(req.cacheControl ? { breakpoints: req.cacheControl.breakpoints } : {}),
+          ...(req.cacheControl?.systemPrefixStable !== undefined
+            ? { systemPrefixStable: req.cacheControl.systemPrefixStable }
+            : {}),
+          messagesLen: req.messages.length,
+        };
+        return p.chatStream(req);
+      },
+      now: () => '2026-09-23T10:00:00.000Z',
+      stateOf: async () => 'await_input',
+      publish: () => undefined,
+    });
+    const handle = await o.start({
+      sessionId,
+      history: [{ role: 'user', content: 'hi' }],
+    });
+    await handle.done;
+    expect(captured).not.toBeNull();
+    expect(captured!.breakpoints).toBeDefined();
+    expect(captured!.breakpoints!.length).toBeGreaterThanOrEqual(2);
+    expect(captured!.systemPrefixStable).toBe(true);
+    // 最后索引 = messages.length - 1
+    expect(captured!.breakpoints!.at(-1)).toBe(captured!.messagesLen - 1);
+  });
+});

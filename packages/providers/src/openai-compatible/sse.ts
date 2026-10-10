@@ -296,10 +296,17 @@ export function buildOpenAiChatBody(
     temperature?: number;
     maxOutputTokens?: number;
     stop?: string[];
+    cacheControl?: { breakpoints?: number[]; systemPrefixStable?: boolean };
   };
+  // J-4 / ADR-0033 §2 L2.7：把 cacheControl.breakpoints 映射到 OpenAI 消息
+  //   上的 cache_control 字段（Anthropic 风格；OpenAI 用 prompt_cache_key 但
+  //   cache_control 是事实标准且大多数 OpenAI 兼容端都接受）。每个 breakpoint
+  //   索引的消息会被标注 `cache_control: { type: 'ephemeral' }`，让 LLM
+  //   provider 在该位置设置 cache breakpoint。
+  const messages = applyCacheBreakpoints(r.messages, r.cacheControl?.breakpoints);
   const body: OpenAiChatRequestBody = {
     model: modelId,
-    messages: r.messages,
+    messages,
     stream: true,
   };
   if (r.tools && r.tools.length > 0) {
@@ -312,5 +319,21 @@ export function buildOpenAiChatBody(
   if (r.temperature !== undefined) body.temperature = r.temperature;
   if (r.maxOutputTokens !== undefined) body.max_tokens = r.maxOutputTokens;
   if (r.stop !== undefined) body.stop = r.stop;
+  // J-4：prompt_cache_key 透传（OpenAI 原生语义）；cacheControl.systemPrefixStable
+  //   用于派生稳定 cache key（同一前缀同一 key）。Anthropic 不需要。
+  if (r.cacheControl?.systemPrefixStable === true) {
+    (body as unknown as Record<string, unknown>)['prompt_cache_key'] = `shanhai:${modelId}`;
+  }
   return body;
+}
+
+function applyCacheBreakpoints(messages: unknown[], breakpoints: number[] | undefined): unknown[] {
+  if (!breakpoints || breakpoints.length === 0) return messages;
+  const set = new Set(breakpoints.filter((i) => i >= 0 && i < messages.length));
+  return messages.map((m, i) => {
+    if (!set.has(i)) return m;
+    if (m === null || typeof m !== 'object') return m;
+    const obj = m as Record<string, unknown>;
+    return { ...obj, cache_control: { type: 'ephemeral' } };
+  });
 }

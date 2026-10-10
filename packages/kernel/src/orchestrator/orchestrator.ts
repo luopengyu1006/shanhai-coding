@@ -1,6 +1,7 @@
 import type {
   AgentEvent,
   AgentStage,
+  CacheControlHint,
   FinishReason,
   IsoTimestamp,
   LlmMessage,
@@ -399,6 +400,10 @@ export class Orchestrator {
   //   把 messageLog 转 LlmMessage 喂 LlmRequest.messages，保留结构化字段。
   //   system.* 段仍走 PromptBuilder（保 §5.4 cache prefix）。这种混合是
   //   §5.4 未禁止的——§5.4 规定 system 顺序与缓存，history 不限序列化方式。
+  //
+  // J-4 / ADR-0033 §2 L2.7：req.cacheControl.breakpoints = [system 段末尾索引, tools 段末尾索引]
+  //   对应 §5.4 缓存断点（system 前缀稳定，tools 字典序稳定）。Provider 通过
+  //   buildOpenAiChatBody 把这些 index 翻译为 messages[].cache_control 字段。
   private async assembleLlmRequest(
     input: StartInput,
     sessionId: SessionId,
@@ -417,10 +422,21 @@ export class Orchestrator {
     const historyMessages: LlmRequest['messages'] = messageLog
       ? this.toProviderLlmMessages(messageLog)
       : built.messages;
+    const allMessages = [...systemMessages, ...historyMessages];
     return {
       role: 'executor',
-      messages: [...systemMessages, ...historyMessages],
+      messages: allMessages,
       tools: built.toolSchemas,
+      // J-4：把 cachePrefixHash + tools[] 末尾作为 cache 断点。
+      //   - breakpoint[0] = systemMessages.length - 1（system 末尾 = 缓存 system 前缀）
+      //   - breakpoint[1] = systemMessages.length + historyMessages.length - 1
+      //     （history 起始位置 = 缓存 tools + system）
+      //   §5.4 隐式缓存同样受益（messages 顺序稳定）。
+      cacheControl: computeCacheControl(
+        built.cachePrefixHash,
+        systemMessages.length,
+        allMessages.length,
+      ),
       meta: { sessionId, runId, purpose: input.purpose ?? 'execute', attempt: 1 },
     };
   }
@@ -1037,6 +1053,27 @@ const EXPLICIT_INTENT_PATTERNS = [
 //   - role 透传
 //   - content 字符串 → 单 text part；tool_calls 序列化为「[tool_use name]」前缀
 //   - tool result（role:'tool', toolCallId）→ 单 text part（OpenAI 格式约定）
+// J-4 / ADR-0033 §2 L2.7：构造 CacheControlHint。
+//   breakpoint[0] = systemMessages.length - 1（system 段末尾，缓存 system 前缀）
+//   breakpoint[1] = allMessages.length - 1（全部 messages 末尾，缓存 tools + history）
+//   systemPrefixStable = true 表示 cachePrefixHash 已稳定可派生稳定 key。
+//   仅有 system 段（systemMessages.length === 0）时不设置任何断点（避免 -1）。
+function computeCacheControl(
+  cachePrefixHash: string,
+  systemCount: number,
+  totalCount: number,
+): CacheControlHint {
+  const breakpoints: number[] = [];
+  if (systemCount > 0) breakpoints.push(systemCount - 1);
+  if (totalCount > systemCount) breakpoints.push(totalCount - 1);
+  void cachePrefixHash; // hash 仅供 telemetry / trace，不在 Provider 契约面
+  return {
+    systemPrefixStable: true,
+    toolsStable: true,
+    breakpoints,
+  };
+}
+
 // J-3 / ADR-0033 §2 L3.1 / L3.2：LlmMessage[] 截断（保留首条 user + 最近 N 轮）。
 //   入口：messageLog token 估算超过 windowTokens * ratioThreshold。
 //   出口：返回截断后的新 log（OpenAI tool_use/tool_result 配对保持完整）。
@@ -1073,8 +1110,7 @@ function ensureToolPairPrefixed(
   tail: LlmMessage[],
 ): LlmMessage[] {
   if (tail.length === 0) return tail;
-  const first = tail[0];
-  if (!first || first.role !== 'tool') return tail;
+  if (tail[0]?.role !== 'tool') return tail;
   // 反向在 [0, startIdx) 范围内找最近的 assistant(tool_calls)
   for (let i = startIdx - 1; i >= 0; i -= 1) {
     const m = log[i];
