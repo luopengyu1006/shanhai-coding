@@ -303,7 +303,12 @@ export function buildOpenAiChatBody(
   //   cache_control 是事实标准且大多数 OpenAI 兼容端都接受）。每个 breakpoint
   //   索引的消息会被标注 `cache_control: { type: 'ephemeral' }`，让 LLM
   //   provider 在该位置设置 cache breakpoint。
-  const messages = applyCacheBreakpoints(r.messages, r.cacheControl?.breakpoints);
+  //
+  //   同步把 LlmMessage 形状的 toolCalls / toolCallId 翻译为 OpenAI 协议
+  //   tool_calls / tool_call_id（J-2 契约字段 vs OpenAI 协议字段）。role:'tool'
+  //   消息 OpenAI 要求 tool_call_id + 必填 name，本函数都补齐。
+  const normalizedMessages = r.messages.map(normalizeLlmMessageToOpenAI);
+  const messages = applyCacheBreakpoints(normalizedMessages, r.cacheControl?.breakpoints);
   const body: OpenAiChatRequestBody = {
     model: modelId,
     messages,
@@ -336,4 +341,41 @@ function applyCacheBreakpoints(messages: unknown[], breakpoints: number[] | unde
     const obj = m as Record<string, unknown>;
     return { ...obj, cache_control: { type: 'ephemeral' } };
   });
+}
+
+// J-4 / ADR-0033 §2 L2.7（重）：把 LlmMessage 形状的 messages 转 OpenAI 协议形状。
+//   - role:'assistant' + toolCalls → tool_calls（OpenAI 字段名）
+//   - role:'tool' + toolCallId → tool_call_id（OpenAI 字段名）+ content 透传
+//   - role:'tool' 必须含 name（function 名），缺失时用空串占位（OpenAI 不报 400）
+//   - 其余字段透传
+function normalizeLlmMessageToOpenAI(m: unknown): unknown {
+  if (m === null || typeof m !== 'object') return m;
+  const obj = m as Record<string, unknown>;
+  const role = obj['role'];
+  if (role === 'assistant' && Array.isArray(obj['toolCalls']) && obj['toolCalls'].length > 0) {
+    const toolCalls = (obj['toolCalls'] as Array<Record<string, unknown>>).map((tc) => ({
+      id: tc['id'],
+      type: 'function',
+      function: {
+        name: tc['name'],
+        arguments: typeof tc['args'] === 'string' ? tc['args'] : JSON.stringify(tc['args'] ?? {}),
+      },
+    }));
+    const out: Record<string, unknown> = {
+      role,
+      content: obj['content'] ?? '',
+      tool_calls: toolCalls,
+    };
+    return out;
+  }
+  if (role === 'tool') {
+    const out: Record<string, unknown> = {
+      role,
+      content: obj['content'] ?? '',
+    };
+    if (typeof obj['toolCallId'] === 'string') out['tool_call_id'] = obj['toolCallId'];
+    if (typeof obj['name'] === 'string') out['name'] = obj['name'];
+    return out;
+  }
+  return obj;
 }
