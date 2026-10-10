@@ -37,6 +37,8 @@ import {
   ok,
   type ReflectContext,
   type Result,
+  type SessionId,
+  type WorkingMemorySnapshot,
 } from '@shanhai/contracts';
 import type { MemoryRepository } from '@shanhai/storage';
 import {
@@ -364,6 +366,14 @@ export class MemoryService {
   // ─── working (§7.7) ───────────────────────────────
   get working$(): WorkingMemoryService {
     return this.working;
+  }
+
+  // J-1 / ADR-0033 · L1.5：暴露 working snapshot 让 assembleContext 闭包
+  //   能拿到 §7.3 渲染视图（renderWorkingMemoryForInjection 的输入）。
+  //   不暴露整个 WorkingMemoryService 是为了 §3.2 分层（kernel 业务 API 仅
+  //   暴露快照，避免运行时滥用 CRUD 方法绕过 MemoryPolicy）
+  snapshotWorkingMemory(sessionId: SessionId): WorkingMemorySnapshot {
+    return this.working.snapshot(sessionId);
   }
 
   // ─── export / import (§7.8) ───────────────────────

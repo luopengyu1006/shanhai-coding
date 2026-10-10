@@ -84,6 +84,7 @@ import {
   ToolRegistry,
   WorkingMemoryService,
 } from '../index.ts';
+import { renderWorkingMemoryForInjection } from '../memory/working-memory-injector.ts';
 import { loadProjectKnowledge } from '../prompt/project-knowledge-loader.ts';
 
 export type RuntimeState = 'init' | 'boot' | 'ready' | 'shutdown' | 'exited';
@@ -703,17 +704,22 @@ function buildAssembleContext(opts: {
   workingRepo: WorkingMemoryRepository;
   workspaceRoot: string;
 }): AssembleContextFn {
+  // L1.5 workingMemory 真实装配：snapshotWorkingMemory + renderWorkingMemoryForInjection
+  const { memoryService, sessionRepo, toolRegistry, workspaceRoot, workingRepo } = opts;
+  void workingRepo; // L1.5 待定（render path 仅需 memoryService.snapshotWorkingMemory）
   return (input, _session) => {
     // 注：assembleContext 内部未读 _session（已通过 sessionRepo.getById 取真 session），
     //   留形参以满足 Orchestrator.assembleLlmRequest 调用契约
     void _session;
-    void opts.memoryService;
-    void opts.workingRepo;
+    void sessionRepo;
+    void toolRegistry;
+    void workspaceRoot;
+    void _session;
     // J-1 / ADR-0033 · L0.4：从 sessionRepo 拿真 session（兜底：拿不到时
     //   用 stub Session 保证 Orchestrator.assembleLlmRequest 不抛）
     const session: Session =
-      (opts.sessionRepo.getById(input.sessionId) as Session | null) ??
-      makeStubSessionFromInput(input.sessionId, opts.workspaceRoot);
+      (sessionRepo.getById(input.sessionId) as Session | null) ??
+      makeStubSessionFromInput(input.sessionId, workspaceRoot);
     const now = new Date().toISOString();
     const history = input.history ?? [];
     const historyParts = history.map((h) => ({
@@ -730,20 +736,26 @@ function buildAssembleContext(opts: {
     return {
       session,
       now,
-      tools: opts.toolRegistry.all().map((t) => t.manifest),
+      tools: toolRegistry.all().map((t) => t.manifest),
       // L1.1 projectKnowledge loader 已实装（AGENTS.md + .shanhai/rules/*.md + package.json）
       //   预算由 loader 内部 enforce（12000 chars cap + 8000 chars cut for AGENTS/Agent）
       memories: { renderedBlock: '' },
       // L1.1 projectKnowledge loader 已实装
-      projectKnowledge: loadProjectKnowledge({ workspaceRoot: opts.workspaceRoot }),
-      // L1.5 workingMemory render helper 待实装，留空
-      workingMemory: { renderedBlock: '' },
+      projectKnowledge: loadProjectKnowledge({ workspaceRoot }),
+      // L1.5 workingMemory render helper（MemoryService.snapshotWorkingMemory +
+      //   renderWorkingMemoryForInjection 输出 §7.3 压缩视图）
+      //   PromptBuildInput.workingMemory 形状是 { renderedBlock }；
+      //   renderWorkingMemoryForInjection 返回 { block, tokens, counts } —— 转接。
+      workingMemory: (() => {
+        const snapshot = memoryService.snapshotWorkingMemory(input.sessionId);
+        return { renderedBlock: renderWorkingMemoryForInjection(snapshot).block };
+      })(),
       history: historyParts,
       currentTurn,
       stage: 'explore' as AgentStage, // L1.4 stageDetector 待实装，先固定
       activeSkill: null,
       loopGuardNudges: [], // L1.4 loopGuard 待实装
-      workspaceRoot: opts.workspaceRoot,
+      workspaceRoot,
       platform: (process.platform === 'linux' ||
       process.platform === 'darwin' ||
       process.platform === 'win32'

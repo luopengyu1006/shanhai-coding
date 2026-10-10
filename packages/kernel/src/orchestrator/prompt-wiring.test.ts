@@ -19,6 +19,7 @@ import {
   writeFileTool,
 } from '@shanhai/tools-builtin';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import type { PromptBuildInput } from '../prompt/prompt-builder.ts';
 import { makeNoopSnapshot, ToolPipeline } from './../tools/tool-pipeline.ts';
 import { Orchestrator } from './orchestrator.ts';
 
@@ -151,6 +152,82 @@ describe('Orchestrator prompt wiring (J-1/L0.1+L0.2)', () => {
     const messages = (captured[0] as LlmRequest).messages;
     const lastUserMsg = [...messages].reverse().find((m) => m.role === 'user');
     expect(lastUserMsg?.content).toBe('fix greeting please');
+  });
+
+  it('renders workingMemory section when working memory has data (L1.5)', async () => {
+    // L1.5：workingMemory 段（system.session 内嵌的「工作记忆」块）
+    //   必须经过 renderWorkingMemoryForInjection 输出，包含 todos / scratchpad 块
+    const captured: LlmRequest[] = [];
+    // 模拟 assembleContext 返回一个填好 workingMemory 的 PromptBuildInput
+    const assembleCtx = (): PromptBuildInput => {
+      return {
+        session: {} as never,
+        now: '2026-10-10T00:00:00.000Z',
+        tools: [],
+        memories: { renderedBlock: '' },
+        projectKnowledge: { renderedBlock: '' },
+        workingMemory: {
+          renderedBlock:
+            '<scratchpad>\n- 用户要求：fix greeting\n</scratchpad>\n<todos>\n- [in_progress] 修 greeting\n</todos>',
+        },
+        history: [],
+        currentTurn: {
+          role: 'user',
+          parts: [{ type: 'text', text: 'x' }],
+          createdAt: '2026-10-10T00:00:00.000Z',
+        },
+        stage: 'explore',
+        activeSkill: null,
+        loopGuardNudges: [],
+        workspaceRoot: '/tmp',
+        platform: 'linux',
+        shellType: 'bash',
+        profileId: 'default',
+        yoloActive: false,
+        budgetRemaining: 0,
+      };
+    };
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const store = new EventStore(db);
+    const pipeline = new ToolPipeline({
+      authorize: {
+        async authorize() {
+          return { allowed: true };
+        },
+      },
+      snapshot: makeNoopSnapshot(),
+    });
+    const o = new Orchestrator({
+      eventStore: store,
+      tools: new Map(),
+      pipeline,
+      snapshot: makeNoopSnapshot(),
+      chat: (req): AsyncIterable<{ type: 'finish'; finishReason: 'stop' }> => {
+        captured.push(req);
+        return (async function* () {
+          yield { type: 'finish', finishReason: 'stop' as const };
+        })();
+      },
+      now: () => '2026-10-10T00:00:00.000Z',
+      stateOf: async () => 'await_input',
+      publish: () => undefined,
+      assembleContext: assembleCtx,
+    });
+    const handle = await o.start({
+      sessionId,
+      trigger: 'user',
+      history: [{ role: 'user', content: 'fix greeting' }],
+    });
+    await handle.done;
+    expect(captured.length).toBeGreaterThan(0);
+    const sessionMsgs = (captured[0] as LlmRequest).messages
+      .filter((m) => m.role === 'system')
+      .map((m) => m.content)
+      .join('\n');
+    expect(sessionMsgs).toContain('工作记忆');
+    expect(sessionMsgs).toContain('scratchpad');
+    expect(sessionMsgs).toContain('todos');
+    expect(sessionMsgs).toContain('修 greeting');
   });
 
   it('embeds session context (workspaceRoot / profileId / stage) in prompt', async () => {
