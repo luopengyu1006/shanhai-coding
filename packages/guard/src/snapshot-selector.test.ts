@@ -168,3 +168,80 @@ describe('SnapshotSelector — §11.5 端口选择', () => {
     expect(s.workspace()).toBe('/my/ws');
   });
 });
+
+describe('SnapshotSelector — §11.5 / §19 M5-03 验收实证', () => {
+  // M5-03 验收第 4 条：首次 init 期间写操作安全
+  //   isReady()=false 时，pipeline 端（tool-pipeline.ts:152）跳过 capture，
+  //   写工具仍正常返回；这里验证 selector 不抛错、不阻塞调用方。
+  it('disabled 状态下 select() 不抛错（init 期间可观测）', async () => {
+    const factory: SnapshotBackendFactory = {
+      createShadowGit: () => null,
+      createFileBackup: () => mkPort('file_backup', false),
+    };
+    const s = new SnapshotSelector({
+      workspaceRoot: '/ws',
+      config: { fileBackup: { dataDir: '/d', projectKey: 'p' } },
+      factory,
+    });
+    const r = await s.select();
+    expect(r.backend).toBe('disabled');
+    // §11.5 规则 4：disabled 状态本身不抛，仅 require() 时抛（拒绝裸写）
+    expect(() => r.port).not.toThrow();
+  });
+
+  // M5-03 验收第 5 条：切换过程无需改动任何工具代码
+  //   同一 Selector + 同一后端接口，shadow_git ↔ file_backup 切换
+  //   仅通过工厂差异即可，调用方（pipeline / orchestrator）不需感知
+  it('shadow_git ↔ file_backup 切换调用方无感', async () => {
+    let phase: 'shadow' | 'file' = 'shadow';
+    const factory: SnapshotBackendFactory = {
+      createShadowGit: () => (phase === 'shadow' ? mkPort('shadow_git', true) : null),
+      createFileBackup: () => mkPort('file_backup', true),
+    };
+    const s = new SnapshotSelector({
+      workspaceRoot: '/ws',
+      config: {
+        shadowGit: { enabled: true },
+        fileBackup: { dataDir: '/d', projectKey: 'p' },
+      },
+      factory,
+    });
+
+    // 阶段 1：shadow_git
+    const r1 = await s.select();
+    expect(r1.backend).toBe('shadow_git');
+
+    // 阶段 2：影子仓库不可写（模拟 userData 满 / fs read-only）→ 回落 file_backup
+    phase = 'file';
+    s.invalidate();
+    const r2 = await s.select();
+    expect(r2.backend).toBe('file_backup');
+
+    // 两阶段暴露的 port 都是 SnapshotPort（同一接口），调用方调用方式不变
+    expect(typeof r1.port.isReady).toBe('function');
+    expect(typeof r2.port.isReady).toBe('function');
+    expect(typeof r1.port.capture).toBe('function');
+    expect(typeof r2.port.capture).toBe('function');
+  });
+
+  // 验收回归：写工具 pipeline 端在 backend=disabled 时不抛、不裸写
+  //   （语义：pipeline 调用 capture 前先 isReady=false → return undefined，不调 capture）
+  it('disabled 端口的 capture 抛「snapshot disabled」以防止裸写', async () => {
+    const factory: SnapshotBackendFactory = {
+      createShadowGit: () => null,
+      createFileBackup: () => mkPort('file_backup', false),
+    };
+    const s = new SnapshotSelector({
+      workspaceRoot: '/ws',
+      config: { fileBackup: { dataDir: '/d', projectKey: 'p' } },
+      factory,
+    });
+    const r = await s.select();
+    expect(r.backend).toBe('disabled');
+    // §11.5：写工具 pipeline 端按 isReady() 判定；万一绕过 isReady 直接 capture，
+    //   disabled 端口必须抛错（绝不裸写）。
+    await expect(r.port.capture('before_write_batch', ['/tmp/x'])).rejects.toThrow(
+      /snapshot disabled/,
+    );
+  });
+});

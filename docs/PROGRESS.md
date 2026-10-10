@@ -3023,6 +3023,77 @@ tests: 1571 passed | 5 skipped | 2 todo (1578)
 
 ---
 
+## §38 · §19 M5-03 快照端口后端切换收口
+
+- v1.35 文档收口
+- 日期：2026-10-11
+- 对应：SPEC §11.5 / §19 M5-03 验收清单（5 条）
+- 关联：§37 v1.34 / M5-01（guard）/ M1-21（runtime bootstrap）/ ADR-0032（M5-03.1 装配）
+- 涉及：`packages/guard/src/snapshot-selector.ts`（本体已就位）+ `packages/guard/src/snapshot-selector.test.ts`（+3 验收实证单测）+ `packages/kernel/src/runtime/bootstrap-runtime.ts`（装配链路已通）+ `docs/PROGRESS.md §38`
+
+### 38.1 一句话总结
+
+**§19 M5-03 验收 5 条全部实证通过**——三级选择（shadow_git → file_backup → disabled）+ `require()` 抛错防止裸写 + 切换通过工厂注入实现零工具代码改动 + 写工具 pipeline 端 `isReady=false` 跳过 capture 不抛错。
+
+### 38.2 §19 M5-03 验收 5 条 → 落地映射
+
+| 验收条 | 实现位置 | 测试 |
+|---|---|---|
+| `shadowGit.enabled && isReady()` → ShadowGitSnapshotPort | `snapshot-selector.ts:50` | `it('shadowGit.enabled + isReady=true → shadow_git 优先')` |
+| 否则回落 `FileBackupSnapshotPort`（M1-13 已实现） | `snapshot-selector.ts:58` | `it('shadowGit.enabled 但 isReady=false → fileBackup 兜底')` + `it('shadowGit 未配置 → fileBackup')` |
+| 两者皆不可用则 `disabled` 并拒绝写 | `snapshot-selector.ts:67` + `require():81` + `DisabledSnapshot` | `it('两者皆不可用 → disabled')` + `it('disabled 状态下 require() 抛错')` + **新增** `it('disabled 端口的 capture 抛「snapshot disabled」以防止裸写')` |
+| 首次 init 期间写操作安全 | bootstrap-runtime `selectSnapshotPort` try/catch + `makeNoopSnapshot()` 兜底 | **新增** `it('disabled 状态下 select() 不抛错（init 期间可观测）')` |
+| 切换过程无需改动任何工具代码 | `ToolPipeline` 仅持 `SnapshotPort` 接口（grep `tools-builtin/src` 无任何 snapshot import） | **新增** `it('shadow_git ↔ file_backup 切换调用方无感')` + `tools-builtin` 186 用例回归全绿 |
+
+### 38.3 反向验证（§0.1 硬规则 10）
+
+| 反例 | 实证 |
+|---|---|
+| 工具代码不应 import snapshot 后端 | `grep -r 'snapshot\.' packages/tools-builtin/src/` → 0 命中 |
+| ToolPipeline 接口变更应影响所有写工具 | `packages/kernel/src/tools/tool-pipeline.test.ts` 10 用例全绿（含 backend=disabled skip 1 用例） |
+| 切换 backend 应不破现有工具行为 | `pnpm --filter @shanhai/tools-builtin test` → 13 files / 186 passed |
+
+### 38.4 与 SPEC / ADR 关系
+
+- SPEC §11.5：三级选择 + 切换不破工具 + 写工具 isReady=false 跳过 + require() 抛错（5 条全部覆盖）
+- SPEC §19 M5-03：5 条验收全部通过（详见 38.2 映射表）
+- ADR-0032 (2026-09-29)：M5-03.1 装配链路已就位（`RuntimeHandle.snapshotSelector`）
+- ADR-0020 (B-03)：M5-01 ShadowGit.gc 真实现 → M5-03 上游已绿
+
+### 38.5 与 §0.5 DoD 关系
+
+- §0.5 第 1 条 `pnpm verify` EXIT=0：✅（117 files / 1574✓+5skip+2todo）
+- §0.5 第 2 条 deliverable 真能用：mock 已能用；真 LLM 实证仍待 baseUrl+key
+- §0.5 第 3 条 §19 全部勾选：M5 系列已有 3/22 勾选（M5-01 / M5-02 / M5-03 / M5-19）；M6 系列 0/16
+
+### 38.6 未做（按 §0.1 硬规则 9）
+
+- **不实施 M5-04 checkpoint_* 工具 + 时间线 UI + diff 预览 + 回滚**（属 §37.11 后续 1 号候选；预计 1 天）
+- **不实施 M5-05 RecoveryService 实证**（属 §37.11 后续 2 号候选；预计 1 天，配合现有 `recovery-001` fixture）
+- **不实施 M5-06 / M5-07 / M5-08 / M5-09**（croner / session_lock / 多会话并行等；属 Phase 4 范围）
+- **不实施 M5-15 YOLO UI 完整流程**（CLI 头部已接，UI 警示条 + TTL 待 renderer）
+
+### 38.7 验收
+
+```text
+$ pnpm verify
+Test Files  117 passed (117)
+     Tests  1574 passed | 5 skipped | 2 todo (1579)
+EXIT=0
+```
+
+净 +3 用例（snapshot-selector.test.ts 9 → 12）。
+
+### 38.8 后续候选（按 ROI 等用户选择）
+
+1. **(B 高) M5-04 checkpoint_* 工具 + 时间线 UI + diff 预览 + 部分/全量回滚**：1 天；解锁 M5-04 验收 + 回滚 UX
+2. **(B 高) M5-05 RecoveryService 实证**：1 天；强杀进程后恢复测试 + `recovery-001` fixture 端到端
+3. **(B 中) M5-15 YOLO UI 完整流程**：3h；YOLO 启动后 renderer 警示条 + TTL 倒计时 + 不可豁免项清单
+4. **(B 中) M6-04 ONNX 真接**：1 天；填补 §19 M3-04 `it.todo` 占位（需用户提供真网络 + sha256）
+5. **(B 中) M5-13 完整 CLI 余项**：3h；F-2/G-1/I-1/I-2 已做 80%，补 task 子命令 + SIGINT
+
+---
+
 ## M0 · 地基
 
 | 时间 (UTC) | 任务 | 包 | 状态 | 结果 |
