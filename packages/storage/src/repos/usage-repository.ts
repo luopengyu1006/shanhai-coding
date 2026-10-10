@@ -59,10 +59,36 @@ export interface MonthlyCostSummary {
 }
 
 // §3.2 DI 句柄（让 kernel 不必依赖 Repository 子类，仅依赖接口）
+//
+// J-2.8 / ADR-0033 §2 L2.8：扩 addRecord 写入接口（kernel.ConsumeChatStream
+//   在收到 chunk.type === 'usage' 时调 addRecord，把 usage_record 真值化）。
+//   GlobalCostCap 才能拿到真值 cost / tokens（之前 usageRepo 永远为 0）。
 export interface UsageRepositoryHandle {
   aggregate(opts: { from: IsoTimestamp; to: IsoTimestamp }): UsageAggregate;
   dailyCost(dateIso: string): DailyCostSummary;
   monthlyCost(dateIso: string): MonthlyCostSummary;
+  addRecord(input: UsageRecordInput): { changes: number; lastInsertRowid: number | bigint };
+}
+
+// J-2.8 / ADR-0033 §2 L2.8：addRecord 入参形状（与 UsageRepository.record 等价）
+//   暴露给 contracts 包以外的 caller（kernel.ConsumeChatStream）。
+export interface UsageRecordInput {
+  sessionId: string | null;
+  runId: string | null;
+  at: IsoTimestamp;
+  providerId: string;
+  modelId: string;
+  role: string;
+  purpose?: string | null;
+  promptTokens: number;
+  completionTokens: number;
+  cachedTokens?: number;
+  costUsd: number;
+  latencyMs?: number | null;
+  ttftMs?: number | null;
+  attempt?: number;
+  status: string;
+  errorCode?: string | null;
 }
 
 // ─── 2. Repository ─────────────────────────────────
@@ -130,24 +156,13 @@ export class UsageRepository extends Repository implements UsageRepositoryHandle
   }
 
   // §12.1：插入单条 usage 记录（M2-05 / provider adapter 写入）
-  record(input: {
-    sessionId: string | null;
-    runId: string | null;
-    at: IsoTimestamp;
-    providerId: string;
-    modelId: string;
-    role: string;
-    purpose?: string | null;
-    promptTokens: number;
-    completionTokens: number;
-    cachedTokens?: number;
-    costUsd: number;
-    latencyMs?: number | null;
-    ttftMs?: number | null;
-    attempt?: number;
-    status: string;
-    errorCode?: string | null;
-  }): { changes: number; lastInsertRowid: number | bigint } {
+  record(input: UsageRecordInput): { changes: number; lastInsertRowid: number | bigint } {
+    return this.addRecord(input);
+  }
+
+  // J-2.8 / ADR-0033 §2 L2.8：实现 UsageRepositoryHandle.addRecord；
+  //   alias of record(input) 保持向后兼容（外部 caller 走 UsageRepository.record）。
+  addRecord(input: UsageRecordInput): { changes: number; lastInsertRowid: number | bigint } {
     return this.run(
       `INSERT INTO usage_record
          (session_id, run_id, at, provider_id, model_id, role, purpose,

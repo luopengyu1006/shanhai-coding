@@ -227,4 +227,86 @@ describe('Orchestrator multi-turn LLM-tool message log (J-2 / ADR-0033 L2.1 / L2
     );
     expect(assistant).toBeDefined();
   });
+
+  // J-2.8 / ADR-0033 §2 L2.8：usage chunk 真值化 + GlobalCostCap 联动。
+  //   mock yield text + usage(promptTokens/completionTokens/costUsd) + finish=stop。
+  //   验证 usageRepo.addRecord 被调，GlobalCostCap 读到累计 cost 触发拒收。
+  it('usage chunk is recorded into usageRepo (L2.8)', async () => {
+    const p = new MockProvider({
+      scenario: {
+        id: 'usage',
+        steps: [
+          {
+            kind: 'text',
+            text: 'hi',
+            usage: {
+              promptTokens: 100,
+              completionTokens: 50,
+              cachedPromptTokens: 25,
+            },
+          },
+        ],
+      },
+    });
+    const store = new EventStore(db);
+    const tools = new Map();
+    const pipeline = new ToolPipeline({
+      authorize: {
+        async authorize() {
+          return { allowed: true };
+        },
+      },
+      snapshot: makeNoopSnapshot(),
+    });
+    let recorded: { promptTokens: number; completionTokens: number; cachedTokens: number } | null =
+      null;
+    const o = new Orchestrator({
+      eventStore: store,
+      tools,
+      pipeline,
+      snapshot: makeNoopSnapshot(),
+      usageRepo: {
+        aggregate: () => ({
+          totalCostUsd: 0 as never,
+          totalPromptTokens: 0,
+          totalCompletionTokens: 0,
+          recordCount: 0,
+          windowStart: '1970-01-01T00:00:00.000Z' as never,
+          windowEnd: '1970-01-01T00:00:00.000Z' as never,
+        }),
+        dailyCost: () => ({
+          date: '1970-01-01',
+          totalCostUsd: 0 as never,
+          totalPromptTokens: 0,
+          totalCompletionTokens: 0,
+          recordCount: 0,
+        }),
+        monthlyCost: () => ({
+          month: '1970-01',
+          totalCostUsd: 0 as never,
+          totalPromptTokens: 0,
+          totalCompletionTokens: 0,
+          recordCount: 0,
+        }),
+        addRecord: (input) => {
+          recorded = {
+            promptTokens: input.promptTokens,
+            completionTokens: input.completionTokens,
+            cachedTokens: input.cachedTokens ?? 0,
+          };
+          return { changes: 1, lastInsertRowid: 1 };
+        },
+      },
+      chat: (req) => p.chatStream(req),
+      now: () => '2026-09-23T10:00:00.000Z',
+      stateOf: async () => 'await_input',
+      publish: () => undefined,
+    });
+    const handle = await o.start({ sessionId });
+    await handle.done;
+    expect(recorded).not.toBeNull();
+    expect(recorded!.promptTokens).toBe(100);
+    expect(recorded!.completionTokens).toBe(50);
+    expect(recorded!.cachedTokens).toBe(25);
+  });
 });

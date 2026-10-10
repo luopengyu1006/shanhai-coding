@@ -605,6 +605,8 @@ export class Orchestrator {
       } else if (chunk.type === 'finish') {
         const mapped = mapFinishReason(chunk.finishReason);
         if (mapped) finishReason = mapped;
+      } else if (chunk.type === 'usage') {
+        recordUsageChunk(this.deps.usageRepo, sessionId, runId, req, chunk);
       }
     }
     finalizeToolCallArgs(toolCalls, argsBuffers);
@@ -979,6 +981,41 @@ const EXPLICIT_INTENT_PATTERNS = [
 //   - role 透传
 //   - content 字符串 → 单 text part；tool_calls 序列化为「[tool_use name]」前缀
 //   - tool result（role:'tool', toolCallId）→ 单 text part（OpenAI 格式约定）
+// J-2.8 / ADR-0033 §2 L2.8：把 usage chunk 落 usage_record（best-effort）。
+//   之前此分支缺失 → UsageRepository 永远为 0 → GlobalCostCap 形同虚设，
+//   与 §19 M5-19 承诺冲突。本卡补 addRecord（失败不阻塞 run，telemetry 后续补）。
+function recordUsageChunk(
+  usageRepo: UsageRepositoryHandle | undefined,
+  sessionId: SessionId,
+  runId: RunId,
+  req: LlmRequest,
+  chunk: Extract<LlmStreamChunk, { type: 'usage' }>,
+): void {
+  if (!usageRepo) return;
+  try {
+    usageRepo.addRecord({
+      sessionId,
+      runId,
+      at: req.meta.sessionId ? new Date().toISOString() : new Date().toISOString(),
+      providerId: chunk.usage.providerId,
+      modelId: chunk.usage.modelId,
+      role: req.role,
+      purpose: req.meta.purpose,
+      promptTokens: chunk.usage.promptTokens,
+      completionTokens: chunk.usage.completionTokens,
+      cachedTokens: chunk.usage.cachedPromptTokens,
+      costUsd: chunk.usage.costUsd,
+      latencyMs: chunk.usage.latencyMs,
+      ttftMs: chunk.usage.ttftMs,
+      attempt: req.meta.attempt,
+      status: 'ok',
+      errorCode: null,
+    });
+  } catch {
+    // §3.2 DI：失败降级不阻塞 chat；telemetry 后续补
+  }
+}
+
 // J-2 / ADR-0033 · L2.1：把单条 LlmMessage 映射到 Provider 接受的 OpenAI 兼容形状。
 //   - role:'tool' 必须含 toolCallId + name（OpenAI / Anthropic 兼容）
 //   - role:'assistant' 含 tool_calls 时保留结构化（不再走 PromptBuilder.serializeParts）

@@ -35,6 +35,15 @@ class InMemoryUsageRepo implements UsageRepositoryHandle {
     this.rows.push({ at: at as IsoTimestamp, costUsd });
   }
 
+  // J-2.8 / ADR-0033 §2 L2.8：实现 UsageRepositoryHandle.addRecord（kernel.ConsumeChatStream 会调）。
+  addRecord(input: Parameters<UsageRepositoryHandle['addRecord']>[0]): {
+    changes: number;
+    lastInsertRowid: number | bigint;
+  } {
+    this.rows.push({ at: input.at, costUsd: input.costUsd });
+    return { changes: 1, lastInsertRowid: this.rows.length };
+  }
+
   aggregate(opts: { from: IsoTimestamp; to: IsoTimestamp }): UsageAggregate {
     let totalCost = 0;
     let totalPrompt = 0;
