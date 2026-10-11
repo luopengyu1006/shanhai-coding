@@ -5072,6 +5072,96 @@ $ node packages/cli/dist/main.js daemon stop --data-dir ./data --format json
 - **M5-06 崩溃现场捕获 + Runtime 崩溃自动重启**（v1.43 已勾选）：与本卡互补——M5-06 守护 runtime 进程崩溃；M5-12 提供常驻入口让 cron 不依赖 desktop app
 - **M5-11 任务面板 UI**：依赖本卡 daemon 调度（renderer UI 通过 IPC 询问 daemon status 显示 cron 列表）
 
+> **承接 §58**：本批（M5-12）完成后发现 M5-06 SPEC §19 卡片漏勾选（QQ-0003 教训二次命中，commit `4dd09ee` v1.43 已落地但 SPEC 未同步）。v1.48 仅做 SPEC 同步收口：M5-06 `[ ]` → `[x]` + 卡级注记。CLI daemon 端不做 3 次上限重启——headless 进程不应无限重启循环（详见 PROGRESS §58 + ADR-0040）。
+
+---
+
+## §58 · §19 M5-06 SPEC 勾选漏掉同步收口（v1.48 / 2026-10-11）
+
+承接 §57 + 用户 2026-10-11「代码提交后开始下一步」指令。🟢 第一波第三张 `M5-06` —— 实测发现 M5-06 实现已落地（commit `4dd09ee` v1.43）但 SPEC §19 卡片未勾选（QQ-0003 教训二次命中）。
+
+### 58.1 起点状态盘点
+
+按 PROGRESS §57 §57.7「下一步」计划推 M5-06，但实测发现：
+
+```text
+$ pnpm -F @shanhai/desktop exec vitest run src/runtime/crash-capture.test.ts src/runtime/crash-watcher.test.ts
+  ✓ src/runtime/crash-watcher.test.ts (13 tests) 220ms
+  ✓ src/runtime/crash-capture.test.ts (12 tests) 262ms
+  Test Files  2 passed (2)
+       Tests  25 passed (25)
+```
+
+—— `crash-watcher.test.ts` 13 + `crash-capture.test.ts` 12 = 25 用例全绿。`grep CrashWatcher main.ts` 显示 desktop main.ts:130-148 已完整接入（attach + markColdStartSucceeded + onBeforeRestart='restart' + crashLimitListeners）。
+
+实际是 SPEC §19 卡片漏勾选（commit `4dd09ee` 后只更新了 PROGRESS §51，未同步 SPEC 卡片）。
+
+### 58.2 决策：纯 SPEC 同步收口，不动代码
+
+按 ADR-0001 流程「verify 全绿闸门」+ ADR-0014 §19 勾选口径 + QQ-0003 教训：
+
+1. **SPEC §19 M5-06 `[ ]` → `[x]`** + 卡级 v1.48 注记（完整记录 v1.43 落地内容）
+2. **SPEC §21.4 v1.48 变更行**（按 ADR-0014 纪律）
+3. **PROGRESS.md §58 流水登记** + `§57.9` 关联注释
+4. **docs/adr/0040-m5-06-spec-sync.md** 新建（QQ-0003 教训显式应用 + CLI daemon 端与 desktop 端 M5-06 边界明确）
+5. **不动代码**（commit `4dd09ee` 已实现 + 25 用例全绿；QQ-0003 同步纪律是双向的：SPEC 与 commit 不同步需要补勾选，不需要重写实现）
+
+### 58.3 CLI daemon 端与 desktop 端 M5-06 边界（ADR-0040 §2.2）
+
+承接 v1.47 §M5-12（PROGRESS §57）daemon 端：daemon 进程在 `runDaemon` 中已挂 `uncaughtException` + `unhandledRejection` 兜底（删 state file + exit(1)），但**不做**自动重启（onBeforeRestart 不接 `restart`）。
+
+理由：
+- **CLI 是 headless**，无 UI 弹窗告知用户「3 次崩溃」——desktop 端有 renderer 接收 `runtime.crash_limit_reached` IPC 弹提示；CLI 端无人值守，自动重启会让用户根本不知道 daemon 死了
+- **无限重启循环风险** —— daemon 进程若每次崩溃都自动重启，crash count 不会归零（CrashWatcher 的 `markColdStartSucceeded` 不会被任何代码调），下次必再触发崩溃 → 资源浪费
+- **CLI 是 app 层 + CrashWatcher 在 desktop 包**（§3.2 不允许 CLI → desktop）—— 让 CLI daemon 端复用 desktop 的 CrashWatcher 需要把 CrashWatcher 提到 kernel 包（新增 ADR 范围）或单独写一份精简版（增加维护成本）
+- **生产环境惯例** —— headless daemon 通常由 systemd / pm2 / k8s 守护（用户级），应用层不做应用内自愈循环
+
+结论：CLI daemon 端保持「uncaughtException 兜底 + exit(1)」语义，让 M5-12 user 手动重启（或生产环境由 systemd 守护）。如未来需要 headless daemon 自愈，可单独开 ADR 把 CrashWatcher 提到 kernel 包。
+
+### 58.4 本批动作清单
+
+| # | 子卡 | 文件 | 工作量 |
+|---|---|---|---|
+| A | SPEC §19 M5-06 `[ ]` → `[x]` + 卡级 v1.48 注记 | `SPEC.md` | ~3 行 |
+| B | SPEC §21.4 v1.48 变更行 | `SPEC.md` | ~3 行 |
+| C | PROGRESS §58 流水登记 + §57.9 关联注释 | `docs/PROGRESS.md` | ~30 行 |
+| D | ADR-0040 新建 | `docs/adr/0040-m5-06-spec-sync.md` | ~140 行 |
+| E | §20.2 ADR-0040 索引行 | `docs/PROGRESS.md` | 1 行 |
+
+### 58.5 门禁实测（ADR-0014 纪律）
+
+```text
+$ pnpm verify
+  ✓ biome ci .                                    0 errors / 0 warnings（保持）
+  ✓ check:boundaries                               EXIT=0
+  ✓ ci:guard                                       EXIT=0
+  ✓ typecheck (14 workspace)                       EXIT=0
+  ✓ vitest run
+    Test Files  133 passed (133)
+         Tests  1834 passed | 5 skipped | 2 todo (1839)
+                                              EXIT=0
+```
+
+零回归（commit `4dd09ee` + v1.46 + v1.47 验证全绿保持）。
+
+### 58.6 §0.5 DoD 当前缺口收敛
+
+| 缺口 | 状态 |
+|---|---|
+| `pnpm verify` 全绿闸门 | ✅ 重开（v1.46 起；v1.47 biome 0/0；v1.48 保持） |
+| 🟢 第一波 5 张卡 | `M5-10` ✅ / `M5-12` ✅ / `M5-06` ✅（v1.48 收口）/ `M5-07` ⬜ / `M5-08` ⬜ |
+| 🟡 第二波 M6 桌面打包 5 张卡 | ⬜ 全部未开工 |
+| 5 张 §19 未勾选卡 | 待 🟢/🟡 波推进 |
+
+### 58.7 §20.2 登记 ADR-0040；§21.4 SPEC v1.48 变更行
+
+详见 [docs/adr/0040-m5-06-spec-sync.md](file:///d:/Agent/deerflow-local-code/codeL/docs/adr/0040-m5-06-spec-sync.md) + [SPEC.md §21.4 v1.48](file:///d:/Agent/deerflow-local-code/codeL/SPEC.md)。
+
+### 58.8 与 §19 其它卡的关系
+
+- **M5-07 session_lock 会话级互斥 + 心跳 + 过期锁清理**：v1.43 commit `35fef66` 已落地但 SPEC 未勾选（同一 QQ-0003 模式需要类似同步收口；本批完成 v1.48 后下一张）
+- **M5-08 多会话并行（utilityProcess 进程池）**：未开工，需要 desktop utilityProcess 真正落地 + renderer 会话切换 UI（🟢 第一波最后一张）
+
 ---
 
 ## §55 · §19 M5-19 全局日 / 月费用上限熔断 CLI 端到端收口（v1.45 / 2026-10-11）
@@ -5863,3 +5953,4 @@ docs/**   sha256 unchanged : True   (含 10 个 ADR + PROGRESS + QUESTIONS)
 | [0024](adr/0024-tool-services-type-tightening.md) | ToolServices 类型守门收口 + M5-02 快照时机验证（§3 装配缺口 3 + 类型收敛） | 已采纳 |
 | [0038](adr/0038-m5-10-taskqueue-croner-scheduling.md) | §19 M5-10 TaskQueue + 5 字段 cron 纯 JS parser + TaskScheduler + EnqueueInput 公开入参 | 已采纳 |
 | [0039](adr/0039-m5-12-shanhai-daemon.md) | §19 M5-12 `shanhai daemon` 常驻模式（无 Electron 跑 cron） | 已采纳 |
+| [0040](adr/0040-m5-06-spec-sync.md) | §19 M5-06 SPEC 勾选漏掉同步收口（commit `4dd09ee` v1.43 已落地） | 已采纳 |
