@@ -3965,7 +3965,7 @@ EXIT=0
 ### 46.12 后续候选（按 ROI 等用户选择）
 
 1. ✅ **§10.4 规则 3 UI 通知**：renderer 端未提交快照提示（保留/回滚）— §47 闭合
-2. **(B 中) M5-15 YOLO UI 实时 TTL 刷新**：3h；renderer 端 App.tsx 集成 YoloPanel
+2. ✅ **M5-15 YOLO UI 实时 TTL 刷新**：3h；renderer 端 App.tsx 集成 YoloPanel — §48 闭合
 3. **(B 中) M6-04 ONNX 真接**：1 天；填补 §19 M3-04 `it.todo` 占位（需用户提供真网络 + sha256）
 4. **(B 低) IndexBuilder 增量 rebuild（§M3-05 tree-sitter chunker 升级）**：1 周；M5-22 性能轮第二弹
 5. **(B 低) M5-06 / 07 / 08 / 09 / 10 / 11 / 12 / 14 / 16 / 17 / 18 / 20**：M5 系列后续卡
@@ -4076,6 +4076,106 @@ EXIT=0
 ```
 
 净 +23 用例（kernel 102 → 110 + guard 95 → 104 + renderer 73 → 83）；新增 1 文件 `file-backup-snapshot.test.ts`。
+
+---
+
+## §48 · §19 M5-15 YOLO UI 实时 TTL 刷新（renderer App 接入 YoloPanel）
+
+- v1.45 文档收口
+- 日期：2026-10-11
+- 对应：SPEC §11.2 / §19 M5-15 — YOLO 完整 UI 面板（含 TTL 倒计时 + 风险勾选 + 不可豁免项）
+- 关联：§43（YoloPanel 组件首次落地）/ §11.2 规则 5（TTL 24h 默认 + 永不过期）/ §0.1 硬规则 9（纯展示组件）
+- 涉及：
+  - `apps/renderer/src/main.tsx`（`yolo` props 改造：`expiresAt`/`workspaceRoot`/`understoodRisks[]` + `onDisableYolo`/`onConfirmYolo`/`onToggleYoloRisk` handlers；新增 `YoloPanelContainer` stateful 组件用 useState/useEffect 每 1s 刷新 TTL）
+  - `apps/renderer/src/main.test.tsx`（5 条新增：visible=false/null expiresAt/handler 缺失/TTL 初始/fake timer 推进 TTL 递减/已过期）
+
+### 48.1 一句话总结
+
+**YOLO 完整面板接入 App + 实时 TTL 刷新**——renderer App 从 YoloBanner（slim alert bar）升级到 YoloPanel（full panel：workspace + TTL countdown + risk checklist + non-waivable items + 确认/关闭按钮）；YoloPanelContainer 抽离 hooks 到独立组件（App 保持纯函数式）+ `setInterval(1000)` 每秒调 `Date.now()` 刷新倒计时，永不过期时不启动 interval（性能）。
+
+### 48.2 数据流（App 内部）
+
+```
+App.props.yolo = { visible, workspaceRoot, expiresAt, understoodRisks }
+        ↓
+YoloPanelContainer
+  - useState(() => Date.now()) → nowMs
+  - useEffect: visible && expiresAt !== null → setInterval(setNowMs(Date.now()), 1000)
+  - cleanup: clearInterval on unmount or deps change
+        ↓
+YoloPanel currentTimeMs={nowMs}  →  computed remainingMs = Date.parse(expiresAt) - nowMs
+        ↓
+TTL countdown 显示（formatTtl()） + aria-live="polite" 屏幕阅读器播报
+```
+
+### 48.3 关键设计选择
+
+| 选择 | 理由 |
+|---|---|
+| hooks 抽到 `YoloPanelContainer`，App 保持纯函数 | §0.1 硬规则 9（纯展示 + props 注入）；现有静态测试 renderToStaticMarkup 不依赖 DOM 环境 |
+| `setInterval` 仅 visible+非永不过期 时启动 | 永不过期场景不需要刷新（节省 CPU）|
+| `vi.useFakeTimers()` + `vi.setSystemTime()` 测试 TTL 递减 | Node 环境无 jsdom；通过 fake 时钟控制 Date.now() 实现端到端 TTL 渲染验证 |
+| `onDisableYolo`/`onConfirmYolo`/`onToggleYoloRisk` 三 handler 独立 | 单一职责；父组件（desktop）负责 Guard.setYolo 状态切换 + 校验 |
+| `YoloBanner` 移除（被 YoloPanel 完全替代）| YoloPanel 已含简化 alert（`data-active="true"` + ⚠️ icon）；双画板会重复警示 |
+
+### 48.4 与 §11.2 规则对照
+
+| §11.2 规则 | 落地 |
+|---|---|
+| 规则 3：工作区外永远 ask | ✅ YoloPanel 显式展示 workspaceRoot + 「工作区外的写入」不可豁免项 |
+| 规则 4：destructive 永远 ask | ✅ YoloPanel 显式展示「destructive 等级工具」不可豁免项 |
+| 规则 5：TTL 默认 24h | ✅ App 接受 ISO `expiresAt`；UI 显示倒计时（永不过期场景显式标注）|
+| 规则 6：YOLO 不退化为「不可见」| ✅ YoloPanelContainer 在 `visible=true` 时始终渲染 + TTL 自动刷新 |
+
+### 48.5 测试覆盖（5 新增）
+
+| 测试 | 实证 |
+|---|---|
+| visible=false → 不渲染 | YoloPanelContainer 在 `!visible` 时 return null |
+| visible=true + null expiresAt → TTL 永不过期 | interval 不启动；显示「TTL 永不过期」文案 |
+| handler 缺失 → 关闭/确认按钮 disabled | 关闭按钮 disabled（onDisable handler 未传）+ 确认按钮 disabled（onConfirm + 未全勾选）|
+| TTL 初始 02:00:00 | expiresAt=now+2h → formatTtl 输出 02:00:00 |
+| fake timer 推进 1000ms → TTL 02:00:01 → 02:00:00 | 验证 Date.now() 路径生效（fresh instance 在 fake timer 下取新值）|
+| TTL 已到期 → data-expired=true + 警告文案 + 确认按钮 disabled | formatTtl ≤ 0 → 显示 00:00:00 + expired 状态 |
+
+### 48.6 反向验证（§0.1 硬规则 10）
+
+| 反例 | 实证 |
+|---|---|
+| visible=false 时 setInterval 不挂起 | useEffect early-return；不启动 interval |
+| expiresAt=null 时 setInterval 不挂起 | useEffect 检查 expiresAt === null → return |
+| TTL 倒计时展示格式稳定（HH:MM:SS 零填充） | formatTtl() 用 pad() 保证两位 |
+| workspaceRoot 为空时 YoloPanelContainer 不渲染 | `props.workspaceRoot === null` 守卫（null = 上游未指定） |
+| 所有 understoodRisks 都未勾选 → 确认按钮 disabled | YoloPanel 内部 `allChecked` 计算 + 确认按钮 `disabled={!allChecked}` |
+
+### 48.7 与 SPEC / ADR / §19 关系
+
+- SPEC §11.2：本卡闭合 §19 M5-15 注释「YoloPanel 仅落地，未接入 App」整改项
+- §3.2 DI：App 不直接连 store；yolo 数据由父组件（desktop）从 Guard.getYoloState() 注入
+- §0.1 硬规则 9：App 主体仍是纯函数式（hooks 仅在内部 YoloPanelContainer）
+
+### 48.8 与 §0.5 DoD 关系
+
+| DoD 条目 | v1.44 → v1.45 |
+|---|---|
+| §0.5 第 1 条 `pnpm verify` EXIT=0 | ✅（121 files / 1706✓ → **121 files / 1711✓**，净 +5 用例）|
+| §0.5 第 2 条 deliverable 真能用 | ✅（YoloPanel TTL 实时刷新 + 5 条新测试覆盖 visible/TTL/expiry）|
+| §0.5 第 3 条 §19 全部勾选 | ⚠️ §19 M5-15 注释更新（renderer App 接入）|
+
+### 48.9 与 §19 卡片勾选
+
+- `M5-15` YOLO UI：✅ 注释升级（YoloPanel 接入 App + TTL 实时刷新 + 5 测试）
+
+### 48.10 验收
+
+```text
+$ pnpm verify
+Test Files  121 passed (121)
+     Tests  1711 passed | 5 skipped | 2 todo (1718)
+EXIT=0
+```
+
+净 +5 用例（renderer 83 → 88）。
 
 ---
 
