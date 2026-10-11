@@ -3967,8 +3967,12 @@ EXIT=0
 1. ✅ **§10.4 规则 3 UI 通知**：renderer 端未提交快照提示（保留/回滚）— §47 闭合
 2. ✅ **M5-15 YOLO UI 实时 TTL 刷新**：3h；renderer 端 App.tsx 集成 YoloPanel — §48 闭合
 3. 🟡 **M6-04 ONNX 真接**：管线闭合 + 7 用例（§49），仅真模型 sha 待用户提供网络落地
-4. **(B 低) IndexBuilder 增量 rebuild（§M3-05 tree-sitter chunker 升级）**：1 周；M5-22 性能轮第二弹
-5. **(B 低) M5-06 / 07 / 08 / 09 / 10 / 11 / 12 / 14 / 16 / 17 / 18 / 20**：M5 系列后续卡
+4. ✅ **M5-07 session_lock 会话级互斥**：storage + 启动期 sweep（§50）
+5. ✅ **M5-06 崩溃现场捕获 + 自动重启（3 次上限）**：capture + watcher + onCrashLimitReached（§51）
+6. **(B 低) IndexBuilder 增量 rebuild（§M3-05 tree-sitter chunker 升级）**：1 周；M5-22 性能轮第二弹
+7. **(B 中) M5-19 全局费用熔断**：kernel 单改动，无外网阻塞；半天可闭合
+8. **(B 中) M5-20 隐私断言测试**：6 项 §15.5 自动化守门
+9. **(B 低) M5-08 / 09 / 10 / 11 / 12 / 14 / 16 / 17 / 18 / 20**：M5 系列后续卡
 
 ---
 
