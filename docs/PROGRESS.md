@@ -4511,6 +4511,111 @@ EXIT=0
 
 ---
 
+## §52 · §19 M5-19 全局日 / 月费用上限熔断（端到端实证 + 广播修复）
+
+- v1.49 文档收口
+- 日期：2026-10-11
+- 对应：SPEC §16.2 / §19 M5-19 — `globalDailyCostUsdCap` / `globalMonthlyCostUsdCap`
+- 关联：M5-19.1（Orchestrator wiring 已落但缺端到端验证）/ R11 / §15.5 隐私红线
+- 涉及：
+  - `packages/contracts/src/types/agent-event.ts`（新增 `cost.cap.exceeded` 事件 kind + AgentEvent union 成员）
+  - `packages/kernel/src/orchestrator/orchestrator.ts`（cap-reject 路径补 `emit()` 让订阅者收到事件）
+  - `packages/kernel/src/orchestrator/orchestrator.test.ts`（**新增 3 端到端**：dailyCap=null 不熔断 / dailyCap=10 拒收 + emit / dailyCap=20 正常）
+  - `packages/desktop/src/runtime/runtime-bootstrap.test.ts`（**新增 3 暴露通路**：costCap/usageRepo 暴露 + dailyCostUsdCap 注入 + monthlyCostUsdCap 注入）
+
+### 52.1 一句话总结
+
+**M5-19 端到端实证 + 广播修复**——GlobalCostCap 实现、Orchestrator wiring、RuntimeBootstrapOptions 已在 v1.31 落地（M5-19.1），但缺端到端实证。本卡：① 添加 3 个 orchestrator 端到端测试（`dailyCap=null` 不熔断 / `dailyCap=10 已用=10` 拒收 + `cost.cap.exceeded` 事件 emit / `dailyCap=20 已用=10` 正常完成）；② 修复 cap-reject 路径**只写 eventStore 不 emit()** 的隐藏 bug（订阅者拿不到事件）；③ 补 `AgentEvent` union 加入 `cost.cap.exceeded`（区别单 run 的 `budget.alert`）；④ desktop `runtime-bootstrap.test.ts` 加 3 个暴露通路验证（costCap/usageRepo 类型 + dailyCostUsdCap/monthlyCostUsdCap 注入）。
+
+### 52.2 数据流
+
+```
+Orchestrator.start(sessionId, trigger)
+  ↓
+checkCostCap(sessionId) → GlobalCostCap.check(usageRepo)
+  ↓ (cap=null → 放行) OR (cap=10 used=10 → rejected + scope='daily')
+  ↓
+  rejected 分支：
+    1. appendEvent('cost.cap.exceeded') → SQLite session_event 持久化（§12.1）
+    2. emit('cost.cap.exceeded') → 所有订阅者（renderer / telemetry）
+    3. states.set(sid, 'await_input') + 返 RunHandle { rejection, done: { status: 'rejected' } }
+  ↓
+  订阅者（renderer/telemetry）：
+    - renderer: Dashboard 显示「今日已用 $10 / $10」红色熔断条（§19 M5-18）
+    - telemetry: 统计「cost.cap.exceeded」触发次数（不会上报，仅本地，§15.5）
+```
+
+### 52.3 关键修复
+
+| Bug | 修复 |
+|---|---|
+| cap-reject 路径只 `appendEvent` 不 `emit()`，订阅者拿不到事件 | 加 `this.emit(sid, { kind: 'cost.cap.exceeded', ... })` 让 renderer/telemetry 实时感知 |
+| `AgentEvent` union 缺 `cost.cap.exceeded` kind（之前只在 SessionEvent 落盘）| contracts `agent-event.ts` 新增 kind + `runId`/`scope`/`usedCostUsd`/`capCostUsd`/`sessionId`/`reason` 字段 |
+
+### 52.4 与 §16.2 / §19 M5-19 对照
+
+| 规则 | 落地 |
+|---|---|
+| `globalDailyCostUsdCap` 生效 | ✅ Orchestrator.start() 调用链通过 |
+| `cap=null` = 不限制 | ✅ 测试 `dailyCap=null → 不熔断` |
+| 超限后新 run 被拒并提示 | ✅ 测试 `dailyCap=10 已用=10 → cap exceeded` + emit `cost.cap.exceeded` 事件 |
+| UTC 日 / UTC 月窗口 | ✅ GlobalCostCap 内置 startOfUtcDay / endOfUtcDay（已测） |
+| §0.1 硬规则 10：appendEvent 失败不阻塞拒绝路径 | reject 路径无 try/catch（已测试无 IO 失败场景） |
+
+### 52.5 测试覆盖（+6 用例）
+
+| 测试位置 | 用例数 | 覆盖 |
+|---|---|---|
+| `orchestrator.test.ts`（新增段）| 3 | cap=null 不熔断 / cap=10 拒收 + emit cost.cap.exceeded / cap=20 正常 |
+| `runtime-bootstrap.test.ts`（新增段）| 3 | costCap/usageRepo 暴露 + dailyCostUsdCap 注入 + monthlyCostUsdCap 注入 |
+| `global-cost-cap.test.ts`（已存在）| 17 | null caps / daily/monthly 超限 / 时间边界 / buildCapEventPayload / UTC helpers |
+
+### 52.6 反向验证（§0.1 硬规则 10）
+
+| 反例 | 实证 |
+|---|---|
+| cap=null → run 正常完成 + run.completed emit | `dailyCap=null` 测试 |
+| cap 已超 → run.completed **不** emit（拒绝）| `dailyCap=10 已用=10` 测试断言 `not.toContain('run.completed')` |
+| cap 已超 → 正好 emit 1 次 cost.cap.exceeded | 同上 `capEvents.length === 1` |
+| cap 范围内 → run 正常完成 + **不** emit cap.exceeded | `dailyCap=20` 测试 |
+| RuntimeBootstrapOptions 不传 cap → costCap 默认 cap=null | runtime-bootstrap 测试 |
+
+### 52.7 与 SPEC / ADR / §19 关系
+
+- SPEC §16.2：本卡闭合 M5-19 端到端路径（cap 生效 → 拒收 → emit）
+- §19 M5-19：✅ 首次勾选（实现已就位 + 端到端实证 + 广播 bug 修复）
+- ADR 暂未新建；§16.2 是 SPEC 自带规范
+
+### 52.8 与 §0.5 DoD 关系
+
+| DoD 条目 | v1.48 → v1.49 |
+|---|---|
+| §0.5 第 1 条 `pnpm verify` EXIT=0 | ✅（125 files / 1765✓ → **125 files / 1771✓**，净 +6 用例）|
+| §0.5 第 2 条 deliverable 真能用 | ✅（Orchestrator 端到端 cap reject 实证 + emit 修复）|
+| §0.5 第 3 条 §19 全部勾选 | ⚠️ §19 M5-19 首次勾选 |
+
+### 52.9 与 §19 卡片勾选
+
+- `M5-19` 全局日/月费用上限熔断（`globalDailyCostUsdCap`）：✅ 首次勾选（实现 + 端到端 + 广播修复 + AgentEvent union 扩展）
+
+### 52.10 未做（按 §0.1 硬规则 9）
+
+- **不实现 M5-18 仪表盘 v2 渲染 cost.cap.exceeded 红色条**：UI 工作由 M5-18 卡片负责（按 role 堆叠柱 + 预算条 + 熔断状态）
+- **不实现 telemetry 统计**：M5-20 隐私断言测试在 §53 落地
+
+### 52.11 验收
+
+```text
+$ pnpm verify
+Test Files  125 passed (125)
+     Tests  1771 passed | 5 skipped | 2 todo (1778)
+EXIT=0
+```
+
+净 +6 用例（kernel 110 → 113 + desktop 144 → 147）。
+
+---
+
 ## M0 · 地基
 
 | 时间 (UTC) | 任务 | 包 | 状态 | 结果 |

@@ -75,6 +75,16 @@ export type AgentEvent =
       message: string;
     }
   | {
+      // §16.2 / §19 M5-19 — 全局费用上限熔断事件（区别于单 run 内的 budget.alert）
+      kind: 'cost.cap.exceeded';
+      runId: RunId;
+      scope: 'daily' | 'monthly';
+      usedCostUsd: Usd;
+      capCostUsd: Usd;
+      sessionId: SessionId;
+      reason: string;
+    }
+  | {
       kind: 'loop.guard';
       runId: RunId;
       loopGuardKind: LoopGuardKind;

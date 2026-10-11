@@ -380,4 +380,43 @@ describe('Runtime bootstrap', () => {
     expect(r.holder.ownerPid).toBe(5678);
     await rt2.shutdown();
   });
+
+  // ── §19 M5-19 — 全局费用熔断暴露通路 ──
+
+  it('RuntimeHandle 暴露 costCap + usageRepo（M5-19.1 装配）', async () => {
+    const rt = await bootstrapRuntime({ dataDir: dir, forceMockEmbedding: true });
+    expect(rt.costCap).toBeDefined();
+    expect(typeof rt.costCap.check).toBe('function');
+    expect(typeof rt.costCap.getDailyCap).toBe('function');
+    expect(typeof rt.costCap.getMonthlyCap).toBe('function');
+    expect(rt.usageRepo).toBeDefined();
+    expect(typeof rt.usageRepo.dailyCost).toBe('function');
+    expect(typeof rt.usageRepo.monthlyCost).toBe('function');
+    // 缺省 cap=null → 不限制
+    expect(rt.costCap.getDailyCap()).toBeNull();
+    expect(rt.costCap.getMonthlyCap()).toBeNull();
+    await rt.shutdown();
+  });
+
+  it('RuntimeBootstrapOptions.dailyCostUsdCap 注入后 costCap.getDailyCap() 反映', async () => {
+    const rt = await bootstrapRuntime({
+      dataDir: dir,
+      forceMockEmbedding: true,
+      dailyCostUsdCap: 50,
+    });
+    expect(rt.costCap.getDailyCap()).toBe(50);
+    expect(rt.costCap.getMonthlyCap()).toBeNull();
+    await rt.shutdown();
+  });
+
+  it('RuntimeBootstrapOptions.monthlyCostUsdCap 注入后 costCap.getMonthlyCap() 反映', async () => {
+    const rt = await bootstrapRuntime({
+      dataDir: dir,
+      forceMockEmbedding: true,
+      monthlyCostUsdCap: 1000,
+    });
+    expect(rt.costCap.getDailyCap()).toBeNull();
+    expect(rt.costCap.getMonthlyCap()).toBe(1000);
+    await rt.shutdown();
+  });
 });

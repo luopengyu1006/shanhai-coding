@@ -142,14 +142,26 @@ export class Orchestrator {
     const capDecision = await this.checkCostCap(input.sessionId);
     if (capDecision && !capDecision.allowed) {
       const at = this.deps.now();
-      await this.appendEvent(input.sessionId, {
-        type: 'cost.cap.exceeded',
+      const capEvent = {
+        type: 'cost.cap.exceeded' as const,
         scope: capDecision.scope ?? 'daily',
         usedCostUsd: capDecision.usedCostUsd,
         capCostUsd: capDecision.capCostUsd ?? (0 as never),
         sessionId: input.sessionId,
         reason: capDecision.reason,
         at,
+      };
+      await this.appendEvent(input.sessionId, capEvent);
+      // M5-19 §16.2：广播给订阅者（renderer / telemetry 都依赖这个事件）
+      //   capEvent 不带 'kind' → 转 AgentEvent 形式发出
+      this.emit(input.sessionId, {
+        kind: 'cost.cap.exceeded',
+        scope: capEvent.scope,
+        usedCostUsd: capEvent.usedCostUsd,
+        capCostUsd: capEvent.capCostUsd,
+        sessionId: capEvent.sessionId,
+        reason: capEvent.reason,
+        runId: '' as RunId,
       });
       this.states.set(input.sessionId, 'await_input');
       // 拒绝：不分配 runId / abort controller
@@ -490,7 +502,7 @@ export class Orchestrator {
           role: 'user',
           parts:
             history.length > 0 && history[history.length - 1]?.content
-              ? [{ type: 'text', text: history[history.length - 1]!.content }]
+              ? [{ type: 'text', text: history[history.length - 1]?.content }]
               : [],
           createdAt: now,
         };

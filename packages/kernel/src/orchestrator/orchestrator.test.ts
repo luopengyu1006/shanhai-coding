@@ -596,3 +596,173 @@ describe('Orchestrator cacheControl (J-4 / ADR-0033 L2.7)', () => {
     expect(captured!.breakpoints!.at(-1)).toBe(captured!.messagesLen - 1);
   });
 });
+
+// ── §19 M5-19 — 全局费用熔断端到端：超限 → run 被拒 + cost.cap.exceeded 事件 ──
+describe('Orchestrator §19 M5-19 cost cap (J-2.9 / L2.9)', () => {
+  let db: ReturnType<typeof openDb>;
+  let sessionIdCap: ReturnType<typeof asSessionId>;
+
+  beforeEach(() => {
+    db = openDb({ readonly: false, filePath: ':memory:' });
+    runMigrations(db);
+    const repo = new SessionRepository(db);
+    sessionIdCap = asSessionId('s_cap');
+    repo.create({
+      id: sessionIdCap,
+      workspaceRoot: '/tmp',
+      projectKey: 'p',
+      profileId: asProviderId('default'),
+      budget: {
+        maxTokensPerRun: null,
+        maxCostUsdPerRun: null,
+        maxTokensPerSession: null,
+        maxCostUsdPerSession: null,
+        maxToolCallsPerRun: null,
+        maxWallClockMsPerRun: null,
+        onExceed: 'warn',
+      },
+    });
+  });
+  afterEach(() => closeDb(db));
+
+  function buildOrchestratorWithCap(provider: MockProvider, dailyCap: number | null) {
+    const store = new EventStore(db);
+    const tools = new Map([['read_file', readFileTool as never]]);
+    const pipeline = new ToolPipeline({
+      authorize: {
+        async authorize() {
+          return { allowed: true };
+        },
+      },
+      snapshot: makeNoopSnapshot(),
+    });
+    return new Orchestrator({
+      eventStore: store,
+      tools,
+      pipeline,
+      snapshot: makeNoopSnapshot(),
+      chat: () =>
+        provider.chatStream({
+          role: 'executor',
+          messages: [],
+          meta: { sessionId: sessionIdCap, runId: 'r' as never, purpose: 'x', attempt: 1 },
+        }),
+      now: () => '2026-09-23T10:00:00.000Z',
+      stateOf: async () => 'await_input',
+      publish: () => undefined,
+      usageRepo: {
+        aggregate: () => ({
+          totalCostUsd: 0 as never,
+          totalPromptTokens: 0,
+          totalCompletionTokens: 0,
+          recordCount: 0,
+          windowStart: '2026-09-23T00:00:00.000Z' as never,
+          windowEnd: '2026-09-23T23:59:59.999Z' as never,
+        }),
+        dailyCost: () => ({
+          date: '2026-09-23',
+          totalCostUsd: 10.0 as never, // 已用 10 美元
+          totalPromptTokens: 0,
+          totalCompletionTokens: 0,
+          recordCount: 5,
+        }),
+        monthlyCost: () => ({
+          month: '2026-09',
+          totalCostUsd: 50.0 as never,
+          totalPromptTokens: 0,
+          totalCompletionTokens: 0,
+          recordCount: 20,
+        }),
+        addRecord: () => ({ changes: 0, lastInsertRowid: 0 }),
+      },
+      costCap: {
+        dailyCapUsd: dailyCap as never,
+        monthlyCapUsd: null,
+        now: () => new Date('2026-09-23T10:00:00.000Z'),
+        // biome-ignore lint/suspicious/noExplicitAny: 测试 stub
+        check: ((_r: unknown, _n?: Date) => ({
+          allowed: dailyCap === null || 10.0 < dailyCap,
+          scope: dailyCap !== null && 10.0 >= dailyCap ? ('daily' as const) : null,
+          usedCostUsd: 10.0 as never,
+          capCostUsd: (dailyCap ?? null) as never,
+          remainingUsd: 0 as never,
+          reason: `daily cap ${dailyCap}`,
+          daily: {
+            date: '2026-09-23',
+            totalCostUsd: 10.0 as never,
+            totalPromptTokens: 0,
+            totalCompletionTokens: 0,
+            recordCount: 5,
+          },
+          monthly: {
+            month: '2026-09',
+            totalCostUsd: 50.0 as never,
+            totalPromptTokens: 0,
+            totalCompletionTokens: 0,
+            recordCount: 20,
+          },
+        })) as never,
+        // biome-ignore lint/suspicious/noExplicitAny: 测试 stub
+        getDailyCap: (() => dailyCap) as any,
+        // biome-ignore lint/suspicious/noExplicitAny: 测试 stub
+        getMonthlyCap: (() => null) as any,
+      } as never,
+    });
+  }
+
+  it('dailyCap=null → 不熔断，run 正常完成', async () => {
+    const p = new MockProvider({
+      scenario: { id: 'cap_off', steps: [{ kind: 'text', text: 'hi' }] },
+    });
+    const o = buildOrchestratorWithCap(p, null);
+    const events: string[] = [];
+    o.subscribe(sessionIdCap, (ev) => events.push(ev.kind));
+    const handle = await o.start({ sessionId: sessionIdCap });
+    await handle.done;
+    expect(events).toContain('run.completed');
+    expect(events).not.toContain('cost.cap.exceeded');
+  });
+
+  it('dailyCap=10 已用=10 → cap exceeded，run 被拒 + cost.cap.exceeded 事件 emit', async () => {
+    const p = new MockProvider({
+      scenario: { id: 'cap_on', steps: [{ kind: 'text', text: 'should not be reached' }] },
+    });
+    const o = buildOrchestratorWithCap(p, 10);
+    const events: string[] = [];
+    const capEvents: Array<{ usedCostUsd: number; capCostUsd: number; reason: string }> = [];
+    o.subscribe(sessionIdCap, (ev) => {
+      events.push(ev.kind);
+      // biome-ignore lint/suspicious/noExplicitAny: 测试断言
+      const e = ev as any;
+      if (e.kind === 'cost.cap.exceeded') {
+        capEvents.push({
+          usedCostUsd: e.usedCostUsd,
+          capCostUsd: e.capCostUsd,
+          reason: e.reason,
+        });
+      }
+    });
+    const handle = await o.start({ sessionId: sessionIdCap });
+    await handle.done;
+    // run 被拒 → 不进入正常 LLM 调用 → 不 emit run.completed
+    expect(events).not.toContain('run.completed');
+    expect(events).toContain('cost.cap.exceeded');
+    expect(capEvents.length).toBe(1);
+    expect(capEvents[0]?.usedCostUsd).toBe(10.0);
+    expect(capEvents[0]?.capCostUsd).toBe(10);
+    expect(capEvents[0]?.reason).toMatch(/daily cap 10/);
+  });
+
+  it('dailyCap=20 已用=10 → cap 内，run 正常完成', async () => {
+    const p = new MockProvider({
+      scenario: { id: 'cap_ok', steps: [{ kind: 'text', text: 'hi' }] },
+    });
+    const o = buildOrchestratorWithCap(p, 20);
+    const events: string[] = [];
+    o.subscribe(sessionIdCap, (ev) => events.push(ev.kind));
+    const handle = await o.start({ sessionId: sessionIdCap });
+    await handle.done;
+    expect(events).toContain('run.completed');
+    expect(events).not.toContain('cost.cap.exceeded');
+  });
+});
