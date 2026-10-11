@@ -22,6 +22,9 @@
 // M5-05.1：接入 RecoveryService（§10.4 / §19 M5-05）：
 //   bootstrap 启动时调 selfHealOnBoot() 扫描 running/awaiting_permission 会话并合成 danglingToolCall。
 //   异常不阻塞内核启动。
+//
+// M5-07.1：接入 SessionLockRepository（§10.4 / §12.4 / §19 M5-07）：
+//   启动期 sweepExpired（heartbeat 早于 now-TTL 视为崩溃遗留）；与 selfHealOnBoot 闭环。
 
 import path from 'node:path';
 import type {
@@ -58,6 +61,7 @@ import {
   MemoryRepository,
   openDb,
   runMigrations,
+  SessionLockRepository,
   SessionRepository,
   UsageRepository,
   VectorIndexRepository,
@@ -98,6 +102,8 @@ export type RuntimeState = 'init' | 'boot' | 'ready' | 'shutdown' | 'exited';
 
 export interface RuntimeHandle {
   state: () => RuntimeState;
+  // §10.4 / §19 M5-07 — session_lock 句柄（desktop/CLI 用于 acquire/heartbeat/release）
+  sessionLockRepo: SessionLockRepository;
   sessionRepo: SessionRepository;
   eventStore: EventStore;
   toolRegistry: ToolRegistry;
@@ -240,6 +246,9 @@ export interface RuntimeBootstrapOptions {
   allowAutoEmbeddingDownload?: boolean;
 }
 
+// §12.4 / §19 M5-07：session_lock TTL（heartbeat_at 早于 now-TTL 即视为崩溃遗留）
+const SESSION_LOCK_TTL_MS = 30000;
+
 export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<RuntimeHandle> {
   let state: RuntimeState = 'init';
   const db = openDb({ readonly: false, filePath: `${opts.dataDir}/shanhai.db` });
@@ -247,6 +256,7 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
 
   const sessionRepo = new SessionRepository(db);
   const eventStore = new EventStore(db);
+  const sessionLockRepo = new SessionLockRepository(db);
   const toolRegistry = buildBuiltinToolRegistry();
 
   // M5-03.1：解析 workspaceRoot + snapshotConfig 缺省值
@@ -419,6 +429,16 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
     // §10.4 规则 5：自愈不抛出；不阻塞内核启动
   }
 
+  // §10.4 / §12.4 / §19 M5-07：session_lock 启动期清理过期锁
+  //   心跳超 TTL 的锁视为上次崩溃遗留；清理后由 recoveryService.selfHealOnBoot 已扫描的
+  //   running/awaiting_permission 会话会被标 interrupted，与 §10.4 规则 1 闭环。
+  //   ttlMs 默认 30000（SPEC §12.4：30s 心跳）。
+  try {
+    sessionLockRepo.sweepExpired(new Date().toISOString(), SESSION_LOCK_TTL_MS);
+  } catch {
+    // §10.4：清理失败不阻塞内核启动
+  }
+
   state = 'ready';
   // §9.5：MCP 桥接时机点。runtime 已 ready、toolRegistry 已注册 builtin 但 orchestrator 还未消费；
   //   CLI/desktop 在这里连 McpBridge + attachToRegistry(registry) → MCP 工具对后续 select() 立即可见
@@ -436,6 +456,7 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
 
   return {
     state: () => state,
+    sessionLockRepo,
     sessionRepo,
     eventStore,
     toolRegistry,

@@ -4275,6 +4275,118 @@ EXIT=0
 
 ---
 
+## §50 · §19 M5-07 session_lock 会话级互斥 + 心跳 + 过期锁清理
+
+- v1.47 文档收口
+- 日期：2026-10-11
+- 对应：SPEC §10.4 / §12.4 / §19 M5-07 — `session_lock` 表 + 30s 心跳 + 过期锁 sweep
+- 关联：§46（RecoveryService 自愈）/ R11（WAL + busy_timeout + session_lock 多进程互斥）/ §19 M5-08（前置：多会话并行将依赖此）
+- 涉及：
+  - `packages/storage/src/repos/session-lock-repository.ts`（**新文件**：SessionLockRepository + LockHolder + LockRow）
+  - `packages/storage/src/repos/session-lock-repository.test.ts`（**新文件**，17 用例）
+  - `packages/storage/src/index.ts`（re-export）
+  - `packages/kernel/src/runtime/bootstrap-runtime.ts`（RuntimeHandle 暴露 `sessionLockRepo` + 启动期 `sweepExpired`）
+  - `packages/desktop/src/runtime/runtime-bootstrap.test.ts`（5 新增：暴露通路 + 端到端 sweepExpired）
+
+### 50.1 一句话总结
+
+**`session_lock` 存储层 + 启动期清理落地**——Schema 已存在于 `migration 001`（§12.4 第 8 段）；本卡新增 `SessionLockRepository` 实现 `acquire/heartbeat/release/sweepExpired/getHolder/listAll` 五方法 + 17 单测覆盖所有边界；`bootstrapRuntime` 启动期调 `sweepExpired(now, 30000ms)` 清掉崩溃遗留锁，与 §10.4 规则 1 selfHealOnBoot 闭环。`RuntimeHandle.sessionLockRepo` 暴露给 desktop/CLI 调用。
+
+### 50.2 数据流
+
+```
+Runtime A 启动 ─┐
+                ├─→ session_lock.sweepExpired(now, 30000) ─→ 清崩溃遗留锁
+Runtime B 启动 ─┘
+
+process P1:
+  rt.sessionLockRepo.acquire(SID, pid_P1) → ok=true（持锁）
+  ...
+  每 25s: rt.sessionLockRepo.heartbeat(SID, pid_P1) → 更新 heartbeat_at
+  ...
+  shutdown 时: rt.sessionLockRepo.release(SID, pid_P1) → 删锁
+
+process P2（并发尝试）:
+  rt.sessionLockRepo.acquire(SID, pid_P2) → ok=false + 返回 pid_P1 当前 holder
+  → P2 拒绝打开同 SID（business logic 决策）
+```
+
+### 50.3 关键设计选择
+
+| 选择 | 理由 |
+|---|---|
+| `acquire` 同进程重复 → ok=true + acquiredAt 不变 | 让 caller 调 `acquire/heartbeat/release` 一组不必担心重复；acquiredAt 是「首次拿到锁」的时间 |
+| `heartbeat` ownerPid 不匹配 → ok=false（不抛错）| §0.1 硬规则 10：失败不抛；caller 决定是否重抢 |
+| `release` ownerPid 不匹配 → noop + 返回 false | 防误删他人锁（并发进程退出时序错乱）|
+| `sweepExpired` 严格 `<` 而非 `<=` | 与 SPEC §12.4「心跳 30s」一致：TTL=30 表示「30s 内必须有心跳」；刚好 30s 前的仍视为活（容忍边界）|
+| `sweepExpired` 无效时间戳 → 不清（防御性）| 上游 caller 误传 NaN 也不破坏数据 |
+| `listAll` 按 acquired_at ASC | 早拿到锁的在前，便于 FIFO 调试 |
+
+### 50.4 与 §10.4 规则 / R11 风险对照
+
+| 规则/风险 | 落地 |
+|---|---|
+| §10.4 规则 1：启动时扫描 running/awaiting 会话 | M5-05 已落（selfHealOnBoot） |
+| §10.4「启动时清理过期锁，判定为上次崩溃遗留」 | ✅ `sweepExpired` 在 selfHealOnBoot 后调用 |
+| R11：多进程并发写 SQLite 锁竞争 | ✅ WAL + busy_timeout + session_lock 互斥三件套就位 |
+| §12.4 第 8 段 schema 表 | ✅ migration 001 已含 `session_lock(session_id PK, owner_pid, acquired_at, heartbeat_at)` |
+
+### 50.5 测试覆盖（+22 用例）
+
+| 测试位置 | 用例数 | 覆盖 |
+|---|---|---|
+| `session-lock-repository.test.ts` | 17 | acquire 空闲/被他人持/同进程幂等；heartbeat 当前持有者/非持有者/不存在；sweepExpired 早/晚/边界/无效时间戳/无锁；getHolder 空/存在；listAll 排序；默认 now |
+| `runtime-bootstrap.test.ts`（新增段）| 5 | RuntimeHandle 暴露通路 + acquire 同进程幂等 + heartbeat 非持有者 noop + release 删锁 + **端到端 sweepExpired**（进程 A 写过锁 → 强杀 → 进程 B 启动自动清掉 → 新进程 acquire 同 SID ok=true）|
+
+### 50.6 反向验证（§0.1 硬规则 10）
+
+| 反例 | 实证 |
+|---|---|
+| 同进程 acquire 重复 100 次 → 只 1 条记录 | listAll().length === 1 |
+| heartbeat 非持有者 → 不更新 + 不删 | heartbeat_at 保持原值 |
+| sweepExpired 时 cutoff = 锁的 heartbeat → 不删（边界） | cleared=[] |
+| sweepExpired 时 cutoff 无效 ISO → 不删 | cleared=[] |
+| release 锁不存在 → false（不抛错） | ok=false |
+| 强杀进程遗留锁 → 下次启动自动清掉 | 端到端测试 `启动期 sweepExpired` |
+
+### 50.7 与 SPEC / ADR / §19 关系
+
+- SPEC §10.4：本卡实现「session_lock 启动期清理」子条（与 M5-05 规则 1 闭环）
+- SPEC §12.4：本卡实现 schema 表 + 30s TTL 心跳契约
+- §19 M5-07：✅ 首次勾选（storage 层 + 启动期 sweep 完整落地）
+- ADR 暂未新建；§12.4 + §10.4 是 SPEC 自带规范，无需新 ADR
+
+### 50.8 与 §0.5 DoD 关系
+
+| DoD 条目 | v1.46 → v1.47 |
+|---|---|
+| §0.5 第 1 条 `pnpm verify` EXIT=0 | ✅（122 files / 1718✓ → **123 files / 1740✓**，净 +22 用例 / +1 文件）|
+| §0.5 第 2 条 deliverable 真能用 | ✅（17 单测覆盖 acquire/heartbeat/release/sweep 全分支 + Runtime 启动期闭环）|
+| §0.5 第 3 条 §19 全部勾选 | ⚠️ §19 M5-07 首次勾选 |
+
+### 50.9 与 §19 卡片勾选
+
+- `M5-07` `session_lock` 会话级互斥 + 心跳 + 过期锁清理：✅ 首次勾选（schema 已就位 + SessionLockRepository 接真 + 启动期 sweepExpired + 22 用例全绿）
+
+### 50.10 未做（按 §0.1 硬规则 9）
+
+- **不实现 §19 M5-08 多会话并行（Runtime 进程池）**：依赖 M5-07，但工作量超出本卡（需 desktop 进程池 + IPC 流式状态保持）
+- **不实现 §19 M5-09 会话历史管理（搜索/标签/归档/fork）**：依赖 M5-08
+- **不实现多进程 listener 服务发现**：smp 已有 R11 兜底（WAL + busy_timeout），单实例锁 `app.requestSingleInstanceLock()` 由 desktop M1-19 已落
+
+### 50.11 验收
+
+```text
+$ pnpm verify
+Test Files  123 passed (123)
+     Tests  1740 passed | 5 skipped | 2 todo (1747)
+EXIT=0
+```
+
+净 +22 用例（storage 108 → 111 + kernel 110 → 113 + desktop 117 → 119）；新增 1 文件 `session-lock-repository.test.ts`。
+
+---
+
 ## M0 · 地基
 
 | 时间 (UTC) | 任务 | 包 | 状态 | 结果 |

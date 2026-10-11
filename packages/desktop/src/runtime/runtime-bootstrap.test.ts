@@ -13,7 +13,7 @@ describe('Runtime bootstrap', () => {
   afterEach(() => rmSync(dir, { recursive: true, force: true }));
 
   it('boots into ready and shuts down to exited', async () => {
-    const rt = await bootstrapRuntime({ dataDir: dir });
+    const rt = await bootstrapRuntime({ dataDir: dir, forceMockEmbedding: true });
     expect(rt.state()).toBe('ready');
     expect(await heartbeat(rt)).toBe('ready');
     await rt.shutdown();
@@ -21,7 +21,7 @@ describe('Runtime bootstrap', () => {
   });
 
   it('exposes sessionRepo, eventStore, toolRegistry, pipeline, orchestrator', async () => {
-    const rt = await bootstrapRuntime({ dataDir: dir });
+    const rt = await bootstrapRuntime({ dataDir: dir, forceMockEmbedding: true });
     expect(typeof rt.sessionRepo.create).toBe('function');
     expect(typeof rt.eventStore.append).toBe('function');
     expect(typeof rt.toolRegistry.register).toBe('function');
@@ -31,7 +31,7 @@ describe('Runtime bootstrap', () => {
   });
 
   it('applies DB migrations on boot', async () => {
-    const rt = await bootstrapRuntime({ dataDir: dir });
+    const rt = await bootstrapRuntime({ dataDir: dir, forceMockEmbedding: true });
     const row = _currentVersion(
       (rt.sessionRepo as unknown as { db: import('@shanhai/storage').DbHandle }).db,
     );
@@ -40,8 +40,8 @@ describe('Runtime bootstrap', () => {
   });
 
   it('boot is idempotent (calling twice keeps state stable)', async () => {
-    const a = await bootstrapRuntime({ dataDir: dir });
-    const b = await bootstrapRuntime({ dataDir: dir });
+    const a = await bootstrapRuntime({ dataDir: dir, forceMockEmbedding: true });
+    const b = await bootstrapRuntime({ dataDir: dir, forceMockEmbedding: true });
     expect(a.state()).toBe('ready');
     expect(b.state()).toBe('ready');
     await a.shutdown();
@@ -51,7 +51,11 @@ describe('Runtime bootstrap', () => {
   it('wires RipgrepSearchService into orchestrator.services.retrieval (A-1 / ADR-0022)', async () => {
     // 把 workspaceRoot 设为测试目录，让 Guard.authorize 命中「tier=read + inside workspace」分支
     //   （默认 workspaceRoot=process.cwd() 时，grep 的 path=dir 会触发 isOutsideWorkspace → ask）。
-    const rt = await bootstrapRuntime({ dataDir: dir, workspaceRoot: dir });
+    const rt = await bootstrapRuntime({
+      dataDir: dir,
+      workspaceRoot: dir,
+      forceMockEmbedding: true,
+    });
     // A-1 验证：tools-builtin 的 grepTool 经 ctx.services.retrieval 注入 lexical 检索能力。
     //   详细契约测试在 tools-builtin/src/services/ripgrep-search.test.ts + tools.test.ts；
     //   本测试聚焦「runtime-bootstrap 真的把 services 注入到 pipeline 链路上」——通过
@@ -101,8 +105,12 @@ describe('Runtime bootstrap', () => {
     await rt.shutdown();
   });
 
-  it('wires semantic channel (MockLocalEmbeddingAdapter + CosineFallbackBackend) into services.semantic (A-2 / ADR-0023)', async () => {
-    const rt = await bootstrapRuntime({ dataDir: dir, workspaceRoot: dir });
+  it('wires semantic channel (forceMockEmbedding + CosineFallbackBackend) into services.semantic (A-2 / ADR-0023)', async () => {
+    const rt = await bootstrapRuntime({
+      dataDir: dir,
+      workspaceRoot: dir,
+      forceMockEmbedding: true,
+    });
     // semanticService 已注入；verification：channel enabled=true（依赖完整装配）
     expect(rt.semanticService.enabled).toBe(true);
     // vectorBackend 是 cosine-js；embeddingBackend 是 mock local
@@ -123,7 +131,11 @@ describe('Runtime bootstrap', () => {
   });
 
   it('retrieval_search tool end-to-end via services.semantic (A-2 integration)', async () => {
-    const rt = await bootstrapRuntime({ dataDir: dir, workspaceRoot: dir });
+    const rt = await bootstrapRuntime({
+      dataDir: dir,
+      workspaceRoot: dir,
+      forceMockEmbedding: true,
+    });
     // 直接调用 tool run + 构造最小 ctx
     const retrievalSearch = rt.toolRegistry
       .all()
@@ -163,7 +175,11 @@ describe('Runtime bootstrap', () => {
   });
 
   it('exposes typed MemoryServiceHandle + WorkingMemoryServiceHandle on services (A-3 / ADR-0024)', async () => {
-    const rt = await bootstrapRuntime({ dataDir: dir, workspaceRoot: dir });
+    const rt = await bootstrapRuntime({
+      dataDir: dir,
+      workspaceRoot: dir,
+      forceMockEmbedding: true,
+    });
     const services = (
       rt.orchestrator as unknown as { deps: { services?: { memory?: unknown; working?: unknown } } }
     ).deps.services;
@@ -181,7 +197,11 @@ describe('Runtime bootstrap', () => {
   });
 
   it('wires snapshotTiming with kernelSnapshotPort (M5-02 §3 装配缺口 3 验证)', async () => {
-    const rt = await bootstrapRuntime({ dataDir: dir, workspaceRoot: dir });
+    const rt = await bootstrapRuntime({
+      dataDir: dir,
+      workspaceRoot: dir,
+      forceMockEmbedding: true,
+    });
     // §11.5 + M5-02：runtime bootstrap 暴露的 snapshotTiming 接收 kernelSnapshotPort，
     //   三时机 onRunStart / onTurnComplete / onDangerousTool 委托给该 port。
     //   本测试用 spy SnapshotPort 验证 capture() 真正被触发（间接验证 snapshotTiming 装配链路通）。
@@ -239,5 +259,125 @@ describe('Runtime bootstrap', () => {
     const c4 = await skipScheduler.onRunStart(ctx);
     expect(c4).toBeNull();
     await rt.shutdown();
+  });
+
+  // ─── §19 M5-22：RuntimeHandle.fullRebuild 装配 ───
+  it('exposes fullRebuild on RuntimeHandle (M5-22 / §3.2 DI)', async () => {
+    // 用一个干净的临时工作区（避免扫到仓库内的 *.ts 源文件）
+    const { mkdirSync } = await import('node:fs');
+    const { mkdtempSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const ws = mkdtempSync(join(tmpdir(), 'shanhai-ws-'));
+    mkdirSync(ws, { recursive: true });
+    const rt = await bootstrapRuntime({
+      dataDir: dir,
+      workspaceRoot: ws,
+      forceMockEmbedding: true,
+    });
+    expect(typeof rt.fullRebuild).toBe('function');
+    // 调一次：空 workspace 应返全零结果（不抛错，§0.1 硬规则 10）
+    const result = await rt.fullRebuild(ws, 'p1');
+    expect(result.totalFiles).toBe(0);
+    expect(result.totalChunks).toBe(0);
+    expect(result.succeeded).toBe(0);
+    expect(result.failed).toBe(0);
+    expect(result.lastError).toBeNull();
+    expect(result.scannedFiles).toBe(0);
+    expect(result.skippedFiles).toBe(0);
+    expect(result.scanDurationMs).toBeGreaterThanOrEqual(0);
+    await rt.shutdown();
+  });
+
+  it('fullRebuild 端到端：fixture 文件 → chunk 写入 → query "登录校验" 命中 verifyCredentials', async () => {
+    const rt = await bootstrapRuntime({
+      dataDir: dir,
+      workspaceRoot: dir,
+      forceMockEmbedding: true,
+    });
+    // 写一个 fixture
+    const { mkdirSync, writeFileSync } = await import('node:fs');
+    const { join } = await import('node:path');
+    const srcDir = join(dir, 'src', 'auth');
+    mkdirSync(srcDir, { recursive: true });
+    writeFileSync(
+      join(srcDir, 'login.ts'),
+      'function verifyCredentials(user, password) { /* 登录校验 */ }',
+    );
+    const result = await rt.fullRebuild(dir, 'p1');
+    expect(result.totalFiles).toBeGreaterThanOrEqual(1);
+    expect(result.succeeded).toBeGreaterThanOrEqual(1);
+    expect(result.lastError).toBeNull();
+    await rt.shutdown();
+  });
+
+  // ── §19 M5-07 — session_lock 暴露 + 启动期清理过期锁 ──
+
+  it('RuntimeHandle 暴露 sessionLockRepo（acquire / heartbeat / release 通路）', async () => {
+    const rt = await bootstrapRuntime({ dataDir: dir, forceMockEmbedding: true });
+    expect(rt.sessionLockRepo).toBeDefined();
+    expect(typeof rt.sessionLockRepo.acquire).toBe('function');
+    expect(typeof rt.sessionLockRepo.heartbeat).toBe('function');
+    expect(typeof rt.sessionLockRepo.release).toBe('function');
+    expect(typeof rt.sessionLockRepo.sweepExpired).toBe('function');
+    expect(typeof rt.sessionLockRepo.getHolder).toBe('function');
+    await rt.shutdown();
+  });
+
+  it('sessionLockRepo.acquire 同进程幂等：第二次 acquire 仍 ok=true（caller 续约语义）', async () => {
+    const rt = await bootstrapRuntime({ dataDir: dir, forceMockEmbedding: true });
+    const sid = 'sess_x_00000000000000000000000000000' as never;
+    const r1 = rt.sessionLockRepo.acquire(sid, 1234, '2026-01-01T00:00:00.000Z');
+    const r2 = rt.sessionLockRepo.acquire(sid, 1234, '2026-01-01T00:00:01.000Z');
+    expect(r1.ok).toBe(true);
+    expect(r2.ok).toBe(true);
+    expect(r2.holder.acquiredAt).toBe(r1.holder.acquiredAt);
+    await rt.shutdown();
+  });
+
+  it('sessionLockRepo.heartbeat 非持有者 → noop（不更新他人锁）', async () => {
+    const rt = await bootstrapRuntime({ dataDir: dir, forceMockEmbedding: true });
+    const sid = 'sess_y_00000000000000000000000000000' as never;
+    rt.sessionLockRepo.acquire(sid, 1234, '2026-01-01T00:00:00.000Z');
+    const ok = rt.sessionLockRepo.heartbeat(sid, 5678, '2026-01-01T00:00:30.000Z');
+    expect(ok).toBe(false);
+    const h = rt.sessionLockRepo.getHolder(sid);
+    expect(h?.heartbeatAt).toBe('2026-01-01T00:00:00.000Z');
+    await rt.shutdown();
+  });
+
+  it('sessionLockRepo.release 当前持有者 → 删锁 + getHolder=null', async () => {
+    const rt = await bootstrapRuntime({ dataDir: dir, forceMockEmbedding: true });
+    const sid = 'sess_z_00000000000000000000000000000' as never;
+    rt.sessionLockRepo.acquire(sid, 1234, '2026-01-01T00:00:00.000Z');
+    expect(rt.sessionLockRepo.getHolder(sid)).not.toBeNull();
+    const ok = rt.sessionLockRepo.release(sid, 1234);
+    expect(ok).toBe(true);
+    expect(rt.sessionLockRepo.getHolder(sid)).toBeNull();
+    await rt.shutdown();
+  });
+
+  it('启动期 sweepExpired：heartbeat 早于 now-TTL 的锁被清（崩溃遗留 → §10.4 规则 1）', async () => {
+    // 1) 第一次启动 → 拿一个 runtime 写一条过期锁（heartbeat 退到 60s 前）
+    const rt1 = await bootstrapRuntime({ dataDir: dir, forceMockEmbedding: true });
+    const sid = 'sess_w_00000000000000000000000000000' as never;
+    rt1.sessionLockRepo.acquire(sid, 1234, '2026-01-01T00:00:00.000Z');
+    // 把 heartbeat_at 改到 60s 前（TTL=30s → 视为过期）
+    const { openDb } = await import('@shanhai/storage');
+    const db = openDb({ readonly: false, filePath: `${dir}/shanhai.db` });
+    db.prepare('UPDATE session_lock SET heartbeat_at = ? WHERE session_id = ?').run(
+      '2026-01-01T00:00:00.000Z',
+      sid,
+    );
+    db.close();
+    await rt1.shutdown();
+
+    // 2) 第二次启动 → 启动期 sweepExpired 应清掉该过期锁
+    const rt2 = await bootstrapRuntime({ dataDir: dir, forceMockEmbedding: true });
+    // 锁已被清；再 acquire 同 sid 应该 ok=true（lock 空闲）
+    const r = rt2.sessionLockRepo.acquire(sid, 5678, '2026-01-01T00:00:30.000Z');
+    expect(r.ok).toBe(true);
+    expect(r.holder.ownerPid).toBe(5678);
+    await rt2.shutdown();
   });
 });
