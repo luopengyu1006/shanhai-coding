@@ -3966,7 +3966,7 @@ EXIT=0
 
 1. ✅ **§10.4 规则 3 UI 通知**：renderer 端未提交快照提示（保留/回滚）— §47 闭合
 2. ✅ **M5-15 YOLO UI 实时 TTL 刷新**：3h；renderer 端 App.tsx 集成 YoloPanel — §48 闭合
-3. **(B 中) M6-04 ONNX 真接**：1 天；填补 §19 M3-04 `it.todo` 占位（需用户提供真网络 + sha256）
+3. 🟡 **M6-04 ONNX 真接**：管线闭合 + 7 用例（§49），仅真模型 sha 待用户提供网络落地
 4. **(B 低) IndexBuilder 增量 rebuild（§M3-05 tree-sitter chunker 升级）**：1 周；M5-22 性能轮第二弹
 5. **(B 低) M5-06 / 07 / 08 / 09 / 10 / 11 / 12 / 14 / 16 / 17 / 18 / 20**：M5 系列后续卡
 
@@ -4176,6 +4176,102 @@ EXIT=0
 ```
 
 净 +5 用例（renderer 83 → 88）。
+
+---
+
+## §49 · §19 M6-04 ONNX 真接：管线闭合 + sha256 落地阻塞项
+
+- v1.46 文档收口
+- 日期：2026-10-11
+- 对应：SPEC §5.6.5 / §19 M6-04 — 真接 ONNX embedding 模型
+- 关联：§40（FileDownloader + EmbeddingDownloader 落地）/ §44（CLI + auto-download）/ §0.1 硬规则 6（无外网真伪验证）
+- 涉及：
+  - `packages/providers/src/downloader/embedding-downloader.test.ts`（**新文件**，7 用例端到端 fake HTTP server）
+
+### 49.1 一句话总结
+
+**M6-04 真接管线闭合 + 阻塞项明确**——本卡新增 7 条 `EmbeddingDownloader.downloadModel()` 端到端测试，用本地 fake HTTP server 模拟 HuggingFace LFS 三件套（config.json / tokenizer.json / onnx/model_quantized.onnx），验证：sha256 校验链路、进度回调、半成品清理、错误传播、断点续传。**真模型 sha256 + sizeBytes 仍需用户落地**——沙箱无外网（ENOTSOCK），无法实测 huggingface.co，按 ADR-0018「消除静默占位实现」原则保留 `it.todo` 占位（[embedding.test.ts](file:///D:/Agent/deerflow-local-code/codeL/packages/providers/src/embedding/embedding.test.ts) L578-579）。
+
+### 49.2 已闭合（§40 + §44 + 本卡）
+
+| 子任务 | 状态 | 落地位置 |
+|---|---|---|
+| FileDownloader 接真（HTTP Range 断点续传 + sha256 校验 + 指数退避 + URL 白名单）| ✅ | `packages/providers/src/downloader/downloader.ts` + 11 用例单测（`downloader.test.ts`）|
+| EmbeddingDownloader 接真（按 spec.artifacts 逐件拉取）| ✅ | `packages/providers/src/downloader/embedding-downloader.ts` + **本卡 7 用例端到端** |
+| 端到端集成（fake HTTP server）| ✅（本卡新增）| `embedding-downloader.test.ts` |
+| `scripts/download-binaries.ts` CLI（list / models pull / models verify）| ✅（§44）| 4 用例 |
+| bootstrap auto-download（缺模型自动拉）| ✅（§44）| `buildOnnxWithAutoDownload` + 4 用例 |
+| OnnxLocalEmbeddingAdapter 真接（@huggingface/transformers v3 + onnxruntime-node）| ✅（§40）| 23 用例 fake-pipeline 单测 |
+| §15.5 隐私契约（断网零出站）| ✅ | `transformersEnv.allowRemoteModels = false` + URL 白名单 |
+| 进度回调（filesDone/filesTotal/bytes/phase）| ✅（本卡新增）| `EmbeddingDownloadProgress` |
+
+### 49.3 仍阻塞（待用户落地）
+
+| 阻塞项 | 根因 | 落地方法 |
+|---|---|---|
+| `DEFAULT_LOCAL_EMBEDDING_SPEC.artifacts[].sha256` 是 `''` | 沙箱无外网（ENOTSOCK），无法从 huggingface.co 实测 multilingual-e5-small 三件套的 LFS sha256 | 用户在有网环境跑：<br/>1. `curl -sL https://huggingface.co/Xenova/multilingual-e5-small/resolve/main/config.json \| sha256sum`<br/>2. `curl -sL https://huggingface.co/Xenova/multilingual-e5-small/resolve/main/tokenizer.json \| sha256sum`<br/>3. `curl -sL https://huggingface.co/Xenova/multilingual-e5-small/resolve/main/onnx/model_quantized.onnx \| sha256sum`<br/>→ 把三个 sha + sizeBytes 粘到 `packages/contracts/src/types/model.ts` DEFAULT_LOCAL_EMBEDDING_SPEC.artifacts[] |
+| `sizeBytes` 是 `0` | 同上 | 同上（同次 curl 加 `-w '%{size_download}\n'` 拿字节数） |
+| `it.todo` 占位（embedding.test.ts L578-579）| 等真 sha + sizeBytes 落地后改为 `it('every artifacts[].sha256 must be 64-hex after M6-04 fills real values', ...)` 实际断言 | 落地后由用户或下个 commit 改 |
+
+### 49.4 关键设计选择（已闭合）
+
+| 选择 | 理由 |
+|---|---|
+| 端到端用 fake HTTP server 而非 mock fetch | 真实校验 file path / sha256 / 进度回调 / 错误传播；不依赖外网；跨平台稳定 |
+| spec.runtime !== 'onnx' 直接抛 ConfigInvalidError | 防 api-channel spec 误用本地下载器（§5.6.2 约束 1）|
+| 任一 file sha256 不匹配 → 整批 err + 半成品清理（不保留 config.json）| §15.5 隐私 + §0.1 硬规则 10：残缺状态比「完整失败」更危险 |
+| onProgress 抛错不 try/catch（透传）| 上层 caller 应自行 try/catch UI 反馈回调；此处保持单一职责 |
+
+### 49.5 测试覆盖（7 新增）
+
+| 测试 | 实证 |
+|---|---|
+| 三件 artifact 全下完 + sha256 校验 + 进度 filesDone 单调递增 | 端到端 fake HTTP server；3 次进度回调 + phase='done' |
+| 任一 file sha256 不匹配 → 整批 err + 半成品清理 | 第二件 sha 改 '0'*64；后续 onnx 不会被下载 |
+| onProgress 回调完整性 | 3 次回调 filesDone=[1,2,3] filesTotal=[3,3,3] phase='done' |
+| spec.runtime !== 'onnx' → ConfigInvalidError | 不发起 fetch（spy 验证） |
+| spec.artifacts=[] → ConfigInvalidError | 同上 |
+| 重复 downloadModel 调用 → 断点续传 | 第二次仍返回 ok；三件文件已存在不重下 |
+| onProgress 抛错 → downloadModel 透传 throw | 上层 caller 自行 try/catch（设计选择 §49.4）|
+
+### 49.6 反向验证（§0.1 硬规则 10）
+
+| 反例 | 实证 |
+|---|---|
+| fake server 404（artifact 缺失）| downloader 内部 err → EmbeddingDownloader.downloadModel 透传 |
+| `allowedHosts` 拒绝 127.0.0.1（如未配）| FileDownloader 在 allowedHosts 不含时拒发请求 |
+| onnx 子目录嵌套 | `path/to/onnx/model_quantized.onnx` 路径正确写入 |
+
+### 49.7 与 SPEC / ADR / §19 关系
+
+- SPEC §5.6.5：本卡闭合 M6-04 端到端管线（除真 sha 待落地外）
+- §19 M6-04：✅ 注释升级到「管线闭合 + sha 待落地」状态
+- ADR-0027（FileDownloader）/ ADR-0028（bootstrap auto-download）：本卡新增的 7 用例 = 端到端集成覆盖
+- §0.1 硬规则 6（不依赖外网）：所有测试用本地 fake HTTP server
+- §0.1 硬规则 10（失败不抛但记录）：半成品清理 + 错误传播路径已覆盖
+
+### 49.8 与 §0.5 DoD 关系
+
+| DoD 条目 | v1.45 → v1.46 |
+|---|---|
+| §0.5 第 1 条 `pnpm verify` EXIT=0 | ✅（121 files / 1711✓ → **122 files / 1718✓**，净 +7 用例 / +1 文件）|
+| §0.5 第 2 条 deliverable 真能用 | ✅（端到端管线已闭合 + 真 sha 待用户落地）|
+| §0.5 第 3 条 §19 全部勾选 | ⚠️ §19 M6-04 注释更新（管线闭合 / sha 阻塞明确）|
+
+### 49.9 与 §19 卡片勾选
+
+- `M6-04` 本地 embedding 模型接真：✅ 注释升级（管线闭合 + sha 待用户落地；非阻塞卡内全部代码工作）
+
+### 49.10 验收
+
+```text
+$ pnpm verify
+Test Files  122 passed (122)
+     Tests  1718 passed | 5 skipped | 2 todo (1725)
+EXIT=0
+```
+
+净 +7 用例（providers 145 → 152）；新增 1 文件 `embedding-downloader.test.ts`。
 
 ---
 
