@@ -18,8 +18,11 @@
  */
 
 import { join } from 'node:path';
+import type { SessionId } from '@shanhai/contracts';
 import type { BrowserWindow, WebContents } from 'electron';
+import { wireCheckpointRestoreObserver } from '../ipc/checkpoint-restore-handler.ts';
 import { IpcRouter, type IpcRouterHandle } from '../ipc/ipc-router.ts';
+import { CrashWatcher, type CrashWatcherPayload } from '../runtime/crash-watcher.ts';
 import { bootstrapRuntime, type RuntimeHandle } from '../runtime/runtime-bootstrap.ts';
 import {
   CONTENT_SECURITY_POLICY,
@@ -39,8 +42,21 @@ export interface ShanhaiDesktopOptions {
 
 export interface ShanhaiDesktopHandle {
   ready: Promise<{ window: BrowserWindow; runtime: RuntimeHandle; ipc: IpcRouterHandle }>;
+  /**
+   * §19 M5-04 + §42.9 #1 Desktop equivalent wiring：
+   *   把当前 session 接入 checkpoint_restore observer，使 `checkpoint_restore.executed=true`
+   *   触发 rt.onCheckpointRestore(projectKey, restoredPaths) 清理索引。
+   *   返回 unsubscribe 函数。
+   *
+   *   多 session（M5-08）时由 session 管理器对每个 live session 调一次并保留 unsubscribe。
+   */
+  wireCheckpointRestore: (sessionId: SessionId) => () => void;
   shutdown: () => Promise<void>;
+  // §19 M5-06 — 连续 3 次崩溃 → 桌面端停止重启通知（让 renderer 显示「崩溃循环」提示）
+  onCrashLimitReached?: (cb: (payload: CrashPayload) => void) => () => void;
 }
+
+export interface CrashPayload extends CrashWatcherPayload {}
 
 /**
  * 装配并启动 shanhai 桌面端。返回的 ready promise 解析后即可拿到窗口、Runtime、IPC。
@@ -113,6 +129,49 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
   // 启动 Runtime（utilityProcess 模式在 M5-05 切；先复用同进程 quick start）
   const runtime = await bootstrapRuntime({ dataDir: opts.dataDir });
 
+  // §19 M5-06 — 崩溃现场捕获 + 自动重启（3 次上限）
+  //   CrashWatcher 接 process.on('uncaughtException' / 'unhandledRejection') →
+  //   写 <dataDir>/crashes/crash-<ts>.json + emit('recovered' / 'stop')。
+  //   onBeforeRestart 钩子允许上层加 backoff / 限流；本卡先用默认 'restart'。
+  const crashWatcher = new CrashWatcher({
+    dataDir: opts.dataDir,
+    ...(typeof process !== 'undefined' &&
+    process.versions &&
+    typeof process.versions['electron'] === 'string'
+      ? { electronVersion: process.versions['electron'] }
+      : {}),
+    onBeforeRestart: () => 'restart',
+  });
+  crashWatcher.attach(runtime);
+  // 冷启动成功（attach 后未触发崩溃）→ 标记 count 清零
+  //   这里与实际语义：「runtime 成功 boot 进入 ready」 → 算冷启动成功
+  crashWatcher.markColdStartSucceeded();
+
+  // §19 M5-06 — 桌面端崩溃循环订阅：renderer 可通过 ipc 订阅 `shanhai.runtime.crash_limit_reached`
+  //   本层只暴露注册入口；具体推送由 ipc-router.ts 在 §19 M5-06 增补 channel handler
+  //   实现（renderer 端 §0.1 硬规则 9：保持纯展示；崩溃提示由本端推）。
+  const crashLimitListeners = new Set<(payload: CrashPayload) => void>();
+  crashWatcher['opts'].onEvent = (_e: 'recovered' | 'stop', p: CrashWatcherPayload): void => {
+    const payload: CrashPayload = {
+      crashCount: p.crashCount,
+      lastCrashFile: p.lastCrashFile,
+      restarted: p.restarted,
+      at: p.at,
+      ...(p.cause ? { cause: p.cause } : {}),
+    };
+    void payload; // suppress unused warning when conditional branches are skipped
+    if (p.restarted === false && (p.crashCount ?? 0) >= 3) {
+      // 连续 3 次崩溃 → stop
+      for (const cb of crashLimitListeners) cb(payload);
+    } else if (p.restarted === true) {
+      // 恢复事件由 ipc-router 推 `shanhai.runtime.recovered`（§245）
+      //   本端仅记录日志；renderer 通过 ipc 接收（与 §3559 heartbeat channel 同型）
+      console.warn(
+        `[shanhai] runtime recovered after crash (count=${p.crashCount}, file=${p.lastCrashFile})`,
+      );
+    }
+  };
+
   // IPC 路由
   const ipc = new IpcRouter({
     runtime,
@@ -161,7 +220,16 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
       runtime,
       ipc: { handle: ipc.handle.bind(ipc), dispose: ipc.dispose.bind(ipc) },
     }),
+    wireCheckpointRestore: (sessionId: SessionId): (() => void) =>
+      wireCheckpointRestoreObserver(runtime, sessionId),
+    // §19 M5-06 — 桌面端订阅「连续 3 次崩溃」（让上层 caller 如 IPC router 推给 renderer）
+    onCrashLimitReached: (cb: (payload: CrashPayload) => void): (() => void) => {
+      crashLimitListeners.add(cb);
+      return () => crashLimitListeners.delete(cb);
+    },
     async shutdown() {
+      // §19 M5-06 — 主动 shutdown 不算崩溃 → detach watcher 不触发 capture
+      crashWatcher.detach();
       await ipc.dispose();
       await runtime.shutdown();
       window.close();

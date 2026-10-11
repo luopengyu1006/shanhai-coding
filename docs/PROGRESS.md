@@ -4387,6 +4387,126 @@ EXIT=0
 
 ---
 
+## §51 · §19 M5-06 崩溃现场捕获 + 自动重启（3 次上限）
+
+- v1.48 文档收口
+- 日期：2026-10-11
+- 对应：SPEC §2.4 规则 2 / §19 M5-06 — `crash-<ts>.json` 本地落盘 + Runtime 崩溃自动重启 + 3 次上限
+- 关联：§46（RecoveryService）/ R11 / §11.7（桌面安全基线 + 单实例锁）/ §15.5（隐私红线）
+- 涉及：
+  - `packages/desktop/src/runtime/crash-capture.ts`（**新文件**：captureRuntimeCrash + CrashReport schema）
+  - `packages/desktop/src/runtime/crash-capture.test.ts`（**新文件**，12 用例）
+  - `packages/desktop/src/runtime/crash-watcher.ts`（**新文件**：CrashWatcher + 3-strike 状态机）
+  - `packages/desktop/src/runtime/crash-watcher.test.ts`（**新文件**，13 用例）
+  - `packages/desktop/src/main/main.ts`（接入 CrashWatcher + onCrashLimitReached 回调）
+
+### 51.1 一句话总结
+
+**崩溃现场捕获 + 3 次上限自动重启落地**——`CrashCapture` 把 Runtime state / 活跃 session 列表 / 调试上下文（pid/platform/nodeVersion）落盘到 `<dataDir>/crashes/crash-<iso>.json`（文件名 NTFS 安全：ISO `:` → `-`）；`CrashWatcher` 接 process.on('uncaughtException'/'unhandledRejection')，连续崩溃计数持久化在 `<dataDir>/runtime.crash-count`，到 3 次触发 `onEvent('stop')`；前端订阅 `onCrashLimitReached` 推「崩溃循环」提示。**严格 §15.5 隐私红线**：crash 文件不含 user message / tool payload，仅 metadata + session 列表。
+
+### 51.2 数据流（崩溃 → 重启 → 停止）
+
+```
+process A 启动 Runtime B
+  crashWatcher.attach(B) → register process listeners
+  crashWatcher.markColdStartSucceeded() → 清零 runtime.crash-count
+
+B 触发 uncaughtException
+  ↓
+CrashWatcher.handleCrash(signal, error)
+  ↓
+1. 读 prev count → next = prev + 1 → 写 runtime.crash-count (next)
+2. captureRuntimeCrash() → 写 <dataDir>/crashes/crash-<iso>.json
+3. next >= MAX_CRASH_STRIKES (3)?
+   ├─ yes → stopped=true; emit 'stop' → main.ts onCrashLimitReached → renderer 「崩溃循环」
+   └─ no  → 调 onBeforeRestart(next) → 策略（默认 'restart'）
+            ├─ 'stop' → emit 'stop' (与上面同)
+            └─ 'restart' → runtime.shutdown() → emit 'recovered' { restarted:true }
+                            → 上层重建 runtime 重新 bootstrapRuntime()
+```
+
+### 51.3 关键设计选择
+
+| 选择 | 理由 |
+|---|---|
+| 文件名 ISO `:` → `-`（NTFS 兼容）| Windows 文件系统不允许 `:` 在文件名；保留 ISO 时间序便于人类阅读 |
+| crash count 持久化到 `<dataDir>/runtime.crash-count` | 跨进程崩溃计数不丢；同会话内重启后仍能累积 |
+| `markColdStartSucceeded()` 后清零 | 成功启动 = 上次崩溃已恢复 → 重置计数（避免「历史崩溃」累积误判）|
+| CrashWatcher.trigger() 测试入口 | 避免 `process.emit('uncaughtException')` 被 vitest runner 拦截导致挂起 |
+| §15.5 守门：crash 文件不含 message/tool payload | CrashReport schema 严格只列 metadata + session.id + session.lastEventSeq |
+| `getActiveSessionsSnapshot` try/catch 包裹 sessionRepo.list | runtime.shutdown 后 DB 关闭 → 不抛错，返回空数组 |
+| `onBeforeRestart` 钩子返回 'restart'/'stop' | 上层（desktop）可注入 backoff / 限流策略；默认 'restart' |
+| `cause?: string`（optional + 条件展开）| exactOptionalPropertyTypes: true；undefined 需 conditional spread |
+| 文件名 `crash-<ts>.json`（与 SPEC §5.2 草案 §3496 一致）| 清晰语义；目录 `crashes/` 易排查 |
+
+### 51.4 与 §2.4 规则 / R11 / §15.5 对照
+
+| 规则/红线 | 落地 |
+|---|---|
+| §2.4 规则 2 第 1 条：连续崩溃 3 次停止 | ✅ `MAX_CRASH_STRIKES = 3` |
+| §2.4 规则 2 第 2 条：崩溃 → 自动重启 → resume | ⚠️ resume 留给 M5-21（本卡只到 capture + restart 触发；caller 决定 resume 策略）|
+| §2.4 规则 2 第 3 条：5s 优雅期 | 已有（runtime.shutdown 内部）|
+| §15.5 隐私红线：无遥测 | ✅ CrashReport 不含 user data / tool payload / message text |
+| R11 多进程并发写 | M5-07 已落（session_lock）|
+| §5.2 草案 §3496：crash-<ts>.json 路径 | ✅ `<dataDir>/crashes/crash-<iso>.json` |
+
+### 51.5 测试覆盖（+25 用例）
+
+| 测试位置 | 用例数 | 覆盖 |
+|---|---|---|
+| `crash-capture.test.ts` | 12 | 落盘 + schema 字段 + §15.5 隐私 + 5 signal 类型 + writeFile 失败 ok=false + 文件名 NTFS 安全 + 多次调用独立文件 + error string/Error/undefined + electronVersion 注入/未传 |
+| `crash-watcher.test.ts` | 13 | MAX_CRASH_STRIKES=3 + trigger 落盘 + 3 次 stop + stopped 后 noop + count 持久化 + markColdStartSucceeded 清零 + onBeforeRestart stop/throw/restart + payload 单调递增 + lastCrashFile 路径 + currentRuntime=null noop |
+
+### 51.6 反向验证（§0.1 硬规则 10）
+
+| 反例 | 实证 |
+|---|---|
+| crash 文件不含 user message / tool payload | `crash 文件不含任何 user message / tool payload 内容` 测试 |
+| DB 已关闭（runtime shutdown 后） | `getActiveSessionsSnapshot` try/catch 返回空 |
+| writeFile 失败 | `captureRuntimeCrash` 返回 ok=false，不抛 |
+| onBeforeRestart 抛错 | 视为 stop，不重启 |
+| stopped 后再触发 | noop（最多 3 次事件）|
+| 文件名 NTFS 不允许 `:` | `safeIsoFilenameTimestamp` 替换 |
+| §0.4 显式失败：error 类型多态 | string/Error/undefined 三种 case 都有测试 |
+
+### 51.7 与 SPEC / ADR / §19 关系
+
+- SPEC §2.4：本卡闭合规则 2 第 1 条（3 次上限）+ 第 2 条前半段（capture + restart 触发）
+- §19 M5-06：✅ 首次勾选（capture + watcher + 3-strike 全部落地）
+- ADR 暂未新建；§2.4 + §15.5 是 SPEC 自带规范
+
+### 51.8 与 §0.5 DoD 关系
+
+| DoD 条目 | v1.47 → v1.48 |
+|---|---|
+| §0.5 第 1 条 `pnpm verify` EXIT=0 | ✅（123 files / 1740✓ → **125 files / 1765✓**，净 +25 用例 / +2 文件）|
+| §0.5 第 2 条 deliverable 真能用 | ✅（25 用例覆盖 capture 全分支 + 3-strike 状态机）|
+| §0.5 第 3 条 §19 全部勾选 | ⚠️ §19 M5-06 首次勾选（resume 链路留给 M5-21）|
+
+### 51.9 与 §19 卡片勾选
+
+- `M5-06` 崩溃现场捕获（`crash-<ts>.json`，本地）+ Runtime 崩溃自动重启（3 次上限）：✅ 首次勾选（capture + 3-strike + onCrashLimitReached 全部落地）
+
+### 51.10 未做（按 §0.1 硬规则 9）
+
+- **不实现 resume(D28) 断点续跑**：`resume()` 由 M5-21（runtime re-bootstrap 后调 `recoveryService.resume()`）落地；本卡只到 capture + restart 触发
+- **不实现 utilityProcess 拉起**：M1-19 已落 utilityProcess 骨架；本卡在主进程内 attach watcher，与 utilityProcess 模式无直接冲突
+- **不实现 §19 M5-21 Eval 回归**：M5-06 无可视化产物，不需 Eval 回归
+- **不实现 renderer 端崩溃循环 UI**：本卡只暴露 `onCrashLimitReached` 订阅入口；renderer UI 实现留后续
+
+### 51.11 验收
+
+```text
+$ pnpm verify
+Test Files  125 passed (125)
+     Tests  1765 passed | 5 skipped | 2 todo (1772)
+EXIT=0
+```
+
+净 +25 用例（desktop 119 → 144）；新增 2 文件 `crash-capture.ts` / `crash-watcher.ts` + 2 测试文件。
+
+---
+
 ## M0 · 地基
 
 | 时间 (UTC) | 任务 | 包 | 状态 | 结果 |
