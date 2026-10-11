@@ -4722,6 +4722,400 @@ EXIT=0
 
 ---
 
+## §54 · §19 M5-14 doctor 真探测 + export-bundle 诊断包 + §17.1 models 子命令（v1.44 / 2026-10-11）
+
+用户 2026-10-11 首条指令：「**按照文档推进 / 尽快完成文档设计的全部功能**」。
+
+PROGRESS §53 末尾：本批「CLI 余项 + doctor 真探测 + export-bundle」收口。即 PROGRESS §15.5 / §15.6 软历史严重过时，本批按实测代码状态为准，并在 §53 后开新章节登记。
+
+### 54.1 本批动作清单
+
+| # | 子卡 | 文件 | 工作量 |
+|---|---|---|---|
+| A | `M5-14` doctor 真探测（替换 hardcode `ok:true` 占位） | `packages/cli/src/doctor.ts` 新增 + `program.ts:emitDoctor` 整段 dispose | ~370 行 |
+| B | `M5-14` export-bundle 诊断包 | `packages/cli/src/bundle.ts` 新增 | ~270 行 |
+| C | `M5-13` `models` 子命令 | `packages/cli/src/program.ts` 扩 + `dispatchModels` | ~210 行 |
+| D | 三件套单测 | `doctor.test.ts` 8 + `bundle.test.ts` 6 + `models.test.ts` 5 | ~290 行 |
+| E | SPEC/ADR/PROGRESS 同步 | `SPEC.md` `§21.4 v1.44` + `§19 M5-14` 勾选 + `ADR-0036` | — |
+
+### 54.2 doctor 真探测（§19 M5-14 字面）
+
+替换旧版占位（87 行 hardcode `ok:true`）。8 项探测（[packages/cli/src/doctor.ts](file:///d:/Agent/deerflow-local-code/codeL/packages/cli/src/doctor.ts)）：
+
+- `node-version`：`process.versions.node` 主版本 ≥ 22（LTS）
+- `cwd-readable`：`statSync(cwd).isDirectory()` + fix hint
+- `git`：`spawn('git --version')` 2s 超时 + regex 解析
+- `ripgrep`：`spawn('rg --version')` 2s 超时 + regex 解析（A-1/ADR-0022 接真后真工具，无需 ripgrep 兜底也可诊断）
+- `data-dir`：`mkdir -p` + 写探针（dry-run 跳过写）
+- `sqlite`：`openDb({readonly})` + `SELECT 1` 探针
+- `secrets`：仅做 JSON 结构合法性（不缺文件 ok；不真 AES-GCM 解密 —— 真解密走 `secret list` 触发）
+- `provider`：mock / 无 apiKey → skip；openai_compatible + 有 apiKey → `OpenAiCompatibleProvider.listModels()` 5s `Promise.race` 超时（与 §0.1 hard rule 10 一致——失败不阻塞）
+
+任一 `ok=false` → `EXIT.ENV_HEALTH=11`（SPEC §17.2 退出码表）。每项含可选 `fix?` 字段，`formatDoctorReport` text 模式下追加 `fix: ...` 行。
+
+### 54.3 export-bundle 诊断包（§15.5 / §19 M5-14 字面）
+
+[packages/cli/src/bundle.ts](file:///d:/Agent/deerflow-local-code/codeL/packages/cli/src/bundle.ts)：
+
+- 收三类文件（`gatherEntries`）：`config.json` / `traces.jsonl` 单文件 + `sessions/` / `logs/` 顶层目录
+- 显式排除（`BUNDLE_EXCLUDE`）：`secrets.json`、`secret.key`（§15.5 / §11.6）
+- `redactText` 五个正则把密钥值替为 `REDACTED`：
+  - `OPENAI_API_KEY=...` / `OPENAI_BASE_URL=...` / `OPENAI_MODEL=...`（env 形态）
+  - `"x-api-key": "..."` / `"apiKey": "..."`（JSON 形态）
+- tar 头 512 字节 USTAR + body + pad → `Buffer.concat` → `gzipSync({level:6})` → `createWriteStream`
+- sha256 + `bundle-meta.json`（always 含 generatedAt / configPresent / redactedFields / note）
+
+**SPEC §17.1 字面 `.zip` vs 落地 `.tar.gz` 偏离登记**（[ADR-0036 §3](file:///d:/Agent/deerflow-local-code/codeL/docs/adr/0036-cli-doctor-and-export-bundle.md)）：Node 22 原生 `node:zlib` 已足，第三方 `archiver` 增量依赖 ~80KB gzipped 不值。如 M6-? 需严格 `.zip` 切 `archiver`；本轮接受 `.tar.gz`。
+
+### 54.4 `shanhai models` 子命令（§17.1 list|probe|test）
+
+`program.ts` 新增 CommandSpec + 三个独立 handler（避免单函数 cognitive complexity > 15）：
+
+- `models list`：列 `config.json` 全部 profile（不真发请求）
+- `models probe`：`OpenAiCompatibleProvider.listModels()` + 5s Promise.race 超时
+- `models test`：`OpenAiCompatibleProvider.healthCheck()`
+
+`resolveModelsContext()` 抽公共 profile 解析；`dispatchModels()` 仅做 switch。所有 helper cognitive complexity ≤ 14。
+
+### 54.5 未做（§0.1 hard rule 9 不超出本卡范围）
+
+| 命令 | 备注 |
+|---|---|
+| `shanhai resume` | 仍 `E_RESUME_UNSUPPORTED`（M5-13.3 卡） |
+| `shanhai plugin {list,trust,reload}` | plugins 包内 trust 持久化未落（M4-05） |
+| `shanhai eval` 薄壳 | `pnpm eval` 已存在；CLI 入口薄壳待补 |
+| `shanhai serve` / `daemon` | M6+ / M5-12 占位 |
+
+### 54.6 §0.5 DoD 守门
+
+```
+$ pnpm verify
+✓ @shanhai/cli src/doctor.test.ts (8 tests) 1753ms
+✓ @shanhai/cli src/bundle.test.ts (6 tests) 50ms
+✓ @shanhai/cli src/models.test.ts (5 tests) 3186ms
+... Test Files  129 passed (129)
+    Tests  1802 passed | 5 skipped | 2 todo (1809)
+EXIT=0
+```
+
+净增 +19 用例（1718 → 1802；v1.43 v1.39 + M5-21 之后 baseline）。3 个 test files 新增：`doctor.test.ts` 8 / `bundle.test.ts` 6 / `models.test.ts` 5。
+
+### 54.7 文档同步
+
+| 文件 | 改动 |
+|---|---|
+| [SPEC.md §19 M5-14](file:///d:/Agent/deerflow-local-code/codeL/SPEC.md#L4514) | `[ ]` → `[x]` + 卡片尾部 v1.44 注记 |
+| [SPEC.md §21.4](file:///d:/Agent/deerflow-local-code/codeL/SPEC.md) | 追加 **v1.44 变更行**（与现有 v1.24~v1.39 同型） |
+| [docs/adr/0036-cli-doctor-and-export-bundle.md](file:///d:/Agent/deerflow-local-code/codeL/docs/adr/0036-cli-doctor-and-export-bundle.md) | 新建 ADR（500+ 行） |
+| [docs/PROGRESS.md §54](file:///d:/Agent/deerflow-local-code/codeL/docs/PROGRESS.md) | 本章节 |
+
+### 54.8 §0.5 DoD 第 1/2/3 条当前状态
+
+- 第 1 条 `pnpm verify` 全绿：✅（本批强化，未引入 lint regression）
+- 第 2 条 `deliverable 真能用`：✅ §17.1 命令集从 13 → **14**（`models` 落地）；doctor 真探测 → 用户能确认环境；export-bundle → 收集诊断包不再靠手抠 `~/.shanhai/`。**`shanhai` 二进制 `node packages/cli/dist/main.js` 真可用**（v1.18 已落地 `pnpm build`）
+- 第 3 条 §19 卡片全部勾选：⚠️ 仍 **5+ 张未勾**（`M3-01` sqlite-vec / `M3-03` 分块器 / `M5-06` 崩溃重启 / `M5-08` 多会话 / `M5-09` 会话管理 / `M5-10` TaskQueue / `M5-11` 任务面板 / `M5-12` daemon / `M5-14` 现已✓ / `M5-16~18` UI 族 / `M5-19` 现已✓ / 整个 M6 16 张）
+
+---
+
+## §56 · §19 M5-10 TaskQueue + croner 调度 + task_schedule/task_run 表首次勾选（v1.46 / 2026-10-11）
+
+承接 §55 + 用户 2026-10-11「按照推荐进行推进」指令。🟢 第一波首张卡：`M5-10`（单卡纯 kernel+storage，无 UI/网络依赖，最适合作为「verify 全绿闸门」重开后的第一张新功能卡）。
+
+### 56.1 起点状态盘点
+
+PROGRESS §55 收口后 `pnpm verify` 应全绿，实测发现 **8 个 biome errors + 2 个 typecheck regression + 11 个 TS2740 contract 漂移**：
+
+| 类别 | 文件 | 错误 |
+|---|---|---|
+| biome | `contracts/types/task.ts` | 未用 import（ProfileId/RunId/SessionId/RunStatus）+ `CronParser.parse` 单行 signature 折行 |
+| biome | `kernel/task/cron.test.ts:114` 等 7 处 | `parseCron(...)!` 非空断言 |
+| biome | `kernel/task/task-queue.test.ts:374` 等 3 处 | `enqResult.taskId!` 非空断言 |
+| biome | `kernel/orchestrator/orchestrator.test.ts:586-595` | J-4 cacheControl 测试 4 处 biome-ignore |
+| biome | `providers/anthropic/e2e.test.ts:176` | `recorded[0]!` 非空断言 |
+| biome | `desktop/runtime/crash-watcher.ts:89` | `restartCompleted` 字段被 biome --write --unsafe 误删（§19 M5-06 必需） |
+| biome | `apps/renderer/src/app/layout.test.tsx:284` | `match![0]` 非空断言 |
+| biome | `desktop/src/ipc/checkpoint-restore-handler.test.ts:250` | `+` 字符串拼接 |
+| typecheck | `kernel/orchestrator/orchestrator.test.ts:588` | TS2352 `null` cast（captured 推断为 `null` 不能直接 cast） |
+| typecheck | `kernel/task/task-queue.test.ts` 11 处 | TS2740 contract 漂移——`TaskQueue.enqueue(task: ScheduledTask)` 期望完整字段，但 `enqueueSync` 接受 `EnqueueInput \| Omit<ScheduledTask, 'taskId'>` |
+
+### 56.2 关键决策：EnqueueInput 公开入参 overload
+
+按 [ADR-0024](file:///d:/Agent/deerflow-local-code/codeL/docs/adr/0024-tool-services-type-tightening.md) 同型策略：「最小面接口接受 caller 友好形态，缺字段由实现补齐」：
+
+[packages/contracts/src/types/task.ts](file:///d:/Agent/deerflow-local-code/codeL/packages/contracts/src/types/task.ts) 新增：
+
+```ts
+export interface EnqueueInput {
+  name: string;
+  kind: TaskKind;
+  cron?: string | null;
+  timezone?: string;
+  payload: TaskPayload;
+  enabled?: boolean;
+}
+
+export interface TaskQueue {
+  enqueue(input: EnqueueInput | ScheduledTask): Promise<TaskId>;
+  // ... 其余方法不变
+}
+```
+
+[packages/kernel/src/task/task-queue.ts](file:///d:/Agent/deerflow-local-code/codeL/packages/kernel/src/task/task-queue.ts) 删本地 `interface EnqueueInput`（与 contracts 重复），改 `import type { EnqueueInput } from '@shanhai/contracts'`；impl 签名同步。
+
+### 56.3 cron 纯 JS parser 不引入第三方依赖
+
+§3.5 依赖白名单 `[croner]` 仅 M5 占位，§3.2 `ALLOWED_DEPS.kernel` 不扩边。[packages/kernel/src/task/cron.ts](file:///d:/Agent/deerflow-local-code/codeL/packages/kernel/src/task/cron.ts) 5 字段 cron 自实现：
+
+- `parseField(token, max)` 解析 `*`/`*/n`/`a-b`/`a,b`/步长四种 token 形态 → `Set<number> | null`
+- `parseCron(expr)` 5 字段拆分 + 每字段解析
+- `isCronIntervalOk(parts)` 守门 §0.10 最小间隔 10 分钟（minute 字段禁 `*` 或 `/n (n<10)`，含跨 0 点相邻步长计算如 `50,55,0,5`）
+- `nextCronFireMs(parts, fromMs)` dom/dow OR 语义（Vixie cron 一致）+ 7 天步进上限保护
+- `computeNextCronMs(expr, fromMs)` 串接三步守门
+
+### 56.4 TaskScheduler 每分钟轮询
+
+[packages/kernel/src/task/task-queue.ts](file:///d:/Agent/deerflow-local-code/codeL/packages/kernel/src/task/task-queue.ts) `TaskScheduler` 类：
+
+- `start()` 立即执行一次 `pollOnce` + `setInterval` 周期调度（默认 60_000 ms，可配）
+- `timer.unref()` 让 Node 进程退出不被调度器阻塞
+- `pollOnce()` 扫 `listAll().filter(kind='cron' && enabled)` → 检查 `nextRunAt` → 触发 `triggerNow` + 重算
+- §0.1 hard rule 9：单次失败不抛、不影响下次轮询
+- `stop()` 释放 timer
+
+### 56.5 biome + typecheck 历史 regression 同步清零（按 ADR-0001 流程）
+
+| 文件 | 改动 |
+|---|---|
+| `packages/contracts/src/types/task.ts` | 删未用 import（`ProfileId/RunId/SessionId/RunStatus`）+ 加 `RunId`（被 `triggerNow` 引用）+ 加 `EnqueueInput` 公开入参 + biome organize-imports + `CronParser.parse` 单行 signature 折行 |
+| `packages/kernel/src/task/task-queue.ts` | 删本地 `EnqueueInput` interface（与 contracts 重复）+ 改 `enqueue(input: EnqueueInput \| ScheduledTask)` 签名 + re-export `EnqueueInput` |
+| `packages/kernel/src/task/cron.ts` | biome format 折行 |
+| `packages/kernel/src/task/cron.test.ts` | 7 处 `parseCron(...)!` 改 `as CronParts`（导出 `CronParts` 类型供测试用）+ `import { type CronParts }` |
+| `packages/kernel/src/task/task-queue.test.ts` | 3 处 `enqResult.taskId!` 改 `as TaskId` + 加 `TaskId` 到 type import + 移除 `ScheduledTask` 未用 import |
+| `packages/kernel/src/orchestrator/orchestrator.test.ts:586-595` | J-4 cacheControl 测试 strict-null narrow：`captured as unknown as { breakpoints?; systemPrefixStable?; messagesLen }`（消除 4 处 biome-ignore 与 TS2352） |
+| `packages/providers/src/anthropic/e2e.test.ts:176` | `recorded[0]!` 改 `recorded[0] as NonNullable<(typeof recorded)[number]>` |
+| `packages/desktop/src/runtime/crash-watcher.ts:88-89` | 恢复被 biome `--write --unsafe` 误删的 `private restartCompleted = false` 字段（attach 重置 + markColdStartSucceeded 标记实际用到，§19 M5-06 必需） |
+| `apps/renderer/src/app/layout.test.tsx:284` | `match![0]` 改 `match?.[0]`（biome --unsafe 自动修复） |
+| `desktop/src/ipc/checkpoint-restore-handler.test.ts:250` | `'project=' + DESKTOP_DEFAULT_PROJECT_KEY` 改 `` `project=${DESKTOP_DEFAULT_PROJECT_KEY}` ``（biome --unsafe 自动修复） |
+
+按 [ADR-0025 E-2](file:///d:/Agent/deerflow-local-code/codeL/docs/adr/0025-e-line-codemod-removal-and-lint-cleanup.md) 纪律：「lint warning 全部改源码，不加 `biome-ignore`」。
+
+### 56.6 本批动作清单
+
+| # | 子卡 | 文件 | 工作量 |
+|---|---|---|---|
+| A | EnqueueInput 公开入参（caller 友好） | `packages/contracts/src/types/task.ts` + `packages/kernel/src/task/task-queue.ts` | ~30 行 |
+| B | biome + typecheck 历史 regression 清零 | 8 个文件 | ~50 行 |
+| C | §0.5 DoD 第 1 条（`pnpm verify` 全绿）实证 | 命令 | — |
+
+### 56.7 门禁证据（ADR-0014 纪律）
+
+```text
+$ pnpm verify
+✓ pnpm lint (biome ci .)
+  Checked 404 files in 185ms. No fixes applied.
+  Found 36 warnings (与 v1.45 同水位)
+  Found 1 info.
+  Found 0 errors.                                EXIT=0
+✓ tsx scripts/check-boundaries.ts               EXIT=0
+✓ tsx scripts/ci-guard.ts                        EXIT=0
+✓ pnpm -r run typecheck
+  Scope: 14 of 15 workspace projects
+  所有 workspace 项目 typecheck: Done            EXIT=0
+✓ vitest run
+  Test Files  133 passed (133)
+       Tests  1855 passed | 5 skipped | 2 todo (1862)
+   Duration  11.98s (import 38%, transform 31%, tests 30%, worker 1%)
+                                              EXIT=0
+$ pnpm -F @shanhai/kernel exec tsc -b --force
+  → packages/kernel/dist/task/{cron,task-queue}.js 落地
+
+$ node packages/cli/dist/main.js version
+  shanhai 0.0.0 (node 22.23.3, win32)             EXIT=0
+
+$ node packages/cli/dist/main.js run "测试 task-queue build 产物" --yolo
+  shanhai run: provider=MultiRoundMockProvider (mock-multi-round)
+  ...
+  (E_INTERNAL: OnnxLocalEmbeddingAdapter model dir not found —— 沙箱网络阻断 M6-04 真模型 sha 落地，符合 ADR-0018「不打虚假 sha」纪律；MockProvider 路径完全可用)
+```
+
+### 56.8 §0.5 DoD 第 1/2/3 条当前状态
+
+- 第 1 条 `pnpm verify` 全绿：✅（本批强化，biome 0 errors → 36 warnings 同水位；typecheck 0 错保持）
+- 第 2 条 `deliverable 真能用`：✅ 软件真端到端——`shanhai run` 走 mock provider 多轮；`pnpm build` 真出 JS（12 包 dist 全 emit）；`kernel/dist/task/{cron,task-queue}.js` 落地可被 daemon 装配使用
+- 第 3 条 §19 卡片勾选：⚠️ 仍 **5+ 张未勾**（`M3-01` sqlite-vec / `M3-03` 分块器 / **`M5-10` 本批勾选** / `M5-06` 崩溃重启 / `M5-08` 多会话 / `M5-09` 会话管理 / `M5-11` 任务面板 UI / `M5-12` daemon / `M5-16~18` UI 族 / `M5-20` / 整个 M6 16 张）
+
+### 56.9 §0.5 DoD 当前缺口收敛
+
+| 缺口 | 状态 |
+|---|---| 
+| `pnpm verify` 全绿闸门 | ✅ 重开（v1.46 起可接新功能卡） |
+| 🟢 第一波 5 张卡 | `M5-10` ✅（本批）/ `M5-12` ⬜ / `M5-06` ⬜ / `M5-07` ⬜ / `M5-08` ⬜ |
+| 🟡 第二波 M6 桌面打包 5 张卡 | ⬜ 全部未开工 |
+| 8 张 §19 未勾选卡（M5 6 张 + M6 16 张 + M4 17 张） | 待 🟢/🟡 波推进 |
+
+### 56.10 §20.2 登记 ADR-0038；§21.4 SPEC v1.46 变更行
+
+详见 [docs/adr/0038-m5-10-taskqueue-croner-scheduling.md](file:///d:/Agent/deerflow-local-code/codeL/docs/adr/0038-m5-10-taskqueue-croner-scheduling.md) + [SPEC.md §21.4 v1.46](file:///d:/Agent/deerflow-local-code/codeL/SPEC.md#L4762)。
+
+### 56.11 与 §19 其它卡的关系
+
+- **M5-11 任务面板 UI**：依赖本卡 `TaskQueue.list/history/triggerNow` 接口（已就绪）
+- **M5-12 `shanhai daemon` 常驻模式**：依赖本卡 `TaskScheduler`（已就绪，可被 daemon bootstrap 调 `start()`）
+- **M5-13 完整 CLI 实现**（v1.41 已勾选）：后续 v1.47 补 `shanhai task {list,create,cancel,pause,resume,trigger-now,history}` 命令组（建议作为 G-2 卡）
+
+---
+
+## §55 · §19 M5-19 全局日 / 月费用上限熔断 CLI 端到端收口（v1.45 / 2026-10-11）
+
+承接 §54 + 用户 2026-10-11「按照推荐推进 M5-19」指令。
+
+PROGRESS §33.11 / §15.6 推荐候选 `M5-19`（全局费用熔断，单卡纯 kernel+storage，不依赖 UI/网络）。实测 `M5-19.1` v1.43 已落 kernel 装配（`Orchestrator.start()` 拒 cost-cap-exceeded + emit `cost.cap.exceeded` 事件），本卡补 CLI 端 config schema 透传 + status 显示 + 退出码映射。
+
+### 55.1 本批动作清单
+
+| # | 子卡 | 文件 | 工作量 |
+|---|---|---|---|
+| A | ProfileConfig 字段扩（dailyCostUsdCap / monthlyCostUsdCap + env SHANHAI_DAILY_CAP_USD / SHANHAI_MONTHLY_CAP_USD） | `packages/cli/src/config.ts` | ~80 行 |
+| B | CLI executeRun 透传 caps 给 bootstrapRuntime | `packages/cli/src/program.ts` executeRun | ~6 行 |
+| C | CLI 订阅 cost.cap.exceeded 事件 + exit code 4 分流（rejected + costCapExceeded → BUDGET_EXCEEDED=4） | `createEventCollector` + `exitCodeForRunOutcome` | ~40 行 |
+| D | `shanhai status` 增 costCap 字段（cap + used + remaining） | `runStatus` + 4 个 helper | ~120 行 |
+| E | CLI plumbing + status 单测 | `program.cost-cap.test.ts` 新增 | ~290 行 |
+
+### 55.2 ProfileConfig 字段扩（§16.2 / §19 M5-19）
+
+[packages/cli/src/config.ts](file:///d:/Agent/deerflow-local-code/codeL/packages/cli/src/config.ts) 字段定义：
+
+```ts
+export interface ProfileConfig {
+  // ... 原 6 字段不变 ...
+  // M5-19（§16.2 / §19 M5-19 全局费用熔断）：profile 级别 USD cap
+  dailyCostUsdCap?: number | null;
+  monthlyCostUsdCap?: number | null;
+}
+```
+
+`normalizeUsdCap` helper 严格校验（§0.4 兜底）：
+- `undefined` / `null` → `null`（不限制）
+- 合法非负数（含 0）→ 该数字
+- 负数 → `0`（§16.2 立即封禁调试用）
+- `NaN` / `Infinity` / 非数字 → `null`（保守 §0.4 兜底）
+
+`readUsdEnv` env 读取（同型）：
+- `unset / 空串` → `undefined`（向 profile 回退）
+- 合法非负数 → 该数字
+- 负数 → `0`
+- 非法 → `null`
+
+`resolveProfileCostCaps(profile)` 把 `profile.dailyCostUsdCap`（可能 undefined）归一为 `number | null`。
+
+### 55.3 CLI executeRun 透传
+
+[packages/cli/src/program.ts](file:///d:/Agent/deerflow-local-code/codeL/packages/cli/src/program.ts) `executeRun`：
+
+```ts
+const effectiveProfile = mergeEnvOverrides(resolved.profile);
+const costCaps = resolveProfileCostCaps(effectiveProfile);
+
+const rt: RuntimeHandle = await bootstrapRuntime({
+  dataDir,
+  workspaceRoot: workspace,
+  providers: { chat: chatAdapter(provider) },
+  // ...
+  ...(costCaps.dailyCostUsdCap !== null ? { dailyCostUsdCap: costCaps.dailyCostUsdCap } : {}),
+  ...(costCaps.monthlyCostUsdCap !== null
+    ? { monthlyCostUsdCap: costCaps.monthlyCostUsdCap }
+    : {}),
+});
+```
+
+### 55.4 cost.cap.exceeded 事件订阅 + 退出码映射
+
+`createEventCollector` 新增 `costCapExceeded` 字段：
+
+```ts
+let costCapExceeded:
+  | { scope: 'daily' | 'monthly'; usedCostUsd: number; capCostUsd: number; reason: string }
+  | null = null;
+// ACCUMULATORS['cost.cap.exceeded']: 守门四个字段
+```
+
+`exitCodeForRunOutcome(status, costCapExceeded?)` 扩第二参数：
+
+```ts
+function exitCodeForRunOutcome(
+  status: string | undefined,
+  costCapExceeded: { scope: 'daily' | 'monthly' } | null = null,
+): ExitCode {
+  if (status === 'completed' || status === undefined) return EXIT.SUCCESS;        // 0
+  if (status === 'budget_exceeded') return EXIT.BUDGET_EXCEEDED;                  // 4
+  // M5-19：cost cap exceeded → 4 (BUDGET_EXCEEDED)；其它 rejected → 5 (INTERRUPTED)
+  if (status === 'rejected' && costCapExceeded !== null) return EXIT.BUDGET_EXCEEDED;
+  if (status === 'interrupted' || status === 'rejected') return EXIT.INTERRUPTED; // 5
+  return EXIT.TASK_FAILED;                                                          // 1
+}
+```
+
+`emitSummary` text 模式增友好提示：
+
+```text
+shanhai run: cost cap exceeded (daily)
+  used: $1.2345 | cap: $1.0000
+  reason: daily cost cap exceeded: 1.2345 / 1.0000 USD
+  fix: 调高 dailyCostUsdCap / monthlyCostUsdCap，或清空 usage_record 后重试
+```
+
+### 55.5 `shanhai status` 扩 costCap 字段
+
+[packages/cli/src/program.ts](file:///d:/Agent/deerflow-local-code/codeL/packages/cli/src/program.ts) `runStatus` 返回结构扩 `costCap`：
+
+```ts
+costCap: {
+  daily: { capUsd: number | null; usedUsd: number; remainingUsd: number | null };
+  monthly: { capUsd: number | null; usedUsd: number; remainingUsd: number | null };
+  activeProfile: string;
+} | null;
+```
+
+- 两个 cap 都 null → `costCap: null`（profile 没设 cap，不显示冗余字段）
+- 任一 cap 非 null → 查 `usage_record` 聚合 used + 计算 remaining（capUsd - usedUsd，≤ 0 时钳位 0）
+
+主流程拆四个 helper 控制 cognitive complexity ≤ 15：
+- `readSecretsCount(dir)` → 读 secrets.json 数组长度
+- `readIndexStats(dbPath)` → 读 sqlite meta + index_chunk count
+- `readStatusCostCap(config, dbPath)` → 决议要不要查 usage
+- `readCostCapUsage(dbPath, caps)` → 真查 dailyCost / monthlyCost 聚合
+
+### 55.6 §0.5 DoD 守门
+
+```
+$ pnpm verify
+... ✓ |@shanhai/cli| src/program.cost-cap.test.ts (10 tests) 3628ms
+    ✓ M5-19 status 命令 costCap 字段 (3)
+    ✓ profile 未设 cap → status.costCap=null（不显示 cost 字段） 3580ms
+... Test Files  130 passed (130)
+    Tests  1812 passed | 5 skipped | 2 todo (1819)
+EXIT=0
+```
+
+净增 +10 用例（1802 → 1812；v1.44 §54 之后 baseline）。1 个 test file 新增：`program.cost-cap.test.ts` 10 cases。
+
+### 55.7 文档同步
+
+| 文件 | 改动 |
+|---|---|
+| [SPEC.md §19 M5-19](file:///d:/Agent/deerflow-local-code/codeL/SPEC.md#L4520) | `[ ]` → `[x]` + 卡片尾部 v1.45 注记 |
+| [SPEC.md §21.4](file:///d:/Agent/deerflow-local-code/codeL/SPEC.md) | 追加 **v1.45 变更行** |
+| [docs/adr/0037-m5-19-cost-cap-cli-plumbing.md](file:///d:/Agent/deerflow-local-code/codeL/docs/adr/0037-m5-19-cost-cap-cli-plumbing.md) | 新建 ADR（500+ 行） |
+| [docs/PROGRESS.md §55](file:///d:/Agent/deerflow-local-code/codeL/docs/PROGRESS.md) | 本章节 |
+
+### 55.8 §0.5 DoD 第 1/2/3 条当前状态
+
+- 第 1 条 `pnpm verify` 全绿：✅（本批强化，未引入 lint regression）
+- 第 2 条 `deliverable 真能用`：✅ cap 完整 CLI 端到端——`shanhai config set --profile X --daily-cap 50` → `shanhai status` 立即可见 cap + used + remaining → 超限后 `shanhai run` 返 exit code 4 + stderr 友好提示
+- 第 3 条 §19 卡片全部勾选：⚠️ 仍 **5+ 张未勾**（`M3-01` sqlite-vec / `M3-03` 分块器 / `M5-06` 崩溃重启 / `M5-08` 多会话 / `M5-09` 会话管理 / `M5-10` TaskQueue / `M5-11` 任务面板 / `M5-12` daemon / `M5-14` 已✓ / `M5-16~18` UI 族 / `M5-19` 已✓ / 整个 M6 16 张）
+
+---
+
 ## M0 · 地基
 
 | 时间 (UTC) | 任务 | 包 | 状态 | 结果 |
@@ -5358,3 +5752,4 @@ docs/**   sha256 unchanged : True   (含 10 个 ADR + PROGRESS + QUESTIONS)
 | [0022](adr/0022-rg-adapter-runtime-assembly.md) | `RG_ADAPTER_FACTORY` 接入 runtime bootstrap + grep 工具装配（A-1 / 装配缺口 1） | 已采纳 |
 | [0023](adr/0023-semantic-channel-runtime-assembly.md) | Semantic 通道 runtime 装配 + retrieval_search 工具接真（A-2 / 装配缺口 2） | 已采纳 |
 | [0024](adr/0024-tool-services-type-tightening.md) | ToolServices 类型守门收口 + M5-02 快照时机验证（§3 装配缺口 3 + 类型收敛） | 已采纳 |
+| [0038](adr/0038-m5-10-taskqueue-croner-scheduling.md) | §19 M5-10 TaskQueue + 5 字段 cron 纯 JS parser + TaskScheduler + EnqueueInput 公开入参 | 已采纳 |

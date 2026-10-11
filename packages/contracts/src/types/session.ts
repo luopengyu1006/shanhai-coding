@@ -8,7 +8,8 @@ export type SessionStatus =
   | 'awaiting_permission'
   | 'paused'
   | 'failed'
-  | 'archived';
+  | 'archived'
+  | 'interrupted';
 
 export interface Budget {
   maxTokensPerRun: TokenCount | null;

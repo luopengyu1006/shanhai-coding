@@ -16,6 +16,7 @@
     "lint": "biome check ."
   },
   "dependencies": {
+    "@huggingface/transformers": "^3.8.1",
     "@shanhai/contracts": "workspace:*",
     "undici": "^6.19.0"
   }

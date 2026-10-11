@@ -8,5 +8,7 @@ export * from './repos/memory-repository.ts';
 export * from './repos/repository.ts';
 export * from './repos/session-lock-repository.ts';
 export * from './repos/session-repository.ts';
+export * from './repos/task-run-repository.ts';
+export * from './repos/task-schedule-repository.ts';
 export * from './repos/usage-repository.ts';
 export * from './repos/vector-index-repository.ts';

@@ -380,8 +380,7 @@ export async function probeUncommittedSnapshot(
       return { hasUncommitted: false };
     }
     // marker 是 PendingCaptureMarker；§47 仅暴露 checkpointId + startedAt
-    const checkpointId =
-      typeof marker.checkpointId === 'string' ? marker.checkpointId : undefined;
+    const checkpointId = typeof marker.checkpointId === 'string' ? marker.checkpointId : undefined;
     const startedAt = typeof marker.startedAt === 'string' ? marker.startedAt : undefined;
     return {
       hasUncommitted: true,

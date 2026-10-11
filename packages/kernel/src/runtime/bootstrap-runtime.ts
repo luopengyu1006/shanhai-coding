@@ -63,6 +63,8 @@ import {
   runMigrations,
   SessionLockRepository,
   SessionRepository,
+  TaskRunRepository,
+  TaskScheduleRepository,
   UsageRepository,
   VectorIndexRepository,
   WorkingMemoryRepository,
@@ -97,6 +99,12 @@ import { renderWorkingMemoryForInjection } from '../memory/working-memory-inject
 import { LoopGuard } from '../orchestrator/loop-guard.ts';
 import { StageDetector } from '../orchestrator/stage-detector.ts';
 import { loadProjectKnowledge } from '../prompt/project-knowledge-loader.ts';
+import {
+  createTaskQueue,
+  createTaskScheduler,
+  type TaskQueue,
+  type TaskScheduler,
+} from '../task/index.ts';
 
 export type RuntimeState = 'init' | 'boot' | 'ready' | 'shutdown' | 'exited';
 
@@ -115,6 +123,9 @@ export interface RuntimeHandle {
   // M5-19.1：费用熔断 + UsageRepository
   costCap: GlobalCostCap;
   usageRepo: UsageRepository;
+  // M5-10：TaskQueue + 调度器（headless cron 调度 / 手动 trigger）
+  taskQueue: TaskQueue;
+  taskScheduler: TaskScheduler;
   // M3-12.2：完整 MemoryService
   memoryService: MemoryService;
   // M3-04 + M5-04 §19 验收：vector 索引存储 + 重建 hook（restore 后清理索引）
@@ -244,6 +255,11 @@ export interface RuntimeBootstrapOptions {
     onProgress?: (e: import('@shanhai/providers').EmbeddingDownloadProgress) => void;
   } | null;
   allowAutoEmbeddingDownload?: boolean;
+  // M5-10：TaskScheduler 轮询频率（缺省 60000ms / 1 分钟；测试可缩到 100ms）
+  taskPollIntervalMs?: number;
+  // M5-10：测试旁路（确定性时间 + ID）
+  now?: () => Date;
+  idFactory?: () => string;
 }
 
 // §12.4 / §19 M5-07：session_lock TTL（heartbeat_at 早于 now-TTL 即视为崩溃遗留）
@@ -265,6 +281,9 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
 
   // M5-19.1：UsageRepository（聚合查询）+ GlobalCostCap（决策）
   const usageRepo = new UsageRepository(db);
+  // M5-10：TaskQueue + croner 调度（§10.6 D13）
+  const taskScheduleRepo = new TaskScheduleRepository(db);
+  const taskRunRepo = new TaskRunRepository(db);
   const costCap = new GlobalCostCap({
     dailyCapUsd: (opts.dailyCostUsdCap ?? null) as never,
     monthlyCapUsd: (opts.monthlyCostUsdCap ?? null) as never,
@@ -399,6 +418,24 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
       : {}),
   });
 
+  // M5-10：TaskQueue + TaskScheduler 装配（croner 调度 §10.6 D13）
+  //   TaskQueue.triggerNow 调 orchestrator.start → runId；§3.2 DI 直接传 orchestrator 引用
+  //   Scheduler 在 boot 阶段 start()，每分钟（默认）扫描 listEnabledCron 触发到期任务
+  //   CLI daemon 常驻（`shanhai daemon`）→ cron 才能触发；Electron 由 desktop 持有
+  const taskQueue = createTaskQueue({
+    scheduleRepo: taskScheduleRepo,
+    runRepo: taskRunRepo,
+    orchestrator, // 注入 Pick<Orchestrator,'start'>；构造时已存在
+    now: opts.now ?? (() => new Date()),
+    idFactory: opts.idFactory ?? (() => crypto.randomUUID()),
+  });
+  const taskScheduler = createTaskScheduler({
+    taskQueue,
+    pollIntervalMs: opts.taskPollIntervalMs ?? 60_000,
+    now: opts.now ?? (() => new Date()),
+  });
+  taskScheduler.start();
+
   // M5-05.1：RecoveryService — 启动期 selfHealOnBoot
   // §10.4 依赖 duck-type SessionRepoLike：getStatus / setStatus / listByStatus 三方法。
   //   SessionRepository 没显式提供 getStatus/listByStatus，用包一层 adapter 实现。
@@ -479,6 +516,9 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
     // §10.4 规则 3 / §47：未提交 capture 检测/清除（SIGKILL 残留恢复提示）
     probeUncommittedSnapshot: () => recoveryService.probeUncommittedSnapshot(),
     clearUncommittedSnapshot: () => recoveryService.clearUncommittedSnapshot(),
+    // M5-10：TaskQueue + TaskScheduler（headless 调度路径）
+    taskQueue,
+    taskScheduler,
     guard,
     semanticService,
     vectorBackend,
@@ -486,6 +526,12 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
     async shutdown() {
       state = 'shutdown';
       if (heartbeatTimer) clearInterval(heartbeatTimer);
+      // M5-10：scheduler 停（与 heartbeat 同级；不抛）
+      try {
+        taskScheduler.stop();
+      } catch {
+        // ignore
+      }
       try {
         // §18.3 / §8.4：vector backend 是 cosine-js（进程内 Map），关闭清空即可
         await vectorBackend.close();

@@ -173,7 +173,7 @@ describe('AnthropicProvider HTTP-recording E2E (L4.1 / ADR-0033 §2 L4.1)', () =
       if (c.type === 'usage') usageChunk = c;
     }
     expect(recorded.length).toBe(1);
-    const rec = recorded[0]!;
+    const rec = recorded[0] as NonNullable<(typeof recorded)[number]>;
     // headers
     expect(rec.headers['x-api-key']).toBe('sk-ant-test');
     expect(rec.headers['anthropic-version']).toBe('2023-06-01');

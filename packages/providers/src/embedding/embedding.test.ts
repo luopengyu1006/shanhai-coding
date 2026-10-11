@@ -545,15 +545,38 @@ describe('ApiEmbeddingAdapter 负向退化断言红线 (QQ-0006(c) · §15.5 风
 });
 
 describe('createEmbeddingBackend factory (M3-02)', () => {
-  it('returns MockLocalEmbeddingAdapter for onnx runtime', () => {
-    const b = createEmbeddingBackend(LOCAL_SPEC);
-    expect(b.kind).toBe('local');
+  // M3-02 LLM-as-a-classifier 接真：runtime='onnx' 现在装配 OnnxLocalEmbeddingAdapter，
+  //   而不是 MockLocal。缺模型时构造抛 ConfigInvalidError（QQ-0006/ADR-0018 不降级）。
+  it('returns OnnxLocalEmbeddingAdapter for onnx runtime (throws ConfigInvalidError without model)', () => {
+    expect(() => createEmbeddingBackend(LOCAL_SPEC)).toThrow(ConfigInvalidError);
+  });
+
+  it('accepts explicit modelDir override to skip auto-detection', () => {
+    // fake modelDir 通过 fileExists=false 显式制造"缺模型"路径，
+    //   验证工厂透传 modelDir 参数不破坏 onnxOptions 字段语义。
+    const tmpPath = 'C:\\__shanhai_test_no_model_dir__';
+    expect(() => createEmbeddingBackend(LOCAL_SPEC, {}, { modelDir: tmpPath })).toThrow(
+      ConfigInvalidError,
+    );
   });
 
   it('returns ApiEmbeddingAdapter for api runtime', () => {
     const b = createEmbeddingBackend(OPENAI_SPEC);
     expect(b.kind).toBe('api');
   });
+});
+
+// ─── M3-02 / M6-04 待办：真 sha256 占位 ──────────────────────────────────────
+//   §5.6.5 / ADR-0005 / ADR-0018：DEFAULT_LOCAL_EMBEDDING_SPEC.artifacts[].sha256 必须是
+//   HuggingFace LFS 上 Xenova/multilingual-e5-small 三个 artifact 的真 sha256。本沙箱无外网
+//   （ENOTSOCK，§15.5 隐私红线），无法在线核验；占位 '' 必须让任何 `download` 立刻抛
+//   ConfigInvalidError，验证链 fail-fast。
+//   当 §5.6.4 M6-04 真模型落地（下载到 <dataDir>/models/<specId>/）后，本卡只需把真 sha
+//   粘到 DEFAULT_LOCAL_EMBEDDING_SPEC.artifacts[].sha256 字段即可。
+//   本组 it.todo 是占位追踪：vitest 把 todo 标 pending（不影响绿），reviewer 可借此识别未填。
+describe('DEFAULT_LOCAL_EMBEDDING_SPEC artifacts sha256 (M3-02 / M6-04)', () => {
+  it.todo('every artifacts[].sha256 must be 64-hex after M6-04 fills real values');
+  it.todo('every artifacts[].sizeBytes must equal HF LFS bytes after M6-04 fills real values');
 });
 
 describe('EmbeddingRouter (M3-02 §5.6.4 通道状态)', () => {

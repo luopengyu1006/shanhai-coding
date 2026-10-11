@@ -1,5 +1,7 @@
 import type { DbHandle } from './connection.ts';
 import { MIGRATION_001_INIT_SQL } from './migrations/001_init.ts';
+import { MIGRATION_002_INDEX_VECTORS_SQL } from './migrations/002_index_vectors.ts';
+import { MIGRATION_003_SESSION_INTERRUPTED_STATUS_SQL } from './migrations/003_session_interrupted_status.ts';
 
 export interface Migration {
   version: number;
@@ -9,6 +11,12 @@ export interface Migration {
 
 export const MIGRATIONS: readonly Migration[] = [
   { version: 1, description: 'init', sql: MIGRATION_001_INIT_SQL },
+  { version: 2, description: 'index_vectors', sql: MIGRATION_002_INDEX_VECTORS_SQL },
+  {
+    version: 3,
+    description: 'session_interrupted_status',
+    sql: MIGRATION_003_SESSION_INTERRUPTED_STATUS_SQL,
+  },
 ];
 
 export function ensureSchemaTable(db: DbHandle): void {

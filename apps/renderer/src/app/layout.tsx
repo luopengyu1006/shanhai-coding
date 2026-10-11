@@ -797,7 +797,7 @@ export function UncommittedSnapshotBanner({
   onRollback,
   busy,
 }: UncommittedSnapshotBannerProps): ReactNode | null {
-  if (!probe || !probe.hasUncommitted) return null;
+  if (!probe?.hasUncommitted) return null;
   return (
     <div
       role="alert"

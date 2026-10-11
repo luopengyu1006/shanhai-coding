@@ -1,5 +1,6 @@
 export const VERSION = '0.0.0';
 
+export * from './downloader/index.ts';
 export * from './embedding/index.ts';
 export * from './mock/mock-provider.ts';
 export * from './openai-compatible/provider.ts';

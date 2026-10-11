@@ -143,7 +143,7 @@ describe('OpenAiCompatibleProvider HTTP-recording E2E (J-5 / ADR-0033 §6)', () 
       if (c.type === 'text_delta') chunks.push(c.text);
     }
     expect(recorded.length).toBe(1);
-    const body = recorded[0]!.body as {
+    const body = recorded[0]?.body as {
       messages: Array<Record<string, unknown>>;
       tools: Array<{ function: { name: string } }>;
       prompt_cache_key?: string;
@@ -183,7 +183,7 @@ describe('OpenAiCompatibleProvider HTTP-recording E2E (J-5 / ADR-0033 §6)', () 
       }),
     );
     expect(recorded.length).toBe(1);
-    const body = recorded[0]!.body as { messages: Array<Record<string, unknown>> };
+    const body = recorded[0]?.body as { messages: Array<Record<string, unknown>> };
     const assistant = body.messages[1] as Record<string, unknown>;
     expect(assistant['tool_calls']).toBeDefined();
     expect(assistant['toolCalls']).toBeUndefined();
@@ -313,7 +313,7 @@ function assertMultiTurnRecorded(
   _toolCallName: string | null,
 ): void {
   expect(recorded.length).toBeGreaterThanOrEqual(2);
-  const secondBody = recorded[1]!.body as { messages: Array<Record<string, unknown>> };
+  const secondBody = recorded[1]?.body as { messages: Array<Record<string, unknown>> };
   expect(secondBody.messages.at(-1)?.['role']).toBe('tool');
   const messages = secondBody.messages;
   let lastAssistant: Record<string, unknown> | undefined;
@@ -325,5 +325,5 @@ function assertMultiTurnRecorded(
     }
   }
   expect(lastAssistant).toBeDefined();
-  expect(lastAssistant!['tool_calls']).toBeDefined();
+  expect(lastAssistant?.['tool_calls']).toBeDefined();
 }

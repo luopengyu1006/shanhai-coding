@@ -10,6 +10,8 @@
 //
 //   本实现走 SSE event 流：message_start / content_block_start / delta / stop / message_delta / message_stop。
 //   把所有这些事件翻译为 LlmStreamChunk（与 OpenAI 适配器同形）。
+//
+//   Status: @experimental · Adopt pending (ADR-0035, PROGRESS.md §34) · CLI 未暴露
 import type {
   FinishReason,
   LlmRequest,
@@ -452,9 +454,6 @@ function* handleAnthropicEventLine(
     case 'message_delta':
       applyMessageDelta(state, evt);
       return;
-    case 'message_stop':
-    case 'ping':
-    case 'error':
     default:
       return;
   }

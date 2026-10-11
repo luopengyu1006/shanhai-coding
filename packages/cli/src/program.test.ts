@@ -285,4 +285,351 @@ describe('shanhai CLI program', () => {
       }
     });
   });
+
+  // ─── §44 M5-13 余项命令 ───
+  describe('status command (M5-13 / §44)', () => {
+    it('status 命令存在且可执行', async () => {
+      const code = await run(['status']);
+      expect(code).toBe(0);
+    });
+
+    it('status 输出含 command / dataDir / dbPath / dbExists / profile / provider / secretCount / indexChunkCount / indexBackend', async () => {
+      const writes: string[] = [];
+      const origWrite = process.stdout.write.bind(process.stdout);
+      process.stdout.write = ((chunk: string | Uint8Array): boolean => {
+        writes.push(typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf-8'));
+        return true;
+      }) as typeof process.stdout.write;
+      try {
+        await run(['--format', 'json', 'status']);
+        const joined = writes.join('');
+        const parsed = JSON.parse(joined);
+        expect(parsed.command).toBe('status');
+        expect(typeof parsed.dataDir).toBe('string');
+        expect(typeof parsed.dbPath).toBe('string');
+        expect(typeof parsed.dbExists).toBe('boolean');
+        expect(parsed.profile).toHaveProperty('active');
+        expect(parsed.provider).toHaveProperty('source');
+        expect(typeof parsed.secretCount).toBe('number');
+        expect(typeof parsed.indexChunkCount).toBe('number');
+        expect(typeof parsed.indexBackend).toBe('string');
+      } finally {
+        process.stdout.write = origWrite;
+        delete process.env['SHANHAI_FORMAT'];
+      }
+    });
+  });
+
+  describe('secret command (M5-13 / §11.6 / §44)', () => {
+    it('secret list 返回 entries 数组', async () => {
+      const writes: string[] = [];
+      const origWrite = process.stdout.write.bind(process.stdout);
+      process.stdout.write = ((chunk: string | Uint8Array): boolean => {
+        writes.push(typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf-8'));
+        return true;
+      }) as typeof process.stdout.write;
+      try {
+        const code = await run(['--format', 'json', 'secret', 'list']);
+        expect(code).toBe(0);
+        const parsed = JSON.parse(writes.join(''));
+        expect(parsed.command).toBe('secret list');
+        expect(Array.isArray(parsed.secrets)).toBe(true);
+        expect(typeof parsed.count).toBe('number');
+      } finally {
+        process.stdout.write = origWrite;
+        delete process.env['SHANHAI_FORMAT'];
+      }
+    });
+
+    it('secret set 缺 key → USAGE_ERROR', async () => {
+      const code = await run(['secret', 'set']);
+      expect(code).toBe(EXIT.USAGE_ERROR);
+    });
+
+    it('secret set 缺 --value → USAGE_ERROR', async () => {
+      const code = await run(['secret', 'set', 'OPENAI_API_KEY']);
+      expect(code).toBe(EXIT.USAGE_ERROR);
+    });
+
+    it('secret set 含 --value → SUCCESS', async () => {
+      const writes: string[] = [];
+      const origWrite = process.stdout.write.bind(process.stdout);
+      process.stdout.write = ((chunk: string | Uint8Array): boolean => {
+        writes.push(typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf-8'));
+        return true;
+      }) as typeof process.stdout.write;
+      try {
+        const code = await run([
+          '--format',
+          'json',
+          'secret',
+          'set',
+          'OPENAI_API_KEY',
+          '--value',
+          'sk-test-12345',
+        ]);
+        expect(code).toBe(0);
+        const parsed = JSON.parse(writes.join(''));
+        expect(parsed.command).toBe('secret set');
+        expect(parsed.key).toBe('OPENAI_API_KEY');
+        expect(parsed.scope).toBe('global');
+        expect(parsed.status).toBe('stored');
+      } finally {
+        process.stdout.write = origWrite;
+        delete process.env['SHANHAI_FORMAT'];
+      }
+    });
+
+    it('secret set --scope=project 生效', async () => {
+      const code = await run([
+        '--format',
+        'json',
+        'secret',
+        'set',
+        'TEST_KEY',
+        '--value',
+        'v',
+        '--scope',
+        'project',
+      ]);
+      expect(code).toBe(0);
+    });
+
+    it('secret set --scope=invalid → USAGE_ERROR', async () => {
+      const code = await run(['secret', 'set', 'KEY', '--value', 'v', '--scope', 'invalid']);
+      expect(code).toBe(EXIT.USAGE_ERROR);
+    });
+
+    it('secret delete 缺 key → USAGE_ERROR', async () => {
+      const code = await run(['secret', 'delete']);
+      expect(code).toBe(EXIT.USAGE_ERROR);
+    });
+
+    it('secret delete 含 key → SUCCESS', async () => {
+      const code = await run(['secret', 'delete', 'TEST_KEY']);
+      expect(code).toBe(0);
+    });
+
+    it('secret 不支持的子命令 → partial status', async () => {
+      const code = await run(['secret', 'unknown']);
+      expect(code).toBe(0);
+    });
+  });
+
+  describe('memory command (M5-13 / §7.8 / §44)', () => {
+    it('memory list 返 0 + entries 数组（CLI 骨架）', async () => {
+      const writes: string[] = [];
+      const origWrite = process.stdout.write.bind(process.stdout);
+      process.stdout.write = ((chunk: string | Uint8Array): boolean => {
+        writes.push(typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf-8'));
+        return true;
+      }) as typeof process.stdout.write;
+      try {
+        const code = await run(['--format', 'json', 'memory', 'list']);
+        expect(code).toBe(0);
+        const parsed = JSON.parse(writes.join(''));
+        expect(parsed.command).toBe('memory list');
+        expect(Array.isArray(parsed.entries)).toBe(true);
+      } finally {
+        process.stdout.write = origWrite;
+        delete process.env['SHANHAI_FORMAT'];
+      }
+    });
+
+    it('memory add 缺 --content → USAGE_ERROR', async () => {
+      const code = await run(['memory', 'add']);
+      expect(code).toBe(EXIT.USAGE_ERROR);
+    });
+
+    it('memory add 含 OpenAI key → PERMISSION_DENIED (§11.6 守门 4)', async () => {
+      const code = await run([
+        '--format',
+        'json',
+        'memory',
+        'add',
+        '--kind',
+        'user_preference',
+        '--content',
+        'my key is sk-abcdefghij1234567890ABCDEF',
+      ]);
+      expect(code).toBe(EXIT.PERMISSION_DENIED);
+    });
+
+    it('memory add 普通内容 → SUCCESS (queued 状态)', async () => {
+      const writes: string[] = [];
+      const origWrite = process.stdout.write.bind(process.stdout);
+      process.stdout.write = ((chunk: string | Uint8Array): boolean => {
+        writes.push(typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf-8'));
+        return true;
+      }) as typeof process.stdout.write;
+      try {
+        const code = await run([
+          '--format',
+          'json',
+          'memory',
+          'add',
+          '--kind',
+          'user_preference',
+          '--content',
+          'always use tabs',
+        ]);
+        expect(code).toBe(0);
+        const parsed = JSON.parse(writes.join(''));
+        expect(parsed.command).toBe('memory add');
+        expect(parsed.kind).toBe('user_preference');
+        expect(parsed.status).toBe('queued');
+      } finally {
+        process.stdout.write = origWrite;
+        delete process.env['SHANHAI_FORMAT'];
+      }
+    });
+
+    it('memory remove 缺 id → USAGE_ERROR', async () => {
+      const code = await run(['memory', 'remove']);
+      expect(code).toBe(EXIT.USAGE_ERROR);
+    });
+
+    it('memory remove 含 id → SUCCESS', async () => {
+      const code = await run(['memory', 'remove', 'mem_test123']);
+      expect(code).toBe(0);
+    });
+  });
+
+  describe('checkpoint command (M5-13 / §11.5 / §44)', () => {
+    it('checkpoint list 返 SUCCESS（无 checkpoint dir）', async () => {
+      const writes: string[] = [];
+      const origWrite = process.stdout.write.bind(process.stdout);
+      process.stdout.write = ((chunk: string | Uint8Array): boolean => {
+        writes.push(typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf-8'));
+        return true;
+      }) as typeof process.stdout.write;
+      try {
+        const code = await run(['--format', 'json', 'checkpoint', 'list']);
+        expect(code).toBe(0);
+        const parsed = JSON.parse(writes.join(''));
+        expect(parsed.command).toBe('checkpoint list');
+        expect(typeof parsed.workspace).toBe('string');
+        expect(typeof parsed.wsHash).toBe('string');
+        expect(parsed.wsHash.length).toBe(16);
+        expect(parsed.exists).toBe(false);
+        expect(Array.isArray(parsed.entries)).toBe(true);
+      } finally {
+        process.stdout.write = origWrite;
+        delete process.env['SHANHAI_FORMAT'];
+      }
+    });
+
+    it('checkpoint diff → delegated status', async () => {
+      const writes: string[] = [];
+      const origWrite = process.stdout.write.bind(process.stdout);
+      process.stdout.write = ((chunk: string | Uint8Array): boolean => {
+        writes.push(typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf-8'));
+        return true;
+      }) as typeof process.stdout.write;
+      try {
+        const code = await run(['--format', 'json', 'checkpoint', 'diff', 'ckp_a']);
+        expect(code).toBe(0);
+        const parsed = JSON.parse(writes.join(''));
+        expect(parsed.command).toBe('checkpoint diff');
+        expect(parsed.status).toBe('delegated');
+      } finally {
+        process.stdout.write = origWrite;
+        delete process.env['SHANHAI_FORMAT'];
+      }
+    });
+
+    it('checkpoint restore → delegated status', async () => {
+      const writes: string[] = [];
+      const origWrite = process.stdout.write.bind(process.stdout);
+      process.stdout.write = ((chunk: string | Uint8Array): boolean => {
+        writes.push(typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf-8'));
+        return true;
+      }) as typeof process.stdout.write;
+      try {
+        const code = await run(['--format', 'json', 'checkpoint', 'restore', 'ckp_a']);
+        expect(code).toBe(0);
+        const parsed = JSON.parse(writes.join(''));
+        expect(parsed.command).toBe('checkpoint restore');
+        expect(parsed.status).toBe('delegated');
+      } finally {
+        process.stdout.write = origWrite;
+        delete process.env['SHANHAI_FORMAT'];
+      }
+    });
+  });
+
+  // ─── §45 M5-22：index 命令（build/status/clear）──
+  describe('index command (M5-22 / §8.4 / §45)', () => {
+    it('index 不带子命令 → partial status', async () => {
+      const code = await run(['index']);
+      expect(code).toBe(0);
+    });
+
+    it('index status 复用 runStatus（不走 runtime）', async () => {
+      const writes: string[] = [];
+      const origWrite = process.stdout.write.bind(process.stdout);
+      process.stdout.write = ((chunk: string | Uint8Array): boolean => {
+        writes.push(typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf-8'));
+        return true;
+      }) as typeof process.stdout.write;
+      try {
+        const code = await run(['--format', 'json', 'index', 'status']);
+        expect(code).toBe(0);
+        const parsed = JSON.parse(writes.join(''));
+        expect(parsed.command).toBe('index status');
+        expect(parsed.status).toHaveProperty('command', 'status');
+      } finally {
+        process.stdout.write = origWrite;
+        delete process.env['SHANHAI_FORMAT'];
+      }
+    });
+
+    it('index clear 缺 db → noop status（不抛错）', async () => {
+      const writes: string[] = [];
+      const origWrite = process.stdout.write.bind(process.stdout);
+      process.stdout.write = ((chunk: string | Uint8Array): boolean => {
+        writes.push(typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf-8'));
+        return true;
+      }) as typeof process.stdout.write;
+      // 用不存在的 data dir
+      const origDataDir = process.env['SHANHAI_DATA_DIR'];
+      process.env['SHANHAI_DATA_DIR'] = `/tmp/shanhai-no-such-${Date.now()}`;
+      try {
+        const code = await run(['--format', 'json', 'index', 'clear']);
+        expect(code).toBe(0);
+        const parsed = JSON.parse(writes.join(''));
+        expect(parsed.command).toBe('index clear');
+        expect(parsed.status).toBe('noop');
+      } finally {
+        process.stdout.write = origWrite;
+        if (origDataDir === undefined) delete process.env['SHANHAI_DATA_DIR'];
+        else process.env['SHANHAI_DATA_DIR'] = origDataDir;
+        delete process.env['SHANHAI_FORMAT'];
+      }
+    });
+  });
+
+  // ─── §44 I-1：SIGINT 优雅中断 ───
+  describe('I-1 SIGINT graceful handling', () => {
+    it('setInterruptRequested / wasInterruptRequested / clearInterruptRequested 闭环', async () => {
+      const { setInterruptRequested, wasInterruptRequested, clearInterruptRequested } =
+        await import('./index.ts');
+      clearInterruptRequested();
+      expect(wasInterruptRequested()).toBe(false);
+      setInterruptRequested();
+      expect(wasInterruptRequested()).toBe(true);
+      clearInterruptRequested();
+      expect(wasInterruptRequested()).toBe(false);
+    });
+
+    it('getCurrentInFlightAbort 默认 null', async () => {
+      const { getCurrentInFlightAbort, clearCurrentInFlightAbort } = await import('./index.ts');
+      clearCurrentInFlightAbort();
+      expect(getCurrentInFlightAbort()).toBeNull();
+    });
+
+    it('EXIT.INTERRUPTED === 5', () => {
+      expect(EXIT.INTERRUPTED).toBe(5);
+    });
+  });
 });

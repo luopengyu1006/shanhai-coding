@@ -281,7 +281,7 @@ describe('Renderer UI components', () => {
     // 不应 disabled
     const match = html.match(/<button[^>]*data-testid="yolo-confirm"[^>]*>/);
     expect(match).not.toBeNull();
-    expect(match![0]).not.toContain('disabled=""');
+    expect(match?.[0]).not.toContain('disabled=""');
   });
 
   it('YoloPanel checkbox change 触发 onToggleRisk', () => {

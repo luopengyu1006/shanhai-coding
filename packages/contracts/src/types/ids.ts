@@ -9,6 +9,9 @@ export type RunId = string & { readonly __brand: 'RunId' };
 export type ProviderId = string & { readonly __brand: 'ProviderId' };
 export type ProfileId = string & { readonly __brand: 'ProfileId' };
 export type PluginId = string & { readonly __brand: 'PluginId' };
+// M5-10：TaskQueue + croner 调度需要的 ID 品牌类型
+export type TaskId = string & { readonly __brand: 'TaskId' };
+export type TaskRunId = string & { readonly __brand: 'TaskRunId' };
 
 export type IsoTimestamp = string;
 export type TokenCount = number;

@@ -32,6 +32,7 @@ import {
   type VectorDimensionTriple,
   verifyDimensionTriple,
 } from '@shanhai/contracts';
+import { OnnxLocalEmbeddingAdapter } from './onnx.ts';
 
 // 重新导出 contracts 上的工具，便于 providers 内部使用
 export {
@@ -416,17 +417,32 @@ export class EmbeddingRouter {
   }
 }
 
-// 工厂函数：按 spec.runtime 选 MockLocal / ApiEmbeddingAdapter
-//   api 通道未传 transport（fetchImpl + baseUrl）时构造仍成功（kind='api'），
-//   但 embed() 会抛 ConfigInvalidError —— 与 QQ-0006「无静默占位」口径一致
+// 工厂函数：按 spec.runtime 选 EmbeddingBackend
+//   - runtime='onnx' → 新 OnnxLocalEmbeddingAdapter（接真 transformers pipeline）；
+//     无模型时构造抛 ConfigInvalidError（QQ-0006 不降级）
+//   - runtime='api'  → ApiEmbeddingAdapter；无 transport 时构造成功，但 embed()
+//     抛 ConfigInvalidError（不静默返回常量向量）
+//   旧 MockLocalEmbeddingAdapter 不再被工厂装配——runtime='onnx' 且需要 mock 时
+//   显式 new MockLocalEmbeddingAdapter（仅限 tests/benchmarks，QQ-0006 守护）。
 export function createEmbeddingBackend(
   spec: EmbeddingModelSpec,
   api: ApiEmbeddingTransportOptions = {},
+  onnxOptions: { modelDir?: string } = {},
 ): EmbeddingBackend {
   if (spec.runtime === 'onnx') {
-    return new MockLocalEmbeddingAdapter({ spec });
+    // 动态 import 避免 SSR / Native-loading 时 pull @huggingface/transformers
+    //   当 bundlers 把它 tree-shake 失败时。
+    return createOnnxFromSpec(spec, onnxOptions.modelDir);
   }
   return new ApiEmbeddingAdapter({ spec, ...api });
+}
+
+function createOnnxFromSpec(spec: EmbeddingModelSpec, modelDir?: string): EmbeddingBackend {
+  // spec.runtime !== 'onnx' 的 case 不应到达此处；前置 runtime check 在工厂层做。
+  return new OnnxLocalEmbeddingAdapter({
+    spec,
+    ...(modelDir !== undefined ? { modelDir } : {}),
+  });
 }
 
 // 「embedding.prefix_violation 恒为 0」的语义层契约：

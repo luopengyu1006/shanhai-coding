@@ -13,23 +13,46 @@
  *   5   被中断（SIGINT）
  *   10  配置错误
  *   11  环境自检失败
+ *
+ * I-1 SIGINT 优雅中断（2026-10-11 §44）：
+ *   - 首次 SIGINT：调 getCurrentInFlightAbort() 触发 orchestrator handle.abort()，
+ *     run loop 走完清理路径，executeRun 返 EXIT.INTERRUPTED (5) → process.exit(5)
+ *   - 二次 SIGINT（用户明确放弃）：直接 force exit 5（避免无限等待清理）
+ *   - 没有 in-flight run 时：首次就 force exit 5（与原语义一致）
  */
-import { EXIT, run } from './index.ts';
+import {
+  clearInterruptRequested,
+  EXIT,
+  getCurrentInFlightAbort,
+  run,
+  setInterruptRequested,
+} from './index.ts';
 
-// SIGINT 中断（Ctrl+C）：返 5（INTERRUPTED）。
-// 当前 headless run 通过 runLoop 主循环自然结束；如果是 in-flight Orchestrator.handle.abort()，
-// 由后续卡（M5-13.3 resume）接 handle.abort() 后才能彻底中断 in-flight。
-// 本卡先把信号收口：进程级 SIGINT 立即返 5，避免默认的 130。
-let sigintReceived = false;
+let sigintCount = 0;
 process.on('SIGINT', () => {
-  if (sigintReceived) {
-    process.stderr.write('\nshanhai: SIGINT received twice, force exit\n');
-    process.exit(EXIT.INTERRUPTED);
+  sigintCount += 1;
+  const inFlight = getCurrentInFlightAbort();
+  if (sigintCount === 1 && inFlight !== null) {
+    // 首次 SIGINT + 有 in-flight run → 优雅 abort
+    process.stderr.write('\nshanhai: SIGINT received, aborting in-flight run...\n');
+    setInterruptRequested();
+    inFlight();
+    return;
   }
-  sigintReceived = true;
-  process.stderr.write('\nshanhai: SIGINT received, exiting with code 5 (interrupted)\n');
+  // 第二次 SIGINT 或无 in-flight → force exit（§17.2 EXIT.INTERRUPTED）
+  process.stderr.write('\nshanhai: SIGINT received (force exit)\n');
   process.exit(EXIT.INTERRUPTED);
 });
 
-const code = await run(process.argv.slice(2));
+let code: number;
+try {
+  code = await run(process.argv.slice(2));
+} catch (e) {
+  // §0.1 硬规则 10：不阻塞主流程；顶层异常一律走 TASK_FAILED
+  process.stderr.write(`shanhai: internal error: ${e instanceof Error ? e.message : String(e)}\n`);
+  code = EXIT.TASK_FAILED;
+}
+
+// 清零标记（防止多次 run() 调用之间 SIGINT 状态泄漏）
+clearInterruptRequested();
 process.exit(code);

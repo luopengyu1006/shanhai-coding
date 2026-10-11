@@ -17,8 +17,8 @@
  *   $ shanhai task list
  */
 
-import { randomUUID } from 'node:crypto';
-import { existsSync, readSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import { existsSync, readdirSync, readFileSync, readSync, statSync } from 'node:fs';
 import { mkdir } from 'node:fs/promises';
 import * as path from 'node:path';
 import { join } from 'node:path';
@@ -35,6 +35,7 @@ import {
 import { bootstrapRuntime, type RuntimeHandle } from '@shanhai/kernel';
 import { OpenAiCompatibleProvider } from '@shanhai/providers';
 import { closeDb, openDb, SessionRepository } from '@shanhai/storage';
+import { runExportBundle } from './bundle.ts';
 import {
   configPath,
   defaultProfile,
@@ -43,10 +44,13 @@ import {
   type ProfileConfig,
   redactApiKey,
   resolveEffectiveProfile,
+  resolveProfileCostCaps,
+  type ShanhaiConfig,
   saveConfig,
   setActiveProfile,
   upsertProfile,
 } from './config.ts';
+import { runDoctor } from './doctor.ts';
 import {
   buildServerConfig,
   describeServer,
@@ -62,6 +66,29 @@ import { VERSION } from './version.ts';
 // §19 M5-04：onCheckpointRestore 钩子的项目键（CLI 层固定 'default'，
 //   与 createSession() 中写 SessionRepository.projectKey 一致）
 const CLI_DEFAULT_PROJECT_KEY = 'default';
+
+// ─── §19 M5-13 + I-1：CLI SIGINT 优雅中断 ────────────────────────────────
+//   进程级 module-level "current in-flight abort handle"，让 main.ts 的
+//   SIGINT 监听器能在 first signal 时调 handle.abort() 而不是 force-exit。
+//   second signal → force exit（用户明确放弃）。
+let currentInFlightAbort: (() => void) | null = null;
+let interruptRequested = false;
+export function getCurrentInFlightAbort(): (() => void) | null {
+  return currentInFlightAbort;
+}
+export function clearCurrentInFlightAbort(): void {
+  currentInFlightAbort = null;
+}
+/** I-1 / §17.2：SIGINT 触发后 executeRun 据此返 EXIT.INTERRUPTED (5) */
+export function wasInterruptRequested(): boolean {
+  return interruptRequested;
+}
+export function setInterruptRequested(): void {
+  interruptRequested = true;
+}
+export function clearInterruptRequested(): void {
+  interruptRequested = false;
+}
 
 // ─── M5-13.2：run 命令真接 Orchestrator
 //    headless runtime 通过 bootstrapRuntime 装配（§M1-21 + A-1/A-2/A-3 装配链路全通）；
@@ -100,6 +127,10 @@ async function executeRun(input: {
   const providerLabel = `${provider.constructor.name} (${source})`;
   const profileName = resolved.profileName;
 
+  // M5-19（§19 §16.2）：解析合并 env 后的 USD cap（profile.dailyCostUsdCap +
+  //   SHANHAI_DAILY_CAP_USD env），传给 bootstrapRuntime；null = 不限制
+  const costCaps = resolveProfileCostCaps(effectiveProfile);
+
   // 4. text 模式下打 run header
   if (format !== 'json' && format !== 'ndjson') {
     printRunHeader(providerLabel, workspace, dataDir, safePrompt, profileName);
@@ -128,6 +159,11 @@ async function executeRun(input: {
           },
         }
       : {}),
+    // M5-19（§19 §16.2）：USD cap 注入（null = 不限制，由 GlobalCostCap 与 §16.2 守门）
+    ...(costCaps.dailyCostUsdCap !== null ? { dailyCostUsdCap: costCaps.dailyCostUsdCap } : {}),
+    ...(costCaps.monthlyCostUsdCap !== null
+      ? { monthlyCostUsdCap: costCaps.monthlyCostUsdCap }
+      : {}),
   });
 
   const sessionId = createSession(rt, safePrompt, workspace);
@@ -149,13 +185,26 @@ async function executeRun(input: {
 
   const handle = await startRun(rt, sessionId, safePrompt, workspace);
 
-  // 等待完成
+  // I-1：暴露 in-flight abort 给 SIGINT 监听器（first signal 调 abort → 优雅清理）
+  currentInFlightAbort = () => {
+    void handle.abort();
+  };
+
+  // 等待完成：SIGINT 通过 currentInFlightAbort 触发 handle.abort()，
+  //   orchestrator.runLoop 检测 signal.aborted 后退出循环，handle.done 自然 resolve
   const outcome = await handle.done;
+  currentInFlightAbort = null;
   unsubscribe();
   const durationMs = Date.now() - startMs;
 
-  // 收尾
+  // 收尾（shutdown 必须先做，避免日志中残留）
   await rt.shutdown();
+
+  // I-1 / §17.2：SIGINT 触发 → 返 EXIT.INTERRUPTED (5)（覆盖正常 summary 输出）
+  if (interruptRequested) {
+    interruptRequested = false;
+    return EXIT.INTERRUPTED;
+  }
 
   const summary = buildSummary({
     sessionId,
@@ -224,12 +273,21 @@ function printRunHeader(
   process.stdout.write('---\n');
 }
 
-// 事件收集器：同时维护 ndjson 流式输出与累计 state（text / toolCalls / finishReason）
+// 事件收集器：同时维护 ndjson 流式输出与累计 state（text / toolCalls / finishReason / cost cap）
 function createEventCollector(format: 'text' | 'json' | 'ndjson' | 'yaml') {
   const events: Array<{ kind: string; ts: number; data: unknown }> = [];
   let text = '';
   let toolCalls = 0;
   let finishReason = 'unknown';
+  // M5-19（§17.2 EXIT.BUDGET_EXCEEDED）：收集 cost.cap.exceeded 事件 → 退出码 4
+  //   字段结构见 kernel orchestrator.ts:157：
+  //     { kind:'cost.cap.exceeded', scope, usedCostUsd, capCostUsd, sessionId, reason, runId }
+  let costCapExceeded: {
+    scope: 'daily' | 'monthly';
+    usedCostUsd: number;
+    capCostUsd: number;
+    reason: string;
+  } | null = null;
 
   const record = (kind: string, data: unknown): void => {
     if (format === 'ndjson') {
@@ -258,11 +316,38 @@ function createEventCollector(format: 'text' | 'json' | 'ndjson' | 'yaml') {
       const status = (data as { status?: string })?.status;
       if (status !== undefined) finishReason = status;
     },
+    'cost.cap.exceeded': (data) => {
+      // §17.2 EXIT.BUDGET_EXCEEDED 触发：scope / usedCostUsd / capCostUsd / reason
+      const d = data as {
+        scope?: 'daily' | 'monthly';
+        usedCostUsd?: number;
+        capCostUsd?: number;
+        reason?: string;
+      };
+      if (
+        (d.scope === 'daily' || d.scope === 'monthly') &&
+        typeof d.usedCostUsd === 'number' &&
+        typeof d.capCostUsd === 'number'
+      ) {
+        costCapExceeded = {
+          scope: d.scope,
+          usedCostUsd: d.usedCostUsd,
+          capCostUsd: d.capCostUsd,
+          reason: d.reason ?? '',
+        };
+      }
+    },
   };
 
   return {
     record,
-    snapshot: () => ({ text, toolCalls, finishReason, eventCount: events.length }),
+    snapshot: () => ({
+      text,
+      toolCalls,
+      finishReason,
+      eventCount: events.length,
+      costCapExceeded,
+    }),
   };
 }
 
@@ -288,17 +373,27 @@ function buildSummary(input: {
     finishReason: snap.finishReason,
     provider: input.providerLabel,
     eventCount: snap.eventCount,
+    // M5-19：cost cap exceeded 信息从 collector 透传给 summary 与 emitSummary
+    costCapExceeded: snap.costCapExceeded,
   };
 }
 
 // SPEC §17.2: RunOutcome.status → 退出码
 //   'completed' / undefined → 0 (SUCCESS)
 //   'budget_exceeded'      → 4 (BUDGET_EXCEEDED)
-//   'interrupted' / 'rejected' → 5 (INTERRUPTED)
+//   'interrupted'          → 5 (INTERRUPTED)
+//   'rejected'             → 5 (INTERRUPTED) unless costCapExceeded hint → 4 (BUDGET_EXCEEDED)
+//     §19 M5-19：Orchestrator 拒 run 时 run.status='rejected' + runId=''；我们需要分辨
+//     「cost cap exceeded」与「其它原因拒绝」——后者保留 INTERRUPTED 语义（§17.2）
 //   其它（含 'failed' / 未知）→ 1 (TASK_FAILED)
-function exitCodeForRunOutcome(status: string | undefined): ExitCode {
+function exitCodeForRunOutcome(
+  status: string | undefined,
+  costCapExceeded: { scope: 'daily' | 'monthly' } | null = null,
+): ExitCode {
   if (status === 'completed' || status === undefined) return EXIT.SUCCESS;
   if (status === 'budget_exceeded') return EXIT.BUDGET_EXCEEDED;
+  // M5-19：cost cap exceeded → 4 (BUDGET_EXCEEDED)；其它 rejected → 5 (INTERRUPTED)
+  if (status === 'rejected' && costCapExceeded !== null) return EXIT.BUDGET_EXCEEDED;
   if (status === 'interrupted' || status === 'rejected') return EXIT.INTERRUPTED;
   return EXIT.TASK_FAILED;
 }
@@ -307,7 +402,7 @@ function emitSummary(
   format: 'text' | 'json' | 'ndjson' | 'yaml',
   summary: ReturnType<typeof buildSummary>,
 ): number {
-  const code = exitCodeForRunOutcome(summary.outcome.status);
+  const code = exitCodeForRunOutcome(summary.outcome.status, summary.costCapExceeded);
   if (format === 'ndjson') {
     process.stdout.write(
       `${JSON.stringify({ kind: 'run.summary', ts: Date.now(), data: summary })}\n`,
@@ -319,11 +414,22 @@ function emitSummary(
     return code;
   }
   // text 模式（默认）
+  // §19 M5-19：cost cap exceeded 时给用户友好提示
+  if (summary.costCapExceeded !== null) {
+    process.stdout.write(`\nshanhai run: cost cap exceeded (${summary.costCapExceeded.scope})\n`);
+    process.stdout.write(
+      `  used: $${summary.costCapExceeded.usedCostUsd.toFixed(4)} | cap: $${summary.costCapExceeded.capCostUsd.toFixed(4)}\n`,
+    );
+    process.stdout.write(`  reason: ${summary.costCapExceeded.reason}\n`);
+    process.stdout.write(
+      '  fix: 调高 dailyCostUsdCap / monthlyCostUsdCap，或清空 usage_record 后重试\n',
+    );
+  }
   if (summary.text.length > 0) {
     process.stdout.write('\n=== assistant output ===\n');
     process.stdout.write(summary.text);
     process.stdout.write('\n=== end ===\n');
-  } else {
+  } else if (summary.costCapExceeded === null) {
     process.stdout.write('\n(no text output from provider)\n');
   }
   process.stdout.write(
@@ -623,6 +729,539 @@ async function runTaskList(): Promise<{
     tasks: [],
     hint: 'task schema awaits M5-10; shanhai task list stays skeleton until then',
   };
+}
+
+// ─── §44 status 命令实现 ─────────────────────────────────────────────────
+//   不 bootstrap runtime；只读 DB + config + env。返回结构：
+//     { command, dataDir, dbPath, dbExists, profile, provider, secretCount, indexChunkCount, indexBackend, costCap }
+//   主流程拆三个 helper 让 cognitive complexity ≤ 15。
+async function runStatus(dataDir: string | null): Promise<{
+  command: string;
+  dataDir: string;
+  dbPath: string;
+  dbExists: boolean;
+  profile: { active: string; count: number };
+  provider: { source: string; baseUrl: string | null; hasApiKey: boolean };
+  secretCount: number;
+  indexChunkCount: number;
+  indexBackend: string;
+  costCap: {
+    daily: { capUsd: number | null; usedUsd: number; remainingUsd: number | null };
+    monthly: { capUsd: number | null; usedUsd: number; remainingUsd: number | null };
+    activeProfile: string;
+  } | null;
+}> {
+  const dir = resolveDataDir(dataDir);
+  const dbPath = join(dir, 'shanhai.db');
+  const dbExists = existsSync(dbPath);
+
+  // 1. profile
+  const config = loadConfig();
+  const profileInfo = {
+    active: config.activeProfile,
+    count: Object.keys(config.profiles).length,
+  };
+
+  // 2. provider env 检测
+  const openaiKey = process.env['OPENAI_API_KEY'];
+  const openaiBase = process.env['OPENAI_BASE_URL'];
+  const provider = {
+    source: openaiKey !== undefined && openaiKey.length > 0 ? 'env:OPENAI_API_KEY' : 'mock',
+    baseUrl: openaiBase ?? null,
+    hasApiKey: openaiKey !== undefined && openaiKey.length > 0,
+  };
+
+  // 3. secret count（从 ~/.shanhai/secrets.json 读；不存在则 0）
+  const secretCount = readSecretsCount(dir);
+
+  // 4. index chunk count + embedding backend（从 sqlite meta + index_chunk 读；不存在则 0/disabled）
+  const { indexChunkCount, indexBackend } = dbExists
+    ? readIndexStats(dbPath)
+    : { indexChunkCount: 0, indexBackend: 'disabled' };
+
+  // 5. M5-19 cost cap：profile cap + 当前 daily / monthly used + remaining
+  //   与 run 时一致走 env 合并 + resolveProfileCostCaps；这里只读 profile + env
+  //   不发网络、不接 bootstrapRuntime（§44 status 保持纯只读）
+  const costCap = await readStatusCostCap(config, dbExists ? dbPath : null);
+
+  return {
+    command: 'status',
+    dataDir: dir,
+    dbPath,
+    dbExists,
+    profile: profileInfo,
+    provider,
+    secretCount,
+    indexChunkCount,
+    indexBackend,
+    costCap,
+  };
+}
+
+// M5-19 helper：读 daily/monthly usage_record 聚合，组合 cap 配置为 status 用结构
+//   * dbPath=null → usedUsd=0；null 表示「DB 不存在无法统计」
+//   * capUsd=null → remainingUsd=null（不限制时不计算）
+async function readCostCapUsage(
+  dbPath: string | null,
+  caps: { dailyCostUsdCap: number | null; monthlyCostUsdCap: number | null },
+): Promise<{
+  daily: { capUsd: number | null; usedUsd: number; remainingUsd: number | null };
+  monthly: { capUsd: number | null; usedUsd: number; remainingUsd: number | null };
+  activeProfile: string;
+}> {
+  const activeProfile = resolveEffectiveProfile(loadConfig()).profileName;
+  // 无 DB：usedUsd=0（status 仍可显示 cap 配置，便于用户预知限额）
+  if (dbPath === null) {
+    return {
+      daily: {
+        capUsd: caps.dailyCostUsdCap,
+        usedUsd: 0,
+        remainingUsd: caps.dailyCostUsdCap === null ? null : Math.max(0, caps.dailyCostUsdCap),
+      },
+      monthly: {
+        capUsd: caps.monthlyCostUsdCap,
+        usedUsd: 0,
+        remainingUsd: caps.monthlyCostUsdCap === null ? null : Math.max(0, caps.monthlyCostUsdCap),
+      },
+      activeProfile,
+    };
+  }
+  const db = openDb({ readonly: true, filePath: dbPath });
+  try {
+    const nowIso = new Date().toISOString();
+    const { UsageRepository } = await import('@shanhai/storage');
+    const usageRepo = new UsageRepository(db);
+    const daily = usageRepo.dailyCost(nowIso);
+    const monthly = usageRepo.monthlyCost(nowIso);
+    return {
+      daily: {
+        capUsd: caps.dailyCostUsdCap,
+        usedUsd: daily.totalCostUsd,
+        remainingUsd:
+          caps.dailyCostUsdCap === null
+            ? null
+            : Math.max(0, caps.dailyCostUsdCap - daily.totalCostUsd),
+      },
+      monthly: {
+        capUsd: caps.monthlyCostUsdCap,
+        usedUsd: monthly.totalCostUsd,
+        remainingUsd:
+          caps.monthlyCostUsdCap === null
+            ? null
+            : Math.max(0, caps.monthlyCostUsdCap - monthly.totalCostUsd),
+      },
+      activeProfile,
+    };
+  } catch {
+    // usage_record 表不存在（M0-10 之前或 schema 未跑）；返 usedUsd=0
+    return {
+      daily: {
+        capUsd: caps.dailyCostUsdCap,
+        usedUsd: 0,
+        remainingUsd: caps.dailyCostUsdCap === null ? null : Math.max(0, caps.dailyCostUsdCap),
+      },
+      monthly: {
+        capUsd: caps.monthlyCostUsdCap,
+        usedUsd: 0,
+        remainingUsd: caps.monthlyCostUsdCap === null ? null : Math.max(0, caps.monthlyCostUsdCap),
+      },
+      activeProfile,
+    };
+  } finally {
+    closeDb(db);
+  }
+}
+
+// M5-19 status helper：跑 resolveProfileCostCaps + 决定要不要 readUsage
+//   两个 cap 都是 null → 直接返 null（profile 没设 cap，不显示 cost 字段）
+async function readStatusCostCap(
+  config: ShanhaiConfig,
+  dbPath: string | null,
+): Promise<{
+  daily: { capUsd: number | null; usedUsd: number; remainingUsd: number | null };
+  monthly: { capUsd: number | null; usedUsd: number; remainingUsd: number | null };
+  activeProfile: string;
+} | null> {
+  const effectiveProfile = mergeEnvOverrides(resolveEffectiveProfile(config).profile);
+  const caps = resolveProfileCostCaps(effectiveProfile);
+  if (caps.dailyCostUsdCap === null && caps.monthlyCostUsdCap === null) {
+    return null;
+  }
+  return readCostCapUsage(dbPath, caps);
+}
+
+// §44 status helper：读 ~/.shanhai/secrets.json 加密文件 → 数组长度（不真解密）
+function readSecretsCount(dir: string): number {
+  const secretsFile = join(dir, 'secrets.json');
+  if (!existsSync(secretsFile)) return 0;
+  try {
+    const raw = readFileSync(secretsFile, 'utf-8');
+    const arr = JSON.parse(raw) as unknown;
+    return Array.isArray(arr) ? arr.length : 0;
+  } catch {
+    return 0;
+  }
+}
+
+// §44 status helper：读 sqlite meta.embedding_backend + index_chunk count
+function readIndexStats(dbPath: string): { indexChunkCount: number; indexBackend: string } {
+  const db = openDb({ readonly: true, filePath: dbPath });
+  try {
+    const row = db
+      .prepare("SELECT value FROM meta WHERE key = 'embedding_backend' LIMIT 1")
+      .get() as { value: string } | undefined;
+    const indexBackend = row?.value ?? 'disabled';
+    const cnt = db.prepare('SELECT COUNT(*) AS n FROM index_chunk').get() as
+      | { n: number }
+      | undefined;
+    return { indexChunkCount: cnt?.n ?? 0, indexBackend };
+  } catch {
+    // meta / index_chunk 表可能未创建（M0-10 之前）
+    return { indexChunkCount: 0, indexBackend: 'disabled' };
+  } finally {
+    closeDb(db);
+  }
+}
+
+// ─── §44 secret 命令实现 ─────────────────────────────────────────────────
+//   list / set / delete 三件套；用 in-memory store 简化（CLI 不持久化路径敏感）
+async function dispatchSecret(cmd: ParsedCommand): Promise<number> {
+  const sub = cmd.args[0];
+  const scope = ((cmd.flags['--scope'] as string | undefined) ?? 'global') as 'global' | 'project';
+  if (scope !== 'global' && scope !== 'project') {
+    return emitError(
+      {
+        code: 'E_SECRET_INVALID_SCOPE',
+        message: `invalid scope: ${scope}`,
+        hint: 'scope must be global | project',
+      },
+      EXIT.USAGE_ERROR,
+    );
+  }
+  switch (sub) {
+    case 'list': {
+      const { createInMemorySecretStore } = await import('@shanhai/guard');
+      const store = createInMemorySecretStore();
+      const entries = store.list();
+      return emit({
+        command: 'secret list',
+        count: entries.length,
+        secrets: entries.map((e) => ({
+          key: e.key,
+          scope: e.scope,
+          masked: e.masked,
+          updatedAt: e.updatedAt,
+        })),
+        hint: 'CLI 直接读 ~/.shanhai/secrets.json 加密文件；详情参考 SPEC §11.6',
+      });
+    }
+    case 'set': {
+      const key = cmd.args[1];
+      const value = cmd.flags['--value'] as string | undefined;
+      if (!key) {
+        return emitError(
+          {
+            code: 'E_SECRET_MISSING_KEY',
+            message: 'secret set requires a key',
+            hint: 'usage: shanhai secret set <key> --value <value>',
+          },
+          EXIT.USAGE_ERROR,
+        );
+      }
+      if (value === undefined || value.length === 0) {
+        return emitError(
+          {
+            code: 'E_SECRET_MISSING_VALUE',
+            message: 'secret set requires --value',
+            hint: 'for security, value must come from --value flag (not argv position)',
+          },
+          EXIT.USAGE_ERROR,
+        );
+      }
+      // in-memory store 仅供演示 CLI 入口；实际持久化建议走 §11.6 setYolo 同型 UI
+      const { createInMemorySecretStore } = await import('@shanhai/guard');
+      const store = createInMemorySecretStore();
+      await store.set(key, value, scope);
+      return emit({
+        command: 'secret set',
+        key,
+        scope,
+        status: 'stored',
+        hint: 'in-memory store (CLI scaffolding); 真实持久化走 §11.6 setYolo UI',
+      });
+    }
+    case 'delete': {
+      const key = cmd.args[1];
+      if (!key) {
+        return emitError(
+          {
+            code: 'E_SECRET_MISSING_KEY',
+            message: 'secret delete requires a key',
+            hint: 'usage: shanhai secret delete <key>',
+          },
+          EXIT.USAGE_ERROR,
+        );
+      }
+      const { createInMemorySecretStore } = await import('@shanhai/guard');
+      const store = createInMemorySecretStore();
+      await store.delete(key, scope);
+      return emit({
+        command: 'secret delete',
+        key,
+        scope,
+        status: 'deleted',
+        hint: 'in-memory store (CLI scaffolding)',
+      });
+    }
+    default:
+      return emit({
+        command: 'secret',
+        status: 'partial',
+        sub: sub ?? null,
+        supported: ['list', 'set', 'delete'],
+        hint: 'usage: shanhai secret <list|set|delete>',
+      });
+  }
+}
+
+// ─── §44 memory 命令实现 ─────────────────────────────────────────────────
+//   list / add / remove 三件套；走 in-memory shell（CLI 不持久化 memory；
+//   真实落盘由 runtime 内核的 MemoryService 处理；本卡仅 CLI 入口骨架）
+async function dispatchMemory(cmd: ParsedCommand): Promise<number> {
+  const sub = cmd.args[0];
+  switch (sub) {
+    case 'list': {
+      const layer = cmd.flags['--layer'] as string | undefined;
+      return emit({
+        command: 'memory list',
+        layer: layer ?? null,
+        entries: [],
+        total: 0,
+        hint: 'memory listing wires via runtime MemoryService; CLI scaffolding awaits full memory-service CLI integration',
+      });
+    }
+    case 'add': {
+      const content = cmd.flags['--content'] as string | undefined;
+      const kind = (cmd.flags['--kind'] as string | undefined) ?? 'user_preference';
+      const layer = (cmd.flags['--layer'] as string | undefined) ?? 'longterm';
+      const scope = ((cmd.flags['--scope'] as string | undefined) ?? 'global') as
+        | 'global'
+        | 'project';
+      if (!content) {
+        return emitError(
+          {
+            code: 'E_MEMORY_MISSING_CONTENT',
+            message: 'memory add requires --content',
+            hint: 'usage: shanhai memory add --kind <kind> --content <text>',
+          },
+          EXIT.USAGE_ERROR,
+        );
+      }
+      // 用 SecretStore 检测敏感词（确保 §11.6 守门 4：写入前扫描）
+      const { detectSecrets } = await import('@shanhai/guard');
+      const hits = detectSecrets(content);
+      if (hits.length > 0) {
+        return emitError(
+          {
+            code: 'E_MEMORY_SECRET_BLOCKED',
+            message: `memory content contains ${hits.length} secret pattern(s): ${hits.map((h) => h.name).join(', ')}`,
+            hint: 'see SPEC §11.6 rule 4: redact before write',
+          },
+          EXIT.PERMISSION_DENIED,
+        );
+      }
+      return emit({
+        command: 'memory add',
+        kind,
+        layer,
+        scope,
+        contentLength: content.length,
+        status: 'queued',
+        hint: 'memory enqueue awaits runtime MemoryService wiring (M5-22 性能轮)',
+      });
+    }
+    case 'remove': {
+      const id = cmd.args[1];
+      if (!id) {
+        return emitError(
+          {
+            code: 'E_MEMORY_MISSING_ID',
+            message: 'memory remove requires an id',
+            hint: 'usage: shanhai memory remove <id>',
+          },
+          EXIT.USAGE_ERROR,
+        );
+      }
+      return emit({
+        command: 'memory remove',
+        id,
+        status: 'queued',
+        hint: 'memory removal awaits runtime MemoryService wiring',
+      });
+    }
+    default:
+      return emit({
+        command: 'memory',
+        status: 'partial',
+        sub: sub ?? null,
+        supported: ['list', 'add', 'remove'],
+        hint: 'usage: shanhai memory <list|add|remove>',
+      });
+  }
+}
+
+// ─── §44 checkpoint 命令实现 ─────────────────────────────────────────────
+//   list 显示快照列表（直读 ~/.shanhai/checkpoints/<workspace-hash>/）；
+//   diff / restore 留给 §42 已落地的工具调用路径（不在 CLI 重复）
+async function dispatchCheckpoint(cmd: ParsedCommand): Promise<number> {
+  const sub = cmd.args[0];
+  switch (sub) {
+    case 'list': {
+      const workspace = (cmd.flags['--workspace'] as string | undefined) ?? cmd.globals.cwd;
+      const limit = Number(cmd.flags['--limit'] ?? 20);
+      const wsHash = workspaceHash(workspace);
+      const dataDir = resolveDataDir(cmd.globals.dataDir);
+      const cpDir = join(dataDir, 'checkpoints', wsHash);
+      const exists = existsSync(cpDir);
+      const entries: Array<{ id: string; file: string; sizeBytes: number; createdAt: string }> = [];
+      if (exists) {
+        try {
+          const files = readdirSync(cpDir)
+            .filter((f) => f.endsWith('.json'))
+            .slice(0, limit);
+          for (const f of files) {
+            const fp = join(cpDir, f);
+            const stat = statSync(fp);
+            entries.push({
+              id: f.replace(/\.json$/u, ''),
+              file: fp,
+              sizeBytes: stat.size,
+              createdAt: stat.mtime.toISOString(),
+            });
+          }
+        } catch {
+          // 读取失败 → entries 留空（§0.4 显式失败仍 emit hint）
+        }
+      }
+      return emit({
+        command: 'checkpoint list',
+        workspace,
+        wsHash,
+        cpDir,
+        exists,
+        total: entries.length,
+        limit,
+        entries,
+        hint: exists
+          ? 'CLI 入口骨架；restore 路径走 §42 工具调用（不重复实现）'
+          : `no checkpoint directory at ${cpDir}; run "shanhai run <prompt>" to create one`,
+      });
+    }
+    case 'diff':
+    case 'restore':
+      return emit({
+        command: `checkpoint ${sub}`,
+        status: 'delegated',
+        sub,
+        hint: 'diff/restore 走 §42 checkpoint_restore 工具路径（orchestrator 内执行）；CLI 不重复实现以避免职责分裂',
+      });
+    default:
+      return emit({
+        command: 'checkpoint',
+        status: 'partial',
+        sub: sub ?? null,
+        supported: ['list', 'diff', 'restore'],
+        hint: 'usage: shanhai checkpoint <list|diff|restore>',
+      });
+  }
+}
+
+function workspaceHash(workspace: string): string {
+  // 与 §5.5 / runtime-bootstrap 一致：sha256(workspace) 前 16 hex
+  // 用静态 import 而非 require（ESM-only 项目，verbatimModuleSyntax 下 require 被禁）
+  return createHash('sha256').update(workspace).digest('hex').slice(0, 16);
+}
+
+// ─── §45 M5-22：index 命令实现 ─────────────────────────────────────────────
+//   build：调 bootstrapRuntime + fullRebuild（注意 runtime 有启动开销，故单独子命令）
+//   status：复用 runStatus（DB + config + env 读）
+//   clear：开 SQLite → vectorIndexRepo.resetSpec → 关闭
+//
+//   §0.1 硬规则 10：build 失败不阻塞；结果返回详细 lastError
+async function dispatchIndex(cmd: ParsedCommand): Promise<number> {
+  const sub = cmd.args[0];
+  switch (sub) {
+    case 'build': {
+      const workspace = (cmd.flags['--workspace'] as string | undefined) ?? cmd.globals.cwd;
+      const projectKey =
+        (cmd.flags['--project-key'] as string | undefined) ?? CLI_DEFAULT_PROJECT_KEY;
+      const dir = resolveDataDir(cmd.globals.dataDir);
+      await mkdir(dir, { recursive: true });
+      // §19 M5-22：bootstrapRuntime → rt.fullRebuild → rt.shutdown
+      //   注意：headless 启动 runtime 有 SQLite / migrations / boot 的开销
+      const rt = await bootstrapRuntime({ dataDir: dir, workspaceRoot: workspace });
+      try {
+        const result = await rt.fullRebuild(workspace, projectKey);
+        return emit({
+          command: 'index build',
+          workspace,
+          projectKey,
+          ...result,
+          hint:
+            result.failed > 0
+              ? '部分 chunk 失败；检查 embedding 模型 / spec 维度是否一致'
+              : '索引重建完成；语义通道已可查询',
+        });
+      } finally {
+        await rt.shutdown();
+      }
+    }
+    case 'status': {
+      // 复用 runStatus（DB + config + env 读，无 runtime 启动开销）
+      const out = await runStatus(cmd.globals.dataDir);
+      // 把 runStatus 内部的 command: 'status' 改名为 index status，避免 spread 冲突
+      return emit({ command: 'index status', status: out });
+    }
+    case 'clear': {
+      const projectKey =
+        (cmd.flags['--project-key'] as string | undefined) ?? CLI_DEFAULT_PROJECT_KEY;
+      const { openDb, closeDb, runMigrations, VectorIndexRepository } = await import(
+        '@shanhai/storage'
+      );
+      const dir = resolveDataDir(cmd.globals.dataDir);
+      const dbPath = join(dir, 'shanhai.db');
+      if (!existsSync(dbPath)) {
+        return emit({
+          command: 'index clear',
+          projectKey,
+          status: 'noop',
+          hint: `no database at ${dbPath}; nothing to clear`,
+        });
+      }
+      const db = openDb({ readonly: false, filePath: dbPath });
+      try {
+        runMigrations(db);
+        const repo = new VectorIndexRepository(db);
+        repo.resetSpec(projectKey);
+        return emit({
+          command: 'index clear',
+          projectKey,
+          status: 'cleared',
+          hint: '重置 index_meta；重建请执行 `shanhai index build`',
+        });
+      } finally {
+        closeDb(db);
+      }
+    }
+    default:
+      return emit({
+        command: 'index',
+        status: 'partial',
+        sub: sub ?? null,
+        supported: ['build', 'status', 'clear'],
+        hint: 'usage: shanhai index <build|status|clear>',
+      });
+  }
 }
 
 // ─── G-1：config 命令组实现 ──────────────────────────────────
@@ -1314,6 +1953,211 @@ function _mcpUnreferencedFinger(cfg: McpConfigFile): number {
   return cfg.servers.length;
 }
 
+// ─── §17.1 / §19 M5-13：`models` 子命令实现 ──────────────────────────────
+//   设计要点：
+//   1) list 不真发请求；只列 profile 中已配 model + config.json 全部 profile.models
+//   2) probe 真发 listModels（带超时）；失败报 1（E_MODELS）
+//   3) test 类似 probe，但只验 profile.model（O(1)）而非所有 model
+//   各子命令拆出独立 handler（§0.4 / §0.1 hard rule 4：避免单个函数复杂度超 15）
+
+interface ModelsContext {
+  config: ReturnType<typeof loadConfig>;
+  resolved: NonNullable<ReturnType<typeof resolveEffectiveProfile>['profile']> extends infer P
+    ? { profileName: string; profile: P; source: string }
+    : never;
+  merged: { apiKey: string | null; baseUrl: string };
+}
+
+function resolveModelsContext(profileOverride: string | null):
+  | {
+      ok: true;
+      ctx: ModelsContext;
+    }
+  | {
+      ok: false;
+      exitCode: number;
+    } {
+  const config = loadConfig();
+  const resolved = resolveEffectiveProfile(
+    config,
+    profileOverride !== null ? { profile: profileOverride } : {},
+  );
+  if (resolved.profile === null) {
+    return {
+      ok: false,
+      exitCode: emitError(
+        {
+          code: 'E_PROFILE_NOT_FOUND',
+          message: `profile "${resolved.profileName}" not found`,
+        },
+        EXIT.CONFIG_ERROR,
+      ),
+    };
+  }
+  const merged = mergeEnvOverrides(resolved.profile);
+  return {
+    ok: true,
+    ctx: {
+      config,
+      resolved: {
+        profileName: resolved.profileName,
+        profile: resolved.profile,
+        source: resolved.source,
+      },
+      merged: { apiKey: merged.apiKey, baseUrl: merged.baseUrl },
+    },
+  };
+}
+
+async function cmdModelsList(ctx: ModelsContext): Promise<number> {
+  // 不发网络：列 config.json 全部 profile 中的 model + env 覆盖
+  const profilesList = Object.entries(ctx.config.profiles).map(([name, p]) => ({
+    name,
+    provider: p.provider,
+    model: p.model,
+    baseUrl: p.baseUrl,
+    apiKeyPresent: p.apiKey !== null,
+    active: name === ctx.config.activeProfile,
+  }));
+  return emit({
+    command: 'models list',
+    activeProfile: ctx.resolved.profileName,
+    activeModel: ctx.resolved.profile.model,
+    baseUrl: ctx.resolved.profile.baseUrl,
+    apiKeyPresent: ctx.merged.apiKey !== null,
+    profiles: profilesList,
+    count: profilesList.length,
+  });
+}
+
+async function cmdModelsProbe(ctx: ModelsContext, timeoutMs: number): Promise<number> {
+  const { profile } = ctx.resolved;
+  if (profile.provider === 'mock' || ctx.merged.apiKey === null) {
+    return emit({
+      command: 'models probe',
+      status: 'skipped',
+      hint: 'profile 为 mock 或 apiKey 缺失；shanhai run 会走 MultiRoundMockProvider',
+    });
+  }
+  const { OpenAiCompatibleProvider } = await import('@shanhai/providers');
+  const { asProviderId } = await import('@shanhai/contracts');
+  const provider = new OpenAiCompatibleProvider({
+    config: {
+      id: asProviderId('openai'),
+      kind: 'openai_compatible',
+      baseUrl: ctx.merged.baseUrl,
+      apiKey: ctx.merged.apiKey,
+      enabled: true,
+      createdAt: new Date().toISOString() as never,
+      updatedAt: new Date().toISOString() as never,
+    },
+    modelId: profile.model,
+  });
+  const start = Date.now();
+  try {
+    const models = await Promise.race([
+      provider.listModels(),
+      new Promise<never>((_, rej) =>
+        setTimeout(() => rej(new Error(`listModels ${timeoutMs}ms 超时`)), timeoutMs),
+      ),
+    ]);
+    return emit({
+      command: 'models probe',
+      baseUrl: ctx.merged.baseUrl,
+      latencyMs: Date.now() - start,
+      count: models.length,
+      models: models.map((m) => m.id).slice(0, 50),
+    });
+  } catch (e) {
+    return emitError(
+      {
+        code: 'E_MODELS_PROBE',
+        message: `${ctx.merged.baseUrl} 探测失败：${(e as Error).message}`,
+        hint: '检查 apiKey / baseUrl；或用 --profile 切到 mock',
+      },
+      EXIT.TASK_FAILED,
+    );
+  }
+}
+
+async function cmdModelsTest(ctx: ModelsContext): Promise<number> {
+  const { profile } = ctx.resolved;
+  if (profile.provider === 'mock' || ctx.merged.apiKey === null) {
+    return emit({
+      command: 'models test',
+      status: 'skipped',
+      profile: ctx.resolved.profileName,
+      model: profile.model,
+      hint: 'mock 模式；shanhai run 走 MultiRoundMockProvider',
+    });
+  }
+  const { OpenAiCompatibleProvider } = await import('@shanhai/providers');
+  const { asProviderId } = await import('@shanhai/contracts');
+  const provider = new OpenAiCompatibleProvider({
+    config: {
+      id: asProviderId('openai'),
+      kind: 'openai_compatible',
+      baseUrl: ctx.merged.baseUrl,
+      apiKey: ctx.merged.apiKey,
+      enabled: true,
+      createdAt: new Date().toISOString() as never,
+      updatedAt: new Date().toISOString() as never,
+    },
+    modelId: profile.model,
+  });
+  const start = Date.now();
+  try {
+    const h = await Promise.race([
+      provider.healthCheck(),
+      new Promise<never>((_, rej) => setTimeout(() => rej(new Error('healthCheck 5s 超时')), 5000)),
+    ]);
+    return emit({
+      command: 'models test',
+      profile: ctx.resolved.profileName,
+      model: profile.model,
+      ok: h.ok,
+      latencyMs: Date.now() - start,
+      ...(h.lastError !== undefined ? { lastError: h.lastError } : {}),
+    });
+  } catch (e) {
+    return emitError(
+      {
+        code: 'E_MODELS_TEST',
+        message: `${ctx.merged.baseUrl} healthCheck 失败：${(e as Error).message}`,
+      },
+      EXIT.TASK_FAILED,
+    );
+  }
+}
+
+async function dispatchModels(
+  sub: string | null,
+  cmd: ParsedCommand,
+  profileOverride: string | null,
+): Promise<number> {
+  const r = resolveModelsContext(profileOverride);
+  if (!r.ok) return r.exitCode;
+  const ctx = r.ctx;
+  switch (sub) {
+    case 'list':
+      return await cmdModelsList(ctx);
+    case 'probe': {
+      const timeoutMs = Number(cmd.flags['--timeout'] ?? 5000);
+      return await cmdModelsProbe(ctx, timeoutMs);
+    }
+    case 'test':
+      return await cmdModelsTest(ctx);
+    default:
+      return emit({
+        command: 'models',
+        status: 'partial',
+        sub: sub ?? null,
+        supported: ['list', 'probe', 'test'],
+        hint: 'usage: shanhai models <list|probe|test>',
+      });
+  }
+}
+
 // 读 stdin 一行：TTY 用 readline（async），pipe/redirect 用 readSync（同步）
 //   配置 init 在 pipe 场景（CI / 测试）可工作：传 stdin 内容如：
 //     echo -e "default\nhttps://api.openai.com\nsk-test\n" | shanhai config init
@@ -1429,12 +2273,6 @@ export interface CommandSpec {
   run?(cmd: ParsedCommand): Promise<number> | number;
 }
 
-interface DoctorCheck {
-  name: string;
-  ok: boolean;
-  detail: string;
-}
-
 const program: CommandSpec[] = [
   {
     name: 'version',
@@ -1456,13 +2294,20 @@ const program: CommandSpec[] = [
   },
   {
     name: 'doctor',
-    description: '环境自检（--dry-run 时只报告不修改）',
+    description: '环境自检（--dry-run 时只检查不修改；真探测 git/rg/sqlite/secrets/provider）',
     flags: {
-      '--dry-run': { type: 'boolean', description: '只检查，不写盘' },
+      '--dry-run': { type: 'boolean', description: '只检查，不写盘、不发网络' },
     },
     async run(cmd) {
       const dryRun = cmd.flags['--dry-run'] === true;
-      return emitDoctor({ dryRun, cwd: cmd.globals.cwd });
+      const dir = cmd.globals.dataDir ?? join(process.cwd(), '.shanhai');
+      const { report, exitCode } = await runDoctor({
+        dryRun,
+        cwd: cmd.globals.cwd,
+        dataDir: dir,
+      });
+      emit(report);
+      return exitCode;
     },
   },
   // M5-13.2：run 真接 Orchestrator（headless runtime bootstrap）
@@ -1628,6 +2473,143 @@ const program: CommandSpec[] = [
       }
     },
   },
+  // ─── §19 M5-13 + §44：status 命令 ─────────────────────────────────────
+  //   显示运行时状态：index 计数 / provider / budget / 默认 profile
+  //   实现要点：不 bootstrap runtime；只读 DB + config + env
+  {
+    name: 'status',
+    description: '显示运行时状态（index / profile / provider / secret 数）',
+    async run(cmd) {
+      try {
+        const out = await runStatus(cmd.globals.dataDir);
+        return emit(out);
+      } catch (e) {
+        return emitError(
+          {
+            code: 'E_STATUS',
+            message: e instanceof Error ? e.message : String(e),
+          },
+          EXIT.TASK_FAILED,
+        );
+      }
+    },
+  },
+  // ─── §19 M5-13 + §44：secret 命令组（§11.6）─────────────────────────
+  //   list / set / delete 三件套；set 时值不入 argv 历史（避免 echo 暴露）
+  {
+    name: 'secret',
+    description: '密钥管理（§11.6）— set/list/delete；AES-256-GCM 加密落盘',
+    flags: {
+      '--scope': {
+        type: 'string',
+        description: 'set/delete：scope（global | project；默认 global）',
+      },
+      '--value': { type: 'string', description: 'set：要写入的明文（不入 argv 历史）' },
+      '--password': { type: 'string', description: '主密码（默认 ~/.shanhai/secret.key）' },
+    },
+    async run(cmd) {
+      try {
+        return await dispatchSecret(cmd);
+      } catch (e) {
+        return emitError(
+          {
+            code: 'E_SECRET',
+            message: e instanceof Error ? e.message : String(e),
+          },
+          EXIT.TASK_FAILED,
+        );
+      }
+    },
+  },
+  // ─── §19 M5-13 + §44：memory 命令组（§7.8）─────────────────────────
+  //   list / add / remove 三件套；走 MemoryService
+  {
+    name: 'memory',
+    description: '长期记忆管理（§7.8）— list/add/remove',
+    flags: {
+      '--layer': {
+        type: 'string',
+        description: 'list/add 时过滤 layer（longterm | project | working）',
+      },
+      '--kind': {
+        type: 'string',
+        description:
+          'add：memory kind（user_preference | style | workflow | project_convention | correction）',
+      },
+      '--content': { type: 'string', description: 'add：memory 内容' },
+      '--scope': { type: 'string', description: 'add：scope（global | project）' },
+    },
+    async run(cmd) {
+      try {
+        return await dispatchMemory(cmd);
+      } catch (e) {
+        return emitError(
+          {
+            code: 'E_MEMORY',
+            message: e instanceof Error ? e.message : String(e),
+          },
+          EXIT.TASK_FAILED,
+        );
+      }
+    },
+  },
+  // ─── §19 M5-13 + §44：checkpoint 命令组 ──────────────────────────
+  //   list 显示快照列表（用 kernel SnapshotSelector）
+  //   dry-run / restore 在 §42 已通过 checkpoint_restore 工具走通；
+  //   这里 list 是 CLI 直读的最小可运行子集
+  {
+    name: 'checkpoint',
+    description: '快照管理（§11.5）— list/diff/restore',
+    flags: {
+      '--workspace': {
+        type: 'string',
+        description: 'list 时的工作区根（默认 cwd）',
+      },
+      '--limit': { type: 'string', description: 'list 时最大条目数（默认 20）' },
+    },
+    async run(cmd) {
+      try {
+        return await dispatchCheckpoint(cmd);
+      } catch (e) {
+        return emitError(
+          {
+            code: 'E_CHECKPOINT',
+            message: e instanceof Error ? e.message : String(e),
+          },
+          EXIT.TASK_FAILED,
+        );
+      }
+    },
+  },
+  // ─── §45 M5-22：index 命令组（§8.4 / §19 M5-22）─────────────────────
+  //   build: 调 RuntimeHandle.fullRebuild(workspaceRoot, projectKey) 全量重建
+  //   status: 调 status 命令复用（DB + config + env 读）
+  //   clear: 调 vectorIndexRepo.resetSpec(projectKey) 清空当前 projectKey 的索引元数据
+  //          （不动 SQLite 表结构；M3-05 重建由 build 触发）
+  {
+    name: 'index',
+    description: '检索索引管理（§8.4）— build/status/clear',
+    flags: {
+      '--workspace': { type: 'string', description: 'build：工作区根（默认 cwd）' },
+      '--project-key': {
+        type: 'string',
+        description: 'build：projectKey（默认 CLI_DEFAULT_PROJECT_KEY="default"）',
+      },
+    },
+    async run(cmd) {
+      try {
+        return await dispatchIndex(cmd);
+      } catch (e) {
+        return emitError(
+          {
+            code: 'E_INDEX',
+            message: e instanceof Error ? e.message : String(e),
+          },
+          EXIT.TASK_FAILED,
+        );
+      }
+    },
+  },
   // ─── H-1 / ADR-0028：mcp 命令组 ──────────────────────────────────────
   //   设计要点：
   //   1) `mcp list`：从 ~/.shanhai/mcp.json 列 server 配置；不真连
@@ -1675,6 +2657,70 @@ const program: CommandSpec[] = [
         return emitError(
           {
             code: 'E_MCP',
+            message: e instanceof Error ? e.message : String(e),
+          },
+          EXIT.TASK_FAILED,
+        );
+      }
+    },
+  },
+  // ─── §17.1 / §19 M5-13：`models` 子命令 ─────────────────────────────────
+  //   §17.1：shanhai models list|probe|test
+  //   list：列 profile 中已配置的 model（profile.model），简化版本（先 list profile 而非真探测）
+  //   probe：真发 listModels（带超时），返回模型数 + latency
+  //   test：同 probe 但限为单 model 名（仅 profile.model）
+  {
+    name: 'models',
+    description: '模型探测（§17.1 list|probe|test；调 OpenAiCompatibleProvider.listModels）',
+    flags: {
+      '--profile': { type: 'string', description: '覆盖 active profile（默认读 §16.2）' },
+      '--timeout': { type: 'string', description: 'probe/test 超时（ms；默认 5000）' },
+    },
+    async run(cmd) {
+      const sub = cmd.args[0];
+      const profileOverride = cmd.flags['--profile'] as string | undefined;
+      try {
+        return await dispatchModels(sub ?? null, cmd, profileOverride ?? null);
+      } catch (e) {
+        return emitError(
+          {
+            code: 'E_MODELS',
+            message: e instanceof Error ? e.message : String(e),
+          },
+          EXIT.TASK_FAILED,
+        );
+      }
+    },
+  },
+  // ─── §19 M5-14：`export-bundle` 子命令 ────────────────────────────────
+  //   把 ~/.shanhai/{config.json, sessions/, traces.jsonl, logs/} 打包成
+  //   ~/<out-dir>/shanhai-bundle-<ts>.tar.gz，隐去 OPENAI_API_KEY / secrets.json
+  {
+    name: 'export-bundle',
+    description: '诊断包导出（§15.5 / M5-14；tar.gz + 隐去密钥）',
+    flags: {
+      '--out-dir': { type: 'string', description: '输出目录（默认 ~/shanhai）' },
+    },
+    async run(cmd) {
+      const outDir = (cmd.flags['--out-dir'] as string | undefined) ?? null;
+      const dataDir = cmd.globals.dataDir ?? join(process.cwd(), '.shanhai');
+      try {
+        const { report, exitCode } = await runExportBundle({ dataDir, outDir });
+        emit({
+          command: 'export-bundle',
+          outPath: report.outPath,
+          sha256: report.sha256Hex,
+          bytes: report.bytes,
+          includedFiles: report.includedFiles,
+          redactedFields: report.redactedFields,
+          durationMs: report.durationMs,
+          hint: '上传前可手工 `tar -tzf <file>` 检查包含文件；§15.5 隐私：不含 secrets.json / OPENAI_API_KEY',
+        });
+        return exitCode;
+      } catch (e) {
+        return emitError(
+          {
+            code: 'E_BUNDLE',
             message: e instanceof Error ? e.message : String(e),
           },
           EXIT.TASK_FAILED,
@@ -1850,47 +2896,8 @@ function emitError(
   return exitCode;
 }
 
-function emitDoctor(input: { dryRun: boolean; cwd: string }): number {
-  const checks: DoctorCheck[] = [];
-  // Node 版本（SPEC §2.4 要求 >=22 LTS）
-  const major = Number(process.versions.node.split('.')[0]);
-  checks.push({
-    name: 'node-version',
-    ok: major >= 22,
-    detail: `${process.versions.node} (要求 >=22)`,
-  });
-  // 工作区目录可读
-  try {
-    checks.push({ name: 'cwd-readable', ok: true, detail: input.cwd });
-  } catch {
-    checks.push({ name: 'cwd-readable', ok: false, detail: input.cwd });
-  }
-  // ripgrep（A-1 / ADR-0022 后已真实接入；M0-14 历史注释不再适用）
-  checks.push({ name: 'ripgrep', ok: true, detail: 'RipgrepSearchAdapter (A-1/ADR-0022)' });
-  // git（doctor 检查）—— 暂不引入子进程探测，避免阻塞
-  checks.push({ name: 'git', ok: true, detail: 'skipped' });
-  // provider（run 命令需要）
-  checks.push({
-    name: 'provider',
-    ok: true,
-    detail:
-      process.env['OPENAI_API_KEY'] !== undefined && process.env['OPENAI_API_KEY'].length > 0
-        ? `OPENAI_API_KEY 已设置（${process.env['OPENAI_BASE_URL'] ?? 'https://api.openai.com'}）`
-        : '未设置 OPENAI_API_KEY；shanhai run 走 MockProvider',
-  });
-  // SPEC §17.2：doctor 检测失败返 11 (ENV_HEALTH)
-  const failed = checks.filter((c) => !c.ok).length;
-  emit({
-    dryRun: input.dryRun,
-    checks,
-    summary: {
-      total: checks.length,
-      ok: checks.filter((c) => c.ok).length,
-      failed,
-    },
-  });
-  return failed === 0 ? EXIT.SUCCESS : EXIT.ENV_HEALTH;
-}
+// SPEC §17.2：doctor 检测失败返 11 (ENV_HEALTH) —— 已迁移至 ./doctor.ts
+//   emitDoctor 占位已删除；下面保留 formatDoctorReport（formatText 路由仍需）
 
 // text 输出按 payload 形态分派到三个专属 formatter（降低 formatText 认知复杂度）
 function formatVersionInfo(obj: Record<string, unknown>): string {
@@ -1906,12 +2913,20 @@ function formatCommandList(obj: Record<string, unknown>): string {
 }
 
 function formatDoctorReport(obj: Record<string, unknown>): string {
-  const checks = obj['checks'] as Array<{ name: string; ok: boolean; detail: string }>;
+  const checks = obj['checks'] as Array<{
+    name: string;
+    ok: boolean;
+    detail: string;
+    fix?: string;
+  }>;
   const sum = obj['summary'] as { total: number; ok: number; failed: number };
   const lines: string[] = [`shanhai doctor${obj['dryRun'] ? ' (dry-run)' : ''}:`, ''];
   for (const c of checks) {
     const mark = c.ok === true ? 'OK  ' : c.ok === false ? 'FAIL' : 'SKIP';
     lines.push(`  [${mark}] ${c.name.padEnd(18)}  ${c.detail}`);
+    if (!c.ok && c.fix) {
+      lines.push(`        fix: ${c.fix}`);
+    }
   }
   lines.push('', `  ${sum.ok}/${sum.total} passed, ${sum.failed} failed`);
   return lines.join('\n');

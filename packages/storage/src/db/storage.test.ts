@@ -13,12 +13,14 @@ describe('storage / migrations', () => {
   it('openDb applies PRAGMAs and migration runs idempotently', () => {
     const db = openDb({ readonly: false, filePath: ':memory:' });
     const first = runMigrations(db);
-    expect(first).toBe(1);
-    expect(currentVersion(db)).toBe(1);
+    // M3-04 引入 migration 002（vector BLOB 降级路径）后，最高版本变 2；
+    //   测试只断言「至少跑过 migration 1」+「currentVersion 一致」以兼容后续增量。
+    expect(first).toBeGreaterThanOrEqual(1);
+    expect(currentVersion(db)).toBe(first);
 
     const second = runMigrations(db);
     expect(second).toBe(0);
-    expect(currentVersion(db)).toBe(1);
+    expect(currentVersion(db)).toBe(first);
 
     const tables = db
       .prepare<[], { name: string }>(

@@ -1,4 +1,4 @@
-// G-1 / ADR-0027：~/.shanhai/config.json 持久化层
+// G-1 / ADR-0027 + M5-19：~/.shanhai/config.json 持久化层
 //   设计要点：
 //   1) 路径约定：默认放 $HOME/.shanhai/config.json；环境变量 SHANHAI_CONFIG_PATH 可覆盖
 //   2) 多 profile 支持（activeProfile + profiles 字典），便于切换 provider / 模型
@@ -6,6 +6,9 @@
 //   4) env 变量永远覆盖 config：OPENAI_API_KEY / OPENAI_BASE_URL / OPENAI_MODEL / SHANHAI_PROFILE
 //      （与 §17.1 "CLI 行为以 SHANHAI_* env 为权威" 思路一致）
 //   5) config init 写入时 prompt 用户输入 API key；config show 时脱敏输出
+//   6) M5-19：profile 可选 dailyCostUsdCap / monthlyCostUsdCap（§19 M5-19 + §16.2）；
+//      env SHANHAI_DAILY_CAP_USD / SHANHAI_MONTHLY_CAP_USD 覆盖优先级与其它 env 同型
+//   7) M3 schema 升级留 SERVER-AUTOMATION 通道：把 caps 字段加 ProfileConfig 是 v1.45 → 1
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -15,6 +18,12 @@ export const CONFIG_VERSION = 1 as const;
 
 export type ProviderKind = 'openai_compatible' | 'mock';
 
+// ─── M5-19：USD cap 字段类型 ─────────────────────────
+//   null 表示不限制（不发起 cap 决策）
+//   0   表示「立即封禁」（任何 run 都会被拒；调试用）
+//   >0  表示真实美元数；Orchestrator 比较 used >= cap 拒 run（§16.2 / §17.2）
+type UsdAmount = number | null;
+
 export interface ProfileConfig {
   provider: ProviderKind;
   baseUrl: string;
@@ -22,6 +31,9 @@ export interface ProfileConfig {
   model: string;
   // 可选：覆盖 dataDir（默认 ~/.shanhai）
   dataDir?: string | null;
+  // M5-19（§16.2 / §19 M5-19 全局费用熔断）：profile 级别 USD cap
+  dailyCostUsdCap?: UsdAmount;
+  monthlyCostUsdCap?: UsdAmount;
 }
 
 export interface ShanhaiConfig {
@@ -113,11 +125,45 @@ export function mergeEnvOverrides(profile: ProfileConfig): ProfileConfig {
   const apiKey = process.env['OPENAI_API_KEY'];
   const baseUrl = process.env['OPENAI_BASE_URL'];
   const model = process.env['OPENAI_MODEL'];
+  // M5-19：cap 也走 env 覆盖；`unset` 走 profile，`0 / 正数 / NaN / 字符串`走 normalizeUsdCap
+  const dailyEnv = readUsdEnv('SHANHAI_DAILY_CAP_USD');
+  const monthlyEnv = readUsdEnv('SHANHAI_MONTHLY_CAP_USD');
   return {
     ...profile,
     ...(apiKey !== undefined && apiKey.length > 0 ? { apiKey } : {}),
     ...(baseUrl !== undefined && baseUrl.length > 0 ? { baseUrl } : {}),
     ...(model !== undefined && model.length > 0 ? { model } : {}),
+    ...(dailyEnv !== undefined ? { dailyCostUsdCap: dailyEnv } : {}),
+    ...(monthlyEnv !== undefined ? { monthlyCostUsdCap: monthlyEnv } : {}),
+  };
+}
+
+// M5-19 helper：从 env 读 USD cap
+//   * unset → undefined（向 profile 回退）
+//   * 空字符串 → undefined（向 profile 回退；与 mergeEnvOverrides 其它字段同型）
+//   * 合法非负数（含 0）→ 该数字
+//   * 负数 → 0
+//   * 非法（"abc" / NaN 等）→ null（不限制；§0.4 兜底语义）
+function readUsdEnv(name: string): number | null | undefined {
+  const raw = process.env[name];
+  if (raw === undefined || raw.length === 0) return undefined;
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return null;
+  if (n < 0) return 0;
+  return n;
+}
+
+// M5-19 helper：从合并后的 profile 解析出最终 cap 值
+//   * 0 → 0（立即封禁，§16.2 调试用）
+//   * null / undefined → null（不限制；与 env unset 语义一致）
+//   * >0 → 该数字（接给 GlobalCostCap）
+export function resolveProfileCostCaps(profile: ProfileConfig): {
+  dailyCostUsdCap: number | null;
+  monthlyCostUsdCap: number | null;
+} {
+  return {
+    dailyCostUsdCap: profile.dailyCostUsdCap === undefined ? null : profile.dailyCostUsdCap,
+    monthlyCostUsdCap: profile.monthlyCostUsdCap === undefined ? null : profile.monthlyCostUsdCap,
   };
 }
 
@@ -166,7 +212,32 @@ function normalizeProfile(input: unknown): ProfileConfig {
   const apiKey = typeof obj.apiKey === 'string' && obj.apiKey.length > 0 ? obj.apiKey : null;
   const model = typeof obj.model === 'string' && obj.model.length > 0 ? obj.model : 'gpt-4o-mini';
   const dataDir = typeof obj.dataDir === 'string' && obj.dataDir.length > 0 ? obj.dataDir : null;
-  return { provider, baseUrl, apiKey, model, dataDir };
+  // M5-19：cap 字段严格校验（非数字/null → 不限制）；负数视为 0（立即封禁）；
+  //   非有限数（NaN/Infinity）按 §0.4 视为无效 → 不限制（与 §16.2 fallback 保守语义）
+  const dailyCostUsdCap = normalizeUsdCap(obj.dailyCostUsdCap);
+  const monthlyCostUsdCap = normalizeUsdCap(obj.monthlyCostUsdCap);
+  return {
+    provider,
+    baseUrl,
+    apiKey,
+    model,
+    dataDir,
+    ...(dailyCostUsdCap === null ? {} : { dailyCostUsdCap }),
+    ...(monthlyCostUsdCap === null ? {} : { monthlyCostUsdCap }),
+  };
+}
+
+// M5-19 helper：接受 JSON 解析后的任意输入，归一为 number | null
+//   * undefined / null → null（不限制）
+//   * 合法正数（含 0）→ 该数字
+//   * 负数 → 0（立即封禁）
+//   * 非法（string / NaN / Infinity）→ null（保守 §0.4 兜底）
+function normalizeUsdCap(raw: unknown): number | null {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw !== 'number') return null;
+  if (!Number.isFinite(raw)) return null;
+  if (raw < 0) return 0;
+  return raw;
 }
 
 // 脱敏输出 API key（保留最后 4 字符）
