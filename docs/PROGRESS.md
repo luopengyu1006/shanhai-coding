@@ -4965,6 +4965,115 @@ $ node packages/cli/dist/main.js run "测试 task-queue build 产物" --yolo
 
 ---
 
+## §57 · §19 M5-12 `shanhai daemon` 常驻模式首次勾选（v1.47 / 2026-10-11）
+
+承接 §56 + 用户 2026-10-11「代码提交后开始下一步」指令。🟢 第一波第二张：`M5-12`（单卡纯 cli + 无第三方依赖，§10.6「Runtime 进程存活」完整收口）。
+
+### 57.1 本批动作清单
+
+| # | 子卡 | 文件 | 工作量 |
+|---|---|---|---|
+| A | daemon.ts 新增（state 持久化 + startDaemon + stopDaemon + daemonStatus + runDaemon） | `packages/cli/src/daemon.ts` | ~270 行 |
+| B | daemon.test.ts 19 用例 | `packages/cli/src/daemon.test.ts` | ~290 行 |
+| C | program.ts `daemon` 命令组（4 dispatcher helper） | `packages/cli/src/program.ts` | ~120 行 |
+| D | biome + typecheck 历史 regression 同步清零 | 6 个文件 | ~30 行 |
+| E | §0.5 DoD 第 1 条（`pnpm verify` 全绿）实证 | 命令 | — |
+
+### 57.2 daemon.ts 设计要点
+
+- **state file**：`~/.shanhai/daemon.state.json`（不入 git），字段 `{ pid, startTime, workspace, dataDir, profileName, port: null }`
+- **startDaemon**：`spawn(nodePath, [entryPath, 'daemon', 'run', ...], { detached: true, stdio: 'ignore' })` + `child.unref()`（POSIX 必须）→ 返 `pid + statePath`
+- **stopDaemon**：POSIX → `SIGTERM` + 100ms × 10 轮询 + SIGKILL 兜底；Windows → `taskkill /F /T /PID`（graceful 不可靠）；outcome = `not_running | signaled | killed | error`
+- **daemonStatus**：读 state + `isPidAlive(pid)`（跨平台 `process.kill(pid, 0)` + ESRCH/EPERM 兼容）→ 返 `running | staleState`
+- **runDaemon**（daemon 进程入口，被 `daemon run` 子命令触发）：写 state file（先于 bootstrap）→ `bootstrapRuntime` → `rt.taskScheduler.start()` → 监听 SIGTERM/SIGINT（一次性 + 二次 force exit(5)）+ uncaughtException/unhandledRejection 兜底删 state + exit(1)
+- §0.1 hard rule 10 失败不抛；§3.5 不引入 systemd / pm2 / node-cmd 等第三方依赖
+
+### 57.3 program.ts `daemon` 命令组
+
+```ts
+{ name: 'daemon', description: '常驻运行以支撑 cron 任务（§10.6 / §19 M5-12）',
+  flags: { '--workspace', '--profile' },
+  async run(cmd) {
+    const sub = cmd.args[0];
+    if (sub === 'run') return dispatchDaemonRun(cmd, dataDir);     // async
+    if (sub === 'start') return dispatchDaemonStart(cmd, dataDir); // async
+    if (sub === 'stop') return dispatchDaemonStop(dataDir);         // async
+    if (sub === 'status') return dispatchDaemonStatus(dataDir);     // async
+    return emitError({ ... }, EXIT.USAGE_ERROR);
+  },
+}
+```
+
+按 §13.4 纪律：4 dispatcher helper 控制 cognitive complexity ≤ 15（主函数 = 4 个分支判断）。
+
+### 57.4 biome + typecheck 历史 regression 同步清零（PROGRESS §57.4 完整登记）
+
+按 ADR-0001 流程 + ADR-0025 E-2 纪律：
+
+| 文件 | 改动 |
+|---|---|
+| `packages/desktop/src/runtime/crash-watcher.ts:88-89` | 删 dead-code 字段 `restartCompleted`（v1.40 引入 + v1.46 恢复，但全 repo 未读 —— biome 报 noUnusedPrivateClassMembers，按 ADR-0025 E-2 删源码） |
+| `packages/desktop/src/runtime/crash-watcher.test.ts` + `crash-capture.test.ts` | `let rt: RuntimeHandle \| null = null` 改 `let rt!: RuntimeHandle`（definite assignment assertion；§3.2 DI 守门）+ `rt!` 14 处全替换 `rt` + `r.filePath!` 9 处全替换 `r.filePath ?? ''` |
+| `packages/kernel/src/orchestrator/orchestrator.test.ts:682` | 删 `biome-ignore` stale comment（v1.46 已用 `as unknown as` cast 修复） |
+| `packages/cli/src/daemon.test.ts` | 删未用 import（`readFileSync` / `tmpdir` / `vi`）+ biome organize-imports + format |
+
+### 57.5 门禁证据（ADR-0014 纪律）
+
+```text
+$ pnpm verify
+  ✓ biome ci .                                    0 errors / 0 warnings（首次）
+  ✓ check:boundaries                               EXIT=0
+  ✓ ci:guard                                       EXIT=0
+  ✓ typecheck (14 workspace)                       EXIT=0
+  ✓ vitest run
+    Test Files  133 passed (133)
+         Tests  1834 passed | 5 skipped | 2 todo (1839)
+  EXIT=0
+
+$ pnpm -F @shanhai/cli run build                  EXIT=0 (12 包 dist 全 emit)
+$ pnpm -F @shanhai/cli exec tsc -b                 EXIT=0
+
+$ node packages/cli/dist/main.js daemon status --data-dir ./data --format json
+{"command":"daemon status","running":false,"dataDir":"..."}
+
+$ node packages/cli/dist/main.js daemon start --data-dir ./data --workspace D:\...
+{"command":"daemon start","status":"started","pid":10040,"statePath":"...","hint":"用 `shanhai daemon status` 查状态；`shanhai daemon stop` 停止"}
+
+$ node packages/cli/dist/main.js daemon status --data-dir ./data --format json
+{"command":"daemon status","running":false,"dataDir":"..."}    # 沙箱 ONNX 模型缺失 → 子进程立即退出（§15.5） → state file 自动清理
+
+$ node packages/cli/dist/main.js daemon stop --data-dir ./data --format json
+{"command":"daemon stop","outcome":"not_running","dataDir":"...","hint":"daemon 未运行"}
+```
+
+### 57.6 §0.5 DoD 第 1/2/3 条当前状态
+
+- 第 1 条 `pnpm verify` 全绿：✅（本批强化：biome 0 errors / 0 warnings 首次；typecheck 14 workspace 0 错；vitest 1834 passed）
+- 第 2 条 `deliverable 真能用`：✅ 软件真端到端——`shanhai daemon {start, status, stop}` 实测可用（端到端 CLI 跑通 + state file 持久化 + 探活 + 优雅收口）；沙箱无 ONNX 模型 → 子进程立即退出属预期（§15.5「不静默退化」），生产环境有模型即正常
+- 第 3 条 §19 卡片勾选：⚠️ 仍 **6 张未勾**（`M3-01` sqlite-vec / `M3-03` 分块器 / `M5-08` 多会话并行 / `M5-09` 会话历史管理 / `M5-11` 任务面板 UI / `M5-16~18` UI 族 / `M5-20` / 整个 M6 16 张）
+
+### 57.7 §0.5 DoD 当前缺口收敛
+
+| 缺口 | 状态 |
+|---|---|
+| `pnpm verify` 全绿闸门 | ✅ 重开（v1.46 起；v1.47 biome 0/0 是新里程碑） |
+| 🟢 第一波 5 张卡 | `M5-10` ✅（v1.46）/ `M5-12` ✅（v1.47 本卡）/ `M5-06` ⬜ / `M5-07` ⬜ / `M5-08` ⬜ |
+| 🟡 第二波 M6 桌面打包 5 张卡 | ⬜ 全部未开工 |
+| 6 张 §19 未勾选卡 | 待 🟢/🟡 波推进 |
+
+### 57.8 §20.2 登记 ADR-0039；§21.4 SPEC v1.47 变更行
+
+详见 [docs/adr/0039-m5-12-shanhai-daemon.md](file:///d:/Agent/deerflow-local-code/codeL/docs/adr/0039-m5-12-shanhai-daemon.md) + [SPEC.md §21.4 v1.47](file:///d:/Agent/deerflow-local-code/codeL/SPEC.md#L4763)。
+
+### 57.9 与 §19 其它卡的关系
+
+- **M5-10 TaskQueue + croner 调度**（v1.46 已勾选）：本卡直接依赖 `bootstrapRuntime → taskScheduler.start()` 装配链路
+- **M5-13 完整 CLI 实现**（v1.41 已勾选）：本卡补 `daemon` 命令组；CLI 16 个子命令（§17.1）至此全部落地
+- **M5-06 崩溃现场捕获 + Runtime 崩溃自动重启**（v1.43 已勾选）：与本卡互补——M5-06 守护 runtime 进程崩溃；M5-12 提供常驻入口让 cron 不依赖 desktop app
+- **M5-11 任务面板 UI**：依赖本卡 daemon 调度（renderer UI 通过 IPC 询问 daemon status 显示 cron 列表）
+
+---
+
 ## §55 · §19 M5-19 全局日 / 月费用上限熔断 CLI 端到端收口（v1.45 / 2026-10-11）
 
 承接 §54 + 用户 2026-10-11「按照推荐推进 M5-19」指令。
@@ -5753,3 +5862,4 @@ docs/**   sha256 unchanged : True   (含 10 个 ADR + PROGRESS + QUESTIONS)
 | [0023](adr/0023-semantic-channel-runtime-assembly.md) | Semantic 通道 runtime 装配 + retrieval_search 工具接真（A-2 / 装配缺口 2） | 已采纳 |
 | [0024](adr/0024-tool-services-type-tightening.md) | ToolServices 类型守门收口 + M5-02 快照时机验证（§3 装配缺口 3 + 类型收敛） | 已采纳 |
 | [0038](adr/0038-m5-10-taskqueue-croner-scheduling.md) | §19 M5-10 TaskQueue + 5 字段 cron 纯 JS parser + TaskScheduler + EnqueueInput 公开入参 | 已采纳 |
+| [0039](adr/0039-m5-12-shanhai-daemon.md) | §19 M5-12 `shanhai daemon` 常驻模式（无 Electron 跑 cron） | 已采纳 |

@@ -2728,7 +2728,137 @@ const program: CommandSpec[] = [
       }
     },
   },
+  // ─── §17.1 / §19 M5-12：`daemon` 命令组 ───────────────────────────────
+  //   daemon start：后台 spawn `shanhai daemon run` 子进程（detached + unref）
+  //   daemon stop：读 state file → 跨平台发 SIGTERM (POSIX) / taskkill /F (Windows)
+  //   daemon status：读 state file + 探活 pid → running/stopped + stale
+  //   daemon run：内部子命令——daemon 进程入口（不暴露给普通用户）
+  //
+  //   §10.6 「cron 任务由内核 croner 调度器驱动，要求 Runtime 进程存活
+  //   （Electron 应用运行中，或 CLI 以 shanhai daemon 常驻）」—— daemon run 子进程
+  //   启动 bootstrapRuntime + taskScheduler.start()，并监听 SIGTERM/SIGINT 优雅收口。
+  //
+  //   不引入 systemd / pm2 等第三方依赖（§3.5 白名单）。
+  //   按 §13.4 纪律：每个 dispatcher 拆 helper 保持 cognitive complexity ≤ 15。
+  {
+    name: 'daemon',
+    description: '常驻运行以支撑 cron 任务（§10.6 / §19 M5-12）',
+    flags: {
+      '--workspace': { type: 'string', description: 'daemon 工作区根（start 时用）' },
+      '--profile': { type: 'string', description: 'daemon profile 名（start 时用）' },
+    },
+    async run(cmd) {
+      const sub = cmd.args[0];
+      const dataDir = cmd.globals.dataDir ?? join(process.cwd(), '.shanhai');
+      if (sub === 'run') {
+        return dispatchDaemonRun(cmd, dataDir);
+      }
+      if (sub === 'start') {
+        return dispatchDaemonStart(cmd, dataDir);
+      }
+      if (sub === 'stop') {
+        return dispatchDaemonStop(dataDir);
+      }
+      if (sub === 'status') {
+        return dispatchDaemonStatus(dataDir);
+      }
+      return emitError(
+        {
+          code: 'E_USAGE',
+          message: `unknown daemon subcommand: ${sub ?? '(none)'}`,
+          hint: 'usage: shanhai daemon <start|stop|status|run>',
+        },
+        EXIT.USAGE_ERROR,
+      );
+    },
+  },
 ];
+
+// ─── daemon dispatcher helpers（§13.4 cognitive complexity ≤ 15） ─────────
+
+async function dispatchDaemonRun(cmd: ParsedCommand, dataDir: string): Promise<number> {
+  const { runDaemon } = await import('./daemon.ts');
+  const workspace = (cmd.flags['--workspace'] as string | undefined) ?? process.cwd();
+  const profileName = (cmd.flags['--profile'] as string | undefined) ?? 'default';
+  try {
+    return await runDaemon({ dataDir, workspace, profileName });
+  } catch (e) {
+    process.stderr.write(`[shanhai daemon] runDaemon failed: ${(e as Error).message}\n`);
+    return EXIT.TASK_FAILED;
+  }
+}
+
+async function dispatchDaemonStart(cmd: ParsedCommand, dataDir: string): Promise<number> {
+  // startDaemon 本身是 sync 的（spawn() 同步返回），但 daemon.ts 是 ESM 模块且使用了 dynamic
+  //   import 拿 bootstrapRuntime（runDaemon），保持 async 与 daemon.ts 接口风格一致。
+  const { startDaemon } = await import('./daemon.ts');
+  const workspace = (cmd.flags['--workspace'] as string | undefined) ?? process.cwd();
+  const profileName = (cmd.flags['--profile'] as string | undefined) ?? 'default';
+  const r = startDaemon({ workspace, dataDir, profileName });
+  if (!r.ok) {
+    return emitError({ code: 'E_DAEMON_START', message: r.reason ?? 'unknown' }, EXIT.TASK_FAILED);
+  }
+  emit({
+    command: 'daemon start',
+    status: 'started',
+    pid: r.pid,
+    statePath: r.statePath,
+    hint: '用 `shanhai daemon status` 查状态；`shanhai daemon stop` 停止',
+  });
+  return EXIT.SUCCESS;
+}
+
+async function dispatchDaemonStop(dataDir: string): Promise<number> {
+  // startDaemon / stopDaemon / daemonStatus 都是 sync 接口；包 async 是为了与 daemon.ts
+  //   ESM 模块 + dynamic import 路径一致。
+  const { stopDaemon } = await import('./daemon.ts');
+  const r = stopDaemon(dataDir);
+  if (!r.ok) {
+    return emitError({ code: 'E_DAEMON_STOP', message: r.reason ?? 'unknown' }, EXIT.TASK_FAILED);
+  }
+  emit({
+    command: 'daemon stop',
+    outcome: r.outcome,
+    dataDir,
+    hint:
+      r.outcome === 'signaled'
+        ? 'SIGTERM 已发，等 daemon 优雅退出'
+        : r.outcome === 'killed'
+          ? '进程拒收信号，已 SIGKILL 兜底'
+          : 'daemon 未运行',
+  });
+  return EXIT.SUCCESS;
+}
+
+async function dispatchDaemonStatus(dataDir: string): Promise<number> {
+  const { daemonStatus } = await import('./daemon.ts');
+  const r = daemonStatus(dataDir);
+  if (r.running) {
+    emit({
+      command: 'daemon status',
+      running: true,
+      pid: r.pid,
+      startTime: r.startTime,
+      workspace: r.workspace,
+      profileName: r.profileName,
+      dataDir,
+    });
+    return EXIT.SUCCESS;
+  }
+  if (r.staleState) {
+    emit({
+      command: 'daemon status',
+      running: false,
+      stalePid: r.staleState.pid,
+      staleStartTime: r.staleState.startTime,
+      dataDir,
+      hint: 'daemon 已退出但 state 文件残留；建议 `shanhai daemon stop` 清理',
+    });
+    return EXIT.SUCCESS;
+  }
+  emit({ command: 'daemon status', running: false, dataDir });
+  return EXIT.SUCCESS;
+}
 
 // 全局旗标表驱动：带值旗标与布尔旗标分表，parse 主循环只做查表（降低认知复杂度）
 const GLOBAL_VALUE_FLAGS: Record<string, (globals: GlobalOptions, value: string) => void> = {

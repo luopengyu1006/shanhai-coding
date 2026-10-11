@@ -85,8 +85,6 @@ export class CrashWatcher {
     () => void
   > = new Map();
   private currentRuntime: RuntimeHandle | null = null;
-  /** 标记「本次重启已成功」——避免 cold-boot 也算作崩溃恢复 */
-  private restartCompleted = false;
   private stopped = false;
 
   constructor(opts: CrashWatcherOptions) {
@@ -99,7 +97,6 @@ export class CrashWatcher {
    */
   attach(runtime: RuntimeHandle): void {
     this.currentRuntime = runtime;
-    this.restartCompleted = false;
 
     const handle = (signal: 'uncaughtException' | 'unhandledRejection', error: unknown): void => {
       void this.handleCrash(signal, error);
@@ -116,7 +113,6 @@ export class CrashWatcher {
 
   /** 标记本次 runtime 冷启动成功（无崩溃）；用于重置计数。 */
   markColdStartSucceeded(): void {
-    this.restartCompleted = true;
     // §19 M5-06：成功冷启动 → 清零计数
     clearCount(this.opts.dataDir);
   }

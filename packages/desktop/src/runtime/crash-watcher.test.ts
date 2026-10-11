@@ -27,7 +27,7 @@ import type { RuntimeHandle } from './runtime-bootstrap.ts';
 import { bootstrapRuntime } from './runtime-bootstrap.ts';
 
 let dir = '';
-let rt: RuntimeHandle | null = null;
+let rt: RuntimeHandle;
 
 beforeEach(async () => {
   dir = join(
@@ -39,13 +39,10 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
-  if (rt) {
-    try {
-      await rt.shutdown();
-    } catch {
-      // ignore
-    }
-    rt = null;
+  try {
+    await rt.shutdown();
+  } catch {
+    // ignore
   }
   if (existsSync(dir)) rmSync(dir, { recursive: true, force: true });
 });
@@ -67,7 +64,7 @@ describe('CrashWatcher — §19 M5-06', () => {
 
   it('trigger uncaughtException → capture 落盘 + onEvent recovered', async () => {
     const w = new CrashWatcherClass({ dataDir: dir });
-    w.attach(rt!);
+    w.attach(rt);
     const collected = attachCollecting(w);
     await w.trigger('uncaughtException', new Error('synthetic'));
     w.detach();
@@ -89,7 +86,7 @@ describe('CrashWatcher — §19 M5-06', () => {
 
   it('连续 3 次崩溃 → 第 3 次 stop + 不再 emit recovered', async () => {
     const w = new CrashWatcherClass({ dataDir: dir });
-    w.attach(rt!);
+    w.attach(rt);
     const collected = attachCollecting(w);
 
     await w.trigger('uncaughtException', new Error('crash 1'));
@@ -107,7 +104,7 @@ describe('CrashWatcher — §19 M5-06', () => {
 
   it('stopped 后再触发 → noop（不重试）', async () => {
     const w = new CrashWatcherClass({ dataDir: dir });
-    w.attach(rt!);
+    w.attach(rt);
     const collected = attachCollecting(w);
 
     await w.trigger('uncaughtException', new Error('1'));
@@ -122,7 +119,7 @@ describe('CrashWatcher — §19 M5-06', () => {
 
   it('crash count 持久化在 <dataDir>/runtime.crash-count（重启后保留）', async () => {
     const w1 = new CrashWatcherClass({ dataDir: dir });
-    w1.attach(rt!);
+    w1.attach(rt);
     await w1.trigger('uncaughtException', new Error('crash 1'));
     w1.detach();
 
@@ -130,7 +127,7 @@ describe('CrashWatcher — §19 M5-06', () => {
 
     // 新 watcher 接着读 count（不重置）
     const w2 = new CrashWatcherClass({ dataDir: dir });
-    w2.attach(rt!);
+    w2.attach(rt);
     await w2.trigger('uncaughtException', new Error('crash 2'));
     w2.detach();
 
@@ -139,7 +136,7 @@ describe('CrashWatcher — §19 M5-06', () => {
 
   it('markColdStartSucceeded → 清零 count', async () => {
     const w = new CrashWatcherClass({ dataDir: dir });
-    w.attach(rt!);
+    w.attach(rt);
     await w.trigger('uncaughtException', new Error('x'));
     expect(CrashWatcherClass.readCount(dir)).toBe(1);
 
@@ -153,7 +150,7 @@ describe('CrashWatcher — §19 M5-06', () => {
       dataDir: dir,
       onBeforeRestart: () => 'stop',
     });
-    w.attach(rt!);
+    w.attach(rt);
     const collected = attachCollecting(w);
     await w.trigger('uncaughtException', new Error('a'));
     w.detach();
@@ -169,7 +166,7 @@ describe('CrashWatcher — §19 M5-06', () => {
         throw new Error('hook failed');
       },
     });
-    w.attach(rt!);
+    w.attach(rt);
     const collected = attachCollecting(w);
     await w.trigger('uncaughtException', new Error('a'));
     w.detach();
@@ -182,7 +179,7 @@ describe('CrashWatcher — §19 M5-06', () => {
       dataDir: dir,
       onBeforeRestart: () => 'restart',
     });
-    w.attach(rt!);
+    w.attach(rt);
     const collected = attachCollecting(w);
     await w.trigger('uncaughtException', new Error('a'));
     w.detach();
@@ -193,7 +190,7 @@ describe('CrashWatcher — §19 M5-06', () => {
 
   it('payload.crashCount 单调递增', async () => {
     const w = new CrashWatcherClass({ dataDir: dir });
-    w.attach(rt!);
+    w.attach(rt);
     const collected = attachCollecting(w);
     await w.trigger('uncaughtException', new Error('1'));
     await w.trigger('uncaughtException', new Error('2'));
@@ -205,7 +202,7 @@ describe('CrashWatcher — §19 M5-06', () => {
 
   it('payload.lastCrashFile 写入路径或 null', async () => {
     const w = new CrashWatcherClass({ dataDir: dir });
-    w.attach(rt!);
+    w.attach(rt);
     const collected = attachCollecting(w);
     await w.trigger('uncaughtException', new Error('x'));
     w.detach();

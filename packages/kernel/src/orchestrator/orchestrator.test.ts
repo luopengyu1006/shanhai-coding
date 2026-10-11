@@ -679,7 +679,6 @@ describe('Orchestrator §19 M5-19 cost cap (J-2.9 / L2.9)', () => {
         dailyCapUsd: dailyCap as never,
         monthlyCapUsd: null,
         now: () => new Date('2026-09-23T10:00:00.000Z'),
-        // biome-ignore lint/suspicious/noExplicitAny: 测试 stub
         check: ((_r: unknown, _n?: Date) => ({
           allowed: dailyCap === null || 10.0 < dailyCap,
           scope: dailyCap !== null && 10.0 >= dailyCap ? ('daily' as const) : null,

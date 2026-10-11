@@ -18,7 +18,7 @@ import type { RuntimeHandle } from './runtime-bootstrap.ts';
 import { bootstrapRuntime } from './runtime-bootstrap.ts';
 
 let dir = '';
-let rt: RuntimeHandle | null = null;
+let rt!: RuntimeHandle;
 
 beforeEach(async () => {
   dir = join(
@@ -30,13 +30,10 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
-  if (rt) {
-    try {
-      await rt.shutdown();
-    } catch {
-      // ignore
-    }
-    rt = null;
+  try {
+    await rt.shutdown();
+  } catch {
+    // ignore
   }
   if (existsSync(dir)) rmSync(dir, { recursive: true, force: true });
 });
@@ -68,24 +65,24 @@ describe('CrashCapture — §19 M5-06', () => {
   it('写入 <dataDir>/crashes/crash-<ts>.json + ok=true', () => {
     const r = captureRuntimeCrash({
       dataDir: dir,
-      runtime: rt!,
+      runtime: rt,
       signal: 'uncaughtException',
       error: new Error('boom'),
     });
     expect(r.ok).toBe(true);
     expect(r.filePath).not.toBeNull();
     expect(r.filePath).toMatch(/crashes[/\\]crash-.*\.json$/);
-    expect(existsSync(r.filePath!)).toBe(true);
+    expect(existsSync(r.filePath ?? '')).toBe(true);
   });
 
   it('crash 文件内容含 capturedAt / runtimeState / cause / signal / activeSessions / debug', () => {
     const r = captureRuntimeCrash({
       dataDir: dir,
-      runtime: rt!,
+      runtime: rt,
       signal: 'unhandledRejection',
       error: new Error('rejected-promise'),
     });
-    const raw = JSON.parse(readFileSync(r.filePath!, 'utf-8')) as CrashReport;
+    const raw = JSON.parse(readFileSync(r.filePath ?? '', 'utf-8')) as CrashReport;
     expect(raw.capturedAt).toMatch(/^\d{4}-\d{2}-\d{2}T/);
     expect(raw.runtimeState).toBe('ready');
     expect(raw.cause).toBe('rejected-promise');
@@ -98,7 +95,7 @@ describe('CrashCapture — §19 M5-06', () => {
   });
 
   it('crash 文件不含任何 user message / tool payload 内容（§15.5 隐私红线）', () => {
-    const sid = createRunningSession(rt!);
+    const sid = createRunningSession(rt);
     // append 一段敏感事件
     rt?.eventStore.append(sid as unknown as Parameters<typeof rt.eventStore.append>[0], {
       type: 'tool.call.requested',
@@ -110,15 +107,15 @@ describe('CrashCapture — §19 M5-06', () => {
     });
     const r = captureRuntimeCrash({
       dataDir: dir,
-      runtime: rt!,
+      runtime: rt,
       signal: 'SIGTERM',
     });
-    const raw = readFileSync(r.filePath!, 'utf-8');
+    const raw = readFileSync(r.filePath ?? '', 'utf-8');
     expect(raw).not.toContain('SECRET_USER_DATA_TO_NOT_LEAK');
   });
 
   it('activeSessions 包含 running + awaiting_permission 会话', () => {
-    const sidRunning = createRunningSession(rt!);
+    const sidRunning = createRunningSession(rt);
     const sidAwaiting = asSessionId(`sess_await_${Date.now().toString(36)}`);
     rt?.sessionRepo.create({
       id: sidAwaiting,
@@ -138,10 +135,10 @@ describe('CrashCapture — §19 M5-06', () => {
     rt?.sessionRepo.setStatus(sidAwaiting, 'awaiting_permission');
     const r = captureRuntimeCrash({
       dataDir: dir,
-      runtime: rt!,
+      runtime: rt,
       signal: 'manual',
     });
-    const raw = JSON.parse(readFileSync(r.filePath!, 'utf-8')) as CrashReport;
+    const raw = JSON.parse(readFileSync(r.filePath ?? '', 'utf-8')) as CrashReport;
     const ids = raw.activeSessions.map((s) => s.sessionId).sort();
     expect(ids).toContain(sidRunning);
     expect(ids).toContain(sidAwaiting);
@@ -158,10 +155,10 @@ describe('CrashCapture — §19 M5-06', () => {
     for (const sig of signals) {
       const r = captureRuntimeCrash({
         dataDir: dir,
-        runtime: rt!,
+        runtime: rt,
         signal: sig,
       });
-      const raw = JSON.parse(readFileSync(r.filePath!, 'utf-8')) as CrashReport;
+      const raw = JSON.parse(readFileSync(r.filePath ?? '', 'utf-8')) as CrashReport;
       expect(raw.signal).toBe(sig);
     }
   });
@@ -173,7 +170,7 @@ describe('CrashCapture — §19 M5-06', () => {
     const fakeDir = join(dir, 'definitely-not-creatable', 'nested');
     const r = captureRuntimeCrash({
       dataDir: fakeDir,
-      runtime: rt!,
+      runtime: rt,
       signal: 'manual',
     });
     // 这里我们的实现里 mkdir({recursive:true}) 在父目录不存在时仍会成功（如果父目录可建）
@@ -188,7 +185,7 @@ describe('CrashCapture — §19 M5-06', () => {
   it('文件名不含 ":"（NTFS 不允许）', () => {
     const r = captureRuntimeCrash({
       dataDir: dir,
-      runtime: rt!,
+      runtime: rt,
       signal: 'manual',
     });
     // NTFS 不允许 ":" 在文件名中（驱动器字母 C: 是允许的）；
@@ -200,12 +197,12 @@ describe('CrashCapture — §19 M5-06', () => {
   it('多次调用：每次产生独立 crash-<ts>.json 文件', () => {
     const r1 = captureRuntimeCrash({
       dataDir: dir,
-      runtime: rt!,
+      runtime: rt,
       signal: 'manual',
     });
     const r2 = captureRuntimeCrash({
       dataDir: dir,
-      runtime: rt!,
+      runtime: rt,
       signal: 'manual',
     });
     expect(r1.filePath).not.toBeNull();
@@ -219,42 +216,42 @@ describe('CrashCapture — §19 M5-06', () => {
   it('error 是 string 而非 Error → cause 正确写入', () => {
     const r = captureRuntimeCrash({
       dataDir: dir,
-      runtime: rt!,
+      runtime: rt,
       signal: 'manual',
       error: 'plain string error',
     });
-    const raw = JSON.parse(readFileSync(r.filePath!, 'utf-8')) as CrashReport;
+    const raw = JSON.parse(readFileSync(r.filePath ?? '', 'utf-8')) as CrashReport;
     expect(raw.cause).toBe('plain string error');
   });
 
   it('error 是 undefined → cause = "(no error)"', () => {
     const r = captureRuntimeCrash({
       dataDir: dir,
-      runtime: rt!,
+      runtime: rt,
       signal: 'manual',
     });
-    const raw = JSON.parse(readFileSync(r.filePath!, 'utf-8')) as CrashReport;
+    const raw = JSON.parse(readFileSync(r.filePath ?? '', 'utf-8')) as CrashReport;
     expect(raw.cause).toBe('(no error)');
   });
 
   it('electronVersion 注入 → debug.electronVersion 出现', () => {
     const r = captureRuntimeCrash({
       dataDir: dir,
-      runtime: rt!,
+      runtime: rt,
       signal: 'manual',
       electronVersion: '12.3.4',
     });
-    const raw = JSON.parse(readFileSync(r.filePath!, 'utf-8')) as CrashReport;
+    const raw = JSON.parse(readFileSync(r.filePath ?? '', 'utf-8')) as CrashReport;
     expect(raw.debug.electronVersion).toBe('12.3.4');
   });
 
   it('electronVersion 未传 → debug.electronVersion 不在 schema 中', () => {
     const r = captureRuntimeCrash({
       dataDir: dir,
-      runtime: rt!,
+      runtime: rt,
       signal: 'manual',
     });
-    const raw = JSON.parse(readFileSync(r.filePath!, 'utf-8')) as CrashReport;
+    const raw = JSON.parse(readFileSync(r.filePath ?? '', 'utf-8')) as CrashReport;
     expect(raw.debug.electronVersion).toBeUndefined();
     expect('electronVersion' in raw.debug).toBe(false);
   });
