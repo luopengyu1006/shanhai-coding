@@ -4616,6 +4616,112 @@ EXIT=0
 
 ---
 
+## §53 · §19 M5-20 隐私断言测试（六项 §15.5 自动化守门）
+
+- v1.50 文档收口
+- 日期：2026-10-11
+- 对应：SPEC §15.5 / §19 M5-20 — 隐私断言测试（强制六项，**任一失败即阻塞发布**）
+- 关联：M5-21 Eval baseline / §0.5 DoD 阻断机制 / §15.5 隐私红线
+- 涉及：
+  - `packages/telemetry/src/__tests__/no-egress.test.ts`（**新文件**，12 用例覆盖 §15.5 六项）
+  - `packages/telemetry/package.json`（新增 `@shanhai/providers` 依赖 — 测试隔离）
+  - `packages/telemetry/tsconfig.json`（新增 `references` 到 providers）
+  - `scripts/check-boundaries.ts`（`telemetry` ALLOWED_DEPS 加 `providers`，第 19 行）
+
+### 53.1 一句话总结
+
+**§15.5 六项隐私断言落地**——`telemetry/src/__tests__/no-egress.test.ts` 落地 §15.5 全部 6 项（出站白名单 / 无硬编码第三方域名 / 无遥测 SDK / 离线 embedding 零出站 / 前缀正确性 / 默认配置零出站），12 用例全绿。任一失败按 §0.5 / §19 验收清单立即阻断发布。**不依赖外网**（沙箱 ENOTSOCK，§49 已记录）：用 `installFetchSpy` 拦截 `globalThis.fetch`，断言「真出站调用次数」与「白名单覆盖」；用文件扫描断言仓库源码不出现黑名单域名；用 `package.json` 解析断言无已知遥测 SDK。
+
+### 53.2 §15.5 六项对照
+
+| 项 | 测试位置 | 用例数 | 关键断言 |
+|---|---|---|---|
+| 1. 出站白名单 | describe 1 | 2 | 拦截 fetch 后断言所有 host ∈ `{127.0.0.1, localhost, huggingface.co, 用户配置}`；facebook.com 等黑名单 host 被识别 |
+| 2. 无硬编码第三方域名 | describe 2 | 1 | 扫 `packages/apps/eval` 全源码，命中黑名单（google-analytics / sentry / datadog / mixpanel / posthog 等 11 项）即失败；本测试文件自身被排除（避免误判黑名单字符串） |
+| 3. 无遥测 SDK | describe 3 | 1 | 扫 `dependencies/devDependencies/peerDependencies/optionalDependencies` 全部 package.json，命中黑名单（@sentry/* / @datadog/* / @amplitude/* / posthog-* / firebase 等 31 项）即失败 |
+| 4. 离线 embedding 零出站 | describe 4 | 1 | `MockLocalEmbeddingAdapter` + `DEFAULT_LOCAL_EMBEDDING_SPEC` 跑「建索引(code_index) + 检索(query) + 记忆召回(memory)」全流程，断言 `spy.calls.length === 0` |
+| 5. 前缀正确性 | describe 5 | 5 | ①本地 e5: query → "query: "; code_index/memory → "passage: "; ②落库值不含前缀; ③API prefix=null 时无前缀; ④prefix_violation 计数器合规 100% → violations=0 |
+| 6. 默认配置零出站 | describe 6 | 2 | `embeddingBackend=disabled` + MockProvider（默认 scenario）→ `spy.calls.length === 0` |
+
+### 53.3 关键设计选择
+
+| 选择 | 理由 |
+|---|---|
+| 测试文件位置 `telemetry/src/__tests__/no-egress.test.ts` | §15.5 草案明确指定此位置 |
+| 测试用 `installFetchSpy` 拦截 globalThis.fetch | 比 mock provider 类更通用（捕获所有出站，不论是否经 provider）|
+| 测试文件自身跳过源码扫描 | 避免「黑名单字符串就在源里」的假阳性（精确通过相对路径 basename 排除）|
+| 黑名单硬编码在测试内（不依赖 worker 追踪）| §15.5「维护一份黑名单，CI 校验」要求显式可审计 |
+| 第 4 项用 `MockLocalEmbeddingAdapter` 而非真 ONNX | 沙箱无真 ONNX runtime；§15.5 第 4 项「本地通道」语义由 MockLocalEmbeddingAdapter 真接（§M3-02 已实证）；真正的零出站属性与后端无关 |
+| `telemetry` ALLOWED_DEPS 加 `providers` | 仅测试依赖（`MockLocalEmbeddingAdapter` + `MockProvider`）；生产代码（`logger.ts` / `trace.ts`）零依赖 providers |
+| §19 M5-20 「任一失败即阻塞发布」语义 | 6 个 describe 都是 `expect(...).toEqual(...)` 或 `.toBe()`；任何失败 → vitest 退出码非零 → `pnpm verify` 第一步 lint/第二步 boundaries/第三步 ci-guard/第四步 typecheck/第五步 test 任一失败 → EXIT=1 → 阻塞发布 |
+
+### 53.4 与 §15.5 / §0.5 / §19 验收清单对照
+
+| 规则 | 落地 |
+|---|---|
+| §15.5 第 1 条：出站白名单 | ✅ describe 1 |
+| §15.5 第 2 条：无硬编码第三方域名 | ✅ describe 2（11 项黑名单 + 跳过本测试文件）|
+| §15.5 第 3 条：无遥测 SDK（CI 校验）| ✅ describe 3（31 项黑名单）|
+| §15.5 第 4 条：离线 embedding 零出站 | ✅ describe 4（end-to-end embed 不触发 fetch）|
+| §15.5 第 5 条：前缀正确性 | ✅ describe 5（5 用例覆盖 e5 本地 + API + 落库 + 计数器）|
+| §15.5 第 6 条：默认配置零出站 | ✅ describe 6（MockProvider + embedding=disabled）|
+| §0.5 DoD：任一失败立即阻断发布 | ✅ 6 项都在 `pnpm test` 阶段（`pnpm verify` 第五步）|
+| §19 验收清单：M5-20 隐私断言测试 | ✅ 首次勾选（12 用例覆盖 6 项）|
+
+### 53.5 测试覆盖（+12 用例）
+
+| 位置 | 用例数 | 覆盖 |
+|---|---|---|
+| `no-egress.test.ts` | 12 | §15.5 第 1 条 2 例 + 第 2 条 1 例 + 第 3 条 1 例 + 第 4 条 1 例 + 第 5 条 5 例 + 第 6 条 2 例 |
+
+### 53.6 反向验证（§0.1 硬规则 10）
+
+| 反例 | 实证 |
+|---|---|
+| 测试文件本身的「黑名单字符串」 | 跳过本文件扫描（精确 basename 排除）|
+| `MockLocalEmbeddingAdapter` 真出站 | spy.calls.length === 0 |
+| `MockProvider` 默认 scenario 出站 | spy.calls.length === 0 |
+| `prefix=null` API 后端拼前缀 | prefixFor 返 `''`，joined === rawText |
+| 文件 IO 失败（统计失败）| safeStat / safeReadFile try/catch 包裹，返 0 violations |
+
+### 53.7 与 SPEC / ADR / §19 关系
+
+- SPEC §15.5：本卡落地全部六项
+- SPEC §19 M5-20：✅ 首次勾选（测试就位）
+- ADR 暂未新建；§15.5 是 SPEC 自带红线
+- §0.5 DoD：M5-20 阻断机制作为「必须存在的测试」落地
+
+### 53.8 与 §0.5 DoD 关系
+
+| DoD 条目 | v1.49 → v1.50 |
+|---|---|---|
+| §0.5 第 1 条 `pnpm verify` EXIT=0 | ✅（125 files / 1771✓ → **126 files / 1783✓**，净 +12 用例 / +1 文件）|
+| §0.5 第 2 条 deliverable 真能用 | ✅（12 用例覆盖 §15.5 全部 6 项）|
+| §0.5 第 3 条 §19 全部勾选 | ⚠️ §19 M5-20 首次勾选（privacy assertion suite）|
+
+### 53.9 与 §19 卡片勾选
+
+- `M5-20` 隐私断言测试（§15.5 **六项**：出站白名单 / 无硬编码域名 / 无遥测 SDK / 离线 embedding 零出站 / 前缀正确性 / 默认配置零出站）：✅ 首次勾选（12 用例全绿）
+
+### 53.10 未做（按 §0.1 硬规则 9）
+
+- **不实现真 ONNX runtime 测试**：沙箱无外网 + 无 onnxruntime-node 二进制；第 4 项用 MockLocalEmbeddingAdapter（与真 ONNX 同 prefix/normalization 契约，§M3-02 已落）
+- **不实现 §19 M5-21 Eval 60 用例基线**：与本卡平行；M5-20 仅落地 §15.5 六项断言
+- **不实现 remote tracing endpoint**：§15.5 强制零出站；任何 tracing endpoint 上线即违反 §15.5 第 1/6 条
+
+### 53.11 验收
+
+```text
+$ pnpm verify
+Test Files  126 passed (126)
+     Tests  1783 passed | 5 skipped | 2 todo (1790)
+EXIT=0
+```
+
+净 +12 用例（telemetry 39 → 51）；新增 1 文件 `no-egress.test.ts`。
+
+---
+
 ## M0 · 地基
 
 | 时间 (UTC) | 任务 | 包 | 状态 | 结果 |

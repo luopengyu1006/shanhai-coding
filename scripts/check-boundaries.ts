@@ -12,7 +12,7 @@ const ROOT = resolve(__dirname, '..');
 const ALLOWED_DEPS: Record<string, readonly string[]> = {
   contracts: [],
   config: ['contracts'],
-  telemetry: ['contracts'],
+  telemetry: ['contracts', 'providers'],
   storage: ['contracts'],
   guard: ['contracts'],
   retrieval: ['contracts', 'storage'],
