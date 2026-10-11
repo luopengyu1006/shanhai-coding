@@ -5163,6 +5163,90 @@ $ pnpm verify
 - **M5-08 多会话并行（utilityProcess 进程池）**：未开工，需要 desktop utilityProcess 真正落地 + renderer 会话切换 UI（🟢 第一波最后一张）
 
 ---
+## §59 · §19 M5-07 SPEC 勾选漏掉同步收口（v1.49 / 2026-10-11）
+
+承接 §58 + 用户 2026-10-11「继续处理」指令。🟢 第一波第四张 `M5-07` —— 实测发现 M5-07 实现已落地（commit `35fef66` v1.43）但 SPEC §19 卡片未勾选（QQ-0003 教训三次命中累积）。
+
+### 59.1 起点状态盘点
+
+按 PROGRESS §58 §58.8「下一步」计划推 M5-07，但实测发现：
+
+```text
+$ pnpm -F @shanhai/storage exec vitest run src/repos/session-lock-repository.test.ts
+  ✓ src/repos/session-lock-repository.test.ts (17 tests) 56ms
+  Test Files  1 passed (1)
+       Tests  17 passed (17)
+```
+
+—— `session-lock-repository.ts` + `session-lock-repository.test.ts` 已完整落地。`session_lock` 表（session_id PK / owner_pid / acquired_at / heartbeat_at）+ acquire（ESUC 错误）+ heartbeat（自动检测过期）+ release 全实现。
+
+实际是 SPEC §19 卡片漏勾选（commit `35fef66` 后只更新了 PROGRESS §50，未同步 SPEC 卡片）。
+
+### 59.2 决策：纯 SPEC 同步收口，不动代码
+
+按 ADR-0001 流程「verify 全绿闸门」+ ADR-0014 §19 勾选口径 + QQ-0003 教训三次命中累积：
+
+1. **SPEC §19 M5-07 `[ ]` → `[x]`** + 卡级 v1.49 注记（完整记录 v1.43 落地内容）
+2. **SPEC §21.4 v1.49 变更行**（按 ADR-0014 纪律）
+3. **PROGRESS.md §59 流水登记**（与 §58 同型）
+4. **docs/adr/0041-m5-07-spec-sync.md** 新建（QQ-0003 教训三次命中累积记录表）
+5. **不动代码**（commit `35fef66` 已实现 + 17 用例全绿；QQ-0003 同步纪律是双向的：SPEC 与 commit 不同步需要补勾选）
+
+### 59.3 QQ-0003 教训三次命中累积表（ADR-0041 §2）
+
+| 卡 | commit | SPEC 同步 | ADR |
+|---|---|---|---|
+| M5-04 Runtime wiring | `f1bcc8b` v1.38 | 同步 | ADR-0022 |
+| M5-06 崩溃现场 + 自动重启 | `4dd09ee` v1.43 | 漏勾（v1.48 收口） | ADR-0040 |
+| M5-07 session_lock | `35fef66` v1.43 | 漏勾（v1.49 收口） | ADR-0041（本卡） |
+
+**v1.49 后 M5 章节 QQ-0003 教训全部收口**。
+
+### 59.4 本批动作清单
+
+| # | 子卡 | 文件 |
+|---|---|---|---|
+| A | SPEC §19 M5-07 `[ ]` → `[x]` + 卡级 v1.49 注记 | `SPEC.md` |
+| B | SPEC §21.4 v1.49 变更行 | `SPEC.md` |
+| C | PROGRESS §59 流水登记 + §58.8 关联注释 | `docs/PROGRESS.md` |
+| D | ADR-0041 新建（QQ-0003 教训三次命中累积记录表） | `docs/adr/0041-m5-07-spec-sync.md` |
+| E | §20.2 ADR-0041 索引行 | `docs/PROGRESS.md` |
+
+### 59.5 门禁实测（ADR-0014 纪律）
+
+```text
+$ pnpm verify
+  ✓ biome ci .                                    0 errors / 0 warnings
+  ✓ check:boundaries                               EXIT=0
+  ✓ ci:guard                                       EXIT=0
+  ✓ typecheck (14 workspace)                       EXIT=0
+  ✓ vitest run
+    Test Files  134 passed (134)
+         Tests  1874 passed | 5 skipped | 2 todo (1881)
+                                              EXIT=0
+```
+
+零回归（保持 v1.48 全绿水位）。
+
+### 59.6 §0.5 DoD 当前缺口收敛
+
+| 缺口 | 状态 |
+|---|---|
+| `pnpm verify` 全绿闸门 | ✅ 重开（v1.46 起；v1.49 保持） |
+| 🟢 第一波 5 张卡 | `M5-10` ✅ / `M5-12` ✅ / `M5-06` ✅ / `M5-07` ✅（v1.49 收口）/ `M5-08` ⬜ |
+| 🟡 第二波 M6 桌面打包 5 张卡 | ⬜ 全部未开工 |
+| 5 张 §19 未勾选卡 | 待 🟢/🟡 波推进 |
+
+### 59.7 §20.2 登记 ADR-0041；§21.4 SPEC v1.49 变更行
+
+详见 [docs/adr/0041-m5-07-spec-sync.md](file:///d:/Agent/deerflow-local-code/codeL/docs/adr/0041-m5-07-spec-sync.md) + [SPEC.md §21.4 v1.49](file:///d:/Agent/deerflow-local-code/codeL/SPEC.md)。
+
+### 59.8 与 §19 其它卡的关系
+
+- **M5-08 多会话并行（utilityProcess 进程池）**：未开工，依赖 desktop utilityProcess 真正落地 + renderer 会话切换 UI（🟢 第一波最后一张，唯一真正未开工的卡）
+
+---
+
 
 ## §55 · §19 M5-19 全局日 / 月费用上限熔断 CLI 端到端收口（v1.45 / 2026-10-11）
 
@@ -5954,3 +6038,4 @@ docs/**   sha256 unchanged : True   (含 10 个 ADR + PROGRESS + QUESTIONS)
 | [0038](adr/0038-m5-10-taskqueue-croner-scheduling.md) | §19 M5-10 TaskQueue + 5 字段 cron 纯 JS parser + TaskScheduler + EnqueueInput 公开入参 | 已采纳 |
 | [0039](adr/0039-m5-12-shanhai-daemon.md) | §19 M5-12 `shanhai daemon` 常驻模式（无 Electron 跑 cron） | 已采纳 |
 | [0040](adr/0040-m5-06-spec-sync.md) | §19 M5-06 SPEC 勾选漏掉同步收口（commit `4dd09ee` v1.43 已落地） | 已采纳 |
+| [0041](adr/0041-m5-07-spec-sync.md) | §19 M5-07 SPEC 勾选漏掉同步收口（commit `35fef66` v1.43 已落地） | 已采纳 |
