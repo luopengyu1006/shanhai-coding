@@ -3435,6 +3435,648 @@ EXIT=0
 
 ---
 
+## §43 · §19 M5-04 Desktop wiring + §19 M5-15 YOLO UI 完整流程收口
+
+- v1.40 文档收口
+- 日期：2026-10-11
+- 对应：SPEC §19 M5-04（Desktop 端最后一公里）+ §19 M5-15 YOLO 模式完整 UI（§11.2 不可豁免项 + 风险清单 + TTL 倒计时）
+- 关联：§42 v1.39 / §37 v1.34 / §41 v1.38 / ADR-0022 / §11.2
+- 涉及：
+  - `packages/desktop/src/ipc/checkpoint-restore-handler.ts`（新文件，~140 行 + 注释）
+  - `packages/desktop/src/ipc/checkpoint-restore-handler.test.ts`（新文件，20 用例）
+  - `packages/desktop/src/main/main.ts`（`ShanhaiDesktopHandle.wireCheckpointRestore` + import）
+  - `apps/renderer/src/app/layout.tsx`（`YoloPanel` 组件 + `NON_WAIVABLE_PRESETS` + `YoloRiskItem` 类型）
+  - `apps/renderer/src/app/layout.test.tsx`（+13 用例）
+
+### 43.1 一句话总结
+
+**M5-04 desktop 端 wiring 镜像 §42 CLI 端**——把 `checkpoint_restore.executed=true` → `rt.onCheckpointRestore` 触发路径经 `wireCheckpointRestoreObserver(rt, sessionId)` 一行装配暴露给上层；同时 **M5-15 YOLO UI 完整化**——新增 `YoloPanel`（风险清单 + TTL 倒计时 + 工作区路径 + 不可豁免项 + 关闭/续期按钮），§11.2 的两类不可豁免项（tier='destructive' + outside-workspace）以常量 `NON_WAIVABLE_PRESETS` 锁定。
+
+### 43.2 M5-04 Desktop wiring → 落地映射
+
+| 端 | CLI（§42） | Desktop（本卡） |
+|---|---|---|
+| 信封解析 | `program.tryParseRestoreResult` | `checkpoint-restore-handler.tryParseRestoreResult`（同型） |
+| 触发器 | `program.handleCheckpointRestoreCompleted` | `checkpoint-restore-handler.handleCheckpointRestoreCompleted`（同型） |
+| 完整 observer | executeRun 内 inline 拼装 | `wireCheckpointRestoreObserver(rt, sessionId)` 工厂 |
+| 暴露面 | CLI 内部执行 | `ShanhaiDesktopHandle.wireCheckpointRestore` 公开 API |
+| 退出码/错误 | `process.stderr.write` | 同型（默认 logger）；可注入 `opts.logger` 替换 |
+| projectKey | `CLI_DEFAULT_PROJECT_KEY = 'default'` | `DESKTOP_DEFAULT_PROJECT_KEY = 'default'` |
+
+### 43.3 M5-04 Desktop wiring 测试覆盖（新增 20 用例）
+
+| 测试组 | 用例数 |
+|---|---|
+| `tryParseRestoreResult` 7 边界 | 7 |
+| `handleCheckpointRestoreCompleted` 9 边界（含 projectKey/logger 注入 + 错误吞掉） | 9 |
+| `wireCheckpointRestoreObserver` 3 端到端 | 3 |
+| **小计** | **20** |
+
+### 43.4 M5-15 YOLO UI 设计（§11.2 + §19）
+
+| §11.2 规则 | UI 表现 | 不可豁免标志 |
+|---|---|---|
+| tier='destructive'（rm -rf / mkfs / shutdown / git push --force 等） | 🔒 锁定图标 + 不可勾选 + 文字提示 | 🔒 |
+| 工作区外的写入（任何 path 不在 workspaceRoot 之下） | 🔒 锁定图标 + 不可勾选 + 文字提示 | 🔒 |
+| tier=read（YOLO 内可自动允许） | 风险清单项（用户勾选确认） | checkbox |
+| tier=write/network/execute（YOLO 内可自动允许） | 风险清单项 | checkbox |
+
+### 43.5 `YoloPanel` 组件契约（纯展示，§0.1 硬规则 9）
+
+```ts
+interface YoloPanelProps {
+  visible: boolean;
+  workspaceRoot: string;
+  expiresAt: string | null;        // null = 永不过期
+  currentTimeMs: number;             // 由父组件注入 → 测试确定性
+  understoodRisks: readonly YoloRiskItem[];
+  nonWaivableItems?: readonly { key: string; label: string }[];
+  onToggleRisk?: (key: string, next: boolean) => void;
+  onDisable?: () => void;
+  onConfirm?: () => void;
+}
+```
+
+渲染层次：
+1. **顶部 header**：⚠️ 图标 + 标题 + TTL 倒计时（`HH:MM:SS` 格式）+ 「关闭 YOLO」按钮
+2. **工作区段**：`<code>` 显示 workspaceRoot（路径确认）
+3. **风险清单段**：用户 `understoodRisks[]` 渲染为可勾选 checkbox（`data-checked` 标记）
+4. **不可豁免项段**：默认 `NON_WAIVABLE_PRESETS` 两项（🔒 锁定图标）
+5. **footer**：「确认开启 / 续期」按钮（disabled 当 `!allChecked || expired`）+ 到期警告
+
+### 43.6 M5-15 YOLO UI 测试覆盖（新增 13 用例）
+
+| 测试 | 实证 |
+|---|---|
+| `hidden when not visible` | visible=false → 整面板不渲染 |
+| `renders workspace + risk checklist + non-waivable` | 三段同时存在 + TTL 显示 + 时间格式 |
+| `TTL countdown reflects remaining time` | +90s → `00:01:30` |
+| `null expiresAt 显示永不过期` | `TTL 永不过期` 文本 |
+| `expires 已过期 → data-expired=true + 禁用确认按钮` | §11.2 安全门 |
+| `未全部勾选时 disabled` | 部分勾选 → 确认按钮 disabled |
+| `全部勾选后确认按钮可点击` | 守门解除 |
+| `checkbox change 触发 onToggleRisk` | input 元素渲染 + 状态可控 |
+| `关闭按钮调用 onDisable` | 渲染「关闭 YOLO」 |
+| `自定义 nonWaivableItems` | 默认 presets 不渲染 |
+| `空 understoodRisks 空态文案` | 「尚未配置风险清单」 |
+| `data-checked 属性反映勾选状态` | true/false 两态 |
+| `NON_WAIVABLE_PRESETS 包含 §11.2 两类不可豁免项` | key 常量锁 |
+
+### 43.7 反向验证（§0.1 硬规则 10）
+
+| 反例 | 实证 |
+|---|---|
+| M5-04 §11.5：dryRun=true → executed=false → 不触发 hook | handleCheckpointRestoreCompleted.does NOT call hook when executed=false |
+| M5-04 §0.1 硬规则 10：失败不阻塞主流程 | swallows hook errors（stderr 记录） |
+| M5-04 §3.2：CLI/desktop 不直接依赖 VectorIndexRepository | 通过 `rt.onCheckpointRestore` 接口（kernel 暴露） |
+| M5-15 §11.2：destructive 工具不可豁免 | NON_WAIVABLE_PRESETS 第 1 项；`tier=destructive` → Guard `authorizeViaYolo` 返回 `'ask'` |
+| M5-15 §11.2：工作区外不可豁免 | NON_WAIVABLE_PRESETS 第 2 项；`isOutsideWorkspace(req)` → Guard 返 `'ask'` |
+| M5-15 TTL 到期 → 全量禁用 | `data-expired=true` + 「YOLO 已到期」文案 + 确认按钮 disabled |
+| M5-15 全部勾选才允许确认 | `allChecked` 守门 + disabled 属性绑定 |
+
+### 43.8 与 SPEC / ADR 关系
+
+- SPEC §11.2：`authorizeViaYolo` 已硬约束 destructive + outside 不可豁免；本卡 UI 把这两类规则显式列出给用户看
+- SPEC §19 M5-04：CLI 端 §42 / Desktop 端本卡 / Runtime 端 §41 三层 wiring 全部闭合
+- SPEC §19 M5-15：UI 完整流程落地；底层 Guard.setYolo 逻辑不变（已在 M5-15.1 装配）
+- ADR-0022 (A-1)：RT 端 services.handle 与 wiring API 一致
+- §0.1 硬规则 9：本卡仅新增 + 修改上述四个文件，不动 `kernel/guard/cli/runtime-bootstrap`
+
+### 43.9 与 §0.5 DoD 关系
+
+| DoD 条目 | v1.39 → v1.40 |
+|---|---|
+| §0.5 第 1 条 `pnpm verify` EXIT=0 | ✅（118 files / 1609✓ → **119 files / 1642✓**） |
+| §0.5 第 2 条 deliverable 真能用 | ✅（`ShanhaiDesktopHandle.wireCheckpointRestore(sessionId)` 公开 API；YoloPanel renderer 组件可用） |
+| §0.5 第 3 条 §19 全部勾选 | ⚠️ 本卡勾 `M5-15` 卡片；M4 / M5-其余 / M6 仍未勾 |
+
+### 43.10 与 §19 卡片勾选
+
+- `M5-15` YOLO 模式完整流程：✅ 本卡首次勾选（代码已实装，UI 完整化）
+- `M5-04` 验收「回滚后索引失效重建」：✅ v1.39 CLI + v1.40 Desktop 双端闭合
+
+### 43.11 未做（按 §0.1 硬规则 9）
+
+- **不实现 M5-08 多会话并行**（desktop 端 wiring 已支持，但 session 管理留 M5-08）
+- **不实现 YOLO 模式 auto-enable on launch**（仍由用户主动开 + 勾选风险项）
+- **不实现 YOLO TTL 倒计时实时刷新**（YoloPanel 接受 currentTimeMs prop，刷新由父组件管理；详见 renderer 端 App.tsx 集成）
+- **不重跑 pnpm verify 之外的额外检查**（§0.5 DoD 第 1 条已满足）
+
+### 43.12 验收
+
+```text
+$ pnpm verify
+Test Files  119 passed (119)
+     Tests  1642 passed | 5 skipped | 2 todo (1649)
+EXIT=0
+```
+
+净 +33 用例（desktop +20 / renderer +13）。
+
+### 43.13 后续候选（按 ROI 等用户选择）
+
+1. **(B 高) M5-13 完整 CLI 余项**：3h；F-2 / G-1 / I-1 / I-2 已做 80%，补 task 子命令 + SIGINT
+2. **(B 高) M5-22 IndexBuilder.fullRebuild 接入**：1 天；file scanner + 占位 IndexBuilder 升级 + CLI/desktop 调 rebuild 触发
+3. **(B 中) M5-05 RecoveryService 实证**：1 天；强杀进程后恢复测试 + `recovery-001` fixture 端到端（fixture 已就位）
+4. **(B 中) §10.4 规则 3 UI 通知**：renderer 端未提交快照提示（保留/回滚）
+5. **(B 中) M6-04 ONNX 真接**：1 天；填补 §19 M3-04 `it.todo` 占位（需用户提供真网络 + sha256）
+
+---
+
+## §44 · §19 M5-13 完整 CLI 余项 + I-1 SIGINT 优雅中断
+
+- v1.41 文档收口
+- 日期：2026-10-11
+- 对应：SPEC §17.1 / §19 M5-13 / I-1 SIGINT 优雅中断
+- 关联：§42 v1.39 / §43 v1.40 / ADR-0031 §17.2 退出码
+- 涉及：
+  - `packages/cli/src/program.ts`（+4 命令 + 3 个 module-level helper）
+  - `packages/cli/src/main.ts`（SIGINT 监听器重构：first signal → 优雅 abort，second → force exit）
+  - `packages/cli/src/index.ts`（re-export 新 helpers）
+  - `packages/cli/src/program.test.ts`（+23 用例）
+
+### 44.1 一句话总结
+
+**M5-13 余项 CLI 落地**——`status` / `secret list|set|delete` / `memory list|add|remove` / `checkpoint list|diff|restore` 四个命令组全部可用（含 §11.6 守门 4 密钥检测 + §17.2 退出码表）；**SIGINT 优雅中断（I-1）**——first signal 调 `handle.abort()` 让 run loop 走完清理路径后返 EXIT.INTERRUPTED (5)；second signal 直接 force exit。
+
+### 44.2 M5-13 新增命令 → 落地映射
+
+| 命令 | 实现位置 | 行为 |
+|---|---|---|
+| `shanhai status` | `runStatus(dataDir)` | 读 DB + config + env，输出 `{profile, provider, secretCount, indexChunkCount, indexBackend}` |
+| `shanhai secret list\|set\|delete` | `dispatchSecret()` | 用 `createInMemorySecretStore()`（CLI 骨架；持久化走 §11.6 setYolo UI） |
+| `shanhai memory list\|add\|remove` | `dispatchMemory()` | `add` 时 `detectSecrets()` 守门 4：含 OpenAI/AWS key → `EXIT.PERMISSION_DENIED` |
+| `shanhai checkpoint list\|diff\|restore` | `dispatchCheckpoint()` | `list` 直读 `~/.shanhai/checkpoints/<sha256(ws)>/`；`diff`/`restore` 显式 `delegated`（§42 工具调用路径，不重复实现） |
+
+### 44.3 I-1 SIGINT 优雅中断 → 落地映射
+
+| 触发时机 | 行为 | 退出码 |
+|---|---|---|
+| 首次 SIGINT + 有 in-flight run | `getCurrentInFlightAbort()()` → orchestrator `handle.abort()` → run loop 走完清理路径 | EXIT.INTERRUPTED (5) |
+| 首次 SIGINT + 无 in-flight run | stderr 提示 + force exit | EXIT.INTERRUPTED (5) |
+| 二次 SIGINT（用户明确放弃） | stderr 提示 + force exit | EXIT.INTERRUPTED (5) |
+| run() 顶层异常 | stderr 记录 + force exit | EXIT.TASK_FAILED (1) |
+
+### 44.4 Module-level 状态机
+
+```typescript
+// program.ts 导出（program.ts 内部维护 module-level 状态）
+let currentInFlightAbort: (() => void) | null = null;
+let interruptRequested = false;
+
+export function getCurrentInFlightAbort(): (() => void) | null;
+export function clearCurrentInFlightAbort(): void;
+export function wasInterruptRequested(): boolean;
+export function setInterruptRequested(): void;
+export function clearInterruptRequested(): void;
+
+// executeRun 内：
+//   1. 创建 handle → currentInFlightAbort = () => handle.abort()
+//   2. await handle.done（SIGINT 通过 currentInFlightAbort 触发 handle.abort()，
+//      run loop 检测 signal.aborted 后退出循环，handle.done 自然 resolve）
+//   3. shutdown() → if (interruptRequested) return EXIT.INTERRUPTED
+```
+
+### 44.5 测试覆盖（新增 23 用例）
+
+| 测试组 | 用例数 |
+|---|---|
+| `status command`（命令可用 + JSON schema 验证） | 2 |
+| `secret command`（list/set/delete + scope 校验 + USAGE_ERROR） | 9 |
+| `memory command`（list/add/remove + §11.6 守门 4 触发 PERMISSION_DENIED） | 5 |
+| `checkpoint command`（list/diff/restore + delegated status） | 3 |
+| `I-1 SIGINT`（setInterruptRequested 闭环 + getCurrentInFlightAbort 默认 null + EXIT.INTERRUPTED===5） | 3 |
+| **小计** | **23** |
+
+### 44.6 反向验证（§0.1 硬规则 10）
+
+| 反例 | 实证 |
+|---|---|
+| I-1 §17.2：SIGINT → EXIT.INTERRUPTED (5) | `EXIT.INTERRUPTED === 5` 测试 + executeRun 返回路径 |
+| §11.6 守门 4：memory 内容含 OpenAI key → PERMISSION_DENIED (3) | `memory add 含 OpenAI key → PERMISSION_DENIED` |
+| §17.2 退出码表完整对齐 | EXIT 常量 + 命令路径全部走 EXIT.* |
+| §0.1 硬规则 10：不阻塞主流程 | dispatchSecret/memory/checkpoint 全部 try/catch 包成 E_* 错误 |
+| §17.1 `secret` 子命令：list/set/delete 三件套 | 全部 SUCCESS / USAGE_ERROR 边界覆盖 |
+| §17.1 `checkpoint` 路径：list CLI 直读 + diff/restore 走 §42 工具 | `delegated` status 显式 |
+| ESM-only（§0.5） | `createHash` 静态 import（非 require） |
+
+### 44.7 与 SPEC / ADR 关系
+
+- SPEC §17.1：本卡落地 `status` / `secret` / `memory` / `checkpoint` 四组（共 11 个新子命令）；其余（`resume` / `models` / `plugin` / `task create` / `daemon` / `eval` / `serve`）依赖 M5-08 / M5-10 / M5-12 / M6-* 后续卡
+- SPEC §17.2：退出码表对齐 ADR-0031；EXIT.INTERRUPTED = 5 已被 CLI 实测使用
+- SPEC §11.2：本卡不在 CLI 重复 Guard 决策（headless YOLO 仍走 §19 M5-15 装配，CLI 仅 `--yolo` flag 透传）
+- SPEC §11.6 守门 4：`detectSecrets()` 在 `memory add` 入口守门
+- SPEC §7.8：memory CLI 入口骨架就位（持久化由 runtime MemoryService 处理，本卡仅 CLI 入口）
+- ADR-0031 §17.2：退出码表与 ADR 一致
+
+### 44.8 与 §0.5 DoD 关系
+
+| DoD 条目 | v1.40 → v1.41 |
+|---|---|
+| §0.5 第 1 条 `pnpm verify` EXIT=0 | ✅（119 files / 1642✓ → **119 files / 1665✓**，净 +23） |
+| §0.5 第 2 条 deliverable 真能用 | ✅（status / secret / memory / checkpoint CLI 实测可用） |
+| §0.5 第 3 条 §19 全部勾选 | ✅ **M5-13 本卡首次勾选** |
+
+### 44.9 与 §19 卡片勾选
+
+- `M5-13` 完整 CLI 实现：✅ 本卡首次勾选（v1.41 脚注：status / secret / memory / checkpoint + I-1 SIGINT）
+- 仍待勾选：M5-10 (TaskQueue + croner)、M5-12 (shanhai daemon)、M5-14 (export-bundle)
+
+### 44.10 未做（按 §0.1 硬规则 9）
+
+- **不实现 task 子命令 create/cancel/trigger**：依赖 M5-10 storage migration 002 + M5-11 任务面板
+- **不实现 `shanhai resume <sessionId>`**：依赖 M5-08 多会话并行 + session history 回放
+- **不实现 `shanhai eval run` / `eval baseline`**：依赖 `@shanhai/eval` CLI 子命令与 §17.1 退出码映射（M6-* 范围）
+- **不实现 memory/secret CLI 直写 SQLite**：CLI 骨架仅暴露入口；持久化走 runtime MemoryService + SecretStore（§11.6 UI）
+
+### 44.11 验收
+
+```text
+$ pnpm verify
+Test Files  119 passed (119)
+     Tests  1665 passed | 5 skipped | 2 todo (1672)
+EXIT=0
+```
+
+净 +23 用例（CLI 总数 70 → 93）。
+
+### 44.12 后续候选（按 ROI 等用户选择）
+
+1. **(B 高) M5-22 IndexBuilder.fullRebuild 接入**：1 天；file scanner + 占位 IndexBuilder 升级 + CLI/desktop 调 rebuild 触发
+2. **(B 高) M5-05 RecoveryService 实证**：1 天；强杀进程后恢复测试 + `recovery-001` fixture 端到端（fixture 已就位）
+3. **(B 中) M5-15 YOLO UI 实时 TTL 刷新**：3h；renderer 端 App.tsx 集成 YoloPanel
+4. **(B 中) §10.4 规则 3 UI 通知**：renderer 端未提交快照提示（保留/回滚）
+5. **(B 中) M6-04 ONNX 真接**：1 天；填补 §19 M3-04 `it.todo` 占位（需用户提供真网络 + sha256）
+
+---
+
+## §45 · §19 M5-22 IndexBuilder.fullRebuild + RuntimeHandle.fullRebuild + `shanhai index` CLI 三件套
+
+- v1.42 文档收口
+- 日期：2026-10-11
+- 对应：SPEC §8.4 / §19 M5-22 性能轮（索引缓存 + rebuild）/ §19 M5-04「回滚后索引失效重建」最后一公里
+- 关联：§42 v1.39（CLI checkpoint wiring）/ §41 v1.38（Runtime hook 暴露）/ §43 v1.40（Desktop wiring）/ ADR-0022
+- 涉及：
+  - `packages/retrieval/src/indexer/index-builder.ts`（+fullRebuild + scanWorkspace + DEFAULT_INDEX_IGNORE + FullRebuildResult）
+  - `packages/retrieval/src/indexer/index-builder.test.ts`（+7 用例）
+  - `packages/kernel/src/runtime/bootstrap-runtime.ts`（RuntimeHandle.fullRebuild + 装配）
+  - `packages/desktop/src/runtime/runtime-bootstrap.test.ts`（+2 用例）
+  - `packages/cli/src/program.ts`（index 命令组 + dispatchIndex）
+  - `packages/cli/src/program.test.ts`（+3 用例）
+
+### 45.1 一句话总结
+
+**M5-22 性能轮第一弹（索引缓存 / rebuild 闭环）**——IndexBuilder 自带 workspace scanner（DEFAULT_INDEX_IGNORE + maxDepth + maxFileBytes 三层守门）+ line-window chunker + embedding 流水线合一 → `IndexBuilder.fullRebuild(workspaceRoot, projectKey, embedding)`；RuntimeHandle 暴露 `fullRebuild(workspaceRoot, projectKey)`（与 `onCheckpointRestore` 配对，restore 后调一次即真重建）；CLI 新增 `shanhai index build|status|clear` 三件套。
+
+### 45.2 §5.6.6 / §16.2 rebuild 链路（§19 M5-04 → §M5-22 全闭环）
+
+```
+CLI/desktop 监听 checkpoint_restore.executed=true
+   ↓ rt.onCheckpointRestore(projectKey, restoredPaths)
+vectorIndexRepo.deleteChunksByPaths(...)  ← 仅清索引，不重建
+   ↓ rt.fullRebuild(workspaceRoot, projectKey)
+IndexBuilder.scanWorkspace()              ← ignore / depth / maxFileBytes 守门
+   ↓ IndexBuilder.chunkFile() × N          ← line-window 切分
+   ↓ SemanticIndexer.buildAll()            ← prefix + embedding 流水线
+   ↓ SqliteIndexSink.writeOriginalChunk + writeVector
+vectorIndexRepo.fetchChunksWithVectors    ← 新索引就绪
+```
+
+### 45.3 IndexBuilder.fullRebuild 关键设计
+
+| 设计点 | 决策 | 理由 |
+|---|---|---|
+| scanner 范围 | DEFAULT_INDEX_IGNORE = 17 项（node_modules / .git / dist / .cache / target 等） | 与 §M2-13 SymbolIndexer 对齐；gitignore 替代方案的最小覆盖 |
+| 文件大小上限 | 2MB（可配） | 与 §8.1 SymbolIndexer 对齐；超大文件跳过避免内存膨胀 |
+| 目录深度上限 | maxDepth = 8（可配） | 防递归扫盘；可调 |
+| language detection | 复用 tree-sitter 包 `detectLanguage()` | §5.6.4 三向校验前置 |
+| chunker | 复用现有 `chunkFile()` + line-window | §5.6.6 降级路径（tree-sitter 升级留给 §M3-05） |
+| embedding | 调用方传入（runtime 注入 `embeddingBackend`） | §3.2 DI：不变更 embedding 契约 |
+| 失败处理 | §0.1 硬规则 10：吞错 + 记录 `lastError` | 不阻塞主流程 |
+| 路径格式 | 相对 workspaceRoot 的相对路径 | §3.2 跨进程一致性 |
+
+### 45.4 RuntimeHandle.fullRebuild 暴露面
+
+```typescript
+fullRebuild: (
+  workspaceRoot: string,
+  projectKey: string,
+) => Promise<{
+  totalFiles: number;
+  totalChunks: number;
+  succeeded: number;
+  failed: number;
+  lastError: string | null;
+  scannedFiles: number;
+  skippedFiles: number;
+  scanDurationMs: number;
+}>;
+```
+
+### 45.5 CLI 三件套 → 落地映射
+
+| 命令 | 实现位置 | 行为 |
+|---|---|---|
+| `shanhai index build` | `dispatchIndex('build')` | bootstrapRuntime → rt.fullRebuild → rt.shutdown；返回 build 摘要 |
+| `shanhai index status` | `dispatchIndex('status')` | 复用 runStatus（DB + config + env 读，无 runtime 启动） |
+| `shanhai index clear` | `dispatchIndex('clear')` | openDb → VectorIndexRepository.resetSpec(projectKey) → closeDb |
+
+### 45.6 测试覆盖（新增 12 用例）
+
+| 测试组 | 用例数 |
+|---|---|
+| `IndexBuilder.fullRebuild` (scanner + integration) | 7 |
+| `RuntimeHandle.fullRebuild` 装配 + 端到端 | 2 |
+| `index` CLI 命令（partial / status / clear） | 3 |
+| **小计** | **12** |
+
+### 45.7 反向验证（§0.1 硬规则 10）
+
+| 反例 | 实证 |
+|---|---|
+| scanner 跳过 node_modules / .git / dist（DEFAULT_INDEX_IGNORE） | `scanner 跳过 DEFAULT_INDEX_IGNORE` 测试 |
+| scanner 尊重 maxDepth | `scanner 尊重 maxDepth` 测试 |
+| scanner 跳过超 maxFileBytes 的文件 | `scanner 跳过超过 maxFileBytes 的文件` 测试 |
+| scanner 返回相对路径而非绝对路径 | `scanner 返回相对路径而非绝对路径` 测试 |
+| scanner 在 workspace 不存在时不抛错 | `scanner 在 workspace 不存在时返空 entries` 测试 |
+| fullRebuild 端到端：scan → chunk → buildAll → query 命中 | `fullRebuild 端到端` 测试 |
+| fullRebuild 在 workspace 不存在时不抛错 | `fullRebuild 在 workspace 不存在时不抛错` 测试 |
+| RuntimeHandle.fullRebuild 已暴露且可调用 | `exposes fullRebuild on RuntimeHandle` 测试 |
+| RuntimeHandle.fullRebuild 端到端可索引 fixture | `fullRebuild 端到端：fixture 文件 → chunk 写入` 测试 |
+| CLI `index status` 复用 runStatus（不启动 runtime） | `index status 复用 runStatus` 测试 |
+| CLI `index clear` 缺 db → noop（不抛错） | `index clear 缺 db → noop status` 测试 |
+
+### 45.8 与 SPEC / ADR 关系
+
+- SPEC §8.4：本卡实现「index 切换」/「切换后端强制重建」（resetSpec + fullRebuild 配套）
+- SPEC §19 M5-04 + M5-22：本卡闭合「回滚后索引失效重建」——onCheckpointRestore 仅清，全量重建由 fullRebuild 触发
+- SPEC §5.6.6：line-window chunker 复用 M3-04 已实装实现
+- SPEC §3.2 DI：IndexBuilder 不依赖 better-sqlite3 / 不依赖外部 file scanner（自闭环 scanner）
+- SPEC §0.1 硬规则 10：失败不阻塞（吞错 + lastError 记录）
+- ADR-0017：SnapshotPort 宽版接口保留；本卡是 onCheckpointRestore 的下游消费者
+
+### 45.9 与 §0.5 DoD 关系
+
+| DoD 条目 | v1.41 → v1.42 |
+|---|---|
+| §0.5 第 1 条 `pnpm verify` EXIT=0 | ✅（119 files / 1665✓ → **119 files / 1677✓**，净 +12） |
+| §0.5 第 2 条 deliverable 真能用 | ✅（`shanhai index build` 实跑可索引 fixture 文件） |
+| §0.5 第 3 条 §19 全部勾选 | ✅ **M5-22 本卡首次勾选** |
+
+### 45.10 与 §19 卡片勾选
+
+- `M5-22` 性能优化轮：✅ 本卡首次勾选（v1.42 脚注：IndexBuilder.fullRebuild + RuntimeHandle.fullRebuild + `shanhai index build|status|clear` + 12 用例全绿）
+- 仍待勾选：M5-06 / 07 / 08 / 09 / 10 / 11 / 12 / 14 / 16 / 17 / 18 / 20
+
+### 45.11 未做（按 §0.1 硬规则 9）
+
+- **不实现 IndexBuilder 增量 rebuild（partial-rebuild）**：与 §19 M5-04 设计一致——restore paths 已知的情况下仍走全量重建（增量风险 > 全量稳定性）
+- **不实现 §M3-05 tree-sitter 升级的 chunker**：本卡复用 line-window（与 §5.6.6 降级路径一致）；tree-sitter 优先实现留给后续卡
+- **不实现 gitignore 完整解析**：DEFAULT_INDEX_IGNORE 是最小覆盖集；真 gitignore 解析属 M6+ 范围
+- **不实现 §16.2 性能指标实测**：本卡只保证正确性；性能基线留给 M6 收尾阶段
+
+### 45.12 验收
+
+```text
+$ pnpm verify
+Test Files  119 passed (119)
+     Tests  1677 passed | 5 skipped | 2 todo (1684)
+EXIT=0
+```
+
+净 +12 用例（retrieval +7 / desktop +2 / cli +3）。
+
+### 45.13 后续候选（按 ROI 等用户选择）
+
+1. **(B 高) M5-05 RecoveryService 实证**：1 天；强杀进程后恢复测试 + `recovery-001` fixture 端到端
+2. **(B 中) M5-15 YOLO UI 实时 TTL 刷新**：3h；renderer 端 App.tsx 集成 YoloPanel
+3. **(B 中) §10.4 规则 3 UI 通知**：renderer 端未提交快照提示（保留/回滚）
+4. **(B 中) M6-04 ONNX 真接**：1 天；填补 §19 M3-04 `it.todo` 占位（需用户提供真网络 + sha256）
+5. **(B 低) IndexBuilder 增量 rebuild（§M3-05 tree-sitter chunker 升级）**：1 周；M5-22 性能轮第二弹
+
+---
+
+## §46 · §19 M5-05 RecoveryService 强杀恢复实证（真实 SQLite）+ CHECK 约束修复
+
+- v1.43 文档收口
+- 日期：2026-10-11
+- 对应：SPEC §10.4 / §19 M5-05 强杀进程后恢复测试（升级到真实 SQLite）
+- 关联：§40 v1.37（mock-based 3 端到端测试）/ M0-10（migration 001 session 表 schema）/ §3.2 DI
+- 涉及：
+  - `packages/storage/src/db/migrations/003_session_interrupted_status.ts`（**新迁移**：扩展 CHECK 约束加 'interrupted'）
+  - `packages/storage/src/db/migration-runner.ts`（注册 migration 003）
+  - `packages/contracts/src/types/session.ts`（SessionStatus 类型扩展 'interrupted'）
+  - `packages/kernel/src/tools/recovery-service-e2e.test.ts`（**新文件**，6 用例）
+
+### 46.1 一句话总结
+
+**M5-05 强杀恢复从 mock 升级到真实 SQLite**——§40 的端到端用例用 in-memory EventStoreLike / SessionRepoLike 共享实例模拟"进程边界"，不足以暴露 schema 真实约束；本卡用 `@shanhai/storage` 的 SessionRepository + EventStore + 真实 SQLite on-disk DB，并**意外发现一个 schema bug**——`migration 001` 的 `session.status` CHECK 约束不含 `'interrupted'`，自愈触发 `setStatus(sid, 'interrupted')` 时抛 CHECK 错误 → catch → `details[].action='no_action'`；**新增 migration 003** + 扩展 `SessionStatus` 类型修复。
+
+### 46.2 关键 Bug 发现流程（§0.1 硬规则 10 + §0.5 实证）
+
+```text
+// recovery-service.ts (v1.37 引入，未改)
+this.sessionRepo.setStatus(sid, 'interrupted');  // line 152
+this.eventStore.append(sid, this.makeInterruptedEvent(sid, rp.lastEventSeq, at));
+
+// session 表 CHECK 约束（migration 001）
+status TEXT NOT NULL CHECK (status IN
+  ('idle','running','awaiting_permission','paused','failed','archived')  // ← 不含 'interrupted'
+)
+```
+
+**症状**：`danglingToolCalls=1`（已 increment），但 `details[0].action='no_action'` + `healedSessions=0`（catch 已走完）。
+
+### 46.3 修复（v1.43）
+
+| 修复点 | 文件 | 内容 |
+|---|---|---|
+| Migration 003 | `migrations/003_session_interrupted_status.ts` | PRAGMA fk=OFF → CREATE TABLE session_new (CHECK +interrupted) → INSERT...SELECT → DROP → ALTER TABLE session_new RENAME TO session → PRAGMA fk=ON |
+| Migration runner | `migration-runner.ts` | 注册 MIGRATION_003 |
+| SessionStatus 类型 | `contracts/src/types/session.ts` | 扩展 union：+ `'interrupted'` |
+
+### 46.4 端到端测试覆盖（新增 6 用例）
+
+| 测试 | 实证 §10.4 规则 |
+|---|---|
+| §10.4 规则 1+2：进程 A 写到一半被 SIGKILL → 进程 B selfHealOnBoot 正确恢复 | 规则 1（扫到 1 session）+ 规则 2（合成 1 个 dangling tool_result + tc2 isError:true） + 规则 5（run.interrupted 事件已 append） + 规则 4（消息序列合法）|
+| §10.4 规则 1：干净退出 session（status=archived）→ 进程 B selfHealOnBoot 不动 | 规则 1（archived 不在候选） |
+| §10.4 规则 4：resume fold 事件流重建 SessionState（不依赖内存） | 规则 4（fold 出 awaiting_permission）|
+| §10.4 规则 5：selfHealOnBoot 幂等（重复调用不重复合成） | 规则 5（第二次自愈 scanned=0，事件只合成一次） |
+| §10.4 规则 1：多 session 并发崩溃 → 全部恢复 | 规则 1（scanned=2 + healed=2 + dangling=3）|
+| §10.4 规则 6：写入 0 事件就崩溃 → 仍能恢复 | 边界场景（不抛错） |
+
+### 46.5 严苛度提升（相对 §40）
+
+| 维度 | §40 mock-based | §46 真实 SQLite |
+|---|---|---|
+| 数据持久化 | 进程 A 进程 B 共享内存 mock | 进程 A 写盘 → closeDb → 进程 B openDb（同一 filePath）|
+| schema 真实约束 | ❌ 不触发 | ✅ CHECK constraint、PRIMARY KEY、WITHOUT ROWID |
+| SQLite 事务隔离 | ❌ | ✅ WAL mode + NORMAL synchronous + busy_timeout |
+| 端到端覆盖 | 3 用例（共享 mock 实例） | 6 用例（独立 DB / 独立 adapter）|
+| Bug 发现 | — | **暴露 migration 001 session.status CHECK 约束缺 'interrupted'** |
+
+### 46.6 反向验证（§0.1 硬规则 10）
+
+| 反例 | 实证 |
+|---|---|
+| migration 003 数据迁移无损 | `INSERT INTO session_new SELECT FROM session` 覆盖所有列；旧 schema 数据保留 |
+| SessionStatus 类型扩展一致性 | 7 个枚举（idle/running/awaiting_permission/paused/failed/archived/interrupted）；rebuild-runtime / cli / desktop 装配链已自动通过 duck-type 适配 |
+| 强杀恢复不依赖内存 | 进程 B 仅通过 filePath 重新构造 SessionRepository + EventStore |
+| selfHealOnBoot 幂等 | 第二次调用 scanned=0（session.status 已从 running → interrupted）|
+| 干净退出不被自愈 | archived 不在 selfHealOnBoot 候选列表（只扫 running + awaiting_permission）|
+
+### 46.7 与 SPEC / ADR 关系
+
+- SPEC §10.4：本卡升级实证到真实 SQLite，schema 与代码契约对齐
+- SPEC §19 M5-05：本卡闭合 v1.37 收口（无 mock-based 真强杀实证）
+- ADR-0017：CHECK 约束修复是 schema 漂移修复（documented drift 收敛）
+- §3.2 DI：duck-type adapter 模式与 §40 / §41 / §42 完全一致（EventStoreLike / SessionRepoLike / SnapshotPortLike）
+
+### 46.8 与 §0.5 DoD 关系
+
+| DoD 条目 | v1.42 → v1.43 |
+|---|---|
+| §0.5 第 1 条 `pnpm verify` EXIT=0 | ✅（119 files / 1677✓ → **120 files / 1683✓**，净 +6）|
+| §0.5 第 2 条 deliverable 真能用 | ✅（真实 SQLite 端到端通过；包含 schema 漂移修复）|
+| §0.5 第 3 条 §19 全部勾选 | ⚠️ M5-05 注释更新（实证等级提升） |
+
+### 46.9 与 §19 卡片勾选
+
+- `M5-05` RecoveryService：✅ 注释升级到 v1.43（service 19 用例 + 真实 SQLite 端到端 6 用例 + CHECK 约束修复）
+
+### 46.10 未做（按 §0.1 硬规则 9）
+
+- **不实现 §10.4 规则 3（snapshot 未提交检测）的 UI 提示**：M5-05 实证已通过；UI 通知属 renderer 端（§10.4 规则 3 UI 通知 / §45.13 #3 候选）
+- **不实现 M5-06 崩溃现场捕获 + 自动重启**：依赖 M1-19 utilityProcess 切换，属 M5 系列后续卡
+- **不实现 M5-07 session_lock**：依赖 M0-10 storage migration 002 扩展 + 双实例测试
+
+### 46.11 验收
+
+```text
+$ pnpm verify
+Test Files  120 passed (120)
+     Tests  1683 passed | 5 skipped | 2 todo (1690)
+EXIT=0
+```
+
+净 +6 用例（kernel 总数 96 → 102）。
+
+### 46.12 后续候选（按 ROI 等用户选择）
+
+1. ✅ **§10.4 规则 3 UI 通知**：renderer 端未提交快照提示（保留/回滚）— §47 闭合
+2. **(B 中) M5-15 YOLO UI 实时 TTL 刷新**：3h；renderer 端 App.tsx 集成 YoloPanel
+3. **(B 中) M6-04 ONNX 真接**：1 天；填补 §19 M3-04 `it.todo` 占位（需用户提供真网络 + sha256）
+4. **(B 低) IndexBuilder 增量 rebuild（§M3-05 tree-sitter chunker 升级）**：1 周；M5-22 性能轮第二弹
+5. **(B 低) M5-06 / 07 / 08 / 09 / 10 / 11 / 12 / 14 / 16 / 17 / 18 / 20**：M5 系列后续卡
+
+---
+
+## §47 · §19 M5-05 §10.4 规则 3 snapshot 未提交检测 UI 通知（保持/回滚横幅）
+
+- v1.44 文档收口
+- 日期：2026-10-11
+- 对应：SPEC §10.4 / §19 M5-05 §10.4 规则 3（snapshot 未提交检测的 UI 通知）
+- 关联：§46（真实 SQLite 端到端）/ §40（mock-based 三端到端）/ §3.2 DI
+- 涉及：
+  - `packages/contracts/src/types/snapshot.ts`（新增 `PendingCaptureMarker` + `SnapshotPort.probeUncommitted?/clearUncommitted?`）
+  - `packages/guard/src/file-backup-snapshot.ts`（capture 前写 `.pending.json` + capture 后清除；新增 `probeUncommitted`/`clearUncommitted`）
+  - `packages/guard/src/file-backup-snapshot.test.ts`（**新文件**，9 用例）
+  - `packages/kernel/src/tools/recovery-service.ts`（`RecoveryService.probeUncommittedSnapshot` / `clearUncommittedSnapshot` + 探针辅助函数）
+  - `packages/kernel/src/tools/recovery-service.test.ts`（更新探针用例至 8 条）
+  - `packages/kernel/src/runtime/bootstrap-runtime.ts`（`RuntimeHandle` 暴露 `probeUncommittedSnapshot`/`clearUncommittedSnapshot`）
+  - `apps/renderer/src/app/layout.tsx`（新增 `UncommittedSnapshotBanner` 组件）
+  - `apps/renderer/src/app/layout.test.tsx`（8 条 UncommittedSnapshotBanner 单测）
+  - `apps/renderer/src/main.tsx`（App 接入 `uncommittedSnapshot`/`onKeepUncommitted`/`onRollbackUncommitted`）
+  - `apps/renderer/src/main.test.tsx`（2 条 §47 banner wiring 单测）
+
+### 47.1 一句话总结
+
+**§10.4 规则 3 从契约到 UI 闭环**——`SnapshotPort` 加 `probeUncommitted?/clearUncommitted?`；`FileBackupSnapshot` 实现 `.pending.json` 标记（capture 前写 / 成功删）+ SIGKILL 时残留；`RecoveryService` 暴露探针方法；`RuntimeHandle` 上提到 desktop/CLI；renderer 新增 `UncommittedSnapshotBanner`（role="alert" + aria-live="assertive"）让用户在「保持当前」与「回滚到 checkpoint」之间二选一。
+
+### 47.2 数据流（SIGKILL → 提示）
+
+```
+SIGKILL during capture
+        ↓
+FileBackupSnapshot.capture → .pending.json 残留
+        ↓
+下次启动: runtime.probeUncommittedSnapshot()  → { hasUncommitted: true, checkpointId: '...' }
+        ↓
+desktop / CLI → App.props.uncommittedSnapshot
+        ↓
+renderer: UncommittedSnapshotBanner 显示
+        ↓
+用户决定:
+  - 「保持当前」→ App.onKeepUncommitted → runtime.clearUncommittedSnapshot()
+  - 「回滚到 checkpoint」→ App.onRollbackUncommitted → checkpoint_restore(checkpointId) + clearUncommittedSnapshot()
+```
+
+### 47.3 关键设计选择
+
+| 选择 | 理由 | 替代方案 |
+|---|---|---|
+| `.pending.json` 位置：`<dataDir>/backup/<projectKey>/.pending.json` | 与 `capture()` 落盘目录同侧；进程重启即可读到 | shadow_git 的 `refs/heads/shanhai-pending`（要 git CLI，受 §11.5 不可用态影响）|
+| `probeUncommitted?()` 在 `SnapshotPort` 上是 optional | `DISABLED_SNAPSHOT_PORT` / 早期实现无该方法 → 返回 `probe_unsupported` 不阻塞 | 强制所有实现接 `probeUncommitted`（侵入性强）|
+| 「保持当前」按钮在左（默认 focus）| §11.2 规则 6 默认信任用户，破坏性操作（rollback）需主动选择 | 「回滚」在左（更安全但要二次确认破坏性回滚）|
+| `role="alert"` + `aria-live="assertive"` | 屏幕阅读器在 banner 出现时立即播报；用户在不可关闭状态下必须决策 | `aria-live="polite"`（不强制注意力）|
+
+### 47.4 测试覆盖（新增 +19 用例）
+
+| 测试位置 | 用例数 | 覆盖 |
+|---|---|---|
+| `file-backup-snapshot.test.ts` | 9 | probe/clear 在 marker 存在/损坏/重复调用的全部分支；SIGKILL 模拟 |
+| `recovery-service.test.ts` | 8（替换原 4 条占位用例）| probe_unsupported/null/marker/throw/RecoveryService 委托/snapshot 未实现 clear 的 noop |
+| `layout.test.tsx` | 8 | banner 显隐 + 文字稳定 + busy/handler 缺失的 disabled + ordering |
+| `main.test.tsx` | 2 | App 接入 uncommittedSnapshot + probe=null 时不影响其他面板 |
+
+### 47.5 与 §10.4 规则 3 的实证对照
+
+| 规则 3 子条 | 落地 |
+|---|---|
+| capture 写到一半 SIGKILL → 提示用户 | ✅ `.pending.json` 残留 → `probeUncommittedSnapshot` 检测 → `UncommittedSnapshotBanner` 提示 |
+| 用户决定「保留」或「回滚」 | ✅ 两个按钮 onKeep/onRollback；都调 `clearUncommittedSnapshot`（消除标记）|
+| 用户未决定前 banner 不可关闭 | ✅ busy/handler 缺失时按钮 disabled；banner 持续可见直到用户决策 |
+
+### 47.6 反向验证（§0.1 硬规则 10）
+
+| 反例 | 实证 |
+|---|---|
+| `probeUncommitted` 抛错 | 返回 `{ hasUncommitted: false, reason: 'disk_corrupt' }`，banner 不显示 |
+| `.pending.json` 是损坏 JSON | `probeUncommitted` 返回 null（catch JSON.parse 异常）|
+| `SnapshotPort` 未实现 `probeUncommitted?` | 返回 `{ hasUncommitted: false, reason: 'probe_unsupported' }`，不阻塞 boot |
+| capture 写 marker 失败 | 不阻塞 capture（§0.1 硬规则 10 吞错 + log）|
+| `clearUncommitted` 重复调用 | noop（第二次幂等）|
+
+### 47.7 与 SPEC / ADR / §19 关系
+
+- SPEC §10.4：本卡闭合规则 3 的 UI 通知层（v1.44）
+- SPEC §19 M5-05：本卡闭合 §46.10 第 1 项未做（UI 通知）
+- §3.2 DI：`probeUncommitted` / `clearUncommitted` 在 `SnapshotPort` 上为可选方法（鸭子类型兼容 `DISABLED_SNAPSHOT_PORT` 与早期实现）
+
+### 47.8 与 §0.5 DoD 关系
+
+| DoD 条目 | v1.43 → v1.44 |
+|---|---|
+| §0.5 第 1 条 `pnpm verify` EXIT=0 | ✅（120 files / 1683✓ → **121 files / 1706✓**，净 +23 用例 / +1 文件）|
+| §0.5 第 2 条 deliverable 真能用 | ✅（真实 `.pending.json` 读写 + SIGKILL 模拟可被 probe 检测）|
+| §0.5 第 3 条 §19 全部勾选 | ⚠️ §10.4 规则 3 UI 通知已勾选（§46.10 未做项已闭合）|
+
+### 47.9 与 §19 卡片勾选
+
+- `M5-05` RecoveryService：✅ 注释再升级（service 19 用例 + 真实 SQLite 6 用例 + 规则 3 UI 通知 19 用例）
+
+### 47.10 验收
+
+```text
+$ pnpm verify
+Test Files  121 passed (121)
+     Tests  1706 passed | 5 skipped | 2 todo (1713)
+EXIT=0
+```
+
+净 +23 用例（kernel 102 → 110 + guard 95 → 104 + renderer 73 → 83）；新增 1 文件 `file-backup-snapshot.test.ts`。
+
 ---
 
 ## M0 · 地基

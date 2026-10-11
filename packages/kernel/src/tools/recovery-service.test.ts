@@ -66,11 +66,17 @@ function mkRepo(
   };
 }
 
-function mkSnapshot(ready = true): SnapshotPortLikeRecovery & { captureCalls: number } {
+function mkSnapshot(
+  opts: { ready?: boolean; probeResult?: unknown } = {},
+): SnapshotPortLikeRecovery & { captureCalls: number; probeCalls: number } {
   let count = 0;
+  let probeCalls = 0;
+  const ready = opts.ready ?? true;
+  const probeResult = opts.probeResult;
   return {
     backend: 'shadow_git',
     captureCalls: 0,
+    probeCalls: 0,
     async isReady() {
       return ready;
     },
@@ -78,6 +84,11 @@ function mkSnapshot(ready = true): SnapshotPortLikeRecovery & { captureCalls: nu
       count++;
       this.captureCalls = count;
       return `ckp_${count}` as CheckpointId;
+    },
+    async probeUncommitted() {
+      probeCalls++;
+      this.probeCalls = probeCalls;
+      return probeResult;
     },
   };
 }
@@ -298,30 +309,121 @@ describe('RecoveryService — §10.4 resume', () => {
   });
 });
 
-describe('probeUncommittedSnapshot (§10.4 规则 3)', () => {
-  it('snapshot 未提供 → false', async () => {
+describe('probeUncommittedSnapshot (§10.4 规则 3 / §47)', () => {
+  it('snapshot 未提供 → snapshot_unavailable', async () => {
     const r = await probeUncommittedSnapshot(undefined, undefined);
-    expect(r.hasUncommitted).toBe(false);
-  });
-
-  it('snapshot ready 但未指定 workspaceRoot → snapshot_unavailable', async () => {
-    const snap = mkSnapshot(true);
-    const r = await probeUncommittedSnapshot(snap, undefined);
     expect(r.hasUncommitted).toBe(false);
     expect(r.reason).toBe('snapshot_unavailable');
   });
 
-  it('snapshot ready + workspaceRoot → false（占位）', async () => {
-    const snap = mkSnapshot(true);
+  it('snapshot 未实现 probeUncommitted → probe_unsupported', async () => {
+    const snap: SnapshotPortLikeRecovery = {
+      backend: 'shadow_git',
+      async isReady() {
+        return true;
+      },
+      async capture() {
+        return 'ckp_1' as CheckpointId;
+      },
+    };
     const r = await probeUncommittedSnapshot(snap, '/ws');
     expect(r.hasUncommitted).toBe(false);
+    expect(r.reason).toBe('probe_unsupported');
   });
 
-  it('snapshot not_ready → snapshot_not_ready', async () => {
-    const snap = mkSnapshot(false);
+  it('snapshot probe 返回 null → false（无未提交）', async () => {
+    const snap = mkSnapshot({ probeResult: null });
     const r = await probeUncommittedSnapshot(snap, '/ws');
     expect(r.hasUncommitted).toBe(false);
-    expect(r.reason).toBe('snapshot_not_ready');
+    expect(snap.probeCalls).toBe(1);
+  });
+
+  it('snapshot probe 返回 marker → hasUncommitted=true + checkpointId/reason', async () => {
+    const snap = mkSnapshot({
+      probeResult: {
+        checkpointId: 'ckp_2026-01-01T00-00-00-000Z_abcdef01',
+        startedAt: '2026-01-01T00:00:00.000Z',
+        reason: 'before_write',
+        targets: ['/ws/a.txt'],
+        workspaceRoot: '/ws',
+      },
+    });
+    const r = await probeUncommittedSnapshot(snap, '/ws');
+    expect(r.hasUncommitted).toBe(true);
+    expect(r.checkpointId).toBe('ckp_2026-01-01T00-00-00-000Z_abcdef01');
+    expect(r.reason).toContain('started_at=');
+  });
+
+  it('snapshot probe 抛错 → false + error message', async () => {
+    const snap: SnapshotPortLikeRecovery = {
+      backend: 'shadow_git',
+      async isReady() {
+        return true;
+      },
+      async capture() {
+        return 'ckp_1' as CheckpointId;
+      },
+      async probeUncommitted() {
+        throw new Error('disk_corrupt');
+      },
+    };
+    const r = await probeUncommittedSnapshot(snap, '/ws');
+    expect(r.hasUncommitted).toBe(false);
+    expect(r.reason).toBe('disk_corrupt');
+  });
+
+  it('RecoveryService.probeUncommittedSnapshot 通过 snapshot 委托', async () => {
+    const snap = mkSnapshot({ probeResult: null });
+    const svc = createRecoveryService({
+      eventStore: mkEventStore(),
+      sessionRepo: mkRepo(),
+      snapshot: snap,
+      workspaceRoot: '/ws',
+    });
+    const r = await svc.probeUncommittedSnapshot();
+    expect(r.hasUncommitted).toBe(false);
+    expect(snap.probeCalls).toBe(1);
+  });
+
+  it('RecoveryService.clearUncommittedSnapshot 通过 snapshot 委托', async () => {
+    let cleared = 0;
+    const snap: SnapshotPortLikeRecovery = {
+      backend: 'shadow_git',
+      async isReady() {
+        return true;
+      },
+      async capture() {
+        return 'ckp_1' as CheckpointId;
+      },
+      async clearUncommitted() {
+        cleared++;
+      },
+    };
+    const svc = createRecoveryService({
+      eventStore: mkEventStore(),
+      sessionRepo: mkRepo(),
+      snapshot: snap,
+    });
+    await svc.clearUncommittedSnapshot();
+    expect(cleared).toBe(1);
+  });
+
+  it('RecoveryService.clearUncommittedSnapshot — snapshot 未实现 → noop', async () => {
+    const snap: SnapshotPortLikeRecovery = {
+      backend: 'shadow_git',
+      async isReady() {
+        return true;
+      },
+      async capture() {
+        return 'ckp_1' as CheckpointId;
+      },
+    };
+    const svc = createRecoveryService({
+      eventStore: mkEventStore(),
+      sessionRepo: mkRepo(),
+      snapshot: snap,
+    });
+    await expect(svc.clearUncommittedSnapshot()).resolves.toBeUndefined();
   });
 });
 

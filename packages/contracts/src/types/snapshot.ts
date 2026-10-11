@@ -4,11 +4,20 @@
 //   §11.5 两个实现：ShadowGitSnapshotPort（M5-01）+ FileBackupSnapshotPort（M1 起可用）
 //   §11.5 选择逻辑：shadowGit.enabled && isReady() → 前者；否则后者；
 //     两者皆不可用 → backend='disabled'，写操作工具拒绝执行。
+//   §10.4 规则 3 / §47：probeUncommitted 检测 SIGKILL 残留的 pending capture 标记
 
 import type { Checkpoint, CheckpointReason } from './checkpoint.ts';
 import type { Bytes, CheckpointId, IsoTimestamp, RunId } from './ids.ts';
 
 export type SnapshotBackend = 'shadow_git' | 'file_backup' | 'disabled';
+
+export interface PendingCaptureMarker {
+  checkpointId: CheckpointId;
+  startedAt: IsoTimestamp;
+  reason: CheckpointReason;
+  targets: readonly string[];
+  workspaceRoot: string;
+}
 
 export interface SnapshotPort {
   readonly backend: SnapshotBackend;
@@ -30,6 +39,11 @@ export interface SnapshotPort {
     checkpointId: CheckpointId,
     opts?: { paths?: string[]; dryRun?: boolean },
   ): Promise<RestoreReport>;
+  // §10.4 规则 3 / §47：检测未提交 capture（进程被 SIGKILL 时 pending 标记残留）
+  //   返回值：null（无未提交）/ PendingCaptureMarker（标记存在）
+  probeUncommitted?(): Promise<PendingCaptureMarker | null>;
+  // §10.4 规则 3 / §47：清除未提交标记（用户决定保留/回滚 后调）
+  clearUncommitted?(): Promise<void>;
 }
 
 export interface RestoreReport {

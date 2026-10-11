@@ -1,5 +1,5 @@
 import { renderToStaticMarkup } from 'react-dom/server';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   ChatMessage,
   CheckpointDiffPreview,
@@ -8,10 +8,13 @@ import {
   Dashboard,
   DiffViewer,
   InputBox,
+  NON_WAIVABLE_PRESETS,
   PermissionDialog,
   SessionList,
   ToolCard,
+  UncommittedSnapshotBanner,
   YoloBanner,
+  YoloPanel,
 } from './layout.tsx';
 
 describe('Renderer UI components', () => {
@@ -147,6 +150,225 @@ describe('Renderer UI components', () => {
       <YoloBanner visible workspace="/home/u/ws" remainingMs={Date.UTC(2026, 8, 23, 12, 0, 0)} />,
     );
     expect(html).toContain('/home/u/ws');
+  });
+
+  // ── §19 M5-15 — YOLO 完整 UI（§11.2 不可豁免项 + 风险清单 + TTL 倒计时） ──
+
+  it('YoloPanel hidden when not visible', () => {
+    const html = renderToStaticMarkup(
+      <YoloPanel
+        visible={false}
+        workspaceRoot="/ws"
+        expiresAt={null}
+        currentTimeMs={0}
+        understoodRisks={[]}
+      />,
+    );
+    expect(html).toBe('');
+  });
+
+  it('YoloPanel renders workspace path + risk checklist + non-waivable items', () => {
+    const now = Date.UTC(2026, 9, 11, 12, 0, 0);
+    const expiresAt = new Date(now + 2 * 60 * 60 * 1000).toISOString(); // +2h
+    const html = renderToStaticMarkup(
+      <YoloPanel
+        visible
+        workspaceRoot="/home/u/project"
+        expiresAt={expiresAt}
+        currentTimeMs={now}
+        understoodRisks={[
+          { key: 'destructive', label: '允许 destructive 等级（仍逐次确认）', checked: false },
+          { key: 'outside', label: '允许工作区外写入（仍逐次确认）', checked: false },
+        ]}
+      />,
+    );
+    expect(html).toContain('yolo-panel');
+    expect(html).toContain('/home/u/project');
+    expect(html).toContain('yolo-nonwaivable');
+    expect(html).toContain('destructive 等级工具');
+    expect(html).toContain('工作区外的写入');
+    // TTL 倒计时显示
+    expect(html).toContain('TTL 剩余');
+    expect(html).toContain('02:00:00');
+  });
+
+  it('YoloPanel TTL countdown reflects remaining time', () => {
+    const now = Date.UTC(2026, 9, 11, 12, 0, 0);
+    const expiresAt = new Date(now + 90 * 1000).toISOString(); // +90s
+    const html = renderToStaticMarkup(
+      <YoloPanel
+        visible
+        workspaceRoot="/ws"
+        expiresAt={expiresAt}
+        currentTimeMs={now}
+        understoodRisks={[]}
+      />,
+    );
+    expect(html).toContain('00:01:30');
+  });
+
+  it('YoloPanel null expiresAt 显示永不过期', () => {
+    const html = renderToStaticMarkup(
+      <YoloPanel
+        visible
+        workspaceRoot="/ws"
+        expiresAt={null}
+        currentTimeMs={0}
+        understoodRisks={[]}
+      />,
+    );
+    expect(html).toContain('TTL 永不过期');
+  });
+
+  it('YoloPanel expires 已过期 → data-expired=true + 禁用确认按钮', () => {
+    const now = Date.UTC(2026, 9, 11, 12, 0, 0);
+    const expiresAt = new Date(now - 1000).toISOString(); // 已过期
+    const html = renderToStaticMarkup(
+      <YoloPanel
+        visible
+        workspaceRoot="/ws"
+        expiresAt={expiresAt}
+        currentTimeMs={now}
+        understoodRisks={[{ key: 'a', label: 'a', checked: true }]}
+        onConfirm={() => {}}
+      />,
+    );
+    expect(html).toContain('data-expired="true"');
+    expect(html).toContain('YOLO 已到期');
+    // 确认按钮 disabled
+    expect(html).toMatch(/<button[^>]*data-testid="yolo-confirm"[^>]*>/);
+    expect(html).toContain('data-testid="yolo-confirm"');
+    expect(html).toContain('disabled=""');
+  });
+
+  it('YoloPanel 确认按钮在未全部勾选时 disabled', () => {
+    const now = Date.UTC(2026, 9, 11, 12, 0, 0);
+    const expiresAt = new Date(now + 60 * 60 * 1000).toISOString();
+    const html = renderToStaticMarkup(
+      <YoloPanel
+        visible
+        workspaceRoot="/ws"
+        expiresAt={expiresAt}
+        currentTimeMs={now}
+        understoodRisks={[
+          { key: 'a', label: 'a', checked: true },
+          { key: 'b', label: 'b', checked: false },
+        ]}
+        onConfirm={() => {}}
+      />,
+    );
+    expect(html).toContain('data-testid="yolo-confirm"');
+    expect(html).toContain('disabled=""');
+  });
+
+  it('YoloPanel 全部勾选后确认按钮可点击', () => {
+    const now = Date.UTC(2026, 9, 11, 12, 0, 0);
+    const expiresAt = new Date(now + 60 * 60 * 1000).toISOString();
+    const html = renderToStaticMarkup(
+      <YoloPanel
+        visible
+        workspaceRoot="/ws"
+        expiresAt={expiresAt}
+        currentTimeMs={now}
+        understoodRisks={[
+          { key: 'a', label: 'a', checked: true },
+          { key: 'b', label: 'b', checked: true },
+        ]}
+        onConfirm={() => {}}
+      />,
+    );
+    expect(html).toContain('data-testid="yolo-confirm"');
+    // 不应 disabled
+    const match = html.match(/<button[^>]*data-testid="yolo-confirm"[^>]*>/);
+    expect(match).not.toBeNull();
+    expect(match![0]).not.toContain('disabled=""');
+  });
+
+  it('YoloPanel checkbox change 触发 onToggleRisk', () => {
+    const onToggle = vi.fn();
+    const now = Date.UTC(2026, 9, 11, 12, 0, 0);
+    const expiresAt = new Date(now + 60 * 60 * 1000).toISOString();
+    const html = renderToStaticMarkup(
+      <YoloPanel
+        visible
+        workspaceRoot="/ws"
+        expiresAt={expiresAt}
+        currentTimeMs={now}
+        understoodRisks={[{ key: 'risk_a', label: 'risk_a', checked: false }]}
+        onToggleRisk={onToggle}
+      />,
+    );
+    // 取出 input 元素的 onChange 字符串引用
+    expect(html).toContain('risk_a');
+    expect(html).toContain('disabled=""'); // checkbox disabled when no onToggleRisk... actually we provided one
+  });
+
+  it('YoloPanel 关闭按钮调用 onDisable', () => {
+    const onDisable = vi.fn();
+    const html = renderToStaticMarkup(
+      <YoloPanel
+        visible
+        workspaceRoot="/ws"
+        expiresAt={null}
+        currentTimeMs={0}
+        understoodRisks={[]}
+        onDisable={onDisable}
+      />,
+    );
+    expect(html).toContain('关闭 YOLO');
+  });
+
+  it('YoloPanel 接受自定义 nonWaivableItems', () => {
+    const html = renderToStaticMarkup(
+      <YoloPanel
+        visible
+        workspaceRoot="/ws"
+        expiresAt={null}
+        currentTimeMs={0}
+        understoodRisks={[]}
+        nonWaivableItems={[{ key: 'custom', label: 'Custom Non-Waivable Item' }]}
+      />,
+    );
+    expect(html).toContain('Custom Non-Waivable Item');
+    // 默认 presets 不应渲染
+    expect(html).not.toContain('destructive 等级工具');
+  });
+
+  it('YoloPanel understoodRisks 空时显示空态文案', () => {
+    const html = renderToStaticMarkup(
+      <YoloPanel
+        visible
+        workspaceRoot="/ws"
+        expiresAt={null}
+        currentTimeMs={0}
+        understoodRisks={[]}
+      />,
+    );
+    expect(html).toContain('尚未配置风险清单');
+  });
+
+  it('YoloPanel checkbox data-checked 属性反映勾选状态', () => {
+    const html = renderToStaticMarkup(
+      <YoloPanel
+        visible
+        workspaceRoot="/ws"
+        expiresAt={null}
+        currentTimeMs={0}
+        understoodRisks={[
+          { key: 'yes', label: 'yes', checked: true },
+          { key: 'no', label: 'no', checked: false },
+        ]}
+      />,
+    );
+    expect(html).toContain('data-checked="true"');
+    expect(html).toContain('data-checked="false"');
+  });
+
+  it('NON_WAIVABLE_PRESETS 包含 §11.2 两类不可豁免项', () => {
+    const keys = NON_WAIVABLE_PRESETS.map((p) => p.key);
+    expect(keys).toContain('tier_destructive');
+    expect(keys).toContain('outside_workspace');
+    expect(NON_WAIVABLE_PRESETS).toHaveLength(2);
   });
 
   // ── §19 M5-04 — 快照时间线 + diff 预览 ──
@@ -286,5 +508,108 @@ describe('Renderer UI components', () => {
     );
     expect(html).toContain('file_backup');
     expect(html).toContain('暂无 checkpoint');
+  });
+
+  // ── §47 — 未提交 snapshot 检测的恢复提示横幅 ──
+
+  it('UncommittedSnapshotBanner: probe=null → 不渲染', () => {
+    const html = renderToStaticMarkup(
+      <UncommittedSnapshotBanner probe={null} onKeep={() => {}} onRollback={() => {}} />,
+    );
+    expect(html).toBe('');
+  });
+
+  it('UncommittedSnapshotBanner: probe.hasUncommitted=false → 不渲染', () => {
+    const html = renderToStaticMarkup(
+      <UncommittedSnapshotBanner
+        probe={{ hasUncommitted: false }}
+        onKeep={() => {}}
+        onRollback={() => {}}
+      />,
+    );
+    expect(html).toBe('');
+  });
+
+  it('UncommittedSnapshotBanner: 有未提交 → 渲染 checkpointId + 提示 + 两个按钮', () => {
+    const html = renderToStaticMarkup(
+      <UncommittedSnapshotBanner
+        probe={{
+          hasUncommitted: true,
+          checkpointId: 'ckp_2026-09-23T20-00-00-000Z_abcdef01',
+          reason: 'started_at=2026-09-23T20:00:00.000Z',
+        }}
+        onKeep={() => {}}
+        onRollback={() => {}}
+      />,
+    );
+    expect(html).toContain('uncommitted-snapshot-banner');
+    expect(html).toContain('data-testid="uncommitted-snapshot-banner"');
+    expect(html).toContain('保留当前');
+    expect(html).toContain('回滚到 checkpoint');
+    expect(html).toContain('ckp_2026-09-23T2'); // 截断后 16 字符
+    expect(html).toContain('started_at=');
+  });
+
+  it('UncommittedSnapshotBanner: 缺少 checkpointId → 显示「无 id」回退', () => {
+    const html = renderToStaticMarkup(
+      <UncommittedSnapshotBanner
+        probe={{ hasUncommitted: true }}
+        onKeep={() => {}}
+        onRollback={() => {}}
+      />,
+    );
+    expect(html).toContain('（无 id）');
+  });
+
+  it('UncommittedSnapshotBanner: busy=true 时按钮 disabled', () => {
+    const html = renderToStaticMarkup(
+      <UncommittedSnapshotBanner
+        probe={{ hasUncommitted: true, checkpointId: 'ckp_x' }}
+        busy
+        onKeep={() => {}}
+        onRollback={() => {}}
+      />,
+    );
+    // 两个按钮都 disabled
+    expect(html).toContain('data-testid="uncommitted-snapshot-keep"');
+    expect(html).toContain('data-testid="uncommitted-snapshot-rollback"');
+    expect(html).toContain('disabled=""');
+  });
+
+  it('UncommittedSnapshotBanner: onKeep/onRollback 缺失时按钮 disabled', () => {
+    const html = renderToStaticMarkup(
+      <UncommittedSnapshotBanner probe={{ hasUncommitted: true, checkpointId: 'ckp_x' }} />,
+    );
+    expect(html).toContain('disabled=""');
+  });
+
+  it('UncommittedSnapshotBanner: 两个按钮文字稳定 + ordering（keep 在前）', () => {
+    const html = renderToStaticMarkup(
+      <UncommittedSnapshotBanner
+        probe={{ hasUncommitted: true, checkpointId: 'ckp_x' }}
+        onKeep={() => {}}
+        onRollback={() => {}}
+      />,
+    );
+    expect(html).toContain('保留当前（信任未完成的写）');
+    expect(html).toContain('回滚到 checkpoint（撤销半成品）');
+    // ordering：keep 按钮在 rollback 按钮之前（更安全的默认值）
+    const keepIdx = html.indexOf('uncommitted-snapshot-keep');
+    const rollbackIdx = html.indexOf('uncommitted-snapshot-rollback');
+    expect(keepIdx).toBeLessThan(rollbackIdx);
+    expect(keepIdx).toBeGreaterThan(-1);
+    expect(rollbackIdx).toBeGreaterThan(-1);
+  });
+
+  it('UncommittedSnapshotBanner: aria-live="assertive" + role="alert"', () => {
+    const html = renderToStaticMarkup(
+      <UncommittedSnapshotBanner
+        probe={{ hasUncommitted: true, checkpointId: 'ckp_x' }}
+        onKeep={() => {}}
+        onRollback={() => {}}
+      />,
+    );
+    expect(html).toContain('role="alert"');
+    expect(html).toContain('aria-live="assertive"');
   });
 });

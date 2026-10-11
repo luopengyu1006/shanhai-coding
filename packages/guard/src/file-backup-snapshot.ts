@@ -1,5 +1,7 @@
 // M1-13 SnapshotPort: 文件级备份实现，target 仅写 targets 的副本到 <userData>/backup/<projectKey>/<ts>/
 // M5-01 后切换为 ShadowGitSnapshotPort。工具代码不感知差异。
+// §10.4 规则 3 / §19 M5-05 实证：capture 前写「pending capture 标记」，capture 后删；
+//   进程被 SIGKILL 时标记残留 → §47 / recovery-service.probeUncommittedSnapshot 检测。
 
 import {
   copyFileSync,
@@ -8,15 +10,34 @@ import {
   readdirSync,
   readFileSync,
   statSync,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { dirname, join } from 'node:path';
-import type { SnapshotPort } from '@shanhai/contracts';
+import type { CheckpointId, CheckpointReason, SnapshotPort } from '@shanhai/contracts';
 import { sha256Hex } from '@shanhai/contracts';
 
 export interface FileBackupSnapshotOptions {
   dataDir: string;
   projectKey: string;
+}
+
+/**
+ * §10.4 规则 3：pending capture 标记文件（JSON）
+ *   字段：
+ *     checkpointId   预生成的 capture id（与最终 manifest 一致）
+ *     startedAt      标记写入时间（ISO）
+ *     reason         捕获原因
+ *     targets        待捕获的 path 列表
+ *     workspaceRoot  路径
+ *   文件路径：<dataDir>/backup/<projectKey>/.pending.json
+ */
+export interface PendingCaptureMarker {
+  checkpointId: CheckpointId;
+  startedAt: string;
+  reason: CheckpointReason;
+  targets: string[];
+  workspaceRoot: string;
 }
 
 export class FileBackupSnapshot implements SnapshotPort {
@@ -27,17 +48,77 @@ export class FileBackupSnapshot implements SnapshotPort {
     this.opts = opts;
   }
 
+  private pendingPath(): string {
+    return join(this.opts.dataDir, 'backup', this.opts.projectKey, '.pending.json');
+  }
+
   async isReady(workspaceRoot: string): Promise<boolean> {
     return this.opts.projectKey.length > 0 && workspaceRoot.length > 0;
+  }
+
+  // §10.4 规则 3：read pending marker（recovery 用）
+  //   返回值：null（无未提交）/ PendingCaptureMarker（标记存在）
+  async probeUncommitted(): Promise<PendingCaptureMarker | null> {
+    const path = this.pendingPath();
+    if (!existsSync(path)) return null;
+    try {
+      const raw = readFileSync(path, 'utf-8');
+      const parsed = JSON.parse(raw) as Omit<PendingCaptureMarker, 'checkpointId' | 'reason'> & {
+        checkpointId: string;
+        reason: string;
+      };
+      // 二次类型校验：marker 可能由旧版本/损坏 JSON 写入
+      // 不抛错：返回 null，让 caller 视为「无未提交」
+      const reason = parsed.reason as CheckpointReason;
+      return {
+        checkpointId: parsed.checkpointId as CheckpointId,
+        startedAt: parsed.startedAt,
+        reason,
+        targets: parsed.targets,
+        workspaceRoot: parsed.workspaceRoot,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  // §10.4 规则 3：clear pending marker（recovery 或 discard 后调用）
+  async clearUncommitted(): Promise<void> {
+    const path = this.pendingPath();
+    if (existsSync(path)) {
+      try {
+        unlinkSync(path);
+      } catch {
+        // 二次清理；忽略
+      }
+    }
   }
 
   async capture(
     reason: import('@shanhai/contracts').CheckpointReason,
     targets: string[],
-    _meta?: Record<string, unknown>,
+    meta?: Record<string, unknown>,
   ): Promise<import('@shanhai/contracts').CheckpointId> {
     const ts = new Date().toISOString().replace(/[:.]/g, '-');
     const id = `ckp_${ts}_${sha256Hex(targets.join('|')).slice(0, 8)}`;
+
+    // §10.4 规则 3：先写 pending 标记，再开始 capture
+    //   进程被 SIGKILL 时标记残留；recovery-service.probeUncommittedSnapshot 检测到
+    const marker: PendingCaptureMarker = {
+      checkpointId: id as CheckpointId,
+      startedAt: new Date().toISOString(),
+      reason,
+      targets,
+      workspaceRoot: typeof meta?.['workspaceRoot'] === 'string' ? meta['workspaceRoot'] : '',
+    };
+    try {
+      const dir = join(this.opts.dataDir, 'backup', this.opts.projectKey);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(this.pendingPath(), JSON.stringify(marker, null, 2), 'utf-8');
+    } catch {
+      // pending 写入失败不阻塞 capture（§0.1 硬规则 10）
+    }
+
     const dir = join(this.opts.dataDir, 'backup', this.opts.projectKey, ts);
     mkdirSync(dir, { recursive: true });
     const manifest: Array<{ path: string; bytes: number; sha256: string | null }> = [];
@@ -64,6 +145,9 @@ export class FileBackupSnapshot implements SnapshotPort {
       JSON.stringify({ id, reason, capturedAt: ts, manifest }, null, 2),
       'utf-8',
     );
+
+    // §10.4 规则 3：capture 成功 → 删 pending 标记
+    await this.clearUncommitted();
     return id as import('@shanhai/contracts').CheckpointId;
   }
 

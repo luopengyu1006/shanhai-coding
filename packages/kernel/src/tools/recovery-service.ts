@@ -57,6 +57,11 @@ export interface SnapshotPortLikeRecovery {
     targets: string[],
     meta?: Record<string, unknown>,
   ): Promise<CheckpointId>;
+  // §10.4 规则 3 / §47：检测未提交 capture（进程被 SIGKILL 时）
+  //   返回值：null（无未提交）/ {checkpointId, startedAt, ...}（标记存在）
+  probeUncommitted?(): Promise<unknown>;
+  // §10.4 规则 3 / §47：清除未提交标记（用户决定保留/回滚 后调）
+  clearUncommitted?(): Promise<void>;
 }
 
 // ─── 2. 报告 ─────────────────────────────────────────
@@ -214,6 +219,20 @@ export class RecoveryService {
     };
   }
 
+  // §10.4 规则 3 / §47：暴露给 RuntimeHandle / renderer，UI 提示用户选择（保留/回滚）
+  async probeUncommittedSnapshot(): Promise<UncommittedSnapshotProbe> {
+    return probeUncommittedSnapshot(this.snapshot, this.workspaceRoot);
+  }
+
+  async clearUncommittedSnapshot(): Promise<void> {
+    if (!this.snapshot || typeof this.snapshot.clearUncommitted !== 'function') return;
+    try {
+      await this.snapshot.clearUncommitted();
+    } catch {
+      // §0.1 硬规则 10：失败不阻塞
+    }
+  }
+
   // §10.4 规则 4：resume = fold 事件流重建 SessionState
   async resume(
     sessionId: SessionId,
@@ -343,15 +362,32 @@ export interface UncommittedSnapshotProbe {
 
 export async function probeUncommittedSnapshot(
   snapshot: SnapshotPortLikeRecovery | undefined,
-  workspaceRoot: string | undefined,
+  _workspaceRoot: string | undefined,
 ): Promise<UncommittedSnapshotProbe> {
-  if (!snapshot || !workspaceRoot) {
+  if (!snapshot) {
     return { hasUncommitted: false, reason: 'snapshot_unavailable' };
   }
+  // §10.4 规则 3 / §47：进程被 SIGKILL 时 pending 标记残留 → 检测
+  if (typeof snapshot.probeUncommitted !== 'function') {
+    return { hasUncommitted: false, reason: 'probe_unsupported' };
+  }
   try {
-    const ready = await snapshot.isReady(workspaceRoot);
-    if (!ready) return { hasUncommitted: false, reason: 'snapshot_not_ready' };
-    return { hasUncommitted: false };
+    const marker = (await snapshot.probeUncommitted()) as
+      | { checkpointId?: unknown; startedAt?: unknown }
+      | null
+      | undefined;
+    if (marker === null || marker === undefined) {
+      return { hasUncommitted: false };
+    }
+    // marker 是 PendingCaptureMarker；§47 仅暴露 checkpointId + startedAt
+    const checkpointId =
+      typeof marker.checkpointId === 'string' ? marker.checkpointId : undefined;
+    const startedAt = typeof marker.startedAt === 'string' ? marker.startedAt : undefined;
+    return {
+      hasUncommitted: true,
+      ...(checkpointId !== undefined ? { checkpointId: checkpointId as CheckpointId } : {}),
+      ...(startedAt !== undefined ? { reason: `started_at=${startedAt}` } : {}),
+    };
   } catch (e) {
     return { hasUncommitted: false, reason: (e as Error).message };
   }

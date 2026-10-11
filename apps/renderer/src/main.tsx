@@ -6,6 +6,7 @@ import {
   PermissionDialog,
   SessionList,
   ToolCard,
+  UncommittedSnapshotBanner,
   YoloBanner,
 } from './app/layout.tsx';
 
@@ -14,6 +15,13 @@ export interface AppProps {
   activeSessionId: string | null;
   busy: boolean;
   yolo: { visible: boolean; workspace: string | null; remainingMs: number | null };
+  // §10.4 规则 3 / §47：probeUncommittedSnapshot() 结果
+  //   非空 + hasUncommitted=true 时 banner 自动显示
+  uncommittedSnapshot?: {
+    hasUncommitted: boolean;
+    checkpointId?: string;
+    reason?: string;
+  } | null;
   dashboard: {
     contextUsageRatio: number;
     cachedRatio: number;
@@ -59,6 +67,11 @@ export interface AppProps {
   ): void;
   onSelectSession(id: string): void;
   onCreateSession(): void;
+  // §10.4 规则 3 / §47：用户对未提交 snapshot 的决策
+  //   - onKeepUncommitted：保留当前 worktree（信任半成品）→ 调 runtime.clearUncommittedSnapshot()
+  //   - onRollbackUncommitted：回滚到 checkpoint（撤销半成品）→ 调 checkpoint_restore(checkpointId) + clearUncommittedSnapshot()
+  onKeepUncommitted?(): void;
+  onRollbackUncommitted?(): void;
 }
 
 export function App(props: AppProps): ReactNode {
@@ -68,6 +81,15 @@ export function App(props: AppProps): ReactNode {
         visible={props.yolo.visible}
         workspace={props.yolo.workspace}
         remainingMs={props.yolo.remainingMs}
+      />
+      {/* §10.4 规则 3 / §47：未提交 snapshot 检测横幅（SIGKILL 残留恢复提示） */}
+      <UncommittedSnapshotBanner
+        probe={props.uncommittedSnapshot ?? null}
+        {...(props.onKeepUncommitted ? { onKeep: props.onKeepUncommitted } : {})}
+        {...(props.onRollbackUncommitted
+          ? { onRollback: props.onRollbackUncommitted }
+          : {})}
+        busy={props.busy}
       />
       <div className="layout">
         <SessionList

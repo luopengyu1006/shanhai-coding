@@ -128,8 +128,47 @@ export interface RuntimeHandle {
     projectKey: string,
     paths?: readonly string[],
   ) => Promise<{ deletedPaths: number; remainingChunks: number }>;
+  /**
+   * §19 M5-22 性能轮：全量索引重建
+   *   内部调 `indexBuilder.fullRebuild(workspaceRoot, projectKey, embeddingBackend)`：
+   *     * scanner 扫 workspace → FileEntry[] → chunks → buildAll
+   *     * 默认 ignore = DEFAULT_INDEX_IGNORE（node_modules / .git / dist 等）
+   *     * 单文件 > 2MB 跳过
+   *     * maxDepth = 8
+   *   返回 `{ totalFiles, totalChunks, succeeded, failed, lastError, scannedFiles, skippedFiles, scanDurationMs }`
+   *
+   *   §3.2 DI：依赖 runtime 已装配的 `embeddingBackend`（A-2 / M6-04）；
+   *   不依赖具体 file scanner —— `IndexBuilder.scanWorkspace` 自闭环。
+   *   §0.1 硬规则 10：失败不抛（吞错 + 记录到 result.lastError）。
+   *
+   *   典型用法：
+   *     1) 用户「checkpoint_restore.executed=true」触发 onCheckpointRestore
+   *     2) 装配层（CLI / desktop）监听 → 调 rt.fullRebuild(workspaceRoot, projectKey)
+   *     3) IndexBuilder 重新扫描 + 重建索引
+   */
+  fullRebuild: (
+    workspaceRoot: string,
+    projectKey: string,
+  ) => Promise<{
+    totalFiles: number;
+    totalChunks: number;
+    succeeded: number;
+    failed: number;
+    lastError: string | null;
+    scannedFiles: number;
+    skippedFiles: number;
+    scanDurationMs: number;
+  }>;
   // M5-05.1：RecoveryService（已在 boot 阶段自愈）
   recoveryService: RecoveryService;
+  // §10.4 规则 3 / §47：probeUncommittedSnapshot — 检测 SIGKILL 残留的 pending capture
+  probeUncommittedSnapshot: () => Promise<{
+    hasUncommitted: boolean;
+    checkpointId?: string;
+    reason?: string;
+  }>;
+  // §10.4 规则 3 / §47：clearUncommittedSnapshot — 用户决定保留/回滚 后调
+  clearUncommittedSnapshot: () => Promise<void>;
   // M5-15.1：Guard（权限决策 + YOLO 三要素 + 不可豁免项）
   guard: Guard;
   // A-2 / ADR-0023：语义通道（mock embedding + cosine-js 后端）。可被上层 / 测试访问
@@ -412,7 +451,13 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
     // §19 M5-04：vector index 装配（§3.2 DI 通过 sqlite 间接访问）
     vectorIndexRepo,
     onCheckpointRestore,
+    // §19 M5-22：全量索引重建 hook（IndexBuilder + embedding + scanner 三件套闭环）
+    fullRebuild: async (workspaceRoot: string, projectKey: string) =>
+      indexBuilder.fullRebuild(workspaceRoot, projectKey, embeddingBackend),
     recoveryService,
+    // §10.4 规则 3 / §47：未提交 capture 检测/清除（SIGKILL 残留恢复提示）
+    probeUncommittedSnapshot: () => recoveryService.probeUncommittedSnapshot(),
+    clearUncommittedSnapshot: () => recoveryService.clearUncommittedSnapshot(),
     guard,
     semanticService,
     vectorBackend,
