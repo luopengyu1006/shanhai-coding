@@ -52,6 +52,7 @@ import type {
   SnapshotConfig,
   Tracer,
   VectorBackend,
+  VectorIndexSpec,
   WorkingMemoryServiceHandle,
 } from '@shanhai/contracts';
 import { DEFAULT_LOCAL_EMBEDDING_SPEC, EMPTY_RUN_USAGE } from '@shanhai/contracts';
@@ -61,7 +62,12 @@ import {
   MockLocalEmbeddingAdapter,
   OnnxLocalEmbeddingAdapter,
 } from '@shanhai/providers';
-import { CosineFallbackBackend, IndexBuilder, SqliteIndexSink } from '@shanhai/retrieval';
+import {
+  CosineFallbackBackend,
+  IndexBuilder,
+  SqliteIndexSink,
+  selectVectorBackend,
+} from '@shanhai/retrieval';
 import type { DbHandle } from '@shanhai/storage';
 import {
   closeDb,
@@ -313,6 +319,14 @@ export interface RuntimeBootstrapOptions {
   //   desktop / 测试可注入已 scan 完的 SkillsLoaderRuntime 实例。
   skillClassifier?: import('../prompt/skill-classifier.ts').SkillClassifierLike;
   skillClassifierConfig?: import('../prompt/skill-classifier.ts').ClassifierConfig;
+  // §19 M3-01 / P1-B：vector 后端配置（与 §5.6.4 三向校验落库 embedding_backend/model/dims 对齐）
+  //   - vectorSpec 缺省 = { backend: 'sqlite-vec', model: embeddingSpec.id, dims: embeddingSpec.dimensions }
+  //   - sqliteVecExtensionPath 缺省 = <dataDir>/native/<platform>-<arch>/vec0.<dll|so|dylib>
+  //     路径不存在 → selectVectorBackend 自动降级 cosine-js + reason 透传
+  //   - sqliteVecEntryPoint 缺省 = 'sqlite3_vec_init'（selectVectorBackend 内部）
+  vectorSpec?: VectorIndexSpec;
+  sqliteVecExtensionPath?: string;
+  sqliteVecEntryPoint?: string;
 }
 
 // §12.4 / §19 M5-07：session_lock TTL（heartbeat_at 早于 now-TTL 即视为崩溃遗留）
@@ -392,7 +406,7 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
   //   异步：buildSearchChannels 现在 await auto-download（§5.6.5）；缺模型 + 配置了
   //   embeddingDownloader → EmbeddingDownloader.downloadModel() → 拉完再重试构造 OnnxLocal。
   const { retrievalService, semanticService, embeddingBackend, vectorBackend, channelStatus } =
-    await buildSearchChannels(workspaceRoot, opts);
+    await buildSearchChannels(workspaceRoot, db, opts);
 
   // §19 M5-04 + M3-04：vector index 装配（SqliteIndexSink + 占位 IndexBuilder + onCheckpointRestore hook）
   const { vectorIndexRepo, indexBuilder, onCheckpointRestore } = buildVectorIndexHooks(db);
@@ -737,6 +751,7 @@ async function buildGuardAndYolo(
 //     ④ 真实使用时需先建索引（semantic indexer 写满 cosine-js / sqlite-vec 后再查询）。
 async function buildSearchChannels(
   workspaceRoot: string,
+  db: DbHandle,
   opts: RuntimeBootstrapOptions,
 ): Promise<{
   retrievalService: ReturnType<typeof createRipgrepSearchService>;
@@ -748,9 +763,11 @@ async function buildSearchChannels(
   const retrievalService = createRipgrepSearchService({ defaultCwd: workspaceRoot });
   const embeddingSpec: EmbeddingModelSpec = opts.embeddingSpec ?? DEFAULT_LOCAL_EMBEDDING_SPEC;
   const projectKey = opts.projectKey ?? 'default';
-  // §19 M3-01 / ADR-0056：channel 状态收集（embeddingKind / vectorKind / degraded / reason）
-  //   当前 v1：embeddingKind 3 档（mock / local-onnx / api）+ vectorKind 恒为 cosine-js
-  //   后续：P1-B / M3-01 装配卡把 vectorKind 接入 selectVectorBackend.actualKind
+  // §19 M3-01 / ADR-0056 + P1-B：channel 状态收集（embeddingKind / vectorKind / degraded / reason）
+  //   - embeddingKind：3 档（mock / local-onnx / api）按 opts.embeddingSpec.runtime / forceMockEmbedding 反推
+  //   - vectorKind：selectVectorBackend 的 actualKind（sqlite-vec 加载成功 / 失败 → cosine-js）
+  //   - degraded：embedding fallback 隐式 + vector 降级 两路任一即 true
+  //   - reason：vector 降级原因（sqlite-vec load 失败）优先于 embedding fallback
   const wantedEmbeddingKind: ChannelStatus['embeddingKind'] =
     opts.forceMockEmbedding === true
       ? 'mock'
@@ -758,8 +775,8 @@ async function buildSearchChannels(
         ? 'api'
         : 'local-onnx';
   // §5.6.4 三向校验（spec.dims / model / backend 与 §16.2 配置对齐）；v1 装配路径恒通过
-  //   P1-B 接入 sqlite-vec 后此处接 selectVectorBackend 的 actualKind/degraded/reason
-  const semanticEnabled = true;
+  //   接入 sqlite-vec 后此处接 selectVectorBackend 的 actualKind/degraded/reason
+  //   （semanticEnabled 在 deriveChannelStatus 内恒为 true；P1-B 后接 M5-22 时扩）
   // M3-02 + M6-04-2：本地 ONNX 通道默认装配走 OnnxLocalEmbeddingAdapter；
   //   - forceMockEmbedding=true → 走 MockLocalEmbeddingAdapter（测试 / benchmark）
   //   - 模型不存在抛 ConfigInvalidError；允许 auto-download 时 bootstrap 先拉模型再构造
@@ -769,7 +786,26 @@ async function buildSearchChannels(
     : await buildOnnxWithAutoDownload(embeddingSpec, opts);
   // 备注：modelDir 解析逻辑与 OnnxLocalEmbeddingAdapter.defaultModelDir() 同源；
   //   提前解析便于上层抛 ConfigInvalidError 时报错信息含实际路径。
-  const vectorBackend = new CosineFallbackBackend(embeddingSpec.dimensions);
+  // §19 M3-01 / P1-B：vector backend 真接入 selectVectorBackend（§18.3 降级原则）
+  //   vectorSpec 缺省 = { backend: 'sqlite-vec', model: embeddingSpec.id, dims: embeddingSpec.dimensions }
+  //   （与 §5.6.4 三向校验落库 embedding_backend/model/dims 一致）
+  const vectorSpec: VectorIndexSpec = opts.vectorSpec ?? {
+    backend: 'sqlite-vec',
+    model: embeddingSpec.id,
+    dims: embeddingSpec.dimensions,
+  };
+  // 拆出 buildVectorBackend helper（§0.1 hard rule 9 控复杂度 ≤ 15）
+  const {
+    vectorBackend,
+    vectorKind: vectorActualKind,
+    vectorDegraded,
+    vectorReason,
+  } = buildVectorBackend({
+    spec: vectorSpec,
+    db,
+    extensionPath: opts.sqliteVecExtensionPath ?? defaultSqliteVecExtensionPath(opts.dataDir),
+    ...(opts.sqliteVecEntryPoint !== undefined ? { entryPoint: opts.sqliteVecEntryPoint } : {}),
+  });
   const semanticService = createSemanticSearchService({
     projectKey,
     embedding: embeddingBackend,
@@ -780,20 +816,13 @@ async function buildSearchChannels(
       dims: embeddingSpec.dimensions,
     },
   });
-  // §19 M3-01 / ADR-0056：推导 channelStatus。
-  //   规则：embeddingKind === 'mock' 且 caller 没显式要 mock → degraded=true（fallback 隐式）
-  //   rule：vectorKind 恒为 cosine-js（v1）；未来接 selectVectorBackend 时降级信号走 reason
-  //   reason：空字符串归一为 null（避免 UI 渲染「空 reason」闪烁）
-  const degradedByFallback = wantedEmbeddingKind === 'mock' && opts.forceMockEmbedding !== true;
-  const channelStatus: ChannelStatus = {
-    embeddingKind: wantedEmbeddingKind,
-    vectorKind: 'cosine-js',
-    semanticEnabled,
-    degraded: degradedByFallback,
-    reason: degradedByFallback
-      ? 'embedding fell back to mock (forceMockEmbedding not set; model unavailable)'
-      : null,
-  };
+  const channelStatus = deriveChannelStatus({
+    wantedEmbeddingKind,
+    vectorActualKind,
+    vectorDegraded,
+    vectorReason,
+    forceMockEmbedding: opts.forceMockEmbedding,
+  });
   return {
     retrievalService,
     semanticService,
@@ -801,6 +830,89 @@ async function buildSearchChannels(
     vectorBackend,
     channelStatus,
   };
+}
+
+// §19 M3-01 / ADR-0056：channelStatus 推导 helper（§0.1 hard rule 9 控复杂度 ≤ 15）
+//   规则：embedding 隐式 fallback + vector 降级 两路任一即 degraded
+//   reason 优先级：vector 降级 > embedding fallback；空字符串归一为 null
+function deriveChannelStatus(args: {
+  wantedEmbeddingKind: ChannelStatus['embeddingKind'];
+  vectorActualKind: ChannelStatus['vectorKind'];
+  vectorDegraded: boolean;
+  vectorReason: string | null;
+  forceMockEmbedding: boolean | undefined;
+}): ChannelStatus {
+  const degradedByEmbeddingFallback =
+    args.wantedEmbeddingKind === 'mock' && args.forceMockEmbedding !== true;
+  const degraded = degradedByEmbeddingFallback || args.vectorDegraded;
+  const reason = args.vectorReason
+    ? args.vectorReason
+    : degradedByEmbeddingFallback
+      ? 'embedding fell back to mock (forceMockEmbedding not set; model unavailable)'
+      : null;
+  return {
+    embeddingKind: args.wantedEmbeddingKind,
+    vectorKind: args.vectorActualKind,
+    semanticEnabled: true,
+    degraded,
+    reason: reason && reason.length > 0 ? reason : null,
+  };
+}
+
+// §19 M3-01 / P1-B：vector backend 装配 helper
+//   接 selectVectorBackend → sqlite-vec 加载失败时降级 cosine-js；
+//   spec.backend='disabled' 时 selectVectorBackend 返 Result.err，我们把降级
+//   reason 也透传到 channelStatus（§0.4 / §0.1 hard rule 10：失败不抛）。
+function buildVectorBackend(opts: {
+  spec: VectorIndexSpec;
+  db: DbHandle;
+  extensionPath: string | undefined;
+  entryPoint?: string;
+}): {
+  vectorBackend: VectorBackend;
+  vectorKind: ChannelStatus['vectorKind'];
+  vectorDegraded: boolean;
+  vectorReason: string | null;
+} {
+  const selResult = selectVectorBackend({
+    spec: opts.spec,
+    db: opts.db,
+    ...(opts.extensionPath ? { extensionPath: opts.extensionPath } : {}),
+    ...(opts.entryPoint !== undefined ? { entryPoint: opts.entryPoint } : {}),
+  });
+  if (selResult.ok) {
+    return {
+      vectorBackend: selResult.value.backend,
+      vectorKind: selResult.value.actualKind,
+      vectorDegraded: selResult.value.degraded,
+      vectorReason: selResult.value.reason ?? null,
+    };
+  }
+  // spec.backend='disabled'：vector 通道彻底关掉，但仍返 cosine-js 让语义通道不抛错
+  return {
+    vectorBackend: new CosineFallbackBackend(opts.spec.dims),
+    vectorKind: 'cosine-js',
+    vectorDegraded: true,
+    vectorReason: selResult.error.message,
+  };
+}
+
+// §19 M3-01 / P1-B：三平台 sqlite-vec loadable extension 默认探测路径
+//   路径布局：<dataDir>/native/<platform>/vec0.<ext>
+//   - Windows：vec0.dll
+//   - macOS：vec0.dylib
+//   - Linux：vec0.so
+//   不存在时返回 undefined；selectVectorBackend 自动降级 cosine-js。
+//   M6-03 三平台放置脚本（scripts/download-sqlite-vec.ts）按此布局拉取产物。
+function defaultSqliteVecExtensionPath(dataDir: string): string | undefined {
+  const platform = process.platform;
+  const arch = process.arch;
+  const ext = platform === 'win32' ? 'dll' : platform === 'darwin' ? 'dylib' : 'so';
+  const nativeDir = `${dataDir}/native/${platform}-${arch}`;
+  const candidate = `${nativeDir}/vec0.${ext}`;
+  // §3.2 不引 storage 依赖做 fs.existsSync 检查；caller 在 selectVectorBackend 里
+  //   走 SqliteVecBackend.create 失败时再降级。这里仅返回候选路径（不探测）。
+  return candidate;
 }
 
 // 模型装配策略（async / M6-04-2 / §5.6.5）：

@@ -149,6 +149,6 @@ describe('renderActiveSkill', () => {
       instructions: '  \n  body  \n  ',
     });
     expect(out.renderedBody).toContain('body');
-    expect(out.renderedBody).not.toMatch(/  body  /);
+    expect(out.renderedBody).not.toMatch(/ {2}body {2}/);
   });
 });

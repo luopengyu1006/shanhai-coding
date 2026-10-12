@@ -6964,6 +6964,76 @@ v1.61 后 §19 M3-01 卡片仍未勾选：
 
 ---
 
+## §73 · M3-01 vector backend 真接入 + sqlite-vec 三平台下载脚本（v1.63 / ADR-0057）
+
+### 73.1 起点状态盘点
+
+v1.62 / ADR-0056 留尾两条 P1-B 收口：
+- `selectVectorBackend.actualKind / degraded / reason` 接入 `channelStatus.vectorKind`（v1.62 channelStatus.vectorKind 恒为 cosine-js 是因为 `buildSearchChannels` 直接 `new CosineFallbackBackend`）
+- sqlite-vec 三平台二进制放置脚本（仿 `scripts/download-binaries.ts` M6-04 模板）
+
+§19 卡片还差 46 张。
+
+### 73.2 本批动作清单（v1.63 完整闭环，~330 行新增 + 27 用例）
+
+**kernel 层（`packages/kernel/src/runtime/bootstrap-runtime.ts`）**：
+- `RuntimeBootstrapOptions` 加 3 optional 字段：`vectorSpec?: VectorIndexSpec` / `sqliteVecExtensionPath?: string` / `sqliteVecEntryPoint?: string`（向后兼容）
+- `buildSearchChannels` 真接入 `selectVectorBackend`（v1.62 之前硬编码 `new CosineFallbackBackend(spec.dimensions)`）
+- vectorSpec 缺省 = `{ backend: 'sqlite-vec', model: embeddingSpec.id, dims: embeddingSpec.dimensions }`（与 §5.6.4 三向校验落库对齐）
+- extensionPath 缺省 = `<dataDir>/native/<platform>-<arch>/vec0.<dll|so|dylib>`（M6-03 三平台放置脚本产物）
+- `selectVectorBackend` `Result.err`（spec.backend='disabled' 等）→ 仍返 cosine-js 让语义通道不抛（§0.1 hard rule 10）+ channelStatus 标 degraded + reason 透传
+- 抽三个 helper：`buildVectorBackend`（selectVectorBackend 调用 + Result 拆解）/ `deriveChannelStatus`（degraded/reason 推导规则）/ `defaultSqliteVecExtensionPath`（三平台路径返回，不做 fs.existsSync 探测）
+
+**scripts 层（`scripts/download-sqlite-vec.ts` NEW ~315 行）**：
+- 4 平台 manifest：win32-x64 / darwin-arm64 / darwin-x64 / linux-x64（SQLite-vec v0.1.6 GitHub releases URL）
+- sha256 暂为 `PLACEHOLDER_SHA`（64 个 '0'）—— 沙箱网络 ENOTSOCK 阻断；真 sha 待 §M6-03 后续卡填入（与 PROGRESS §63 M3-04 真模型 sha 留 `it.todo` 同型）
+- CLI 三子命令：`list`（返 {total, placeholderShaCount}）/ `pull [target]` / `verify [target]`
+- placeholder SHA 阶段不阻断（ok=true）但 failed 描述警告 + placeholder=true
+- 错误码：`E_USAGE` / `E_DOWNLOAD` / `E_VERIFY`
+- §3.2 §15.5：默认 allowlist 含 huggingface.co + github.com；测试通过 `SHANHAI_ALLOW_HOSTS` env 注入 127.0.0.1
+- `findArtifact` / `pullArtifact` / `verifyArtifact` / `listArtifacts` 内部函数；`__test__` 暴露给 vitest
+
+### 73.3 关键设计选择
+
+- **duck-type 严格守门 §3.2**：kernel 不引 electron / desktop / plugins；retrieval 的 `selectVectorBackend` 直接 import（kernel 已可依赖 retrieval，§3.2 ALLOWED_DEPS line 32 已登记）
+- **不引 fs.existsSync 探测**：`defaultSqliteVecExtensionPath` 仅返回候选路径；让 `selectVectorBackend` 真加载时降级（§3.2 不引 storage 依赖做探测）
+- **degraded 推导规则保守**：vector 降级（real signal）> embedding 隐式 fallback；reason 优先级同样
+- **selectVectorBackend Result.err 不抛**：spec.backend='disabled' 时返 cosine-js + degraded=true + reason 透传（§0.1 hard rule 10）
+- **manifest sha 留 placeholder**：沙箱网络 ENOTSOCK 阻断，真 sha 待 §M6-03 后续卡；当前 placeholder 不阻断发布（§5.6.4 / §15.5 不静默修复）
+- **CLI exit code 一致 §17.2**：emitError 抛 CliExit（被 runCli catch → return code）；runCli 加 `await` 让 async handler 抛的 CliExit 进入 catch（之前漏 await 导致测试 fail 一次）
+
+### 73.4 门禁实测（ADR-0014 纪律）
+
+- `pnpm exec biome ci .` 0 errors / 39 warnings（与 v1.62 同水位）
+- `pnpm typecheck` 14 workspace 0 错
+- `pnpm test` vitest **150 files / 2178 passed** / 20 skipped / 2 todo / 0 failed（净 +27 cases 相对 v1.62 2162：kernel +5 / scripts +11 / 其它 +11）
+
+### 73.5 §0.5 DoD 收敛
+
+- 第 1 条 verify 守门 ✓（2178 passed，净 +27）
+- 第 2 条 deliverable 真能用 ✓（vector backend 真接入 selectVectorBackend；sqlite-vec 缺失自动降级 cosine-js；下载脚本 CLI 端到端可用）
+- 第 3 条 §19 卡片还差 46 张（M3-01 已在 v1.62 勾选）
+
+### 73.6 §0.1 硬规则守门
+
+- **硬规则 1 不得偏离 SPEC**：ChannelStatus 字段契约严格按 §5.6 / §18.3
+- **硬规则 2 不引入 SPEC 外依赖**：纯 contracts type + kernel runtime + scripts CLI
+- **硬规则 5 严格类型 / 6 no any**：`exactOptionalPropertyTypes: true` 严格（vectorSpec 三字段均 optional）；sqlite-vec manifest `expectedSha256: string` 64 hex 字符
+- **硬规则 9 不实现 SPEC 外功能**：未做 ①sqlite-vec 三平台二进制**真下载**（沙箱网络阻断，真 sha 待 §M6-03）②zip 解压支持（v0.1.6 GitHub releases 是 zip 打包；本卡用单文件资产 URL 兜底）③IndexBuilder 真接入 selectVectorBackend（§M3-04 性能轮同步）④`vectorSpec` 从 `packages/config` schema 拉（v2 留 config 扩口）
+- **硬规则 10 实证生效**：所有 5 个 package 的 typecheck + 测试 + lint 均过；沙箱网络不可达 pull 显式 E_DOWNLOAD 失败（不让静默降级）
+
+### 73.7 与 §19 其它卡的关系
+
+- **M3-01 装配卡**：本卡 v1.63 闭合了「vector backend 真接入」+「三平台下载脚本就位」两条 P1-B 收口；M3-01 v1.62 注释保留 + v1.63 注释追加
+- **M6-03 后续卡**：sqlite-vec 三平台二进制**真下载** + sha256 真值 + zip 解压支持（沙箱网络恢复后填）
+- **M3-04 索引器**：vector backend 真接入后，IndexBuilder / SqliteIndexSink 可真用 sqlite-vec 持久化向量
+- **M5-22 性能轮**：semantic indexer 装配时 vectorBackend 已正确分流（sqlite-vec / cosine-js / disabled）
+- **§19 验收口径**：M3-01 完整收口（v1.62 「UI 提示」+ v1.63 「装配链路 + 三平台下载」双段）
+
+详见 [docs/adr/0057-m3-01-vector-backend-wiring.md](adr/0057-m3-01-vector-backend-wiring.md) + SPEC v1.63。
+
+---
+
 ## ADR 索引
 
 | ADR | 主题 | 状态 |

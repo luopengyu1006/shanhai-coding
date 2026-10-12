@@ -17,6 +17,7 @@ import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import { join } from 'node:path';
 import type { AgentEvent, asSessionId, LlmRequest, LlmStreamChunk } from '@shanhai/contracts';
+import { DEFAULT_LOCAL_EMBEDDING_SPEC } from '@shanhai/contracts';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { bootstrapRuntime } from './runtime/bootstrap-runtime.ts';
 
@@ -763,6 +764,167 @@ describe('runtime-bootstrap §19 M5-04 — vectorIndexRepo + onCheckpointRestore
       expect(after.every((c) => c.path !== 'src/payment.ts')).toBe(true);
     } finally {
       cleanup();
+    }
+  });
+});
+
+// —— P1-B / §19 M3-01 vector backend 装配链路 + channelStatus 收口 ——
+describe('runtime-bootstrap §19 M3-01 / P1-B — channelStatus vector backend', () => {
+  // §18.3 降级原则：spec.backend='sqlite-vec' 但 extension 缺失 → cosine-js + degraded=true
+  it('sqlite-vec 缺失 → channelStatus.vectorKind=cosine-js + degraded=true + reason', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'shanhai-p1b-missing-'));
+    const rt = await bootstrapRuntime({
+      dataDir,
+      workspaceRoot: dataDir,
+      providers: { chat: (req: unknown) => new EmptyChatProvider().chat(req as never) },
+      forceMockEmbedding: true,
+      // 缺省 <dataDir>/native/<platform>-<arch>/vec0.<dll|so|dylib> 不存在 → 降级
+    });
+    try {
+      const cs = rt.channelStatus;
+      expect(cs.vectorKind).toBe('cosine-js');
+      expect(cs.degraded).toBe(true);
+      // reason 含 sqlite-vec load failure 信号（selectVectorBackend 透传）
+      expect(cs.reason).toBeTruthy();
+      expect(cs.reason ?? '').toMatch(/sqlite-vec|extension|load/i);
+      // embeddingKind 仍按 opts 推断（forceMockEmbedding=true → 'mock'）
+      expect(cs.embeddingKind).toBe('mock');
+      expect(cs.semanticEnabled).toBe(true);
+    } finally {
+      try {
+        await rt.shutdown();
+      } catch {
+        // ignore
+      }
+      try {
+        rmSync(dataDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+      } catch {
+        // ignore EBUSY on Windows
+      }
+    }
+  });
+
+  it('spec.backend=cosine-js（显式 cosine-js）→ channelStatus.vectorKind=cosine-js + degraded=false', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'shanhai-p1b-cosine-'));
+    const rt = await bootstrapRuntime({
+      dataDir,
+      workspaceRoot: dataDir,
+      providers: { chat: (req: unknown) => new EmptyChatProvider().chat(req as never) },
+      forceMockEmbedding: true,
+      vectorSpec: {
+        backend: 'cosine-js',
+        model: DEFAULT_LOCAL_EMBEDDING_SPEC.id,
+        dims: DEFAULT_LOCAL_EMBEDDING_SPEC.dimensions,
+      },
+    });
+    try {
+      const cs = rt.channelStatus;
+      expect(cs.vectorKind).toBe('cosine-js');
+      // 显式 cosine-js 不是降级（spec.backend 与 actualKind 一致）
+      expect(cs.degraded).toBe(false);
+      expect(cs.reason).toBeNull();
+    } finally {
+      try {
+        await rt.shutdown();
+      } catch {
+        // ignore
+      }
+      try {
+        rmSync(dataDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+      } catch {
+        // ignore EBUSY on Windows
+      }
+    }
+  });
+
+  it('spec.backend=disabled → channelStatus.vectorKind=cosine-js + degraded=true + reason 含 disabled', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'shanhai-p1b-disabled-'));
+    const rt = await bootstrapRuntime({
+      dataDir,
+      workspaceRoot: dataDir,
+      providers: { chat: (req: unknown) => new EmptyChatProvider().chat(req as never) },
+      forceMockEmbedding: true,
+      vectorSpec: {
+        backend: 'disabled',
+        model: DEFAULT_LOCAL_EMBEDDING_SPEC.id,
+        dims: DEFAULT_LOCAL_EMBEDDING_SPEC.dimensions,
+      },
+    });
+    try {
+      const cs = rt.channelStatus;
+      expect(cs.vectorKind).toBe('cosine-js');
+      expect(cs.degraded).toBe(true);
+      expect(cs.reason ?? '').toMatch(/disabled/i);
+    } finally {
+      try {
+        await rt.shutdown();
+      } catch {
+        // ignore
+      }
+      try {
+        rmSync(dataDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+      } catch {
+        // ignore EBUSY on Windows
+      }
+    }
+  });
+
+  it('sqlite-vec 路径显式指向不存在路径 → channelStatus 降级信号', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'shanhai-p1b-badpath-'));
+    const rt = await bootstrapRuntime({
+      dataDir,
+      workspaceRoot: dataDir,
+      providers: { chat: (req: unknown) => new EmptyChatProvider().chat(req as never) },
+      forceMockEmbedding: true,
+      // 显式指向不存在路径（绕过缺省路径）
+      sqliteVecExtensionPath: '/no/such/path/vec0.dll',
+    });
+    try {
+      const cs = rt.channelStatus;
+      expect(cs.vectorKind).toBe('cosine-js');
+      expect(cs.degraded).toBe(true);
+      expect(cs.reason).toBeTruthy();
+    } finally {
+      try {
+        await rt.shutdown();
+      } catch {
+        // ignore
+      }
+      try {
+        rmSync(dataDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+      } catch {
+        // ignore EBUSY on Windows
+      }
+    }
+  });
+
+  it('forceMockEmbedding=true + sqlite-vec 缺失 → embeddingKind=mock（不算 fallback）+ degraded 来自 vector', async () => {
+    // §0.4 / channelStatus 推导规则：embeddingKind='mock' 且 caller 显式 forceMockEmbedding=true
+    //   → degradedByEmbeddingFallback=false；degraded 仅来自 vector 降级
+    const dataDir = mkdtempSync(join(tmpdir(), 'shanhai-p1b-mockexplicit-'));
+    const rt = await bootstrapRuntime({
+      dataDir,
+      workspaceRoot: dataDir,
+      providers: { chat: (req: unknown) => new EmptyChatProvider().chat(req as never) },
+      forceMockEmbedding: true,
+    });
+    try {
+      const cs = rt.channelStatus;
+      expect(cs.embeddingKind).toBe('mock');
+      expect(cs.degraded).toBe(true); // 来自 vector 降级
+      // reason 来自 vector 降级（非 embedding fallback）
+      expect(cs.reason ?? '').toMatch(/sqlite-vec|extension|load/i);
+    } finally {
+      try {
+        await rt.shutdown();
+      } catch {
+        // ignore
+      }
+      try {
+        rmSync(dataDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+      } catch {
+        // ignore EBUSY on Windows
+      }
     }
   });
 });
