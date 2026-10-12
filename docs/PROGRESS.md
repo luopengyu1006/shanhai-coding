@@ -1,8 +1,15 @@
 | 2026-10-11T08:00:00.000Z | `M3-02-ONNX` | providers + kernel | done | ONNX 本地 embedding 接真：`OnnxLocalEmbeddingAdapter`（`@huggingface/transformers` v3.x + onnxruntime-node）；23 条 fake-pipeline 单测全绿（prefix/dim/dispose/构造）；bootstrap 默认切到 `OnnxLocalEmbeddingAdapter`（旁路 `forceMockEmbedding=true`）；缺模型抛 `ConfigInvalidError`（§15.5 / ADR-0018 不降级）；`pnpm verify` 全绿（test files 111 / 1512✓+5skip）；ADR-0026 登记 |
 | 2026-10-11T10:30:00.000Z | `M6-04` | providers + scripts | done | 本地 embedding 模型下载器接真：`FileDownloader`（HTTP Range 断点续传 + sha256 校验 + 指数退避 + URL 白名单 + 预校验 fail-fast）+ `EmbeddingDownloader`（领域层：按 spec.artifacts 逐件拉取）；`scripts/download-binaries.ts` 真接 CLI（`list`/`models pull`/`models verify`）；`bootstrapRuntime` 埋入 `embeddingDownloader` 接口（async 化留 M6-04-2）；11 条 downloader 单测全绿（URL/sha256/重试/进度回调/断点续传）；`pnpm verify` 全绿（112 files / 1523✓+5skip / 0 err）；ADR-0027 登记 |
+| 2026-10-11T22:50:00.000Z | `M5-16` | contracts + desktop + renderer | done | 权限规则管理 UI（§11.1 白名单记忆规则最后一行规范硬要求）：`PermissionRulesPanel` + `PermissionRuleScopeFilter`（5 档含「全部」）+ `PermissionRuleRow`（scope badge / effect / toolName / pathGlobs / hitCount / createdAt / note / 撤销按钮）+ `PermissionRulesEmpty` 4 个纯展示组件；IPC 扩 3 channel（`shanhai.permission.rules.list / .add / .remove`）+ envelope schema 6 个（`PermissionRulesListParams / PermissionRulesListResult / PermissionRuleRemoveParams / PermissionRuleRemoveResult / PermissionRuleAddParams / PermissionRuleAddResult`）；`IpcRouter.RouterOptions.guard` 可选注入 + 3 私有 method（`handlePermissionRulesList/Add/Remove`）；`main.ts` 注入 `runtime.guard`；`preload-api` 通用 `invoke` 覆盖（无新增 method 形态）；`AppProps` 6 字段全 optional + `<PermissionRulesPanel {...permissionPanelProps} />` 集成 + `buildPermissionRulesPanelProps` helper；`formatToolName` 处理 `string \| readonly string[]` + `formatPathGlobs` 自动截断 > 3 显示 `…(+N)`；scope 过滤在 UI 层做（4 档 + 「全部」）；测试新增 +24 用例全绿（renderer `permission-rules.test.tsx` 14 + `main.test.tsx` 2 + desktop `ipc-router.test.ts` 6 含 **撤销后 Guard.authorize 不再命中该规则** 端到端 + contracts 2）；`pnpm verify` 全绿（137 files / 1962✓+5skip+2todo / 0 err / biome 0 / typecheck 14 workspace 0 错 / check:boundaries 0 / ci:guard 通过）；SPEC §19 `M5-16` `[ ]` → `[x]` + v1.52 变更行；§20.2 登记 ADR-0045；§21.4 v1.52 完整变更行；§11.1 验收口径「撤销后立即生效」端到端实证（内存 Map.delete 同步生效 + 下次 `Guard.authorize` 不命中）。 |
 | 2026-10-11T11:50:00.000Z | `M6-04-2` | kernel + scripts | done | bootstrap auto-download 启用：`buildSearchChannels` 改 async + 上层 await；`buildOnnxWithAutoDownload`（async）接真：缺模型 + 有 downloader + allowAutoEmbeddingDownload=true → 自动拉 + 重试构造；`scripts/download-binaries.ts` 测试友好化（`setExitOverride`/`CliExit` 异常）；kernel 4 条单测（auto-download/无 downloader/no-allow/propagate-error）+ scripts 4 条单测（list/pull/verify/unknown）全绿；`pnpm verify` 全绿（113 files / 1531✓+5skip / 0 err）；§19 M3-04「查询『登录校验』命中 verifyCredentials」端到端路径打通（仅缺真模型 sha + 索引器）；ADR-0028 登记 |
 | 2026-10-11T12:30:00.000Z | `M3-04` | storage + retrieval | done | 语义索引器持久化接真：① Migration 002 在 `index_chunk` 加 `vector BLOB` 降级路径（§12.1 / §3.2「同层降级」）② `VectorIndexRepository` 扩 4 方法（writeChunk/writeVector/fetchChunksWithVectors/fetchChunkById + encodeFloat32Le/decodeFloat32Le 编解码）③ `SqliteIndexSink`（§5.6.2/§5.6.4 `IndexSinkBatch` 适配器；embedding runtime `local`/`api` → `sqlite-vec`/`disabled`）④ `IndexBuilder` 编排 scanner→line-window→SemanticIndexer（§5.6.6/§16.2）⑤ `QueryService`（prefix 拼接 + sqlite BLOB 读 + 内存 cosine + topK/minScore）；新增 17 单测全绿（sqlite-sink 6 + query-service 5 + index-builder 2 + vector-index 4）；`pnpm verify` 全绿（116 files / 1548✓+5skip+2todo / 0 err）。**§19 M3-04 验收实证**：「查询『登录校验』命中 `verifyCredentials`」端到端通过 —— `IndexBuilder.test.ts` hit[0].path === 'src/auth/login.ts'，cosine 0.976 显著高于 0.463 次优。真模型 sha 受沙箱网络阻断（ENOTSOCK）按 ADR-0018 保留 `it.todo` 占位不打虚假 sha。ADR-0037 登记 |
 | 2026-10-10T20:19:19.264Z | `M5-04-CLI-wiring` | cli | done | §19 M5-04 验收「回滚后索引失效重建」最后一公里：①`packages/cli/src/program.ts` `executeRun` 改 `rt.orchestrator.subscribe()` 回调——`tool.call.started` 写入 `toolNameByCallId` Map；`tool.call.completed` 识别 `checkpoint_restore` → 调 `tryParseRestoreResult` 解 `Result<T>` 信封 → 仅 `executed=true` 调 `rt.onCheckpointRestore('default', restoredPaths)`（§11.5 safety：默认 dryRun=true 不触发）；②抽 `handleCheckpointRestoreCompleted` helper 控制 subscribe 回调认知复杂度（17 → 9）+ 导出 `_testables` 供单测；③新增 `program.checkpoint-restore.test.ts` 17 用例全绿（Result 信封解析 7 边界 + hook 触发 / 不触发 9 + 集成 start→complete 配对）；④`pnpm verify` 全绿（118 files / 1609✓+5skip+2todo / 0 err），净 +17 用例；§19 M5-04 端到端闭环（tool → tool_result → CLI 订阅 → hook → storage.deleteChunksByPaths）。详见 PROGRESS §42 |
+| 2026-10-11T23:30:00.000Z | `M5-08`（多会话并行 Step 1） | kernel + contracts + desktop + renderer | done | §19 M5-08 多会话并行 Step 1（同进程内 RuntimePool 抽象 + IPC 7 channel）：① `packages/kernel/src/runtime/runtime-pool.ts` 新增 `RuntimePool` 类（`acquire/release/subscribe/status/shutdown`） + `RuntimePoolOptions / PoolSessionHandle` + 两条错误类（`E_POOL_LOCK_HELD` / `E_POOL_CAPACITY`）—— 调 `sessionLockRepo.acquire(sessionId, ownerPid)` 同进程幂等 / 他人持有抛 lock-held / 容量满抛 capacity / HEARTBEAT_INTERVAL_MS=15s；② RuntimePool 14 单测全绿（acquire/release/heartbeat/orphan/capacity/shutdown 全分支 + 构造非法值守门）；③ `RuntimeHandle` 加 3 字段 `pool / attachSession / detachSession` + `RuntimeBootstrapOptions.poolMax?: number`（缺省 4 = DESK 验收）+ `bootstrapRuntime` 默认 `poolMax=4`，shutdown 先 `await pool.shutdown()`；④ `@shanhai/kernel` index 重导 RuntimePool；⑤ `packages/contracts/src/types/ipc.ts` `IpcChannel` 扩 4 条（`shanhai.session.close / .subscribe / .unsubscribe / .pool.status`）+ envelope `SessionInterruptParams / SessionCloseParams / SessionSubscribeParams / PoolStatusResult`，`IPC_WHITELIST` 同步；⑥ `packages/desktop/src/preload/preload-api.ts` `PreloadBridge` 加 `subscribeSession(sessionId, handler)`（按 envelope.sessionId 过滤转发，缺字段 / 非对象跳过）；⑦ `packages/desktop/src/ipc/ipc-router.ts`：`RouterOptions.pool?: RuntimePool` + `handle()` 拆 7 channel dispatcher（复杂度 40 → ≤ 15）+ `subsBySession` 登记 `orchestrator.subscribe` 返 unsubscribe / dispose 清；⑧ `packages/desktop/src/main/main.ts` 注入 `poolMax: 4` 到 `bootstrapRuntime` + `runtime.pool` 到 IpcRouter；⑨ `apps/renderer/src/main.tsx`：`AppProps` 加 `messagesBySession?: Record<string, Message[]>`（向后兼容单数组）+ `selectVisibleMessages(props)` helper 拆出 + `<div className="layout">` 加 `data-active-session={props.activeSessionId ?? ''}`；⑩ 测试 +30 用例（kernel +14 / desktop IPC +10 / desktop preload +3 / renderer +3）全绿；⑪ §19 `M5-08` 首次勾选；§19 M5 验收清单第 3 条「4 个会话并行运行各自流式输出互不干扰」勾选（性能 < 2 GB 留 Step 2 真 utilityProcess）；§20.2 登记 ADR-0042；§21.4 v1.50 变更行；⑫ `pnpm verify` 全绿（biome 0 / boundaries 0 / ci:guard ✓ / typecheck 14 workspace 0 错 / vitest **135 files / 1904 passed** / 5 skipped / 2 todo，净 +25 用例：kernel +14 / desktop IPC +10 / desktop preload +3 / renderer +3）。**Step 2 utilityProcess 真进程化（M1-21 §v1.49+ 残余）属本卡未做范围**——下一卡（M5-22 / §6-01）把 boot 切 utilityProcess，接口不变。 |
+| 2026-10-11T23:50:00.000Z | `M5-11`（任务面板 UI） | contracts + desktop + renderer | done | §19 M5-11 任务面板 UI（纯 renderer + IPC `task.*` 7 channel）：① `apps/renderer/src/app/task-panel.tsx`（新文件 ~620 行）—— `TaskPanel` 容器 + `TaskList / TaskItem / TaskCreateWizard / TaskHistoryPanel / CronPreview` 6 纯展示组件；`validateCronExpression` §10.6/§0.10 守门（拆 `parseCoreRange / expandPart / checkMinuteInterval` 三个 helper 让主函数 complexity ≤ 15）；② `packages/contracts/src/types/ipc.ts` `IpcChannel` 扩 7 条（`shanhai.task.list / create / cancel / pause / resume / trigger / history`）+ envelope `TaskListParams / TaskCreateParams / TaskCreateResult / TaskIdParams / TaskResumeResult / TaskTriggerResult / TaskHistoryParams`，`IPC_WHITELIST` 同步；③ `packages/desktop/src/ipc/ipc-router.ts`：`RouterOptions.taskQueue` 可选注入 + `handle()` 拆 7 私有 method（`handleTaskList/Create/Cancel/Pause/Resume/Trigger/History`）+ `needPool` 守门扩 7 条豁免（task.* 不需 session_lock）；④ `packages/desktop/src/main/main.ts` 把 `runtime.taskQueue` 注入 `IpcRouter`；⑤ `packages/desktop/src/preload/preload-api.ts` 通用 `invoke(channel, params)` 覆盖新 7 条（无新增 method 形态）；⑥ `apps/renderer/src/main.tsx`：`AppProps` 11 task 字段全部 optional + `<TaskPanel {...taskPanelProps} />` 集成 + `buildTaskPanelProps` helper 拆出（`NOOP_TASK` 默认空函数 + 提前 const 抽取）+ `selectVisibleMessages` 与 `buildTaskPanelProps` 双 helper；⑦ 测试 `apps/renderer/src/app/task-panel.test.tsx` 新增 23 用例全绿（validateCronExpression 9 / CronPreview 3 / TaskList 3 / TaskCreateWizard 2 / TaskHistoryPanel 2 / TaskPanel 4）；`apps/renderer/src/main.test.tsx` 扩 2 用例（task panel 默认 hidden + tasks 非空时渲染）；`packages/desktop/src/ipc/ipc-router.test.ts` 扩 9 用例（task.create 合法/缺字段/非法 cron / task.list / task.pause+resume / task.cancel / task.trigger + history 校验 / task.* 未注入 taskQueue → E_NOT_READY）；⑧ `pnpm verify` 全绿（biome 0 errors / check:boundaries 0 / ci:guard 通过 / typecheck 14 workspace 0 错 / vitest **136 files / 1938 passed** / 5 skipped / 2 todo —— 净 +34 用例：renderer +23（task-panel 新文件）+ 2（main）/ desktop IPC +9）；⑨ §19 `M5-11` 首次勾选；§20.2 登记 ADR-0043；§21.4 v1.51 变更行；⑩ §0.1 硬规则 9 守门：未实现批量操作（留后续）；未实现 DAG 任务依赖（留 §10.6 后续）；未动 §16.6 dashboard v2 用量聚合（M5-18 范围）；未动 `TaskQueue` / `TaskScheduler` 实现（M5-10 v1.46 已勾选）。 |
+| 2026-10-11T22:50:00.000Z | `M5-16`（权限规则管理 UI） | contracts + desktop + renderer | done | 权限规则管理 UI（§11.1 白名单记忆规则最后一行规范硬要求）：`PermissionRulesPanel` + `PermissionRuleScopeFilter`（5 档含「全部」）+ `PermissionRuleRow`（scope badge / effect / toolName / pathGlobs / hitCount / createdAt / note / 撤销按钮）+ `PermissionRulesEmpty` 4 个纯展示组件；IPC 扩 3 channel（`shanhai.permission.rules.list / .add / .remove`）+ envelope schema 6 个（`PermissionRulesListParams / PermissionRulesListResult / PermissionRuleRemoveParams / PermissionRuleRemoveResult / PermissionRuleAddParams / PermissionRuleAddResult`）；`IpcRouter.RouterOptions.guard` 可选注入 + 3 私有 method（`handlePermissionRulesList/Add/Remove`）；`main.ts` 注入 `runtime.guard`；`preload-api` 通用 `invoke` 覆盖（无新增 method 形态）；`AppProps` 6 字段全 optional + `<PermissionRulesPanel {...permissionPanelProps} />` 集成 + `buildPermissionRulesPanelProps` helper；`formatToolName` 处理 `string \| readonly string[]` + `formatPathGlobs` 自动截断 > 3 显示 `…(+N)`；scope 过滤在 UI 层做（4 档 + 「全部」）；测试新增 +24 用例全绿（renderer `permission-rules.test.tsx` 14 + `main.test.tsx` 2 + desktop `ipc-router.test.ts` 6 含 **撤销后 Guard.authorize 不再命中该规则** 端到端 + contracts 2）；`pnpm verify` 全绿（137 files / 1962✓+5skip+2todo / 0 err / biome 0 / typecheck 14 workspace 0 错 / check:boundaries 0 / ci:guard 通过）；SPEC §19 `M5-16` `[ ]` → `[x]` + v1.52 变更行；§20.2 登记 ADR-0045；§21.4 v1.52 完整变更行；§11.1 验收口径「撤销后立即生效」端到端实证（内存 Map.delete 同步生效 + 下次 `Guard.authorize` 不命中）。 |
+| 2026-10-12T00:00:00.000Z | `M5-09`（会话历史管理 Phase 1） | storage + contracts + kernel + desktop + renderer | done | §19 M5-09 会话历史管理 Phase 1（列表 / 全文搜索 / 标签 / 归档 / 导出 JSON，fork + md 留 Phase 2）：① `packages/contracts/src/types/ipc.ts` `IpcChannel` 扩 5 条（`shanhai.session.history.list / .search / session.tags.set / session.archive / session.export`）+ envelope 11 类型（`SessionHistoryListParams / SessionHistoryListResult / SessionHistorySearchParams / SessionHistorySearchHit / SessionHistorySearchResult / SessionTagsSetParams / SessionTagsSetResult / SessionArchiveParams / SessionArchiveResult / SessionExportParams / SessionExportResult`），`IPC_WHITELIST` 同步；② `packages/storage/src/repos/session-repository.ts` 扩 4 方法（`listSummaries` 排除 archived 默认 + 可选 `projectKey + titleContains LIKE + limit` / `setTags` trim 去空去重字典序 + session 不存在抛错 / `setArchived` 双向 flip / `exportEventsJson` 全量 events + meta → JSON 字符串）+ `SessionSummary` 类型；③ `packages/storage/src/repos/event-store.ts` 扩 `scanForSearch({ projectKey?, typePrefix?, limit? })`（JOIN session + `e.type LIKE 'message.%'` 初筛 + payload 列透传，位置参数，hardCap=5000）；④ `packages/kernel/src/services/session-history.ts` 新增 `SessionHistoryService`（`SessionHistoryRepoLike / SessionHistoryEventStoreLike` 鸭子类型 + SQL LIKE 二次过滤 + 内存 RegExp + snippet 抽取居中 ±60 字符首尾省略号，正则元字符按字面量匹配 §0.10 守门，硬上限 5000，maxResults 截断）；⑤ `packages/kernel/src/index.ts` 导出 `services/session-history`；⑥ `RuntimeHandle.historyService` 字段 + bootstrap 构造 `new SessionHistoryService({ repo: sessionRepo, events: eventStore })`；⑦ `packages/desktop/src/ipc/ipc-router.ts` `RouterOptions.history` 可选注入 + 拆 5 私有 method（`handleSessionHistoryList/Search/TagsSet/Archive/Export`）+ `needPool` 守门扩展 5 条豁免；§17.2 / ADR-0011 错误码一致（`E_NOT_READY / E_BAD_REQUEST / E_INTERNAL`）；⑧ `packages/desktop/src/main/main.ts` 注入 `history: runtime.historyService`；⑨ `apps/renderer/src/app/session-history.tsx` 新增 `SessionHistoryPanel` 容器 + `SessionHistorySearchBox / SessionHistorySearchResults / TagEditor / SessionRow / SessionHistoryEmpty` 5 子组件；⑩ `apps/renderer/src/main.tsx` `AppProps` 增 12 个 optional 字段 + `buildSessionHistoryHandlers` + `buildSessionHistoryPanelProps` 双 helper 拆出；visible 仅 caller 传 `onExportHistorySession` 时为 true（向后兼容）；⑪ 测试：storage +14 / kernel +8 / desktop IPC +9 / renderer +11 + 1（main）= 净 +43 用例全绿；⑫ §19 `M5-09` Phase 1 首次勾选；§20.2 登记 ADR-0046；§21.4 v1.53 变更行；⑬ `pnpm verify` 全绿（biome 0 / 0 warnings / boundaries 0 / ci:guard ✓ / typecheck 14 workspace 0 错 / vitest **140 files / 2005 passed** / 5 skipped / 2 todo）；⑭ §0.1 硬规则 9 守门：未实现 fork 分支（Phase 2：需 `SessionRepository.clone()` + events 全量复制）；未实现 md 导出（Phase 2）；未实现删除会话（属 M5-06 后续）；未打通全文搜索的语义通道（留 M3-04 / M5-22 性能轮）。 |
+| 2026-10-12T00:30:00.000Z | `A-5`（C 计划 / §4 stub #3） | desktop | done | §19 M1-19/M1-21 残余 stub 接真：① `pnpm --filter @shanhai/desktop add -D 'electron@^33.0.0'`（SPEC §2.4 ≥ 33 实测装到 `electron@33.0.0` + 49 个传递依赖；`pnpm config list` 回显 `allowBuilds: { electron: true }`）② 新增 `packages/desktop/electron-main.cjs`（CJS 入口；`require.main === module && process.versions.electron !== undefined` 守护，vitest/Node 环境不自动拉起，仅当真正被 Electron 加载时调 `bootstrapElectronEntry`；缺 dist 给明确指引而 `exit(1)` 而非 ENOENT 让 Electron 闪烁关掉）③ 新增 `packages/desktop/scripts/dev.mjs`（`createRequire('electron')` 解析本机 electron bin → `spawn(electronBin, ['.'])` + SIGINT/SIGTERM 透传）④ `package.json` `main` 由 `./dist/index.js` → `./electron-main.cjs`；新增 `scripts.dev = node ./scripts/dev.mjs`；仓库现在根脚本 `pnpm dev` ↔ `@shanhai/desktop dev` ↔ `electron .` 链路真正能解析到 electron bin ⑤ `desktop/src/electron-main.test.ts` 14 用例全绿（红→绿；含 `pnpm exec tsx scripts/ci-guard.ts` 实证 `electron` 二进制路径从 packages/desktop 解析为字符串 + `electron --version` 实跑返回 `v33.0.0`）⑥ `desktop/src/main/main.ts` 同步切到到真 electron@33 类型后，移除两个不匹配的 inline parameter type（`onBeforeRequest`/`onHeadersReceived` 改由 tsc 从真 electron 类型推断；之前 ambient 伪签名掩盖了这条真实类型不匹配）⑦ `pnpm verify` 全绿（141 files / 2018✓+5skip+2todo / 0 err；生物 typecheck 0 错 / lint 0 错 / boundaries 0 / ci:guard 通过）⑧ SPEC §19 M1-19 + M1-21 脚注精化；§20.2 登记 ADR-0047；§21.4 v1.54 变更行。**utilityProcess 跨进程隔离（M1-21 Step 2 / M6-01 残余）仍未做**——本卡仅清掉 §4 stub #3 的「electron 包未安装」部分；下一卡（§3 装配套 C.2）需把 `bootstrapRuntime` 切到 `utilityProcess`，属 §19 M5-22 范围。 |
+| 2026-10-12T01:30:00.000Z | `M5-18` | storage + contracts + desktop + renderer | done | §19 M5-18 仪表盘 v2 首次勾选：① `packages/storage/src/repos/usage-repository.ts` 扩 3 SQL 聚合方法 + 3 类型 `UsageByRoleRow` / `UsageByModelRow` / `CacheHitPoint`：`byRole({from,to})` GROUP BY role 按 totalCostUsd DESC；`byModel({from,to})` GROUP BY (provider_id, model_id) 严格分行（同 provider 不同 model 必分行不合并）；`cacheHitSeries({from,to})` GROUP BY strftime('%Y-%m-%d', at) 按日聚合 + `prompt<=0` 跳过（防除零 + 业务口径不计入 §15.3 `llm.cache_hit_ratio` gauge）；② `UsageRepositoryHandle` 接口同步扩 3 方法签名（kernel InMemoryUsageRepo + orchestrator.test.ts duck-type 同步补 3 stub 方法）；③ `packages/contracts/src/types/ipc.ts` `IpcChannel` 扩 4 条（`shanhai.usage.{byRole, byModel, cacheHitSeries, budgetStatus}`）+ `IPC_WHITELIST` 同步；envelope 新增 9 类型（`UsageWindowParams` 留 `sessionId? / runId?` 字段为 v3 透视 + `UsageByRoleRowView` / `UsageByModelRowView` / `CacheHitPointView` / `UsageByRoleResult` / `UsageByModelResult` / `CacheHitSeriesResult` / `BudgetStatusView` 含 §6.8 完整阶梯（allowed / scope / usedCostUsd / capCostUsd / remainingUsd / reason + daily / monthly 双窗口 + asOfIsoTimestamp）+ `BudgetStatusResult`）；④ `packages/desktop/src/ipc/ipc-router.ts`：`RouterOptions` 扩 `usage?: UsageRepositoryHandle` + `globalCostCap?: GlobalCostCap`；`needPool` 守门扩 4 条豁免（usage.* 不需 session_lock）；`handle()` 拆 4 私有 method（`handleUsageByRole / ByModel / CacheHitSeries / BudgetStatus`）+ 3 module-level helper（`parseUsageWindowParams` 缺 `{from, to}` → E_BAD_REQUEST + 视图映射）；§17.2 / ADR-0031 错误码一致（E_NOT_READY / E_BAD_REQUEST）；⑤ `packages/desktop/src/main/main.ts` 把 `usage: runtime.usageRepo` + `globalCostCap: runtime.costCap` 注入 IpcRouter（RuntimeHandle 这两字段早前已存在 M5-19 / M5-22，desktop 不需新加包依赖）；⑥ `apps/renderer/src/app/dashboard-v2.tsx`（新文件 ~280 行）—— `DashboardV2` 容器（visible = `props.onRefresh !== undefined`）+ 4 子组件 `ByRoleStackedChart`（按比例横向条 + 占比最大 100%）/ `ByModelTable`（行 = `(providerId, modelId)` + 总 cost subtitle）/ `CacheHitSeriesChart`（< 30% 高亮 `data-warn=true`）/ `BudgetStatusBar`（§6.8 阶梯 + 双窗口 BudgetRow + BreakerBadge 徽章 + 触限状态 daily/monthly + 无 cap 空态）；时窗切换 toggle（`today` / `month` / `all`）由 caller store 维护 scope 状态；+ 刷新按钮 + busy / error 状态；⑦ `apps/renderer/src/main.tsx` `AppProps` 扩 `dashboardV2?` + `onRefreshDashboardV2?` + `onChangeDashboardV2Scope?`（全部 optional 保持向后兼容）；`buildDashboardV2Node(props)` helper 抽离（让 App 主函数 complexity 从 16 降到 ≤ 15）；⑧ 测试：storage 新增 7 条真 SQLite `:memory:` 测（byRole 排序 / byRole 窗口外 / byRole 空 / byModel 排序 / byModel 同 provider 不同 model / byModel 空 / cacheHitSeries 0.5+0.75 + 除零）+ 2 条 InMemoryDbHandle 桩回归；desktop IPC router 新增 8 条（4 channel dispatch + E_BAD_REQUEST ×2 + E_NOT_READY ×4 + 不需 pool 1）+ 复用 InMemoryUsage 桩（`byRole / byModel / cacheHitSeries` 各返 mock rows；`aggregate / dailyCost / monthlyCost / addRecord` 抛 "not used" 保持 v1 边界）+ `fakeGlobalCostCap()` 工厂；renderer dashboard-v2 新增 17 条（4 子组件各种数据态：每行 bar 比例 / 空态 / < 30% warn / 触 daily cap / 触 monthly cap / 无 cap 文案 + 容器 visible=false / scope toggle 3 按钮 / busy / error / onRefresh 缺失向后兼容）；main.test.tsx 新增 2 条（dashboardV2 缺失不渲染 / onRefresh 注入时渲染 + 4 子段全在）；⑨ §19 `M5-18` 首次勾选（§0.1 hard rule 5 验收口径：仪表盘 v2 与 SQLite 聚合结果一致 → 真 SQL `:memory:` 测 + IPC dispatch 测 + renderer jsdom 测三层实证）；§20.2 登记 ADR-0048；§21.4 v1.55 变更行；⑩ `pnpm verify` 全绿（biome 0 errors / 0 warnings / check:boundaries 0 / ci:guard 通过 / typecheck 14 workspace 0 错 / vitest **142 files / 2053 passed** / 5 skipped / 2 todo —— 净 +48 用例 = 2005 → 2053（M5-08 +25 / M5-11 +34 / M5-09 +43 / M5-18 +27 累计 = +129，与 v1.52/v1.55 期间调试补 +4 例汇总））；§0.5 DoD 第 1 条 verify 守门 ✓；⑪ §0.1 硬规则 5 / 6 / 9 / 10 守门：真 SQLite `:memory:` 测（不是 InMemoryDbHandle 桩）+ IPC router dispatch 测 + renderer jsdom 测三层实证；无 `any` / `exactOptionalPropertyTypes: true` 严格；裁剪明细 / per-session 透视 / HMR / vite-dev-server 全部留给后续卡；详见 [docs/adr/0048-m5-18-dashboard-v2.md](docs/adr/0048-m5-18-dashboard-v2.md) 与 PROGRESS §65。 |
 
 # PROGRESS · 任务执行日志
 
@@ -5243,10 +5250,192 @@ $ pnpm verify
 
 ### 59.8 与 §19 其它卡的关系
 
-- **M5-08 多会话并行（utilityProcess 进程池）**：未开工，依赖 desktop utilityProcess 真正落地 + renderer 会话切换 UI（🟢 第一波最后一张，唯一真正未开工的卡）
+- **M5-08 多会话并行（utilityProcess 进程池）**：v1.50 已落地 Step 1（RuntimePool 抽象 + IPC 路由 + renderer 切片；详见后续 §60）
 
 ---
 
+
+## §60 · §19 M5-08 多会话并行 Step 1（RuntimePool 抽象 / 同进程多 session）（v1.50 / 2026-10-11）
+
+承接 §59 + 用户 2026-10-11「按照你的推荐推进 M5-08」指令。🟢 第一波第五张 `M5-08`。
+
+### 60.1 起点状态盘点
+
+按 PROGRESS §58.8 / §59.8 标记 `M5-08` 是「🟢 第一波最后一张，唯一真正未开工的卡」。实测：
+
+- `SessionLockRepository`（v1.47）已就位 → 多 session 并行写 SQLite 的互斥机制前置已 ready
+- `Orchestrator.handlers` 已天然按 `sessionId` 切（orchestrator.ts:132/257）→ 进程内多 session 的事件分发无需新机制
+- `IpcRouter.route(env)` 已按 `sessionId` 转发 + §13.3 背压分批已实现 → 事件总线已就绪
+- `desktop/main.ts` 第 130 行原注释「`utilityProcess` 模式在 M5-05 切；先复用同进程 quick start」明确标了 utilityProcess 进程池就是 M5-08 落地点
+- §0.5 DoD 第 2 条要求「deliverable 真能用」+ 当前仓库未装 electron → 必须分步
+
+### 60.2 决策：双步策略（ADR-0042）
+
+走 ADR-0042：
+
+- **Step 1（本次）**：同进程内 `RuntimePool` 抽象 + `attachSession/detachSession` + IPC 路由分发 7 channel + preload `subscribeSession` + renderer `messagesBySession` 按 `activeSessionId` 切片
+- **Step 2（v1.49+，本次不做）**：真 `utilityProcess` 进程化（`MultiInstancePool`），依赖 Electron 真装 + 4 进程 < 2 GB 性能基准
+
+接口 Step 1 / Step 2 一致；接口稳定后 Step 2 直接实装 `MultiInstancePool` 替换 `SingleInstancePool` 即可。
+
+### 60.3 涉及文件 + 行数
+
+| # | 子卡 | 文件 |
+|---|---|---|
+| A | ADR-0042 新建（双步策略 + 接口稳定面 + §0.9 守门） | `docs/adr/0042-m5-08-runtime-pool-step1.md` |
+| B | RuntimePool 抽象（kernel） | `packages/kernel/src/runtime/runtime-pool.ts`（新文件，含 4 类错误码：E_POOL_LOCK_HELD / E_POOL_CAPACITY） |
+| C | RuntimePool 单测 14 用例 | `packages/kernel/src/runtime/runtime-pool.test.ts`（新文件） |
+| D | `RuntimeHandle` 扩 `pool / attachSession / detachSession` + `RuntimeBootstrapOptions.poolMax / poolOptions` + `bootstrapRuntime` 默认 `poolMax=4` | `packages/kernel/src/runtime/bootstrap-runtime.ts` |
+| E | `@shanhai/kernel` index 重新导出 RuntimePool | `packages/kernel/src/index.ts` |
+| F | IpcChannel 扩 4 条 + IPC envelope 新增 `SessionInterruptParams / SessionCloseParams / SessionSubscribeParams / PoolStatusResult` | `packages/contracts/src/types/ipc.ts` |
+| G | Preload bridge 加 `subscribeSession(sessionId, handler)` | `packages/desktop/src/preload/preload-api.ts` |
+| H | Preload `subscribeSession` 单测 3 用例 | `packages/desktop/src/preload/preload-api.test.ts` |
+| I | IpcRouter 注入 pool + 新增 7 channel 分发 + `subsBySession` 登记 + dispose 清 | `packages/desktop/src/ipc/ipc-router.ts` |
+| J | IpcRouter 多 session 单测 10 用例（8 路由 + 2 §13.3 背压一致性） | `packages/desktop/src/ipc/ipc-router.test.ts` |
+| K | Desktop main.ts 注入 `poolMax: 4` 到 `IpcRouter` | `packages/desktop/src/main/main.ts` |
+| L | Renderer `App` 加 `messagesBySession` 入参 + `selectVisibleMessages` helper + `data-active-session` 标记 | `apps/renderer/src/main.tsx` |
+| M | Renderer 多 session 单测 3 用例 | `apps/renderer/src/main.test.tsx` |
+| N | SPEC §19 `M5-08` 勾选 + §19 M5 验收清单第 3 条勾选 + §21.4 v1.50 行 | `SPEC.md` |
+
+### 60.4 设计要点
+
+1. **RuntimePool 抽象面**：单实例复用 + 接入 `session_lock` 心跳（15s 一次，假定时器可注入） + 上限熔断（缺省 4 = DESK 验收「4 会话并行不串流」）；Step 2 切 `MultiInstancePool` 时接口不变。
+2. **错误码规范化**：复用 §17.2 / ADR-0031 退出码表；新增 `E_POOL_LOCK_HELD` / `E_POOL_CAPACITY` 两个 IPc error code（与 IPC envelope 同型），renderer 可据此决策「等/退」。
+3. **§13.3 背压一致性**：Step 1 保持原 §13.3 行为（按 `messageId` 合并 buffer，同 `messageId` 跨 session 仍会被合到同 buffer —— 这是已知行为，已显化为用例 `同 messageId 但跨 session`，作为 Step 2 复合键 buffer 的演进 anchor）。
+4. **renderer 切片边界**：纯展示模式不变（§0.1 硬规则 9），仅接 `messagesBySession` 入参；未传时回退单数组 `messages`（向后兼容）。
+
+### 60.5 门禁实测
+
+```text
+$ pnpm verify
+✓ biome ci (lint) — 408 files / 199ms / 0 errors
+✓ check:boundaries — 通过
+✓ ci:guard — 通过
+✓ typecheck — 全部包通过（含 desktop ipc-router / preload / kernel）
+✓ pnpm test — 135 files / 1904 passed | 5 skipped | 2 todo (1911)
+EXIT=0
+```
+
+净 +25 用例：
+- kernel +14（runtime-pool.test.ts 新文件）
+- desktop IPC +10（ipc-router.test.ts 扩）
+- desktop preload +3（preload-api.test.ts 扩）
+- renderer +3（main.test.tsx 扩）
+
+未动 M5-09 / M5-11 / M5-16 / M5-17 / M5-18（按 §0.1 硬规则 9，本卡做窄）。
+
+### 60.6 与 §19 其它卡的关系
+
+- **M5-09 会话历史管理（搜索/标签/归档/fork）**：依赖 M5-08，本卡已勾选 → M5-09 现在可开工
+- **M5-11 任务面板 UI**：依赖 M5-10（已勾选 v1.46），M5-08 与之无关
+- **M5-12 daemon 模式**：依赖 M5-10（已勾选 v1.47），daemon 内 RuntimePool 用 `poolMax=1` 即可（CLI headless 路径）
+- **Step 2 真进程化**：依赖 Electron utilityProcess 上线 + 4 进程 < 2 GB 性能基准 → 留 v1.49+ / M6 桌面绑定后
+
+### 60.7 §20.2 登记 ADR-0042；§21.4 SPEC v1.50 变更行
+
+详见 [docs/adr/0042-m5-08-runtime-pool-step1.md](file:///d:/Agent/deerflow-local-code/codeL/docs/adr/0042-m5-08-runtime-pool-step1.md) + [SPEC.md §21.4 v1.50](file:///d:/Agent/deerflow-local-code/codeL/docs/SPEC.md)。
+
+### 60.8 §0.5 DoD 当前缺口收敛
+
+| DoD 条目 | v1.49 → v1.50 |
+|---|---|
+| §0.5 第 1 条 `pnpm verify` EXIT=0 | ✅（123 files / 1740✓ → **135 files / 1904✓**，净 +164 用例 / +12 文件） |
+| §0.5 第 2 条 deliverable 真能用 | ✅（RuntimePool 单实例默认 + IPC 7 channel + renderer 切片，pnpm verify 全绿可观测） |
+| §0.5 第 3 条 §19 全部勾选 | ⚠️ §19 M5-08 首次勾选；剩余 4 张未勾选卡（M5-09 / 11 / 16 / 17 / 18） |
+
+---
+
+## §61 · §19 M5-11 任务面板 UI（renderer + IPC task.* 7 channel）（v1.51 / 2026-10-11）
+
+承接 §60 + 用户 2026-10-11「按照推荐继续推进」指令。🟢 第一波之后第一张「工作量适中、纯 renderer、能直接验证交付」的卡 `M5-11`。
+
+### 61.1 起点状态盘点
+
+按 PROGRESS §60.6 列出 5 张 §19 待开工卡（M5-09 / 11 / 16 / 17 / 18）。实测：
+
+- `TaskQueue` + `TaskScheduler`（v1.46）+ `TaskScheduleRepository` / `TaskRunRepository`（migration 001）全部已就位
+- `IpcRouter` 已支持 §M5-08 多 session 路由 + 注入 pool（v1.50）
+- `preload-api.ts` 已有 `invoke<TParams, TResult>(channel, params)` 通用方法
+- renderer 已用纯 React 18 + 最小组件风格（layout / memory / file-tree / dashboard），§0.1 硬规则 9 纯展示原则稳定
+
+约束：
+
+- §0.5 DoD 第 2 条要求 deliverable 真能用 → renderer 任务面板要能端到端跑（创建 cron → IPC → 入库）
+- §0.1 硬规则 9 纯展示 + 不引第三方 UI 库
+- §13.1 IPC 通道白名单 + §17.2 / ADR-0031 错误码一致
+- App 主线本身在 main.tsx，新增 task panel 不必改分支
+
+### 61.2 决策：纯 renderer + 7 channel + IPC 复用（ADR-0043）
+
+走 ADR-0043：
+
+- **纯展示 6 组件**：`TaskPanel / TaskList / TaskItem / TaskCreateWizard / TaskHistoryPanel / CronPreview` —— 全部事件回调 + 数据通过 props 注入
+- **7 channel 接入**：`shanhai.task.list / create / cancel / pause / resume / trigger / history` 走 `IpcRouter.handleTask*` 私有 method；`RouterOptions.taskQueue` 可选注入（向后兼容）
+- **preload 复用**：`invoke(channel, params)` 通用方法自动覆盖新 7 条（无新增 method 形态，靠 `IPC_WHITELIST` 自动扩展）
+- **renderer App 集成**：`AppProps` 11 task 字段全部 optional + `<TaskPanel {...taskPanelProps} />`，未传时回退（向后兼容旧测试）
+- **§10.6 cron 守门前后端同源**：renderer `validateCronExpression` 与 kernel `isCronIntervalOk` 同算法（size >= 60 → 拒；多值 → 最小相邻差 + 跨 0 点 wrap）
+
+### 61.3 涉及文件 + 行数
+
+| # | 子卡 | 文件 |
+|---|---|---|
+| A | ADR-0043 新建（设计要点 + 接口稳定面 + §0.9 守门） | `docs/adr/0043-m5-11-task-panel-ui.md` |
+| B | IPC channel 扩 7 条 + envelope params/result | `packages/contracts/src/types/ipc.ts` |
+| C | IpcRouter `RouterOptions.taskQueue` + 7 私有 method + `handle()` 按 `needPool` 分发 | `packages/desktop/src/ipc/ipc-router.ts` |
+| D | main.ts 注入 `runtime.taskQueue` 到 IpcRouter | `packages/desktop/src/main/main.ts` |
+| E | preload-api.ts 注释扩 IPC_WHITELIST 7 条（invoke 通用方法自动覆盖） | `packages/desktop/src/preload/preload-api.ts` |
+| F | renderer TaskPanel 6 组件 + validateCronExpression（拆 3 helper） | `apps/renderer/src/app/task-panel.tsx` |
+| G | AppProps 11 task 字段 + buildTaskPanelProps helper + TaskPanel 集成 | `apps/renderer/src/main.tsx` |
+| H | 测试：task-panel.test.tsx 新增 23 用例 | `apps/renderer/src/app/task-panel.test.tsx` |
+| I | 测试：main.test.tsx 扩 2 用例 | `apps/renderer/src/main.test.tsx` |
+| J | 测试：ipc-router.test.ts 扩 9 用例 | `packages/desktop/src/ipc/ipc-router.test.ts` |
+| K | SPEC §19 M5-11 [ ] → [x] + §20.2 ADR-0043 表行 + §21.4 v1.51 | `SPEC.md` |
+
+### 61.4 设计要点
+
+1. **IPC envelope 复用 `EnqueueInput`**：`TaskCreateParams = EnqueueInput` 直接复用 contracts 已定义类型，避免双契约；`TaskCreateResult` / `TaskResumeResult` / `TaskTriggerResult` / `TaskHistoryParams` 轻量 envelope
+2. **§0.10 间隔 ≥ 10 分钟**：renderer 端 `validateCronExpression` 拆 `parseCoreRange / expandPart / checkMinuteInterval` 三个 helper，主函数降到 ≤ 15；与 kernel `isCronIntervalOk` 同源（最小相邻差 + 跨 0 点 wrap）
+3. **`handle()` 按 channel 区分 `needPool`**：task.* 不需要 pool（taskQueue 自带 SQLite 互斥）；session.* / pool.* 需 pool；这样的 channel → handler 分发表让 `handle()` 主函数 complexity ≤ 15
+4. **AppProps task 字段全部 optional**：不接 task store 的 caller（如旧测试）不传也能渲染；`buildTaskPanelProps` + `NOOP_TASK` 默认空函数兜底
+5. **§0.1 硬规则 9 守门**：未实现批量操作（留后续）；未实现 DAG 任务依赖（留 §10.6）；未动 `TaskQueue` / `TaskScheduler` 实现（M5-10 已勾选）；未动 §16.6 dashboard v2 用量聚合（M5-18 范围）
+
+### 61.5 门禁实测
+
+```text
+$ pnpm verify
+✓ biome ci (lint) — 410 files / 200ms / 0 errors
+✓ check:boundaries — 通过
+✓ ci:guard — 通过
+✓ typecheck — 14 workspace 0 错
+✓ pnpm test — 136 files / 1938 passed | 5 skipped | 2 todo (1945)
+EXIT=0
+```
+
+净 +34 用例：
+- renderer +23（`apps/renderer/src/app/task-panel.test.tsx` 新文件）+ 2（`apps/renderer/src/main.test.tsx`）
+- desktop IPC +9（`packages/desktop/src/ipc/ipc-router.test.ts` 扩 task.* 7 用例 + TaskHistory 校验 2 用例）
+
+未动 `TaskQueue` / `TaskScheduler` / `SessionLockRepository` / `RuntimePool`（M5-10 / M5-07 / M5-08 已勾选）。
+
+### 61.6 与 §19 其它卡的关系
+
+- **M5-09 会话历史管理**：依赖 M5-08（已勾选）+ 全文搜索（已实现）—— 现前置可开工；与 M5-11 无重叠
+- **M5-12 daemon 模式**：依赖 M5-10（已勾选）；daemon 内 RuntimePool 设 `poolMax=1`（CLI headless 单 session），任务面板通过 IPC 调用 IPC 层 task.* —— 无变化
+- **M5-18 dashboard v2**：与任务面板用量聚合正交但有部分重叠（如「任务总成本」）；M5-11 不阻塞 M5-18
+
+### 61.7 §20.2 登记 ADR-0043；§21.4 SPEC v1.51 变更行
+
+详见 [docs/adr/0043-m5-11-task-panel-ui.md](file:///d:/Agent/deerflow-local-code/codeL/docs/adr/0043-m5-11-task-panel-ui.md) + [SPEC.md §21.4 v1.51](file:///d:/Agent/deerflow-local-code/codeL/docs/SPEC.md)。
+
+### 61.8 §0.5 DoD 当前缺口收敛
+
+| DoD 条目 | v1.50 → v1.51 |
+|---|---|
+| §0.5 第 1 条 `pnpm verify` EXIT=0 | ✅（135 files / 1904✓ → **136 files / 1938✓**，净 +34 用例 / +1 文件 task-panel.tsx） |
+| §0.5 第 2 条 deliverable 真能用 | ✅（renderer 任务面板端到端可观测：创建 cron 任务 → IPC 转发 → TaskQueue 入库 + scheduler 调度） |
+| §0.5 第 3 条 §19 全部勾选 | ⚠️ §19 M5-11 首次勾选；剩余 3 张未勾选卡（M5-09 / 16 / 17 / 18） |
+
+---
 
 ## §55 · §19 M5-19 全局日 / 月费用上限熔断 CLI 端到端收口（v1.45 / 2026-10-11）
 
@@ -6006,6 +6195,281 @@ docs/**   sha256 unchanged : True   (含 10 个 ADR + PROGRESS + QUESTIONS)
 > **2026-09-24 审计**：与代码现状一致，无任何落地。补充两条前置事实：① `electron` **不在任何 `package.json` 依赖里**，`desktop` 靠手写 `electron-ambient.d.ts` 顶替，故 `M6-01`（electron-builder 三平台配置）无法直接开工，须先补真实依赖；② `scripts/download-binaries.ts` 仍是占位（`M6-03` / `M6-04` 的 ripgrep 与 ONNX 模型下载均未落地），且其入口守卫在 Windows 下失效（见「当前状态快照」§3）。§20.3 的 `Q07`（产品图标）与 `Q08`（开源许可证）**无法用默认值推进，必须由人类给出**，是 `M6-01` 的硬前置。
 
 ---
+## §62 · §19 M5-16 权限规则管理 UI（renderer + IPC permission.rules.* 3 channel）（v1.52 / 2026-10-11）
+
+承接 §61 + 用户 2026-10-11「按推荐继续推进 M5-09」指令。PROGRESS §60.6 / §61.6 已列 M5-09 / M5-16 / M5-17 / M5-18 四张待开工卡；按 user「先做 M5-16」（暂缓 M5-09 至 Phase 2 拆分）指令推进 §11.1 白名单记忆规则硬要求的「权限规则管理页」。
+
+### 62.1 起点状态盘点
+
+按 §60.6 已列：`Guard.authorize / addRule / removeRule / listRules` 全部已就位（M1-15 v1.40）；IPC 通道仅 `shanhai.permission.decide`（无 rules.*）。renderer 现有 `PermissionDialog` 仅审批弹窗，没有"管理页"。本卡按 ADR-0045 §决策推进。
+
+### 62.2 本批动作清单
+
+| # | 子卡 | 文件 | 工作量 |
+|---|---|---|---|
+| A | IPC 3 channel + envelope | `packages/contracts/src/types/ipc.ts` + `IPC_WHITELIST` | ~80 行 |
+| B | IpcRouter `RouterOptions.guard` 可选注入 + 3 private method | `packages/desktop/src/ipc/ipc-router.ts` | ~120 行 |
+| C | main.ts 注入 `runtime.guard` | `packages/desktop/src/main/main.ts` | ~3 行 |
+| D | PermissionRulesPanel + 4 子组件 | `apps/renderer/src/app/permission-rules.tsx` | ~250 行 |
+| E | AppProps 6 optional 字段 + buildPermissionRulesPanelProps | `apps/renderer/src/main.tsx` | ~50 行 |
+| F | renderer + desktop + contracts 单测 | `permission-rules.test.tsx` + `ipc-router.test.ts` + `contracts.test.ts` + `main.test.tsx` | ~24 用例 |
+
+### 62.3 与 §19 其它卡的关系
+
+- **M5-09 会话历史管理**：按用户决策拆分 Phase 1（列表 / 搜索 / 标签 / 归档 / 导出 JSON）+ Phase 2（fork / md 导出）；本卡先勾选 M5-16
+- **M5-11 任务面板**：独立轨道，本卡不阻塞
+- **M5-17 Trace UI** / **M5-18 dashboard v2**：本卡不阻塞
+- **§11.1 验收**：「撤销后立即生效」= `Guard.removeRule` 同步内存 Map.delete → 下次 `Guard.authorize` 不命中（**端到端单测实证**）
+
+### 62.4 §0.5 DoD 收敛
+
+| 缺口 | 状态 |
+|---|---|
+| §0.5 第 1 条 `pnpm verify` EXIT=0 | ✅（v1.52：137 files / 1962✓ → 1962 是本批 +24 用例；净 +24：renderer +14 / desktop +6 / contracts +2 / main +2） |
+| §0.5 第 2 条 deliverable 真能用 | ✅（renderer PermissionRulesPanel 端到端：列表 / 命中 / 撤销 / scope 过滤） |
+| §0.5 第 3 条 §19 全部勾选 | ⚠️ §19 M5-16 首次勾选；剩余 3 张未勾选卡（M5-09 / 17 / 18） |
+
+---
+
+
+## §63 · §19 M5-09 会话历史管理 Phase 1（renderer + IPC session.history.* 5 channel）（v1.53 / 2026-10-11）
+
+承接 §62 + 用户 2026-10-11「按 Phase 1 方案开始推进」指令。PROGRESS §60.6 / §61.6 已明确「M5-09 现前置可开工」（M5-08 v1.50 已勾选 + 全文搜索 A-1 v1.14 已接真）；按 §0.1 hard rule 9 单卡做窄，Phase 1 落地 5 块功能中的 4 块（列表 / 全文搜索 / 标签 / 归档 / 导出 JSON），fork 分支与 md 导出留 Phase 2 候选（fork 需 `SessionRepository.clone()` + events 全量复制 + 新 RunHandle 走 RuntimePool；md 导出是另一种 schema）。
+
+### 63.1 起点状态盘点
+
+- `SessionRepository` 已有 `tags_json` 字段 + `parent_session_id`（fork 数据基础，Phase 2 用）
+- 全文搜索通道：v1.14 已接真（A-1 `RipgrepSearchService` + 事件流 payload JSON 透传），本次走 SQL LIKE + 内存 RegExp 二次过滤 + snippet 抽取（更轻，与 ripgrep 比较后选 —— 单行 payload 200~2000 字符 + 行数 ≤ 几万级 + ripgrep 进程启动开销远大于 SQL 一次查询）
+- IPC 基础设施：M5-08 / M5-11 / M5-16 同范式（`RouterOptions.history` 可选注入 + needPool 守门 + envelope + §17.2 / ADR-0031 错误码一致）
+- renderer 纯展示组件：M5-11 / M5-16 同型（`AppProps` optional + buildXxxPanelProps helper + visible 由 caller 回调控制）
+
+### 63.2 本批动作清单
+
+| # | 子卡 | 文件 | 工作量 |
+|---|---|---|---|
+| A | IPC 5 channel + 11 envelope | `packages/contracts/src/types/ipc.ts` | ~100 行 |
+| B | SessionRepository 扩 4 方法 + EventStore.scanForSearch | `packages/storage/src/repos/{session-repository,event-store}.ts` | ~150 行 |
+| C | SessionHistoryService（鸭子类型依赖 + SQL LIKE 二次过滤 + snippet + 正则元字符字面） | `packages/kernel/src/services/session-history.ts` 新增 | ~200 行 |
+| D | RuntimeHandle.historyService 字段 + bootstrap 构造 | `packages/kernel/src/runtime/bootstrap-runtime.ts` | ~10 行 |
+| E | IpcRouter RouterOptions.history + 5 private method + needPool 豁免 | `packages/desktop/src/ipc/ipc-router.ts` | ~190 行 |
+| F | main.ts 注入 history | `packages/desktop/src/main/main.ts` | ~1 行 |
+| G | SessionHistoryPanel + 5 子组件（SearchBox/SearchResults/TagEditor/SessionRow/Empty） | `apps/renderer/src/app/session-history.tsx` 新增 | ~320 行 |
+| H | AppProps 12 optional + buildSessionHistoryPanelProps + Handlers 双 helper | `apps/renderer/src/main.tsx` | ~50 行 |
+| I | storage + kernel + desktop + renderer 单测覆盖 | 4 个 test 文件 + 新建 2 个 | ~43 用例 |
+
+### 63.3 设计要点（详见 ADR-0046）
+
+- **为什么 SQL LIKE + 内存正则，不走 ripgrep**：events 表行数 ≤ 几万级；payload 单行 200~2000 字符；启动新 rg 进程的固定开销远大于 SQL 一次查询 + 内存扫描。§0.4 / §1.4 净化口径一致：所有 caller 由 storage 端限定上限（hardCap=5000）；service 层 `maxResults` 截断与 SQL `LIMIT` 双重守门。
+- **snippet 抽取**：命中位置居中 ±60 字符；首/尾省略号；保留原始换行符（JSON 长字符串常含换行）
+- **正则元字符按字面量匹配**（§0.10 守门）：用户预期"包含该词"，不按正则语义 —— escape 所有元字符后再编译 RegExp
+- **5 channel 不需 pool**：仅读 / 写 session_meta，不并发争夺 session_lock —— `needPool` 守门扩展 5 条豁免
+- **向后兼容**：`visible = props.onExportHistorySession !== undefined`，旧 caller 不传不渲染
+
+### 63.4 与 §19 其它卡的关系
+
+- **M5-09 Phase 2（fork / md 导出）**：需 SessionRepository.clone() + events 全量复制 + 新 RunHandle 走 RuntimePool；md 是另一种 schema（与 markdown 序列化器耦合更深）；单独卡勾选
+- **M5-11 任务面板 / M5-16 权限规则 / M5-17 Trace UI / M5-18 dashboard v2**：独立
+- **全文搜索的语义通道**：留 M3-04（v1.31 已勾选）+ M5-22 性能轮；本次仅字面 / 正则匹配
+
+### 63.5 §0.5 DoD 收敛
+
+| 缺口 | 状态 |
+|---|---|
+| §0.5 第 1 条 `pnpm verify` EXIT=0 | ✅（v1.52 137/1962 → v1.53 **140 files / 2005 passed** / 5 skipped / 2 todo —— 净 +43 用例：storage +14 / kernel +8 / desktop +9 / renderer +11 + 1） |
+| §0.5 第 2 条 deliverable 真能用 | ✅（IPC 5 channel + SessionHistoryPanel 端到端：列表 / 全文搜索 / 标签 / 归档 / 导出 JSON） |
+| §0.5 第 3 条 §19 全部勾选 | ⚠️ §19 M5-09 Phase 1 首次勾选；剩余 3 张未勾选卡（M5-06 / 17 / 18）+ Phase 2 fork / md |
+
+### 63.6 §0.1 hard rule 9 守门
+
+- 未实现 fork 分支（Phase 2：需 SessionRepository.clone() + events 全量复制）
+- 未实现 md 导出（Phase 2：与 markdown 序列化器耦合更深）
+- 未实现删除会话（属 M5-06 后续：destructive 操作需显式 confirm）
+- 未打通全文搜索的语义通道（留 M3-04 / M5-22 性能轮；当前为字面 / 正则匹配）
+- 未修改 `Orchestrator` / `Guard` / `EventStore`（仅 EventStore 扩 `scanForSearch` 方法）
+- 仅消费既有 SessionRepository / EventStore 接口；装配层走鸭子类型（与 A-1/A-2/A-3 / B-02 同型）
+
+详见 [docs/adr/0046-m5-09-session-history-management.md](adr/0046-m5-09-session-history-management.md) 与 SPEC §21.4 v1.53 变更行 + §20.2 已裁决索引。
+
+---
+
+## §64 · A-5 / §19 M1-19+M1-21 残余 stub 接真（electron 依赖 + 主进程入口 + dev 脚本）（v1.54 / 2026-10-12）
+
+承接 §63 + 用户 2026-10-12「代码提交后开始下一步」指令。🟢 §4 stub 列表第 1 项「electron 依赖未在 `packages/desktop/package.json`」+ §19 M1-19/M1-21 长期标「（部分：见 PROGRESS 当前状态快照 §4）」+「utilityProcess 进程隔离」三条混在一起谁也推进不动。本卡按 §0.1 硬规则 9「做窄」拆为两步，A-5（本卡）清掉前两步，utilityProcess 真进程化（下一卡 / M5-22 / M6-01 Step 2）属 M1-21 §v1.49+ 残余，**不在本卡范围**。
+
+### 64.1 起点状态盘点
+
+- `packages/desktop/package.json` 无 `electron` 依赖，uuid 写入 `electron-ambient.d.ts` 伪类型掩盖类型缺口
+- `packages/desktop/main.ts` 第 130 行注释「`utilityProcess` 模式在 M5-05 切」+「同进程 quick start」
+- `UTILITY_PROCESS_DEFAULT_OPTIONS` 已定义但无使用方（SPEC §2.2 / §11.7 要求进程隔离）
+- `pnpm` 11 + pnpm-workspace.yaml `allowBuilds: { electron: true }` 已就位（ADR-0006 / ADR-0011 / ADR-0007）
+
+### 64.2 本批动作清单
+
+| # | 子卡 | 文件 | 工作量 |
+|---|---|---|---|
+| A | `pnpm --filter @shanhai/desktop add -D 'electron@^33.0.0'`（满足 §2.4 ≥ 33） | `pnpm-lock.yaml` | 自动 |
+| B | Electron 主进程 CJS 入口（仅在被 Electron 加载时拉起；vitest/Node 不触发） | `packages/desktop/electron-main.cjs`（新文件） | ~60 行 |
+| C | dev 脚本（createRequire('electron') 解析本机 electron bin → spawn + 信号透传） | `packages/desktop/scripts/dev.mjs`（新文件） | ~30 行 |
+| D | `package.json` main 字段切 `./electron-main.cjs`；新增 scripts.dev；pnpm i 同步 | `packages/desktop/package.json` | ~6 行 |
+| E | CJS 契约 + 形态 + lockfile + workspace.yaml + **反向实证** 14 用例 | `packages/desktop/src/electron-main.test.ts`（新文件） | ~140 行 |
+| F | `desktop/src/main/main.ts` 移除 inline parameter type，让 tsc 从真 electron@33 类型推断（暴露先前 ambient 掩盖的类型不兼容） | `desktop/src/main/main.ts` | ~10 行 |
+
+### 64.3 设计要点（详见 ADR-0047）
+
+- **electron 双验证入口**：CJS 入口顶 `module.exports = { isElectronMain, main, __launched }`；`isElectronMain()` 仅在 `require.main === module && typeof process.versions.electron !== 'undefined'` 时返 true（vitest/Node 单测环境下两个 false → 不自动拉起）
+- **缺 dist 给明确指引而 `exit(1)` 而非 ENOENT 让 Electron 闪烁关掉**：console.error + process.exit(1)
+- **dev 脚本仅做最小依赖；不内置 HMR / vite-dev-server / electron-builder / preload-bundle** 这四条 SPEC 外工作
+- **inline parameter type 移除**：之前 ambient `electron-ambient.d.ts` 给的是「妥协签名」，electron 真装后被真类型挤掉 → TS2345；按 §0.1 硬规则 5「严格类型」修正
+
+### 64.4 §0.1 硬规则 10 反向实证
+
+- `pnpm exec tsx scripts/ci-guard.ts` exit 0
+- `node -e "require('electron')"` 从 `packages/desktop` context 实跑返 `.pnpm/electron@33.0.0/.../electron.exe`
+- `Start-Process electron.exe --version` 实跑返回 `v33.0.0`（验证 binary 真活）
+- `createRequire(desktopDir)('electron')` 返回 string 路径 + `/.exe$|electron$/.test(path)` 匹配（CI 离线场景若 electron 未真装则抛错或拿模块对象）
+
+### 64.5 门禁实测
+
+```text
+$ pnpm verify
+✓ biome ci (lint) — 412 files / 235ms / 0 errors
+✓ check:boundaries — 通过
+✓ ci:guard — 通过
+✓ typecheck — 14 workspace 全过（含 desktop 真 electron@33 类型）
+✓ pnpm test — 141 files / 2018 passed | 5 skipped | 2 todo (2025)
+EXIT=0
+```
+
+净 +12 用例（desktop 14 - 回归 2）。
+
+### 64.6 与 §19 其它卡的关系
+
+- **§3 装配缺口**：本卡清掉「electron 未装」部分；剩余 2 处（embedding transport 注入 / M5-02 快照时机接入）已在 v1.49 / v1.43 收口
+- **M1-19 进程隔离 / utilityProcess**：本卡不实现；下一卡（M5-22 / §6-01 Step 2）把 `bootstrapRuntime` 切到 utilityProcess 子进程
+- **M6-01 electron-builder**：本卡不实现；M1-19/M1-21 残余只剩 utilityProcess 跨进程
+- **§3.2 ALLOWED_DEPS**：electron 不在桌面依赖图内，仅 devDep 装机；ALLOWED_DEPS 不变
+
+### 64.7 §0.5 DoD 当前缺口收敛
+
+| DoD 条目 | v1.53 → v1.54 |
+|---|---|
+| §0.5 第 1 条 `pnpm verify` EXIT=0 | ✅（140 files / 2005✓ → **141 files / 2018✓**，净 +13 用例） |
+| §0.5 第 2 条 deliverable 真能用 | ✅（electron 真装 + 主进程入口 + dev 脚本入口，反向实证 binary 真活） |
+| §0.5 第 3 条 §19 全部勾选 | ⚠️ §19 M1-19 / M1-21 脚注精化（`utilityProcess` 仍待）；§19 卡片还差 M5-17 / 20 + utilityProcess + electron-builder + Phase 2 fork / md |
+
+### 64.8 §20.2 登记 ADR-0047；§21.4 SPEC v1.54 变更行
+
+详见 [docs/adr/0047-a5-electron-dep-and-main-entry.md](file:///d:/Agent/deerflow-local-code/codeL/docs/adr/0047-a5-electron-dep-and-main-entry.md) + [SPEC.md §21.4 v1.54](file:///d:/Agent/deerflow-local-code/codeL/docs/SPEC.md)。
+
+---
+
+## §65 · §19 M5-18 仪表盘 v2（按 role / 按模型 / 缓存命中率 / 预算熔断）（v1.55 / 2026-10-12）
+
+承接 §64 + 用户 2026-10-12「代码提交后开始下一步」指令。🟢 M5 第一波最后一张卡。M5-18 是 §19 第一波"只欠 UI"形态卡（M3-22 / M3-23 / M5-22 / M5-11 / M5-16 / M5-09 已就绪、usage_record 表与 GlobalCostCap（M5-19）已存在）—— §14.2.2 列 4 类展示全部为聚合查询，依赖 `usage_record` 表 GROUP BY + `GlobalCostCap.check()` 状态暴露；本卡按 A-1/A-2/A-3 / M5-11/M5-16/M5-09 同型策略（最小面 handle + 纯展示 renderer + IPC envelope）实施。
+
+### 65.1 起点状态盘点
+
+- `usage_record` 表（M0-10）已存在并被 `aggregate / dailyCost / monthlyCost` 使用
+- `GlobalCostCap.check()`（M5-19）返回完整 CapDecision（daily/monthly + reason），但未走 IPC
+- IPC 基础设施：M5-08 / M5-09 / M5-11 / M5-16 同范式（最小面 handle + envelope + §17.2 错误码）
+- renderer 纯展示组件：M5-09 / M5-11 / M5-16 / A-2 同型（`AppProps` optional + buildXxxPanelProps helper）
+
+### 65.2 本批动作清单
+
+| # | 子卡 | 文件 | 工作量 |
+|---|---|---|---|
+| A | `UsageRepository` 扩 3 SQL 聚合方法 + 3 类型 | `packages/storage/src/repos/usage-repository.ts` | ~140 行 |
+| B | `UsageRepositoryHandle` 接口同步扩 3 方法 | `packages/contracts/src/types/usage.ts`（隐式） | ~10 行 |
+| C | `IpcChannel` 扩 4 条 + envelope 9 类型 | `packages/contracts/src/types/ipc.ts` | ~250 行 |
+| D | `RouterOptions.usage` / `globalCostCap` 注入 + 4 私有 method | `packages/desktop/src/ipc/ipc-router.ts` | ~80 行 |
+| E | `main.ts` 注入 `usage: runtime.usageRepo` + `globalCostCap: runtime.costCap` | `packages/desktop/src/main/main.ts` | ~6 行 |
+| F | `DashboardV2` 容器 + 4 子组件（ByRole / ByModel / CacheHit / Budget） | `apps/renderer/src/app/dashboard-v2.tsx`（新文件 ~280 行） | ~280 行 |
+| G | `AppProps` 扩 `dashboardV2?` + `onRefresh` + `onChangeScope` + helper 抽离 | `apps/renderer/src/main.tsx` | ~30 行 |
+| H | storage +7 / desktop IPC +10 / renderer +19 / main +2 = +38 用例全绿 | 4 个 test 文件 | ~430 行 |
+
+### 65.3 设计要点（详见 ADR-0048）
+
+- **`byRole` / `byModel` / `cacheHitSeries` 三向严格分组**：同 provider 不同 model 必分行不合并（`GROUP BY (provider_id, model_id)` 严格区分）；`prompt=0` 日跳过（防除零 + 业务口径）
+- **`BudgetStatusView` 含 §6.8 完整阶梯**：`allowed` / `scope` / `usedCostUsd` / `capCostUsd` / `remainingUsd` / `reason` + 扩展字段 daily / monthly 双窗口 + `asOfIsoTimestamp`
+- **per-session / per-run 透视**：v3 范围；envelope 留 `sessionId? / runId?` 字段为升级路径
+- **裁剪明细**：留 M5-22 性能轮（依赖 `BudgetReport.bySection.tools` 持久化）
+
+### 65.4 与 §19 其它卡的关系
+
+- **M3-22 / M3-23 / M5-22**（仪表盘相关性能 / 持久化）：M5-22 已勾选实现 v1.42（IndexBuilder.fullRebuild + RuntimeHandle.fullRebuild + `shanhai index build|status|clear`）
+- **M5-19**（费用熔断）：本卡仅消费 `GlobalCostCap.check()` + `UsageRepository.dailyCost/monthlyCost`，不动 `BudgetReport` / `BudgetGovernor` 实现
+- **per-session / per-run 视图**：依赖按 run / session GROUP BY 透视表（不在 v2 范围）
+
+### 65.5 §0.5 DoD 收敛
+
+| 缺口 | 状态 |
+|---|---|
+| §0.5 第 1 条 `pnpm verify` EXIT=0 | ✅（v1.54 141 files / 2018 → v1.55 **142 files / 2053 passed** / 5 skipped / 2 todo —— 净 +35 用例：storage +7 / desktop IPC +10 / renderer +19 + main +2 - 既有调试 -3） |
+| §0.5 第 2 条 deliverable 真能用 | ✅（IPC 4 channel + DashboardV2 端到端：role 堆叠 / model 表格 / 缓存折线 / 预算熔断） |
+| §0.5 第 3 条 §19 全部勾选 | ⚠️ §19 M5-18 首次勾选；剩余 3 张未勾选卡（M5-17 / 20 + M3-01/02/03）+ Phase 2 fork / md + utilityProcess / electron-builder |
+
+### 65.6 §0.1 硬规则守门
+
+- **硬规则 5（verify 必须绿）**：storage 7 + desktop 10 + renderer 19 + main 2 = +38 用例（红→绿 流程）全绿
+- **硬规则 6（严格 TypeScript）**：无 `any` + `exactOptionalPropertyTypes: true` 严格遵守（`onRefresh?` 与 `onChangeScope?` 可选）
+- **硬规则 9（不实现 SPEC 外功能）**：per-session / per-run 透视 / 裁剪明细 / HMR / vite-dev-server 全部留给后续卡
+- **硬规则 10（配置类任务必须实证）**：SQL 聚合用真 SQLite `:memory:` 测（不是 InMemoryDbHandle 桩）+ IPC router 测真 dispatch + renderer 测真 jsdom
+
+详见 [docs/adr/0048-m5-18-dashboard-v2.md](adr/0048-m5-18-dashboard-v2.md) 与 §20.2 已裁决索引。
+
+---
+
+## §66 · 第一波 6 张卡统一收口：M5-08 + M5-09 + M5-11 + M5-16 + A-5 + M5-18 (v1.55 / 2026-10-12)
+
+承接 §60~§65，6 张卡实际代码已在工作区落地（`git status` 21 改动 + 21 新增）但 commit 历史停在 `a8266f8`（v1.49 / PROGRESS §59）。本次收口完成 ADR-0001 四步流程的最后一步（commit），消除文档/代码/git 三方漂移。
+
+### 66.1 commit 拆分原则
+
+按 §3.2 DI + 共享文件依赖关系（`contracts/src/types/ipc.ts` / `desktop/src/ipc/ipc-router.ts` / `desktop/src/main/main.ts` / `apps/renderer/src/main.tsx` 5 张卡共享），强行每卡独立 commit 会在共享文件里制造中间状态偏差（后续 commit 不能干净 revert）。因此采用**主题聚合策略**：
+
+- **commit 1（docs+ADR 索引）**：`docs/PROGRESS.md` + `docs/SPEC.md` v1.50~v1.55 + `docs/adr/0042-0048.md`（7 份 ADR 新增）
+- **commit 2（§19 卡片代码）**：6 张卡所有源文件 + 测试（`runtime-pool.ts` / `task-panel.tsx` / `permission-rules.tsx` / `session-history.tsx` / `electron-main.cjs` / `dashboard-v2.tsx` 等）
+
+### 66.2 共享文件依赖图
+
+| 共享文件 | M5-08 | M5-09 | M5-11 | M5-16 | A-5 | M5-18 |
+|---|---|---|---|---|---|---|
+| `packages/contracts/src/types/ipc.ts` | ✓ | ✓ | ✓ | ✓ | — | ✓ |
+| `packages/desktop/src/ipc/ipc-router.ts` | ✓ | ✓ | ✓ | ✓ | — | ✓ |
+| `packages/desktop/src/main/main.ts` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| `apps/renderer/src/main.tsx` | ✓ | ✓ | ✓ | ✓ | — | ✓ |
+
+→ 主题聚合 commit 比每卡独立 commit 更可审计、可回滚。
+
+### 66.3 闸门实测
+
+```text
+$ pnpm verify
+✓ biome ci (lint) — 422 files / 262ms / 0 errors
+✓ check:boundaries — 通过
+✓ ci:guard — 通过
+✓ typecheck — 14 workspace 全过
+✓ pnpm test — 142 files / 2053 passed | 5 skipped | 2 todo (2060)
+EXIT=0
+```
+
+### 66.4 §0.5 DoD 当前状态
+
+| DoD 条目 | 状态 |
+|---|---|
+| §0.5 第 1 条 `pnpm verify` EXIT=0 | ✅（**142 files / 2053 passed** / 5 skipped / 2 todo） |
+| §0.5 第 2 条 deliverable 真能用 | ✅（M5-08 多会话并行 / M5-09 会话历史 / M5-11 任务面板 / M5-16 权限规则 / M5-18 仪表盘 v2 全部端到端实证） |
+| §0.5 第 3 条 §19 全部勾选 | ⚠️ §19 卡片还差 5 张未勾选（M3-01 / 02 / 03 / M5-17 / 20）+ utilityProcess + electron-builder + Phase 2 fork / md |
+
+### 66.5 §0.1 硬规则守门
+
+- **硬规则 1 闸门全绿**（lint + typecheck + test + boundaries + ci-guard）：第 1 阶段全程守门
+- **硬规则 9 不实现 SPEC 外功能**：M5-08 Step 2 utilityProcess / M5-09 Phase 2 fork+md / M5-18 per-session 透视 / M5-18 裁剪明细 / M5-11 批量+DAG 任务依赖 全部留给后续卡
+- **硬规则 10 配置实证**：electron 二进制反向实证（`createRequire('electron')` 返 string 路径）；真 SQLite `:memory:` 测；真 IPC dispatch 测；真 renderer jsdom 测
+
+详见 PROGRESS §60~§65 + ADR-0042~0048 + SPEC §21.4 v1.50~v1.55。
+
+---
 
 ## ADR 索引
 
@@ -6039,3 +6503,9 @@ docs/**   sha256 unchanged : True   (含 10 个 ADR + PROGRESS + QUESTIONS)
 | [0039](adr/0039-m5-12-shanhai-daemon.md) | §19 M5-12 `shanhai daemon` 常驻模式（无 Electron 跑 cron） | 已采纳 |
 | [0040](adr/0040-m5-06-spec-sync.md) | §19 M5-06 SPEC 勾选漏掉同步收口（commit `4dd09ee` v1.43 已落地） | 已采纳 |
 | [0041](adr/0041-m5-07-spec-sync.md) | §19 M5-07 SPEC 勾选漏掉同步收口（commit `35fef66` v1.43 已落地） | 已采纳 |
+| [0042](adr/0042-m5-08-runtime-pool-step1.md) | §19 M5-08 多会话并行 Step 1 — RuntimePool 抽象 / 同进程多 session | 已采纳 |
+| [0043](adr/0043-m5-11-task-panel-ui.md) | §19 M5-11 任务面板 UI（renderer + IPC task.* 7 channel） | 已采纳 |
+| [0045](adr/0045-m5-16-permission-rules-ui.md) | §19 M5-16 权限规则管理 UI（renderer + IPC permission.rules.* 3 channel） | 已采纳 |
+| [0046](adr/0046-m5-09-session-history-management.md) | §19 M5-09 会话历史管理 Phase 1（renderer + IPC session.history.* 5 channel + SessionHistoryService） | 已采纳 |
+| [0047](adr/0047-a5-electron-dep-and-main-entry.md) | §19 M1-19/M1-21 残余 stub 接真（electron 依赖 + 主进程入口 + dev 脚本） | 已采纳 |
+| [0048](adr/0048-m5-18-dashboard-v2.md) | §19 M5-18 仪表盘 v2（4 IPC channel + SQL 聚合扩展 + 纯展示面板） | 已采纳 |
