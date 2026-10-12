@@ -290,6 +290,9 @@ describe('Orchestrator multi-turn LLM-tool message log (J-2 / ADR-0033 L2.1 / L2
           totalCompletionTokens: 0,
           recordCount: 0,
         }),
+        byRole: () => [],
+        byModel: () => [],
+        cacheHitSeries: () => [],
         addRecord: (input) => {
           recorded = {
             promptTokens: input.promptTokens,
@@ -673,6 +676,9 @@ describe('Orchestrator §19 M5-19 cost cap (J-2.9 / L2.9)', () => {
           totalCompletionTokens: 0,
           recordCount: 20,
         }),
+        byRole: () => [],
+        byModel: () => [],
+        cacheHitSeries: () => [],
         addRecord: () => ({ changes: 0, lastInsertRowid: 0 }),
       },
       costCap: {

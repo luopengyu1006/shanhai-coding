@@ -1,4 +1,5 @@
 import { type ReactNode, useEffect, useState } from 'react';
+import { DashboardV2 } from './app/dashboard-v2.tsx';
 import {
   ChatMessage,
   Dashboard,
@@ -9,6 +10,22 @@ import {
   UncommittedSnapshotBanner,
   YoloPanel,
 } from './app/layout.tsx';
+import {
+  PermissionRulesPanel,
+  type PermissionRuleView,
+  type PermissionScope,
+} from './app/permission-rules.tsx';
+import {
+  type SessionHistoryItemView,
+  SessionHistoryPanel,
+  type SessionHistorySearchResultView,
+} from './app/session-history.tsx';
+import {
+  type ScheduledTaskView,
+  type TaskKind,
+  TaskPanel,
+  type TaskRunView,
+} from './app/task-panel.tsx';
 
 export interface YoloRiskItem {
   key: string;
@@ -46,6 +63,21 @@ export interface AppProps {
     cachedCost: number;
     totalCost: number;
   };
+  /**
+   * §19 M5-08 / ADR-0042 Step 1：消息按 sessionId 分组。
+   *   优先用 `messagesBySession`，未传则回退到单数组 `messages`（单 session 兼容）。
+   *   切 tab（activeSessionId 切换）不重新订阅、不丢流；caller（store）持续收全 session 流。
+   */
+  messagesBySession?: Record<
+    string,
+    Array<{
+      id: string;
+      role: 'system' | 'user' | 'assistant' | 'tool';
+      text: string;
+      timestamp: string;
+      streaming?: boolean;
+    }>
+  >;
   messages: Array<{
     id: string;
     role: 'system' | 'user' | 'assistant' | 'tool';
@@ -83,6 +115,67 @@ export interface AppProps {
   ): void;
   onSelectSession(id: string): void;
   onCreateSession(): void;
+  // §19 M5-11 / ADR-0043：任务面板数据 + 回调（caller 负责 invoke IPC；App 仅纯展示）
+  //   全部 optional —— 单 session / 不接 task store 的 caller 不传也能渲染
+  tasks?: ScheduledTaskView[];
+  selectedTaskId?: string | null;
+  taskHistory?: TaskRunView[];
+  taskBusy?: boolean;
+  taskError?: string | null;
+  taskWizardVisible?: boolean;
+  onSelectTask?(id: string): void;
+  onOpenTaskWizard?(): void;
+  onCloseTaskWizard?(): void;
+  onCreateTask?(input: {
+    name: string;
+    kind: TaskKind;
+    cron: string | null;
+    timezone: string;
+    payload: {
+      workspaceRoot: string;
+      profileId: string;
+      prompt: string;
+      yolo: boolean;
+      budget: {
+        maxTokensPerRun: number | null;
+        maxCostUsdPerRun: number | null;
+        maxToolCallsPerRun: number | null;
+      };
+    };
+  }): void;
+  onPauseTask?(id: string): void;
+  onResumeTask?(id: string): void;
+  onCancelTask?(id: string): void;
+  onTriggerTask?(id: string): void;
+  // §19 M5-16 / ADR-0045：权限规则管理面板数据 + 回调（caller 负责 invoke IPC）
+  //   全部 optional —— 不接 guard store 的 caller 不传也能渲染（向后兼容）
+  permissionRules?: readonly PermissionRuleView[];
+  permissionRulesScope?: PermissionScope;
+  permissionRulesBusy?: boolean;
+  permissionRulesError?: string | null;
+  onFilterPermissionRules?(next: PermissionScope): void;
+  onRemovePermissionRule?(id: string): void;
+  // §19 M5-09 / ADR-0046：会话历史管理面板数据 + 回调（caller 负责 invoke IPC）
+  //   全部 optional —— 不接 history store 的 caller 不传也能渲染（向后兼容）
+  historySessions?: readonly SessionHistoryItemView[];
+  historySelectedId?: string | null;
+  historySearchQuery?: string;
+  historyCaseInsensitive?: boolean;
+  historySearchResult?: SessionHistorySearchResultView | null;
+  historySearching?: boolean;
+  historyShowArchived?: boolean;
+  historyBusy?: boolean;
+  historyError?: string | null;
+  onToggleHistoryShowArchived?(): void;
+  onRefreshHistory?(): void;
+  onSelectHistorySession?(id: string): void;
+  onExportHistorySession?(id: string): void;
+  onArchiveToggleHistorySession?(id: string, archived: boolean): void;
+  onSetHistorySessionTags?(id: string, tags: readonly string[]): void;
+  onSearchHistoryQuery?(value: string): void;
+  onToggleHistoryCaseInsensitive?(): void;
+  onSubmitHistorySearch?(): void;
+  onClearHistorySearch?(): void;
   // §10.4 规则 3 / §47：用户对未提交 snapshot 的决策
   //   - onKeepUncommitted：保留当前 worktree（信任半成品）→ 调 runtime.clearUncommittedSnapshot()
   //   - onRollbackUncommitted：回滚到 checkpoint（撤销半成品）→ 调 checkpoint_restore(checkpointId) + clearUncommittedSnapshot()
@@ -95,6 +188,51 @@ export interface AppProps {
   onDisableYolo?(): void;
   onConfirmYolo?(): void;
   onToggleYoloRisk?(key: string, next: boolean): void;
+  // §19 M5-18 / ADR-0048：仪表盘 v2（4 channel 数据 + 回调；caller 负责 invoke IPC）
+  //   全部 optional —— 不接 usage store 的 caller 不传也能渲染（向后兼容）
+  dashboardV2?: {
+    scope: 'today' | 'month' | 'all';
+    byRole: ReadonlyArray<{
+      role: string;
+      totalCostUsd: number;
+      totalPromptTokens: number;
+      totalCompletionTokens: number;
+      totalCachedTokens: number;
+      callCount: number;
+    }>;
+    byModel: ReadonlyArray<{
+      providerId: string;
+      modelId: string;
+      totalCostUsd: number;
+      totalPromptTokens: number;
+      totalCompletionTokens: number;
+      totalCachedTokens: number;
+      callCount: number;
+    }>;
+    cacheHitSeries: ReadonlyArray<{
+      date: string;
+      totalPromptTokens: number;
+      totalCachedTokens: number;
+      hitRatio: number;
+    }>;
+    budgetStatus: {
+      allowed: boolean;
+      scope: 'daily' | 'monthly' | null;
+      usedCostUsd: number;
+      capCostUsd: number | null;
+      remainingUsd: number | null;
+      reason: string;
+      dailyUsedCostUsd: number;
+      dailyCapCostUsd: number | null;
+      monthlyUsedCostUsd: number;
+      monthlyCapCostUsd: number | null;
+      asOfIsoTimestamp: string;
+    };
+    busy: boolean;
+    error: string | null;
+  };
+  onRefreshDashboardV2?(): void;
+  onChangeDashboardV2Scope?(scope: 'today' | 'month' | 'all'): void;
 }
 
 /**
@@ -135,7 +273,121 @@ function YoloPanelContainer(props: {
   );
 }
 
+// §19 M5-08 / ADR-0042 Step 1：按 activeSessionId 切片 messages
+//   - messagesBySession 优先（多 session 并行场景）
+//   - 否则回退单数组 messages（单 session 兼容）
+function selectVisibleMessages(props: AppProps) {
+  if (props.messagesBySession) {
+    return props.messagesBySession[props.activeSessionId ?? ''] ?? [];
+  }
+  return props.messages;
+}
+
+// §19 M5-11 / ADR-0043：把 task 相关 props 归一到 taskPanel 入参（拆出以让 App complexity ≤ 15）
+const NOOP_TASK = (): void => undefined;
+function buildTaskPanelProps(props: AppProps) {
+  const tasks = props.tasks ?? [];
+  const error = props.taskError ?? null;
+  const wizardVisible = props.taskWizardVisible ?? false;
+  return {
+    visible: wizardVisible || tasks.length > 0 || error !== null,
+    tasks,
+    selectedTaskId: props.selectedTaskId ?? null,
+    history: props.taskHistory ?? [],
+    busy: props.taskBusy ?? false,
+    error,
+    wizardVisible,
+    onSelectTask: props.onSelectTask ?? NOOP_TASK,
+    onOpenWizard: props.onOpenTaskWizard ?? NOOP_TASK,
+    onCloseWizard: props.onCloseTaskWizard ?? NOOP_TASK,
+    onCreate: props.onCreateTask ?? NOOP_TASK,
+    onPause: props.onPauseTask ?? NOOP_TASK,
+    onResume: props.onResumeTask ?? NOOP_TASK,
+    onCancel: props.onCancelTask ?? NOOP_TASK,
+    onTrigger: props.onTriggerTask ?? NOOP_TASK,
+  };
+}
+
+// §19 M5-16 / ADR-0045：把 permission rules 相关 props 归一到 panel 入参
+//   拆出以让 App complexity ≤ 15；visible 仅在 caller 传了 onRemovePermissionRule 时为 true，
+//   这样旧 caller（未接 guard store）不渲染新面板，保持向后兼容
+const NOOP_PERMISSION = (): void => undefined;
+function buildPermissionRulesPanelProps(props: AppProps) {
+  const rules = props.permissionRules ?? [];
+  const error = props.permissionRulesError ?? null;
+  return {
+    visible: props.onRemovePermissionRule !== undefined,
+    rules,
+    scope: props.permissionRulesScope ?? ('all' as PermissionScope),
+    busy: props.permissionRulesBusy ?? false,
+    error,
+    onFilterChange: props.onFilterPermissionRules ?? NOOP_PERMISSION,
+    onRemove: props.onRemovePermissionRule ?? NOOP_PERMISSION,
+  };
+}
+
+// §19 M5-09 / ADR-0046：把 history 相关 props 归一到 panel 入参
+//   visible 仅在 caller 传了 onExportHistorySession 时为 true（向后兼容）
+//   拆出 buildSessionHistoryHandlers helper 以让主函数 complexity ≤ 15
+const NOOP_HISTORY = (): void => undefined;
+function buildSessionHistoryHandlers(props: AppProps) {
+  return {
+    onToggleShowArchived: props.onToggleHistoryShowArchived ?? NOOP_HISTORY,
+    onRefresh: props.onRefreshHistory ?? NOOP_HISTORY,
+    onSelect: props.onSelectHistorySession ?? NOOP_HISTORY,
+    onExport: props.onExportHistorySession ?? NOOP_HISTORY,
+    onArchiveToggle: props.onArchiveToggleHistorySession ?? NOOP_HISTORY,
+    onSetTags: props.onSetHistorySessionTags ?? NOOP_HISTORY,
+    onSearchQuery: props.onSearchHistoryQuery ?? NOOP_HISTORY,
+    onToggleCaseInsensitive: props.onToggleHistoryCaseInsensitive ?? NOOP_HISTORY,
+    onSearchSubmit: props.onSubmitHistorySearch ?? NOOP_HISTORY,
+    onSearchClear: props.onClearHistorySearch ?? NOOP_HISTORY,
+  };
+}
+
+// §19 M5-18 / ADR-0048：仪表盘 v2 装配 helper
+//   visible = props.onRefreshDashboardV2 !== undefined 且 props.dashboardV2 已提供。
+//   抽离到 helper 以让 App 主函数 complexity ≤ 15。
+function buildDashboardV2Node(props: AppProps): ReactNode {
+  if (!props.dashboardV2) return null;
+  if (typeof props.onRefreshDashboardV2 !== 'function') return null;
+  const d = props.dashboardV2;
+  return (
+    <DashboardV2
+      scope={d.scope}
+      byRole={d.byRole}
+      byModel={d.byModel}
+      cacheHitSeries={d.cacheHitSeries}
+      budgetStatus={d.budgetStatus}
+      busy={d.busy}
+      error={d.error}
+      onRefresh={props.onRefreshDashboardV2}
+      onChangeScope={props.onChangeDashboardV2Scope ?? (() => undefined)}
+    />
+  );
+}
+function buildSessionHistoryPanelProps(props: AppProps) {
+  return {
+    visible: props.onExportHistorySession !== undefined,
+    sessions: props.historySessions ?? [],
+    selectedId: props.historySelectedId ?? null,
+    busy: props.historyBusy ?? false,
+    error: props.historyError ?? null,
+    searchQuery: props.historySearchQuery ?? '',
+    caseInsensitive: props.historyCaseInsensitive === true,
+    searching: props.historySearching === true,
+    showArchived: props.historyShowArchived === true,
+    searchResult: props.historySearchResult ?? null,
+    ...buildSessionHistoryHandlers(props),
+  };
+}
+
 export function App(props: AppProps): ReactNode {
+  const visibleMessages = selectVisibleMessages(props);
+  const taskPanelProps = buildTaskPanelProps(props);
+  const permissionPanelProps = buildPermissionRulesPanelProps(props);
+  const historyPanelProps = buildSessionHistoryPanelProps(props);
+  const dashboardV2Node = buildDashboardV2Node(props);
   return (
     <div className="shanhai-app" data-theme="system">
       {/* §19 M5-15 — YOLO 完整面板（TTL 实时刷新）；不可见时不渲染 */}
@@ -155,16 +407,28 @@ export function App(props: AppProps): ReactNode {
         {...(props.onRollbackUncommitted ? { onRollback: props.onRollbackUncommitted } : {})}
         busy={props.busy}
       />
-      <div className="layout">
+      <div
+        className="layout"
+        // §19 M5-08：标记当前可见 session，便于 store 调试（不影响渲染行为）
+        data-active-session={props.activeSessionId ?? ''}
+      >
         <SessionList
           sessions={props.sessions}
           activeSessionId={props.activeSessionId}
           onSelect={props.onSelectSession}
           onCreate={props.onCreateSession}
         />
+        {/* §19 M5-11 / ADR-0043：任务面板（visible 由 caller 控制；默认 hidden） */}
+        <TaskPanel {...taskPanelProps} />
+        {/* §19 M5-16 / ADR-0045：权限规则管理面板（visible = onRemovePermissionRule !== undefined） */}
+        <PermissionRulesPanel {...permissionPanelProps} />
+        {/* §19 M5-09 / ADR-0046：会话历史管理面板（visible = onExportHistorySession !== undefined） */}
+        <SessionHistoryPanel {...historyPanelProps} />
+        {/* §19 M5-18 / ADR-0048：仪表盘 v2（visible = onRefreshDashboardV2 !== undefined；向后兼容） */}
+        {dashboardV2Node}
         <main>
           <div className="messages">
-            {props.messages.map((m) => (
+            {visibleMessages.map((m) => (
               <ChatMessage
                 key={m.id}
                 id={m.id}

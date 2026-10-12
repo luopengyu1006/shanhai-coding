@@ -58,6 +58,38 @@ export interface MonthlyCostSummary {
   recordCount: number;
 }
 
+// §19 M5-18 / §14.2.2：仪表盘 v2 — 按 role 堆叠柱状
+//   GROUP BY role + 排序（按 totalCostUsd DESC，最大花费在前）。
+export interface UsageByRoleRow {
+  role: string;
+  totalCostUsd: Usd;
+  totalPromptTokens: number;
+  totalCompletionTokens: number;
+  totalCachedTokens: number;
+  callCount: number;
+}
+
+// §19 M5-18 / §14.2.2：仪表盘 v2 — 按模型分组（（provider_id, model_id）复合主键，
+//   同一 provider 不同 model 必须分行不合并）。
+export interface UsageByModelRow {
+  providerId: string;
+  modelId: string;
+  totalCostUsd: Usd;
+  totalPromptTokens: number;
+  totalCompletionTokens: number;
+  totalCachedTokens: number;
+  callCount: number;
+}
+
+// §19 M5-18 / §14.2.2：仪表盘 v2 — 缓存命中率折线（§15.3 gauge：cached/prompt）。
+//   按 UTC 日聚合 + 按时间升序；prompt=0 的日期直接跳过（避免除零且业务上不算入）。
+export interface CacheHitPoint {
+  date: string; // YYYY-MM-DD（UTC）
+  totalPromptTokens: number;
+  totalCachedTokens: number;
+  hitRatio: number; // [0, 1]
+}
+
 // §3.2 DI 句柄（让 kernel 不必依赖 Repository 子类，仅依赖接口）
 //
 // J-2.8 / ADR-0033 §2 L2.8：扩 addRecord 写入接口（kernel.ConsumeChatStream
@@ -67,6 +99,10 @@ export interface UsageRepositoryHandle {
   aggregate(opts: { from: IsoTimestamp; to: IsoTimestamp }): UsageAggregate;
   dailyCost(dateIso: string): DailyCostSummary;
   monthlyCost(dateIso: string): MonthlyCostSummary;
+  // §19 M5-18 仪表盘 v2：
+  byRole(opts: { from: IsoTimestamp; to: IsoTimestamp }): readonly UsageByRoleRow[];
+  byModel(opts: { from: IsoTimestamp; to: IsoTimestamp }): readonly UsageByModelRow[];
+  cacheHitSeries(opts: { from: IsoTimestamp; to: IsoTimestamp }): readonly CacheHitPoint[];
   addRecord(input: UsageRecordInput): { changes: number; lastInsertRowid: number | bigint };
 }
 
@@ -158,6 +194,108 @@ export class UsageRepository extends Repository implements UsageRepositoryHandle
   // §12.1：插入单条 usage 记录（M2-05 / provider adapter 写入）
   record(input: UsageRecordInput): { changes: number; lastInsertRowid: number | bigint } {
     return this.addRecord(input);
+  }
+
+  // §19 M5-18 仪表盘 v2：GROUP BY role + 按 totalCostUsd DESC
+  byRole(opts: { from: IsoTimestamp; to: IsoTimestamp }): UsageByRoleRow[] {
+    const rows = this.all<{
+      role: string;
+      total_cost: number | null;
+      total_prompt: number | null;
+      total_completion: number | null;
+      total_cached: number | null;
+      call_count: number;
+    }>(
+      `SELECT
+         role,
+         COALESCE(SUM(cost_usd), 0)         AS total_cost,
+         COALESCE(SUM(prompt_tokens), 0)    AS total_prompt,
+         COALESCE(SUM(completion_tokens),0) AS total_completion,
+         COALESCE(SUM(cached_tokens), 0)    AS total_cached,
+         COUNT(*)                            AS call_count
+       FROM usage_record
+       WHERE at >= $from AND at < $to
+       GROUP BY role
+       ORDER BY total_cost DESC, role ASC`,
+      { from: opts.from, to: opts.to },
+    );
+    return rows.map((r) => ({
+      role: r.role,
+      totalCostUsd: (r.total_cost ?? 0) as number as Usd,
+      totalPromptTokens: r.total_prompt ?? 0,
+      totalCompletionTokens: r.total_completion ?? 0,
+      totalCachedTokens: r.total_cached ?? 0,
+      callCount: r.call_count,
+    }));
+  }
+
+  // §19 M5-18 仪表盘 v2：GROUP BY (provider_id, model_id) + 按 totalCostUsd DESC
+  byModel(opts: { from: IsoTimestamp; to: IsoTimestamp }): UsageByModelRow[] {
+    const rows = this.all<{
+      provider_id: string;
+      model_id: string;
+      total_cost: number | null;
+      total_prompt: number | null;
+      total_completion: number | null;
+      total_cached: number | null;
+      call_count: number;
+    }>(
+      `SELECT
+         provider_id,
+         model_id,
+         COALESCE(SUM(cost_usd), 0)         AS total_cost,
+         COALESCE(SUM(prompt_tokens), 0)    AS total_prompt,
+         COALESCE(SUM(completion_tokens),0) AS total_completion,
+         COALESCE(SUM(cached_tokens), 0)    AS total_cached,
+         COUNT(*)                            AS call_count
+       FROM usage_record
+       WHERE at >= $from AND at < $to
+       GROUP BY provider_id, model_id
+       ORDER BY total_cost DESC, provider_id ASC, model_id ASC`,
+      { from: opts.from, to: opts.to },
+    );
+    return rows.map((r) => ({
+      providerId: r.provider_id,
+      modelId: r.model_id,
+      totalCostUsd: (r.total_cost ?? 0) as number as Usd,
+      totalPromptTokens: r.total_prompt ?? 0,
+      totalCompletionTokens: r.total_completion ?? 0,
+      totalCachedTokens: r.total_cached ?? 0,
+      callCount: r.call_count,
+    }));
+  }
+
+  // §19 M5-18 仪表盘 v2：按 UTC 日聚合 cache hit ratio（cached/prompt）；
+  //   跳过 prompt=0 的日（防除零 + 业务上不算入）
+  cacheHitSeries(opts: { from: IsoTimestamp; to: IsoTimestamp }): CacheHitPoint[] {
+    const rows = this.all<{
+      day: string;
+      total_prompt: number | null;
+      total_cached: number | null;
+    }>(
+      `SELECT
+         strftime('%Y-%m-%d', at) AS day,
+         COALESCE(SUM(prompt_tokens), 0) AS total_prompt,
+         COALESCE(SUM(cached_tokens), 0) AS total_cached
+       FROM usage_record
+       WHERE at >= $from AND at < $to
+       GROUP BY day
+       ORDER BY day ASC`,
+      { from: opts.from, to: opts.to },
+    );
+    const points: CacheHitPoint[] = [];
+    for (const r of rows) {
+      const prompt = r.total_prompt ?? 0;
+      const cached = r.total_cached ?? 0;
+      if (prompt <= 0) continue; // 跳过 prompt=0 的日（避免除零；非业务口径）
+      points.push({
+        date: r.day,
+        totalPromptTokens: prompt,
+        totalCachedTokens: cached,
+        hitRatio: cached / prompt,
+      });
+    }
+    return points;
   }
 
   // J-2.8 / ADR-0033 §2 L2.8：实现 UsageRepositoryHandle.addRecord；

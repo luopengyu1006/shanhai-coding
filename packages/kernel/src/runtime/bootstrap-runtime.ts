@@ -25,6 +25,12 @@
 //
 // M5-07.1：接入 SessionLockRepository（§10.4 / §12.4 / §19 M5-07）：
 //   启动期 sweepExpired（heartbeat 早于 now-TTL 视为崩溃遗留）；与 selfHealOnBoot 闭环。
+//
+// M5-08.1：接入 RuntimePool（§19 M5-08 / ADR-0042 Step 1）：
+//   * 在 boot 完成、orchestrator/handlers 全部就绪后构造 RuntimePool，sessionLockRepo + poolMax 可配置。
+//   * RuntimeHandle 暴露 pool 字段 + attachSession/detachSession 薄壳（直接走 pool.acquire/release）。
+//   * shutdown 阶段先 pool.shutdown() 再走原路径。toolPath 顺序：boot → pool 就绪 → heartbeat.
+//   * Step 2（v1.49+）：MultiInstancePool 接 utilityProcess 层级；接口不变。
 
 import path from 'node:path';
 import type {
@@ -89,6 +95,7 @@ import {
   NodeFileSystem,
   Orchestrator,
   RecoveryService,
+  SessionHistoryService,
   SnapshotTimingScheduler,
   ToolPipeline,
   type ToolPipelineHooks,
@@ -105,6 +112,7 @@ import {
   type TaskQueue,
   type TaskScheduler,
 } from '../task/index.ts';
+import { type PoolSessionHandle, RuntimePool, type RuntimePoolOptions } from './runtime-pool.ts';
 
 export type RuntimeState = 'init' | 'boot' | 'ready' | 'shutdown' | 'exited';
 
@@ -194,6 +202,19 @@ export interface RuntimeHandle {
   vectorBackend: VectorBackend;
   // A-2 / ADR-0023：embedding 后端（mock）；M6-04 接真后替换
   embeddingBackend: EmbeddingBackend;
+  // §19 M5-08 / ADR-0042 Step 1：RuntimePool（多 session 并行）
+  pool: RuntimePool;
+  /**
+   * §19 M5-09 / ADR-0046 — 会话历史管理（搜索 / 标签 / 归档 / 导出）
+   *   list / setTags / setArchived / exportJson / search 五方法；
+   *   注入到 ctx.services.history（RuntimeHandle.historyService）。
+   *   IpcRouter RouterOptions.history 显式 bind 后 5 channel 路由可用。
+   */
+  historyService: SessionHistoryService;
+  /** pool.acquire(sessionId) 的薄壳，方便 caller 不必直接 import pool。 */
+  attachSession: (sessionId: SessionId) => PoolSessionHandle;
+  /** pool.release(sessionId) 的薄壳。 */
+  detachSession: (sessionId: SessionId) => boolean;
   shutdown: () => Promise<void>;
 }
 
@@ -260,6 +281,14 @@ export interface RuntimeBootstrapOptions {
   // M5-10：测试旁路（确定性时间 + ID）
   now?: () => Date;
   idFactory?: () => string;
+  // §19 M5-08 / ADR-0042 Step 1：RuntimePool 容量上限（≥1）。缺省 = 4
+  //   （DESK 验收「4 个会话并行不串流」；CLI 路径不变）。
+  poolMax?: number;
+  // §19 M5-08：可选注入 pool 装配 hooks（test 走 fake timers / 自定义 now）
+  poolOptions?: Omit<RuntimePoolOptions, 'sessionLockRepo' | 'poolMax' | 'ownerPid' | 'now'> & {
+    ownerPid?: number;
+    now?: () => string;
+  };
 }
 
 // §12.4 / §19 M5-07：session_lock TTL（heartbeat_at 早于 now-TTL 即视为崩溃遗留）
@@ -273,6 +302,8 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
   const sessionRepo = new SessionRepository(db);
   const eventStore = new EventStore(db);
   const sessionLockRepo = new SessionLockRepository(db);
+  // §19 M5-09 / ADR-0046：构造 SessionHistoryService（鸭子类型依赖 repo / eventStore）
+  const historyService = new SessionHistoryService({ repo: sessionRepo, events: eventStore });
   const toolRegistry = buildBuiltinToolRegistry();
 
   // M5-03.1：解析 workspaceRoot + snapshotConfig 缺省值
@@ -477,6 +508,11 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
   }
 
   state = 'ready';
+  // §19 M5-08 / ADR-0042 Step 1：RuntimePool 构造（orchestrator + SQLite + sessionLock 就绪后）
+  //   poolOptions 内嵌可选 setHeartbeatTimer / now 等 test 注入点；缺省走 setInterval + Date.now。
+  //   Step 2 替换为 MultiInstancePool（utilityProcess 切）；Step 1 默认 4 session 上限。
+  //   拆出 helper 以让主函数 complexity ≤ 15。
+  const pool = buildRuntimePool(sessionLockRepo, opts);
   // §9.5：MCP 桥接时机点。runtime 已 ready、toolRegistry 已注册 builtin 但 orchestrator 还未消费；
   //   CLI/desktop 在这里连 McpBridge + attachToRegistry(registry) → MCP 工具对后续 select() 立即可见
   if (opts.onAfterBoot) {
@@ -523,9 +559,22 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
     semanticService,
     vectorBackend,
     embeddingBackend,
+    // §19 M5-08 / ADR-0042 Step 1
+    pool,
+    attachSession: (sessionId) => pool.acquire(sessionId),
+    detachSession: (sessionId) => pool.release(sessionId),
+    // §19 M5-09 / ADR-0046
+    historyService,
     async shutdown() {
       state = 'shutdown';
       if (heartbeatTimer) clearInterval(heartbeatTimer);
+      // §19 M5-08 / ADR-0042：先关 pool（清心跳 + release 所有 active session）
+      //   失败不抛，与其他子模块同型（§0.1 hard rule 10）
+      try {
+        await pool.shutdown();
+      } catch {
+        // ignore
+      }
       // M5-10：scheduler 停（与 heartbeat 同级；不抛）
       try {
         taskScheduler.stop();
@@ -557,6 +606,25 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
 
 export async function heartbeat(rt: RuntimeHandle): Promise<'ready' | 'shutdown'> {
   return rt.state() === 'ready' ? 'ready' : 'shutdown';
+}
+
+// §19 M5-08 / ADR-0042 Step 1：RuntimePool 装配 helper
+//   拆出以让 bootstrapRuntime complexity ≤ 15；opts.poolOptions / opts.poolMax 注入
+//   与 §3.2 DI 一致（ownerPid / now / setHeartbeatTimer 全部可注入用于测试）。
+function buildRuntimePool(
+  sessionLockRepo: SessionLockRepository,
+  opts: RuntimeBootstrapOptions,
+): RuntimePool {
+  const poolOpts: RuntimePoolOptions = {
+    sessionLockRepo,
+    ...(opts.poolOptions?.ownerPid !== undefined ? { ownerPid: opts.poolOptions.ownerPid } : {}),
+    poolMax: opts.poolMax ?? 4,
+    ...(opts.poolOptions?.setHeartbeatTimer !== undefined
+      ? { setHeartbeatTimer: opts.poolOptions.setHeartbeatTimer }
+      : {}),
+    ...(opts.poolOptions?.now !== undefined ? { now: opts.poolOptions.now } : {}),
+  };
+  return new RuntimePool(poolOpts);
 }
 
 // P0-2 / ADR-0032：built-in 工具注册表（拆出以让主函数 cognitive complexity ≤ 15）

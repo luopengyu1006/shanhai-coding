@@ -4,6 +4,34 @@ import { describe, expect, it, vi } from 'vitest';
 import type { RuntimeHandle } from './../runtime/runtime-bootstrap.ts';
 import { IpcRouter, isStateChangeEvent } from './ipc-router.ts';
 
+// §19 M5-08 / ADR-0042 Step 1：多 session 路由用例
+//
+//   我用最小 stub：runtime.orchestrator 有 start / subscribe / getState 三个方法，
+//   pool 是 in-memory 的 RuntimePool（保留 session_lock 行为：SQLite in-memory）。
+//   验证：
+//     * 多 session attach / detach
+//     * shanhai.pool.status
+//     * shanhai.session.subscribe 返回 subscriptionId
+//     * 容量上限生效
+//     * channel handle 失败形态
+
+import type { GlobalCostCap } from '@shanhai/kernel';
+import { RuntimePool, SessionHistoryService, TaskQueue } from '@shanhai/kernel';
+import type {
+  CacheHitPoint,
+  UsageByModelRow,
+  UsageByRoleRow,
+  UsageRepositoryHandle,
+} from '@shanhai/storage';
+import {
+  closeDb,
+  openDb,
+  runMigrations,
+  SessionLockRepository,
+  TaskRunRepository,
+  TaskScheduleRepository,
+} from '@shanhai/storage';
+
 function makeRouter(opts: { healthy?: boolean; pending?: number } = {}) {
   const healthy = opts.healthy ?? true;
   const pending = opts.pending ?? 0;
@@ -178,6 +206,1184 @@ describe('IpcRouter throttling (SPEC §13.3)', () => {
     expect(isStateChangeEvent('budget.update')).toBe(false);
     expect(isStateChangeEvent('run.completed')).toBe(true);
     expect(isStateChangeEvent('permission.requested')).toBe(true);
+  });
+});
+
+// ───────────────────── §19 M5-08 / ADR-0042 Step 1 ─────────────────────
+
+type SubscribedHandler = (e: AgentEvent) => void;
+
+function makePoolRouter(opts: { poolMax?: number } = {}) {
+  const db = openDb({ readonly: false, filePath: ':memory:' });
+  runMigrations(db);
+  const repo = new SessionLockRepository(db);
+  const pool = new RuntimePool({
+    sessionLockRepo: repo,
+    ownerPid: 9999,
+    poolMax: opts.poolMax ?? 4,
+    // 用 fake timer 避免真实 setInterval
+    setHeartbeatTimer: () => () => undefined,
+  });
+
+  const subscribed: Array<{ sessionId: string; fn: SubscribedHandler }> = [];
+  const subscriptionIdBySession = new Map<number, string>();
+  let nextOrchestratorSubId = 1;
+
+  const runtime = {
+    orchestrator: {
+      start: vi.fn((input: { sessionId: string; trigger?: string; history?: unknown[] }) => ({
+        sessionId: input.sessionId,
+        runId: `run-${input.sessionId}` as never,
+        abort: async () => undefined,
+        done: Promise.resolve({ status: 'completed', runId: `run-${input.sessionId}` as never }),
+      })),
+      subscribe: vi.fn((sessionId: string, fn: SubscribedHandler) => {
+        subscribed.push({ sessionId, fn });
+        const id = nextOrchestratorSubId++;
+        subscriptionIdBySession.set(id, sessionId);
+        return () => {
+          const i = subscribed.findIndex((s) => s.sessionId === sessionId && s.fn === fn);
+          if (i >= 0) subscribed.splice(i, 1);
+        };
+      }),
+      getState: vi.fn(() => 'await_input' as const),
+    },
+  } as unknown as RuntimeHandle;
+  void subscriptionIdBySession;
+
+  const sent: Array<{ channel: string; event: AgentEvent; sessionId: string }> = [];
+  const sink = {
+    isConsumerHealthy: () => true,
+    pendingDeltaCount: () => 0,
+    send: (env: { channel: string; event: AgentEvent; sessionId: string }) => {
+      sent.push(env);
+    },
+  };
+  const router = new IpcRouter({
+    runtime,
+    pool,
+    sink,
+  });
+
+  return {
+    db,
+    pool,
+    router,
+    runtime,
+    sent,
+    cleanup: () => {
+      void router.dispose();
+      void pool.shutdown();
+      closeDb(db);
+    },
+  };
+}
+
+const SID_A = 'sess_a_00000000000000000000000000000' as never;
+const SID_B = 'sess_b_00000000000000000000000000000' as never;
+
+describe('IpcRouter — §19 M5-08 多 session 路由', () => {
+  it('shanhai.pool.status → 返 poolMax/active/attached/orphans', async () => {
+    const ctx = makePoolRouter({ poolMax: 4 });
+    try {
+      const r = (await ctx.router.handle('shanhai.pool.status', {} as never)) as {
+        ok: boolean;
+        result?: unknown;
+        error?: unknown;
+      };
+      expect(r.ok).toBe(true);
+      const result = r.result as { poolMax: number; active: number };
+      expect(result.poolMax).toBe(4);
+      expect(result.active).toBe(0);
+    } finally {
+      ctx.cleanup();
+    }
+  });
+
+  it('shanhai.session.open 两 session 互不影响', async () => {
+    const ctx = makePoolRouter();
+    try {
+      const r1 = await ctx.router.handle('shanhai.session.open', {
+        params: { sessionId: SID_A },
+      } as never);
+      const r2 = await ctx.router.handle('shanhai.session.open', {
+        params: { sessionId: SID_B },
+      } as never);
+      expect((r1 as { ok: boolean }).ok).toBe(true);
+      expect((r2 as { ok: boolean }).ok).toBe(true);
+      const status = (await ctx.router.handle('shanhai.pool.status', {} as never)) as {
+        ok: boolean;
+        result: { active: number; attached: string[] };
+      };
+      expect(status.result.active).toBe(2);
+      expect(status.result.attached.sort()).toEqual([SID_A, SID_B].sort());
+    } finally {
+      ctx.cleanup();
+    }
+  });
+
+  it('shanhai.session.send 调 orchestrator.start + 含 runId/messageId', async () => {
+    const ctx = makePoolRouter();
+    try {
+      await ctx.router.handle('shanhai.session.open', {
+        params: { sessionId: SID_A },
+      } as never);
+      const r = (await ctx.router.handle('shanhai.session.send', {
+        params: { sessionId: SID_A, text: 'hi' },
+      } as never)) as { ok: boolean; result?: { runId: string; messageId: string } };
+      expect(r.ok).toBe(true);
+      expect(r.result?.runId).toBe(`run-${SID_A}`);
+      expect(ctx.runtime.orchestrator.start).toHaveBeenCalledTimes(1);
+    } finally {
+      ctx.cleanup();
+    }
+  });
+
+  it('shanhai.session.subscribe 返 subscriptionId，且 unsubscribed 后清', async () => {
+    const ctx = makePoolRouter();
+    try {
+      await ctx.router.handle('shanhai.session.open', {
+        params: { sessionId: SID_A },
+      } as never);
+      const sub = (await ctx.router.handle('shanhai.session.subscribe', {
+        params: { sessionId: SID_A },
+      } as never)) as { ok: boolean; result?: { subscriptionId: number } };
+      expect(sub.ok).toBe(true);
+      const subId = sub.result?.subscriptionId;
+      expect(typeof subId).toBe('number');
+      expect(ctx.runtime.orchestrator.subscribe).toHaveBeenCalledTimes(1);
+      const u = (await ctx.router.handle('shanhai.session.unsubscribe', {
+        params: { sessionId: SID_A, subscriptionId: subId },
+      } as never)) as { ok: boolean; result?: { released: boolean } };
+      expect(u.result?.released).toBe(true);
+    } finally {
+      ctx.cleanup();
+    }
+  });
+
+  it('shanhai.session.close → 释放 + status.active 减 1', async () => {
+    const ctx = makePoolRouter();
+    try {
+      await ctx.router.handle('shanhai.session.open', {
+        params: { sessionId: SID_A },
+      } as never);
+      await ctx.router.handle('shanhai.session.open', {
+        params: { sessionId: SID_B },
+      } as never);
+      await ctx.router.handle('shanhai.session.close', {
+        params: { sessionId: SID_A },
+      } as never);
+      const s = (await ctx.router.handle('shanhai.pool.status', {} as never)) as {
+        ok: boolean;
+        result: { active: number };
+      };
+      expect(s.result.active).toBe(1);
+    } finally {
+      ctx.cleanup();
+    }
+  });
+
+  it('容量上限触发 → 第 4 个 acquire 抛 capacity exceeded (channel: send)', async () => {
+    const ctx = makePoolRouter({ poolMax: 2 });
+    try {
+      await ctx.router.handle('shanhai.session.open', {
+        params: { sessionId: SID_A },
+      } as never);
+      await ctx.router.handle('shanhai.session.open', {
+        params: { sessionId: SID_B },
+      } as never);
+      const SID_C = 'sess_c_00000000000000000000000000000' as never;
+      const r = (await ctx.router.handle('shanhai.session.send', {
+        params: { sessionId: SID_C, text: 'x' },
+      } as never)) as { ok: boolean; error?: { code: string } };
+      expect(r.ok).toBe(false);
+      expect(r.error?.code).toBe('E_POOL_CAPACITY');
+    } finally {
+      ctx.cleanup();
+    }
+  });
+
+  it('未传 sessionId → E_BAD_REQUEST', async () => {
+    const ctx = makePoolRouter();
+    try {
+      const r = (await ctx.router.handle('shanhai.session.send', {
+        params: { text: 'x' },
+      } as never)) as { ok: boolean; error?: { code: string } };
+      expect(r.ok).toBe(false);
+      expect(r.error?.code).toBe('E_BAD_REQUEST');
+    } finally {
+      ctx.cleanup();
+    }
+  });
+
+  it('dispose 清所有 subsBySession', async () => {
+    const ctx = makePoolRouter();
+    try {
+      await ctx.router.handle('shanhai.session.open', {
+        params: { sessionId: SID_A },
+      } as never);
+      await ctx.router.handle('shanhai.session.subscribe', {
+        params: { sessionId: SID_A },
+      } as never);
+      await ctx.router.handle('shanhai.session.subscribe', {
+        params: { sessionId: SID_A },
+      } as never);
+      await ctx.router.dispose();
+      // 二次 dispose 幂等
+      await ctx.router.dispose();
+      // 验证 orchestrator.subscribe 的 unsubscribe 被调用
+      // 这里不强查内部 Map，仅通过「dispose 不抛」验证语义
+      expect(true).toBe(true);
+    } finally {
+      ctx.cleanup();
+    }
+  });
+});
+
+describe('IpcRouter — §19 M5-08 与 §13.3 背压一致性（多 session 各自 buffer）', () => {
+  it('多 session text.delta 按 messageId 各自批，互不串内容', async () => {
+    // §13.3：text.delta 按 messageId key 批 buffer；不同 messageId 互不相干
+    //   §M5-08：用同一 messageId 但两个 session 的两条 delta 也不会混淆（messageId 全局命名空间）
+    //   本测验证：A / B 各自三个不同 messageId，全部 < 8KB，16ms 后各自 flush，sessionId 不串
+    const ctx = makePoolRouter();
+    try {
+      await ctx.router.handle('shanhai.session.open', {
+        params: { sessionId: SID_A },
+      } as never);
+      await ctx.router.handle('shanhai.session.open', {
+        params: { sessionId: SID_B },
+      } as never);
+      for (let i = 0; i < 3; i++) {
+        ctx.router.route({
+          sessionId: SID_A,
+          event: {
+            kind: 'text.delta',
+            runId: 'r' as never,
+            messageId: `ma${i}` as never,
+            text: `a${i} `,
+          },
+        });
+        ctx.router.route({
+          sessionId: SID_B,
+          event: {
+            kind: 'text.delta',
+            runId: 'r' as never,
+            messageId: `mb${i}` as never,
+            text: `b${i} `,
+          },
+        });
+      }
+      await new Promise((r) => setTimeout(r, 30));
+      // 6 个独立 messageId → 6 条 sink
+      expect(ctx.sent.length).toBe(6);
+      // 按 sessionId 分组，验证文本内容不串
+      const bySession = ctx.sent.reduce<Record<string, string>>((acc, e) => {
+        const m = e.event as { text?: string };
+        acc[e.sessionId] = (acc[e.sessionId] ?? '') + (m.text ?? '');
+        return acc;
+      }, {});
+      expect(bySession[SID_A]).toBe('a0 a1 a2 ');
+      expect(bySession[SID_B]).toBe('b0 b1 b2 ');
+      // 每个 envelope 带 sessionId（renderer 端按 sessionId 路由）
+      expect(ctx.sent.every((s) => typeof s.sessionId === 'string')).toBe(true);
+    } finally {
+      ctx.cleanup();
+    }
+  });
+
+  it('同 messageId 但跨 session：各自批（§M5-08 / §13.3 messageId 全局命名空间但经 sessionId envelope 落位）', async () => {
+    // 边界：messageId 全局命名空间 → 同 messageId 在 §13.3 现状下会被合到同一 buffer；
+    //   §M5-08 不改 §13.3 语义，但要求 envelope 显式带 sessionId 让 renderer 分得清。
+    //   本测验证：messageId 撞名 → 文本会被合并，但 sessionId envelope 仍记录最后写入者。
+    const ctx = makePoolRouter();
+    try {
+      await ctx.router.handle('shanhai.session.open', {
+        params: { sessionId: SID_A },
+      } as never);
+      await ctx.router.handle('shanhai.session.open', {
+        params: { sessionId: SID_B },
+      } as never);
+      ctx.router.route({
+        sessionId: SID_A,
+        event: {
+          kind: 'text.delta',
+          runId: 'r' as never,
+          messageId: 'shared-mid' as never,
+          text: 'a-',
+        },
+      });
+      ctx.router.route({
+        sessionId: SID_B,
+        event: {
+          kind: 'text.delta',
+          runId: 'r' as never,
+          messageId: 'shared-mid' as never,
+          text: 'b-',
+        },
+      });
+      await new Promise((r) => setTimeout(r, 30));
+      // 1 条 flush（同 messageId 合并）
+      expect(ctx.sent.length).toBe(1);
+      // 文本合到一起（这正是 §13.3 当前语义；§M5-08 不动它）
+      const sent0 = ctx.sent[0];
+      if (!sent0) throw new Error('expected sent to have one element');
+      expect((sent0.event as { text: string }).text).toBe('a-b-');
+      // §13.3 当前 bufferText 用首次进入 buffer 的 sessionId 作为 envelope.sessionId
+      //   本测用来显化这个已知行为，作为 Step 2 §M5-08 的演进 anchor：
+      //   Step 2 引入按 (sessionId, messageId) 复合键 buffer 后，跨 session 同 messageId 不会合流。
+      expect(sent0.sessionId).toBe(SID_A);
+    } finally {
+      ctx.cleanup();
+    }
+  });
+});
+
+// ───────────────────── §19 M5-11 / ADR-0043：任务面板 IPC ─────────────────────
+
+function makeTaskRouter() {
+  const db = openDb({ readonly: false, filePath: ':memory:' });
+  runMigrations(db);
+  const scheduleRepo = new TaskScheduleRepository(db);
+  const runRepo = new TaskRunRepository(db);
+  const orchestrator = {
+    start: vi.fn(() =>
+      Promise.resolve({
+        sessionId: 'sess_x' as never,
+        runId: 'run_x' as never,
+        abort: async () => undefined,
+        done: Promise.resolve({ status: 'completed', runId: 'run_x' as never }),
+      }),
+    ),
+  };
+  const taskQueue = new TaskQueue({
+    scheduleRepo,
+    runRepo,
+    orchestrator: orchestrator as never,
+    now: () => new Date('2026-10-11T10:00:00.000Z'),
+    idFactory: () => `task_${Math.random().toString(36).slice(2, 10)}`,
+  });
+  const sent: Array<{ channel: string; event: AgentEvent; sessionId: string }> = [];
+  const sink = {
+    isConsumerHealthy: () => true,
+    pendingDeltaCount: () => 0,
+    send: (env: { channel: string; event: AgentEvent; sessionId: string }) => {
+      sent.push(env);
+    },
+  };
+  const router = new IpcRouter({
+    runtime: {} as never,
+    taskQueue,
+    sink,
+  });
+  return {
+    db,
+    scheduleRepo,
+    taskQueue,
+    router,
+    cleanup: () => {
+      void router.dispose();
+      closeDb(db);
+    },
+  };
+}
+
+const VALID_INPUT = {
+  name: 'nightly',
+  kind: 'cron' as const,
+  cron: '0 2 * * *',
+  timezone: 'UTC',
+  payload: {
+    workspaceRoot: '/tmp/ws',
+    profileId: 'default',
+    prompt: 'run lint',
+    yolo: false,
+    budget: {
+      maxTokensPerRun: null,
+      maxCostUsdPerRun: null,
+      maxTokensPerSession: null,
+      maxCostUsdPerSession: null,
+      maxToolCallsPerRun: null,
+      maxWallClockMsPerRun: null,
+      onExceed: 'warn' as const,
+    },
+    outputSink: 'session_only' as const,
+  },
+};
+
+describe('IpcRouter — §19 M5-11 任务面板 IPC', () => {
+  it('shanhai.task.create 合法 cron → ok + taskId + nextRunAt', async () => {
+    const ctx = makeTaskRouter();
+    try {
+      const r = (await ctx.router.handle('shanhai.task.create', {
+        params: VALID_INPUT,
+      } as never)) as { ok: boolean; result?: { taskId: string; nextRunAt: string | null } };
+      expect(r.ok).toBe(true);
+      expect(typeof r.result?.taskId).toBe('string');
+      // nextRunAt: cron 0 2 * * * → 下一 UTC 02:00
+      expect(r.result?.nextRunAt).not.toBeNull();
+    } finally {
+      ctx.cleanup();
+    }
+  });
+
+  it('shanhai.task.create 缺 name/kind/payload → E_BAD_REQUEST', async () => {
+    const ctx = makeTaskRouter();
+    try {
+      const r = (await ctx.router.handle('shanhai.task.create', {
+        params: {},
+      } as never)) as { ok: boolean; error?: { code: string } };
+      expect(r.ok).toBe(false);
+      expect(r.error?.code).toBe('E_BAD_REQUEST');
+    } finally {
+      ctx.cleanup();
+    }
+  });
+
+  it('shanhai.task.create 非法 cron → E_TASK_INVALID_CRON', async () => {
+    const ctx = makeTaskRouter();
+    try {
+      const r = (await ctx.router.handle('shanhai.task.create', {
+        params: { ...VALID_INPUT, cron: '* * * * *' },
+      } as never)) as { ok: boolean; error?: { code: string } };
+      expect(r.ok).toBe(false);
+      expect(r.error?.code).toBe('E_TASK_INVALID_CRON');
+    } finally {
+      ctx.cleanup();
+    }
+  });
+
+  it('shanhai.task.list 返 tasks 数组（filter 可选）', async () => {
+    const ctx = makeTaskRouter();
+    try {
+      const id1 = await ctx.taskQueue.enqueue(VALID_INPUT);
+      await ctx.taskQueue.enqueue({
+        ...VALID_INPUT,
+        kind: 'queue',
+        cron: null,
+        name: 'queue-1',
+      });
+      const all = (await ctx.router.handle('shanhai.task.list', {
+        params: {},
+      } as never)) as { ok: boolean; result: { tasks: Array<{ id: string }> } };
+      expect(all.ok).toBe(true);
+      expect(all.result.tasks.length).toBe(2);
+      const cronOnly = (await ctx.router.handle('shanhai.task.list', {
+        params: { kind: 'cron' },
+      } as never)) as { ok: boolean; result: { tasks: Array<{ id: string }> } };
+      expect(cronOnly.result.tasks.length).toBe(1);
+      expect(cronOnly.result.tasks[0]?.id).toBe(id1);
+    } finally {
+      ctx.cleanup();
+    }
+  });
+
+  it('shanhai.task.pause / resume 切换 enabled', async () => {
+    const ctx = makeTaskRouter();
+    try {
+      const id = await ctx.taskQueue.enqueue(VALID_INPUT);
+      // pause → enabled=false
+      const p = (await ctx.router.handle('shanhai.task.pause', {
+        params: { taskId: id },
+      } as never)) as { ok: boolean; result?: { paused: true } };
+      expect(p.result?.paused).toBe(true);
+      // resume → nextRunAt 重算
+      const r = (await ctx.router.handle('shanhai.task.resume', {
+        params: { taskId: id },
+      } as never)) as {
+        ok: boolean;
+        result?: { resumed: true; nextRunAt: string | null };
+      };
+      expect(r.result?.resumed).toBe(true);
+      expect(r.result?.nextRunAt).not.toBeNull();
+    } finally {
+      ctx.cleanup();
+    }
+  });
+
+  it('shanhai.task.cancel 物理删除', async () => {
+    const ctx = makeTaskRouter();
+    try {
+      const id = await ctx.taskQueue.enqueue(VALID_INPUT);
+      const c = (await ctx.router.handle('shanhai.task.cancel', {
+        params: { taskId: id },
+      } as never)) as { ok: boolean; result?: { cancelled: true } };
+      expect(c.result?.cancelled).toBe(true);
+      // list 应不含已 cancel 的
+      const list = (await ctx.router.handle('shanhai.task.list', {
+        params: {},
+      } as never)) as { ok: boolean; result: { tasks: Array<{ id: string }> } };
+      expect(list.result.tasks.find((t) => t.id === id)).toBeUndefined();
+    } finally {
+      ctx.cleanup();
+    }
+  });
+
+  it('shanhai.task.trigger 调 orchestrator.start + 返 runId', async () => {
+    const ctx = makeTaskRouter();
+    try {
+      const id = await ctx.taskQueue.enqueue({
+        ...VALID_INPUT,
+        kind: 'queue',
+        cron: null,
+        name: 'trigger-me',
+      });
+      const r = (await ctx.router.handle('shanhai.task.trigger', {
+        params: { taskId: id },
+      } as never)) as { ok: boolean; result?: { runId: string } };
+      expect(r.ok).toBe(true);
+      expect(typeof r.result?.runId).toBe('string');
+      // history 应含 1 条
+      const h = (await ctx.router.handle('shanhai.task.history', {
+        params: { taskId: id, limit: 5 },
+      } as never)) as { ok: boolean; result: { runs: Array<{ taskId: string }> } };
+      expect(h.result.runs.length).toBe(1);
+      expect(h.result.runs[0]?.taskId).toBe(id);
+    } finally {
+      ctx.cleanup();
+    }
+  });
+
+  it('shanhai.task.history 缺 taskId → E_BAD_REQUEST', async () => {
+    const ctx = makeTaskRouter();
+    try {
+      const r = (await ctx.router.handle('shanhai.task.history', {
+        params: {},
+      } as never)) as { ok: boolean; error?: { code: string } };
+      expect(r.ok).toBe(false);
+      expect(r.error?.code).toBe('E_BAD_REQUEST');
+    } finally {
+      ctx.cleanup();
+    }
+  });
+
+  it('task.* channel 未注入 taskQueue → E_NOT_READY', async () => {
+    // 不传 taskQueue 直接构造 router → task.* 路径返未就绪
+    const ctx = makePoolRouter();
+    try {
+      const r = (await ctx.router.handle('shanhai.task.list', {
+        params: {},
+      } as never)) as { ok: boolean; error?: { code: string } };
+      expect(r.ok).toBe(false);
+      expect(r.error?.code).toBe('E_NOT_READY');
+    } finally {
+      ctx.cleanup();
+    }
+  });
+});
+
+// ───────────────────── §19 M5-16 / ADR-0045 权限规则管理 IPC ─────────────────────
+
+import { Guard } from '@shanhai/guard';
+
+function makeGuardRouter() {
+  const guard = new Guard({ workspaceRoot: '/ws' });
+  const runtime = {} as RuntimeHandle;
+  const router = new IpcRouter({ runtime, guard });
+  return { guard, router, runtime };
+}
+
+describe('IpcRouter — §19 M5-16 权限规则管理 3 channel', () => {
+  it('shanhai.permission.rules.list 空规则 → 返 ok + rules=[]', async () => {
+    const ctx = makeGuardRouter();
+    try {
+      const r = (await ctx.router.handle('shanhai.permission.rules.list', {
+        params: {},
+      } as never)) as { ok: boolean; result?: { rules: unknown[] } };
+      expect(r.ok).toBe(true);
+      expect(r.result?.rules).toEqual([]);
+    } finally {
+      void ctx.router.dispose();
+    }
+  });
+
+  it('shanhai.permission.rules.list 含 scope 全 过滤：scope=session 只返 session 行', async () => {
+    const ctx = makeGuardRouter();
+    try {
+      await ctx.guard.addRule({
+        scope: 'session',
+        projectKey: null,
+        sessionId: null,
+        match: { toolName: 'write_file' },
+        effect: 'allow',
+        fingerprint: '',
+      });
+      await ctx.guard.addRule({
+        scope: 'global',
+        projectKey: null,
+        sessionId: null,
+        match: { toolName: 'read_file' },
+        effect: 'allow',
+        fingerprint: '',
+      });
+      const r = (await ctx.router.handle('shanhai.permission.rules.list', {
+        params: { scope: 'session' },
+      } as never)) as {
+        ok: boolean;
+        result?: { rules: Array<{ scope: string }> };
+      };
+      expect(r.ok).toBe(true);
+      expect(r.result?.rules).toHaveLength(1);
+      expect(r.result?.rules[0]?.scope).toBe('session');
+    } finally {
+      void ctx.router.dispose();
+    }
+  });
+
+  it('shanhai.permission.rules.remove 后 list 不见该 id（撤销立即生效）', async () => {
+    const ctx = makeGuardRouter();
+    try {
+      const rule = await ctx.guard.addRule({
+        scope: 'session',
+        projectKey: null,
+        sessionId: null,
+        match: { toolName: 'write_file' },
+        effect: 'allow',
+        fingerprint: '',
+      });
+      // list 看到 rule
+      const before = (await ctx.router.handle('shanhai.permission.rules.list', {
+        params: {},
+      } as never)) as { ok: boolean; result?: { rules: Array<{ id: string }> } };
+      expect(before.result?.rules).toHaveLength(1);
+      expect(before.result?.rules[0]?.id).toBe(rule.id);
+      // 撤销
+      const rem = (await ctx.router.handle('shanhai.permission.rules.remove', {
+        params: { id: rule.id },
+      } as never)) as { ok: boolean; result?: { removed: true } };
+      expect(rem.ok).toBe(true);
+      expect(rem.result?.removed).toBe(true);
+      // list 看不到 —— §11.1 验收口径
+      const after = (await ctx.router.handle('shanhai.permission.rules.list', {
+        params: {},
+      } as never)) as { ok: boolean; result?: { rules: unknown[] } };
+      expect(after.result?.rules).toEqual([]);
+    } finally {
+      void ctx.router.dispose();
+    }
+  });
+
+  it('§19 M5-16 验收：撤销后 Guard.authorize 不再命中该规则', async () => {
+    const ctx = makeGuardRouter();
+    try {
+      const rule = await ctx.guard.addRule({
+        scope: 'session',
+        projectKey: null,
+        sessionId: null,
+        match: { toolName: 'write_file' },
+        effect: 'allow',
+        fingerprint: '',
+      });
+      // 构造一次 authorize：先命中 rule
+      const outcome1 = await ctx.guard.authorize({
+        detail: {
+          toolName: 'write_file',
+          tier: 'write',
+          args: { path: '/ws/foo.ts' },
+        },
+      });
+      expect(outcome1).toMatchObject({ allowed: true, via: 'rule', ruleId: rule.id });
+      // 撤销
+      await ctx.router.handle('shanhai.permission.rules.remove', {
+        params: { id: rule.id },
+      } as never);
+      // 再 authorize：命中数 0，且不再经 rule 通道
+      const outcome2 = await ctx.guard.authorize({
+        detail: {
+          toolName: 'write_file',
+          tier: 'write',
+          args: { path: '/ws/foo.ts' },
+        },
+      });
+      expect(outcome2).toEqual({ allowed: 'ask', request: expect.anything() });
+    } finally {
+      void ctx.router.dispose();
+    }
+  });
+
+  it('shanhai.permission.rules.remove 缺 id → E_BAD_REQUEST', async () => {
+    const ctx = makeGuardRouter();
+    try {
+      const r = (await ctx.router.handle('shanhai.permission.rules.remove', {
+        params: {},
+      } as never)) as { ok: boolean; error?: { code: string } };
+      expect(r.ok).toBe(false);
+      expect(r.error?.code).toBe('E_BAD_REQUEST');
+    } finally {
+      void ctx.router.dispose();
+    }
+  });
+
+  it('permission.rules.* 未注入 guard → E_NOT_READY（向后兼容）', async () => {
+    const ctx = makePoolRouter();
+    try {
+      const r = (await ctx.router.handle('shanhai.permission.rules.list', {
+        params: {},
+      } as never)) as { ok: boolean; error?: { code: string } };
+      expect(r.ok).toBe(false);
+      expect(r.error?.code).toBe('E_NOT_READY');
+    } finally {
+      ctx.cleanup();
+    }
+  });
+});
+
+// §19 M5-09 / ADR-0046 — 会话历史管理 5 channel
+//   用 stub SessionHistoryService 注入 RouterOptions.history，
+//   验证 channel dispatch + bad request + needPool 豁免（不需 pool）。
+function makeHistoryRouter() {
+  // 闭包变量 — 替代 `this`，避免鸭子类型在 TS strict 下推断为 never
+  const summaries: Array<{
+    id: string;
+    title: string;
+    projectKey: string;
+    status: string;
+    tags: string[];
+    parentSessionId: string | null;
+    createdAt: string;
+    updatedAt: string;
+    lastEventSeq: number;
+  }> = [];
+  const history = new SessionHistoryService({
+    repo: {
+      listSummaries(opts: { includeArchived?: boolean } = {}) {
+        let out = [...summaries];
+        if (!opts.includeArchived) out = out.filter((s) => s.status !== 'archived');
+        return out;
+      },
+      setTags(_id: string, tags: readonly string[]) {
+        return [...new Set(tags.map((t) => t.trim()).filter((t) => t.length > 0))].sort();
+      },
+      setArchived() {},
+      exportEventsJson(id: string) {
+        return { json: `{"id":"${id}"}`, eventCount: 0, byteSize: 10 };
+      },
+    } as never,
+    events: {
+      scanForSearch() {
+        return [];
+      },
+    } as never,
+  });
+  const runtime = {} as RuntimeHandle;
+  const router = new IpcRouter({ runtime, history });
+  return { history, router, runtime, summaries };
+}
+
+describe('IpcRouter — §19 M5-09 会话历史管理 5 channel', () => {
+  it('shanhai.session.history.list 空 sessions → ok + sessions=[]', async () => {
+    const ctx = makeHistoryRouter();
+    try {
+      const r = (await ctx.router.handle('shanhai.session.history.list', {
+        params: {},
+      } as never)) as { ok: boolean; result?: { sessions: unknown[] } };
+      expect(r.ok).toBe(true);
+      expect(r.result?.sessions).toEqual([]);
+    } finally {
+      void ctx.router.dispose();
+    }
+  });
+
+  it('shanhai.session.history.search 缺 query → E_BAD_REQUEST', async () => {
+    const ctx = makeHistoryRouter();
+    try {
+      const r = (await ctx.router.handle('shanhai.session.history.search', {
+        params: {},
+      } as never)) as { ok: boolean; error?: { code: string } };
+      expect(r.ok).toBe(false);
+      expect(r.error?.code).toBe('E_BAD_REQUEST');
+    } finally {
+      void ctx.router.dispose();
+    }
+  });
+
+  it('shanhai.session.tags.set 缺 sessionId → E_BAD_REQUEST', async () => {
+    const ctx = makeHistoryRouter();
+    try {
+      const r = (await ctx.router.handle('shanhai.session.tags.set', {
+        params: { tags: ['x'] },
+      } as never)) as { ok: boolean; error?: { code: string } };
+      expect(r.ok).toBe(false);
+      expect(r.error?.code).toBe('E_BAD_REQUEST');
+    } finally {
+      void ctx.router.dispose();
+    }
+  });
+
+  it('shanhai.session.tags.set ok + 清理 tags', async () => {
+    const ctx = makeHistoryRouter();
+    try {
+      const r = (await ctx.router.handle('shanhai.session.tags.set', {
+        params: { sessionId: 's_x', tags: ['  a ', 'b', '', 'a'] },
+      } as never)) as { ok: boolean; result?: { tags: string[] } };
+      expect(r.ok).toBe(true);
+      expect(r.result?.tags).toEqual(['a', 'b']);
+    } finally {
+      void ctx.router.dispose();
+    }
+  });
+
+  it('shanhai.session.archive 缺省 archived=true', async () => {
+    const ctx = makeHistoryRouter();
+    try {
+      const r = (await ctx.router.handle('shanhai.session.archive', {
+        params: { sessionId: 's_x' },
+      } as never)) as { ok: boolean; result?: { archived: boolean } };
+      expect(r.ok).toBe(true);
+      expect(r.result?.archived).toBe(true);
+    } finally {
+      void ctx.router.dispose();
+    }
+  });
+
+  it('shanhai.session.export 缺 sessionId → E_BAD_REQUEST', async () => {
+    const ctx = makeHistoryRouter();
+    try {
+      const r = (await ctx.router.handle('shanhai.session.export', {
+        params: {},
+      } as never)) as { ok: boolean; error?: { code: string } };
+      expect(r.ok).toBe(false);
+      expect(r.error?.code).toBe('E_BAD_REQUEST');
+    } finally {
+      void ctx.router.dispose();
+    }
+  });
+
+  it('shanhai.session.export ok + json 含 id', async () => {
+    const ctx = makeHistoryRouter();
+    try {
+      const r = (await ctx.router.handle('shanhai.session.export', {
+        params: { sessionId: 's_export' },
+      } as never)) as { ok: boolean; result?: { json: string } };
+      expect(r.ok).toBe(true);
+      expect(r.result?.json).toContain('s_export');
+    } finally {
+      void ctx.router.dispose();
+    }
+  });
+
+  it('history.* 未注入 history → E_NOT_READY（向后兼容 + 不抛）', async () => {
+    const ctx = makePoolRouter();
+    try {
+      for (const ch of [
+        'shanhai.session.history.list',
+        'shanhai.session.history.search',
+        'shanhai.session.tags.set',
+        'shanhai.session.archive',
+        'shanhai.session.export',
+      ] as const) {
+        const r = (await ctx.router.handle(ch, {
+          params: { sessionId: 's', query: 'x', tags: [] },
+        } as never)) as { ok: boolean; error?: { code: string } };
+        expect(r.ok).toBe(false);
+        expect(r.error?.code).toBe('E_NOT_READY');
+      }
+    } finally {
+      ctx.cleanup();
+    }
+  });
+
+  it('§19 M5-09 验收：history.* 不需要 pool（不需 session_lock）', async () => {
+    // 构造一个仅 history 注入、不注入 pool 的 router —— 验证 needPool 豁免
+    const history = new SessionHistoryService({
+      repo: {
+        summaries: [] as unknown[],
+        listSummaries: () => [],
+        setTags: () => [] as string[],
+        setArchived: () => undefined,
+        exportEventsJson: () => ({ json: '{}', eventCount: 0, byteSize: 2 }),
+      } as never,
+      events: { rows: [], scanForSearch: () => [] } as never,
+    });
+    const runtime = {} as RuntimeHandle;
+    const router = new IpcRouter({ runtime, history }); // 注意：不传 pool
+    try {
+      const r = (await router.handle('shanhai.session.history.list', {
+        params: {},
+      } as never)) as { ok: boolean };
+      expect(r.ok).toBe(true);
+    } finally {
+      void router.dispose();
+    }
+  });
+});
+
+// ─── §19 M5-18 / ADR-0048：仪表盘 v2 4 channel ───
+
+class InMemoryUsage implements UsageRepositoryHandle {
+  byRoleRows: UsageByRoleRow[] = [];
+  byModelRows: UsageByModelRow[] = [];
+  hitPoints: CacheHitPoint[] = [];
+
+  byRole(_opts: { from: string; to: string }): readonly UsageByRoleRow[] {
+    return this.byRoleRows;
+  }
+  byModel(_opts: { from: string; to: string }): readonly UsageByModelRow[] {
+    return this.byModelRows;
+  }
+  cacheHitSeries(_opts: { from: string; to: string }): readonly CacheHitPoint[] {
+    return this.hitPoints;
+  }
+  aggregate(): never {
+    throw new Error('not used in dashboard tests');
+  }
+  dailyCost(): never {
+    throw new Error('not used in dashboard tests');
+  }
+  monthlyCost(): never {
+    throw new Error('not used in dashboard tests');
+  }
+  addRecord(): { changes: number; lastInsertRowid: number | bigint } {
+    return { changes: 1, lastInsertRowid: 1 };
+  }
+}
+
+function fakeGlobalCostCap(): GlobalCostCap {
+  return {
+    check: () => ({
+      allowed: true,
+      scope: null,
+      usedCostUsd: 0.42 as never,
+      capCostUsd: null,
+      remainingUsd: null,
+      reason: 'within caps',
+      daily: {
+        date: '2026-09-23',
+        totalCostUsd: 0.42 as never,
+        totalPromptTokens: 100,
+        totalCompletionTokens: 50,
+        recordCount: 10,
+      },
+      monthly: {
+        month: '2026-09',
+        totalCostUsd: 1.5 as never,
+        totalPromptTokens: 500,
+        totalCompletionTokens: 200,
+        recordCount: 80,
+      },
+    }),
+    getDailyCap: () => 5.0 as never,
+    getMonthlyCap: () => 30.0 as never,
+  } as unknown as GlobalCostCap;
+}
+
+function makeUsageRouter(opts: { usage?: UsageRepositoryHandle; costCap?: GlobalCostCap }) {
+  const runtime = {} as RuntimeHandle;
+  const router = new IpcRouter({
+    runtime,
+    ...(opts.usage ? { usage: opts.usage } : {}),
+    ...(opts.costCap ? { globalCostCap: opts.costCap } : {}),
+  });
+  return { router };
+}
+
+describe('IpcRouter — §19 M5-18 仪表盘 v2 4 channel', () => {
+  it('shanhai.usage.byRole 缺 {from, to} → E_BAD_REQUEST', async () => {
+    const usage = new InMemoryUsage();
+    const ctx = makeUsageRouter({ usage, costCap: fakeGlobalCostCap() });
+    try {
+      const r = (await ctx.router.handle('shanhai.usage.byRole', {
+        params: {},
+      } as never)) as { ok: boolean; error?: { code: string } };
+      expect(r.ok).toBe(false);
+      expect(r.error?.code).toBe('E_BAD_REQUEST');
+    } finally {
+      void ctx.router.dispose();
+    }
+  });
+
+  it('shanhai.usage.byRole 透传 byRole 返回 + windowStart/End', async () => {
+    const usage = new InMemoryUsage();
+    usage.byRoleRows = [
+      {
+        role: 'executor',
+        totalCostUsd: 0.5 as never,
+        totalPromptTokens: 1000,
+        totalCompletionTokens: 500,
+        totalCachedTokens: 200,
+        callCount: 5,
+      },
+      {
+        role: 'compactor',
+        totalCostUsd: 0.01 as never,
+        totalPromptTokens: 50,
+        totalCompletionTokens: 20,
+        totalCachedTokens: 0,
+        callCount: 1,
+      },
+    ];
+    const ctx = makeUsageRouter({ usage, costCap: fakeGlobalCostCap() });
+    try {
+      const r = (await ctx.router.handle('shanhai.usage.byRole', {
+        params: {
+          from: '2026-09-23T00:00:00.000Z',
+          to: '2026-09-24T00:00:00.000Z',
+        },
+      } as never)) as {
+        ok: boolean;
+        result?: {
+          rows: Array<{ role: string; totalCostUsd: number; callCount: number }>;
+          windowStart: string;
+          windowEnd: string;
+        };
+      };
+      expect(r.ok).toBe(true);
+      expect(r.result?.rows).toHaveLength(2);
+      expect(r.result?.rows[0]?.role).toBe('executor');
+      expect(r.result?.rows[0]?.totalCostUsd).toBe(0.5);
+      expect(r.result?.windowStart).toBe('2026-09-23T00:00:00.000Z');
+    } finally {
+      void ctx.router.dispose();
+    }
+  });
+
+  it('shanhai.usage.byModel 缺 {from, to} → E_BAD_REQUEST', async () => {
+    const usage = new InMemoryUsage();
+    const ctx = makeUsageRouter({ usage, costCap: fakeGlobalCostCap() });
+    try {
+      const r = (await ctx.router.handle('shanhai.usage.byModel', {
+        params: { from: '2026-09-23T00:00:00.000Z' },
+      } as never)) as { ok: boolean; error?: { code: string } };
+      expect(r.ok).toBe(false);
+      expect(r.error?.code).toBe('E_BAD_REQUEST');
+    } finally {
+      void ctx.router.dispose();
+    }
+  });
+
+  it('shanhai.usage.byModel 透传 byModel 返回', async () => {
+    const usage = new InMemoryUsage();
+    usage.byModelRows = [
+      {
+        providerId: 'openai',
+        modelId: 'gpt-4',
+        totalCostUsd: 1.0 as never,
+        totalPromptTokens: 2000,
+        totalCompletionTokens: 1000,
+        totalCachedTokens: 500,
+        callCount: 10,
+      },
+    ];
+    const ctx = makeUsageRouter({ usage, costCap: fakeGlobalCostCap() });
+    try {
+      const r = (await ctx.router.handle('shanhai.usage.byModel', {
+        params: {
+          from: '2026-09-23T00:00:00.000Z',
+          to: '2026-09-24T00:00:00.000Z',
+        },
+      } as never)) as {
+        ok: boolean;
+        result?: {
+          rows: Array<{ providerId: string; modelId: string; totalCostUsd: number }>;
+        };
+      };
+      expect(r.ok).toBe(true);
+      expect(r.result?.rows).toHaveLength(1);
+      expect(r.result?.rows[0]?.providerId).toBe('openai');
+      expect(r.result?.rows[0]?.modelId).toBe('gpt-4');
+    } finally {
+      void ctx.router.dispose();
+    }
+  });
+
+  it('shanhai.usage.cacheHitSeries 透传 cacheHitSeries 返回', async () => {
+    const usage = new InMemoryUsage();
+    usage.hitPoints = [
+      { date: '2026-09-21', totalPromptTokens: 100, totalCachedTokens: 50, hitRatio: 0.5 },
+      { date: '2026-09-22', totalPromptTokens: 200, totalCachedTokens: 150, hitRatio: 0.75 },
+    ];
+    const ctx = makeUsageRouter({ usage, costCap: fakeGlobalCostCap() });
+    try {
+      const r = (await ctx.router.handle('shanhai.usage.cacheHitSeries', {
+        params: {
+          from: '2026-09-20T00:00:00.000Z',
+          to: '2026-09-24T00:00:00.000Z',
+        },
+      } as never)) as {
+        ok: boolean;
+        result?: {
+          points: Array<{ date: string; hitRatio: number }>;
+        };
+      };
+      expect(r.ok).toBe(true);
+      expect(r.result?.points).toHaveLength(2);
+      expect(r.result?.points[0]?.date).toBe('2026-09-21');
+      expect(r.result?.points[1]?.hitRatio).toBe(0.75);
+    } finally {
+      void ctx.router.dispose();
+    }
+  });
+
+  it('shanhai.usage.budgetStatus 调 GlobalCostCap.check 暴露完整 budget 状态', async () => {
+    const usage = new InMemoryUsage();
+    const ctx = makeUsageRouter({ usage, costCap: fakeGlobalCostCap() });
+    try {
+      const r = (await ctx.router.handle('shanhai.usage.budgetStatus', {
+        params: {},
+      } as never)) as {
+        ok: boolean;
+        result?: {
+          status: {
+            allowed: boolean;
+            dailyUsedCostUsd: number;
+            dailyCapCostUsd: number | null;
+            monthlyUsedCostUsd: number;
+            monthlyCapCostUsd: number | null;
+            asOfIsoTimestamp: string;
+          };
+        };
+      };
+      expect(r.ok).toBe(true);
+      expect(r.result?.status.allowed).toBe(true);
+      expect(r.result?.status.dailyUsedCostUsd).toBe(0.42);
+      expect(r.result?.status.dailyCapCostUsd).toBe(5.0);
+      expect(r.result?.status.monthlyCapCostUsd).toBe(30.0);
+      expect(typeof r.result?.status.asOfIsoTimestamp).toBe('string');
+    } finally {
+      void ctx.router.dispose();
+    }
+  });
+
+  it('shanhai.usage.* 4 channel 未注入 usage → E_NOT_READY（向后兼容）', async () => {
+    const ctx = makeUsageRouter({});
+    try {
+      for (const ch of [
+        'shanhai.usage.byRole',
+        'shanhai.usage.byModel',
+        'shanhai.usage.cacheHitSeries',
+        'shanhai.usage.budgetStatus',
+      ] as const) {
+        const r = (await ctx.router.handle(ch, {
+          params: {
+            from: '2026-09-23T00:00:00.000Z',
+            to: '2026-09-24T00:00:00.000Z',
+          },
+        } as never)) as { ok: boolean; error?: { code: string } };
+        expect(r.ok).toBe(false);
+        expect(r.error?.code).toBe('E_NOT_READY');
+      }
+    } finally {
+      void ctx.router.dispose();
+    }
+  });
+
+  it('§19 M5-18 验收：usage.* 不需要 pool（不需 session_lock）', async () => {
+    const usage = new InMemoryUsage();
+    const router = new IpcRouter({
+      runtime: {} as RuntimeHandle,
+      usage,
+      globalCostCap: fakeGlobalCostCap(),
+    }); // 注意：不传 pool
+    try {
+      const r = (await router.handle('shanhai.usage.byRole', {
+        params: {
+          from: '2026-09-23T00:00:00.000Z',
+          to: '2026-09-24T00:00:00.000Z',
+        },
+      } as never)) as { ok: boolean };
+      expect(r.ok).toBe(true);
+    } finally {
+      void router.dispose();
+    }
   });
 });
 

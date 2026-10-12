@@ -7,6 +7,8 @@
 
 import type { IsoTimestamp } from '@shanhai/contracts';
 import { describe, expect, it } from 'vitest';
+import { closeDb, openDb } from '../db/connection.ts';
+import { runMigrations } from '../db/migration-runner.ts';
 import {
   endOfUtcDay,
   endOfUtcMonth,
@@ -167,5 +169,330 @@ describe('UTC window helpers', () => {
 
   it('endOfUtcMonth — 跨年：January → February', () => {
     expect(endOfUtcMonth('2026-01-15T00:00:00.000Z')).toBe('2026-01-31T23:59:59.999Z');
+  });
+});
+
+// ─── 3. SQL 聚合 (byRole / byModel / cacheHitSeries) — 真 SQLite :memory: ──
+// SPEC §19 M5-16 → §M5-18 仪表盘 v2：
+//   按 role 堆叠柱状 / 按模型表格 / 缓存命中率折线 三类实时聚合。
+//   既有 UsageRepositoryHandle 仅有 aggregate / dailyCost / monthlyCost / addRecord。
+//   本卡新增 3 个只读聚合方法，签名严格遵循"窗口起止入参 + readonly 返回"
+function setupSqliteRepo(): {
+  db: ReturnType<typeof openDb>;
+  repo: UsageRepository;
+  cleanup(): void;
+} {
+  const db = openDb({ readonly: false, filePath: ':memory:' });
+  runMigrations(db);
+  const repo = new UsageRepository(db);
+  return {
+    db,
+    repo,
+    cleanup: () => {
+      closeDb(db);
+    },
+  };
+}
+
+function insertUsage(
+  repo: UsageRepository,
+  input: {
+    sessionId: string | null;
+    runId: string | null;
+    at: IsoTimestamp;
+    providerId: string;
+    modelId: string;
+    role: string;
+    promptTokens: number;
+    completionTokens: number;
+    cachedTokens: number;
+    costUsd: number;
+  },
+): void {
+  repo.record({
+    sessionId: input.sessionId,
+    runId: input.runId,
+    at: input.at,
+    providerId: input.providerId,
+    modelId: input.modelId,
+    role: input.role,
+    promptTokens: input.promptTokens,
+    completionTokens: input.completionTokens,
+    cachedTokens: input.cachedTokens,
+    costUsd: input.costUsd,
+    status: 'ok',
+  });
+}
+
+describe('UsageRepository — byRole (§19 M5-18 仪表盘 v2 / §14.2.2 堆叠柱状)', () => {
+  it('按 role 聚合 + 按 totalCostUsd DESC 排序', () => {
+    const ctx = setupSqliteRepo();
+    try {
+      insertUsage(ctx.repo, {
+        sessionId: null,
+        runId: null,
+        at: '2026-09-23T10:00:00.000Z' as IsoTimestamp,
+        providerId: 'openai',
+        modelId: 'gpt-4',
+        role: 'executor',
+        promptTokens: 1000,
+        completionTokens: 500,
+        cachedTokens: 200,
+        costUsd: 0.05,
+      });
+      insertUsage(ctx.repo, {
+        sessionId: null,
+        runId: null,
+        at: '2026-09-23T10:05:00.000Z' as IsoTimestamp,
+        providerId: 'anthropic',
+        modelId: 'claude-3',
+        role: 'executor',
+        promptTokens: 800,
+        completionTokens: 400,
+        cachedTokens: 100,
+        costUsd: 0.04,
+      });
+      insertUsage(ctx.repo, {
+        sessionId: null,
+        runId: null,
+        at: '2026-09-23T10:10:00.000Z' as IsoTimestamp,
+        providerId: 'mock',
+        modelId: 'mock',
+        role: 'compactor',
+        promptTokens: 300,
+        completionTokens: 100,
+        cachedTokens: 0,
+        costUsd: 0.005,
+      });
+      const rows = ctx.repo.byRole({
+        from: '2026-09-23T00:00:00.000Z' as IsoTimestamp,
+        to: '2026-09-24T00:00:00.000Z' as IsoTimestamp,
+      });
+      expect(rows).toHaveLength(2);
+      expect(rows[0]?.role).toBe('executor');
+      expect(rows[0]?.totalCostUsd).toBeCloseTo(0.09, 6);
+      expect(rows[0]?.totalPromptTokens).toBe(1800);
+      expect(rows[0]?.totalCompletionTokens).toBe(900);
+      expect(rows[0]?.totalCachedTokens).toBe(300);
+      expect(rows[0]?.callCount).toBe(2);
+      expect(rows[1]?.role).toBe('compactor');
+      expect(rows[1]?.callCount).toBe(1);
+    } finally {
+      ctx.cleanup();
+    }
+  });
+
+  it('窗口外的数据不计入', () => {
+    const ctx = setupSqliteRepo();
+    try {
+      insertUsage(ctx.repo, {
+        sessionId: null,
+        runId: null,
+        at: '2026-09-22T23:59:59.999Z' as IsoTimestamp,
+        providerId: 'mock',
+        modelId: 'mock',
+        role: 'executor',
+        promptTokens: 100,
+        completionTokens: 50,
+        cachedTokens: 0,
+        costUsd: 0.01,
+      });
+      insertUsage(ctx.repo, {
+        sessionId: null,
+        runId: null,
+        at: '2026-09-23T00:00:00.000Z' as IsoTimestamp,
+        providerId: 'mock',
+        modelId: 'mock',
+        role: 'executor',
+        promptTokens: 100,
+        completionTokens: 50,
+        cachedTokens: 0,
+        costUsd: 0.01,
+      });
+      const rows = ctx.repo.byRole({
+        from: '2026-09-23T00:00:00.000Z' as IsoTimestamp,
+        to: '2026-09-24T00:00:00.000Z' as IsoTimestamp,
+      });
+      expect(rows).toHaveLength(1);
+      expect(rows[0]?.callCount).toBe(1);
+    } finally {
+      ctx.cleanup();
+    }
+  });
+
+  it('空窗口 → 空数组', () => {
+    const ctx = setupSqliteRepo();
+    try {
+      const rows = ctx.repo.byRole({
+        from: '2026-09-23T00:00:00.000Z' as IsoTimestamp,
+        to: '2026-09-24T00:00:00.000Z' as IsoTimestamp,
+      });
+      expect(rows).toEqual([]);
+    } finally {
+      ctx.cleanup();
+    }
+  });
+});
+
+describe('UsageRepository — byModel (§19 M5-18 仪表盘 v2 / §14.2.2 表格)', () => {
+  it('按 (providerId, modelId) 聚合 + 按 totalCostUsd DESC', () => {
+    const ctx = setupSqliteRepo();
+    try {
+      insertUsage(ctx.repo, {
+        sessionId: null,
+        runId: null,
+        at: '2026-09-23T10:00:00.000Z' as IsoTimestamp,
+        providerId: 'openai',
+        modelId: 'gpt-4',
+        role: 'executor',
+        promptTokens: 1000,
+        completionTokens: 500,
+        cachedTokens: 200,
+        costUsd: 0.05,
+      });
+      insertUsage(ctx.repo, {
+        sessionId: null,
+        runId: null,
+        at: '2026-09-23T10:05:00.000Z' as IsoTimestamp,
+        providerId: 'openai',
+        modelId: 'gpt-3.5',
+        role: 'classifier',
+        promptTokens: 200,
+        completionTokens: 50,
+        cachedTokens: 0,
+        costUsd: 0.001,
+      });
+      insertUsage(ctx.repo, {
+        sessionId: null,
+        runId: null,
+        at: '2026-09-23T10:10:00.000Z' as IsoTimestamp,
+        providerId: 'anthropic',
+        modelId: 'claude-3',
+        role: 'executor',
+        promptTokens: 800,
+        completionTokens: 400,
+        cachedTokens: 100,
+        costUsd: 0.04,
+      });
+      const rows = ctx.repo.byModel({
+        from: '2026-09-23T00:00:00.000Z' as IsoTimestamp,
+        to: '2026-09-24T00:00:00.000Z' as IsoTimestamp,
+      });
+      expect(rows).toHaveLength(3);
+      expect(rows[0]?.providerId).toBe('openai');
+      expect(rows[0]?.modelId).toBe('gpt-4');
+      expect(rows[0]?.totalCostUsd).toBeCloseTo(0.05, 6);
+      expect(rows[1]?.providerId).toBe('anthropic');
+      expect(rows[1]?.modelId).toBe('claude-3');
+      expect(rows[1]?.totalCostUsd).toBeCloseTo(0.04, 6);
+      expect(rows[2]?.providerId).toBe('openai');
+      expect(rows[2]?.modelId).toBe('gpt-3.5');
+      expect(rows[2]?.totalCostUsd).toBeCloseTo(0.001, 6);
+      // 同一 provider 不同 model 分行（不合并）
+      expect(rows[0]?.providerId).toBe(rows[2]?.providerId); // 都是 openai
+      expect(rows[0]?.modelId).not.toBe(rows[2]?.modelId); // gpt-4 vs gpt-3.5
+    } finally {
+      ctx.cleanup();
+    }
+  });
+
+  it('空窗口 → 空数组', () => {
+    const ctx = setupSqliteRepo();
+    try {
+      const rows = ctx.repo.byModel({
+        from: '2026-09-23T00:00:00.000Z' as IsoTimestamp,
+        to: '2026-09-24T00:00:00.000Z' as IsoTimestamp,
+      });
+      expect(rows).toEqual([]);
+    } finally {
+      ctx.cleanup();
+    }
+  });
+});
+
+describe('UsageRepository — cacheHitSeries (§19 M5-18 仪表盘 v2 / §14.2.2 折线)', () => {
+  it('按 UTC 日聚合 cached/prompt 命中率（≥ 0 ≤ 1）', () => {
+    const ctx = setupSqliteRepo();
+    try {
+      // 2026-09-21: 100 prompt / 50 cached → ratio 0.5
+      insertUsage(ctx.repo, {
+        sessionId: null,
+        runId: null,
+        at: '2026-09-21T10:00:00.000Z' as IsoTimestamp,
+        providerId: 'openai',
+        modelId: 'gpt-4',
+        role: 'executor',
+        promptTokens: 100,
+        completionTokens: 50,
+        cachedTokens: 50,
+        costUsd: 0.01,
+      });
+      // 2026-09-22: 200 prompt / 150 cached → ratio 0.75
+      insertUsage(ctx.repo, {
+        sessionId: null,
+        runId: null,
+        at: '2026-09-22T10:00:00.000Z' as IsoTimestamp,
+        providerId: 'openai',
+        modelId: 'gpt-4',
+        role: 'executor',
+        promptTokens: 200,
+        completionTokens: 100,
+        cachedTokens: 150,
+        costUsd: 0.02,
+      });
+      // 2026-09-23: 0 prompt → 不应计入（或 ratio=0）
+      insertUsage(ctx.repo, {
+        sessionId: null,
+        runId: null,
+        at: '2026-09-23T10:00:00.000Z' as IsoTimestamp,
+        providerId: 'mock',
+        modelId: 'mock',
+        role: 'classifier',
+        promptTokens: 0,
+        completionTokens: 0,
+        cachedTokens: 0,
+        costUsd: 0,
+      });
+      const series = ctx.repo.cacheHitSeries({
+        from: '2026-09-20T00:00:00.000Z' as IsoTimestamp,
+        to: '2026-09-24T00:00:00.000Z' as IsoTimestamp,
+      });
+      expect(series).toHaveLength(2);
+      expect(series[0]?.date).toBe('2026-09-21');
+      expect(series[0]?.totalPromptTokens).toBe(100);
+      expect(series[0]?.totalCachedTokens).toBe(50);
+      expect(series[0]?.hitRatio).toBeCloseTo(0.5, 6);
+      expect(series[1]?.date).toBe('2026-09-22');
+      expect(series[1]?.hitRatio).toBeCloseTo(0.75, 6);
+      // 2026-09-23: prompt=0 应跳过（避免除零 + 业务上不算入）
+      expect(series.find((s) => s.date === '2026-09-23')).toBeUndefined();
+    } finally {
+      ctx.cleanup();
+    }
+  });
+
+  it('全 prompt=0 的日期被跳过（防除零）', () => {
+    const ctx = setupSqliteRepo();
+    try {
+      insertUsage(ctx.repo, {
+        sessionId: null,
+        runId: null,
+        at: '2026-09-23T10:00:00.000Z' as IsoTimestamp,
+        providerId: 'mock',
+        modelId: 'mock',
+        role: 'classifier',
+        promptTokens: 0,
+        completionTokens: 0,
+        cachedTokens: 0,
+        costUsd: 0,
+      });
+      const series = ctx.repo.cacheHitSeries({
+        from: '2026-09-23T00:00:00.000Z' as IsoTimestamp,
+        to: '2026-09-24T00:00:00.000Z' as IsoTimestamp,
+      });
+      expect(series).toEqual([]);
+    } finally {
+      ctx.cleanup();
+    }
   });
 });

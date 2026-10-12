@@ -10,9 +10,12 @@
 
 import type { IsoTimestamp, Usd } from '@shanhai/contracts';
 import type {
+  CacheHitPoint,
   DailyCostSummary,
   MonthlyCostSummary,
   UsageAggregate,
+  UsageByModelRow,
+  UsageByRoleRow,
   UsageRepositoryHandle,
 } from '@shanhai/storage';
 import { describe, expect, it } from 'vitest';
@@ -33,6 +36,18 @@ class InMemoryUsageRepo implements UsageRepositoryHandle {
 
   add(at: string, costUsd: number): void {
     this.rows.push({ at: at as IsoTimestamp, costUsd });
+  }
+
+  byRole(_opts: { from: IsoTimestamp; to: IsoTimestamp }): readonly UsageByRoleRow[] {
+    return [];
+  }
+
+  byModel(_opts: { from: IsoTimestamp; to: IsoTimestamp }): readonly UsageByModelRow[] {
+    return [];
+  }
+
+  cacheHitSeries(_opts: { from: IsoTimestamp; to: IsoTimestamp }): readonly CacheHitPoint[] {
+    return [];
   }
 
   // J-2.8 / ADR-0033 §2 L2.8：实现 UsageRepositoryHandle.addRecord（kernel.ConsumeChatStream 会调）。

@@ -3,7 +3,7 @@
   "private": true,
   "version": "0.0.0",
   "type": "module",
-  "main": "./dist/index.js",
+  "main": "./electron-main.cjs",
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
@@ -13,6 +13,7 @@
   "scripts": {
     "build": "tsc -b",
     "typecheck": "tsc -b",
+    "dev": "node ./scripts/dev.mjs",
     "test": "vitest run",
     "lint": "biome check ."
   },
@@ -24,5 +25,8 @@
     "@shanhai/retrieval": "workspace:*",
     "@shanhai/storage": "workspace:*",
     "@shanhai/tools-builtin": "workspace:*"
+  },
+  "devDependencies": {
+    "electron": "33.0.0"
   }
 }

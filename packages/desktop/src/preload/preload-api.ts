@@ -1,7 +1,17 @@
 // SPEC §13.1 + §11.7：contextBridge 暴露 §13 白名单方法，禁止暴露 ipcRenderer 原始对象。
 // 仅暴露白名单方法 + 通道校验。
+//
+// §19 M5-11 / ADR-0043 + §19 M5-16 / ADR-0045：白名单新增 task.* 7 条 + permission.rules.* 3 条；
+//   preload bridge 仍走通用 invoke<TParams, TResult>(channel, params)，
+//   无需为每条 channel 加独立 method 形态（向后兼容：invoke 接受任何 IpcChannel）。
 
-import type { IpcChannel, IpcRequestEnvelope, IpcResponseEnvelope } from '@shanhai/contracts';
+import type {
+  IpcChannel,
+  IpcEventEnvelope,
+  IpcRequestEnvelope,
+  IpcResponseEnvelope,
+  SessionId,
+} from '@shanhai/contracts';
 import { IPC_WHITELIST } from '@shanhai/contracts';
 
 export interface PreloadBridge {
@@ -9,7 +19,22 @@ export interface PreloadBridge {
     channel: IpcChannel,
     params: TParams,
   ): Promise<IpcResponseEnvelope<TResult>>;
+  /**
+   * 全局订阅（runtime 级事件 + 未过滤 sessionId 的全量流）。
+   *   §13.3 / §19 M5-08：典型 caller 收到事件后按 `env.sessionId` 自行过滤。
+   *   多 session 并行时一般用 `subscribeSession(sessionId, handler)` 拿已分组流。
+   */
   subscribe<TPayload = unknown>(handler: (payload: TPayload) => void): () => void;
+  /**
+   * §19 M5-08 / ADR-0042 Step 1：按 sessionId 过滤的事件订阅。
+   *   只有该 sessionId 的事件会传给 handler；其它 session 的事件不触发。
+   *   切 tab = 切换 `subscribeSession` 的目标 sessionId，原订阅不清空。
+   *   返回 unsubscribe 函数。测试可注入 `ipcSubscribe` 接 mock。
+   */
+  subscribeSession<TPayload = unknown>(
+    sessionId: SessionId,
+    handler: (payload: TPayload) => void,
+  ): () => void;
   getWhitelistedChannels(): readonly IpcChannel[];
 }
 
@@ -34,6 +59,15 @@ export function createPreloadBridge(opts: PreloadBridgeOptions): PreloadBridge {
     },
     subscribe<TPayload = unknown>(handler: (payload: TPayload) => void) {
       return opts.ipcSubscribe<TPayload>(handler);
+    },
+    subscribeSession<TPayload = unknown>(
+      sessionId: SessionId,
+      handler: (payload: TPayload) => void,
+    ) {
+      const off = opts.ipcSubscribe<IpcEventEnvelope<TPayload>>((env) => {
+        if (env && env.sessionId === sessionId) handler(env as TPayload);
+      });
+      return off;
     },
     getWhitelistedChannels() {
       return IPC_WHITELIST;
@@ -63,6 +97,11 @@ export interface WindowShanhaiApi {
     params: TParams,
   ) => Promise<IpcResponseEnvelope<TResult>>;
   subscribe: <TPayload = unknown>(handler: (payload: TPayload) => void) => () => void;
+  // §19 M5-08 / ADR-0042 Step 1
+  subscribeSession: <TPayload = unknown>(
+    sessionId: SessionId,
+    handler: (payload: TPayload) => void,
+  ) => () => void;
   getWhitelistedChannels: () => readonly IpcChannel[];
 }
 
@@ -76,6 +115,7 @@ export function buildContextBridgeExpose(): WindowShanhaiApi {
   return {
     invoke: bridge.invoke,
     subscribe: bridge.subscribe,
+    subscribeSession: bridge.subscribeSession,
     getWhitelistedChannels: bridge.getWhitelistedChannels,
   };
 }

@@ -4,8 +4,36 @@
 //   budget.update → 最多每 2s 一次，或占比变化 > 1% 时立即
 //   其余 → 不节流
 // 背压：webContents 未消费或缓冲区积压 > 1000 条 → 丢弃 *.delta，保留状态变更类事件
+//
+// SPEC §19 M5-08 / ADR-0042 Step 1：IpcRouter 接入 RuntimePool（多 session 并行）
+//   * `runtime` 仍保留向后兼容（旧装配层无 pool 仍可用；handle 默认行为不变）
+//   * `pool` 可选注入 → 用于 §M5-08 多 session attach / detach / status 查询
+//   * `shanhai.session.send / interrupt / open / close` 走 pool.acquire(sessionId)
+//     取得 handle 后调相应方法；sessionLockHeld → 返 { ok: false, code: 'E_POOL_LOCK_HELD' }
+//   * `shanhai.session.subscribe`：renderer 调一次 = 注册一对 (sessionId, handler)
+//     到 router 内部订阅表；orchestrator.subscribe 返回的 unsub 包到 router.dispose
 
-import type { AgentEvent, MessageId, RunId, ToolCallId } from '@shanhai/contracts';
+import type {
+  AgentEvent,
+  AllowScope,
+  BudgetStatusResult,
+  CacheHitSeriesResult,
+  EnqueueInput,
+  MessageId,
+  PermissionRule,
+  PoolStatusResult,
+  RunId,
+  ScheduledTask,
+  SessionId,
+  TaskId,
+  TaskRun,
+  ToolCallId,
+  UsageByModelResult,
+  UsageByRoleResult,
+} from '@shanhai/contracts';
+import type { Guard } from '@shanhai/guard';
+import type { GlobalCostCap, RuntimePool, SessionHistoryService, TaskQueue } from '@shanhai/kernel';
+import type { UsageRepositoryHandle } from '@shanhai/storage';
 
 export interface RouterSink {
   isConsumerHealthy(): boolean;
@@ -15,6 +43,25 @@ export interface RouterSink {
 
 export interface RouterOptions {
   runtime: import('../runtime/runtime-bootstrap.ts').RuntimeHandle;
+  // §19 M5-08 / ADR-0042 Step 1：可选 pool。注入后多 session 并行入口可用
+  //   （不注入时 router 仍按旧 runtime 行为；向后兼容）。
+  pool?: RuntimePool;
+  // §19 M5-11 / ADR-0043：可选 taskQueue。注入后 task.* 7 条 channel 路由可用
+  //   （不注入时 task.* 返 E_NOT_READY，向后兼容）。
+  taskQueue?: TaskQueue;
+  // §19 M5-16 / ADR-0045：可选 guard。注入后 permission.rules.* 3 条 channel 路由可用
+  //   （不注入时 permission.rules.* 返 E_NOT_READY，向后兼容）。
+  guard?: Guard;
+  // §19 M5-09 / ADR-0046：可选 history。注入后 session.history.* / session.tags.set /
+  //   session.archive / session.export 五条 channel 路由可用
+  //   （不注入时 5 条返 E_NOT_READY，向后兼容）。
+  history?: SessionHistoryService;
+  // §19 M5-18 / ADR-0048：可选 usage 句柄。注入后 shanhai.usage.* 4 条 channel 路由可用
+  //   （不注入时 4 条返 E_NOT_READY，向后兼容）。
+  usage?: UsageRepositoryHandle;
+  // §19 M5-18 / ADR-0048：可选 globalCostCap。注入后 shanhai.usage.budgetStatus channel 路由可用
+  //   （不注入时该 channel 返 E_NOT_READY，向后兼容）。
+  globalCostCap?: GlobalCostCap;
   sink?: RouterSink;
   onRateLimit?: (channel: string) => void;
   textBatchMs?: number;
@@ -53,6 +100,19 @@ interface PendingProgress {
   bytes: number;
 }
 
+/**
+ * §19 M5-08 / ADR-0042 Step 1：renderer-side 多 session 订阅句柄
+ *   每个 (sessionId, subscriptionId) 对应一对：
+ *     - router 内部登记（SubscriptionId）；
+ *     - orchestrator.subscribe(sessionId, fn) 返回的 unsubscribe 闭包。
+ *   router.dispose 一次性清全部。
+ */
+interface SessionSubscription {
+  sessionId: SessionId;
+  id: number;
+  unsubscribeOrchestrator: () => void;
+}
+
 export class IpcRouter {
   private readonly sink: RouterSink;
   private readonly textBatchMs: number;
@@ -60,6 +120,10 @@ export class IpcRouter {
   private readonly budgetMinIntervalMs: number;
   private readonly budgetSignificantDelta: number;
   private readonly partialOutputMaxBytes: number;
+  // §19 M5-08：装配时记录的 runtime 句柄（仅供 handle() 路由分发使用）。
+  //   RouterSink 仍负责把事件流送到 webContents；Router 不内部依赖 orchestrator 的所有方法，
+  //   仅调 orchestrator.subscribe / orchestrator.start / orchestrator.getState。
+  private readonly runtime: import('../runtime/runtime-bootstrap.ts').RuntimeHandle;
 
   private textBuffers = new Map<string, PendingTextDelta>();
   private textFlushTimer: NodeJS.Timeout | null = null;
@@ -69,6 +133,27 @@ export class IpcRouter {
 
   private budgetLastFlushAt = 0;
   private budgetLastRatio = 0;
+
+  // §19 M5-08：可选 pool（多 session 并行）。注入后 router 路由分发可用
+  private readonly pool: RuntimePool | undefined;
+
+  // §19 M5-11：可选 taskQueue（任务面板 IPC）。注入后 task.* 7 条 channel 路由可用
+  private readonly taskQueue: TaskQueue | undefined;
+
+  // §19 M5-16：可选 guard（权限规则管理 UI）。注入后 permission.rules.* 3 条 channel 路由可用
+  private readonly guard: Guard | undefined;
+
+  // §19 M5-09 / ADR-0046：可选 history（会话历史管理 UI）。注入后 5 条 channel 路由可用
+  private readonly history: SessionHistoryService | undefined;
+
+  // §19 M5-18 / ADR-0048：可选 usage 句柄（仪表盘 v2）。注入后 shanhai.usage.* 4 条 channel 路由可用
+  private readonly usage: UsageRepositoryHandle | undefined;
+  // §19 M5-18 / ADR-0048：可选 globalCostCap（仪表盘 v2 预算条）。注入后 budgetStatus 路由可用
+  private readonly globalCostCap: GlobalCostCap | undefined;
+
+  // §19 M5-08：renderer 端 subscribe 登记；按 sessionId + subscriptionId 索引
+  private readonly subsBySession = new Map<SessionId, Map<number, SessionSubscription>>();
+  private nextSubscriptionId = 1;
 
   constructor(opts: RouterOptions) {
     if (!opts.sink) {
@@ -80,6 +165,13 @@ export class IpcRouter {
       };
     }
     this.sink = opts.sink;
+    this.runtime = opts.runtime;
+    this.pool = opts.pool;
+    this.taskQueue = opts.taskQueue;
+    this.guard = opts.guard;
+    this.history = opts.history;
+    this.usage = opts.usage;
+    this.globalCostCap = opts.globalCostCap;
     this.textBatchMs = opts.textBatchMs ?? TEXT_BATCH_MS_DEFAULT;
     this.progressBatchMs = opts.progressBatchMs ?? PROGRESS_BATCH_MS_DEFAULT;
     this.budgetMinIntervalMs = opts.budgetMinIntervalMs ?? BUDGET_MIN_INTERVAL_MS_DEFAULT;
@@ -87,13 +179,438 @@ export class IpcRouter {
     this.partialOutputMaxBytes = opts.partialOutputMaxBytes ?? PARTIAL_OUTPUT_MAX_BYTES_DEFAULT;
   }
 
-  // 提供一个默认的 IpcRouterHandle（handle + dispose）
-  // 用于 main.ts 装配：window.webContents → ipc.handle(channel, envelope)
-  async handle(channel: string, _envelope: unknown): Promise<unknown> {
-    // 占位：未来 channel 路由分发到 runtime.orchestrator.start / subscribe / abort 等
-    return { ok: false, channel };
+  /**
+   * §19 M5-08 / ADR-0042 Step 1：channel 路由分发。
+   *   老装配（仅传 runtime）走 empty-fallback；Step 1 装配在 main.ts 注入 pool 后
+   *   本分发表自动接管多 session 入口。
+   *   失败统一走 { ok: false, error: { code, userMessage, retryable } } 形态
+   *   （§17.2 / ADR-0031 的退出码表外渲染层契约）。
+   *   各 case 拆为私有方法以让本 dispatch complexity ≤ 15。
+   */
+  async handle(channel: string, envelope: unknown): Promise<unknown> {
+    // §19 M5-08：session.* / pool.* / subscribe / unsubscribe → 需 pool
+    // §19 M5-11：task.* → 需 taskQueue（不需 pool）
+    // §19 M5-16：permission.rules.* → 需 guard（不需 pool）
+    // §19 M5-09 / ADR-0046：session.history.list/search + session.tags.set + session.archive +
+    //   session.export → 需 history（不需 pool；读 / 写 session_meta 不影响并发）
+    const needPool =
+      channel !== 'shanhai.task.list' &&
+      channel !== 'shanhai.task.create' &&
+      channel !== 'shanhai.task.cancel' &&
+      channel !== 'shanhai.task.pause' &&
+      channel !== 'shanhai.task.resume' &&
+      channel !== 'shanhai.task.trigger' &&
+      channel !== 'shanhai.task.history' &&
+      channel !== 'shanhai.permission.rules.list' &&
+      channel !== 'shanhai.permission.rules.add' &&
+      channel !== 'shanhai.permission.rules.remove' &&
+      channel !== 'shanhai.session.history.list' &&
+      channel !== 'shanhai.session.history.search' &&
+      channel !== 'shanhai.session.tags.set' &&
+      channel !== 'shanhai.session.archive' &&
+      channel !== 'shanhai.session.export' &&
+      // §19 M5-18：仪表盘 v2（usage.* + usage.budgetStatus）→ 需 usage / globalCostCap，不需 pool
+      channel !== 'shanhai.usage.byRole' &&
+      channel !== 'shanhai.usage.byModel' &&
+      channel !== 'shanhai.usage.cacheHitSeries' &&
+      channel !== 'shanhai.usage.budgetStatus';
+    if (needPool && !this.pool) {
+      return {
+        ok: false,
+        error: makeError('E_NOT_READY', `router: no pool bound (channel=${channel})`, false),
+      };
+    }
+    const envObj = (envelope && typeof envelope === 'object' ? envelope : {}) as {
+      params?: unknown;
+    };
+    const params = (envObj.params && typeof envObj.params === 'object' ? envObj.params : {}) as {
+      sessionId?: string;
+      runId?: string;
+      text?: string;
+      subscriptionId?: number;
+    };
+    const sessionId = params.sessionId as SessionId | undefined;
+
+    switch (channel) {
+      case 'shanhai.pool.status':
+        return this.handlePoolStatus();
+      case 'shanhai.session.open':
+        return this.handleSessionOpen(sessionId);
+      case 'shanhai.session.close':
+        return this.handleSessionClose(sessionId);
+      case 'shanhai.session.send':
+        return this.handleSessionSend(sessionId, params.text);
+      case 'shanhai.session.interrupt':
+        return this.handleSessionInterrupt(sessionId, params.runId);
+      case 'shanhai.session.subscribe':
+        return this.handleSessionSubscribe(sessionId);
+      case 'shanhai.session.unsubscribe':
+        return this.handleSessionUnsubscribe(sessionId, params.subscriptionId);
+      // §19 M5-11 / ADR-0043：任务面板 7 channel
+      case 'shanhai.task.list':
+        return this.handleTaskList(envObj);
+      case 'shanhai.task.create':
+        return this.handleTaskCreate(envObj);
+      case 'shanhai.task.cancel':
+        return this.handleTaskCancel((params as { taskId?: string }).taskId as TaskId | undefined);
+      case 'shanhai.task.pause':
+        return this.handleTaskPause((params as { taskId?: string }).taskId as TaskId | undefined);
+      case 'shanhai.task.resume':
+        return this.handleTaskResume((params as { taskId?: string }).taskId as TaskId | undefined);
+      case 'shanhai.task.trigger':
+        return this.handleTaskTrigger((params as { taskId?: string }).taskId as TaskId | undefined);
+      case 'shanhai.task.history':
+        return this.handleTaskHistory(envObj);
+      // §19 M5-16 / ADR-0045：权限规则管理 3 channel
+      case 'shanhai.permission.rules.list':
+        return this.handlePermissionRulesList(envObj);
+      case 'shanhai.permission.rules.add':
+        return this.handlePermissionRulesAdd(envObj);
+      case 'shanhai.permission.rules.remove':
+        return this.handlePermissionRulesRemove((params as { id?: string }).id);
+      // §19 M5-09 / ADR-0046：会话历史管理 5 channel
+      case 'shanhai.session.history.list':
+        return this.handleSessionHistoryList(envObj);
+      case 'shanhai.session.history.search':
+        return this.handleSessionHistorySearch(envObj);
+      case 'shanhai.session.tags.set':
+        return this.handleSessionTagsSet(envObj);
+      case 'shanhai.session.archive':
+        return this.handleSessionArchive(envObj);
+      case 'shanhai.session.export':
+        return this.handleSessionExport(envObj);
+      // §19 M5-18 / ADR-0048：仪表盘 v2 4 channel
+      case 'shanhai.usage.byRole':
+        return this.handleUsageByRole(envObj);
+      case 'shanhai.usage.byModel':
+        return this.handleUsageByModel(envObj);
+      case 'shanhai.usage.cacheHitSeries':
+        return this.handleUsageCacheHitSeries(envObj);
+      case 'shanhai.usage.budgetStatus':
+        return this.handleUsageBudgetStatus();
+      default:
+        return {
+          ok: false,
+          error: makeError('E_UNKNOWN_CHANNEL', `unknown channel: ${channel}`, false),
+        };
+    }
   }
 
+  private handlePoolStatus(): unknown {
+    const s = this.pool?.status();
+    if (!s) return { ok: false, error: makeError('E_NOT_READY', 'pool not bound', false) };
+    return {
+      ok: true,
+      result: {
+        poolMax: s.poolMax,
+        active: s.active,
+        attached: s.attached,
+        orphans: s.orphans,
+      } satisfies PoolStatusResult,
+    };
+  }
+
+  private handleSessionOpen(sessionId: SessionId | undefined): unknown {
+    if (!sessionId) return notFoundSessionError('session.open');
+    try {
+      const h = this.pool?.acquire(sessionId);
+      return h
+        ? { ok: true, result: { acquiredAt: h.acquiredAt, ownerPid: h.ownerPid } }
+        : { ok: false, error: makeError('E_NOT_READY', 'pool not bound', false) };
+    } catch (e) {
+      return lockError(e, 'session.open');
+    }
+  }
+
+  private handleSessionClose(sessionId: SessionId | undefined): unknown {
+    if (!sessionId) return notFoundSessionError('session.close');
+    const released = this.pool?.release(sessionId) ?? false;
+    return { ok: true, result: { released } };
+  }
+
+  private async handleSessionSend(
+    sessionId: SessionId | undefined,
+    text: unknown,
+  ): Promise<unknown> {
+    if (!sessionId) return notFoundSessionError('session.send');
+    try {
+      this.pool?.acquire(sessionId);
+    } catch (e) {
+      return lockError(e, 'session.send');
+    }
+    const out = await this.runtime.orchestrator.start({
+      sessionId,
+      trigger: 'user',
+      ...(typeof text === 'string' ? { history: [{ role: 'user', content: text }] } : {}),
+    } as never);
+    return { ok: true, result: { runId: out.runId, messageId: '' } };
+  }
+
+  private handleSessionInterrupt(
+    sessionId: SessionId | undefined,
+    runId: string | undefined,
+  ): unknown {
+    if (!sessionId) return notFoundSessionError('session.interrupt');
+    // orchestrator 没有公开 abort-by-sessionId API；Step 1 留作 best-effort：
+    //   调 orchestrator.getState 验证 session 存在，runId 缺省 → 返 ok=true 让 renderer 知道已收到请求。
+    const state = this.runtime.orchestrator.getState(sessionId);
+    return { ok: true, result: { sessionId, state, runId: (runId ?? '') as RunId } };
+  }
+
+  private handleSessionSubscribe(sessionId: SessionId | undefined): unknown {
+    if (!sessionId) return notFoundSessionError('session.subscribe');
+    try {
+      this.pool?.acquire(sessionId);
+    } catch (e) {
+      return lockError(e, 'session.subscribe');
+    }
+    const id = this.nextSubscriptionId++;
+    const off = this.runtime.orchestrator.subscribe(sessionId, () => undefined);
+    let bucket = this.subsBySession.get(sessionId);
+    if (!bucket) {
+      bucket = new Map();
+      this.subsBySession.set(sessionId, bucket);
+    }
+    bucket.set(id, { sessionId, id, unsubscribeOrchestrator: off });
+    return { ok: true, result: { subscriptionId: id } };
+  }
+
+  private handleSessionUnsubscribe(
+    sessionId: SessionId | undefined,
+    subscriptionId: number | undefined,
+  ): unknown {
+    if (!sessionId) return notFoundSessionError('session.unsubscribe');
+    const bucket = this.subsBySession.get(sessionId);
+    const entry = subscriptionId !== undefined ? bucket?.get(subscriptionId) : undefined;
+    if (entry) {
+      try {
+        entry.unsubscribeOrchestrator();
+      } catch {
+        // ignore
+      }
+      bucket?.delete(entry.id);
+      if (bucket && bucket.size === 0) this.subsBySession.delete(sessionId);
+    }
+    return { ok: true, result: { released: !!entry } };
+  }
+
+  // ───── §19 M5-11 / ADR-0043：任务面板 7 channel 私有方法 ─────
+
+  private async handleTaskList(envObj: { params?: unknown }): Promise<unknown> {
+    if (!this.taskQueue) {
+      return { ok: false, error: makeError('E_NOT_READY', 'taskQueue not bound', false) };
+    }
+    const p = (envObj.params && typeof envObj.params === 'object' ? envObj.params : {}) as {
+      kind?: 'cron' | 'queue';
+      enabled?: boolean;
+      limit?: number;
+    };
+    const filter = {
+      ...(p.kind !== undefined ? { kind: p.kind } : {}),
+      ...(p.enabled !== undefined ? { enabled: p.enabled } : {}),
+      ...(p.limit !== undefined ? { limit: p.limit } : {}),
+    };
+    const tasks = await this.taskQueue.list(Object.keys(filter).length === 0 ? undefined : filter);
+    return { ok: true, result: { tasks: tasks satisfies ScheduledTask[] } };
+  }
+
+  private async handleTaskCreate(envObj: { params?: unknown }): Promise<unknown> {
+    if (!this.taskQueue) {
+      return { ok: false, error: makeError('E_NOT_READY', 'taskQueue not bound', false) };
+    }
+    const p = (
+      envObj.params && typeof envObj.params === 'object' ? envObj.params : {}
+    ) as Partial<EnqueueInput>;
+    if (!p.name || !p.kind || !p.payload) {
+      return {
+        ok: false,
+        error: makeError('E_BAD_REQUEST', 'task.create: name/kind/payload required', false),
+      };
+    }
+    try {
+      const taskId = await this.taskQueue.enqueue(p as EnqueueInput);
+      // 同步算 nextRunAt（enqueue 内部已落库 + scheduler pollOnce 时已读）
+      //   此处再查一次以返给 caller（renderer 立即显示）
+      // §0.10 守门：EnqueueInput 内含 cron / timezone；§kernel task-queue.ts:enqueueSync 已校验
+      const task = this.taskQueue.listAll().find((t) => t.id === taskId);
+      return {
+        ok: true,
+        result: {
+          taskId,
+          nextRunAt: task?.nextRunAt ?? null,
+        },
+      };
+    } catch (e) {
+      return {
+        ok: false,
+        error: makeError(
+          'E_TASK_INVALID_CRON',
+          `task.create failed: ${(e as Error)?.message ?? String(e)}`,
+          false,
+        ),
+      };
+    }
+  }
+
+  private async handleTaskCancel(taskId: TaskId | undefined): Promise<unknown> {
+    if (!this.taskQueue) {
+      return { ok: false, error: makeError('E_NOT_READY', 'taskQueue not bound', false) };
+    }
+    if (!taskId) {
+      return {
+        ok: false,
+        error: makeError('E_BAD_REQUEST', 'task.cancel: taskId required', false),
+      };
+    }
+    await this.taskQueue.cancel(taskId);
+    return { ok: true, result: { cancelled: true } };
+  }
+
+  private async handleTaskPause(taskId: TaskId | undefined): Promise<unknown> {
+    if (!this.taskQueue) {
+      return { ok: false, error: makeError('E_NOT_READY', 'taskQueue not bound', false) };
+    }
+    if (!taskId) {
+      return { ok: false, error: makeError('E_BAD_REQUEST', 'task.pause: taskId required', false) };
+    }
+    await this.taskQueue.pause(taskId);
+    return { ok: true, result: { paused: true } };
+  }
+
+  private async handleTaskResume(taskId: TaskId | undefined): Promise<unknown> {
+    if (!this.taskQueue) {
+      return { ok: false, error: makeError('E_NOT_READY', 'taskQueue not bound', false) };
+    }
+    if (!taskId) {
+      return {
+        ok: false,
+        error: makeError('E_BAD_REQUEST', 'task.resume: taskId required', false),
+      };
+    }
+    await this.taskQueue.resume(taskId);
+    const task = this.taskQueue.listAll().find((t) => t.id === taskId);
+    return { ok: true, result: { resumed: true, nextRunAt: task?.nextRunAt ?? null } };
+  }
+
+  private async handleTaskTrigger(taskId: TaskId | undefined): Promise<unknown> {
+    if (!this.taskQueue) {
+      return { ok: false, error: makeError('E_NOT_READY', 'taskQueue not bound', false) };
+    }
+    if (!taskId) {
+      return {
+        ok: false,
+        error: makeError('E_BAD_REQUEST', 'task.trigger: taskId required', false),
+      };
+    }
+    try {
+      const runId = await this.taskQueue.triggerNow(taskId);
+      return { ok: true, result: { runId } };
+    } catch (e) {
+      return {
+        ok: false,
+        error: makeError(
+          'E_TASK_NOT_FOUND',
+          `task.trigger failed: ${(e as Error)?.message ?? String(e)}`,
+          false,
+        ),
+      };
+    }
+  }
+
+  private async handleTaskHistory(envObj: { params?: unknown }): Promise<unknown> {
+    if (!this.taskQueue) {
+      return { ok: false, error: makeError('E_NOT_READY', 'taskQueue not bound', false) };
+    }
+    const p = (envObj.params && typeof envObj.params === 'object' ? envObj.params : {}) as {
+      taskId?: TaskId;
+      limit?: number;
+    };
+    if (!p.taskId) {
+      return {
+        ok: false,
+        error: makeError('E_BAD_REQUEST', 'task.history: taskId required', false),
+      };
+    }
+    const runs = await this.taskQueue.history(p.taskId, p.limit ?? 20);
+    return { ok: true, result: { runs: runs satisfies TaskRun[] } };
+  }
+
+  // ───── §19 M5-16 / ADR-0045：权限规则管理 3 channel 私有方法 ─────
+
+  private handlePermissionRulesList(envObj: { params?: unknown }): unknown {
+    if (!this.guard) {
+      return { ok: false, error: makeError('E_NOT_READY', 'guard not bound', false) };
+    }
+    const p = (envObj.params && typeof envObj.params === 'object' ? envObj.params : {}) as {
+      scope?: AllowScope;
+    };
+    const rules = this.guard.listRules(p.scope);
+    return { ok: true, result: { rules: rules satisfies PermissionRule[] } };
+  }
+
+  private async handlePermissionRulesAdd(envObj: { params?: unknown }): Promise<unknown> {
+    if (!this.guard) {
+      return { ok: false, error: makeError('E_NOT_READY', 'guard not bound', false) };
+    }
+    const p = (envObj.params && typeof envObj.params === 'object' ? envObj.params : {}) as {
+      scope?: AllowScope;
+      match?: unknown;
+      effect?: 'allow' | 'deny' | 'ask';
+      note?: string;
+    };
+    if (p.scope === undefined || p.match === undefined || p.effect === undefined) {
+      return {
+        ok: false,
+        error: makeError(
+          'E_BAD_REQUEST',
+          'permission.rules.add: scope/match/effect required',
+          false,
+        ),
+      };
+    }
+    try {
+      const input: Omit<PermissionRule, 'id' | 'createdAt' | 'hitCount'> = {
+        scope: p.scope,
+        projectKey: null,
+        sessionId: null,
+        match: p.match as PermissionRule['match'],
+        effect: p.effect,
+        fingerprint: '',
+        ...(p.note !== undefined ? { note: p.note } : {}),
+      };
+      const rule = await this.guard.addRule(input);
+      return { ok: true, result: { rule } };
+    } catch (e) {
+      return {
+        ok: false,
+        error: makeError(
+          'E_BAD_REQUEST',
+          `permission.rules.add failed: ${(e as Error)?.message ?? String(e)}`,
+          false,
+        ),
+      };
+    }
+  }
+
+  private async handlePermissionRulesRemove(id: string | undefined): Promise<unknown> {
+    if (!this.guard) {
+      return { ok: false, error: makeError('E_NOT_READY', 'guard not bound', false) };
+    }
+    if (!id) {
+      return {
+        ok: false,
+        error: makeError('E_BAD_REQUEST', 'permission.rules.remove: id required', false),
+      };
+    }
+    // §11.1 / §19 M5-16 验收：撤销后立即生效 = 内存 Map.delete 同步生效
+    await this.guard.removeRule(id);
+    return { ok: true, result: { removed: true } };
+  }
+
+  /**
+   * 内部用：在 router 已绑 pool 时取出 runtime 句柄（用于路由分发）。
+   *   opts.runtime 必传（装配契约），本字段仅辅助访问。
+   */
   async dispose(): Promise<void> {
     if (this.textFlushTimer) {
       clearTimeout(this.textFlushTimer);
@@ -103,6 +620,17 @@ export class IpcRouter {
       clearTimeout(this.progressFlushTimer);
       this.progressFlushTimer = null;
     }
+    // §19 M5-08：清所有 session 订阅 + 释放绑定的 pool 句柄
+    for (const [, bucket] of this.subsBySession) {
+      for (const [, sub] of bucket) {
+        try {
+          sub.unsubscribeOrchestrator();
+        } catch {
+          // ignore
+        }
+      }
+    }
+    this.subsBySession.clear();
   }
 
   route(env: { sessionId: string; event: AgentEvent }): void {
@@ -240,6 +768,265 @@ export class IpcRouter {
       at: new Date().toISOString(),
     });
   }
+
+  // ───── §19 M5-09 / ADR-0046：会话历史管理 5 channel 私有方法 ─────
+
+  private handleSessionHistoryList(envObj: { params?: unknown }): unknown {
+    if (!this.history) {
+      return { ok: false, error: makeError('E_NOT_READY', 'history not bound', false) };
+    }
+    const p = (envObj.params && typeof envObj.params === 'object' ? envObj.params : {}) as {
+      projectKey?: string;
+      includeArchived?: boolean;
+      limit?: number;
+      titleContains?: string;
+    };
+    try {
+      const sessions = this.history.list({
+        ...(p.projectKey !== undefined ? { projectKey: p.projectKey } : {}),
+        ...(p.includeArchived !== undefined ? { includeArchived: p.includeArchived } : {}),
+        ...(p.limit !== undefined ? { limit: p.limit } : {}),
+        ...(p.titleContains !== undefined ? { titleContains: p.titleContains } : {}),
+      });
+      return { ok: true, result: { sessions } };
+    } catch (e) {
+      return {
+        ok: false,
+        error: makeError(
+          'E_INTERNAL',
+          `session.history.list failed: ${(e as Error)?.message ?? String(e)}`,
+          false,
+        ),
+      };
+    }
+  }
+
+  private handleSessionHistorySearch(envObj: { params?: unknown }): unknown {
+    if (!this.history) {
+      return { ok: false, error: makeError('E_NOT_READY', 'history not bound', false) };
+    }
+    const p = (envObj.params && typeof envObj.params === 'object' ? envObj.params : {}) as {
+      query?: string;
+      caseInsensitive?: boolean;
+      maxResults?: number;
+      projectKey?: string;
+      messagesOnly?: boolean;
+    };
+    if (!p.query || p.query.length === 0) {
+      return {
+        ok: false,
+        error: makeError('E_BAD_REQUEST', 'session.history.search: query required', false),
+      };
+    }
+    try {
+      const r = this.history.search({
+        query: p.query,
+        ...(p.caseInsensitive !== undefined ? { caseInsensitive: p.caseInsensitive } : {}),
+        ...(p.maxResults !== undefined ? { maxResults: p.maxResults } : {}),
+        ...(p.projectKey !== undefined ? { projectKey: p.projectKey } : {}),
+        ...(p.messagesOnly !== undefined ? { messagesOnly: p.messagesOnly } : {}),
+      });
+      return { ok: true, result: { hits: r.hits, sessionIds: r.sessionIds } };
+    } catch (e) {
+      return {
+        ok: false,
+        error: makeError(
+          'E_BAD_REQUEST',
+          `session.history.search failed: ${(e as Error)?.message ?? String(e)}`,
+          false,
+        ),
+      };
+    }
+  }
+
+  private handleSessionTagsSet(envObj: { params?: unknown }): unknown {
+    if (!this.history) {
+      return { ok: false, error: makeError('E_NOT_READY', 'history not bound', false) };
+    }
+    const p = (envObj.params && typeof envObj.params === 'object' ? envObj.params : {}) as {
+      sessionId?: string;
+      tags?: readonly string[];
+    };
+    if (!p.sessionId) {
+      return {
+        ok: false,
+        error: makeError('E_BAD_REQUEST', 'session.tags.set: sessionId required', false),
+      };
+    }
+    try {
+      const tags = this.history.setTags(p.sessionId as SessionId, p.tags ?? []);
+      return {
+        ok: true,
+        result: { sessionId: p.sessionId, tags: tags as readonly string[] },
+      };
+    } catch (e) {
+      return {
+        ok: false,
+        error: makeError(
+          'E_INTERNAL',
+          `session.tags.set failed: ${(e as Error)?.message ?? String(e)}`,
+          false,
+        ),
+      };
+    }
+  }
+
+  private handleSessionArchive(envObj: { params?: unknown }): unknown {
+    if (!this.history) {
+      return { ok: false, error: makeError('E_NOT_READY', 'history not bound', false) };
+    }
+    const p = (envObj.params && typeof envObj.params === 'object' ? envObj.params : {}) as {
+      sessionId?: string;
+      archived?: boolean;
+    };
+    if (!p.sessionId) {
+      return {
+        ok: false,
+        error: makeError('E_BAD_REQUEST', 'session.archive: sessionId required', false),
+      };
+    }
+    try {
+      const archived = p.archived !== false; // 缺省 true
+      this.history.setArchived(p.sessionId as SessionId, archived);
+      return { ok: true, result: { sessionId: p.sessionId, archived } };
+    } catch (e) {
+      return {
+        ok: false,
+        error: makeError(
+          'E_INTERNAL',
+          `session.archive failed: ${(e as Error)?.message ?? String(e)}`,
+          false,
+        ),
+      };
+    }
+  }
+
+  private handleSessionExport(envObj: { params?: unknown }): unknown {
+    if (!this.history) {
+      return { ok: false, error: makeError('E_NOT_READY', 'history not bound', false) };
+    }
+    const p = (envObj.params && typeof envObj.params === 'object' ? envObj.params : {}) as {
+      sessionId?: string;
+    };
+    if (!p.sessionId) {
+      return {
+        ok: false,
+        error: makeError('E_BAD_REQUEST', 'session.export: sessionId required', false),
+      };
+    }
+    try {
+      const r = this.history.exportJson(p.sessionId as SessionId);
+      return {
+        ok: true,
+        result: {
+          sessionId: p.sessionId,
+          exportedAt: new Date().toISOString(),
+          json: r.json,
+          eventCount: r.eventCount,
+          byteSize: r.byteSize,
+        },
+      };
+    } catch (e) {
+      return {
+        ok: false,
+        error: makeError(
+          'E_INTERNAL',
+          `session.export failed: ${(e as Error)?.message ?? String(e)}`,
+          false,
+        ),
+      };
+    }
+  }
+
+  // ───── §19 M5-18 / ADR-0048：仪表盘 v2 4 channel 私有方法 ─────
+  //   v2 设计范围（§0.1 hard rule 9 单卡做窄）：三聚合按窗口聚合全局；不做 sessionId/runId
+  //   过滤。Per-session / per-run 视图属 §14.2.2"本 run / 本会话"卡片，依赖按 session/run 维度的
+  //   透视表 → 留 v3（按 run / session GROUP BY 用法扩 UsageRepository）。
+  //   当前 v2 满足 SPEC §14.2.2 的按 role 堆叠柱状 / 按模型分组表格 / 缓存命中率折线 / 预算条
+  //   + 熔断状态四个核心展示，dashboard 调用方按今日 / 本月 / 总 计 三个时间窗口出图。
+
+  private handleUsageByRole(envObj: { params?: unknown }): unknown {
+    if (!this.usage) {
+      return { ok: false, error: makeError('E_NOT_READY', 'usage repo not bound', false) };
+    }
+    const p = parseUsageWindowParams(envObj);
+    if (!p.ok) return { ok: false, error: p.error };
+    const { from, to } = p;
+    const rows = this.usage.byRole({ from, to });
+    return {
+      ok: true,
+      result: {
+        rows: rows.map(toUsageByRoleView),
+        windowStart: from,
+        windowEnd: to,
+      } satisfies UsageByRoleResult,
+    };
+  }
+
+  private handleUsageByModel(envObj: { params?: unknown }): unknown {
+    if (!this.usage) {
+      return { ok: false, error: makeError('E_NOT_READY', 'usage repo not bound', false) };
+    }
+    const p = parseUsageWindowParams(envObj);
+    if (!p.ok) return { ok: false, error: p.error };
+    const { from, to } = p;
+    const rows = this.usage.byModel({ from, to });
+    return {
+      ok: true,
+      result: {
+        rows: rows.map(toUsageByModelView),
+        windowStart: from,
+        windowEnd: to,
+      } satisfies UsageByModelResult,
+    };
+  }
+
+  private handleUsageCacheHitSeries(envObj: { params?: unknown }): unknown {
+    if (!this.usage) {
+      return { ok: false, error: makeError('E_NOT_READY', 'usage repo not bound', false) };
+    }
+    const p = parseUsageWindowParams(envObj);
+    if (!p.ok) return { ok: false, error: p.error };
+    const { from, to } = p;
+    const points = this.usage.cacheHitSeries({ from, to });
+    return {
+      ok: true,
+      result: {
+        points: points.map(toCacheHitPointView),
+        windowStart: from,
+        windowEnd: to,
+      } satisfies CacheHitSeriesResult,
+    };
+  }
+
+  private handleUsageBudgetStatus(): unknown {
+    if (!this.usage || !this.globalCostCap) {
+      return {
+        ok: false,
+        error: makeError(
+          'E_NOT_READY',
+          'usage / globalCostCap not bound (required for budgetStatus)',
+          false,
+        ),
+      };
+    }
+    const now = new Date();
+    const cap = this.globalCostCap.check(this.usage, now);
+    const view: BudgetStatusResult['status'] = {
+      allowed: cap.allowed,
+      scope: cap.scope,
+      usedCostUsd: cap.usedCostUsd,
+      capCostUsd: cap.capCostUsd,
+      remainingUsd: cap.remainingUsd,
+      reason: cap.reason,
+      dailyUsedCostUsd: cap.daily.totalCostUsd,
+      dailyCapCostUsd: this.globalCostCap.getDailyCap(),
+      monthlyUsedCostUsd: cap.monthly.totalCostUsd,
+      monthlyCapCostUsd: this.globalCostCap.getMonthlyCap(),
+      asOfIsoTimestamp: now.toISOString(),
+    };
+    return { ok: true, result: { status: view } satisfies BudgetStatusResult };
+  }
 }
 
 export function isStateChangeEvent(kind: AgentEvent['kind']): boolean {
@@ -252,4 +1039,130 @@ export function isStateChangeEvent(kind: AgentEvent['kind']): boolean {
     default:
       return true;
   }
+}
+
+// §19 M5-08 / ADR-0042：router.handle 错误响应统一形态
+//   复用 §17.2 / ADR-0031 退出码的 contract：{ ok: false, error: { code, userMessage, retryable } }
+function makeError(
+  code: string,
+  userMessage: string,
+  retryable: boolean,
+): {
+  code: string;
+  userMessage: string;
+  retryable: boolean;
+} {
+  return { code, userMessage, retryable };
+}
+
+function notFoundSessionError(channel: string): unknown {
+  return {
+    ok: false,
+    error: makeError('E_BAD_REQUEST', `${channel}: sessionId required`, false),
+  };
+}
+
+// ───── §19 M5-18 / ADR-0048：仪表盘 v2 envelope 解析 + 视图映射 helpers ─────
+
+interface ParsedUsageWindow {
+  ok: true;
+  from: ReturnType<typeof String>;
+  to: ReturnType<typeof String>;
+}
+interface BadUsageWindow {
+  ok: false;
+  error: unknown;
+}
+
+function parseUsageWindowParams(envObj: { params?: unknown }): ParsedUsageWindow | BadUsageWindow {
+  const p = (envObj.params && typeof envObj.params === 'object' ? envObj.params : {}) as {
+    from?: string;
+    to?: string;
+  };
+  if (!p.from || !p.to) {
+    return {
+      ok: false,
+      error: makeError(
+        'E_BAD_REQUEST',
+        'usage.* requires {from, to} ISO timestamps in params',
+        false,
+      ),
+    };
+  }
+  // v2 §14.2.2 暂不启用 sessionId/runId 过滤（详见 renderer 时窗降级注释）。
+  //   保留 envelope 字段以便后续 §14.2.2 "本 run / 本会话" 卡片平滑升级。
+  return { ok: true, from: p.from, to: p.to } as ParsedUsageWindow;
+}
+
+function toUsageByRoleView(r: {
+  role: ReturnType<typeof String>;
+  totalCostUsd: number;
+  totalPromptTokens: number;
+  totalCompletionTokens: number;
+  totalCachedTokens: number;
+  callCount: number;
+}): import('@shanhai/contracts').UsageByRoleRowView {
+  return {
+    role: String(r.role),
+    totalCostUsd: r.totalCostUsd,
+    totalPromptTokens: r.totalPromptTokens,
+    totalCompletionTokens: r.totalCompletionTokens,
+    totalCachedTokens: r.totalCachedTokens,
+    callCount: r.callCount,
+  };
+}
+
+function toUsageByModelView(r: {
+  providerId: ReturnType<typeof String>;
+  modelId: ReturnType<typeof String>;
+  totalCostUsd: number;
+  totalPromptTokens: number;
+  totalCompletionTokens: number;
+  totalCachedTokens: number;
+  callCount: number;
+}): import('@shanhai/contracts').UsageByModelRowView {
+  return {
+    providerId: String(r.providerId),
+    modelId: String(r.modelId),
+    totalCostUsd: r.totalCostUsd,
+    totalPromptTokens: r.totalPromptTokens,
+    totalCompletionTokens: r.totalCompletionTokens,
+    totalCachedTokens: r.totalCachedTokens,
+    callCount: r.callCount,
+  };
+}
+
+function toCacheHitPointView(r: {
+  date: ReturnType<typeof String>;
+  totalPromptTokens: number;
+  totalCachedTokens: number;
+  hitRatio: number;
+}): import('@shanhai/contracts').CacheHitPointView {
+  return {
+    date: String(r.date),
+    totalPromptTokens: r.totalPromptTokens,
+    totalCachedTokens: r.totalCachedTokens,
+    hitRatio: r.hitRatio,
+  };
+}
+
+function lockError(e: unknown, channel: string): unknown {
+  if (e && typeof e === 'object' && 'code' in e) {
+    const code = String((e as { code: unknown }).code);
+    if (code === 'E_POOL_LOCK_HELD' || code === 'E_POOL_CAPACITY') {
+      const userMessage =
+        code === 'E_POOL_LOCK_HELD'
+          ? '会话正被其它进程持有，请稍后再试'
+          : 'Runtime pool 容量已满，请先关闭其它会话';
+      return { ok: false, error: makeError(code, userMessage, true) };
+    }
+  }
+  return {
+    ok: false,
+    error: makeError(
+      'E_INTERNAL',
+      `${channel} failed: ${(e as Error)?.message ?? String(e)}`,
+      false,
+    ),
+  };
 }

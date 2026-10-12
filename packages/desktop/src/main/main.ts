@@ -105,7 +105,7 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
 
   // §11.7：CSP / 阻止 cleartext HTTP
   const webRequest = session.defaultSession.webRequest;
-  webRequest.onBeforeRequest((details: { url: string }, cb: (resp: unknown) => void) => {
+  webRequest.onBeforeRequest((details, cb) => {
     if (details.url.startsWith('http://') && !details.url.startsWith('http://localhost')) {
       cb({ cancel: true });
       return;
@@ -114,7 +114,7 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
   });
 
   // 注入 CSP header
-  webRequest.onHeadersReceived((details: { responseHeaders: Record<string, string[]> }, cb) => {
+  webRequest.onHeadersReceived((details, cb) => {
     cb({
       responseHeaders: {
         ...details.responseHeaders,
@@ -126,8 +126,14 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
   // 隐藏默认菜单（简化 UI；M6-05 按 §14.4 完整）
   Menu.setApplicationMenu(null);
 
-  // 启动 Runtime（utilityProcess 模式在 M5-05 切；先复用同进程 quick start）
-  const runtime = await bootstrapRuntime({ dataDir: opts.dataDir });
+  // §19 M5-08 / ADR-0042 Step 1：RuntimePool 默认 4 session 上限（DESK 验收）
+  //   pool 装配在 bootstrapRuntime 内部完成（runtime.pool 字段暴露）；
+  //   IpcRouter 注入 pool 后支持多 session attach / subscribe。
+  //   Step 2（v1.49+）切 utilityProcess 进程化；本卡在同进程内先把抽象层立稳。
+  const runtime = await bootstrapRuntime({
+    dataDir: opts.dataDir,
+    poolMax: 4,
+  });
 
   // §19 M5-06 — 崩溃现场捕获 + 自动重启（3 次上限）
   //   CrashWatcher 接 process.on('uncaughtException' / 'unhandledRejection') →
@@ -172,9 +178,19 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
     }
   };
 
-  // IPC 路由
+  // IPC 路由（§19 M5-08 / ADR-0042 Step 1：注入 pool 以启用多 session 入口；
+  //   §19 M5-11 / ADR-0043：注入 taskQueue 以启用任务面板 7 channel；
+  //   §19 M5-16 / ADR-0045：注入 guard 以启用权限规则管理 3 channel；
+  //   §19 M5-09 / ADR-0046：注入 history 以启用会话历史管理 5 channel）
   const ipc = new IpcRouter({
     runtime,
+    ...(runtime.pool ? { pool: runtime.pool } : {}),
+    ...(runtime.taskQueue ? { taskQueue: runtime.taskQueue } : {}),
+    guard: runtime.guard,
+    history: runtime.historyService,
+    // §19 M5-18 / ADR-0048：仪表盘 v2 路由依赖（usage 句柄 + GlobalCostCap）
+    usage: runtime.usageRepo,
+    globalCostCap: runtime.costCap,
     onRateLimit: (channel) => {
       console.warn(`[shanhai] ipc rate-limited: ${channel}`);
     },

@@ -194,6 +194,65 @@ export class EventStore extends Repository {
       .prepare('DELETE FROM session_event WHERE session_id = ? AND seq > ?')
       .run(sessionId, seq);
   }
+
+  /**
+   * §19 M5-09 / ADR-0046：扫描 events 用于全文搜索。
+   *   * 按 type 前缀过滤（如 'message.' → message.created / message.delta / …）
+   *   * 可选 projectKey（走 JOIN session 取 session.project_key）
+   *   * payloadText = session_event.payload 列（canonicalStringify 形态），
+   *     由 service 层做 RegExp 二次过滤 + snippet 抽取
+   *   * limit 硬上限 5000（service 层同样有 cap 守门）
+   *   * 使用位置参数（不用 $ 占位）—— better-sqlite3 直接支持，
+   *     且与该类其它方法一致（read/lastSeq/fold 都走 prepare(...).all(...)）。
+   */
+  scanForSearch(opts: { projectKey?: string; typePrefix?: string; limit?: number }): Array<{
+    sessionId: SessionId;
+    seq: number;
+    type: string;
+    runId: string | null;
+    at: string;
+    payloadText: string;
+  }> {
+    const limit = Math.min(opts.limit ?? 5000, 5000);
+    const where: string[] = [];
+    const positional: unknown[] = [];
+    if (opts.typePrefix && opts.typePrefix.length > 0) {
+      where.push('e.type LIKE ?');
+      positional.push(`${opts.typePrefix}%`);
+    }
+    if (opts.projectKey) {
+      where.push('s.project_key = ?');
+      positional.push(opts.projectKey);
+    }
+    const whereSql = where.length === 0 ? '' : `WHERE ${where.join(' AND ')}`;
+    positional.push(limit);
+    const rows = this.db
+      .prepare(
+        `SELECT e.session_id AS session_id, e.seq AS seq, e.type AS type,
+                e.run_id AS run_id, e.at AS at, e.payload AS payload
+         FROM session_event e
+         INNER JOIN session s ON s.id = e.session_id
+         ${whereSql}
+         ORDER BY e.session_id ASC, e.seq ASC
+         LIMIT ?`,
+      )
+      .all(...positional) as unknown as Array<{
+      session_id: string;
+      seq: number;
+      type: string;
+      run_id: string | null;
+      at: string;
+      payload: string;
+    }>;
+    return rows.map((r) => ({
+      sessionId: r.session_id as SessionId,
+      seq: r.seq,
+      type: r.type,
+      runId: r.run_id,
+      at: r.at,
+      payloadText: r.payload,
+    }));
+  }
 }
 
 function rowToEvent(row: EventRow): SessionEvent {

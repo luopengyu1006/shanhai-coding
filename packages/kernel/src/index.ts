@@ -10,7 +10,13 @@ export * from './prompt/project-knowledge-loader.ts';
 export * from './prompt/prompt-builder.ts';
 // F-2 / ADR-0026：从 desktop 重构 bootstrapRuntime 到 kernel（headless runtime 装配），
 //   CLI `shanhai run` 真接 Orchestrator + Provider 的实现基础。Desktop 改为薄壳重新导出。
+//
+// §19 M5-08 / ADR-0042 Step 1：RuntimePool（多 session 并行）同放 kernel；
+//   desktop / CLI 双方消费同一接口，Step 2 接入 utilityProcess 时接口不变。
 export * from './runtime/bootstrap-runtime.ts';
+export * from './runtime/runtime-pool.ts';
+// §19 M5-09 / ADR-0046 — 会话历史管理（搜索 / 标签 / 归档 / 导出）
+export * from './services/session-history.ts';
 // M5-10：TaskQueue + croner 调度（§10.6 / §19）
 export * from './task/index.ts';
 export * from './tools/recovery-service.ts';

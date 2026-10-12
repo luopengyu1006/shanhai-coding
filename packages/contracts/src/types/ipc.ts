@@ -1,6 +1,7 @@
 import type { AgentEvent } from './agent-event.ts';
-import type { IsoTimestamp, ProfileId, RunId, SessionId } from './ids.ts';
-import type { UserQuestion } from './permission.ts';
+import type { IsoTimestamp, ProfileId, RunId, SessionId, TaskId } from './ids.ts';
+import type { AllowScope, PermissionRule, UserQuestion } from './permission.ts';
+import type { EnqueueInput, TaskKind } from './task.ts';
 
 export type IpcRequestId = string & { readonly __brand: 'IpcRequestId' };
 
@@ -10,14 +11,39 @@ export type IpcChannel =
   | 'shanhai.session.open'
   | 'shanhai.session.send'
   | 'shanhai.session.interrupt'
+  | 'shanhai.session.close'
+  | 'shanhai.session.subscribe'
+  | 'shanhai.session.unsubscribe'
+  | 'shanhai.pool.status'
   | 'shanhai.permission.decide'
+  | 'shanhai.permission.rules.list'
+  | 'shanhai.permission.rules.add'
+  | 'shanhai.permission.rules.remove'
   | 'shanhai.question.answer'
   | 'shanhai.config.get'
   | 'shanhai.config.set'
   | 'shanhai.memory.list'
   | 'shanhai.memory.update'
   | 'shanhai.artifact.read'
-  | 'shanhai.tool.invoke';
+  | 'shanhai.tool.invoke'
+  | 'shanhai.task.list'
+  | 'shanhai.task.create'
+  | 'shanhai.task.pause'
+  | 'shanhai.task.resume'
+  | 'shanhai.task.cancel'
+  | 'shanhai.task.trigger'
+  | 'shanhai.task.history'
+  // §19 M5-09 / ADR-0046 — 会话历史管理：列表 / 全文搜索 / 标签 / 归档 / 导出
+  | 'shanhai.session.history.list'
+  | 'shanhai.session.history.search'
+  | 'shanhai.session.tags.set'
+  | 'shanhai.session.archive'
+  | 'shanhai.session.export'
+  // §19 M5-18 / ADR-0048 — 仪表盘 v2：按 role / 按模型 / 缓存命中率 / 预算熔断
+  | 'shanhai.usage.byRole'
+  | 'shanhai.usage.byModel'
+  | 'shanhai.usage.cacheHitSeries'
+  | 'shanhai.usage.budgetStatus';
 
 export interface IpcRequestEnvelope<TParams = unknown> {
   channel: IpcChannel;
@@ -91,13 +117,292 @@ export interface ToolInvokeParams {
   args: unknown;
 }
 
+// §19 M5-18 / ADR-0048 — 仪表盘 v2 envelope
+//   三个 SQL 聚合共享同一窗口 + sessionId 过滤：
+//   - 不传 sessionId/runId 时按窗口聚合整个账户（默认）
+//   - 传 sessionId 时只聚合该会话（用于「本会话」分页）
+//   - 传 runId 时只聚合该 run（用于「本 run」分页；sessionId/runId 二选一）
+export interface UsageWindowParams {
+  from: IsoTimestamp;
+  to: IsoTimestamp;
+  sessionId?: SessionId | null;
+  runId?: RunId | null;
+}
+
+export interface UsageByRoleRowView {
+  role: string;
+  totalCostUsd: number;
+  totalPromptTokens: number;
+  totalCompletionTokens: number;
+  totalCachedTokens: number;
+  callCount: number;
+}
+
+export interface UsageByModelRowView {
+  providerId: string;
+  modelId: string;
+  totalCostUsd: number;
+  totalPromptTokens: number;
+  totalCompletionTokens: number;
+  totalCachedTokens: number;
+  callCount: number;
+}
+
+export interface CacheHitPointView {
+  date: string;
+  totalPromptTokens: number;
+  totalCachedTokens: number;
+  hitRatio: number;
+}
+
+export interface UsageByRoleResult {
+  rows: UsageByRoleRowView[];
+  windowStart: IsoTimestamp;
+  windowEnd: IsoTimestamp;
+}
+
+export interface UsageByModelResult {
+  rows: UsageByModelRowView[];
+  windowStart: IsoTimestamp;
+  windowEnd: IsoTimestamp;
+}
+
+export interface CacheHitSeriesResult {
+  points: CacheHitPointView[];
+  windowStart: IsoTimestamp;
+  windowEnd: IsoTimestamp;
+}
+
+// §16.6 / §6.8 — BudgetStatus（仪表盘 v2 预算条 + 熔断状态）
+//   allowed: true 表示可继续；false 表示已触发 cap
+//   scope: 'daily' | 'monthly' | null —— null 表示通过（未触 cap）
+export interface BudgetStatusView {
+  allowed: boolean;
+  scope: 'daily' | 'monthly' | null;
+  usedCostUsd: number;
+  capCostUsd: number | null;
+  remainingUsd: number | null;
+  reason: string;
+  dailyUsedCostUsd: number;
+  dailyCapCostUsd: number | null;
+  monthlyUsedCostUsd: number;
+  monthlyCapCostUsd: number | null;
+  asOfIsoTimestamp: IsoTimestamp;
+}
+
+export interface BudgetStatusResult {
+  status: BudgetStatusView;
+}
+
 export interface SessionSendResult {
   runId: RunId;
   messageId: string;
 }
 
+export interface SessionInterruptParams {
+  sessionId: SessionId;
+  runId: RunId;
+}
+
+export interface SessionCloseParams {
+  sessionId: SessionId;
+}
+
+/**
+ * §19 M5-08 / ADR-0042 Step 1：renderer 在「订阅一个 session 的事件流」时调用。
+ *   返回 unsubscribe 函数（由 preload 包成调用方 closure）。
+ *   不影响其它 session 的订阅；与 §13.3 背压语义正交。
+ */
+export interface SessionSubscribeParams {
+  sessionId: SessionId;
+}
+
+export interface PoolStatusResult {
+  poolMax: number;
+  active: number;
+  /** 当前 attach 的 sessionId 列表 */
+  attached: SessionId[];
+  /** 心跳异常 / 锁已被 sweep 的 sessionId 列表（caller 决策用） */
+  orphans: SessionId[];
+}
+
+// ───── §19 M5-11 任务面板 IPC envelope ─────────────────────
+
+/** shanhai.task.list params（可选过滤） */
+export interface TaskListParams {
+  kind?: TaskKind;
+  enabled?: boolean;
+  limit?: number;
+}
+
+/** shanhai.task.create params：传完整 EnqueueInput（TaskQueue 内部补 id + createdAt） */
+export type TaskCreateParams = EnqueueInput;
+
+/** shanhai.task.create result */
+export interface TaskCreateResult {
+  taskId: TaskId;
+  /** §10.6 / §0.10：cron 任务会同步算首次入队 nextRunAt；queue 任务为 null */
+  nextRunAt: IsoTimestamp | null;
+}
+
+export interface TaskIdParams {
+  taskId: TaskId;
+}
+
+export interface TaskResumeResult {
+  resumed: true;
+  /** resume 后重算的 nextRunAt；queue 任务返 null */
+  nextRunAt: IsoTimestamp | null;
+}
+
+export interface TaskTriggerResult {
+  runId: RunId;
+}
+
+export interface TaskHistoryParams {
+  taskId: TaskId;
+  limit?: number;
+}
+
 export interface QuestionAskedResult {
   questions: UserQuestion[];
+}
+
+// ───── §19 M5-16 权限规则管理 IPC envelope ─────────────────────
+
+/** shanhai.permission.rules.list params：可选 scope 过滤 */
+export interface PermissionRulesListParams {
+  scope?: AllowScope;
+}
+
+/** shanhai.permission.rules.list result */
+export interface PermissionRulesListResult {
+  rules: PermissionRule[];
+}
+
+/** shanhai.permission.rules.remove params：按 id 撤销 */
+export interface PermissionRuleRemoveParams {
+  id: string;
+}
+
+/** shanhai.permission.rules.remove result */
+export interface PermissionRuleRemoveResult {
+  removed: true;
+}
+
+/**
+ * shanhai.permission.rules.add params：M5-16 不暴露 UI 入口，留口给 M5-09 或后续卡。
+ *   形状 = Omit<PermissionRule, 'id' | 'createdAt' | 'hitCount'>
+ *   （id 由 Guard.addRule 内部分配；hitCount 初始 0；createdAt = now）
+ */
+export type PermissionRuleAddParams = Omit<PermissionRule, 'id' | 'createdAt' | 'hitCount'>;
+
+/** shanhai.permission.rules.add result：返回构造好的完整规则（含分配的 id + 初始 hitCount） */
+export interface PermissionRuleAddResult {
+  rule: PermissionRule;
+}
+
+// ───── §19 M5-09 / ADR-0046 会话历史管理 IPC envelope ─────────────────────
+
+/** shanhai.session.history.list params：可选过滤 */
+export interface SessionHistoryListParams {
+  /** 按 project_key 过滤；缺省 = 当前 workspace 的 project_key */
+  projectKey?: string;
+  /** 是否含 archived；缺省 false */
+  includeArchived?: boolean;
+  /** 返回上限；缺省 100 */
+  limit?: number;
+  /** 关键词过滤（按 title 包含匹配；server 侧 LIKE） */
+  titleContains?: string;
+}
+
+/** shanhai.session.history.list result */
+export interface SessionHistoryListResult {
+  sessions: Array<{
+    id: SessionId;
+    title: string;
+    projectKey: string;
+    status: 'idle' | 'running' | 'awaiting_permission' | 'paused' | 'failed' | 'archived';
+    tags: readonly string[];
+    parentSessionId: SessionId | null;
+    createdAt: IsoTimestamp;
+    updatedAt: IsoTimestamp;
+    lastEventSeq: number;
+  }>;
+}
+
+/** shanhai.session.history.search params：ripgrep 通道扫 events JSON */
+export interface SessionHistorySearchParams {
+  /** 关键词（regex 子串）；非空 */
+  query: string;
+  /** 大小写不敏感；缺省 false */
+  caseInsensitive?: boolean;
+  /** 命中上限；缺省 50 */
+  maxResults?: number;
+  /** 限定 projectKey；缺省不过滤 */
+  projectKey?: string;
+  /** 仅扫 message 类事件（type 以 'message' 开头）；缺省 true */
+  messagesOnly?: boolean;
+}
+
+/** 单条搜索命中 */
+export interface SessionHistorySearchHit {
+  sessionId: SessionId;
+  seq: number;
+  type: string;
+  runId: string | null;
+  at: IsoTimestamp;
+  /** 含 query 的 payload 文本片段（前后各 60 字符） */
+  snippet: string;
+}
+
+/** shanhai.session.history.search result */
+export interface SessionHistorySearchResult {
+  hits: readonly SessionHistorySearchHit[];
+  /** 命中的 sessionId 集合（用于 UI 标记） */
+  sessionIds: readonly SessionId[];
+}
+
+/** shanhai.session.tags.set params：覆盖式写标签数组 */
+export interface SessionTagsSetParams {
+  sessionId: SessionId;
+  tags: readonly string[];
+}
+
+/** shanhai.session.tags.set result */
+export interface SessionTagsSetResult {
+  sessionId: string;
+  tags: readonly string[];
+}
+
+/** shanhai.session.archive params：归档（status=archived；不删数据） */
+export interface SessionArchiveParams {
+  sessionId: SessionId;
+  /** 缺省 true：true 归档 / false 取消归档 */
+  archived?: boolean;
+}
+
+/** shanhai.session.archive result */
+export interface SessionArchiveResult {
+  sessionId: string;
+  archived: boolean;
+}
+
+/** shanhai.session.export params：导出该 session 全部 events + meta */
+export interface SessionExportParams {
+  sessionId: SessionId;
+}
+
+/** shanhai.session.export result */
+export interface SessionExportResult {
+  sessionId: string;
+  exportedAt: IsoTimestamp;
+  /** JSON 序列化文本（调用方负责写文件 / 复制） */
+  json: string;
+  /** 事件条数 */
+  eventCount: number;
+  /** 大小字节数（utf-8） */
+  byteSize: number;
 }
 
 export interface WhitelistedChannel {
@@ -112,7 +417,14 @@ export const IPC_WHITELIST: readonly IpcChannel[] = [
   'shanhai.session.open',
   'shanhai.session.send',
   'shanhai.session.interrupt',
+  'shanhai.session.close',
+  'shanhai.session.subscribe',
+  'shanhai.session.unsubscribe',
+  'shanhai.pool.status',
   'shanhai.permission.decide',
+  'shanhai.permission.rules.list',
+  'shanhai.permission.rules.add',
+  'shanhai.permission.rules.remove',
   'shanhai.question.answer',
   'shanhai.config.get',
   'shanhai.config.set',
@@ -120,4 +432,21 @@ export const IPC_WHITELIST: readonly IpcChannel[] = [
   'shanhai.memory.update',
   'shanhai.artifact.read',
   'shanhai.tool.invoke',
+  'shanhai.task.list',
+  'shanhai.task.create',
+  'shanhai.task.pause',
+  'shanhai.task.resume',
+  'shanhai.task.cancel',
+  'shanhai.task.trigger',
+  'shanhai.task.history',
+  'shanhai.session.history.list',
+  'shanhai.session.history.search',
+  'shanhai.session.tags.set',
+  'shanhai.session.archive',
+  'shanhai.session.export',
+  // §19 M5-18 / ADR-0048 — 仪表盘 v2
+  'shanhai.usage.byRole',
+  'shanhai.usage.byModel',
+  'shanhai.usage.cacheHitSeries',
+  'shanhai.usage.budgetStatus',
 ];

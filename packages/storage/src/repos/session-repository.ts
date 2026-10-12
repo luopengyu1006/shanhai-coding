@@ -18,6 +18,19 @@ export interface SessionRow {
   tags_json: string;
 }
 
+/** §19 M5-09 / ADR-0046：轻量列表视图（history list 返回） */
+export interface SessionSummary {
+  id: SessionId;
+  title: string;
+  projectKey: string;
+  status: SessionStatus;
+  tags: string[];
+  parentSessionId: SessionId | null;
+  createdAt: IsoTimestamp;
+  updatedAt: IsoTimestamp;
+  lastEventSeq: number;
+}
+
 function rowToSession(row: SessionRow): Session {
   return {
     id: row.id as SessionId,
@@ -89,6 +102,52 @@ export class SessionRepository extends Repository {
     return rows.map(rowToSession);
   }
 
+  /**
+   * §19 M5-09 / ADR-0046：history 列表查询（轻量）
+   *   * 默认排除 archived
+   *   * 可选 titleContains（LIKE '%?%'，SQLite 大小写不敏感依赖 ASCII；中文走 contains）
+   *   * 可选 projectKey
+   *   * 按 updated_at DESC
+   */
+  listSummaries(
+    opts: {
+      projectKey?: string;
+      includeArchived?: boolean;
+      limit?: number;
+      titleContains?: string;
+    } = {},
+  ): SessionSummary[] {
+    const includeArchived = opts.includeArchived === true;
+    const limit = opts.limit ?? 100;
+    const where: string[] = [];
+    const params: Record<string, unknown> = { $limit: limit };
+    if (!includeArchived) where.push("status != 'archived'");
+    if (opts.projectKey) {
+      where.push('project_key = $projectKey');
+      params['$projectKey'] = opts.projectKey;
+    }
+    if (opts.titleContains && opts.titleContains.length > 0) {
+      where.push('title LIKE $title');
+      params['$title'] = `%${opts.titleContains}%`;
+    }
+    const whereSql = where.length === 0 ? '' : `WHERE ${where.join(' AND ')}`;
+    const rows = this.all<SessionRow>(
+      `SELECT * FROM session ${whereSql} ORDER BY updated_at DESC LIMIT $limit`,
+      params,
+    );
+    return rows.map((row) => ({
+      id: row.id as SessionId,
+      title: row.title,
+      projectKey: row.project_key,
+      status: row.status,
+      tags: JSON.parse(row.tags_json) as string[],
+      parentSessionId: row.parent_session_id ? (row.parent_session_id as SessionId) : null,
+      createdAt: row.created_at as IsoTimestamp,
+      updatedAt: row.updated_at as IsoTimestamp,
+      lastEventSeq: row.last_event_seq,
+    }));
+  }
+
   setStatus(id: SessionId, status: SessionStatus): void {
     this.run('UPDATE session SET status = $status, updated_at = $now WHERE id = $id', {
       $status: status,
@@ -111,5 +170,106 @@ export class SessionRepository extends Repository {
       $now: new Date().toISOString(),
       $id: id,
     });
+  }
+
+  /**
+   * §19 M5-09 / ADR-0046：覆盖式写 tags_json
+   *   * 去空 + 去重 + 按字典序排序（确定性，方便 UI diff）
+   *   * 不存在 → 抛错
+   */
+  setTags(id: SessionId, tags: readonly string[]): string[] {
+    const cleaned = [...new Set(tags.map((t) => t.trim()).filter((t) => t.length > 0))].sort();
+    const result = this.run(
+      'UPDATE session SET tags_json = $tags, updated_at = $now WHERE id = $id',
+      {
+        $tags: JSON.stringify(cleaned),
+        $now: new Date().toISOString(),
+        $id: id,
+      },
+    );
+    if (result.changes === 0) {
+      throw new Error(`session not found: ${id}`);
+    }
+    return cleaned;
+  }
+
+  /**
+   * §19 M5-09 / ADR-0046：归档 / 取消归档
+   *   * 归档 → status='archived'（保留 data；不可再 attach）
+   *   * 取消 → 回到 'idle'（其余 status 保留 —— 即 running → archived，archived → 旧 status 不可知，回到 idle）
+   *   * 不存在 → 抛错
+   */
+  setArchived(id: SessionId, archived: boolean): void {
+    const nextStatus = archived ? 'archived' : 'idle';
+    const result = this.run(
+      'UPDATE session SET status = $status, updated_at = $now WHERE id = $id',
+      {
+        $status: nextStatus,
+        $now: new Date().toISOString(),
+        $id: id,
+      },
+    );
+    if (result.changes === 0) {
+      throw new Error(`session not found: ${id}`);
+    }
+  }
+
+  /**
+   * §19 M5-09 / ADR-0046：导出该 session 全量 events（JSON 字符串）
+   *   * 同时返回 meta 部分（Session 行 + tags + parentSessionId）
+   *   * 不写盘；调用方负责落盘
+   *   * 用于 §13.1 IPC envelope shanhai.session.export
+   */
+  exportEventsJson(id: SessionId): {
+    json: string;
+    eventCount: number;
+    byteSize: number;
+  } {
+    const row = this.get<SessionRow>('SELECT * FROM session WHERE id = $id', { $id: id });
+    if (!row) throw new Error(`session not found: ${id}`);
+    const eventRows = this.all<{
+      session_id: string;
+      seq: number;
+      event_id: string;
+      type: string;
+      run_id: string | null;
+      at: string;
+      payload: string;
+    }>(
+      'SELECT session_id, seq, event_id, type, run_id, at, payload FROM session_event WHERE session_id = $sid ORDER BY seq ASC',
+      { $sid: id },
+    );
+    const events = eventRows.map((r) => ({
+      sessionId: r.session_id,
+      seq: r.seq,
+      eventId: r.event_id,
+      type: r.type,
+      runId: r.run_id,
+      at: r.at,
+      payload: JSON.parse(r.payload) as unknown,
+    }));
+    const meta = {
+      id: row.id,
+      parentSessionId: row.parent_session_id,
+      title: row.title,
+      workspaceRoot: row.workspace_root,
+      projectKey: row.project_key,
+      profileId: row.profile_id,
+      tags: JSON.parse(row.tags_json) as string[],
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+      lastEventSeq: row.last_event_seq,
+    };
+    const json = JSON.stringify(
+      {
+        version: 1,
+        exportedAt: new Date().toISOString(),
+        meta,
+        events,
+      },
+      null,
+      2,
+    );
+    return { json, eventCount: events.length, byteSize: Buffer.byteLength(json, 'utf-8') };
   }
 }

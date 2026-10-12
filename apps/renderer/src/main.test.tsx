@@ -225,6 +225,378 @@ describe('App composition', () => {
     expect(html).toContain('session-list');
     expect(html).toContain('dashboard');
   });
+
+  it('§19 M5-08 多 session — messagesBySession 按 activeSessionId 切片', () => {
+    // 两个 session 同时有 streaming 消息；切到 B session 应只见 B 的 messages
+    const html = renderToStaticMarkup(
+      <App
+        sessions={[
+          { id: 'a', title: 'A', updatedAt: '2026-09-23T10:00:00.000Z' },
+          { id: 'b', title: 'B', updatedAt: '2026-09-23T10:00:00.000Z' },
+        ]}
+        activeSessionId="b"
+        busy={false}
+        yolo={{ visible: false, workspaceRoot: null, expiresAt: null, understoodRisks: [] }}
+        dashboard={{
+          contextUsageRatio: 0.5,
+          cachedRatio: 0.5,
+          promptCost: 0,
+          completionCost: 0,
+          cachedCost: 0,
+          totalCost: 0,
+        }}
+        messagesBySession={{
+          a: [
+            { id: 'ma1', role: 'user', text: 'A1', timestamp: '2026-09-23T10:00:00.000Z' },
+            { id: 'ma2', role: 'assistant', text: 'A2', timestamp: '2026-09-23T10:00:01.000Z' },
+          ],
+          b: [{ id: 'mb1', role: 'user', text: 'B1', timestamp: '2026-09-23T10:00:02.000Z' }],
+        }}
+        messages={[]}
+        tools={[]}
+        pendingPermission={null}
+        onSend={() => undefined}
+        onInterrupt={() => undefined}
+        onDecidePermission={() => undefined}
+        onSelectSession={() => undefined}
+        onCreateSession={() => undefined}
+      />,
+    );
+    // 切到 B → 只渲染 B 的消息
+    expect(html).toContain('B1');
+    expect(html).not.toContain('A1');
+    expect(html).not.toContain('A2');
+    // layout 标记当前 session
+    expect(html).toContain('data-active-session="b"');
+  });
+
+  it('§19 M5-08 — 未给 messagesBySession 时回退到 messages 单数组（向后兼容）', () => {
+    const html = renderToStaticMarkup(
+      <App
+        sessions={[{ id: 'a', title: 'A', updatedAt: '2026-09-23T10:00:00.000Z' }]}
+        activeSessionId="a"
+        busy={false}
+        yolo={{ visible: false, workspaceRoot: null, expiresAt: null, understoodRisks: [] }}
+        dashboard={{
+          contextUsageRatio: 0,
+          cachedRatio: 0,
+          promptCost: 0,
+          completionCost: 0,
+          cachedCost: 0,
+          totalCost: 0,
+        }}
+        messages={[
+          { id: 'single1', role: 'user', text: 'fallback', timestamp: '2026-09-23T10:00:00.000Z' },
+        ]}
+        tools={[]}
+        pendingPermission={null}
+        onSend={() => undefined}
+        onInterrupt={() => undefined}
+        onDecidePermission={() => undefined}
+        onSelectSession={() => undefined}
+        onCreateSession={() => undefined}
+      />,
+    );
+    expect(html).toContain('fallback');
+  });
+
+  it('§19 M5-08 — activeSessionId 不在 messagesBySession → 该 session 暂无消息（不报错）', () => {
+    const html = renderToStaticMarkup(
+      <App
+        sessions={[
+          { id: 'a', title: 'A', updatedAt: '2026-09-23T10:00:00.000Z' },
+          { id: 'b', title: 'B', updatedAt: '2026-09-23T10:00:00.000Z' },
+        ]}
+        activeSessionId="b"
+        busy={false}
+        yolo={{ visible: false, workspaceRoot: null, expiresAt: null, understoodRisks: [] }}
+        dashboard={{
+          contextUsageRatio: 0,
+          cachedRatio: 0,
+          promptCost: 0,
+          completionCost: 0,
+          cachedCost: 0,
+          totalCost: 0,
+        }}
+        messagesBySession={{
+          a: [{ id: 'ma1', role: 'user', text: 'A1', timestamp: '2026-09-23T10:00:00.000Z' }],
+        }}
+        messages={[]}
+        tools={[]}
+        pendingPermission={null}
+        onSend={() => undefined}
+        onInterrupt={() => undefined}
+        onDecidePermission={() => undefined}
+        onSelectSession={() => undefined}
+        onCreateSession={() => undefined}
+      />,
+    );
+    expect(html).toContain('messages');
+    expect(html).not.toContain('A1');
+  });
+
+  it('§19 M5-11 — 任务面板：未传 task props 时不渲染（向后兼容）', () => {
+    const html = renderToStaticMarkup(
+      <App
+        sessions={[]}
+        activeSessionId={null}
+        busy={false}
+        yolo={{ visible: false, workspaceRoot: null, expiresAt: null, understoodRisks: [] }}
+        dashboard={{
+          contextUsageRatio: 0,
+          cachedRatio: 0,
+          promptCost: 0,
+          completionCost: 0,
+          cachedCost: 0,
+          totalCost: 0,
+        }}
+        messages={[]}
+        tools={[]}
+        pendingPermission={null}
+        onSend={() => undefined}
+        onInterrupt={() => undefined}
+        onDecidePermission={() => undefined}
+        onSelectSession={() => undefined}
+        onCreateSession={() => undefined}
+      />,
+    );
+    expect(html).not.toContain('task-panel');
+  });
+
+  it('§19 M5-16 — 权限规则面板：未传 permission props 时不渲染（向后兼容）', () => {
+    const html = renderToStaticMarkup(
+      <App
+        sessions={[]}
+        activeSessionId={null}
+        busy={false}
+        yolo={{ visible: false, workspaceRoot: null, expiresAt: null, understoodRisks: [] }}
+        dashboard={{
+          contextUsageRatio: 0,
+          cachedRatio: 0,
+          promptCost: 0,
+          completionCost: 0,
+          cachedCost: 0,
+          totalCost: 0,
+        }}
+        messages={[]}
+        tools={[]}
+        pendingPermission={null}
+        onSend={() => undefined}
+        onInterrupt={() => undefined}
+        onDecidePermission={() => undefined}
+        onSelectSession={() => undefined}
+        onCreateSession={() => undefined}
+      />,
+    );
+    expect(html).not.toContain('permission-rules-panel');
+  });
+
+  it('§19 M5-16 — 权限规则面板：onRemovePermissionRule 已传 + rules 非空 → 渲染', () => {
+    const html = renderToStaticMarkup(
+      <App
+        sessions={[]}
+        activeSessionId={null}
+        busy={false}
+        yolo={{ visible: false, workspaceRoot: null, expiresAt: null, understoodRisks: [] }}
+        dashboard={{
+          contextUsageRatio: 0,
+          cachedRatio: 0,
+          promptCost: 0,
+          completionCost: 0,
+          cachedCost: 0,
+          totalCost: 0,
+        }}
+        messages={[]}
+        tools={[]}
+        pendingPermission={null}
+        onSend={() => undefined}
+        onInterrupt={() => undefined}
+        onDecidePermission={() => undefined}
+        onSelectSession={() => undefined}
+        onCreateSession={() => undefined}
+        permissionRules={[
+          {
+            id: 'pr_1',
+            scope: 'session',
+            effect: 'allow',
+            toolName: 'write_file',
+            pathGlobs: ['src/**/*.ts'],
+            hitCount: 3,
+            createdAt: '2026-10-11T10:00:00.000Z',
+          },
+        ]}
+        permissionRulesScope="all"
+        onFilterPermissionRules={() => undefined}
+        onRemovePermissionRule={() => undefined}
+      />,
+    );
+    expect(html).toContain('permission-rules-panel');
+    expect(html).toContain('write_file');
+    expect(html).toContain('命中 3 次');
+  });
+
+  it('§19 M5-11 — 任务面板：tasks 非空时渲染', () => {
+    const html = renderToStaticMarkup(
+      <App
+        sessions={[]}
+        activeSessionId={null}
+        busy={false}
+        yolo={{ visible: false, workspaceRoot: null, expiresAt: null, understoodRisks: [] }}
+        dashboard={{
+          contextUsageRatio: 0,
+          cachedRatio: 0,
+          promptCost: 0,
+          completionCost: 0,
+          cachedCost: 0,
+          totalCost: 0,
+        }}
+        messages={[]}
+        tools={[]}
+        pendingPermission={null}
+        onSend={() => undefined}
+        onInterrupt={() => undefined}
+        onDecidePermission={() => undefined}
+        onSelectSession={() => undefined}
+        onCreateSession={() => undefined}
+        tasks={[
+          {
+            id: 't1',
+            name: 'cron-nightly',
+            kind: 'cron',
+            cron: '0 2 * * *',
+            timezone: 'UTC',
+            enabled: true,
+            lastRunAt: null,
+            nextRunAt: '2026-10-12T02:00:00.000Z',
+            createdAt: '2026-10-01T00:00:00.000Z',
+          },
+        ]}
+        selectedTaskId="t1"
+        taskHistory={[]}
+        taskBusy={false}
+        taskError={null}
+        taskWizardVisible={false}
+        onSelectTask={() => undefined}
+        onOpenTaskWizard={() => undefined}
+        onCloseTaskWizard={() => undefined}
+        onCreateTask={() => undefined}
+        onPauseTask={() => undefined}
+        onResumeTask={() => undefined}
+        onCancelTask={() => undefined}
+        onTriggerTask={() => undefined}
+      />,
+    );
+    expect(html).toContain('task-panel');
+    expect(html).toContain('cron-nightly');
+    // activeSessionId 为 null → layout data-active-session 渲染空字符串
+    expect(html).toContain('data-active-session=""');
+  });
+
+  // §19 M5-18 / ADR-0048：仪表盘 v2
+  it('dashboardV2 props 缺失时不渲染（向后兼容）', () => {
+    const html = renderToStaticMarkup(
+      <App
+        sessions={[]}
+        activeSessionId={null}
+        busy={false}
+        messages={[]}
+        yolo={{ visible: false, workspaceRoot: null, expiresAt: null, understoodRisks: [] }}
+        tools={[]}
+        pendingPermission={null}
+        dashboard={{
+          contextUsageRatio: 0,
+          cachedRatio: 0,
+          promptCost: 0,
+          completionCost: 0,
+          cachedCost: 0,
+          totalCost: 0,
+        }}
+        onSend={() => undefined}
+        onInterrupt={() => undefined}
+        onDecidePermission={() => undefined}
+        onSelectSession={() => undefined}
+        onCreateSession={() => undefined}
+      />,
+    );
+    expect(html).not.toContain('dashboard-v2');
+  });
+
+  it('dashboardV2 + onRefreshDashboardV2 注入时渲染仪表盘 v2', () => {
+    const html = renderToStaticMarkup(
+      <App
+        sessions={[]}
+        activeSessionId={null}
+        busy={false}
+        messages={[]}
+        yolo={{ visible: false, workspaceRoot: null, expiresAt: null, understoodRisks: [] }}
+        tools={[]}
+        pendingPermission={null}
+        dashboard={{
+          contextUsageRatio: 0,
+          cachedRatio: 0,
+          promptCost: 0,
+          completionCost: 0,
+          cachedCost: 0,
+          totalCost: 0,
+        }}
+        onSend={() => undefined}
+        onInterrupt={() => undefined}
+        onDecidePermission={() => undefined}
+        onSelectSession={() => undefined}
+        onCreateSession={() => undefined}
+        onRefreshDashboardV2={() => undefined}
+        onChangeDashboardV2Scope={() => undefined}
+        dashboardV2={{
+          scope: 'today',
+          byRole: [
+            {
+              role: 'executor',
+              totalCostUsd: 0.5,
+              totalPromptTokens: 1000,
+              totalCompletionTokens: 500,
+              totalCachedTokens: 200,
+              callCount: 5,
+            },
+          ],
+          byModel: [
+            {
+              providerId: 'openai',
+              modelId: 'gpt-4',
+              totalCostUsd: 0.5,
+              totalPromptTokens: 1000,
+              totalCompletionTokens: 500,
+              totalCachedTokens: 200,
+              callCount: 5,
+            },
+          ],
+          cacheHitSeries: [
+            { date: '2026-09-23', totalPromptTokens: 100, totalCachedTokens: 50, hitRatio: 0.5 },
+          ],
+          budgetStatus: {
+            allowed: true,
+            scope: null,
+            usedCostUsd: 0.5,
+            capCostUsd: null,
+            remainingUsd: null,
+            reason: 'within caps',
+            dailyUsedCostUsd: 0.5,
+            dailyCapCostUsd: 5.0,
+            monthlyUsedCostUsd: 1.5,
+            monthlyCapCostUsd: 30.0,
+            asOfIsoTimestamp: '2026-09-23T12:00:00.000Z',
+          },
+          busy: false,
+          error: null,
+        }}
+      />,
+    );
+    expect(html).toContain('dashboard-v2');
+    expect(html).toContain('按 role 分布');
+    expect(html).toContain('按 model 分布');
+    expect(html).toContain('缓存命中率');
+    expect(html).toContain('预算与熔断');
+    expect(html).toContain('data-scope="today"');
+  });
 });
 
 describe('§19 M5-15 — YOLO TTL 实时刷新（fake timers）', () => {
