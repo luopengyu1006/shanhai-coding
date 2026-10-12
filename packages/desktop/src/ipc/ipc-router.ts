@@ -18,6 +18,9 @@ import type {
   AllowScope,
   BudgetStatusResult,
   CacheHitSeriesResult,
+  EmbeddingConsentCheckResult,
+  EmbeddingConsentGrantResult,
+  EmbeddingConsentRevokeResult,
   EnqueueInput,
   MessageId,
   PermissionRule,
@@ -40,6 +43,15 @@ import type {
 import type { Guard } from '@shanhai/guard';
 import type { GlobalCostCap, RuntimePool, SessionHistoryService, TaskQueue } from '@shanhai/kernel';
 import type { TraceRepository, TraceSpanSummary, UsageRepositoryHandle } from '@shanhai/storage';
+// §19 M3-02 v2 / ADR-0060 — API embedding 用户同意（走 storage 包 consent-store）
+import {
+  type ConsentRecord,
+  EmbeddingConsentKind as EmbeddingConsentKindConst,
+  hasApiEmbeddingConsent,
+  readConsent,
+  revokeConsent,
+  writeConsent,
+} from '@shanhai/storage';
 
 export interface RouterSink {
   isConsumerHealthy(): boolean;
@@ -77,6 +89,10 @@ export interface RouterOptions {
   // §19 M4-11 / ADR-0054：可选 slashRegistry 句柄。注入后 shanhai.slash.invoke channel 路由可用
   //   （不注入时该 channel 返 E_NOT_READY，向后兼容）。
   slashRegistry?: import('@shanhai/plugins').SlashCommandRegistry;
+  // §19 M3-02 v2 / ADR-0060：可选 dataDir（consent.json 落盘目录）。
+  //   注入后 shanhai.embedding.consent.{check,grant,revoke} 3 条 channel 路由可用
+  //   （不注入时 3 条返 E_NOT_READY，向后兼容）。
+  dataDir?: string;
   sink?: RouterSink;
   onRateLimit?: (channel: string) => void;
   textBatchMs?: number;
@@ -172,6 +188,8 @@ export class IpcRouter {
   private readonly skillsLoader: import('@shanhai/plugins').SkillsLoaderRuntime | undefined;
   // §19 M4-11 / ADR-0054：可选 slashRegistry（Slash 命令 invoke）。注入后 shanhai.slash.invoke 路由可用
   private readonly slashRegistry: import('@shanhai/plugins').SlashCommandRegistry | undefined;
+  // §19 M3-02 v2 / ADR-0060：可选 dataDir（consent.json 落盘）。注入后 shanhai.embedding.consent.* 3 条 channel 路由可用
+  private readonly dataDir: string | undefined;
 
   // §19 M5-08：renderer 端 subscribe 登记；按 sessionId + subscriptionId 索引
   private readonly subsBySession = new Map<SessionId, Map<number, SessionSubscription>>();
@@ -200,6 +218,8 @@ export class IpcRouter {
     this.skillsLoader = opts.skillsLoader;
     // §19 M4-11 / ADR-0054
     this.slashRegistry = opts.slashRegistry;
+    // §19 M3-02 v2 / ADR-0060
+    this.dataDir = opts.dataDir;
     this.textBatchMs = opts.textBatchMs ?? TEXT_BATCH_MS_DEFAULT;
     this.progressBatchMs = opts.progressBatchMs ?? PROGRESS_BATCH_MS_DEFAULT;
     this.budgetMinIntervalMs = opts.budgetMinIntervalMs ?? BUDGET_MIN_INTERVAL_MS_DEFAULT;
@@ -252,7 +272,11 @@ export class IpcRouter {
       // §19 M4-11 / ADR-0054：Slash 命令路由（不需 pool）
       channel !== 'shanhai.slash.invoke' &&
       // §19 M3-01 / ADR-0056：channel 状态查询（直接读 runtime.channelStatus，不需 pool）
-      channel !== 'shanhai.capabilities.status';
+      channel !== 'shanhai.capabilities.status' &&
+      // §19 M3-02 v2 / ADR-0060：embedding consent 3 channel（直接读 dataDir/consent.json，不需 pool）
+      channel !== 'shanhai.embedding.consent.check' &&
+      channel !== 'shanhai.embedding.consent.grant' &&
+      channel !== 'shanhai.embedding.consent.revoke';
     if (needPool && !this.pool) {
       return {
         ok: false,
@@ -345,6 +369,13 @@ export class IpcRouter {
       // §19 M3-01 / ADR-0056：channel 状态（embedding / vector / semantic + 降级原因）
       case 'shanhai.capabilities.status':
         return this.handleCapabilitiesStatus();
+      // §19 M3-02 v2 / ADR-0060：API embedding 用户同意（check / grant / revoke）
+      case 'shanhai.embedding.consent.check':
+        return this.handleEmbeddingConsentCheck();
+      case 'shanhai.embedding.consent.grant':
+        return this.handleEmbeddingConsentGrant(envObj);
+      case 'shanhai.embedding.consent.revoke':
+        return this.handleEmbeddingConsentRevoke();
       default:
         return {
           ok: false,
@@ -1350,6 +1381,130 @@ export class IpcRouter {
         asOfIsoTimestamp: new Date().toISOString() as never,
       },
     };
+  }
+
+  // ───── §19 M3-02 v2 / ADR-0060：API embedding 用户同意 ─────
+  //
+  //   §15.5 / §0.10 守门：consent 落盘后由 desktop main.ts 经 IPC 暴露，
+  //   renderer 不得直接写文件系统。3 channel 全部走 storage/src/consent：
+  //     - check：读 `<dataDir>/embeddings/consent.json` 中 api-embedding 记录；
+  //       granted=true → 返 record；否则 record=NULL。
+  //     - grant：原子写 consent.json；caller 已显示 PrivacyConsentDialog。
+  //     - revoke：从 consent.json 删除 api-embedding key（用户主动关 API）。
+  //
+  //   未注入 dataDir 时 3 条 channel 返 E_NOT_READY（向后兼容；§3.2 分层）。
+
+  /** shanhai.embedding.consent.check：返回当前 api-embedding 同意状态 + record */
+  private handleEmbeddingConsentCheck(): {
+    ok: boolean;
+    result?: EmbeddingConsentCheckResult;
+    error?: { code: string; userMessage: string; retryable: boolean };
+  } {
+    if (!this.dataDir) {
+      return {
+        ok: false,
+        error: makeError('E_NOT_READY', 'consent store dataDir not bound', false),
+      };
+    }
+    try {
+      const file = readConsent(this.dataDir);
+      const rec = file.consents[EmbeddingConsentKindConst.API_EMBEDDING];
+      const granted = rec !== undefined && rec.granted === true;
+      return {
+        ok: true,
+        result: {
+          granted,
+          record: granted && rec ? rec : null,
+          asOfIsoTimestamp: new Date().toISOString() as never,
+        },
+      };
+    } catch (e) {
+      return {
+        ok: false,
+        error: makeError(
+          'E_INTERNAL',
+          `embedding.consent.check failed: ${(e as Error)?.message ?? String(e)}`,
+          false,
+        ),
+      };
+    }
+  }
+
+  /** shanhai.embedding.consent.grant：原子写 consent.json（caller = PrivacyConsentDialog onAgree） */
+  private handleEmbeddingConsentGrant(envObj: { params?: unknown }): {
+    ok: boolean;
+    result?: EmbeddingConsentGrantResult;
+    error?: { code: string; userMessage: string; retryable: boolean };
+  } {
+    if (!this.dataDir) {
+      return {
+        ok: false,
+        error: makeError('E_NOT_READY', 'consent store dataDir not bound', false),
+      };
+    }
+    const p = (envObj.params && typeof envObj.params === 'object' ? envObj.params : {}) as {
+      endpoint?: string | null;
+      purpose?: string | null;
+      grantedAt?: string;
+    };
+    const record: ConsentRecord = {
+      granted: true,
+      grantedAt: p.grantedAt ?? new Date().toISOString(),
+      endpoint: typeof p.endpoint === 'string' ? p.endpoint : null,
+      purpose: typeof p.purpose === 'string' ? p.purpose : null,
+    };
+    try {
+      writeConsent(this.dataDir, record);
+      // 触发 hasApiEmbeddingConsent 同步校验，避免 schema 漂移
+      const verified = hasApiEmbeddingConsent(this.dataDir);
+      if (!verified) {
+        return {
+          ok: false,
+          error: makeError(
+            'E_INTERNAL',
+            'embedding.consent.grant: post-write verification failed',
+            false,
+          ),
+        };
+      }
+      return { ok: true, result: { record } };
+    } catch (e) {
+      return {
+        ok: false,
+        error: makeError(
+          'E_INTERNAL',
+          `embedding.consent.grant failed: ${(e as Error)?.message ?? String(e)}`,
+          false,
+        ),
+      };
+    }
+  }
+
+  /** shanhai.embedding.consent.revoke：从 consent.json 删除 api-embedding key */
+  private handleEmbeddingConsentRevoke(): {
+    ok: boolean;
+    result?: EmbeddingConsentRevokeResult;
+    error?: { code: string; userMessage: string; retryable: boolean };
+  } {
+    if (!this.dataDir) {
+      return {
+        ok: false,
+        error: makeError('E_NOT_READY', 'consent store dataDir not bound', false),
+      };
+    }
+    try {
+      revokeConsent(this.dataDir);
+      return { ok: true, result: { revoked: true } };
+    } catch (e) {
+      return {
+        ok: false,
+        error: makeError(
+          'E_INTERNAL',
+          `embedding.consent.revoke failed: ${(e as Error)?.message ?? String(e)}`,
+          false,
+        ),
+      };
+    }
   }
 }
 

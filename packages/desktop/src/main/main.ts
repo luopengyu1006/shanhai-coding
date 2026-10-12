@@ -239,6 +239,8 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
     ...(skillsLoader ? { skillsLoader } : {}),
     // §19 M4-11 / ADR-0054：Slash 命令注册表（builtin 16 + skill extras）
     slashRegistry,
+    // §19 M3-02 v2 / ADR-0060：API embedding 用户同意路由依赖（dataDir 用于 consent.json 落盘）
+    dataDir: opts.dataDir,
     onRateLimit: (channel) => {
       console.warn(`[shanhai] ipc rate-limited: ${channel}`);
     },

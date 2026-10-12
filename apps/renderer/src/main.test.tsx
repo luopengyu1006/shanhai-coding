@@ -864,3 +864,173 @@ describe('§19 M5-15 — YOLO TTL 实时刷新（fake timers）', () => {
     expect(html).toContain('TTL 剩余 00:00:00');
   });
 });
+
+// §19 M3-02 v2 / ADR-0060 — PrivacyConsentDialog 装配（App 集成）
+//
+//   可见性判定（仅当 caller 注入 onAgreeEmbeddingConsent 时挂起，向后兼容）：
+//     visible = embeddingConsent?.granted=false && !dismissed
+//               && channelStatus.embeddingKind === 'api'
+describe('§19 M3-02 v2 / ADR-0060 — PrivacyConsentDialog 装配', () => {
+  const baseProps = {
+    sessions: [],
+    activeSessionId: null as string | null,
+    busy: false,
+    yolo: { visible: false, workspaceRoot: null, expiresAt: null, understoodRisks: [] as never[] },
+    dashboard: {
+      contextUsageRatio: 0,
+      cachedRatio: 0,
+      promptCost: 0,
+      completionCost: 0,
+      cachedCost: 0,
+      totalCost: 0,
+    },
+    messages: [],
+    tools: [],
+    pendingPermission: null,
+    onSend: () => undefined,
+    onInterrupt: () => undefined,
+    onDecidePermission: () => undefined,
+    onSelectSession: () => undefined,
+    onCreateSession: () => undefined,
+  };
+
+  it('向后兼容：未注入 onAgreeEmbeddingConsent → 不挂 dialog（即便其他条件都满足）', () => {
+    const html = renderToStaticMarkup(
+      <App
+        {...baseProps}
+        channelStatus={{
+          embeddingKind: 'api',
+          vectorKind: 'sqlite-vec',
+          semanticEnabled: true,
+          degraded: true,
+          reason: 'API embedding requires user consent',
+        }}
+        embeddingConsent={{
+          granted: false,
+          record: null,
+          busy: false,
+          error: null,
+          dismissed: false,
+        }}
+      />,
+    );
+    expect(html).not.toContain('data-testid="privacy-consent-dialog"');
+  });
+
+  it('挂起条件 1/3：embeddingKind != "api" → 不挂 dialog（即便 granted=false）', () => {
+    const html = renderToStaticMarkup(
+      <App
+        {...baseProps}
+        channelStatus={{
+          embeddingKind: 'local-onnx',
+          vectorKind: 'sqlite-vec',
+          semanticEnabled: true,
+          degraded: false,
+          reason: null,
+        }}
+        embeddingConsent={{
+          granted: false,
+          record: null,
+          busy: false,
+          error: null,
+          dismissed: false,
+        }}
+        onAgreeEmbeddingConsent={() => undefined}
+        onDeclineEmbeddingConsent={() => undefined}
+      />,
+    );
+    expect(html).not.toContain('data-testid="privacy-consent-dialog"');
+  });
+
+  it('挂起条件 2/3：granted=true → 不挂 dialog（即便 embeddingKind=api）', () => {
+    const html = renderToStaticMarkup(
+      <App
+        {...baseProps}
+        channelStatus={{
+          embeddingKind: 'api',
+          vectorKind: 'sqlite-vec',
+          semanticEnabled: true,
+          degraded: false,
+          reason: null,
+        }}
+        embeddingConsent={{
+          granted: true,
+          record: {
+            granted: true,
+            grantedAt: '2026-10-13T00:00:00.000Z',
+            endpoint: 'https://api.openai.com/v1/embeddings',
+            purpose: 'semantic-search',
+          },
+          busy: false,
+          error: null,
+          dismissed: false,
+        }}
+        onAgreeEmbeddingConsent={() => undefined}
+        onDeclineEmbeddingConsent={() => undefined}
+      />,
+    );
+    expect(html).not.toContain('data-testid="privacy-consent-dialog"');
+  });
+
+  it('挂起条件 3/3：dismissed=true → 不挂 dialog', () => {
+    const html = renderToStaticMarkup(
+      <App
+        {...baseProps}
+        channelStatus={{
+          embeddingKind: 'api',
+          vectorKind: 'sqlite-vec',
+          semanticEnabled: true,
+          degraded: true,
+          reason: 'API embedding requires user consent',
+        }}
+        embeddingConsent={{
+          granted: false,
+          record: null,
+          busy: false,
+          error: null,
+          dismissed: true,
+        }}
+        onAgreeEmbeddingConsent={() => undefined}
+        onDeclineEmbeddingConsent={() => undefined}
+      />,
+    );
+    expect(html).not.toContain('data-testid="privacy-consent-dialog"');
+  });
+
+  it('满足所有条件 → 挂 dialog + reason 透传 + 三按钮 + endpoint/purpose 透传', () => {
+    const html = renderToStaticMarkup(
+      <App
+        {...baseProps}
+        channelStatus={{
+          embeddingKind: 'api',
+          vectorKind: 'sqlite-vec',
+          semanticEnabled: true,
+          degraded: true,
+          reason: 'API embedding requires user consent',
+        }}
+        embeddingConsent={{
+          granted: false,
+          record: {
+            granted: false,
+            grantedAt: '',
+            endpoint: 'https://api.openai.com/v1/embeddings',
+            purpose: 'semantic-search',
+          },
+          busy: false,
+          error: null,
+          dismissed: false,
+        }}
+        onAgreeEmbeddingConsent={() => undefined}
+        onDeclineEmbeddingConsent={() => undefined}
+        onLearnMoreEmbeddingConsent={() => undefined}
+      />,
+    );
+    expect(html).toContain('data-testid="privacy-consent-dialog"');
+    expect(html).toContain('data-action="agree"');
+    expect(html).toContain('data-action="decline"');
+    expect(html).toContain('data-action="learn-more"');
+    expect(html).toContain('data-reason="API embedding requires user consent"');
+    expect(html).toContain('data-endpoint="https://api.openai.com/v1/embeddings"');
+    expect(html).toContain('data-purpose="semantic-search"');
+  });
+});

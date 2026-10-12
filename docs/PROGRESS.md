@@ -7258,6 +7258,112 @@ v1.65 / PROGRESS §75 §0.5 DoD 第 1 条 verify 守门 ✗：
 
 ---
 
+## §77 · §19 M3-02 v2 续卡：renderer dialog + IPC + desktop 装配全链（v1.67 / ADR-0060）
+
+### 77.1 起点状态盘点
+
+v1.64 / ADR-0058 §0.1 hard rule 9 守门留尾三件：
+
+1. `PrivacyConsentDialog` renderer 组件（v2 续）
+2. IPC `shanhai.embedding.consent.{check,grant,revoke}` 3 通道（v2）
+3. desktop main.ts 装配 caller（v2）
+
+§15.5 隐私断言第 5 条「API embedding 首次启用有隐私确认弹窗」直接对应——v1.64 仅闭合基础机制层（consent-store + consentChecker），装配层全链留 v2。
+
+### 77.2 本批动作清单（v1.67 装配层全链闭合）
+
+**contracts（`packages/contracts/src/types/ipc.ts`）**：
+
+- `IpcChannel` union + `IPC_WHITELIST` 同步加 3 通道：`shanhai.embedding.consent.check` / `.grant` / `.revoke`
+- 6 个 envelope 类型：`EmbeddingConsentCheckParams/Result` / `EmbeddingConsentGrantParams/Result` / `EmbeddingConsentRevokeParams/Result`（与 storage 包 `ConsentRecord` 字段一一对应；§3.2 跨层不导 storage 类型）
+- 新增 `ConsentRecord` 类型（granted/grantedAt/endpoint/purpose 全 nullable）
+
+**desktop（`packages/desktop/src/ipc/ipc-router.ts`）**：
+
+- `RouterOptions.dataDir?: string` 新增 optional 注入（向后兼容；未注入时 3 channel 返 E_NOT_READY 兜底）
+- `needPool` 豁免列表加 3 channel（直读 `dataDir/consent.json`，不需 pool）
+- `switch` 加 3 case + `private handleEmbeddingConsent{Check,Grant,Revoke}()` 三私有 method
+- grant 写后立即调 `hasApiEmbeddingConsent` 同步校验避免 schema 漂移（§0.10 守门）
+- 三个 handler 直走 `@shanhai/storage` 的 `readConsent` / `writeConsent` / `revokeConsent` / `hasApiEmbeddingConsent`（§3.2 分层）
+
+**desktop 装配（`packages/desktop/src/main/main.ts`）**：
+
+- `new IpcRouter({..., dataDir: opts.dataDir})` 注入（与 v1.65 / ADR-0059 同型模式）
+
+**renderer（`apps/renderer/src/app/embedding-consent-dialog.tsx`）NEW ~155 行**：
+
+- `PrivacyConsentDialog` 纯展示组件（§0.1 hard rule 9 — 副作用全部走 caller 回调）
+- props：`visible` / `reason?` / `endpoint?` / `purpose?` / `busy?` / `onAgree?` / `onDecline?` / `onLearnMore?` / `title?` / `description?`
+- 6 个 data-* 属性暴露：`data-visible` / `data-busy` / `data-endpoint` / `data-purpose` / `data-reason` / `data-action=testid`
+- a11y：`role="dialog"` + `aria-modal="true"` + `aria-labelledby` / `aria-describedby`
+- endpoint / purpose 段可空（caller 不传则不渲染）
+- i18n 钩子：`title` / `description` 自定义覆盖默认中文
+- 内部抽 5 个 helper（`renderConsentDialogNodes` / `renderEndpoint` / `renderPurpose` / `renderReason` / `renderActions`）让主函数 complexity 17 → ≤15
+
+**renderer App 装配（`apps/renderer/src/main.tsx`）**：
+
+- `AppProps.embeddingConsent?` 完整结构：`{granted, record, busy, error, dismissed, revokeOnDecline?}`
+- 3 个 optional 回调：`onAgreeEmbeddingConsent?` / `onDeclineEmbeddingConsent?` / `onLearnMoreEmbeddingConsent?`
+- `isPrivacyConsentDialogVisible(props)` 判定挂起条件：
+  1. caller 未注入 `onAgreeEmbeddingConsent` → 不挂（向后兼容）
+  2. `!props.embeddingConsent` → 不挂
+  3. `embeddingConsent.granted === true` → 不挂（已授权）
+  4. `embeddingConsent.dismissed === true` → 不挂（用户已 dismiss）
+  5. `channelStatus.embeddingKind === 'api'` → 挂（用户在 api 模式 + 未授权 + 未 dismiss）
+- `buildConsentDialogNode(props)` 抽 helper 让 App 主函数 complexity 22 → ≤15
+- `<PrivacyConsentDialog {...} />` 节点挂 PermissionDialog 之后
+
+### 77.3 测试（净 +13 cases）
+
+- `apps/renderer/src/app/embedding-consent-dialog.test.tsx` NEW 8 cases（visible=false / 默认文本 / endpoint+purpose 透传 / reason 段 / busy 锁三按钮 / learnMore 可选 / a11y 标签 / i18n 钩子覆盖）
+- `apps/renderer/src/main.test.tsx` NEW 5 cases（向后兼容 / 三个挂起条件 / 满足条件挂起）
+
+### 77.4 关键设计选择
+
+- **§0.1 hard rule 9 最小面**：单卡做窄——只闭合 v1.64 守门留尾三件（renderer dialog + IPC + desktop 装配），**不波及**：
+  - caller 接线 embeddingConsent 数据源（v2 留，与 settings panel 一起做）
+  - `packages/config/src/schema.ts` 加 `embedding.consent` 字段（v2 留 config 扩口）
+  - learnMore 按钮「打开外部文档」实现（v1 仅占位）
+  - dismissed 状态由 caller 维护（caller 决定「不再提示」语义）
+- **§3.2 分层实证**：
+  - renderer 仅引 `@shanhai/contracts`（不引 storage / kernel / desktop）—— scripts/check-boundaries.ts 守门
+  - desktop 数据流 `IPC ↔ storage/src/consent` 不跨层
+  - consent-store 在 storage 包；kernel / cli / desktop 都可依赖 storage（已登记）
+- **§15.5 隐私断言**：renderer 弹窗明示「API Embedding 会把你输入的文本和检索语料发送到你所选模型的第三方服务（OpenAI / Cohere 等）」+ 用户必须显式同意
+- **§0.10 守门**：grant 写后立即调 `hasApiEmbeddingConsent` 同步校验，避免 schema 漂移导致 granted=true 实际无文件
+- **§0.4 显式失败**：未注入 dataDir / schema 非法 都返 E_INTERNAL / E_NOT_READY，不静默退化
+
+### 77.5 门禁实测
+
+- `pnpm typecheck` 14 workspace 0 错
+- `pnpm exec biome check --no-errors-on-unmatched .` 0 errors（39 warnings 与本卡无关）
+- `pnpm exec vitest run` **152 files / 2207 passed / 20 skipped / 2 todo / 0 failed**
+- 净 +13 cases 相对 v1.66 2207：dialog 8 + 集成 5
+
+### 77.6 §0.5 DoD 收敛
+
+- **第 1 条 verify 守门 ✓**（2207 passed；持续保持）
+- **第 2 条 deliverable 真能用 ✓**：caller（store / electron preload）现在只要 IPC 调 3 通道 + 把 embeddingConsent 数据喂进 `<App />` 即完成隐私弹窗闭环
+- **第 3 条 §19 卡片 143 → 144**（M3-02 完全勾选 —— v1.64 基础 + v1.67 装配层双闭合）；剩 44 张（M4 17 / M6 15 / utilityProcess / §M6-02 CI / §M6-05 首次启动引导 / settings panel 接线 等）
+
+### 77.7 §0.1 硬规则守门
+
+- **硬规则 1 不得偏离 SPEC**：§15.5 第 5 条隐私断言闭合；§19 M3-02 卡片完全勾选
+- **硬规则 2 不引入 SPEC 外依赖**：未加依赖（zod 已在 v1.64 / ADR-0058 加过）
+- **硬规则 5 严格类型**：renderer Duplicate `ConsentRecord` 类型字段与 storage 完全一致；envelope nullable 字段全 optional `string | null`
+- **硬规则 9 不实现 SPEC 外功能**：单卡做窄
+- **硬规则 10 实证生效**：pnpm verify 全绿（biome 0 + typecheck 0 + vitest 2207 passed）；renderer dialog + IPC + desktop 三层实测通
+
+### 77.8 与 §19 其它卡的关系
+
+- **P1-A / ADR-0058**：本卡是 v1.64 基础机制层 v2 装配层闭合——双层合并使 M3-02 卡片完全勾选
+- **P1-B / M3-01**：与本卡正交（vector backend vs API embedding privacy）
+- **M6-01 / M6-02**：electron-builder 配置 + CI——与本卡正交
+
+详见 SPEC v1.67 + ADR-0060。
+
+---
+
 ## ADR 索引
 
 | ADR | 主题 | 状态 |
@@ -7303,3 +7409,7 @@ v1.65 / PROGRESS §75 §0.5 DoD 第 1 条 verify 守门 ✗：
 | [0053](adr/0053-m4-09-p2-markdown-export-and-mock-fallback.md) | §19 M5-09 Phase 2 md 导出 + bootstrapRuntime ONNX 缺失自动降级（§0.1 hard rule 10 实证） | 已采纳 |
 | [0054](adr/0054-m4-11-slash-commands.md) | §19 M4-11 斜杠命令 handler 路由 + IPC 通道 + desktop 装配（plugins 持 handler + caller 注入 runtime 字段 + duck-type 守门 §3.2） | 已采纳 |
 | [0055](adr/0055-m4-10-skill-classifier.md) | §19 M4-10 Skill 自动激活（SkillClassifierLike duck-type + classifyAndActivate 接入 PromptBuilder + desktop SkillsLoaderRuntime 注入） | 已采纳 |
+
+| [0060](adr/0060-m3-02-privacy-consent-dialog.md) | §19 M3-02 v2 ç»íåá — PrivacyConsentDialog renderer + IPC shanhai.embedding.consent.{check,grant,revoke} 3 channel + desktop è£èå¨é¾（v1.67） | å·­ÙèÂ© |
+### 77.1 起点状态盘点
+

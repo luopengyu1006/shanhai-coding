@@ -2,6 +2,10 @@ import { type ReactNode, useEffect, useState } from 'react';
 import { type ChannelStatus, ChannelStatusBar } from './app/channel-status.tsx';
 import { DashboardV2 } from './app/dashboard-v2.tsx';
 import {
+  type EmbeddingConsentRecord,
+  PrivacyConsentDialog,
+} from './app/embedding-consent-dialog.tsx';
+import {
   ChatMessage,
   Dashboard,
   InputBox,
@@ -266,6 +270,22 @@ export interface AppProps {
   // §19 M3-01 / ADR-0056：channel 状态（embedding / vector / semantic + 降级原因）
   //   缺省 / undefined = caller 没接 IPC，不渲染状态条（向后兼容）。
   channelStatus?: ChannelStatus | null;
+  // §19 M3-02 v2 / ADR-0060：API embedding 用户同意状态（caller 负责 invoke
+  //   shanhai.embedding.consent.{check,grant,revoke}；全部 optional —— 不接 consent
+  //   store 的 caller 不传也不挂 dialog，向后兼容）
+  embeddingConsent?: {
+    granted: boolean;
+    record: EmbeddingConsentRecord | null;
+    busy: boolean;
+    error: string | null;
+    /** caller 显式标记 dialog 关闭（用户点 decline / 同意成功后） */
+    dismissed: boolean;
+    /** 用户取消后是否要主动关 API embedding（false = 仅 dismiss，下次启动仍弹） */
+    revokeOnDecline?: boolean;
+  } | null;
+  onAgreeEmbeddingConsent?(): void;
+  onDeclineEmbeddingConsent?(): void;
+  onLearnMoreEmbeddingConsent?(): void;
 }
 
 /**
@@ -449,6 +469,41 @@ function buildSkillsCatalogPanelProps(props: AppProps) {
   };
 }
 
+// §19 M3-02 v2 / ADR-0060：PrivacyConsentDialog 可见性判定
+//   挂起条件（caller 已提供 onAgreeEmbeddingConsent 才挂；向后兼容）：
+//     1) channelStatus.embeddingKind === 'api'（说明用户切换到 API 后端）
+//     2) embeddingConsent.granted === false（未授权）
+//     3) !dismissed（用户未显式 dismiss）
+//   reason 从 channelStatus.reason 拿（runtime 已暴露「API embedding requires user consent」）
+function isPrivacyConsentDialogVisible(props: AppProps): boolean {
+  if (typeof props.onAgreeEmbeddingConsent !== 'function') return false;
+  if (!props.embeddingConsent) return false;
+  if (props.embeddingConsent.granted) return false;
+  if (props.embeddingConsent.dismissed) return false;
+  return props.channelStatus?.embeddingKind === 'api';
+}
+
+// §19 M3-02 v2 / ADR-0060：抽 PrivacyConsentDialog 装配节点以让 App 主函数 complexity ≤ 15
+function buildConsentDialogNode(props: AppProps): ReactNode {
+  if (!isPrivacyConsentDialogVisible(props)) return null;
+  const consentRecord = props.embeddingConsent?.record ?? null;
+  const consentReason = props.channelStatus?.reason ?? null;
+  return (
+    <PrivacyConsentDialog
+      visible
+      reason={consentReason}
+      endpoint={consentRecord?.endpoint ?? null}
+      purpose={consentRecord?.purpose ?? null}
+      busy={props.embeddingConsent?.busy === true}
+      {...(props.onAgreeEmbeddingConsent ? { onAgree: props.onAgreeEmbeddingConsent } : {})}
+      {...(props.onDeclineEmbeddingConsent ? { onDecline: props.onDeclineEmbeddingConsent } : {})}
+      {...(props.onLearnMoreEmbeddingConsent
+        ? { onLearnMore: props.onLearnMoreEmbeddingConsent }
+        : {})}
+    />
+  );
+}
+
 export function App(props: AppProps): ReactNode {
   const visibleMessages = selectVisibleMessages(props);
   const taskPanelProps = buildTaskPanelProps(props);
@@ -541,6 +596,8 @@ export function App(props: AppProps): ReactNode {
         {...(props.pendingPermission?.command ? { command: props.pendingPermission.command } : {})}
         onDecide={props.onDecidePermission}
       />
+      {/* §19 M3-02 v2 / ADR-0060：API embedding 用户同意弹窗（用户切换到 api 后端且未授权时挂起） */}
+      {buildConsentDialogNode(props)}
     </div>
   );
 }

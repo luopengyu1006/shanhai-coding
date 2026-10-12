@@ -54,7 +54,11 @@ export type IpcChannel =
   // §19 M4-11 / ADR-0054 — Slash 命令路由：invoke 内置 / 技能斜杠命令
   | 'shanhai.slash.invoke'
   // §19 M3-01 / ADR-0056 — Channel 状态查询：embedding / vector / semantic 实际启用 + 降级原因
-  | 'shanhai.capabilities.status';
+  | 'shanhai.capabilities.status'
+  // §19 M3-02 v2 / ADR-0060 — API embedding 用户同意（check / grant / revoke）
+  | 'shanhai.embedding.consent.check'
+  | 'shanhai.embedding.consent.grant'
+  | 'shanhai.embedding.consent.revoke';
 
 export interface IpcRequestEnvelope<TParams = unknown> {
   channel: IpcChannel;
@@ -471,6 +475,10 @@ export const IPC_WHITELIST: readonly IpcChannel[] = [
   'shanhai.slash.invoke',
   // §19 M3-01 / ADR-0056
   'shanhai.capabilities.status',
+  // §19 M3-02 v2 / ADR-0060 — API embedding 用户同意
+  'shanhai.embedding.consent.check',
+  'shanhai.embedding.consent.grant',
+  'shanhai.embedding.consent.revoke',
 ];
 
 // ───── §19 M5-17 / ADR-0051 Trace 浏览器 IPC envelope ─────────────────────
@@ -579,4 +587,56 @@ export interface CapabilitiesStatusResult {
   status: ChannelStatus;
   /** 采集时间（ISO），renderer 缓存判断用 */
   asOfIsoTimestamp: IsoTimestamp;
+}
+
+// §19 M3-02 v2 / ADR-0060 — API embedding 用户同意 IPC envelope
+//
+//   §15.5 / §0.10 守门：consent 落盘后仍由 desktop main.ts 经 IPC 暴露，
+//   renderer 不得直接写文件系统。ConsentRecord 协议与 storage/consent
+//   包 ConsentRecord 字段一一对应（endpoint / purpose / grantedAt 都是 nullable）。
+//
+//   - check: 启动 / 进入 chat 时拉一次（cached at asOfIsoTimestamp）
+//   - grant: 用户在 PrivacyConsentDialog 点击「同意」
+//   - revoke: 用户在 Settings / 命令面板主动撤销（关 API embedding）
+export interface EmbeddingConsentCheckParams {
+  // 预留：未来 v2 支持按 workspace / profileId 分桶
+  workspaceId?: string | null;
+}
+
+export interface EmbeddingConsentCheckResult {
+  granted: boolean;
+  /** 已落盘的 record；未授权时为 null */
+  record: ConsentRecord | null;
+  asOfIsoTimestamp: IsoTimestamp;
+}
+
+export interface EmbeddingConsentGrantParams {
+  endpoint: string | null;
+  purpose: string | null;
+  /** 显式 ISO timestamp；缺省 = main.ts 内 now() */
+  grantedAt?: IsoTimestamp;
+}
+
+export interface EmbeddingConsentGrantResult {
+  record: ConsentRecord;
+}
+
+export interface EmbeddingConsentRevokeParams {
+  // 预留：未来 v2 支持按 workspace 撤销（多 workspace 隔离）
+  workspaceId?: string | null;
+}
+
+export interface EmbeddingConsentRevokeResult {
+  revoked: true;
+}
+
+/**
+ * 与 storage/src/consent/consent-store.ts ConsentRecord 字段一一对应。
+ * 这里 duplicate 类型，避免 renderer 跨层依赖 storage（§3.2）。
+ */
+export interface ConsentRecord {
+  granted: boolean;
+  grantedAt: string;
+  endpoint: string | null;
+  purpose: string | null;
 }
