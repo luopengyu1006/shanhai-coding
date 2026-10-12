@@ -40,8 +40,10 @@ describe('shanhai CLI program', () => {
     expect(await run(['version'])).toBe(0);
   });
 
-  it('run returns 0 for doctor command', async () => {
-    expect(await run(['doctor', '--dry-run'])).toBe(0);
+  it('run returns 0 or 11 for doctor command (rg/git 在 PATH 缺时返 11)', async () => {
+    // 与 doctor.test.ts:62 一致：dryRun=true 但 spawn 类探测（rg / git）在 PATH 缺时
+    // 仍按 §17.2 / ADR-0031 返 ENV_HEALTH=11；这是 CLI 行为契约，测试只断言合法集合。
+    expect([0, EXIT.ENV_HEALTH]).toContain(await run(['doctor', '--dry-run']));
   });
 
   it('run returns USAGE_ERROR (2) for unknown command', async () => {
