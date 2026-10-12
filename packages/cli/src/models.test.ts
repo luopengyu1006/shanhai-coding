@@ -73,7 +73,7 @@ describe('shanhai models 子命令（§17.1 / §19 M5-13）', () => {
     rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it('models list 输出 profiles + count + activeProfile', async () => {
+  it('models list 输出 profiles + count + activeProfile', { timeout: 30_000 }, async () => {
     // 捕获 stdout
     const writes: string[] = [];
     const origWrite = process.stdout.write.bind(process.stdout);

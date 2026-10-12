@@ -179,7 +179,9 @@ describe('M5-19 status 命令 costCap 字段', () => {
     rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it('profile 未设 cap → status.costCap=null（不显示 cost 字段）', async () => {
+  it('profile 未设 cap → status.costCap=null（不显示 cost 字段）', {
+    timeout: 30_000,
+  }, async () => {
     const { run } = await import('./program.ts');
     const writes: string[] = [];
     const origWrite = process.stdout.write.bind(process.stdout);
@@ -198,7 +200,9 @@ describe('M5-19 status 命令 costCap 字段', () => {
     }
   });
 
-  it('profile 设 cap=50 + db 不存在 → status.costCap.daily.capUsd=50, usedUsd=0, remainingUsd=50', async () => {
+  it('profile 设 cap=50 + db 不存在 → status.costCap.daily.capUsd=50, usedUsd=0, remainingUsd=50', {
+    timeout: 30_000,
+  }, async () => {
     const { defaultProfile, saveConfig, setActiveProfile, upsertProfile } = await import(
       './config.ts'
     );

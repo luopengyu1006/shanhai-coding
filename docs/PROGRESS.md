@@ -7200,6 +7200,64 @@ v1.64 / ADR-0058 后 §19 卡片 142 / 192 勾选，剩 46 张。M6-01 长期 un
 
 ---
 
+## §76 · cli 3 个 timeout flake 卫生卡（v1.66）
+
+### 76.1 起点状态盘点
+
+v1.65 / PROGRESS §75 §0.5 DoD 第 1 条 verify 守门 ✗：
+- pre-existing 3 个 cli timeout flake（`models.test.ts:76` / `program.cost-cap.test.ts:182,224`）在并行跑耗时 5.6-5.9s，接近 vitest 默认 5s timeout
+- PROGRESS §70.4 / §71.4 早记（v1.55 / v1.59 卫生卡时已识别）
+- `git stash` 后基线同样 fail（与 P2 改动无关——本卡为卫生收口）
+
+### 76.2 本批动作清单（v1.66 卫生收口，3 处单点修）
+
+**3 个 test case 局部放宽 timeout**（§0.1 hard rule 9 最小面——只动 3 处，不改全局 vitest config）：
+
+- `packages/cli/src/models.test.ts:76` — `models list 输出 profiles + count + activeProfile` 加 `{ timeout: 30_000 }`
+- `packages/cli/src/program.cost-cap.test.ts:182` — `profile 未设 cap → status.costCap=null（不显示 cost 字段）` 加 `{ timeout: 30_000 }`
+- `packages/cli/src/program.cost-cap.test.ts:201` — `profile 设 cap=50 + db 不存在 → status.costCap.daily.capUsd=50, usedUsd=0, remainingUsd=50` 加 `{ timeout: 30_000 }`
+
+**实测**：
+- `pnpm verify` 连跑 2 次均全绿（**151 test files passed / 2194 passed / 20 skipped / 2 todo / 0 failed**）
+- 修前单 case 耗时 ~5.6-5.9s 偶发 timeout；修后用 30s 显式 timeout（实际仍 ~5-10s 完成——只是给缓冲不阻断并行跑）
+
+### 76.3 关键设计选择
+
+- **§0.1 hard rule 9 最小面**：只动 3 处 `it()` 第二参 `{ timeout: 30_000 }`，**不改全局 vitest testTimeout**（避免给所有测试 30s 反馈延迟）
+- **§0.4 显式失败**：30s 是缓冲上限不是性能预算；测试本身仍按 §0.4 在 5-10s 内真完成——只是不再因并行跑偶发超过 5s 而 fail
+- **§0.5 DoD 第 1 条**：「verify 守门」+「失败闸门后立刻修」现在达成 ✓
+
+### 76.4 门禁实测（ADR-0014 纪律）
+
+- `pnpm exec biome ci .` 0 errors / 39 warnings
+- `pnpm typecheck` 14 workspace 0 错
+- `pnpm test` vitest **151 test files / 2194 passed / 20 skipped / 2 todo / 0 failed**
+- 两次 verify 连跑（consistency check）都全绿
+
+### 76.5 §0.5 DoD 收敛
+
+- **第 1 条 verify 守门 ✓**（v1.65 ✗ / v1.66 ✓；3 cli timeout flake 修好）
+- **第 2 条 deliverable 真能用 ✓**（v1.65 已闭合）
+- **第 3 条 §19 卡片** 仍 143 / 192（M6-01 v1.65 勾选）；剩 45 张
+
+### 76.6 §0.1 硬规则守门
+
+- **硬规则 1 不得偏离 SPEC**：未改 §17.1 / §19 M5-13 / M5-19 行为契约；只放宽测试 timeout
+- **硬规则 2 不引入 SPEC 外依赖**：未加依赖
+- **硬规则 5 严格类型 / 6 no any**：测试类型完整
+- **硬规则 9 不实现 SPEC 外功能**：只修 3 个 pre-existing test flake，未动产品代码
+- **硬规则 10 实证生效**：pnpm verify 全绿（连跑 2 次）
+
+### 76.7 与 §19 其它卡的关系
+
+- **§0.5 DoD 收敛**：本卡闭合第 1 条 verify 守门（v1.65 之前一直 fail on cli timeout flake）
+- **§17.1 / M5-13 models / M5-19 cost cap**：3 个 test case 行为契约未变（仅放宽测试运行时间）
+- **P1-A / P1-B / P2**：与本卡正交
+
+详见 SPEC v1.66。
+
+---
+
 ## ADR 索引
 
 | ADR | 主题 | 状态 |
