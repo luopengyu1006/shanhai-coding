@@ -26,6 +26,7 @@ import {
   TaskPanel,
   type TaskRunView,
 } from './app/task-panel.tsx';
+import { type SpanDetailView, type SpanView, TracePanel } from './app/trace.tsx';
 
 export interface YoloRiskItem {
   key: string;
@@ -233,6 +234,18 @@ export interface AppProps {
   };
   onRefreshDashboardV2?(): void;
   onChangeDashboardV2Scope?(scope: 'today' | 'month' | 'all'): void;
+  // §19 M5-17 / ADR-0051：Trace 浏览器（caller 负责 invoke IPC shanhai.trace.query / get；
+  //   全部 optional —— 不接 trace store 的 caller 不传也能渲染（向后兼容））
+  traceRunId?: string;
+  traceSpans?: readonly SpanView[];
+  traceDetail?: SpanDetailView;
+  traceSelectedSpanId?: string | null;
+  traceBusy?: boolean;
+  traceError?: string | null;
+  onTraceRunIdChange?(value: string): void;
+  onRefreshTrace?(): void;
+  onSelectTraceSpan?(id: string | null): void;
+  onCloseTraceDetail?(): void;
 }
 
 /**
@@ -382,12 +395,30 @@ function buildSessionHistoryPanelProps(props: AppProps) {
   };
 }
 
+// §19 M5-17 / ADR-0051：Trace 面板 props 构造（同 TaskPanel / PermissionRulesPanel / SessionHistoryPanel 范式）
+function buildTracePanelProps(props: AppProps) {
+  return {
+    visible: props.onRefreshTrace !== undefined,
+    runId: props.traceRunId ?? '',
+    spans: props.traceSpans ?? ([] as readonly SpanView[]),
+    detail: (props.traceDetail ?? { span: null }) as SpanDetailView,
+    selectedSpanId: props.traceSelectedSpanId ?? null,
+    busy: props.traceBusy ?? false,
+    error: props.traceError ?? null,
+    onRunIdChange: (value: string) => props.onTraceRunIdChange?.(value),
+    onRefresh: () => props.onRefreshTrace?.(),
+    onSelectSpan: (id: string | null) => props.onSelectTraceSpan?.(id),
+    onCloseDetail: () => props.onCloseTraceDetail?.(),
+  };
+}
+
 export function App(props: AppProps): ReactNode {
   const visibleMessages = selectVisibleMessages(props);
   const taskPanelProps = buildTaskPanelProps(props);
   const permissionPanelProps = buildPermissionRulesPanelProps(props);
   const historyPanelProps = buildSessionHistoryPanelProps(props);
   const dashboardV2Node = buildDashboardV2Node(props);
+  const tracePanelProps = buildTracePanelProps(props);
   return (
     <div className="shanhai-app" data-theme="system">
       {/* §19 M5-15 — YOLO 完整面板（TTL 实时刷新）；不可见时不渲染 */}
@@ -424,6 +455,8 @@ export function App(props: AppProps): ReactNode {
         <PermissionRulesPanel {...permissionPanelProps} />
         {/* §19 M5-09 / ADR-0046：会话历史管理面板（visible = onExportHistorySession !== undefined） */}
         <SessionHistoryPanel {...historyPanelProps} />
+        {/* §19 M5-17 / ADR-0051：Trace 浏览器（visible = onRefreshTrace !== undefined） */}
+        <TracePanel {...tracePanelProps} />
         {/* §19 M5-18 / ADR-0048：仪表盘 v2（visible = onRefreshDashboardV2 !== undefined；向后兼容） */}
         {dashboardV2Node}
         <main>

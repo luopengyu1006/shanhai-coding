@@ -25,15 +25,18 @@ import type {
   RunId,
   ScheduledTask,
   SessionId,
+  SpanView,
   TaskId,
   TaskRun,
   ToolCallId,
+  TraceGetResult,
+  TraceListResult,
   UsageByModelResult,
   UsageByRoleResult,
 } from '@shanhai/contracts';
 import type { Guard } from '@shanhai/guard';
 import type { GlobalCostCap, RuntimePool, SessionHistoryService, TaskQueue } from '@shanhai/kernel';
-import type { UsageRepositoryHandle } from '@shanhai/storage';
+import type { TraceRepository, TraceSpanSummary, UsageRepositoryHandle } from '@shanhai/storage';
 
 export interface RouterSink {
   isConsumerHealthy(): boolean;
@@ -62,6 +65,9 @@ export interface RouterOptions {
   // §19 M5-18 / ADR-0048：可选 globalCostCap。注入后 shanhai.usage.budgetStatus channel 路由可用
   //   （不注入时该 channel 返 E_NOT_READY，向后兼容）。
   globalCostCap?: GlobalCostCap;
+  // §19 M5-17 / ADR-0051：可选 trace 句柄。注入后 shanhai.trace.{query,get} 2 channel 路由可用
+  //   （不注入时 2 条返 E_NOT_READY，向后兼容）。
+  traceRepository?: TraceRepository;
   sink?: RouterSink;
   onRateLimit?: (channel: string) => void;
   textBatchMs?: number;
@@ -150,6 +156,8 @@ export class IpcRouter {
   private readonly usage: UsageRepositoryHandle | undefined;
   // §19 M5-18 / ADR-0048：可选 globalCostCap（仪表盘 v2 预算条）。注入后 budgetStatus 路由可用
   private readonly globalCostCap: GlobalCostCap | undefined;
+  // §19 M5-17 / ADR-0051：可选 trace 句柄（Trace 浏览器）。注入后 shanhai.trace.* 2 条 channel 路由可用
+  private readonly traceRepository: TraceRepository | undefined;
 
   // §19 M5-08：renderer 端 subscribe 登记；按 sessionId + subscriptionId 索引
   private readonly subsBySession = new Map<SessionId, Map<number, SessionSubscription>>();
@@ -172,6 +180,8 @@ export class IpcRouter {
     this.history = opts.history;
     this.usage = opts.usage;
     this.globalCostCap = opts.globalCostCap;
+    // §19 M5-17 / ADR-0051
+    this.traceRepository = opts.traceRepository;
     this.textBatchMs = opts.textBatchMs ?? TEXT_BATCH_MS_DEFAULT;
     this.progressBatchMs = opts.progressBatchMs ?? PROGRESS_BATCH_MS_DEFAULT;
     this.budgetMinIntervalMs = opts.budgetMinIntervalMs ?? BUDGET_MIN_INTERVAL_MS_DEFAULT;
@@ -213,7 +223,10 @@ export class IpcRouter {
       channel !== 'shanhai.usage.byRole' &&
       channel !== 'shanhai.usage.byModel' &&
       channel !== 'shanhai.usage.cacheHitSeries' &&
-      channel !== 'shanhai.usage.budgetStatus';
+      channel !== 'shanhai.usage.budgetStatus' &&
+      // §19 M5-17：trace 浏览器（trace.*）→ 需 traceRepository，不需 pool
+      channel !== 'shanhai.trace.query' &&
+      channel !== 'shanhai.trace.get';
     if (needPool && !this.pool) {
       return {
         ok: false,
@@ -288,6 +301,11 @@ export class IpcRouter {
         return this.handleUsageCacheHitSeries(envObj);
       case 'shanhai.usage.budgetStatus':
         return this.handleUsageBudgetStatus();
+      // §19 M5-17 / ADR-0051：Trace 浏览器 2 channel
+      case 'shanhai.trace.query':
+        return this.handleTraceQuery(envObj);
+      case 'shanhai.trace.get':
+        return this.handleTraceGet(envObj);
       default:
         return {
           ok: false,
@@ -1026,6 +1044,94 @@ export class IpcRouter {
       asOfIsoTimestamp: now.toISOString(),
     };
     return { ok: true, result: { status: view } satisfies BudgetStatusResult };
+  }
+
+  // ─── §19 M5-17 / ADR-0051 Trace 浏览器 ────────────────────────────────────
+
+  /** shanhai.trace.query：按 runId / sessionId / traceId 拉 span 列表 */
+  private handleTraceQuery(envObj: { params?: unknown }): unknown {
+    if (!this.traceRepository) {
+      return {
+        ok: false,
+        error: makeError(
+          'E_NOT_READY',
+          'traceRepository not bound (required for trace.query)',
+          false,
+        ),
+      };
+    }
+    const params = (envObj.params && typeof envObj.params === 'object' ? envObj.params : {}) as {
+      runId?: string;
+      sessionId?: string;
+      traceId?: string;
+      limit?: number;
+    };
+    // biome-ignore lint/suspicious/noImplicitAnyLet: params.runId/traceId 三路 switch（run / trace / 错）
+    let spans: TraceSpanSummary[];
+    if (params.runId) {
+      spans = this.traceRepository.queryByRun(params.runId as RunId, {
+        ...(params.limit ? { limit: params.limit } : {}),
+        ...(params.sessionId ? { sessionId: params.sessionId as SessionId } : {}),
+      });
+    } else if (params.traceId) {
+      spans = this.traceRepository.queryByTraceId(params.traceId, {
+        ...(params.limit ? { limit: params.limit } : {}),
+      });
+    } else {
+      return {
+        ok: false,
+        error: makeError('E_BAD_REQUEST', 'trace.query requires runId or traceId', false),
+      };
+    }
+    // §15.2 §3841 隐私：list 不返 attrs/events（仅元数据），符合视图层 SpanView
+    const limit = Math.min(Math.max(params.limit ?? 500, 1), 5000);
+    const views: SpanView[] = spans.map((s) => ({
+      id: s.id,
+      parentId: s.parentId,
+      // §12.1 列允许 NULL（旧 schema 兼容），但 §15.2 §3817 字面 traceId 必填：
+      //   null → fallback span.id（顶层 span 的常规情况）
+      traceId: s.traceId ?? s.id,
+      name: s.name,
+      kind: s.kind,
+      startedAt: s.startedAt,
+      durationMs: s.durationMs,
+      status: s.status,
+      tokens: null, // §15.2 §3841 列表不含 tokens（避免泄露 cost 字段）
+      costUsd: null,
+      sessionId: s.sessionId,
+      runId: s.runId,
+    }));
+    const result: TraceListResult = {
+      spans: views,
+      truncated: spans.length >= limit,
+    };
+    return { ok: true, result };
+  }
+
+  /** shanhai.trace.get：按 id 拉单条 span 完整（含 attrs / events / tokens） */
+  private handleTraceGet(envObj: { params?: unknown }): unknown {
+    if (!this.traceRepository) {
+      return {
+        ok: false,
+        error: makeError(
+          'E_NOT_READY',
+          'traceRepository not bound (required for trace.get)',
+          false,
+        ),
+      };
+    }
+    const params = (envObj.params && typeof envObj.params === 'object' ? envObj.params : {}) as {
+      id?: string;
+    };
+    if (!params.id) {
+      return {
+        ok: false,
+        error: makeError('E_BAD_REQUEST', 'trace.get requires id', false),
+      };
+    }
+    const span = this.traceRepository.getById(params.id);
+    const result: TraceGetResult = { span };
+    return { ok: true, result };
   }
 }
 

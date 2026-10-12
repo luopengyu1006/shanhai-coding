@@ -191,6 +191,8 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
     // §19 M5-18 / ADR-0048：仪表盘 v2 路由依赖（usage 句柄 + GlobalCostCap）
     usage: runtime.usageRepo,
     globalCostCap: runtime.costCap,
+    // §19 M5-17 / ADR-0051：Trace 浏览器路由依赖（TraceRepository）
+    ...(runtime.traceRepository ? { traceRepository: runtime.traceRepository } : {}),
     onRateLimit: (channel) => {
       console.warn(`[shanhai] ipc rate-limited: ${channel}`);
     },

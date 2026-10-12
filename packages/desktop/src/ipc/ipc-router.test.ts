@@ -1137,6 +1137,109 @@ class InMemoryUsage implements UsageRepositoryHandle {
   }
 }
 
+// §19 M5-17 / ADR-0051：InMemoryTraceRepository（测试替身，duck-type 满足 router 需要的最小面）
+import type { TraceSpanSummary } from '@shanhai/storage';
+
+interface InMemoryTraceRepository {
+  append(input: {
+    id: string;
+    parentId: string | null;
+    traceId: string;
+    name: string;
+    kind: 'llm' | 'tool' | 'internal' | 'retrieval' | 'memory' | 'guard';
+    startedAt: string;
+    durationMs: number | null;
+    status: 'ok' | 'error' | 'timeout' | 'denied' | 'running';
+    attrs: Record<string, string | number | boolean>;
+    tokens?: { prompt: number; completion: number; cached: number };
+    costUsd?: number;
+    events: Array<{ at: string; name: string; attrs?: Record<string, unknown> }>;
+    sessionId: string | null;
+    runId: string | null;
+  }): boolean;
+  queryByRun(runId: string, opts?: { limit?: number; sessionId?: string }): TraceSpanSummary[];
+  queryByTraceId(traceId: string, opts?: { limit?: number }): TraceSpanSummary[];
+  getById(id: string): {
+    id: string;
+    parentId: string | null;
+    traceId: string;
+    name: string;
+    kind: 'llm' | 'tool' | 'internal' | 'retrieval' | 'memory' | 'guard';
+    startedAt: string;
+    durationMs: number | null;
+    status: 'ok' | 'error' | 'timeout' | 'denied' | 'running';
+    attrs: Record<string, string | number | boolean>;
+    tokens?: { prompt: number; completion: number; cached: number };
+    costUsd?: number;
+    events: Array<{ at: string; name: string; attrs?: Record<string, unknown> }>;
+    sessionId: string | null;
+    runId: string | null;
+  } | null;
+}
+
+function makeInMemoryTrace(): InMemoryTraceRepository {
+  const spansByRun = new Map<string, TraceSpanSummary[]>();
+  const byId = new Map<string, ReturnType<InMemoryTraceRepository['getById']>>();
+  return {
+    append(input) {
+      const runId = input.runId ?? '';
+      const arr = spansByRun.get(runId) ?? [];
+      arr.push({
+        id: input.id,
+        parentId: input.parentId,
+        traceId: input.traceId,
+        name: input.name,
+        kind: input.kind,
+        startedAt: input.startedAt,
+        durationMs: input.durationMs,
+        status: input.status,
+        sessionId: input.sessionId as never,
+        runId: input.runId as never,
+      });
+      spansByRun.set(runId, arr);
+      byId.set(input.id, {
+        id: input.id,
+        parentId: input.parentId,
+        traceId: input.traceId,
+        name: input.name,
+        kind: input.kind,
+        startedAt: input.startedAt,
+        durationMs: input.durationMs,
+        status: input.status,
+        attrs: input.attrs,
+        ...(input.tokens ? { tokens: input.tokens } : {}),
+        ...(input.costUsd !== undefined ? { costUsd: input.costUsd } : {}),
+        events: input.events,
+        sessionId: input.sessionId,
+        runId: input.runId,
+      });
+      return true;
+    },
+    queryByRun(runId) {
+      return spansByRun.get(runId) ?? [];
+    },
+    queryByTraceId() {
+      return [];
+    },
+    getById(id) {
+      return byId.get(id) ?? null;
+    },
+  };
+}
+
+function makeTraceRouter(opts: { trace?: InMemoryTraceRepository }) {
+  // §19 M5-17：构造最小可用 router（仅 trace 通道需 work；runtime 可为 undefined 因 needPool=false）
+  const runtime = {} as RuntimeHandle;
+  const router = new IpcRouter({
+    runtime,
+    textBatchMs: 0,
+    progressBatchMs: 0,
+    // biome-ignore lint/suspicious/noExplicitAny: 测试替身 duck-type；强类型 TraceRepository 继承 Repository 基类不易 mock
+    ...(opts.trace ? { traceRepository: opts.trace as never } : {}),
+  });
+  return { router };
+}
+
 function fakeGlobalCostCap(): GlobalCostCap {
   return {
     check: () => ({
@@ -1383,6 +1486,82 @@ describe('IpcRouter — §19 M5-18 仪表盘 v2 4 channel', () => {
       expect(r.ok).toBe(true);
     } finally {
       void router.dispose();
+    }
+  });
+});
+
+// ─── §19 M5-17 / ADR-0051：Trace 浏览器 2 channel（ipc-router）────────────────
+
+describe('IpcRouter — §19 M5-17 Trace 浏览器 2 channel', () => {
+  it('shanhai.trace.query 按 runId 拉 span 列表', async () => {
+    const trace = makeInMemoryTrace();
+    trace.append({
+      id: 'sp-1',
+      parentId: null,
+      traceId: 'trace-A',
+      name: 'run',
+      kind: 'internal',
+      startedAt: '2026-10-12T00:00:00.000Z',
+      durationMs: 100,
+      status: 'ok',
+      attrs: {},
+      events: [],
+      sessionId: null,
+      runId: 'run-1',
+    });
+    const ctx = makeTraceRouter({ trace });
+    try {
+      const r = (await ctx.router.handle('shanhai.trace.query', {
+        params: { runId: 'run-1' },
+      } as never)) as { ok: boolean; result?: { spans: unknown[]; truncated: boolean } };
+      expect(r.ok).toBe(true);
+      expect(r.result?.spans.length).toBe(1);
+      expect(r.result?.truncated).toBe(false);
+    } finally {
+      void ctx.router.dispose();
+    }
+  });
+
+  it('shanhai.trace.query 缺 runId/traceId → E_BAD_REQUEST', async () => {
+    const trace = makeInMemoryTrace();
+    const ctx = makeTraceRouter({ trace });
+    try {
+      const r = (await ctx.router.handle('shanhai.trace.query', {
+        params: {},
+      } as never)) as { ok: boolean; error?: { code: string } };
+      expect(r.ok).toBe(false);
+      expect(r.error?.code).toBe('E_BAD_REQUEST');
+    } finally {
+      void ctx.router.dispose();
+    }
+  });
+
+  it('shanhai.trace.get 缺 id → E_BAD_REQUEST', async () => {
+    const trace = makeInMemoryTrace();
+    const ctx = makeTraceRouter({ trace });
+    try {
+      const r = (await ctx.router.handle('shanhai.trace.get', {
+        params: {},
+      } as never)) as { ok: boolean; error?: { code: string } };
+      expect(r.ok).toBe(false);
+      expect(r.error?.code).toBe('E_BAD_REQUEST');
+    } finally {
+      void ctx.router.dispose();
+    }
+  });
+
+  it('shanhai.trace.* 2 channel 未注入 traceRepository → E_NOT_READY', async () => {
+    const ctx = makeTraceRouter({});
+    try {
+      for (const ch of ['shanhai.trace.query', 'shanhai.trace.get'] as const) {
+        const r = (await ctx.router.handle(ch, {
+          params: ch === 'shanhai.trace.query' ? { runId: 'r' } : { id: 'x' },
+        } as never)) as { ok: boolean; error?: { code: string } };
+        expect(r.ok).toBe(false);
+        expect(r.error?.code).toBe('E_NOT_READY');
+      }
+    } finally {
+      void ctx.router.dispose();
     }
   });
 });

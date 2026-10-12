@@ -43,7 +43,10 @@ export type IpcChannel =
   | 'shanhai.usage.byRole'
   | 'shanhai.usage.byModel'
   | 'shanhai.usage.cacheHitSeries'
-  | 'shanhai.usage.budgetStatus';
+  | 'shanhai.usage.budgetStatus'
+  // §19 M5-17 / ADR-0051 — Trace 浏览器：按 runId 拉 span 列表 + 单 span 详情
+  | 'shanhai.trace.query'
+  | 'shanhai.trace.get';
 
 export interface IpcRequestEnvelope<TParams = unknown> {
   channel: IpcChannel;
@@ -449,4 +452,14 @@ export const IPC_WHITELIST: readonly IpcChannel[] = [
   'shanhai.usage.byModel',
   'shanhai.usage.cacheHitSeries',
   'shanhai.usage.budgetStatus',
+  // §19 M5-17 / ADR-0051
+  'shanhai.trace.query',
+  'shanhai.trace.get',
 ];
+
+// ───── §19 M5-17 / ADR-0051 Trace 浏览器 IPC envelope ─────────────────────
+
+// 类型由 ./types/trace.ts 提供：TraceQueryParams / TraceListResult / TraceGetParams / TraceGetResult
+import type { TraceGetParams, TraceGetResult, TraceListResult, TraceQueryParams } from './trace.ts';
+
+export type { TraceGetParams, TraceGetResult, TraceListResult, TraceQueryParams };

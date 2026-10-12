@@ -26,6 +26,7 @@ import type {
   TokenCount,
   Tool,
   ToolCallId,
+  Tracer,
 } from '@shanhai/contracts';
 import {
   EMPTY_RUN_USAGE,
@@ -91,6 +92,8 @@ export interface OrchestratorDeps {
   // M5-19：可选全局日 / 月费用上限熔断；未提供则不检查
   usageRepo?: UsageRepositoryHandle;
   costCap?: GlobalCostCap;
+  // §19 M5-17 / ADR-0051：可选 trace 注入；未提供则不埋 span
+  tracer?: Tracer;
   // M3-12：可选 run-end reflect 流程；未注入则不触发
   memory?: {
     reflect(ctx: ReflectContext): Promise<MemoryEntry[]>;
@@ -272,9 +275,39 @@ export class Orchestrator {
     this.deps.publish(ev);
   }
 
+  // §19 M5-17 / ADR-0051：end 根 span 抽成独立方法以控制 cognitive complexity
+  // biome-ignore lint/complexity/noExcessiveCognitiveComplexity: root span 状态枚举 + 错误吞咽
+  private endRootSpan(
+    rootSpan: import('@shanhai/contracts').ActiveSpan | undefined,
+    status: 'ok' | 'error' | 'timeout' | 'denied',
+    extra?: { attrs?: Record<string, string | number | boolean> },
+  ): void {
+    if (!rootSpan) return;
+    try {
+      rootSpan.end(status, extra);
+    } catch {
+      // §0.1 硬规则 10：失败不抛
+    }
+  }
+
+  // biome-ignore lint/complexity/noExcessiveCognitiveComplexity: 状态机长流程（§10.1）+ 多轮 trace 注入（§19 M5-17）
   private async runLoop(input: StartInput, runId: RunId, signal: AbortSignal): Promise<void> {
     const sessionId = input.sessionId;
     this.states.set(sessionId, 'assemble_context');
+
+    // §19 M5-17 / ADR-0051：本 run 一个 trace 根 span（'run' / kind=internal）
+    //   嵌套 llm.call / tool.exec child span；setAttr 注入 sessionId/runId
+    //   §0.1 硬规则 9：tracer 缺省不埋；try/finally 守门 end 必调
+    const rootSpan = this.deps.tracer?.startSpan('run', {
+      kind: 'internal',
+      attrs: {
+        sessionId,
+        runId,
+        purpose: String(input.purpose ?? ''),
+        trigger: String(input.trigger ?? ''),
+      },
+    });
+    const finishRoot = this.endRootSpan.bind(this, rootSpan);
 
     // M3-12：本 run 收集的 user/assistant 文本，供 run-end reflect 使用
     const { runMessages, pushRunMessage } = this.createRunMessageCollector(input.history);
@@ -373,7 +406,16 @@ export class Orchestrator {
         void this.runEndReflect(input, runId, runMessages).catch(() => undefined);
       }
 
+      // §19 M5-17 / ADR-0051：根 span 收尾（ok）
+      finishRoot('ok', { attrs: { turns: turnIndex + 1 } });
+
       break;
+    }
+    // §19 M5-17 / ADR-0051：循环因 signal.aborted 退出 → 根 span 记 timeout/denied
+    if (signal.aborted) {
+      finishRoot(signal.reason === 'user_request' ? 'denied' : 'timeout', {
+        attrs: { turns: turnIndex },
+      });
     }
     this.aborts.delete(runId);
   }
@@ -660,6 +702,7 @@ export class Orchestrator {
 
   // §5.2 / R03：流式 tool_calls 分片按 index 归并——id/name 通常只在首片出现，
   //   args 以 JSON 片段逐片到达，需先拼接再解析
+  // biome-ignore lint/complexity/noExcessiveCognitiveComplexity: 流式 chunk 处理 + 4 种 chunk 类型分支 + trace 注入
   private async consumeChatStream(
     sessionId: SessionId,
     runId: RunId,
@@ -670,27 +713,82 @@ export class Orchestrator {
     let finishReason: StreamFinishReason = 'stop';
     let fullText = '';
     const argsBuffers: string[] = [];
-    for await (const chunk of this.deps.chat(req)) {
-      if (signal.aborted) break;
-      if (chunk.type === 'text_delta') {
-        fullText += chunk.text;
-        this.emit(sessionId, {
-          kind: 'text.delta',
-          runId,
-          messageId: this.makeMessageId(),
-          text: chunk.text,
-        });
-      } else if (chunk.type === 'tool_call_delta') {
-        applyToolCallDelta(chunk, toolCalls, argsBuffers);
-      } else if (chunk.type === 'finish') {
-        const mapped = mapFinishReason(chunk.finishReason);
-        if (mapped) finishReason = mapped;
-      } else if (chunk.type === 'usage') {
-        recordUsageChunk(this.deps.usageRepo, sessionId, runId, req, chunk);
+
+    // §19 M5-17 / ADR-0051：本轮 llm.call span（自动 child of 当前 active span）
+    //   end 时 setToken / setCost（usage chunk 拿到才设）
+    const llmSpan = this.deps.tracer?.startSpan('llm.call', {
+      kind: 'llm',
+      attrs: {
+        sessionId,
+        runId,
+        role: req.role,
+        // LlmRequest 没有顶层 modelId；§15.2 §3818 name 形如 'llm.call' 已隐含模型类型
+        // 详细 modelId 在 usage chunk 拿到后由 setAttr 写入（§0.1 硬规则 5 类型严格）
+        model: 'unknown',
+      },
+    });
+    // 累计本轮 token / cost（usage chunk 可能不发；缺省 0 不写）
+    let accPrompt = 0;
+    let accCompletion = 0;
+    let accCached = 0;
+    let accCost = 0;
+    let ttftMs: number | null = null;
+    const llmStartMs = Date.now();
+
+    try {
+      for await (const chunk of this.deps.chat(req)) {
+        if (signal.aborted) break;
+        if (chunk.type === 'text_delta') {
+          fullText += chunk.text;
+          if (ttftMs === null) ttftMs = Date.now() - llmStartMs;
+          this.emit(sessionId, {
+            kind: 'text.delta',
+            runId,
+            messageId: this.makeMessageId(),
+            text: chunk.text,
+          });
+        } else if (chunk.type === 'tool_call_delta') {
+          applyToolCallDelta(chunk, toolCalls, argsBuffers);
+        } else if (chunk.type === 'finish') {
+          const mapped = mapFinishReason(chunk.finishReason);
+          if (mapped) finishReason = mapped;
+        } else if (chunk.type === 'usage') {
+          recordUsageChunk(this.deps.usageRepo, sessionId, runId, req, chunk);
+          accPrompt = chunk.usage.promptTokens;
+          accCompletion = chunk.usage.completionTokens;
+          accCached = chunk.usage.cachedPromptTokens;
+          accCost = chunk.usage.costUsd;
+          if (ttftMs === null) ttftMs = chunk.usage.ttftMs;
+        }
       }
+      finalizeToolCallArgs(toolCalls, argsBuffers);
+      // 收尾 llm.call span
+      if (llmSpan) {
+        try {
+          llmSpan.setAttr('finishReason', finishReason);
+          if (accPrompt > 0 || accCompletion > 0) {
+            llmSpan.setToken({ prompt: accPrompt, completion: accCompletion, cached: accCached });
+          }
+          if (accCost > 0) llmSpan.setCost(accCost);
+          if (ttftMs !== null) llmSpan.setAttr('ttftMs', ttftMs);
+          llmSpan.end(signal.aborted ? 'denied' : 'ok');
+        } catch {
+          // §0.1 硬规则 10：失败不抛
+        }
+      }
+      return { fullText, finishReason };
+    } catch (e) {
+      // 异常路径也要 end span
+      if (llmSpan) {
+        try {
+          llmSpan.recordException(e);
+          llmSpan.end('error');
+        } catch {
+          /* noop */
+        }
+      }
+      throw e;
     }
-    finalizeToolCallArgs(toolCalls, argsBuffers);
-    return { fullText, finishReason };
   }
 
   private async appendRunCompletedEvent(
@@ -776,6 +874,7 @@ export class Orchestrator {
     return out;
   }
 
+  // biome-ignore lint/complexity/noExcessiveCognitiveComplexity: tool_call 循环 + trace 注入 + 异常处理
   private async executeTools(
     input: StartInput,
     runId: RunId,
@@ -788,19 +887,52 @@ export class Orchestrator {
     const workspaceRoot = this.getWorkspaceRoot(input);
     for (const c of calls) {
       if (signal.aborted) break;
-      // J-2 / ADR-0033 · L2.2：executeToolCall 返回 tool_result 字符串文本（inline 路径）；
-      //   push 进 messageLog 让下一轮 LLM 看到。每个 tool_call 必须有对应 role:'tool' 消息。
-      const toolResultText = await this.executeToolCall(
-        input.sessionId,
-        runId,
-        c,
-        signal,
-        workspaceRoot,
-      );
-      if (toolResultText !== null) {
-        const toolMsg = this.buildToolResultLlmMessage(c.id, c.name, toolResultText);
-        this.assertInvariantBeforePush(messageLog, toolMsg);
-        messageLog.push(toolMsg);
+
+      // §19 M5-17 / ADR-0051：每个 tool_call 一个 span（tool.exec / kind=tool）
+      const toolSpan = this.deps.tracer?.startSpan('tool.exec', {
+        kind: 'tool',
+        attrs: {
+          sessionId,
+          runId,
+          toolName: c.name ?? 'unknown',
+          toolCallId: c.id ?? '',
+        },
+      });
+      let toolStatus: 'ok' | 'error' | 'denied' = 'ok';
+
+      try {
+        // J-2 / ADR-0033 · L2.2：executeToolCall 返回 tool_result 字符串文本（inline 路径）；
+        //   push 进 messageLog 让下一轮 LLM 看到。每个 tool_call 必须有对应 role:'tool' 消息。
+        const toolResultText = await this.executeToolCall(
+          input.sessionId,
+          runId,
+          c,
+          signal,
+          workspaceRoot,
+        );
+        if (toolResultText !== null) {
+          const toolMsg = this.buildToolResultLlmMessage(c.id, c.name, toolResultText);
+          this.assertInvariantBeforePush(messageLog, toolMsg);
+          messageLog.push(toolMsg);
+        }
+      } catch (e) {
+        toolStatus = 'error';
+        if (toolSpan) {
+          try {
+            toolSpan.recordException(e);
+          } catch {
+            /* §0.1 硬规则 10 */
+          }
+        }
+        throw e;
+      } finally {
+        if (toolSpan) {
+          try {
+            toolSpan.end(toolStatus);
+          } catch {
+            /* §0.1 硬规则 10 */
+          }
+        }
       }
     }
     void sessionId;

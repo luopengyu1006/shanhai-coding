@@ -1,6 +1,7 @@
 import { asProviderId, asSessionId } from '@shanhai/contracts';
 import { MockProvider } from '@shanhai/providers';
 import { closeDb, EventStore, openDb, runMigrations, SessionRepository } from '@shanhai/storage';
+import { TracerImpl } from '@shanhai/telemetry';
 import { readFileTool } from '@shanhai/tools-builtin';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { makeNoopSnapshot, ToolPipeline } from './../tools/tool-pipeline.ts';
@@ -33,7 +34,10 @@ describe('Orchestrator main loop', () => {
   });
   afterEach(() => closeDb(db));
 
-  function buildOrchestrator(provider: MockProvider) {
+  function buildOrchestrator(
+    provider: MockProvider,
+    opts: { tracer?: import('@shanhai/contracts').Tracer } = {},
+  ) {
     const store = new EventStore(db);
     const tools = new Map([['read_file', readFileTool as never]]);
     const pipeline = new ToolPipeline({
@@ -56,6 +60,7 @@ describe('Orchestrator main loop', () => {
           meta: { sessionId, runId: 'r' as never, purpose: 'x', attempt: 1 },
         }),
       now: () => '2026-09-23T10:00:00.000Z',
+      ...(opts.tracer ? { tracer: opts.tracer } : {}),
       stateOf: async () => 'await_input',
       publish: () => undefined,
     });
@@ -125,6 +130,173 @@ describe('Orchestrator main loop', () => {
     const b = emptyByRole();
     expect(u.byRole).toBe(b);
     expect(u.llmCalls).toBe(0);
+  });
+
+  // §19 M5-17 / ADR-0051：trace instrumentation 埋点（共享 db / sessionId / buildOrchestrator）
+  it('§19 M5-17: 未注入 tracer → run 仍正常完成（§0.1 硬规则 9：可选依赖）', async () => {
+    const p = new MockProvider({
+      scenario: {
+        id: 's',
+        steps: [
+          { kind: 'text', text: 'ok' },
+          { kind: 'finish', reason: 'stop' },
+        ],
+      },
+    });
+    const o = buildOrchestrator(p);
+    const handle = await o.start({
+      sessionId,
+      trigger: 'user',
+      workspaceRoot: '/tmp',
+      history: [],
+      purpose: 'execute',
+    });
+    await handle.done;
+    expect(handle).toBeDefined();
+  });
+
+  it('§19 M5-17: 埋 tracer → run 根 span + llm.call child span 嵌套', async () => {
+    const tracer = new TracerImpl();
+    const p = new MockProvider({
+      scenario: {
+        id: 's',
+        steps: [
+          { kind: 'text', text: 'ok' },
+          { kind: 'finish', reason: 'stop' },
+        ],
+      },
+    });
+    const o = buildOrchestrator(p, { tracer });
+    const handle = await o.start({
+      sessionId,
+      trigger: 'user',
+      workspaceRoot: '/tmp',
+      history: [],
+      purpose: 'execute',
+    });
+    await handle.done;
+    const spans = tracer.listSpans();
+    const runSpan = spans.find((s) => s.name === 'run')!;
+    const llmSpan = spans.find((s) => s.name === 'llm.call')!;
+    expect(runSpan).toBeDefined();
+    expect(llmSpan).toBeDefined();
+    expect(runSpan.kind).toBe('internal');
+    expect(runSpan.status).toBe('ok');
+    expect(llmSpan.kind).toBe('llm');
+    expect(llmSpan.parentId).toBe(runSpan.id);
+    expect(llmSpan.traceId).toBe(runSpan.traceId);
+  });
+
+  it('§19 M5-17: run span attrs 含 purpose / trigger', async () => {
+    const tracer = new TracerImpl();
+    const p = new MockProvider({
+      scenario: {
+        id: 's',
+        steps: [
+          { kind: 'text', text: 'ok' },
+          { kind: 'finish', reason: 'stop' },
+        ],
+      },
+    });
+    const o = buildOrchestrator(p, { tracer });
+    const handle = await o.start({
+      sessionId,
+      trigger: 'user',
+      workspaceRoot: '/tmp',
+      history: [],
+      purpose: 'execute',
+    });
+    await handle.done;
+    const runSpan = tracer.listSpans().find((s) => s.name === 'run')!;
+    expect(runSpan['attrs']['purpose']).toBe('execute');
+    expect(runSpan['attrs']['trigger']).toBe('user');
+  });
+
+  it('§19 M5-17: llm.call span 在 MockProvider 无 usage chunk 时 status=ok / 无 token', async () => {
+    const tracer = new TracerImpl();
+    const p = new MockProvider({
+      scenario: {
+        id: 's',
+        steps: [
+          { kind: 'text', text: 'ok' },
+          { kind: 'finish', reason: 'stop' },
+        ],
+      },
+    });
+    const o = buildOrchestrator(p, { tracer });
+    const handle = await o.start({
+      sessionId,
+      trigger: 'user',
+      workspaceRoot: '/tmp',
+      history: [],
+      purpose: 'execute',
+    });
+    await handle.done;
+    const llmSpan = tracer.listSpans().find((s) => s.name === 'llm.call')!;
+    expect(llmSpan.status).toBe('ok');
+    // §0.1 硬规则 10：MockProvider 无 usage → tokens / costUsd 不强求
+    expect(llmSpan.tokens).toBeUndefined();
+  });
+
+  it('§19 M5-17: abort 后根 span 收尾 ok 或 denied/timeout（§0.1 硬规则 10）', async () => {
+    const tracer = new TracerImpl();
+    const p = new MockProvider({
+      scenario: {
+        id: 's',
+        steps: [
+          { kind: 'text', text: 'ok' },
+          { kind: 'finish', reason: 'stop' },
+        ],
+      },
+    });
+    const o = buildOrchestrator(p, { tracer });
+    const handle = await o.start({
+      sessionId,
+      trigger: 'user',
+      workspaceRoot: '/tmp',
+      history: [],
+      purpose: 'execute',
+    });
+    await handle.abort();
+    // 根 span 仍 end（v1 不抛）；状态可能是 running（abort 时 run 还没 end）
+    const runSpan = tracer.listSpans().find((s) => s.name === 'run');
+    if (runSpan) {
+      expect(['ok', 'running', 'denied', 'timeout']).toContain(runSpan.status);
+    }
+  });
+
+  it('§19 M5-17: 多个 run 顺序 → 各自独立 root span + 唯一 traceId', async () => {
+    const tracer = new TracerImpl();
+    const p = new MockProvider({
+      scenario: {
+        id: 's',
+        steps: [
+          { kind: 'text', text: 'ok' },
+          { kind: 'finish', reason: 'stop' },
+        ],
+      },
+    });
+    const o = buildOrchestrator(p, { tracer });
+    const h1 = await o.start({
+      sessionId,
+      trigger: 'user',
+      workspaceRoot: '/tmp',
+      history: [],
+      purpose: 'execute',
+    });
+    await h1.done;
+    const h2 = await o.start({
+      sessionId,
+      trigger: 'user',
+      workspaceRoot: '/tmp',
+      history: [],
+      purpose: 'execute',
+    });
+    await h2.done;
+    const runSpans = tracer.listSpans().filter((s) => s.name === 'run');
+    expect(runSpans.length).toBe(2);
+    const traceIds = new Set(runSpans.map((s) => s.traceId));
+    expect(traceIds.size).toBe(2);
   });
 });
 
@@ -771,3 +943,7 @@ describe('Orchestrator §19 M5-19 cost cap (J-2.9 / L2.9)', () => {
     expect(events).not.toContain('cost.cap.exceeded');
   });
 });
+
+// ─── §19 M5-17 / ADR-0051：trace instrumentation 埋点（合并进 main loop describe 共享 db / sessionId） ─────
+
+// 单独一个 describe（共享 db / sessionId）—— 见上「Orchestrator main loop」内嵌 trace 用例

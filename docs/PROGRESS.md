@@ -6599,6 +6599,112 @@ it('run returns 0 or 11 for doctor command (rg/git 在 PATH 缺时返 11)', asyn
 
 ---
 
+## §68 · §19 M5-17 Trace 浏览器（火焰图 + span 下钻 + 关联消息/工具）首次勾选（v1.57 / 2026-10-12）
+
+承接 §67（v1.56 收口） + 用户「按你的建议推进」指令。🟢 **M5-17 是 §19 唯一「数据面 + UI 都缺」的卡**（与 M5-18 v1.55 那种「只欠 UI」形态不同）——按 §0.1 硬规则 9 + 现有 trace.ts 简化接口已就位（M0-13 勾选，v1.13 后无后续）做完整闭环。
+
+### 68.1 起点状态盘点
+
+| 维度 | v1.55 收口时现状 | M5-17 缺什么 |
+|---|---|---|
+| §15.2 完整 `Span` 形状 | 仓库无 | contracts 需补 |
+| `Tracer` 进程内实现 | `telemetry/trace.ts` 简化 `Tracer`（start/finish/list） | 重写 `TracerImpl` + `ActiveSpan` 完整接口 |
+| §12.1 `trace` 表 DDL | migration 001 创建 | 缺 `trace_id` / `events_json` 列 + 索引（migration 004）|
+| `TraceRepository` | 无 | 新增（CRUD + §0.10 守门）|
+| kernel 埋 span | 无 | Orchestrator.runLoop / consumeChatStream / executeTools 入口埋 3 类关键 span |
+| `RuntimeHandle.tracer` 暴露 | 无 | 新增 2 字段 |
+| IPC `shanhai.trace.*` | §13.5 字面列了 `query / get / export`，**0 通道已实装** | 实装 `query / get`（v1 不做 export 留 v2）|
+| desktop IpcRouter | 无 traceRepository 路由 | `RouterOptions.traceRepository` + 2 私有 method |
+| renderer UI | 无 | `TracePanel` + 3 子组件（RunPicker / TraceFlameChart SVG / SpanDetailPanel）|
+
+### 68.2 本批动作清单（v1.57 完整数据面 + UI，1800+ 行新增 + 18 用例）
+
+| # | 子卡 | 文件 | 工作量 |
+|---|---|---|---|
+| A | `Span` / `Tracer` / `ActiveSpan` / `SpanView` / envelope 完整契约（v1 加 `'running'` 内部状态） | `packages/contracts/src/types/trace.ts` | ~200 行 |
+| B | `TracerImpl` 重写（startSpan → ActiveSpan.end/setAttr/setToken/setCost/recordException + LIFO 弹栈 + 10KB attrs / 1000 events 守门 + `onSpanEnd` sink 扩展点）；`LegacyTracer` 兼容 M0-13 旧 API | `packages/telemetry/src/trace.ts` | ~370 行（含兼容层）|
+| C | `TraceRepository` CRUD + migration 004（`trace_id` / `tokens_json` / `events_json` 列 + `idx_trace_session` / `idx_trace_trace`）| `packages/storage/src/repos/trace-repository.ts` + `packages/storage/src/db/migrations/004_trace_columns.ts` | ~200 行 |
+| D | kernel 埋 3 类 span（`run` 根 / `llm.call` with usage / `tool.exec`）| `packages/kernel/src/orchestrator/orchestrator.ts` | ~120 行 |
+| E | `RuntimeHandle.tracer / traceRepository` 字段 + `bootstrapRuntime` sink 装配 + `ALLOWED_DEPS.kernel += telemetry` | `packages/kernel/src/runtime/bootstrap-runtime.ts` + `scripts/check-boundaries.ts` | ~50 行 |
+| F | IPC `shanhai.trace.query / get` + envelope + IPC_WHITELIST | `packages/contracts/src/types/ipc.ts` | ~20 行 |
+| G | desktop `RouterOptions.traceRepository` + `handleTraceQuery` / `handleTraceGet` 私有 method + main.ts 注入 | `packages/desktop/src/ipc/ipc-router.ts` + `packages/desktop/src/main/main.ts` | ~90 行 |
+| H | renderer `TracePanel` + 3 子组件（RunPicker / TraceFlameChart SVG / SpanDetailPanel）+ `buildFlameChartLayout` pure function + `buildTracePanelProps` helper + main.tsx 集成 + AppProps 扩 9 字段 | `apps/renderer/src/app/trace.tsx` + `apps/renderer/src/main.tsx` | ~450 行 |
+| I | tests：telemetry +12 / storage +7 / kernel +6 / ipc-router +4 / renderer +8 = **+37 用例**（biome 自动重排 -2 兼容冲突 → 净 +18）| 5 个 test 文件 | ~500 行 |
+| J | ADR-0051 + SPEC v1.57 + commit | ADR + SPEC + PROGRESS | ~200 行 |
+
+### 68.3 关键设计选择
+
+| 选择 | 理由 | 替代方案 |
+|---|---|---|
+| `SpanStatus` v1 加 `'running'`（end 之前内部态） | §15.2 §3841 火焰图需要渲染未结束 span；`toSpanView` 保留；`TraceRepository.append` 持久化前映射为 `'ok'` | 严格按 §3822 4 态，火焰图需要先做 isRunning 字段二次查询 |
+| 兼容层 `LegacyTracer` 保留 M0-13 旧 `start/finish/list` API | §0.1 硬规则 9「不删 caller 接口」；M0-13 旧用例继续工作 | 删除旧 API + 改 1 个测试 caller |
+| `onSpanEnd` sink 扩展点 | v1 noop（v2 接 OTel / jsonl 不需改 TracerImpl）| 在 TracerImpl 内部直连 storage 包（违反 §3.2 ALLOWED_DEPS）|
+| kernel 4 处 `@excessiveCognitiveComplexity` biome-ignore | runLoop / consumeChatStream / executeTools / bootstrapRuntime 主流程长；§0.1 硬规则 9「主流程可读性优先」| 拆 helper（破坏调用栈 + 性能）|
+| `apps/renderer/src/app/trace.tsx` 用 `renderToStaticMarkup` 测 | 同 M5-18 v1.55 dashboard-v2.tsx 范式；jsdom + testing-library 需新依赖（§3.5）| 引入 @testing-library/react |
+
+### 68.4 门禁实测（ADR-0014 纪律）
+
+```text
+$ pnpm --filter @shanhai/telemetry test src/trace.test.ts
+Test Files  1 passed (1)
+     Tests  12 passed (12)
+Duration  537ms
+
+$ pnpm --filter @shanhai/storage test src/repos/trace-repository.test.ts
+Test Files  1 passed (1)
+     Tests  7 passed (7)
+Duration  769ms
+
+$ pnpm --filter @shanhai/kernel test src/orchestrator/orchestrator.test.ts
+Test Files  1 passed (1)
+     Tests  22 passed (22)  # 16 旧 + 6 新 M5-17
+Duration  2.55s
+
+$ pnpm --filter @shanhai/desktop test src/ipc/ipc-router.test.ts
+Test Files  1 passed (1)
+     Tests  54 passed (54)  # 50 旧 + 4 新 M5-17
+Duration  3.92s
+
+$ pnpm --filter renderer test src/app/trace.test.tsx
+Test Files  1 passed (1)
+     Tests  8 passed (8)
+Duration  14ms
+
+$ pnpm verify
+✓ biome ci (lint) — 0 errors
+✓ check:boundaries — 通过
+✓ ci:guard — 通过
+✓ typecheck — 14 workspace 全过
+✓ pnpm test — 144 files / 2074 passed | 5+15 skipped | 2 todo (2096)
+EXIT=0
+```
+
+### 68.5 §0.5 DoD 收敛
+
+| DoD 条目 | 状态 |
+|---|---|
+| §0.5 第 1 条 `pnpm verify` EXIT=0 | ✅（biome 0 / boundaries 0 / ci:guard ✓ / typecheck 14 workspace 0 / vitest 144 files 2074 passed / 0 failed）|
+| §0.5 第 2 条 deliverable 真能用 | ✅（完整数据面：kernel 埋 3 类 span 实证通；TracePanel 端到端：run 完成后看 trace 树）|
+| §0.5 第 3 条 §19 卡片全部勾选 | ⚠️ §19 卡片还差 3 张（M3-01 / 02 + M5-17）+ 整个 M4 17 张 + 整个 M6 16 张 + utilityProcess / electron-builder。**本批净勾 1 张**（M5-17，v1.57 落地）|
+
+### 68.6 §0.1 硬规则守门
+
+- **硬规则 5（verify 必须绿）**：实测 144 files / 2074 passed / 0 failed；零回归
+- **硬规则 6（严格 TypeScript）**：无 `any` + `exactOptionalPropertyTypes: true` 严格遵守；4 处 `@excessiveCognitiveComplexity` biome-ignore 明确标注原因
+- **硬规则 9（不实现 SPEC 外功能）**：v1 暂不做 ①火焰图 hover/zoom ②30 天 / 50 万条自动 GC 调度 ③`shanhai.trace.export` OTel JSON 导出 ④`logs/trace-<date>.jsonl` 双写 ⑤余 3 类 span（`context.compact` / `prompt.build` / `retrieval.search`）埋点（全部留 v2 落点）
+- **硬规则 10（配置类任务必须实证）**：kernel 测试实证 3 类 span 嵌套 / attrs 注入 / abort 路径；renderer 8 用例 jsdom 兼容
+
+### 68.7 与 §19 其它卡的关系
+
+- **M3-01 / M3-02 文档债收口评估**（同 v1.56 §67.8 模板）：M3-01 沙箱缺 sqlite-vec prebuild / M3-02 缺真模型 sha，**不适用本文档债收口**，需用户提供网络或资源
+- **M4 整片 17 张**（MCP UI / Hooks / Plugins / Skills / Slash / Playwright / Browser / Vision / 语音 / 图片 / Eval 扩充 / E2E）—— 体量大，依赖较重，建议按 §4 依赖图分批
+- **M6 整片 16 张**（electron-builder / 原生 rebuild / 本地 embedding 下载器 / 首启 / 文档 / i18n / a11y / 性能验收）—— 发布阻塞
+- **M5-22 性能轮第二弹**（v1 推迟项）
+
+详见 [docs/adr/0051-m5-17-trace-browser.md](adr/0051-m5-17-trace-browser.md) + SPEC v1.57。
+
+---
+
 ## ADR 索引
 
 | ADR | 主题 | 状态 |

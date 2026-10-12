@@ -49,6 +49,7 @@ import type {
   Session,
   SessionId,
   SnapshotConfig,
+  Tracer,
   VectorBackend,
   WorkingMemoryServiceHandle,
 } from '@shanhai/contracts';
@@ -71,10 +72,12 @@ import {
   SessionRepository,
   TaskRunRepository,
   TaskScheduleRepository,
+  TraceRepository,
   UsageRepository,
   VectorIndexRepository,
   WorkingMemoryRepository,
 } from '@shanhai/storage';
+import { TracerImpl } from '@shanhai/telemetry';
 import {
   ALL_M1_TOOLS,
   ALL_M3_TOOLS,
@@ -186,6 +189,10 @@ export interface RuntimeHandle {
   }>;
   // M5-05.1：RecoveryService（已在 boot 阶段自愈）
   recoveryService: RecoveryService;
+  // §19 M5-17 / ADR-0051：trace 持久化（v1 = process 内 TracerImpl + sink 落 §12.1 trace 表）
+  traceRepository: TraceRepository | null;
+  // §19 M5-17 / ADR-0051：tracer 进程内 handle（缺省 = 自建 TracerImpl + sink → traceRepository）
+  tracer: Tracer;
   // §10.4 规则 3 / §47：probeUncommittedSnapshot — 检测 SIGKILL 残留的 pending capture
   probeUncommittedSnapshot: () => Promise<{
     hasUncommitted: boolean;
@@ -266,6 +273,8 @@ export interface RuntimeBootstrapOptions {
   //   替代 OnnxLocalEmbeddingAdapter（避免测试环境必须下载真实 ONNX 模型）。
   //   生产代码路径不应设置此标志（QQ-0006/ADR-0018：禁止静默占位）。
   forceMockEmbedding?: boolean;
+  // §19 M5-17 / ADR-0051：trace 注入（缺省 = new TracerImpl() 内部栈；v1 无落盘）
+  tracer?: Tracer;
   // M6-04：本地 embedding 模型自动下载（§5.6.5）。当 OnnxLocalEmbeddingAdapter
   //   构造失败（ConfigInvalidError + 缺模型）且本字段非 null 时，bootstrapRuntime
   //   会先用 EmbeddingDownloader 拉取 spec.artifacts → 再重试构造。
@@ -294,6 +303,7 @@ export interface RuntimeBootstrapOptions {
 // §12.4 / §19 M5-07：session_lock TTL（heartbeat_at 早于 now-TTL 即视为崩溃遗留）
 const SESSION_LOCK_TTL_MS = 30000;
 
+// biome-ignore lint/complexity/noExcessiveCognitiveComplexity: bootstrap 全栈装配（13 个子模块 + 4 个 helper）—— §3.2 DI 故意分离以控复杂度
 export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<RuntimeHandle> {
   let state: RuntimeState = 'init';
   const db = openDb({ readonly: false, filePath: `${opts.dataDir}/shanhai.db` });
@@ -379,6 +389,38 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
   const headlessAutoApprove = opts.headlessAutoApprove ?? true;
   const pipeline = buildHeadlessToolPipeline(guard, kernelSnapshotPort, headlessAutoApprove);
 
+  // §19 M5-17 / ADR-0051：tracer 缺省自建 TracerImpl（进程内）；通过 onSpanEnd sink
+  //   把 end 后的 span 推到 TraceRepository（§12.1 trace 表）落盘。
+  //   CLI / desktop 后续通过 RuntimeHandle.traceRepository.queryByRun 拉数据。
+  const traceRepository = opts.dataDir ? new TraceRepository(db) : null;
+  const tracer =
+    opts.tracer ??
+    new TracerImpl(
+      traceRepository
+        ? {
+            onSpanEnd: (span) => {
+              // §0.1 硬规则 10：失败不抛（TraceRepository.append 自己已 try/catch）
+              traceRepository.append({
+                id: span.id,
+                parentId: span.parentId,
+                traceId: span.traceId,
+                name: span.name,
+                kind: span.kind,
+                startedAt: span.startedAt,
+                durationMs: span.durationMs,
+                status: span.status === 'running' ? 'ok' : span.status, // v1 不持久化 running 态
+                attrs: span.attrs,
+                ...(span.tokens ? { tokens: span.tokens } : {}),
+                ...(span.costUsd !== undefined ? { costUsd: span.costUsd } : {}),
+                events: span.events,
+                sessionId: span.sessionId,
+                runId: span.runId,
+              });
+            },
+          }
+        : {},
+    );
+
   const orchestrator = new Orchestrator({
     eventStore,
     // OrchestratorDeps.tools 契约是 ReadonlyMap<name, Tool>；
@@ -391,6 +433,8 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
     // M5-19.1
     costCap,
     usageRepo,
+    // §19 M5-17 / ADR-0051
+    tracer,
     // M3-12.2：完整 MemoryService（带 MarkdownWriter / WorkingMemoryService）
     //   拆出 buildMemoryReflectAdapter helper（含 memoryService 引用）
     memory: buildMemoryReflectAdapter(memoryService),
@@ -548,6 +592,9 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
     // §19 M5-22：全量索引重建 hook（IndexBuilder + embedding + scanner 三件套闭环）
     fullRebuild: async (workspaceRoot: string, projectKey: string) =>
       indexBuilder.fullRebuild(workspaceRoot, projectKey, embeddingBackend),
+    // §19 M5-17 / ADR-0051：tracer + traceRepository 暴露给上层
+    tracer,
+    traceRepository,
     recoveryService,
     // §10.4 规则 3 / §47：未提交 capture 检测/清除（SIGKILL 残留恢复提示）
     probeUncommittedSnapshot: () => recoveryService.probeUncommittedSnapshot(),
