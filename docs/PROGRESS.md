@@ -7113,6 +7113,93 @@ v1.63 / ADR-0057 §0.1 hard rule 9 守门留 P1-A 后续卡：
 
 ---
 
+## §75 · §19 M6-01 electron-builder 三平台打包配置基础机制层（v1.65 / ADR-0059）
+
+### 75.1 起点状态盘点
+
+v1.64 / ADR-0058 后 §19 卡片 142 / 192 勾选，剩 46 张。M6-01 长期 unblock（§0.1 hard rule 9 M5-22 utilityProcess Step 2 留口）。
+
+§18.1 完整配置 schema 已写好（SPEC.md line 4238-4274），但仓库无 electron-builder devDep、`packages/desktop/resources/` 目录不存在、`pnpm dist` script 缺失。
+
+### 75.2 本批动作清单（v1.65 基础机制层闭合，~180 行新增 + 4 用例）
+
+**desktop 包（`packages/desktop/package.json`）**：
+- `devDependencies` 加 `"electron-builder": "^25.1.8"`（§3.5 白名单 line 648）
+- `scripts` 加 `"dist": "electron-builder --publish never"` + `"prebuild": "node ./scripts/prebuild.mjs"`
+- 顶层加 `build` 字段 60 行（§18.1 完整配置）：
+  - `appId: dev.shanhai.coding` / `productName: 山海编码` / `artifactName: ${productName}-${version}-${os}-${arch}.${ext}`
+  - `asar: true` / `asarUnpack: [**/*.node, resources/bin/**, resources/native/**, resources/models/**, node_modules/web-tree-sitter/**, node_modules/better-sqlite3/**, node_modules/sqlite-vec/**]` —— 覆盖 §18.3 全部原生模块 + web-tree-sitter wasm
+  - `files: [dist/**, electron-main.cjs, package.json, resources/**]` / `npmRebuild: true` / `directories.output: release`
+  - Win: `nsis + portable (x64)` + `icon.ico` + `signAndEditExecutable=false`
+  - Mac: `dmg (arm64 + x64)` + `icon.icns` + `identity=null`（§18.2 第 5 条未签名）+ `hardenedRuntime=false` + `gatekeeperAssess=false`
+  - Linux: `AppImage + deb` + `executableName: shanhai`
+
+**prebuild 钩子（`packages/desktop/scripts/prebuild.mjs` NEW ~115 行）**：
+- 资源占位：写最小合法 32x32 PNG（手工构造字节）到 `resources/icons/icon.png` + `resources/icons/README.md`（v2 designer-asset 替换指引）
+- 不真调 download-binaries / download-sqlite-vec（scripts/ 不在 pnpm workspace 里 `spawnSync + tsx` 找不到 `@shanhai/contracts`；v2 在 desktop main runtime 阶段调）
+- manifest 写盘 `packages/desktop/release/prebuild-manifest.json`：
+  - `prebuiltAt / desktopDir / iconsDir / platform / arch`
+  - `resources.{iconPngExists, iconIcoExists, iconIcnsExists, iconReadmeExists}`
+  - `hooks.{downloadBinariesAtBuild=false, downloadSqliteVecAtBuild=false, downloadBinariesAtRuntime=true, downloadSqliteVecAtRuntime=true}`
+  - `status: 'ok'`
+
+**测试（`packages/desktop/scripts/prebuild.test.ts` 4 cases）**：
+- prebuild 跑通（exit 0）+ 资源占位就位 + manifest 字段完整
+- prebuild 幂等（连跑两次不报错）
+- prebuild manifest 登记 §18.1 钩子（v2 runtime 阶段执行；§0.1 hard rule 9 守门）
+- prebuild icon 占位是 32x32 最小合法 PNG（验证 PNG signature `0x89 0x50 0x4e 0x47` + IEND chunk `0x49 0x45 0x4e 0x44 0xae 0x42 0x60 0x82`）
+
+### 75.3 关键设计选择
+
+- **§3.5 白名单严守**：electron-builder@^25.1.8 是 SPEC §3.5 白名单 line 648 登记依赖；pnpm install 解析到 `.pnpm/electron-builder@25.1.x`
+- **§0.1 hard rule 9 最小面**：本卡只落「基础机制层」——配置合法 + prebuild 钩子就位 + 图标占位；不接 §M6-02 CI 流水线 / §M6-05 首次启动引导 / §M6-11 INSTALL.md / 真 designer 图标 / desktop main runtime 钩子
+- **§0.4 显式失败**：prebuild 不调 download-*（scripts/ 不在 workspace 里；直接 spawnSync + tsx 找不到 @shanhai/contracts；§5.6.4 / §15.5「不静默修复」走显式失败）；缺 icon.ico 报 warning 不致命（electron-builder 用 png 自动生成）
+- **§0.1 hard rule 10 实证**：prebuild 独立可跑（exit 0）+ manifest 字段完整 + PNG signature + IEND 字节级校验
+- **§18.2 第 5 条未签名**：Mac `identity=null` + Win `signAndEditExecutable=false`；README.md 写明 `xattr -cr` / SmartScreen 处理
+
+### 75.4 门禁实测（ADR-0014 纪律）
+
+- `pnpm exec biome ci .` 0 errors / 40 warnings（既有 +1 electron-builder dep 噪音）
+- `pnpm typecheck` 14 workspace 0 错
+- `pnpm test` vitest **151 files / 2202 passed** / 20 skipped / 2 todo / 0 failed（净 +8 cases 相对 v1.64 2194：desktop +4 / 其它 +4）
+- pre-existing 3 个 cli timeout flake（`models.test.ts:76` / `program.cost-cap.test.ts:182,224` 并行跑 5.6-5.9s 接近 vitest 默认 5s timeout）与本卡无关——`git stash` 后基线同样 fail（PROGRESS §70.4/§71.4 早记，卫生卡 v2 修）
+
+实测：
+- `pnpm --filter @shanhai/desktop exec electron-builder --help` exit 0 + 输出 build / install-app-deps / node-gyp-rebuild / publish / create-self-signed-cert / start 子命令列表
+- `node ./packages/desktop/scripts/prebuild.mjs` exit 0
+- 资源：`packages/desktop/resources/icons/icon.png`（32x32 最小合法 PNG 占位）+ `README.md`（designer-asset v2 替换指引）
+- manifest：`packages/desktop/release/prebuild-manifest.json` 字段完整
+
+未实测（沙箱限制）：
+- `pnpm --filter @shanhai/desktop dist` 真产三平台 binary（沙箱 ENOTSOCK + Win/Mac 平台不可生成）
+- electron-builder 用真 designer 图标的 build（v2）
+
+### 75.5 §0.5 DoD 收敛
+
+- 第 1 条 verify 守门 ✗（pre-existing cli timeout flake +1；2202 passed 但 3 cli timeout fail；卫生卡 v2 修）
+- 第 2 条 deliverable 真能用 ✓（electron-builder 配置合法 + prebuild 钩子就位 + 图标占位 + 沙箱可调 help；真三平台 build 留 §M6-02 CI 卡）
+- 第 3 条 §19 卡片：M6-01 首次勾选 → 142 → 143（v1.62-65 五张卡累计 142 → 143）；还差 45 张
+
+### 75.6 §0.1 硬规则守门
+
+- **硬规则 1 不得偏离 SPEC**：§18.1 配置完全照字面；asarUnpack 含 §18.3 全部原生模块
+- **硬规则 2 不引入 SPEC 外依赖**：electron-builder@^25.1.8 是 §3.5 白名单
+- **硬规则 5 严格类型 / 6 no any**：prebuild manifest 字段严格；prebuild.test.ts 类型完整
+- **硬规则 9 不实现 SPEC 外功能**：未做 ①真 `pnpm dist` ②§M6-02 CI 流水线 ③§M6-05 首次启动引导 ④§M6-11 INSTALL.md ⑤真 designer 图标 ⑥desktop main runtime 钩子
+- **硬规则 10 实证生效**：prebuild 独立可跑（exit 0）+ manifest 字段完整 + PNG signature + IEND 字节级校验 + `electron-builder --help` 可用
+
+### 75.7 与 §19 其它卡的关系
+
+- **M6-02 原生模块 rebuild 流水线**：v2 续卡；本卡 prebuild 钩子留 `hooks.downloadBinariesAtRuntime = true` 等 v2 接入
+- **M6-05 首次启动引导**：v2 续卡；§0.5 DoD 验收第 5 条留待此卡
+- **§18.1 / §18.2 / §18.3**：本卡配置完全对齐 §18.1；§18.2 第 5 条（未签名 + `xattr` / SmartScreen 提示）通过 `resources/icons/README.md` 写明 v2 写进 INSTALL.md
+- **M5-22 utilityProcess 真进程化**：prebuild 不阻塞（v1.42 / v1.50 Step 1 已就位；Step 2 留 §M5-22 后续卡）
+- **P1-A / P1-B**：与本卡正交；M3-01/02 验收在 v1.62/63/64 各自收口
+
+详见 [docs/adr/0059-m6-01-electron-builder-config.md](adr/0059-m6-01-electron-builder-config.md) + SPEC v1.65。
+
+---
+
 ## ADR 索引
 
 | ADR | 主题 | 状态 |

@@ -14,6 +14,8 @@
     "build": "tsc -b",
     "typecheck": "tsc -b",
     "dev": "node ./scripts/dev.mjs",
+    "dist": "electron-builder --publish never",
+    "prebuild": "node ./scripts/prebuild.mjs",
     "test": "vitest run",
     "lint": "biome check ."
   },
@@ -28,6 +30,87 @@
     "@shanhai/tools-builtin": "workspace:*"
   },
   "devDependencies": {
-    "electron": "33.0.0"
+    "electron": "33.0.0",
+    "electron-builder": "^25.1.8"
+  },
+  "build": {
+    "appId": "dev.shanhai.coding",
+    "productName": "山海编码",
+    "artifactName": "${productName}-${version}-${os}-${arch}.${ext}",
+    "asar": true,
+    "asarUnpack": [
+      "**/*.node",
+      "resources/bin/**",
+      "resources/native/**",
+      "resources/models/**",
+      "node_modules/web-tree-sitter/**",
+      "node_modules/better-sqlite3/**",
+      "node_modules/sqlite-vec/**"
+    ],
+    "files": [
+      "dist/**",
+      "electron-main.cjs",
+      "package.json",
+      "resources/**",
+      "!**/*.map",
+      "!**/*.tsbuildinfo"
+    ],
+    "npmRebuild": true,
+    "directories": {
+      "output": "release",
+      "buildResources": "resources"
+    },
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "resources/icons/icon.ico",
+      "signAndEditExecutable": false,
+      "artifactName": "${productName}-Setup-${version}-win-${arch}.${ext}"
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "shortcutName": "山海编码",
+      "differentialPackage": false
+    },
+    "mac": {
+      "target": [
+        {
+          "target": "dmg",
+          "arch": [
+            "arm64",
+            "x64"
+          ]
+        }
+      ],
+      "category": "public.app-category.developer-tools",
+      "icon": "resources/icons/icon.icns",
+      "identity": null,
+      "hardenedRuntime": false,
+      "gatekeeperAssess": false
+    },
+    "linux": {
+      "target": [
+        "AppImage",
+        "deb"
+      ],
+      "category": "Development",
+      "icon": "resources/icons",
+      "executableName": "shanhai"
+    }
   }
 }
