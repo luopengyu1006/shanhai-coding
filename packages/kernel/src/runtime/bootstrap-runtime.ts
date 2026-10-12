@@ -55,7 +55,11 @@ import type {
   VectorIndexSpec,
   WorkingMemoryServiceHandle,
 } from '@shanhai/contracts';
-import { DEFAULT_LOCAL_EMBEDDING_SPEC, EMPTY_RUN_USAGE } from '@shanhai/contracts';
+import {
+  DEFAULT_LOCAL_EMBEDDING_SPEC,
+  EMPTY_RUN_USAGE,
+  EmbeddingConsentMissingError,
+} from '@shanhai/contracts';
 import { createSnapshotSelector, Guard, type SnapshotSelector } from '@shanhai/guard';
 import {
   EmbeddingDownloader,
@@ -327,6 +331,13 @@ export interface RuntimeBootstrapOptions {
   vectorSpec?: VectorIndexSpec;
   sqliteVecExtensionPath?: string;
   sqliteVecEntryPoint?: string;
+  // §19 M3-02 验收第 5 条 / P1-A：API embedding 显式声明（§15.5 隐私断言）
+  //   - embeddingBackendKind 缺省 = 'local-onnx'（不主动走 API；§0.4 显式失败）
+  //   - caller 显式声明 'api' 才触发 consent 检查（避免误触发）
+  //   - embeddingConsentChecker 钩子：返 false → 抛 EmbeddingConsentMissingError
+  //   - 缺省 = undefined → 不检查（向后兼容，CLI 显式声明才会触发）
+  embeddingBackendKind?: 'api' | 'local-onnx' | 'mock';
+  embeddingConsentChecker?: (dataDir: string) => Promise<boolean>;
 }
 
 // §12.4 / §19 M5-07：session_lock TTL（heartbeat_at 早于 now-TTL 即视为崩溃遗留）
@@ -335,6 +346,22 @@ const SESSION_LOCK_TTL_MS = 30000;
 // biome-ignore lint/complexity/noExcessiveCognitiveComplexity: bootstrap 全栈装配（13 个子模块 + 4 个 helper）—— §3.2 DI 故意分离以控复杂度
 export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<RuntimeHandle> {
   let state: RuntimeState = 'init';
+  // §19 M3-02 / P1-A / ADR-0058：API embedding 启用前检查用户授权
+  //   - 缺省 embeddingBackendKind = 'local-onnx'（与 buildSearchChannels 里的 wantedEmbeddingKind 一致）
+  //     即 caller 不显式声明 'api' → 不走 consent 检查（向后兼容）
+  //   - caller 显式声明 'api' 但 embeddingConsentChecker 返 false → 抛 EmbeddingConsentMissingError
+  //     （§0.4 显式失败 + §15.5 隐私断言）
+  const embeddingBackendKind: 'api' | 'local-onnx' | 'mock' =
+    opts.embeddingBackendKind ?? (opts.forceMockEmbedding === true ? 'mock' : 'local-onnx');
+  if (embeddingBackendKind === 'api' && opts.embeddingConsentChecker) {
+    const granted = await opts.embeddingConsentChecker(opts.dataDir);
+    if (!granted) {
+      throw new EmbeddingConsentMissingError({
+        message: `API embedding requires user consent; write a 'api-embedding' consent record to <dataDir>/embeddings/consent.json first (run PrivacyConsentDialog or call writeConsent() directly).`,
+        details: { dataDir: opts.dataDir, backendKind: 'api' },
+      });
+    }
+  }
   const db = openDb({ readonly: false, filePath: `${opts.dataDir}/shanhai.db` });
   runMigrations(db);
 

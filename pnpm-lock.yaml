@@ -223,6 +223,9 @@ importers:
       better-sqlite3:
         specifier: ^11.3.0
         version: 11.3.0
+      zod:
+        specifier: ^3.23.8
+        version: 3.23.8
 
   packages/telemetry:
     dependencies:

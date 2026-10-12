@@ -7034,6 +7034,85 @@ v1.62 / ADR-0056 留尾两条 P1-B 收口：
 
 ---
 
+## §74 · §19 M3-02 验收第 5 条「API embedding 首次启用隐私确认」基础机制层（v1.64 / ADR-0058）
+
+### 74.1 起点状态盘点
+
+v1.63 / ADR-0057 §0.1 hard rule 9 守门留 P1-A 后续卡：
+> ②API embedding 隐私确认弹窗（P1-A 范围，与 API embedding 真装配绑定）
+
+§19 M3-02 验收第 5 条原文：
+> 本地 embedding 断网可用；API embedding 首次启用有隐私确认弹窗
+
+§15.5 隐私断言第 5 条对应同款。
+
+§19 卡片还差 46 张。M3-02 卡片本身未勾选。
+
+### 74.2 本批动作清单（v1.64 基础机制层闭合，~165 行新增 + 16 用例）
+
+**contracts 层（`packages/contracts/src/errors/`）**：
+- `codes.ts` 加 `'E_EMBEDDING_CONSENT_MISSING'`
+- `shanhai-error.ts` 加 `EmbeddingConsentMissingError`（retryable=false，userMessage="API embedding 首次启用需要用户确认隐私"）
+
+**storage 层（`packages/storage/src/consent/consent-store.ts` NEW ~145 行）**：
+- `ConsentRecord` 类型：granted / grantedAt / endpoint / purpose
+- `ConsentFileV1` schema：version=1 + consents: Record<string, ConsentRecord>
+- zod schema 严格校验（`consentRecordSchema` / `consentFileV1Schema`）
+- `resolveConsentPath(dataDir)` → `<dataDir>/embeddings/consent.json`
+- `readConsent(dataDir)`：文件不存在 → 返空 / JSON.parse 失败 → 抛错 / schema 不匹配 → 抛错
+- `writeConsent(dataDir, record, kind?)` — 原子写（tmp + rename）；拒绝覆盖非法 schema
+- `revokeConsent(dataDir, kind?)` — 撤销某 kind
+- `hasApiEmbeddingConsent(dataDir)` — §0.10 守门；granted=false / 缺记录 / 非法 schema 都返 false
+- `packages/storage/src/index.ts` 加 `export * from './consent/consent-store.ts'`
+- `packages/storage/package.json` 加 `zod@^3.23.8`（§3.5 白名单）
+
+**kernel 层（`packages/kernel/src/runtime/bootstrap-runtime.ts`）**：
+- `RuntimeBootstrapOptions` 加 2 optional 字段：
+  - `embeddingBackendKind?: 'api' | 'local-onnx' | 'mock'` — caller 显式声明用哪种
+  - `embeddingConsentChecker?: (dataDir: string) => Promise<boolean>` — consent 检查钩子
+- `bootstrapRuntime` 主函数入口加 consent 检查（caller 显式声明 'api' 且 checker 返 false → 抛 `EmbeddingConsentMissingError`）
+- 缺省：`embeddingBackendKind` = `forceMockEmbedding === true ? 'mock' : 'local-onnx'`（向后兼容）
+
+### 74.3 关键设计选择
+
+- **§3.2 分层守门**：consent-store 在 storage 包；kernel / cli / desktop 都可依赖 storage（`scripts/check-boundaries.ts:16` storage→contracts 已登记）
+- **§0.4 显式失败**：caller 显式声明 'api' 但 consentChecker 返 false → 抛 `EmbeddingConsentMissingError`（不静默）；缺省 'local-onnx' 不触发（向后兼容 CLI 路径）
+- **§0.10 守门严格**：`hasApiEmbeddingConsent` 对 granted=false / 缺记录 / 非法 schema 都返 false（不抛错，caller 可 retry）
+- **§5.6.4 / §15.5「不静默修复」**：JSON.parse 失败 / schema 不匹配 → 抛错；writeConsent 拒绝覆盖非法文件
+- **原子写**：tmp + rename（§3.2 同 fs 内 = atomic）；不留 `.tmp` 残留
+- **zod 严格校验**：`consentRecordSchema` / `consentFileV1Schema` 严格（granted boolean / grantedAt 非空 string / endpoint nullable / purpose nullable）
+
+### 74.4 门禁实测（ADR-0014 纪律）
+
+- `pnpm exec biome ci .` 0 errors / 40 warnings（既有 +1 zod dep 噪音）
+- `pnpm typecheck` 14 workspace 0 错
+- `pnpm test` vitest **151 files / 2194 passed** / 20 skipped / 2 todo / 0 failed（净 +16 cases 相对 v1.63 2178：storage +12 / kernel +4）
+
+### 74.5 §0.5 DoD 收敛
+
+- 第 1 条 verify 守门 ✓（2194 passed，净 +16）
+- 第 2 条 deliverable 真能用 ✓（ConsentStore JSON 持久化 + bootstrapRuntime consentChecker 钩子；renderer dialog / IPC / 装配留 v2）
+- 第 3 条 §19 卡片还差 46 张（M3-02 卡片本身未勾选——renderer dialog 留 v2 闭合验收第 5 条）
+
+### 74.6 §0.1 硬规则守门
+
+- **硬规则 1 不得偏离 SPEC**：严格 §15.5 隐私断言 + §19 M3-02 验收第 5 条
+- **硬规则 2 不引入 SPEC 外依赖**：zod@^3.23.8 是 §3.5 白名单依赖（contracts 已用，storage 复用）
+- **硬规则 5 严格类型 / 6 no any**：zod schema 严格；`embeddingConsentChecker` 显式签名 `(dataDir: string) => Promise<boolean>`
+- **硬规则 9 不实现 SPEC 外功能**：未做 ①PrivacyConsentDialog renderer 组件（v2）②IPC `shanhai.embedding.consent.{check,grant,revoke}` 3 channel（v2）③desktop main.ts 装配 caller（v2）④config schema 集成（v2 留 config 扩口）
+- **硬规则 10 实证生效**：所有 5 个 package 的 typecheck + 测试 + lint 均过；schema 非法文件拒绝覆盖（不静默修复）
+
+### 74.7 与 §19 其它卡的关系
+
+- **M3-02 验收第 5 条**：本卡闭合「基础机制层」；v2 renderer dialog 闭合「用户面」
+- **M6-04 ONNX 模型下载器**：`download-binaries.ts` 同型（`download-sqlite-vec.ts` 也是仿此模板），未来 §6.7 隐私断言可类似地加 `consentChecker` 钩子
+- **§15.5 隐私断言**：本卡让 `§15.5 第 5 条 API embedding 首次启用隐私确认弹窗` 在机器层有基础设施
+- **§11.2 权限审批**：consent 与工具权限正交；consent 是出站前门，权限是出站中拦截
+
+详见 [docs/adr/0058-m3-02-api-embedding-consent.md](adr/0058-m3-02-api-embedding-consent.md) + SPEC v1.64。
+
+---
+
 ## ADR 索引
 
 | ADR | 主题 | 状态 |

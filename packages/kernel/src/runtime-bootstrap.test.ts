@@ -928,3 +928,105 @@ describe('runtime-bootstrap §19 M3-01 / P1-B — channelStatus vector backend',
     }
   });
 });
+
+// —— P1-A / §19 M3-02 验收第 5 条 / ADR-0058：API embedding 隐私同意钩子 ——
+describe('runtime-bootstrap §19 M3-02 / P1-A — API embedding consent', () => {
+  it('embeddingBackendKind=api + consentChecker=false → 抛 EmbeddingConsentMissingError', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'shanhai-p1a-noconsent-'));
+    await expect(
+      bootstrapRuntime({
+        dataDir,
+        workspaceRoot: dataDir,
+        providers: { chat: (req: unknown) => new EmptyChatProvider().chat(req as never) },
+        forceMockEmbedding: true,
+        embeddingBackendKind: 'api',
+        embeddingConsentChecker: async () => false,
+      }),
+    ).rejects.toThrow(/E_EMBEDDING_CONSENT_MISSING|user consent/);
+    try {
+      rmSync(dataDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+    } catch {
+      // ignore
+    }
+  });
+
+  it('embeddingBackendKind=api + consentChecker=true → bootstrap 成功', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'shanhai-p1a-consentok-'));
+    const rt = await bootstrapRuntime({
+      dataDir,
+      workspaceRoot: dataDir,
+      providers: { chat: (req: unknown) => new EmptyChatProvider().chat(req as never) },
+      forceMockEmbedding: true,
+      embeddingBackendKind: 'api',
+      embeddingConsentChecker: async () => true,
+    });
+    try {
+      expect(rt.channelStatus.embeddingKind).toBe('mock'); // forceMockEmbedding 优先于 embeddingBackendKind
+    } finally {
+      try {
+        await rt.shutdown();
+      } catch {
+        // ignore
+      }
+      try {
+        rmSync(dataDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+      } catch {
+        // ignore EBUSY on Windows
+      }
+    }
+  });
+
+  it('embeddingBackendKind=local-onnx + 无 consentChecker → 不抛（向后兼容）', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'shanhai-p1a-localok-'));
+    const rt = await bootstrapRuntime({
+      dataDir,
+      workspaceRoot: dataDir,
+      providers: { chat: (req: unknown) => new EmptyChatProvider().chat(req as never) },
+      forceMockEmbedding: true,
+      embeddingBackendKind: 'local-onnx',
+      // 不传 embeddingConsentChecker
+    });
+    try {
+      expect(rt.channelStatus.embeddingKind).toBe('mock');
+    } finally {
+      try {
+        await rt.shutdown();
+      } catch {
+        // ignore
+      }
+      try {
+        rmSync(dataDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+      } catch {
+        // ignore EBUSY on Windows
+      }
+    }
+  });
+
+  it('embeddingBackendKind=api + 缺 consentChecker → 不抛（caller 责任）', async () => {
+    // §0.4 显式失败：consentChecker 缺省 → 不检查（向后兼容；caller 显式声明 'api' 但
+    //   不提供 consentChecker 表示「我已知风险」—— 不是 §0.4 失败）
+    const dataDir = mkdtempSync(join(tmpdir(), 'shanhai-p1a-noschecker-'));
+    const rt = await bootstrapRuntime({
+      dataDir,
+      workspaceRoot: dataDir,
+      providers: { chat: (req: unknown) => new EmptyChatProvider().chat(req as never) },
+      forceMockEmbedding: true,
+      embeddingBackendKind: 'api',
+      // 故意不传 consentChecker
+    });
+    try {
+      expect(rt.channelStatus.embeddingKind).toBe('mock'); // forceMockEmbedding 仍然优先
+    } finally {
+      try {
+        await rt.shutdown();
+      } catch {
+        // ignore
+      }
+      try {
+        rmSync(dataDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+      } catch {
+        // ignore EBUSY on Windows
+      }
+    }
+  });
+});

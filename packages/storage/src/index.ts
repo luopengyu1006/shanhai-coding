@@ -1,6 +1,7 @@
 export const VERSION = '0.0.0';
 
 export * from './artifacts/artifact-store.ts';
+export * from './consent/consent-store.ts';
 export * from './db/connection.ts';
 export * from './db/migration-runner.ts';
 export * from './repos/event-store.ts';

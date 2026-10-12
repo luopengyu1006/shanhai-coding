@@ -291,6 +291,15 @@ export const EmbeddingPrefixViolationError = defineError(
   false,
   'embedding 前缀违反 §5.6.2',
 );
+// §19 M3-02 验收第 5 条 / P1-A：API embedding 首次启用要求显式用户同意
+//   caller 必须调用 consentStore.write() 后再启 API backend；否则 bootstrapRuntime
+//   抛 EmbeddingConsentMissingError（§0.4 显式失败，不静默）
+export const EmbeddingConsentMissingError = defineError(
+  'EmbeddingConsentMissingError',
+  'E_EMBEDDING_CONSENT_MISSING',
+  false,
+  'API embedding 首次启用需要用户确认隐私（请确认数据出站）',
+);
 export const EmbeddingChunkTooLongError = defineError(
   'EmbeddingChunkTooLongError',
   'E_EMBEDDING_CHUNK_TOO_LONG',
