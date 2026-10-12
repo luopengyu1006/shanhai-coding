@@ -272,19 +272,9 @@ export const DEFAULT_SLASH_COMMANDS: SlashCommand[] = [
 // M4-11：路由层契约 —— 每个 builtinAction 关联一个 handler（异步返回文本结果）。
 // handler 由调用方注入（runtime / desktop）。plugins 包只负责注册表 + 路由 + invoke。
 // 返回值是结构化结果，UI / CLI 都可消费。
-export type SlashCommandHandlerResult = {
-  // 给用户看的文本（CLI 直接打印；UI 在输入框附近提示）
-  text: string;
-  // 可选：触发副作用事件（标记前端组件刷新等）
-  refresh?: 'memory' | 'session' | 'budget' | 'config' | null;
-  // 可选：弹出 UI（modal / confirm）
-  prompt?: 'confirm_yolo' | 'pick_session' | 'pick_memory' | null;
-};
+import type { SlashCommandHandler, SlashCommandHandlerResult } from '@shanhai/contracts';
 
-export type SlashCommandHandler = (
-  cmd: SlashCommand,
-  args: readonly string[],
-) => Promise<SlashCommandHandlerResult>;
+export type { SlashCommandHandler, SlashCommandHandlerResult } from '@shanhai/contracts';
 
 export interface SlashCommandRegistryOptions {
   // 额外命令（如 plugin / skill 注入）

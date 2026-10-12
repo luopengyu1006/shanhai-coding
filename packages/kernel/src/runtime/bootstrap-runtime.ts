@@ -35,6 +35,7 @@
 import path from 'node:path';
 import type {
   AgentEvent,
+  ChannelStatus,
   SnapshotPort as ContractsSnapshotPort,
   EmbeddingBackend,
   EmbeddingModelSpec,
@@ -209,6 +210,11 @@ export interface RuntimeHandle {
   vectorBackend: VectorBackend;
   // A-2 / ADR-0023：embedding 后端（mock）；M6-04 接真后替换
   embeddingBackend: EmbeddingBackend;
+  // §19 M3-01 / ADR-0056：channel 实际启用状态（embedding / vector / semantic）+ 降级原因
+  //   用途：renderer 状态栏可见「向量检索已降级为 cosine-js」等提示；
+  //   v1 字段：embeddingKind / vectorKind / semanticEnabled / degraded / reason
+  //   后续：M3-01 sqlite-vec 装配卡把 vectorKind 接入 selectVectorBackend 的 actualKind 透传
+  channelStatus: ChannelStatus;
   // §19 M5-08 / ADR-0042 Step 1：RuntimePool（多 session 并行）
   pool: RuntimePool;
   /**
@@ -285,6 +291,10 @@ export interface RuntimeBootstrapOptions {
     onProgress?: (e: import('@shanhai/providers').EmbeddingDownloadProgress) => void;
   } | null;
   allowAutoEmbeddingDownload?: boolean;
+  // §0.1 hard rule 10：默认允许 ONNX 模型缺失时降级到 MockLocalEmbeddingAdapter
+  //   （stderr 警告）。CLI / desktop 默认 true（让 shanhai run / 桌面启动可用）；
+  //   测试可显式 opt-out 以验证「模型缺失即抛错」分支。
+  disableMockEmbeddingFallback?: boolean;
   // M5-10：TaskScheduler 轮询频率（缺省 60000ms / 1 分钟；测试可缩到 100ms）
   taskPollIntervalMs?: number;
   // M5-10：测试旁路（确定性时间 + ID）
@@ -298,6 +308,11 @@ export interface RuntimeBootstrapOptions {
     ownerPid?: number;
     now?: () => string;
   };
+  // §19 M4-10 / ADR-0055：Skill 自动激活 classifier（duck-type，plugins / SkillsLoaderRuntime 实现）
+  //   缺省 = undefined → PromptBuilder 不跑 classifier（CLI headless 场景）；
+  //   desktop / 测试可注入已 scan 完的 SkillsLoaderRuntime 实例。
+  skillClassifier?: import('../prompt/skill-classifier.ts').SkillClassifierLike;
+  skillClassifierConfig?: import('../prompt/skill-classifier.ts').ClassifierConfig;
 }
 
 // §12.4 / §19 M5-07：session_lock TTL（heartbeat_at 早于 now-TTL 即视为崩溃遗留）
@@ -325,9 +340,12 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
   // M5-10：TaskQueue + croner 调度（§10.6 D13）
   const taskScheduleRepo = new TaskScheduleRepository(db);
   const taskRunRepo = new TaskRunRepository(db);
+  // §19 M4-11 / ADR-0054：注入 usageRepo 让 costCap.snapshot() 返真实数据
+  //   （slash /budget 命令读取）
   const costCap = new GlobalCostCap({
     dailyCapUsd: (opts.dailyCostUsdCap ?? null) as never,
     monthlyCapUsd: (opts.monthlyCostUsdCap ?? null) as never,
+    ...(usageRepo ? { usageRepo } : {}),
   });
 
   // M3-12.2：完整装配 MemoryService（MemoryStore + MarkdownWriter + WorkingMemoryService）
@@ -373,7 +391,7 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
   // A-1 / ADR-0022 + A-2 / ADR-0023 + M6-04-2：retrieval + semantic 通道装配（拆出 helper）
   //   异步：buildSearchChannels 现在 await auto-download（§5.6.5）；缺模型 + 配置了
   //   embeddingDownloader → EmbeddingDownloader.downloadModel() → 拉完再重试构造 OnnxLocal。
-  const { retrievalService, semanticService, embeddingBackend, vectorBackend } =
+  const { retrievalService, semanticService, embeddingBackend, vectorBackend, channelStatus } =
     await buildSearchChannels(workspaceRoot, opts);
 
   // §19 M5-04 + M3-04：vector index 装配（SqliteIndexSink + 占位 IndexBuilder + onCheckpointRestore hook）
@@ -482,6 +500,8 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
       workspaceRoot,
       stageDetector,
       loopGuard,
+      ...(opts.skillClassifier ? { skillClassifier: opts.skillClassifier } : {}),
+      ...(opts.skillClassifierConfig ? { skillClassifierConfig: opts.skillClassifierConfig } : {}),
     }),
     // J-1 / ADR-0033 · L1.4：把 StageDetector + LoopGuard 实例注入 Orchestrator
     //   让 buildDefaultPromptInput 也能取 stage / nudges（与 assembleContext 双源）
@@ -606,6 +626,8 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
     semanticService,
     vectorBackend,
     embeddingBackend,
+    // §19 M3-01 / ADR-0056
+    channelStatus,
     // §19 M5-08 / ADR-0042 Step 1
     pool,
     attachSession: (sessionId) => pool.acquire(sessionId),
@@ -721,10 +743,23 @@ async function buildSearchChannels(
   semanticService: ReturnType<typeof createSemanticSearchService>;
   embeddingBackend: EmbeddingBackend;
   vectorBackend: VectorBackend;
+  channelStatus: ChannelStatus;
 }> {
   const retrievalService = createRipgrepSearchService({ defaultCwd: workspaceRoot });
   const embeddingSpec: EmbeddingModelSpec = opts.embeddingSpec ?? DEFAULT_LOCAL_EMBEDDING_SPEC;
   const projectKey = opts.projectKey ?? 'default';
+  // §19 M3-01 / ADR-0056：channel 状态收集（embeddingKind / vectorKind / degraded / reason）
+  //   当前 v1：embeddingKind 3 档（mock / local-onnx / api）+ vectorKind 恒为 cosine-js
+  //   后续：P1-B / M3-01 装配卡把 vectorKind 接入 selectVectorBackend.actualKind
+  const wantedEmbeddingKind: ChannelStatus['embeddingKind'] =
+    opts.forceMockEmbedding === true
+      ? 'mock'
+      : embeddingSpec.runtime === 'api'
+        ? 'api'
+        : 'local-onnx';
+  // §5.6.4 三向校验（spec.dims / model / backend 与 §16.2 配置对齐）；v1 装配路径恒通过
+  //   P1-B 接入 sqlite-vec 后此处接 selectVectorBackend 的 actualKind/degraded/reason
+  const semanticEnabled = true;
   // M3-02 + M6-04-2：本地 ONNX 通道默认装配走 OnnxLocalEmbeddingAdapter；
   //   - forceMockEmbedding=true → 走 MockLocalEmbeddingAdapter（测试 / benchmark）
   //   - 模型不存在抛 ConfigInvalidError；允许 auto-download 时 bootstrap 先拉模型再构造
@@ -745,14 +780,35 @@ async function buildSearchChannels(
       dims: embeddingSpec.dimensions,
     },
   });
-  return { retrievalService, semanticService, embeddingBackend, vectorBackend };
+  // §19 M3-01 / ADR-0056：推导 channelStatus。
+  //   规则：embeddingKind === 'mock' 且 caller 没显式要 mock → degraded=true（fallback 隐式）
+  //   rule：vectorKind 恒为 cosine-js（v1）；未来接 selectVectorBackend 时降级信号走 reason
+  //   reason：空字符串归一为 null（避免 UI 渲染「空 reason」闪烁）
+  const degradedByFallback = wantedEmbeddingKind === 'mock' && opts.forceMockEmbedding !== true;
+  const channelStatus: ChannelStatus = {
+    embeddingKind: wantedEmbeddingKind,
+    vectorKind: 'cosine-js',
+    semanticEnabled,
+    degraded: degradedByFallback,
+    reason: degradedByFallback
+      ? 'embedding fell back to mock (forceMockEmbedding not set; model unavailable)'
+      : null,
+  };
+  return {
+    retrievalService,
+    semanticService,
+    embeddingBackend,
+    vectorBackend,
+    channelStatus,
+  };
 }
 
 // 模型装配策略（async / M6-04-2 / §5.6.5）：
 //   1) 第一次构造 OnnxLocalEmbeddingAdapter（缺模型抛 ConfigInvalidError）
 //   2) 若是 ConfigInvalidError 且 allowAutoEmbeddingDownload !== false 且 opts.embeddingDownloader 非空
 //      → 用 EmbeddingDownloader 拉 spec.artifacts → 重试构造
-//   3) 仍失败 → 重抛 ConfigInvalidError 让 caller 决定（§0.4 显式失败）
+//   3) 仍失败 → 若 allowMockFallback !== false → 静默降级到 MockLocalEmbeddingAdapter（stderr 警告）
+//      否则 → 重抛 ConfigInvalidError 让 caller 决定（§0.4 显式失败）
 //   §15.5：opts.embeddingDownloader.downloader 必须限白名单（caller responsibility）；
 //     本函数不做白名单校验（属 caller 装配契约）。
 async function buildOnnxWithAutoDownload(
@@ -763,23 +819,83 @@ async function buildOnnxWithAutoDownload(
   try {
     return new OnnxLocalEmbeddingAdapter({ spec, modelDir });
   } catch (err0) {
-    const isConfigErr =
-      err0 instanceof Error &&
-      'code' in err0 &&
-      (err0 as { code?: string }).code === 'E_CONFIG_INVALID';
-    const allowAuto = opts.allowAutoEmbeddingDownload !== false;
-    const dlOpts = opts.embeddingDownloader ?? null;
-    if (!isConfigErr || !allowAuto || !dlOpts) throw err0;
-    // 触发自动下载（M6-04 §5.6.5）。
-    const ed = new EmbeddingDownloader({
-      modelDir,
-      downloader: dlOpts.downloader,
-      ...(dlOpts.onProgress ? { onProgress: dlOpts.onProgress } : {}),
-    });
-    const dr = await ed.downloadModel(spec);
-    if (!dr.ok) throw dr.error;
-    return new OnnxLocalEmbeddingAdapter({ spec, modelDir });
+    if (!isConfigInvalid(err0)) throw err0;
+    // 拆出 helper 走 auto-download / fallback 分支（守 cognitive complexity ≤ 15）
+    return await tryAutoDownloadThenFallback(spec, modelDir, opts, err0);
   }
+}
+
+function isConfigInvalid(err: unknown): boolean {
+  return (
+    err instanceof Error && 'code' in err && (err as { code?: string }).code === 'E_CONFIG_INVALID'
+  );
+}
+
+async function tryAutoDownloadThenFallback(
+  spec: EmbeddingModelSpec,
+  modelDir: string,
+  opts: RuntimeBootstrapOptions,
+  initialErr: unknown,
+): Promise<EmbeddingBackend> {
+  const allowAuto = opts.allowAutoEmbeddingDownload !== false;
+  const dlOpts = opts.embeddingDownloader ?? null;
+  if (allowAuto && dlOpts) {
+    const dr = await downloadModelWith(spec, modelDir, dlOpts);
+    if (dr.ok) {
+      try {
+        return new OnnxLocalEmbeddingAdapter({ spec, modelDir });
+      } catch (err1) {
+        return fallbackOrThrow(spec, modelDir, opts, err1);
+      }
+    }
+    return fallbackOrThrow(spec, modelDir, opts, dr.error);
+  }
+  return fallbackOrThrow(spec, modelDir, opts, initialErr);
+}
+
+async function downloadModelWith(
+  spec: EmbeddingModelSpec,
+  modelDir: string,
+  dlOpts: NonNullable<RuntimeBootstrapOptions['embeddingDownloader']>,
+): Promise<Awaited<ReturnType<EmbeddingDownloader['downloadModel']>>> {
+  const ed = new EmbeddingDownloader({
+    modelDir,
+    downloader: dlOpts.downloader,
+    ...(dlOpts.onProgress ? { onProgress: dlOpts.onProgress } : {}),
+  });
+  return ed.downloadModel(spec);
+}
+
+function fallbackOrThrow(
+  spec: EmbeddingModelSpec,
+  modelDir: string,
+  opts: RuntimeBootstrapOptions,
+  cause: unknown,
+): EmbeddingBackend {
+  if (!isFallbackEligible(cause, opts)) throw cause;
+  return mockFallback(spec, modelDir, cause);
+}
+
+function isFallbackEligible(_err: unknown, opts: RuntimeBootstrapOptions): boolean {
+  // 默认允许 mock fallback（CLI 场景：离线/无 model，shanhai run 不能直接挂掉）。
+  // opt-out：opts.disableMockEmbeddingFallback = true
+  return opts.disableMockEmbeddingFallback !== true;
+}
+
+function mockFallback(
+  spec: EmbeddingModelSpec,
+  modelDir: string,
+  cause: unknown,
+): EmbeddingBackend {
+  // §0.1 hard rule 10：失败不抛（降级而非中断）；stderr 警告（用户可观测）
+  const reason = cause instanceof Error ? cause.message : String(cause);
+  process.stderr.write(
+    `[shanhai:bootstrap] OnnxLocalEmbeddingAdapter unavailable at ${modelDir} for spec=${spec.id}; ` +
+      `falling back to MockLocalEmbeddingAdapter (semantic channel will be degraded, lexical+syntax unchanged). ` +
+      `cause: ${reason}\n` +
+      `[shanhai:bootstrap] Run \`shanhai models probe\` or set opts.embeddingDownloader to enable auto-download (M6-04).\n`,
+  );
+  return new MockLocalEmbeddingAdapter({ spec });
 }
 
 function resolveModelDir(specId: string, opts: RuntimeBootstrapOptions): string {
@@ -1104,6 +1220,9 @@ function buildAssembleContext(opts: {
   workspaceRoot: string;
   stageDetector: StageDetector;
   loopGuard: LoopGuard;
+  // §19 M4-10 / ADR-0055：Skill 自动激活 classifier（duck-type）
+  skillClassifier?: import('../prompt/skill-classifier.ts').SkillClassifierLike;
+  skillClassifierConfig?: import('../prompt/skill-classifier.ts').ClassifierConfig;
 }): AssembleContextFn {
   // L1.5 workingMemory 真实装配：snapshotWorkingMemory + renderWorkingMemoryForInjection
   const {
@@ -1114,6 +1233,8 @@ function buildAssembleContext(opts: {
     workingRepo,
     stageDetector,
     loopGuard,
+    skillClassifier,
+    skillClassifierConfig,
   } = opts;
   void workingRepo; // L1.5 待定（render path 仅需 memoryService.snapshotWorkingMemory）
   return async (input, _session) => {
@@ -1183,7 +1304,15 @@ function buildAssembleContext(opts: {
       // L1.4：StageDetector.getCurrentStage() 取最新 stage（heuristic 模式下每
       //   turn 才更新一次；assembleContext 不主动调 .detect() 以避免额外 LLM 调用）
       stage: stageDetector.getCurrentStage(),
+      // §19 M4-10 / ADR-0055：activeSkill 留给 PromptBuilder 自动激活路径
+      //   （classifier 缺时 → null；命中 → PromptBuilder 内部 render + 注入）。
+      //   slash /skill 路径另由 orchestrator 显式注入。
       activeSkill: null,
+      // §19 M4-10 / ADR-0055：自动激活 classifier（duck-type）
+      //   - desktop: 注入 SkillsLoaderRuntime 实例（§3.2 DI 通过 opt 透传，kernel 不 import plugins）
+      //   - CLI headless: undefined（不跑 classifier）
+      ...(skillClassifier ? { skillClassifier } : {}),
+      ...(skillClassifierConfig ? { skillClassifierConfig } : {}),
       // L1.4：LoopGuard.getRecentNudgeMessages(5) 取最近 5 条 nudge 字符串
       loopGuardNudges: [...loopGuard.getRecentNudgeMessages()],
       workspaceRoot,

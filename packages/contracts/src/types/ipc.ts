@@ -46,7 +46,15 @@ export type IpcChannel =
   | 'shanhai.usage.budgetStatus'
   // §19 M5-17 / ADR-0051 — Trace 浏览器：按 runId 拉 span 列表 + 单 span 详情
   | 'shanhai.trace.query'
-  | 'shanhai.trace.get';
+  | 'shanhai.trace.get'
+  // §19 M4-09 / ADR-0052 — Skills 加载器：catalog / activate / deactivate
+  | 'shanhai.skills.catalog'
+  | 'shanhai.skills.activate'
+  | 'shanhai.skills.deactivate'
+  // §19 M4-11 / ADR-0054 — Slash 命令路由：invoke 内置 / 技能斜杠命令
+  | 'shanhai.slash.invoke'
+  // §19 M3-01 / ADR-0056 — Channel 状态查询：embedding / vector / semantic 实际启用 + 降级原因
+  | 'shanhai.capabilities.status';
 
 export interface IpcRequestEnvelope<TParams = unknown> {
   channel: IpcChannel;
@@ -455,6 +463,14 @@ export const IPC_WHITELIST: readonly IpcChannel[] = [
   // §19 M5-17 / ADR-0051
   'shanhai.trace.query',
   'shanhai.trace.get',
+  // §19 M4-09 / ADR-0052
+  'shanhai.skills.catalog',
+  'shanhai.skills.activate',
+  'shanhai.skills.deactivate',
+  // §19 M4-11 / ADR-0054
+  'shanhai.slash.invoke',
+  // §19 M3-01 / ADR-0056
+  'shanhai.capabilities.status',
 ];
 
 // ───── §19 M5-17 / ADR-0051 Trace 浏览器 IPC envelope ─────────────────────
@@ -463,3 +479,104 @@ export const IPC_WHITELIST: readonly IpcChannel[] = [
 import type { TraceGetParams, TraceGetResult, TraceListResult, TraceQueryParams } from './trace.ts';
 
 export type { TraceGetParams, TraceGetResult, TraceListResult, TraceQueryParams };
+
+// ───── §19 M4-09 / ADR-0052 Skills 加载器 IPC envelope ────────────────────
+
+// Skill catalog 视图（系统注入用的轻量段 + 完整 catalog 视图）
+export interface SkillCatalogView {
+  name: string;
+  origin: 'builtin' | 'user' | 'plugin' | 'mcp_prompt';
+  displayName: string;
+  description: string;
+  whenNotToUse?: string;
+  triggers: readonly string[];
+  activated: boolean;
+  source: string;
+}
+
+// 激活后的 skill 完整内容（供上层拼接到 system prompt / context）
+export interface SkillActivatedView {
+  name: string;
+  displayName: string;
+  origin: 'builtin' | 'user' | 'plugin' | 'mcp_prompt';
+  instructions: string;
+  triggers: readonly string[];
+  allowedTools?: readonly string[];
+  whenNotToUse?: string;
+  source: string;
+}
+
+// catalog list 入参：可选 origin 限定（仅显示 builtin / user / plugin）
+export interface SkillsCatalogParams {
+  origin?: 'builtin' | 'user' | 'plugin' | 'mcp_prompt';
+}
+
+export interface SkillsCatalogResult {
+  skills: readonly SkillCatalogView[];
+  totalCount: number;
+  activatedCount: number;
+}
+
+export interface SkillsActivateParams {
+  name: string;
+}
+
+export interface SkillsActivateResult {
+  skill: SkillActivatedView | null;
+}
+
+export interface SkillsDeactivateParams {
+  name: string;
+}
+
+export interface SkillsDeactivateResult {
+  deactivated: boolean;
+}
+
+// §19 M4-11 / ADR-0054 — Slash 命令 invoke envelope
+//   line: `/budget` / `/status` / `/skill <name>` / 用户自定义 `/<name>`
+//   result.refresh / result.prompt 用于 renderer 侧触发副作用（reload / modal）
+export interface SlashInvokeParams {
+  line: string;
+  /** 当前活动 session（可选） */
+  sessionId?: SessionId | null;
+}
+
+export interface SlashInvokeResult {
+  text: string;
+  refresh?: 'memory' | 'session' | 'budget' | 'config' | null;
+  prompt?: 'confirm_yolo' | 'pick_session' | 'pick_memory' | null;
+}
+
+// §19 M3-01 / ADR-0056 — Channel 状态（embedding / vector / semantic 实际启用 + 降级原因）
+//
+//   用途：让 renderer 在状态栏显示「向量检索已降级为 cosine-js」等提示，
+//   对应 §5.6.4 三向校验失败 / §18.3 原生模块缺失 / §6 「降级原则」等场景。
+//
+//   字段契约：
+//   - embeddingKind: 实际装配的 embedding 后端（mock / local-onnx / api）。
+//     注：§19 M3-02 v1 仍走 local-onnx（M3-04 / M6-04）；api 通道待 P1-A 与装配卡完成。
+//   - vectorKind: 实际装配的 vector 后端（sqlite-vec / cosine-js）。
+//     若 spec.backend='sqlite-vec' 但 extension 加载失败 → cosine-js + degraded=true + reason。
+//   - semanticEnabled: §5.6.4 三向校验通过与否（任一维度对不上 / 缺后端 → false）。
+//   - degraded: 任一通道降级即 true（用于状态栏黄色警示）。
+//   - reason: 人类可读的降级原因（来自 selectVectorBackend.reason 或 buildOnnxWithAutoDownload）。
+export interface ChannelStatus {
+  embeddingKind: 'mock' | 'local-onnx' | 'api';
+  vectorKind: 'sqlite-vec' | 'cosine-js';
+  semanticEnabled: boolean;
+  degraded: boolean;
+  /** 降级原因；degraded=false 时缺省 null。空字符串视为缺省。 */
+  reason: string | null;
+}
+
+export interface CapabilitiesStatusParams {
+  // 预留：未来 v2 支持按 sessionId 过滤（多 session 切换时）
+  sessionId?: SessionId | null;
+}
+
+export interface CapabilitiesStatusResult {
+  status: ChannelStatus;
+  /** 采集时间（ISO），renderer 缓存判断用 */
+  asOfIsoTimestamp: IsoTimestamp;
+}

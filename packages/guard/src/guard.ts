@@ -56,7 +56,7 @@ export class Guard {
   }
 
   private authorizeViaYolo(req: AuthorizeRequest): AuthorizeOutcome | null {
-    if (!this.isYolo() || !this.yoloAppliesForWorkspace()) return null;
+    if (!this.isYoloEnabled() || !this.yoloAppliesForWorkspace()) return null;
     const detail = req.detail;
     if (detail.tier === 'destructive') return { allowed: 'ask', request: detail };
     if (this.isOutsideWorkspace(req)) return { allowed: 'ask', request: detail };
@@ -101,7 +101,7 @@ export class Guard {
     this.rules.delete(id);
   }
 
-  isYolo(): boolean {
+  isYoloEnabled(): boolean {
     if (!this.yolo.active) return false;
     if (this.yolo.expiresAt != null && Date.now() > Date.parse(this.yolo.expiresAt)) {
       this.yolo.active = false;

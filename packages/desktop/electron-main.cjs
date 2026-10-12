@@ -2,10 +2,10 @@
 //
 //   * 本文件由 package.json `main` 加载，必须为 CommonJS（Electron CJS 入口）；
 //     工作区为 ESM，故显式采用 `.cjs` 后缀。
-//   * 不在 require() 时副作用自动拉起；当且仅当以下两条同时成立才启动：
-//       ① require.main === module      （被 Electron 作为入口加载）
-//       ② process.versions.electron !== undefined （真正在 Electron 主进程内）
-//     这是 vitest 环境下不会被自动调用的关键护栏（SPEC §0.1 硬规则：测试不得污染进程）。
+//   * 不在 require() 时副作用自动拉起；guard 见 isElectronMain() 注释（ADR-0047
+//     原钉 `require.main === module`；Electron 28+ 在 type:module 包里加载 CJS
+//     主入口时 `require.main` 不再指向入口文件——已迁移到 `process.type === 'browser'`）。
+//   * vitest 单测下两个条件都不成立 → main() 不自动拉起（SPEC §0.1 硬规则）。
 //   * 入口函数 main() 通过 `import('./dist/index.js')` 拿到编译产物里的
 //     bootstrapElectronEntry，再由后者走 `dynamic import('electron')` 加载运行时 API。
 //   * 缺 dist（开发机尚未构建）时给出明确指引并 exit(1)，不抛 ENOENT 让 Electron 闪烁关掉。
@@ -41,7 +41,14 @@ async function main() {
 }
 
 function isElectronMain() {
-  return require.main === module && typeof process.versions.electron !== 'undefined';
+  // ADR-0047 / SPEC §2.2 历史上钉 `require.main === module && process.versions.electron`
+  // 作为 Electron 主入口判定（vitest 守护）。但 Electron 28+ 在
+  // `packages/desktop/package.json` 标 `"type": "module"` 的包里加载 CJS 主入口
+  // （electron-main.cjs）时，`require.main` 不再指向入口文件 → main() 永远不自执行
+  // → 桌面壳 hang。Electron 自己用 `process.type` 标识主/渲染/utility 进程，
+  // `process.type === 'browser'` 即「当前是 Electron 主进程」——这是 Electron
+  // 官方推荐 signal（Node 上 process.type 为 undefined → vitest 守护依然成立）。
+  return Boolean(process.versions.electron) && process.type === 'browser';
 }
 
 if (isElectronMain()) {

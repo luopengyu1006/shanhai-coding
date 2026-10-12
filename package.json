@@ -23,6 +23,7 @@
   },
   "devDependencies": {
     "@biomejs/biome": "^2.5.14",
+    "@electron/rebuild": "^4.2.1",
     "@types/node": "^22.15.3",
     "@vitest/coverage-v8": "^5.0.1",
     "tsx": "^4.23.15",

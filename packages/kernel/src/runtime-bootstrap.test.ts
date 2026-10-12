@@ -400,7 +400,7 @@ describe('runtime-bootstrap M6-04-2: auto-download embedding model', () => {
     }
   });
 
-  it('throws ConfigInvalidError when model missing + no downloader', async () => {
+  it('throws ConfigInvalidError when model missing + no downloader + fallback disabled', async () => {
     const dataDir = mkdtempSync(join(tmpdir(), 'shanhai-m6-04-2-nodl-'));
     try {
       await expect(
@@ -409,6 +409,7 @@ describe('runtime-bootstrap M6-04-2: auto-download embedding model', () => {
           workspaceRoot: dataDir,
           providers: { chat: () => new EmptyChatProvider().chat({} as never) },
           forceMockEmbedding: false,
+          disableMockEmbeddingFallback: true,
           // embeddingDownloader 留空 → 触发 §0.4 显式失败契约
         }),
       ).rejects.toThrow(/model directory not found/);
@@ -417,7 +418,7 @@ describe('runtime-bootstrap M6-04-2: auto-download embedding model', () => {
     }
   });
 
-  it('throws ConfigInvalidError when allowAutoEmbeddingDownload=false', async () => {
+  it('throws ConfigInvalidError when allowAutoEmbeddingDownload=false + fallback disabled', async () => {
     const dataDir = mkdtempSync(join(tmpdir(), 'shanhai-m6-04-2-noallow-'));
     try {
       const fakeDownloader = {
@@ -431,6 +432,7 @@ describe('runtime-bootstrap M6-04-2: auto-download embedding model', () => {
           forceMockEmbedding: false,
           embeddingDownloader: { downloader: fakeDownloader as never },
           allowAutoEmbeddingDownload: false,
+          disableMockEmbeddingFallback: true,
         }),
       ).rejects.toThrow(/model directory not found/);
     } finally {
@@ -438,7 +440,7 @@ describe('runtime-bootstrap M6-04-2: auto-download embedding model', () => {
     }
   });
 
-  it('propagates download error when auto-download fails', async () => {
+  it('propagates download error when auto-download fails + fallback disabled', async () => {
     const dataDir = mkdtempSync(join(tmpdir(), 'shanhai-m6-04-2-dlfail-'));
     try {
       const failDownloader = {
@@ -454,8 +456,32 @@ describe('runtime-bootstrap M6-04-2: auto-download embedding model', () => {
           providers: { chat: () => new EmptyChatProvider().chat({} as never) },
           forceMockEmbedding: false,
           embeddingDownloader: { downloader: failDownloader as never },
+          disableMockEmbeddingFallback: true,
         }),
       ).rejects.toThrow(/simulated network failure/);
+    } finally {
+      safeRm(dataDir);
+    }
+  });
+
+  // §0.1 hard rule 10 / ADR-0053：默认允许 mock fallback（CLI / desktop 离线场景）
+  it('default fallback: model missing + no downloader → MockLocalEmbeddingAdapter', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'shanhai-m6-04-2-fb-ok-'));
+    try {
+      const rt = await bootstrapRuntime({
+        dataDir,
+        workspaceRoot: dataDir,
+        providers: { chat: () => new EmptyChatProvider().chat({} as never) },
+        forceMockEmbedding: false,
+        // 默认 disableMockEmbeddingFallback=undefined → fallback enabled
+      });
+      try {
+        // embeddingBackend 应为 mock fallback（不是 OnnxLocal）
+        const className = rt.embeddingBackend.constructor.name;
+        expect(className).toBe('MockLocalEmbeddingAdapter');
+      } finally {
+        await rt.shutdown();
+      }
     } finally {
       safeRm(dataDir);
     }

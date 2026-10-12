@@ -272,4 +272,164 @@ export class SessionRepository extends Repository {
     );
     return { json, eventCount: events.length, byteSize: Buffer.byteLength(json, 'utf-8') };
   }
+
+  /**
+   * §19 M5-09 Phase 2 (ADR-0053)：导出为人类可读 Markdown 转写。
+   *   输出：会话元数据头部 + 按时间排序的对话流（user / assistant / tool）
+   *   + 工具调用 inline（参数与结果）。tool_call/tool_result 配对合并展示。
+   *   不写盘；调用方负责落盘。用于 IPC `shanhai.session.export` + CLI `shanhai session export --format md`。
+   */
+  // biome-ignore lint/complexity/noExcessiveCognitiveComplexity: 4 case 分支（user/assistant/tool.start/tool.done）+ 脚注 helper（§0.1 hard rule 9 做窄）
+  exportMarkdown(id: SessionId): {
+    markdown: string;
+    eventCount: number;
+    byteSize: number;
+  } {
+    const row = this.get<SessionRow>('SELECT * FROM session WHERE id = $id', { $id: id });
+    if (!row) throw new Error(`session not found: ${id}`);
+    const eventRows = this.all<{
+      seq: number;
+      type: string;
+      run_id: string | null;
+      at: string;
+      payload: string;
+    }>(
+      'SELECT seq, type, run_id, at, payload FROM session_event WHERE session_id = $sid ORDER BY seq ASC',
+      { $sid: id },
+    );
+    const tags = JSON.parse(row.tags_json) as string[];
+    const meta = {
+      id: row.id,
+      title: row.title,
+      parentSessionId: row.parent_session_id,
+      workspaceRoot: row.workspace_root,
+      projectKey: row.project_key,
+      profileId: row.profile_id,
+      status: row.status,
+      tags,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+      lastEventSeq: row.last_event_seq,
+    };
+    const lines: string[] = [];
+    lines.push(`# ${meta.title || meta.id}`);
+    lines.push('');
+    lines.push(`- **session_id**: \`${meta.id}\``);
+    if (meta.parentSessionId) lines.push(`- **parent**: \`${meta.parentSessionId}\``);
+    lines.push(`- **status**: \`${meta.status}\``);
+    lines.push(`- **workspace**: \`${meta.workspaceRoot}\``);
+    lines.push(`- **profile**: \`${meta.profileId}\``);
+    lines.push(`- **project**: \`${meta.projectKey}\``);
+    lines.push(`- **created**: ${meta.createdAt}`);
+    lines.push(`- **updated**: ${meta.updatedAt}`);
+    lines.push(`- **last_event_seq**: ${meta.lastEventSeq}`);
+    if (meta.tags.length > 0) {
+      lines.push(`- **tags**: ${meta.tags.map((t) => `\`${t}\``).join(', ')}`);
+    }
+    lines.push('');
+    lines.push('---');
+    lines.push('');
+    lines.push(`*Exported at ${new Date().toISOString()} · ${eventRows.length} events*`);
+    lines.push('');
+
+    // 配对 tool_call.started 与 tool_call.completed 渲染（避免重复）
+    const pendingToolCalls = new Map<string, { name: string; args: unknown }>();
+    let userTurnIndex = 0;
+    let inFootnote = false;
+    const openFootnote = () => {
+      if (!inFootnote) {
+        lines.push('<!--');
+        inFootnote = true;
+      }
+    };
+    const closeFootnote = () => {
+      if (inFootnote) {
+        lines.push('-->');
+        lines.push('');
+        inFootnote = false;
+      }
+    };
+    for (const r of eventRows) {
+      // §19 M5-09 / §9.8：r.payload 是 SessionEvent 整体（type + payload）；
+      //   inner payload 字段（message.text / tool_call.args）位于 nested payload 对象
+      const ev = JSON.parse(r.payload) as Record<string, unknown>;
+      const p = (ev['payload'] as Record<string, unknown> | undefined) ?? ev;
+      const ts = new Date(r.at).toISOString();
+      switch (r.type) {
+        case 'message.user': {
+          closeFootnote();
+          const text = (p['text'] as string) ?? '';
+          if (text.length === 0) continue;
+          userTurnIndex += 1;
+          lines.push(`## User · turn ${userTurnIndex}`);
+          lines.push(`*${ts}*`);
+          lines.push('');
+          lines.push('```');
+          lines.push(text);
+          lines.push('```');
+          lines.push('');
+          break;
+        }
+        case 'message.assistant': {
+          closeFootnote();
+          const text = (p['text'] as string) ?? '';
+          if (text.length === 0) continue;
+          lines.push(`### Assistant`);
+          lines.push(`*${ts}*`);
+          lines.push('');
+          lines.push(text);
+          lines.push('');
+          break;
+        }
+        case 'tool.call.started': {
+          closeFootnote();
+          const callId = (p['toolCallId'] as string) ?? '';
+          const name = (p['name'] as string) ?? '';
+          const args = p['args'] ?? {};
+          pendingToolCalls.set(callId, { name, args });
+          break;
+        }
+        case 'tool.call.completed': {
+          closeFootnote();
+          const callId = (p['toolCallId'] as string) ?? '';
+          const tc = pendingToolCalls.get(callId);
+          pendingToolCalls.delete(callId);
+          const toolName = tc?.name ?? (p['name'] as string) ?? 'unknown';
+          lines.push(`#### Tool · ${toolName}`);
+          lines.push(`*${ts}*`);
+          if (tc !== undefined) {
+            lines.push('');
+            lines.push('**args**:');
+            lines.push('```json');
+            lines.push(JSON.stringify(tc.args, null, 2));
+            lines.push('```');
+          }
+          const result = p['result'];
+          if (result !== undefined) {
+            lines.push('');
+            lines.push('**result**:');
+            const rstr = typeof result === 'string' ? result : JSON.stringify(result, null, 2);
+            lines.push(rstr.length > 2000 ? `${rstr.slice(0, 2000)}\n... (truncated)` : rstr);
+          }
+          if (p['isError'] === true) {
+            lines.push('');
+            lines.push('> ❌ tool error');
+          }
+          lines.push('');
+          break;
+        }
+        default:
+          // 其它事件（run.start / run.end / cost.cap.exceeded 等）折叠到脚注
+          openFootnote();
+          lines.push(`*${ts} · ${r.type} · ${JSON.stringify(ev).slice(0, 120)}*`);
+          lines.push('');
+          break;
+      }
+    }
+    closeFootnote();
+    lines.push('---');
+    lines.push(`*End of session · ${eventRows.length} events*`);
+    const md = lines.join('\n');
+    return { markdown: md, eventCount: eventRows.length, byteSize: Buffer.byteLength(md, 'utf-8') };
+  }
 }

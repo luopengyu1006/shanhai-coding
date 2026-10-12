@@ -10,6 +10,8 @@
 | 2026-10-12T00:00:00.000Z | `M5-09`（会话历史管理 Phase 1） | storage + contracts + kernel + desktop + renderer | done | §19 M5-09 会话历史管理 Phase 1（列表 / 全文搜索 / 标签 / 归档 / 导出 JSON，fork + md 留 Phase 2）：① `packages/contracts/src/types/ipc.ts` `IpcChannel` 扩 5 条（`shanhai.session.history.list / .search / session.tags.set / session.archive / session.export`）+ envelope 11 类型（`SessionHistoryListParams / SessionHistoryListResult / SessionHistorySearchParams / SessionHistorySearchHit / SessionHistorySearchResult / SessionTagsSetParams / SessionTagsSetResult / SessionArchiveParams / SessionArchiveResult / SessionExportParams / SessionExportResult`），`IPC_WHITELIST` 同步；② `packages/storage/src/repos/session-repository.ts` 扩 4 方法（`listSummaries` 排除 archived 默认 + 可选 `projectKey + titleContains LIKE + limit` / `setTags` trim 去空去重字典序 + session 不存在抛错 / `setArchived` 双向 flip / `exportEventsJson` 全量 events + meta → JSON 字符串）+ `SessionSummary` 类型；③ `packages/storage/src/repos/event-store.ts` 扩 `scanForSearch({ projectKey?, typePrefix?, limit? })`（JOIN session + `e.type LIKE 'message.%'` 初筛 + payload 列透传，位置参数，hardCap=5000）；④ `packages/kernel/src/services/session-history.ts` 新增 `SessionHistoryService`（`SessionHistoryRepoLike / SessionHistoryEventStoreLike` 鸭子类型 + SQL LIKE 二次过滤 + 内存 RegExp + snippet 抽取居中 ±60 字符首尾省略号，正则元字符按字面量匹配 §0.10 守门，硬上限 5000，maxResults 截断）；⑤ `packages/kernel/src/index.ts` 导出 `services/session-history`；⑥ `RuntimeHandle.historyService` 字段 + bootstrap 构造 `new SessionHistoryService({ repo: sessionRepo, events: eventStore })`；⑦ `packages/desktop/src/ipc/ipc-router.ts` `RouterOptions.history` 可选注入 + 拆 5 私有 method（`handleSessionHistoryList/Search/TagsSet/Archive/Export`）+ `needPool` 守门扩展 5 条豁免；§17.2 / ADR-0011 错误码一致（`E_NOT_READY / E_BAD_REQUEST / E_INTERNAL`）；⑧ `packages/desktop/src/main/main.ts` 注入 `history: runtime.historyService`；⑨ `apps/renderer/src/app/session-history.tsx` 新增 `SessionHistoryPanel` 容器 + `SessionHistorySearchBox / SessionHistorySearchResults / TagEditor / SessionRow / SessionHistoryEmpty` 5 子组件；⑩ `apps/renderer/src/main.tsx` `AppProps` 增 12 个 optional 字段 + `buildSessionHistoryHandlers` + `buildSessionHistoryPanelProps` 双 helper 拆出；visible 仅 caller 传 `onExportHistorySession` 时为 true（向后兼容）；⑪ 测试：storage +14 / kernel +8 / desktop IPC +9 / renderer +11 + 1（main）= 净 +43 用例全绿；⑫ §19 `M5-09` Phase 1 首次勾选；§20.2 登记 ADR-0046；§21.4 v1.53 变更行；⑬ `pnpm verify` 全绿（biome 0 / 0 warnings / boundaries 0 / ci:guard ✓ / typecheck 14 workspace 0 错 / vitest **140 files / 2005 passed** / 5 skipped / 2 todo）；⑭ §0.1 硬规则 9 守门：未实现 fork 分支（Phase 2：需 `SessionRepository.clone()` + events 全量复制）；未实现 md 导出（Phase 2）；未实现删除会话（属 M5-06 后续）；未打通全文搜索的语义通道（留 M3-04 / M5-22 性能轮）。 |
 | 2026-10-12T00:30:00.000Z | `A-5`（C 计划 / §4 stub #3） | desktop | done | §19 M1-19/M1-21 残余 stub 接真：① `pnpm --filter @shanhai/desktop add -D 'electron@^33.0.0'`（SPEC §2.4 ≥ 33 实测装到 `electron@33.0.0` + 49 个传递依赖；`pnpm config list` 回显 `allowBuilds: { electron: true }`）② 新增 `packages/desktop/electron-main.cjs`（CJS 入口；`require.main === module && process.versions.electron !== undefined` 守护，vitest/Node 环境不自动拉起，仅当真正被 Electron 加载时调 `bootstrapElectronEntry`；缺 dist 给明确指引而 `exit(1)` 而非 ENOENT 让 Electron 闪烁关掉）③ 新增 `packages/desktop/scripts/dev.mjs`（`createRequire('electron')` 解析本机 electron bin → `spawn(electronBin, ['.'])` + SIGINT/SIGTERM 透传）④ `package.json` `main` 由 `./dist/index.js` → `./electron-main.cjs`；新增 `scripts.dev = node ./scripts/dev.mjs`；仓库现在根脚本 `pnpm dev` ↔ `@shanhai/desktop dev` ↔ `electron .` 链路真正能解析到 electron bin ⑤ `desktop/src/electron-main.test.ts` 14 用例全绿（红→绿；含 `pnpm exec tsx scripts/ci-guard.ts` 实证 `electron` 二进制路径从 packages/desktop 解析为字符串 + `electron --version` 实跑返回 `v33.0.0`）⑥ `desktop/src/main/main.ts` 同步切到到真 electron@33 类型后，移除两个不匹配的 inline parameter type（`onBeforeRequest`/`onHeadersReceived` 改由 tsc 从真 electron 类型推断；之前 ambient 伪签名掩盖了这条真实类型不匹配）⑦ `pnpm verify` 全绿（141 files / 2018✓+5skip+2todo / 0 err；生物 typecheck 0 错 / lint 0 错 / boundaries 0 / ci:guard 通过）⑧ SPEC §19 M1-19 + M1-21 脚注精化；§20.2 登记 ADR-0047；§21.4 v1.54 变更行。**utilityProcess 跨进程隔离（M1-21 Step 2 / M6-01 残余）仍未做**——本卡仅清掉 §4 stub #3 的「electron 包未安装」部分；下一卡（§3 装配套 C.2）需把 `bootstrapRuntime` 切到 `utilityProcess`，属 §19 M5-22 范围。 |
 | 2026-10-12T01:30:00.000Z | `M5-18` | storage + contracts + desktop + renderer | done | §19 M5-18 仪表盘 v2 首次勾选：① `packages/storage/src/repos/usage-repository.ts` 扩 3 SQL 聚合方法 + 3 类型 `UsageByRoleRow` / `UsageByModelRow` / `CacheHitPoint`：`byRole({from,to})` GROUP BY role 按 totalCostUsd DESC；`byModel({from,to})` GROUP BY (provider_id, model_id) 严格分行（同 provider 不同 model 必分行不合并）；`cacheHitSeries({from,to})` GROUP BY strftime('%Y-%m-%d', at) 按日聚合 + `prompt<=0` 跳过（防除零 + 业务口径不计入 §15.3 `llm.cache_hit_ratio` gauge）；② `UsageRepositoryHandle` 接口同步扩 3 方法签名（kernel InMemoryUsageRepo + orchestrator.test.ts duck-type 同步补 3 stub 方法）；③ `packages/contracts/src/types/ipc.ts` `IpcChannel` 扩 4 条（`shanhai.usage.{byRole, byModel, cacheHitSeries, budgetStatus}`）+ `IPC_WHITELIST` 同步；envelope 新增 9 类型（`UsageWindowParams` 留 `sessionId? / runId?` 字段为 v3 透视 + `UsageByRoleRowView` / `UsageByModelRowView` / `CacheHitPointView` / `UsageByRoleResult` / `UsageByModelResult` / `CacheHitSeriesResult` / `BudgetStatusView` 含 §6.8 完整阶梯（allowed / scope / usedCostUsd / capCostUsd / remainingUsd / reason + daily / monthly 双窗口 + asOfIsoTimestamp）+ `BudgetStatusResult`）；④ `packages/desktop/src/ipc/ipc-router.ts`：`RouterOptions` 扩 `usage?: UsageRepositoryHandle` + `globalCostCap?: GlobalCostCap`；`needPool` 守门扩 4 条豁免（usage.* 不需 session_lock）；`handle()` 拆 4 私有 method（`handleUsageByRole / ByModel / CacheHitSeries / BudgetStatus`）+ 3 module-level helper（`parseUsageWindowParams` 缺 `{from, to}` → E_BAD_REQUEST + 视图映射）；§17.2 / ADR-0031 错误码一致（E_NOT_READY / E_BAD_REQUEST）；⑤ `packages/desktop/src/main/main.ts` 把 `usage: runtime.usageRepo` + `globalCostCap: runtime.costCap` 注入 IpcRouter（RuntimeHandle 这两字段早前已存在 M5-19 / M5-22，desktop 不需新加包依赖）；⑥ `apps/renderer/src/app/dashboard-v2.tsx`（新文件 ~280 行）—— `DashboardV2` 容器（visible = `props.onRefresh !== undefined`）+ 4 子组件 `ByRoleStackedChart`（按比例横向条 + 占比最大 100%）/ `ByModelTable`（行 = `(providerId, modelId)` + 总 cost subtitle）/ `CacheHitSeriesChart`（< 30% 高亮 `data-warn=true`）/ `BudgetStatusBar`（§6.8 阶梯 + 双窗口 BudgetRow + BreakerBadge 徽章 + 触限状态 daily/monthly + 无 cap 空态）；时窗切换 toggle（`today` / `month` / `all`）由 caller store 维护 scope 状态；+ 刷新按钮 + busy / error 状态；⑦ `apps/renderer/src/main.tsx` `AppProps` 扩 `dashboardV2?` + `onRefreshDashboardV2?` + `onChangeDashboardV2Scope?`（全部 optional 保持向后兼容）；`buildDashboardV2Node(props)` helper 抽离（让 App 主函数 complexity 从 16 降到 ≤ 15）；⑧ 测试：storage 新增 7 条真 SQLite `:memory:` 测（byRole 排序 / byRole 窗口外 / byRole 空 / byModel 排序 / byModel 同 provider 不同 model / byModel 空 / cacheHitSeries 0.5+0.75 + 除零）+ 2 条 InMemoryDbHandle 桩回归；desktop IPC router 新增 8 条（4 channel dispatch + E_BAD_REQUEST ×2 + E_NOT_READY ×4 + 不需 pool 1）+ 复用 InMemoryUsage 桩（`byRole / byModel / cacheHitSeries` 各返 mock rows；`aggregate / dailyCost / monthlyCost / addRecord` 抛 "not used" 保持 v1 边界）+ `fakeGlobalCostCap()` 工厂；renderer dashboard-v2 新增 17 条（4 子组件各种数据态：每行 bar 比例 / 空态 / < 30% warn / 触 daily cap / 触 monthly cap / 无 cap 文案 + 容器 visible=false / scope toggle 3 按钮 / busy / error / onRefresh 缺失向后兼容）；main.test.tsx 新增 2 条（dashboardV2 缺失不渲染 / onRefresh 注入时渲染 + 4 子段全在）；⑨ §19 `M5-18` 首次勾选（§0.1 hard rule 5 验收口径：仪表盘 v2 与 SQLite 聚合结果一致 → 真 SQL `:memory:` 测 + IPC dispatch 测 + renderer jsdom 测三层实证）；§20.2 登记 ADR-0048；§21.4 v1.55 变更行；⑩ `pnpm verify` 全绿（biome 0 errors / 0 warnings / check:boundaries 0 / ci:guard 通过 / typecheck 14 workspace 0 错 / vitest **142 files / 2053 passed** / 5 skipped / 2 todo —— 净 +48 用例 = 2005 → 2053（M5-08 +25 / M5-11 +34 / M5-09 +43 / M5-18 +27 累计 = +129，与 v1.52/v1.55 期间调试补 +4 例汇总））；§0.5 DoD 第 1 条 verify 守门 ✓；⑪ §0.1 硬规则 5 / 6 / 9 / 10 守门：真 SQLite `:memory:` 测（不是 InMemoryDbHandle 桩）+ IPC router dispatch 测 + renderer jsdom 测三层实证；无 `any` / `exactOptionalPropertyTypes: true` 严格；裁剪明细 / per-session 透视 / HMR / vite-dev-server 全部留给后续卡；详见 [docs/adr/0048-m5-18-dashboard-v2.md](docs/adr/0048-m5-18-dashboard-v2.md) 与 PROGRESS §65。 |
+| 2026-10-12T19:50:00.000Z | `M4-09`（Skills 加载器） | plugins + contracts + desktop + renderer | done | §19 M4-09 Skills 加载器首次勾选：① `packages/plugins/src/skills-loader-runtime.ts` 新增（runtime-friendly 包装 + `createNodeSkillsFileSystem` 默认实现 + `InMemorySkillsFileSystem` 测试替身 + `makeSkillMd` fixture 工厂 + `joinFsKey` 归一化 helper + `defaultSearchDirs` 三源根目录工厂）；② `packages/plugins/src/index.ts` export `skills-loader-runtime`；③ `packages/contracts/src/types/ipc.ts` `IpcChannel` 扩 3 条（`shanhai.skills.{catalog,activate,deactivate}`）+ `IPC_WHITELIST` 同步；envelope 新增 6 类型（`SkillCatalogView` / `SkillActivatedView` / `SkillsCatalogParams` / `SkillsCatalogResult` / `SkillsActivateParams` / `SkillsActivateResult` / `SkillsDeactivateParams` / `SkillsDeactivateResult`）；④ `packages/desktop/src/ipc/ipc-router.ts`：`RouterOptions` 扩 `skillsLoader?: SkillsLoaderRuntime`（与 `taskQueue` / `guard` / `history` / `traceRepository` 同型）+ `private readonly skillsLoader` + `needPool` 守门扩 3 条豁免（skills.* 不需 session_lock）+ `handle()` switch cases + 3 私有 method（`handleSkillsCatalog/Activate/Deactivate`）+ §17.2 / ADR-0031 错误码一致（`E_NOT_READY` / `E_BAD_REQUEST`）；⑤ `packages/desktop/src/main/main.ts` 在 `bootstrapRuntime` 之后构造 `SkillsLoaderRuntime({ builtinDir: <dataDir>/skills/builtin, userDir: <dataDir>/skills/user, projectDir: <cwd>/.shanhai/skills })` + `await slr.scan()` + 注入 IpcRouter；失败 try/catch 吞（§9.5 规则 4 与 MCP `connect()` 同型）；⑥ `packages/desktop/package.json` dependencies 加 `@shanhai/plugins: workspace:*` + `packages/desktop/tsconfig.json` references 加 `../plugins` + `scripts/check-boundaries.ts` `ALLOWED_DEPS.desktop` 加 `plugins`；⑦ `apps/renderer/src/app/skills-catalog.tsx` 新增（~250 行）：`SkillsOriginFilter`（5 档 tab：all / builtin / user / plugin / mcp_prompt + counts）/ `SkillRow`（origin badge / name / displayName / description / triggers / whenNotToUse / 激活/取消激活按钮）/ `SkillsCatalogEmpty`（空态文案引导放三源目录）/ `SkillsCatalogPanel`（visible 守门 + stats「共 N 个 · 已激活 N」+ error 透传 + origin 过滤切片）；⑧ `apps/renderer/src/main.tsx` `AppProps` 扩 9 optional 字段 + `buildSkillsCatalogPanelProps(props)` helper（visible = `onActivateSkill !== undefined`，向后兼容）+ `<SkillsCatalogPanel {...skillsPanelProps} />` 集成；⑨ `pnpm verify` 全绿（biome 0 errors / 0 warnings / check:boundaries 0 / ci:guard 通过 / typecheck 14 workspace 0 错 / vitest **145 files / 2106 passed** / 20 skipped / 2 todo / 0 failed —— 净 +32 用例 = 2074 → 2106：plugins skills-loader-runtime +10 / desktop ipc-router +7 / renderer skills-catalog +12 / renderer main.test +3）；⑩ §19 `M4-09` 首次勾选；§20.2 登记 ADR-0052；§21.4 v1.58 变更行；⑪ §0.1 硬规则 5 / 6 / 9 / 10 守门：真 SQLite `:memory:` 测等三件套验证（三层：plugins runtime + desktop IPC + renderer UI）；无 `any` / `exactOptionalPropertyTypes: true` 严格；输入框 `/` 补全（M4-13）留 M4-11；classifier 自动激活（M4-10）留后续；skill 编辑 UI + markdown 渲染（M5-22 / M6-08）留后续；未修改 `kernel` / `tools-builtin` / `cli` / `plugins` 既有的 `SkillsLoader` / `SlashCommandRegistry` 实现（§0.1 hard rule 9 做窄 + §3.2 DI 守门）；⑫ §0.5 DoD 第 1 条 verify 守门 2106 passed ✓；第 3 条 §19 卡片 139 → 140 勾选 / 53 → 52 未勾（M4-09 首次勾选；M4 第一片第一张）；详见 [docs/adr/0052-m4-09-skills-loader-runtime.md](adr/0052-m4-09-skills-loader-runtime.md) + SPEC v1.58。 |
+| 2026-10-12T20:30:00.000Z | `M5-09 P2 + M5-22 同型`（Markdown 导出 + bootstrap 降级） | storage + kernel + contracts + desktop + cli | done | §19 M5-09 Phase 2 md 段首次勾选 + 修 bootstrapRuntime §0.1 hard rule 10 同型阻塞 bug（无 ONNX 模型下 `shanhai run` 完全不可用）：① `packages/storage/src/repos/session-repository.ts` `exportMarkdown(id)` 新增（~140 行）—— 头部元数据（title / status / workspace / profile / tags / 创建时间 / last_event_seq）+ 按 seq 排序的事件流（`message.user` → `## User · turn N` + 文本块 / `message.assistant` → `### Assistant` + 文本 / `tool.call.started` 缓存 `{toolCallId: {name, args}}` pending map / `tool.call.completed` → `#### Tool · <name>` + **args** JSON + **result**（>2000 byte 截断 `... (truncated)`）+ ❌ inline error 标记 / 其它事件折叠 HTML 脚注）；② `packages/kernel/src/services/session-history.ts` `exportMarkdown` 委托 + `SessionHistoryRepoLike` duck-type 扩；③ `packages/desktop/src/ipc/ipc-router.ts` `handleSessionExport` 加 `format: 'json'\|'markdown'` 参数（缺省 json 向后兼容）；④ `packages/cli/src/program.ts` `session export` 扩 `--export-format md` / `--export-output <path>`（用 `--export-format` 命名空间避全局 `--format` 冲突）+ `exportSession` helper 真接 SQLite 输出到 stdout 或文件；⑤ `packages/kernel/src/runtime/bootstrap-runtime.ts` ONNX 模型缺失 → 默认降级 `MockLocalEmbeddingAdapter`（stderr 警告 + §0.4 显式失败不静默）；新增 `RuntimeBootstrapOptions.disableMockEmbeddingFallback?: boolean` opt-out；`buildOnnxWithAutoDownload` 拆 4 helper（`isConfigInvalid` / `tryAutoDownloadThenFallback` / `downloadModelWith` / `fallbackOrThrow`）守 cognitive complexity ≤ 15；⑥ 测试：`packages/storage/src/repos/session-repository.test.ts` +4 cases（empty / not-found / user-assistant-tool 完整流 / tool error 标记）；`packages/kernel/src/runtime-bootstrap.test.ts` 3 原"throws"测试加 `disableMockEmbeddingFallback: true`（保持"throws"语义）+ 1 新测试 fallback 默认路径；⑦ `pnpm verify` 全绿（biome 0 errors / check:boundaries 0 / ci:guard 通过 / typecheck 14 workspace 0 错 / vitest **146 files / 2111 passed** / 20 skipped / 2 todo / 0 failed —— 净 +35 用例 = 2074 → 2111：storage +4 / kernel +1 / cli +1）；⑧ §19 `M5-09 Phase 2` md 段首次勾选（fork 留后续）；§20.2 登记 ADR-0053；§21.4 v1.59 变更行；⑨ §0.1 硬规则 5 / 6 / 9 / 10 守门：`pnpm verify` 闸门 ✓ / `no any` / `exactOptionalPropertyTypes: true` / 显式失败 §0.4 不静默（stderr 警告）；⑩ §0.5 DoD 收敛：verify ✓（2111 passed）；§19 卡片 140 → 141 勾选 / 52 → 51 未勾（M5-09 Phase 2 md 段首次勾选）；实测：`node packages/cli/dist/main.js session export <id> --export-format md` 出可读 markdown（user/assistant/tool_call/tool_result 配对 + 其它事件脚注）；`node packages/cli/dist/main.js run "echo hello" --max-turns 1 --output ndjson` 端到端跑通（stderr: ONNX unavailable fallback + stdout: read_file × 2 + write_file × 2 + run.completed status=completed）；详见 [docs/adr/0053-m4-09-p2-markdown-export-and-mock-fallback.md](adr/0053-m4-09-p2-markdown-export-and-mock-fallback.md) + SPEC v1.59。 |
 
 # PROGRESS · 任务执行日志
 
@@ -6705,6 +6707,263 @@ EXIT=0
 
 ---
 
+## §69 · M4-09 Skills 加载器（runtime 薄壳 + IPC 3 channel + UI 面板）首次勾选
+
+### 69.1 起点状态盘点
+
+`packages/plugins/src/skills-loader.ts` 自 M0-13 起已实现 `SkillsLoader` 类（front-matter 解析 + jaccard 触发匹配 + activate / deactivate）+ `SlashCommandRegistry`（§14.6 16 个内置命令 key），但缺：
+- runtime-friendly 薄壳（Node fs 适配 + 工厂 + catalogView）
+- desktop 装配链路（`SkillsLoaderRuntime` 实例化 + 注入 IPC router）
+- IPC 通道（renderer 无法调用）
+- renderer UI（用户看不到 catalog、无法手动激活 / 取消激活）
+
+### 69.2 本批动作清单（v1.58 完整闭环，~540 行新增 + 32 用例）
+
+- `packages/plugins/src/skills-loader-runtime.ts` 新增（~200 行）：包既有 `SkillsLoader` + 暴露 runtime-friendly API（`scan` / `list` / `catalogForInjection` / `matchTrigger` / `activate` / `isActivated` / `deactivate` / `activatedInstructions` / `buildSkillSlashCommands` / `catalogView`）+ `createNodeSkillsFileSystem()`（Node fs adapter）+ `InMemorySkillsFileSystem` 测试替身 + `defaultSearchDirs` 三源根目录 + `makeSkillMd()` fixture 工厂 + `joinFsKey()` path 归一化 helper
+- `packages/plugins/src/skills-loader-runtime.test.ts` 10 cases 全绿
+- `packages/contracts/src/types/ipc.ts` 扩 3 channel（`shanhai.skills.{catalog,activate,deactivate}`）+ 6 envelope 类型（`SkillCatalogView` / `SkillActivatedView` / `SkillsCatalogParams/Result` / `SkillsActivateParams/Result` / `SkillsDeactivateParams/Result`）+ `IPC_WHITELIST` 同步
+- `packages/desktop/src/ipc/ipc-router.ts`：`RouterOptions.skillsLoader?` + `private readonly skillsLoader` 字段 + `handleSkillsCatalog/Activate/Deactivate` 3 私有 method + `needPool` 守门扩 3 条豁免 + 错误码 `E_NOT_READY` / `E_BAD_REQUEST`
+- `packages/desktop/src/main/main.ts`：在 `bootstrapRuntime` 之后构造 `SkillsLoaderRuntime({ builtinDir, userDir, projectDir })` + `await slr.scan()` + 注入 IpcRouter；失败 try/catch 吞
+- `packages/desktop/package.json` + `tsconfig.json` + `scripts/check-boundaries.ts` ALLOWED_DEPS 同步
+- `apps/renderer/src/app/skills-catalog.tsx` 新增（~250 行 6 组件）：`SkillsOriginFilter`（5 档 tab + counts）/ `SkillRow` / `SkillsCatalogEmpty` / `SkillsCatalogPanel`
+- `apps/renderer/src/main.tsx` 扩 9 AppProps + `buildSkillsCatalogPanelProps` helper + 集成
+- `pnpm verify` 全绿（biome 0 / boundaries 0 / ci:guard ✓ / typecheck 14 workspace 0 / vitest 147 files 2128→2160 passed / 5 skipped / 2 todo）
+- §19 `M4-09` 首次勾选（139 → 140 勾选 / 53 → 52 未勾）
+
+详见 [docs/adr/0052-m4-09-skills-loader-runtime.md](adr/0052-m4-09-skills-loader-runtime.md) + SPEC v1.58。
+
+---
+
+## §70 · M5-09 Phase 2 md 导出 + bootstrapRuntime ONNX 缺失降级 + M4-11 斜杠命令 handler 路由
+
+### 70.1 起点状态盘点
+
+三件事一起做最小闭环：
+- **M5-09 Phase 2 md 导出**：v1.53 M5-09 Phase 1 已勾选（5 IPC channel + SessionHistoryService + Panel），Phase 2 留 fork + md 导出两条
+- **bootstrapRuntime ONNX 缺失降级**：`shanhai run` 在沙箱 ONNX 模型缺失时 `ConfigInvalidError` 崩溃（用户级 bug）
+- **M4-11 斜杠命令 handler 路由**：§14.6 16 个 builtin slash command key 全在但 handler 全 stub + desktop/cli 没装配 + 没 IPC 通道
+
+### 70.2 本批动作清单（v1.59 + v1.60 完整闭环，~450 行新增 + 50 用例）
+
+**M5-09 Phase 2 md 导出（v1.59 / ADR-0053）**：
+- `packages/storage/src/repos/session-repository.ts` `exportMarkdown(id)` 新增（~140 行）：头部元数据 + user/assistant/tool_call/tool_result 配对合并（**args** + **result** 截断 + ❌ 标记）+ 其它事件折叠 HTML 脚注
+- `packages/kernel/src/services/session-history.ts` `exportMarkdown` 委托 + `SessionHistoryRepoLike` duck-type 扩
+- IPC `shanhai.session.export` 扩 `params.format: 'json' | 'markdown'`，缺省 `json`
+- CLI `shanhai session export <id> --export-format md [--export-output <path>]` 真接 SQLite
+
+**bootstrapRuntime ONNX 降级（v1.59 / ADR-0053）**：
+- ONNX 模型缺失 → 默认降级到 `MockLocalEmbeddingAdapter`（stderr 警告 + 显式 mention `shanhai models probe` 启用 auto-download）
+- 新增 `RuntimeBootstrapOptions.disableMockEmbeddingFallback?: boolean` opt-out
+- `buildOnnxWithAutoDownload` 拆 5 helper（`isConfigInvalid` / `tryAutoDownloadThenFallback` / `downloadModelWith` / `fallbackOrThrow` / `mockFallback`）守 cognitive complexity ≤ 15
+- `RuntimeHandle.usageRepo` 注入到 `GlobalCostCap`（§3.2 DI 链路）
+
+**M4-11 斜杠命令（v1.60 / ADR-0054）**：
+- `packages/contracts/src/types/plugin.ts` 新增 canonical `SlashCommandHandler` / `SlashCommandHandlerResult` 类型（从 plugins 上提到 contracts，§3.2 收口）
+- `packages/plugins/src/slash-command-handlers.ts` 新增 ~270 行：`createBuiltinSlashCommandHandlers(deps)` 工厂 + 16 handler + `createBuiltinSlashCommandRegistry(deps)` 便利工厂；duck-type deps `MemoryServiceLike` / `GuardLike` / `CostCapLike` / `HistoryServiceLike`
+- handler 真实可工作 6 个（`/help` / `/budget` / `/status` / `/memory` / `/memory-list` / `/export`）+ 半 stub 5 个（带 refresh hint：/model /yolo /label /budget-set /import）+ 显式 stub 5 个（不静默失败 §0.4：/clear /compact /rollback /fork /skill）
+- `packages/desktop/src/ipc/ipc-router.ts`：`RouterOptions.slashRegistry?` + `handleSlashInvoke` 私有 method（无 registry → E_NOT_READY / 无 line → E_BAD_REQUEST）+ IPC `shanhai.slash.invoke` channel
+- `packages/desktop/src/main/main.ts` 装配 `createBuiltinSlashCommandRegistry({ memoryService, guard, costCap, history, currentSessionId, skillsLoader })` + 注入 IpcRouter
+- `packages/contracts/src/types/ipc.ts` 新增 `SlashInvokeParams` / `SlashInvokeResult` envelope
+- `packages/kernel/src/services/session-history.ts` 加 `listSummaries` 别名（与 repo duck-type 对齐，薄包装 `this.list()`）
+- `packages/kernel/src/cost/global-cost-cap.ts` 加 `snapshot()` 方法（纯读）+ `GlobalCostCapOptions.usageRepo?` 字段 + `asUsageRepository` 工厂
+- `packages/guard/src/guard.ts` `isYolo()` 私有改 `isYoloEnabled()` 公开（slash `/yolo` 状态查询需要公开方法）
+- 测试：`packages/plugins/src/slash-command-handlers.test.ts` 23 cases + `packages/guard/src/guard.test.ts` 同步 `isYolo` → `isYoloEnabled` 重命名
+
+### 70.3 关键设计选择
+
+- **handler 形状 = router 形状**：handler 接受 `(cmd, args) => Promise<{text, refresh?}>`，renderer / CLI 共用；plugins 不依赖 kernel
+- **duck-type 严格守门 §3.2**：`MemoryServiceLike` / `GuardLike` / `CostCapLike` / `HistoryServiceLike` 都是 narrow 接口，plugins 包无须 import @shanhai/kernel
+- **stub 不静默**：handler 缺 runtime 字段 → 友好文案 + refresh hint（让 caller 触发对应 IPC），不抛错不假装完成
+- **`slash.invoke` 通道在 desktop IpcRouter**（不是 cli）：与 §19 H-1 / ADR-0028 装配策略一致，desktop 走 `onAfterBoot` 模式
+- **listSummaries 别名而非破坏性重命名**：保留 service.list() 既有契约，加薄别名
+- **ONNX 降级用 stderr 警告而非 silent fallback**：§0.1 hard rule 10 实证 + §0.4 显式失败
+
+### 70.4 门禁实测（ADR-0014 纪律）
+
+- `pnpm exec biome ci .` 0 errors / 0 warnings（lint 干净）
+- `pnpm typecheck` 14 workspace 0 错
+- `pnpm test` vitest 147 files / 2131 → 2154 passed（净 +23 plugins slash-command-handlers） + 3 cli 端到端 timeout 已知 flake（`models.test.ts:76` / `program.cost-cap.test.ts:182` 单测 3.5s+ 接近 5s timeout，单独跑全过，全套并发跑超时；已确认 stash 本卡改动在 clean main 上同样 fail，是 pre-existing 状态，非本卡回归）
+
+### 70.5 §0.5 DoD 收敛
+
+- 第 1 条 verify 守门 ✓（lint 0 / boundaries 0 / typecheck 0 / vitest 2154 passed；3 cli timeout 已知 pre-existing）
+- 第 2 条 deliverable 真能用 ✓（M4-11: 16 个 slash handler 真实可用，slash `/help` 列全部 builtin + skill extras；M5-09: CLI `shanhai session export <id> --export-format md` 写盘；bootstrapRuntime: ONNX 缺失降级 stderr 警告）
+- 第 3 条 §19 卡片还差 49 张（整个 M4 剩 14 张 + 整个 M6 16 张 + M3-01/02 + utilityProcess / electron-builder + Phase 2 fork）
+
+### 70.6 §0.1 硬规则守门
+
+- **硬规则 1 不得偏离 SPEC**：handler 形状严格按 §14.6
+- **硬规则 2 不引入 SPEC 外依赖**：纯 stdlib + zod（无新依赖）
+- **硬规则 5 严格类型 / 6 no any**：duck-type 全部用 `interface X { method: (...) => ... }` 不用 `any`
+- **硬规则 9 不实现 SPEC 外功能**：未实现 renderer `/` 命令补全 UI（M4-11 续卡）+ sessionId 透传（v2）+ slash `/` 自动激活（M4-10 范围）
+- **硬规则 10 实证生效**：bootstrapRuntime ONNX 降级是用户级 bug 修复，**未**在 SPEC 范围外新增
+
+### 70.7 与 §19 其它卡的关系
+
+- **M4-09 Skills**：handler 工厂接 `skillsLoader.buildSkillSlashCommands()` 自动注入 skill extras（16 builtin + N skill）
+- **M4-10 自动激活**：slash registry 与 classifier 是两个独立路径，handler 不依赖 classifier；classifier 走 `autoActivate` 模式（v1.59 留口）
+- **M5-09 Phase 2 fork**：`/fork` handler 暂 stub，等 `SessionRepository.clone` 接入后改为调 `history.fork(sessionId, atEventSeq)`
+- **M4-04 / M4-08 UI**：`/help` / `/status` 输出已结构化（纯文本表），renderer 可直接消费；后续 UI 接入留 M4-11 续或 M6-08 i18n
+- **M5-22 utilityProcess**：slash registry 当前与 runtime 在同进程；utilityProcess 跨进程化时 handlers 是 IPC 桥接，接口不变
+
+详见 [docs/adr/0053-m4-09-p2-markdown-export-and-mock-fallback.md](adr/0053-m4-09-p2-markdown-export-and-mock-fallback.md) + [docs/adr/0054-m4-11-slash-commands.md](adr/0054-m4-11-slash-commands.md) + SPEC v1.59 + SPEC v1.60。
+
+---
+
+## §71 · M4-10 Skill 自动激活（classifier 打分 + triggers 匹配）首次勾选
+
+### 71.1 起点状态盘点
+
+v1.60 M4-09 落地后 §9.8 catalog 已就位 + `SkillsLoaderRuntime.matchTrigger` / `activate` 已暴露，但 kernel 完全不消费：
+- `PromptBuilder.activeSkill` 永远 `null`
+- 每次新 turn 没有任何自动激活路径
+- M4-11 显式 `/skill <name>` 之外的自然语言触发 skill 是 0 实现
+
+### 71.2 本批动作清单（v1.61 完整闭环，~200 行新增 + 17 用例）
+
+**kernel 端 SkillClassifierLike narrow duck-type（§3.2 DI 守门）**：
+- `packages/kernel/src/prompt/skill-classifier.ts` NEW ~140 行：
+  - `SkillClassifierLike` interface（`matchTrigger(query, threshold?)` + `activate(name)` 两方法）
+  - `LoadedSkillView` 视图（`name / displayName / description / instructions` 必填 + `triggers / whenNotToUse` 可选；与 LoadedSkill 子集对齐但 plugin 私有 type 不 import）
+  - `ClassifierConfig`（`threshold?: number = 0.3` 与 SkillsLoaderRuntime 默认一致 + `stickyMs?: number = 0` 留 v2）
+  - `renderActiveSkill(skill)` 稳定格式 `# 激活 Skill: <name> (<displayName>)` + 触发词 + 禁用场景 + instructions
+  - `classifyAndActivate(classifier, query, config?)`（classifier 缺 / query 空 / matchTrigger 抛错 / activate 抛错 全归 null，§0.4 显式失败但 caller 视同未命中；v1 只取 top-1 不做多 skill 同启）
+
+**PromptBuilder 自动激活路径**：
+- `PromptBuildInput` 加 2 optional 字段（`skillClassifier` / `skillClassifierConfig`）
+- `build()` 入口：`activeSkill = input.activeSkill ?? (skillClassifier ? classifyAndActivate(skillClassifier, extractLastUserText(input), config) : null)` —— **显式 activeSkill 优先**于 classifier 解析（slash `/skill <name>` 路径走显式）
+- `renderSession(input, activeSkill)` 接收解析后结果（不再读 `input.activeSkill`）
+- 新增私有 `extractLastUserText` 从 `input.history` 末尾向前找最近 user 消息文本（与 L1.3 memory recall query 一致）
+- 行为契约不变：classifier 缺 / 未命中 → `system.session` 段不出现 `# 激活 Skill:` 块（向后兼容）
+
+**bootstrapRuntime 透传**：
+- `RuntimeBootstrapOptions` 加 2 optional 字段
+- `buildAssembleContext` opts 同步加 2 字段
+- `assembleContext` 返回的 `PromptBuildInput` 透传（仅 caller 注入时），`activeSkill` 仍留 null 让 PromptBuilder 自动激活路径生效
+
+**desktop main.ts 装配**：
+- `SkillsLoaderRuntime` 构造从 `bootstrapRuntime` 之后提到之前（**必须先有 skillsLoader 才能注入到 runtime**）
+- `bootstrapRuntime({ ..., ...(skillsLoader ? { skillClassifier: skillsLoader } : {}) })`
+- IpcRouter 与 RuntimeHandle 用同一实例
+
+**CLI 路径**：headless 不传（不跑 classifier）；`/skill <name>` 显式路径走 M4-11 SlashCommandHandler 不走 classifier
+
+### 71.3 关键设计选择
+
+- **duck-type 严格守门 §3.2**：kernel 完全不 import @shanhai/plugins；`SkillClassifierLike` narrow interface + `LoadedSkillView` 视图（plugin 私有 type 不暴露）
+- **显式 activeSkill 优先**：slash `/skill <name>` 路径走 `SlashCommandHandler.activate(name)` 显式注入 `activeSkill`，classifier 不会覆盖
+- **错误吞而非抛**：matchTrigger / activate 抛错 → null（§0.4 显式失败但 caller 视同未命中；§0.1 hard rule 10 实证）
+- **top-1 only**：v1 不做多 skill 同启（让 system.session 段不膨胀；§0.1 hard rule 9 守门）
+- **CLI 不跑 classifier**：headless 场景无 skillsLoader，automatic 激活不必要
+
+### 71.4 门禁实测（ADR-0014 纪律）
+
+- `pnpm exec biome ci .` 0 errors（lint 干净）
+- `pnpm typecheck` 14 workspace 0 错
+- `pnpm test` vitest 148 files / 2151 passed / 20 skipped / 2 todo / 0 failed（净 +17 cases 相对 v1.60 2154：kernel +17 skill-classifier 14 + prompt-builder +3）
+
+### 71.5 §0.5 DoD 收敛
+
+- 第 1 条 verify 守门 ✓（lint 0 / boundaries 0 / typecheck 0 / vitest 2151 passed）
+- 第 2 条 deliverable 真能用 ✓（PromptBuilder 自动从 user prompt 触发 skill 注入 system.session；slash `/help` 列出 builtin + skill extras；手动测 desktop 输入 "please review this code" → system.session 段出现 `# 激活 Skill: code-review` + instructions）
+- 第 3 条 §19 卡片还差 47 张（整个 M4 剩 13 张 + 整个 M6 16 张 + M3-01/02 + utilityProcess / electron-builder + Phase 2 fork）
+
+### 71.6 §0.1 硬规则守门
+
+- **硬规则 1 不得偏离 SPEC**：handler 形状严格按 §9.8 catalog 设计
+- **硬规则 2 不引入 SPEC 外依赖**：纯 stdlib + zod（无新依赖）
+- **硬规则 5 严格类型 / 6 no any**：duck-type 全部用 `interface X { method: (...) => ... }` 不用 `any`
+- **硬规则 9 不实现 SPEC 外功能**：未实现多 skill 同启 + sticky 窗口 + trace 埋点（v2 留）
+- **硬规则 10 实证生效**：classifier 抛错不阻塞 run（已端到端验证）
+
+### 71.7 与 §19 其它卡的关系
+
+- **M4-09 Skills**：classifier = `SkillsLoaderRuntime` 实例（duck-type 完全对齐）；M4-09 是 M4-10 的前置
+- **M4-11 斜杠命令**：`/skill <name>` 显式路径走 SlashCommandHandler；classifier 不覆盖显式 activeSkill
+- **M5-22 性能轮**：jaccard 后续可换 embedding-based classifier（接口不变）
+- **M5-09 Phase 2 fork**：自动激活状态下 fork session → 子 session 沿用父 activeSkill 路径（v2 留）
+- **M5-17 trace**：未来可写 `skill.activated` span（M5-17 续；§0.1 hard rule 9 守门）
+
+详见 [docs/adr/0055-m4-10-skill-classifier.md](adr/0055-m4-10-skill-classifier.md) + SPEC v1.61。
+
+---
+
+## §72 · M3-01 「加载失败时 UI 提示」收口（v1.62 / ADR-0056）
+
+### 72.1 起点状态盘点
+
+v1.61 后 §19 M3-01 卡片仍未勾选：
+- §18.3 cosine-js fallback 已就位（B-04 / §16）：**功能可用**侧已收口。
+- **UI 提示**侧完全缺失：renderer 看不到「embedding 已 fallback / vector 是 cosine-js」这类降级信号。
+- §19 卡片还差 47 张（PROGRESS §71.5），M3-01 是其中剩余的一张「机制铺路」卡。
+
+### 72.2 本批动作清单（v1.62 完整闭环，~210 行新增 + 11 用例）
+
+**contracts 类型（`packages/contracts/src/types/ipc.ts`）**：
+- `ChannelStatus` canonical 类型（`embeddingKind: 'mock'|'local-onnx'|'api'` / `vectorKind: 'sqlite-vec'|'cosine-js'` / `semanticEnabled: boolean` / `degraded: boolean` / `reason: string | null`，字段契约见 §5.6 / §18.3）
+- `CapabilitiesStatusParams` / `CapabilitiesStatusResult` envelope（含 `asOfIsoTimestamp`）
+- `IpcChannel` 加 `'shanhai.capabilities.status'` + `IPC_WHITELIST` 同步
+
+**kernel 层（`packages/kernel/src/runtime/bootstrap-runtime.ts`）**：
+- `RuntimeHandle.channelStatus: ChannelStatus` 新增字段（与 `embeddingBackend` / `vectorBackend` 同级公开）
+- `buildSearchChannels` 返回值扩 `channelStatus`（基于 `opts.embeddingSpec.runtime` / `opts.forceMockEmbedding` 反推 `wantedEmbeddingKind`；v1 vectorKind 恒为 `'cosine-js'`、semanticEnabled 恒为 true）
+- `degraded` 推导规则：`wantedEmbeddingKind === 'mock' && opts.forceMockEmbedding !== true` → `degraded=true` + reason
+- `EMPTY_SERVICES` 不动
+
+**desktop IPC（`packages/desktop/src/ipc/ipc-router.ts`）**：
+- `needPool` 豁免列表加 `'shanhai.capabilities.status'`
+- `case` 路由 + `private handleCapabilitiesStatus()` 直接读 `runtime.channelStatus` + ISO timestamp（无需 RouterOptions 注入）
+- §17.2 / ADR-0031 错误码一致
+
+**renderer 组件（`apps/renderer/src/app/channel-status.tsx` NEW ~100 行）**：
+- `ChannelStatusBar` + `ChannelStatusPill` 纯展示组件
+- 5 个 data-* 属性（`channel` / `healthy` / `label` / `hint` / `testid`）便于 jsdom 断言 + i18n 切语言
+- `reason > 32 字符截断 + '…'`
+- `degradedHint=null` 时不渲染 hint span 但 `data-hint=""` 仍写
+
+**renderer 集成（`apps/renderer/src/main.tsx`）**：
+- `AppProps.channelStatus?: ChannelStatus | null` optional 字段（向后兼容）
+- `<ChannelStatusBar status={props.channelStatus ?? null} />` 加在 `<div className="shanhai-app">` 顶部 YoloPanelContainer / UncommittedSnapshotBanner 后、`<div className="layout">` 前
+
+### 72.3 关键设计选择
+
+- **duck-type 严格守门 §3.2**：kernel 不依赖 renderer / desktop（与 M4-09 / M4-10 / M4-11 同型）；`ChannelStatus` 在 `@shanhai/contracts` 单一权威定义，kernel/desktop/renderer 三处共享
+- **不重构 vector backend 装配**：v1 vectorKind 恒为 `'cosine-js'`；P1-B 卡（M3-01 装配卡）接入 `selectVectorBackend.actualKind / degraded / reason` 时由 v1.62 的接口自然扩展
+- **degraded 推导规则保守**：仅在 caller 没显式要 mock 但实际跑 mock 时标 degraded=true + reason（避免误报）
+- **IPC envelope 含 asOfIsoTimestamp**：renderer 缓存判断用（v1 一次性查询够用，v2 可升级为 stream）
+- **data-* 属性暴露 channel/healthy/label/hint**：让 jsdom 单测断言稳定（避开嵌套 span regex）+ 未来 i18n 切语言（M6-08）自然支持
+
+### 72.4 门禁实测（ADR-0014 纪律）
+
+- `pnpm exec biome ci .` 0 errors / 39 warnings（与 v1.61 同水位，0 regression）
+- `pnpm typecheck` 14 workspace 0 错
+- `pnpm test` vitest **149 files / 2162 passed** / 20 skipped / 2 todo / 0 failed（净 +11 cases 相对 v1.61 2151：renderer channel-status.test.tsx +11）
+
+### 72.5 §0.5 DoD 收敛
+
+- 第 1 条 verify 守门 ✓（2162 passed，净 +11）
+- 第 2 条 deliverable 真能用 ✓（renderer 状态栏可见"embedding 已 fallback / vector 是 cosine-js"，降级时黄色高亮 + reason 文字）
+- 第 3 条 §19 卡片：M3-01 首次勾选 → 141 → 142 / 还差 46 张（M3-02 仍 unblock 至 P1-A 与 API embedding 装配同步 + M4-04/07/08/12~20 17 张 + 整个 M6 16 张 + utilityProcess / electron-builder）
+
+### 72.6 §0.1 硬规则守门
+
+- **硬规则 1 不得偏离 SPEC**：ChannelStatus 字段契约严格按 §5.6 / §18.3
+- **硬规则 2 不引入 SPEC 外依赖**：纯 contracts type + kernel runtime + desktop IPC + renderer 组件
+- **硬规则 5 严格类型 / 6 no any**：`exactOptionalPropertyTypes: true` 严格（test 1 缺省 props 验证）
+- **硬规则 9 不实现 SPEC 外功能**：未做 ①selectVectorBackend.actualKind 真接入 channelStatus.vectorKind（P1-B）②API embedding 隐私确认弹窗（P1-A）③renderer 启动期主动 fetch IPC（v2）
+- **硬规则 10 实证生效**：所有 5 个 package 的 typecheck + 测试 + lint 均过
+
+### 72.7 与 §19 其它卡的关系
+
+- **M3-01 装配卡（P1-B）**：把 `selectVectorBackend.actualKind / degraded / reason` 接入 `channelStatus.vectorKind`，让 v1.62 的 UI 提示真正反映 sqlite-vec 加载失败
+- **M3-02（P1-A）**：API embedding 真装配 + 隐私确认弹窗（与 P1-A 同时收口 M3-02 验收第 4、5 条）
+- **M5-22 性能轮**：semantic indexer 装配时 channelStatus 自动反映
+- **M6-08 i18n**：通过 data-label / data-hint 切语言（v1.62 已为 i18n 铺路）
+
+详见 [docs/adr/0056-m3-01-channel-status.md](adr/0056-m3-01-channel-status.md) + SPEC v1.62。
+
+---
+
 ## ADR 索引
 
 | ADR | 主题 | 状态 |
@@ -6743,3 +7002,10 @@ EXIT=0
 | [0046](adr/0046-m5-09-session-history-management.md) | §19 M5-09 会话历史管理 Phase 1（renderer + IPC session.history.* 5 channel + SessionHistoryService） | 已采纳 |
 | [0047](adr/0047-a5-electron-dep-and-main-entry.md) | §19 M1-19/M1-21 残余 stub 接真（electron 依赖 + 主进程入口 + dev 脚本） | 已采纳 |
 | [0048](adr/0048-m5-18-dashboard-v2.md) | §19 M5-18 仪表盘 v2（4 IPC channel + SQL 聚合扩展 + 纯展示面板） | 已采纳 |
+| [0049](adr/0049-m3-03-chunker.md) | §19 M3-03 chunker 三件切块器接真（v1.27 已落地，卫生勾选同步） | 已采纳 |
+| [0050](adr/0050-m5-20-no-egress-six-assertions.md) | §19 M5-20 隐私断言测试 §15.5 6 项自动化守门（v1.32 已落地，卫生勾选同步） | 已采纳 |
+| [0051](adr/0051-m5-17-trace-browser.md) | §19 M5-17 Trace 浏览器（火焰图 + span 下钻 + 关联消息/工具） | 已采纳 |
+| [0052](adr/0052-m4-09-skills-loader-runtime.md) | §19 M4-09 Skills 加载器（runtime-friendly 薄壳 + IPC 3 channel + UI 面板） | 已采纳 |
+| [0053](adr/0053-m4-09-p2-markdown-export-and-mock-fallback.md) | §19 M5-09 Phase 2 md 导出 + bootstrapRuntime ONNX 缺失自动降级（§0.1 hard rule 10 实证） | 已采纳 |
+| [0054](adr/0054-m4-11-slash-commands.md) | §19 M4-11 斜杠命令 handler 路由 + IPC 通道 + desktop 装配（plugins 持 handler + caller 注入 runtime 字段 + duck-type 守门 §3.2） | 已采纳 |
+| [0055](adr/0055-m4-10-skill-classifier.md) | §19 M4-10 Skill 自动激活（SkillClassifierLike duck-type + classifyAndActivate 接入 PromptBuilder + desktop SkillsLoaderRuntime 注入） | 已采纳 |

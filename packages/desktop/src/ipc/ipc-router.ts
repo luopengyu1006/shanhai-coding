@@ -25,6 +25,9 @@ import type {
   RunId,
   ScheduledTask,
   SessionId,
+  SkillActivatedView,
+  SkillCatalogView,
+  SkillOrigin,
   SpanView,
   TaskId,
   TaskRun,
@@ -68,6 +71,12 @@ export interface RouterOptions {
   // §19 M5-17 / ADR-0051：可选 trace 句柄。注入后 shanhai.trace.{query,get} 2 channel 路由可用
   //   （不注入时 2 条返 E_NOT_READY，向后兼容）。
   traceRepository?: TraceRepository;
+  // §19 M4-09 / ADR-0052：可选 skillsLoader 句柄。注入后 shanhai.skills.{catalog,activate,deactivate}
+  //   3 channel 路由可用（不注入时 3 条返 E_NOT_READY，向后兼容）。
+  skillsLoader?: import('@shanhai/plugins').SkillsLoaderRuntime;
+  // §19 M4-11 / ADR-0054：可选 slashRegistry 句柄。注入后 shanhai.slash.invoke channel 路由可用
+  //   （不注入时该 channel 返 E_NOT_READY，向后兼容）。
+  slashRegistry?: import('@shanhai/plugins').SlashCommandRegistry;
   sink?: RouterSink;
   onRateLimit?: (channel: string) => void;
   textBatchMs?: number;
@@ -159,6 +168,11 @@ export class IpcRouter {
   // §19 M5-17 / ADR-0051：可选 trace 句柄（Trace 浏览器）。注入后 shanhai.trace.* 2 条 channel 路由可用
   private readonly traceRepository: TraceRepository | undefined;
 
+  // §19 M4-09 / ADR-0052：可选 skillsLoader（Skills 加载器 UI）。注入后 shanhai.skills.* 3 条 channel 路由可用
+  private readonly skillsLoader: import('@shanhai/plugins').SkillsLoaderRuntime | undefined;
+  // §19 M4-11 / ADR-0054：可选 slashRegistry（Slash 命令 invoke）。注入后 shanhai.slash.invoke 路由可用
+  private readonly slashRegistry: import('@shanhai/plugins').SlashCommandRegistry | undefined;
+
   // §19 M5-08：renderer 端 subscribe 登记；按 sessionId + subscriptionId 索引
   private readonly subsBySession = new Map<SessionId, Map<number, SessionSubscription>>();
   private nextSubscriptionId = 1;
@@ -182,6 +196,10 @@ export class IpcRouter {
     this.globalCostCap = opts.globalCostCap;
     // §19 M5-17 / ADR-0051
     this.traceRepository = opts.traceRepository;
+    // §19 M4-09 / ADR-0052
+    this.skillsLoader = opts.skillsLoader;
+    // §19 M4-11 / ADR-0054
+    this.slashRegistry = opts.slashRegistry;
     this.textBatchMs = opts.textBatchMs ?? TEXT_BATCH_MS_DEFAULT;
     this.progressBatchMs = opts.progressBatchMs ?? PROGRESS_BATCH_MS_DEFAULT;
     this.budgetMinIntervalMs = opts.budgetMinIntervalMs ?? BUDGET_MIN_INTERVAL_MS_DEFAULT;
@@ -226,7 +244,15 @@ export class IpcRouter {
       channel !== 'shanhai.usage.budgetStatus' &&
       // §19 M5-17：trace 浏览器（trace.*）→ 需 traceRepository，不需 pool
       channel !== 'shanhai.trace.query' &&
-      channel !== 'shanhai.trace.get';
+      channel !== 'shanhai.trace.get' &&
+      // §19 M4-09 / ADR-0052：skills 加载器（skills.*）→ 需 skillsLoader，不需 pool
+      channel !== 'shanhai.skills.catalog' &&
+      channel !== 'shanhai.skills.activate' &&
+      channel !== 'shanhai.skills.deactivate' &&
+      // §19 M4-11 / ADR-0054：Slash 命令路由（不需 pool）
+      channel !== 'shanhai.slash.invoke' &&
+      // §19 M3-01 / ADR-0056：channel 状态查询（直接读 runtime.channelStatus，不需 pool）
+      channel !== 'shanhai.capabilities.status';
     if (needPool && !this.pool) {
       return {
         ok: false,
@@ -306,6 +332,19 @@ export class IpcRouter {
         return this.handleTraceQuery(envObj);
       case 'shanhai.trace.get':
         return this.handleTraceGet(envObj);
+      // §19 M4-09 / ADR-0052：Skills 加载器 3 channel
+      case 'shanhai.skills.catalog':
+        return this.handleSkillsCatalog(envObj);
+      case 'shanhai.skills.activate':
+        return this.handleSkillsActivate(envObj);
+      case 'shanhai.skills.deactivate':
+        return this.handleSkillsDeactivate(envObj);
+      // §19 M4-11 / ADR-0054
+      case 'shanhai.slash.invoke':
+        return this.handleSlashInvoke(envObj);
+      // §19 M3-01 / ADR-0056：channel 状态（embedding / vector / semantic + 降级原因）
+      case 'shanhai.capabilities.status':
+        return this.handleCapabilitiesStatus();
       default:
         return {
           ok: false,
@@ -925,6 +964,7 @@ export class IpcRouter {
     }
     const p = (envObj.params && typeof envObj.params === 'object' ? envObj.params : {}) as {
       sessionId?: string;
+      format?: 'json' | 'markdown';
     };
     if (!p.sessionId) {
       return {
@@ -932,13 +972,29 @@ export class IpcRouter {
         error: makeError('E_BAD_REQUEST', 'session.export: sessionId required', false),
       };
     }
+    const format: 'json' | 'markdown' = p.format === 'markdown' ? 'markdown' : 'json';
     try {
+      if (format === 'markdown') {
+        const r = this.history.exportMarkdown(p.sessionId as SessionId);
+        return {
+          ok: true,
+          result: {
+            sessionId: p.sessionId,
+            exportedAt: new Date().toISOString(),
+            format: 'markdown' as const,
+            markdown: r.markdown,
+            eventCount: r.eventCount,
+            byteSize: r.byteSize,
+          },
+        };
+      }
       const r = this.history.exportJson(p.sessionId as SessionId);
       return {
         ok: true,
         result: {
           sessionId: p.sessionId,
           exportedAt: new Date().toISOString(),
+          format: 'json' as const,
           json: r.json,
           eventCount: r.eventCount,
           byteSize: r.byteSize,
@@ -1132,6 +1188,168 @@ export class IpcRouter {
     const span = this.traceRepository.getById(params.id);
     const result: TraceGetResult = { span };
     return { ok: true, result };
+  }
+
+  // ───── §19 M4-09 / ADR-0052：Skills 加载器 3 channel 私有方法 ─────
+  //
+  //   3 channel 均走 SkillsLoaderRuntime 内的同一实例（§3.2 DI 通过 RouterOptions.skillsLoader 注入）；
+  //   未注入时返 E_NOT_READY（向后兼容）。
+  //   M4-09 验收口径：shanhai.skills.catalog 列出三源所有 skill（builtin / user / project），含 activated 状态；
+  //   shanhai.skills.activate 返完整 instructions + allowedTools（caller 拼接到 system prompt）；
+  //   shanhai.skills.deactivate 从内存 set 移除（不影响 disk 文件）。
+
+  /** shanhai.skills.catalog：列出全部 skill（按 origin 过滤可选） */
+  private handleSkillsCatalog(envObj: { params?: unknown }): unknown {
+    if (!this.skillsLoader) {
+      return {
+        ok: false,
+        error: makeError('E_NOT_READY', 'skills loader not bound', false),
+      };
+    }
+    const p = (envObj.params && typeof envObj.params === 'object' ? envObj.params : {}) as {
+      origin?: SkillOrigin;
+    };
+    const all = this.skillsLoader.catalogView();
+    const filtered = p.origin ? all.filter((s) => s.origin === p.origin) : all;
+    const skills: SkillCatalogView[] = filtered.map((s) => ({
+      name: s.name,
+      origin: s.origin,
+      displayName: s.displayName,
+      description: s.description,
+      ...(s.whenNotToUse ? { whenNotToUse: s.whenNotToUse } : {}),
+      triggers: s.triggers,
+      activated: s.activated,
+      source: s.source,
+    }));
+    const activatedCount = filtered.filter((s) => s.activated).length;
+    return {
+      ok: true,
+      result: {
+        skills,
+        totalCount: skills.length,
+        activatedCount,
+      },
+    };
+  }
+
+  /** shanhai.skills.activate：激活 skill 并返完整内容 */
+  private handleSkillsActivate(envObj: { params?: unknown }): unknown {
+    if (!this.skillsLoader) {
+      return {
+        ok: false,
+        error: makeError('E_NOT_READY', 'skills loader not bound', false),
+      };
+    }
+    const p = (envObj.params && typeof envObj.params === 'object' ? envObj.params : {}) as {
+      name?: string;
+    };
+    if (!p.name || typeof p.name !== 'string') {
+      return {
+        ok: false,
+        error: makeError('E_BAD_REQUEST', 'skills.activate requires name (string)', false),
+      };
+    }
+    const skill = this.skillsLoader.activate(p.name);
+    if (!skill) {
+      return { ok: true, result: { skill: null } };
+    }
+    const view: SkillActivatedView = {
+      name: skill.name,
+      displayName: skill.displayName,
+      origin: skill.origin,
+      instructions: skill.instructions,
+      triggers: skill.triggers,
+      ...(skill.allowedTools ? { allowedTools: skill.allowedTools } : {}),
+      ...(skill.whenNotToUse ? { whenNotToUse: skill.whenNotToUse } : {}),
+      source: skill.source,
+    };
+    return { ok: true, result: { skill: view } };
+  }
+
+  /** shanhai.skills.deactivate：取消激活 */
+  private handleSkillsDeactivate(envObj: { params?: unknown }): unknown {
+    if (!this.skillsLoader) {
+      return {
+        ok: false,
+        error: makeError('E_NOT_READY', 'skills loader not bound', false),
+      };
+    }
+    const p = (envObj.params && typeof envObj.params === 'object' ? envObj.params : {}) as {
+      name?: string;
+    };
+    if (!p.name || typeof p.name !== 'string') {
+      return {
+        ok: false,
+        error: makeError('E_BAD_REQUEST', 'skills.deactivate requires name (string)', false),
+      };
+    }
+    const wasActivated = this.skillsLoader.isActivated(p.name);
+    this.skillsLoader.deactivate(p.name);
+    return { ok: true, result: { deactivated: wasActivated } };
+  }
+
+  // ───── §19 M4-11 / ADR-0054：Slash 命令 invoke（builtin / skill） ─────
+  //
+  //   §14.6 / §9.8：slash.invoke 路由 SlashCommandRegistry.invoke(line)
+  //   注入 slashRegistry 后可用；不注入时返 E_NOT_READY（向后兼容）
+  //   refresh / prompt hint 透传给 renderer 触发 UI 副作用（reload / modal）
+  private async handleSlashInvoke(envObj: { params?: unknown }): Promise<unknown> {
+    if (!this.slashRegistry) {
+      return {
+        ok: false,
+        error: makeError('E_NOT_READY', 'slash registry not bound', false),
+      };
+    }
+    const p = (envObj.params && typeof envObj.params === 'object' ? envObj.params : {}) as {
+      line?: string;
+      sessionId?: string;
+    };
+    if (!p.line || typeof p.line !== 'string') {
+      return {
+        ok: false,
+        error: makeError('E_BAD_REQUEST', 'slash.invoke: line (string) required', false),
+      };
+    }
+    try {
+      const r = await this.slashRegistry.invoke(p.line);
+      return {
+        ok: true,
+        result: {
+          text: r.text,
+          ...(r.refresh !== undefined && r.refresh !== null ? { refresh: r.refresh } : {}),
+          ...(r.prompt !== undefined && r.prompt !== null ? { prompt: r.prompt } : {}),
+        },
+      };
+    } catch (e) {
+      return {
+        ok: false,
+        error: makeError(
+          'E_INTERNAL',
+          `slash.invoke failed: ${(e as Error)?.message ?? String(e)}`,
+          false,
+        ),
+      };
+    }
+  }
+
+  // ───── §19 M3-01 / ADR-0056：channel 状态（embedding / vector / semantic + 降级原因） ─────
+  //
+  //   §5.6.4 三向校验缺失 / §18.3 原生模块缺失 / §6 「降级原则」场景下，
+  //   renderer 状态栏可见「向量检索已降级为 cosine-js」等提示。
+  //
+  //   走 runtime.channelStatus 直接读——runtime 必有，无需 RouterOptions 注入。
+  private handleCapabilitiesStatus(): {
+    ok: boolean;
+    result?: import('@shanhai/contracts').CapabilitiesStatusResult;
+  } {
+    const status = this.runtime.channelStatus;
+    return {
+      ok: true,
+      result: {
+        status,
+        asOfIsoTimestamp: new Date().toISOString() as never,
+      },
+    };
   }
 }
 

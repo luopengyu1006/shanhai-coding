@@ -57,6 +57,7 @@ export function PermissionRuleScopeFilter({
       {SCOPE_LABELS.map((opt) => {
         const count = counts?.[opt.value];
         const isActive = value === opt.value;
+
         return (
           <button
             key={opt.value}

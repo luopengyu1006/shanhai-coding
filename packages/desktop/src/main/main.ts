@@ -19,6 +19,7 @@
 
 import { join } from 'node:path';
 import type { SessionId } from '@shanhai/contracts';
+import { createBuiltinSlashCommandRegistry, SkillsLoaderRuntime } from '@shanhai/plugins';
 import type { BrowserWindow, WebContents } from 'electron';
 import { wireCheckpointRestoreObserver } from '../ipc/checkpoint-restore-handler.ts';
 import { IpcRouter, type IpcRouterHandle } from '../ipc/ipc-router.ts';
@@ -126,6 +127,26 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
   // 隐藏默认菜单（简化 UI；M6-05 按 §14.4 完整）
   Menu.setApplicationMenu(null);
 
+  // §19 M4-09 / ADR-0052：Skills 加载器（三源扫描 + activate / deactivate）
+  //   必须在 bootstrapRuntime 之前构造：M4-10 / ADR-0055 需要把它作为
+  //   skillClassifier 注入 runtime（§3.2 DI 透传；kernel 不 import plugins）。
+  //   SkillsLoaderRuntime 不依赖具体文件系统路径；由 caller (desktop) 提供 builtin / user /
+  //   project 三源根目录。失败不阻塞启动（§9.5 规则 4 与 MCP 同型）。
+  const skillsLoader = await (async (): Promise<SkillsLoaderRuntime | null> => {
+    try {
+      const builtinDir = join(opts.dataDir, 'skills', 'builtin');
+      const userDir = join(opts.dataDir, 'skills', 'user');
+      const projectDir = join(process.cwd(), '.shanhai', 'skills');
+      const slr = new SkillsLoaderRuntime({ builtinDir, userDir, projectDir });
+      const loaded = await slr.scan();
+      console.warn(`[shanhai] skills loader: ${loaded.length} skills scanned`);
+      return slr;
+    } catch (e) {
+      console.warn(`[shanhai] skills loader init failed: ${(e as Error).message}`);
+      return null;
+    }
+  })();
+
   // §19 M5-08 / ADR-0042 Step 1：RuntimePool 默认 4 session 上限（DESK 验收）
   //   pool 装配在 bootstrapRuntime 内部完成（runtime.pool 字段暴露）；
   //   IpcRouter 注入 pool 后支持多 session attach / subscribe。
@@ -133,6 +154,10 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
   const runtime = await bootstrapRuntime({
     dataDir: opts.dataDir,
     poolMax: 4,
+    // §19 M4-10 / ADR-0055：Skill 自动激活 classifier（duck-type；§3.2 DI 透传）
+    //   SkillsLoaderRuntime.matchTrigger / activate 都符合 SkillClassifierLike；
+    //   kernel 通过 PromptBuilder 跑 classifyAndActivate。
+    ...(skillsLoader ? { skillClassifier: skillsLoader } : {}),
   });
 
   // §19 M5-06 — 崩溃现场捕获 + 自动重启（3 次上限）
@@ -182,6 +207,23 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
   //   §19 M5-11 / ADR-0043：注入 taskQueue 以启用任务面板 7 channel；
   //   §19 M5-16 / ADR-0045：注入 guard 以启用权限规则管理 3 channel；
   //   §19 M5-09 / ADR-0046：注入 history 以启用会话历史管理 5 channel）
+
+  // §19 M4-09 / ADR-0052：Skills 加载器路由依赖（SkillsLoaderRuntime）
+  //   skillsLoader 已在 bootstrapRuntime 之前构造（line 132）；此处仅注入 IpcRouter。
+  // §19 M4-11 / ADR-0054：Slash 命令注册表（builtin 16 + skill extras）
+  //   slashRegistry 持 builtinHandlers 闭包，handler 内 currentSessionId 留 null
+  //   （§14.6 行为：no active session → 友好文案）；renderer 通过 IPC envelope 的
+  //   sessionId 字段会刷新到 caller 状态（v2 留 — 现状 handler 已经能用，
+  //   sessionId 透传问题留 §14.6 续卡）。
+  const slashRegistry = createBuiltinSlashCommandRegistry({
+    memoryService: runtime.memoryService,
+    guard: runtime.guard,
+    costCap: runtime.costCap,
+    history: runtime.historyService,
+    currentSessionId: null,
+    ...(skillsLoader ? { skillsLoader } : {}),
+  });
+
   const ipc = new IpcRouter({
     runtime,
     ...(runtime.pool ? { pool: runtime.pool } : {}),
@@ -193,6 +235,10 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
     globalCostCap: runtime.costCap,
     // §19 M5-17 / ADR-0051：Trace 浏览器路由依赖（TraceRepository）
     ...(runtime.traceRepository ? { traceRepository: runtime.traceRepository } : {}),
+    // §19 M4-09 / ADR-0052：Skills 加载器路由依赖（SkillsLoaderRuntime）
+    ...(skillsLoader ? { skillsLoader } : {}),
+    // §19 M4-11 / ADR-0054：Slash 命令注册表（builtin 16 + skill extras）
+    slashRegistry,
     onRateLimit: (channel) => {
       console.warn(`[shanhai] ipc rate-limited: ${channel}`);
     },

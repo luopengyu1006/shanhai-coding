@@ -13,6 +13,7 @@ import {
   estimateToolsTokens,
   sha256Hex,
 } from '@shanhai/contracts';
+import { classifyAndActivate } from './skill-classifier.ts';
 
 export const SYSTEM_CORE_VERSION = 'shanhai-core@v1.0.0';
 
@@ -46,7 +47,14 @@ export interface PromptBuildInput {
   }>;
   currentTurn: { role: 'user' | 'assistant' | 'tool'; parts: unknown[]; createdAt: IsoTimestamp };
   stage: AgentStage;
+  // §9.8 / §19 M4-10：自动激活 skill 段（由 classifyAndActivate 决定）
+  //   classifier 缺或未命中 → 仍为 null（与历史契约一致）
+  //   explicit 显式传值会覆盖 classifier（slash /skill 路径用）
   activeSkill: { name: string; renderedBody: string } | null;
+  // §9.8 / §19 M4-10：可选自动激活 classifier（duck-type；plugins / SkillsLoaderRuntime 实现）
+  //   若传了 classifier + 用户没显式传 activeSkill → 自动跑 matchTrigger + activate
+  skillClassifier?: import('./skill-classifier.ts').SkillClassifierLike;
+  skillClassifierConfig?: import('./skill-classifier.ts').ClassifierConfig;
   loopGuardNudges: string[];
   workspaceRoot: string;
   platform: 'linux' | 'darwin' | 'win32';
@@ -75,6 +83,18 @@ export class PromptBuilder {
   build(input: PromptBuildInput): PromptBuildOutput {
     const sections: PromptSection[] = [];
 
+    // §9.8 / §19 M4-10：自动激活 skill（classifier 缺 + 用户没显式传 → null）
+    //   explicit activeSkill 优先（slash /skill 路径）；否则走 classifier
+    const activeSkill =
+      input.activeSkill ??
+      (input.skillClassifier !== undefined
+        ? classifyAndActivate(
+            input.skillClassifier,
+            this.extractLastUserText(input),
+            input.skillClassifierConfig,
+          )
+        : null);
+
     const core = SYSTEM_CORE_TEMPLATE;
     sections.push(this.section('system.core', core));
 
@@ -84,7 +104,7 @@ export class PromptBuilder {
     sections.push(this.section('system.project', input.projectKnowledge.renderedBlock || ''));
     sections.push(this.section('system.memory', input.memories.renderedBlock || ''));
 
-    const session = this.renderSession(input);
+    const session = this.renderSession(input, activeSkill);
     sections.push(this.section('system.session', session.text));
 
     const toolSchemas = input.tools
@@ -145,7 +165,11 @@ export class PromptBuilder {
     return { text: lines.join('\n') };
   }
 
-  private renderSession(input: PromptBuildInput): { text: string } {
+  private renderSession(
+    input: PromptBuildInput,
+    // §19 M4-10：classifier 解析后的 activeSkill 优先（与 build() 内同源计算）
+    activeSkill: { name: string; renderedBody: string } | null,
+  ): { text: string } {
     const lines = [
       '# 会话上下文',
       `- 当前时间: ${input.now}`,
@@ -159,8 +183,8 @@ export class PromptBuilder {
       '# 工作记忆',
       input.workingMemory.renderedBlock || '(空)',
     ];
-    if (input.activeSkill) {
-      lines.push('', `# 激活 Skill: ${input.activeSkill.name}`, input.activeSkill.renderedBody);
+    if (activeSkill !== null) {
+      lines.push('', `# 激活 Skill: ${activeSkill.name}`, activeSkill.renderedBody);
     }
     if (input.loopGuardNudges.length > 0) {
       lines.push('', '# LoopGuard 提示', ...input.loopGuardNudges.map((s) => `- ${s}`));
@@ -174,6 +198,20 @@ export class PromptBuilder {
       .map((p) => serializePart(p))
       .filter((s) => s.length > 0)
       .join('\n');
+  }
+
+  /**
+   * §9.8 / §19 M4-10：从 history 末尾向前找最近一条 user 消息的文本。
+   *   classifier 用作 query 触发匹配；与 L1.3 memory recall query 一致。
+   *   找不到 user 消息或无 text part → 空字符串（classifyAndActivate 自动返 null）。
+   */
+  private extractLastUserText(input: PromptBuildInput): string {
+    for (let i = input.history.length - 1; i >= 0; i -= 1) {
+      const m = input.history[i];
+      if (!m || m.role !== 'user') continue;
+      return this.serializeParts(m.parts);
+    }
+    return '';
   }
 }
 

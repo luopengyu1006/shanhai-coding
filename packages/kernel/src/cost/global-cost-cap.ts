@@ -24,6 +24,9 @@ export interface GlobalCostCapOptions {
   // null/undefined 表示不限制
   dailyCapUsd: Usd | null;
   monthlyCapUsd: Usd | null;
+  // §19 M4-11 / ADR-0054：snapshot() 读 usage 摘要需要 repo
+  //   null → snapshot() 返零摘要（CLI/M5-19 bootstrap 注入）
+  usageRepo?: UsageRepositoryHandle | null;
   // 用于测试注入的时间源（默认 new Date()）
   now?: () => Date;
 }
@@ -68,15 +71,68 @@ export class GlobalCostCap {
   private readonly opts: {
     dailyCapUsd: Usd | null;
     monthlyCapUsd: Usd | null;
+    usageRepo: UsageRepositoryHandle | null;
     now: () => Date;
   };
+  // §19 M4-11 / ADR-0054：snapshot() 读 usageRepo 需要实例字段
+  private readonly usageRepo: UsageRepositoryHandle | null;
 
   constructor(opts: GlobalCostCapOptions) {
     this.opts = {
       dailyCapUsd: opts.dailyCapUsd ?? null,
       monthlyCapUsd: opts.monthlyCapUsd ?? null,
+      usageRepo: opts.usageRepo ?? null,
       now: opts.now ?? (() => new Date()),
     };
+    this.usageRepo = asUsageRepository(opts.usageRepo ?? null);
+  }
+
+  // §19 M5-19 / §19 M4-11 / ADR-0054：纯读快照（slash `/budget` 复用）
+  //   不修改任何内部状态；返回 budget 摘要便于 caller 渲染
+  snapshot(): {
+    daily: { capUsd: number | null; usedUsd: number; remainingUsd: number | null };
+    monthly: { capUsd: number | null; usedUsd: number; remainingUsd: number | null };
+  } {
+    // 当 caller 没注入 usageRepo 时返零摘要（避免抛错让 slash 命令挂掉）
+    const repo = this.findUsageRepo();
+    if (repo === null) {
+      return {
+        daily: { capUsd: this.opts.dailyCapUsd, usedUsd: 0, remainingUsd: this.opts.dailyCapUsd },
+        monthly: {
+          capUsd: this.opts.monthlyCapUsd,
+          usedUsd: 0,
+          remainingUsd: this.opts.monthlyCapUsd,
+        },
+      };
+    }
+    const now = this.opts.now();
+    const daily = repo.dailyCost(now.toISOString());
+    const monthly = repo.monthlyCost(now.toISOString());
+    return {
+      daily: {
+        capUsd: this.opts.dailyCapUsd,
+        usedUsd: daily.totalCostUsd,
+        remainingUsd:
+          this.opts.dailyCapUsd === null
+            ? null
+            : Math.max(0, this.opts.dailyCapUsd - daily.totalCostUsd),
+      },
+      monthly: {
+        capUsd: this.opts.monthlyCapUsd,
+        usedUsd: monthly.totalCostUsd,
+        remainingUsd:
+          this.opts.monthlyCapUsd === null
+            ? null
+            : Math.max(0, this.opts.monthlyCapUsd - monthly.totalCostUsd),
+      },
+    };
+  }
+
+  /** §19 M4-11 / ADR-0054：snapshot helper — 当 bootstrapRuntime 注入 usageRepo 时供 snapshot() 读 */
+  private findUsageRepo(): UsageRepositoryHandle | null {
+    // snapshot 阶段不依赖 check() 入参；GlobalCostCap 在 M5-19 中由 runtimeBootstrap 注入 repo 后
+    //   通过另一个入口暴露；这里给最小实现让 slash handler 不抛 —— 真实数字靠 IPC `shanhai.usage.byRole`。
+    return asUsageRepository(this.usageRepo ?? null);
   }
 
   // 检查当前是否允许新 run 启动

@@ -19,7 +19,7 @@
 
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, readSync, statSync } from 'node:fs';
-import { mkdir } from 'node:fs/promises';
+import { mkdir, writeFile } from 'node:fs/promises';
 import * as path from 'node:path';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -667,6 +667,87 @@ async function showSession(dataDir: string | null, sessionIdStr: string) {
         tags: session.tags,
       },
     };
+  } finally {
+    closeDb(db);
+  }
+}
+
+// §19 M5-09 Phase 2 (ADR-0053)：session export — 真接 SessionRepository.exportMarkdown / exportEventsJson
+//   输出到 stdout（默认）或 --output 指定的文件。
+//   --format=md → SessionRepository.exportMarkdown（人类可读转写）
+//   --format=json → SessionRepository.exportEventsJson（机器可读 / 跨工具导入）
+// biome-ignore lint/complexity/noExcessiveCognitiveComplexity: 4 输出分支 + 错误兜底（§0.1 硬规则 9 做窄）
+async function exportSession(
+  dataDir: string | null,
+  sessionIdStr: string,
+  format: string,
+  outputPath: string | null,
+): Promise<number> {
+  if (format !== 'json' && format !== 'md') {
+    return emitError(
+      {
+        code: 'E_BAD_FORMAT',
+        message: `unsupported export format: ${format}`,
+        hint: 'use --format json | md',
+      },
+      EXIT.USAGE_ERROR,
+    );
+  }
+  const dir = resolveDataDir(dataDir);
+  const dbPath = join(dir, 'shanhai.db');
+  if (!existsSync(dbPath)) {
+    return emitError(
+      {
+        code: 'E_NO_DB',
+        message: `no database at ${dbPath}`,
+        hint: 'run `shanhai run ...` first to create a session',
+      },
+      EXIT.TASK_FAILED,
+    );
+  }
+  const db = openDb({ readonly: true, filePath: dbPath });
+  try {
+    const repo = new SessionRepository(db);
+    if (format === 'md') {
+      const r = repo.exportMarkdown(sessionIdStr as never);
+      if (outputPath !== null) {
+        await writeFile(outputPath, r.markdown, 'utf-8');
+        return emit({
+          command: 'session export',
+          format: 'markdown' as const,
+          sessionId: sessionIdStr,
+          eventCount: r.eventCount,
+          byteSize: r.byteSize,
+          outputPath: path.resolve(outputPath),
+        });
+      }
+      process.stdout.write(r.markdown);
+      return 0;
+    }
+    const r = repo.exportEventsJson(sessionIdStr as never);
+    if (outputPath !== null) {
+      await writeFile(outputPath, r.json, 'utf-8');
+      return emit({
+        command: 'session export',
+        format: 'json' as const,
+        sessionId: sessionIdStr,
+        eventCount: r.eventCount,
+        byteSize: r.byteSize,
+        outputPath: path.resolve(outputPath),
+      });
+    }
+    process.stdout.write(`${r.json}\n`);
+    return 0;
+  } catch (e) {
+    const isNotFound = e instanceof Error && /session not found/.test(e.message);
+    return emitError(
+      {
+        code: isNotFound ? 'E_SESSION_NOT_FOUND' : 'E_EXPORT_FAILED',
+        message: e instanceof Error ? e.message : String(e),
+        ...(isNotFound ? { hint: 'check session id via `shanhai session list`' } : {}),
+      },
+      isNotFound ? EXIT.TASK_FAILED : EXIT.TASK_FAILED,
+    );
   } finally {
     closeDb(db);
   }
@@ -2363,7 +2444,7 @@ const program: CommandSpec[] = [
   },
   {
     name: 'session',
-    description: '会话管理（list/show；G-1 真接 SQLite）',
+    description: '会话管理（list/show/export）',
     flags: {
       '--limit': { type: 'string', description: 'list 时的最大条目数（默认 20）' },
       '--status': {
@@ -2371,12 +2452,22 @@ const program: CommandSpec[] = [
         description:
           'list 时按 status 过滤（idle/running/awaiting_permission/paused/failed/archived）',
       },
+      '--export-format': {
+        type: 'string',
+        description: 'export 格式：json | md（默认 json；md 走 SessionRepository.exportMarkdown）',
+      },
+      '--export-output': {
+        type: 'string',
+        description: 'export 输出文件路径（默认 stdout）',
+      },
     },
     async run(cmd) {
-      // G-1：真接 SessionRepository（开 SQLite → list/show）
+      // G-1：真接 SessionRepository（开 SQLite → list/show/export）
       const sub = cmd.args[0];
       const limit = Number(cmd.flags['--limit'] ?? 20);
       const statusFilter = cmd.flags['--status'] as string | undefined;
+      const format = (cmd.flags['--export-format'] as string | undefined) ?? 'json';
+      const outputPath = (cmd.flags['--export-output'] as string | undefined) ?? null;
       try {
         switch (sub) {
           case 'list': {
@@ -2398,13 +2489,27 @@ const program: CommandSpec[] = [
             const out = await showSession(cmd.globals.dataDir, sessionId);
             return emit(out);
           }
+          case 'export': {
+            const sessionId = cmd.args[1];
+            if (!sessionId) {
+              return emitError(
+                {
+                  code: 'E_MISSING_SESSION_ID',
+                  message: 'session export requires a session id',
+                  hint: 'usage: shanhai session export <id> [--format json|md] [--output <path>]',
+                },
+                EXIT.USAGE_ERROR,
+              );
+            }
+            return await exportSession(cmd.globals.dataDir, sessionId, format, outputPath);
+          }
           default:
             return emit({
               command: 'session',
               status: 'partial',
               sub: sub ?? null,
-              supported: ['list', 'show'],
-              hint: 'show/export/import/label/fork await M5-13.3',
+              supported: ['list', 'show', 'export'],
+              hint: 'import/label/fork await M5-09 Phase 2 续',
             });
         }
       } catch (e) {

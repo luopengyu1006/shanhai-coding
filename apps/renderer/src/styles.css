@@ -1,0 +1,366 @@
+/* SPEC §14.1：renderer 最小可见骨架。
+   本文件为 SPEC 外补全（M1-27 之后按 SPEC 推 Tailwind/CSS 变量体系），
+   用纯 CSS 给出左栏 / 中栏 / 右栏 / 顶部面板 的最简布局，确保
+   createRoot(<App />) 后能直观看到各面板位置。 */
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  font-family:
+    -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, "PingFang SC",
+    "Microsoft YaHei", sans-serif;
+  font-size: 13px;
+  color: #e6e6e6;
+  background: #0f1115;
+}
+
+button {
+  font: inherit;
+  color: inherit;
+  background: #1d2027;
+  border: 1px solid #2a2e38;
+  border-radius: 4px;
+  padding: 4px 10px;
+  cursor: pointer;
+}
+
+button:hover:not(:disabled) {
+  background: #262a35;
+  border-color: #3a3f4d;
+}
+
+button:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+textarea,
+input {
+  font: inherit;
+  color: inherit;
+  background: #0b0d12;
+  border: 1px solid #2a2e38;
+  border-radius: 4px;
+  padding: 6px 8px;
+}
+
+/* 根容器 */
+.shanhai-app {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+}
+
+/* 主体三栏布局 */
+.shanhai-app .layout {
+  display: grid;
+  grid-template-columns: 220px 1fr 280px;
+  grid-template-rows: 1fr;
+  flex: 1;
+  min-height: 0;
+  border-top: 1px solid #1d2027;
+}
+
+.shanhai-app .layout > aside,
+.shanhai-app .layout > main,
+.shanhai-app .layout > section {
+  overflow: auto;
+  padding: 12px;
+}
+
+.shanhai-app .layout > main {
+  border-left: 1px solid #1d2027;
+  border-right: 1px solid #1d2027;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.session-list {
+  background: #11141a;
+}
+
+.session-list header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 8px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid #1d2027;
+}
+
+.session-list ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.session-list li {
+  padding: 6px 8px;
+  border-radius: 4px;
+  cursor: pointer;
+  border: 1px solid transparent;
+}
+
+.session-list li:hover {
+  background: #1a1e26;
+}
+
+.session-list li[data-active="true"] {
+  background: #1d2940;
+  border-color: #2f4a7a;
+}
+
+.session-list .title {
+  display: block;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.session-list .updated {
+  font-size: 11px;
+  color: #8a8f99;
+}
+
+.dashboard {
+  background: #11141a;
+}
+
+.dashboard h3 {
+  margin: 0 0 8px;
+  font-size: 12px;
+  text-transform: uppercase;
+  color: #8a8f99;
+  letter-spacing: 0.06em;
+}
+
+.dashboard dl {
+  margin: 0 0 12px;
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 4px 12px;
+}
+
+.dashboard dt {
+  color: #b6bcc6;
+}
+
+.dashboard dd {
+  margin: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.messages {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
+
+.message {
+  display: grid;
+  grid-template-columns: 80px 1fr;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 4px;
+  background: #14181f;
+}
+
+.message .role {
+  font-size: 11px;
+  color: #8a8f99;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+
+.message[data-streaming="true"] .text::after {
+  content: "▌";
+  animation: blink 1s steps(2) infinite;
+}
+
+@keyframes blink {
+  to {
+    opacity: 0;
+  }
+}
+
+.tools {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.tool-card {
+  background: #14181f;
+  border: 1px solid #1d2027;
+  border-radius: 4px;
+  padding: 4px 8px;
+}
+
+.tool-card summary {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+  cursor: pointer;
+  list-style: none;
+}
+
+.tool-card summary::-webkit-details-marker {
+  display: none;
+}
+
+.tool-name {
+  font-weight: 600;
+  color: #f0c674;
+}
+
+.tool-args {
+  color: #8a8f99;
+  font-family: "JetBrains Mono", Consolas, monospace;
+  font-size: 11px;
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tool-status {
+  font-size: 11px;
+  color: #8ab87a;
+}
+
+.tool-card[data-status="failed"] .tool-status,
+.tool-card[data-error="true"] .tool-status {
+  color: #e57373;
+}
+
+.tool-card[data-status="pending"] .tool-status,
+.tool-card[data-status="awaiting_permission"] .tool-status,
+.tool-card[data-status="running"] .tool-status {
+  color: #f0c674;
+}
+
+.tool-card[data-status="denied"] .tool-status,
+.tool-card[data-status="aborted"] .tool-status {
+  color: #8a8f99;
+}
+
+.tool-preview {
+  margin: 6px 0 0;
+  padding: 6px 8px;
+  background: #0b0d12;
+  border-radius: 3px;
+  font-family: "JetBrains Mono", Consolas, monospace;
+  font-size: 11px;
+  white-space: pre-wrap;
+  word-break: break-all;
+  max-height: 140px;
+  overflow: auto;
+}
+
+.input-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px solid #1d2027;
+}
+
+.input-box textarea {
+  resize: vertical;
+  min-height: 56px;
+}
+
+.input-actions {
+  display: flex;
+  gap: 8px;
+  justify-content: flex-end;
+}
+
+/* YOLO / Banner 等浮层 */
+.permission-dialog {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.55);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 100;
+}
+
+.permission-card {
+  background: #14181f;
+  border: 1px solid #2a2e38;
+  border-radius: 6px;
+  padding: 16px;
+  min-width: 360px;
+  max-width: 560px;
+}
+
+.permission-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 12px;
+}
+
+/* 任务/权限/历史/Skills/Trace 面板通用 */
+.task-panel,
+.permission-rules-panel,
+.session-history-panel,
+.skills-catalog-panel,
+.trace-panel,
+.dashboard-v2 {
+  background: #11141a;
+  border-bottom: 1px solid #1d2027;
+  padding: 10px 14px;
+}
+
+.task-panel header,
+.permission-rules-panel header,
+.session-history-panel header,
+.skills-catalog-panel header,
+.trace-panel header,
+.dashboard-v2 header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.task-panel h2,
+.permission-rules-panel h2,
+.session-history-panel h2,
+.skills-catalog-panel h2,
+.trace-panel h2,
+.dashboard-v2 h2 {
+  margin: 0;
+  font-size: 12px;
+  text-transform: uppercase;
+  color: #8a8f99;
+  letter-spacing: 0.06em;
+}
+
+/* dev-only seed 横幅 */
+.seed-banner {
+  background: #2a2010;
+  color: #f0c674;
+  padding: 6px 12px;
+  font-size: 12px;
+  text-align: center;
+  border-bottom: 1px solid #443515;
+}

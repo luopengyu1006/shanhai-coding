@@ -77,6 +77,7 @@ export interface SessionHistoryRepoLike {
   setTags(id: SessionId, tags: readonly string[]): string[];
   setArchived(id: SessionId, archived: boolean): void;
   exportEventsJson(id: SessionId): { json: string; eventCount: number; byteSize: number };
+  exportMarkdown(id: SessionId): { markdown: string; eventCount: number; byteSize: number };
 }
 
 export interface SessionHistoryEventStoreLike {
@@ -120,6 +121,14 @@ export class SessionHistoryService {
   }
 
   /**
+   * §19 M4-11 / ADR-0054：`listSummaries` 别名（plugins slash handler 复用 repo 形状）
+   *   保持与 SessionHistoryRepoLike.listSummaries 同名；薄包装
+   */
+  listSummaries(opts: SessionHistoryListOptions = {}): SessionHistorySummary[] {
+    return this.list(opts);
+  }
+
+  /**
    * §19 M5-09 / ADR-0046：覆盖式写 tags。
    *   * service 端去空 / 去重 / 排序由 repo 负责
    *   * session 不存在 → 抛 Error
@@ -142,6 +151,19 @@ export class SessionHistoryService {
    */
   exportJson(id: SessionId): { json: string; eventCount: number; byteSize: number } {
     return this.repo.exportEventsJson(id);
+  }
+
+  /**
+   * §19 M5-09 Phase 2 (ADR-0053)：导出该 session 为 Markdown 转写（人类可读）。
+   *   渲染对话流 + tool_call/tool_result 配对；折叠其它事件到 HTML 脚注。
+   *   用于 CLI `shanhai session export --format md` + IPC `shanhai.session.export` 扩展。
+   */
+  exportMarkdown(id: SessionId): {
+    markdown: string;
+    eventCount: number;
+    byteSize: number;
+  } {
+    return this.repo.exportMarkdown(id);
   }
 
   /**

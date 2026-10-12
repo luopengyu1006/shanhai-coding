@@ -2,6 +2,7 @@ import { asProviderId, asSessionId } from '@shanhai/contracts';
 import { describe, expect, it } from 'vitest';
 import { closeDb, openDb } from './../db/connection.ts';
 import { runMigrations } from './../db/migration-runner.ts';
+import { EventStore } from './event-store.ts';
 import { SessionRepository } from './session-repository.ts';
 
 // §19 M5-09 / ADR-0046：history 相关 repo 方法（listSummaries / setTags /
@@ -237,6 +238,130 @@ describe('SessionRepository — M5-09 history methods', () => {
       const { db, repo } = setup();
       try {
         expect(() => repo.exportEventsJson(asSessionId('missing'))).toThrow(/session not found/);
+      } finally {
+        closeDb(db);
+      }
+    });
+  });
+
+  // §19 M5-09 Phase 2 (ADR-0053) — Markdown 导出
+  describe('exportMarkdown', () => {
+    it('returns markdown header + event count for empty session', () => {
+      const { db, repo } = setup();
+      try {
+        mkSession(repo, 's1', { title: 'md-test' });
+        const r = repo.exportMarkdown(asSessionId('s1'));
+        expect(typeof r.markdown).toBe('string');
+        expect(r.eventCount).toBe(0);
+        expect(r.byteSize).toBeGreaterThan(0);
+        expect(r.markdown).toContain('# md-test');
+        expect(r.markdown).toContain('session_id');
+        expect(r.markdown).toContain('End of session');
+      } finally {
+        closeDb(db);
+      }
+    });
+
+    it('throws when session not found', () => {
+      const { db, repo } = setup();
+      try {
+        expect(() => repo.exportMarkdown(asSessionId('missing'))).toThrow(/session not found/);
+      } finally {
+        closeDb(db);
+      }
+    });
+
+    it('renders user/assistant/tool flow with paired tool_call/tool_result', () => {
+      const { db, repo } = setup();
+      try {
+        mkSession(repo, 's1', { title: 'md-flow' });
+        const eventStore = new EventStore(db);
+        const now = Date.now();
+        eventStore.append(
+          asSessionId('s1'),
+          {
+            type: 'message.user',
+            payload: { text: 'hello' },
+          } as never,
+          { at: new Date(now).toISOString() },
+        );
+        eventStore.append(
+          asSessionId('s1'),
+          {
+            type: 'tool.call.started',
+            payload: { toolCallId: 'tc1', name: 'read_file', args: { path: 'x' } },
+          } as never,
+          { at: new Date(now + 100).toISOString() },
+        );
+        eventStore.append(
+          asSessionId('s1'),
+          {
+            type: 'tool.call.completed',
+            payload: {
+              toolCallId: 'tc1',
+              name: 'read_file',
+              result: 'file contents',
+              isError: false,
+            },
+          } as never,
+          { at: new Date(now + 200).toISOString() },
+        );
+        eventStore.append(
+          asSessionId('s1'),
+          {
+            type: 'message.assistant',
+            payload: { text: 'Got it.' },
+          } as never,
+          { at: new Date(now + 300).toISOString() },
+        );
+        const r = repo.exportMarkdown(asSessionId('s1'));
+        // §9.8 debug：确认事件真的写入了（test 自身断言）
+        expect(r.eventCount).toBe(4);
+        // user/assistant/tool sections
+        expect(r.markdown).toContain('## User · turn 1');
+        expect(r.markdown).toContain('hello');
+        expect(r.markdown).toContain('### Assistant');
+        expect(r.markdown).toContain('Got it.');
+        expect(r.markdown).toContain('#### Tool · read_file');
+        // args + result
+        expect(r.markdown).toContain('**args**');
+        expect(r.markdown).toContain('"path": "x"');
+        expect(r.markdown).toContain('**result**');
+        expect(r.markdown).toContain('file contents');
+      } finally {
+        closeDb(db);
+      }
+    });
+
+    it('flags tool errors inline', () => {
+      const { db, repo } = setup();
+      try {
+        mkSession(repo, 's1', { title: 'err-test' });
+        const eventStore = new EventStore(db);
+        eventStore.append(
+          asSessionId('s1'),
+          {
+            type: 'tool.call.started',
+            payload: { toolCallId: 'tc', name: 'write_file', args: { path: '/x' } },
+          } as never,
+          { at: new Date(0).toISOString() },
+        );
+        eventStore.append(
+          asSessionId('s1'),
+          {
+            type: 'tool.call.completed',
+            payload: {
+              toolCallId: 'tc',
+              name: 'write_file',
+              result: 'EACCES: permission denied',
+              isError: true,
+            },
+          } as never,
+          { at: new Date(1).toISOString() },
+        );
+        const r = repo.exportMarkdown(asSessionId('s1'));
+        expect(r.markdown).toContain('❌ tool error');
+        expect(r.markdown).toContain('EACCES');
       } finally {
         closeDb(db);
       }

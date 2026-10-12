@@ -95,14 +95,14 @@ describe('Guard.authorize decision table', () => {
     expect(outside.allowed).toBe('ask');
   });
 
-  it('isYolo returns false after expiry', async () => {
+  it('isYoloEnabled returns false after expiry', async () => {
     const g = new Guard({ workspaceRoot: ws });
     await g.setYolo(true, {
       understoodRisks: [],
       workspaceRoot: ws,
       expiresAt: new Date(Date.now() - 1000).toISOString(),
     });
-    expect(g.isYolo()).toBe(false);
+    expect(g.isYoloEnabled()).toBe(false);
   });
 
   it('fingerprint is stable for same args', () => {

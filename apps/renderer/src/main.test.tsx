@@ -599,6 +599,118 @@ describe('App composition', () => {
   });
 });
 
+describe('§19 M4-09 / ADR-0052 — Skills 加载器面板集成', () => {
+  it('未注入 skillsCatalog / onActivateSkill → 面板不渲染（向后兼容）', () => {
+    const html = renderToStaticMarkup(
+      <App
+        sessions={[]}
+        activeSessionId={null}
+        busy={false}
+        yolo={{ visible: false, workspaceRoot: null, expiresAt: null, understoodRisks: [] }}
+        messages={[]}
+        tools={[]}
+        pendingPermission={null}
+        dashboard={{
+          contextUsageRatio: 0,
+          cachedRatio: 0,
+          promptCost: 0,
+          completionCost: 0,
+          cachedCost: 0,
+          totalCost: 0,
+        }}
+        onSend={() => undefined}
+        onInterrupt={() => undefined}
+        onDecidePermission={() => undefined}
+        onSelectSession={() => undefined}
+        onCreateSession={() => undefined}
+      />,
+    );
+    expect(html).not.toContain('skills-catalog-panel');
+  });
+
+  it('onActivateSkill 注入时渲染 Skills 目录面板（visible=true）', () => {
+    const html = renderToStaticMarkup(
+      <App
+        sessions={[]}
+        activeSessionId={null}
+        busy={false}
+        yolo={{ visible: false, workspaceRoot: null, expiresAt: null, understoodRisks: [] }}
+        messages={[]}
+        tools={[]}
+        pendingPermission={null}
+        dashboard={{
+          contextUsageRatio: 0,
+          cachedRatio: 0,
+          promptCost: 0,
+          completionCost: 0,
+          cachedCost: 0,
+          totalCost: 0,
+        }}
+        onSend={() => undefined}
+        onInterrupt={() => undefined}
+        onDecidePermission={() => undefined}
+        onSelectSession={() => undefined}
+        onCreateSession={() => undefined}
+        onActivateSkill={() => undefined}
+        onDeactivateSkill={() => undefined}
+        skillsCatalog={[
+          {
+            name: 'review',
+            origin: 'builtin',
+            displayName: 'Code Review',
+            description: 'review code',
+            triggers: ['review'],
+            activated: false,
+            source: '/skills/builtin/review/SKILL.md',
+          },
+        ]}
+        skillsOriginFilter="all"
+        skillsTotalCount={1}
+        skillsActivatedCount={0}
+      />,
+    );
+    expect(html).toContain('skills-catalog-panel');
+    expect(html).toContain('Skills 目录');
+    expect(html).toContain('review');
+    expect(html).toContain('Code Review');
+  });
+
+  it('error 字段透传：skillsError 非空时面板显示错误条', () => {
+    const html = renderToStaticMarkup(
+      <App
+        sessions={[]}
+        activeSessionId={null}
+        busy={false}
+        yolo={{ visible: false, workspaceRoot: null, expiresAt: null, understoodRisks: [] }}
+        messages={[]}
+        tools={[]}
+        pendingPermission={null}
+        dashboard={{
+          contextUsageRatio: 0,
+          cachedRatio: 0,
+          promptCost: 0,
+          completionCost: 0,
+          cachedCost: 0,
+          totalCost: 0,
+        }}
+        onSend={() => undefined}
+        onInterrupt={() => undefined}
+        onDecidePermission={() => undefined}
+        onSelectSession={() => undefined}
+        onCreateSession={() => undefined}
+        onActivateSkill={() => undefined}
+        onDeactivateSkill={() => undefined}
+        skillsCatalog={[]}
+        skillsTotalCount={0}
+        skillsActivatedCount={0}
+        skillsError="skills loader not bound"
+      />,
+    );
+    expect(html).toContain('skills-catalog-error');
+    expect(html).toContain('skills loader not bound');
+  });
+});
+
 describe('§19 M5-15 — YOLO TTL 实时刷新（fake timers）', () => {
   beforeEach(() => {
     vi.useFakeTimers();

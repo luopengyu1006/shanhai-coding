@@ -17,6 +17,12 @@ import { IpcRouter, isStateChangeEvent } from './ipc-router.ts';
 
 import type { GlobalCostCap } from '@shanhai/kernel';
 import { RuntimePool, SessionHistoryService, TaskQueue } from '@shanhai/kernel';
+import {
+  InMemorySkillsFileSystem,
+  joinFsKey,
+  makeSkillMd,
+  SkillsLoaderRuntime,
+} from '@shanhai/plugins';
 import type {
   CacheHitPoint,
   UsageByModelRow,
@@ -1556,6 +1562,264 @@ describe('IpcRouter — §19 M5-17 Trace 浏览器 2 channel', () => {
       for (const ch of ['shanhai.trace.query', 'shanhai.trace.get'] as const) {
         const r = (await ctx.router.handle(ch, {
           params: ch === 'shanhai.trace.query' ? { runId: 'r' } : { id: 'x' },
+        } as never)) as { ok: boolean; error?: { code: string } };
+        expect(r.ok).toBe(false);
+        expect(r.error?.code).toBe('E_NOT_READY');
+      }
+    } finally {
+      void ctx.router.dispose();
+    }
+  });
+});
+
+// ─── §19 M4-09 / ADR-0052：Skills 加载器 3 channel（ipc-router）───────────────
+
+function makeSkillsRouter(opts: { skills?: SkillsLoaderRuntime } = {}) {
+  const sent: Array<{ channel: string; event: AgentEvent; sessionId: string }> = [];
+  const sink = {
+    isConsumerHealthy: () => true,
+    pendingDeltaCount: () => 0,
+    send: vi.fn((env: { channel: string; event: AgentEvent; sessionId: string }) => sent.push(env)),
+  };
+  const stubRuntime = {} as RuntimeHandle;
+  const routerOpts: ConstructorParameters<typeof IpcRouter>[0] = {
+    sink,
+    runtime: stubRuntime,
+  };
+  if (opts.skills) routerOpts.skillsLoader = opts.skills;
+  const router = new IpcRouter(routerOpts);
+  return { router, sent };
+}
+
+function makeSkillsLoaderRuntimeWithFiles(
+  files: ReadonlyArray<{ dir: string; name: string; md: string }>,
+): SkillsLoaderRuntime {
+  const root: Record<string, { kind: 'file' | 'dir'; content?: string }> = {};
+  for (const dir of ['/builtin', '/user', '/project']) {
+    root[dir] = { kind: 'dir' };
+  }
+  for (const f of files) {
+    const skillDir = joinFsKey(f.dir, f.name);
+    const skillFile = joinFsKey(skillDir, 'SKILL.md');
+    root[skillDir] = { kind: 'dir' };
+    root[skillFile] = { kind: 'file', content: f.md };
+  }
+  const slr = new SkillsLoaderRuntime({
+    builtinDir: '/builtin',
+    userDir: '/user',
+    projectDir: '/project',
+    fs: new InMemorySkillsFileSystem(root),
+  });
+  return slr;
+}
+
+describe('IpcRouter — §19 M4-09 Skills 加载器 3 channel', () => {
+  it('shanhai.skills.catalog 三源扫描后列出全部（含 activated=false 初始态）', async () => {
+    const slr = makeSkillsLoaderRuntimeWithFiles([
+      {
+        dir: '/builtin',
+        name: 'review',
+        md: makeSkillMd({
+          name: 'review',
+          displayName: 'Review',
+          description: 'review code',
+          triggers: ['review'],
+        }),
+      },
+      {
+        dir: '/user',
+        name: 'commit',
+        md: makeSkillMd({
+          name: 'commit',
+          displayName: 'Commit',
+          description: 'git commit helper',
+        }),
+      },
+      {
+        dir: '/project',
+        name: 'project-test',
+        md: makeSkillMd({
+          name: 'project-test',
+          displayName: 'Project Test',
+          description: 'run project tests',
+          whenNotToUse: 'not for unit tests',
+        }),
+      },
+    ]);
+    await slr.scan();
+    const ctx = makeSkillsRouter({ skills: slr });
+    try {
+      const r = (await ctx.router.handle('shanhai.skills.catalog', {
+        params: {},
+      } as never)) as {
+        ok: boolean;
+        result?: {
+          skills: Array<{ name: string; origin: string; activated: boolean }>;
+          totalCount: number;
+          activatedCount: number;
+        };
+      };
+      expect(r.ok).toBe(true);
+      expect(r.result?.totalCount).toBe(3);
+      expect(r.result?.activatedCount).toBe(0);
+      const names = r.result?.skills.map((s) => s.name).sort();
+      expect(names).toEqual(['commit', 'project-test', 'review']);
+      expect(r.result?.skills.every((s) => s.activated === false)).toBe(true);
+    } finally {
+      void ctx.router.dispose();
+    }
+  });
+
+  it('shanhai.skills.catalog 含 origin 过滤：origin=user 仅返 user 行', async () => {
+    const slr = makeSkillsLoaderRuntimeWithFiles([
+      {
+        dir: '/builtin',
+        name: 'a',
+        md: makeSkillMd({ name: 'a', displayName: 'A', description: 'a' }),
+      },
+      {
+        dir: '/user',
+        name: 'b',
+        md: makeSkillMd({ name: 'b', displayName: 'B', description: 'b' }),
+      },
+    ]);
+    await slr.scan();
+    const ctx = makeSkillsRouter({ skills: slr });
+    try {
+      const r = (await ctx.router.handle('shanhai.skills.catalog', {
+        params: { origin: 'user' },
+      } as never)) as {
+        ok: boolean;
+        result?: { skills: Array<{ name: string; origin: string }>; totalCount: number };
+      };
+      expect(r.ok).toBe(true);
+      expect(r.result?.totalCount).toBe(1);
+      expect(r.result?.skills[0]?.name).toBe('b');
+      expect(r.result?.skills[0]?.origin).toBe('user');
+    } finally {
+      void ctx.router.dispose();
+    }
+  });
+
+  it('shanhai.skills.activate 后返 instructions，catalog 中 activated=true', async () => {
+    const slr = makeSkillsLoaderRuntimeWithFiles([
+      {
+        dir: '/builtin',
+        name: 'review',
+        md: makeSkillMd({
+          name: 'review',
+          displayName: 'Review',
+          description: 'review code',
+          triggers: ['review'],
+          allowedTools: ['read_file', 'grep'],
+          instructions: 'REVIEW_INSTRUCTIONS_TEXT',
+        }),
+      },
+    ]);
+    await slr.scan();
+    const ctx = makeSkillsRouter({ skills: slr });
+    try {
+      const act = (await ctx.router.handle('shanhai.skills.activate', {
+        params: { name: 'review' },
+      } as never)) as {
+        ok: boolean;
+        result?: {
+          skill: {
+            name: string;
+            instructions: string;
+            allowedTools?: readonly string[];
+            whenNotToUse?: string;
+          } | null;
+        };
+      };
+      expect(act.ok).toBe(true);
+      expect(act.result?.skill?.instructions).toBe('REVIEW_INSTRUCTIONS_TEXT');
+      expect(act.result?.skill?.allowedTools).toEqual(['read_file', 'grep']);
+      const cat = (await ctx.router.handle('shanhai.skills.catalog', {
+        params: {},
+      } as never)) as {
+        ok: boolean;
+        result?: { activatedCount: number; skills: Array<{ activated: boolean }> };
+      };
+      expect(cat.result?.activatedCount).toBe(1);
+      expect(cat.result?.skills[0]?.activated).toBe(true);
+    } finally {
+      void ctx.router.dispose();
+    }
+  });
+
+  it('shanhai.skills.activate 不存在的 name → 返 ok + skill=null', async () => {
+    const slr = makeSkillsLoaderRuntimeWithFiles([]);
+    await slr.scan();
+    const ctx = makeSkillsRouter({ skills: slr });
+    try {
+      const r = (await ctx.router.handle('shanhai.skills.activate', {
+        params: { name: 'missing' },
+      } as never)) as { ok: boolean; result?: { skill: unknown } };
+      expect(r.ok).toBe(true);
+      expect(r.result?.skill).toBeNull();
+    } finally {
+      void ctx.router.dispose();
+    }
+  });
+
+  it('shanhai.skills.deactivate 取消激活 → activatedCount 减 1', async () => {
+    const slr = makeSkillsLoaderRuntimeWithFiles([
+      {
+        dir: '/builtin',
+        name: 'review',
+        md: makeSkillMd({ name: 'review', displayName: 'Review', description: 'r' }),
+      },
+    ]);
+    await slr.scan();
+    const ctx = makeSkillsRouter({ skills: slr });
+    try {
+      await ctx.router.handle('shanhai.skills.activate', {
+        params: { name: 'review' },
+      } as never);
+      const before = (await ctx.router.handle('shanhai.skills.catalog', {
+        params: {},
+      } as never)) as { result?: { activatedCount: number } };
+      expect(before.result?.activatedCount).toBe(1);
+      const deact = (await ctx.router.handle('shanhai.skills.deactivate', {
+        params: { name: 'review' },
+      } as never)) as { ok: boolean; result?: { deactivated: boolean } };
+      expect(deact.ok).toBe(true);
+      expect(deact.result?.deactivated).toBe(true);
+      const after = (await ctx.router.handle('shanhai.skills.catalog', {
+        params: {},
+      } as never)) as { result?: { activatedCount: number } };
+      expect(after.result?.activatedCount).toBe(0);
+    } finally {
+      void ctx.router.dispose();
+    }
+  });
+
+  it('shanhai.skills.activate 缺 name → E_BAD_REQUEST', async () => {
+    const slr = makeSkillsLoaderRuntimeWithFiles([]);
+    await slr.scan();
+    const ctx = makeSkillsRouter({ skills: slr });
+    try {
+      const r = (await ctx.router.handle('shanhai.skills.activate', {
+        params: {},
+      } as never)) as { ok: boolean; error?: { code: string } };
+      expect(r.ok).toBe(false);
+      expect(r.error?.code).toBe('E_BAD_REQUEST');
+    } finally {
+      void ctx.router.dispose();
+    }
+  });
+
+  it('shanhai.skills.* 3 channel 未注入 skillsLoader → E_NOT_READY（向后兼容）', async () => {
+    const ctx = makeSkillsRouter({});
+    try {
+      for (const ch of [
+        'shanhai.skills.catalog',
+        'shanhai.skills.activate',
+        'shanhai.skills.deactivate',
+      ] as const) {
+        const r = (await ctx.router.handle(ch, {
+          params: ch === 'shanhai.skills.catalog' ? {} : { name: 'x' },
         } as never)) as { ok: boolean; error?: { code: string } };
         expect(r.ok).toBe(false);
         expect(r.error?.code).toBe('E_NOT_READY');

@@ -198,4 +198,154 @@ describe('PromptBuilder', () => {
     expect(out.sections[5]?.name).toBe('tools[]');
     expect(out.sections[6]?.name).toBe('history');
   });
+
+  it('§19 M4-10：classifier hit → activeSkill 自动注入到 system.session 段', () => {
+    const skill = {
+      name: 'code-review',
+      displayName: 'Code Review',
+      description: 'Review code',
+      instructions: '# How to review\n1. Read\n2. Critique',
+      triggers: ['review', 'code review'],
+    };
+    const classifier = {
+      matchTrigger(_q: string, _t?: number) {
+        return [{ name: 'code-review', score: 0.7 }];
+      },
+      activate(_n: string): typeof skill | null {
+        return skill;
+      },
+    };
+    const b = new PromptBuilder();
+    const out = b.build({
+      session: buildSession(),
+      now: '2026-09-23T10:00:00.000Z',
+      tools: buildTools(),
+      memories: { renderedBlock: '' },
+      projectKnowledge: { renderedBlock: '' },
+      workingMemory: { renderedBlock: '' },
+      history: [
+        {
+          role: 'user' as const,
+          parts: [{ type: 'text', text: 'please review this code' }],
+          createdAt: '2026-09-23T10:00:00.000Z',
+        },
+      ],
+      currentTurn: {
+        role: 'user' as const,
+        parts: [{ type: 'text', text: 'please review this code' }],
+        createdAt: '2026-09-23T10:00:00.000Z',
+      },
+      stage: 'explore' as const,
+      activeSkill: null,
+      skillClassifier: classifier,
+      loopGuardNudges: [],
+      workspaceRoot: '/tmp/ws',
+      platform: 'linux' as const,
+      shellType: 'bash',
+      profileId: 'p1',
+      yoloActive: false,
+      budgetRemaining: 100_000,
+    });
+    const sessionSection = out.sections.find((s) => s.name === 'system.session');
+    expect(sessionSection?.text).toContain('# 激活 Skill: code-review');
+    expect(sessionSection?.text).toContain('1. Read');
+  });
+
+  it('§19 M4-10：classifier 未命中 → activeSkill 仍为 null（session 段不出现激活 skill 块）', () => {
+    const classifier = {
+      matchTrigger(_q: string, _t?: number) {
+        return [];
+      },
+      activate(_n: string) {
+        return null as never;
+      },
+    };
+    const b = new PromptBuilder();
+    const out = b.build({
+      session: buildSession(),
+      now: '2026-09-23T10:00:00.000Z',
+      tools: buildTools(),
+      memories: { renderedBlock: '' },
+      projectKnowledge: { renderedBlock: '' },
+      workingMemory: { renderedBlock: '' },
+      history: [
+        {
+          role: 'user' as const,
+          parts: [{ type: 'text', text: 'unrelated' }],
+          createdAt: '2026-09-23T10:00:00.000Z',
+        },
+      ],
+      currentTurn: {
+        role: 'user' as const,
+        parts: [{ type: 'text', text: 'unrelated' }],
+        createdAt: '2026-09-23T10:00:00.000Z',
+      },
+      stage: 'explore' as const,
+      activeSkill: null,
+      skillClassifier: classifier,
+      loopGuardNudges: [],
+      workspaceRoot: '/tmp/ws',
+      platform: 'linux' as const,
+      shellType: 'bash',
+      profileId: 'p1',
+      yoloActive: false,
+      budgetRemaining: 100_000,
+    });
+    const sessionSection = out.sections.find((s) => s.name === 'system.session');
+    expect(sessionSection?.text).not.toContain('# 激活 Skill:');
+  });
+
+  it('§19 M4-10：显式 activeSkill 优先于 classifier（slash /skill 路径）', () => {
+    const explicitSkill = {
+      name: 'explicit-skill',
+      renderedBody: '# 显式激活\ncontent here',
+    };
+    const classifier = {
+      matchTrigger() {
+        return [{ name: 'other', score: 0.9 }];
+      },
+      activate() {
+        return {
+          name: 'auto-skill',
+          displayName: 'Auto',
+          description: 'should not be used',
+          instructions: 'should not be used',
+        };
+      },
+    };
+    const b = new PromptBuilder();
+    const out = b.build({
+      session: buildSession(),
+      now: '2026-09-23T10:00:00.000Z',
+      tools: buildTools(),
+      memories: { renderedBlock: '' },
+      projectKnowledge: { renderedBlock: '' },
+      workingMemory: { renderedBlock: '' },
+      history: [
+        {
+          role: 'user' as const,
+          parts: [{ type: 'text', text: 'hi' }],
+          createdAt: '2026-09-23T10:00:00.000Z',
+        },
+      ],
+      currentTurn: {
+        role: 'user' as const,
+        parts: [{ type: 'text', text: 'hi' }],
+        createdAt: '2026-09-23T10:00:00.000Z',
+      },
+      stage: 'explore' as const,
+      activeSkill: explicitSkill,
+      skillClassifier: classifier,
+      loopGuardNudges: [],
+      workspaceRoot: '/tmp/ws',
+      platform: 'linux' as const,
+      shellType: 'bash',
+      profileId: 'p1',
+      yoloActive: false,
+      budgetRemaining: 100_000,
+    });
+    const sessionSection = out.sections.find((s) => s.name === 'system.session');
+    expect(sessionSection?.text).toContain('# 激活 Skill: explicit-skill');
+    expect(sessionSection?.text).not.toContain('auto-skill');
+  });
 });

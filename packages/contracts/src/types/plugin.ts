@@ -335,5 +335,21 @@ export interface SlashCommand {
   builtinAction?: BuiltinSlashAction;
 }
 
+// §19 M4-11 / ADR-0054 — slash command invoke 返回值（contracts canonical）
+//   plugins 包只负责实现；IPC envelope 复用此 shape
+export interface SlashCommandHandlerResult {
+  /** 给用户看的文本（CLI 直接打印；UI 在输入框附近提示） */
+  text: string;
+  /** 可选：触发副作用事件（renderer 刷新对应 panel） */
+  refresh?: 'memory' | 'session' | 'budget' | 'config' | null;
+  /** 可选：弹出 UI（modal / confirm） */
+  prompt?: 'confirm_yolo' | 'pick_session' | 'pick_memory' | null;
+}
+
+export type SlashCommandHandler = (
+  cmd: SlashCommand,
+  args: readonly string[],
+) => Promise<SlashCommandHandlerResult>;
+
 // ─── 工具调用事件载荷 ──────────────────────────────
 export type { ToolProgressEventPayload };

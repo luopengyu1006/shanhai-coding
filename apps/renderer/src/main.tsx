@@ -1,4 +1,5 @@
 import { type ReactNode, useEffect, useState } from 'react';
+import { type ChannelStatus, ChannelStatusBar } from './app/channel-status.tsx';
 import { DashboardV2 } from './app/dashboard-v2.tsx';
 import {
   ChatMessage,
@@ -20,6 +21,11 @@ import {
   SessionHistoryPanel,
   type SessionHistorySearchResultView,
 } from './app/session-history.tsx';
+import {
+  type SkillCatalogView,
+  SkillsCatalogPanel,
+  type SkillsOriginFilter,
+} from './app/skills-catalog.tsx';
 import {
   type ScheduledTaskView,
   type TaskKind,
@@ -177,6 +183,17 @@ export interface AppProps {
   onToggleHistoryCaseInsensitive?(): void;
   onSubmitHistorySearch?(): void;
   onClearHistorySearch?(): void;
+  // §19 M4-09 / ADR-0052：Skills 加载器面板数据 + 回调（caller 负责 invoke IPC）
+  //   全部 optional —— 不接 skills store 的 caller 不传也能渲染（向后兼容）
+  skillsCatalog?: readonly SkillCatalogView[];
+  skillsOriginFilter?: SkillsOriginFilter;
+  skillsTotalCount?: number;
+  skillsActivatedCount?: number;
+  skillsBusy?: boolean;
+  skillsError?: string | null;
+  onChangeSkillsOriginFilter?(next: SkillsOriginFilter): void;
+  onActivateSkill?(name: string): void;
+  onDeactivateSkill?(name: string): void;
   // §10.4 规则 3 / §47：用户对未提交 snapshot 的决策
   //   - onKeepUncommitted：保留当前 worktree（信任半成品）→ 调 runtime.clearUncommittedSnapshot()
   //   - onRollbackUncommitted：回滚到 checkpoint（撤销半成品）→ 调 checkpoint_restore(checkpointId) + clearUncommittedSnapshot()
@@ -246,6 +263,9 @@ export interface AppProps {
   onRefreshTrace?(): void;
   onSelectTraceSpan?(id: string | null): void;
   onCloseTraceDetail?(): void;
+  // §19 M3-01 / ADR-0056：channel 状态（embedding / vector / semantic + 降级原因）
+  //   缺省 / undefined = caller 没接 IPC，不渲染状态条（向后兼容）。
+  channelStatus?: ChannelStatus | null;
 }
 
 /**
@@ -412,6 +432,23 @@ function buildTracePanelProps(props: AppProps) {
   };
 }
 
+// §19 M4-09 / ADR-0052：Skills 面板 props 构造
+//   visible = onActivateSkill !== undefined（向后兼容旧 caller）
+function buildSkillsCatalogPanelProps(props: AppProps) {
+  return {
+    visible: props.onActivateSkill !== undefined,
+    originFilter: (props.skillsOriginFilter ?? 'all') as SkillsOriginFilter,
+    skills: props.skillsCatalog ?? ([] as readonly SkillCatalogView[]),
+    totalCount: props.skillsTotalCount ?? 0,
+    activatedCount: props.skillsActivatedCount ?? 0,
+    busy: props.skillsBusy ?? false,
+    error: props.skillsError ?? null,
+    onChangeOriginFilter: (next: SkillsOriginFilter) => props.onChangeSkillsOriginFilter?.(next),
+    onActivate: (name: string) => props.onActivateSkill?.(name),
+    onDeactivate: (name: string) => props.onDeactivateSkill?.(name),
+  };
+}
+
 export function App(props: AppProps): ReactNode {
   const visibleMessages = selectVisibleMessages(props);
   const taskPanelProps = buildTaskPanelProps(props);
@@ -419,6 +456,7 @@ export function App(props: AppProps): ReactNode {
   const historyPanelProps = buildSessionHistoryPanelProps(props);
   const dashboardV2Node = buildDashboardV2Node(props);
   const tracePanelProps = buildTracePanelProps(props);
+  const skillsPanelProps = buildSkillsCatalogPanelProps(props);
   return (
     <div className="shanhai-app" data-theme="system">
       {/* §19 M5-15 — YOLO 完整面板（TTL 实时刷新）；不可见时不渲染 */}
@@ -438,6 +476,8 @@ export function App(props: AppProps): ReactNode {
         {...(props.onRollbackUncommitted ? { onRollback: props.onRollbackUncommitted } : {})}
         busy={props.busy}
       />
+      {/* §19 M3-01 / ADR-0056：channel 状态条（status=undefined 时不渲染） */}
+      <ChannelStatusBar status={props.channelStatus ?? null} />
       <div
         className="layout"
         // §19 M5-08：标记当前可见 session，便于 store 调试（不影响渲染行为）
@@ -457,6 +497,8 @@ export function App(props: AppProps): ReactNode {
         <SessionHistoryPanel {...historyPanelProps} />
         {/* §19 M5-17 / ADR-0051：Trace 浏览器（visible = onRefreshTrace !== undefined） */}
         <TracePanel {...tracePanelProps} />
+        {/* §19 M4-09 / ADR-0052：Skills 加载器面板（visible = onActivateSkill !== undefined） */}
+        <SkillsCatalogPanel {...skillsPanelProps} />
         {/* §19 M5-18 / ADR-0048：仪表盘 v2（visible = onRefreshDashboardV2 !== undefined；向后兼容） */}
         {dashboardV2Node}
         <main>
