@@ -82,7 +82,7 @@ export function PermissionDialog({
   return (
     <div role="dialog" aria-modal="true" className="permission-dialog">
       <div className={`permission-card tier-${tier}`}>
-        <h3>需要确认：{tool}</h3>
+        <h2 className="permission-card-title">需要确认：{tool}</h2>
         <p>等级：{tier}</p>
         <p>{argsSummary}</p>
         {diffPreview ? <pre>{diffPreview}</pre> : null}
@@ -323,7 +323,11 @@ export function SessionList({
       </header>
       <ul>
         {sessions.map((s) => (
-          <li key={s.id} className={activeSessionId === s.id ? 'active' : ''}>
+          <li
+            key={s.id}
+            data-active={activeSessionId === s.id ? 'true' : 'false'}
+            data-session-id={s.id}
+          >
             <button type="button" className="session-item" onClick={() => onSelect(s.id)}>
               <span className="title">{s.title}</span>
               <span className="updated">{s.updatedAt}</span>
@@ -802,18 +806,18 @@ export function UncommittedSnapshotBanner({
     <div
       role="alert"
       aria-live="assertive"
-      className="uncommitted-snapshot-banner"
+      className="uncommitted-banner"
       data-testid="uncommitted-snapshot-banner"
     >
-      <div className="uncommitted-snapshot-icon" aria-hidden="true">
+      <div className="uncommitted-icon" aria-hidden="true">
         ⚠️
       </div>
-      <div className="uncommitted-snapshot-body">
-        <h3 className="uncommitted-snapshot-title">上次会话异常中断，可能存在未完成的写操作</h3>
-        <p className="uncommitted-snapshot-detail">
+      <div className="uncommitted-body">
+        <h3 className="uncommitted-title">上次会话异常中断，可能存在未完成的写操作</h3>
+        <p className="uncommitted-detail">
           检测到 checkpoint
           {probe.checkpointId ? (
-            <code className="uncommitted-snapshot-id" data-testid="uncommitted-checkpoint-id">
+            <code className="uncommitted-id" data-testid="uncommitted-checkpoint-id">
               {probe.checkpointId.slice(0, 16)}
             </code>
           ) : (
@@ -821,14 +825,14 @@ export function UncommittedSnapshotBanner({
           )}
           的 pending 标记
           {probe.reason ? (
-            <span className="uncommitted-snapshot-reason">{probe.reason}</span>
+            <span className="uncommitted-reason">{probe.reason}</span>
           ) : null}
           。 请选择：
         </p>
-        <div className="uncommitted-snapshot-actions">
+        <div className="uncommitted-actions">
           <button
             type="button"
-            className="uncommitted-snapshot-keep"
+            className="uncommitted-keep"
             onClick={onKeep}
             disabled={busy || !onKeep}
             data-testid="uncommitted-snapshot-keep"
@@ -837,7 +841,7 @@ export function UncommittedSnapshotBanner({
           </button>
           <button
             type="button"
-            className="uncommitted-snapshot-rollback"
+            className="uncommitted-rollback"
             onClick={onRollback}
             disabled={busy || !onRollback}
             data-testid="uncommitted-snapshot-rollback"

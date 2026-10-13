@@ -1,0 +1,107 @@
+/* ============================================================================
+ * design tokens — 山海烛龙主题
+ * 单一来源：与 src/styles/tokens.ts 保持镜像
+ * 任何颜色 / 间距 / 圆角 / 动效字面量都从此处引用，禁止在组件 CSS 中硬编码。
+ * ========================================================================== */
+
+:root,
+:root[data-theme="dark"] {
+  /* 烛龙 · 夜息主色板 */
+  --zh-bg: #0d0f14;            /* 夜身 */
+  --zh-bg-elevated: #14171f;   /* 稍亮的层 */
+  --zh-bg-raised: #1c1f29;     /* 卡片层 */
+  --zh-bg-overlay: #232633;    /* hover/active */
+
+  /* 烛龙 · 赤瞳 */
+  --zh-vermilion: #d24b3a;             /* 朱砂 */
+  --zh-vermilion-hover: #c0392b;       /* 朱砂 hover */
+  --zh-vermilion-soft: rgba(210, 75, 58, 0.16);
+  --zh-vermilion-glow: rgba(210, 75, 58, 0.32);
+
+  /* 山气 · 青玉 */
+  --zh-jade: #4a8d8a;
+  --zh-jade-soft: rgba(74, 141, 138, 0.18);
+
+  /* 古卷 · 素宣 */
+  --zh-ink: #e8e2d5;          /* 主要文字 */
+  --zh-ink-soft: #b5b0a4;     /* 次要文字 */
+  --zh-ink-mute: #75716a;     /* 三级 */
+  --zh-ink-dim: #4a4742;      /* 占位/边框 */
+
+  /* 状态色 */
+  --zh-ok: #6bbf6a;
+  --zh-warn: #e0a23a;
+  --zh-err: #e07a6b;
+
+  /* 节奏 */
+  --zh-r-1: 4px;
+  --zh-r-2: 8px;
+  --zh-r-3: 12px;
+  --zh-r-4: 16px;
+  --zh-r-6: 24px;
+  --zh-r-8: 32px;
+
+  /* 间距（4 倍数） */
+  --zh-s-1: 4px;
+  --zh-s-2: 8px;
+  --zh-s-3: 12px;
+  --zh-s-4: 16px;
+  --zh-s-5: 20px;
+  --zh-s-6: 24px;
+  --zh-s-8: 32px;
+
+  /* 三栏宽度 */
+  --zh-col-left: 240px;
+  --zh-col-right: 280px;
+  --zh-col-collapsed: 56px;
+
+  /* 动效 */
+  --zh-motion-fast: 150ms;
+  --zh-motion-medium: 200ms;
+  --zh-motion-slow: 320ms;
+  --zh-ease: cubic-bezier(0.2, 0.6, 0.2, 1);
+
+  /* 阴影 */
+  --zh-shadow-1: 0 1px 2px rgba(0, 0, 0, 0.32);
+  --zh-shadow-2: 0 4px 12px rgba(0, 0, 0, 0.48);
+  --zh-shadow-3: 0 12px 32px rgba(0, 0, 0, 0.6);
+
+  /* 层级 */
+  --zh-z-base: 0;
+  --zh-z-banner: 10;
+  --zh-z-overlay: 100;
+  --zh-z-dialog: 200;
+  --zh-z-toast: 300;
+
+  /* 字体 */
+  --zh-font-serif:
+    "Source Han Serif SC", "Noto Serif CJK SC", "Songti SC", "STSong", "SimSun",
+    "Source Han Serif", "Noto Serif", serif;
+  --zh-font-sans:
+    "Source Han Sans SC", "Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei",
+    -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --zh-font-mono:
+    "Source Han Mono SC", "JetBrains Mono", "Cascadia Code", Consolas,
+    "Source Code Pro", monospace;
+}
+
+/* light 主题占位骨架（暂未启用，仅预留选择器层） */
+:root[data-theme="light"] {
+  --zh-bg: #f6f3ec;
+  --zh-bg-elevated: #ffffff;
+  --zh-bg-raised: #f0ebe0;
+  --zh-bg-overlay: #e7e0d2;
+  --zh-ink: #1f1c16;
+  --zh-ink-soft: #4a4742;
+  --zh-ink-mute: #75716a;
+  --zh-ink-dim: #c5bfb2;
+}
+
+/* 减少动效：把所有动效时长压到 0 */
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --zh-motion-fast: 0ms;
+    --zh-motion-medium: 0ms;
+    --zh-motion-slow: 0ms;
+  }
+}

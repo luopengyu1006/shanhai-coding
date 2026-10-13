@@ -111,7 +111,7 @@ describe('Renderer UI components', () => {
     expect(html).toContain('中断');
   });
 
-  it('SessionList highlights active session', () => {
+  it('SessionList highlights active session via data-active', () => {
     const html = renderToStaticMarkup(
       <SessionList
         sessions={[{ id: 'a', title: 'A', updatedAt: '2026-09-23T10:00:00.000Z' }]}
@@ -120,7 +120,20 @@ describe('Renderer UI components', () => {
         onCreate={() => undefined}
       />,
     );
-    expect(html).toContain('class="active"');
+    expect(html).toContain('data-active="true"');
+    expect(html).toContain('data-session-id="a"');
+  });
+
+  it('SessionList marks inactive session via data-active="false"', () => {
+    const html = renderToStaticMarkup(
+      <SessionList
+        sessions={[{ id: 'a', title: 'A', updatedAt: '2026-09-23T10:00:00.000Z' }]}
+        activeSessionId="other"
+        onSelect={() => undefined}
+        onCreate={() => undefined}
+      />,
+    );
+    expect(html).toContain('data-active="false"');
   });
 
   it('Dashboard shows usage ratio and cost breakdown', () => {
