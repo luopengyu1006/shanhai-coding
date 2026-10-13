@@ -23,6 +23,7 @@ import { createBuiltinSlashCommandRegistry, SkillsLoaderRuntime } from '@shanhai
 import type { BrowserWindow, WebContents } from 'electron';
 import { wireCheckpointRestoreObserver } from '../ipc/checkpoint-restore-handler.ts';
 import { IpcRouter, type IpcRouterHandle } from '../ipc/ipc-router.ts';
+import { webContentsSink } from '../ipc/webcontents-sink.ts';
 import { CrashWatcher, type CrashWatcherPayload } from '../runtime/crash-watcher.ts';
 import { bootstrapRuntime, type RuntimeHandle } from '../runtime/runtime-bootstrap.ts';
 import {
@@ -64,7 +65,8 @@ export interface CrashPayload extends CrashWatcherPayload {}
  */
 export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<ShanhaiDesktopHandle> {
   // 惰性加载 electron 值绑定：仅在真实 Electron 主进程内被调用（见文件头契约）
-  const { app, BrowserWindow: BrowserWindowCtor, Menu, session, shell } = await import('electron');
+  const { app, BrowserWindow: BrowserWindowCtor, Menu, ipcMain, session, shell } =
+    await import('electron');
 
   // §11.7：单实例锁
   if (!app.requestSingleInstanceLock()) {
@@ -244,6 +246,28 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
     mcpBridge.registerPrompts(slashRegistry);
   }
 
+  // 主窗口（先于 IpcRouter 创建；§B.3.c 装配需要 webContents 构造 sink）
+  //   [DEV] center:true 让窗口强制居中主屏（避免多屏场景窗口被推到屏幕外）
+  const window = new BrowserWindowCtor({
+    width: 1280,
+    height: 800,
+    show: false,
+    center: true,
+    webPreferences: {
+      ...SECURITY_PRESET_WEB_PREFERENCES,
+      preload: opts.preloadEntry,
+    },
+  });
+  window.once('ready-to-show', () => {
+    window.show();
+    window.focus();
+  });
+  // 注：window.on('closed') 必须在 ipc 创建后再挂（依赖 ipc 句柄）—— 见下方
+
+  // §B.3.c：用 webContents 装一个真 sink（替代原 console-like 占位）。
+  //   链路：runtime 事件 → IpcRouter.route → this.sink.send → webContents.send('shanhai.event', env)。
+  const sink = webContentsSink(window.webContents);
+
   const ipc = new IpcRouter({
     runtime,
     ...(runtime.pool ? { pool: runtime.pool } : {}),
@@ -262,41 +286,23 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
     // §19 M4-04 / ADR-0062：MCP 管理 UI 路由依赖（McpBridge + dataDir）
     mcpBridge,
     dataDir: opts.dataDir,
+    // §B.3.c：注入 webContents sink（IpcRouter.route 推 shanhai.event envelope 时调 send）
+    sink,
     onRateLimit: (channel) => {
       console.warn(`[shanhai] ipc rate-limited: ${channel}`);
     },
   });
 
-  // 主窗口
-  //   [DEV] center:true 让窗口强制居中主屏（避免多屏场景窗口被推到屏幕外）
-  const window = new BrowserWindowCtor({
-    width: 1280,
-    height: 800,
-    show: false,
-    center: true,
-    webPreferences: {
-      ...SECURITY_PRESET_WEB_PREFERENCES,
-      preload: opts.preloadEntry,
-    },
-  });
-  window.once('ready-to-show', () => {
-    window.show();
-    window.focus();
-  });
+  // §B.3.c：把 router 接到 ipcMain —— 替代旧 webContents.on('ipc-message') 草稿。
+  //   链路：renderer ipcRenderer.invoke(channel, envelope) → ipcMain.handle → router.handleEnvelope
+  //   → router.handle(channel, params) → 返 IpcResponseEnvelope（envelope 完整含 requestId/at）。
+  //   preload 端用 ipcRenderer.invoke 而非 send，配合 ipcMain.handle 形成 Promise 链，
+  //   requestId 透传给 renderer 端 await 解析。
+  ipc.attachToIpcMain(ipcMain);
+
+  // 窗口关闭时 dispose router（释放 subscribe / timers / 等）
   window.on('closed', () => {
     void ipc.dispose();
-  });
-
-  // 接 IPC：把 webContents 的 ipc-message 转发给 router
-  window.webContents.on('ipc-message', (...ipcArgs: unknown[]) => {
-    const event = ipcArgs[0];
-    const channel = ipcArgs[1] as string;
-    const args = ipcArgs.slice(2);
-    const [envelope] = args as [unknown];
-    void ipc.handle(channel, envelope).then((response: unknown) => {
-      const reply = (event as { reply?: (...a: unknown[]) => void }).reply;
-      if (typeof reply === 'function') reply(response);
-    });
   });
 
   // 加载 renderer 入口（M6-05 之前用 vite dev server；占位 index.html）

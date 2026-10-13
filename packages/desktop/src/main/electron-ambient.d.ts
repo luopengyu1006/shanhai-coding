@@ -53,6 +53,14 @@ declare module 'electron' {
   export const Menu: {
     setApplicationMenu(menu: unknown): void;
   };
+  // §B.3.c：IpcMain 用于 IpcRouter.attachToIpcMain(ipcMain) 装配
+  export interface IpcMain {
+    handle(
+      channel: string,
+      listener: (event: unknown, payload: unknown) => Promise<unknown> | unknown,
+    ): void;
+  }
+  export const ipcMain: IpcMain;
   export const session: {
     defaultSession: {
       webRequest: {
