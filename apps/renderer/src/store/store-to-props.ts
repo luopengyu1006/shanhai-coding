@@ -25,12 +25,14 @@ import {
 import type { TaskState } from './task-store.ts';
 import type { McpState } from './mcp-store.ts';
 import type { PermissionState } from './permission-store.ts';
+import type { HistoryState } from './history-store.ts';
 import type { McpServerListEntryView, McpToolView } from '../app/mcp-settings-panel.tsx';
 import type { PermissionRuleView } from '../app/permission-rules.tsx';
+import type { SessionHistoryItemView, SessionHistorySearchResultView } from '../app/session-history.tsx';
 import type { SessionId } from '@shanhai/contracts';
 
 /**
- * §C+：把 store 维护的 session / task / mcp / permission 域状态叠加到 AppProps 上。
+ * §C+：把 store 维护的 session / task / mcp / permission / history 域状态叠加到 AppProps 上。
  *   字段覆盖关系（session 域）：
  *     - sessions：从 store.messagesBySession 提取 sessionId → 构造 session meta
  *       （仅含 id；title / updatedAt 暂缺，由 entry.tsx 后续 seed 阶段补）
@@ -49,7 +51,11 @@ import type { SessionId } from '@shanhai/contracts';
  *   字段覆盖关系（permission 域）：
  *     - permissionRules / permissionRulesScope / permissionRulesBusy / permissionRulesError
  *       全权从 permission store；store 缺位时保留 base。
- *   其它域（history / skills / yolo / channel / consent / dashboard v2 / trace）
+ *   字段覆盖关系（history 域）：
+ *     - historySessions / historySelectedId / historySearchQuery / historyCaseInsensitive /
+ *       historySearchResult / historySearching / historyShowArchived / historyBusy / historyError
+ *       全权从 history store；store 缺位时保留 base。
+ *   其它域（skills / yolo / channel / consent / dashboard v2 / trace）
  *   保持 AppProps 形态，store 暂不管理。
  */
 export function applyStoreToProps(
@@ -58,6 +64,7 @@ export function applyStoreToProps(
   taskStore: TaskState | null = null,
   mcpStore: McpState | null = null,
   permissionStore: PermissionState | null = null,
+  historyStore: HistoryState | null = null,
 ): AppProps {
   let merged: AppProps = props;
   if (sessionStore !== null) {
@@ -120,6 +127,23 @@ export function applyStoreToProps(
       permissionRulesScope: permissionStore.scope,
       permissionRulesBusy: permissionStore.busy,
       permissionRulesError: permissionStore.error,
+    };
+  }
+  if (historyStore !== null) {
+    // §C+.5：sessions 是 readonly[]，store 也是 readonly[]；复制成 mutable
+    const historySessions =
+      historyStore.sessions.length > 0 ? [...historyStore.sessions] : merged.historySessions;
+    merged = {
+      ...merged,
+      ...(historySessions !== undefined ? { historySessions } : {}),
+      historySelectedId: historyStore.selectedId,
+      historySearchQuery: historyStore.searchQuery,
+      historyCaseInsensitive: historyStore.caseInsensitive,
+      ...(historyStore.searchResult !== null ? { historySearchResult: historyStore.searchResult } : {}),
+      historySearching: historyStore.searching,
+      historyShowArchived: historyStore.showArchived,
+      historyBusy: historyStore.busy,
+      historyError: historyStore.error,
     };
   }
   return merged;

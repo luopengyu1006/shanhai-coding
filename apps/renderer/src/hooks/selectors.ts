@@ -13,6 +13,7 @@ import type { SessionState } from '../store/session-store.ts';
 import type { TaskState } from '../store/task-store.ts';
 import type { McpState } from '../store/mcp-store.ts';
 import type { PermissionState } from '../store/permission-store.ts';
+import type { HistoryState } from '../store/history-store.ts';
 import { applyStoreToProps } from '../store/store-to-props.ts';
 
 export function selectSession(p: AppProps, store: SessionState | null = null) {
@@ -190,6 +191,40 @@ export function selectYoloSnapshotConsentChannel(p: AppProps) {
   };
 }
 
+/**
+ * §C+.5：history 域选择器
+ *   sessions / selectedId / searchQuery / caseInsensitive / searchResult /
+ *   searching / showArchived / busy / error 走 store 投影；actions 保持 AppProps。
+ */
+export function selectHistory(p: AppProps, historyStore: HistoryState | null = null) {
+  const merged = applyStoreToProps(p, null, null, null, null, historyStore);
+  return {
+    data: {
+      sessions: merged.historySessions ?? [],
+      selectedId: merged.historySelectedId ?? null,
+      searchQuery: merged.historySearchQuery ?? '',
+      caseInsensitive: merged.historyCaseInsensitive === true,
+      searching: merged.historySearching === true,
+      showArchived: merged.historyShowArchived === true,
+      searchResult: merged.historySearchResult ?? null,
+    },
+    busy: merged.historyBusy ?? false,
+    error: merged.historyError ?? null,
+    actions: {
+      onToggleShowArchived: p.onToggleHistoryShowArchived ?? ((): void => undefined),
+      onRefresh: p.onRefreshHistory ?? ((): void => undefined),
+      onSelect: p.onSelectHistorySession ?? ((): void => undefined),
+      onExport: p.onExportHistorySession ?? ((): void => undefined),
+      onArchiveToggle: p.onArchiveToggleHistorySession ?? ((): void => undefined),
+      onSetTags: p.onSetHistorySessionTags ?? ((): void => undefined),
+      onSearchQuery: p.onSearchHistoryQuery ?? ((): void => undefined),
+      onToggleCaseInsensitive: p.onToggleHistoryCaseInsensitive ?? ((): void => undefined),
+      onSearchSubmit: p.onSubmitHistorySearch ?? ((): void => undefined),
+      onSearchClear: p.onClearHistorySearch ?? ((): void => undefined),
+    },
+  };
+}
+
 export type YoloSnapshotConsentChannelResult = ReturnType<typeof selectYoloSnapshotConsentChannel>;
 export type YoloRiskItemAlias = YoloRiskItem;
 
@@ -201,3 +236,4 @@ export type UseSkillsResult = ReturnType<typeof selectSkills>;
 export type UseMcpResult = ReturnType<typeof selectMcp>;
 export type UseDashboardResult = ReturnType<typeof selectDashboard>;
 export type UseTraceResult = ReturnType<typeof selectTrace>;
+export type UseHistoryResult = ReturnType<typeof selectHistory>;

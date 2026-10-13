@@ -4,8 +4,10 @@ import { initialSessionState } from '../store/session-store.ts';
 import { initialTaskState, type TaskState } from '../store/task-store.ts';
 import { initialMcpState, type McpState } from '../store/mcp-store.ts';
 import { initialPermissionState, type PermissionState } from '../store/permission-store.ts';
+import { initialHistoryState, type HistoryState } from '../store/history-store.ts';
 import {
   selectDashboard,
+  selectHistory,
   selectMcp,
   selectPermissions,
   selectSession,
@@ -17,6 +19,7 @@ import {
 import type { ScheduledTaskView, TaskRunView } from '../app/task-panel.tsx';
 import type { McpServerListEntryView, McpToolView } from '../app/mcp-settings-panel.tsx';
 import type { PermissionRuleView } from '../app/permission-rules.tsx';
+import type { SessionHistoryItemView, SessionHistorySearchResultView } from '../app/session-history.tsx';
 
 /**
  * 构造一个最小可用的 AppProps 用于 selector 单测；
@@ -233,6 +236,90 @@ describe('hooks/selectors/selectSkills', () => {
     const r = selectSkills(p);
     expect(r.busy).toBe(false);
     expect(r.error).toBeNull();
+  });
+});
+
+describe('hooks/selectors/selectHistory', () => {
+  it('§C+.5：historyStore=null → fallback（main.test.tsx 兼容）', () => {
+    const sess: SessionHistoryItemView = {
+      id: 'sess-1',
+      title: 'init',
+      projectKey: '/r',
+      status: 'idle',
+      tags: [],
+      parentSessionId: null,
+      createdAt: 't0',
+      updatedAt: 't1',
+      lastEventSeq: 0,
+    };
+    const p = { ...baseProps(), historySessions: [sess] } as AppProps;
+    const r = selectHistory(p, null);
+    expect(r.data.sessions.length).toBe(1);
+    expect(r.data.sessions[0]?.id).toBe('sess-1');
+  });
+
+  it('§C+.5：historyStore 提供 sessions → 覆盖 base', () => {
+    const seed: SessionHistoryItemView = {
+      id: 'seed',
+      title: 'seed',
+      projectKey: '/r',
+      status: 'idle',
+      tags: [],
+      parentSessionId: null,
+      createdAt: 't0',
+      updatedAt: 't1',
+      lastEventSeq: 0,
+    };
+    const live: SessionHistoryItemView = {
+      ...seed,
+      id: 'live',
+      title: 'live',
+    };
+    const p = { ...baseProps(), historySessions: [seed] } as AppProps;
+    const hs: HistoryState = { ...initialHistoryState, sessions: [live] };
+    const r = selectHistory(p, hs);
+    expect(r.data.sessions[0]?.id).toBe('live');
+  });
+
+  it('§C+.5：historyStore 提供 search / showArchived / busy / error', () => {
+    const hs: HistoryState = {
+      ...initialHistoryState,
+      searchQuery: 'hello',
+      caseInsensitive: true,
+      searching: true,
+      showArchived: true,
+      busy: true,
+      error: 'fail',
+    };
+    const p = { ...baseProps() } as AppProps;
+    const r = selectHistory(p, hs);
+    expect(r.data.searchQuery).toBe('hello');
+    expect(r.data.caseInsensitive).toBe(true);
+    expect(r.data.searching).toBe(true);
+    expect(r.data.showArchived).toBe(true);
+    expect(r.busy).toBe(true);
+    expect(r.error).toBe('fail');
+  });
+
+  it('§C+.5：historyStore 提供 searchResult 非空 → 投影到 data.searchResult', () => {
+    const result: SessionHistorySearchResultView = {
+      hits: [
+        {
+          sessionId: 'sess-1',
+          seq: 1,
+          type: 'message',
+          runId: 'r1',
+          at: 't0',
+          snippet: 'match',
+        },
+      ],
+      sessionIds: ['sess-1'],
+    };
+    const hs: HistoryState = { ...initialHistoryState, searchResult: result };
+    const p = { ...baseProps() } as AppProps;
+    const r = selectHistory(p, hs);
+    expect(r.data.searchResult?.hits[0]?.snippet).toBe('match');
+    expect(r.data.searchResult?.sessionIds).toEqual(['sess-1']);
   });
 });
 
