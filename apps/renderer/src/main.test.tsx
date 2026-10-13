@@ -28,10 +28,10 @@ describe('App composition', () => {
         onCreateSession={() => undefined}
       />,
     );
-    expect(html).toContain('shanhai-app');
-    expect(html).toContain('messages');
-    expect(html).toContain('dashboard');
+    expect(html).toContain('zh-app');
+    expect(html).toContain('zh-messages');
     expect(html).toContain('session-list');
+    expect(html).toContain('zh-topbar');
   });
 
   it('§19 M5-15 YOLO 面板 — visible=false → 不渲染', () => {

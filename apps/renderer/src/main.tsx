@@ -1,4 +1,5 @@
 import { type ReactNode, useEffect, useState } from 'react';
+import { useDensity } from './lib/use-density.ts';
 import { type ChannelStatus, ChannelStatusBar } from './app/channel-status.tsx';
 import { DashboardV2 } from './app/dashboard-v2.tsx';
 import {
@@ -570,7 +571,179 @@ function buildConsentDialogNode(props: AppProps): ReactNode {
   );
 }
 
+// §19 M5-19 v2 / v1.82 续卡：左 sidebar 用 tab 切换（避免一屏堆十几个 panel）
+//   「山海烛龙」主题：玄黑夜息 + 朱砂赤瞳 + 思源宋体 + 3 栏布局
+type LeftTab = 'session' | 'task' | 'permission' | 'history' | 'mcp';
+
+function ZhTopbar({
+  activeSessionId,
+  channelStatus,
+}: {
+  activeSessionId: string | null;
+  channelStatus: ChannelStatus | null;
+}): ReactNode {
+  return (
+    <header className="zh-topbar">
+      <div className="zh-brand">
+        <span className="zh-brand-mark">山海烛龙</span>
+        <span className="zh-brand-en">shanhai-coding</span>
+      </div>
+      <div className="zh-topbar-spacer" />
+      <div className="zh-topbar-meta">
+        <ChannelStatusBar status={channelStatus} />
+        <span>{activeSessionId ?? 'no session'}</span>
+      </div>
+    </header>
+  );
+}
+
+function ZhLeftSidebar(props: {
+  activeSessionId: string | null;
+  sessionListProps: ReactNode;
+  taskPanelProps: ReturnType<typeof buildTaskPanelProps>;
+  permissionPanelProps: ReturnType<typeof buildPermissionRulesPanelProps>;
+  historyPanelProps: ReturnType<typeof buildSessionHistoryPanelProps>;
+  mcpSettingsPanelProps: ReturnType<typeof buildMcpSettingsPanelProps>;
+}): ReactNode {
+  const [leftTab, setLeftTab] = useState<LeftTab>('session');
+  const tab = leftTab;
+  const tabs: Array<{ key: LeftTab; label: string }> = [
+    { key: 'session', label: '会话' },
+    { key: 'task', label: '任务' },
+    { key: 'permission', label: '权限' },
+    { key: 'history', label: '历史' },
+    { key: 'mcp', label: 'MCP' },
+  ];
+  // [§19 M5-19 v2] 所有 panel 都挂载在 DOM,非 active tab 用 display:none
+  //   隐藏。保留 panel 状态/IPC 订阅(SPEC §9.5 规则 4 + 测试期望)。
+  const isActive = (k: LeftTab) => tab === k;
+  return (
+    <aside className="zh-sidebar zh-sidebar--left">
+      <div className="zh-sidebar-head">
+        <span className="zh-sidebar-title">会话 · Sessions</span>
+        <button
+          type="button"
+          className="zh-primary"
+          style={{ fontSize: 11, padding: '4px 8px' }}
+          onClick={() =>
+            props.sessionListProps &&
+            (props.sessionListProps as { props: { onCreate?: () => void } }).props.onCreate?.()
+          }
+        >
+          + 新建
+        </button>
+      </div>
+      <div className="zh-sidebar-body">
+        <div style={{ display: isActive('session') ? 'block' : 'none' }}>
+          {props.sessionListProps}
+        </div>
+        <div style={{ display: isActive('task') ? 'block' : 'none' }}>
+          <TaskPanel {...props.taskPanelProps} />
+        </div>
+        <div style={{ display: isActive('permission') ? 'block' : 'none' }}>
+          <PermissionRulesPanel {...props.permissionPanelProps} />
+        </div>
+        <div style={{ display: isActive('history') ? 'block' : 'none' }}>
+          <SessionHistoryPanel {...props.historyPanelProps} />
+        </div>
+        <div style={{ display: isActive('mcp') ? 'block' : 'none' }}>
+          <McpSettingsPanel {...props.mcpSettingsPanelProps} />
+        </div>
+      </div>
+      <div className="zh-tabs" role="tablist">
+        {tabs.map((t) => (
+          <button
+            key={t.key}
+            type="button"
+            className="zh-tab"
+            data-active={tab === t.key}
+            onClick={() => setLeftTab(t.key)}
+          >
+            {t.label}
+          </button>
+        ))}
+      </div>
+    </aside>
+  );
+}
+
+function ZhCenterColumn(props: {
+  visibleMessages: AppProps['messages'];
+  tools: AppProps['tools'];
+  tracePanelProps: ReturnType<typeof buildTracePanelProps>;
+  onSend: AppProps['onSend'];
+  onInterrupt?: AppProps['onInterrupt'];
+  busy: boolean;
+}): ReactNode {
+  return (
+    <main className="zh-center">
+      <div className="zh-trace-bar">
+        <TracePanel {...props.tracePanelProps} />
+      </div>
+      <div className="zh-messages">
+        {props.visibleMessages.map((m) => (
+          <ChatMessage
+            key={m.id}
+            id={m.id}
+            role={m.role}
+            text={m.text}
+            timestamp={m.timestamp}
+            {...(m.streaming ? { streaming: true } : {})}
+          />
+        ))}
+      </div>
+      {props.tools.length > 0 ? (
+        <div className="zh-tools">
+          {props.tools.map((t, i) => (
+            // biome-ignore lint/suspicious/noArrayIndexKey: ToolCard 无唯一 id，name+index 组合保证唯一
+            <ToolCard key={`${t.name}-${i}`} {...t} />
+          ))}
+        </div>
+      ) : null}
+      <div className="zh-input-area">
+        <div className="zh-input-wrap">
+          <InputBox
+            placeholder="向烛龙许愿…（Enter 发送 / Shift+Enter 换行）"
+            onSend={props.onSend}
+            onInterrupt={props.onInterrupt ?? (() => {})}
+            busy={props.busy}
+            multiLine
+          />
+        </div>
+      </div>
+    </main>
+  );
+}
+
+function ZhRightSidebar(props: {
+  skillsPanelProps: ReturnType<typeof buildSkillsCatalogPanelProps>;
+  dashboardV2Node: ReactNode;
+  dashboard: AppProps['dashboard'];
+}): ReactNode {
+  return (
+    <aside className="zh-sidebar zh-sidebar--right">
+      <div className="zh-sidebar-body">
+        <section className="zh-right-section">
+          <div className="zh-right-section-title">
+            <span>技能 · Skills</span>
+            <span style={{ color: 'var(--zh-jade)' }}>●</span>
+          </div>
+          <SkillsCatalogPanel {...props.skillsPanelProps} />
+        </section>
+        <section className="zh-right-section">
+          <div className="zh-right-section-title">费用 · Tokens</div>
+          {props.dashboardV2Node}
+          <Dashboard {...props.dashboard} />
+        </section>
+      </div>
+    </aside>
+  );
+}
+
 export function App(props: AppProps): ReactNode {
+  // 阶段 A.6：把当前窗口宽度对应的 density 写到 <html data-density>。
+  // useDensity 的副作用由 React effect 触发，调用一次足够。
+  useDensity();
   const visibleMessages = selectVisibleMessages(props);
   const taskPanelProps = buildTaskPanelProps(props);
   const permissionPanelProps = buildPermissionRulesPanelProps(props);
@@ -579,93 +752,84 @@ export function App(props: AppProps): ReactNode {
   const tracePanelProps = buildTracePanelProps(props);
   const skillsPanelProps = buildSkillsCatalogPanelProps(props);
   const mcpSettingsPanelProps = buildMcpSettingsPanelProps(props);
+
+  // 浮层：YOLO / Uncommitted / Permission / Consent（位置脱离 grid 流动）
+  const yoloNode = (
+    <YoloPanelContainer
+      visible={props.yolo.visible}
+      workspaceRoot={props.yolo.workspaceRoot ?? ''}
+      expiresAt={props.yolo.expiresAt}
+      understoodRisks={props.yolo.understoodRisks}
+      {...(props.onToggleYoloRisk ? { onToggleRisk: props.onToggleYoloRisk } : {})}
+      {...(props.onDisableYolo ? { onDisable: props.onDisableYolo } : {})}
+      {...(props.onConfirmYolo ? { onConfirm: props.onConfirmYolo } : {})}
+    />
+  );
+  const uncommittedNode = (
+    <UncommittedSnapshotBanner
+      probe={props.uncommittedSnapshot ?? null}
+      {...(props.onKeepUncommitted ? { onKeep: props.onKeepUncommitted } : {})}
+      {...(props.onRollbackUncommitted ? { onRollback: props.onRollbackUncommitted } : {})}
+      busy={props.busy}
+    />
+  );
+  const permissionDialogNode = (
+    <PermissionDialog
+      visible={!!props.pendingPermission}
+      tool={props.pendingPermission?.tool ?? ''}
+      tier={props.pendingPermission?.tier ?? 'read'}
+      argsSummary={props.pendingPermission?.argsSummary ?? ''}
+      {...(props.pendingPermission?.diffPreview
+        ? { diffPreview: props.pendingPermission.diffPreview }
+        : {})}
+      {...(props.pendingPermission?.command ? { command: props.pendingPermission.command } : {})}
+      onDecide={props.onDecidePermission}
+    />
+  );
+
   return (
-    <div className="shanhai-app" data-theme="system">
-      {/* §19 M5-15 — YOLO 完整面板（TTL 实时刷新）；不可见时不渲染 */}
-      <YoloPanelContainer
-        visible={props.yolo.visible}
-        workspaceRoot={props.yolo.workspaceRoot ?? ''}
-        expiresAt={props.yolo.expiresAt}
-        understoodRisks={props.yolo.understoodRisks}
-        {...(props.onToggleYoloRisk ? { onToggleRisk: props.onToggleYoloRisk } : {})}
-        {...(props.onDisableYolo ? { onDisable: props.onDisableYolo } : {})}
-        {...(props.onConfirmYolo ? { onConfirm: props.onConfirmYolo } : {})}
+    <div className="zh-app" data-theme="zhulong">
+      <ZhTopbar
+        activeSessionId={props.activeSessionId}
+        channelStatus={props.channelStatus ?? null}
       />
-      {/* §10.4 规则 3 / §47：未提交 snapshot 检测横幅（SIGKILL 残留恢复提示） */}
-      <UncommittedSnapshotBanner
-        probe={props.uncommittedSnapshot ?? null}
-        {...(props.onKeepUncommitted ? { onKeep: props.onKeepUncommitted } : {})}
-        {...(props.onRollbackUncommitted ? { onRollback: props.onRollbackUncommitted } : {})}
-        busy={props.busy}
-      />
-      {/* §19 M3-01 / ADR-0056：channel 状态条（status=undefined 时不渲染） */}
-      <ChannelStatusBar status={props.channelStatus ?? null} />
-      <div
-        className="layout"
-        // §19 M5-08：标记当前可见 session，便于 store 调试（不影响渲染行为）
-        data-active-session={props.activeSessionId ?? ''}
-      >
-        <SessionList
-          sessions={props.sessions}
+      {yoloNode}
+      {uncommittedNode}
+
+      <div className="zh-main" data-active-session={props.activeSessionId ?? ''}>
+        <ZhLeftSidebar
           activeSessionId={props.activeSessionId}
-          onSelect={props.onSelectSession}
-          onCreate={props.onCreateSession}
+          sessionListProps={
+            <SessionList
+              sessions={props.sessions}
+              activeSessionId={props.activeSessionId}
+              onSelect={props.onSelectSession}
+              onCreate={props.onCreateSession}
+            />
+          }
+          taskPanelProps={taskPanelProps}
+          permissionPanelProps={permissionPanelProps}
+          historyPanelProps={historyPanelProps}
+          mcpSettingsPanelProps={mcpSettingsPanelProps}
         />
-        {/* §19 M5-11 / ADR-0043：任务面板（visible 由 caller 控制；默认 hidden） */}
-        <TaskPanel {...taskPanelProps} />
-        {/* §19 M5-16 / ADR-0045：权限规则管理面板（visible = onRemovePermissionRule !== undefined） */}
-        <PermissionRulesPanel {...permissionPanelProps} />
-        {/* §19 M5-09 / ADR-0046：会话历史管理面板（visible = onExportHistorySession !== undefined） */}
-        <SessionHistoryPanel {...historyPanelProps} />
-        {/* §19 M5-17 / ADR-0051：Trace 浏览器（visible = onRefreshTrace !== undefined） */}
-        <TracePanel {...tracePanelProps} />
-        {/* §19 M4-09 / ADR-0052：Skills 加载器面板（visible = onActivateSkill !== undefined） */}
-        <SkillsCatalogPanel {...skillsPanelProps} />
-        {/* §19 M4-04 / ADR-0062：MCP 管理 UI（visible = onRefreshMcp !== undefined） */}
-        <McpSettingsPanel {...mcpSettingsPanelProps} />
-        {/* §19 M5-18 / ADR-0048：仪表盘 v2（visible = onRefreshDashboardV2 !== undefined；向后兼容） */}
-        {dashboardV2Node}
-        <main>
-          <div className="messages">
-            {visibleMessages.map((m) => (
-              <ChatMessage
-                key={m.id}
-                id={m.id}
-                role={m.role}
-                text={m.text}
-                timestamp={m.timestamp}
-                {...(m.streaming ? { streaming: true } : {})}
-              />
-            ))}
-          </div>
-          <div className="tools">
-            {props.tools.map((t, i) => (
-              // biome-ignore lint/suspicious/noArrayIndexKey: ToolCard 无唯一 id，name+index 组合保证唯一
-              <ToolCard key={`${t.name}-${i}`} {...t} />
-            ))}
-          </div>
-          <InputBox
-            placeholder="输入你的请求…"
-            onSend={props.onSend}
-            onInterrupt={props.onInterrupt}
-            busy={props.busy}
-            multiLine
-          />
-        </main>
-        <Dashboard {...props.dashboard} />
+
+        <ZhCenterColumn
+          visibleMessages={visibleMessages}
+          tools={props.tools}
+          tracePanelProps={tracePanelProps}
+          onSend={props.onSend}
+          onInterrupt={props.onInterrupt}
+          busy={props.busy}
+        />
+
+        <ZhRightSidebar
+          skillsPanelProps={skillsPanelProps}
+          dashboardV2Node={dashboardV2Node}
+          dashboard={props.dashboard}
+        />
       </div>
-      <PermissionDialog
-        visible={!!props.pendingPermission}
-        tool={props.pendingPermission?.tool ?? ''}
-        tier={props.pendingPermission?.tier ?? 'read'}
-        argsSummary={props.pendingPermission?.argsSummary ?? ''}
-        {...(props.pendingPermission?.diffPreview
-          ? { diffPreview: props.pendingPermission.diffPreview }
-          : {})}
-        {...(props.pendingPermission?.command ? { command: props.pendingPermission.command } : {})}
-        onDecide={props.onDecidePermission}
-      />
-      {/* §19 M3-02 v2 / ADR-0060：API embedding 用户同意弹窗（用户切换到 api 后端且未授权时挂起） */}
+
+      {permissionDialogNode}
       {buildConsentDialogNode(props)}
     </div>
   );
