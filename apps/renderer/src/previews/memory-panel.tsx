@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react';
-import { MemoryPanel, type MemoryEntryView } from '../components/memory/MemoryPanel.tsx';
+import { type MemoryEntryView, MemoryPanel } from '../components/memory/MemoryPanel.tsx';
 
 const SAMPLE: MemoryEntryView[] = [
   {

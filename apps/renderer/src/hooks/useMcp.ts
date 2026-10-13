@@ -6,9 +6,9 @@
  *    actions 仍走 AppProps。
  */
 import { useSyncExternalStore } from 'react';
+import { useMcpStoreHandle } from '../store/use-mcp-store.tsx';
 import { useAppContext } from './context.tsx';
 import { requireAppContext } from './require-context.ts';
-import { useMcpStoreHandle } from '../store/use-mcp-store.tsx';
 import { selectMcp, type UseMcpResult } from './selectors.ts';
 
 export type { UseMcpResult };

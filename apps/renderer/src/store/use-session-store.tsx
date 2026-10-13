@@ -9,16 +9,17 @@
  *   既不破坏现有 main.test.tsx 的 <App {...SEED_PROPS}/> 直接渲染路径，又让真 IPC 路径
  *   能拿到 store。
  */
+
+import type { AgentEvent, IpcEventEnvelope, SessionId } from '@shanhai/contracts';
 import {
-  type ReactNode,
   createContext,
+  type ReactNode,
   useContext,
   useEffect,
   useMemo,
   useRef,
   useSyncExternalStore,
 } from 'react';
-import type { AgentEvent, IpcEventEnvelope, SessionId } from '@shanhai/contracts';
 import type { ShanhaiApi } from '../ipc/bridge.ts';
 import {
   createSessionStore,
@@ -60,9 +61,7 @@ export function StoreProvider({ api, children }: StoreProviderProps): ReactNode 
   }, [api]);
 
   return (
-    <SessionStoreContext.Provider value={storeRef.current}>
-      {children}
-    </SessionStoreContext.Provider>
+    <SessionStoreContext.Provider value={storeRef.current}>{children}</SessionStoreContext.Provider>
   );
 }
 
@@ -115,7 +114,9 @@ export function useSessionState(): SessionState {
 // ───── 派生 helpers ─────
 
 /** 当前 session 的 messages（按 activeSessionId 切片） */
-export function selectCurrentMessages(state: SessionState): SessionState['messagesBySession'][SessionId] {
+export function selectCurrentMessages(
+  state: SessionState,
+): SessionState['messagesBySession'][SessionId] {
   if (!state.activeSessionId) return [];
   return state.messagesBySession[state.activeSessionId] ?? [];
 }

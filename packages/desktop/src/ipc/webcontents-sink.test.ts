@@ -7,20 +7,28 @@
  *   - send 抛错时被吞掉（不破坏 Router）
  *   - pendingDeltaCount 恒为 0（push 形态，不在 main 侧堆积）
  */
-import { describe, expect, it, vi } from 'vitest';
+
 import type { IpcEventEnvelope, SessionId } from '@shanhai/contracts';
+import { describe, expect, it, vi } from 'vitest';
 import { webContentsSink } from './webcontents-sink.ts';
 
 function makeEnvelope(): IpcEventEnvelope {
   return {
     channel: 'shanhai.event',
     sessionId: 's1' as SessionId,
-    event: { kind: 'text.delta', runId: 'r' as never, messageId: 'm' as never, text: 'hi' } as never,
+    event: {
+      kind: 'text.delta',
+      runId: 'r' as never,
+      messageId: 'm' as never,
+      text: 'hi',
+    } as never,
     at: new Date().toISOString(),
   };
 }
 
-function makeFakeWC(overrides: Partial<{ destroyed: boolean; crashed: boolean; throwOnSend: boolean }> = {}) {
+function makeFakeWC(
+  overrides: Partial<{ destroyed: boolean; crashed: boolean; throwOnSend: boolean }> = {},
+) {
   const sent: Array<{ channel: string; payload: unknown }> = [];
   const send = vi.fn((channel: string, payload: unknown) => {
     if (overrides.throwOnSend) throw new Error('send broken');
@@ -35,7 +43,7 @@ function makeFakeWC(overrides: Partial<{ destroyed: boolean; crashed: boolean; t
 }
 
 describe('webContentsSink', () => {
-  it('send → webContents.send(\'shanhai.event\', envelope)', () => {
+  it("send → webContents.send('shanhai.event', envelope)", () => {
     const wc = makeFakeWC();
     const sink = webContentsSink(wc);
     const env = makeEnvelope();

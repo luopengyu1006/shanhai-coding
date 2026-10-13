@@ -19,26 +19,27 @@
  *   - 这不是像素级回归，**不是** Playwright 的替代品。
  *     真正像素回归在 A.11.b（按需）通过 Playwright 完成。
  */
-import { renderToStaticMarkup } from 'react-dom/server';
+
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import { ChatMessagePreview } from '../../src/previews/chat-message.tsx';
-import { ToolCardPreview } from '../../src/previews/tool-card.tsx';
-import { InputBoxPreview } from '../../src/previews/input-box.tsx';
-import { SessionListPreview } from '../../src/previews/session-list.tsx';
-import { PermissionDialogPreview } from '../../src/previews/permission-dialog.tsx';
-import { YoloPanelPreview } from '../../src/previews/yolo-panel.tsx';
-import { DiffViewerPreview } from '../../src/previews/diff-viewer.tsx';
-import { CheckpointTimelinePreview } from '../../src/previews/checkpoint-timeline.tsx';
 import { CheckpointDiffPreviewPreview } from '../../src/previews/checkpoint-diff-preview.tsx';
-import { UncommittedSnapshotBannerPreview } from '../../src/previews/uncommitted-snapshot-banner.tsx';
+import { CheckpointTimelinePreview } from '../../src/previews/checkpoint-timeline.tsx';
 import { DashboardPreview } from '../../src/previews/dashboard.tsx';
-import { MemoryPanelPreview } from '../../src/previews/memory-panel.tsx';
-import { InjectionPreviewPreview } from '../../src/previews/injection-preview.tsx';
+import { DiffViewerPreview } from '../../src/previews/diff-viewer.tsx';
 import { FileTreePreview } from '../../src/previews/file-tree.tsx';
+import { InjectionPreviewPreview } from '../../src/previews/injection-preview.tsx';
+import { InputBoxPreview } from '../../src/previews/input-box.tsx';
+import { MemoryPanelPreview } from '../../src/previews/memory-panel.tsx';
+import { PermissionDialogPreview } from '../../src/previews/permission-dialog.tsx';
+import { SessionListPreview } from '../../src/previews/session-list.tsx';
 import { TerminalPanelPreview } from '../../src/previews/terminal-panel.tsx';
+import { ToolCardPreview } from '../../src/previews/tool-card.tsx';
+import { UncommittedSnapshotBannerPreview } from '../../src/previews/uncommitted-snapshot-banner.tsx';
+import { YoloPanelPreview } from '../../src/previews/yolo-panel.tsx';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const SNAPSHOT_DIR = resolve(here, '__snapshots__');
@@ -55,7 +56,10 @@ const CASES: PreviewCase[] = [
     name: 'chat-message',
     Component: ChatMessagePreview,
     mustContain: [
-      'message-system', 'message-user', 'message-assistant', 'message-tool',
+      'message-system',
+      'message-user',
+      'message-assistant',
+      'message-tool',
       'data-streaming="true"',
       '山海编码',
     ],
@@ -64,8 +68,11 @@ const CASES: PreviewCase[] = [
     name: 'tool-card',
     Component: ToolCardPreview,
     mustContain: [
-      'read_file', 'pnpm verify',
-      'data-status="succeeded"', 'data-status="running"', 'data-status="failed"',
+      'read_file',
+      'pnpm verify',
+      'data-status="succeeded"',
+      'data-status="running"',
+      'data-status="failed"',
     ],
   },
   {
@@ -86,17 +93,16 @@ const CASES: PreviewCase[] = [
   {
     name: 'permission-dialog',
     Component: PermissionDialogPreview,
-    mustContain: [
-      'permission-dialog', 'permission-card',
-      'write_file', 'tier-write',
-    ],
+    mustContain: ['permission-dialog', 'permission-card', 'write_file', 'tier-write'],
   },
   {
     name: 'yolo-panel',
     Component: YoloPanelPreview,
     mustContain: [
       'yolo-panel',
-      'rm -rf', '非白名单外网', '~/.bashrc',
+      'rm -rf',
+      '非白名单外网',
+      '~/.bashrc',
       'destructive 等级',
       'data-testid="yolo-confirm"',
     ],
@@ -106,76 +112,70 @@ const CASES: PreviewCase[] = [
     Component: DiffViewerPreview,
     mustContain: [
       'diff-viewer',
-      'diff-row-deleted', 'diff-row-added',
-      'export function foo()', 'export function foo(): number',
-      'return 1;', 'return 42;',
+      'diff-row-deleted',
+      'diff-row-added',
+      'export function foo()',
+      'export function foo(): number',
+      'return 1;',
+      'return 42;',
     ],
   },
   {
     name: 'checkpoint-timeline',
     Component: CheckpointTimelinePreview,
-    mustContain: [
-      'checkpoint-timeline',
-      'shadow_git', '周期', 'refactor main',
-    ],
+    mustContain: ['checkpoint-timeline', 'shadow_git', '周期', 'refactor main'],
   },
   {
     name: 'checkpoint-diff-preview',
     Component: CheckpointDiffPreviewPreview,
     mustContain: [
       'checkpoint-diff-preview',
-      'cp-2', 'cp-3',
-      'data-change="added"', 'data-change="modified"', 'data-change="deleted"',
-      'src/main.ts', 'src/lib/foo.ts', 'src/lib/bar.ts',
+      'cp-2',
+      'cp-3',
+      'data-change="added"',
+      'data-change="modified"',
+      'data-change="deleted"',
+      'src/main.ts',
+      'src/lib/foo.ts',
+      'src/lib/bar.ts',
     ],
   },
   {
     name: 'uncommitted-snapshot-banner',
     Component: UncommittedSnapshotBannerPreview,
-    mustContain: [
-      'uncommitted-banner', 'uncommitted-title',
-      '保留当前', '回滚到 checkpoint',
-    ],
+    mustContain: ['uncommitted-banner', 'uncommitted-title', '保留当前', '回滚到 checkpoint'],
   },
   {
     name: 'dashboard',
     Component: DashboardPreview,
-    mustContain: [
-      'dashboard', 'data-usage="0.42"',
-      '缓存命中率 56.0%', '$1.4900',
-    ],
+    mustContain: ['dashboard', 'data-usage="0.42"', '缓存命中率 56.0%', '$1.4900'],
   },
   {
     name: 'memory-panel',
     Component: MemoryPanelPreview,
-    mustContain: [
-      'memory-panel', 'memory-tabs', 'memory-row',
-      'preference', 'convention',
-    ],
+    mustContain: ['memory-panel', 'memory-tabs', 'memory-row', 'preference', 'convention'],
   },
   {
     name: 'injection-preview',
     Component: InjectionPreviewPreview,
-    mustContain: [
-      'injection-preview',
-      'omitted', 'budget', 'dedup',
-    ],
+    mustContain: ['injection-preview', 'omitted', 'budget', 'dedup'],
   },
   {
     name: 'file-tree',
     Component: FileTreePreview,
-    mustContain: [
-      'file-tree',
-      'packages', 'apps', 'pnpm-lock.yaml',
-      'data-ignored="true"',
-    ],
+    mustContain: ['file-tree', 'packages', 'apps', 'pnpm-lock.yaml', 'data-ignored="true"'],
   },
   {
     name: 'terminal-panel',
     Component: TerminalPanelPreview,
     mustContain: [
-      'terminal-panel', 'terminal-tabs', 'terminal-view', 'terminal-input',
-      'shell-1', 'shell-2', 'term-001',
+      'terminal-panel',
+      'terminal-tabs',
+      'terminal-view',
+      'terminal-input',
+      'shell-1',
+      'shell-2',
+      'term-001',
     ],
   },
 ];
@@ -219,7 +219,9 @@ describe('A.11 visual / contract regression', () => {
         return;
       }
       const baseline = readFileSync(path, 'utf8');
-      expect(html, `snapshot mismatch for ${c.name} (run with UPDATE_SNAPSHOTS=1 to update)`).toBe(baseline);
+      expect(html, `snapshot mismatch for ${c.name} (run with UPDATE_SNAPSHOTS=1 to update)`).toBe(
+        baseline,
+      );
     });
   }
 

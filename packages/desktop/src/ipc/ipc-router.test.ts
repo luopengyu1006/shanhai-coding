@@ -45,7 +45,9 @@ function makeRouter(opts: { healthy?: boolean; pending?: number } = {}) {
   const sink = {
     isConsumerHealthy: () => healthy,
     pendingDeltaCount: () => pending,
-    send: vi.fn((env: { channel: string; event: RendererEvent; sessionId: string }) => sent.push(env)),
+    send: vi.fn((env: { channel: string; event: RendererEvent; sessionId: string }) =>
+      sent.push(env),
+    ),
   };
   const stubRuntime = {} as RuntimeHandle;
   const router = new IpcRouter({ sink, runtime: stubRuntime });
@@ -685,7 +687,8 @@ describe('IpcRouter — §B.3.b session 事件真实接入 route()', () => {
       // 窗口期内合并（默认 16ms）→ 全部 < 8KB → 16ms 后一次性 flush
       await new Promise((r) => setTimeout(r, 30));
       expect(ctx.sent.length).toBe(1);
-      const env = ctx.sent[0]!;
+      const env = ctx.sent[0];
+      if (!env) throw new Error('expected sent[0]');
       expect(env.channel).toBe('shanhai.event');
       expect(env.sessionId).toBe(SID_A);
       expect((env.event as { text?: string }).text).toBe('hello world!');
@@ -778,7 +781,7 @@ describe('IpcRouter — §B.3.b session 事件真实接入 route()', () => {
       const sub = (await ctx.router.handle('shanhai.session.subscribe', {
         params: { sessionId: SID_A },
       } as never)) as { ok: boolean; result?: { subscriptionId: number } };
-      const subId = sub.result!.subscriptionId;
+      const subId = sub.result?.subscriptionId;
       pushOrchestratorEvent(ctx, SID_A, {
         kind: 'tool.call.completed',
         runId: 'r' as never,
@@ -1831,7 +1834,9 @@ function makeSkillsRouter(opts: { skills?: SkillsLoaderRuntime } = {}) {
   const sink = {
     isConsumerHealthy: () => true,
     pendingDeltaCount: () => 0,
-    send: vi.fn((env: { channel: string; event: RendererEvent; sessionId: string }) => sent.push(env)),
+    send: vi.fn((env: { channel: string; event: RendererEvent; sessionId: string }) =>
+      sent.push(env),
+    ),
   };
   const stubRuntime = {} as RuntimeHandle;
   const routerOpts: ConstructorParameters<typeof IpcRouter>[0] = {
@@ -2102,7 +2107,9 @@ function makeMcpCtx(opts: { mcpBridge?: McpBridge; dataDir?: string } = {}) {
   const sink = {
     isConsumerHealthy: () => true,
     pendingDeltaCount: () => 0,
-    send: vi.fn((env: { channel: string; event: RendererEvent; sessionId: string }) => sent.push(env)),
+    send: vi.fn((env: { channel: string; event: RendererEvent; sessionId: string }) =>
+      sent.push(env),
+    ),
   };
   const dataDir = opts.dataDir ?? mkdtempSync(join(tmpdir(), 'shanhai-mcp-ipc-'));
   const router = new IpcRouter({

@@ -2,20 +2,20 @@
  * §C+.8 — Trace store React 适配（同 task / mcp / permission / history / skills / dashboardV2 范式）
  */
 import {
-  type ReactNode,
   createContext,
+  type ReactNode,
   useContext,
   useMemo,
   useRef,
   useSyncExternalStore,
 } from 'react';
+import type { DomainStore } from './create-domain-store.ts';
 import {
   createTraceStore,
   initialTraceState,
   type TraceAction,
   type TraceState,
 } from './trace-store.ts';
-import type { DomainStore } from './create-domain-store.ts';
 
 export type TraceStore = DomainStore<TraceState, TraceAction>;
 
@@ -31,7 +31,9 @@ export function TraceStoreProvider({ children }: TraceStoreProviderProps): React
   if (storeRef.current === null) {
     storeRef.current = createTraceStore();
   }
-  return <TraceStoreContext.Provider value={storeRef.current}>{children}</TraceStoreContext.Provider>;
+  return (
+    <TraceStoreContext.Provider value={storeRef.current}>{children}</TraceStoreContext.Provider>
+  );
 }
 
 export function useTraceDispatch(): (action: TraceAction) => void {

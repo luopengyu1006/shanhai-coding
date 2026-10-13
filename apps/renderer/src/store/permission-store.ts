@@ -12,10 +12,7 @@
  *
  *  与 task / mcp store 同型：基于 createDomainStore 范式。
  */
-import type {
-  PermissionRuleView,
-  PermissionScope,
-} from '../app/permission-rules.tsx';
+import type { PermissionRuleView, PermissionScope } from '../app/permission-rules.tsx';
 import { createDomainStore, type DomainStore } from './create-domain-store.ts';
 
 export interface PermissionState {
@@ -76,7 +73,10 @@ export function permissionReducer(
 }
 
 export function createPermissionStore(
-  reducer: (state: PermissionState, action: PermissionAction) => PermissionState = permissionReducer,
+  reducer: (
+    state: PermissionState,
+    action: PermissionAction,
+  ) => PermissionState = permissionReducer,
   initial: PermissionState = initialPermissionState,
 ): DomainStore<PermissionState, PermissionAction> {
   return createDomainStore(reducer, initial);

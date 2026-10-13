@@ -13,10 +13,7 @@
  *  skills 数据扁平：单一 skills 列表 + origin 过滤 + activated 标志；
  *  不需要 nested 结构（不像 mcp / history 的 toolsByServer / searchResult）。
  */
-import type {
-  SkillCatalogView,
-  SkillsOriginFilter,
-} from '../app/skills-catalog.tsx';
+import type { SkillCatalogView, SkillsOriginFilter } from '../app/skills-catalog.tsx';
 import { createDomainStore, type DomainStore } from './create-domain-store.ts';
 
 export interface SkillsState {

@@ -10,9 +10,9 @@
  *  buildSessionHistoryPanelProps 同步（避免一次性大改 14 个 panel）。
  */
 import { useSyncExternalStore } from 'react';
+import { useHistoryStoreHandle } from '../store/use-history-store.tsx';
 import { useAppContext } from './context.tsx';
 import { requireAppContext } from './require-context.ts';
-import { useHistoryStoreHandle } from '../store/use-history-store.tsx';
 import { selectHistory, type UseHistoryResult } from './selectors.ts';
 
 export type { UseHistoryResult };

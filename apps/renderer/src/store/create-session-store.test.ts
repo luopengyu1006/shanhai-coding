@@ -5,8 +5,9 @@
  *   - 集成：bridge.emitEvent(sessionId, event) → store 收到 → state 变化
  *   - 集成：bridge.invoke 被 dispatch 调用次数正确
  */
-import { describe, expect, it, vi } from 'vitest';
+
 import type { AgentEvent, SessionId } from '@shanhai/contracts';
+import { describe, expect, it, vi } from 'vitest';
 import { createStubBridge } from '../ipc/bridge.ts';
 import { createSessionStore, type SessionStore } from './session-store.ts';
 
@@ -175,32 +176,93 @@ describe('bridge → store 集成（§C.3）', () => {
       { kind: 'text.delta', runId: 'r' as never, messageId: 'm' as never, text: 'a' },
       { kind: 'reasoning.delta', runId: 'r' as never, text: 'a' },
       { kind: 'message.completed', runId: 'r' as never, message: { parts: [] } as never },
-      { kind: 'tool.call.started', runId: 'r' as never, toolCallId: 't' as never, name: 'n', args: {}, tier: 'read' },
-      { kind: 'tool.call.progress', toolCallId: 't' as never, event: { type: 'partial_output', text: 'a' } },
-      { kind: 'tool.call.completed', runId: 'r' as never, toolCallId: 't' as never, result: { kind: 'inline', text: 'a' }, isError: false, durationMs: 0 },
+      {
+        kind: 'tool.call.started',
+        runId: 'r' as never,
+        toolCallId: 't' as never,
+        name: 'n',
+        args: {},
+        tier: 'read',
+      },
+      {
+        kind: 'tool.call.progress',
+        toolCallId: 't' as never,
+        event: { type: 'partial_output', text: 'a' },
+      },
+      {
+        kind: 'tool.call.completed',
+        runId: 'r' as never,
+        toolCallId: 't' as never,
+        result: { kind: 'inline', text: 'a' },
+        isError: false,
+        durationMs: 0,
+      },
       { kind: 'permission.requested', runId: 'r' as never, requestId: 'q', detail: {} as never },
       { kind: 'permission.resolved', requestId: 'q', decision: 'allow' as never },
       { kind: 'question.asked', runId: 'r' as never, requestId: 'q', questions: [] },
-      { kind: 'context.compacted', runId: 'r' as never, fromTokens: 0 as never, toTokens: 0 as never, level: 'soft' as never },
-      { kind: 'budget.update', runId: 'r' as never, report: { window: 0 as never, used: 0 as never, usageRatio: 0, bySection: {} as never, cachePrefixHash: '', cacheHitRatio: 0, actions: [] } },
+      {
+        kind: 'context.compacted',
+        runId: 'r' as never,
+        fromTokens: 0 as never,
+        toTokens: 0 as never,
+        level: 'soft' as never,
+      },
+      {
+        kind: 'budget.update',
+        runId: 'r' as never,
+        report: {
+          window: 0 as never,
+          used: 0 as never,
+          usageRatio: 0,
+          bySection: {} as never,
+          cachePrefixHash: '',
+          cacheHitRatio: 0,
+          actions: [],
+        },
+      },
       { kind: 'budget.alert', runId: 'r' as never, action: 'warn' as never, message: '' },
-      { kind: 'cost.cap.exceeded', runId: 'r' as never, scope: 'daily', usedCostUsd: 0 as never, capCostUsd: 0 as never, sessionId: SID_A, reason: '' },
-      { kind: 'loop.guard', runId: 'r' as never, loopGuardKind: 'repeat_tool' as never, action: 'warn' as never, message: '' },
+      {
+        kind: 'cost.cap.exceeded',
+        runId: 'r' as never,
+        scope: 'daily',
+        usedCostUsd: 0 as never,
+        capCostUsd: 0 as never,
+        sessionId: SID_A,
+        reason: '',
+      },
+      {
+        kind: 'loop.guard',
+        runId: 'r' as never,
+        loopGuardKind: 'repeat_tool' as never,
+        action: 'warn' as never,
+        message: '',
+      },
       { kind: 'checkpoint.created', runId: 'r' as never, checkpoint: {} as never },
       { kind: 'subagent.spawned', parentRunId: 'r' as never, childRunId: 'c' as never, task: '' },
       { kind: 'subagent.started', parentRunId: 'r' as never, childRunId: 'c' as never, task: '' },
-      { kind: 'subagent.event', childRunId: 'c' as never, inner: { kind: 'run.started', runId: 'r' as never, at: '' as never } },
+      {
+        kind: 'subagent.event',
+        childRunId: 'c' as never,
+        inner: { kind: 'run.started', runId: 'r' as never, at: '' as never },
+      },
       { kind: 'subagent.completed', childRunId: 'c' as never, result: {} as never },
       { kind: 'memory.updated', entries: [] },
-      { kind: 'index.progress', workspaceRoot: '', progress: { phase: 'idle', filesDone: 0, filesTotal: 0, chunksDone: 0, chunksTotal: 0 } },
+      {
+        kind: 'index.progress',
+        workspaceRoot: '',
+        progress: { phase: 'idle', filesDone: 0, filesTotal: 0, chunksDone: 0, chunksTotal: 0 },
+      },
       { kind: 'error', runId: null, code: 'E', message: '', userMessage: '', retryable: false },
-      { kind: 'run.completed', runId: 'r' as never, status: 'completed' as never, usage: {} as never },
+      {
+        kind: 'run.completed',
+        runId: 'r' as never,
+        status: 'completed' as never,
+        usage: {} as never,
+      },
       { kind: 'runtime.recovered', sessionId: SID_A, recoveryPoint: {} as never },
     ];
     for (const ev of evs) {
-      expect(() =>
-        store.dispatch({ type: 'event', sessionId: SID_A, event: ev }),
-      ).not.toThrow();
+      expect(() => store.dispatch({ type: 'event', sessionId: SID_A, event: ev })).not.toThrow();
     }
   });
 });

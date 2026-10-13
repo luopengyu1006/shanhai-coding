@@ -41,7 +41,7 @@ export interface UseDensityResult {
 }
 
 export function useDensity(): UseDensityResult {
-  const [override, setOverride] = useState<Density | null>(() => {
+  const [override, _setOverride] = useState<Density | null>(() => {
     if (typeof window === 'undefined') return null;
     const stored = window.localStorage.getItem(STORAGE_KEY);
     if (stored === 'wide' || stored === 'cozy' || stored === 'compact' || stored === 'narrow') {
@@ -55,7 +55,7 @@ export function useDensity(): UseDensityResult {
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
-    const mql = window.matchMedia('(min-width: 1280px)');
+    const _mql = window.matchMedia('(min-width: 1280px)');
     setWidth(window.innerWidth);
     const onChange = () => setWidth(window.innerWidth);
     // matchMedia 事件不保证 fire 内联 width 变化，统一监听 resize

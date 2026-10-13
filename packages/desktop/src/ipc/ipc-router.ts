@@ -59,9 +59,9 @@ import type {
   UsageByModelResult,
   UsageByRoleResult,
 } from '@shanhai/contracts';
+import { IPC_WHITELIST } from '@shanhai/contracts';
 import type { Guard } from '@shanhai/guard';
 import type { GlobalCostCap, RuntimePool, SessionHistoryService, TaskQueue } from '@shanhai/kernel';
-import { IPC_WHITELIST } from '@shanhai/contracts';
 // §19 M4-04 / ADR-0062 — MCP 配置持久化（走 plugins 包 mcp-config）+ McpBridge 单例
 import {
   loadMcpConfigAt,
@@ -84,6 +84,7 @@ import {
 // §B.3.a：RouterSink 类型与 sink 装饰器在 ipc-sink.ts 维护（无 Electron 依赖）。
 // 这里 re-export 保持向后兼容（外部 import { RouterSink } from '.../ipc-router'）。
 import type { RouterSink } from './ipc-sink.ts';
+
 // re-export：verbatimModuleSyntax 下需要显式 type-only 形式
 export type { RouterSink };
 
@@ -320,7 +321,9 @@ export class IpcRouter {
     ): void;
   }): void {
     for (const channel of IPC_WHITELIST) {
-      ipcMain.handle(channel, async (_event, payload) => this.handleEnvelope(payload as IpcRequestEnvelope));
+      ipcMain.handle(channel, async (_event, payload) =>
+        this.handleEnvelope(payload as IpcRequestEnvelope),
+      );
     }
   }
 

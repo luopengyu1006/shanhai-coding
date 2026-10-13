@@ -12,19 +12,15 @@
  *      StoreProvider 内部不再订阅 api.onEvent（§C.3 的 session 流由 SessionStoreProvider 处理）
  */
 import {
-  type ReactNode,
   createContext,
+  type ReactNode,
   useContext,
   useMemo,
   useRef,
   useSyncExternalStore,
 } from 'react';
-import {
-  createTaskStore,
-  type TaskAction,
-  type TaskState,
-} from './task-store.ts';
 import type { DomainStore } from './create-domain-store.ts';
+import { createTaskStore, type TaskAction, type TaskState } from './task-store.ts';
 
 export type TaskStore = DomainStore<TaskState, TaskAction>;
 
@@ -40,11 +36,7 @@ export function TaskStoreProvider({ children }: TaskStoreProviderProps): ReactNo
   if (storeRef.current === null) {
     storeRef.current = createTaskStore();
   }
-  return (
-    <TaskStoreContext.Provider value={storeRef.current}>
-      {children}
-    </TaskStoreContext.Provider>
-  );
+  return <TaskStoreContext.Provider value={storeRef.current}>{children}</TaskStoreContext.Provider>;
 }
 
 /** 取 store 句柄（用于 dispatch） */
@@ -78,4 +70,5 @@ export function useTaskStore<T>(selector: (state: TaskState) => T): T {
 
 // Provider 缺位时 selector 兜底：返 initial state 的一个稳定引用
 import { initialTaskState } from './task-store.ts';
+
 const initialTaskStateFallback: TaskState = initialTaskState;

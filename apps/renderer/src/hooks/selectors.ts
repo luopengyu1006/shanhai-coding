@@ -9,15 +9,18 @@
  *   3. 阶段 C+：session 域（useSession）走 store 投影；其它域保持 AppProps
  */
 import type { AppProps, YoloRiskItem } from '../main.tsx';
-import type { SessionState } from '../store/session-store.ts';
-import type { TaskState } from '../store/task-store.ts';
+import type { DashboardV2State } from '../store/dashboard-v2-store.ts';
+import type { HistoryState } from '../store/history-store.ts';
 import type { McpState } from '../store/mcp-store.ts';
 import type { PermissionState } from '../store/permission-store.ts';
-import type { HistoryState } from '../store/history-store.ts';
+import type { SessionState } from '../store/session-store.ts';
 import type { SkillsState } from '../store/skills-store.ts';
-import type { DashboardV2State } from '../store/dashboard-v2-store.ts';
-import type { TraceState } from '../store/trace-store.ts';
 import { applyStoreToProps } from '../store/store-to-props.ts';
+import type { TaskState } from '../store/task-store.ts';
+import type { TraceState } from '../store/trace-store.ts';
+
+/** §0.1 hard rule 9：空操作兜底（防止 reducer / hook callback 抛错） */
+const noop = (): void => undefined;
 
 export function selectSession(p: AppProps, store: SessionState | null = null) {
   // §C+：session 域（sessions / activeSessionId / busy / messages / tools / dashboard）
@@ -212,29 +215,39 @@ export function selectYoloSnapshotConsentChannel(p: AppProps) {
 export function selectHistory(p: AppProps, historyStore: HistoryState | null = null) {
   const merged = applyStoreToProps(p, null, null, null, null, historyStore);
   return {
-    data: {
-      sessions: merged.historySessions ?? [],
-      selectedId: merged.historySelectedId ?? null,
-      searchQuery: merged.historySearchQuery ?? '',
-      caseInsensitive: merged.historyCaseInsensitive === true,
-      searching: merged.historySearching === true,
-      showArchived: merged.historyShowArchived === true,
-      searchResult: merged.historySearchResult ?? null,
-    },
+    data: selectHistoryData(merged),
     busy: merged.historyBusy ?? false,
     error: merged.historyError ?? null,
-    actions: {
-      onToggleShowArchived: p.onToggleHistoryShowArchived ?? ((): void => undefined),
-      onRefresh: p.onRefreshHistory ?? ((): void => undefined),
-      onSelect: p.onSelectHistorySession ?? ((): void => undefined),
-      onExport: p.onExportHistorySession ?? ((): void => undefined),
-      onArchiveToggle: p.onArchiveToggleHistorySession ?? ((): void => undefined),
-      onSetTags: p.onSetHistorySessionTags ?? ((): void => undefined),
-      onSearchQuery: p.onSearchHistoryQuery ?? ((): void => undefined),
-      onToggleCaseInsensitive: p.onToggleHistoryCaseInsensitive ?? ((): void => undefined),
-      onSearchSubmit: p.onSubmitHistorySearch ?? ((): void => undefined),
-      onSearchClear: p.onClearHistorySearch ?? ((): void => undefined),
-    },
+    actions: selectHistoryActions(p),
+  };
+}
+
+/** §C+.5：拆出 data 投影子函数以让 selectHistory complexity ≤ 15 */
+function selectHistoryData(merged: AppProps) {
+  return {
+    sessions: merged.historySessions ?? [],
+    selectedId: merged.historySelectedId ?? null,
+    searchQuery: merged.historySearchQuery ?? '',
+    caseInsensitive: merged.historyCaseInsensitive === true,
+    searching: merged.historySearching === true,
+    showArchived: merged.historyShowArchived === true,
+    searchResult: merged.historySearchResult ?? null,
+  };
+}
+
+/** §C+.5：拆出 actions 子函数（10 个 callback 集中映射） */
+function selectHistoryActions(p: AppProps) {
+  return {
+    onToggleShowArchived: p.onToggleHistoryShowArchived ?? noop,
+    onRefresh: p.onRefreshHistory ?? noop,
+    onSelect: p.onSelectHistorySession ?? noop,
+    onExport: p.onExportHistorySession ?? noop,
+    onArchiveToggle: p.onArchiveToggleHistorySession ?? noop,
+    onSetTags: p.onSetHistorySessionTags ?? noop,
+    onSearchQuery: p.onSearchHistoryQuery ?? noop,
+    onToggleCaseInsensitive: p.onToggleHistoryCaseInsensitive ?? noop,
+    onSearchSubmit: p.onSubmitHistorySearch ?? noop,
+    onSearchClear: p.onClearHistorySearch ?? noop,
   };
 }
 

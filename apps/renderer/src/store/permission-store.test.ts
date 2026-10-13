@@ -5,14 +5,14 @@
  *   - selectPermissions 双参形态
  */
 import { describe, expect, it } from 'vitest';
+import type { PermissionRuleView } from '../app/permission-rules.tsx';
 import type { AppProps } from '../main.tsx';
-import { applyStoreToProps } from './store-to-props.ts';
 import {
   initialPermissionState,
-  permissionReducer,
   type PermissionState,
+  permissionReducer,
 } from './permission-store.ts';
-import type { PermissionRuleView } from '../app/permission-rules.tsx';
+import { applyStoreToProps } from './store-to-props.ts';
 
 function makeRule(overrides: Partial<PermissionRuleView> = {}): PermissionRuleView {
   return {
@@ -44,12 +44,18 @@ describe('permissionReducer — list/set / upsert / remove', () => {
   });
 
   it('upsert 新增（id 不存在）', () => {
-    const s = permissionReducer(initialPermissionState, { type: 'upsert', rule: makeRule({ id: 'r1' }) });
+    const s = permissionReducer(initialPermissionState, {
+      type: 'upsert',
+      rule: makeRule({ id: 'r1' }),
+    });
     expect(s.rules.length).toBe(1);
   });
 
   it('upsert 更新（id 已存在）', () => {
-    let s = permissionReducer(initialPermissionState, { type: 'list/set', rules: [makeRule({ id: 'r1', effect: 'allow' })] });
+    let s = permissionReducer(initialPermissionState, {
+      type: 'list/set',
+      rules: [makeRule({ id: 'r1', effect: 'allow' })],
+    });
     s = permissionReducer(s, { type: 'upsert', rule: makeRule({ id: 'r1', effect: 'deny' }) });
     expect(s.rules.length).toBe(1);
     expect(s.rules[0]?.effect).toBe('deny');

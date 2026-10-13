@@ -32,7 +32,12 @@ describe('design tokens', () => {
   it('层级单调递增', () => {
     const z = Object.values(zIndex);
     for (let i = 1; i < z.length; i += 1) {
-      expect(z[i]).toBeGreaterThan(z[i - 1]!);
+      const prev = z[i - 1];
+      const cur = z[i];
+      if (prev === undefined || cur === undefined) {
+        throw new Error(`undefined z-index at index ${i - 1} or ${i}`);
+      }
+      expect(cur).toBeGreaterThan(prev);
     }
   });
 

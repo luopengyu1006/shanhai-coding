@@ -13,15 +13,14 @@
  *  与 task / mcp / permission / history / skills store 同型：基于 createDomainStore 范式。
  *  dashboard v2 数据扁平：5 个视图字段 + busy + error；不需要 nested 结构。
  */
-import type {
-  DashboardScope,
-} from '../app/dashboard-v2.tsx';
+
 import type {
   BudgetStatusView,
+  CacheHitPointView,
   UsageByModelRowView,
   UsageByRoleRowView,
-  CacheHitPointView,
 } from '@shanhai/contracts';
+import type { DashboardScope } from '../app/dashboard-v2.tsx';
 import { createDomainStore, type DomainStore } from './create-domain-store.ts';
 
 export interface DashboardV2State {
@@ -89,7 +88,10 @@ export function dashboardV2Reducer(
 }
 
 export function createDashboardV2Store(
-  reducer: (state: DashboardV2State, action: DashboardV2Action) => DashboardV2State = dashboardV2Reducer,
+  reducer: (
+    state: DashboardV2State,
+    action: DashboardV2Action,
+  ) => DashboardV2State = dashboardV2Reducer,
   initial: DashboardV2State = initialDashboardV2State,
 ): DomainStore<DashboardV2State, DashboardV2Action> {
   return createDomainStore(reducer, initial);

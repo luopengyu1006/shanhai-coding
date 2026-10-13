@@ -129,12 +129,10 @@
   grid-template-columns: var(--zh-col-left, 240px) minmax(0, 1fr) var(--zh-col-right, 280px);
 }
 :root[data-density="cozy"] .zh-main {
-  grid-template-columns:
-    var(--zh-col-collapsed, 56px) minmax(0, 1fr) var(--zh-col-right, 280px);
+  grid-template-columns: var(--zh-col-collapsed, 56px) minmax(0, 1fr) var(--zh-col-right, 280px);
 }
 :root[data-density="compact"] .zh-main {
-  grid-template-columns:
-    var(--zh-col-collapsed, 56px) minmax(0, 1fr) var(--zh-col-collapsed, 56px);
+  grid-template-columns: var(--zh-col-collapsed, 56px) minmax(0, 1fr) var(--zh-col-collapsed, 56px);
 }
 :root[data-density="compact"] .zh-sidebar-head .zh-sidebar-title {
   display: none;
@@ -155,10 +153,12 @@
   background: var(--zh-bg-elevated);
 }
 
+/* biome-ignore lint/style/noDescendingSpecificity: 通用 sidebar 在前，密度变体在后 */
 .zh-sidebar--left {
   border-right: 1px solid var(--zh-ink-dim);
 }
 
+/* biome-ignore lint/style/noDescendingSpecificity: 通用 sidebar 在前，密度变体在后 */
 .zh-sidebar--right {
   border-left: 1px solid var(--zh-ink-dim);
 }
@@ -171,19 +171,9 @@
   flex-shrink: 0;
 }
 
-.zh-sidebar-title {
-  font-family: var(--zh-font-serif);
-  font-size: 11px;
-  font-weight: 500;
-  letter-spacing: 0.2em;
-  color: var(--zh-ink-mute);
-  text-transform: uppercase;
-}
-
 .zh-sidebar-body {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
   padding: 4px 12px 12px;
 }
-

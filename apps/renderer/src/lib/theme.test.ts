@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { DEFAULT_THEME, THEME_STORAGE_KEY, resolveTheme } from './theme.ts';
+import { DEFAULT_THEME, resolveTheme, THEME_STORAGE_KEY } from './theme.ts';
 
 describe('resolveTheme', () => {
   it('默认 dark', () => {

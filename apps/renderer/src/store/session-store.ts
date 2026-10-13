@@ -22,7 +22,7 @@
  *    - budget.update → 更新全局 budget
  *    - 其余 state-change 事件（session.open / .close / .interrupt 等）→ 同步 activeSessionId
  */
-import type { AgentEvent, SessionId } from '@shanhai/contracts';
+import type { AgentEvent, MessageId, SessionId } from '@shanhai/contracts';
 
 /** §C.2：消息条目（与 AppProps.messages 对齐） */
 export interface StoreMessage {
@@ -125,109 +125,27 @@ export function sessionReducer(state: SessionState, action: SessionAction): Sess
 
 function reduceEvent(state: SessionState, sessionId: SessionId, ev: AgentEvent): SessionState {
   switch (ev.kind) {
-    case 'text.delta': {
-      // §13.3：按 messageId 累积；同 messageId 多次 send 合成一条 streaming 消息
-      const list = state.messagesBySession[sessionId] ?? [];
-      const existing = list.find((m) => m.id === ev.messageId);
-      const next: StoreMessage[] = existing
-        ? list.map((m) =>
-            m.id === ev.messageId
-              ? { ...m, text: m.text + ev.text, streaming: true }
-              : m
-          )
-        : [
-            ...list,
-            {
-              id: ev.messageId,
-              role: 'assistant',
-              text: ev.text,
-              timestamp: new Date().toISOString(),
-              streaming: true,
-            },
-          ];
-      return {
-        ...state,
-        messagesBySession: { ...state.messagesBySession, [sessionId]: next },
-        lastAction: 'event:text.delta',
-      };
-    }
-    case 'reasoning.delta': {
-      // reasoning.delta 无 messageId；按 runId 作为聚合 key（可与 text.delta 区分）
-      const list = state.messagesBySession[sessionId] ?? [];
-      const key = `reasoning:${ev.runId}`;
-      const existing = list.find((m) => m.id === key);
-      const next: StoreMessage[] = existing
-        ? list.map((m) =>
-            m.id === key
-              ? { ...m, text: m.text + ev.text, streaming: true, role: 'assistant' as const }
-              : m
-          )
-        : [
-            ...list,
-            {
-              id: key,
-              role: 'assistant',
-              text: ev.text,
-              timestamp: new Date().toISOString(),
-              streaming: true,
-            },
-          ];
-      return {
-        ...state,
-        messagesBySession: { ...state.messagesBySession, [sessionId]: next },
-        lastAction: 'event:reasoning.delta',
-      };
-    }
-    case 'message.completed': {
-      // flush streaming：用 ev.message.parts 拼出 text 替换累积
-      const m = ev.message;
-      const text = m.parts
-        .filter((p) => p.type === 'text' || p.type === 'reasoning')
-        .map((p) => (p.type === 'text' ? p.text : p.type === 'reasoning' ? p.text : ''))
-        .join('');
-      const list = state.messagesBySession[sessionId] ?? [];
-      const existing = list.find((msg) => msg.id === m.id);
-      const next: StoreMessage[] = existing
-        ? list.map((msg) =>
-            msg.id === m.id
-              ? { ...msg, text, streaming: false, role: m.role as StoreMessage['role'] }
-              : msg
-          )
-        : [
-            ...list,
-            {
-              id: m.id,
-              role: m.role as StoreMessage['role'],
-              text,
-              timestamp: new Date().toISOString(),
-              streaming: false,
-            },
-          ];
-      return {
-        ...state,
-        messagesBySession: { ...state.messagesBySession, [sessionId]: next },
-        lastAction: 'event:message.completed',
-      };
-    }
-    case 'tool.call.started': {
-      const list = state.toolsBySession[sessionId] ?? [];
-      const next: StoreTool = {
+    case 'text.delta':
+      return appendMessageDelta(state, sessionId, ev.messageId, ev.text, 'text.delta');
+    case 'reasoning.delta':
+      return appendMessageDelta(
+        state,
+        sessionId,
+        `reasoning:${ev.runId}`,
+        ev.text,
+        'reasoning.delta',
+      );
+    case 'message.completed':
+      return completeMessage(state, sessionId, ev);
+    case 'tool.call.started':
+      return appendToolCard(state, sessionId, {
         name: ev.name,
         argsSummary: typeof ev.args === 'string' ? ev.args : JSON.stringify(ev.args ?? {}),
         status: 'running',
         isError: false,
-      };
-      return {
-        ...state,
-        toolsBySession: { ...state.toolsBySession, [sessionId]: [...list, next] },
-        lastAction: 'event:tool.call.started',
-      };
-    }
-    case 'tool.call.completed': {
-      const list = state.toolsBySession[sessionId] ?? [];
-      // 优先更新同名 tool（started → completed 转换）
-      const existingIdx = list.findIndex((t) => t.name === ev.toolCallId);
-      const next: StoreTool = {
+      });
+    case 'tool.call.completed':
+      return upsertToolCard(state, sessionId, ev.toolCallId, {
         name: ev.toolCallId,
         argsSummary: '',
         status: ev.isError ? 'failed' : 'succeeded',
@@ -237,83 +155,29 @@ function reduceEvent(state: SessionState, sessionId: SessionId, ev: AgentEvent):
             ? ev.result.text.slice(0, 200)
             : `[externalized: ${ev.result.artifactId}]`,
         isError: ev.isError,
-      };
-      const nextList =
-        existingIdx >= 0
-          ? list.map((t, i) => (i === existingIdx ? { ...t, ...next } : t))
-          : [...list, next];
-      return {
-        ...state,
-        toolsBySession: { ...state.toolsBySession, [sessionId]: nextList },
-        lastAction: 'event:tool.call.completed',
-      };
-    }
-    case 'tool.call.progress': {
-      // 简化：partial_output 文本塞 resultPreview（500 字符上限）
-      const list = state.toolsBySession[sessionId] ?? [];
-      const existingIdx = list.findIndex((t) => t.name === ev.toolCallId);
-      const partial =
-        ev.event.type === 'partial_output' ? (ev.event.text ?? '').slice(-500) : '';
-      const updated: StoreTool = {
+      });
+    case 'tool.call.progress':
+      return upsertToolCard(state, sessionId, ev.toolCallId, {
         name: ev.toolCallId,
         argsSummary: '',
         status: 'running',
-        resultPreview: partial,
+        resultPreview: ev.event.type === 'partial_output' ? (ev.event.text ?? '').slice(-500) : '',
         isError: false,
-      };
-      const nextList =
-        existingIdx >= 0
-          ? list.map((t, i) => (i === existingIdx ? { ...t, ...updated } : t))
-          : [...list, updated];
-      return {
-        ...state,
-        toolsBySession: { ...state.toolsBySession, [sessionId]: nextList },
-        lastAction: 'event:tool.call.progress',
-      };
-    }
-    case 'budget.update': {
-      // §13.3 节流：1s 内只接受一次 budget.update（避免 reducer 抖动）
-      const now = Date.now();
-      if (state.lastBudgetAt > 0 && now - state.lastBudgetAt < 1000) {
-        return { ...state, lastAction: 'event:budget.update(throttled)' };
-      }
-      const r = ev.report;
-      return {
-        ...state,
-        dashboard: {
-          ...state.dashboard,
-          contextUsageRatio: r.usageRatio,
-          cachedRatio: r.cacheHitRatio,
-        },
-        lastBudgetAt: now,
-        lastAction: 'event:budget.update',
-      };
-    }
-    case 'cost.cap.exceeded': {
-      // 触发了费用熔断 → 标 busy=false 通知 UI 停流；提示信息从 reason 拿
-      return {
-        ...state,
-        busy: false,
-        lastAction: `event:cost.cap.exceeded(${ev.reason})`,
-      };
-    }
-    case 'run.started': {
+      });
+    case 'budget.update':
+      return updateBudget(state, ev);
+    case 'cost.cap.exceeded':
+      return { ...state, busy: false, lastAction: `event:cost.cap.exceeded(${ev.reason})` };
+    case 'run.started':
       return { ...state, busy: true, lastAction: 'event:run.started' };
-    }
-    case 'run.completed': {
+    case 'run.completed':
       return { ...state, busy: false, lastAction: 'event:run.completed' };
-    }
-    case 'runtime.recovered': {
-      // 崩溃恢复 → 重新订阅 events（不在 store 内部处理；外部 wire）
+    case 'runtime.recovered':
       return { ...state, lastAction: 'event:runtime.recovered' };
-    }
-    case 'error': {
+    case 'error':
       return { ...state, busy: false, lastAction: `event:error(${ev.code})` };
-    }
-    case 'permission.requested': {
-      // permission dialog 由 caller 监听；store 仅记录 lastAction 供 debug
+    case 'permission.requested':
       return { ...state, lastAction: 'event:permission.requested' };
-    }
     case 'permission.resolved':
     case 'question.asked':
     case 'context.compacted':
@@ -326,9 +190,131 @@ function reduceEvent(state: SessionState, sessionId: SessionId, ev: AgentEvent):
     case 'subagent.completed':
     case 'memory.updated':
     case 'index.progress':
-      // 暂不处理：留给后续卡按需扩展 reducer
       return { ...state, lastAction: `event:${ev.kind}` };
   }
+}
+
+/** §C+.1：text.delta / reasoning.delta 共享 accumulator（按 messageId 累积） */
+function appendMessageDelta(
+  state: SessionState,
+  sessionId: SessionId,
+  messageId: MessageId | string,
+  text: string,
+  kind: 'text.delta' | 'reasoning.delta',
+): SessionState {
+  const list = state.messagesBySession[sessionId] ?? [];
+  const existing = list.find((m) => m.id === messageId);
+  const next: StoreMessage[] = existing
+    ? list.map((m) =>
+        m.id === messageId
+          ? { ...m, text: m.text + text, streaming: true, role: 'assistant' as const }
+          : m,
+      )
+    : [
+        ...list,
+        {
+          id: messageId,
+          role: 'assistant',
+          text,
+          timestamp: new Date().toISOString(),
+          streaming: true,
+        },
+      ];
+  return {
+    ...state,
+    messagesBySession: { ...state.messagesBySession, [sessionId]: next },
+    lastAction: `event:${kind}`,
+  };
+}
+
+/** §C+.1：message.completed — flush streaming message */
+function completeMessage(
+  state: SessionState,
+  sessionId: SessionId,
+  ev: Extract<AgentEvent, { kind: 'message.completed' }>,
+): SessionState {
+  const m = ev.message;
+  const text = m.parts
+    .filter((p) => p.type === 'text' || p.type === 'reasoning')
+    .map((p) => (p.type === 'text' ? p.text : p.type === 'reasoning' ? p.text : ''))
+    .join('');
+  const list = state.messagesBySession[sessionId] ?? [];
+  const existing = list.find((msg) => msg.id === m.id);
+  const next: StoreMessage[] = existing
+    ? list.map((msg) =>
+        msg.id === m.id
+          ? { ...msg, text, streaming: false, role: m.role as StoreMessage['role'] }
+          : msg,
+      )
+    : [
+        ...list,
+        {
+          id: m.id,
+          role: m.role as StoreMessage['role'],
+          text,
+          timestamp: new Date().toISOString(),
+          streaming: false,
+        },
+      ];
+  return {
+    ...state,
+    messagesBySession: { ...state.messagesBySession, [sessionId]: next },
+    lastAction: 'event:message.completed',
+  };
+}
+
+/** §C+.1：tool.call.started — append 新 tool 卡 */
+function appendToolCard(state: SessionState, sessionId: SessionId, next: StoreTool): SessionState {
+  const list = state.toolsBySession[sessionId] ?? [];
+  return {
+    ...state,
+    toolsBySession: { ...state.toolsBySession, [sessionId]: [...list, next] },
+    lastAction: 'event:tool.call.started',
+  };
+}
+
+/** §C+.1：tool.call.completed / progress — upsert 同名 tool（started → completed/progress 转换） */
+function upsertToolCard(
+  state: SessionState,
+  sessionId: SessionId,
+  toolCallId: string,
+  updates: StoreTool,
+): SessionState {
+  const list = state.toolsBySession[sessionId] ?? [];
+  const existingIdx = list.findIndex((t) => t.name === toolCallId);
+  const nextList =
+    existingIdx >= 0
+      ? list.map((t, i) => (i === existingIdx ? { ...t, ...updates } : t))
+      : [...list, updates];
+  return {
+    ...state,
+    toolsBySession: { ...state.toolsBySession, [sessionId]: nextList },
+    lastAction:
+      updates.status === 'running'
+        ? 'event:tool.call.progress'
+        : `event:tool.call.${updates.status}`,
+  };
+}
+
+/** §C+.1：budget.update — §13.3 节流：1s 内只接受一次 */
+function updateBudget(
+  state: SessionState,
+  ev: Extract<AgentEvent, { kind: 'budget.update' }>,
+): SessionState {
+  const now = Date.now();
+  if (state.lastBudgetAt > 0 && now - state.lastBudgetAt < 1000) {
+    return { ...state, lastAction: 'event:budget.update(throttled)' };
+  }
+  return {
+    ...state,
+    dashboard: {
+      ...state.dashboard,
+      contextUsageRatio: ev.report.usageRatio,
+      cachedRatio: ev.report.cacheHitRatio,
+    },
+    lastBudgetAt: now,
+    lastAction: 'event:budget.update',
+  };
 }
 
 // ───── Vanilla observer store ─────

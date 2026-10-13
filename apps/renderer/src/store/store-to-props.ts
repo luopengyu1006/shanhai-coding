@@ -15,32 +15,23 @@
  *  后续扩展：MCP / permissions / history / skills / dashboard v2 / trace
  *  域的 store 投影按需补。
  */
-import type { AppProps } from '../main.tsx';
-import {
-  type SessionState,
-  type StoreMessage,
-  type StoreTool,
-  type StoreDashboard,
-} from './session-store.ts';
-import type { TaskState } from './task-store.ts';
-import type { McpState } from './mcp-store.ts';
-import type { PermissionState } from './permission-store.ts';
-import type { HistoryState } from './history-store.ts';
-import type { SkillsState } from './skills-store.ts';
-import type { DashboardV2State } from './dashboard-v2-store.ts';
-import type { TraceState } from './trace-store.ts';
-import type { McpServerListEntryView, McpToolView } from '../app/mcp-settings-panel.tsx';
-import type { PermissionRuleView } from '../app/permission-rules.tsx';
-import type { SessionHistoryItemView, SessionHistorySearchResultView } from '../app/session-history.tsx';
-import type { SkillCatalogView } from '../app/skills-catalog.tsx';
-import type { SpanView, SpanDetailView } from '../app/trace.tsx';
+
 import type {
-  BudgetStatusView,
+  CacheHitPointView,
+  SessionId,
   UsageByModelRowView,
   UsageByRoleRowView,
-  CacheHitPointView,
 } from '@shanhai/contracts';
-import type { SessionId } from '@shanhai/contracts';
+import type { McpToolView } from '../app/mcp-settings-panel.tsx';
+import type { AppProps } from '../main.tsx';
+import type { DashboardV2State } from './dashboard-v2-store.ts';
+import type { HistoryState } from './history-store.ts';
+import type { McpState } from './mcp-store.ts';
+import type { PermissionState } from './permission-store.ts';
+import type { SessionState, StoreDashboard, StoreMessage, StoreTool } from './session-store.ts';
+import type { SkillsState } from './skills-store.ts';
+import type { TaskState } from './task-store.ts';
+import type { TraceState } from './trace-store.ts';
 
 /**
  * §C+：把 store 维护的 session / task / mcp / permission / history / skills / dashboard v2 / trace
@@ -91,144 +82,161 @@ export function applyStoreToProps(
   traceStore: TraceState | null = null,
 ): AppProps {
   let merged: AppProps = props;
-  if (sessionStore !== null) {
-    merged = {
-      ...merged,
-      sessions: deriveSessionsFromStore(sessionStore, merged.sessions),
-      activeSessionId: sessionStore.activeSessionId ?? merged.activeSessionId,
-      busy: sessionStore.busy,
-      messagesBySession: projectMessages(sessionStore.messagesBySession),
-      messages: sessionStore.activeSessionId
-        ? (sessionStore.messagesBySession[sessionStore.activeSessionId] ?? merged.messages)
-        : merged.messages,
-      tools: sessionStore.activeSessionId
-        ? (sessionStore.toolsBySession[sessionStore.activeSessionId] ?? merged.tools)
-        : merged.tools,
-      dashboard: projectDashboard(sessionStore.dashboard, merged.dashboard),
-    };
-  }
-  if (taskStore !== null) {
-    // §C+.2：AppProps.tasks 形态为 mutable[]，store 维护的是 readonly[]；
-    //   投影时复制成 mutable（不修改 store 内部引用）
-    const tasks = taskStore.tasks.length > 0 ? [...taskStore.tasks] : merged.tasks;
-    const taskHistory =
-      taskStore.taskHistory.length > 0 ? [...taskStore.taskHistory] : merged.taskHistory ?? [];
-    const selectedTaskId = taskStore.selectedTaskId ?? merged.selectedTaskId ?? null;
-    merged = {
-      ...merged,
-      ...(tasks !== undefined ? { tasks } : {}),
-      ...(selectedTaskId !== undefined ? { selectedTaskId } : {}),
-      ...(taskHistory !== undefined ? { taskHistory } : {}),
-      taskBusy: taskStore.busy,
-      taskError: taskStore.error,
-      taskWizardVisible: taskStore.wizardVisible,
-    };
-  }
-  if (mcpStore !== null) {
-    const mcpServers = mcpStore.servers.length > 0 ? [...mcpStore.servers] : merged.mcpServers;
-    merged = {
-      ...merged,
-      ...(mcpServers !== undefined ? { mcpServers } : {}),
-      mcpShowAdd: mcpStore.showAdd,
-      mcpExpandedServerId: mcpStore.expandedServerId,
-      mcpToolsByServer: projectMcpToolsByServer(mcpStore.toolsByServer),
-      mcpBusy: mcpStore.busy,
-      mcpError: mcpStore.error,
-      mcpAddBusy: mcpStore.addBusy,
-      mcpAddError: mcpStore.addError,
-      mcpToolsBusyByServer: { ...mcpStore.toolsBusyByServer },
-      mcpToolsErrorByServer: { ...mcpStore.toolsErrorByServer },
-    };
-  }
-  if (permissionStore !== null) {
-    // §C+.4：AppProps.permissionRules 是 readonly[]，store 也是 readonly[]；
-    //   复制成 mutable（不修改 store 内部引用）
-    const permissionRules =
-      permissionStore.rules.length > 0 ? [...permissionStore.rules] : merged.permissionRules;
-    merged = {
-      ...merged,
-      ...(permissionRules !== undefined ? { permissionRules } : {}),
-      permissionRulesScope: permissionStore.scope,
-      permissionRulesBusy: permissionStore.busy,
-      permissionRulesError: permissionStore.error,
-    };
-  }
-  if (historyStore !== null) {
-    // §C+.5：sessions 是 readonly[]，store 也是 readonly[]；复制成 mutable
-    const historySessions =
-      historyStore.sessions.length > 0 ? [...historyStore.sessions] : merged.historySessions;
-    merged = {
-      ...merged,
-      ...(historySessions !== undefined ? { historySessions } : {}),
-      historySelectedId: historyStore.selectedId,
-      historySearchQuery: historyStore.searchQuery,
-      historyCaseInsensitive: historyStore.caseInsensitive,
-      ...(historyStore.searchResult !== null ? { historySearchResult: historyStore.searchResult } : {}),
-      historySearching: historyStore.searching,
-      historyShowArchived: historyStore.showArchived,
-      historyBusy: historyStore.busy,
-      historyError: historyStore.error,
-    };
-  }
-  if (skillsStore !== null) {
-    // §C+.6：skills 域（catalog + origin filter + counts + busy + error）
-    const skillsCatalog =
-      skillsStore.skills.length > 0 ? [...skillsStore.skills] : merged.skillsCatalog;
-    // totalCount / activatedCount 派生自 skills 列表
-    const totalCount =
-      skillsStore.skills.length > 0 ? skillsStore.skills.length : merged.skillsTotalCount ?? 0;
-    const activatedCount =
-      skillsStore.skills.length > 0
-        ? skillsStore.skills.filter((s) => s.activated).length
-        : merged.skillsActivatedCount ?? 0;
-    merged = {
-      ...merged,
-      ...(skillsCatalog !== undefined ? { skillsCatalog } : {}),
-      ...(totalCount !== undefined ? { skillsTotalCount: totalCount } : {}),
-      ...(activatedCount !== undefined ? { skillsActivatedCount: activatedCount } : {}),
-      skillsOriginFilter: skillsStore.originFilter,
-      skillsBusy: skillsStore.busy,
-      skillsError: skillsStore.error,
-    };
-  }
-  if (dashboardV2Store !== null) {
-    // §C+.7：dashboard v2 域（scope + byRole + byModel + cacheHitSeries + budgetStatus + busy + error）
-    //   AppProps.dashboardV2 是 inline 定义的（不直接复用 contracts 类型），投影时把 store
-    //   字段映射到 inline 形态；store 缺位时保留 base。
-    const hasData = dashboardV2Store.byRole.length > 0 || dashboardV2Store.budgetStatus !== null;
-    if (hasData) {
-      const v2 = {
-        scope: dashboardV2Store.scope,
-        byRole: [...dashboardV2Store.byRole] as readonly UsageByRoleRowView[] as never,
-        byModel: [...dashboardV2Store.byModel] as readonly UsageByModelRowView[] as never,
-        cacheHitSeries: [...dashboardV2Store.cacheHitSeries] as readonly CacheHitPointView[] as never,
-        budgetStatus: dashboardV2Store.budgetStatus
-          ? ({ ...dashboardV2Store.budgetStatus } as never)
-          : ({} as never),
-        busy: dashboardV2Store.busy,
-        error: dashboardV2Store.error,
-      };
-      merged = { ...merged, dashboardV2: v2 as never };
-    }
-  }
-  if (traceStore !== null) {
-    // §C+.8：trace 域（runId + spans + selectedSpanId + detail + busy + error）
-    //   spans 复制成 mutable（AppProps.traceSpans 是 readonly[]）
-    const traceSpans =
-      traceStore.spans.length > 0 ? [...traceStore.spans] : merged.traceSpans;
-    const traceSelectedSpanId =
-      traceStore.selectedSpanId ?? merged.traceSelectedSpanId ?? null;
-    merged = {
-      ...merged,
-      ...(traceSpans !== undefined ? { traceSpans } : {}),
-      ...(traceSelectedSpanId !== undefined ? { traceSelectedSpanId } : {}),
-      traceRunId: traceStore.runId,
-      traceDetail: traceStore.detail,
-      traceBusy: traceStore.busy,
-      traceError: traceStore.error,
-    };
-  }
+  if (sessionStore !== null) merged = mergeSessionStore(merged, sessionStore);
+  if (taskStore !== null) merged = mergeTaskStore(merged, taskStore);
+  if (mcpStore !== null) merged = mergeMcpStore(merged, mcpStore);
+  if (permissionStore !== null) merged = mergePermissionStore(merged, permissionStore);
+  if (historyStore !== null) merged = mergeHistoryStore(merged, historyStore);
+  if (skillsStore !== null) merged = mergeSkillsStore(merged, skillsStore);
+  if (dashboardV2Store !== null) merged = mergeDashboardV2Store(merged, dashboardV2Store);
+  if (traceStore !== null) merged = mergeTraceStore(merged, traceStore);
   return merged;
+}
+
+/** §C+.1：session 域投影 — sessions / activeSessionId / busy / messages / tools / dashboard */
+function mergeSessionStore(merged: AppProps, sessionStore: SessionState): AppProps {
+  return {
+    ...merged,
+    sessions: deriveSessionsFromStore(sessionStore, merged.sessions),
+    activeSessionId: sessionStore.activeSessionId ?? merged.activeSessionId,
+    busy: sessionStore.busy,
+    messagesBySession: projectMessages(sessionStore.messagesBySession),
+    messages: sessionStore.activeSessionId
+      ? (sessionStore.messagesBySession[sessionStore.activeSessionId] ?? merged.messages)
+      : merged.messages,
+    tools: sessionStore.activeSessionId
+      ? (sessionStore.toolsBySession[sessionStore.activeSessionId] ?? merged.tools)
+      : merged.tools,
+    dashboard: projectDashboard(sessionStore.dashboard, merged.dashboard),
+  };
+}
+
+/** §C+.2：task 域投影 — tasks / selectedTaskId / taskHistory / busy / error / wizardVisible */
+function mergeTaskStore(merged: AppProps, taskStore: TaskState): AppProps {
+  // AppProps.tasks 形态为 mutable[]，store 维护的是 readonly[]；
+  //   投影时复制成 mutable（不修改 store 内部引用）
+  const tasks = taskStore.tasks.length > 0 ? [...taskStore.tasks] : merged.tasks;
+  const taskHistory =
+    taskStore.taskHistory.length > 0 ? [...taskStore.taskHistory] : (merged.taskHistory ?? []);
+  const selectedTaskId = taskStore.selectedTaskId ?? merged.selectedTaskId ?? null;
+  return {
+    ...merged,
+    ...(tasks !== undefined ? { tasks } : {}),
+    ...(selectedTaskId !== undefined ? { selectedTaskId } : {}),
+    ...(taskHistory !== undefined ? { taskHistory } : {}),
+    taskBusy: taskStore.busy,
+    taskError: taskStore.error,
+    taskWizardVisible: taskStore.wizardVisible,
+  };
+}
+
+/** §C+.3：mcp 域投影 — servers / showAdd / expandedServerId / toolsByServer / busy / error / addBusy / addError */
+function mergeMcpStore(merged: AppProps, mcpStore: McpState): AppProps {
+  const mcpServers = mcpStore.servers.length > 0 ? [...mcpStore.servers] : merged.mcpServers;
+  return {
+    ...merged,
+    ...(mcpServers !== undefined ? { mcpServers } : {}),
+    mcpShowAdd: mcpStore.showAdd,
+    mcpExpandedServerId: mcpStore.expandedServerId,
+    mcpToolsByServer: projectMcpToolsByServer(mcpStore.toolsByServer),
+    mcpBusy: mcpStore.busy,
+    mcpError: mcpStore.error,
+    mcpAddBusy: mcpStore.addBusy,
+    mcpAddError: mcpStore.addError,
+    mcpToolsBusyByServer: { ...mcpStore.toolsBusyByServer },
+    mcpToolsErrorByServer: { ...mcpStore.toolsErrorByServer },
+  };
+}
+
+/** §C+.4：permission 域投影 — rules / scope / busy / error */
+function mergePermissionStore(merged: AppProps, permissionStore: PermissionState): AppProps {
+  const permissionRules =
+    permissionStore.rules.length > 0 ? [...permissionStore.rules] : merged.permissionRules;
+  return {
+    ...merged,
+    ...(permissionRules !== undefined ? { permissionRules } : {}),
+    permissionRulesScope: permissionStore.scope,
+    permissionRulesBusy: permissionStore.busy,
+    permissionRulesError: permissionStore.error,
+  };
+}
+
+/** §C+.5：history 域投影 — sessions / selectedId / searchQuery / caseInsensitive / searchResult / searching / showArchived / busy / error */
+function mergeHistoryStore(merged: AppProps, historyStore: HistoryState): AppProps {
+  const historySessions =
+    historyStore.sessions.length > 0 ? [...historyStore.sessions] : merged.historySessions;
+  return {
+    ...merged,
+    ...(historySessions !== undefined ? { historySessions } : {}),
+    historySelectedId: historyStore.selectedId,
+    historySearchQuery: historyStore.searchQuery,
+    historyCaseInsensitive: historyStore.caseInsensitive,
+    ...(historyStore.searchResult !== null
+      ? { historySearchResult: historyStore.searchResult }
+      : {}),
+    historySearching: historyStore.searching,
+    historyShowArchived: historyStore.showArchived,
+    historyBusy: historyStore.busy,
+    historyError: historyStore.error,
+  };
+}
+
+/** §C+.6：skills 域投影 — catalog / totalCount / activatedCount / originFilter / busy / error */
+function mergeSkillsStore(merged: AppProps, skillsStore: SkillsState): AppProps {
+  const skillsCatalog =
+    skillsStore.skills.length > 0 ? [...skillsStore.skills] : merged.skillsCatalog;
+  // totalCount / activatedCount 派生自 skills 列表
+  const totalCount =
+    skillsStore.skills.length > 0 ? skillsStore.skills.length : (merged.skillsTotalCount ?? 0);
+  const activatedCount =
+    skillsStore.skills.length > 0
+      ? skillsStore.skills.filter((s) => s.activated).length
+      : (merged.skillsActivatedCount ?? 0);
+  return {
+    ...merged,
+    ...(skillsCatalog !== undefined ? { skillsCatalog } : {}),
+    ...(totalCount !== undefined ? { skillsTotalCount: totalCount } : {}),
+    ...(activatedCount !== undefined ? { skillsActivatedCount: activatedCount } : {}),
+    skillsOriginFilter: skillsStore.originFilter,
+    skillsBusy: skillsStore.busy,
+    skillsError: skillsStore.error,
+  };
+}
+
+/** §C+.7：dashboard v2 域投影 — scope / byRole / byModel / cacheHitSeries / budgetStatus / busy / error */
+function mergeDashboardV2Store(merged: AppProps, dashboardV2Store: DashboardV2State): AppProps {
+  // AppProps.dashboardV2 是 inline 定义的（不直接复用 contracts 类型），投影时把 store
+  //   字段映射到 inline 形态；store 缺位时保留 base。
+  const hasData = dashboardV2Store.byRole.length > 0 || dashboardV2Store.budgetStatus !== null;
+  if (!hasData) return merged;
+  const v2 = {
+    scope: dashboardV2Store.scope,
+    byRole: [...dashboardV2Store.byRole] as readonly UsageByRoleRowView[] as never,
+    byModel: [...dashboardV2Store.byModel] as readonly UsageByModelRowView[] as never,
+    cacheHitSeries: [...dashboardV2Store.cacheHitSeries] as readonly CacheHitPointView[] as never,
+    budgetStatus: dashboardV2Store.budgetStatus
+      ? ({ ...dashboardV2Store.budgetStatus } as never)
+      : ({} as never),
+    busy: dashboardV2Store.busy,
+    error: dashboardV2Store.error,
+  };
+  return { ...merged, dashboardV2: v2 as never };
+}
+
+/** §C+.8：trace 域投影 — runId / spans / selectedSpanId / detail / busy / error */
+function mergeTraceStore(merged: AppProps, traceStore: TraceState): AppProps {
+  // spans 复制成 mutable（AppProps.traceSpans 是 readonly[]）
+  const traceSpans = traceStore.spans.length > 0 ? [...traceStore.spans] : merged.traceSpans;
+  const traceSelectedSpanId = traceStore.selectedSpanId ?? merged.traceSelectedSpanId ?? null;
+  return {
+    ...merged,
+    ...(traceSpans !== undefined ? { traceSpans } : {}),
+    ...(traceSelectedSpanId !== undefined ? { traceSelectedSpanId } : {}),
+    traceRunId: traceStore.runId,
+    traceDetail: traceStore.detail,
+    traceBusy: traceStore.busy,
+    traceError: traceStore.error,
+  };
 }
 
 /** McpState.toolsByServer（readonly record）→ AppProps.mcpToolsByServer（mutable record） */

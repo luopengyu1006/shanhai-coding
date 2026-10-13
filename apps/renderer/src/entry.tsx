@@ -12,18 +12,18 @@
 // 已 symlink 到 packages/contracts），无 vite alias 必要。
 
 import { createRoot } from 'react-dom/client';
-import { App, type AppProps, type YoloRiskItem } from './main.tsx';
 import { AppProvider } from './hooks/index.ts';
 import { createWindowBridge } from './ipc/bridge.ts';
 import { DensityBridge } from './lib/density-bridge.tsx';
+import { App, type AppProps, type YoloRiskItem } from './main.tsx';
 import { PreviewHost } from './previews/PreviewHost.tsx';
-import { StoreProvider } from './store/use-session-store.tsx';
-import { TaskStoreProvider } from './store/use-task-store.tsx';
+import { DashboardV2StoreProvider } from './store/use-dashboard-v2-store.tsx';
+import { HistoryStoreProvider } from './store/use-history-store.tsx';
 import { McpStoreProvider } from './store/use-mcp-store.tsx';
 import { PermissionStoreProvider } from './store/use-permission-store.tsx';
-import { HistoryStoreProvider } from './store/use-history-store.tsx';
+import { StoreProvider } from './store/use-session-store.tsx';
 import { SkillsStoreProvider } from './store/use-skills-store.tsx';
-import { DashboardV2StoreProvider } from './store/use-dashboard-v2-store.tsx';
+import { TaskStoreProvider } from './store/use-task-store.tsx';
 import { TraceStoreProvider } from './store/use-trace-store.tsx';
 import './styles.css';
 
@@ -401,26 +401,26 @@ const root = isPreview ? (
   <PreviewHost />
 ) : (
   <AppProvider seed={SEED_PROPS}>
-      <StoreProvider api={api}>
-        <TaskStoreProvider>
-          <McpStoreProvider>
-            <PermissionStoreProvider>
-              <HistoryStoreProvider>
-                <SkillsStoreProvider>
-                  <DashboardV2StoreProvider>
-                    <TraceStoreProvider>
-                      <DensityBridge>
-                        <App {...SEED_PROPS} />
-                      </DensityBridge>
-                    </TraceStoreProvider>
-                  </DashboardV2StoreProvider>
-                </SkillsStoreProvider>
-              </HistoryStoreProvider>
-            </PermissionStoreProvider>
-          </McpStoreProvider>
-        </TaskStoreProvider>
-      </StoreProvider>
-    </AppProvider>
+    <StoreProvider api={api}>
+      <TaskStoreProvider>
+        <McpStoreProvider>
+          <PermissionStoreProvider>
+            <HistoryStoreProvider>
+              <SkillsStoreProvider>
+                <DashboardV2StoreProvider>
+                  <TraceStoreProvider>
+                    <DensityBridge>
+                      <App {...SEED_PROPS} />
+                    </DensityBridge>
+                  </TraceStoreProvider>
+                </DashboardV2StoreProvider>
+              </SkillsStoreProvider>
+            </HistoryStoreProvider>
+          </PermissionStoreProvider>
+        </McpStoreProvider>
+      </TaskStoreProvider>
+    </StoreProvider>
+  </AppProvider>
 );
 
 createRoot(container).render(root);

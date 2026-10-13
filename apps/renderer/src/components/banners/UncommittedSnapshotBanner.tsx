@@ -50,10 +50,8 @@ export function UncommittedSnapshotBanner({
             <span>（无 id）</span>
           )}
           的 pending 标记
-          {probe.reason ? (
-            <span className="uncommitted-reason">{probe.reason}</span>
-          ) : null}
-          。 请选择：
+          {probe.reason ? <span className="uncommitted-reason">{probe.reason}</span> : null}。
+          请选择：
         </p>
         <div className="uncommitted-actions">
           <button

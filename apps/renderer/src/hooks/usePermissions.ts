@@ -5,9 +5,9 @@
  *    pendingPermission + actions 仍走 AppProps。
  */
 import { useSyncExternalStore } from 'react';
+import { usePermissionStoreHandle } from '../store/use-permission-store.tsx';
 import { useAppContext } from './context.tsx';
 import { requireAppContext } from './require-context.ts';
-import { usePermissionStoreHandle } from '../store/use-permission-store.tsx';
 import { selectPermissions, type UsePermissionsResult } from './selectors.ts';
 
 export type { UsePermissionsResult };

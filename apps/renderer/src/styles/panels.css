@@ -509,6 +509,7 @@
   gap: var(--zh-s-1);
   flex-wrap: wrap;
 }
+/* biome-ignore lint/style/noDescendingSpecificity: memory-tabs 与 memory-panel 同视觉分组，cascade 后者胜出符合 UI 预期 */
 .memory-tabs button {
   font-size: 11px;
   padding: 3px 8px;
@@ -902,4 +903,3 @@
   color: var(--zh-ink-mute);
   font-family: var(--zh-font-mono);
 }
-

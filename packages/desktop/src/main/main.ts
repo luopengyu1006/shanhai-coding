@@ -65,8 +65,14 @@ export interface CrashPayload extends CrashWatcherPayload {}
  */
 export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<ShanhaiDesktopHandle> {
   // 惰性加载 electron 值绑定：仅在真实 Electron 主进程内被调用（见文件头契约）
-  const { app, BrowserWindow: BrowserWindowCtor, Menu, ipcMain, session, shell } =
-    await import('electron');
+  const {
+    app,
+    BrowserWindow: BrowserWindowCtor,
+    Menu,
+    ipcMain,
+    session,
+    shell,
+  } = await import('electron');
 
   // §11.7：单实例锁
   if (!app.requestSingleInstanceLock()) {

@@ -1,5 +1,8 @@
 import type { ReactNode } from 'react';
-import { InjectionPreview, type InjectedMemoryView } from '../components/injection/InjectionPreview.tsx';
+import {
+  type InjectedMemoryView,
+  InjectionPreview,
+} from '../components/injection/InjectionPreview.tsx';
 
 const ENTRIES: InjectedMemoryView[] = [
   {

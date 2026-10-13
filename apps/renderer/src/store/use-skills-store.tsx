@@ -2,20 +2,20 @@
  * §C+.6 — Skills store React 适配（同 task / mcp / permission / history 范式）
  */
 import {
-  type ReactNode,
   createContext,
+  type ReactNode,
   useContext,
   useMemo,
   useRef,
   useSyncExternalStore,
 } from 'react';
+import type { DomainStore } from './create-domain-store.ts';
 import {
   createSkillsStore,
   initialSkillsState,
   type SkillsAction,
   type SkillsState,
 } from './skills-store.ts';
-import type { DomainStore } from './create-domain-store.ts';
 
 export type SkillsStore = DomainStore<SkillsState, SkillsAction>;
 
@@ -31,7 +31,9 @@ export function SkillsStoreProvider({ children }: SkillsStoreProviderProps): Rea
   if (storeRef.current === null) {
     storeRef.current = createSkillsStore();
   }
-  return <SkillsStoreContext.Provider value={storeRef.current}>{children}</SkillsStoreContext.Provider>;
+  return (
+    <SkillsStoreContext.Provider value={storeRef.current}>{children}</SkillsStoreContext.Provider>
+  );
 }
 
 export function useSkillsDispatch(): (action: SkillsAction) => void {

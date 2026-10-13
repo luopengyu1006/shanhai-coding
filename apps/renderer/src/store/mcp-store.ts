@@ -19,10 +19,7 @@
  *  与 task-store 的差异：mcp 数据是 nested（servers / toolsByServer / busyByServer），
  *  reducer 内部维护 keyed Map 形态以避免 N² 更新。
  */
-import type {
-  McpServerListEntryView,
-  McpToolView,
-} from '../app/mcp-settings-panel.tsx';
+import type { McpServerListEntryView, McpToolView } from '../app/mcp-settings-panel.tsx';
 import { createDomainStore, type DomainStore } from './create-domain-store.ts';
 
 export interface McpState {
@@ -62,7 +59,12 @@ export type McpAction =
   | { type: 'upsertServer'; server: McpServerListEntryView }
   | { type: 'removeServer'; serverId: string }
   | { type: 'setEnabled'; serverId: string; enabled: boolean }
-  | { type: 'setStatus'; serverId: string; status: McpServerListEntryView['connection']['status']; errorMessage?: string | null }
+  | {
+      type: 'setStatus';
+      serverId: string;
+      status: McpServerListEntryView['connection']['status'];
+      errorMessage?: string | null;
+    }
   | { type: 'setExpanded'; serverId: string | null }
   | { type: 'setShowAdd'; visible: boolean }
   | { type: 'setBusy'; busy: boolean }

@@ -7,14 +7,12 @@
  *     - 其它域（task/permission/history/skills/mcp/yolo）保持 AppProps
  *     - 不可变：原 props 不被修改
  */
+
+import type { SessionId } from '@shanhai/contracts';
 import { describe, expect, it } from 'vitest';
 import type { AppProps } from '../main.tsx';
+import { initialSessionState, type SessionState } from './session-store.ts';
 import { applyStoreToProps, projectTools } from './store-to-props.ts';
-import {
-  initialSessionState,
-  type SessionState,
-} from './session-store.ts';
-import type { SessionId } from '@shanhai/contracts';
 
 const SID_A: SessionId = 'sess_a_00000000000000000000000000000' as SessionId;
 const SID_B: SessionId = 'sess_b_00000000000000000000000000000' as SessionId;
@@ -140,9 +138,7 @@ describe('applyStoreToProps — tools / busy / dashboard', () => {
     const store = makeStore({
       activeSessionId: SID_A,
       toolsBySession: {
-        [SID_A]: [
-          { name: 'read_file', argsSummary: '{}', status: 'running', isError: false },
-        ],
+        [SID_A]: [{ name: 'read_file', argsSummary: '{}', status: 'running', isError: false }],
       },
     });
     const merged = applyStoreToProps(base, store);
@@ -218,8 +214,20 @@ describe('applyStoreToProps — 不可变', () => {
 describe('projectTools', () => {
   it('把 StoreTool[] 投影到 AppProps.tools 形态', () => {
     const list = [
-      { name: 'read_file', argsSummary: '{}', status: 'succeeded' as const, durationMs: 5, isError: false },
-      { name: 'shell', argsSummary: '{}', status: 'failed' as const, isError: true, resultPreview: 'err' },
+      {
+        name: 'read_file',
+        argsSummary: '{}',
+        status: 'succeeded' as const,
+        durationMs: 5,
+        isError: false,
+      },
+      {
+        name: 'shell',
+        argsSummary: '{}',
+        status: 'failed' as const,
+        isError: true,
+        resultPreview: 'err',
+      },
     ];
     const projected = projectTools(list);
     expect(projected.length).toBe(2);

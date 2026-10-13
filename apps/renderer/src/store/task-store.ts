@@ -70,8 +70,7 @@ export function taskReducer(state: TaskState, action: TaskAction): TaskState {
         ...state,
         tasks: state.tasks.filter((t) => t.id !== action.taskId),
         // 删除当前选中 → 清 selectedTaskId
-        selectedTaskId:
-          state.selectedTaskId === action.taskId ? null : state.selectedTaskId,
+        selectedTaskId: state.selectedTaskId === action.taskId ? null : state.selectedTaskId,
         lastAction: 'remove',
       };
     case 'setSelected':

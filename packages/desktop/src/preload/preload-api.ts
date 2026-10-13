@@ -128,9 +128,7 @@ export interface ElectronBridgeBindings {
  *     },
  *   }));
  */
-export function buildContextBridgeExpose(
-  bindings: ElectronBridgeBindings,
-): WindowShanhaiApi {
+export function buildContextBridgeExpose(bindings: ElectronBridgeBindings): WindowShanhaiApi {
   const bridge = createPreloadBridge({
     // bridge.invoke 内部已生成 requestId + envelope，再调 bindings.invoke(channel, envelope)
     ipcInvoke: ((env: import('@shanhai/contracts').IpcRequestEnvelope) =>
@@ -149,7 +147,9 @@ export function buildContextBridgeExpose(
 export function buildContextBridgeExposeStub(): WindowShanhaiApi {
   return buildContextBridgeExpose({
     invoke: async () => {
-      throw new Error('shanhai preload: ipc bridge not bound yet (use buildContextBridgeExpose with bindings)');
+      throw new Error(
+        'shanhai preload: ipc bridge not bound yet (use buildContextBridgeExpose with bindings)',
+      );
     },
     onEvent: () => () => undefined,
   });

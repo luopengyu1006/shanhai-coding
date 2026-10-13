@@ -8,17 +8,12 @@
  *   - selectMcp 双参形态
  */
 import { describe, expect, it } from 'vitest';
+import type { McpServerListEntryView, McpToolView } from '../app/mcp-settings-panel.tsx';
 import type { AppProps } from '../main.tsx';
+import { initialMcpState, type McpState, mcpReducer } from './mcp-store.ts';
 import { applyStoreToProps } from './store-to-props.ts';
-import { initialMcpState, mcpReducer, type McpState } from './mcp-store.ts';
-import type {
-  McpServerListEntryView,
-  McpToolView,
-} from '../app/mcp-settings-panel.tsx';
 
-function makeServer(
-  overrides: Partial<McpServerListEntryView> = {},
-): McpServerListEntryView {
+function makeServer(overrides: Partial<McpServerListEntryView> = {}): McpServerListEntryView {
   return {
     config: {
       id: 's1',
@@ -58,7 +53,10 @@ describe('mcpReducer — list/set / upsertServer / removeServer', () => {
   });
 
   it('upsertServer 新增', () => {
-    const s = mcpReducer(initialMcpState, { type: 'upsertServer', server: makeServer({ config: { ...makeServer().config, id: 's1' } }) });
+    const s = mcpReducer(initialMcpState, {
+      type: 'upsertServer',
+      server: makeServer({ config: { ...makeServer().config, id: 's1' } }),
+    });
     expect(s.servers.length).toBe(1);
   });
 
@@ -66,7 +64,9 @@ describe('mcpReducer — list/set / upsertServer / removeServer', () => {
     let s = mcpReducer(initialMcpState, { type: 'list/set', servers: [makeServer()] });
     s = mcpReducer(s, {
       type: 'upsertServer',
-      server: makeServer({ connection: { id: 's1', status: 'error', toolCount: 0, errorMessage: 'boom' } }),
+      server: makeServer({
+        connection: { id: 's1', status: 'error', toolCount: 0, errorMessage: 'boom' },
+      }),
     });
     expect(s.servers.length).toBe(1);
     expect(s.servers[0]?.connection.status).toBe('error');
@@ -107,7 +107,12 @@ describe('mcpReducer — setEnabled / setStatus', () => {
 
   it('setStatus 携带 errorMessage', () => {
     let s = mcpReducer(initialMcpState, { type: 'list/set', servers: [makeServer()] });
-    s = mcpReducer(s, { type: 'setStatus', serverId: 's1', status: 'error', errorMessage: 'failed' });
+    s = mcpReducer(s, {
+      type: 'setStatus',
+      serverId: 's1',
+      status: 'error',
+      errorMessage: 'failed',
+    });
     expect(s.servers[0]?.connection.errorMessage).toBe('failed');
   });
 });

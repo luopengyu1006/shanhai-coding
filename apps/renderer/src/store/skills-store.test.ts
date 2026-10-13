@@ -5,21 +5,12 @@
  *   - selectSkills 双参形态
  */
 import { describe, expect, it } from 'vitest';
+import type { SkillCatalogView, SkillsOriginFilter } from '../app/skills-catalog.tsx';
 import type { AppProps } from '../main.tsx';
+import { initialSkillsState, type SkillsState, skillsReducer } from './skills-store.ts';
 import { applyStoreToProps } from './store-to-props.ts';
-import {
-  initialSkillsState,
-  skillsReducer,
-  type SkillsState,
-} from './skills-store.ts';
-import type {
-  SkillCatalogView,
-  SkillsOriginFilter,
-} from '../app/skills-catalog.tsx';
 
-function makeSkill(
-  overrides: Partial<SkillCatalogView> = {},
-): SkillCatalogView {
+function makeSkill(overrides: Partial<SkillCatalogView> = {}): SkillCatalogView {
   return {
     name: 'commit-message',
     origin: 'builtin',

@@ -8,16 +8,17 @@ import type { ReactNode } from 'react';
 
 export interface ChatMessageProps {
   id: string;
-  role: 'system' | 'user' | 'assistant' | 'tool';
+  /** 消息发送方（注意：与 ARIA role 不同；这是应用层语义标识） */
+  senderRole: 'system' | 'user' | 'assistant' | 'tool';
   text: string;
   streaming?: boolean;
   timestamp: string;
 }
 
-export function ChatMessage({ role, text, streaming }: ChatMessageProps): ReactNode {
+export function ChatMessage({ senderRole, text, streaming }: ChatMessageProps): ReactNode {
   return (
-    <div className={`message message-${role}`} data-streaming={streaming ? 'true' : 'false'}>
-      <span className="role">{role}</span>
+    <div className={`message message-${senderRole}`} data-streaming={streaming ? 'true' : 'false'}>
+      <span className="sender-role">{senderRole}</span>
       <span className="text">{text}</span>
     </div>
   );

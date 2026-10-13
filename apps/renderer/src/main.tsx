@@ -1,8 +1,4 @@
 import { type ReactNode, useEffect, useState, useSyncExternalStore } from 'react';
-import { useDensity } from './lib/use-density.ts';
-import { useAppContext } from './hooks/context.tsx';
-import { useHistoryStoreHandle } from './store/use-history-store.tsx';
-import { selectHistory } from './hooks/selectors.ts';
 import { type ChannelStatus, ChannelStatusBar } from './app/channel-status.tsx';
 import { DashboardV2 } from './app/dashboard-v2.tsx';
 import {
@@ -47,6 +43,10 @@ import {
   type TaskRunView,
 } from './app/task-panel.tsx';
 import { type SpanDetailView, type SpanView, TracePanel } from './app/trace.tsx';
+import { useAppContext } from './hooks/context.tsx';
+import { selectHistory } from './hooks/selectors.ts';
+import { useDensity } from './lib/use-density.ts';
+import { useHistoryStoreHandle } from './store/use-history-store.tsx';
 
 export interface YoloRiskItem {
   key: string;
@@ -695,7 +695,7 @@ function ZhCenterColumn(props: {
           <ChatMessage
             key={m.id}
             id={m.id}
-            role={m.role}
+            senderRole={m.role}
             text={m.text}
             timestamp={m.timestamp}
             {...(m.streaming ? { streaming: true } : {})}

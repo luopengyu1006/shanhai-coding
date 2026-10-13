@@ -2,7 +2,7 @@
 // 自动探测每个 export 块（interface/const/function）的闭合 `}`，避免手算 to 行号
 // 用法：node scripts/split-layout.mjs
 import { execSync } from 'node:child_process';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -14,17 +14,17 @@ const rel = 'apps/renderer/src/app/layout.tsx';
 const buf = execSync(`git -C "${repoRoot}" show HEAD:${rel}`);
 const text = buf.toString('utf8').replace(/\r\n?/g, '\n');
 const lines = text.split('\n');
-console.log(`git HEAD ${rel}: ${lines.length} lines`);
 
 /**
  * 找到 export 行 s.from 开始的顶层块的结束行号。
  * 顶层块结束 = 与 export 行缩进相同（通常 0）的下一个非空行，
  * 或者匹配的 { ... } 闭合（用于 function/interface 块）。
  */
+// biome-ignore lint/complexity/noExcessiveCognitiveComplexity: 一次性 codemod（阶段 A.4 已执行，本脚本不再运行）
 function findEnd(startLineIdx, lines) {
   // 找到第一个 '{'（interface/function/const object），或 const = [...]
-  const startLine = lines[startLineIdx];
-  const idx = lines.findIndex((l, i) => i >= startLineIdx);
+  const _startLine = lines[startLineIdx];
+  const idx = lines.findIndex((_l, i) => i >= startLineIdx);
   if (idx === -1) return startLineIdx;
   // 简化：扫描 0 缩进的连续 export 块
   let depth = 0;
@@ -32,8 +32,12 @@ function findEnd(startLineIdx, lines) {
   for (let i = startLineIdx; i < lines.length; i += 1) {
     const l = lines[i];
     for (const ch of l) {
-      if (ch === '{') { depth += 1; sawBrace = true; }
-      else if (ch === '}') { depth -= 1; }
+      if (ch === '{') {
+        depth += 1;
+        sawBrace = true;
+      } else if (ch === '}') {
+        depth -= 1;
+      }
     }
     if (sawBrace && depth === 0) return i + 1; // 1-based end
     if (!sawBrace && /^\s*\]/.test(l)) return i + 1;
@@ -56,12 +60,13 @@ function findTopLevelExports(lines) {
 }
 
 const blocks = findTopLevelExports(lines);
-console.log('discovered top-level exports:');
-for (const b of blocks) {
-  console.log(`  ${b.start}-${b.end}  ${b.decl.slice(0, 80)}`);
+for (const _b of blocks) {
 }
 
-const fileHeader = (target, originalRange) => `// ============================================================================
+const fileHeader = (
+  target,
+  originalRange,
+) => `// ============================================================================
 // ${target.split('/').slice(-2).join('/')}
 // 阶段 A.4 抽取自 src/app/layout.tsx（原行 ${originalRange}）
 // 仅迁移组件本体；事件 / 状态由调用方通过 props 注入，便于单元测试。
@@ -94,11 +99,23 @@ const map = {
   CheckpointTimelineItem: { file: 'src/components/trace/CheckpointTimeline.tsx', reexports: [] },
   CheckpointTimelineProps: { file: 'src/components/trace/CheckpointTimeline.tsx', reexports: [] },
   CheckpointTimeline: { file: 'src/components/trace/CheckpointTimeline.tsx', reexports: [] },
-  CheckpointDiffPreviewFile: { file: 'src/components/trace/CheckpointDiffPreview.tsx', reexports: [] },
-  CheckpointDiffPreviewProps: { file: 'src/components/trace/CheckpointDiffPreview.tsx', reexports: [] },
+  CheckpointDiffPreviewFile: {
+    file: 'src/components/trace/CheckpointDiffPreview.tsx',
+    reexports: [],
+  },
+  CheckpointDiffPreviewProps: {
+    file: 'src/components/trace/CheckpointDiffPreview.tsx',
+    reexports: [],
+  },
   CheckpointDiffPreview: { file: 'src/components/trace/CheckpointDiffPreview.tsx', reexports: [] },
-  UncommittedSnapshotBannerProps: { file: 'src/components/banners/UncommittedSnapshotBanner.tsx', reexports: [] },
-  UncommittedSnapshotBanner: { file: 'src/components/banners/UncommittedSnapshotBanner.tsx', reexports: [] },
+  UncommittedSnapshotBannerProps: {
+    file: 'src/components/banners/UncommittedSnapshotBanner.tsx',
+    reexports: [],
+  },
+  UncommittedSnapshotBanner: {
+    file: 'src/components/banners/UncommittedSnapshotBanner.tsx',
+    reexports: [],
+  },
   DashboardProps: { file: 'src/components/dashboard/Dashboard.tsx', reexports: [] },
   Dashboard: { file: 'src/components/dashboard/Dashboard.tsx', reexports: [] },
 };
@@ -111,7 +128,6 @@ for (const b of blocks) {
   const name = m[1];
   const target = map[name]?.file;
   if (!target) {
-    console.log(`SKIP: no mapping for ${name}`);
     continue;
   }
   if (!fileMap.has(target)) fileMap.set(target, { ranges: [], names: [] });
@@ -139,21 +155,20 @@ for (const [file, info] of fileMap) {
   const block = lines.slice(from - 1, to).join('\n');
   const banner = fileHeader(file, merged.map((r) => `${r[0]}-${r[1]}`).join(','));
   // 清理：去掉所有 SPEC 文件级注释和顶层 React import
-  let body = block
+  const body = block
     .replace(/^\/\/[^\n]*\n/gm, '')
     .replace(/^import type \{[^}]*\} from 'react';\s*\n/gm, '')
     .replace(/\n{3,}/g, '\n\n');
   const out = resolve(root, file);
   mkdirSync(dirname(out), { recursive: true });
-  writeFileSync(out, banner + addImport(file) + '\n\n' + body.trim() + '\n', 'utf8');
-  console.log(`wrote ${file}  (${to - from + 1} source lines, ${info.names.length} exports: ${info.names.join(', ')})`);
+  writeFileSync(out, `${banner + addImport(file)}\n\n${body.trim()}\n`, 'utf8');
 }
 
 // barrel
 const barrelPath = resolve(root, 'src/app/layout.tsx');
 const barrelLines = [];
 for (const [file, info] of fileMap) {
-  const stem = file.split('/').pop().replace('.tsx', '');
+  const _stem = file.split('/').pop().replace('.tsx', '');
   const uniq = [...new Set(info.names)];
   // Props/Item/File 结尾的 identifier：interface/类型
   // 另加 DiffHunk 显式 list
@@ -175,4 +190,3 @@ const barrel = `// =============================================================
 ${barrelLines.join('\n')}
 `;
 writeFileSync(barrelPath, barrel, 'utf8');
-console.log(`wrote ${rel}  (barrel, ${barrel.split('\n').length} lines)`);

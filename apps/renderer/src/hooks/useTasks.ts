@@ -6,9 +6,9 @@
  *  实现：context + task store + selector 薄壳。
  */
 import { useSyncExternalStore } from 'react';
+import { useTaskStoreHandle } from '../store/use-task-store.tsx';
 import { useAppContext } from './context.tsx';
 import { requireAppContext } from './require-context.ts';
-import { useTaskStoreHandle } from '../store/use-task-store.tsx';
 import { selectTasks, type UseTasksResult } from './selectors.ts';
 
 export type { UseTasksResult };

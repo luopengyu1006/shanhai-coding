@@ -7,7 +7,7 @@
  * 同时展示 preview 列表（左侧导航），方便 Agent / 设计师快速跳转。
  */
 import type { ReactNode } from 'react';
-import { PREVIEWS, findPreview } from './registry.ts';
+import { findPreview, PREVIEWS } from './registry.ts';
 
 export function PreviewHost(): ReactNode {
   // 防御：仅在 dev 暴露

@@ -9,13 +9,10 @@
  *     - reset / seed / setActive
  *   reducer 是纯函数，所有 case 测都不依赖 React / IPC / DOM。
  */
-import { describe, expect, it } from 'vitest';
-import {
-  initialSessionState,
-  type SessionState,
-  sessionReducer,
-} from './session-store.ts';
+
 import type { AgentEvent, SessionId } from '@shanhai/contracts';
+import { describe, expect, it } from 'vitest';
+import { initialSessionState, type SessionState, sessionReducer } from './session-store.ts';
 
 const SID_A: SessionId = 'sess_a_00000000000000000000000000000' as SessionId;
 
@@ -121,7 +118,9 @@ describe('sessionReducer — text.delta / reasoning.delta 累积', () => {
       sessionId: SID_A,
       event: deltaEv('hi '),
     });
-    const m = next.messagesBySession[SID_A]?.[0]!;
+    const list = next.messagesBySession[SID_A] ?? [];
+    const m = list[0];
+    if (!m) throw new Error('expected message[0]');
     expect(m.text).toBe('hi ');
     expect(m.streaming).toBe(true);
     expect(m.role).toBe('assistant');
@@ -179,7 +178,9 @@ describe('sessionReducer — message.completed flush', () => {
       sessionId: SID_A,
       event: messageCompletedEv('m1', 'final answer'),
     });
-    const m = s.messagesBySession[SID_A]?.[0]!;
+    const list = s.messagesBySession[SID_A] ?? [];
+    const m = list[0];
+    if (!m) throw new Error('expected message[0]');
     expect(m.streaming).toBe(false);
     expect(m.text).toBe('final answer');
   });
@@ -193,7 +194,9 @@ describe('sessionReducer — tool lifecycle', () => {
       event: toolStarted('read_file', { path: 'package.json' }),
     });
     expect(s.toolsBySession[SID_A]?.length).toBe(1);
-    const t = s.toolsBySession[SID_A]?.[0]!;
+    const toolList = s.toolsBySession[SID_A] ?? [];
+    const t = toolList[0];
+    if (!t) throw new Error('expected tool[0]');
     expect(t.status).toBe('running');
     expect(t.isError).toBe(false);
     expect(t.argsSummary).toContain('package.json');
@@ -341,15 +344,29 @@ describe('sessionReducer — 暂未扩展 kind（pass-through）', () => {
       { kind: 'permission.requested', runId: 'r' as never, requestId: 'q1', detail: {} as never },
       { kind: 'permission.resolved', requestId: 'q1', decision: 'allow' as never },
       { kind: 'question.asked', runId: 'r' as never, requestId: 'q2', questions: [] },
-      { kind: 'context.compacted', runId: 'r' as never, fromTokens: 1000 as never, toTokens: 500 as never, level: 'soft' as never },
+      {
+        kind: 'context.compacted',
+        runId: 'r' as never,
+        fromTokens: 1000 as never,
+        toTokens: 500 as never,
+        level: 'soft' as never,
+      },
       { kind: 'budget.alert', runId: 'r' as never, action: 'warn' as never, message: 'hi' },
       { kind: 'checkpoint.created', runId: 'r' as never, checkpoint: {} as never },
       { kind: 'subagent.spawned', parentRunId: 'r' as never, childRunId: 'c' as never, task: 't' },
       { kind: 'subagent.started', parentRunId: 'r' as never, childRunId: 'c' as never, task: 't' },
-      { kind: 'subagent.event', childRunId: 'c' as never, inner: { kind: 'run.started', runId: 'r' as never, at: '' as never } },
+      {
+        kind: 'subagent.event',
+        childRunId: 'c' as never,
+        inner: { kind: 'run.started', runId: 'r' as never, at: '' as never },
+      },
       { kind: 'subagent.completed', childRunId: 'c' as never, result: {} as never },
       { kind: 'memory.updated', entries: [] },
-      { kind: 'index.progress', workspaceRoot: '/tmp', progress: { phase: 'idle', filesDone: 0, filesTotal: 0, chunksDone: 0, chunksTotal: 0 } },
+      {
+        kind: 'index.progress',
+        workspaceRoot: '/tmp',
+        progress: { phase: 'idle', filesDone: 0, filesTotal: 0, chunksDone: 0, chunksTotal: 0 },
+      },
     ];
     for (const ev of cases) {
       const s = sessionReducer(initialSessionState, { type: 'event', sessionId: SID_A, event: ev });

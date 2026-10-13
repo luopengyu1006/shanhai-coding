@@ -6,9 +6,9 @@
  *    actions 仍走 AppProps。
  */
 import { useSyncExternalStore } from 'react';
+import { useDashboardV2StoreHandle } from '../store/use-dashboard-v2-store.tsx';
 import { useAppContext } from './context.tsx';
 import { requireAppContext } from './require-context.ts';
-import { useDashboardV2StoreHandle } from '../store/use-dashboard-v2-store.tsx';
 import { selectDashboard, type UseDashboardResult } from './selectors.ts';
 
 export type { UseDashboardResult };

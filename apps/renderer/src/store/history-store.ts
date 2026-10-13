@@ -106,7 +106,12 @@ export function historyReducer(state: HistoryState, action: HistoryAction): Hist
     case 'setCaseInsensitive':
       return { ...state, caseInsensitive: action.enabled, lastAction: 'setCaseInsensitive' };
     case 'setSearchResult':
-      return { ...state, searchResult: action.result, searching: false, lastAction: 'setSearchResult' };
+      return {
+        ...state,
+        searchResult: action.result,
+        searching: false,
+        lastAction: 'setSearchResult',
+      };
     case 'setSearching':
       return { ...state, searching: action.busy, lastAction: 'setSearching' };
     case 'setBusy':

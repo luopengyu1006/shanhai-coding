@@ -9,7 +9,6 @@
  *  测试用 createStubBridge() 注入 fake 实现。
  */
 import type {
-  AgentEvent,
   IpcChannel,
   IpcEventEnvelope,
   IpcRequestEnvelope,

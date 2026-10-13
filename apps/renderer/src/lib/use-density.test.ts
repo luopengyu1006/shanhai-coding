@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { resolveDensity, type Density } from './use-density.ts';
+import { type Density, resolveDensity } from './use-density.ts';
 
 describe('resolveDensity', () => {
   const cases: Array<[number, Density | null, Density]> = [

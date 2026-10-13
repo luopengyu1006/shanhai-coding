@@ -7,15 +7,13 @@
  *   * attachToIpcMain 为白名单内每个 channel 注册 handle
  *   * 白名单中 10 个 channel 在 Router 有 case（含 E_NOT_IMPLEMENTED 占位）
  */
-import { describe, expect, it, vi } from 'vitest';
-import { IPC_WHITELIST } from '@shanhai/contracts';
+
 import type { IpcRequestEnvelope, IpcResponseEnvelope } from '@shanhai/contracts';
+import { IPC_WHITELIST } from '@shanhai/contracts';
+import { describe, expect, it, vi } from 'vitest';
 import { IpcRouter } from './ipc-router.ts';
 
-function makeEnvelope(
-  channel: string,
-  params: Record<string, unknown> = {},
-): IpcRequestEnvelope {
+function makeEnvelope(channel: string, params: Record<string, unknown> = {}): IpcRequestEnvelope {
   return {
     channel: channel as IpcRequestEnvelope['channel'],
     requestId: 'req-1' as IpcRequestEnvelope['requestId'],
@@ -150,12 +148,17 @@ describe('IpcRouter.attachToIpcMain (B.5)', () => {
     const fs = require('node:fs') as typeof import('node:fs');
     const path = require('node:path') as typeof import('node:path');
     const meta = import.meta as { dirname?: string; url?: string };
-    const here: string = meta.dirname ?? process.cwd() + '/src/ipc';
+    const here: string = meta.dirname ?? `${process.cwd()}/src/ipc`;
     const srcPath = path.resolve(here, './ipc-router.ts');
     const src = fs.readFileSync(srcPath, 'utf8');
     const re = /case\s+'(shanhai\.[a-zA-Z0-9_.]+)'/g;
     const found = new Set<string>();
-    for (let m; (m = re.exec(src)); ) found.add(m[1]!);
+    for (;;) {
+      const m = re.exec(src);
+      if (m === null) break;
+      const ch = m[1];
+      if (ch) found.add(ch);
+    }
     for (const ch of IPC_WHITELIST) {
       expect(found.has(ch), `Router missing case for ${ch}`).toBe(true);
     }
@@ -170,7 +173,7 @@ describe('IpcRouter.attachToIpcMain (B.5)', () => {
     const env = makeEnvelope('shanhai.pool.status', {});
     const handler = handlers.get('shanhai.pool.status');
     expect(handler).toBeDefined();
-    const resp = (await handler!({}, env)) as IpcResponseEnvelope;
+    const resp = (await handler?.({}, env)) as IpcResponseEnvelope;
     expect(resp).toBeDefined();
     expect(resp.requestId).toBe('req-1');
     expect(resp.channel).toBe('shanhai.pool.status');

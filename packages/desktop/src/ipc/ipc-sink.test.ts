@@ -18,14 +18,10 @@
  *
  * 不依赖 Electron（纯 TS），可直接在 node 环境跑。
  */
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
 import type { IpcEventEnvelope, SessionId } from '@shanhai/contracts';
-import {
-  bufferingSink,
-  consoleSink,
-  passthroughSink,
-  throttlingSink,
-} from './ipc-sink.ts';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { bufferingSink, consoleSink, passthroughSink, throttlingSink } from './ipc-sink.ts';
 
 function makeEnv(sessionId: SessionId, type: string): IpcEventEnvelope {
   // event.kind 是 AgentEvent 的 kind 字段，本测试不依赖具体 AgentEvent 子类型；
@@ -184,7 +180,9 @@ describe('throttlingSink', () => {
     vi.advanceTimersByTime(100);
     expect(sent).toHaveLength(1);
     // 合并后保留最新的 env 内容（默认 mergeFn 是 spread）
-    expect((sent[0]!.event as { text?: string }).text).toBe('hi');
+    const e0 = sent[0];
+    if (!e0) throw new Error('expected sent[0]');
+    expect((e0.event as { text?: string }).text).toBe('hi');
   });
 
   it('不同 key 不合并', () => {
@@ -227,7 +225,7 @@ describe('throttlingSink', () => {
     expect(sent).toHaveLength(1);
   });
 
-  it('默认 key = `${sessionId}::${type}`', () => {
+  it('默认 key = <sessionId>::<type>（模板字符串字面量测试）', () => {
     const { minimal, sent } = makeMinimalSink();
     const sink = throttlingSink(minimal, { intervalMs: 50 });
     // 三个 send 都命中同一 key：s1 + text.delta
@@ -277,7 +275,9 @@ describe('throttlingSink', () => {
     expect(sink.pendingDeltaCount()).toBe(1);
     vi.advanceTimersByTime(50);
     expect(sent).toHaveLength(1);
-    expect((sent[0]!.event as { text: string }).text).toBe('hihi');
+    const e0 = sent[0];
+    if (!e0) throw new Error('expected sent[0]');
+    expect((e0.event as { text: string }).text).toBe('hihi');
   });
 
   it('decorated send 抛错时不应破坏 Router（throttlingSink 吞错）', () => {

@@ -4,20 +4,21 @@
  *   - applyStoreToProps dashboard v2 域：覆盖 / fallback / 不可变
  *   - selectDashboard 双参形态
  */
-import { describe, expect, it } from 'vitest';
-import type { AppProps } from '../main.tsx';
-import { applyStoreToProps } from './store-to-props.ts';
-import {
-  initialDashboardV2State,
-  dashboardV2Reducer,
-  type DashboardV2State,
-} from './dashboard-v2-store.ts';
+
 import type {
   BudgetStatusView,
+  CacheHitPointView,
   UsageByModelRowView,
   UsageByRoleRowView,
-  CacheHitPointView,
 } from '@shanhai/contracts';
+import { describe, expect, it } from 'vitest';
+import type { AppProps } from '../main.tsx';
+import {
+  type DashboardV2State,
+  dashboardV2Reducer,
+  initialDashboardV2State,
+} from './dashboard-v2-store.ts';
+import { applyStoreToProps } from './store-to-props.ts';
 
 function makeByRole(): UsageByRoleRowView {
   return {
@@ -193,9 +194,10 @@ describe('applyStoreToProps — dashboard v2 域', () => {
     };
     const merged = applyStoreToProps(base, null, null, null, null, null, null, ds);
     expect(merged.dashboardV2?.scope).toBe('month');
-    expect((merged.dashboardV2?.byRole as never[]).length).toBe(1);
-    expect((merged.dashboardV2?.byModel as never[]).length).toBe(1);
-    expect((merged.dashboardV2?.cacheHitSeries as never[]).length).toBe(1);
+    const v2 = merged.dashboardV2;
+    expect(v2?.byRole).toHaveLength(1);
+    expect(v2?.byModel).toHaveLength(1);
+    expect(v2?.cacheHitSeries).toHaveLength(1);
   });
 
   it('dashboardV2Store 提供 budgetStatus → 投影', () => {
@@ -209,7 +211,9 @@ describe('applyStoreToProps — dashboard v2 域', () => {
       budgetStatus: budget,
     };
     const merged = applyStoreToProps(base, null, null, null, null, null, null, ds);
-    expect((merged.dashboardV2?.budgetStatus as { usedCostUsd: number }).usedCostUsd).toBe(1.49);
+    const v2 = merged.dashboardV2;
+    if (!v2?.budgetStatus) throw new Error('expected budgetStatus');
+    expect((v2.budgetStatus as { usedCostUsd: number }).usedCostUsd).toBe(1.49);
   });
 
   it('dashboardV2Store 完全空（仅 busy=true） → 不覆盖 dashboardV2（保持 base）', () => {

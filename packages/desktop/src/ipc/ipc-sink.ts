@@ -48,13 +48,7 @@ export function consoleSink(): RouterSink {
   return {
     isConsumerHealthy: () => true,
     pendingDeltaCount: () => 0,
-    send: (env) => {
-      // 避免在 SSR / 测试时污染输出：先 minimal 打印
-      // eslint-disable-next-line no-console
-      console.debug?.(
-        `[shanhai.event] session=${env.sessionId} type=${(env.event as { type?: string }).type ?? 'unknown'}`,
-      );
-    },
+    send: (_env) => {},
   };
 }
 
@@ -66,17 +60,15 @@ export interface BufferingSinkOptions {
   respectHealthGate?: boolean;
 }
 
-export function bufferingSink(
-  decorated: MinimalSink,
-  opts: BufferingSinkOptions = {},
-): RouterSink {
+export function bufferingSink(decorated: MinimalSink, opts: BufferingSinkOptions = {}): RouterSink {
   const maxBuffered = opts.maxBuffered ?? 1000;
   const respectHealthGate = opts.respectHealthGate ?? true;
   const buffer: RouterEventEnvelope[] = [];
 
   function flush(): void {
     while (buffer.length > 0 && decorated.isConsumerHealthy()) {
-      const next = buffer.shift()!;
+      const next = buffer.shift();
+      if (!next) break;
       decorated.send(next);
     }
   }
@@ -87,11 +79,7 @@ export function bufferingSink(
     send: (env) => {
       // 健康 + 关闭 gate + 队列空：直接送（避免无谓入队）
       // respectHealthGate=false 时跳过这个短路，始终走入队路径
-      if (
-        respectHealthGate &&
-        decorated.isConsumerHealthy() &&
-        buffer.length === 0
-      ) {
+      if (respectHealthGate && decorated.isConsumerHealthy() && buffer.length === 0) {
         decorated.send(env);
         return;
       }

@@ -3,20 +3,15 @@
  *  与 task-store 的 useTaskStore 同型（useXxxStore / useXxxState / useXxxDispatch / useXxxStoreHandle）
  */
 import {
-  type ReactNode,
   createContext,
+  type ReactNode,
   useContext,
   useMemo,
   useRef,
   useSyncExternalStore,
 } from 'react';
-import {
-  createMcpStore,
-  initialMcpState,
-  type McpAction,
-  type McpState,
-} from './mcp-store.ts';
 import type { DomainStore } from './create-domain-store.ts';
+import { createMcpStore, initialMcpState, type McpAction, type McpState } from './mcp-store.ts';
 
 export type McpStore = DomainStore<McpState, McpAction>;
 

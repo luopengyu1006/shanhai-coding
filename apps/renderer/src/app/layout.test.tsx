@@ -18,10 +18,9 @@ import {
 } from './layout.tsx';
 
 describe('Renderer UI components', () => {
-  it('ChatMessage renders role + text', () => {
+  it('ChatMessage renders senderRole + text', () => {
     const html = renderToStaticMarkup(
-      // biome-ignore lint/a11y/useValidAriaRole: role 是 ChatMessage 的自定义 prop，并非 DOM ARIA role
-      <ChatMessage id="m1" role="user" text="hi" timestamp="2026-09-23T10:00:00.000Z" />,
+      <ChatMessage id="m1" senderRole="user" text="hi" timestamp="2026-09-23T10:00:00.000Z" />,
     );
     expect(html).toContain('user');
     expect(html).toContain('hi');

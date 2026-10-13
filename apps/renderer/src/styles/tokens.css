@@ -7,14 +7,14 @@
 :root,
 :root[data-theme="dark"] {
   /* 烛龙 · 夜息主色板 */
-  --zh-bg: #0d0f14;            /* 夜身 */
-  --zh-bg-elevated: #14171f;   /* 稍亮的层 */
-  --zh-bg-raised: #1c1f29;     /* 卡片层 */
-  --zh-bg-overlay: #232633;    /* hover/active */
+  --zh-bg: #0d0f14; /* 夜身 */
+  --zh-bg-elevated: #14171f; /* 稍亮的层 */
+  --zh-bg-raised: #1c1f29; /* 卡片层 */
+  --zh-bg-overlay: #232633; /* hover/active */
 
   /* 烛龙 · 赤瞳 */
-  --zh-vermilion: #d24b3a;             /* 朱砂 */
-  --zh-vermilion-hover: #c0392b;       /* 朱砂 hover */
+  --zh-vermilion: #d24b3a; /* 朱砂 */
+  --zh-vermilion-hover: #c0392b; /* 朱砂 hover */
   --zh-vermilion-soft: rgba(210, 75, 58, 0.16);
   --zh-vermilion-glow: rgba(210, 75, 58, 0.32);
 
@@ -23,10 +23,10 @@
   --zh-jade-soft: rgba(74, 141, 138, 0.18);
 
   /* 古卷 · 素宣 */
-  --zh-ink: #e8e2d5;          /* 主要文字 */
-  --zh-ink-soft: #b5b0a4;     /* 次要文字 */
-  --zh-ink-mute: #75716a;     /* 三级 */
-  --zh-ink-dim: #4a4742;      /* 占位/边框 */
+  --zh-ink: #e8e2d5; /* 主要文字 */
+  --zh-ink-soft: #b5b0a4; /* 次要文字 */
+  --zh-ink-mute: #75716a; /* 三级 */
+  --zh-ink-dim: #4a4742; /* 占位/边框 */
 
   /* 状态色 */
   --zh-ok: #6bbf6a;
@@ -75,14 +75,13 @@
 
   /* 字体 */
   --zh-font-serif:
-    "Source Han Serif SC", "Noto Serif CJK SC", "Songti SC", "STSong", "SimSun",
-    "Source Han Serif", "Noto Serif", serif;
+    "Source Han Serif SC", "Noto Serif CJK SC", "Songti SC", "STSong", "SimSun", "Source Han Serif",
+    "Noto Serif", serif;
   --zh-font-sans:
-    "Source Han Sans SC", "Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei",
-    -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    "Source Han Sans SC", "Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", -apple-system,
+    BlinkMacSystemFont, "Segoe UI", sans-serif;
   --zh-font-mono:
-    "Source Han Mono SC", "JetBrains Mono", "Cascadia Code", Consolas,
-    "Source Code Pro", monospace;
+    "Source Han Mono SC", "JetBrains Mono", "Cascadia Code", Consolas, "Source Code Pro", monospace;
 }
 
 /* light 主题占位骨架（暂未启用，仅预留选择器层） */

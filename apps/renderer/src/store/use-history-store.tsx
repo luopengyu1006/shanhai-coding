@@ -2,20 +2,20 @@
  * §C+.5 — History store React 适配（同 task / mcp / permission 范式）
  */
 import {
-  type ReactNode,
   createContext,
+  type ReactNode,
   useContext,
   useMemo,
   useRef,
   useSyncExternalStore,
 } from 'react';
+import type { DomainStore } from './create-domain-store.ts';
 import {
   createHistoryStore,
-  initialHistoryState,
   type HistoryAction,
   type HistoryState,
+  initialHistoryState,
 } from './history-store.ts';
-import type { DomainStore } from './create-domain-store.ts';
 
 export type HistoryStore = DomainStore<HistoryState, HistoryAction>;
 
@@ -31,7 +31,9 @@ export function HistoryStoreProvider({ children }: HistoryStoreProviderProps): R
   if (storeRef.current === null) {
     storeRef.current = createHistoryStore();
   }
-  return <HistoryStoreContext.Provider value={storeRef.current}>{children}</HistoryStoreContext.Provider>;
+  return (
+    <HistoryStoreContext.Provider value={storeRef.current}>{children}</HistoryStoreContext.Provider>
+  );
 }
 
 export function useHistoryDispatch(): (action: HistoryAction) => void {

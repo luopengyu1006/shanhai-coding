@@ -5,9 +5,9 @@
  *    投影；actions 仍走 AppProps。
  */
 import { useSyncExternalStore } from 'react';
+import { useTraceStoreHandle } from '../store/use-trace-store.tsx';
 import { useAppContext } from './context.tsx';
 import { requireAppContext } from './require-context.ts';
-import { useTraceStoreHandle } from '../store/use-trace-store.tsx';
 import { selectTrace, type UseTraceResult } from './selectors.ts';
 
 export type { UseTraceResult };

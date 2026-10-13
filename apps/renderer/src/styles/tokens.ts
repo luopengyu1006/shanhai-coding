@@ -74,12 +74,9 @@ export const zIndex = {
 } as const;
 
 export const fontFamily = {
-  serif:
-    '"Source Han Serif SC", "Noto Serif CJK SC", "Songti SC", "STSong", "SimSun", serif',
-  sans:
-    '"Source Han Sans SC", "Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
-  mono:
-    '"Source Han Mono SC", "JetBrains Mono", "Cascadia Code", Consolas, "Source Code Pro", monospace',
+  serif: '"Source Han Serif SC", "Noto Serif CJK SC", "Songti SC", "STSong", "SimSun", serif',
+  sans: '"Source Han Sans SC", "Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
+  mono: '"Source Han Mono SC", "JetBrains Mono", "Cascadia Code", Consolas, "Source Code Pro", monospace',
 } as const;
 
 export type ThemeName = 'dark' | 'light';

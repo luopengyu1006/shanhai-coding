@@ -5,9 +5,9 @@
  *    actions 仍走 AppProps。
  */
 import { useSyncExternalStore } from 'react';
+import { useSkillsStoreHandle } from '../store/use-skills-store.tsx';
 import { useAppContext } from './context.tsx';
 import { requireAppContext } from './require-context.ts';
-import { useSkillsStoreHandle } from '../store/use-skills-store.tsx';
 import { selectSkills, type UseSkillsResult } from './selectors.ts';
 
 export type { UseSkillsResult };

@@ -5,21 +5,15 @@
  *   - selectHistory 双参形态
  */
 import { describe, expect, it } from 'vitest';
-import type { AppProps } from '../main.tsx';
-import { applyStoreToProps } from './store-to-props.ts';
-import {
-  initialHistoryState,
-  historyReducer,
-  type HistoryState,
-} from './history-store.ts';
 import type {
   SessionHistoryItemView,
   SessionHistorySearchResultView,
 } from '../app/session-history.tsx';
+import type { AppProps } from '../main.tsx';
+import { type HistoryState, historyReducer, initialHistoryState } from './history-store.ts';
+import { applyStoreToProps } from './store-to-props.ts';
 
-function makeSession(
-  overrides: Partial<SessionHistoryItemView> = {},
-): SessionHistoryItemView {
+function makeSession(overrides: Partial<SessionHistoryItemView> = {}): SessionHistoryItemView {
   return {
     id: 'sess-1',
     title: 'init',
@@ -52,12 +46,18 @@ describe('historyReducer — list/set / upsertSession / removeSession', () => {
   });
 
   it('upsertSession 新增', () => {
-    const s = historyReducer(initialHistoryState, { type: 'upsertSession', session: makeSession() });
+    const s = historyReducer(initialHistoryState, {
+      type: 'upsertSession',
+      session: makeSession(),
+    });
     expect(s.sessions.length).toBe(1);
   });
 
   it('upsertSession 更新（id 存在）', () => {
-    let s = historyReducer(initialHistoryState, { type: 'list/set', sessions: [makeSession({ title: 'a' })] });
+    let s = historyReducer(initialHistoryState, {
+      type: 'list/set',
+      sessions: [makeSession({ title: 'a' })],
+    });
     s = historyReducer(s, { type: 'upsertSession', session: makeSession({ title: 'b' }) });
     expect(s.sessions.length).toBe(1);
     expect(s.sessions[0]?.title).toBe('b');

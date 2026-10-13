@@ -6,11 +6,12 @@
  *   走 store 投影（store 提供的字段覆盖 AppProps）。actions 仍走 AppProps（caller 注入）。
  * 实现：context + store + selector 薄壳；详见 ./selectors.ts
  */
+
+import { useSyncExternalStore } from 'react';
+import { useSessionStoreHandle } from '../store/use-session-store.tsx';
 import { useAppContext } from './context.tsx';
 import { requireAppContext } from './require-context.ts';
-import { useSessionStoreHandle } from '../store/use-session-store.tsx';
 import { selectSession, type UseSessionResult } from './selectors.ts';
-import { useSyncExternalStore } from 'react';
 
 export type { UseSessionResult };
 

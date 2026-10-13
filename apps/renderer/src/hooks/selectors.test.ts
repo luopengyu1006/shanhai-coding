@@ -1,15 +1,22 @@
+import type { BudgetStatusView, SpanView } from '@shanhai/contracts';
 import { describe, expect, it, vi } from 'vitest';
+import type { McpServerListEntryView, McpToolView } from '../app/mcp-settings-panel.tsx';
+import type { PermissionRuleView } from '../app/permission-rules.tsx';
+import type {
+  SessionHistoryItemView,
+  SessionHistorySearchResultView,
+} from '../app/session-history.tsx';
+import type { SkillCatalogView } from '../app/skills-catalog.tsx';
+import type { ScheduledTaskView, TaskRunView } from '../app/task-panel.tsx';
+import type { SpanDetailView } from '../app/trace.tsx';
 import type { AppProps } from '../main.tsx';
-import { initialSessionState } from '../store/session-store.ts';
-import { initialTaskState, type TaskState } from '../store/task-store.ts';
+import { type DashboardV2State, initialDashboardV2State } from '../store/dashboard-v2-store.ts';
+import { type HistoryState, initialHistoryState } from '../store/history-store.ts';
 import { initialMcpState, type McpState } from '../store/mcp-store.ts';
 import { initialPermissionState, type PermissionState } from '../store/permission-store.ts';
-import { initialHistoryState, type HistoryState } from '../store/history-store.ts';
+import { initialSessionState } from '../store/session-store.ts';
 import { initialSkillsState, type SkillsState } from '../store/skills-store.ts';
-import {
-  initialDashboardV2State,
-  type DashboardV2State,
-} from '../store/dashboard-v2-store.ts';
+import { initialTaskState, type TaskState } from '../store/task-store.ts';
 import { initialTraceState, type TraceState } from '../store/trace-store.ts';
 import {
   selectDashboard,
@@ -22,14 +29,6 @@ import {
   selectTrace,
   selectYoloSnapshotConsentChannel,
 } from './selectors.ts';
-import type { ScheduledTaskView, TaskRunView } from '../app/task-panel.tsx';
-import type { McpServerListEntryView, McpToolView } from '../app/mcp-settings-panel.tsx';
-import type { PermissionRuleView } from '../app/permission-rules.tsx';
-import type { SessionHistoryItemView, SessionHistorySearchResultView } from '../app/session-history.tsx';
-import type { SkillCatalogView } from '../app/skills-catalog.tsx';
-import type { SpanView } from '@shanhai/contracts';
-import type { SpanDetailView } from '../app/trace.tsx';
-import type { BudgetStatusView } from '@shanhai/contracts';
 
 /**
  * 构造一个最小可用的 AppProps 用于 selector 单测；
@@ -402,11 +401,23 @@ describe('hooks/selectors/selectMcp', () => {
 
   it('§C+.3：mcpStore 提供 servers → 覆盖 base', () => {
     const seed: McpServerListEntryView = {
-      config: { id: 'seed', transport: 'stdio', enabled: true, timeoutMs: 30000, autoApprove: false },
+      config: {
+        id: 'seed',
+        transport: 'stdio',
+        enabled: true,
+        timeoutMs: 30000,
+        autoApprove: false,
+      },
       connection: { id: 'seed', status: 'connected', toolCount: 0 },
     };
     const live: McpServerListEntryView = {
-      config: { id: 'live', transport: 'stdio', enabled: true, timeoutMs: 30000, autoApprove: false },
+      config: {
+        id: 'live',
+        transport: 'stdio',
+        enabled: true,
+        timeoutMs: 30000,
+        autoApprove: false,
+      },
       connection: { id: 'live', status: 'connected', toolCount: 0 },
     };
     const p = { ...baseProps(), mcpServers: [seed] } as AppProps;
@@ -499,7 +510,9 @@ describe('hooks/selectors/selectDashboard', () => {
     } as AppProps;
     const r = selectDashboard(p, null);
     expect(r.data.v2?.scope).toBe('today');
-    expect((r.data.v2?.budgetStatus as BudgetStatusView).usedCostUsd).toBe(1.49);
+    const v2 = r.data.v2;
+    if (!v2?.budgetStatus) throw new Error('expected budgetStatus');
+    expect((v2.budgetStatus as BudgetStatusView).usedCostUsd).toBe(1.49);
   });
 
   it('§C+.7：dashboardV2Store 提供 byRole / scope / busy / error → 覆盖 base', () => {

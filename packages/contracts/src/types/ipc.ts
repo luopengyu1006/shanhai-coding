@@ -72,14 +72,16 @@ export interface RendererTraceQueryEvent {
   truncated: boolean;
 }
 
-export type RendererEvent = AgentEvent | (
-  | RendererTaskListEvent
-  | RendererMcpServerListEvent
-  | RendererPermissionRulesListEvent
-  | RendererHistoryListEvent
-  | RendererSkillsCatalogEvent
-  | RendererTraceQueryEvent
-);
+export type RendererEvent =
+  | AgentEvent
+  | (
+      | RendererTaskListEvent
+      | RendererMcpServerListEvent
+      | RendererPermissionRulesListEvent
+      | RendererHistoryListEvent
+      | RendererSkillsCatalogEvent
+      | RendererTraceQueryEvent
+    );
 
 export type RendererEventKind = RendererEvent['kind'];
 

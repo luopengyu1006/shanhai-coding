@@ -4,16 +4,13 @@
  *   - applyStoreToProps trace 域：覆盖 / fallback / 不可变
  *   - selectTrace 双参形态
  */
+
+import type { SpanView } from '@shanhai/contracts';
 import { describe, expect, it } from 'vitest';
+import type { SpanDetailView } from '../app/trace.tsx';
 import type { AppProps } from '../main.tsx';
 import { applyStoreToProps } from './store-to-props.ts';
-import {
-  initialTraceState,
-  traceReducer,
-  type TraceState,
-} from './trace-store.ts';
-import type { SpanView } from '@shanhai/contracts';
-import type { SpanDetailView } from '../app/trace.tsx';
+import { initialTraceState, type TraceState, traceReducer } from './trace-store.ts';
 
 function makeSpan(overrides: Partial<SpanView> = {}): SpanView {
   return {
@@ -180,7 +177,9 @@ describe('applyStoreToProps — trace 域', () => {
 
   it('traceStore 覆盖 selectedSpanId / detail / busy / error', () => {
     const base = makeBaseProps();
-    const d = makeDetail({ span: { ...makeDetail().span!, id: 'live-detail' } });
+    const detailBase = makeDetail();
+    if (!detailBase.span) throw new Error('detail base span null');
+    const d = makeDetail({ span: { ...detailBase.span, id: 'live-detail' } });
     const ts: TraceState = {
       ...initialTraceState,
       runId: 'live',

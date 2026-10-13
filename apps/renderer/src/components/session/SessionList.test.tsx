@@ -10,7 +10,12 @@ describe('components/session/SessionList', () => {
 
   it('渲染所有会话条目', () => {
     const html = renderToStaticMarkup(
-      <SessionList sessions={sessions} activeSessionId="a" onSelect={() => undefined} onCreate={() => undefined} />,
+      <SessionList
+        sessions={sessions}
+        activeSessionId="a"
+        onSelect={() => undefined}
+        onCreate={() => undefined}
+      />,
     );
     expect(html).toContain('A');
     expect(html).toContain('B');
@@ -19,7 +24,12 @@ describe('components/session/SessionList', () => {
 
   it('data-active 跟随 activeSessionId 切换', () => {
     const html = renderToStaticMarkup(
-      <SessionList sessions={sessions} activeSessionId="a" onSelect={() => undefined} onCreate={() => undefined} />,
+      <SessionList
+        sessions={sessions}
+        activeSessionId="a"
+        onSelect={() => undefined}
+        onCreate={() => undefined}
+      />,
     );
     expect(html).toContain('data-active="true" data-session-id="a"');
     expect(html).toContain('data-active="false" data-session-id="b"');

@@ -2,20 +2,20 @@
  * §C+.4 — Permission store React 适配（同 task / mcp 范式）
  */
 import {
-  type ReactNode,
   createContext,
+  type ReactNode,
   useContext,
   useMemo,
   useRef,
   useSyncExternalStore,
 } from 'react';
+import type { DomainStore } from './create-domain-store.ts';
 import {
   createPermissionStore,
   initialPermissionState,
   type PermissionAction,
   type PermissionState,
 } from './permission-store.ts';
-import type { DomainStore } from './create-domain-store.ts';
 
 export type PermissionStore = DomainStore<PermissionState, PermissionAction>;
 
@@ -26,9 +26,7 @@ export interface PermissionStoreProviderProps {
   children: ReactNode;
 }
 
-export function PermissionStoreProvider({
-  children,
-}: PermissionStoreProviderProps): ReactNode {
+export function PermissionStoreProvider({ children }: PermissionStoreProviderProps): ReactNode {
   const storeRef = useRef<PermissionStore | null>(null);
   if (storeRef.current === null) {
     storeRef.current = createPermissionStore();

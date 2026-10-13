@@ -9,8 +9,9 @@
  *
  *   不需要 Electron 进程；fake ipcMain + fake webContents 即可。
  */
-import { describe, expect, it, vi } from 'vitest';
+
 import { IPC_WHITELIST, type IpcRequestEnvelope } from '@shanhai/contracts';
+import { describe, expect, it, vi } from 'vitest';
 import { IpcRouter } from './ipc-router.ts';
 import { webContentsSink } from './webcontents-sink.ts';
 
@@ -73,7 +74,8 @@ describe('B.3.c webContentsSink + IpcRouter 装配集成', () => {
       params: {},
       at: '2026-10-13T10:00:00.000Z',
     };
-    const handler = fakeIpcMain.handlers.get('shanhai.config.get')!;
+    const handler = fakeIpcMain.handlers.get('shanhai.config.get');
+    if (!handler) throw new Error('handler shanhai.config.get not registered');
     const resp = (await handler({}, env)) as {
       ok: boolean;
       channel: string;
@@ -88,7 +90,7 @@ describe('B.3.c webContentsSink + IpcRouter 装配集成', () => {
     expect(resp.error?.code).toBe('E_NOT_IMPLEMENTED');
   });
 
-  it('runtime 事件经 route → webContents.send(\'shanhai.event\', env)', () => {
+  it("runtime 事件经 route → webContents.send('shanhai.event', env)", () => {
     const wc = makeFakeWebContents();
     const router = makeStubRouter(webContentsSink(wc));
     // state-change 类事件（tool.call.completed）不走 bufferText，立即 forward
@@ -104,8 +106,8 @@ describe('B.3.c webContentsSink + IpcRouter 装配集成', () => {
       },
     });
     expect(wc.sent.length).toBe(1);
-    expect(wc.sent[0]!.channel).toBe('shanhai.event');
-    const env = wc.sent[0]!.payload as { sessionId: string; event: { kind: string } };
+    expect(wc.sent[0]?.channel).toBe('shanhai.event');
+    const env = wc.sent[0]?.payload as { sessionId: string; event: { kind: string } };
     expect(env.sessionId).toBe('s1');
     expect(env.event.kind).toBe('tool.call.completed');
   });
@@ -162,7 +164,8 @@ describe('B.3.c webContentsSink + IpcRouter 装配集成', () => {
     const wc = makeFakeWebContents();
     const router = makeStubRouter(webContentsSink(wc));
     router.attachToIpcMain(fakeIpcMain);
-    const handler = fakeIpcMain.handlers.get('shanhai.config.get')!;
+    const handler = fakeIpcMain.handlers.get('shanhai.config.get');
+    if (!handler) throw new Error('handler shanhai.config.get not registered');
     const env1: IpcRequestEnvelope = {
       channel: 'shanhai.config.get' as IpcRequestEnvelope['channel'],
       requestId: 'req-1' as IpcRequestEnvelope['requestId'],

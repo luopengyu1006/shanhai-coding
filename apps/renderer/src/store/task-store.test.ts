@@ -7,15 +7,11 @@
  *   - selectTasks 双参形态
  */
 import { describe, expect, it } from 'vitest';
-import type { AppProps } from '../main.tsx';
-import { applyStoreToProps, projectTools } from './store-to-props.ts';
-import {
-  initialTaskState,
-  taskReducer,
-  type TaskState,
-} from './task-store.ts';
-import { initialSessionState } from './session-store.ts';
 import type { ScheduledTaskView, TaskRunView } from '../app/task-panel.tsx';
+import type { AppProps } from '../main.tsx';
+import { initialSessionState } from './session-store.ts';
+import { applyStoreToProps, projectTools } from './store-to-props.ts';
+import { initialTaskState, type TaskState, taskReducer } from './task-store.ts';
 
 function makeTask(overrides: Partial<ScheduledTaskView> = {}): ScheduledTaskView {
   return {
@@ -80,7 +76,10 @@ describe('taskReducer — list/set / upsert / remove', () => {
   });
 
   it('upsert 更新（id 已存在）', () => {
-    let s = taskReducer(initialTaskState, { type: 'list/set', tasks: [makeTask({ id: 't1', enabled: true })] });
+    let s = taskReducer(initialTaskState, {
+      type: 'list/set',
+      tasks: [makeTask({ id: 't1', enabled: true })],
+    });
     s = taskReducer(s, { type: 'upsert', task: makeTask({ id: 't1', enabled: false }) });
     expect(s.tasks.length).toBe(1);
     expect(s.tasks[0]?.enabled).toBe(false);
@@ -233,7 +232,9 @@ describe('applyStoreToProps — task 域', () => {
 
   it('taskStore + sessionStore 同时传 → 两个域都覆盖', () => {
     const base = makeBaseProps();
-    const session = { ...initialSessionState, busy: true } as Parameters<typeof applyStoreToProps>[1];
+    const session = { ...initialSessionState, busy: true } as Parameters<
+      typeof applyStoreToProps
+    >[1];
     const task: TaskState = { ...initialTaskState, tasks: [makeTask({ id: 'live' })] };
     const merged = applyStoreToProps(base, session, task);
     expect(merged.busy).toBe(true);
@@ -251,7 +252,9 @@ describe('applyStoreToProps — task 域', () => {
 
 describe('projectTools (sanity)', () => {
   it('保留字段', () => {
-    const out = projectTools([{ name: 'x', argsSummary: '{}', status: 'succeeded', isError: false, durationMs: 1 }]);
+    const out = projectTools([
+      { name: 'x', argsSummary: '{}', status: 'succeeded', isError: false, durationMs: 1 },
+    ]);
     expect(out[0]?.durationMs).toBe(1);
   });
 });
