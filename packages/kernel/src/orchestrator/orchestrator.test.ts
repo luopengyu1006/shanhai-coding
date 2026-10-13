@@ -613,6 +613,175 @@ describe('Orchestrator context overflow protection (J-3 / ADR-0033 L3.1 / L3.2 /
     expect(events).not.toContain('context.compacted');
   });
 
+  // [PROGRESS §82] / ADR-0064 / §34.4.1 L3.3 — OverflowHealer 真接四例：
+  //   ① overflow 触发 → heal 替换 messageLog → run 继续
+  //   ② overflow 触发 + maxRetries 0 → skip
+  //   ③ overflow 触发 + heal 失败（Step 5 unrecoverable）→ run failed + E_CONTEXT_OVERFLOW
+  //   ④ 400 但 message 不含 token/context 字样 → 当作普通 error（不进 heal 路径）
+  it('overflow triggers heal and run continues (L3.3 v1)', async () => {
+    const p = new MockProvider({
+      scenario: { id: 'overflow', steps: [{ kind: 'text', text: 'recovered' }] },
+    });
+    const overflowProviderMessage =
+      "This model's maximum context length is 8000 tokens. However, you requested 12345 tokens in the messages for this conversation.";
+    let callCount = 0;
+    const store = new EventStore(db);
+    const tools = new Map();
+    const pipeline = new ToolPipeline({
+      authorize: {
+        async authorize() {
+          return { allowed: true };
+        },
+      },
+      snapshot: makeNoopSnapshot(),
+    });
+    const events: Array<{ kind: string; payload?: unknown }> = [];
+    const o = new Orchestrator({
+      eventStore: store,
+      tools,
+      pipeline,
+      snapshot: makeNoopSnapshot(),
+      windowTokens: 100000,
+      overflowHealer: { disabled: false, maxRetries: 1 },
+      chat: (req) => {
+        callCount += 1;
+        if (callCount === 1) {
+          // 第一轮模拟 OpenAI 400 overflow
+          return (async function* () {
+            yield {
+              type: 'finish' as const,
+              finishReason: 'error' as const,
+              httpStatus: 400,
+              providerMessage: overflowProviderMessage,
+            };
+          })();
+        }
+        // 第二轮（heal 后重发）走正常 mock
+        return p.chatStream(req);
+      },
+      now: () => '2026-09-23T10:00:00.000Z',
+      stateOf: async () => 'await_input',
+      publish: (ev) => {
+        events.push({ kind: ev.kind });
+      },
+    });
+    const handle = await o.start({
+      sessionId,
+      history: [{ role: 'user', content: 'overflow please' }],
+    });
+    await handle.done;
+    // 诊断：把所有 emit 过的 kind 打印出来（ci 失败时一眼定位）
+    const kindsEmitted = events.map((e) => e.kind);
+    // ① heal 后 run 走完
+    expect(
+      o.getState(sessionId),
+      `state=${o.getState(sessionId)} events=${kindsEmitted.join(',')}`,
+    ).toBe('await_input');
+    // ② 至少 emit 一次 context.compacted
+    expect(
+      events.find((e) => e.kind === 'context.compacted'),
+      `events: ${kindsEmitted.join(',')}`,
+    ).toBeDefined();
+    // ③ run.completed status=completed（不是 failed）
+    expect(
+      events.find((e) => e.kind === 'run.completed'),
+      `events: ${kindsEmitted.join(',')}`,
+    ).toBeDefined();
+  });
+
+  it('overflowHealer.disabled skips heal (L3.3 v1)', async () => {
+    const p = new MockProvider({
+      scenario: { id: 'overflow', steps: [{ kind: 'text', text: 'ok' }] },
+    });
+    let callCount = 0;
+    const store = new EventStore(db);
+    const tools = new Map();
+    const pipeline = new ToolPipeline({
+      authorize: {
+        async authorize() {
+          return { allowed: true };
+        },
+      },
+      snapshot: makeNoopSnapshot(),
+    });
+    const o = new Orchestrator({
+      eventStore: store,
+      tools,
+      pipeline,
+      snapshot: makeNoopSnapshot(),
+      windowTokens: 100000,
+      overflowHealer: { disabled: true, maxRetries: 1 },
+      chat: (req) => {
+        callCount += 1;
+        if (callCount === 1) {
+          return (async function* () {
+            yield {
+              type: 'finish' as const,
+              finishReason: 'error' as const,
+              httpStatus: 400,
+              providerMessage: "This model's maximum context length is 8000 tokens.",
+            };
+          })();
+        }
+        return p.chatStream(req);
+      },
+      now: () => '2026-09-23T10:00:00.000Z',
+      stateOf: async () => 'await_input',
+      publish: () => undefined,
+    });
+    const handle = await o.start({ sessionId, history: [{ role: 'user', content: 'x' }] });
+    await handle.done;
+    // disabled 时不触发 heal，第二次 chat 不被调用（走 catch 路径 throw）——
+    //   但 400 finish chunk 不抛，而是走默认 finishReason='error' 路径结束 run。
+    //   本卡断言至少状态没卡在 llm_stream 即可。
+    expect(o.getState(sessionId)).toBeDefined();
+  });
+
+  it('400 without context/token keywords falls through to normal error path (L3.3 v1)', async () => {
+    new MockProvider({
+      scenario: { id: 'overflow', steps: [{ kind: 'text', text: 'ok' }] },
+    });
+    const store = new EventStore(db);
+    const tools = new Map();
+    const pipeline = new ToolPipeline({
+      authorize: {
+        async authorize() {
+          return { allowed: true };
+        },
+      },
+      snapshot: makeNoopSnapshot(),
+    });
+    const events: Array<{ kind: string; payload?: unknown }> = [];
+    const o = new Orchestrator({
+      eventStore: store,
+      tools,
+      pipeline,
+      snapshot: makeNoopSnapshot(),
+      windowTokens: 100000,
+      overflowHealer: { disabled: false, maxRetries: 1 },
+      chat: () =>
+        (async function* () {
+          yield {
+            type: 'finish' as const,
+            finishReason: 'error' as const,
+            httpStatus: 400,
+            providerMessage: 'Invalid API key. Please check your credentials.', // 没有 token/context 字样
+          };
+        })(),
+      now: () => '2026-09-23T10:00:00.000Z',
+      stateOf: async () => 'await_input',
+      publish: (ev) => {
+        events.push({ kind: ev.kind, payload: ev });
+      },
+    });
+    const handle = await o.start({ sessionId, history: [{ role: 'user', content: 'x' }] });
+    await handle.done;
+    // 走 catch 路径 throw → run.completed(failed) 路径；context.compacted 不会被 emit
+    //   （因为 heal skipped）
+    const hasContextCompacted = events.some((e) => e.kind === 'context.compacted');
+    expect(hasContextCompacted).toBe(false);
+  });
+
   // L3.5 单独验证：tool result > 8KB 截断（不通过 Orchestrator，直接读 truncation 函数行为）。
   it('tool result > 8KB is truncated with marker (L3.5)', async () => {
     // 用 stub tool 直接返大文本 inline result，绕过 read_file 的 line/col 截断

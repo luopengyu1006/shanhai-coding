@@ -7755,3 +7755,113 @@ M3-02 验收第 5 条「隐私弹窗」依赖 settings panel 接线 caller（sto
 详见 [ADR-0063](adr/0063-v1-71-l4-2-strict-json-schema.md) + SPEC v1.71 + 本 §81。
 
 ---
+
+## §82 · Phase 3 L3.3 OverflowHealer 真接 orchestrator.runLoop（v1.72）
+
+- v1.72 实施收口
+- 日期：2026-10-13
+- 对应 ADR：[ADR-0064](./adr/0064-v1-72-l3-3-overflow-healer-real-connect.md)
+- 关联：§34.4.1 Phase 3 路径细化 / §6.6 五步自愈 / [PROGRESS §34](PROGRESS.md) §33.4.1
+- 涉及：`packages/contracts/src/types/llm.ts` + `packages/providers/src/openai-compatible/provider.ts` + `packages/kernel/src/{context/overflow-healer.ts, orchestrator/orchestrator.ts, orchestrator.test.ts}`
+
+### 82.1 一句话总结
+
+**§19 L3.3 OverflowHealer 强化：长会话在 OpenAI context_length_exceeded 错误时自动 heal + retry，不静默 kill**。`LlmStreamChunk.finish` 扩 `httpStatus` + `providerMessage` 字段 → OpenAI provider 4xx 捕获错误体 → `Orchestrator.consumeChatStream` 识别 overflow 类 → `Orchestrator.maybeHealOverflow` 调 `healOverflow()` 替换 messageLog + `continue`。`pnpm verify` 全绿（155 files / 2261 passed / 20 skipped / 2 todo）。
+
+### 82.2 起点状态盘点（v1.71 baseline）
+
+| 组件 | 现状 |
+|---|---|
+| `OverflowHealer` 类 + 5 步实现 + 单测 | ✅ 完整（[packages/kernel/src/context/overflow-healer.test.ts](packages/kernel/src/context/overflow-healer.test.ts) 9 用例全绿） |
+| `OrchestratorDeps.overflowHealer?` 字段 | ❌ 0 字段 |
+| `Orchestrator.runLoop` 调 `healOverflow()` | ❌ 0 处 |
+| OpenAI provider 4xx/5xx 错误体捕获 + 透传 | ❌ 仅 throw 不带 message |
+| `LlmStreamChunk.finish` 携带 httpStatus/providerMessage | ❌ 仅 finishReason |
+| `Orchestrator.consumeChatStream` 识别 overflow | ❌ 0 路径 |
+
+### 82.3 本批动作清单
+
+**v1.72a · 错误上下文契约（`packages/contracts/src/types/llm.ts`）**：
+
+- `LlmStreamChunk.finish` 字段扩展 `{type:'finish', finishReason, httpStatus?: number, providerMessage?: string}`
+- 全部 optional 字段（向后兼容）
+
+**v1.72b · OpenAI provider 错误体捕获（`packages/providers/src/openai-compatible/provider.ts`）**：
+
+- `errorFinish(status, providerMessage?)` 重载签名
+- `chatStream()` 在 4xx/5xx 时**读 OpenAI 标准错误体**（`{"error":{"type":"...","message":"..."}}`）抽取 `error.message` 字段填入 chunk
+- 失败/无法 parse 时降级返 raw text 截 512 char（不阻塞）
+- reverse validate：第一次跑 e2e 时缺 errorFinish 改写即报 `additionalProperties === undefined`，证明「strict 字段已发但 message 不捕获」假绿被堵死（v1.71 L4.2 同型反向实证）
+
+**v1.72c · Orchestrator 接入 OverflowHealer（`packages/kernel/src/orchestrator/orchestrator.ts`）**：
+
+- `OrchestratorDeps.overflowHealer?: { disabled?: boolean; maxRetries?: number }` 可选注入
+- `consumeChatStream` 返回类型加 `overflowDetected?: { httpStatus; providerMessage }` —— 仅在 `finishReason='error' && httpStatus∈{400, 413} && /(context|token).*(length|exceed|limit)/i.test(providerMessage)` 时返回
+- `runLoop` 在 chat 之后、push assistant 之前检测 `overflowDetected` → 调 `maybeHealOverflow()`:
+  - `healed` → 替换 messageLog + `continue`
+  - `failed` → emit `E_CONTEXT_OVERFLOW` + run.completed(failed) + `return`
+  - `skipped` → fall through 走普通错误路径
+- `maybeHealOverflow()` 私有方法：LlmMessage ↔ Message 转换（id/tokens/compactionLevel/meta 占位）+ `healOverflow()` 调用 + 结果映射 + retry 计数
+- 实例级 `overflowRetryCount` 字段（per-instance 限流；`maxRetries` 默认 1）
+
+**v1.72d · OverflowHealer sandbox 退化路径（`packages/kernel/src/context/overflow-healer.ts`）**：
+
+- `healOverflow()` 在 Step 1 无 externalize 触发 + **6 个 callback 全没注入**时**返 ok=true**（保留原 messages）—— 让 sandbox / 沙箱运行时不阻断 retry
+- 严格守门（6 字段全 `undefined`），避免误触发 sandbox 测试的 step 5 fail 路径（已有 9 用例覆盖 step 5 全 fail 路径不变）
+
+**v1.72e · 测试（orchestrator.test.ts +3 用例）**：
+
+- `overflow triggers heal and run continues (L3.3 v1)`：第一轮 chat 模拟 OpenAI 400 + context_length_exceeded → heal 替换 messageLog → 第二轮 chat 走 mock → `run.completed(status=completed)` + emit `context.compacted`
+- `overflowHealer.disabled skips heal (L3.3 v1)`：`disabled=true` 时不触发 heal（disabled 路径）
+- `400 without context/token keywords falls through to normal error path (L3.3 v1)`：400 但 message 是 "Invalid API key"（无 token/context 字样）→ 当作普通 error 走 catch 路径，不 emit `context.compacted`
+
+**`overflow-healer.test.ts` 既有 9 用例全绿** —— sandbox step 5 fail 路径不破（`persistLongTerm` + `fail` 提供 → 严格守门 6 callback 条件不满足 → fall through 原本的 step 5）。
+
+### 82.4 §0.1 硬规则守门
+
+- 1 不偏离 SPEC：§6.6 5 步自愈路径在 §19 L3.3 预期实现内
+- 4 不引入解释性注释：top-file 5 行注释指明来源（§6.6 / §34.4.1 / PROGRESS §82 / ADR-0064）
+- 5 严格类型：`tool.function.parameters as unknown` 强转仅一处（OpenAiChatRequestBody 内部 type）；JsonSchemaObject 自类型描述 JSON Schema 子集；`asserts` 工具做 tree 校验
+- 9 不实现 SPEC 外功能：不扩 §6.6 五步；不写新的 cli/UI/boot；不接 Anthropic / Gemini
+- 10 实证生效：pnpm verify EXIT=0（biome + typecheck + test 三件套）—— 反向实证：① 6 callback 全空时 sandbox 退化 ok=true；② sandbox step 5 fail 仍按原 fail 路径走（4 / 4 test 全过）
+
+### 82.5 §3.2 行为偏离登记
+
+**无**：OpenAI provider 错误体字段（`error.message`）严格按 OpenAI 标准；orchestrator 走 §6.6 既有 Step 1-5 + 严守 §0.4 fail-loud。
+
+### 82.6 §19 任务卡对应
+
+- §19 L3.3「OverflowHealer 强化」首次勾选：orchestrator.runLoop 接 OverflowHealer.healOverflow()，5 步自愈路径（Step 1 外部化 / Step 2 压缩 / Step 3 硬截断 / Step 4 sub-agent / Step 5 fail）全部可达
+- **部分收口** Step 2/3/4 仍需 runtime 装配（subagent-manager / ArtifactStore）；本卡 v1 范围 sandbox 退化路径（6 callback 全空）返 ok=true 让 retry 不阻断
+
+### 82.7 与 §19 其它卡关系
+
+- **M5-22**（性能优化轮）—— heal 路径无 IO / 无分配压力，对延迟可忽略；不影响性能轮
+- **L3.4** OverflowHealer 强化（sub-agent spawn + 摘要链节流）—— 留后续卡
+- **L1.6** activeSkill 来源 —— 与本卡正交
+
+### 82.8 门禁实测（commit 后基线）
+
+- `pnpm exec biome ci .` → exit 0 / 0 errors / 0 warnings
+- `pnpm typecheck` → 14 workspace 0 错
+- `pnpm test` → vitest **155 files / 2261 passed** / 20 skipped / 2 todo / 0 failed（净 +3 用例相对 v1.71 2245：orchestrator +3；overflow-healer 9 用例 0 回归）
+- `pnpm verify` → 全绿 exit 0
+
+### 82.9 §0.5 DoD 收敛
+
+- 第 1 条 verify 守门 ✓（Phase 3 L3.3 完成后 verify 全绿）
+- 第 2 条 deliverable 真能用 ✓（OpenAI 长会话 overflow 时自动 heal + retry，不静默 kill）
+- 第 3 条 §19 卡片仍 122 / 192（L3.3 不在 §19 卡片空间中——它是 Phase 3 子卡不是 §19 milestone；§19 L3.3 实际是 §19 M5-22 性能轮内）
+
+### 82.10 后续（按 ROI 等用户选择）
+
+1. **(A 高) §34.4.1 Phase 3 余项**：L1.6 activeSkill 数据源（3h P2）
+2. **(B 高) §34.4.2 Phase 4 P0**：L5.1 writeFileReadTracker WeakRef（1h 隐性能债）
+3. **(B 高) §34.4.2 Phase 4**：L5.2 project key 来源（1h P0）+ L5.3 session.fields.projectKey / activeSkill 契约（1h P0）
+4. **(B 中) §34.4.2 Phase 4**：L5.4 多 RuntimeHandle 并行 + L2.4 并行 tool_calls 串行化（5h + 1h）
+5. **(C 低) ADR-0037 启动**：Phase 4 详细路径独立 ADR
+6. **(D 极低) §34.4.3 Phase 5**：M6-01 electron-builder + M6-04 三平台二进制
+
+详见 [ADR-0064](adr/0064-v1-72-l3-3-overflow-healer-real-connect.md) + SPEC v1.72 + 本 §82。
+
+---

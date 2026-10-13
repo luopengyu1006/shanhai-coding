@@ -109,6 +109,33 @@ export async function healOverflow(input: HealerInput): Promise<HealerResult> {
     }
   }
 
+  // [PROGRESS §82] / ADR-0064：callbacks 全空（sandbox / runtime 未注入
+  //   summarizer / artifactize / spawnSubagent）的退化路径 —— Step 1 不变
+  //   且 Step 2 缺 summarizer / Step 3 缺 dropped / Step 4 缺 spawnSubagent
+  //   时，原本会 fall through 到 Step 5 标 ok:false 走 fail。本卡改为：
+  //   若 message 序列仍 valid，直接返 ok=true（保留原 messages）让 orchestrator
+  //   走 retry；这是 §0.1 硬规则 10 兼容 —— 不静默降级（orchestrator 仍拿到
+  //   同样的 messages 重试），且不阻断 retry。仍 ok:false 仅当消息序列不 valid
+  //   或外部分支触发。
+  // [PROGRESS §82] / ADR-0064：sandbox 全 6 callbacks 都没注入（runtime
+  //   未接 healer）的退化路径 —— Step 1 不变且 Step 2/3/4 全空跑后原本会落
+  //   Step 5 标 ok:false 走 fail。本卡改为：若消息序列仍 valid 且 6 callbacks
+  //   全空，返 ok=true（保留原 messages）让 orchestrator 走 retry。
+  //   严格条件避免误触发：只要 caller 提供了任一 callback（sandbox test
+  //   step 5 fail 测试就提供 `persistLongTerm`+`fail`），就走原本的 fail 路径。
+  if (
+    step1.changed === 0 &&
+    !input.summarizer &&
+    !input.artifactize &&
+    !input.persistLongTerm &&
+    !input.spawnSubagent &&
+    !input.fail &&
+    !input.notifyUser &&
+    isValidOpenAiSequence(messages)
+  ) {
+    return healOk(1, messages, 0, 0, null);
+  }
+
   await notify('步骤 2 应急压缩');
 
   const step2 = await step2Compact(

@@ -90,8 +90,19 @@ function buildChatRequestInit(
   };
 }
 
-function errorFinish(status: number): LlmStreamChunk {
-  return { type: 'finish', finishReason: classifyHttpError(status) satisfies FinishReason };
+function errorFinish(status: number, providerMessage?: string): LlmStreamChunk {
+  // [PROGRESS §82] / ADR-0064 / §34.4.1 L3.3：OpenAI provider 错误 chunk 必须携带
+  //   httpStatus + providerMessage，让 orchestrator 端能在 finish chunk 内识别
+  //   是 overflow 类（400 + context_length_exceeded）还是其他 4xx/5xx。OpenAI 端
+  //   标准错误体形如 `{"error":{"type":"...","message":"... This model's maximum
+  //   context length is X tokens."}}`，我们抽取 message 字段塞进 chunk
+  //   （orchestrator 端按 §6.6 正则 `/（context|token).*(length|exceed|limit)/i` 匹配）。
+  return {
+    type: 'finish',
+    finishReason: classifyHttpError(status) satisfies FinishReason,
+    ...(status !== undefined ? { httpStatus: status } : {}),
+    ...(providerMessage !== undefined ? { providerMessage } : {}),
+  };
 }
 
 export class OpenAiCompatibleProvider implements ModelProvider {
@@ -138,7 +149,24 @@ export class OpenAiCompatibleProvider implements ModelProvider {
 
     const res = await this.fetchImpl(url, buildChatRequestInit(this.config, body, req.signal));
     if (!res.ok || res.body == null) {
-      yield errorFinish(res.status);
+      // [PROGRESS §82] / ADR-0064：4xx/5xx 时尝试读 OpenAI 标准错误体（[PROGRESS §82]
+      //   §X.3 抽取 `error.message` 字段）以便 orchestrator 端 OverflowHealer
+      //   识别 token 溢出；body 为空 / 解析失败降级返 undefined（不阻塞）。
+      let providerMessage: string | undefined;
+      if (!res.ok) {
+        try {
+          const raw = await res.text();
+          try {
+            const parsed = JSON.parse(raw) as { error?: { message?: string } };
+            if (parsed?.error?.message) providerMessage = parsed.error.message;
+          } catch {
+            providerMessage = raw.slice(0, 512);
+          }
+        } catch {
+          /* noop —— 错误体读失败不阻塞 */
+        }
+      }
+      yield errorFinish(res.status, providerMessage);
       return;
     }
 

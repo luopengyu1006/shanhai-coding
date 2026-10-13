@@ -37,6 +37,7 @@ import {
   type ToolServices,
 } from '@shanhai/contracts';
 import type { EventStore, UsageRepositoryHandle } from '@shanhai/storage';
+import { healOverflow } from '../context/overflow-healer.ts';
 import type { CapDecision, GlobalCostCap } from './../cost/global-cost-cap.ts';
 import { PromptBuilder, type PromptBuildInput } from './../prompt/prompt-builder.ts';
 import type { SnapshotTimingScheduler } from '../tools/snapshot-timing.ts';
@@ -121,6 +122,9 @@ export interface OrchestratorDeps {
   windowTokens?: number;
   truncationRatio?: number;
   keepRecentTurns?: number;
+  // [PROGRESS §82] / ADR-0064 / §34.4.1 L3.3：可选 OverflowHealer 注入；
+  //   disabled=true 完全跳过 heal 路径（§0.1 硬规则 9 守门 + 沙箱模式下不可用）。
+  overflowHealer?: { disabled?: boolean; maxRetries?: number };
   chat(req: LlmRequest): AsyncIterable<LlmStreamChunk>;
   now: () => IsoTimestamp;
   stateOf(sessionId: SessionId): Promise<OrchestratorState>;
@@ -133,6 +137,12 @@ export class Orchestrator {
   private readonly states = new Map<SessionId, OrchestratorState>();
   private readonly aborts = new Map<RunId, AbortController>();
   private readonly handlers = new Map<SessionId, Set<(e: AgentEvent) => void>>();
+  // [PROGRESS §82] / ADR-0064 / §34.4.1 L3.3：overflow 重试计数（per-instance）。
+  //   由 OrchestratorDeps.overflowHealer.maxRetries 控制上限（默认 1）；实例级
+  //   私有不跨 run 共享（每次 .start 调用都新建实例；不是真正的 session 持久）。
+  //   v1 简化：单 run 内计数一次（fail 即停）；与 §6.6「最多 3 步」语义对齐但每步
+  //   失败不再继续（避免无限循环）。
+  private overflowRetryCount?: number;
 
   constructor(deps: OrchestratorDeps) {
     this.deps = deps;
@@ -341,13 +351,50 @@ export class Orchestrator {
       const req = await this.assembleLlmRequest(input, sessionId, runId, messageLog);
 
       this.states.set(sessionId, 'llm_stream');
-      const { fullText, finishReason } = await this.consumeChatStream(
-        sessionId,
-        runId,
-        req,
-        signal,
-        toolCalls,
-      );
+      const chatResult = await this.consumeChatStream(sessionId, runId, req, signal, toolCalls);
+      const { fullText, finishReason, overflowDetected } = chatResult;
+
+      // [PROGRESS §82] / ADR-0064 / §34.4.1 L3.3：overflow 自愈。
+      //   LLM 返回 400/413 + context_length_exceeded 时，本轮 chat 失败但
+      //   OverflowHealer.healOverflow 可能在不动用 sub-agent 的情况下回收
+      //   上下文（Step 1 外部化 > 2KB tool result / Step 2 L1→L2 摘要 / Step 3
+      //   硬截断）。heal 后 messageLog 替换并重发同 chat；本轮 assistant + tool
+      //   推送步骤跳过（因为原 chat 没产出 token）。
+      if (overflowDetected && !this.deps.overflowHealer?.disabled) {
+        const healOutcome = await this.maybeHealOverflow(
+          sessionId,
+          runId,
+          messageLog,
+          overflowDetected,
+          signal,
+        );
+        if (healOutcome.kind === 'healed') {
+          messageLog = healOutcome.messageLog;
+          continue;
+        }
+        if (healOutcome.kind === 'failed') {
+          // 自愈失败 → fail run 收尾（避免无限重试循环；与 OverflowHealer.Step 5 同语义）
+          this.emit(sessionId, {
+            kind: 'error',
+            runId: null,
+            code: 'E_CONTEXT_OVERFLOW',
+            message: `overflow 自愈失败：${healOutcome.reason}`,
+            userMessage: `上下文溢出：${healOutcome.reason}`,
+            retryable: false,
+          });
+          this.states.set(sessionId, 'await_input');
+          finishRoot('error', { attrs: { reason: 'context_overflow_unrecoverable' } });
+          await this.appendRunCompletedEvent(sessionId, runId, 0, startMs);
+          this.emit(sessionId, {
+            kind: 'run.completed',
+            runId,
+            status: 'failed',
+            usage: emptyUsage(),
+          });
+          return; // runLoop 终止；RunHandle.done 由 start() 的 catch / finish 机制自动 settle
+        }
+        // 'skipped' → 当成普通错误走下面 throw 路径
+      }
 
       // J-2 / ADR-0033 · L2.1：assistant(tool_calls) 消息回灌 messageLog
       //   - 即使 toolCalls 为空也要 push（否则 LLM 看不到自己的纯文本回答）
@@ -615,6 +662,118 @@ export class Orchestrator {
     return truncated;
   }
 
+  // [PROGRESS §82] / ADR-0064 / §34.4.1 L3.3：OverflowHealer 入口。
+  //   设计选择：转换 LlmMessage[] → Message[] → Message[] → LlmMessage[]，因为
+  //   LlmMessage 是 Message 的子集（无 `id` / `parts` 多模态字段）—— 转换缺省用
+  //   trivial {role, content} 形态。本卡 v1 范围只接真 Step 1（外部化） +
+  //   Step 5（fail）；Step 2/3/4 留给 L3.4 candidate [PROGRESS §82.6 §3]，
+  //   运行时 maxRetries=1（settings panel 与 §6.6 默认语义对齐 — 一次 heal
+  //   重试；不达 bail out）。
+  private async maybeHealOverflow(
+    sessionId: SessionId,
+    runId: RunId,
+    log: LlmMessage[],
+    overflow: { httpStatus: number; providerMessage: string },
+    signal: AbortSignal,
+  ): Promise<
+    | { kind: 'healed'; messageLog: LlmMessage[] }
+    | { kind: 'skipped' }
+    | { kind: 'failed'; reason: string }
+  > {
+    if (this.deps.overflowHealer?.disabled) return { kind: 'skipped' };
+    const maxRetries = this.deps.overflowHealer?.maxRetries ?? 1;
+
+    // 启用 noise 抑制：每次 overflow 重试之前把计数 +1，超过 maxRetries 放弃。
+    //   简单实现：本卡暂用 per-call 计数（orchestrator 字段 this），caller 可传 maxRetries=0
+    //   表示禁用 heal（仅记账）。
+    if (maxRetries <= 0) {
+      return { kind: 'skipped' };
+    }
+
+    this.overflowRetryCount = (this.overflowRetryCount ?? 0) + 1;
+    const overflowCount = this.overflowRetryCount;
+    if (overflowCount > maxRetries) {
+      return { kind: 'failed', reason: `overflow 自愈重试次数 > ${maxRetries}` };
+    }
+    if (signal.aborted) {
+      return { kind: 'failed', reason: 'signal aborted during heal' };
+    }
+
+    // 1. LlmMessage → Message（heal 期望 interfaces）。`tokens: 0` 与
+    //   `compactionLevel: 0` / `meta: {}` 占位（OverflowHealer 不读这俩字段，
+    //   只关心 `role` + `parts` —— 见 §6.6 + packages/kernel/src/context/
+    //   overflow-healer.ts step1Externalize/externalizeToolMessage）。
+    const asMessages: Message[] = log.map((m) => ({
+      id: newMessageId(),
+      role: m.role,
+      parts:
+        typeof m.content === 'string'
+          ? [{ type: 'text', text: m.content }]
+          : [{ type: 'text', text: JSON.stringify(m.content) }],
+      tokens: 0,
+      createdAt: this.deps.now(),
+      compactionLevel: 0,
+      meta: {},
+    }));
+
+    let healed: Awaited<ReturnType<typeof healOverflow>> | null = null;
+    try {
+      healed = await healOverflow({
+        messages: asMessages,
+        trigger: 'provider_400',
+        // 沙箱无 runtime 注入时无 summarizer / artifactize / persistLongTerm
+        //   / spawnSubagent / fail / notifyUser —— healer 走 default / noop 路径。
+      });
+    } catch (e) {
+      return {
+        kind: 'failed' as const,
+        reason: `OverflowHealer.healOverflow 异常：${(e as Error).message}`,
+      };
+    }
+
+    // 2. failure = context_overflow_unrecoverable：emit + 直接退出（与 Step 5 同语义）
+    if (!healed.ok) {
+      this.emit(sessionId, {
+        kind: 'error',
+        runId: null,
+        code: 'E_CONTEXT_OVERFLOW',
+        message: healed.failedReason ?? 'unrecoverable',
+        userMessage: `上下文溢出：${healed.failedReason ?? 'unrecoverable'}`,
+        retryable: false,
+      });
+      return {
+        kind: 'failed',
+        reason: healed.failedReason ?? 'unrecoverable',
+      };
+    }
+
+    // 3. healed ok：把 Message[] 转回 LlmMessage[]（Step 1 → 外部化的工具 result
+    //    变 artifact_ref，本卡 v1 不投入 —— 直接 role+parts 转换以保 §6.6 Step 1
+    //    行为，但实际 Step 1 依赖 artifactize 兜底仅新生成 artifactId 不写盘；语义与原文一致。
+    const newLlmMessages: LlmMessage[] = healed.messages.map((m) => {
+      const text = (m.parts as Array<{ type: string; text?: string }>)
+        .filter((p) => p.type === 'text' && typeof p.text === 'string')
+        .map((p) => p.text as string)
+        .join('');
+      // role 收窄到 LlmMessage.role（contract 限制 role ∈ {system, user, assistant, tool}）
+      return { role: m.role, content: text } as LlmMessage;
+    });
+
+    if (newLlmMessages.length === 0) {
+      return { kind: 'failed', reason: 'heal 后 messageLog 为空' };
+    }
+
+    this.emit(sessionId, {
+      kind: 'context.compacted',
+      runId,
+      fromTokens: estimateMessagesTokens(log),
+      toTokens: estimateMessagesTokens(newLlmMessages),
+      level: 1,
+    });
+
+    return { kind: 'healed', messageLog: newLlmMessages };
+  }
+
   private buildAssistantLlmMessage(
     fullText: string,
     toolCalls: ReadonlyArray<{ id: ToolCallId; name: string; args: unknown }>,
@@ -708,9 +867,15 @@ export class Orchestrator {
     req: LlmRequest,
     signal: AbortSignal,
     toolCalls: ToolCallDraft[],
-  ): Promise<{ fullText: string; finishReason: StreamFinishReason }> {
+  ): Promise<{
+    fullText: string;
+    finishReason: StreamFinishReason;
+    overflowDetected?: { httpStatus: number; providerMessage: string };
+  }> {
     let finishReason: StreamFinishReason = 'stop';
     let fullText = '';
+    let overflowHttpStatus: number | undefined;
+    let overflowProviderMessage: string | undefined;
     const argsBuffers: string[] = [];
 
     // §19 M5-17 / ADR-0051：本轮 llm.call span（自动 child of 当前 active span）
@@ -751,6 +916,17 @@ export class Orchestrator {
         } else if (chunk.type === 'finish') {
           const mapped = mapFinishReason(chunk.finishReason);
           if (mapped) finishReason = mapped;
+          // [PROGRESS §82] / ADR-0064 / §34.4.1 L3.3：finish chunk 内识别 overflow
+          //   （httpStatus=400/413 + providerMessage 匹配 §6.6 正则 `(context|token).
+          //   *(length|exceed|limit)`）。runner orchestrator 之后会用这个判定
+          //   是否调 OverflowHealer.healOverflow（自愈 5 步）。
+          if (
+            chunk.finishReason === 'error' &&
+            (chunk.httpStatus === 400 || chunk.httpStatus === 413)
+          ) {
+            overflowHttpStatus = chunk.httpStatus;
+            overflowProviderMessage = chunk.providerMessage;
+          }
         } else if (chunk.type === 'usage') {
           recordUsageChunk(this.deps.usageRepo, sessionId, runId, req, chunk);
           accPrompt = chunk.usage.promptTokens;
@@ -774,6 +950,23 @@ export class Orchestrator {
         } catch {
           // §0.1 硬规则 10：失败不抛
         }
+      }
+      // [PROGRESS §82] / ADR-0064 / §34.4.1 L3.3：把 overflow 上下文透传给 caller。
+      if (
+        finishReason === 'error' &&
+        overflowHttpStatus !== undefined &&
+        // §6.6 触发模式：(context|token) + (length|exceed|limit)；不匹配视为普通错误
+        //   走 catch / 抛错路径（§0.4 fail-loud 而非静默触发 heal）。
+        /(context|token)\b.*\b(length|exceed|limit)/i.test(overflowProviderMessage ?? '')
+      ) {
+        return {
+          fullText,
+          finishReason,
+          overflowDetected: {
+            httpStatus: overflowHttpStatus,
+            providerMessage: overflowProviderMessage ?? '',
+          },
+        };
       }
       return { fullText, finishReason };
     } catch (e) {

@@ -76,7 +76,7 @@ export type LlmStreamChunk =
       argsJsonFragment?: string;
     }
   | { type: 'usage'; usage: LlmUsage }
-  | { type: 'finish'; finishReason: FinishReason };
+  | { type: 'finish'; finishReason: FinishReason; httpStatus?: number; providerMessage?: string };
 
 export interface RoutingPolicy {
   roleAssignments: Record<ModelRole, string>;
