@@ -321,6 +321,13 @@ function createEventCollector(format: 'text' | 'json' | 'ndjson' | 'yaml') {
       }
       if (m?.toolCalls) toolCalls += m.toolCalls.length;
     },
+    // §17.2 / §19 M5-04：tool.call.completed 必发（executeTools 收尾时 broadcast），
+    //   用它兜底 count——非规范 provider 的 message.completed 可能漏带 toolCalls 字段
+    //   （eg. agnes-ai 流式 message 只含 text parts，不回灌 assistant 完整 tool_calls 数组）。
+    'tool.call.completed': (data) => {
+      const tc = (data as { toolCallId?: unknown; result?: unknown }) ?? {};
+      if (tc.toolCallId) toolCalls += 1;
+    },
     'run.completed': (data) => {
       const status = (data as { status?: string })?.status;
       if (status !== undefined) finishReason = status;

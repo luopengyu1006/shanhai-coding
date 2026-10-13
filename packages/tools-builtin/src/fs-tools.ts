@@ -328,7 +328,12 @@ export const listDirTool: Tool<ListDirInput, ListDirOutput> = {
     const depth = input.depth ?? 1;
     const ignore = new Set(input.ignore ?? ['node_modules', 'dist', '.git']);
     const entries: ListDirOutput['entries'] = [];
-    walkDir(abs, depth, ignore, entries, 0);
+    // §filesystem §list_dir：depth=N 严格表示「列到第 N 层目录内容」。
+    //   - depth=1: 只列 root 直接子项
+    //   - depth=2: root 子项 + 它们的 1 层子目录
+    //   之前实现是 depth=N 实际返回 N+1 层（root + N 层递归），与 LLM 直觉不符。
+    //   改为：先列当层所有 entry，然后仅当 curDepth < depth 时才递归。
+    walkDir(abs, depth, ignore, entries, 1);
     return ok({ entries });
   },
 };
@@ -338,9 +343,9 @@ function walkDir(
   maxDepth: number,
   ignore: Set<string>,
   out: ListDirOutput['entries'],
-  depth: number,
+  curDepth: number,
 ): void {
-  if (depth > maxDepth) return;
+  if (curDepth > maxDepth) return;
   let entries: import('node:fs').Dirent[];
   try {
     entries = readdirSync(p, { withFileTypes: true });
@@ -353,7 +358,9 @@ function walkDir(
     try {
       const st = statSync(full);
       out.push({ path: full, type: e.isDirectory() ? 'dir' : 'file', size: st.size });
-      if (e.isDirectory() && depth < maxDepth) walkDir(full, maxDepth, ignore, out, depth + 1);
+      if (e.isDirectory() && curDepth < maxDepth) {
+        walkDir(full, maxDepth, ignore, out, curDepth + 1);
+      }
     } catch {
       // skip
     }

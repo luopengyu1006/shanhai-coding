@@ -1046,7 +1046,7 @@ export class Orchestrator {
           },
         };
       }
-      return { fullText, finishReason };
+      return { fullText, finishReason: resolveEffectiveFinishReason(finishReason, toolCalls) };
     } catch (e) {
       // 异常路径也要 end span
       if (llmSpan) {
@@ -1319,7 +1319,15 @@ export class Orchestrator {
     //   - inline 路径：返回 payload.text
     //   - externalized 路径：返回 summary + preview（避免把超大 artifact 全文塞 LLM）
     //   - failed/denied：返回错误消息，让模型下一轮知道该工具这次没成功（OpenAI
-    //     / Anthropic 都建议把工具失败回灌 LLM，便于自行调整）
+    //     / Anthropic 都建议把工具失败回灌 LLM，便于自行调整；不要静默吞错——这会让
+    //     LLM 反复盲调同一工具浪费 token，也违反 §0.4 fail-loud）。
+    if (out.status !== 'ok') {
+      const errInfo = out.error;
+      const status = out.status === 'denied' ? 'denied' : 'failed';
+      const code = errInfo?.code ?? 'E_TOOL_FAILED';
+      const message = errInfo?.message ?? 'unknown error';
+      return `[tool ${status}] ${code}: ${message}`;
+    }
     if (payload.kind === 'inline') {
       // J-3 / ADR-0033 §2 L3.5：工具结果 > 8KB 截断 + 注脚。
       //   避免巨型 read_file / grep 结果占满上下文窗口。
@@ -1407,8 +1415,99 @@ function parseToolArgs(raw: string): unknown {
   try {
     return JSON.parse(text) as unknown;
   } catch {
+    // 非规范 provider 兜底：从嵌套串里抽出最外层完整 JSON 对象
+    const extracted = tryExtractOutermostJsonObject(text);
+    if (extracted !== null) return extracted;
     return { __raw: text };
   }
+}
+
+// §5.2 / R03 + 非规范 provider 兜底：
+//   标准 OpenAI 协议下 argsJsonFragment 是「增量」拼接（如 `{"a` + `":1` + `}` = `{"a":1}`）。
+//   但部分非规范 provider（eg. agnes-ai / minmax 在 tool_call 模式）每片都重发
+//   累积值，导致拼接后是嵌套串（`{"a":1{"a":1, "b":2{"a":1, "b":2, "c":3}`），不是合法 JSON。
+//   兜底：标准 JSON.parse 失败时，从累积串里抽出「最外层完整 JSON 对象」
+//   （用栈式扫描匹配配对花括号），作为 args。抽不出才回退到 {__raw} 让工具 validate
+//   报错，避免静默丢参数。
+/** @internal 仅供单测断言；不要从 kernel 包外调用。 */
+export function tryExtractOutermostJsonObject(raw: string): unknown | null {
+  // 非规范 provider（eg. agnes-ai / minmax）的 argsJsonFragment 流是嵌套串，
+  //   简单按配对扫描找不到 depth=0。兜底：每次遇到 `}` 时，**任意 pop 一个未配对 `{`**
+  //   （贪婪）形成一个候选 substring 试 JSON.parse，记录所有成功 parse 过的
+  //   [start, end] 区间，最后取「最长且 end 最大的成功 parse 区间」——
+  //   这通常是完整 JSON 对象（其他候选是嵌套片段中间）。
+  const candidates = collectBraceCandidates(raw);
+  return pickLongestParseable(candidates, raw);
+}
+
+type BraceScanState = { inString: boolean; escaped: boolean };
+type BraceScanAction =
+  | 'skip'
+  | 'open-string'
+  | 'close-string'
+  | 'open-brace'
+  | 'close-brace'
+  | 'escape';
+
+function classifyChar(ch: string, state: BraceScanState): BraceScanAction {
+  if (state.escaped) return 'skip';
+  if (ch === '\\') return 'escape';
+  if (state.inString) return ch === '"' ? 'close-string' : 'skip';
+  if (ch === '"') return 'open-string';
+  if (ch === '{') return 'open-brace';
+  if (ch === '}') return 'close-brace';
+  return 'skip';
+}
+
+function collectBraceCandidates(raw: string): Array<{ start: number; end: number }> {
+  const openPositions: number[] = [];
+  const candidates: Array<{ start: number; end: number }> = [];
+  const state: BraceScanState = { inString: false, escaped: false };
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i] ?? '';
+    const action = classifyChar(ch, state);
+    switch (action) {
+      case 'skip':
+        continue;
+      case 'escape':
+        state.escaped = true;
+        continue;
+      case 'open-string':
+        state.inString = true;
+        continue;
+      case 'close-string':
+        state.inString = false;
+        continue;
+      case 'open-brace':
+        openPositions.push(i);
+        continue;
+      case 'close-brace': {
+        const startIdx = openPositions.pop();
+        if (startIdx !== undefined) candidates.push({ start: startIdx, end: i });
+        continue;
+      }
+    }
+  }
+  return candidates;
+}
+
+function pickLongestParseable(
+  candidates: Array<{ start: number; end: number }>,
+  raw: string,
+): unknown | null {
+  let best: { value: unknown; len: number } | null = null;
+  for (const c of candidates) {
+    const candidate = raw.slice(c.start, c.end + 1);
+    try {
+      const parsed = JSON.parse(candidate) as unknown;
+      if (best === null || c.end > best.len) {
+        best = { value: parsed, len: c.end };
+      }
+    } catch {
+      // 候选不合法，跳过
+    }
+  }
+  return best?.value ?? null;
 }
 
 type ToolCallDraft = { id: ToolCallId; name: string; args: unknown };
@@ -1419,6 +1518,26 @@ type PipelineRunOutput = Awaited<ReturnType<ToolPipeline['run']>>;
 
 // §5.2 / R03：流式 tool_calls 分片按 index 归并——id/name 通常只在首片出现，
 //   args 以 JSON 片段逐片到达，需先拼接再解析
+
+// 非规范 OpenAI 兼容网关的兜底：有些网关在 tool_call 模式下不发 finish chunk
+//   （finishReason 保持 consumeChatStream 内部默认的 'stop'），但 toolCalls 数组
+//   已经按 SSE delta 累积完毕。此时 runLoop 会把这条 run 当作「纯文本 stop」完成，
+//   工具被无声丢弃——对调用方是 §0.4 fail-loud 反面。
+//   修正：当 finishReason 为 'stop' 且 toolCalls 非空时，把它升级为 'tool_calls'，
+//   让 runLoop 进入 executeTools 路径。'stop' 是本地默认而非 provider 显式声明
+//   （finish chunk 内含 finish_reason="tool_calls" 时会通过 mapFinishReason 覆盖），
+//   所以这个升级是「发现 tool call 累积 → 重新归类」而非「覆盖 provider 声明」，
+//   不会与规范网关的 stop 语义冲突（规范 stop 场景下 toolCalls.length === 0）。
+/** @internal 仅供单测断言；不要从 kernel 包外调用。 */
+export function resolveEffectiveFinishReason(
+  rawFinishReason: StreamFinishReason,
+  toolCalls: ReadonlyArray<{ id: ToolCallId; name: string; args: unknown }>,
+): StreamFinishReason {
+  if (rawFinishReason === 'stop' && toolCalls.length > 0) {
+    return 'tool_calls';
+  }
+  return rawFinishReason;
+}
 function applyToolCallDelta(
   chunk: Extract<LlmStreamChunk, { type: 'tool_call_delta' }>,
   toolCalls: ToolCallDraft[],
