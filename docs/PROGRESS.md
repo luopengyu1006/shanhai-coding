@@ -7588,3 +7588,170 @@ v1.67 baseline §19 M4-04 卡片完全空白：
 详见 [docs/adr/0062-v1-69-m4-04-management-ui.md](adr/0062-v1-69-m4-04-management-ui.md) + SPEC v1.69。
 
 ---
+
+## §80 · v1.70 M3-02 SPEC 漂移修复（QQ-0003 / ADR-0014 教训六次命中）
+
+- v1.70 doc commit
+- 日期：2026-10-13
+- 关联：[ADR-0014](adr/0014-checklist-semantics-and-stub-annotations.md)（QQ-0003）/ [PROGRESS §77](PROGRESS.md)（v1.67 PRIVACY dialog 落地但 SPEC 卡片滞 `[ ]`）
+- 涉及：`SPEC.md` 单文件
+
+### 80.1 一句话总结
+
+承接 v1.69 commit `f91651d`（M4-04 MCP 管理 UI）+ v1.68 commit `5954093`（卫卡）合入后，`PROGRESS §77.6 §3「M3-02 完全勾选」+ §79.5「M4-04 145 / 192」已落地但 `SPEC §19` `M3-02` 卡片仍 `[ ]` — QQ-0003 / ADR-0014 教训六次命中累积（与 v1.48 M5-06 / v1.49 M5-07 / v1.56 M3-03+M5-20 同型）。本批纯 doc commit 把卡片同步、§21.4 变更行追平 v1.65-v1.70 + 卡片卡级 v1.70 注记。
+
+### 80.2 实施
+
+①`SPEC.md` §19 M3-02 卡片 `[ ]` → `[x]` + 卡级 v1.70 注记（QQ-0003 / ADR-0014 教训六次命中记录）；②SPEC 顶部版本号 v1.67 → v1.70（与 11 张卡片勾选 + 2 张卫卡合并的累计递增）；③§21.4 变更行追加 v1.58 / v1.59 / v1.60 / v1.61 / v1.62 / v1.63 / v1.64 / v1.65 / v1.66 / v1.67 / v1.68 / v1.69 / v1.70 共 13 行（追平 2026-10-11~13 三日间累积；与 v1.55 历史脚注同型纪律「补作已发生 commit 的 SPEC 同步」）；④`pnpm verify` 全绿（biome 0 errors / 0 warnings / typecheck 14 包 0 错 / vitest 154 files / 2245 passed / 0 failed）—— 仅 SPEC.md 单文件改动。
+
+### 80.3 §0.1 硬规则守门
+
+- 硬规则 1 不得偏离 SPEC：未改 §3.5 / §16 / §19 任何行为契约；本批仅在 §19 卡片 `[ ] → [x]` + §21.4 补变更行 + 卡级注记三处同步
+- 硬规则 4 不引入解释性注释：所有改动是 §19 行级注记（属 ADR 引用）与 §21.4 表格行
+- 硬规则 9 不实现 SPEC 外功能：纯 doc commit
+- 硬规则 10 实证生效：pnpm verify EXIT=0（biome + typecheck + test 三件套）
+
+### 80.4 §0.5 DoD 收敛
+
+- 第 1 条 verify 守门 ✓
+- 第 2 条 deliverable 真能用 ✓（v1.70 不涉及交付变化）
+- 第 3 条 §19 卡片 121 → 122（仅 M3-02 一卡勾选；26 张仍待勾选：M4-07/08/12-20 共 11 张 + M6-02~16 共 15 张）
+
+### 80.5 与 §19 其它卡关系
+
+M3-02 验收第 5 条「隐私弹窗」依赖 settings panel 接线 caller（store / preload），这留后续卡（与 §5.6 / §15.5 隐私断言无冲突）。
+
+详见 commit `f5d2927` + [SPEC v1.70 §21.4](SPEC.md) + §19 M3-02 卡级 v1.70 注记。
+
+---
+
+## §81 · Phase 3 L4.2 OpenAI `strict: true` JSON Schema 对齐（v1.71）
+
+- v1.71 实施收口
+- 日期：2026-10-13
+- 对应 ADR：[ADR-0063](./adr/0063-v1-71-l4-2-strict-json-schema.md)
+- 关联：§34.4.1 Phase 3 路径细化 / [ADR-0033](0033-j-line-phase-2-completion.md) / [PROGRESS §34](PROGRESS.md)
+- 涉及：`packages/providers/src/openai-compatible/{provider.ts, sse.ts, strict-schema.ts}` + `packages/providers/src/openai-compatible/{strict-schema.test.ts, e2e.test.ts}`
+
+### 81.1 一句话总结
+
+**§19 M3-04「语义检索命中同义实现」/`M5-21` Eval 严格化的 L4.2 strictJsonSchema 第一档接真**：`OpenAiCompatibleProvider.defaultCapabilities.strictJsonSchema` 默认 `true` + schema 适配层（`convertToolSchemaForOpenAiStrict`）+ `buildOpenAiChatBody` 直接套用适配产出 `body.tools[i].function.strict: true` + 全 schema 字段满足 OpenAI 严格模式规范（additionalProperties:false + required 全列 + 嵌套递归）；`pnpm verify` 全绿（155 files / 2258 passed / 20 skipped / 2 todo）。
+
+### 81.2 起点状态盘点（v1.70 baseline）
+
+| 组件 | 现状 |
+|---|---|
+| `OpenAiCompatibleProvider.defaultCapabilities().strictJsonSchema` | `false`（硬编码） |
+| `buildOpenAiChatBody` 中 `tools[i].function` | 仅填 `name / description / parameters`；**无 `strict` 字段** |
+| 工具 schema 来源 | `packages/tools-builtin/src/{fs-tools,memory-tools,...}.ts` 用简化 JSON Schema（无 `additionalProperties` / `required` 全列） |
+| §5.5 关于 strict 模式的工具 schema 适配 | **零**（既无 adapter 函数也无 schema 校验层） |
+
+### 81.3 本批动作清单
+
+**v1.71a · Schema 适配层（`packages/providers/src/openai-compatible/strict-schema.ts` NEW ~250 行）**：
+
+- `convertToolSchemaForOpenAiStrict(tool: LlmToolSchema) → { type:'function', function:{ name, description, strict: true, parameters: ObjectSchema } }` —— 递归遍历：
+  - `object` 节点：补 `additionalProperties: false` + `required` 全列（含嵌套）+ `$schema: 'https://json-schema.org/draft/2020-12/schema'`
+  - `array` 节点：递归 `items` 节点；缺 items 退化 `anyOf` 五基本类型（OpenAI strict 不接受空 items）
+  - primitive（`string` / `number` / `integer` / `boolean` / `enum`）：保留；缺 `type` / `enum` / `const` 任一抛 `ToolSchemaIncompatibleError`
+  - 循环引用：visited 集合守门，检测到抛 `ToolSchemaIncompatibleError`
+- 错误显式 class `ToolSchemaIncompatibleError extends Error`（code='E_TOOL_SCHEMA_INCOMPATIBLE', retryable=false, userMessage="..."）—— §0.4 不静默退化；QQ-0006(b) 教训应用
+- 导出 `validateOpenAIStrictToolSchema` —— 树根断言 `strict === true && parameters.type === 'object' && additionalProperties === false && Array.isArray(required)`；给 caller 复用
+
+**v1.71b · OpenAI provider 接真（`packages/providers/src/openai-compatible/{provider.ts, sse.ts}`）**：
+
+- `defaultCapabilities().strictJsonSchema`: `false` → **`true`**（gpt-4o+ / gpt-4-turbo-2024-04-09+ / gpt-3.5-turbo-0125+ 都原生支持）
+- `OpenAiChatRequestBody.tools[].function` 加 `strict?: boolean` 字段
+- `buildOpenAiChatBody` 改 `body.tools = r.tools.map(t => convertToolSchemaForOpenAiStrict(t))` —— 走 adaptor，自动补全 `strict: true` 与所有 schema 字段；不再让 caller 直传原始 schema
+
+**v1.71c · 测试（`strict-schema.test.ts` NEW 12 用例 + `e2e.test.ts` +2 用例）**：
+
+- `strict-schema.test.ts`（`packages/providers/src/openai-compatible/`）：12 用例全绿
+  - 基础 object required 全列 + additionalProperties:false + $schema
+  - 嵌套 object 递归满足 strict
+  - array items 递归 strict 兼容
+  - enum 保留
+  - integer 单独字段保留
+  - 缺 parameters → 抛 ToolSchemaIncompatibleError
+  - parameters 是 array → 抛
+  - 缺 type / enum / const → 抛
+  - 循环引用 → 抛
+  - validateOpenAIStrictToolSchema strict:false 直抛
+  - array 缺 items 退化 anyOf 五基本类型
+  - 多 required 自动补全
+- `e2e.test.ts` +2 cases：
+  - `tools?.[0]?.function.strict === true` 实证
+  - 极简 schema `{type: 'object'}` 经适配后能产 `additionalProperties:false + required:[]`
+
+### 81.4 §0.1 硬规则守门
+
+- 1 不偏离 SPEC：§5.5 `ModelCapabilities.strictJsonSchema` 字段已声明，本卡实现层；§34.4.1 L4.2 卡片预期实现与本卡一致
+- 4 不引入解释性注释：top-file 5 行注释指明来源（SPEC §5.5 / §34.4.1 / PROGRESS §81 / ADR-0063）
+- 5 严格类型：`tool.function.parameters as unknown` 强转仅一处（OpenAiChatRequestBody 内部 type）；用 `JsonSchemaObject` 自类型描述 JSON Schema 子集；`asserts` 工具做 tree 校验
+- 9 不实现 SPEC 外功能：不扩 `§5.5` 字段、不改 §3.5 依赖、不写新的 cli/UI/boot
+- 10 实证生效：pnpm verify EXIT=0；biome ci 0 errors / 0 warnings；typecheck 14 包 0 错；strict-schema 12 + e2e 2 + 全部 154 files / 2245 → 155 / 2258（净 +13 用例 + 1 文件）
+
+### 81.5 与 §3.2 / §0.4 不静默退化
+
+- `convertToolSchemaForOpenAiStrict` 失败 → 抛 `ToolSchemaIncompatibleError`（QQ-0006(b) 教训）
+- OpenAI provider `chatStream` 内部不吞错：错误沿 §0.4 fail-loud 透传到 `runLoop`
+- caller（kernel / orchestrator）行为：L4.x 未接 `LLMRequest.strictJsonSchema` 字段读取 —— caller 后续卡（L4.4 / Phase 3 余）从 LlmRequest.tools / ModelCapabilities.strictJsonSchema 推断；**v1 范围仅限 provider 层**
+
+### 81.6 §19 / Phase 3 整体收敛
+
+| Phase 3 卡 | 状态 | 说明 |
+|---|---|---|
+| **L6.1** 真 LLM Eval fixture + baseline | ✅ v1.31 PR-B `7fc735a` | §19 M5-21 已勾 |
+| **L4.2** strictJsonSchema 接真 | ✅ **本批 v1.71** | provider 层 strict + adapter 完整 |
+| **L4.3** 多 provider strict 变体 | ⛔ 取消 | §34.4.1 L4.3 用户明确不做 |
+| **L3.3 / L3.4** OverflowHealer 强化 | ⚠️ 未做 | P1 |
+| **L1.6** activeSkill 来源 | ⚠️ 未做 | P2 |
+
+→ Phase 3 完成 2 项（含本批 L4.2）；剩 P1 L3.3/3.4 + P2 L1.6 三项。
+
+### 81.7 关键设计选择
+
+- **§0.1 hard rule 9 最小面**：单卡做窄；只接 OpenAI strict；不扩 §5.5 字段定义；不写新的 cli/UI/boot
+- **§3.2 cross-package 分层**：strict-schema 只在 `providers` 包内，不外扩 contracts 接口；`LlmToolSchema.parameters: unknown` 声明保持，sanitization 在 provider 层做
+- **§0.4 fail-loud**：复杂 schema（`anyOf` mixed-type / `$ref`）直接抛 `ToolSchemaIncompatibleError`，不让 caller 静默走 fallback（QQ-0006(b) 教训）
+- **§0.10 守门**：循环引用 / 缺 type / 缺 parameters / 缺 items 全部硬抛（不兜底）
+
+### 81.8 §19 任务卡对应
+
+- §19 M3-04 验收「语义检索命中同义实现」**部分收口**：strict schema 让 LLM tool_calls 100% 严格符合 — recall 质量仍需 M6-04 ONNX + §19 M3-04 实证双条件同时满足（[PROGRESS §71 ADR-0057](PROGRESS.md) §3.2 L4.x 收窄边界）
+- §19 M5-21 Eval 严格化推进：L6.1 已勾，本批加 strict 适配让 baseline 比对的工具调用层一致可比
+
+### 81.9 §3.2 行为偏离登记
+
+**无**：OpenAI 兼容代表行为严格按 OpenAI 官方 [Structured outputs](https://platform.openai.com/docs/guides/structured-outputs) 8 条强制约束 — 没有任何字段自定义或字段省略。
+
+### 81.10 与 §19 其它卡的关系
+
+- **M4-13**（9 个 browser 工具 + http_request）—— 浏览器工具 schema 走 Zod，未来 M4-13 推进时必须经过 `convertToolSchemaForOpenAiStrict` 适配（mcp tool 走 SDK）
+- **M5-22**（性能优化轮）—— schema sanitization 是轻量纯函数（无 IO / 无分配压力），对延迟可忽略；不影响性能轮
+- **§34.4.2 Phase 4**（L5.1 writeFileReadTracker WeakRef 等）—— 与本卡正交
+
+### 81.11 门禁实测（commit 后基线）
+
+- `pnpm exec biome ci .` → exit 0 / 0 errors / 0 warnings
+- `pnpm typecheck` → 14 workspace 0 错
+- `pnpm test` → vitest **155 files / 2258 passed** / 20 skipped / 2 todo / 0 failed（净 +14 用例 + 1 文件相对 v1.70 2245）
+- `pnpm verify` → 全绿 exit 0
+
+### 81.12 §0.5 DoD 收敛
+
+- 第 1 条 verify 守门 ✓（Phase 3 L4.2 完成后 verify 全绿）
+- 第 2 条 deliverable 真能用 ✓（OpenAI provider 真发 `strict: true` + 完整 schema，OpenAI 端不再返回 schema-conformance 错误）
+- 第 3 条 §19 卡片仍 122 / 192（L4.2 不在 §19 卡片空间中——它是 Phase 3 子卡不是 §19 milestone）
+
+### 81.13 后续（按 ROI 等用户选择）
+
+1. **(A 高) §34.4.1 Phase 3 余项**：L3.3 / L3.4 OverflowHealer 强化 + L1/L2 compaction trigger（4h P1）；L1.6 activeSkill 数据源（3h P2）—— Phase 3 收尾
+2. **(B 高) §34.4.2 Phase 4 P0**：L5.1 writeFileReadTracker WeakRef（1h 隐性能债）
+3. **(B 中) §34.4.2 Phase 4**：L5.4 多 RuntimeHandle 并行 + L2.4 并行 tool_calls 串行化（5h + 1h）
+4. **(C 低) ADR-0037 启动**：Phase 4 详细路径独立 ADR
+5. **(D 极低) §34.4.3 Phase 5**：M6-01 electron-builder + M6-04 三平台二进制
+
+详见 [ADR-0063](adr/0063-v1-71-l4-2-strict-json-schema.md) + SPEC v1.71 + 本 §81。
+
+---

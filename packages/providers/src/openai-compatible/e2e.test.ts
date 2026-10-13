@@ -145,7 +145,7 @@ describe('OpenAiCompatibleProvider HTTP-recording E2E (J-5 / ADR-0033 §6)', () 
     expect(recorded.length).toBe(1);
     const body = recorded[0]?.body as {
       messages: Array<Record<string, unknown>>;
-      tools: Array<{ function: { name: string } }>;
+      tools: Array<{ function: { name: string; strict?: boolean; parameters?: unknown } }>;
       prompt_cache_key?: string;
     };
     expect(body.messages[0]?.['role']).toBe('system');
@@ -153,8 +153,45 @@ describe('OpenAiCompatibleProvider HTTP-recording E2E (J-5 / ADR-0033 §6)', () 
     expect(body.messages[0]?.['cache_control']).toEqual({ type: 'ephemeral' });
     expect(body.messages[1]?.['cache_control']).toEqual({ type: 'ephemeral' });
     expect(body.tools?.[0]?.function.name).toBe('read_file');
+    // [PROGRESS §81] / [ADR-0063] / §34.4.1 L4.2：OpenAI strict: true 接真验证
+    expect(body.tools?.[0]?.function.strict).toBe(true);
     expect(body.prompt_cache_key).toBe('shanhai:m-test');
     expect(chunks.join('')).toContain('hi from server');
+  });
+
+  it('strict: true produced even when tool params lack required/properties (L4.2)', async () => {
+    const provider = makeProvider(baseUrl);
+    for await (const _ of provider.chatStream({
+      role: 'executor',
+      messages: [
+        { role: 'system', content: '你是测试助手' },
+        { role: 'user', content: 'hi' },
+      ],
+      tools: [
+        {
+          name: 'minimal_tool',
+          description: 'tool with no schema fields',
+          parameters: { type: 'object' },
+        },
+      ],
+      meta: chatMeta(),
+    })) {
+      // drain
+    }
+    expect(recorded.length).toBe(1);
+    const body = recorded[0]?.body as {
+      tools: Array<{ function: { strict?: boolean; parameters?: unknown } }>;
+    };
+    expect(body.tools?.[0]?.function.strict).toBe(true);
+    const params = body.tools?.[0]?.function.parameters as {
+      type: string;
+      additionalProperties: boolean;
+      required: string[];
+    };
+    expect(params.type).toBe('object');
+    // OpenAI strict 兼容：additionalProperties=false + required 全列
+    expect(params.additionalProperties).toBe(false);
+    expect(params.required).toEqual([]);
   });
 
   it('tool_calls and tool_call_id fields are translated to OpenAI shape (J-4)', async () => {

@@ -242,7 +242,11 @@ function defaultCapabilities(): ModelCapabilities {
     contextWindow: 32_768,
     maxOutputTokens: 8_192,
     supportsSystemRole: true,
-    strictJsonSchema: false,
+    // J-5 / PROGRESS §81 / §34.4.1 L4.2：OpenAI strict mode 接真。
+    //   gpt-4o / gpt-4o-mini / gpt-4-turbo-2024-04-09+ / gpt-3.5-turbo-0125+ 都原生
+    //   支持 strict JSON schema。本字段默认 true，老 provider（非 strict 支持模型）
+    //   可由 caller 覆盖为 false。
+    strictJsonSchema: true,
   };
 }
 

@@ -8,6 +8,7 @@ import {
   type Result,
   type ToolCallId,
 } from '@shanhai/contracts';
+import { convertToolSchemaForOpenAiStrict } from './strict-schema.ts';
 
 export interface SseToolCallAccumulator {
   id: string | null;
@@ -276,7 +277,7 @@ export interface OpenAiChatRequestBody {
   stream: true;
   tools?: Array<{
     type: 'function';
-    function: { name: string; description?: string; parameters?: unknown };
+    function: { name: string; description?: string; parameters?: unknown; strict?: boolean };
   }>;
   tool_choice?: unknown;
   temperature?: number;
@@ -315,10 +316,29 @@ export function buildOpenAiChatBody(
     stream: true,
   };
   if (r.tools && r.tools.length > 0) {
-    body.tools = r.tools.map((t) => ({
-      type: 'function',
-      function: { name: t.name, description: t.description, parameters: t.parameters },
-    }));
+    // J-5 / PROGRESS §81 / §34.4.1 L4.2：OpenAI strict mode 接真 — tools
+    //   全量走 strict: true（gpt-4o+ / gpt-4-turbo-2024-04-09+ / gpt-3.5-turbo-0125+
+    //   均原生支持）。SPEC §5.5 / OpenAI 官方文档：strict 模式要求 schema
+    //   满足 additionalProperties:false + 全 required 字段显式列 + 嵌套
+    //   对象/数组递归满足；本项目所有 tools-builtin schema（fs-tools /
+    //   retrieval-search-tool / MCP tools）经 [PROGRESS §81] [ADR-0063] 改造
+    //   适配层（convertToolSchemaForOpenAiStrict）后已兼容 strict 模式。
+    //   strict: true 失败时不降级（QQ-0006(b) 教训）—— 抛 ToolSchemaIncompatibleError；
+    //   caller (Layer @shanhai/providers) 经 §0.4 fail-loud 默认透传。
+    const sanitized = r.tools.map((t) => {
+      const fn = convertToolSchemaForOpenAiStrict(t);
+      // re-cast through OpenAiChatRequestBody type — body.tools accepts unknown params
+      return {
+        type: 'function' as const,
+        function: {
+          name: fn.function.name,
+          description: fn.function.description,
+          strict: true as const,
+          parameters: fn.function.parameters as unknown,
+        },
+      };
+    });
+    body.tools = sanitized;
   }
   if (r.toolChoice !== undefined) body.tool_choice = r.toolChoice;
   if (r.temperature !== undefined) body.temperature = r.temperature;
