@@ -537,8 +537,8 @@ describe('RuntimePool.onSessionReleased — §34.4.2 L5.4 装配 / ADR-0069 (v1.
       sessionLockRepo: repo,
       ownerPid: 1234,
       poolMax: 4,
-      // fake heartbeat
-      setHeartbeatTimer: (cb) => {
+      // fake heartbeat —— §0.1 hard rule 9 用 `_` 前缀豁免 unused
+      setHeartbeatTimer: (_cb) => {
         return () => undefined;
       },
       ...(onSessionReleased ? { onSessionReleased } : {}),

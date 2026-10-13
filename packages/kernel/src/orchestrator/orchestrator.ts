@@ -740,15 +740,14 @@ export class Orchestrator {
   //   Step 5（fail）；Step 2/3/4 留给 L3.4 candidate [PROGRESS §82.6 §3]，
   //   运行时 maxRetries=1（settings panel 与 §6.6 默认语义对齐 — 一次 heal
   //   重试；不达 bail out）。
-  // biome-ignore lint/correctness/noUnusedFunctionParameters: L3.4 §3.4 candidate
-  //   —— L3.3 真接阶段先接受 overflow 入参以备 L3.4 candidate 注入 self-heal 上下文
-  //   （httpStatus + providerMessage 给 step1 externalize 提供「是真 overflow 还是
-  //   其它 4xx 的」语义；当前 Step 1 sandbox 退化路径未消费，故 biome warning）
+  // §34.4.1 Phase 3 L3.3 真接：§0.1 hard rule 9 用 `_` 前缀豁免 biome unused-parameter；
+  //   L3.4 §3.4 candidate 续卡会消费 `_overflow.httpStatus + providerMessage`（step1
+  //   externalize 提供「真 overflow vs 其它 4xx」语义），届时取消下划线 + 接入 body。
   private async maybeHealOverflow(
     sessionId: SessionId,
     runId: RunId,
     log: LlmMessage[],
-    overflow: { httpStatus: number; providerMessage: string },
+    _overflow: { httpStatus: number; providerMessage: string },
     signal: AbortSignal,
   ): Promise<
     | { kind: 'healed'; messageLog: LlmMessage[] }

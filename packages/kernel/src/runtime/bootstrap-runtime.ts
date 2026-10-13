@@ -395,16 +395,17 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
 
   // M3-12.2：完整装配 MemoryService（MemoryStore + MarkdownWriter + WorkingMemoryService）
   //   拆出 helper 以让主函数 cognitive complexity ≤ 15
-  const { memoryService, memoryServiceHandle, workingMemoryHandle, workingRepo } =
-    buildMemoryHandles(db, opts.dataDir);
+  const { memoryService, memoryServiceHandle, workingMemoryHandle } = buildMemoryHandles(
+    db,
+    opts.dataDir,
+  );
 
   // A-3 / ADR-0024：把 @shanhai/kernel 的 WorkingMemoryService 包成 contracts 同步接口
   //   WorkingMemoryServiceHandle。工具层只消费 contracts 接口（todo_writeTool /
   //   scratchpadWriteTool 经 ctx.services.working 拿到此 handle）；runtime 装配时把
   //   kernel 工作记忆四组件中的两个（S scratchpad + T todo）暴露为 replaceTodos /
   //   upsertScratchpad —— FileTouchSet / OpenQuestions 由 kernel 内部维护，工具不直接调用。
-  //   拆出 buildMemoryHandles helper（已含 workingRepo + 两个 handle）。
-  void workingMemoryHandle;
+  //   拆出 buildMemoryHandles helper（含两个 handle；workingRepo 在 helper 内构造）。
 
   // M5-15.1：构造 Guard（§11.2 权限决策 + YOLO 完整流程 + 不可豁免项）
   //   YOLO 三要素：风险清单（understoodRisks[]）+ 路径（workspaceRoot）+ TTL（expiresAt）
@@ -538,7 +539,7 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
     stateOf: async () => 'await_input',
     publish: createDebugPublish(),
     // J-1 / ADR-0033 · L0.4：assembleContext 闭包从 sessionRepo / toolRegistry /
-    //   memoryService / workingRepo 收集真数据喂 PromptBuilder；
+    //   memoryService 收集真数据喂 PromptBuilder；
     //   L1.1：projectKnowledge 已实装（AGENTS.md + .shanhai/rules/*.md + package.json）。
     //   L1.3：memories 由 memoryService.recall(last user prompt[:200]) 喂入
     //   L1.5：workingMemory 由 snapshotWorkingMemory + renderWorkingMemoryForInjection 喂入
@@ -548,7 +549,6 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
       sessionRepo,
       toolRegistry,
       memoryService,
-      workingRepo,
       workspaceRoot,
       stageDetector,
       loopGuard,
@@ -1394,7 +1394,6 @@ function buildAssembleContext(opts: {
   sessionRepo: SessionRepository;
   toolRegistry: ToolRegistry;
   memoryService: MemoryService;
-  workingRepo: WorkingMemoryRepository;
   workspaceRoot: string;
   stageDetector: StageDetector;
   loopGuard: LoopGuard;
@@ -1402,27 +1401,19 @@ function buildAssembleContext(opts: {
   skillClassifier?: import('../prompt/skill-classifier.ts').SkillClassifierLike;
   skillClassifierConfig?: import('../prompt/skill-classifier.ts').ClassifierConfig;
 }): AssembleContextFn {
-  // L1.5 workingMemory 真实装配：snapshotWorkingMemory + renderWorkingMemoryForInjection
+  // 形参 opts 解构后函数体内直接用（去掉真未用 field）
   const {
     memoryService,
     sessionRepo,
     toolRegistry,
     workspaceRoot,
-    workingRepo,
     stageDetector,
     loopGuard,
     skillClassifier,
     skillClassifierConfig,
   } = opts;
-  void workingRepo; // L1.5 待定（render path 仅需 memoryService.snapshotWorkingMemory）
   return async (input, _session) => {
-    // 注：assembleContext 内部未读 _session（已通过 sessionRepo.getById 取真 session），
-    //   留形参以满足 Orchestrator.assembleLlmRequest 调用契约
-    void _session;
-    void sessionRepo;
-    void toolRegistry;
-    void workspaceRoot;
-    void _session;
+    // _session 留给 Orchestrator.assembleLlmRequest 调用契约（biome `_` 前缀豁免）
     // J-1 / ADR-0033 · L0.4：从 sessionRepo 拿真 session（兜底：拿不到时
     //   用 stub Session 保证 Orchestrator.assembleLlmRequest 不抛）
     const session: Session =

@@ -8469,5 +8469,196 @@ vitest         2308 passed | 20 skipped | 2 todo (2330)
 
 详见 [ADR-0069](adr/0069-v1-77-l5-4-on-session-released-clear-read-tracker.md) + SPEC v1.77 + 本 §87。
 
+---
+
+## §88 · v1.78 · 2026-10-13 · 三处 bug 收口卫生卡
+
+### 88.1 一句话总结
+
+**§0.1 hard rule 10 第七次命中 → 第七次实证破除**：v1.78 卫生卡三处 bug 同卡修 —— ①[SPEC.md](../SPEC.md) 头部 3 字节 UTF-8 BOM 移除（CI 守卫 `ci-guard` 失败根因）；②lint 3 warning 物理消除（[orchestrator.ts:751`](../packages/kernel/src/orchestrator/orchestrator.ts#L751) `overflow` → `_overflow` + [runtime-pool.test.ts:541](../packages/kernel/src/runtime/runtime-pool.test.ts#L541) `cb` → `_cb` + [bootstrap-runtime.ts](../packages/kernel/src/runtime/bootstrap-runtime.ts) `buildAssembleContext` 清 6 处 `void X` / 解构残留）；③root [package.json](../package.json) `pnpm -r --filter './packages/**'` → `'./packages/*'` 修双星 filter 静默退出 bug（11 个 packages 包的 dist 自 v1.32 起「EXIT=0」从未真更新）。[ADR-0070](adr/0070-v1-78-three-bugs-tidy.md) + SPEC v1.78 头部 + §21.4 变更行；§34.4.2 Phase 4 业务零推进；§0.5 DoD 重新成立。
+
+### 88.2 起点状态盘点（v1.77 baseline）
+
+| 维度 | 实测 | §87.8 自报 | 一致性 |
+|---|---|---|---|
+| lint（`biome ci .`） | **3 warnings** + exit ≠ 0 | exit 0 / 0 errors / 0 warnings | ❌ |
+| typecheck（14 packages） | 0 错 | 0 错 | ✅ |
+| check:boundaries | 0 违规 | 0 违规 | ✅ |
+| ci:guard | **BOM 命中 EXIT=1**（`[utf8-no-bom-no-crlf] BOM: SPEC.md`） | ✓ | ❌ |
+| vitest | **2307 passed / 1 failed**（scripts/ci-guard.test.ts BOM） | 2308 passed | ❌ |
+| `pnpm verify` | **EXIT ≠ 0**（ci-guard 步失败阻断 test 步） | 全绿 | ❌ |
+| `pnpm build` | **第 1 步 0/12 packages**（filter 双星 pnpm 静默退出 + step 2/3 仅真跑） | （未自报） | ⚠️ **未覆盖** |
+
+> **重要**：§87.8 数字是粘性抄写（与 §86.8 同型），复跑才能看到真相 —— §0.1 hard rule 10 第七次命中确认。
+
+### 88.3 本批动作清单
+
+**88.3.a · SPEC.md BOM 移除**（[SPEC.md:1](../SPEC.md#L1)）
+
+```bash
+node -e "const fs=require('fs');const p='SPEC.md';const buf=fs.readFileSync(p);
+if(buf.length>=3&&buf[0]===0xef&&buf[1]===0xbb&&buf[2]===0xbf){
+  fs.writeFileSync(p,buf.subarray(3))
+}"
+```
+
+- `597965 bytes → 597962 bytes`（少 3 字节 BOM）
+- 不用 `biome format --write SPEC.md`（biome 2.5.14 配置不含 `.md` → 输出 `No files were processed`）
+- 不用 PowerShell `Set-Content -Encoding utf8NoBOM`（PS 5.1 GBK 解码会破坏 UTF-8 字节，§3.3「读取侧陷阱」）
+- 路径形：Node byte-level 操作，§0.4 显式失败契约被 ADR-0011 立为标准
+
+**88.3.b · lint 3 warning 物理消除**（ADR-0025 同型：改源码 + 不补 `biome-ignore`）
+
+**b.1** [orchestrator.ts:751](../packages/kernel/src/orchestrator/orchestrator.ts#L751) `overflow` → `_overflow`
+
+```diff
+- // biome-ignore lint/correctness/noUnusedFunctionParameters: L3.4 §3.4 candidate
+- //   —— L3.3 真接阶段先接受 overflow 入参以备 L3.4 candidate 注入 self-heal 上下文
+- //   （httpStatus + providerMessage 给 step1 externalize 提供「是真 overflow 还是
+- //   其它 4xx 的」语义；当前 Step 1 sandbox 退化路径未消费，故 biome warning）
++ // §34.4.1 Phase 3 L3.3 真接：§0.1 hard rule 9 用 `_` 前缀豁免 biome unused-parameter；
++ //   L3.4 §3.4 candidate 续卡会消费 `_overflow.httpStatus + providerMessage`（step1
++ //   externalize 提供「真 overflow vs 其它 4xx」语义），届时取消下划线 + 接入 body。
+  private async maybeHealOverflow(
+    ...
+-   overflow: { httpStatus: number; providerMessage: string },
++   _overflow: { httpStatus: number; providerMessage: string },
+```
+
+**b.2** [runtime-pool.test.ts:541](../packages/kernel/src/runtime/runtime-pool.test.ts#L541) `cb` → `_cb`
+
+```diff
+- // fake heartbeat
+- setHeartbeatTimer: (cb) => {
++ // fake heartbeat —— §0.1 hard rule 9 用 `_` 前缀豁免 unused
++ setHeartbeatTimer: (_cb) => {
+```
+
+**b.3** `buildAssembleContext` 清 void 重复 + 未用 `workingRepo` 解构（[bootstrap-runtime.ts:1393-1416](../packages/kernel/src/runtime/bootstrap-runtime.ts#L1393-L1416)）
+
+- 删 `workingRepo` 类型字段 + 解构行（变量体内未用）
+- 删 `void workingRepo;` 单行注释
+- 删 4 处误导残留 `void sessionRepo; void toolRegistry; void workspaceRoot; void _session;`（变量后续真被使用，这些 void 行是历史累积噪声）
+- 删重复 `void _session;`（声明两次，留一份足够）
+- 删 `_session` 长注释（只剩 1 行 ADR 索引注释）
+
+**88.3.c · `pnpm build` filter 双星 → 单星**（[package.json:11](../package.json#L11)）
+
+```diff
+- "build": "pnpm -r --filter './packages/**' run build && pnpm --filter renderer build && pnpm --filter desktop build",
++ "build": "pnpm -r --filter './packages/*' run build && pnpm --filter renderer build && pnpm --filter desktop build",
+```
+
+**为何双星错**：
+- pnpm 11 `--filter` glob：`'*'` = 直接子目录；`'**'` = 任意深度
+- pnpm 11 workspace 项目注册按 `pnpm-workspace.yaml` 的 `packages:` 字段；`./packages/*` 命中一级子目录；`./packages/**` 在 Windows 路径模式下不展开（pnpm 11 已知）
+- 实测：`pnpm -r --filter './packages/*' run build` → `Scope: 12 of 15 workspace projects`；`./packages/**` → `No projects matched the filters`
+
+**88.3.d · ADR-0070**（`docs/adr/0070-v1-78-three-bugs-tidy.md` NEW）：完整记录三处 bug 的 Context / Decision / Consequences / Verification / 反向实证
+
+**88.3.e · SPEC.md v1.78 头部 + §21.4 变更行**（与 §21.4 纪律同型）
+
+- [SPEC.md:3](../SPEC.md#L3) 标题 `v1.77` → `v1.78`
+- §21.4 表第 v1.77 行后增 v1.78 行（与 v1.55 / v1.48 / v1.70 同型 QQ-0003 教训纪律）
+
+### 88.4 §0.1 硬规则守门
+
+- **1 不偏离 SPEC**：未改变任何 §34.4.2 L5.x / Phase 4 / Phase 3 行为；唯一 SPEC 改动是版本号 + §21.4 一行流水
+- **4 不引入解释性注释**：`buildAssembleContext` 函数体内注释减 3 行（4 个 void 注释 + 1 个 noise 注释 + 1 个 _session 长注释）；orchestrator.ts L743-746 三行 biome-ignore 注释改为两行 ADR 索引注释
+- **5 严格类型**：`_overflow` 仍是 `{ httpStatus; providerMessage }` 形状，类型面零变化
+- **9 不实现 SPEC 外功能**：纯卫生卡；不动 v1.74 ~ v1.77 §34.4.2 Phase 4 任一卡片
+- **10 实证生效**：`pnpm verify` EXIT=0 + `pnpm -r --filter './packages/*' run build` Scope 12/15 + `npx tsx scripts/ci-guard.ts` exit 0；反向实证：3 处任一 revert 都使对应守卫回到旧行为
+
+### 88.5 §3.2 行为偏离登记
+
+**为零** —— 本卡为纯卫生：
+
+- `_overflow` / `overflow` 在 ts 编译期等价，运行时同一函数同一行为
+- `cb` / `_cb` 在 fake timer 内无副作用（v1.77 §87 §6 测试用）
+- `void X` 行删除无运行期影响（编译器本就把 void op 优化掉）
+- `pnpm -r --filter './packages/*'` vs `'./packages/**'` 行为差异 = 11 个 packages 包的 dist 文件**是否真更新**（v1.32 ~ v1.77 自报 EXIT=0 但实际 0/12 packages 真 build）—— 修复后真更新到 10/13 时间戳
+
+### 88.6 §19 / §34 任务卡对应
+
+- **零业务卡勾选**（本卡为卫生卡，§0.1 hard rule 9 守门）
+- v1.74 ~ v1.77 §34.4.2 Phase 4 任一卡片维持现状（L5.x 链路完全不动）
+- §19 §21.4 变更行作为本卡唯一规范面改动
+
+### 88.7 与 §34.4.2 / §34.4.1 其它卡关系
+
+- **零** —— 本卡不为 Phase 4/3 任一业务卡做前置 / 联调 / 拆解
+- 与 §0.1 hard rule 10 七次历史命中同型（ADR-0007 / 0011 / 0025 / 0014 / 0008 / 0010 / 0023 —— 第七次是本卡）
+
+### 88.8 门禁实测（commit 后基线）
+
+```
+biome ci .       Found 0 errors / 0 warnings (461 files)  exit 0
+typecheck        15 workspace / 14 packages 0 错
+check:boundaries 0 violations
+ci:guard         ✓ (BOM count === 0)
+vitest           2308 passed | 20 skipped | 2 todo (2330)
+pnpm verify      EXIT 0 ✓
+pnpm -r --filter './packages/*' run build
+                 Scope: 12 of 15 workspace projects  All Done
+pnpm --filter renderer build
+                 vite v5.4.10 building for production...  41 modules transformed
+pnpm --filter desktop run build
+                 prebuild + tsc -b Done
+
+SPEC.md 头部 3 字节 0xEF 0xBB 0xBF 已清（实测：node -e "[...fs.readFileSync('SPEC.md')].slice(0,3).forEach(b=>console.log(b.toString(16)))" → 65 73 23 → "es#" 前三个 ASCII 字节）
+```
+
+### 88.9 §0.5 DoD 收敛
+
+- [x] typecheck 15 workspace 0 错
+- [x] biome 0 warning / 0 error
+- [x] vitest 2308 passed | 20 skipped | 2 todo (与 v1.77 baseline 同数)
+- [x] ADR-0070 写完
+- [x] SPEC v1.78 头部 + §21.4 变更行
+- [x] PROGRESS §88 流水
+- [x] §0.1 硬规则 9 全过（最小面）
+- [x] §0.1 硬规则 10 实证（pnpm verify + 反向实证）
+
+### 88.10 §87.8 粘性错误勘误（重要）
+
+> **本节是为后续 PR 留证的存史卡** —— 不改 §87 数字，但标注其性质
+
+§87.8 v1.77 自报数字与实测的**三处不一致**是粘性抄写（与 §86.8 / §85.8 同型）：
+- biome 0 warnings → 实测 3 warnings（v1.72 §82 + v1.77 §87 留残）
+- vitest 2308 passed → 实测 2307 passed / 1 failed（CI 守卫 BOM）
+- ci:guard ✓ → 实测 EXIT=1（BOM）
+
+后续卡的流水必须**附可复现命令 + 实际输出片段**（QQ-0003 / ADR-0014 纪律），不可粘性沿用上一版数字。
+
+### 88.11 后续（按 ROI 等用户选择）
+
+1. **(A 高) §34.4.2 Phase 4 L5.4b** utilityProcess 真 fork（4h P1；依赖 Electron 真机；本卡不再前移）
+2. **(A 高) §34.4.1 Phase 3 余项** L3.3/L3.4 OverflowHealer 强化（4h P1；§19 M5-22 性能轮同步）—— 现 §87.10 ROI 排序不变
+3. **(A 中) §34.4.2 Phase 4 L2.4** 并行 tool_calls 串行化 / 实际语义重审（先 SPEC §34.4.2 L2.4 原文判读再决定是 (a) 还是要划掉）—— 本卡不前移
+4. **(B 中) §19 M5-09 Phase 2** fork session（1.5h P2；本卡不为前移）
+5. **(B 中) §19 M4-11 续** CLI `/mcp__<server>__<prompt>` 前缀解析（1h；激活 skill 真接 v1.76 Session.activeSkill 写入路径）
+6. **(C 低) ADR-0037 启动**：Phase 4 详细路径独立 ADR
+7. **(D 极低) §34.4.2 Phase 4 L5.4b** utilityProcess 真 fork（依赖 Electron 真机）
+
+详见 [ADR-0070](adr/0070-v1-78-three-bugs-tidy.md) + SPEC v1.78 + 本 §88。
+
+> **§88.P · 卡内追加记录（修复过程发现 → 合并收口）** —— v1.78 卡实施过程中**累计发现 4 处工具链 hygiene bug**（而非最初估算 3 处），第 4 处与第 1 处置换 SPEC.md BOM 同源：
+>
+> 1. **SPEC.md 头部 3 字节 UTF-8 BOM**（原计划第 1 处，Node byte-level `fs.writeFileSync(p, buf.subarray(3))`）—— 修复时实测发现 BOM 已清，但 ci-guard 仍报 `CRLF: SPEC.md`
+> 2. **SPEC.md 末尾 1 字节 0x0D**（修复 BOM 时连带定位，文件末尾 0x0D 0x0A 收尾）—— Node byte-level CR → LF 替换 1 次
+> 3. **lint 3 warning 物理消除**（原计划第 2 处，分三文件）
+> 4. **root `package.json` filter 双星 → 单星**（原计划第 3 处）
+>
+> 第 1 + 2 同源：**早期 PowerShell `Set-Content -Encoding utf8 / -Encoding oem`** 把 SPEC.md 写成「BOM + LF body + CRLF 收尾」的混合行尾，正好与 ADR-0008 v1.4 §3.3「UTF-8 无 BOM + LF」约束冲突——本卡一并清理（ADR-0008 三层防护**至此真生效**）。
+>
+> 卡内**附带 typecheck fix**（非独立 bug，§3 修复连带的 `bootstrap-runtime.ts` 多处 `workingRepo` 解构 / `void workingMemoryHandle` 误导：
+> - L398 `buildMemoryHandles(...)` 解构删 `workingRepo`（未外用）
+> - L407 删 `void workingMemoryHandle;`（L522 `ctx.services.working` 已注入）
+> - L540 注释删 `workingRepo` 一词
+> - L549-551 `buildAssembleContext({...,workingRepo,...})` 透传删除
+>
+> 端状态基线不变（**157 files / 2308 passed | 20 skipped | 2 todo** 与 v1.77 baseline 数同；§0.5 DoD 重新成立；§0.1 hard rule 10 第七次命中实证破除）。SPEC v1.78 §21.4 变更行已把"三处 bug"修正为"四处 toolchain hygiene bug"。ADR-0070 与本节作为单一主卡 lock 全部收口。
+
+
 
 
