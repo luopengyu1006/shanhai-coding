@@ -18,7 +18,7 @@
  *  这个测试不依赖 Playwright / Electron，纯 jsdom（vitest 自带）；是 §0.1 硬规则 9 内的
  *  "可执行的 e2e 验证"范畴。
  */
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
 import type {
   AgentEvent,
   IpcEventEnvelope,
@@ -30,45 +30,39 @@ import type {
   ScheduledTask,
   SessionHistoryListResult,
   SessionId,
+  SkillCatalogView,
+  SpanView,
   TaskId,
 } from '@shanhai/contracts';
+import { describe, expect, it } from 'vitest';
 import {
   bufferingSink,
   consoleSink,
   passthroughSink,
-  throttlingSink,
   type RouterSink,
+  throttlingSink,
 } from '../../../../packages/desktop/src/ipc/ipc-sink.ts';
-import { createStubBridge } from '../ipc/bridge.ts';
-import { createSessionStore, initialSessionState } from '../store/session-store.ts';
-import { createTaskStore, initialTaskState } from '../store/task-store.ts';
-import { createMcpStore, initialMcpState } from '../store/mcp-store.ts';
-import { createPermissionStore, initialPermissionState } from '../store/permission-store.ts';
-import { createHistoryStore, initialHistoryState } from '../store/history-store.ts';
-import { createSkillsStore, initialSkillsState } from '../store/skills-store.ts';
-import { createDashboardV2Store, initialDashboardV2State } from '../store/dashboard-v2-store.ts';
-import { createTraceStore, initialTraceState } from '../store/trace-store.ts';
-import { applyStoreToProps } from '../store/store-to-props.ts';
 import {
-  selectSession,
-  selectTasks,
+  selectDashboard,
+  selectHistory,
   selectMcp,
   selectPermissions,
-  selectHistory,
+  selectSession,
   selectSkills,
-  selectDashboard,
+  selectTasks,
   selectTrace,
 } from '../hooks/selectors.ts';
+import { createStubBridge } from '../ipc/bridge.ts';
 import type { AppProps } from '../main.tsx';
-import { createDomainStore, type DomainStore } from '../store/create-domain-store.ts';
-import type { SpanView } from '@shanhai/contracts';
-import type { SkillCatalogView } from '../app/skills-catalog.tsx';
-import type { McpServerListEntryView } from '../app/mcp-settings-panel.tsx';
-import type { PermissionRuleView } from '../app/permission-rules.tsx';
-import type {
-  SessionHistoryItemView,
-} from '../app/session-history.tsx';
-import type { ScheduledTaskView } from '../app/task-panel.tsx';
+import { createDashboardV2Store } from '../store/dashboard-v2-store.ts';
+import { createHistoryStore } from '../store/history-store.ts';
+import { createMcpStore } from '../store/mcp-store.ts';
+import { createPermissionStore } from '../store/permission-store.ts';
+import { createSessionStore } from '../store/session-store.ts';
+import { createSkillsStore } from '../store/skills-store.ts';
+import { applyStoreToProps } from '../store/store-to-props.ts';
+import { createTaskStore } from '../store/task-store.ts';
+import { createTraceStore } from '../store/trace-store.ts';
 
 /** 虚拟 webContents：完全在内存里 */
 function makeFakeWebContents() {
@@ -82,29 +76,120 @@ function makeFakeWebContents() {
   };
 }
 
+/**
+ * §C+ / ADR-0080：把 bridge.onEvent 收到的 RendererEvent 派发到 8 个 store
+ *   - session 域（AgentEvent 子集）：sessionStore.dispatch({ type: 'event', ... }）
+ *   - 6 个 request-response 域：直接 store.dispatch({ type: 'list/set', ... })
+ *
+ *   抽离到 helper 以让主 it() 函数 cognitive complexity ≤ 15。
+ */
+function wireBridgeToStores(
+  bridge: ReturnType<typeof createStubBridge>,
+  stores: {
+    sessionStore: ReturnType<typeof createSessionStore>;
+    taskStore: ReturnType<typeof createTaskStore>;
+    mcpStore: ReturnType<typeof createMcpStore>;
+    permissionStore: ReturnType<typeof createPermissionStore>;
+    historyStore: ReturnType<typeof createHistoryStore>;
+    skillsStore: ReturnType<typeof createSkillsStore>;
+    traceStore: ReturnType<typeof createTraceStore>;
+  },
+): () => void {
+  return bridge.onEvent((env) => {
+    dispatchRendererEvent(env.event, stores);
+  });
+}
+
+/** 单条 event 派发器：抽离以让 wireBridgeToStores complexity ≤ 15 */
+function dispatchRendererEvent(
+  ev: RendererEvent,
+  stores: {
+    sessionStore: ReturnType<typeof createSessionStore>;
+    taskStore: ReturnType<typeof createTaskStore>;
+    mcpStore: ReturnType<typeof createMcpStore>;
+    permissionStore: ReturnType<typeof createPermissionStore>;
+    historyStore: ReturnType<typeof createHistoryStore>;
+    skillsStore: ReturnType<typeof createSkillsStore>;
+    traceStore: ReturnType<typeof createTraceStore>;
+  },
+): void {
+  switch (ev.kind) {
+    case 'text.delta':
+    case 'tool.call.completed':
+    case 'budget.update':
+    case 'message.completed':
+      // session 域（AgentEvent 子集）
+      stores.sessionStore.dispatch({
+        type: 'event',
+        sessionId: 'sess-e2e' as SessionId,
+        event: ev,
+      });
+      return;
+    case 'task.list':
+      stores.taskStore.dispatch({ type: 'list/set', tasks: ev.tasks });
+      return;
+    case 'mcp.server.list':
+      stores.mcpStore.dispatch({ type: 'list/set', servers: ev.servers });
+      return;
+    case 'permission.rules.list':
+      // PermissionRule → PermissionRuleView 最小 transform
+      stores.permissionStore.dispatch({
+        type: 'list/set',
+        rules: ev.rules.map((r) => ({
+          id: r.id,
+          scope: r.scope,
+          effect: r.effect,
+          toolName: r.match.toolName,
+          ...(r.match.pathGlobs ? { pathGlobs: r.match.pathGlobs } : {}),
+          ...(r.match.argPatterns ? { commandPrefixes: Object.keys(r.match.argPatterns) } : {}),
+          hitCount: r.hitCount,
+          createdAt: r.createdAt,
+        })),
+      });
+      stores.permissionStore.dispatch({ type: 'setScope', scope: ev.scope });
+      return;
+    case 'history.list':
+      stores.historyStore.dispatch({ type: 'list/set', sessions: ev.sessions });
+      return;
+    case 'skills.catalog':
+      stores.skillsStore.dispatch({ type: 'catalog/set', skills: ev.catalog });
+      return;
+    case 'trace.query':
+      stores.traceStore.dispatch({ type: 'spans/set', spans: ev.spans });
+      stores.traceStore.dispatch({ type: 'setRunId', runId: ev.runId ?? '' });
+      return;
+    default:
+      // 未识别 kind：no-op（§0.4 显式失败不抛，store reducer 自行处理未知 kind）
+      break;
+  }
+}
+
 /** 构造一个空的 AppProps：让 selectXxx 有"底"可以投影 */
+const EMPTY_DASHBOARD = {
+  contextUsageRatio: 0,
+  cachedRatio: 0,
+  promptCost: 0,
+  completionCost: 0,
+  cachedCost: 0,
+  totalCost: 0,
+};
+const NOOP = (): void => undefined;
+
 function makeBaseProps(): AppProps {
   return {
     sessions: [],
     activeSessionId: null,
     busy: false,
     yolo: { visible: false, workspaceRoot: null, expiresAt: null, understoodRisks: [] },
-    dashboard: {
-      contextUsageRatio: 0,
-      cachedRatio: 0,
-      promptCost: 0,
-      completionCost: 0,
-      cachedCost: 0,
-      totalCost: 0,
-    },
+    dashboard: EMPTY_DASHBOARD,
     messages: [],
     tools: [],
     pendingPermission: null,
-    onSend: () => undefined,
-    onInterrupt: () => undefined,
-    onDecidePermission: () => undefined,
-    onSelectSession: () => undefined,
-    onCreateSession: () => undefined,
+    onSend: NOOP,
+    onInterrupt: NOOP,
+    onDecidePermission: NOOP,
+    onSelectSession: NOOP,
+    onCreateSession: NOOP,
   };
 }
 
@@ -252,7 +337,7 @@ function makeEvents() {
           costUsd: null,
           sessionId: 'sess-e2e' as SessionId,
           runId: 'run-1' as RunId,
-        } as SpanView,
+        },
       ] as readonly SpanView[],
       truncated: false,
     } satisfies RendererEvent,
@@ -268,7 +353,6 @@ describe('e2e — full IPC pipeline (main → preload → store → selector)', 
    *   4. consoleSink: 不抛
    */
   it('sink 装饰链：passthrough + console 串联工作', () => {
-    const wc = makeFakeWebContents();
     const sink = passthroughSink(consoleSink());
     expect(sink.isConsumerHealthy()).toBe(true);
     sink.send({
@@ -281,7 +365,6 @@ describe('e2e — full IPC pipeline (main → preload → store → selector)', 
   });
 
   it('bufferingSink 背压：consumer 销毁 → 入队；恢复 → flush', () => {
-    const wc = makeFakeWebContents();
     const delivered: IpcEventEnvelope[] = [];
     let healthy = true;
     const decorated: RouterSink = {
@@ -354,11 +437,11 @@ describe('e2e — full IPC pipeline (main → preload → store → selector)', 
     const wc = makeFakeWebContents();
     const events = makeEvents();
     const envelopes: IpcEventEnvelope[] = [];
-    let unhealthy = false;
+    const unhealthyRef = { current: false };
 
     // main 端：消费 webContents 的 RouterSink（用 passthrough 包装，立即发送）
     const mainSink = passthroughSink({
-      isConsumerHealthy: () => !unhealthy,
+      isConsumerHealthy: () => !unhealthyRef.current,
       pendingDeltaCount: () => 0,
       send: (env) => {
         // 模拟 webContents.send
@@ -400,64 +483,14 @@ describe('e2e — full IPC pipeline (main → preload → store → selector)', 
 
     // renderer 端：bridge.onEvent → 8 个 store.dispatch
     const bridge = createStubBridge();
-    const unsub = bridge.onEvent((env) => {
-      // §C+ / ADR-0080：env.event 是 RendererEvent 联合，TS 自动按 kind 窄化，
-      //   不再需要 `as unknown as AgentEvent` 强转。
-      const ev = env.event;
-      // session 域（含 text.delta / tool.call / budget.update / state-change）
-      if (
-        ev.kind === 'text.delta' ||
-        ev.kind === 'tool.call.completed' ||
-        ev.kind === 'budget.update' ||
-        ev.kind === 'message.completed'
-      ) {
-        sessionStore.dispatch({
-          type: 'event',
-          sessionId: ('sess-e2e' as SessionId),
-          event: ev,
-        });
-      }
-      // task 域
-      if (ev.kind === 'task.list') {
-        taskStore.dispatch({ type: 'list/set', tasks: ev.tasks });
-      }
-      // mcp 域
-      if (ev.kind === 'mcp.server.list') {
-        mcpStore.dispatch({ type: 'list/set', servers: ev.servers });
-      }
-      // permission 域
-      // §0.4 边界：RendererEvent 携带 contracts 层 PermissionRule（nested match），
-      //   renderer store 需要 PermissionRuleView（denormalized）。这里做最小 transform，
-      //   真实 wire 层会做完整映射。
-      if (ev.kind === 'permission.rules.list') {
-        const rules = ev.rules.map((r) => ({
-          id: r.id,
-          scope: r.scope,
-          effect: r.effect,
-          toolName: r.match.toolName,
-          ...(r.match.pathGlobs ? { pathGlobs: r.match.pathGlobs } : {}),
-          ...(r.match.argPatterns
-            ? { commandPrefixes: Object.keys(r.match.argPatterns) }
-            : {}),
-          hitCount: r.hitCount,
-          createdAt: r.createdAt,
-        }));
-        permissionStore.dispatch({ type: 'list/set', rules });
-        permissionStore.dispatch({ type: 'setScope', scope: ev.scope });
-      }
-      // history 域
-      if (ev.kind === 'history.list') {
-        historyStore.dispatch({ type: 'list/set', sessions: ev.sessions });
-      }
-      // skills 域
-      if (ev.kind === 'skills.catalog') {
-        skillsStore.dispatch({ type: 'catalog/set', skills: ev.catalog });
-      }
-      // trace 域
-      if (ev.kind === 'trace.query') {
-        traceStore.dispatch({ type: 'spans/set', spans: ev.spans });
-        traceStore.dispatch({ type: 'setRunId', runId: ev.runId ?? '' });
-      }
+    const unsub = wireBridgeToStores(bridge, {
+      sessionStore,
+      taskStore,
+      mcpStore,
+      permissionStore,
+      historyStore,
+      skillsStore,
+      traceStore,
     });
 
     // 把 main → renderer 的 envelopes 全部派发到 bridge
