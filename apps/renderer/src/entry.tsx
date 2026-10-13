@@ -18,6 +18,7 @@ import { createWindowBridge } from './ipc/bridge.ts';
 import { DensityBridge } from './lib/density-bridge.tsx';
 import { PreviewHost } from './previews/PreviewHost.tsx';
 import { StoreProvider } from './store/use-session-store.tsx';
+import { TaskStoreProvider } from './store/use-task-store.tsx';
 import './styles.css';
 
 // SPEC §14.1：seed 三个会话，便于左栏可见。
@@ -395,9 +396,11 @@ const root = isPreview ? (
 ) : (
   <AppProvider seed={SEED_PROPS}>
     <StoreProvider api={api}>
-      <DensityBridge>
-        <App {...SEED_PROPS} />
-      </DensityBridge>
+      <TaskStoreProvider>
+        <DensityBridge>
+          <App {...SEED_PROPS} />
+        </DensityBridge>
+      </TaskStoreProvider>
     </StoreProvider>
   </AppProvider>
 );

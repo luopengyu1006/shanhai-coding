@@ -10,6 +10,7 @@
  */
 import type { AppProps, YoloRiskItem } from '../main.tsx';
 import type { SessionState } from '../store/session-store.ts';
+import type { TaskState } from '../store/task-store.ts';
 import { applyStoreToProps } from '../store/store-to-props.ts';
 
 export function selectSession(p: AppProps, store: SessionState | null = null) {
@@ -51,16 +52,20 @@ export function selectPermissions(p: AppProps) {
   };
 }
 
-export function selectTasks(p: AppProps) {
+export function selectTasks(p: AppProps, taskStore: TaskState | null = null) {
+  // §C+.2：task 域（tasks / selectedTaskId / taskHistory / taskBusy / taskError /
+  //   taskWizardVisible）走 store 投影；actions / 其它保持 AppProps。
+  //   session 域由 selectSession 处理；这里不传 sessionStore（null）。
+  const merged = applyStoreToProps(p, null, taskStore);
   return {
     data: {
-      tasks: p.tasks,
-      selectedTaskId: p.selectedTaskId,
-      history: p.taskHistory,
-      wizardVisible: p.taskWizardVisible,
+      tasks: merged.tasks,
+      selectedTaskId: merged.selectedTaskId,
+      history: merged.taskHistory,
+      wizardVisible: merged.taskWizardVisible,
     },
-    busy: p.taskBusy,
-    error: p.taskError,
+    busy: merged.taskBusy,
+    error: merged.taskError,
     actions: {
       onSelect: p.onSelectTask,
       onOpenWizard: p.onOpenTaskWizard,

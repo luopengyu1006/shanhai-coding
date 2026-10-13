@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { AppProps } from '../main.tsx';
 import { initialSessionState } from '../store/session-store.ts';
+import { initialTaskState, type TaskState } from '../store/task-store.ts';
 import {
   selectDashboard,
   selectMcp,
@@ -11,6 +12,7 @@ import {
   selectTrace,
   selectYoloSnapshotConsentChannel,
 } from './selectors.ts';
+import type { ScheduledTaskView, TaskRunView } from '../app/task-panel.tsx';
 
 /**
  * 构造一个最小可用的 AppProps 用于 selector 单测；
@@ -92,6 +94,80 @@ describe('hooks/selectors/selectTasks', () => {
     expect(r.busy).toBe(true);
     expect(r.error).toBe('oops');
     expect(r.data.tasks).toBeUndefined();
+  });
+
+  it('§C+.2：taskStore=null → fallback 到 base（main.test.tsx 兼容）', () => {
+    const task: ScheduledTaskView = {
+      id: 't1',
+      name: 'seed',
+      kind: 'cron',
+      cron: '0 2 * * *',
+      timezone: 'Asia/Shanghai',
+      enabled: true,
+      lastRunAt: null,
+      nextRunAt: null,
+      createdAt: 't0',
+    };
+    const p = { ...baseProps(), tasks: [task] } as AppProps;
+    const r = selectTasks(p, null);
+    expect(r.data.tasks?.length).toBe(1);
+    expect(r.data.tasks?.[0]?.id).toBe('t1');
+  });
+
+  it('§C+.2：taskStore 提供 tasks → 覆盖 base', () => {
+    const live: ScheduledTaskView = {
+      id: 'live',
+      name: 'live',
+      kind: 'queue',
+      cron: null,
+      timezone: 'Asia/Shanghai',
+      enabled: true,
+      lastRunAt: null,
+      nextRunAt: null,
+      createdAt: 't0',
+    };
+    const seed: ScheduledTaskView = {
+      ...live,
+      id: 'seed',
+    };
+    const p = { ...baseProps(), tasks: [seed] } as AppProps;
+    const ts: TaskState = { ...initialTaskState, tasks: [live] };
+    const r = selectTasks(p, ts);
+    expect(r.data.tasks?.[0]?.id).toBe('live');
+  });
+
+  it('§C+.2：taskStore 提供 taskHistory / taskBusy / taskWizardVisible', () => {
+    const run: TaskRunView = {
+      id: 'r1',
+      taskId: 't1',
+      runId: null,
+      sessionId: null,
+      startedAt: 't0',
+      finishedAt: null,
+      status: 'running',
+      error: null,
+      usage: {
+        promptTokens: 0,
+        completionTokens: 0,
+        cachedTokens: 0,
+        totalTokens: 0,
+        costUsd: 0,
+        llmCalls: 0,
+        toolCalls: 0,
+        durationMs: 0,
+      },
+    };
+    const ts: TaskState = {
+      ...initialTaskState,
+      taskHistory: [run],
+      busy: true,
+      wizardVisible: true,
+    };
+    const p = { ...baseProps() } as AppProps;
+    const r = selectTasks(p, ts);
+    expect(r.data.history?.length).toBe(1);
+    expect(r.busy).toBe(true);
+    expect(r.data.wizardVisible).toBe(true);
   });
 });
 

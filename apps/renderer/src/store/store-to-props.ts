@@ -4,17 +4,16 @@
  *  设计动机：
  *    - 阶段 A.5 的 useXxx hooks 全部走 selectXxx(p: AppProps) 派生；
  *    - 阶段 C 引入了 store，但 hooks API 表面要保持稳定（避免大改 8 个 hook + 12 个 panel 测）。
- *    - 折中：把 store 状态投影成"session 域" AppProps 字段（sessions / activeSessionId /
- *      busy / messages / messagesBySession / tools / dashboard），merge 进原 AppProps；
- *      然后 selectSession(merged) 走旧路径工作。
+ *    - 折中：把 store 状态投影成"session / task 域" AppProps 字段，merge 进原 AppProps；
+ *      然后 selectSession(merged) / selectTasks(merged) 走旧路径工作。
  *
  *  原则（§0.1 硬规则 9：loud-fail）：
  *    - store 提供的字段永远覆盖 AppProps 中同名字段（store 是 source of truth）
  *    - store 缺位（Provider 未挂）→ 返纯 AppProps（保持 main.test.tsx 兼容）
  *    - 投影不可变（不修改原 props / store）
  *
- *  后续扩展：MCP / tasks / permissions / history / skills / dashboard v2 / trace
- *  域的 store 投影按需补；本 PR 只覆盖 session 域。
+ *  后续扩展：MCP / permissions / history / skills / dashboard v2 / trace
+ *  域的 store 投影按需补。
  */
 import type { AppProps } from '../main.tsx';
 import {
@@ -23,11 +22,12 @@ import {
   type StoreTool,
   type StoreDashboard,
 } from './session-store.ts';
+import type { TaskState } from './task-store.ts';
 import type { SessionId } from '@shanhai/contracts';
 
 /**
- * §C+：把 store 维护的 session 域状态叠加到 AppProps 上。
- *   字段覆盖关系：
+ * §C+：把 store 维护的 session / task 域状态叠加到 AppProps 上。
+ *   字段覆盖关系（session 域）：
  *     - sessions：从 store.messagesBySession 提取 sessionId → 构造 session meta
  *       （仅含 id；title / updatedAt 暂缺，由 entry.tsx 后续 seed 阶段补）
  *     - activeSessionId：store.activeSessionId ?? props.activeSessionId
@@ -35,25 +35,52 @@ import type { SessionId } from '@shanhai/contracts';
  *     - messages / messagesBySession：store 全权
  *     - tools：当前 activeSessionId 的 tools（兼容单 session view）
  *     - dashboard：store 全权
- *   其它域（task / permission / history / skills / mcp / yolo / channel / consent）
+ *   字段覆盖关系（task 域）：
+ *     - tasks / selectedTaskId / taskHistory / taskBusy / taskError / taskWizardVisible
+ *       全权从 task store；store 缺位时保留 base。
+ *   其它域（permission / history / skills / mcp / yolo / channel / consent / dashboard v2 / trace）
  *   保持 AppProps 形态，store 暂不管理。
  */
-export function applyStoreToProps(props: AppProps, store: SessionState | null): AppProps {
-  if (store === null) return props;
-  return {
-    ...props,
-    sessions: deriveSessionsFromStore(store, props.sessions),
-    activeSessionId: store.activeSessionId ?? props.activeSessionId,
-    busy: store.busy,
-    messagesBySession: projectMessages(store.messagesBySession),
-    messages: store.activeSessionId
-      ? (store.messagesBySession[store.activeSessionId] ?? props.messages)
-      : props.messages,
-    tools: store.activeSessionId
-      ? (store.toolsBySession[store.activeSessionId] ?? props.tools)
-      : props.tools,
-    dashboard: projectDashboard(store.dashboard, props.dashboard),
-  };
+export function applyStoreToProps(
+  props: AppProps,
+  sessionStore: SessionState | null,
+  taskStore: TaskState | null = null,
+): AppProps {
+  let merged: AppProps = props;
+  if (sessionStore !== null) {
+    merged = {
+      ...merged,
+      sessions: deriveSessionsFromStore(sessionStore, merged.sessions),
+      activeSessionId: sessionStore.activeSessionId ?? merged.activeSessionId,
+      busy: sessionStore.busy,
+      messagesBySession: projectMessages(sessionStore.messagesBySession),
+      messages: sessionStore.activeSessionId
+        ? (sessionStore.messagesBySession[sessionStore.activeSessionId] ?? merged.messages)
+        : merged.messages,
+      tools: sessionStore.activeSessionId
+        ? (sessionStore.toolsBySession[sessionStore.activeSessionId] ?? merged.tools)
+        : merged.tools,
+      dashboard: projectDashboard(sessionStore.dashboard, merged.dashboard),
+    };
+  }
+  if (taskStore !== null) {
+    // §C+.2：AppProps.tasks 形态为 mutable[]，store 维护的是 readonly[]；
+    //   投影时复制成 mutable（不修改 store 内部引用）
+    const tasks = taskStore.tasks.length > 0 ? [...taskStore.tasks] : merged.tasks;
+    const taskHistory =
+      taskStore.taskHistory.length > 0 ? [...taskStore.taskHistory] : merged.taskHistory ?? [];
+    const selectedTaskId = taskStore.selectedTaskId ?? merged.selectedTaskId ?? null;
+    merged = {
+      ...merged,
+      ...(tasks !== undefined ? { tasks } : {}),
+      ...(selectedTaskId !== undefined ? { selectedTaskId } : {}),
+      ...(taskHistory !== undefined ? { taskHistory } : {}),
+      taskBusy: taskStore.busy,
+      taskError: taskStore.error,
+      taskWizardVisible: taskStore.wizardVisible,
+    };
+  }
+  return merged;
 }
 
 /** 从 store 提取 sessionId 列表（保持 AppProps.sessions 的形态） */
