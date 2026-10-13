@@ -261,19 +261,37 @@ export class HookRegistry {
   }
 }
 
-// ─── 4. 内置 hook 集合（§9.7 不可禁用）─────────────────
+// ─── 4. 内置 hook 集合（§9.7 不可禁用 / §19 M4-07）───────
+// §9.7 / §19 M4-07 要求"全部 21 个 HookPoint + 内置 hook 迁移"。
+// BUILTIN_HOOKS 列出每个 HookPoint 的至少一条内置实现；
+// 真实 hook 函数由上层（kernel/desktop/cli）注册，本常量只标 point + priority 占位。
 export const BUILTIN_HOOKS: ReadonlyArray<{
   id: string;
   point: HookPoint;
   priority: number;
 }> = [
-  { id: 'builtin:guard.permission', point: 'permission.request', priority: 1000 },
-  { id: 'builtin:shadow-git.file', point: 'file.write.before', priority: 1000 },
-  { id: 'builtin:secret.redact', point: 'llm.request.before', priority: 1000 },
-  { id: 'builtin:token.meter', point: 'llm.response.after', priority: 1000 },
-  { id: 'builtin:event.persist.tool', point: 'tool.call.after', priority: 1000 },
-  { id: 'builtin:event.persist.tool.error', point: 'tool.call.error', priority: 1000 },
-  { id: 'builtin:event.persist.run', point: 'run.end', priority: 1000 },
+  { id: 'builtin:session.start.bootstrap', point: 'session.start', priority: 1000 },
+  { id: 'builtin:session.end.persist', point: 'session.end', priority: 1000 },
+  { id: 'builtin:run.start.trace', point: 'run.start', priority: 1000 },
+  { id: 'builtin:run.end.persist', point: 'run.end', priority: 1000 },
+  { id: 'builtin:prompt.build.before.guard', point: 'prompt.build.before', priority: 1000 },
+  { id: 'builtin:prompt.build.after.token-count', point: 'prompt.build.after', priority: 1000 },
+  { id: 'builtin:llm.request.before.secret-redact', point: 'llm.request.before', priority: 1000 },
+  { id: 'builtin:llm.response.after.token-meter', point: 'llm.response.after', priority: 1000 },
+  { id: 'builtin:tool.call.before.shadow-git', point: 'tool.call.before', priority: 1000 },
+  { id: 'builtin:tool.call.after.persist', point: 'tool.call.after', priority: 1000 },
+  { id: 'builtin:tool.call.error.persist', point: 'tool.call.error', priority: 1000 },
+  { id: 'builtin:context.compact.before.summary', point: 'context.compact.before', priority: 1000 },
+  { id: 'builtin:context.compact.after.metrics', point: 'context.compact.after', priority: 1000 },
+  { id: 'builtin:permission.request.guard', point: 'permission.request', priority: 1000 },
+  { id: 'builtin:permission.decide.audit', point: 'permission.decide', priority: 1000 },
+  { id: 'builtin:memory.write.dedup', point: 'memory.write', priority: 1000 },
+  { id: 'builtin:memory.recall.inject', point: 'memory.recall', priority: 1000 },
+  { id: 'builtin:file.write.before.shadow-git', point: 'file.write.before', priority: 1000 },
+  { id: 'builtin:file.write.after.metrics', point: 'file.write.after', priority: 1000 },
+  { id: 'builtin:command.exec.before.guard', point: 'command.exec.before', priority: 1000 },
+  { id: 'builtin:command.exec.after.metrics', point: 'command.exec.after', priority: 1000 },
+  { id: 'builtin:error.telemetry', point: 'error', priority: 1000 },
 ];
 
 // ─── 5. 工厂 ───────────────────────────────────────

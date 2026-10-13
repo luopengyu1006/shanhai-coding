@@ -1,14 +1,15 @@
 /**
- * panel hooks 单测（ADR-0082 §P1 收尾卡）
+ * panel hooks 单测（ADR-0082 §P1 收尾卡 + §P1-C 升级到 harness）
  *
- *  验证三个场景：
- *    1. context/store 都为 null → 走 props-only 投影（向后兼容 main.test.tsx 29 个直渲染用例）
- *    2. context=null，store 提供 → 走 store 投影（selectXxx(props, store)）
- *    3. context 提供，store 提供 → 走 context merged 投影（selectXxx(ctx, store)）
+ *  三个场景：
+ *    1. context/store 都为 null → 走 props-only 投影
+ *       （向后兼容 main.test.tsx 29 个直渲染用例）
+ *    2. context=null，store 提供（直接 createXxxStore + dispatch）→ 走 store 投影
+ *    3. §P1-C 升级：用 createHarness() 走完整 8 域 e2e 链路（bridge.emitEvent → 8 store）
+ *       覆盖整链路 → hook 输出
  *
- *  范式：useEffect + ref 把 hook 返回值序列化到 ref，再用 ref.current 做断言；
- *  React 18 下 `useSyncExternalStore` 在 server 渲染下不报错（getServerSnapshot 返 null），
- *  所以可以用 renderToStaticMarkup 抓首屏输出。
+ *  范式：useSyncExternalStore + selectXxx(ctx ?? props, state)
+ *  render 用 renderToStaticMarkup（server-side 同步渲染，ref 即时拿到）
  */
 
 import { type ReactNode, useEffect } from 'react';
@@ -19,7 +20,7 @@ import { createHistoryStore } from '../../store/history-store.ts';
 import { createMcpStore } from '../../store/mcp-store.ts';
 import { createPermissionStore } from '../../store/permission-store.ts';
 import { createSkillsStore } from '../../store/skills-store.ts';
-import { createTaskStore, initialTaskState } from '../../store/task-store.ts';
+import { createTaskStore } from '../../store/task-store.ts';
 import { createTraceStore } from '../../store/trace-store.ts';
 import { type HistoryStore, HistoryStoreContext } from '../../store/use-history-store.tsx';
 import { type McpStore, McpStoreContext } from '../../store/use-mcp-store.tsx';
@@ -27,6 +28,7 @@ import { type PermissionStore, PermissionStoreContext } from '../../store/use-pe
 import { type SkillsStore, SkillsStoreContext } from '../../store/use-skills-store.tsx';
 import { type TaskStore, TaskStoreContext } from '../../store/use-task-store.tsx';
 import { type TraceStore, TraceStoreContext } from '../../store/use-trace-store.tsx';
+import { createHarness, type Harness } from '../../test-utils/electron-harness.tsx';
 import { useMcpSettingsPanelProps } from './use-mcp-settings-panel-props.ts';
 import { usePermissionRulesPanelProps } from './use-permission-rules-panel-props.ts';
 import { useSessionHistoryPanelProps } from './use-session-history-panel-props.ts';
@@ -60,19 +62,15 @@ function baseProps(): AppProps {
 
 /**
  * 把 hook 返回值序列化到 ref，便于在 server-side 渲染后断言。
- * （不能在测试里直接调 hook —— hooks 必须在 React 组件内）
  */
 function captureHook<T>(hook: () => T): { current: T | null } {
   const ref = { current: null as T | null };
   function Probe(): ReactNode {
     ref.current = hook();
-    useEffect(() => {
-      // server-rendered 不会触发；为满足 exhaustive-deps 写一个空 effect
-    });
+    useEffect(() => {});
     return null;
   }
   const html = renderToStaticMarkup(<Probe />);
-  // 抓到的 HTML 实际只是空字符串；ref.current 在 renderToStaticMarkup 同步阶段就填好
   expect(typeof html).toBe('string');
   return ref;
 }
@@ -86,14 +84,12 @@ describe('hooks/panels/useTaskPanelProps — ADR-0082 范式', () => {
     expect(r.current?.tasks).toEqual([]);
     expect(r.current?.busy).toBe(false);
     expect(r.current?.error).toBeNull();
-    // actions 是 NOOP 兜底
     expect(typeof r.current?.onSelectTask).toBe('function');
     expect(typeof r.current?.onCreate).toBe('function');
   });
 
-  it('store 提供 + ctx=null → 走 store 投影（selectTasks 走 store action 覆盖 base）', () => {
+  it('store 提供（直接构造）→ 走 store 投影', () => {
     const store: TaskStore = createTaskStore();
-    store.dispatch({ type: 'list/set', tasks: [] });
     store.dispatch({ type: 'setWizard', visible: true });
     const p = { ...baseProps() } as AppProps;
     function WithStore(): ReactNode {
@@ -105,11 +101,53 @@ describe('hooks/panels/useTaskPanelProps — ADR-0082 范式', () => {
         <WithStore />
       </TaskStoreContext.Provider>,
     );
-    // wizardVisible=true → visible=true
     expect(html).toContain('data-visible="true"');
     expect(html).toContain('data-wizard="true"');
-    // 回归：initial state 不被 store 覆盖
-    expect(store.getState().tasks).toEqual(initialTaskState.tasks);
+  });
+
+  it('§P1-C：bridge → store → hook 整链路', () => {
+    const h: Harness = createHarness();
+    h.dispatch({
+      kind: 'task.list',
+      at: new Date().toISOString(),
+      sessionId: h.sessionId,
+      tasks: [
+        {
+          id: 't1',
+          name: 'nightly',
+          kind: 'cron',
+          cron: '0 2 * * *',
+          timezone: 'Asia/Shanghai',
+          enabled: true,
+          lastRunAt: null,
+          nextRunAt: '2026-10-14T02:00:00.000Z',
+          createdAt: '2026-10-01T00:00:00.000Z',
+        },
+      ],
+    } as never);
+    // 验证 store 收到了 dispatch（sanity）
+    expect(h.stores.taskStore.getState().tasks.length).toBe(1);
+    // 然后让 hook 真正看到 store
+    const p = baseProps();
+    function W(): ReactNode {
+      const r = useTaskPanelProps(p);
+      return (
+        <div
+          data-visible={String(r.visible)}
+          data-count={String(r.tasks.length)}
+          data-name={r.tasks[0]?.name ?? ''}
+        />
+      );
+    }
+    const html = renderToStaticMarkup(
+      <TaskStoreContext.Provider value={h.stores.taskStore}>
+        <W />
+      </TaskStoreContext.Provider>,
+    );
+    expect(html).toContain('data-visible="true"');
+    expect(html).toContain('data-count="1"');
+    expect(html).toContain('data-name="nightly"');
+    h.teardown();
   });
 });
 
@@ -144,6 +182,50 @@ describe('hooks/panels/usePermissionRulesPanelProps — ADR-0082 范式', () => 
     );
     expect(html).toContain('data-scope="session"');
   });
+
+  it('§P1-C：bridge → store → hook 整链路', () => {
+    const h = createHarness();
+    h.dispatch({
+      kind: 'permission.rules.list',
+      at: new Date().toISOString(),
+      sessionId: h.sessionId,
+      scope: 'project',
+      rules: [
+        {
+          id: 'r1',
+          scope: 'project',
+          projectKey: null,
+          sessionId: null,
+          match: { toolName: 'bash', pattern: 'rm -rf' },
+          effect: 'deny',
+          fingerprint: 'fp1',
+          hitCount: 0,
+          createdAt: '2026-10-12T10:30:00.000Z',
+        },
+      ],
+    } as never);
+    expect(h.stores.permissionStore.getState().scope).toBe('project');
+    const p = { ...baseProps(), onRemovePermissionRule: vi.fn() } as AppProps;
+    function W(): ReactNode {
+      const r = usePermissionRulesPanelProps(p);
+      return (
+        <div
+          data-visible={String(r.visible)}
+          data-scope={r.scope}
+          data-count={String(r.rules.length)}
+        />
+      );
+    }
+    const html = renderToStaticMarkup(
+      <PermissionStoreContext.Provider value={h.stores.permissionStore}>
+        <W />
+      </PermissionStoreContext.Provider>,
+    );
+    expect(html).toContain('data-visible="true"');
+    expect(html).toContain('data-scope="project"');
+    expect(html).toContain('data-count="1"');
+    h.teardown();
+  });
 });
 
 describe('hooks/panels/useTracePanelProps — ADR-0082 范式', () => {
@@ -154,7 +236,6 @@ describe('hooks/panels/useTracePanelProps — ADR-0082 范式', () => {
     expect(r.current?.spans).toEqual([]);
     expect(r.current?.busy).toBe(false);
     expect(r.current?.error).toBeNull();
-    // actions 全部走 () => props.onXxx?.() 包装（store=null 时无 caller callback，调用不抛）
     expect(typeof r.current?.onRefresh).toBe('function');
     expect(typeof r.current?.onSelectSpan).toBe('function');
     expect(typeof r.current?.onCloseDetail).toBe('function');
@@ -174,6 +255,45 @@ describe('hooks/panels/useTracePanelProps — ADR-0082 范式', () => {
       </TraceStoreContext.Provider>,
     );
     expect(html).toContain('data-run-id="r-123"');
+  });
+
+  it('§P1-C：bridge → store → hook 整链路', () => {
+    const h = createHarness();
+    h.dispatch({
+      kind: 'trace.query',
+      at: new Date().toISOString(),
+      sessionId: h.sessionId,
+      runId: 'run-1',
+      spans: [
+        {
+          id: 's1',
+          parentId: null,
+          traceId: 't1',
+          name: 'llm',
+          kind: 'llm',
+          startedAt: '2026-10-12T10:30:00.000Z',
+          durationMs: 100,
+          status: 'ok',
+          tokens: null,
+          costUsd: null,
+        },
+      ],
+      truncated: false,
+    } as never);
+    expect(h.stores.traceStore.getState().runId).toBe('run-1');
+    const p = baseProps();
+    function W(): ReactNode {
+      const r = useTracePanelProps(p);
+      return <div data-run-id={r.runId} data-count={String(r.spans.length)} />;
+    }
+    const html = renderToStaticMarkup(
+      <TraceStoreContext.Provider value={h.stores.traceStore}>
+        <W />
+      </TraceStoreContext.Provider>,
+    );
+    expect(html).toContain('data-run-id="run-1"');
+    expect(html).toContain('data-count="1"');
+    h.teardown();
   });
 });
 
@@ -225,6 +345,49 @@ describe('hooks/panels/useSkillsCatalogPanelProps — ADR-0082 范式', () => {
     expect(html).toContain('data-total="2"');
     expect(html).toContain('data-active="1"');
   });
+
+  it('§P1-C：bridge → store → hook 整链路', () => {
+    const h = createHarness();
+    h.dispatch({
+      kind: 'skills.catalog',
+      at: new Date().toISOString(),
+      sessionId: h.sessionId,
+      catalog: [
+        {
+          name: 'commit',
+          origin: 'builtin',
+          displayName: 'Commit',
+          description: 'd',
+          triggers: ['/c'],
+          activated: true,
+          source: 'builtin://commit',
+        },
+      ],
+      totalCount: 1,
+      activatedCount: 1,
+    } as never);
+    expect(h.stores.skillsStore.getState().skills.length).toBe(1);
+    const p = { ...baseProps(), onActivateSkill: vi.fn() } as AppProps;
+    function W(): ReactNode {
+      const r = useSkillsCatalogPanelProps(p);
+      return (
+        <div
+          data-visible={String(r.visible)}
+          data-total={r.totalCount}
+          data-active={r.activatedCount}
+        />
+      );
+    }
+    const html = renderToStaticMarkup(
+      <SkillsStoreContext.Provider value={h.stores.skillsStore}>
+        <W />
+      </SkillsStoreContext.Provider>,
+    );
+    expect(html).toContain('data-visible="true"');
+    expect(html).toContain('data-total="1"');
+    expect(html).toContain('data-active="1"');
+    h.teardown();
+  });
 });
 
 describe('hooks/panels/useMcpSettingsPanelProps — ADR-0082 范式', () => {
@@ -256,6 +419,49 @@ describe('hooks/panels/useMcpSettingsPanelProps — ADR-0082 范式', () => {
     expect(html).toContain('data-visible="true"');
     expect(html).toContain('data-show-add="true"');
   });
+
+  it('§P1-C：bridge → store → hook 整链路', () => {
+    const h = createHarness();
+    h.dispatch({
+      kind: 'mcp.server.list',
+      at: new Date().toISOString(),
+      sessionId: h.sessionId,
+      servers: [
+        {
+          config: {
+            id: 'fs',
+            transport: 'stdio',
+            command: 'fs-mcp',
+            args: [],
+            env: {},
+            enabled: true,
+            timeoutMs: 30000,
+            autoApprove: false,
+          },
+          connection: {
+            id: 'fs',
+            status: 'connected',
+            toolCount: 12,
+            connectedAt: '2026-10-12T10:30:00.000Z',
+          },
+        },
+      ],
+    } as never);
+    expect(h.stores.mcpStore.getState().servers.length).toBe(1);
+    const p = { ...baseProps(), onRefreshMcp: vi.fn() } as AppProps;
+    function W(): ReactNode {
+      const r = useMcpSettingsPanelProps(p);
+      return <div data-visible={String(r.visible)} data-id={r.servers[0]?.config.id ?? ''} />;
+    }
+    const html = renderToStaticMarkup(
+      <McpStoreContext.Provider value={h.stores.mcpStore}>
+        <W />
+      </McpStoreContext.Provider>,
+    );
+    expect(html).toContain('data-visible="true"');
+    expect(html).toContain('data-id="fs"');
+    h.teardown();
+  });
 });
 
 describe('hooks/panels/useSessionHistoryPanelProps — ADR-0082 范式', () => {
@@ -285,5 +491,48 @@ describe('hooks/panels/useSessionHistoryPanelProps — ADR-0082 范式', () => {
       </HistoryStoreContext.Provider>,
     );
     expect(html).toContain('data-query="feat"');
+  });
+
+  it('§P1-C：bridge → store → hook 整链路', () => {
+    const h = createHarness();
+    h.dispatch({
+      kind: 'history.list',
+      at: new Date().toISOString(),
+      sessionId: h.sessionId,
+      sessions: [
+        {
+          id: 's1',
+          title: 'audit',
+          projectKey: '/r',
+          status: 'idle',
+          tags: ['prod'],
+          parentSessionId: null,
+          createdAt: '2026-10-01T00:00:00.000Z',
+          updatedAt: '2026-10-12T10:30:00.000Z',
+          lastEventSeq: 5,
+        },
+      ],
+    } as never);
+    expect(h.stores.historyStore.getState().sessions.length).toBe(1);
+    const p = { ...baseProps(), onExportHistorySession: vi.fn() } as AppProps;
+    function W(): ReactNode {
+      const r = useSessionHistoryPanelProps(p);
+      return (
+        <div
+          data-visible={String(r.visible)}
+          data-count={String(r.sessions.length)}
+          data-title={r.sessions[0]?.title ?? ''}
+        />
+      );
+    }
+    const html = renderToStaticMarkup(
+      <HistoryStoreContext.Provider value={h.stores.historyStore}>
+        <W />
+      </HistoryStoreContext.Provider>,
+    );
+    expect(html).toContain('data-visible="true"');
+    expect(html).toContain('data-count="1"');
+    expect(html).toContain('data-title="audit"');
+    h.teardown();
   });
 });

@@ -222,10 +222,152 @@ describe('HookRegistry（§9.7 执行语义）', () => {
     expect(reg.list().length).toBe(0);
   });
 
-  it('BUILTIN_HOOKS：7 条、id 唯一、priority 均为 1000（§9.7 不可禁用）', () => {
-    expect(BUILTIN_HOOKS.length).toBe(7);
-    expect(new Set(BUILTIN_HOOKS.map((h) => h.id)).size).toBe(7);
+  it('BUILTIN_HOOKS：22 条覆盖全部 22 个 HookPoint，id 唯一，priority 均为 1000（§9.7 不可禁用）', () => {
+    // §19 M4-07：22 条（每个 HookPoint 至少一条内置 hook 占位）；ALL_HOOK_POINTS 共 22 项。
+    expect(BUILTIN_HOOKS.length).toBe(22);
+    expect(new Set(BUILTIN_HOOKS.map((h) => h.id)).size).toBe(22);
     for (const h of BUILTIN_HOOKS) expect(h.priority).toBe(1000);
+    // 22 个 HookPoint 都有对应内置 hook（§19 M4-07「全部 21 个 HookPoint」）
+    const { ALL_HOOK_POINTS } = require('@shanhai/contracts');
+    const covered = new Set(BUILTIN_HOOKS.map((h) => h.point));
+    for (const point of ALL_HOOK_POINTS) {
+      expect(covered.has(point)).toBe(true);
+    }
+  });
+
+  // §19 M4-07：每个 HookPoint 至少一个执行测试（payload 类型 / handler 返回类型 / run 不抛错）。
+  // 22 个 HookPoint 逐一覆盖 = 「全部 21 个 HookPoint」+「error」（§9.7 第 22 个）。
+  it.each([
+    ['session.start', { sessionId: asSessionId('s1'), workspaceRoot: '/ws' }],
+    ['session.end', { sessionId: asSessionId('s1') }],
+    ['run.start', { sessionId: asSessionId('s1'), runId: 'r1' as never, trigger: 'user' }],
+    ['run.end', { sessionId: asSessionId('s1'), runId: 'r1' as never, status: 'completed' }],
+    ['prompt.build.before', { sessionId: asSessionId('s1'), messages: [] }],
+    ['prompt.build.after', { sessionId: asSessionId('s1'), messages: [], tokens: 100 }],
+    ['llm.request.before', { sessionId: asSessionId('s1'), request: {} as never }],
+    ['llm.response.after', { sessionId: asSessionId('s1'), chunks: [] }],
+    [
+      'tool.call.before',
+      { sessionId: asSessionId('s1'), toolName: 'read_file', args: {}, toolCallId: 'tc1' },
+    ],
+    [
+      'tool.call.after',
+      {
+        sessionId: asSessionId('s1'),
+        toolName: 'read_file',
+        toolCallId: 'tc1',
+        result: null,
+        durationMs: 10,
+      },
+    ],
+    [
+      'tool.call.error',
+      {
+        sessionId: asSessionId('s1'),
+        toolName: 'read_file',
+        toolCallId: 'tc1',
+        error: new Error('x'),
+      },
+    ],
+    ['context.compact.before', { sessionId: asSessionId('s1'), fromLevel: 1, toLevel: 2 }],
+    ['context.compact.after', { sessionId: asSessionId('s1'), tokensSaved: 100 }],
+    [
+      'permission.request',
+      { sessionId: asSessionId('s1'), toolName: 'read_file', tier: 'read' as never },
+    ],
+    [
+      'permission.decide',
+      { sessionId: asSessionId('s1'), toolName: 'read_file', decision: 'allow' as const },
+    ],
+    ['memory.write', { sessionId: asSessionId('s1'), entryId: 'm1', content: 'hello' }],
+    ['memory.recall', { sessionId: asSessionId('s1'), query: 'auth', resultIds: [] }],
+    ['file.write.before', { path: '/tmp/a.ts', content: 'x' }],
+    ['file.write.after', { path: '/tmp/a.ts', bytes: 100 }],
+    ['command.exec.before', { command: 'ls' }],
+    ['command.exec.after', { command: 'ls', exitCode: 0, durationMs: 10 }],
+    ['error', { error: new Error('x') }],
+  ] as const)('HookPoint %s 可注册 + run 不抛错', async (point, payload) => {
+    const reg = makeRegistry();
+    let called = false;
+    reg.register(
+      point,
+      () => {
+        called = true;
+        return { action: 'continue' } as never;
+      },
+      { id: `test:${point}`, source: 'test', priority: 0 },
+    );
+    const out = await reg.run(point, payload as never);
+    expect(called).toBe(true);
+    expect(out.blocked).toBe(false);
+  });
+
+  it('HookControl.skip() 标记后，registry 不立即 block（§9.7 继续后续 hook）', async () => {
+    const reg = makeRegistry();
+    const order: string[] = [];
+    reg.register(
+      'session.start',
+      (_payload, ctrl) => {
+        ctrl.skip();
+        order.push('skipper');
+        return { action: 'continue' } as const;
+      },
+      { id: 'skipper', source: 'test', priority: 10 },
+    );
+    reg.register(
+      'session.start',
+      () => {
+        order.push('observer');
+        return { action: 'continue' } as const;
+      },
+      { id: 'observer', source: 'test', priority: 1 },
+    );
+    const out = await reg.run('session.start', startPayload());
+    expect(order).toEqual(['skipper', 'observer']);
+    expect(out.blocked).toBe(false);
+  });
+
+  it('HookControl.log(level,msg) error/warn 不抛（§9.7 标准 logger 入口）', async () => {
+    const reg = makeRegistry();
+    const seen: string[][] = [];
+    reg.register(
+      'session.start',
+      (_payload, ctrl) => {
+        ctrl.log('error', 'test-error-msg');
+        ctrl.log('warn', 'test-warn-msg');
+        return { action: 'continue' } as const;
+      },
+      { id: 'logger', source: 'test', priority: 0 },
+    );
+    // 静默 console error/warn（测试副作用）—— log 调 console.error(prefix, msg)
+    // 即两个参数都传给 console.*，spy 收集多参数
+    const errSpy = vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => {
+      seen.push(args.map(String));
+    });
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation((...args: unknown[]) => {
+      seen.push(args.map(String));
+    });
+    try {
+      const out = await reg.run('session.start', startPayload());
+      expect(out.blocked).toBe(false);
+      const flat = seen.flat();
+      expect(flat.some((s) => s.includes('test-error-msg'))).toBe(true);
+      expect(flat.some((s) => s.includes('test-warn-msg'))).toBe(true);
+    } finally {
+      errSpy.mockRestore();
+      warnSpy.mockRestore();
+    }
+  });
+
+  it('handler 返回 undefined 视为 continue（§9.7：handler 可省略 action）', async () => {
+    const reg = makeRegistry();
+    reg.register('session.start', () => undefined as never, {
+      id: 'noop',
+      source: 'test',
+      priority: 0,
+    });
+    const out = await reg.run('session.start', startPayload());
+    expect(out.blocked).toBe(false);
   });
 });
 
