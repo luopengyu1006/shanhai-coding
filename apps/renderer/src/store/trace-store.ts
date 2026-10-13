@@ -13,7 +13,8 @@
  *  与 task / mcp / permission / history / skills / dashboardV2 store 同型：
  *  基于 createDomainStore 范式。trace 数据扁平：runId + spans + selectedSpanId + detail。
  */
-import type { SpanView, SpanDetailView } from '../app/trace.tsx';
+import type { SpanView } from '@shanhai/contracts';
+import type { SpanDetailView } from '../app/trace.tsx';
 import { createDomainStore, type DomainStore } from './create-domain-store.ts';
 
 export interface TraceState {

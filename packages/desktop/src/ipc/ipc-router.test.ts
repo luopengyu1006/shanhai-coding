@@ -1,4 +1,4 @@
-import type { AgentEvent, SessionId } from '@shanhai/contracts';
+import type { AgentEvent, RendererEvent, SessionId } from '@shanhai/contracts';
 import { asSessionId } from '@shanhai/contracts';
 import { describe, expect, it, vi } from 'vitest';
 import type { RuntimeHandle } from './../runtime/runtime-bootstrap.ts';
@@ -41,11 +41,11 @@ import {
 function makeRouter(opts: { healthy?: boolean; pending?: number } = {}) {
   const healthy = opts.healthy ?? true;
   const pending = opts.pending ?? 0;
-  const sent: Array<{ channel: string; event: AgentEvent; sessionId: string }> = [];
+  const sent: Array<{ channel: string; event: RendererEvent; sessionId: string }> = [];
   const sink = {
     isConsumerHealthy: () => healthy,
     pendingDeltaCount: () => pending,
-    send: vi.fn((env: { channel: string; event: AgentEvent; sessionId: string }) => sent.push(env)),
+    send: vi.fn((env: { channel: string; event: RendererEvent; sessionId: string }) => sent.push(env)),
   };
   const stubRuntime = {} as RuntimeHandle;
   const router = new IpcRouter({ sink, runtime: stubRuntime });
@@ -266,11 +266,11 @@ function makePoolRouter(opts: { poolMax?: number } = {}) {
   } as unknown as RuntimeHandle;
   void subscriptionIdBySession;
 
-  const sent: Array<{ channel: string; event: AgentEvent; sessionId: string }> = [];
+  const sent: Array<{ channel: string; event: RendererEvent; sessionId: string }> = [];
   const sink = {
     isConsumerHealthy: () => true,
     pendingDeltaCount: () => 0,
-    send: (env: { channel: string; event: AgentEvent; sessionId: string }) => {
+    send: (env: { channel: string; event: RendererEvent; sessionId: string }) => {
       sent.push(env);
     },
   };
@@ -579,11 +579,11 @@ function makeTaskRouter() {
     now: () => new Date('2026-10-11T10:00:00.000Z'),
     idFactory: () => `task_${Math.random().toString(36).slice(2, 10)}`,
   });
-  const sent: Array<{ channel: string; event: AgentEvent; sessionId: string }> = [];
+  const sent: Array<{ channel: string; event: RendererEvent; sessionId: string }> = [];
   const sink = {
     isConsumerHealthy: () => true,
     pendingDeltaCount: () => 0,
-    send: (env: { channel: string; event: AgentEvent; sessionId: string }) => {
+    send: (env: { channel: string; event: RendererEvent; sessionId: string }) => {
       sent.push(env);
     },
   };
@@ -1827,11 +1827,11 @@ describe('IpcRouter — §19 M5-17 Trace 浏览器 2 channel', () => {
 // ─── §19 M4-09 / ADR-0052：Skills 加载器 3 channel（ipc-router）───────────────
 
 function makeSkillsRouter(opts: { skills?: SkillsLoaderRuntime } = {}) {
-  const sent: Array<{ channel: string; event: AgentEvent; sessionId: string }> = [];
+  const sent: Array<{ channel: string; event: RendererEvent; sessionId: string }> = [];
   const sink = {
     isConsumerHealthy: () => true,
     pendingDeltaCount: () => 0,
-    send: vi.fn((env: { channel: string; event: AgentEvent; sessionId: string }) => sent.push(env)),
+    send: vi.fn((env: { channel: string; event: RendererEvent; sessionId: string }) => sent.push(env)),
   };
   const stubRuntime = {} as RuntimeHandle;
   const routerOpts: ConstructorParameters<typeof IpcRouter>[0] = {
@@ -2098,11 +2098,11 @@ import { join } from 'node:path';
 import { McpBridge } from '@shanhai/plugins';
 
 function makeMcpCtx(opts: { mcpBridge?: McpBridge; dataDir?: string } = {}) {
-  const sent: Array<{ channel: string; event: AgentEvent; sessionId: string }> = [];
+  const sent: Array<{ channel: string; event: RendererEvent; sessionId: string }> = [];
   const sink = {
     isConsumerHealthy: () => true,
     pendingDeltaCount: () => 0,
-    send: vi.fn((env: { channel: string; event: AgentEvent; sessionId: string }) => sent.push(env)),
+    send: vi.fn((env: { channel: string; event: RendererEvent; sessionId: string }) => sent.push(env)),
   };
   const dataDir = opts.dataDir ?? mkdtempSync(join(tmpdir(), 'shanhai-mcp-ipc-'));
   const router = new IpcRouter({

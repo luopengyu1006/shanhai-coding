@@ -18,7 +18,7 @@ import {
   useRef,
   useSyncExternalStore,
 } from 'react';
-import type { IpcEventEnvelope, SessionId } from '@shanhai/contracts';
+import type { AgentEvent, IpcEventEnvelope, SessionId } from '@shanhai/contracts';
 import type { ShanhaiApi } from '../ipc/bridge.ts';
 import {
   createSessionStore,
@@ -51,7 +51,10 @@ export function StoreProvider({ api, children }: StoreProviderProps): ReactNode 
     const off = api.onEvent((env: IpcEventEnvelope) => {
       const dispatch = storeRef.current?.dispatch;
       if (!dispatch) return;
-      dispatch({ type: 'event', sessionId: env.sessionId, event: env.event });
+      // §C+ / ADR-0080：env.event 是 RendererEvent（含 6 个 request-response 域）；
+      //   session reducer 只处理 AgentEvent 子集，其它 kind 在 reducer 的 switch 里静默 no-op。
+      //   因此 cast 是安全的 —— 非 AgentEvent kind 不进 reducer 业务路径。
+      dispatch({ type: 'event', sessionId: env.sessionId, event: env.event as AgentEvent });
     });
     return () => off();
   }, [api]);

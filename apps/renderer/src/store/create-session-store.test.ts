@@ -81,7 +81,9 @@ describe('bridge → store 集成（§C.3）', () => {
    */
   function wire(store: SessionStore, bridge: ReturnType<typeof createStubBridge>) {
     return bridge.onEvent((env) => {
-      store.dispatch({ type: 'event', sessionId: env.sessionId, event: env.event });
+      // §C+ / ADR-0080：env.event 是 RendererEvent；session reducer 只处理 AgentEvent 子集，
+      //   其它 kind 走 switch 的静默 no-op 分支（lastAction 标记 `event:<kind>`）。
+      store.dispatch({ type: 'event', sessionId: env.sessionId, event: env.event as AgentEvent });
     });
   }
 

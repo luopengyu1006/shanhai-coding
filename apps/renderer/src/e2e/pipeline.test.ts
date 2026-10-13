@@ -22,9 +22,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type {
   AgentEvent,
   IpcEventEnvelope,
+  McpServerListEntry,
   MessageId,
+  PermissionRule,
+  RendererEvent,
   RunId,
+  ScheduledTask,
+  SessionHistoryListResult,
   SessionId,
+  TaskId,
 } from '@shanhai/contracts';
 import {
   bufferingSink,
@@ -55,7 +61,7 @@ import {
 } from '../hooks/selectors.ts';
 import type { AppProps } from '../main.tsx';
 import { createDomainStore, type DomainStore } from '../store/create-domain-store.ts';
-import type { SpanView } from '../app/trace.tsx';
+import type { SpanView } from '@shanhai/contracts';
 import type { SkillCatalogView } from '../app/skills-catalog.tsx';
 import type { McpServerListEntryView } from '../app/mcp-settings-panel.tsx';
 import type { PermissionRuleView } from '../app/permission-rules.tsx';
@@ -120,14 +126,14 @@ function makeEvents() {
       messageId: mid,
       text: 'hello world',
     } satisfies AgentEvent,
-    // §19 M5-11 task.* ：task.list 是 request 响应（非 AgentEvent）
+    // §19 M5-11 task.* ：task.list 是 request 响应（RendererTaskListEvent）
     task: {
       kind: 'task.list',
       at: new Date().toISOString(),
       sessionId: sid,
       tasks: [
         {
-          id: 't1',
+          id: 't1' as TaskId,
           name: 'nightly-backup',
           kind: 'cron',
           cron: '0 2 * * *',
@@ -136,10 +142,10 @@ function makeEvents() {
           lastRunAt: null,
           nextRunAt: '2026-10-14T02:00:00.000Z',
           createdAt: '2026-10-01T00:00:00.000Z',
-        } satisfies ScheduledTaskView,
+        } as ScheduledTask,
       ],
-    } as unknown as AgentEvent,
-    // §19 M4-04 mcp.* ：mcp.server.list 是 request 响应
+    } satisfies RendererEvent,
+    // §19 M4-04 mcp.* ：mcp.server.list 是 request 响应（RendererMcpServerListEvent）
     mcp: {
       kind: 'mcp.server.list',
       at: new Date().toISOString(),
@@ -162,10 +168,10 @@ function makeEvents() {
             toolCount: 12,
             connectedAt: '2026-10-12T10:30:00.000Z',
           },
-        } satisfies McpServerListEntryView,
-      ],
-    } as unknown as AgentEvent,
-    // §19 M5-16 permission.* ：permission.rules.list 是 request 响应
+        },
+      ] as readonly McpServerListEntry[],
+    } satisfies RendererEvent,
+    // §19 M5-16 permission.* ：permission.rules.list 是 request 响应（RendererPermissionRulesListEvent）
     permission: {
       kind: 'permission.rules.list',
       at: new Date().toISOString(),
@@ -175,34 +181,39 @@ function makeEvents() {
         {
           id: 'r1',
           scope: 'project',
+          projectKey: null,
+          sessionId: null,
+          match: {
+            toolName: 'bash',
+            pattern: 'rm -rf',
+          },
           effect: 'deny',
-          toolName: 'bash',
-          commandPrefixes: ['rm -rf'],
+          fingerprint: 'fp1',
           hitCount: 0,
           createdAt: '2026-10-12T10:30:00.000Z',
-        } satisfies PermissionRuleView,
-      ],
-    } as unknown as AgentEvent,
-    // §19 M5-09 history.* ：history.list 是 request 响应
+        },
+      ] as readonly PermissionRule[],
+    } satisfies RendererEvent,
+    // §19 M5-09 history.* ：history.list 是 request 响应（RendererHistoryListEvent）
     history: {
       kind: 'history.list',
       at: new Date().toISOString(),
       sessionId: sid,
       sessions: [
         {
-          id: 's1',
+          id: 's1' as SessionId,
           title: 'audit',
           projectKey: '/r',
           status: 'idle',
-          tags: ['prod'],
+          tags: ['prod'] as readonly string[],
           parentSessionId: null,
           createdAt: '2026-10-01T00:00:00.000Z',
           updatedAt: '2026-10-12T10:30:00.000Z',
           lastEventSeq: 5,
-        } satisfies SessionHistoryItemView,
-      ],
-    } as unknown as AgentEvent,
-    // §19 M4-09 skills.* ：skills.catalog 是 request 响应
+        },
+      ] as SessionHistoryListResult['sessions'],
+    } satisfies RendererEvent,
+    // §19 M4-09 skills.* ：skills.catalog 是 request 响应（RendererSkillsCatalogEvent）
     skills: {
       kind: 'skills.catalog',
       at: new Date().toISOString(),
@@ -213,18 +224,20 @@ function makeEvents() {
           origin: 'builtin',
           displayName: 'Commit',
           description: 'auto commit',
-          triggers: ['/c'],
+          triggers: ['/c'] as readonly string[],
           activated: true,
           source: 'builtin://commit',
-        } satisfies SkillCatalogView,
-      ],
-    } as unknown as AgentEvent,
-    // §19 M5-17 trace.* ：trace.query 是 request 响应
+        },
+      ] as readonly SkillCatalogView[],
+      totalCount: 1,
+      activatedCount: 1,
+    } satisfies RendererEvent,
+    // §19 M5-17 trace.* ：trace.query 是 request 响应（RendererTraceQueryEvent）
     trace: {
       kind: 'trace.query',
       at: new Date().toISOString(),
       sessionId: sid,
-      runId: 'run-1',
+      runId: 'run-1' as RunId,
       spans: [
         {
           id: 's1',
@@ -235,11 +248,14 @@ function makeEvents() {
           startedAt: '2026-10-12T10:30:00.000Z',
           durationMs: 100,
           status: 'ok',
-          sessionId: 'sess-e2e',
-          runId: 'run-1',
-        } satisfies SpanView,
-      ],
-    } as unknown as AgentEvent,
+          tokens: null,
+          costUsd: null,
+          sessionId: 'sess-e2e' as SessionId,
+          runId: 'run-1' as RunId,
+        } as SpanView,
+      ] as readonly SpanView[],
+      truncated: false,
+    } satisfies RendererEvent,
   };
 }
 
@@ -352,9 +368,9 @@ describe('e2e — full IPC pipeline (main → preload → store → selector)', 
     });
 
     // 模拟 main 端 pool.subscribe 把 event 推到 sink
-    // 6 个 request response 域的 event 在契约层是 request response，不是 AgentEvent；
-    // 这里统一以 unknown 形态灌进 envelope，验证桥接链路。
-    const allEvents: Array<[SessionId, unknown]> = [
+    // 6 个 request response 域的 event 在契约层是 RendererEvent 子集（ADR-0080），
+    //   不再需要 `as unknown as AgentEvent` 强转 —— RendererEvent 联合覆盖了所有 7 种 kind。
+    const allEvents: Array<[SessionId, RendererEvent]> = [
       ['sess-e2e' as SessionId, events.session],
       ['sess-e2e' as SessionId, events.task],
       ['sess-e2e' as SessionId, events.mcp],
@@ -367,7 +383,7 @@ describe('e2e — full IPC pipeline (main → preload → store → selector)', 
       mainSink.send({
         channel: 'shanhai.event',
         sessionId,
-        event: ev as never,
+        event: ev,
         at: new Date().toISOString(),
       });
     }
@@ -385,9 +401,9 @@ describe('e2e — full IPC pipeline (main → preload → store → selector)', 
     // renderer 端：bridge.onEvent → 8 个 store.dispatch
     const bridge = createStubBridge();
     const unsub = bridge.onEvent((env) => {
-      // env.event 在契约层是 AgentEvent；但 e2e 测试故意混入 6 个 request response 域
-      // —— 通过 unknown 通道拿到原始形态做窄化派发。
-      const ev = env.event as unknown as { kind: string } & Record<string, unknown>;
+      // §C+ / ADR-0080：env.event 是 RendererEvent 联合，TS 自动按 kind 窄化，
+      //   不再需要 `as unknown as AgentEvent` 强转。
+      const ev = env.event;
       // session 域（含 text.delta / tool.call / budget.update / state-change）
       if (
         ev.kind === 'text.delta' ||
@@ -398,64 +414,55 @@ describe('e2e — full IPC pipeline (main → preload → store → selector)', 
         sessionStore.dispatch({
           type: 'event',
           sessionId: ('sess-e2e' as SessionId),
-          event: env.event as AgentEvent,
+          event: ev,
         });
       }
       // task 域
       if (ev.kind === 'task.list') {
-        taskStore.dispatch({
-          type: 'list/set',
-          tasks: (ev as unknown as { tasks: readonly unknown[] }).tasks as never,
-        });
+        taskStore.dispatch({ type: 'list/set', tasks: ev.tasks });
       }
       // mcp 域
       if (ev.kind === 'mcp.server.list') {
-        mcpStore.dispatch({
-          type: 'list/set',
-          servers: (ev as unknown as { servers: readonly unknown[] }).servers as never,
-        });
+        mcpStore.dispatch({ type: 'list/set', servers: ev.servers });
       }
       // permission 域
+      // §0.4 边界：RendererEvent 携带 contracts 层 PermissionRule（nested match），
+      //   renderer store 需要 PermissionRuleView（denormalized）。这里做最小 transform，
+      //   真实 wire 层会做完整映射。
       if (ev.kind === 'permission.rules.list') {
-        permissionStore.dispatch({
-          type: 'list/set',
-          rules: (ev as unknown as { rules: readonly unknown[] }).rules as never,
-        });
-        permissionStore.dispatch({
-          type: 'setScope',
-          scope: (ev as unknown as { scope: 'project' | 'session' | 'global' | 'once' | 'all' }).scope,
-        });
+        const rules = ev.rules.map((r) => ({
+          id: r.id,
+          scope: r.scope,
+          effect: r.effect,
+          toolName: r.match.toolName,
+          ...(r.match.pathGlobs ? { pathGlobs: r.match.pathGlobs } : {}),
+          ...(r.match.argPatterns
+            ? { commandPrefixes: Object.keys(r.match.argPatterns) }
+            : {}),
+          hitCount: r.hitCount,
+          createdAt: r.createdAt,
+        }));
+        permissionStore.dispatch({ type: 'list/set', rules });
+        permissionStore.dispatch({ type: 'setScope', scope: ev.scope });
       }
       // history 域
       if (ev.kind === 'history.list') {
-        historyStore.dispatch({
-          type: 'list/set',
-          sessions: (ev as unknown as { sessions: readonly unknown[] }).sessions as never,
-        });
+        historyStore.dispatch({ type: 'list/set', sessions: ev.sessions });
       }
       // skills 域
       if (ev.kind === 'skills.catalog') {
-        skillsStore.dispatch({
-          type: 'catalog/set',
-          skills: (ev as unknown as { catalog: readonly unknown[] }).catalog as never,
-        });
+        skillsStore.dispatch({ type: 'catalog/set', skills: ev.catalog });
       }
       // trace 域
       if (ev.kind === 'trace.query') {
-        traceStore.dispatch({
-          type: 'spans/set',
-          spans: (ev as unknown as { spans: readonly unknown[] }).spans as never,
-        });
-        traceStore.dispatch({
-          type: 'setRunId',
-          runId: (ev as unknown as { runId: RunId }).runId,
-        });
+        traceStore.dispatch({ type: 'spans/set', spans: ev.spans });
+        traceStore.dispatch({ type: 'setRunId', runId: ev.runId ?? '' });
       }
     });
 
     // 把 main → renderer 的 envelopes 全部派发到 bridge
     for (const env of envelopes) {
-      bridge.emitEvent(env.sessionId, env.event as AgentEvent);
+      bridge.emitEvent(env.sessionId, env.event);
     }
 
     // 验证 8 个 store 各自被正确填充
@@ -557,30 +564,19 @@ describe('e2e — full IPC pipeline (main → preload → store → selector)', 
     const events = makeEvents();
     const counters = { task: 0, history: 0, mcp: 0 };
     const sub1 = bridge.onEvent((env) => {
-      const kind = (env.event as unknown as { kind: string }).kind;
-      if (kind === 'task.list') counters.task += 1;
+      // §C+ / ADR-0080：env.event 是 RendererEvent，TS 直接按 kind 窄化
+      if (env.event.kind === 'task.list') counters.task += 1;
     });
     const sub2 = bridge.onEvent((env) => {
-      const kind = (env.event as unknown as { kind: string }).kind;
-      if (kind === 'history.list') counters.history += 1;
+      if (env.event.kind === 'history.list') counters.history += 1;
     });
     const sub3 = bridge.onEvent((env) => {
-      const kind = (env.event as unknown as { kind: string }).kind;
-      if (kind === 'mcp.server.list') counters.mcp += 1;
+      if (env.event.kind === 'mcp.server.list') counters.mcp += 1;
     });
 
-    bridge.emitEvent(
-      'sess-e2e' as SessionId,
-      events.task as unknown as AgentEvent,
-    );
-    bridge.emitEvent(
-      'sess-e2e' as SessionId,
-      events.history as unknown as AgentEvent,
-    );
-    bridge.emitEvent(
-      'sess-e2e' as SessionId,
-      events.mcp as unknown as AgentEvent,
-    );
+    bridge.emitEvent('sess-e2e' as SessionId, events.task);
+    bridge.emitEvent('sess-e2e' as SessionId, events.history);
+    bridge.emitEvent('sess-e2e' as SessionId, events.mcp);
 
     expect(counters.task).toBe(1);
     expect(counters.history).toBe(1);
@@ -590,10 +586,7 @@ describe('e2e — full IPC pipeline (main → preload → store → selector)', 
     sub2();
     sub3();
 
-    bridge.emitEvent(
-      'sess-e2e' as SessionId,
-      events.task as unknown as AgentEvent,
-    );
+    bridge.emitEvent('sess-e2e' as SessionId, events.task);
     expect(counters.task).toBe(1); // 取消订阅后不再收到
   });
 });

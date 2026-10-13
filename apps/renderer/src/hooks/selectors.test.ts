@@ -27,7 +27,8 @@ import type { McpServerListEntryView, McpToolView } from '../app/mcp-settings-pa
 import type { PermissionRuleView } from '../app/permission-rules.tsx';
 import type { SessionHistoryItemView, SessionHistorySearchResultView } from '../app/session-history.tsx';
 import type { SkillCatalogView } from '../app/skills-catalog.tsx';
-import type { SpanView, SpanDetailView } from '../app/trace.tsx';
+import type { SpanView } from '@shanhai/contracts';
+import type { SpanDetailView } from '../app/trace.tsx';
 import type { BudgetStatusView } from '@shanhai/contracts';
 
 /**
@@ -561,6 +562,8 @@ describe('hooks/selectors/selectTrace', () => {
       startedAt: '2026-10-12T10:30:00.000Z',
       durationMs: 100,
       status: 'ok',
+      tokens: null,
+      costUsd: null,
       sessionId: null,
       runId: null,
     };
@@ -580,6 +583,8 @@ describe('hooks/selectors/selectTrace', () => {
       startedAt: '2026-10-12T10:30:00.000Z',
       durationMs: 1,
       status: 'ok',
+      tokens: null,
+      costUsd: null,
       sessionId: null,
       runId: null,
     };

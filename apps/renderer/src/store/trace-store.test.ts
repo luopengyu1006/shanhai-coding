@@ -12,7 +12,8 @@ import {
   traceReducer,
   type TraceState,
 } from './trace-store.ts';
-import type { SpanView, SpanDetailView } from '../app/trace.tsx';
+import type { SpanView } from '@shanhai/contracts';
+import type { SpanDetailView } from '../app/trace.tsx';
 
 function makeSpan(overrides: Partial<SpanView> = {}): SpanView {
   return {
@@ -24,6 +25,8 @@ function makeSpan(overrides: Partial<SpanView> = {}): SpanView {
     startedAt: '2026-10-12T10:30:00.000Z',
     durationMs: 100,
     status: 'ok',
+    tokens: null,
+    costUsd: null,
     sessionId: null,
     runId: null,
     ...overrides,

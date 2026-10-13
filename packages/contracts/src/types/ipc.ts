@@ -2,7 +2,86 @@ import type { AgentEvent } from './agent-event.ts';
 import type { IsoTimestamp, ProfileId, RunId, SessionId, TaskId } from './ids.ts';
 import type { AllowScope, PermissionRule, PermissionTier, UserQuestion } from './permission.ts';
 import type { McpServerStatus, McpTransport } from './plugin.ts';
-import type { EnqueueInput, TaskKind } from './task.ts';
+import type { EnqueueInput, ScheduledTask, TaskKind } from './task.ts';
+import type { SpanView } from './trace.ts';
+
+/**
+ * RendererEvent — §C+ / ADR-0080：renderer 端通过 `shanhai.event` 信道接收的事件全集
+ *
+ *  历史上 `IpcEventEnvelope.event` 字段类型为 `AgentEvent`（runtime stream event 联合）；
+ *  §C+ 8 域接入后，6 个 request-response 域（task / mcp / permission / history / skills / trace）
+ *  的 list / catalog / query 也通过同一 envelope 推送 —— 它们在契约层是 IPC result，不是 AgentEvent。
+ *
+ *  本类型把这些「renderer 端可见的事件形态」合并成一个判别联合：
+ *    - AgentEvent 子集（runtime stream event，session reducer 唯一关心的）
+ *    - 6 个 list / catalog / query request response event（store 接 invoke result 时消费）
+ *
+ *  §0.4 显式失败：未知 kind 走 store reducer 的「暂不处理」分支。
+ */
+// ───── Task 域（§19 M5-11） ──────────────────────────────────────────────────
+export interface RendererTaskListEvent {
+  kind: 'task.list';
+  at: IsoTimestamp;
+  sessionId: SessionId;
+  tasks: readonly ScheduledTask[];
+}
+
+// ───── MCP 域（§19 M4-04） ──────────────────────────────────────────────────
+export interface RendererMcpServerListEvent {
+  kind: 'mcp.server.list';
+  at: IsoTimestamp;
+  sessionId: SessionId;
+  servers: readonly McpServerListEntry[];
+}
+
+// ───── Permission 域（§19 M5-16） ──────────────────────────────────────────
+export interface RendererPermissionRulesListEvent {
+  kind: 'permission.rules.list';
+  at: IsoTimestamp;
+  sessionId: SessionId;
+  /** 过滤 scope：'all' = 不过滤；其余对应 AllowScope */
+  scope: AllowScope | 'all';
+  rules: readonly PermissionRule[];
+}
+
+// ───── History 域（§19 M5-09） ──────────────────────────────────────────────
+export interface RendererHistoryListEvent {
+  kind: 'history.list';
+  at: IsoTimestamp;
+  sessionId: SessionId;
+  sessions: SessionHistoryListResult['sessions'];
+}
+
+// ───── Skills 域（§19 M4-09） ───────────────────────────────────────────────
+export interface RendererSkillsCatalogEvent {
+  kind: 'skills.catalog';
+  at: IsoTimestamp;
+  sessionId: SessionId;
+  catalog: readonly SkillCatalogView[];
+  totalCount: number;
+  activatedCount: number;
+}
+
+// ───── Trace 域（§19 M5-17） ────────────────────────────────────────────────
+export interface RendererTraceQueryEvent {
+  kind: 'trace.query';
+  at: IsoTimestamp;
+  sessionId: SessionId;
+  runId: RunId | null;
+  spans: readonly SpanView[];
+  truncated: boolean;
+}
+
+export type RendererEvent = AgentEvent | (
+  | RendererTaskListEvent
+  | RendererMcpServerListEvent
+  | RendererPermissionRulesListEvent
+  | RendererHistoryListEvent
+  | RendererSkillsCatalogEvent
+  | RendererTraceQueryEvent
+);
+
+export type RendererEventKind = RendererEvent['kind'];
 
 export type IpcRequestId = string & { readonly __brand: 'IpcRequestId' };
 
@@ -89,7 +168,8 @@ export interface IpcResponseEnvelope<TResult = unknown, TError = unknown> {
 export interface IpcEventEnvelope<_TPayload = unknown> {
   channel: 'shanhai.event';
   sessionId: SessionId;
-  event: AgentEvent;
+  /** §C+ / ADR-0080：从 AgentEvent 扩展到 RendererEvent（含 6 个 request-response 域） */
+  event: RendererEvent;
   at: IsoTimestamp;
 }
 

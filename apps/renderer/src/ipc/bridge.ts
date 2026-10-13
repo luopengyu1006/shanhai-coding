@@ -14,6 +14,7 @@ import type {
   IpcEventEnvelope,
   IpcRequestEnvelope,
   IpcResponseEnvelope,
+  RendererEvent,
   SessionId,
 } from '@shanhai/contracts';
 
@@ -85,7 +86,7 @@ export function createStubBridge(): ShanhaiApi & {
     fn: (channel: IpcChannel, params: unknown, requestId: string) => Promise<IpcResponseEnvelope>,
   ) => void;
   /** 手动派发一条事件（测试用） */
-  emitEvent: (sessionId: SessionId, event: AgentEvent) => void;
+  emitEvent: (sessionId: SessionId, event: RendererEvent) => void;
   /** 测试断言：累计 invoke 调用 */
   invocations: Array<{ channel: IpcChannel; params: unknown; requestId: string }>;
 } {
