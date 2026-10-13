@@ -472,3 +472,309 @@
   font-size: 12px;
 }
 
+/* ============================================================================
+ * 阶段 A.8 — 未挂载组件占位样式
+ * 4 个独立组件（terminal / memory / injection-preview / file-tree）从 app/
+ * 搬到 components/ 后由本节提供最小视觉实现。
+ * 后续接 App 入口时，可继续在此细化。
+ * ========================================================================== */
+
+/* ── Memory panel ───────────────────────────────────────────────── */
+.memory-panel {
+  display: flex;
+  flex-direction: column;
+  gap: var(--zh-s-2);
+  padding: var(--zh-s-3);
+  background: var(--zh-bg-elevated);
+  border-radius: var(--zh-r-2);
+}
+.memory-panel header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.memory-panel header h2 {
+  font-family: var(--zh-font-serif);
+  font-size: 13px;
+  color: var(--zh-ink);
+  letter-spacing: 0.06em;
+  margin: 0;
+}
+.memory-panel header button {
+  font-size: 11px;
+  padding: 2px 8px;
+}
+.memory-tabs {
+  display: flex;
+  gap: var(--zh-s-1);
+  flex-wrap: wrap;
+}
+.memory-tabs button {
+  font-size: 11px;
+  padding: 3px 8px;
+  border-radius: var(--zh-r-1);
+  background: transparent;
+  border: 1px solid var(--zh-ink-dim);
+  color: var(--zh-ink-soft);
+}
+.memory-tabs button[data-active="true"] {
+  background: var(--zh-vermilion-soft);
+  color: var(--zh-vermilion);
+  border-color: var(--zh-vermilion);
+}
+.memory-filters {
+  display: flex;
+  gap: var(--zh-s-2);
+}
+.memory-filters input,
+.memory-filters select {
+  flex: 1;
+  min-width: 0;
+  font-size: 12px;
+}
+.memory-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--zh-s-1);
+  max-height: 480px;
+  overflow-y: auto;
+}
+.memory-list .empty {
+  color: var(--zh-ink-mute);
+  font-size: 12px;
+  padding: var(--zh-s-3);
+  text-align: center;
+}
+.memory-row {
+  padding: var(--zh-s-2) var(--zh-s-3);
+  background: var(--zh-bg-raised);
+  border-left: 2px solid var(--zh-ink-dim);
+  border-radius: var(--zh-r-1);
+  font-size: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.memory-row.status-pinned {
+  border-left-color: var(--zh-vermilion);
+}
+.memory-row.status-active {
+  border-left-color: var(--zh-jade);
+}
+.memory-row.status-archived,
+.memory-row.status-rejected {
+  opacity: 0.55;
+}
+
+/* ── Injection preview ─────────────────────────────────────────── */
+.injection-preview {
+  display: flex;
+  flex-direction: column;
+  gap: var(--zh-s-2);
+  padding: var(--zh-s-3);
+  background: var(--zh-bg-elevated);
+  border: 1px solid var(--zh-ink-dim);
+  border-radius: var(--zh-r-2);
+  font-size: 12px;
+}
+.injection-preview header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.injection-preview header h2 {
+  font-family: var(--zh-font-serif);
+  font-size: 12px;
+  color: var(--zh-ink);
+  margin: 0;
+}
+.injection-preview summary {
+  cursor: pointer;
+  font-size: 11px;
+  color: var(--zh-ink-mute);
+}
+.injection-preview ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--zh-s-1);
+}
+.injection-preview li {
+  padding: var(--zh-s-2);
+  background: var(--zh-bg-raised);
+  border-radius: var(--zh-r-1);
+  font-size: 11px;
+  line-height: 1.5;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.injection-preview li[data-truncated="true"] {
+  border-left: 2px solid var(--zh-warn);
+}
+.injection-preview li[data-truncated="false"] {
+  border-left: 2px solid var(--zh-jade);
+}
+.injection-preview .omitted {
+  color: var(--zh-warn);
+  font-size: 11px;
+  padding: var(--zh-s-1) var(--zh-s-2);
+}
+
+/* ── Terminal panel ────────────────────────────────────────────── */
+.terminal-panel {
+  display: flex;
+  flex-direction: column;
+  background: var(--zh-bg);
+  border: 1px solid var(--zh-ink-dim);
+  border-radius: var(--zh-r-2);
+  overflow: hidden;
+  min-height: 240px;
+}
+.terminal-tabs {
+  display: flex;
+  gap: 0;
+  background: var(--zh-bg-elevated);
+  border-bottom: 1px solid var(--zh-ink-dim);
+  flex-wrap: wrap;
+}
+.terminal-tab {
+  font-size: 11px;
+  font-family: var(--zh-font-mono);
+  padding: 4px 10px;
+  border: none;
+  border-right: 1px solid var(--zh-ink-dim);
+  background: transparent;
+  color: var(--zh-ink-soft);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.terminal-tab.active {
+  background: var(--zh-bg);
+  color: var(--zh-ink);
+}
+.terminal-tab .close {
+  font-size: 10px;
+  padding: 0 4px;
+  border: none;
+  background: transparent;
+  color: var(--zh-ink-mute);
+  cursor: pointer;
+}
+.terminal-view {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+}
+.terminal-view-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 4px 10px;
+  font-size: 11px;
+  color: var(--zh-ink-mute);
+  font-family: var(--zh-font-mono);
+  background: var(--zh-bg-elevated);
+  border-bottom: 1px solid var(--zh-ink-dim);
+}
+.terminal-view-header .status {
+  color: var(--zh-jade);
+}
+.terminal-view[data-alive="false"] .status {
+  color: var(--zh-ink-mute);
+}
+.terminal-output {
+  flex: 1;
+  margin: 0;
+  padding: var(--zh-s-3);
+  font-family: var(--zh-font-mono);
+  font-size: 12px;
+  color: var(--zh-ink);
+  background: var(--zh-bg);
+  overflow-y: auto;
+  white-space: pre-wrap;
+  min-height: 120px;
+}
+.terminal-input {
+  display: flex;
+  gap: var(--zh-s-2);
+  padding: var(--zh-s-2);
+  background: var(--zh-bg-elevated);
+  border-top: 1px solid var(--zh-ink-dim);
+}
+.terminal-input textarea {
+  flex: 1;
+  font-family: var(--zh-font-mono);
+  font-size: 12px;
+  resize: none;
+}
+
+/* ── File tree ─────────────────────────────────────────────────── */
+.file-tree {
+  display: flex;
+  flex-direction: column;
+  font-family: var(--zh-font-mono);
+  font-size: 12px;
+  background: var(--zh-bg);
+  color: var(--zh-ink);
+  padding: var(--zh-s-2);
+  border-radius: var(--zh-r-2);
+  border: 1px solid var(--zh-ink-dim);
+  max-height: 480px;
+  overflow-y: auto;
+}
+.file-tree ul {
+  list-style: none;
+  margin: 0;
+  padding: 0 0 0 var(--zh-s-3);
+}
+.file-tree .row {
+  display: flex;
+  align-items: center;
+  gap: var(--zh-s-1);
+  padding: 2px 4px;
+  border-radius: var(--zh-r-1);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.file-tree .row:hover {
+  background: var(--zh-bg-raised);
+}
+.file-tree .row[data-selected="true"] {
+  background: var(--zh-vermilion-soft);
+  color: var(--zh-vermilion);
+}
+.file-tree .row[data-ignored="true"] {
+  opacity: 0.4;
+}
+.file-tree .row[data-change-type="added"] {
+  color: var(--zh-jade);
+}
+.file-tree .row[data-change-type="deleted"] {
+  color: var(--zh-err);
+  text-decoration: line-through;
+}
+.file-tree .row[data-change-type="modified"] {
+  color: var(--zh-vermilion);
+}
+.file-tree .size {
+  margin-left: auto;
+  font-size: 10px;
+  color: var(--zh-ink-mute);
+  font-variant-numeric: tabular-nums;
+}
+.file-tree .empty {
+  color: var(--zh-ink-mute);
+  font-size: 12px;
+  padding: var(--zh-s-3);
+  text-align: center;
+}
+

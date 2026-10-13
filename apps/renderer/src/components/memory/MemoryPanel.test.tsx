@@ -5,7 +5,7 @@ import {
   type MemoryEntryView,
   MemoryPanel,
   memoryPanelReducer,
-} from './memory.tsx';
+} from './MemoryPanel.tsx';
 
 const SAMPLE: MemoryEntryView[] = [
   {

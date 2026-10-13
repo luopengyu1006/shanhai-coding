@@ -1,6 +1,6 @@
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
-import { buildSampleTree, defaultContextMenuActions, FileTree } from './file-tree.tsx';
+import { buildSampleTree, defaultContextMenuActions, FileTree } from './FileTree.tsx';
 
 describe('FileTree (M2-20)', () => {
   it('renders ignored directories with greyed badge', () => {
