@@ -8844,6 +8844,100 @@ $ shanhai run "echo hello" --workspace . --yolo --format=ndjson
 
 详见 [ADR-0071](adr/0071-v1-89-mcp-attach-and-tools-loop.md) + SPEC v1.79 + 本 §89。
 
+## §90 · v1.80 · 2026-10-13 · §9.5 规则 6 MCP prompts 端到端接线（desktop registerPrompts + CLI `/mcp__…` 前缀解析）
+
+### 90.1 一句话总结
+
+**§89.11 遗留 2 件代码层缺陷全清**：①desktop 装配补一行 `mcpBridge.registerPrompts(slashRegistry)` —— 桥接层 `registerPrompts`（[mcp-bridge.ts:359](../packages/plugins/src/mcp-bridge.ts#L359)）此前**仅单测覆盖、生产层从未调用**，接线后 MCP prompts 真注册为 `mcp__<serverId>__<name>` 斜杠命令（§9.5 规则 6 / §9.8），renderer 经既有 `shanhai.slash.invoke` 通道（ADR-0054）即可真调；②CLI 新增 `resolveMcpPromptPrefix` —— `/mcp__<server>__<promptName> [k=v …]` 前缀解析 → `getPrompt` 渲染 → 作本轮 user prompt。§9.5 规则 6 端到端闭环。ADR-0072 + SPEC v1.80 头部 + §21.4 变更行；净增 6 单测；`pnpm verify` EXIT=0。
+
+### 90.2 起点状态盘点（v1.79 baseline）
+
+| 维度 | v1.79 实测 | 本卡影响 |
+|---|---|---|
+| `registerPrompts` 调用点 | **仅单测**（`mcp-stdio-client.test.ts:508`） | → desktop 生产装配 +1 调用 |
+| CLI `/mcp__…` 前缀 | **无**（`mcp__` 仅作工具名） | → 新增 `resolveMcpPromptPrefix` |
+| 事件种类 | `mcp.boot` | → +`mcp.prompt` / `mcp.prompt.error` |
+| vitest | 157 files / 2302 passed | → 2314 passed（+6，下节） |
+
+### 90.3 本批动作清单
+
+**90.3.a · desktop `registerPrompts` 接线**（[main.ts:239](../packages/desktop/src/main/main.ts#L239)）
+
+```ts
+if (mcpEnabled.length > 0) {
+  await mcpBridge.connectAll(mcpEnabled);
+  mcpBridge.attachToRegistry(runtime.toolRegistry);
+  mcpBridge.registerPrompts(slashRegistry);   // ← v1.80 / ADR-0072
+}
+```
+
+`slashRegistry` 在 L218 先于 `mcpBridge`（L233）构造，作用域内可直接引用。无新增 IPC 通道。
+
+**90.3.b · CLI `/mcp__…` 前缀解析**（[program.ts](../packages/cli/src/program.ts)）
+
+新增纯函数 `resolveMcpPromptPrefix(rawPrompt, bridge, cfg)`：
+
+- 正则 `^\/?mcp__([a-zA-Z0-9_-]+)__([a-zA-Z0-9_-]+)(?:\s+([\s\S]*))?$`
+- 命中 → `listPrompts` 取声明参数 → `parsePromptTokens`（复用 [mcp-bridge.ts:489](../packages/plugins/src/mcp-bridge.ts#L489)）→ `getPrompt` → 渲染 `description + [role] text`
+- 返回判别联合：`resolved` / `not_found`（§0.4 不静默）/ `null`（非前缀）
+- `McpPromptSourceLike` + `{ servers: ReadonlyArray<{ id: string }> }` 均 narrow duck-type（注意：`McpServerConfig` 主键是 `id` 而非 `serverId`，`serverId` 由 bridge 内部从 `cfg.id` 派生，见 §9.5 规则 1）
+
+**90.3.c · `executeRun` 抽 helper（second reason: 复杂度）**
+
+`attachMcpAndResolvePrompt(rt, rawPrompt, printEvent)` 合并 v1.89 `connectAll + attachToRegistry` 与 v1.80 prompts 解析为**一次 connect**，返回 `effectivePrompt`；`createSession` 仍用 rawPrompt 作 title，`startRun` 用 effectivePrompt。
+
+> 抽出 helper 的直接触发：内联后 `executeRun` 认知复杂度 **18**（biome `noExcessiveCognitiveComplexity` max 15）→ `pnpm lint` 阻断。这是 §34.4.2 Phase 4「装配层膨胀」信号的又一实证（见 §90.6）。
+
+### 90.4 代码实测证据（端到端，沙箱 mock MCP stdio server）
+
+```bash
+$ $env:SHANHAI_MCP_CONFIG_PATH=<tmp>\mcp.json
+$ shanhai mcp add --id mock-server --command node --args "packages/plugins/test/mock-mcp-server.mjs"
+{"command":"mcp add","added":{"serverId":"mock-server",...,"enabled":true}}
+
+$ shanhai run "/mcp__mock-server__review path=src/example.ts focus=perf" --workspace . --yolo --format=ndjson
+{"kind":"mcp.boot","data":{"summary":"mcp:1/1 connected, 2 tools attached","attachedTools":2}}
+{"kind":"mcp.prompt","data":{"serverId":"mock-server","promptName":"review","renderedChars":111}}
+{"kind":"text.delta",...} {"kind":"tool.call.started","data":{"name":"artifact_list",...}}
+{"kind":"run.completed","data":{"status":"completed"}}
+
+$ shanhai run "/mcp__mock-server__nonexistent" --workspace . --yolo --format=ndjson
+{"kind":"mcp.prompt.error","data":{"reason":"render_failed","message":"mcp mock-server prompt not found: nonexistent (code=-32602)"}}
+{"kind":"run.completed","data":{"status":"completed"}}     # exit 0（不阻塞）
+```
+
+⭐ 关键 trace：
+- `mcp:1/1 connected, 2 tools attached` —— §9.5 规则 4（v1.89 已证）
+- `mcp.prompt {promptName:"review", renderedChars:111}` —— §9.5 规则 6 **首次实证**（CLI headless）
+- 错误路径 → `mcp.prompt.error` + run 继续（§0.4 / §9.5 规则 4 守门）
+
+### 90.5 门禁实测（§0.5 DoD 全过）
+
+```
+pnpm verify                          EXIT 0
+biome ci .                           Found 0 errors / 0 warnings (461 files)
+typecheck                            15 workspace / 14 packages 0 错
+check:boundaries                     0 violations
+ci:guard                             ✓
+vitest                               157 files / 2314 passed | 20 skipped | 2 todo (2336)
+```
+
+净增 6 单测（`resolveMcpPromptPrefix`：非前缀 → null / server 未配置 → not_found / prompt 不存在 → not_found / 命中渲染含 description / argv 只收声明参数 / 无 description 不加前缀）。
+
+### 90.6 后续（按 ROI）
+
+1. **(A) §14.6 续卡** CLI 侧 16 个 builtin 斜杠命令（`/clear` `/compact` `/model` …）入口 —— 本卡只覆盖 MCP prompt 前缀；builtin 在 CLI 仍无入口。
+2. **(A) §34.4.1 Phase 3 余项** L3.3/L3.4 OverflowHealer 强化 + M5-22 性能基线（沙箱可达但需先 M5-22 baseline）。
+3. **(B) §19 M5-09 Phase 2** fork session（前置全就位）。
+4. **(B) SqliteIndexSink / IndexBuilder 真接** + memory recall 真召回验证。
+5. **(C) §34.4.2 Phase 4 L5.4b** utilityProcess 真 fork（依赖 Electron 真机）。
+6. **(D) §34.4.3 Phase 5 M6-04** ONNX embedding + sqlite-vec 三平台二进制（沙箱无网络；装机后必走）。
+
+> **装配层膨胀观察**：本卡 `executeRun` 因新增 MCP 逻辑直接触顶 biome 复杂度上限（18 > 15），被迫抽 helper。§90.3.c 的 `attachMcpAndResolvePrompt` 是一个可复用范式 —— 后续 Phase 4/5 装配类卡应先抽 helper 再注入主流程，避免 `executeRun` / `bootstrapRuntime` 同类膨胀。
+
+详见 [ADR-0072](adr/0072-v1-80-mcp-prompts-slash-bridge.md) + SPEC v1.80 + 本 §90。
+
+
 
 
 

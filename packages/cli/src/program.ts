@@ -33,7 +33,7 @@ import {
   type ProviderConfig,
 } from '@shanhai/contracts';
 import { bootstrapRuntime, deriveProjectKeyId, type RuntimeHandle } from '@shanhai/kernel';
-import { McpBridge } from '@shanhai/plugins';
+import { formatDescribe, McpBridge, parsePromptTokens } from '@shanhai/plugins';
 import { OpenAiCompatibleProvider } from '@shanhai/providers';
 import { closeDb, openDb, SessionRepository } from '@shanhai/storage';
 import { runExportBundle } from './bundle.ts';
@@ -167,28 +167,12 @@ async function executeRun(input: {
       : {}),
   });
 
-  const sessionId = createSession(rt, safePrompt, workspace);
+  // v1.89 / ADR-0071 + v1.80 / ADR-0072：MCP 真接（§9.5 规则 4 + H-1 + 规则 6）。
+  //   connectAll → attachToRegistry（工具）+ `/mcp__...` 前缀解析（prompts）→ effectivePrompt。
+  //   细节见 attachMcpAndResolvePrompt（helper，避免 executeRun 认知复杂度超限）。
+  const effectivePrompt = await attachMcpAndResolvePrompt(rt, safePrompt, printEvent);
 
-  // v1.89 / ADR-0071：MCP 真接（§9.5 规则 4 + H-1）——
-  //   读完 ~/.shanhai/mcp.json → McpBridge.connectAll() → attachToRegistry(toolRegistry)。
-  //   启动失败不阻塞内核（connect 内置 try/catch，attachToRegistry 在 §9.5 规则 4 下
-  //   §1 「启失败不阻塞」语义）；本钩子接在 createSession 之后、subscribe 之前
-  //   —— 模型下一轮 turn 1 的 LlmRequest.tools 必含 MCP 工具。
-  let mcpAttachedCount = 0;
-  let mcpConnectSummary = 'mcp:skipped (no ~/.shanhai/mcp.json)';
-  try {
-    const mcpCfg = loadMcpConfig();
-    if (mcpCfg.servers.length > 0) {
-      const bridge = new McpBridge();
-      const conns = await bridge.connectAll(mcpCfg.servers);
-      mcpAttachedCount = bridge.attachToRegistry(rt.toolRegistry);
-      const ok = conns.filter((c) => c.status === 'connected').length;
-      mcpConnectSummary = `mcp:${ok}/${mcpCfg.servers.length} connected, ${mcpAttachedCount} tools attached`;
-    }
-  } catch (e) {
-    mcpConnectSummary = `mcp:error ${(e as Error).message}`;
-  }
-  printEvent('mcp.boot', { summary: mcpConnectSummary, attachedTools: mcpAttachedCount });
+  const sessionId = createSession(rt, safePrompt, workspace);
 
   // 订阅事件（在 start 之前订阅，确保 run_start 等事件不丢）
   // §19 M5-04：CLI 层 wiring — 监听 tool.call.started/completed 配对识别 checkpoint_restore，
@@ -208,7 +192,7 @@ async function executeRun(input: {
     }
   });
 
-  const handle = await startRun(rt, sessionId, safePrompt, workspace);
+  const handle = await startRun(rt, sessionId, effectivePrompt, workspace);
 
   // I-1：暴露 in-flight abort 给 SIGINT 监听器（first signal 调 abort → 优雅清理）
   currentInFlightAbort = () => {
@@ -631,6 +615,137 @@ async function startRun(
 
 function truncate(s: string, n: number): string {
   return s.length > n ? `${s.slice(0, n)}…` : s;
+}
+
+// ─── v1.80 / ADR-0072：§9.5 规则 6 —— CLI `/mcp__<server>__<promptName>` 前缀解析 ───
+//   §9.8 规定 slash 语义在内核/renderer；CLI headless 复用同一「前缀 → prompt 渲染」语义：
+//     命中 → listPrompts 取声明参数 → parsePromptTokens(argv key=value) → getPrompt → 渲染文本
+//   形如：/mcp__mock-server__review path=src/a.ts focus=perf
+//   非 MCP 前缀 → null（caller 原样使用 prompt）；命中前缀但 server 未配置 / prompt 不存在
+//   → { kind: 'not_found' }（§0.4 不静默失败，caller 报错事件）。
+const MCP_PROMPT_PREFIX_RE = /^\/?mcp__([a-zA-Z0-9_-]+)__([a-zA-Z0-9_-]+)(?:\s+([\s\S]*))?$/;
+
+// 只取 bridge 上需要的两个方法（duck-type；便于单测注入 fake，不依赖完整 McpBridge）
+export interface McpPromptSourceLike {
+  listPrompts(serverId: string): Promise<
+    Array<{
+      name: string;
+      description?: string;
+      arguments?: Array<{ name: string; required?: boolean; description?: string }>;
+    }>
+  >;
+  getPrompt(
+    serverId: string,
+    name: string,
+    args: Record<string, unknown>,
+  ): Promise<{ description?: string; messages: Array<{ role: string; content: unknown }> } | null>;
+}
+
+export type McpPromptResolution =
+  | { kind: 'resolved'; text: string; serverId: string; promptName: string }
+  | { kind: 'not_found'; serverId: string; promptName: string };
+
+export async function resolveMcpPromptPrefix(
+  rawPrompt: string,
+  bridge: McpPromptSourceLike,
+  cfg: { servers: ReadonlyArray<{ id: string }> },
+): Promise<McpPromptResolution | null> {
+  const m = MCP_PROMPT_PREFIX_RE.exec(rawPrompt.trim());
+  if (m === null) return null;
+  const serverId = m[1] ?? '';
+  const promptName = m[2] ?? '';
+  const tokens = (m[3] ?? '').split(/\s+/).filter((t) => t.length > 0);
+
+  // serverId 与 McpBridge 的 conn.serverId 同源（均由 McpServerConfig.id 派生，见 §9.5 规则 1）
+  if (!cfg.servers.some((s) => s.id === serverId)) {
+    return { kind: 'not_found', serverId, promptName };
+  }
+
+  let declared: Array<{ name: string; required: boolean; description: string }> = [];
+  try {
+    const prompts = await bridge.listPrompts(serverId);
+    const found = prompts.find((p) => p.name === promptName);
+    declared = (found?.arguments ?? []).map((a) => ({
+      name: a.name,
+      required: a.required === true,
+      description: a.description ?? '',
+    }));
+  } catch {
+    // listPrompts 失败 → 空声明集合；仍尝试 getPrompt（§0.1 硬规则 10：不静默吞错，行为可观测）
+  }
+
+  const args = parsePromptTokens(tokens, declared);
+  const result = await bridge.getPrompt(serverId, promptName, args);
+  if (result === null) return { kind: 'not_found', serverId, promptName };
+
+  const body = result.messages
+    .map((msg) => {
+      const c = msg.content;
+      if (typeof c === 'object' && c !== null && 'text' in c) {
+        return `[${msg.role}] ${String((c as { text: unknown }).text)}`;
+      }
+      return `[${msg.role}] ${JSON.stringify(c)}`;
+    })
+    .join('\n\n');
+  const describe = formatDescribe({ description: result.description });
+  return {
+    kind: 'resolved',
+    text: describe.length > 0 ? `${describe}\n\n${body}` : body,
+    serverId,
+    promptName,
+  };
+}
+
+// v1.89 / ADR-0071 + v1.80 / ADR-0072：executeRun 的 MCP 装配 helper（避免主函数认知复杂度超限）。
+//   读 mcp.json → connectAll → attachToRegistry（§9.5 规则 4）→
+//   `/mcp__...` 前缀解析（§9.5 规则 6）→ 返回本轮 effectivePrompt（未命中时 = rawPrompt）。
+//   任一环节失败都不阻塞内核（§9.5 规则 4 / §1「启失败不阻塞」），仅 printEvent 报错。
+async function attachMcpAndResolvePrompt(
+  rt: RuntimeHandle,
+  rawPrompt: string,
+  printEvent: (kind: string, data: unknown) => void,
+): Promise<string> {
+  const mcpCfg = loadMcpConfig();
+  let mcpBridge: McpBridge | null = null;
+  let attachedCount = 0;
+  let summary = 'mcp:skipped (no ~/.shanhai/mcp.json)';
+  if (mcpCfg.servers.length > 0) {
+    try {
+      mcpBridge = new McpBridge();
+      const conns = await mcpBridge.connectAll(mcpCfg.servers);
+      attachedCount = mcpBridge.attachToRegistry(rt.toolRegistry);
+      const ok = conns.filter((c) => c.status === 'connected').length;
+      summary = `mcp:${ok}/${mcpCfg.servers.length} connected, ${attachedCount} tools attached`;
+    } catch (e) {
+      mcpBridge = null;
+      summary = `mcp:error ${(e as Error).message}`;
+    }
+  }
+  printEvent('mcp.boot', { summary, attachedTools: attachedCount });
+
+  if (mcpBridge === null) return rawPrompt;
+  try {
+    const resolved = await resolveMcpPromptPrefix(rawPrompt, mcpBridge, mcpCfg);
+    if (resolved === null) return rawPrompt;
+    if (resolved.kind === 'resolved') {
+      printEvent('mcp.prompt', {
+        serverId: resolved.serverId,
+        promptName: resolved.promptName,
+        renderedChars: resolved.text.length,
+      });
+      return resolved.text;
+    }
+    // §0.4 不静默失败：命中 MCP 前缀但 server 未配置 / prompt 不存在 → 报错事件
+    printEvent('mcp.prompt.error', {
+      serverId: resolved.serverId,
+      promptName: resolved.promptName,
+      reason: 'not_found',
+    });
+    return rawPrompt;
+  } catch (e) {
+    printEvent('mcp.prompt.error', { reason: 'render_failed', message: (e as Error).message });
+    return rawPrompt;
+  }
 }
 
 // ─── G-1：session list / show 真接 SQLite ────────────────────────────

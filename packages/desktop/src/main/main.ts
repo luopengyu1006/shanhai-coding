@@ -236,6 +236,12 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
   if (mcpEnabled.length > 0) {
     await mcpBridge.connectAll(mcpEnabled);
     mcpBridge.attachToRegistry(runtime.toolRegistry);
+    // §19 M4-11 续 / v1.80 / ADR-0072：§9.5 规则 6 端到端接线 —— MCP prompts → 斜杠命令（§9.8）。
+    //   registerPrompts 遍历 conn.prompts，为每个 prompt 注册 `mcp__<serverId>__<name>`
+    //   命令并注入真调 bridge.getPrompt 的 handler；renderer 经
+    //   `shanhai.slash.invoke` 通道（IpcRouter 已接线，#ADR-0054）即可真跑。
+    //   此前该桥接层（registerPrompts）仅单测覆盖，生产装配从未调用（v1.79 §89.11 遗留项）。
+    mcpBridge.registerPrompts(slashRegistry);
   }
 
   const ipc = new IpcRouter({

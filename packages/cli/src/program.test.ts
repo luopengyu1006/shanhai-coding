@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { EXIT, findCommand, normalizeFormat, parse, run } from './index.ts';
-import { formatText } from './program.ts';
+import { formatText, resolveMcpPromptPrefix } from './program.ts';
 
 describe('shanhai CLI program', () => {
   it('parses global flags and positional command', () => {
@@ -633,5 +633,111 @@ describe('shanhai CLI program', () => {
     it('EXIT.INTERRUPTED === 5', () => {
       expect(EXIT.INTERRUPTED).toBe(5);
     });
+  });
+});
+
+// v1.80 / ADR-0072：§9.5 规则 6 —— CLI `/mcp__<server>__<promptName>` 前缀解析
+describe('resolveMcpPromptPrefix', () => {
+  const cfg = { servers: [{ id: 'mock-server' }] };
+
+  function makeBridge(opts: {
+    prompts?: Array<{
+      name: string;
+      description?: string;
+      arguments?: Array<{ name: string; required?: boolean; description?: string }>;
+    }>;
+    rendered?: { description?: string; messages: Array<{ role: string; content: unknown }> } | null;
+    calls?: Array<Record<string, unknown>>;
+  }) {
+    return {
+      async listPrompts(): Promise<
+        Array<{
+          name: string;
+          description?: string;
+          arguments?: Array<{ name: string; required?: boolean; description?: string }>;
+        }>
+      > {
+        return opts.prompts ?? [];
+      },
+      async getPrompt(
+        _serverId: string,
+        _name: string,
+        args: Record<string, unknown>,
+      ): Promise<{
+        description?: string;
+        messages: Array<{ role: string; content: unknown }>;
+      } | null> {
+        opts.calls?.push(args);
+        return opts.rendered ?? null;
+      },
+    };
+  }
+
+  it('非 MCP 前缀 → null（caller 原样使用 prompt）', async () => {
+    const bridge = makeBridge({});
+    expect(await resolveMcpPromptPrefix('fix the bug', bridge, cfg)).toBeNull();
+    expect(await resolveMcpPromptPrefix('/help', bridge, cfg)).toBeNull();
+  });
+
+  it('server 未配置 → not_found（§0.4 不静默）', async () => {
+    const bridge = makeBridge({});
+    expect(await resolveMcpPromptPrefix('/mcp__unknown__x', bridge, cfg)).toEqual({
+      kind: 'not_found',
+      serverId: 'unknown',
+      promptName: 'x',
+    });
+  });
+
+  it('prompt 不存在（getPrompt 返 null）→ not_found', async () => {
+    const bridge = makeBridge({ rendered: null });
+    expect(await resolveMcpPromptPrefix('mcp__mock-server__missing', bridge, cfg)).toEqual({
+      kind: 'not_found',
+      serverId: 'mock-server',
+      promptName: 'missing',
+    });
+  });
+
+  it('命中 + 渲染 messages → resolved（含 description 前缀）', async () => {
+    const bridge = makeBridge({
+      prompts: [{ name: 'review', arguments: [{ name: 'path', required: true }] }],
+      rendered: {
+        description: 'review a file',
+        messages: [{ role: 'user', content: { text: 'review path=src/a.ts' } }],
+      },
+    });
+    const r = await resolveMcpPromptPrefix('/mcp__mock-server__review path=src/a.ts', bridge, cfg);
+    expect(r?.kind).toBe('resolved');
+    if (r?.kind !== 'resolved') throw new Error('expected resolved');
+    expect(r.text).toContain('description: review a file');
+    expect(r.text).toContain('[user] review path=src/a.ts');
+    expect(r.serverId).toBe('mock-server');
+    expect(r.promptName).toBe('review');
+  });
+
+  it('argv key=value：只收集声明参数并透传给 getPrompt', async () => {
+    const calls: Array<Record<string, unknown>> = [];
+    const bridge = makeBridge({
+      prompts: [
+        { name: 'review', arguments: [{ name: 'path', required: true }, { name: 'focus' }] },
+      ],
+      rendered: { messages: [{ role: 'user', content: { text: 'ok' } }] },
+      calls,
+    });
+    await resolveMcpPromptPrefix(
+      '/mcp__mock-server__review path=a.ts unknown=zzz focus=perf',
+      bridge,
+      cfg,
+    );
+    expect(calls[0]).toEqual({ path: 'a.ts', focus: 'perf' });
+  });
+
+  it('无 description → 不加前缀', async () => {
+    const bridge = makeBridge({
+      rendered: { messages: [{ role: 'user', content: { text: 'hi' } }] },
+    });
+    const r = await resolveMcpPromptPrefix('/mcp__mock-server__x', bridge, cfg);
+    expect(r?.kind).toBe('resolved');
+    if (r?.kind !== 'resolved') throw new Error('expected resolved');
+    expect(r.text).toBe('[user] hi');
   });
 });
