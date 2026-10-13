@@ -617,8 +617,10 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
   // §19 M5-08 / ADR-0042 Step 1：RuntimePool 构造（orchestrator + SQLite + sessionLock 就绪后）
   //   poolOptions 内嵌可选 setHeartbeatTimer / now 等 test 注入点；缺省走 setInterval + Date.now。
   //   Step 2 替换为 MultiInstancePool（utilityProcess 切）；Step 1 默认 4 session 上限。
+  //   §34.4.2 Phase 4 P0 / L5.4a（v1.75）/ ADR-0067：orchestrator 透传给 buildRuntimePool
+  //   让 RuntimePool.subscribe 真接 orchestrator.subscribe（caller 改走 pool.subscribe）。
   //   拆出 helper 以让主函数 complexity ≤ 15。
-  const pool = buildRuntimePool(sessionLockRepo, opts);
+  const pool = buildRuntimePool(sessionLockRepo, orchestrator, opts);
   // §9.5：MCP 桥接时机点。runtime 已 ready、toolRegistry 已注册 builtin 但 orchestrator 还未消费；
   //   CLI/desktop 在这里连 McpBridge + attachToRegistry(registry) → MCP 工具对后续 select() 立即可见
   if (opts.onAfterBoot) {
@@ -722,8 +724,11 @@ export async function heartbeat(rt: RuntimeHandle): Promise<'ready' | 'shutdown'
 // §19 M5-08 / ADR-0042 Step 1：RuntimePool 装配 helper
 //   拆出以让 bootstrapRuntime complexity ≤ 15；opts.poolOptions / opts.poolMax 注入
 //   与 §3.2 DI 一致（ownerPid / now / setHeartbeatTimer 全部可注入用于测试）。
+//   §34.4.2 Phase 4 P0 / L5.4a（v1.75）/ ADR-0067：orchestrator 透传给 RuntimePool.subscribe
+//   让 caller 改走 pool.subscribe（不再直连 orchestrator.subscribe）。
 function buildRuntimePool(
   sessionLockRepo: SessionLockRepository,
+  orchestrator: Orchestrator,
   opts: RuntimeBootstrapOptions,
 ): RuntimePool {
   const poolOpts: RuntimePoolOptions = {
@@ -734,6 +739,10 @@ function buildRuntimePool(
       ? { setHeartbeatTimer: opts.poolOptions.setHeartbeatTimer }
       : {}),
     ...(opts.poolOptions?.now !== undefined ? { now: opts.poolOptions.now } : {}),
+    // §34.4.2 Phase 4 P0 / L5.4a（v1.75）/ ADR-0067：RuntimePool.subscribe 真接
+    //   orchestrator.subscribe；caller 改走 pool.subscribe，给 L5.4b utilityProcess
+    //   真进程化铺路（Step 2 时 MultiInstancePool 按 subPool 选 subscribe 转发）
+    subscribe: orchestrator.subscribe.bind(orchestrator),
   };
   return new RuntimePool(poolOpts);
 }

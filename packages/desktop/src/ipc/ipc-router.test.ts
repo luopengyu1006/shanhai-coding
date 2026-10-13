@@ -1,4 +1,4 @@
-import type { AgentEvent } from '@shanhai/contracts';
+import type { AgentEvent, SessionId } from '@shanhai/contracts';
 import { asSessionId } from '@shanhai/contracts';
 import { describe, expect, it, vi } from 'vitest';
 import type { RuntimeHandle } from './../runtime/runtime-bootstrap.ts';
@@ -254,6 +254,15 @@ function makePoolRouter(opts: { poolMax?: number } = {}) {
       }),
       getState: vi.fn(() => 'await_input' as const),
     },
+    // §34.4.2 Phase 4 P0 / L5.4a / ADR-0067：caller 改走 pool.subscribe
+    //   pool.subscribe 转发到 orchestrator.subscribe（测试替身）
+    pool: {
+      subscribe: vi.fn((sessionId: SessionId, fn: SubscribedHandler) => {
+        // 真实 RuntimePool.subscribe 在 bootstrapRuntime 注入
+        //   orchestrator.subscribe.bind(orchestrator)；测试替身直接转
+        return runtime.orchestrator.subscribe(sessionId, fn);
+      }),
+    },
   } as unknown as RuntimeHandle;
   void subscriptionIdBySession;
 
@@ -357,7 +366,8 @@ describe('IpcRouter — §19 M5-08 多 session 路由', () => {
       expect(sub.ok).toBe(true);
       const subId = sub.result?.subscriptionId;
       expect(typeof subId).toBe('number');
-      expect(ctx.runtime.orchestrator.subscribe).toHaveBeenCalledTimes(1);
+      // §34.4.2 Phase 4 P0 / L5.4a / ADR-0067：caller 改走 pool.subscribe
+      expect(ctx.runtime.pool.subscribe).toHaveBeenCalledTimes(1);
       const u = (await ctx.router.handle('shanhai.session.unsubscribe', {
         params: { sessionId: SID_A, subscriptionId: subId },
       } as never)) as { ok: boolean; result?: { released: boolean } };

@@ -118,7 +118,10 @@ export function wireCheckpointRestoreObserver(
     }
     handleCheckpointRestoreCompleted(rt, toolNameByCallId, ev, opts);
   };
-  return rt.orchestrator.subscribe(sessionId, handler);
+  // §34.4.2 Phase 4 P0 / L5.4a（v1.75）/ ADR-0067：caller 改走 pool.subscribe
+  //   （RuntimePool.subscribe 真接 orchestrator.subscribe；L5.4b utilityProcess
+  //   真进程化时由 MultiInstancePool 自动按 subPool 转发）
+  return rt.pool.subscribe(sessionId, handler);
 }
 
 /**

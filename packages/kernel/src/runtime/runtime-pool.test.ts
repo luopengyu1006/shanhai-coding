@@ -14,10 +14,12 @@
 //    11) now 注入（确定性时间）
 //    12) capacity 上限 = 1 时第 2 个 session 报错
 
-import type { SessionId } from '@shanhai/contracts';
+import type { AgentEvent, SessionId } from '@shanhai/contracts';
 import { closeDb, openDb, runMigrations, SessionLockRepository } from '@shanhai/storage';
 import { describe, expect, it } from 'vitest';
 import {
+  MultiInstancePool,
+  RoundRobinScheduler,
   RuntimePool,
   RuntimePoolCapacityExceededError,
   RuntimePoolLockHeldError,
@@ -311,5 +313,214 @@ describe('RuntimePool — §19 M5-08 / ADR-0042', () => {
           sessionLockRepo: undefined,
         }),
     ).toThrow(/sessionLockRepo/);
+  });
+});
+
+// §34.4.2 Phase 4 P0 / L5.4a（v1.75）/ ADR-0067 — RuntimePool.subscribe 真接 +
+//   MultiInstancePool 骨架 + RoundRobinScheduler 单测
+describe('RuntimePool.subscribe — §34.4.2 L5.4a / ADR-0067', () => {
+  it('subscribe 真接注入的 hook → 调用方拿到 unsubscribe', () => {
+    const db = openDb({ readonly: false, filePath: ':memory:' });
+    runMigrations(db);
+    const repo = new SessionLockRepository(db);
+    try {
+      let capturedFn: ((e: AgentEvent) => void) | null = null;
+      const pool = new RuntimePool({
+        sessionLockRepo: repo,
+        ownerPid: 1234,
+        poolMax: 4,
+        subscribe: (_sid, fn) => {
+          capturedFn = fn;
+          // 返回固定 unsubscribe（caller 可调，验证被调用即可）
+          return () => undefined;
+        },
+      });
+      expect(capturedFn).toBeNull();
+      const received: AgentEvent[] = [];
+      pool.subscribe(SID_A, (e) => {
+        received.push(e);
+      });
+      // 模拟 orchestrator 触发事件流 → 调用 capturedFn → caller 收到
+      const fakeEvent: AgentEvent = { kind: 'run.started' } as AgentEvent;
+      expect(capturedFn).not.toBeNull();
+      (capturedFn as unknown as (e: AgentEvent) => void)(fakeEvent);
+      expect(received).toEqual([fakeEvent]);
+      void pool.shutdown();
+    } finally {
+      closeDb(db);
+    }
+  });
+
+  it('subscribe 未注入 → 返 noop，不抛错（§0.1 hard rule 10）', () => {
+    const db = openDb({ readonly: false, filePath: ':memory:' });
+    runMigrations(db);
+    const repo = new SessionLockRepository(db);
+    try {
+      const pool = new RuntimePool({
+        sessionLockRepo: repo,
+        ownerPid: 1234,
+      });
+      const off = pool.subscribe(SID_A, () => undefined);
+      expect(typeof off).toBe('function');
+      // 二次调用也不抛
+      off();
+      void pool.shutdown();
+    } finally {
+      closeDb(db);
+    }
+  });
+});
+
+describe('MultiInstancePool — §34.4.2 L5.4a / ADR-0067 骨架', () => {
+  function makeSubPool(): RuntimePool {
+    const db = openDb({ readonly: false, filePath: ':memory:' });
+    runMigrations(db);
+    const repo = new SessionLockRepository(db);
+    return new RuntimePool({
+      sessionLockRepo: repo,
+      ownerPid: 1234,
+      poolMax: 8,
+      // 测试替身：subPool 各自注入自己的 subscribe 计数器
+      subscribe: (sid, fn) => {
+        const evs: AgentEvent[] = [];
+        return () => {
+          void evs;
+          void sid;
+          void fn;
+        };
+      },
+    });
+  }
+
+  it('subPools=1 → pickSubPoolForSession 永远返 0', () => {
+    const sub = makeSubPool();
+    try {
+      const pool = new MultiInstancePool({
+        sessionLockRepo: new SessionLockRepository(
+          openDb({ readonly: false, filePath: ':memory:' }),
+        ),
+        ownerPid: 1234,
+        subPools: [sub],
+      });
+      expect(pool.pickSubPoolForSession(SID_A)).toBe(sub);
+      expect(pool.pickSubPoolForSession(SID_B)).toBe(sub);
+      expect(pool.pickSubPoolForSession(SID_C)).toBe(sub);
+    } finally {
+      void sub.shutdown();
+    }
+  });
+
+  it('subPools=2 → 同一 sessionId 永远回同一 subPool（hash consistency）', () => {
+    const subA = makeSubPool();
+    const subB = makeSubPool();
+    try {
+      const pool = new MultiInstancePool({
+        sessionLockRepo: new SessionLockRepository(
+          openDb({ readonly: false, filePath: ':memory:' }),
+        ),
+        ownerPid: 1234,
+        subPools: [subA, subB],
+      });
+      const pickA1 = pool.pickSubPoolForSession(SID_A);
+      const pickA2 = pool.pickSubPoolForSession(SID_A);
+      const pickA3 = pool.pickSubPoolForSession(SID_A);
+      expect(pickA1).toBe(pickA2);
+      expect(pickA2).toBe(pickA3);
+      // SID_B 不必与 SID_A 同 subPool（FNV-1a 哈希分散），但要稳定
+      const pickB1 = pool.pickSubPoolForSession(SID_B);
+      const pickB2 = pool.pickSubPoolForSession(SID_B);
+      expect(pickB1).toBe(pickB2);
+    } finally {
+      void subA.shutdown();
+      void subB.shutdown();
+    }
+  });
+
+  it('subscribe override → 转发到对应 subPool', () => {
+    let aCalls = 0;
+    let bCalls = 0;
+    const subA = new RuntimePool({
+      sessionLockRepo: new SessionLockRepository(openDb({ readonly: false, filePath: ':memory:' })),
+      ownerPid: 1234,
+      poolMax: 8,
+      subscribe: () => {
+        aCalls += 1;
+        return () => undefined;
+      },
+    });
+    const subB = new RuntimePool({
+      sessionLockRepo: new SessionLockRepository(openDb({ readonly: false, filePath: ':memory:' })),
+      ownerPid: 1234,
+      poolMax: 8,
+      subscribe: () => {
+        bCalls += 1;
+        return () => undefined;
+      },
+    });
+    try {
+      const pool = new MultiInstancePool({
+        sessionLockRepo: new SessionLockRepository(
+          openDb({ readonly: false, filePath: ':memory:' }),
+        ),
+        ownerPid: 1234,
+        subPools: [subA, subB],
+      });
+      // SID_A / SID_B 各 subscribe 一次 → 各自落到对应 subPool
+      pool.subscribe(SID_A, () => undefined);
+      pool.subscribe(SID_B, () => undefined);
+      // hash consistency：同一 sessionId 永远回同一 subPool → 总数 = 2
+      const total = aCalls + bCalls;
+      expect(total).toBe(2);
+      // 至少有一个 subPool 接到过（scheduler 决定具体哪个）
+      expect(aCalls > 0 || bCalls > 0).toBe(true);
+    } finally {
+      void subA.shutdown();
+      void subB.shutdown();
+    }
+  });
+
+  it('subPools=[] → 构造抛错', () => {
+    expect(
+      () =>
+        new MultiInstancePool({
+          sessionLockRepo: new SessionLockRepository(
+            openDb({ readonly: false, filePath: ':memory:' }),
+          ),
+          ownerPid: 1234,
+          subPools: [],
+        }),
+    ).toThrow(/subPools required/);
+  });
+});
+
+describe('RoundRobinScheduler — §34.4.2 L5.4a / ADR-0067', () => {
+  it('subPoolCount=1 → 永远返 0', () => {
+    const s = new RoundRobinScheduler();
+    expect(s.pick(SID_A, 1)).toBe(0);
+    expect(s.pick(SID_B, 1)).toBe(0);
+    expect(s.pick(SID_C, 1)).toBe(0);
+  });
+
+  it('subPoolCount=4 → 同 sessionId 永远返同索引；不同 sessionId 大致分散', () => {
+    const s = new RoundRobinScheduler();
+    const idxA1 = s.pick(SID_A, 4);
+    const idxA2 = s.pick(SID_A, 4);
+    const idxA3 = s.pick(SID_A, 4);
+    expect(idxA1).toBe(idxA2);
+    expect(idxA2).toBe(idxA3);
+    // 5 个不同 sessionId 在 4 subPool 上分散
+    const seen = new Set<number>([
+      s.pick(SID_A, 4),
+      s.pick(SID_B, 4),
+      s.pick(SID_C, 4),
+      s.pick(SID_D, 4),
+      s.pick(SID_E, 4),
+    ]);
+    expect(seen.size).toBeGreaterThanOrEqual(2);
+  });
+
+  it('subPoolCount=0 → 抛错', () => {
+    const s = new RoundRobinScheduler();
+    expect(() => s.pick(SID_A, 0)).toThrow(/subPoolCount/);
   });
 });

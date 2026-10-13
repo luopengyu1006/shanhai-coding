@@ -514,7 +514,10 @@ export class IpcRouter {
       return lockError(e, 'session.subscribe');
     }
     const id = this.nextSubscriptionId++;
-    const off = this.runtime.orchestrator.subscribe(sessionId, () => undefined);
+    // §34.4.2 Phase 4 P0 / L5.4a（v1.75）/ ADR-0067：caller 改走 pool.subscribe
+    //   （RuntimePool.subscribe 真接 orchestrator.subscribe；L5.4b utilityProcess
+    //   真进程化时由 MultiInstancePool 自动按 subPool 转发）
+    const off = this.runtime.pool.subscribe(sessionId, () => undefined);
     let bucket = this.subsBySession.get(sessionId);
     if (!bucket) {
       bucket = new Map();

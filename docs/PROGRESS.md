@@ -8109,3 +8109,135 @@ vitest         2283 passed | 20 skipped | 2 todo (2305)
 5. **(D 极低) §34.4.3 Phase 5**：M6-01 electron-builder + M6-04 三平台二进制
 
 详见 [ADR-0066](adr/0066-v1-74-l5-2-l5-3-project-key-and-session-fields.md) + SPEC v1.74 + 本 §84。
+
+---
+
+## §85 · v1.75 · 2026-10-13 · Phase 4 P0 L5.4a MultiInstancePool 骨架 + RuntimePool.subscribe 真接
+
+### 85.1 一句话总结
+
+**§34.4.2 Phase 4 P0 L5.4 可独立验证子集收口**：`RuntimePool.subscribe` 从留空 + caller 直连 `orchestrator.subscribe` 改为注入 hook + caller 走 `pool.subscribe`；新增 `MultiInstancePool` 抽象类骨架（extends RuntimePool）+ `PoolScheduler` 接口 + `RoundRobinScheduler` 默认实现（FNV-1a hash + sticky cache，hash consistency 保证同 sessionId 永远回同 subPool）；3 处 caller 切换到 `rt.pool.subscribe`。L5.4b utilityProcess 真 fork 留后续（依赖 Electron 真机）。`pnpm verify` 全绿（158 files / 2293 passed / 20 skipped / 2 todo，kernel 净 +9 用例）。
+
+### 85.2 起点状态盘点（v1.74 baseline）
+
+| 组件 | 现状 |
+|---|---|
+| `RuntimePool.subscribe(sessionId, fn)` | ❌ 留空（M5-08 Step 1 占位）—— caller 直连 `runtime.orchestrator.subscribe` |
+| `MultiInstancePool` 抽象类 | ❌ 不存在 |
+| `PoolScheduler` 调度策略接口 | ❌ 不存在 |
+| caller `rt.orchestrator.subscribe`（CLI / desktop IPC / checkpoint-restore） | ⚠️ 3 处直连（违反 Step 2 接口稳定面） |
+| L5.4a 真子集（v1.75 单 commit 可验） | ❌ 未立 |
+| L5.4b utilityProcess 真进程化（5h 真机） | ❌ 留给后续卡 |
+
+### 85.3 本批动作清单
+
+**v1.75a · RuntimePool.subscribe 真接**（`packages/kernel/src/runtime/runtime-pool.ts`）：
+
+- `RuntimePoolOptions.subscribe?: (sessionId, fn) => () => void` 新可选字段
+- 构造函数注入 `subscribeHook`（缺省 noop；§0.1 hard rule 10）
+- `RuntimePool.subscribe(sessionId, fn)` 真接 `subscribeHook(sessionId, fn)`
+- top-file 注释指明 §34.4.2 / §85 / ADR-0067 来源
+
+**v1.75b · MultiInstancePool 骨架**（同文件）：
+
+- `MultiInstancePool extends RuntimePool`
+- `MultiInstancePoolOptions.subPools: RuntimePool[]`（≥1）+ `scheduler?: PoolScheduler`（缺省 `RoundRobinScheduler`）
+- `pickSubPoolForSession(sessionId): RuntimePool` —— **hash consistency** 保证同 sessionId 永远回同 subPool
+- `subscribe override`：先 pick 再转发到 subPool.subscribe（L5.4b 真 fork 时每个 subPool 接各自 orchestrator）
+
+**v1.75c · PoolScheduler interface + RoundRobinScheduler**（同文件）：
+
+- `PoolScheduler.pick(sessionId, subPoolCount): number` 接口
+- `RoundRobinScheduler` 默认实现：FNV-1a hash + sticky cache（避免抖动）
+- `hashSessionIdToInt` 32-bit FNV-1a（确定性 + 分散；不依赖任何外部包）
+
+**v1.75d · caller 切换**（3 处）：
+
+| 文件 | 切换 |
+|---|---|
+| `packages/cli/src/program.ts:175` | `rt.orchestrator.subscribe` → `rt.pool.subscribe` |
+| `packages/desktop/src/ipc/ipc-router.ts:517` | `this.runtime.orchestrator.subscribe` → `this.runtime.pool.subscribe` |
+| `packages/desktop/src/ipc/checkpoint-restore-handler.ts:121` | `rt.orchestrator.subscribe` → `rt.pool.subscribe` |
+
+**v1.75e · bootstrapRuntime 注入 orchestrator.subscribe**：
+
+- `buildRuntimePool(sessionLockRepo, orchestrator, opts)` 增 `orchestrator: Orchestrator` 参数
+- `RuntimePoolOptions.subscribe = orchestrator.subscribe.bind(orchestrator)`
+- 透明等价迁移（caller 切到 `pool.subscribe` 后行为不变）
+
+**v1.75f · 单测**（`packages/kernel/src/runtime/runtime-pool.test.ts` +9 用例）：
+
+| 用例 | 覆盖 |
+|---|---|
+| `subscribe 真接注入的 hook → 调用方拿到 unsubscribe` | capturedFn 透传 + 事件触发链 |
+| `subscribe 未注入 → 返 noop，不抛错（§0.1 hard rule 10）` | 缺注入不阻塞 |
+| `subPools=1 → pickSubPoolForSession 永远返 0` | SingleInstance 等价行为 |
+| `subPools=2 → 同一 sessionId 永远回同一 subPool（hash consistency）` | 调度策略稳定性 |
+| `subscribe override → 转发到对应 subPool` | MultiInstancePool.subscribe 真转发 |
+| `subPools=[] → 构造抛错` | §0.4 显式失败 |
+| `subPoolCount=1 → 永远返 0` | RoundRobinScheduler 基础 |
+| `subPoolCount=4 → 同 sessionId 永远返同索引；不同 sessionId 大致分散` | hash 分散性 |
+| `subPoolCount=0 → 抛错` | 边界守门 |
+
+总计 **+9 用例**（v1.74 baseline 645 → v1.75 654）。
+
+**v1.75g · ADR-0067**（`docs/adr/0067-v1-75-l5-4a-multi-instance-pool-interface.md`）+ **PROGRESS §85** + **SPEC v1.75** 头部 + §21.4 变更行
+
+### 85.4 §0.1 硬规则守门
+
+- **1 不偏离 SPEC**：§34.4.2 L5.4 卡片预期实现一致（接口骨架 + 调度策略）；L5.4b 真 fork 留后续卡
+- **4 不引入解释性注释**：top-file 注释指明来源（§34.4.2 / §85 / ADR-0067）；caller 切换处 1 行注释
+- **5 严格类型**：`PoolScheduler.pick(sessionId, subPoolCount): number`；`MultiInstancePool extends RuntimePool`；subscribe hook 签名与 Orchestrator.subscribe 完全一致
+- **9 不实现 SPEC 外功能**：不真 fork；不接 external scheduler；不写 new cli/UI/boot
+- **10 实证生效**：`pnpm verify` EXIT=0（biome + typecheck + test 三件套）—— 反向实证：subscribe 未注入时返 noop 不抛错；hash consistency 保证同 sessionId 永远回同 subPool
+
+### 85.5 §3.2 行为偏离登记
+
+**最小**：
+- `RuntimePool.subscribe` 从留空 → 注入 hook：行为完全等价（默认 opts.subscribe = noop 时与 v1.74 一致）
+- caller 从 `rt.orchestrator.subscribe` → `rt.pool.subscribe`：单进程路径下透明等价迁移（bootstrapRuntime 注入 hook = `orchestrator.subscribe.bind(orchestrator)`）
+- `MultiInstancePool` 单 subPool 时与 `RuntimePool` 行为等价：`pickSubPoolForSession(sessionId) → subPools[0]`；`subscribe override → subPools[0].subscribe → subscribeHook`
+
+### 85.6 §19 任务卡对应
+
+- §34.4.2 Phase 4 P0 **L5.4** 卡片首次部分勾选（**L5.4a** —— 接口骨架 + 调度策略 + caller 切换；L5.4b 真 fork 留后续）
+- L5.4b utilityProcess 真进程化是后续卡（依赖 Electron 真机）
+
+### 85.7 与 §34.4.2 其它卡关系
+
+- **L5.1**（v1.73）writeFileReadTracker LRU —— L5.4a RuntimePool.release 调 `clearReadTracker` 是 §34.4.2 L5.4 装配的一部分（v1.75 + L5.4b 联调）
+- **L5.2**（v1.74）Session.projectKey —— per-session 独立 vector index 已隐含实现（每个 session 自动从 workspaceRoot 派生独立 hash）
+- **L5.3**（v1.74）Session.activeSkill —— L1.6 续卡补完（写入路径是 L1.6 唯一新工作）
+
+### 85.8 门禁实测（commit 后基线）
+
+```
+biome ci .     exit 0 / 0 errors / 0 warnings
+typecheck      15 workspace 0 错
+check:boundaries  0 违规
+ci:guard       ✓
+vitest         2293 passed | 20 skipped | 2 todo (2315)
+```
+
+### 85.9 §0.5 DoD 收敛
+
+- [x] typecheck 15 workspace 0 错
+- [x] biome ci 0 warning
+- [x] vitest 158 files / 2293 passed
+- [x] ADR-0067 写完
+- [x] SPEC v1.75 头部 + §21.4 变更行
+- [x] PROGRESS §85 流水
+- [x] §0.1 硬规则 9 全过（最小面）
+- [x] §0.1 硬规则 10 实证（pnpm verify + 反向实证）
+
+### 85.10 后续（按 ROI 等用户选择）
+
+1. **(A 高) §34.4.2 Phase 4 L5.4b** utilityProcess 真 fork（4h P1；依赖 Electron 真机，候选沙箱跑不通；可挂后续 Electron 真装机一并做）
+2. **(A 高) §34.4.1 Phase 3 L1.6** activeSkill 来源（3h P2；本卡 Session.activeSkill 字段已就位，写入路径是 L1.6 唯一新工作）
+3. **(B 中) §34.4.2 Phase 4 L2.4** 并行 tool_calls 串行化（1h P1；与 L5.4 一起做但实际可独立）
+4. **(B 中) §34.4.2 Phase 4 L5.4 装配** RuntimePool.release 调 `clearReadTracker`（0.5h；§34.4.2 L5.1 + L5.4 联调）
+5. **(C 低) ADR-0037 启动**：Phase 4 详细路径独立 ADR
+6. **(D 极低) §34.4.3 Phase 5**：M6-01 electron-builder + M6-04 三平台二进制
+
+详见 [ADR-0067](adr/0067-v1-75-l5-4a-multi-instance-pool-interface.md) + SPEC v1.75 + 本 §85。
+

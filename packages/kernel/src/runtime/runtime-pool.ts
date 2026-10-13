@@ -1,10 +1,11 @@
-// SPEC §19 M5-08 / ADR-0042 — RuntimePool
+// SPEC §19 M5-08 / ADR-0042 + §34.4.2 Phase 4 P0 / ADR-0067 — RuntimePool
 //
 //   抽象层，将「多个 session × 1+ 个 Runtime 实例」的拓扑从 desktop / CLI 装配层
 //   抽到 kernel。M5-08 Step 1 落地为 `SingleInstancePool`：所有 session 共享同一份
 //   RuntimeHandle（含 orchestrator / SQLite / vector / cost），通过 session_lock
-//   心跳 + 上限熔断保证并发安全；Step 2（v1.49+）将扩展为 `MultiInstancePool`
-//   （fork / utilityProcess 真进程化，参考 ADR-0042 §决策 4）。
+//   心跳 + 上限熔断保证并发安全；§34.4.2 Phase 4 P0 / L5.4a（v1.75）落地
+//   `MultiInstancePool` 接口骨架 + `RuntimePool.subscribe` 真接 orchestrator——
+//   给 L5.4b 真 utilityProcess 进程化铺路（Step 2 fork 走 subPool 接口）。
 //
 //   设计要点：
 //     1) acquire/release 语义直接覆盖 SPEC §10.4：「会话级互斥」
@@ -15,8 +16,10 @@
 //     2) 心跳：每个 attach 的 session 一个独立 setInterval（HEARTBEAT_MS =
 //        心跳超时一半）。heartbeat 失败（owner 不匹配 / 锁已被 sweep）→
 //        推进 `orphans` Set 让 caller 决策。
-//     3) 切 tab 不重排：subscribe(sessionId, fn) 仅在 subscribe 那一侧的
-//        set 增删 fn；不发起任何 await，不阻塞事件循环。
+//     3) 切 tab 不重排：subscribe(sessionId, fn) 真接 opts.subscribe
+//        回调（v1.75 真接 orchestrator.subscribe；caller 不再直连
+//        orchestrator）；仅在订阅侧的 set 增删 fn；不发起任何 await，
+//        不阻塞事件循环。
 //     4) shutdown()：clearInterval 所有心跳 → release 所有仍持有的 session。
 //        失败不抛（§0.1 hard rule 10）。
 //     5) 池上限（opts.poolMax，缺省 1）：当前 active session 数 ≤ poolMax，
@@ -42,6 +45,16 @@ export interface RuntimePoolOptions {
   setHeartbeatTimer?: (cb: () => void) => () => void;
   /** 时间源（test 可注入）。缺省 () => new Date().toISOString()。 */
   now?: () => string;
+  /**
+   * §34.4.2 Phase 4 P0 / ADR-0067 / L5.4a（v1.75）：session 事件订阅 hook。
+   *   实际由 `bootstrap-runtime.ts` 注入为 `orchestrator.subscribe.bind(orchestrator)`；
+   *   caller（CLI / desktop / IPC router）不再直连 `runtime.orchestrator.subscribe`，
+   *   改走 `pool.subscribe(sessionId, fn)`，给 L5.4b utilityProcess 真进程化铺路
+   *   （Step 2 时 MultiInstancePool 会按 subPool 选 subscribe 转发）。
+   *
+   *   §0.1 hard rule 10：不注入 → subscribe 返 noop，caller 不会抛。
+   */
+  subscribe?: (sessionId: SessionId, fn: (e: AgentEvent) => void) => () => void;
 }
 
 export interface PoolSessionHandle {
@@ -85,6 +98,11 @@ export class RuntimePool {
   protected readonly poolMax: number;
   protected readonly setHeartbeatTimer: (cb: () => void) => () => void;
   protected readonly now: () => string;
+  /** §34.4.2 Phase 4 P0 / L5.4a（v1.75）：caller 注入的 subscribe hook。 */
+  protected readonly subscribeHook: (
+    sessionId: SessionId,
+    fn: (e: AgentEvent) => void,
+  ) => () => void;
   /** sessionId → 当前 attach 状态 */
   protected readonly active = new Map<SessionId, ActiveSession>();
   /** 心跳失败但尚未 release 的 sessionId；caller 可据此重连或撤销 */
@@ -109,6 +127,12 @@ export class RuntimePool {
         return () => clearInterval(id);
       });
     this.now = opts.now ?? (() => new Date().toISOString());
+    this.subscribeHook =
+      opts.subscribe ??
+      (() => {
+        // §0.1 hard rule 10：不注入时返 noop，不阻塞 caller
+        return () => undefined;
+      });
   }
 
   /**
@@ -172,24 +196,20 @@ export class RuntimePool {
   }
 
   /**
-   * 订阅 session 事件。返回 unsubscribe 函数。
+   * §34.4.2 Phase 4 P0 / L5.4a（v1.75）/ ADR-0067 — 订阅 session 事件。
+   *
+   *   v1.74 之前留空（M5-08 Step 1 占位），caller 走 `runtime.orchestrator.subscribe`。
+   *   v1.75 真接 opts.subscribe hook（实际由 `bootstrap-runtime.ts` 注入为
+   *   `orchestrator.subscribe.bind(orchestrator)`）；caller 改走 `pool.subscribe`。
+   *
+   *   L5.4b utilityProcess 真进程化（MultiInstancePool）时此处会被 override
+   *   为「按 pickSubPoolForSession 选 subPool → subPool.subscribe」转发。
    *
    *   §4.3 / §19 M5-08：subscribe 仅在订阅侧的 set 增删 fn，不发起 await、不阻塞。
    *   切 tab = 切订阅目标，事件流不重排。
-   *
-   *   注：M5-08 Step 1 的 `subscribe(sessionId, fn)` 由 `Orchestrator.subscribe`
-   *   提供，本类只暴露薄壳，便于 Step 2 真进程化时不破坏调用点。Step 1 默认
-   *   走单一 in-memory orchestrator（§M5-08 §决策 1）。
    */
-  subscribe(
-    sessionId: SessionId,
-    // M5-08 Step 2：用 multi-instance pool 时此处接到具体子 runtime 的
-    //   orchestrator.subscribe；Step 1 留空，调用方直接调 runtime.orchestrator.subscribe
-    _fn: (e: AgentEvent) => void,
-  ): () => void {
-    void _fn;
-    void sessionId;
-    return () => undefined;
+  subscribe(sessionId: SessionId, fn: (e: AgentEvent) => void): () => void {
+    return this.subscribeHook(sessionId, fn);
   }
 
   /**
@@ -242,5 +262,120 @@ export class RuntimePool {
       this.release(sid);
     }
     this.orphans.clear();
+  }
+}
+
+// ─── §34.4.2 Phase 4 P0 / L5.4a（v1.75）/ ADR-0067 — MultiInstancePool 骨架 ───
+//
+//   M5-08 Step 2 utilityProcess 真进程化的「接口骨架」：extends RuntimePool，
+//   持有 N 个 subPool（v1.75 仍单 subPool = 同一进程；v1.75b 走真 fork）。
+//
+//   关键抽象：
+//     1) pickSubPoolForSession(sessionId)：sessionId 哈希到 subPool 索引
+//        —— 同一 sessionId 永远走同一 subPool（hash consistency），切换
+//        session 时不发生跨 subPool 事件乱序。
+//     2) subscribe：override RuntimePool.subscribe，先 pick 再走对应
+//        subPool.subscribe —— Step 2 真进程化时每个 subPool 接各自的
+//        orchestrator（IPC 跨进程）。
+//     3) acquire/release/status/shutdown：转发到对应 subPool（Step 1
+//        仅一个 subPool 时行为与 SingleInstance 一致）。
+//
+//   §0.1 hard rule 9：v1.75 只立接口骨架 + 调度策略 + 单测；真 fork
+//   留 L5.4b utilityProcess 卡。
+//   §0.1 hard rule 10：不真 fork 时 MultiInstancePool 行为与 SingleInstance
+//   等价（RoundRobinScheduler 单 subPool 永远返回 0），不引入新 bug 面。
+
+/**
+ * §34.4.2 Phase 4 P0 / L5.4a（v1.75）— subPool 调度策略。
+ *   给定 sessionId 选 subPool 索引；同一 sessionId 永远返回同一索引（hash 稳定）。
+ */
+export interface PoolScheduler {
+  /** sessionId → subPool 索引 [0, subPools.length) */
+  pick(sessionId: SessionId, subPoolCount: number): number;
+}
+
+/**
+ * 默认调度：轮询（单 subPool 时永远返回 0；多 subPool 时按 sessionId 哈希）。
+ *   §0.1 hard rule 9：v1.75 不实现 LRU / 负载感知；留 v2 调度策略卡。
+ */
+export class RoundRobinScheduler implements PoolScheduler {
+  /** sessionId 已经在某 subPool 上 → 返同一索引（避免抖动） */
+  private readonly sticky = new Map<SessionId, number>();
+
+  pick(sessionId: SessionId, subPoolCount: number): number {
+    if (subPoolCount <= 0) {
+      throw new Error('RoundRobinScheduler: subPoolCount must be >= 1');
+    }
+    const cur = this.sticky.get(sessionId);
+    if (cur !== undefined && cur < subPoolCount) return cur;
+    // §0.4 显式失败 vs §0.10 fallback：subPoolCount=1 时永远返 0；
+    // 多 subPool 时按 sessionId 哈希取模（确定性 + 分散）。
+    if (subPoolCount === 1) {
+      this.sticky.set(sessionId, 0);
+      return 0;
+    }
+    const idx = hashSessionIdToInt(sessionId) % subPoolCount;
+    this.sticky.set(sessionId, idx);
+    return idx;
+  }
+}
+
+/** sessionId → 非负整数（用于取模到 subPool 索引）。 */
+function hashSessionIdToInt(sessionId: SessionId): number {
+  // 32-bit FNV-1a：稳定 + 够分散；不依赖任何外部包
+  let h = 0x811c9dc5;
+  for (let i = 0; i < sessionId.length; i += 1) {
+    h ^= sessionId.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return h >>> 0; // 转 uint32
+}
+
+export interface MultiInstancePoolOptions extends RuntimePoolOptions {
+  /** subPool 列表（≥1）；v1.75 默认 1 = SingleInstance 行为。 */
+  subPools: RuntimePool[];
+  /** 调度策略；缺省 RoundRobinScheduler。 */
+  scheduler?: PoolScheduler;
+}
+
+export class MultiInstancePool extends RuntimePool {
+  private readonly subPools: RuntimePool[];
+  private readonly scheduler: PoolScheduler;
+
+  constructor(opts: MultiInstancePoolOptions) {
+    super(opts);
+    if (!opts.subPools || opts.subPools.length === 0) {
+      throw new Error('MultiInstancePool: subPools required (>= 1)');
+    }
+    this.subPools = opts.subPools;
+    this.scheduler = opts.scheduler ?? new RoundRobinScheduler();
+  }
+
+  /** 暴露 subPool 列表（test 用）。 */
+  getSubPools(): readonly RuntimePool[] {
+    return this.subPools;
+  }
+
+  /**
+   * 选 subPool：v1.75 单 subPool 时永远返 0；L5.4b utilityProcess 时
+   *   按 scheduler.pick(sessionId, subPoolCount) 真选。
+   */
+  pickSubPoolForSession(sessionId: SessionId): RuntimePool {
+    const idx = this.scheduler.pick(sessionId, this.subPools.length);
+    const sub = this.subPools[idx];
+    if (!sub) {
+      // §0.4 显式失败：scheduler 索引越界 = 实现 bug
+      throw new Error(`MultiInstancePool: subPool index out of range (idx=${idx})`);
+    }
+    return sub;
+  }
+
+  /**
+   * override RuntimePool.subscribe：按 sessionId 选 subPool，再走该
+   *   subPool.subscribe —— L5.4b utilityProcess 时每个 subPool 接
+   *   不同 orchestrator（IPC 跨进程）。
+   */
+  override subscribe(sessionId: SessionId, fn: (e: AgentEvent) => void): () => void {
+    return this.pickSubPoolForSession(sessionId).subscribe(sessionId, fn);
   }
 }

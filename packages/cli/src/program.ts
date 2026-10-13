@@ -171,8 +171,11 @@ async function executeRun(input: {
   // 订阅事件（在 start 之前订阅，确保 run_start 等事件不丢）
   // §19 M5-04：CLI 层 wiring — 监听 tool.call.started/completed 配对识别 checkpoint_restore，
   //   executed=true → 调 rt.onCheckpointRestore 清理索引
+  // §34.4.2 Phase 4 P0 / L5.4a（v1.75）/ ADR-0067：caller 改走 pool.subscribe
+  //   （RuntimePool.subscribe 真接 orchestrator.subscribe；L5.4b utilityProcess
+  //   真进程化时由 MultiInstancePool 自动按 subPool 转发）
   const toolNameByCallId = new Map<string, string>();
-  const unsubscribe = rt.orchestrator.subscribe(sessionId, (ev: AgentEvent) => {
+  const unsubscribe = rt.pool.subscribe(sessionId, (ev: AgentEvent) => {
     printEvent(ev.kind, ev);
     if (ev.kind === 'tool.call.started') {
       toolNameByCallId.set(ev.toolCallId, ev.name);

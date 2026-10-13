@@ -76,6 +76,11 @@ function mockRt(): {
   const hookSpy = vi.fn().mockResolvedValue({ deletedPaths: 3, remainingChunks: 0 });
   const rt = {
     onCheckpointRestore: hookSpy,
+    // §34.4.2 Phase 4 P0 / L5.4a / ADR-0067：caller 改走 pool.subscribe
+    //   测试替身直接返 noop（事件订阅不在本卡测试范围）
+    pool: {
+      subscribe: vi.fn(() => () => undefined),
+    },
   } as unknown as RuntimeHandle;
   return { rt, hookSpy };
 }
@@ -269,7 +274,10 @@ describe('wireCheckpointRestoreObserver', () => {
     const { rt, hookSpy } = mockRt();
     const handlers: Array<(ev: AgentEvent) => void> = [];
     const sessionId = 's-1' as SessionId;
-    const mockOrchestrator = {
+    // §34.4.2 Phase 4 P0 / L5.4a / ADR-0067：caller 改走 pool.subscribe
+    //   （RuntimePool.subscribe 真接 orchestrator.subscribe；测试替身直接
+    //   把 subscribe hook 替换为 handlers.push）
+    const mockPool = {
       subscribe: (_sid: SessionId, fn: (ev: AgentEvent) => void) => {
         handlers.push(fn);
         return () => {
@@ -278,7 +286,7 @@ describe('wireCheckpointRestoreObserver', () => {
         };
       },
     };
-    (rt as unknown as { orchestrator: unknown }).orchestrator = mockOrchestrator;
+    (rt as unknown as { pool: unknown }).pool = mockPool;
 
     const unsubscribe = _testables.wireCheckpointRestoreObserver(rt, sessionId);
     expect(handlers.length).toBe(1);
