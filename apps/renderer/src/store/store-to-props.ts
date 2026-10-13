@@ -24,11 +24,13 @@ import {
 } from './session-store.ts';
 import type { TaskState } from './task-store.ts';
 import type { McpState } from './mcp-store.ts';
+import type { PermissionState } from './permission-store.ts';
 import type { McpServerListEntryView, McpToolView } from '../app/mcp-settings-panel.tsx';
+import type { PermissionRuleView } from '../app/permission-rules.tsx';
 import type { SessionId } from '@shanhai/contracts';
 
 /**
- * §C+：把 store 维护的 session / task / mcp 域状态叠加到 AppProps 上。
+ * §C+：把 store 维护的 session / task / mcp / permission 域状态叠加到 AppProps 上。
  *   字段覆盖关系（session 域）：
  *     - sessions：从 store.messagesBySession 提取 sessionId → 构造 session meta
  *       （仅含 id；title / updatedAt 暂缺，由 entry.tsx 后续 seed 阶段补）
@@ -44,7 +46,10 @@ import type { SessionId } from '@shanhai/contracts';
  *     - mcpServers / mcpShowAdd / mcpExpandedServerId / mcpToolsByServer /
  *       mcpBusy / mcpError / mcpAddBusy / mcpAddError / mcpToolsBusyByServer /
  *       mcpToolsErrorByServer 全权从 mcp store；store 缺位时保留 base。
- *   其它域（permission / history / skills / yolo / channel / consent / dashboard v2 / trace）
+ *   字段覆盖关系（permission 域）：
+ *     - permissionRules / permissionRulesScope / permissionRulesBusy / permissionRulesError
+ *       全权从 permission store；store 缺位时保留 base。
+ *   其它域（history / skills / yolo / channel / consent / dashboard v2 / trace）
  *   保持 AppProps 形态，store 暂不管理。
  */
 export function applyStoreToProps(
@@ -52,6 +57,7 @@ export function applyStoreToProps(
   sessionStore: SessionState | null,
   taskStore: TaskState | null = null,
   mcpStore: McpState | null = null,
+  permissionStore: PermissionState | null = null,
 ): AppProps {
   let merged: AppProps = props;
   if (sessionStore !== null) {
@@ -101,6 +107,19 @@ export function applyStoreToProps(
       mcpAddError: mcpStore.addError,
       mcpToolsBusyByServer: { ...mcpStore.toolsBusyByServer },
       mcpToolsErrorByServer: { ...mcpStore.toolsErrorByServer },
+    };
+  }
+  if (permissionStore !== null) {
+    // §C+.4：AppProps.permissionRules 是 readonly[]，store 也是 readonly[]；
+    //   复制成 mutable（不修改 store 内部引用）
+    const permissionRules =
+      permissionStore.rules.length > 0 ? [...permissionStore.rules] : merged.permissionRules;
+    merged = {
+      ...merged,
+      ...(permissionRules !== undefined ? { permissionRules } : {}),
+      permissionRulesScope: permissionStore.scope,
+      permissionRulesBusy: permissionStore.busy,
+      permissionRulesError: permissionStore.error,
     };
   }
   return merged;

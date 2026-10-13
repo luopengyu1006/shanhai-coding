@@ -3,6 +3,7 @@ import type { AppProps } from '../main.tsx';
 import { initialSessionState } from '../store/session-store.ts';
 import { initialTaskState, type TaskState } from '../store/task-store.ts';
 import { initialMcpState, type McpState } from '../store/mcp-store.ts';
+import { initialPermissionState, type PermissionState } from '../store/permission-store.ts';
 import {
   selectDashboard,
   selectMcp,
@@ -15,6 +16,7 @@ import {
 } from './selectors.ts';
 import type { ScheduledTaskView, TaskRunView } from '../app/task-panel.tsx';
 import type { McpServerListEntryView, McpToolView } from '../app/mcp-settings-panel.tsx';
+import type { PermissionRuleView } from '../app/permission-rules.tsx';
 
 /**
  * 构造一个最小可用的 AppProps 用于 selector 单测；
@@ -86,6 +88,58 @@ describe('hooks/selectors/selectPermissions', () => {
     expect(r.data.rules).toBeUndefined();
     expect(r.data.scope).toBeUndefined();
     expect(r.busy).toBeUndefined();
+  });
+
+  it('§C+.4：permissionStore=null → fallback（main.test.tsx 兼容）', () => {
+    const rule: PermissionRuleView = {
+      id: 'r1',
+      scope: 'project',
+      effect: 'allow',
+      toolName: 'read_file',
+      hitCount: 0,
+      createdAt: 't0',
+    };
+    const p = { ...baseProps(), permissionRules: [rule] } as AppProps;
+    const r = selectPermissions(p, null);
+    expect(r.data.rules?.length).toBe(1);
+    expect(r.data.rules?.[0]?.id).toBe('r1');
+  });
+
+  it('§C+.4：permissionStore 提供 rules → 覆盖 base', () => {
+    const seed: PermissionRuleView = {
+      id: 'seed',
+      scope: 'project',
+      effect: 'allow',
+      toolName: 'read_file',
+      hitCount: 0,
+      createdAt: 't0',
+    };
+    const live: PermissionRuleView = {
+      id: 'live',
+      scope: 'session',
+      effect: 'deny',
+      toolName: 'shell',
+      hitCount: 5,
+      createdAt: 't0',
+    };
+    const p = { ...baseProps(), permissionRules: [seed] } as AppProps;
+    const ps: PermissionState = { ...initialPermissionState, rules: [live] };
+    const r = selectPermissions(p, ps);
+    expect(r.data.rules?.[0]?.id).toBe('live');
+  });
+
+  it('§C+.4：permissionStore 提供 scope / busy / error', () => {
+    const ps: PermissionState = {
+      ...initialPermissionState,
+      scope: 'session',
+      busy: true,
+      error: 'fail',
+    };
+    const p = { ...baseProps() } as AppProps;
+    const r = selectPermissions(p, ps);
+    expect(r.data.scope).toBe('session');
+    expect(r.busy).toBe(true);
+    expect(r.error).toBe('fail');
   });
 });
 

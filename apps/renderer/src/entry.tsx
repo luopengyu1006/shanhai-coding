@@ -20,6 +20,7 @@ import { PreviewHost } from './previews/PreviewHost.tsx';
 import { StoreProvider } from './store/use-session-store.tsx';
 import { TaskStoreProvider } from './store/use-task-store.tsx';
 import { McpStoreProvider } from './store/use-mcp-store.tsx';
+import { PermissionStoreProvider } from './store/use-permission-store.tsx';
 import './styles.css';
 
 // SPEC §14.1：seed 三个会话，便于左栏可见。
@@ -399,9 +400,11 @@ const root = isPreview ? (
       <StoreProvider api={api}>
         <TaskStoreProvider>
           <McpStoreProvider>
-            <DensityBridge>
-              <App {...SEED_PROPS} />
-            </DensityBridge>
+            <PermissionStoreProvider>
+              <DensityBridge>
+                <App {...SEED_PROPS} />
+              </DensityBridge>
+            </PermissionStoreProvider>
           </McpStoreProvider>
         </TaskStoreProvider>
       </StoreProvider>

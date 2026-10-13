@@ -12,6 +12,7 @@ import type { AppProps, YoloRiskItem } from '../main.tsx';
 import type { SessionState } from '../store/session-store.ts';
 import type { TaskState } from '../store/task-store.ts';
 import type { McpState } from '../store/mcp-store.ts';
+import type { PermissionState } from '../store/permission-store.ts';
 import { applyStoreToProps } from '../store/store-to-props.ts';
 
 export function selectSession(p: AppProps, store: SessionState | null = null) {
@@ -36,15 +37,20 @@ export function selectSession(p: AppProps, store: SessionState | null = null) {
   };
 }
 
-export function selectPermissions(p: AppProps) {
+export function selectPermissions(p: AppProps, permissionStore: PermissionState | null = null) {
+  // §C+.4：permission 域（rules / scope / busy / error）走 store 投影；
+  //   pendingPermission + actions 保持 AppProps。
+  //   pendingPermission 是 session 域的 runtime 事件（permission.requested）；
+  //   留 C+ 后续卡按需扩展 session reducer。
+  const merged = applyStoreToProps(p, null, null, null, permissionStore);
   return {
     data: {
       pendingPermission: p.pendingPermission,
-      rules: p.permissionRules,
-      scope: p.permissionRulesScope,
+      rules: merged.permissionRules,
+      scope: merged.permissionRulesScope,
     },
-    busy: p.permissionRulesBusy,
-    error: p.permissionRulesError,
+    busy: merged.permissionRulesBusy,
+    error: merged.permissionRulesError,
     actions: {
       onDecide: p.onDecidePermission,
       onFilter: p.onFilterPermissionRules,
