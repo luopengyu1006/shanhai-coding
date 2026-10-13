@@ -8,6 +8,8 @@
     "build": "tsc --noEmit && vite build",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
+    "test:visual": "vitest run tests/visual",
+    "test:visual:update": "UPDATE_SNAPSHOTS=1 vitest run tests/visual",
     "lint": "biome check ."
   },
   "dependencies": {

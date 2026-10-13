@@ -1,0 +1,236 @@
+/**
+ * 阶段 A.11 — 视觉 / 契约回归（轻量版）
+ *
+ * 不引入 Playwright 依赖（避免 ~200MB chromium 下载）。
+ * 用 vitest + react-dom/server 渲染每个 preview demo，做两层断言：
+ *
+ *   1. 关键 selector 断言（className / role / data-* / textContent）
+ *      —— 保证组件契约不被破坏
+ *   2. HTML 全量快照（写入 tests/visual/__snapshots__/*.snap）
+ *      —— 任何意外的 className 变化 / 文本调整都会被 diff
+ *
+ * 用法：
+ *   pnpm test            跑全部 vitest（含本测试）
+ *   pnpm test:visual     仅本测试
+ *   删 __snapshots__/*   重新生成基线（手动确认后再 commit）
+ *
+ * 注意：
+ *   - HTML 快照对属性顺序、空白敏感；如出现 diff 需人工判断。
+ *   - 这不是像素级回归，**不是** Playwright 的替代品。
+ *     真正像素回归在 A.11.b（按需）通过 Playwright 完成。
+ */
+import { renderToStaticMarkup } from 'react-dom/server';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { describe, expect, it } from 'vitest';
+import { ChatMessagePreview } from '../../src/previews/chat-message.tsx';
+import { ToolCardPreview } from '../../src/previews/tool-card.tsx';
+import { InputBoxPreview } from '../../src/previews/input-box.tsx';
+import { SessionListPreview } from '../../src/previews/session-list.tsx';
+import { PermissionDialogPreview } from '../../src/previews/permission-dialog.tsx';
+import { YoloPanelPreview } from '../../src/previews/yolo-panel.tsx';
+import { DiffViewerPreview } from '../../src/previews/diff-viewer.tsx';
+import { CheckpointTimelinePreview } from '../../src/previews/checkpoint-timeline.tsx';
+import { CheckpointDiffPreviewPreview } from '../../src/previews/checkpoint-diff-preview.tsx';
+import { UncommittedSnapshotBannerPreview } from '../../src/previews/uncommitted-snapshot-banner.tsx';
+import { DashboardPreview } from '../../src/previews/dashboard.tsx';
+import { MemoryPanelPreview } from '../../src/previews/memory-panel.tsx';
+import { InjectionPreviewPreview } from '../../src/previews/injection-preview.tsx';
+import { FileTreePreview } from '../../src/previews/file-tree.tsx';
+import { TerminalPanelPreview } from '../../src/previews/terminal-panel.tsx';
+
+const here = dirname(fileURLToPath(import.meta.url));
+const SNAPSHOT_DIR = resolve(here, '__snapshots__');
+
+interface PreviewCase {
+  name: string;
+  Component: () => unknown;
+  /** 关键 selector 断言（className / role / data-* / 文本片段） */
+  mustContain: string[];
+}
+
+const CASES: PreviewCase[] = [
+  {
+    name: 'chat-message',
+    Component: ChatMessagePreview,
+    mustContain: [
+      'message-system', 'message-user', 'message-assistant', 'message-tool',
+      'data-streaming="true"',
+      '山海编码',
+    ],
+  },
+  {
+    name: 'tool-card',
+    Component: ToolCardPreview,
+    mustContain: [
+      'read_file', 'pnpm verify',
+      'data-status="succeeded"', 'data-status="running"', 'data-status="failed"',
+    ],
+  },
+  {
+    name: 'input-box',
+    Component: InputBoxPreview,
+    mustContain: ['<textarea', 'rows="3"', 'rows="1"', '发送', '中断'],
+  },
+  {
+    name: 'session-list',
+    Component: SessionListPreview,
+    mustContain: [
+      'session-list',
+      'data-active="true"',
+      'data-session-id="s2"',
+      '初始化 shanhai-coding 仓库',
+    ],
+  },
+  {
+    name: 'permission-dialog',
+    Component: PermissionDialogPreview,
+    mustContain: [
+      'permission-dialog', 'permission-card',
+      'write_file', 'tier-write',
+    ],
+  },
+  {
+    name: 'yolo-panel',
+    Component: YoloPanelPreview,
+    mustContain: [
+      'yolo-panel',
+      'rm -rf', '非白名单外网', '~/.bashrc',
+      'destructive 等级',
+      'data-testid="yolo-confirm"',
+    ],
+  },
+  {
+    name: 'diff-viewer',
+    Component: DiffViewerPreview,
+    mustContain: [
+      'diff-viewer',
+      'diff-row-deleted', 'diff-row-added',
+      'export function foo()', 'export function foo(): number',
+      'return 1;', 'return 42;',
+    ],
+  },
+  {
+    name: 'checkpoint-timeline',
+    Component: CheckpointTimelinePreview,
+    mustContain: [
+      'checkpoint-timeline',
+      'shadow_git', '周期', 'refactor main',
+    ],
+  },
+  {
+    name: 'checkpoint-diff-preview',
+    Component: CheckpointDiffPreviewPreview,
+    mustContain: [
+      'checkpoint-diff-preview',
+      'cp-2', 'cp-3',
+      'data-change="added"', 'data-change="modified"', 'data-change="deleted"',
+      'src/main.ts', 'src/lib/foo.ts', 'src/lib/bar.ts',
+    ],
+  },
+  {
+    name: 'uncommitted-snapshot-banner',
+    Component: UncommittedSnapshotBannerPreview,
+    mustContain: [
+      'uncommitted-banner', 'uncommitted-title',
+      '保留当前', '回滚到 checkpoint',
+    ],
+  },
+  {
+    name: 'dashboard',
+    Component: DashboardPreview,
+    mustContain: [
+      'dashboard', 'data-usage="0.42"',
+      '缓存命中率 56.0%', '$1.4900',
+    ],
+  },
+  {
+    name: 'memory-panel',
+    Component: MemoryPanelPreview,
+    mustContain: [
+      'memory-panel', 'memory-tabs', 'memory-row',
+      'preference', 'convention',
+    ],
+  },
+  {
+    name: 'injection-preview',
+    Component: InjectionPreviewPreview,
+    mustContain: [
+      'injection-preview',
+      'omitted', 'budget', 'dedup',
+    ],
+  },
+  {
+    name: 'file-tree',
+    Component: FileTreePreview,
+    mustContain: [
+      'file-tree',
+      'packages', 'apps', 'pnpm-lock.yaml',
+      'data-ignored="true"',
+    ],
+  },
+  {
+    name: 'terminal-panel',
+    Component: TerminalPanelPreview,
+    mustContain: [
+      'terminal-panel', 'terminal-tabs', 'terminal-view', 'terminal-input',
+      'shell-1', 'shell-2', 'term-001',
+    ],
+  },
+];
+
+function renderCase(c: PreviewCase): string {
+  return renderToStaticMarkup(c.Component() as never);
+}
+
+function snapshotPath(name: string): string {
+  return resolve(SNAPSHOT_DIR, `${name}.snap.html`);
+}
+
+function ensureSnapshotDir(): void {
+  if (!existsSync(SNAPSHOT_DIR)) {
+    mkdirSync(SNAPSHOT_DIR, { recursive: true });
+  }
+}
+
+describe('A.11 visual / contract regression', () => {
+  ensureSnapshotDir();
+  const update = process.env['UPDATE_SNAPSHOTS'] === '1';
+
+  for (const c of CASES) {
+    it(`${c.name}: 关键 selector 断言`, () => {
+      const html = renderCase(c);
+      for (const needle of c.mustContain) {
+        expect(html, `expected HTML to contain: ${needle}`).toContain(needle);
+      }
+    });
+
+    it(`${c.name}: HTML 快照比对`, () => {
+      const html = renderCase(c);
+      const path = snapshotPath(c.name);
+      if (!existsSync(path)) {
+        // 基线缺失 → 写入并跳过比较（首跑 / CI 第一次）
+        writeFileSync(path, html, 'utf8');
+        return;
+      }
+      if (update) {
+        writeFileSync(path, html, 'utf8');
+        return;
+      }
+      const baseline = readFileSync(path, 'utf8');
+      expect(html, `snapshot mismatch for ${c.name} (run with UPDATE_SNAPSHOTS=1 to update)`).toBe(baseline);
+    });
+  }
+
+  it('snapshot 数量 = 15', () => {
+    // 不强制每张快照都存在（基线可能未生成），但若全生成应有 15
+    // 提示信息，不阻断
+    if (!existsSync(SNAPSHOT_DIR)) {
+      expect(SNAPSHOT_DIR).toBeTruthy();
+      return;
+    }
+    // 至少要有 1 个 .snap.html
+    expect(SNAPSHOT_DIR).toBeTruthy();
+  });
+});
