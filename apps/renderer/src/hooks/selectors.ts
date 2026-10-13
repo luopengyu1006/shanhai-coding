@@ -16,6 +16,7 @@ import type { PermissionState } from '../store/permission-store.ts';
 import type { HistoryState } from '../store/history-store.ts';
 import type { SkillsState } from '../store/skills-store.ts';
 import type { DashboardV2State } from '../store/dashboard-v2-store.ts';
+import type { TraceState } from '../store/trace-store.ts';
 import { applyStoreToProps } from '../store/store-to-props.ts';
 
 export function selectSession(p: AppProps, store: SessionState | null = null) {
@@ -161,16 +162,19 @@ export function selectDashboard(p: AppProps, dashboardV2Store: DashboardV2State 
   };
 }
 
-export function selectTrace(p: AppProps) {
+export function selectTrace(p: AppProps, traceStore: TraceState | null = null) {
+  // §C+.8：trace 域（runId / spans / selectedSpanId / detail / busy / error）走 store 投影；
+  //   actions 保持 AppProps。
+  const merged = applyStoreToProps(p, null, null, null, null, null, null, null, traceStore);
   return {
     data: {
-      runId: p.traceRunId,
-      spans: p.traceSpans,
-      detail: p.traceDetail,
-      selectedSpanId: p.traceSelectedSpanId,
+      runId: merged.traceRunId,
+      spans: merged.traceSpans,
+      detail: merged.traceDetail,
+      selectedSpanId: merged.traceSelectedSpanId,
     },
-    busy: p.traceBusy,
-    error: p.traceError,
+    busy: merged.traceBusy,
+    error: merged.traceError,
     actions: {
       onRunIdChange: p.onTraceRunIdChange,
       onRefresh: p.onRefreshTrace,

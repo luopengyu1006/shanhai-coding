@@ -28,10 +28,12 @@ import type { PermissionState } from './permission-store.ts';
 import type { HistoryState } from './history-store.ts';
 import type { SkillsState } from './skills-store.ts';
 import type { DashboardV2State } from './dashboard-v2-store.ts';
+import type { TraceState } from './trace-store.ts';
 import type { McpServerListEntryView, McpToolView } from '../app/mcp-settings-panel.tsx';
 import type { PermissionRuleView } from '../app/permission-rules.tsx';
 import type { SessionHistoryItemView, SessionHistorySearchResultView } from '../app/session-history.tsx';
 import type { SkillCatalogView } from '../app/skills-catalog.tsx';
+import type { SpanView, SpanDetailView } from '../app/trace.tsx';
 import type {
   BudgetStatusView,
   UsageByModelRowView,
@@ -41,8 +43,8 @@ import type {
 import type { SessionId } from '@shanhai/contracts';
 
 /**
- * §C+：把 store 维护的 session / task / mcp / permission / history / skills / dashboard v2 域
- *   状态叠加到 AppProps 上。
+ * §C+：把 store 维护的 session / task / mcp / permission / history / skills / dashboard v2 / trace
+ *   域状态叠加到 AppProps 上。
  *   字段覆盖关系（session 域）：
  *     - sessions：从 store.messagesBySession 提取 sessionId → 构造 session meta
  *       （仅含 id；title / updatedAt 暂缺，由 entry.tsx 后续 seed 阶段补）
@@ -71,7 +73,10 @@ import type { SessionId } from '@shanhai/contracts';
  *   字段覆盖关系（dashboard v2 域）：
  *     - dashboardV2（整体对象：scope / byRole / byModel / cacheHitSeries / budgetStatus /
  *       busy / error）全权从 dashboard v2 store；store 缺位时保留 base。
- *   其它域（yolo / channel / consent / trace）
+ *   字段覆盖关系（trace 域）：
+ *     - traceRunId / traceSpans / traceSelectedSpanId / traceDetail / traceBusy / traceError
+ *       全权从 trace store；store 缺位时保留 base。
+ *   其它域（yolo / channel / consent）
  *   保持 AppProps 形态，store 暂不管理。
  */
 export function applyStoreToProps(
@@ -83,6 +88,7 @@ export function applyStoreToProps(
   historyStore: HistoryState | null = null,
   skillsStore: SkillsState | null = null,
   dashboardV2Store: DashboardV2State | null = null,
+  traceStore: TraceState | null = null,
 ): AppProps {
   let merged: AppProps = props;
   if (sessionStore !== null) {
@@ -204,6 +210,23 @@ export function applyStoreToProps(
       };
       merged = { ...merged, dashboardV2: v2 as never };
     }
+  }
+  if (traceStore !== null) {
+    // §C+.8：trace 域（runId + spans + selectedSpanId + detail + busy + error）
+    //   spans 复制成 mutable（AppProps.traceSpans 是 readonly[]）
+    const traceSpans =
+      traceStore.spans.length > 0 ? [...traceStore.spans] : merged.traceSpans;
+    const traceSelectedSpanId =
+      traceStore.selectedSpanId ?? merged.traceSelectedSpanId ?? null;
+    merged = {
+      ...merged,
+      ...(traceSpans !== undefined ? { traceSpans } : {}),
+      ...(traceSelectedSpanId !== undefined ? { traceSelectedSpanId } : {}),
+      traceRunId: traceStore.runId,
+      traceDetail: traceStore.detail,
+      traceBusy: traceStore.busy,
+      traceError: traceStore.error,
+    };
   }
   return merged;
 }

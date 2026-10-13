@@ -10,6 +10,7 @@ import {
   initialDashboardV2State,
   type DashboardV2State,
 } from '../store/dashboard-v2-store.ts';
+import { initialTraceState, type TraceState } from '../store/trace-store.ts';
 import {
   selectDashboard,
   selectHistory,
@@ -26,6 +27,7 @@ import type { McpServerListEntryView, McpToolView } from '../app/mcp-settings-pa
 import type { PermissionRuleView } from '../app/permission-rules.tsx';
 import type { SessionHistoryItemView, SessionHistorySearchResultView } from '../app/session-history.tsx';
 import type { SkillCatalogView } from '../app/skills-catalog.tsx';
+import type { SpanView, SpanDetailView } from '../app/trace.tsx';
 import type { BudgetStatusView } from '@shanhai/contracts';
 
 /**
@@ -547,6 +549,80 @@ describe('hooks/selectors/selectTrace', () => {
     expect(r.busy).toBeUndefined();
     expect(r.error).toBeUndefined();
     expect(r.data.runId).toBeUndefined();
+  });
+
+  it('§C+.8：traceStore=null → fallback（main.test.tsx 兼容）', () => {
+    const span: SpanView = {
+      id: 'span-1',
+      parentId: null,
+      traceId: 't1',
+      name: 'bootstrap',
+      kind: 'internal',
+      startedAt: '2026-10-12T10:30:00.000Z',
+      durationMs: 100,
+      status: 'ok',
+      sessionId: null,
+      runId: null,
+    };
+    const p = { ...baseProps(), traceRunId: 'r1', traceSpans: [span] } as AppProps;
+    const r = selectTrace(p, null);
+    expect(r.data.runId).toBe('r1');
+    expect(r.data.spans?.length).toBe(1);
+  });
+
+  it('§C+.8：traceStore 提供 spans → 覆盖 base', () => {
+    const seed: SpanView = {
+      id: 'seed',
+      parentId: null,
+      traceId: 't1',
+      name: 's',
+      kind: 'internal',
+      startedAt: '2026-10-12T10:30:00.000Z',
+      durationMs: 1,
+      status: 'ok',
+      sessionId: null,
+      runId: null,
+    };
+    const live: SpanView = { ...seed, id: 'live' };
+    const p = { ...baseProps(), traceSpans: [seed], traceRunId: 'seed' } as AppProps;
+    const ts: TraceState = { ...initialTraceState, runId: 'live', spans: [live] };
+    const r = selectTrace(p, ts);
+    expect(r.data.runId).toBe('live');
+    expect(r.data.spans?.[0]?.id).toBe('live');
+  });
+
+  it('§C+.8：traceStore 提供 selectedSpanId / detail / busy / error', () => {
+    const detail: SpanDetailView = {
+      span: {
+        id: 'live-detail',
+        parentId: null,
+        traceId: 't1',
+        name: 'live',
+        kind: 'internal',
+        startedAt: '2026-10-12T10:30:00.000Z',
+        durationMs: 5,
+        status: 'ok',
+        attrs: {},
+        tokens: null,
+        costUsd: null,
+        events: [],
+        sessionId: null,
+        runId: null,
+      },
+    };
+    const ts: TraceState = {
+      ...initialTraceState,
+      selectedSpanId: 'live-span',
+      detail,
+      busy: true,
+      error: 'fail',
+    };
+    const p = { ...baseProps() } as AppProps;
+    const r = selectTrace(p, ts);
+    expect(r.data.selectedSpanId).toBe('live-span');
+    expect(r.data.detail?.span?.id).toBe('live-detail');
+    expect(r.busy).toBe(true);
+    expect(r.error).toBe('fail');
   });
 });
 
