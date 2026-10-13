@@ -13,6 +13,7 @@
 
 import { createRoot } from 'react-dom/client';
 import { App, type AppProps, type YoloRiskItem } from './main.tsx';
+import { AppProvider } from './hooks/index.ts';
 import './styles.css';
 
 // SPEC §14.1：seed 三个会话，便于左栏可见。
@@ -378,4 +379,8 @@ if (!container) {
   throw new Error('shanhai renderer: #root not found in index.html');
 }
 
-createRoot(container).render(<App {...SEED_PROPS} />);
+createRoot(container).render(
+  <AppProvider seed={SEED_PROPS}>
+    <App {...SEED_PROPS} />
+  </AppProvider>,
+);

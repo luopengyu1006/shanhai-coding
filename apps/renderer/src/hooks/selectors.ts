@@ -1,0 +1,182 @@
+/**
+ * 纯选择器：从 AppProps 派生各域结果。
+ *
+ * 设计动机：hook 测试在 node 环境跑（无 DOM），不能依赖 React Context。
+ * 把每个 hook 的"挑字段"逻辑抽成纯函数，hook 内部只是 ctx + selector 的薄壳。
+ * 这样：
+ *   1. selector 可独立单测（纯函数，秒级反馈）
+ *   2. hook 抛错路径单独测试（不在此处）
+ *   3. 未来 store 接入时，selector 也可直接被 store reducer 复用
+ */
+import type { AppProps, YoloRiskItem } from '../main.tsx';
+
+export function selectSession(p: AppProps) {
+  return {
+    data: {
+      sessions: p.sessions,
+      activeSessionId: p.activeSessionId,
+      messages: p.messages,
+      tools: p.tools,
+    },
+    busy: p.busy,
+    error: null as null,
+    actions: {
+      onSend: p.onSend,
+      onInterrupt: p.onInterrupt,
+      onSelectSession: p.onSelectSession,
+      onCreateSession: p.onCreateSession,
+    },
+  };
+}
+
+export function selectPermissions(p: AppProps) {
+  return {
+    data: {
+      pendingPermission: p.pendingPermission,
+      rules: p.permissionRules,
+      scope: p.permissionRulesScope,
+    },
+    busy: p.permissionRulesBusy,
+    error: p.permissionRulesError,
+    actions: {
+      onDecide: p.onDecidePermission,
+      onFilter: p.onFilterPermissionRules,
+      onRemove: p.onRemovePermissionRule,
+    },
+  };
+}
+
+export function selectTasks(p: AppProps) {
+  return {
+    data: {
+      tasks: p.tasks,
+      selectedTaskId: p.selectedTaskId,
+      history: p.taskHistory,
+      wizardVisible: p.taskWizardVisible,
+    },
+    busy: p.taskBusy,
+    error: p.taskError,
+    actions: {
+      onSelect: p.onSelectTask,
+      onOpenWizard: p.onOpenTaskWizard,
+      onCloseWizard: p.onCloseTaskWizard,
+      onCreate: p.onCreateTask,
+      onPause: p.onPauseTask,
+      onResume: p.onResumeTask,
+      onCancel: p.onCancelTask,
+      onTrigger: p.onTriggerTask,
+    },
+  };
+}
+
+export function selectSkills(p: AppProps) {
+  return {
+    data: {
+      catalog: p.skillsCatalog,
+      originFilter: p.skillsOriginFilter,
+      totalCount: p.skillsTotalCount,
+      activatedCount: p.skillsActivatedCount,
+    },
+    busy: p.skillsBusy,
+    error: p.skillsError,
+    actions: {
+      onChangeOriginFilter: p.onChangeSkillsOriginFilter,
+      onActivate: p.onActivateSkill,
+      onDeactivate: p.onDeactivateSkill,
+    },
+  };
+}
+
+export function selectMcp(p: AppProps) {
+  return {
+    data: {
+      servers: p.mcpServers,
+      showAdd: p.mcpShowAdd,
+      expandedServerId: p.mcpExpandedServerId,
+      toolsByServer: p.mcpToolsByServer,
+    },
+    busy: p.mcpBusy,
+    addBusy: p.mcpAddBusy,
+    error: p.mcpError,
+    addError: p.mcpAddError,
+    toolsBusyByServer: p.mcpToolsBusyByServer,
+    toolsErrorByServer: p.mcpToolsErrorByServer,
+    actions: {
+      onRefresh: p.onRefreshMcp,
+      onOpenAdd: p.onOpenMcpAdd,
+      onCancelAdd: p.onCancelMcpAdd,
+      onAddServer: p.onAddMcpServer,
+      onToggleEnabled: p.onToggleMcpEnabled,
+      onReconnect: p.onReconnectMcp,
+      onRemove: p.onRemoveMcpServer,
+      onToggleExpand: p.onToggleMcpExpand,
+      onLoadTools: p.onLoadMcpTools,
+    },
+  };
+}
+
+export function selectDashboard(p: AppProps) {
+  return {
+    data: {
+      legacy: p.dashboard,
+      v2: p.dashboardV2,
+    },
+    busy: p.dashboardV2?.busy ?? false,
+    error: p.dashboardV2?.error ?? null,
+    actions: {
+      onRefreshV2: p.onRefreshDashboardV2,
+      onChangeScope: p.onChangeDashboardV2Scope,
+    },
+  };
+}
+
+export function selectTrace(p: AppProps) {
+  return {
+    data: {
+      runId: p.traceRunId,
+      spans: p.traceSpans,
+      detail: p.traceDetail,
+      selectedSpanId: p.traceSelectedSpanId,
+    },
+    busy: p.traceBusy,
+    error: p.traceError,
+    actions: {
+      onRunIdChange: p.onTraceRunIdChange,
+      onRefresh: p.onRefreshTrace,
+      onSelectSpan: p.onSelectTraceSpan,
+      onCloseDetail: p.onCloseTraceDetail,
+    },
+  };
+}
+
+export function selectYoloSnapshotConsentChannel(p: AppProps) {
+  return {
+    yolo: p.yolo,
+    snapshot: p.uncommittedSnapshot ?? null,
+    consent: p.embeddingConsent ?? null,
+    channelStatus: p.channelStatus ?? null,
+    busy: p.busy,
+    actions: {
+      onToggleYoloRisk: p.onToggleYoloRisk,
+      onDisableYolo: p.onDisableYolo,
+      onConfirmYolo: p.onConfirmYolo,
+      onKeepUncommitted: p.onKeepUncommitted,
+      onRollbackUncommitted: p.onRollbackUncommitted,
+      onAgreeConsent: p.onAgreeEmbeddingConsent,
+      onDeclineConsent: p.onDeclineEmbeddingConsent,
+      onLearnMoreConsent: p.onLearnMoreEmbeddingConsent,
+    },
+  };
+}
+
+export type YoloSnapshotConsentChannelResult = ReturnType<typeof selectYoloSnapshotConsentChannel>;
+export type YoloRiskItemAlias = YoloRiskItem;
+
+// 别名：useXxx.ts 中 export type { UseXxxResult } 需要
+export type UseSessionResult = ReturnType<typeof selectSession>;
+export type UsePermissionsResult = ReturnType<typeof selectPermissions>;
+export type UseTasksResult = ReturnType<typeof selectTasks>;
+export type UseSkillsResult = ReturnType<typeof selectSkills>;
+export type UseMcpResult = ReturnType<typeof selectMcp>;
+export type UseDashboardResult = ReturnType<typeof selectDashboard>;
+export type UseTraceResult = ReturnType<typeof selectTrace>;
