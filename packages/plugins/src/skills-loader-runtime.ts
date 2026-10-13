@@ -214,7 +214,7 @@ export class InMemorySkillsFileSystem implements SkillsFileSystem {
   }
   async readFile(p: string): Promise<string> {
     const e = this.findEntry(p);
-    if (!e || e.kind !== 'file') throw new Error(`not a file: ${p}`);
+    if (e?.kind !== 'file') throw new Error(`not a file: ${p}`);
     return e.content ?? '';
   }
   async listDir(p: string): Promise<string[]> {

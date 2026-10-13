@@ -14,6 +14,7 @@ import {
   SkillsLoaderRuntime,
 } from './skills-loader-runtime.ts';
 import {
+  type BuiltinSlashAction,
   type BuiltinSlashCommandDeps,
   type CostCapLike,
   createBuiltinSlashCommandHandlers,
@@ -21,7 +22,24 @@ import {
   type GuardLike,
   type HistoryServiceLike,
   type MemoryServiceLike,
+  type SlashCommand,
+  type SlashCommandHandler,
+  type SlashCommandHandlerResult,
 } from './slash-command-handlers.ts';
+
+// 集中处理 Partial<Record<...>> 的 handler narrowing：测试断言 builtin 已注册，
+//   调用前一次性 toBeDefined 守门 + 非空守卫，避免每处散落的 `!`（§0.1 hard rule 9 改源码消 warning）。
+async function invokeBuiltinHandler(
+  handlers: Partial<Record<BuiltinSlashAction, SlashCommandHandler>>,
+  name: BuiltinSlashAction,
+  cmd: SlashCommand,
+  args: readonly string[],
+): Promise<SlashCommandHandlerResult> {
+  const h = handlers[name];
+  expect(h).toBeDefined();
+  if (!h) throw new Error(`builtin handler not registered: ${name}`);
+  return h(cmd, args);
+}
 
 function makeDeps(
   opts: {
@@ -83,7 +101,7 @@ describe('createBuiltinSlashCommandHandlers · §14.6 16 builtin', () => {
 
   it('help: lists all 16 commands', async () => {
     const handlers = createBuiltinSlashCommandHandlers(makeDeps());
-    const r = await handlers.help!({ name: 'help' } as never, []);
+    const r = await invokeBuiltinHandler(handlers, 'help', { name: 'help' } as never, []);
     expect(r.text).toContain('/help');
     expect(r.text).toContain('/budget');
     expect(r.text).toContain('/memory-list');
@@ -105,7 +123,7 @@ describe('createBuiltinSlashCommandHandlers · §14.6 16 builtin', () => {
         },
       }),
     );
-    const r = await handlers.budget!({ name: 'budget' } as never, []);
+    const r = await invokeBuiltinHandler(handlers, 'budget', { name: 'budget' } as never, []);
     expect(r.text).toContain('daily');
     expect(r.text).toContain('cap=50');
     expect(r.text).toContain('monthly');
@@ -131,7 +149,7 @@ describe('createBuiltinSlashCommandHandlers · §14.6 16 builtin', () => {
         guard: { isYoloEnabled: () => true },
       }),
     );
-    const r = await handlers.status!({ name: 'status' } as never, []);
+    const r = await invokeBuiltinHandler(handlers, 'status', { name: 'status' } as never, []);
     expect(r.text).toContain('sess-xyz');
     expect(r.text).toContain('yolo=on');
     expect(r.text).toContain('recent sessions');
@@ -140,7 +158,7 @@ describe('createBuiltinSlashCommandHandlers · §14.6 16 builtin', () => {
 
   it('status: no active session shows (none)', async () => {
     const handlers = createBuiltinSlashCommandHandlers(makeDeps({ sessionId: null }));
-    const r = await handlers.status!({ name: 'status' } as never, []);
+    const r = await invokeBuiltinHandler(handlers, 'status', { name: 'status' } as never, []);
     expect(r.text).toContain('current=(none)');
   });
 
@@ -164,7 +182,12 @@ describe('createBuiltinSlashCommandHandlers · §14.6 16 builtin', () => {
         },
       }),
     );
-    const r = await handlers['memory-list']!({ name: 'memory-list' } as never, ['longterm']);
+    const r = await invokeBuiltinHandler(
+      handlers,
+      'memory-list',
+      { name: 'memory-list' } as never,
+      ['longterm'],
+    );
     expect(r.text).toContain('memory-list (layer=longterm status=*): 1 条');
     expect(r.text).toContain('m1');
     expect(r.text).toContain('use pnpm');
@@ -173,7 +196,12 @@ describe('createBuiltinSlashCommandHandlers · §14.6 16 builtin', () => {
 
   it('memoryList: empty result → 友好文案', async () => {
     const handlers = createBuiltinSlashCommandHandlers(makeDeps());
-    const r = await handlers['memory-list']!({ name: 'memory-list' } as never, []);
+    const r = await invokeBuiltinHandler(
+      handlers,
+      'memory-list',
+      { name: 'memory-list' } as never,
+      [],
+    );
     expect(r.text).toContain('暂无条目');
   });
 
@@ -202,7 +230,7 @@ describe('createBuiltinSlashCommandHandlers · §14.6 16 builtin', () => {
         },
       }),
     );
-    const r = await handlers.memory!({ name: 'memory' } as never, []);
+    const r = await invokeBuiltinHandler(handlers, 'memory', { name: 'memory' } as never, []);
     expect(r.text).toContain('memory (最近 2 条)');
     expect(r.text).toContain('prefers pnpm');
     expect(r.text).toContain('AGENTS.md at root');
@@ -210,37 +238,41 @@ describe('createBuiltinSlashCommandHandlers · §14.6 16 builtin', () => {
 
   it('model: missing arg → usage', async () => {
     const handlers = createBuiltinSlashCommandHandlers(makeDeps());
-    const r = await handlers.model!({ name: 'model' } as never, []);
+    const r = await invokeBuiltinHandler(handlers, 'model', { name: 'model' } as never, []);
     expect(r.text).toBe('usage: /model <name>');
   });
 
   it('label: missing arg → usage', async () => {
     const handlers = createBuiltinSlashCommandHandlers(makeDeps());
-    const r = await handlers.label!({ name: 'label' } as never, []);
+    const r = await invokeBuiltinHandler(handlers, 'label', { name: 'label' } as never, []);
     expect(r.text).toBe('usage: /label <tag>');
   });
 
   it('label: no active session → friendly', async () => {
     const handlers = createBuiltinSlashCommandHandlers(makeDeps({ sessionId: null }));
-    const r = await handlers.label!({ name: 'label' } as never, ['urgent']);
+    const r = await invokeBuiltinHandler(handlers, 'label', { name: 'label' } as never, ['urgent']);
     expect(r.text).toContain('no active session');
   });
 
   it('yolo: invalid arg → usage', async () => {
     const handlers = createBuiltinSlashCommandHandlers(makeDeps());
-    const r = await handlers.yolo!({ name: 'yolo' } as never, ['garbage']);
+    const r = await invokeBuiltinHandler(handlers, 'yolo', { name: 'yolo' } as never, ['garbage']);
     expect(r.text).toBe('usage: /yolo [on|off]');
   });
 
   it('budgetSet: invalid usd → usage', async () => {
     const handlers = createBuiltinSlashCommandHandlers(makeDeps());
-    const r = await handlers['budget-set']!({ name: 'budget-set' } as never, ['abc']);
+    const r = await invokeBuiltinHandler(handlers, 'budget-set', { name: 'budget-set' } as never, [
+      'abc',
+    ]);
     expect(r.text).toBe('usage: /budget-set <usd> [tokens]');
   });
 
   it('budgetSet: 0 usd → stub message (not silent)', async () => {
     const handlers = createBuiltinSlashCommandHandlers(makeDeps());
-    const r = await handlers['budget-set']!({ name: 'budget-set' } as never, ['0']);
+    const r = await invokeBuiltinHandler(handlers, 'budget-set', { name: 'budget-set' } as never, [
+      '0',
+    ]);
     expect(r.text).toContain('budget-set');
     expect(r.text).toContain('usd=$0');
     expect(r.refresh).toBe('budget');
@@ -248,33 +280,43 @@ describe('createBuiltinSlashCommandHandlers · §14.6 16 builtin', () => {
 
   it('import: missing path → usage', async () => {
     const handlers = createBuiltinSlashCommandHandlers(makeDeps());
-    const r = await handlers.import!({ name: 'import' } as never, []);
+    const r = await invokeBuiltinHandler(handlers, 'import', { name: 'import' } as never, []);
     expect(r.text).toBe('usage: /import <path>');
   });
 
   it('skill: missing name → usage', async () => {
     const handlers = createBuiltinSlashCommandHandlers(makeDeps());
-    const r = await handlers.skill!({ name: 'skill' } as never, []);
+    const r = await invokeBuiltinHandler(handlers, 'skill', { name: 'skill' } as never, []);
     expect(r.text).toBe('usage: /skill <name>');
   });
 
   it('export: no active session → friendly', async () => {
     const handlers = createBuiltinSlashCommandHandlers(makeDeps({ sessionId: null }));
-    const r = await handlers.export!({ name: 'export' } as never, []);
+    const r = await invokeBuiltinHandler(handlers, 'export', { name: 'export' } as never, []);
     expect(r.text).toContain('no active session');
   });
 
   // §0.4 显式失败：stub handler 不静默吞错
   it('stub handlers: clear/compact/rollback/fork 回显「stub」提示（不静默失败）', async () => {
     const handlers = createBuiltinSlashCommandHandlers(makeDeps());
-    const clear = await handlers.clear!({ name: 'clear' } as never, []);
+    const clear = await invokeBuiltinHandler(handlers, 'clear', { name: 'clear' } as never, []);
     expect(clear.text).toContain('stub');
     expect(clear.refresh).toBe('session');
-    const compact = await handlers.compact!({ name: 'compact' } as never, []);
+    const compact = await invokeBuiltinHandler(
+      handlers,
+      'compact',
+      { name: 'compact' } as never,
+      [],
+    );
     expect(compact.text).toContain('stub');
-    const rollback = await handlers.rollback!({ name: 'rollback' } as never, []);
+    const rollback = await invokeBuiltinHandler(
+      handlers,
+      'rollback',
+      { name: 'rollback' } as never,
+      [],
+    );
     expect(rollback.text).toContain('stub');
-    const fork = await handlers.fork!({ name: 'fork' } as never, []);
+    const fork = await invokeBuiltinHandler(handlers, 'fork', { name: 'fork' } as never, []);
     expect(fork.text).toContain('stub');
   });
 });

@@ -86,7 +86,10 @@ export function buildFlameChartLayout(spans: readonly SpanView[]): FlameChartLay
   // 1. 找 root：parentId=null 或 parentId 不在集合中
   const spanById = new Map<string, SpanView>();
   for (const s of spans) spanById.set(s.id, s);
-  const root = spans.find((s) => s.parentId === null || !spanById.has(s.parentId)) ?? spans[0]!;
+  const root = spans.find((s) => s.parentId === null || !spanById.has(s.parentId)) ?? spans[0];
+  if (!root) {
+    return { rows: [], totalDurationMs: 0, rootStartedAt: '' };
+  }
   // 2. 按 parentId 建索引
   const childrenByParent = new Map<string, SpanView[]>();
   for (const s of spans) {
@@ -180,7 +183,6 @@ export function TraceFlameChart(props: {
   const height = (maxDepth + 1) * FLAME_CHART_ROW_HEIGHT + FLAME_CHART_PADDING * 2;
   const widthPct = 100; // 容器宽 100%（用百分比实现 0-1 坐标）
   return (
-    // biome-ignore lint/a11y/noSvgWithoutTitle: 装饰性图表，title 已在父 <TracePanel> 显式标注
     <svg
       className="trace-flame-chart"
       data-testid="trace-flame-chart"
@@ -198,12 +200,10 @@ export function TraceFlameChart(props: {
         const isSelected = row.span.id === selectedSpanId;
         const fill = KIND_COLORS[row.span.kind] ?? '#888';
         return (
-          // biome-ignore lint/a11y/noStaticElementInteractions: 火焰图每条 span 是可点击单元（TracePanel 选中交互）
-          // biome-ignore lint/a11y/useSemanticElements: SVG <g> 不可替换为 <button>（会破坏图形布局）
+          // biome-ignore lint/a11y/noStaticElementInteractions: SVG <g> 内 React 标准交互模式（HTML <button> 不能放 SVG 内）
           <g
             key={row.span.id}
             data-testid={`trace-flame-row-${row.span.id}`}
-            role="button"
             tabIndex={0}
             onClick={() => onSelectSpan(row.span.id)}
             onKeyDown={(e) => {
@@ -348,7 +348,6 @@ export function SpanDetailPanel(props: {
           <table data-testid="trace-detail-events">
             <tbody>
               {s.events.map((e) => (
-                // biome-ignore lint/suspicious/noArrayIndexKey: span event 在同一 span 内不会重排；at + name 作 key 防 dup
                 <tr key={`${e.at}-${e.name}`}>
                   <td>
                     <code>{e.at}</code>

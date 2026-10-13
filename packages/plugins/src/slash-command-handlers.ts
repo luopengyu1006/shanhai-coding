@@ -18,7 +18,10 @@ import type {
   SessionId,
   SlashCommand,
   SlashCommandHandler,
+  SlashCommandHandlerResult,
 } from '@shanhai/contracts';
+
+export type { BuiltinSlashAction, SlashCommand, SlashCommandHandler, SlashCommandHandlerResult };
 
 // ─── duck-type 接口：caller 传 runtime 对象进来 ────────────────────────
 

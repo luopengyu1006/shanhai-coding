@@ -63,15 +63,21 @@ describe('buildFlameChartLayout — §15.2 §3838', () => {
   it('parentId 重建树 + 0-1 比例计算', () => {
     const layout = buildFlameChartLayout([SPAN_ROOT, SPAN_LLM, SPAN_TOOL]);
     expect(layout.rows).toHaveLength(3);
-    const root = layout.rows.find((r) => r.span.id === 'sp-root')!;
+    const root = layout.rows.find((r) => r.span.id === 'sp-root');
+    expect(root).toBeDefined();
+    if (!root) return;
     expect(root.depth).toBe(0);
     expect(root.xOffset).toBe(0);
     expect(root.width).toBe(1); // 100% 相对 root
-    const llm = layout.rows.find((r) => r.span.id === 'sp-llm')!;
+    const llm = layout.rows.find((r) => r.span.id === 'sp-llm');
+    expect(llm).toBeDefined();
+    if (!llm) return;
     expect(llm.depth).toBe(1);
     expect(llm.xOffset).toBeCloseTo(0.1, 2); // 100ms / 1000ms
     expect(llm.width).toBeCloseTo(0.2, 2); // 200ms / 1000ms
-    const tool = layout.rows.find((r) => r.span.id === 'sp-tool')!;
+    const tool = layout.rows.find((r) => r.span.id === 'sp-tool');
+    expect(tool).toBeDefined();
+    if (!tool) return;
     expect(tool.depth).toBe(1);
     expect(tool.xOffset).toBeCloseTo(0.5, 2); // 500ms / 1000ms
     expect(tool.width).toBeCloseTo(0.1, 2);

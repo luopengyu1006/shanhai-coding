@@ -26,11 +26,13 @@ describe('TracerImpl — §15.2 字面契约', () => {
     span.end('ok', { tokens: { prompt: 10, completion: 5, cached: 0 }, costUsd: 0.0001 });
     const list = t.listSpans();
     expect(list).toHaveLength(1);
-    const s = list[0]!;
+    const s = list[0];
+    expect(s).toBeDefined();
+    if (!s) return;
     expect(s.kind).toBe('llm');
     expect(s.status).toBe('ok');
     expect(s.durationMs).not.toBeNull();
-    expect(s.durationMs!).toBeGreaterThanOrEqual(5);
+    expect(s.durationMs ?? 0).toBeGreaterThanOrEqual(5);
     expect(s.tokens).toEqual({ prompt: 10, completion: 5, cached: 0 });
     expect(s.costUsd).toBe(0.0001);
     expect(span.id).toBe(s.id);

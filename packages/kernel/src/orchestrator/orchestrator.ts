@@ -276,7 +276,6 @@ export class Orchestrator {
   }
 
   // §19 M5-17 / ADR-0051：end 根 span 抽成独立方法以控制 cognitive complexity
-  // biome-ignore lint/complexity/noExcessiveCognitiveComplexity: root span 状态枚举 + 错误吞咽
   private endRootSpan(
     rootSpan: import('@shanhai/contracts').ActiveSpan | undefined,
     status: 'ok' | 'error' | 'timeout' | 'denied',

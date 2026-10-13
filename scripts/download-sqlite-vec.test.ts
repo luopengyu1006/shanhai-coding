@@ -155,7 +155,7 @@ describe('download-sqlite-vec pull (fake HTTP server)', () => {
   });
 
   it('pull [target] 端到端（沙箱网络：当前真 GitHub URL 不可达 → pull 失败显式抛出）', async () => {
-    const { target } = fakeArtifactForCurrentPlatform(server!.url);
+    const { target } = fakeArtifactForCurrentPlatform(server?.url ?? '');
     // §15.5 / §M6-04：当前 manifest URL 指向真 GitHub（沙箱网络 ENOTSOCK 不可达）。
     //   端到端 fake-server 真下载在本测试环境下需要 monkey-patch manifest URL；
     //   该 monkey-patch 路径在 §M6-04 后续卡（ONNX 真模型 downloader）+ 沙箱网络恢复后

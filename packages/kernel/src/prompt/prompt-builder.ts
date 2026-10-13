@@ -208,7 +208,7 @@ export class PromptBuilder {
   private extractLastUserText(input: PromptBuildInput): string {
     for (let i = input.history.length - 1; i >= 0; i -= 1) {
       const m = input.history[i];
-      if (!m || m.role !== 'user') continue;
+      if (m?.role !== 'user') continue;
       return this.serializeParts(m.parts);
     }
     return '';

@@ -176,10 +176,11 @@ describe('Orchestrator main loop', () => {
     });
     await handle.done;
     const spans = tracer.listSpans();
-    const runSpan = spans.find((s) => s.name === 'run')!;
-    const llmSpan = spans.find((s) => s.name === 'llm.call')!;
+    const runSpan = spans.find((s) => s.name === 'run');
+    const llmSpan = spans.find((s) => s.name === 'llm.call');
     expect(runSpan).toBeDefined();
     expect(llmSpan).toBeDefined();
+    if (!runSpan || !llmSpan) return;
     expect(runSpan.kind).toBe('internal');
     expect(runSpan.status).toBe('ok');
     expect(llmSpan.kind).toBe('llm');
@@ -207,7 +208,9 @@ describe('Orchestrator main loop', () => {
       purpose: 'execute',
     });
     await handle.done;
-    const runSpan = tracer.listSpans().find((s) => s.name === 'run')!;
+    const runSpan = tracer.listSpans().find((s) => s.name === 'run');
+    expect(runSpan).toBeDefined();
+    if (!runSpan) return;
     expect(runSpan['attrs']['purpose']).toBe('execute');
     expect(runSpan['attrs']['trigger']).toBe('user');
   });
@@ -232,7 +235,9 @@ describe('Orchestrator main loop', () => {
       purpose: 'execute',
     });
     await handle.done;
-    const llmSpan = tracer.listSpans().find((s) => s.name === 'llm.call')!;
+    const llmSpan = tracer.listSpans().find((s) => s.name === 'llm.call');
+    expect(llmSpan).toBeDefined();
+    if (!llmSpan) return;
     expect(llmSpan.status).toBe('ok');
     // §0.1 硬规则 10：MockProvider 无 usage → tokens / costUsd 不强求
     expect(llmSpan.tokens).toBeUndefined();
