@@ -1,0 +1,105 @@
+/* ============================================================================
+ * reset.css — reset
+ * 切分自原 styles.css 行 12-110（阶段 A.2）
+ * 行尾已统一为 LF。
+ * ========================================================================== */
+
+/* ─── reset ──────────────────────────────────────────────────────── */
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  width: 100%;
+  overflow: hidden;
+}
+
+body {
+  font-family: var(--zh-font-sans);
+  font-size: 14px;
+  line-height: 1.55;
+  color: var(--zh-ink);
+  background: var(--zh-bg);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+/* 烛龙 · 背景纹理：微弱的横向渐变（夜息沉底）+ 顶部细朱砂线 */
+body::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  background:
+    linear-gradient(180deg, rgba(210, 75, 58, 0.04) 0%, transparent 8%),
+    radial-gradient(ellipse 80% 50% at 50% -10%, rgba(210, 75, 58, 0.06), transparent 60%);
+  pointer-events: none;
+  z-index: 0;
+}
+
+button {
+  font: inherit;
+  color: var(--zh-ink);
+  background: transparent;
+  border: 1px solid var(--zh-ink-dim);
+  border-radius: var(--zh-r-1);
+  padding: 6px 12px;
+  cursor: pointer;
+  transition: all var(--zh-motion-fast) var(--zh-ease);
+}
+
+button:hover:not(:disabled) {
+  background: var(--zh-bg-overlay);
+  border-color: var(--zh-ink-mute);
+}
+
+button:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+button.zh-primary {
+  background: var(--zh-vermilion);
+  border-color: var(--zh-vermilion);
+  color: #fff;
+}
+
+button.zh-primary:hover:not(:disabled) {
+  background: #c0392b;
+  border-color: #c0392b;
+  box-shadow: 0 0 16px var(--zh-vermilion-glow);
+}
+
+textarea,
+input {
+  font: inherit;
+  color: var(--zh-ink);
+  background: var(--zh-bg);
+  border: 1px solid var(--zh-ink-dim);
+  border-radius: var(--zh-r-1);
+  padding: 8px 12px;
+  outline: none;
+  transition:
+    border-color var(--zh-motion-fast) var(--zh-ease),
+    box-shadow var(--zh-motion-fast) var(--zh-ease);
+}
+
+textarea:focus,
+input:focus {
+  border-color: var(--zh-vermilion);
+  box-shadow: 0 0 0 3px var(--zh-vermilion-soft);
+}
+
+h1,
+h2,
+h3,
+h4 {
+  font-family: var(--zh-font-serif);
+  font-weight: 500;
+  letter-spacing: 0.04em;
+}
+

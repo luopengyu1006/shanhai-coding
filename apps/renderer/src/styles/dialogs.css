@@ -1,0 +1,45 @@
+/* ============================================================================
+ * dialogs.css — permission dialog
+ * 切分自原 styles.css 行 1085-1123（阶段 A.2）
+ * 行尾已统一为 LF。
+ * ========================================================================== */
+
+/* Permission dialog overlay */
+.permission-dialog {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.7);
+  backdrop-filter: blur(4px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 1000;
+}
+.permission-card {
+  background: var(--zh-bg-elevated);
+  border: 1px solid var(--zh-vermilion);
+  border-radius: var(--zh-r-3);
+  padding: 24px;
+  min-width: 420px;
+  max-width: 560px;
+  box-shadow: 0 0 48px var(--zh-vermilion-glow);
+}
+.permission-card h2,
+.permission-card .permission-card-title {
+  font-family: var(--zh-font-serif);
+  font-size: 16px;
+  color: var(--zh-vermilion);
+  margin-bottom: 12px;
+  letter-spacing: 0.1em;
+}
+.permission-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 16px;
+}
+.permission-actions button.zh-primary {
+  background: var(--zh-vermilion);
+  border-color: var(--zh-vermilion);
+  color: #fff;
+}

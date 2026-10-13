@@ -1,0 +1,166 @@
+/* ============================================================================
+ * banners.css — banners & overlays + selection + uncommitted snapshot
+ * 切分自原 styles.css 行 694-773 + 1125-1206（阶段 A.2）
+ * 行尾已统一为 LF。
+ * ========================================================================== */
+
+/* ─── banners & overlays ────────────────────────────────────────── */
+.zh-banner {
+  background: var(--zh-vermilion-soft);
+  color: var(--zh-vermilion);
+  padding: 8px 16px;
+  font-size: 12px;
+  border-bottom: 1px solid var(--zh-vermilion);
+  text-align: center;
+  font-family: var(--zh-font-serif);
+  letter-spacing: 0.05em;
+}
+
+.zh-permission-overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.7);
+  backdrop-filter: blur(4px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 1000;
+}
+
+.zh-permission-card {
+  background: var(--zh-bg-elevated);
+  border: 1px solid var(--zh-vermilion);
+  border-radius: var(--zh-r-3);
+  padding: 24px;
+  min-width: 420px;
+  max-width: 560px;
+  box-shadow: 0 0 48px var(--zh-vermilion-glow);
+}
+
+.zh-permission-title {
+  font-family: var(--zh-font-serif);
+  font-size: 16px;
+  color: var(--zh-vermilion);
+  margin-bottom: 12px;
+  letter-spacing: 0.1em;
+}
+
+.zh-permission-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 16px;
+}
+
+/* YOLO panel */
+.zh-yolo {
+  background: linear-gradient(180deg, rgba(224, 122, 107, 0.18), rgba(224, 122, 107, 0.05));
+  border-bottom: 1px solid var(--zh-err);
+  padding: 12px 20px;
+  color: var(--zh-ink);
+}
+
+/* ─── scrollbar styling ────────────────────────────────────────── */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--zh-ink-dim);
+  border-radius: 4px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--zh-ink-mute);
+}
+
+/* ─── selection ────────────────────────────────────────────────── */
+::selection {
+  background: var(--zh-vermilion-soft);
+  color: var(--zh-ink);
+}
+
+/* ─── Uncommitted snapshot banner ──────────────────────────────── */
+.uncommitted-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--zh-s-3);
+  background: var(--zh-vermilion-soft);
+  color: var(--zh-ink);
+  padding: var(--zh-s-3) var(--zh-s-4);
+  border: 1px solid var(--zh-vermilion);
+  border-radius: var(--zh-r-2);
+  font-family: var(--zh-font-sans);
+  letter-spacing: 0;
+  margin: var(--zh-s-3) auto;
+  max-width: 880px;
+  box-shadow: 0 0 24px var(--zh-vermilion-glow);
+  transition: box-shadow var(--zh-motion-medium) var(--zh-ease);
+}
+.uncommitted-icon {
+  flex-shrink: 0;
+  font-size: 20px;
+  line-height: 1.2;
+  color: var(--zh-vermilion);
+}
+.uncommitted-body {
+  flex: 1;
+  min-width: 0;
+}
+.uncommitted-title {
+  font-family: var(--zh-font-serif);
+  font-size: 14px;
+  color: var(--zh-vermilion);
+  margin-bottom: var(--zh-s-2);
+  letter-spacing: 0.04em;
+}
+.uncommitted-detail {
+  font-size: 13px;
+  color: var(--zh-ink-soft);
+  margin-bottom: var(--zh-s-3);
+  line-height: 1.6;
+}
+.uncommitted-id {
+  font-family: var(--zh-font-mono);
+  font-size: 12px;
+  background: var(--zh-bg-raised);
+  padding: 1px 6px;
+  border-radius: var(--zh-r-1);
+  border: 1px solid var(--zh-ink-dim);
+  margin: 0 var(--zh-s-1);
+}
+.uncommitted-reason {
+  color: var(--zh-warn);
+  margin-left: var(--zh-s-1);
+}
+.uncommitted-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--zh-s-2);
+}
+.uncommitted-keep,
+.uncommitted-rollback {
+  font-size: 12px;
+  padding: 4px 10px;
+  border-radius: var(--zh-r-1);
+  transition: all var(--zh-motion-fast) var(--zh-ease);
+}
+.uncommitted-keep {
+  border-color: var(--zh-vermilion);
+  color: var(--zh-vermilion);
+}
+.uncommitted-keep:hover:not(:disabled) {
+  background: var(--zh-vermilion);
+  color: #fff;
+}
+.uncommitted-rollback {
+  border-color: var(--zh-warn);
+  color: var(--zh-warn);
+}
+.uncommitted-rollback:hover:not(:disabled) {
+  background: var(--zh-warn);
+  color: #1a1a1a;
+  border-color: var(--zh-warn);
+}
