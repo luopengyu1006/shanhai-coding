@@ -56,6 +56,10 @@ test-results/
 blob-report/
 playwright/.cache/
 
+# §19 M6-02 / ADR-0073：原生模块 rebuild 缓存（含 Node ABI 备份 + Electron ABI prebuilt）
+# 不可入版本控制（用户级 cache；不同 ABI 失效快）
+packages/desktop/.cache/
+
 stats.html
 
 # F-2：shanhai run 真跑后的运行时产物（SQLite + backup manifest JSON）

@@ -8937,6 +8937,105 @@ vitest                               157 files / 2314 passed | 20 skipped | 2 to
 
 详见 [ADR-0072](adr/0072-v1-80-mcp-prompts-slash-bridge.md) + SPEC v1.80 + 本 §90。
 
+## §91 · v1.81 · 2026-10-13 · §19 M6-02 原生模块 rebuild 流水线（最小单模块落地版）· 阻塞发现
+
+### 91.1 一句话总结
+
+**§19 M6-02 卡未勾选,但可修复路径已明示**。`[packages/desktop/scripts/rebuild-electron.cjs](../packages/desktop/scripts/rebuild-electron.cjs)` (NEW ~150 行 CommonJS) 落地双 ABI 流水线框架（备份 → 拉 prebuilt → 落 `desktop/node_modules/` nested → 写 manifest），但本机实测 3 条独立阻塞同时存在：[a] better-sqlite3 v11.3.0 GitHub Releases **无 electron-v33 prebuilt**（只发 Node ABI v115/v127）；[b] 本机 node-gyp 12.4.0 + VS 2019 BuildTools 触发 [node-gyp/lib/find-visualstudio.js:126](../node_modules/.pnpm/node-gyp@12.4.0/node_modules/node-gyp/lib/find-visualstudio.js) 上游 NPE（`this.nodeSemver` undefined）；[c] pnpm 11 isolated + `pnpm fetch` 后 `.bin` 整体漂移（`.bin/vitest.cmd / biome.cmd / tsx.cmd` 消失），唯一恢复是 `Remove-Item node_modules -Recurse -Force` → `pnpm install` 13.8s 全量。**真解决三选一**:升级 better-sqlite3 到 12.x（GitHub Releases 已发 electron-v33 prebuilt，ROI 最高）/ 装 VS 2019/2022 Community / 降 node-gyp 到 10.x。
+
+### 91.2 起点状态盘点（v1.80 baseline）
+
+| 维度 | v1.80 实测 | 本卡影响 |
+|---|---|---|
+| `pnpm dev` | EXIT 1（ABI 127≠130） | 同样 EXIT 1（未解锁） |
+| `pnpm verify` | EXIT 0（2314/2336） | EXIT 0（Node ABI 完整保留） |
+| `rebuild-electron.cjs` 脚本 | 无 | NEW（修复后即可执行） |
+| `packages/desktop/.cache/` | 无 | NEW（含 Node ABI 备份 1.6MB） |
+| `pnpm-workspace.yaml allowBuilds` | `better-sqlite3: true` 等 | 不动（已含 §3.5 白名单） |
+| vitest | 157 files / 2314 passed | 同（净增 0 单测） |
+
+### 91.3 本批动作清单
+
+**91.3.a · `[rebuild-electron.cjs](../packages/desktop/scripts/rebuild-electron.cjs)` (NEW)**
+
+§0.1 hard rule 9 单模块落地（SPEC 列出 4 个 native module 实测只接 `better-sqlite3`）：
+
+- **流程**：备份 Node ABI .node → 在隔离 cwd 调 `prebuild-install --target=33.0.0 --runtime=electron` → 落 `desktop/node_modules/better-sqlite3/build/Release/better_sqlite3.node`（pnpm isolated 解析路径 desktop nested first）→ 写 manifest
+- **关键设计**：隔离 cwd 防止污染 storage；嵌套落点利用 pnpm isolated + Node module resolution；缓存命中跳过网络（幂等）
+- **§3.3 字符编码陷阱**：脚本用 `.cjs` 而非 `.mjs`（实测 ESM + `await main()` 触发 `ERR_AMBIGUOUS_MODULE_SYNTAX`）
+
+**91.3.b · `[.gitignore](../.gitignore)` 加 cache 条目**
+
+```
+# §19 M6-02 / ADR-0073：原生模块 rebuild 缓存
+packages/desktop/.cache/
+```
+
+避免 1.6MB 的 Node ABI .node 备份被 commit 污染。
+
+**91.3.c · 阻塞实测 3 条（§0.1 hard rule 10 实证）**
+
+每条都按 ADR-0014 / QQ-0003 纪律附可复现命令 + 实际输出片段：
+
+```
+[a] prebuild-install --target=33.0.0 --runtime=electron
+    → prebuild-install warn install
+    → exit 1
+    根因: better-sqlite3 v11.3.0 GitHub Releases 无 electron-v33 tarball
+    URL: https://github.com/WiseLibs/better-sqlite3/releases/tag/v11.3.0
+         实际只有 better-sqlite3-v11.3.0-node-v127-win32-x64.tar.gz 等
+
+[b] @electron/rebuild force=true (拉 Electron 33 headers)
+    → node-gyp spawn gyp ... fail
+    → findVisualStudio: this.nodeSemver is undefined (NPE)
+    根因: node-gyp 12.4.0 + VS 2019 BuildTools 上游 bug
+    路径: node-gyp/lib/find-visualstudio.js:60-72 → findVisualStudio2017FromSpecifiedLocation
+           line 126: if (this.nodeSemver.major >= 22)
+    修复路径: 装 VS Community（非 BuildTools 会正确注册） / 降 node-gyp 10.x
+
+[c] pnpm install (after pnpm fetch + Remove-Item .pnpm/better-sqlite3@11.3.0)
+    → Already up to date
+    → 但 node_modules/.bin 整体消失 + storage 的 better-sqlite3 junction 目标缺失
+    根因: pnpm 11 isolated linker 在某些命令序列下状态与 lockfile 漂移
+    修复路径: Remove-Item node_modules -Recurse -Force → pnpm install (13.8s 全量)
+```
+
+**91.3.d · ADR-0073 三选一真解决路径**
+
+按 ROI 排序：
+1. **`pnpm add -F @shanhai/storage better-sqlite3@^12`**（仓库升级到 12.x）—— GitHub Releases 已发 electron-v33 prebuilt。需改 migration 005 / 1-2 处 storage 测试 schema 影响。**ROI 最高、风险中**。
+2. **装 VS 2019/2022 Community**（非 BuildTools）—— 让 node-gyp 12 正确识别。**路径 [1] 之前最稳**。
+3. **降 node-gyp 到 10.x**—— `@electron/rebuild@4.2.1` 锁 12.4.0，需 fork 或 override。**不推荐**。
+
+### 91.4 门禁实测（§0.5 DoD 部分过）
+
+```
+pnpm verify                  EXIT 0
+biome ci .                   Found 0 errors / 0 warnings (461 files)
+typecheck                    15 workspace / 14 packages 0 错
+check:boundaries             0 violations
+ci:guard                     ✓
+vitest                       157 files / 2314 passed | 20 skipped | 2 todo (2336)
+                             # 与 v1.80 持平（净增 0 单测）
+pnpm dev                     EXIT 1（ABI 失配未解 — 与 v1.80 同）
+rebuild-electron.cjs         EXIT 1（prebuild-install no electron prebuilt + node-gyp 12 bug）
+```
+
+### 91.5 与 §19 其它卡的关系
+
+- **§19 M6-02** (本卡范围)：阻塞三件全部落 ADR，**待外部操作**（升级 better-sqlite3 / 装 VS Community）解锁
+- **§34.4.2 L5.4b utilityProcess 真 fork** (§34.4.2 P0 第 2 条)：可考虑改"软件 fork"语义（SPA 主进程 spawn 子进程），不依赖 native ABI —— 与本卡正交，留 v1.85+ 评估
+- **§19 M5-09 Phase 2 fork session** (前置全就位)：业务卡，沙箱可达，不依赖本卡
+
+### 91.6 后续（按 ROI）
+
+1. **升级 better-sqlite3 到 12.x** —— 解锁 M6-02 真验收（ROIf 最高）
+2. **§19 M5-09 Phase 2 fork session** —— 沙箱可达业务卡，前置全就位
+3. **§14.6 续卡** CLI builtin 斜杠命令 —— 与 v1.80 同条线
+4. **§34.4.1 Phase 3 L3.3/L3.4 OverflowHealer 强化** —— 需先 M5-22 性能基线
+
+详见 [ADR-0073](adr/0073-v1-81-m6-02-rebuild-blockers-found.md) + SPEC v1.81 + 本 §91。
+
 
 
 
