@@ -22,6 +22,7 @@ import type {
   EmbeddingConsentGrantResult,
   EmbeddingConsentRevokeResult,
   EnqueueInput,
+  IpcEventEnvelope,
   IpcRequestEnvelope,
   IpcResponseEnvelope,
   McpAddParams,
@@ -80,11 +81,11 @@ import {
   writeConsent,
 } from '@shanhai/storage';
 
-export interface RouterSink {
-  isConsumerHealthy(): boolean;
-  pendingDeltaCount(): number;
-  send(env: { channel: 'shanhai.event'; sessionId: string; event: AgentEvent; at: string }): void;
-}
+// §B.3.a：RouterSink 类型与 sink 装饰器在 ipc-sink.ts 维护（无 Electron 依赖）。
+// 这里 re-export 保持向后兼容（外部 import { RouterSink } from '.../ipc-router'）。
+import type { RouterSink } from './ipc-sink.ts';
+// re-export：verbatimModuleSyntax 下需要显式 type-only 形式
+export type { RouterSink };
 
 export interface RouterOptions {
   runtime: import('../runtime/runtime-bootstrap.ts').RuntimeHandle;
@@ -231,10 +232,11 @@ export class IpcRouter {
   constructor(opts: RouterOptions) {
     if (!opts.sink) {
       // 默认 sink：转发到 console（仅 dev 模式；生产应注入 webContents.send）
+      // 默认用空 sink；RouterEventEnvelope 同 IpcEventEnvelope。
       opts.sink = {
         isConsumerHealthy: () => true,
         pendingDeltaCount: () => 0,
-        send: (_env) => {},
+        send: (_env: IpcEventEnvelope) => {},
       };
     }
     this.sink = opts.sink;
@@ -1001,7 +1003,7 @@ export class IpcRouter {
       sessionId: env.sessionId,
       event: env.event,
       at: new Date().toISOString(),
-    });
+    } as Parameters<RouterSink['send']>[0]);
   }
 
   // ───── §19 M5-09 / ADR-0046：会话历史管理 5 channel 私有方法 ─────
