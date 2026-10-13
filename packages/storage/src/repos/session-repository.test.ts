@@ -211,6 +211,58 @@ describe('SessionRepository — M5-09 history methods', () => {
     });
   });
 
+  describe('setActiveSkill — §34.4.1 L1.6 / ADR-0068（v1.76）', () => {
+    it('写入 skill name → rowToSession 真读到非 null', () => {
+      const { db, repo } = setup();
+      try {
+        mkSession(repo, 's1');
+        repo.setActiveSkill(asSessionId('s1'), 'code-review');
+        const got = repo.getById(asSessionId('s1'));
+        expect(got?.activeSkill).toBe('code-review');
+      } finally {
+        closeDb(db);
+      }
+    });
+
+    it('name === null → 清空（解激活）', () => {
+      const { db, repo } = setup();
+      try {
+        mkSession(repo, 's1');
+        repo.setActiveSkill(asSessionId('s1'), 'code-review');
+        repo.setActiveSkill(asSessionId('s1'), null);
+        const got = repo.getById(asSessionId('s1'));
+        expect(got?.activeSkill).toBeNull();
+      } finally {
+        closeDb(db);
+      }
+    });
+
+    it('session 不存在 → 抛错（§0.4 显式失败）', () => {
+      const { db, repo } = setup();
+      try {
+        expect(() => repo.setActiveSkill(asSessionId('missing'), 'code-review')).toThrow(
+          /session not found/,
+        );
+      } finally {
+        closeDb(db);
+      }
+    });
+
+    it('updated_at 也被更新（与 setStatus / setTags 一致）', async () => {
+      const { db, repo } = setup();
+      try {
+        mkSession(repo, 's1');
+        const before = repo.getById(asSessionId('s1'))?.updatedAt;
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        repo.setActiveSkill(asSessionId('s1'), 'code-review');
+        const after = repo.getById(asSessionId('s1'))?.updatedAt;
+        expect(after).not.toBe(before);
+      } finally {
+        closeDb(db);
+      }
+    });
+  });
+
   describe('exportEventsJson', () => {
     it('returns json with meta + events + version=1', () => {
       const { db, repo } = setup();

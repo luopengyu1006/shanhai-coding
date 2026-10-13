@@ -3,7 +3,7 @@ import { MockProvider } from '@shanhai/providers';
 import { closeDb, EventStore, openDb, runMigrations, SessionRepository } from '@shanhai/storage';
 import { TracerImpl } from '@shanhai/telemetry';
 import { readFileTool } from '@shanhai/tools-builtin';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { makeNoopSnapshot, ToolPipeline } from './../tools/tool-pipeline.ts';
 import { emptyByRole, emptyUsage, Orchestrator } from './orchestrator.ts';
 
@@ -1115,6 +1115,186 @@ describe('Orchestrator §19 M5-19 cost cap (J-2.9 / L2.9)', () => {
     await handle.done;
     expect(events).toContain('run.completed');
     expect(events).not.toContain('cost.cap.exceeded');
+  });
+});
+
+// §34.4.1 Phase 3 余项 / L1.6 / ADR-0068（v1.76）：activeSkill 数据源
+//   - classifier 命中 → sessionRepo.setActiveSkill 写 skill name
+//   - classifier 未命中 → 写 null（解激活）
+//   - classifier 未注入 → 不写（§0.1 hard rule 10）
+describe('Orchestrator §34.4.1 L1.6 activeSkill 数据源 — ADR-0068 (v1.76)', () => {
+  let db: ReturnType<typeof openDb>;
+  let sessionRepo: SessionRepository;
+  let sessionIdL1: ReturnType<typeof asSessionId>;
+
+  beforeEach(() => {
+    db = openDb({ readonly: false, filePath: ':memory:' });
+    runMigrations(db);
+    sessionRepo = new SessionRepository(db);
+    sessionIdL1 = asSessionId('s_l16');
+    sessionRepo.create({
+      id: sessionIdL1,
+      workspaceRoot: '/tmp',
+      projectKey: asProjectKeyId('p'),
+      profileId: asProviderId('default'),
+      budget: {
+        maxTokensPerRun: null,
+        maxCostUsdPerRun: null,
+        maxTokensPerSession: null,
+        maxCostUsdPerSession: null,
+        maxToolCallsPerRun: null,
+        maxWallClockMsPerRun: null,
+        onExceed: 'warn',
+      },
+    });
+  });
+  afterEach(() => closeDb(db));
+
+  function buildOrch(
+    provider: MockProvider,
+    classifier: {
+      matchTrigger: (q: string, t?: number) => Array<{ name: string; score: number }>;
+      activate: (n: string) => {
+        name: string;
+        renderedBody: string;
+        displayName: string;
+        description: string;
+        instructions: string;
+      } | null;
+    } | null,
+  ) {
+    const store = new EventStore(db);
+    const tools = new Map([['read_file', readFileTool as never]]);
+    const pipeline = new ToolPipeline({
+      authorize: {
+        async authorize() {
+          return { allowed: true };
+        },
+      },
+      snapshot: makeNoopSnapshot(),
+    });
+    return new Orchestrator({
+      eventStore: store,
+      tools,
+      pipeline,
+      snapshot: makeNoopSnapshot(),
+      chat: () =>
+        provider.chatStream({
+          role: 'executor',
+          messages: [],
+          meta: { sessionId: sessionIdL1, runId: 'r' as never, purpose: 'x', attempt: 1 },
+        }),
+      now: () => '2026-09-23T10:00:00.000Z',
+      stateOf: async () => 'await_input',
+      publish: () => undefined,
+      ...(classifier ? { activeSkillClassifier: classifier } : {}),
+      sessionRepo,
+    });
+  }
+
+  it('classifier 命中 code-review → 写 Session.activeSkill = "code-review"', async () => {
+    const provider = new MockProvider({
+      scenario: { id: 's', steps: [{ kind: 'text', text: 'done' }] },
+    });
+    const orch = buildOrch(provider, {
+      matchTrigger: () => [{ name: 'code-review', score: 0.9 }],
+      activate: () => ({
+        name: 'code-review',
+        displayName: 'Code Review',
+        description: 'review code',
+        instructions: 'review carefully',
+        renderedBody: '',
+      }),
+    });
+    const handle = await orch.start({
+      sessionId: sessionIdL1,
+      trigger: 'user',
+      history: [{ role: 'user', content: 'review my code' }],
+    });
+    await handle.done;
+    const got = sessionRepo.getById(sessionIdL1);
+    expect(got?.activeSkill).toBe('code-review');
+  });
+
+  it('classifier 未命中 → 写 Session.activeSkill = null（解激活）', async () => {
+    const provider = new MockProvider({
+      scenario: { id: 's', steps: [{ kind: 'text', text: 'done' }] },
+    });
+    const orch = buildOrch(provider, {
+      matchTrigger: () => [],
+      activate: () => null,
+    });
+    const handle = await orch.start({
+      sessionId: sessionIdL1,
+      trigger: 'user',
+      history: [{ role: 'user', content: 'hello' }],
+    });
+    await handle.done;
+    const got = sessionRepo.getById(sessionIdL1);
+    expect(got?.activeSkill).toBeNull();
+  });
+
+  it('classifier 未注入 → 不写 Session.activeSkill（§0.1 hard rule 9 守门）', async () => {
+    const provider = new MockProvider({
+      scenario: { id: 's', steps: [{ kind: 'text', text: 'done' }] },
+    });
+    const orch = buildOrch(provider, null);
+    const handle = await orch.start({
+      sessionId: sessionIdL1,
+      trigger: 'user',
+      history: [{ role: 'user', content: 'hello' }],
+    });
+    await handle.done;
+    const got = sessionRepo.getById(sessionIdL1);
+    // 列创建时为 null；未注入 → 仍是 null（未调 setActiveSkill）
+    expect(got?.activeSkill).toBeNull();
+  });
+
+  it('classifier.matchTrigger 抛错 → activeSkill 兜底 null（§0.1 hard rule 10）', async () => {
+    const provider = new MockProvider({
+      scenario: { id: 's', steps: [{ kind: 'text', text: 'done' }] },
+    });
+    const orch = buildOrch(provider, {
+      matchTrigger: () => {
+        throw new Error('classifier down');
+      },
+      activate: () => null,
+    });
+    const handle = await orch.start({
+      sessionId: sessionIdL1,
+      trigger: 'user',
+      history: [{ role: 'user', content: 'hello' }],
+    });
+    await handle.done;
+    const got = sessionRepo.getById(sessionIdL1);
+    expect(got?.activeSkill).toBeNull();
+  });
+
+  it('history 空（无 user role）→ activeSkill = null，classifier 跳过', async () => {
+    const provider = new MockProvider({
+      scenario: { id: 's', steps: [{ kind: 'text', text: 'done' }] },
+    });
+    const matchTriggerMock = vi.fn(() => [{ name: 'code-review', score: 0.9 }]);
+    const orch = buildOrch(provider, {
+      matchTrigger: matchTriggerMock,
+      activate: () => ({
+        name: 'code-review',
+        displayName: 'Code Review',
+        description: 'review code',
+        instructions: 'review carefully',
+        renderedBody: '',
+      }),
+    });
+    const handle = await orch.start({
+      sessionId: sessionIdL1,
+      trigger: 'user',
+      history: [],
+    });
+    await handle.done;
+    // matchTrigger 未调（query 空 → 跳过）
+    expect(matchTriggerMock).not.toHaveBeenCalled();
+    const got = sessionRepo.getById(sessionIdL1);
+    expect(got?.activeSkill).toBeNull();
   });
 });
 

@@ -41,6 +41,10 @@ import type { EventStore, UsageRepositoryHandle } from '@shanhai/storage';
 import { healOverflow } from '../context/overflow-healer.ts';
 import type { CapDecision, GlobalCostCap } from './../cost/global-cost-cap.ts';
 import { PromptBuilder, type PromptBuildInput } from './../prompt/prompt-builder.ts';
+// §34.4.1 Phase 3 余项 / L1.6 / ADR-0068（v1.76）：activeSkill 数据源
+//   §3.2 DI：kernel 不依赖 plugins；duck-type SkillClassifierLike 由 desktop 注入
+//   SkillsLoaderRuntime 实例；未注入时 L1.6 路径不跑（与 overflowHealer 同型）
+import { classifyAndActivate, type LoadedSkillView } from './../prompt/skill-classifier.ts';
 import type { SnapshotTimingScheduler } from '../tools/snapshot-timing.ts';
 import type { ToolPipeline } from '../tools/tool-pipeline.ts';
 import type { LoopGuard } from './loop-guard.ts';
@@ -126,6 +130,19 @@ export interface OrchestratorDeps {
   // [PROGRESS §82] / ADR-0064 / §34.4.1 L3.3：可选 OverflowHealer 注入；
   //   disabled=true 完全跳过 heal 路径（§0.1 硬规则 9 守门 + 沙箱模式下不可用）。
   overflowHealer?: { disabled?: boolean; maxRetries?: number };
+  // [PROGRESS §86] / ADR-0068 / §34.4.1 L1.6（v1.76）：可选 activeSkill
+  //   classifier 注入；未注入时 L1.6 写入路径不跑（与 overflowHealer 同型
+  //   「可选 + §0.1 hard rule 10 不阻塞」）。
+  //   §3.2 分层：duck-type SkillClassifierLike；runtime（M4-10）注入
+  //   SkillsLoaderRuntime 实例（desktop 端）；CLI headless 路径不跑。
+  activeSkillClassifier?: {
+    matchTrigger(query: string, threshold?: number): Array<{ name: string; score: number }>;
+    activate(name: string): LoadedSkillView | null;
+  };
+  // §34.4.1 Phase 3 余项 / L1.6 / ADR-0068（v1.76）：可选 SessionRepository 注入
+  //   用于 L1.6 写入 session.activeSkill（run 收尾前 setActiveSkill）。
+  //   duck-type 避免 kernel 强依赖 storage 包。
+  sessionRepo?: { setActiveSkill(id: SessionId, name: string | null): void };
   chat(req: LlmRequest): AsyncIterable<LlmStreamChunk>;
   now: () => IsoTimestamp;
   stateOf(sessionId: SessionId): Promise<OrchestratorState>;
@@ -331,6 +348,20 @@ export class Orchestrator {
     //     真正的多轮上下文走 messageLog（§5.4 多轮契约）。
     let messageLog: LlmMessage[] = this.seedMessageLog(input.history);
 
+    // §34.4.1 Phase 3 余项 / L1.6 / ADR-0068（v1.76）：activeSkill 数据源
+    //   - classifier 注入 + query 非空 → 跑 classifyAndActivate 拿 { name, renderedBody }
+    //   - classifier 未注入 / query 空 / 抛错 → activeSkillName = null（§0.1 hard rule 10）
+    //   - run 收尾前写 Session.activeSkill（session-level 持久化）
+    //   注意：PromptBuilder 仍按 §19 M4-10 / ADR-0055 自动激活路径渲染 skill 块
+    //   （assembleContext.activeSkill 字段由 PromptBuilder 内部跑）；本路径
+    //   单独拿一次结果写 Session 表，两路并行不冲突。
+    let activeSkillName: string | null = null;
+    const initialQuery = this.extractLastUserText(input.history);
+    if (this.deps.activeSkillClassifier && initialQuery.length > 0) {
+      const initialActive = classifyAndActivate(this.deps.activeSkillClassifier, initialQuery);
+      activeSkillName = initialActive?.name ?? null;
+    }
+
     let turnIndex = 0;
     while (!signal.aborted) {
       const startMs = Date.now();
@@ -439,6 +470,18 @@ export class Orchestrator {
       }
 
       await this.appendRunCompletedEvent(sessionId, runId, toolCalls.length, startMs);
+      // §34.4.1 Phase 3 余项 / L1.6 / ADR-0068（v1.76）：写入 session.activeSkill
+      //   - classifier 注入 + 命中 → 写 skill name
+      //   - classifier 未注入 / 未命中 → 写 null（解激活）
+      //   - sessionRepo 未注入 → 不写（§0.1 hard rule 10：不阻塞 run.completed）
+      //   - sessionRepo.setActiveSkill 抛错 → 吞掉（§0.1 hard rule 10）
+      if (this.deps.sessionRepo) {
+        try {
+          this.deps.sessionRepo.setActiveSkill(sessionId, activeSkillName);
+        } catch {
+          // §0.1 hard rule 10：失败不阻塞 run 收尾
+        }
+      }
       this.emit(sessionId, {
         kind: 'run.completed',
         runId,
@@ -457,6 +500,15 @@ export class Orchestrator {
       finishRoot('ok', { attrs: { turns: turnIndex + 1 } });
 
       break;
+    }
+    // §34.4.1 Phase 3 余项 / L1.6 / ADR-0068（v1.76）：signal.aborted 退出
+    //   也写 session.activeSkill（classifier 命中即写，与 run 是否完成无关）
+    if (signal.aborted && this.deps.sessionRepo) {
+      try {
+        this.deps.sessionRepo.setActiveSkill(sessionId, activeSkillName);
+      } catch {
+        // §0.1 hard rule 10
+      }
     }
     // §19 M5-17 / ADR-0051：循环因 signal.aborted 退出 → 根 span 记 timeout/denied
     if (signal.aborted) {
@@ -631,6 +683,24 @@ export class Orchestrator {
       role: h.role as 'system' | 'user' | 'assistant' | 'tool',
       ...(h.content ? { content: h.content } : {}),
     }));
+  }
+
+  /**
+   * §34.4.1 Phase 3 余项 / L1.6 / ADR-0068（v1.76）：从 input.history 抽
+   *   最后一条 user message 的文本内容，供 classifier.matchTrigger 当 query。
+   *   - history 空 / 全是非 user role → 返空串（classifier 跳过）
+   *   - history 仅 user role 一条 → 返其 content
+   *   - 倒序找最后一条 user（更接近 LLM 看到的「最后用户输入」语义）
+   */
+  private extractLastUserText(history: StartInput['history']): string {
+    if (!history || history.length === 0) return '';
+    for (let i = history.length - 1; i >= 0; i -= 1) {
+      const m = history[i];
+      if (m && m.role === 'user' && m.content.length > 0) {
+        return m.content;
+      }
+    }
+    return '';
   }
 
   // J-2 / ADR-0033 · L2.1：构造 assistant LlmMessage（含可选 tool_calls）。

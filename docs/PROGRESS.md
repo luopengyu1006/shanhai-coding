@@ -8241,3 +8241,122 @@ vitest         2293 passed | 20 skipped | 2 todo (2315)
 
 详见 [ADR-0067](adr/0067-v1-75-l5-4a-multi-instance-pool-interface.md) + SPEC v1.75 + 本 §85。
 
+---
+
+## §86 · v1.76 · 2026-10-13 · Phase 3 余项 L1.6 activeSkill 数据源
+
+### 86.1 一句话总结
+
+**§34.4.1 Phase 3 余项 L1.6 首次勾选**：activeSkill 数据源全链通——migration 005 加 `session.active_skill` 列 + `idx_session_active_skill` 索引；`SessionRepository.setActiveSkill(id, name | null)` 新方法；`rowToSession()` 真读列（替代 v1.74 占位 null）；`Orchestrator.runLoop` 入口跑 classifier 拿 skill name + run 收尾前 `setActiveSkill` 写 Session（signal.aborted 退出也写）；`bootstrapRuntime` 注入 skillClassifier + sessionRepo 到 Orchestrator deps（duck-type 避免 kernel 强依赖 storage）。`pnpm verify` 全绿（157 files / 2302 passed / 20 skipped / 2 todo，net +9 用例）。
+
+### 86.2 起点状态盘点（v1.75 baseline）
+
+| 组件 | 现状 |
+|---|---|
+| `Session.activeSkill` 字段 | ✅ contracts 已声明（v1.74 L5.3） |
+| `Session.activeSkill` SQLite 列 | ❌ migration 还没加（v1.74 之前 schema 无列） |
+| `SessionRepository.setActiveSkill(id, name)` 方法 | ❌ 不存在 |
+| `rowToSession()` 真读 active_skill 列 | ❌ 写死 null（v1.74 L5.3 占位） |
+| `Orchestrator.runLoop` 入口跑 classifier 拿 activeSkill | ❌ 不跑（PromptBuilder 内部跑但 Orchestrator 不知道） |
+| `Orchestrator.run.completed` 前 setActiveSkill 写 Session | ❌ 不存在 |
+| `bootstrapRuntime` 注入 skillClassifier 到 Orchestrator deps | ❌ 不存在 |
+| CLI `/mcp__<server>__<prompt>` 前缀解析 | ❌ 不实现（§19 M4-11 续卡范围） |
+
+### 86.3 本批动作清单
+
+**v1.76a · Migration 005**（`packages/storage/src/db/migrations/005_session_active_skill.ts` NEW）：
+
+- `ALTER TABLE session ADD COLUMN active_skill TEXT`（v1.74 L5.3 字段契约对应的 SQLite 列）
+- `CREATE INDEX idx_session_active_skill ON session(active_skill) WHERE active_skill IS NOT NULL`（按激活 skill 过滤 session 列表；§34.4.1 M5-09 Phase 2 / fork 续卡会用）
+- `MIGRATIONS` 数组加 version=5 entry
+
+**v1.76b · SessionRepository.setActiveSkill + 真读列**（`packages/storage/src/repos/session-repository.ts`）：
+
+- `SessionRow.active_skill: string | null` 新字段
+- `rowToSession()` 真读 `row.active_skill`（替代 v1.74 占位 null）
+- `setActiveSkill(id, name: string | null): void` 新方法 —— `UPDATE session SET active_skill = $name, updated_at = $now WHERE id = $id` + §0.4 显式失败（session 不存在抛错）
+
+**v1.76c · Orchestrator 接入**（`packages/kernel/src/orchestrator/orchestrator.ts`）：
+
+- `OrchestratorDeps.activeSkillClassifier?` 新可选 duck-type 字段
+- `OrchestratorDeps.sessionRepo?` 新可选 duck-type 字段
+- runLoop 入口（seedMessageLog 之后）：`let activeSkillName = null` + `extractLastUserText(input.history)` 拿 query + `classifyAndActivate` 拿 `{ name, renderedBody } | null` + 缓存 name
+- run 收尾前（`appendRunCompletedEvent` 之后 + emit 之前）：`sessionRepo.setActiveSkill(sessionId, activeSkillName)`（try/catch 吞错）
+- signal.aborted 退出（run 被中断）也写 —— classifier 命中即写，与 run 是否完成无关
+- `extractLastUserText(history)` 新私有方法（倒序找最后一条 user message content；空 → 返 ''）
+
+**v1.76d · bootstrapRuntime 注入**（`packages/kernel/src/runtime/bootstrap-runtime.ts`）：
+
+- `...(opts.skillClassifier ? { activeSkillClassifier: opts.skillClassifier } : {})`
+- `...(opts.skillClassifier ? { sessionRepo } : {})`
+- `RuntimeBootstrapOptions.skillClassifier` 字段 v1.66 M4-10 已就位 —— v1.76 直接复用，不新增字段
+
+**v1.76e · 测试**（`+9 用例`）：
+
+| 包 | describe | 用例 |
+|---|---|---|
+| `@shanhai/storage` | `setActiveSkill — §34.4.1 L1.6 / ADR-0068（v1.76）` | 写入 / 解激活 / 不存在抛错 / updated_at 4 用例 |
+| `@shanhai/kernel` | `Orchestrator §34.4.1 L1.6 activeSkill 数据源 — ADR-0068 (v1.76)` | classifier 命中 / 未命中 / 未注入 / 抛错 / query 空 5 用例 |
+
+**v1.76f · ADR-0068**（`docs/adr/0068-v1-76-l1-6-active-skill-data-source.md`）+ **PROGRESS §86** + **SPEC v1.76** 头部 + §21.4 变更行
+
+### 86.4 §0.1 硬规则守门
+
+- **1 不偏离 SPEC**：§34.4.1 L1.6 卡片预期实现一致（activeSkill 数据源全链通；CLI 前缀与 slash 留给 §19 M4-11）
+- **4 不引入解释性注释**：top-file 注释指明来源（§34.4.1 / §86 / ADR-0068）；OrchestratorDeps 字段 5 行注释解释 duck-type
+- **5 严格类型**：OrchestratorDeps.activeSkillClassifier 选 duck-type（不引 SkillClassifierLike 接口避免循环依赖）；sessionRepo 也选 duck-type（避免 kernel 强依赖 storage）
+- **9 不实现 SPEC 外功能**：不写 CLI 前缀解析；不动 PromptBuilder；不改 SkillClassifier；不写新事件
+- **10 实证生效**：`pnpm verify` EXIT=0（biome + typecheck + test 三件套）—— 反向实证：classifier 抛错 → activeSkillName=null；sessionRepo 抛错 → 吞掉；setActiveSkill 写完 read 立刻见
+
+### 86.5 §3.2 行为偏离登记
+
+**最小**：
+- v1.74 → v1.75：Session.activeSkill 字段契约已就位
+- v1.75 → v1.76：①SQLite 列新增（migration 005）；②rowToSession 真读列替代 v1.74 占位 null；③Orchestrator.runLoop 入口跑 classifier 拿 name → run 收尾前 setActiveSkill
+- 单进程行为完全等价：classifier 路径与 PromptBuilder 内部跑是并行（不影响 prompt 渲染）
+
+### 86.6 §19 任务卡对应
+
+- §34.4.1 Phase 3 余项 **L1.6** 卡片首次勾选（activeSkill 数据源全链通）
+- CLI `/mcp__<server>__<prompt>` 前缀解析与 slash /skill 命令 — §19 M4-11 续卡（不在本卡范围）
+
+### 86.7 与 §34.4.2 / §34.4.1 其它卡关系
+
+- **L5.3**（v1.74）Session.activeSkill 字段契约前置 —— v1.74 占位 null，v1.76 真接
+- **M4-10**（v1.66）SkillClassifier 自动激活路径 —— v1.76 不动该路径，仅在 Orchestrator 入口额外跑一次拿 name 写 Session
+- **M5-09 Phase 2 fork**：activeSkill 持久化后 fork 子 session 可继承父 activeSkill（v2 留）
+- **M4-11** slash /skill 命令：本卡不动；slashHandler 仍走显式注入 activeSkill 路径（与 classifier 并行）
+
+### 86.8 门禁实测（commit 后基线）
+
+```
+biome ci .     exit 0 / 0 errors / 0 warnings
+typecheck      15 workspace 0 错
+check:boundaries  0 违规
+ci:guard       ✓
+vitest         2302 passed | 20 skipped | 2 todo (2324)
+```
+
+### 86.9 §0.5 DoD 收敛
+
+- [x] typecheck 15 workspace 0 错
+- [x] biome ci 0 warning
+- [x] vitest 157 files / 2302 passed（net +9 = 654 → 2302 — 全仓合并）
+- [x] ADR-0068 写完
+- [x] SPEC v1.76 头部 + §21.4 变更行
+- [x] PROGRESS §86 流水
+- [x] §0.1 硬规则 9 全过（最小面）
+- [x] §0.1 硬规则 10 实证（pnpm verify + 反向实证）
+
+### 86.10 后续（按 ROI 等用户选择）
+
+1. **(A 中) §34.4.2 Phase 4 L2.4** 并行 tool_calls 串行化（1h P1；与 L5.4 一起做但实际可独立）
+2. **(B 中) §34.4.2 Phase 4 L5.4 装配** RuntimePool.release 调 `clearReadTracker`（0.5h；§34.4.2 L5.1 + L5.4 联调）
+3. **(B 中) §19 M5-09 Phase 2** fork session（1.5h P2；本卡 Session.activeSkill 持久化是 fork 前提）
+4. **(B 中) §19 M4-11 续** CLI `/mcp__<server>__<prompt>` 前缀解析（1h；激活 skill 真接本卡 Session.activeSkill 写入路径）
+5. **(C 低) §34.4.1 Phase 3 余项** L3.3 / L3.4 OverflowHealer 强化（4h P1）—— 与 §19 M5-22 性能轮同步
+6. **(D 极低) §34.4.2 Phase 4 L5.4b** utilityProcess 真 fork（4h，依赖 Electron 真机）
+
+详见 [ADR-0068](adr/0068-v1-76-l1-6-active-skill-data-source.md) + SPEC v1.76 + 本 §86。
+
+

@@ -3,6 +3,7 @@ import { MIGRATION_001_INIT_SQL } from './migrations/001_init.ts';
 import { MIGRATION_002_INDEX_VECTORS_SQL } from './migrations/002_index_vectors.ts';
 import { MIGRATION_003_SESSION_INTERRUPTED_STATUS_SQL } from './migrations/003_session_interrupted_status.ts';
 import { MIGRATION_004_TRACE_COLUMNS_SQL } from './migrations/004_trace_columns.ts';
+import { MIGRATION_005_SESSION_ACTIVE_SKILL_SQL } from './migrations/005_session_active_skill.ts';
 
 export interface Migration {
   version: number;
@@ -22,6 +23,12 @@ export const MIGRATIONS: readonly Migration[] = [
     version: 4,
     description: 'trace_columns',
     sql: MIGRATION_004_TRACE_COLUMNS_SQL,
+  },
+  // §34.4.1 Phase 3 余项 / L1.6 / ADR-0068（v1.76）：session.activeSkill 列
+  {
+    version: 5,
+    description: 'session_active_skill',
+    sql: MIGRATION_005_SESSION_ACTIVE_SKILL_SQL,
   },
 ];
 

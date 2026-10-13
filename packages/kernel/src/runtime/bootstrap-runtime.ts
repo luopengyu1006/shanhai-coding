@@ -493,6 +493,13 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
     // M5-19.1
     costCap,
     usageRepo,
+    // §34.4.1 Phase 3 余项 / L1.6 / ADR-0068（v1.76）：activeSkill 数据源
+    //   - duck-type skillClassifier 注入到 Orchestrator（与 prompt builder 路径同源；
+    //     runtime 不在 deps.assembleContext 内跑 classifier，而是额外跑一次拿 name
+    //     写 Session.activeSkill）
+    //   - sessionRepo 注入 setActiveSkill duck-type（避免 kernel 强依赖 storage 包）
+    ...(opts.skillClassifier ? { activeSkillClassifier: opts.skillClassifier } : {}),
+    ...(opts.skillClassifier ? { sessionRepo } : {}),
     // §19 M5-17 / ADR-0051
     tracer,
     // M3-12.2：完整 MemoryService（带 MarkdownWriter / WorkingMemoryService）

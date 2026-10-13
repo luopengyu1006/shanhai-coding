@@ -23,6 +23,9 @@ export interface SessionRow {
   budget_json: string;
   totals_json: string;
   tags_json: string;
+  // §34.4.1 Phase 3 余项 / L1.6 / ADR-0068（v1.76）：session.activeSkill 列
+  //   v1.74 之前无 SQLite 列；v1.76 migration 005 新增；rowToSession 真读
+  active_skill: string | null;
 }
 
 /** §19 M5-09 / ADR-0046：轻量列表视图（history list 返回） */
@@ -46,8 +49,10 @@ function rowToSession(row: SessionRow): Session {
     profileId: row.profile_id,
     // [PROGRESS §84] / ADR-0066 / §34.4.2 L5.2 — projectKeyId brand 提升
     projectKey: asProjectKeyId(row.project_key),
-    // [PROGRESS §84] / ADR-0066 / §34.4.2 L5.3 — v1 占位 null（L1.6 续）
-    activeSkill: null,
+    // [PROGRESS §86] / ADR-0068 / §34.4.1 L1.6（v1.76）：activeSkill 真读 SQLite 列
+    //   v1.74 L5.3 占位 null；v1.76 写入路径（Orchestrator.runLoop 收尾前
+    //   setActiveSkill）真接 SQLite；rowToSession 真读
+    activeSkill: row.active_skill,
     status: row.status,
     parentSessionId: row.parent_session_id ? (row.parent_session_id as SessionId) : null,
     createdAt: row.created_at as IsoTimestamp,
@@ -221,6 +226,26 @@ export class SessionRepository extends Repository {
       'UPDATE session SET status = $status, updated_at = $now WHERE id = $id',
       {
         $status: nextStatus,
+        $now: new Date().toISOString(),
+        $id: id,
+      },
+    );
+    if (result.changes === 0) {
+      throw new Error(`session not found: ${id}`);
+    }
+  }
+
+  /**
+   * §34.4.1 Phase 3 余项 / L1.6 / ADR-0068（v1.76）：写入 session.activeSkill。
+   *   name === null → 清空（解激活）；非 null → 持久化 skill name（kebab-case）。
+   *   §0.4 显式失败：session 不存在 → 抛错（与 setArchived/setStatus 一致）。
+   *   §0.1 hard rule 10 实证：单测覆盖 null / 非 null / 不存在 三路径。
+   */
+  setActiveSkill(id: SessionId, name: string | null): void {
+    const result = this.run(
+      'UPDATE session SET active_skill = $name, updated_at = $now WHERE id = $id',
+      {
+        $name: name,
         $now: new Date().toISOString(),
         $id: id,
       },
