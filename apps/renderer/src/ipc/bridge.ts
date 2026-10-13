@@ -1,0 +1,128 @@
+/**
+ * §C.1 — IPC bridge 类型（renderer 端对 window.shanhai 的契约）
+ *
+ *  与 packages/desktop/src/preload/preload-api.ts 同步：
+ *    - invoke<TReq, TRes>(channel, req) → Promise<IpcResponseEnvelope<TRes>>
+ *    - onEvent(env) → () => void  （unsub）
+ *
+ *  本文件只放类型 + 工厂；运行时由 entry.tsx 调 createIpcBridge(window.shanhai) 构造。
+ *  测试用 createStubBridge() 注入 fake 实现。
+ */
+import type {
+  AgentEvent,
+  IpcChannel,
+  IpcEventEnvelope,
+  IpcRequestEnvelope,
+  IpcResponseEnvelope,
+  SessionId,
+} from '@shanhai/contracts';
+
+export interface ShanhaiApi {
+  /**
+   * §B.1 + §B.5：renderer → main invoke。
+   *   preload 端把 channel + params 包成 IpcRequestEnvelope，main 端 ipcMain.handle 解析。
+   *   返完整 IpcResponseEnvelope（含 requestId / at / ok / result | error）。
+   *   TResult 用 unknown 形态；caller 在调用处通过 `as IpcResponseEnvelope<TResult>` 强转。
+   *   （契约层不引 generic — generic 在 renderer 端会因 stub / preload 形态差异触发 TS 协变问题）
+   */
+  invoke: (
+    channel: IpcChannel,
+    params: unknown,
+    requestId: string,
+  ) => Promise<IpcResponseEnvelope<unknown, unknown>>;
+  /**
+   * §B.3.b + §B.3.c：main → renderer 事件订阅。
+   *   preload 端 ipcRenderer.on('shanhai.event', listener) → 收到 IpcEventEnvelope。
+   *   返 unsub 函数；store 在 unmount 时调。
+   */
+  onEvent: (listener: (env: IpcEventEnvelope) => void) => () => void;
+}
+
+export interface ShanhaiApiWindow {
+  readonly shanhai: ShanhaiApi;
+}
+
+declare global {
+  // §C.1：window.shanhai 由 preload 注入；类型在 entry.tsx 通过 ShanhaiApiWindow 强校验
+  // eslint-disable-next-line @typescript-eslint/consistent-type-definitions, vars-on-top, no-var
+  var shanhai: ShanhaiApi | undefined;
+}
+
+/**
+ * §C.1：构造 IpcRequestEnvelope（preload 端做的事搬到这里，方便单测 mock）。
+ *   requestId 由 caller（hook）生成；时间戳统一 ISO。
+ */
+export function makeRequestEnvelope<TParams>(
+  channel: IpcChannel,
+  params: TParams,
+  requestId: string,
+): IpcRequestEnvelope<TParams> {
+  return {
+    channel,
+    requestId: requestId as IpcRequestEnvelope<TParams>['requestId'],
+    params,
+    at: new Date().toISOString() as IpcRequestEnvelope<TParams>['at'],
+  };
+}
+
+/**
+ * §C.1：从 window.shanhai 取真 bridge。
+ *   缺 shanhai（dev mode / 没接 preload）时返回 null；caller 决定降级（fallback noop）还是抛错。
+ */
+export function createWindowBridge(): ShanhaiApi | null {
+  if (typeof window === 'undefined') return null;
+  const w = window as unknown as ShanhaiApiWindow;
+  return w.shanhai ?? null;
+}
+
+/**
+ * §C.1：单测 / dev mode 用的 stub bridge。
+ *   invoke 走 userInvokes / onEvent 走 userEvents 队列；caller 控制返回值。
+ */
+export function createStubBridge(): ShanhaiApi & {
+  /** 替换 invoke 行为（用于模拟 E_NOT_IMPLEMENTED 等） */
+  setInvokeHandler: (
+    fn: (channel: IpcChannel, params: unknown, requestId: string) => Promise<IpcResponseEnvelope>,
+  ) => void;
+  /** 手动派发一条事件（测试用） */
+  emitEvent: (sessionId: SessionId, event: AgentEvent) => void;
+  /** 测试断言：累计 invoke 调用 */
+  invocations: Array<{ channel: IpcChannel; params: unknown; requestId: string }>;
+} {
+  let invokeHandler: (
+    channel: IpcChannel,
+    params: unknown,
+    requestId: string,
+  ) => Promise<IpcResponseEnvelope> = async (channel, _params, requestId) => ({
+    channel,
+    requestId: requestId as IpcResponseEnvelope['requestId'],
+    ok: true,
+    result: { stub: true, channel } as never,
+    at: new Date().toISOString() as IpcResponseEnvelope['at'],
+  });
+  const invocations: Array<{ channel: IpcChannel; params: unknown; requestId: string }> = [];
+  const eventListeners = new Set<(env: IpcEventEnvelope) => void>();
+  return {
+    invocations,
+    setInvokeHandler(fn) {
+      invokeHandler = fn;
+    },
+    emitEvent(sessionId, event) {
+      const env: IpcEventEnvelope = {
+        channel: 'shanhai.event',
+        sessionId,
+        event,
+        at: new Date().toISOString() as IpcEventEnvelope['at'],
+      };
+      for (const l of eventListeners) l(env);
+    },
+    async invoke(channel, params, requestId) {
+      invocations.push({ channel, params, requestId });
+      return invokeHandler(channel, params, requestId);
+    },
+    onEvent(listener) {
+      eventListeners.add(listener);
+      return () => eventListeners.delete(listener);
+    },
+  };
+}

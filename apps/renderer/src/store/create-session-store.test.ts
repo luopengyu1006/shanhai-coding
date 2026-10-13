@@ -1,0 +1,204 @@
+/**
+ * §C.2 / §C.3 — createSessionStore + bridge → store 集成测试
+ *
+ *   - createSessionStore：dispatch 后 listener 被调；listener 内调 unsubscribe 不影响其它 listener
+ *   - 集成：bridge.emitEvent(sessionId, event) → store 收到 → state 变化
+ *   - 集成：bridge.invoke 被 dispatch 调用次数正确
+ */
+import { describe, expect, it, vi } from 'vitest';
+import type { AgentEvent, SessionId } from '@shanhai/contracts';
+import { createStubBridge } from '../ipc/bridge.ts';
+import { createSessionStore, type SessionStore } from './session-store.ts';
+
+const SID_A: SessionId = 'sess_a_00000000000000000000000000000' as SessionId;
+const SID_B: SessionId = 'sess_b_00000000000000000000000000000' as SessionId;
+
+describe('createSessionStore — observer 语义', () => {
+  it('subscribe → dispatch 触发 listener', () => {
+    const store = createSessionStore();
+    const fn = vi.fn();
+    store.subscribe(fn);
+    store.dispatch({ type: 'setActive', sessionId: SID_A });
+    expect(fn).toHaveBeenCalledTimes(1);
+  });
+
+  it('unsubscribe 后 dispatch 不再触发', () => {
+    const store = createSessionStore();
+    const fn = vi.fn();
+    const off = store.subscribe(fn);
+    off();
+    store.dispatch({ type: 'setActive', sessionId: SID_A });
+    expect(fn).not.toHaveBeenCalled();
+  });
+
+  it('多个 listener 互不影响', () => {
+    const store = createSessionStore();
+    const a = vi.fn();
+    const b = vi.fn();
+    store.subscribe(a);
+    store.subscribe(b);
+    store.dispatch({ type: 'setActive', sessionId: SID_A });
+    expect(a).toHaveBeenCalledTimes(1);
+    expect(b).toHaveBeenCalledTimes(1);
+  });
+
+  it('listener 内 unsubscribe 不影响其它 listener', () => {
+    const store = createSessionStore();
+    let offA: (() => void) | null = null;
+    const a = vi.fn(() => offA?.());
+    const b = vi.fn();
+    offA = store.subscribe(a);
+    store.subscribe(b);
+    store.dispatch({ type: 'setActive', sessionId: SID_A });
+    // a 调一次后 unsub；b 不受影响
+    expect(a).toHaveBeenCalledTimes(1);
+    expect(b).toHaveBeenCalledTimes(1);
+    store.dispatch({ type: 'reset' });
+    expect(a).toHaveBeenCalledTimes(1); // 不再被调
+    expect(b).toHaveBeenCalledTimes(2);
+  });
+
+  it('dispatch 后 getState 反映 next state', () => {
+    const store = createSessionStore();
+    expect(store.getState().activeSessionId).toBeNull();
+    store.dispatch({ type: 'setActive', sessionId: SID_A });
+    expect(store.getState().activeSessionId).toBe(SID_A);
+  });
+
+  it('getState 在没 dispatch 时始终返同一对象引用（reducer 无变化）', () => {
+    const store = createSessionStore();
+    const s1 = store.getState();
+    const s2 = store.getState();
+    expect(s1).toBe(s2); // reducer 返回新对象时，store 替换；不变化时保持引用
+  });
+});
+
+describe('bridge → store 集成（§C.3）', () => {
+  /**
+   * 模拟 entry.tsx 里的接线：
+   *   bridge.onEvent(env) → store.dispatch({ type: 'event', sessionId, event })
+   * 这里手动搭一遍，验证 pipeline 打通。
+   */
+  function wire(store: SessionStore, bridge: ReturnType<typeof createStubBridge>) {
+    return bridge.onEvent((env) => {
+      store.dispatch({ type: 'event', sessionId: env.sessionId, event: env.event });
+    });
+  }
+
+  it('bridge.emitEvent → store 收到 event → messagesBySession 更新', () => {
+    const store = createSessionStore();
+    const bridge = createStubBridge();
+    const off = wire(store, bridge);
+    bridge.emitEvent(SID_A, {
+      kind: 'text.delta',
+      runId: 'r' as never,
+      messageId: 'm1' as never,
+      text: 'hello ',
+    });
+    expect(store.getState().messagesBySession[SID_A]?.[0]?.text).toBe('hello ');
+    off();
+  });
+
+  it('多次 emitEvent 累积 messageId 文本', () => {
+    const store = createSessionStore();
+    const bridge = createStubBridge();
+    wire(store, bridge);
+    bridge.emitEvent(SID_A, {
+      kind: 'text.delta',
+      runId: 'r' as never,
+      messageId: 'm1' as never,
+      text: 'hello ',
+    });
+    bridge.emitEvent(SID_A, {
+      kind: 'text.delta',
+      runId: 'r' as never,
+      messageId: 'm1' as never,
+      text: 'world',
+    });
+    expect(store.getState().messagesBySession[SID_A]?.length).toBe(1);
+    expect(store.getState().messagesBySession[SID_A]?.[0]?.text).toBe('hello world');
+  });
+
+  it('不同 sessionId 互不串', () => {
+    const store = createSessionStore();
+    const bridge = createStubBridge();
+    wire(store, bridge);
+    bridge.emitEvent(SID_A, {
+      kind: 'text.delta',
+      runId: 'r' as never,
+      messageId: 'ma' as never,
+      text: 'A',
+    });
+    bridge.emitEvent(SID_B, {
+      kind: 'text.delta',
+      runId: 'r' as never,
+      messageId: 'mb' as never,
+      text: 'B',
+    });
+    expect(store.getState().messagesBySession[SID_A]?.[0]?.text).toBe('A');
+    expect(store.getState().messagesBySession[SID_B]?.[0]?.text).toBe('B');
+  });
+
+  it('bridge.invoke 不直接走 store（store 只消费 onEvent）', async () => {
+    const store = createSessionStore();
+    const bridge = createStubBridge();
+    wire(store, bridge);
+    const resp = await bridge.invoke('shanhai.session.list' as never, {}, 'req-1');
+    expect(resp.ok).toBe(true);
+    // store 不变（invoke 不进 store；invoke 是 store → bridge 的反向）
+    expect(store.getState().messagesBySession).toEqual({});
+  });
+
+  it('tool.call.completed 走完整 pipeline', () => {
+    const store = createSessionStore();
+    const bridge = createStubBridge();
+    wire(store, bridge);
+    bridge.emitEvent(SID_A, {
+      kind: 'tool.call.completed',
+      runId: 'r' as never,
+      toolCallId: 'read_file' as never,
+      result: { kind: 'inline', text: 'contents' },
+      isError: false,
+      durationMs: 12,
+    });
+    expect(store.getState().toolsBySession[SID_A]?.length).toBe(1);
+    expect(store.getState().toolsBySession[SID_A]?.[0]?.status).toBe('succeeded');
+  });
+
+  it('AgentEvent kind 列表：reducer 接受 contracts.AgentEvent 全部 kind（不抛）', () => {
+    // 验证：常用 kind 都被 reducer 接受（不抛）
+    const store = createSessionStore();
+    const evs: AgentEvent[] = [
+      { kind: 'run.started', runId: 'r' as never, at: '' as never },
+      { kind: 'text.delta', runId: 'r' as never, messageId: 'm' as never, text: 'a' },
+      { kind: 'reasoning.delta', runId: 'r' as never, text: 'a' },
+      { kind: 'message.completed', runId: 'r' as never, message: { parts: [] } as never },
+      { kind: 'tool.call.started', runId: 'r' as never, toolCallId: 't' as never, name: 'n', args: {}, tier: 'read' },
+      { kind: 'tool.call.progress', toolCallId: 't' as never, event: { type: 'partial_output', text: 'a' } },
+      { kind: 'tool.call.completed', runId: 'r' as never, toolCallId: 't' as never, result: { kind: 'inline', text: 'a' }, isError: false, durationMs: 0 },
+      { kind: 'permission.requested', runId: 'r' as never, requestId: 'q', detail: {} as never },
+      { kind: 'permission.resolved', requestId: 'q', decision: 'allow' as never },
+      { kind: 'question.asked', runId: 'r' as never, requestId: 'q', questions: [] },
+      { kind: 'context.compacted', runId: 'r' as never, fromTokens: 0 as never, toTokens: 0 as never, level: 'soft' as never },
+      { kind: 'budget.update', runId: 'r' as never, report: { window: 0 as never, used: 0 as never, usageRatio: 0, bySection: {} as never, cachePrefixHash: '', cacheHitRatio: 0, actions: [] } },
+      { kind: 'budget.alert', runId: 'r' as never, action: 'warn' as never, message: '' },
+      { kind: 'cost.cap.exceeded', runId: 'r' as never, scope: 'daily', usedCostUsd: 0 as never, capCostUsd: 0 as never, sessionId: SID_A, reason: '' },
+      { kind: 'loop.guard', runId: 'r' as never, loopGuardKind: 'repeat_tool' as never, action: 'warn' as never, message: '' },
+      { kind: 'checkpoint.created', runId: 'r' as never, checkpoint: {} as never },
+      { kind: 'subagent.spawned', parentRunId: 'r' as never, childRunId: 'c' as never, task: '' },
+      { kind: 'subagent.started', parentRunId: 'r' as never, childRunId: 'c' as never, task: '' },
+      { kind: 'subagent.event', childRunId: 'c' as never, inner: { kind: 'run.started', runId: 'r' as never, at: '' as never } },
+      { kind: 'subagent.completed', childRunId: 'c' as never, result: {} as never },
+      { kind: 'memory.updated', entries: [] },
+      { kind: 'index.progress', workspaceRoot: '', progress: { phase: 'idle', filesDone: 0, filesTotal: 0, chunksDone: 0, chunksTotal: 0 } },
+      { kind: 'error', runId: null, code: 'E', message: '', userMessage: '', retryable: false },
+      { kind: 'run.completed', runId: 'r' as never, status: 'completed' as never, usage: {} as never },
+      { kind: 'runtime.recovered', sessionId: SID_A, recoveryPoint: {} as never },
+    ];
+    for (const ev of evs) {
+      expect(() =>
+        store.dispatch({ type: 'event', sessionId: SID_A, event: ev }),
+      ).not.toThrow();
+    }
+  });
+});

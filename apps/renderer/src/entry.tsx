@@ -14,8 +14,10 @@
 import { createRoot } from 'react-dom/client';
 import { App, type AppProps, type YoloRiskItem } from './main.tsx';
 import { AppProvider } from './hooks/index.ts';
+import { createWindowBridge } from './ipc/bridge.ts';
 import { DensityBridge } from './lib/density-bridge.tsx';
 import { PreviewHost } from './previews/PreviewHost.tsx';
+import { StoreProvider } from './store/use-session-store.tsx';
 import './styles.css';
 
 // SPEC §14.1：seed 三个会话，便于左栏可见。
@@ -384,13 +386,19 @@ if (!container) {
 // 阶段 A.10：dev 模式下 ?preview=<Name> 路由到 PreviewHost
 const isPreview = import.meta.env.DEV && new URLSearchParams(window.location.search).has('preview');
 
+// §C.3：取 window.shanhai bridge（preload 注入）。dev / 没接 preload 时返 null；
+//   StoreProvider 在 api=null 时仍构造 store 但不发订阅（保持 main.test.tsx 兼容）。
+const api = createWindowBridge();
+
 const root = isPreview ? (
   <PreviewHost />
 ) : (
   <AppProvider seed={SEED_PROPS}>
-    <DensityBridge>
-      <App {...SEED_PROPS} />
-    </DensityBridge>
+    <StoreProvider api={api}>
+      <DensityBridge>
+        <App {...SEED_PROPS} />
+      </DensityBridge>
+    </StoreProvider>
   </AppProvider>
 );
 

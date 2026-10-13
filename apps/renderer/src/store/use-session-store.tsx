@@ -1,0 +1,114 @@
+/**
+ * §C.4 — React 适配：useSessionStore + StoreProvider
+ *
+ *   - StoreProvider：构造 SessionStore + 订阅 shanhai.event；把 store 注入 React Context
+ *   - useSessionStore(selector)：用 useSyncExternalStore 订阅 store + selector 派生
+ *   - useStoreDispatch()：返 dispatch 函数（用于 action：setActive / reset）
+ *
+ *   与 A.5 兼容：AppProvider 仍包在最外层；C 阶段把 StoreProvider 嵌进 AppProvider 内部，
+ *   既不破坏现有 main.test.tsx 的 <App {...SEED_PROPS}/> 直接渲染路径，又让真 IPC 路径
+ *   能拿到 store。
+ */
+import {
+  type ReactNode,
+  createContext,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useSyncExternalStore,
+} from 'react';
+import type { IpcEventEnvelope, SessionId } from '@shanhai/contracts';
+import type { ShanhaiApi } from '../ipc/bridge.ts';
+import {
+  createSessionStore,
+  initialSessionState,
+  type SessionAction,
+  type SessionState,
+  type SessionStore,
+} from './session-store.ts';
+
+const SessionStoreContext = createContext<SessionStore | null>(null);
+SessionStoreContext.displayName = 'SessionStoreContext';
+
+export interface StoreProviderProps {
+  api: ShanhaiApi | null;
+  children: ReactNode;
+}
+
+/**
+ * §C.4：构造 store + 订阅 shanhai.event（api 为 null 时仍构造 store，但不发订阅）。
+ *   单 store 实例（useRef 锁定）；unmount 时 unsub。
+ */
+export function StoreProvider({ api, children }: StoreProviderProps): ReactNode {
+  const storeRef = useRef<SessionStore | null>(null);
+  if (storeRef.current === null) {
+    storeRef.current = createSessionStore();
+  }
+  // 订阅事件流：unmount 时 unsub
+  useEffect(() => {
+    if (!api) return;
+    const off = api.onEvent((env: IpcEventEnvelope) => {
+      const dispatch = storeRef.current?.dispatch;
+      if (!dispatch) return;
+      dispatch({ type: 'event', sessionId: env.sessionId, event: env.event });
+    });
+    return () => off();
+  }, [api]);
+
+  return (
+    <SessionStoreContext.Provider value={storeRef.current}>
+      {children}
+    </SessionStoreContext.Provider>
+  );
+}
+
+/**
+ * §C.4：取 store 句柄（用于 dispatch）。
+ *   Provider 缺位返 fallback noop store —— 与 A.5 兼容，main.test.tsx 走 fallback。
+ */
+export function useStoreDispatch(): (action: SessionAction) => void {
+  const store = useContext(SessionStoreContext);
+  return useMemo(() => {
+    if (!store) {
+      // 兜底：构造一个 noop store + 同步 fallback state；不在 test env 抛错
+      return () => undefined;
+    }
+    return (action: SessionAction) => store.dispatch(action);
+  }, [store]);
+}
+
+/**
+ * §C.4：取 store 句柄（取 state / subscribe / dispatch）。
+ *   Provider 缺位返 null；caller 应自决 fallback。
+ */
+export function useSessionStoreHandle(): SessionStore | null {
+  return useContext(SessionStoreContext);
+}
+
+/**
+ * §C.4：selector 形式订阅（与 zustand 同型）。
+ *   Provider 缺位时返 initial state（保持 main.test.tsx 兼容）。
+ */
+export function useSessionStore<T>(selector: (state: SessionState) => T): T {
+  const store = useContext(SessionStoreContext);
+  return useSyncExternalStore(
+    (cb) => store?.subscribe(cb) ?? (() => undefined),
+    () => (store ? selector(store.getState()) : selector(initialSessionState)),
+    () => selector(initialSessionState),
+  );
+}
+
+// ───── 派生 helpers ─────
+
+/** 当前 session 的 messages（按 activeSessionId 切片） */
+export function selectCurrentMessages(state: SessionState): SessionState['messagesBySession'][SessionId] {
+  if (!state.activeSessionId) return [];
+  return state.messagesBySession[state.activeSessionId] ?? [];
+}
+
+/** 当前 session 的 tools（按 activeSessionId 切片） */
+export function selectCurrentTools(state: SessionState): SessionState['toolsBySession'][SessionId] {
+  if (!state.activeSessionId) return [];
+  return state.toolsBySession[state.activeSessionId] ?? [];
+}
