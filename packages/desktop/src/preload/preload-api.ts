@@ -105,12 +105,37 @@ export interface WindowShanhaiApi {
   getWhitelistedChannels: () => readonly IpcChannel[];
 }
 
-export function buildContextBridgeExpose(): WindowShanhaiApi {
+export interface ElectronBridgeBindings {
+  /** ipcRenderer.invoke(channel, envelope) → Promise<IpcResponseEnvelope> */
+  invoke: (channel: string, envelope: IpcRequestEnvelope) => Promise<IpcResponseEnvelope>;
+  /** ipcRenderer.on('shanhai.event', handler) → unsubscribe */
+  onEvent: (handler: (env: IpcEventEnvelope) => void) => () => void;
+}
+
+/**
+ * §B.2 阶段：production-ready buildContextBridgeExpose。
+ *   接受一个 ElectronBridgeBindings 绑定（由 .cjs preload 注入），
+ *   不再走"抛 not bound"的 stub 路径。
+ *
+ * 用法（preload.cjs）：
+ *   const { contextBridge, ipcRenderer } = require('electron');
+ *   contextBridge.exposeInMainWorld('shanhai', buildContextBridgeExpose({
+ *     invoke: (channel, envelope) => ipcRenderer.invoke(channel, envelope),
+ *     onEvent: (handler) => {
+ *       const wrapped = (_event, env) => handler(env);
+ *       ipcRenderer.on('shanhai.event', wrapped);
+ *       return () => ipcRenderer.removeListener('shanhai.event', wrapped);
+ *     },
+ *   }));
+ */
+export function buildContextBridgeExpose(
+  bindings: ElectronBridgeBindings,
+): WindowShanhaiApi {
   const bridge = createPreloadBridge({
-    ipcInvoke: async () => {
-      throw new Error('ipcInvoke not bound');
-    },
-    ipcSubscribe: () => () => undefined,
+    // bridge.invoke 内部已生成 requestId + envelope，再调 bindings.invoke(channel, envelope)
+    ipcInvoke: ((env: import('@shanhai/contracts').IpcRequestEnvelope) =>
+      bindings.invoke(env.channel, env)) as never,
+    ipcSubscribe: (handler) => bindings.onEvent((env) => handler(env as never)),
   });
   return {
     invoke: bridge.invoke,
@@ -118,6 +143,16 @@ export function buildContextBridgeExpose(): WindowShanhaiApi {
     subscribeSession: bridge.subscribeSession,
     getWhitelistedChannels: bridge.getWhitelistedChannels,
   };
+}
+
+/** 保留旧签名（不传 bindings 时返回 stub），用于 §A 阶段 fallback / 单测。 */
+export function buildContextBridgeExposeStub(): WindowShanhaiApi {
+  return buildContextBridgeExpose({
+    invoke: async () => {
+      throw new Error('shanhai preload: ipc bridge not bound yet (use buildContextBridgeExpose with bindings)');
+    },
+    onEvent: () => () => undefined,
+  });
 }
 
 declare global {

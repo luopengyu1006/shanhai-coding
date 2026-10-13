@@ -22,6 +22,8 @@ import type {
   EmbeddingConsentGrantResult,
   EmbeddingConsentRevokeResult,
   EnqueueInput,
+  IpcRequestEnvelope,
+  IpcResponseEnvelope,
   McpAddParams,
   McpAddResult,
   McpConnection,
@@ -58,6 +60,7 @@ import type {
 } from '@shanhai/contracts';
 import type { Guard } from '@shanhai/guard';
 import type { GlobalCostCap, RuntimePool, SessionHistoryService, TaskQueue } from '@shanhai/kernel';
+import { IPC_WHITELIST } from '@shanhai/contracts';
 // §19 M4-04 / ADR-0062 — MCP 配置持久化（走 plugins 包 mcp-config）+ McpBridge 单例
 import {
   loadMcpConfigAt,
@@ -260,6 +263,66 @@ export class IpcRouter {
   }
 
   /**
+   * §B.1 阶段：把 handle 的返回值包成完整 IpcResponseEnvelope（含 channel /
+   *   requestId / at / ok / result / error），供 ipcMain.handle 直接转发。
+   *   失败 / 抛错路径也包成 { ok: false, error }，preload 端 invoke 永远解析为 envelope。
+   *
+   * 注意：handle 内部仍按"params 形态"调 case，requestId 仅用于 envelope 转发。
+   */
+  async handleEnvelope(env: IpcRequestEnvelope): Promise<IpcResponseEnvelope> {
+    const at = new Date().toISOString();
+    try {
+      const inner = await this.handle(env.channel, env as unknown);
+      if (inner && typeof inner === 'object' && 'ok' in (inner as Record<string, unknown>)) {
+        const r = inner as { ok: boolean; result?: unknown; error?: unknown };
+        if (r.ok) {
+          return { channel: env.channel, requestId: env.requestId, ok: true, result: r.result, at };
+        }
+        return {
+          channel: env.channel,
+          requestId: env.requestId,
+          ok: false,
+          error: r.error as IpcResponseEnvelope['error'],
+          at,
+        } as IpcResponseEnvelope;
+      }
+      return { channel: env.channel, requestId: env.requestId, ok: true, result: inner, at };
+    } catch (e) {
+      const err = e as { code?: string; message?: string };
+      const resp: IpcResponseEnvelope = {
+        channel: env.channel,
+        requestId: env.requestId,
+        ok: false,
+        error: {
+          code: err.code ?? 'E_INTERNAL',
+          userMessage: err.message ?? String(e),
+          retryable: false,
+        },
+        at,
+      };
+      return resp;
+    }
+  }
+
+  /**
+   * §B.5 阶段：把 IpcRouter 装配到 ipcMain（用于替代 main.ts 当前
+   *   `webContents.on('ipc-message')` 草稿）。
+   *   * 遍历所有 IPC_WHITELIST channel → ipcMain.handle
+   *   * preload 端 ipcRenderer.invoke(channel, envelope) 直接拿 envelope
+   *   * 不再依赖 webContents.on('ipc-message') 的 reply 机制
+   */
+  attachToIpcMain(ipcMain: {
+    handle(
+      channel: string,
+      listener: (event: unknown, payload: unknown) => Promise<unknown> | unknown,
+    ): void;
+  }): void {
+    for (const channel of IPC_WHITELIST) {
+      ipcMain.handle(channel, async (_event, payload) => this.handleEnvelope(payload as IpcRequestEnvelope));
+    }
+  }
+
+  /**
    * §19 M5-08 / ADR-0042 Step 1：channel 路由分发。
    *   老装配（仅传 runtime）走 empty-fallback；Step 1 装配在 main.ts 注入 pool 后
    *   本分发表自动接管多 session 入口。
@@ -437,6 +500,26 @@ export class IpcRouter {
         return this.handleMcpReconnect((params as { serverId?: string }).serverId);
       case 'shanhai.mcp.tools':
         return this.handleMcpTools((params as { serverId?: string }).serverId);
+      // §B.6 阶段：补齐白名单中尚未实现的 6 个 case（返回 E_NOT_READY）
+      //   后续 §B 后续 PR 把这些 case 接到真实 runtime handler。
+      case 'shanhai.session.list':
+      case 'shanhai.session.create':
+      case 'shanhai.permission.decide':
+      case 'shanhai.question.answer':
+      case 'shanhai.config.get':
+      case 'shanhai.config.set':
+      case 'shanhai.memory.list':
+      case 'shanhai.memory.update':
+      case 'shanhai.artifact.read':
+      case 'shanhai.tool.invoke':
+        return {
+          ok: false,
+          error: makeError(
+            'E_NOT_IMPLEMENTED',
+            `channel not yet wired: ${channel}（§B 后续 PR）`,
+            false,
+          ),
+        };
       default:
         return {
           ok: false,
