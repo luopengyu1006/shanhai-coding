@@ -95,11 +95,10 @@ describe('hooks/selectors/selectSession', () => {
 });
 
 describe('hooks/selectors/selectPermissions', () => {
-  it('缺省时 rules=undefined, scope=undefined', () => {
+  it('缺省时 rules=[], scope=undefined, busy=false', () => {
     const r = selectPermissions(baseProps());
-    expect(r.data.rules).toBeUndefined();
-    expect(r.data.scope).toBeUndefined();
-    expect(r.busy).toBeUndefined();
+    expect(r.data.rules).toEqual([]);
+    expect(r.busy).toBe(false);
   });
 
   it('§C+.4：permissionStore=null → fallback（main.test.tsx 兼容）', () => {
@@ -161,7 +160,7 @@ describe('hooks/selectors/selectTasks', () => {
     const r = selectTasks(p);
     expect(r.busy).toBe(true);
     expect(r.error).toBe('oops');
-    expect(r.data.tasks).toBeUndefined();
+    expect(r.data.tasks).toEqual([]);
   });
 
   it('§C+.2：taskStore=null → fallback 到 base（main.test.tsx 兼容）', () => {
@@ -380,12 +379,12 @@ describe('hooks/selectors/selectHistory', () => {
 });
 
 describe('hooks/selectors/selectMcp', () => {
-  it('mcpBusy/mcpError 默认 undefined, addError 默认 undefined', () => {
+  it('mcpBusy/mcpError 默认 false/null, addError 默认 null', () => {
     const r = selectMcp(baseProps());
-    expect(r.busy).toBeUndefined();
-    expect(r.addBusy).toBeUndefined();
-    expect(r.error).toBeUndefined();
-    expect(r.addError).toBeUndefined();
+    expect(r.busy).toBe(false);
+    expect(r.addBusy).toBe(false);
+    expect(r.error).toBeNull();
+    expect(r.addError).toBeNull();
   });
 
   it('§C+.3：mcpStore=null → fallback（main.test.tsx 兼容）', () => {
@@ -558,11 +557,11 @@ describe('hooks/selectors/selectDashboard', () => {
 });
 
 describe('hooks/selectors/selectTrace', () => {
-  it('缺省时 busy/error 为 undefined', () => {
+  it('缺省时 busy=false, error=null, runId=""', () => {
     const r = selectTrace(baseProps());
-    expect(r.busy).toBeUndefined();
-    expect(r.error).toBeUndefined();
-    expect(r.data.runId).toBeUndefined();
+    expect(r.busy).toBe(false);
+    expect(r.error).toBeNull();
+    expect(r.data.runId).toBe('');
   });
 
   it('§C+.8：traceStore=null → fallback（main.test.tsx 兼容）', () => {

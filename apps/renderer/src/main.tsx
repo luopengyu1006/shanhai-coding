@@ -44,9 +44,21 @@ import {
 } from './app/task-panel.tsx';
 import { type SpanDetailView, type SpanView, TracePanel } from './app/trace.tsx';
 import { useAppContext } from './hooks/context.tsx';
-import { selectHistory } from './hooks/selectors.ts';
+import {
+  selectHistory,
+  selectMcp,
+  selectPermissions,
+  selectSkills,
+  selectTasks,
+  selectTrace,
+} from './hooks/selectors.ts';
 import { useDensity } from './lib/use-density.ts';
 import { useHistoryStoreHandle } from './store/use-history-store.tsx';
+import { useMcpStoreHandle } from './store/use-mcp-store.tsx';
+import { usePermissionStoreHandle } from './store/use-permission-store.tsx';
+import { useSkillsStoreHandle } from './store/use-skills-store.tsx';
+import { useTaskStoreHandle } from './store/use-task-store.tsx';
+import { useTraceStoreHandle } from './store/use-trace-store.tsx';
 
 export interface YoloRiskItem {
   key: string;
@@ -374,47 +386,61 @@ function selectVisibleMessages(props: AppProps) {
 }
 
 // §19 M5-11 / ADR-0043：把 task 相关 props 归一到 taskPanel 入参（拆出以让 App complexity ≤ 15）
-const NOOP_TASK = (): void => undefined;
-function buildTaskPanelProps(props: AppProps) {
-  const tasks = props.tasks ?? [];
-  const error = props.taskError ?? null;
-  const wizardVisible = props.taskWizardVisible ?? false;
+// §P1：升级为 hook — tasks / selectedTaskId / history / wizardVisible / busy / error 走 task store；
+//   actions 仍走 AppProps。store=null 时退化到 props-only 投影（与重构前 buildTaskPanelProps 等价）。
+function useTaskPanelProps(props: AppProps) {
+  const ctx = useAppContext();
+  const store = useTaskStoreHandle();
+  const state = useSyncExternalStore(
+    (cb) => (store ? store.subscribe(cb) : () => undefined),
+    () => (store ? store.getState() : null),
+    () => (store ? store.getState() : null),
+  );
+  const { data, busy, error, actions } = selectTasks(ctx ?? props, state);
   return {
-    visible: wizardVisible || tasks.length > 0 || error !== null,
-    tasks,
-    selectedTaskId: props.selectedTaskId ?? null,
-    history: props.taskHistory ?? [],
-    busy: props.taskBusy ?? false,
+    visible: data.wizardVisible || data.tasks.length > 0 || error !== null,
+    tasks: data.tasks,
+    selectedTaskId: data.selectedTaskId,
+    history: data.history,
+    busy,
     error,
-    wizardVisible,
-    onSelectTask: props.onSelectTask ?? NOOP_TASK,
-    onOpenWizard: props.onOpenTaskWizard ?? NOOP_TASK,
-    onCloseWizard: props.onCloseTaskWizard ?? NOOP_TASK,
-    onCreate: props.onCreateTask ?? NOOP_TASK,
-    onPause: props.onPauseTask ?? NOOP_TASK,
-    onResume: props.onResumeTask ?? NOOP_TASK,
-    onCancel: props.onCancelTask ?? NOOP_TASK,
-    onTrigger: props.onTriggerTask ?? NOOP_TASK,
+    wizardVisible: data.wizardVisible,
+    onSelectTask: actions.onSelect ?? NOOP_TASK,
+    onOpenWizard: actions.onOpenWizard ?? NOOP_TASK,
+    onCloseWizard: actions.onCloseWizard ?? NOOP_TASK,
+    onCreate: actions.onCreate ?? NOOP_TASK,
+    onPause: actions.onPause ?? NOOP_TASK,
+    onResume: actions.onResume ?? NOOP_TASK,
+    onCancel: actions.onCancel ?? NOOP_TASK,
+    onTrigger: actions.onTrigger ?? NOOP_TASK,
   };
 }
+const NOOP_TASK = (): void => undefined;
 
 // §19 M5-16 / ADR-0045：把 permission rules 相关 props 归一到 panel 入参
 //   拆出以让 App complexity ≤ 15；visible 仅在 caller 传了 onRemovePermissionRule 时为 true，
 //   这样旧 caller（未接 guard store）不渲染新面板，保持向后兼容
-const NOOP_PERMISSION = (): void => undefined;
-function buildPermissionRulesPanelProps(props: AppProps) {
-  const rules = props.permissionRules ?? [];
-  const error = props.permissionRulesError ?? null;
+// §P1：升级为 hook — rules / scope / busy / error 走 permission store；actions 仍走 AppProps。
+function usePermissionRulesPanelProps(props: AppProps) {
+  const ctx = useAppContext();
+  const store = usePermissionStoreHandle();
+  const state = useSyncExternalStore(
+    (cb) => (store ? store.subscribe(cb) : () => undefined),
+    () => (store ? store.getState() : null),
+    () => (store ? store.getState() : null),
+  );
+  const { data, busy, error, actions } = selectPermissions(ctx ?? props, state);
   return {
     visible: props.onRemovePermissionRule !== undefined,
-    rules,
-    scope: props.permissionRulesScope ?? ('all' as PermissionScope),
-    busy: props.permissionRulesBusy ?? false,
+    rules: data.rules,
+    scope: data.scope,
+    busy,
     error,
-    onFilterChange: props.onFilterPermissionRules ?? NOOP_PERMISSION,
-    onRemove: props.onRemovePermissionRule ?? NOOP_PERMISSION,
+    onFilterChange: actions.onFilter ?? NOOP_PERMISSION,
+    onRemove: actions.onRemove ?? NOOP_PERMISSION,
   };
 }
+const NOOP_PERMISSION = (): void => undefined;
 
 // §19 M5-09 / ADR-0046：history 面板 10 个 action callback 现在由 useSessionHistoryPanelProps
 //   内部走 useHistory().actions（selectHistory 的合并产物）；此处不再需要独立 helper。
@@ -480,69 +506,99 @@ function useSessionHistoryPanelProps(props: AppProps) {
 }
 
 // §19 M5-17 / ADR-0051：Trace 面板 props 构造（同 TaskPanel / PermissionRulesPanel / SessionHistoryPanel 范式）
-function buildTracePanelProps(props: AppProps) {
+// §P1：升级为 hook — runId / spans / detail / selectedSpanId / busy / error 走 trace store；
+//   actions 仍走 AppProps。
+function useTracePanelProps(props: AppProps) {
+  const ctx = useAppContext();
+  const store = useTraceStoreHandle();
+  const state = useSyncExternalStore(
+    (cb) => (store ? store.subscribe(cb) : () => undefined),
+    () => (store ? store.getState() : null),
+    () => (store ? store.getState() : null),
+  );
+  const { data, busy, error, actions } = selectTrace(ctx ?? props, state);
   return {
     visible: props.onRefreshTrace !== undefined,
-    runId: props.traceRunId ?? '',
-    spans: props.traceSpans ?? ([] as readonly SpanView[]),
-    detail: (props.traceDetail ?? { span: null }) as SpanDetailView,
-    selectedSpanId: props.traceSelectedSpanId ?? null,
-    busy: props.traceBusy ?? false,
-    error: props.traceError ?? null,
-    onRunIdChange: (value: string) => props.onTraceRunIdChange?.(value),
-    onRefresh: () => props.onRefreshTrace?.(),
-    onSelectSpan: (id: string | null) => props.onSelectTraceSpan?.(id),
-    onCloseDetail: () => props.onCloseTraceDetail?.(),
+    runId: data.runId,
+    spans: data.spans,
+    detail: data.detail,
+    selectedSpanId: data.selectedSpanId,
+    busy,
+    error,
+    onRunIdChange: (value: string) => actions.onRunIdChange?.(value),
+    onRefresh: () => actions.onRefresh?.(),
+    onSelectSpan: (id: string | null) => actions.onSelectSpan?.(id),
+    onCloseDetail: () => actions.onCloseDetail?.(),
   };
 }
 
 // §19 M4-09 / ADR-0052：Skills 面板 props 构造
 //   visible = onActivateSkill !== undefined（向后兼容旧 caller）
-function buildSkillsCatalogPanelProps(props: AppProps) {
+// §P1：升级为 hook — catalog / originFilter / counts / busy / error 走 skills store；actions 仍走 AppProps。
+function useSkillsCatalogPanelProps(props: AppProps) {
+  const ctx = useAppContext();
+  const store = useSkillsStoreHandle();
+  const state = useSyncExternalStore(
+    (cb) => (store ? store.subscribe(cb) : () => undefined),
+    () => (store ? store.getState() : null),
+    () => (store ? store.getState() : null),
+  );
+  const { data, busy, error, actions } = selectSkills(ctx ?? props, state);
   return {
     visible: props.onActivateSkill !== undefined,
-    originFilter: (props.skillsOriginFilter ?? 'all') as SkillsOriginFilter,
-    skills: props.skillsCatalog ?? ([] as readonly SkillCatalogView[]),
-    totalCount: props.skillsTotalCount ?? 0,
-    activatedCount: props.skillsActivatedCount ?? 0,
-    busy: props.skillsBusy ?? false,
-    error: props.skillsError ?? null,
-    onChangeOriginFilter: (next: SkillsOriginFilter) => props.onChangeSkillsOriginFilter?.(next),
-    onActivate: (name: string) => props.onActivateSkill?.(name),
-    onDeactivate: (name: string) => props.onDeactivateSkill?.(name),
+    originFilter: data.originFilter,
+    skills: data.catalog,
+    totalCount: data.totalCount,
+    activatedCount: data.activatedCount,
+    busy,
+    error,
+    onChangeOriginFilter: (next: SkillsOriginFilter) => actions.onChangeOriginFilter?.(next),
+    onActivate: (name: string) => actions.onActivate?.(name),
+    onDeactivate: (name: string) => actions.onDeactivate?.(name),
   };
 }
 
 // §19 M4-04 / ADR-0062：MCP 管理 UI 面板 props 构造
 //   visible = onRefreshMcp !== undefined（向后兼容旧 caller）
-function buildMcpSettingsPanelProps(props: AppProps) {
+// §P1：升级为 hook — servers / showAdd / expandedServerId / toolsByServer / busy / error /
+// addBusy / addError / toolsBusyByServer / toolsErrorByServer 走 mcp store；actions 仍走 AppProps。
+function useMcpSettingsPanelProps(props: AppProps) {
+  const ctx = useAppContext();
+  const store = useMcpStoreHandle();
+  const state = useSyncExternalStore(
+    (cb) => (store ? store.subscribe(cb) : () => undefined),
+    () => (store ? store.getState() : null),
+    () => (store ? store.getState() : null),
+  );
+  const { data, busy, addBusy, error, addError, toolsBusyByServer, toolsErrorByServer, actions } =
+    selectMcp(ctx ?? props, state);
   return {
     visible: props.onRefreshMcp !== undefined,
-    servers: props.mcpServers ?? ([] as readonly McpServerListEntryView[]),
-    busy: props.mcpBusy ?? false,
-    error: props.mcpError ?? null,
-    showAdd: props.mcpShowAdd === true,
-    addBusy: props.mcpAddBusy ?? false,
-    addError: props.mcpAddError ?? null,
-    expandedServerId: props.mcpExpandedServerId ?? null,
-    toolsByServer: props.mcpToolsByServer ?? {},
-    toolsBusyByServer: props.mcpToolsBusyByServer ?? {},
-    toolsErrorByServer: props.mcpToolsErrorByServer ?? {},
-    onRefresh: () => props.onRefreshMcp?.(),
-    onOpenAdd: () => props.onOpenMcpAdd?.(),
-    onCancelAdd: () => props.onCancelMcpAdd?.(),
+    servers: data.servers,
+    busy,
+    error,
+    showAdd: data.showAdd === true,
+    addBusy,
+    addError,
+    expandedServerId: data.expandedServerId,
+    toolsByServer: data.toolsByServer,
+    toolsBusyByServer,
+    toolsErrorByServer,
+    onRefresh: () => actions.onRefresh?.(),
+    onOpenAdd: () => actions.onOpenAdd?.(),
+    onCancelAdd: () => actions.onCancelAdd?.(),
     onAddServer: (input: {
       id: string;
       transport: McpTransport;
       command: string;
       args: string;
       timeoutMs: number;
-    }) => props.onAddMcpServer?.(input),
-    onToggleEnabled: (serverId: string) => props.onToggleMcpEnabled?.(serverId),
-    onReconnect: (serverId: string) => props.onReconnectMcp?.(serverId),
-    onRemove: (serverId: string) => props.onRemoveMcpServer?.(serverId),
-    onToggleExpand: (serverId: string) => props.onToggleMcpExpand?.(serverId),
-    onLoadTools: (serverId: string) => props.onLoadMcpTools?.(serverId),
+    }) => actions.onAddServer?.(input),
+    onToggleEnabled: (serverId: string) => actions.onToggleEnabled?.(serverId),
+    onReconnect: (serverId: string) => actions.onReconnect?.(serverId),
+    onRemove: (serverId: string) => actions.onRemove?.(serverId),
+    onToggleExpand: (serverId: string) => actions.onToggleExpand?.(serverId),
+    onLoadTools: (serverId: string) => actions.onLoadTools?.(serverId),
   };
 }
 
@@ -610,10 +666,10 @@ function ZhTopbar({
 function ZhLeftSidebar(props: {
   activeSessionId: string | null;
   sessionListProps: ReactNode;
-  taskPanelProps: ReturnType<typeof buildTaskPanelProps>;
-  permissionPanelProps: ReturnType<typeof buildPermissionRulesPanelProps>;
+  taskPanelProps: ReturnType<typeof useTaskPanelProps>;
+  permissionPanelProps: ReturnType<typeof usePermissionRulesPanelProps>;
   historyPanelProps: ReturnType<typeof useSessionHistoryPanelProps>;
-  mcpSettingsPanelProps: ReturnType<typeof buildMcpSettingsPanelProps>;
+  mcpSettingsPanelProps: ReturnType<typeof useMcpSettingsPanelProps>;
 }): ReactNode {
   const [leftTab, setLeftTab] = useState<LeftTab>('session');
   const tab = leftTab;
@@ -680,7 +736,7 @@ function ZhLeftSidebar(props: {
 function ZhCenterColumn(props: {
   visibleMessages: AppProps['messages'];
   tools: AppProps['tools'];
-  tracePanelProps: ReturnType<typeof buildTracePanelProps>;
+  tracePanelProps: ReturnType<typeof useTracePanelProps>;
   onSend: AppProps['onSend'];
   onInterrupt?: AppProps['onInterrupt'];
   busy: boolean;
@@ -726,7 +782,7 @@ function ZhCenterColumn(props: {
 }
 
 function ZhRightSidebar(props: {
-  skillsPanelProps: ReturnType<typeof buildSkillsCatalogPanelProps>;
+  skillsPanelProps: ReturnType<typeof useSkillsCatalogPanelProps>;
   dashboardV2Node: ReactNode;
   dashboard: AppProps['dashboard'];
 }): ReactNode {
@@ -755,13 +811,13 @@ export function App(props: AppProps): ReactNode {
   // useDensity 的副作用由 React effect 触发，调用一次足够。
   useDensity();
   const visibleMessages = selectVisibleMessages(props);
-  const taskPanelProps = buildTaskPanelProps(props);
-  const permissionPanelProps = buildPermissionRulesPanelProps(props);
+  const taskPanelProps = useTaskPanelProps(props);
+  const permissionPanelProps = usePermissionRulesPanelProps(props);
   const historyPanelProps = useSessionHistoryPanelProps(props);
   const dashboardV2Node = buildDashboardV2Node(props);
-  const tracePanelProps = buildTracePanelProps(props);
-  const skillsPanelProps = buildSkillsCatalogPanelProps(props);
-  const mcpSettingsPanelProps = buildMcpSettingsPanelProps(props);
+  const tracePanelProps = useTracePanelProps(props);
+  const skillsPanelProps = useSkillsCatalogPanelProps(props);
+  const mcpSettingsPanelProps = useMcpSettingsPanelProps(props);
 
   // 浮层：YOLO / Uncommitted / Permission / Consent（位置脱离 grid 流动）
   const yoloNode = (

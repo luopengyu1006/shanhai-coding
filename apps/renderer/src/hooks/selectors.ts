@@ -53,11 +53,11 @@ export function selectPermissions(p: AppProps, permissionStore: PermissionState 
   return {
     data: {
       pendingPermission: p.pendingPermission,
-      rules: merged.permissionRules,
-      scope: merged.permissionRulesScope,
+      rules: merged.permissionRules ?? [],
+      scope: merged.permissionRulesScope ?? ('all' as never),
     },
-    busy: merged.permissionRulesBusy,
-    error: merged.permissionRulesError,
+    busy: merged.permissionRulesBusy ?? false,
+    error: merged.permissionRulesError ?? null,
     actions: {
       onDecide: p.onDecidePermission,
       onFilter: p.onFilterPermissionRules,
@@ -73,13 +73,13 @@ export function selectTasks(p: AppProps, taskStore: TaskState | null = null) {
   const merged = applyStoreToProps(p, null, taskStore);
   return {
     data: {
-      tasks: merged.tasks,
-      selectedTaskId: merged.selectedTaskId,
-      history: merged.taskHistory,
-      wizardVisible: merged.taskWizardVisible,
+      tasks: merged.tasks ?? [],
+      selectedTaskId: merged.selectedTaskId ?? null,
+      history: merged.taskHistory ?? [],
+      wizardVisible: merged.taskWizardVisible ?? false,
     },
-    busy: merged.taskBusy,
-    error: merged.taskError,
+    busy: merged.taskBusy ?? false,
+    error: merged.taskError ?? null,
     actions: {
       onSelect: p.onSelectTask,
       onOpenWizard: p.onOpenTaskWizard,
@@ -99,13 +99,13 @@ export function selectSkills(p: AppProps, skillsStore: SkillsState | null = null
   const merged = applyStoreToProps(p, null, null, null, null, null, skillsStore);
   return {
     data: {
-      catalog: merged.skillsCatalog,
-      originFilter: merged.skillsOriginFilter,
-      totalCount: merged.skillsTotalCount,
-      activatedCount: merged.skillsActivatedCount,
+      catalog: merged.skillsCatalog ?? [],
+      originFilter: merged.skillsOriginFilter ?? ('all' as never),
+      totalCount: merged.skillsTotalCount ?? 0,
+      activatedCount: merged.skillsActivatedCount ?? 0,
     },
-    busy: merged.skillsBusy,
-    error: merged.skillsError,
+    busy: merged.skillsBusy ?? false,
+    error: merged.skillsError ?? null,
     actions: {
       onChangeOriginFilter: p.onChangeSkillsOriginFilter,
       onActivate: p.onActivateSkill,
@@ -116,22 +116,22 @@ export function selectSkills(p: AppProps, skillsStore: SkillsState | null = null
 
 export function selectMcp(p: AppProps, mcpStore: McpState | null = null) {
   // §C+.3：mcp 域（servers / showAdd / expandedServerId / toolsByServer / busy / error /
-  //   addBusy / addError / toolsBusyByServer / toolsErrorByServer）走 store 投影；
+  //   addBusy / addError / toolsBusyByServer / toolsErrorByServer）走 mcp store 投影；
   //   actions 保持 AppProps。
   const merged = applyStoreToProps(p, null, null, mcpStore);
   return {
     data: {
-      servers: merged.mcpServers,
-      showAdd: merged.mcpShowAdd,
-      expandedServerId: merged.mcpExpandedServerId,
-      toolsByServer: merged.mcpToolsByServer,
+      servers: merged.mcpServers ?? [],
+      showAdd: merged.mcpShowAdd ?? false,
+      expandedServerId: merged.mcpExpandedServerId ?? null,
+      toolsByServer: merged.mcpToolsByServer ?? {},
     },
-    busy: merged.mcpBusy,
-    addBusy: merged.mcpAddBusy,
-    error: merged.mcpError,
-    addError: merged.mcpAddError,
-    toolsBusyByServer: merged.mcpToolsBusyByServer,
-    toolsErrorByServer: merged.mcpToolsErrorByServer,
+    busy: merged.mcpBusy ?? false,
+    addBusy: merged.mcpAddBusy ?? false,
+    error: merged.mcpError ?? null,
+    addError: merged.mcpAddError ?? null,
+    toolsBusyByServer: merged.mcpToolsBusyByServer ?? {},
+    toolsErrorByServer: merged.mcpToolsErrorByServer ?? {},
     actions: {
       onRefresh: p.onRefreshMcp,
       onOpenAdd: p.onOpenMcpAdd,
@@ -166,18 +166,18 @@ export function selectDashboard(p: AppProps, dashboardV2Store: DashboardV2State 
 }
 
 export function selectTrace(p: AppProps, traceStore: TraceState | null = null) {
-  // §C+.8：trace 域（runId / spans / selectedSpanId / detail / busy / error）走 store 投影；
+  // §C+.8：trace 域（runId / spans / selectedSpanId / detail / busy / error）走 trace store 投影；
   //   actions 保持 AppProps。
   const merged = applyStoreToProps(p, null, null, null, null, null, null, null, traceStore);
   return {
     data: {
-      runId: merged.traceRunId,
-      spans: merged.traceSpans,
-      detail: merged.traceDetail,
-      selectedSpanId: merged.traceSelectedSpanId,
+      runId: merged.traceRunId ?? '',
+      spans: merged.traceSpans ?? [],
+      detail: merged.traceDetail ?? ({ span: null } as never),
+      selectedSpanId: merged.traceSelectedSpanId ?? null,
     },
-    busy: merged.traceBusy,
-    error: merged.traceError,
+    busy: merged.traceBusy ?? false,
+    error: merged.traceError ?? null,
     actions: {
       onRunIdChange: p.onTraceRunIdChange,
       onRefresh: p.onRefreshTrace,
