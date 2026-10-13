@@ -1,5 +1,8 @@
-import { type ReactNode, useEffect, useState } from 'react';
+import { type ReactNode, useEffect, useState, useSyncExternalStore } from 'react';
 import { useDensity } from './lib/use-density.ts';
+import { useAppContext } from './hooks/context.tsx';
+import { useHistoryStoreHandle } from './store/use-history-store.tsx';
+import { selectHistory } from './hooks/selectors.ts';
 import { type ChannelStatus, ChannelStatusBar } from './app/channel-status.tsx';
 import { DashboardV2 } from './app/dashboard-v2.tsx';
 import {
@@ -413,24 +416,8 @@ function buildPermissionRulesPanelProps(props: AppProps) {
   };
 }
 
-// §19 M5-09 / ADR-0046：把 history 相关 props 归一到 panel 入参
-//   visible 仅在 caller 传了 onExportHistorySession 时为 true（向后兼容）
-//   拆出 buildSessionHistoryHandlers helper 以让主函数 complexity ≤ 15
-const NOOP_HISTORY = (): void => undefined;
-function buildSessionHistoryHandlers(props: AppProps) {
-  return {
-    onToggleShowArchived: props.onToggleHistoryShowArchived ?? NOOP_HISTORY,
-    onRefresh: props.onRefreshHistory ?? NOOP_HISTORY,
-    onSelect: props.onSelectHistorySession ?? NOOP_HISTORY,
-    onExport: props.onExportHistorySession ?? NOOP_HISTORY,
-    onArchiveToggle: props.onArchiveToggleHistorySession ?? NOOP_HISTORY,
-    onSetTags: props.onSetHistorySessionTags ?? NOOP_HISTORY,
-    onSearchQuery: props.onSearchHistoryQuery ?? NOOP_HISTORY,
-    onToggleCaseInsensitive: props.onToggleHistoryCaseInsensitive ?? NOOP_HISTORY,
-    onSearchSubmit: props.onSubmitHistorySearch ?? NOOP_HISTORY,
-    onSearchClear: props.onClearHistorySearch ?? NOOP_HISTORY,
-  };
-}
+// §19 M5-09 / ADR-0046：history 面板 10 个 action callback 现在由 useSessionHistoryPanelProps
+//   内部走 useHistory().actions（selectHistory 的合并产物）；此处不再需要独立 helper。
 
 // §19 M5-18 / ADR-0048：仪表盘 v2 装配 helper
 //   visible = props.onRefreshDashboardV2 !== undefined 且 props.dashboardV2 已提供。
@@ -453,19 +440,42 @@ function buildDashboardV2Node(props: AppProps): ReactNode {
     />
   );
 }
-function buildSessionHistoryPanelProps(props: AppProps) {
+function useSessionHistoryPanelProps(props: AppProps) {
+  // 阶段 C+.5：sessions / busy / error 等 store 派生字段改由 history store 投影，
+  // AppProps 中的字段保留为 fallback（向后兼容未挂 HistoryStoreProvider / AppProvider 的 caller）。
+  //
+  // 注意：与 hooks/useHistory.ts 不同，这里**不**走 requireAppContext —— main.test.tsx 现有 29 个
+  // <App {...props}/> 直渲染用例未挂 AppProvider，所以 nullable context + nullable store 都接受；
+  // store 缺失时退化到 props-only 投影（与重构前 buildSessionHistoryPanelProps 等价）。
+  const ctx = useAppContext();
+  const store = useHistoryStoreHandle();
+  const state = useSyncExternalStore(
+    (cb) => (store ? store.subscribe(cb) : () => undefined),
+    () => (store ? store.getState() : null),
+    () => (store ? store.getState() : null),
+  );
+  const { data, busy, error, actions } = selectHistory(ctx ?? props, state);
   return {
     visible: props.onExportHistorySession !== undefined,
-    sessions: props.historySessions ?? [],
-    selectedId: props.historySelectedId ?? null,
-    busy: props.historyBusy ?? false,
-    error: props.historyError ?? null,
-    searchQuery: props.historySearchQuery ?? '',
-    caseInsensitive: props.historyCaseInsensitive === true,
-    searching: props.historySearching === true,
-    showArchived: props.historyShowArchived === true,
-    searchResult: props.historySearchResult ?? null,
-    ...buildSessionHistoryHandlers(props),
+    sessions: data.sessions,
+    selectedId: data.selectedId,
+    busy,
+    error,
+    searchQuery: data.searchQuery,
+    caseInsensitive: data.caseInsensitive,
+    searching: data.searching,
+    showArchived: data.showArchived,
+    searchResult: data.searchResult,
+    onToggleShowArchived: actions.onToggleShowArchived,
+    onRefresh: actions.onRefresh,
+    onSelect: actions.onSelect,
+    onExport: actions.onExport,
+    onArchiveToggle: actions.onArchiveToggle,
+    onSetTags: actions.onSetTags,
+    onSearchQuery: actions.onSearchQuery,
+    onToggleCaseInsensitive: actions.onToggleCaseInsensitive,
+    onSearchSubmit: actions.onSearchSubmit,
+    onSearchClear: actions.onSearchClear,
   };
 }
 
@@ -602,7 +612,7 @@ function ZhLeftSidebar(props: {
   sessionListProps: ReactNode;
   taskPanelProps: ReturnType<typeof buildTaskPanelProps>;
   permissionPanelProps: ReturnType<typeof buildPermissionRulesPanelProps>;
-  historyPanelProps: ReturnType<typeof buildSessionHistoryPanelProps>;
+  historyPanelProps: ReturnType<typeof useSessionHistoryPanelProps>;
   mcpSettingsPanelProps: ReturnType<typeof buildMcpSettingsPanelProps>;
 }): ReactNode {
   const [leftTab, setLeftTab] = useState<LeftTab>('session');
@@ -747,7 +757,7 @@ export function App(props: AppProps): ReactNode {
   const visibleMessages = selectVisibleMessages(props);
   const taskPanelProps = buildTaskPanelProps(props);
   const permissionPanelProps = buildPermissionRulesPanelProps(props);
-  const historyPanelProps = buildSessionHistoryPanelProps(props);
+  const historyPanelProps = useSessionHistoryPanelProps(props);
   const dashboardV2Node = buildDashboardV2Node(props);
   const tracePanelProps = buildTracePanelProps(props);
   const skillsPanelProps = buildSkillsCatalogPanelProps(props);
