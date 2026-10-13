@@ -19,6 +19,7 @@ import { DensityBridge } from './lib/density-bridge.tsx';
 import { PreviewHost } from './previews/PreviewHost.tsx';
 import { StoreProvider } from './store/use-session-store.tsx';
 import { TaskStoreProvider } from './store/use-task-store.tsx';
+import { McpStoreProvider } from './store/use-mcp-store.tsx';
 import './styles.css';
 
 // SPEC §14.1：seed 三个会话，便于左栏可见。
@@ -395,14 +396,16 @@ const root = isPreview ? (
   <PreviewHost />
 ) : (
   <AppProvider seed={SEED_PROPS}>
-    <StoreProvider api={api}>
-      <TaskStoreProvider>
-        <DensityBridge>
-          <App {...SEED_PROPS} />
-        </DensityBridge>
-      </TaskStoreProvider>
-    </StoreProvider>
-  </AppProvider>
+      <StoreProvider api={api}>
+        <TaskStoreProvider>
+          <McpStoreProvider>
+            <DensityBridge>
+              <App {...SEED_PROPS} />
+            </DensityBridge>
+          </McpStoreProvider>
+        </TaskStoreProvider>
+      </StoreProvider>
+    </AppProvider>
 );
 
 createRoot(container).render(root);

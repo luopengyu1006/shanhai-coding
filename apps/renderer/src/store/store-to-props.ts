@@ -23,10 +23,12 @@ import {
   type StoreDashboard,
 } from './session-store.ts';
 import type { TaskState } from './task-store.ts';
+import type { McpState } from './mcp-store.ts';
+import type { McpServerListEntryView, McpToolView } from '../app/mcp-settings-panel.tsx';
 import type { SessionId } from '@shanhai/contracts';
 
 /**
- * §C+：把 store 维护的 session / task 域状态叠加到 AppProps 上。
+ * §C+：把 store 维护的 session / task / mcp 域状态叠加到 AppProps 上。
  *   字段覆盖关系（session 域）：
  *     - sessions：从 store.messagesBySession 提取 sessionId → 构造 session meta
  *       （仅含 id；title / updatedAt 暂缺，由 entry.tsx 后续 seed 阶段补）
@@ -38,13 +40,18 @@ import type { SessionId } from '@shanhai/contracts';
  *   字段覆盖关系（task 域）：
  *     - tasks / selectedTaskId / taskHistory / taskBusy / taskError / taskWizardVisible
  *       全权从 task store；store 缺位时保留 base。
- *   其它域（permission / history / skills / mcp / yolo / channel / consent / dashboard v2 / trace）
+ *   字段覆盖关系（mcp 域）：
+ *     - mcpServers / mcpShowAdd / mcpExpandedServerId / mcpToolsByServer /
+ *       mcpBusy / mcpError / mcpAddBusy / mcpAddError / mcpToolsBusyByServer /
+ *       mcpToolsErrorByServer 全权从 mcp store；store 缺位时保留 base。
+ *   其它域（permission / history / skills / yolo / channel / consent / dashboard v2 / trace）
  *   保持 AppProps 形态，store 暂不管理。
  */
 export function applyStoreToProps(
   props: AppProps,
   sessionStore: SessionState | null,
   taskStore: TaskState | null = null,
+  mcpStore: McpState | null = null,
 ): AppProps {
   let merged: AppProps = props;
   if (sessionStore !== null) {
@@ -80,7 +87,34 @@ export function applyStoreToProps(
       taskWizardVisible: taskStore.wizardVisible,
     };
   }
+  if (mcpStore !== null) {
+    const mcpServers = mcpStore.servers.length > 0 ? [...mcpStore.servers] : merged.mcpServers;
+    merged = {
+      ...merged,
+      ...(mcpServers !== undefined ? { mcpServers } : {}),
+      mcpShowAdd: mcpStore.showAdd,
+      mcpExpandedServerId: mcpStore.expandedServerId,
+      mcpToolsByServer: projectMcpToolsByServer(mcpStore.toolsByServer),
+      mcpBusy: mcpStore.busy,
+      mcpError: mcpStore.error,
+      mcpAddBusy: mcpStore.addBusy,
+      mcpAddError: mcpStore.addError,
+      mcpToolsBusyByServer: { ...mcpStore.toolsBusyByServer },
+      mcpToolsErrorByServer: { ...mcpStore.toolsErrorByServer },
+    };
+  }
   return merged;
+}
+
+/** McpState.toolsByServer（readonly record）→ AppProps.mcpToolsByServer（mutable record） */
+function projectMcpToolsByServer(
+  byServer: Readonly<Record<string, readonly McpToolView[]>>,
+): NonNullable<AppProps['mcpToolsByServer']> {
+  const out: Record<string, McpToolView[]> = {};
+  for (const [k, list] of Object.entries(byServer)) {
+    out[k] = [...list];
+  }
+  return out as NonNullable<AppProps['mcpToolsByServer']>;
 }
 
 /** 从 store 提取 sessionId 列表（保持 AppProps.sessions 的形态） */

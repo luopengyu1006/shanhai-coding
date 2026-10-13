@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type { AppProps } from '../main.tsx';
 import { initialSessionState } from '../store/session-store.ts';
 import { initialTaskState, type TaskState } from '../store/task-store.ts';
+import { initialMcpState, type McpState } from '../store/mcp-store.ts';
 import {
   selectDashboard,
   selectMcp,
@@ -13,6 +14,7 @@ import {
   selectYoloSnapshotConsentChannel,
 } from './selectors.ts';
 import type { ScheduledTaskView, TaskRunView } from '../app/task-panel.tsx';
+import type { McpServerListEntryView, McpToolView } from '../app/mcp-settings-panel.tsx';
 
 /**
  * 构造一个最小可用的 AppProps 用于 selector 单测；
@@ -187,6 +189,49 @@ describe('hooks/selectors/selectMcp', () => {
     expect(r.addBusy).toBeUndefined();
     expect(r.error).toBeUndefined();
     expect(r.addError).toBeUndefined();
+  });
+
+  it('§C+.3：mcpStore=null → fallback（main.test.tsx 兼容）', () => {
+    const server: McpServerListEntryView = {
+      config: { id: 's1', transport: 'stdio', enabled: true, timeoutMs: 30000, autoApprove: false },
+      connection: { id: 's1', status: 'connected', toolCount: 0 },
+    };
+    const p = { ...baseProps(), mcpServers: [server] } as AppProps;
+    const r = selectMcp(p, null);
+    expect(r.data.servers?.length).toBe(1);
+    expect(r.data.servers?.[0]?.config.id).toBe('s1');
+  });
+
+  it('§C+.3：mcpStore 提供 servers → 覆盖 base', () => {
+    const seed: McpServerListEntryView = {
+      config: { id: 'seed', transport: 'stdio', enabled: true, timeoutMs: 30000, autoApprove: false },
+      connection: { id: 'seed', status: 'connected', toolCount: 0 },
+    };
+    const live: McpServerListEntryView = {
+      config: { id: 'live', transport: 'stdio', enabled: true, timeoutMs: 30000, autoApprove: false },
+      connection: { id: 'live', status: 'connected', toolCount: 0 },
+    };
+    const p = { ...baseProps(), mcpServers: [seed] } as AppProps;
+    const ms: McpState = { ...initialMcpState, servers: [live] };
+    const r = selectMcp(p, ms);
+    expect(r.data.servers?.[0]?.config.id).toBe('live');
+  });
+
+  it('§C+.3：mcpStore 提供 tools / busy / showAdd', () => {
+    const tool: McpToolView = { name: 'read' };
+    const ms: McpState = {
+      ...initialMcpState,
+      toolsByServer: { s1: [tool] },
+      busy: true,
+      showAdd: true,
+      expandedServerId: 's1',
+    };
+    const p = { ...baseProps() } as AppProps;
+    const r = selectMcp(p, ms);
+    expect(r.data.toolsByServer?.['s1']?.length).toBe(1);
+    expect(r.busy).toBe(true);
+    expect(r.data.showAdd).toBe(true);
+    expect(r.data.expandedServerId).toBe('s1');
   });
 });
 

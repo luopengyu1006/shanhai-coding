@@ -11,6 +11,7 @@
 import type { AppProps, YoloRiskItem } from '../main.tsx';
 import type { SessionState } from '../store/session-store.ts';
 import type { TaskState } from '../store/task-store.ts';
+import type { McpState } from '../store/mcp-store.ts';
 import { applyStoreToProps } from '../store/store-to-props.ts';
 
 export function selectSession(p: AppProps, store: SessionState | null = null) {
@@ -97,20 +98,24 @@ export function selectSkills(p: AppProps) {
   };
 }
 
-export function selectMcp(p: AppProps) {
+export function selectMcp(p: AppProps, mcpStore: McpState | null = null) {
+  // §C+.3：mcp 域（servers / showAdd / expandedServerId / toolsByServer / busy / error /
+  //   addBusy / addError / toolsBusyByServer / toolsErrorByServer）走 store 投影；
+  //   actions 保持 AppProps。
+  const merged = applyStoreToProps(p, null, null, mcpStore);
   return {
     data: {
-      servers: p.mcpServers,
-      showAdd: p.mcpShowAdd,
-      expandedServerId: p.mcpExpandedServerId,
-      toolsByServer: p.mcpToolsByServer,
+      servers: merged.mcpServers,
+      showAdd: merged.mcpShowAdd,
+      expandedServerId: merged.mcpExpandedServerId,
+      toolsByServer: merged.mcpToolsByServer,
     },
-    busy: p.mcpBusy,
-    addBusy: p.mcpAddBusy,
-    error: p.mcpError,
-    addError: p.mcpAddError,
-    toolsBusyByServer: p.mcpToolsBusyByServer,
-    toolsErrorByServer: p.mcpToolsErrorByServer,
+    busy: merged.mcpBusy,
+    addBusy: merged.mcpAddBusy,
+    error: merged.mcpError,
+    addError: merged.mcpAddError,
+    toolsBusyByServer: merged.mcpToolsBusyByServer,
+    toolsErrorByServer: merged.mcpToolsErrorByServer,
     actions: {
       onRefresh: p.onRefreshMcp,
       onOpenAdd: p.onOpenMcpAdd,
