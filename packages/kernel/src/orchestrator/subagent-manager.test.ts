@@ -1,4 +1,4 @@
-import { asProviderId, asRunId, asSessionId } from '@shanhai/contracts';
+import { asProjectKeyId, asProviderId, asRunId, asSessionId } from '@shanhai/contracts';
 import { MockProvider } from '@shanhai/providers';
 import { closeDb, EventStore, openDb, runMigrations, SessionRepository } from '@shanhai/storage';
 import { readFileTool } from '@shanhai/tools-builtin';
@@ -16,7 +16,7 @@ describe('SubagentManager (M2-07)', () => {
     r.create({
       id: asSessionId('s'),
       workspaceRoot: '/tmp',
-      projectKey: 'p',
+      projectKey: asProjectKeyId('p'),
       profileId: asProviderId('default'),
       budget: {
         maxTokensPerRun: null,

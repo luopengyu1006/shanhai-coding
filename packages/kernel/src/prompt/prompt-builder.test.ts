@@ -1,5 +1,5 @@
 import type { Session, ToolManifest } from '@shanhai/contracts';
-import { asSessionId } from '@shanhai/contracts';
+import { asProjectKeyId, asSessionId } from '@shanhai/contracts';
 import { describe, expect, it } from 'vitest';
 import { PromptBuilder } from './prompt-builder.ts';
 
@@ -9,6 +9,9 @@ function buildSession(): Session {
     title: 't',
     workspaceRoot: '/tmp/ws',
     profileId: 'p1',
+    // [PROGRESS §84] / ADR-0066 — 测试 fixture 占位；真值由 deriveProjectKeyId 提供
+    projectKey: asProjectKeyId('p1'),
+    activeSkill: null,
     status: 'running',
     parentSessionId: null,
     createdAt: '2026-09-23T10:00:00.000Z',

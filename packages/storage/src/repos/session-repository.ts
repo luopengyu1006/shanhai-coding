@@ -1,5 +1,12 @@
-import type { Budget, IsoTimestamp, Session, SessionId, SessionStatus } from '@shanhai/contracts';
-import { EMPTY_RUN_USAGE } from '@shanhai/contracts';
+import type {
+  Budget,
+  IsoTimestamp,
+  ProjectKeyId,
+  Session,
+  SessionId,
+  SessionStatus,
+} from '@shanhai/contracts';
+import { asProjectKeyId, EMPTY_RUN_USAGE } from '@shanhai/contracts';
 import { Repository } from './repository.ts';
 
 export interface SessionRow {
@@ -22,7 +29,7 @@ export interface SessionRow {
 export interface SessionSummary {
   id: SessionId;
   title: string;
-  projectKey: string;
+  projectKey: ProjectKeyId;
   status: SessionStatus;
   tags: string[];
   parentSessionId: SessionId | null;
@@ -37,6 +44,10 @@ function rowToSession(row: SessionRow): Session {
     title: row.title,
     workspaceRoot: row.workspace_root,
     profileId: row.profile_id,
+    // [PROGRESS §84] / ADR-0066 / §34.4.2 L5.2 — projectKeyId brand 提升
+    projectKey: asProjectKeyId(row.project_key),
+    // [PROGRESS §84] / ADR-0066 / §34.4.2 L5.3 — v1 占位 null（L1.6 续）
+    activeSkill: null,
     status: row.status,
     parentSessionId: row.parent_session_id ? (row.parent_session_id as SessionId) : null,
     createdAt: row.created_at as IsoTimestamp,
@@ -51,11 +62,16 @@ function rowToSession(row: SessionRow): Session {
 export interface CreateSessionInput {
   id: SessionId;
   workspaceRoot: string;
-  projectKey: string;
+  // [PROGRESS §84] / ADR-0066 / §34.4.2 L5.2 — ProjectKeyId brand
+  //   §3.2 §19 contract: 跨平台 / 跨进程稳定 hash
+  projectKey: ProjectKeyId;
   profileId: string;
   budget: Budget;
   parentSessionId?: SessionId | null;
   title?: string;
+  // [PROGRESS §84] / ADR-0066 / §34.4.2 L5.3 — activeSkill 占位
+  //   v1 始终 null；L1.6 续卡补全 session-level activeSkill 持久化
+  activeSkill?: string | null;
 }
 
 export class SessionRepository extends Repository {
@@ -138,7 +154,7 @@ export class SessionRepository extends Repository {
     return rows.map((row) => ({
       id: row.id as SessionId,
       title: row.title,
-      projectKey: row.project_key,
+      projectKey: asProjectKeyId(row.project_key),
       status: row.status,
       tags: JSON.parse(row.tags_json) as string[],
       parentSessionId: row.parent_session_id ? (row.parent_session_id as SessionId) : null,

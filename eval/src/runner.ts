@@ -1,7 +1,7 @@
 import { promises as fs } from 'node:fs';
 import { join } from 'node:path';
 import type { AgentEvent } from '@shanhai/contracts';
-import { asProviderId, asSessionId } from '@shanhai/contracts';
+import { asProjectKeyId, asProviderId, asSessionId } from '@shanhai/contracts';
 import {
   emptyUsage,
   makeNoopSnapshot,
@@ -481,7 +481,7 @@ async function runEvalCase(
   sessionRepo.create({
     id: sessionId,
     workspaceRoot: '/tmp',
-    projectKey: 'eval',
+    projectKey: asProjectKeyId('eval'),
     profileId: asProviderId(opts.mode === 'live' ? 'live' : 'mock'),
     budget: {
       maxTokensPerRun: null,

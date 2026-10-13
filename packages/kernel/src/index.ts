@@ -17,6 +17,9 @@ export * from './runtime/bootstrap-runtime.ts';
 export * from './runtime/runtime-pool.ts';
 // §19 M5-09 / ADR-0046 — 会话历史管理（搜索 / 标签 / 归档 / 导出）
 export * from './services/session-history.ts';
+// [PROGRESS §84] / ADR-0066 / §34.4.2 L5.2 — projectKey 来源
+//   workspaceRoot 哈希归一化；导出供 CLI / desktop / storage / retrieval 消费
+export * from './session/project-key.ts';
 // M5-10：TaskQueue + croner 调度（§10.6 / §19）
 export * from './task/index.ts';
 export * from './tools/recovery-service.ts';

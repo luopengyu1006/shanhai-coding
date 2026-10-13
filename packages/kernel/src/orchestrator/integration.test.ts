@@ -1,4 +1,4 @@
-import { asProviderId, asSessionId } from '@shanhai/contracts';
+import { asProjectKeyId, asProviderId, asSessionId } from '@shanhai/contracts';
 import { MockProvider } from '@shanhai/providers';
 import { closeDb, EventStore, openDb, runMigrations, SessionRepository } from '@shanhai/storage';
 import { finishRunTool, readFileTool, writeFileTool } from '@shanhai/tools-builtin';
@@ -24,7 +24,7 @@ describe('Integration: 8 Mock-driven scenarios', () => {
     sessionRepo.create({
       id: sessionId,
       workspaceRoot: '/tmp',
-      projectKey: 'p',
+      projectKey: asProjectKeyId('p'),
       profileId: asProviderId('default'),
       budget: {
         maxTokensPerRun: null,

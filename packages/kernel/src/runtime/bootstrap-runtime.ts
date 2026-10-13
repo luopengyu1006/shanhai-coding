@@ -45,6 +45,7 @@ import type {
   MemoryServiceHandle,
   PermissionDecision,
   PermissionDetail,
+  ProjectKeyId,
   ReflectContext,
   SemanticSearchService,
   Session,
@@ -1475,6 +1476,10 @@ function makeStubSessionFromInput(sessionId: SessionId, workspaceRoot: string): 
     title: 'stub-session',
     workspaceRoot,
     profileId: 'default',
+    // [PROGRESS §84] / ADR-0066 — stub session 的 projectKey 仅占位
+    //   L0.2 stub 阶段不进 SQLite；后续 L0.4+ 走 SessionRepository 真读
+    projectKey: '' as ProjectKeyId,
+    activeSkill: null,
     status: 'idle',
     parentSessionId: null,
     createdAt: now,

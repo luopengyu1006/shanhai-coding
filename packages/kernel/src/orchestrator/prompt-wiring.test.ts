@@ -2,6 +2,7 @@
 //   fake chat spy 收 LlmRequest 验证 system prompt 7 段 + tools schemas 都到达 LLM。
 
 import {
+  asProjectKeyId,
   asProviderId,
   asSessionId,
   asToolCallId,
@@ -35,7 +36,7 @@ describe('Orchestrator prompt wiring (J-1/L0.1+L0.2)', () => {
     sessionRepo.create({
       id: sessionId,
       workspaceRoot: '/tmp',
-      projectKey: 'p',
+      projectKey: asProjectKeyId('p'),
       profileId: asProviderId('default'),
       budget: {
         maxTokensPerRun: null,

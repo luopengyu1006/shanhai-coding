@@ -32,7 +32,7 @@ import {
   type LlmStreamChunk,
   type ProviderConfig,
 } from '@shanhai/contracts';
-import { bootstrapRuntime, type RuntimeHandle } from '@shanhai/kernel';
+import { bootstrapRuntime, deriveProjectKeyId, type RuntimeHandle } from '@shanhai/kernel';
 import { OpenAiCompatibleProvider } from '@shanhai/providers';
 import { closeDb, openDb, SessionRepository } from '@shanhai/storage';
 import { runExportBundle } from './bundle.ts';
@@ -63,8 +63,8 @@ import {
 } from './mcp-config.ts';
 import { VERSION } from './version.ts';
 
-// §19 M5-04：onCheckpointRestore 钩子的项目键（CLI 层固定 'default'，
-//   与 createSession() 中写 SessionRepository.projectKey 一致）
+// §19 M5-04：onCheckpointRestore 钩子的项目键（CLI 旧固定 'default'，
+//   L5.2 改为 workspaceRoot 派生；index 命令无 workspace 时兜底 'default'）
 const CLI_DEFAULT_PROJECT_KEY = 'default';
 
 // ─── §19 M5-13 + I-1：CLI SIGINT 优雅中断 ────────────────────────────────
@@ -551,7 +551,9 @@ function createSession(rt: RuntimeHandle, prompt: string, workspace: string) {
   rt.sessionRepo.create({
     id: sessionId,
     workspaceRoot: workspace,
-    projectKey: 'default',
+    // [PROGRESS §84] / ADR-0066 / §34.4.2 L5.2 — projectKey 从 workspaceRoot 派生
+    //   跨进程 / 跨 OS 同目录 → 同 hash；归一化在 deriveProjectKeyId 内完成
+    projectKey: deriveProjectKeyId(workspace),
     profileId: 'cli-default',
     budget,
     title: truncate(prompt, 80),

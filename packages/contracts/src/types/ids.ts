@@ -12,6 +12,9 @@ export type PluginId = string & { readonly __brand: 'PluginId' };
 // M5-10：TaskQueue + croner 调度需要的 ID 品牌类型
 export type TaskId = string & { readonly __brand: 'TaskId' };
 export type TaskRunId = string & { readonly __brand: 'TaskRunId' };
+// [PROGRESS §84] / ADR-0066 / §34.4.2 L5.2 — projectKeyId brand；
+//   workspaceRoot 哈希归一化后 16 字符 hex（sha256 前缀）
+export type ProjectKeyId = string & { readonly __brand: 'ProjectKeyId' };
 
 export type IsoTimestamp = string;
 export type TokenCount = number;

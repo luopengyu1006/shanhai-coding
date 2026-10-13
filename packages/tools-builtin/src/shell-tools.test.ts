@@ -17,6 +17,7 @@ import type {
   WorkingMemoryServiceHandle,
 } from '@shanhai/contracts';
 import {
+  asProjectKeyId,
   asProviderId,
   asRunId,
   asSessionId,
@@ -279,7 +280,7 @@ describe('todo_write (M1-13 · §7.3 TodoStore)', () => {
       sessionRepo.create({
         id: sid,
         workspaceRoot: '/tmp/b02',
-        projectKey: 'b02',
+        projectKey: asProjectKeyId('b02'),
         profileId: asProviderId('default'),
         budget: {
           maxTokensPerRun: null,

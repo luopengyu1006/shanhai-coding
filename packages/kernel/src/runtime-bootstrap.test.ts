@@ -17,7 +17,7 @@ import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import { join } from 'node:path';
 import type { AgentEvent, asSessionId, LlmRequest, LlmStreamChunk } from '@shanhai/contracts';
-import { DEFAULT_LOCAL_EMBEDDING_SPEC } from '@shanhai/contracts';
+import { asProjectKeyId, DEFAULT_LOCAL_EMBEDDING_SPEC } from '@shanhai/contracts';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { bootstrapRuntime } from './runtime/bootstrap-runtime.ts';
 
@@ -590,7 +590,7 @@ describe('runtime-bootstrap headless 真接 (P0-3) — MultiRoundMock', () => {
     rt.sessionRepo.create({
       id: sid,
       workspaceRoot: dataDir,
-      projectKey: 'default',
+      projectKey: asProjectKeyId('default'),
       profileId: 'cli-default',
       budget: {
         maxTokensPerRun: null,

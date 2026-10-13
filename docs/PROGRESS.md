@@ -7976,3 +7976,136 @@ M3-02 验收第 5 条「隐私弹窗」依赖 settings panel 接线 caller（sto
 详见 [ADR-0065](adr/0065-v1-73-l5-1-writfilereadtracker-lru.md) + SPEC v1.73 + 本 §83。
 
 ---
+
+## §84 · v1.74 · 2026-10-13 · Phase 4 P0 L5.2 + L5.3 projectKey 来源 + Session 字段契约
+
+### 84.1 一句话总结
+
+**§34.4.2 Phase 4 P0 余项收口**：projectKey 从 CLI 全仓硬编码 `'default'` / `'p'` / `'eval'` 升品牌类型 `ProjectKeyId`（sha256 前 16 hex chars，跨 OS 同 workspace → 同 hash）；`Session` interface 补 `projectKey` + `activeSkill` 两字段（activeSkill v1 占位 null，L1.6 续卡真写）。`pnpm verify` 全绿（158 files / 2283 passed / 20 skipped / 2 todo）。
+
+### 84.2 起点状态盘点（v1.73 baseline）
+
+| 组件 | 现状 |
+|---|---|
+| `Session.projectKey` 字段 | ❌ 缺失（[packages/contracts/src/types/session.ts](packages/contracts/src/types/session.ts)） |
+| `ProjectKeyId` brand type | ❌ 缺失（[packages/contracts/src/types/ids.ts](packages/contracts/src/types/ids.ts)） |
+| `SessionRepository.create` 入参 `projectKey` | ⚠️ `string`（无品牌） |
+| `SessionRepository.rowToSession()` 重建 | ❌ 不读 `project_key` 列 |
+| `deriveProjectKeyId(workspaceRoot)` 来源 | ❌ 不存在；CLI `createSession` 直接写 `'default'` |
+| `Session.activeSkill` 字段 | ❌ 缺失（L1.6 数据源占位） |
+| `storage.project_key` SQLite 列 | ✅ 存在（migration 001） |
+| `projectKey: 'default' / 'p' / 'eval' / 'b02'` 全仓硬编码 | ⚠️ 24 处（grep 命中） |
+
+### 84.3 本批动作清单
+
+**v1.74a · ProjectKeyId brand type + cast（contracts）**：
+
+- [`packages/contracts/src/types/ids.ts`](packages/contracts/src/types/ids.ts) 新增 `ProjectKeyId` brand type（与 SessionId / ProviderId 等同型）
+- [`packages/contracts/src/utils/uuid.ts`](packages/contracts/src/utils/uuid.ts) 新增 `asProjectKeyId(value)` cast（与 asSessionId 同列）
+
+**v1.74b · Session 字段契约补齐（contracts）**：
+
+- `Session` interface 新增 `projectKey: ProjectKeyId` + `activeSkill: string | null` 两字段
+- `ProjectKey` interface 补 `id: ProjectKeyId`（v1.73 之前只有 `workspaceRoot + profileId`）
+- §0.1 硬规则 9：activeSkill v1 占位 null，L1.6 续卡真写
+
+**v1.74c · SessionRepository 类型升级（storage）**：
+
+- `CreateSessionInput.projectKey: ProjectKeyId`（brand 升级）
+- `SessionSummary.projectKey: ProjectKeyId`（brand 升级）
+- `rowToSession()` 真读 `project_key` 列 + `asProjectKeyId()` 还原品牌
+- `activeSkill: null` 占位
+
+**v1.74d · deriveProjectKeyId helper（kernel）**：
+
+- 新建 [`packages/kernel/src/session/project-key.ts`](packages/kernel/src/session/project-key.ts)
+- `normalizeWorkspaceRoot()` 跨平台归一化（path.resolve + `/` + Windows lower + trim tail）
+- `deriveProjectKeyId()` sha256 前 16 hex chars（≈64-bit 熵；碰撞概率 ~10⁻¹⁹ / 1M 项目）
+- [`packages/kernel/src/index.ts`](packages/kernel/src/index.ts) barrel re-export 供 CLI / desktop / retrieval 消费
+
+**v1.74e · CLI caller 替换**：
+
+- [`packages/cli/src/program.ts:554`](packages/cli/src/program.ts#L554) `'default'` → `deriveProjectKeyId(workspace)`
+- 同 workspace 下两个 run 共享同一 projectKey（vector index 不串台）
+
+**v1.74f · stub Session 占位**：
+
+- [`packages/kernel/src/orchestrator/orchestrator.ts:837`](packages/kernel/src/orchestrator/orchestrator.ts#L837) `makeStubSession` 加 `projectKey: '' as ProjectKeyId, activeSkill: null` 占位（L0.2 stub 阶段不进 SQLite）
+- [`packages/kernel/src/runtime/bootstrap-runtime.ts:1473`](packages/kernel/src/runtime/bootstrap-runtime.ts#L1473) `makeStubSessionFromInput` 同型占位
+- [`packages/storage/src/repos/event-store.ts:143`](packages/storage/src/repos/event-store.ts#L143) `foldSessionState` 兜底（事件流 fold 不可得 projectKey；caller 用 SQLite 真读覆盖）
+
+**v1.74g · 全仓 grep 替换 + 测试 fixture 升级**：
+
+| 文件 | 命中 |
+|---|---|
+| `packages/cli/src/program.ts:554` | `'default'` → `deriveProjectKeyId(workspace)` |
+| `packages/storage/src/repos/session-repository.test.ts` | 4 处 |
+| `packages/storage/src/repos/event-store.test.ts:19` | 1 处 |
+| `packages/desktop/src/runtime/crash-capture.test.ts:48,123` | 2 处 |
+| `packages/tools-builtin/src/shell-tools.test.ts:282` | 1 处 |
+| `packages/kernel/src/orchestrator/{orchestrator,integration,prompt-wiring,subagent-manager}.test.ts` | 8 处 |
+| `packages/kernel/src/runtime-bootstrap.test.ts:593` | 1 处 |
+| `packages/kernel/src/tools/recovery-service-e2e.test.ts` | 6 处 |
+| `packages/kernel/src/prompt/prompt-builder.test.ts:7` | buildSession fixture |
+| `eval/src/runner.ts:484` | 1 处 |
+
+总计 **24 处 cast 升级** + 3 处 Session literal 占位 + 1 处 caller 替换。
+
+**v1.74h · project-key 单测（kernel）**：
+
+- 新建 [`packages/kernel/src/session/project-key.test.ts`](packages/kernel/src/session/project-key.test.ts)（**16 用例**）
+- 覆盖：稳定 / 相对与绝对 / `..` `.` / 大小写（POSIX + Windows mockPlatform）/ 末尾分隔符 / hash 长度 / 碰撞 / 空字符串 / 长路径 / brand 类型
+
+### 84.4 §0.1 硬规则守门
+
+- **1 不偏离 SPEC**：§34.4.2 L5.2 + L5.3 卡片预期实现一致（projectKey 来源 + Session 字段契约）
+- **4 不引入解释性注释**：top-file 5 行注释指明来源（§34.4.2 / §84 / ADR-0066）；stub Session 占位各 1 行
+- **5 严格类型**：`ProjectKeyId` brand + `asProjectKeyId` cast 与 §0 contracts 现有 11 个 ID 类型同型
+- **9 不实现 SPEC 外功能**：不写 new cli/UI/boot；不接 Anthropic / Gemini；不动 storage schema（project_key 列 migration 001 已存在）；不动 runtime 装配
+- **10 实证生效**：`pnpm verify` EXIT=0（biome + typecheck + test 三件套）—— 反向实证：Windows path.resolve 把 `/foo` 解释为盘符根（mockPlatform 后才能跑 POSIX 语义测试）
+
+### 84.5 §3.2 行为偏离登记
+
+**最小**：`Session.projectKey` 新字段是「**派生 + 持久化**」——既有 storage.project_key 列（migration 001）已存 brand-less string；本卡把派生逻辑从 caller 移到 kernel，caller 写入前必须调 `deriveProjectKeyId()`。回读时 `rowToSession()` 用 `asProjectKeyId()` 还原品牌——纯字符串层面完全兼容。
+
+### 84.6 §19 任务卡对应
+
+- §34.4.2 Phase 4 P0 余项 **L5.2 + L5.3** 卡片首次勾选
+- §34.4.2 L5.4（RuntimePool 多 session 并行）前置已就位——`deriveProjectKeyId` + Session.projectKey 是 L5.4 多 session 索引隔离的基础
+
+### 84.7 与 §34.4.2 其它卡关系
+
+- **L5.1**（v1.73）writeFileReadTracker LRU —— 同 Phase 4 P0 档；本卡是其后续
+- **L5.4** 多 RuntimeHandle 并行 —— L5.2 的 projectKey 派生是 L5.4 多 session 索引隔离的基础
+- **L1.6** activeSkill 数据源 —— 本卡 Session.activeSkill 字段已就位；L1.6 续卡只需在 run 内临时激活后写入 SQLite（无 schema 变更）
+
+### 84.8 门禁实测（commit 后基线）
+
+```
+biome ci .     exit 0 / 0 errors / 0 warnings
+typecheck      15 workspace 0 错（含新增 eval 包）
+check:boundaries  0 违规
+ci:guard       ✓
+vitest         2283 passed | 20 skipped | 2 todo (2305)
+```
+
+### 84.9 §0.5 DoD 收敛
+
+- [x] typecheck 15 workspace 0 错
+- [x] biome ci 0 warning
+- [x] vitest 158 files / 2283 passed
+- [x] ADR-0066 写完
+- [x] SPEC v1.74 头部 + §21.4 变更行
+- [x] PROGRESS §84 流水
+- [x] §0.1 硬规则 9 全过（最小面）
+- [x] §0.1 硬规则 10 实证（pnpm verify + 反向实证）
+
+### 84.10 后续（按 ROI 等用户选择）
+
+1. **(A 高) §34.4.2 Phase 4**：L5.4 多 RuntimeHandle 并行（5h P1；调本卡 `deriveProjectKeyId` 给每个 session 派生独立 vector index）
+2. **(B 中) §34.4.2 Phase 4**：L2.4 并行 tool_calls 串行化（1h P1；与 L5.4 一起做）
+3. **(B 中) §34.4.1 Phase 3 余项**：L1.6 activeSkill 来源（3h P2；本卡 Session.activeSkill 字段已就位，写入路径是 L1.6 唯一新工作）
+4. **(C 低) ADR-0037 启动**：Phase 4 详细路径独立 ADR
+5. **(D 极低) §34.4.3 Phase 5**：M6-01 electron-builder + M6-04 三平台二进制
+
+详见 [ADR-0066](adr/0066-v1-74-l5-2-l5-3-project-key-and-session-fields.md) + SPEC v1.74 + 本 §84。

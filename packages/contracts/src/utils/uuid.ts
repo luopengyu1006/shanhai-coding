@@ -7,6 +7,7 @@ import type {
   MessageId,
   PluginId,
   ProfileId,
+  ProjectKeyId,
   ProviderId,
   RunId,
   SessionId,
@@ -49,6 +50,9 @@ export function asProfileId(value: string): ProfileId {
 }
 export function asPluginId(value: string): PluginId {
   return value as PluginId;
+}
+export function asProjectKeyId(value: string): ProjectKeyId {
+  return value as ProjectKeyId;
 }
 
 export function newSessionId(): SessionId {

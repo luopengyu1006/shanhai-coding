@@ -1,4 +1,5 @@
-import { asProviderId, asSessionId } from '@shanhai/contracts';
+import type { ProjectKeyId } from '@shanhai/contracts';
+import { asProjectKeyId, asProviderId, asSessionId } from '@shanhai/contracts';
 import { describe, expect, it } from 'vitest';
 import { closeDb, openDb } from './../db/connection.ts';
 import { runMigrations } from './../db/migration-runner.ts';
@@ -31,14 +32,14 @@ function mkSession(
   id: string,
   opts: {
     title?: string;
-    projectKey?: string;
+    projectKey?: ProjectKeyId;
     parentSessionId?: ReturnType<typeof asSessionId> | null;
   } = {},
 ) {
   repo.create({
     id: asSessionId(id),
     workspaceRoot: '/tmp',
-    projectKey: opts.projectKey ?? 'default',
+    projectKey: opts.projectKey ?? asProjectKeyId('default'),
     profileId: asProviderId('default'),
     budget: BUDGET,
     ...(opts.title ? { title: opts.title } : {}),
@@ -79,9 +80,9 @@ describe('SessionRepository — M5-09 history methods', () => {
     it('filters by projectKey', () => {
       const { db, repo } = setup();
       try {
-        mkSession(repo, 's1', { projectKey: 'A' });
-        mkSession(repo, 's2', { projectKey: 'B' });
-        const list = repo.listSummaries({ projectKey: 'A' });
+        mkSession(repo, 's1', { projectKey: asProjectKeyId('A') });
+        mkSession(repo, 's2', { projectKey: asProjectKeyId('B') });
+        const list = repo.listSummaries({ projectKey: asProjectKeyId('A') });
         expect(list.map((s) => s.id)).toEqual(['s1']);
       } finally {
         closeDb(db);
@@ -122,7 +123,7 @@ describe('SessionRepository — M5-09 history methods', () => {
         expect(s).toMatchObject({
           id: 's1',
           title: 'x',
-          projectKey: 'default',
+          projectKey: asProjectKeyId('default'),
           status: 'idle',
           tags: [],
           parentSessionId: null,

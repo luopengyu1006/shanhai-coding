@@ -11,7 +11,7 @@
 
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
-import { asProviderId, asSessionId, EMPTY_RUN_USAGE } from '@shanhai/contracts';
+import { asProjectKeyId, asProviderId, asSessionId, EMPTY_RUN_USAGE } from '@shanhai/contracts';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { type CrashReport, captureRuntimeCrash } from './crash-capture.ts';
 import type { RuntimeHandle } from './runtime-bootstrap.ts';
@@ -45,7 +45,7 @@ function createRunningSession(rt: RuntimeHandle): string {
   rt.sessionRepo.create({
     id: sid,
     workspaceRoot: dir,
-    projectKey: 'p',
+    projectKey: asProjectKeyId('p'),
     profileId: asProviderId('default'),
     budget: {
       maxTokensPerRun: null,
@@ -120,7 +120,7 @@ describe('CrashCapture — §19 M5-06', () => {
     rt?.sessionRepo.create({
       id: sidAwaiting,
       workspaceRoot: dir,
-      projectKey: 'p',
+      projectKey: asProjectKeyId('p'),
       profileId: asProviderId('default'),
       budget: {
         maxTokensPerRun: null,

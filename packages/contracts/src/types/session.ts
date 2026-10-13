@@ -1,5 +1,5 @@
 import type { BudgetAction } from './context.ts';
-import type { IsoTimestamp, SessionId, TokenCount, Usd } from './ids.ts';
+import type { IsoTimestamp, ProjectKeyId, SessionId, TokenCount, Usd } from './ids.ts';
 import type { RunUsage } from './run.ts';
 
 export type SessionStatus =
@@ -26,6 +26,15 @@ export interface Session {
   title: string;
   workspaceRoot: string;
   profileId: string;
+  // [PROGRESS §84] / ADR-0066 / §34.4.2 L5.2 — projectKeyId 字段
+  //   workspaceRoot 哈希归一化后 16 字符 hex（与 vector / semantic / snapshot
+  //   的 projectKey 字段同语义；storage.project_key 列在 migration 001 已存在）
+  projectKey: ProjectKeyId;
+  // [PROGRESS §84] / ADR-0066 / §34.4.2 L5.3 — activeSkill 数据源（v1.61
+  //   SkillClassifier 已实现；本字段在 session 粒度持久化分类结果）
+  //   §0.1 硬规则 9：v1 仅占位 null（v1.61 SkillClassifier 在 run 内临时激活，
+  //   session 级 activeSkill 由 L1.6 续卡补完）
+  activeSkill: string | null;
   status: SessionStatus;
   parentSessionId: SessionId | null;
   createdAt: IsoTimestamp;
@@ -53,7 +62,11 @@ export interface RecoveryPoint {
   suggestedAction: RecoveryAction;
 }
 
+// [PROGRESS §84] / ADR-0066 / §34.4.2 L5.2 — ProjectKey 完整契约
+//   id 是从 workspaceRoot + profileId 派生的稳定 hash（跨进程 / 跨 OS 一致）
+//   §0.1 硬规则 9：保留原 workspaceRoot / profileId 字段（向后兼容）
 export interface ProjectKey {
+  id: ProjectKeyId;
   workspaceRoot: string;
   profileId: string;
 }

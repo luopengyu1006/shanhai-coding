@@ -1,4 +1,4 @@
-import { asProviderId, asSessionId } from '@shanhai/contracts';
+import { asProjectKeyId, asProviderId, asSessionId } from '@shanhai/contracts';
 import { MockProvider } from '@shanhai/providers';
 import { closeDb, EventStore, openDb, runMigrations, SessionRepository } from '@shanhai/storage';
 import { TracerImpl } from '@shanhai/telemetry';
@@ -19,7 +19,7 @@ describe('Orchestrator main loop', () => {
     sessionRepo.create({
       id: sessionId,
       workspaceRoot: '/tmp',
-      projectKey: 'p',
+      projectKey: asProjectKeyId('p'),
       profileId: asProviderId('default'),
       budget: {
         maxTokensPerRun: null,
@@ -322,7 +322,7 @@ describe('Orchestrator multi-turn LLM-tool message log (J-2 / ADR-0033 L2.1 / L2
     sessionRepo.create({
       id: sessionId,
       workspaceRoot: '/tmp',
-      projectKey: 'p',
+      projectKey: asProjectKeyId('p'),
       profileId: asProviderId('default'),
       budget: {
         maxTokensPerRun: null,
@@ -513,7 +513,7 @@ describe('Orchestrator context overflow protection (J-3 / ADR-0033 L3.1 / L3.2 /
     sessionRepo.create({
       id: sessionId,
       workspaceRoot: '/tmp',
-      projectKey: 'p',
+      projectKey: asProjectKeyId('p'),
       profileId: asProviderId('default'),
       budget: {
         maxTokensPerRun: null,
@@ -872,7 +872,7 @@ describe('Orchestrator cacheControl (J-4 / ADR-0033 L2.7)', () => {
     sessionRepo.create({
       id: sessionId,
       workspaceRoot: '/tmp',
-      projectKey: 'p',
+      projectKey: asProjectKeyId('p'),
       profileId: asProviderId('default'),
       budget: {
         maxTokensPerRun: null,
@@ -959,7 +959,7 @@ describe('Orchestrator §19 M5-19 cost cap (J-2.9 / L2.9)', () => {
     repo.create({
       id: sessionIdCap,
       workspaceRoot: '/tmp',
-      projectKey: 'p',
+      projectKey: asProjectKeyId('p'),
       profileId: asProviderId('default'),
       budget: {
         maxTokensPerRun: null,

@@ -13,6 +13,7 @@ import type {
   MessageId,
   ModelRole,
   OrchestratorState,
+  ProjectKeyId,
   ReflectContext,
   RoleUsage,
   RunHandle,
@@ -669,6 +670,10 @@ export class Orchestrator {
   //   Step 5（fail）；Step 2/3/4 留给 L3.4 candidate [PROGRESS §82.6 §3]，
   //   运行时 maxRetries=1（settings panel 与 §6.6 默认语义对齐 — 一次 heal
   //   重试；不达 bail out）。
+  // biome-ignore lint/correctness/noUnusedFunctionParameters: L3.4 §3.4 candidate
+  //   —— L3.3 真接阶段先接受 overflow 入参以备 L3.4 candidate 注入 self-heal 上下文
+  //   （httpStatus + providerMessage 给 step1 externalize 提供「是真 overflow 还是
+  //   其它 4xx 的」语义；当前 Step 1 sandbox 退化路径未消费，故 biome warning）
   private async maybeHealOverflow(
     sessionId: SessionId,
     runId: RunId,
@@ -839,6 +844,10 @@ export class Orchestrator {
       title: 'stub-session',
       workspaceRoot: '',
       profileId: 'default',
+      // [PROGRESS §84] / ADR-0066 — stub session 的 projectKey 仅占位
+      //   本函数仅在 L0.2 stub 阶段被调；L0.4+ 注入真 session 时不再走此路径
+      projectKey: '' as ProjectKeyId,
+      activeSkill: null,
       status: 'idle' as Session['status'],
       parentSessionId: null,
       createdAt: now,

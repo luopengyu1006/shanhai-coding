@@ -1,5 +1,5 @@
 import type { SessionEvent } from '@shanhai/contracts';
-import { asProviderId, asRunId, asSessionId } from '@shanhai/contracts';
+import { asProjectKeyId, asProviderId, asRunId, asSessionId } from '@shanhai/contracts';
 import { describe, expect, it } from 'vitest';
 import { closeDb, openDb } from './../db/connection.ts';
 import { runMigrations } from './../db/migration-runner.ts';
@@ -16,7 +16,7 @@ describe('EventStore', () => {
     sessionRepo.create({
       id: sid,
       workspaceRoot: '/tmp',
-      projectKey: 'p',
+      projectKey: asProjectKeyId('p'),
       profileId: asProviderId('default'),
       budget: {
         maxTokensPerRun: null,
