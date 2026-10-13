@@ -778,3 +778,128 @@
   text-align: center;
 }
 
+/* ============================================================================
+ * 阶段 A.10 — preview 入口
+ * dev 模式下 ?preview=<Name> 路由到 PreviewHost 的样式。
+ * 独立子 shell（不与 .zh-app 三栏冲突），包含左导航 + 右主区。
+ * ========================================================================== */
+.zh-preview-host {
+  display: grid;
+  grid-template-columns: 220px 1fr;
+  min-height: 100vh;
+  background: var(--zh-bg);
+  color: var(--zh-ink);
+}
+.zh-preview-nav {
+  border-right: 1px solid var(--zh-ink-dim);
+  background: var(--zh-bg-elevated);
+  display: flex;
+  flex-direction: column;
+  position: sticky;
+  top: 0;
+  height: 100vh;
+  overflow-y: auto;
+}
+.zh-preview-nav-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: var(--zh-s-3) var(--zh-s-4);
+  border-bottom: 1px solid var(--zh-ink-dim);
+}
+.zh-preview-nav-title {
+  font-family: var(--zh-font-serif);
+  font-size: 12px;
+  letter-spacing: 0.2em;
+  text-transform: uppercase;
+  color: var(--zh-vermilion);
+}
+.zh-preview-nav-home {
+  font-size: 11px;
+  color: var(--zh-ink-mute);
+  text-decoration: none;
+}
+.zh-preview-nav-home:hover {
+  color: var(--zh-ink);
+}
+.zh-preview-nav ul {
+  list-style: none;
+  margin: 0;
+  padding: var(--zh-s-2) 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.zh-preview-nav-link {
+  display: block;
+  padding: 4px var(--zh-s-4);
+  font-size: 12px;
+  color: var(--zh-ink-soft);
+  text-decoration: none;
+  border-left: 2px solid transparent;
+  transition: all var(--zh-motion-fast) var(--zh-ease);
+}
+.zh-preview-nav-link:hover {
+  background: var(--zh-bg-raised);
+  color: var(--zh-ink);
+}
+.zh-preview-nav-link[data-active="true"] {
+  background: var(--zh-vermilion-soft);
+  color: var(--zh-vermilion);
+  border-left-color: var(--zh-vermilion);
+}
+.zh-preview-main {
+  padding: var(--zh-s-6);
+  overflow-y: auto;
+  max-width: 100%;
+}
+.zh-preview-title {
+  font-family: var(--zh-font-serif);
+  font-size: 18px;
+  color: var(--zh-vermilion);
+  letter-spacing: 0.1em;
+  margin: 0 0 var(--zh-s-4);
+  padding-bottom: var(--zh-s-3);
+  border-bottom: 1px solid var(--zh-ink-dim);
+}
+.zh-preview-stage {
+  background: var(--zh-bg-elevated);
+  border: 1px solid var(--zh-ink-dim);
+  border-radius: var(--zh-r-2);
+  padding: var(--zh-s-4);
+}
+.zh-preview-grid {
+  list-style: none;
+  margin: var(--zh-s-4) 0 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: var(--zh-s-2);
+}
+.zh-preview-card {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: var(--zh-s-3);
+  background: var(--zh-bg-elevated);
+  border: 1px solid var(--zh-ink-dim);
+  border-radius: var(--zh-r-2);
+  text-decoration: none;
+  color: var(--zh-ink);
+  transition: all var(--zh-motion-fast) var(--zh-ease);
+}
+.zh-preview-card:hover {
+  border-color: var(--zh-vermilion);
+  color: var(--zh-vermilion);
+}
+.zh-preview-card-name {
+  font-size: 13px;
+  font-family: var(--zh-font-serif);
+  letter-spacing: 0.04em;
+}
+.zh-preview-card-id {
+  font-size: 10px;
+  color: var(--zh-ink-mute);
+  font-family: var(--zh-font-mono);
+}
+

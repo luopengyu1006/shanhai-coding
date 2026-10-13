@@ -15,6 +15,7 @@ import { createRoot } from 'react-dom/client';
 import { App, type AppProps, type YoloRiskItem } from './main.tsx';
 import { AppProvider } from './hooks/index.ts';
 import { DensityBridge } from './lib/density-bridge.tsx';
+import { PreviewHost } from './previews/PreviewHost.tsx';
 import './styles.css';
 
 // SPEC §14.1：seed 三个会话，便于左栏可见。
@@ -380,10 +381,17 @@ if (!container) {
   throw new Error('shanhai renderer: #root not found in index.html');
 }
 
-createRoot(container).render(
+// 阶段 A.10：dev 模式下 ?preview=<Name> 路由到 PreviewHost
+const isPreview = import.meta.env.DEV && new URLSearchParams(window.location.search).has('preview');
+
+const root = isPreview ? (
+  <PreviewHost />
+) : (
   <AppProvider seed={SEED_PROPS}>
     <DensityBridge>
       <App {...SEED_PROPS} />
     </DensityBridge>
-  </AppProvider>,
+  </AppProvider>
 );
+
+createRoot(container).render(root);
