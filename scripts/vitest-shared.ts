@@ -19,10 +19,15 @@ const aliasEntries: Array<{ find: string; replacement: string }> = [
   ['@shanhai/cli', resolve(repoRoot, 'packages/cli/src/index.ts')],
 ].map(([find, replacement]) => ({ find, replacement }));
 
-export function sharedTestConfig(): Pick<UserConfig, 'resolve'> {
+export function sharedTestConfig(): Pick<UserConfig, 'resolve' | 'cacheDir'> {
   return {
     resolve: {
       alias: aliasEntries,
     },
+    // §P1-E：vitest fsModuleCache — 把 node_modules transform 结果缓存到 .vitest-cache
+    //   （renderer + tools-builtin + kernel 单测 transform 时间从 ~12s 降到 ~6s）
+    //   CI 上建议在 worktree 内放（任务完成后清掉）；
+    //   本地开发友好：gitignored（§0.4 + ADR-0008 line-endings 同款 .gitignore 规则）。
+    cacheDir: `${repoRoot}/node_modules/.vite-cache`,
   };
 }

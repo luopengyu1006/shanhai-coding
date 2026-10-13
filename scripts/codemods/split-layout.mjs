@@ -1,14 +1,14 @@
-// 一次性脚本：把 src/app/layout.tsx 按组件抽取到 src/components/ 子目录
-// 自动探测每个 export 块（interface/const/function）的闭合 `}`，避免手算 to 行号
-// 用法：node scripts/split-layout.mjs
+// §P1-E：一次性 codemod（阶段 A.4 已执行，本脚本不再运行）
+//   - 路径：scripts/codemods/split-layout.mjs（原 apps/renderer/scripts/）
+//   - 仍按 git history 找 layout.tsx（A.4 当时拆出前的版本）；caller 自己改 root 即可
+//   - 用法：node scripts/codemods/split-layout.mjs
 import { execSync } from 'node:child_process';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const here = dirname(fileURLToPath(import.meta.url));
-const root = resolve(here, '..');
-const repoRoot = resolve(root, '../..');
+const repoRoot = resolve(here, '../..');
 const rel = 'apps/renderer/src/app/layout.tsx';
 
 const buf = execSync(`git -C "${repoRoot}" show HEAD:${rel}`);

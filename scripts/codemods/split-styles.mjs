@@ -1,6 +1,7 @@
-// 一次性脚本：把 apps/renderer/src/styles.css 按行号切分为多个子文件
-// 按字节 offset 切，规避行尾差异；输出统一为 LF。
-// 用法：node apps/renderer/scripts/split-styles.mjs
+// §P1-E：一次性 codemod（阶段 A.4 已执行，本脚本不再运行）
+//   - 路径：scripts/codemods/split-styles.mjs（原 apps/renderer/scripts/）
+//   - 仍按 git history 找 styles.css（A.4 当时拆出前的版本）
+//   - 用法：node scripts/codemods/split-styles.mjs
 
 import { execSync } from 'node:child_process';
 import { writeFileSync } from 'node:fs';
@@ -8,8 +9,7 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const here = dirname(fileURLToPath(import.meta.url));
-const root = resolve(here, '..'); // apps/renderer
-const repoRoot = resolve(root, '../..');
+const repoRoot = resolve(here, '../..');
 const relPath = 'apps/renderer/src/styles.css';
 
 // 从 git HEAD 读原始 bytes（可能含 CRLF），然后做行尾规范化得到我们自己的行号体系
