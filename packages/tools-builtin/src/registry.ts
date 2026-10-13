@@ -44,7 +44,7 @@ import {
 } from './terminal-tools.ts';
 
 // fs-tools 未被包根 index.ts 直接 export *，写前必读追踪器只能经此转出。
-export { getReadTracker, markRead } from './fs-tools.ts';
+export { clearReadTracker, getReadTracker, getReadTrackerSize, markRead } from './fs-tools.ts';
 
 // 包装器：通过 Proxy 在保留原 tool 全部字段的同时补一个 .run(input, ctx) 方法。
 //   Tool 接口要求 run 必填（contracts/src/types/tool.ts）；本包装层确保所有

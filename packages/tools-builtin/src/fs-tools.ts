@@ -96,15 +96,62 @@ export const readFileTool: Tool<ReadFileInput, ReadFileOutput> = {
   },
 };
 
-const writeFileReadTracker = new Map<string, Set<string>>();
+// [PROGRESS §83] / ADR-0065 / §34.4.2 L5.1：writeFileReadTracker 改 LRU + 显式
+//   session cleanup（消除 OOM 风险）。原实现是模块级 Map<sessionId, Set<path>>，
+//   session 关闭后 entry 永驻内存；多 session 长跑时 Map 单调增长直至 OOM。
+//   改造：
+//   ①每 entry 维护 `lastAccess: number`（ms）；markRead 时刷新。
+//   ②entries 数量超过 MAX_TRACKER_ENTRIES（默认 1024）时按 lastAccess 升序
+//     淘汰最旧的 25% —— LRU 策略保守（不全清，保留 75% 命中率高的 session）。
+//   ③提供 clearReadTracker(sessionId) 显式清理入口；runtime 在 session 关闭
+//     时调（§34.4.2 L5.4 多 session 并行 + RuntimePool 退出 hook 是 caller）。
+//   ④不改 runtime 装配链（保留原 module-scope Map 形态，最小面）—— §0.1 硬规则 9。
+interface TrackerEntry {
+  paths: Set<string>;
+  lastAccess: number;
+}
+
+const MAX_TRACKER_ENTRIES = 1024;
+const TRACKER_EVICT_RATIO = 0.25;
+const writeFileReadTracker = new Map<string, TrackerEntry>();
 
 export function markRead(sessionId: string, path: string): void {
-  let set = writeFileReadTracker.get(sessionId);
-  if (!set) {
-    set = new Set();
-    writeFileReadTracker.set(sessionId, set);
+  const now = Date.now();
+  let entry = writeFileReadTracker.get(sessionId);
+  if (!entry) {
+    // 容量上限：超过 MAX_TRACKER_ENTRIES 触发 LRU 淘汰（最旧 25%）
+    if (writeFileReadTracker.size >= MAX_TRACKER_ENTRIES) {
+      evictOldestEntries();
+    }
+    entry = { paths: new Set<string>(), lastAccess: now };
+    writeFileReadTracker.set(sessionId, entry);
+  } else {
+    entry.lastAccess = now;
   }
-  set.add(path);
+  entry.paths.add(path);
+}
+
+function evictOldestEntries(): void {
+  // 按 lastAccess 升序排列，淘汰最旧 25%。§0.1 硬规则 9：保守策略
+  //   —— 保留 75%（命中率高的 session），不全清（§6 不静默退化）。
+  const evictCount = Math.max(1, Math.floor(writeFileReadTracker.size * TRACKER_EVICT_RATIO));
+  const sorted = [...writeFileReadTracker.entries()].sort(
+    (a, b) => (a[1].lastAccess ?? 0) - (b[1].lastAccess ?? 0),
+  );
+  for (let i = 0; i < evictCount && i < sorted.length; i += 1) {
+    const key = sorted[i]?.[0];
+    if (key !== undefined) writeFileReadTracker.delete(key);
+  }
+}
+
+export function clearReadTracker(sessionId: string): boolean {
+  // §34.4.2 L5.4：runtime 在 session 关闭时调本 API 显式清理。
+  //   返回 boolean 提示 caller 是否有 entry（便于 §0.1 硬规则 10 实证）。
+  return writeFileReadTracker.delete(sessionId);
+}
+
+export function getReadTrackerSize(): number {
+  return writeFileReadTracker.size;
 }
 
 export const writeFileTool: Tool<WriteFileInput, WriteFileOutput> = {
@@ -140,7 +187,7 @@ export const writeFileTool: Tool<WriteFileInput, WriteFileOutput> = {
     const abs = isAbsolute(input.path) ? input.path : resolve(ctx.workspaceRoot, input.path);
     if (existsSync(abs)) {
       const reads = writeFileReadTracker.get(ctx.sessionId);
-      if (!reads?.has(abs)) {
+      if (!reads?.paths.has(abs)) {
         return err(new ToolExecutionError({ message: `read_file must be called first: ${abs}` }));
       }
     }
@@ -587,7 +634,7 @@ function mkdirSyncSafe(p: string): void {
   if (dir && !existsSync(dir)) mkdirSync(dir, { recursive: true });
 }
 
-export function getReadTracker(): Map<string, Set<string>> {
+export function getReadTracker(): Map<string, TrackerEntry> {
   return writeFileReadTracker;
 }
 

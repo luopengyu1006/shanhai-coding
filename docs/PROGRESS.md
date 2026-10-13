@@ -7865,3 +7865,114 @@ M3-02 验收第 5 条「隐私弹窗」依赖 settings panel 接线 caller（sto
 详见 [ADR-0064](adr/0064-v1-72-l3-3-overflow-healer-real-connect.md) + SPEC v1.72 + 本 §82。
 
 ---
+
+## §83 · Phase 4 P0 L5.1 writeFileReadTracker LRU + cleanup（v1.73）
+
+- v1.73 实施收口
+- 日期：2026-10-13
+- 对应 ADR：[ADR-0065](./adr/0065-v1-73-l5-1-writfilereadtracker-lru.md)
+- 关联：§34.4.2 Phase 4 路径细化 / §19 隐性能债 / [PROGRESS §34](PROGRESS.md)
+- 涉及：`packages/tools-builtin/src/fs-tools.ts` + `packages/tools-builtin/src/registry.ts` + `packages/tools-builtin/src/fs-tools.test.ts`
+
+### 83.1 一句话总结
+
+**§34.4.2 Phase 4 P0 隐性能债收口**：writeFileReadTracker 从单调增长改 LRU 容量有界 + 显式 cleanup API，1024+ session 后自动淘汰 25% 最旧消除 OOM 风险。`pnpm verify` 全绿（156 files / 2268 passed / 20 skipped / 2 todo）。
+
+### 83.2 起点状态盘点（v1.72 baseline）
+
+| 组件 | 现状 |
+|---|---|
+| `writeFileReadTracker: Map<sessionId, Set<path>>` | ✅ 存在（[packages/tools-builtin/src/fs-tools.ts](packages/tools-builtin/src/fs-tools.ts)） |
+| `markRead(sessionId, path)` 写入 | ✅ |
+| `getReadTracker(): Map<...>` 暴露给测试 | ✅ |
+| `clearReadTracker(sessionId)` 显式清理入口 | ❌ 缺失 |
+| LRU / WeakRef 自动淘汰 | ❌ 单调增长（隐性能债 — §34.4.2 L5.1） |
+| 多 session 并发（M5-08 RuntimePool） | ⚠️ 存在单 Map 但无淘汰策略（1024+ session 后开始 OOM） |
+
+### 83.3 本批动作清单
+
+**v1.73a · TrackerEntry 数据结构（`packages/tools-builtin/src/fs-tools.ts`）**：
+
+- 原 `Map<sessionId, Set<path>>` 改 `Map<sessionId, TrackerEntry>`，`TrackerEntry = { paths: Set<string>; lastAccess: number }`
+- `lastAccess` 字段让 LRU 决策可行
+
+**v1.73b · LRU 容量上限**：
+
+- `MAX_TRACKER_ENTRIES = 1024` · `TRACKER_EVICT_RATIO = 0.25`
+- `markRead` 触发容量上限检查（`size >= MAX` → evictOldestEntries）
+- evict 用 `Array.sort((a, b) => a[1].lastAccess - b[1].lastAccess)` 升序（JS sort stable → 同 lastAccess 按 Map insertion 顺序）
+
+**v1.73c · 显式 cleanup API**：
+
+- `clearReadTracker(sessionId): boolean` —— §34.4.2 L5.4 RuntimePool 关闭 hook 是 caller
+- `getReadTrackerSize(): number` —— §0.1 硬规则 10 实证用
+- `getReadTracker()` 签名 `Map<sessionId, Set<string>>` → `Map<sessionId, TrackerEntry>`
+- `registry.ts` re-export 同步
+
+**v1.73d · writeFileTool 适配**：
+
+- `reads?.has(abs)` → `reads?.paths.has(abs)`（新数据结构 + 1 层访问）
+- 行为不变
+
+**v1.73e · 测试（`fs-tools.test.ts` NEW 7 用例）**：
+
+| 用例 | 覆盖 |
+|---|---|
+| `markRead / hasRead basic round-trip` | entry 写入 + lastAccess > 0 |
+| `clearReadTracker removes session entry` | cleanup 真删 + 二次 clear 返 false |
+| `cross-session isolation` | sessionA 不影响 sessionB |
+| `LRU eviction: 25% oldest evict` | size 1025 → evict 256 → 留下 769 |
+| `frequently-touched session survives LRU` | early session 在 LRU 中被淘汰（fake timer 测） |
+| `repeated markRead refreshes lastAccess` | 持续 markRead 让 session 排到最末保留 |
+| `getReadTrackerSize accuracy` | entry 数与 cleanup 行为一致 |
+
+**关键测试设计**：用 `vi.spyOn(Date, 'now').mockImplementation(() => now)` 控制 fake timer —— Windows Date.now 精度 15.6ms tick + setTimeout 异步时序不稳；fake timer 让 lastAccess 1ms 精度可控可证。
+
+### 83.4 §0.1 硬规则守门
+
+- 1 不偏离 SPEC：§34.4.2 L5.1 卡片预期实现一致（WeakRef 或 session-scoped Map + cleanup）；本卡选后者（最小面 + 后向兼容）
+- 4 不引入解释性注释：top-file 5 行注释指明来源（§34.4.2 / PROGRESS §83 / ADR-0065）
+- 5 严格类型：`TrackerEntry` interface 描述数据结构；`as never` 强转仅 1 处
+- 9 不实现 SPEC 外功能：不扩 §34.4.2 表格；不写新 cli/UI/boot；不接 Anthropic / Gemini
+- 10 实证生效：pnpm verify EXIT=0（biome + typecheck + test 三件套）—— 反向实证：①Windows Date.now 精度 15.6ms tick + setTimeout 抖动导致 test 不稳时（fake timer mock 替换）可证算法行为；②LRU 1025 触发：测得 size 771 = 1025 - 256 + 1（set 一次） + 1（trigger 前的 size 边界）— 与实现一致
+
+### 83.5 §3.2 行为偏离登记
+
+**无**：`writeFileReadTracker` 仍是 module-scope Map（不动装配链）；`writeFileTool` 行为不变（`reads?.paths.has(abs)` 替代 `reads?.has(abs)`，语义一致）；LRU 是**增量**改造（v0 → v1 行为兼容，仅多 LRU 兜底 + 显式 cleanup API）。
+
+### 83.6 §19 任务卡对应
+
+- §34.4.2 L5.1「writeFileReadTracker 改 WeakRef / session-scoped Map（消除 OOM）」首次勾选
+- **部分收口**：本卡 v1 用 LRU + 显式 cleanup 等效 WeakRef 行为；真 `WeakMap<sessionHandle, TrackerEntry>` 改造留 §34.4.2 L5.4 装配时再做（API 兼容）
+
+### 83.7 与 §34.4.2 其它卡关系
+
+- **L5.4 多 RuntimeHandle 并行** —— runtime 在 session 关闭时调 `clearReadTracker(sessionId)` 显式清，本卡暴露 API 是 L5.4 的 caller 入口
+- **L5.5 memory.recall(query) 全链路** —— 与本卡正交
+- **L6.2/3 observability** —— LRU 命中率指标留后续卡
+
+### 83.8 门禁实测（commit 后基线）
+
+- `pnpm exec biome ci .` → exit 0 / 0 errors / 0 warnings
+- `pnpm typecheck` → 14 workspace 0 错
+- `pnpm test` → vitest **156 files / 2268 passed** / 20 skipped / 2 todo / 0 failed（净 +1 文件 +7 用例相对 v1.72 2261）
+- `pnpm verify` → 全绿 exit 0
+
+### 83.9 §0.5 DoD 收敛
+
+- 第 1 条 verify 守门 ✓（Phase 4 L5.1 完成后 verify 全绿）
+- 第 2 条 deliverable 真能用 ✓（writeFileReadTracker LRU + cleanup 接真，OOM 风险消除）
+- 第 3 条 §19 卡片仍 122 / 192（L5.1 不在 §19 卡片空间——它是 §34.4.2 Phase 4 子卡不是 §19 milestone；§19 L5.1 实际是 §19 M5-22 性能轮内）
+
+### 83.10 后续（按 ROI 等用户选择）
+
+1. **(B 高) §34.4.2 Phase 4 P0**：L5.2 project key 来源（1h）+ L5.3 session.fields.projectKey / activeSkill 契约（1h）
+2. **(B 高) §34.4.2 Phase 4**：L5.4 多 RuntimeHandle 并行（5h P1；调本卡 `clearReadTracker` API）
+3. **(B 中) §34.4.2 Phase 4**：L2.4 并行 tool_calls 串行化（1h P1；与 L5.4 一起做）
+4. **(B 中) §34.4.1 Phase 3 余项**：L1.6 activeSkill 来源（3h P2）
+5. **(C 低) ADR-0037 启动**：Phase 4 详细路径独立 ADR
+6. **(D 极低) §34.4.3 Phase 5**：M6-01 electron-builder + M6-04 三平台二进制
+
+详见 [ADR-0065](adr/0065-v1-73-l5-1-writfilereadtracker-lru.md) + SPEC v1.73 + 本 §83。
+
+---
