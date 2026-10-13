@@ -3718,23 +3718,195 @@ apps/renderer/src/
 
 ### 14.3 状态管理
 
-> **v1.82 修订**（[ADR-0080](docs/adr/0080-v1-82-c-plus-8-domain-store-and-e2e-pipeline.md)）：原 §14.3 写的是「TanStack Query + AgentEventStore + Zustand」三件套，但 v1.82 §C+ 阶段已切换到「vanilla observer + 8 域 domain store」统一范式。本节改写如下。
+> **v1.82 改写**（[ADR-0080](docs/adr/0080-v1-82-c-plus-8-domain-store-and-e2e-pipeline.md) / [ADR-0082](docs/adr/0082-v1-82-p1-panel-hook-pattern-and-extraction.md) / [ADR-0083](docs/adr/0083-v1-82-p1-e-engineering-vitest-fscache-and-codemods.md)）：原 §14.3 写的是「TanStack Query + AgentEventStore + Zustand」三件套；v1.82 §C+ 阶段已切换到「vanilla observer + 8 域 domain store + selector 投影 + panel hook 范式」统一方案，本节据此完全重写。
 
-- **统一范式**：`createDomainStore<S, A>(reducer, initial): DomainStore<S, A>`（[apps/renderer/src/store/create-domain-store.ts](apps/renderer/src/store/create-domain-store.ts)）；vanilla observer，无外部依赖
-- **8 域独立 store**（每个域一文件 / 一 reducer / 一 React 适配 / 一 hook / 一 selector）：
-  - `session`（streaming event 流；text.delta 累积 + budget 节流 + tool.call 状态机）
-  - `task`（cron / queue 调度；list + upsert + per-task 状态）
-  - `mcp`（8 channel；nested `toolsByServer` keyed Map）
-  - `permission`（5 档 scope 过滤）
-  - `history`（list + search 子域 + archive 标记）
-  - `skills`（5 档 origin 过滤 + activated 状态）
-  - `dashboardV2`（3 档 scope + 4 channel 聚合）
-  - `trace`（spans + runId + 详情子域）
-- **域间合并**：`applyStoreToProps(props, session?, task?, mcp?, permission?, history?, skills?, dashboardV2?, trace?)` —— store 优先，AppProps 作 fallback；store 缺失时优雅退化到 seed props（兼容 §A.5 main.test.tsx 29 个无 Provider 用例）
-- **流式事件接入**：runtime event 通过 `IpcEventEnvelope` → `bridge.onEvent` listener → `store.dispatch`；reducer 内部按 `event.kind` 分发到子 reducer
-- **request-response 接入**：通过 `bridge.invoke(channel, params, requestId)` → Promise<IpcResponseEnvelope>；reducer 收到 result 后 dispatch `list/set` / `upsert` / `setScope` 等批量动作
-- **React 订阅**：`useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot)` —— 与 React 18 并发模式兼容，selector 短路订阅避免全树重渲染
-- **本节硬规则**：禁止把整个事件流放入 React context（避免全树重渲染）；禁止引入 zustand / jotai / immer（保持 vanilla observer 范式的可推理性）
+#### 14.3.1 设计目标与拒绝的方案
+
+- **目标**：renderer 端在 8 个互不耦合的业务域上，提供「store 单一来源 + React 端 useSyncExternalStore 订阅 + selector 派生 + 业务 action 走 caller 注入」的可推理渲染层；事件流高频（每 token 一次 text.delta），需要保证 60fps 渲染不丢帧、reducer 100% 可单测、类型与运行时严格对齐。
+- **拒绝的方案**：
+  - **zustand / jotai** 等三方 store 库：v1.82 跑过 8 个 store，引入 zustand 会增加 200KB+ bundle；vanilla observer < 50 行；store dispatch 跟 reducer 同步执行 → reducer 100% 可单测。
+  - **immer**：reducer 全部用 `{ ...state, ...patches }` 形态，类型推导更稳（strict mode + `exactOptionalPropertyTypes`）；immer 还会让 reducer 失去纯函数可预测性。
+  - **TanStack Query**：渲染层本质是「server state 镜像」，不是「server state 缓存」；queryKey 语义在这里退化成 store action kind，绕一圈没有收益。
+  - **React Context 全树广播事件流**：每 token 一次 text.delta 会让全树重渲染；域 store + useSyncExternalStore 才能精准订阅。
+
+#### 14.3.2 统一范式：`createDomainStore` 工厂
+
+```ts
+// apps/renderer/src/store/create-domain-store.ts
+export type DomainStore<S, A> = {
+  getState: () => S;
+  dispatch: (action: A) => void;
+  subscribe: (cb: () => void) => () => void; // unsub
+};
+
+export function createDomainStore<S, A>(
+  reducer: (state: S, action: A) => S,
+  initial: S,
+): DomainStore<S, A> {
+  let state = initial;
+  const listeners = new Set<() => void>();
+  return {
+    getState: () => state,
+    dispatch: (action) => {
+      const next = reducer(state, action);
+      if (Object.is(next, state)) return; // 短路：reducer 没改 state 不通知
+      state = next;
+      for (const l of listeners) l();
+    },
+    subscribe: (cb) => {
+      listeners.add(cb);
+      return () => listeners.delete(cb);
+    },
+  };
+}
+```
+
+**三件套约束**：每个域一文件 / 一 reducer / 一 React 适配（Context + Provider + useStoreHandle + useXxxStore），结构同型，便于 AI / 新人 onboarding。
+
+#### 14.3.3 8 域总览
+
+| 域 | 文件 | reducer 维度 | React 适配 | hook / selector |
+|---|---|---|---|---|
+| `session` | `session-store.ts` | 4（streaming event 流 + text.delta 累积 + budget 节流 + tool.call 状态机） | `use-session-store.tsx` | `useSession` / `selectSession` |
+| `task` | `task-store.ts` | 7 channel（list / create / pause / resume / cancel / trigger / history） | `use-task-store.tsx` | `useTasks` / `selectTasks` |
+| `mcp` | `mcp-store.ts` | 8 channel（list / upsert / remove / setEnabled / setStatus / setExpanded / setShowAdd / setTools） | `use-mcp-store.tsx` | `useMcp` / `selectMcp` |
+| `permission` | `permission-store.ts` | 3 channel（list / upsert / remove）+ setScope | `use-permission-store.tsx` | `usePermissions` / `selectPermissions` |
+| `history` | `history-store.ts` | 5 channel（list / upsert / remove / setSearch / setArchive） | `use-history-store.tsx` | `useHistory` / `selectHistory` |
+| `skills` | `skills-store.ts` | 3 channel（catalog / setOriginFilter / setActivated） | `use-skills-store.tsx` | `useSkills` / `selectSkills` |
+| `dashboardV2` | `dashboard-v2-store.ts` | 4 channel（scope / byRole / byModel / budget） | `use-dashboard-v2-store.tsx` | `useDashboard` / `selectDashboard` |
+| `trace` | `trace-store.ts` | 2 channel（runId / spans / setSelected / setDetail） | `use-trace-store.tsx` | `useTrace` / `selectTrace` |
+
+合计 36 channel。后续按需新增域时遵循同型：单文件 / 三件套（reducer + Context + hook）/ 投影 selector。
+
+#### 14.3.4 React 适配：Provider + hook + selector 三层
+
+**Context + Provider**：用 React 18 `useContext` + `useRef` 锁定单 store 实例；Provider 缺位时 hook 返 fallback state（兼容 §A.5 main.test.tsx 29 个无 Provider 用例）。
+
+```ts
+// apps/renderer/src/store/use-task-store.tsx（节选）
+const TaskStoreContext = createContext<TaskStore | null>(null);
+
+export function TaskStoreProvider({ children }: { children: ReactNode }) {
+  const ref = useRef<TaskStore | null>(null);
+  if (ref.current === null) ref.current = createTaskStore();
+  return <TaskStoreContext.Provider value={ref.current}>{children}</TaskStoreContext.Provider>;
+}
+
+export function useTaskStoreHandle(): TaskStore | null {
+  return useContext(TaskStoreContext);
+}
+```
+
+**订阅 hook（useSyncExternalStore 范式）**：
+
+```ts
+export function useTaskStore<T>(selector: (state: TaskState) => T): T {
+  const store = useContext(TaskStoreContext);
+  return useSyncExternalStore(
+    (cb) => store?.subscribe(cb) ?? (() => undefined),
+    () => (store ? selector(store.getState()) : selector(initialTaskState)),
+    () => selector(initialTaskState), // SSR snapshot
+  );
+}
+```
+
+`useSyncExternalStore` 与 React 18 并发模式（`useTransition` / `startTransition` / streaming SSR）天然兼容；`getServerSnapshot` 让 SSR 与 hydration 行为一致。
+
+**Selector 投影层**（`apps/renderer/src/hooks/selectors.ts`）：
+
+```ts
+export function selectTasks(p: AppProps, taskStore: TaskState | null = null) {
+  const merged = applyStoreToProps(p, null, taskStore);
+  return {
+    data: { tasks: merged.tasks ?? [], selectedTaskId: merged.selectedTaskId ?? null, ... },
+    busy: merged.taskBusy ?? false,
+    error: merged.taskError ?? null,
+    actions: { onSelect: p.onSelectTask, onOpenWizard: p.onOpenTaskWizard, ... },
+  };
+}
+```
+
+`applyStoreToProps(props, session?, task?, mcp?, permission?, history?, skills?, dashboardV2?, trace?)` 把 store 状态叠加到 AppProps 上（store 优先，AppProps 作 fallback）；8 域可独立传入（典型调用方是 selector 链），store=null 时优雅退化到 seed props（让 main.test.tsx 29 个无 Provider 用例继续工作）。
+
+**Panel hook 范式（ADR-0082）**：6 个 panel 的 `useXxxPanelProps(props: AppProps)` hook 把 selector 输出 reshap 成 panel 自身入参形态（visible / data / actions），由 `<App>` 一行调用即可。范式：
+
+```ts
+export function useTaskPanelProps(props: AppProps) {
+  const ctx = useAppContext();                           // nullable
+  const store = useTaskStoreHandle();                    // nullable
+  const state = useSyncExternalStore(                    // 订阅
+    (cb) => (store ? store.subscribe(cb) : () => undefined),
+    () => (store ? store.getState() : null),
+    () => (store ? store.getState() : null),
+  );
+  const { data, busy, error, actions } = selectTasks(ctx ?? props, state);
+  return { visible: ..., tasks: data.tasks, ..., onSelectTask: actions.onSelect ?? NOOP };
+}
+```
+
+关键不变式：`store=null` 退化到 `selectXxx(props, null)` 走 props 投影；`ctx ?? props` 兜底；panel `visible` 仍由 AppProps action 存在与否推导（向后兼容未挂 store 的 caller）。
+
+#### 14.3.5 IPC 桥接
+
+```
+runtime event → IpcEventEnvelope → bridge.onEvent listener
+                                       │
+                                       ↓
+                                wireStoresToBridge(bridge, { 8 stores })
+                                       │
+              ┌────────┬────────┬────┴────┬────────┬────────┬────────┬────────┐
+              ↓        ↓        ↓         ↓        ↓        ↓        ↓        ↓
+        session  task     mcp      permission history skills  d-boardV2 trace
+```
+
+- `bridge.onEvent((env) => { dispatchRendererEvent(env.event, stores) })` 在 Provider 内部 `useEffect` 一次性注册；unmount 时 unsub
+- `dispatchRendererEvent(ev, stores)` 按 `ev.kind` switch 到 8 store 的 `dispatch`：
+  - `text.delta` / `reasoning.delta` / `tool.call.completed` / `budget.update` / `message.completed` → session store（streaming 累积路径）
+  - `task.list` / `task.create` / ... → task store（request-response 同步路径）
+  - `mcp.server.list` / ... → mcp store
+  - `permission.rules.list` → permission store（带 PermissionRule → PermissionRuleView transform）
+  - `history.list` → history store
+  - `skills.catalog` → skills store
+  - `trace.query` → trace store（runId + spans）
+- main → renderer 路径经 `passthroughSink` / `bufferingSink` / `throttlingSink` 三件套装饰（见 §13），renderer 端只看 envelope 形态
+
+**e2e fixture**（[apps/renderer/src/test-utils/electron-harness.tsx](apps/renderer/src/test-utils/electron-harness.tsx)）：`createHarness()` 一次性构造 8 store + bridge + 虚拟 webContents + 自动桥接，供所有单测复用。
+
+#### 14.3.6 性能护栏
+
+| 工具 | 文件 | 用途 |
+|---|---|---|
+| `throttle(fn, intervalMs, options)` | [apps/renderer/src/lib/throttle.ts](apps/renderer/src/lib/throttle.ts) | text.delta 合并（`merge: (a, b) => ({...b, text: a.text + b.text})`），按 sessionId 分桶（`key: e => e.sessionId`），50ms 窗口 |
+| `useDeepEqualSelector(store, selector, fallback)` | [apps/renderer/src/hooks/useDeepEqualSelector.ts](apps/renderer/src/hooks/useDeepEqualSelector.ts) | 派生值深比较一致时返同引用 → React 跳过 re-render |
+| `vitest fsModuleCache` | [scripts/vitest-shared.ts](scripts/vitest-shared.ts) `cacheDir: node_modules/.vite-cache` | renderer 525 tests 运行 1.33s → 1.21s（~10% 加速） |
+
+#### 14.3.7 硬规则
+
+- **禁止**把整个事件流放入 React context（每 token 一次 text.delta 会让全树重渲染；走 store 订阅）
+- **禁止**引入 zustand / jotai / immer（保持 vanilla observer 范式的可推理性）
+- **禁止**让 selector 派生出 Map / Set / Date（`useDeepEqualSelector` 的 `deepEqual` 仅处理 plain JSON）
+- **禁止**在 panel hook 内 requireAppContext——必须 `ctx ?? props` 兜底（兼容 main.test.tsx 29 个无 Provider 用例）
+- **强制**每个新域走「store / reducer / Context / hook / selector / panel hook」6 件套同型
+- **强制**reducer 是纯函数（dispatch 100% 可单测）
+
+#### 14.3.8 相关 ADR / 文件索引
+
+- [ADR-0080 §C+ 8 域 domain store + e2e pipeline 验证](docs/adr/0080-v1-82-c-plus-8-domain-store-and-e2e-pipeline.md)：范式起源 + 8 域决策表 + e2e 测试覆盖
+- [ADR-0082 panel hook 范式 + 从 main.tsx 解耦到 hooks/panels/](docs/adr/0082-v1-82-p1-panel-hook-pattern-and-extraction.md)：useXxxPanelProps template + 6 个 panel 文件清单
+- [ADR-0083 vitest fsModuleCache + codemods 目录化](docs/adr/0083-v1-82-p1-e-engineering-vitest-fscache-and-codemods.md)：测试加速 + 一次性 codemod 规范
+- 实现入口：[apps/renderer/src/store/create-domain-store.ts](apps/renderer/src/store/create-domain-store.ts)
+- 8 store：[apps/renderer/src/store/{session,task,mcp,permission,history,skills,dashboard-v2,trace}-store.ts](apps/renderer/src/store/)
+- 8 适配：[apps/renderer/src/store/use-{session,task,mcp,permission,history,skills,dashboard-v2,trace}-store.tsx](apps/renderer/src/store/)
+- 8 hook + 8 selector：[apps/renderer/src/hooks/{useTasks,useMcp,...}.ts](apps/renderer/src/hooks/) + [apps/renderer/src/hooks/selectors.ts](apps/renderer/src/hooks/selectors.ts)
+- 6 panel hook：[apps/renderer/src/hooks/panels/use-{task,permission-rules,session-history,trace,skills-catalog,mcp-settings}-panel-props.ts](apps/renderer/src/hooks/panels/)
+- e2e fixture：[apps/renderer/src/test-utils/electron-harness.tsx](apps/renderer/src/test-utils/electron-harness.tsx)
+- 性能：[apps/renderer/src/lib/throttle.ts](apps/renderer/src/lib/throttle.ts) + [apps/renderer/src/hooks/useDeepEqualSelector.ts](apps/renderer/src/hooks/useDeepEqualSelector.ts)
+
+#### 14.3.9 后续卡（不在本节范围）
+
+- §P2：把 fsModuleCache 推广到 desktop / kernel / tools-builtin（如果 test 时间 > 5s）
+- §P2：把 throttle 集成到 entry.tsx（高频 text.delta / reasoning.delta 合并）
+- §P3：PerformanceObserver 接入（`measureUserAgentRun` 关键路径埋点 + 自动化 benchmark）
 
 ### 14.4 视觉反馈闭环流程（D23，规范性）
 
