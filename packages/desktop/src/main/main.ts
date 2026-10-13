@@ -224,6 +224,20 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
     ...(skillsLoader ? { skillsLoader } : {}),
   });
 
+  // §19 M4-04 / ADR-0062：MCP 管理 UI 装配
+  //   1) McpBridge 单例（§9.5 三传输调度）
+  //   2) 启动时读 dataDir/mcp.json，把 enabled servers 全部 connectAll
+  //   3) attachToRegistry 把 MCP tool 注册到 runtime 的 ToolRegistry
+  //   4) 注入到 IpcRouter 让 8 channel handler 可用
+  const { McpBridge, loadMcpConfigAt } = await import('@shanhai/plugins');
+  const mcpBridge = new McpBridge();
+  const mcpConfig = loadMcpConfigAt(opts.dataDir);
+  const mcpEnabled = mcpConfig.servers.filter((s) => s.enabled);
+  if (mcpEnabled.length > 0) {
+    await mcpBridge.connectAll(mcpEnabled);
+    mcpBridge.attachToRegistry(runtime.toolRegistry);
+  }
+
   const ipc = new IpcRouter({
     runtime,
     ...(runtime.pool ? { pool: runtime.pool } : {}),
@@ -239,7 +253,8 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
     ...(skillsLoader ? { skillsLoader } : {}),
     // §19 M4-11 / ADR-0054：Slash 命令注册表（builtin 16 + skill extras）
     slashRegistry,
-    // §19 M3-02 v2 / ADR-0060：API embedding 用户同意路由依赖（dataDir 用于 consent.json 落盘）
+    // §19 M4-04 / ADR-0062：MCP 管理 UI 路由依赖（McpBridge + dataDir）
+    mcpBridge,
     dataDir: opts.dataDir,
     onRateLimit: (channel) => {
       console.warn(`[shanhai] ipc rate-limited: ${channel}`);

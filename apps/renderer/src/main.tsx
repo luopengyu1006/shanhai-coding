@@ -16,6 +16,12 @@ import {
   YoloPanel,
 } from './app/layout.tsx';
 import {
+  type McpServerListEntryView,
+  McpSettingsPanel,
+  type McpToolView,
+  type McpTransport,
+} from './app/mcp-settings-panel.tsx';
+import {
   PermissionRulesPanel,
   type PermissionRuleView,
   type PermissionScope,
@@ -198,6 +204,33 @@ export interface AppProps {
   onChangeSkillsOriginFilter?(next: SkillsOriginFilter): void;
   onActivateSkill?(name: string): void;
   onDeactivateSkill?(name: string): void;
+  // §19 M4-04 / ADR-0062：MCP 管理 UI 数据 + 回调（caller 负责 invoke IPC）
+  //   全部 optional —— 不接 MCP store 的 caller 不传也能渲染（向后兼容）
+  mcpServers?: readonly McpServerListEntryView[];
+  mcpBusy?: boolean;
+  mcpError?: string | null;
+  mcpShowAdd?: boolean;
+  mcpAddBusy?: boolean;
+  mcpAddError?: string | null;
+  mcpExpandedServerId?: string | null;
+  mcpToolsByServer?: Readonly<Record<string, readonly McpToolView[]>>;
+  mcpToolsBusyByServer?: Readonly<Record<string, boolean>>;
+  mcpToolsErrorByServer?: Readonly<Record<string, string | null>>;
+  onRefreshMcp?(): void;
+  onOpenMcpAdd?(): void;
+  onCancelMcpAdd?(): void;
+  onAddMcpServer?(input: {
+    id: string;
+    transport: McpTransport;
+    command: string;
+    args: string;
+    timeoutMs: number;
+  }): void;
+  onToggleMcpEnabled?(serverId: string): void;
+  onReconnectMcp?(serverId: string): void;
+  onRemoveMcpServer?(serverId: string): void;
+  onToggleMcpExpand?(serverId: string): void;
+  onLoadMcpTools?(serverId: string): void;
   // §10.4 规则 3 / §47：用户对未提交 snapshot 的决策
   //   - onKeepUncommitted：保留当前 worktree（信任半成品）→ 调 runtime.clearUncommittedSnapshot()
   //   - onRollbackUncommitted：回滚到 checkpoint（撤销半成品）→ 调 checkpoint_restore(checkpointId) + clearUncommittedSnapshot()
@@ -469,6 +502,39 @@ function buildSkillsCatalogPanelProps(props: AppProps) {
   };
 }
 
+// §19 M4-04 / ADR-0062：MCP 管理 UI 面板 props 构造
+//   visible = onRefreshMcp !== undefined（向后兼容旧 caller）
+function buildMcpSettingsPanelProps(props: AppProps) {
+  return {
+    visible: props.onRefreshMcp !== undefined,
+    servers: props.mcpServers ?? ([] as readonly McpServerListEntryView[]),
+    busy: props.mcpBusy ?? false,
+    error: props.mcpError ?? null,
+    showAdd: props.mcpShowAdd === true,
+    addBusy: props.mcpAddBusy ?? false,
+    addError: props.mcpAddError ?? null,
+    expandedServerId: props.mcpExpandedServerId ?? null,
+    toolsByServer: props.mcpToolsByServer ?? {},
+    toolsBusyByServer: props.mcpToolsBusyByServer ?? {},
+    toolsErrorByServer: props.mcpToolsErrorByServer ?? {},
+    onRefresh: () => props.onRefreshMcp?.(),
+    onOpenAdd: () => props.onOpenMcpAdd?.(),
+    onCancelAdd: () => props.onCancelMcpAdd?.(),
+    onAddServer: (input: {
+      id: string;
+      transport: McpTransport;
+      command: string;
+      args: string;
+      timeoutMs: number;
+    }) => props.onAddMcpServer?.(input),
+    onToggleEnabled: (serverId: string) => props.onToggleMcpEnabled?.(serverId),
+    onReconnect: (serverId: string) => props.onReconnectMcp?.(serverId),
+    onRemove: (serverId: string) => props.onRemoveMcpServer?.(serverId),
+    onToggleExpand: (serverId: string) => props.onToggleMcpExpand?.(serverId),
+    onLoadTools: (serverId: string) => props.onLoadMcpTools?.(serverId),
+  };
+}
+
 // §19 M3-02 v2 / ADR-0060：PrivacyConsentDialog 可见性判定
 //   挂起条件（caller 已提供 onAgreeEmbeddingConsent 才挂；向后兼容）：
 //     1) channelStatus.embeddingKind === 'api'（说明用户切换到 API 后端）
@@ -512,6 +578,7 @@ export function App(props: AppProps): ReactNode {
   const dashboardV2Node = buildDashboardV2Node(props);
   const tracePanelProps = buildTracePanelProps(props);
   const skillsPanelProps = buildSkillsCatalogPanelProps(props);
+  const mcpSettingsPanelProps = buildMcpSettingsPanelProps(props);
   return (
     <div className="shanhai-app" data-theme="system">
       {/* §19 M5-15 — YOLO 完整面板（TTL 实时刷新）；不可见时不渲染 */}
@@ -554,6 +621,8 @@ export function App(props: AppProps): ReactNode {
         <TracePanel {...tracePanelProps} />
         {/* §19 M4-09 / ADR-0052：Skills 加载器面板（visible = onActivateSkill !== undefined） */}
         <SkillsCatalogPanel {...skillsPanelProps} />
+        {/* §19 M4-04 / ADR-0062：MCP 管理 UI（visible = onRefreshMcp !== undefined） */}
+        <McpSettingsPanel {...mcpSettingsPanelProps} />
         {/* §19 M5-18 / ADR-0048：仪表盘 v2（visible = onRefreshDashboardV2 !== undefined；向后兼容） */}
         {dashboardV2Node}
         <main>

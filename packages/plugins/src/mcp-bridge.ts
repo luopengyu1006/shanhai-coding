@@ -294,6 +294,19 @@ export class McpBridge {
     return this.connections.get(connId);
   }
 
+  // §19 M4-04 / ADR-0062：按 serverId 查 connection（IPC handler 用）
+  getConnectionByServerId(serverId: string): McpConnection | undefined {
+    for (const conn of this.connections.values()) {
+      if (conn.serverId === serverId) return conn;
+    }
+    return undefined;
+  }
+
+  // §19 M4-04 / ADR-0062：列所有 server config（IPC handler 用）
+  listConfigs(): McpServerConfig[] {
+    return Array.from(this.configs.values());
+  }
+
   // §9.5 规则 6：resources → artifact
   async listResources(serverId: string): Promise<McpResourceInfo[]> {
     const adapter = this.adapters.get(serverId);

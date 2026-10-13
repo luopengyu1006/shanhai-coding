@@ -1,6 +1,7 @@
 import type { AgentEvent } from './agent-event.ts';
 import type { IsoTimestamp, ProfileId, RunId, SessionId, TaskId } from './ids.ts';
-import type { AllowScope, PermissionRule, UserQuestion } from './permission.ts';
+import type { AllowScope, PermissionRule, PermissionTier, UserQuestion } from './permission.ts';
+import type { McpServerStatus, McpTransport } from './plugin.ts';
 import type { EnqueueInput, TaskKind } from './task.ts';
 
 export type IpcRequestId = string & { readonly __brand: 'IpcRequestId' };
@@ -58,7 +59,16 @@ export type IpcChannel =
   // §19 M3-02 v2 / ADR-0060 — API embedding 用户同意（check / grant / revoke）
   | 'shanhai.embedding.consent.check'
   | 'shanhai.embedding.consent.grant'
-  | 'shanhai.embedding.consent.revoke';
+  | 'shanhai.embedding.consent.revoke'
+  // §19 M4-04 / ADR-0062 — MCP 管理 UI（list / get / add / update / remove / setEnabled / reconnect / tools）
+  | 'shanhai.mcp.list'
+  | 'shanhai.mcp.get'
+  | 'shanhai.mcp.add'
+  | 'shanhai.mcp.update'
+  | 'shanhai.mcp.remove'
+  | 'shanhai.mcp.setEnabled'
+  | 'shanhai.mcp.reconnect'
+  | 'shanhai.mcp.tools';
 
 export interface IpcRequestEnvelope<TParams = unknown> {
   channel: IpcChannel;
@@ -479,6 +489,15 @@ export const IPC_WHITELIST: readonly IpcChannel[] = [
   'shanhai.embedding.consent.check',
   'shanhai.embedding.consent.grant',
   'shanhai.embedding.consent.revoke',
+  // §19 M4-04 / ADR-0062 — MCP 管理 UI
+  'shanhai.mcp.list',
+  'shanhai.mcp.get',
+  'shanhai.mcp.add',
+  'shanhai.mcp.update',
+  'shanhai.mcp.remove',
+  'shanhai.mcp.setEnabled',
+  'shanhai.mcp.reconnect',
+  'shanhai.mcp.tools',
 ];
 
 // ───── §19 M5-17 / ADR-0051 Trace 浏览器 IPC envelope ─────────────────────
@@ -639,4 +658,125 @@ export interface ConsentRecord {
   grantedAt: string;
   endpoint: string | null;
   purpose: string | null;
+}
+
+// ───── §19 M4-04 / ADR-0062 MCP 管理 UI envelope ─────────────────────────
+//
+// 设计要点（§0.1 hard rule 9 — 做窄）：
+//   1) 8 个 channel 严格分离：list / get / add / update / remove / setEnabled / reconnect / tools
+//   2) envelope 与 storage/McpServerConfig / plugins/McpConfigFile 字段一一对应；§3.2 跨层不导 storage / plugins
+//   3) list / get / tools 返回 connection 状态（status / toolCount / lastError）让 UI 能画「启用 / 禁用 / 错误 / 连接中」
+//   4) add / update 返回 server config + connection；remove 返回被移除的 id；reconnect / setEnabled 返回新 connection
+//
+// 数据形态来源：
+//   - McpServerConfig → plugins/mcp-config.ts（与 contracts/plugin.ts:McpServerConfig 同源）
+//   - McpConnection  → contracts/plugin.ts（McpBridge 内 connections 字段）
+//   - McpServerStatusEntry → contracts/plugin.ts（list 入口）
+
+export interface McpServerListEntry {
+  config: McpServerConfigForUi;
+  connection: McpServerStatusEntryForUi;
+}
+
+/** 与 contracts/plugin.ts:McpServerConfig 字段一一对应（去掉 runtime 字段如 id/transport 全保留） */
+export interface McpServerConfigForUi {
+  id: string;
+  transport: McpTransport;
+  command?: string;
+  args?: string[];
+  env?: Record<string, string>;
+  url?: string;
+  headers?: Record<string, string>;
+  enabled: boolean;
+  toolAllowlist?: string[];
+  toolDenylist?: string[];
+  permissionTierOverride?: PermissionTier;
+  timeoutMs: number;
+  autoApprove: boolean;
+}
+
+/** 与 contracts/plugin.ts:McpServerStatusEntry 字段对应；toolCount 来自 connection.tools.length */
+export interface McpServerStatusEntryForUi {
+  id: string;
+  status: McpServerStatus;
+  toolCount: number;
+  connectedAt?: IsoTimestamp;
+  errorMessage?: string;
+}
+
+/** MCP tool 暴露给 UI 的简化视图（schema 留 unknown 避免过度耦合） */
+export interface McpToolForUi {
+  name: string;
+  description?: string;
+  inputSchema?: unknown;
+}
+
+export type McpListParams = Record<string, never>;
+
+export interface McpListResult {
+  servers: McpServerListEntry[];
+}
+
+export interface McpGetParams {
+  serverId: string;
+}
+
+export interface McpGetResult {
+  config: McpServerConfigForUi;
+  connection: McpServerStatusEntryForUi;
+}
+
+export interface McpAddParams {
+  config: McpServerConfigForUi;
+}
+
+export interface McpAddResult {
+  config: McpServerConfigForUi;
+  connection: McpServerStatusEntryForUi;
+}
+
+export interface McpUpdateParams {
+  serverId: string;
+  config: McpServerConfigForUi;
+}
+
+export interface McpUpdateResult {
+  config: McpServerConfigForUi;
+  connection: McpServerStatusEntryForUi;
+}
+
+export interface McpRemoveParams {
+  serverId: string;
+}
+
+export interface McpRemoveResult {
+  removedServerId: string;
+}
+
+export interface McpSetEnabledParams {
+  serverId: string;
+  enabled: boolean;
+}
+
+export interface McpSetEnabledResult {
+  config: McpServerConfigForUi;
+  connection: McpServerStatusEntryForUi;
+}
+
+export interface McpReconnectParams {
+  serverId: string;
+}
+
+export interface McpReconnectResult {
+  config: McpServerConfigForUi;
+  connection: McpServerStatusEntryForUi;
+}
+
+export interface McpToolsParams {
+  serverId: string;
+}
+
+export interface McpToolsResult {
+  serverId: string;
+  tools: McpToolForUi[];
 }

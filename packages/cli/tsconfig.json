@@ -10,6 +10,7 @@
   "references": [
     { "path": "../contracts" },
     { "path": "../guard" },
+    { "path": "../plugins" },
     { "path": "../providers" },
     { "path": "../retrieval" },
     { "path": "../storage" },

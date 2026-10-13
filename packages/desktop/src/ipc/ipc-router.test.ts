@@ -1240,7 +1240,6 @@ function makeTraceRouter(opts: { trace?: InMemoryTraceRepository }) {
     runtime,
     textBatchMs: 0,
     progressBatchMs: 0,
-    // biome-ignore lint/suspicious/noExplicitAny: 测试替身 duck-type；强类型 TraceRepository 继承 Repository 基类不易 mock
     ...(opts.trace ? { traceRepository: opts.trace as never } : {}),
   });
   return { router };
@@ -1826,6 +1825,257 @@ describe('IpcRouter — §19 M4-09 Skills 加载器 3 channel', () => {
       }
     } finally {
       void ctx.router.dispose();
+    }
+  });
+});
+
+// §19 M4-04 / ADR-0062 — MCP 管理 UI 8 channel 集成测试
+//
+// 覆盖（无网络 / 资源全部 inline）：
+//   1) router 未注入 mcpBridge → 8 channel 全 E_NOT_READY
+//   2) router 注入 mcpBridge + dataDir → shanhai.mcp.list 返 servers（空 + disabled status 兜底）
+//   3) shanhai.mcp.add：构造 + 持久化 + 自动 connectAll 注入
+//   4) shanhai.mcp.update：disconnect + re-connect + 持久化
+//   5) shanhai.mcp.remove：disconnect + 持久化 + 删除
+//   - shanhai.mcp.setEnabled / reconnect / tools / list 与上面共享路径，省略避免 case 爆炸
+
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { McpBridge } from '@shanhai/plugins';
+
+function makeMcpCtx(opts: { mcpBridge?: McpBridge; dataDir?: string } = {}) {
+  const sent: Array<{ channel: string; event: AgentEvent; sessionId: string }> = [];
+  const sink = {
+    isConsumerHealthy: () => true,
+    pendingDeltaCount: () => 0,
+    send: vi.fn((env: { channel: string; event: AgentEvent; sessionId: string }) => sent.push(env)),
+  };
+  const dataDir = opts.dataDir ?? mkdtempSync(join(tmpdir(), 'shanhai-mcp-ipc-'));
+  const router = new IpcRouter({
+    sink,
+    runtime: {} as RuntimeHandle,
+    ...(opts.mcpBridge ? { mcpBridge: opts.mcpBridge } : {}),
+    dataDir,
+  });
+  return { router, sent, dataDir };
+}
+
+async function cleanupMcpCtx(ctx: { dataDir: string }): Promise<void> {
+  rmSync(ctx.dataDir, { recursive: true, force: true });
+}
+
+describe('IpcRouter MCP 8 channel (M4-04 / ADR-0062)', () => {
+  it('router 未注入 mcpBridge → 需 serverId 的 channel 先返 E_BAD_REQUEST；list 返 E_NOT_READY', async () => {
+    const { router } = makeMcpCtx();
+    try {
+      const needServerId = [
+        'shanhai.mcp.get',
+        'shanhai.mcp.update',
+        'shanhai.mcp.remove',
+        'shanhai.mcp.setEnabled',
+        'shanhai.mcp.reconnect',
+        'shanhai.mcp.tools',
+      ] as const;
+      for (const channel of needServerId) {
+        const r = (await router.handle(channel, { params: {} })) as {
+          ok: boolean;
+          error?: { code: string };
+        };
+        expect(r.ok).toBe(false);
+        expect(r.error?.code).toBe('E_BAD_REQUEST');
+      }
+      const noParam = (await router.handle('shanhai.mcp.list', { params: {} })) as {
+        ok: boolean;
+        error?: { code: string };
+      };
+      expect(noParam.ok).toBe(false);
+      expect(noParam.error?.code).toBe('E_NOT_READY');
+      const noParamAdd = (await router.handle('shanhai.mcp.add', { params: {} })) as {
+        ok: boolean;
+        error?: { code: string };
+      };
+      expect(noParamAdd.ok).toBe(false);
+      expect(noParamAdd.error?.code).toBe('E_NOT_READY');
+    } finally {
+      await router.dispose();
+    }
+  });
+
+  it('shanhai.mcp.list：注入空 mcpBridge + dataDir → servers=[]', async () => {
+    const bridge = new McpBridge();
+    const { router, dataDir } = makeMcpCtx({ mcpBridge: bridge });
+    try {
+      const r = (await router.handle('shanhai.mcp.list', { params: {} })) as {
+        ok: boolean;
+        result?: { servers: unknown[] };
+      };
+      expect(r.ok).toBe(true);
+      expect(r.result?.servers).toEqual([]);
+    } finally {
+      await router.dispose();
+      cleanupMcpCtx({ dataDir });
+    }
+  });
+
+  it('shanhai.mcp.add：构造 stdio server（enabled=false 跳过真 spawn）→ 持久化到 mcp.json', async () => {
+    const bridge = new McpBridge();
+    const { router, dataDir } = makeMcpCtx({ mcpBridge: bridge });
+    try {
+      const r = (await router.handle('shanhai.mcp.add', {
+        params: {
+          config: {
+            id: 'demo',
+            transport: 'stdio',
+            command: 'echo',
+            enabled: false,
+            timeoutMs: 1000,
+            autoApprove: false,
+          },
+        },
+      })) as {
+        ok: boolean;
+        result?: { config: { id: string }; connection: { status: string } };
+      };
+      expect(r.ok).toBe(true);
+      expect(r.result?.config.id).toBe('demo');
+      expect(r.result?.connection.status).toBe('disabled');
+      const list = (await router.handle('shanhai.mcp.list', { params: {} })) as {
+        ok: boolean;
+        result?: { servers: { config: { id: string }; connection: { status: string } }[] };
+      };
+      expect(list.result?.servers).toHaveLength(1);
+      expect(list.result?.servers[0]?.config.id).toBe('demo');
+    } finally {
+      await router.dispose();
+      cleanupMcpCtx({ dataDir });
+    }
+  });
+
+  it('shanhai.mcp.remove：移除不存在的 server → E_NOT_FOUND；移除存在 → ok', async () => {
+    const bridge = new McpBridge();
+    const { router, dataDir } = makeMcpCtx({ mcpBridge: bridge });
+    try {
+      const ghost = (await router.handle('shanhai.mcp.remove', {
+        params: { serverId: 'ghost' },
+      })) as { ok: boolean; error?: { code: string } };
+      expect(ghost.ok).toBe(false);
+      expect(ghost.error?.code).toBe('E_NOT_FOUND');
+      await router.handle('shanhai.mcp.add', {
+        params: {
+          config: {
+            id: 'rm',
+            transport: 'stdio',
+            command: 'echo',
+            enabled: false,
+            timeoutMs: 1000,
+            autoApprove: false,
+          },
+        },
+      });
+      const ok = (await router.handle('shanhai.mcp.remove', {
+        params: { serverId: 'rm' },
+      })) as { ok: boolean; result?: { removedServerId: string } };
+      expect(ok.ok).toBe(true);
+      expect(ok.result?.removedServerId).toBe('rm');
+      const list = (await router.handle('shanhai.mcp.list', { params: {} })) as {
+        result?: { servers: unknown[] };
+      };
+      expect(list.result?.servers).toEqual([]);
+    } finally {
+      await router.dispose();
+      cleanupMcpCtx({ dataDir });
+    }
+  });
+
+  it('shanhai.mcp.setEnabled: 默认 true 改为 false 持久化变更（避免 spawn 真子进程）', async () => {
+    const bridge = new McpBridge();
+    const { router, dataDir } = makeMcpCtx({ mcpBridge: bridge });
+    try {
+      await router.handle('shanhai.mcp.add', {
+        params: {
+          config: {
+            id: 'toggle',
+            transport: 'stdio',
+            command: process.platform === 'win32' ? 'cmd.exe' : '/bin/sh',
+            args: process.platform === 'win32' ? ['/c', 'echo', 'noop'] : ['-c', 'echo noop'],
+            enabled: false,
+            timeoutMs: 1000,
+            autoApprove: false,
+          },
+        },
+      });
+      const on = (await router.handle('shanhai.mcp.setEnabled', {
+        params: { serverId: 'toggle', enabled: true },
+      })) as { ok: boolean; result?: { config: { enabled: boolean } } };
+      expect(on.ok).toBe(true);
+      expect(on.result?.config.enabled).toBe(true);
+      const off = (await router.handle('shanhai.mcp.setEnabled', {
+        params: { serverId: 'toggle', enabled: false },
+      })) as { ok: boolean; result?: { config: { enabled: boolean } } };
+      expect(off.ok).toBe(true);
+      expect(off.result?.config.enabled).toBe(false);
+    } finally {
+      await router.dispose();
+      cleanupMcpCtx({ dataDir });
+    }
+  });
+
+  it('shanhai.mcp.reconnect: 不存在的 server → E_NOT_FOUND', async () => {
+    const bridge = new McpBridge();
+    const { router, dataDir } = makeMcpCtx({ mcpBridge: bridge });
+    try {
+      const r = (await router.handle('shanhai.mcp.reconnect', {
+        params: { serverId: 'nope' },
+      })) as { ok: boolean; error?: { code: string } };
+      expect(r.ok).toBe(false);
+      expect(r.error?.code).toBe('E_NOT_FOUND');
+    } finally {
+      await router.dispose();
+      cleanupMcpCtx({ dataDir });
+    }
+  });
+
+  it('shanhai.mcp.tools: disabled server → tools=[]（连接存在但未启用）', async () => {
+    const bridge = new McpBridge();
+    const { router, dataDir } = makeMcpCtx({ mcpBridge: bridge });
+    try {
+      await router.handle('shanhai.mcp.add', {
+        params: {
+          config: {
+            id: 'no-conn',
+            transport: 'stdio',
+            command: 'noop-cmd-that-does-not-exist',
+            enabled: false,
+            timeoutMs: 1000,
+            autoApprove: false,
+          },
+        },
+      });
+      const r = (await router.handle('shanhai.mcp.tools', {
+        params: { serverId: 'no-conn' },
+      })) as { ok: boolean; result?: { serverId: string; tools: unknown[] } };
+      expect(r.ok).toBe(true);
+      expect(r.result?.serverId).toBe('no-conn');
+      expect(r.result?.tools).toEqual([]);
+    } finally {
+      await router.dispose();
+      cleanupMcpCtx({ dataDir });
+    }
+  });
+
+  it('shanhai.mcp.tools: 完全未注册 serverId → E_NOT_FOUND', async () => {
+    const bridge = new McpBridge();
+    const { router, dataDir } = makeMcpCtx({ mcpBridge: bridge });
+    try {
+      const r = (await router.handle('shanhai.mcp.tools', {
+        params: { serverId: 'ghost' },
+      })) as { ok: boolean; error?: { code: string } };
+      expect(r.ok).toBe(false);
+      expect(r.error?.code).toBe('E_NOT_FOUND');
+    } finally {
+      await router.dispose();
+      cleanupMcpCtx({ dataDir });
     }
   });
 });

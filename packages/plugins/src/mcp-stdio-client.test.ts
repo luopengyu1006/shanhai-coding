@@ -401,6 +401,36 @@ describe('McpBridge 单元行为（不连真子进程）', () => {
     expect(mapPermissionTier(undefined, 'execute')).toBe('execute'); // override 优先
     expect(mapPermissionTier({}, undefined)).toBe('write'); // 默认
   });
+
+  it('getConnectionByServerId + listConfigs：按 serverId 反查 connection / 列所有 configs（§19 M4-04 / ADR-0062 IPC handler 用）', async () => {
+    const bridge = new McpBridge();
+    const cfgA: McpServerConfig = {
+      id: 'a',
+      transport: 'stdio',
+      command: 'node',
+      args: [],
+      enabled: false,
+      timeoutMs: 1000,
+      autoApprove: false,
+    };
+    const cfgB: McpServerConfig = {
+      id: 'b',
+      transport: 'stdio',
+      command: 'node',
+      args: [],
+      enabled: false,
+      timeoutMs: 1000,
+      autoApprove: false,
+    };
+    await bridge.connect(cfgA);
+    await bridge.connect(cfgB);
+    const connA = bridge.getConnectionByServerId('a');
+    const connGhost = bridge.getConnectionByServerId('ghost');
+    expect(connA?.serverId).toBe('a');
+    expect(connGhost).toBeUndefined();
+    const configs = bridge.listConfigs();
+    expect(configs.map((c) => c.id).sort()).toEqual(['a', 'b']);
+  });
 });
 
 // ─── H-3 / ADR-0030：stdio readResource + prompts → SlashCommand ───

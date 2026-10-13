@@ -22,6 +22,22 @@ import type {
   EmbeddingConsentGrantResult,
   EmbeddingConsentRevokeResult,
   EnqueueInput,
+  McpAddParams,
+  McpAddResult,
+  McpConnection,
+  McpGetResult,
+  McpListResult,
+  McpReconnectResult,
+  McpRemoveResult,
+  McpServerConfig,
+  McpServerConfigForUi,
+  McpServerListEntry,
+  McpServerStatusEntry,
+  McpServerStatusEntryForUi,
+  McpSetEnabledResult,
+  McpToolsResult,
+  McpUpdateParams,
+  McpUpdateResult,
   MessageId,
   PermissionRule,
   PoolStatusResult,
@@ -42,6 +58,14 @@ import type {
 } from '@shanhai/contracts';
 import type { Guard } from '@shanhai/guard';
 import type { GlobalCostCap, RuntimePool, SessionHistoryService, TaskQueue } from '@shanhai/kernel';
+// §19 M4-04 / ADR-0062 — MCP 配置持久化（走 plugins 包 mcp-config）+ McpBridge 单例
+import {
+  loadMcpConfigAt,
+  type McpConfigFile,
+  removeServer as mcpRemoveServer,
+  upsertServer as mcpUpsertServer,
+  saveMcpConfigAt,
+} from '@shanhai/plugins';
 import type { TraceRepository, TraceSpanSummary, UsageRepositoryHandle } from '@shanhai/storage';
 // §19 M3-02 v2 / ADR-0060 — API embedding 用户同意（走 storage 包 consent-store）
 import {
@@ -93,6 +117,10 @@ export interface RouterOptions {
   //   注入后 shanhai.embedding.consent.{check,grant,revoke} 3 条 channel 路由可用
   //   （不注入时 3 条返 E_NOT_READY，向后兼容）。
   dataDir?: string;
+  // §19 M4-04 / ADR-0062：可选 mcpBridge + dataDir（mcp.json 落盘目录）。
+  //   注入后 shanhai.mcp.{list,get,add,update,remove,setEnabled,reconnect,tools} 8 channel 路由可用
+  //   （不注入时 8 条返 E_NOT_READY，向后兼容）。
+  mcpBridge?: import('@shanhai/plugins').McpBridge;
   sink?: RouterSink;
   onRateLimit?: (channel: string) => void;
   textBatchMs?: number;
@@ -190,6 +218,8 @@ export class IpcRouter {
   private readonly slashRegistry: import('@shanhai/plugins').SlashCommandRegistry | undefined;
   // §19 M3-02 v2 / ADR-0060：可选 dataDir（consent.json 落盘）。注入后 shanhai.embedding.consent.* 3 条 channel 路由可用
   private readonly dataDir: string | undefined;
+  // §19 M4-04 / ADR-0062：可选 mcpBridge（McpBridge 单例）。注入后 shanhai.mcp.* 8 条 channel 路由可用
+  private readonly mcpBridge: import('@shanhai/plugins').McpBridge | undefined;
 
   // §19 M5-08：renderer 端 subscribe 登记；按 sessionId + subscriptionId 索引
   private readonly subsBySession = new Map<SessionId, Map<number, SessionSubscription>>();
@@ -220,6 +250,8 @@ export class IpcRouter {
     this.slashRegistry = opts.slashRegistry;
     // §19 M3-02 v2 / ADR-0060
     this.dataDir = opts.dataDir;
+    // §19 M4-04 / ADR-0062
+    this.mcpBridge = opts.mcpBridge;
     this.textBatchMs = opts.textBatchMs ?? TEXT_BATCH_MS_DEFAULT;
     this.progressBatchMs = opts.progressBatchMs ?? PROGRESS_BATCH_MS_DEFAULT;
     this.budgetMinIntervalMs = opts.budgetMinIntervalMs ?? BUDGET_MIN_INTERVAL_MS_DEFAULT;
@@ -276,7 +308,16 @@ export class IpcRouter {
       // §19 M3-02 v2 / ADR-0060：embedding consent 3 channel（直接读 dataDir/consent.json，不需 pool）
       channel !== 'shanhai.embedding.consent.check' &&
       channel !== 'shanhai.embedding.consent.grant' &&
-      channel !== 'shanhai.embedding.consent.revoke';
+      channel !== 'shanhai.embedding.consent.revoke' &&
+      // §19 M4-04 / ADR-0062：MCP 管理 UI 8 channel（直接读 dataDir/mcp.json + mcpBridge 单例，不需 pool）
+      channel !== 'shanhai.mcp.list' &&
+      channel !== 'shanhai.mcp.get' &&
+      channel !== 'shanhai.mcp.add' &&
+      channel !== 'shanhai.mcp.update' &&
+      channel !== 'shanhai.mcp.remove' &&
+      channel !== 'shanhai.mcp.setEnabled' &&
+      channel !== 'shanhai.mcp.reconnect' &&
+      channel !== 'shanhai.mcp.tools';
     if (needPool && !this.pool) {
       return {
         ok: false,
@@ -376,6 +417,26 @@ export class IpcRouter {
         return this.handleEmbeddingConsentGrant(envObj);
       case 'shanhai.embedding.consent.revoke':
         return this.handleEmbeddingConsentRevoke();
+      // §19 M4-04 / ADR-0062：MCP 管理 UI（list / get / add / update / remove / setEnabled / reconnect / tools）
+      case 'shanhai.mcp.list':
+        return this.handleMcpList();
+      case 'shanhai.mcp.get':
+        return this.handleMcpGet((params as { serverId?: string }).serverId);
+      case 'shanhai.mcp.add':
+        return this.handleMcpAdd(envObj);
+      case 'shanhai.mcp.update':
+        return this.handleMcpUpdate((params as { serverId?: string }).serverId, envObj);
+      case 'shanhai.mcp.remove':
+        return this.handleMcpRemove((params as { serverId?: string }).serverId);
+      case 'shanhai.mcp.setEnabled':
+        return this.handleMcpSetEnabled(
+          (params as { serverId?: string; enabled?: boolean }).serverId,
+          (params as { serverId?: string; enabled?: boolean }).enabled,
+        );
+      case 'shanhai.mcp.reconnect':
+        return this.handleMcpReconnect((params as { serverId?: string }).serverId);
+      case 'shanhai.mcp.tools':
+        return this.handleMcpTools((params as { serverId?: string }).serverId);
       default:
         return {
           ok: false,
@@ -1153,7 +1214,6 @@ export class IpcRouter {
       traceId?: string;
       limit?: number;
     };
-    // biome-ignore lint/suspicious/noImplicitAnyLet: params.runId/traceId 三路 switch（run / trace / 错）
     let spans: TraceSpanSummary[];
     if (params.runId) {
       spans = this.traceRepository.queryByRun(params.runId as RunId, {
@@ -1505,6 +1565,374 @@ export class IpcRouter {
         ),
       };
     }
+  }
+
+  // ─── §19 M4-04 / ADR-0062 MCP 管理 UI 8 channel handler ──────────────────
+
+  private requireMcpBridge():
+    | {
+        ready: true;
+        bridge: import('@shanhai/plugins').McpBridge;
+        dataDir: string;
+        cfgFile: McpConfigFile;
+      }
+    | { ready: false; error: { code: string; userMessage: string; retryable: boolean } } {
+    if (!this.mcpBridge || !this.dataDir) {
+      return {
+        ready: false,
+        error: makeError('E_NOT_READY', 'mcp bridge / dataDir not bound', false),
+      };
+    }
+    return {
+      ready: true,
+      bridge: this.mcpBridge,
+      dataDir: this.dataDir,
+      cfgFile: loadMcpConfigAt(this.dataDir),
+    };
+  }
+
+  private static configToUi(c: McpServerConfig): McpServerConfigForUi {
+    const out: McpServerConfigForUi = {
+      id: c.id,
+      transport: c.transport,
+      enabled: c.enabled,
+      timeoutMs: c.timeoutMs,
+      autoApprove: c.autoApprove,
+    };
+    if (c.command !== undefined) out.command = c.command;
+    if (c.args !== undefined) out.args = c.args;
+    if (c.env !== undefined) out.env = c.env;
+    if (c.url !== undefined) out.url = c.url;
+    if (c.headers !== undefined) out.headers = c.headers;
+    if (c.toolAllowlist !== undefined) out.toolAllowlist = c.toolAllowlist;
+    if (c.toolDenylist !== undefined) out.toolDenylist = c.toolDenylist;
+    if (c.permissionTierOverride !== undefined)
+      out.permissionTierOverride = c.permissionTierOverride;
+    return out;
+  }
+
+  private static statusToUi(e: McpServerStatusEntry): McpServerStatusEntryForUi {
+    const out: McpServerStatusEntryForUi = {
+      id: e.id,
+      status: e.status,
+      toolCount: e.toolCount,
+    };
+    if (e.connectedAt !== undefined) out.connectedAt = e.connectedAt;
+    if (e.errorMessage !== undefined) out.errorMessage = e.errorMessage;
+    return out;
+  }
+
+  private static uiToConfig(c: McpServerConfigForUi): McpServerConfig {
+    const out: McpServerConfig = {
+      id: c.id,
+      transport: c.transport,
+      enabled: c.enabled,
+      timeoutMs: c.timeoutMs,
+      autoApprove: c.autoApprove,
+    };
+    if (c.command !== undefined) out.command = c.command;
+    if (c.args !== undefined) out.args = c.args;
+    if (c.env !== undefined) out.env = c.env;
+    if (c.url !== undefined) out.url = c.url;
+    if (c.headers !== undefined) out.headers = c.headers;
+    if (c.toolAllowlist !== undefined) out.toolAllowlist = c.toolAllowlist;
+    if (c.toolDenylist !== undefined) out.toolDenylist = c.toolDenylist;
+    if (c.permissionTierOverride !== undefined)
+      out.permissionTierOverride = c.permissionTierOverride;
+    return out;
+  }
+
+  private static connToStatusEntry(conn: McpConnection): McpServerStatusEntry {
+    const out: McpServerStatusEntry = {
+      id: conn.serverId,
+      status: conn.status,
+      toolCount: conn.tools.length,
+    };
+    if (conn.connectedAt !== undefined) out.connectedAt = conn.connectedAt;
+    if (conn.errorMessage !== undefined) out.errorMessage = conn.errorMessage;
+    return out;
+  }
+
+  private buildListEntry(
+    bridge: import('@shanhai/plugins').McpBridge,
+    serverId: string,
+  ): McpServerListEntry {
+    const cfg = bridge.listConfigs().find((c) => c.id === serverId);
+    const status = bridge.status().find((e) => e.id === serverId);
+    const fallbackStatus: McpServerStatusEntry = {
+      id: serverId,
+      status: 'disabled',
+      toolCount: 0,
+    };
+    const fallbackConfig: McpServerConfig = {
+      id: serverId,
+      transport: 'stdio',
+      enabled: false,
+      timeoutMs: 30000,
+      autoApprove: false,
+    };
+    return {
+      config: IpcRouter.configToUi(cfg ?? fallbackConfig),
+      connection: IpcRouter.statusToUi(status ?? fallbackStatus),
+    };
+  }
+
+  private handleMcpList(): unknown {
+    const ready = this.requireMcpBridge();
+    if (!ready.ready) return { ok: false, error: ready.error };
+    const { bridge } = ready;
+    const serverIds = new Set<string>();
+    for (const c of bridge.listConfigs()) serverIds.add(c.id);
+    for (const e of bridge.status()) serverIds.add(e.id);
+    const servers: McpServerListEntry[] = Array.from(serverIds).map((id) =>
+      this.buildListEntry(bridge, id),
+    );
+    const listOutcome: McpListResult = { servers };
+    return { ok: true, result: listOutcome };
+  }
+
+  private handleMcpGet(serverId: string | undefined): unknown {
+    if (!serverId)
+      return { ok: false, error: makeError('E_BAD_REQUEST', 'mcp.get: missing serverId', false) };
+    const ready = this.requireMcpBridge();
+    if (!ready.ready) return { ok: false, error: ready.error };
+    const { bridge } = ready;
+    const cfg = bridge.listConfigs().find((c) => c.id === serverId);
+    if (!cfg)
+      return {
+        ok: false,
+        error: makeError('E_NOT_FOUND', `mcp server not in config: ${serverId}`, false),
+      };
+    const status = bridge.status().find((e) => e.id === serverId) ?? {
+      id: serverId,
+      status: 'disabled',
+      toolCount: 0,
+    };
+    const out: McpGetResult = {
+      config: IpcRouter.configToUi(cfg),
+      connection: IpcRouter.statusToUi(status),
+    };
+    return { ok: true, result: out };
+  }
+
+  private async handleMcpAdd(envObj: { params?: unknown }): Promise<unknown> {
+    const ready = this.requireMcpBridge();
+    if (!ready.ready) return { ok: false, error: ready.error };
+    const params = (
+      envObj.params && typeof envObj.params === 'object' ? envObj.params : {}
+    ) as McpAddParams;
+    const config = params.config;
+    if (!config || typeof config.id !== 'string' || config.id.length === 0) {
+      return { ok: false, error: makeError('E_BAD_REQUEST', 'mcp.add: missing config.id', false) };
+    }
+    try {
+      const conn = await ready.bridge.connect(IpcRouter.uiToConfig(config));
+      const cfg = ready.bridge.listConfigs().find((c) => c.id === config.id);
+      if (!cfg)
+        return {
+          ok: false,
+          error: makeError('E_INTERNAL', 'mcp.add: post-connect config missing', false),
+        };
+      saveMcpConfigAt(ready.dataDir, mcpUpsertServer(ready.cfgFile, cfg));
+      const out: McpAddResult = {
+        config: IpcRouter.configToUi(cfg),
+        connection: IpcRouter.statusToUi(IpcRouter.connToStatusEntry(conn)),
+      };
+      return { ok: true, result: out };
+    } catch (e) {
+      return {
+        ok: false,
+        error: makeError(
+          'E_INTERNAL',
+          `mcp.add failed: ${(e as Error)?.message ?? String(e)}`,
+          true,
+        ),
+      };
+    }
+  }
+
+  private async handleMcpUpdate(
+    serverId: string | undefined,
+    envObj: { params?: unknown },
+  ): Promise<unknown> {
+    if (!serverId)
+      return {
+        ok: false,
+        error: makeError('E_BAD_REQUEST', 'mcp.update: missing serverId', false),
+      };
+    const ready = this.requireMcpBridge();
+    if (!ready.ready) return { ok: false, error: ready.error };
+    const params = (
+      envObj.params && typeof envObj.params === 'object' ? envObj.params : {}
+    ) as McpUpdateParams;
+    const config = params.config;
+    if (!config)
+      return { ok: false, error: makeError('E_BAD_REQUEST', 'mcp.update: missing config', false) };
+    try {
+      await ready.bridge.disconnect(serverId);
+      const conn = await ready.bridge.connect(IpcRouter.uiToConfig(config));
+      const cfg = ready.bridge.listConfigs().find((c) => c.id === config.id);
+      if (!cfg)
+        return {
+          ok: false,
+          error: makeError('E_INTERNAL', 'mcp.update: post-connect config missing', false),
+        };
+      saveMcpConfigAt(ready.dataDir, mcpUpsertServer(ready.cfgFile, cfg));
+      const out: McpUpdateResult = {
+        config: IpcRouter.configToUi(cfg),
+        connection: IpcRouter.statusToUi(IpcRouter.connToStatusEntry(conn)),
+      };
+      return { ok: true, result: out };
+    } catch (e) {
+      return {
+        ok: false,
+        error: makeError(
+          'E_INTERNAL',
+          `mcp.update failed: ${(e as Error)?.message ?? String(e)}`,
+          true,
+        ),
+      };
+    }
+  }
+
+  private handleMcpRemove(serverId: string | undefined): unknown {
+    if (!serverId)
+      return {
+        ok: false,
+        error: makeError('E_BAD_REQUEST', 'mcp.remove: missing serverId', false),
+      };
+    const ready = this.requireMcpBridge();
+    if (!ready.ready) return { ok: false, error: ready.error };
+    const existed = ready.cfgFile.servers.find((s) => s.id === serverId);
+    if (!existed)
+      return {
+        ok: false,
+        error: makeError('E_NOT_FOUND', `mcp server not in config: ${serverId}`, false),
+      };
+    void ready.bridge.disconnect(serverId).catch(() => undefined);
+    saveMcpConfigAt(ready.dataDir, mcpRemoveServer(ready.cfgFile, serverId));
+    const out: McpRemoveResult = { removedServerId: serverId };
+    return { ok: true, result: out };
+  }
+
+  private async handleMcpSetEnabled(
+    serverId: string | undefined,
+    enabled: boolean | undefined,
+  ): Promise<unknown> {
+    if (!serverId)
+      return {
+        ok: false,
+        error: makeError('E_BAD_REQUEST', 'mcp.setEnabled: missing serverId', false),
+      };
+    if (typeof enabled !== 'boolean')
+      return {
+        ok: false,
+        error: makeError('E_BAD_REQUEST', 'mcp.setEnabled: missing enabled', false),
+      };
+    const ready = this.requireMcpBridge();
+    if (!ready.ready) return { ok: false, error: ready.error };
+    const cfg = ready.cfgFile.servers.find((s) => s.id === serverId);
+    if (!cfg)
+      return {
+        ok: false,
+        error: makeError('E_NOT_FOUND', `mcp server not in config: ${serverId}`, false),
+      };
+    const next: McpServerConfig = { ...cfg, enabled };
+    saveMcpConfigAt(ready.dataDir, mcpUpsertServer(ready.cfgFile, next));
+    try {
+      if (enabled) {
+        await ready.bridge.connect(next);
+      } else {
+        await ready.bridge.disconnect(serverId);
+      }
+      const conn = ready.bridge.getConnectionByServerId(serverId);
+      const fallbackStatus: McpServerStatusEntry = {
+        id: serverId,
+        status: enabled ? 'connecting' : 'disabled',
+        toolCount: 0,
+      };
+      const out: McpSetEnabledResult = {
+        config: IpcRouter.configToUi(next),
+        connection: IpcRouter.statusToUi({
+          id: serverId,
+          status: conn?.status ?? fallbackStatus.status,
+          toolCount: conn?.tools.length ?? 0,
+          ...(conn?.connectedAt ? { connectedAt: conn.connectedAt } : {}),
+          ...(conn?.errorMessage ? { errorMessage: conn.errorMessage } : {}),
+        }),
+      };
+      return { ok: true, result: out };
+    } catch (e) {
+      return {
+        ok: false,
+        error: makeError(
+          'E_INTERNAL',
+          `mcp.setEnabled failed: ${(e as Error)?.message ?? String(e)}`,
+          true,
+        ),
+      };
+    }
+  }
+
+  private async handleMcpReconnect(serverId: string | undefined): Promise<unknown> {
+    if (!serverId)
+      return {
+        ok: false,
+        error: makeError('E_BAD_REQUEST', 'mcp.reconnect: missing serverId', false),
+      };
+    const ready = this.requireMcpBridge();
+    if (!ready.ready) return { ok: false, error: ready.error };
+    const cfg = ready.cfgFile.servers.find((s) => s.id === serverId);
+    if (!cfg)
+      return {
+        ok: false,
+        error: makeError('E_NOT_FOUND', `mcp server not in config: ${serverId}`, false),
+      };
+    try {
+      await ready.bridge.disconnect(serverId);
+      const conn = await ready.bridge.connect(cfg);
+      const out: McpReconnectResult = {
+        config: IpcRouter.configToUi(cfg),
+        connection: IpcRouter.statusToUi({
+          id: conn.serverId,
+          status: conn.status,
+          toolCount: conn.tools.length,
+          ...(conn.connectedAt ? { connectedAt: conn.connectedAt } : {}),
+          ...(conn.errorMessage ? { errorMessage: conn.errorMessage } : {}),
+        }),
+      };
+      return { ok: true, result: out };
+    } catch (e) {
+      return {
+        ok: false,
+        error: makeError(
+          'E_INTERNAL',
+          `mcp.reconnect failed: ${(e as Error)?.message ?? String(e)}`,
+          true,
+        ),
+      };
+    }
+  }
+
+  private handleMcpTools(serverId: string | undefined): unknown {
+    if (!serverId)
+      return { ok: false, error: makeError('E_BAD_REQUEST', 'mcp.tools: missing serverId', false) };
+    const ready = this.requireMcpBridge();
+    if (!ready.ready) return { ok: false, error: ready.error };
+    const conn = ready.bridge.getConnectionByServerId(serverId);
+    if (!conn)
+      return {
+        ok: false,
+        error: makeError('E_NOT_FOUND', `mcp server not connected: ${serverId}`, false),
+      };
+    const tools = conn.tools.map((t) => {
+      const out: { name: string; description?: string; inputSchema?: unknown } = { name: t.name };
+      if (t.description !== undefined) out.description = t.description;
+      if (t.inputSchema !== undefined) out.inputSchema = t.inputSchema;
+      return out;
+    });
+    const out: McpToolsResult = { serverId, tools };
+    return { ok: true, result: out };
   }
 }
 

@@ -1034,3 +1034,90 @@ describe('§19 M3-02 v2 / ADR-0060 — PrivacyConsentDialog 装配', () => {
     expect(html).toContain('data-purpose="semantic-search"');
   });
 });
+
+// §19 M4-04 / ADR-0062 — MCP 管理 UI 集成
+//
+//   可见性判定（仅 caller 注入 onRefreshMcp 才挂；向后兼容）：
+//     visible = onRefreshMcp !== undefined
+describe('§19 M4-04 / ADR-0062 — MCP 管理 UI 装配', () => {
+  const baseProps = {
+    sessions: [],
+    activeSessionId: null as string | null,
+    busy: false,
+    yolo: { visible: false, workspaceRoot: null, expiresAt: null, understoodRisks: [] as never[] },
+    dashboard: {
+      contextUsageRatio: 0,
+      cachedRatio: 0,
+      promptCost: 0,
+      completionCost: 0,
+      cachedCost: 0,
+      totalCost: 0,
+    },
+    messages: [],
+    tools: [],
+    pendingPermission: null,
+    onSend: () => undefined,
+    onInterrupt: () => undefined,
+    onDecidePermission: () => undefined,
+    onSelectSession: () => undefined,
+    onCreateSession: () => undefined,
+  };
+
+  it('向后兼容：未注入 onRefreshMcp → 不挂 McpSettingsPanel（即便 mcpServers 有数据）', () => {
+    const html = renderToStaticMarkup(
+      <App
+        {...baseProps}
+        mcpServers={[
+          {
+            config: {
+              id: 'demo',
+              transport: 'stdio',
+              command: 'echo',
+              enabled: true,
+              timeoutMs: 30000,
+              autoApprove: false,
+            },
+            connection: { id: 'demo', status: 'connected', toolCount: 3 },
+          },
+        ]}
+      />,
+    );
+    expect(html).not.toContain('mcp-settings-panel');
+  });
+
+  it('注入 onRefreshMcp 但 mcpServers 未传 → 仍挂但 servers=[] 显示 empty 文案', () => {
+    const html = renderToStaticMarkup(<App {...baseProps} onRefreshMcp={() => undefined} />);
+    expect(html).toContain('mcp-settings-panel');
+    expect(html).toContain('mcp-settings-panel-empty');
+    expect(html).toContain('尚未配置 MCP server');
+  });
+
+  it('注入 onRefreshMcp + mcpServers → 挂 McpSettingsPanel + 列出 servers', () => {
+    const html = renderToStaticMarkup(
+      <App
+        {...baseProps}
+        mcpServers={[
+          {
+            config: {
+              id: 'demo',
+              transport: 'stdio',
+              command: 'echo',
+              enabled: true,
+              timeoutMs: 30000,
+              autoApprove: false,
+            },
+            connection: { id: 'demo', status: 'connected', toolCount: 3 },
+          },
+        ]}
+        mcpBusy={false}
+        onRefreshMcp={() => undefined}
+      />,
+    );
+    expect(html).toContain('mcp-settings-panel');
+    expect(html).toContain('mcp-server-row-demo');
+    expect(html).toContain('mcp-server-row-toggle-demo');
+    expect(html).toContain('mcp-server-row-reconnect-demo');
+    expect(html).toContain('mcp-server-row-expand-demo');
+    expect(html).toContain('mcp-server-row-remove-demo');
+  });
+});
