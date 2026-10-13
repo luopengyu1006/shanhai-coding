@@ -5,6 +5,7 @@ import { initialTaskState, type TaskState } from '../store/task-store.ts';
 import { initialMcpState, type McpState } from '../store/mcp-store.ts';
 import { initialPermissionState, type PermissionState } from '../store/permission-store.ts';
 import { initialHistoryState, type HistoryState } from '../store/history-store.ts';
+import { initialSkillsState, type SkillsState } from '../store/skills-store.ts';
 import {
   selectDashboard,
   selectHistory,
@@ -20,6 +21,7 @@ import type { ScheduledTaskView, TaskRunView } from '../app/task-panel.tsx';
 import type { McpServerListEntryView, McpToolView } from '../app/mcp-settings-panel.tsx';
 import type { PermissionRuleView } from '../app/permission-rules.tsx';
 import type { SessionHistoryItemView, SessionHistorySearchResultView } from '../app/session-history.tsx';
+import type { SkillCatalogView } from '../app/skills-catalog.tsx';
 
 /**
  * 构造一个最小可用的 AppProps 用于 selector 单测；
@@ -236,6 +238,53 @@ describe('hooks/selectors/selectSkills', () => {
     const r = selectSkills(p);
     expect(r.busy).toBe(false);
     expect(r.error).toBeNull();
+  });
+
+  it('§C+.6：skillsStore=null → fallback（main.test.tsx 兼容）', () => {
+    const skill: SkillCatalogView = {
+      name: 'commit',
+      origin: 'builtin',
+      displayName: 'Commit',
+      description: 'd',
+      triggers: ['/c'],
+      activated: false,
+      source: 'builtin://commit',
+    };
+    const p = { ...baseProps(), skillsCatalog: [skill] } as AppProps;
+    const r = selectSkills(p, null);
+    expect(r.data.catalog?.length).toBe(1);
+    expect(r.data.catalog?.[0]?.name).toBe('commit');
+  });
+
+  it('§C+.6：skillsStore 提供 skills → 覆盖 base', () => {
+    const seed: SkillCatalogView = {
+      name: 'seed',
+      origin: 'builtin',
+      displayName: 'S',
+      description: 'd',
+      triggers: [],
+      activated: false,
+      source: 'builtin://seed',
+    };
+    const live: SkillCatalogView = { ...seed, name: 'live' };
+    const p = { ...baseProps(), skillsCatalog: [seed] } as AppProps;
+    const ss: SkillsState = { ...initialSkillsState, skills: [live] };
+    const r = selectSkills(p, ss);
+    expect(r.data.catalog?.[0]?.name).toBe('live');
+  });
+
+  it('§C+.6：skillsStore 提供 originFilter / busy / error', () => {
+    const ss: SkillsState = {
+      ...initialSkillsState,
+      originFilter: 'user',
+      busy: true,
+      error: 'fail',
+    };
+    const p = { ...baseProps() } as AppProps;
+    const r = selectSkills(p, ss);
+    expect(r.data.originFilter).toBe('user');
+    expect(r.busy).toBe(true);
+    expect(r.error).toBe('fail');
   });
 });
 

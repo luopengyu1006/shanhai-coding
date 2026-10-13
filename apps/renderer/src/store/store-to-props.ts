@@ -26,13 +26,15 @@ import type { TaskState } from './task-store.ts';
 import type { McpState } from './mcp-store.ts';
 import type { PermissionState } from './permission-store.ts';
 import type { HistoryState } from './history-store.ts';
+import type { SkillsState } from './skills-store.ts';
 import type { McpServerListEntryView, McpToolView } from '../app/mcp-settings-panel.tsx';
 import type { PermissionRuleView } from '../app/permission-rules.tsx';
 import type { SessionHistoryItemView, SessionHistorySearchResultView } from '../app/session-history.tsx';
+import type { SkillCatalogView } from '../app/skills-catalog.tsx';
 import type { SessionId } from '@shanhai/contracts';
 
 /**
- * §C+：把 store 维护的 session / task / mcp / permission / history 域状态叠加到 AppProps 上。
+ * §C+：把 store 维护的 session / task / mcp / permission / history / skills 域状态叠加到 AppProps 上。
  *   字段覆盖关系（session 域）：
  *     - sessions：从 store.messagesBySession 提取 sessionId → 构造 session meta
  *       （仅含 id；title / updatedAt 暂缺，由 entry.tsx 后续 seed 阶段补）
@@ -55,7 +57,10 @@ import type { SessionId } from '@shanhai/contracts';
  *     - historySessions / historySelectedId / historySearchQuery / historyCaseInsensitive /
  *       historySearchResult / historySearching / historyShowArchived / historyBusy / historyError
  *       全权从 history store；store 缺位时保留 base。
- *   其它域（skills / yolo / channel / consent / dashboard v2 / trace）
+ *   字段覆盖关系（skills 域）：
+ *     - skillsCatalog / skillsOriginFilter / skillsTotalCount / skillsActivatedCount /
+ *       skillsBusy / skillsError 全权从 skills store；store 缺位时保留 base。
+ *   其它域（yolo / channel / consent / dashboard v2 / trace）
  *   保持 AppProps 形态，store 暂不管理。
  */
 export function applyStoreToProps(
@@ -65,6 +70,7 @@ export function applyStoreToProps(
   mcpStore: McpState | null = null,
   permissionStore: PermissionState | null = null,
   historyStore: HistoryState | null = null,
+  skillsStore: SkillsState | null = null,
 ): AppProps {
   let merged: AppProps = props;
   if (sessionStore !== null) {
@@ -144,6 +150,27 @@ export function applyStoreToProps(
       historyShowArchived: historyStore.showArchived,
       historyBusy: historyStore.busy,
       historyError: historyStore.error,
+    };
+  }
+  if (skillsStore !== null) {
+    // §C+.6：skills 域（catalog + origin filter + counts + busy + error）
+    const skillsCatalog =
+      skillsStore.skills.length > 0 ? [...skillsStore.skills] : merged.skillsCatalog;
+    // totalCount / activatedCount 派生自 skills 列表
+    const totalCount =
+      skillsStore.skills.length > 0 ? skillsStore.skills.length : merged.skillsTotalCount ?? 0;
+    const activatedCount =
+      skillsStore.skills.length > 0
+        ? skillsStore.skills.filter((s) => s.activated).length
+        : merged.skillsActivatedCount ?? 0;
+    merged = {
+      ...merged,
+      ...(skillsCatalog !== undefined ? { skillsCatalog } : {}),
+      ...(totalCount !== undefined ? { skillsTotalCount: totalCount } : {}),
+      ...(activatedCount !== undefined ? { skillsActivatedCount: activatedCount } : {}),
+      skillsOriginFilter: skillsStore.originFilter,
+      skillsBusy: skillsStore.busy,
+      skillsError: skillsStore.error,
     };
   }
   return merged;

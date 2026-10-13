@@ -14,6 +14,7 @@ import type { TaskState } from '../store/task-store.ts';
 import type { McpState } from '../store/mcp-store.ts';
 import type { PermissionState } from '../store/permission-store.ts';
 import type { HistoryState } from '../store/history-store.ts';
+import type { SkillsState } from '../store/skills-store.ts';
 import { applyStoreToProps } from '../store/store-to-props.ts';
 
 export function selectSession(p: AppProps, store: SessionState | null = null) {
@@ -87,16 +88,19 @@ export function selectTasks(p: AppProps, taskStore: TaskState | null = null) {
   };
 }
 
-export function selectSkills(p: AppProps) {
+export function selectSkills(p: AppProps, skillsStore: SkillsState | null = null) {
+  // §C+.6：skills 域（catalog / originFilter / counts / busy / error）走 store 投影；
+  //   actions 保持 AppProps。
+  const merged = applyStoreToProps(p, null, null, null, null, null, skillsStore);
   return {
     data: {
-      catalog: p.skillsCatalog,
-      originFilter: p.skillsOriginFilter,
-      totalCount: p.skillsTotalCount,
-      activatedCount: p.skillsActivatedCount,
+      catalog: merged.skillsCatalog,
+      originFilter: merged.skillsOriginFilter,
+      totalCount: merged.skillsTotalCount,
+      activatedCount: merged.skillsActivatedCount,
     },
-    busy: p.skillsBusy,
-    error: p.skillsError,
+    busy: merged.skillsBusy,
+    error: merged.skillsError,
     actions: {
       onChangeOriginFilter: p.onChangeSkillsOriginFilter,
       onActivate: p.onActivateSkill,
