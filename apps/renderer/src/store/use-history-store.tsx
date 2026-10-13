@@ -19,7 +19,7 @@ import {
 
 export type HistoryStore = DomainStore<HistoryState, HistoryAction>;
 
-const HistoryStoreContext = createContext<HistoryStore | null>(null);
+export const HistoryStoreContext = createContext<HistoryStore | null>(null);
 HistoryStoreContext.displayName = 'HistoryStoreContext';
 
 export interface HistoryStoreProviderProps {

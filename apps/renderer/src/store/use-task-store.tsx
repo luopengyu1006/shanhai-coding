@@ -24,7 +24,7 @@ import { createTaskStore, type TaskAction, type TaskState } from './task-store.t
 
 export type TaskStore = DomainStore<TaskState, TaskAction>;
 
-const TaskStoreContext = createContext<TaskStore | null>(null);
+export const TaskStoreContext = createContext<TaskStore | null>(null);
 TaskStoreContext.displayName = 'TaskStoreContext';
 
 export interface TaskStoreProviderProps {

@@ -19,7 +19,7 @@ import {
 
 export type PermissionStore = DomainStore<PermissionState, PermissionAction>;
 
-const PermissionStoreContext = createContext<PermissionStore | null>(null);
+export const PermissionStoreContext = createContext<PermissionStore | null>(null);
 PermissionStoreContext.displayName = 'PermissionStoreContext';
 
 export interface PermissionStoreProviderProps {

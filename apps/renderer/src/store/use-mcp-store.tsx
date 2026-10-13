@@ -15,7 +15,7 @@ import { createMcpStore, initialMcpState, type McpAction, type McpState } from '
 
 export type McpStore = DomainStore<McpState, McpAction>;
 
-const McpStoreContext = createContext<McpStore | null>(null);
+export const McpStoreContext = createContext<McpStore | null>(null);
 McpStoreContext.displayName = 'McpStoreContext';
 
 export interface McpStoreProviderProps {

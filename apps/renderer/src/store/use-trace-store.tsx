@@ -19,7 +19,7 @@ import {
 
 export type TraceStore = DomainStore<TraceState, TraceAction>;
 
-const TraceStoreContext = createContext<TraceStore | null>(null);
+export const TraceStoreContext = createContext<TraceStore | null>(null);
 TraceStoreContext.displayName = 'TraceStoreContext';
 
 export interface TraceStoreProviderProps {

@@ -19,7 +19,7 @@ import {
 
 export type SkillsStore = DomainStore<SkillsState, SkillsAction>;
 
-const SkillsStoreContext = createContext<SkillsStore | null>(null);
+export const SkillsStoreContext = createContext<SkillsStore | null>(null);
 SkillsStoreContext.displayName = 'SkillsStoreContext';
 
 export interface SkillsStoreProviderProps {
