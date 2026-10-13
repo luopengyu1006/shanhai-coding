@@ -13,6 +13,77 @@
 
 let launched = false;
 
+// §19 M6-02 / ADR-0074：better-sqlite3 Electron ABI 覆盖。
+//
+//   pnpm 11 isolated linker 把 better-sqlite3 物理放在 .pnpm 共享目录，
+//   desktop 与 storage 都通过 symlink 引用同一份 .node。
+//   storage 单测要 Node ABI (127)，desktop 进程要 Electron ABI (130) ——
+//   不可能一份 .node 同时满足。
+//
+//   解决：Electron 进程内（仅 Electron 进程）启动最早期把共享 .pnpm 目录里的
+//     build/Release/better_sqlite3.node
+//   临时覆盖成 Electron ABI 版本（rebuild-electron.cjs 已编好并落到
+//   desktop/.cache/electron-rebuild/）。Node 进程下 storage 单测看到的还是
+//   原版 Node ABI .node，互不影响。
+//
+//   进程退出前恢复（包含 SIGINT / uncaughtException）—— 否则下次 pnpm verify
+//   storage 单测会因 ABI 不匹配全部挂掉。
+(function installBetterSqlite3AbiSwap() {
+  // 仅 Electron 主进程做这件事（utility / renderer 不需要，原生模块只在主进程加载）
+  if (process.type !== 'browser') return;
+  const path = require('node:path');
+  const fs = require('node:fs');
+  const { createRequire } = require('node:module');
+  const desktopDir = __dirname;
+  const electronAbiCache = path.join(
+    desktopDir,
+    '.cache',
+    'electron-rebuild',
+    'better_sqlite3.node.electron-33.0.0',
+  );
+  if (!fs.existsSync(electronAbiCache)) {
+    // 还没跑过 rebuild-electron.cjs：放过（让 .pnpm 的 Node ABI 仍可用，
+    // 后续 require 时再 ERR_DLOPEN_FAILED 由 main 逻辑报错）
+    return;
+  }
+  // 解析 .pnpm 共享目录里的 better-sqlite3 物理路径
+  //   从 storage 包目录（直接依赖 better-sqlite3）起 createRequire；
+  //   从 desktop 包起会失败（desktop 不直接依赖 better-sqlite3）。
+  const storagePkg = path.join(desktopDir, '..', 'storage', 'package.json');
+  const req = createRequire(storagePkg);
+  let bsPkgPath;
+  try {
+    bsPkgPath = req.resolve('better-sqlite3/package.json');
+  } catch {
+    return;
+  }
+  const bsDir = path.dirname(bsPkgPath);
+  const sharedNodeFile = path.join(bsDir, 'build', 'Release', 'better_sqlite3.node');
+  if (!fs.existsSync(sharedNodeFile)) return;
+  const backup = `${sharedNodeFile}.node-abi.bak`;
+  if (!fs.existsSync(backup)) {
+    fs.copyFileSync(sharedNodeFile, backup);
+  }
+  fs.copyFileSync(electronAbiCache, sharedNodeFile);
+  console.error(
+    `[shanhai:bs-swap] better-sqlite3 → Electron ABI (${fs.statSync(sharedNodeFile).size} bytes)`,
+  );
+  const restore = () => {
+    try {
+      if (fs.existsSync(backup)) fs.copyFileSync(backup, sharedNodeFile);
+    } catch {
+      // 静默：shell 退出会重置工作区
+    }
+  };
+  process.on('exit', restore);
+  for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP', 'SIGBREAK']) {
+    process.on(sig, () => {
+      restore();
+      process.exit(130);
+    });
+  }
+})();
+
 async function main() {
   launched = true;
   let dist;
@@ -52,6 +123,40 @@ function isElectronMain() {
 }
 
 if (isElectronMain()) {
+  // [DEV] forward renderer console + load failures to main stdout (debug-only)
+  //   Helps diagnose blank window: surface JS errors that would otherwise only
+  //   show in DevTools. Safe to leave on — no behavior change in main process.
+  try {
+    const { app: appApi } = require('electron');
+    appApi.on('web-contents-created', (_, wc) => {
+      wc.on('console-message', (_e, level, message, line, source) => {
+        const tag = ['log', 'warn', 'error'][level] ?? 'log';
+        process.stdout.write(`[renderer:${tag}] ${message} (${source}:${line})\n`);
+      });
+      wc.on('did-fail-load', (_e, code, desc, url) => {
+        process.stdout.write(`[renderer:load-fail] ${code} ${desc} ${url}\n`);
+      });
+      wc.on('render-process-gone', (_e, details) => {
+        process.stdout.write(`[renderer:gone] ${JSON.stringify(details)}\n`);
+      });
+      wc.on('did-finish-load', () => {
+        process.stdout.write(`[renderer:did-finish-load] url=${wc.getURL()}\n`);
+      });
+      // Inject a global error hook to capture uncaught exceptions / unhandled rejections
+      //   (Electron renderer's 'render-process-gone' is a last resort; this catches soft errors)
+      wc.executeJavaScript(`(() => {
+        window.addEventListener('error', (e) => {
+          console.error('[uncaught]', e.message, e.filename + ':' + e.lineno + ':' + e.colno, e.error && e.error.stack);
+        });
+        window.addEventListener('unhandledrejection', (e) => {
+          console.error('[unhandled-rejection]', String(e.reason), e.reason && e.reason.stack);
+        });
+      })();`).catch(() => {});
+    });
+  } catch {
+    /* noop in non-electron env */
+  }
+
   // 走顶层 fire-and-forget；内部已 try/catch + exit(1)
   main();
 }

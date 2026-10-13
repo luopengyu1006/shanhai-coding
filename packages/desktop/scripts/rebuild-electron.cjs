@@ -18,16 +18,8 @@
 // §0.1 hard rule 10 实证：编完真跑 `pnpm dev` 验启动 + `pnpm verify` 验不动 Node ABI。
 
 const { createRequire } = require('node:module');
-const {
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  writeFileSync,
-  copyFileSync,
-  rmSync,
-} = require('node:fs');
+const { existsSync, mkdirSync, readFileSync, writeFileSync, copyFileSync } = require('node:fs');
 const { dirname, join, resolve } = require('node:path');
-const { spawnSync } = require('node:child_process');
 
 const here = __dirname;
 const desktopDir = resolve(here, '..');
@@ -69,54 +61,52 @@ async function main() {
     log(`backup Node-ABI .node -> ${nodeAbiBackup}`);
   }
 
-  // 5) 拉 Electron ABI prebuilt（如未缓存）
+  // 5) 拉 / 编译 Electron ABI（better-sqlite3 不发 electron prebuilt，见 ADR-0073）
+  //    → 走 @electron/rebuild 真实本地编译（需要 MSVC + Electron headers）
+  //    → 此前 v1.81 沙箱无 MSVC 阻塞；v1.82 用户装好 VS Community 2022 解锁
   if (!existsSync(electronBsCached)) {
-    const storageBsPrebuild = join(storageBsDir, 'node_modules', '.bin', 'prebuild-install');
-    if (!existsSync(storageBsPrebuild)) {
-      log(`ERROR: prebuild-install not found at ${storageBsPrebuild}`);
-      log('hint: run `pnpm install` first to seed storage deps');
-      process.exit(1);
-    }
+    log(`better-sqlite3 11.3.0 不发 electron prebuilt（v11.x 全系 + v12.x 全系均无）`);
+    log(`fallback to @electron/rebuild (VS Community 2022 + MSVC 14.51 + Electron 33 headers)`);
 
-    // 在隔离 cwd（cacheDir）跑 prebuild-install，target=electron，避免污染 storage。
-    // 必须在临时 cwd 里：prebuild-install 会解 tarball 到 cwd/build/Release/。
-    const tmpCwd = join(cacheDir, '_extract');
-    mkdirSync(tmpCwd, { recursive: true });
-    // 注入 package.json 满足 prebuild-install 探测
-    writeFileSync(
-      join(tmpCwd, 'package.json'),
-      '{"name":"better-sqlite3-fetch","version":"11.3.0"}',
-      'utf-8',
-    );
-
-    log(`fetching Electron ABI prebuilt (target=electron-${electronVersion})...`);
+    const { rebuild } = requireFromHere('@electron/rebuild');
     const start = Date.now();
-    const r = spawnSync(
-      process.execPath,
-      [storageBsPrebuild, `--target=${electronVersion}`, '--runtime=electron', '--tag-prefix=v'],
-      { cwd: tmpCwd, stdio: 'inherit', env: process.env },
-    );
+    try {
+      await rebuild({
+        buildPath: desktopDir,
+        electronVersion,
+        onlyModules: ['better-sqlite3'],
+        force: true,
+        headerURL: 'https://www.electronjs.org/headers',
+        mode: 'sequential',
+      });
+    } catch (e) {
+      log(`ERROR: rebuild failed: ${e?.message ?? e}`);
+      log('hint: set GYP_MSVS_VERSION=2022 and ensure MSVC C++ workload installed');
+      // 关键：失败时从 backup 恢复 Node ABI 版本,让 pnpm verify 还能跑
+      if (existsSync(nodeAbiBackup)) {
+        copyFileSync(nodeAbiBackup, storageBsBuild);
+        log(`restored source .node from backup; pnpm verify should still pass`);
+      }
+      process.exit(1);
+    }
     const ms = Date.now() - start;
-    if (r.status !== 0) {
-      log(`prebuild-install failed (exit ${r.status})`);
-      log(
-        'hint: fallback to @electron/rebuild requires MSVC BuildTools; ' +
-          'check that this Windows machine has VS 2019+ with C++ workload',
-      );
-      rmSync(tmpCwd, { recursive: true, force: true });
-      process.exit(1);
-    }
 
-    const fetched = join(tmpCwd, 'build', 'Release', 'better_sqlite3.node');
-    if (!existsSync(fetched)) {
-      log(`ERROR: prebuild-install returned 0 but ${fetched} not found`);
-      rmSync(tmpCwd, { recursive: true, force: true });
+    // @electron/rebuild 实际把 .node 编到 storage 端的 .pnpm/ 共享目录（不是 desktop nested）
+    //   —— 因为 pnpm 11 isolated linker 只有 storage 包名解析命中那个真实物理目录
+    //   —— buildPath 参数只决定 modulePath 搜索根，不决定产物落点
+    const electronBuiltPath = storageBsBuild; // 已经被 @electron/rebuild 覆盖成 Electron ABI
+    if (!existsSync(electronBuiltPath)) {
+      log(`ERROR: @electron/rebuild succeeded but ${electronBuiltPath} not found`);
       process.exit(1);
     }
-    copyFileSync(fetched, electronBsCached);
-    rmSync(tmpCwd, { recursive: true, force: true });
+    // 立刻把 Electron ABI 版拷到 cache —— storage 端随后必须被恢复成 Node ABI
+    copyFileSync(electronBuiltPath, electronBsCached);
+    const electronAbiSize = readFileSync(electronBsCached).byteLength;
+    // 立刻把 Node ABI 版还原到 storage 端，保证 pnpm verify 仍然绿
+    copyFileSync(nodeAbiBackup, storageBsBuild);
+    const nodeAbiSize = readFileSync(storageBsBuild).byteLength;
     log(
-      `fetched Electron-ABI .node in ${ms}ms (${readFileSync(electronBsCached).byteLength} bytes)`,
+      `@electron/rebuild produced Electron-ABI .node in ${ms}ms (${electronAbiSize} bytes); Node-ABI restored (${nodeAbiSize} bytes)`,
     );
   } else {
     log(`Electron-ABI .node cache hit: ${electronBsCached}`);
@@ -139,7 +129,7 @@ async function main() {
     rebuiltAt: new Date().toISOString(),
     electronVersion,
     electronAbis: { darwin: 130, linux: 130, win32: 130, mas: 130 },
-    method: existsSync(electronBsCached) ? 'prebuild-install (cached)' : 'prebuild-install',
+    method: 'electron-rebuild (VS Community 2022 + MSVC + Electron headers)',
     modules: {
       'better-sqlite3': {
         nodeAbiSource: storageBsBuild,
@@ -159,7 +149,30 @@ async function main() {
   log('done — Electron ABI .node installed at desktop nested path');
 }
 
-main().catch((e) => {
-  log(`FATAL: ${e?.message ?? e}`);
-  process.exit(1);
-});
+async function restoreNodeAbi() {
+  const req = requireFromHere;
+  const storageBsPkgPath = req.resolve('better-sqlite3/package.json', { paths: [storagePkg] });
+  const bsDir = dirname(storageBsPkgPath);
+  const sharedNodeFile = join(bsDir, 'build', 'Release', 'better_sqlite3.node');
+  const backup = `${sharedNodeFile}.node-abi.bak`;
+  if (!existsSync(backup)) {
+    log(`no backup at ${backup}; nothing to restore`);
+    return;
+  }
+  copyFileSync(backup, sharedNodeFile);
+  log(
+    `restored Node-ABI .node -> ${sharedNodeFile} (${readFileSync(sharedNodeFile).byteLength} bytes)`,
+  );
+}
+
+if (process.argv[2] === 'restore-node-abi') {
+  restoreNodeAbi().catch((e) => {
+    log(`FATAL: ${e?.message ?? e}`);
+    process.exit(1);
+  });
+} else {
+  main().catch((e) => {
+    log(`FATAL: ${e?.message ?? e}`);
+    process.exit(1);
+  });
+}

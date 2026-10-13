@@ -11,6 +11,10 @@ import { defineConfig } from 'vite';
 
 export default defineConfig({
   plugins: [react()],
+  // [DEV] base: './' so the built index.html works under file:// (Electron desktop)
+  //   when SHANHAI_RENDERER_MODE=file. Vite defaults to '/' which fails on file://
+  //   because the browser resolves it to file:///assets/... (not found).
+  base: './',
   server: {
     port: 5173,
     strictPort: true,

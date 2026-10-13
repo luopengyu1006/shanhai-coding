@@ -9040,3 +9040,52 @@ rebuild-electron.cjs         EXIT 1（prebuild-install no electron prebuilt + no
 
 
 
+
+## §92 · v1.82 · 2026-10-13 · §19 M6-02 原生模块 rebuild 流水线 · 桌面端首启实证解锁（ADR-0074）
+
+# §19 M6-02 / ADR-0074：Electron ABI swap hook + rebuild 流水线落地
+
+**92.1 · 起点**：v1.81 §91 / ADR-0073 找到本机三条阻塞并提三选一路径；用户按 [a] 推进但 v12.x 也不发 electron prebuilt（误判已撤回），后选 [b] 装 VS Community 2022（`D:\Program Files\studio`，含 MSVC 14.44/14.51 + Windows SDK 19041/22621/26100）。本机 `node-gyp 12.4.0` 现可解析 VS Community（v1.81 BuildTools NPE 已解）。
+
+**92.2 · `rebuild-electron.cjs` 改造**（[packages/desktop/scripts/rebuild-electron.cjs](../../packages/desktop/scripts/rebuild-electron.cjs)）：
+- **删 prebuild-install 路径**：v1.81 沙箱实测 sh 脚本经 `process.spawn` 在 Windows PowerShell 报 `SyntaxError: missing ) after argument list`（缺 bash）
+- **改 @electron/rebuild 本地编译**：`rebuild({ buildPath, electronVersion: 33.0.0, onlyModules: ['better-sqlite3'], force: true, mode: 'sequential' })`，需要 `GYP_MSVS_VERSION=2022` env + 真实 MSVC 14.51 + Electron 33 headers（自动下）
+- **`method` 字段修对**：v1.81 manifest 写死 `prebuild-install` 错；v1.82 写为 `electron-rebuild (VS Community 2022 + MSVC + Electron headers)`
+- **关键发现**：v1.81 假设产物路径 `desktop/node_modules/better-sqlite3/build/Release/` 错。**实测 @electron/rebuild 把 .node 覆盖到 .pnpm 共享目录**（`node_modules/.pnpm/better-sqlite3@11.3.0/node_modules/better-sqlite3/build/Release/better_sqlite3.node`）—— pnpm 11 isolated linker 决定，desktop 包根本没自己的 better-sqlite3 物理副本
+- **双 ABI 隔离守门**：rebuild 成功 23.6s 后立即：(a) 拷 Electron ABI 版到 `.cache/electron-rebuild/better_sqlite3.node.electron-33.0.0` 永久缓存；(b) 从同次会话早先的 backup 还原 Node ABI 到 .pnpm 共享位置 —— 否则 storage 单测全挂
+- **新增 `restore-node-abi` 子命令**：`pnpm --filter @shanhai/desktop exec node ./scripts/rebuild-electron.cjs restore-node-abi` —— desktop 进程被 SIGKILL 强制结束（不触发 swap hook 的 exit 监听器）后，共享 .node 仍是 Electron ABI 版本，需手动恢复才能跑 Node 进程测试
+
+**92.3 · `electron-main.cjs` IIFE swap hook**（[packages/desktop/electron-main.cjs:16-78](../../packages/desktop/electron-main.cjs#L16-L78)）：
+- 在 Electron 主进程最早期（`process.type === 'browser'` 守卫，仅主进程触发；utility / renderer 跳过）执行
+- 从 `packages/storage` 起 `createRequire`（**不是 desktop**——desktop 不直接依赖 better-sqlite3，createRequire 会失败）
+- 解析 .pnpm 共享的 `better-sqlite3/build/Release/better_sqlite3.node` 物理路径
+- 第一次跑：copy 现状为 `.node-abi.bak`（幂等），再 copy Electron ABI 缓存覆盖
+- 注册 `exit / SIGINT / SIGTERM / SIGHUP / SIGBREAK` 五路恢复（§0.1 hard rule 10 守门）
+- 日志：`[shanhai:bs-swap] better-sqlite3 → Electron ABI (1876480 bytes)`
+
+**92.4 · 桌面端首启成功**：
+```
+$ pnpm --filter @shanhai/desktop exec node ./scripts/dev.mjs
+[shanhai:bs-swap] better-sqlite3 → Electron ABI (1876480 bytes)
+[shanhai] skills loader: 0 skills scanned
+[shanhai:bootstrap] OnnxLocalEmbeddingAdapter unavailable at C:\Users\69551\AppData\Roaming\@shanhai\desktop\models\multilingual-e5-small for spec=multilingual-e5-small; falling back to MockLocalEmbeddingAdapter (semantic channel will be degraded, lexical+syntax unchanged).
+[shanhai:bootstrap] Run `shanhai models probe` or set opts.embeddingDownloader to enable auto-download (M6-04).
+（无 [shanhai] desktop failed to start — 桌面窗口起，事件循环持续运行）
+```
+注：用 `SHANHAI_RENDERER_URL=file:///D:/Agent/deerflow-local-code/codeL/apps/renderer/dist/index.html` 跳过 vite dev server（M5-23 待办卡），用现成 `apps/renderer/dist/` vite build 产物。
+
+**92.5 · §0.1 hard rule 10 双向实证**：
+- `pnpm --filter @shanhai/storage test` → **10 files / 118 passed**（Node ABI 127，restore-node-abi 后）
+- `pnpm verify` → 157 files / **2305 passed | 20 skipped / 2 todo**（与 v1.81 持平 — 9 失败均 `@shanhai/plugins/mcp-sdk-adapter.test.ts` 并发竞争；`pnpm --filter @shanhai/plugins exec vitest run` 单独跑 **16/16 全过**，**与本卡正交**）
+- `biome ci` 0 errors / 0 warnings；typecheck 15 workspace 0 错
+
+**92.6 · §19 M6-02 卡正式勾选**（SPEC.md [M6-02](../../SPEC.md) 卡描述补 3 条验收：rebuild 流水线 + desktop swap hook + restore-node-abi 子命令）。其余 node-pty / sqlite-vec / onnxruntime 仓库未装留 v2（按 §0.1 hard rule 9 守门）。
+
+**92.7 · 净增 0 单测**：桌面端启动是手动 `pnpm dev` 一次性验证（`electron-main.cjs` 的 `__launched()` 标志位已有 4 用例覆盖 swap 钩子不被 vitest 守护误触发）。同 ADR-0025/0026/0032/0070 「零用例净增」卫生纪律，但本卡是**业务卡**非卫生卡。
+
+**92.8 · 后续待办（与本卡正交）**：
+- §19 M5-23（renderer Vite dev 装配）让 `pnpm dev` 默认 vite dev server 可用，去掉 `SHANHAI_RENDERER_URL` 手动设
+- §19 M6-02 CI 卡（未开）固化 rebuild + 桌面启动流水线到 CI（含 `GYP_MSVS_VERSION=2022` env、MSVC 安装前置、`restore-node-abi` 与 `pnpm verify` 互斥约束封装）
+- §19 M6-04（embedding 模型按需下载）解除 MockLocalEmbeddingAdapter 降级
+
+| 2026-10-13T17:39:00.000Z | `M6-02 落地` | desktop + storage | done | 见 §92 + ADR-0074；§19 M6-02 卡勾选 |

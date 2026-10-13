@@ -268,16 +268,21 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
   });
 
   // 主窗口
+  //   [DEV] center:true 让窗口强制居中主屏（避免多屏场景窗口被推到屏幕外）
   const window = new BrowserWindowCtor({
     width: 1280,
     height: 800,
     show: false,
+    center: true,
     webPreferences: {
       ...SECURITY_PRESET_WEB_PREFERENCES,
       preload: opts.preloadEntry,
     },
   });
-  window.once('ready-to-show', () => window.show());
+  window.once('ready-to-show', () => {
+    window.show();
+    window.focus();
+  });
   window.on('closed', () => {
     void ipc.dispose();
   });
