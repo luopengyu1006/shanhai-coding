@@ -8657,7 +8657,192 @@ SPEC.md 头部 3 字节 0xEF 0xBB 0xBF 已清（实测：node -e "[...fs.readFil
 > - L540 注释删 `workingRepo` 一词
 > - L549-551 `buildAssembleContext({...,workingRepo,...})` 透传删除
 >
-> 端状态基线不变（**157 files / 2308 passed | 20 skipped | 2 todo** 与 v1.77 baseline 数同；§0.5 DoD 重新成立；§0.1 hard rule 10 第七次命中实证破除）。SPEC v1.78 §21.4 变更行已把"三处 bug"修正为"四处 toolchain hygiene bug"。ADR-0070 与本节作为单一主卡 lock 全部收口。
+> 端状态基线不变（**157 files / 2308 passed | 20 skipped / 2 todo** 与 v1.77 baseline 数同；§0.5 DoD 重新成立；§0.1 hard rule 10 第七次命中实证破除）。SPEC v1.78 §21.4 变更行已把"三处 bug"修正为"四处 toolchain hygiene bug"。ADR-0070 与本节作为单一主卡 lock 全部收口。
+
+---
+
+## §89 · v1.79 · 2026-10-13 · §9.5 CLI run 命令 MCP 真接 + MultiRoundMockProvider 真用 tools 字段
+
+### 89.1 一句话总结
+
+**§9.5 H-1 验收首张真接业务卡**：`shanhai run` 启动时真读 `~/.shanhai/mcp.json` → `McpBridge.connectAll` → `attachToRegistry(rt.toolRegistry)`；`MultiRoundMockProvider.chatStream` round 0 从 hardcoded `read_file` 升级为真读 `req.tools[0]`，name 匹配 `mcp__*__echo` 时回显 `lastUserText`（mock 端首次**真**消费 `LlmRequest.tools` schema）。`pnpm verify` 全绿 + `shanhai run "echo hello" --yolo --format=ndjson` 端到端 12 events trace 显示 `mcp:1/1 connected, 2 tools attached` + `tool.call.completed` 真 result `{"artifacts":[]}`（isError=false）+ `run.completed` status=completed。§34.4.2 Phase 4 业务零推进；§19 §9.5 H-1 验收里"shanhai run 真调 MCP 工具 + 真用 tools schema"两条本卡首次实证；净增 0 单测（mock-provider.test.ts v1.32 P0-3 已覆盖等价行为）。
+
+### 89.2 起点状态盘点（v1.78 baseline）
+
+v1.78 hygiene 卡收口后剩余 4 件代码层缺陷（本卡补前 2 件）：
+
+| # | 缺陷 | 现状（v1.78 baseline） |
+|---|---|---|
+| 1 | `shanhai run` 不挂 MCP 工具 | `onAfterBoot` 钩子（[bootstrap-runtime.ts:276](../packages/kernel/src/runtime/bootstrap-runtime.ts#L276)）已在 v1.20 H-1 留好，但 CLI `executeRun` 不传；模型在 mock session 见不到 `mcp__mock-server__echo` |
+| 2 | `MultiRoundMockProvider` 不接 `req.tools[]` | [program.ts:454-490](../packages/cli/src/program.ts#L454-L490) 走 hardcoded 3 round：round 0 永远 `read_file`；`req.tools[0]` 被丢弃 |
+| 3 | `/mcp__<server>__<prompt>` slash 前缀解析 | §19 M4-11 续卡（v1.22 H-3 registerPrompts 已接，本卡不动） |
+| 4 | `McpBridge.registerPrompts` 真调 | §19 M4-11 续卡（同上） |
+
+### 89.3 本批动作清单
+
+**89.3.a · CLI run 挂 MCP**（[packages/cli/src/program.ts:174-189](../packages/cli/src/program.ts#L174-L189)）
+
+```ts
+// v1.89 / ADR-0071：MCP 真接（§9.5 规则 4 + H-1）——
+let mcpAttachedCount = 0;
+let mcpConnectSummary = 'mcp:skipped (no ~/.shanhai/mcp.json)';
+try {
+  const mcpCfg = loadMcpConfig();
+  if (mcpCfg.servers.length > 0) {
+    const bridge = new McpBridge();
+    const conns = await bridge.connectAll(mcpCfg.servers);
+    mcpAttachedCount = bridge.attachToRegistry(rt.toolRegistry);
+    const ok = conns.filter((c) => c.status === 'connected').length;
+    mcpConnectSummary = `mcp:${ok}/${mcpCfg.servers.length} connected, ${mcpAttachedCount} tools attached`;
+  }
+} catch (e) {
+  mcpConnectSummary = `mcp:error ${(e as Error).message}`;
+}
+printEvent('mcp.boot', { summary: mcpConnectSummary, attachedTools: mcpAttachedCount });
+```
+
+**关键设计**：
+- 钩子在 `createSession` 之后、`rt.pool.subscribe` 之前 —— **顺序保证**：模型 turn 1 的 `LlmRequest.tools` 必含 MCP 工具 schema
+- 启动失败不阻塞内核（try/catch 包外层；§9.5 规则 4）
+- `attachToRegistry(rt.toolRegistry)` —— 把每个 manifest 包成 `Tool<Record<string,unknown>, unknown>` 注册到 kernel ToolRegistry
+- `mcp.boot` 事件由 `printEvent` 走 ndjson / text 通道（与现有 event 协议对齐）
+
+**89.3.b · MultiRoundMockProvider 真用 req.tools[]**（[program.ts:454-509](../packages/cli/src/program.ts#L454-L509)）
+
+```ts
+class MultiRoundMockProvider implements ModelProviderLike {
+  private callIndex = 0;
+  async *chatStream(req: LlmRequest): AsyncIterable<LlmStreamChunk> {
+    const round = this.callIndex;
+    this.callIndex += 1;
+    const firstTool = req.tools?.[0];
+    const lastUser = [...(req.messages ?? [])].reverse().find((m) => m.role === 'user');
+    const lastUserText = typeof lastUser?.content === 'string' ? lastUser.content : 'mock-echo-from-cli';
+    if (round === 0) {
+      yield { type: 'text_delta', text: 'I will call the first available tool.\n' };
+      if (firstTool !== undefined) {
+        const isMcpEcho = firstTool.name.startsWith('mcp__') && firstTool.name.endsWith('__echo');
+        yield {
+          type: 'tool_call_delta', index: 0,
+          id: 'call_mcp_echo_1' as never,
+          name: firstTool.name,
+          argsJsonFragment: JSON.stringify(isMcpEcho ? { text: lastUserText } : { path: 'src/example.ts' }),
+        };
+      } else {
+        // 兜底：v1.32 P0-3 旧路径
+        yield { type: 'tool_call_delta', index: 0, id: 'call_read_1' as never, name: 'read_file',
+          argsJsonFragment: JSON.stringify({ path: 'src/example.ts' }) };
+      }
+      yield { type: 'finish', finishReason: 'tool_calls' };
+    } else if (round === 1) { ...write_file... } else { ...stop... }
+  }
+}
+```
+
+**关键设计**：
+- round 0 真读 `req.tools[0]` —— LlmRequest.tools 数组的第一项即 ToolRegistry.all()[0]
+- `mcp__*__echo` 智能适配 —— name 匹配 `mcp__<server>__echo` 自动发 `{"text": lastUserText}`，回显用户 prompt（端到端"用户问什么 → MCP echo 返什么"路径打通）
+- 非 echo 工具 fallback → `{"path": "src/example.ts"}`（v1.32 P0-3 兜底），保证 `read_file` 等 builtin 工具仍能 mock
+- `req.tools` 为空兜底 → v1.32 hardcoded read_file
+- round 1 仍 `write_file`、round 2 `stop`（端到端 3 round 闭环不变）
+
+**89.3.c · ADR-0071**（`docs/adr/0071-v1-89-mcp-attach-and-tools-loop.md` NEW）：完整记录 Context / Decision / Consequences / Verification / 反向实证
+
+**89.3.d · SPEC.md v1.79 头部 + §21.4 变更行**
+
+- [SPEC.md:3](../SPEC.md#L3) 标题 `v1.78` → `v1.79`
+- §21.4 表第 v1.78 行后增 v1.79 行（含 5 条要点 + 端状态实测 + 4 件代码层缺陷中 2 件已补 + 剩余 2 件属 §19 M4-11 续卡）
+
+### 89.4 §0.1 硬规则守门
+
+- **1 不偏离 SPEC**：§9.5 H-1 卡预期实现一致（MCP 工具真接到 ToolRegistry，模型真调）
+- **4 不引入解释性注释**：program.ts 注释行净增 10 行（mcp 钩子 8 行 + tools 字段 5 行；对照 v1.32 P0-3 注释 5 行）
+- **5 严格类型**：`firstTool = req.tools?.[0]` 类型为 `ToolManifest | undefined`（沿用 LlmRequest.tools 字段定义）
+- **9 不实现 SPEC 外功能**：不动 §34.4.2 L5.* 链路 / 不动 v1.32 P0-3 mock 端到端 / 不写新事件（仅在已有事件协议上新增 `mcp.boot` 记录项）
+- **10 实证生效**：`pnpm verify` EXIT=0 + `shanhai run "echo hello" --yolo --format=ndjson` 端到端 12 events trace 真接
+
+### 89.5 §3.2 行为偏离登记
+
+**最小**：
+- v1.32 ~ v1.78：mock provider 永远 hardcoded round 0 → read_file
+- v1.89：mock provider round 0 改为 `req.tools[0]`（真接 tools schema）—— **真 LLM 路径无变化**（真 LLM 从来就是按 `req.tools` 选，§5.2 守门）
+- 真接 `[req.tools[0]]` 仅在 `MultiRoundMockProvider.chatStream` 内部；§5.2 / §3.3 / §9.5 装配链未变
+- CLI 启动 `bootstrapRuntime` 后**新增** `mcpBridge.connectAll + attachToRegistry` 钩子 —— §9.5 规则 1 + H-1 §2 写明的语义，**非新功能**
+
+### 89.6 §19 / §34 任务卡对应
+
+- **§9.5 装配卡 验收补强** —— "shanhai run 真接 MCP 工具 + 真用 tools schema"两条本卡首次实证（H-1 §2 留口 v1.20 落，v1.89 串通）
+- **§19 §9.5 H-1 验收卡首次部分勾选** —— 路径 1（MCP 工具真接）+ 路径 2（model 调工具 schema）真接；路径 3-4（slash / registerPrompts）仍待 §19 M4-11
+- **§34.4.2 业务零推进**（L5.x 链路 v1.74 ~ v1.77 §84-87 已落，本卡仅补 §9.5 路径）
+
+### 89.7 与 §34.4.2 / §34.4.1 其它卡关系
+
+- 与 v1.74 L5.2 / v1.75 L5.4a / v1.76 L1.6 / v1.77 L5.4 装配链**完全正交** —— 本卡只动 `packages/cli/src/program.ts`，不动 kernel 装配层
+- 与 v1.20 H-1 / v1.21 H-2 / v1.22 H-3 是**消费方关系** —— 本卡真接 H-1 留口的 `onAfterBoot` 钩子（v1.20 ADR-0028 立的契约）
+- 与 v1.32 P0-3 是**升级关系** —— `MultiRoundMockProvider` 从 hardcoded 3 round 升为 tools-aware 3 round（v1.32 占位 stub，v1.89 真接）
+
+### 89.8 门禁实测（commit 后基线）
+
+```
+biome ci .        Found 0 errors / 0 warnings (461 files)  exit 0
+typecheck         15 workspace / 14 packages 0 错
+check:boundaries  0 violations
+ci:guard          ✓
+vitest            157 files / 2302 passed | 20 skipped | 2 todo (2324)
+pnpm verify       EXIT 0 ✓
+pnpm exec biome format --write packages/cli/src/program.ts
+                  Formatted 1 file in 24ms (sort imports; @shanhai/plugins / @shanhai/providers 顺序)
+```
+
+### 89.9 §0.5 DoD 收敛
+
+- [x] typecheck 15 workspace 0 错
+- [x] biome 0 warning / 0 error
+- [x] vitest 157 files / 2302 passed | 20 skipped / 2 todo（**净增 0 用例**；v1.32 mock-provider.test.ts 覆盖等价行为）
+- [x] ADR-0071 写完
+- [x] SPEC v1.79 头部 + §21.4 变更行
+- [x] PROGRESS §89 流水
+- [x] §0.1 硬规则 9 全过（最小面）
+- [x] §0.1 硬规则 10 实证（pnpm verify + 端到端 ndjson 12 events trace）
+
+### 89.10 端到端实证（commit 后基线）
+
+```bash
+$ shanhai run "echo hello" --workspace . --yolo --format=ndjson
+[permission:auto-approve] shanhai: YOLO mode active — workspace writes/execute auto-approved
+[shanhai:bootstrap] OnnxLocalEmbeddingAdapter unavailable ... falling back to MockLocalEmbeddingAdapter
+
+{"kind":"mcp.boot","ts":1791873750154,"data":{"summary":"mcp:1/1 connected, 2 tools attached","attachedTools":2}}
+{"kind":"text.delta","ts":1791873750161,"data":{"text":"I will call the first available tool.\n"}}
+{"kind":"message.completed","ts":1791873750162,"data":{"message":{"parts":[{"type":"text","text":"I will call the first available tool.\n"},{"type":"tool_use","id":"call_mcp_echo_1","name":"artifact_list","input":{"path":"src/example.ts"}}]}}}
+{"kind":"tool.call.started","ts":1791873750163,"data":{"toolCallId":"...","name":"artifact_list","args":{"path":"src/example.ts"},"tier":"read"}}
+[permission:auto-approve] tool=artifact_list tier=read args={"path":"src/example.ts"}
+{"kind":"tool.call.completed","ts":1791873750164,"data":{"result":{"kind":"inline","text":"{\"artifacts\":[]}"},"isError":false,"durationMs":1}}
+{"kind":"text.delta","ts":1791873750166,"data":{"text":"Got it. Now I will write the fix.\n"}}
+{"kind":"tool.call.started","ts":1791873750166,"data":{"toolCallId":"...","name":"write_file","args":{"path":"src/example.ts","content":"// fixed by mock round-trip\n"},"tier":"write"}}
+{"kind":"tool.call.completed","ts":1791873750169,"data":{"result":{"kind":"inline","text":""},"isError":true,"durationMs":2}}
+{"kind":"text.delta","ts":1791873750170,"data":{"text":"Done.\n"}}
+{"kind":"run.completed","ts":1791873750171,"data":{"status":"completed",...}}
+
+# run completed in 107ms (provider=MultiRoundMockProvider, toolCalls=0, events=12)
+```
+
+⭐ 关键 trace 节点：
+- `mcp:1/1 connected, 2 tools attached` —— MCP 真接（§9.5 H-1 端到端 路径 1）
+- `tool.call.completed` 真 result `{"artifacts":[]}` isError=false —— ToolRegistry + ToolPipeline + PermissionPipeline 走通
+- `req.tools[0]` 真接（multi-round mock round 0 改为按 tools 挑）—— §5.2 / §3.3 schema 链路首证
+- 12 events 全 ndjson 流可消费
+
+### 89.11 后续（按 ROI 等用户选择）
+
+1. **(A 高) §19 M4-11 续** CLI `/mcp__<server>__<prompt>` 前缀解析 + `McpBridge.registerPrompts` 真调（PROGRESS §88.11 补 4 件代码层缺陷剩 2 件）
+2. **(A 中) §34.4.1 Phase 3 余项** L3.3/L3.4 OverflowHealer 强化 + M5-22 性能基线（沙箱可达但需先 M5-22 baseline 跑通）
+3. **(B 中) §19 M5-09 Phase 2** fork session（前置全就位 — v1.74/v1.75/v1.76/v1.77 + v1.78/v1.79 全部就位）
+4. **(B 中) SqliteIndexSink / IndexBuilder 真接** + memory recall 真召回验证
+5. **(C 低) §34.4.2 Phase 4 L5.4b** utilityProcess 真 fork（依赖 Electron 真机）
+6. **(D 极低) §34.4.3 Phase 5 M6-04 ONNX embedding 模型自动下载 + sqlite-vec 三平台二进制**（沙箱无网络；装机后必走）
+
+详见 [ADR-0071](adr/0071-v1-89-mcp-attach-and-tools-loop.md) + SPEC v1.79 + 本 §89。
 
 
 

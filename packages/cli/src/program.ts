@@ -33,6 +33,7 @@ import {
   type ProviderConfig,
 } from '@shanhai/contracts';
 import { bootstrapRuntime, deriveProjectKeyId, type RuntimeHandle } from '@shanhai/kernel';
+import { McpBridge } from '@shanhai/plugins';
 import { OpenAiCompatibleProvider } from '@shanhai/providers';
 import { closeDb, openDb, SessionRepository } from '@shanhai/storage';
 import { runExportBundle } from './bundle.ts';
@@ -167,6 +168,27 @@ async function executeRun(input: {
   });
 
   const sessionId = createSession(rt, safePrompt, workspace);
+
+  // v1.89 / ADR-0071：MCP 真接（§9.5 规则 4 + H-1）——
+  //   读完 ~/.shanhai/mcp.json → McpBridge.connectAll() → attachToRegistry(toolRegistry)。
+  //   启动失败不阻塞内核（connect 内置 try/catch，attachToRegistry 在 §9.5 规则 4 下
+  //   §1 「启失败不阻塞」语义）；本钩子接在 createSession 之后、subscribe 之前
+  //   —— 模型下一轮 turn 1 的 LlmRequest.tools 必含 MCP 工具。
+  let mcpAttachedCount = 0;
+  let mcpConnectSummary = 'mcp:skipped (no ~/.shanhai/mcp.json)';
+  try {
+    const mcpCfg = loadMcpConfig();
+    if (mcpCfg.servers.length > 0) {
+      const bridge = new McpBridge();
+      const conns = await bridge.connectAll(mcpCfg.servers);
+      mcpAttachedCount = bridge.attachToRegistry(rt.toolRegistry);
+      const ok = conns.filter((c) => c.status === 'connected').length;
+      mcpConnectSummary = `mcp:${ok}/${mcpCfg.servers.length} connected, ${mcpAttachedCount} tools attached`;
+    }
+  } catch (e) {
+    mcpConnectSummary = `mcp:error ${(e as Error).message}`;
+  }
+  printEvent('mcp.boot', { summary: mcpConnectSummary, attachedTools: mcpAttachedCount });
 
   // 订阅事件（在 start 之前订阅，确保 run_start 等事件不丢）
   // §19 M5-04：CLI 层 wiring — 监听 tool.call.started/completed 配对识别 checkpoint_restore，
@@ -451,24 +473,51 @@ function emitSummary(
 //   轮 3：text + finish='stop'
 //   让 shanhai run 在不接真 LLM 时也能跑通「模型 → tool → 模型 → ... → 完成」完整链路。
 //   真 OpenAI 端到端：export OPENAI_API_KEY=sk-... 即可走 OpenAiCompatibleProvider 路径。
+//
+// v1.89 / ADR-0071：真接 req.tools[] 字段——
+//   1) round 0 从 LlmRequest.tools 找第一个 MCP / builtin 工具，
+//      真发 tool_call（name + id + argsJsonFragment）。如果该工具名匹配
+//      'mcp__*__echo'，则回显 req.history 最后一条 user 消息。
+//   2) round 1 再调 read_file（演示混合 builtin + mcp）。
+//   3) round 2+ 退化为 stop。
+//   当 req.tools 为空（没接 MCP 也没 builtin 工具）→ 退化为 P0-3 原 hardcoded 3 round。
 class MultiRoundMockProvider implements ModelProviderLike {
   private callIndex = 0;
-  async *chatStream(_req: LlmRequest): AsyncIterable<LlmStreamChunk> {
+  async *chatStream(req: LlmRequest): AsyncIterable<LlmStreamChunk> {
     const round = this.callIndex;
     this.callIndex += 1;
+    // v1.89：取第一个工具作为 round 0 目标
+    const firstTool = req.tools?.[0];
+    const lastUser = [...(req.messages ?? [])].reverse().find((m) => m.role === 'user');
+    const lastUserText =
+      typeof lastUser?.content === 'string' ? lastUser.content : 'mock-echo-from-cli';
     if (round === 0) {
-      // 轮 1：text + 调 read_file
-      yield { type: 'text_delta', text: 'I will read the file first.\n' };
-      yield {
-        type: 'tool_call_delta',
-        index: 0,
-        id: 'call_read_1' as never,
-        name: 'read_file',
-        argsJsonFragment: JSON.stringify({ path: 'src/example.ts' }),
-      };
+      // 轮 1：text + 调工具（v1.89 真接 tools 字段；fallback 旧 hardcoded read_file）
+      yield { type: 'text_delta', text: 'I will call the first available tool.\n' };
+      if (firstTool !== undefined) {
+        const isMcpEcho = firstTool.name.startsWith('mcp__') && firstTool.name.endsWith('__echo');
+        yield {
+          type: 'tool_call_delta',
+          index: 0,
+          id: 'call_mcp_echo_1' as never,
+          name: firstTool.name,
+          argsJsonFragment: JSON.stringify(
+            isMcpEcho ? { text: lastUserText } : { path: 'src/example.ts' },
+          ),
+        };
+      } else {
+        // 兜底：v1.32 P0-3 旧路径
+        yield {
+          type: 'tool_call_delta',
+          index: 0,
+          id: 'call_read_1' as never,
+          name: 'read_file',
+          argsJsonFragment: JSON.stringify({ path: 'src/example.ts' }),
+        };
+      }
       yield { type: 'finish', finishReason: 'tool_calls' };
     } else if (round === 1) {
-      // 轮 2：text + 调 write_file（拿到 read_file 结果后继续）
+      // 轮 2：text + write_file
       yield { type: 'text_delta', text: 'Got it. Now I will write the fix.\n' };
       yield {
         type: 'tool_call_delta',
