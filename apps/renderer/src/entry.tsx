@@ -14,6 +14,7 @@
 import { createRoot } from 'react-dom/client';
 import { App, type AppProps, type YoloRiskItem } from './main.tsx';
 import { AppProvider } from './hooks/index.ts';
+import { DensityBridge } from './lib/density-bridge.tsx';
 import './styles.css';
 
 // SPEC §14.1：seed 三个会话，便于左栏可见。
@@ -381,6 +382,8 @@ if (!container) {
 
 createRoot(container).render(
   <AppProvider seed={SEED_PROPS}>
-    <App {...SEED_PROPS} />
+    <DensityBridge>
+      <App {...SEED_PROPS} />
+    </DensityBridge>
   </AppProvider>,
 );

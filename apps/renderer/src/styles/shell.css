@@ -71,12 +71,80 @@
   font-variant-numeric: tabular-nums;
 }
 
-/* 主区：左 sidebar / �?/ �?sidebar */
+/* 主区：左 sidebar / 中 / 右 sidebar
+ * 列宽由 --zh-col-* 变量驱动；阶段 A.6 引入 data-density + @media 断点折叠。
+ *   wide    (≥1280) left=240px, right=280px
+ *   cozy    (≥1024) left=56px  (右栏不变)，中栏主导
+ *   compact (≥768)  right=56px，左/右均折叠
+ *   narrow  (<768)  左/右隐藏，纯中栏
+ */
 .zh-main {
   display: grid;
-  grid-template-columns: 240px 1fr 280px;
+  grid-template-columns:
+    var(--zh-col-left, 240px)
+    minmax(var(--zh-col-center-min, 480px), 1fr)
+    var(--zh-col-right, 280px);
   min-height: 0;
   height: 100%;
+  transition: grid-template-columns var(--zh-motion-medium) var(--zh-ease);
+}
+
+/* 断点：cozy（≥1024 且 <1280）—— 左栏折叠 */
+@media (max-width: 1279px) and (min-width: 1024px) {
+  .zh-main {
+    grid-template-columns:
+      var(--zh-col-collapsed, 56px)
+      minmax(0, 1fr)
+      var(--zh-col-right, 280px);
+  }
+}
+
+/* 断点：compact（≥768 且 <1024）—— 左/右均折叠 */
+@media (max-width: 1023px) and (min-width: 768px) {
+  .zh-main {
+    grid-template-columns:
+      var(--zh-col-collapsed, 56px)
+      minmax(0, 1fr)
+      var(--zh-col-collapsed, 56px);
+  }
+  .zh-sidebar-head .zh-sidebar-title {
+    display: none; /* 折叠态隐藏标题 */
+  }
+}
+
+/* 断点：narrow（<768）—— 左/右隐藏，纯中栏 */
+@media (max-width: 767px) {
+  .zh-main {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .zh-sidebar--left,
+  .zh-sidebar--right {
+    display: none;
+  }
+}
+
+/* data-density 显式覆盖（useDensity hook 写入）—— 与 @media 同步但允许 JS 主导
+ * 用于 dev 工具 / 可访问性覆盖。 */
+:root[data-density="wide"] .zh-main {
+  grid-template-columns: var(--zh-col-left, 240px) minmax(0, 1fr) var(--zh-col-right, 280px);
+}
+:root[data-density="cozy"] .zh-main {
+  grid-template-columns:
+    var(--zh-col-collapsed, 56px) minmax(0, 1fr) var(--zh-col-right, 280px);
+}
+:root[data-density="compact"] .zh-main {
+  grid-template-columns:
+    var(--zh-col-collapsed, 56px) minmax(0, 1fr) var(--zh-col-collapsed, 56px);
+}
+:root[data-density="compact"] .zh-sidebar-head .zh-sidebar-title {
+  display: none;
+}
+:root[data-density="narrow"] .zh-main {
+  grid-template-columns: minmax(0, 1fr);
+}
+:root[data-density="narrow"] .zh-sidebar--left,
+:root[data-density="narrow"] .zh-sidebar--right {
+  display: none;
 }
 
 /* sidebar 通用 */
