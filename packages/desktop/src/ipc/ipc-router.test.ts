@@ -286,6 +286,7 @@ function makePoolRouter(opts: { poolMax?: number } = {}) {
     router,
     runtime,
     sent,
+    subscribed,
     cleanup: () => {
       void router.dispose();
       void pool.shutdown();
@@ -625,6 +626,248 @@ const VALID_INPUT = {
     outputSink: 'session_only' as const,
   },
 };
+
+/**
+ * §B.3.b：runtime session 事件真实接入 IpcRouter.route()
+ *
+ *   subscribe 后 pool.subscribe 注册的 callback 收到 orchestrator 派发的
+ *   AgentEvent → 应送到 route() → 经节流 / 背压 → sink.send。
+ *   验证：
+ *     * 单 session text.delta 走 throttlingSink，窗口内合并后下发
+ *     * 多 session 各自独立派发，sessionId 闭包隔离（不会串 session）
+ *     * subscribe 同 session 多次 → 多次派发（multi-subscriber）
+ *     * unsubscribe 后 callback 不再被派发
+ *     * state-change 类事件（tool.call.completed）默认立即 forward（不经 textBatch）
+ *     * budget.update 在 budgetMinIntervalMs 内的多次派发被节流
+ */
+describe('IpcRouter — §B.3.b session 事件真实接入 route()', () => {
+  // 注：makePoolRouter 的 stub runtime.pool.subscribe → orchestrator.subscribe，
+  //   subscribed[] 收集所有 (sessionId, fn) 对。
+  function pushOrchestratorEvent(
+    ctx: ReturnType<typeof makePoolRouter>,
+    sessionId: string,
+    event: AgentEvent,
+  ) {
+    // 把 orchestrator.subscribe 注册的回调 fn 按 sessionId 派发
+    for (const sub of ctx.subscribed) {
+      if (sub.sessionId === sessionId) sub.fn(event);
+    }
+  }
+
+  it('subscribe 后 orchestrator 派发 text.delta → route → sink（窗口内合并）', async () => {
+    const ctx = makePoolRouter();
+    try {
+      await ctx.router.handle('shanhai.session.open', {
+        params: { sessionId: SID_A },
+      } as never);
+      await ctx.router.handle('shanhai.session.subscribe', {
+        params: { sessionId: SID_A },
+      } as never);
+      // orchestrator 派发 3 条 text.delta
+      pushOrchestratorEvent(ctx, SID_A, {
+        kind: 'text.delta',
+        runId: 'r' as never,
+        messageId: 'm1' as never,
+        text: 'hello ',
+      });
+      pushOrchestratorEvent(ctx, SID_A, {
+        kind: 'text.delta',
+        runId: 'r' as never,
+        messageId: 'm1' as never,
+        text: 'world',
+      });
+      pushOrchestratorEvent(ctx, SID_A, {
+        kind: 'text.delta',
+        runId: 'r' as never,
+        messageId: 'm1' as never,
+        text: '!',
+      });
+      // 窗口期内合并（默认 16ms）→ 全部 < 8KB → 16ms 后一次性 flush
+      await new Promise((r) => setTimeout(r, 30));
+      expect(ctx.sent.length).toBe(1);
+      const env = ctx.sent[0]!;
+      expect(env.channel).toBe('shanhai.event');
+      expect(env.sessionId).toBe(SID_A);
+      expect((env.event as { text?: string }).text).toBe('hello world!');
+    } finally {
+      ctx.cleanup();
+    }
+  });
+
+  it('多 session 各自派发互不串（sessionId 闭包隔离）', async () => {
+    const ctx = makePoolRouter();
+    try {
+      await ctx.router.handle('shanhai.session.open', {
+        params: { sessionId: SID_A },
+      } as never);
+      await ctx.router.handle('shanhai.session.open', {
+        params: { sessionId: SID_B },
+      } as never);
+      await ctx.router.handle('shanhai.session.subscribe', {
+        params: { sessionId: SID_A },
+      } as never);
+      await ctx.router.handle('shanhai.session.subscribe', {
+        params: { sessionId: SID_B },
+      } as never);
+      pushOrchestratorEvent(ctx, SID_A, {
+        kind: 'text.delta',
+        runId: 'r' as never,
+        messageId: 'ma' as never,
+        text: 'A',
+      });
+      pushOrchestratorEvent(ctx, SID_B, {
+        kind: 'text.delta',
+        runId: 'r' as never,
+        messageId: 'mb' as never,
+        text: 'B',
+      });
+      await new Promise((r) => setTimeout(r, 30));
+      expect(ctx.sent.length).toBe(2);
+      const bySession = ctx.sent.reduce<Record<string, string>>((acc, e) => {
+        const m = e.event as { text?: string };
+        acc[e.sessionId] = (acc[e.sessionId] ?? '') + (m.text ?? '');
+        return acc;
+      }, {});
+      expect(bySession[SID_A]).toBe('A');
+      expect(bySession[SID_B]).toBe('B');
+    } finally {
+      ctx.cleanup();
+    }
+  });
+
+  it('同 session 多次 subscribe → 多次派发（multi-subscriber 模式）', async () => {
+    const ctx = makePoolRouter();
+    try {
+      await ctx.router.handle('shanhai.session.open', {
+        params: { sessionId: SID_A },
+      } as never);
+      await ctx.router.handle('shanhai.session.subscribe', {
+        params: { sessionId: SID_A },
+      } as never);
+      await ctx.router.handle('shanhai.session.subscribe', {
+        params: { sessionId: SID_A },
+      } as never);
+      // §B.3.b：每个 subscribe 注册独立 callback，orchestrator 应收到 2 个 fn
+      // 一次 orchestrator 派发 → 2 个 fn → 2 次 route() → 2 条 sink（不同 subscriptionId 独立 buffer）
+      expect(ctx.subscribed.length).toBe(2);
+      pushOrchestratorEvent(ctx, SID_A, {
+        kind: 'tool.call.completed',
+        runId: 'r' as never,
+        toolCallId: 't1' as never,
+        result: { kind: 'inline', text: 'done' },
+        isError: false,
+        durationMs: 10,
+      });
+      // state-change 类事件不走 bufferText，立即 forward
+      expect(ctx.sent.length).toBe(2);
+      expect(ctx.sent.every((e) => e.sessionId === SID_A)).toBe(true);
+      expect(
+        ctx.sent.every((e) => (e.event as { kind: string }).kind === 'tool.call.completed'),
+      ).toBe(true);
+    } finally {
+      ctx.cleanup();
+    }
+  });
+
+  it('unsubscribe 后 callback 不再被派发（dispose 也清）', async () => {
+    const ctx = makePoolRouter();
+    try {
+      await ctx.router.handle('shanhai.session.open', {
+        params: { sessionId: SID_A },
+      } as never);
+      const sub = (await ctx.router.handle('shanhai.session.subscribe', {
+        params: { sessionId: SID_A },
+      } as never)) as { ok: boolean; result?: { subscriptionId: number } };
+      const subId = sub.result!.subscriptionId;
+      pushOrchestratorEvent(ctx, SID_A, {
+        kind: 'tool.call.completed',
+        runId: 'r' as never,
+        toolCallId: 't1' as never,
+        result: { kind: 'inline', text: 'done' },
+        isError: false,
+        durationMs: 10,
+      });
+      expect(ctx.sent.length).toBe(1);
+      // unsubscribe
+      await ctx.router.handle('shanhai.session.unsubscribe', {
+        params: { sessionId: SID_A, subscriptionId: subId },
+      } as never);
+      // 模拟 orchestrator 已移除 fn（unsubscribe 真接时 set 不应包含此 fn）
+      //   本测试中 stub 的 unsubscribe 会从 subscribed[] 移除对应 fn → 后续 pushOrchestratorEvent 不再触发
+      const lenBefore = ctx.sent.length;
+      pushOrchestratorEvent(ctx, SID_A, {
+        kind: 'tool.call.completed',
+        runId: 'r' as never,
+        toolCallId: 't2' as never,
+        result: { kind: 'inline', text: 'done' },
+        isError: false,
+        durationMs: 10,
+      });
+      expect(ctx.sent.length).toBe(lenBefore);
+    } finally {
+      ctx.cleanup();
+    }
+  });
+
+  it('budget.update 在 budgetMinIntervalMs（2s）内的多次派发被节流', async () => {
+    const ctx = makePoolRouter();
+    try {
+      await ctx.router.handle('shanhai.session.open', {
+        params: { sessionId: SID_A },
+      } as never);
+      await ctx.router.handle('shanhai.session.subscribe', {
+        params: { sessionId: SID_A },
+      } as never);
+      // 第一次派发会立即下发（budgetLastFlushAt === 0）
+      pushOrchestratorEvent(ctx, SID_A, {
+        kind: 'budget.update',
+        runId: 'r' as never,
+        report: {
+          usedCostUsd: 1,
+          capCostUsd: 10,
+          usageRatio: 0.1,
+          dailyUsedCostUsd: 1,
+          monthlyUsedCostUsd: 1,
+        } as never,
+      });
+      expect(ctx.sent.length).toBe(1);
+      // 2s 内的派发应被节流（默认 budgetMinIntervalMs = 2000）；delta 需 < 1%
+      pushOrchestratorEvent(ctx, SID_A, {
+        kind: 'budget.update',
+        runId: 'r' as never,
+        report: {
+          usedCostUsd: 2,
+          capCostUsd: 10,
+          usageRatio: 0.105, // delta = 0.005 < 0.01
+          dailyUsedCostUsd: 2,
+          monthlyUsedCostUsd: 2,
+        } as never,
+      });
+      // 节流（间隔 < 2s 且 delta < 1%）；不会下发
+      expect(ctx.sent.length).toBe(1);
+    } finally {
+      ctx.cleanup();
+    }
+  });
+
+  it('subscribe callback 抛错时不应中断 router.route 路径（route 自身不抛）', async () => {
+    const ctx = makePoolRouter();
+    try {
+      await ctx.router.handle('shanhai.session.open', {
+        params: { sessionId: SID_A },
+      } as never);
+      await ctx.router.handle('shanhai.session.subscribe', {
+        params: { sessionId: SID_A },
+      } as never);
+      // route() 自身应当容忍 event.kind 不存在 / 异常等边界（不抛错给 caller）
+      expect(() =>
+        ctx.router.route({ sessionId: SID_A, event: { kind: 'unknown.kind' } as never }),
+      ).not.toThrow();
+    } finally {
+      ctx.cleanup();
+    }
+  });
+});
 
 describe('IpcRouter — §19 M5-11 任务面板 IPC', () => {
   it('shanhai.task.create 合法 cron → ok + taskId + nextRunAt', async () => {

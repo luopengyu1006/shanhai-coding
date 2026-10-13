@@ -601,8 +601,15 @@ export class IpcRouter {
     const id = this.nextSubscriptionId++;
     // §34.4.2 Phase 4 P0 / L5.4a（v1.75）/ ADR-0067：caller 改走 pool.subscribe
     //   （RuntimePool.subscribe 真接 orchestrator.subscribe；L5.4b utilityProcess
-    //   真进程化时由 MultiInstancePool 自动按 subPool 转发）
-    const off = this.runtime.pool.subscribe(sessionId, () => undefined);
+    //   真进程化时由 MultiInstancePool 自动按 subPool 转发）。
+    //
+    // §B.3.b：callback 不再是 noop；把 orchestrator 派发的 AgentEvent 送进 Router，
+    //   由 route() 统一节流 + 转发到 sink（throttling/buffering/webContents.send）。
+    //   sessionId 在闭包里捕获——同一 sessionId 可多次 subscribe，每个 callback 独立
+    //   派发，dispose 时一并清理。
+    const off = this.runtime.pool.subscribe(sessionId, (event) => {
+      this.route({ sessionId, event });
+    });
     let bucket = this.subsBySession.get(sessionId);
     if (!bucket) {
       bucket = new Map();
