@@ -7,6 +7,10 @@ import { initialPermissionState, type PermissionState } from '../store/permissio
 import { initialHistoryState, type HistoryState } from '../store/history-store.ts';
 import { initialSkillsState, type SkillsState } from '../store/skills-store.ts';
 import {
+  initialDashboardV2State,
+  type DashboardV2State,
+} from '../store/dashboard-v2-store.ts';
+import {
   selectDashboard,
   selectHistory,
   selectMcp,
@@ -22,6 +26,7 @@ import type { McpServerListEntryView, McpToolView } from '../app/mcp-settings-pa
 import type { PermissionRuleView } from '../app/permission-rules.tsx';
 import type { SessionHistoryItemView, SessionHistorySearchResultView } from '../app/session-history.tsx';
 import type { SkillCatalogView } from '../app/skills-catalog.tsx';
+import type { BudgetStatusView } from '@shanhai/contracts';
 
 /**
  * 构造一个最小可用的 AppProps 用于 selector 单测；
@@ -461,6 +466,78 @@ describe('hooks/selectors/selectDashboard', () => {
     const r = selectDashboard(p);
     expect(r.busy).toBe(true);
     expect(r.error).toBe('failed');
+  });
+
+  it('§C+.7：dashboardV2Store=null → fallback（main.test.tsx 兼容）', () => {
+    const budget: BudgetStatusView = {
+      allowed: true,
+      scope: null,
+      usedCostUsd: 1.49,
+      capCostUsd: 10,
+      remainingUsd: 8.51,
+      reason: 'within budget',
+      dailyUsedCostUsd: 1.49,
+      dailyCapCostUsd: 10,
+      monthlyUsedCostUsd: 18.7,
+      monthlyCapCostUsd: 200,
+      asOfIsoTimestamp: '2026-10-12T10:30:00.000Z',
+    };
+    const p = {
+      ...baseProps(),
+      dashboardV2: {
+        scope: 'today' as const,
+        byRole: [],
+        byModel: [],
+        cacheHitSeries: [],
+        budgetStatus: budget,
+        busy: false,
+        error: null,
+      },
+    } as AppProps;
+    const r = selectDashboard(p, null);
+    expect(r.data.v2?.scope).toBe('today');
+    expect((r.data.v2?.budgetStatus as BudgetStatusView).usedCostUsd).toBe(1.49);
+  });
+
+  it('§C+.7：dashboardV2Store 提供 byRole / scope / busy / error → 覆盖 base', () => {
+    const budget: BudgetStatusView = {
+      allowed: true,
+      scope: null,
+      usedCostUsd: 0.5,
+      capCostUsd: 10,
+      remainingUsd: 9.5,
+      reason: 'live',
+      dailyUsedCostUsd: 0.5,
+      dailyCapCostUsd: 10,
+      monthlyUsedCostUsd: 1.0,
+      monthlyCapCostUsd: 200,
+      asOfIsoTimestamp: '2026-10-12T10:30:00.000Z',
+    };
+    const ds: DashboardV2State = {
+      ...initialDashboardV2State,
+      scope: 'month',
+      byRole: [
+        {
+          role: 'planner',
+          totalCostUsd: 0.42,
+          totalPromptTokens: 1000,
+          totalCompletionTokens: 200,
+          totalCachedTokens: 500,
+          callCount: 10,
+        },
+      ],
+      byModel: [],
+      cacheHitSeries: [],
+      budgetStatus: budget,
+      busy: true,
+      error: 'live-error',
+    };
+    const p = baseProps();
+    const r = selectDashboard(p, ds);
+    expect(r.data.v2?.scope).toBe('month');
+    expect((r.data.v2?.byRole as readonly { role: string }[])?.length).toBe(1);
+    expect(r.busy).toBe(true);
+    expect(r.error).toBe('live-error');
   });
 });
 

@@ -15,6 +15,7 @@ import type { McpState } from '../store/mcp-store.ts';
 import type { PermissionState } from '../store/permission-store.ts';
 import type { HistoryState } from '../store/history-store.ts';
 import type { SkillsState } from '../store/skills-store.ts';
+import type { DashboardV2State } from '../store/dashboard-v2-store.ts';
 import { applyStoreToProps } from '../store/store-to-props.ts';
 
 export function selectSession(p: AppProps, store: SessionState | null = null) {
@@ -141,14 +142,18 @@ export function selectMcp(p: AppProps, mcpStore: McpState | null = null) {
   };
 }
 
-export function selectDashboard(p: AppProps) {
+export function selectDashboard(p: AppProps, dashboardV2Store: DashboardV2State | null = null) {
+  // §C+.7：dashboard v2 域（scope / byRole / byModel / cacheHitSeries / budgetStatus /
+  //   busy / error）走 store 投影；legacy dashboard 保持 AppProps。
+  //   actions 保持 AppProps。
+  const merged = applyStoreToProps(p, null, null, null, null, null, null, dashboardV2Store);
   return {
     data: {
       legacy: p.dashboard,
-      v2: p.dashboardV2,
+      v2: merged.dashboardV2,
     },
-    busy: p.dashboardV2?.busy ?? false,
-    error: p.dashboardV2?.error ?? null,
+    busy: merged.dashboardV2?.busy ?? false,
+    error: merged.dashboardV2?.error ?? null,
     actions: {
       onRefreshV2: p.onRefreshDashboardV2,
       onChangeScope: p.onChangeDashboardV2Scope,

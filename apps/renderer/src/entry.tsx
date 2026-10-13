@@ -23,6 +23,7 @@ import { McpStoreProvider } from './store/use-mcp-store.tsx';
 import { PermissionStoreProvider } from './store/use-permission-store.tsx';
 import { HistoryStoreProvider } from './store/use-history-store.tsx';
 import { SkillsStoreProvider } from './store/use-skills-store.tsx';
+import { DashboardV2StoreProvider } from './store/use-dashboard-v2-store.tsx';
 import './styles.css';
 
 // SPEC §14.1：seed 三个会话，便于左栏可见。
@@ -405,9 +406,11 @@ const root = isPreview ? (
             <PermissionStoreProvider>
               <HistoryStoreProvider>
                 <SkillsStoreProvider>
-                  <DensityBridge>
-                    <App {...SEED_PROPS} />
-                  </DensityBridge>
+                  <DashboardV2StoreProvider>
+                    <DensityBridge>
+                      <App {...SEED_PROPS} />
+                    </DensityBridge>
+                  </DashboardV2StoreProvider>
                 </SkillsStoreProvider>
               </HistoryStoreProvider>
             </PermissionStoreProvider>
