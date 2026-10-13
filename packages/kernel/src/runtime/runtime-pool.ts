@@ -55,6 +55,18 @@ export interface RuntimePoolOptions {
    *   §0.1 hard rule 10：不注入 → subscribe 返 noop，caller 不会抛。
    */
   subscribe?: (sessionId: SessionId, fn: (e: AgentEvent) => void) => () => void;
+  /**
+   * §34.4.2 Phase 4 P0 / L5.4 装配 / ADR-0069（v1.77）：session 释放 hook。
+   *   实际由 `bootstrap-runtime.ts` 注入为
+   *   `(sid) => { try { clearReadTracker(sid) } catch {} }` —— §34.4.2 L5.1
+   *   writeFileReadTracker LRU 在 session 关闭时显式清，避免 1024+ session 后
+   *   LRU 反复 evict 抖动（详见 ADR-0065 §6 限制）。
+   *
+   *   §0.1 hard rule 10：不注入 / 抛错 → 都不阻塞 release。
+   *   §3.2 分层：duck-type 避免 kernel 强依赖 tools-builtin 包（kernel 是 headless
+   *   runtime；tools-builtin 是 builtin 工具集）。
+   */
+  onSessionReleased?: (sessionId: SessionId) => void;
 }
 
 export interface PoolSessionHandle {
@@ -103,6 +115,8 @@ export class RuntimePool {
     sessionId: SessionId,
     fn: (e: AgentEvent) => void,
   ) => () => void;
+  /** §34.4.2 Phase 4 P0 / L5.4 装配 / ADR-0069（v1.77）：session 释放 hook。 */
+  protected readonly onSessionReleasedHook: (sessionId: SessionId) => void;
   /** sessionId → 当前 attach 状态 */
   protected readonly active = new Map<SessionId, ActiveSession>();
   /** 心跳失败但尚未 release 的 sessionId；caller 可据此重连或撤销 */
@@ -132,6 +146,11 @@ export class RuntimePool {
       (() => {
         // §0.1 hard rule 10：不注入时返 noop，不阻塞 caller
         return () => undefined;
+      });
+    this.onSessionReleasedHook =
+      opts.onSessionReleased ??
+      (() => {
+        // §0.1 hard rule 10：不注入时 noop，不阻塞 release
       });
   }
 
@@ -187,6 +206,14 @@ export class RuntimePool {
       cur.stopHeartbeat();
     } catch {
       // ignore：定时器清理失败不阻塞 release
+    }
+    // §34.4.2 Phase 4 P0 / L5.4 装配 / ADR-0069（v1.77）：调 onSessionReleased 钩子
+    //   在 session_lock 释放前（先清 tracker → 再释放锁，避免新 session 接管时
+    //   误用旧 tracker 条目）。失败不抛（§0.1 hard rule 10）。
+    try {
+      this.onSessionReleasedHook(sessionId);
+    } catch {
+      // ignore：tracker 清理失败不阻塞 release
     }
     try {
       return this.sessionLockRepo.release(sessionId, this.ownerPid);

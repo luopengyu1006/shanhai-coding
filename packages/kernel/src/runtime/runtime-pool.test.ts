@@ -524,3 +524,116 @@ describe('RoundRobinScheduler — §34.4.2 L5.4a / ADR-0067', () => {
     expect(() => s.pick(SID_A, 0)).toThrow(/subPoolCount/);
   });
 });
+
+// §34.4.2 Phase 4 P0 / L5.4 装配 / ADR-0069（v1.77）：RuntimePool.release
+//   调 onSessionReleased 钩子 —— §34.4.2 L5.1 / ADR-0065 writeFileReadTracker LRU
+//   在 session 关闭时显式清
+describe('RuntimePool.onSessionReleased — §34.4.2 L5.4 装配 / ADR-0069 (v1.77)', () => {
+  function setupWithHook(onSessionReleased?: (sid: SessionId) => void) {
+    const db = openDb({ readonly: false, filePath: ':memory:' });
+    runMigrations(db);
+    const repo = new SessionLockRepository(db);
+    const pool = new RuntimePool({
+      sessionLockRepo: repo,
+      ownerPid: 1234,
+      poolMax: 4,
+      // fake heartbeat
+      setHeartbeatTimer: (cb) => {
+        return () => undefined;
+      },
+      ...(onSessionReleased ? { onSessionReleased } : {}),
+    });
+    return { db, repo, pool };
+  }
+
+  it('release 调 onSessionReleased(sid) 一次', () => {
+    const calls: SessionId[] = [];
+    const { db, pool } = setupWithHook((sid) => calls.push(sid));
+    try {
+      pool.acquire(SID_A);
+      pool.release(SID_A);
+      expect(calls).toEqual([SID_A]);
+    } finally {
+      void pool.shutdown();
+      closeDb(db);
+    }
+  });
+
+  it('shutdown 多次调 onSessionReleased（每个 active session 一次）', () => {
+    const calls: SessionId[] = [];
+    const { db, pool } = setupWithHook((sid) => calls.push(sid));
+    try {
+      pool.acquire(SID_A);
+      pool.acquire(SID_B);
+      pool.acquire(SID_C);
+      void pool.shutdown();
+      expect(calls.sort()).toEqual([SID_A, SID_B, SID_C].sort());
+    } finally {
+      closeDb(db);
+    }
+  });
+
+  it('release 不存在 session → 不调 onSessionReleased（避免误清）', () => {
+    const calls: SessionId[] = [];
+    const { db, pool } = setupWithHook((sid) => calls.push(sid));
+    try {
+      pool.acquire(SID_A);
+      pool.release(SID_A);
+      // 二次 release 不存在 → false，不调钩子
+      expect(pool.release(SID_A)).toBe(false);
+      expect(calls).toEqual([SID_A]);
+    } finally {
+      void pool.shutdown();
+      closeDb(db);
+    }
+  });
+
+  it('onSessionReleased 抛错 → release 仍返回正常（§0.1 hard rule 10）', () => {
+    const calls: SessionId[] = [];
+    const { db, pool } = setupWithHook((sid) => {
+      calls.push(sid);
+      throw new Error('tracker cleanup failed');
+    });
+    try {
+      pool.acquire(SID_A);
+      // 抛错也不阻塞 release（§0.1 hard rule 10）
+      expect(() => pool.release(SID_A)).not.toThrow();
+      expect(calls).toEqual([SID_A]);
+      // session_lock 仍正常释放
+      expect(pool.status().active).toBe(0);
+    } finally {
+      void pool.shutdown();
+      closeDb(db);
+    }
+  });
+
+  it('onSessionReleased 未注入 → release 仍正常（§0.1 hard rule 9 守门）', () => {
+    const { db, pool } = setupWithHook(undefined);
+    try {
+      pool.acquire(SID_A);
+      expect(() => pool.release(SID_A)).not.toThrow();
+      expect(pool.status().active).toBe(0);
+    } finally {
+      void pool.shutdown();
+      closeDb(db);
+    }
+  });
+
+  it('onSessionReleased 在 session_lock 释放前调（避免新 session 接管时误用旧 tracker）', () => {
+    const order: string[] = [];
+    const { db, repo, pool } = setupWithHook(() => order.push('hook'));
+    const origRelease = repo.release.bind(repo);
+    repo.release = ((sid, pid) => {
+      order.push('lock');
+      return origRelease(sid, pid);
+    }) as typeof repo.release;
+    try {
+      pool.acquire(SID_A);
+      pool.release(SID_A);
+      expect(order).toEqual(['hook', 'lock']);
+    } finally {
+      void pool.shutdown();
+      closeDb(db);
+    }
+  });
+});

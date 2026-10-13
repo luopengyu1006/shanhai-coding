@@ -93,6 +93,9 @@ import { TracerImpl } from '@shanhai/telemetry';
 import {
   ALL_M1_TOOLS,
   ALL_M3_TOOLS,
+  // §34.4.2 Phase 4 P0 / L5.4 装配 / ADR-0069（v1.77）：§34.4.2 L5.1
+  //   writeFileReadTracker LRU 在 session 关闭时显式清（详见 ADR-0065 §6）
+  clearReadTracker,
   createRipgrepSearchService,
   createSemanticSearchService,
 } from '@shanhai/tools-builtin';
@@ -627,7 +630,17 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
   //   §34.4.2 Phase 4 P0 / L5.4a（v1.75）/ ADR-0067：orchestrator 透传给 buildRuntimePool
   //   让 RuntimePool.subscribe 真接 orchestrator.subscribe（caller 改走 pool.subscribe）。
   //   拆出 helper 以让主函数 complexity ≤ 15。
-  const pool = buildRuntimePool(sessionLockRepo, orchestrator, opts);
+  // §34.4.2 Phase 4 P0 / L5.4 装配 / ADR-0069（v1.77）：构造 RuntimePool 时
+  //   注入 onSessionReleased 钩子 → release 时调 clearReadTracker 清 writeFileReadTracker
+  //   LRU（避免 1024+ session 后 LRU 反复 evict 抖动）
+  const onSessionReleased = (sid: import('@shanhai/contracts').SessionId): void => {
+    try {
+      clearReadTracker(sid);
+    } catch {
+      // §0.1 hard rule 10：clearReadTracker 抛错不阻塞 release
+    }
+  };
+  const pool = buildRuntimePool(sessionLockRepo, orchestrator, opts, onSessionReleased);
   // §9.5：MCP 桥接时机点。runtime 已 ready、toolRegistry 已注册 builtin 但 orchestrator 还未消费；
   //   CLI/desktop 在这里连 McpBridge + attachToRegistry(registry) → MCP 工具对后续 select() 立即可见
   if (opts.onAfterBoot) {
@@ -733,10 +746,15 @@ export async function heartbeat(rt: RuntimeHandle): Promise<'ready' | 'shutdown'
 //   与 §3.2 DI 一致（ownerPid / now / setHeartbeatTimer 全部可注入用于测试）。
 //   §34.4.2 Phase 4 P0 / L5.4a（v1.75）/ ADR-0067：orchestrator 透传给 RuntimePool.subscribe
 //   让 caller 改走 pool.subscribe（不再直连 orchestrator.subscribe）。
+//   §34.4.2 Phase 4 P0 / L5.4 装配 / ADR-0069（v1.77）：onSessionReleased 钩子
+//   在 release 时清 writeFileReadTracker（§34.4.2 L5.1 / ADR-0065）。
 function buildRuntimePool(
   sessionLockRepo: SessionLockRepository,
   orchestrator: Orchestrator,
   opts: RuntimeBootstrapOptions,
+  // §34.4.2 Phase 4 P0 / L5.4 装配 / ADR-0069（v1.77）：session 释放回调
+  //   注入 clearReadTracker（duck-type 避免 kernel 强依赖 tools-builtin 内部细节）
+  onSessionReleased?: (sessionId: import('@shanhai/contracts').SessionId) => void,
 ): RuntimePool {
   const poolOpts: RuntimePoolOptions = {
     sessionLockRepo,
@@ -750,6 +768,10 @@ function buildRuntimePool(
     //   orchestrator.subscribe；caller 改走 pool.subscribe，给 L5.4b utilityProcess
     //   真进程化铺路（Step 2 时 MultiInstancePool 按 subPool 选 subscribe 转发）
     subscribe: orchestrator.subscribe.bind(orchestrator),
+    // §34.4.2 Phase 4 P0 / L5.4 装配 / ADR-0069（v1.77）：session 释放时清
+    //   writeFileReadTracker（详见 ADR-0065 §6 限制：避免 1024+ session 后
+    //   LRU 反复 evict 抖动）
+    ...(onSessionReleased ? { onSessionReleased } : {}),
   };
   return new RuntimePool(poolOpts);
 }

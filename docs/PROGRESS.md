@@ -8359,4 +8359,115 @@ vitest         2302 passed | 20 skipped | 2 todo (2324)
 
 详见 [ADR-0068](adr/0068-v1-76-l1-6-active-skill-data-source.md) + SPEC v1.76 + 本 §86。
 
+---
+
+## §87 · v1.77 · 2026-10-13 · Phase 4 P0 L5.4 装配 RuntimePool.onSessionReleased → clearReadTracker
+
+### 87.1 一句话总结
+
+**§34.4.2 Phase 4 P0 L5.4 装配首次部分勾选（L5.1 ↔ L5.4 最后联调）**：`RuntimePoolOptions.onSessionReleased?: (sessionId) => void` 新可选 duck-type 字段；`RuntimePool.release` 在 session_lock 释放前调钩子（顺序保证：先清 tracker，再放锁）；`bootstrapRuntime` 注入 `(sid) => { try { clearReadTracker(sid) } catch {} }` —— §34.4.2 L5.1 writeFileReadTracker LRU 在 session 关闭时显式清，避免 1024+ session 后 LRU 反复 evict 抖动。`pnpm verify` 全绿（157 files / 2308 passed / 20 skipped / 2 todo，kernel 净 +6 用例）。
+
+### 87.2 起点状态盘点（v1.76 baseline）
+
+| 组件 | 现状 |
+|---|---|
+| `clearReadTracker(sessionId)` API | ✅ @shanhai/tools-builtin 已就位（ADR-0065 / v1.73） |
+| `RuntimePool.release(sessionId)` | ✅ session_lock 释放 + 心跳清理（v1.50 M5-08） |
+| RuntimePool 调 clearReadTracker | ❌ 无联调（caller 自己管；caller 不知道 pool 何时 release） |
+| §34.4.2 L5.1 ↔ L5.4 联调 | ❌ 未做 |
+| 1024+ session 后 LRU 反复 evict 抖动 | ⚠️ 隐性能债（ADR-0065 §6 限制：session 显式清理依赖 caller，runtime 自动层未接通） |
+
+### 87.3 本批动作清单
+
+**v1.77a · RuntimePool.onSessionReleased 钩子**（`packages/kernel/src/runtime/runtime-pool.ts`）：
+
+- `RuntimePoolOptions.onSessionReleased?: (sessionId: SessionId) => void` 新可选字段（duck-type；§3.2 分层避免 kernel 强依赖 tools-builtin）
+- 构造函数注入 `onSessionReleasedHook`（缺省 noop；§0.1 hard rule 9）
+- `RuntimePool.release` 顺序：stopHeartbeat → **onSessionReleasedHook** → sessionLockRepo.release
+- 钩子在 session_lock 释放前调（避免新 session 接管时误用旧 tracker 条目）
+- 钩子抛错不阻塞 release（§0.1 hard rule 10）
+- 二次 release 不存在 session → 不调钩子（避免误清）
+
+**v1.77b · bootstrapRuntime 注入**（`packages/kernel/src/runtime/bootstrap-runtime.ts`）：
+
+- `import { clearReadTracker } from '@shanhai/tools-builtin'`（kernel 已依赖 tools-builtin）
+- `buildRuntimePool(sessionLockRepo, orchestrator, opts, onSessionReleased)` 增 4-th 参数 `onSessionReleased?: ...`
+- `onSessionReleased = (sid) => { try { clearReadTracker(sid) } catch {} }`（try/catch 兜底）
+- `RuntimePoolOptions.onSessionReleased` spread 注入
+
+**v1.77c · 测试**（`packages/kernel/src/runtime/runtime-pool.test.ts` +6 用例）：
+
+| 用例 | 覆盖 |
+|---|---|
+| `release 调 onSessionReleased(sid) 一次` | 主路径 |
+| `shutdown 多次调 onSessionReleased（每个 active session 一次）` | shutdown 路径 |
+| `release 不存在 session → 不调 onSessionReleased（避免误清）` | 二次 release 防御 |
+| `onSessionReleased 抛错 → release 仍返回正常（§0.1 hard rule 10）` | 异常吞掉 |
+| `onSessionReleased 未注入 → release 仍正常（§0.1 hard rule 9 守门）` | 可选依赖 |
+| `onSessionReleased 在 session_lock 释放前调（避免新 session 接管时误用旧 tracker）` | 顺序契约 |
+
+**v1.77d · ADR-0069**（`docs/adr/0069-v1-77-l5-4-on-session-released-clear-read-tracker.md`）+ **PROGRESS §87** + **SPEC v1.77** 头部 + §21.4 变更行
+
+### 87.4 §0.1 硬规则守门
+
+- **1 不偏离 SPEC**：§34.4.2 L5.4 卡片预期实现一致（RuntimePool 释放 hook 调 clearReadTracker）
+- **4 不引入解释性注释**：top-file 注释指明来源（§34.4.2 / §87 / ADR-0069）
+- **5 严格类型**：`onSessionReleased?: (sessionId: SessionId) => void` duck-type；RuntimePool 构造时缺省 noop；与 overflowHealer / activeSkillClassifier 同型 duck-type
+- **9 不实现 SPEC 外功能**：不动 writeFileReadTracker 实现；不动 RuntimePool 抽象；不动 tools-builtin clearReadTracker；不动 session_lock
+- **10 实证生效**：`pnpm verify` EXIT=0 —— 反向实证：钩子抛错 → release 仍正常；shutdown 多次 → 多次调；二次 release 不存在 → 不调
+
+### 87.5 §3.2 行为偏离登记
+
+**最小**：
+- v1.73 → v1.77：RuntimePool.release 行为扩展（session_lock 释放前调钩子）
+- v1.77 钩子未注入 → 行为完全等价 v1.50 M5-08 baseline（缺省 noop）
+- v1.77 钩子抛错 → 行为完全等价 v1.50（异常吞掉，不阻塞 release）
+- 顺序保证：钩子在 session_lock 释放前 → 新 session 接管时不会误用旧 tracker（实测覆盖）
+
+### 87.6 §19 / §34.4.2 任务卡对应
+
+- §34.4.2 Phase 4 P0 **L5.4** 卡片首次部分勾选（**L5.4a** v1.75 接口骨架 + 调度策略 + caller 切换；**L5.4 装配** v1.77 clearReadTracker 联调）
+- §34.4.2 L5.1（v1.73）writeFileReadTracker LRU 闭环（runtime 自动层接通）
+- L5.4b utilityProcess 真 fork 仍是后续卡（依赖 Electron 真机）
+
+### 87.7 与 §34.4.2 其它卡关系
+
+- **L5.1**（v1.73）writeFileReadTracker LRU —— v1.77 RuntimePool.release 联调，闭环
+- **L5.2**（v1.74）Session.projectKey —— 与本卡正交（不同隐性能债）
+- **L5.3**（v1.74）Session.activeSkill 字段契约 + L1.6（v1.76）真写 —— 与本卡正交
+- **L5.4a**（v1.75）MultiInstancePool 骨架 —— 本卡是其 L5.4 装配的实现
+
+### 87.8 门禁实测（commit 后基线）
+
+```
+biome ci .     exit 0 / 0 errors / 0 warnings
+typecheck      15 workspace 0 错
+check:boundaries  0 违规
+ci:guard       ✓
+vitest         2308 passed | 20 skipped | 2 todo (2330)
+```
+
+### 87.9 §0.5 DoD 收敛
+
+- [x] typecheck 15 workspace 0 错
+- [x] biome ci 0 warning
+- [x] vitest 157 files / 2308 passed（kernel 净 +6 = 659 → 665）
+- [x] ADR-0069 写完
+- [x] SPEC v1.77 头部 + §21.4 变更行
+- [x] PROGRESS §87 流水
+- [x] §0.1 硬规则 9 全过（最小面）
+- [x] §0.1 硬规则 10 实证（pnpm verify + 反向实证）
+
+### 87.10 后续（按 ROI 等用户选择）
+
+1. **(A 高) §34.4.1 Phase 3 余项** L3.3 / L3.4 OverflowHealer 强化（4h P1）—— 与 §19 M5-22 性能轮同步
+2. **(A 中) §34.4.2 Phase 4 L2.4** 并行 tool_calls 串行化（1h P1）
+3. **(B 中) §19 M5-09 Phase 2** fork session（1.5h P2；v1.76 Session.activeSkill 持久化是 fork 前提）
+4. **(B 中) §19 M4-11 续** CLI `/mcp__<server>__<prompt>` 前缀解析（1h；激活 skill 真接 v1.76 Session.activeSkill 写入路径）
+5. **(C 低) ADR-0037 启动**：Phase 4 详细路径独立 ADR
+6. **(D 极低) §34.4.2 Phase 4 L5.4b** utilityProcess 真 fork（4h，依赖 Electron 真机）
+
+详见 [ADR-0069](adr/0069-v1-77-l5-4-on-session-released-clear-read-tracker.md) + SPEC v1.77 + 本 §87。
+
+
 
