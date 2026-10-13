@@ -99,6 +99,16 @@ export function useSessionStore<T>(selector: (state: SessionState) => T): T {
   );
 }
 
+/**
+ * §C+：订阅整个 SessionState（用于需要"state 任意字段变化都重渲染"的场景，
+ *   比如把 store 状态合并进 AppProps 投影）。
+ *   引用稳定性：dispatch 内部 reducer 总是返新对象；React 端 useSyncExternalStore
+ *   在对象变化时重渲染（用 Object.is 比较）。
+ */
+export function useSessionState(): SessionState {
+  return useSessionStore((s) => s);
+}
+
 // ───── 派生 helpers ─────
 
 /** 当前 session 的 messages（按 activeSessionId 切片） */

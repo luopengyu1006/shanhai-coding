@@ -6,19 +6,24 @@
  * 这样：
  *   1. selector 可独立单测（纯函数，秒级反馈）
  *   2. hook 抛错路径单独测试（不在此处）
- *   3. 未来 store 接入时，selector 也可直接被 store reducer 复用
+ *   3. 阶段 C+：session 域（useSession）走 store 投影；其它域保持 AppProps
  */
 import type { AppProps, YoloRiskItem } from '../main.tsx';
+import type { SessionState } from '../store/session-store.ts';
+import { applyStoreToProps } from '../store/store-to-props.ts';
 
-export function selectSession(p: AppProps) {
+export function selectSession(p: AppProps, store: SessionState | null = null) {
+  // §C+：session 域（sessions / activeSessionId / busy / messages / tools / dashboard）
+  //   走 store 投影；其它保持 AppProps。
+  const merged = applyStoreToProps(p, store);
   return {
     data: {
-      sessions: p.sessions,
-      activeSessionId: p.activeSessionId,
-      messages: p.messages,
-      tools: p.tools,
+      sessions: merged.sessions,
+      activeSessionId: merged.activeSessionId,
+      messages: merged.messages,
+      tools: merged.tools,
     },
-    busy: p.busy,
+    busy: merged.busy,
     error: null as null,
     actions: {
       onSend: p.onSend,

@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { AppProps } from '../main.tsx';
+import { initialSessionState } from '../store/session-store.ts';
 import {
   selectDashboard,
   selectMcp,
@@ -47,6 +48,31 @@ describe('hooks/selectors/selectSession', () => {
     expect(r.error).toBeNull();
     expect(typeof r.actions.onSend).toBe('function');
     expect(typeof r.actions.onInterrupt).toBe('function');
+  });
+
+  it('§C+：store=null 走 fallback（与 A.5 兼容，main.test.tsx 仍用）', () => {
+    const r = selectSession(baseProps(), null);
+    expect(r.data.sessions).toEqual([]);
+    expect(r.busy).toBe(false);
+  });
+
+  it('§C+：store 提供 busy=true 覆盖 base.busy', () => {
+    const store = { ...initialSessionState, busy: true };
+    const r = selectSession(baseProps(), store);
+    expect(r.busy).toBe(true);
+  });
+
+  it('§C+：store 提供 messagesBySession → merged.messages 反映 activeSessionId 切片', () => {
+    const SID = 'sess_x' as never;
+    const store = {
+      ...initialSessionState,
+      activeSessionId: SID,
+      messagesBySession: {
+        [SID]: [{ id: 'm1', role: 'assistant' as const, text: 'live', timestamp: 't1' }],
+      },
+    };
+    const r = selectSession(baseProps(), store);
+    expect(r.data.messages[0]?.text).toBe('live');
   });
 });
 
