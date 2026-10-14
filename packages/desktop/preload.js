@@ -1,65 +1,210 @@
 // SPEC §13.1 + §11.7：preload 脚本（§B.2 阶段：production-ready）。
 //
-//  1. 暴露 `window.shanhai` 给 renderer；
-//  2. invoke → ipcRenderer.invoke(channel, envelope) → IpcResponseEnvelope；
-//  3. subscribe → ipcRenderer.on('shanhai.event', wrapped) → unsubscribe。
+//   1. 暴露 `window.shanhai` 给 renderer；
+//   2. invoke → ipcRenderer.invoke(channel, envelope) → IpcResponseEnvelope；
+//   3. onEvent / subscribe / subscribeSession → ipcRenderer.on('shanhai.event', wrapped) → unsubscribe。
 //
-// 桥接逻辑委托给 packages/desktop/src/preload/preload-api.ts 的
-// buildContextBridgeExpose；本文件只做"绑 Electron API"这一层。
+//   §11.7 安全预设 webPreferences 含 sandbox: true。sandboxed preload 只允许
+//   require 一个 polyfill 子集（electron / events / timers / url），不能直接
+//   require('node:fs') / 'node:path' / 'node:module' —— 否则 Electron 报
+//   "module not found: node:fs"。日志能力必须在 require 失败时优雅降级到
+//   process.stderr.write。
+//
+//   §C.1 契约：window.shanhai.onEvent —— renderer store 按这个名字消费。
+//   subscribe / onEvent 是双名同体（见 apps/renderer/src/ipc/bridge.ts）。
+//
+//   历史：本卡早期从 ./dist/preload/preload-api.js require 桥接实现，但 sandbox
+//   下 CJS preload 不能 require ESM 编译产物 → require 抛错 → 走到 fallback →
+//   fallback 漏掉 onEvent → renderer 报 `api.onEvent is not a function`。
+//   修复：把 createPreloadBridge 的核心实现内联到本文件，不再 require ESM dist。
+//   单测覆盖仍在 packages/desktop/src/preload/preload-api.test.ts。
 
-const fs = require('node:fs');
-const path = require('node:path');
-const logPath = path.join(process.env.TEMP || process.env.TMP || '.', 'shanhai-preload.log');
+// ── 日志通道：sandbox 下 node:fs 不可用 → 降级到 stderr ───────────────
+let log = (_msg) => {};
+try {
+  // eslint-disable-next-line global-require
+  const fs = require('node:fs');
+  // eslint-disable-next-line global-require
+  const path = require('node:path');
+  const logPath = path.join(process.env.TEMP || process.env.TMP || '.', 'shanhai-preload.log');
+  log = (msg) => {
+    try {
+      fs.appendFileSync(logPath, `[${new Date().toISOString()}] ${msg}\n`);
+    } catch (_e) {
+      /* swallow */
+    }
+  };
+} catch (_e) {
+  // sandbox: 拿不到 node:fs / node:path → 用 stderr 兜底
+  log = (msg) => {
+    try {
+      process.stderr.write(`[shanhai-preload] ${msg}\n`);
+    } catch (_e) {
+      /* swallow */
+    }
+  };
+}
 
-function log(msg) {
-  try {
-    fs.appendFileSync(logPath, `[${new Date().toISOString()}] ${msg}\n`);
-  } catch (_e) {
-    /* ignore */
+log(`preload.js loaded, electron=${(process.versions && process.versions.electron) || 'none'}`);
+
+// ── 通道白名单 ─────────────────────────────────────────────────────
+//   与 packages/contracts IPC_WHITELIST 同步；preload 内联这份避免 ESM require。
+//
+//   v1.83 同步：renderer 端开始真正调 `shanhai.session.send / interrupt /
+//   create / open` 等通道；preload 这里原旧版只白名单了一组类似但命名不同的
+//   通道（.run / .attach / .release / .fork / .message.append / .history），
+//   结果 renderer 一 invoke 就被 `forbidden channel` 阻断。本轮把白名单
+//   对齐到 contracts IPC_WHITELIST（含 IpcChannel 联合里的全部通道名），
+//   后续由 build 时自动从 contracts 同步，避免再次漂移。
+const IPC_WHITELIST = Object.freeze([
+  // § session 域（M5-08 / ADR-0042）
+  'shanhai.session.list',
+  'shanhai.session.create',
+  'shanhai.session.open',
+  'shanhai.session.send',
+  'shanhai.session.interrupt',
+  'shanhai.session.close',
+  'shanhai.session.subscribe',
+  'shanhai.session.unsubscribe',
+  'shanhai.pool.status',
+  // § session 历史管理（M5-09 / ADR-0046）
+  'shanhai.session.history.list',
+  'shanhai.session.history.search',
+  'shanhai.session.tags.set',
+  'shanhai.session.archive',
+  'shanhai.session.export',
+  // § permission / question
+  'shanhai.permission.decide',
+  'shanhai.permission.rules.list',
+  'shanhai.permission.rules.add',
+  'shanhai.permission.rules.remove',
+  'shanhai.question.answer',
+  // § config / memory / artifact / tool
+  'shanhai.config.get',
+  'shanhai.config.set',
+  'shanhai.memory.list',
+  'shanhai.memory.update',
+  'shanhai.artifact.read',
+  'shanhai.tool.invoke',
+  // § task（M5-10 / ADR-0044）
+  'shanhai.task.list',
+  'shanhai.task.create',
+  'shanhai.task.pause',
+  'shanhai.task.resume',
+  'shanhai.task.cancel',
+  'shanhai.task.trigger',
+  'shanhai.task.history',
+  // § 仪表盘 v2（M5-18 / ADR-0048）
+  'shanhai.usage.byRole',
+  'shanhai.usage.byModel',
+  'shanhai.usage.cacheHitSeries',
+  'shanhai.usage.budgetStatus',
+  // § trace（M5-17 / ADR-0051）
+  'shanhai.trace.query',
+  'shanhai.trace.get',
+  // § skills（M4-09 / ADR-0052）
+  'shanhai.skills.catalog',
+  'shanhai.skills.activate',
+  'shanhai.skills.deactivate',
+  // § slash 命令（M4-11 / ADR-0054）
+  'shanhai.slash.invoke',
+  // § channel 状态（M3-01 / ADR-0056）
+  'shanhai.capabilities.status',
+  // § API embedding 同意（M3-02 v2 / ADR-0060）
+  'shanhai.embedding.consent.check',
+  'shanhai.embedding.consent.grant',
+  'shanhai.embedding.consent.revoke',
+  // § MCP（M4-04 / ADR-0062）
+  'shanhai.mcp.list',
+  'shanhai.mcp.get',
+  'shanhai.mcp.add',
+  'shanhai.mcp.update',
+  'shanhai.mcp.remove',
+  'shanhai.mcp.setEnabled',
+  'shanhai.mcp.reconnect',
+  'shanhai.mcp.tools',
+]);
+
+function assertWhitelisted(channel) {
+  if (!IPC_WHITELIST.includes(channel)) {
+    throw new Error(`forbidden channel: ${channel}`);
   }
 }
 
-log(`preload.js loaded, electron=${process.versions.electron || 'none'}`);
+function cryptoRandomId() {
+  const buf = new Uint8Array(16);
+  if (typeof globalThis.crypto && typeof globalThis.crypto.getRandomValues === 'function') {
+    globalThis.crypto.getRandomValues(buf);
+  } else {
+    for (let i = 0; i < buf.length; i += 1) buf[i] = Math.floor(Math.random() * 256);
+  }
+  let hex = '';
+  for (let i = 0; i < buf.length; i += 1) {
+    hex += (buf[i] >>> 0).toString(16).padStart(2, '0');
+  }
+  return hex;
+}
 
+// ── 主路径 ─────────────────────────────────────────────────────────
 try {
+  // eslint-disable-next-line global-require
   const { contextBridge, ipcRenderer } = require('electron');
 
-  // 解析编译产物（tsc → dist/preload/preload-api.js）
-  //   * 生产：cwd 跑 electron 时 dist/ 已在 package 同级；
-  //   * 测试：require.resolve 显式定位
-  let buildContextBridgeExpose;
-  try {
-    ({ buildContextBridgeExpose } = require('./dist/preload/preload-api.js'));
-  } catch (e) {
-    log(`failed to require preload-api.js: ${e?.message ?? String(e)}`);
-    throw e;
+  // 通用 invoke：包 envelope + 调 ipcRenderer.invoke
+  async function invoke(channel, params) {
+    assertWhitelisted(channel);
+    const env = {
+      channel,
+      requestId: cryptoRandomId(),
+      params,
+      at: new Date().toISOString(),
+    };
+    return ipcRenderer.invoke(channel, env);
   }
 
-  const api = buildContextBridgeExpose({
-    invoke: (channel, envelope) => ipcRenderer.invoke(channel, envelope),
-    onEvent: (handler) => {
-      const wrapped = (_event, env) => handler(env);
-      ipcRenderer.on('shanhai.event', wrapped);
-      return () => ipcRenderer.removeListener('shanhai.event', wrapped);
-    },
-  });
+  // 事件订阅：包成 unsubscribe
+  function onEventRaw(handler) {
+    const wrapped = (_event, env) => handler(env);
+    ipcRenderer.on('shanhai.event', wrapped);
+    return () => ipcRenderer.removeListener('shanhai.event', wrapped);
+  }
+
+  // 双名同体：subscribe 是历史名，onEvent 是 §C.1 renderer 契约名
+  const subscribe = (handler) => onEventRaw(handler);
+  const subscribeSession = (sessionId, handler) =>
+    onEventRaw((env) => {
+      if (env && env.sessionId === sessionId) handler(env);
+    });
+
+  const api = {
+    invoke,
+    subscribe,
+    onEvent: onEventRaw,
+    subscribeSession,
+    getWhitelistedChannels: () => IPC_WHITELIST,
+  };
 
   contextBridge.exposeInMainWorld('shanhai', api);
-  log('contextBridge.exposeInMainWorld OK (production bridge)');
+  log('contextBridge.exposeInMainWorld OK (inline bridge)');
 } catch (err) {
-  log(`preload failed: ${err?.message ?? String(err)}`);
-  // 兜底：仍暴露一个 stub 让 renderer 不崩
+  log(`preload failed: ${err && err.message ? err.message : String(err)}`);
+  // 兜底：仍暴露一个 stub 让 renderer 不崩 —— 仍包含 onEvent 避免 renderer 报错
   try {
+    // eslint-disable-next-line global-require
     const { contextBridge } = require('electron');
+    const noopUnsubscribe = () => () => undefined;
     contextBridge.exposeInMainWorld('shanhai', {
       invoke: async () => {
-        throw new Error(`shanhai preload bridge unavailable: ${err?.message ?? String(err)}`);
+        throw new Error(
+          `shanhai preload bridge unavailable: ${err && err.message ? err.message : String(err)}`,
+        );
       },
-      subscribe: () => () => undefined,
-      subscribeSession: () => () => undefined,
+      subscribe: noopUnsubscribe,
+      onEvent: noopUnsubscribe,
+      subscribeSession: noopUnsubscribe,
       getWhitelistedChannels: () => [],
     });
   } catch (_e) {
-    /* ignore */
+    /* swallow */
   }
 }

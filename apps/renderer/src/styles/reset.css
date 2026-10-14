@@ -1,10 +1,8 @@
 /* ============================================================================
- * reset.css — reset
+ * reset.css — reset & base typography
  * 切分自原 styles.css 行 12-110（阶段 A.2）
- * 行尾已统一为 LF。
  * ========================================================================== */
 
-/* ─── reset ──────────────────────────────────────────────────────── */
 * {
   box-sizing: border-box;
   margin: 0;
@@ -19,6 +17,10 @@ body,
   overflow: hidden;
 }
 
+html[data-theme="dark"] body {
+  color-scheme: dark;
+}
+
 body {
   font-family: var(--zh-font-sans);
   font-size: 14px;
@@ -26,35 +28,65 @@ body {
   color: var(--zh-ink);
   background: var(--zh-bg);
   -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
   text-rendering: optimizeLegibility;
+  font-feature-settings: "ss01", "ss02";
 }
 
-/* 烛龙 · 背景纹理：微弱的横向渐变（夜息沉底）+ 顶部细朱砂线 */
+/* 玄夜 · 全局底纹：
+ *   顶部一道朱砂辐射（烛瞳开局）
+ *   底部一道山纹装饰
+ *   通体极淡的云纹底
+ */
 body::before {
   content: "";
   position: fixed;
   inset: 0;
   background:
-    linear-gradient(180deg, rgba(210, 75, 58, 0.04) 0%, transparent 8%),
-    radial-gradient(ellipse 80% 50% at 50% -10%, rgba(210, 75, 58, 0.06), transparent 60%);
+    radial-gradient(ellipse 60% 40% at 50% 0%, rgba(226, 59, 43, 0.16), transparent 60%),
+    linear-gradient(180deg, rgba(176, 138, 85, 0.04) 0%, transparent 30%),
+    var(--zh-bg);
   pointer-events: none;
   z-index: 0;
 }
 
+body::after {
+  content: "";
+  position: fixed;
+  inset: 0;
+  background-image: var(--zh-pattern-yunwen);
+  background-size: 60px 60px;
+  pointer-events: none;
+  z-index: 0;
+  opacity: 0.5;
+}
+
+/* ── 按钮基类（reset 默认） ─────────────────────────────────── */
 button {
   font: inherit;
+  font-family: var(--zh-font-sans);
   color: var(--zh-ink);
-  background: transparent;
+  background: var(--zh-bg-elevated);
   border: 1px solid var(--zh-ink-dim);
   border-radius: var(--zh-r-1);
   padding: 6px 12px;
   cursor: pointer;
-  transition: all var(--zh-motion-fast) var(--zh-ease);
+  transition:
+    background var(--zh-motion-fast) var(--zh-ease),
+    border-color var(--zh-motion-fast) var(--zh-ease),
+    color var(--zh-motion-fast) var(--zh-ease),
+    box-shadow var(--zh-motion-fast) var(--zh-ease),
+    transform var(--zh-motion-fast) var(--zh-ease);
 }
 
 button:hover:not(:disabled) {
   background: var(--zh-bg-overlay);
   border-color: var(--zh-ink-mute);
+  color: var(--zh-ink);
+}
+
+button:active:not(:disabled) {
+  transform: translateY(1px);
 }
 
 button:disabled {
@@ -62,30 +94,62 @@ button:disabled {
   cursor: not-allowed;
 }
 
+/* 朱砂主按钮（active 态用 .zh-primary） */
 button.zh-primary {
-  background: var(--zh-vermilion);
-  border-color: var(--zh-vermilion);
-  color: #fff;
+  background: linear-gradient(180deg, var(--zh-vermilion-strong), var(--zh-vermilion));
+  border-color: var(--zh-vermilion-deep);
+  color: #fff5e8;
+  font-family: var(--zh-font-serif);
+  font-weight: 500;
+  letter-spacing: 0.08em;
+  box-shadow:
+    0 1px 2px rgba(0, 0, 0, 0.5),
+    inset 0 1px 0 rgba(255, 220, 200, 0.32);
 }
 
 button.zh-primary:hover:not(:disabled) {
-  background: #c0392b;
-  border-color: #c0392b;
-  box-shadow: 0 0 16px var(--zh-vermilion-glow);
+  background: linear-gradient(180deg, #ff6a52, var(--zh-vermilion-strong));
+  border-color: var(--zh-vermilion);
+  box-shadow:
+    0 4px 14px rgba(226, 59, 43, 0.4),
+    inset 0 1px 0 rgba(255, 220, 200, 0.4);
 }
 
+button.zh-primary:active:not(:disabled) {
+  background: linear-gradient(180deg, var(--zh-vermilion), var(--zh-vermilion-deep));
+}
+
+/* ghost 按钮（无边框） */
+button.zh-ghost {
+  background: transparent;
+  border-color: transparent;
+  color: var(--zh-ink-soft);
+}
+
+button.zh-ghost:hover:not(:disabled) {
+  background: var(--zh-bg-overlay);
+  color: var(--zh-ink);
+}
+
+/* ── 表单 ──────────────────────────────────────────────────── */
 textarea,
 input {
   font: inherit;
   color: var(--zh-ink);
-  background: var(--zh-bg);
+  background: var(--zh-bg-inset);
   border: 1px solid var(--zh-ink-dim);
-  border-radius: var(--zh-r-1);
-  padding: 8px 12px;
+  border-radius: var(--zh-r-2);
+  padding: 10px 12px;
   outline: none;
   transition:
     border-color var(--zh-motion-fast) var(--zh-ease),
-    box-shadow var(--zh-motion-fast) var(--zh-ease);
+    box-shadow var(--zh-motion-fast) var(--zh-ease),
+    background var(--zh-motion-fast) var(--zh-ease);
+}
+
+textarea::placeholder,
+input::placeholder {
+  color: var(--zh-ink-mute);
 }
 
 textarea:focus,
@@ -94,6 +158,7 @@ input:focus {
   box-shadow: 0 0 0 3px var(--zh-vermilion-soft);
 }
 
+/* ── 标题层次 ─────────────────────────────────────────────── */
 h1,
 h2,
 h3,
@@ -101,4 +166,38 @@ h4 {
   font-family: var(--zh-font-serif);
   font-weight: 500;
   letter-spacing: 0.04em;
+  color: var(--zh-ink);
+}
+
+a {
+  color: var(--zh-vermilion);
+  text-decoration: none;
+  border-bottom: 1px dashed transparent;
+  transition: border-color var(--zh-motion-fast) var(--zh-ease);
+}
+
+a:hover {
+  border-bottom-color: var(--zh-vermilion);
+}
+
+/* 选区 */
+::selection {
+  background: var(--zh-vermilion-soft);
+  color: var(--zh-ink);
+}
+
+/* 滚动条（暗色化） */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--zh-ink-faint);
+  border-radius: 4px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--zh-ink-dim);
 }

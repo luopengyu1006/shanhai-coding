@@ -1,7 +1,6 @@
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
 import {
-  ChatMessage,
   CheckpointDiffPreview,
   CheckpointTimeline,
   computeHunks,
@@ -13,14 +12,15 @@ import {
   SessionList,
   ToolCard,
   UncommittedSnapshotBanner,
+  UserMessageBubble,
   YoloBanner,
   YoloPanel,
 } from './layout.tsx';
 
 describe('Renderer UI components', () => {
-  it('ChatMessage renders senderRole + text', () => {
+  it('UserMessageBubble renders senderRole + text', () => {
     const html = renderToStaticMarkup(
-      <ChatMessage id="m1" senderRole="user" text="hi" timestamp="2026-09-23T10:00:00.000Z" />,
+      <UserMessageBubble id="m1" senderRole="user" text="hi" timestamp="2026-09-23T10:00:00.000Z" />,
     );
     expect(html).toContain('user');
     expect(html).toContain('hi');
@@ -71,9 +71,12 @@ describe('Renderer UI components', () => {
         onDecide={() => undefined}
       />,
     );
+    // §v1.82 重设计：印章式按钮
     expect(html).toContain('run_command');
-    expect(html).toContain('A · 允许一次');
-    expect(html).toContain('D · 拒绝');
+    expect(html).toContain('允许一次');
+    expect(html).toContain('拒绝');
+    expect(html).toContain('data-tier="execute"');
+    expect(html).toContain('data-decision="deny"');
   });
 
   it('DiffViewer renders old + new lines and computes hunks', () => {
@@ -146,8 +149,13 @@ describe('Renderer UI components', () => {
         totalCost={0.0031}
       />,
     );
-    expect(html).toContain('缓存命中率 60.0%');
-    expect(html).toContain('Total: $0.0031');
+    // §v1.82 重设计：命中率改「大字 + 单位 %」、费用明细改「提示/命中/补全」
+    expect(html).toContain('60.0');
+    expect(html).toContain('dashboard-stat-big');
+    expect(html).toContain('$0.0031');
+    expect(html).toContain('提示');
+    expect(html).toContain('命中');
+    expect(html).toContain('补全');
   });
 
   it('YoloBanner hidden when inactive', () => {

@@ -55,11 +55,15 @@ const CASES: PreviewCase[] = [
   {
     name: 'chat-message',
     Component: ChatMessagePreview,
+    // v1.83 §B：中栏由 UserMessageBubble + RunBubble 组成；tool card 不再在
+    //   聊天流内（折叠到 RunBubble 内的「运行过程」details 块）。
+    //   对应 selector：message-system / message-user / message-assistant + tool-row
     mustContain: [
       'message-system',
       'message-user',
       'message-assistant',
-      'message-tool',
+      // RunBubble 内的运行过程折叠块（详情 list 用 button 渲染每个 tool row）
+      'zh-run-tools-name',
       'data-streaming="true"',
       '山海编码',
     ],
@@ -93,7 +97,8 @@ const CASES: PreviewCase[] = [
   {
     name: 'permission-dialog',
     Component: PermissionDialogPreview,
-    mustContain: ['permission-dialog', 'permission-card', 'write_file', 'tier-write'],
+    // §v1.82 重设计：tier 印章 + decision 印文
+    mustContain: ['permission-dialog', 'permission-card', 'write_file', 'data-tier="write"', 'data-decision'],
   },
   {
     name: 'yolo-panel',
@@ -148,7 +153,8 @@ const CASES: PreviewCase[] = [
   {
     name: 'dashboard',
     Component: DashboardPreview,
-    mustContain: ['dashboard', 'data-usage="0.42"', '缓存命中率 56.0%', '$1.4900'],
+    // §v1.82 重设计：进度条 + 命中率大字 + 费用明细
+    mustContain: ['dashboard', 'dashboard-progress', 'dashboard-stat-big', '$1.4900', '56.0'],
   },
   {
     name: 'memory-panel',

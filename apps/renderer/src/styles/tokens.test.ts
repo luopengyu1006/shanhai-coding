@@ -4,11 +4,9 @@ import { colors, columns, motion, radii, spacing, zIndex } from './tokens.ts';
 describe('design tokens', () => {
   it('radii 与 css --zh-r-* 一一对应', () => {
     expect(radii.r1).toBe(4);
-    expect(radii.r2).toBe(8);
-    expect(radii.r3).toBe(12);
-    expect(radii.r4).toBe(16);
-    expect(radii.r6).toBe(24);
-    expect(radii.r8).toBe(32);
+    expect(radii.r2).toBe(6);
+    expect(radii.r3).toBe(10);
+    expect(radii.r4).toBe(14);
   });
 
   it('spacing 为 4 的倍数', () => {
@@ -17,10 +15,10 @@ describe('design tokens', () => {
     }
   });
 
-  it('三栏宽度 240 / 280 / 56', () => {
-    expect(columns.left).toBe(240);
-    expect(columns.right).toBe(280);
-    expect(columns.collapsed).toBe(56);
+  it('三栏宽度 216 / 260 / 52', () => {
+    expect(columns.left).toBe(216);
+    expect(columns.right).toBe(260);
+    expect(columns.collapsed).toBe(52);
   });
 
   it('动效时长为正', () => {

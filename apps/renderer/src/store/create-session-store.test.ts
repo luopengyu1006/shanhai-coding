@@ -88,24 +88,31 @@ describe('bridge → store 集成（§C.3）', () => {
     });
   }
 
-  it('bridge.emitEvent → store 收到 event → messagesBySession 更新', () => {
+  it('bridge.emitEvent → store 收到 event → runsBySession 更新', () => {
     const store = createSessionStore();
     const bridge = createStubBridge();
     const off = wire(store, bridge);
+    bridge.emitEvent(SID_A, {
+      kind: 'run.started',
+      runId: 'r' as never,
+      at: '' as never,
+    });
     bridge.emitEvent(SID_A, {
       kind: 'text.delta',
       runId: 'r' as never,
       messageId: 'm1' as never,
       text: 'hello ',
     });
-    expect(store.getState().messagesBySession[SID_A]?.[0]?.text).toBe('hello ');
+    expect(store.getState().runsBySession[SID_A]?.length).toBe(1);
+    expect(store.getState().runsBySession[SID_A]?.[0]?.text).toBe('hello ');
     off();
   });
 
-  it('多次 emitEvent 累积 messageId 文本', () => {
+  it('多次 emitEvent 同 runId 累加（不再按 messageId 切多条）', () => {
     const store = createSessionStore();
     const bridge = createStubBridge();
     wire(store, bridge);
+    bridge.emitEvent(SID_A, { kind: 'run.started', runId: 'r' as never, at: '' as never });
     bridge.emitEvent(SID_A, {
       kind: 'text.delta',
       runId: 'r' as never,
@@ -118,14 +125,16 @@ describe('bridge → store 集成（§C.3）', () => {
       messageId: 'm1' as never,
       text: 'world',
     });
-    expect(store.getState().messagesBySession[SID_A]?.length).toBe(1);
-    expect(store.getState().messagesBySession[SID_A]?.[0]?.text).toBe('hello world');
+    expect(store.getState().runsBySession[SID_A]?.length).toBe(1);
+    expect(store.getState().runsBySession[SID_A]?.[0]?.text).toBe('hello world');
   });
 
   it('不同 sessionId 互不串', () => {
     const store = createSessionStore();
     const bridge = createStubBridge();
     wire(store, bridge);
+    bridge.emitEvent(SID_A, { kind: 'run.started', runId: 'r' as never, at: '' as never });
+    bridge.emitEvent(SID_B, { kind: 'run.started', runId: 'r' as never, at: '' as never });
     bridge.emitEvent(SID_A, {
       kind: 'text.delta',
       runId: 'r' as never,
@@ -138,8 +147,8 @@ describe('bridge → store 集成（§C.3）', () => {
       messageId: 'mb' as never,
       text: 'B',
     });
-    expect(store.getState().messagesBySession[SID_A]?.[0]?.text).toBe('A');
-    expect(store.getState().messagesBySession[SID_B]?.[0]?.text).toBe('B');
+    expect(store.getState().runsBySession[SID_A]?.[0]?.text).toBe('A');
+    expect(store.getState().runsBySession[SID_B]?.[0]?.text).toBe('B');
   });
 
   it('bridge.invoke 不直接走 store（store 只消费 onEvent）', async () => {
@@ -156,6 +165,7 @@ describe('bridge → store 集成（§C.3）', () => {
     const store = createSessionStore();
     const bridge = createStubBridge();
     wire(store, bridge);
+    bridge.emitEvent(SID_A, { kind: 'run.started', runId: 'r' as never, at: '' as never });
     bridge.emitEvent(SID_A, {
       kind: 'tool.call.completed',
       runId: 'r' as never,
@@ -164,8 +174,9 @@ describe('bridge → store 集成（§C.3）', () => {
       isError: false,
       durationMs: 12,
     });
-    expect(store.getState().toolsBySession[SID_A]?.length).toBe(1);
-    expect(store.getState().toolsBySession[SID_A]?.[0]?.status).toBe('succeeded');
+    const run = store.getState().runsBySession[SID_A]?.[0];
+    expect(run?.toolCalls.length).toBe(1);
+    expect(run?.toolCalls[0]?.status).toBe('succeeded');
   });
 
   it('AgentEvent kind 列表：reducer 接受 contracts.AgentEvent 全部 kind（不抛）', () => {

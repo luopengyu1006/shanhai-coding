@@ -20,6 +20,7 @@
     "lint": "biome check ."
   },
   "dependencies": {
+    "@shanhai/cli": "workspace:*",
     "@shanhai/contracts": "workspace:*",
     "@shanhai/guard": "workspace:*",
     "@shanhai/kernel": "workspace:*",

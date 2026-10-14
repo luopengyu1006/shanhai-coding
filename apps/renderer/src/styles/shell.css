@@ -1,7 +1,13 @@
+/* biome-ignore-all lint/style/noDescendingSpecificity: density 显式覆盖 + data-sidebar 折叠覆盖 cascade 后者胜出 */
+
 /* ============================================================================
- * shell.css — app shell
+ * shell.css — app shell · 烛照篇
  * 切分自原 styles.css 行 111-225（阶段 A.2）
- * 行尾已统一为 LF。
+ *
+ * 本次重设计：
+ *   · 顶部品牌条改「楣头」：左朱砂印 + 中央朱砂烛瞳辉光 + 右铜金描边
+ *   · sidebar 顶部一道雷纹 + 底部一道印泥底
+ *   · 三栏间距、字号、边框全部按新 token
  * ========================================================================== */
 
 /* ─── app shell ──────────────────────────────────────────────────── */
@@ -9,53 +15,116 @@
   position: relative;
   z-index: 1;
   display: grid;
-  grid-template-rows: auto 1fr;
+  grid-template-rows: var(--zh-topbar-h, 56px) 1fr;
   height: 100%;
   width: 100%;
 }
 
-/* 顶部品牌条：烛龙标识 + 当前会话 + 状�?*/
+/* ─── 顶部品牌条（楣头 · 匾额） ─────────────────────────────── */
 .zh-topbar {
+  position: relative;
   display: flex;
   align-items: center;
-  gap: var(--zh-r-4);
-  padding: 12px 20px;
-  border-bottom: 1px solid var(--zh-ink-dim);
+  gap: var(--zh-s-4);
+  padding: 0 22px;
+  height: var(--zh-topbar-h, 56px);
   background: linear-gradient(180deg, var(--zh-bg-elevated), var(--zh-bg));
-  position: relative;
+  border-bottom: 1px solid var(--zh-ink-dim);
+  /* 古器口沿：顶部一道铜金亮线 */
+  box-shadow:
+    inset 0 1px 0 var(--zh-bronze-soft),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.5);
+  flex-shrink: 0;
 }
 
+/* 顶部中央烛瞳辐射辉光 */
+.zh-topbar::before {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: 0;
+  width: 600px;
+  height: 56px;
+  transform: translateX(-50%);
+  background: radial-gradient(ellipse 50% 100% at 50% 0%, rgba(226, 59, 43, 0.32), transparent 70%);
+  pointer-events: none;
+  mix-blend-mode: screen;
+}
+
+/* 顶部品牌条底部一道雷纹分隔 */
 .zh-topbar::after {
   content: "";
   position: absolute;
   left: 0;
   right: 0;
-  bottom: -1px;
-  height: 1px;
-  background: linear-gradient(90deg, transparent, var(--zh-vermilion) 50%, transparent);
-  opacity: 0.5;
+  bottom: -10px;
+  height: 8px;
+  background-image: var(--zh-pattern-leiwen);
+  background-repeat: repeat-x;
+  background-position: bottom center;
+  opacity: 0.6;
+  pointer-events: none;
 }
 
 .zh-brand {
   display: flex;
-  align-items: baseline;
-  gap: var(--zh-r-2);
+  align-items: center;
+  gap: 12px;
 }
 
+/* 朱砂印章作 logo 容器 */
 .zh-brand-mark {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
   font-family: var(--zh-font-serif);
-  font-size: 20px;
-  letter-spacing: 0.18em;
-  color: var(--zh-vermilion);
-  text-shadow: 0 0 12px var(--zh-vermilion-glow);
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: 0;
+  color: #fff5e8;
+  background: radial-gradient(
+    120% 120% at 30% 20%,
+    var(--zh-vermilion-strong),
+    var(--zh-vermilion) 60%,
+    var(--zh-vermilion-deep)
+  );
+  border: 1px solid rgba(0, 0, 0, 0.35);
+  border-radius: 3px;
+  transform: rotate(-4deg);
+  box-shadow:
+    0 0 0 1px rgba(176, 138, 85, 0.4),
+    0 4px 14px rgba(226, 59, 43, 0.32),
+    inset 0 1px 0 rgba(255, 220, 200, 0.32);
+  text-shadow: 0 1px 0 rgba(0, 0, 0, 0.35);
 }
 
-.zh-brand-en {
+/* 品牌名（篆体大字） */
+.zh-brand-name {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  line-height: 1.1;
+}
+
+.zh-brand-name-zh {
+  font-family: var(--zh-font-serif);
+  font-size: 18px;
+  font-weight: 500;
+  letter-spacing: 0.4em;
+  color: var(--zh-vermilion);
+  text-shadow: 0 0 16px var(--zh-vermilion-glow);
+}
+
+.zh-brand-name-en {
   font-family: var(--zh-font-sans);
-  font-size: 11px;
-  color: var(--zh-ink-mute);
-  letter-spacing: 0.1em;
+  font-size: 9px;
+  font-weight: 400;
+  letter-spacing: 0.32em;
   text-transform: uppercase;
+  color: var(--zh-ink-mute);
+  margin-top: 2px;
 }
 
 .zh-topbar-spacer {
@@ -65,37 +134,146 @@
 .zh-topbar-meta {
   display: flex;
   align-items: center;
-  gap: var(--zh-r-3);
-  font-size: 12px;
+  gap: var(--zh-s-4);
+  font-size: 11px;
   color: var(--zh-ink-soft);
   font-variant-numeric: tabular-nums;
 }
 
-/* 主区：左 sidebar / 中 / 右 sidebar
- * 列宽由 --zh-col-* 变量驱动；阶段 A.6 引入 data-density + @media 断点折叠。
- *   wide    (≥1280) left=240px, right=280px
- *   cozy    (≥1024) left=56px  (右栏不变)，中栏主导
- *   compact (≥768)  right=56px，左/右均折叠
- *   narrow  (<768)  左/右隐藏，纯中栏
- */
+/* 顶部 view toggle（三档视图切换：中 / 含卷 / 全） */
+.zh-view-toggle {
+  display: inline-flex;
+  align-items: center;
+  background: var(--zh-bg-inset);
+  border: 1px solid var(--zh-ink-dim);
+  border-radius: var(--zh-r-1);
+  padding: 2px;
+  gap: 0;
+  margin-left: 8px;
+  box-shadow:
+    inset 0 1px 0 rgba(176, 138, 85, 0.06),
+    var(--zh-shadow-1);
+}
+
+.zh-view-toggle-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  font-family: var(--zh-font-serif);
+  font-size: 11px;
+  letter-spacing: 0.18em;
+  color: var(--zh-ink-soft);
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 3px;
+  cursor: pointer;
+  transition:
+    background var(--zh-motion-fast) var(--zh-ease),
+    color var(--zh-motion-fast) var(--zh-ease);
+}
+
+.zh-view-toggle-btn:hover:not([data-active="true"]) {
+  background: var(--zh-bg-overlay);
+  color: var(--zh-ink);
+}
+
+.zh-view-toggle-btn[data-active="true"] {
+  background: radial-gradient(
+    120% 120% at 30% 20%,
+    var(--zh-vermilion-strong),
+    var(--zh-vermilion) 60%,
+    var(--zh-vermilion-deep)
+  );
+  color: #fff5e8;
+  border-color: var(--zh-vermilion-deep);
+  text-shadow: 0 1px 0 rgba(0, 0, 0, 0.35);
+  box-shadow:
+    0 2px 8px rgba(226, 59, 43, 0.4),
+    inset 0 1px 0 rgba(255, 220, 200, 0.3);
+}
+
+.zh-view-glyph {
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.zh-view-label {
+  font-size: 11px;
+}
+
+@media (max-width: 900px) {
+  .zh-view-label {
+    display: none;
+  }
+}
+
+/* zh-topbar-session 标签 */
+.zh-topbar-session {
+  font-family: var(--zh-font-serif);
+  font-size: 11px;
+  letter-spacing: 0.16em;
+  padding: 2px 10px;
+  background: var(--zh-bg-inset);
+  border: 1px solid var(--zh-ink-dim);
+  border-radius: 3px;
+  color: var(--zh-ink-mute);
+  font-variant-numeric: tabular-nums;
+  transition: all var(--zh-motion-fast) var(--zh-ease);
+}
+
+.zh-topbar-session[data-state="active"] {
+  color: var(--zh-vermilion);
+  border-color: rgba(226, 59, 43, 0.32);
+  box-shadow: 0 0 8px rgba(226, 59, 43, 0.2);
+}
+
+/* ─── 主区：三栏（响应 layout 数据属性动态调整） ──────────────────── */
 .zh-main {
   display: grid;
   grid-template-columns:
-    var(--zh-col-left, 240px)
-    minmax(var(--zh-col-center-min, 480px), 1fr)
-    var(--zh-col-right, 280px);
+    var(--zh-col-left, 216px)
+    minmax(0, 1fr)
+    var(--zh-col-right, 260px);
   min-height: 0;
   height: 100%;
+  background: var(--zh-bg);
+  position: relative;
   transition: grid-template-columns var(--zh-motion-medium) var(--zh-ease);
+}
+
+/* v1.83+：用户通过顶部 zh-view-toggle 折叠 sidebar 时，主区列宽动态调整 */
+.zh-app[data-left-sidebar="hidden"] .zh-main {
+  grid-template-columns: 0 minmax(0, 1fr) var(--zh-col-right, 260px);
+}
+
+.zh-app[data-right-sidebar="hidden"] .zh-main {
+  grid-template-columns: var(--zh-col-left, 216px) minmax(0, 1fr) 0;
+}
+
+.zh-app[data-left-sidebar="hidden"][data-right-sidebar="hidden"] .zh-main {
+  grid-template-columns: 0 minmax(0, 1fr) 0;
+}
+
+/* 用户折叠某 sidebar 时，对应元素彻底消失（不留白） */
+.zh-app[data-left-sidebar="hidden"] .zh-sidebar--left,
+.zh-app[data-right-sidebar="hidden"] .zh-sidebar--right {
+  display: none;
 }
 
 /* 断点：cozy（≥1024 且 <1280）—— 左栏折叠 */
 @media (max-width: 1279px) and (min-width: 1024px) {
   .zh-main {
     grid-template-columns:
-      var(--zh-col-collapsed, 56px)
+      var(--zh-col-collapsed, 52px)
       minmax(0, 1fr)
-      var(--zh-col-right, 280px);
+      var(--zh-col-right, 260px);
+  }
+  .zh-app[data-left-sidebar="hidden"] .zh-main {
+    grid-template-columns: 0 minmax(0, 1fr) var(--zh-col-right, 260px);
+  }
+  .zh-app[data-right-sidebar="hidden"] .zh-main {
+    grid-template-columns: var(--zh-col-collapsed, 52px) minmax(0, 1fr) 0;
   }
 }
 
@@ -103,16 +281,21 @@
 @media (max-width: 1023px) and (min-width: 768px) {
   .zh-main {
     grid-template-columns:
-      var(--zh-col-collapsed, 56px)
+      var(--zh-col-collapsed, 52px)
       minmax(0, 1fr)
-      var(--zh-col-collapsed, 56px);
+      var(--zh-col-collapsed, 52px);
   }
-  .zh-sidebar-head .zh-sidebar-title {
-    display: none; /* 折叠态隐藏标题 */
+  .zh-sidebar-head .zh-sidebar-title,
+  .zh-sidebar-head .zh-primary {
+    display: none;
+  }
+  .zh-app[data-left-sidebar="hidden"] .zh-main,
+  .zh-app[data-right-sidebar="hidden"] .zh-main {
+    grid-template-columns: var(--zh-col-collapsed, 52px) minmax(0, 1fr) 0;
   }
 }
 
-/* 断点：narrow（<768）—— 左/右隐藏，纯中栏 */
+/* 断点：narrow（<768）—— 左/右隐藏 */
 @media (max-width: 767px) {
   .zh-main {
     grid-template-columns: minmax(0, 1fr);
@@ -123,18 +306,18 @@
   }
 }
 
-/* data-density 显式覆盖（useDensity hook 写入）—— 与 @media 同步但允许 JS 主导
- * 用于 dev 工具 / 可访问性覆盖。 */
+/* data-density 显式覆盖 */
 :root[data-density="wide"] .zh-main {
-  grid-template-columns: var(--zh-col-left, 240px) minmax(0, 1fr) var(--zh-col-right, 280px);
+  grid-template-columns: var(--zh-col-left, 216px) minmax(0, 1fr) var(--zh-col-right, 260px);
 }
 :root[data-density="cozy"] .zh-main {
-  grid-template-columns: var(--zh-col-collapsed, 56px) minmax(0, 1fr) var(--zh-col-right, 280px);
+  grid-template-columns: var(--zh-col-collapsed, 52px) minmax(0, 1fr) var(--zh-col-right, 260px);
 }
 :root[data-density="compact"] .zh-main {
-  grid-template-columns: var(--zh-col-collapsed, 56px) minmax(0, 1fr) var(--zh-col-collapsed, 56px);
+  grid-template-columns: var(--zh-col-collapsed, 52px) minmax(0, 1fr) var(--zh-col-collapsed, 52px);
 }
-:root[data-density="compact"] .zh-sidebar-head .zh-sidebar-title {
+:root[data-density="compact"] .zh-sidebar-head .zh-sidebar-title,
+:root[data-density="compact"] .zh-sidebar-head .zh-primary {
   display: none;
 }
 :root[data-density="narrow"] .zh-main {
@@ -145,30 +328,76 @@
   display: none;
 }
 
-/* sidebar 通用 */
+/* ─── sidebar 通用 ─────────────────────────────────────────── */
 .zh-sidebar {
   display: flex;
   flex-direction: column;
   min-height: 0;
-  background: var(--zh-bg-elevated);
+  background: var(--zh-bg-canvas);
+  position: relative;
 }
 
-/* biome-ignore lint/style/noDescendingSpecificity: 通用 sidebar 在前，密度变体在后 */
+/* 左 sidebar：右侧一道印泥边 */
 .zh-sidebar--left {
   border-right: 1px solid var(--zh-ink-dim);
+  box-shadow:
+    inset -1px 0 0 rgba(176, 138, 85, 0.12),
+    1px 0 0 rgba(0, 0, 0, 0.4);
 }
 
-/* biome-ignore lint/style/noDescendingSpecificity: 通用 sidebar 在前，密度变体在后 */
+/* 右 sidebar：左侧一道印泥边 */
 .zh-sidebar--right {
   border-left: 1px solid var(--zh-ink-dim);
+  box-shadow:
+    inset 1px 0 0 rgba(176, 138, 85, 0.12),
+    -1px 0 0 rgba(0, 0, 0, 0.4);
 }
 
+/* sidebar 顶部：雷纹装饰条 */
+.zh-sidebar::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 6px;
+  background-image: var(--zh-pattern-leiwen);
+  background-repeat: repeat-x;
+  background-position: top left;
+  opacity: 0.5;
+  pointer-events: none;
+  z-index: 1;
+}
+
+/* sidebar 头部 */
 .zh-sidebar-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 14px 16px 8px;
+  padding: 18px 14px 10px;
   flex-shrink: 0;
+  position: relative;
+}
+
+.zh-sidebar-title {
+  font-family: var(--zh-font-serif);
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0.32em;
+  color: var(--zh-ink-soft);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.zh-sidebar-title::before {
+  content: "";
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--zh-vermilion);
+  box-shadow: 0 0 8px var(--zh-vermilion-glow);
 }
 
 .zh-sidebar-body {

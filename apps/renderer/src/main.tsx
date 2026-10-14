@@ -1,4 +1,4 @@
-import { type ReactNode, useEffect, useState } from 'react';
+import { Fragment, type ReactNode, useEffect, useState } from 'react';
 import { type ChannelStatus, ChannelStatusBar } from './app/channel-status.tsx';
 import { DashboardV2 } from './app/dashboard-v2.tsx';
 import {
@@ -6,15 +6,18 @@ import {
   PrivacyConsentDialog,
 } from './app/embedding-consent-dialog.tsx';
 import {
-  ChatMessage,
   Dashboard,
   InputBox,
   PermissionDialog,
   SessionList,
-  ToolCard,
   UncommittedSnapshotBanner,
   YoloPanel,
 } from './app/layout.tsx';
+import {
+  RunBubble,
+  UserMessageBubble,
+  type RunToolCallLite,
+} from './components/chat/ChatMessage.tsx';
 import {
   type McpServerListEntryView,
   McpSettingsPanel,
@@ -96,15 +99,43 @@ export interface AppProps {
     string,
     Array<{
       id: string;
-      role: 'system' | 'user' | 'assistant' | 'tool';
+      role: 'system' | 'user';
       text: string;
       timestamp: string;
       streaming?: boolean;
     }>
   >;
+  /**
+   * v1.83 §B：每个 session 的 run 聚合（assistant 主气泡 + 折叠思考 + 折叠工具）。
+   *   渲染时与 user messages 按时间交叉。
+   */
+  runsBySession?: Record<
+    string,
+    Array<{
+      runId: string;
+      status: 'running' | 'completed' | 'failed' | 'aborted' | 'interrupted' | 'budget_exceeded' | 'awaiting_user';
+      streaming: boolean;
+      text: string;
+      reasoning: string;
+      startedAt: string;
+      finishedAt?: string;
+      errorMessage?: string;
+      toolCalls: Array<{
+        toolCallId: string;
+        name: string;
+        argsSummary: string;
+        status: 'running' | 'succeeded' | 'failed' | 'denied' | 'aborted' | 'pending';
+        isError: boolean;
+        resultPreview?: string;
+        resultFull?: string;
+        durationMs?: number;
+        startedAt: string;
+      }>;
+    }>
+  >;
   messages: Array<{
     id: string;
-    role: 'system' | 'user' | 'assistant' | 'tool';
+    role: 'system' | 'user';
     text: string;
     timestamp: string;
     streaming?: boolean;
@@ -450,20 +481,91 @@ type LeftTab = 'session' | 'task' | 'permission' | 'history' | 'mcp';
 function ZhTopbar({
   activeSessionId,
   channelStatus,
+  leftVisible,
+  rightVisible,
+  onToggleLeft,
+  onToggleRight,
 }: {
   activeSessionId: string | null;
   channelStatus: ChannelStatus | null;
+  leftVisible: boolean;
+  rightVisible: boolean;
+  onToggleLeft(): void;
+  onToggleRight(): void;
 }): ReactNode {
   return (
     <header className="zh-topbar">
       <div className="zh-brand">
-        <span className="zh-brand-mark">山海烛龙</span>
-        <span className="zh-brand-en">shanhai-coding</span>
+        <span className="zh-brand-mark" aria-hidden="true">
+          烛
+        </span>
+        <span className="zh-brand-name">
+          <span className="zh-brand-name-zh">山海烛龙</span>
+          <span className="zh-brand-name-en">shanhai-coding</span>
+        </span>
       </div>
+
+      {/* 视图模式切换（三档：仅中 / 含左 / 全） */}
+      <nav className="zh-view-toggle" aria-label="视图布局">
+        <button
+          type="button"
+          className="zh-view-toggle-btn"
+          data-mode="center"
+          data-active={!leftVisible && !rightVisible ? 'true' : 'false'}
+          onClick={() => {
+            onToggleLeft();
+            if (rightVisible) onToggleRight();
+          }}
+          aria-pressed={!leftVisible && !rightVisible}
+          title="仅中栏（禅言）"
+        >
+          <span className="zh-view-glyph" aria-hidden="true">
+            中
+          </span>
+          <span className="zh-view-label">仅言</span>
+        </button>
+        <button
+          type="button"
+          className="zh-view-toggle-btn"
+          data-mode="left"
+          data-active={leftVisible && !rightVisible ? 'true' : 'false'}
+          onClick={() => {
+            if (!leftVisible) onToggleLeft();
+            if (rightVisible) onToggleRight();
+          }}
+          aria-pressed={leftVisible && !rightVisible}
+          title="含左栏（卷宗）"
+        >
+          <span className="zh-view-glyph" aria-hidden="true">
+            卷
+          </span>
+          <span className="zh-view-label">含卷</span>
+        </button>
+        <button
+          type="button"
+          className="zh-view-toggle-btn"
+          data-mode="full"
+          data-active={leftVisible && rightVisible ? 'true' : 'false'}
+          onClick={() => {
+            if (!leftVisible) onToggleLeft();
+            if (!rightVisible) onToggleRight();
+          }}
+          aria-pressed={leftVisible && rightVisible}
+          title="全栏（卷宗 + 烛台）"
+        >
+          <span className="zh-view-glyph" aria-hidden="true">
+            全
+          </span>
+          <span className="zh-view-label">全栏</span>
+        </button>
+      </nav>
+
       <div className="zh-topbar-spacer" />
       <div className="zh-topbar-meta">
         <ChannelStatusBar status={channelStatus} />
-        <span>{activeSessionId ?? 'no session'}</span>
+        <span className="zh-topbar-session" data-state={activeSessionId ? 'active' : 'idle'}>
+          {activeSessionId ?? '等候会话'}
+        </span>
       </div>
     </header>
   );
@@ -542,36 +644,47 @@ function ZhLeftSidebar(props: {
 function ZhCenterColumn(props: {
   visibleMessages: AppProps['messages'];
   tools: AppProps['tools'];
+  runsBySession: NonNullable<AppProps['runsBySession']>;
+  activeSessionId: string | null;
   tracePanelProps: ReturnType<typeof useTracePanelProps>;
+  showTraceBar: boolean;
+  isEmpty: boolean;
   onSend: AppProps['onSend'];
   onInterrupt?: AppProps['onInterrupt'];
   busy: boolean;
 }): ReactNode {
   return (
     <main className="zh-center">
-      <div className="zh-trace-bar">
-        <TracePanel {...props.tracePanelProps} />
-      </div>
-      <div className="zh-messages">
-        {props.visibleMessages.map((m) => (
-          <ChatMessage
-            key={m.id}
-            id={m.id}
-            senderRole={m.role}
-            text={m.text}
-            timestamp={m.timestamp}
-            {...(m.streaming ? { streaming: true } : {})}
-          />
-        ))}
-      </div>
-      {props.tools.length > 0 ? (
-        <div className="zh-tools">
-          {props.tools.map((t, i) => (
-            // biome-ignore lint/suspicious/noArrayIndexKey: ToolCard 无唯一 id，name+index 组合保证唯一
-            <ToolCard key={`${t.name}-${i}`} {...t} />
-          ))}
+      {props.showTraceBar ? (
+        <div className="zh-trace-bar">
+          <TracePanel {...props.tracePanelProps} />
         </div>
       ) : null}
+
+      {props.isEmpty ? (
+        <div className="zh-empty-stage" data-empty="center">
+          <div className="zh-empty-stage-mark" aria-hidden="true">
+            烛
+          </div>
+          <h2 className="zh-empty-stage-title">山 海 烛 龙 · 待 命</h2>
+          <p className="zh-empty-stage-hint">
+            主进程启动后即接 IPC；唤出首条指令或选择历史项目即开。
+          </p>
+          <ul className="zh-empty-stage-tips">
+            <li>● 上方「含卷」「全栏」切换视图</li>
+            <li>● 左侧「+ 新建」开启会话</li>
+            <li>● 下方输入框回车发送指令</li>
+          </ul>
+        </div>
+      ) : (
+        <div className="zh-messages">
+          <InterleavedConversation
+            messages={props.visibleMessages}
+            runs={props.runsBySession}
+            activeSessionId={props.activeSessionId}
+          />
+        </div>
+      )}
       <div className="zh-input-area">
         <div className="zh-input-wrap">
           <InputBox
@@ -616,6 +729,13 @@ export function App(props: AppProps): ReactNode {
   // 阶段 A.6：把当前窗口宽度对应的 density 写到 <html data-density>。
   // useDensity 的副作用由 React effect 触发，调用一次足够。
   useDensity();
+  // v1.83+：可手动控制左 / 右 sidebar 显隐（顶部 zh-view-toggle 触发）。
+  // 默认两侧都可见（density=wide 且未手动折叠），符合宽屏使用习惯。
+  const [leftVisible, setLeftVisible] = useState<boolean>(true);
+  const [rightVisible, setRightVisible] = useState<boolean>(true);
+  const toggleLeft = () => setLeftVisible((v) => !v);
+  const toggleRight = () => setRightVisible((v) => !v);
+
   const visibleMessages = selectVisibleMessages(props);
   const taskPanelProps = useTaskPanelProps(props);
   const permissionPanelProps = usePermissionRulesPanelProps(props);
@@ -625,7 +745,191 @@ export function App(props: AppProps): ReactNode {
   const skillsPanelProps = useSkillsCatalogPanelProps(props);
   const mcpSettingsPanelProps = useMcpSettingsPanelProps(props);
 
+  // v1.83+：仅在用户输入了 runId（开始查询 trace）时才显示 trace-bar。
+  //   避免空状态白占 80px 高度。
+  const traceHasRunId = typeof props.traceRunId === 'string' && props.traceRunId.length > 0;
+  // 中栏消息空态：完全没有消息 + 没有工具卡 → 显示「等候会话」提示
+  const isCenterEmpty =
+    visibleMessages.length === 0 &&
+    (props.runsBySession?.[props.activeSessionId ?? '']?.length ?? 0) === 0;
+
   // 浮层：YOLO / Uncommitted / Permission / Consent（位置脱离 grid 流动）
+  const overlayNodes = buildOverlayNodes(props);
+
+  return (
+    <div
+      className="zh-app"
+      data-theme="zhulong"
+      data-left-sidebar={leftVisible ? 'visible' : 'hidden'}
+      data-right-sidebar={rightVisible ? 'visible' : 'hidden'}
+    >
+      <ZhTopbar
+        activeSessionId={props.activeSessionId}
+        channelStatus={props.channelStatus ?? null}
+        leftVisible={leftVisible}
+        rightVisible={rightVisible}
+        onToggleLeft={toggleLeft}
+        onToggleRight={toggleRight}
+      />
+      {overlayNodes.yoloNode}
+      {overlayNodes.uncommittedNode}
+
+      <div className="zh-main" data-active-session={props.activeSessionId ?? ''}>
+        {leftVisible ? (
+          <AppLeftSidebar
+            {...props}
+            taskPanelProps={taskPanelProps}
+            permissionPanelProps={permissionPanelProps}
+            historyPanelProps={historyPanelProps}
+            mcpSettingsPanelProps={mcpSettingsPanelProps}
+          />
+        ) : null}
+
+        <ZhCenterColumn
+          visibleMessages={visibleMessages}
+          tools={props.tools}
+          runsBySession={props.runsBySession ?? {}}
+          activeSessionId={props.activeSessionId}
+          tracePanelProps={tracePanelProps}
+          showTraceBar={traceHasRunId}
+          isEmpty={isCenterEmpty}
+          onSend={props.onSend}
+          onInterrupt={props.onInterrupt}
+          busy={props.busy}
+        />
+
+        {rightVisible ? (
+          <AppRightSidebar
+            skillsPanelProps={skillsPanelProps}
+            dashboardV2Node={dashboardV2Node}
+            dashboard={props.dashboard}
+          />
+        ) : null}
+      </div>
+
+      {overlayNodes.permissionDialogNode}
+      {buildConsentDialogNode(props)}
+    </div>
+  );
+}
+
+// ─── InterleavedConversation — v1.83 §B 后续 PR
+//
+// 把 user/system messages 与 run 合并，按时间排序渲染：
+//   - 一条 user message 之后跟对应 run（start 在其后最近一条）
+//   - 没有对应 run 的孤儿 user message（IPC 失败或 dev mock）保持显示
+//   - 跨轮/多 user → run 时 run 紧跟触发它的 user message；新一轮 user 来
+//     到若尚未完成上一轮 run → 在另一侧 append 新 user message
+//
+// 时间排序不严格要求严格相邻——用户看到的是「我 → 烛龙 → 我 → 烛龙」的线性
+// 流，与微信聊天一致；具体 run↔user 的对应是 run.startedAt > user.timestamp
+// 的最近匹配（贪心）。
+function InterleavedConversation(props: {
+  messages: AppProps['messages'];
+  runs: NonNullable<AppProps['runsBySession']>;
+  activeSessionId: string | null;
+}): ReactNode {
+  if (typeof window !== 'undefined') {
+    const sid = props.activeSessionId ?? '';
+    const runCount = (props.runs?.[sid] ?? []).length;
+    const msgCount = (props.messages ?? []).length;
+    const w = window as unknown as Record<string, unknown>;
+    const last = w['__zh_last_interleaved_count'] as unknown;
+    const cur = `${msgCount}|${runCount}|${sid}`;
+    if (last !== cur) {
+      w['__zh_last_interleaved_count'] = cur;
+      // eslint-disable-next-line no-console
+      console.log(`[zh:interleaved] msg=${msgCount} run=${runCount} sid=${sid}`);
+    }
+  }
+  const userMsgs = (props.messages ?? []).map((m, i) => ({
+    key: `m-${m.id}-${i}`,
+    timestamp: m.timestamp,
+    m,
+  }));
+  const runs = (props.runs[props.activeSessionId ?? ''] ?? []).map((r, i) => ({
+    key: `r-${r.runId}-${i}`,
+    timestamp: r.startedAt,
+    r,
+  }));
+  // zip-style merge：按 timestamp 排序交错
+  type Item =
+    | { kind: 'msg'; key: string; ts: string; node: ReactNode; msg: NonNullable<AppProps['messages']>[number] }
+    | { kind: 'run'; key: string; ts: string; node: ReactNode; run: NonNullable<AppProps['runsBySession']>[string][number] };
+  const items: Item[] = [
+    ...userMsgs.map<Item>((x) => ({
+      kind: 'msg',
+      key: x.key,
+      ts: x.timestamp,
+      msg: x.m,
+      node: (
+        <UserMessageBubble
+          key={x.key}
+          id={x.m.id}
+          senderRole={x.m.role}
+          text={x.m.text}
+          timestamp={x.m.timestamp}
+        />
+      ),
+    })),
+    ...runs.map<Item>((x) => {
+      const toolCalls: RunToolCallLite[] = x.r.toolCalls.map((t) => ({
+        toolCallId: t.toolCallId,
+        name: t.name,
+        argsSummary: t.argsSummary,
+        status: t.status,
+        isError: t.isError,
+        ...(t.resultPreview !== undefined ? { resultPreview: t.resultPreview } : {}),
+        ...(t.resultFull !== undefined ? { resultFull: t.resultFull } : {}),
+        ...(t.durationMs !== undefined ? { durationMs: t.durationMs } : {}),
+        startedAt: t.startedAt,
+      }));
+      const propsForBubble = {
+        runId: x.r.runId,
+        status: x.r.status,
+        streaming: x.r.streaming,
+        text: x.r.text,
+        reasoning: x.r.reasoning,
+        toolCalls,
+        startedAt: x.r.startedAt,
+        ...(x.r.finishedAt !== undefined ? { finishedAt: x.r.finishedAt } : {}),
+        ...(x.r.errorMessage !== undefined ? { errorMessage: x.r.errorMessage } : {}),
+      } satisfies {
+        runId: string;
+        status: NonNullable<AppProps['runsBySession']>[string][number]['status'];
+        streaming: boolean;
+        text: string;
+        reasoning: string;
+        toolCalls: RunToolCallLite[];
+        startedAt: string;
+        finishedAt?: string;
+        errorMessage?: string;
+      };
+      return {
+        kind: 'run',
+        key: x.key,
+        ts: x.timestamp,
+        run: x.r,
+        node: <RunBubble key={x.key} {...propsForBubble} />,
+      };
+    }),
+  ];
+  items.sort((a, b) => (a.ts < b.ts ? -1 : a.ts > b.ts ? 1 : 0));
+  return (
+    <>
+      {items.map((it) => (
+        <Fragment key={it.key}>{it.node}</Fragment>
+      ))}
+    </>
+  );
+}
+
+// ─── 浮层节点抽离（YOLO + Uncommitted + Permission Dialog） ──────────────
+function buildOverlayNodes(props: AppProps): {
+  yoloNode: ReactNode;
+  uncommittedNode: ReactNode;
+  permissionDialogNode: ReactNode;
+} {
   const yoloNode = (
     <YoloPanelContainer
       visible={props.yolo.visible}
@@ -658,51 +962,48 @@ export function App(props: AppProps): ReactNode {
       onDecide={props.onDecidePermission}
     />
   );
+  return { yoloNode, uncommittedNode, permissionDialogNode };
+}
 
+// ─── 拆出 App 内部分渲染单元以降低主函数 complexity ──────────────
+
+function AppLeftSidebar(
+  props: AppProps & {
+    taskPanelProps: ReturnType<typeof useTaskPanelProps>;
+    permissionPanelProps: ReturnType<typeof usePermissionRulesPanelProps>;
+    historyPanelProps: ReturnType<typeof useSessionHistoryPanelProps>;
+    mcpSettingsPanelProps: ReturnType<typeof useMcpSettingsPanelProps>;
+  },
+): ReactNode {
   return (
-    <div className="zh-app" data-theme="zhulong">
-      <ZhTopbar
-        activeSessionId={props.activeSessionId}
-        channelStatus={props.channelStatus ?? null}
-      />
-      {yoloNode}
-      {uncommittedNode}
-
-      <div className="zh-main" data-active-session={props.activeSessionId ?? ''}>
-        <ZhLeftSidebar
+    <ZhLeftSidebar
+      activeSessionId={props.activeSessionId}
+      sessionListProps={
+        <SessionList
+          sessions={props.sessions}
           activeSessionId={props.activeSessionId}
-          sessionListProps={
-            <SessionList
-              sessions={props.sessions}
-              activeSessionId={props.activeSessionId}
-              onSelect={props.onSelectSession}
-              onCreate={props.onCreateSession}
-            />
-          }
-          taskPanelProps={taskPanelProps}
-          permissionPanelProps={permissionPanelProps}
-          historyPanelProps={historyPanelProps}
-          mcpSettingsPanelProps={mcpSettingsPanelProps}
+          onSelect={props.onSelectSession}
+          onCreate={props.onCreateSession}
         />
+      }
+      taskPanelProps={props.taskPanelProps}
+      permissionPanelProps={props.permissionPanelProps}
+      historyPanelProps={props.historyPanelProps}
+      mcpSettingsPanelProps={props.mcpSettingsPanelProps}
+    />
+  );
+}
 
-        <ZhCenterColumn
-          visibleMessages={visibleMessages}
-          tools={props.tools}
-          tracePanelProps={tracePanelProps}
-          onSend={props.onSend}
-          onInterrupt={props.onInterrupt}
-          busy={props.busy}
-        />
-
-        <ZhRightSidebar
-          skillsPanelProps={skillsPanelProps}
-          dashboardV2Node={dashboardV2Node}
-          dashboard={props.dashboard}
-        />
-      </div>
-
-      {permissionDialogNode}
-      {buildConsentDialogNode(props)}
-    </div>
+function AppRightSidebar(props: {
+  skillsPanelProps: ReturnType<typeof useSkillsCatalogPanelProps>;
+  dashboardV2Node: ReactNode;
+  dashboard: AppProps['dashboard'];
+}): ReactNode {
+  return (
+    <ZhRightSidebar
+      skillsPanelProps={props.skillsPanelProps}
+      dashboardV2Node={props.dashboardV2Node}
+      dashboard={props.dashboard}
+    />
   );
 }

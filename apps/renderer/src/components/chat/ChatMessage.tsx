@@ -1,25 +1,325 @@
 // ============================================================================
-// chat/ChatMessage.tsx
-// 阶段 A.4 抽取自 src/app/layout.tsx（原行 7-13,15-22）
-// 仅迁移组件本体；事件 / 状态由调用方通过 props 注入，便于单元测试。
+// chat/ChatMessage.tsx — v1.83 重构
+// 不再展示裸 ChatMessage；这里拆成两个组件：
+//   - UserMessageBubble  → 我（用户）说
+//   - RunBubble           → assistant 整次 run 的主气泡：text + 折叠"思考" + 折叠"运行过程"
+//
+// 设计动机：
+//   原本 ChatMessage 把每次 text.delta 当一条 message，结果 LLM 流一次 run
+//   内被切成多个截断气泡，用户很难读。同时 tool.call.* 事件在主对话流里
+//   也当成独立卡片展示，遮挡对话内容。
+//   现在：每次 run 折叠成一条气泡；推理 / 工具链默认折叠；用户只看 summary。
 // ============================================================================
 
-import type { ReactNode } from 'react';
+import { type ReactNode, useState } from 'react';
 
-export interface ChatMessageProps {
+// ─── 单字印章 ─────────────────────────────────────────────────────────
+const ROLE_AVATAR: Record<'user' | 'system' | 'assistant', string> = {
+  user: '你',
+  assistant: '烛',
+  system: '令',
+};
+
+// ─── User 系统气泡（user / system 简易气泡） ──────────────────────────────
+
+export interface UserMessageBubbleProps {
   id: string;
-  /** 消息发送方（注意：与 ARIA role 不同；这是应用层语义标识） */
-  senderRole: 'system' | 'user' | 'assistant' | 'tool';
+  senderRole: 'user' | 'system';
   text: string;
-  streaming?: boolean;
   timestamp: string;
 }
 
-export function ChatMessage({ senderRole, text, streaming }: ChatMessageProps): ReactNode {
+export function UserMessageBubble({
+  senderRole,
+  text,
+  timestamp,
+}: UserMessageBubbleProps): ReactNode {
+  const roleLabel = senderRole === 'user' ? '你' : '令';
+  const time = formatTime(timestamp);
   return (
-    <div className={`message message-${senderRole}`} data-streaming={streaming ? 'true' : 'false'}>
-      <span className="sender-role">{senderRole}</span>
-      <span className="text">{text}</span>
+    <div
+      className={`message message-${senderRole}`}
+      data-role={senderRole}
+      data-streaming={false}
+    >
+      <span className="sender-avatar" aria-hidden="true">
+        <span className="sender-avatar-char">{ROLE_AVATAR[senderRole]}</span>
+      </span>
+      <div className="message-body">
+        <div className="message-meta">
+          <span className="message-role-label">{roleLabel}</span>
+          <span className="message-time">{time}</span>
+        </div>
+        <div className="message-text-wrap">
+          <span className="text">{text}</span>
+        </div>
+      </div>
     </div>
   );
+}
+
+// ─── Run 气泡（assistant 整次 run 的主气泡） ─────────────────────────────
+
+export interface RunToolCallLite {
+  toolCallId: string;
+  name: string;
+  argsSummary: string;
+  status: 'running' | 'succeeded' | 'failed' | 'denied' | 'aborted' | 'pending';
+  isError: boolean;
+  resultPreview?: string;
+  resultFull?: string;
+  durationMs?: number;
+  startedAt: string;
+}
+
+export interface RunBubbleProps {
+  runId: string;
+  status:
+    | 'running'
+    | 'completed'
+    | 'failed'
+    | 'aborted'
+    | 'interrupted'
+    | 'budget_exceeded'
+    | 'awaiting_user';
+  streaming: boolean;
+  text: string;
+  reasoning: string;
+  toolCalls: RunToolCallLite[];
+  errorMessage?: string;
+  startedAt: string;
+  finishedAt?: string;
+}
+
+const STATUS_GLYPH: Record<RunBubbleProps['status'], string> = {
+  running: '◐',
+  completed: '✓',
+  failed: '✕',
+  aborted: '—',
+  interrupted: '∥',
+  budget_exceeded: '⚠',
+  awaiting_user: '?',
+};
+
+const STATUS_LABEL: Record<RunBubbleProps['status'], string> = {
+  running: '行中',
+  completed: '已成',
+  failed: '失败',
+  aborted: '已止',
+  interrupted: '暂停',
+  budget_exceeded: '超额',
+  awaiting_user: '待问',
+};
+
+export function RunBubble(props: RunBubbleProps): ReactNode {
+  const {
+    status,
+    streaming,
+    text,
+    reasoning,
+    toolCalls,
+    errorMessage,
+    startedAt,
+  } = props;
+  const startedTime = formatTime(startedAt);
+  const isReasoningEmpty = reasoning.trim().length === 0;
+  const isToolCallsEmpty = toolCalls.length === 0;
+  return (
+    <div
+      className={`message message-assistant zh-run-bubble`}
+      data-role="assistant"
+      data-streaming={streaming ? 'true' : 'false'}
+      data-run-status={status}
+    >
+      {/* 主头像 */}
+      <span className="sender-avatar" aria-hidden="true">
+        <span className="sender-avatar-char">{ROLE_AVATAR.assistant}</span>
+      </span>
+      <div className="message-body">
+        <div className="message-meta">
+          <span className="message-role-label">烛龙</span>
+          <span className="message-time">{startedTime}</span>
+          <span
+            className="message-run-status"
+            data-status={status}
+            role="status"
+            aria-label={STATUS_LABEL[status]}
+          >
+            {STATUS_GLYPH[status]}
+          </span>
+        </div>
+        <div className="message-text-wrap">
+          {/* 主回复文本（始终可见，这是 summary） */}
+          {text.length > 0 ? (
+            <span className="text">{text}</span>
+          ) : streaming ? (
+            <span className="text-muted">（正在生成…）</span>
+          ) : (
+            <span className="text-muted">（无文本回复）</span>
+          )}
+          {streaming ? (
+            <span className="streaming-dots" role="status" aria-label="正在输出">
+              <span />
+              <span />
+              <span />
+            </span>
+          ) : null}
+          {!streaming && text.length > 0 ? (
+            <span className="message-seal-end" aria-hidden="true" />
+          ) : null}
+
+          {/* 折叠：思考过程 */}
+          {!isReasoningEmpty ? (
+            <details className="zh-run-reasoning" open={false}>
+              <summary>
+                <span className="zh-run-reasoning-glyph" aria-hidden="true">
+                  思
+                </span>
+                <span className="zh-run-reasoning-label">思考过程</span>
+                <span className="zh-run-reasoning-meta">
+                  {reasoning.length} 字
+                </span>
+              </summary>
+              <pre className="zh-run-reasoning-body">{reasoning}</pre>
+            </details>
+          ) : null}
+
+          {/* 折叠：工具调用 / 运行过程 */}
+          {!isToolCallsEmpty ? (
+            <RunToolTimeline toolCalls={toolCalls} />
+          ) : null}
+
+          {/* 错误信息 */}
+          {errorMessage ? (
+            <div className="zh-run-error" role="alert">
+              <span className="zh-run-error-glyph" aria-hidden="true">
+                警
+              </span>
+              <span className="zh-run-error-text">{errorMessage}</span>
+            </div>
+          ) : null}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ─── 工具调用时间线（折叠），默认开 ─────────────────────────────────────
+
+function RunToolTimeline({ toolCalls }: { toolCalls: RunToolCallLite[] }): ReactNode {
+  const [expandedId, setExpandedId] = useState<string | null>(null);
+  const [showAll, setShowAll] = useState(false);
+  const visible = showAll ? toolCalls : toolCalls.slice(0, 4);
+  const hidden = toolCalls.length - visible.length;
+  return (
+    <details className="zh-run-tools" open={true}>
+      <summary>
+        <span className="zh-run-tools-glyph" aria-hidden="true">
+          器
+        </span>
+        <span className="zh-run-tools-label">运行过程</span>
+        <span className="zh-run-tools-meta">{toolCalls.length} 个工具调用</span>
+        <span className="zh-run-tools-chevron" aria-hidden="true">
+          ▾
+        </span>
+      </summary>
+      <ol className="zh-run-tools-list">
+        {visible.map((t, i) => {
+          const key = `${t.toolCallId}-${i}`;
+          const isOpen = expandedId === key;
+          return (
+            <li
+              key={key}
+              className="zh-run-tools-item"
+              data-status={t.status}
+              data-error={t.isError ? 'true' : 'false'}
+            >
+              <button
+                type="button"
+                className="zh-run-tools-row"
+                onClick={() => setExpandedId(isOpen ? null : key)}
+                aria-expanded={isOpen}
+              >
+                <span
+                  className="zh-run-tools-status"
+                  data-status={t.status}
+                  role="status"
+                  aria-label={STATUS_TOOL_LABEL[t.status]}
+                >
+                  {STATUS_TOOL_GLYPH[t.status]}
+                </span>
+                <span className="zh-run-tools-name">{t.name}</span>
+                {t.argsSummary ? (
+                  <span className="zh-run-tools-args">{t.argsSummary}</span>
+                ) : null}
+                {t.durationMs != null ? (
+                  <span className="zh-run-tools-duration">
+                    {formatDuration(t.durationMs)}
+                  </span>
+                ) : null}
+              </button>
+              {isOpen && (t.resultPreview || t.resultFull) ? (
+                <div className="zh-run-tools-preview">
+                  <div className="zh-run-tools-preview-head">
+                    <span className="zh-run-tools-preview-tag">OUTPUT</span>
+                    <span className="zh-run-tools-preview-meta">
+                      {(t.resultFull ?? '').length} chars
+                    </span>
+                  </div>
+                  <pre className="zh-run-tools-preview-body">
+                    {t.resultFull ?? t.resultPreview}
+                  </pre>
+                </div>
+              ) : null}
+            </li>
+          );
+        })}
+      </ol>
+      {hidden > 0 ? (
+        <button
+          type="button"
+          className="zh-run-tools-show-more"
+          onClick={(e) => {
+            e.preventDefault();
+            setShowAll(true);
+          }}
+        >
+          展开剩余 {hidden} 个…
+        </button>
+      ) : null}
+    </details>
+  );
+}
+
+const STATUS_TOOL_GLYPH: Record<RunToolCallLite['status'], string> = {
+  running: '◐',
+  succeeded: '✓',
+  failed: '✕',
+  denied: '⊘',
+  aborted: '—',
+  pending: '○',
+};
+
+const STATUS_TOOL_LABEL: Record<RunToolCallLite['status'], string> = {
+  running: '行中',
+  succeeded: '已成',
+  failed: '失败',
+  denied: '已拒',
+  aborted: '已止',
+  pending: '待命',
+};
+
+// ─── utils ─────────────────────────────────────────────────────────────
+
+function formatTime(iso: string): string {
+  const match = iso.match(/T(\d{2}:\d{2})/);
+  return match ? (match[1] ?? '') : '';
+}
+
+function formatDuration(ms: number): string {
+  if (ms < 1000) return `${ms}ms`;
+  if (ms < 60_000) return `${(ms / 1000).toFixed(2)}s`;
+  const m = Math.floor(ms / 60_000);
+  const s = Math.floor((ms % 60_000) / 1000);
+  return `${m}m${s}s`;
 }

@@ -96,7 +96,13 @@ export interface WindowShanhaiApi {
     channel: IpcChannel,
     params: TParams,
   ) => Promise<IpcResponseEnvelope<TResult>>;
+  /**
+   * @deprecated 历史名称；renderer 端 store 仍按 `onEvent` 消费（见 apps/renderer/src/ipc/bridge.ts）。
+   *   保留为别名，避免破坏已经在用 `window.shanhai.subscribe` 的 caller。
+   */
   subscribe: <TPayload = unknown>(handler: (payload: TPayload) => void) => () => void;
+  /** §C.1 / apps/renderer/src/ipc/bridge.ts：renderer 端契约名 = onEvent。 */
+  onEvent: (listener: (env: import('@shanhai/contracts').IpcEventEnvelope) => void) => () => void;
   // §19 M5-08 / ADR-0042 Step 1
   subscribeSession: <TPayload = unknown>(
     sessionId: SessionId,
@@ -137,7 +143,9 @@ export function buildContextBridgeExpose(bindings: ElectronBridgeBindings): Wind
   });
   return {
     invoke: bridge.invoke,
+    // 双名同体：subscribe 是历史名称（§B.3.b 早期），onEvent 是 §C.1 renderer 契约名。
     subscribe: bridge.subscribe,
+    onEvent: bridge.subscribe,
     subscribeSession: bridge.subscribeSession,
     getWhitelistedChannels: bridge.getWhitelistedChannels,
   };

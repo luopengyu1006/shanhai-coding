@@ -1,27 +1,26 @@
 /* ============================================================================
  * 山海烛龙 · shanhai-coding renderer 主题（聚合入口）
- * §19 M5-19 v2 / v1.82 续卡：UI 重设计
+ * §19 M5-19 v2 / v1.82 续卡：UI 重设计 · 烛照篇
  *
- * 主题灵感：《山海经·大荒北经》钟山之神烛龙——
- *   "人面蛇身赤色，身长千里，视为昼，瞑为夜，息为风，视为昼，瞑为夜。"
- * 设计语言：
- *   - 主色：玄黑（#0d0f14）夜息
- *   - 强调：朱砂赤（#d24b3a）烛龙瞳光
- *   - 辅色：青玉（#4a8d8a）山气
- *   - 文字：素宣（#e8e2d5）古卷
- *   - 字体：思源宋体优先（fallback 楷体 / system serif）
+ * 设计灵感：《山海经·大荒北经》钟山之神烛龙——
+ *   "人面蛇身赤色，身长千里，视为昼，瞑为夜，息为风。"
  *
- * 布局：3 栏 + 中栏 tab 切换（避免把所有面板堆一屏）
+ * 调色叙事：
+ *   玄夜（背景）+ 朱砂（强调）+ 青玉（次强调）+ 铜金（高光）+ 素宣（文字）
  *
- * 阶段 A.1：design tokens 抽离到 styles/tokens.css，运行时镜像在 styles/tokens.ts。
- * 阶段 A.2：原 styles.css（1230 行）按职责切分到 styles/ 子文件，本文件只剩 @import 聚合。
+ * 装饰语汇：
+ *   朱砂印章 · 雷纹分隔 · 回纹边框 · 篆体小标 · 烛瞳辉光 · 玉环 · 山纹
+ *
+ * 阶段 A.2：原 styles.css（1230 行）按职责切分到 styles/ 子文件。
  * 严禁在组件 CSS / TS 中硬编码颜色 / 间距字面量；所有引用统一走 --zh-* 变量。
- * ============================================================================
- */
+ * ========================================================================== */
 @import "./styles/tokens.css";
 @import "./styles/reset.css";
+@import "./styles/motifs.css";
 @import "./styles/shell.css";
 @import "./styles/panels.css";
 @import "./styles/banners.css";
 @import "./styles/legacy-compat.css";
 @import "./styles/dialogs.css";
+@import "./styles/components.css";
+@import "./styles/chat.css";

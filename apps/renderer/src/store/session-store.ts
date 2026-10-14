@@ -5,51 +5,78 @@
  *    - 阶段 A 把 AppProps 做成 seed-only；A.5 抽出 8 个 useXxx hook 但仍读 AppProps。
  *    - 阶段 C 目标：把「runtime 事件流」通过 IPC 推到 renderer，喂给 store；
  *      store → React → useXxx hook 派生。
- *    - 本 PR 聚焦"session / messages / tools / busy"这一核心域（IPC 推送
+ *    - 本 PR 聚焦"session / messages / runs / busy"这一核心域（IPC 推送
  *      频度最高）；其它域（task / permission / history / skills / mcp /
  *      dashboard / trace）保留 AppProps 形态，待 C 后续 PR 按需扩展。
+ *
+ *  v1.83+（§B 后续 PR）：
+ *    - 引入「Run 聚合」模型：每次 run (run.started → run.completed) 内的所有
+ *      text.delta / reasoning.delta / message.completed / tool.call.* /
+ *      permission.* / budget.* 事件，按 runId 折叠进同一条 RunRecord。
+ *    - 中栏渲染一条 assistant message 对应一次 run：主体文本 + 折叠的「思考」
+ *      + 折叠的「运行过程 / 工具链」—— 用户最终看到的是 summary。
+ *    - 之前的 toolsBySession 列表取消；改为 runsBySession[runId].toolCalls[]
+ *      装在 run 内部，避免 tool card 漂在中栏聊天流里阻塞阅读。
  *
  *  范式：vanilla observer（无依赖）—— 不引入 zustand / jotai。
  *    - createStore(reducer, initial) → { getState, setState, subscribe }
  *    - reducer(state, action) → nextState（纯函数；可单测）
  *    - subscribe(listener) → () => void  （unsub）
  *    - React 端用 useSyncExternalStore 订阅 → 与 React 18 并发模式兼容
- *
- *  事件流：shanhai.event envelope → reducer 按 event.kind 分发到子 reducer
- *    - text.delta / reasoning.delta → 累积到对应 sessionId + messageId 的 streaming 消息
- *    - tool.call.completed → 追加到对应 session 的 tools 列表
- *    - tool.call.progress → 更新 toolCard.status / partialOutput
- *    - budget.update → 更新全局 budget
- *    - 其余 state-change 事件（session.open / .close / .interrupt 等）→ 同步 activeSessionId
  */
-import type { AgentEvent, MessageId, SessionId } from '@shanhai/contracts';
+import type {
+  AgentEvent,
+  IsoTimestamp,
+  MessageId,
+  RunId,
+  SessionId,
+  ToolCallId,
+} from '@shanhai/contracts';
+import type { RunStatus } from '@shanhai/contracts';
 
-/** §C.2：消息条目（与 AppProps.messages 对齐） */
+/** §C.2：用户消息条目（仅放用户的"我说"消息） */
 export interface StoreMessage {
   id: string;
-  role: 'system' | 'user' | 'assistant' | 'tool';
+  role: 'system' | 'user';
   text: string;
   timestamp: string;
-  /** §13.3 文本流式：true 时表示尚未 flush（renderer 端可做省略号动画） */
-  streaming?: boolean;
 }
 
-/** §C.2：tool 卡（与 AppProps.tools 对齐） */
-export interface StoreTool {
+/** §v1.83：单次工具调用累计（按 toolCallId 合并 started → progress → completed） */
+export interface RunToolCall {
+  toolCallId: ToolCallId;
   name: string;
   argsSummary: string;
-  status:
-    | 'pending'
-    | 'awaiting_permission'
-    | 'running'
-    | 'succeeded'
-    | 'failed'
-    | 'denied'
-    | 'aborted'
-    | 'externalized';
-  durationMs?: number;
+  /** 'running' / 'succeeded' / 'failed' / 'denied' / 'aborted' */
+  status: 'running' | 'succeeded' | 'failed' | 'denied' | 'aborted' | 'pending';
+  /** 工具 partial output 末 500 字 */
   resultPreview?: string;
+  /** 整段 result（用于"输出"折叠块） */
+  resultFull?: string;
   isError: boolean;
+  startedAt: IsoTimestamp;
+  durationMs?: number;
+}
+
+/** §v1.83：单次 run 累计（run.started → run.completed） */
+export interface RunRecord {
+  runId: RunId;
+  /** 当前激活 sessionId */
+  sessionId: SessionId;
+  /** 聚合的最终文本（assistant 主气泡内容） */
+  text: string;
+  /** 折叠"思考过程"里展示的推理文本 */
+  reasoning: string;
+  /** 当前是否还在跑 */
+  streaming: boolean;
+  /** 最终状态：'running' | RunStatus（completed/failed/interrupted/budget_exceeded/awaiting_user） */
+  status: 'running' | RunStatus | 'aborted';
+  /** 工具调用累计 */
+  toolCalls: RunToolCall[];
+  /** 错误信息（若有） */
+  errorMessage?: string;
+  startedAt: IsoTimestamp;
+  finishedAt?: IsoTimestamp;
 }
 
 /** §C.2：dashboard 域（覆盖 AppProps.dashboard） */
@@ -64,10 +91,10 @@ export interface StoreDashboard {
 
 /** §C.2：SessionStore 全量 state */
 export interface SessionState {
-  /** sessionId → 消息流（key 全局；不同 session 各自分组） */
+  /** user / system 消息（不进 run） */
   messagesBySession: Record<SessionId, StoreMessage[]>;
-  /** sessionId → tool 卡列表（按时间追加） */
-  toolsBySession: Record<SessionId, StoreTool[]>;
+  /** runId → RunRecord（一个 run 一条，per-session） */
+  runsBySession: Record<SessionId, RunRecord[]>;
   /** 当前激活 sessionId；runtime 通过 session.open 事件可改 */
   activeSessionId: SessionId | null;
   /** 是否正在跑（runtime 派发 task 后置 true，结束时置 false） */
@@ -89,7 +116,7 @@ export type SessionAction =
 
 export const initialSessionState: SessionState = {
   messagesBySession: {},
-  toolsBySession: {},
+  runsBySession: {},
   activeSessionId: null,
   busy: false,
   dashboard: {
@@ -103,6 +130,77 @@ export const initialSessionState: SessionState = {
   lastBudgetAt: 0,
   lastAction: null,
 };
+
+// ─── Run lifecycle helpers ─────────────────────────────────────────────
+
+function ensureRunRecord(
+  state: SessionState,
+  sessionId: SessionId,
+  runId: RunId,
+): { state: SessionState; record: RunRecord; index: number } {
+  const list = state.runsBySession[sessionId] ?? [];
+  const idx = list.findIndex((r) => r.runId === runId);
+  if (idx >= 0) {
+    const record = list[idx] as RunRecord;
+    return { state, record, index: idx };
+  }
+  const fresh: RunRecord = {
+    runId,
+    sessionId,
+    text: '',
+    reasoning: '',
+    streaming: true,
+    status: 'running',
+    toolCalls: [],
+    startedAt: new Date().toISOString() as IsoTimestamp,
+  };
+  const next = [...list, fresh];
+  return {
+    state: {
+      ...state,
+      runsBySession: { ...state.runsBySession, [sessionId]: next },
+    },
+    record: fresh,
+    index: next.length - 1,
+  };
+}
+
+function patchRun(
+  state: SessionState,
+  sessionId: SessionId,
+  runId: RunId,
+  patch: (r: RunRecord) => RunRecord,
+): SessionState {
+  const list = state.runsBySession[sessionId] ?? [];
+  const idx = list.findIndex((r) => r.runId === runId);
+  if (idx < 0) return state;
+  const cur = list[idx] as RunRecord;
+  const next = list.map((r, i) => (i === idx ? patch(cur) : r));
+  return {
+    ...state,
+    runsBySession: { ...state.runsBySession, [sessionId]: next },
+  };
+}
+
+function getRun(
+  state: SessionState,
+  sessionId: SessionId,
+  runId: RunId,
+): RunRecord | undefined {
+  return (state.runsBySession[sessionId] ?? []).find((r) => r.runId === runId);
+}
+
+/** 简短摘要工具参数 */
+function summarizeArgs(args: unknown): string {
+  if (args == null) return '';
+  if (typeof args === 'string') return args.length > 120 ? `${args.slice(0, 120)}…` : args;
+  try {
+    const json = JSON.stringify(args);
+    return json.length > 120 ? `${json.slice(0, 120)}…` : json;
+  } catch {
+    return String(args);
+  }
+}
 
 /**
  * §C.2：纯 reducer（可单测）。
@@ -125,59 +223,212 @@ export function sessionReducer(state: SessionState, action: SessionAction): Sess
 
 function reduceEvent(state: SessionState, sessionId: SessionId, ev: AgentEvent): SessionState {
   switch (ev.kind) {
-    case 'text.delta':
-      return appendMessageDelta(state, sessionId, ev.messageId, ev.text, 'text.delta');
-    case 'reasoning.delta':
-      return appendMessageDelta(
-        state,
-        sessionId,
-        `reasoning:${ev.runId}`,
-        ev.text,
-        'reasoning.delta',
-      );
-    case 'message.completed':
-      return completeMessage(state, sessionId, ev);
-    case 'tool.call.started':
-      return appendToolCard(state, sessionId, {
-        name: ev.name,
-        argsSummary: typeof ev.args === 'string' ? ev.args : JSON.stringify(ev.args ?? {}),
-        status: 'running',
-        isError: false,
+    case 'run.started': {
+      // 创建或刷新对应 runId 的 RunRecord
+      const existing = getRun(state, sessionId, ev.runId);
+      const nextState = existing
+        ? patchRun(state, sessionId, ev.runId, (r) => ({
+            ...r,
+            streaming: true,
+            status: 'running',
+          }))
+        : ensureRunRecord(state, sessionId, ev.runId).state;
+      return {
+        ...nextState,
+        busy: true,
+        lastAction: `event:run.started(${ev.runId})`,
+      };
+    }
+    case 'text.delta': {
+      // 同一 run 内的所有 text.delta 累加到 RunRecord.text（不再按 messageId 切多条）。
+      //   没 run.started 时也会兜底创建 stub（部分 provider emit 顺序非严格 start → delta）
+      const r = getRun(state, sessionId, ev.runId);
+      const baseState = r ? state : ensureRunRecord(state, sessionId, ev.runId).state;
+      return {
+        ...patchRun(baseState, sessionId, ev.runId, (cur) => ({
+          ...cur,
+          text: cur.text + ev.text,
+        })),
+        lastAction: 'event:text.delta',
+      };
+    }
+    case 'reasoning.delta': {
+      const r = getRun(state, sessionId, ev.runId);
+      const baseState = r ? state : ensureRunRecord(state, sessionId, ev.runId).state;
+      return {
+        ...patchRun(baseState, sessionId, ev.runId, (cur) => ({
+          ...cur,
+          reasoning: cur.reasoning + ev.text,
+        })),
+        lastAction: 'event:reasoning.delta',
+      };
+    }
+    case 'message.completed': {
+      // 流结束后用完整的 message.text 替换聚合 text（更可靠，单一来源）
+      const m = ev.message;
+      const text = m.parts
+        .filter((p) => p.type === 'text' || p.type === 'reasoning')
+        .map((p) => (p.type === 'text' ? p.text : ''))
+        .join('');
+      const r = getRun(state, sessionId, ev.runId);
+      const baseState = r ? state : ensureRunRecord(state, sessionId, ev.runId).state;
+      return {
+        ...patchRun(baseState, sessionId, ev.runId, (cur) => ({
+          ...cur,
+          text: text.length > 0 ? text : cur.text,
+          streaming: false,
+        })),
+        lastAction: 'event:message.completed',
+      };
+    }
+    case 'tool.call.started': {
+      const r = getRun(state, sessionId, ev.runId);
+      const baseState = r
+        ? state
+        : ensureRunRecord(state, sessionId, ev.runId).state;
+      return patchRun(baseState, sessionId, ev.runId, (cur) => {
+        const exists = cur.toolCalls.find((t) => t.toolCallId === ev.toolCallId);
+        if (exists) return cur;
+        return {
+          ...cur,
+          toolCalls: [
+            ...cur.toolCalls,
+            {
+              toolCallId: ev.toolCallId,
+              name: ev.name,
+              argsSummary: summarizeArgs(ev.args),
+              status: 'running',
+              isError: false,
+              startedAt: new Date().toISOString() as IsoTimestamp,
+            },
+          ],
+        };
       });
-    case 'tool.call.completed':
-      return upsertToolCard(state, sessionId, ev.toolCallId, {
-        name: ev.toolCallId,
-        argsSummary: '',
-        status: ev.isError ? 'failed' : 'succeeded',
-        durationMs: ev.durationMs,
-        resultPreview:
-          ev.result.kind === 'inline'
-            ? ev.result.text.slice(0, 200)
-            : `[externalized: ${ev.result.artifactId}]`,
-        isError: ev.isError,
+    }
+    case 'tool.call.completed': {
+      // completed 没有 started 时也要创建 stub（部分 provider 先 emit completed）
+      const r = getRun(state, sessionId, ev.runId);
+      const baseState = r ? state : ensureRunRecord(state, sessionId, ev.runId).state;
+      return patchRun(baseState, sessionId, ev.runId, (cur) => {
+        const existing = cur.toolCalls.find((t) => t.toolCallId === ev.toolCallId);
+        const nextToolCalls = existing
+          ? cur.toolCalls.map((t) => {
+              if (t.toolCallId !== ev.toolCallId) return t;
+              if (ev.result.kind === 'inline') {
+                return {
+                  ...t,
+                  status: (ev.isError ? 'failed' : 'succeeded') as RunToolCall['status'],
+                  isError: ev.isError,
+                  durationMs: ev.durationMs,
+                  resultPreview: ev.result.text.slice(-500),
+                  resultFull: ev.result.text,
+                };
+              }
+              const extText = `[externalized] ${ev.result.preview}`;
+              return {
+                ...t,
+                status: (ev.isError ? 'failed' : 'succeeded') as RunToolCall['status'],
+                isError: ev.isError,
+                durationMs: ev.durationMs,
+                resultPreview: ev.result.preview,
+                resultFull: extText,
+              };
+            })
+          : [
+              ...cur.toolCalls,
+              {
+                toolCallId: ev.toolCallId,
+                name: ev.toolCallId,
+                argsSummary: '',
+                status: (ev.isError ? 'failed' : 'succeeded') as RunToolCall['status'],
+                isError: ev.isError,
+                durationMs: ev.durationMs,
+                startedAt: new Date().toISOString() as IsoTimestamp,
+                ...(ev.result.kind === 'inline'
+                  ? {
+                      resultPreview: ev.result.text.slice(-500),
+                      resultFull: ev.result.text,
+                    }
+                  : {
+                      resultPreview: ev.result.preview,
+                      resultFull: `[externalized] ${ev.result.preview}`,
+                    }),
+              },
+            ];
+        return { ...cur, toolCalls: nextToolCalls };
       });
-    case 'tool.call.progress':
-      return upsertToolCard(state, sessionId, ev.toolCallId, {
-        name: ev.toolCallId,
-        argsSummary: '',
-        status: 'running',
-        resultPreview: ev.event.type === 'partial_output' ? (ev.event.text ?? '').slice(-500) : '',
-        isError: false,
-      });
+    }
+    case 'tool.call.progress': {
+      // tool.call.progress 没有 runId 字段；在所有 run 中按 toolCallId 寻找并更新。
+      //   这是个不太干净的反向 lookup；但 progress 是 fine-grained，部分事件的 runId
+      //   不在 envelope 里，按 id 扫描是最稳妥的兜底（§0.1 hard rule 10：静默）。
+      const list = state.runsBySession[sessionId] ?? [];
+      for (let i = 0; i < list.length; i += 1) {
+        const r = list[i];
+        if (!r) continue;
+        const idx = r.toolCalls.findIndex((t) => t.toolCallId === ev.toolCallId);
+        if (idx < 0) continue;
+        const next = r.toolCalls.map((t, j) => {
+          if (j !== idx) return t;
+          if (ev.event.type === 'partial_output' && typeof ev.event.text === 'string') {
+            return {
+              ...t,
+              status: 'running' as const,
+              resultPreview: ev.event.text.slice(-500),
+            };
+          }
+          return t;
+        });
+        return {
+          ...state,
+          runsBySession: {
+            ...state.runsBySession,
+            [sessionId]: list.map((x, j) => (j === i ? { ...x, toolCalls: next } : x)),
+          },
+          lastAction: 'event:tool.call.progress',
+        };
+      }
+      // 没找到 toolCall → 静默 no-op（progress 可能在 started 之前到）
+      return { ...state, lastAction: 'event:tool.call.progress(orphan)' };
+    }
+    case 'run.completed': {
+      const r = getRun(state, sessionId, ev.runId);
+      if (!r) {
+        // 子 agent 完成（subagent.completed）时可能没自己的 record —— 跳过
+        return { ...state, busy: false, lastAction: 'event:run.completed(orphan)' };
+      }
+      return {
+        ...patchRun(state, sessionId, ev.runId, (cur) => ({
+          ...cur,
+          streaming: false,
+          status: ev.status as RunRecord['status'],
+          finishedAt: new Date().toISOString() as IsoTimestamp,
+        })),
+        busy: false,
+        lastAction: `event:run.completed(${ev.runId}, ${ev.status})`,
+      };
+    }
+    case 'error': {
+      const runId = ev.runId;
+      if (runId == null) {
+        return { ...state, busy: false, lastAction: `event:error(${ev.code})` };
+      }
+      return {
+        ...patchRun(state, sessionId, runId, (cur) => ({
+          ...cur,
+          streaming: false,
+          status: 'failed' as const,
+          errorMessage: ev.userMessage || ev.message,
+          finishedAt: new Date().toISOString() as IsoTimestamp,
+        })),
+        busy: false,
+        lastAction: `event:error(${ev.code})`,
+      };
+    }
     case 'budget.update':
       return updateBudget(state, ev);
     case 'cost.cap.exceeded':
       return { ...state, busy: false, lastAction: `event:cost.cap.exceeded(${ev.reason})` };
-    case 'run.started':
-      return { ...state, busy: true, lastAction: 'event:run.started' };
-    case 'run.completed':
-      return { ...state, busy: false, lastAction: 'event:run.completed' };
-    case 'runtime.recovered':
-      return { ...state, lastAction: 'event:runtime.recovered' };
-    case 'error':
-      return { ...state, busy: false, lastAction: `event:error(${ev.code})` };
-    case 'permission.requested':
-      return { ...state, lastAction: 'event:permission.requested' };
     case 'permission.resolved':
     case 'question.asked':
     case 'context.compacted':
@@ -190,110 +441,10 @@ function reduceEvent(state: SessionState, sessionId: SessionId, ev: AgentEvent):
     case 'subagent.completed':
     case 'memory.updated':
     case 'index.progress':
+    case 'permission.requested':
+    case 'runtime.recovered':
       return { ...state, lastAction: `event:${ev.kind}` };
   }
-}
-
-/** §C+.1：text.delta / reasoning.delta 共享 accumulator（按 messageId 累积） */
-function appendMessageDelta(
-  state: SessionState,
-  sessionId: SessionId,
-  messageId: MessageId | string,
-  text: string,
-  kind: 'text.delta' | 'reasoning.delta',
-): SessionState {
-  const list = state.messagesBySession[sessionId] ?? [];
-  const existing = list.find((m) => m.id === messageId);
-  const next: StoreMessage[] = existing
-    ? list.map((m) =>
-        m.id === messageId
-          ? { ...m, text: m.text + text, streaming: true, role: 'assistant' as const }
-          : m,
-      )
-    : [
-        ...list,
-        {
-          id: messageId,
-          role: 'assistant',
-          text,
-          timestamp: new Date().toISOString(),
-          streaming: true,
-        },
-      ];
-  return {
-    ...state,
-    messagesBySession: { ...state.messagesBySession, [sessionId]: next },
-    lastAction: `event:${kind}`,
-  };
-}
-
-/** §C+.1：message.completed — flush streaming message */
-function completeMessage(
-  state: SessionState,
-  sessionId: SessionId,
-  ev: Extract<AgentEvent, { kind: 'message.completed' }>,
-): SessionState {
-  const m = ev.message;
-  const text = m.parts
-    .filter((p) => p.type === 'text' || p.type === 'reasoning')
-    .map((p) => (p.type === 'text' ? p.text : p.type === 'reasoning' ? p.text : ''))
-    .join('');
-  const list = state.messagesBySession[sessionId] ?? [];
-  const existing = list.find((msg) => msg.id === m.id);
-  const next: StoreMessage[] = existing
-    ? list.map((msg) =>
-        msg.id === m.id
-          ? { ...msg, text, streaming: false, role: m.role as StoreMessage['role'] }
-          : msg,
-      )
-    : [
-        ...list,
-        {
-          id: m.id,
-          role: m.role as StoreMessage['role'],
-          text,
-          timestamp: new Date().toISOString(),
-          streaming: false,
-        },
-      ];
-  return {
-    ...state,
-    messagesBySession: { ...state.messagesBySession, [sessionId]: next },
-    lastAction: 'event:message.completed',
-  };
-}
-
-/** §C+.1：tool.call.started — append 新 tool 卡 */
-function appendToolCard(state: SessionState, sessionId: SessionId, next: StoreTool): SessionState {
-  const list = state.toolsBySession[sessionId] ?? [];
-  return {
-    ...state,
-    toolsBySession: { ...state.toolsBySession, [sessionId]: [...list, next] },
-    lastAction: 'event:tool.call.started',
-  };
-}
-
-/** §C+.1：tool.call.completed / progress — upsert 同名 tool（started → completed/progress 转换） */
-function upsertToolCard(
-  state: SessionState,
-  sessionId: SessionId,
-  toolCallId: string,
-  updates: StoreTool,
-): SessionState {
-  const list = state.toolsBySession[sessionId] ?? [];
-  const existingIdx = list.findIndex((t) => t.name === toolCallId);
-  const nextList =
-    existingIdx >= 0
-      ? list.map((t, i) => (i === existingIdx ? { ...t, ...updates } : t))
-      : [...list, updates];
-  return {
-    ...state,
-    toolsBySession: { ...state.toolsBySession, [sessionId]: nextList },
-    lastAction:
-      updates.status === 'running'
-        ? 'event:tool.call.progress'
-        : `event:tool.call.${updates.status}`,
-  };
 }
 
 /** §C+.1：budget.update — §13.3 节流：1s 内只接受一次 */
@@ -352,3 +503,6 @@ export function createSessionStore(
     },
   };
 }
+
+// 给现存引用保留的轻量类型（不影响已有 import）
+export type { MessageId };

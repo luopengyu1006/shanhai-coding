@@ -1,93 +1,103 @@
 /* ============================================================================
- * banners.css — banners & overlays + selection + uncommitted snapshot
- * 切分自原 styles.css 行 694-773 + 1125-1206（阶段 A.2）
- * 行尾已统一为 LF。
+ * banners.css — banners & overlays + selection + uncommitted snapshot · 烛照篇
  * ========================================================================== */
 
-/* ─── banners & overlays ────────────────────────────────────────── */
+/* ─── banner（页顶通知条） ────────────────────────────────────── */
 .zh-banner {
-  background: var(--zh-vermilion-soft);
+  background: linear-gradient(180deg, var(--zh-vermilion-soft), transparent);
   color: var(--zh-vermilion);
-  padding: 8px 16px;
+  padding: 10px 16px;
   font-size: 12px;
   border-bottom: 1px solid var(--zh-vermilion);
   text-align: center;
   font-family: var(--zh-font-serif);
-  letter-spacing: 0.05em;
+  letter-spacing: 0.18em;
+  position: relative;
 }
 
+.zh-banner::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, var(--zh-vermilion) 50%, transparent);
+}
+
+/* ─── permission overlay（旧名 zh-） ─────────────────────────── */
 .zh-permission-overlay {
   position: fixed;
   inset: 0;
-  background: rgba(0, 0, 0, 0.7);
-  backdrop-filter: blur(4px);
+  background: rgba(0, 0, 0, 0.78);
+  backdrop-filter: blur(8px);
   display: flex;
   align-items: center;
   justify-content: center;
-  z-index: 1000;
+  z-index: var(--zh-z-dialog);
 }
 
 .zh-permission-card {
   background: var(--zh-bg-elevated);
-  border: 1px solid var(--zh-vermilion);
-  border-radius: var(--zh-r-3);
-  padding: 24px;
+  border: 1px solid var(--zh-ink-dim);
+  border-radius: 10px;
+  padding: 28px;
   min-width: 420px;
   max-width: 560px;
-  box-shadow: 0 0 48px var(--zh-vermilion-glow);
+  box-shadow:
+    var(--zh-shadow-3),
+    inset 0 1px 0 rgba(176, 138, 85, 0.18);
 }
 
 .zh-permission-title {
   font-family: var(--zh-font-serif);
-  font-size: 16px;
+  font-size: 17px;
   color: var(--zh-vermilion);
-  margin-bottom: 12px;
-  letter-spacing: 0.1em;
+  margin-bottom: 14px;
+  letter-spacing: 0.18em;
+  text-shadow: 0 0 12px var(--zh-vermilion-glow);
 }
 
 .zh-permission-actions {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px;
-  margin-top: 16px;
+  gap: 8px;
+  margin-top: 20px;
 }
 
-/* YOLO panel */
+/* ─── YOLO panel（呼吸光警示） ──────────────────────────────── */
 .zh-yolo {
-  background: linear-gradient(180deg, rgba(224, 122, 107, 0.18), rgba(224, 122, 107, 0.05));
+  position: relative;
+  background:
+    linear-gradient(90deg, rgba(224, 122, 107, 0.08), rgba(224, 122, 107, 0.16), rgba(224, 122, 107, 0.08)),
+    var(--zh-bg-elevated);
   border-bottom: 1px solid var(--zh-err);
-  padding: 12px 20px;
+  border-top: 1px solid var(--zh-err);
+  padding: 14px 22px;
   color: var(--zh-ink);
+  font-family: var(--zh-font-serif);
+  letter-spacing: 0.1em;
 }
 
-/* ─── scrollbar styling ────────────────────────────────────────── */
-::-webkit-scrollbar {
-  width: 8px;
-  height: 8px;
-}
-::-webkit-scrollbar-track {
-  background: transparent;
-}
-::-webkit-scrollbar-thumb {
-  background: var(--zh-ink-dim);
-  border-radius: 4px;
-}
-::-webkit-scrollbar-thumb:hover {
-  background: var(--zh-ink-mute);
+.zh-yolo::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, var(--zh-err) 50%, transparent);
+  box-shadow: 0 0 12px rgba(224, 122, 107, 0.4);
 }
 
-/* ─── selection ────────────────────────────────────────────────── */
-::selection {
-  background: var(--zh-vermilion-soft);
-  color: var(--zh-ink);
-}
-
-/* ─── Uncommitted snapshot banner ──────────────────────────────── */
+/* ─── Uncommitted snapshot banner（朱砂印纸风） ─────────────── */
 .uncommitted-banner {
   display: flex;
   align-items: flex-start;
   gap: var(--zh-s-3);
-  background: var(--zh-vermilion-soft);
+  background:
+    linear-gradient(135deg, rgba(226, 59, 43, 0.08), transparent 60%),
+    var(--zh-bg-elevated);
   color: var(--zh-ink);
   padding: var(--zh-s-3) var(--zh-s-4);
   border: 1px solid var(--zh-vermilion);
@@ -96,69 +106,113 @@
   letter-spacing: 0;
   margin: var(--zh-s-3) auto;
   max-width: 880px;
-  box-shadow: 0 0 24px var(--zh-vermilion-glow);
-  transition: box-shadow var(--zh-motion-medium) var(--zh-ease);
+  box-shadow:
+    0 0 0 1px rgba(176, 138, 85, 0.18),
+    0 8px 24px rgba(226, 59, 43, 0.18);
+  position: relative;
 }
+
+.uncommitted-banner::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 12px;
+  right: 12px;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, var(--zh-bronze) 50%, transparent);
+  opacity: 0.7;
+}
+
 .uncommitted-icon {
   flex-shrink: 0;
-  font-size: 20px;
-  line-height: 1.2;
-  color: var(--zh-vermilion);
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background:
+    radial-gradient(120% 120% at 30% 20%, var(--zh-vermilion-strong), var(--zh-vermilion) 60%, var(--zh-vermilion-deep));
+  font-family: var(--zh-font-serif);
+  font-size: 16px;
+  color: #fff5e8;
+  box-shadow:
+    0 0 0 1px rgba(176, 138, 85, 0.4),
+    0 4px 12px rgba(226, 59, 43, 0.4);
+  text-shadow: 0 1px 0 rgba(0, 0, 0, 0.35);
 }
+
 .uncommitted-body {
   flex: 1;
   min-width: 0;
 }
+
 .uncommitted-title {
   font-family: var(--zh-font-serif);
   font-size: 14px;
   color: var(--zh-vermilion);
   margin-bottom: var(--zh-s-2);
-  letter-spacing: 0.04em;
+  letter-spacing: 0.12em;
+  text-shadow: 0 0 8px var(--zh-vermilion-glow);
 }
+
 .uncommitted-detail {
   font-size: 13px;
   color: var(--zh-ink-soft);
   margin-bottom: var(--zh-s-3);
   line-height: 1.6;
 }
+
 .uncommitted-id {
   font-family: var(--zh-font-mono);
   font-size: 12px;
-  background: var(--zh-bg-raised);
+  background: var(--zh-bg-inset);
   padding: 1px 6px;
   border-radius: var(--zh-r-1);
   border: 1px solid var(--zh-ink-dim);
   margin: 0 var(--zh-s-1);
+  color: var(--zh-vermilion);
 }
+
 .uncommitted-reason {
   color: var(--zh-warn);
   margin-left: var(--zh-s-1);
 }
+
 .uncommitted-actions {
   display: flex;
   flex-wrap: wrap;
   gap: var(--zh-s-2);
 }
+
 .uncommitted-keep,
 .uncommitted-rollback {
   font-size: 12px;
-  padding: 4px 10px;
+  padding: 6px 14px;
   border-radius: var(--zh-r-1);
+  font-family: var(--zh-font-serif);
+  letter-spacing: 0.12em;
   transition: all var(--zh-motion-fast) var(--zh-ease);
 }
+
 .uncommitted-keep {
   border-color: var(--zh-vermilion);
   color: var(--zh-vermilion);
+  background: var(--zh-vermilion-tint);
 }
+
 .uncommitted-keep:hover:not(:disabled) {
   background: var(--zh-vermilion);
-  color: #fff;
+  color: #fff5e8;
+  box-shadow: 0 4px 14px rgba(226, 59, 43, 0.4);
 }
+
 .uncommitted-rollback {
   border-color: var(--zh-warn);
   color: var(--zh-warn);
+  background: rgba(224, 162, 58, 0.06);
 }
+
 .uncommitted-rollback:hover:not(:disabled) {
   background: var(--zh-warn);
   color: #1a1a1a;

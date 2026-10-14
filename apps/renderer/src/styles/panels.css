@@ -1,78 +1,131 @@
 /* ============================================================================
- * panels.css — panels
+ * panels.css — panels · 烛照篇
  * 切分自原 styles.css 行 226-693（阶段 A.2）
- * 行尾已统一为 LF。
+ *
+ * 本次重设计：
+ *   · session item 改成「卷宗」风格：左边竖条 + 朱砂印角 + 米黄底
+ *   · tab 改成「篆刻芯片」：刻字感、激活态是一枚朱砂印
+ *   · messages 用户消息改「朱砂印纸」、助手改「素宣」
+ *   · input 区改「砚台」：底部凹陷、顶部铜金描边、focus 朱砂辉光
+ *   · right section 用「回纹框」
  * ========================================================================== */
 
-/* ─── session list ────────────────────────────────────────────────── */
+/* ─── session list（卷宗） ─────────────────────────────────────── */
 .zh-session-list {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 6px;
 }
 
 .zh-session-item {
-  padding: 10px 12px;
+  position: relative;
+  padding: 12px 12px 12px 16px;
   border-radius: var(--zh-r-2);
   cursor: pointer;
+  background: transparent;
   border: 1px solid transparent;
-  transition: all var(--zh-motion-fast) var(--zh-ease);
-  position: relative;
+  transition:
+    background var(--zh-motion-fast) var(--zh-ease),
+    border-color var(--zh-motion-fast) var(--zh-ease),
+    transform var(--zh-motion-fast) var(--zh-ease);
+}
+
+.zh-session-item::before {
+  /* 卷宗脊 */
+  content: "";
+  position: absolute;
+  left: 2px;
+  top: 12px;
+  bottom: 12px;
+  width: 2px;
+  background: var(--zh-ink-faint);
+  border-radius: 2px;
+  transition: background var(--zh-motion-fast) var(--zh-ease);
 }
 
 .zh-session-item:hover {
-  background: var(--zh-bg-raised);
+  background: rgba(176, 138, 85, 0.05);
+  border-color: var(--zh-ink-dim);
+}
+
+.zh-session-item:hover::before {
+  background: var(--zh-bronze);
 }
 
 .zh-session-item[data-active="true"] {
-  background: var(--zh-vermilion-soft);
-  border-color: var(--zh-vermilion);
+  background:
+    linear-gradient(90deg, var(--zh-vermilion-soft), transparent 80%), var(--zh-bg-raised);
+  border-color: rgba(226, 59, 43, 0.32);
+  box-shadow:
+    inset 0 1px 0 rgba(176, 138, 85, 0.18),
+    0 1px 0 rgba(0, 0, 0, 0.4);
 }
 
 .zh-session-item[data-active="true"]::before {
-  content: "";
-  position: absolute;
-  left: 0;
-  top: 8px;
-  bottom: 8px;
-  width: 2px;
   background: var(--zh-vermilion);
-  border-radius: 0 2px 2px 0;
+  box-shadow: 0 0 8px var(--zh-vermilion-glow);
 }
 
 .zh-session-title {
+  font-family: var(--zh-font-serif);
   font-size: 13px;
+  font-weight: 500;
   color: var(--zh-ink);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  margin-bottom: 2px;
+  margin-bottom: 4px;
+  line-height: 1.4;
+}
+
+.zh-session-item[data-active="true"] .zh-session-title {
+  color: var(--zh-vermilion);
 }
 
 .zh-session-time {
-  font-size: 11px;
+  font-size: 10px;
   color: var(--zh-ink-mute);
   font-variant-numeric: tabular-nums;
+  letter-spacing: 0.04em;
 }
 
-/* ─── tabs (�?sidebar 切换) ─────────────────────────────────────── */
+/* ─── tabs（篆刻芯片） ───────────────────────────────────────── */
 .zh-tabs {
   display: flex;
   flex-wrap: wrap;
-  gap: 4px;
-  padding: 8px 12px;
+  gap: 6px;
+  padding: 10px 12px;
   border-top: 1px solid var(--zh-ink-dim);
+  background: var(--zh-bg-canvas);
+  position: relative;
   flex-shrink: 0;
 }
 
+.zh-tabs::before {
+  /* 雷纹分隔 */
+  content: "";
+  position: absolute;
+  top: -3px;
+  left: 0;
+  right: 0;
+  height: 4px;
+  background-image: var(--zh-pattern-leiwen);
+  background-repeat: repeat-x;
+  opacity: 0.5;
+}
+
 .zh-tab {
-  flex: 1 0 auto;
-  padding: 6px 10px;
-  font-size: 11px;
-  border-radius: var(--zh-r-1);
-  border: 1px solid transparent;
-  color: var(--zh-ink-mute);
-  background: transparent;
+  flex: 1 1 0;
+  min-width: 0;
+  padding: 7px 8px;
+  font-family: var(--zh-font-serif);
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0.16em;
+  border-radius: 3px;
+  border: 1px solid var(--zh-ink-dim);
+  color: var(--zh-ink-soft);
+  background: var(--zh-bg-elevated);
   cursor: pointer;
   text-align: center;
   white-space: nowrap;
@@ -80,116 +133,196 @@
 }
 
 .zh-tab:hover {
-  color: var(--zh-ink-soft);
-  background: var(--zh-bg-raised);
+  color: var(--zh-ink);
+  background: var(--zh-bg-overlay);
+  border-color: var(--zh-ink-mute);
 }
 
 .zh-tab[data-active="true"] {
-  color: var(--zh-vermilion);
-  background: var(--zh-vermilion-soft);
-  border-color: var(--zh-vermilion);
+  /* 激活态：朱砂印章 */
+  color: #fff5e8;
+  background: radial-gradient(
+    120% 120% at 30% 20%,
+    var(--zh-vermilion-strong),
+    var(--zh-vermilion) 60%,
+    var(--zh-vermilion-deep)
+  );
+  border-color: var(--zh-vermilion-deep);
+  box-shadow:
+    0 2px 8px rgba(226, 59, 43, 0.4),
+    inset 0 1px 0 rgba(255, 220, 200, 0.3);
+  text-shadow: 0 1px 0 rgba(0, 0, 0, 0.35);
+  transform: rotate(-1deg);
 }
 
-/* ─── tab body（panel 内容区，per-tab 切换）───────────────────────── */
+/* ─── panel list（generic） ───────────────────────────────────── */
 .zh-panel-list {
   display: flex;
   flex-direction: column;
-  gap: var(--zh-r-1);
+  gap: var(--zh-s-2);
 }
 
 .zh-panel-item {
   padding: 10px 12px;
   border-radius: var(--zh-r-2);
-  background: var(--zh-bg-raised);
-  border: 1px solid transparent;
+  background: var(--zh-bg-elevated);
+  border: 1px solid var(--zh-ink-dim);
   font-size: 12px;
+  position: relative;
+  transition: border-color var(--zh-motion-fast) var(--zh-ease);
+}
+
+.zh-panel-item:hover {
+  border-color: var(--zh-ink-mute);
 }
 
 .zh-panel-item-title {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   color: var(--zh-ink);
-  margin-bottom: 4px;
+  margin-bottom: 6px;
+  font-family: var(--zh-font-serif);
+  font-weight: 500;
 }
 
 .zh-panel-item-meta {
-  font-size: 11px;
+  font-size: 10px;
   color: var(--zh-ink-mute);
   font-family: var(--zh-font-mono);
+  letter-spacing: 0.04em;
 }
 
 .zh-panel-empty {
-  padding: 20px 12px;
+  padding: 24px 12px;
   text-align: center;
   color: var(--zh-ink-mute);
   font-size: 12px;
   font-style: italic;
+  font-family: var(--zh-font-serif);
+  letter-spacing: 0.1em;
 }
 
-/* ─── main center column ─────────────────────────────────────────── */
+/* ─── main center column ─────────────────────────────────────── */
 .zh-center {
   display: flex;
   flex-direction: column;
   min-height: 0;
   min-width: 0;
+  position: relative;
+  /* 中栏底部加山纹 */
+}
+
+.zh-center::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 80px;
+  background-image: var(--zh-pattern-shan);
+  background-position: bottom center;
+  background-repeat: repeat-x;
+  pointer-events: none;
+  opacity: 0.4;
+  z-index: 0;
 }
 
 .zh-trace-bar {
   padding: 10px 20px;
   border-bottom: 1px solid var(--zh-ink-dim);
-  background: var(--zh-bg-elevated);
+  background: var(--zh-bg-canvas);
   flex-shrink: 0;
+  position: relative;
+  z-index: 1;
 }
 
-/* messages area */
+/* ── messages（帛书 / 印纸） ─────────────────────────────── */
 .zh-messages {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: 20px 24px;
+  padding: 28px 24px 24px;
   display: flex;
   flex-direction: column;
-  gap: var(--zh-r-3);
+  gap: 22px;
+  position: relative;
+  z-index: 1;
 }
 
 .zh-message {
   display: flex;
-  gap: var(--zh-r-3);
+  gap: 14px;
   align-items: flex-start;
   max-width: 880px;
   width: 100%;
   margin: 0 auto;
+  animation: zh-msg-in 320ms var(--zh-ease) both;
+}
+
+@keyframes zh-msg-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
 }
 
 .zh-message-bubble {
-  padding: 12px 16px;
+  padding: 14px 18px;
   border-radius: var(--zh-r-3);
   font-size: 14px;
-  line-height: 1.7;
+  line-height: 1.75;
   background: var(--zh-bg-elevated);
   border: 1px solid var(--zh-ink-dim);
   flex: 1;
   min-width: 0;
   word-wrap: break-word;
   white-space: pre-wrap;
+  position: relative;
+  /* 古器口沿 */
+  box-shadow:
+    var(--zh-shadow-1),
+    inset 0 1px 0 rgba(176, 138, 85, 0.08);
+}
+
+/* 助手气泡：素宣质感 */
+.zh-message[data-role="assistant"] .zh-message-bubble {
+  background:
+    linear-gradient(180deg, rgba(176, 138, 85, 0.04), transparent 30%), var(--zh-bg-elevated);
+  border-color: var(--zh-ink-dim);
+  color: var(--zh-ink);
 }
 
 .zh-message-role {
   flex-shrink: 0;
-  width: 32px;
-  height: 32px;
+  width: 36px;
+  height: 36px;
   border-radius: 50%;
   display: flex;
   align-items: center;
   justify-content: center;
   font-family: var(--zh-font-serif);
   font-size: 13px;
+  font-weight: 500;
   color: var(--zh-ink-soft);
   background: var(--zh-bg-raised);
   border: 1px solid var(--zh-ink-dim);
-  font-weight: 500;
   margin-top: 2px;
+  position: relative;
+}
+
+.zh-message-role::after {
+  /* 古器口沿 */
+  content: "";
+  position: absolute;
+  inset: 1px;
+  border-radius: 50%;
+  border: 1px solid rgba(176, 138, 85, 0.18);
+  pointer-events: none;
 }
 
 .zh-message[data-role="user"] {
@@ -197,14 +330,25 @@
 }
 
 .zh-message[data-role="user"] .zh-message-bubble {
-  background: var(--zh-vermilion-soft);
-  border-color: var(--zh-vermilion);
+  /* 用户消息：朱砂印纸 */
+  background:
+    radial-gradient(120% 100% at 0% 0%, rgba(255, 200, 180, 0.08), transparent 50%),
+    linear-gradient(180deg, var(--zh-vermilion), var(--zh-vermilion-deep));
+  border-color: var(--zh-vermilion-deep);
+  color: #fff5e8;
+  font-family: var(--zh-font-serif);
+  letter-spacing: 0.04em;
+  text-shadow: 0 1px 0 rgba(0, 0, 0, 0.3);
+  box-shadow:
+    0 4px 16px rgba(226, 59, 43, 0.32),
+    inset 0 1px 0 rgba(255, 220, 200, 0.25);
 }
 
 .zh-message[data-role="user"] .zh-message-role {
-  background: var(--zh-vermilion);
-  color: #fff;
+  background: var(--zh-bg-raised);
+  color: var(--zh-vermilion);
   border-color: var(--zh-vermilion);
+  font-weight: 600;
 }
 
 .zh-message[data-role="assistant"] .zh-message-role {
@@ -217,10 +361,10 @@
 }
 
 .zh-message[data-role="tool"] .zh-message-bubble {
-  background: transparent;
-  border: 1px dashed var(--zh-ink-dim);
+  background: var(--zh-bg-inset);
+  border: 1px dashed var(--zh-ink-mute);
   border-radius: var(--zh-r-2);
-  padding: 8px 12px;
+  padding: 10px 14px;
   font-family: var(--zh-font-mono);
   font-size: 12px;
   color: var(--zh-ink-soft);
@@ -234,12 +378,17 @@
   font-style: italic;
   text-align: center;
   padding: 4px 0;
+  font-family: var(--zh-font-serif);
+  letter-spacing: 0.16em;
 }
 
+/* 流式打字光标 */
 .zh-message[data-streaming="true"] .zh-message-bubble::after {
   content: "▍";
   animation: zh-blink 1s steps(2) infinite;
-  color: var(--zh-vermilion);
+  color: var(--zh-vermilion-strong);
+  margin-left: 2px;
+  text-shadow: 0 0 6px var(--zh-vermilion-glow);
 }
 
 @keyframes zh-blink {
@@ -248,15 +397,114 @@
   }
 }
 
-/* tools */
+/* ── tool card ──────────────────────────────────────────────── */
 .zh-tools {
   padding: 0 24px 12px;
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  max-width: 920px;
+  gap: 8px;
+  max-width: min(920px, 100%);
   margin: 0 auto;
   width: 100%;
+  position: relative;
+  z-index: 1;
+}
+
+/* ── 中栏空态：「等候会话」大舞台 ───────────────────────────────── */
+.zh-empty-stage {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 18px;
+  padding: 40px 24px;
+  text-align: center;
+  position: relative;
+  z-index: 1;
+  animation: zh-panel-in 600ms var(--zh-ease) both;
+}
+
+.zh-empty-stage::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background-image: var(--zh-pattern-yunwen);
+  background-size: 60px 60px;
+  opacity: 0.35;
+  pointer-events: none;
+  z-index: 0;
+}
+
+.zh-empty-stage > * {
+  position: relative;
+  z-index: 1;
+}
+
+.zh-empty-stage-mark {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 96px;
+  height: 96px;
+  font-family: var(--zh-font-serif);
+  font-size: 48px;
+  font-weight: 600;
+  color: #fff5e8;
+  background: radial-gradient(
+    120% 120% at 30% 20%,
+    var(--zh-vermilion-strong),
+    var(--zh-vermilion) 60%,
+    var(--zh-vermilion-deep)
+  );
+  border: 1px solid var(--zh-vermilion-deep);
+  border-radius: 6px;
+  transform: rotate(-6deg);
+  box-shadow:
+    0 0 0 1px rgba(176, 138, 85, 0.4),
+    0 12px 32px rgba(226, 59, 43, 0.32),
+    inset 0 2px 0 rgba(255, 220, 200, 0.32);
+  text-shadow: 0 2px 0 rgba(0, 0, 0, 0.4);
+  animation: zh-pulse-glow 3.6s var(--zh-ease) infinite;
+}
+
+.zh-empty-stage-title {
+  font-family: var(--zh-font-serif);
+  font-size: 22px;
+  font-weight: 500;
+  letter-spacing: 0.32em;
+  color: var(--zh-vermilion);
+  margin: 0;
+  text-shadow: 0 0 18px var(--zh-vermilion-glow);
+}
+
+.zh-empty-stage-hint {
+  font-family: var(--zh-font-serif);
+  font-size: 13px;
+  color: var(--zh-ink-soft);
+  letter-spacing: 0.16em;
+  line-height: 1.7;
+  max-width: 460px;
+}
+
+.zh-empty-stage-tips {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-family: var(--zh-font-serif);
+  font-size: 12px;
+  color: var(--zh-ink-mute);
+  letter-spacing: 0.16em;
+}
+
+.zh-empty-stage-tips li {
+  padding: 4px 14px;
+  background: var(--zh-bg-elevated);
+  border: 1px solid var(--zh-ink-dim);
+  border-radius: var(--zh-r-1);
 }
 
 .zh-tool-card {
@@ -265,15 +513,19 @@
   border-radius: var(--zh-r-2);
   font-size: 12px;
   overflow: hidden;
+  box-shadow:
+    var(--zh-shadow-1),
+    inset 0 1px 0 rgba(176, 138, 85, 0.1);
 }
 
 .zh-tool-card > summary {
   display: flex;
   align-items: center;
-  gap: var(--zh-r-2);
-  padding: 8px 12px;
+  gap: 10px;
+  padding: 10px 14px;
   cursor: pointer;
   list-style: none;
+  transition: background var(--zh-motion-fast) var(--zh-ease);
 }
 
 .zh-tool-card > summary::-webkit-details-marker {
@@ -281,7 +533,7 @@
 }
 
 .zh-tool-card > summary:hover {
-  background: var(--zh-bg-raised);
+  background: var(--zh-bg-overlay);
 }
 
 .zh-tool-name {
@@ -290,6 +542,10 @@
   color: var(--zh-vermilion);
   font-size: 12px;
   flex-shrink: 0;
+  padding: 2px 8px;
+  background: var(--zh-vermilion-tint);
+  border: 1px solid rgba(226, 59, 43, 0.24);
+  border-radius: 3px;
 }
 
 .zh-tool-args {
@@ -306,8 +562,17 @@
 .zh-tool-status {
   font-size: 11px;
   flex-shrink: 0;
-  font-family: var(--zh-font-mono);
+  font-family: var(--zh-font-serif);
+  letter-spacing: 0.16em;
   color: var(--zh-ok);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.zh-tool-status::before {
+  content: "●";
+  font-size: 8px;
 }
 
 .zh-tool-card[data-status="failed"] .zh-tool-status,
@@ -329,14 +594,15 @@
 .zh-tool-duration {
   color: var(--zh-ink-mute);
   font-family: var(--zh-font-mono);
-  font-size: 11px;
+  font-size: 10px;
   flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
 }
 
 .zh-tool-preview {
   margin: 0;
-  padding: 8px 12px;
-  background: var(--zh-bg);
+  padding: 10px 14px;
+  background: var(--zh-bg-inset);
   font-family: var(--zh-font-mono);
   font-size: 11px;
   color: var(--zh-ink-soft);
@@ -347,44 +613,88 @@
   border-top: 1px solid var(--zh-ink-dim);
 }
 
-/* input box */
+/* ── input box（砚台） ────────────────────────────────────── */
 .zh-input-area {
-  padding: 16px 24px 20px;
+  padding: 16px 24px 22px;
   border-top: 1px solid var(--zh-ink-dim);
-  background: var(--zh-bg-elevated);
+  background: linear-gradient(180deg, var(--zh-bg-canvas), var(--zh-bg));
   flex-shrink: 0;
+  position: relative;
+  z-index: 2;
+  box-shadow: 0 -6px 18px rgba(0, 0, 0, 0.32);
+}
+
+/* 顶部铜金描边（砚台口沿） */
+.zh-input-area::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 24px;
+  right: 24px;
+  height: 1px;
+  background: linear-gradient(
+    90deg,
+    transparent,
+    var(--zh-bronze) 30%,
+    var(--zh-bronze-strong) 50%,
+    var(--zh-bronze) 70%,
+    transparent
+  );
+  opacity: 0.7;
 }
 
 .zh-input-wrap {
-  max-width: 880px;
+  max-width: min(880px, 100%);
   margin: 0 auto;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 10px;
 }
 
 .zh-input {
   width: 100%;
   min-height: 56px;
-  max-height: 200px;
+  max-height: 220px;
   resize: vertical;
   font-family: var(--zh-font-sans);
   font-size: 14px;
-  line-height: 1.6;
-  padding: 12px 14px;
+  line-height: 1.65;
+  padding: 14px 16px;
+  background: var(--zh-bg-inset);
+  border: 1px solid var(--zh-ink-dim);
+  border-radius: var(--zh-r-3);
+  color: var(--zh-ink);
+  position: relative;
+  /* 砚台：内阴影凹陷 + 古器口沿 */
+  box-shadow:
+    inset 0 2px 8px rgba(0, 0, 0, 0.4),
+    inset 0 1px 0 rgba(176, 138, 85, 0.05),
+    0 1px 0 rgba(176, 138, 85, 0.12);
+  transition:
+    border-color var(--zh-motion-fast) var(--zh-ease),
+    box-shadow var(--zh-motion-medium) var(--zh-ease);
+}
+
+.zh-input:focus {
+  border-color: var(--zh-vermilion);
+  box-shadow:
+    inset 0 2px 8px rgba(0, 0, 0, 0.4),
+    0 0 0 3px var(--zh-vermilion-soft),
+    0 0 18px rgba(226, 59, 43, 0.18);
 }
 
 .zh-input-actions {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  gap: 8px;
+  gap: 10px;
 }
 
 .zh-input-hint {
   font-size: 11px;
   color: var(--zh-ink-mute);
   font-family: var(--zh-font-mono);
+  letter-spacing: 0.04em;
 }
 
 .zh-input-buttons {
@@ -394,78 +704,125 @@
 
 /* ─── right sidebar：trace / skills / dashboard / mcp ─────────────── */
 .zh-right-section {
-  padding: 12px 16px;
-  border-bottom: 1px solid var(--zh-ink-dim);
+  padding: 14px 16px;
+  border-bottom: 1px solid var(--zh-ink-faint);
+  position: relative;
 }
 
-.zh-right-section:last-child {
-  border-bottom: none;
-}
-
+/* 右栏标题：篆体小标 */
 .zh-right-section-title {
   font-family: var(--zh-font-serif);
   font-size: 11px;
   font-weight: 500;
-  letter-spacing: 0.2em;
-  color: var(--zh-ink-mute);
-  text-transform: uppercase;
-  margin-bottom: 10px;
+  letter-spacing: 0.32em;
+  color: var(--zh-ink-soft);
+  margin-bottom: 12px;
   display: flex;
   justify-content: space-between;
   align-items: center;
 }
 
+.zh-right-section-title::before {
+  content: "";
+  display: inline-block;
+  width: 14px;
+  height: 1px;
+  background: linear-gradient(90deg, var(--zh-bronze), transparent);
+  margin-right: 6px;
+}
+
+/* 仪表盘（计刻盘） */
 .zh-stat-row {
   display: flex;
   justify-content: space-between;
   align-items: baseline;
   font-size: 12px;
-  padding: 4px 0;
+  padding: 6px 0;
   font-variant-numeric: tabular-nums;
+  border-bottom: 1px dashed var(--zh-ink-faint);
+}
+
+.zh-stat-row:last-child {
+  border-bottom: none;
 }
 
 .zh-stat-row dt {
   color: var(--zh-ink-soft);
+  font-family: var(--zh-font-serif);
+  letter-spacing: 0.06em;
 }
 
 .zh-stat-row dd {
   margin: 0;
   color: var(--zh-ink);
   font-family: var(--zh-font-mono);
+  font-size: 13px;
 }
 
 .zh-stat-row dd.zh-accent {
   color: var(--zh-vermilion);
-}
-.zh-stat-row dd.zh-jade {
-  color: var(--zh-jade);
+  font-weight: 500;
 }
 
+.zh-stat-row dd.zh-jade {
+  color: var(--zh-jade-strong);
+}
+
+/* 技能卡片 */
 .zh-skill-item {
-  padding: 8px 10px;
-  border-radius: var(--zh-r-1);
-  background: var(--zh-bg-raised);
-  margin-bottom: 4px;
+  padding: 10px 12px;
+  border-radius: var(--zh-r-2);
+  background: var(--zh-bg-elevated);
+  border: 1px solid var(--zh-ink-dim);
+  margin-bottom: 6px;
   font-size: 12px;
+  position: relative;
+  transition: border-color var(--zh-motion-fast) var(--zh-ease);
+}
+
+.zh-skill-item:hover {
+  border-color: var(--zh-ink-mute);
 }
 
 .zh-skill-item[data-activated="true"] {
-  border-left: 2px solid var(--zh-vermilion);
+  border-color: var(--zh-vermilion);
+  box-shadow: 0 0 12px rgba(226, 59, 43, 0.18);
+}
+
+/* 已激活：右上角小朱砂印 */
+.zh-skill-item[data-activated="true"]::after {
+  content: "启";
+  position: absolute;
+  top: -8px;
+  right: 8px;
+  font-family: var(--zh-font-serif);
+  font-size: 9px;
+  font-weight: 600;
+  color: #fff5e8;
+  background: var(--zh-vermilion);
+  border: 1px solid var(--zh-vermilion-deep);
+  border-radius: 2px;
+  padding: 1px 5px;
+  transform: rotate(4deg);
+  box-shadow: 0 2px 6px rgba(226, 59, 43, 0.4);
+  letter-spacing: 0;
 }
 
 .zh-skill-name {
   font-family: var(--zh-font-serif);
   color: var(--zh-ink);
-  margin-bottom: 2px;
+  margin-bottom: 4px;
+  font-size: 13px;
+  letter-spacing: 0.04em;
 }
 
 .zh-skill-desc {
   font-size: 11px;
   color: var(--zh-ink-mute);
-  line-height: 1.4;
+  line-height: 1.5;
 }
 
-/* trace browser */
+/* trace 输入 */
 .zh-trace-input {
   width: 100%;
   font-family: var(--zh-font-mono);
@@ -476,7 +833,6 @@
  * 阶段 A.8 — 未挂载组件占位样式
  * 4 个独立组件（terminal / memory / injection-preview / file-tree）从 app/
  * 搬到 components/ 后由本节提供最小视觉实现。
- * 后续接 App 入口时，可继续在此细化。
  * ========================================================================== */
 
 /* ── Memory panel ───────────────────────────────────────────────── */
@@ -486,7 +842,9 @@
   gap: var(--zh-s-2);
   padding: var(--zh-s-3);
   background: var(--zh-bg-elevated);
+  border: 1px solid var(--zh-ink-dim);
   border-radius: var(--zh-r-2);
+  box-shadow: inset 0 1px 0 rgba(176, 138, 85, 0.08);
 }
 .memory-panel header {
   display: flex;
@@ -627,15 +985,18 @@
   padding: var(--zh-s-1) var(--zh-s-2);
 }
 
-/* ── Terminal panel ────────────────────────────────────────────── */
+/* ── Terminal panel（青铜器） ────────────────────────────────── */
 .terminal-panel {
   display: flex;
   flex-direction: column;
-  background: var(--zh-bg);
+  background: var(--zh-bg-inset);
   border: 1px solid var(--zh-ink-dim);
   border-radius: var(--zh-r-2);
   overflow: hidden;
   min-height: 240px;
+  box-shadow:
+    inset 0 1px 0 rgba(176, 138, 85, 0.08),
+    var(--zh-shadow-1);
 }
 .terminal-tabs {
   display: flex;
@@ -658,8 +1019,8 @@
   gap: 4px;
 }
 .terminal-tab.active {
-  background: var(--zh-bg);
-  color: var(--zh-ink);
+  background: var(--zh-bg-inset);
+  color: var(--zh-vermilion);
 }
 .terminal-tab .close {
   font-size: 10px;
@@ -699,7 +1060,7 @@
   font-family: var(--zh-font-mono);
   font-size: 12px;
   color: var(--zh-ink);
-  background: var(--zh-bg);
+  background: var(--zh-bg-inset);
   overflow-y: auto;
   white-space: pre-wrap;
   min-height: 120px;
@@ -724,13 +1085,14 @@
   flex-direction: column;
   font-family: var(--zh-font-mono);
   font-size: 12px;
-  background: var(--zh-bg);
+  background: var(--zh-bg-inset);
   color: var(--zh-ink);
   padding: var(--zh-s-2);
   border-radius: var(--zh-r-2);
   border: 1px solid var(--zh-ink-dim);
   max-height: 480px;
   overflow-y: auto;
+  box-shadow: inset 0 1px 0 rgba(176, 138, 85, 0.06);
 }
 .file-tree ul {
   list-style: none;
@@ -781,8 +1143,6 @@
 
 /* ============================================================================
  * 阶段 A.10 — preview 入口
- * dev 模式下 ?preview=<Name> 路由到 PreviewHost 的样式。
- * 独立子 shell（不与 .zh-app 三栏冲突），包含左导航 + 右主区。
  * ========================================================================== */
 .zh-preview-host {
   display: grid;
@@ -793,7 +1153,7 @@
 }
 .zh-preview-nav {
   border-right: 1px solid var(--zh-ink-dim);
-  background: var(--zh-bg-elevated);
+  background: var(--zh-bg-canvas);
   display: flex;
   flex-direction: column;
   position: sticky;
@@ -811,7 +1171,7 @@
 .zh-preview-nav-title {
   font-family: var(--zh-font-serif);
   font-size: 12px;
-  letter-spacing: 0.2em;
+  letter-spacing: 0.32em;
   text-transform: uppercase;
   color: var(--zh-vermilion);
 }
@@ -858,7 +1218,7 @@
   font-family: var(--zh-font-serif);
   font-size: 18px;
   color: var(--zh-vermilion);
-  letter-spacing: 0.1em;
+  letter-spacing: 0.18em;
   margin: 0 0 var(--zh-s-4);
   padding-bottom: var(--zh-s-3);
   border-bottom: 1px solid var(--zh-ink-dim);
@@ -868,6 +1228,9 @@
   border: 1px solid var(--zh-ink-dim);
   border-radius: var(--zh-r-2);
   padding: var(--zh-s-4);
+  box-shadow:
+    var(--zh-shadow-1),
+    inset 0 1px 0 rgba(176, 138, 85, 0.08);
 }
 .zh-preview-grid {
   list-style: none;
@@ -892,6 +1255,8 @@
 .zh-preview-card:hover {
   border-color: var(--zh-vermilion);
   color: var(--zh-vermilion);
+  transform: translateY(-1px);
+  box-shadow: var(--zh-shadow-2);
 }
 .zh-preview-card-name {
   font-size: 13px;
@@ -902,4 +1267,154 @@
   font-size: 10px;
   color: var(--zh-ink-mute);
   font-family: var(--zh-font-mono);
+}
+
+/* ============================================================================
+ * 烛照篇 · 辅助组件抛光（file-tree / memory-panel / injection-preview / terminal）
+ * 这些组件之前是「最小占位样式」，现在统一装饰语汇
+ * ========================================================================== */
+
+/* ── Memory panel ──────────────────────────────────────── */
+.memory-panel {
+  position: relative;
+}
+.memory-panel::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 8px;
+  right: 8px;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, var(--zh-bronze) 50%, transparent);
+  opacity: 0.6;
+}
+.memory-panel header {
+  padding-bottom: 6px;
+  border-bottom: 1px dashed var(--zh-ink-faint);
+}
+.memory-panel header h2 {
+  font-family: var(--zh-font-serif);
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0.18em;
+  color: var(--zh-ink);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.memory-panel header h2::before {
+  content: "";
+  display: inline-block;
+  width: 10px;
+  height: 1px;
+  background: linear-gradient(90deg, var(--zh-bronze), transparent);
+}
+.memory-row {
+  font-family: var(--zh-font-serif);
+  letter-spacing: 0.04em;
+  transition:
+    transform var(--zh-motion-fast) var(--zh-ease),
+    border-color var(--zh-motion-fast) var(--zh-ease);
+}
+.memory-row:hover {
+  transform: translateX(2px);
+  border-left-color: var(--zh-vermilion);
+}
+
+/* ── Injection preview ─────────────────────────────────── */
+.injection-preview {
+  position: relative;
+}
+.injection-preview::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 8px;
+  right: 8px;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, var(--zh-bronze) 50%, transparent);
+  opacity: 0.6;
+}
+.injection-preview header h2 {
+  font-family: var(--zh-font-serif);
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0.18em;
+  color: var(--zh-vermilion);
+}
+.injection-preview li {
+  transition: transform var(--zh-motion-fast) var(--zh-ease);
+}
+.injection-preview li:hover {
+  transform: translateX(2px);
+  background: var(--zh-bg-overlay);
+}
+
+/* ── Terminal panel ─────────────────────────────────────── */
+.terminal-panel {
+  position: relative;
+}
+.terminal-panel::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 8px;
+  right: 8px;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, var(--zh-bronze) 50%, transparent);
+  opacity: 0.6;
+  z-index: 1;
+}
+.terminal-tab {
+  font-family: var(--zh-font-serif);
+  letter-spacing: 0.18em;
+  position: relative;
+  transition: all var(--zh-motion-fast) var(--zh-ease);
+}
+.terminal-tab:hover:not(.active) {
+  background: var(--zh-bg-overlay);
+  color: var(--zh-ink);
+}
+.terminal-tab.active::after {
+  content: "";
+  position: absolute;
+  bottom: -1px;
+  left: 0;
+  right: 0;
+  height: 1px;
+  background: var(--zh-vermilion);
+}
+.terminal-view-header .status::before {
+  content: "●";
+  margin-right: 4px;
+  font-size: 8px;
+}
+.terminal-view[data-alive="true"] .status::before {
+  animation: zh-streaming-dot 2s var(--zh-ease) infinite;
+}
+
+/* ── File tree ──────────────────────────────────────────── */
+.file-tree {
+  position: relative;
+}
+.file-tree::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 8px;
+  right: 8px;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, var(--zh-bronze) 50%, transparent);
+  opacity: 0.6;
+}
+.file-tree .row {
+  font-size: 12px;
+  padding: 3px 6px;
+  transition:
+    background var(--zh-motion-fast) var(--zh-ease),
+    color var(--zh-motion-fast) var(--zh-ease),
+    transform var(--zh-motion-fast) var(--zh-ease);
+}
+.file-tree .row:hover {
+  transform: translateX(2px);
 }

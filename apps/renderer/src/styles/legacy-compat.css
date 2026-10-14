@@ -1,18 +1,16 @@
 /* ============================================================================
- * legacy-compat.css — legacy className 兼容层
- * 切分自原 styles.css 行 775-1084（阶段 A.2）
- * 行尾已统一为 LF。
+ * legacy-compat.css — legacy className 兼容层 · 烛照篇
+ *
+ * 子组件（SessionList / TaskPanel / Message / ToolCard / Dashboard ...）
+ * 内部仍使用旧 className；本节把旧 class 重新指向新样式，保持组件契约不动。
  * ========================================================================== */
 
-/* ============================================================================
- * �?className �?�?zh-* 主题映射（�?9 M5-19 v2 重设计兼容层�? * 子组件（SessionList / TaskPanel / Message / ToolCard / Dashboard ...�? * 内部仍使用旧 className；本节把�?class 重新指向新样式，保持组件契约不动�? * ========================================================================== */
-
-/* SessionList �?zh-session-list */
+/* ── SessionList（卷宗式） ─────────────────────────── */
 .session-list,
 .zh-session-list {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 6px;
 }
 .session-list header {
   display: none;
@@ -23,92 +21,129 @@
   padding: 0;
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 6px;
 }
 .session-list li {
-  padding: 10px 12px;
+  position: relative;
+  padding: 12px 12px 12px 16px;
   border-radius: var(--zh-r-2);
   cursor: pointer;
+  background: transparent;
   border: 1px solid transparent;
-  position: relative;
-  transition: all var(--zh-motion-fast) var(--zh-ease);
+  transition:
+    background var(--zh-motion-fast) var(--zh-ease),
+    border-color var(--zh-motion-fast) var(--zh-ease);
 }
-.session-list li:hover {
-  background: var(--zh-bg-raised);
-}
-.session-list li[data-active="true"] {
-  background: var(--zh-vermilion-soft);
-  border-color: var(--zh-vermilion);
-}
-.session-list li[data-active="true"]::before {
+.session-list li::before {
   content: "";
   position: absolute;
-  left: 0;
-  top: 8px;
-  bottom: 8px;
+  left: 2px;
+  top: 12px;
+  bottom: 12px;
   width: 2px;
+  background: var(--zh-ink-faint);
+  border-radius: 2px;
+  transition: background var(--zh-motion-fast) var(--zh-ease);
+}
+.session-list li:hover {
+  background: rgba(176, 138, 85, 0.05);
+  border-color: var(--zh-ink-dim);
+}
+.session-list li:hover::before {
+  background: var(--zh-bronze);
+}
+.session-list li[data-active="true"] {
+  background:
+    linear-gradient(90deg, var(--zh-vermilion-soft), transparent 80%),
+    var(--zh-bg-raised);
+  border-color: rgba(226, 59, 43, 0.32);
+  box-shadow:
+    inset 0 1px 0 rgba(176, 138, 85, 0.18),
+    0 1px 0 rgba(0, 0, 0, 0.4);
+}
+.session-list li[data-active="true"]::before {
   background: var(--zh-vermilion);
-  border-radius: 0 2px 2px 0;
+  box-shadow: 0 0 8px var(--zh-vermilion-glow);
 }
 .session-list .title {
   display: block;
+  font-family: var(--zh-font-serif);
   font-size: 13px;
+  font-weight: 500;
   color: var(--zh-ink);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  margin-bottom: 2px;
+  margin-bottom: 4px;
+  line-height: 1.4;
+}
+.session-list li[data-active="true"] .title {
+  color: var(--zh-vermilion);
 }
 .session-list .updated {
-  font-size: 11px;
+  font-size: 10px;
   color: var(--zh-ink-mute);
   font-variant-numeric: tabular-nums;
+  letter-spacing: 0.04em;
 }
 
-/* ChatMessage �?zh-message / zh-message-bubble (use .message class with role modifiers) */
+/* ── ChatMessage（帛书 / 印纸） ─────────────────────── */
 .message {
   display: flex;
-  gap: var(--zh-r-3);
+  gap: 14px;
   align-items: flex-start;
   max-width: 880px;
   width: 100%;
   margin: 0 auto;
+  animation: zh-msg-in 320ms var(--zh-ease) both;
 }
 .message .text {
-  padding: 12px 16px;
+  padding: 14px 18px;
   border-radius: var(--zh-r-3);
   font-size: 14px;
-  line-height: 1.7;
+  line-height: 1.75;
   background: var(--zh-bg-elevated);
   border: 1px solid var(--zh-ink-dim);
   flex: 1;
   min-width: 0;
   word-wrap: break-word;
   white-space: pre-wrap;
+  position: relative;
+  box-shadow:
+    var(--zh-shadow-1),
+    inset 0 1px 0 rgba(176, 138, 85, 0.08);
 }
 .message .role {
   flex-shrink: 0;
-  width: 32px;
-  height: 32px;
+  width: 36px;
+  height: 36px;
   border-radius: 50%;
   display: flex;
   align-items: center;
   justify-content: center;
   font-family: var(--zh-font-serif);
   font-size: 13px;
+  font-weight: 500;
   color: var(--zh-ink-soft);
   background: var(--zh-bg-raised);
   border: 1px solid var(--zh-ink-dim);
-  font-weight: 500;
   margin-top: 2px;
+  position: relative;
 }
-.message-system,
-.zh-message[data-role="system"] {
+.message .role::after {
+  content: "";
+  position: absolute;
+  inset: 1px;
+  border-radius: 50%;
+  border: 1px solid rgba(176, 138, 85, 0.18);
+  pointer-events: none;
+}
+
+.message-system {
   max-width: 880px;
   margin: 0 auto;
 }
-.message-system .text,
-.zh-message[data-role="system"] .zh-message-bubble {
+.message-system .text {
   background: transparent;
   border: none;
   color: var(--zh-ink-mute);
@@ -116,43 +151,52 @@
   font-style: italic;
   text-align: center;
   padding: 4px 0;
+  font-family: var(--zh-font-serif);
+  letter-spacing: 0.16em;
 }
-.message-user,
-.zh-message[data-role="user"] {
+
+.message-user {
   flex-direction: row-reverse;
 }
-.message-user .text,
-.zh-message[data-role="user"] .zh-message-bubble {
-  background: var(--zh-vermilion-soft);
-  border-color: var(--zh-vermilion);
+.message-user .text {
+  background:
+    radial-gradient(120% 100% at 0% 0%, rgba(255, 200, 180, 0.08), transparent 50%),
+    linear-gradient(180deg, var(--zh-vermilion), var(--zh-vermilion-deep));
+  border-color: var(--zh-vermilion-deep);
+  color: #fff5e8;
+  font-family: var(--zh-font-serif);
+  letter-spacing: 0.04em;
+  text-shadow: 0 1px 0 rgba(0, 0, 0, 0.3);
+  box-shadow:
+    0 4px 16px rgba(226, 59, 43, 0.32),
+    inset 0 1px 0 rgba(255, 220, 200, 0.25);
 }
-.message-user .role,
-.zh-message[data-role="user"] .zh-message-role {
-  background: var(--zh-vermilion);
-  color: #fff;
+.message-user .role {
+  background: var(--zh-bg-raised);
+  color: var(--zh-vermilion);
   border-color: var(--zh-vermilion);
+  font-weight: 600;
 }
-.message-assistant .role,
-.zh-message[data-role="assistant"] .zh-message-role {
+
+.message-assistant .role {
   color: var(--zh-vermilion);
   border-color: var(--zh-vermilion);
 }
-.message-tool,
-.zh-message[data-role="tool"] {
+
+.message-tool {
   max-width: 100%;
 }
-.message-tool .text,
-.zh-message[data-role="tool"] .zh-message-bubble {
-  background: transparent;
-  border: 1px dashed var(--zh-ink-dim);
+.message-tool .text {
+  background: var(--zh-bg-inset);
+  border: 1px dashed var(--zh-ink-mute);
   border-radius: var(--zh-r-2);
-  padding: 8px 12px;
+  padding: 10px 14px;
   font-family: var(--zh-font-mono);
   font-size: 12px;
   color: var(--zh-ink-soft);
 }
 
-/* ToolCard �?zh-tool-card */
+/* ── ToolCard ──────────────────────────────────────── */
 .tool-card,
 .zh-tool-card {
   background: var(--zh-bg-elevated);
@@ -160,25 +204,28 @@
   border-radius: var(--zh-r-2);
   font-size: 12px;
   overflow: hidden;
+  box-shadow:
+    var(--zh-shadow-1),
+    inset 0 1px 0 rgba(176, 138, 85, 0.1);
 }
 .tool-card > summary {
   display: flex;
   align-items: center;
-  gap: var(--zh-r-2);
-  padding: 8px 12px;
+  gap: 10px;
+  padding: 10px 14px;
   cursor: pointer;
   list-style: none;
 }
 .tool-card > summary:hover {
-  background: var(--zh-bg-raised);
+  background: var(--zh-bg-overlay);
 }
 .tool-card > summary::-webkit-details-marker {
   display: none;
 }
 .tool-card .tool-preview {
   margin: 0;
-  padding: 8px 12px;
-  background: var(--zh-bg);
+  padding: 10px 14px;
+  background: var(--zh-bg-inset);
   font-family: var(--zh-font-mono);
   font-size: 11px;
   color: var(--zh-ink-soft);
@@ -191,36 +238,65 @@
 .tool-card .tool-duration {
   color: var(--zh-ink-mute);
   font-family: var(--zh-font-mono);
-  font-size: 11px;
+  font-size: 10px;
   flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
 }
 
-/* InputBox �?zh-input / zh-input-area */
-.input-box,
-.zh-input-area {
-  padding: 16px 24px 20px;
+/* ── InputBox（砚台） ─────────────────────────────── */
+.input-box {
+  padding: 16px 24px 22px;
   border-top: 1px solid var(--zh-ink-dim);
-  background: var(--zh-bg-elevated);
+  background: linear-gradient(180deg, var(--zh-bg-canvas), var(--zh-bg));
   flex-shrink: 0;
+  position: relative;
+  box-shadow: 0 -6px 18px rgba(0, 0, 0, 0.32);
+}
+.input-box::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 24px;
+  right: 24px;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, var(--zh-bronze) 30%, var(--zh-bronze-strong) 50%, var(--zh-bronze) 70%, transparent);
+  opacity: 0.7;
 }
 .input-box textarea {
   width: 100%;
   min-height: 56px;
-  max-height: 200px;
+  max-height: 220px;
   resize: vertical;
   font-family: var(--zh-font-sans);
   font-size: 14px;
-  line-height: 1.6;
-  padding: 12px 14px;
+  line-height: 1.65;
+  padding: 14px 16px;
+  background: var(--zh-bg-inset);
+  border: 1px solid var(--zh-ink-dim);
+  border-radius: var(--zh-r-3);
+  color: var(--zh-ink);
+  box-shadow:
+    inset 0 2px 8px rgba(0, 0, 0, 0.4),
+    inset 0 1px 0 rgba(176, 138, 85, 0.05),
+    0 1px 0 rgba(176, 138, 85, 0.12);
+}
+.input-box textarea:focus {
+  border-color: var(--zh-vermilion);
+  box-shadow:
+    inset 0 2px 8px rgba(0, 0, 0, 0.4),
+    0 0 0 3px var(--zh-vermilion-soft),
+    0 0 18px rgba(226, 59, 43, 0.18);
+  outline: none;
 }
 .input-box .input-actions {
   display: flex;
   gap: 8px;
   justify-content: flex-end;
-  margin-top: 6px;
+  margin-top: 10px;
+  align-items: center;
 }
 
-/* Dashboard (legacy) �?zh-stat-row */
+/* ── Dashboard（计刻盘） ─────────────────────────── */
 .dashboard {
   display: flex;
   flex-direction: column;
@@ -233,18 +309,20 @@
   margin: 0;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 0;
 }
 .dashboard dt {
   font-size: 11px;
-  color: var(--zh-ink-mute);
+  color: var(--zh-ink-soft);
   font-family: var(--zh-font-serif);
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
+  letter-spacing: 0.18em;
+  padding: 6px 0 2px;
+  border-bottom: 1px dashed var(--zh-ink-faint);
 }
 .dashboard dd {
   margin: 0;
-  font-size: 13px;
+  padding: 4px 0 6px;
+  font-size: 14px;
   color: var(--zh-ink);
   font-variant-numeric: tabular-nums;
   font-family: var(--zh-font-mono);
@@ -259,7 +337,7 @@
   font-size: 12px;
 }
 
-/* TaskPanel / PermissionRules / SessionHistory / SkillsCatalog / TracePanel / DashboardV2 */
+/* ── Panel container ─────────────────────────────── */
 .task-panel,
 .permission-rules-panel,
 .session-history-panel,
@@ -287,7 +365,7 @@
   display: none;
 }
 
-/* Channel status bar in topbar */
+/* ── Channel status bar in topbar ──────────────────── */
 .zh-topbar-meta .channel-status {
   display: flex;
   align-items: center;
@@ -305,11 +383,25 @@
   color: var(--zh-warn);
 }
 
-/* YOLO container */
+/* ── YOLO container ────────────────────────────────── */
 .yolo-panel {
-  padding: 12px 20px;
-  background: linear-gradient(180deg, rgba(224, 122, 107, 0.18), rgba(224, 122, 107, 0.05));
+  padding: 14px 22px;
+  background:
+    linear-gradient(90deg, rgba(224, 122, 107, 0.08), rgba(224, 122, 107, 0.16), rgba(224, 122, 107, 0.08)),
+    var(--zh-bg-elevated);
   border-bottom: 1px solid var(--zh-err);
+  border-top: 1px solid var(--zh-err);
   color: var(--zh-ink);
   font-size: 12px;
+  position: relative;
+}
+.yolo-panel::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, var(--zh-err) 50%, transparent);
+  box-shadow: 0 0 12px rgba(224, 122, 107, 0.4);
 }

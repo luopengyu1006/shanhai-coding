@@ -36,7 +36,7 @@ export function UncommittedSnapshotBanner({
       data-testid="uncommitted-snapshot-banner"
     >
       <div className="uncommitted-icon" aria-hidden="true">
-        ⚠️
+        警
       </div>
       <div className="uncommitted-body">
         <h3 className="uncommitted-title">上次会话异常中断，可能存在未完成的写操作</h3>

@@ -28,7 +28,7 @@ import type { DashboardV2State } from './dashboard-v2-store.ts';
 import type { HistoryState } from './history-store.ts';
 import type { McpState } from './mcp-store.ts';
 import type { PermissionState } from './permission-store.ts';
-import type { SessionState, StoreDashboard, StoreMessage, StoreTool } from './session-store.ts';
+import type { SessionState, StoreDashboard, StoreMessage } from './session-store.ts';
 import type { SkillsState } from './skills-store.ts';
 import type { TaskState } from './task-store.ts';
 import type { TraceState } from './trace-store.ts';
@@ -93,7 +93,7 @@ export function applyStoreToProps(
   return merged;
 }
 
-/** §C+.1：session 域投影 — sessions / activeSessionId / busy / messages / tools / dashboard */
+/** §C+.1：session 域投影 — sessions / activeSessionId / busy / messages / runs / dashboard */
 function mergeSessionStore(merged: AppProps, sessionStore: SessionState): AppProps {
   return {
     ...merged,
@@ -104,9 +104,9 @@ function mergeSessionStore(merged: AppProps, sessionStore: SessionState): AppPro
     messages: sessionStore.activeSessionId
       ? (sessionStore.messagesBySession[sessionStore.activeSessionId] ?? merged.messages)
       : merged.messages,
-    tools: sessionStore.activeSessionId
-      ? (sessionStore.toolsBySession[sessionStore.activeSessionId] ?? merged.tools)
-      : merged.tools,
+    runsBySession: projectRuns(sessionStore.runsBySession),
+    // tools 现在装在 runsBySession[].toolCalls 里；外层 AppProps.tools 留空避免双渲染
+    tools: [],
     dashboard: projectDashboard(sessionStore.dashboard, merged.dashboard),
   };
 }
@@ -265,18 +265,51 @@ function deriveSessionsFromStore(
   });
 }
 
-/** StoreMessage[] → AppProps.messages 形态（字段全兼容） */
+/** StoreMessage[] → AppProps.messages 形态（v1.83 §B：仅保留 user/system，不带 streaming） */
 function projectMessages(
   bySession: Record<SessionId, StoreMessage[]>,
 ): NonNullable<AppProps['messagesBySession']> {
-  const out: Record<string, AppProps['messages']> = {};
+  const out: Record<string, NonNullable<AppProps['messagesBySession']>[string]> = {};
   for (const [sid, list] of Object.entries(bySession)) {
     out[sid] = list.map((m) => ({
       id: m.id,
       role: m.role,
       text: m.text,
       timestamp: m.timestamp,
-      ...(m.streaming ? { streaming: true } : {}),
+    }));
+  }
+  return out;
+}
+
+/** RunRecord[] → AppProps.runsBySession 形态（结构等价） */
+function projectRuns(
+  bySession: Record<SessionId, import('./session-store.ts').RunRecord[]>,
+): NonNullable<AppProps['runsBySession']> {
+  const out: Record<
+    string,
+    NonNullable<AppProps['runsBySession']>[string]
+  > = {};
+  for (const [sid, list] of Object.entries(bySession)) {
+    out[sid] = list.map((r) => ({
+      runId: r.runId,
+      status: r.status,
+      streaming: r.streaming,
+      text: r.text,
+      reasoning: r.reasoning,
+      startedAt: r.startedAt,
+      ...(r.finishedAt !== undefined ? { finishedAt: r.finishedAt } : {}),
+      ...(r.errorMessage !== undefined ? { errorMessage: r.errorMessage } : {}),
+      toolCalls: r.toolCalls.map((t) => ({
+        toolCallId: t.toolCallId,
+        name: t.name,
+        argsSummary: t.argsSummary,
+        status: t.status,
+        isError: t.isError,
+        ...(t.resultPreview !== undefined ? { resultPreview: t.resultPreview } : {}),
+        ...(t.resultFull !== undefined ? { resultFull: t.resultFull } : {}),
+        ...(t.durationMs !== undefined ? { durationMs: t.durationMs } : {}),
+        startedAt: t.startedAt,
+      })),
     }));
   }
   return out;
@@ -296,19 +329,4 @@ function projectDashboard(
     cachedCost: fallback.cachedCost,
     totalCost: fallback.totalCost,
   };
-}
-
-/** StoreTool[] → AppProps.tools 形态（字段全兼容） */
-export function projectTools(list: readonly StoreTool[]): AppProps['tools'] {
-  return list.map((t) => {
-    const out: AppProps['tools'][number] = {
-      name: t.name,
-      argsSummary: t.argsSummary,
-      status: t.status,
-      isError: t.isError,
-    };
-    if (t.durationMs !== undefined) out.durationMs = t.durationMs;
-    if (t.resultPreview !== undefined) out.resultPreview = t.resultPreview;
-    return out;
-  });
 }

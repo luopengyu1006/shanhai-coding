@@ -85,7 +85,7 @@ export function YoloPanel({
     >
       <header className="yolo-panel-header">
         <span className="yolo-warning-icon" aria-hidden="true">
-          ⚠️
+          警
         </span>
         <h3 className="yolo-title">YOLO 全自主模式已开启</h3>
         <span className="yolo-ttl" data-testid="yolo-ttl" aria-live="polite">

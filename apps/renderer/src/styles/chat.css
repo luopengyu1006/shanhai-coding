@@ -1,0 +1,1652 @@
+/* biome-ignore-all lint/style/noDescendingSpecificity: 角色覆盖（hover/role）有意压基础样式以体现朱砂/素宣/墨 三态头像 */
+
+/* ============================================================================
+ * chat.css — 中栏雕琢 · 中消息 / 输入 / 工具 / 计刻盘
+ *
+ * 雕琢主题：
+ *   · 头像改篆体单字印章（朱砂 / 素宣 / 墨 三态）
+ *   · 消息气泡分角色入场动画（左滑 / 右滑 / fade / scale）
+ *   · 流式输出：三个朱砂圆点错峰呼吸
+ *   · 输入框改砚台（四角铜金描角、focus 朱砂光）
+ *   · 发送按钮「御」印章、中断按钮「止」墨印
+ *   · 工具卡状态徽章（篆体短字 + 颜色 + spinner）
+ *   · 工具卡展开：高度 + 透明度双轴过渡
+ *   · 仪表盘进度条：朱砂渐变 + 流光（shimmer）
+ *   · 仪表盘命中率：篆体大字 + tabular-nums
+ *   · 数字 stagger 入场（每行 60ms 延迟）
+ * ========================================================================== */
+
+/* ── 入场动画 keyframes ───────────────────────────────────────── */
+@keyframes zh-msg-in-left {
+  from {
+    opacity: 0;
+    transform: translateX(-16px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0) scale(1);
+  }
+}
+
+@keyframes zh-msg-in-right {
+  from {
+    opacity: 0;
+    transform: translateX(16px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0) scale(1);
+  }
+}
+
+@keyframes zh-msg-in-fade {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes zh-msg-in-tool {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes zh-streaming-dot {
+  0%,
+  80%,
+  100% {
+    opacity: 0.2;
+    transform: translateY(0);
+  }
+  40% {
+    opacity: 1;
+    transform: translateY(-2px);
+  }
+}
+
+@keyframes zh-progress-shimmer {
+  0% {
+    transform: translateX(-120%);
+  }
+  100% {
+    transform: translateX(120%);
+  }
+}
+
+@keyframes zh-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes zh-pulse-glow {
+  0%,
+  100% {
+    box-shadow: 0 0 0 0 rgba(226, 59, 43, 0.5);
+  }
+  50% {
+    box-shadow: 0 0 0 6px rgba(226, 59, 43, 0);
+  }
+}
+
+@keyframes zh-fade-up-stagger {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+/* ── 中栏容器 ────────────────────────────────────────────────── */
+.zh-center {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+  position: relative;
+  background: var(--zh-bg);
+}
+
+/* 中栏顶部一道朱砂辐射向下淡出（晨光开局） */
+.zh-center::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 160px;
+  background: radial-gradient(ellipse 60% 100% at 50% 0%, rgba(226, 59, 43, 0.16), transparent 70%);
+  pointer-events: none;
+  z-index: 0;
+}
+
+/* 中栏底部一道山纹（与原有叠加） */
+.zh-center::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 100px;
+  background-image: var(--zh-pattern-shan);
+  background-position: bottom center;
+  background-repeat: repeat-x;
+  pointer-events: none;
+  opacity: 0.4;
+  z-index: 0;
+}
+
+.zh-trace-bar {
+  padding: 10px 20px;
+  border-bottom: 1px solid var(--zh-ink-dim);
+  background: var(--zh-bg-canvas);
+  flex-shrink: 0;
+  position: relative;
+  z-index: 1;
+}
+
+/* ── 消息容器 ────────────────────────────────────────────────── */
+.zh-messages {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 28px 24px 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 22px;
+  position: relative;
+  z-index: 1;
+  /* 滚动条朱砂化 */
+  scrollbar-color: rgba(226, 59, 43, 0.32) transparent;
+}
+
+/* 消息之间的分隔线（极淡） */
+.zh-messages > .message + .message {
+  position: relative;
+}
+
+.zh-messages > .message + .message::before {
+  content: "";
+  position: absolute;
+  left: 20%;
+  right: 20%;
+  top: -11px;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, var(--zh-ink-faint), transparent);
+  pointer-events: none;
+}
+
+/* ============================================================================
+ * 消息：.message / .message-user / .message-assistant / .message-system
+ * ========================================================================== */
+
+.message {
+  display: flex;
+  gap: 14px;
+  align-items: flex-start;
+  max-width: min(880px, 100%);
+  width: 100%;
+  margin: 0 auto;
+  position: relative;
+}
+
+/* 不同角色入场动画 */
+.message-assistant {
+  animation: zh-msg-in-left 380ms var(--zh-ease) both;
+}
+
+.message-user {
+  flex-direction: row-reverse;
+  animation: zh-msg-in-right 380ms var(--zh-ease) both;
+}
+
+.message-system {
+  max-width: 880px;
+  margin: 6px auto;
+  flex-direction: column;
+  align-items: center;
+  animation: zh-msg-in-fade 320ms var(--zh-ease) both;
+}
+
+.message-tool {
+  max-width: 100%;
+  flex-direction: column;
+  align-items: stretch;
+  animation: zh-msg-in-tool 280ms var(--zh-ease) both;
+}
+
+/* ── 头像：篆体单字印章 ──────────────────────────────────────── */
+.sender-avatar {
+  flex-shrink: 0;
+  width: 40px;
+  height: 40px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  background: var(--zh-bg-raised);
+  border: 1px solid var(--zh-ink-dim);
+  position: relative;
+  /* 古器口沿 */
+  box-shadow:
+    inset 0 1px 0 rgba(176, 138, 85, 0.18),
+    var(--zh-shadow-1);
+  transition: transform var(--zh-motion-medium) var(--zh-ease-seal);
+}
+
+.sender-avatar::after {
+  content: "";
+  position: absolute;
+  inset: 2px;
+  border-radius: 50%;
+  border: 1px solid rgba(176, 138, 85, 0.16);
+  pointer-events: none;
+}
+
+.sender-avatar-char {
+  font-family: var(--zh-font-serif);
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--zh-ink-soft);
+  line-height: 1;
+}
+
+.message:hover .sender-avatar {
+  transform: rotate(-3deg) scale(1.04);
+}
+
+/* 用户头像：朱砂印 */
+.message-user .sender-avatar {
+  background: radial-gradient(
+    120% 120% at 30% 20%,
+    var(--zh-vermilion-strong),
+    var(--zh-vermilion) 60%,
+    var(--zh-vermilion-deep)
+  );
+  border-color: var(--zh-vermilion-deep);
+  box-shadow:
+    0 0 0 1px rgba(176, 138, 85, 0.4),
+    0 4px 12px rgba(226, 59, 43, 0.32),
+    inset 0 1px 0 rgba(255, 220, 200, 0.32);
+}
+
+.message-user .sender-avatar::after {
+  border-color: rgba(255, 220, 200, 0.28);
+}
+
+.message-user .sender-avatar-char {
+  color: #fff5e8;
+  text-shadow: 0 1px 0 rgba(0, 0, 0, 0.35);
+}
+
+/* 助手头像：玉环 */
+.message-assistant .sender-avatar {
+  background:
+    radial-gradient(circle at 35% 35%, rgba(255, 255, 255, 0.04), transparent 60%),
+    var(--zh-bg-raised);
+  border-color: var(--zh-vermilion);
+}
+
+.message-assistant .sender-avatar-char {
+  color: var(--zh-vermilion);
+}
+
+/* 工具头像：墨色印章 */
+.message-tool .sender-avatar {
+  background: linear-gradient(180deg, var(--zh-ink-soft), #6e695b);
+  border-color: var(--zh-ink-mute);
+}
+
+.message-tool .sender-avatar-char {
+  color: #fff5e8;
+}
+
+/* 系统头像：极小 */
+.message-system .sender-avatar {
+  display: none;
+}
+
+/* ── 消息主体 ────────────────────────────────────────────────── */
+.message-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+/* 元信息：角色名 + 时间 */
+.message-meta {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-family: var(--zh-font-serif);
+  font-size: 11px;
+  color: var(--zh-ink-mute);
+  letter-spacing: 0.16em;
+  padding: 0 4px;
+  opacity: 0;
+  transform: translateY(-2px);
+  transition:
+    opacity var(--zh-motion-medium) var(--zh-ease),
+    transform var(--zh-motion-medium) var(--zh-ease);
+}
+
+.message:hover .message-meta,
+.message:focus-within .message-meta {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+.message-user .message-meta {
+  justify-content: flex-end;
+}
+
+.message-role-label {
+  color: var(--zh-ink-soft);
+  font-weight: 500;
+}
+
+.message-user .message-role-label {
+  color: var(--zh-vermilion);
+}
+
+.message-assistant .message-role-label {
+  color: var(--zh-vermilion);
+}
+
+.message-time {
+  font-family: var(--zh-font-mono);
+  font-size: 10px;
+  letter-spacing: 0.04em;
+  color: var(--zh-ink-mute);
+  font-variant-numeric: tabular-nums;
+}
+
+/* ── 消息气泡 ────────────────────────────────────────────────── */
+.message-text-wrap {
+  position: relative;
+}
+
+.message .text {
+  display: block;
+  padding: 14px 18px;
+  border-radius: var(--zh-r-3);
+  font-size: 14px;
+  line-height: 1.78;
+  background: var(--zh-bg-elevated);
+  border: 1px solid var(--zh-ink-dim);
+  word-wrap: break-word;
+  white-space: pre-wrap;
+  position: relative;
+  box-shadow:
+    var(--zh-shadow-1),
+    inset 0 1px 0 rgba(176, 138, 85, 0.08);
+  transition:
+    border-color var(--zh-motion-fast) var(--zh-ease),
+    box-shadow var(--zh-motion-medium) var(--zh-ease);
+}
+
+.message:hover .text {
+  border-color: var(--zh-ink-mute);
+  box-shadow:
+    var(--zh-shadow-2),
+    inset 0 1px 0 rgba(176, 138, 85, 0.12);
+}
+
+/* 助手：素宣 */
+.message-assistant .text {
+  background:
+    linear-gradient(180deg, rgba(176, 138, 85, 0.04), transparent 30%), var(--zh-bg-elevated);
+  color: var(--zh-ink);
+  font-family: var(--zh-font-serif);
+}
+
+/* 用户：朱砂印纸 */
+.message-user .text {
+  background:
+    radial-gradient(120% 100% at 0% 0%, rgba(255, 200, 180, 0.08), transparent 50%),
+    linear-gradient(180deg, var(--zh-vermilion), var(--zh-vermilion-deep));
+  border-color: var(--zh-vermilion-deep);
+  color: #fff5e8;
+  font-family: var(--zh-font-serif);
+  letter-spacing: 0.04em;
+  text-shadow: 0 1px 0 rgba(0, 0, 0, 0.3);
+  box-shadow:
+    0 4px 16px rgba(226, 59, 43, 0.32),
+    inset 0 1px 0 rgba(255, 220, 200, 0.25);
+}
+
+.message-user .text:hover {
+  box-shadow:
+    0 6px 22px rgba(226, 59, 43, 0.42),
+    inset 0 1px 0 rgba(255, 220, 200, 0.32);
+}
+
+/* 工具：墨色虚框 */
+.message-tool .text {
+  background: var(--zh-bg-inset);
+  border: 1px dashed var(--zh-ink-mute);
+  border-radius: var(--zh-r-2);
+  padding: 10px 14px;
+  font-family: var(--zh-font-mono);
+  font-size: 12px;
+  color: var(--zh-ink-soft);
+}
+
+/* 系统：极淡横排 */
+.message-system .text {
+  background: transparent;
+  border: none;
+  color: var(--zh-ink-mute);
+  font-size: 11px;
+  font-style: italic;
+  text-align: center;
+  padding: 4px 12px;
+  font-family: var(--zh-font-serif);
+  letter-spacing: 0.24em;
+  position: relative;
+}
+
+/* 系统消息：左右各一道铜金短线 */
+.message-system .text::before,
+.message-system .text::after {
+  content: "";
+  display: inline-block;
+  width: 24px;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, var(--zh-bronze) 50%, transparent);
+  vertical-align: middle;
+  margin: 0 10px;
+}
+
+/* ── 流式呼吸圆点 ────────────────────────────────────────────── */
+.streaming-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  margin-left: 6px;
+  vertical-align: middle;
+}
+
+.streaming-dots > span {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--zh-vermilion);
+  box-shadow: 0 0 6px var(--zh-vermilion-glow);
+  animation: zh-streaming-dot 1.4s var(--zh-ease) infinite;
+}
+
+.streaming-dots > span:nth-child(1) {
+  animation-delay: 0ms;
+}
+.streaming-dots > span:nth-child(2) {
+  animation-delay: 160ms;
+}
+.streaming-dots > span:nth-child(3) {
+  animation-delay: 320ms;
+}
+
+/* 流式：消息底部一道朱砂流光 */
+.message-assistant[data-streaming="true"] .text {
+  border-color: var(--zh-vermilion);
+  box-shadow:
+    0 0 0 1px var(--zh-vermilion-soft),
+    0 4px 16px rgba(226, 59, 43, 0.18),
+    inset 0 1px 0 rgba(176, 138, 85, 0.12);
+  position: relative;
+  overflow: hidden;
+}
+
+.message-assistant[data-streaming="true"] .text::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, var(--zh-vermilion), transparent);
+  animation: zh-progress-shimmer 2.4s var(--zh-ease) infinite;
+}
+
+/* 应答完成：右下角朱砂印条 */
+.message-seal-end {
+  display: inline-block;
+  width: 4px;
+  height: 22px;
+  margin-left: 10px;
+  background: radial-gradient(
+    120% 120% at 30% 20%,
+    var(--zh-vermilion-strong),
+    var(--zh-vermilion) 60%,
+    var(--zh-vermilion-deep)
+  );
+  border-radius: 2px;
+  vertical-align: middle;
+  box-shadow: 0 0 6px var(--zh-vermilion-glow);
+  transform: rotate(2deg);
+  animation: zh-fade-up-stagger 320ms var(--zh-ease) both;
+}
+
+/* ============================================================================
+ * 输入区：.input-box / .input-box-frame / .input-actions / .zh-seal-button
+ * ========================================================================== */
+
+.input-box {
+  position: relative;
+  padding: 0;
+  border: none;
+  background: transparent;
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.input-box-frame {
+  position: relative;
+  padding: 4px;
+  border-radius: var(--zh-r-3);
+  background: var(--zh-bg-inset);
+  border: 1px solid var(--zh-ink-dim);
+  box-shadow:
+    inset 0 2px 10px rgba(0, 0, 0, 0.45),
+    inset 0 1px 0 rgba(176, 138, 85, 0.06),
+    0 1px 0 rgba(176, 138, 85, 0.12);
+  transition:
+    border-color var(--zh-motion-medium) var(--zh-ease),
+    box-shadow var(--zh-motion-medium) var(--zh-ease);
+}
+
+/* 四角铜金描角（古器包镶） */
+.input-box-corner {
+  position: absolute;
+  width: 10px;
+  height: 10px;
+  border-color: var(--zh-bronze);
+  border-style: solid;
+  pointer-events: none;
+  transition: border-color var(--zh-motion-medium) var(--zh-ease);
+}
+
+.input-box-corner-tl {
+  top: 2px;
+  left: 2px;
+  border-width: 1px 0 0 1px;
+  border-top-left-radius: var(--zh-r-3);
+}
+
+.input-box-corner-br {
+  bottom: 2px;
+  right: 2px;
+  border-width: 0 1px 1px 0;
+  border-bottom-right-radius: var(--zh-r-3);
+}
+
+.input-box-frame:focus-within {
+  border-color: var(--zh-vermilion);
+  box-shadow:
+    inset 0 2px 10px rgba(0, 0, 0, 0.4),
+    0 0 0 3px var(--zh-vermilion-soft),
+    0 0 24px rgba(226, 59, 43, 0.18);
+}
+
+.input-box-frame:focus-within .input-box-corner {
+  border-color: var(--zh-vermilion-strong);
+}
+
+.input-box textarea {
+  width: 100%;
+  min-height: 56px;
+  max-height: 220px;
+  resize: vertical;
+  font-family: var(--zh-font-sans);
+  font-size: 14px;
+  line-height: 1.7;
+  padding: 12px 14px;
+  background: transparent;
+  border: none;
+  border-radius: var(--zh-r-2);
+  color: var(--zh-ink);
+  outline: none;
+  box-shadow: none;
+}
+
+.input-box textarea::placeholder {
+  color: var(--zh-ink-mute);
+  font-family: var(--zh-font-serif);
+  letter-spacing: 0.06em;
+  transition: color var(--zh-motion-medium) var(--zh-ease);
+}
+
+/* 未聚焦时占位符呼吸朱砂光点 */
+.input-box-frame:not(:focus-within) textarea::placeholder {
+  position: relative;
+  background-image: linear-gradient(90deg, var(--zh-vermilion) 0%, var(--zh-vermilion) 100%);
+  background-size: 0 0;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: zh-streaming-dot 2.4s var(--zh-ease) infinite;
+}
+
+/* fallback：仅显示文字色变化（防止 background-clip 在某些浏览器失效） */
+@supports not (background-clip: text) {
+  .input-box-frame:not(:focus-within) textarea::placeholder {
+    animation: zh-pulse-placeholder 2.4s var(--zh-ease) infinite;
+  }
+}
+
+@keyframes zh-pulse-placeholder {
+  0%,
+  100% {
+    opacity: 0.45;
+  }
+  50% {
+    opacity: 0.85;
+    color: var(--zh-vermilion-soft);
+  }
+}
+
+/* busy 时输入框下沉感 */
+.input-box[data-busy="true"] .input-box-frame {
+  opacity: 0.7;
+  filter: saturate(0.6);
+}
+
+.input-actions {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+}
+
+/* 快捷键 hint */
+.input-hint {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--zh-ink-mute);
+  font-family: var(--zh-font-mono);
+  letter-spacing: 0.04em;
+}
+
+.input-hint kbd {
+  display: inline-block;
+  padding: 1px 6px;
+  font-family: var(--zh-font-mono);
+  font-size: 10px;
+  background: var(--zh-bg-raised);
+  border: 1px solid var(--zh-ink-dim);
+  border-radius: 3px;
+  color: var(--zh-ink-soft);
+  box-shadow: inset 0 -1px 0 rgba(0, 0, 0, 0.3);
+}
+
+.input-hint-sep {
+  opacity: 0.4;
+}
+
+.input-buttons {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+/* 字符计数 */
+.input-counter {
+  font-family: var(--zh-font-mono);
+  font-size: 10px;
+  color: var(--zh-ink-mute);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.04em;
+  min-width: 32px;
+  text-align: right;
+  transition: color var(--zh-motion-fast) var(--zh-ease);
+}
+
+.input-counter[data-state="warn"] {
+  color: var(--zh-warn);
+}
+
+.input-counter[data-state="critical"] {
+  color: var(--zh-vermilion);
+  animation: zh-pulse-glow 1.4s var(--zh-ease) infinite;
+  border-radius: 2px;
+  padding: 0 2px;
+}
+
+/* ── 发送按钮「御」印章 ──────────────────────────────────────── */
+.zh-seal-button {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 14px 4px 6px;
+  font-family: var(--zh-font-serif);
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0.18em;
+  color: #fff5e8;
+  background: transparent;
+  border: none;
+  cursor: pointer;
+  border-radius: 4px;
+  transition: transform var(--zh-motion-fast) var(--zh-ease-seal);
+}
+
+.zh-seal-button-mark {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0;
+  color: #fff5e8;
+  background: radial-gradient(
+    120% 120% at 30% 20%,
+    var(--zh-vermilion-strong),
+    var(--zh-vermilion) 60%,
+    var(--zh-vermilion-deep)
+  );
+  border: 1px solid var(--zh-vermilion-deep);
+  border-radius: 3px;
+  box-shadow:
+    0 0 0 1px rgba(176, 138, 85, 0.4),
+    0 3px 10px rgba(226, 59, 43, 0.32),
+    inset 0 1px 0 rgba(255, 220, 200, 0.3);
+  text-shadow: 0 1px 0 rgba(0, 0, 0, 0.35);
+  transform: rotate(-3deg);
+  transition: transform var(--zh-motion-fast) var(--zh-ease-seal);
+}
+
+.zh-seal-button:hover:not(:disabled) .zh-seal-button-mark {
+  transform: rotate(0deg) scale(1.05);
+  box-shadow:
+    0 0 0 1px rgba(255, 200, 170, 0.6),
+    0 5px 16px rgba(226, 59, 43, 0.5),
+    inset 0 1px 0 rgba(255, 220, 200, 0.4);
+}
+
+.zh-seal-button:active:not(:disabled) .zh-seal-button-mark {
+  transform: rotate(0deg) scale(0.96);
+}
+
+.zh-seal-button:disabled .zh-seal-button-mark {
+  background: linear-gradient(180deg, var(--zh-bg-overlay), var(--zh-bg-raised));
+  border-color: var(--zh-ink-dim);
+  box-shadow: none;
+  color: var(--zh-ink-mute);
+  filter: saturate(0.4);
+}
+
+.zh-seal-button:disabled .zh-seal-button-label {
+  color: var(--zh-ink-mute);
+}
+
+.zh-seal-button-label {
+  color: var(--zh-vermilion);
+  text-shadow: 0 0 8px var(--zh-vermilion-glow);
+  transition: color var(--zh-motion-fast) var(--zh-ease);
+}
+
+.zh-seal-button:hover:not(:disabled) .zh-seal-button-label {
+  color: var(--zh-vermilion-strong);
+}
+
+/* ── 中断按钮「止」墨印 ──────────────────────────────────────── */
+.zh-stop {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 14px 4px 6px;
+  font-family: var(--zh-font-serif);
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0.18em;
+  color: var(--zh-ink-soft);
+  background: transparent;
+  border: none;
+  cursor: pointer;
+  border-radius: 4px;
+  animation: zh-pulse-glow 1.6s var(--zh-ease) infinite;
+}
+
+.zh-stop-mark {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  font-size: 13px;
+  font-weight: 600;
+  color: #fff5e8;
+  background: linear-gradient(180deg, var(--zh-ink-soft), #6e695b);
+  border: 1px solid rgba(0, 0, 0, 0.4);
+  border-radius: 3px;
+  box-shadow:
+    0 0 0 1px rgba(176, 138, 85, 0.3),
+    0 3px 8px rgba(0, 0, 0, 0.5),
+    inset 0 1px 0 rgba(255, 240, 220, 0.2);
+  transform: rotate(-2deg);
+  transition: transform var(--zh-motion-fast) var(--zh-ease-seal);
+}
+
+.zh-stop:hover .zh-stop-mark {
+  transform: rotate(0deg) scale(1.05);
+  background: linear-gradient(180deg, #908a78, var(--zh-ink-soft));
+}
+
+.zh-stop:active .zh-stop-mark {
+  transform: rotate(0deg) scale(0.96);
+}
+
+.zh-stop-label {
+  color: var(--zh-ink-soft);
+}
+
+/* ============================================================================
+ * 工具卡：.tool-card / .tool-status-badge / .tool-preview
+ * ========================================================================== */
+
+.zh-tools {
+  padding: 0 24px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-width: 920px;
+  margin: 0 auto;
+  width: 100%;
+  position: relative;
+  z-index: 1;
+}
+
+.tool-card {
+  position: relative;
+  background: var(--zh-bg-elevated);
+  border: 1px solid var(--zh-ink-dim);
+  border-radius: var(--zh-r-2);
+  font-size: 12px;
+  overflow: hidden;
+  box-shadow:
+    var(--zh-shadow-1),
+    inset 0 1px 0 rgba(176, 138, 85, 0.1);
+  animation: zh-msg-in-tool 320ms var(--zh-ease) both;
+  transition:
+    border-color var(--zh-motion-fast) var(--zh-ease),
+    transform var(--zh-motion-fast) var(--zh-ease);
+}
+
+.tool-card:hover {
+  border-color: var(--zh-ink-mute);
+  transform: translateX(2px);
+}
+
+/* 顶部铜金描边 */
+.tool-card::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 12px;
+  right: 12px;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, var(--zh-bronze) 50%, transparent);
+  opacity: 0.4;
+  pointer-events: none;
+}
+
+.tool-card > summary {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 14px;
+  cursor: pointer;
+  list-style: none;
+  transition: background var(--zh-motion-fast) var(--zh-ease);
+  user-select: none;
+}
+
+.tool-card > summary::-webkit-details-marker {
+  display: none;
+}
+
+.tool-card > summary:hover {
+  background: var(--zh-bg-overlay);
+}
+
+.tool-card[open] > summary {
+  background: var(--zh-bg-raised);
+  border-bottom: 1px solid var(--zh-ink-faint);
+}
+
+/* ── 状态徽章 ────────────────────────────────────────────────── */
+.tool-status-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 4px;
+  background: var(--zh-bg-raised);
+  border: 1px solid var(--zh-ink-dim);
+  font-size: 11px;
+  font-family: var(--zh-font-mono);
+  flex-shrink: 0;
+  position: relative;
+  transition: all var(--zh-motion-fast) var(--zh-ease);
+}
+
+.tool-status-glyph {
+  font-weight: 600;
+  line-height: 1;
+}
+
+/* 状态 → 颜色 + 图标 */
+.tool-card[data-status="succeeded"] .tool-status-badge {
+  background: rgba(126, 194, 122, 0.16);
+  border-color: var(--zh-ok);
+  color: var(--zh-ok);
+}
+
+.tool-card[data-status="failed"] .tool-status-badge {
+  background: var(--zh-vermilion-tint);
+  border-color: var(--zh-vermilion);
+  color: var(--zh-vermilion);
+}
+
+.tool-card[data-status="running"] .tool-status-badge {
+  background: rgba(224, 162, 58, 0.16);
+  border-color: var(--zh-warn);
+  color: var(--zh-warn);
+}
+
+.tool-card[data-status="running"] .tool-status-glyph {
+  display: inline-block;
+  animation: zh-spin 1.4s linear infinite;
+}
+
+.tool-card[data-status="awaiting_permission"] .tool-status-badge {
+  background: rgba(224, 162, 58, 0.16);
+  border-color: var(--zh-warn);
+  color: var(--zh-warn);
+  animation: zh-pulse-glow 1.6s var(--zh-ease) infinite;
+}
+
+.tool-card[data-status="pending"] .tool-status-badge {
+  background: var(--zh-bg-raised);
+  border-color: var(--zh-ink-mute);
+  color: var(--zh-ink-mute);
+}
+
+.tool-card[data-status="denied"] .tool-status-badge,
+.tool-card[data-status="aborted"] .tool-status-badge {
+  background: var(--zh-bg-raised);
+  border-color: var(--zh-ink-dim);
+  color: var(--zh-ink-mute);
+  opacity: 0.7;
+}
+
+.tool-card[data-status="externalized"] .tool-status-badge {
+  background: rgba(95, 164, 156, 0.16);
+  border-color: var(--zh-jade);
+  color: var(--zh-jade-strong);
+}
+
+/* ── 工具名 / 参数 / 状态中文 ─────────────────────────────────── */
+.tool-name {
+  font-family: var(--zh-font-mono);
+  font-weight: 500;
+  color: var(--zh-vermilion);
+  font-size: 12px;
+  flex-shrink: 0;
+  padding: 2px 8px;
+  background: var(--zh-vermilion-tint);
+  border: 1px solid rgba(226, 59, 43, 0.24);
+  border-radius: 3px;
+}
+
+.tool-args {
+  color: var(--zh-ink-mute);
+  font-family: var(--zh-font-mono);
+  font-size: 11px;
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+  letter-spacing: 0.02em;
+}
+
+.tool-status-text {
+  font-family: var(--zh-font-serif);
+  font-size: 11px;
+  letter-spacing: 0.16em;
+  color: var(--zh-ok);
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.tool-card[data-status="failed"] .tool-status-text,
+.tool-card[data-status="awaiting_permission"] .tool-status-text {
+  color: var(--zh-warn);
+}
+
+.tool-card[data-status="failed"] .tool-status-text {
+  color: var(--zh-vermilion);
+}
+
+.tool-card[data-status="running"] .tool-status-text {
+  color: var(--zh-warn);
+}
+
+.tool-card[data-status="pending"] .tool-status-text,
+.tool-card[data-status="denied"] .tool-status-text,
+.tool-card[data-status="aborted"] .tool-status-text {
+  color: var(--zh-ink-mute);
+}
+
+.tool-card[data-status="externalized"] .tool-status-text {
+  color: var(--zh-jade-strong);
+}
+
+.tool-duration {
+  color: var(--zh-ink-mute);
+  font-family: var(--zh-font-mono);
+  font-size: 10px;
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.02em;
+  padding-left: 6px;
+  border-left: 1px solid var(--zh-ink-faint);
+}
+
+.tool-chevron {
+  flex-shrink: 0;
+  font-size: 10px;
+  color: var(--zh-ink-mute);
+  transition: transform var(--zh-motion-medium) var(--zh-ease);
+}
+
+.tool-card[open] .tool-chevron {
+  transform: rotate(180deg);
+  color: var(--zh-vermilion);
+}
+
+/* ── 工具卡预览：展开动画 ─────────────────────────────────────── */
+.tool-preview-wrap {
+  border-top: 1px solid var(--zh-ink-faint);
+  animation: zh-msg-in-fade 280ms var(--zh-ease) both;
+}
+
+.tool-preview-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 8px 14px 6px;
+  background: var(--zh-bg-canvas);
+  border-bottom: 1px solid var(--zh-ink-faint);
+}
+
+.tool-preview-tag {
+  font-family: var(--zh-font-serif);
+  font-size: 10px;
+  font-weight: 500;
+  letter-spacing: 0.32em;
+  color: var(--zh-vermilion);
+}
+
+.tool-preview-meta {
+  font-family: var(--zh-font-mono);
+  font-size: 10px;
+  color: var(--zh-ink-mute);
+  font-variant-numeric: tabular-nums;
+}
+
+.tool-preview {
+  margin: 0;
+  padding: 12px 14px;
+  background: var(--zh-bg-inset);
+  font-family: var(--zh-font-mono);
+  font-size: 11px;
+  color: var(--zh-ink-soft);
+  white-space: pre-wrap;
+  word-break: break-all;
+  max-height: 240px;
+  overflow-y: auto;
+  line-height: 1.6;
+}
+
+/* ============================================================================
+ * 仪表盘（计刻盘）：.dashboard / .dashboard-block / .dashboard-progress
+ * ========================================================================== */
+
+.dashboard {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 4px 0;
+}
+
+.dashboard h3 {
+  display: none;
+}
+
+.dashboard-block {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 0;
+  border-top: 1px dashed var(--zh-ink-faint);
+  animation: zh-fade-up-stagger 360ms var(--zh-ease) both;
+}
+
+.dashboard-block:nth-child(1) {
+  animation-delay: 0ms;
+}
+.dashboard-block:nth-child(2) {
+  animation-delay: 60ms;
+}
+.dashboard-block:nth-child(3) {
+  animation-delay: 120ms;
+}
+
+.dashboard-block-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+}
+
+.dashboard-block-title {
+  font-family: var(--zh-font-serif);
+  font-size: 10px;
+  letter-spacing: 0.32em;
+  color: var(--zh-ink-soft);
+  text-transform: none;
+}
+
+.dashboard-block-title::before {
+  content: "";
+  display: inline-block;
+  width: 10px;
+  height: 1px;
+  background: linear-gradient(90deg, var(--zh-bronze), transparent);
+  margin-right: 6px;
+  vertical-align: middle;
+}
+
+.dashboard-block-meta {
+  font-family: var(--zh-font-mono);
+  font-size: 11px;
+  color: var(--zh-ink-mute);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.02em;
+}
+
+.dashboard-block-meta.accent {
+  color: var(--zh-vermilion);
+  font-weight: 500;
+}
+
+/* ── 进度条（朱砂流光） ───────────────────────────────────────── */
+.dashboard-progress {
+  position: relative;
+  height: 6px;
+  background: var(--zh-bg-inset);
+  border-radius: 3px;
+  overflow: hidden;
+  box-shadow:
+    inset 0 1px 2px rgba(0, 0, 0, 0.5),
+    inset 0 1px 0 rgba(176, 138, 85, 0.06);
+}
+
+.dashboard-progress-bar {
+  position: relative;
+  height: 100%;
+  background: linear-gradient(
+    90deg,
+    var(--zh-vermilion-deep),
+    var(--zh-vermilion),
+    var(--zh-vermilion-strong)
+  );
+  border-radius: 3px;
+  box-shadow:
+    0 0 8px var(--zh-vermilion-glow),
+    inset 0 1px 0 rgba(255, 220, 200, 0.32);
+  transition: width 600ms var(--zh-ease);
+  overflow: hidden;
+}
+
+.dashboard-progress-bar::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  background: linear-gradient(90deg, transparent, rgba(255, 220, 200, 0.5), transparent);
+  animation: zh-progress-shimmer 2.4s var(--zh-ease) infinite;
+}
+
+.dashboard-progress-shimmer {
+  /* 由 ::after 接管，这里保留 fallback */
+  display: none;
+}
+
+.dashboard-progress[data-state="warn"] .dashboard-progress-bar {
+  background: linear-gradient(90deg, #b87a25, var(--zh-warn), #ffd07a);
+  box-shadow:
+    0 0 8px rgba(224, 162, 58, 0.4),
+    inset 0 1px 0 rgba(255, 240, 200, 0.32);
+}
+
+.dashboard-progress[data-state="critical"] .dashboard-progress-bar {
+  background: linear-gradient(90deg, var(--zh-vermilion-deep), #ff6a52, var(--zh-vermilion-strong));
+  animation: zh-pulse-glow 1.4s var(--zh-ease) infinite;
+}
+
+/* ── 命中率：篆体大字 ─────────────────────────────────────────── */
+.dashboard-stat-big {
+  display: flex;
+  align-items: baseline;
+  gap: 4px;
+  padding: 4px 0;
+}
+
+.dashboard-stat-big-num {
+  font-family: var(--zh-font-serif);
+  font-size: 28px;
+  font-weight: 500;
+  color: var(--zh-vermilion);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.04em;
+  text-shadow: 0 0 12px var(--zh-vermilion-glow);
+  line-height: 1;
+}
+
+.dashboard-stat-big-unit {
+  font-family: var(--zh-font-serif);
+  font-size: 14px;
+  color: var(--zh-ink-soft);
+  letter-spacing: 0.08em;
+}
+
+/* ── 费用明细 ────────────────────────────────────────────────── */
+.dashboard-stat-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.dashboard-stat-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  font-size: 12px;
+  padding: 3px 0;
+  border-bottom: 1px dashed var(--zh-ink-faint);
+  font-variant-numeric: tabular-nums;
+}
+
+.dashboard-stat-row:last-child {
+  border-bottom: none;
+}
+
+.dashboard-stat-row > span:first-child {
+  font-family: var(--zh-font-serif);
+  font-size: 11px;
+  color: var(--zh-ink-soft);
+  letter-spacing: 0.16em;
+}
+
+.dashboard-stat-val {
+  font-family: var(--zh-font-mono);
+  font-size: 12px;
+  color: var(--zh-ink);
+}
+
+.dashboard-stat-val.jade {
+  color: var(--zh-jade-strong);
+}
+
+/* ── ZH Tool Card（panel 工具卡 · 新式） ─────────────────────── */
+.zh-tool-card {
+  /* 复用上面的 .tool-card，但确保 dvh 面板也吃到相同样式 */
+}
+
+/* ============================================================================
+ * zh-run-bubble — v1.83 §B assistant 整次 run 主气泡
+ *
+ *   - 主文本用 .text（继承现有 message.css），默认可见（这就是用户要的 summary）
+ *   - 思考过程：折叠块，默认关闭
+ *   - 运行过程：折叠块，默认开启（一次 run 内的工具调用集中展示，不再有
+ *     多个完整 tool card 横向漂在中栏）
+ *   - 错误信息：朱砂色短句
+ * ============================================================================ */
+.zh-run-bubble {
+  align-items: flex-start;
+}
+.zh-run-bubble .message-body {
+  border-left: 2px solid color-mix(in srgb, var(--zh-jade-strong) 60%, transparent);
+  padding-left: 14px;
+}
+.zh-run-bubble[data-run-status='running'] {
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--zh-jade-strong) 6%, transparent),
+    transparent 50%
+  );
+}
+.zh-run-bubble[data-run-status='failed'] {
+  border-left-color: var(--zh-vermilion-strong);
+}
+.zh-run-bubble[data-run-status='completed'] {
+  border-left-color: color-mix(in srgb, var(--zh-bronze-strong) 70%, transparent);
+}
+
+.message-run-status {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  margin-left: 8px;
+  border-radius: 4px;
+  font-family: var(--zh-font-serif);
+  font-size: 13px;
+  line-height: 1;
+  border: 1px solid color-mix(in srgb, currentColor 30%, transparent);
+  background: color-mix(in srgb, currentColor 8%, transparent);
+}
+.message-run-status[data-status='running'] {
+  color: var(--zh-jade-strong);
+  animation: zh-pulse-glow 2s ease-in-out infinite;
+}
+.message-run-status[data-status='completed'] {
+  color: var(--zh-bronze-strong);
+}
+.message-run-status[data-status='failed'] {
+  color: var(--zh-vermilion-strong);
+}
+.message-run-status[data-status='awaiting_user'] {
+  color: var(--zh-bronze-strong);
+  animation: zh-pulse-glow 1.6s ease-in-out infinite;
+}
+.message-run-status[data-status='budget_exceeded'],
+.message-run-status[data-status='interrupted'],
+.message-run-status[data-status='aborted'] {
+  color: color-mix(in srgb, var(--zh-bronze-strong) 70%, var(--zh-ink-mute));
+}
+
+.text-muted {
+  color: var(--zh-ink-mute);
+  font-family: var(--zh-font-serif);
+  font-size: 13px;
+  letter-spacing: 0.06em;
+}
+
+/* ── 折叠块：思考过程 ───────────────────────────────────────────── */
+.zh-run-reasoning {
+  margin-top: 12px;
+  border-top: 1px solid color-mix(in srgb, var(--zh-jade-strong) 22%, transparent);
+  padding-top: 8px;
+}
+.zh-run-reasoning > summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  list-style: none;
+  font-family: var(--zh-font-serif);
+  font-size: 11px;
+  letter-spacing: 0.32em;
+  color: color-mix(in srgb, var(--zh-jade-strong) 80%, var(--zh-ink-mute));
+}
+.zh-run-reasoning > summary::-webkit-details-marker {
+  display: none;
+}
+.zh-run-reasoning-glyph {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border: 1px solid color-mix(in srgb, var(--zh-jade-strong) 35%, transparent);
+  border-radius: 4px;
+  font-size: 12px;
+  color: var(--zh-jade-strong);
+}
+.zh-run-reasoning-meta {
+  margin-left: auto;
+  font-size: 10px;
+  letter-spacing: 0.24em;
+  color: var(--zh-ink-mute);
+}
+.zh-run-reasoning-body {
+  margin: 8px 0 0;
+  padding: 12px 14px;
+  background: color-mix(in srgb, var(--zh-jade-strong) 6%, var(--zh-screen));
+  border-radius: 6px;
+  font-family: ui-monospace, 'Microsoft YaHei Mono', monospace;
+  font-size: 12px;
+  line-height: 1.7;
+  color: color-mix(in srgb, var(--zh-ink) 88%, var(--zh-jade-strong));
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 240px;
+  overflow: auto;
+}
+
+/* ── 折叠块：运行过程（工具调用时间线） ───────────────────────────── */
+.zh-run-tools {
+  margin-top: 12px;
+  border-top: 1px solid color-mix(in srgb, var(--zh-bronze-strong) 28%, transparent);
+  padding-top: 8px;
+}
+.zh-run-tools > summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  list-style: none;
+  font-family: var(--zh-font-serif);
+  font-size: 11px;
+  letter-spacing: 0.32em;
+  color: color-mix(in srgb, var(--zh-bronze-strong) 90%, var(--zh-ink-mute));
+}
+.zh-run-tools > summary::-webkit-details-marker {
+  display: none;
+}
+.zh-run-tools-glyph {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border: 1px solid color-mix(in srgb, var(--zh-bronze-strong) 45%, transparent);
+  border-radius: 4px;
+  font-size: 12px;
+  color: var(--zh-bronze-strong);
+}
+.zh-run-tools-meta {
+  margin-left: auto;
+  font-size: 10px;
+  letter-spacing: 0.24em;
+  color: var(--zh-ink-mute);
+}
+.zh-run-tools-chevron {
+  display: inline-block;
+  transition: transform 160ms ease;
+  color: var(--zh-ink-mute);
+}
+.zh-run-tools[open] > summary .zh-run-tools-chevron {
+  transform: rotate(180deg);
+}
+
+.zh-run-tools-list {
+  list-style: none;
+  margin: 8px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.zh-run-tools-item {
+  border-left: 2px solid color-mix(in srgb, var(--zh-bronze-strong) 40%, transparent);
+  padding-left: 8px;
+}
+.zh-run-tools-item[data-status='running'] {
+  border-left-color: var(--zh-jade-strong);
+}
+.zh-run-tools-item[data-status='failed'] {
+  border-left-color: var(--zh-vermilion-strong);
+  background: color-mix(in srgb, var(--zh-vermilion-strong) 4%, transparent);
+}
+.zh-run-tools-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  background: transparent;
+  border: 0;
+  padding: 4px 6px;
+  cursor: pointer;
+  font: inherit;
+  color: var(--zh-ink);
+  text-align: left;
+  border-radius: 4px;
+}
+.zh-run-tools-row:hover {
+  background: color-mix(in srgb, var(--zh-bronze-strong) 10%, transparent);
+}
+.zh-run-tools-row[aria-expanded='true'] {
+  background: color-mix(in srgb, var(--zh-bronze-strong) 14%, transparent);
+}
+.zh-run-tools-status {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 3px;
+  font-family: var(--zh-font-serif);
+  font-size: 11px;
+  border: 1px solid color-mix(in srgb, currentColor 30%, transparent);
+}
+.zh-run-tools-status[data-status='succeeded'] {
+  color: color-mix(in srgb, var(--zh-jade-strong) 70%, var(--zh-ink));
+}
+.zh-run-tools-status[data-status='running'] {
+  color: var(--zh-jade-strong);
+  animation: zh-pulse-glow 1.8s ease-in-out infinite;
+}
+.zh-run-tools-status[data-status='failed'] {
+  color: var(--zh-vermilion-strong);
+}
+.zh-run-tools-name {
+  font-family: var(--zh-font-mono);
+  font-size: 12px;
+  color: var(--zh-ink);
+}
+.zh-run-tools-args {
+  font-family: ui-monospace, 'Microsoft YaHei Mono', monospace;
+  font-size: 11px;
+  color: var(--zh-ink-mute);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1;
+  min-width: 0;
+}
+.zh-run-tools-duration {
+  font-size: 10px;
+  letter-spacing: 0.12em;
+  color: var(--zh-ink-mute);
+}
+
+.zh-run-tools-preview {
+  margin: 4px 0 6px;
+  padding: 8px 10px;
+  background: color-mix(in srgb, var(--zh-bronze-strong) 6%, var(--zh-screen));
+  border-radius: 4px;
+}
+.zh-run-tools-preview-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+.zh-run-tools-preview-tag {
+  font-family: var(--zh-font-serif);
+  font-size: 10px;
+  letter-spacing: 0.32em;
+  color: color-mix(in srgb, var(--zh-bronze-strong) 85%, var(--zh-ink-mute));
+}
+.zh-run-tools-preview-meta {
+  font-size: 10px;
+  color: var(--zh-ink-mute);
+}
+.zh-run-tools-preview-body {
+  margin: 0;
+  font-family: ui-monospace, 'Microsoft YaHei Mono', monospace;
+  font-size: 12px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 320px;
+  overflow: auto;
+  color: var(--zh-ink);
+}
+
+.zh-run-tools-show-more {
+  margin-top: 4px;
+  padding: 4px 8px;
+  background: transparent;
+  border: 0;
+  color: color-mix(in srgb, var(--zh-bronze-strong) 80%, var(--zh-ink-mute));
+  font-family: var(--zh-font-serif);
+  font-size: 10px;
+  letter-spacing: 0.24em;
+  cursor: pointer;
+}
+.zh-run-tools-show-more:hover {
+  color: var(--zh-bronze-strong);
+}
+
+/* ── 错误信息 ───────────────────────────────────────────────── */
+.zh-run-error {
+  margin-top: 10px;
+  display: flex;
+  gap: 8px;
+  padding: 8px 10px;
+  background: color-mix(in srgb, var(--zh-vermilion-strong) 8%, transparent);
+  border-left: 2px solid var(--zh-vermilion-strong);
+  border-radius: 3px;
+  color: color-mix(in srgb, var(--zh-vermilion-strong) 90%, var(--zh-ink));
+  font-size: 12px;
+}
+.zh-run-error-glyph {
+  font-family: var(--zh-font-serif);
+  font-size: 12px;
+  color: var(--zh-vermilion-strong);
+}

@@ -121,8 +121,10 @@ export function selectCurrentMessages(
   return state.messagesBySession[state.activeSessionId] ?? [];
 }
 
-/** 当前 session 的 tools（按 activeSessionId 切片） */
-export function selectCurrentTools(state: SessionState): SessionState['toolsBySession'][SessionId] {
+/** 当前 session 的 runs（按 activeSessionId 切片） */
+export function selectCurrentRuns(
+  state: SessionState,
+): NonNullable<SessionState['runsBySession'][SessionId]> {
   if (!state.activeSessionId) return [];
-  return state.toolsBySession[state.activeSessionId] ?? [];
+  return state.runsBySession[state.activeSessionId] ?? [];
 }

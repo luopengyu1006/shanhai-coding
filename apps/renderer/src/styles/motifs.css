@@ -1,0 +1,260 @@
+/* ============================================================================
+ * motifs.css — 山海烛龙专属装饰语汇
+ *
+ * 提供品牌化的视觉元素，把"AI 风"和"山海烛龙"区分开来：
+ *   1. .zh-seal       朱砂印章按钮（激活态、徽章）
+ *   2. .zh-eyebrow    篆体小标（eyebrow 标题）
+ *   3. .zh-divider    雷纹分隔线
+ *   4. .zh-cornice    楣头（顶部小匾）
+ *   5. .zh-sun        烛瞳辉光圆
+ *   6. .zh-frame      回纹边框（用于卡片）
+ *   7. .zh-stamp-bg   印泥底纹
+ *   8. .zh-glow       朱砂呼吸光（重要 alert）
+ *
+ * 所有 .zh-* 装饰元素都是「叠加」用，不要单独成 UI 区块。
+ * ========================================================================== */
+
+/* ── 1. 朱砂印章 ──────────────────────────────────────────────── */
+.zh-seal {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 36px;
+  height: 36px;
+  padding: 0 10px;
+  font-family: var(--zh-font-serif);
+  font-weight: 600;
+  font-size: 12px;
+  letter-spacing: 0.18em;
+  color: #fff5e8;
+  background:
+    radial-gradient(120% 120% at 30% 20%, var(--zh-vermilion-strong), var(--zh-vermilion) 60%, var(--zh-vermilion-deep));
+  border: 1px solid rgba(0, 0, 0, 0.35);
+  border-radius: 3px;
+  box-shadow:
+    var(--zh-shadow-seal),
+    inset 0 1px 0 rgba(255, 220, 200, 0.32),
+    inset 0 -2px 0 rgba(0, 0, 0, 0.28);
+  text-shadow: 0 1px 0 rgba(0, 0, 0, 0.35);
+  transform: rotate(-2deg);
+  transition: transform var(--zh-motion-fast) var(--zh-ease-seal),
+    box-shadow var(--zh-motion-medium) var(--zh-ease);
+  user-select: none;
+}
+
+.zh-seal:hover {
+  transform: rotate(0deg) scale(1.04);
+  box-shadow:
+    0 0 0 1px rgba(255, 200, 170, 0.6),
+    0 6px 22px rgba(226, 59, 43, 0.5),
+    inset 0 1px 0 rgba(255, 220, 200, 0.4);
+}
+
+.zh-seal:active {
+  transform: rotate(0deg) scale(0.98);
+}
+
+.zh-seal--sm {
+  min-width: 28px;
+  height: 28px;
+  font-size: 10px;
+  padding: 0 6px;
+  letter-spacing: 0.12em;
+}
+
+.zh-seal--ink {
+  /* 墨书印章（次级标识） */
+  background: linear-gradient(180deg, var(--zh-ink-soft), #6e695b);
+  box-shadow:
+    0 0 0 1px rgba(176, 138, 85, 0.4),
+    0 3px 10px rgba(0, 0, 0, 0.5),
+    inset 0 1px 0 rgba(255, 240, 220, 0.2);
+}
+
+/* ── 2. 篆体小标 ──────────────────────────────────────────────── */
+.zh-eyebrow {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-family: var(--zh-font-serif);
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.32em;
+  color: var(--zh-ink-soft);
+  text-transform: none;
+}
+
+.zh-eyebrow::before,
+.zh-eyebrow::after {
+  content: "";
+  display: inline-block;
+  width: 18px;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, var(--zh-bronze) 50%, transparent);
+}
+
+.zh-eyebrow--vermilion {
+  color: var(--zh-vermilion);
+}
+.zh-eyebrow--vermilion::before,
+.zh-eyebrow--vermilion::after {
+  background: linear-gradient(90deg, transparent, var(--zh-vermilion) 50%, transparent);
+}
+
+/* ── 3. 雷纹分隔线（横向） ─────────────────────────────────────── */
+.zh-divider {
+  position: relative;
+  height: 16px;
+  margin: 14px 0;
+  background-image: var(--zh-pattern-leiwen);
+  background-repeat: repeat-x;
+  background-position: center;
+  opacity: 0.7;
+}
+
+.zh-divider::before,
+.zh-divider::after {
+  content: "";
+  position: absolute;
+  top: 50%;
+  width: 6px;
+  height: 6px;
+  background: var(--zh-bronze);
+  border-radius: 50%;
+  transform: translateY(-50%);
+  box-shadow: 0 0 6px rgba(176, 138, 85, 0.6);
+}
+.zh-divider::before { left: -3px; }
+.zh-divider::after { right: -3px; }
+
+/* ── 4. 楣头 / 小匾 ──────────────────────────────────────────── */
+.zh-cornice {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 14px;
+  background: linear-gradient(180deg, var(--zh-bg-raised), var(--zh-bg-elevated));
+  border: 1px solid var(--zh-ink-dim);
+  border-radius: 4px;
+  position: relative;
+  box-shadow: var(--zh-shadow-1), inset 0 1px 0 rgba(176, 138, 85, 0.18);
+}
+
+.zh-cornice::before,
+.zh-cornice::after {
+  content: "";
+  flex-shrink: 0;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--zh-bronze);
+  box-shadow: 0 0 6px rgba(176, 138, 85, 0.5);
+}
+
+.zh-cornice-title {
+  font-family: var(--zh-font-serif);
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0.18em;
+  color: var(--zh-ink);
+}
+
+/* ── 5. 烛瞳辉光（中央辐射） ──────────────────────────────────── */
+.zh-sun {
+  position: relative;
+  display: inline-block;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: radial-gradient(circle at 35% 35%, var(--zh-vermilion-strong), var(--zh-vermilion-deep));
+  box-shadow:
+    0 0 10px var(--zh-vermilion-glow),
+    0 0 22px rgba(226, 59, 43, 0.25);
+}
+
+.zh-sun--lg {
+  width: 18px;
+  height: 18px;
+  box-shadow:
+    0 0 14px var(--zh-vermilion-glow),
+    0 0 36px rgba(226, 59, 43, 0.3);
+}
+
+/* ── 6. 回纹边框（卡片用） ────────────────────────────────────── */
+.zh-frame {
+  position: relative;
+  background: var(--zh-bg-elevated);
+  border: 1px solid var(--zh-ink-dim);
+  border-radius: 8px;
+  box-shadow:
+    var(--zh-shadow-1),
+    inset 0 1px 0 rgba(176, 138, 85, 0.12);
+}
+
+/* 顶部一道铜金亮线（古器口沿） */
+.zh-frame::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 8px;
+  right: 8px;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, var(--zh-bronze) 20%, var(--zh-bronze-strong) 50%, var(--zh-bronze) 80%, transparent);
+  opacity: 0.7;
+}
+
+/* ── 7. 印泥底纹（朱砂填底，浓度低） ─────────────────────────── */
+.zh-stamp-bg {
+  background:
+    linear-gradient(135deg, var(--zh-vermilion-tint), transparent 60%),
+    var(--zh-bg-elevated);
+}
+
+/* ── 8. 烛瞳呼吸光（用于 YOLO、严重告警） ────────────────────── */
+@keyframes zh-breathe-vermilion {
+  0%, 100% {
+    box-shadow: 0 0 0 0 rgba(226, 59, 43, 0.45);
+  }
+  50% {
+    box-shadow: 0 0 0 8px rgba(226, 59, 43, 0);
+  }
+}
+
+.zh-glow {
+  position: relative;
+  animation: zh-breathe-vermilion 2.4s var(--zh-ease) infinite;
+}
+
+/* ── 9. 山纹背景（中部主区装饰） ─────────────────────────────── */
+.zh-shan-bg {
+  position: relative;
+}
+
+.zh-shan-bg::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background-image: var(--zh-pattern-shan);
+  background-position: bottom center;
+  background-repeat: repeat-x;
+  pointer-events: none;
+  opacity: 0.6;
+}
+
+/* ── 10. 玉环（圆环装饰，用于角色头像/状态） ─────────────────── */
+.zh-jade-ring {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  background:
+    radial-gradient(circle at 35% 35%, rgba(255, 255, 255, 0.08), transparent 60%),
+    var(--zh-jade-soft);
+  border: 1px solid var(--zh-jade);
+  color: var(--zh-jade-strong);
+  font-family: var(--zh-font-serif);
+  font-size: 13px;
+  box-shadow: inset 0 0 6px rgba(95, 164, 156, 0.3);
+}

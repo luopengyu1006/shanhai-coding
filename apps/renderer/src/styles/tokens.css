@@ -1,47 +1,61 @@
 /* ============================================================================
- * design tokens — 山海烛龙主题
+ * design tokens — 山海烛龙 · 烛照篇
  * 单一来源：与 src/styles/tokens.ts 保持镜像
  * 任何颜色 / 间距 / 圆角 / 动效字面量都从此处引用，禁止在组件 CSS 中硬编码。
+ *
+ * 调色叙事（与 SPEC §14.4 / 设计语言对齐）：
+ *   玄夜  烛瞳  山气  铜金  玄铁  素宣  墨痕
+ *   #     #     #     #     #     #     #
+ *   背景层  强调   次强调 高光 容器 文字 弱文字
  * ========================================================================== */
 
 :root,
 :root[data-theme="dark"] {
-  /* 烛龙 · 夜息主色板 */
-  --zh-bg: #0d0f14; /* 夜身 */
-  --zh-bg-elevated: #14171f; /* 稍亮的层 */
-  --zh-bg-raised: #1c1f29; /* 卡片层 */
+  /* ── 玄夜 · 夜身层 ─────────────────────────────────────────────── */
+  --zh-bg: #0b0c10; /* 烛龙夜身 · 主背景 */
+  --zh-bg-canvas: #0e1015; /* 比主背景略亮半档，用于左右栏容器 */
+  --zh-bg-elevated: #14171f; /* 卡片层 */
+  --zh-bg-raised: #1c1f29; /* 悬浮层 */
   --zh-bg-overlay: #232633; /* hover/active */
+  --zh-bg-inset: #08090c; /* 凹陷层（输入框、terminal 内壁） */
 
-  /* 烛龙 · 赤瞳 */
-  --zh-vermilion: #d24b3a; /* 朱砂 */
-  --zh-vermilion-hover: #c0392b; /* 朱砂 hover */
-  --zh-vermilion-soft: rgba(210, 75, 58, 0.16);
-  --zh-vermilion-glow: rgba(210, 75, 58, 0.32);
+  /* ── 烛瞳 · 朱砂强调 ───────────────────────────────────────────── */
+  --zh-vermilion: #e23b2b; /* 朱砂原色 */
+  --zh-vermilion-strong: #ff4d36; /* hover / 印章亮面 */
+  --zh-vermilion-deep: #a8291d; /* 印章深面 */
+  --zh-vermilion-soft: rgba(226, 59, 43, 0.14); /* 选中态背景 */
+  --zh-vermilion-glow: rgba(226, 59, 43, 0.42); /* 烛瞳光晕 */
+  --zh-vermilion-tint: rgba(226, 59, 43, 0.06); /* 极淡衬底 */
 
-  /* 山气 · 青玉 */
-  --zh-jade: #4a8d8a;
-  --zh-jade-soft: rgba(74, 141, 138, 0.18);
+  /* ── 山气 · 青玉 ───────────────────────────────────────────────── */
+  --zh-jade: #5fa49c;
+  --zh-jade-strong: #7ec5bc;
+  --zh-jade-soft: rgba(95, 164, 156, 0.16);
 
-  /* 古卷 · 素宣 */
-  --zh-ink: #e8e2d5; /* 主要文字 */
-  --zh-ink-soft: #b5b0a4; /* 次要文字 */
-  --zh-ink-mute: #75716a; /* 三级 */
-  --zh-ink-dim: #4a4742; /* 占位/边框 */
+  /* ── 铜金 · 古器光泽（border 顶部亮线、印章边框） ────────────────── */
+  --zh-bronze: #b08a55;
+  --zh-bronze-strong: #d4af7a;
+  --zh-bronze-soft: rgba(176, 138, 85, 0.32);
 
-  /* 状态色 */
-  --zh-ok: #6bbf6a;
+  /* ── 素宣 · 文字 ───────────────────────────────────────────────── */
+  --zh-ink: #ece4d2; /* 主要文字，米黄而非死白 */
+  --zh-ink-soft: #b6ad9a; /* 次要 */
+  --zh-ink-mute: #7a7466; /* 三级 / 占位 */
+  --zh-ink-dim: #3a352d; /* 弱边框 */
+  --zh-ink-faint: #25221d; /* 更弱分隔 */
+
+  /* ── 状态色（与朱砂同源但语义不同，避免与品牌色冲突） ──────────── */
+  --zh-ok: #7ec27a;
   --zh-warn: #e0a23a;
-  --zh-err: #e07a6b;
+  --zh-err: #e57a6b;
 
-  /* 节奏 */
+  /* ── 圆角（古器几何 · 偶数为主、避免过大） ──────────────────────── */
   --zh-r-1: 4px;
-  --zh-r-2: 8px;
-  --zh-r-3: 12px;
-  --zh-r-4: 16px;
-  --zh-r-6: 24px;
-  --zh-r-8: 32px;
+  --zh-r-2: 6px;
+  --zh-r-3: 10px;
+  --zh-r-4: 14px;
 
-  /* 间距（4 倍数） */
+  /* ── 间距 ─────────────────────────────────────────────────────── */
   --zh-s-1: 4px;
   --zh-s-2: 8px;
   --zh-s-3: 12px;
@@ -50,50 +64,63 @@
   --zh-s-6: 24px;
   --zh-s-8: 32px;
 
-  /* 三栏宽度 */
-  --zh-col-left: 240px;
-  --zh-col-right: 280px;
-  --zh-col-collapsed: 56px;
+  /* ── 三栏宽度（主从中：左 216 / 右 260） ───────────────────────── */
+  --zh-col-left: 216px;
+  --zh-col-right: 260px;
+  --zh-col-collapsed: 52px;
+  --zh-topbar-h: 56px;
 
-  /* 动效 */
-  --zh-motion-fast: 150ms;
-  --zh-motion-medium: 200ms;
-  --zh-motion-slow: 320ms;
+  /* ── 动效 ─────────────────────────────────────────────────────── */
+  --zh-motion-fast: 120ms;
+  --zh-motion-medium: 220ms;
+  --zh-motion-slow: 360ms;
   --zh-ease: cubic-bezier(0.2, 0.6, 0.2, 1);
+  --zh-ease-seal: cubic-bezier(0.34, 1.56, 0.64, 1);
 
-  /* 阴影 */
-  --zh-shadow-1: 0 1px 2px rgba(0, 0, 0, 0.32);
-  --zh-shadow-2: 0 4px 12px rgba(0, 0, 0, 0.48);
-  --zh-shadow-3: 0 12px 32px rgba(0, 0, 0, 0.6);
+  /* ── 阴影 ─────────────────────────────────────────────────────── */
+  --zh-shadow-1: 0 1px 2px rgba(0, 0, 0, 0.4);
+  --zh-shadow-2: 0 6px 18px rgba(0, 0, 0, 0.55);
+  --zh-shadow-3: 0 18px 48px rgba(0, 0, 0, 0.72);
+  --zh-shadow-seal: 0 0 0 1px rgba(176, 138, 85, 0.4), 0 4px 14px rgba(226, 59, 43, 0.32);
+  --zh-shadow-glow: 0 0 24px rgba(226, 59, 43, 0.28);
 
-  /* 层级 */
+  /* ── 层级 ─────────────────────────────────────────────────────── */
   --zh-z-base: 0;
   --zh-z-banner: 10;
   --zh-z-overlay: 100;
   --zh-z-dialog: 200;
   --zh-z-toast: 300;
 
-  /* 字体 */
+  /* ── 字体 ─────────────────────────────────────────────────────── */
   --zh-font-serif:
-    "Source Han Serif SC", "Noto Serif CJK SC", "Songti SC", "STSong", "SimSun", "Source Han Serif",
-    "Noto Serif", serif;
+    "Source Han Serif SC", "Noto Serif CJK SC", "Songti SC", "STSong", "SimSun",
+    "Source Han Serif", "Noto Serif", serif;
   --zh-font-sans:
-    "Source Han Sans SC", "Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", -apple-system,
-    BlinkMacSystemFont, "Segoe UI", sans-serif;
+    "Source Han Sans SC", "Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei",
+    -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   --zh-font-mono:
-    "Source Han Mono SC", "JetBrains Mono", "Cascadia Code", Consolas, "Source Code Pro", monospace;
+    "Source Han Mono SC", "JetBrains Mono", "Cascadia Code", Consolas,
+    "Source Code Pro", monospace;
+
+  /* ── 装饰背景（SVG data-url，跨平台安全） ───────────────────────── */
+  --zh-pattern-leiwen: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='80' height='24' viewBox='0 0 80 24'><path d='M0 12 H20 A6 6 0 0 1 32 12 A6 6 0 0 1 44 12 H80 M36 6 L40 0 L44 6 M36 18 L40 24 L44 18' stroke='%23b08a55' stroke-opacity='0.18' stroke-width='1' fill='none'/></svg>");
+  --zh-pattern-yunwen: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='60' height='60' viewBox='0 0 60 60'><path d='M10 30 q10 -14 20 0 q10 14 20 0 M10 50 q10 -14 20 0 q10 14 20 0' stroke='%23b08a55' stroke-opacity='0.06' stroke-width='1' fill='none'/></svg>");
+  --zh-pattern-shan: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='120' height='40' viewBox='0 0 120 40'><path d='M0 36 L20 14 L34 28 L52 8 L72 24 L92 16 L120 36 Z' stroke='%23b08a55' stroke-opacity='0.08' stroke-width='1' fill='none'/></svg>");
 }
 
-/* light 主题占位骨架（暂未启用，仅预留选择器层） */
+/* light 主题占位骨架 */
 :root[data-theme="light"] {
-  --zh-bg: #f6f3ec;
+  --zh-bg: #f4ede0;
+  --zh-bg-canvas: #fbf6eb;
   --zh-bg-elevated: #ffffff;
-  --zh-bg-raised: #f0ebe0;
-  --zh-bg-overlay: #e7e0d2;
+  --zh-bg-raised: #f0e8d8;
+  --zh-bg-overlay: #e7dfcd;
+  --zh-bg-inset: #ebe2cf;
   --zh-ink: #1f1c16;
   --zh-ink-soft: #4a4742;
   --zh-ink-mute: #75716a;
   --zh-ink-dim: #c5bfb2;
+  --zh-ink-faint: #e3dccd;
 }
 
 /* 减少动效：把所有动效时长压到 0 */

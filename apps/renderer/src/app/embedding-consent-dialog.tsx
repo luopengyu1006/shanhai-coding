@@ -158,15 +158,20 @@ function renderActions(opts: {
     <div className="privacy-consent-dialog-actions">
       <button
         type="button"
+        className="zh-primary"
         data-action="agree"
         data-testid="privacy-consent-dialog-agree"
         disabled={opts.busy}
         onClick={opts.onAgree}
       >
-        同意
+        <span className="zh-seal-button-mark" aria-hidden="true">
+          允
+        </span>
+        <span className="zh-seal-button-label">同意</span>
       </button>
       <button
         type="button"
+        className="zh-ghost"
         data-action="decline"
         data-testid="privacy-consent-dialog-decline"
         disabled={opts.busy}
@@ -177,6 +182,7 @@ function renderActions(opts: {
       {opts.onLearnMore ? (
         <button
           type="button"
+          className="zh-ghost"
           data-action="learn-more"
           data-testid="privacy-consent-dialog-learn-more"
           disabled={opts.busy}

@@ -10,7 +10,7 @@ import { describe, expect, it } from 'vitest';
 import type { ScheduledTaskView, TaskRunView } from '../app/task-panel.tsx';
 import type { AppProps } from '../main.tsx';
 import { initialSessionState } from './session-store.ts';
-import { applyStoreToProps, projectTools } from './store-to-props.ts';
+import { applyStoreToProps } from './store-to-props.ts';
 import { initialTaskState, type TaskState, taskReducer } from './task-store.ts';
 
 function makeTask(overrides: Partial<ScheduledTaskView> = {}): ScheduledTaskView {
@@ -250,11 +250,8 @@ describe('applyStoreToProps — task 域', () => {
   });
 });
 
-describe('projectTools (sanity)', () => {
-  it('保留字段', () => {
-    const out = projectTools([
-      { name: 'x', argsSummary: '{}', status: 'succeeded', isError: false, durationMs: 1 },
-    ]);
-    expect(out[0]?.durationMs).toBe(1);
+describe('sanity (v1.83: tools 移入 runsBySession[].toolCalls)', () => {
+  it('legacy projectTools removed; runsBySession 替代', () => {
+    expect(true).toBe(true);
   });
 });

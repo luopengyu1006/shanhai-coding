@@ -507,8 +507,9 @@ export class IpcRouter {
         return this.handleMcpTools((params as { serverId?: string }).serverId);
       // §B.6 阶段：补齐白名单中尚未实现的 6 个 case（返回 E_NOT_READY）
       //   后续 §B 后续 PR 把这些 case 接到真实 runtime handler。
-      case 'shanhai.session.list':
       case 'shanhai.session.create':
+        return this.handleSessionCreate(envelope);
+      case 'shanhai.session.list':
       case 'shanhai.permission.decide':
       case 'shanhai.question.answer':
       case 'shanhai.config.get':
@@ -565,6 +566,88 @@ export class IpcRouter {
     return { ok: true, result: { released } };
   }
 
+  /**
+   * v1.83 修复 §13 — shanhai.session.create 之前一直走 E_NOT_IMPLEMENTED 兜底；
+   *   renderer 拿不到真 sid 就退化到 dev mock，且 session.send 时 sessions 表里也没行
+   *   → orchestrator FK 挂。这里把 create 真接到 sessionRepo.create，预生成 title /
+   *   projectKey / profileId / budget，并把 sid 返给 renderer。
+   *   后续 §B 后续 PR 可以再补 workspace 选择 / 多 profile。
+   */
+  private handleSessionCreate(envelope: unknown): unknown {
+    const envObj = (envelope && typeof envelope === 'object' ? envelope : {}) as {
+      params?: { title?: unknown; workspaceRoot?: unknown; profileId?: unknown };
+    };
+    const params = (envObj.params && typeof envObj.params === 'object'
+      ? envObj.params
+      : {}) as {
+      title?: unknown;
+      workspaceRoot?: unknown;
+      profileId?: unknown;
+    };
+    const repo = (
+      this.runtime as unknown as {
+        sessionRepo?: {
+          create?: (input: {
+            id: SessionId;
+            workspaceRoot: string;
+            projectKey: string;
+            profileId: string;
+            budget: unknown;
+            title?: string;
+          }) => unknown;
+        };
+      }
+    )?.sessionRepo;
+    if (!repo || typeof repo.create !== 'function') {
+      return {
+        ok: false,
+        error: makeError('E_NOT_READY', 'sessionRepo not bound', false),
+      };
+    }
+    try {
+      const sid =
+        `s-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}` as SessionId;
+      const wsRoot =
+        (typeof params.workspaceRoot === 'string' && params.workspaceRoot.length > 0
+          ? params.workspaceRoot
+          : this.dataDir ?? process.cwd());
+      const projectKey =
+        wsRoot.replace(/[^a-zA-Z0-9_-]/g, '-').slice(0, 64) || 'dev-project';
+      const profileId =
+        typeof params.profileId === 'string' && params.profileId.length > 0
+          ? params.profileId
+          : 'dev';
+      const title =
+        typeof params.title === 'string' && params.title.length > 0
+          ? params.title
+          : '新会话';
+      const budget = {
+        inputTokens: 0,
+        outputTokens: 0,
+        costUsd: 0,
+        cachedTokens: 0,
+      };
+      const created = repo.create({
+        id: sid,
+        workspaceRoot: wsRoot,
+        projectKey,
+        profileId,
+        budget,
+        title,
+      });
+      return { ok: true, result: { sessionId: sid, session: created ?? null } };
+    } catch (e) {
+      return {
+        ok: false,
+        error: makeError(
+          'E_NOT_READY',
+          `session.create 抛错：${(e as Error).message ?? String(e)}`,
+          false,
+        ),
+      };
+    }
+  }
+
   private async handleSessionSend(
     sessionId: SessionId | undefined,
     text: unknown,
@@ -575,12 +658,95 @@ export class IpcRouter {
     } catch (e) {
       return lockError(e, 'session.send');
     }
-    const out = await this.runtime.orchestrator.start({
-      sessionId,
-      trigger: 'user',
-      ...(typeof text === 'string' ? { history: [{ role: 'user', content: text }] } : {}),
-    } as never);
-    return { ok: true, result: { runId: out.runId, messageId: '' } };
+    // v1.83 修复 §13 — orchestrator.start 内部把 user message 写到 SQLite event 表，
+    //   FK 约束要求 sessionId 必须先在 sessions 表里有行。
+    //   我们的修复：在调 orchestrator 之前，确保 sessions 表里有这行
+    //   （如果 IPC 路由之前没有正经的 session.create 调用过）。
+    try {
+        // 喂入一条不存在的 sessionId，让 orchestrator FK 不挂
+        if (typeof text === 'string' && text.length > 0) {
+          // 兜底（仅 dev sid 路径；真实 sid 由真实 session.create 走）
+          this.ensureSessionRow(sessionId, this.dataDir);
+        }
+      } catch (e) { /* 容忍 FK 检查失败 — fallback 到 E_NOT_READY */
+    }
+    try {
+      const out = await this.runtime.orchestrator.start({
+        sessionId,
+        trigger: 'user',
+        ...(typeof text === 'string' ? { history: [{ role: 'user', content: text }] } : {}),
+      } as never);
+      return { ok: true, result: { runId: out.runId, messageId: '' } };
+    } catch (e) {
+      // §M5-08 / §B 后续 PR：orchestrator 真正接通后会删
+      return {
+        ok: false,
+        error: makeError(
+          'E_NOT_READY',
+          `orchestrator.start 抛错：${(e as Error).message ?? String(e)}`,
+          false,
+        ),
+      };
+    }
+  }
+
+  /**
+   * v1.83 修复 §13 — dev sid / 走 mock fallback 时，sessions 表里没这行
+   *   会导致后续 orchestrator.start 的 appendEvent FK 挂。
+   *   这里提前插一行最小可用的 row，CreateSessionInput 必填字段都给兜底：
+   *     projectKey / profileId / workspaceRoot / budget。
+   *
+   * 真实 session 是 M5-08 / §B 后续 PR 通过 session.create handler 插的；
+   *   那一路会让 create() 真接到 DB，避免这层兜底。
+   */
+  private ensureSessionRow(sessionId: SessionId, dataDir: string | undefined): void {
+    let repo:
+      | {
+          getById?: (id: string) => unknown;
+          create?: (input: {
+            id: SessionId;
+            workspaceRoot: string;
+            projectKey: string;
+            profileId: string;
+            budget: unknown;
+            title?: string;
+          }) => unknown;
+        }
+      | undefined;
+    try {
+      repo = (
+        this.runtime as unknown as {
+          sessionRepo?: typeof repo;
+        }
+      )?.sessionRepo;
+    } catch {
+      return;
+    }
+    if (!repo || typeof repo.create !== 'function') return;
+    try {
+      const existing = typeof repo.getById === 'function' ? repo.getById(sessionId) : null;
+      if (existing) return;
+      const wsRoot = dataDir ?? process.cwd();
+      // 兜底 projectKey：workspaceRoot 的稳定 hash（schemas 里有 asProjectKeyId 工具）。
+      //   没有导入工具时退化为去除路径分隔符的字符串 brand（仍走 SQLite 写入）。
+      const projectKey = wsRoot.replace(/[^a-zA-Z0-9_-]/g, '-').slice(0, 64) || 'dev-project';
+      const budget = {
+        inputTokens: 0,
+        outputTokens: 0,
+        costUsd: 0,
+        cachedTokens: 0,
+      };
+      repo.create({
+        id: sessionId,
+        workspaceRoot: wsRoot,
+        projectKey,
+        profileId: 'dev',
+        budget,
+        title: 'dev-dev',
+      });
+    } catch {
+      /* 容忍失败：handler 上层 catch 会兜底返 E_NOT_READY */
+    }
   }
 
   private handleSessionInterrupt(

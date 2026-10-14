@@ -25,6 +25,7 @@ import { wireCheckpointRestoreObserver } from '../ipc/checkpoint-restore-handler
 import { IpcRouter, type IpcRouterHandle } from '../ipc/ipc-router.ts';
 import { webContentsSink } from '../ipc/webcontents-sink.ts';
 import { CrashWatcher, type CrashWatcherPayload } from '../runtime/crash-watcher.ts';
+import { chatAdapter, selectDesktopProvider } from '../runtime/llm-bridge.ts';
 import { bootstrapRuntime, type RuntimeHandle } from '../runtime/runtime-bootstrap.ts';
 import {
   CONTENT_SECURITY_POLICY,
@@ -113,9 +114,14 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
   });
 
   // §11.7：CSP / 阻止 cleartext HTTP
+  //   renderer 在 dev 下走 vite（127.0.0.1:5173 或 localhost:5173）；这两种
+  //   cleartext 必须放行，否则 ERR_BLOCKED_BY_CLIENT（v1.83 反馈）。
+  //   其它 http://... 视为 cleartext 外链，cancel。
   const webRequest = session.defaultSession.webRequest;
+  const isLocalDevCleartext = (url: string): boolean =>
+    url.startsWith('http://localhost') || url.startsWith('http://127.0.0.1');
   webRequest.onBeforeRequest((details, cb) => {
-    if (details.url.startsWith('http://') && !details.url.startsWith('http://localhost')) {
+    if (details.url.startsWith('http://') && !isLocalDevCleartext(details.url)) {
       cb({ cancel: true });
       return;
     }
@@ -123,11 +129,23 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
   });
 
   // 注入 CSP header
+  //   dev 模式（rendererEntry 是 http://）需要放宽给 vite dev server：
+  //     * script-src 'unsafe-inline' / 'unsafe-eval' —— vite HMR 注入 inline script
+  //     * connect-src http://127.0.0.1:5173 ws://127.0.0.1:5173 —— HMR websocket
+  //   prod 模式仍走 §11.7 的严格 CSP（CONTENT_SECURITY_POLICY）。
+  const isDev = opts.rendererEntry.startsWith('http://');
+  const cspHeader = isDev
+    ? "default-src 'self' ipc: http://ipc.localhost; " +
+      "script-src 'self' 'unsafe-inline' 'unsafe-eval'; " +
+      "style-src 'self' 'unsafe-inline'; " +
+      "img-src 'self' data: blob:; " +
+      "connect-src 'self' ipc: http://ipc.localhost ws://127.0.0.1:5173 http://127.0.0.1:5173 ws://localhost:5173 http://localhost:5173"
+    : CONTENT_SECURITY_POLICY;
   webRequest.onHeadersReceived((details, cb) => {
     cb({
       responseHeaders: {
         ...details.responseHeaders,
-        'Content-Security-Policy': [CONTENT_SECURITY_POLICY],
+        'Content-Security-Policy': [cspHeader],
       },
     });
   });
@@ -159,9 +177,19 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
   //   pool 装配在 bootstrapRuntime 内部完成（runtime.pool 字段暴露）；
   //   IpcRouter 注入 pool 后支持多 session attach / subscribe。
   //   Step 2（v1.49+）切 utilityProcess 进程化；本卡在同进程内先把抽象层立稳。
+  //
+  // v1.83 §13 修复：把 LLM provider 装配成 opts.providers.chat；之前 desktop 没传
+  //   → orchestrator.chat 返空流 → run 完成时 completionTokens=0, llmCalls=0（窗口里
+  //   看不到真回声）。现在 selectDesktopProvider 与 CLI selectProvider 共用同一份
+  //   ~/.shanhai/config.json + OPENAI_API_KEY / OPENAI_BASE_URL / OPENAI_MODEL env。
+  const llm = selectDesktopProvider();
+  console.warn(`[shanhai] LLM provider = ${llm.source}`);
   const runtime = await bootstrapRuntime({
     dataDir: opts.dataDir,
     poolMax: 4,
+    providers: {
+      chat: chatAdapter(llm.provider),
+    },
     // §19 M4-10 / ADR-0055：Skill 自动激活 classifier（duck-type；§3.2 DI 透传）
     //   SkillsLoaderRuntime.matchTrigger / activate 都符合 SkillClassifierLike；
     //   kernel 通过 PromptBuilder 跑 classifyAndActivate。
@@ -357,7 +385,15 @@ export async function bootstrapElectronEntry(): Promise<void> {
   // 已确认运行在 Electron 主进程内，此时动态 import 才能取到真实 app 绑定
   const { app } = await import('electron');
   // 通过环境变量 / argv 拿到 renderer 与 preload 路径
-  const rendererEntry = process.env['SHANHAI_RENDERER_URL'] ?? 'http://localhost:5173';
+  // 与 apps/renderer/vite.config.ts 的 server.host 保持一致（127.0.0.1）；
+  //   部分 Windows 上 localhost 解析为 ::1 时连不上 127.0.0.1 的 vite，会 ERR_CONNECTION_REFUSED。
+  // 端口（v1.83+ 端口冲突支持）：
+  //   · SHANHAI_RENDERER_URL（最高优，含 scheme）→ SHANHAI_RENDERER_PORT → 默认 5173
+  const explicitUrl = process.env['SHANHAI_RENDERER_URL'];
+  const explicitPort = Number.parseInt(process.env['SHANHAI_RENDERER_PORT'] ?? '', 10);
+  const port =
+    Number.isFinite(explicitPort) && explicitPort > 0 ? explicitPort : 5173;
+  const rendererEntry = explicitUrl ?? `http://127.0.0.1:${port}`;
   const preloadEntry = process.env['SHANHAI_PRELOAD_ENTRY'] ?? join(process.cwd(), 'preload.js');
 
   try {

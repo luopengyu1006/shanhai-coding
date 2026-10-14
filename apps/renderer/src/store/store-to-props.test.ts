@@ -9,13 +9,14 @@
  */
 
 import type { SessionId } from '@shanhai/contracts';
+import { asSessionId } from '@shanhai/contracts';
 import { describe, expect, it } from 'vitest';
 import type { AppProps } from '../main.tsx';
 import { initialSessionState, type SessionState } from './session-store.ts';
-import { applyStoreToProps, projectTools } from './store-to-props.ts';
+import { applyStoreToProps } from './store-to-props.ts';
 
-const SID_A: SessionId = 'sess_a_00000000000000000000000000000' as SessionId;
-const SID_B: SessionId = 'sess_b_00000000000000000000000000000' as SessionId;
+const SID_A: SessionId = asSessionId('sess_a_00000000000000000000000000000');
+const SID_B: SessionId = asSessionId('sess_b_00000000000000000000000000000');
 
 function makeBaseProps(): AppProps {
   return {
@@ -89,21 +90,22 @@ describe('applyStoreToProps — sessions / activeSessionId 覆盖', () => {
 });
 
 describe('applyStoreToProps — messages / messagesBySession', () => {
-  it('store.messagesBySession → 投影到 AppProps 形态（保留 streaming）', () => {
+  it('store.messagesBySession → 投影到 AppProps 形态（v1.83：仅 user/system）', () => {
     const base = makeBaseProps();
     const store = makeStore({
       messagesBySession: {
         [SID_A]: [
-          { id: 'm1', role: 'assistant', text: 'partial', timestamp: 't1', streaming: true },
+          { id: 'm1', role: 'user', text: 'partial', timestamp: 't1' },
           { id: 'm2', role: 'user', text: 'hello', timestamp: 't2' },
+          { id: 'm3', role: 'system', text: 'sys note', timestamp: 't3' },
         ],
       },
     });
     const merged = applyStoreToProps(base, store);
     expect(merged.messagesBySession).toBeDefined();
-    expect(merged.messagesBySession?.[SID_A]?.length).toBe(2);
-    expect(merged.messagesBySession?.[SID_A]?.[0]?.streaming).toBe(true);
-    expect(merged.messagesBySession?.[SID_A]?.[1]?.streaming).toBeUndefined();
+    expect(merged.messagesBySession?.[SID_A]?.length).toBe(3);
+    expect(merged.messagesBySession?.[SID_A]?.[0]?.text).toBe('partial');
+    expect(merged.messagesBySession?.[SID_A]?.[2]?.role).toBe('system');
   });
 
   it('store.activeSessionId 切片的 messages 投影到 merged.messages', () => {
@@ -111,8 +113,8 @@ describe('applyStoreToProps — messages / messagesBySession', () => {
     const store = makeStore({
       activeSessionId: SID_A,
       messagesBySession: {
-        [SID_A]: [{ id: 'm1', role: 'assistant', text: 'A', timestamp: 't1' }],
-        [SID_B]: [{ id: 'm2', role: 'assistant', text: 'B', timestamp: 't2' }],
+        [SID_A]: [{ id: 'm1', role: 'user', text: 'A', timestamp: 't1' }],
+        [SID_B]: [{ id: 'm2', role: 'user', text: 'B', timestamp: 't2' }],
       },
     });
     const merged = applyStoreToProps(base, store);
@@ -125,26 +127,36 @@ describe('applyStoreToProps — messages / messagesBySession', () => {
     const base = makeBaseProps();
     const store = makeStore({
       activeSessionId: null,
-      messagesBySession: { [SID_A]: [{ id: 'm1', role: 'assistant', text: 'X', timestamp: 't1' }] },
+      messagesBySession: { [SID_A]: [{ id: 'm1', role: 'user', text: 'X', timestamp: 't1' }] },
     });
     const merged = applyStoreToProps(base, store);
     expect(merged.messages[0]?.id).toBe('m-seed');
   });
 });
 
-describe('applyStoreToProps — tools / busy / dashboard', () => {
-  it('store.toolsBySession[activeSessionId] 切到 merged.tools', () => {
+describe('applyStoreToProps — runs / busy / dashboard', () => {
+  it('store.runsBySession[activeSessionId] 切到 merged.runsBySession', () => {
     const base = makeBaseProps();
     const store = makeStore({
       activeSessionId: SID_A,
-      toolsBySession: {
-        [SID_A]: [{ name: 'read_file', argsSummary: '{}', status: 'running', isError: false }],
+      runsBySession: {
+        [SID_A]: [
+          {
+            runId: 'r1' as never,
+            sessionId: SID_A,
+            text: 'hello',
+            reasoning: '',
+            streaming: false,
+            status: 'completed' as const,
+            toolCalls: [],
+            startedAt: '2026-10-13T10:00:00.000Z' as never,
+          },
+        ],
       },
     });
     const merged = applyStoreToProps(base, store);
-    expect(merged.tools.length).toBe(1);
-    expect(merged.tools[0]?.name).toBe('read_file');
-    expect(merged.tools[0]?.status).toBe('running');
+    expect(merged.runsBySession?.[SID_A]?.length).toBe(1);
+    expect(merged.runsBySession?.[SID_A]?.[0]?.text).toBe('hello');
   });
 
   it('store.busy=true → merged.busy=true（覆盖 base）', () => {
@@ -211,29 +223,39 @@ describe('applyStoreToProps — 不可变', () => {
   });
 });
 
-describe('projectTools', () => {
-  it('把 StoreTool[] 投影到 AppProps.tools 形态', () => {
-    const list = [
-      {
-        name: 'read_file',
-        argsSummary: '{}',
-        status: 'succeeded' as const,
-        durationMs: 5,
-        isError: false,
+describe('applyStoreToProps — runs 投影结构', () => {
+  it('RunRecord → AppProps.runsBySession 字段等价', () => {
+    const base = makeBaseProps();
+    const store = makeStore({
+      activeSessionId: SID_A,
+      runsBySession: {
+        [SID_A]: [
+          {
+            runId: 'r2' as never,
+            sessionId: SID_A,
+            text: 'streamed',
+            reasoning: 'thinking',
+            streaming: true,
+            status: 'running' as const,
+            toolCalls: [
+              {
+                toolCallId: 'tc1' as never,
+                name: 'shell',
+                argsSummary: '{}',
+                status: 'running' as const,
+                isError: false,
+                startedAt: '2026-10-13T10:00:00.000Z' as never,
+              },
+            ],
+            startedAt: '2026-10-13T10:00:00.000Z' as never,
+          },
+        ],
       },
-      {
-        name: 'shell',
-        argsSummary: '{}',
-        status: 'failed' as const,
-        isError: true,
-        resultPreview: 'err',
-      },
-    ];
-    const projected = projectTools(list);
-    expect(projected.length).toBe(2);
-    expect(projected[0]?.durationMs).toBe(5);
-    expect(projected[0]?.resultPreview).toBeUndefined();
-    expect(projected[1]?.resultPreview).toBe('err');
-    expect(projected[1]?.durationMs).toBeUndefined();
+    });
+    const merged = applyStoreToProps(base, store);
+    expect(merged.runsBySession?.[SID_A]?.[0]?.text).toBe('streamed');
+    expect(merged.runsBySession?.[SID_A]?.[0]?.reasoning).toBe('thinking');
+    expect(merged.runsBySession?.[SID_A]?.[0]?.toolCalls.length).toBe(1);
+    expect(merged.runsBySession?.[SID_A]?.[0]?.toolCalls[0]?.name).toBe('shell');
   });
 });
