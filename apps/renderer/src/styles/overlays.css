@@ -1,0 +1,547 @@
+/* ============================================================================
+ * overlays.css — 任务抽屉 / 设置弹窗 · 烛照篇
+ *
+ * v1.83+ 阶段 C：左栏 5 tab → 单会话栏 + 任务抽屉 + 设置弹窗。
+ *   - .zh-drawer-root/.zh-drawer-*       任务抽屉
+ *   - .zh-settings-dialog/.zh-settings-* 设置弹窗（MCP / 权限 / Skills 三 tab）
+ *   - .zh-topbar-tools/.zh-topbar-tool-btn  顶栏触发按钮
+ *   - .zh-session-with-history/.zh-session-section-*  合并后的会话栏段头
+ *
+ * 与 motifs.css / panels.css 同源；所有颜色 / 间距 / 圆角 引用 tokens.css。
+ * ========================================================================== */
+
+/* ─── 顶栏工具按钮（任务 / 设置） ────────────────────────────── */
+.zh-topbar-tools {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: 8px;
+  padding: 2px;
+  background: var(--zh-bg-inset);
+  border: 1px solid var(--zh-ink-dim);
+  border-radius: var(--zh-r-1);
+  box-shadow:
+    inset 0 1px 0 rgba(176, 138, 85, 0.06),
+    var(--zh-shadow-1);
+}
+
+.zh-topbar-tool-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  font-family: var(--zh-font-serif);
+  font-size: 11px;
+  letter-spacing: 0.18em;
+  color: var(--zh-ink-soft);
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 3px;
+  cursor: pointer;
+  transition:
+    background var(--zh-motion-fast) var(--zh-ease),
+    color var(--zh-motion-fast) var(--zh-ease);
+}
+
+.zh-topbar-tool-btn:hover:not([data-active="true"]) {
+  background: var(--zh-bg-overlay);
+  color: var(--zh-ink);
+}
+
+.zh-topbar-tool-btn[data-active="true"] {
+  background: radial-gradient(
+    120% 120% at 30% 20%,
+    var(--zh-vermilion-strong),
+    var(--zh-vermilion) 60%,
+    var(--zh-vermilion-deep)
+  );
+  color: #fff5e8;
+  border-color: var(--zh-vermilion-deep);
+  text-shadow: 0 1px 0 rgba(0, 0, 0, 0.35);
+  box-shadow:
+    0 2px 8px rgba(226, 59, 43, 0.4),
+    inset 0 1px 0 rgba(255, 220, 200, 0.3);
+}
+
+.zh-tool-glyph {
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.zh-tool-label {
+  font-size: 11px;
+}
+
+@media (max-width: 900px) {
+  .zh-tool-label {
+    display: none;
+  }
+}
+
+/* ─── 合并后的左栏：活跃 + 历史 ────────────────────────────── */
+.zh-session-with-history {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.zh-session-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 12px 6px;
+  position: sticky;
+  top: 0;
+  background: linear-gradient(180deg, var(--zh-bg-canvas) 70%, transparent);
+  z-index: 1;
+}
+
+.zh-session-section-title {
+  font-family: var(--zh-font-serif);
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.32em;
+  color: var(--zh-ink-soft);
+  text-transform: uppercase;
+}
+
+.zh-session-section-create {
+  font-family: var(--zh-font-serif);
+  font-size: 11px;
+  letter-spacing: 0.18em;
+  color: var(--zh-vermilion);
+  background: transparent;
+  border: 1px solid rgba(226, 59, 43, 0.32);
+  border-radius: 3px;
+  padding: 2px 8px;
+  cursor: pointer;
+  transition: all var(--zh-motion-fast) var(--zh-ease);
+}
+
+.zh-session-section-create:hover {
+  background: var(--zh-vermilion-soft);
+  color: var(--zh-vermilion-strong);
+  border-color: var(--zh-vermilion);
+}
+
+.zh-session-section-toggle {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  background: transparent;
+  border: none;
+  cursor: pointer;
+  padding: 0;
+  color: inherit;
+}
+
+.zh-session-section-chevron {
+  font-size: 10px;
+  color: var(--zh-ink-mute);
+  margin-left: 6px;
+}
+
+.zh-session-section-empty {
+  padding: 8px 12px 16px;
+  font-size: 11px;
+  color: var(--zh-ink-mute);
+  font-style: italic;
+  font-family: var(--zh-font-serif);
+}
+
+.zh-session-history-wrap {
+  /* 历史上限：避免 216px 宽下拉超长，限高走自身滚动 */
+  max-height: 50vh;
+  overflow-y: auto;
+  padding-bottom: 8px;
+}
+
+/* 紧凑模式：左栏窄到 52px 时只保留活跃段，历史段强制折叠（density 已传 defaultOpen=false） */
+:where(:root[data-density="compact"], :root[data-density="narrow"]) .zh-session-history-wrap {
+  max-height: 40vh;
+}
+
+/* ─── 任务抽屉 ─────────────────────────────────────────── */
+.zh-drawer-root {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: var(--zh-z-overlay);
+}
+
+.zh-drawer-root[data-open="true"] {
+  pointer-events: auto;
+}
+
+.zh-drawer-backdrop {
+  position: absolute;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.5);
+  backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
+  opacity: 0;
+  transition: opacity var(--zh-motion-medium) var(--zh-ease);
+  pointer-events: none;
+  /* 重置 <button> 默认样式（无边框、无 padding、全屏覆盖） */
+  border: none;
+  padding: 0;
+  margin: 0;
+  cursor: pointer;
+  color: transparent;
+  font-size: 0;
+}
+
+.zh-drawer-root[data-open="true"] .zh-drawer-backdrop {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.zh-drawer {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 380px;
+  max-width: 92vw;
+  background: var(--zh-bg-canvas);
+  border-right: 1px solid var(--zh-ink-dim);
+  box-shadow:
+    var(--zh-shadow-3),
+    inset -1px 0 0 rgba(176, 138, 85, 0.12);
+  display: flex;
+  flex-direction: column;
+  transition: transform var(--zh-motion-medium) var(--zh-ease);
+  /* 关闭态：藏在屏外左侧；打开态：归位 */
+  transform: translateX(-100%);
+  /* 顶部装饰：与 sidebar 顶部一致的雷纹 */
+  pointer-events: auto;
+}
+
+.zh-drawer-root[data-open="true"] .zh-drawer {
+  transform: translateX(0);
+}
+
+/* 任务抽屉：默认从左侧滑入（不挡左栏，避免双 sidebar 视觉冲突）。
+   若未来要右侧抽屉，再加 .zh-drawer--right 即可。 */
+.zh-drawer::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 6px;
+  background-image: var(--zh-pattern-leiwen);
+  background-repeat: repeat-x;
+  background-position: top left;
+  opacity: 0.5;
+  pointer-events: none;
+  z-index: 1;
+}
+
+.zh-drawer-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 18px 18px 12px;
+  border-bottom: 1px solid var(--zh-ink-dim);
+  flex-shrink: 0;
+}
+
+.zh-drawer-title {
+  font-family: var(--zh-font-serif);
+  font-size: 14px;
+  font-weight: 500;
+  letter-spacing: 0.32em;
+  color: var(--zh-vermilion);
+  text-shadow: 0 0 12px var(--zh-vermilion-glow);
+  margin: 0;
+}
+
+.zh-drawer-close {
+  width: 28px;
+  height: 28px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 18px;
+  color: var(--zh-ink-soft);
+  background: transparent;
+  border: 1px solid var(--zh-ink-dim);
+  border-radius: 50%;
+  cursor: pointer;
+  transition: all var(--zh-motion-fast) var(--zh-ease);
+}
+
+.zh-drawer-close:hover {
+  color: var(--zh-vermilion);
+  border-color: var(--zh-vermilion);
+  background: var(--zh-vermilion-tint);
+}
+
+.zh-drawer-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 12px 16px 24px;
+}
+
+.zh-drawer-empty {
+  padding: 24px 12px;
+  text-align: center;
+  color: var(--zh-ink-mute);
+  font-size: 12px;
+  font-style: italic;
+  font-family: var(--zh-font-serif);
+  letter-spacing: 0.1em;
+}
+
+/* 抽屉打开时，主区左移避免遮挡（左栏可见 + 抽屉可见时） */
+.zh-app[data-task-drawer="open"][data-left-sidebar="visible"] .zh-main {
+  padding-left: 380px;
+  transition: padding-left var(--zh-motion-medium) var(--zh-ease);
+}
+
+/* ─── 设置弹窗 ─────────────────────────────────────────── */
+.zh-settings-dialog {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: var(--zh-z-dialog);
+}
+
+.zh-settings-dialog[data-open="true"] {
+  pointer-events: auto;
+}
+
+.zh-settings-backdrop {
+  position: absolute;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.78);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  opacity: 0;
+  transition: opacity var(--zh-motion-medium) var(--zh-ease);
+  pointer-events: none;
+  /* 重置 <button> 默认样式（无边框、无 padding、全屏覆盖） */
+  border: none;
+  padding: 0;
+  margin: 0;
+  cursor: pointer;
+  color: transparent;
+  font-size: 0;
+}
+
+.zh-settings-dialog[data-open="true"] .zh-settings-backdrop {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.zh-settings-card {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%) scale(0.98);
+  width: 720px;
+  max-width: 96vw;
+  max-height: 86vh;
+  background: var(--zh-bg-elevated);
+  border: 1px solid var(--zh-ink-dim);
+  border-radius: var(--zh-r-3);
+  box-shadow:
+    var(--zh-shadow-3),
+    inset 0 1px 0 rgba(176, 138, 85, 0.18);
+  display: flex;
+  flex-direction: column;
+  opacity: 0;
+  transition:
+    transform var(--zh-motion-medium) var(--zh-ease),
+    opacity var(--zh-motion-medium) var(--zh-ease);
+  pointer-events: none;
+}
+
+.zh-settings-dialog[data-open="true"] .zh-settings-card {
+  transform: translate(-50%, -50%) scale(1);
+  opacity: 1;
+  pointer-events: auto;
+}
+
+/* 顶部铜金亮线 + 烛瞳辉光（与 permission dialog 同型） */
+.zh-settings-card::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 12px;
+  right: 12px;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, var(--zh-bronze) 20%, var(--zh-bronze-strong) 50%, var(--zh-bronze) 80%, transparent);
+  opacity: 0.8;
+  pointer-events: none;
+}
+
+.zh-settings-card::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: -40px;
+  width: 320px;
+  height: 80px;
+  transform: translateX(-50%);
+  background: radial-gradient(ellipse 50% 100% at 50% 100%, rgba(226, 59, 43, 0.3), transparent 70%);
+  pointer-events: none;
+}
+
+.zh-settings-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 18px 24px 14px;
+  border-bottom: 1px solid var(--zh-ink-dim);
+  flex-shrink: 0;
+}
+
+.zh-settings-title {
+  font-family: var(--zh-font-serif);
+  font-size: 17px;
+  font-weight: 500;
+  letter-spacing: 0.18em;
+  color: var(--zh-vermilion);
+  text-shadow: 0 0 12px var(--zh-vermilion-glow);
+  margin: 0;
+}
+
+.zh-settings-close {
+  width: 32px;
+  height: 32px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 20px;
+  color: var(--zh-ink-soft);
+  background: transparent;
+  border: 1px solid var(--zh-ink-dim);
+  border-radius: 50%;
+  cursor: pointer;
+  transition: all var(--zh-motion-fast) var(--zh-ease);
+}
+
+.zh-settings-close:hover {
+  color: var(--zh-vermilion);
+  border-color: var(--zh-vermilion);
+  background: var(--zh-vermilion-tint);
+}
+
+/* tab 栏：左对齐，篆刻芯片风格 */
+.zh-settings-tabs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 10px 24px 8px;
+  border-bottom: 1px solid var(--zh-ink-dim);
+  flex-shrink: 0;
+}
+
+.zh-settings-tab {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 8px 16px;
+  font-family: var(--zh-font-serif);
+  background: transparent;
+  border: 1px solid var(--zh-ink-dim);
+  border-radius: 3px;
+  color: var(--zh-ink-soft);
+  cursor: pointer;
+  transition: all var(--zh-motion-fast) var(--zh-ease);
+}
+
+.zh-settings-tab:hover:not([data-active="true"]) {
+  background: var(--zh-bg-overlay);
+  color: var(--zh-ink);
+  border-color: var(--zh-ink-mute);
+}
+
+.zh-settings-tab[data-active="true"] {
+  background: radial-gradient(
+    120% 120% at 30% 20%,
+    var(--zh-vermilion-strong),
+    var(--zh-vermilion) 60%,
+    var(--zh-vermilion-deep)
+  );
+  color: #fff5e8;
+  border-color: var(--zh-vermilion-deep);
+  text-shadow: 0 1px 0 rgba(0, 0, 0, 0.35);
+  box-shadow:
+    0 2px 8px rgba(226, 59, 43, 0.4),
+    inset 0 1px 0 rgba(255, 220, 200, 0.3);
+}
+
+.zh-settings-tab-label {
+  font-size: 13px;
+  font-weight: 500;
+  letter-spacing: 0.18em;
+}
+
+.zh-settings-tab-sub {
+  font-size: 10px;
+  letter-spacing: 0.32em;
+  opacity: 0.7;
+  text-transform: uppercase;
+}
+
+.zh-settings-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 16px 24px 24px;
+}
+
+.zh-settings-pane {
+  animation: zh-pane-in 220ms var(--zh-ease) both;
+}
+
+@keyframes zh-pane-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.zh-settings-empty {
+  padding: 36px 12px;
+  text-align: center;
+  color: var(--zh-ink-mute);
+  font-size: 12px;
+  font-style: italic;
+  font-family: var(--zh-font-serif);
+  letter-spacing: 0.1em;
+}
+
+/* 抽屉/弹窗减少动效：尊重 prefers-reduced-motion */
+@media (prefers-reduced-motion: reduce) {
+  .zh-drawer,
+  .zh-drawer-backdrop,
+  .zh-settings-card,
+  .zh-settings-backdrop {
+    transition: none;
+  }
+}
+
+/* 窄屏：抽屉全宽 + 设置弹窗基本满屏 */
+@media (max-width: 640px) {
+  .zh-drawer {
+    width: 100vw;
+    max-width: 100vw;
+  }
+  .zh-settings-card {
+    width: 100vw;
+    height: 100vh;
+    max-width: 100vw;
+    max-height: 100vh;
+    border-radius: 0;
+  }
+}

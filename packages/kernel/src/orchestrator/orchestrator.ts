@@ -868,24 +868,44 @@ export class Orchestrator {
   }
 
   // J-2 / ADR-0033 · L2.3：顺序不变量校验。
-  //   真 LLM（OpenAI / Anthropic）硬要求：每条 role:'tool' 必须有触发的
-  //   assistant(tool_calls) 且 tool_call_id 一一对应。我们用 push-time 检查
-  //   不变量比事后 provider 报 400 更友好，但本卡范围聚焦 L2.1 / L2.2，
-  //   后续 L2.5「工具失败反馈」再补。push-time 校验暂只检查 push role:'tool'
-  //   时 log 末尾必须是 assistant(tool_calls)（避免悬空 tool 消息）。
+  //   真 LLM（OpenAI / Anthropic）硬要求：每条 role:'tool' 必须由一条
+  //   assistant(tool_calls) 触发，且 toolCallId 与该 assistant.toolCalls 一一对应。
+  //   同一条 assistant 可触发多条 tool_call（并行调用场景：一条 assistant(tool_calls)
+  //   后连续多条 role:'tool' 消息均合法）。我们用 push-time 检查不变量，比事后
+  //   provider 报 400 更友好；后续 L2.5「工具失败反馈」在此基础上扩展。
+  //   校验逻辑：从 log 末尾向前回溯，找到最近的 assistant(tool_calls)，
+  //   校验 next.toolCallId ∈ 该 assistant.toolCalls。
   private assertInvariantBeforePush(log: ReadonlyArray<LlmMessage>, next: LlmMessage): void {
     if (next.role !== 'tool') return;
-    const last = log[log.length - 1];
-    if (!last) {
+    if (!next.toolCallId) {
       throw new Error(
-        'messageLog invariant violated: cannot push role:tool as first message — ' +
-          'role:tool must follow an assistant(tool_calls) message',
+        'messageLog invariant violated: role:tool message is missing toolCallId — ' +
+          'every tool result must reference the assistant tool_call that triggered it',
       );
     }
-    if (last.role !== 'assistant' || !last.toolCalls || last.toolCalls.length === 0) {
+    // 从末尾向前回溯最近的 assistant(tool_calls) 消息
+    let trigger: LlmMessage | undefined;
+    for (let i = log.length - 1; i >= 0; i -= 1) {
+      const m = log[i];
+      if (!m) continue;
+      if (m.role === 'assistant' && m.toolCalls && m.toolCalls.length > 0) {
+        trigger = m;
+        break;
+      }
+    }
+    if (!trigger || !trigger.toolCalls) {
       throw new Error(
-        'messageLog invariant violated: role:tool must immediately follow an assistant(tool_calls) message; ' +
-          `got last.role=${last.role}`,
+        'messageLog invariant violated: role:tool must be triggered by a preceding assistant(tool_calls) message; ' +
+          `got last.role=${log[log.length - 1]?.role ?? 'undefined'}`,
+      );
+    }
+    const matched = trigger.toolCalls.some((c) => c.id === next.toolCallId);
+    if (!matched) {
+      throw new Error(
+        'messageLog invariant violated: role:tool.toolCallId does not match any preceding assistant(tool_calls).id; ' +
+          `toolCallId=${next.toolCallId}, triggerAssistantToolCallIds=[${trigger.toolCalls
+            .map((c) => c.id)
+            .join(',')}]`,
       );
     }
   }

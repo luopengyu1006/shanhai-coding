@@ -160,14 +160,20 @@
   align-items: center;
   gap: 6px;
   padding: 4px 10px;
-  font-family: var(--zh-font-serif);
-  font-size: 11px;
-  letter-spacing: 0.18em;
+  /* 用 sans-serif：11px 中文小字号下宋体笔画偏细、衬线对不齐，
+   * 黑体（思源黑体 / 苹方）字形更稳、像素对齐更干净 */
+  font-family: var(--zh-font-sans);
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0.12em;
   color: var(--zh-ink-soft);
   background: transparent;
   border: 1px solid transparent;
   border-radius: 3px;
   cursor: pointer;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
   transition:
     background var(--zh-motion-fast) var(--zh-ease),
     color var(--zh-motion-fast) var(--zh-ease);
@@ -194,12 +200,12 @@
 }
 
 .zh-view-glyph {
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 600;
 }
 
 .zh-view-label {
-  font-size: 11px;
+  font-size: 12px;
 }
 
 @media (max-width: 900px) {
@@ -242,25 +248,6 @@
   transition: grid-template-columns var(--zh-motion-medium) var(--zh-ease);
 }
 
-/* v1.83+：用户通过顶部 zh-view-toggle 折叠 sidebar 时，主区列宽动态调整 */
-.zh-app[data-left-sidebar="hidden"] .zh-main {
-  grid-template-columns: 0 minmax(0, 1fr) var(--zh-col-right, 260px);
-}
-
-.zh-app[data-right-sidebar="hidden"] .zh-main {
-  grid-template-columns: var(--zh-col-left, 216px) minmax(0, 1fr) 0;
-}
-
-.zh-app[data-left-sidebar="hidden"][data-right-sidebar="hidden"] .zh-main {
-  grid-template-columns: 0 minmax(0, 1fr) 0;
-}
-
-/* 用户折叠某 sidebar 时，对应元素彻底消失（不留白） */
-.zh-app[data-left-sidebar="hidden"] .zh-sidebar--left,
-.zh-app[data-right-sidebar="hidden"] .zh-sidebar--right {
-  display: none;
-}
-
 /* 断点：cozy（≥1024 且 <1280）—— 左栏折叠 */
 @media (max-width: 1279px) and (min-width: 1024px) {
   .zh-main {
@@ -269,11 +256,9 @@
       minmax(0, 1fr)
       var(--zh-col-right, 260px);
   }
-  .zh-app[data-left-sidebar="hidden"] .zh-main {
-    grid-template-columns: 0 minmax(0, 1fr) var(--zh-col-right, 260px);
-  }
-  .zh-app[data-right-sidebar="hidden"] .zh-main {
-    grid-template-columns: var(--zh-col-collapsed, 52px) minmax(0, 1fr) 0;
+  .zh-sidebar-head .zh-sidebar-title,
+  .zh-sidebar-head .zh-primary {
+    display: none;
   }
 }
 
@@ -289,10 +274,6 @@
   .zh-sidebar-head .zh-primary {
     display: none;
   }
-  .zh-app[data-left-sidebar="hidden"] .zh-main,
-  .zh-app[data-right-sidebar="hidden"] .zh-main {
-    grid-template-columns: var(--zh-col-collapsed, 52px) minmax(0, 1fr) 0;
-  }
 }
 
 /* 断点：narrow（<768）—— 左/右隐藏 */
@@ -306,25 +287,55 @@
   }
 }
 
-/* data-density 显式覆盖 */
-:root[data-density="wide"] .zh-main {
+/* data-density 显式覆盖 —— 用 :where() 把 specificity 压到 0,1,0，
+ * 让下面的「用户折叠 sidebar」规则（specificity 0,3,0）无条件胜出。
+ * 这样仅言/含卷/全栏不论屏幕宽度都能正确换列宽。 */
+:where(:root[data-density="wide"]) .zh-main {
   grid-template-columns: var(--zh-col-left, 216px) minmax(0, 1fr) var(--zh-col-right, 260px);
 }
-:root[data-density="cozy"] .zh-main {
+:where(:root[data-density="cozy"]) .zh-main {
   grid-template-columns: var(--zh-col-collapsed, 52px) minmax(0, 1fr) var(--zh-col-right, 260px);
 }
-:root[data-density="compact"] .zh-main {
+:where(:root[data-density="compact"]) .zh-main {
   grid-template-columns: var(--zh-col-collapsed, 52px) minmax(0, 1fr) var(--zh-col-collapsed, 52px);
 }
-:root[data-density="compact"] .zh-sidebar-head .zh-sidebar-title,
-:root[data-density="compact"] .zh-sidebar-head .zh-primary {
+:where(:root[data-density="compact"]) .zh-sidebar-head .zh-sidebar-title,
+:where(:root[data-density="compact"]) .zh-sidebar-head .zh-primary {
   display: none;
 }
-:root[data-density="narrow"] .zh-main {
+:where(:root[data-density="narrow"]) .zh-main {
   grid-template-columns: minmax(0, 1fr);
 }
-:root[data-density="narrow"] .zh-sidebar--left,
-:root[data-density="narrow"] .zh-sidebar--right {
+:where(:root[data-density="narrow"]) .zh-sidebar--left,
+:where(:root[data-density="narrow"]) .zh-sidebar--right {
+  display: none;
+}
+
+/* v1.83+：用户通过顶部 zh-view-toggle 折叠 sidebar（specificity 0,3,0，必胜出）。
+ *
+ * 三种状态：
+ *   - 全栏 (两边均 visible)：沿用 density 规则，216/1fr/260 三栏
+ *   - 含卷 (仅右 hidden)：`216px 1fr 0`，
+ *     两个 grid item（左栏 + 中栏）依次落到 col 1 / col 2，不会有空 col
+ *   - 仅言 (两边均 hidden)：`.zh-main` 里只剩 1 个 grid item（中栏），按
+ *     grid auto-placement 会被放到 col 1。若此时仍是 3 列（`0 1fr 0`），
+ *     中栏会落到 0px 宽的 col 1，视觉上就是「内容挤在最左边」。
+ *     → 因此仅言状态直接退化为单列 `minmax(0, 1fr)`，中栏一个 item 自然
+ *     填满整行，从根上避开 auto-placement 行为。
+ */
+.zh-app[data-left-sidebar="hidden"][data-right-sidebar="hidden"] .zh-main {
+  grid-template-columns: minmax(0, 1fr);
+}
+.zh-app[data-left-sidebar="hidden"] .zh-main {
+  grid-template-columns: 0 minmax(0, 1fr) var(--zh-col-right, 260px);
+}
+.zh-app[data-right-sidebar="hidden"] .zh-main {
+  grid-template-columns: var(--zh-col-left, 216px) minmax(0, 1fr) 0;
+}
+
+/* 用户折叠某 sidebar 时，对应元素彻底消失（不留白） */
+.zh-app[data-left-sidebar="hidden"] .zh-sidebar--left,
+.zh-app[data-right-sidebar="hidden"] .zh-sidebar--right {
   display: none;
 }
 

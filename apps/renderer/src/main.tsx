@@ -9,43 +9,30 @@ import {
   Dashboard,
   InputBox,
   PermissionDialog,
-  SessionList,
   UncommittedSnapshotBanner,
   YoloPanel,
 } from './app/layout.tsx';
+import type {
+  McpServerListEntryView,
+  McpToolView,
+  McpTransport,
+} from './app/mcp-settings-panel.tsx';
+import type { PermissionRuleView, PermissionScope } from './app/permission-rules.tsx';
+import type {
+  SessionHistoryItemView,
+  SessionHistorySearchResultView,
+} from './app/session-history.tsx';
+import type { SkillCatalogView, SkillsOriginFilter } from './app/skills-catalog.tsx';
+import type { ScheduledTaskView, TaskKind, TaskRunView } from './app/task-panel.tsx';
+import { type SpanDetailView, type SpanView, TracePanel } from './app/trace.tsx';
 import {
   RunBubble,
-  UserMessageBubble,
   type RunToolCallLite,
+  UserMessageBubble,
 } from './components/chat/ChatMessage.tsx';
-import {
-  type McpServerListEntryView,
-  McpSettingsPanel,
-  type McpToolView,
-  type McpTransport,
-} from './app/mcp-settings-panel.tsx';
-import {
-  PermissionRulesPanel,
-  type PermissionRuleView,
-  type PermissionScope,
-} from './app/permission-rules.tsx';
-import {
-  type SessionHistoryItemView,
-  SessionHistoryPanel,
-  type SessionHistorySearchResultView,
-} from './app/session-history.tsx';
-import {
-  type SkillCatalogView,
-  SkillsCatalogPanel,
-  type SkillsOriginFilter,
-} from './app/skills-catalog.tsx';
-import {
-  type ScheduledTaskView,
-  type TaskKind,
-  TaskPanel,
-  type TaskRunView,
-} from './app/task-panel.tsx';
-import { type SpanDetailView, type SpanView, TracePanel } from './app/trace.tsx';
+import { SettingsDialog, type SettingsTab } from './components/overlays/SettingsDialog.tsx';
+import { TaskDrawer } from './components/overlays/TaskDrawer.tsx';
+import { SessionWithHistory } from './components/session/SessionWithHistory.tsx';
 import { useMcpSettingsPanelProps } from './hooks/panels/use-mcp-settings-panel-props.ts';
 import { usePermissionRulesPanelProps } from './hooks/panels/use-permission-rules-panel-props.ts';
 import { useSessionHistoryPanelProps } from './hooks/panels/use-session-history-panel-props.ts';
@@ -113,7 +100,14 @@ export interface AppProps {
     string,
     Array<{
       runId: string;
-      status: 'running' | 'completed' | 'failed' | 'aborted' | 'interrupted' | 'budget_exceeded' | 'awaiting_user';
+      status:
+        | 'running'
+        | 'completed'
+        | 'failed'
+        | 'aborted'
+        | 'interrupted'
+        | 'budget_exceeded'
+        | 'awaiting_user';
       streaming: boolean;
       text: string;
       reasoning: string;
@@ -475,23 +469,32 @@ function buildConsentDialogNode(props: AppProps): ReactNode {
 }
 
 // §19 M5-19 v2 / v1.82 续卡：左 sidebar 用 tab 切换（避免一屏堆十几个 panel）
+//   v1.83+ 阶段 C：左栏合并为"活跃 + 历史"两段，任务走顶栏抽屉，
+//   MCP/权限/Skills 合并为设置弹窗 —— 5 tab 移除。
 //   「山海烛龙」主题：玄黑夜息 + 朱砂赤瞳 + 思源宋体 + 3 栏布局
-type LeftTab = 'session' | 'task' | 'permission' | 'history' | 'mcp';
 
 function ZhTopbar({
   activeSessionId,
   channelStatus,
   leftVisible,
   rightVisible,
+  taskDrawerOpen,
+  settingsOpen,
   onToggleLeft,
   onToggleRight,
+  onOpenTaskDrawer,
+  onOpenSettings,
 }: {
   activeSessionId: string | null;
   channelStatus: ChannelStatus | null;
   leftVisible: boolean;
   rightVisible: boolean;
+  taskDrawerOpen: boolean;
+  settingsOpen: boolean;
   onToggleLeft(): void;
   onToggleRight(): void;
+  onOpenTaskDrawer(): void;
+  onOpenSettings(): void;
 }): ReactNode {
   return (
     <header className="zh-topbar">
@@ -560,6 +563,40 @@ function ZhTopbar({
         </button>
       </nav>
 
+      {/* v1.83+ 阶段 C：任务抽屉触发按钮 + 设置弹窗触发按钮（顶栏常驻） */}
+      <nav className="zh-topbar-tools" aria-label="工具入口">
+        <button
+          type="button"
+          className="zh-topbar-tool-btn"
+          data-tool="task"
+          data-active={taskDrawerOpen ? 'true' : 'false'}
+          aria-pressed={taskDrawerOpen}
+          onClick={onOpenTaskDrawer}
+          data-testid="zh-topbar-tool-task"
+          title="任务 · 定时 / 队列"
+        >
+          <span className="zh-tool-glyph" aria-hidden="true">
+            历
+          </span>
+          <span className="zh-tool-label">任务</span>
+        </button>
+        <button
+          type="button"
+          className="zh-topbar-tool-btn"
+          data-tool="settings"
+          data-active={settingsOpen ? 'true' : 'false'}
+          aria-pressed={settingsOpen}
+          onClick={onOpenSettings}
+          data-testid="zh-topbar-tool-settings"
+          title="设置 · MCP / 权限 / Skills"
+        >
+          <span className="zh-tool-glyph" aria-hidden="true">
+            司
+          </span>
+          <span className="zh-tool-label">设置</span>
+        </button>
+      </nav>
+
       <div className="zh-topbar-spacer" />
       <div className="zh-topbar-meta">
         <ChannelStatusBar status={channelStatus} />
@@ -573,69 +610,26 @@ function ZhTopbar({
 
 function ZhLeftSidebar(props: {
   activeSessionId: string | null;
-  sessionListProps: ReactNode;
-  taskPanelProps: ReturnType<typeof useTaskPanelProps>;
-  permissionPanelProps: ReturnType<typeof usePermissionRulesPanelProps>;
+  sessions: AppProps['sessions'];
+  onSelectSession(id: string): void;
+  onCreateSession(): void;
   historyPanelProps: ReturnType<typeof useSessionHistoryPanelProps>;
-  mcpSettingsPanelProps: ReturnType<typeof useMcpSettingsPanelProps>;
+  density?: 'wide' | 'compact' | 'narrow';
 }): ReactNode {
-  const [leftTab, setLeftTab] = useState<LeftTab>('session');
-  const tab = leftTab;
-  const tabs: Array<{ key: LeftTab; label: string }> = [
-    { key: 'session', label: '会话' },
-    { key: 'task', label: '任务' },
-    { key: 'permission', label: '权限' },
-    { key: 'history', label: '历史' },
-    { key: 'mcp', label: 'MCP' },
-  ];
-  // [§19 M5-19 v2] 所有 panel 都挂载在 DOM,非 active tab 用 display:none
-  //   隐藏。保留 panel 状态/IPC 订阅(SPEC §9.5 规则 4 + 测试期望)。
-  const isActive = (k: LeftTab) => tab === k;
   return (
     <aside className="zh-sidebar zh-sidebar--left">
       <div className="zh-sidebar-head">
         <span className="zh-sidebar-title">会话 · Sessions</span>
-        <button
-          type="button"
-          className="zh-primary"
-          style={{ fontSize: 11, padding: '4px 8px' }}
-          onClick={() =>
-            props.sessionListProps &&
-            (props.sessionListProps as { props: { onCreate?: () => void } }).props.onCreate?.()
-          }
-        >
-          + 新建
-        </button>
       </div>
       <div className="zh-sidebar-body">
-        <div style={{ display: isActive('session') ? 'block' : 'none' }}>
-          {props.sessionListProps}
-        </div>
-        <div style={{ display: isActive('task') ? 'block' : 'none' }}>
-          <TaskPanel {...props.taskPanelProps} />
-        </div>
-        <div style={{ display: isActive('permission') ? 'block' : 'none' }}>
-          <PermissionRulesPanel {...props.permissionPanelProps} />
-        </div>
-        <div style={{ display: isActive('history') ? 'block' : 'none' }}>
-          <SessionHistoryPanel {...props.historyPanelProps} />
-        </div>
-        <div style={{ display: isActive('mcp') ? 'block' : 'none' }}>
-          <McpSettingsPanel {...props.mcpSettingsPanelProps} />
-        </div>
-      </div>
-      <div className="zh-tabs" role="tablist">
-        {tabs.map((t) => (
-          <button
-            key={t.key}
-            type="button"
-            className="zh-tab"
-            data-active={tab === t.key}
-            onClick={() => setLeftTab(t.key)}
-          >
-            {t.label}
-          </button>
-        ))}
+        <SessionWithHistory
+          sessions={props.sessions}
+          activeSessionId={props.activeSessionId}
+          onSelectSession={props.onSelectSession}
+          onCreateSession={props.onCreateSession}
+          historyPanelProps={props.historyPanelProps}
+          {...(props.density ? { density: props.density } : {})}
+        />
       </div>
     </aside>
   );
@@ -701,20 +695,14 @@ function ZhCenterColumn(props: {
 }
 
 function ZhRightSidebar(props: {
-  skillsPanelProps: ReturnType<typeof useSkillsCatalogPanelProps>;
   dashboardV2Node: ReactNode;
   dashboard: AppProps['dashboard'];
 }): ReactNode {
+  // v1.83+ 阶段 C：Skills 已迁出到"设置"弹窗。
+  //   右栏回归"运行时指标"单一职责：费用 / 缓存 / 预算。
   return (
     <aside className="zh-sidebar zh-sidebar--right">
       <div className="zh-sidebar-body">
-        <section className="zh-right-section">
-          <div className="zh-right-section-title">
-            <span>技能 · Skills</span>
-            <span style={{ color: 'var(--zh-jade)' }}>●</span>
-          </div>
-          <SkillsCatalogPanel {...props.skillsPanelProps} />
-        </section>
         <section className="zh-right-section">
           <div className="zh-right-section-title">费用 · Tokens</div>
           {props.dashboardV2Node}
@@ -735,6 +723,15 @@ export function App(props: AppProps): ReactNode {
   const [rightVisible, setRightVisible] = useState<boolean>(true);
   const toggleLeft = () => setLeftVisible((v) => !v);
   const toggleRight = () => setRightVisible((v) => !v);
+  // v1.83+ 阶段 C：任务抽屉 + 设置弹窗 的开关（顶栏图标按钮触发）。
+  // settingsTab 持久化在 App 层 —— 用户切回时定位到上次所在 tab。
+  const [taskDrawerOpen, setTaskDrawerOpen] = useState<boolean>(false);
+  const [settingsOpen, setSettingsOpen] = useState<boolean>(false);
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>('mcp');
+  const openTaskDrawer = () => setTaskDrawerOpen(true);
+  const closeTaskDrawer = () => setTaskDrawerOpen(false);
+  const openSettings = () => setSettingsOpen(true);
+  const closeSettings = () => setSettingsOpen(false);
 
   const visibleMessages = selectVisibleMessages(props);
   const taskPanelProps = useTaskPanelProps(props);
@@ -762,28 +759,26 @@ export function App(props: AppProps): ReactNode {
       data-theme="zhulong"
       data-left-sidebar={leftVisible ? 'visible' : 'hidden'}
       data-right-sidebar={rightVisible ? 'visible' : 'hidden'}
+      data-task-drawer={taskDrawerOpen ? 'open' : 'closed'}
+      data-settings={settingsOpen ? 'open' : 'closed'}
     >
       <ZhTopbar
         activeSessionId={props.activeSessionId}
         channelStatus={props.channelStatus ?? null}
         leftVisible={leftVisible}
         rightVisible={rightVisible}
+        taskDrawerOpen={taskDrawerOpen}
+        settingsOpen={settingsOpen}
         onToggleLeft={toggleLeft}
         onToggleRight={toggleRight}
+        onOpenTaskDrawer={openTaskDrawer}
+        onOpenSettings={openSettings}
       />
       {overlayNodes.yoloNode}
       {overlayNodes.uncommittedNode}
 
       <div className="zh-main" data-active-session={props.activeSessionId ?? ''}>
-        {leftVisible ? (
-          <AppLeftSidebar
-            {...props}
-            taskPanelProps={taskPanelProps}
-            permissionPanelProps={permissionPanelProps}
-            historyPanelProps={historyPanelProps}
-            mcpSettingsPanelProps={mcpSettingsPanelProps}
-          />
-        ) : null}
+        {leftVisible ? <AppLeftSidebar {...props} historyPanelProps={historyPanelProps} /> : null}
 
         <ZhCenterColumn
           visibleMessages={visibleMessages}
@@ -799,13 +794,21 @@ export function App(props: AppProps): ReactNode {
         />
 
         {rightVisible ? (
-          <AppRightSidebar
-            skillsPanelProps={skillsPanelProps}
-            dashboardV2Node={dashboardV2Node}
-            dashboard={props.dashboard}
-          />
+          <AppRightSidebar dashboardV2Node={dashboardV2Node} dashboard={props.dashboard} />
         ) : null}
       </div>
+
+      {/* v1.83+ 阶段 C：任务抽屉 + 设置弹窗（始终 mount，data-open 控显隐） */}
+      <TaskDrawer open={taskDrawerOpen} taskPanelProps={taskPanelProps} onClose={closeTaskDrawer} />
+      <SettingsDialog
+        open={settingsOpen}
+        tab={settingsTab}
+        onTabChange={setSettingsTab}
+        onClose={closeSettings}
+        mcpSettingsPanelProps={mcpSettingsPanelProps}
+        permissionPanelProps={permissionPanelProps}
+        skillsPanelProps={skillsPanelProps}
+      />
 
       {overlayNodes.permissionDialogNode}
       {buildConsentDialogNode(props)}
@@ -854,8 +857,20 @@ function InterleavedConversation(props: {
   }));
   // zip-style merge：按 timestamp 排序交错
   type Item =
-    | { kind: 'msg'; key: string; ts: string; node: ReactNode; msg: NonNullable<AppProps['messages']>[number] }
-    | { kind: 'run'; key: string; ts: string; node: ReactNode; run: NonNullable<AppProps['runsBySession']>[string][number] };
+    | {
+        kind: 'msg';
+        key: string;
+        ts: string;
+        node: ReactNode;
+        msg: NonNullable<AppProps['messages']>[number];
+      }
+    | {
+        kind: 'run';
+        key: string;
+        ts: string;
+        node: ReactNode;
+        run: NonNullable<AppProps['runsBySession']>[string][number];
+      };
   const items: Item[] = [
     ...userMsgs.map<Item>((x) => ({
       kind: 'msg',
@@ -969,41 +984,23 @@ function buildOverlayNodes(props: AppProps): {
 
 function AppLeftSidebar(
   props: AppProps & {
-    taskPanelProps: ReturnType<typeof useTaskPanelProps>;
-    permissionPanelProps: ReturnType<typeof usePermissionRulesPanelProps>;
     historyPanelProps: ReturnType<typeof useSessionHistoryPanelProps>;
-    mcpSettingsPanelProps: ReturnType<typeof useMcpSettingsPanelProps>;
   },
 ): ReactNode {
   return (
     <ZhLeftSidebar
       activeSessionId={props.activeSessionId}
-      sessionListProps={
-        <SessionList
-          sessions={props.sessions}
-          activeSessionId={props.activeSessionId}
-          onSelect={props.onSelectSession}
-          onCreate={props.onCreateSession}
-        />
-      }
-      taskPanelProps={props.taskPanelProps}
-      permissionPanelProps={props.permissionPanelProps}
+      sessions={props.sessions}
+      onSelectSession={props.onSelectSession}
+      onCreateSession={props.onCreateSession}
       historyPanelProps={props.historyPanelProps}
-      mcpSettingsPanelProps={props.mcpSettingsPanelProps}
     />
   );
 }
 
 function AppRightSidebar(props: {
-  skillsPanelProps: ReturnType<typeof useSkillsCatalogPanelProps>;
   dashboardV2Node: ReactNode;
   dashboard: AppProps['dashboard'];
 }): ReactNode {
-  return (
-    <ZhRightSidebar
-      skillsPanelProps={props.skillsPanelProps}
-      dashboardV2Node={props.dashboardV2Node}
-      dashboard={props.dashboard}
-    />
-  );
+  return <ZhRightSidebar dashboardV2Node={props.dashboardV2Node} dashboard={props.dashboard} />;
 }
