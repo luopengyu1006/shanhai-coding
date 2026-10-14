@@ -467,6 +467,61 @@ describe('MemoryService.recall (M3-06 §7.7)', () => {
     expect(r.renderedBlock).toContain('</memory>');
     expect(r.tokens).toBeGreaterThan(0);
   });
+
+  // v1.84 §B（修 B2）：caller 漏传 projectKey/userId → recall 必须返回空。
+  //   这是修复前的实际症状：「重启 pnpm dev 后 LLM 带着上次启动的内容」——
+  //   根因就是 bootstrap-runtime.ts 当时用 scope:{ sessionId } 调 recall，
+  //   触发 longterm/project 全池注入 system prompt。
+  it('v1.84 §B：scope 仅含 sessionId（漏传 projectKey/userId）→ recall fail closed 返回空', async () => {
+    const { svc } = setup();
+    await svc.write({
+      layer: 'longterm',
+      kind: 'pitfall',
+      content: 'L1',
+      scope: { projectKey: 'p1', userId: 'u1' },
+      source: makeSource(),
+    });
+    await svc.write({
+      layer: 'project',
+      kind: 'project_convention',
+      content: 'P1',
+      scope: { projectKey: 'p1', userId: 'u1' },
+      source: makeSource(),
+    });
+    const r = await svc.recall({
+      text: 'q',
+      // 模拟 bootstrap-runtime.ts 修复前的 bug 调用形态
+      scope: { sessionId: 'sess-bug' as never },
+      limit: 10,
+      minConfidence: 0,
+      strategy: 'semantic',
+    });
+    expect(r.entries).toHaveLength(0);
+    expect(r.renderedBlock).not.toContain('L1');
+    expect(r.renderedBlock).not.toContain('P1');
+    expect(r.omittedCount).toBe(0);
+  });
+
+  // v1.84 §B：scope 完全空 → 同样 fail closed
+  it('v1.84 §B：scope 为空对象 → recall fail closed 返回空', async () => {
+    const { svc } = setup();
+    await svc.write({
+      layer: 'longterm',
+      kind: 'pitfall',
+      content: 'should-not-leak',
+      scope: { projectKey: 'p1', userId: 'u1' },
+      source: makeSource(),
+    });
+    const r = await svc.recall({
+      text: 'q',
+      scope: {},
+      limit: 10,
+      minConfidence: 0,
+      strategy: 'semantic',
+    });
+    expect(r.entries).toHaveLength(0);
+    expect(r.renderedBlock).not.toContain('should-not-leak');
+  });
 });
 
 // ─── 3. CRUD ─────────────────────────────────────────

@@ -611,12 +611,17 @@ async function startRun(
   prompt: string,
   workspace: string,
 ) {
+  // v1.84 §B（修 reflection scope）：从当前 workspace 派生 projectKey，
+  //   reflect 写入 memory 时带上 → 让 fail-closed recall 能命中。
+  //   CLI 单用户场景不传 userId，只靠 projectKey 隔离。
+  const reflectProjectKey = deriveProjectKeyId(workspace);
   return rt.orchestrator.start({
     sessionId,
     trigger: 'user',
     workspaceRoot: workspace,
     history: [{ role: 'user', content: prompt }],
     purpose: 'execute',
+    reflectProjectKey,
   });
 }
 

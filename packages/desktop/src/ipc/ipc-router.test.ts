@@ -352,6 +352,79 @@ describe('IpcRouter — §19 M5-08 多 session 路由', () => {
       expect(r.ok).toBe(true);
       expect(r.result?.runId).toBe(`run-${SID_A}`);
       expect(ctx.runtime.orchestrator.start).toHaveBeenCalledTimes(1);
+      // 没传 history → history 应只有本条 user
+      const callArg = (ctx.runtime.orchestrator.start as never as { mock: { calls: Array<[unknown]> } }).mock.calls[0]?.[0] as {
+        history?: Array<{ role: string; content: string }>;
+      };
+      expect(callArg?.history).toEqual([{ role: 'user', content: 'hi' }]);
+    } finally {
+      ctx.cleanup();
+    }
+  });
+
+  it('shanhai.session.send 把 renderer 上送的 history 拼上本条 user 一起喂给 orchestrator', async () => {
+    const ctx = makePoolRouter();
+    try {
+      await ctx.router.handle('shanhai.session.open', {
+        params: { sessionId: SID_A },
+      } as never);
+      const r = (await ctx.router.handle('shanhai.session.send', {
+        params: {
+          sessionId: SID_A,
+          text: '继续',
+          history: [
+            { role: 'user', content: '第一轮问' },
+            { role: 'assistant', content: '第一轮答' },
+            { role: 'user', content: '第二轮问' },
+            { role: 'assistant', content: '第二轮答' },
+          ],
+        },
+      } as never)) as { ok: boolean; result?: { runId: string } };
+      expect(r.ok).toBe(true);
+      const callArg = (ctx.runtime.orchestrator.start as never as { mock: { calls: Array<[unknown]> } }).mock.calls[0]?.[0] as {
+        history?: Array<{ role: string; content: string }>;
+      };
+      // 4 条历史 + 本条「继续」= 5 条
+      expect(callArg?.history).toEqual([
+        { role: 'user', content: '第一轮问' },
+        { role: 'assistant', content: '第一轮答' },
+        { role: 'user', content: '第二轮问' },
+        { role: 'assistant', content: '第二轮答' },
+        { role: 'user', content: '继续' },
+      ]);
+    } finally {
+      ctx.cleanup();
+    }
+  });
+
+  it('shanhai.session.send 对非法 history 项静默过滤（不影响本条 user）', async () => {
+    const ctx = makePoolRouter();
+    try {
+      await ctx.router.handle('shanhai.session.open', {
+        params: { sessionId: SID_A },
+      } as never);
+      const r = (await ctx.router.handle('shanhai.session.send', {
+        params: {
+          sessionId: SID_A,
+          text: 'hi',
+          history: [
+            null,
+            { role: 'hacker', content: '应丢弃' },
+            { role: 'user', content: '留' },
+            { role: 'assistant', content: 42 as never },
+            'not-an-object',
+          ],
+        },
+      } as never)) as { ok: boolean };
+      expect(r.ok).toBe(true);
+      const callArg = (ctx.runtime.orchestrator.start as never as { mock: { calls: Array<[unknown]> } }).mock.calls[0]?.[0] as {
+        history?: Array<{ role: string; content: string }>;
+      };
+      // 只留 role=user+content=string 的一条；assistant content 非 string 被丢；本条 user 'hi' 追加
+      expect(callArg?.history).toEqual([
+        { role: 'user', content: '留' },
+        { role: 'user', content: 'hi' },
+      ]);
     } finally {
       ctx.cleanup();
     }

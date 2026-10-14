@@ -86,6 +86,12 @@ export interface StartInput {
   }>;
   // LLM 请求 purpose（M1-12 LlmRequest meta 用；M5 Profile 也消费）
   purpose?: 'execute' | 'plan' | 'compact' | 'classify' | 'embed' | 'vision';
+  // v1.84 §B（修 B2 续）：run-end reflect 写入 memory 时使用的 scope 维度。
+  //   透传 @os 层由 runtime bootstrap 注入的 projectKey / userId；
+  //   缺省时 collectExplicitCandidates 写空 scope 的 memory（fail-closed 召回会过滤掉）。
+  //   （与 memory.ts MemoryScope 注释对齐 —— 见 SPEC §7.1 / memory.ts:1564）
+  reflectProjectKey?: string;
+  reflectUserId?: string;
 }
 
 export interface RunHandle {

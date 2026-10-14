@@ -2,17 +2,23 @@
 //   terminal_create / terminal_send / terminal_read / terminal_status / terminal_kill
 // M2 使用子进程 backend（环境无 node-pty）；M5 runtime 可切换到 PTY
 // 关键属性：outputPriority (top/bottom/split), skipCharCount, filter (regex)
+//
+// §19 M5-?：之前 TERMINAL_REGISTRY 是模块级 Map<terminalId, state>，多 session 并行时会撞 id / buffer。
+//   fallback 改为 Map<sessionId, Map<terminalId, state>>：每个 session 拿自己的 map，
+//   session 隔离得到保证。
 
 import { type ChildProcess, type SpawnOptions, spawn, spawnSync } from 'node:child_process';
 import {
   err,
   ok,
   type Result,
+  type SessionId,
   type Tool,
+  type ToolOutputMeta,
   ToolNotFoundError,
   ToolValidationError,
 } from '@shanhai/contracts';
-import { makeManifest } from './manifest.ts';
+import { emptyMeta, makeManifest, mkToolError, truncatedMeta, withToolError } from './manifest.ts';
 
 export interface TerminalCreateInput {
   command: string;
@@ -28,6 +34,7 @@ export interface TerminalCreateOutput {
   cols: number;
   rows: number;
   alive: boolean;
+  meta: ToolOutputMeta;
 }
 
 export interface TerminalSendInput {
@@ -37,6 +44,7 @@ export interface TerminalSendInput {
 
 export interface TerminalSendOutput {
   accepted: boolean;
+  meta: ToolOutputMeta;
 }
 
 export interface TerminalReadInput {
@@ -49,6 +57,7 @@ export interface TerminalReadInput {
 export interface TerminalReadOutput {
   data: string;
   remainingChars: number;
+  meta: ToolOutputMeta;
 }
 
 export interface TerminalStatusInput {
@@ -60,6 +69,7 @@ export interface TerminalStatusOutput {
   exitCode: number | null;
   pid: number | null;
   bufferedChars: number;
+  meta: ToolOutputMeta;
 }
 
 export interface TerminalKillInput {
@@ -69,6 +79,7 @@ export interface TerminalKillInput {
 
 export interface TerminalKillOutput {
   killed: boolean;
+  meta: ToolOutputMeta;
 }
 
 interface TerminalState {
@@ -80,7 +91,11 @@ interface TerminalState {
   pid: number | null;
 }
 
-const TERMINAL_REGISTRY = new Map<string, TerminalState>();
+/**
+ * Fallback registry：仅在 ctx.services 未注入 terminals 时使用。
+ * 嵌套 Map<sessionId, Map<terminalId, state>>，避免多 session 并行时撞 id。
+ */
+const TERMINAL_REGISTRY = new Map<SessionId, Map<string, TerminalState>>();
 let terminalCounter = 0;
 
 function nextId(): string {
@@ -88,12 +103,34 @@ function nextId(): string {
   return `t_${Date.now().toString(36)}_${terminalCounter}`;
 }
 
-function services(ctx: { services: unknown }): { terminals?: Map<string, TerminalState> } {
-  return (ctx.services ?? {}) as { terminals?: Map<string, TerminalState> };
+function services(ctx: { services: unknown }): {
+  terminals?: Map<SessionId, Map<string, TerminalState>>;
+} {
+  return (ctx.services ?? {}) as {
+    terminals?: Map<SessionId, Map<string, TerminalState>>;
+  };
 }
 
-function registryOf(ctx: { services: unknown }): Map<string, TerminalState> {
-  return services(ctx).terminals ?? TERMINAL_REGISTRY;
+function registryOf(
+  ctx: { services: unknown },
+  sessionId: SessionId,
+): Map<string, TerminalState> | null {
+  const own = services(ctx).terminals;
+  if (own) {
+    let m = own.get(sessionId);
+    if (!m) {
+      m = new Map<string, TerminalState>();
+      own.set(sessionId, m);
+    }
+    return m;
+  }
+  // 没有 runtime 注入：用模块级 fallback（每个 session 一份）
+  let m = TERMINAL_REGISTRY.get(sessionId);
+  if (!m) {
+    m = new Map<string, TerminalState>();
+    TERMINAL_REGISTRY.set(sessionId, m);
+  }
+  return m;
 }
 
 export const terminalCreateTool: Tool<TerminalCreateInput, TerminalCreateOutput> = {
@@ -101,7 +138,8 @@ export const terminalCreateTool: Tool<TerminalCreateInput, TerminalCreateOutput>
     name: 'terminal_create',
     title: 'Create Terminal',
     description: '创建持久终端会话（交互式程序、REPL、dev server）。',
-    whenToUse: '需要交互式运行 shell 或 dev server',
+    whenToUse: '需要交互式运行 shell 或 dev server（区别于 run_command：长连接、可写 stdin）',
+    whenNotToUse: '单次执行且不需要交互用 run_command',
     permission: 'execute',
     stages: ['implement', 'verify'],
     tags: ['terminal'],
@@ -112,14 +150,33 @@ export const terminalCreateTool: Tool<TerminalCreateInput, TerminalCreateOutput>
       type: 'object',
       required: ['command'],
       properties: {
-        command: { type: 'string' },
-        cwd: { type: 'string' },
-        env: { type: 'object' },
-        cols: { type: 'number' },
-        rows: { type: 'number' },
+        command: { type: 'string', description: '完整命令行' },
+        cwd: { type: 'string', description: '工作目录（默认 workspaceRoot）' },
+        env: { type: 'object', description: '额外环境变量' },
+        cols: { type: 'number', description: '虚拟终端列数（PTY 模式有效）' },
+        rows: { type: 'number', description: '虚拟终端行数（PTY 模式有效）' },
       },
     },
     origin: 'builtin',
+    examples: [
+      {
+        description: '起一个 dev server',
+        input: { command: 'pnpm dev' },
+      },
+      {
+        description: '起一个 REPL',
+        input: { command: 'node --interactive' },
+      },
+    ],
+    failureRecovery: [
+      {
+        errorCode: 'E_TOOL_NOT_FOUND',
+        nextAction: 'runtime 未注入 terminals；单次命令改用 run_command',
+        suggestedTool: 'run_command',
+      },
+    ],
+    requiredCapabilities: ['terminals'],
+    conflictsWith: ['run_command'],
   }),
   validate(input) {
     if (!input || typeof input !== 'object')
@@ -136,7 +193,22 @@ export const terminalCreateTool: Tool<TerminalCreateInput, TerminalCreateOutput>
     });
   },
   async execute(input, ctx): Promise<Result<TerminalCreateOutput>> {
-    const reg = registryOf(ctx);
+    const reg = registryOf(ctx, ctx.sessionId);
+    if (!reg) {
+      return err(
+        withToolError(
+          new ToolNotFoundError({ message: 'terminals service not provided' }),
+          mkToolError({
+            toolErrorCode: 'service_unavailable',
+            message: 'terminals service is not assembled; terminal_create cannot run',
+            retryable: false,
+            nextAction:
+              'Run one-shot commands with run_command; ask the user to enable terminals in runtime',
+            details: { requiredCapability: 'terminals' },
+          }),
+        ),
+      );
+    }
     const id = nextId();
     const proc = spawnTerminal(input.command, {
       ...(input.cwd !== undefined ? { cwd: input.cwd } : {}),
@@ -171,6 +243,7 @@ export const terminalCreateTool: Tool<TerminalCreateInput, TerminalCreateOutput>
       cols: input.cols ?? 80,
       rows: input.rows ?? 24,
       alive: state.alive,
+      meta: emptyMeta(),
     });
   },
 };
@@ -181,6 +254,7 @@ export const terminalSendTool: Tool<TerminalSendInput, TerminalSendOutput> = {
     title: 'Send To Terminal',
     description: '向终端写入内容（stdin）。',
     whenToUse: '需要给 REPL 或交互式程序输入',
+    whenNotToUse: '命令单次执行完就行就别建终端',
     permission: 'execute',
     stages: ['implement', 'verify'],
     tags: ['terminal'],
@@ -190,9 +264,26 @@ export const terminalSendTool: Tool<TerminalSendInput, TerminalSendOutput> = {
     schema: {
       type: 'object',
       required: ['terminalId', 'data'],
-      properties: { terminalId: { type: 'string' }, data: { type: 'string' } },
+      properties: {
+        terminalId: { type: 'string', description: 'terminal_create 返回的 id' },
+        data: { type: 'string', description: '写入内容（含 \n 表示回车）' },
+      },
     },
     origin: 'builtin',
+    examples: [
+      {
+        description: '给 REPL 发一条命令',
+        input: { terminalId: 't_xxx', data: 'console.log("hi")\n' },
+      },
+    ],
+    failureRecovery: [
+      {
+        errorCode: 'E_TOOL_NOT_FOUND',
+        nextAction: 'terminal 已退出；调 terminal_status 确认 alive，或重新 terminal_create',
+        suggestedTool: 'terminal_status',
+      },
+    ],
+    requiredCapabilities: ['terminals'],
   }),
   validate(input) {
     if (!input || typeof input !== 'object')
@@ -203,12 +294,39 @@ export const terminalSendTool: Tool<TerminalSendInput, TerminalSendOutput> = {
     return ok({ terminalId: i['terminalId'], data: i['data'] });
   },
   async execute(input, ctx): Promise<Result<TerminalSendOutput>> {
-    const reg = registryOf(ctx);
+    const reg = registryOf(ctx, ctx.sessionId);
+    if (!reg) {
+      return err(
+        withToolError(
+          new ToolNotFoundError({ message: 'terminals service not provided' }),
+          mkToolError({
+            toolErrorCode: 'service_unavailable',
+            message: 'terminals service is not assembled',
+            retryable: false,
+            details: { requiredCapability: 'terminals' },
+          }),
+        ),
+      );
+    }
     const t = reg.get(input.terminalId);
-    if (!t?.proc || !t.alive)
-      return err(new ToolNotFoundError({ message: `terminal ${input.terminalId} not alive` }));
+    if (!t?.proc || !t.alive) {
+      return err(
+        withToolError(
+          new ToolNotFoundError({ message: `terminal ${input.terminalId} not alive` }),
+          mkToolError({
+            toolErrorCode: 'resource_not_found',
+            message: `terminal ${input.terminalId} is not alive`,
+            retryable: false,
+            nextAction:
+              'Run terminal_status to confirm; if dead, run terminal_create again and re-send',
+            suggestedTool: 'terminal_status',
+            details: { terminalId: input.terminalId },
+          }),
+        ),
+      );
+    }
     t.proc.stdin?.write(input.data);
-    return ok({ accepted: true });
+    return ok({ accepted: true, meta: emptyMeta() });
   },
 };
 
@@ -218,7 +336,7 @@ export const terminalReadTool: Tool<TerminalReadInput, TerminalReadOutput> = {
     title: 'Read Terminal',
     description:
       '读取终端输出，支持 outputPriority (top/bottom/split)、skipCharCount、filter 正则。',
-    whenToUse: '读取交互式程序输出',
+    whenToUse: '读取交互式程序输出（dev server 日志、REPL 响应）',
     permission: 'read',
     stages: ['implement', 'verify'],
     tags: ['terminal'],
@@ -229,13 +347,24 @@ export const terminalReadTool: Tool<TerminalReadInput, TerminalReadOutput> = {
       type: 'object',
       required: ['terminalId'],
       properties: {
-        terminalId: { type: 'string' },
-        outputPriority: { type: 'string', enum: ['top', 'bottom', 'split'] },
-        skipCharCount: { type: 'number' },
-        filter: { type: 'string' },
+        terminalId: { type: 'string', description: 'terminal_create 返回的 id' },
+        outputPriority: {
+          type: 'string',
+          enum: ['top', 'bottom', 'split'],
+          description: 'top/bottom 取首尾 30 行；split 取首尾各一半',
+        },
+        skipCharCount: { type: 'number', description: '跳过 buffer 前 N 个字符（用于分页）' },
+        filter: { type: 'string', description: '正则（每行匹配）；命中保留' },
       },
     },
     origin: 'builtin',
+    examples: [
+      {
+        description: '看最近 30 行',
+        input: { terminalId: 't_xxx', outputPriority: 'bottom' },
+      },
+    ],
+    requiredCapabilities: ['terminals'],
   }),
   validate(input) {
     if (!input || typeof input !== 'object')
@@ -251,10 +380,35 @@ export const terminalReadTool: Tool<TerminalReadInput, TerminalReadOutput> = {
     });
   },
   async execute(input, ctx): Promise<Result<TerminalReadOutput>> {
-    const reg = registryOf(ctx);
+    const reg = registryOf(ctx, ctx.sessionId);
+    if (!reg) {
+      return err(
+        withToolError(
+          new ToolNotFoundError({ message: 'terminals service not provided' }),
+          mkToolError({
+            toolErrorCode: 'service_unavailable',
+            message: 'terminals service is not assembled',
+            retryable: false,
+            details: { requiredCapability: 'terminals' },
+          }),
+        ),
+      );
+    }
     const t = reg.get(input.terminalId);
-    if (!t)
-      return err(new ToolNotFoundError({ message: `terminal ${input.terminalId} not found` }));
+    if (!t) {
+      return err(
+        withToolError(
+          new ToolNotFoundError({ message: `terminal ${input.terminalId} not found` }),
+          mkToolError({
+            toolErrorCode: 'resource_not_found',
+            message: `terminal ${input.terminalId} not found in this session`,
+            retryable: false,
+            nextAction: 'Check terminalId; sessions do not share terminals',
+            details: { terminalId: input.terminalId },
+          }),
+        ),
+      );
+    }
     let data = t.buffer;
     if (input.skipCharCount && input.skipCharCount > 0) data = data.slice(input.skipCharCount);
     if (input.filter) {
@@ -271,17 +425,29 @@ export const terminalReadTool: Tool<TerminalReadInput, TerminalReadOutput> = {
     }
     const priority = input.outputPriority ?? 'bottom';
     const totalBuffered = t.buffer.length;
+    let returned = data.length;
     if (priority === 'top') {
       const lines = data.split('\n');
       data = lines.slice(0, 30).join('\n');
+      returned = data.length;
     } else if (priority === 'bottom') {
       const lines = data.split('\n');
       data = lines.slice(-30).join('\n');
+      returned = data.length;
     } else {
       const half = Math.floor(data.length / 2);
       data = `${data.slice(0, half)}\n...[truncated]...\n${data.slice(-half)}`;
+      returned = data.length;
     }
-    return ok({ data, remainingChars: totalBuffered - data.length });
+    const truncated = returned < totalBuffered;
+    const meta = truncated
+      ? truncatedMeta({
+          totalItems: totalBuffered,
+          returnedItems: returned,
+          nextAction: 'Use skipCharCount / outputPriority=split to fetch other segments',
+        })
+      : emptyMeta();
+    return ok({ data, remainingChars: totalBuffered - returned, meta });
   },
 };
 
@@ -291,6 +457,7 @@ export const terminalStatusTool: Tool<TerminalStatusInput, TerminalStatusOutput>
     title: 'Terminal Status',
     description: '查询终端进程状态与退出码。',
     whenToUse: '检查后台 dev server / REPL 状态',
+    whenNotToUse: '要看实际输出用 terminal_read',
     permission: 'read',
     stages: ['implement', 'verify'],
     tags: ['terminal'],
@@ -300,9 +467,16 @@ export const terminalStatusTool: Tool<TerminalStatusInput, TerminalStatusOutput>
     schema: {
       type: 'object',
       required: ['terminalId'],
-      properties: { terminalId: { type: 'string' } },
+      properties: { terminalId: { type: 'string', description: 'terminal_create 返回的 id' } },
     },
     origin: 'builtin',
+    examples: [
+      {
+        description: '看 dev server 是否还活着',
+        input: { terminalId: 't_xxx' },
+      },
+    ],
+    requiredCapabilities: ['terminals'],
   }),
   validate(input) {
     if (!input || typeof input !== 'object')
@@ -313,11 +487,41 @@ export const terminalStatusTool: Tool<TerminalStatusInput, TerminalStatusOutput>
     return ok({ terminalId: i['terminalId'] });
   },
   async execute(input, ctx): Promise<Result<TerminalStatusOutput>> {
-    const reg = registryOf(ctx);
+    const reg = registryOf(ctx, ctx.sessionId);
+    if (!reg) {
+      return err(
+        withToolError(
+          new ToolNotFoundError({ message: 'terminals service not provided' }),
+          mkToolError({
+            toolErrorCode: 'service_unavailable',
+            message: 'terminals service is not assembled',
+            retryable: false,
+            details: { requiredCapability: 'terminals' },
+          }),
+        ),
+      );
+    }
     const t = reg.get(input.terminalId);
-    if (!t)
-      return err(new ToolNotFoundError({ message: `terminal ${input.terminalId} not found` }));
-    return ok({ alive: t.alive, exitCode: t.exitCode, pid: t.pid, bufferedChars: t.buffer.length });
+    if (!t) {
+      return err(
+        withToolError(
+          new ToolNotFoundError({ message: `terminal ${input.terminalId} not found` }),
+          mkToolError({
+            toolErrorCode: 'resource_not_found',
+            message: `terminal ${input.terminalId} not found in this session`,
+            retryable: false,
+            details: { terminalId: input.terminalId },
+          }),
+        ),
+      );
+    }
+    return ok({
+      alive: t.alive,
+      exitCode: t.exitCode,
+      pid: t.pid,
+      bufferedChars: t.buffer.length,
+      meta: emptyMeta(),
+    });
   },
 };
 
@@ -325,8 +529,9 @@ export const terminalKillTool: Tool<TerminalKillInput, TerminalKillOutput> = {
   manifest: makeManifest({
     name: 'terminal_kill',
     title: 'Kill Terminal',
-    description: '终止终端进程（默认 SIGTERM）。',
-    whenToUse: 'dev server 跑完需要关停',
+    description: '终止终端进程（默认 SIGTERM）。win32 上 taskkill /t /f 杀整棵进程树。',
+    whenToUse: 'dev server 跑完需要关停 / 失控进程',
+    whenNotToUse: '不要用 kill 去尝试关闭一个没起的 terminal',
     permission: 'execute',
     stages: ['implement', 'verify', 'cleanup'],
     tags: ['terminal'],
@@ -337,11 +542,22 @@ export const terminalKillTool: Tool<TerminalKillInput, TerminalKillOutput> = {
       type: 'object',
       required: ['terminalId'],
       properties: {
-        terminalId: { type: 'string' },
-        signal: { type: 'string', enum: ['SIGTERM', 'SIGKILL'] },
+        terminalId: { type: 'string', description: 'terminal_create 返回的 id' },
+        signal: {
+          type: 'string',
+          enum: ['SIGTERM', 'SIGKILL'],
+          description: '默认 SIGTERM；失控进程改 SIGKILL',
+        },
       },
     },
     origin: 'builtin',
+    examples: [
+      {
+        description: '干净关闭',
+        input: { terminalId: 't_xxx', signal: 'SIGTERM' },
+      },
+    ],
+    requiredCapabilities: ['terminals'],
   }),
   validate(input) {
     if (!input || typeof input !== 'object')
@@ -355,12 +571,25 @@ export const terminalKillTool: Tool<TerminalKillInput, TerminalKillOutput> = {
     });
   },
   async execute(input, ctx): Promise<Result<TerminalKillOutput>> {
-    const reg = registryOf(ctx);
+    const reg = registryOf(ctx, ctx.sessionId);
+    if (!reg) {
+      return err(
+        withToolError(
+          new ToolNotFoundError({ message: 'terminals service not provided' }),
+          mkToolError({
+            toolErrorCode: 'service_unavailable',
+            message: 'terminals service is not assembled',
+            retryable: false,
+            details: { requiredCapability: 'terminals' },
+          }),
+        ),
+      );
+    }
     const t = reg.get(input.terminalId);
-    if (!t?.proc || !t.alive) return ok({ killed: false });
+    if (!t?.proc || !t.alive) return ok({ killed: false, meta: emptyMeta() });
     killTree(t.proc, input.signal ?? 'SIGTERM');
     t.alive = false;
-    return ok({ killed: true });
+    return ok({ killed: true, meta: emptyMeta() });
   },
 };
 

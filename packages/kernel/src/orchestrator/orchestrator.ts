@@ -30,11 +30,15 @@ import type {
   Tracer,
 } from '@shanhai/contracts';
 import {
+  canonicalStringify,
   EMPTY_RUN_USAGE,
   estimateMessagesTokens,
+  type LoopGuardObservation,
   newMessageId,
   newRunId,
   newToolCallId,
+  sha256Hex,
+  type ToolExecutionContext,
   type ToolServices,
 } from '@shanhai/contracts';
 import type { EventStore, UsageRepositoryHandle } from '@shanhai/storage';
@@ -118,6 +122,14 @@ export interface OrchestratorDeps {
   // J-1 / ADR-0033 · L1.4：StageDetector + LoopGuard（可选；未注入时 stage='explore' + nudges=[]）
   stageDetector?: StageDetector;
   loopGuard?: LoopGuard;
+  // §19 M5-?：工具调用 logger —— 失败时记录到 <dataDir>/tool-calls.log 用于事后调试。
+  //   不注入则不记。runtime 在 bootstrap-runtime.ts 里挂上 @shanhai/telemetry 的 Logger。
+  toolCallLogger?: {
+    warn(msg: string, meta?: Record<string, unknown>): void;
+  };
+  // §19 M5-?：tool-recovery —— 在工具 pipeline 失败时自动补救（如 precondition_failed
+  //   → 自动调 read_file 把当前内容附在错误文本后）。未注入时不做事。
+  recovery?: 'auto';
   // J-3 / ADR-0033 · L3.1 / L3.2：上下文溢出保护。
   //   - windowTokens：LLM 上下文窗口（tokens）；未注入时默认 120000（与 gpt-4o 对齐）
   //   - truncationRatio：messageLog tokens / windowTokens 超过此比例触发截断；
@@ -893,7 +905,7 @@ export class Orchestrator {
         break;
       }
     }
-    if (!trigger || !trigger.toolCalls) {
+    if (!trigger?.toolCalls) {
       throw new Error(
         'messageLog invariant violated: role:tool must be triggered by a preceding assistant(tool_calls) message; ' +
           `got last.role=${log[log.length - 1]?.role ?? 'undefined'}`,
@@ -1111,6 +1123,10 @@ export class Orchestrator {
    *   1. 用 ReflectCoordinator 抽取候选 → 调 memory.reflect 落地
    *   2. emit memory.updated 事件
    *   3. 失败/超时降级，不影响 run 主链路
+   *
+   * v1.84 §B（修 reflection scope）：把 caller 提供的 projectKey/userId 透传给
+   *   buildReflectCandidates → collectExplicitCandidates，确保反射写入的 memory
+   *   带正确 scope（否则 v1.84 的 fail-closed recall 会让它们彻底不可见）。
    */
   private async runEndReflect(
     input: StartInput,
@@ -1123,7 +1139,12 @@ export class Orchestrator {
     const reflectCtx: ReflectContext = {
       runId,
       sessionId,
-      candidates: this.buildReflectCandidates(messages, runId),
+      candidates: this.buildReflectCandidates(
+        messages,
+        runId,
+        input.reflectProjectKey,
+        input.reflectUserId,
+      ),
     };
     try {
       const written = await this.deps.memory.reflect(reflectCtx);
@@ -1154,12 +1175,19 @@ export class Orchestrator {
   private buildReflectCandidates(
     messages: ReadonlyArray<RunMessage>,
     runId: RunId,
+    // v1.84 §B：reflect 写入的 memory scope（来自 StartInput.reflectProjectKey/UserId）
+    reflectProjectKey?: string,
+    reflectUserId?: string,
   ): ReflectContext['candidates'] {
     const recent = messages.filter((m) => m.role === 'user' || m.role === 'assistant').slice(-20);
     const out: ReflectContext['candidates'] = [];
     const seen = new Set<string>();
+    const reflectScope: { projectKey?: string; userId?: string } = {
+      ...(reflectProjectKey !== undefined ? { projectKey: reflectProjectKey } : {}),
+      ...(reflectUserId !== undefined ? { userId: reflectUserId } : {}),
+    };
     for (const m of recent) {
-      collectExplicitCandidates(m, runId, seen, out);
+      collectExplicitCandidates(m, runId, seen, out, reflectScope);
     }
     return out;
   }
@@ -1170,7 +1198,7 @@ export class Orchestrator {
     runId: RunId,
     calls: ToolCallDraft[],
     signal: AbortSignal,
-    _turnIndex: number,
+    turnIndex: number,
     messageLog: LlmMessage[],
     sessionId: SessionId,
   ): Promise<void> {
@@ -1199,6 +1227,7 @@ export class Orchestrator {
           c,
           signal,
           workspaceRoot,
+          turnIndex,
         );
         if (toolResultText !== null) {
           const toolMsg = this.buildToolResultLlmMessage(c.id, c.name, toolResultText);
@@ -1256,6 +1285,7 @@ export class Orchestrator {
     c: ToolCallDraft,
     signal: AbortSignal,
     workspaceRoot: string,
+    turnIndex: number,
   ): Promise<string | null> {
     const tool = this.deps.tools.get(c.name);
     if (!tool) {
@@ -1335,18 +1365,87 @@ export class Orchestrator {
       isError: out.status !== 'ok',
       durationMs: out.durationMs,
     });
+    // §19 M5-?：失败时落盘一条 warn —— 让用户在「为什么反复调 read_file」时能查到 root cause。
+    //   logger 是无依赖的可选注入：runtime 在 bootstrap 阶段挂 @shanhai/telemetry.Logger，
+    //   单元测试不注入时直接 no-op。
+    if (out.status !== 'ok' && this.deps.toolCallLogger) {
+      try {
+        this.deps.toolCallLogger.warn(
+          `tool ${c.name} failed: ${out.error?.code ?? 'unknown'} ${out.error?.message ?? ''}`,
+          {
+            toolName: c.name,
+            args: c.args,
+            errorCode: out.error?.code,
+            errorMessage: out.error?.message,
+            toolErrorCode: out.error?.toolErrorCode,
+            nextAction: out.error?.nextAction,
+            suggestedTool: out.error?.suggestedTool,
+            sessionId: String(sessionId),
+            runId: String(runId),
+            toolCallId: String(tcid),
+            turnIndex,
+            durationMs: out.durationMs,
+          },
+        );
+      } catch {
+        // logger 失败不能影响主流程
+      }
+    }
+    // §19 M5-?：把这次 tool call 投给 LoopGuard（repeat_tool_call / repeat_failed_edit
+    //   / oscillation / no_progress / budget_burn / turn_limit_soft 六种检测的入口）。
+    //   之前 orchestrator 只读 getRecentNudgeMessages() 却从未 observe()，导致 nudge
+    //   永远是空——模型无法被 runtime 主动打断而陷入循环（§0.4 fail-loud）。
+    if (this.deps.loopGuard) {
+      const observation = this.buildLoopGuardObservation({
+        toolName: c.name,
+        args: c.args,
+        out,
+        turnIndex,
+      });
+      try {
+        this.deps.loopGuard.observe(observation);
+      } catch {
+        // LoopGuard 是非阻断护栏；观测失败不应影响主流程。详细错误由 emit event 流
+        // 暴露（loopGuard.emit('verdict', v, runId)），不会丢。
+      }
+    }
     // J-2 / ADR-0033 · L2.2：构造给 LLM 看的 tool result 文本。
     //   - inline 路径：返回 payload.text
     //   - externalized 路径：返回 summary + preview（避免把超大 artifact 全文塞 LLM）
     //   - failed/denied：返回错误消息，让模型下一轮知道该工具这次没成功（OpenAI
     //     / Anthropic 都建议把工具失败回灌 LLM，便于自行调整；不要静默吞错——这会让
     //     LLM 反复盲调同一工具浪费 token，也违反 §0.4 fail-loud）。
+    //
+    // §19 M5-?：把 error.toolErrorCode / nextAction / suggestedTool 拼进 LLM 可见文本，
+    //   避免模型只看到「E_TOOL_EXECUTION: not found」后盲调同一工具。
     if (out.status !== 'ok') {
       const errInfo = out.error;
       const status = out.status === 'denied' ? 'denied' : 'failed';
       const code = errInfo?.code ?? 'E_TOOL_FAILED';
       const message = errInfo?.message ?? 'unknown error';
-      return `[tool ${status}] ${code}: ${message}`;
+      const hints: string[] = [];
+      if (errInfo?.toolErrorCode) hints.push(`toolErrorCode=${errInfo.toolErrorCode}`);
+      if (typeof errInfo?.retryable === 'boolean') {
+        hints.push(errInfo.retryable ? 'retryable=true' : 'retryable=false');
+      }
+      if (errInfo?.nextAction) hints.push(`nextAction: ${errInfo.nextAction}`);
+      if (errInfo?.suggestedTool) hints.push(`suggestedTool: ${errInfo.suggestedTool}`);
+      const hintSuffix = hints.length > 0 ? ` | ${hints.join(' | ')}` : '';
+      const baseText = `[tool ${status}] ${code}: ${message}${hintSuffix}`;
+      // §19 M5-?：tool-recovery —— failure 时尝试自动跑补救工具，结果附加在 baseText 后。
+      //   模型下一次 LLM 调用就能拿到完整上下文，无需自己再补跑 read_file。
+      if (this.deps.recovery === 'auto') {
+        const recovery = await this.tryAutoRecovery({
+          toolName: c.name,
+          args: c.args,
+          out,
+          ctx: this.buildRecoveryCtx(sessionId, runId, workspaceRoot, signal),
+        });
+        if (recovery?.invoked) {
+          return `${baseText}${recovery.toolResultText}`;
+        }
+      }
+      return baseText;
     }
     if (payload.kind === 'inline') {
       // J-3 / ADR-0033 §2 L3.5：工具结果 > 8KB 截断 + 注脚。
@@ -1423,6 +1522,124 @@ export class Orchestrator {
       }
     }
     return targets;
+  }
+
+  /**
+   * 把一次 tool call 折叠成 LoopGuardObservation。
+   *   - kind 决策：tool 名称 ∈ {search_replace, write_file, apply_patch, edit, file_write?}
+   *     走 'file_write'（触发 repeat_failed_edit / oscillation）；其余走 'tool_call'。
+   *   - argsHash = sha256(规范化 JSON) —— LoopGuard 的 toRecord() 里会再 canonicalStringify 一次，
+   *     现状下我们传规范化 JSON 字符串作为占位（toRecord 看见字符串会再做一次 sha256，对稳定
+   *     入参仍稳定；不会引起误判）。
+   *   - resultHash = sha256(out.error?.message || out.value 序列化)。同结果重试的识别基础。
+   *   - path / contentHash：file_write 类工具从 args 抽 path；contentHash 用 resultHash 近似
+   *     （细化 contentHash 需要工具层多返回稳定字段，留作后续卡）。
+   */
+  private buildLoopGuardObservation(args: {
+    toolName: string;
+    args: unknown;
+    out: PipelineRunOutput;
+    turnIndex: number;
+  }): LoopGuardObservation {
+    const isFileWrite =
+      args.toolName === 'search_replace' ||
+      args.toolName === 'write_file' ||
+      args.toolName === 'apply_patch' ||
+      args.toolName === 'edit';
+    const isError = args.out.status !== 'ok';
+
+    const argsHash = sha256Hex(canonicalStringify(args.args ?? {}));
+
+    // resultHash：失败路径用 message；成功路径用 value 的 JSON 摘要前 4 KiB。
+    let resultHash = '';
+    if (isError) {
+      resultHash = sha256Hex(args.out.error?.message ?? 'unknown');
+    } else if (args.out.value != null) {
+      try {
+        const text = JSON.stringify(args.out.value).slice(0, 4096);
+        resultHash = sha256Hex(text);
+      } catch {
+        resultHash = sha256Hex(String(args.out.value));
+      }
+    }
+
+    // path：仅 file_write 类工具填
+    let path: string | undefined;
+    if (isFileWrite && args.args && typeof args.args === 'object') {
+      const a = args.args as Record<string, unknown>;
+      const p = a['path'];
+      if (typeof p === 'string') path = p;
+    }
+
+    return {
+      kind: isFileWrite ? 'file_write' : 'tool_call',
+      occurrences: 1,
+      windowSize: 10,
+      evidence: { name: args.toolName, isError },
+      name: args.toolName,
+      argsHash,
+      resultHash,
+      isError,
+      ...(path !== undefined ? { path } : {}),
+      ...(resultHash !== '' ? { contentHash: resultHash } : {}),
+      turn: args.turnIndex,
+    };
+  }
+
+  /**
+   * §19 M5-?：tool-recovery —— 自动跑补救工具并把结果拼进 LLM tool_result。
+   * 失败时包好 try/catch（auto-recovery 自身失败也不能影响主流程）。
+   */
+  private async tryAutoRecovery(args: {
+    toolName: string;
+    args: unknown;
+    out: PipelineRunOutput;
+    ctx: ToolExecutionContext;
+  }): Promise<{ invoked: boolean; toolResultText: string } | null> {
+    try {
+      const toolsMap = new Map<string, Tool>();
+      // OrchestratorDeps.tools 是 Map<string, Tool>；从 deps 拿
+      const tools = (this.deps as unknown as { tools: Map<string, Tool> }).tools;
+      if (tools instanceof Map) {
+        for (const [name, tool] of tools.entries()) toolsMap.set(name, tool);
+      }
+      const { defaultRecoveryHook } = await import('./tool-recovery.ts');
+      const result = await defaultRecoveryHook({
+        primary: { toolName: args.toolName, args: args.args, out: args.out },
+        tools: toolsMap,
+        ctx: args.ctx,
+      });
+      return result;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * §19 M5-?：构造 recovery 子调用需要的 ctx —— 同 sessionId / runId / workspaceRoot /
+   * signal，但 toolCallId 不同（每次都新发）。emit / requestPermission 用 no-op。
+   */
+  private buildRecoveryCtx(
+    sessionId: SessionId,
+    runId: RunId,
+    workspaceRoot: string,
+    signal: AbortSignal,
+  ): ToolExecutionContext {
+    return {
+      sessionId,
+      runId,
+      toolCallId: newToolCallId(),
+      workspaceRoot,
+      signal,
+      services: this.deps.services ?? EMPTY_SERVICES,
+      emit() {},
+      async requestPermission() {
+        return { effect: 'allow', scope: 'once', remembered: false };
+      },
+      logger: { info() {}, warn() {}, error() {}, debug() {} } as never,
+      budget: { remainingTokens: 0, remainingMs: 0 },
+      startTime: Date.now(),
+    };
   }
 }
 
@@ -1782,11 +1999,17 @@ function llmMessageToHistoryPart(
 }
 
 // M3-12：简单关键字扫描（与 MemoryExtractor 默认规则对齐），后续 M5-22 接 LLM classifier
-function collectExplicitCandidates(
+// v1.84 §B（修 reflection scope）：caller 提供的 scope（来自 StartInput.reflectProjectKey/UserId）
+//   缺省时仍写空 scope —— fail-closed recall 会过滤掉，等同于「写了但召回不可见」。
+//   旧路径就是这样，保留作为 fallback，但调用方应主动注入。
+//
+// `_test` 后缀：仅供 reflect-scope.test.ts 单元测试访问；不是公开契约。
+export function collectExplicitCandidates(
   m: RunMessage,
   runId: RunId,
   seen: Set<string>,
   out: ReflectContext['candidates'],
+  reflectScope: { projectKey?: string; userId?: string } = {},
 ): void {
   for (const r of EXPLICIT_INTENT_PATTERNS) {
     const match = r.re.exec(m.content);
@@ -1800,7 +2023,7 @@ function collectExplicitCandidates(
       layer: 'longterm',
       kind: r.kind,
       content: captured,
-      scope: {},
+      scope: reflectScope,
       status: 'candidate',
       confidence: r.kind === 'user_preference' ? 1.0 : 0.9,
       source: { type: 'agent_reflection', runId },

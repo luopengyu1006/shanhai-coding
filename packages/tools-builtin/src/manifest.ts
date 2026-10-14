@@ -1,5 +1,148 @@
-import type { ToolManifest, ToolResultContent } from '@shanhai/contracts';
+import type {
+  FailureRecoveryHint,
+  ShanhaiError,
+  ToolErrorPayload,
+  ToolExample,
+  ToolManifest,
+  ToolOutputMeta,
+  ToolResultContent,
+} from '@shanhai/contracts';
 import { asArtifactId } from '@shanhai/contracts';
+
+/** 构造统一的 ToolErrorPayload（避免每个工具重复对象字面量）。 */
+export function mkToolError(payload: ToolErrorPayload): ToolErrorPayload {
+  return payload;
+}
+
+/** 把 ToolErrorPayload 挂到 ShanhaiError.details（用稳定 key，避免字符串拼接漂移）。 */
+export function withToolError(
+  err: ShanhaiError,
+  payload: ToolErrorPayload,
+): ShanhaiError {
+  if (err.details) {
+    (err.details as Record<string, unknown>)[TOOL_ERROR_DETAIL_KEY] = payload;
+  } else {
+    // ShanhaiErrorInit.details 是 readonly；构造时直接传入。
+    Object.assign(err, { details: { [TOOL_ERROR_DETAIL_KEY]: payload } });
+  }
+  return err;
+}
+
+/** 与 contracts.TOOL_ERROR_PAYLOAD_KEY 同义；本地化常量避免循环。 */
+export const TOOL_ERROR_DETAIL_KEY = 'toolError';
+
+/** 构造一个空的输出 meta（绝大多数 builtin 工具的默认起点）。 */
+export function emptyMeta(): ToolOutputMeta {
+  return { truncated: false };
+}
+
+export function truncatedMeta(opts: {
+  totalItems: number;
+  returnedItems: number;
+  nextAction: string;
+  artifactId?: string;
+}): ToolOutputMeta {
+  return {
+    truncated: true,
+    totalItems: opts.totalItems,
+    returnedItems: opts.returnedItems,
+    nextAction: opts.nextAction,
+    ...(opts.artifactId ? { artifactId: opts.artifactId } : {}),
+  };
+}
+
+/**
+ * Strict schema for path-like fields. Rejects empty / leading-tilde /
+ * workspaceRoot-prefixed paths (LLMs frequently write those by reflex).
+ * Accepts POSIX / Windows drive / UNC share / relative.
+ */
+export function pathSchema(opts?: { fileOnly?: boolean; description?: string }): {
+  type: 'string';
+  minLength: number;
+  pattern: string;
+  description: string;
+} {
+  const pattern = opts?.fileOnly
+    ? '^(/|[A-Za-z]:[/\\\\]|\\\\.|[^/\\\\]).*[^/\\\\]$'
+    : '^(/|[A-Za-z]:[/\\\\]|\\\\.|[^/\\\\]).*$';
+  return {
+    type: 'string',
+    minLength: 1,
+    pattern,
+    description:
+      opts?.description ?? '工作区内绝对或相对路径；相对路径会以 ctx.workspaceRoot 为基准',
+  };
+}
+
+/** shell 命令字段 schema：minLength + 至少 1 字符 + 不允许纯空白 */
+export function commandSchema(opts?: { description?: string }): {
+  type: 'string';
+  minLength: 1;
+  pattern: string;
+  description: string;
+} {
+  return {
+    type: 'string',
+    minLength: 1,
+    // 拒绝纯空白 / 控制字符；允许管道 / 重定向 / &&
+    pattern: '^\\s*\\S.*$',
+    description: opts?.description ?? '完整 shell 命令（含管道 / 重定向 / && 等）',
+  };
+}
+
+/** glob pattern schema：限制字符集避免错写为 regex */
+export function globPatternSchema(): {
+  type: 'string';
+  minLength: number;
+  pattern: string;
+  description: string;
+} {
+  return {
+    type: 'string',
+    minLength: 1,
+    // glob 字符集：** * ? [] {} ；不允许 : / 等（防止路径里夹 glob）
+    pattern: '^[\\w.*?\\[\\]{}/\\\\-]+$',
+    description: 'glob 模式（** / * / ? / [] / {}），如 "**/*.ts"',
+  };
+}
+
+/** grep pattern schema：必须有内容，不允许空字符串 */
+export function grepPatternSchema(): {
+  type: 'string';
+  minLength: number;
+  description: string;
+} {
+  return {
+    type: 'string',
+    minLength: 1,
+    description: 'ripgrep 正则（默认大小写敏感；caseInsensitive=true 时忽略大小写）',
+  };
+}
+
+/**
+ * sharpenDescription() - canonicalize description / whenToUse / whenNotToUse
+ * so every manifest answers: what, when, when-not.
+ */
+export function sharpenDescription(opts: {
+  what: string;
+  whenToUse: string[];
+  whenNotToUse: string[];
+  invariants?: string[];
+}): { description: string; whenToUse: string; whenNotToUse: string } {
+  const lines: string[] = [];
+  lines.push(opts.what);
+  if (opts.invariants && opts.invariants.length > 0) {
+    lines.push(`约束：${opts.invariants.join('；')}。`);
+  }
+  lines.push('适用：' + opts.whenToUse.slice(0, 5).join('；') + '。');
+  lines.push('不适用：' + opts.whenNotToUse.slice(0, 5).join('；') + '。');
+  const description = lines.join(' ');
+  return {
+    description,
+    whenToUse: opts.whenToUse[0] ?? opts.what,
+    whenNotToUse: opts.whenNotToUse.slice(0, 3).join('；'),
+  };
+}
 
 export interface ReadFileInput {
   path: string;
@@ -11,17 +154,25 @@ export interface ReadFileOutput {
   content: string;
   totalLines: number;
   totalBytes: number;
+  /** 读到的内容的稳定 hash（sha256 hex，前 16 字符）；供 write_file / search_replace 冲突检测。 */
+  contentHash: string;
   artifactId?: string;
+  meta: ToolOutputMeta;
 }
 
 export interface WriteFileInput {
   path: string;
   content: string;
+  /** 可选：read_file 返回的 contentHash，用于检测外部修改导致的覆盖冲突。 */
+  expectedContentHash?: string;
 }
 
 export interface WriteFileOutput {
   bytes: number;
   lines: number;
+  /** 写完后立即重算的 contentHash，模型可保留以备后续 edit。 */
+  contentHash: string;
+  meta: ToolOutputMeta;
 }
 
 export interface SearchReplaceInput {
@@ -29,11 +180,18 @@ export interface SearchReplaceInput {
   oldString: string;
   newString: string;
   replaceAll?: boolean;
+  /** 可选：read_file 返回的 contentHash。detect 冲突。 */
+  expectedContentHash?: string;
 }
 
 export interface SearchReplaceOutput {
   replacements: number;
   diffPreview: string;
+  /** 替换后的内容 hash；模型可保留以备后续 edit。 */
+  contentHash: string;
+  /** 当 oldString 找不到时，给出的最相似行候选（最多 5 条）。 */
+  suggestions?: Array<{ line: number; snippet: string; similarity: number }>;
+  meta: ToolOutputMeta;
 }
 
 export interface ListDirInput {
@@ -44,6 +202,7 @@ export interface ListDirInput {
 
 export interface ListDirOutput {
   entries: Array<{ path: string; type: 'file' | 'dir'; size: number }>;
+  meta: ToolOutputMeta;
 }
 
 export interface GlobInput {
@@ -53,6 +212,7 @@ export interface GlobInput {
 
 export interface GlobOutput {
   files: Array<{ path: string; mtimeMs: number }>;
+  meta: ToolOutputMeta;
 }
 
 export interface GrepInput {
@@ -73,6 +233,7 @@ export interface GrepHit {
 export interface GrepOutput {
   hits: GrepHit[];
   totalHits: number;
+  meta: ToolOutputMeta;
 }
 
 export interface RetrievalSearchInput {
@@ -95,6 +256,7 @@ export interface RetrievalSearchOutput {
   totalHits: number;
   /** §5.6.4 semantic channel 状态；enabled=false 时 hits=[]（与 degrade 语义一致） */
   channelEnabled: boolean;
+  meta: ToolOutputMeta;
 }
 
 export interface FileInfoInput {
@@ -107,6 +269,7 @@ export interface FileInfoOutput {
   isBinary: boolean;
   lines: number;
   encoding: string;
+  meta: ToolOutputMeta;
 }
 
 export interface RunCommandInput {
@@ -118,10 +281,16 @@ export interface RunCommandInput {
 
 export interface RunCommandOutput {
   exitCode: number;
+  /** stdout 可能被截断并外部化为 artifactId（见 meta.truncated）。 */
   stdout: string;
   stderr: string;
   durationMs: number;
+  /**
+   * blocking=false 时：是子进程 OS PID（供后续 ps / kill 使用）。
+   * stdout/stderr 截断时：是 artifact id，可通过 artifact_read 取回。
+   */
   artifactId?: string;
+  meta: ToolOutputMeta;
 }
 
 export interface TodoItem {
@@ -137,6 +306,7 @@ export interface TodoWriteInput {
 
 export interface TodoWriteOutput {
   count: number;
+  meta: ToolOutputMeta;
 }
 
 export interface AskUserInput {
@@ -150,6 +320,7 @@ export interface AskUserInput {
 
 export interface AskUserOutput {
   answers: Record<string, string>;
+  meta: ToolOutputMeta;
 }
 
 export interface FinishRunInput {
@@ -159,6 +330,7 @@ export interface FinishRunInput {
 
 export interface FinishRunOutput {
   status: string;
+  meta: ToolOutputMeta;
 }
 
 export interface ArtifactReadInput {
@@ -170,6 +342,7 @@ export interface ArtifactReadInput {
 export interface ArtifactReadOutput {
   content: string;
   totalLines: number;
+  meta: ToolOutputMeta;
 }
 
 export interface ArtifactListInput {
@@ -184,6 +357,7 @@ export interface ArtifactListOutput {
     preview: string;
     summary: string;
   }>;
+  meta: ToolOutputMeta;
 }
 
 export interface ReportProgressInput {
@@ -194,6 +368,7 @@ export interface ReportProgressInput {
 
 export interface ReportProgressOutput {
   emitted: boolean;
+  meta: ToolOutputMeta;
 }
 
 export interface ScratchpadWriteInput {
@@ -202,6 +377,7 @@ export interface ScratchpadWriteInput {
 
 export interface ScratchpadWriteOutput {
   written: boolean;
+  meta: ToolOutputMeta;
 }
 
 export function makeManifest<_T>(opts: {
@@ -218,6 +394,14 @@ export function makeManifest<_T>(opts: {
   origin: ToolManifest['origin'];
   cost: ToolManifest['cost'];
   schema: unknown;
+  /** 调用样例，渲染进模型上下文帮模型少猜。 */
+  examples?: ToolExample[];
+  /** 失败恢复指引（按 ShanhaiError.code 路由）。 */
+  failureRecovery?: FailureRecoveryHint[];
+  /** 与本工具在语义上重叠 / 二选一的工具名。 */
+  conflictsWith?: string[];
+  /** 工具运行所需的 ctx.services 字段名（如 'retrieval' / 'memory'）。 */
+  requiredCapabilities?: string[];
 }): ToolManifest {
   return {
     name: opts.name,
@@ -240,6 +424,10 @@ export function makeManifest<_T>(opts: {
     origin: opts.origin,
     cacheable: false,
     schemaTokens: 0,
+    ...(opts.examples ? { examples: opts.examples } : {}),
+    ...(opts.failureRecovery ? { failureRecovery: opts.failureRecovery } : {}),
+    ...(opts.conflictsWith ? { conflictsWith: opts.conflictsWith } : {}),
+    ...(opts.requiredCapabilities ? { requiredCapabilities: opts.requiredCapabilities } : {}),
   };
 }
 

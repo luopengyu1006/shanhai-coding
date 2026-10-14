@@ -99,6 +99,45 @@ export function makeMessage(role: StoreMessage['role'], text: string): StoreMess
   };
 }
 
+/**
+ * §Bug-fix：把当前 session 的 user/system 消息 + 已完成的 assistant run，
+ *   按时间交错合并成 StartInput.history 形态。
+ *   修复 v1.83 之前「每次 send 都是独立 turn」的回归 —— LLM 看不到上文。
+ *   不带 tool_calls：工具调用历史留 main 侧 EventStore 在 orchestrator 内部处理。
+ *   role 限 'user' | 'assistant' | 'system' | 'tool'，由 caller 负责白名单收敛。
+ */
+export interface HistoryTurn {
+  role: 'user' | 'assistant' | 'system' | 'tool';
+  content: string;
+}
+export interface AssistantTurnLite {
+  text: string;
+  startedAt: string;
+}
+export function buildHistoryForSend(
+  prior: readonly StoreMessage[] | undefined,
+  runs: readonly AssistantTurnLite[] | undefined,
+): HistoryTurn[] {
+  type Item = { at: number; turn: HistoryTurn };
+  const merged: Item[] = [];
+  if (prior) {
+    for (const m of prior) {
+      if (m.role === 'user') merged.push({ at: Date.parse(m.timestamp), turn: { role: 'user', content: m.text } });
+      else if (m.role === 'system') merged.push({ at: Date.parse(m.timestamp), turn: { role: 'system', content: m.text } });
+    }
+  }
+  if (runs) {
+    for (const r of runs) {
+      // streaming 中的 run 不要带：内容不完整
+      if (!r.text || r.text.length === 0) continue;
+      merged.push({ at: Date.parse(r.startedAt), turn: { role: 'assistant', content: r.text } });
+    }
+  }
+  // 时间正序；同时间戳时 user 先于 assistant（保持对话顺序稳定）
+  merged.sort((a, b) => a.at - b.at || (a.turn.role === 'user' ? -1 : 1));
+  return merged.map((x) => x.turn);
+}
+
 export function useShanhaiActions(api: ShanhaiApi | null): ShanhaiActions {
   const store = useSessionStoreHandle();
 
@@ -181,12 +220,20 @@ export function useShanhaiActions(api: ShanhaiApi | null): ShanhaiActions {
           }, 600);
           return;
         }
+        // 上下文携带：把当前 session 已有 user/system 消息 + 已完成 assistant run
+        //   按时间交错合并成 history 传给 main。修复 v1.83 之前「每次 send 都是独立
+        //   turn」的回归 —— LLM 现在能看到全量上文。
+        const s = store?.getState();
+        const priorHistory = buildHistoryForSend(
+          s?.messagesBySession[sid],
+          s?.runsBySession[sid],
+        );
         // eslint-disable-next-line no-console
-        console.log(`[shanhai:onSend] invoke shanhai.session.send sid=${sid}`);
+        console.log(`[shanhai:onSend] invoke shanhai.session.send sid=${sid} history=${priorHistory.length}`);
         void api
           .invoke(
             'shanhai.session.send',
-            { sessionId: sid, text: value },
+            { sessionId: sid, text: value, history: priorHistory },
             cryptoRandomId(),
           )
           .then((res) => {

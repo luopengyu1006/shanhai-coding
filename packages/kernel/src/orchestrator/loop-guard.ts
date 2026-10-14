@@ -23,7 +23,7 @@ import type {
   Message,
   RunId,
 } from '@shanhai/contracts';
-import { canonicalStringify, newMessageId, sha256Hex } from '@shanhai/contracts';
+import { newMessageId } from '@shanhai/contracts';
 
 export interface LoopGuardOptions {
   windowSize?: number;
@@ -72,6 +72,11 @@ interface ObservationRecord {
 export class LoopGuard {
   private readonly opts: Required<LoopGuardOptions>;
   private readonly buffer: ObservationRecord[] = [];
+  // §19 M5-?：实际触发的 nudgeMessage 文本环形 buffer，给 assembleContext 注入
+  //   system prompt 使用；之前 ObservationRecord 不存 nudgeMessage，verdict.nudgeMessage
+  //   在 checkXxx 返回时即时生成没被收集，导致 PromptBuilder 一直拿空列表。
+  private readonly recentNudges: string[] = [];
+  private readonly maxRecentNudges = 20;
   private readonly emitter = new EventEmitter();
   // §10.3 budget_burn：连续触发次数（首次 warn，连续 2 次 compact + nudge）
   private budgetBurnStreak = 0;
@@ -85,25 +90,33 @@ export class LoopGuard {
     this.buffer.push(rec);
     while (this.buffer.length > this.opts.windowSize) this.buffer.shift();
 
+    const verdicts: LoopGuardVerdict[] = [];
     const repeat = this.checkRepeat(rec);
-    if (repeat) return repeat;
-
+    if (repeat) verdicts.push(repeat);
     const failedEdit = this.checkFailedEdit(rec);
-    if (failedEdit) return failedEdit;
-
+    if (failedEdit) verdicts.push(failedEdit);
     const oscillation = this.checkOscillation(rec);
-    if (oscillation) return oscillation;
-
+    if (oscillation) verdicts.push(oscillation);
     const noProgress = this.checkNoProgress();
-    if (noProgress) return noProgress;
-
+    if (noProgress) verdicts.push(noProgress);
     const budgetBurn = this.checkBudgetBurn(rec);
-    if (budgetBurn) return budgetBurn;
-
+    if (budgetBurn) verdicts.push(budgetBurn);
     const turnSoft = this.checkTurnSoftLimit(rec);
-    if (turnSoft) return turnSoft;
+    if (turnSoft) verdicts.push(turnSoft);
 
-    return null;
+    // §19 M5-?：把触发的 nudge 文本收集进 recentNudges（环形 buffer），让
+    //   assembleContext → PromptBuilder 能拼进 system prompt 让模型看见。
+    for (const v of verdicts) {
+      if (v.nudgeMessage) this.recordNudge(v.nudgeMessage);
+    }
+
+    // 优先返回最高优先级 verdict（ask_user > strategy_switch > rollback > nudge > warn）
+    return verdicts.sort((a, b) => priority(b.action) - priority(a.action))[0] ?? null;
+  }
+
+  private recordNudge(text: string): void {
+    this.recentNudges.push(text);
+    while (this.recentNudges.length > this.maxRecentNudges) this.recentNudges.shift();
   }
 
   private checkRepeat(rec: ObservationRecord): LoopGuardVerdict | null {
@@ -271,16 +284,14 @@ export class LoopGuard {
 
   // J-1 / ADR-0033 · L1.4：assembleContext 闭包取最近 N 条 nudge 文本
   //   取 §10.3 八类触发的 nudgeMessage（不走 emit event；assembleContext 在 run 中调）
+  //
+  // §19 M5-?：改为「按触发时间顺序」返回最近 N 条实际触发的 nudgeMessage。
+  //   PromptBuilder 看到非空列表就会拼进 system prompt，模型下一轮立即获得
+  //   「请换策略 / 请 ask_user」的明确指令，runtime 主动打断循环。
   getRecentNudgeMessages(maxCount = 5): readonly string[] {
-    const out: string[] = [];
-    for (let i = this.buffer.length - 1; i >= 0 && out.length < maxCount; i -= 1) {
-      const rec = this.buffer[i];
-      if (rec == null) continue;
-      // ObservationRecord 不存 nudgeMessage（emit 时才生成）；这里用 rec.name + rec.kind 作为占位
-      //   L1.4 实装时直接返回 rec.kind + count 信息即可
-      out.push(`${rec.kind}:${rec.name} (${rec.turn})`);
-    }
-    return out.reverse();
+    if (this.recentNudges.length === 0) return [];
+    const start = Math.max(0, this.recentNudges.length - maxCount);
+    return this.recentNudges.slice(start);
   }
 
   emit(v: LoopGuardVerdict, runId: RunId | null): void {
@@ -289,7 +300,26 @@ export class LoopGuard {
 
   reset(): void {
     this.buffer.length = 0;
+    this.recentNudges.length = 0;
     this.budgetBurnStreak = 0;
+  }
+}
+
+// action 优先级：数字越大越靠前（用于在多个 verdict 同时触发时挑出最严重的）。
+function priority(action: LoopGuardVerdict['action']): number {
+  switch (action) {
+    case 'ask_user':
+      return 5;
+    case 'rollback':
+      return 4;
+    case 'strategy_switch':
+      return 3;
+    case 'nudge':
+      return 1;
+    case 'warn':
+      return 0;
+    default:
+      return -1;
   }
 }
 
@@ -310,9 +340,10 @@ function toRecord(obs: LoopGuardObservation): ObservationRecord {
     completionTokens: obs.completionTokens,
     turn,
   };
-  // §10.3：argsHash = sha256(规范化 JSON)，仅工具调用层需要归一化
-  if (obs.kind === 'tool_call') {
-    rec.argsHash = sha256Hex(canonicalStringify(obs.argsHash));
+  // §10.3：argsHash = sha256(规范化 JSON)。orchestrator 已经把 args 哈希成 argsHash 传入；
+  //   这里直接透传，不再二次 hash（否则就是 sha256(sha256(args))，语义错乱）。
+  if (obs.kind === 'tool_call' || obs.kind === 'file_write') {
+    rec.argsHash = obs.argsHash ?? '';
   }
   return rec;
 }

@@ -541,6 +541,263 @@
 }
 
 /* ============================================================================
+ * Markdown 渲染（zh-md-*）— v1.84 接入
+ *
+ *   .text 现在承载的是 Markdown 渲染结果：包了一层 <div class="zh-md">，
+ *   内部依次是 heading / paragraph / list / pre / table / blockquote / hr。
+ *   样式目标：保留原有「素宣 + 米黄字 + 朱砂点缀」气质，不与已有角色样式冲突。
+ * ========================================================================== */
+.zh-md {
+  display: block;
+  font-size: 14px;
+  line-height: 1.78;
+  color: var(--zh-ink);
+  font-family: var(--zh-font-serif);
+}
+.zh-md > *:first-child {
+  margin-top: 0;
+}
+.zh-md > *:last-child {
+  margin-bottom: 0;
+}
+
+/* 段落 */
+.zh-md-p {
+  margin: 8px 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.zh-md-p:has(+ .zh-md-p) {
+  margin-bottom: 4px;
+}
+
+/* 标题：H1 朱砂横线、H2 铜金细线，H3-H6 字号递减 */
+.zh-md-h {
+  margin: 14px 0 8px;
+  font-family: var(--zh-font-serif);
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  line-height: 1.35;
+  color: var(--zh-ink);
+}
+.zh-md-h1 {
+  font-size: 20px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid color-mix(in srgb, var(--zh-vermilion) 50%, transparent);
+}
+.zh-md-h2 {
+  font-size: 18px;
+  padding-bottom: 4px;
+  border-bottom: 1px solid color-mix(in srgb, var(--zh-bronze-strong) 40%, transparent);
+}
+.zh-md-h3 {
+  font-size: 16px;
+  color: var(--zh-bronze-strong);
+}
+.zh-md-h4 {
+  font-size: 15px;
+  color: var(--zh-ink-soft);
+}
+.zh-md-h5 {
+  font-size: 14px;
+  color: var(--zh-ink-mute);
+}
+.zh-md-h6 {
+  font-size: 13px;
+  color: var(--zh-ink-mute);
+  letter-spacing: 0.16em;
+}
+
+/* 行内：粗体 / 斜体 / 删除线 / 行内代码 */
+.zh-md-strong {
+  font-weight: 700;
+  color: color-mix(in srgb, var(--zh-ink) 92%, var(--zh-bronze-strong));
+}
+.zh-md-em {
+  font-style: italic;
+  color: color-mix(in srgb, var(--zh-ink) 90%, var(--zh-jade-strong));
+}
+.zh-md-strike {
+  text-decoration: line-through;
+  color: var(--zh-ink-mute);
+}
+.zh-md-code {
+  font-family: var(--zh-font-mono);
+  font-size: 0.92em;
+  padding: 1px 6px;
+  margin: 0 2px;
+  background: color-mix(in srgb, var(--zh-jade-strong) 12%, var(--zh-bg-inset));
+  border: 1px solid color-mix(in srgb, var(--zh-jade-strong) 25%, transparent);
+  border-radius: 4px;
+  color: color-mix(in srgb, var(--zh-ink) 88%, var(--zh-jade-strong));
+  word-break: break-word;
+}
+
+/* 代码块：墨色虚框 + 等宽字 */
+.zh-md-pre {
+  margin: 10px 0;
+  padding: 12px 14px;
+  background: var(--zh-bg-inset);
+  border: 1px dashed color-mix(in srgb, var(--zh-jade-strong) 35%, transparent);
+  border-radius: var(--zh-r-2);
+  font-family: var(--zh-font-mono);
+  font-size: 12.5px;
+  line-height: 1.7;
+  color: color-mix(in srgb, var(--zh-ink) 90%, var(--zh-jade-strong));
+  overflow-x: auto;
+  white-space: pre;
+  word-break: normal;
+}
+.zh-md-pre code {
+  font-family: inherit;
+  background: transparent;
+  border: none;
+  padding: 0;
+  color: inherit;
+}
+
+/* 列表 */
+.zh-md-ul,
+.zh-md-ol {
+  margin: 8px 0;
+  padding-left: 22px;
+}
+.zh-md-li {
+  margin: 4px 0;
+}
+.zh-md-li::marker {
+  color: var(--zh-bronze-strong);
+}
+.zh-md-ol > .zh-md-li::marker {
+  font-variant-numeric: tabular-nums;
+}
+
+/* 引用：左侧朱砂竖条 */
+.zh-md-quote {
+  margin: 10px 0;
+  padding: 4px 12px;
+  border-left: 3px solid var(--zh-vermilion);
+  background: color-mix(in srgb, var(--zh-vermilion) 6%, transparent);
+  color: color-mix(in srgb, var(--zh-ink) 86%, var(--zh-ink-soft));
+  border-radius: 0 var(--zh-r-2) var(--zh-r-2) 0;
+}
+.zh-md-quote > *:first-child {
+  margin-top: 6px;
+}
+.zh-md-quote > *:last-child {
+  margin-bottom: 6px;
+}
+
+/* 分隔线 */
+.zh-md-hr {
+  margin: 14px 0;
+  border: none;
+  height: 1px;
+  background: linear-gradient(
+    90deg,
+    transparent,
+    color-mix(in srgb, var(--zh-bronze-strong) 60%, transparent),
+    transparent
+  );
+}
+
+/* 链接 */
+.zh-md-link {
+  color: var(--zh-vermilion-strong);
+  text-decoration: underline;
+  text-decoration-color: color-mix(in srgb, var(--zh-vermilion) 50%, transparent);
+  text-underline-offset: 2px;
+  transition: color var(--zh-motion-fast) var(--zh-ease);
+}
+.zh-md-link:hover {
+  color: var(--zh-vermilion);
+  text-decoration-color: var(--zh-vermilion);
+}
+.zh-md-autolink {
+  font-family: var(--zh-font-mono);
+  font-size: 0.92em;
+}
+
+/* 表格 */
+.zh-md-table-wrap {
+  margin: 10px 0;
+  overflow-x: auto;
+  border: 1px solid color-mix(in srgb, var(--zh-bronze-strong) 30%, transparent);
+  border-radius: var(--zh-r-2);
+}
+.zh-md-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+.zh-md-table th,
+.zh-md-table td {
+  padding: 8px 12px;
+  text-align: left;
+  border-bottom: 1px solid color-mix(in srgb, var(--zh-bronze-strong) 18%, transparent);
+}
+.zh-md-table th {
+  background: color-mix(in srgb, var(--zh-bronze-strong) 10%, var(--zh-bg-elevated));
+  font-weight: 600;
+  font-family: var(--zh-font-serif);
+  color: var(--zh-bronze-strong);
+  letter-spacing: 0.04em;
+}
+.zh-md-table tr:last-child td {
+  border-bottom: none;
+}
+.zh-md-table tr:nth-child(even) td {
+  background: color-mix(in srgb, var(--zh-bg-inset) 60%, transparent);
+}
+
+/* 流式时 .text 内的 Markdown 容器仍然要显示呼吸光（与既有 ::after 兼容） */
+.message-assistant[data-streaming="true"] .text .zh-md {
+  position: relative;
+}
+
+/* 用户气泡：白字 + 朱砂底，Markdown 颜色反转 */
+.message-user .text .zh-md,
+.message-user .text .zh-md-p,
+.message-user .text .zh-md-h {
+  color: #fff5e8;
+}
+.message-user .text .zh-md-strong {
+  color: #fff5e8;
+  text-shadow: 0 0 1px rgba(0, 0, 0, 0.2);
+}
+.message-user .text .zh-md-em {
+  color: #ffe6c2;
+}
+.message-user .text .zh-md-code {
+  background: rgba(0, 0, 0, 0.18);
+  border-color: rgba(255, 220, 200, 0.28);
+  color: #fff5e8;
+}
+.message-user .text .zh-md-pre {
+  background: rgba(0, 0, 0, 0.22);
+  border-color: rgba(255, 220, 200, 0.28);
+  color: #fff5e8;
+}
+.message-user .text .zh-md-link {
+  color: #fff5e8;
+  text-decoration-color: rgba(255, 245, 232, 0.6);
+}
+.message-user .text .zh-md-quote {
+  background: rgba(0, 0, 0, 0.18);
+  border-left-color: #fff5e8;
+  color: #fff5e8;
+}
+.message-user .text .zh-md-table th,
+.message-user .text .zh-md-table td {
+  border-bottom-color: rgba(255, 245, 232, 0.18);
+  color: #fff5e8;
+}
+.message-user .text .zh-md-table th {
+  background: rgba(0, 0, 0, 0.18);
+  color: #fff5e8;
+}
+
+/* ============================================================================
  * 输入区：.input-box / .input-box-frame / .input-actions / .zh-seal-button
  * ========================================================================== */
 

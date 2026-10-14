@@ -41,6 +41,24 @@ export type CapabilityRequirement =
   | { kind: 'feature'; name: string }
   | { kind: 'config'; path: string };
 
+/** 单条调用样例：description 描述场景，outputHint 提示期望结果。 */
+export interface ToolExample {
+  description: string;
+  input: Record<string, unknown>;
+  outputHint?: string;
+}
+
+/** 单条失败恢复指引：错误码 + 推荐下一步动作。 */
+export interface FailureRecoveryHint {
+  /** 工具返回的 ShanhaiError.code（ErrorCode 字符串之一） */
+  errorCode: string;
+  /** 推荐的下一步工具调用或动作（人类语言） */
+  nextAction: string;
+  /** 推荐调用的工具名（可选，便于模型对照） */
+  suggestedTool?: string;
+}
+
+/** 工具在语义上冲突的工具名清单——避免模型同时选择重叠的工具。 */
 export interface ToolManifest {
   name: string;
   version: string;
@@ -70,6 +88,14 @@ export interface ToolManifest {
   readOnly?: boolean;
   // 运行时开关（MCP / plugin 热重载时由 registry 强制设为 false 跳过）
   enabled?: boolean;
+  /** 调用样例：渲染到模型上下文帮模型少猜。 */
+  examples?: ToolExample[];
+  /** 失败恢复指引：按 errorCode 映射 nextAction。 */
+  failureRecovery?: FailureRecoveryHint[];
+  /** 与本工具在语义上重叠/二选一的工具名（帮助模型避免重复选择）。 */
+  conflictsWith?: string[];
+  /** 工具运行所需的 ctx.services 字段（让 LLM 看见依赖关系）。 */
+  requiredCapabilities?: string[];
 }
 
 export interface ToolCallRecord {
@@ -319,4 +345,71 @@ export function runTool<I, O>(
   const v = tool.validate(input);
   if (!v.ok) return Promise.resolve(v as unknown as ToolResult<O>);
   return tool.execute(v.value, ctx);
+}
+
+/**
+ * 工具语义错误码：与 ShanhaiError.code（ErrorCode）正交，是面向模型的更细分档。
+ * 工具返回的 ShanhaiError.details.toolErrorCode 可携带此值，runtime / 模型侧按
+ * toolErrorCode 路由恢复指引；fallback 是按 ErrorCode 粗路由（toJSON 已暴露）。
+ */
+export const TOOL_ERROR_CODES = [
+  /** 入参格式/类型/必填缺失；不可恢复（除非修改 input）。 */
+  'invalid_input',
+  /** 调用方按文件路径 hash 校验失败（read → write 间文件被外部改动）。 */
+  'conflict',
+  /** 资源/路径/终端不存在；通常是模型拼写错。 */
+  'resource_not_found',
+  /** 必须先做某前置步骤（read_file 等）。模型可补拉解。 */
+  'precondition_failed',
+  /** 运行时 service 未装配；不应静默退化。提示模型走替代工具。 */
+  'service_unavailable',
+  /** 权限被用户拒绝；不可重试。 */
+  'permission_denied',
+  /** 同步执行超时（run_command 等）。 */
+  'timeout',
+  /** 工具内部执行失败（OS / 磁盘错误等）。 */
+  'execution_failed',
+  /** 输出被截断；可放大 limit / maxResults / offset 二次拉。 */
+  'output_truncated',
+  /** 业务级拒绝（V4A 解析错、命令破坏性指令）。 */
+  'rejected',
+] as const;
+
+export type ToolErrorCode = (typeof TOOL_ERROR_CODES)[number];
+
+export function isToolErrorCode(value: unknown): value is ToolErrorCode {
+  return typeof value === 'string' && (TOOL_ERROR_CODES as readonly string[]).includes(value);
+}
+
+/** 单条结构化错误：code + 人类文案 + 建议下一步。 */
+export interface ToolErrorPayload {
+  /** 语义错误码（TOOL_ERROR_CODES 之一）；比 ShanhaiError.code 更细。 */
+  toolErrorCode: ToolErrorCode;
+  /** 人类可读的错误说明。 */
+  message: string;
+  /** 是否可重试（不改 input / 重试相同调用）。 */
+  retryable: boolean;
+  /** 推荐的下一步工具调用或动作。 */
+  nextAction?: string;
+  /** 推荐调用的工具名（便于模型对照）。 */
+  suggestedTool?: string;
+  /** 结构化上下文（path / hash / occurrences / ...）。 */
+  details?: Record<string, unknown>;
+}
+
+/** 给 ShanhaiError.details 注入 ToolErrorPayload 的 key。 */
+export const TOOL_ERROR_PAYLOAD_KEY = 'toolError' as const;
+
+/** 通用输出元信息：所有 builtin 工具的输出末尾统一带一份。 */
+export interface ToolOutputMeta {
+  /** 结果是否被截断（与代码层 limit / maxResults / externalize 阈值相关）。 */
+  truncated: boolean;
+  /** 完整结果外部化的 artifact id（如有）。 */
+  artifactId?: string;
+  /** 总条目数（hits / entries / lines）；model 可据此决定要不要补拉。 */
+  totalItems?: number;
+  /** 实际返回条目数。 */
+  returnedItems?: number;
+  /** 下一段建议动作（人类语言）。 */
+  nextAction?: string;
 }

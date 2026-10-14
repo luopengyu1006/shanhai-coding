@@ -308,8 +308,15 @@ function matchesMemoryFilter(e: MemoryEntry, filter: MemoryFilter): boolean {
 }
 
 // recallByLayer 的 scope 语义：projectKey 优先，其次 userId（与 repo SQL 的 else-if 一致）
+//
+// v1.84 §B（修 B2）：fail-closed —— 任何 scope 维度都没传时，recall 必须返回空。
+//   原行为 `return true` 会让漏传 scope 的 caller 拿到整个 longterm/project 池，
+//   进而污染 LLM system prompt（「重启后带着上次启动的内容」就是这个路径）。
+//   SPEC §7.1 / memory.ts MemoryScope 注释明确 sessionId 是 working 层的字段，
+//   caller 给 longterm/project recall 传 sessionId 是类目错配 —— 应直接拒绝匹配。
 function matchesRecallScope(entryScope: MemoryScope, scope: MemoryScope): boolean {
   if (scope.projectKey) return entryScope.projectKey === scope.projectKey;
   if (scope.userId) return entryScope.userId === scope.userId;
-  return true;
+  // 无任何 scope 维度 → fail closed
+  return false;
 }

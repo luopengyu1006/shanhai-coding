@@ -8,6 +8,8 @@ import {
   sha256Hex,
   type Tool,
   type ToolCallRecord,
+  type ToolErrorCode,
+  type ToolErrorPayload,
   type ToolExecutionContext,
 } from '@shanhai/contracts';
 
@@ -55,7 +57,21 @@ export interface PipelineInput {
 export interface PipelineOutput {
   status: 'ok' | 'failed' | 'denied' | 'aborted';
   value?: unknown;
-  error?: { code: string; message: string };
+  /**
+   * 结构化错误。toolErrorCode / nextAction / suggestedTool 来自 tools-builtin 塞进
+   * ShanhaiError.details.toolError 的 ToolErrorPayload（§19 M5-?）；过去 pipeline 只
+   * 提 message 一行，导致 LLM 看不到「下一步该改用什么 / 不要再重试」——模型反复盲调
+   * 同一工具浪费 token。这里把整个 payload 提到顶层。
+   */
+  error?: {
+    code: string;
+    message: string;
+    toolErrorCode?: ToolErrorCode;
+    retryable?: boolean;
+    nextAction?: string;
+    suggestedTool?: string;
+    details?: Record<string, unknown>;
+  };
   artifactRef?: { artifactId: string; summary: string; preview: string; totalBytes: number };
   snapshotId?: string;
   durationMs: number;
@@ -105,7 +121,14 @@ export class ToolPipeline {
     // M1-11 Tool 协议：run/execute 返回 ToolResult 信封（{ok,value} | {ok:false,error}）
     const unwrapped = unwrapToolResult(result);
     if (!unwrapped.ok) {
-      return this.fail(input, 'E_TOOL_EXECUTION', unwrapped.message, start, 'failed');
+      return this.fail(
+        input,
+        'E_TOOL_EXECUTION',
+        unwrapped.message,
+        start,
+        'failed',
+        unwrapped.toolError,
+      );
     }
     const value = unwrapped.value;
 
@@ -242,11 +265,24 @@ export class ToolPipeline {
     message: string,
     start: number,
     status: 'failed' | 'denied' = 'failed',
+    toolError?: ToolErrorPayload,
   ): PipelineOutput {
     const durationMs = Date.now() - start;
     return {
       status,
-      error: { code, message },
+      error: toolError
+        ? {
+            code,
+            message,
+            toolErrorCode: toolError.toolErrorCode,
+            retryable: toolError.retryable,
+            ...(toolError.nextAction !== undefined ? { nextAction: toolError.nextAction } : {}),
+            ...(toolError.suggestedTool !== undefined
+              ? { suggestedTool: toolError.suggestedTool }
+              : {}),
+            ...(toolError.details !== undefined ? { details: toolError.details } : {}),
+          }
+        : { code, message },
       durationMs,
       record: {
         id: input.ctx.toolCallId,
@@ -320,14 +356,34 @@ function stringifyResult(result: unknown): string {
 
 // ToolResult 信封解包：{ok:true,value} → value；{ok:false,error} → 失败；
 // 非信封（历史/宽松实现直接返回裸值）→ 原样透传。
+// §19 M5-?：失败路径同时提取 error.details.toolError（tools-builtin 注入的
+//   ToolErrorPayload），让上层把 toolErrorCode/nextAction/suggestedTool 拼进
+//   LLM 可见的错误消息（避免模型盲调同一工具浪费 token）。
 function unwrapToolResult(
   result: unknown,
-): { ok: true; value: unknown } | { ok: false; message: string } {
+): {
+  ok: true;
+  value: unknown;
+} | { ok: false; message: string; toolError?: ToolErrorPayload } {
   if (result !== null && typeof result === 'object' && 'ok' in result) {
-    const r = result as { ok: unknown; value?: unknown; error?: { message?: string } };
+    const r = result as {
+      ok: unknown;
+      value?: unknown;
+      error?: { message?: string; details?: Record<string, unknown> };
+    };
     if (r.ok === true) return { ok: true, value: r.value };
     if (r.ok === false) {
-      return { ok: false, message: r.error?.message ?? 'tool returned a failure result' };
+      const details = r.error?.details;
+      const te = details?.['toolError'];
+      const toolError =
+        details && typeof te === 'object' && te !== null
+          ? (te as ToolErrorPayload)
+          : undefined;
+      return {
+        ok: false,
+        message: r.error?.message ?? 'tool returned a failure result',
+        ...(toolError ? { toolError } : {}),
+      };
     }
   }
   return { ok: true, value: result };

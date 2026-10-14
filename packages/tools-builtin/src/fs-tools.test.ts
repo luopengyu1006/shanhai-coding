@@ -6,9 +6,17 @@
 //     ③ LRU 命中优先：maxAccess 越大越被保留
 //     ④ 跨 session 隔离：sessionA 的 read 不影响 sessionB
 //     ⑤ getReadTrackerSize 与 clearReadTracker API 配套
+//     ⑥ §19 M5-?：升级为 path→contentHash 追踪后，getReadHash 可查回 hash；
+//       多次 markRead 同一 path 时会刷新 hash（覆盖式语义）。
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { clearReadTracker, getReadTracker, getReadTrackerSize, markRead } from './fs-tools.ts';
+import {
+  clearReadTracker,
+  getReadHash,
+  getReadTracker,
+  getReadTrackerSize,
+  markRead,
+} from './fs-tools.ts';
 
 describe('L5.1 · writeFileReadTracker LRU + cleanup', () => {
   let now: number;
@@ -23,18 +31,18 @@ describe('L5.1 · writeFileReadTracker LRU + cleanup', () => {
     for (const k of [...getReadTracker().keys()]) clearReadTracker(k);
   });
 
-  it('markRead / hasRead basic round-trip via getReadTracker', () => {
-    markRead('s1', '/a.ts');
-    markRead('s1', '/b.ts');
+  it('markRead / getReadHash basic round-trip via getReadTracker', () => {
+    markRead('s1', '/a.ts', 'hash_a');
+    markRead('s1', '/b.ts', 'hash_b');
     const t = getReadTracker();
-    expect(t.get('s1')?.paths.has('/a.ts')).toBe(true);
-    expect(t.get('s1')?.paths.has('/b.ts')).toBe(true);
+    expect(getReadHash('s1', '/a.ts')).toBe('hash_a');
+    expect(getReadHash('s1', '/b.ts')).toBe('hash_b');
     expect(t.get('s1')?.lastAccess).toBeGreaterThan(0);
     expect(getReadTrackerSize()).toBe(1);
   });
 
   it('clearReadTracker removes session entry and returns true on hit, false on miss', () => {
-    markRead('s1', '/a.ts');
+    markRead('s1', '/a.ts', 'h');
     expect(clearReadTracker('s1')).toBe(true);
     expect(getReadTrackerSize()).toBe(0);
     // 二次 clear 返 false（已不存在）
@@ -42,14 +50,19 @@ describe('L5.1 · writeFileReadTracker LRU + cleanup', () => {
   });
 
   it('cross-session isolation: sessionA markRead does not affect sessionB', () => {
-    markRead('sA', '/shared.ts');
-    markRead('sB', '/other.ts');
-    const t = getReadTracker();
-    expect(t.get('sA')?.paths.has('/shared.ts')).toBe(true);
-    expect(t.get('sA')?.paths.has('/other.ts')).toBe(false);
-    expect(t.get('sB')?.paths.has('/other.ts')).toBe(true);
-    expect(t.get('sB')?.paths.has('/shared.ts')).toBe(false);
+    markRead('sA', '/shared.ts', 'h1');
+    markRead('sB', '/other.ts', 'h2');
+    expect(getReadHash('sA', '/shared.ts')).toBe('h1');
+    expect(getReadHash('sA', '/other.ts')).toBeUndefined();
+    expect(getReadHash('sB', '/other.ts')).toBe('h2');
+    expect(getReadHash('sB', '/shared.ts')).toBeUndefined();
     expect(getReadTrackerSize()).toBe(2);
+  });
+
+  it('repeated markRead on the same path overwrites the stored hash (write_file precondition)', () => {
+    markRead('s', '/x.ts', 'old');
+    markRead('s', '/x.ts', 'new');
+    expect(getReadHash('s', '/x.ts')).toBe('new');
   });
 
   it('LRU eviction: when size >= MAX_TRACKER_ENTRIES, evict oldest 25%', () => {
@@ -57,7 +70,7 @@ describe('L5.1 · writeFileReadTracker LRU + cleanup', () => {
     const MAX = 1024;
     const EVICT_RATIO = 0.25;
     for (let i = 0; i < MAX + 1; i += 1) {
-      markRead(`s${i.toString().padStart(4, '0')}`, `/p${i}.ts`);
+      markRead(`s${i.toString().padStart(4, '0')}`, `/p${i}.ts`, `h${i}`);
     }
     // 1 个新 session 占位 + evict 256 个最旧 = 769
     const expectedSize = Math.floor(MAX * (1 - EVICT_RATIO)) + 1;
@@ -75,11 +88,11 @@ describe('L5.1 · writeFileReadTracker LRU + cleanup', () => {
     //   后续 1024 个 s_early_kill_* markRead（lastAccess 较新），触发 LRU
     //   evict 256 升序排序 — early 在最前，被淘汰
     const earlyId = 's_early';
-    markRead(earlyId, '/early.ts');
+    markRead(earlyId, '/early.ts', 'h');
     // fake timer 一次性标记 now 推进（不靠 setTimeout 避免时序不稳）
     now += 1;
     for (let i = 0; i < 1024; i += 1) {
-      markRead(`s_early_kill_${i}`, `/p${i}.ts`);
+      markRead(`s_early_kill_${i}`, `/p${i}.ts`, 'h');
     }
     // early session 已经被淘汰（lastAccess 最早）
     expect(
@@ -94,15 +107,15 @@ describe('L5.1 · writeFileReadTracker LRU + cleanup', () => {
     // LRU 语义：淘汰 25% 最旧 entries。要让 sA 保留，需要 sA 的 lastAccess
     //   始终位于「最新 75%」之内。逐个 markRead s_new_ 时穿插 markRead sA，
     //   这样 sA.lastAccess 总是最 current（fake timer 走 +1ms）。
-    markRead('sA', '/a.ts');
-    markRead('sB', '/b.ts');
+    markRead('sA', '/a.ts', 'h');
+    markRead('sB', '/b.ts', 'h');
     // 让 sA 始终排最前（lastAccess 总是最新）—— 每 markRead 一个 s_new_ 就 +1 now
     for (let i = 0; i < 1025; i += 1) {
-      markRead(`s_new_${i.toString().padStart(4, '0')}`, `/p${i}.ts`);
+      markRead(`s_new_${i.toString().padStart(4, '0')}`, `/p${i}.ts`, 'h');
       // 关键：sA 每次都 +1ms refresh，让 sA.lastAccess 总在最末
       if (i % 100 === 99) {
         now += 1;
-        markRead('sA', `/a_refresh_${i}.ts`);
+        markRead('sA', `/a_refresh_${i}.ts`, 'h');
       }
     }
     // sA 排最末（T_now 最大），保留
@@ -119,11 +132,11 @@ describe('L5.1 · writeFileReadTracker LRU + cleanup', () => {
 
   it('getReadTrackerSize 准确反映 entry 数', () => {
     expect(getReadTrackerSize()).toBe(0);
-    markRead('a', '/a');
+    markRead('a', '/a', 'h');
     expect(getReadTrackerSize()).toBe(1);
-    markRead('b', '/b');
+    markRead('b', '/b', 'h');
     expect(getReadTrackerSize()).toBe(2);
-    markRead('a', '/a2'); // 同 session 第二次 markRead
+    markRead('a', '/a2', 'h'); // 同 session 第二次 markRead
     expect(getReadTrackerSize()).toBe(2);
     clearReadTracker('a');
     expect(getReadTrackerSize()).toBe(1);

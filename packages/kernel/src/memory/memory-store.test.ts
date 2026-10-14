@@ -592,6 +592,76 @@ describe('MemoryStore.recall / list (M3-06 §7.7)', () => {
     expect(projects[0]?.content).toBe('P1');
   });
 
+  // v1.84 §B（修 B2）：scope 只有 sessionId（漏传 projectKey/userId）必须返回空，
+  //   否则 longterm/project 池会被无差别注入 LLM system prompt。
+  //   （参见 SPEC §7.1 / memory.ts MemoryScope 注释：sessionId 是 working 层字段）
+  it('v1.84 §B：recall scope 仅含 sessionId（无 projectKey/userId）→ fail closed 返回空', async () => {
+    const { store } = setup();
+    await store.write({
+      layer: 'longterm',
+      kind: 'pitfall',
+      content: 'L1',
+      scope: makeScope(), // 写入时带 projectKey:'p1', userId:'u1'
+      source: makeSource(),
+    });
+    await store.write({
+      layer: 'project',
+      kind: 'project_convention',
+      content: 'P1',
+      scope: makeScope(),
+      source: makeSource(),
+    });
+    // 模拟 bootstrap-runtime.ts 修复前的 bug 调用：scope 只塞 sessionId
+    const longs = store.recall({
+      layer: 'longterm',
+      scope: { sessionId: 'sess-bug' as never },
+      limit: 10,
+    });
+    expect(longs).toHaveLength(0);
+    const projects = store.recall({
+      layer: 'project',
+      scope: { sessionId: 'sess-bug' as never },
+      limit: 10,
+    });
+    expect(projects).toHaveLength(0);
+    // 完全空 scope 也必须返回空
+    expect(store.recall({ layer: 'longterm', scope: {}, limit: 10 })).toHaveLength(0);
+    expect(store.recall({ layer: 'project', scope: {}, limit: 10 })).toHaveLength(0);
+  });
+
+  // v1.84 §B：scope 传 projectKey 必须严格匹配，跨 project 不串
+  it('v1.84 §B：recall scope.projectKey 严格匹配 — 不同 project 不互见', async () => {
+    const { store } = setup();
+    await store.write({
+      layer: 'longterm',
+      kind: 'pitfall',
+      content: 'A-only',
+      scope: { projectKey: 'proj-A', userId: 'u1' },
+      source: makeSource(),
+    });
+    await store.write({
+      layer: 'longterm',
+      kind: 'pitfall',
+      content: 'B-only',
+      scope: { projectKey: 'proj-B', userId: 'u1' },
+      source: makeSource(),
+    });
+    const aOnly = store.recall({
+      layer: 'longterm',
+      scope: { projectKey: 'proj-A', userId: 'u1' },
+      limit: 10,
+    });
+    expect(aOnly).toHaveLength(1);
+    expect(aOnly[0]?.content).toBe('A-only');
+    const bOnly = store.recall({
+      layer: 'longterm',
+      scope: { projectKey: 'proj-B', userId: 'u1' },
+      limit: 10,
+    });
+    expect(bOnly).toHaveLength(1);
+    expect(bOnly[0]?.content).toBe('B-only');
+  });
+
   it('list with filter', async () => {
     const { store } = setup();
     await store.write({

@@ -6,6 +6,8 @@ import {
   type Result,
   type TodoWriteItemInput,
   type Tool,
+  ToolExecutionError,
+  ToolServiceUnavailableError,
   ToolValidationError,
   type WorkingMemoryServiceHandle,
 } from '@shanhai/contracts';
@@ -16,6 +18,7 @@ import {
   type FinishRunInput,
   type FinishRunOutput,
   makeManifest,
+  mkToolError,
   type ReportProgressInput,
   type ReportProgressOutput,
   type RunCommandInput,
@@ -23,17 +26,51 @@ import {
   type ScratchpadWriteOutput,
   type TodoWriteInput,
   type TodoWriteOutput,
+  withToolError,
 } from './manifest.ts';
+import { commandSchema, emptyMeta, truncatedMeta } from './manifest.ts';
+
+/** 同步 run_command 输出截断阈值（字节）。超出后写入 artifact store（若装配）。 */
+const RUN_CMD_INLINE_LIMIT = 32 * 1024;
 
 const execFileP = promisify(execFile);
+
+/** 最小面的 artifact store 接口；runtime 在 bootstrap 时挂到 ctx.services.artifacts。 */
+interface ArtifactStoreLike {
+  put(input: {
+    sessionId: string;
+    runId: string;
+    toolCallId: string;
+    toolName: string;
+    content: string;
+    mimeType: 'text/plain' | 'application/json' | 'image/png';
+  }): Promise<{ artifactId: string }>;
+}
+
+function getArtifactStore(ctx: {
+  services: { artifacts?: unknown };
+}): ArtifactStoreLike | null {
+  const a = ctx.services.artifacts;
+  if (
+    a &&
+    typeof a === 'object' &&
+    'put' in (a as Record<string, unknown>) &&
+    typeof (a as { put: unknown }).put === 'function'
+  ) {
+    return a as ArtifactStoreLike;
+  }
+  return null;
+}
 
 export const runCommandTool: Tool<RunCommandInput, RunCommandOutput> = {
   manifest: makeManifest({
     name: 'run_command',
     title: 'Run Command',
-    description: '执行 shell 命令，超阈值自动外部化输出；命令静态分析护栏（§11.4）',
+    description:
+      '执行 shell 命令。同步模式下输出超过 32 KiB 会截断并写入 artifact store（若 runtime 已装配）；非同步模式返回 processId 用于后续 ps / terminal_send。',
     whenToUse: '需要执行测试、构建等 shell 命令时',
-    whenNotToUse: '可被专用工具替代时（如 git_*、test_analyze）',
+    whenNotToUse:
+      '可被专用工具替代时（如 git_*、test_analyze）；需要持久化交互用 terminal_create',
     permission: 'execute',
     stages: ['implement', 'verify'],
     tags: ['shell'],
@@ -43,14 +80,45 @@ export const runCommandTool: Tool<RunCommandInput, RunCommandOutput> = {
     schema: {
       type: 'object',
       required: ['command'],
+      additionalProperties: false,
       properties: {
-        command: { type: 'string' },
-        cwd: { type: 'string' },
-        timeoutMs: { type: 'number' },
-        blocking: { type: 'boolean' },
+        command: commandSchema(),
+        cwd: { type: 'string', description: '工作目录（默认 workspaceRoot）' },
+        timeoutMs: {
+          type: 'number',
+          minimum: 1,
+          maximum: 600_000,
+          description: '同步模式超时（默认 30_000ms；最长 600_000ms = 10min）',
+        },
+        blocking: {
+          type: 'boolean',
+          description: 'true 同步等待并返回输出；false 后台启动并返回 processId',
+        },
       },
     },
     origin: 'builtin',
+    examples: [
+      {
+        description: '跑一个测试',
+        input: { command: 'pnpm test', cwd: '/repo', timeoutMs: 60_000 },
+      },
+      {
+        description: '后台启动 dev server',
+        input: { command: 'pnpm dev', blocking: false },
+      },
+    ],
+    failureRecovery: [
+      {
+        errorCode: 'E_TOOL_EXECUTION',
+        nextAction: '若 "output truncated"：用 artifact_read 取回剩余输出',
+      },
+      {
+        errorCode: 'E_TOOL_TIMEOUT',
+        nextAction: '提高 timeoutMs，或把命令改成 background（terminal_create）',
+        suggestedTool: 'terminal_create',
+      },
+    ],
+    conflictsWith: ['terminal_create'],
   }),
   validate(input) {
     if (!input || typeof input !== 'object')
@@ -75,17 +143,22 @@ export const runCommandTool: Tool<RunCommandInput, RunCommandOutput> = {
     const cwd = input.cwd ?? ctx.workspaceRoot;
 
     if (!blocking) {
+      // 后台启动 — 不用假的 artifactId 糊弄（之前把 PID 当 artifactId）。
+      //   模型要知道「这是子进程 PID」而不是 artifact。
       const child = spawn(input.command, { shell: true, cwd, detached: true, stdio: 'ignore' });
-      return {
-        ok: true,
-        value: {
-          exitCode: 0,
-          stdout: '',
-          stderr: '',
-          durationMs: Date.now() - start,
-          ...(child.pid != null ? { artifactId: String(child.pid) } : {}),
+      return ok({
+        exitCode: 0,
+        stdout: '',
+        stderr: '',
+        durationMs: Date.now() - start,
+        ...(child.pid != null ? { artifactId: `pid:${child.pid}` } : {}),
+        meta: {
+          truncated: false,
+          ...(child.pid != null ? { totalItems: child.pid, returnedItems: child.pid } : {}),
+          nextAction:
+            'Process started in background. Use terminal_create to interact, or OS tools to inspect/kill',
         },
-      };
+      });
     }
 
     try {
@@ -96,14 +169,116 @@ export const runCommandTool: Tool<RunCommandInput, RunCommandOutput> = {
         maxBuffer: 4 * 1024 * 1024,
       });
       const durationMs = Date.now() - start;
-      return ok({ exitCode: 0, stdout, stderr, durationMs });
+      const stdOutBytes = Buffer.byteLength(stdout, 'utf-8');
+      const stdErrBytes = Buffer.byteLength(stderr, 'utf-8');
+      const truncated = stdOutBytes > RUN_CMD_INLINE_LIMIT || stdErrBytes > RUN_CMD_INLINE_LIMIT;
+
+      if (truncated) {
+        const store = getArtifactStore(ctx);
+        if (store) {
+          const combined = `# stdout (${stdOutBytes} bytes)\n${stdout}\n# stderr (${stdErrBytes} bytes)\n${stderr}\n`;
+          const handle = await store.put({
+            sessionId: String(ctx.sessionId),
+            runId: String(ctx.runId),
+            toolCallId: String(ctx.toolCallId),
+            toolName: 'run_command',
+            content: combined,
+            mimeType: 'text/plain',
+          });
+          return ok({
+            exitCode: 0,
+            stdout: stdout.slice(0, RUN_CMD_INLINE_LIMIT),
+            stderr: stderr.slice(0, RUN_CMD_INLINE_LIMIT),
+            durationMs,
+            meta: truncatedMeta({
+              totalItems: stdOutBytes + stdErrBytes,
+              returnedItems: RUN_CMD_INLINE_LIMIT,
+              nextAction:
+                'Output externalized; use artifact_read to fetch the full stdout / stderr',
+              artifactId: handle.artifactId,
+            }),
+          });
+        }
+        // 没有 artifact store —— 仍要 truncated 提示，否则模型误判
+        return ok({
+          exitCode: 0,
+          stdout: stdout.slice(0, RUN_CMD_INLINE_LIMIT),
+          stderr: stderr.slice(0, RUN_CMD_INLINE_LIMIT),
+          durationMs,
+          meta: truncatedMeta({
+            totalItems: stdOutBytes + stdErrBytes,
+            returnedItems: RUN_CMD_INLINE_LIMIT,
+            nextAction:
+              'Output truncated; the runtime has no artifact store so the rest is lost. Re-run with smaller scope or pipe through head / tail',
+          }),
+        });
+      }
+      return ok({
+        exitCode: 0,
+        stdout,
+        stderr,
+        durationMs,
+        meta: emptyMeta(),
+      });
     } catch (e) {
       const err_ = e as { stdout?: string; stderr?: string; code?: number; message: string };
+      // execFileP 在超时 / 退出非 0 时 reject；用 error.code 区分 timeout
+      const isTimeout = (e as { killed?: boolean; signal?: string }).killed === true;
+      const execCode = typeof err_.code === 'number' ? err_.code : 1;
+      const stdout = err_.stdout ?? '';
+      const stderr = err_.stderr ?? err_.message;
+      if (isTimeout) {
+        return err(
+          withToolError(
+            new ToolExecutionError({ message: `command timed out after ${timeout}ms` }),
+            mkToolError({
+              toolErrorCode: 'timeout',
+              message: `command timed out after ${timeout}ms`,
+              retryable: false,
+              nextAction:
+                'Increase timeoutMs, or run the command in the background and tail output via terminal_*',
+              suggestedTool: 'terminal_create',
+              details: { timeoutMs: timeout, command: input.command },
+            }),
+          ),
+        );
+      }
+      // 非 0 退出码：仍按 ok 返（exitCode 字段足够），但 stdout/stderr 超大时也走 artifact
+      const stdOutBytes = Buffer.byteLength(stdout, 'utf-8');
+      const stdErrBytes = Buffer.byteLength(stderr, 'utf-8');
+      const truncated = stdOutBytes > RUN_CMD_INLINE_LIMIT || stdErrBytes > RUN_CMD_INLINE_LIMIT;
+      if (truncated) {
+        const store = getArtifactStore(ctx);
+        if (store) {
+          const combined = `# stdout (${stdOutBytes} bytes)\n${stdout}\n# stderr (${stdErrBytes} bytes)\n${stderr}\n`;
+          const handle = await store.put({
+            sessionId: String(ctx.sessionId),
+            runId: String(ctx.runId),
+            toolCallId: String(ctx.toolCallId),
+            toolName: 'run_command',
+            content: combined,
+            mimeType: 'text/plain',
+          });
+          return ok({
+            exitCode: execCode,
+            stdout: stdout.slice(0, RUN_CMD_INLINE_LIMIT),
+            stderr: stderr.slice(0, RUN_CMD_INLINE_LIMIT),
+            durationMs: Date.now() - start,
+            meta: truncatedMeta({
+              totalItems: stdOutBytes + stdErrBytes,
+              returnedItems: RUN_CMD_INLINE_LIMIT,
+              nextAction: 'Use artifact_read to fetch the full output',
+              artifactId: handle.artifactId,
+            }),
+          });
+        }
+      }
       return ok({
-        exitCode: typeof err_.code === 'number' ? err_.code : 1,
-        stdout: err_.stdout ?? '',
-        stderr: err_.stderr ?? err_.message,
+        exitCode: execCode,
+        stdout,
+        stderr,
         durationMs: Date.now() - start,
+        meta: emptyMeta(),
       });
     }
   },
@@ -154,14 +329,51 @@ export const todoWriteTool: Tool<TodoWriteInput, TodoWriteOutput> = {
     title: 'Write Todo List',
     description: '维护结构化任务清单（覆盖式）。',
     whenToUse: '需要追踪子任务进度时',
+    whenNotToUse: '临时草稿用 scratchpad_write',
     permission: 'read',
     stages: ['explore', 'implement', 'verify', 'cleanup'],
     tags: ['todo'],
     concurrencySafe: false,
     externalizesResult: false,
     cost: { tier: 'low' },
-    schema: { type: 'object', required: ['items'], properties: { items: { type: 'array' } } },
+    schema: {
+      type: 'object',
+      required: ['items'],
+      properties: {
+        items: {
+          type: 'array',
+          description: '覆盖式列表（每次传入即替换前一次的列表）',
+          items: {
+            type: 'object',
+            required: ['id', 'content', 'status', 'priority'],
+            properties: {
+              id: { type: 'string' },
+              content: { type: 'string' },
+              status: { type: 'string', enum: ['pending', 'in_progress', 'completed'] },
+              priority: { type: 'string', enum: ['low', 'medium', 'high'] },
+            },
+          },
+        },
+      },
+    },
     origin: 'builtin',
+    examples: [
+      {
+        description: '开新任务',
+        input: {
+          items: [{ id: '1', content: 'set up tools', status: 'in_progress', priority: 'high' }],
+        },
+      },
+    ],
+    failureRecovery: [
+      {
+        errorCode: 'E_TOOL_NOT_FOUND',
+        nextAction:
+          'todo_write needs the runtime WorkingMemoryService; skip it in this runtime or finish_run',
+        suggestedTool: 'finish_run',
+      },
+    ],
+    requiredCapabilities: ['working'],
   }),
   validate(input) {
     if (!input || typeof input !== 'object')
@@ -175,14 +387,25 @@ export const todoWriteTool: Tool<TodoWriteInput, TodoWriteOutput> = {
     const svc = getWorkingMemoryService(ctx);
     if (!svc) {
       return err(
-        new ToolValidationError({
-          message:
-            'working memory service not available; todo_write requires runtime assembly (M1-21/M5-*)',
-        }),
+        withToolError(
+          new ToolServiceUnavailableError({
+            message:
+              'working memory service not available; todo_write requires runtime assembly (M1-21/M5-*)',
+          }),
+          mkToolError({
+            toolErrorCode: 'service_unavailable',
+            message:
+              'working memory service is not assembled; todo_write cannot run in this runtime',
+            retryable: false,
+            nextAction:
+              'Skip todo_write in this runtime, or ask the user to enable working-memory service',
+            details: { requiredCapability: 'working' },
+          }),
+        ),
       );
     }
     svc.replaceTodos(ctx.sessionId, input.items);
-    return ok({ count: input.items.length });
+    return ok({ count: input.items.length, meta: emptyMeta() });
   },
 };
 
@@ -192,6 +415,7 @@ export const askUserTool: Tool<AskUserInput, AskUserOutput> = {
     title: 'Ask User',
     description: '结构化向用户提问，阻塞等待回答。',
     whenToUse: '遇到歧义或需要用户决策时',
+    whenNotToUse: '能通过代码事实查证时不要问',
     permission: 'read',
     stages: ['explore', 'implement', 'verify', 'review', 'cleanup'],
     tags: ['question'],
@@ -201,9 +425,52 @@ export const askUserTool: Tool<AskUserInput, AskUserOutput> = {
     schema: {
       type: 'object',
       required: ['questions'],
-      properties: { questions: { type: 'array' } },
+      properties: {
+        questions: {
+          type: 'array',
+          description: '1-4 个问题，每个问题有 2-4 个选项',
+          items: {
+            type: 'object',
+            required: ['question', 'header', 'options', 'multiSelect'],
+            properties: {
+              question: { type: 'string' },
+              header: { type: 'string', description: '短的卡片标题（≤12 字符）' },
+              options: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  required: ['label', 'description'],
+                  properties: {
+                    label: { type: 'string', description: '选项标签（1-5 词）' },
+                    description: { type: 'string' },
+                  },
+                },
+              },
+              multiSelect: { type: 'boolean' },
+            },
+          },
+        },
+      },
     },
     origin: 'builtin',
+    examples: [
+      {
+        description: '在两种实现之间询问',
+        input: {
+          questions: [
+            {
+              question: 'Which logging library should we use?',
+              header: 'Logger',
+              options: [
+                { label: 'pino', description: 'fast JSON logger' },
+                { label: 'winston', description: 'configurable, more middleware' },
+              ],
+              multiSelect: false,
+            },
+          ],
+        },
+      },
+    ],
   }),
   validate(input) {
     if (!input || typeof input !== 'object')
@@ -225,6 +492,7 @@ export const askUserTool: Tool<AskUserInput, AskUserOutput> = {
     });
     return ok({
       answers: (answers as unknown as { answers?: Record<string, string> }).answers ?? {},
+      meta: emptyMeta(),
     });
   },
 };
@@ -233,7 +501,7 @@ export const finishRunTool: Tool<FinishRunInput, FinishRunOutput> = {
   manifest: makeManifest({
     name: 'finish_run',
     title: 'Finish Run',
-    description: '显式声明任务完成。',
+    description: '显式声明任务完成（或失败）。',
     whenToUse: '任务已完成或失败需要终止时',
     permission: 'read',
     stages: ['verify', 'review', 'cleanup'],
@@ -245,11 +513,22 @@ export const finishRunTool: Tool<FinishRunInput, FinishRunOutput> = {
       type: 'object',
       required: ['summary'],
       properties: {
-        summary: { type: 'string' },
-        status: { type: 'string', enum: ['completed', 'failed'] },
+        summary: { type: 'string', description: '结果摘要（会被模型消费）' },
+        status: {
+          type: 'string',
+          enum: ['completed', 'failed'],
+          description: '默认 completed；失败时改 failed 让 runtime 走重试 / 报警路径',
+        },
       },
     },
     origin: 'builtin',
+    examples: [
+      { description: '正常完成', input: { summary: 'done', status: 'completed' } },
+      {
+        description: '失败终止',
+        input: { summary: 'cannot satisfy constraints', status: 'failed' },
+      },
+    ],
   }),
   validate(input) {
     if (!input || typeof input !== 'object')
@@ -265,7 +544,7 @@ export const finishRunTool: Tool<FinishRunInput, FinishRunOutput> = {
     } as FinishRunInput);
   },
   async execute(input): Promise<Result<FinishRunOutput>> {
-    return { ok: true, value: { status: input.status ?? 'completed' } };
+    return ok({ status: input.status ?? 'completed', meta: emptyMeta() });
   },
 };
 
@@ -285,12 +564,13 @@ export const reportProgressTool: Tool<ReportProgressInput, ReportProgressOutput>
       type: 'object',
       required: ['label'],
       properties: {
-        label: { type: 'string' },
-        done: { type: 'number' },
-        total: { type: 'number' },
+        label: { type: 'string', description: '简短说明（≤60 字符）' },
+        done: { type: 'number', description: '已完成步数' },
+        total: { type: 'number', description: '总步数（null 表示不确定）' },
       },
     },
     origin: 'builtin',
+    examples: [{ description: '更新进度', input: { label: 'compiling', done: 4, total: 10 } }],
   }),
   validate(input) {
     if (!input || typeof input !== 'object')
@@ -313,7 +593,7 @@ export const reportProgressTool: Tool<ReportProgressInput, ReportProgressOutput>
       total: input.total ?? null,
       label: input.label,
     });
-    return ok({ emitted: true });
+    return ok({ emitted: true, meta: emptyMeta() });
   },
 };
 
@@ -324,14 +604,27 @@ export const scratchpadWriteTool: Tool<ScratchpadWriteInput, ScratchpadWriteOutp
     title: 'Scratchpad Write',
     description: '写入工作记忆便签（working memory）。',
     whenToUse: '需要记录临时结论/假设时',
+    whenNotToUse: '结构化任务追踪用 todo_write',
     permission: 'read',
     stages: ['explore', 'implement', 'verify', 'cleanup'],
     tags: ['memory'],
     concurrencySafe: false,
     externalizesResult: false,
     cost: { tier: 'low' },
-    schema: { type: 'object', required: ['content'], properties: { content: { type: 'string' } } },
+    schema: {
+      type: 'object',
+      required: ['content'],
+      properties: { content: { type: 'string', description: '便签内容' } },
+    },
     origin: 'builtin',
+    examples: [{ description: '记一条临时假设', input: { content: 'hypothesis: ...' } }],
+    failureRecovery: [
+      {
+        errorCode: 'E_TOOL_NOT_FOUND',
+        nextAction: 'working-memory service 未装配；改用 report_progress / finish_run',
+      },
+    ],
+    requiredCapabilities: ['working'],
   }),
   validate(input) {
     if (!input || typeof input !== 'object')
@@ -345,13 +638,24 @@ export const scratchpadWriteTool: Tool<ScratchpadWriteInput, ScratchpadWriteOutp
     const svc = getWorkingMemoryService(ctx);
     if (!svc) {
       return err(
-        new ToolValidationError({
-          message:
-            'working memory service not available; scratchpad_write requires runtime assembly (M1-21/M5-*)',
-        }),
+        withToolError(
+          new ToolServiceUnavailableError({
+            message:
+              'working memory service not available; scratchpad_write requires runtime assembly (M1-21/M5-*)',
+          }),
+          mkToolError({
+            toolErrorCode: 'service_unavailable',
+            message:
+              'working memory service is not assembled; scratchpad_write cannot run in this runtime',
+            retryable: false,
+            nextAction:
+              'Skip scratchpad_write in this runtime, or ask the user to enable working-memory service',
+            details: { requiredCapability: 'working' },
+          }),
+        ),
       );
     }
     svc.upsertScratchpad(ctx.sessionId, input.content);
-    return ok({ written: true });
+    return ok({ written: true, meta: emptyMeta() });
   },
 };

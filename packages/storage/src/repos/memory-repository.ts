@@ -214,6 +214,11 @@ export class MemoryRepository extends Repository {
   // §7.7 recall 排序：先 status 优先级（pinned > active > candidate > archived），
   //   再 updated_at DESC
   recallByLayer(layer: MemoryLayer, scope: MemoryScope, limit: number): MemoryEntry[] {
+    // v1.84 §B（修 B2）：fail-closed —— 任何 scope 维度都没传时直接返回空。
+    //   原 else-if 链在没有 projectKey/userId 时不加 WHERE，导致整张 memory 表被全捞。
+    //   配合 memory-store.matchesRecallScope 的 fail closed（双保险），
+    //   caller 漏传 scope → recall 必返回空 → 不污染 LLM system prompt。
+    if (!scope.projectKey && !scope.userId) return [];
     const params: Record<string, unknown> = {
       $layer: layer,
       $limit: limit,

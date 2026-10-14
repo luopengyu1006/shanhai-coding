@@ -400,6 +400,9 @@ export class IpcRouter {
       runId?: string;
       text?: string;
       subscriptionId?: number;
+      // §Bug-fix：renderer 把已有 user/assistant turn 按时间交错合并后传入；
+      //   normalizeHistoryTurns 进一步白名单收敛。
+      history?: unknown;
     };
     const sessionId = params.sessionId as SessionId | undefined;
 
@@ -411,7 +414,7 @@ export class IpcRouter {
       case 'shanhai.session.close':
         return this.handleSessionClose(sessionId);
       case 'shanhai.session.send':
-        return this.handleSessionSend(sessionId, params.text);
+        return this.handleSessionSend(sessionId, params.text, params.history);
       case 'shanhai.session.interrupt':
         return this.handleSessionInterrupt(sessionId, params.runId);
       case 'shanhai.session.subscribe':
@@ -651,6 +654,7 @@ export class IpcRouter {
   private async handleSessionSend(
     sessionId: SessionId | undefined,
     text: unknown,
+    history: unknown,
   ): Promise<unknown> {
     if (!sessionId) return notFoundSessionError('session.send');
     try {
@@ -670,11 +674,40 @@ export class IpcRouter {
         }
       } catch (e) { /* 容忍 FK 检查失败 — fallback 到 E_NOT_READY */
     }
+    // §Bug-fix：history 装配 —— 把 renderer 给出的「过去 turn」拼上「本条 user」作为完整 history。
+    //   renderer 已把 user + 已完成 assistant run 按时间交错合并好（store.runsBySession 里的
+    //   text 字段）；这里再 append 这次新 user 即可，保证 orchestrator 喂给 LLM 的 history 是
+    //   全量上下文。修复「每次 send 都是独立 turn」的回归。
+    const historyTurns = normalizeHistoryTurns(history);
+    if (typeof text === 'string' && text.length > 0) {
+      historyTurns.push({ role: 'user', content: text });
+    }
     try {
+      // v1.84 §B（修 reflection scope）：把 scope 维度透传给 StartInput，让
+      //   reflect 写入的 memory 带正确 scope。否则 v1.84 fail-closed recall 会
+      //   让 reflection 写出的所有 memory 永久不可见。
+      //
+      //   优先级：runtime 全局 projectKey（CLI / desktop boot 时注入）
+      //          > sessionRepo 查到的 session.projectKey（每个会话从 workspaceRoot 派生）
+      //          > 都没 → undefined（写空 scope，recall 会过滤 —— 旧行为）
+      const sessionRow = (this.runtime as unknown as {
+        sessionRepo?: {
+          getById?: (id: SessionId) => { projectKey?: string } | null;
+        };
+      }).sessionRepo;
+      const sessionProjectKey = sessionRow?.getById?.(sessionId)?.projectKey;
+      const reflectProjectKey =
+        this.runtime.projectKey ?? sessionProjectKey;
       const out = await this.runtime.orchestrator.start({
         sessionId,
         trigger: 'user',
-        ...(typeof text === 'string' ? { history: [{ role: 'user', content: text }] } : {}),
+        ...(historyTurns.length > 0 ? { history: historyTurns } : {}),
+        ...(reflectProjectKey !== undefined
+          ? { reflectProjectKey }
+          : {}),
+        ...(this.runtime.userId !== undefined
+          ? { reflectUserId: this.runtime.userId }
+          : {}),
       } as never);
       return { ok: true, result: { runId: out.runId, messageId: '' } };
     } catch (e) {
@@ -2231,6 +2264,39 @@ function notFoundSessionError(channel: string): unknown {
     ok: false,
     error: makeError('E_BAD_REQUEST', `${channel}: sessionId required`, false),
   };
+}
+
+/**
+ * §Bug-fix：把 renderer 上送的 history 标准化成 StartInput.history 形态。
+ *   renderer 端 buildHistoryForSend 已按时间交错合并 user/assistant/system，
+ *   这里仅做白名单过滤 + 类型守卫：
+ *     - 仅 role ∈ {'user','assistant','system','tool'} 留下
+ *     - content 必须是 string
+ *     - 丢弃 tool_calls（tool 角色相关 tool 链路不在本期修复范围，留 main 侧 EventStore 补齐）
+ *   返回新数组（不 mutate 入参）。
+ */
+interface HistoryTurnNorm {
+  role: 'system' | 'user' | 'assistant' | 'tool';
+  content: string;
+}
+const HISTORY_ROLES: ReadonlySet<HistoryTurnNorm['role']> = new Set([
+  'system',
+  'user',
+  'assistant',
+  'tool',
+]);
+function normalizeHistoryTurns(history: unknown): HistoryTurnNorm[] {
+  if (!Array.isArray(history)) return [];
+  const out: HistoryTurnNorm[] = [];
+  for (const item of history) {
+    if (!item || typeof item !== 'object') continue;
+    const r = (item as { role?: unknown }).role;
+    const c = (item as { content?: unknown }).content;
+    if (typeof r !== 'string' || !HISTORY_ROLES.has(r as HistoryTurnNorm['role'])) continue;
+    if (typeof c !== 'string') continue;
+    out.push({ role: r as HistoryTurnNorm['role'], content: c });
+  }
+  return out;
 }
 
 // ───── §19 M5-18 / ADR-0048：仪表盘 v2 envelope 解析 + 视图映射 helpers ─────

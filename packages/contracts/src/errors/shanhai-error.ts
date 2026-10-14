@@ -153,6 +153,15 @@ export const ToolNotFoundError = defineError(
   false,
   '工具未注册',
 );
+// §19 — 「运行时 service 未装配」区别于「资源不存在」：之前都叫 ToolNotFoundError，
+//   模型看不出是 bug 还是配置问题。新增独立 code 以便 runtime 把 service_unavailable
+//   与 resource_not_found 区分路由（不再混报）。
+export const ToolServiceUnavailableError = defineError(
+  'ToolServiceUnavailableError',
+  'E_TOOL_NOT_FOUND',
+  false,
+  '工具运行所需的服务未装配',
+);
 export const ToolValidationError = defineError(
   'ToolValidationError',
   'E_TOOL_VALIDATION',

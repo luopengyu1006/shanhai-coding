@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ToolExecutionContext, ToolServices } from '@shanhai/contracts';
-import { asRunId, asSessionId, asToolCallId, runTool } from '@shanhai/contracts';
+import { asRunId, asSessionId, asToolCallId, runTool, sha256Hex } from '@shanhai/contracts';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   artifactListTool,
@@ -86,7 +86,7 @@ describe('M1 core tools', () => {
 
   it('write_file succeeds after read', async () => {
     const { ctx } = makeCtx(dir);
-    markRead(ctx.sessionId, join(dir, 'src/a.ts'));
+    markRead(ctx.sessionId, join(dir, 'src/a.ts'), 'dummy_hash');
     const r = await runTool(
       writeFileTool,
       { path: join(dir, 'src/a.ts'), content: 'new content' },
@@ -98,6 +98,8 @@ describe('M1 core tools', () => {
   it('search_replace rejects ambiguous match', async () => {
     const { ctx } = makeCtx(dir);
     writeFileSync(join(dir, 'dup.txt'), 'aaa\naaa');
+    // seed tracker (read-first precondition)
+    markRead(ctx.sessionId, join(dir, 'dup.txt'), 'precond_hash');
     const r = await runTool(
       searchReplaceTool,
       { path: join(dir, 'dup.txt'), oldString: 'aaa', newString: 'bbb' },
@@ -109,6 +111,7 @@ describe('M1 core tools', () => {
   it('search_replace with replaceAll=true works', async () => {
     const { ctx } = makeCtx(dir);
     writeFileSync(join(dir, 'dup.txt'), 'aaa\naaa');
+    markRead(ctx.sessionId, join(dir, 'dup.txt'), 'precond_hash');
     const r = await runTool(
       searchReplaceTool,
       { path: join(dir, 'dup.txt'), oldString: 'aaa', newString: 'bbb', replaceAll: true },
@@ -257,11 +260,15 @@ describe('M1 core tools', () => {
     expect(received).toBe('step1:1/5');
   });
 
-  it('artifact_list returns empty list by default', async () => {
+  it('artifact_list returns service_unavailable when artifacts store is not assembled', async () => {
     const { ctx } = makeCtx(dir);
     const r = await runTool(artifactListTool, {}, ctx);
-    expect(r.ok).toBe(true);
-    if (r.ok) expect(r.value.artifacts).toEqual([]);
+    expect(r.ok).toBe(false);
+    if (!r.ok) {
+      // §19 — artifact_list no longer silently returns []; tells the model the runtime
+      //   doesn't have an artifact store, so it shouldn't keep trying this tool.
+      expect(r.error.message).toMatch(/artifact store/i);
+    }
   });
 
   it('retrieval_search returns err when semantic service not provided (A-2)', async () => {
@@ -332,6 +339,175 @@ describe('M1 core tools', () => {
     const { ctx } = makeCtx(dir);
     const r = await runTool(retrievalSearchTool, { query: '' }, ctx);
     expect(r.ok).toBe(false);
+  });
+
+  // ─────────────────────────────────────────────────────────────────
+  // §19 M5-?：基础操作工具打磨 —— 模型友好回归
+  // ─────────────────────────────────────────────────────────────────
+  it('read_file returns contentHash + meta.truncated when sliced', async () => {
+    const { ctx } = makeCtx(dir);
+    const r = await runTool(readFileTool, { path: join(dir, 'src/a.ts'), limit: 1 }, ctx);
+    expect(r.ok).toBe(true);
+    if (r.ok) {
+      expect(r.value.contentHash).toMatch(/^[0-9a-f]{16}$/);
+      expect(r.value.meta.truncated).toBe(true);
+      expect(r.value.meta.totalItems).toBeGreaterThan(r.value.meta.returnedItems ?? 0);
+    }
+  });
+
+  it('write_file rejects when expectedContentHash mismatches on-disk', async () => {
+    const { ctx } = makeCtx(dir);
+    // first read to seed tracker with the actual hash
+    const r0 = await runTool(readFileTool, { path: join(dir, 'src/a.ts') }, ctx);
+    expect(r0.ok).toBe(true);
+    // mutate the file on disk to simulate external modification
+    writeFileSync(join(dir, 'src/a.ts'), 'line1\nline2\nline3\nTAMPERED');
+    // try to write with the OLD hash → should fail with conflict
+    const oldHash = r0.ok ? r0.value.contentHash : 'nope';
+    const r = await runTool(
+      writeFileTool,
+      {
+        path: join(dir, 'src/a.ts'),
+        content: 'new content',
+        expectedContentHash: oldHash,
+      },
+      ctx,
+    );
+    expect(r.ok).toBe(false);
+    if (!r.ok) {
+      expect(r.error.message).toMatch(/content changed since read/);
+    }
+  });
+
+  it('search_replace returns suggestions when oldString not found', async () => {
+    const { ctx } = makeCtx(dir);
+    // seed tracker
+    await runTool(readFileTool, { path: join(dir, 'src/a.ts') }, ctx);
+    const r = await runTool(
+      searchReplaceTool,
+      {
+        path: join(dir, 'src/a.ts'),
+        oldString: 'totally not in the file',
+        newString: 'whatever',
+      },
+      ctx,
+    );
+    expect(r.ok).toBe(false);
+    if (!r.ok) {
+      // 错误信息里建议 tools used for recovery
+      expect(r.error.message).toMatch(/not found/);
+    }
+  });
+
+  it('run_command truncates large stdout and externalizes via artifacts service', async () => {
+    const { ctx } = makeCtx(dir);
+    // 写一个脚本产生 ~40 KiB 的 stdout，避免 shell quoting 地狱
+    const scriptPath = join(dir, 'big.js');
+    writeFileSync(
+      scriptPath,
+      `process.stdout.write('x'.repeat(40000));`,
+    );
+    let storedToolName: string | undefined;
+    let storedContent = '';
+    (
+      ctx as {
+        services: {
+          artifacts: { put: (i: { content: string; toolName: string }) => Promise<{ artifactId: string }> };
+        };
+      }
+    ).services.artifacts = {
+      put: async (i) => {
+        storedToolName = i.toolName;
+        storedContent = i.content;
+        return { artifactId: 'arb_stub_1' };
+      },
+    };
+    const r = await runTool(
+      runCommandTool,
+      { command: `node ${scriptPath.replace(/\\/g, '/')}`, cwd: dir, timeoutMs: 10_000 },
+      ctx,
+    );
+    expect(r.ok).toBe(true);
+    if (r.ok) {
+      expect(r.value.meta.truncated).toBe(true);
+      expect(r.value.meta.artifactId).toBe('arb_stub_1');
+      expect(storedToolName).toBe('run_command');
+      expect(storedContent.length).toBeGreaterThan(0);
+    }
+  });
+
+  it('run_command truncates large stdout without artifact store too', async () => {
+    const { ctx } = makeCtx(dir);
+    const scriptPath = join(dir, 'big.js');
+    writeFileSync(scriptPath, `console.log('x'.repeat(40000));`);
+    // 不设置 artifacts service：truncated 仍要带 nextAction
+    const r = await runTool(
+      runCommandTool,
+      { command: `node ${scriptPath.replace(/\\/g, '/')}`, cwd: dir, timeoutMs: 10_000 },
+      ctx,
+    );
+    expect(r.ok).toBe(true);
+    if (r.ok) {
+      expect(r.value.meta.truncated).toBe(true);
+      expect(r.value.meta.nextAction).toMatch(/artifact|smaller/i);
+    }
+  });
+
+  it('artifact_read returns service_unavailable when artifacts not assembled', async () => {
+    const { ctx } = makeCtx(dir);
+    const r = await runTool(artifactReadTool, { artifactId: 'arb_x' }, ctx);
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.error.message).toMatch(/artifact store/i);
+  });
+
+  it('grep returns meta.truncated=true when hitting maxResults cap', async () => {
+    const { ctx } = makeCtx(dir);
+    (
+      ctx as { services: { retrieval?: unknown } }
+    ).services.retrieval = new InMemoryRipgrepSearchService(
+      Array.from({ length: 100 }, () => ({
+        file: join(dir, 'a.ts'),
+        line: 1,
+        column: 1,
+        text: 'x',
+      })),
+    );
+    const r = await runTool(grepTool, { pattern: 'x', path: dir, maxResults: 10 }, ctx);
+    expect(r.ok).toBe(true);
+    if (r.ok) {
+      expect(r.value.hits.length).toBe(10);
+      expect(r.value.meta.truncated).toBe(true);
+      expect(r.value.meta.nextAction).toMatch(/maxResults/);
+    }
+  });
+
+  it('every builtin tool manifest now exposes examples / whenNotToUse / failureRecovery', () => {
+    const tools = [
+      readFileTool,
+      writeFileTool,
+      searchReplaceTool,
+      listDirTool,
+      globTool,
+      grepTool,
+      fileInfoTool,
+      runCommandTool,
+      todoWriteTool,
+      askUserTool,
+      finishRunTool,
+      artifactReadTool,
+      artifactListTool,
+      reportProgressTool,
+      scratchpadWriteTool,
+    ];
+    for (const t of tools) {
+      // at least one of: examples / whenNotToUse / failureRecovery
+      const m = t.manifest;
+      const hasAny =
+        (m.examples && m.examples.length > 0) ||
+        m.whenNotToUse !== undefined ||
+        (m.failureRecovery && m.failureRecovery.length > 0);
+      expect(hasAny, `tool ${m.name} should expose at least one of examples/whenNotToUse/failureRecovery`).toBe(true);
+    }
   });
 
   it('all 15 core tools have manifests', async () => {

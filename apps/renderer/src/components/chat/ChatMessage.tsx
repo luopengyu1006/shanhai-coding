@@ -1,17 +1,26 @@
 // ============================================================================
-// chat/ChatMessage.tsx — v1.83 重构
+// chat/ChatMessage.tsx — v1.83 重构 + v1.84 markdown 升级
 // 不再展示裸 ChatMessage；这里拆成两个组件：
 //   - UserMessageBubble  → 我（用户）说
-//   - RunBubble           → assistant 整次 run 的主气泡：text + 折叠"思考" + 折叠"运行过程"
+//   - RunBubble           → assistant 整次 run 的主气泡：
+//                            text（Markdown 渲染）+ 折叠"思考" + 折叠"运行过程"
 //
 // 设计动机：
 //   原本 ChatMessage 把每次 text.delta 当一条 message，结果 LLM 流一次 run
 //   内被切成多个截断气泡，用户很难读。同时 tool.call.* 事件在主对话流里
 //   也当成独立卡片展示，遮挡对话内容。
 //   现在：每次 run 折叠成一条气泡；推理 / 工具链默认折叠；用户只看 summary。
+//
+// v1.84 升级：
+//   - text 现在按 Markdown 渲染（标题/列表/代码/引用/表格/链接）。
+//   - 兼容 provider 把推理内容塞进 <think>…</think> 的情况：用 splitThinkTags
+//     把 text 中的 think 块抽出合并到 reasoning 折叠块（默认收起）。
+//     这样无论 provider 走 reasoning 通道还是 inline 块，用户都只看正文。
 // ============================================================================
 
-import { type ReactNode, useState } from 'react';
+import { type ReactNode, useMemo, useState } from 'react';
+import { Markdown } from '../../lib/markdown.tsx';
+import { splitThinkTags } from '../../lib/think-tags.ts';
 
 // ─── 单字印章 ─────────────────────────────────────────────────────────
 const ROLE_AVATAR: Record<'user' | 'system' | 'assistant', string> = {
@@ -37,11 +46,7 @@ export function UserMessageBubble({
   const roleLabel = senderRole === 'user' ? '你' : '令';
   const time = formatTime(timestamp);
   return (
-    <div
-      className={`message message-${senderRole}`}
-      data-role={senderRole}
-      data-streaming={false}
-    >
+    <div className={`message message-${senderRole}`} data-role={senderRole} data-streaming={false}>
       <span className="sender-avatar" aria-hidden="true">
         <span className="sender-avatar-char">{ROLE_AVATAR[senderRole]}</span>
       </span>
@@ -112,17 +117,23 @@ const STATUS_LABEL: Record<RunBubbleProps['status'], string> = {
 };
 
 export function RunBubble(props: RunBubbleProps): ReactNode {
-  const {
-    status,
-    streaming,
-    text,
-    reasoning,
-    toolCalls,
-    errorMessage,
-    startedAt,
-  } = props;
+  const { status, streaming, text, reasoning, toolCalls, errorMessage, startedAt } = props;
   const startedTime = formatTime(startedAt);
-  const isReasoningEmpty = reasoning.trim().length === 0;
+
+  // v1.84：从 text 中分离 <think>…</think> 块，并合到 reasoning。
+  //   - provider 通过 reasoning 通道 emit 的内容 + 内联 think 块文本一并折叠展示。
+  //   - 主气泡正文只剩 content，按 Markdown 渲染。
+  const { displayText, combinedReasoning } = useMemo(() => {
+    const split = splitThinkTags(text);
+    const inlineReasoning = split.reasoning;
+    const merged = [reasoning, inlineReasoning].filter((s) => s.trim().length > 0);
+    return {
+      displayText: split.content,
+      combinedReasoning: merged.join('\n\n'),
+    };
+  }, [text, reasoning]);
+
+  const isReasoningEmpty = combinedReasoning.length === 0;
   const isToolCallsEmpty = toolCalls.length === 0;
   return (
     <div
@@ -149,26 +160,28 @@ export function RunBubble(props: RunBubbleProps): ReactNode {
           </span>
         </div>
         <div className="message-text-wrap">
-          {/* 主回复文本（始终可见，这是 summary） */}
-          {text.length > 0 ? (
-            <span className="text">{text}</span>
+          {/* 主回复文本（Markdown 渲染；think 块已剥离） */}
+          {displayText.trim().length > 0 ? (
+            <div className="text">
+              <Markdown source={displayText} />
+              {streaming ? (
+                <span className="streaming-dots" role="status" aria-label="正在输出">
+                  <span />
+                  <span />
+                  <span />
+                </span>
+              ) : null}
+            </div>
           ) : streaming ? (
             <span className="text-muted">（正在生成…）</span>
           ) : (
             <span className="text-muted">（无文本回复）</span>
           )}
-          {streaming ? (
-            <span className="streaming-dots" role="status" aria-label="正在输出">
-              <span />
-              <span />
-              <span />
-            </span>
-          ) : null}
-          {!streaming && text.length > 0 ? (
+          {!streaming && displayText.trim().length > 0 ? (
             <span className="message-seal-end" aria-hidden="true" />
           ) : null}
 
-          {/* 折叠：思考过程 */}
+          {/* 折叠：思考过程（合并 provider reasoning + 内联 think 块） */}
           {!isReasoningEmpty ? (
             <details className="zh-run-reasoning" open={false}>
               <summary>
@@ -176,18 +189,14 @@ export function RunBubble(props: RunBubbleProps): ReactNode {
                   思
                 </span>
                 <span className="zh-run-reasoning-label">思考过程</span>
-                <span className="zh-run-reasoning-meta">
-                  {reasoning.length} 字
-                </span>
+                <span className="zh-run-reasoning-meta">{combinedReasoning.length} 字</span>
               </summary>
-              <pre className="zh-run-reasoning-body">{reasoning}</pre>
+              <pre className="zh-run-reasoning-body">{combinedReasoning}</pre>
             </details>
           ) : null}
 
           {/* 折叠：工具调用 / 运行过程 */}
-          {!isToolCallsEmpty ? (
-            <RunToolTimeline toolCalls={toolCalls} />
-          ) : null}
+          {!isToolCallsEmpty ? <RunToolTimeline toolCalls={toolCalls} /> : null}
 
           {/* 错误信息 */}
           {errorMessage ? (
@@ -249,13 +258,9 @@ function RunToolTimeline({ toolCalls }: { toolCalls: RunToolCallLite[] }): React
                   {STATUS_TOOL_GLYPH[t.status]}
                 </span>
                 <span className="zh-run-tools-name">{t.name}</span>
-                {t.argsSummary ? (
-                  <span className="zh-run-tools-args">{t.argsSummary}</span>
-                ) : null}
+                {t.argsSummary ? <span className="zh-run-tools-args">{t.argsSummary}</span> : null}
                 {t.durationMs != null ? (
-                  <span className="zh-run-tools-duration">
-                    {formatDuration(t.durationMs)}
-                  </span>
+                  <span className="zh-run-tools-duration">{formatDuration(t.durationMs)}</span>
                 ) : null}
               </button>
               {isOpen && (t.resultPreview || t.resultFull) ? (
@@ -266,9 +271,7 @@ function RunToolTimeline({ toolCalls }: { toolCalls: RunToolCallLite[] }): React
                       {(t.resultFull ?? '').length} chars
                     </span>
                   </div>
-                  <pre className="zh-run-tools-preview-body">
-                    {t.resultFull ?? t.resultPreview}
-                  </pre>
+                  <pre className="zh-run-tools-preview-body">{t.resultFull ?? t.resultPreview}</pre>
                 </div>
               ) : null}
             </li>

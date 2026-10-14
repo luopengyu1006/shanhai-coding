@@ -28,6 +28,7 @@ import type {
 import { asTaskId, asTaskRunId, EMPTY_RUN_USAGE, newRunId, newSessionId } from '@shanhai/contracts';
 import type { TaskRunRepository, TaskScheduleRepository } from '@shanhai/storage';
 import type { Orchestrator } from '../orchestrator/orchestrator.ts';
+import { deriveProjectKeyId } from '../session/project-key.ts';
 import { asCronExpression, computeNextCronMs } from './cron.ts';
 
 // ─── TaskQueue 实现 ────────────────────────────────────
@@ -256,6 +257,9 @@ export class TaskQueue implements ITaskQueue {
 
     // 启动 run（trigger='schedule'）
     //   orchestrator.start 是 fire-and-forget；task_run.finish 由 caller / scheduler 在 run 完成时调
+    // v1.84 §B：task scheduled 触发的 run 也需要带 scope，否则 reflection 写入的 memory
+    //   会被 v1.84 fail-closed recall 过滤掉。从 task.payload.workspaceRoot 派生 projectKey。
+    const reflectProjectKey = deriveProjectKeyId(task.payload.workspaceRoot);
     void this.orchestrator
       .start({
         sessionId,
@@ -263,6 +267,7 @@ export class TaskQueue implements ITaskQueue {
         workspaceRoot: task.payload.workspaceRoot,
         initialMessage: task.payload.prompt,
         purpose: 'execute',
+        reflectProjectKey,
       })
       .then(
         () => {

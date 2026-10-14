@@ -32,6 +32,7 @@ import {
   ToolValidationError,
 } from '@shanhai/contracts';
 import { makeManifest } from './manifest.ts';
+import { emptyMeta, mkToolError, withToolError } from './manifest.ts';
 
 export type PatchErrorCode =
   | 'malformed_patch'
@@ -74,6 +75,13 @@ export interface ApplyPatchInput {
   patch: string;
   dryRun?: boolean;
   readFiles?: string[];
+  /**
+   * 可选：按相对路径给出 read_file 返回的 contentHash。
+   * 用于检测 read → patch 间外部修改——若磁盘 hash 与提供的 hash 不匹配，
+   * 视作 conflict 拒绝 apply。
+   * 缺省时只走 readFilesSet 校验（read_files 数组本身是「已读过」证据）。
+   */
+  expectedContentHashes?: Record<string, string>;
 }
 
 export interface ApplyPatchOutput {
@@ -88,6 +96,7 @@ export interface ApplyPatchOutput {
   };
   failures: PatchFailure[];
   checkpointId: string | null;
+  meta: import('@shanhai/contracts').ToolOutputMeta;
 }
 
 interface AddOp {
@@ -382,34 +391,79 @@ interface ApplyContext {
   workspaceRoot: string;
   dryRun: boolean;
   readFiles: Set<string>;
+  /** 按 op.path 给出 read_file 时的 contentHash；detect 冲突。 */
+  expectedContentHashes?: Map<string, string>;
 }
 
 export function applyPatch(
   parsed: ReturnType<typeof parsePatch>,
   input: ApplyContext,
-): { applied: PatchFileChange[]; failures: PatchFailure[] } {
+): {
+  applied: PatchFileChange[];
+  failures: PatchFailure[];
+  /** 真实发生的外部冲突清单（与 failures 不重叠；供 caller 一次性反馈给模型） */
+  conflicts: Array<{ path: string; expected: string; onDisk: string }>;
+} {
   const applied: PatchFileChange[] = [];
   const failures = [...parsed.failures];
+  const conflicts: Array<{ path: string; expected: string; onDisk: string }> = [];
 
   for (const op of parsed.ops) {
     const r = applyOp(op, input, failures);
     if (r.change) applied.push(r.change);
     if (r.failure) failures.push(r.failure);
+    if (r.conflict) conflicts.push(r.conflict);
   }
 
-  return { applied, failures };
+  return { applied, failures, conflicts };
 }
 
-function applyOp(op: FileOp, input: ApplyContext, failures: PatchFailure[]): OpResult {
+function applyOp(
+  op: FileOp,
+  input: ApplyContext,
+  failures: PatchFailure[],
+): OpResult & { conflict?: { path: string; expected: string; onDisk: string } } {
   // Update + Move to 时：op.path 才是要读取/校验的源文件，moveTo 只是写入目标
   const absPath = resolve(input.workspaceRoot, op.path);
   const destPath =
     op.kind === 'update' && op.moveTo ? resolve(input.workspaceRoot, op.moveTo) : absPath;
 
+  // §19 M5-?：hash 冲突早于 not_read_yet 抛出，避免后续错误误导
+  const conflict = detectHashConflict(op, absPath, input);
+  if (conflict) {
+    failures.push(
+      mkFailure(
+        'context_not_found',
+        op.path,
+        null,
+        `content hash mismatch (expected=${conflict.expected}, on-disk=${conflict.onDisk}); file changed since read`,
+      ),
+    );
+    return { ok: false, conflict };
+  }
+
   if (op.kind === 'add') return applyAddOp(op, absPath, input);
   if (op.kind === 'delete') return applyDeleteOp(op, absPath, input);
   if (op.kind === 'update') return applyUpdateOp(op, absPath, destPath, input, failures);
   return { ok: false, failure: mkFailure('malformed_patch', null, null, 'unknown op kind') };
+}
+
+/** 检查 expectedContentHashes 中是否有当前 op.path 的 hash；若有但不匹配磁盘 hash，返 conflict。 */
+function detectHashConflict(
+  op: FileOp,
+  absPath: string,
+  input: ApplyContext,
+): { path: string; expected: string; onDisk: string } | null {
+  if (!input.expectedContentHashes) return null;
+  // 仅 update / delete 需要磁盘当前内容做对比；add 不存在磁盘文件，无冲突
+  if (op.kind === 'add') return null;
+  const expected = input.expectedContentHashes.get(op.path);
+  if (!expected) return null;
+  if (!existsSync(absPath)) return null;
+  const buf = readFileSync(absPath, 'utf-8');
+  const onDisk = sha256Hex(buf).slice(0, 16);
+  if (onDisk !== expected) return { path: op.path, expected, onDisk };
+  return null;
 }
 
 function applyAddOp(op: AddOp, absPath: string, input: ApplyContext): OpResult {
@@ -673,8 +727,10 @@ export const applyPatchTopTool: Tool<ApplyPatchInput, ApplyPatchOutput> = {
   manifest: makeManifest({
     name: 'apply_patch',
     title: 'Apply V4A Patch',
-    description: 'V4A 格式多文件事务补丁（ADR-0003）。',
+    description:
+      'V4A 格式多文件事务补丁（ADR-0003）。Update / Delete 操作前必须先 read_file；可选 expectedContentHashes 做冲突检测。',
     whenToUse: 'LLM 输出 V4A 格式补丁时（替代 search_replace 多文件场景）',
+    whenNotToUse: '单文件小改动用 search_replace；整文件重写用 write_file',
     permission: 'write',
     stages: ['implement', 'cleanup'],
     tags: ['patch', 'edit'],
@@ -685,13 +741,43 @@ export const applyPatchTopTool: Tool<ApplyPatchInput, ApplyPatchOutput> = {
       type: 'object',
       required: ['workspaceRoot', 'patch'],
       properties: {
-        workspaceRoot: { type: 'string' },
-        patch: { type: 'string' },
-        dryRun: { type: 'boolean' },
-        readFiles: { type: 'array', items: { type: 'string' } },
+        workspaceRoot: { type: 'string', description: '工作区根目录（绝对路径）' },
+        patch: {
+          type: 'string',
+          description:
+            'V4A 格式多文件补丁（BeginNL ... EndNL）。解析失败会抛 malformed_patch / unresolved_entry。',
+        },
+        dryRun: { type: 'boolean', description: '只解析与校验，不落盘' },
+        readFiles: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '已通过 read_file 读过的相对路径列表（用作 precondition）',
+        },
+        expectedContentHashes: {
+          type: 'object',
+          additionalProperties: { type: 'string' },
+          description:
+            '可选：相对路径 → read_file 返回的 contentHash。提供后，对应 update/delete 会校验磁盘 hash，不匹配则报 conflict。',
+        },
       },
     },
     origin: 'builtin',
+    examples: [
+      {
+        description: '一次提交 2 个文件改动（V4A）',
+        input: {
+          workspaceRoot: '/repo',
+          patch: '*** Begin Patch\n*** Update File: src/a.ts\n@@\n-old\n+new\n*** End Patch',
+        },
+      },
+    ],
+    failureRecovery: [
+      {
+        errorCode: 'E_PATCH_INVALID',
+        nextAction: '根据 failures[].candidates 修正 hunk；缺失的 read_files 走 read_file',
+      },
+    ],
+    conflictsWith: ['write_file', 'search_replace'],
   }),
   validate(input) {
     if (!input || typeof input !== 'object')
@@ -699,20 +785,35 @@ export const applyPatchTopTool: Tool<ApplyPatchInput, ApplyPatchOutput> = {
     const i = input as Record<string, unknown>;
     if (typeof i['workspaceRoot'] !== 'string' || typeof i['patch'] !== 'string')
       return err(new ToolValidationError({ message: 'workspaceRoot and patch required' }));
+    let expectedContentHashes: Record<string, string> | undefined;
+    const rawHashes = i['expectedContentHashes'];
+    if (rawHashes && typeof rawHashes === 'object' && !Array.isArray(rawHashes)) {
+      expectedContentHashes = {};
+      for (const [k, v] of Object.entries(rawHashes)) {
+        if (typeof v === 'string') expectedContentHashes[k] = v;
+      }
+      if (Object.keys(expectedContentHashes).length === 0) expectedContentHashes = undefined;
+    }
     return ok({
       workspaceRoot: i['workspaceRoot'],
       patch: i['patch'],
       ...(i['dryRun'] !== undefined ? { dryRun: i['dryRun'] as boolean } : {}),
       ...(i['readFiles'] !== undefined ? { readFiles: i['readFiles'] as string[] } : {}),
+      ...(expectedContentHashes ? { expectedContentHashes } : {}),
     });
   },
   async execute(input): Promise<Result<ApplyPatchOutput>> {
     const parsed = parsePatch(input.patch);
     const readSet = new Set((input.readFiles ?? []).map((p) => resolve(input.workspaceRoot, p)));
+    const expectedContentHashes =
+      input.expectedContentHashes !== undefined
+        ? new Map(Object.entries(input.expectedContentHashes))
+        : undefined;
     const r = applyPatch(parsed, {
       workspaceRoot: input.workspaceRoot,
       dryRun: !!input.dryRun,
       readFiles: readSet,
+      ...(expectedContentHashes ? { expectedContentHashes } : {}),
     });
     const totals = r.applied.reduce(
       (acc, c) => ({
@@ -725,11 +826,35 @@ export const applyPatchTopTool: Tool<ApplyPatchInput, ApplyPatchOutput> = {
       }),
       { files: 0, additions: 0, deletions: 0, renames: 0, creates: 0, deletes: 0 },
     );
+    // §19 M5-?：当出现 hash 冲突（外部改动）时，把 fail-fast 信号提为顶层 error；
+    //   模型可立即重 read_file 再来。
+    if (r.conflicts.length > 0 && r.applied.length === 0) {
+      const first = r.conflicts[0];
+      if (first) {
+        return err(
+          withToolError(
+            new ToolExecutionError({
+              message: `apply_patch aborted: file ${first.path} changed since read (expected=${first.expected}, on-disk=${first.onDisk})`,
+            }),
+            mkToolError({
+              toolErrorCode: 'conflict',
+              message: `apply_patch aborted due to content hash mismatch on ${first.path}`,
+              retryable: false,
+              nextAction:
+                'Call read_file on the conflicting path to refresh contentHash, then retry apply_patch',
+              suggestedTool: 'read_file',
+              details: { conflicts: r.conflicts },
+            }),
+          ),
+        );
+      }
+    }
     return ok({
       applied: r.applied,
       totals,
       failures: r.failures,
       checkpointId: `ckp_${sha256Hex(JSON.stringify(parsed.ops)).slice(0, 12)}`,
+      meta: emptyMeta(),
     });
   },
 };

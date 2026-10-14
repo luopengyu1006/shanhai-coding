@@ -136,6 +136,12 @@ export type RuntimeState = 'init' | 'boot' | 'ready' | 'shutdown' | 'exited';
 
 export interface RuntimeHandle {
   state: () => RuntimeState;
+  // v1.84 §B：当前 runtime 的 projectKey / userId（来自 RuntimeBootstrapOptions）
+  //   装配层（CLI / desktop）在 orchestrator.start({ ... }) 时透传给 StartInput.reflectProjectKey/UserId
+  //   —— 这样 reflect 写入的 memory 才会带正确 scope，fail-closed recall 才能命中。
+  //   缺省 undefined：CLI 单用户场景透传 projectKey；desktop 多用户场景补 userId。
+  projectKey: string | undefined;
+  userId: string | undefined;
   // §10.4 / §19 M5-07 — session_lock 句柄（desktop/CLI 用于 acquire/heartbeat/release）
   sessionLockRepo: SessionLockRepository;
   sessionRepo: SessionRepository;
@@ -260,6 +266,8 @@ export interface RuntimeBootstrapOptions {
   embeddingSpec?: EmbeddingModelSpec;
   // A-2：项目键（semantic channel 索引键）；缺省 = 'default'
   projectKey?: string;
+  // v1.84 §B / §7.1：用户级 longterm 记忆的 userId（缺省不投递 user 级 longterm）
+  userId?: string;
   providers?: {
     chat(req: {
       role: string;
@@ -485,6 +493,17 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
         : {},
     );
 
+  // §19 M5-?：tool-call logger —— 把工具失败落盘到 <dataDir>/tool-calls.log，
+  //   路径 / args / errorCode / nextAction 全部记录，方便事后追溯为什么 read_file
+  //   反复失败。Logger 用 rotation + redact，已在 @shanhai/telemetry 实现好。
+  const { Logger: TelemetryLogger } = await import('@shanhai/telemetry');
+  const toolCallLogger = new TelemetryLogger({
+    filePath: `${opts.dataDir}/tool-calls.log`,
+    redactKeys: ['apiKey', 'token', 'secret', 'password', 'authorization', 'cookie'],
+    retentionDays: 7,
+    minLevel: 'warn',
+  });
+
   const orchestrator = new Orchestrator({
     eventStore,
     // OrchestratorDeps.tools 契约是 ReadonlyMap<name, Tool>；
@@ -509,6 +528,10 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
     // M3-12.2：完整 MemoryService（带 MarkdownWriter / WorkingMemoryService）
     //   拆出 buildMemoryReflectAdapter helper（含 memoryService 引用）
     memory: buildMemoryReflectAdapter(memoryService),
+    // §19 M5-?：tool-recovery —— failure 时自动跑 read_file 等补救工具
+    recovery: 'auto',
+    // §19 M5-?：tool-call logger —— 失败时落 <dataDir>/tool-calls.log
+    toolCallLogger,
     // A-1 / ADR-0022：把 ctx.services.retrieval 注入；A-2 / ADR-0023 加 semantic；
     //   后续（A-3）会再扩 working / memory / guard 等面的类型。
     services: {
@@ -552,6 +575,10 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
       workspaceRoot,
       stageDetector,
       loopGuard,
+      // v1.84 §B：recall scope 字段需要 projectKey/userId（见 buildAssembleContext recallMemoryBlock）
+      //   既不传则 matchesRecallScope 会 fail closed，recall 不返回任何 longterm/project 条目
+      ...(opts.projectKey !== undefined ? { recallProjectKey: opts.projectKey } : {}),
+      ...(opts.userId !== undefined ? { recallUserId: opts.userId } : {}),
       ...(opts.skillClassifier ? { skillClassifier: opts.skillClassifier } : {}),
       ...(opts.skillClassifierConfig ? { skillClassifierConfig: opts.skillClassifierConfig } : {}),
     }),
@@ -657,6 +684,10 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
 
   return {
     state: () => state,
+    // v1.84 §B：暴露 projectKey/userId 给装配层（CLI / desktop），用于在 orchestrator.start
+    //   时填入 StartInput.reflectProjectKey / reflectUserId —— 反射写入的 memory 才带正确 scope。
+    projectKey: opts.projectKey,
+    userId: opts.userId,
     sessionLockRepo,
     sessionRepo,
     eventStore,
@@ -1397,6 +1428,10 @@ function buildAssembleContext(opts: {
   workspaceRoot: string;
   stageDetector: StageDetector;
   loopGuard: LoopGuard;
+  // v1.84 §B：recall scope 必须带 projectKey / userId
+  //   （见 SPEC §7.1 / memory.ts MemoryScope 注释 —— sessionId 是 working 层用的）
+  recallProjectKey?: string;
+  recallUserId?: string;
   // §19 M4-10 / ADR-0055：Skill 自动激活 classifier（duck-type）
   skillClassifier?: import('../prompt/skill-classifier.ts').SkillClassifierLike;
   skillClassifierConfig?: import('../prompt/skill-classifier.ts').ClassifierConfig;
@@ -1409,6 +1444,8 @@ function buildAssembleContext(opts: {
     workspaceRoot,
     stageDetector,
     loopGuard,
+    recallProjectKey,
+    recallUserId,
     skillClassifier,
     skillClassifierConfig,
   } = opts;
@@ -1438,9 +1475,17 @@ function buildAssembleContext(opts: {
         const lastUser = (input.history ?? []).filter((h) => h.role === 'user').pop();
         const queryText = (lastUser?.content ?? '').slice(-200);
         if (queryText.length === 0) return '';
+        // v1.84 §B（修 B2）：recall scope 必须传 projectKey / userId；
+        //   sessionId 是 working 层的 scope 字段，对 longterm/project recall 无意义。
+        //   （见 SPEC §7.1 memory.ts MemoryScope 注释 + matchesRecallScope fail-closed 行为）
+        //   既不传 → matchesRecallScope fail closed → recall 返回空串 → LLM 不会「带着上次的内容」。
+        const recallScope: import('@shanhai/contracts').MemoryScope = {
+          ...(recallProjectKey !== undefined ? { projectKey: recallProjectKey } : {}),
+          ...(recallUserId !== undefined ? { userId: recallUserId } : {}),
+        };
         const result = await memoryService.recall({
           text: queryText,
-          scope: { sessionId: input.sessionId },
+          scope: recallScope,
           limit: 10,
           minConfidence: 0.3,
           strategy: 'hybrid',

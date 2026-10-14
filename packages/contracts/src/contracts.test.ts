@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import {
+  isToolErrorCode,
+  TOOL_ERROR_CODES,
+  TOOL_ERROR_PAYLOAD_KEY,
+} from './types/tool.ts';
+import {
   ModelRoleSchema,
   PermissionTierSchema,
   SessionStatusSchema,
@@ -65,5 +70,24 @@ describe('@shanhai/contracts schemas', () => {
     expect('id' in round).toBe(false);
     expect('createdAt' in round).toBe(false);
     expect('hitCount' in round).toBe(false);
+  });
+
+  // ───── §19 M5-?：面向模型的工具语义错误码 ─────
+  it('TOOL_ERROR_CODES 列出 10 个稳定码（含 invalid_input / conflict / service_unavailable）', () => {
+    expect(TOOL_ERROR_CODES.length).toBe(10);
+    expect(TOOL_ERROR_CODES).toContain('invalid_input');
+    expect(TOOL_ERROR_CODES).toContain('conflict');
+    expect(TOOL_ERROR_CODES).toContain('service_unavailable');
+  });
+
+  it('isToolErrorCode 区分有效 / 未知字符串', () => {
+    expect(isToolErrorCode('conflict')).toBe(true);
+    expect(isToolErrorCode('not_a_real_code')).toBe(false);
+    expect(isToolErrorCode(42)).toBe(false);
+    expect(isToolErrorCode(null)).toBe(false);
+  });
+
+  it('TOOL_ERROR_PAYLOAD_KEY 是稳定的字符串字面量（runtime 与 tests 共享）', () => {
+    expect(TOOL_ERROR_PAYLOAD_KEY).toBe('toolError');
   });
 });

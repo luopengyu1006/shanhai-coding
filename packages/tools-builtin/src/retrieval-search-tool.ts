@@ -18,7 +18,7 @@ import {
   ToolValidationError,
 } from '@shanhai/contracts';
 import type { RetrievalSearchInput, RetrievalSearchOutput } from './manifest.ts';
-import { makeManifest } from './manifest.ts';
+import { emptyMeta, makeManifest } from './manifest.ts';
 
 export const retrievalSearchTool: Tool<RetrievalSearchInput, RetrievalSearchOutput> = {
   manifest: makeManifest({
@@ -71,7 +71,7 @@ export const retrievalSearchTool: Tool<RetrievalSearchInput, RetrievalSearchOutp
     }
     // §5.6.4 退化语义：channel enabled=false 时返空 + 标记状态，由 UI / 上层决定是否告警
     if (!semantic.enabled) {
-      return ok({ hits: [], totalHits: 0, channelEnabled: false });
+      return ok({ hits: [], totalHits: 0, channelEnabled: false, meta: emptyMeta() });
     }
     const topK = input.topK ?? 10;
     const opts: { query: string; topK: number; minScore?: number } = { query: input.query, topK };
@@ -88,6 +88,7 @@ export const retrievalSearchTool: Tool<RetrievalSearchInput, RetrievalSearchOutp
       })),
       totalHits: hits.length,
       channelEnabled: true,
+      meta: emptyMeta(),
     });
   },
 };

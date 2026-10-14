@@ -545,7 +545,7 @@ describe('runtime-bootstrap headless 真接 (P0-3) — MultiRoundMock', () => {
       // P0-3：write_file 工具有 read-first 校验（fs-tools.ts）；E2E 测试绕过。
       //   直接预注册 read 标记，模拟「模型已经读过文件」的语义。
       const toolsBuiltin = await import('@shanhai/tools-builtin');
-      toolsBuiltin.markRead(sid as never, join(dataDir, 'src/example.ts'));
+      toolsBuiltin.markRead(sid as never, join(dataDir, 'src/example.ts'), 'e2e-bypass-hash');
       seedE2ESession(rt, sid, dataDir);
 
       const events = collectEvents(rt, sid);

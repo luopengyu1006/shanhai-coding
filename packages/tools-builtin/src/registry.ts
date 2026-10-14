@@ -21,6 +21,7 @@ import {
   globTool,
   grepTool,
   listDirTool,
+  readAndEditTool,
   readFileTool,
   searchReplaceTool,
   writeFileTool,
@@ -44,7 +45,13 @@ import {
 } from './terminal-tools.ts';
 
 // fs-tools 未被包根 index.ts 直接 export *，写前必读追踪器只能经此转出。
-export { clearReadTracker, getReadTracker, getReadTrackerSize, markRead } from './fs-tools.ts';
+export {
+  clearReadTracker,
+  getReadHash,
+  getReadTracker,
+  getReadTrackerSize,
+  markRead,
+} from './fs-tools.ts';
 
 // 包装器：通过 Proxy 在保留原 tool 全部字段的同时补一个 .run(input, ctx) 方法。
 //   Tool 接口要求 run 必填（contracts/src/types/tool.ts）；本包装层确保所有
@@ -72,6 +79,7 @@ export function withRun<I, O>(tool: Tool<I, O>): Tool<I, O> {
 
 // 顶层 export 之前先把所有工具 wrap 一次
 const _readFileTool = withRun(readFileTool);
+const _readAndEditTool = withRun(readAndEditTool);
 const _writeFileTool = withRun(writeFileTool);
 const _searchReplaceTool = withRun(searchReplaceTool);
 const _listDirTool = withRun(listDirTool);
@@ -123,6 +131,7 @@ export {
   _runCommandTool as runCommandTool,
   _scratchpadWriteTool as scratchpadWriteTool,
   _searchReplaceTool as searchReplaceTool,
+  _readAndEditTool as readAndEditTool,
   _terminalCreateTool as terminalCreateTool,
   _terminalKillTool as terminalKillTool,
   _terminalReadTool as terminalReadTool,
@@ -136,6 +145,7 @@ export const ALL_M1_TOOLS: readonly Tool[] = [
   _readFileTool,
   _writeFileTool,
   _searchReplaceTool,
+  _readAndEditTool,
   _listDirTool,
   _globTool,
   _grepTool,

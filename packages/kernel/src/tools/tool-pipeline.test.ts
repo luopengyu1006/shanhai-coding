@@ -63,6 +63,22 @@ function buildTool(
   };
 }
 
+/** buildTool 的失败变体 —— 让 run 返回 ok:false 的 Result。 */
+function buildFailingTool(name: string, run: (input: unknown) => Promise<unknown>): Tool {
+  const t = buildTool(name, 'read', async () => {
+    throw new Error('unreachable');
+  });
+  return {
+    ...t,
+    async execute(input, ctx) {
+      return (await run(input)) as { ok: true; value: unknown };
+    },
+    async run(input, ctx) {
+      return (await run(input)) as { ok: true; value: unknown };
+    },
+  } as Tool;
+}
+
 describe('ToolPipeline', () => {
   it('runs an allow path and produces a succeeded record', async () => {
     const p = new ToolPipeline({
@@ -352,5 +368,66 @@ describe('ToolPipeline', () => {
       ctx: ctx(ac.signal),
     });
     expect(calls).toEqual(['before', 'after']);
+  });
+
+  // §19 M5-?：工具在 error.details.toolError 注入 ToolErrorPayload 时，
+  //   pipeline 把它提到顶层 PipelineOutput.error（不再丢失 nextAction /
+  //   suggestedTool / toolErrorCode）。
+  it('extracts toolError payload from failed tool result and surfaces it', async () => {
+    const p = new ToolPipeline({
+      authorize: {
+        async authorize() {
+          return { allowed: true };
+        },
+      },
+      snapshot: makeNoopSnapshot(),
+    });
+    const ac = new AbortController();
+    // 模拟 tools-builtin 失败路径：ShanhaiError 子类 + details.toolError 注入
+    //   ToolErrorPayload（见 packages/contracts/src/errors/shanhai-error.ts）。
+    const t = buildFailingTool('read_file', async () => ({
+      ok: false as const,
+      error: Object.assign(new Error('not found: /x.ts'), {
+        name: 'ToolExecutionError',
+        code: 'E_TOOL_EXECUTION',
+        details: {
+          toolError: {
+            toolErrorCode: 'resource_not_found',
+            message: 'not found: /x.ts',
+            retryable: false,
+            nextAction: 'Run list_dir or glob to verify',
+            suggestedTool: 'list_dir',
+          },
+        },
+      }),
+    }));
+    const r = await p.run({ tool: t, args: { path: '/x.ts' }, ctx: ctx(ac.signal) });
+    expect(r.status).toBe('failed');
+    expect(r.error?.code).toBe('E_TOOL_EXECUTION');
+    expect(r.error?.toolErrorCode).toBe('resource_not_found');
+    expect(r.error?.nextAction).toBe('Run list_dir or glob to verify');
+    expect(r.error?.suggestedTool).toBe('list_dir');
+    expect(r.error?.retryable).toBe(false);
+  });
+
+  // 工具抛异常（同步 throw）时不会注入 toolError；仍以 E_TOOL_EXECUTION 失败收尾。
+  it('handles synchronous tool throws without toolError gracefully', async () => {
+    const p = new ToolPipeline({
+      authorize: {
+        async authorize() {
+          return { allowed: true };
+        },
+      },
+      snapshot: makeNoopSnapshot(),
+    });
+    const ac = new AbortController();
+    const executeImpl = (): Promise<{ ok: true; value: unknown }> => {
+      throw new Error('boom');
+    };
+    const t = buildTool('broken', 'read', executeImpl);
+    const r = await p.run({ tool: t, args: {}, ctx: ctx(ac.signal) });
+    expect(r.status).toBe('failed');
+    expect(r.error?.code).toBe('E_TOOL_EXECUTION');
+    expect(r.error?.toolErrorCode).toBeUndefined();
   });
 });
