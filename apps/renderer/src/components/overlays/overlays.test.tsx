@@ -123,6 +123,13 @@ describe('SettingsDialog — 设置弹窗', () => {
         onActivate: noop,
         onDeactivate: noop,
       },
+      // §Dashboard-v2-relocate：新增 dashboardPanelProps；visible=false 测空态文案
+      dashboardPanelProps: {
+        visible: true,
+        dashboardV2: undefined,
+        onRefreshDashboardV2: noop,
+        onChangeDashboardV2Scope: noop,
+      },
     };
   }
 
@@ -134,14 +141,18 @@ describe('SettingsDialog — 设置弹窗', () => {
     expect(html).toContain('zh-settings-tabs');
     expect(html).toContain('zh-settings-backdrop');
     expect(html).toMatch(/data-open="false"/);
-    // 三个 tab 都在
+    // 四个 tab 都在
     expect(html).toContain('zh-settings-tab-mcp');
     expect(html).toContain('zh-settings-tab-permission');
     expect(html).toContain('zh-settings-tab-skills');
-    // 三个 panel 都 mount（向后兼容 McpSettingsPanel 等的 className 断言）
+    // §Dashboard-v2-relocate：新增 usage tab
+    expect(html).toContain('zh-settings-tab-usage');
+    // 四个 panel 都 mount（向后兼容 McpSettingsPanel 等的 className 断言）
     expect(html).toContain('mcp-settings-panel');
     expect(html).toContain('permission-rules-panel');
     expect(html).toContain('skills-catalog-panel');
+    // usage pane 在 visible=true + dashboardV2=undefined 时显示空态
+    expect(html).toContain('zh-settings-usage-pane-empty');
   });
 
   it('打开态：data-open="true"；指定 tab pane 可见（hidden 属性）', () => {

@@ -168,8 +168,9 @@ export function BudgetStatusBar(props: { status: BudgetStatusView }): ReactNode 
   const { dailyPct, monthlyPct, hasAnyCap } = computeBudgetPct(status);
   return (
     <section className="budget-bar" data-testid="budget-bar">
+      {/* §Dashboard-v2-dup-fix：原这里有 `<h4>预算与熔断</h4>` + DashboardSection title 重复。
+          DashboardV2 已经通过 DashboardSection 提供 title；这里只放 badge。 */}
       <header>
-        <h4>预算与熔断</h4>
         <BreakerBadge status={status} />
       </header>
       {!hasAnyCap ? (
@@ -197,10 +198,22 @@ export function BudgetStatusBar(props: { status: BudgetStatusView }): ReactNode 
         </div>
       )}
       <footer className="budget-asof" data-asof={status.asOfIsoTimestamp}>
-        as of {status.asOfIsoTimestamp}
+        更新于 {formatAsOf(status.asOfIsoTimestamp)}
       </footer>
     </section>
   );
+}
+
+/**
+ * §Dashboard-v2-dup-fix：把 ISO 时间戳格式化为本地时区的 HH:mm:ss。
+ *   原样输出 `2026-10-15T10:42:51.575Z` 不友好；右栏受众是中文用户，按本地时区显示更直观。
+ *   invalid date → 兜底回原始字符串（数据错误时仍能看出问题）。
+ */
+function formatAsOf(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  const pad = (n: number): string => n.toString().padStart(2, '0');
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
 
 function BreakerBadge(props: { status: BudgetStatusView }): ReactNode {

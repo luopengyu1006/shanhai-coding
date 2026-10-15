@@ -16,17 +16,23 @@ import { type ReactNode, useEffect } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
 import type { AppProps } from '../../main.tsx';
+import { createDashboardV2Store } from '../../store/dashboard-v2-store.ts';
 import { createMcpStore } from '../../store/mcp-store.ts';
 import { createPermissionStore } from '../../store/permission-store.ts';
 import { createSkillsStore } from '../../store/skills-store.ts';
 import { createTaskStore } from '../../store/task-store.ts';
 import { createTraceStore } from '../../store/trace-store.ts';
+import {
+  type DashboardV2Store,
+  DashboardV2StoreContext,
+} from '../../store/use-dashboard-v2-store.tsx';
 import { type McpStore, McpStoreContext } from '../../store/use-mcp-store.tsx';
 import { type PermissionStore, PermissionStoreContext } from '../../store/use-permission-store.tsx';
 import { type SkillsStore, SkillsStoreContext } from '../../store/use-skills-store.tsx';
 import { type TaskStore, TaskStoreContext } from '../../store/use-task-store.tsx';
 import { type TraceStore, TraceStoreContext } from '../../store/use-trace-store.tsx';
 import { createHarness, type Harness } from '../../test-utils/electron-harness.tsx';
+import { useDashboardPanelProps } from './use-dashboard-panel-props.ts';
 import { useMcpSettingsPanelProps } from './use-mcp-settings-panel-props.ts';
 import { usePermissionRulesPanelProps } from './use-permission-rules-panel-props.ts';
 import { useSkillsCatalogPanelProps } from './use-skills-catalog-panel-props.ts';
@@ -458,6 +464,76 @@ describe('hooks/panels/useMcpSettingsPanelProps — ADR-0082 范式', () => {
     expect(html).toContain('data-visible="true"');
     expect(html).toContain('data-id="fs"');
     h.teardown();
+  });
+});
+
+describe('hooks/panels/useDashboardPanelProps — §C+.7 / §Dashboard-cost-fix', () => {
+  it('store=null + onRefreshDashboardV2 未传 → visible=false', () => {
+    const p = { ...baseProps() } as AppProps;
+    const r = captureHook(() => useDashboardPanelProps(p));
+    expect(r.current?.visible).toBe(false);
+    expect(r.current?.dashboardV2).toBeUndefined();
+    expect(typeof r.current?.onRefreshDashboardV2).toBe('function');
+    expect(typeof r.current?.onChangeDashboardV2Scope).toBe('function');
+  });
+
+  it('store=null + onRefreshDashboardV2 已传 → visible=true（即使无 dashboardV2 数据）', () => {
+    const p = { ...baseProps(), onRefreshDashboardV2: vi.fn() } as AppProps;
+    const r = captureHook(() => useDashboardPanelProps(p));
+    expect(r.current?.visible).toBe(true);
+    expect(typeof r.current?.onRefreshDashboardV2).toBe('function');
+  });
+
+  it('store 提供 → 走 store 投影（dashboardV2 字段透传）', () => {
+    const store: DashboardV2Store = createDashboardV2Store();
+    store.dispatch({
+      type: 'data/set',
+      scope: 'today',
+      byRole: [
+        {
+          role: 'planner',
+          totalCostUsd: 0.01,
+          totalPromptTokens: 100,
+          totalCompletionTokens: 50,
+          totalCachedTokens: 30,
+          callCount: 5,
+        },
+      ],
+      byModel: [],
+      cacheHitSeries: [],
+      budgetStatus: {
+        allowed: true,
+        scope: null,
+        usedCostUsd: 0.01,
+        capCostUsd: null,
+        remainingUsd: null,
+        reason: '',
+        dailyUsedCostUsd: 0.01,
+        dailyCapCostUsd: null,
+        monthlyUsedCostUsd: 0.01,
+        monthlyCapCostUsd: null,
+        asOfIsoTimestamp: '2026-10-15T00:00:00.000Z',
+      },
+    });
+    const p = { ...baseProps(), onRefreshDashboardV2: vi.fn() } as AppProps;
+    function WithProvider(): ReactNode {
+      const r = useDashboardPanelProps(p);
+      return (
+        <div
+          data-visible={String(r.visible)}
+          data-scope={r.dashboardV2?.scope ?? 'none'}
+          data-byrole={String(r.dashboardV2?.byRole.length ?? 0)}
+        />
+      );
+    }
+    const html = renderToStaticMarkup(
+      <DashboardV2StoreContext.Provider value={store}>
+        <WithProvider />
+      </DashboardV2StoreContext.Provider>,
+    );
+    expect(html).toContain('data-visible="true"');
+    expect(html).toContain('data-scope="today"');
+    expect(html).toContain('data-byrole="1"');
   });
 });
 

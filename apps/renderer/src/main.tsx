@@ -1,6 +1,5 @@
 import { Fragment, type ReactNode, useEffect, useRef, useState } from 'react';
 import { type ChannelStatus, ChannelStatusBar } from './app/channel-status.tsx';
-import { DashboardV2 } from './app/dashboard-v2.tsx';
 import {
   type EmbeddingConsentRecord,
   PrivacyConsentDialog,
@@ -29,6 +28,7 @@ import {
 import { SettingsDialog, type SettingsTab } from './components/overlays/SettingsDialog.tsx';
 import { TaskDrawer } from './components/overlays/TaskDrawer.tsx';
 import { SessionList } from './components/session/SessionList.tsx';
+import { useDashboardPanelProps } from './hooks/panels/use-dashboard-panel-props.ts';
 import { useMcpSettingsPanelProps } from './hooks/panels/use-mcp-settings-panel-props.ts';
 import { usePermissionRulesPanelProps } from './hooks/panels/use-permission-rules-panel-props.ts';
 import { useSkillsCatalogPanelProps } from './hooks/panels/use-skills-catalog-panel-props.ts';
@@ -392,27 +392,8 @@ function selectVisibleMessages(props: AppProps) {
 //     - useMcpSettingsPanelProps
 //   范式：context nullable + store handle nullable + useSyncExternalStore + selectXxx(ctx ?? props, state)
 
-// §19 M5-18 / ADR-0048：仪表盘 v2 装配 helper
-//   visible = props.onRefreshDashboardV2 !== undefined 且 props.dashboardV2 已提供。
-//   抽离到 helper 以让 App 主函数 complexity ≤ 15。
-function buildDashboardV2Node(props: AppProps): ReactNode {
-  if (!props.dashboardV2) return null;
-  if (typeof props.onRefreshDashboardV2 !== 'function') return null;
-  const d = props.dashboardV2;
-  return (
-    <DashboardV2
-      scope={d.scope}
-      byRole={d.byRole}
-      byModel={d.byModel}
-      cacheHitSeries={d.cacheHitSeries}
-      budgetStatus={d.budgetStatus}
-      busy={d.busy}
-      error={d.error}
-      onRefresh={props.onRefreshDashboardV2}
-      onChangeScope={props.onChangeDashboardV2Scope ?? (() => undefined)}
-    />
-  );
-}
+// §Dashboard-v2-relocate：原 buildDashboardV2Node 已迁到 SettingsDialog 内 UsagePane；
+//   右栏不再渲染全局聚合卡片（与 session 无强绑定的数据）。
 
 // §19 M3-02 v2 / ADR-0060：PrivacyConsentDialog 可见性判定
 //   挂起条件（caller 已提供 onAgreeEmbeddingConsent 才挂；向后兼容）：
@@ -854,18 +835,14 @@ function ZhCenterColumn(props: {
   );
 }
 
-function ZhRightSidebar(props: {
-  dashboardV2Node: ReactNode;
-  dashboard: AppProps['dashboard'];
-}): ReactNode {
-  // v1.83+ 阶段 C：Skills 已迁出到"设置"弹窗。
-  //   右栏回归"运行时指标"单一职责：费用 / 缓存 / 预算。
+function ZhRightSidebar(props: { dashboard: AppProps['dashboard'] }): ReactNode {
+  // §Dashboard-v2-relocate：右栏只展示 per-session runtime 指标（legacy Dashboard）；
+  //   全局聚合（byRole / byModel / cacheHitSeries / 预算熔断）已迁到设置弹窗的 usage tab。
   return (
     <aside className="zh-sidebar zh-sidebar--right">
       <div className="zh-sidebar-body">
         <section className="zh-right-section">
-          <div className="zh-right-section-title">费用 · Tokens</div>
-          {props.dashboardV2Node}
+          <div className="zh-right-section-title">会话运行时 · Runtime</div>
           <Dashboard {...props.dashboard} />
         </section>
       </div>
@@ -896,7 +873,8 @@ export function App(props: AppProps): ReactNode {
   const visibleMessages = selectVisibleMessages(props);
   const taskPanelProps = useTaskPanelProps(props);
   const permissionPanelProps = usePermissionRulesPanelProps(props);
-  const dashboardV2Node = buildDashboardV2Node(props);
+  // §Dashboard-v2-relocate：dashboardPanelProps 不再用于右栏，传给 SettingsDialog 的 usage tab
+  const dashboardPanelProps = useDashboardPanelProps(props);
   const tracePanelProps = useTracePanelProps(props);
   const skillsPanelProps = useSkillsCatalogPanelProps(props);
   const mcpSettingsPanelProps = useMcpSettingsPanelProps(props);
@@ -953,7 +931,9 @@ export function App(props: AppProps): ReactNode {
         />
 
         {rightVisible ? (
-          <AppRightSidebar dashboardV2Node={dashboardV2Node} dashboard={props.dashboard} />
+          // §Dashboard-v2-relocate：右栏只保留 per-session runtime（legacy Dashboard）；
+          //   全局聚合已迁到 SettingsDialog → usage tab。
+          <AppRightSidebar dashboard={props.dashboard} />
         ) : null}
       </div>
 
@@ -967,6 +947,8 @@ export function App(props: AppProps): ReactNode {
         mcpSettingsPanelProps={mcpSettingsPanelProps}
         permissionPanelProps={permissionPanelProps}
         skillsPanelProps={skillsPanelProps}
+        // §Dashboard-v2-relocate：把 dashboardPanelProps 传给设置弹窗的 usage tab
+        dashboardPanelProps={dashboardPanelProps}
       />
 
       {overlayNodes.permissionDialogNode}
@@ -1165,9 +1147,6 @@ function AppLeftSidebar(props: AppProps): ReactNode {
   );
 }
 
-function AppRightSidebar(props: {
-  dashboardV2Node: ReactNode;
-  dashboard: AppProps['dashboard'];
-}): ReactNode {
-  return <ZhRightSidebar dashboardV2Node={props.dashboardV2Node} dashboard={props.dashboard} />;
+function AppRightSidebar(props: { dashboard: AppProps['dashboard'] }): ReactNode {
+  return <ZhRightSidebar dashboard={props.dashboard} />;
 }

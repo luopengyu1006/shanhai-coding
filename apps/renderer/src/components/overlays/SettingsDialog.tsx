@@ -10,6 +10,8 @@
 //       · MCP 服务器（§19 M4-04 / ADR-0062）
 //       · 权限规则（§19 M5-16 / ADR-0045）
 //       · Skills 目录（§19 M4-09 / ADR-0052，原右栏内容迁入）
+//       · §Dashboard-v2-relocate：用量统计（DashboardV2 4 个聚合卡片 + refresh/scope）
+//         —— 全局 / 跨 session 数据，与"设置"语义一致；不再放右栏（与 session 无强绑定）
 //   - 概念上等同 Electron BrowserWindow 新窗（用户需求 §v1.83 的"独立设置"）；
 //     v1 阶段用 renderer 内 modal overlay 实现，不动 desktop 主进程 → 符合
 //     "不要动现在的调用流程逻辑"。
@@ -17,27 +19,31 @@
 //     IPC channel 不变），仅需在 desktop 主进程加一个"openSettings" handler。
 //
 // 不动 call flow：
-//   - 三个 hook（useMcpSettingsPanelProps / usePermissionRulesPanelProps /
-//     useSkillsCatalogPanelProps）输出形态与原 panel 一致；内部直接 mount 对应 panel。
+//   - 四个 hook（useMcpSettingsPanelProps / usePermissionRulesPanelProps /
+//     useSkillsCatalogPanelProps / useDashboardPanelProps）输出形态与原 panel 一致；
+//     内部直接 mount 对应 panel。
 //   - 弹窗关闭时（display:none）所有 panel 仍 mount，IPC 订阅与表单状态保留。
 //   - AppProps 不变；不新增 IPC 通道。
 // ============================================================================
 
 import type { ReactNode } from 'react';
+import { DashboardV2 } from '../../app/dashboard-v2.tsx';
 import { McpSettingsPanel } from '../../app/mcp-settings-panel.tsx';
 import { PermissionRulesPanel } from '../../app/permission-rules.tsx';
 import { SkillsCatalogPanel } from '../../app/skills-catalog.tsx';
+import type { useDashboardPanelProps } from '../../hooks/panels/use-dashboard-panel-props.ts';
 import type { useMcpSettingsPanelProps } from '../../hooks/panels/use-mcp-settings-panel-props.ts';
 import type { usePermissionRulesPanelProps } from '../../hooks/panels/use-permission-rules-panel-props.ts';
 import type { useSkillsCatalogPanelProps } from '../../hooks/panels/use-skills-catalog-panel-props.ts';
 
-/** 设置弹窗三个 tab 之一 */
-export type SettingsTab = 'mcp' | 'permission' | 'skills';
+/** 设置弹窗 4 个 tab 之一 */
+export type SettingsTab = 'mcp' | 'permission' | 'skills' | 'usage';
 
 const TAB_LABELS: ReadonlyArray<{ key: SettingsTab; label: string; sub: string }> = [
   { key: 'mcp', label: 'MCP', sub: '服务器' },
   { key: 'permission', label: '权限', sub: '规则' },
   { key: 'skills', label: 'Skills', sub: '技能目录' },
+  { key: 'usage', label: '用量', sub: '费用统计' },
 ];
 
 export interface SettingsDialogProps {
@@ -48,14 +54,16 @@ export interface SettingsDialogProps {
   onTabChange(next: SettingsTab): void;
   /** 关闭回调（点 backdrop / × 按钮 / Esc 键） */
   onClose(): void;
-  /** 三个 panel hook 产物 */
+  /** 四个 panel hook 产物 */
   mcpSettingsPanelProps: ReturnType<typeof useMcpSettingsPanelProps>;
   permissionPanelProps: ReturnType<typeof usePermissionRulesPanelProps>;
   skillsPanelProps: ReturnType<typeof useSkillsCatalogPanelProps>;
+  /** §Dashboard-v2-relocate：dashboardV2 panel props（从右栏迁出到这里） */
+  dashboardPanelProps: ReturnType<typeof useDashboardPanelProps>;
 }
 
 export function SettingsDialog(props: SettingsDialogProps): ReactNode {
-  // 始终 mount，关闭时 display:none —— 保留三个 panel 的 IPC 订阅、状态、表单。
+  // 始终 mount，关闭时 display:none —— 保留四个 panel 的 IPC 订阅、状态、表单。
   return (
     <div
       className="zh-settings-dialog"
@@ -113,7 +121,7 @@ export function SettingsDialog(props: SettingsDialogProps): ReactNode {
           ))}
         </div>
         <div className="zh-settings-body">
-          {/* 三个 panel 同时 mount，仅切换可见性（保留各自 IPC / 滚动位置 / 表单）。 */}
+          {/* 四个 panel 同时 mount，仅切换可见性（保留各自 IPC / 滚动位置 / 表单）。 */}
           <div
             className="zh-settings-pane"
             data-tab="mcp"
@@ -150,8 +158,59 @@ export function SettingsDialog(props: SettingsDialogProps): ReactNode {
               <PaneEmpty domain="Skills" />
             )}
           </div>
+          {/* §Dashboard-v2-relocate：4 个聚合卡片 + refresh / scope 切换。
+              全局视角数据（跨 session / role / model / time window），与"设置"语义自洽；
+              与右栏的"per-session runtime 指标"职责正交分离。 */}
+          <div
+            className="zh-settings-pane"
+            data-tab="usage"
+            data-active={props.tab === 'usage'}
+            hidden={props.tab !== 'usage'}
+          >
+            {props.dashboardPanelProps.visible ? (
+              <UsagePane dashboardPanelProps={props.dashboardPanelProps} />
+            ) : (
+              <PaneEmpty domain="用量统计" />
+            )}
+          </div>
         </div>
       </div>
+    </div>
+  );
+}
+
+/**
+ * §Dashboard-v2-relocate：把 hook 产出的 panel props 包装成 DashboardV2 组件实例。
+ *   组件 props 命名（onRefresh / onChangeScope）跟 hook 命名（onRefreshDashboardV2 /
+ *   onChangeDashboardV2Scope）不一致 —— 这里做映射；之前在 main.tsx 的
+ *   buildDashboardV2Node 搬到这里（hook 已经迁走，逻辑就近）。
+ */
+function UsagePane(props: {
+  dashboardPanelProps: ReturnType<typeof useDashboardPanelProps>;
+}): ReactNode {
+  const panel = props.dashboardPanelProps;
+  const d = panel.dashboardV2;
+  if (!d) {
+    // visible=true 但 store 还没数据 → 显示空态文案（与 DashboardV2 自身一致）
+    return (
+      <div data-testid="zh-settings-usage-pane-empty">
+        <p className="empty">暂无用量数据（首次启动或数据库为空）</p>
+      </div>
+    );
+  }
+  return (
+    <div data-testid="zh-settings-usage-pane">
+      <DashboardV2
+        scope={d.scope}
+        byRole={d.byRole}
+        byModel={d.byModel}
+        cacheHitSeries={d.cacheHitSeries}
+        budgetStatus={d.budgetStatus}
+        busy={d.busy}
+        error={d.error}
+        onRefresh={panel.onRefreshDashboardV2}
+        onChangeScope={panel.onChangeDashboardV2Scope}
+      />
     </div>
   );
 }

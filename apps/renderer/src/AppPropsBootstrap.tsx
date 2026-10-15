@@ -16,13 +16,33 @@
  *   run.started 等 → 写 store → React 重渲染。这条线路让 renderer 真正拿到
  *   orchestrator.push 的 AgentEvent，中栏即时显示 LLM token 流。
  *
+ * §Dashboard-cost-fix：在 mount 时调 shanhai.usage.{byRole,byModel,cacheHitSeries,
+ *   budgetStatus} 4 条 IPC channel，把结果喂进 DashboardV2Store，让右栏仪表盘 v2
+ *   真正渲染（之前 EMPTY_PROPS 没给 dashboardV2 / onRefreshDashboardV2，整个仪表盘
+ *   v2 卡片都不显示）。
+ *
  * 注意：本组件必须在 <StoreProvider> 内部挂载，hook 才能拿到 store。
  */
-import type { AgentEvent } from '@shanhai/contracts';
-import { type ReactNode, useEffect, useMemo, useRef, useSyncExternalStore } from 'react';
+import type { AgentEvent, RunId } from '@shanhai/contracts';
+import {
+  type ReactNode,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useSyncExternalStore,
+} from 'react';
 import { useShanhaiActions } from './hooks/useShanhaiActions.ts';
 import type { ShanhaiApi } from './ipc/bridge.ts';
 import { App, type AppProps } from './main.tsx';
+import {
+  computeSyntheticBudget,
+  syntheticBudgetRunIdFallback,
+} from './store/synthetic-budget.ts';
+import {
+  useDashboardV2Dispatch,
+  useDashboardV2StoreHandle,
+} from './store/use-dashboard-v2-store.tsx';
 import { useSessionStoreHandle } from './store/use-session-store.tsx';
 
 export interface AppPropsBootstrapProps {
@@ -33,9 +53,61 @@ export interface AppPropsBootstrapProps {
 /**
  * 基线 props（结构 + 空态数据）；运行时会被 store 投影覆盖 messages / busy / 等。
  */
+// biome-ignore lint/complexity/noExcessiveCognitiveComplexity: AppPropsBootstrap is the bootstrap coordinator; concerns are already split into helpers (computeSyntheticBudget, fetchDashboardV2, extractDashboardV2Data)
 export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): ReactNode {
   const store = useSessionStoreHandle();
+  const dashboardV2Store = useDashboardV2StoreHandle();
+  const dashboardV2Dispatch = useDashboardV2Dispatch();
   const actions = useShanhaiActions(api);
+
+  // §Budget-synth-refactor：把合成逻辑提到 ./store/synthetic-budget.ts（纯函数），这里只剩：
+  //   - dedupe ref（fingerprint 命中跳过 dispatch）
+  //   - dispatch event 包装
+  //
+  // §Dedupe 设计：
+  //   - Map<sessionId, fingerprint>
+  //   - fingerprint 由 computeSyntheticBudget 计算（已含 char-bucket / ratio-bucket）
+  //   - 同 fingerprint 直接 return，无 dispatch、无对象分配
+  //   - 多触发点（run.completed / message.completed / active 会话变化 / msg 长度变化 /
+  //     dashboardV2 data 落地）合流后只会 dispatch 真正变化的 budget
+  //
+  // §force 选项：
+  //   - event 触发（run.completed / message.completed）通常想保证 dispatch
+  //   - 但 fingerprint 比较贵的话用 force=false 一致更省心（reducer 有 1s throttle 兜底）
+  const synthFingerprintRef = useRef<Map<string, string>>(new Map());
+  const emitSyntheticBudgetUpdate = useCallback(
+    (sessionId: string, runId: RunId, opts: { force?: boolean } = {}): boolean => {
+      if (!store) return false;
+      const state = store.getState();
+      const sessionMsgs = state.messagesBySession[sessionId as never] ?? [];
+      const sessionRuns = state.runsBySession[sessionId as never] ?? [];
+      const series = dashboardV2Store?.getState().cacheHitSeries ?? [];
+      const prev = synthFingerprintRef.current.get(sessionId) ?? null;
+      const result = computeSyntheticBudget(
+        {
+          sessionId,
+          messages: sessionMsgs,
+          runs: sessionRuns,
+          cacheHitSeries: series,
+        },
+        prev,
+      );
+      if (!result.changed && !opts.force) return false;
+      synthFingerprintRef.current.set(sessionId, result.fingerprint);
+      try {
+        store.dispatch({
+          type: 'event',
+          sessionId: sessionId as never,
+          event: { kind: 'budget.update', runId, report: result.report },
+        });
+      } catch (e) {
+        // eslint-disable-next-line no-console
+        console.warn('[shanhai:bootstrap] synthetic budget.update dispatch failed:', e);
+      }
+      return true;
+    },
+    [store, dashboardV2Store],
+  );
 
   // v1.83+ 诊断：每个 mount 只 log 一次 bridge 状态。
   if (typeof window !== 'undefined') {
@@ -53,6 +125,10 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
 
   // v1.83 §B：订阅 shanhai.event 信道 → store.dispatch({ type:'event', ...})
   //   真 LLM token 流通过这条线路推到中栏。每次 mount 只订阅一次；unmount 清。
+  //
+  //   §Dashboard-v2-auto-refresh：见下方 useEffect —— event 收到特定 kind 后
+  //   调 scheduleDashboardV2Refresh（debounce 1500ms），自动触发 fetchDashboardV2。
+  // biome-ignore lint/correctness/useExhaustiveDependencies: flag 守"全局只订阅一次"语义,effect 不应在 deps 变化时重新执行
   useEffect(() => {
     if (!api || !store) return undefined;
     const flag = '__shanhai_event_subscribed__';
@@ -73,12 +149,34 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
       }
       try {
         store.dispatch({ type: 'event', sessionId: env.sessionId, event: ev });
+        // §Dashboard-v2-auto-refresh：事件流触发 schedule；
+        //   schedule 闭包里再读 fetchDashboardV2 / scopeRef（在 effect 执行时已就绪）。
+        //   - run.completed：usage 表新增一条记录 → 4 路聚合可能都变了
+        //   - cost.cap.exceeded：全局费用上限状态变了 → budgetStatus 必须重拉
+        //   - budget.update：长 LLM 任务期间每 ~2s 一次（reducer 端 1s 节流）；
+        //     加它是为了让 context% / cache ratio 在任务中间可见（run.completed
+        //     之前的窗口期有 partial data），由我们的 1.5s debounce 兜底，不会风暴。
+        if (
+          ev.kind === 'run.completed' ||
+          ev.kind === 'cost.cap.exceeded' ||
+          ev.kind === 'budget.update'
+        ) {
+          scheduleDashboardV2Refresh();
+        }
+        // §Budget-synth：orchestrator 当前不 emit budget.update（BudgetGovernor 已写但未 wire），
+        //   右栏上下文 % / 缓存命中 % 永远 0。这里合成 budget.update 让右栏实时刷新：
+        //   - context%：从 session messages 估 token / 默认 120k 窗口
+        //   - cacheHit%：从 DashboardV2 store 缓存命中率折线的最新一天
+        //   触发条件：run.completed（run 完成，消息总数稳定）/ message.completed
+        //   （assistant 文本追加完，token 估算更新）。
+        //   reducer 端 1s 节流兜底防止 UI 抖动。
+        if (ev.kind === 'run.completed' || ev.kind === 'message.completed') {
+          const runId = (ev as { runId?: RunId }).runId ?? syntheticBudgetRunIdFallback();
+          emitSyntheticBudgetUpdate(env.sessionId, runId);
+        }
       } catch (e) {
         // eslint-disable-next-line no-console
-        console.warn(
-          `[shanhai:bootstrap] store.dispatch(event) failed for kind=${ev.kind}:`,
-          e,
-        );
+        console.warn(`[shanhai:bootstrap] store.dispatch(event) failed for kind=${ev.kind}:`, e);
       }
     });
     // eslint-disable-next-line no-console
@@ -89,8 +187,15 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
       } catch {
         /* swallow */
       }
+      if (refreshTimerRef.current !== null) {
+        clearTimeout(refreshTimerRef.current);
+        refreshTimerRef.current = null;
+      }
       w[flag] = false;
     };
+    // scheduleDashboardV2Refresh / refreshTimerRef 是局部变量，每次 render 重新绑定；
+    //   flag 守"全局只订阅一次"语义保证 effect 不会重复执行（即使 deps 变化）。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [api, store]);
 
   // §P2-C2 — App mount 时拉历史会话列表 → store.sessions；按 localStorage 恢复激活态
@@ -153,11 +258,145 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
     };
   }, [store, actions.bootstrapSessionList]);
 
+  // §Dashboard-cost-fix — 仪表盘 v2 数据拉取（4 条 IPC channel 并发）
+  //
+  //  时窗换算（renderer 端）：
+  //    - today:  [今天 00:00,  现在]
+  //    - month:  [本月 1 号 00:00, 现在]
+  //    - all:    ['1970-01-01T00:00:00.000Z', 现在]
+  //  scope 状态用 ref 守 —— 切换时只触发 fetch，不触发重渲染（fetch 是命令式）。
+  //  4 条 channel 并行：
+  //    - shanhai.usage.byRole / byModel / cacheHitSeries：usage repo 聚合（E_NOT_READY 时不挂）
+  //    - shanhai.usage.budgetStatus：globalCostCap.check()（同上）
+  //  结果合并成一次 dispatch({type:'data/set'}) —— DashboardV2Reducer 同步替换 4 路数据。
+  //
+  //  拆 4 个 helper 把 complexity 从 22 降到 ≤ 15：
+  //    1. computeScopeWindow(scope, now)            → { fromIso, toIso }
+  //    2. invokeUsageChannels(api, fromIso, toIso)  → 4 个 IPC envelope（并行）
+  //    3. extractDashboardV2Data(envs)              → { byRole, byModel, cacheHitSeries, budgetStatus } 或 null
+  //    4. fetchDashboardV2(scope)                   → 编排：setBusy → 调 2 → 走 3 派发
+  const scopeRef = useRef<'today' | 'month' | 'all'>('today');
+  const fetchDashboardV2 = useCallback(
+    async (scope: 'today' | 'month' | 'all') => {
+      if (!api || !dashboardV2Store) return;
+      const { fromIso, toIso } = computeScopeWindow(scope);
+      dashboardV2Dispatch({ type: 'setBusy', busy: true });
+      // eslint-disable-next-line no-console
+      console.log(`[shanhai:bootstrap] fetchDashboardV2 scope=${scope} from=${fromIso}`);
+      try {
+        const envs = await invokeUsageChannels(api, fromIso, toIso);
+        const data = extractDashboardV2Data(envs);
+        if (data === null) {
+          const code = firstErrorCode(envs) ?? 'E_UNKNOWN';
+          dashboardV2Dispatch({ type: 'setError', error: `dashboard v2 加载失败：${code}` });
+          return;
+        }
+        dashboardV2Dispatch({
+          type: 'data/set',
+          scope,
+          byRole: data.byRole as never,
+          byModel: data.byModel as never,
+          cacheHitSeries: data.cacheHitSeries as never,
+          budgetStatus: data.budgetStatus as never,
+        });
+        // §Budget-synth-fetchdata：dashboardV2 store 刚把 cacheHitSeries 更新进去，
+        //   此刻合成 budget.update 让右栏 cacheHit% 立即显示真实值（不必等下一次
+        //   user msg 或 run.completed）。fingerprint dedupe 保证只在 cache 系列
+        //   真的有新点时才 dispatch。
+        if (store) {
+          const sid = store.getState().activeSessionId;
+          if (sid) emitSyntheticBudgetUpdate(sid, syntheticBudgetRunIdFallback());
+        }
+      } catch (e) {
+        // eslint-disable-next-line no-console
+        console.warn('[shanhai:bootstrap] fetchDashboardV2 异常：', e);
+        dashboardV2Dispatch({
+          type: 'setError',
+          error: `dashboard v2 加载异常：${(e as Error).message ?? String(e)}`,
+        });
+      }
+    },
+    [api, dashboardV2Store, dashboardV2Dispatch, emitSyntheticBudgetUpdate, store],
+  );
+
+  // §Dashboard-cost-fix — mount 时拉一次；后续在 scope 切换 / refresh 时再拉
+  //   - api 为 null 时直接 no-op（dev fallback），不会报错
+  //   - store 没就绪也 no-op（dashboardV2Store 在 DashboardV2StoreProvider 子树注入）
+  const dashboardBootstrappedRef = useRef(false);
+  useEffect(() => {
+    if (!api || !dashboardV2Store || dashboardBootstrappedRef.current) return;
+    dashboardBootstrappedRef.current = true;
+    void fetchDashboardV2(scopeRef.current);
+  }, [api, dashboardV2Store, fetchDashboardV2]);
+
+  // §Dashboard-cost-fix — refresh / change scope 回调；通过 AppProps 暴露给 <DashboardV2 />
+  const onRefreshDashboardV2 = useCallback((): void => {
+    void fetchDashboardV2(scopeRef.current);
+  }, [fetchDashboardV2]);
+  const onChangeDashboardV2Scope = useCallback(
+    (scope: 'today' | 'month' | 'all'): void => {
+      scopeRef.current = scope;
+      dashboardV2Dispatch({ type: 'setScope', scope });
+      void fetchDashboardV2(scope);
+    },
+    [fetchDashboardV2, dashboardV2Dispatch],
+  );
+
+  // §Dashboard-v2-auto-refresh — event-driven debounce refresh
+  //   收到 run.completed / cost.cap.exceeded 时 scheduleRefresh 合并触发；
+  //   1500ms 内多次事件合并成 1 次 4-IPC 重拉。
+  //   refreshTimerRef 跨 render 共享（cleanup 时也要清）。
+  const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const scheduleDashboardV2Refresh = useCallback((): void => {
+    if (refreshTimerRef.current !== null) {
+      clearTimeout(refreshTimerRef.current);
+    }
+    refreshTimerRef.current = setTimeout(() => {
+      refreshTimerRef.current = null;
+      // eslint-disable-next-line no-console
+      console.log('[shanhai:bootstrap] dashboard v2 auto-refresh (debounced 1500ms)');
+      void fetchDashboardV2(scopeRef.current);
+    }, 1500);
+  }, [fetchDashboardV2]);
+
   const state = useSyncExternalStore(
     (cb) => store?.subscribe(cb) ?? (() => undefined),
     () => (store ? store.getState() : null),
     () => (store ? store.getState() : null),
   );
+
+  // ───────────────────────────────────────────────────────────────────
+// §Budget-synth-triggers — 让右栏在「重启」「切会话」「用户输入」「dashboard
+//   数据落地」4 种时机都有真实值；跨多触发点合流后只 dispatch 真正变化的 budget。
+//
+// §设计取舍（性能优先）：
+//   - 用 store.subscribe() 直接订阅而非 useSyncExternalStore —— 避免每 dispatch
+//     触发 React 重渲染（reducer 即使不影响 activeSessionId / msgLen 也会换 state）
+//   - 同 fingerprint 直接 return，无 dispatch、无对象分配
+//   - char-bucket=50 字符 / ratio-bucket=0.5% / cache-bucket=0.1%：
+//     量化精度足以满足 UI 平滑、避免每键击触发
+//
+// §链路触发：
+//   - activeSessionId 第一次被 bootstrap 设置 → subscribe 回调触发
+//   - 用户消息加载（restoreActiveOrAutoselect → history.load）→ msgLen 累加 → 触发
+//   - 用户手动切会话 → activeSessionId 变 → 触发
+//   - dashboardV2 data 落地 → fetchDashboardV2 success 分支直接 emit（同条路径）
+//   - run.completed / message.completed → onEvent 里的 trigger 同条路径
+// ───────────────────────────────────────────────────────────────────
+  useEffect(() => {
+    if (!store) return undefined;
+    // biome-ignore lint/correctness/useExhaustiveDependencies: emitSyntheticBudgetUpdate
+    //   已通过 store / emitSyntheticBudgetUpdate deps 保证 effect 在 mount 时一次性绑定
+    const unsub = store.subscribe(() => {
+      const cur = store.getState();
+      const sid = cur.activeSessionId;
+      if (!sid) return;
+      const len = (cur.messagesBySession[sid as never]?.length ?? 0);
+      if (len === 0) return;
+      emitSyntheticBudgetUpdate(sid, syntheticBudgetRunIdFallback());
+    });
+    return unsub;
+  }, [store, emitSyntheticBudgetUpdate]);
 
   const merged = useMemo<AppProps>(() => {
     if (!state) {
@@ -208,8 +447,97 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
       onClearAllSessions: (): void => {
         void actions.deleteSessions({ deleteAll: true });
       },
+      // §Dashboard-cost-fix — 仪表盘 v2 refresh / 切 scope；fetchDashboardV2
+      //   在 mount 后已就绪（api + dashboardV2Store 都到位时拉过第一次）。
+      //   api 为 null 时也提供函数（dashboardV2Store reducer 端兜底 → setError）。
+      onRefreshDashboardV2,
+      onChangeDashboardV2Scope,
     };
-  }, [emptyProps, actions, state]);
+  }, [emptyProps, actions, state, onRefreshDashboardV2, onChangeDashboardV2Scope]);
 
   return <App {...merged} />;
+}
+
+/**
+ * §Dashboard-cost-fix — generate IPC request id（dashboard v2 拉取专用）。
+ *   不复用 useShanhaiActions.cryptoRandomId —— 那个是 session 域命名空间内的；
+ *   dashboard 是独立 IPC 域，需要自己的 id 空间便于主进程日志观察。
+ */
+function cryptoRid(): string {
+  const a = new Uint8Array(8);
+  if (typeof globalThis.crypto !== 'undefined') {
+    globalThis.crypto.getRandomValues(a);
+  } else {
+    for (let i = 0; i < 8; i += 1) a[i] = Math.floor(Math.random() * 256);
+  }
+  let s = '';
+  for (let i = 0; i < 8; i += 1) s += (a[i] ?? 0).toString(16).padStart(2, '0');
+  return s;
+}
+
+// §Budget-synth 的 fallback runId helper 已经搬到 ./store/synthetic-budget.ts
+//   作为 syntheticBudgetRunIdFallback 导出，避免在本文件重复定义。
+
+/**
+ * §Dashboard-cost-fix — scope → [from, to] ISO 时间窗换算。
+ *   today/month/all 三档；now 走参数注入便于单测。
+ */
+function computeScopeWindow(
+  scope: 'today' | 'month' | 'all',
+  now: Date = new Date(),
+): { fromIso: string; toIso: string } {
+  let from: Date;
+  if (scope === 'today') {
+    from = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  } else if (scope === 'month') {
+    from = new Date(now.getFullYear(), now.getMonth(), 1);
+  } else {
+    from = new Date(0);
+  }
+  return { fromIso: from.toISOString(), toIso: now.toISOString() };
+}
+
+/** §Dashboard-cost-fix — 4 条 usage IPC channel 并行调用；返回 envelope 数组（顺序固定） */
+async function invokeUsageChannels(
+  api: ShanhaiApi,
+  fromIso: string,
+  toIso: string,
+): Promise<unknown[]> {
+  return Promise.all([
+    api.invoke('shanhai.usage.byRole', { from: fromIso, to: toIso }, cryptoRid()),
+    api.invoke('shanhai.usage.byModel', { from: fromIso, to: toIso }, cryptoRid()),
+    api.invoke('shanhai.usage.cacheHitSeries', { from: fromIso, to: toIso }, cryptoRid()),
+    api.invoke('shanhai.usage.budgetStatus', {}, cryptoRid()),
+  ]);
+}
+
+/** §Dashboard-cost-fix — 从 4 条 IPC envelope 提取数据；任一失败返 null */
+function extractDashboardV2Data(envs: readonly unknown[]): {
+  byRole: readonly never[];
+  byModel: readonly never[];
+  cacheHitSeries: readonly never[];
+  budgetStatus: unknown;
+} | null {
+  const [byRoleEnv, byModelEnv, cacheHitEnv, budgetEnv] = envs as [
+    { ok: boolean; result?: unknown },
+    { ok: boolean; result?: unknown },
+    { ok: boolean; result?: unknown },
+    { ok: boolean; result?: unknown },
+  ];
+  if (!(byRoleEnv.ok && byModelEnv.ok && cacheHitEnv.ok && budgetEnv.ok)) return null;
+  return {
+    byRole: ((byRoleEnv.result as { rows?: unknown }).rows as readonly never[]) ?? [],
+    byModel: ((byModelEnv.result as { rows?: unknown }).rows as readonly never[]) ?? [],
+    cacheHitSeries: ((cacheHitEnv.result as { points?: unknown }).points as readonly never[]) ?? [],
+    budgetStatus: (budgetEnv.result as { status?: unknown }).status ?? null,
+  };
+}
+
+/** §Dashboard-cost-fix — 第一个失败 envelope 的 error.code；全成功返 undefined */
+function firstErrorCode(envs: readonly unknown[]): string | undefined {
+  for (const env of envs) {
+    const e = env as { ok: boolean; error?: { code?: string } };
+    if (!e.ok && e.error?.code) return e.error.code;
+  }
+  return undefined;
 }
