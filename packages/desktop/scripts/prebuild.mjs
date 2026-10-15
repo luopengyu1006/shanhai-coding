@@ -195,4 +195,23 @@ mkdirSync(join(desktopDir, 'release'), { recursive: true });
 writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), 'utf-8');
 log(`manifest written to ${manifestPath}`);
 
+// ─── 4) §P2-D — 同步 preload.js 的 IPC_WHITELIST（sandbox CJS 不能 require ESM）────
+//
+//   背景：preload.js 在 sandbox 下不能 require dist 的 ESM 编译产物，
+//   所以把 IPC_WHITELIST 写成了硬编码数组。手动维护容易漂移（每次给
+//   contracts 加 channel 都要同步改这里）→ build 前自动从 contracts 同步。
+//   跑挂 / 抛错都不影响 build：漂移可被 build 时检测到并修复。
+try {
+  const syncScript = resolve(here, 'sync-preload-whitelist.mjs');
+  if (existsSync(syncScript)) {
+    const { spawnSync } = await import('node:child_process');
+    const r = spawnSync(process.execPath, [syncScript], { stdio: 'inherit' });
+    if (r.status !== 0) {
+      log(`preload-whitelist sync exited with code ${r.status} (non-fatal)`);
+    }
+  }
+} catch (e) {
+  log(`preload-whitelist sync failed: ${e?.message ?? e} (non-fatal)`);
+}
+
 process.exit(0);

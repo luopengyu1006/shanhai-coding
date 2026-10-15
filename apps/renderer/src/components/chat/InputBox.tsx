@@ -2,9 +2,16 @@
 // chat/InputBox.tsx
 // 阶段 A.4 抽取自 src/app/layout.tsx（原行 265-271,273-302）
 // 仅迁移组件本体；事件 / 状态由调用方通过 props 注入，便于单元测试。
+//
+// §P2-A：当父组件想要「切换会话时清空 / 重置草稿」时，传 `key={persistKey}`
+//  remount InputBox → useState(initialValue) 重读。组件内部仍管理 value 状态；
+//  草稿持久化（localStorage）由 persistKey + initialValue 协作（持久化层
+//  在父组件 / store；本组件仅在 mount 时读，发送时清；持久化由本组件自行
+//  saveDraft 实现 —— 见 lib/draft.ts）。
 // ============================================================================
 
 import { type ChangeEvent, type FormEvent, type ReactNode, useId, useState } from 'react';
+import { clearDraft, loadDraft, saveDraft } from '../../lib/draft.ts';
 
 const MAX_LEN_SOFT = 8000;
 
@@ -14,6 +21,12 @@ export interface InputBoxProps {
   onInterrupt(): void;
   busy: boolean;
   multiLine?: boolean;
+  /**
+   * §P2-A：用于「切换会话时换草稿」。父组件传 `key={persistKey}` 来 remount；
+   *   本组件在 mount 时读 `loadDraft(persistKey)` 作为初始值。
+   *   - 不传 → 不读草稿，初始空串
+   */
+  persistKey?: string;
 }
 
 export function InputBox({
@@ -22,15 +35,27 @@ export function InputBox({
   onInterrupt,
   busy,
   multiLine,
+  persistKey,
 }: InputBoxProps): ReactNode {
   const inputId = useId();
-  const [value, setValue] = useState('');
+  const [value, setValue] = useState<string>(() => (persistKey ? loadDraft(persistKey) : ''));
   const len = value.length;
+  // §P2-A：value 变化时持久化草稿。persistKey 缺失 → 不写盘（保持向后兼容）。
+  // 不做节流：用户敲键盘是低频事件；再节流反而吞字符丢失。
+  function persistIfNeeded(next: string): void {
+    if (persistKey) saveDraft(persistKey, next);
+  }
   const ratio = Math.min(1, len / MAX_LEN_SOFT);
   // 80% 进 vs >95% 进
   const ratioBucket = ratio >= 0.95 ? 'critical' : ratio >= 0.8 ? 'warn' : 'ok';
   function handleChange(e: ChangeEvent<HTMLTextAreaElement>) {
-    setValue(e.currentTarget.value);
+    const next = e.currentTarget.value;
+    setValue(next);
+    persistIfNeeded(next);
+  }
+  function clearLocal(): void {
+    setValue('');
+    if (persistKey) clearDraft(persistKey);
   }
   function handleSubmit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
@@ -38,7 +63,7 @@ export function InputBox({
     const trimmed = value.trim();
     if (!trimmed) return;
     onSend(trimmed);
-    setValue('');
+    clearLocal();
   }
   function handleKey(e: React.KeyboardEvent<HTMLTextAreaElement>) {
     // Esc：中断（仅当 busy）
@@ -54,7 +79,7 @@ export function InputBox({
       const trimmed = value.trim();
       if (!trimmed || busy) return;
       onSend(trimmed);
-      setValue('');
+      clearLocal();
     }
   }
   return (

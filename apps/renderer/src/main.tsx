@@ -86,7 +86,9 @@ export interface AppProps {
     string,
     Array<{
       id: string;
-      role: 'system' | 'user';
+      /** §P2-D：扩到 assistant —— 历史会话按需加载时（无 run 流可重建），把
+       *   `message.completed` 的 assistant 文本也直接塞进 messages 数组。 */
+      role: 'system' | 'user' | 'assistant';
       text: string;
       timestamp: string;
       streaming?: boolean;
@@ -129,7 +131,8 @@ export interface AppProps {
   >;
   messages: Array<{
     id: string;
-    role: 'system' | 'user';
+    /** §P2-D：扩到 assistant —— 历史 session 按需加载时把 assistant 文本也带回来 */
+    role: 'system' | 'user' | 'assistant';
     text: string;
     timestamp: string;
     streaming?: boolean;
@@ -164,6 +167,10 @@ export interface AppProps {
   ): void;
   onSelectSession(id: string): void;
   onCreateSession(): void;
+  /** §P2-D — 单条删除（不传则 SessionList 不显示删除按钮） */
+  onDeleteSession?: ((id: string) => void) | undefined;
+  /** §P2-D — 清空所有（不传则不显示「清空」按钮） */
+  onClearAllSessions?: (() => void) | undefined;
   // §19 M5-11 / ADR-0043：任务面板数据 + 回调（caller 负责 invoke IPC；App 仅纯展示）
   //   全部 optional —— 单 session / 不接 task store 的 caller 不传也能渲染
   tasks?: ScheduledTaskView[];
@@ -613,6 +620,8 @@ function ZhLeftSidebar(props: {
   sessions: AppProps['sessions'];
   onSelectSession(id: string): void;
   onCreateSession(): void;
+  onDeleteSession?: ((id: string) => void) | undefined;
+  onClearAllSessions?: (() => void) | undefined;
   historyPanelProps: ReturnType<typeof useSessionHistoryPanelProps>;
   density?: 'wide' | 'compact' | 'narrow';
 }): ReactNode {
@@ -627,6 +636,8 @@ function ZhLeftSidebar(props: {
           activeSessionId={props.activeSessionId}
           onSelectSession={props.onSelectSession}
           onCreateSession={props.onCreateSession}
+          onDeleteSession={props.onDeleteSession}
+          onClearAllSessions={props.onClearAllSessions}
           historyPanelProps={props.historyPanelProps}
           {...(props.density ? { density: props.density } : {})}
         />
@@ -682,11 +693,18 @@ function ZhCenterColumn(props: {
       <div className="zh-input-area">
         <div className="zh-input-wrap">
           <InputBox
+            // §P2-A：以 activeSessionId 作为草稿命名空间。
+            //   - active=null → '__unbound'（新建态草稿）
+            //   - active=具体 sid → 该 sid 的草稿
+            //   remount 触发 useState lazy initializer 读取草稿；
+            //   切换会话/点 + 新建 → key 变 → InputBox 重生，读取新草稿
+            key={props.activeSessionId ?? '__unbound'}
             placeholder="向烛龙许愿…（Enter 发送 / Shift+Enter 换行）"
             onSend={props.onSend}
             onInterrupt={props.onInterrupt ?? (() => {})}
             busy={props.busy}
             multiLine
+            persistKey={props.activeSessionId ?? '__unbound'}
           />
         </div>
       </div>
@@ -993,6 +1011,8 @@ function AppLeftSidebar(
       sessions={props.sessions}
       onSelectSession={props.onSelectSession}
       onCreateSession={props.onCreateSession}
+      onDeleteSession={props.onDeleteSession}
+      onClearAllSessions={props.onClearAllSessions}
       historyPanelProps={props.historyPanelProps}
     />
   );

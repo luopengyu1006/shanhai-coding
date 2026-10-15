@@ -82,4 +82,21 @@ describe('components/chat/InputBox', () => {
     expect(html).toContain('Shift+Enter');
     expect(html).toContain('Esc');
   });
+
+  // §P2-A：persistKey 是可选 prop；存在时进入 useState lazy initializer。
+  // 草稿读写盘的真实行为由 lib/draft.test.ts 覆盖；这里只断言「不传 persistKey
+  // → 静态渲染不报错 + textarea 在初始 dom 里为空」即可。
+  it('persistKey 缺失 → 静态渲染正常（草稿行为由 lib/draft.test.ts 兜底覆盖）', () => {
+    expect(() =>
+      renderToStaticMarkup(
+        <InputBox
+          placeholder="x"
+          onSend={() => undefined}
+          onInterrupt={() => undefined}
+          busy={false}
+        />,
+      ),
+    ).not.toThrow();
+  });
 });
+

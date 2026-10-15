@@ -354,6 +354,10 @@ export class IpcRouter {
       channel !== 'shanhai.permission.rules.remove' &&
       channel !== 'shanhai.session.history.list' &&
       channel !== 'shanhai.session.history.search' &&
+      // §P2-C — history.load 与 history.list 同源（不修改并发状态；不需 pool）
+      channel !== 'shanhai.session.history.load' &&
+      // §P2-D — session.delete 与 history.load 同源（不需 pool）
+      channel !== 'shanhai.session.delete' &&
       channel !== 'shanhai.session.tags.set' &&
       channel !== 'shanhai.session.archive' &&
       channel !== 'shanhai.session.export' &&
@@ -450,6 +454,12 @@ export class IpcRouter {
         return this.handleSessionHistoryList(envObj);
       case 'shanhai.session.history.search':
         return this.handleSessionHistorySearch(envObj);
+      // §P2-C — 重启恢复 / 切到历史 session 时的按需加载：拉 events + meta
+      case 'shanhai.session.history.load':
+        return this.handleSessionHistoryLoad(envObj);
+      // §P2-D — 删除（单条 / 批量 / 全清）
+      case 'shanhai.session.delete':
+        return this.handleSessionDelete(envObj);
       case 'shanhai.session.tags.set':
         return this.handleSessionTagsSet(envObj);
       case 'shanhai.session.archive':
@@ -584,6 +594,22 @@ export class IpcRouter {
    * §C+.7 PR 把合约 + 截断逻辑 + router 入口铺好；真接 LLM（modelRouter +
    * provider）由 §C+.8 后续 PR 替换函数体即可，不动契约层。
    */
+  /**
+   * §P2-D — title 一生成就把 session 行写回（setTitle 在 storage 上；同 store）。
+   *   这是 sidebar 重启后能拿到真 title 的关键；之前 handleSessionTitleGenerate
+   *   只计算不落库，导致 sessions.title 字段一直是空串。
+   */
+  private persistTitleToSession(sid: SessionId, title: string): void {
+    try {
+      const repo = (this.runtime as unknown as {
+        sessionRepo?: { setTitle?: (id: SessionId, t: string) => void };
+      }).sessionRepo;
+      if (repo?.setTitle) repo.setTitle(sid, title);
+    } catch {
+      // §0.1 hard rule 10：静默；title 不持久化不影响 IPC 主流程
+    }
+  }
+
   private handleSessionTitleGenerate(envelope: unknown): unknown {
     const envObj = (envelope && typeof envelope === 'object' ? envelope : {}) as {
       params?: { sessionId?: unknown; messages?: unknown; maxOutputChars?: unknown };
@@ -632,6 +658,9 @@ export class IpcRouter {
         ),
       };
     }
+    // §P2-D 修补：title 一生成就写回 sessions 表（同 store），list 时拿得到。
+    //   之前只计算没回写 → sidebar 重启后 list 拿到的 title 字段是空串 → 显示「新会话」。
+    this.persistTitleToSession(params.sessionId as SessionId, title);
     // §C+.7 决策：title 模型 vs chat-fallback 当前都返 null（真 LLM 在 §C+.8 接）。
     const modelUsed: {
       providerId: string;
@@ -720,6 +749,59 @@ export class IpcRouter {
         error: makeError(
           'E_NOT_READY',
           `session.create 抛错：${(e as Error).message ?? String(e)}`,
+          false,
+        ),
+      };
+    }
+  }
+
+  /**
+   * §P2-D — 删会话（单条 / 批量 / 全清）。
+   *   - 必传 sessionIds 或 deleteAll 之一
+   *   - deleteAll + includeArchived=false → 清空非 archived
+   *   - deleteAll + includeArchived=true → 一锅端（强清空）
+   *   - 走 SessionHistoryService.deleteSessions 事务
+   */
+  private handleSessionDelete(envObj: { params?: unknown }): unknown {
+    if (!this.history) {
+      return { ok: false, error: makeError('E_NOT_READY', 'history not bound', false) };
+    }
+    const p = (envObj.params && typeof envObj.params === 'object' ? envObj.params : {}) as {
+      sessionIds?: unknown;
+      deleteAll?: unknown;
+      includeArchived?: unknown;
+    };
+    const ids = Array.isArray(p.sessionIds)
+      ? p.sessionIds.filter((x): x is string => typeof x === 'string' && x.length > 0)
+      : undefined;
+    const deleteAll = p.deleteAll === true;
+    const includeArchived = p.includeArchived === true;
+    if (!deleteAll && (!ids || ids.length === 0)) {
+      return {
+        ok: false,
+        error: makeError(
+          'E_BAD_REQUEST',
+          'session.delete: sessionIds or deleteAll required',
+          false,
+        ),
+      };
+    }
+    try {
+      const deletedCount = this.history.deleteSessions({
+        ...(ids ? { ids: ids as SessionId[] } : {}),
+        deleteAll,
+        includeArchived,
+      });
+      return {
+        ok: true,
+        result: { deletedCount },
+      };
+    } catch (e) {
+      return {
+        ok: false,
+        error: makeError(
+          'E_INTERNAL',
+          `session.delete failed: ${(e as Error)?.message ?? String(e)}`,
           false,
         ),
       };
@@ -1316,6 +1398,58 @@ export class IpcRouter {
         error: makeError(
           'E_INTERNAL',
           `session.history.list failed: ${(e as Error)?.message ?? String(e)}`,
+          false,
+        ),
+      };
+    }
+  }
+
+  /**
+   * §P2-C — 拉指定 session 的 events + meta（renderer 重启恢复 / 切到历史会话）。
+   *   * sessionId 必填
+   *   * limit 缺省 1000，硬上限 5000
+   *   * fromSeq 缺省 0（增量同步用）
+   *   * 失败 / meta 缺失 → 仍返 events（meta=null）；eventStore 缺失 → 返 { events:[], lastSeq:0, meta:null }
+   */
+  private handleSessionHistoryLoad(envObj: { params?: unknown }): unknown {
+    if (!this.history) {
+      return { ok: false, error: makeError('E_NOT_READY', 'history not bound', false) };
+    }
+    const p = (envObj.params && typeof envObj.params === 'object' ? envObj.params : {}) as {
+      sessionId?: unknown;
+      limit?: number;
+      fromSeq?: number;
+    };
+    if (typeof p.sessionId !== 'string' || p.sessionId.length === 0) {
+      return {
+        ok: false,
+        error: makeError(
+          'E_BAD_REQUEST',
+          'session.history.load: sessionId required',
+          false,
+        ),
+      };
+    }
+    const opts: { fromSeq?: number; limit?: number } = {};
+    if (typeof p.limit === 'number' && p.limit > 0) opts.limit = p.limit;
+    if (typeof p.fromSeq === 'number' && p.fromSeq >= 0) opts.fromSeq = p.fromSeq;
+    try {
+      const r = this.history.loadSessionWithMeta(p.sessionId as SessionId, opts);
+      return {
+        ok: true,
+        result: {
+          sessionId: p.sessionId,
+          events: r.events,
+          lastSeq: r.lastSeq,
+          meta: r.meta,
+        },
+      };
+    } catch (e) {
+      return {
+        ok: false,
+        error: makeError(
+          'E_INTERNAL',
+          `session.history.load failed: ${(e as Error)?.message ?? String(e)}`,
           false,
         ),
       };

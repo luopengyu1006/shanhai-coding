@@ -111,6 +111,42 @@ export class SessionRepository extends Repository {
     return row ? rowToSession(row) : null;
   }
 
+  /**
+   * §P2-D — 删除单条 session 主表行。
+   *   注意：仅删 sessions 行；session_event 等关联表行由 caller 单独删（事务控制）。
+   *   返回被删的行数（0 = 不存在；1 = 已删）。
+   */
+  deleteOne(id: SessionId): number {
+    const r = this.run('DELETE FROM session WHERE id = $id', { $id: id });
+    return r.changes;
+  }
+
+  /**
+   * §P2-D — 批量删除 sessions。
+   *   包含 archived 与否由 includeArchived 决定；事务内执行。
+   *   返回被删的行数。
+   */
+  deleteMany(opts: { ids?: readonly SessionId[]; includeArchived?: boolean } = {}): number {
+    if (opts.ids && opts.ids.length > 0) {
+      // 走按 id 删；逐条（ids 通常很有限，单条 < 100）
+      const stmt = this.db.prepare('DELETE FROM session WHERE id = $id');
+      let n = 0;
+      const ids = opts.ids;
+      const tx = this.db.transaction(() => {
+        for (const id of ids) {
+          n += stmt.run({ $id: id }).changes;
+        }
+      });
+      tx();
+      return n;
+    }
+    // 全删
+    if (opts.includeArchived === true) {
+      return this.run('DELETE FROM session').changes;
+    }
+    return this.run("DELETE FROM session WHERE status != 'archived'").changes;
+  }
+
   list(limit = 100, status?: SessionStatus): Session[] {
     const rows = status
       ? this.all<SessionRow>(
@@ -226,6 +262,24 @@ export class SessionRepository extends Repository {
       'UPDATE session SET status = $status, updated_at = $now WHERE id = $id',
       {
         $status: nextStatus,
+        $now: new Date().toISOString(),
+        $id: id,
+      },
+    );
+    if (result.changes === 0) {
+      throw new Error(`session not found: ${id}`);
+    }
+  }
+
+  /**
+   * 设置 session 标题。
+   *   * 不存在 → 抛错（与 setArchived/setActiveSkill 一致）
+   */
+  setTitle(id: SessionId, title: string): void {
+    const result = this.run(
+      'UPDATE session SET title = $title, updated_at = $now WHERE id = $id',
+      {
+        $title: title,
         $now: new Date().toISOString(),
         $id: id,
       },

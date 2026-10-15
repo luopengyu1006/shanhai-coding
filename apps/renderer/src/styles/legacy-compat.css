@@ -102,6 +102,58 @@
   line-height: 1.2;
 }
 
+/* §P2-D — 单条删除（× 按钮，hover 才出） */
+.session-list .session-item-delete {
+  position: absolute;
+  top: 50%;
+  right: 4px;
+  transform: translateY(-50%);
+  width: 22px;
+  height: 22px;
+  line-height: 18px;
+  text-align: center;
+  font-size: 18px;
+  font-weight: 400;
+  color: var(--zh-ink-faint);
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 50%;
+  cursor: pointer;
+  opacity: 0;
+  transition:
+    opacity var(--zh-motion-fast) var(--zh-ease),
+    color var(--zh-motion-fast) var(--zh-ease),
+    background var(--zh-motion-fast) var(--zh-ease);
+  z-index: 2;
+}
+.session-list li:hover .session-item-delete,
+.session-list li:focus-within .session-item-delete {
+  opacity: 0.6;
+}
+.session-list .session-item-delete:hover {
+  opacity: 1;
+  color: var(--zh-vermilion);
+  background: rgba(226, 59, 43, 0.08);
+  border-color: rgba(226, 59, 43, 0.32);
+}
+
+/* §P2-D — 「清空所有」按钮（与 + 新建 并列） */
+.session-list .session-list-clear-all {
+  margin-left: 6px;
+  font-size: 0.75em;
+  padding: 4px 8px;
+  background: transparent;
+  color: var(--zh-ink-faint);
+  border: 1px solid var(--zh-ink-dim);
+  border-radius: var(--zh-r-1);
+  cursor: pointer;
+  transition: color var(--zh-motion-fast) var(--zh-ease);
+}
+.session-list .session-list-clear-all:hover {
+  color: var(--zh-vermilion);
+  border-color: rgba(226, 59, 43, 0.32);
+}
+
 /* ── ChatMessage（帛书 / 印纸） ─────────────────────── */
 .message {
   display: flex;

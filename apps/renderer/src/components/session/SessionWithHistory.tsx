@@ -30,6 +30,9 @@ export interface SessionWithHistoryProps {
   /** caller 注入：选 / 新建活跃会话 */
   onSelectSession(id: string): void;
   onCreateSession(): void;
+  /** §P2-D — 单条 / 全清删除（不传则 SessionList 不显示删除按钮） */
+  onDeleteSession?: ((id: string) => void) | undefined;
+  onClearAllSessions?: (() => void) | undefined;
   /** §19 M5-09 / ADR-0046：历史域 hook 的产物（已在 App 层用 useSessionHistoryPanelProps 算好） */
   historyPanelProps: ReturnType<typeof useSessionHistoryPanelProps>;
   /**
@@ -49,6 +52,8 @@ export function SessionWithHistory(props: SessionWithHistoryProps): ReactNode {
         activeSessionId={props.activeSessionId}
         onSelectSession={props.onSelectSession}
         onCreateSession={props.onCreateSession}
+        onDeleteSession={props.onDeleteSession}
+        onClearAllSessions={props.onClearAllSessions}
       />
       <SessionHistorySection
         historyPanelProps={props.historyPanelProps}
@@ -63,6 +68,8 @@ function SessionListSection(props: {
   activeSessionId: string | null;
   onSelectSession(id: string): void;
   onCreateSession(): void;
+  onDeleteSession?: ((id: string) => void) | undefined;
+  onClearAllSessions?: (() => void) | undefined;
 }): ReactNode {
   return (
     <section className="zh-session-active" data-testid="zh-session-active">
@@ -83,6 +90,8 @@ function SessionListSection(props: {
         activeSessionId={props.activeSessionId}
         onSelect={props.onSelectSession}
         onCreate={props.onCreateSession}
+        {...(props.onDeleteSession ? { onDelete: props.onDeleteSession } : {})}
+        {...(props.onClearAllSessions ? { onClearAll: props.onClearAllSessions } : {})}
       />
     </section>
   );

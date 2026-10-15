@@ -1,11 +1,14 @@
 /**
  * useShanhaiActions — 把 IPC 桥接到 AppProps 的 noop 回调上
  *
- * v1.83 之前的 entry.tsx 给所有回调 `() => undefined`，点按无反应。
+ * v1.83 之前的 entry.tsx 给所有回调 `() => undefined`，点按没反应。
  * 这个 hook 把"点按"接到真实的 IPC 通道上：
  *   onSend / onInterrupt   → shanhai.session.{send,interrupt}
- *   onCreateSession        → shanhai.session.create
- *   onSelectSession        → 本地切换 activeSessionId（runtime 通过 session.open 推送）
+ *     · onSend 内部若无 active session 会先 ensureActiveSession
+ *       （自动调 shanhai.session.create），然后 addSessionToStore
+ *   onCreateSession        → §P2-A：仅清 UI（setActive(null)），不创建 IPC
+ *   onSelectSession        → 本地切换 activeSessionId；§P2-C/D 阶段还会
+ *                            触发按需加载该 session 的历史 messages
  *
  * 同时把用户消息、assistant 回声塞进 SessionState.messagesBySession，让中栏
  * 立即可见（乐观更新 + dev mock 回声）。
@@ -15,9 +18,10 @@
  *   - 本地合成 user/assistant 消息
  *   - 600ms 后模拟一个简短回声，让 dev 能看到完整流程
  */
-import { useCallback, useMemo } from 'react';
 import type { IsoTimestamp, SessionId } from '@shanhai/contracts';
+import { useCallback, useMemo, useRef } from 'react';
 import type { ShanhaiApi } from '../ipc/bridge.ts';
+import { getLastActiveSessionId, setLastActiveSessionId } from '../lib/draft.ts';
 import type { SessionListItem, StoreMessage } from '../store/session-store.ts';
 import { useSessionStoreHandle } from '../store/use-session-store.tsx';
 
@@ -26,6 +30,22 @@ export interface ShanhaiActions {
   onInterrupt(): void;
   onCreateSession(): Promise<void>;
   onSelectSession(id: string): void;
+  /**
+   * §P2-C2 — 启动时拉历史会话列表 → store.sessions；同时按 localStorage
+   *   恢复 lastActiveSessionId。C2 阶段 caller 调一次即可；幂等。
+   */
+  bootstrapSessionList(): Promise<void>;
+  /**
+   * §P2-D — 删除会话（单条 / 批量 / 全清）。
+   *   - ids 不为空 → 删指定 sid 列表
+   *   - deleteAll=true → 全清（侧栏垃圾桶按钮触发）
+   *   - 成功后会立即 dispatch removeSession 清 store；调用方负责刷新 sidebar
+   */
+  deleteSessions(opts: {
+    ids?: readonly string[];
+    deleteAll?: boolean;
+    includeArchived?: boolean;
+  }): Promise<number>;
   hasApi: boolean;
 }
 
@@ -89,6 +109,14 @@ function ensureSubscribed(api: ShanhaiApi | null, sid: SessionId): void {
 export function makeDevSessionId(): string {
   return `dev-${cryptoRandomId()}`;
 }
+
+/**
+ * §P2-B：dev 模式下的固定 sid。所有 dev 消息/草稿都进这个槽位，
+ *   - 避免 `cryptoRandomId` 每次发消息都新合成一条空记录塞进 sidebar
+ *   - 同一 sid 让中栏渲染 + 草稿恢复可预期
+ *   - dev sid 不入 sessions 列表（重启归零；user 知道这是 dev mode）
+ */
+export const DEV_LOCAL_SID = '__dev_local__' as SessionId;
 
 /**
  * §C+.6：把新建的 sessionId 加入左 sidebar 的 sessions 列表。
@@ -249,12 +277,13 @@ export function useShanhaiActions(api: ShanhaiApi | null): ShanhaiActions {
   const ensureActiveSession = useCallback(async (): Promise<SessionId | null> => {
     const current = store?.getState().activeSessionId ?? null;
     if (current) return current;
-    // dev fallback 优先：没有 api（pure dev）→ 本地合成 sid
+    // dev fallback 优先：没有 api（pure dev）→ 复用固定 sid，避免每次都新合成
+    //   并塞一条空条目到 sidebar（之前就是这步让 sidebar 出现一堆「新会话」）。
+    //   固定 sid 后，dev 模式下 input 草稿和 messages 都进同一个槽位，行为可预期。
     if (!api) {
-      const sid = makeDevSessionId() as SessionId;
+      const sid = DEV_LOCAL_SID;
       setActive(sid);
-      // §C+.6：dev sid 也要进左 sidebar 会话列表，否则用户点不到这个会话
-      addSessionToStore(store, sid);
+      // §P2-B：dev 模式下不再 addSessionToStore（重启归零、不可入栏）。
       return sid;
     }
     try {
@@ -372,32 +401,173 @@ export function useShanhaiActions(api: ShanhaiApi | null): ShanhaiActions {
   }, [api, store]);
 
   const onCreateSession = useCallback(async (): Promise<void> => {
-    if (!api) {
-      const sid = makeDevSessionId() as SessionId;
-      setActive(sid);
-      // §C+.6：dev 路径也把新 sid 加进 sessions 列表
-      addSessionToStore(store, sid);
-      return;
-    }
-    const env = await api.invoke('shanhai.session.create', {}, cryptoRandomId());
-    if (env.ok && env.result && typeof env.result === 'object') {
-      const r = env.result as { sessionId?: string };
-      if (r.sessionId) {
-        const sid = r.sessionId as SessionId;
-        setActive(sid);
-        // §C+.6：把 IPC 创建出来的 sid 同步进 sessions 列表
-        addSessionToStore(store, sid);
-        ensureSubscribed(api, sid);
-      }
-    }
-  }, [api, store, setActive]);
+    // §P2-A：行为契约变更 ——「+ 新建」只清 UI，不再调 IPC 创建会话。
+    //   真正的 shanhai.session.create 由 ensureActiveSession（onSend 路径）首次触发；
+    //   这样 sid 只在用户真正发消息时才落进 sidebar，避免一堆空会话堆积。
+    //   - 草稿：交给 InputBox + persistKey 处理；这里只需把 activeSessionId 清掉，
+    //     父组件 remount InputBox 时会重新读取 DRAFT_UNBOUND_KEY 槽位的草稿。
+    setActive(null);
+  }, [setActive]);
 
   const onSelectSession = useCallback(
     (id: string): void => {
       setActive(id as SessionId);
+      // §P2-C2 — 写入 last active，下次启动恢复
+      setLastActiveSessionId(id);
+      // §P2-D — 按需加载该 session 的历史 events → messagesBySession
+      if (!api) return;
+      // §P2-B：dev sid 不在后端，强行拉 history.load 一定 E_NOT_FOUND / 抛错；直接跳过
+      if (id.startsWith('dev-') || id === DEV_LOCAL_SID) return;
+      const s = store?.getState();
+      const loaded = s?.messagesBySession[id as SessionId];
+      // 若该 sid 已加载过 messages，跳过；否则 fetch history.load
+      if (loaded && loaded.length > 0) return;
+      void loadAndSeedSession(store, api, id).catch(() => undefined);
     },
-    [setActive],
+    [api, setActive, store],
   );
+
+  /**
+   * §P2-D — 调 IPC 删会话；成功后立即本地 dispatch removeSession。
+   *   - dev 模式：直接清 store（后端没东西可删）
+   *   - 成功数 = backend 返的 deletedCount；本地同步清掉的条数未必一致
+   *     （比如 backend 把已 archived 的也清掉，本地 store 之前就不含）
+   */
+  const deleteSessions = useCallback(
+    async (opts: {
+      ids?: readonly string[];
+      deleteAll?: boolean;
+      includeArchived?: boolean;
+    }): Promise<number> => {
+      // 防御：dev 模式不调 IPC
+      if (!api) {
+        // eslint-disable-next-line no-console
+        console.log('[shanhai:deleteSessions] dev mode: clearing local store only');
+        if (store) {
+          const cur = store.getState();
+          if (opts.deleteAll === true) {
+            // 全清：清空所有「真实 sid」；dev sid 视为无意义也清
+            for (const s of cur.sessions) {
+              store.dispatch({ type: 'removeSession', sessionId: s.id });
+            }
+            // eslint-disable-next-line no-console
+            console.log(
+              `[shanhai:deleteSessions] cleared ${cur.sessions.length} local entries`,
+            );
+          } else if (opts.ids && opts.ids.length > 0) {
+            for (const id of opts.ids) {
+              store.dispatch({ type: 'removeSession', sessionId: id as SessionId });
+            }
+          }
+          if (
+            cur.activeSessionId &&
+            (opts.deleteAll ||
+              (opts.ids && opts.ids.includes(cur.activeSessionId)))
+          ) {
+            store.dispatch({ type: 'setActive', sessionId: null });
+          }
+        }
+        return 0;
+      }
+      // IPC 路径
+      try {
+        const res = await api.invoke(
+          'shanhai.session.delete',
+          {
+            ...(opts.ids && opts.ids.length > 0 ? { sessionIds: opts.ids } : {}),
+            deleteAll: opts.deleteAll === true,
+            includeArchived: opts.includeArchived === true,
+          },
+          cryptoRandomId(),
+        );
+        if (!res.ok || !res.result) {
+          // eslint-disable-next-line no-console
+          console.warn(
+            '[shanhai:deleteSessions] IPC 失败：',
+            (res as { error?: { userMessage?: string } }).error?.userMessage ?? 'unknown',
+          );
+          // §P2-D：IPC 失败时降级到本地清（preload forbidden / 通道未注册时也能清掉 sidebar）
+          //   SQLite 由用户自己清；这里至少让 UI 状态恢复
+          if (store) {
+            if (opts.deleteAll === true) {
+              for (const s of store.getState().sessions) {
+                store.dispatch({ type: 'removeSession', sessionId: s.id });
+              }
+            } else if (opts.ids && opts.ids.length > 0) {
+              for (const id of opts.ids) {
+                store.dispatch({ type: 'removeSession', sessionId: id as SessionId });
+              }
+            }
+          }
+          return 0;
+        }
+        const r = res.result as { deletedCount: number };
+        // 本地同步：清掉 store.sessions 里被删的
+        if (store) {
+          if (opts.deleteAll === true) {
+            // 全清：本地一律清空（不论 archived）；简单可靠
+            for (const s of store.getState().sessions) {
+              store.dispatch({ type: 'removeSession', sessionId: s.id });
+            }
+          } else if (opts.ids && opts.ids.length > 0) {
+            for (const id of opts.ids) {
+              store.dispatch({ type: 'removeSession', sessionId: id as SessionId });
+            }
+          }
+        }
+        return r.deletedCount;
+      } catch (e) {
+        // eslint-disable-next-line no-console
+        console.warn('[shanhai:deleteSessions] 调用失败：', e);
+        return 0;
+      }
+    },
+    [api, store],
+  );
+
+  /**
+   * §P2-C2 — 启动时拉历史会话列表 → store.sessions；同时按 localStorage 恢复 lastActive。
+   *   - 没 api（pure dev）→ 直接返 ok（不报错，dev fallback 即可）
+   *   - history.list 失败 → 静默 no-op（C2 渲染层会按 empty 列表正常显示「暂无历史会话」）
+   *   - 幂等：caller 多次调用安全（按 §0.4 静默吞掉）
+   */
+  // 用 ref 暴露 onSelectSession 给 bootstrap 内部回调（避免依赖循环）
+  const onSelectSessionRef = useMemoRef<typeof onSelectSession>(onSelectSession);
+
+  const bootstrapSessionList = useCallback(async (): Promise<void> => {
+    if (!api) {
+      // dev 路径：无需拉历史，store 已有/没有都行；不报错
+      // §P2-B：清掉 v1.83 之前 + P2-A 修复前可能塞进的 dev 残留条目
+      //   （之前 dev fallback 用 makeDevSessionId 每次都 addStore，会堆一堆空会话）
+      if (store) {
+        const cur = store.getState();
+        const cleaned = cur.sessions.filter((s) => !s.id.startsWith('dev-'));
+        if (cleaned.length !== cur.sessions.length) {
+          store.dispatch({ type: 'setSessions', sessions: cleaned });
+        }
+        if (cur.activeSessionId?.startsWith('dev-')) {
+          setActive(null);
+          setLastActiveSessionId(null);
+        }
+      }
+      return;
+    }
+    try {
+      const items = await fetchSessionItems(api);
+      // §P2-D：历史会话如果 title 是空（之前 P2-A 写回没接上导致的）→ 拉一次 history.load
+      //   拿 meta.title 补全。补完再 dispatch，否则用户看到的还是「新会话」。
+      if (items.length > 0) await backfillMissingTitles(api, items);
+      if (store) store.dispatch({ type: 'setSessions', sessions: items });
+      restoreActiveOrAutoselect(store, items, onSelectSessionRef.current);
+    } catch (e) {
+      // §0.1 hard rule 10：静默
+      // eslint-disable-next-line no-console
+      console.warn('[shanhai:bootstrap] history.list 失败', e);
+    }
+    // onSelectSessionRef 由 useMemoRef 在每次 onSelectSession 变时同步 .current；
+    //   放 deps 列表里既无意义又会让 lint 持续报（ref 不该进 hook deps）。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [api, store, onSelectSessionRef]);
 
   return useMemo(
     () => ({
@@ -405,8 +575,206 @@ export function useShanhaiActions(api: ShanhaiApi | null): ShanhaiActions {
       onInterrupt,
       onCreateSession,
       onSelectSession,
+      bootstrapSessionList,
+      deleteSessions,
       hasApi: api !== null,
     }),
-    [api, onSend, onInterrupt, onCreateSession, onSelectSession],
+    [
+      api,
+      onSend,
+      onInterrupt,
+      onCreateSession,
+      onSelectSession,
+      bootstrapSessionList,
+      deleteSessions,
+    ],
   );
+}
+
+/**
+ * 把最新值塞进 ref —— 用来在 useCallback 内部拿到「不进入依赖」的函数引用，
+ * 避免循环依赖（bootstrapSessionList 内调 onSelectSession 但 onSelectSession
+ *   又依赖 store / api，那些已经在它自己的依赖里）。
+ */
+function useMemoRef<T>(value: T): { current: T } {
+  const ref = useRef<T>(value);
+  // 用 useMemo 让 ref 跟着 value 变；避免 render 间 ref 失同步
+  useMemo(() => {
+    ref.current = value;
+  }, [value]);
+  return ref;
+}
+
+// ─── §P2-C2 / §P2-D — 启动装载 + 懒加载相关 helpers ─────────────────────────
+
+type SessionStoreLike = ReturnType<typeof useSessionStoreHandle>;
+
+/** §P2-C2 — 拉后端 history.list → SessionListItem[] */
+async function fetchSessionItems(api: ShanhaiApi): Promise<SessionListItem[]> {
+  const res = await api.invoke(
+    'shanhai.session.history.list',
+    { includeArchived: false, limit: 200 },
+    cryptoRandomId(),
+  );
+  if (!res.ok || !res.result) return [];
+  const r = res.result as {
+    sessions: Array<{ id: string; title: string; updatedAt: string }>;
+  };
+  return r.sessions.map((s) => ({
+    id: s.id as SessionId,
+    title: s.title,
+    updatedAt: s.updatedAt as IsoTimestamp,
+  }));
+}
+
+/**
+ * §P2-D — 懒补 title 缺失的 session。
+ *   之前 P2-A 之前发的会话 title 字段是空（handleSessionTitleGenerate 写回没接上）；
+ *   用户点开会话调 history.load 拿 meta.title → 这里把 sidebar 那条更新一下。
+ *   不阻塞主路径：单条静默。
+ */
+async function backfillMissingTitles(
+  api: ShanhaiApi,
+  items: SessionListItem[],
+): Promise<void> {
+  const missing = items.filter((s) => !s.title || s.title === '新会话');
+  if (missing.length === 0) return;
+  // 并发拉（最多 8 个并发，N 通常很小）
+  const queue = missing.slice(0, 8);
+  await Promise.all(
+    queue.map(async (s) => {
+      try {
+        const r = await api.invoke(
+          'shanhai.session.history.load',
+          { sessionId: s.id },
+          cryptoRandomId(),
+        );
+        if (!r.ok || !r.result) return;
+        const meta = (r.result as { meta: { title?: string } | null }).meta;
+        if (meta?.title) s.title = meta.title;
+      } catch {
+        // 静默
+      }
+    }),
+  );
+}
+
+/** §P2-C2 — 恢复 lastActive 或首次启动 autoselect 最新一条 */
+function restoreActiveOrAutoselect(
+  store: SessionStoreLike,
+  items: SessionListItem[],
+  selectSessionFn: ((id: string) => void) | undefined,
+): void {
+  // §P2-B：清掉 dev- 前缀的 lastActive（重启后 lastActive 是 '__dev_local__' 之类 dev sid，
+  //   后端没这行；autoselect 一条真实 session 比卡在 dev 上强）
+  const lastRaw = getLastActiveSessionId();
+  const last = lastRaw && !lastRaw.startsWith('dev-') && lastRaw !== DEV_LOCAL_SID
+    ? lastRaw
+    : null;
+  if (last && items.some((i) => i.id === last)) {
+    store?.dispatch({ type: 'setActive', sessionId: last as SessionId });
+    selectSessionFn?.(last);
+    return;
+  }
+  if (!last && items.length > 0) {
+    const sorted = [...items].sort((a, b) =>
+      String(b.updatedAt).localeCompare(String(a.updatedAt)),
+    );
+    const top = sorted[0];
+    if (top) {
+      store?.dispatch({ type: 'setActive', sessionId: top.id });
+      setLastActiveSessionId(top.id);
+      selectSessionFn?.(top.id);
+    }
+  }
+}
+
+/** §P2-D — 拉 history.load 并投影 events → messagesBySession */
+async function loadAndSeedSession(
+  store: SessionStoreLike,
+  api: ShanhaiApi,
+  sessionId: string,
+): Promise<void> {
+  const res = await api.invoke(
+    'shanhai.session.history.load',
+    { sessionId },
+    cryptoRandomId(),
+  );
+  if (!res.ok || !res.result) return;
+  const r = res.result as {
+    sessionId: string;
+    events: Array<{
+      seq: number;
+      type: string;
+      payload: unknown;
+      runId: string | null;
+      at: string;
+    }>;
+    meta: { title: string; createdAt: string; updatedAt: string } | null;
+  };
+  const sid = sessionId as SessionId;
+  // §P2-D：user / system / assistant 三种 role 全投影（之前裁掉 assistant 是为了 run 折叠；
+  //   现在优先把对话原文加载回来，run 折叠样式后续再补）。
+  const messages: StoreMessage[] = [];
+  for (const ev of r.events) {
+    const text = extractMessageText(ev);
+    if (!text) continue;
+    const role = extractMessageRole(ev);
+    if (role !== 'user' && role !== 'system' && role !== 'assistant') continue;
+    messages.push({
+      id: `${role}-hist-${ev.seq}-${sid}`,
+      role,
+      text,
+      timestamp: ev.at,
+    });
+  }
+  // 顺便把 meta.title 写回 store.sessions 里对应 sid（如果 title 是空）
+  if (r.meta && store) {
+    const cur = store.getState();
+    const target = cur.sessions.find((s) => s.id === sid);
+    if (target && (!target.title || target.title === '' || target.title === '新会话') && r.meta.title) {
+      store.dispatch({
+        type: 'setSessions',
+        sessions: cur.sessions.map((s) => (s.id === sid ? { ...s, title: r.meta!.title } : s)),
+      });
+    }
+  }
+  if (messages.length > 0 && store) {
+    const cur = store.getState();
+    store.dispatch({
+      type: 'seed',
+      messagesBySession: {
+        ...cur.messagesBySession,
+        [sid]: messages,
+      },
+    });
+  }
+}
+
+interface HistoryEventLite {
+  seq: number;
+  type: string;
+  payload: unknown;
+  runId: string | null;
+  at: string;
+}
+
+function extractMessageText(ev: HistoryEventLite): string {
+  if (ev.type !== 'message.appended') return '';
+  const p = ev.payload as {
+    message?: { parts?: Array<{ text?: string }> };
+  } | null;
+  return (p?.message?.parts ?? [])
+    .map((part) => (typeof part.text === 'string' ? part.text : ''))
+    .join('');
+}
+
+function extractMessageRole(ev: HistoryEventLite): 'user' | 'system' | 'assistant' | null {
+  if (ev.type !== 'message.appended') return null;
+  const p = ev.payload as {
+    message?: { role?: string };
+  } | null;
+  const role = p?.message?.role;
+  if (role === 'user' || role === 'system' || role === 'assistant') return role;
+  return null;
 }

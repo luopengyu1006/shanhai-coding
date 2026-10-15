@@ -107,6 +107,51 @@ export class EventStore extends Repository {
     return rows.map(rowToEvent);
   }
 
+  /**
+   * §P2-C — 与 read() 等价的语义，但返回 render-friendly 形状（payload 已反序列化）。
+   *   给 SessionHistoryService 用于按 sid 全量 / 增量拉 events（renderer 重启恢复 / 切到历史会话）。
+   *   - fromSeq 缺省 0（与 read 一致）
+   *   - limit 缺省 1000；硬上限 5000（与 scanForSearch 同档）
+   *   - 不递归 lastSeq：caller 用 events 数组末尾 .seq 自取
+   */
+  readEventsForSession(
+    sessionId: SessionId,
+    opts: { fromSeq?: number; limit?: number } = {},
+  ): Array<{
+    seq: number;
+    type: string;
+    payload: unknown;
+    runId: string | null;
+    at: string;
+  }> {
+    const fromSeq = opts.fromSeq ?? 0;
+    const rawLimit = opts.limit ?? 1000;
+    const limit = Math.min(Math.max(rawLimit, 1), 5000);
+    const rows = this.db
+      .prepare<[string, number, number], EventRow>(
+        `SELECT session_id, seq, event_id, type, run_id, at, payload
+         FROM session_event
+         WHERE session_id = ? AND seq >= ?
+         ORDER BY seq ASC LIMIT ?`,
+      )
+      .all(sessionId, fromSeq, limit);
+    return rows.map((r) => {
+      let payload: unknown = null;
+      try {
+        payload = JSON.parse(r.payload) as unknown;
+      } catch {
+        payload = null; // §0.1 hard rule 10：坏 payload 静默
+      }
+      return {
+        seq: r.seq,
+        type: r.type,
+        payload,
+        runId: r.run_id,
+        at: r.at,
+      };
+    });
+  }
+
   lastSeq(sessionId: SessionId): number {
     const row = this.db
       .prepare<[string], { seq: number }>(
@@ -199,6 +244,42 @@ export class EventStore extends Repository {
     this.db
       .prepare('DELETE FROM session_event WHERE session_id = ? AND seq > ?')
       .run(sessionId, seq);
+  }
+
+  /**
+   * §P2-D — 删除整个 session 的全部 events。返回被删行数。
+   *   不带事务：caller 应在事务里调以保证 sessions 表 + events 表的原子性。
+   */
+  deleteAllForSession(sessionId: SessionId): number {
+    const r = this.db
+      .prepare('DELETE FROM session_event WHERE session_id = ?')
+      .run(sessionId);
+    return r.changes;
+  }
+
+  /**
+   * §P2-D — 批量删 events。ids 长度 0 → 全删（不推荐；只在「全清」场景用）。
+   */
+  deleteManyForSessions(opts: {
+    ids?: readonly SessionId[];
+    all?: boolean;
+  }): number {
+    if (opts.all === true) {
+      return this.db.prepare('DELETE FROM session_event').run().changes;
+    }
+    if (opts.ids && opts.ids.length > 0) {
+      const stmt = this.db.prepare('DELETE FROM session_event WHERE session_id = ?');
+      let n = 0;
+      const ids = opts.ids;
+      const tx = this.db.transaction(() => {
+        for (const id of ids) {
+          n += stmt.run(id).changes;
+        }
+      });
+      tx();
+      return n;
+    }
+    return 0;
   }
 
   /**

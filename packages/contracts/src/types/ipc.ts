@@ -123,6 +123,10 @@ export type IpcChannel =
   | 'shanhai.session.tags.set'
   | 'shanhai.session.archive'
   | 'shanhai.session.export'
+  // §P2-C — 重启恢复 / 切到历史 session 时的按需加载：从 EventStore 全量拉 events
+  | 'shanhai.session.history.load'
+  // §P2-D — 单条 / 批量删除会话（点 sidebar 删除按钮触发）
+  | 'shanhai.session.delete'
   // §19 M5-18 / ADR-0048 — 仪表盘 v2：按 role / 按模型 / 缓存命中率 / 预算熔断
   | 'shanhai.usage.byRole'
   | 'shanhai.usage.byModel'
@@ -544,6 +548,61 @@ export interface SessionExportResult {
   byteSize: number;
 }
 
+/**
+ * §P2-C — shanhai.session.history.load params：从 EventStore 拉该 session
+ *   全量已提交 events，用于 renderer 重启恢复 / 切到历史会话时的按需加载。
+ *   - limit：默认 1000；硬上限 5000（与 scanForSearch 同档）
+ *   - fromSeq：可选，仅拉 seq > fromSeq（增量同步）；缺省 0
+ */
+export interface SessionHistoryLoadParams {
+  sessionId: SessionId;
+  limit?: number;
+  fromSeq?: number;
+}
+
+/**
+ * §P2-C — shanhai.session.history.load result。
+ *   顺序：按 seq ASC（与 history.search 的 SCAN 输出一致）。
+ *   注意：payloads 是 canonicalStringify 形态；caller 反序列化即可。
+ */
+export interface SessionHistoryLoadResult {
+  sessionId: string;
+  events: ReadonlyArray<{
+    seq: number;
+    type: string;
+    /** 解码后的对象（payload 反序列化） */
+    payload: unknown;
+    runId: string | null;
+    at: string;
+  }>;
+  /** 本次返回的最大 seq 号（caller 可缓存，下次传 fromSeq 增量拉） */
+  lastSeq: number;
+  /** 该 session 在主表中存的元数据；缺失时返 null（兜底） */
+  meta: {
+    title: string;
+    createdAt: string;
+    updatedAt: string;
+  } | null;
+}
+
+/**
+ * §P2-D — 单条 / 批量删除会话
+ *   - 不传 sessionId + deleteAll=true → 清空 sessions 表里所有非 archived 行
+ *   - 传 sessionIds: [...] → 批量删（事务内）
+ *   - 单条也走同一接口（sessionIds=[id]）
+ */
+export interface SessionDeleteParams {
+  sessionIds?: readonly SessionId[];
+  deleteAll?: boolean;
+  /** 缺省 false；true 时连 archived 也一起删（强清空） */
+  includeArchived?: boolean;
+}
+
+export interface SessionDeleteResult {
+  /** 实际删除的条数（前端可以确认后刷新 sidebar） */
+  deletedCount: number;
+}
+
 export interface WhitelistedChannel {
   name: IpcChannel;
   params?: string;
@@ -585,6 +644,9 @@ export const IPC_WHITELIST: readonly IpcChannel[] = [
   'shanhai.session.tags.set',
   'shanhai.session.archive',
   'shanhai.session.export',
+  // §P2-C — 按 sessionId 全量 / 增量拉 events
+  'shanhai.session.history.load',
+  'shanhai.session.delete',
   // §19 M5-18 / ADR-0048 — 仪表盘 v2
   'shanhai.usage.byRole',
   'shanhai.usage.byModel',

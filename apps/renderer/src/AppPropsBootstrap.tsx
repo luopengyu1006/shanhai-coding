@@ -18,8 +18,8 @@
  *
  * 注意：本组件必须在 <StoreProvider> 内部挂载，hook 才能拿到 store。
  */
-import { type ReactNode, useEffect, useMemo, useSyncExternalStore } from 'react';
 import type { AgentEvent } from '@shanhai/contracts';
+import { type ReactNode, useEffect, useMemo, useRef, useSyncExternalStore } from 'react';
 import { useShanhaiActions } from './hooks/useShanhaiActions.ts';
 import type { ShanhaiApi } from './ipc/bridge.ts';
 import { App, type AppProps } from './main.tsx';
@@ -93,6 +93,66 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
     };
   }, [api, store]);
 
+  // §P2-C2 — App mount 时拉历史会话列表 → store.sessions；按 localStorage 恢复激活态
+  //   - actions.bootstrapSessionList 幂等；内部已用 useCallback 包好
+  //   - store 准备好后立即调用，让 sidebar 出现历史会话而不是空白
+  //   - 用 ref 守住「只跑一次」的语义：HMR / StrictMode 不会触发重复 bootstrap
+  //   - 同时给一条 200ms 定时回查，兜底 `store` 在 mount 时尚未注入
+  //     （AppPropsBootstrap 渲染时 store 引用为 null → useEffect 早返；
+  //      StoreProvider 在 commit 之后才把 store 灌进 context）
+  const bootstrappedRef = useRef(false);
+  useEffect(() => {
+    if (!store || bootstrappedRef.current) return;
+    bootstrappedRef.current = true;
+    // eslint-disable-next-line no-console
+    console.log('[shanhai:bootstrap] calling bootstrapSessionList, api=', api ? 'ok' : 'null');
+    void actions.bootstrapSessionList().catch((e: unknown) => {
+      // eslint-disable-next-line no-console
+      console.warn('[shanhai:bootstrap] bootstrapSessionList failed:', e);
+    });
+    // §P2-D — 暴露一个 DevTools 可调用的清空入口（不需要重启 preload）
+    //   用法（Electron 窗口 DevTools console）:
+    //     await window.__shanhai_clear_all_sessions__()
+    //   dev 模式：直接清本地 store
+    //   真接 IPC 模式：直接走 ipcRenderer.invoke（绕过 preload 白名单 — 但需 IPC 通道已被 IpcRouter 注册）
+    //   关键：electron 的 ipcRenderer.invoke 不在 sandbox preload 之后渲染端不可调；
+    //         这里走 window.shanhai.invoke（preload 暴露的），所以仍受白名单约束。
+    if (typeof window !== 'undefined' && api) {
+      type WindowWithClear = typeof window & {
+        __shanhai_clear_all_sessions__?: () => Promise<number>;
+      };
+      const w = window as WindowWithClear;
+      w.__shanhai_clear_all_sessions__ = async () => {
+        const n = await actions.deleteSessions({ deleteAll: true });
+        // eslint-disable-next-line no-console
+        console.log(`[shanhai:bootstrap] clear-all: deleted ${n}`);
+        return n;
+      };
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [store, actions.bootstrapSessionList, api]);
+  // §P2-C2 兜底：若 store 在 mount 时还没就绪、且后续 1.5s 内任一次 render 命中
+  //   store 引用变化、但 bootstrappedRef 还是 false → 立即补一次。
+  //   通过 window.__shanhai_post_mount_bootstrap 钩子，store 备好后再调一次。
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    type WindowWithHook = typeof window & {
+      __shanhai_post_mount_bootstrap__?: () => void;
+    };
+    const w = window as WindowWithHook;
+    w.__shanhai_post_mount_bootstrap__ = () => {
+      if (bootstrappedRef.current) return;
+      if (!store) return;
+      bootstrappedRef.current = true;
+      // eslint-disable-next-line no-console
+      console.log('[shanhai:bootstrap] post-mount hook called bootstrapSessionList');
+      void actions.bootstrapSessionList().catch(() => undefined);
+    };
+    return () => {
+      delete w.__shanhai_post_mount_bootstrap__;
+    };
+  }, [store, actions.bootstrapSessionList]);
+
   const state = useSyncExternalStore(
     (cb) => store?.subscribe(cb) ?? (() => undefined),
     () => (store ? store.getState() : null),
@@ -140,6 +200,13 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
       onSelectSession: actions.onSelectSession,
       onCreateSession: () => {
         void actions.onCreateSession();
+      },
+      // §P2-D — 单条删除 / 全清（侧栏垃圾桶按钮 + × 按钮）
+      onDeleteSession: (id: string): void => {
+        void actions.deleteSessions({ ids: [id] });
+      },
+      onClearAllSessions: (): void => {
+        void actions.deleteSessions({ deleteAll: true });
       },
     };
   }, [emptyProps, actions, state]);

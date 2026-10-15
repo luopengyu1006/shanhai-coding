@@ -11,6 +11,10 @@ export interface SessionListProps {
   activeSessionId: string | null;
   onSelect(id: string): void;
   onCreate(): void;
+  /** §P2-D — 单条删除回调（不传则不显示删除按钮） */
+  onDelete?(id: string): void;
+  /** §P2-D — 「清空所有」回调（不传则不显示「清空」按钮） */
+  onClearAll?(): void;
 }
 
 /**
@@ -46,6 +50,8 @@ export function SessionList({
   activeSessionId,
   onSelect,
   onCreate,
+  onDelete,
+  onClearAll,
 }: SessionListProps): ReactNode {
   return (
     <aside className="session-list">
@@ -53,6 +59,26 @@ export function SessionList({
         <button type="button" onClick={onCreate}>
           + 新建会话
         </button>
+        {onClearAll ? (
+          <button
+            type="button"
+            className="session-list-clear-all"
+            data-testid="session-list-clear-all"
+            title={`清空所有${sessions.length > 0 ? ` ${sessions.length} 条` : ''}会话`}
+            onClick={() => {
+              if (
+                typeof window === 'undefined' ||
+                window.confirm(
+                  `清空所有${sessions.length > 0 ? ` ${sessions.length} 条` : ''}会话？此操作不可撤销。`,
+                )
+              ) {
+                onClearAll();
+              }
+            }}
+          >
+            清空
+          </button>
+        ) : null}
       </header>
       <ul>
         {sessions.map((s) => (
@@ -70,6 +96,21 @@ export function SessionList({
               <span className="title">{s.title || '新会话'}</span>
               <span className="updated">{formatSessionDate(s.updatedAt)}</span>
             </button>
+            {onDelete ? (
+              <button
+                type="button"
+                className="session-item-delete"
+                data-testid="session-item-delete"
+                aria-label={`删除会话 ${s.title || '新会话'}`}
+                title="删除此会话"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onDelete(s.id);
+                }}
+              >
+                ×
+              </button>
+            ) : null}
           </li>
         ))}
       </ul>

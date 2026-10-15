@@ -34,10 +34,15 @@ import type {
 } from '@shanhai/contracts';
 import type { RunStatus } from '@shanhai/contracts';
 
-/** §C.2：用户消息条目（仅放用户的"我说"消息） */
+/**
+ * §C.2：单条消息条目。
+ *   之前 v1.83 仅放 user / system；§P2-D 起把 assistant 也投影进来
+ *   （用于历史 session 按需加载 — 让中栏恢复出原文对话）。
+ *   run 折叠样式（assistant run 聚合）作为后续 PR 的增强项，不阻挡这条主路径。
+ */
 export interface StoreMessage {
   id: string;
-  role: 'system' | 'user';
+  role: 'system' | 'user' | 'assistant';
   text: string;
   timestamp: string;
 }

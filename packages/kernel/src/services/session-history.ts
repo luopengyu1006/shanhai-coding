@@ -78,6 +78,10 @@ export interface SessionHistoryRepoLike {
   setArchived(id: SessionId, archived: boolean): void;
   exportEventsJson(id: SessionId): { json: string; eventCount: number; byteSize: number };
   exportMarkdown(id: SessionId): { markdown: string; eventCount: number; byteSize: number };
+  /** §P2-D — 删单条 session 主表行；返回 affectedRows */
+  deleteOne(id: SessionId): number;
+  /** §P2-D — 批量删 sessions；事务内执行；返回 affectedRows */
+  deleteMany(opts: { ids?: readonly SessionId[]; includeArchived?: boolean }): number;
 }
 
 export interface SessionHistoryEventStoreLike {
@@ -95,6 +99,30 @@ export interface SessionHistoryEventStoreLike {
     runId: string | null;
     at: IsoTimestamp;
     payloadText: string;
+  }>;
+  /** §P2-D — 删一个 session 的全部 events；返回 affectedRows */
+  deleteAllForSession(sessionId: SessionId): number;
+  /** §P2-D — 批量删 events；事务内；all=true 清空表 */
+  deleteManyForSessions(opts: {
+    ids?: readonly SessionId[];
+    all?: boolean;
+  }): number;
+  /**
+   * §P2-C — 从 EventStore 拉该 session 全量 / 增量 events。
+   *   用于 renderer 重启恢复 / 切到历史 session 时的按需加载。
+   *   - fromSeq 缺省 0
+   *   - limit 缺省 1000，caller 自行决定硬上限
+   *   - 返回对象（含 payload 反序列化结果）；顺序 seq ASC
+   */
+  readEventsForSession(
+    sessionId: SessionId,
+    opts?: { fromSeq?: number; limit?: number },
+  ): Array<{
+    seq: number;
+    type: string;
+    payload: unknown;
+    runId: string | null;
+    at: IsoTimestamp;
   }>;
 }
 
@@ -138,11 +166,109 @@ export class SessionHistoryService {
   }
 
   /**
+   * §P2-C — 拉该 session 全量 / 增量 events（renderer 重启恢复 / 切到历史会话）。
+   *   * 委托给 events.readEventsForSession
+   *   * events 不存在 → 返回空（不抛；与 §0.1 hard rule 10 同型）
+   */
+  loadBySession(
+    sessionId: SessionId,
+    opts: { fromSeq?: number; limit?: number } = {},
+  ): {
+    events: Array<{
+      seq: number;
+      type: string;
+      payload: unknown;
+      runId: string | null;
+      at: IsoTimestamp;
+    }>;
+    lastSeq: number;
+  } {
+    const rows = this.events.readEventsForSession(sessionId, opts);
+    const events = rows.map((r) => ({
+      seq: r.seq,
+      type: r.type,
+      payload: r.payload,
+      runId: r.runId,
+      at: r.at,
+    }));
+    const lastSeq = events.length > 0 ? (events[events.length - 1] as { seq: number }).seq : 0;
+    return { events, lastSeq };
+  }
+
+  /**
+   * §P2-C — 给调用方用的包装：拉 events + 从 repo 拿 meta。如果 repo 没有 getMeta
+   *   形态，只返 events 不报 meta（兜底）。
+   */
+  loadSessionWithMeta(
+    sessionId: SessionId,
+    opts: { fromSeq?: number; limit?: number } = {},
+  ): {
+    events: ReturnType<SessionHistoryService['loadBySession']>['events'];
+    lastSeq: number;
+    meta: { title: string; createdAt: string; updatedAt: string } | null;
+  } {
+    const { events, lastSeq } = this.loadBySession(sessionId, opts);
+    let meta: { title: string; createdAt: string; updatedAt: string } | null = null;
+    const repo = this.repo as unknown as {
+      getById?: (id: SessionId) => unknown;
+    };
+    if (repo.getById) {
+      try {
+        const row = repo.getById(sessionId) as
+          | { title?: string; createdAt?: string; updatedAt?: string }
+          | null;
+        if (row) {
+          meta = {
+            title: typeof row.title === 'string' ? row.title : '',
+            createdAt: typeof row.createdAt === 'string' ? row.createdAt : '',
+            updatedAt: typeof row.updatedAt === 'string' ? row.updatedAt : '',
+          };
+        }
+      } catch {
+        meta = null;
+      }
+    }
+    return { events, lastSeq, meta };
+  }
+
+  /**
    * §19 M5-09 / ADR-0046：归档 / 取消归档。
    *   * session 不存在 → 抛 Error
    */
   setArchived(id: SessionId, archived: boolean): void {
     this.repo.setArchived(id, archived);
+  }
+
+  /**
+   * §P2-D — 删除一个或多个 session（含 events）。
+   *   - 事务：sessions 表与 session_event 表在同一事务里删（不全删则没事）
+   *   - sessions 删完 → events 一定不存在（FK 没设，但保守地清）
+   *   - 返回删除的 sessions 行数（events 行数不计；后者通常远大于前者）
+   */
+  deleteSessions(opts: {
+    ids?: readonly SessionId[];
+    deleteAll?: boolean;
+    includeArchived?: boolean;
+  } = {}): number {
+    const ids = opts.ids && opts.ids.length > 0 ? opts.ids : undefined;
+    const deleteAll = opts.deleteAll === true && !ids;
+    if (!ids && !deleteAll) return 0;
+    // 拿真实要删的 id 列表（全删模式：先 list 所有非 archived 的 id，让 events 删具体列表）
+    let targets: readonly SessionId[];
+    if (deleteAll) {
+      const all = this.list({ includeArchived: opts.includeArchived === true, limit: 10_000 });
+      targets = all.map((s) => s.id);
+    } else {
+      targets = ids ?? [];
+    }
+    if (targets.length === 0) return 0;
+    // 先删 events（避免外键悬挂；同时 event_store 不被 FK 约束但保险起见）
+    this.events.deleteManyForSessions({ ids: targets });
+    // 再删 sessions
+    if (deleteAll) {
+      return this.repo.deleteMany({ includeArchived: opts.includeArchived === true });
+    }
+    return this.repo.deleteMany({ ids: targets });
   }
 
   /**

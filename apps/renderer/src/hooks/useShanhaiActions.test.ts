@@ -1,3 +1,5 @@
+import type { SessionId } from '@shanhai/contracts';
+import { asSessionId } from '@shanhai/contracts';
 import type { ReactNode } from 'react';
 import { useEffect } from 'react';
 import { createElement } from 'react';
@@ -144,28 +146,114 @@ function captureActionsWithStore(
   return ref;
 }
 
-describe('useShanhaiActions.onCreateSession（C+.6：左 sidebar 能看到新条目）', () => {
-  it('dev 路径（api=null）：合成 dev sid 同时写入 sessions 列表', async () => {
+describe('useShanhaiActions.onCreateSession（§P2-A：仅清 UI，不创建会话）', () => {
+  it('dev 路径（api=null）：只清 activeSessionId，不动 sessions 列表', async () => {
     const store = createSessionStore();
+    // 预置一条 sid 模拟「先有 active 会话」的初始状态
+    store.dispatch({ type: 'setActive', sessionId: 's_existing' as SessionId });
     const ref = captureActionsWithStore(store, null);
     expect(ref.current).not.toBeNull();
     await ref.current?.onCreateSession();
-    // 异步完成后：sessions 应有 1 条；activeSessionId 与 sessions[0].id 一致
-    expect(store.getState().sessions).toHaveLength(1);
-    expect(store.getState().sessions[0]?.title).toBe('新会话');
-    expect(store.getState().activeSessionId).toBe(store.getState().sessions[0]?.id);
+    // §P2-A：sessions 列表不动；activeSessionId 置空
+    expect(store.getState().sessions).toHaveLength(0);
+    expect(store.getState().activeSessionId).toBeNull();
   });
 
-  it('IPC 路径（api 存在）：session.create 返 sid 后写入 sessions 列表', async () => {
+  it('IPC 路径（api 存在）：不发 shanhai.session.create，仅清 activeSessionId', async () => {
     const store = createSessionStore();
     const bridge = createStubBridge();
+    let createInvoked = 0;
     bridge.setInvokeHandler(async (channel, _params, requestId) => {
       if (channel === 'shanhai.session.create') {
+        createInvoked += 1;
         return {
           channel,
           requestId: requestId as never,
           ok: true,
-          result: { sessionId: 'sess_from_ipc' } as never,
+          result: { sessionId: 'should_not_be_used' } as never,
+          at: new Date().toISOString() as never,
+        };
+      }
+      return {
+        channel,
+        requestId: requestId as never,
+        ok: true,
+        result: { stub: true, channel } as never,
+        at: new Date().toISOString() as never,
+      };
+    });
+    store.dispatch({ type: 'setActive', sessionId: 's_existing' as SessionId });
+    const ref = captureActionsWithStore(store, bridge);
+    expect(ref.current).not.toBeNull();
+    await ref.current?.onCreateSession();
+    // §P2-A：不能调 create，sessions 列表不动
+    expect(createInvoked).toBe(0);
+    expect(store.getState().sessions).toHaveLength(0);
+    expect(store.getState().activeSessionId).toBeNull();
+  });
+
+  it('连点两次「+ 新建」：sessions 列表保持 0 条（不累积空会话）', async () => {
+    const store = createSessionStore();
+    const ref = captureActionsWithStore(store, null);
+    await ref.current?.onCreateSession();
+    await ref.current?.onCreateSession();
+    expect(store.getState().sessions).toHaveLength(0);
+    expect(store.getState().activeSessionId).toBeNull();
+  });
+});
+
+describe('useShanhaiActions.ensureActiveSession（§P2-B：dev 模式不复入 sidebar）', () => {
+  it('onSend 在无 active 时建 dev sid → activeSessionId 填上，但 sessions 列表保持 0 条（避免堆空会话）', async () => {
+    const store = createSessionStore();
+    const ref = captureActionsWithStore(store, null);
+    await ref.current?.onSend('hi');
+    // onSend 是同步发起 + 异步 ensure；等待 resolve
+    await new Promise((r) => setTimeout(r, 0));
+    const state = store.getState();
+    expect(state.activeSessionId).not.toBeNull();
+    // §P2-B：dev 模式下 sessions 列表不再被 addSessionToStore；避免空会话堆积
+    expect(state.sessions).toHaveLength(0);
+    // active 的是固定 sid（__dev_local__），不是随机 dev-xxx
+    expect(state.activeSessionId).toBe('__dev_local__');
+  });
+
+  it('onSend 重复发消息：activeSessionId 一直复用 __dev_local__，不重复入栏', async () => {
+    const store = createSessionStore();
+    const ref = captureActionsWithStore(store, null);
+    await ref.current?.onSend('hi');
+    await new Promise((r) => setTimeout(r, 0));
+    await ref.current?.onSend('hi again');
+    await new Promise((r) => setTimeout(r, 0));
+    expect(store.getState().activeSessionId).toBe('__dev_local__');
+    expect(store.getState().sessions).toHaveLength(0);
+  });
+});
+
+// ─── §P2-C2 — 启动装载 sessions 列表 + lastActive 恢复 ────────────────
+
+describe('useShanhaiActions.bootstrapSessionList（§P2-C2：重启恢复）', () => {
+  it('dev 路径（api=null）→ 直接返，不调 IPC', async () => {
+    const store = createSessionStore();
+    const ref = captureActionsWithStore(store, null);
+    await ref.current?.bootstrapSessionList();
+    expect(store.getState().sessions).toEqual([]);
+  });
+
+  it('IPC 路径：history.list 返 sessions → setSessions 写 store', async () => {
+    const store = createSessionStore();
+    const bridge = createStubBridge();
+    bridge.setInvokeHandler(async (channel, _params, requestId) => {
+      if (channel === 'shanhai.session.history.list') {
+        return {
+          channel,
+          requestId: requestId as never,
+          ok: true,
+          result: {
+            sessions: [
+              { id: 's_old_1', title: '旧会话 1', updatedAt: '2026-01-02T00:00:00.000Z' },
+              { id: 's_old_2', title: '旧会话 2', updatedAt: '2026-01-01T00:00:00.000Z' },
+            ],
+          } as never,
           at: new Date().toISOString() as never,
         };
       }
@@ -178,31 +266,308 @@ describe('useShanhaiActions.onCreateSession（C+.6：左 sidebar 能看到新条
       };
     });
     const ref = captureActionsWithStore(store, bridge);
-    expect(ref.current).not.toBeNull();
-    await ref.current?.onCreateSession();
-    expect(store.getState().sessions).toHaveLength(1);
-    expect(store.getState().sessions[0]?.id).toBe('sess_from_ipc');
-    expect(store.getState().activeSessionId).toBe('sess_from_ipc');
+    await ref.current?.bootstrapSessionList();
+    expect(store.getState().sessions).toHaveLength(2);
+    expect(store.getState().sessions[0]?.id).toBe('s_old_1');
+    expect(store.getState().sessions[0]?.title).toBe('旧会话 1');
   });
 
-  it('连点两次「+ 新建」：sessions 列表累积两条', async () => {
+  it('history.list 返空数组 → store.sessions=[]，不抛', async () => {
     const store = createSessionStore();
-    const ref = captureActionsWithStore(store, null);
-    await ref.current?.onCreateSession();
-    await ref.current?.onCreateSession();
-    expect(store.getState().sessions).toHaveLength(2);
+    const bridge = createStubBridge();
+    bridge.setInvokeHandler(async (channel, _params, requestId) => {
+      if (channel === 'shanhai.session.history.list') {
+        return {
+          channel,
+          requestId: requestId as never,
+          ok: true,
+          result: { sessions: [] } as never,
+          at: new Date().toISOString() as never,
+        };
+      }
+      return {
+        channel,
+        requestId: requestId as never,
+        ok: true,
+        result: { stub: true, channel } as never,
+        at: new Date().toISOString() as never,
+      };
+    });
+    const ref = captureActionsWithStore(store, bridge);
+    await ref.current?.bootstrapSessionList();
+    expect(store.getState().sessions).toEqual([]);
+  });
+
+  it('history.list ok=false → 静默 no-op（§0.1 hard rule 10）', async () => {
+    const store = createSessionStore();
+    const bridge = createStubBridge();
+    bridge.setInvokeHandler(async (channel, _params, requestId) => {
+      if (channel === 'shanhai.session.history.list') {
+        return {
+          channel,
+          requestId: requestId as never,
+          ok: false,
+          error: { code: 'E_INTERNAL', userMessage: 'fail', retryable: false } as never,
+          at: new Date().toISOString() as never,
+        };
+      }
+      return {
+        channel,
+        requestId: requestId as never,
+        ok: true,
+        result: { stub: true, channel } as never,
+        at: new Date().toISOString() as never,
+      };
+    });
+    const ref = captureActionsWithStore(store, bridge);
+    await ref.current?.bootstrapSessionList();
+    expect(store.getState().sessions).toEqual([]);
   });
 });
 
-describe('useShanhaiActions.ensureActiveSession（C+.6：onSend 隐式建 session 时也入列）', () => {
-  it('onSend 在无 active 时创建 dev sid 并写入 sessions', async () => {
+// ─── §P2-D — onSelectSession 触发按需加载历史 messages ─────────────────────
+
+describe('useShanhaiActions.onSelectSession（§P2-D：按需加载历史 events）', () => {
+  it('IPC 路径：切换到历史 session → 调 history.load → seed messagesBySession', async () => {
+    const store = createSessionStore();
+    const bridge = createStubBridge();
+    let historyLoadCalled = 0;
+    bridge.setInvokeHandler(async (channel, _params, requestId) => {
+      if (channel === 'shanhai.session.history.load') {
+        historyLoadCalled += 1;
+        return {
+          channel,
+          requestId: requestId as never,
+          ok: true,
+          result: {
+            sessionId: 's_old',
+            events: [
+              {
+                seq: 1,
+                type: 'message.appended',
+                runId: null,
+                at: '2026-01-01T00:00:00.000Z',
+                payload: {
+                  message: {
+                    role: 'user',
+                    parts: [{ text: '第一句' }],
+                  },
+                },
+              },
+              {
+                seq: 2,
+                type: 'message.appended',
+                runId: null,
+                at: '2026-01-01T00:00:01.000Z',
+                payload: {
+                  message: {
+                    role: 'assistant',
+                    parts: [{ text: '回声（run 流不重放，丢弃）' }],
+                  },
+                },
+              },
+              {
+                seq: 3,
+                type: 'message.appended',
+                runId: null,
+                at: '2026-01-01T00:00:02.000Z',
+                payload: {
+                  message: {
+                    role: 'system',
+                    parts: [{ text: '系统提示' }],
+                  },
+                },
+              },
+            ],
+            lastSeq: 3,
+            meta: null,
+          } as never,
+          at: new Date().toISOString() as never,
+        };
+      }
+      return {
+        channel,
+        requestId: requestId as never,
+        ok: true,
+        result: { stub: true, channel } as never,
+        at: new Date().toISOString() as never,
+      };
+    });
+    const ref = captureActionsWithStore(store, bridge);
+    ref.current?.onSelectSession('s_old');
+    // 等异步 resolve
+    await new Promise((r) => setTimeout(r, 10));
+    expect(historyLoadCalled).toBe(1);
+    const messages = store.getState().messagesBySession['s_old' as SessionId];
+    expect(messages).toBeDefined();
+    // §P2-D：user / system / assistant 三种 role 全进 messages
+    expect(messages?.map((m) => m.role)).toEqual(['user', 'assistant', 'system']);
+    expect(messages?.[0]?.text).toBe('第一句');
+    expect(messages?.[1]?.text).toBe('回声（run 流不重放，丢弃）');
+    expect(messages?.[2]?.text).toBe('系统提示');
+  });
+
+  it('已有 messages → 跳过重复加载', async () => {
+    const store = createSessionStore();
+    const bridge = createStubBridge();
+    let historyLoadCalled = 0;
+    bridge.setInvokeHandler(async (channel, _params, requestId) => {
+      if (channel === 'shanhai.session.history.load') {
+        historyLoadCalled += 1;
+        return {
+          channel,
+          requestId: requestId as never,
+          ok: true,
+          result: { events: [], lastSeq: 0, meta: null } as never,
+          at: new Date().toISOString() as never,
+        };
+      }
+      return {
+        channel,
+        requestId: requestId as never,
+        ok: true,
+        result: { stub: true, channel } as never,
+        at: new Date().toISOString() as never,
+      };
+    });
+    // 预置 messages
+    store.dispatch({
+      type: 'seed',
+      messagesBySession: {
+        [asSessionId('s_existing')]: [
+          {
+            id: 'user-pre',
+            role: 'user',
+            text: '已经载入',
+            timestamp: '2026-01-01T00:00:00.000Z',
+          },
+        ],
+      },
+    });
+    const ref = captureActionsWithStore(store, bridge);
+    ref.current?.onSelectSession('s_existing');
+    await new Promise((r) => setTimeout(r, 10));
+    expect(historyLoadCalled).toBe(0);
+  });
+
+  it('dev 路径（api=null）：只切 activeSessionId，不发 IPC', () => {
     const store = createSessionStore();
     const ref = captureActionsWithStore(store, null);
-    await ref.current?.onSend('hi');
-    // onSend 是同步发起 + 异步 ensure；等待 resolve
-    await new Promise((r) => setTimeout(r, 0));
-    expect(store.getState().activeSessionId).not.toBeNull();
-    expect(store.getState().sessions).toHaveLength(1);
-    expect(store.getState().sessions[0]?.id).toBe(store.getState().activeSessionId);
+    ref.current?.onSelectSession('s_dev');
+    expect(store.getState().activeSessionId).toBe('s_dev');
+  });
+});
+
+// ─── §P2-D — deleteSessions（单条 / 全清 / IPC / dev 三态） ─────────────────
+
+describe('useShanhaiActions.deleteSessions（§P2-D：删 / 全清）', () => {
+  it('IPC 路径：传 ids → 调 shanhai.session.delete + 本地 dispatch removeSession', async () => {
+    const store = createSessionStore();
+    const bridge = createStubBridge();
+    let invokedWith: unknown = null;
+    let invokedChannel: string | null = null;
+    bridge.setInvokeHandler(async (channel, params, requestId) => {
+      invokedChannel = channel;
+      invokedWith = params;
+      return {
+        channel,
+        requestId: requestId as never,
+        ok: true,
+        result: { deletedCount: 2 } as never,
+        at: new Date().toISOString() as never,
+      };
+    });
+    // 预置两条
+    store.dispatch({
+      type: 'setSessions',
+      sessions: [
+        { id: asSessionId('s1'), title: 't1', updatedAt: '2026-01-01T00:00:00.000Z' },
+        { id: asSessionId('s2'), title: 't2', updatedAt: '2026-01-02T00:00:00.000Z' },
+        { id: asSessionId('s3'), title: 't3', updatedAt: '2026-01-03T00:00:00.000Z' },
+      ],
+    });
+    const ref = captureActionsWithStore(store, bridge);
+    const n = await ref.current?.deleteSessions({ ids: ['s1', 's2'] });
+    expect(n).toBe(2);
+    expect(invokedChannel).toBe('shanhai.session.delete');
+    expect((invokedWith as { sessionIds: string[] }).sessionIds).toEqual(['s1', 's2']);
+    // 本地：剩 1 条
+    expect(store.getState().sessions.map((s) => s.id)).toEqual(['s3']);
+  });
+
+  it('IPC 路径：deleteAll=true → 调 IPC + 本地全清', async () => {
+    const store = createSessionStore();
+    const bridge = createStubBridge();
+    bridge.setInvokeHandler(async (channel, _params, requestId) => ({
+      channel,
+      requestId: requestId as never,
+      ok: true,
+      result: { deletedCount: 5 } as never,
+      at: new Date().toISOString() as never,
+    }));
+    store.dispatch({
+      type: 'setSessions',
+      sessions: [
+        { id: asSessionId('a'), title: 'A', updatedAt: '2026-01-01T00:00:00.000Z' },
+        { id: asSessionId('b'), title: 'B', updatedAt: '2026-01-02T00:00:00.000Z' },
+        { id: asSessionId('c'), title: 'C', updatedAt: '2026-01-03T00:00:00.000Z' },
+      ],
+    });
+    const ref = captureActionsWithStore(store, bridge);
+    const n = await ref.current?.deleteSessions({ deleteAll: true });
+    expect(n).toBe(5);
+    expect(store.getState().sessions).toEqual([]);
+  });
+
+  it('dev 路径（api=null）：deleteAll=true → 不调 IPC，本地清空', async () => {
+    const store = createSessionStore();
+    store.dispatch({
+      type: 'setSessions',
+      sessions: [
+        { id: asSessionId('a'), title: 'A', updatedAt: '2026-01-01T00:00:00.000Z' },
+        { id: asSessionId('b'), title: 'B', updatedAt: '2026-01-02T00:00:00.000Z' },
+      ],
+    });
+    const ref = captureActionsWithStore(store, null);
+    await ref.current?.deleteSessions({ deleteAll: true });
+    expect(store.getState().sessions).toEqual([]);
+  });
+
+  it('IPC 路径：删的那条正好是 active session → activeSessionId 置 null', async () => {
+    const store = createSessionStore();
+    const bridge = createStubBridge();
+    bridge.setInvokeHandler(async (channel, _params, requestId) => ({
+      channel,
+      requestId: requestId as never,
+      ok: true,
+      result: { deletedCount: 1 } as never,
+      at: new Date().toISOString() as never,
+    }));
+    store.dispatch({
+      type: 'setActive',
+      sessionId: asSessionId('target'),
+    });
+    const ref = captureActionsWithStore(store, bridge);
+    await ref.current?.deleteSessions({ ids: ['target'] });
+    expect(store.getState().activeSessionId).toBeNull();
+  });
+
+  it('IPC 路径：删的 ids 不含 active session → activeSessionId 保持', async () => {
+    const store = createSessionStore();
+    const bridge = createStubBridge();
+    bridge.setInvokeHandler(async (channel, _params, requestId) => ({
+      channel,
+      requestId: requestId as never,
+      ok: true,
+      result: { deletedCount: 1 } as never,
+      at: new Date().toISOString() as never,
+    }));
+    store.dispatch({
+      type: 'setActive',
+      sessionId: asSessionId('keep_me'),
+    });
+    const ref = captureActionsWithStore(store, bridge);
+    await ref.current?.deleteSessions({ ids: ['other'] });
+    expect(store.getState().activeSessionId).toBe('keep_me');
   });
 });

@@ -73,6 +73,13 @@ const IPC_WHITELIST = Object.freeze([
   'shanhai.session.tags.set',
   'shanhai.session.archive',
   'shanhai.session.export',
+
+  // §P2-AUTO — 自动同步补齐：以下通道在 contracts IPC_WHITELIST 已声明，但 preload 旧版漏注册
+  'shanhai.session.title.generate',
+  // §P2-C — 重启恢复 / 切到历史 session 时的按需加载：从 EventStore 全量拉 events
+  'shanhai.session.history.load',
+  // §P2-D — 单条 / 批量删除会话（点 sidebar 删除按钮触发）
+  'shanhai.session.delete',
   // § permission / question
   'shanhai.permission.decide',
   'shanhai.permission.rules.list',

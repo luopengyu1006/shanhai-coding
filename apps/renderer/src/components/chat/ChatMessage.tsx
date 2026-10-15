@@ -29,21 +29,34 @@ const ROLE_AVATAR: Record<'user' | 'system' | 'assistant', string> = {
   system: '令',
 };
 
-// ─── User 系统气泡（user / system 简易气泡） ──────────────────────────────
+// ─── User / system / assistant 简易气泡（§P2-D：扩到 assistant 用于历史回放） ─────
 
 export interface UserMessageBubbleProps {
   id: string;
-  senderRole: 'user' | 'system';
+  /**
+   * §P2-D：扩到 assistant —— 历史会话按需加载时（无 run 流可重建），把
+   *   `message.completed` 的 assistant 文本也直接塞进 messages 数组。
+   *   渲染走和 user/system 同形态：头像 + 时间 + 文本。
+   *   真正的 run 折叠样式（RunBubble / InterleavedConversation）由 live 流触发，
+   *   后续 v1.84+ PR 走「assistant → RunRecord 投影」增强后，历史侧也会升级。
+   */
+  senderRole: 'user' | 'system' | 'assistant';
   text: string;
   timestamp: string;
 }
+
+const ROLE_LABEL: Record<'user' | 'system' | 'assistant', string> = {
+  user: '你',
+  system: '令',
+  assistant: '烛龙',
+};
 
 export function UserMessageBubble({
   senderRole,
   text,
   timestamp,
 }: UserMessageBubbleProps): ReactNode {
-  const roleLabel = senderRole === 'user' ? '你' : '令';
+  const roleLabel = ROLE_LABEL[senderRole];
   const time = formatTime(timestamp);
   return (
     <div className={`message message-${senderRole}`} data-role={senderRole} data-streaming={false}>

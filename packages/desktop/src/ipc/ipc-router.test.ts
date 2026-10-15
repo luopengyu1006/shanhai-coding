@@ -1278,12 +1278,25 @@ function makeHistoryRouter() {
     updatedAt: string;
     lastEventSeq: number;
   }> = [];
+  // §P2-C — StubEvents + StubRepo 加 readEventsForSession / getById，喂 history.load
+  const eventsRows: Array<{
+    sessionId: string;
+    seq: number;
+    type: string;
+    payload: unknown;
+    runId: string | null;
+    at: string;
+  }> = [];
   const history = new SessionHistoryService({
     repo: {
       listSummaries(opts: { includeArchived?: boolean } = {}) {
         let out = [...summaries];
         if (!opts.includeArchived) out = out.filter((s) => s.status !== 'archived');
         return out;
+      },
+      /** §P2-C — loadSessionWithMeta 兜底 */
+      getById(id: string) {
+        return summaries.find((s) => s.id === id) ?? null;
       },
       setTags(_id: string, tags: readonly string[]) {
         return [...new Set(tags.map((t) => t.trim()).filter((t) => t.length > 0))].sort();
@@ -1297,11 +1310,29 @@ function makeHistoryRouter() {
       scanForSearch() {
         return [];
       },
+      /** §P2-C — StubEvents.readEventsForSession */
+      readEventsForSession(
+        sessionId: string,
+        opts: { fromSeq?: number; limit?: number } = {},
+      ) {
+        let out = eventsRows.filter((r) => r.sessionId === sessionId);
+        const fromSeq = opts.fromSeq;
+        const limit = opts.limit;
+        if (typeof fromSeq === 'number') out = out.filter((r) => r.seq > fromSeq);
+        if (typeof limit === 'number') out = out.slice(0, limit);
+        return out.map((r) => ({
+          seq: r.seq,
+          type: r.type,
+          payload: r.payload,
+          runId: r.runId,
+          at: r.at,
+        }));
+      },
     } as never,
   });
   const runtime = {} as RuntimeHandle;
   const router = new IpcRouter({ runtime, history });
-  return { history, router, runtime, summaries };
+  return { history, router, runtime, summaries, eventsRows };
 }
 
 describe('IpcRouter — §19 M5-09 会话历史管理 5 channel', () => {
@@ -1391,6 +1422,131 @@ describe('IpcRouter — §19 M5-09 会话历史管理 5 channel', () => {
       } as never)) as { ok: boolean; result?: { json: string } };
       expect(r.ok).toBe(true);
       expect(r.result?.json).toContain('s_export');
+    } finally {
+      void ctx.router.dispose();
+    }
+  });
+
+  it('shanhai.session.history.load 缺 sessionId → E_BAD_REQUEST', async () => {
+    const ctx = makeHistoryRouter();
+    try {
+      const r = (await ctx.router.handle('shanhai.session.history.load', {
+        params: {},
+      } as never)) as { ok: boolean; error?: { code: string } };
+      expect(r.ok).toBe(false);
+      expect(r.error?.code).toBe('E_BAD_REQUEST');
+    } finally {
+      void ctx.router.dispose();
+    }
+  });
+
+  it('shanhai.session.history.load 拉 events + meta', async () => {
+    const ctx = makeHistoryRouter();
+    try {
+      ctx.summaries.push({
+        id: 's_load_1',
+        title: '回放测试',
+        projectKey: 'p',
+        status: 'idle',
+        tags: [],
+        parentSessionId: null,
+        createdAt: '2026-01-01T00:00:00.000Z',
+        updatedAt: '2026-01-02T00:00:00.000Z',
+        lastEventSeq: 3,
+      });
+      ctx.eventsRows.push(
+        {
+          sessionId: 's_load_1',
+          seq: 1,
+          type: 'message.created',
+          runId: null,
+          at: '2026-01-01T00:00:00.000Z',
+          payload: { role: 'user', text: 'hi' },
+        },
+        {
+          sessionId: 's_load_1',
+          seq: 2,
+          type: 'message.created',
+          runId: null,
+          at: '2026-01-01T00:00:01.000Z',
+          payload: { role: 'assistant', text: 'hello' },
+        },
+        {
+          sessionId: 's_load_1',
+          seq: 3,
+          type: 'run.completed',
+          runId: null,
+          at: '2026-01-01T00:00:02.000Z',
+          payload: { status: 'completed' },
+        },
+      );
+      const r = (await ctx.router.handle('shanhai.session.history.load', {
+        params: { sessionId: 's_load_1' },
+      } as never)) as {
+        ok: boolean;
+        result?: {
+          sessionId: string;
+          events: Array<{ seq: number; type: string; payload: unknown }>;
+          lastSeq: number;
+          meta: { title: string; createdAt: string; updatedAt: string } | null;
+        };
+      };
+      expect(r.ok).toBe(true);
+      expect(r.result?.sessionId).toBe('s_load_1');
+      expect(r.result?.events).toHaveLength(3);
+      expect(r.result?.lastSeq).toBe(3);
+      expect(r.result?.meta?.title).toBe('回放测试');
+      expect(r.result?.meta?.createdAt).toBe('2026-01-01T00:00:00.000Z');
+    } finally {
+      void ctx.router.dispose();
+    }
+  });
+
+  it('shanhai.session.history.load fromSeq 增量过滤', async () => {
+    const ctx = makeHistoryRouter();
+    try {
+      ctx.eventsRows.push(
+        { sessionId: 's_inc', seq: 1, type: 'm', runId: null, at: '', payload: null },
+        { sessionId: 's_inc', seq: 2, type: 'm', runId: null, at: '', payload: null },
+        { sessionId: 's_inc', seq: 3, type: 'm', runId: null, at: '', payload: null },
+      );
+      const r = (await ctx.router.handle('shanhai.session.history.load', {
+        params: { sessionId: 's_inc', fromSeq: 1 },
+      } as never)) as {
+        ok: boolean;
+        result?: { events: Array<{ seq: number }>; lastSeq: number };
+      };
+      expect(r.ok).toBe(true);
+      expect(r.result?.events.map((e) => e.seq)).toEqual([2, 3]);
+      expect(r.result?.lastSeq).toBe(3);
+    } finally {
+      void ctx.router.dispose();
+    }
+  });
+
+  it('shanhai.session.history.load meta 缺失 → meta=null，events 仍 OK', async () => {
+    const ctx = makeHistoryRouter();
+    try {
+      ctx.eventsRows.push({
+        sessionId: 's_orphan',
+        seq: 1,
+        type: 'm',
+        runId: null,
+        at: '',
+        payload: null,
+      });
+      const r = (await ctx.router.handle('shanhai.session.history.load', {
+        params: { sessionId: 's_orphan' },
+      } as never)) as {
+        ok: boolean;
+        result?: {
+          events: Array<unknown>;
+          meta: { title: string } | null;
+        };
+      };
+      expect(r.ok).toBe(true);
+      expect(r.result?.meta).toBeNull();
+      expect(r.result?.events).toHaveLength(1);
     } finally {
       void ctx.router.dispose();
     }
