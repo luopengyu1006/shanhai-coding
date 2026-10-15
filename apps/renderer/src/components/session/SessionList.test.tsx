@@ -1,6 +1,6 @@
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
-import { SessionList } from './SessionList.tsx';
+import { formatSessionDate, SessionList } from './SessionList.tsx';
 
 describe('components/session/SessionList', () => {
   const sessions = [
@@ -33,5 +33,35 @@ describe('components/session/SessionList', () => {
     );
     expect(html).toContain('data-active="true" data-session-id="a"');
     expect(html).toContain('data-active="false" data-session-id="b"');
+  });
+});
+
+// ─── §C+.7 — formatSessionDate（紧凑日期格式） ───────────────────────────
+
+describe('formatSessionDate', () => {
+  const NOW = new Date('2026-10-14T12:00:00.000Z');
+
+  it('当天 → HH:mm', () => {
+    expect(
+      formatSessionDate('2026-10-14T03:30:00.000Z', NOW),
+    ).toMatch(/^\d{2}:\d{2}$/);
+  });
+
+  it('昨天 → "昨天"', () => {
+    expect(formatSessionDate('2026-10-13T08:00:00.000Z', NOW)).toBe('昨天');
+  });
+
+  it('今年更早 → MM-DD', () => {
+    // 用「远超 7 天前」的输入避开时区换日影响
+    expect(formatSessionDate('2026-09-01T00:00:00.000Z', NOW)).toBe('09-01');
+  });
+
+  it('跨年 → YYYY-MM-DD', () => {
+    expect(formatSessionDate('2025-12-31T08:00:00.000Z', NOW)).toBe('2025-12-31');
+  });
+
+  it('空字符串 → 空字符串', () => {
+    expect(formatSessionDate('', NOW)).toBe('');
+    expect(formatSessionDate('not-a-date', NOW)).toBe('');
   });
 });

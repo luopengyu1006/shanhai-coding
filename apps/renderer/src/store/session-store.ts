@@ -42,6 +42,14 @@ export interface StoreMessage {
   timestamp: string;
 }
 
+/** §C+.6：左 sidebar 会话列表条目（结构与 AppProps.sessions 对齐） */
+export interface SessionListItem {
+  id: SessionId;
+  title: string;
+  /** ISO 字符串，最近一次活动（创建 / 用户消息 / assistant 完成） */
+  updatedAt: IsoTimestamp;
+}
+
 /** §v1.83：单次工具调用累计（按 toolCallId 合并 started → progress → completed） */
 export interface RunToolCall {
   toolCallId: ToolCallId;
@@ -97,6 +105,8 @@ export interface SessionState {
   runsBySession: Record<SessionId, RunRecord[]>;
   /** 当前激活 sessionId；runtime 通过 session.open 事件可改 */
   activeSessionId: SessionId | null;
+  /** §C+.6：左 sidebar 会话列表（顺序 = 创建顺序，最新 append 到末尾） */
+  sessions: SessionListItem[];
   /** 是否正在跑（runtime 派发 task 后置 true，结束时置 false） */
   busy: boolean;
   /** 费用 / 上下文仪表盘 */
@@ -107,17 +117,28 @@ export interface SessionState {
   lastAction: string | null;
 }
 
+/** §C+.7：标题生成后只更新部分字段（保留 updatedAt 等其他维度） */
+export interface SessionTitleUpdate {
+  sessionId: SessionId;
+  title: string;
+}
+
 /** §C.2：action 形状（reducer 输入） */
 export type SessionAction =
   | { type: 'event'; sessionId: SessionId; event: AgentEvent }
   | { type: 'setActive'; sessionId: SessionId | null }
   | { type: 'reset' }
-  | { type: 'seed'; messagesBySession: Record<SessionId, StoreMessage[]> };
+  | { type: 'seed'; messagesBySession: Record<SessionId, StoreMessage[]> }
+  | { type: 'addSession'; item: SessionListItem }
+  | { type: 'removeSession'; sessionId: SessionId }
+  | { type: 'setSessions'; sessions: SessionListItem[] }
+  | { type: 'updateSessionTitle'; patch: SessionTitleUpdate };
 
 export const initialSessionState: SessionState = {
   messagesBySession: {},
   runsBySession: {},
   activeSessionId: null,
+  sessions: [],
   busy: false,
   dashboard: {
     contextUsageRatio: 0,
@@ -216,6 +237,33 @@ export function sessionReducer(state: SessionState, action: SessionAction): Sess
       return { ...state, messagesBySession: action.messagesBySession, lastAction: 'seed' };
     case 'setActive':
       return { ...state, activeSessionId: action.sessionId, lastAction: 'setActive' };
+    case 'addSession': {
+      // §C+.6：按 id 去重（同 sid 重复 addSession 仅更新时间戳）
+      const idx = state.sessions.findIndex((s) => s.id === action.item.id);
+      const next =
+        idx >= 0
+          ? state.sessions.map((s, i) => (i === idx ? action.item : s))
+          : [...state.sessions, action.item];
+      return { ...state, sessions: next, lastAction: 'addSession' };
+    }
+    case 'removeSession':
+      return {
+        ...state,
+        sessions: state.sessions.filter((s) => s.id !== action.sessionId),
+        activeSessionId: state.activeSessionId === action.sessionId ? null : state.activeSessionId,
+        lastAction: 'removeSession',
+      };
+    case 'setSessions':
+      return { ...state, sessions: [...action.sessions], lastAction: 'setSessions' };
+    case 'updateSessionTitle': {
+      // §C+.7：标题生成回写（保留 updatedAt 不动，仅替换 title）
+      const idx = state.sessions.findIndex((s) => s.id === action.patch.sessionId);
+      if (idx < 0) return { ...state, lastAction: 'updateSessionTitle(orphan)' };
+      const next = state.sessions.map((s, i) =>
+        i === idx ? { ...s, title: action.patch.title } : s,
+      );
+      return { ...state, sessions: next, lastAction: 'updateSessionTitle' };
+    }
     case 'event':
       return reduceEvent(state, action.sessionId, action.event);
   }

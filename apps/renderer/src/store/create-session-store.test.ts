@@ -277,3 +277,133 @@ describe('bridge → store 集成（§C.3）', () => {
     }
   });
 });
+
+// ─── §C+.6 — sessions 列表 reducer（点「+ 新建」必须产生新条目） ─────────
+
+describe('sessionReducer — sessions 列表（C+.6）', () => {
+  it('初始 state.sessions 为空数组', () => {
+    const store = createSessionStore();
+    expect(store.getState().sessions).toEqual([]);
+  });
+
+  it('addSession 把新条目 append 到末尾', () => {
+    const store = createSessionStore();
+    store.dispatch({
+      type: 'addSession',
+      item: { id: SID_A, title: '甲', updatedAt: '2026-10-14T01:00:00.000Z' as never },
+    });
+    store.dispatch({
+      type: 'addSession',
+      item: { id: SID_B, title: '乙', updatedAt: '2026-10-14T02:00:00.000Z' as never },
+    });
+    const list = store.getState().sessions;
+    expect(list).toHaveLength(2);
+    expect(list[0]?.id).toBe(SID_A);
+    expect(list[1]?.id).toBe(SID_B);
+    expect(store.getState().lastAction).toBe('addSession');
+  });
+
+  it('addSession 同 sid 重复：按 id 去重，更新条目内容', () => {
+    const store = createSessionStore();
+    store.dispatch({
+      type: 'addSession',
+      item: { id: SID_A, title: '甲', updatedAt: '2026-10-14T01:00:00.000Z' as never },
+    });
+    store.dispatch({
+      type: 'addSession',
+      item: { id: SID_A, title: '甲-改', updatedAt: '2026-10-14T03:00:00.000Z' as never },
+    });
+    const list = store.getState().sessions;
+    expect(list).toHaveLength(1);
+    expect(list[0]?.title).toBe('甲-改');
+    expect(list[0]?.updatedAt).toBe('2026-10-14T03:00:00.000Z');
+  });
+
+  it('removeSession 把条目从列表删除', () => {
+    const store = createSessionStore();
+    store.dispatch({
+      type: 'addSession',
+      item: { id: SID_A, title: '甲', updatedAt: '2026-10-14T01:00:00.000Z' as never },
+    });
+    store.dispatch({
+      type: 'addSession',
+      item: { id: SID_B, title: '乙', updatedAt: '2026-10-14T02:00:00.000Z' as never },
+    });
+    store.dispatch({ type: 'removeSession', sessionId: SID_A });
+    const list = store.getState().sessions;
+    expect(list).toHaveLength(1);
+    expect(list[0]?.id).toBe(SID_B);
+    expect(store.getState().lastAction).toBe('removeSession');
+  });
+
+  it('removeSession 删除的恰好是 activeSessionId 时把 activeSessionId 复位 null', () => {
+    const store = createSessionStore();
+    store.dispatch({
+      type: 'addSession',
+      item: { id: SID_A, title: '甲', updatedAt: '' as never },
+    });
+    store.dispatch({ type: 'setActive', sessionId: SID_A });
+    store.dispatch({ type: 'removeSession', sessionId: SID_A });
+    expect(store.getState().activeSessionId).toBeNull();
+  });
+
+  it('setSessions 替换整个列表', () => {
+    const store = createSessionStore();
+    store.dispatch({
+      type: 'addSession',
+      item: { id: SID_A, title: '甲', updatedAt: '' as never },
+    });
+    store.dispatch({
+      type: 'setSessions',
+      sessions: [
+        { id: SID_B, title: '乙', updatedAt: '' as never },
+      ],
+    });
+    const list = store.getState().sessions;
+    expect(list).toHaveLength(1);
+    expect(list[0]?.id).toBe(SID_B);
+  });
+
+  it('reset 把 sessions 重置为空数组', () => {
+    const store = createSessionStore();
+    store.dispatch({
+      type: 'addSession',
+      item: { id: SID_A, title: '甲', updatedAt: '' as never },
+    });
+    store.dispatch({ type: 'reset' });
+    expect(store.getState().sessions).toEqual([]);
+  });
+
+  it('updateSessionTitle 替换条目 title，不动 updatedAt', () => {
+    const store = createSessionStore();
+    store.dispatch({
+      type: 'addSession',
+      item: {
+        id: SID_A,
+        title: '初始',
+        updatedAt: '2026-10-14T10:00:00.000Z' as never,
+      },
+    });
+    store.dispatch({
+      type: 'updateSessionTitle',
+      patch: { sessionId: SID_A, title: '生成的标题' },
+    });
+    const list = store.getState().sessions;
+    expect(list[0]?.title).toBe('生成的标题');
+    // updatedAt 保持原值
+    expect(list[0]?.updatedAt).toBe('2026-10-14T10:00:00.000Z');
+  });
+
+  it('updateSessionTitle：sid 不存在 → orphan no-op，不影响 sessions', () => {
+    const store = createSessionStore();
+    store.dispatch({
+      type: 'addSession',
+      item: { id: SID_A, title: '甲', updatedAt: '' as never },
+    });
+    store.dispatch({
+      type: 'updateSessionTitle',
+      patch: { sessionId: SID_B, title: '无效目标' },
+    });
+    expect(store.getState().sessions[0]?.title).toBe('甲');
+  });
+});

@@ -54,6 +54,24 @@ export interface EmbeddingConfig {
   prefix: { query: string; passage: string } | null;
 }
 
+/** §C+.7：标题生成模型 */
+export interface TitleConfig {
+  /** 专门跑标题生成的 providerId；null = 走 chat fallback */
+  providerId: string | null;
+  /** 专门跑标题生成的 modelId；null = 走 chat fallback */
+  modelId: string | null;
+  /** prompt token 上限；超出截断 */
+  maxInputTokens: number;
+  /** 输出最大字符数；超出截断，避免长标题撑爆 sidebar */
+  maxOutputChars: number;
+}
+
+/** §C+.7：正式聊天模型 — 标题模型的 fallback */
+export interface ChatConfig {
+  providerId: string | null;
+  modelId: string | null;
+}
+
 export interface TelemetryConfig {
   redactKeys: string[];
   logRetentionDays: number;
@@ -69,6 +87,8 @@ export interface AppConfig {
   stage: StageConfig;
   ui: UiConfig;
   embedding: EmbeddingConfig;
+  title: TitleConfig;
+  chat: ChatConfig;
   telemetry: TelemetryConfig;
 }
 
@@ -120,6 +140,17 @@ export const DEFAULT_CONFIG: AppConfig = {
     dimensions: 384,
     maxInputTokens: 512,
     prefix: { query: 'query: ', passage: 'passage: ' },
+  },
+  // §C+.7：标题生成默认配置 — 留空走 fallback；chat 默认也是 null（用户/CLI 启动时显式指定）
+  title: {
+    providerId: null,
+    modelId: null,
+    maxInputTokens: 1024,
+    maxOutputChars: 32,
+  },
+  chat: {
+    providerId: null,
+    modelId: null,
   },
   telemetry: {
     redactKeys: ['apiKey', 'token', 'secret', 'password', 'authorization'],

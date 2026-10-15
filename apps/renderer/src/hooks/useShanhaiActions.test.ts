@@ -1,9 +1,17 @@
+import type { ReactNode } from 'react';
+import { useEffect } from 'react';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
+import { createStubBridge } from '../ipc/bridge.ts';
+import { createSessionStore } from '../store/session-store.ts';
+import { SessionStoreContext } from '../store/use-session-store.tsx';
 import {
   buildHistoryForSend,
   cryptoRandomId,
   DEV_FAKE_REPLY,
   makeMessage,
+  useShanhaiActions,
 } from './useShanhaiActions.ts';
 
 describe('useShanhaiActions helpers', () => {
@@ -107,5 +115,94 @@ describe('buildHistoryForSend — §Bug-fix history 拼装', () => {
       { role: 'user', content: 'u' },
       { role: 'assistant', content: 'a' },
     ]);
+  });
+});
+
+// ─── §C+.6 — onCreateSession 必须把 sid 加进 store.sessions（左 sidebar 才能渲染新条目） ─────────────
+
+type Actions = ReturnType<typeof useShanhaiActions>;
+type CaptureRef = { current: Actions | null };
+
+/**
+ * 同步渲染一个调用 hook 的子树，把 hook 返回值快照到 ref。
+ * 与 hooks/panels/panels.test.tsx 用同一范式（renderToStaticMarkup + useEffect）。
+ */
+function captureActionsWithStore(
+  store: ReturnType<typeof createSessionStore>,
+  bridge: Parameters<typeof useShanhaiActions>[0],
+): CaptureRef {
+  const ref: CaptureRef = { current: null };
+  function Probe(): ReactNode {
+    ref.current = useShanhaiActions(bridge);
+    useEffect(() => {});
+    return null;
+  }
+  const html = renderToStaticMarkup(
+    createElement(SessionStoreContext.Provider, { value: store }, createElement(Probe)),
+  );
+  expect(typeof html).toBe('string');
+  return ref;
+}
+
+describe('useShanhaiActions.onCreateSession（C+.6：左 sidebar 能看到新条目）', () => {
+  it('dev 路径（api=null）：合成 dev sid 同时写入 sessions 列表', async () => {
+    const store = createSessionStore();
+    const ref = captureActionsWithStore(store, null);
+    expect(ref.current).not.toBeNull();
+    await ref.current?.onCreateSession();
+    // 异步完成后：sessions 应有 1 条；activeSessionId 与 sessions[0].id 一致
+    expect(store.getState().sessions).toHaveLength(1);
+    expect(store.getState().sessions[0]?.title).toBe('新会话');
+    expect(store.getState().activeSessionId).toBe(store.getState().sessions[0]?.id);
+  });
+
+  it('IPC 路径（api 存在）：session.create 返 sid 后写入 sessions 列表', async () => {
+    const store = createSessionStore();
+    const bridge = createStubBridge();
+    bridge.setInvokeHandler(async (channel, _params, requestId) => {
+      if (channel === 'shanhai.session.create') {
+        return {
+          channel,
+          requestId: requestId as never,
+          ok: true,
+          result: { sessionId: 'sess_from_ipc' } as never,
+          at: new Date().toISOString() as never,
+        };
+      }
+      return {
+        channel,
+        requestId: requestId as never,
+        ok: true,
+        result: { stub: true, channel } as never,
+        at: new Date().toISOString() as never,
+      };
+    });
+    const ref = captureActionsWithStore(store, bridge);
+    expect(ref.current).not.toBeNull();
+    await ref.current?.onCreateSession();
+    expect(store.getState().sessions).toHaveLength(1);
+    expect(store.getState().sessions[0]?.id).toBe('sess_from_ipc');
+    expect(store.getState().activeSessionId).toBe('sess_from_ipc');
+  });
+
+  it('连点两次「+ 新建」：sessions 列表累积两条', async () => {
+    const store = createSessionStore();
+    const ref = captureActionsWithStore(store, null);
+    await ref.current?.onCreateSession();
+    await ref.current?.onCreateSession();
+    expect(store.getState().sessions).toHaveLength(2);
+  });
+});
+
+describe('useShanhaiActions.ensureActiveSession（C+.6：onSend 隐式建 session 时也入列）', () => {
+  it('onSend 在无 active 时创建 dev sid 并写入 sessions', async () => {
+    const store = createSessionStore();
+    const ref = captureActionsWithStore(store, null);
+    await ref.current?.onSend('hi');
+    // onSend 是同步发起 + 异步 ensure；等待 resolve
+    await new Promise((r) => setTimeout(r, 0));
+    expect(store.getState().activeSessionId).not.toBeNull();
+    expect(store.getState().sessions).toHaveLength(1);
+    expect(store.getState().sessions[0]?.id).toBe(store.getState().activeSessionId);
   });
 });

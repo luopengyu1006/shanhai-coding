@@ -16,9 +16,9 @@
  *   - 600ms 后模拟一个简短回声，让 dev 能看到完整流程
  */
 import { useCallback, useMemo } from 'react';
-import type { SessionId } from '@shanhai/contracts';
+import type { IsoTimestamp, SessionId } from '@shanhai/contracts';
 import type { ShanhaiApi } from '../ipc/bridge.ts';
-import type { StoreMessage } from '../store/session-store.ts';
+import type { SessionListItem, StoreMessage } from '../store/session-store.ts';
 import { useSessionStoreHandle } from '../store/use-session-store.tsx';
 
 export interface ShanhaiActions {
@@ -86,8 +86,90 @@ function ensureSubscribed(api: ShanhaiApi | null, sid: SessionId): void {
     });
 }
 
-function makeDevSessionId(): string {
+export function makeDevSessionId(): string {
   return `dev-${cryptoRandomId()}`;
+}
+
+/**
+ * §C+.6：把新建的 sessionId 加入左 sidebar 的 sessions 列表。
+ *   - store 缺失 / sid 缺失：no-op
+ *   - 重复 sid：reducer 会自动按 id 去重并更新 updatedAt（见 sessionReducer.addSession）
+ */
+function addSessionToStore(
+  store: ReturnType<typeof useSessionStoreHandle>,
+  sid: SessionId,
+  title = '新会话',
+): void {
+  if (!store || !sid) return;
+  const item: SessionListItem = {
+    id: sid,
+    title,
+    updatedAt: new Date().toISOString() as IsoTimestamp,
+  };
+  store.dispatch({ type: 'addSession', item });
+}
+
+/**
+ * §C+.7：触发「标题生成」流程
+ *   - IPC 通道 `shanhai.session.title.generate`，main 端按 config 选 title 模型或
+ *     降级到 chat 模型；当前 main 端是 stub（直接截断首条 user 文本），真接 LLM
+ *     在 §C+.8 后续 PR。
+ *   - 成功 → 写回 store.sessions[name].title（不动 updatedAt）
+ *   - 失败 / no api → renderer 自己用首条 user 文本走确定性 fallback；
+ *     至少 sidebar 能马上看到「标题」。
+ */
+function requestTitle(
+  api: ShanhaiApi | null,
+  store: ReturnType<typeof useSessionStoreHandle>,
+  sid: SessionId,
+  firstUserText: string,
+  maxOutputChars: number,
+): void {
+  if (!sid || !firstUserText) return;
+  const fallbackTitle = firstUserText.trim().slice(0, Math.max(1, maxOutputChars - 1));
+  const writeBack = (title: string): void => {
+    const t = title.trim();
+    if (!t) return;
+    store?.dispatch({
+      type: 'updateSessionTitle',
+      patch: { sessionId: sid, title: t },
+    });
+  };
+  if (!api) {
+    writeBack(fallbackTitle);
+    return;
+  }
+  void api
+    .invoke(
+      'shanhai.session.title.generate',
+      {
+        sessionId: sid,
+        messages: [{ role: 'user', text: firstUserText }],
+        maxOutputChars,
+      },
+      cryptoRandomId(),
+    )
+    .then((res) => {
+      if (!res.ok) {
+        // §C+.7 PR — main 端返回 E_NOT_READY 时降级到 renderer fallback
+        // eslint-disable-next-line no-console
+        console.warn('[shanhai:title] title.generate 返 ok=false；降级到 stub', res.error);
+        writeBack(fallbackTitle);
+        return;
+      }
+      const r = res.result as { title?: string } | undefined;
+      const title = r?.title;
+      if (!title) {
+        writeBack(fallbackTitle);
+        return;
+      }
+      writeBack(title);
+    })
+    .catch((e: unknown) => {
+      // eslint-disable-next-line no-console
+      console.warn('[shanhai:title] title.generate 调用失败', e);
+      writeBack(fallbackTitle);
+    });
 }
 
 export function makeMessage(role: StoreMessage['role'], text: string): StoreMessage {
@@ -171,6 +253,8 @@ export function useShanhaiActions(api: ShanhaiApi | null): ShanhaiActions {
     if (!api) {
       const sid = makeDevSessionId() as SessionId;
       setActive(sid);
+      // §C+.6：dev sid 也要进左 sidebar 会话列表，否则用户点不到这个会话
+      addSessionToStore(store, sid);
       return sid;
     }
     try {
@@ -181,6 +265,7 @@ export function useShanhaiActions(api: ShanhaiApi | null): ShanhaiActions {
             const sid = r.sessionId as SessionId;
             setActive(sid);
             ensureSubscribed(api, sid);
+            addSessionToStore(store, sid);
             return sid;
           }
       }
@@ -193,6 +278,7 @@ export function useShanhaiActions(api: ShanhaiApi | null): ShanhaiActions {
     // 兜底：api 存在但 session.create 不可用 → 仍给个 dev sid，让用户至少看到 mock 回声
     const devSid = makeDevSessionId() as SessionId;
     setActive(devSid);
+    addSessionToStore(store, devSid);
     return devSid;
   }, [api, store, setActive]);
 
@@ -211,6 +297,14 @@ export function useShanhaiActions(api: ShanhaiApi | null): ShanhaiActions {
         // 真 sid 但还没订阅 → 这次送之前补一次 subscribe（幂等：模块级 SUBSCRIBED_SIDS 去重）
         ensureSubscribed(api, sid);
         appendMessage(sid, makeMessage('user', value));
+        // §C+.7：取首条 user 文本（这里实际上就是 `value`，但走 store 读以防后续扩展），
+        //   触发一次「标题生成」—— IPC 成功用回返的标题；失败走 renderer stub fallback。
+        const sidState = store?.getState();
+        const priorCount = sidState?.messagesBySession[sid]?.length ?? 0;
+        const isFirstUser = priorCount <= 1; // 算上刚 append 的那条 = 1
+        if (isFirstUser) {
+          requestTitle(api, store, sid, value, 32);
+        }
         if (!api) {
           // dev：600ms 后回一个 mock 文本
           // eslint-disable-next-line no-console
@@ -279,15 +373,24 @@ export function useShanhaiActions(api: ShanhaiApi | null): ShanhaiActions {
 
   const onCreateSession = useCallback(async (): Promise<void> => {
     if (!api) {
-      setActive(makeDevSessionId() as SessionId);
+      const sid = makeDevSessionId() as SessionId;
+      setActive(sid);
+      // §C+.6：dev 路径也把新 sid 加进 sessions 列表
+      addSessionToStore(store, sid);
       return;
     }
     const env = await api.invoke('shanhai.session.create', {}, cryptoRandomId());
     if (env.ok && env.result && typeof env.result === 'object') {
       const r = env.result as { sessionId?: string };
-      if (r.sessionId) setActive(r.sessionId as SessionId);
+      if (r.sessionId) {
+        const sid = r.sessionId as SessionId;
+        setActive(sid);
+        // §C+.6：把 IPC 创建出来的 sid 同步进 sessions 列表
+        addSessionToStore(store, sid);
+        ensureSubscribed(api, sid);
+      }
     }
-  }, [api, setActive]);
+  }, [api, store, setActive]);
 
   const onSelectSession = useCallback(
     (id: string): void => {

@@ -2,7 +2,7 @@ import type { AgentEvent, RendererEvent, SessionId } from '@shanhai/contracts';
 import { asSessionId } from '@shanhai/contracts';
 import { describe, expect, it, vi } from 'vitest';
 import type { RuntimeHandle } from './../runtime/runtime-bootstrap.ts';
-import { IpcRouter, isStateChangeEvent } from './ipc-router.ts';
+import { IpcRouter, isStateChangeEvent, truncateForTitle } from './ipc-router.ts';
 
 // §19 M5-08 / ADR-0042 Step 1：多 session 路由用例
 //
@@ -2410,6 +2410,139 @@ describe('IpcRouter MCP 8 channel (M4-04 / ADR-0062)', () => {
       await router.dispose();
       cleanupMcpCtx({ dataDir });
     }
+  });
+});
+
+// ───── §C+.7 — 标题截断 + 标题生成 stub handler ──────────────────────────
+
+describe('truncateForTitle（§C+.7）', () => {
+  it('空串 / 全空白 → 返回空串', () => {
+    expect(truncateForTitle('', 32)).toBe('');
+    expect(truncateForTitle('   \n\t  ', 32)).toBe('');
+  });
+
+  it('短文本原样返回', () => {
+    expect(truncateForTitle('帮我重构一下 reducer', 32)).toBe('帮我重构一下 reducer');
+  });
+
+  it('折叠换行 / 多空格为单空格', () => {
+    expect(truncateForTitle('帮我看一下\n\n   这个文件\n打开后报错', 64)).toBe(
+      '帮我看一下 这个文件 打开后报错',
+    );
+  });
+
+  it('超出 maxChars 字符处加 …', () => {
+    const long = '帮我看一下这个文件打开后报错内容超级长'.slice(0, 20);
+    const out = truncateForTitle(long, 10);
+    expect(out.endsWith('…')).toBe(true);
+    // 至少包含原首字符
+    expect(out.startsWith(long.charAt(0))).toBe(true);
+  });
+
+  it('恰好等于 maxChars：原样返回，不加 …', () => {
+    const exact = '0123456789012345'; // 16 字符
+    expect(truncateForTitle(exact, 16)).toBe(exact);
+  });
+
+  it('中文字符按「字符数」算，不是字节', () => {
+    // 10 个汉字 = 10 字符，超出 8 时第 9 个字符变成 …
+    const ten = '一二三四五六七八九十';
+    expect(truncateForTitle(ten, 10)).toBe(ten);
+    const cut = truncateForTitle(ten, 8);
+    // chars.slice(0, max(1, 8-1)) = chars.slice(0, 7) = '一二三四五六七'
+    expect(cut).toBe('一二三四五六七…');
+  });
+});
+
+describe('IpcRouter.handleEnvelope — shanhai.session.title.generate（§C+.7）', () => {
+  function makeTitleRouter() {
+    const sent: Array<{ channel: string; event: RendererEvent; sessionId: string }> = [];
+    const sink = {
+      isConsumerHealthy: () => true,
+      pendingDeltaCount: () => 0,
+      send: vi.fn((env: { channel: string; event: RendererEvent; sessionId: string }) =>
+        sent.push(env),
+      ),
+    };
+    const stubRuntime = {} as RuntimeHandle;
+    return new IpcRouter({ sink, runtime: stubRuntime });
+  }
+
+  it('happy path：返回 ok=true + 截断标题', async () => {
+    const router = makeTitleRouter();
+    const resp = await router.handleEnvelope({
+      channel: 'shanhai.session.title.generate',
+      requestId: 'r1' as never,
+      at: '' as never,
+      params: {
+        sessionId: 'sess_x',
+        messages: [{ role: 'user', text: '帮我重构一下 session-store.ts 的 reducer' }],
+        maxOutputChars: 16,
+      },
+    });
+    expect(resp.ok).toBe(true);
+    // 33 字符截断到 16：maxChars-1=15 个字符 + '…' = 16 字符总
+    expect((resp.result as { title: string }).title).toBe('帮我重构一下 session-…');
+    expect((resp.result as { modelUsed: unknown }).modelUsed).toBeNull();
+  });
+
+  it('缺 sessionId → E_INVALID_PARAMS', async () => {
+    const router = makeTitleRouter();
+    const resp = await router.handleEnvelope({
+      channel: 'shanhai.session.title.generate',
+      requestId: 'r2' as never,
+      at: '' as never,
+      params: { messages: [{ role: 'user', text: 'hi' }] },
+    });
+    expect(resp.ok).toBe(false);
+    expect(resp.error?.code).toBe('E_INVALID_PARAMS');
+  });
+
+  it('空 messages → E_INVALID_PARAMS', async () => {
+    const router = makeTitleRouter();
+    const resp = await router.handleEnvelope({
+      channel: 'shanhai.session.title.generate',
+      requestId: 'r3' as never,
+      at: '' as never,
+      params: { sessionId: 'sess_x', messages: [] },
+    });
+    expect(resp.ok).toBe(false);
+    expect(resp.error?.code).toBe('E_INVALID_PARAMS');
+  });
+
+  it('没有 user 文本 → E_NOT_READY（renderer 走 fallback）', async () => {
+    const router = makeTitleRouter();
+    const resp = await router.handleEnvelope({
+      channel: 'shanhai.session.title.generate',
+      requestId: 'r4' as never,
+      at: '' as never,
+      params: {
+        sessionId: 'sess_x',
+        messages: [{ role: 'assistant', text: '只回了 assistant 怎么生成标题？' }],
+      },
+    });
+    expect(resp.ok).toBe(false);
+    expect(resp.error?.code).toBe('E_NOT_READY');
+  });
+
+  it('没有 explicit maxOutputChars：默认 32 字符', async () => {
+    const router = makeTitleRouter();
+    const longText =
+      '一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十';
+    const resp = await router.handleEnvelope({
+      channel: 'shanhai.session.title.generate',
+      requestId: 'r5' as never,
+      at: '' as never,
+      params: {
+        sessionId: 'sess_x',
+        messages: [{ role: 'user', text: longText }],
+      },
+    });
+    expect(resp.ok).toBe(true);
+    const title = (resp.result as { title: string }).title;
+    // 默认 maxChars=32：截断为 31 字符 + '…' = 32 字符总
+    expect(title.endsWith('…')).toBe(true);
+    expect(Array.from(title).length).toBe(32);
   });
 });
 

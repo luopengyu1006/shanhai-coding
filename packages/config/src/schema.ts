@@ -60,6 +60,32 @@ export const EmbeddingConfigSchema = z.object({
   prefix: z.object({ query: z.string(), passage: z.string() }).nullable(),
 });
 
+/**
+ * §C+.7：标题生成模型选择
+ *   - `providerId` + `modelId` 指向 catalog 里某条 ModelDescriptor
+ *   - 不填（null）→ fallback 到 `chat.modelId`（即「正式聊天的模型」）
+ *   - 都不存在 → 不生成标题（保持 '新会话' fallback）
+ */
+export const TitleConfigSchema = z.object({
+  /** 专门跑标题生成的模型；留 null 表示「走 fallback」 */
+  providerId: z.string().min(1).nullable(),
+  modelId: z.string().min(1).nullable(),
+  /** 标题 prompt token 上限；超出截断 */
+  maxInputTokens: z.number().int().positive(),
+  /** 标题文本长度上限（字符）；超出截断，避免长标题撑爆 sidebar */
+  maxOutputChars: z.number().int().positive(),
+});
+
+/**
+ * §C+.7：正式聊天模型 — 用作 title 模型的 fallback。
+ *   - 启动时读取，供 runtime pool 选 chat role 用
+ *   - 同样的 `providerId` + `modelId` 模式，方便复用同一份 catalog
+ */
+export const ChatConfigSchema = z.object({
+  providerId: z.string().min(1).nullable(),
+  modelId: z.string().min(1).nullable(),
+});
+
 export const TelemetryConfigSchema = z.object({
   redactKeys: z.array(z.string()),
   logRetentionDays: z.number().int().positive(),
@@ -75,6 +101,9 @@ export const AppConfigSchema = z.object({
   stage: StageConfigSchema,
   ui: UiConfigSchema,
   embedding: EmbeddingConfigSchema,
+  // §C+.7：title 与 chat 模型双双可空 —— null = 走 fallback / 不启用
+  title: TitleConfigSchema,
+  chat: ChatConfigSchema,
   telemetry: TelemetryConfigSchema,
 });
 

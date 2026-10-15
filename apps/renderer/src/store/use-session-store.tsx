@@ -32,6 +32,10 @@ import {
 const SessionStoreContext = createContext<SessionStore | null>(null);
 SessionStoreContext.displayName = 'SessionStoreContext';
 
+/** §C+.6：导出 SessionStoreContext，供 hooks/ 单元测试把 store 灌进 Context.Provider。
+ *  与 TaskStoreContext / McpStoreContext 等保持一致。 */
+export { SessionStoreContext };
+
 export interface StoreProviderProps {
   api: ShanhaiApi | null;
   children: ReactNode;

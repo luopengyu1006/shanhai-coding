@@ -122,6 +122,10 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
       // v1.83 §B：把 store.runsBySession 投影进 AppProps.runsBySession，让中栏渲染
       //   InterleavedConversation 看到真实 run 记录（之前漏了 → runsBySession 始终空）
       ...(state.runsBySession ? { runsBySession: state.runsBySession } : {}),
+      // §C+.6：把 store.sessions 投影进 AppProps.sessions，让 SessionList 看到
+      //   真实新建的 session（之前 store 没管 → 永远是 emptyProps.sessions=[]，
+      //   点「+ 新建」看不到任何变化）。
+      sessions: state.sessions,
       dashboard: {
         contextUsageRatio: state.dashboard.contextUsageRatio,
         cachedRatio: state.dashboard.cachedRatio,
@@ -130,7 +134,6 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
         cachedCost: state.dashboard.cachedCost,
         totalCost: state.dashboard.totalCost,
       },
-      // session 列表：当前 store 没管（仅有 messagesBySession/runsBySession），保留 emptyProps
       // IPC actions
       onSend: actions.onSend,
       onInterrupt: actions.onInterrupt,

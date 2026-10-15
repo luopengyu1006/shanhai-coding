@@ -385,7 +385,9 @@ export class IpcRouter {
       channel !== 'shanhai.mcp.remove' &&
       channel !== 'shanhai.mcp.setEnabled' &&
       channel !== 'shanhai.mcp.reconnect' &&
-      channel !== 'shanhai.mcp.tools';
+      channel !== 'shanhai.mcp.tools' &&
+      // §C+.7 — 标题生成：纯计算（截断 / 后续接 LLM），不持有 session 锁，不需 pool
+      channel !== 'shanhai.session.title.generate';
     if (needPool && !this.pool) {
       return {
         ok: false,
@@ -512,6 +514,9 @@ export class IpcRouter {
       //   后续 §B 后续 PR 把这些 case 接到真实 runtime handler。
       case 'shanhai.session.create':
         return this.handleSessionCreate(envelope);
+      // §C+.7 — 标题生成
+      case 'shanhai.session.title.generate':
+        return this.handleSessionTitleGenerate(envelope);
       case 'shanhai.session.list':
       case 'shanhai.permission.decide':
       case 'shanhai.question.answer':
@@ -567,6 +572,76 @@ export class IpcRouter {
     if (!sessionId) return notFoundSessionError('session.close');
     const released = this.pool?.release(sessionId) ?? false;
     return { ok: true, result: { released } };
+  }
+
+  /**
+   * §C+.7 — 标题生成入口
+   *
+   * 流程：
+   *   1. 校验 params（sessionId / messages）。
+   *   2. 取首条 user 文本 → 截断到 `maxOutputChars` 字符 → 作为标题 stub。
+   *
+   * §C+.7 PR 把合约 + 截断逻辑 + router 入口铺好；真接 LLM（modelRouter +
+   * provider）由 §C+.8 后续 PR 替换函数体即可，不动契约层。
+   */
+  private handleSessionTitleGenerate(envelope: unknown): unknown {
+    const envObj = (envelope && typeof envelope === 'object' ? envelope : {}) as {
+      params?: { sessionId?: unknown; messages?: unknown; maxOutputChars?: unknown };
+    };
+    const params = (envObj.params && typeof envObj.params === 'object'
+      ? envObj.params
+      : {}) as {
+      sessionId?: unknown;
+      messages?: Array<{ role?: unknown; text?: unknown }>;
+      maxOutputChars?: unknown;
+    };
+    if (typeof params.sessionId !== 'string' || params.sessionId.length === 0) {
+      return {
+        ok: false,
+        error: makeError('E_INVALID_PARAMS', 'session.title.generate: sessionId 必填', false),
+      };
+    }
+    if (!Array.isArray(params.messages) || params.messages.length === 0) {
+      return {
+        ok: false,
+        error: makeError(
+          'E_INVALID_PARAMS',
+          'session.title.generate: messages 至少 1 条',
+          false,
+        ),
+      };
+    }
+    const maxChars = (() => {
+      if (typeof params.maxOutputChars === 'number' && params.maxOutputChars > 0) {
+        return Math.floor(params.maxOutputChars);
+      }
+      const cfg = (this as unknown as { config?: { title?: { maxOutputChars?: number } } })
+        .config;
+      return cfg?.title?.maxOutputChars ?? 32;
+    })();
+    const firstUser = params.messages.find((m) => m.role === 'user');
+    const raw = firstUser?.text && typeof firstUser.text === 'string' ? firstUser.text : '';
+    const title = truncateForTitle(raw, maxChars);
+    if (!title) {
+      return {
+        ok: false,
+        error: makeError(
+          'E_NOT_READY',
+          'session.title.generate: 没有可用 user 文本（§C+.8 后续 PR 接真 LLM）',
+          false,
+        ),
+      };
+    }
+    // §C+.7 决策：title 模型 vs chat-fallback 当前都返 null（真 LLM 在 §C+.8 接）。
+    const modelUsed: {
+      providerId: string;
+      modelId: string;
+      source: 'title' | 'chat-fallback';
+    } | null = null;
+    return {
+      ok: true,
+      result: { title, modelUsed },
+    };
   }
 
   /**
@@ -2402,4 +2477,28 @@ function lockError(e: unknown, channel: string): unknown {
       false,
     ),
   };
+}
+
+// ───── §C+.7 — 标题截断工具（首屏侧栏用，长了会撑爆布局） ──────────────
+
+/**
+ * 把 user 首条消息截断成短标题：
+ *   - 折叠前后空白
+ *   - 折叠中间空白为单空格（去掉换行 / 多空格）
+ *   - 在 `maxChars` 字符处切断；超出加 `…`（占 1 字符宽度）
+ *   - 全空白或空文本 → 返回 `''`
+ *
+ * 例：maxChars=32
+ *   '帮我重构一下 user-store 的 reducer'                → '帮我重构一下 user-store 的 reducer'
+ *   '帮我看一下\n\n   这个文件   打开后报错：...'        → '帮我看一下 这个文件 打开后报错：…'
+ */
+export function truncateForTitle(raw: string, maxChars: number): string {
+  if (typeof raw !== 'string') return '';
+  const normalized = raw.trim().replace(/\s+/g, ' ');
+  if (normalized.length === 0) return '';
+  // Array.from 保证中文字符不被 UTF-16 surrogate 拆成两半
+  const chars = Array.from(normalized);
+  if (chars.length <= maxChars) return normalized;
+  const head = chars.slice(0, Math.max(1, maxChars - 1)).join('');
+  return `${head}…`;
 }

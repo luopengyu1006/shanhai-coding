@@ -96,6 +96,8 @@ export type IpcChannel =
   | 'shanhai.session.close'
   | 'shanhai.session.subscribe'
   | 'shanhai.session.unsubscribe'
+  // §C+.7 — 标题生成：取 session 首条 user 消息 + 前一两条 assistant 摘要，调 model 出短标题
+  | 'shanhai.session.title.generate'
   | 'shanhai.pool.status'
   | 'shanhai.permission.decide'
   | 'shanhai.permission.rules.list'
@@ -179,6 +181,36 @@ export interface SessionCreateParams {
   workspaceRoot: string;
   title?: string;
   profileId: ProfileId;
+}
+
+/**
+ * §C+.7 — 标题生成参数。
+ *   caller（renderer）负责把首条 user 消息 + 可选 assistant 摘要塞进 `messages`；
+ *   router 端按 config 选择「title 模型」或 fallback 到「chat 模型」。
+ *   - `null` 的 providerId/modelId 让 router 按 fallback 链路决策
+ */
+export interface SessionTitleGenerateParams {
+  sessionId: SessionId;
+  messages: Array<{ role: 'user' | 'assistant'; text: string }>;
+  /** 覆盖：title 模型的 providerId；null = 走 config.title.providerId */
+  providerId?: string | null;
+  /** 覆盖：title 模型的 modelId；null = 走 config.title.modelId */
+  modelId?: string | null;
+  /** 覆盖：title 模型输出字符上限；null = 走 config.title.maxOutputChars */
+  maxOutputChars?: number | null;
+}
+
+/**
+ * §C+.7 — 标题生成结果。`modelUsed` 反馈实际命中的模型（用于 UI 标记 / 调试）。
+ */
+export interface SessionTitleGenerateResult {
+  title: string;
+  modelUsed: {
+    providerId: string;
+    modelId: string;
+    /** 'title'：用户专配； 'chat-fallback'：title 模型未配时降级到聊天模型 */
+    source: 'title' | 'chat-fallback';
+  } | null;
 }
 
 export interface SessionSendParams {
@@ -527,6 +559,8 @@ export const IPC_WHITELIST: readonly IpcChannel[] = [
   'shanhai.session.close',
   'shanhai.session.subscribe',
   'shanhai.session.unsubscribe',
+  // §C+.7 — 标题生成
+  'shanhai.session.title.generate',
   'shanhai.pool.status',
   'shanhai.permission.decide',
   'shanhai.permission.rules.list',

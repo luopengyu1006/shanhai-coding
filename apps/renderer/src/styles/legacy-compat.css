@@ -67,24 +67,39 @@
 }
 .session-list .title {
   display: block;
+  /* v1.83+ — 标题视觉权重抬升：
+   *   ① 字号 13px → 14px
+   *   ② 字重 500 → 600
+   *   ③ 颜色 ink → ink-strong（如不存在则回落 ink）；激活态保持朱砂
+   *   ④ letter-spacing 收紧 → 宋体下不做字间扩张
+   *   ⑤ 行高收紧到 1.3，与下方日期拉开层次 */
   font-family: var(--zh-font-serif);
-  font-size: 13px;
-  font-weight: 500;
-  color: var(--zh-ink);
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--zh-ink-strong, var(--zh-ink));
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  margin-bottom: 4px;
-  line-height: 1.4;
+  margin-bottom: 6px;
+  letter-spacing: 0.02em;
+  line-height: 1.3;
 }
 .session-list li[data-active="true"] .title {
   color: var(--zh-vermilion);
+  text-shadow: 0 0 8px var(--zh-vermilion-glow);
 }
 .session-list .updated {
+  /* v1.83+ — 日期弱化（保留可读、避开 serif）：
+   *   ① 字号 10px
+   *   ② ink-mute（三级文字色）：比主标题明显次要，但仍可读
+   *   ③ 用 sans-serif 而不是 serif：避免与宋体标题抢视觉权重
+   *   ④ 不加 letter-spacing、不加 tabular-nums */
+  display: block;
   font-size: 10px;
   color: var(--zh-ink-mute);
-  font-variant-numeric: tabular-nums;
-  letter-spacing: 0.04em;
+  font-family: var(--zh-font-sans);
+  letter-spacing: 0;
+  line-height: 1.2;
 }
 
 /* ── ChatMessage（帛书 / 印纸） ─────────────────────── */

@@ -39,6 +39,7 @@
 
   /* ── 素宣 · 文字 ───────────────────────────────────────────────── */
   --zh-ink: #ece4d2; /* 主要文字，米黄而非死白 */
+  --zh-ink-strong: #fffaeb; /* §C+.7：标题用更亮的「润白」 */
   --zh-ink-soft: #b6ad9a; /* 次要 */
   --zh-ink-mute: #7a7466; /* 三级 / 占位 */
   --zh-ink-dim: #3a352d; /* 弱边框 */
@@ -117,6 +118,7 @@
   --zh-bg-overlay: #e7dfcd;
   --zh-bg-inset: #ebe2cf;
   --zh-ink: #1f1c16;
+  --zh-ink-strong: #0f0d09; /* §C+.7：标题用更深的墨色 */
   --zh-ink-soft: #4a4742;
   --zh-ink-mute: #75716a;
   --zh-ink-dim: #c5bfb2;
