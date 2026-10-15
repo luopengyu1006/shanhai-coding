@@ -12,7 +12,13 @@ export type MockStep =
   | {
       kind: 'text';
       text: string;
-      usage?: { promptTokens?: number; completionTokens?: number; cachedPromptTokens?: number };
+      usage?: {
+        promptTokens?: number;
+        completionTokens?: number;
+        cachedPromptTokens?: number;
+        /** §Cost-fix：mock 也允许携带 costUsd，供 orchestrator 端 usage 断言使用 */
+        costUsd?: number;
+      };
     }
   | { kind: 'tool_calls'; calls: Array<{ id: string; name: string; args: unknown }>; text?: string }
   | { kind: 'malformed_args'; raw: string }

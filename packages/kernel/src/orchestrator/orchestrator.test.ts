@@ -514,9 +514,9 @@ describe('Orchestrator multi-turn LLM-tool message log (J-2 / ADR-0033 L2.1 / L2
               promptTokens: 100,
               completionTokens: 50,
               cachedPromptTokens: 25,
-              // biome-ignore lint/suspicious/noExplicitAny: MockProvider type 缺 costUsd；实际 chunk payload 里有
+              // §Cost-fix：MockStep.usage 已声明 costUsd（原先靠 as never 绕过）
               costUsd: 0.001234,
-            } as never,
+            },
           },
         ],
       },
@@ -1005,6 +1005,8 @@ describe('Orchestrator cacheControl (J-4 / ADR-0033 L2.7)', () => {
       systemPrefixStable?: boolean;
       messagesLen: number;
       stableSystemCount: number;
+      lastRole: string;
+      lastIsDynamic: boolean;
     } | null = null;
     const o = new Orchestrator({
       eventStore: store,
@@ -1020,6 +1022,7 @@ describe('Orchestrator cacheControl (J-4 / ADR-0033 L2.7)', () => {
             typeof m.content === 'string' &&
             !m.content.includes('# 会话状态'),
         ).length;
+        const last = req.messages[req.messages.length - 1];
         captured = {
           ...(req.cacheControl ? { breakpoints: req.cacheControl.breakpoints } : {}),
           ...(req.cacheControl?.systemPrefixStable !== undefined
@@ -1027,6 +1030,11 @@ describe('Orchestrator cacheControl (J-4 / ADR-0033 L2.7)', () => {
             : {}),
           messagesLen: req.messages.length,
           stableSystemCount,
+          lastRole: last?.role ?? '',
+          lastIsDynamic:
+            last?.role === 'system' &&
+            typeof last.content === 'string' &&
+            last.content.includes('# 会话状态'),
         };
         return p.chatStream(req);
       },
@@ -1045,6 +1053,8 @@ describe('Orchestrator cacheControl (J-4 / ADR-0033 L2.7)', () => {
       systemPrefixStable?: boolean;
       messagesLen: number;
       stableSystemCount: number;
+      lastRole: string;
+      lastIsDynamic: boolean;
     };
     expect(capturedNonNull.breakpoints).toBeDefined();
     // §Cache Prefix 改造：单断点策略，只有一个断点（在稳定 system 末尾）
@@ -1053,6 +1063,10 @@ describe('Orchestrator cacheControl (J-4 / ADR-0033 L2.7)', () => {
     expect(capturedNonNull.breakpoints?.[0]).toBe(capturedNonNull.stableSystemCount - 1);
     // 单断点 ≠ messages 末尾（旧逻辑会设在 messagesLen-1；新逻辑不再设此断点）
     expect(capturedNonNull.breakpoints?.[0]).not.toBe(capturedNonNull.messagesLen - 1);
+    // §Cache Prefix 改造 P0-4a：用户轮 → dynamic 段（system）排在 messages 最末，
+    //   user 消息在其之前，使下一轮可复用本轮 user 输入（前缀严格扩展）。
+    expect(capturedNonNull.lastRole).toBe('system');
+    expect(capturedNonNull.lastIsDynamic).toBe(true);
   });
 });
 

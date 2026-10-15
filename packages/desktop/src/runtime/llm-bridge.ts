@@ -65,8 +65,11 @@ export function selectDesktopProvider(): {
  * 修法：echo 也发 usage chunk，用启发式按 text.length / 4 估 token 数；
  *   cost 用固定单价（USD/1k tokens）—— 数字不真实但**非 0**，右栏就能动起来。
  *   设了 OPENAI_API_KEY 走真 LLM 后，这段代码路径完全不参与（用 OpenAiCompatibleProvider）。
+ *
+ * §P0-4a：export 供单测直接构造（当前环境若配了 apiKey，selectDesktopProvider
+ *   会返回真 provider，无法经它触达 echo 路径）。
  */
-function createEchoProvider(model: string): {
+export function createEchoProvider(model: string): {
   chatStream(req: LlmRequest): AsyncIterable<LlmStreamChunk>;
 } {
   // §Echo-usage-fix：启发式 token 估算（4 chars / token 是常见近似）。
@@ -78,10 +81,14 @@ function createEchoProvider(model: string): {
   return {
     chatStream(req: LlmRequest): AsyncIterable<LlmStreamChunk> {
       return (async function* (): AsyncIterable<LlmStreamChunk> {
-        const last = req.messages[req.messages.length - 1];
+        // §Cache Prefix 改造 P0-4a 配套：dynamic 段（Stage/工作记忆）现在排在
+        //   messages 最末（user 之后），不能再假设「最后一条就是用户输入」——
+        //   否则 echo 会把「Stage: xxx / 工作记忆」当成用户的话回显。
+        //   改为反向查找最后一条 role:'user' 的消息。
+        const lastUser = [...req.messages].reverse().find((m) => m.role === 'user');
         const userText =
-          last && typeof last === 'object' && 'content' in last
-            ? String((last as { content: unknown }).content ?? '')
+          lastUser && typeof lastUser === 'object' && 'content' in lastUser
+            ? String((lastUser as { content: unknown }).content ?? '')
             : '';
         const note =
           `[desktop-echo] model=${model}\n` +

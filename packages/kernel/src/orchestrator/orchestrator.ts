@@ -612,11 +612,8 @@ export class Orchestrator {
       : this.buildDefaultPromptInput(input, session, messageLog);
     const built = this.promptBuilder.build(promptInput);
     // §Cache Prefix 改造：把 system.* 段拆成稳定段 + 动态段。
-    //   稳定段（system.core / capabilities / project / memory / session_stable）
-    //   进入 cache 前缀；动态段（system.session_dynamic = 当前时间/预算/workingMemory）
-    //   必须排在 history 之后、user 之前，避免污染前段的 cache key。
-    //   最终 messages 顺序：
-    //     [稳定 system × N] [recent history] [动态 system × 1] [current user × 1]
+    //   稳定段（system.core / capabilities / project / session_stable / memory）
+    //   进入 cache 前缀；动态段（system.session_dynamic = Stage/工作记忆）不参与。
     const stableSystemMessages: LlmRequest['messages'] = built.sections
       .filter((s) => s.name.startsWith('system.') && s.name !== 'system.session_dynamic')
       .map((s) => ({ role: 'system' as const, content: s.text }));
@@ -625,15 +622,17 @@ export class Orchestrator {
     const historyMessages: LlmRequest['messages'] = messageLog
       ? this.toProviderLlmMessages(messageLog)
       : built.messages;
-    // §Cache Prefix 改造：分情况拼接 messages。
+    // §Cache Prefix 改造 P0-4a：分情况拼接 messages。
     //   情况 A（用户发了新消息）：messageLog 末尾是 user 角色 →
-    //     allMessages = [稳定 system × N] [recentHistory (不含末尾 user)] [dynamic system] [user]
-    //     稳定 system 段连续、单断点可覆盖，cache 命中稳定前缀。
+    //     allMessages = [稳定 system × N] [recentHistory (不含末尾 user)] [user] [dynamic system]
+    //     动态段移到最末（user 之后），使 messages 序列成为「稳定前缀 + 累积历史 + 每轮变的尾部」，
+    //     下一轮即可复用「本轮 user 输入」—— 前缀严格扩展，命中率最大化。
     //   情况 B（工具续轮 / 模型自续写）：messageLog 末尾是 tool / assistant 角色 →
     //     allMessages = [稳定 system × N] [完整 history]
-    //     不插入 dynamic system（避免污染消息末尾，破坏 OpenAI tool sequence valid）。
-    //   两种情况都不会让 dynamic system 插入到 history 的 tool 消息之后，
-    //   保证末尾 role 不被破坏（test 'second chat call ... last.role=tool' 依赖）。
+    //     不插入 dynamic system（保持末尾 role 为 tool/assistant，
+    //     维护 OpenAI 强制的不变量「tool 消息紧跟其触发的 assistant(tool_calls)」）。
+    //   两种情况下 dynamic 段都只会出现在「用户轮」的绝对末尾，
+    //   不会插进 assistant/tool 序列内部，因此不破坏 tool 配对。
     let allMessages: LlmRequest['messages'];
     const lastMsg = historyMessages[historyMessages.length - 1];
     const isUserTurn = lastMsg?.role === 'user';
@@ -641,10 +640,10 @@ export class Orchestrator {
       allMessages = [
         ...stableSystemMessages,
         ...historyMessages.slice(0, -1),
+        lastMsg,
         ...(dynamicSystemText !== undefined && dynamicSystemText.length > 0
           ? [{ role: 'system' as const, content: dynamicSystemText }]
           : []),
-        lastMsg,
       ];
     } else {
       // 工具续轮 / 模型自续写：保留完整 history，不插入 dynamic system

@@ -14,7 +14,7 @@
  */
 import { asSessionId, asRunId, type LlmRequest } from '@shanhai/contracts';
 import { describe, expect, it } from 'vitest';
-import { chatAdapter, selectDesktopProvider } from './llm-bridge.ts';
+import { chatAdapter, createEchoProvider, selectDesktopProvider } from './llm-bridge.ts';
 
 function makeReq(history: ReadonlyArray<{ role: 'user' | 'assistant'; content: string }>): LlmRequest {
   return {
@@ -98,3 +98,35 @@ async function collectUsage(
   }
   return null;
 }
+
+// §Cache Prefix 改造 P0-4a 回归：dynamic system 段（Stage/工作记忆）现排在
+//   messages 最末；echo 不能再假设「最后一条即用户输入」，否则会把
+//   「# 会话状态 / Stage: xxx」当成用户的话回显。
+describe('echo provider — 末尾消息提取（P0-4a 回归）', () => {
+  it('messages 末尾是 dynamic system 段时，回声内容仍取最后一条 user', async () => {
+    const echo = createEchoProvider('test-model');
+    const req: LlmRequest = {
+      role: 'executor',
+      messages: [
+        { role: 'system', content: '山海编码 system prompt' },
+        { role: 'user', content: '帮我看看 greeting 函数' },
+        // orchestrator P0-4a：动态段排在 messages 最末（user 之后）
+        { role: 'system', content: '# 会话状态\n- Stage: explore\n\n# 工作记忆\n(空)' },
+      ],
+      meta: {
+        sessionId: asSessionId('s_echo_order_test_0000000000000000000'),
+        runId: asRunId('r_echo_order'),
+        purpose: 'execute',
+        attempt: 1,
+      },
+    };
+    let text = '';
+    for await (const c of echo.chatStream(req)) {
+      if (c.type === 'text_delta') text += c.text;
+    }
+    // 回声内容是用户输入，而非末尾的动态段
+    expect(text).toContain('帮我看看 greeting 函数');
+    expect(text).not.toContain('# 会话状态');
+    expect(text).not.toContain('Stage: explore');
+  });
+});
