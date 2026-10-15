@@ -364,3 +364,188 @@ function assertMultiTurnRecorded(
   expect(lastAssistant).toBeDefined();
   expect(lastAssistant?.['tool_calls']).toBeDefined();
 }
+
+// §Usage-fallback：很多 OpenAI 兼容端（自建网关 / 转发代理 / 模型聚合层）不识别
+//   `stream_options: {include_usage: true}` 这个 OpenAI 扩展 —— 流全程不 push usage chunk。
+//   兜底：用累积的 text/reasoning 文本长度按 text.length / 4 估 token 数。
+describe('OpenAiCompatibleProvider §Usage-fallback', () => {
+  // 自定义 sse：只 yield text_delta + finish，**无 usage chunk** —— 模拟不兼容端
+  function sseNoUsage(text: string, finishReason = 'stop'): string {
+    return [
+      `data: {"id":"x","object":"chat.completion.chunk","created":0,"model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}`,
+      `data: {"id":"x","object":"chat.completion.chunk","created":0,"model":"m","choices":[{"index":0,"delta":{"content":${JSON.stringify(text)}},"finish_reason":null}]}`,
+      `data: {"id":"x","object":"chat.completion.chunk","created":0,"model":"m","choices":[{"index":0,"delta":{},"finish_reason":"${finishReason}"}]}`,
+      `data: [DONE]`,
+    ].join('\n\n');
+  }
+
+  it('endpoint 不发 usage chunk → finalize 阶段 fallback 出 usage chunk（估算非 0）', async () => {
+    const port = await findFreePort();
+    const server = createServer((_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.end(sseNoUsage('hi from server'));
+    });
+    await new Promise<void>((resolve) => server.listen(port, '127.0.0.1', () => resolve()));
+    const localBaseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+    const provider = makeProvider(localBaseUrl);
+    let usageChunk: { promptTokens: number; completionTokens: number } | null = null;
+    let textChunks = 0;
+    for await (const c of provider.chatStream({
+      role: 'executor',
+      messages: [{ role: 'user', content: 'hi' }],
+      meta: chatMeta(),
+    })) {
+      if (c.type === 'text_delta') textChunks += 1;
+      if (c.type === 'usage') {
+        usageChunk = {
+          promptTokens: c.usage.promptTokens,
+          completionTokens: c.usage.completionTokens,
+        };
+      }
+    }
+    await new Promise<void>((resolve, reject) =>
+      server.close((err) => (err ? reject(err) : resolve())),
+    );
+
+    // §Usage-fallback 关键断言：usage chunk 必须存在
+    expect(usageChunk).not.toBeNull();
+    // 文本 'hi from server' 共 14 chars → ceil(14/4) = 4 completion tokens
+    expect(usageChunk!.completionTokens).toBe(Math.ceil('hi from server'.length / 4));
+    // 文本 chunk 照常 yield
+    expect(textChunks).toBeGreaterThan(0);
+  });
+
+  it('endpoint 发真 usage chunk → fallback 不覆盖（真实数据优先）', async () => {
+    // 标准 sse（sseResponse 内已经含 finish，无 usage） —— 这里手写一个带 usage 的 sse
+    function sseWithUsage(text: string): string {
+      return [
+        `data: {"id":"x","object":"chat.completion.chunk","created":0,"model":"m","choices":[{"index":0,"delta":{"content":${JSON.stringify(text)}},"finish_reason":null}]}`,
+        `data: {"id":"x","object":"chat.completion.chunk","created":0,"model":"m","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":1523,"completion_tokens":246,"total_tokens":1769}}`,
+        `data: [DONE]`,
+      ].join('\n\n');
+    }
+    const port = await findFreePort();
+    const server = createServer((_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.end(sseWithUsage('hi'));
+    });
+    await new Promise<void>((resolve) => server.listen(port, '127.0.0.1', () => resolve()));
+    const localBaseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+    const provider = makeProvider(localBaseUrl);
+    let usageChunk: { promptTokens: number; completionTokens: number } | null = null;
+    for await (const c of provider.chatStream({
+      role: 'executor',
+      messages: [{ role: 'user', content: 'hi' }],
+      meta: chatMeta(),
+    })) {
+      if (c.type === 'usage') {
+        usageChunk = {
+          promptTokens: c.usage.promptTokens,
+          completionTokens: c.usage.completionTokens,
+        };
+      }
+    }
+    await new Promise<void>((resolve, reject) =>
+      server.close((err) => (err ? reject(err) : resolve())),
+    );
+
+    // §Usage-fallback 关键断言：真数字优先，不被估算覆盖
+    expect(usageChunk).not.toBeNull();
+    expect(usageChunk!.promptTokens).toBe(1523);
+    expect(usageChunk!.completionTokens).toBe(246);
+  });
+
+  it('DeepSeek 风格 payload（含 hit + miss + reasoning）→ 完整真实字段透传', async () => {
+    // DeepSeek-R1 payload：包含 hit + miss（不变量 hit+miss=total）+ reasoning_tokens
+    // §Usage-multi-source 端到端验证：从 provider 解析到 LlmUsage 完整透传
+    function sseDeepSeekR1(text: string): string {
+      return [
+        `data: {"id":"x","object":"chat.completion.chunk","created":0,"model":"deepseek-r1","choices":[{"index":0,"delta":{"content":${JSON.stringify(text)}},"finish_reason":null}]}`,
+        `data: {"id":"x","object":"chat.completion.chunk","created":0,"model":"deepseek-r1","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":1523,"completion_tokens":1000,"total_tokens":2523,"prompt_cache_hit_tokens":800,"prompt_cache_miss_tokens":723,"completion_tokens_details":{"reasoning_tokens":700}}}`,
+        `data: [DONE]`,
+      ].join('\n\n');
+    }
+    const port = await findFreePort();
+    const server = createServer((_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.end(sseDeepSeekR1('answer'));
+    });
+    await new Promise<void>((resolve) => server.listen(port, '127.0.0.1', () => resolve()));
+    const localBaseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+    const provider = makeProvider(localBaseUrl);
+    let usageChunk:
+      | {
+          promptTokens: number;
+          completionTokens: number;
+          cachedPromptTokens: number;
+          reasoningTokens: number | undefined;
+        }
+      | null = null;
+    for await (const c of provider.chatStream({
+      role: 'executor',
+      messages: [{ role: 'user', content: 'hi' }],
+      meta: chatMeta(),
+    })) {
+      if (c.type === 'usage') {
+        usageChunk = {
+          promptTokens: c.usage.promptTokens,
+          completionTokens: c.usage.completionTokens,
+          cachedPromptTokens: c.usage.cachedPromptTokens,
+          reasoningTokens: c.usage.reasoningTokens,
+        };
+      }
+    }
+    await new Promise<void>((resolve, reject) =>
+      server.close((err) => (err ? reject(err) : resolve())),
+    );
+
+    // §Reasoning-fix 关键断言：DeepSeek-R1 reasoning_tokens 真透传到 LlmUsage
+    expect(usageChunk).not.toBeNull();
+    expect(usageChunk!.promptTokens).toBe(1523);
+    expect(usageChunk!.completionTokens).toBe(1000);
+    expect(usageChunk!.cachedPromptTokens).toBe(800); // 平铺 hit 优先
+    expect(usageChunk!.reasoningTokens).toBe(700); // 推理 token 透传
+  });
+
+  it('MiniMax 风格 payload（OpenAI 嵌套 details）→ cached 从 details 拿', async () => {
+    function sseMinimax(text: string): string {
+      return [
+        `data: {"id":"x","object":"chat.completion.chunk","created":0,"model":"minimax-m3","choices":[{"index":0,"delta":{"content":${JSON.stringify(text)}},"finish_reason":null}]}`,
+        `data: {"id":"x","object":"chat.completion.chunk","created":0,"model":"minimax-m3","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":100,"completion_tokens":50,"total_tokens":150,"prompt_tokens_details":{"cached_tokens":30}}}`,
+        `data: [DONE]`,
+      ].join('\n\n');
+    }
+    const port = await findFreePort();
+    const server = createServer((_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.end(sseMinimax('hello'));
+    });
+    await new Promise<void>((resolve) => server.listen(port, '127.0.0.1', () => resolve()));
+    const localBaseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+    const provider = makeProvider(localBaseUrl);
+    let usageChunk: { promptTokens: number; cachedPromptTokens: number } | null = null;
+    for await (const c of provider.chatStream({
+      role: 'executor',
+      messages: [{ role: 'user', content: 'hi' }],
+      meta: chatMeta(),
+    })) {
+      if (c.type === 'usage') {
+        usageChunk = {
+          promptTokens: c.usage.promptTokens,
+          cachedPromptTokens: c.usage.cachedPromptTokens,
+        };
+      }
+    }
+    await new Promise<void>((resolve, reject) =>
+      server.close((err) => (err ? reject(err) : resolve())),
+    );
+
+    expect(usageChunk).not.toBeNull();
+    expect(usageChunk!.promptTokens).toBe(100);
+    expect(usageChunk!.cachedPromptTokens).toBe(30); // 从嵌套 details 拿
+  });
+});
