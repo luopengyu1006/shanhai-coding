@@ -2,6 +2,12 @@
 // dashboard/Dashboard.tsx
 // 阶段 A.4 抽取自 src/app/layout.tsx（原行 342-349,351-374）
 // 仅迁移组件本体；事件 / 状态由调用方通过 props 注入，便于单元测试。
+//
+// §Dashboard-cost-fix (v1.83+)：promptCost / completionCost / cachedCost 是 session 级
+//   token 累加（session-store.run.completed reducer 把 RunUsage.{prompt,completion,cached}Tokens
+//   累加进对应字段）。
+// §Dashboard-cost-remove (v1.83+)：按用户反馈去掉 totalCost（USD 金额）——
+//   token 累计已能表达"花了多少"，金额属于设置弹窗"用量"tab 的事。
 // ============================================================================
 
 import type { ReactNode } from 'react';
@@ -9,10 +15,12 @@ import type { ReactNode } from 'react';
 export interface DashboardProps {
   contextUsageRatio: number;
   cachedRatio: number;
+  /** 累计 prompt token 数（跨本 session 所有 run） */
   promptCost: number;
+  /** 累计 completion token 数 */
   completionCost: number;
+  /** 累计 cached token 数（命中部分） */
   cachedCost: number;
-  totalCost: number;
 }
 
 export function Dashboard({
@@ -21,7 +29,6 @@ export function Dashboard({
   promptCost,
   completionCost,
   cachedCost,
-  totalCost,
 }: DashboardProps): ReactNode {
   const usagePct = Math.max(0, Math.min(1, contextUsageRatio)) * 100;
   const usageState = usagePct >= 90 ? 'critical' : usagePct >= 70 ? 'warn' : 'ok';
@@ -59,24 +66,23 @@ export function Dashboard({
         </div>
       </div>
 
-      {/* ── 费用明细（计刻盘） ────────────────────────────────── */}
+      {/* ── 费用明细（去掉 USD 金额；token 累计仍展示） ─────────── */}
       <div className="dashboard-block">
         <div className="dashboard-block-head">
           <span className="dashboard-block-title">费用</span>
-          <span className="dashboard-block-meta accent">${totalCost.toFixed(4)}</span>
         </div>
         <ul className="dashboard-stat-list">
           <li className="dashboard-stat-row">
-            <span>提示</span>
-            <span className="dashboard-stat-val">${promptCost.toFixed(4)}</span>
+            <span>提示 tokens</span>
+            <span className="dashboard-stat-val">{promptCost.toLocaleString()}</span>
           </li>
           <li className="dashboard-stat-row">
-            <span>命中</span>
-            <span className="dashboard-stat-val jade">${cachedCost.toFixed(4)}</span>
+            <span>命中 tokens</span>
+            <span className="dashboard-stat-val jade">{cachedCost.toLocaleString()}</span>
           </li>
           <li className="dashboard-stat-row">
-            <span>补全</span>
-            <span className="dashboard-stat-val">${completionCost.toFixed(4)}</span>
+            <span>补全 tokens</span>
+            <span className="dashboard-stat-val">{completionCost.toLocaleString()}</span>
           </li>
         </ul>
       </div>

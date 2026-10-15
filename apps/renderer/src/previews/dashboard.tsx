@@ -10,7 +10,6 @@ export function DashboardPreview(): ReactNode {
         promptCost={0.83}
         completionCost={0.66}
         cachedCost={0.0}
-        totalCost={1.49}
       />
     </div>
   );

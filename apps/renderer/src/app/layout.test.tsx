@@ -146,13 +146,13 @@ describe('Renderer UI components', () => {
         promptCost={0.001}
         completionCost={0.002}
         cachedCost={0.0001}
-        totalCost={0.0031}
       />,
     );
     // §v1.82 重设计：命中率改「大字 + 单位 %」、费用明细改「提示/命中/补全」
+    // §Dashboard-cost-remove：去掉 USD 金额显示
     expect(html).toContain('60.0');
     expect(html).toContain('dashboard-stat-big');
-    expect(html).toContain('$0.0031');
+    // 不再断言 $0.0031 —— USD 金额已移除（用户反馈）
     expect(html).toContain('提示');
     expect(html).toContain('命中');
     expect(html).toContain('补全');
