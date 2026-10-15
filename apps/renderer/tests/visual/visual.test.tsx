@@ -18,7 +18,13 @@
  *   - HTML 快照对属性顺序、空白敏感；如出现 diff 需人工判断。
  *   - 这不是像素级回归，**不是** Playwright 的替代品。
  *     真正像素回归在 A.11.b（按需）通过 Playwright 完成。
+ *
+ * §v1.85 时区修正 — 视觉快照里包含时间相关渲染（chat-message 的 HH:MM、session-list
+ *   的 tooltip 等），而 formatTime 已改为按本地时区计算。为保证快照跨 CI 主机稳定，
+ *   在文件顶端固定 TZ=Asia/Shanghai（与产品目标用户群一致；如需切到其它 TZ 重新
+ *   生成快照：`UPDATE_SNAPSHOTS=1 TZ=... pnpm test:visual`）。
  */
+process.env['TZ'] = 'Asia/Shanghai';
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
@@ -98,7 +104,13 @@ const CASES: PreviewCase[] = [
     name: 'permission-dialog',
     Component: PermissionDialogPreview,
     // §v1.82 重设计：tier 印章 + decision 印文
-    mustContain: ['permission-dialog', 'permission-card', 'write_file', 'data-tier="write"', 'data-decision'],
+    mustContain: [
+      'permission-dialog',
+      'permission-card',
+      'write_file',
+      'data-tier="write"',
+      'data-decision',
+    ],
   },
   {
     name: 'yolo-panel',
@@ -154,7 +166,8 @@ const CASES: PreviewCase[] = [
     name: 'dashboard',
     Component: DashboardPreview,
     // §v1.82 重设计：进度条 + 命中率大字 + 费用明细
-    mustContain: ['dashboard', 'dashboard-progress', 'dashboard-stat-big', '$1.4900', '56.0'],
+    // §Dashboard-cost-remove：去掉 USD 金额显示 —— mustContain 不再断言 $1.4900
+    mustContain: ['dashboard', 'dashboard-progress', 'dashboard-stat-big', '56.0'],
   },
   {
     name: 'memory-panel',

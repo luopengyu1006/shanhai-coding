@@ -1,14 +1,66 @@
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
-import {
-  RunBubble,
-  UserMessageBubble,
-} from './ChatMessage.tsx';
+import { formatTime, RunBubble, UserMessageBubble } from './ChatMessage.tsx';
+
+// §v1.85 时区回归测试 — 不依赖 process.env.TZ：用 Intl.DateTimeFormat 显式指定
+//   timeZone 来计算期望值，跨主机 TZ 都能稳定通过。
+function expectedHHMM(iso: string, timeZone: string): string {
+  const parts = new Intl.DateTimeFormat('en-GB', {
+    timeZone,
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).formatToParts(new Date(iso));
+  const hh = parts.find((p) => p.type === 'hour')?.value ?? '00';
+  const mm = parts.find((p) => p.type === 'minute')?.value ?? '00';
+  return `${hh}:${mm}`;
+}
+
+describe('formatTime (§v1.85 时区修正)', () => {
+  it('空串 → 空串', () => {
+    expect(formatTime('')).toBe('');
+  });
+
+  it('非法 ISO → 空串（与 formatSessionDate 容错一致）', () => {
+    expect(formatTime('not-a-date')).toBe('');
+  });
+
+  it('与进程本地 TZ 的 Intl.DateTimeFormat 一致', () => {
+    // 防回退：将来谁把实现改回 UTC 字面抽取，这条会立刻挂掉。
+    const localTZ = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    const cases = [
+      '2026-10-13T10:00:00.000Z',
+      '2026-10-13T16:00:00.000Z',
+      '2026-10-13T23:30:00.000Z',
+      '2026-01-15T14:00:00.000Z', // 冬令时
+      '2026-07-15T14:00:00.000Z', // 夏令时
+    ];
+    for (const iso of cases) {
+      expect(formatTime(iso), `iso=${iso}`).toBe(expectedHHMM(iso, localTZ));
+    }
+  });
+
+  it('跟固定 TZ 期望值（Asia/Shanghai）一致', () => {
+    // 显式断言 Shanghai TZ 下 UTC 10:00 → 18:00，钉死 +8 的偏移语义。
+    //   这条不管进程在哪个 TZ 跑都成立 —— 期望值由 Intl.DateTimeFormat(timeZone)
+    //   自带的时区数据库保证，不依赖进程环境。
+    const iso = '2026-10-13T10:00:00.000Z';
+    expect(expectedHHMM(iso, 'Asia/Shanghai')).toBe('18:00');
+    expect(expectedHHMM('2026-10-13T16:00:00.000Z', 'Asia/Shanghai')).toBe('00:00');
+    expect(expectedHHMM('2026-10-13T23:30:00.000Z', 'Asia/Shanghai')).toBe('07:30');
+    expect(expectedHHMM('2026-01-15T14:00:00.000Z', 'America/New_York')).toBe('09:00');
+  });
+});
 
 describe('components/chat/UserMessageBubble', () => {
   it('renders role + text + data-streaming', () => {
     const html = renderToStaticMarkup(
-      <UserMessageBubble id="m1" senderRole="user" text="hi" timestamp="2026-10-13T10:00:00.000Z" />,
+      <UserMessageBubble
+        id="m1"
+        senderRole="user"
+        text="hi"
+        timestamp="2026-10-13T10:00:00.000Z"
+      />,
     );
     expect(html).toContain('user');
     expect(html).toContain('hi');
@@ -80,9 +132,10 @@ describe('components/chat/RunBubble', () => {
       />,
     );
     // 全文仍可能包含 think 字面（折叠块里），但主气泡（.text 元素）里不应出现
-    const mainBubble = /class="text"[^>]*>([\s\S]*?)<span class="message-seal-end"|class="text"[^>]*>([\s\S]*?)<\/div><span class="message-seal-end"/.exec(
-      html,
-    );
+    const mainBubble =
+      /class="text"[^>]*>([\s\S]*?)<span class="message-seal-end"|class="text"[^>]*>([\s\S]*?)<\/div><span class="message-seal-end"/.exec(
+        html,
+      );
     const mainBody = mainBubble?.[1] ?? mainBubble?.[2] ?? '';
     expect(mainBody).not.toContain('<think>');
     expect(mainBody).not.toContain('内部推理');

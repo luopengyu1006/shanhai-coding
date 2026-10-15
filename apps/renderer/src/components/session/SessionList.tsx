@@ -45,6 +45,19 @@ export function formatSessionDate(iso: string, now: Date = new Date()): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 }
 
+/**
+ * v1.85 时区修正：tooltip 里直接渲染原始 ISO 字面（如 `2026-10-13T10:00:00.000Z`）
+ *   对跨时区用户而言会被误读为本地时间。改为 `toLocaleString()`（按当前进程时区 +
+ *   locale 输出），与左侧 `formatSessionDate` 的本地化语义一致。
+ *   输入无效时返回空串，与 `formatSessionDate` 的容错保持一致。
+ */
+export function formatFullLocalDateTime(iso: string): string {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  return d.toLocaleString();
+}
+
 export function SessionList({
   sessions,
   activeSessionId,
@@ -105,7 +118,7 @@ export function SessionList({
               type="button"
               className="session-item"
               onClick={() => onSelect(s.id)}
-              title={`${s.title}${s.updatedAt ? ` · ${s.updatedAt}` : ''}`}
+              title={`${s.title}${s.updatedAt ? ` · ${formatFullLocalDateTime(s.updatedAt)}` : ''}`}
             >
               <span className="title">{s.title || '新会话'}</span>
               <span className="updated">{formatSessionDate(s.updatedAt)}</span>

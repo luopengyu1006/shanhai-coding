@@ -324,9 +324,18 @@ const STATUS_TOOL_LABEL: Record<RunToolCallLite['status'], string> = {
 
 // ─── utils ─────────────────────────────────────────────────────────────
 
-function formatTime(iso: string): string {
-  const match = iso.match(/T(\d{2}:\d{2})/);
-  return match ? (match[1] ?? '') : '';
+/**
+ * 把 ISO 时间戳渲染成「HH:mm」（按当前进程的本地时区）。
+ * 注意：原先用 `iso.match(/T(\d{2}:\d{2})/)` 直接抠 UTC 字面，导致跨时区用户看到的
+ *   时间与系统时钟差若干小时（§bugfix — v1.85 时区修正）。统一改成走 `new Date()`，
+ *   与 SessionList.formatSessionDate 行为一致。
+ */
+export function formatTime(iso: string): string {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  const pad = (n: number): string => n.toString().padStart(2, '0');
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
 function formatDuration(ms: number): string {
