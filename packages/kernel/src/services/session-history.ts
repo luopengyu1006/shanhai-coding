@@ -17,7 +17,8 @@
 //   鸭子类型依赖：SessionHistoryRepoLike / SessionHistoryEventStoreLike，调用方
 //   （bootstrapRuntime）注入真实 SessionRepository / EventStore。测试用 stub。
 
-import type { IsoTimestamp, SessionId } from '@shanhai/contracts';
+import { asMessageId, type IsoTimestamp, type SessionId } from '@shanhai/contracts';
+import { newUuidV7 } from '@shanhai/contracts';
 
 // ───── 公共类型 ────────────────────────────────────────────────────────────────
 
@@ -124,6 +125,17 @@ export interface SessionHistoryEventStoreLike {
     runId: string | null;
     at: IsoTimestamp;
   }>;
+  /**
+   * §P2-D-fix — 追加一条 session event。
+   *   用于 IPC 入口处把 user 文本落库（assistant 文本由 orchestrator 内部落）。
+   *   鸭子类型：对应 EventStore.append(sid, event, opts?)。
+   *   返回新事件的 seq。
+   */
+  append(
+    sessionId: SessionId,
+    event: unknown,
+    opts?: { eventId?: unknown; at?: IsoTimestamp },
+  ): number;
 }
 
 // ───── Service ────────────────────────────────────────────────────────────────
@@ -229,6 +241,49 @@ export class SessionHistoryService {
       }
     }
     return { events, lastSeq, meta };
+  }
+
+  /**
+   * §P2-D-fix — IPC 入口处落库 user 文本。
+   *   构造一条 `message.appended` 事件，role='user'，text 走 ContentPart。
+   *   assistant 文本由 orchestrator 内部自己落，本方法不动。
+   *
+   *   * text 为空 → no-op（不写空消息）
+   *   * eventStore 缺 append 形态 → 兜底 no-op（保留旧 IPC 行为，不报错）
+   *   * 返回新事件的 seq；no-op 时返回 0
+   *
+   *   鸭子依赖的 append 形态与 EventStore.append 对齐（见 SessionHistoryEventStoreLike.append）。
+   */
+  appendUserMessage(sessionId: SessionId, text: string, at: IsoTimestamp): number {
+    if (!text || text.length === 0) return 0;
+    const events = this.events as unknown as {
+      append?: (
+        sid: SessionId,
+        ev: unknown,
+        opts?: { eventId?: unknown; at?: IsoTimestamp },
+      ) => number;
+    };
+    if (typeof events.append !== 'function') return 0;
+    // Message 形态最小可用：仅 parts[0].text（与 orchestrator 写出对齐）。
+    //   tokens 简单估 1 字符 ≈ 0.28 token（与 assembleAssistantMessage 同口径）。
+    //   createdAt = 落库时间；meta 留空对象（renderer 不读历史 meta）。
+    const message = {
+      id: asMessageId(newUuidV7()),
+      role: 'user' as const,
+      parts: [{ type: 'text' as const, text }],
+      tokens: Math.ceil(text.length / 3.6),
+      createdAt: at,
+      compactionLevel: 0,
+      meta: {},
+    };
+    const event = {
+      type: 'message.appended' as const,
+      messageId: message.id,
+      runId: null,
+      message,
+      at,
+    };
+    return events.append(sessionId, event, { at });
   }
 
   /**

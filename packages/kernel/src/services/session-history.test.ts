@@ -57,6 +57,28 @@ class StubRepo {
     if (!found) throw new Error(`session not found: ${id}`);
     found.status = archived ? 'archived' : 'idle';
   }
+  // §P2-D — 给 deleteSessions 测试用：真实按 id 从 summaries 中删
+  deleteOne(id: SessionId): number {
+    const before = this.summaries.length;
+    this.summaries = this.summaries.filter((s) => s.id !== id);
+    return before - this.summaries.length;
+  }
+  deleteMany(opts: { ids?: readonly SessionId[]; includeArchived?: boolean } = {}): number {
+    if (opts.ids && opts.ids.length > 0) {
+      const set = new Set(opts.ids);
+      const before = this.summaries.length;
+      this.summaries = this.summaries.filter((s) => !set.has(s.id));
+      return before - this.summaries.length;
+    }
+    if (opts.includeArchived === true) {
+      const n = this.summaries.length;
+      this.summaries = [];
+      return n;
+    }
+    const before = this.summaries.length;
+    this.summaries = this.summaries.filter((s) => s.status !== 'archived');
+    return before - this.summaries.length;
+  }
   exportEventsJson(id: SessionId) {
     const found = this.summaries.find((s) => s.id === id);
     if (!found) throw new Error(`session not found: ${id}`);
@@ -80,11 +102,28 @@ class StubEvents {
     /** §P2-C：与 payloadText 对齐（脱壳后的对象），不过 scanForSearch 直接用 payloadText */
     payload?: unknown;
   }> = [];
+  /** §P2-D-fix — 测试 appendUserMessage 用：记录 append 调用 */
+  appendedEvents: Array<{ sessionId: SessionId; event: unknown; opts?: unknown }> = [];
+  append(
+    sessionId: SessionId,
+    event: unknown,
+    opts?: { eventId?: unknown; at?: IsoTimestamp },
+  ): number {
+    this.appendedEvents.push({ sessionId, event, opts });
+    return this.appendedEvents.length;
+  }
   scanForSearch(opts: { projectKey?: string; typePrefix?: string; limit?: number }) {
     let out = [...this.rows];
     if (opts.typePrefix) out = out.filter((r) => r.type.startsWith(opts.typePrefix ?? ''));
     if (opts.limit) out = out.slice(0, opts.limit);
     return out;
+  }
+  // §P2-D — 给 deleteSessions 测试用：按 id 列表清空 events
+  deleteManyForSessions(opts: { ids: readonly SessionId[] }) {
+    const set = new Set(opts.ids);
+    const before = this.rows.length;
+    this.rows = this.rows.filter((r) => !set.has(r.sessionId));
+    return before - this.rows.length;
   }
   /**
    * §P2-C — 模拟 EventStore.readEventsForSession。
@@ -305,6 +344,111 @@ describe('SessionHistoryService — search', () => {
     }));
     const r = svc.search({ query: 'match', maxResults: 5 });
     expect(r.hits).toHaveLength(5);
+  });
+});
+
+describe('SessionHistoryService — §P2-D-fix appendUserMessage', () => {
+  it('空文本 → no-op，不调 append', () => {
+    const { events } = setup();
+    const { svc } = setup();
+    void events;
+    const seq = svc.appendUserMessage(SID_A, '', ISO('2026-10-14T10:00:00.000Z'));
+    expect(seq).toBe(0);
+  });
+
+  it('非空文本 → 调 append 一次，event type/message.role/at/message.id 全部正确', () => {
+    const { svc, events } = setup();
+    const at = ISO('2026-10-14T10:00:00.000Z');
+    const seq = svc.appendUserMessage(SID_A, '你好', at);
+    expect(seq).toBe(1);
+    expect(events.appendedEvents).toHaveLength(1);
+    const call = events.appendedEvents[0]!;
+    expect(call.sessionId).toBe(SID_A);
+    const ev = call.event as {
+      type: string;
+      runId: string | null;
+      message: { role: string; parts: Array<{ type: string; text: string }> };
+      at: string;
+    };
+    expect(ev.type).toBe('message.appended');
+    expect(ev.runId).toBeNull();
+    expect(ev.message.role).toBe('user');
+    expect(ev.message.parts).toEqual([{ type: 'text', text: '你好' }]);
+    expect(ev.at).toBe(at);
+    expect(typeof (ev.message as unknown as { id?: string }).id).toBe('string');
+    expect((ev.message as unknown as { id: string }).id.length).toBeGreaterThan(0);
+  });
+});
+
+// ─── §P2-D — 删除会话（events + sessions 两表） ───────────────────────
+
+describe('SessionHistoryService — §P2-D deleteSessions', () => {
+  function seedTwo(repo: StubRepo, events: StubEvents) {
+    repo.summaries = [
+      {
+        id: SID_A,
+        title: 'a',
+        projectKey: 'p',
+        status: 'idle',
+        tags: [],
+        parentSessionId: null,
+        createdAt: ISO('2026-01-01T00:00:00.000Z'),
+        updatedAt: ISO('2026-01-01T00:00:00.000Z'),
+        lastEventSeq: 0,
+      },
+      {
+        id: SID_B,
+        title: 'b',
+        projectKey: 'p',
+        status: 'idle',
+        tags: [],
+        parentSessionId: null,
+        createdAt: ISO('2026-01-02T00:00:00.000Z'),
+        updatedAt: ISO('2026-01-02T00:00:00.000Z'),
+        lastEventSeq: 0,
+      },
+    ];
+    events.rows = [
+      { sessionId: SID_A, seq: 1, type: 'x', runId: null, at: ISO('2026-01-01T00:00:00.000Z'), payloadText: '' },
+      { sessionId: SID_B, seq: 1, type: 'x', runId: null, at: ISO('2026-01-02T00:00:00.000Z'), payloadText: '' },
+    ];
+  }
+
+  it('按 ids 删：sessions + events 一起清', () => {
+    const { svc, repo, events } = setup();
+    seedTwo(repo, events);
+    const deleted = svc.deleteSessions({ ids: [SID_A] });
+    expect(deleted).toBe(1);
+    expect(repo.summaries.map((s) => s.id)).toEqual([SID_B]);
+    expect(events.rows.map((e) => e.sessionId)).toEqual([SID_B]);
+  });
+
+  it('空 ids + 非 deleteAll → 0 changes，repo/events 都不动', () => {
+    const { svc, repo, events } = setup();
+    seedTwo(repo, events);
+    const deleted = svc.deleteSessions({ ids: [] });
+    expect(deleted).toBe(0);
+    expect(repo.summaries).toHaveLength(2);
+    expect(events.rows).toHaveLength(2);
+  });
+
+  it('deleteAll 默认排除 archived', () => {
+    const { svc, repo, events } = setup();
+    seedTwo(repo, events);
+    repo.summaries[0]!.status = 'archived';
+    const deleted = svc.deleteSessions({ deleteAll: true });
+    // list 默认排除 archived → targets 只含 SID_B → 删 SID_B；SID_A 保留
+    expect(deleted).toBe(1);
+    expect(repo.summaries.map((s) => s.id)).toEqual([SID_B]);
+  });
+
+  it('deleteAll + includeArchived:true → 全清', () => {
+    const { svc, repo, events } = setup();
+    seedTwo(repo, events);
+    repo.summaries[0]!.status = 'archived';
+    const deleted = svc.deleteSessions({ deleteAll: true, includeArchived: true });
+    expect(deleted).toBe(2);
+    expect(repo.summaries).toHaveLength(0);
   });
 });
 

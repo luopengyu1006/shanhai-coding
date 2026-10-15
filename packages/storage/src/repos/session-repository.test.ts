@@ -211,6 +211,82 @@ describe('SessionRepository — M5-09 history methods', () => {
     });
   });
 
+  describe('deleteOne / deleteMany — §P2-D', () => {
+    it('deleteOne: 真实 SQLite DELETE 生效（回归：绕过 normalizeParams 的 $id 绑定 bug）', () => {
+      const { db, repo } = setup();
+      try {
+        mkSession(repo, 's1');
+        mkSession(repo, 's2');
+        expect(repo.deleteOne(asSessionId('s1'))).toBe(1);
+        expect(repo.getById(asSessionId('s1'))).toBeNull();
+        // 别的行未受影响
+        expect(repo.getById(asSessionId('s2'))?.id).toBe('s2');
+        // 二次删 → 0 changes
+        expect(repo.deleteOne(asSessionId('s1'))).toBe(0);
+      } finally {
+        closeDb(db);
+      }
+    });
+
+    it('deleteMany({ids: [...]}): 真删指定 ids；事务原子', () => {
+      const { db, repo } = setup();
+      try {
+        mkSession(repo, 's1');
+        mkSession(repo, 's2');
+        mkSession(repo, 's3');
+        const n = repo.deleteMany({ ids: [asSessionId('s1'), asSessionId('s3')] });
+        expect(n).toBe(2);
+        expect(repo.getById(asSessionId('s1'))).toBeNull();
+        expect(repo.getById(asSessionId('s2'))?.id).toBe('s2');
+        expect(repo.getById(asSessionId('s3'))).toBeNull();
+      } finally {
+        closeDb(db);
+      }
+    });
+
+    it('deleteMany({ids: []}): 视为 0 changes，不抛错', () => {
+      const { db, repo } = setup();
+      try {
+        mkSession(repo, 's1');
+        const n = repo.deleteMany({ ids: [] });
+        expect(n).toBe(0);
+        expect(repo.getById(asSessionId('s1'))?.id).toBe('s1');
+      } finally {
+        closeDb(db);
+      }
+    });
+
+    it('deleteMany() 默认（无 ids / 无 includeArchived）: 只删非 archived', () => {
+      const { db, repo } = setup();
+      try {
+        mkSession(repo, 's1');
+        mkSession(repo, 's2');
+        repo.setArchived(asSessionId('s2'), true);
+        const n = repo.deleteMany({});
+        expect(n).toBe(1);
+        expect(repo.getById(asSessionId('s1'))).toBeNull();
+        expect(repo.getById(asSessionId('s2'))?.id).toBe('s2');
+      } finally {
+        closeDb(db);
+      }
+    });
+
+    it('deleteMany({includeArchived:true}): 全删（包括 archived）', () => {
+      const { db, repo } = setup();
+      try {
+        mkSession(repo, 's1');
+        mkSession(repo, 's2');
+        repo.setArchived(asSessionId('s2'), true);
+        const n = repo.deleteMany({ includeArchived: true });
+        expect(n).toBe(2);
+        expect(repo.getById(asSessionId('s1'))).toBeNull();
+        expect(repo.getById(asSessionId('s2'))).toBeNull();
+      } finally {
+        closeDb(db);
+      }
+    });
+  });
+
   describe('setActiveSkill — §34.4.1 L1.6 / ADR-0068（v1.76）', () => {
     it('写入 skill name → rowToSession 真读到非 null', () => {
       const { db, repo } = setup();

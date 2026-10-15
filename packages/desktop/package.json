@@ -17,6 +17,7 @@
     "dist": "electron-builder --publish never",
     "prebuild": "node ./scripts/prebuild.mjs",
     "prebuild:whitelist": "node ./scripts/sync-preload-whitelist.mjs",
+    "build:icon": "node ./scripts/build-icon.mjs",
     "test": "vitest run",
     "lint": "biome check ."
   },
@@ -33,7 +34,8 @@
   },
   "devDependencies": {
     "electron": "33.0.0",
-    "electron-builder": "^25.1.8"
+    "electron-builder": "^25.1.8",
+    "sharp": "^0.34.1"
   },
   "build": {
     "appId": "dev.shanhai.coding",

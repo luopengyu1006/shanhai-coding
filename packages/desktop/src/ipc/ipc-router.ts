@@ -25,6 +25,7 @@ import type {
   IpcEventEnvelope,
   IpcRequestEnvelope,
   IpcResponseEnvelope,
+  IsoTimestamp,
   McpAddParams,
   McpAddResult,
   McpConnection,
@@ -59,7 +60,7 @@ import type {
   UsageByModelResult,
   UsageByRoleResult,
 } from '@shanhai/contracts';
-import { IPC_WHITELIST } from '@shanhai/contracts';
+import { IPC_ROUTER_SKIPLIST, IPC_WHITELIST } from '@shanhai/contracts';
 import type { Guard } from '@shanhai/guard';
 import type { GlobalCostCap, RuntimePool, SessionHistoryService, TaskQueue } from '@shanhai/kernel';
 // §19 M4-04 / ADR-0062 — MCP 配置持久化（走 plugins 包 mcp-config）+ McpBridge 单例
@@ -320,7 +321,12 @@ export class IpcRouter {
       listener: (event: unknown, payload: unknown) => Promise<unknown> | unknown,
     ): void;
   }): void {
+    // §19 M5-08 v2 + v1.83+ 阶段 D：遍历白名单给每个 channel 挂统一 envelope 转发 handler。
+    //   但 IPC_ROUTER_SKIPLIST 里的 channel 不走 envelope（例：自定义标题栏的窗口控制是
+    //   BrowserWindow 直调），由 caller 单独 ipcMain.handle —— 跳过避免重复注册报错。
+    const skip = new Set<string>(IPC_ROUTER_SKIPLIST);
     for (const channel of IPC_WHITELIST) {
+      if (skip.has(channel)) continue;
       ipcMain.handle(channel, async (_event, payload) =>
         this.handleEnvelope(payload as IpcRequestEnvelope),
       );
@@ -819,17 +825,31 @@ export class IpcRouter {
     } catch (e) {
       return lockError(e, 'session.send');
     }
-    // v1.83 修复 §13 — orchestrator.start 内部把 user message 写到 SQLite event 表，
-    //   FK 约束要求 sessionId 必须先在 sessions 表里有行。
-    //   我们的修复：在调 orchestrator 之前，确保 sessions 表里有这行
-    //   （如果 IPC 路由之前没有正经的 session.create 调用过）。
+    // v1.83 修复 §13 — 兜底：确保 sessions 表里有这行（dev sid / mock fallback 路径）。
+    //   §P2-D-fix：user message 不再依赖 orchestrator.start 内部入库（之前的注释错了，
+    //   orchestrator 只在 assistant 出文本时 appendEvent；user 文本必须由 IPC 这一侧落库），
+    //   而是在本 handler 显式调 history.appendUserMessage，保证重启后历史回放能看到用户输入。
     try {
-        // 喂入一条不存在的 sessionId，让 orchestrator FK 不挂
         if (typeof text === 'string' && text.length > 0) {
-          // 兜底（仅 dev sid 路径；真实 sid 由真实 session.create 走）
           this.ensureSessionRow(sessionId, this.dataDir);
         }
       } catch (e) { /* 容忍 FK 检查失败 — fallback 到 E_NOT_READY */
+    }
+    // §P2-D-fix：把 user 文本作为 message.appended(role='user') 落库。
+    //   best-effort：append 失败也不阻塞 send（让用户先把消息发出去，避免锁死对话）。
+    if (
+      typeof text === 'string' &&
+      text.length > 0 &&
+      this.history &&
+      typeof this.history.appendUserMessage === 'function'
+    ) {
+      try {
+        this.history.appendUserMessage(sessionId, text, new Date().toISOString() as IsoTimestamp);
+      } catch (e) {
+        // 不阻塞 send：仅记日志
+        // eslint-disable-next-line no-console
+        console.warn(`[ipc] appendUserMessage failed for ${sessionId}:`, e);
+      }
     }
     // §Bug-fix：history 装配 —— 把 renderer 给出的「过去 turn」拼上「本条 user」作为完整 history。
     //   renderer 已把 user + 已完成 assistant run 按时间交错合并好（store.runsBySession 里的

@@ -362,7 +362,7 @@ describe('useShanhaiActions.onSelectSession（§P2-D：按需加载历史 events
                 payload: {
                   message: {
                     role: 'assistant',
-                    parts: [{ text: '回声（run 流不重放，丢弃）' }],
+                    parts: [{ type: 'text', text: '回声（run 流不重放，丢弃）' }],
                   },
                 },
               },
@@ -398,13 +398,17 @@ describe('useShanhaiActions.onSelectSession（§P2-D：按需加载历史 events
     // 等异步 resolve
     await new Promise((r) => setTimeout(r, 10));
     expect(historyLoadCalled).toBe(1);
+    // §P2-D-fix：user / system 消息进 messagesBySession；assistant 走 reduceEvent → runsBySession
     const messages = store.getState().messagesBySession['s_old' as SessionId];
     expect(messages).toBeDefined();
-    // §P2-D：user / system / assistant 三种 role 全进 messages
-    expect(messages?.map((m) => m.role)).toEqual(['user', 'assistant', 'system']);
+    expect(messages?.map((m) => m.role)).toEqual(['user', 'system']);
     expect(messages?.[0]?.text).toBe('第一句');
-    expect(messages?.[1]?.text).toBe('回声（run 流不重放，丢弃）');
-    expect(messages?.[2]?.text).toBe('系统提示');
+    expect(messages?.[1]?.text).toBe('系统提示');
+    // assistant 走 runsBySession：message.completed 投影后应该有 1 条 RunRecord
+    const runs = store.getState().runsBySession['s_old' as SessionId];
+    expect(runs).toBeDefined();
+    expect(runs).toHaveLength(1);
+    expect(runs?.[0]?.text).toBe('回声（run 流不重放，丢弃）');
   });
 
   it('已有 messages → 跳过重复加载', async () => {

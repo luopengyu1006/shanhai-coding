@@ -26,7 +26,7 @@
   display: flex;
   align-items: center;
   gap: var(--zh-s-4);
-  padding: 0 22px;
+  padding: 0 12px 0 22px;
   height: var(--zh-topbar-h, 56px);
   background: linear-gradient(180deg, var(--zh-bg-elevated), var(--zh-bg));
   border-bottom: 1px solid var(--zh-ink-dim);
@@ -35,6 +35,22 @@
     inset 0 1px 0 var(--zh-bronze-soft),
     inset 0 -1px 0 rgba(0, 0, 0, 0.5);
   flex-shrink: 0;
+  /* v1.83+ 阶段 D — 自定义标题栏：OS 标题栏已被 titleBarStyle:'hidden' 隐藏，
+   *   整条 brand bar 接管窗口拖拽热区；交互元素 button / input / select /
+   *   textarea / a / [role=button] 由下方 no-drag 子规则覆盖回 no-drag。
+   *   Windows / Linux：双击空白区 → 切换最大化（在 main.tsx onDoubleClick 里实现）。 */
+  -webkit-app-region: drag;
+  user-select: none;
+}
+
+.zh-topbar button,
+.zh-topbar input,
+.zh-topbar select,
+.zh-topbar textarea,
+.zh-topbar a,
+.zh-topbar [role="button"],
+.zh-topbar .zh-titlebar-controls {
+  -webkit-app-region: no-drag;
 }
 
 /* 顶部中央烛瞳辐射辉光 */
@@ -233,6 +249,92 @@
   border-color: rgba(226, 59, 43, 0.32);
   box-shadow: 0 0 8px rgba(226, 59, 43, 0.2);
 }
+
+/* ─── v1.83+ 阶段 D — 自定义标题栏窗口控制（min / max / close） ─────────
+ *   接管 OS 标题栏右侧的三个按钮；用朱砂-青玉-墨色 三段式 hover 区分语义。
+ *   关闭按钮 hover 朱砂红（与品牌强语义一致，呼应「烛瞳」）。 */
+.zh-titlebar-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 0;
+  margin-left: 8px;
+  padding: 0;
+  background: transparent;
+  border-radius: var(--zh-r-1);
+  flex-shrink: 0;
+  /* 与品牌条之间的铜金细线分隔（呼应「古器口沿」） */
+  position: relative;
+}
+
+.zh-titlebar-controls::before {
+  content: "";
+  position: absolute;
+  left: -8px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 1px;
+  height: 18px;
+  background: var(--zh-ink-dim);
+  pointer-events: none;
+}
+
+.zh-titlebar-control {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  margin: 0;
+  padding: 0;
+  background: transparent;
+  border: none;
+  border-radius: 3px;
+  color: var(--zh-ink-soft);
+  cursor: pointer;
+  transition:
+    background var(--zh-motion-fast) var(--zh-ease),
+    color var(--zh-motion-fast) var(--zh-ease);
+}
+
+.zh-titlebar-control:hover {
+  background: var(--zh-bg-overlay);
+  color: var(--zh-ink);
+}
+
+.zh-titlebar-control[data-control="close"]:hover {
+  background: radial-gradient(
+    120% 120% at 30% 20%,
+    var(--zh-vermilion-strong),
+    var(--zh-vermilion) 60%,
+    var(--zh-vermilion-deep)
+  );
+  color: #fff5e8;
+  text-shadow: 0 1px 0 rgba(0, 0, 0, 0.35);
+}
+
+.zh-titlebar-control:active {
+  background: var(--zh-bg-raised);
+}
+
+.zh-titlebar-control[data-control="close"]:active {
+  /* 按下保持朱砂色（与 hover 一致；不闪退） */
+  background: var(--zh-vermilion-deep);
+  color: #fff5e8;
+}
+
+.zh-titlebar-control:focus-visible {
+  outline: 1px solid var(--zh-bronze);
+  outline-offset: -2px;
+}
+
+.zh-titlebar-control svg {
+  display: block;
+  pointer-events: none;
+}
+
+/* macOS 上 OS 已自带三色圆点 → 隐藏自定义控制避免视觉冗余。
+ *   mac 上 titleBarStyle:'hidden' 会让红黄绿三色圆点仍出现在左上角（且随窗口移动），
+ *   但本组按钮在右侧——和原生圆点不冲突，所以仍可保留。保守起见先不区分。 */
 
 /* ─── 主区：三栏（响应 layout 数据属性动态调整） ──────────────────── */
 .zh-main {

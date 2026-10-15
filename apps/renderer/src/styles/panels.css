@@ -19,7 +19,9 @@
 
 .zh-session-item {
   position: relative;
-  padding: 12px 12px 12px 16px;
+  width: 100%;
+  min-width: 0;
+  padding: 12px 42px 12px 16px;
   border-radius: var(--zh-r-2);
   cursor: pointer;
   background: transparent;

@@ -2,7 +2,8 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ToolExecutionContext, ToolServices } from '@shanhai/contracts';
-import { asRunId, asSessionId, asToolCallId, runTool, sha256Hex } from '@shanhai/contracts';
+import { asRunId, asSessionId, asToolCallId, runTool } from '@shanhai/contracts';
+import { sha256Hex } from '@shanhai/contracts/utils/sha256';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   artifactListTool,

@@ -7,6 +7,18 @@
     ".": {
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
+    },
+    "./utils/sha256": {
+      "types": "./dist/utils/sha256.d.ts",
+      "default": "./dist/utils/sha256.js"
+    },
+    "./utils/uuid": {
+      "types": "./dist/utils/uuid.d.ts",
+      "default": "./dist/utils/uuid.js"
+    },
+    "./utils/json": {
+      "types": "./dist/utils/json.d.ts",
+      "default": "./dist/utils/json.js"
     }
   },
   "scripts": {

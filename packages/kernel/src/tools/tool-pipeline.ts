@@ -5,13 +5,13 @@ import {
   type PermissionDecision,
   type PermissionDetail,
   type SnapshotPort,
-  sha256Hex,
   type Tool,
   type ToolCallRecord,
   type ToolErrorCode,
   type ToolErrorPayload,
   type ToolExecutionContext,
 } from '@shanhai/contracts';
+import { sha256Hex } from '@shanhai/contracts/utils/sha256';
 
 // §11.5 的 SnapshotPort 唯一权威定义在 contracts；此处仅转发，避免双份定义漂移。
 export type { SnapshotPort };

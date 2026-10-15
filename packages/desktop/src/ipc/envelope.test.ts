@@ -9,7 +9,7 @@
  */
 
 import type { IpcRequestEnvelope, IpcResponseEnvelope } from '@shanhai/contracts';
-import { IPC_WHITELIST } from '@shanhai/contracts';
+import { IPC_ROUTER_SKIPLIST, IPC_WHITELIST } from '@shanhai/contracts';
 import { describe, expect, it, vi } from 'vitest';
 import { IpcRouter } from './ipc-router.ts';
 
@@ -87,11 +87,12 @@ describe('IpcRouter.handleEnvelope (B.1)', () => {
     expect(err.userMessage).toContain('shanhai.config.get');
   });
 
-  it('10 个占位 case 全部命中 E_NOT_IMPLEMENTED', async () => {
+  it('9 个占位 case 全部命中 E_NOT_IMPLEMENTED', async () => {
     const router = makeStubRouter();
+    // shanhai.session.create 在 v1.84+ §C+.6 已实装（依赖 sessionRepo；stub 没注入会
+    //   返 E_NOT_READY 而非 E_NOT_IMPLEMENTED），所以从占位列表里移除。
     const placeholders: ReadonlyArray<IpcRequestEnvelope['channel']> = [
       'shanhai.session.list',
-      'shanhai.session.create',
       'shanhai.permission.decide',
       'shanhai.question.answer',
       'shanhai.config.get',
@@ -124,8 +125,11 @@ describe('IpcRouter.handleEnvelope (B.1)', () => {
 });
 
 describe('IpcRouter.attachToIpcMain (B.5)', () => {
-  it('为 IPC_WHITELIST 内每个 channel 注册 handle', () => {
-    const router = makeStubRouter();
+  // v1.83+ 阶段 D：attachToIpcMain 会跳过 IPC_ROUTER_SKIPLIST（不归 Router 管），
+  //   其余 channel 仍照白名单注册。下面测试 helper：算出 attach 后真正注册的 channel 集合。
+  const routerRegisteredChannels = (
+    router: ReturnType<typeof makeStubRouter>,
+  ): Set<string> => {
     const handlers = new Map<string, (e: unknown, p: unknown) => Promise<unknown> | unknown>();
     const fakeIpcMain = {
       handle(channel: string, listener: (e: unknown, p: unknown) => Promise<unknown> | unknown) {
@@ -133,15 +137,30 @@ describe('IpcRouter.attachToIpcMain (B.5)', () => {
       },
     };
     router.attachToIpcMain(fakeIpcMain);
-    // 白名单内每个 channel 都有 handler
+    return new Set(handlers.keys());
+  };
+
+  it('为 IPC_WHITELIST 内每个 channel 注册 handle（除 IPC_ROUTER_SKIPLIST）', () => {
+    const router = makeStubRouter();
+    const skip = new Set<string>(IPC_ROUTER_SKIPLIST);
+    const registered = routerRegisteredChannels(router);
+    // 白名单内（除 skip）每个 channel 都注册了 handler
     for (const ch of IPC_WHITELIST) {
-      expect(handlers.has(ch), `expected handler for ${ch}`).toBe(true);
+      if (skip.has(ch)) {
+        // skip 列表内的 channel 不归 Router 管（caller 自行 ipcMain.handle），
+        //   attach 后 ipcMain.handle 不应有这个 channel。
+        expect(registered.has(ch), `skip-listed ${ch} should NOT be registered by Router`).toBe(
+          false,
+        );
+        continue;
+      }
+      expect(registered.has(ch), `expected handler for ${ch}`).toBe(true);
     }
-    // 注册数 = 白名单数
-    expect(handlers.size).toBe(IPC_WHITELIST.length);
+    // 注册数 = 白名单数 - skip 数
+    expect(registered.size).toBe(IPC_WHITELIST.length - skip.size);
   });
 
-  it('白名单内每条 channel 都在 Router 有 case（含 E_NOT_IMPLEMENTED 占位）', () => {
+  it('白名单内每条 channel 都在 Router 有 case（除 IPC_ROUTER_SKIPLIST）', () => {
     // 解析 Router source 中所有 case 'shanhai....' 字面量
     // ESM 安全：用 import.meta.dirname（node ≥20.11）→ fallback 到 process.cwd() + 相对路径
     // vitest 6 在 node ESM 下 __dirname 类型是 string|undefined，避开
@@ -159,7 +178,11 @@ describe('IpcRouter.attachToIpcMain (B.5)', () => {
       const ch = m[1];
       if (ch) found.add(ch);
     }
+    // v1.83+ 阶段 D：skip 列表里的 channel 不在 Router 的 switch case 里 —— 它们走
+    //   BrowserWindow 直调，不归 Router 管。
+    const skip = new Set<string>(IPC_ROUTER_SKIPLIST);
     for (const ch of IPC_WHITELIST) {
+      if (skip.has(ch)) continue;
       expect(found.has(ch), `Router missing case for ${ch}`).toBe(true);
     }
   });

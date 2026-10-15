@@ -26,11 +26,11 @@ import {
   err,
   ok,
   type Result,
-  sha256Hex,
   type Tool,
   ToolExecutionError,
   ToolValidationError,
 } from '@shanhai/contracts';
+import { sha256Hex } from '@shanhai/contracts/utils/sha256';
 import { makeManifest } from './manifest.ts';
 import { emptyMeta, mkToolError, withToolError } from './manifest.ts';
 

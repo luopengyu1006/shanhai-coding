@@ -130,6 +130,13 @@ const IPC_WHITELIST = Object.freeze([
   'shanhai.mcp.setEnabled',
   'shanhai.mcp.reconnect',
   'shanhai.mcp.tools',
+  // v1.83+ 阶段 D — 自定义标题栏：renderer 接管 OS 标题栏（titleBarStyle:'hidden'）
+  'shanhai.window.minimize',
+  'shanhai.window.unmaximize',
+  'shanhai.window.maximize',
+  'shanhai.window.toggleMaximize',
+  'shanhai.window.close',
+  'shanhai.window.isMaximized',
 ]);
 
 function assertWhitelisted(channel) {
@@ -176,6 +183,15 @@ try {
     return () => ipcRenderer.removeListener('shanhai.event', wrapped);
   }
 
+  // v1.83+ 阶段 D — 自定义标题栏：订阅窗口状态变化（maximize / unmaximize / fullscreen）
+  //   main 进程通过 webContents.send('shanhai.window.state', { isMaximized }) 推；
+  //   renderer 收到后切换 max 按钮图标 / 决定拖拽热区。
+  function onWindowState(handler) {
+    const wrapped = (_event, payload) => handler(payload);
+    ipcRenderer.on('shanhai.window.state', wrapped);
+    return () => ipcRenderer.removeListener('shanhai.window.state', wrapped);
+  }
+
   // 双名同体：subscribe 是历史名，onEvent 是 §C.1 renderer 契约名
   const subscribe = (handler) => onEventRaw(handler);
   const subscribeSession = (sessionId, handler) =>
@@ -188,6 +204,7 @@ try {
     subscribe,
     onEvent: onEventRaw,
     subscribeSession,
+    onWindowState,
     getWhitelistedChannels: () => IPC_WHITELIST,
   };
 
@@ -209,6 +226,7 @@ try {
       subscribe: noopUnsubscribe,
       onEvent: noopUnsubscribe,
       subscribeSession: noopUnsubscribe,
+      onWindowState: noopUnsubscribe,
       getWhitelistedChannels: () => [],
     });
   } catch (_e) {

@@ -17,7 +17,8 @@
  *   import 本模块，兑现「仅导出函数而不自执行」的契约。
  */
 
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { SessionId } from '@shanhai/contracts';
 import { createBuiltinSlashCommandRegistry, SkillsLoaderRuntime } from '@shanhai/plugins';
 import type { BrowserWindow, WebContents } from 'electron';
@@ -282,11 +283,21 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
 
   // 主窗口（先于 IpcRouter 创建；§B.3.c 装配需要 webContents 构造 sink）
   //   [DEV] center:true 让窗口强制居中主屏（避免多屏场景窗口被推到屏幕外）
+  //   titleBarStyle: 'hidden' 隐藏 OS 默认标题栏；renderer 接管整套楣头
+  //     （朱砂品牌条 + 自定义 min/max/close），与 §14.4 调色板完全统一。
+  //   icon: 走 @shanhai/desktop/resources/icons/icon.png（build:icon 生成的 1024x1024），
+  //     dev 模式启动即生效（Windows 任务栏 / Alt-Tab / 标题栏左上角小图）。
+  //   backgroundColor 设为玄夜（§14.4 / tokens.css --zh-bg），避免首屏白闪。
+  const windowIcon = await resolveWindowIcon(import.meta.url);
   const window = new BrowserWindowCtor({
     width: 1280,
     height: 800,
     show: false,
     center: true,
+    title: '山海烛龙 · shanhai-coding',
+    backgroundColor: '#0b0c10',
+    titleBarStyle: 'hidden',
+    ...(windowIcon ? { icon: windowIcon } : {}),
     webPreferences: {
       ...SECURITY_PRESET_WEB_PREFERENCES,
       preload: opts.preloadEntry,
@@ -297,6 +308,46 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
     window.focus();
   });
   // 注：window.on('closed') 必须在 ipc 创建后再挂（依赖 ipc 句柄）—— 见下方
+
+  // v1.83+ 阶段 D — 自定义标题栏：renderer 接管 OS 标题栏（titleBarStyle:'hidden'），
+  //   这里挂一组 ipcMain.handle 让 renderer 通过 shanhai.window.* 通道控制窗口。
+  //   不走 IpcRouter：这些操作不参与 envelope envelope / runtime 业务流，
+  //   是 BrowserWindow 直接调用，回包结构简单（boolean / undefined）。
+  //   ipcMain 已在 startDesktop 顶部 await import('electron') 解构出来（line 70）。
+  ipcMain.handle('shanhai.window.minimize', () => {
+    window.minimize();
+  });
+  ipcMain.handle('shanhai.window.unmaximize', () => {
+    if (window.isMaximized()) window.unmaximize();
+  });
+  ipcMain.handle('shanhai.window.maximize', () => {
+    if (!window.isMaximized()) window.maximize();
+  });
+  ipcMain.handle('shanhai.window.toggleMaximize', () => {
+    if (window.isMaximized()) window.unmaximize();
+    else window.maximize();
+  });
+  ipcMain.handle('shanhai.window.close', () => {
+    window.close();
+  });
+  ipcMain.handle('shanhai.window.isMaximized', () => window.isMaximized());
+
+  // v1.83+ 阶段 D — 自定义标题栏：把窗口 maximize / unmaximize / enter-full-screen
+  //   状态变化推到 renderer（用于切换 max 按钮图标 + 决定拖拽热区）。
+  //   用独立的 'shanhai.window.state' 通道（与 'shanhai.event' 业务流分开），
+  //   payload 是 { isMaximized: boolean }。renderer 通过 ipcRenderer.on 订阅。
+  const pushWindowState = (): void => {
+    if (window.isDestroyed()) return;
+    try {
+      window.webContents.send('shanhai.window.state', { isMaximized: window.isMaximized() });
+    } catch {
+      /* swallow — 关闭路径上可能 webContents 已 unavailable */
+    }
+  };
+  window.on('maximize', pushWindowState);
+  window.on('unmaximize', pushWindowState);
+  window.on('enter-full-screen', pushWindowState);
+  window.on('leave-full-screen', pushWindowState);
 
   // §B.3.c：用 webContents 装一个真 sink（替代原 console-like 占位）。
   //   链路：runtime 事件 → IpcRouter.route → this.sink.send → webContents.send('shanhai.event', env)。
@@ -380,6 +431,35 @@ export const IS_ELECTRON_ENTRY =
   typeof process.versions === 'object' &&
   Boolean(process.versions['electron']);
 
+/**
+ * v1.83+ 阶段 D — 解析 BrowserWindow 图标路径。
+ *
+ *   从 import.meta.url（main.ts 编译产物的物理位置）出发：
+ *     - dev:   packages/desktop/dist/main/main.js  → ../../../resources/icons
+ *     - prod:  app.asar/dist/main/main.js         → ../../../resources/icons（同样成立）
+ *
+ *   候选顺序：先 png 后 ico；命中任一即返回，未命中则返回 undefined（BrowserWindow 走默认 Electron 图标）。
+ *   抛错路径（权限拒绝 / asar 损坏）一律吞掉，与 desktop 启动期不强依赖资源的契约一致。
+ */
+async function resolveWindowIcon(metaUrl: string): Promise<string | undefined> {
+  const hereDir = dirname(fileURLToPath(metaUrl));
+  const candidates = [
+    join(hereDir, '..', '..', 'resources', 'icons', 'icon.png'),
+    join(hereDir, '..', '..', 'resources', 'icons', 'icon.ico'),
+    join(hereDir, '..', 'resources', 'icons', 'icon.png'),
+    join(hereDir, '..', 'resources', 'icons', 'icon.ico'),
+  ];
+  const fs = await import('node:fs');
+  for (const candidate of candidates) {
+    try {
+      if (fs.existsSync(candidate)) return candidate;
+    } catch {
+      /* swallow */
+    }
+  }
+  return undefined;
+}
+
 export async function bootstrapElectronEntry(): Promise<void> {
   if (!IS_ELECTRON_ENTRY) return;
   // 已确认运行在 Electron 主进程内，此时动态 import 才能取到真实 app 绑定
@@ -391,8 +471,7 @@ export async function bootstrapElectronEntry(): Promise<void> {
   //   · SHANHAI_RENDERER_URL（最高优，含 scheme）→ SHANHAI_RENDERER_PORT → 默认 5173
   const explicitUrl = process.env['SHANHAI_RENDERER_URL'];
   const explicitPort = Number.parseInt(process.env['SHANHAI_RENDERER_PORT'] ?? '', 10);
-  const port =
-    Number.isFinite(explicitPort) && explicitPort > 0 ? explicitPort : 5173;
+  const port = Number.isFinite(explicitPort) && explicitPort > 0 ? explicitPort : 5173;
   const rendererEntry = explicitUrl ?? `http://127.0.0.1:${port}`;
   const preloadEntry = process.env['SHANHAI_PRELOAD_ENTRY'] ?? join(process.cwd(), 'preload.js');
 

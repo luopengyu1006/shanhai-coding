@@ -15,7 +15,7 @@ import {
 } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { CheckpointId, CheckpointReason, SnapshotPort } from '@shanhai/contracts';
-import { sha256Hex } from '@shanhai/contracts';
+import { sha256Hex } from '@shanhai/contracts/utils/sha256';
 
 export interface FileBackupSnapshotOptions {
   dataDir: string;

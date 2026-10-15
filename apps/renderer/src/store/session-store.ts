@@ -36,9 +36,8 @@ import type { RunStatus } from '@shanhai/contracts';
 
 /**
  * §C.2：单条消息条目。
- *   之前 v1.83 仅放 user / system；§P2-D 起把 assistant 也投影进来
- *   （用于历史 session 按需加载 — 让中栏恢复出原文对话）。
- *   run 折叠样式（assistant run 聚合）作为后续 PR 的增强项，不阻挡这条主路径。
+ *   v1.83+ 仅放 user / system；assistant 一律走 runsBySession（reduceEvent 投影 + RunBubble 渲染），
+ *   与实时对话使用同一套 reducer，markdown / think-tag 折叠 / 工具链全一致。
  */
 export interface StoreMessage {
   id: string;

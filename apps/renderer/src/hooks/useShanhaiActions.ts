@@ -18,7 +18,8 @@
  *   - 本地合成 user/assistant 消息
  *   - 600ms 后模拟一个简短回声，让 dev 能看到完整流程
  */
-import type { IsoTimestamp, SessionId } from '@shanhai/contracts';
+import type { AgentEvent, IsoTimestamp, RunId, SessionId } from '@shanhai/contracts';
+import { asRunId, asMessageId, asToolCallId, EMPTY_RUN_USAGE } from '@shanhai/contracts';
 import { useCallback, useMemo, useRef } from 'react';
 import type { ShanhaiApi } from '../ipc/bridge.ts';
 import { getLastActiveSessionId, setLastActiveSessionId } from '../lib/draft.ts';
@@ -713,20 +714,47 @@ async function loadAndSeedSession(
     meta: { title: string; createdAt: string; updatedAt: string } | null;
   };
   const sid = sessionId as SessionId;
-  // §P2-D：user / system / assistant 三种 role 全投影（之前裁掉 assistant 是为了 run 折叠；
-  //   现在优先把对话原文加载回来，run 折叠样式后续再补）。
-  const messages: StoreMessage[] = [];
+  // §P2-D-fix：历史回放分两路写 store：
+  //   - user / system 消息 → messagesBySession（UserMessageBubble 渲染）
+  //   - assistant run 链路（run.started / message.appended{role:assistant} /
+  //     tool.call.* / run.completed）→ 投影成 AgentEvent 后 dispatch
+  //     `{type:'event'}`，让 reduceEvent 重建 runsBySession（RunBubble 渲染，
+  //     自动套 splitThinkTags / Markdown / 折叠工具链）。
+  //   之前把 assistant 文本直接塞 messagesBySession 会丢格式（裸 <think>
+  //   文本），现在统一走实时对话同一套 reducer，渲染与对话一致。
+  const userMessages: StoreMessage[] = [];
+  const agentEvents: AgentEvent[] = [];
+  let fallbackRunId: RunId | null = null;
   for (const ev of r.events) {
-    const text = extractMessageText(ev);
-    if (!text) continue;
-    const role = extractMessageRole(ev);
-    if (role !== 'user' && role !== 'system' && role !== 'assistant') continue;
-    messages.push({
-      id: `${role}-hist-${ev.seq}-${sid}`,
-      role,
-      text,
-      timestamp: ev.at,
-    });
+    if (ev.type === 'message.appended') {
+      const role = extractMessageRole(ev);
+      if (role === 'user' || role === 'system') {
+        const text = extractMessageText(ev);
+        if (text.length > 0) {
+          userMessages.push({
+            id: `${role}-hist-${ev.seq}-${sid}`,
+            role,
+            text,
+            timestamp: ev.at,
+          });
+        }
+      } else if (role === 'assistant') {
+        // 旧会话没有 run 流（assistant message.appended 落在 ealier §P2-D 之前的代码），
+        //   没有对应 runId 的，给一个稳定合成 runId 让 reducer 接受它。
+        //   runId 用「r-hist-{ev.seq}」保持唯一、可重放稳定。
+        const proj = projectAssistantMessageEvent(ev, fallbackRunId);
+        if (proj) {
+          agentEvents.push(proj.event);
+          if (proj.runId && fallbackRunId === null) {
+            fallbackRunId = proj.runId;
+          }
+        }
+      }
+      continue;
+    }
+    // 非 message 事件：尝试投影成等价 AgentEvent
+    const proj = projectSessionEventToAgentEvent(ev);
+    if (proj) agentEvents.push(proj);
   }
   // 顺便把 meta.title 写回 store.sessions 里对应 sid（如果 title 是空）
   if (r.meta && store) {
@@ -739,13 +767,41 @@ async function loadAndSeedSession(
       });
     }
   }
-  if (messages.length > 0 && store) {
+  if (!store) return;
+  // ① 投影 runs（assistant + run/tool/...) — 一条 dispatch 把所有 event 串进 reduceEvent
+  if (agentEvents.length > 0) {
+    // 确保 history 模式下不显 busy（避免 UI 转圈）
+    const cur0 = store.getState();
+    if (cur0.busy) {
+      store.dispatch({ type: 'setActive', sessionId: sid });
+    }
+    for (const e of agentEvents) {
+      store.dispatch({ type: 'event', sessionId: sid, event: e });
+    }
+    // 历史回放完成：清掉 busy（reduceEvent.run.completed 会清，但保险起见显式兜底）
+    const cur1 = store.getState();
+    if (cur1.busy) {
+      // 触发一次 run.completed 让 busy 落 false（reducer 在 runId 不匹配时 no-op，safe）
+      store.dispatch({
+        type: 'event',
+        sessionId: sid,
+        event: {
+          kind: 'run.completed',
+          runId: '__zh_history_seal__' as RunId,
+          status: 'completed' as never,
+          usage: EMPTY_RUN_USAGE,
+        },
+      });
+    }
+  }
+  // ② 投影 messages（user / system）
+  if (userMessages.length > 0) {
     const cur = store.getState();
     store.dispatch({
       type: 'seed',
       messagesBySession: {
         ...cur.messagesBySession,
-        [sid]: messages,
+        [sid]: userMessages,
       },
     });
   }
@@ -776,5 +832,147 @@ function extractMessageRole(ev: HistoryEventLite): 'user' | 'system' | 'assistan
   } | null;
   const role = p?.message?.role;
   if (role === 'user' || role === 'system' || role === 'assistant') return role;
+  return null;
+}
+
+// §P2-D-fix：把 assistant 的 message.appended（带 runId）投影成 message.completed AgentEvent。
+//   没 runId 时用合成的 'r-hist-{seq}' 作为兜底 runId，让 reducer 能放进 runsBySession。
+function projectAssistantMessageEvent(
+  ev: HistoryEventLite,
+  _fallbackRunId: RunId | null,
+): { event: AgentEvent; runId: RunId } | null {
+  if (ev.type !== 'message.appended') return null;
+  const p = ev.payload as
+    | {
+        message?: {
+          id?: string;
+          role?: string;
+          parts?: Array<{ type?: string; text?: string; id?: string; name?: string; input?: unknown }>;
+          tokens?: number;
+          createdAt?: string;
+        };
+        runId?: string | null;
+      }
+    | null;
+  const msg = p?.message;
+  if (!msg) return null;
+  const runId = (p?.runId ?? ev.runId) as string | null | undefined;
+  const rid: RunId = runId ? asRunId(runId) : asRunId(`r-hist-${ev.seq}`);
+  const mid = (msg.id ?? `m-hist-${ev.seq}`) as ReturnType<typeof asMessageId>;
+  const parts = Array.isArray(msg.parts) ? msg.parts : [];
+  const text = parts
+    .filter((pt) => pt.type === 'text' && typeof pt.text === 'string')
+    .map((pt) => pt.text ?? '')
+    .join('');
+  const event: AgentEvent = {
+    kind: 'message.completed',
+    runId: rid,
+    message: {
+      id: mid,
+      role: 'assistant',
+      parts: parts.map((pt) => {
+        if (pt.type === 'text') return { type: 'text', text: pt.text ?? '' };
+        if (pt.type === 'reasoning') return { type: 'reasoning', text: pt.text ?? '' };
+        if (pt.type === 'tool_use')
+          return { type: 'tool_use', id: asToolCallId(pt.id ?? ''), name: pt.name ?? '', input: pt.input };
+        if (pt.type === 'tool_result') {
+          return {
+            type: 'tool_result',
+            toolCallId: asToolCallId((pt as { toolCallId?: string }).toolCallId ?? ''),
+            content: { kind: 'inline', text: typeof (pt as { text?: string }).text === 'string' ? (pt as { text?: string }).text ?? '' : '' },
+            isError: Boolean((pt as { isError?: boolean }).isError),
+          };
+        }
+        return { type: 'text', text: '' };
+      }),
+      tokens: (msg.tokens ?? Math.ceil(text.length / 3.6)) as never,
+      createdAt: (msg.createdAt ?? ev.at) as IsoTimestamp,
+      compactionLevel: 0 as never,
+      meta: {},
+    },
+  };
+  // 兜底用 text 单 delta 也喂一条，让 reduceEvent 把 text 字段填进去（message.completed 已经会覆盖 text，
+  //   但若 message.completed 的 parts 全是空，仍会走 cur.text 兜底，所以 OK）。
+  return { event, runId: rid };
+}
+
+// §P2-D-fix：把非 message 的 SessionEvent 投影成等价 AgentEvent。
+//   - run.started / run.completed / run.interrupted → 透传（注意：run.completed 需要 at）
+//   - tool.call.requested → tool.call.started
+//   - tool.call.completed → 透传
+//   - 其它事件 no-op（reducer 收到也不认，没关系）
+function projectSessionEventToAgentEvent(
+  ev: HistoryEventLite,
+): AgentEvent | null {
+  if (ev.type === 'run.started') {
+    const p = ev.payload as { runId?: string; at?: string } | null;
+    const rid = (p?.runId ?? ev.runId) as string | null | undefined;
+    if (!rid) return null;
+    return {
+      kind: 'run.started',
+      runId: asRunId(rid),
+      at: (p?.at ?? ev.at) as IsoTimestamp,
+    };
+  }
+  if (ev.type === 'run.completed' || ev.type === 'run.interrupted') {
+    const p = ev.payload as { runId?: string; status?: string; at?: string } | null;
+    const rid = (p?.runId ?? ev.runId) as string | null | undefined;
+    if (!rid) return null;
+    // RunStatus 实际枚举：completed | failed | interrupted | budget_exceeded | awaiting_user
+    //   'aborted' / 未知值都收敛为 'interrupted'，最贴近语义。
+    const status: 'completed' | 'failed' | 'interrupted' =
+      p?.status === 'failed'
+        ? 'failed'
+        : p?.status === 'completed'
+          ? 'completed'
+          : 'interrupted';
+    return {
+      kind: 'run.completed',
+      runId: asRunId(rid),
+      status,
+      usage: EMPTY_RUN_USAGE,
+    };
+  }
+  if (ev.type === 'tool.call.requested') {
+    const p = ev.payload as
+      | { toolCallId?: string; runId?: string; name?: string; input?: unknown; tier?: string }
+      | null;
+    if (!p?.toolCallId || !p.runId) return null;
+    return {
+      kind: 'tool.call.started',
+      runId: asRunId(p.runId),
+      toolCallId: asToolCallId(p.toolCallId),
+      name: p.name ?? '',
+      args: p.input,
+      tier: p.tier ?? 'normal',
+    };
+  }
+  if (ev.type === 'tool.call.completed') {
+    const p = ev.payload as
+      | {
+          toolCallId?: string;
+          runId?: string | null;
+          result?: { kind?: string; text?: string; preview?: string };
+          isError?: boolean;
+          durationMs?: number;
+        }
+      | null;
+    if (!p?.toolCallId) return null;
+    // 缺 runId 的 tool.call.completed 跳过（reducer 没法定位 run）
+    if (!p.runId) return null;
+    const resultKind = p.result?.kind === 'externalized' ? 'externalized' : 'inline';
+    const event: AgentEvent = {
+      kind: 'tool.call.completed',
+      runId: asRunId(p.runId),
+      toolCallId: asToolCallId(p.toolCallId),
+      isError: p.isError === true,
+      durationMs: typeof p.durationMs === 'number' ? p.durationMs : 0,
+      result:
+        resultKind === 'inline'
+          ? { kind: 'inline', text: p.result?.text ?? '' }
+          : { kind: 'externalized', artifactId: '', summary: '', preview: p.result?.preview ?? '', totalBytes: 0 },
+    };
+    return event;
+  }
   return null;
 }

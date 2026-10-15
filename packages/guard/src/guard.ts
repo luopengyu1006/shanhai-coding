@@ -8,7 +8,8 @@ import type {
   PermissionTier,
   YoloConfirmation,
 } from '@shanhai/contracts';
-import { canonicalStringify, sha256Hex } from '@shanhai/contracts';
+import { canonicalStringify } from '@shanhai/contracts';
+import { sha256Hex } from '@shanhai/contracts/utils/sha256';
 
 export interface GuardState {
   rules: PermissionRule[];

@@ -6,7 +6,7 @@
 
 import { existsSync, readdirSync, readFileSync, statSync, watch } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
-import { sha256Hex } from '@shanhai/contracts';
+import { sha256Hex } from '@shanhai/contracts/utils/sha256';
 import type { ParsedSymbol } from '../tree-sitter/parser.ts';
 import { detectLanguage, extractSymbols, RegexBackend } from '../tree-sitter/parser.ts';
 

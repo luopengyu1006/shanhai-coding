@@ -36,6 +36,12 @@ export interface ShanhaiApi {
    *   返 unsub 函数；store 在 unmount 时调。
    */
   onEvent: (listener: (env: IpcEventEnvelope) => void) => () => void;
+  /**
+   * v1.83+ 阶段 D — 自定义标题栏：订阅窗口状态变化（maximize / unmaximize / fullscreen）。
+   *   payload 是 { isMaximized: boolean }；返回 unsub。
+   *   preload 端 ipcRenderer.on('shanhai.window.state', listener)。
+   */
+  onWindowState?: (handler: (payload: { isMaximized: boolean }) => void) => () => void;
 }
 
 export interface ShanhaiApiWindow {
@@ -102,6 +108,7 @@ export function createStubBridge(): ShanhaiApi & {
   });
   const invocations: Array<{ channel: IpcChannel; params: unknown; requestId: string }> = [];
   const eventListeners = new Set<(env: IpcEventEnvelope) => void>();
+  const windowStateListeners = new Set<(payload: { isMaximized: boolean }) => void>();
   return {
     invocations,
     setInvokeHandler(fn) {
@@ -124,5 +131,22 @@ export function createStubBridge(): ShanhaiApi & {
       eventListeners.add(listener);
       return () => eventListeners.delete(listener);
     },
+    onWindowState(handler) {
+      windowStateListeners.add(handler);
+      return () => {
+        windowStateListeners.delete(handler);
+      };
+    },
+    // §P2-AUTO 测试用：手动派发一次窗口状态变化
+    __emitWindowState(payload) {
+      for (const l of windowStateListeners) l(payload);
+    },
+  } as ShanhaiApi & {
+    setInvokeHandler: (
+      fn: (channel: IpcChannel, params: unknown, requestId: string) => Promise<IpcResponseEnvelope>,
+    ) => void;
+    emitEvent: (sessionId: SessionId, event: RendererEvent) => void;
+    invocations: Array<{ channel: IpcChannel; params: unknown; requestId: string }>;
+    __emitWindowState: (payload: { isMaximized: boolean }) => void;
   };
 }

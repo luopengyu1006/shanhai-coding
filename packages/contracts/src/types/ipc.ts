@@ -155,7 +155,17 @@ export type IpcChannel =
   | 'shanhai.mcp.remove'
   | 'shanhai.mcp.setEnabled'
   | 'shanhai.mcp.reconnect'
-  | 'shanhai.mcp.tools';
+  | 'shanhai.mcp.tools'
+  // v1.83+ 阶段 D — 自定义标题栏：renderer 接管整套 OS 标题栏（titleBarStyle:'hidden'），
+  //   通过专用 IPC channel 操作 BrowserWindow（min / max / close / isMaximized）。
+  //   这些 channel 不走 IpcRouter（不参与 envelope envelope / runtime 业务流），
+  //   由 main.ts 直接 ipcMain.handle 装配；仅放进白名单 + 类型联合保证 type safety。
+  | 'shanhai.window.minimize'
+  | 'shanhai.window.unmaximize'
+  | 'shanhai.window.maximize'
+  | 'shanhai.window.toggleMaximize'
+  | 'shanhai.window.close'
+  | 'shanhai.window.isMaximized';
 
 export interface IpcRequestEnvelope<TParams = unknown> {
   channel: IpcChannel;
@@ -676,6 +686,33 @@ export const IPC_WHITELIST: readonly IpcChannel[] = [
   'shanhai.mcp.setEnabled',
   'shanhai.mcp.reconnect',
   'shanhai.mcp.tools',
+  // v1.83+ 阶段 D — 自定义标题栏窗口控制（白名单内仍允许 preload invoke 校验 + 类型安全）
+  'shanhai.window.minimize',
+  'shanhai.window.unmaximize',
+  'shanhai.window.maximize',
+  'shanhai.window.toggleMaximize',
+  'shanhai.window.close',
+  'shanhai.window.isMaximized',
+];
+
+/**
+ * v1.83+ 阶段 D — IpcRouter.attachToIpcMain() 在 attach 时会遍历 IPC_WHITELIST 给每个
+ *   channel 挂 handler（统一转发到 this.handleEnvelope）。但有些 channel 不走 envelope
+ *   业务流（比如窗口控制：是 BrowserWindow 的直接 method call），由 caller 单独
+ *   ipcMain.handle。本列表告诉 IpcRouter 跳过这些 channel，避免重复注册报错。
+ *
+ *   同步约束：列入本表的 channel 必须仍在 IPC_WHITELIST 中（renderer 端 preload 校验
+ *   + 类型联合仍然需要它们）；同时 caller 必须在 IpcRouter.attachToIpcMain 之后
+ *   自行 ipcMain.handle（顺序无关 —— IpcRouter 已不抢这些 channel）。
+ */
+export const IPC_ROUTER_SKIPLIST: readonly IpcChannel[] = [
+  // 自定义标题栏窗口控制（直调 BrowserWindow 方法，不走 envelope）
+  'shanhai.window.minimize',
+  'shanhai.window.unmaximize',
+  'shanhai.window.maximize',
+  'shanhai.window.toggleMaximize',
+  'shanhai.window.close',
+  'shanhai.window.isMaximized',
 ];
 
 // ───── §19 M5-17 / ADR-0051 Trace 浏览器 IPC envelope ─────────────────────

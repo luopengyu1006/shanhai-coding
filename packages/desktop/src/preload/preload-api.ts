@@ -35,6 +35,12 @@ export interface PreloadBridge {
     sessionId: SessionId,
     handler: (payload: TPayload) => void,
   ): () => void;
+  /**
+   * v1.83+ 阶段 D — 自定义标题栏：订阅窗口状态变化。
+   *   main 进程通过 webContents.send('shanhai.window.state', { isMaximized }) 推送，
+   *   renderer 收到后切换 max 按钮图标。返回 unsubscribe 函数。
+   */
+  onWindowState(handler: (payload: { isMaximized: boolean }) => void): () => void;
   getWhitelistedChannels(): readonly IpcChannel[];
 }
 
@@ -68,6 +74,13 @@ export function createPreloadBridge(opts: PreloadBridgeOptions): PreloadBridge {
         if (env && env.sessionId === sessionId) handler(env as TPayload);
       });
       return off;
+    },
+    onWindowState(handler) {
+      // 与 preload.js 的 onWindowState 实现保持对称：
+      //   单测 / dev mock 直接复用 ipcSubscribe（同 ipcRenderer.on 语义）。
+      return opts.ipcSubscribe<{ isMaximized: boolean }>((payload) => {
+        handler(payload);
+      });
     },
     getWhitelistedChannels() {
       return IPC_WHITELIST;
@@ -108,6 +121,8 @@ export interface WindowShanhaiApi {
     sessionId: SessionId,
     handler: (payload: TPayload) => void,
   ) => () => void;
+  // v1.83+ 阶段 D — 自定义标题栏：订阅窗口状态变化
+  onWindowState: (handler: (payload: { isMaximized: boolean }) => void) => () => void;
   getWhitelistedChannels: () => readonly IpcChannel[];
 }
 
@@ -147,6 +162,7 @@ export function buildContextBridgeExpose(bindings: ElectronBridgeBindings): Wind
     subscribe: bridge.subscribe,
     onEvent: bridge.subscribe,
     subscribeSession: bridge.subscribeSession,
+    onWindowState: bridge.onWindowState,
     getWhitelistedChannels: bridge.getWhitelistedChannels,
   };
 }

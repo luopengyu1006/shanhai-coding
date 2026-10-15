@@ -29,16 +29,13 @@ const ROLE_AVATAR: Record<'user' | 'system' | 'assistant', string> = {
   system: '令',
 };
 
-// ─── User / system / assistant 简易气泡（§P2-D：扩到 assistant 用于历史回放） ─────
+// ─── User / system 简易气泡（assistant 已统一走 RunBubble，详见 useShanhaiActions.loadAndSeedSession） ─────
 
 export interface UserMessageBubbleProps {
   id: string;
   /**
-   * §P2-D：扩到 assistant —— 历史会话按需加载时（无 run 流可重建），把
-   *   `message.completed` 的 assistant 文本也直接塞进 messages 数组。
-   *   渲染走和 user/system 同形态：头像 + 时间 + 文本。
-   *   真正的 run 折叠样式（RunBubble / InterleavedConversation）由 live 流触发，
-   *   后续 v1.84+ PR 走「assistant → RunRecord 投影」增强后，历史侧也会升级。
+   * 历史回放已统一走 RunBubble（assistant），本组件只承担 user / system 角色。
+   *   'assistant' 保留 type 仅为向后兼容（任何漏投影的 assistant 文本兜底走这里）。
    */
   senderRole: 'user' | 'system' | 'assistant';
   text: string;

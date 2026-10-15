@@ -11,8 +11,8 @@ import {
   canonicalStringify,
   estimateMessagesTokens,
   estimateToolsTokens,
-  sha256Hex,
 } from '@shanhai/contracts';
+import { sha256Hex } from '@shanhai/contracts/utils/sha256';
 import { classifyAndActivate } from './skill-classifier.ts';
 
 export const SYSTEM_CORE_VERSION = 'shanhai-core@v1.0.0';

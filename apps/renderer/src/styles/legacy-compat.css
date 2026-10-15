@@ -25,7 +25,9 @@
 }
 .session-list li {
   position: relative;
-  padding: 12px 12px 12px 16px;
+  width: 100%;
+  min-width: 0;
+  padding: 12px 42px 12px 16px;
   border-radius: var(--zh-r-2);
   cursor: pointer;
   background: transparent;
@@ -33,6 +35,11 @@
   transition:
     background var(--zh-motion-fast) var(--zh-ease),
     border-color var(--zh-motion-fast) var(--zh-ease);
+}
+.session-list .session-item {
+  width: 100%;
+  min-width: 0;
+  text-align: left;
 }
 .session-list li::before {
   content: "";
@@ -102,39 +109,131 @@
   line-height: 1.2;
 }
 
-/* §P2-D — 单条删除（× 按钮，hover 才出） */
+/* §P2-D — 单条删除（垃圾桶图标，hover 卡片时显示） */
 .session-list .session-item-delete {
   position: absolute;
   top: 50%;
-  right: 4px;
+  right: 6px;
   transform: translateY(-50%);
-  width: 22px;
-  height: 22px;
-  line-height: 18px;
-  text-align: center;
-  font-size: 18px;
-  font-weight: 400;
-  color: var(--zh-ink-faint);
-  background: transparent;
-  border: 1px solid transparent;
-  border-radius: 50%;
+  width: 28px;
+  height: 28px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--zh-ink-soft, var(--zh-ink));
+  background: var(--zh-bg-elevated);
+  border: 1px solid var(--zh-ink-dim);
+  border-radius: 7px;
   cursor: pointer;
-  opacity: 0;
+  opacity: 0.4;
   transition:
     opacity var(--zh-motion-fast) var(--zh-ease),
     color var(--zh-motion-fast) var(--zh-ease),
-    background var(--zh-motion-fast) var(--zh-ease);
+    background var(--zh-motion-fast) var(--zh-ease),
+    border-color var(--zh-motion-fast) var(--zh-ease),
+    box-shadow var(--zh-motion-fast) var(--zh-ease),
+    transform var(--zh-motion-fast) var(--zh-ease);
   z-index: 2;
+}
+.session-list .session-item-delete-icon {
+  display: block;
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
 }
 .session-list li:hover .session-item-delete,
 .session-list li:focus-within .session-item-delete {
-  opacity: 0.6;
+  opacity: 0.85;
+  color: var(--zh-vermilion);
+  border-color: rgba(226, 59, 43, 0.45);
+  background: rgba(226, 59, 43, 0.08);
 }
 .session-list .session-item-delete:hover {
   opacity: 1;
+  color: #fff5e8;
+  background: var(--zh-vermilion);
+  border-color: var(--zh-vermilion-deep);
+  box-shadow:
+    0 2px 10px rgba(226, 59, 43, 0.45),
+    inset 0 1px 0 rgba(255, 220, 200, 0.3);
+  transform: translateY(-50%) scale(1.08);
+}
+.session-list .session-item-delete:focus-visible {
+  opacity: 1;
+  outline: 2px solid var(--zh-vermilion);
+  outline-offset: 2px;
+}
+
+/* §P2-D — 删除确认弹窗 */
+.session-delete-confirm-overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.72);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: var(--zh-z-dialog, 2000);
+  animation: zh-overlay-in 200ms var(--zh-ease);
+}
+.session-delete-confirm-card {
+  position: relative;
+  background: var(--zh-bg-elevated);
+  border: 1px solid var(--zh-ink-dim);
+  border-radius: 10px;
+  padding: 24px 28px;
+  min-width: 320px;
+  max-width: 420px;
+  box-shadow:
+    var(--zh-shadow-3),
+    inset 0 1px 0 rgba(176, 138, 85, 0.18);
+  animation: zh-dialog-in 260ms var(--zh-ease);
+}
+.session-delete-confirm-card::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 12px;
+  right: 12px;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, var(--zh-bronze) 20%, var(--zh-bronze-strong, var(--zh-bronze)) 50%, var(--zh-bronze) 80%, transparent);
+  opacity: 0.7;
+}
+.session-delete-confirm-title {
+  font-family: var(--zh-font-serif);
+  font-size: 15px;
+  font-weight: 500;
   color: var(--zh-vermilion);
-  background: rgba(226, 59, 43, 0.08);
-  border-color: rgba(226, 59, 43, 0.32);
+  letter-spacing: 0.14em;
+  margin-bottom: 12px;
+  text-shadow: 0 0 10px var(--zh-vermilion-glow);
+}
+.session-delete-confirm-desc {
+  font-size: 13px;
+  color: var(--zh-ink-soft);
+  line-height: 1.7;
+  margin-bottom: 20px;
+}
+.session-delete-confirm-desc strong {
+  color: var(--zh-ink);
+  font-weight: 600;
+}
+.session-delete-confirm-actions {
+  display: flex;
+  gap: 10px;
+  justify-content: flex-end;
+}
+.session-delete-confirm-actions .zh-ghost {
+  font-size: 12px;
+  padding: 7px 16px;
+  border-radius: var(--zh-r-1);
+}
+.session-delete-confirm-actions .zh-primary {
+  font-size: 12px;
+  padding: 7px 16px;
+  border-radius: var(--zh-r-1);
+  letter-spacing: 0.08em;
 }
 
 /* §P2-D — 「清空所有」按钮（与 + 新建 并列） */

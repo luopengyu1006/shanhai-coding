@@ -128,13 +128,14 @@ export class SessionRepository extends Repository {
    */
   deleteMany(opts: { ids?: readonly SessionId[]; includeArchived?: boolean } = {}): number {
     if (opts.ids && opts.ids.length > 0) {
-      // 走按 id 删；逐条（ids 通常很有限，单条 < 100）
-      const stmt = this.db.prepare('DELETE FROM session WHERE id = $id');
+      // 走按 id 删；逐条（ids 通常很有限，单条 < 100）。
+      // 注意：必须走 this.run，让 Repository.normalizeParams 去掉 $ 前缀；
+      // 直接 stmt.run({ $id }) 会绕过该层，better-sqlite3 找不到裸名 key 而抛错。
       let n = 0;
       const ids = opts.ids;
       const tx = this.db.transaction(() => {
         for (const id of ids) {
-          n += stmt.run({ $id: id }).changes;
+          n += this.run('DELETE FROM session WHERE id = $id', { $id: id }).changes;
         }
       });
       tx();

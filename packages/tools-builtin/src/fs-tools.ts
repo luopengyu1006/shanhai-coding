@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
-import { sha256Hex, type ToolOutputMeta } from '@shanhai/contracts';
+import { sha256Hex } from '@shanhai/contracts/utils/sha256';
+import { type ToolOutputMeta } from '@shanhai/contracts';
 import {
   err,
   ok,

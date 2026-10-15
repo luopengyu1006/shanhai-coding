@@ -1,4 +1,4 @@
-import { Fragment, type ReactNode, useEffect, useState } from 'react';
+import { Fragment, type ReactNode, useEffect, useRef, useState } from 'react';
 import { type ChannelStatus, ChannelStatusBar } from './app/channel-status.tsx';
 import { DashboardV2 } from './app/dashboard-v2.tsx';
 import {
@@ -39,6 +39,7 @@ import { useSessionHistoryPanelProps } from './hooks/panels/use-session-history-
 import { useSkillsCatalogPanelProps } from './hooks/panels/use-skills-catalog-panel-props.ts';
 import { useTaskPanelProps } from './hooks/panels/use-task-panel-props.ts';
 import { useTracePanelProps } from './hooks/panels/use-trace-panel-props.ts';
+import type { ShanhaiApi } from './ipc/bridge.ts';
 import { useDensity } from './lib/use-density.ts';
 
 export interface YoloRiskItem {
@@ -504,7 +505,20 @@ function ZhTopbar({
   onOpenSettings(): void;
 }): ReactNode {
   return (
-    <header className="zh-topbar">
+    // biome-ignore lint/a11y/noStaticElementInteractions: 自定义 OS 标题栏接管，双击空白切换最大化
+    <header
+      className="zh-topbar"
+      // v1.83+ 阶段 D — 自定义标题栏：整个 topbar 默认拖拽（除 button/input）。
+      //   子元素的 -webkit-app-region: no-drag 在 shell.css 里集中声明。
+      onDoubleClick={(e) => {
+        // 双击切换最大化（与 Windows 默认行为一致）。
+        //   命中按钮 / input 时不触发（CSS -webkit-app-region: no-drag 仍允许 click/dblclick 走原生处理）
+        const target = e.target as HTMLElement | null;
+        if (target?.closest('button, input, select, textarea, a, [role="button"]')) return;
+        const w = window as unknown as { shanhai?: ShanhaiApi };
+        void w.shanhai?.invoke('shanhai.window.toggleMaximize', {}, '');
+      }}
+    >
       <div className="zh-brand">
         <span className="zh-brand-mark" aria-hidden="true">
           烛
@@ -611,7 +625,126 @@ function ZhTopbar({
           {activeSessionId ?? '等候会话'}
         </span>
       </div>
+      {/* v1.83+ 阶段 D — 自定义标题栏窗口控制：min / max(或 restore) / close。
+       *   macOS 上 OS 自带的红黄绿三色圆点仍走 titleBarStyle:'hidden' 默认行为
+       *   出现在窗口左上角；本组按钮不影响 macOS 行为，仅 Windows / Linux 可见。 */}
+      <ZhTitleBarControls />
     </header>
+  );
+}
+
+// ─── ZhTitleBarControls — 窗口控制（min / max / close） ────────────────────────
+//
+//   - mount 时调 shanhai.invoke('shanhai.window.isMaximized', ...) 拿一次初始态；
+//     之后再 subscribe shanhai.onWindowState（main 进程在 maximize / unmaximize /
+//     enter-full-screen / leave-full-screen 事件里推 { isMaximized }）保持同步。
+//   - 按钮调 shanhai.invoke('shanhai.window.minimize' | 'toggleMaximize' | 'close', ...)。
+//   - 所有按钮在 shell.css 里加 .zh-titlebar-control 样式：no-drag 热区 + hover 状态。
+function ZhTitleBarControls(): ReactNode {
+  const [isMaximized, setIsMaximized] = useState<boolean>(false);
+  const apiRef = useRef<ShanhaiApi | null>(null);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+    const w = window as unknown as { shanhai?: ShanhaiApi };
+    apiRef.current = w.shanhai ?? null;
+    if (!apiRef.current) return undefined;
+    // 初始态
+    void apiRef.current.invoke('shanhai.window.isMaximized', {}, '').then((env) => {
+      const result = (env as { result?: unknown }).result;
+      if (typeof result === 'boolean') setIsMaximized(result);
+    });
+    // 订阅后续状态变化
+    if (typeof apiRef.current.onWindowState === 'function') {
+      return apiRef.current.onWindowState((payload) => {
+        if (payload && typeof payload.isMaximized === 'boolean') {
+          setIsMaximized(payload.isMaximized);
+        }
+      });
+    }
+    return undefined;
+  }, []);
+
+  const send = (
+    channel: 'shanhai.window.minimize' | 'shanhai.window.toggleMaximize' | 'shanhai.window.close',
+  ): void => {
+    void apiRef.current?.invoke(channel, {}, '');
+  };
+
+  return (
+    <div className="zh-titlebar-controls">
+      <button
+        type="button"
+        className="zh-titlebar-control"
+        data-control="min"
+        onClick={() => send('shanhai.window.minimize')}
+        title="最小化"
+        aria-label="最小化"
+      >
+        <svg viewBox="0 0 16 16" width="16" height="16" focusable="false" aria-hidden="true">
+          <line x1="3" y1="8" x2="13" y2="8" stroke="currentColor" strokeWidth="1.2" />
+        </svg>
+      </button>
+      <button
+        type="button"
+        className="zh-titlebar-control"
+        data-control="max"
+        data-maximized={isMaximized ? 'true' : 'false'}
+        onClick={() => send('shanhai.window.toggleMaximize')}
+        title={isMaximized ? '向下还原' : '最大化'}
+        aria-label={isMaximized ? '向下还原' : '最大化'}
+      >
+        {isMaximized ? (
+          // restore：两个错位方框
+          <svg viewBox="0 0 16 16" width="16" height="16" focusable="false" aria-hidden="true">
+            <rect
+              x="2"
+              y="5"
+              width="8"
+              height="8"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.2"
+            />
+            <rect
+              x="6"
+              y="2"
+              width="8"
+              height="8"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.2"
+            />
+          </svg>
+        ) : (
+          // maximize：单方框
+          <svg viewBox="0 0 16 16" width="16" height="16" focusable="false" aria-hidden="true">
+            <rect
+              x="3"
+              y="3"
+              width="10"
+              height="10"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.2"
+            />
+          </svg>
+        )}
+      </button>
+      <button
+        type="button"
+        className="zh-titlebar-control"
+        data-control="close"
+        onClick={() => send('shanhai.window.close')}
+        title="关闭"
+        aria-label="关闭"
+      >
+        <svg viewBox="0 0 16 16" width="16" height="16" focusable="false" aria-hidden="true">
+          <line x1="4" y1="4" x2="12" y2="12" stroke="currentColor" strokeWidth="1.2" />
+          <line x1="12" y1="4" x2="4" y2="12" stroke="currentColor" strokeWidth="1.2" />
+        </svg>
+      </button>
+    </div>
   );
 }
 

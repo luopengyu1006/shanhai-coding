@@ -37,10 +37,10 @@ import {
   newMessageId,
   newRunId,
   newToolCallId,
-  sha256Hex,
   type ToolExecutionContext,
   type ToolServices,
 } from '@shanhai/contracts';
+import { sha256Hex } from '@shanhai/contracts/utils/sha256';
 import type { EventStore, UsageRepositoryHandle } from '@shanhai/storage';
 import { healOverflow } from '../context/overflow-healer.ts';
 import type { CapDecision, GlobalCostCap } from './../cost/global-cost-cap.ts';

@@ -33,4 +33,7 @@ allowBuilds:
   #   protobufjs 是其子依赖，纯 JS 运行无需构建脚本；sharp 同理（embedding 通道只用文本）
   #   默认 false，若运行时缺模块再开 true（§0.1 硬规则 10 反向验证）
   protobufjs: false
-  sharp: false
+  # sharp 仅在 packages/desktop 的 build:icon 脚本里用（SVG → PNG/ICO），
+  # 不是 runtime 依赖；列 true 让 pnpm install 期间 sharp 的 prebuilt
+  # binary 下载/校验脚本能正常跑（sharp 不需要本地编译，预编译 binary 直接走 libvips）。
+  sharp: true

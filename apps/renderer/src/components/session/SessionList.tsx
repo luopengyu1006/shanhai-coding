@@ -4,7 +4,7 @@
 // 仅迁移组件本体；事件 / 状态由调用方通过 props 注入，便于单元测试。
 // ============================================================================
 
-import type { ReactNode } from 'react';
+import { type ReactNode, useState } from 'react';
 
 export interface SessionListProps {
   sessions: Array<{ id: string; title: string; updatedAt: string }>;
@@ -53,6 +53,20 @@ export function SessionList({
   onDelete,
   onClearAll,
 }: SessionListProps): ReactNode {
+  /** 待确认删除的会话 id（null = 弹窗关闭） */
+  const [pendingDeleteId, setPendingDeleteId] = useState<string | null>(null);
+
+  const handleDeleteConfirm = (): void => {
+    if (pendingDeleteId !== null && onDelete) {
+      onDelete(pendingDeleteId);
+    }
+    setPendingDeleteId(null);
+  };
+
+  const pendingDeleteTitle = pendingDeleteId
+    ? sessions.find((s) => s.id === pendingDeleteId)?.title || '新会话'
+    : null;
+
   return (
     <aside className="session-list">
       <header>
@@ -105,15 +119,70 @@ export function SessionList({
                 title="删除此会话"
                 onClick={(e) => {
                   e.stopPropagation();
-                  onDelete(s.id);
+                  setPendingDeleteId(s.id);
                 }}
               >
-                ×
+                {/* 垃圾桶 SVG 图标（lucide-style 描边款） */}
+                <svg
+                  className="session-item-delete-icon"
+                  width="16"
+                  height="16"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.8"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  aria-hidden="true"
+                >
+                  <path d="M3 6h18" />
+                  <path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
+                  <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" />
+                  <path d="M10 11v6M14 11v6" />
+                  <path d="M9 6V4.5A1.5 1.5 0 0 1 10.5 3h3A1.5 1.5 0 0 1 15 4.5V6" opacity="0.5" />
+                </svg>
               </button>
             ) : null}
           </li>
         ))}
       </ul>
+
+      {/* 删除确认弹窗 */}
+      {pendingDeleteId !== null ? (
+        <div
+          className="session-delete-confirm-overlay"
+          role="dialog"
+          aria-modal="true"
+          data-testid="session-delete-confirm"
+        >
+          <div className="session-delete-confirm-card">
+            <h3 className="session-delete-confirm-title">删除会话</h3>
+            <p className="session-delete-confirm-desc">
+              确定要删除「<strong>{pendingDeleteTitle}</strong>」吗？
+              <br />
+              删除后无法恢复。
+            </p>
+            <div className="session-delete-confirm-actions">
+              <button
+                type="button"
+                className="zh-ghost"
+                data-testid="session-delete-confirm-cancel"
+                onClick={() => setPendingDeleteId(null)}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="zh-primary"
+                data-testid="session-delete-confirm-ok"
+                onClick={handleDeleteConfirm}
+              >
+                确认删除
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
     </aside>
   );
 }
