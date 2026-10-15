@@ -375,6 +375,17 @@ export class Orchestrator {
     }
 
     let turnIndex = 0;
+    // §Cost-fix：跨 LLM 轮次累加 run 级 usage；run.completed 事件 + SQLite appendEvent
+    //   都会从这里取数（之前每轮 LLM 调用的 accUsage 只进了 trace span，run 级永远 0）。
+    // §Reasoning-fix：runUsage 增加 reasoningTokens 字段（仅推理模型非 0）。
+    //   类型用 Optional 透传到 RunUsage 让普通模型不序列化这字段。
+    const runUsage: {
+      promptTokens: number;
+      completionTokens: number;
+      cachedTokens: number;
+      costUsd: number;
+      reasoningTokens?: number;
+    } = { promptTokens: 0, completionTokens: 0, cachedTokens: 0, costUsd: 0 };
     while (!signal.aborted) {
       const startMs = Date.now();
       const toolCalls: ToolCallDraft[] = [];
@@ -396,7 +407,16 @@ export class Orchestrator {
 
       this.states.set(sessionId, 'llm_stream');
       const chatResult = await this.consumeChatStream(sessionId, runId, req, signal, toolCalls);
-      const { fullText, finishReason, overflowDetected } = chatResult;
+      const { fullText, finishReason, overflowDetected, usage: turnUsage } = chatResult;
+      // §Cost-fix：把本轮 LLM 累加进 runUsage；run 结束时（正常 + overflow-failed）会派发
+      runUsage.promptTokens += turnUsage.promptTokens;
+      runUsage.completionTokens += turnUsage.completionTokens;
+      runUsage.cachedTokens += turnUsage.cachedTokens;
+      runUsage.costUsd += turnUsage.costUsd;
+      // §Reasoning-fix：累加 reasoning_tokens；undefined 时不操作（不会变成 NaN）
+      if (turnUsage.reasoningTokens !== undefined) {
+        runUsage.reasoningTokens = (runUsage.reasoningTokens ?? 0) + turnUsage.reasoningTokens;
+      }
 
       // [PROGRESS §82] / ADR-0064 / §34.4.1 L3.3：overflow 自愈。
       //   LLM 返回 400/413 + context_length_exceeded 时，本轮 chat 失败但
@@ -428,12 +448,17 @@ export class Orchestrator {
           });
           this.states.set(sessionId, 'await_input');
           finishRoot('error', { attrs: { reason: 'context_overflow_unrecoverable' } });
-          await this.appendRunCompletedEvent(sessionId, runId, 0, startMs);
+          // §Cost-fix：appendRunCompletedEvent 现在接 runUsage（累加到此刻的真实用量）
+          await this.appendRunCompletedEvent(sessionId, runId, 0, startMs, runUsage);
           this.emit(sessionId, {
             kind: 'run.completed',
             runId,
             status: 'failed',
-            usage: emptyUsage(),
+            usage: buildRunUsage(runUsage, {
+              llmCalls: turnIndex + 1,
+              toolCalls: 0,
+              durationMs: Date.now() - startMs,
+            }),
           });
           return; // runLoop 终止；RunHandle.done 由 start() 的 catch / finish 机制自动 settle
         }
@@ -481,7 +506,8 @@ export class Orchestrator {
         continue;
       }
 
-      await this.appendRunCompletedEvent(sessionId, runId, toolCalls.length, startMs);
+      // §Cost-fix：传 runUsage（跨 LLM 轮次累加的真实值）
+      await this.appendRunCompletedEvent(sessionId, runId, toolCalls.length, startMs, runUsage);
       // §34.4.1 Phase 3 余项 / L1.6 / ADR-0068（v1.76）：写入 session.activeSkill
       //   - classifier 注入 + 命中 → 写 skill name
       //   - classifier 未注入 / 未命中 → 写 null（解激活）
@@ -498,7 +524,12 @@ export class Orchestrator {
         kind: 'run.completed',
         runId,
         status: 'completed',
-        usage: emptyUsage(),
+        // §Cost-fix：把跨轮累加的 runUsage + 本轮 toolCalls.length / durationMs 拼成完整 RunUsage
+        usage: buildRunUsage(runUsage, {
+          llmCalls: turnIndex + 1,
+          toolCalls: toolCalls.length,
+          durationMs: Date.now() - startMs,
+        }),
       });
       this.states.set(sessionId, 'await_input');
 
@@ -580,26 +611,58 @@ export class Orchestrator {
       ? await this.deps.assembleContext(input, session, { ...(messageLog ? { messageLog } : {}) })
       : this.buildDefaultPromptInput(input, session, messageLog);
     const built = this.promptBuilder.build(promptInput);
-    const systemMessages: LlmRequest['messages'] = built.sections
-      .filter((s) => s.name.startsWith('system.'))
+    // §Cache Prefix 改造：把 system.* 段拆成稳定段 + 动态段。
+    //   稳定段（system.core / capabilities / project / memory / session_stable）
+    //   进入 cache 前缀；动态段（system.session_dynamic = 当前时间/预算/workingMemory）
+    //   必须排在 history 之后、user 之前，避免污染前段的 cache key。
+    //   最终 messages 顺序：
+    //     [稳定 system × N] [recent history] [动态 system × 1] [current user × 1]
+    const stableSystemMessages: LlmRequest['messages'] = built.sections
+      .filter((s) => s.name.startsWith('system.') && s.name !== 'system.session_dynamic')
       .map((s) => ({ role: 'system' as const, content: s.text }));
+    const dynamicSystemText = built.sections.find((s) => s.name === 'system.session_dynamic')?.text;
     // 历史走 messageLog（保留结构化 tool_calls / toolCallId），不走 PromptBuilder
     const historyMessages: LlmRequest['messages'] = messageLog
       ? this.toProviderLlmMessages(messageLog)
       : built.messages;
-    const allMessages = [...systemMessages, ...historyMessages];
+    // §Cache Prefix 改造：分情况拼接 messages。
+    //   情况 A（用户发了新消息）：messageLog 末尾是 user 角色 →
+    //     allMessages = [稳定 system × N] [recentHistory (不含末尾 user)] [dynamic system] [user]
+    //     稳定 system 段连续、单断点可覆盖，cache 命中稳定前缀。
+    //   情况 B（工具续轮 / 模型自续写）：messageLog 末尾是 tool / assistant 角色 →
+    //     allMessages = [稳定 system × N] [完整 history]
+    //     不插入 dynamic system（避免污染消息末尾，破坏 OpenAI tool sequence valid）。
+    //   两种情况都不会让 dynamic system 插入到 history 的 tool 消息之后，
+    //   保证末尾 role 不被破坏（test 'second chat call ... last.role=tool' 依赖）。
+    let allMessages: LlmRequest['messages'];
+    const lastMsg = historyMessages[historyMessages.length - 1];
+    const isUserTurn = lastMsg?.role === 'user';
+    if (isUserTurn) {
+      allMessages = [
+        ...stableSystemMessages,
+        ...historyMessages.slice(0, -1),
+        ...(dynamicSystemText !== undefined && dynamicSystemText.length > 0
+          ? [{ role: 'system' as const, content: dynamicSystemText }]
+          : []),
+        lastMsg,
+      ];
+    } else {
+      // 工具续轮 / 模型自续写：保留完整 history，不插入 dynamic system
+      allMessages = [...stableSystemMessages, ...historyMessages];
+    }
     return {
       role: 'executor',
       messages: allMessages,
       tools: built.toolSchemas,
-      // J-4：把 cachePrefixHash + tools[] 末尾作为 cache 断点。
-      //   - breakpoint[0] = systemMessages.length - 1（system 末尾 = 缓存 system 前缀）
-      //   - breakpoint[1] = systemMessages.length + historyMessages.length - 1
-      //     （history 起始位置 = 缓存 tools + system）
-      //   §5.4 隐式缓存同样受益（messages 顺序稳定）。
+      // §Cache Prefix 改造：单断点策略。
+      //   旧实现两个断点（system 末尾 + history 末尾）实际因 system.session
+      //   每轮变化而失效，命中率约 5%。
+      //   新实现只设一个断点：在稳定 system 末尾（不含 history / 动态 system），
+      //   让整个稳定 system 段作为可缓存前缀，provider（DeepSeek/MiniMax/MiMo/
+      //   QianWen 都支持 prefix cache）会复用这段 KV cache。
       cacheControl: computeCacheControl(
         built.cachePrefixHash,
-        systemMessages.length,
+        stableSystemMessages.length,
         allMessages.length,
       ),
       meta: { sessionId, runId, purpose: input.purpose ?? 'execute', attempt: 1 },
@@ -981,6 +1044,15 @@ export class Orchestrator {
     fullText: string;
     finishReason: StreamFinishReason;
     overflowDetected?: { httpStatus: number; providerMessage: string };
+    /** §Cost-fix：本轮 LLM 调用累加出的 usage；runLoop 用它做 per-run 累加。 */
+    usage: {
+      promptTokens: number;
+      completionTokens: number;
+      cachedTokens: number;
+      costUsd: number;
+      // §Reasoning-fix：推理模型思维链 token；普通模型 undefined
+      reasoningTokens?: number;
+    };
   }> {
     let finishReason: StreamFinishReason = 'stop';
     let fullText = '';
@@ -1006,6 +1078,7 @@ export class Orchestrator {
     let accCompletion = 0;
     let accCached = 0;
     let accCost = 0;
+    let accReasoning = 0; // §Reasoning-fix：推理模型（DeepSeek-R1 / o1 / MiniMax-Reasoner）思维链 token
     let ttftMs: number | null = null;
     const llmStartMs = Date.now();
 
@@ -1043,6 +1116,8 @@ export class Orchestrator {
           accCompletion = chunk.usage.completionTokens;
           accCached = chunk.usage.cachedPromptTokens;
           accCost = chunk.usage.costUsd;
+          // §Reasoning-fix：读 chunk.usage.reasoningTokens；普通模型 undefined → 不累加
+          accReasoning = chunk.usage.reasoningTokens ?? 0;
           if (ttftMs === null) ttftMs = chunk.usage.ttftMs;
         }
       }
@@ -1076,9 +1151,27 @@ export class Orchestrator {
             httpStatus: overflowHttpStatus,
             providerMessage: overflowProviderMessage ?? '',
           },
+          // §Cost-fix：overflow 路径仍返回 usage（已累加的 acc 值），便于 runLoop 聚合
+          usage: {
+            promptTokens: accPrompt,
+            completionTokens: accCompletion,
+            cachedTokens: accCached,
+            costUsd: accCost,
+            ...(accReasoning > 0 ? { reasoningTokens: accReasoning } : {}),
+          },
         };
       }
-      return { fullText, finishReason: resolveEffectiveFinishReason(finishReason, toolCalls) };
+      return {
+        fullText,
+        finishReason: resolveEffectiveFinishReason(finishReason, toolCalls),
+        usage: {
+          promptTokens: accPrompt,
+          completionTokens: accCompletion,
+          cachedTokens: accCached,
+          costUsd: accCost,
+          ...(accReasoning > 0 ? { reasoningTokens: accReasoning } : {}),
+        },
+      };
     } catch (e) {
       // 异常路径也要 end span
       if (llmSpan) {
@@ -1098,21 +1191,35 @@ export class Orchestrator {
     runId: RunId,
     toolCallCount: number,
     startMs: number,
+    // §Cost-fix：run 级 usage（来自 runLoop 跨轮累加）。缺省 0 时仍写旧"零值"语义，
+    //   不破坏 history 回放兼容（老 event 序列里 appendEvent 收到的也是 0）。
+    runUsage: {
+      promptTokens: number;
+      completionTokens: number;
+      cachedTokens: number;
+      costUsd: number;
+      reasoningTokens?: number;
+    },
   ): Promise<void> {
+    const totalTokens = runUsage.promptTokens + runUsage.completionTokens;
     await this.appendEvent(sessionId, {
       type: 'run.completed',
       runId,
       status: 'completed',
       usage: {
-        promptTokens: 0,
-        completionTokens: 0,
-        cachedTokens: 0,
-        totalTokens: 0,
-        costUsd: 0,
+        promptTokens: runUsage.promptTokens,
+        completionTokens: runUsage.completionTokens,
+        cachedTokens: runUsage.cachedTokens,
+        totalTokens,
+        costUsd: runUsage.costUsd,
         llmCalls: 1,
         toolCalls: toolCallCount,
         durationMs: Date.now() - startMs,
         byRole: emptyByRole(),
+        // §Reasoning-fix：持久化 reasoningTokens；普通模型 → 不写这字段（避免历史污染）
+        ...(runUsage.reasoningTokens && runUsage.reasoningTokens > 0
+          ? { reasoningTokens: runUsage.reasoningTokens }
+          : {}),
       },
       at: this.deps.now(),
     });
@@ -1823,19 +1930,21 @@ const EXPLICIT_INTENT_PATTERNS = [
 //   - role 透传
 //   - content 字符串 → 单 text part；tool_calls 序列化为「[tool_use name]」前缀
 //   - tool result（role:'tool', toolCallId）→ 单 text part（OpenAI 格式约定）
-// J-4 / ADR-0033 §2 L2.7：构造 CacheControlHint。
-//   breakpoint[0] = systemMessages.length - 1（system 段末尾，缓存 system 前缀）
-//   breakpoint[1] = allMessages.length - 1（全部 messages 末尾，缓存 tools + history）
-//   systemPrefixStable = true 表示 cachePrefixHash 已稳定可派生稳定 key。
-//   仅有 system 段（systemMessages.length === 0）时不设置任何断点（避免 -1）。
+// J-4 / ADR-0033 §2 L2.7（改造）：构造 CacheControlHint。
+//   旧实现两个断点（system 末尾 + history 末尾），因 system.session 每轮变
+//   而实际只剩 system 末尾 1 个有效断点；history 末尾断点命中率约 0%。
+//   新实现只设 1 个断点：在稳定 system 段末尾（即 stableSystemCount - 1）。
+//   messages 顺序：稳定 system × N → recent history × M → 动态 system × 1 → user × 1
+//   仅前 N 条参与 cache key 计算，recent history / 动态 system / user 全部排除。
+//   仅有稳定 system 段（stableSystemCount === 0）时不设断点（避免 -1）。
 function computeCacheControl(
   cachePrefixHash: string,
-  systemCount: number,
+  stableSystemCount: number,
   totalCount: number,
 ): CacheControlHint {
+  void totalCount;
   const breakpoints: number[] = [];
-  if (systemCount > 0) breakpoints.push(systemCount - 1);
-  if (totalCount > systemCount) breakpoints.push(totalCount - 1);
+  if (stableSystemCount > 0) breakpoints.push(stableSystemCount - 1);
   void cachePrefixHash; // hash 仅供 telemetry / trace，不在 Provider 契约面
   return {
     systemPrefixStable: true,
@@ -2065,4 +2174,37 @@ export function emptyByRole(): Record<ModelRole, RoleUsage> {
 
 export function emptyUsage(): RunUsage {
   return { ...EMPTY_RUN_USAGE, byRole: EMPTY_BY_ROLE };
+}
+
+/**
+ * §Cost-fix：从 runLevelUsage（runLoop 跨轮累加的 4 字段）+ run 元数据构造完整 RunUsage。
+ *   补 totalTokens / llmCalls / toolCalls / durationMs；其余字段走 emptyUsage() 兜底。
+ *   §Reasoning-fix：reasoningTokens 可选透传；普通模型 undefined → 不写这字段。
+ */
+export function buildRunUsage(
+  runLevelUsage: {
+    promptTokens: number;
+    completionTokens: number;
+    cachedTokens: number;
+    costUsd: number;
+    reasoningTokens?: number;
+  },
+  extras: { llmCalls: number; toolCalls: number; durationMs: number },
+): RunUsage {
+  return {
+    ...EMPTY_RUN_USAGE,
+    promptTokens: runLevelUsage.promptTokens,
+    completionTokens: runLevelUsage.completionTokens,
+    cachedTokens: runLevelUsage.cachedTokens,
+    totalTokens: runLevelUsage.promptTokens + runLevelUsage.completionTokens,
+    costUsd: runLevelUsage.costUsd,
+    llmCalls: extras.llmCalls,
+    toolCalls: extras.toolCalls,
+    durationMs: extras.durationMs,
+    byRole: EMPTY_BY_ROLE,
+    // 普通模型 → reasoningTokens undefined → 字段不进 RunUsage（避免序列化为 0 污染历史）
+    ...(runLevelUsage.reasoningTokens && runLevelUsage.reasoningTokens > 0
+      ? { reasoningTokens: runLevelUsage.reasoningTokens }
+      : {}),
+  };
 }

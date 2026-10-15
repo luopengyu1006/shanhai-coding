@@ -1,4 +1,4 @@
-import { asProjectKeyId, asProviderId, asSessionId } from '@shanhai/contracts';
+import { type AgentEvent, asProjectKeyId, asProviderId, asSessionId } from '@shanhai/contracts';
 import { MockProvider } from '@shanhai/providers';
 import { closeDb, EventStore, openDb, runMigrations, SessionRepository } from '@shanhai/storage';
 import { TracerImpl } from '@shanhai/telemetry';
@@ -500,6 +500,96 @@ describe('Orchestrator multi-turn LLM-tool message log (J-2 / ADR-0033 L2.1 / L2
     // biome-ignore lint/style/noNonNullAssertion: 测试断言，前一行已 not.toBeNull 守门
     expect(recorded!.cachedTokens).toBe(25);
   });
+
+  // §Cost-fix：run.completed 事件必须带真实 usage（之前硬编码 0 → renderer 累加 0 + 0 = 0）。
+  it('run.completed event carries accumulated usage (not zeros) — §Cost-fix', async () => {
+    const p = new MockProvider({
+      scenario: {
+        id: 'usage-completed',
+        steps: [
+          {
+            kind: 'text',
+            text: 'hi',
+            usage: {
+              promptTokens: 100,
+              completionTokens: 50,
+              cachedPromptTokens: 25,
+              // biome-ignore lint/suspicious/noExplicitAny: MockProvider type 缺 costUsd；实际 chunk payload 里有
+              costUsd: 0.001234,
+            } as never,
+          },
+        ],
+      },
+    });
+    const store = new EventStore(db);
+    const tools = new Map();
+    const pipeline = new ToolPipeline({
+      authorize: {
+        async authorize() {
+          return { allowed: true };
+        },
+      },
+      snapshot: makeNoopSnapshot(),
+    });
+    const o = new Orchestrator({
+      eventStore: store,
+      tools,
+      pipeline,
+      snapshot: makeNoopSnapshot(),
+      usageRepo: {
+        aggregate: () => ({
+          totalCostUsd: 0 as never,
+          totalPromptTokens: 0,
+          totalCompletionTokens: 0,
+          recordCount: 0,
+          windowStart: '1970-01-01T00:00:00.000Z' as never,
+          windowEnd: '1970-01-01T00:00:00.000Z' as never,
+        }),
+        dailyCost: () => ({
+          date: '1970-01-01',
+          totalCostUsd: 0 as never,
+          totalPromptTokens: 0,
+          totalCompletionTokens: 0,
+          recordCount: 0,
+        }),
+        monthlyCost: () => ({
+          month: '1970-01',
+          totalCostUsd: 0 as never,
+          totalPromptTokens: 0,
+          totalCompletionTokens: 0,
+          recordCount: 0,
+        }),
+        byRole: () => [],
+        byModel: () => [],
+        cacheHitSeries: () => [],
+        addRecord: () => ({ changes: 0, lastInsertRowid: 0 } as never),
+      },
+      chat: (req) => p.chatStream(req),
+      now: () => '2026-09-23T10:00:00.000Z',
+      stateOf: async () => 'await_input',
+      publish: () => undefined,
+    });
+    const events: AgentEvent[] = [];
+    const off = o.subscribe(sessionId, (ev) => {
+      events.push(ev);
+    });
+    try {
+      const handle = await o.start({ sessionId });
+      await handle.done;
+      const completed = events.find((e) => e.kind === 'run.completed');
+      expect(completed, 'run.completed event should be emitted').toBeDefined();
+      if (completed?.kind !== 'run.completed') return;
+      // §Cost-fix 断言：usage 必须有真实值，不能是 0
+      expect(completed.usage.promptTokens).toBe(100);
+      expect(completed.usage.completionTokens).toBe(50);
+      expect(completed.usage.cachedTokens).toBe(25);
+      expect(completed.usage.costUsd).toBeCloseTo(0.001234, 8);
+      // totalTokens 派生必须正确
+      expect(completed.usage.totalTokens).toBe(150);
+    } finally {
+      off();
+    }
+  });
 });
 
 // J-3 / ADR-0033 §2 L3.1 / L3.2 / L3.5：context overflow 保护。
@@ -893,7 +983,7 @@ describe('Orchestrator cacheControl (J-4 / ADR-0033 L2.7)', () => {
   });
   afterEach(() => closeDb(db));
 
-  it('first chat request has cacheControl.breakpoints covering system + full', async () => {
+  it('first chat request has cacheControl.breakpoints = [stableSystem.length - 1] (single-breakpoint §Cache Prefix 改造)', async () => {
     const p = new MockProvider({
       scenario: {
         id: 'cache',
@@ -914,6 +1004,7 @@ describe('Orchestrator cacheControl (J-4 / ADR-0033 L2.7)', () => {
       breakpoints?: number[];
       systemPrefixStable?: boolean;
       messagesLen: number;
+      stableSystemCount: number;
     } | null = null;
     const o = new Orchestrator({
       eventStore: store,
@@ -921,12 +1012,22 @@ describe('Orchestrator cacheControl (J-4 / ADR-0033 L2.7)', () => {
       pipeline,
       snapshot: makeNoopSnapshot(),
       chat: (req) => {
+        // §Cache Prefix 改造：稳定 system 段数 = messages 中以 system. 开头且
+        // 不是 system.session_dynamic 的数量。首轮 messageLog 末条是 user input，
+        // recentHistory = []；allMessages = stableSystem + dynamicSystem + user。
+        const stableSystemCount = req.messages.filter(
+          (m) =>
+            m.role === 'system' &&
+            typeof m.content === 'string' &&
+            !m.content.includes('当前时间'),
+        ).length;
         captured = {
           ...(req.cacheControl ? { breakpoints: req.cacheControl.breakpoints } : {}),
           ...(req.cacheControl?.systemPrefixStable !== undefined
             ? { systemPrefixStable: req.cacheControl.systemPrefixStable }
             : {}),
           messagesLen: req.messages.length,
+          stableSystemCount,
         };
         return p.chatStream(req);
       },
@@ -944,11 +1045,15 @@ describe('Orchestrator cacheControl (J-4 / ADR-0033 L2.7)', () => {
       breakpoints?: number[];
       systemPrefixStable?: boolean;
       messagesLen: number;
+      stableSystemCount: number;
     };
     expect(capturedNonNull.breakpoints).toBeDefined();
-    expect(capturedNonNull.breakpoints?.length).toBeGreaterThanOrEqual(2);
+    // §Cache Prefix 改造：单断点策略，只有一个断点（在稳定 system 末尾）
+    expect(capturedNonNull.breakpoints?.length).toBe(1);
     expect(capturedNonNull.systemPrefixStable).toBe(true);
-    expect(capturedNonNull.breakpoints?.at(-1)).toBe(capturedNonNull.messagesLen - 1);
+    expect(capturedNonNull.breakpoints?.[0]).toBe(capturedNonNull.stableSystemCount - 1);
+    // 单断点 ≠ messages 末尾（旧逻辑会设在 messagesLen-1；新逻辑不再设此断点）
+    expect(capturedNonNull.breakpoints?.[0]).not.toBe(capturedNonNull.messagesLen - 1);
   });
 });
 

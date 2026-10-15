@@ -15,7 +15,7 @@ describe('SSE parser', () => {
       'data: {"choices":[{"finish_reason":"stop"}]}',
     ]);
     expect(s.textBuf).toBe('Hello');
-    const r = finalizeAccumulator(s, 'm', asProviderId('p'));
+    const r = finalizeAccumulator(s, 'm', asProviderId('p'), 0);
     expect(r.toolCalls).toEqual([]);
     expect(r.chunks.find((c) => c.type === 'finish')).toBeTruthy();
   });
@@ -29,7 +29,7 @@ describe('SSE parser', () => {
       'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"}"}}]}}]}',
       'data: {"choices":[{"finish_reason":"tool_calls"}]}',
     ]);
-    const r = finalizeAccumulator(s, 'm', asProviderId('p'));
+    const r = finalizeAccumulator(s, 'm', asProviderId('p'), 0);
     expect(r.toolCalls.length).toBe(1);
     expect(r.toolCalls[0]?.id).toBe('call_1');
     expect(r.toolCalls[0]?.name).toBe('read_file');
@@ -43,7 +43,7 @@ describe('SSE parser', () => {
       'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c","function":{"name":"write_file","arguments":"not json"}}]}}]}',
       'data: {"choices":[{"finish_reason":"tool_calls"}]}',
     ]);
-    const r = finalizeAccumulator(s, 'm', asProviderId('p'));
+    const r = finalizeAccumulator(s, 'm', asProviderId('p'), 0);
     expect(r.toolCalls.length).toBe(0);
     expect(r.argsErrors.length).toBe(1);
     const err = r.argsErrors[0]?.error as { code?: string } | undefined;
@@ -53,7 +53,7 @@ describe('SSE parser', () => {
   it('ignores [DONE] sentinel and produces finish when none set', () => {
     const s = createSseState();
     apply(s, ['data: [DONE]']);
-    const r = finalizeAccumulator(s, 'm', asProviderId('p'));
+    const r = finalizeAccumulator(s, 'm', asProviderId('p'), 0);
     expect(r.chunks.some((c) => c.type === 'finish')).toBe(true);
   });
 
@@ -62,7 +62,7 @@ describe('SSE parser', () => {
     apply(s, [
       'data: {"choices":[{"delta":{"content":"x"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":2,"cached_prompt_tokens":4}}',
     ]);
-    const r = finalizeAccumulator(s, 'm', asProviderId('p'));
+    const r = finalizeAccumulator(s, 'm', asProviderId('p'), 0);
     const u = r.chunks.find((c) => c.type === 'usage');
     expect(u).toBeTruthy();
     if (u && u.type === 'usage') {

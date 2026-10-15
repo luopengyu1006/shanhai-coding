@@ -104,8 +104,13 @@ export class PromptBuilder {
     sections.push(this.section('system.project', input.projectKnowledge.renderedBlock || ''));
     sections.push(this.section('system.memory', input.memories.renderedBlock || ''));
 
-    const session = this.renderSession(input, activeSkill);
-    sections.push(this.section('system.session', session.text));
+    // §Cache Prefix 改造：把原 system.session 拆为稳定段 + 动态段。
+    //   - 稳定段：workspace / platform / shell / profile / stage / yolo（同 session 内不变）→ 进入 cache 前缀
+    //   - 动态段：当前时间 / 预算剩余 / 工作记忆 / activeSkill / loopGuard → 排除 cache 前缀
+    //   orchestrator 负责把 system.session_dynamic 拼到 history 之后、user 之前，
+    //   让稳定 system 段在 messages 数组中保持连续、可被单断点完整覆盖。
+    const sessionStable = this.renderSessionStable(input);
+    sections.push(this.section('system.session_stable', sessionStable.text));
 
     const toolSchemas = input.tools
       .map((t) => ({
@@ -124,15 +129,20 @@ export class PromptBuilder {
     }));
     sections.push(this.section('history', historyMessages.map((m) => m.content ?? '').join('\n')));
 
+    const sessionDynamic = this.renderSessionDynamic(input, activeSkill);
+    sections.push(this.section('system.session_dynamic', sessionDynamic.text));
+
     const currentMessage: LlmMessage = {
       role: input.currentTurn.role,
       content: this.serializeParts(input.currentTurn.parts),
     };
 
-    // SPEC §5.4：可缓存前缀 = [1]-[4] 与 [6]；[5] system.session 是波动段起点（当前时间/预算剩余等），
-    // [7] history 每轮变化，二者均不得参与 cachePrefixHash
+    // SPEC §5.4（改造后）：可缓存前缀 = 所有稳定段 + tools[]；
+    // system.session_dynamic（当前时间/预算剩余/workingMemory 等每轮变化）与
+    // history 不得参与 cachePrefixHash，由 orchestrator 把动态段排在 history 之后、
+    // user 之前，单断点设在稳定 system + tools 末尾。
     const cachePrefixSections = sections.filter(
-      (s) => s.name !== 'system.session' && s.name !== 'history',
+      (s) => s.name !== 'system.session_dynamic' && s.name !== 'history',
     );
     const cachePrefixHash = sha256Hex(cachePrefixSections.map((s) => s.hash).join('|'));
 
@@ -165,19 +175,32 @@ export class PromptBuilder {
     return { text: lines.join('\n') };
   }
 
-  private renderSession(
-    input: PromptBuildInput,
-    // §19 M4-10：classifier 解析后的 activeSkill 优先（与 build() 内同源计算）
-    activeSkill: { name: string; renderedBody: string } | null,
-  ): { text: string } {
+  private renderSessionStable(input: PromptBuildInput): { text: string } {
+    // §Cache Prefix 改造：仅保留同 session 内不变的部分。
+    //   workspaceRoot / platform / shell / profileId / stage / yoloActive
+    //   在整个 session 生命周期内都是常量，加入 cache 前缀。
     const lines = [
       '# 会话上下文',
-      `- 当前时间: ${input.now}`,
       `- 工作区: ${input.workspaceRoot}`,
       `- 平台/Shell: ${input.platform}/${input.shellType}`,
       `- 活跃 Profile: ${input.profileId}`,
       `- Stage: ${input.stage}`,
       `- YOLO: ${input.yoloActive ? '开启' : '关闭'}`,
+    ];
+    return { text: lines.join('\n') };
+  }
+
+  private renderSessionDynamic(
+    input: PromptBuildInput,
+    // §19 M4-10：classifier 解析后的 activeSkill 优先（与 build() 内同源计算）
+    activeSkill: { name: string; renderedBody: string } | null,
+  ): { text: string } {
+    // §Cache Prefix 改造：每轮变化的内容（当前时间 / 预算剩余 / workingMemory /
+    //   activeSkill / loopGuard）都聚合到这一段，由 orchestrator 把它拼到 history
+    //   之后、user 之前 —— 这样稳定 system 段在 messages 数组中保持连续，
+    //   单断点可覆盖整个稳定前缀。
+    const lines = [
+      `# 当前时间: ${input.now}`,
       `- 预算剩余 tokens: ${input.budgetRemaining}`,
       '',
       '# 工作记忆',

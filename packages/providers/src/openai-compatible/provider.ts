@@ -14,6 +14,7 @@ import {
   buildOpenAiChatBody,
   createSseState,
   finalizeAccumulator,
+  estimatePromptTokensFromRequest,
   type OpenAiChatRequestBody,
   parseSseLine,
   type SseAccumulatorState,
@@ -146,6 +147,9 @@ export class OpenAiCompatibleProvider implements ModelProvider {
     const url = `${this.config.baseUrl.replace(/\/$/, '')}/v1/chat/completions`;
     const body = buildChatRequestBody(req, this.modelId);
     const startMs = Date.now();
+    // §Usage-fallback 配套：在请求发出前预估算 promptTokens（CJK-aware），
+    //   端点不发 usage chunk 时 fallback 用这个值，避免 0。
+    const promptTokensEstimate = estimatePromptTokensFromRequest(req);
 
     const res = await this.fetchImpl(url, buildChatRequestInit(this.config, body, req.signal));
     if (!res.ok || res.body == null) {
@@ -170,20 +174,21 @@ export class OpenAiCompatibleProvider implements ModelProvider {
       return;
     }
 
-    yield* this.streamParsedChunks(res.body, startMs);
-    yield* this.finalizeStream(this.createSseState(), body.model, startMs);
-  }
-
-  private createSseState(): SseAccumulatorState {
-    return createSseState();
+    // §Usage-fallback 关键修复：state 必须跨 streamParsedChunks 和 finalizeStream 共享；
+    //   之前 `createSseState()` 在 finalizeStream 里被重新 new —— state 全空 → finalizeAccumulator
+    //   看不到任何累积的 text/reasoning/tool_calls → §Usage-fallback 永远 emit 0 tokens。
+    //   修法：state 在 chatStream 里 new 一次，传给两个 helper。
+    const state = createSseState();
+    yield* this.streamParsedChunks(res.body, state, startMs);
+    yield* this.finalizeStream(state, body.model, promptTokensEstimate, startMs);
   }
 
   private async *streamParsedChunks(
     body: ReadableStream<Uint8Array>,
+    state: SseAccumulatorState,
     startMs: number,
   ): AsyncGenerator<LlmStreamChunk> {
     const timing: StreamTiming = { ttftMs: 0, firstDelta: true };
-    const state = createSseState();
     const decoder = new TextDecoder();
     const lineBuffer = new SseLineBuffer();
     const reader = body.getReader();
@@ -203,10 +208,11 @@ export class OpenAiCompatibleProvider implements ModelProvider {
   private *finalizeStream(
     state: SseAccumulatorState,
     model: string,
+    promptTokensEstimate: number,
     startMs: number,
   ): Generator<LlmStreamChunk> {
     const timing: StreamTiming = { ttftMs: 0, firstDelta: true };
-    const finalized = finalizeAccumulator(state, model, this.id);
+    const finalized = finalizeAccumulator(state, model, this.id, promptTokensEstimate);
     for (const c of finalized.chunks) {
       yield withUsageTiming(c, timing.ttftMs, startMs);
     }

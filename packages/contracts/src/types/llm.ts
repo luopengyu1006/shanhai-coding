@@ -63,6 +63,12 @@ export interface LlmUsage {
   providerId: ProviderId;
   latencyMs: Milliseconds;
   ttftMs: Milliseconds;
+  /**
+   * §Reasoning-fix：推理模型（DeepSeek-R1 / OpenAI o1 / MiniMax-Reasoner）返回的思维链 token。
+   *   是 completionTokens 的**子集**（不另计），用于"推理 vs 回答"成本分析。
+   *   普通模型不返回此字段 → 0。
+   */
+  reasoningTokens?: TokenCount;
 }
 
 export type LlmStreamChunk =

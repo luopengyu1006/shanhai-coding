@@ -1,6 +1,7 @@
 import {
   asToolCallId,
   type LlmStreamChunk,
+  type LlmRequest,
   type LlmToolSchema,
   ModelToolArgsInvalidError,
   ok,
@@ -8,6 +9,7 @@ import {
   type Result,
   type ToolCallId,
 } from '@shanhai/contracts';
+import { extractUsage, validateDeepSeekCacheInvariant } from './usage-extractor.ts';
 import { convertToolSchemaForOpenAiStrict } from './strict-schema.ts';
 
 export interface SseToolCallAccumulator {
@@ -176,6 +178,10 @@ export function finalizeAccumulator(
   state: SseAccumulatorState,
   modelId: string,
   providerId: ProviderId,
+  // §Usage-fallback 配套：请求侧 prompt token 估算（CJK 感知）。
+  //   fallback 路径下 emit 0 → 改用这个估算值（精度比 response 端略差但**非 0**）。
+  //   真 LLM 走通 stream_options 的路径不走这个参数（usageBuf 已含真实 promptTokens）。
+  promptTokensEstimate: number,
 ): {
   chunks: LlmStreamChunk[];
   toolCalls: Array<{ id: ToolCallId; name: string; args: unknown }>;
@@ -209,23 +215,60 @@ export function finalizeAccumulator(
   }
 
   if (state.usageBuf) {
-    const u = state.usageBuf as Record<string, unknown>;
-    const cachedTokens = (u['prompt_tokens_details'] as Record<string, unknown> | undefined)?.[
-      'cached_tokens'
-    ];
+    // §Usage-multi-source：用 extractUsage 替代硬编码字段读取。
+    //   lookup 链自动兼容 DeepSeek / OpenAI / MiniMax / Anthropic / 自建网关的
+    //   不同字段布局（详见 usage-extractor.ts）。
+    const u = extractUsage(state.usageBuf as Record<string, unknown>);
+    // §DeepSeek-validate：DeepSeek 风格 payload 自带 hit + miss == total 不变量。
+    //   上游网关层（如自建代理）改了字段或漏字段时，这个不变量会被破坏 —— 报警
+    //   让 dev 模式早发现上游契约偏差。仅当 inconsistent 时打 warn。
+    const validation = validateDeepSeekCacheInvariant(
+      state.usageBuf as Record<string, unknown>,
+    );
+    if (validation && !validation.consistent) {
+      // eslint-disable-next-line no-console
+      console.warn(
+        `[shanhai:usage-validate] DeepSeek invariant violated: hit=${validation.hit} + miss=${validation.miss} != total=${validation.total}`,
+      );
+    }
     chunks.push({
       type: 'usage',
       usage: {
-        promptTokens: numberOr(u['prompt_tokens'], 0),
-        completionTokens: numberOr(u['completion_tokens'], 0),
-        cachedPromptTokens: numberOr(u['cached_prompt_tokens'] ?? cachedTokens, 0),
-        costUsd: numberOr(u['cost_usd'], 0),
+        promptTokens: u.promptTokens,
+        completionTokens: u.completionTokens,
+        cachedPromptTokens: u.cachedPromptTokens,
+        costUsd: u.costUsd,
         modelId,
         providerId,
         latencyMs: 0,
         ttftMs: 0,
+        // §Reasoning-fix：透传到 LlmUsage（仅推理模型非 0）。cond ? set : omit 让下游
+        //   区分"模型返 0"（真无思维链）和"模型没返"（普通模型）。下游可选项访问。
+        ...(u.reasoningTokens > 0 ? { reasoningTokens: u.reasoningTokens } : {}),
       },
     });
+  } else {
+    // §Usage-fallback：很多 OpenAI 兼容端（自建网关 / 转发代理 / 模型聚合层）不识别
+    //   `stream_options: {include_usage: true}` 这个 OpenAI 扩展 —— 流全程不 push usage chunk。
+    //   此时 usageBuf 为 undefined；不能传 0 给 orchestrator（→ 右栏 / SQLite usage 表全 0）。
+    //   兜底：用累积的 text 估 completionTokens（state.textBuf），用请求侧估算 promptTokens
+    //   （chatStream 入口预计算，避免 0）。CJK-aware：中文 1 token/char + 英文 4 chars/token。
+    const estimatedCompletion = estimateTokensFromText(state.textBuf);
+    if (estimatedCompletion > 0 || promptTokensEstimate > 0) {
+      chunks.push({
+        type: 'usage',
+        usage: {
+          promptTokens: promptTokensEstimate,
+          completionTokens: estimatedCompletion,
+          cachedPromptTokens: 0,
+          costUsd: 0,
+          modelId,
+          providerId,
+          latencyMs: 0,
+          ttftMs: 0,
+        },
+      });
+    }
   }
   if (state.finishReason) {
     chunks.push({ type: 'finish', finishReason: normalizeFinish(state.finishReason) });
@@ -234,10 +277,54 @@ export function finalizeAccumulator(
   return { chunks, toolCalls, argsErrors };
 }
 
-function numberOr(v: unknown, fallback: number): number {
-  if (typeof v === 'number' && Number.isFinite(v)) return v;
-  if (typeof v === 'string' && v.length > 0 && !Number.isNaN(Number(v))) return Number(v);
-  return fallback;
+/**
+ * §Usage-fallback：文本长度 → token 数（CJK 感知）。
+ *
+ *   GPT 系 BPE tokenizer 实测：
+ *     - 英文 / 代码 / 数字 / 标点：≈ 1 token / 4 chars
+ *     - 中文 / 日文 / 韩文（CJK U+4E00-9FFF / U+3040-30FF / U+AC00-D7AF）：≈ 1 token / 1 char
+ *     - emoji / 罕见字符：≈ 1-2 token / char（混入 CJK rate 已包含）
+ *
+ *   旧实现 `text.length / 4` 对中文场景低估 4 倍。CJK-aware 分桶估计算上略慢一点，
+ *   但对中文为主的 MINIMAX-M3 等模型数量级准确（dev / cache 命中率分析都依赖此）。
+ *
+ *   真 tiktoken / @anthropic-ai/tokenizer 留给后续 §Usage-fallback-v2。
+ *
+ *   exported for testing。
+ */
+export function estimateTokensFromText(text: string): number {
+  if (text.length === 0) return 0;
+  let cjkCount = 0;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    // CJK Unified Ideographs + Hiragana + Katakana + Hangul
+    if (
+      (code >= 0x4e00 && code <= 0x9fff) ||
+      (code >= 0x3040 && code <= 0x30ff) ||
+      (code >= 0xac00 && code <= 0xd7af)
+    ) {
+      cjkCount++;
+    }
+  }
+  const nonCjk = text.length - cjkCount;
+  return cjkCount + Math.ceil(nonCjk / 4);
+}
+
+/**
+ * §Usage-fallback 配套：请求侧 prompt token 估算（CJK 感知）。
+ *   端点不发 usage chunk 时，SSE 解析里只有 response 文本（state.textBuf），
+ *   prompt 端只能从 req.messages 反推。用 CJK-aware estimateTokensFromText。
+ */
+export function estimatePromptTokensFromRequest(req: LlmRequest): number {
+  let total = 0;
+  for (const m of req.messages) {
+    if (typeof m === 'object' && m !== null && 'content' in m) {
+      const c = (m as { content: unknown }).content;
+      if (typeof c === 'string') total += estimateTokensFromText(c);
+      // tool_calls / 多模态 content array 暂时不估（罕见 + 数据形态多）；后续按需扩展
+    }
+  }
+  return total;
 }
 
 function normalizeFinish(
@@ -275,6 +362,13 @@ export interface OpenAiChatRequestBody {
   model: string;
   messages: unknown[];
   stream: true;
+  /**
+   * §Usage-fix：让 OpenAI 在流尾端额外推送一条 chunk 仅含 usage（prompt/completion/cached tokens）。
+   *   不设这条 OpenAI 不发 usage → orchestrator.acc* 永远 0 → run.completed.usage 全 0
+   *   → 右栏 legacy Dashboard 累加 0+0+0 = 0、SQLite usage 表空、DashboardV2 返空。
+   *   OpenAI 官方接口要求（stream_options.include_usage）。多数 OpenAI 兼容端也认。
+   */
+  stream_options?: { include_usage: true };
   tools?: Array<{
     type: 'function';
     function: { name: string; description?: string; parameters?: unknown; strict?: boolean };
@@ -314,6 +408,10 @@ export function buildOpenAiChatBody(
     model: modelId,
     messages,
     stream: true,
+    // §Usage-fix：OpenAI 流式默认不发 usage；显式开启才会在流尾 push 一条
+    //   `data: {...,"usage":{...},"choices":[]}` 的 chunk。多数 OpenAI 兼容端都支持
+    //   （vLLM / Ollama / DeepSeek / 自建网关）；遇到不认的直接被服务端忽略。
+    stream_options: { include_usage: true },
   };
   if (r.tools && r.tools.length > 0) {
     // J-5 / PROGRESS §81 / §34.4.1 L4.2：OpenAI strict mode 接真 — tools

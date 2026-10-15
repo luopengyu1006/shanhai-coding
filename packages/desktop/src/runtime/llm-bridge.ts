@@ -55,10 +55,26 @@ export function selectDesktopProvider(): {
   };
 }
 
-/** echo provider：单轮把 user 文本原样回声 */
+/** echo provider：单轮把 user 文本原样回声。
+ *
+ * §Echo-usage-fix：之前 echo provider 只 yield text_delta + finish，没有 usage chunk →
+ *   orchestrator.accPrompt/accCompletion/accCost 永远 0 → run.completed.usage 全 0
+ *   → 右栏 legacy Dashboard 累加 0+0+0 = 0；同时 SQLite `usage` 表空 →
+ *   DashboardV2 byRole/byModel 返空。两者都不刷新。
+ *
+ * 修法：echo 也发 usage chunk，用启发式按 text.length / 4 估 token 数；
+ *   cost 用固定单价（USD/1k tokens）—— 数字不真实但**非 0**，右栏就能动起来。
+ *   设了 OPENAI_API_KEY 走真 LLM 后，这段代码路径完全不参与（用 OpenAiCompatibleProvider）。
+ */
 function createEchoProvider(model: string): {
   chatStream(req: LlmRequest): AsyncIterable<LlmStreamChunk>;
 } {
+  // §Echo-usage-fix：启发式 token 估算（4 chars / token 是常见近似）。
+  //   真实 LLM 不走这条路径；这是给 dev 模式留个能动的数字。
+  const ECHO_TOKEN_RATE = 4;
+  // §Echo-usage-fix：echo 模式下的虚构单价。$0.001 / 1k tokens 是 gpt-4o-mini 量级；
+  //   数字不重要，关键是让右栏有变化。
+  const ECHO_USD_PER_1K = 0.001;
   return {
     chatStream(req: LlmRequest): AsyncIterable<LlmStreamChunk> {
       return (async function* (): AsyncIterable<LlmStreamChunk> {
@@ -72,7 +88,33 @@ function createEchoProvider(model: string): {
           `当前未设 OPENAI_API_KEY，走 echo fallback（不会调真 LLM）。\n` +
           `设上 OPENAI_API_KEY=sk-...（或写到 ~/.shanhai/config.json 的 default profile）后重启即可。\n\n` +
           `你刚说：「${userText}」`;
+        // §Echo-usage-fix：先 yield 文本；finish 之前 yield usage chunk
         yield { type: 'text_delta', text: note };
+        // 估算：prompt = 所有消息文本长度 / 4（echo 不计 cache；估计偏高可接受）
+        const promptChars = req.messages.reduce(
+          (acc, m) => acc + (typeof m === 'object' && 'content' in m ? String((m as { content: unknown }).content ?? '').length : 0),
+          0,
+        );
+        const promptTokens = Math.ceil(promptChars / ECHO_TOKEN_RATE);
+        const completionTokens = Math.ceil(note.length / ECHO_TOKEN_RATE);
+        const costUsd =
+          ((promptTokens + completionTokens) / 1000) * ECHO_USD_PER_1K;
+        yield {
+          type: 'usage',
+          usage: {
+            promptTokens,
+            completionTokens,
+            cachedPromptTokens: 0,
+            costUsd,
+            modelId: model,
+            // §Echo-usage-fix：'desktop-echo' 不是 contracts 里的标准 ProviderId，
+            //   用 asProviderId 走品牌类型转换；recordUsageChunk 写入 SQLite 时
+            //   此字段可能不匹配 ProviderConfig.id，但 cost/cap 计算只用值不用字符串。
+            providerId: asProviderId('desktop-echo'),
+            latencyMs: 0,
+            ttftMs: 0,
+          },
+        };
         yield { type: 'finish', finishReason: 'stop' };
       })();
     },

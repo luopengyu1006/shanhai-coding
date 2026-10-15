@@ -192,14 +192,16 @@ describe('PromptBuilder', () => {
       yoloActive: false,
       budgetRemaining: 100_000,
     });
-    expect(out.sections.length).toBe(7);
+    // §Cache Prefix 改造：拆出 system.session_dynamic 后 sections 数为 8
+    expect(out.sections.length).toBe(8);
     expect(out.sections[0]?.name).toBe('system.core');
     expect(out.sections[1]?.name).toBe('system.capabilities');
     expect(out.sections[2]?.name).toBe('system.project');
     expect(out.sections[3]?.name).toBe('system.memory');
-    expect(out.sections[4]?.name).toBe('system.session');
+    expect(out.sections[4]?.name).toBe('system.session_stable');
     expect(out.sections[5]?.name).toBe('tools[]');
     expect(out.sections[6]?.name).toBe('history');
+    expect(out.sections[7]?.name).toBe('system.session_dynamic');
   });
 
   it('§19 M4-10：classifier hit → activeSkill 自动注入到 system.session 段', () => {
@@ -249,7 +251,7 @@ describe('PromptBuilder', () => {
       yoloActive: false,
       budgetRemaining: 100_000,
     });
-    const sessionSection = out.sections.find((s) => s.name === 'system.session');
+    const sessionSection = out.sections.find((s) => s.name === 'system.session_dynamic');
     expect(sessionSection?.text).toContain('# 激活 Skill: code-review');
     expect(sessionSection?.text).toContain('1. Read');
   });
@@ -294,7 +296,7 @@ describe('PromptBuilder', () => {
       yoloActive: false,
       budgetRemaining: 100_000,
     });
-    const sessionSection = out.sections.find((s) => s.name === 'system.session');
+    const sessionSection = out.sections.find((s) => s.name === 'system.session_dynamic');
     expect(sessionSection?.text).not.toContain('# 激活 Skill:');
   });
 
@@ -347,8 +349,218 @@ describe('PromptBuilder', () => {
       yoloActive: false,
       budgetRemaining: 100_000,
     });
-    const sessionSection = out.sections.find((s) => s.name === 'system.session');
+    const sessionSection = out.sections.find((s) => s.name === 'system.session_dynamic');
     expect(sessionSection?.text).toContain('# 激活 Skill: explicit-skill');
     expect(sessionSection?.text).not.toContain('auto-skill');
+  });
+
+  // §Cache Prefix 改造 §5.4：动态段（当前时间 / 预算 / workingMemory / loopGuardNudges
+  //   / activeSkill）变化不应影响 cachePrefixHash —— 它们都属于 system.session_dynamic
+  //   或 history，filter 已排除。
+  it('cachePrefixHash 稳定：当 workingMemory 变化时不变', () => {
+    const b = new PromptBuilder();
+    const base = {
+      session: buildSession(),
+      now: '2026-09-23T10:00:00.000Z',
+      tools: buildTools(),
+      memories: { renderedBlock: '' },
+      projectKnowledge: { renderedBlock: '' },
+      workingMemory: { renderedBlock: '' },
+      history: [],
+      currentTurn: {
+        role: 'user' as const,
+        parts: [{ type: 'text', text: 'hi' }],
+        createdAt: '2026-09-23T10:00:00.000Z',
+      },
+      stage: 'explore' as const,
+      activeSkill: null,
+      loopGuardNudges: [],
+      workspaceRoot: '/tmp/ws',
+      platform: 'linux' as const,
+      shellType: 'bash',
+      profileId: 'p1',
+      yoloActive: false,
+      budgetRemaining: 100_000,
+    };
+    const o1 = b.build(base);
+    const o2 = b.build({ ...base, workingMemory: { renderedBlock: '# 新工作记忆\n- a\n- b' } });
+    expect(o1.cachePrefixHash).toBe(o2.cachePrefixHash);
+  });
+
+  it('cachePrefixHash 稳定：当 budgetRemaining 变化时不变', () => {
+    const b = new PromptBuilder();
+    const base = {
+      session: buildSession(),
+      now: '2026-09-23T10:00:00.000Z',
+      tools: buildTools(),
+      memories: { renderedBlock: '' },
+      projectKnowledge: { renderedBlock: '' },
+      workingMemory: { renderedBlock: '' },
+      history: [],
+      currentTurn: {
+        role: 'user' as const,
+        parts: [{ type: 'text', text: 'hi' }],
+        createdAt: '2026-09-23T10:00:00.000Z',
+      },
+      stage: 'explore' as const,
+      activeSkill: null,
+      loopGuardNudges: [],
+      workspaceRoot: '/tmp/ws',
+      platform: 'linux' as const,
+      shellType: 'bash',
+      profileId: 'p1',
+      yoloActive: false,
+      budgetRemaining: 100_000,
+    };
+    const o1 = b.build(base);
+    const o2 = b.build({ ...base, budgetRemaining: 50_000 });
+    expect(o1.cachePrefixHash).toBe(o2.cachePrefixHash);
+  });
+
+  it('cachePrefixHash 稳定：当 loopGuardNudges 变化时不变', () => {
+    const b = new PromptBuilder();
+    const base = {
+      session: buildSession(),
+      now: '2026-09-23T10:00:00.000Z',
+      tools: buildTools(),
+      memories: { renderedBlock: '' },
+      projectKnowledge: { renderedBlock: '' },
+      workingMemory: { renderedBlock: '' },
+      history: [],
+      currentTurn: {
+        role: 'user' as const,
+        parts: [{ type: 'text', text: 'hi' }],
+        createdAt: '2026-09-23T10:00:00.000Z',
+      },
+      stage: 'explore' as const,
+      activeSkill: null,
+      loopGuardNudges: [],
+      workspaceRoot: '/tmp/ws',
+      platform: 'linux' as const,
+      shellType: 'bash',
+      profileId: 'p1',
+      yoloActive: false,
+      budgetRemaining: 100_000,
+    };
+    const o1 = b.build(base);
+    const o2 = b.build({ ...base, loopGuardNudges: ['避免重复调用 read_file'] });
+    expect(o1.cachePrefixHash).toBe(o2.cachePrefixHash);
+  });
+
+  it('cachePrefixHash 稳定：当 activeSkill 变化时不变', () => {
+    const b = new PromptBuilder();
+    const base = {
+      session: buildSession(),
+      now: '2026-09-23T10:00:00.000Z',
+      tools: buildTools(),
+      memories: { renderedBlock: '' },
+      projectKnowledge: { renderedBlock: '' },
+      workingMemory: { renderedBlock: '' },
+      history: [],
+      currentTurn: {
+        role: 'user' as const,
+        parts: [{ type: 'text', text: 'hi' }],
+        createdAt: '2026-09-23T10:00:00.000Z',
+      },
+      stage: 'explore' as const,
+      activeSkill: null,
+      loopGuardNudges: [],
+      workspaceRoot: '/tmp/ws',
+      platform: 'linux' as const,
+      shellType: 'bash',
+      profileId: 'p1',
+      yoloActive: false,
+      budgetRemaining: 100_000,
+    };
+    const o1 = b.build(base);
+    const o2 = b.build({
+      ...base,
+      activeSkill: { name: 'code-review', renderedBody: '# 激活 Skill: code-review\nbody' },
+    });
+    expect(o1.cachePrefixHash).toBe(o2.cachePrefixHash);
+  });
+
+  it('cachePrefixHash 稳定：当 history 内容变化时不变', () => {
+    const b = new PromptBuilder();
+    const base = {
+      session: buildSession(),
+      now: '2026-09-23T10:00:00.000Z',
+      tools: buildTools(),
+      memories: { renderedBlock: '' },
+      projectKnowledge: { renderedBlock: '' },
+      workingMemory: { renderedBlock: '' },
+      history: [],
+      currentTurn: {
+        role: 'user' as const,
+        parts: [{ type: 'text', text: 'hi' }],
+        createdAt: '2026-09-23T10:00:00.000Z',
+      },
+      stage: 'explore' as const,
+      activeSkill: null,
+      loopGuardNudges: [],
+      workspaceRoot: '/tmp/ws',
+      platform: 'linux' as const,
+      shellType: 'bash',
+      profileId: 'p1',
+      yoloActive: false,
+      budgetRemaining: 100_000,
+    };
+    const o1 = b.build(base);
+    const o2 = b.build({
+      ...base,
+      history: [
+        {
+          role: 'user' as const,
+          parts: [{ type: 'text', text: 'first turn' }],
+          createdAt: '2026-09-23T10:00:00.000Z',
+        },
+        {
+          role: 'assistant' as const,
+          parts: [{ type: 'text', text: 'first reply' }],
+          createdAt: '2026-09-23T10:00:01.000Z',
+        },
+      ],
+    });
+    expect(o1.cachePrefixHash).toBe(o2.cachePrefixHash);
+  });
+
+  // §Cache Prefix 改造 §5.4：动态段的 section 文本内容应该实际反映对应字段
+  it('system.session_stable 不含当前时间 / 预算 / workingMemory（仅稳定字段）', () => {
+    const b = new PromptBuilder();
+    const out = b.build({
+      session: buildSession(),
+      now: '2026-09-23T10:00:00.000Z',
+      tools: buildTools(),
+      memories: { renderedBlock: '' },
+      projectKnowledge: { renderedBlock: '' },
+      workingMemory: { renderedBlock: '# 重要工作记忆\n- a\n- b' },
+      history: [],
+      currentTurn: {
+        role: 'user' as const,
+        parts: [{ type: 'text', text: 'hi' }],
+        createdAt: '2026-09-23T10:00:00.000Z',
+      },
+      stage: 'explore' as const,
+      activeSkill: null,
+      loopGuardNudges: ['nudge'],
+      workspaceRoot: '/tmp/ws',
+      platform: 'linux' as const,
+      shellType: 'bash',
+      profileId: 'p1',
+      yoloActive: false,
+      budgetRemaining: 50_000,
+    });
+    const stable = out.sections.find((s) => s.name === 'system.session_stable');
+    const dynamic = out.sections.find((s) => s.name === 'system.session_dynamic');
+    expect(stable?.text).not.toContain('当前时间');
+    expect(stable?.text).not.toContain('预算剩余');
+    expect(stable?.text).not.toContain('工作记忆');
+    expect(stable?.text).not.toContain('重要工作记忆');
+    expect(stable?.text).toContain('工作区: /tmp/ws');
+    expect(dynamic?.text).toContain('当前时间: 2026-09-23T10:00:00.000Z');
+    expect(dynamic?.text).toContain('预算剩余 tokens: 50000');
+    expect(dynamic?.text).toContain('# 工作记忆');
+    expect(dynamic?.text).toContain('重要工作记忆');
+    expect(dynamic?.text).toContain('LoopGuard 提示');
   });
 });

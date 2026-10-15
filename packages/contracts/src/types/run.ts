@@ -24,6 +24,12 @@ export interface RunUsage {
   llmCalls: number;
   toolCalls: number;
   durationMs: number;
+  /**
+   * §Reasoning-fix：推理模型（DeepSeek-R1 / OpenAI o1 / MiniMax-Reasoner）思维链 token。
+   *   completionTokens 的**子集**（不另计），用于"推理 vs 回答"成本分析。
+   *   普通模型不返回此字段 → 0。
+   */
+  reasoningTokens?: TokenCount;
   byRole: Record<ModelRole, RoleUsage>;
 }
 
