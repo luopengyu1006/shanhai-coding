@@ -150,7 +150,7 @@ describe('applyStoreToProps — trace 域', () => {
 
   it('traceStore=null → trace 域保持 base（fallback）', () => {
     const base = makeBaseProps();
-    const merged = applyStoreToProps(base, null, null, null, null, null, null, null, null);
+    const merged = applyStoreToProps(base, null, null, null, null, null, null);
     expect(merged.traceRunId).toBe('seed-run');
     expect(merged.traceSpans?.[0]?.id).toBe('seed-1');
   });
@@ -162,7 +162,7 @@ describe('applyStoreToProps — trace 域', () => {
       runId: 'live-run',
       spans: [makeSpan({ id: 'live-1' })],
     };
-    const merged = applyStoreToProps(base, null, null, null, null, null, null, null, ts);
+    const merged = applyStoreToProps(base, null, null, null, null, null, null, ts);
     expect(merged.traceRunId).toBe('live-run');
     expect(merged.traceSpans?.[0]?.id).toBe('live-1');
   });
@@ -170,7 +170,7 @@ describe('applyStoreToProps — trace 域', () => {
   it('traceStore.spans 为空 → 保留 base.spans（fallback）', () => {
     const base = makeBaseProps();
     const ts: TraceState = { ...initialTraceState, busy: true };
-    const merged = applyStoreToProps(base, null, null, null, null, null, null, null, ts);
+    const merged = applyStoreToProps(base, null, null, null, null, null, null, ts);
     expect(merged.traceSpans?.[0]?.id).toBe('seed-1');
     expect(merged.traceBusy).toBe(true);
   });
@@ -189,7 +189,7 @@ describe('applyStoreToProps — trace 域', () => {
       busy: true,
       error: 'fail',
     };
-    const merged = applyStoreToProps(base, null, null, null, null, null, null, null, ts);
+    const merged = applyStoreToProps(base, null, null, null, null, null, null, ts);
     expect(merged.traceRunId).toBe('live');
     expect(merged.traceSpans?.[0]?.id).toBe('live-span');
     expect(merged.traceSelectedSpanId).toBe('live-span');
@@ -206,7 +206,7 @@ describe('applyStoreToProps — trace 域', () => {
       spans: [makeSpan()],
       busy: true,
     };
-    applyStoreToProps(base, null, null, null, null, null, null, null, ts);
+    applyStoreToProps(base, null, null, null, null, null, null, ts);
     expect(JSON.stringify(base)).toBe(snapshot);
   });
 });

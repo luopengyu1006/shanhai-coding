@@ -5,7 +5,7 @@
  *    1. context/store 都为 null → 走 props-only 投影
  *       （向后兼容 main.test.tsx 29 个直渲染用例）
  *    2. context=null，store 提供（直接 createXxxStore + dispatch）→ 走 store 投影
- *    3. §P1-C 升级：用 createHarness() 走完整 8 域 e2e 链路（bridge.emitEvent → 8 store）
+ *    3. §P1-C 升级：用 createHarness() 走完整 7 域 e2e 链路（bridge.emitEvent → 7 store）
  *       覆盖整链路 → hook 输出
  *
  *  范式：useSyncExternalStore + selectXxx(ctx ?? props, state)
@@ -16,13 +16,11 @@ import { type ReactNode, useEffect } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
 import type { AppProps } from '../../main.tsx';
-import { createHistoryStore } from '../../store/history-store.ts';
 import { createMcpStore } from '../../store/mcp-store.ts';
 import { createPermissionStore } from '../../store/permission-store.ts';
 import { createSkillsStore } from '../../store/skills-store.ts';
 import { createTaskStore } from '../../store/task-store.ts';
 import { createTraceStore } from '../../store/trace-store.ts';
-import { type HistoryStore, HistoryStoreContext } from '../../store/use-history-store.tsx';
 import { type McpStore, McpStoreContext } from '../../store/use-mcp-store.tsx';
 import { type PermissionStore, PermissionStoreContext } from '../../store/use-permission-store.tsx';
 import { type SkillsStore, SkillsStoreContext } from '../../store/use-skills-store.tsx';
@@ -31,7 +29,6 @@ import { type TraceStore, TraceStoreContext } from '../../store/use-trace-store.
 import { createHarness, type Harness } from '../../test-utils/electron-harness.tsx';
 import { useMcpSettingsPanelProps } from './use-mcp-settings-panel-props.ts';
 import { usePermissionRulesPanelProps } from './use-permission-rules-panel-props.ts';
-import { useSessionHistoryPanelProps } from './use-session-history-panel-props.ts';
 import { useSkillsCatalogPanelProps } from './use-skills-catalog-panel-props.ts';
 import { useTaskPanelProps } from './use-task-panel-props.ts';
 import { useTracePanelProps } from './use-trace-panel-props.ts';
@@ -464,75 +461,6 @@ describe('hooks/panels/useMcpSettingsPanelProps — ADR-0082 范式', () => {
   });
 });
 
-describe('hooks/panels/useSessionHistoryPanelProps — ADR-0082 范式', () => {
-  it('store=null → sessions=[] / searchQuery="" / busy=false', () => {
-    const p = { ...baseProps() } as AppProps;
-    const r = captureHook(() => useSessionHistoryPanelProps(p));
-    expect(r.current?.sessions).toEqual([]);
-    expect(r.current?.searchQuery).toBe('');
-    expect(r.current?.caseInsensitive).toBe(false);
-    expect(r.current?.searching).toBe(false);
-    expect(r.current?.showArchived).toBe(false);
-    expect(r.current?.busy).toBe(false);
-    expect(r.current?.error).toBeNull();
-  });
-
-  it('store 提供 → 走 store 投影', () => {
-    const store: HistoryStore = createHistoryStore();
-    store.dispatch({ type: 'setSearchQuery', value: 'feat' });
-    const p = { ...baseProps() } as AppProps;
-    function WithStore(): ReactNode {
-      const r = useSessionHistoryPanelProps(p);
-      return <div data-query={r.searchQuery} />;
-    }
-    const html = renderToStaticMarkup(
-      <HistoryStoreContext.Provider value={store}>
-        <WithStore />
-      </HistoryStoreContext.Provider>,
-    );
-    expect(html).toContain('data-query="feat"');
-  });
-
-  it('§P1-C：bridge → store → hook 整链路', () => {
-    const h = createHarness();
-    h.dispatch({
-      kind: 'history.list',
-      at: new Date().toISOString(),
-      sessionId: h.sessionId,
-      sessions: [
-        {
-          id: 's1',
-          title: 'audit',
-          projectKey: '/r',
-          status: 'idle',
-          tags: ['prod'],
-          parentSessionId: null,
-          createdAt: '2026-10-01T00:00:00.000Z',
-          updatedAt: '2026-10-12T10:30:00.000Z',
-          lastEventSeq: 5,
-        },
-      ],
-    } as never);
-    expect(h.stores.historyStore.getState().sessions.length).toBe(1);
-    const p = { ...baseProps(), onExportHistorySession: vi.fn() } as AppProps;
-    function W(): ReactNode {
-      const r = useSessionHistoryPanelProps(p);
-      return (
-        <div
-          data-visible={String(r.visible)}
-          data-count={String(r.sessions.length)}
-          data-title={r.sessions[0]?.title ?? ''}
-        />
-      );
-    }
-    const html = renderToStaticMarkup(
-      <HistoryStoreContext.Provider value={h.stores.historyStore}>
-        <W />
-      </HistoryStoreContext.Provider>,
-    );
-    expect(html).toContain('data-visible="true"');
-    expect(html).toContain('data-count="1"');
-    expect(html).toContain('data-title="audit"');
-    h.teardown();
-  });
-});
+// v1.83+ 阶段 C：history 域已并入 sessionStore（活跃列表），useSessionHistoryPanelProps
+//   与对应 store/Provider/组件（SessionWithHistory / SessionHistoryPanel）已整体删除。
+//   详见 ADR-0046。

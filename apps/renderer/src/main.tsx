@@ -18,10 +18,6 @@ import type {
   McpTransport,
 } from './app/mcp-settings-panel.tsx';
 import type { PermissionRuleView, PermissionScope } from './app/permission-rules.tsx';
-import type {
-  SessionHistoryItemView,
-  SessionHistorySearchResultView,
-} from './app/session-history.tsx';
 import type { SkillCatalogView, SkillsOriginFilter } from './app/skills-catalog.tsx';
 import type { ScheduledTaskView, TaskKind, TaskRunView } from './app/task-panel.tsx';
 import { type SpanDetailView, type SpanView, TracePanel } from './app/trace.tsx';
@@ -32,10 +28,9 @@ import {
 } from './components/chat/ChatMessage.tsx';
 import { SettingsDialog, type SettingsTab } from './components/overlays/SettingsDialog.tsx';
 import { TaskDrawer } from './components/overlays/TaskDrawer.tsx';
-import { SessionWithHistory } from './components/session/SessionWithHistory.tsx';
+import { SessionList } from './components/session/SessionList.tsx';
 import { useMcpSettingsPanelProps } from './hooks/panels/use-mcp-settings-panel-props.ts';
 import { usePermissionRulesPanelProps } from './hooks/panels/use-permission-rules-panel-props.ts';
-import { useSessionHistoryPanelProps } from './hooks/panels/use-session-history-panel-props.ts';
 import { useSkillsCatalogPanelProps } from './hooks/panels/use-skills-catalog-panel-props.ts';
 import { useTaskPanelProps } from './hooks/panels/use-task-panel-props.ts';
 import { useTracePanelProps } from './hooks/panels/use-trace-panel-props.ts';
@@ -212,27 +207,6 @@ export interface AppProps {
   permissionRulesError?: string | null;
   onFilterPermissionRules?(next: PermissionScope): void;
   onRemovePermissionRule?(id: string): void;
-  // §19 M5-09 / ADR-0046：会话历史管理面板数据 + 回调（caller 负责 invoke IPC）
-  //   全部 optional —— 不接 history store 的 caller 不传也能渲染（向后兼容）
-  historySessions?: readonly SessionHistoryItemView[];
-  historySelectedId?: string | null;
-  historySearchQuery?: string;
-  historyCaseInsensitive?: boolean;
-  historySearchResult?: SessionHistorySearchResultView | null;
-  historySearching?: boolean;
-  historyShowArchived?: boolean;
-  historyBusy?: boolean;
-  historyError?: string | null;
-  onToggleHistoryShowArchived?(): void;
-  onRefreshHistory?(): void;
-  onSelectHistorySession?(id: string): void;
-  onExportHistorySession?(id: string): void;
-  onArchiveToggleHistorySession?(id: string, archived: boolean): void;
-  onSetHistorySessionTags?(id: string, tags: readonly string[]): void;
-  onSearchHistoryQuery?(value: string): void;
-  onToggleHistoryCaseInsensitive?(): void;
-  onSubmitHistorySearch?(): void;
-  onClearHistorySearch?(): void;
   // §19 M4-09 / ADR-0052：Skills 加载器面板数据 + 回调（caller 负责 invoke IPC）
   //   全部 optional —— 不接 skills store 的 caller 不传也能渲染（向后兼容）
   skillsCatalog?: readonly SkillCatalogView[];
@@ -409,11 +383,10 @@ function selectVisibleMessages(props: AppProps) {
   return props.messages;
 }
 
-// §P1 / ADR-0082：6 个 panel hook 全部抽到 hooks/panels/，main.tsx 只导入。
-//   6 个文件：
+// §P1 / ADR-0082：5 个 panel hook 全部抽到 hooks/panels/，main.tsx 只导入。
+//   5 个文件：
 //     - useTaskPanelProps
 //     - usePermissionRulesPanelProps
-//     - useSessionHistoryPanelProps
 //     - useTracePanelProps
 //     - useSkillsCatalogPanelProps
 //     - useMcpSettingsPanelProps
@@ -755,24 +728,44 @@ function ZhLeftSidebar(props: {
   onCreateSession(): void;
   onDeleteSession?: ((id: string) => void) | undefined;
   onClearAllSessions?: (() => void) | undefined;
-  historyPanelProps: ReturnType<typeof useSessionHistoryPanelProps>;
-  density?: 'wide' | 'compact' | 'narrow';
 }): ReactNode {
   return (
     <aside className="zh-sidebar zh-sidebar--left">
       <div className="zh-sidebar-head">
         <span className="zh-sidebar-title">会话 · Sessions</span>
+        {/* 顶栏右侧的「+ 新建」按钮：纯图标（朱砂印角），与顶栏 zh-topbar-tool-btn
+            风格同源；compact/narrow density 下由 legacy-compat.css
+            :where(data-density=...) 规则整体隐去。 */}
+        <button
+          type="button"
+          className="zh-sidebar-create"
+          onClick={props.onCreateSession}
+          data-testid="zh-sidebar-create-session"
+          aria-label="新建会话"
+          title="新建会话"
+        >
+          <svg
+            className="zh-sidebar-create-icon"
+            viewBox="0 0 16 16"
+            width="14"
+            height="14"
+            focusable="false"
+            aria-hidden="true"
+          >
+            {/* 「+」朱砂印：圆角线段 + 中心小圆点（呼应 zh-topbar-tool-btn 的字形 glyph） */}
+            <line x1="8" y1="3" x2="8" y2="13" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+            <line x1="3" y1="8" x2="13" y2="8" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+          </svg>
+        </button>
       </div>
       <div className="zh-sidebar-body">
-        <SessionWithHistory
+        <SessionList
           sessions={props.sessions}
           activeSessionId={props.activeSessionId}
-          onSelectSession={props.onSelectSession}
-          onCreateSession={props.onCreateSession}
-          onDeleteSession={props.onDeleteSession}
-          onClearAllSessions={props.onClearAllSessions}
-          historyPanelProps={props.historyPanelProps}
-          {...(props.density ? { density: props.density } : {})}
+          onSelect={props.onSelectSession}
+          onCreate={props.onCreateSession}
+          {...(props.onDeleteSession ? { onDelete: props.onDeleteSession } : {})}
+          {...(props.onClearAllSessions ? { onClearAll: props.onClearAllSessions } : {})}
         />
       </div>
     </aside>
@@ -887,7 +880,6 @@ export function App(props: AppProps): ReactNode {
   const visibleMessages = selectVisibleMessages(props);
   const taskPanelProps = useTaskPanelProps(props);
   const permissionPanelProps = usePermissionRulesPanelProps(props);
-  const historyPanelProps = useSessionHistoryPanelProps(props);
   const dashboardV2Node = buildDashboardV2Node(props);
   const tracePanelProps = useTracePanelProps(props);
   const skillsPanelProps = useSkillsCatalogPanelProps(props);
@@ -929,7 +921,7 @@ export function App(props: AppProps): ReactNode {
       {overlayNodes.uncommittedNode}
 
       <div className="zh-main" data-active-session={props.activeSessionId ?? ''}>
-        {leftVisible ? <AppLeftSidebar {...props} historyPanelProps={historyPanelProps} /> : null}
+        {leftVisible ? <AppLeftSidebar {...props} /> : null}
 
         <ZhCenterColumn
           visibleMessages={visibleMessages}
@@ -1133,11 +1125,7 @@ function buildOverlayNodes(props: AppProps): {
 
 // ─── 拆出 App 内部分渲染单元以降低主函数 complexity ──────────────
 
-function AppLeftSidebar(
-  props: AppProps & {
-    historyPanelProps: ReturnType<typeof useSessionHistoryPanelProps>;
-  },
-): ReactNode {
+function AppLeftSidebar(props: AppProps): ReactNode {
   return (
     <ZhLeftSidebar
       activeSessionId={props.activeSessionId}
@@ -1146,7 +1134,6 @@ function AppLeftSidebar(
       onCreateSession={props.onCreateSession}
       onDeleteSession={props.onDeleteSession}
       onClearAllSessions={props.onClearAllSessions}
-      historyPanelProps={props.historyPanelProps}
     />
   );
 }

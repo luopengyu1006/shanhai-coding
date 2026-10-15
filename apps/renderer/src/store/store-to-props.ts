@@ -12,7 +12,7 @@
  *    - store 缺位（Provider 未挂）→ 返纯 AppProps（保持 main.test.tsx 兼容）
  *    - 投影不可变（不修改原 props / store）
  *
- *  后续扩展：MCP / permissions / history / skills / dashboard v2 / trace
+ *  后续扩展：MCP / permissions / skills / dashboard v2 / trace
  *  域的 store 投影按需补。
  */
 
@@ -25,7 +25,6 @@ import type {
 import type { McpToolView } from '../app/mcp-settings-panel.tsx';
 import type { AppProps } from '../main.tsx';
 import type { DashboardV2State } from './dashboard-v2-store.ts';
-import type { HistoryState } from './history-store.ts';
 import type { McpState } from './mcp-store.ts';
 import type { PermissionState } from './permission-store.ts';
 import type { SessionState, StoreDashboard, StoreMessage } from './session-store.ts';
@@ -34,7 +33,7 @@ import type { TaskState } from './task-store.ts';
 import type { TraceState } from './trace-store.ts';
 
 /**
- * §C+：把 store 维护的 session / task / mcp / permission / history / skills / dashboard v2 / trace
+ * §C+：把 store 维护的 session / task / mcp / permission / skills / dashboard v2 / trace
  *   域状态叠加到 AppProps 上。
  *   字段覆盖关系（session 域）：
  *     - sessions：从 store.messagesBySession 提取 sessionId → 构造 session meta
@@ -54,10 +53,6 @@ import type { TraceState } from './trace-store.ts';
  *   字段覆盖关系（permission 域）：
  *     - permissionRules / permissionRulesScope / permissionRulesBusy / permissionRulesError
  *       全权从 permission store；store 缺位时保留 base。
- *   字段覆盖关系（history 域）：
- *     - historySessions / historySelectedId / historySearchQuery / historyCaseInsensitive /
- *       historySearchResult / historySearching / historyShowArchived / historyBusy / historyError
- *       全权从 history store；store 缺位时保留 base。
  *   字段覆盖关系（skills 域）：
  *     - skillsCatalog / skillsOriginFilter / skillsTotalCount / skillsActivatedCount /
  *       skillsBusy / skillsError 全权从 skills store；store 缺位时保留 base。
@@ -76,7 +71,6 @@ export function applyStoreToProps(
   taskStore: TaskState | null = null,
   mcpStore: McpState | null = null,
   permissionStore: PermissionState | null = null,
-  historyStore: HistoryState | null = null,
   skillsStore: SkillsState | null = null,
   dashboardV2Store: DashboardV2State | null = null,
   traceStore: TraceState | null = null,
@@ -86,7 +80,6 @@ export function applyStoreToProps(
   if (taskStore !== null) merged = mergeTaskStore(merged, taskStore);
   if (mcpStore !== null) merged = mergeMcpStore(merged, mcpStore);
   if (permissionStore !== null) merged = mergePermissionStore(merged, permissionStore);
-  if (historyStore !== null) merged = mergeHistoryStore(merged, historyStore);
   if (skillsStore !== null) merged = mergeSkillsStore(merged, skillsStore);
   if (dashboardV2Store !== null) merged = mergeDashboardV2Store(merged, dashboardV2Store);
   if (traceStore !== null) merged = mergeTraceStore(merged, traceStore);
@@ -158,26 +151,6 @@ function mergePermissionStore(merged: AppProps, permissionStore: PermissionState
     permissionRulesScope: permissionStore.scope,
     permissionRulesBusy: permissionStore.busy,
     permissionRulesError: permissionStore.error,
-  };
-}
-
-/** §C+.5：history 域投影 — sessions / selectedId / searchQuery / caseInsensitive / searchResult / searching / showArchived / busy / error */
-function mergeHistoryStore(merged: AppProps, historyStore: HistoryState): AppProps {
-  const historySessions =
-    historyStore.sessions.length > 0 ? [...historyStore.sessions] : merged.historySessions;
-  return {
-    ...merged,
-    ...(historySessions !== undefined ? { historySessions } : {}),
-    historySelectedId: historyStore.selectedId,
-    historySearchQuery: historyStore.searchQuery,
-    historyCaseInsensitive: historyStore.caseInsensitive,
-    ...(historyStore.searchResult !== null
-      ? { historySearchResult: historyStore.searchResult }
-      : {}),
-    historySearching: historyStore.searching,
-    historyShowArchived: historyStore.showArchived,
-    historyBusy: historyStore.busy,
-    historyError: historyStore.error,
   };
 }
 

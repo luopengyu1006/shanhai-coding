@@ -350,35 +350,38 @@
   transition: grid-template-columns var(--zh-motion-medium) var(--zh-ease);
 }
 
-/* 断点：cozy（≥1024 且 <1280）—— 左栏折叠 */
+/* 断点：cozy（≥1024 且 <1280）—— 左栏直接隐藏（不压到 52px 残影）。
+   用户未主动折叠时，宽度跌破 1280 → 隐去左栏，与"仅言"模式视觉一致。
+   右栏保持 260px 不变（窄档最有用的运行时指标仍可见）。 */
 @media (max-width: 1279px) and (min-width: 1024px) {
   .zh-main {
     grid-template-columns:
-      var(--zh-col-collapsed, 52px)
+      0
       minmax(0, 1fr)
       var(--zh-col-right, 260px);
   }
-  .zh-sidebar-head .zh-sidebar-title,
-  .zh-sidebar-head .zh-primary {
+  .zh-sidebar--left {
     display: none;
   }
 }
 
-/* 断点：compact（≥768 且 <1024）—— 左/右均折叠 */
+/* 断点：compact（≥768 且 <1024）—— 左/右均直接隐藏。
+   窗口太窄时两个 sidebar 都没足够空间呈现"半折叠"价值，
+   全部隐去，把空间让给中栏内容。 */
 @media (max-width: 1023px) and (min-width: 768px) {
   .zh-main {
     grid-template-columns:
-      var(--zh-col-collapsed, 52px)
+      0
       minmax(0, 1fr)
-      var(--zh-col-collapsed, 52px);
+      0;
   }
-  .zh-sidebar-head .zh-sidebar-title,
-  .zh-sidebar-head .zh-primary {
+  .zh-sidebar--left,
+  .zh-sidebar--right {
     display: none;
   }
 }
 
-/* 断点：narrow（<768）—— 左/右隐藏 */
+/* 断点：narrow（<768）—— 左/右隐藏（保持原样） */
 @media (max-width: 767px) {
   .zh-main {
     grid-template-columns: minmax(0, 1fr);
@@ -395,14 +398,18 @@
 :where(:root[data-density="wide"]) .zh-main {
   grid-template-columns: var(--zh-col-left, 216px) minmax(0, 1fr) var(--zh-col-right, 260px);
 }
+/* 密度覆盖：cozy/compact 与 @media 断点保持一致 —— 直接隐藏，不留 52px 残影 */
 :where(:root[data-density="cozy"]) .zh-main {
-  grid-template-columns: var(--zh-col-collapsed, 52px) minmax(0, 1fr) var(--zh-col-right, 260px);
+  grid-template-columns: 0 minmax(0, 1fr) var(--zh-col-right, 260px);
+}
+:where(:root[data-density="cozy"]) .zh-sidebar--left {
+  display: none;
 }
 :where(:root[data-density="compact"]) .zh-main {
-  grid-template-columns: var(--zh-col-collapsed, 52px) minmax(0, 1fr) var(--zh-col-collapsed, 52px);
+  grid-template-columns: 0 minmax(0, 1fr) 0;
 }
-:where(:root[data-density="compact"]) .zh-sidebar-head .zh-sidebar-title,
-:where(:root[data-density="compact"]) .zh-sidebar-head .zh-primary {
+:where(:root[data-density="compact"]) .zh-sidebar--left,
+:where(:root[data-density="compact"]) .zh-sidebar--right {
   display: none;
 }
 :where(:root[data-density="narrow"]) .zh-main {

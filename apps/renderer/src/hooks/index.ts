@@ -3,8 +3,6 @@ export { requireAppContext } from './require-context.ts';
 export type { YoloSnapshotConsentChannelResult } from './selectors.ts';
 export type { UseDashboardResult } from './useDashboard.ts';
 export { useDashboard } from './useDashboard.ts';
-export type { UseHistoryResult } from './useHistory.ts';
-export { useHistory } from './useHistory.ts';
 export type { UseMcpResult } from './useMcp.ts';
 export { useMcp } from './useMcp.ts';
 export type { UsePermissionsResult } from './usePermissions.ts';

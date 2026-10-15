@@ -177,7 +177,7 @@ describe('applyStoreToProps — dashboard v2 域', () => {
 
   it('dashboardV2Store=null → dashboardV2 保持 base（fallback）', () => {
     const base = makeBaseProps();
-    const merged = applyStoreToProps(base, null, null, null, null, null, null, null);
+    const merged = applyStoreToProps(base, null, null, null, null, null, null);
     expect(merged.dashboardV2?.scope).toBe('today');
     expect(merged.dashboardV2?.busy).toBe(false);
   });
@@ -192,7 +192,7 @@ describe('applyStoreToProps — dashboard v2 域', () => {
       cacheHitSeries: [makeCache()],
       budgetStatus: makeBudget(),
     };
-    const merged = applyStoreToProps(base, null, null, null, null, null, null, ds);
+    const merged = applyStoreToProps(base, null, null, null, null, null, ds);
     expect(merged.dashboardV2?.scope).toBe('month');
     const v2 = merged.dashboardV2;
     expect(v2?.byRole).toHaveLength(1);
@@ -210,7 +210,7 @@ describe('applyStoreToProps — dashboard v2 域', () => {
       cacheHitSeries: [],
       budgetStatus: budget,
     };
-    const merged = applyStoreToProps(base, null, null, null, null, null, null, ds);
+    const merged = applyStoreToProps(base, null, null, null, null, null, ds);
     const v2 = merged.dashboardV2;
     if (!v2?.budgetStatus) throw new Error('expected budgetStatus');
     expect((v2.budgetStatus as { usedCostUsd: number }).usedCostUsd).toBe(1.49);
@@ -219,7 +219,7 @@ describe('applyStoreToProps — dashboard v2 域', () => {
   it('dashboardV2Store 完全空（仅 busy=true） → 不覆盖 dashboardV2（保持 base）', () => {
     const base = makeBaseProps();
     const ds: DashboardV2State = { ...initialDashboardV2State, busy: true };
-    const merged = applyStoreToProps(base, null, null, null, null, null, null, ds);
+    const merged = applyStoreToProps(base, null, null, null, null, null, ds);
     // busy 不投影（dashboardV2.busy 在投影逻辑里由 store.data.set 清零；
     //   单设 setBusy 不会触发 dashboardV2 整体覆盖）；保持 base
     expect(merged.dashboardV2?.scope).toBe('today');
@@ -235,7 +235,7 @@ describe('applyStoreToProps — dashboard v2 域', () => {
       cacheHitSeries: [makeCache()],
       budgetStatus: makeBudget(),
     };
-    applyStoreToProps(base, null, null, null, null, null, null, ds);
+    applyStoreToProps(base, null, null, null, null, null, ds);
     expect(JSON.stringify(base)).toBe(snapshot);
   });
 });

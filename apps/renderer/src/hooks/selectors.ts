@@ -10,7 +10,6 @@
  */
 import type { AppProps, YoloRiskItem } from '../main.tsx';
 import type { DashboardV2State } from '../store/dashboard-v2-store.ts';
-import type { HistoryState } from '../store/history-store.ts';
 import type { McpState } from '../store/mcp-store.ts';
 import type { PermissionState } from '../store/permission-store.ts';
 import type { SessionState } from '../store/session-store.ts';
@@ -20,7 +19,8 @@ import type { TaskState } from '../store/task-store.ts';
 import type { TraceState } from '../store/trace-store.ts';
 
 /** §0.1 hard rule 9：空操作兜底（防止 reducer / hook callback 抛错） */
-const noop = (): void => undefined;
+//   v1.83+ 阶段 C：history 域已并入 sessionStore，原 selectHistoryActions 用 noop 兜底。
+//   其它 selectXxx 直接取 AppProps action（never undefined），故本常量暂未引用。
 
 export function selectSession(p: AppProps, store: SessionState | null = null) {
   // §C+：session 域（sessions / activeSessionId / busy / messages / tools / dashboard）
@@ -96,7 +96,7 @@ export function selectTasks(p: AppProps, taskStore: TaskState | null = null) {
 export function selectSkills(p: AppProps, skillsStore: SkillsState | null = null) {
   // §C+.6：skills 域（catalog / originFilter / counts / busy / error）走 store 投影；
   //   actions 保持 AppProps。
-  const merged = applyStoreToProps(p, null, null, null, null, null, skillsStore);
+  const merged = applyStoreToProps(p, null, null, null, null, skillsStore);
   return {
     data: {
       catalog: merged.skillsCatalog ?? [],
@@ -150,7 +150,7 @@ export function selectDashboard(p: AppProps, dashboardV2Store: DashboardV2State 
   // §C+.7：dashboard v2 域（scope / byRole / byModel / cacheHitSeries / budgetStatus /
   //   busy / error）走 store 投影；legacy dashboard 保持 AppProps。
   //   actions 保持 AppProps。
-  const merged = applyStoreToProps(p, null, null, null, null, null, null, dashboardV2Store);
+  const merged = applyStoreToProps(p, null, null, null, null, null, dashboardV2Store);
   return {
     data: {
       legacy: p.dashboard,
@@ -168,7 +168,7 @@ export function selectDashboard(p: AppProps, dashboardV2Store: DashboardV2State 
 export function selectTrace(p: AppProps, traceStore: TraceState | null = null) {
   // §C+.8：trace 域（runId / spans / selectedSpanId / detail / busy / error）走 trace store 投影；
   //   actions 保持 AppProps。
-  const merged = applyStoreToProps(p, null, null, null, null, null, null, null, traceStore);
+  const merged = applyStoreToProps(p, null, null, null, null, null, null, traceStore);
   return {
     data: {
       runId: merged.traceRunId ?? '',
@@ -208,48 +208,11 @@ export function selectYoloSnapshotConsentChannel(p: AppProps) {
 }
 
 /**
- * §C+.5：history 域选择器
- *   sessions / selectedId / searchQuery / caseInsensitive / searchResult /
- *   searching / showArchived / busy / error 走 store 投影；actions 保持 AppProps。
+ * v1.83+ 阶段 C：history 域已被合并到 sessionStore（活跃列表）。
+ *   后端 `shanhai.session.history.list` 仍由 useShanhaiActions.bootstrapSessionList
+ *   消费，但走的投影路径是 SessionList / SessionStore，不再有独立的 history panel
+ *   与 history 域选择器。
  */
-export function selectHistory(p: AppProps, historyStore: HistoryState | null = null) {
-  const merged = applyStoreToProps(p, null, null, null, null, historyStore);
-  return {
-    data: selectHistoryData(merged),
-    busy: merged.historyBusy ?? false,
-    error: merged.historyError ?? null,
-    actions: selectHistoryActions(p),
-  };
-}
-
-/** §C+.5：拆出 data 投影子函数以让 selectHistory complexity ≤ 15 */
-function selectHistoryData(merged: AppProps) {
-  return {
-    sessions: merged.historySessions ?? [],
-    selectedId: merged.historySelectedId ?? null,
-    searchQuery: merged.historySearchQuery ?? '',
-    caseInsensitive: merged.historyCaseInsensitive === true,
-    searching: merged.historySearching === true,
-    showArchived: merged.historyShowArchived === true,
-    searchResult: merged.historySearchResult ?? null,
-  };
-}
-
-/** §C+.5：拆出 actions 子函数（10 个 callback 集中映射） */
-function selectHistoryActions(p: AppProps) {
-  return {
-    onToggleShowArchived: p.onToggleHistoryShowArchived ?? noop,
-    onRefresh: p.onRefreshHistory ?? noop,
-    onSelect: p.onSelectHistorySession ?? noop,
-    onExport: p.onExportHistorySession ?? noop,
-    onArchiveToggle: p.onArchiveToggleHistorySession ?? noop,
-    onSetTags: p.onSetHistorySessionTags ?? noop,
-    onSearchQuery: p.onSearchHistoryQuery ?? noop,
-    onToggleCaseInsensitive: p.onToggleHistoryCaseInsensitive ?? noop,
-    onSearchSubmit: p.onSubmitHistorySearch ?? noop,
-    onSearchClear: p.onClearHistorySearch ?? noop,
-  };
-}
 
 export type YoloSnapshotConsentChannelResult = ReturnType<typeof selectYoloSnapshotConsentChannel>;
 export type YoloRiskItemAlias = YoloRiskItem;
@@ -262,4 +225,3 @@ export type UseSkillsResult = ReturnType<typeof selectSkills>;
 export type UseMcpResult = ReturnType<typeof selectMcp>;
 export type UseDashboardResult = ReturnType<typeof selectDashboard>;
 export type UseTraceResult = ReturnType<typeof selectTrace>;
-export type UseHistoryResult = ReturnType<typeof selectHistory>;

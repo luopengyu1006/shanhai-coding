@@ -22,7 +22,8 @@
  *    expect(h.stores.taskStore.getState().tasks.length).toBe(1);
  *    h.teardown();
  *
- *  §C+ / ADR-0080：8 域 store + bridge 自动桥接的"标准 e2e fixture"；
+ *  §C+ / ADR-0080：7 域 store + bridge 自动桥接的"标准 e2e fixture"
+ *   （history 域已并入 sessionStore，详见 ADR-0046）；
  *  §P1-C：抽到 test-utils/，供 panel hook 单测复用
  */
 import type {
@@ -36,14 +37,12 @@ import { AppProvider } from '../hooks/context.tsx';
 import { createStubBridge, type ShanhaiApi } from '../ipc/bridge.ts';
 import type { AppProps } from '../main.tsx';
 import { createDashboardV2Store } from '../store/dashboard-v2-store.ts';
-import { createHistoryStore } from '../store/history-store.ts';
 import { createMcpStore } from '../store/mcp-store.ts';
 import { createPermissionStore } from '../store/permission-store.ts';
 import { createSessionStore } from '../store/session-store.ts';
 import { createSkillsStore } from '../store/skills-store.ts';
 import { createTaskStore } from '../store/task-store.ts';
 import { createTraceStore } from '../store/trace-store.ts';
-import { HistoryStoreProvider } from '../store/use-history-store.tsx';
 import { McpStoreProvider } from '../store/use-mcp-store.tsx';
 import { PermissionStoreProvider } from '../store/use-permission-store.tsx';
 import { SkillsStoreProvider } from '../store/use-skills-store.tsx';
@@ -70,14 +69,13 @@ export function makeVirtualWebContents(): VirtualWebContents {
 }
 
 /**
- * 8 个 store 集合（与 ADR-0080 / e2e/pipeline.test 同型）
+ * 7 个 store 集合（与 ADR-0080 / e2e/pipeline.test 同型；history 域已并入 sessionStore）
  */
 export interface HarnessStores {
   sessionStore: ReturnType<typeof createSessionStore>;
   taskStore: ReturnType<typeof createTaskStore>;
   mcpStore: ReturnType<typeof createMcpStore>;
   permissionStore: ReturnType<typeof createPermissionStore>;
-  historyStore: ReturnType<typeof createHistoryStore>;
   skillsStore: ReturnType<typeof createSkillsStore>;
   dashboardV2Store: ReturnType<typeof createDashboardV2Store>;
   traceStore: ReturnType<typeof createTraceStore>;
@@ -135,9 +133,6 @@ function wireStoresToBridge(bridge: ShanhaiApi, stores: HarnessStores): () => vo
         });
         stores.permissionStore.dispatch({ type: 'setScope', scope: ev.scope });
         return;
-      case 'history.list':
-        stores.historyStore.dispatch({ type: 'list/set', sessions: ev.sessions });
-        return;
       case 'skills.catalog':
         stores.skillsStore.dispatch({ type: 'catalog/set', skills: ev.catalog });
         return;
@@ -175,7 +170,6 @@ export function createHarness(sessionId: SessionId = 'sess-e2e' as SessionId): H
     taskStore: createTaskStore(),
     mcpStore: createMcpStore(),
     permissionStore: createPermissionStore(),
-    historyStore: createHistoryStore(),
     skillsStore: createSkillsStore(),
     dashboardV2Store: createDashboardV2Store(),
     traceStore: createTraceStore(),
@@ -196,13 +190,11 @@ export function createHarness(sessionId: SessionId = 'sess-e2e' as SessionId): H
       <AppProvider seed={props}>
         <TaskStoreProvider>
           <PermissionStoreProvider>
-            <HistoryStoreProvider>
-              <SkillsStoreProvider>
-                <McpStoreProvider>
-                  <TraceStoreProvider>{children}</TraceStoreProvider>
-                </McpStoreProvider>
-              </SkillsStoreProvider>
-            </HistoryStoreProvider>
+            <SkillsStoreProvider>
+              <McpStoreProvider>
+                <TraceStoreProvider>{children}</TraceStoreProvider>
+              </McpStoreProvider>
+            </SkillsStoreProvider>
           </PermissionStoreProvider>
         </TaskStoreProvider>
       </AppProvider>

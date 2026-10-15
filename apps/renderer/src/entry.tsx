@@ -16,7 +16,6 @@ import { DensityBridge } from './lib/density-bridge.tsx';
 import type { AppProps } from './main.tsx';
 import { PreviewHost } from './previews/PreviewHost.tsx';
 import { DashboardV2StoreProvider } from './store/use-dashboard-v2-store.tsx';
-import { HistoryStoreProvider } from './store/use-history-store.tsx';
 import { McpStoreProvider } from './store/use-mcp-store.tsx';
 import { PermissionStoreProvider } from './store/use-permission-store.tsx';
 import { StoreProvider } from './store/use-session-store.tsx';
@@ -70,16 +69,6 @@ const EMPTY_PROPS: AppProps = {
   onTriggerTask: () => undefined,
   onFilterPermissionRules: () => undefined,
   onRemovePermissionRule: () => undefined,
-  onToggleHistoryShowArchived: () => undefined,
-  onRefreshHistory: () => undefined,
-  onSelectHistorySession: () => undefined,
-  onExportHistorySession: () => undefined,
-  onArchiveToggleHistorySession: () => undefined,
-  onSetHistorySessionTags: () => undefined,
-  onSearchHistoryQuery: () => undefined,
-  onToggleHistoryCaseInsensitive: () => undefined,
-  onSubmitHistorySearch: () => undefined,
-  onClearHistorySearch: () => undefined,
   onChangeSkillsOriginFilter: () => undefined,
   onActivateSkill: () => undefined,
   onDeactivateSkill: () => undefined,
@@ -112,17 +101,15 @@ const root = isPreview ? (
       <TaskStoreProvider>
         <McpStoreProvider>
           <PermissionStoreProvider>
-            <HistoryStoreProvider>
-              <SkillsStoreProvider>
-                <DashboardV2StoreProvider>
-                  <TraceStoreProvider>
-                    <DensityBridge>
-                      <AppPropsBootstrap api={api} emptyProps={EMPTY_PROPS} />
-                    </DensityBridge>
-                  </TraceStoreProvider>
-                </DashboardV2StoreProvider>
-              </SkillsStoreProvider>
-            </HistoryStoreProvider>
+            <SkillsStoreProvider>
+              <DashboardV2StoreProvider>
+                <TraceStoreProvider>
+                  <DensityBridge>
+                    <AppPropsBootstrap api={api} emptyProps={EMPTY_PROPS} />
+                  </DensityBridge>
+                </TraceStoreProvider>
+              </DashboardV2StoreProvider>
+            </SkillsStoreProvider>
           </PermissionStoreProvider>
         </McpStoreProvider>
       </TaskStoreProvider>

@@ -194,13 +194,12 @@ describe('applyStoreToProps — 其它域不被动', () => {
     expect(merged.onInterrupt).toBe(base.onInterrupt);
   });
 
-  it('task / permission / history / skills / mcp / trace / channel / consent 域 保持 base（store 暂不管理）', () => {
+  it('task / permission / skills / mcp / trace / channel / consent 域 保持 base（store 暂不管理）', () => {
     const base = makeBaseProps();
     const store = makeStore({ busy: true });
     const merged = applyStoreToProps(base, store);
     expect(merged.tasks).toBe(base.tasks);
     expect(merged.permissionRules).toBe(base.permissionRules);
-    expect(merged.historySessions).toBe(base.historySessions);
     expect(merged.skillsCatalog).toBe(base.skillsCatalog);
     expect(merged.mcpServers).toBe(base.mcpServers);
     expect(merged.traceSpans).toBe(base.traceSpans);

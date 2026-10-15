@@ -5,7 +5,6 @@
  *   - .zh-drawer-root/.zh-drawer-*       任务抽屉
  *   - .zh-settings-dialog/.zh-settings-* 设置弹窗（MCP / 权限 / Skills 三 tab）
  *   - .zh-topbar-tools/.zh-topbar-tool-btn  顶栏触发按钮
- *   - .zh-session-with-history/.zh-session-section-*  合并后的会话栏段头
  *
  * 与 motifs.css / panels.css 同源；所有颜色 / 间距 / 圆角 引用 tokens.css。
  * ========================================================================== */
@@ -76,90 +75,6 @@
   .zh-tool-label {
     display: none;
   }
-}
-
-/* ─── 合并后的左栏：活跃 + 历史 ────────────────────────────── */
-.zh-session-with-history {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.zh-session-section-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 10px 12px 6px;
-  position: sticky;
-  top: 0;
-  background: linear-gradient(180deg, var(--zh-bg-canvas) 70%, transparent);
-  z-index: 1;
-}
-
-.zh-session-section-title {
-  font-family: var(--zh-font-serif);
-  font-size: 11px;
-  font-weight: 500;
-  letter-spacing: 0.32em;
-  color: var(--zh-ink-soft);
-  text-transform: uppercase;
-}
-
-.zh-session-section-create {
-  font-family: var(--zh-font-serif);
-  font-size: 11px;
-  letter-spacing: 0.18em;
-  color: var(--zh-vermilion);
-  background: transparent;
-  border: 1px solid rgba(226, 59, 43, 0.32);
-  border-radius: 3px;
-  padding: 2px 8px;
-  cursor: pointer;
-  transition: all var(--zh-motion-fast) var(--zh-ease);
-}
-
-.zh-session-section-create:hover {
-  background: var(--zh-vermilion-soft);
-  color: var(--zh-vermilion-strong);
-  border-color: var(--zh-vermilion);
-}
-
-.zh-session-section-toggle {
-  flex: 1;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  background: transparent;
-  border: none;
-  cursor: pointer;
-  padding: 0;
-  color: inherit;
-}
-
-.zh-session-section-chevron {
-  font-size: 10px;
-  color: var(--zh-ink-mute);
-  margin-left: 6px;
-}
-
-.zh-session-section-empty {
-  padding: 8px 12px 16px;
-  font-size: 11px;
-  color: var(--zh-ink-mute);
-  font-style: italic;
-  font-family: var(--zh-font-serif);
-}
-
-.zh-session-history-wrap {
-  /* 历史上限：避免 216px 宽下拉超长，限高走自身滚动 */
-  max-height: 50vh;
-  overflow-y: auto;
-  padding-bottom: 8px;
-}
-
-/* 紧凑模式：左栏窄到 52px 时只保留活跃段，历史段强制折叠（density 已传 defaultOpen=false） */
-:where(:root[data-density="compact"], :root[data-density="narrow"]) .zh-session-history-wrap {
-  max-height: 40vh;
 }
 
 /* ─── 任务抽屉 ─────────────────────────────────────────── */

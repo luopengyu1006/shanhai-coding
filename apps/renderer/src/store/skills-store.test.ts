@@ -126,7 +126,7 @@ describe('applyStoreToProps — skills 域', () => {
 
   it('skillsStore=null → skills 域保持 base（fallback）', () => {
     const base = makeBaseProps();
-    const merged = applyStoreToProps(base, null, null, null, null, null, null);
+    const merged = applyStoreToProps(base, null, null, null, null, null);
     expect(merged.skillsCatalog?.[0]?.name).toBe('seed-1');
     expect(merged.skillsTotalCount).toBe(1);
   });
@@ -141,7 +141,7 @@ describe('applyStoreToProps — skills 域', () => {
         makeSkill({ name: 'live-3', activated: true }),
       ],
     };
-    const merged = applyStoreToProps(base, null, null, null, null, null, ss);
+    const merged = applyStoreToProps(base, null, null, null, null, ss);
     expect(merged.skillsCatalog?.length).toBe(3);
     expect(merged.skillsTotalCount).toBe(3);
     expect(merged.skillsActivatedCount).toBe(2);
@@ -150,7 +150,7 @@ describe('applyStoreToProps — skills 域', () => {
   it('skillsStore.skills 为空 → 保留 base.skillsCatalog + base counts', () => {
     const base = makeBaseProps();
     const ss: SkillsState = { ...initialSkillsState, busy: true };
-    const merged = applyStoreToProps(base, null, null, null, null, null, ss);
+    const merged = applyStoreToProps(base, null, null, null, null, ss);
     expect(merged.skillsCatalog?.[0]?.name).toBe('seed-1');
     expect(merged.skillsTotalCount).toBe(1);
     expect(merged.skillsBusy).toBe(true);
@@ -164,7 +164,7 @@ describe('applyStoreToProps — skills 域', () => {
       busy: true,
       error: 'fail',
     };
-    const merged = applyStoreToProps(base, null, null, null, null, null, ss);
+    const merged = applyStoreToProps(base, null, null, null, null, ss);
     expect(merged.skillsOriginFilter).toBe('user');
     expect(merged.skillsBusy).toBe(true);
     expect(merged.skillsError).toBe('fail');
@@ -177,7 +177,7 @@ describe('applyStoreToProps — skills 域', () => {
       skills: [makeSkill({ name: 'live', activated: true })],
     };
     // 其它 5 store 用 null（保持 base 行为），只验 skills 覆盖
-    const merged = applyStoreToProps(base, null, null, null, null, null, ss);
+    const merged = applyStoreToProps(base, null, null, null, null, ss);
     expect(merged.skillsCatalog?.[0]?.name).toBe('live');
     expect(merged.skillsActivatedCount).toBe(1);
   });
@@ -190,7 +190,7 @@ describe('applyStoreToProps — skills 域', () => {
       skills: [makeSkill()],
       busy: true,
     };
-    applyStoreToProps(base, null, null, null, null, null, ss);
+    applyStoreToProps(base, null, null, null, null, ss);
     expect(JSON.stringify(base)).toBe(snapshot);
   });
 });

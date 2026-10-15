@@ -253,6 +253,51 @@
   border-color: rgba(226, 59, 43, 0.32);
 }
 
+/* ── ZhLeftSidebar 头部「+ 新建」图标按钮 ─────────────────────── */
+/*   纯图标（无文字，216px sidebar 不再被换行），与顶栏 zh-topbar-tool-btn
+     同源：方角容器 + 朱砂红描边/图标 + hover 填朱砂底色 + active 状态留作未来
+     "对话进行中"标记。compact/narrow 时整段 sidebar-head 已 collapse，按钮
+     一并隐去。*/
+.zh-sidebar-head {
+  gap: 6px;
+}
+.zh-sidebar-create {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  color: var(--zh-vermilion);
+  background: transparent;
+  border: 1px solid rgba(226, 59, 43, 0.32);
+  border-radius: 3px;
+  cursor: pointer;
+  transition:
+    background var(--zh-motion-fast) var(--zh-ease),
+    color var(--zh-motion-fast) var(--zh-ease),
+    border-color var(--zh-motion-fast) var(--zh-ease),
+    box-shadow var(--zh-motion-fast) var(--zh-ease);
+}
+.zh-sidebar-create:hover {
+  background: var(--zh-vermilion-soft);
+  color: var(--zh-vermilion-strong);
+  border-color: var(--zh-vermilion);
+  box-shadow: 0 0 8px var(--zh-vermilion-glow);
+}
+.zh-sidebar-create:focus-visible {
+  outline: 2px solid var(--zh-vermilion);
+  outline-offset: 1px;
+}
+.zh-sidebar-create-icon {
+  display: block;
+  /* 浏览器在 inline-svg 内会按行高算 baseline，挤入 1px 空隙 */
+  flex: none;
+}
+:where(:root[data-density="compact"], :root[data-density="narrow"]) .zh-sidebar-create {
+  display: none;
+}
+
 /* ── ChatMessage（帛书 / 印纸） ─────────────────────── */
 .message {
   display: flex;
