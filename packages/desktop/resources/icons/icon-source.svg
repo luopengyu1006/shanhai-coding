@@ -1,11 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
   <defs>
-    <!-- 玄夜径向微光（中心略亮，模拟烛瞳余光） -->
-    <radialGradient id="bgGrad" cx="50%" cy="42%" r="65%">
-      <stop offset="0%" stop-color="#161924"/>
-      <stop offset="60%" stop-color="#0b0c10"/>
-      <stop offset="100%" stop-color="#07080b"/>
-    </radialGradient>
     <!-- 朱砂方印径向高光 -->
     <radialGradient id="sealGrad" cx="30%" cy="20%" r="120%">
       <stop offset="0%" stop-color="#ff4d36"/>
@@ -21,10 +15,10 @@
       <stop offset="0%" stop-color="#fffaf0"/>
       <stop offset="100%" stop-color="#fff5e8"/>
     </linearGradient>
-    <!-- 烛光晕（朱砂辐射） -->
+    <!-- 烛光晕（朱砂辐射；v2 把底色去掉后保留为半透明光晕，浅任务栏上不喧宾夺主） -->
     <radialGradient id="candleGlow" cx="50%" cy="50%" r="50%">
-      <stop offset="0%" stop-color="#ff4d36" stop-opacity="0.55"/>
-      <stop offset="60%" stop-color="#e23b2b" stop-opacity="0.18"/>
+      <stop offset="0%" stop-color="#ff4d36" stop-opacity="0.4"/>
+      <stop offset="60%" stop-color="#e23b2b" stop-opacity="0.12"/>
       <stop offset="100%" stop-color="#e23b2b" stop-opacity="0"/>
     </radialGradient>
     <!-- 软阴影 -->
@@ -33,77 +27,71 @@
     </filter>
   </defs>
 
-  <!-- 玄夜底 -->
-  <rect width="1024" height="1024" fill="url(#bgGrad)"/>
+  <!-- v2：去掉玄夜底色，画布背景透明（任务栏上不再显示黑色方块）。
+     *   保留朱砂烛光晕作为唯一「底色感」，半透明叠加在任意系统背景上都自然过渡。 -->
+  <circle cx="512" cy="512" r="500" fill="url(#candleGlow)"/>
 
-  <!-- 烛光晕：方印周围一圈朱砂微光 -->
-  <circle cx="512" cy="512" r="430" fill="url(#candleGlow)"/>
+  <!-- v5：铜金回纹框重新加回并加粗放大。
+     *   印章 860 旋转 -4° 后，四角约 459px（bounding box 半边），所以框放 margin 24/44：
+     *     - 外框 margin 24（488px）正好在印章 4 角外侧；
+     *     - 内框 margin 44（468px）跟印章 4 角几乎齐平，旋转印章 4 角"破框"反而有动感；
+     *     - 中央到边全部可读，不像 v2 那样被压在边角。 -->
+  <rect x="24" y="24" width="976" height="976" rx="32" ry="32"
+        fill="none" stroke="#d4af7a" stroke-width="6" opacity="1"/>
+  <rect x="44" y="44" width="936" height="936" rx="24" ry="24"
+        fill="none" stroke="#b08a55" stroke-width="2" opacity="0.7"/>
 
-  <!-- 外铜金回纹框 -->
-  <rect x="56" y="56" width="912" height="912" rx="28" ry="28"
-        fill="none" stroke="#b08a55" stroke-width="4" opacity="0.85"/>
-  <rect x="78" y="78" width="868" height="868" rx="22" ry="22"
-        fill="none" stroke="#b08a55" stroke-width="1.5" opacity="0.45"/>
+  <!-- 四角回纹（v5：scale 从 1 → 1.8 + 加粗 stroke，更醒目） -->
+  <g transform="translate(40,40) scale(1.8,1.8)" fill="none" stroke="#d4af7a" stroke-width="3.5" stroke-linecap="square">
+    <path d="M0 18 L0 0 L18 0" />
+    <path d="M6 30 L6 6 L30 6" stroke-width="2" opacity="0.7"/>
+    <circle cx="0" cy="0" r="3.5" fill="#d4af7a" stroke="none"/>
+  </g>
+  <g transform="translate(984,40) scale(-1.8,1.8)" fill="none" stroke="#d4af7a" stroke-width="3.5" stroke-linecap="square">
+    <path d="M0 18 L0 0 L18 0" />
+    <path d="M6 30 L6 6 L30 6" stroke-width="2" opacity="0.7"/>
+    <circle cx="0" cy="0" r="3.5" fill="#d4af7a" stroke="none"/>
+  </g>
+  <g transform="translate(40,984) scale(1.8,-1.8)" fill="none" stroke="#d4af7a" stroke-width="3.5" stroke-linecap="square">
+    <path d="M0 18 L0 0 L18 0" />
+    <path d="M6 30 L6 6 L30 6" stroke-width="2" opacity="0.7"/>
+    <circle cx="0" cy="0" r="3.5" fill="#d4af7a" stroke="none"/>
+  </g>
+  <g transform="translate(984,984) scale(-1.8,-1.8)" fill="none" stroke="#d4af7a" stroke-width="3.5" stroke-linecap="square">
+    <path d="M0 18 L0 0 L18 0" />
+    <path d="M6 30 L6 6 L30 6" stroke-width="2" opacity="0.7"/>
+    <circle cx="0" cy="0" r="3.5" fill="#d4af7a" stroke="none"/>
+  </g>
 
-  <!-- 四角回纹 -->
-  
-    <g transform="translate(96,96) scale(1,1)" fill="none" stroke="#b08a55" stroke-width="6" stroke-linecap="square">
-      <path d="M0 18 L0 0 L18 0" />
-      <path d="M6 30 L6 6 L30 6" stroke-width="3" opacity="0.6"/>
-      <circle cx="0" cy="0" r="3.5" fill="#b08a55" stroke="none"/>
-    </g>
-  
-  
-    <g transform="translate(928,96) scale(-1,1)" fill="none" stroke="#b08a55" stroke-width="6" stroke-linecap="square">
-      <path d="M0 18 L0 0 L18 0" />
-      <path d="M6 30 L6 6 L30 6" stroke-width="3" opacity="0.6"/>
-      <circle cx="0" cy="0" r="3.5" fill="#b08a55" stroke="none"/>
-    </g>
-  
-  
-    <g transform="translate(96,928) scale(1,-1)" fill="none" stroke="#b08a55" stroke-width="6" stroke-linecap="square">
-      <path d="M0 18 L0 0 L18 0" />
-      <path d="M6 30 L6 6 L30 6" stroke-width="3" opacity="0.6"/>
-      <circle cx="0" cy="0" r="3.5" fill="#b08a55" stroke="none"/>
-    </g>
-  
-  
-    <g transform="translate(928,928) scale(-1,-1)" fill="none" stroke="#b08a55" stroke-width="6" stroke-linecap="square">
-      <path d="M0 18 L0 0 L18 0" />
-      <path d="M6 30 L6 6 L30 6" stroke-width="3" opacity="0.6"/>
-      <circle cx="0" cy="0" r="3.5" fill="#b08a55" stroke="none"/>
-    </g>
-  
-
-  <!-- 中心朱砂方印（轻微旋转，呼应 .zh-brand-mark 的 rotate(-4deg)） -->
+  <!-- 中心朱砂方印（v4：680→860 占画布 84%，旋转 -4° 后四角完整落在画布内） -->
   <g transform="translate(512 512) rotate(-4)">
     <!-- 印章主体 -->
     <g filter="url(#sealShadow)">
-      <rect x="-280" y="-280" width="560" height="560" rx="18" ry="18" fill="#a8291d"/>
-      <rect x="-266" y="-266" width="532" height="532" rx="14" ry="14" fill="url(#sealGrad)"/>
-      <rect x="-266" y="-266" width="532" height="532" rx="14" ry="14" fill="url(#sealDots)"/>
+      <rect x="-430" y="-430" width="860" height="860" rx="40" ry="40" fill="#a8291d"/>
+      <rect x="-416" y="-416" width="832" height="832" rx="32" ry="32" fill="url(#sealGrad)"/>
+      <rect x="-416" y="-416" width="832" height="832" rx="32" ry="32" fill="url(#sealDots)"/>
       <!-- 内描素宣细线（呼应回纹框） -->
-      <rect x="-238" y="-238" width="476" height="476" rx="10" ry="10"
-            fill="none" stroke="#fff5e8" stroke-width="2.5" opacity="0.55"/>
+      <rect x="-372" y="-372" width="744" height="744" rx="22" ry="22"
+            fill="none" stroke="#fff5e8" stroke-width="3" opacity="0.55"/>
     </g>
 
-    <!-- 烛字（篆体；用 Noto Serif CJK / Songti 栈，rendering 时降级到 system serif） -->
-    <text x="0" y="78"
+    <!-- 烛字（v4：640→720 占画布 70%，旋转印章 + 80% 字占比例，留足 4 角呼吸） -->
+    <text x="0" y="235"
           font-family="'Source Han Serif SC','Noto Serif CJK SC','Songti SC','STSong','SimSun',serif"
-          font-size="430"
+          font-size="720"
           font-weight="500"
           fill="url(#charGrad)"
           text-anchor="middle"
           stroke="#a8291d"
-          stroke-width="3"
+          stroke-width="6"
           paint-order="stroke fill"
           style="letter-spacing:0;">烛</text>
 
     <!-- 烛字左上角一道极淡素宣高光（呼应「印章亮面」） -->
-    <rect x="-266" y="-266" width="532" height="120" rx="14" ry="14"
+    <rect x="-416" y="-416" width="832" height="170" rx="32" ry="32"
           fill="rgba(255, 220, 200, 0.08)"/>
   </g>
 
-  <!-- 顶部铜金细线（古器口沿亮线） -->
-  <line x1="120" y1="56" x2="904" y2="56" stroke="#d4af7a" stroke-width="2" opacity="0.6"/>
+  <!-- 顶部铜金亮线（v5：跟随外框位置，stroke 加粗到 3，更醒目） -->
+  <line x1="120" y1="24" x2="904" y2="24" stroke="#d4af7a" stroke-width="3" opacity="0.85"/>
 </svg>
