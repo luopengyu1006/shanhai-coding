@@ -19,7 +19,7 @@ import {
 
 export type DashboardV2Store = DomainStore<DashboardV2State, DashboardV2Action>;
 
-const DashboardV2StoreContext = createContext<DashboardV2Store | null>(null);
+export const DashboardV2StoreContext = createContext<DashboardV2Store | null>(null);
 DashboardV2StoreContext.displayName = 'DashboardV2StoreContext';
 
 export interface DashboardV2StoreProviderProps {

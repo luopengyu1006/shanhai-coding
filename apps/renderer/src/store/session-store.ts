@@ -99,6 +99,12 @@ export interface StoreDashboard {
   completionCost: number;
   cachedCost: number;
   totalCost: number;
+  /**
+   * §Reasoning-fix：推理模型（DeepSeek-R1 / o1 / MiniMax-Reasoner）思维链 token 累计。
+   *   completionCost 的子集（不另计），用于"推理 vs 回答"成本分析。
+   *   普通模型不返回此字段 → 0。
+   */
+  reasoningCost: number;
 }
 
 /** §C.2：SessionStore 全量 state */
@@ -151,6 +157,7 @@ export const initialSessionState: SessionState = {
     completionCost: 0,
     cachedCost: 0,
     totalCost: 0,
+    reasoningCost: 0, // §Reasoning-fix
   },
   lastBudgetAt: 0,
   lastAction: null,
@@ -451,9 +458,33 @@ function reduceEvent(state: SessionState, sessionId: SessionId, ev: AgentEvent):
     }
     case 'run.completed': {
       const r = getRun(state, sessionId, ev.runId);
+      // §Dashboard-cost-fix：把这一轮的 RunUsage 累加到 session 级 dashboard。
+      //   v1.83 之前 reducer 完全忽略 ev.usage，导致右栏 legacy <Dashboard> 的费用明细永远 $0。
+      //   用累加而不是覆盖：跨多 run 才正确（每次 LLM 调用都对总成本有贡献）。
+      //   字段命名沿用历史命名避免破坏 contract —— 语义以 SessionState / StoreDashboard 注释为准。
+      //   orphan（无 record）也累加：子 agent / 启动顺序非严格 start → end 时没 record，
+      //   但成本真实发生了，不能漏。
+      const u = ev.usage;
+      const dashboardAfter = {
+        ...state.dashboard,
+        promptCost: state.dashboard.promptCost + u.promptTokens,
+        completionCost: state.dashboard.completionCost + u.completionTokens,
+        cachedCost: state.dashboard.cachedCost + u.cachedTokens,
+        totalCost: state.dashboard.totalCost + u.costUsd,
+        // §Reasoning-fix：累加推理模型思维链 token；普通模型 undefined → 不累加（不会变 0）
+        ...(u.reasoningTokens !== undefined
+          ? { reasoningCost: state.dashboard.reasoningCost + u.reasoningTokens }
+          : {}),
+      };
       if (!r) {
-        // 子 agent 完成（subagent.completed）时可能没自己的 record —— 跳过
-        return { ...state, busy: false, lastAction: 'event:run.completed(orphan)' };
+        // 子 agent 完成（subagent.completed）时可能没自己的 record —— 跳过 record
+        //   patch，但成本仍要累加。
+        return {
+          ...state,
+          dashboard: dashboardAfter,
+          busy: false,
+          lastAction: `event:run.completed(orphan, ${ev.status})`,
+        };
       }
       // §P2-D-fix：历史重放下 ev.at 是历史时间戳
       const finishedAt = (ev.at ?? (new Date().toISOString() as IsoTimestamp)) as IsoTimestamp;
@@ -464,6 +495,7 @@ function reduceEvent(state: SessionState, sessionId: SessionId, ev: AgentEvent):
           status: ev.status as RunRecord['status'],
           finishedAt,
         })),
+        dashboard: dashboardAfter,
         busy: false,
         lastAction: `event:run.completed(${ev.runId}, ${ev.status})`,
       };

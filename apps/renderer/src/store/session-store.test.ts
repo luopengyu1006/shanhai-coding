@@ -486,7 +486,120 @@ describe('sessionReducer — run.lifecycle 收尾', () => {
     expect(s.busy).toBe(false);
     expect(s.runsBySession[SID_A]?.length ?? 0).toBe(0);
   });
+});
 
+describe('sessionReducer — §Dashboard-cost-fix: run.completed 累加 ev.usage 进 dashboard', () => {
+  function runCompletedWithUsage(
+    usage: {
+      promptTokens: number;
+      completionTokens: number;
+      cachedTokens: number;
+      costUsd: number;
+    },
+    runId: RunId = RID_R1,
+  ): AgentEvent {
+    return {
+      kind: 'run.completed',
+      runId,
+      status: 'completed',
+      usage: {
+        promptTokens: usage.promptTokens,
+        completionTokens: usage.completionTokens,
+        cachedTokens: usage.cachedTokens,
+        totalTokens: usage.promptTokens + usage.completionTokens,
+        costUsd: usage.costUsd,
+        llmCalls: 1,
+        toolCalls: 0,
+        durationMs: 0,
+        byRole: {} as never,
+      },
+    };
+  }
+
+  it('单次 run.completed → dashboard.{promptCost,completionCost,cachedCost,totalCost} 累加', () => {
+    let s = sessionReducer(initialSessionState, {
+      type: 'event',
+      sessionId: SID_A,
+      event: runStarted(RID_R1),
+    });
+    s = sessionReducer(s, {
+      type: 'event',
+      sessionId: SID_A,
+      event: runCompletedWithUsage({
+        promptTokens: 100,
+        completionTokens: 50,
+        cachedTokens: 30,
+        costUsd: 0.0023,
+      }),
+    });
+    expect(s.dashboard.promptCost).toBe(100);
+    expect(s.dashboard.completionCost).toBe(50);
+    expect(s.dashboard.cachedCost).toBe(30);
+    expect(s.dashboard.totalCost).toBeCloseTo(0.0023, 8);
+  });
+
+  it('多次 run.completed → 跨 run 累加（不覆盖）', () => {
+    let s = sessionReducer(initialSessionState, {
+      type: 'event',
+      sessionId: SID_A,
+      event: runStarted(RID_R1),
+    });
+    s = sessionReducer(s, {
+      type: 'event',
+      sessionId: SID_A,
+      event: runCompletedWithUsage({
+        promptTokens: 100,
+        completionTokens: 50,
+        cachedTokens: 30,
+        costUsd: 0.001,
+      }),
+    });
+    // 第二个 run
+    s = sessionReducer(s, {
+      type: 'event',
+      sessionId: SID_A,
+      event: runStarted(RID_R2),
+    });
+    s = sessionReducer(s, {
+      type: 'event',
+      sessionId: SID_A,
+      event: runCompletedWithUsage(
+        { promptTokens: 200, completionTokens: 80, cachedTokens: 60, costUsd: 0.005 },
+        RID_R2,
+      ),
+    });
+    expect(s.dashboard.promptCost).toBe(300);
+    expect(s.dashboard.completionCost).toBe(130);
+    expect(s.dashboard.cachedCost).toBe(90);
+    expect(s.dashboard.totalCost).toBeCloseTo(0.006, 8);
+  });
+
+  it('run.completed orphan（无 record）→ 仍然累加 dashboard（成本真实发生了）', () => {
+    // 子 agent / 启动顺序非严格 start → end 时可能没 record，但仍消耗了 token
+    const s = sessionReducer(initialSessionState, {
+      type: 'event',
+      sessionId: SID_A,
+      event: runCompletedWithUsage({
+        promptTokens: 100,
+        completionTokens: 50,
+        cachedTokens: 30,
+        costUsd: 0.0023,
+      }),
+    });
+    expect(s.dashboard.promptCost).toBe(100);
+    expect(s.dashboard.totalCost).toBeCloseTo(0.0023, 8);
+    expect(s.runsBySession[SID_A]?.length ?? 0).toBe(0);
+  });
+
+  it('initial state 的 dashboard 字段都是 0', () => {
+    expect(initialSessionState.dashboard.promptCost).toBe(0);
+    expect(initialSessionState.dashboard.completionCost).toBe(0);
+    expect(initialSessionState.dashboard.cachedCost).toBe(0);
+    expect(initialSessionState.dashboard.totalCost).toBe(0);
+  });
+});
+
+describe('sessionReducer — error event', () => {
   it('error → failed + errorMessage 落地', () => {
     let s = sessionReducer(initialSessionState, {
       type: 'event',

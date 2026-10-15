@@ -293,13 +293,17 @@ function projectDashboard(
   store: StoreDashboard,
   fallback: AppProps['dashboard'],
 ): AppProps['dashboard'] {
+  // §Dashboard-cost-fix：6 个字段全部从 store 投影 —— 之前 4 个 cost 字段保留 fallback 是错的
+  //   （reducer 永远不更新它们 → fallback=0 → 永远是 $0）。
+  //   启动前一帧 store 仍为 0 → 用 fallback 兜底；store 进入正常累加后 store 优先。
+  //   约定：store 字段非 0 → 优先；store 字段为 0 → 回退 fallback（兼容 store 启动前态）。
   return {
-    contextUsageRatio: store.contextUsageRatio || fallback.contextUsageRatio,
-    cachedRatio: store.cachedRatio || fallback.cachedRatio,
-    // 其它字段 store 暂不管理，保留 fallback
-    promptCost: fallback.promptCost,
-    completionCost: fallback.completionCost,
-    cachedCost: fallback.cachedCost,
-    totalCost: fallback.totalCost,
+    contextUsageRatio:
+      store.contextUsageRatio > 0 ? store.contextUsageRatio : fallback.contextUsageRatio,
+    cachedRatio: store.cachedRatio > 0 ? store.cachedRatio : fallback.cachedRatio,
+    promptCost: store.promptCost > 0 ? store.promptCost : fallback.promptCost,
+    completionCost: store.completionCost > 0 ? store.completionCost : fallback.completionCost,
+    cachedCost: store.cachedCost > 0 ? store.cachedCost : fallback.cachedCost,
+    totalCost: store.totalCost > 0 ? store.totalCost : fallback.totalCost,
   };
 }
