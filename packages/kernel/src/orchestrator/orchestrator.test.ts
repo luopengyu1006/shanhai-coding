@@ -1012,14 +1012,13 @@ describe('Orchestrator cacheControl (J-4 / ADR-0033 L2.7)', () => {
       pipeline,
       snapshot: makeNoopSnapshot(),
       chat: (req) => {
-        // §Cache Prefix 改造：稳定 system 段数 = messages 中以 system. 开头且
-        // 不是 system.session_dynamic 的数量。首轮 messageLog 末条是 user input，
-        // recentHistory = []；allMessages = stableSystem + dynamicSystem + user。
+        // §Cache Prefix 改造：稳定 system 段 = messages 中 role='system' 且
+        // 不是 system.session_dynamic 的消息。dynamic 段以 '# 会话状态' 开头标识。
         const stableSystemCount = req.messages.filter(
           (m) =>
             m.role === 'system' &&
             typeof m.content === 'string' &&
-            !m.content.includes('当前时间'),
+            !m.content.includes('# 会话状态'),
         ).length;
         captured = {
           ...(req.cacheControl ? { breakpoints: req.cacheControl.breakpoints } : {}),

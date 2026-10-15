@@ -141,7 +141,7 @@ export class MockProvider implements ModelProvider {
         promptTokens: step.usage.promptTokens ?? 0,
         completionTokens: step.usage.completionTokens ?? 0,
         cachedPromptTokens: step.usage.cachedPromptTokens ?? 0,
-        costUsd: 0,
+        costUsd: step.usage.costUsd ?? 0,
         modelId: this.scenario.modelId ?? 'mock',
         providerId: this.id,
         latencyMs: 0,

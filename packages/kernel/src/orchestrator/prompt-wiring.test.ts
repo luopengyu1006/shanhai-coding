@@ -402,7 +402,13 @@ describe('Orchestrator prompt wiring (J-1/L0.1+L0.2)', () => {
     expect(sessionMsg).toBeDefined();
     expect(sessionMsg?.content).toContain('/tmp/proj');
     expect(sessionMsg?.content).toContain('default');
-    expect(sessionMsg?.content).toContain('explore');
+    // §Cache Prefix 改造 P0-2：Stage 已从 system.session_stable 移入动态段
+    //   → 改为在全部 system 消息中查找（动态段也是 role:'system'）。
+    const allSystemMsgs = messages
+      .filter((m) => m.role === 'system')
+      .map((m) => m.content ?? '')
+      .join('\n');
+    expect(allSystemMsgs).toContain('explore');
   });
 
   it('round-trip: a noop mock provider can complete with prompt + tools wired', async () => {

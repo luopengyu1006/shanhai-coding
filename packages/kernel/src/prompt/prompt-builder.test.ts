@@ -192,13 +192,14 @@ describe('PromptBuilder', () => {
       yoloActive: false,
       budgetRemaining: 100_000,
     });
-    // §Cache Prefix 改造：拆出 system.session_dynamic 后 sections 数为 8
+    // §Cache Prefix 改造 P0-1：session_stable 上移、memory 下移到稳定段末尾
+    // §Cache Prefix 改造 P0-2/P0-4b：Stage 从 stable 移入 dynamic
     expect(out.sections.length).toBe(8);
     expect(out.sections[0]?.name).toBe('system.core');
     expect(out.sections[1]?.name).toBe('system.capabilities');
     expect(out.sections[2]?.name).toBe('system.project');
-    expect(out.sections[3]?.name).toBe('system.memory');
-    expect(out.sections[4]?.name).toBe('system.session_stable');
+    expect(out.sections[3]?.name).toBe('system.session_stable');
+    expect(out.sections[4]?.name).toBe('system.memory');
     expect(out.sections[5]?.name).toBe('tools[]');
     expect(out.sections[6]?.name).toBe('history');
     expect(out.sections[7]?.name).toBe('system.session_dynamic');
@@ -524,8 +525,9 @@ describe('PromptBuilder', () => {
     expect(o1.cachePrefixHash).toBe(o2.cachePrefixHash);
   });
 
-  // §Cache Prefix 改造 §5.4：动态段的 section 文本内容应该实际反映对应字段
-  it('system.session_stable 不含当前时间 / 预算 / workingMemory（仅稳定字段）', () => {
+  // §Cache Prefix 改造 §5.4 + P0-2/P0-4b：稳定段只留静态字段；
+  //   动态段收拢 Stage / workingMemory（且不再含「当前时间 / 预算剩余」）。
+  it('system.session_stable 只含静态字段（无 Stage / 时间 / 预算 / workingMemory）', () => {
     const b = new PromptBuilder();
     const out = b.build({
       session: buildSession(),
@@ -552,15 +554,92 @@ describe('PromptBuilder', () => {
     });
     const stable = out.sections.find((s) => s.name === 'system.session_stable');
     const dynamic = out.sections.find((s) => s.name === 'system.session_dynamic');
+    // 稳定段：不含任何每轮波动字段
+    expect(stable?.text).not.toContain('Stage');
     expect(stable?.text).not.toContain('当前时间');
     expect(stable?.text).not.toContain('预算剩余');
     expect(stable?.text).not.toContain('工作记忆');
     expect(stable?.text).not.toContain('重要工作记忆');
+    // 稳定段：保留静态字段
     expect(stable?.text).toContain('工作区: /tmp/ws');
-    expect(dynamic?.text).toContain('当前时间: 2026-09-23T10:00:00.000Z');
-    expect(dynamic?.text).toContain('预算剩余 tokens: 50000');
+    expect(stable?.text).toContain('活跃 Profile: p1');
+    // 动态段：Stage + workingMemory + loopGuard
+    expect(dynamic?.text).toContain('Stage: explore');
     expect(dynamic?.text).toContain('# 工作记忆');
     expect(dynamic?.text).toContain('重要工作记忆');
     expect(dynamic?.text).toContain('LoopGuard 提示');
+    // §P0-4b：动态段不再含「当前时间 / 预算剩余」
+    expect(dynamic?.text).not.toContain('当前时间');
+    expect(dynamic?.text).not.toContain('预算剩余');
+  });
+
+  // §Cache Prefix 改造 P0-1：system.memory 排在 session_stable 之后
+  //   （memory 每轮变，必须放在稳定段最末，避免截断 session_stable）
+  it('system.memory 段位于 system.session_stable 之后（P0-1）', () => {
+    const b = new PromptBuilder();
+    const out = b.build({
+      session: buildSession(),
+      now: '2026-09-23T10:00:00.000Z',
+      tools: buildTools(),
+      memories: { renderedBlock: '# 长期记忆\n- 偏好 pnpm' },
+      projectKnowledge: { renderedBlock: '' },
+      workingMemory: { renderedBlock: '' },
+      history: [],
+      currentTurn: {
+        role: 'user' as const,
+        parts: [{ type: 'text', text: 'hi' }],
+        createdAt: '2026-09-23T10:00:00.000Z',
+      },
+      stage: 'explore' as const,
+      activeSkill: null,
+      loopGuardNudges: [],
+      workspaceRoot: '/tmp/ws',
+      platform: 'linux' as const,
+      shellType: 'bash',
+      profileId: 'p1',
+      yoloActive: false,
+      budgetRemaining: 100_000,
+    });
+    const stableIdx = out.sections.findIndex((s) => s.name === 'system.session_stable');
+    const memIdx = out.sections.findIndex((s) => s.name === 'system.memory');
+    expect(stableIdx).toBeGreaterThanOrEqual(0);
+    expect(memIdx).toBeGreaterThanOrEqual(0);
+    expect(stableIdx).toBeLessThan(memIdx);
+  });
+
+  // §Cache Prefix 改造 P0-3：tools catalog 按 name 排序，输入顺序抖动不影响输出
+  it('system.capabilities 渲染稳定：tools 输入顺序不影响输出（P0-3）', () => {
+    const b = new PromptBuilder();
+    const t1 = buildTools()[0] as ToolManifest;
+    const t2 = { ...t1, name: 'write_file', description: 'Write file' } as ToolManifest;
+    const base = {
+      session: buildSession(),
+      now: '2026-09-23T10:00:00.000Z',
+      memories: { renderedBlock: '' },
+      projectKnowledge: { renderedBlock: '' },
+      workingMemory: { renderedBlock: '' },
+      history: [],
+      currentTurn: {
+        role: 'user' as const,
+        parts: [{ type: 'text', text: 'hi' }],
+        createdAt: '2026-09-23T10:00:00.000Z',
+      },
+      stage: 'explore' as const,
+      activeSkill: null,
+      loopGuardNudges: [],
+      workspaceRoot: '/tmp/ws',
+      platform: 'linux' as const,
+      shellType: 'bash',
+      profileId: 'p1',
+      yoloActive: false,
+      budgetRemaining: 100_000,
+    };
+    const o1 = b.build({ ...base, tools: [t2, t1] });
+    const o2 = b.build({ ...base, tools: [t1, t2] });
+    const cap1 = o1.sections.find((s) => s.name === 'system.capabilities')?.text;
+    const cap2 = o2.sections.find((s) => s.name === 'system.capabilities')?.text;
+    expect(cap1).toBe(cap2);
+    // 排序后 read_file 应在 write_file 之前
+    expect(cap1?.indexOf('read_file')).toBeLessThan(cap1?.indexOf('write_file') ?? -1);
   });
 });

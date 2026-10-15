@@ -102,15 +102,17 @@ export class PromptBuilder {
     sections.push(this.section('system.capabilities', toolsCatalog.text));
 
     sections.push(this.section('system.project', input.projectKnowledge.renderedBlock || ''));
-    sections.push(this.section('system.memory', input.memories.renderedBlock || ''));
 
-    // §Cache Prefix 改造：把原 system.session 拆为稳定段 + 动态段。
-    //   - 稳定段：workspace / platform / shell / profile / stage / yolo（同 session 内不变）→ 进入 cache 前缀
-    //   - 动态段：当前时间 / 预算剩余 / 工作记忆 / activeSkill / loopGuard → 排除 cache 前缀
-    //   orchestrator 负责把 system.session_dynamic 拼到 history 之后、user 之前，
-    //   让稳定 system 段在 messages 数组中保持连续、可被单断点完整覆盖。
+    // §Cache Prefix 改造 P0-1：把 system.session_stable 上移到 memory 之前。
+    //   原因：system.memory 由 memoryService.recall(最后一条 user 消息末 200 字) 生成，
+    //   每轮必然不同；若排在稳定段中间，会截断其后的 session_stable 段。
+    //   段顺序改为 core → capabilities → project → session_stable → memory（最易变放最后），
+    //   这样 memory 变化时，前面 4 段仍能命中前缀缓存。
     const sessionStable = this.renderSessionStable(input);
     sections.push(this.section('system.session_stable', sessionStable.text));
+
+    // system.memory 放在稳定段最末：它变化时只截断自身之后的内容
+    sections.push(this.section('system.memory', input.memories.renderedBlock || ''));
 
     const toolSchemas = input.tools
       .map((t) => ({
@@ -137,10 +139,12 @@ export class PromptBuilder {
       content: this.serializeParts(input.currentTurn.parts),
     };
 
-    // SPEC §5.4（改造后）：可缓存前缀 = 所有稳定段 + tools[]；
-    // system.session_dynamic（当前时间/预算剩余/workingMemory 等每轮变化）与
-    // history 不得参与 cachePrefixHash，由 orchestrator 把动态段排在 history 之后、
-    // user 之前，单断点设在稳定 system + tools 末尾。
+    // SPEC §5.4（改造后）：可缓存前缀 = 稳定 system 段与 tools[]；
+    // system.session_dynamic（Stage/工作记忆 等每轮变化）与 history 不得参与
+    // cachePrefixHash；由 orchestrator 把动态段排在 history 之后、user 之前，
+    // 单断点设在稳定 system 段末尾。
+    // 注：system.memory 虽排在稳定段末尾，但其内容每轮变（recall query 变化），
+    //   故其实际缓存收益取决于 recall 结果是否与上轮一致；hash 仍计入以保持契约稳定。
     const cachePrefixSections = sections.filter(
       (s) => s.name !== 'system.session_dynamic' && s.name !== 'history',
     );
@@ -168,23 +172,26 @@ export class PromptBuilder {
 
   private renderToolsCatalog(tools: ToolManifest[]): { text: string } {
     if (tools.length === 0) return { text: '' };
+    // §Cache Prefix 改造 P0-3：按 name 字典序排序后再渲染，保证 tools catalog 稳定。
+    //   toolRegistry.all() / MCP 动态工具的迭代顺序若抖动（Map 插入序、插件加载序），
+    //   system.capabilities 段会变化 → 截断其后所有内容的 cache。
+    const sorted = [...tools].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
     const lines = ['# 当前可用工具'];
-    for (const t of tools) {
+    for (const t of sorted) {
       lines.push(`- \`${t.name}\` [${t.permission}] — ${t.description}`);
     }
     return { text: lines.join('\n') };
   }
 
   private renderSessionStable(input: PromptBuildInput): { text: string } {
-    // §Cache Prefix 改造：仅保留同 session 内不变的部分。
-    //   workspaceRoot / platform / shell / profileId / stage / yoloActive
-    //   在整个 session 生命周期内都是常量，加入 cache 前缀。
+    // §Cache Prefix 改造 P0-2：把 Stage 从稳定段移出（跨 run 会在
+    //   explore→implement→verify→cleanup 间切换，属会话动态）。
+    //   本段只保留整个 session 生命周期内不变的字段。
     const lines = [
       '# 会话上下文',
       `- 工作区: ${input.workspaceRoot}`,
       `- 平台/Shell: ${input.platform}/${input.shellType}`,
       `- 活跃 Profile: ${input.profileId}`,
-      `- Stage: ${input.stage}`,
       `- YOLO: ${input.yoloActive ? '开启' : '关闭'}`,
     ];
     return { text: lines.join('\n') };
@@ -195,13 +202,15 @@ export class PromptBuilder {
     // §19 M4-10：classifier 解析后的 activeSkill 优先（与 build() 内同源计算）
     activeSkill: { name: string; renderedBody: string } | null,
   ): { text: string } {
-    // §Cache Prefix 改造：每轮变化的内容（当前时间 / 预算剩余 / workingMemory /
-    //   activeSkill / loopGuard）都聚合到这一段，由 orchestrator 把它拼到 history
-    //   之后、user 之前 —— 这样稳定 system 段在 messages 数组中保持连续，
-    //   单断点可覆盖整个稳定前缀。
+    // §Cache Prefix 改造 P0-4b：删除原「当前时间」「预算剩余 tokens」两行 ——
+    //   LLM 不需要绝对时间（需要时可用 shell `date`），预算由 runtime 的
+    //   BudgetGovernor 做硬控制，写进 prompt 也无决策价值。精简后本段只剩
+    //   Stage + workingMemory（+ 可选 skill / loopGuard），每轮前缀损失最小。
+    // §Cache Prefix 改造 P0-2：Stage 从稳定的 system.session_stable 迁入此动态段。
+    // 本段由 orchestrator 拼在 history 之后、user 之前，不参与 cache 前缀。
     const lines = [
-      `# 当前时间: ${input.now}`,
-      `- 预算剩余 tokens: ${input.budgetRemaining}`,
+      '# 会话状态',
+      `- Stage: ${input.stage}`,
       '',
       '# 工作记忆',
       input.workingMemory.renderedBlock || '(空)',
