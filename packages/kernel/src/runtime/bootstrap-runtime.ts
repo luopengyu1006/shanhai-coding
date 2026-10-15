@@ -791,6 +791,11 @@ function buildRuntimePool(
     sessionLockRepo,
     ...(opts.poolOptions?.ownerPid !== undefined ? { ownerPid: opts.poolOptions.ownerPid } : {}),
     poolMax: opts.poolMax ?? 4,
+    // §B 续：lockTtlMs 透传，缺省走 RuntimePool 构造函数默认 30000。
+    //   caller（CLI / desktop）可显式覆盖；test 注入 0=禁用过期接管。
+    ...(opts.poolOptions?.lockTtlMs !== undefined
+      ? { lockTtlMs: opts.poolOptions.lockTtlMs }
+      : {}),
     ...(opts.poolOptions?.setHeartbeatTimer !== undefined
       ? { setHeartbeatTimer: opts.poolOptions.setHeartbeatTimer }
       : {}),

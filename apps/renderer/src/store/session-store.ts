@@ -29,10 +29,10 @@ import type {
   IsoTimestamp,
   MessageId,
   RunId,
+  RunStatus,
   SessionId,
   ToolCallId,
 } from '@shanhai/contracts';
-import type { RunStatus } from '@shanhai/contracts';
 
 /**
  * §C.2：单条消息条目。
@@ -162,6 +162,7 @@ function ensureRunRecord(
   state: SessionState,
   sessionId: SessionId,
   runId: RunId,
+  startedAt?: IsoTimestamp,
 ): { state: SessionState; record: RunRecord; index: number } {
   const list = state.runsBySession[sessionId] ?? [];
   const idx = list.findIndex((r) => r.runId === runId);
@@ -177,7 +178,8 @@ function ensureRunRecord(
     streaming: true,
     status: 'running',
     toolCalls: [],
-    startedAt: new Date().toISOString() as IsoTimestamp,
+    // §P2-D-fix：历史重放时 ev.at 是历史时间戳；缺省时（实时对话）退化为 now
+    startedAt: (startedAt ?? (new Date().toISOString() as IsoTimestamp)) as IsoTimestamp,
   };
   const next = [...list, fresh];
   return {
@@ -207,11 +209,7 @@ function patchRun(
   };
 }
 
-function getRun(
-  state: SessionState,
-  sessionId: SessionId,
-  runId: RunId,
-): RunRecord | undefined {
+function getRun(state: SessionState, sessionId: SessionId, runId: RunId): RunRecord | undefined {
   return (state.runsBySession[sessionId] ?? []).find((r) => r.runId === runId);
 }
 
@@ -283,8 +281,10 @@ function reduceEvent(state: SessionState, sessionId: SessionId, ev: AgentEvent):
             ...r,
             streaming: true,
             status: 'running',
+            // §P2-D-fix：历史重放下 ev.at 是历史时间戳，纠正当前 startedAt
+            startedAt: ev.at,
           }))
-        : ensureRunRecord(state, sessionId, ev.runId).state;
+        : ensureRunRecord(state, sessionId, ev.runId, ev.at).state;
       return {
         ...nextState,
         busy: true,
@@ -323,24 +323,29 @@ function reduceEvent(state: SessionState, sessionId: SessionId, ev: AgentEvent):
         .map((p) => (p.type === 'text' ? p.text : ''))
         .join('');
       const r = getRun(state, sessionId, ev.runId);
-      const baseState = r ? state : ensureRunRecord(state, sessionId, ev.runId).state;
+      // §P2-D-fix：历史重放时 ev.at 是历史时间戳；缺省时（实时）走 now
+      const evAt = ev.at;
+      const baseState = r ? state : ensureRunRecord(state, sessionId, ev.runId, evAt).state;
       return {
         ...patchRun(baseState, sessionId, ev.runId, (cur) => ({
           ...cur,
           text: text.length > 0 ? text : cur.text,
           streaming: false,
+          // §P2-D-fix：把 ev.at 也回填到 startedAt（stub 创建场景）
+          ...(evAt && cur.startedAt !== evAt ? { startedAt: evAt } : {}),
         })),
         lastAction: 'event:message.completed',
       };
     }
     case 'tool.call.started': {
       const r = getRun(state, sessionId, ev.runId);
-      const baseState = r
-        ? state
-        : ensureRunRecord(state, sessionId, ev.runId).state;
+      const baseState = r ? state : ensureRunRecord(state, sessionId, ev.runId).state;
       return patchRun(baseState, sessionId, ev.runId, (cur) => {
         const exists = cur.toolCalls.find((t) => t.toolCallId === ev.toolCallId);
         if (exists) return cur;
+        // §P2-D-fix：tool.startedAt 默认用 run.startedAt（同属一个 run），ev.at
+        //   作为优先生效时间戳（历史重放下 ev.at 更精确；实时下 ≈ run.startedAt）
+        const toolStartedAt = (ev.at ?? cur.startedAt) as IsoTimestamp;
         return {
           ...cur,
           toolCalls: [
@@ -351,7 +356,7 @@ function reduceEvent(state: SessionState, sessionId: SessionId, ev: AgentEvent):
               argsSummary: summarizeArgs(ev.args),
               status: 'running',
               isError: false,
-              startedAt: new Date().toISOString() as IsoTimestamp,
+              startedAt: toolStartedAt,
             },
           ],
         };
@@ -395,7 +400,8 @@ function reduceEvent(state: SessionState, sessionId: SessionId, ev: AgentEvent):
                 status: (ev.isError ? 'failed' : 'succeeded') as RunToolCall['status'],
                 isError: ev.isError,
                 durationMs: ev.durationMs,
-                startedAt: new Date().toISOString() as IsoTimestamp,
+                // §P2-D-fix：同 tool.call.started，stub 时用 ev.at ?? run.startedAt
+                startedAt: (ev.at ?? cur.startedAt) as IsoTimestamp,
                 ...(ev.result.kind === 'inline'
                   ? {
                       resultPreview: ev.result.text.slice(-500),
@@ -449,12 +455,14 @@ function reduceEvent(state: SessionState, sessionId: SessionId, ev: AgentEvent):
         // 子 agent 完成（subagent.completed）时可能没自己的 record —— 跳过
         return { ...state, busy: false, lastAction: 'event:run.completed(orphan)' };
       }
+      // §P2-D-fix：历史重放下 ev.at 是历史时间戳
+      const finishedAt = (ev.at ?? (new Date().toISOString() as IsoTimestamp)) as IsoTimestamp;
       return {
         ...patchRun(state, sessionId, ev.runId, (cur) => ({
           ...cur,
           streaming: false,
           status: ev.status as RunRecord['status'],
-          finishedAt: new Date().toISOString() as IsoTimestamp,
+          finishedAt,
         })),
         busy: false,
         lastAction: `event:run.completed(${ev.runId}, ${ev.status})`,
@@ -465,13 +473,15 @@ function reduceEvent(state: SessionState, sessionId: SessionId, ev: AgentEvent):
       if (runId == null) {
         return { ...state, busy: false, lastAction: `event:error(${ev.code})` };
       }
+      // §P2-D-fix：历史重放下 ev.at 是历史时间戳
+      const finishedAt = (ev.at ?? (new Date().toISOString() as IsoTimestamp)) as IsoTimestamp;
       return {
         ...patchRun(state, sessionId, runId, (cur) => ({
           ...cur,
           streaming: false,
           status: 'failed' as const,
           errorMessage: ev.userMessage || ev.message,
-          finishedAt: new Date().toISOString() as IsoTimestamp,
+          finishedAt,
         })),
         busy: false,
         lastAction: `event:error(${ev.code})`,

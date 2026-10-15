@@ -104,16 +104,20 @@ describe('RuntimePool — §19 M5-08 / ADR-0042', () => {
     }
   });
 
-  it('他人持有的锁 acquire → 抛 RuntimePoolLockHeldError（带 ownerPid）', () => {
+  it('他人持有的锁 acquire + heartbeat 在 TTL 内 → 抛 RuntimePoolLockHeldError（带 ownerPid）', () => {
     const db = openDb({ readonly: false, filePath: ':memory:' });
     runMigrations(db);
     const repo = new SessionLockRepository(db);
-    repo.acquire(SID_A, 5678, '2026-01-01T00:00:00.000Z');
+    // §B 续：heartbeat 用「now + 1ms」模拟"对方进程还活着"，让 TTL 判定不会接管。
+    const nowIso = '2026-01-01T00:00:00.000Z';
+    repo.acquire(SID_A, 5678, nowIso);
     try {
       const pool = new RuntimePool({
         sessionLockRepo: repo,
         ownerPid: 1234,
         poolMax: 4,
+        // now() 返 SID_A 的锁被写入时刻 → heartbeat_at 等于 now → 远在 TTL 内
+        now: () => nowIso,
       });
       expect(() => pool.acquire(SID_A)).toThrowError(RuntimePoolLockHeldError);
       try {
@@ -124,6 +128,53 @@ describe('RuntimePool — §19 M5-08 / ADR-0042', () => {
         expect(err.code).toBe('E_POOL_LOCK_HELD');
         expect(err.heldBy.ownerPid).toBe(5678);
       }
+    } finally {
+      closeDb(db);
+    }
+  });
+
+  it('§B 续：他人持有的锁 + heartbeat 已过期 → 接管（重启场景回归测试）', () => {
+    const db = openDb({ readonly: false, filePath: ':memory:' });
+    runMigrations(db);
+    const repo = new SessionLockRepository(db);
+    // 模拟"上次进程在 60s 前 acquire，崩了没 release"
+    const oldAcquire = '2026-01-01T00:00:00.000Z';
+    repo.acquire(SID_A, 5678, oldAcquire);
+    try {
+      const newNow = '2026-01-01T00:01:00.000Z'; // 60s 后（> 30s TTL）
+      const pool = new RuntimePool({
+        sessionLockRepo: repo,
+        ownerPid: 1234, // 新进程
+        poolMax: 4,
+        lockTtlMs: 30000,
+        now: () => newNow,
+      });
+      // 不应抛 — 应自动接管
+      const handle = pool.acquire(SID_A);
+      expect(handle.ownerPid).toBe(1234);
+      // 锁的 owner_pid 现在是新进程 1234
+      const holder = repo.getHolder(SID_A);
+      expect(holder?.ownerPid).toBe(1234);
+    } finally {
+      void closeDb(db);
+    }
+  });
+
+  it('§B 续：lockTtlMs=0 → 禁用过期接管，行为与 v1.83 一致', () => {
+    const db = openDb({ readonly: false, filePath: ':memory:' });
+    runMigrations(db);
+    const repo = new SessionLockRepository(db);
+    const oldAcquire = '2026-01-01T00:00:00.000Z';
+    repo.acquire(SID_A, 5678, oldAcquire);
+    try {
+      const pool = new RuntimePool({
+        sessionLockRepo: repo,
+        ownerPid: 1234,
+        poolMax: 4,
+        lockTtlMs: 0, // 禁用接管
+      });
+      // 即使 heartbeat 已过期也抛错（与 v1.83 一致）
+      expect(() => pool.acquire(SID_A)).toThrowError(RuntimePoolLockHeldError);
     } finally {
       closeDb(db);
     }

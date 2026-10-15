@@ -16,11 +16,7 @@
 import type { AgentEvent, RunId, SessionId } from '@shanhai/contracts';
 import { asRunId, asSessionId } from '@shanhai/contracts';
 import { describe, expect, it } from 'vitest';
-import {
-  initialSessionState,
-  type SessionState,
-  sessionReducer,
-} from './session-store.ts';
+import { initialSessionState, type SessionState, sessionReducer } from './session-store.ts';
 
 const SID_A: SessionId = asSessionId('sess_a_00000000000000000000000000000');
 const RID_R1: RunId = asRunId('r1');
@@ -92,7 +88,13 @@ function runCompleted(runId: RunId, status: 'completed' | 'failed' = 'completed'
     kind: 'run.completed',
     runId,
     status,
-    usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0, llmCalls: 1, toolCalls: 0 } as never,
+    usage: {
+      promptTokens: 0,
+      completionTokens: 0,
+      totalTokens: 0,
+      llmCalls: 1,
+      toolCalls: 0,
+    } as never,
   };
 }
 function budgetEv(usageRatio: number, cacheHitRatio = 0.5, runId: RunId = RID_R1): AgentEvent {
@@ -164,6 +166,112 @@ describe('sessionReducer — Run 聚合 (v1.83 §B)', () => {
     expect(r.text).toBe('');
     expect(r.reasoning).toBe('');
     expect(r.toolCalls.length).toBe(0);
+  });
+
+  // §P2-D-fix：run.started 的 ev.at 必须落到 RunRecord.startedAt（历史重放关键）
+  it('run.started 用 ev.at 作 startedAt（历史重放）', () => {
+    const histAt = '2026-01-01T00:00:00.000Z';
+    const next = sessionReducer(initialSessionState, {
+      type: 'event',
+      sessionId: SID_A,
+      event: { kind: 'run.started', runId: RID_R1, at: histAt as never },
+    });
+    expect(getRecord(next).startedAt).toBe(histAt);
+  });
+
+  // §P2-D-fix：message.completed 没 run.started 前置时，ev.at 落到 startedAt
+  it('message.completed stub 创建 run → 用 ev.at 作 startedAt', () => {
+    const histAt = '2026-01-01T00:00:05.000Z';
+    const next = sessionReducer(initialSessionState, {
+      type: 'event',
+      sessionId: SID_A,
+      event: {
+        kind: 'message.completed',
+        runId: RID_R1,
+        at: histAt as never,
+        message: {
+          id: 'm1' as never,
+          role: 'assistant',
+          parts: [{ type: 'text', text: '回声' }],
+          tokens: 0 as never,
+          createdAt: histAt as never,
+          compactionLevel: 0 as never,
+          meta: {},
+        },
+      },
+    });
+    expect(next.runsBySession[SID_A]?.length).toBe(1);
+    expect(getRecord(next).startedAt).toBe(histAt);
+  });
+
+  // §P2-D-fix：run.completed 用 ev.at 作 finishedAt
+  it('run.completed 用 ev.at 作 finishedAt', () => {
+    const startedAt = '2026-01-01T00:00:00.000Z';
+    const finishedAt = '2026-01-01T00:00:10.000Z';
+    let s = sessionReducer(initialSessionState, {
+      type: 'event',
+      sessionId: SID_A,
+      event: { kind: 'run.started', runId: RID_R1, at: startedAt as never },
+    });
+    s = sessionReducer(s, {
+      type: 'event',
+      sessionId: SID_A,
+      event: {
+        kind: 'run.completed',
+        runId: RID_R1,
+        status: 'completed',
+        usage: {
+          promptTokens: 0,
+          completionTokens: 0,
+          totalTokens: 0,
+          llmCalls: 1,
+          toolCalls: 0,
+        } as never,
+        at: finishedAt as never,
+      },
+    });
+    expect(getRecord(s).finishedAt).toBe(finishedAt);
+  });
+
+  // §P2-D-fix：3 轮对话历史回放后，user msg 和 run 按时间正确交错
+  //   这就是用户报告的 bug 的回归测试 —— 之前 run 全部用 new Date() 导致排在底部
+  it('历史回放 3 轮 user/assistant 后 runsBySession.startedAt 是历史时间（不是 now）', () => {
+    const turns = [
+      { user: '2026-01-01T00:00:00.000Z', run: '2026-01-01T00:00:01.000Z' },
+      { user: '2026-01-01T00:00:10.000Z', run: '2026-01-01T00:00:11.000Z' },
+      { user: '2026-01-01T00:00:20.000Z', run: '2026-01-01T00:00:21.000Z' },
+    ];
+    let s = initialSessionState;
+    for (const t of turns) {
+      s = sessionReducer(s, {
+        type: 'event',
+        sessionId: SID_A,
+        event: { kind: 'run.started', runId: `r-${t.run}` as never, at: t.run as never },
+      });
+      s = sessionReducer(s, {
+        type: 'event',
+        sessionId: SID_A,
+        event: {
+          kind: 'message.completed',
+          runId: `r-${t.run}` as never,
+          at: t.run as never,
+          message: {
+            id: `m-${t.run}` as never,
+            role: 'assistant',
+            parts: [{ type: 'text', text: `答-${t.run}` }],
+            tokens: 0 as never,
+            createdAt: t.run as never,
+            compactionLevel: 0 as never,
+            meta: {},
+          },
+        },
+      });
+    }
+    const runs = s.runsBySession[SID_A] ?? [];
+    expect(runs).toHaveLength(3);
+    expect(runs[0]?.startedAt).toBe(turns[0]?.run);
+    expect(runs[1]?.startedAt).toBe(turns[1]?.run);
+    expect(runs[2]?.startedAt).toBe(turns[2]?.run);
   });
 
   it('text.delta 按 runId 累加到同 RunRecord.text（不再按 messageId 切多条）', () => {
@@ -341,7 +449,7 @@ describe('sessionReducer — run.lifecycle 收尾', () => {
     expect(getRecord(s).finishedAt).toBeTruthy();
   });
 
-  it('run.completed \"aborted\" 不在 RunStatus 内 → 退化为 completed（含-aborted 兜底）', () => {
+  it('run.completed "aborted" 不在 RunStatus 内 → 退化为 completed（含-aborted 兜底）', () => {
     // §0.1 hard rule 10：status 字符串不在 RunStatus 时 cast 兜底；不抛
     let s = sessionReducer(initialSessionState, {
       type: 'event',
@@ -356,7 +464,13 @@ describe('sessionReducer — run.lifecycle 收尾', () => {
         runId: RID_R1,
         // biome-ignore lint/suspicious/noExplicitAny: 测试非法 status 字符串兜底
         status: 'aborted' as any,
-        usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0, llmCalls: 1, toolCalls: 0 } as never,
+        usage: {
+          promptTokens: 0,
+          completionTokens: 0,
+          totalTokens: 0,
+          llmCalls: 1,
+          toolCalls: 0,
+        } as never,
       },
     });
     // 值会通过 cast 落到 record（运行时分发不阻塞）

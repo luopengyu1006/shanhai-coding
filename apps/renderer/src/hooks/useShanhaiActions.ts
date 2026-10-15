@@ -19,7 +19,7 @@
  *   - 600ms 后模拟一个简短回声，让 dev 能看到完整流程
  */
 import type { AgentEvent, IsoTimestamp, RunId, SessionId } from '@shanhai/contracts';
-import { asRunId, asMessageId, asToolCallId, EMPTY_RUN_USAGE } from '@shanhai/contracts';
+import { type asMessageId, asRunId, asToolCallId, EMPTY_RUN_USAGE } from '@shanhai/contracts';
 import { useCallback, useMemo, useRef } from 'react';
 import type { ShanhaiApi } from '../ipc/bridge.ts';
 import { getLastActiveSessionId, setLastActiveSessionId } from '../lib/draft.ts';
@@ -233,8 +233,10 @@ export function buildHistoryForSend(
   const merged: Item[] = [];
   if (prior) {
     for (const m of prior) {
-      if (m.role === 'user') merged.push({ at: Date.parse(m.timestamp), turn: { role: 'user', content: m.text } });
-      else if (m.role === 'system') merged.push({ at: Date.parse(m.timestamp), turn: { role: 'system', content: m.text } });
+      if (m.role === 'user')
+        merged.push({ at: Date.parse(m.timestamp), turn: { role: 'user', content: m.text } });
+      else if (m.role === 'system')
+        merged.push({ at: Date.parse(m.timestamp), turn: { role: 'system', content: m.text } });
     }
   }
   if (runs) {
@@ -292,12 +294,12 @@ export function useShanhaiActions(api: ShanhaiApi | null): ShanhaiActions {
       if (env.ok && env.result && typeof env.result === 'object') {
         const r = env.result as { sessionId?: string };
         if (r.sessionId) {
-            const sid = r.sessionId as SessionId;
-            setActive(sid);
-            ensureSubscribed(api, sid);
-            addSessionToStore(store, sid);
-            return sid;
-          }
+          const sid = r.sessionId as SessionId;
+          setActive(sid);
+          ensureSubscribed(api, sid);
+          addSessionToStore(store, sid);
+          return sid;
+        }
       }
       // eslint-disable-next-line no-console
       console.warn('[shanhai:onSend] session.create 返 ok=false；降级到 dev sid 回声', env);
@@ -348,12 +350,11 @@ export function useShanhaiActions(api: ShanhaiApi | null): ShanhaiActions {
         //   按时间交错合并成 history 传给 main。修复 v1.83 之前「每次 send 都是独立
         //   turn」的回归 —— LLM 现在能看到全量上文。
         const s = store?.getState();
-        const priorHistory = buildHistoryForSend(
-          s?.messagesBySession[sid],
-          s?.runsBySession[sid],
-        );
+        const priorHistory = buildHistoryForSend(s?.messagesBySession[sid], s?.runsBySession[sid]);
         // eslint-disable-next-line no-console
-        console.log(`[shanhai:onSend] invoke shanhai.session.send sid=${sid} history=${priorHistory.length}`);
+        console.log(
+          `[shanhai:onSend] invoke shanhai.session.send sid=${sid} history=${priorHistory.length}`,
+        );
         void api
           .invoke(
             'shanhai.session.send',
@@ -370,23 +371,37 @@ export function useShanhaiActions(api: ShanhaiApi | null): ShanhaiActions {
                 (res as { error?: { code?: string; userMessage?: string } }).error?.userMessage ??
                 '?';
               console.warn(
-                `[shanhai:onSend] session.send 返 ok=false (code=${errCode}, msg=${errMsg})；降级到 dev mock`,
+                `[shanhai:onSend] session.send 返 ok=false (code=${errCode}, msg=${errMsg})`,
                 res,
               );
+              // 显式暴露主进程错误（code + userMessage），不静默降级到 dev mock；
+              // 之前静默降级会让"重启后接不上 LLM"这类问题难定位（用户只看到 dev
+              // 提示文案，看不到主进程真实原因）。
               setTimeout(() => {
                 appendMessage(
                   sid,
-                  makeMessage('system', `[dev-only] ${DEV_FAKE_REPLY(value)}`),
+                  makeMessage(
+                    'system',
+                    `**主进程未接通 LLM**（code=${errCode}）：${errMsg}\n\n` +
+                      `可能原因：\n` +
+                      `1) orchestrator.start 抛错（看主进程 stdout：上一行 "[shanhai:onSend] session.send 返 ok=false" 后面有 console.warn(res) 的完整堆栈）\n` +
+                      `2) session 在 DB 存在但 orchestrator 不知道（重启后 session.subscribe 未触发、in-memory state 未 warm-up）\n` +
+                      `3) vite HMR 让 api 引用变成 null（DevTools Console 查 window.shanhai 是否为 undefined）\n\n` +
+                      `终端 \`sh run "<msg>"\` 走的是真 LLM 通路。`,
+                  ),
                 );
-              }, 600);
+              }, 0);
             }
           })
           .catch((err: unknown) => {
+            console.warn('[shanhai:onSend] session.send IPC 抛错', err);
             appendMessage(
               sid,
               makeMessage(
                 'system',
-                `（IPC 失败）${(err as Error).message ?? String(err)}`,
+                `**IPC 调用失败**：${(err as Error).message ?? String(err)}\n\n` +
+                  `可能原因：preload 没注入 window.shanhai（看主进程 \`[shanhai-preload]\` 日志）。\n` +
+                  `终端 \`sh run "<msg>"\` 走的是真 LLM 通路。`,
               ),
             );
           });
@@ -452,9 +467,7 @@ export function useShanhaiActions(api: ShanhaiApi | null): ShanhaiActions {
               store.dispatch({ type: 'removeSession', sessionId: s.id });
             }
             // eslint-disable-next-line no-console
-            console.log(
-              `[shanhai:deleteSessions] cleared ${cur.sessions.length} local entries`,
-            );
+            console.log(`[shanhai:deleteSessions] cleared ${cur.sessions.length} local entries`);
           } else if (opts.ids && opts.ids.length > 0) {
             for (const id of opts.ids) {
               store.dispatch({ type: 'removeSession', sessionId: id as SessionId });
@@ -462,8 +475,7 @@ export function useShanhaiActions(api: ShanhaiApi | null): ShanhaiActions {
           }
           if (
             cur.activeSessionId &&
-            (opts.deleteAll ||
-              (opts.ids && opts.ids.includes(cur.activeSessionId)))
+            (opts.deleteAll || (opts.ids && opts.ids.includes(cur.activeSessionId)))
           ) {
             store.dispatch({ type: 'setActive', sessionId: null });
           }
@@ -634,10 +646,7 @@ async function fetchSessionItems(api: ShanhaiApi): Promise<SessionListItem[]> {
  *   用户点开会话调 history.load 拿 meta.title → 这里把 sidebar 那条更新一下。
  *   不阻塞主路径：单条静默。
  */
-async function backfillMissingTitles(
-  api: ShanhaiApi,
-  items: SessionListItem[],
-): Promise<void> {
+async function backfillMissingTitles(api: ShanhaiApi, items: SessionListItem[]): Promise<void> {
   const missing = items.filter((s) => !s.title || s.title === '新会话');
   if (missing.length === 0) return;
   // 并发拉（最多 8 个并发，N 通常很小）
@@ -669,9 +678,7 @@ function restoreActiveOrAutoselect(
   // §P2-B：清掉 dev- 前缀的 lastActive（重启后 lastActive 是 '__dev_local__' 之类 dev sid，
   //   后端没这行；autoselect 一条真实 session 比卡在 dev 上强）
   const lastRaw = getLastActiveSessionId();
-  const last = lastRaw && !lastRaw.startsWith('dev-') && lastRaw !== DEV_LOCAL_SID
-    ? lastRaw
-    : null;
+  const last = lastRaw && !lastRaw.startsWith('dev-') && lastRaw !== DEV_LOCAL_SID ? lastRaw : null;
   if (last && items.some((i) => i.id === last)) {
     store?.dispatch({ type: 'setActive', sessionId: last as SessionId });
     selectSessionFn?.(last);
@@ -696,11 +703,7 @@ async function loadAndSeedSession(
   api: ShanhaiApi,
   sessionId: string,
 ): Promise<void> {
-  const res = await api.invoke(
-    'shanhai.session.history.load',
-    { sessionId },
-    cryptoRandomId(),
-  );
+  const res = await api.invoke('shanhai.session.history.load', { sessionId }, cryptoRandomId());
   if (!res.ok || !res.result) return;
   const r = res.result as {
     sessionId: string;
@@ -760,7 +763,11 @@ async function loadAndSeedSession(
   if (r.meta && store) {
     const cur = store.getState();
     const target = cur.sessions.find((s) => s.id === sid);
-    if (target && (!target.title || target.title === '' || target.title === '新会话') && r.meta.title) {
+    if (
+      target &&
+      (!target.title || target.title === '' || target.title === '新会话') &&
+      r.meta.title
+    ) {
       store.dispatch({
         type: 'setSessions',
         sessions: cur.sessions.map((s) => (s.id === sid ? { ...s, title: r.meta!.title } : s)),
@@ -842,18 +849,16 @@ function projectAssistantMessageEvent(
   _fallbackRunId: RunId | null,
 ): { event: AgentEvent; runId: RunId } | null {
   if (ev.type !== 'message.appended') return null;
-  const p = ev.payload as
-    | {
-        message?: {
-          id?: string;
-          role?: string;
-          parts?: Array<{ type?: string; text?: string; id?: string; name?: string; input?: unknown }>;
-          tokens?: number;
-          createdAt?: string;
-        };
-        runId?: string | null;
-      }
-    | null;
+  const p = ev.payload as {
+    message?: {
+      id?: string;
+      role?: string;
+      parts?: Array<{ type?: string; text?: string; id?: string; name?: string; input?: unknown }>;
+      tokens?: number;
+      createdAt?: string;
+    };
+    runId?: string | null;
+  } | null;
   const msg = p?.message;
   if (!msg) return null;
   const runId = (p?.runId ?? ev.runId) as string | null | undefined;
@@ -874,12 +879,23 @@ function projectAssistantMessageEvent(
         if (pt.type === 'text') return { type: 'text', text: pt.text ?? '' };
         if (pt.type === 'reasoning') return { type: 'reasoning', text: pt.text ?? '' };
         if (pt.type === 'tool_use')
-          return { type: 'tool_use', id: asToolCallId(pt.id ?? ''), name: pt.name ?? '', input: pt.input };
+          return {
+            type: 'tool_use',
+            id: asToolCallId(pt.id ?? ''),
+            name: pt.name ?? '',
+            input: pt.input,
+          };
         if (pt.type === 'tool_result') {
           return {
             type: 'tool_result',
             toolCallId: asToolCallId((pt as { toolCallId?: string }).toolCallId ?? ''),
-            content: { kind: 'inline', text: typeof (pt as { text?: string }).text === 'string' ? (pt as { text?: string }).text ?? '' : '' },
+            content: {
+              kind: 'inline',
+              text:
+                typeof (pt as { text?: string }).text === 'string'
+                  ? ((pt as { text?: string }).text ?? '')
+                  : '',
+            },
             isError: Boolean((pt as { isError?: boolean }).isError),
           };
         }
@@ -890,6 +906,8 @@ function projectAssistantMessageEvent(
       compactionLevel: 0 as never,
       meta: {},
     },
+    // §P2-D-fix：把历史 ev.at 透传出去，reducer 据此设置 RunRecord.startedAt
+    at: ev.at as IsoTimestamp,
   };
   // 兜底用 text 单 delta 也喂一条，让 reduceEvent 把 text 字段填进去（message.completed 已经会覆盖 text，
   //   但若 message.completed 的 parts 全是空，仍会走 cur.text 兜底，所以 OK）。
@@ -901,9 +919,7 @@ function projectAssistantMessageEvent(
 //   - tool.call.requested → tool.call.started
 //   - tool.call.completed → 透传
 //   - 其它事件 no-op（reducer 收到也不认，没关系）
-function projectSessionEventToAgentEvent(
-  ev: HistoryEventLite,
-): AgentEvent | null {
+function projectSessionEventToAgentEvent(ev: HistoryEventLite): AgentEvent | null {
   if (ev.type === 'run.started') {
     const p = ev.payload as { runId?: string; at?: string } | null;
     const rid = (p?.runId ?? ev.runId) as string | null | undefined;
@@ -921,22 +937,24 @@ function projectSessionEventToAgentEvent(
     // RunStatus 实际枚举：completed | failed | interrupted | budget_exceeded | awaiting_user
     //   'aborted' / 未知值都收敛为 'interrupted'，最贴近语义。
     const status: 'completed' | 'failed' | 'interrupted' =
-      p?.status === 'failed'
-        ? 'failed'
-        : p?.status === 'completed'
-          ? 'completed'
-          : 'interrupted';
+      p?.status === 'failed' ? 'failed' : p?.status === 'completed' ? 'completed' : 'interrupted';
     return {
       kind: 'run.completed',
       runId: asRunId(rid),
       status,
       usage: EMPTY_RUN_USAGE,
+      // §P2-D-fix：把历史 ev.at 透传出去，reducer 据此设置 RunRecord.finishedAt
+      at: (p?.at ?? ev.at) as IsoTimestamp,
     };
   }
   if (ev.type === 'tool.call.requested') {
-    const p = ev.payload as
-      | { toolCallId?: string; runId?: string; name?: string; input?: unknown; tier?: string }
-      | null;
+    const p = ev.payload as {
+      toolCallId?: string;
+      runId?: string;
+      name?: string;
+      input?: unknown;
+      tier?: string;
+    } | null;
     if (!p?.toolCallId || !p.runId) return null;
     return {
       kind: 'tool.call.started',
@@ -945,18 +963,18 @@ function projectSessionEventToAgentEvent(
       name: p.name ?? '',
       args: p.input,
       tier: p.tier ?? 'normal',
+      // §P2-D-fix：把历史 ev.at 透传出去，reducer 据此设置 tool.startedAt
+      at: ev.at as IsoTimestamp,
     };
   }
   if (ev.type === 'tool.call.completed') {
-    const p = ev.payload as
-      | {
-          toolCallId?: string;
-          runId?: string | null;
-          result?: { kind?: string; text?: string; preview?: string };
-          isError?: boolean;
-          durationMs?: number;
-        }
-      | null;
+    const p = ev.payload as {
+      toolCallId?: string;
+      runId?: string | null;
+      result?: { kind?: string; text?: string; preview?: string };
+      isError?: boolean;
+      durationMs?: number;
+    } | null;
     if (!p?.toolCallId) return null;
     // 缺 runId 的 tool.call.completed 跳过（reducer 没法定位 run）
     if (!p.runId) return null;
@@ -970,7 +988,15 @@ function projectSessionEventToAgentEvent(
       result:
         resultKind === 'inline'
           ? { kind: 'inline', text: p.result?.text ?? '' }
-          : { kind: 'externalized', artifactId: '', summary: '', preview: p.result?.preview ?? '', totalBytes: 0 },
+          : {
+              kind: 'externalized',
+              artifactId: '',
+              summary: '',
+              preview: p.result?.preview ?? '',
+              totalBytes: 0,
+            },
+      // §P2-D-fix：把历史 ev.at 透传出去
+      at: ev.at as IsoTimestamp,
     };
     return event;
   }

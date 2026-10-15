@@ -753,8 +753,24 @@ function ZhLeftSidebar(props: {
             aria-hidden="true"
           >
             {/* 「+」朱砂印：圆角线段 + 中心小圆点（呼应 zh-topbar-tool-btn 的字形 glyph） */}
-            <line x1="8" y1="3" x2="8" y2="13" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
-            <line x1="3" y1="8" x2="13" y2="8" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+            <line
+              x1="8"
+              y1="3"
+              x2="8"
+              y2="13"
+              stroke="currentColor"
+              strokeWidth="1.4"
+              strokeLinecap="round"
+            />
+            <line
+              x1="3"
+              y1="8"
+              x2="13"
+              y2="8"
+              stroke="currentColor"
+              strokeWidth="1.4"
+              strokeLinecap="round"
+            />
           </svg>
         </button>
       </div>
@@ -1072,7 +1088,18 @@ function InterleavedConversation(props: {
       };
     }),
   ];
-  items.sort((a, b) => (a.ts < b.ts ? -1 : a.ts > b.ts ? 1 : 0));
+  items.sort((a, b) => {
+    // §P2-D-fix：同时间戳时 user 排在 assistant 之前（保持对话顺序稳定；与
+    //   buildHistoryForSend 的 LLM 上下文打包规则一致）
+    if (a.ts === b.ts) {
+      const aKind = a.kind;
+      const bKind = b.kind;
+      if (aKind === bKind) return 0;
+      if (aKind === 'msg') return -1;
+      if (bKind === 'msg') return 1;
+    }
+    return a.ts < b.ts ? -1 : 1;
+  });
   return (
     <>
       {items.map((it) => (

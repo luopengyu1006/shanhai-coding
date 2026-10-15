@@ -41,6 +41,14 @@ export interface RuntimePoolOptions {
   ownerPid?: number;
   /** 池容量上限（≥1）。缺省 1 = 单 session（与 v1.47 兼容）。 */
   poolMax?: number;
+  /**
+   * §B 续：session lock TTL（ms）。当 acquire 看到「他人持有」时，若对方
+   *   heartbeat_at 早于 (now - lockTtlMs) 视为上次进程崩溃遗留，**接管**
+   *   锁；否则照常抛 E_POOL_LOCK_HELD。
+   *   缺省 30000（与 §12.4 / SESSION_LOCK_TTL_MS 一致）。
+   *   修复：重启后 30s 内回到老会话不再卡 E_POOL_LOCK_HELD。
+   */
+  lockTtlMs?: number;
   /** 心跳定时器 hook（test 可注入以走 vi fake timers）。缺省 setInterval + clearInterval。 */
   setHeartbeatTimer?: (cb: () => void) => () => void;
   /** 时间源（test 可注入）。缺省 () => new Date().toISOString()。 */
@@ -108,6 +116,8 @@ export class RuntimePool {
   protected readonly sessionLockRepo: SessionLockRepository;
   protected readonly ownerPid: number;
   protected readonly poolMax: number;
+  /** §B 续：见 RuntimePoolOptions.lockTtlMs */
+  protected readonly lockTtlMs: number;
   protected readonly setHeartbeatTimer: (cb: () => void) => () => void;
   protected readonly now: () => string;
   /** §34.4.2 Phase 4 P0 / L5.4a（v1.75）：caller 注入的 subscribe hook。 */
@@ -134,6 +144,14 @@ export class RuntimePool {
     this.sessionLockRepo = opts.sessionLockRepo;
     this.ownerPid = opts.ownerPid ?? process.pid;
     this.poolMax = opts.poolMax ?? 1;
+    // §B 续：lockTtlMs 必须正整数（test 可注入 0=禁用过期接管；其它 0/负数 → 抛错）。
+    this.lockTtlMs = (() => {
+      const v = opts.lockTtlMs ?? 30_000;
+      if (!Number.isFinite(v) || v < 0) {
+        throw new Error(`RuntimePool: lockTtlMs must be a non-negative integer (got ${v})`);
+      }
+      return v;
+    })();
     this.setHeartbeatTimer =
       opts.setHeartbeatTimer ??
       ((cb) => {
@@ -158,8 +176,10 @@ export class RuntimePool {
    * 申请 attach 一个 sessionId：
    *   1) 锁空闲 → INSERT + 启动心跳 + 返回 handle
    *   2) 同进程已持有 → 幂等返回当前 holder（便于 caller 续约）
-   *   3) 他人持有 → 抛 RuntimePoolLockHeldError
-   *   4) 池容量达上限 → 抛 RuntimePoolCapacityExceededError
+   *   3) 他人持有 + heartbeat 已过期（> lockTtlMs）→ 视为上次进程崩溃遗留，
+   *      forceSweepExpiredSession 强清后重试 acquire（接管锁）
+   *   4) 他人持有 + heartbeat 还在 TTL 内 → 抛 RuntimePoolLockHeldError
+   *   5) 池容量达上限 → 抛 RuntimePoolCapacityExceededError
    */
   acquire(sessionId: SessionId): PoolSessionHandle {
     if (this.shutdownPromise) {
@@ -170,9 +190,22 @@ export class RuntimePool {
     if (this.active.size >= this.poolMax) {
       throw new RuntimePoolCapacityExceededError(this.poolMax);
     }
-    const r = this.sessionLockRepo.acquire(sessionId, this.ownerPid, this.now());
+    // §B 续：单条强清扫 + 重试 acquire 的循环（最多 1 次）— 解决重启后
+    //   30s TTL 内复入老会话卡 E_POOL_LOCK_HELD 的回归。TTL=0 → 禁用接管
+    //   （行为与 v1.83 完全一致，永远抛 E_POOL_LOCK_HELD）。
+    let r = this.sessionLockRepo.acquire(sessionId, this.ownerPid, this.now());
+    if (!r.ok && this.lockTtlMs > 0) {
+      const swept = this.sessionLockRepo.forceSweepExpiredSession(
+        sessionId,
+        this.now(),
+        this.lockTtlMs,
+      );
+      if (swept) {
+        r = this.sessionLockRepo.acquire(sessionId, this.ownerPid, this.now());
+      }
+    }
     if (!r.ok) {
-      // 他人持有；caller 决定排队 / 提示用户
+      // 他人持有 + heartbeat 还在 TTL 内（或 TTL=0 禁用接管）→ caller 决定
       throw new RuntimePoolLockHeldError({
         ownerPid: r.holder.ownerPid,
         heartbeatAt: r.holder.heartbeatAt,

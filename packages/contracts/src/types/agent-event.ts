@@ -26,7 +26,7 @@ export type AgentEvent =
       text: string;
     }
   | { kind: 'reasoning.delta'; runId: RunId; text: string }
-  | { kind: 'message.completed'; runId: RunId; message: Message }
+  | { kind: 'message.completed'; runId: RunId; message: Message; at?: IsoTimestamp }
   | {
       kind: 'tool.call.started';
       runId: RunId;
@@ -34,6 +34,7 @@ export type AgentEvent =
       name: string;
       args: unknown;
       tier: string;
+      at?: IsoTimestamp;
     }
   | { kind: 'tool.call.progress'; toolCallId: ToolCallId; event: ToolProgressEventPayload }
   | {
@@ -51,6 +52,7 @@ export type AgentEvent =
           };
       isError: boolean;
       durationMs: number;
+      at?: IsoTimestamp;
     }
   | {
       kind: 'permission.requested';
@@ -144,8 +146,15 @@ export type AgentEvent =
       message: string;
       userMessage: string;
       retryable: boolean;
+      at?: IsoTimestamp;
     }
-  | { kind: 'run.completed'; runId: RunId; status: RunStatus; usage: RunUsage }
+  | {
+      kind: 'run.completed';
+      runId: RunId;
+      status: RunStatus;
+      usage: RunUsage;
+      at?: IsoTimestamp;
+    }
   | {
       kind: 'runtime.recovered';
       sessionId: SessionId;

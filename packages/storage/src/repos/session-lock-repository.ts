@@ -13,7 +13,10 @@
 //     3) release(sessionId, ownerPid)：删锁；ownerPid 不匹配 → noop（防误删他人锁）。
 //     4) sweepExpired(now, ttlMs)：删 heartbeat 早于 (now - ttlMs) 的所有锁；
 //        返回被清理的数量（§10.4「启动时清理过期锁，判定为上次崩溃遗留」）。
-//     5) getHolder(sessionId)：查询当前持有者（若无锁 → null）。
+//     5) forceSweepExpiredSession(sessionId, now, ttlMs)：单条按 sessionId
+//        + TTL 强清扫（不校验 owner_pid）。给 RuntimePool.acquire 在「他人持有」
+//        时接管过期锁用（解决重启后 30s 内复入老会话卡 E_POOL_LOCK_HELD 的回归）。
+//     6) getHolder(sessionId)：查询当前持有者（若无锁 → null）。
 //
 // §3.2 DI：所有方法直接走 this.db（db.prepare().run/all/get），与 SessionRepository 同型。
 // §0.1 硬规则 10：失败不抛；ownerPid 不匹配 / 锁不存在 → 返回 ok=false / null，由 caller 决策。
@@ -144,6 +147,35 @@ export class SessionLockRepository extends Repository {
       .prepare(`DELETE FROM session_lock WHERE session_id IN (${placeholders})`)
       .run(...values);
     return rows.map((r) => r.session_id as SessionId);
+  }
+
+  /**
+   * §B 续：单条强清扫锁（按 sessionId 判定 heartbeat_at 是否过期）。
+   *   - heartbeat_at 早于 (now - ttlMs) → DELETE 返 true（视为上次崩溃遗留）
+   *   - heartbeat_at 还在 TTL 内 或 锁不存在 → DELETE WHERE 加 heartbeat 谓词
+   *     保护，返 false（不清）
+   *
+   *   与 sweepExpired 区别：本方法按 sessionId 单条判定 + 单条删除，
+   *   不需要先 SELECT 再批量删，atomic 且不与其它 caller 抢锁竞争。
+   *   RuntimePool.acquire 在「他人持有」时优先用本方法接管过期锁（避免
+   *   重启后 30s TTL 内复入老会话卡 E_POOL_LOCK_HELD 的回归）。
+   */
+  forceSweepExpiredSession(sessionId: SessionId, now: IsoTimestamp, ttlMs: number): boolean {
+    const cutoffMs = Date.parse(now) - ttlMs;
+    if (!Number.isFinite(cutoffMs)) {
+      // 无效时间戳 → 不清（防御性）
+      return false;
+    }
+    const cutoff = new Date(cutoffMs).toISOString();
+    const info = this.run(
+      `DELETE FROM session_lock
+       WHERE session_id = $session_id AND heartbeat_at < $cutoff`,
+      {
+        $session_id: sessionId,
+        $cutoff: cutoff,
+      },
+    );
+    return info.changes > 0;
   }
 
   /**
