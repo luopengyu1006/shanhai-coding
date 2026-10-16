@@ -411,6 +411,168 @@ describe('Orchestrator prompt wiring (J-1/L0.1+L0.2)', () => {
     expect(allSystemMsgs).toContain('explore');
   });
 
+  // §Cache Prefix 改造 P0-5（方案③）：memory 段移出稳定前缀，拼到 history 之后。
+  //   用户轮：[稳定 system][history(不含末尾 user)][memory][user][dynamic]
+  it('P0-5 user turn: memory sits before the last user message, dynamic stays last', async () => {
+    const captured: LlmRequest[] = [];
+    const assembleCtx = (): PromptBuildInput => ({
+      session: {} as never,
+      now: '2026-10-10T00:00:00.000Z',
+      tools: [],
+      memories: { renderedBlock: '# 长期记忆（命中 1/1）\n- 用户偏好 pnpm over npm' },
+      projectKnowledge: { renderedBlock: '' },
+      workingMemory: { renderedBlock: '<scratchpad>\n- 备忘\n</scratchpad>' },
+      history: [],
+      currentTurn: {
+        role: 'user',
+        parts: [{ type: 'text', text: 'x' }],
+        createdAt: '2026-10-10T00:00:00.000Z',
+      },
+      stage: 'explore',
+      activeSkill: null,
+      loopGuardNudges: [],
+      workspaceRoot: '/tmp',
+      platform: 'linux',
+      shellType: 'bash',
+      profileId: 'default',
+      yoloActive: false,
+      budgetRemaining: 0,
+    });
+    const store = new EventStore(db);
+    const pipeline = new ToolPipeline({
+      authorize: {
+        async authorize() {
+          return { allowed: true };
+        },
+      },
+      snapshot: makeNoopSnapshot(),
+    });
+    const o = new Orchestrator({
+      eventStore: store,
+      tools: new Map(),
+      pipeline,
+      snapshot: makeNoopSnapshot(),
+      chat: (req): AsyncIterable<{ type: 'finish'; finishReason: 'stop' }> => {
+        captured.push(req);
+        return (async function* () {
+          yield { type: 'finish', finishReason: 'stop' as const };
+        })();
+      },
+      now: () => '2026-10-10T00:00:00.000Z',
+      stateOf: async () => 'await_input',
+      publish: () => undefined,
+      assembleContext: assembleCtx,
+    });
+    const handle = await o.start({
+      sessionId,
+      trigger: 'user',
+      history: [{ role: 'user', content: 'use pnpm' }],
+    });
+    await handle.done;
+    const messages = (captured[0] as LlmRequest).messages;
+    const memoryIdx = messages.findIndex(
+      (m) => m.role === 'system' && (m.content ?? '').includes('长期记忆'),
+    );
+    const userIdx = messages.findIndex((m) => m.role === 'user');
+    const dynamicIdx = messages.findIndex(
+      (m) => m.role === 'system' && (m.content ?? '').includes('# 会话状态'),
+    );
+    expect(memoryIdx).toBeGreaterThanOrEqual(0);
+    expect(userIdx).toBeGreaterThan(memoryIdx);
+    expect(dynamicIdx).toBe(messages.length - 1);
+    // memory 不得位于头部稳定 system 段（首条是 system.core）
+    expect(messages[0]?.content ?? '').not.toContain('长期记忆');
+    // 缓存断点只覆盖稳定 system 段：memory / dynamic 都在断点之后
+    const bp = (captured[0] as LlmRequest).cacheControl?.breakpoints?.[0];
+    expect(bp).toBeDefined();
+    expect(memoryIdx).toBeGreaterThan(bp as number);
+  });
+
+  // §Cache Prefix 改造 P0-5（方案③）：工具轮末尾仅追加 memory、不插 dynamic。
+  //   [稳定 system][完整 history(assistant(tool_calls)+tool)][memory]
+  it('P0-5 tool turn: memory appended at tail, no dynamic section', async () => {
+    const captured: LlmRequest[] = [];
+    const assembleCtx = (): PromptBuildInput => ({
+      session: {} as never,
+      now: '2026-10-10T00:00:00.000Z',
+      tools: [],
+      memories: { renderedBlock: '# 长期记忆（命中 1/1）\n- 用户偏好 pnpm over npm' },
+      projectKnowledge: { renderedBlock: '' },
+      workingMemory: { renderedBlock: '<scratchpad>\n- 备忘\n</scratchpad>' },
+      history: [],
+      currentTurn: {
+        role: 'user',
+        parts: [{ type: 'text', text: 'x' }],
+        createdAt: '2026-10-10T00:00:00.000Z',
+      },
+      stage: 'explore',
+      activeSkill: null,
+      loopGuardNudges: [],
+      workspaceRoot: '/tmp',
+      platform: 'linux',
+      shellType: 'bash',
+      profileId: 'default',
+      yoloActive: false,
+      budgetRemaining: 0,
+    });
+    const p = new MockProvider({
+      scenario: {
+        id: 'p5-tool-turn',
+        steps: [
+          {
+            kind: 'tool_calls',
+            calls: [{ id: 'call_p5', name: 'read_file', args: { path: '/tmp/a.txt' } }],
+            text: 'reading',
+          },
+          { kind: 'text', text: 'all good' },
+        ],
+      },
+    });
+    const store = new EventStore(db);
+    const pipeline = new ToolPipeline({
+      authorize: {
+        async authorize() {
+          return { allowed: true };
+        },
+      },
+      snapshot: makeNoopSnapshot(),
+    });
+    const o = new Orchestrator({
+      eventStore: store,
+      tools: new Map([['read_file', readFileTool as never]]),
+      pipeline,
+      snapshot: makeNoopSnapshot(),
+      chat: (req) => {
+        captured.push(req);
+        return p.chatStream(req);
+      },
+      now: () => '2026-10-10T00:00:00.000Z',
+      stateOf: async () => 'await_input',
+      publish: () => undefined,
+      assembleContext: assembleCtx,
+    });
+    const handle = await o.start({
+      sessionId,
+      trigger: 'user',
+      history: [{ role: 'user', content: '请读 a.txt' }],
+    });
+    await handle.done;
+    expect(captured.length).toBeGreaterThanOrEqual(2);
+    const secondReq = captured[1] as LlmRequest;
+    const messages = secondReq.messages;
+    const last = messages[messages.length - 1];
+    // 工具轮末尾 = memory 段（system），其前一条是 role:'tool'
+    expect(last?.role).toBe('system');
+    expect(last?.content ?? '').toContain('长期记忆');
+    const prev = messages[messages.length - 2];
+    expect(prev?.role).toBe('tool');
+    // 工具轮不插入 dynamic 段（与改造前一致：工具轮看不到会话状态/工作记忆）
+    const hasDynamic = messages.some(
+      (m) => m.role === 'system' && (m.content ?? '').includes('# 会话状态'),
+    );
+    expect(hasDynamic).toBe(false);
+  });
+
   it('round-trip: a noop mock provider can complete with prompt + tools wired', async () => {
     // 端到端验证：prompt + tools 装配后，run.completed 能正常返回
     const captured: LlmRequest[] = [];

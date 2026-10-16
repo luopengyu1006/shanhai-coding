@@ -12,7 +12,7 @@
 //     · 可由 SHANHAI_RENDERER_PORT 环境变量覆盖（dev.mjs 与 vite.config.ts 同步读）
 //     · 可由 SHANHAI_RENDERER_URL 整体覆盖（最高优先级；含 scheme + host + port）
 
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -57,6 +57,30 @@ const RENDERER_PORT = portOverride ?? DEFAULT_PORT;
 if (explicitPort != null || explicitUrl != null || process.env['SHANHAI_DEV_VERBOSE'] === '1') {
   console.log(`[shanhai] dev: renderer port = ${RENDERER_PORT} (url = ${RENDERER_URL})`);
 }
+
+// ── 0.5 同步 preload.js 的 IPC_WHITELIST ──────────────────────
+//   preload.js 在 sandbox 下不能 require ESM dist，IPC_WHITELIST 硬编码
+//   在 .cjs 里（见 §P2-D）。每次给 @shanhai/contracts 加 channel 必须把
+//   新通道写进 preload.js，否则 renderer 调新 channel 时 preload 的
+//   assertWhitelisted 会抛 "forbidden channel"。
+//
+//   同步策略（v1.87+）：在 dev.mjs 启动时 spawnSync 调 sync 脚本（独立子进程）。
+//   不能用 dynamic import：sync 脚本顶层 process.exit(0) 会杀掉宿主进程。
+async function syncPreloadWhitelist() {
+  const r = spawnSync(
+    process.execPath,
+    [resolve(here, 'sync-preload-whitelist.mjs')],
+    { cwd: desktopDir, stdio: 'inherit' },
+  );
+  if (r.status !== 0) {
+    console.warn(
+      `[shanhai] dev: preload.js whitelist 同步失败（exit ${r.status}）` +
+        '—— 若新增 IPC channel 后看到 "forbidden channel"，请手动跑 ' +
+        '`pnpm --filter @shanhai/desktop exec node scripts/sync-preload-whitelist.mjs`',
+    );
+  }
+}
+await syncPreloadWhitelist();
 
 // ── 1. vite dev server（apps/renderer） ──────────────────────────────
 //   pnpm 11 isolated linker 下 pnpm 二进制在 PATH 里不一定可直接 spawn，

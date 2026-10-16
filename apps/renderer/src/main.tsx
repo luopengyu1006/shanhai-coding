@@ -66,12 +66,46 @@ export interface AppProps {
     reason?: string;
   } | null;
   dashboard: {
+    /**
+     * §C-rightpane-session-agg（向后兼容）：**deprecated**，命名误导（其实是 token 不是 cost）。
+     *   新实现走 SessionDashboardStore → sessionDashboardRecord.promptTokens 等。
+     *   这里保留是为了不让 100+ 测试在本次 PR 集中变更；下个 PR 统一清理。
+     */
     contextUsageRatio: number;
     cachedRatio: number;
     promptCost: number;
     completionCost: number;
     cachedCost: number;
     totalCost: number;
+    /**
+     * §C-rightpane-session-agg：右栏「本会话」视图真值（来自 SessionDashboardStore）。
+     *   - contextUsedTokens / contextWindowTokens：上下文占用数值显示（已用 / 上限）
+     *   - promptTokens / completionTokens / cachedTokens：token 累计真值
+     *   - cacheHitRatio：本会话缓存命中率（null = 无数据）
+     *   - status：loading 阶段显示占位符；ready 后用真值；error 仍显示旧值但加红点
+     * §C-rightpane-session-agg：本会话视图真值（来自 SessionDashboardStore）。可选：
+     *   - 旧 caller / 测试 fixture 不传：Dashboard 组件以「idle 默认值」渲染
+     *   - AppPropsBootstrap 注入了完整 sessionDashboard 对象
+     */
+    sessionDashboard?: {
+      contextUsedTokens: number;
+      contextWindowTokens: number;
+      promptTokens: number;
+      completionTokens: number;
+      cachedTokens: number;
+      cacheHitRatio: number | null;
+      /**
+       * §C-rightpane-context-correct：最近一次 LLM 调用的 prompt 长度（单次真值）。
+       *   - 与 contextUsedTokens 关系：contextUsedTokens = lastPromptTokens ?? 0
+       *   - null 表示 recordCount=0（该 sid 从未跑过 run）
+       *   - 实时对话中：run.completed event 把 ev.usage.promptTokens 单值覆盖到此处
+       */
+      lastPromptTokens?: number | null;
+      status: 'idle' | 'loading' | 'ready' | 'error';
+      lastUpdatedAt: string | null;
+      /** status==='error' 时携带的错误码（E_NOT_READY / E_BAD_REQUEST / 其它） */
+      errorCode?: string | null;
+    };
   };
   /**
    * §19 M5-08 / ADR-0042 Step 1：消息按 sessionId 分组。
@@ -838,6 +872,8 @@ function ZhCenterColumn(props: {
 function ZhRightSidebar(props: { dashboard: AppProps['dashboard'] }): ReactNode {
   // §Dashboard-v2-relocate：右栏只展示 per-session runtime 指标（legacy Dashboard）；
   //   全局聚合（byRole / byModel / cacheHitSeries / 预算熔断）已迁到设置弹窗的 usage tab。
+  // §C-rightpane-session-agg：Dashboard 接受全 dashboard props，
+  //   sessionDashboard 字段（如果有）覆盖旧的 promptCost/...
   return (
     <aside className="zh-sidebar zh-sidebar--right">
       <div className="zh-sidebar-body">
@@ -949,6 +985,8 @@ export function App(props: AppProps): ReactNode {
         skillsPanelProps={skillsPanelProps}
         // §Dashboard-v2-relocate：把 dashboardPanelProps 传给设置弹窗的 usage tab
         dashboardPanelProps={dashboardPanelProps}
+        // §7.8 / v1.87：记忆设置面板（panel 自取 IPC bridge）
+        memorySettingsPanelProps={{ visible: true }}
       />
 
       {overlayNodes.permissionDialogNode}

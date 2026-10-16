@@ -388,6 +388,44 @@ describe('PromptBuilder', () => {
     expect(o1.cachePrefixHash).toBe(o2.cachePrefixHash);
   });
 
+  // §Cache Prefix 改造 P0-5（方案③）：memory 召回列表随 reflect 写入 / 多会话并发
+  //   写入而变化（updated_at DESC LIMIT 10），不得截断稳定前缀 → 移出 cachePrefixHash。
+  it('cachePrefixHash 稳定：当 memories 变化时不变 (P0-5)', () => {
+    const b = new PromptBuilder();
+    const base = {
+      session: buildSession(),
+      now: '2026-09-23T10:00:00.000Z',
+      tools: buildTools(),
+      memories: { renderedBlock: '' },
+      projectKnowledge: { renderedBlock: '' },
+      workingMemory: { renderedBlock: '' },
+      history: [],
+      currentTurn: {
+        role: 'user' as const,
+        parts: [{ type: 'text', text: 'hi' }],
+        createdAt: '2026-09-23T10:00:00.000Z',
+      },
+      stage: 'explore' as const,
+      activeSkill: null,
+      loopGuardNudges: [],
+      workspaceRoot: '/tmp/ws',
+      platform: 'linux' as const,
+      shellType: 'bash',
+      profileId: 'p1',
+      yoloActive: false,
+      budgetRemaining: 100_000,
+    };
+    const o1 = b.build(base);
+    const o2 = b.build({
+      ...base,
+      memories: { renderedBlock: '# 长期记忆（命中 1/1）\n- 用户偏好 pnpm over npm' },
+    });
+    expect(o1.cachePrefixHash).toBe(o2.cachePrefixHash);
+    // memory 段本身仍要渲染（供 orchestrator 拼到尾部），内容不丢
+    const memSection = o2.sections.find((s) => s.name === 'system.memory');
+    expect(memSection?.text).toContain('长期记忆');
+  });
+
   it('cachePrefixHash 稳定：当 budgetRemaining 变化时不变', () => {
     const b = new PromptBuilder();
     const base = {

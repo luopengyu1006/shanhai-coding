@@ -29,6 +29,7 @@
 import type { ReactNode } from 'react';
 import { DashboardV2 } from '../../app/dashboard-v2.tsx';
 import { McpSettingsPanel } from '../../app/mcp-settings-panel.tsx';
+import { MemorySettingsPanel } from '../../app/memory-settings-panel.tsx';
 import { PermissionRulesPanel } from '../../app/permission-rules.tsx';
 import { SkillsCatalogPanel } from '../../app/skills-catalog.tsx';
 import type { useDashboardPanelProps } from '../../hooks/panels/use-dashboard-panel-props.ts';
@@ -36,14 +37,15 @@ import type { useMcpSettingsPanelProps } from '../../hooks/panels/use-mcp-settin
 import type { usePermissionRulesPanelProps } from '../../hooks/panels/use-permission-rules-panel-props.ts';
 import type { useSkillsCatalogPanelProps } from '../../hooks/panels/use-skills-catalog-panel-props.ts';
 
-/** 设置弹窗 4 个 tab 之一 */
-export type SettingsTab = 'mcp' | 'permission' | 'skills' | 'usage';
+/** 设置弹窗 tab 之一 */
+export type SettingsTab = 'mcp' | 'permission' | 'skills' | 'usage' | 'memory';
 
 const TAB_LABELS: ReadonlyArray<{ key: SettingsTab; label: string; sub: string }> = [
   { key: 'mcp', label: 'MCP', sub: '服务器' },
   { key: 'permission', label: '权限', sub: '规则' },
   { key: 'skills', label: 'Skills', sub: '技能目录' },
   { key: 'usage', label: '用量', sub: '费用统计' },
+  { key: 'memory', label: '记忆', sub: '设置与列表' },
 ];
 
 export interface SettingsDialogProps {
@@ -60,6 +62,8 @@ export interface SettingsDialogProps {
   skillsPanelProps: ReturnType<typeof useSkillsCatalogPanelProps>;
   /** §Dashboard-v2-relocate：dashboardV2 panel props（从右栏迁出到这里） */
   dashboardPanelProps: ReturnType<typeof useDashboardPanelProps>;
+  /** §7.8 / v1.87：记忆设置面板 props（panel 自取 IPC bridge） */
+  memorySettingsPanelProps?: { visible: boolean };
 }
 
 export function SettingsDialog(props: SettingsDialogProps): ReactNode {
@@ -172,6 +176,17 @@ export function SettingsDialog(props: SettingsDialogProps): ReactNode {
             ) : (
               <PaneEmpty domain="用量统计" />
             )}
+          </div>
+          {/* §7.8 / v1.87：记忆设置（开关 + 列表 + 清库存） */}
+          <div
+            className="zh-settings-pane"
+            data-tab="memory"
+            data-active={props.tab === 'memory'}
+            hidden={props.tab !== 'memory'}
+          >
+            <MemorySettingsPanel
+              visible={props.memorySettingsPanelProps?.visible ?? true}
+            />
           </div>
         </div>
       </div>

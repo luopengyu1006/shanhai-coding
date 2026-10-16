@@ -20,7 +20,9 @@ export interface MemoryEntryView {
   hitCount: number;
   createdAt: string;
   updatedAt: string;
-  source: string;
+  // §7.6：source 是结构化对象（agent_reflection / user_explicit 等）。
+  //   renderer 端不强类型，渲染层会序列化为字符串展示。
+  source: string | { type: string; [k: string]: unknown };
   tags: string[];
 }
 
@@ -181,7 +183,8 @@ export function MemoryPanel({
                 </button>
               </footer>
               <p className="meta">
-                创建 {e.createdAt} · 更新 {e.updatedAt} · 来源 {e.source}
+                创建 {e.createdAt} · 更新 {e.updatedAt} · 来源{' '}
+                {typeof e.source === 'string' ? e.source : e.source.type}
               </p>
             </li>
           ))

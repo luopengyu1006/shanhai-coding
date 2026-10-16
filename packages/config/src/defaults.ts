@@ -32,6 +32,9 @@ export interface MemoryConfig {
   archiveRatio: number;
   recallHybridWeights: { semantic: number; keyword: number; recency: number };
   injectCap: number;
+  // M5-记忆注入开关（v1.87）：默认关闭。开启时 recallMemoryBlock 才会产出非空 block。
+  //   在 UI 设置页里可改；与 process.env.SHANHAI_MEMORY_INJECTION 互相 override。
+  injectionEnabled: boolean;
 }
 
 export interface StageConfig {
@@ -123,6 +126,7 @@ export const DEFAULT_CONFIG: AppConfig = {
     archiveRatio: 0.1,
     recallHybridWeights: { semantic: 0.6, keyword: 0.3, recency: 0.1 },
     injectCap: 0.05,
+    injectionEnabled: false,
   },
   stage: {
     mode: 'heuristic',

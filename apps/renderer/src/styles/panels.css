@@ -1330,6 +1330,95 @@
   border-left-color: var(--zh-vermilion);
 }
 
+/* ─── §7.8 / v1.87：记忆设置面板（开关 + 统计 + 列表） ─────── */
+.memory-settings {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 12px;
+}
+.memory-settings-head h3 {
+  margin: 0;
+  font-size: 14px;
+  color: var(--zh-ink);
+}
+.memory-settings-toggle-row {
+  border: 1px solid var(--zh-line);
+  border-radius: 6px;
+  padding: 10px 12px;
+  background: var(--zh-surface, transparent);
+}
+.memory-settings-toggle {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  cursor: pointer;
+}
+.memory-settings-toggle input[type='checkbox'] {
+  margin-top: 2px;
+}
+.memory-settings-toggle-label {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  color: var(--zh-ink);
+}
+.memory-settings-toggle-label small {
+  color: var(--zh-ink-dim);
+  font-size: 12px;
+  line-height: 1.4;
+}
+.memory-settings-stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  align-items: center;
+  padding: 8px 10px;
+  border: 1px solid var(--zh-line);
+  border-radius: 6px;
+  font-size: 12px;
+  color: var(--zh-ink-dim);
+}
+.memory-settings-stats b {
+  color: var(--zh-ink);
+  margin-left: 4px;
+}
+.memory-settings-stats button {
+  margin-left: auto;
+  padding: 4px 10px;
+  font-size: 12px;
+  border: 1px solid var(--zh-line);
+  border-radius: 4px;
+  background: transparent;
+  color: var(--zh-ink);
+  cursor: pointer;
+}
+.memory-settings-stats button:hover {
+  border-color: var(--zh-vermilion);
+  color: var(--zh-vermilion);
+}
+.memory-settings-stats button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.memory-settings-hint {
+  margin: 0;
+  padding: 6px 10px;
+  font-size: 12px;
+  color: var(--zh-vermilion);
+  background: rgba(196, 65, 50, 0.08);
+  border-radius: 4px;
+}
+.memory-settings-error {
+  margin: 0;
+  padding: 6px 10px;
+  font-size: 12px;
+  color: var(--zh-vermilion);
+  background: rgba(196, 65, 50, 0.12);
+  border: 1px solid var(--zh-vermilion);
+  border-radius: 4px;
+}
+
 /* ── Injection preview ─────────────────────────────────── */
 .injection-preview {
   position: relative;

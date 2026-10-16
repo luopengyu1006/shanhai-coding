@@ -24,6 +24,11 @@ import { createBuiltinSlashCommandRegistry, SkillsLoaderRuntime } from '@shanhai
 import type { BrowserWindow, WebContents } from 'electron';
 import { wireCheckpointRestoreObserver } from '../ipc/checkpoint-restore-handler.ts';
 import { IpcRouter, type IpcRouterHandle } from '../ipc/ipc-router.ts';
+import {
+  attachMemorySettingsIpc,
+  readMemoryInjectionEnabled,
+  type MemoryEntryView,
+} from '../ipc/memory-settings-handler.ts';
 import { webContentsSink } from '../ipc/webcontents-sink.ts';
 import { CrashWatcher, type CrashWatcherPayload } from '../runtime/crash-watcher.ts';
 import { chatAdapter, selectDesktopProvider } from '../runtime/llm-bridge.ts';
@@ -185,17 +190,95 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
   //   ~/.shanhai/config.json + OPENAI_API_KEY / OPENAI_BASE_URL / OPENAI_MODEL env。
   const llm = selectDesktopProvider();
   console.warn(`[shanhai] LLM provider = ${llm.source}`);
+  // M5/M6（v1.87）：读取记忆注入开关（settings 文件 > 环境变量 > 默认 false）。
+  //   在 bootstrapRuntime 之前同步读，确保 assembleContext 第一时间看到正确值。
+  const memoryInjectionEnabled = readMemoryInjectionEnabled(opts.dataDir);
   const runtime = await bootstrapRuntime({
     dataDir: opts.dataDir,
     poolMax: 4,
     providers: {
       chat: chatAdapter(llm.provider),
     },
+    // M5-记忆注入开关（v1.87）：透传给 assembleContext.recallMemoryBlock
+    memoryInjectionEnabled,
     // §19 M4-10 / ADR-0055：Skill 自动激活 classifier（duck-type；§3.2 DI 透传）
     //   SkillsLoaderRuntime.matchTrigger / activate 都符合 SkillClassifierLike；
     //   kernel 通过 PromptBuilder 跑 classifyAndActivate。
     ...(skillsLoader ? { skillClassifier: skillsLoader } : {}),
   });
+
+  // M5/M6（v1.87）：记忆设置 IPC handler（list / setInjection / archiveStale）
+  //   listEntries 走 runtime.memoryService.list；
+  //   archiveStale lambda 直接调 memoryService.patch(id, { status: 'archived' })
+  //   （避免在 main.ts 直引 storage 层）。
+  //   handler 自带 settings 文件幂等：启动时若 staleArchiveAppliedAt 未置位，
+  //   主进程调一次 archiveStale 并写标记。
+  const memoryHandler = attachMemorySettingsIpc({
+    dataDir: opts.dataDir,
+    listEntries(filter): MemoryEntryView[] {
+      // 拿全部非 rejected 条目；面板再按 status 分桶
+      const all = runtime.memoryService.list({
+        ...(filter.status ? { status: filter.status as never } : {}),
+        limit: filter.limit ?? 500,
+      });
+      return all
+        .filter((e) => e.status !== 'rejected')
+        .map((e) => ({
+          id: String(e.id),
+          layer: e.layer,
+          kind: e.kind,
+          content: e.content,
+          status: e.status,
+          confidence: e.confidence,
+          hitCount: e.hitCount,
+          updatedAt: e.updatedAt,
+        }));
+    },
+    archiveStale(opts): { archivedIds: string[] } {
+      // 取候选：status='candidate' + hit_count=0 + length(content) < min
+      const minChars = opts?.minContentChars ?? 16;
+      const candidates = runtime.memoryService
+        .list({ status: ['candidate'], limit: 500 })
+        .filter((e) => e.hitCount === 0 && e.content.length < minChars);
+      const archivedIds: string[] = [];
+      for (const e of candidates) {
+        // MemoryService.archive 是 async 并返 Result<MemoryEntry, MemoryNotFoundError>
+        // 这里只关心是否成功（status 切到 archived 即可）；失败（id 已不存在）跳过
+        const r = runtime.memoryService.archive(e.id);
+        // r 是 Promise —— 我们不能在这里 await（archiveStale 签名是 sync）
+        // 走 fire-and-forget：先记 id 再说；结果在 Promise resolve 后由副作用路径体现
+        void r.then(
+          () => {
+            /* success */
+          },
+          () => {
+            /* not found 等错误忽略 */
+          },
+        );
+        archivedIds.push(String(e.id));
+      }
+      return { archivedIds };
+    },
+  });
+  // 启动时跑一次 M2 清理（幂等：handler 内部会写 staleArchiveAppliedAt）
+  try {
+    const result = memoryHandler.archiveStale();
+    if (result.archived > 0) {
+      console.warn(`[shanhai] M2 archiveStale 一次性清理，归档 ${result.archived} 条垃圾候选`);
+    }
+  } catch (e) {
+    console.warn('[shanhai] M2 archiveStale 失败，不影响启动：', e);
+  }
+
+  // M5/M6（v1.87）：记忆设置 IPC（list / setInjection / archiveStale）
+  //   命名走 shanhai.memorySettings.*（避开 IPC_WHITELIST 里的 shanhai.memory.list/update 占位 stub，
+  //   避免与 IpcRouter.attachToIpcMain 的 ipcMain.handle 撞名）。沿用 shanhai.window.* 范式（plain JSON 回包）。
+  ipcMain.handle('shanhai.memorySettings.list', () => memoryHandler.list());
+  ipcMain.handle(
+    'shanhai.memorySettings.setInjection',
+    (_e, payload: { enabled: boolean }) => memoryHandler.setInjection(Boolean(payload?.enabled)),
+  );
+  ipcMain.handle('shanhai.memorySettings.archiveStale', () => memoryHandler.archiveStale());
 
   // §19 M5-06 — 崩溃现场捕获 + 自动重启（3 次上限）
   //   CrashWatcher 接 process.on('uncaughtException' / 'unhandledRejection') →

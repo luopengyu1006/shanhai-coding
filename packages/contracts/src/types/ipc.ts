@@ -108,6 +108,10 @@ export type IpcChannel =
   | 'shanhai.config.set'
   | 'shanhai.memory.list'
   | 'shanhai.memory.update'
+  // v1.87 / §7.8：记忆设置面板（不参与 envelope、不走 IpcRouter；desktop 主进程直接 ipcMain.handle）
+  | 'shanhai.memorySettings.list'
+  | 'shanhai.memorySettings.setInjection'
+  | 'shanhai.memorySettings.archiveStale'
   | 'shanhai.artifact.read'
   | 'shanhai.tool.invoke'
   | 'shanhai.task.list'
@@ -132,6 +136,9 @@ export type IpcChannel =
   | 'shanhai.usage.byModel'
   | 'shanhai.usage.cacheHitSeries'
   | 'shanhai.usage.budgetStatus'
+  // §C-rightpane-session-agg：右栏「本会话」聚合（session 级 SQLite 真值）
+  | 'shanhai.usage.sessionAggregate'
+  | 'shanhai.usage.sessionCacheHit'
   // §19 M5-17 / ADR-0051 — Trace 浏览器：按 runId 拉 span 列表 + 单 span 详情
   | 'shanhai.trace.query'
   | 'shanhai.trace.get'
@@ -324,6 +331,49 @@ export interface CacheHitSeriesResult {
   points: CacheHitPointView[];
   windowStart: IsoTimestamp;
   windowEnd: IsoTimestamp;
+}
+
+/**
+ * §C-rightpane-session-agg：右栏「本会话」视图所需聚合（session 级 SQLite 真值）。
+ *   - 用于 pnpm dev 重启 / 切左侧历史会话时一帧拉到正确数值
+ *   - prompt/completion/cached 都是按 run 累加（usage_record.session_id 索引覆盖）
+ *   - lastModel 反馈最近一次调用的 provider/model，便于 renderer 解析 contextWindow
+ *   - recordCount=0 时所有数值字段都是 0 / null（合法空态，非错误）
+ */
+export interface SessionAggregateView {
+  promptTokens: number;
+  completionTokens: number;
+  cachedTokens: number;
+  totalCostUsd: number;
+  recordCount: number;
+  lastModel: { providerId: string; modelId: string } | null;
+  /**
+   * §C-rightpane-context-correct：最近一次 LLM 调用的 prompt_tokens。
+   *   - 用于右栏"上下文占用"显示（lastPromptTokens / contextWindow）
+   *   - recordCount=0 时为 null（无数据）
+   */
+  lastPromptTokens: number | null;
+}
+
+export interface SessionAggregateResult {
+  sessionId: SessionId;
+  aggregate: SessionAggregateView;
+}
+
+/**
+ * §C-rightpane-session-agg：本会话缓存命中率（cached/prompt）。
+ *   - recordCount=0 → hitRatio=null（UI 显示「—」）
+ */
+export interface SessionCacheHitView {
+  promptTokens: number;
+  cachedTokens: number;
+  hitRatio: number | null;
+  recordCount: number;
+}
+
+export interface SessionCacheHitResult {
+  sessionId: SessionId;
+  hit: SessionCacheHitView | null;
 }
 
 // §16.6 / §6.8 — BudgetStatus（仪表盘 v2 预算条 + 熔断状态）
@@ -640,6 +690,10 @@ export const IPC_WHITELIST: readonly IpcChannel[] = [
   'shanhai.config.set',
   'shanhai.memory.list',
   'shanhai.memory.update',
+  // v1.87 / §7.8：记忆设置面板（renderer → 主进程直调，需在白名单让 preload 转发；不归 IpcRouter 管）
+  'shanhai.memorySettings.list',
+  'shanhai.memorySettings.setInjection',
+  'shanhai.memorySettings.archiveStale',
   'shanhai.artifact.read',
   'shanhai.tool.invoke',
   'shanhai.task.list',
@@ -662,6 +716,9 @@ export const IPC_WHITELIST: readonly IpcChannel[] = [
   'shanhai.usage.byModel',
   'shanhai.usage.cacheHitSeries',
   'shanhai.usage.budgetStatus',
+  // §C-rightpane-session-agg：右栏「本会话」聚合
+  'shanhai.usage.sessionAggregate',
+  'shanhai.usage.sessionCacheHit',
   // §19 M5-17 / ADR-0051
   'shanhai.trace.query',
   'shanhai.trace.get',
@@ -713,6 +770,10 @@ export const IPC_ROUTER_SKIPLIST: readonly IpcChannel[] = [
   'shanhai.window.toggleMaximize',
   'shanhai.window.close',
   'shanhai.window.isMaximized',
+  // v1.87 / §7.8：记忆设置面板（直调主进程 side-effect handler，不走 envelope）
+  'shanhai.memorySettings.list',
+  'shanhai.memorySettings.setInjection',
+  'shanhai.memorySettings.archiveStale',
 ];
 
 // ───── §19 M5-17 / ADR-0051 Trace 浏览器 IPC envelope ─────────────────────

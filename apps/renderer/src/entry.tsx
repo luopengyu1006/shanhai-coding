@@ -22,6 +22,7 @@ import { StoreProvider } from './store/use-session-store.tsx';
 import { SkillsStoreProvider } from './store/use-skills-store.tsx';
 import { TaskStoreProvider } from './store/use-task-store.tsx';
 import { TraceStoreProvider } from './store/use-trace-store.tsx';
+import { SessionDashboardStoreProvider } from './store/use-session-dashboard-store.tsx';
 import './styles.css';
 
 /**
@@ -48,6 +49,19 @@ const EMPTY_PROPS: AppProps = {
     completionCost: 0,
     cachedCost: 0,
     totalCost: 0,
+    // §C-rightpane-session-agg：右栏「本会话」视图默认空态（store 未挂时）
+    sessionDashboard: {
+      contextUsedTokens: 0,
+      contextWindowTokens: 120_000,
+      promptTokens: 0,
+      completionTokens: 0,
+      cachedTokens: 0,
+      cacheHitRatio: null,
+      // §C-rightpane-context-correct：最近一次 LLM 调用的 prompt 长度（没数据 → null）
+      lastPromptTokens: null,
+      status: 'idle',
+      lastUpdatedAt: null,
+    },
   },
   messages: [],
   tools: [],
@@ -103,11 +117,13 @@ const root = isPreview ? (
           <PermissionStoreProvider>
             <SkillsStoreProvider>
               <DashboardV2StoreProvider>
-                <TraceStoreProvider>
-                  <DensityBridge>
-                    <AppPropsBootstrap api={api} emptyProps={EMPTY_PROPS} />
-                  </DensityBridge>
-                </TraceStoreProvider>
+                <SessionDashboardStoreProvider>
+                  <TraceStoreProvider>
+                    <DensityBridge>
+                      <AppPropsBootstrap api={api} emptyProps={EMPTY_PROPS} />
+                    </DensityBridge>
+                  </TraceStoreProvider>
+                </SessionDashboardStoreProvider>
               </DashboardV2StoreProvider>
             </SkillsStoreProvider>
           </PermissionStoreProvider>

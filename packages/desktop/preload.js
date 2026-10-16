@@ -73,6 +73,10 @@ const IPC_WHITELIST = Object.freeze([
   'shanhai.session.tags.set',
   'shanhai.session.archive',
   'shanhai.session.export',
+  'shanhai.memorySettings.archiveStale',
+  'shanhai.memorySettings.list',
+  'shanhai.memorySettings.setInjection',
+
 
   // §P2-AUTO — 自动同步补齐：以下通道在 contracts IPC_WHITELIST 已声明，但 preload 旧版漏注册
   'shanhai.session.title.generate',
@@ -106,6 +110,9 @@ const IPC_WHITELIST = Object.freeze([
   'shanhai.usage.byModel',
   'shanhai.usage.cacheHitSeries',
   'shanhai.usage.budgetStatus',
+  // § §C-rightpane-session-agg：右栏「本会话」聚合（session 级 SQLite 真值）
+  'shanhai.usage.sessionAggregate',
+  'shanhai.usage.sessionCacheHit',
   // § trace（M5-17 / ADR-0051）
   'shanhai.trace.query',
   'shanhai.trace.get',

@@ -136,6 +136,10 @@ class StubRepo implements Pick<MemoryRepository, keyof MemoryRepository> {
       row.updated_at = new Date().toISOString();
     }
   }
+  // M2 archiveStale（v1.87）— stub：decay 测试不验证批量归档
+  archiveStale(): never[] {
+    return [];
+  }
   promote(): void {}
   reject(): void {}
   pin(): void {}

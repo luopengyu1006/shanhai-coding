@@ -43,6 +43,7 @@ import {
   useDashboardV2Dispatch,
   useDashboardV2StoreHandle,
 } from './store/use-dashboard-v2-store.tsx';
+import { useSessionDashboardDispatch, useSessionDashboardStoreHandle } from './store/use-session-dashboard-store.tsx';
 import { useSessionStoreHandle } from './store/use-session-store.tsx';
 
 export interface AppPropsBootstrapProps {
@@ -58,6 +59,9 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
   const store = useSessionStoreHandle();
   const dashboardV2Store = useDashboardV2StoreHandle();
   const dashboardV2Dispatch = useDashboardV2Dispatch();
+  // §C-rightpane-session-agg：右栏「本会话」视图 store + dispatch
+  const sessionDashboardStore = useSessionDashboardStoreHandle();
+  const sessionDashboardDispatch = useSessionDashboardDispatch();
   const actions = useShanhaiActions(api);
 
   // §Budget-synth-refactor：把合成逻辑提到 ./store/synthetic-budget.ts（纯函数），这里只剩：
@@ -173,6 +177,44 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
         if (ev.kind === 'run.completed' || ev.kind === 'message.completed') {
           const runId = (ev as { runId?: RunId }).runId ?? syntheticBudgetRunIdFallback();
           emitSyntheticBudgetUpdate(env.sessionId, runId);
+        }
+        // §C-rightpane-session-agg：run.completed → SessionDashboardStore 实时累加
+        //   - 从 ev.usage 拿 prompt/completion/cached tokens + costUsd
+        //   - 增量 dispatch（不重拉 SQLite，避免 IPC 风暴）
+        //   - 与 1.5s debounce 的 fetchDashboardV2 refresh 并存：
+        //     增量负责"即时"，debounce refresh 负责"全局面板"
+        // §C-rightpane-context-correct：同时把 ev.usage.promptTokens 作为 lastPromptTokens
+        //   单值覆盖（不是 delta）—— 让右栏上下文条立即反映最新一次的实际投递大小
+        if (ev.kind === 'run.completed') {
+          const u = (ev as { usage?: {
+            promptTokens?: number;
+            completionTokens?: number;
+            cachedTokens?: number;
+            costUsd?: number;
+            providerId?: string;
+            modelId?: string;
+          } }).usage;
+          if (u) {
+            sessionDashboardDispatch({
+              type: 'update',
+              delta: {
+                sessionId: env.sessionId as never,
+                promptTokens: u.promptTokens ?? 0,
+                completionTokens: u.completionTokens ?? 0,
+                cachedTokens: u.cachedTokens ?? 0,
+                costUsd: u.costUsd ?? 0,
+                // §C-rightpane-context-correct：覆盖（不是加）
+                //   - u.promptTokens 可能是 undefined（ev.usage 不带 promptTokens）
+                //   - 此时 reducer 会保留上一次 lastPromptTokens（不更新）
+                ...(u.promptTokens !== undefined
+                  ? { lastPromptTokens: u.promptTokens }
+                  : {}),
+                ...(u.providerId && u.modelId
+                  ? { providerId: u.providerId, modelId: u.modelId }
+                  : {}),
+              },
+            });
+          }
         }
       } catch (e) {
         // eslint-disable-next-line no-console
@@ -359,6 +401,117 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
     }, 1500);
   }, [fetchDashboardV2]);
 
+  // ───────────────────────────────────────────────────────────────────
+  // §C-rightpane-session-agg：右栏「本会话」真值加载
+  //   - 入口：activeSessionId 变化（用户切 sidebar / 启动恢复 lastActive）
+  //   - 内部：并行 fetch sessionAggregate + sessionCacheHit + 读 chat config 取 contextWindow
+  //   - 性能：单次 useEffect 监听 activeId，不重启 React 树；fetch 失败只设 errorCode 不重试
+  //   - 实时叠加：run.completed → sessionDashboardDispatch({type:'update', delta:{...}})
+  // ───────────────────────────────────────────────────────────────────
+  const resolveWindowTokens = useCallback(
+    async (modelProviderId: string | null, modelId: string | null): Promise<number | null> => {
+      // §C-rightpane-window-tokens：用户要求「优先从配置文件获取，没有则 120_000」。
+      //   配置路径：shanhai.config.get → 读 chat.windowTokens（如有）。
+      //   - 没接通 IPC（api=null）→ 直接 null，让 caller 用 120_000 兜底
+      //   - 配置 key 不存在（schema 还未支持 windowTokens）→ null，同上兜底
+      //   - 配置值 ≤ 0 → null，视为"未配置"
+      if (!api) return null;
+      try {
+        const env = await api.invoke(
+          'shanhai.config.get',
+          { key: 'chat' },
+          cryptoRid(),
+        );
+        if (!env.ok) return null;
+        const r = (env as { result?: unknown }).result as
+          | { windowTokens?: number | null; providerId?: string | null; modelId?: string | null }
+          | undefined
+          | null;
+        if (!r) return null;
+        const wt = r.windowTokens;
+        if (typeof wt === 'number' && wt > 0) return wt;
+        return null;
+      } catch {
+        return null;
+      }
+    },
+    [api],
+  );
+
+  const loadSessionDashboard = useCallback(
+    async (sessionId: string, opts: { force?: boolean } = {}): Promise<void> => {
+      if (!api || !sessionDashboardStore) return;
+      // §C-rightpane-session-agg：先看 store 里 status/status 决定是否要再拉
+      //   - force=true（切会话触发）→ 直接开拉
+      //   - 已 ready 且 1 分钟内更新过 → 跳（避免 IPC 风暴）
+      //   - 兜底：直接开拉
+      const cur = sessionDashboardStore.getState().bySession[sessionId];
+      if (
+        !opts.force &&
+        cur &&
+        cur.status === 'ready' &&
+        cur.lastUpdatedAt &&
+        Date.now() - new Date(cur.lastUpdatedAt).getTime() < 60_000
+      ) {
+        return;
+      }
+      sessionDashboardDispatch({ type: 'load/start', sessionId: sessionId as never });
+      try {
+        const [aggEnv, hitEnv, windowTokens] = await Promise.all([
+          api.invoke('shanhai.usage.sessionAggregate', { sessionId }, cryptoRid()),
+          api.invoke('shanhai.usage.sessionCacheHit', { sessionId }, cryptoRid()),
+          // §C-rightpane-window-tokens：取最匹配的 chat 配置；不阻塞 hydrate（fallback 120_000 由 reducer/UI 兜底）
+          (async () => {
+            const lp = sessionDashboardStore.getState().bySession[sessionId]?.lastModel;
+            return resolveWindowTokens(lp?.providerId ?? null, lp?.modelId ?? null);
+          })(),
+        ]);
+        const aggResp = (aggEnv as { ok: boolean; result?: unknown }).result as
+          | { aggregate?: {
+              promptTokens: number;
+              completionTokens: number;
+              cachedTokens: number;
+              totalCostUsd: number;
+              recordCount: number;
+              lastModel: { providerId: string; modelId: string } | null;
+              // §C-rightpane-context-correct：最近一次 LLM 调用的 prompt 长度
+              lastPromptTokens: number | null;
+            } }
+          | undefined;
+        const hitResp = (hitEnv as { ok: boolean; result?: unknown }).result as
+          | { hit: {
+              promptTokens: number;
+              cachedTokens: number;
+              hitRatio: number | null;
+              recordCount: number;
+            } | null }
+          | undefined;
+        if (!aggResp?.aggregate) {
+          sessionDashboardDispatch({
+            type: 'error',
+            sessionId: sessionId as never,
+            code: 'E_NOT_READY',
+          });
+          return;
+        }
+        sessionDashboardDispatch({
+          type: 'hydrate',
+          sessionId: sessionId as never,
+          aggregate: aggResp.aggregate,
+          cacheHit: hitResp?.hit ?? null,
+          windowTokens,
+        });
+      } catch (e) {
+        sessionDashboardDispatch({
+          type: 'error',
+          sessionId: sessionId as never,
+          code: (e as Error)?.message ?? 'E_UNKNOWN',
+        });
+      }
+    },
+    [api, sessionDashboardStore, sessionDashboardDispatch, resolveWindowTokens],
+  );
+
   const state = useSyncExternalStore(
     (cb) => store?.subscribe(cb) ?? (() => undefined),
     () => (store ? store.getState() : null),
@@ -398,6 +551,78 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
     return unsub;
   }, [store, emitSyntheticBudgetUpdate]);
 
+  // §C-rightpane-session-agg：activeSessionId 变化 → 拉本会话真值
+  //   设计要点：
+  //   - mount 时也对当前 activeSessionId 触发一次（保证重启后第一帧开始拉）
+  //   - 切换会话（activeId 变）→ 立即触发 force 拉取
+  //   - 通过 window.__shanhai_load_session_dashboard__ 钩子让 useShanhaiActions.onSelectSession
+  //     完成后能显式调一次（避免 history.load 的等待期间右栏空白）
+  //   - §C-rightpane-session-agg-retry：失败时自动重试 1 次（间隔 800ms）。
+  //     适用场景：dev 模式下 runtime 刚启动 sqlite 还没就绪（首次 IPC 返 E_NOT_READY）
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+    const w = window as unknown as {
+      __shanhai_load_session_dashboard__?: (sid: string) => void;
+    };
+    w.__shanhai_load_session_dashboard__ = (sid: string): void => {
+      void loadSessionDashboard(sid, { force: true });
+    };
+    return () => {
+      delete w.__shanhai_load_session_dashboard__;
+    };
+  }, [loadSessionDashboard]);
+
+  // §C-rightpane-session-agg-retry：监听 error 事件，800ms 后自动重试一次
+  //   - 触发：sessionDashboardStore dispatch error 后由 mergeSessionStore 触发 schedule
+  //   - 只重试一次（避免永久风暴）
+  //   - 用户主动 retry 不再额外叠加（force 路径仍走原 force）
+  const retryTimersRef = useRef<Map<string, number>>(new Map());
+  useEffect(() => {
+    if (!sessionDashboardStore) return undefined;
+    const unsub = sessionDashboardStore.subscribe(() => {
+      const cur = sessionDashboardStore.getState();
+      for (const [sid, rec] of Object.entries(cur.bySession)) {
+        // 仅 error 状态 + 没安排重试 + 没正在 loading + 当前 activeId 触发重试
+        if (
+          rec.status === 'error' &&
+          !retryTimersRef.current.has(sid) &&
+          rec.lastUpdatedAt !== null
+        ) {
+          const timerId = window.setTimeout(() => {
+            retryTimersRef.current.delete(sid);
+            void loadSessionDashboard(sid, { force: true });
+          }, 800);
+          retryTimersRef.current.set(sid, timerId);
+        }
+      }
+    });
+    return () => {
+      unsub();
+      for (const t of retryTimersRef.current.values()) clearTimeout(t);
+      retryTimersRef.current.clear();
+    };
+  }, [sessionDashboardStore, loadSessionDashboard]);
+
+  useEffect(() => {
+    // 重启 mount：拉一次当前 activeSessionId（store 可能为 null，最多重试几次）
+    if (!store) return;
+    const cur = store.getState();
+    const sid = cur.activeSessionId;
+    if (sid) {
+      void loadSessionDashboard(sid, { force: true });
+    }
+  }, [store, loadSessionDashboard]);
+
+  // §C-rightpane-session-agg：订阅 sessionDashboardStore（activeId record）。
+  //   - 用 useSyncExternalStore 订阅整个 bySession —— dispatch 任何 record 都会触发
+  //   - 性能：bySession 是 keyed record map，React 浅比较 store 引用变化即可
+  //   - 取 record 在 merged useMemo 里做（按 activeId 切片）
+  const sessionDashboardState = useSyncExternalStore(
+    (cb) => sessionDashboardStore?.subscribe(cb) ?? (() => undefined),
+    () => (sessionDashboardStore ? sessionDashboardStore.getState() : null),
+    () => (sessionDashboardStore ? sessionDashboardStore.getState() : null),
+  );
+
   const merged = useMemo<AppProps>(() => {
     if (!state) {
       // 没 store：维持基线
@@ -411,6 +636,11 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
     const activeId = state.activeSessionId;
     const messages = activeId ? (state.messagesBySession[activeId] ?? []) : [];
     // v1.83 §B：toolsBySession 已并入 runsBySession[].toolCalls；这里不读旧字段。
+    // §C-rightpane-session-agg：取当前 activeId 对应的 dashboard record
+    const sessionRecord =
+      activeId && sessionDashboardState
+        ? (sessionDashboardState.bySession[activeId] ?? null)
+        : null;
     return {
       ...emptyProps,
       activeSessionId: activeId,
@@ -426,12 +656,42 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
       //   点「+ 新建」看不到任何变化）。
       sessions: state.sessions,
       dashboard: {
+        // 旧字段（向后兼容）—— SessionDashboardStore 没就位时由 store.state.dashboard 兜底
         contextUsageRatio: state.dashboard.contextUsageRatio,
         cachedRatio: state.dashboard.cachedRatio,
         promptCost: state.dashboard.promptCost,
         completionCost: state.dashboard.completionCost,
         cachedCost: state.dashboard.cachedCost,
         totalCost: state.dashboard.totalCost,
+        // §C-rightpane-session-agg：新字段（SessionDashboardStore 真值）。
+        //   关键修复：fallback **不再回退到 state.dashboard.{x}**，因为：
+        //   - state.dashboard.promptCost 等是 session-store 内嵌、跨 session 累加的
+        //     旧字段（跨切 session 会显示"上一个 session 的累计"——典型 bug 现象）
+        //   - SessionDashboardStore 是真相源，按 sid 隔离
+        //   - 没有 record 时走 idle 空态（全 0），避免误导
+        //   - 字符级 record（status==='error'）也清掉旧值，避免"保留旧数据"误显示
+        // §C-rightpane-context-correct：contextUsedTokens 用 lastPromptTokens（最近一次），
+        //   不是 promptTokens（累计费用口径）—— 用户的语义是观察 context 逼近临界值。
+        sessionDashboard: {
+          contextUsedTokens: sessionRecord?.lastPromptTokens ?? 0,
+          contextWindowTokens: sessionRecord?.windowTokens ?? 120_000,
+          promptTokens: sessionRecord?.promptTokens ?? 0,
+          completionTokens: sessionRecord?.completionTokens ?? 0,
+          cachedTokens: sessionRecord?.cachedTokens ?? 0,
+          // §C-rightpane-cacheHit：本会话级。没 record 时 null（UI 显示 —），不用旧 cachedRatio 兜底
+          cacheHitRatio: sessionRecord?.cacheHitRatio ?? null,
+          // §C-rightpane-context-correct：把最近一次 prompt 长度单独透出（语义清晰）
+          lastPromptTokens: sessionRecord?.lastPromptTokens ?? null,
+          // §C-rightpane-session-agg：status 决定右栏是否显示 loading 占位
+          status: !activeId
+            ? 'idle'
+            : sessionRecord
+              ? sessionRecord.status
+              : 'loading',
+          lastUpdatedAt: sessionRecord?.lastUpdatedAt ?? null,
+          // §C-rightpane-session-agg-err：把错误码透传给 UI 用于显示
+          errorCode: sessionRecord?.errorCode ?? null,
+        },
       },
       // IPC actions
       onSend: actions.onSend,
@@ -453,7 +713,7 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
       onRefreshDashboardV2,
       onChangeDashboardV2Scope,
     };
-  }, [emptyProps, actions, state, onRefreshDashboardV2, onChangeDashboardV2Scope]);
+  }, [emptyProps, actions, state, sessionDashboardState, onRefreshDashboardV2, onChangeDashboardV2Scope]);
 
   return <App {...merged} />;
 }

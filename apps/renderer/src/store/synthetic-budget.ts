@@ -79,7 +79,7 @@ export function computeBudgetFingerprint(inputs: SyntheticBudgetInputs): string 
 /**
  * 主入口：把当前 store 状态转成 BudgetReport。
  *   - usageRatio     = estimateMessagesTokens / contextWindow
- *   - cacheHitRatio  = cacheHitSeries[last]?.hitRatio ?? 0
+ *   - cacheHitRatio  = 仅用于「合成 budget.update」中间通道（GUI 显示由 SessionDashboardStore 提供真值）
  *   - bySection.history = used（其余 0）
  *
  * @param prevFingerprint 上次调用得到的 fingerprint；用于判断 changed
@@ -96,13 +96,15 @@ export function computeSyntheticBudget(
   ];
   const usedTokens = estimateMessagesTokens(allMsgLike);
   const usageRatio = Math.min(1, usedTokens / ctxWin);
-  const series = inputs.cacheHitSeries;
-  const cacheHitRatio = series.length > 0 ? (series[series.length - 1]?.hitRatio ?? 0) : 0;
+  // §C-rightpane-session-agg：cacheHitRatio 不再从 cacheHitSeries[last] 取
+  //   （那是全局聚合，不是当前会话 —— 已经由 SessionDashboardStore.sessionCacheHit 提供）。
+  //   本函数的 cacheHitRatio 仅服务于 orchestrator 不 emit budget.update 期间的兜底通道。
+  //   这里固定用 0 占位 + fingerprint 仍参与去重（命中时也不影响 UI —— 真值在 SessionDashboardStore）。
+  const cacheHitRatio = 0;
 
   const fpKey = computeBudgetFingerprint(inputs);
   const ratioBucket = Math.floor(usageRatio * USAGE_RATIO_BUCKET);
-  const hitBucket = Math.floor(cacheHitRatio * CACHE_HIT_BUCKET);
-  const fullKey = `${fpKey}|r${ratioBucket}|h${hitBucket}`;
+  const fullKey = `${fpKey}|r${ratioBucket}`;
 
   const report: BudgetReport = {
     window: ctxWin as TokenCount,

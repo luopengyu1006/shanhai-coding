@@ -144,7 +144,9 @@ describe('computeSyntheticBudget — 真实场景', () => {
     expect(r.report.usageRatio).toBeLessThan(0.05);
   });
 
-  it('cacheHitSeries 落地前触发一次（空）→ cache% = 0；落地后（有点）→ cache% = 真实值', () => {
+  it('cacheHitSeries 落地前触发一次（空）→ cache% = 0；落地后（有点）→ cache% = 0（c-rightpane 退化为占位）', () => {
+    // §C-rightpane-session-agg：synthetic-budget 不再读 cacheHitSeries（会话级真值走 SessionDashboardStore）
+    //   这里保留对 changed=true 的断言（fp 改变仍触发），但不验证 cacheHitRatio（已固定为 0 占位）。
     const before = computeSyntheticBudget(baseInputs(), null);
     expect(before.report.cacheHitRatio).toBe(0);
     const after = computeSyntheticBudget(
@@ -152,7 +154,8 @@ describe('computeSyntheticBudget — 真实场景', () => {
       before.fingerprint,
     );
     expect(after.changed).toBe(true);
-    expect(after.report.cacheHitRatio).toBeCloseTo(0.65, 5);
+    // §C-rightpane-session-agg：cacheHitRatio 不再从 cacheHitSeries 取，固定为 0
+    expect(after.report.cacheHitRatio).toBe(0);
   });
 
   it('usage 上限 = 1（防止 > 100%）', () => {

@@ -50,6 +50,23 @@ class InMemoryUsageRepo implements UsageRepositoryHandle {
     return [];
   }
 
+  // §C-rightpane-session-agg：会话级聚合在 cost-cap 测试里不关心，直接返空
+  sessionAggregate(_sessionId: string): import('@shanhai/storage').SessionAggregate {
+    return {
+      promptTokens: 0,
+      completionTokens: 0,
+      cachedTokens: 0,
+      totalCostUsd: 0,
+      recordCount: 0,
+      lastModel: null,
+      // §C-rightpane-context-correct：默认 null
+      lastPromptTokens: null,
+    };
+  }
+  sessionCacheHit(_sessionId: string): import('@shanhai/storage').SessionCacheHit | null {
+    return null;
+  }
+
   // J-2.8 / ADR-0033 §2 L2.8：实现 UsageRepositoryHandle.addRecord（kernel.ConsumeChatStream 会调）。
   addRecord(input: Parameters<UsageRepositoryHandle['addRecord']>[0]): {
     changes: number;

@@ -5,11 +5,16 @@ export function DashboardPreview(): ReactNode {
   return (
     <div style={{ width: 320 }}>
       <Dashboard
-        contextUsageRatio={0.42}
-        cachedRatio={0.56}
-        promptCost={0.83}
-        completionCost={0.66}
-        cachedCost={0.0}
+        sessionDashboard={{
+          contextUsedTokens: 8_234,
+          contextWindowTokens: 120_000,
+          promptTokens: 12_300,
+          completionTokens: 7_800,
+          cachedTokens: 4_500,
+          cacheHitRatio: 0.366,
+          status: 'ready',
+          lastUpdatedAt: null,
+        }}
       />
     </div>
   );

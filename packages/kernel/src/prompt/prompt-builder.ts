@@ -104,14 +104,14 @@ export class PromptBuilder {
     sections.push(this.section('system.project', input.projectKnowledge.renderedBlock || ''));
 
     // §Cache Prefix 改造 P0-1：把 system.session_stable 上移到 memory 之前。
-    //   原因：system.memory 由 memoryService.recall(最后一条 user 消息末 200 字) 生成，
-    //   每轮必然不同；若排在稳定段中间，会截断其后的 session_stable 段。
-    //   段顺序改为 core → capabilities → project → session_stable → memory（最易变放最后），
-    //   这样 memory 变化时，前面 4 段仍能命中前缀缓存。
+    //   段顺序 core → capabilities → project → session_stable → memory。
+    //   P0-5（方案③）后 memory 段已移出缓存前缀、由 orchestrator 排到 history 之后，
+    //   此处 sections 数组顺序仅供按名取用，不再决定最终 messages 布局。
     const sessionStable = this.renderSessionStable(input);
     sections.push(this.section('system.session_stable', sessionStable.text));
 
-    // system.memory 放在稳定段最末：它变化时只截断自身之后的内容
+    // system.memory：P0-5（方案③）起不再进入稳定前缀；
+    //   orchestrator 将其拼到 history 之后（用户轮 memory→user→dynamic；工具轮末尾仅 memory）
     sections.push(this.section('system.memory', input.memories.renderedBlock || ''));
 
     const toolSchemas = input.tools
@@ -143,10 +143,16 @@ export class PromptBuilder {
     // system.session_dynamic（Stage/工作记忆 等每轮变化）与 history 不得参与
     // cachePrefixHash；由 orchestrator 把动态段排在 history 之后、user 之前，
     // 单断点设在稳定 system 段末尾。
-    // 注：system.memory 虽排在稳定段末尾，但其内容每轮变（recall query 变化），
-    //   故其实际缓存收益取决于 recall 结果是否与上轮一致；hash 仍计入以保持契约稳定。
+    // §Cache Prefix 改造 P0-5（方案③）：system.memory 也移出缓存前缀。
+    //   memory 召回列表按 updated_at DESC LIMIT 10 排序，任一 run 结束的 reflect
+    //   写入（或多会话并发写入）都会改变其文本；若留在前缀内会截断整个 history 缓存。
+    //   orchestrator 把 memory 段排到 history 之后（用户轮：memory→user→dynamic；
+    //   工具轮：末尾仅 memory），memory 变化只影响尾部，不再波及 history 缓存。
     const cachePrefixSections = sections.filter(
-      (s) => s.name !== 'system.session_dynamic' && s.name !== 'history',
+      (s) =>
+        s.name !== 'system.session_dynamic' &&
+        s.name !== 'system.memory' &&
+        s.name !== 'history',
     );
     const cachePrefixHash = sha256Hex(cachePrefixSections.map((s) => s.hash).join('|'));
 

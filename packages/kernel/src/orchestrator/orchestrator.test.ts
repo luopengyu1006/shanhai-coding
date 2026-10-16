@@ -476,6 +476,18 @@ describe('Orchestrator multi-turn LLM-tool message log (J-2 / ADR-0033 L2.1 / L2
         byRole: () => [],
         byModel: () => [],
         cacheHitSeries: () => [],
+        // §C-rightpane-session-agg：orchestrator 自身不关心 session 级聚合
+        sessionAggregate: () => ({
+          promptTokens: 0,
+          completionTokens: 0,
+          cachedTokens: 0,
+          totalCostUsd: 0,
+          recordCount: 0,
+          lastModel: null,
+          // §C-rightpane-context-correct：默认 null
+          lastPromptTokens: null,
+        }),
+        sessionCacheHit: () => null,
         addRecord: (input) => {
           recorded = {
             promptTokens: input.promptTokens,
@@ -562,6 +574,18 @@ describe('Orchestrator multi-turn LLM-tool message log (J-2 / ADR-0033 L2.1 / L2
         byRole: () => [],
         byModel: () => [],
         cacheHitSeries: () => [],
+        // §C-rightpane-session-agg：orchestrator 自身不关心 session 级聚合
+        sessionAggregate: () => ({
+          promptTokens: 0,
+          completionTokens: 0,
+          cachedTokens: 0,
+          totalCostUsd: 0,
+          recordCount: 0,
+          lastModel: null,
+          // §C-rightpane-context-correct：默认 null
+          lastPromptTokens: null,
+        }),
+        sessionCacheHit: () => null,
         addRecord: () => ({ changes: 0, lastInsertRowid: 0 } as never),
       },
       chat: (req) => p.chatStream(req),
@@ -1149,6 +1173,18 @@ describe('Orchestrator §19 M5-19 cost cap (J-2.9 / L2.9)', () => {
         byRole: () => [],
         byModel: () => [],
         cacheHitSeries: () => [],
+        // §C-rightpane-session-agg：orchestrator 自身不关心 session 级聚合
+        sessionAggregate: () => ({
+          promptTokens: 0,
+          completionTokens: 0,
+          cachedTokens: 0,
+          totalCostUsd: 0,
+          recordCount: 0,
+          lastModel: null,
+          // §C-rightpane-context-correct：默认 null
+          lastPromptTokens: null,
+        }),
+        sessionCacheHit: () => null,
         addRecord: () => ({ changes: 0, lastInsertRowid: 0 }),
       },
       costCap: {

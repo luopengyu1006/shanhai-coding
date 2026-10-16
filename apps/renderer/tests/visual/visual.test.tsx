@@ -167,7 +167,17 @@ const CASES: PreviewCase[] = [
     Component: DashboardPreview,
     // §v1.82 重设计：进度条 + 命中率大字 + 费用明细
     // §Dashboard-cost-remove：去掉 USD 金额显示 —— mustContain 不再断言 $1.4900
-    mustContain: ['dashboard', 'dashboard-progress', 'dashboard-stat-big', '56.0'],
+    // §C-rightpane-session-agg（v1.85+）：dashboard 现在用 sessionDashboard props；
+    //   - 数值带单位（k/M）：8.2k / 120k；命中 36.6%；token 数 title 属性（hover 看精确值）
+    //   - 多一个「本会话」副标题（meta-sub）
+    mustContain: [
+      'dashboard',
+      'dashboard-progress',
+      'dashboard-stat-big',
+      '36.6', // 新 session-level cache hit ratio
+      '12k', // token 千位单位
+      '本会话',
+    ],
   },
   {
     name: 'memory-panel',

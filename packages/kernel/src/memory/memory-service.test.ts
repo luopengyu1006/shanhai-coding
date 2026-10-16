@@ -117,6 +117,10 @@ class MockMemoryRepository implements Pick<MemoryRepository, keyof MemoryReposit
     const r = this.rows.get(id);
     if (r) r.status = 'archived';
   }
+  // M2 archiveStale（v1.87）— stub：测试不验证批量归档行为
+  archiveStale(): never[] {
+    return [];
+  }
   pin(id: ReturnType<typeof newMemoryId>): void {
     const r = this.rows.get(id);
     if (r) r.status = 'pinned';

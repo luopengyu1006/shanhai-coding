@@ -90,6 +90,43 @@ export interface CacheHitPoint {
   hitRatio: number; // [0, 1]
 }
 
+// §C-rightpane-session-agg：右栏「本会话」视图所需 session 级聚合。
+//   - sessionAggregate：跨 run 累计 prompt/completion/cached/cost
+//   - sessionCacheHit：本会话缓存命中率（cached/prompt）；无记录返 null
+//   两条都基于 usage_record.session_id 索引（001_init.ts idx_usage_session）。
+//   renderer 在「pnpm dev 重启 → 点 sidebar 历史会话」时并行调用，O(log n)。
+//   IPC 端 shanhai.usage.sessionAggregate / sessionCacheHit 路由转发到这两个方法。
+export interface SessionAggregate {
+  /** 累计 prompt token */
+  promptTokens: number;
+  /** 累计 completion token */
+  completionTokens: number;
+  /** 累计 cached token（命中部分） */
+  cachedTokens: number;
+  /** 累计 cost（USD） */
+  totalCostUsd: number;
+  /** 记录条数（usage_record 行数） */
+  recordCount: number;
+  /** 最近一次 LLM 调用的 provider/model；用于 renderer 解析 contextWindow */
+  lastModel: { providerId: string; modelId: string } | null;
+  /**
+   * §C-rightpane-context-correct：最近一次 LLM 调用的 prompt_tokens（不是累计）。
+   *   - 上次 run.completed 投递的 prompt 大小；用于"上下文占用 = lastPromptTokens / window"
+   *   - 用户期望的口径：观察 context 是否逼近临界值
+   *   - 持久化在 usage_record.prompt_tokens，对该 sid 的最新一行
+   *   - recordCount=0 时为 null（没有数据，避免和 0 混淆）
+   */
+  lastPromptTokens: number | null;
+}
+
+export interface SessionCacheHit {
+  promptTokens: number;
+  cachedTokens: number;
+  /** cached/prompt 比例（[0, 1]）；prompt=0 时为 null（让 UI 显示 —） */
+  hitRatio: number | null;
+  recordCount: number;
+}
+
 // §3.2 DI 句柄（让 kernel 不必依赖 Repository 子类，仅依赖接口）
 //
 // J-2.8 / ADR-0033 §2 L2.8：扩 addRecord 写入接口（kernel.ConsumeChatStream
@@ -103,6 +140,9 @@ export interface UsageRepositoryHandle {
   byRole(opts: { from: IsoTimestamp; to: IsoTimestamp }): readonly UsageByRoleRow[];
   byModel(opts: { from: IsoTimestamp; to: IsoTimestamp }): readonly UsageByModelRow[];
   cacheHitSeries(opts: { from: IsoTimestamp; to: IsoTimestamp }): readonly CacheHitPoint[];
+  // §C-rightpane-session-agg：右栏「本会话」聚合（session 级 SQLite 真值）
+  sessionAggregate(sessionId: string): SessionAggregate;
+  sessionCacheHit(sessionId: string): SessionCacheHit | null;
   addRecord(input: UsageRecordInput): { changes: number; lastInsertRowid: number | bigint };
 }
 
@@ -296,6 +336,84 @@ export class UsageRepository extends Repository implements UsageRepositoryHandle
       });
     }
     return points;
+  }
+
+  // §C-rightpane-session-agg：右栏 session 级聚合（基于 idx_usage_session 索引）
+  //   - prompt/completion/cached/cost SUM：该 session 跨 run 的累计真值
+  //   - lastModel / lastPromptTokens：取最近一条 usage_record；
+  //     lastPromptTokens 用于"上下文占用"显示（语义：单 run 实际投递的 prompt 大小）
+  sessionAggregate(sessionId: string): SessionAggregate {
+    const sumRow = this.get<{
+      prompt_sum: number | null;
+      completion_sum: number | null;
+      cached_sum: number | null;
+      cost_sum: number | null;
+      record_count: number;
+    }>(
+      `SELECT
+         COALESCE(SUM(prompt_tokens), 0)     AS prompt_sum,
+         COALESCE(SUM(completion_tokens), 0) AS completion_sum,
+         COALESCE(SUM(cached_tokens), 0)     AS cached_sum,
+         COALESCE(SUM(cost_usd), 0)          AS cost_sum,
+         COUNT(*)                             AS record_count
+       FROM usage_record
+       WHERE session_id = $sid`,
+      { sid: sessionId },
+    );
+    const lastRow = this.get<{
+      provider_id: string;
+      model_id: string;
+      prompt_tokens: number | null;
+    }>(
+      `SELECT provider_id, model_id, prompt_tokens
+       FROM usage_record
+       WHERE session_id = $sid
+       ORDER BY at DESC
+       LIMIT 1`,
+      { sid: sessionId },
+    );
+    const recordCount = sumRow?.record_count ?? 0;
+    return {
+      promptTokens: sumRow?.prompt_sum ?? 0,
+      completionTokens: sumRow?.completion_sum ?? 0,
+      cachedTokens: sumRow?.cached_sum ?? 0,
+      totalCostUsd: sumRow?.cost_sum ?? 0,
+      recordCount,
+      lastModel: lastRow
+        ? { providerId: lastRow.provider_id, modelId: lastRow.model_id }
+        : null,
+      // §C-rightpane-context-correct：recordCount=0 → null（无数据）；否则取最新一条
+      lastPromptTokens:
+        recordCount > 0 && lastRow ? (lastRow.prompt_tokens ?? 0) : null,
+    };
+  }
+
+  // §C-rightpane-session-agg：本会话缓存命中率 = cached/prompt
+  //   无记录或 prompt=0 → 返 null（renderer 把 hitRatio 显示成「—」）
+  sessionCacheHit(sessionId: string): SessionCacheHit | null {
+    const row = this.get<{
+      prompt_sum: number | null;
+      cached_sum: number | null;
+      record_count: number;
+    }>(
+      `SELECT
+         COALESCE(SUM(prompt_tokens), 0) AS prompt_sum,
+         COALESCE(SUM(cached_tokens), 0) AS cached_sum,
+         COUNT(*)                        AS record_count
+       FROM usage_record
+       WHERE session_id = $sid`,
+      { sid: sessionId },
+    );
+    const prompt = row?.prompt_sum ?? 0;
+    const cached = row?.cached_sum ?? 0;
+    const count = row?.record_count ?? 0;
+    if (count === 0) return null;
+    return {
+      promptTokens: prompt,
+      cachedTokens: cached,
+      hitRatio: prompt > 0 ? cached / prompt : null,
+      recordCount: count,
+    };
   }
 
   // J-2.8 / ADR-0033 §2 L2.8：实现 UsageRepositoryHandle.addRecord；

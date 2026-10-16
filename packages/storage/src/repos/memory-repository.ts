@@ -272,6 +272,48 @@ export class MemoryRepository extends Repository {
     });
   }
 
+  // M2-清库存：批量归档符合规则的垃圾候选。
+  //   规则（v1.87 默认）：hit_count=0 AND status='candidate' AND content 清理后字符 < 16。
+  //   命中后 status='archived'，updated_at 同步刷新以维持 recallByLayer 排序不变。
+  //   返回被归档的 id 列表（便于 IPC 回报数量）。
+  archiveStale(opts: { minContentChars?: number; statuses?: MemoryStatus[] } = {}): MemoryId[] {
+    const minChars = opts.minContentChars ?? 16;
+    const statuses = opts.statuses ?? ['candidate'];
+    const placeholders = statuses.map((_, i) => `$s${i}`).join(',');
+    const params: Record<string, unknown> = {
+      $min: minChars,
+      $now: new Date().toISOString(),
+      $archived: 'archived',
+    };
+    statuses.forEach((s, i) => {
+      params[`$s${i}`] = s;
+    });
+    // SQLite 没有 LENGTH(中文) 等价于 JS 字符串长度的概念 —— 用 LENGTH 函数得到的字节数不靠谱，
+    //   因此用 length(content)（字符数）。SQLite 默认 length() 返回字符数。
+    const rows = this.all<{ id: string }>(
+      `SELECT id FROM memory
+         WHERE status IN (${placeholders})
+           AND hit_count = 0
+           AND length(content) < $min`,
+      params,
+    );
+    if (rows.length === 0) return [];
+    const ids = rows.map((r) => r.id as MemoryId);
+    const idPlaceholders = ids.map((_, i) => `$id${i}`).join(',');
+    const updateParams: Record<string, unknown> = {
+      $now: params['$now'],
+      $archived: 'archived',
+    };
+    ids.forEach((id, i) => {
+      updateParams[`$id${i}`] = id;
+    });
+    this.run(
+      `UPDATE memory SET status = $archived, updated_at = $now WHERE id IN (${idPlaceholders})`,
+      updateParams,
+    );
+    return ids;
+  }
+
   pin(id: MemoryId): void {
     const now = new Date().toISOString();
     this.run('UPDATE memory SET status = $status, updated_at = $now WHERE id = $id', {

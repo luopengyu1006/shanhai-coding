@@ -120,6 +120,7 @@ import {
   ToolRegistry,
   WorkingMemoryService,
 } from '../index.ts';
+import { renderMemoryBlock } from '../memory/memory-injector.ts';
 import { renderWorkingMemoryForInjection } from '../memory/working-memory-injector.ts';
 import { LoopGuard } from '../orchestrator/loop-guard.ts';
 import { StageDetector } from '../orchestrator/stage-detector.ts';
@@ -268,6 +269,10 @@ export interface RuntimeBootstrapOptions {
   projectKey?: string;
   // v1.84 §B / §7.1：用户级 longterm 记忆的 userId（缺省不投递 user 级 longterm）
   userId?: string;
+  // M5-记忆注入开关（v1.87）：默认关。开启时 recallMemoryBlock 才会产出非空 block。
+  //   desktop 主进程读 ~/.shanhai/config.json 的 memory.injectionEnabled；
+  //   未注入时回退到环境变量 SHANHAI_MEMORY_INJECTION；都没有则 false。
+  memoryInjectionEnabled?: boolean;
   providers?: {
     chat(req: {
       role: string;
@@ -1440,6 +1445,10 @@ function buildAssembleContext(opts: {
   // §19 M4-10 / ADR-0055：Skill 自动激活 classifier（duck-type）
   skillClassifier?: import('../prompt/skill-classifier.ts').SkillClassifierLike;
   skillClassifierConfig?: import('../prompt/skill-classifier.ts').ClassifierConfig;
+  // M5-记忆注入开关（v1.87）：默认关。开启后 recallMemoryBlock 才会产出非空 block。
+  //   desktop 主进程读 ~/.shanhai/config.json 的 memory.injectionEnabled；
+  //   未注入时回退到环境变量 SHANHAI_MEMORY_INJECTION；都没有则 false。
+  memoryInjectionEnabled?: boolean;
 }): AssembleContextFn {
   // 形参 opts 解构后函数体内直接用（去掉真未用 field）
   const {
@@ -1453,6 +1462,7 @@ function buildAssembleContext(opts: {
     recallUserId,
     skillClassifier,
     skillClassifierConfig,
+    memoryInjectionEnabled,
   } = opts;
   return async (input, _session) => {
     // _session 留给 Orchestrator.assembleLlmRequest 调用契约（biome `_` 前缀豁免）
@@ -1475,7 +1485,63 @@ function buildAssembleContext(opts: {
       createdAt: now,
     };
     // L1.3 memory recall query 触发：从 user prompt 末尾取 top-200 字符作 query
+    // M5-记忆开关：默认关闭。开启后，记忆会注入到 LLM system prompt 的尾部。
+    //   - 关闭时：memories.renderedBlock 返回空串，模型看不到任何长期记忆；
+    //     但 reflect 仍会写库（v1.87 起只写高质量、且仅源自 user 消息）。
+    //   - 读取顺序：opts.memoryInjectionEnabled > process.env.SHANHAI_MEMORY_INJECTION > false。
+    //   - 设 true/'1'/'on' 视为开；其他（含未设）视为关。
+    const memoryInjectionEnabled: boolean = (() => {
+      if (opts.memoryInjectionEnabled !== undefined) return opts.memoryInjectionEnabled;
+      const env = process.env['SHANHAI_MEMORY_INJECTION'];
+      if (env === undefined) return false;
+      return env === '1' || env.toLowerCase() === 'true' || env.toLowerCase() === 'on';
+    })();
+
+    // M3-相关性打分：把 query 和 entry content 的关键词重合度量化 [0, 1]。
+    //   与 §7.7 hybrid recall 的语义通道占位：M3-09 接向量通道前，先用 lex 通道 + Jaccard 兜底。
+    //   pinned 条目得分硬设为 1 永远保留（与 §7.7 第 1 守则一致）。
+    function pickRelevantMemories(
+      query: string,
+      entries: ReadonlyArray<import('@shanhai/contracts').MemoryEntry>,
+      limit: number,
+    ): import('@shanhai/contracts').MemoryEntry[] {
+      const qTokens = new Set(
+        query
+          .toLowerCase()
+          .split(/[^a-z0-9一-鿿]+/)
+          .filter((t) => t.length >= 2),
+      );
+      if (qTokens.size === 0) {
+        // 无有效 query tokens → 回退到 §7.7 排序（pinned 优先 + layer + id 升序）
+        return [...entries]
+          .sort((a, b) => {
+            const pa = a.status === 'pinned' ? 0 : 1;
+            const pb = b.status === 'pinned' ? 0 : 1;
+            if (pa !== pb) return pa - pb;
+            return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+          })
+          .slice(0, limit);
+      }
+      const scored = entries.map((e) => {
+        if (e.status === 'pinned') return { entry: e, score: 1 };
+        const eTokens = new Set(
+          e.content
+            .toLowerCase()
+            .split(/[^a-z0-9一-鿿]+/)
+            .filter((t) => t.length >= 2),
+        );
+        if (eTokens.size === 0) return { entry: e, score: 0 };
+        let inter = 0;
+        for (const t of qTokens) if (eTokens.has(t)) inter++;
+        return { entry: e, score: inter / Math.max(qTokens.size, eTokens.size) };
+      });
+      scored.sort((a, b) => b.score - a.score || (a.entry.id < b.entry.id ? -1 : 1));
+      return scored.slice(0, limit).map((s) => s.entry);
+    }
+
     const recallMemoryBlock = async (): Promise<string> => {
+      // M5-记忆开关：关闭时直接返回空串，不查库、不打日志。
+      if (!memoryInjectionEnabled) return '';
       try {
         const lastUser = (input.history ?? []).filter((h) => h.role === 'user').pop();
         const queryText = (lastUser?.content ?? '').slice(-200);
@@ -1491,11 +1557,16 @@ function buildAssembleContext(opts: {
         const result = await memoryService.recall({
           text: queryText,
           scope: recallScope,
-          limit: 10,
+          // M3：扩大召回上界（混合通道候选宽一些），相关性排序在客户端做
+          limit: 30,
           minConfidence: 0.3,
           strategy: 'hybrid',
         });
-        return result.renderedBlock;
+        if (result.entries.length === 0) return '';
+        // M3：取 top 8 相关性条目（pinned 永远在前），再渲染
+        const picked = pickRelevantMemories(queryText, result.entries, 8);
+        if (picked.length === 0) return '';
+        return renderMemoryBlock(picked);
       } catch {
         // §3.2 失败降级：recall 失败不阻塞 run；return 空字符串
         return '';

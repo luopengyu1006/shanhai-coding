@@ -611,43 +611,57 @@ export class Orchestrator {
       ? await this.deps.assembleContext(input, session, { ...(messageLog ? { messageLog } : {}) })
       : this.buildDefaultPromptInput(input, session, messageLog);
     const built = this.promptBuilder.build(promptInput);
-    // §Cache Prefix 改造：把 system.* 段拆成稳定段 + 动态段。
-    //   稳定段（system.core / capabilities / project / session_stable / memory）
-    //   进入 cache 前缀；动态段（system.session_dynamic = Stage/工作记忆）不参与。
+    // §Cache Prefix 改造：把 system.* 段拆成稳定段 + 尾部段（memory / dynamic）。
+    //   稳定段（system.core / capabilities / project / session_stable）进入 cache 前缀；
+    //   memory 段与动态段（system.session_dynamic = Stage/工作记忆）都不参与，
+    //   二者按 P0-5（方案③）排到 history 之后的尾部。
     const stableSystemMessages: LlmRequest['messages'] = built.sections
-      .filter((s) => s.name.startsWith('system.') && s.name !== 'system.session_dynamic')
+      .filter(
+        (s) =>
+          s.name.startsWith('system.') &&
+          s.name !== 'system.session_dynamic' &&
+          s.name !== 'system.memory',
+      )
       .map((s) => ({ role: 'system' as const, content: s.text }));
     const dynamicSystemText = built.sections.find((s) => s.name === 'system.session_dynamic')?.text;
+    const memoryText = built.sections.find((s) => s.name === 'system.memory')?.text;
     // 历史走 messageLog（保留结构化 tool_calls / toolCallId），不走 PromptBuilder
     const historyMessages: LlmRequest['messages'] = messageLog
       ? this.toProviderLlmMessages(messageLog)
       : built.messages;
-    // §Cache Prefix 改造 P0-4a：分情况拼接 messages。
+    // §Cache Prefix 改造 P0-4a + P0-5（方案③）：分情况拼接 messages。
     //   情况 A（用户发了新消息）：messageLog 末尾是 user 角色 →
-    //     allMessages = [稳定 system × N] [recentHistory (不含末尾 user)] [user] [dynamic system]
-    //     动态段移到最末（user 之后），使 messages 序列成为「稳定前缀 + 累积历史 + 每轮变的尾部」，
-    //     下一轮即可复用「本轮 user 输入」—— 前缀严格扩展，命中率最大化。
+    //     allMessages = [稳定 system × N] [recentHistory (不含末尾 user)] [memory] [user] [dynamic]
+    //     memory 排在 user 之前：语义顺序「历史 → 长期记忆 → 当前请求」，
+    //     且 system-before-user 更符合 OpenAI 协议惯例（国产兼容模型更稳）。
+    //     dynamic 段保持在绝对末尾。尾部两段每轮变化但不再截断 history 缓存。
     //   情况 B（工具续轮 / 模型自续写）：messageLog 末尾是 tool / assistant 角色 →
-    //     allMessages = [稳定 system × N] [完整 history]
-    //     不插入 dynamic system（保持末尾 role 为 tool/assistant，
-    //     维护 OpenAI 强制的不变量「tool 消息紧跟其触发的 assistant(tool_calls)」）。
-    //   两种情况下 dynamic 段都只会出现在「用户轮」的绝对末尾，
-    //   不会插进 assistant/tool 序列内部，因此不破坏 tool 配对。
+    //     allMessages = [稳定 system × N] [完整 history] [memory]
+    //     只在末尾追加 memory、不插入 dynamic：memory 可见性与改造前一致
+    //     （改造前 memory 在头部稳定段内，工具轮同样可见），workingMemory 可见性不变。
+    //   memory 段的变化（run 结束 reflect 写入 / 多会话并发写入）只影响尾部，
+    //   稳定前缀 + history 的逐字匹配不被破坏，缓存命中率不受影响。
+    //   两种情况下尾部段都不会插进 assistant/tool 序列内部，不破坏 tool 配对。
     let allMessages: LlmRequest['messages'];
     const lastMsg = historyMessages[historyMessages.length - 1];
     const isUserTurn = lastMsg?.role === 'user';
+    const memoryMessages: LlmRequest['messages'] =
+      memoryText !== undefined && memoryText.length > 0
+        ? [{ role: 'system' as const, content: memoryText }]
+        : [];
     if (isUserTurn) {
       allMessages = [
         ...stableSystemMessages,
         ...historyMessages.slice(0, -1),
+        ...memoryMessages,
         lastMsg,
         ...(dynamicSystemText !== undefined && dynamicSystemText.length > 0
           ? [{ role: 'system' as const, content: dynamicSystemText }]
           : []),
       ];
     } else {
-      // 工具续轮 / 模型自续写：保留完整 history，不插入 dynamic system
-      allMessages = [...stableSystemMessages, ...historyMessages];
+      // 工具续轮 / 模型自续写：保留完整 history，末尾仅追加 memory，不插入 dynamic system
+      allMessages = [...stableSystemMessages, ...historyMessages, ...memoryMessages];
     }
     return {
       role: 'executor',

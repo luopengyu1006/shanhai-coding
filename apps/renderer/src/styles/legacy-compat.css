@@ -548,6 +548,145 @@
   font-size: 12px;
 }
 
+/* §C-rightpane-session-agg：右栏本会话视图（v1.85+ 三段式布局）
+   dashboard-block: 单卡（上下文 / 缓存命中 / 费用）
+   dashboard-block-head: 标题 + meta 区
+   dashboard-block-meta: 数值文字（用 mono 字体保证对齐）
+   dashboard-progress / dashboard-progress-bar: 上下文占用进度条
+*/
+.dashboard-block {
+  padding: 8px 4px 10px;
+  border-bottom: 1px dashed var(--zh-ink-faint);
+  font-family: var(--zh-font-sans);
+}
+.dashboard-block:last-child {
+  border-bottom: none;
+}
+.dashboard-block-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  font-family: var(--zh-font-serif);
+  letter-spacing: 0.18em;
+  font-size: 11px;
+  color: var(--zh-ink-soft);
+  margin-bottom: 6px;
+}
+.dashboard-block-title {
+  text-transform: uppercase;
+}
+.dashboard-block-meta {
+  font-family: var(--zh-font-mono);
+  font-size: 11px;
+  letter-spacing: 0;
+  color: var(--zh-ink);
+}
+.dashboard-block-meta-sub {
+  font-size: 10px;
+  font-family: var(--zh-font-serif);
+  color: var(--zh-ink-soft);
+  letter-spacing: 0.12em;
+}
+.dashboard-context-used,
+.dashboard-context-window,
+.dashboard-context-unit,
+.dashboard-context-pct {
+  font-variant-numeric: tabular-nums;
+}
+.dashboard-context-sep {
+  margin: 0 4px;
+  color: var(--zh-ink-soft);
+}
+.dashboard-block-warn {
+  margin: 4px 0 0;
+  padding: 6px 8px;
+  font-size: 11px;
+  color: var(--zh-warn, #d97706);
+  font-family: var(--zh-font-mono);
+  letter-spacing: 0.02em;
+  background: rgba(217, 119, 6, 0.08);
+  border-left: 2px solid var(--zh-warn, #d97706);
+  border-radius: 2px;
+}
+.dashboard-block-warn-hint {
+  display: block;
+  margin-top: 2px;
+  font-size: 10px;
+  font-family: var(--zh-font-serif);
+  color: var(--zh-ink-soft);
+  letter-spacing: 0.06em;
+}
+.dashboard-skeleton {
+  display: inline-block;
+  min-width: 60px;
+  color: var(--zh-ink-soft);
+  font-family: var(--zh-font-mono);
+}
+
+/* 复用既有进度条样式（progress-shimmer / progress-bar 已存在于旧样式） */
+.dashboard-progress {
+  position: relative;
+  height: 6px;
+  background: var(--zh-ink-faint);
+  border-radius: 3px;
+  overflow: hidden;
+}
+.dashboard-progress-bar {
+  height: 100%;
+  background: var(--zh-accent);
+  transition: width 0.3s ease;
+}
+.dashboard-progress[data-state='warn'] .dashboard-progress-bar {
+  background: var(--zh-warn, #d97706);
+}
+.dashboard-progress[data-state='critical'] .dashboard-progress-bar {
+  background: var(--zh-danger, #dc2626);
+}
+.dashboard-progress-shimmer {
+  display: block;
+}
+
+/* dashboard-stat-big：缓存命中率大字 */
+.dashboard-stat-big {
+  display: flex;
+  align-items: baseline;
+  gap: 4px;
+  font-family: var(--zh-font-mono);
+  color: var(--zh-accent);
+}
+.dashboard-stat-big-num {
+  font-size: 28px;
+  font-variant-numeric: tabular-nums;
+}
+.dashboard-stat-big-unit {
+  font-size: 14px;
+  color: var(--zh-ink-soft);
+}
+.dashboard-stat-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.dashboard-stat-row {
+  display: flex;
+  justify-content: space-between;
+  font-size: 12px;
+  color: var(--zh-ink-soft);
+  font-family: var(--zh-font-serif);
+  letter-spacing: 0.08em;
+}
+.dashboard-stat-val {
+  font-family: var(--zh-font-mono);
+  color: var(--zh-ink);
+  font-variant-numeric: tabular-nums;
+}
+.dashboard-stat-val.jade {
+  color: var(--zh-jade, #2f9e44);
+}
+
 /* ── Panel container ─────────────────────────────── */
 .task-panel,
 .permission-rules-panel,

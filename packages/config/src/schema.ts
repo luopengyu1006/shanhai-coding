@@ -38,6 +38,8 @@ export const MemoryConfigSchema = z.object({
     recency: z.number().min(0).max(1),
   }),
   injectCap: z.number().min(0).max(1),
+  // M5-记忆注入开关（v1.87）
+  injectionEnabled: z.boolean(),
 });
 
 export const StageConfigSchema = z.object({

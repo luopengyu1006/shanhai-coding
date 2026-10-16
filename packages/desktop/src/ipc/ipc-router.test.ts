@@ -1604,6 +1604,12 @@ class InMemoryUsage implements UsageRepositoryHandle {
   byRoleRows: UsageByRoleRow[] = [];
   byModelRows: UsageByModelRow[] = [];
   hitPoints: CacheHitPoint[] = [];
+  /** §C-rightpane-session-agg：测试 fixture 也支持 session 级聚合。
+   *   - sessionAggregates[sessionId] = SessionAggregate
+   *   - sessionCacheHits[sessionId] = SessionCacheHit | null
+   *   测试通过 fillAggregates() 预设。 */
+  sessionAggregates: Map<string, import('@shanhai/storage').SessionAggregate> = new Map();
+  sessionCacheHits: Map<string, import('@shanhai/storage').SessionCacheHit | null> = new Map();
 
   byRole(_opts: { from: string; to: string }): readonly UsageByRoleRow[] {
     return this.byRoleRows;
@@ -1622,6 +1628,29 @@ class InMemoryUsage implements UsageRepositoryHandle {
   }
   monthlyCost(): never {
     throw new Error('not used in dashboard tests');
+  }
+  // §C-rightpane-session-agg：session 级聚合 stub
+  sessionAggregate(sessionId: string): import('@shanhai/storage').SessionAggregate {
+    return (
+      this.sessionAggregates.get(sessionId) ?? {
+        promptTokens: 0,
+        completionTokens: 0,
+        cachedTokens: 0,
+        totalCostUsd: 0,
+        recordCount: 0,
+        lastModel: null,
+        // §C-rightpane-context-correct：默认 recordCount=0 时 null
+        lastPromptTokens: null,
+      }
+    );
+  }
+  sessionCacheHit(
+    sessionId: string,
+  ): import('@shanhai/storage').SessionCacheHit | null {
+    if (this.sessionCacheHits.has(sessionId)) {
+      return this.sessionCacheHits.get(sessionId) ?? null;
+    }
+    return null;
   }
   addRecord(): { changes: number; lastInsertRowid: number | bigint } {
     return { changes: 1, lastInsertRowid: 1 };

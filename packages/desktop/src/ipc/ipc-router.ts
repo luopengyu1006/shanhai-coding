@@ -47,6 +47,8 @@ import type {
   PoolStatusResult,
   RunId,
   ScheduledTask,
+  SessionAggregateResult,
+  SessionCacheHitResult,
   SessionId,
   SkillActivatedView,
   SkillCatalogView,
@@ -372,6 +374,9 @@ export class IpcRouter {
       channel !== 'shanhai.usage.byModel' &&
       channel !== 'shanhai.usage.cacheHitSeries' &&
       channel !== 'shanhai.usage.budgetStatus' &&
+      // §C-rightpane-session-agg：右栏「本会话」聚合（session 级真值）→ 需 usage，不需 pool
+      channel !== 'shanhai.usage.sessionAggregate' &&
+      channel !== 'shanhai.usage.sessionCacheHit' &&
       // §19 M5-17：trace 浏览器（trace.*）→ 需 traceRepository，不需 pool
       channel !== 'shanhai.trace.query' &&
       channel !== 'shanhai.trace.get' &&
@@ -481,6 +486,11 @@ export class IpcRouter {
         return this.handleUsageCacheHitSeries(envObj);
       case 'shanhai.usage.budgetStatus':
         return this.handleUsageBudgetStatus();
+      // §C-rightpane-session-agg：右栏「本会话」聚合
+      case 'shanhai.usage.sessionAggregate':
+        return this.handleUsageSessionAggregate(envObj);
+      case 'shanhai.usage.sessionCacheHit':
+        return this.handleUsageSessionCacheHit(envObj);
       // §19 M5-17 / ADR-0051：Trace 浏览器 2 channel
       case 'shanhai.trace.query':
         return this.handleTraceQuery(envObj);
@@ -1691,6 +1701,54 @@ export class IpcRouter {
     };
   }
 
+  // §C-rightpane-session-agg：右栏「本会话」聚合 — sessionAggregate
+  //   - 必须有 sessionId（参数校验；缺 -> E_INVALID）
+  //   - usage 没绑定 -> E_NOT_READY（向后兼容）
+  private handleUsageSessionAggregate(envObj: { params?: unknown }): unknown {
+    if (!this.usage) {
+      return { ok: false, error: makeError('E_NOT_READY', 'usage repo not bound', false) };
+    }
+    const sid = parseSessionIdParam(envObj.params);
+    if (sid === null) {
+      return {
+        ok: false,
+        error: makeError('E_BAD_REQUEST', 'sessionAggregate requires {sessionId} string', false),
+      };
+    }
+    const agg = this.usage.sessionAggregate(sid);
+    return {
+      ok: true,
+      result: {
+        sessionId: sid as SessionId,
+        aggregate: agg,
+      } satisfies SessionAggregateResult,
+    };
+  }
+
+  // §C-rightpane-session-agg：右栏「本会话」缓存命中率
+  //   - sessionId 必填（缺 -> E_INVALID）
+  //   - 该 sid 无任何 usage_record -> hit=null（合法空态，UI 显示「—」）
+  private handleUsageSessionCacheHit(envObj: { params?: unknown }): unknown {
+    if (!this.usage) {
+      return { ok: false, error: makeError('E_NOT_READY', 'usage repo not bound', false) };
+    }
+    const sid = parseSessionIdParam(envObj.params);
+    if (sid === null) {
+      return {
+        ok: false,
+        error: makeError('E_BAD_REQUEST', 'sessionCacheHit requires {sessionId} string', false),
+      };
+    }
+    const hit = this.usage.sessionCacheHit(sid);
+    return {
+      ok: true,
+      result: {
+        sessionId: sid as SessionId,
+        hit,
+      } satisfies SessionCacheHitResult,
+    };
+  }
+
   private handleUsageBudgetStatus(): unknown {
     if (!this.usage || !this.globalCostCap) {
       return {
@@ -2538,6 +2596,15 @@ interface ParsedUsageWindow {
 interface BadUsageWindow {
   ok: false;
   error: unknown;
+}
+
+// §C-rightpane-session-agg：从 envelope params 提取 sessionId，缺/非字符串返 null。
+//   不抛；调用方把 null 翻译成 E_BAD_REQUEST（与现有 parseUsageWindowParams 风格一致）。
+function parseSessionIdParam(raw: unknown): string | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const p = raw as { sessionId?: unknown };
+  if (typeof p.sessionId !== 'string' || p.sessionId.length === 0) return null;
+  return p.sessionId;
 }
 
 function parseUsageWindowParams(envObj: { params?: unknown }): ParsedUsageWindow | BadUsageWindow {

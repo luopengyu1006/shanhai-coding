@@ -297,6 +297,9 @@ function projectDashboard(
   //   （reducer 永远不更新它们 → fallback=0 → 永远是 $0）。
   //   启动前一帧 store 仍为 0 → 用 fallback 兜底；store 进入正常累加后 store 优先。
   //   约定：store 字段非 0 → 优先；store 字段为 0 → 回退 fallback（兼容 store 启动前态）。
+  // §C-rightpane-session-agg：sessionDashboard 字段保留 fallback（caller 已注入），
+  //   旧 store（sessionStore 内嵌的 dashboard 字段）不参与 sessionDashboard 投影
+  //   —— sessionDashboard 由 SessionDashboardStore 走专门 IPC 注入，不经此函数。
   return {
     contextUsageRatio:
       store.contextUsageRatio > 0 ? store.contextUsageRatio : fallback.contextUsageRatio,
@@ -305,5 +308,6 @@ function projectDashboard(
     completionCost: store.completionCost > 0 ? store.completionCost : fallback.completionCost,
     cachedCost: store.cachedCost > 0 ? store.cachedCost : fallback.cachedCost,
     totalCost: store.totalCost > 0 ? store.totalCost : fallback.totalCost,
+    ...(fallback.sessionDashboard ? { sessionDashboard: fallback.sessionDashboard } : {}),
   };
 }

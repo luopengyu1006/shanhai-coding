@@ -147,6 +147,10 @@ class MockMemoryRepository implements Pick<MemoryRepository, keyof MemoryReposit
       r.updated_at = new Date().toISOString();
     }
   }
+  // M2 archiveStale（v1.87）— stub：测试不验证批量归档
+  archiveStale(): never[] {
+    return [];
+  }
   pin(id: ReturnType<typeof newMemoryId>): void {
     const r = this.rows.get(id);
     if (r) {

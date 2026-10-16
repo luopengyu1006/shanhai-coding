@@ -430,6 +430,21 @@ export function useShanhaiActions(api: ShanhaiApi | null): ShanhaiActions {
       setActive(id as SessionId);
       // §P2-C2 — 写入 last active，下次启动恢复
       setLastActiveSessionId(id);
+      // §C-rightpane-session-agg：右栏切换立刻显式触发 session 真值加载，
+      //   不必等 store.subscribe 兜底（history.load 异步期间右栏不能空着）。
+      //   - 钩子由 AppPropsBootstrap 在 SessionDashboardStoreProvider 内部挂出
+      //   - dev mock 下钩子可能未挂，try/catch 静默吞错
+      try {
+        if (typeof window !== 'undefined') {
+          type WindowWithLoadHook = typeof window & {
+            __shanhai_load_session_dashboard__?: (sid: string) => void;
+          };
+          const w = window as WindowWithLoadHook;
+          w.__shanhai_load_session_dashboard__?.(id);
+        }
+      } catch {
+        /* swallow — dev fallback 静默 */
+      }
       // §P2-D — 按需加载该 session 的历史 events → messagesBySession
       if (!api) return;
       // §P2-B：dev sid 不在后端，强行拉 history.load 一定 E_NOT_FOUND / 抛错；直接跳过

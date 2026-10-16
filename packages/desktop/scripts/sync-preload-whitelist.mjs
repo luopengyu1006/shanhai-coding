@@ -31,18 +31,21 @@ if (missing.length === 0) {
   console.log(
     `[shanhai:sync-preload-whitelist] preload.js 与 contracts IPC_WHITELIST 同步（${expected.length} 个通道）`,
   );
-  process.exit(0);
+} else {
+  console.log(
+    `[shanhai:sync-preload-whitelist] 缺失 ${missing.length} 个通道:`,
+    missing,
+  );
+  const newBody = await injectChannels(preloadPath, missing);
+  await writeFile(preloadPath, newBody, 'utf8');
+  console.log(
+    `[shanhai:sync-preload-whitelist] 已写入 ${missing.length} 个通道到 preload.js`,
+  );
 }
 
-console.log(
-  `[shanhai:sync-preload-whitelist] 缺失 ${missing.length} 个通道:`,
-  missing,
-);
-const newBody = await injectChannels(preloadPath, missing);
-await writeFile(preloadPath, newBody, 'utf8');
-console.log(
-  `[shanhai:sync-preload-whitelist] 已写入 ${missing.length} 个通道到 preload.js`,
-);
+// §dev.mjs 调用方约定：本脚本顶层不调 process.exit —— 无论直接 `node` 跑
+//   还是被 spawnSync 包成子进程跑，顶层 await resolve 完都以隐式 exit 0 收尾。
+//   这样 dev.mjs 用 spawnSync 调本脚本时，脚本退出不会影响宿主进程。
 
 // ─── helpers ─────────────────────────────────────────────────────
 
@@ -78,29 +81,66 @@ async function parseInlineWhitelist(path) {
 
 async function injectChannels(path, channels) {
   const src = await readFile(path, 'utf8');
-  // 在 'shanhai.session.export' 那行之后插入缺省项（保持分组靠拢 session 历史 / 新增）
-  const marker = "'shanhai.session.export',";
-  const idx = src.indexOf(marker);
-  if (idx < 0) throw new Error("'shanhai.session.export' not found in preload.js");
-  const lineEnd = src.indexOf('\n', idx);
-  // 检查上一行是否有 '// §' 注释样式：保留我们之前留下的 P2-C / P2-D 注释
-  const prevLineStart = src.lastIndexOf('\n', idx) + 1;
-  const prevLine = src.slice(prevLineStart, lineEnd);
-  const insertionLines = channels
-    .map((c) => {
-      if (c === 'shanhai.session.history.load')
-        return "  // §P2-C — 重启恢复 / 切到历史 session 时的按需加载：从 EventStore 全量拉 events\n  'shanhai.session.history.load',";
-      if (c === 'shanhai.session.delete')
-        return "  // §P2-D — 单条 / 批量删除会话（点 sidebar 删除按钮触发）\n  'shanhai.session.delete',";
-      return `  '${c}',`;
-    })
-    .join('\n');
-  const sep = prevLine.trim().startsWith('//') ? '\n' : '\n  // §P2-AUTO — 自动同步补齐：以下通道在 contracts IPC_WHITELIST 已声明，但 preload 旧版漏注册\n';
-  return (
-    src.slice(0, lineEnd) +
-    '\n' +
-    (prevLine.trim().startsWith('//') ? '' : sep) +
-    insertionLines +
-    src.slice(lineEnd)
-  );
+
+  // §C-rightpane-sync：按通道名前缀（session.* / usage.* / ...）分组插入到对应区域。
+  //   - 缺省找位置：优先挨着同前缀的最后一条通道（同组聚合）
+  //   - 找不到同前缀 → 落入 §P2-AUTO 临时区（session.export 之后）
+  const lines = src.split('\n');
+  function findInsertionAfterLine(predicate) {
+    for (let i = lines.length - 1; i >= 0; i -= 1) {
+      if (predicate(lines[i])) return i;
+    }
+    return -1;
+  }
+  function findLastChannelWithPrefix(prefix) {
+    let lastIdx = -1;
+    for (let i = 0; i < lines.length; i += 1) {
+      const ln = lines[i] ?? '';
+      const m = ln.match(/^\s*'(shanhai\.[^']+)'/);
+      if (m && m[1] && m[1].startsWith(prefix)) lastIdx = i;
+    }
+    return lastIdx;
+  }
+  function findP2AutoAnchor() {
+    for (let i = lines.length - 1; i >= 0; i -= 1) {
+      if ((lines[i] ?? '').includes("'shanhai.session.export',")) return i;
+    }
+    return -1;
+  }
+  // 按前缀分组
+  const groups = new Map();
+  for (const c of channels) {
+    const dot = c.indexOf('.');
+    const prefix = dot >= 0 ? c.slice(0, c.indexOf('.', dot + 1) + 1) : c;
+    // 标准化 prefix 到第二段点：'shanhai.usage.sessionAggregate' -> 'shanhai.usage.'
+    const normalized = c.split('.').slice(0, 2).join('.') + '.';
+    if (!groups.has(normalized)) groups.set(normalized, []);
+    groups.get(normalized).push(c);
+    // 不使用 prefix 变量，避免 lint warning
+    void prefix;
+  }
+  // 按组插入（一次编辑一份 src 字符串：每组按"反序"插入避免行号位移问题）
+  let out = lines.join('\n');
+  // 反向遍历：从文件后面往前插入，行号不影响前面
+  for (const [normalized, list] of [...groups.entries()].reverse()) {
+    const sorted = [...list].sort();
+    const sameGroupIdx = findLastChannelWithPrefix(normalized);
+    const anchorLineIdx = sameGroupIdx >= 0 ? sameGroupIdx : findP2AutoAnchor();
+    if (anchorLineIdx < 0) {
+      throw new Error('no anchor for group ' + normalized);
+    }
+    const anchorLine = lines[anchorLineIdx] ?? '';
+    const inserted = sorted
+      .map((c) => (c.startsWith('shanhai.usage.') && !c.includes('sessionAggregate') && !c.includes('sessionCacheHit')
+        ? `  '${c}',`
+        : `  '${c}',`))
+      .join('\n');
+    // 在 anchor 行后插入（newline + inserted + newline）
+    const replacement = `${anchorLine}\n${inserted}\n`;
+    const idx = out.indexOf(anchorLine);
+    out = out.slice(0, idx) + replacement + out.slice(idx + anchorLine.length);
+    // 同步更新 lines（下一轮 reverse 插入用到 lines 找 anchor）
+    lines.splice(anchorLineIdx + 1, 0, ...sorted.map((c) => `  '${c}',`));
+  }
+  return out;
 }
