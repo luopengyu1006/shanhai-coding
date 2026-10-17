@@ -256,6 +256,11 @@ function makePoolRouter(opts: { poolMax?: number; history?: unknown } = {}) {
         };
       }),
       getState: vi.fn(() => 'await_input' as const),
+      // docs/PLAN-multi-session-parallel P10：abortAllRuns 调这两个 stub。
+      //   activeRunIds 返 1 个 mock runId 模拟「有 run in-flight」；
+      //   测试 2 显式把它 override 为空。
+      activeRunIds: vi.fn(() => ['run-sess_a_00000000000000000000000000000']),
+      abortRun: vi.fn(() => true),
     },
     // §34.4.2 Phase 4 P0 / L5.4a / ADR-0067：caller 改走 pool.subscribe
     pool: {
@@ -733,6 +738,45 @@ describe('IpcRouter — §19 M5-08 多 session 路由', () => {
       ).abortRun;
       expect(abortRun ?? { mock: { calls: [] } }).toBeDefined();
       if (abortRun) expect(abortRun).not.toHaveBeenCalled();
+    } finally {
+      ctx.cleanup();
+    }
+  });
+
+  // docs/PLAN-multi-session-parallel P10：主进程退出前 abort 所有 in-flight run。
+  //   fixture 里 orchestrator.start 返回的 runId 用 mock；模拟"多 run active"场景，
+  //   调 router.abortAllRuns() 应调 orchestrator.abortRun('shutdown')。
+  it('PLAN P10: abortAllRuns 调 orchestrator.abortRun（reason=shutdown）', () => {
+    const ctx = makePoolRouter();
+    try {
+      const abort = (ctx.runtime.orchestrator as unknown as { abortRun?: ReturnType<typeof vi.fn> })
+        .abortRun;
+      if (!abort) {
+        throw new Error('orchestrator.abortRun 缺失（fixture stub 不完整）');
+      }
+      const out = ctx.router.abortAllRuns();
+      expect(out.abortedCount).toBe(1);
+      expect(abort).toHaveBeenCalledWith('run-sess_a_00000000000000000000000000000', 'shutdown');
+    } finally {
+      ctx.cleanup();
+    }
+  });
+
+  it('PLAN P10: orchestrator 没有 active run → abortAllRuns 是 no-op', () => {
+    const ctx = makePoolRouter();
+    try {
+      // 用空 activeRunIds stub 替换
+      (
+        ctx.runtime.orchestrator as unknown as {
+          activeRunIds: () => string[];
+        }
+      ).activeRunIds = () => [];
+      const abort = (ctx.runtime.orchestrator as unknown as { abortRun?: ReturnType<typeof vi.fn> })
+        .abortRun;
+      const out = ctx.router.abortAllRuns();
+      expect(out.abortedCount).toBe(0);
+      expect(out.activeRunIds).toEqual([]);
+      expect(abort?.mock.calls.length ?? 0).toBe(0);
     } finally {
       ctx.cleanup();
     }

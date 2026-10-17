@@ -320,7 +320,11 @@ export class Orchestrator {
    * §Models-rescue：本方法是「中途换模型救场」流程的中间件。
    *   desktop IPC `shanhai.session.interrupt` → 此方法；abort 完成后再起新 run。
    */
-  abortRun(runId: RunId, reason: 'user_request' | 'switch_model' = 'user_request'): boolean {
+  // docs/PLAN-multi-session-parallel P10：reason 枚举扩展 'shutdown'（主进程退出 / 关窗）。
+  abortRun(
+    runId: RunId,
+    reason: 'user_request' | 'switch_model' | 'shutdown' = 'user_request',
+  ): boolean {
     const ac = this.aborts.get(runId);
     if (!ac) return false;
     if (typeof reason === 'string') {

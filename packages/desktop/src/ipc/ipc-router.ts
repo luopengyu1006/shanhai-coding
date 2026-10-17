@@ -1293,6 +1293,23 @@ export class IpcRouter {
    * 内部用：在 router 已绑 pool 时取出 runtime 句柄（用于路由分发）。
    *   opts.runtime 必传（装配契约），本字段仅辅助访问。
    */
+  // docs/PLAN-multi-session-parallel P10：主进程退出前优雅 abort 所有 in-flight run；
+  //   防止 LLM provider 端继续扣费（已发的 prompt 不可退；只提前断流）。
+  //   不抛错（§0.1 hard rule 10）：run 列表为空 / 已自然完成都视为 no-op。
+  abortAllRuns(): { abortedCount: number; activeRunIds: readonly string[] } {
+    const ids = (this.runtime.orchestrator.activeRunIds?.() ?? []) as readonly string[];
+    let aborted = 0;
+    for (const id of ids) {
+      try {
+        const ok = this.runtime.orchestrator.abortRun(id as never, 'shutdown');
+        if (ok) aborted += 1;
+      } catch {
+        // ignore
+      }
+    }
+    return { abortedCount: aborted, activeRunIds: ids };
+  }
+
   async dispose(): Promise<void> {
     if (this.textFlushTimer) {
       clearTimeout(this.textFlushTimer);

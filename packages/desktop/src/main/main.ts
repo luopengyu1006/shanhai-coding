@@ -34,10 +34,14 @@ import {
   type MemoryEntryView,
   readMemoryInjectionEnabled,
 } from '../ipc/memory-settings-handler.ts';
-import { attachModelsSettingsIpc, toProviderConfig } from '../ipc/models-settings-handler.ts';
+import { attachModelsSettingsIpc } from '../ipc/models-settings-handler.ts';
 import { webContentsSink } from '../ipc/webcontents-sink.ts';
 import { CrashWatcher, type CrashWatcherPayload } from '../runtime/crash-watcher.ts';
-import { chatAdapter, createSessionAwareChatAdapter, selectDesktopProvider } from '../runtime/llm-bridge.ts';
+import {
+  chatAdapter,
+  createSessionAwareChatAdapter,
+  selectDesktopProvider,
+} from '../runtime/llm-bridge.ts';
 import { bootstrapRuntime, type RuntimeHandle } from '../runtime/runtime-bootstrap.ts';
 import * as ipcWrap from './ipc-wrap.ts';
 import {
@@ -274,9 +278,7 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
       );
     }
   } catch (e) {
-    console.warn(
-      `[shanhai] session-aware chat adapter init failed: ${(e as Error).message}`,
-    );
+    console.warn(`[shanhai] session-aware chat adapter init failed: ${(e as Error).message}`);
   }
 
   // M5/M6（v1.87）：记忆设置 IPC handler（list / setInjection / archiveStale）
@@ -469,9 +471,7 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
   );
   ipcMain.handle(
     'shanhai.models.setDefault',
-    wrapHandler('shanhai.models.setDefault', (params: never) =>
-      modelsHandler.setDefault(params),
-    ),
+    wrapHandler('shanhai.models.setDefault', (params: never) => modelsHandler.setDefault(params)),
   );
   // §19 M5+ / v1.92+ Models-rescue：模型配置探活（铸·模提交前真实发一次最简 chat）。
   //   不写盘，仅网络可达性 + 鉴权校验；成功后才让 UI 调 add / update 落盘。
@@ -538,23 +538,20 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
   //   - 解析路径：session.activeModelId → catalog.activeModelId → null
   ipcMain.handle(
     'shanhai.session.getActiveModel',
-    wrapHandler<{ sessionId: string }, never>(
-      'shanhai.session.getActiveModel',
-      (params) => {
-        const sid = params?.sessionId as import('@shanhai/contracts').SessionId;
-        if (typeof sid !== 'string' || sid.length === 0) {
-          return {
-            ok: false,
-            error: {
-              code: 'E_BAD_REQUEST',
-              userMessage: 'sessionId required',
-              retryable: false,
-            },
-          } as never;
-        }
-        return modelsHandler.getSessionActiveModel({ sessionId: sid }) as never;
-      },
-    ),
+    wrapHandler<{ sessionId: string }, never>('shanhai.session.getActiveModel', (params) => {
+      const sid = params?.sessionId as import('@shanhai/contracts').SessionId;
+      if (typeof sid !== 'string' || sid.length === 0) {
+        return {
+          ok: false,
+          error: {
+            code: 'E_BAD_REQUEST',
+            userMessage: 'sessionId required',
+            retryable: false,
+          },
+        } as never;
+      }
+      return modelsHandler.getSessionActiveModel({ sessionId: sid }) as never;
+    }),
   );
 
   // §19 M5-06 — 崩溃现场捕获 + 自动重启（3 次上限）
@@ -748,6 +745,21 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
   // 窗口关闭时 dispose router（释放 subscribe / timers / 等）
   window.on('closed', () => {
     void ipc.dispose();
+  });
+
+  // docs/PLAN-multi-session-parallel P10：主进程退出前优雅 abort 所有 in-flight run。
+  //   时机：before-quit 在所有窗口收到 close 之前触发；这里 abort 后再 quit，
+  //   LLM provider 收到 AbortSignal → 断流（已发 prompt 不可退，只断后续 token）。
+  //   不抛错（§0.1 hard rule 10）：abortAllRuns 内部 try/catch 包裹。
+  app.on('before-quit', () => {
+    try {
+      const out = ipc.abortAllRuns();
+      if (out.abortedCount > 0) {
+        console.warn(`[shanhai] before-quit aborted ${out.abortedCount} run(s)`);
+      }
+    } catch {
+      // ignore
+    }
   });
 
   // 加载 renderer 入口（M6-05 之前用 vite dev server；占位 index.html）
