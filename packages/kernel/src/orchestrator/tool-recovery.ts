@@ -12,9 +12,13 @@
 //   1. **透明**：失败信息仍按原样传给 LLM（fail-loud）；auto-recovery 是补强，不是替代
 //   2. **有界**：每条工具调用最多补救 1 次（避免补救自己也跑飞）
 //   3. **可关闭**：orchestrator 在测试时可注入 null 走 no-op
+//
+// ADR-0085 / P2-1：失败模式 dispatch 表 + 4 种新覆盖（conflict / invalid_input /
+//   timeout / output_truncated）。原版只覆盖 2 种；现在按 toolErrorCode 路由，
+//   命中则调对应 handler，未命中返 null（保持 fail-loud）。
 
 import { dirname } from 'node:path';
-import type { Tool, ToolExecutionContext } from '@shanhai/contracts';
+import type { Tool, ToolErrorCode, ToolExecutionContext } from '@shanhai/contracts';
 import type { PipelineOutput } from '../tools/tool-pipeline.ts';
 
 export interface RecoveryHooks {
@@ -43,24 +47,90 @@ export interface ToolCallOutput {
 
 const MAX_RECOVERY_TEXT_BYTES = 4 * 1024;
 
+type RecoveryHandler = (args: {
+  primary: ToolCallOutput;
+  tools: ReadonlyMap<string, Tool>;
+  ctx: ToolExecutionContext;
+}) => Promise<RecoveryResult | null>;
+
 /**
- * 默认恢复策略：只覆盖最常见的 2 种失败模式。
- *   - write_file / search_replace / apply_patch 的 precondition_failed（read-first）
- *   - search_replace 的 resource_not_found（oldString 不在文件里）
- * 其他失败模式（service_unavailable / timeout / conflict）不做 auto-recovery，
+ * ADR-0085 / P2-1：失败模式 → handler dispatch 表。
+ *   每个 handler 命中条件：(toolErrorCode, toolName, args 形状) 共同决定。
+ *   表格化便于：
+ *     1) 新增 handler 只改表，不动 defaultRecoveryHook
+ *     2) 单测可逐 handler 测
+ *     3) caller 可自定义 dispatch 表覆盖默认
+ */
+const RECOVERY_DISPATCH: ReadonlyArray<{
+  code: ToolErrorCode;
+  tools?: readonly string[];
+  handler: RecoveryHandler;
+}> = [
+  // 1) precondition_failed：write_file / search_replace / apply_patch 未 read_file
+  {
+    code: 'precondition_failed',
+    tools: ['write_file', 'search_replace', 'apply_patch'],
+    handler: recoverEditPrecondition,
+  },
+  // 2) conflict：contentHash 不匹配（外部修改）→ 自动 read_file 重读
+  {
+    code: 'conflict',
+    tools: ['write_file', 'search_replace', 'apply_patch'],
+    handler: recoverEditPrecondition, // 与 precondition 走相同路径：读最新内容
+  },
+  // 3) resource_not_found：read_file / file_info / list_dir 路径不对 → 自动列父目录
+  {
+    code: 'resource_not_found',
+    tools: ['read_file', 'file_info', 'list_dir', 'glob'],
+    handler: recoverReadFileNotFound,
+  },
+  // 4) invalid_input：write_file 路径非 regular file（dir / symlink 等）→ 提示
+  {
+    code: 'invalid_input',
+    tools: ['write_file', 'search_replace'],
+    handler: recoverInvalidInputHint,
+  },
+  // 5) timeout：run_command 超时 → 建议加 timeoutMs 或改 terminal_create
+  {
+    code: 'timeout',
+    tools: ['run_command'],
+    handler: recoverTimeoutHint,
+  },
+  // 6) output_truncated：read_file / grep 输出被截 → 建议 offset/limit
+  {
+    code: 'output_truncated',
+    tools: ['read_file', 'grep', 'glob'],
+    handler: recoverOutputTruncatedHint,
+  },
+];
+
 /**
  * defaultRecoveryHook —— 入口。按失败类型分发到具体补救路径。
+ *   - §0.1 hard rule 10：handler 抛错降级为返回 null（让 fail-loud 走原错误文本）
+ *   - 未命中 dispatch 表 → null
  */
-export function defaultRecoveryHook(args: {
+export async function defaultRecoveryHook(args: {
   primary: ToolCallOutput;
   tools: ReadonlyMap<string, Tool>;
   ctx: ToolExecutionContext;
 }): Promise<RecoveryResult | null> {
-  return recoverEditPrecondition(args).then(async (r) => {
-    if (r) return r;
-    return recoverReadFileNotFound(args);
-  });
+  const code = args.primary.out.error?.toolErrorCode;
+  if (!code) return null;
+  for (const entry of RECOVERY_DISPATCH) {
+    if (entry.code !== code) continue;
+    if (entry.tools && !entry.tools.includes(args.primary.toolName)) continue;
+    try {
+      return await entry.handler(args);
+    } catch {
+      // §0.1 hard rule 10：handler 抛错降级
+      return null;
+    }
+  }
+  return null;
 }
+
+/** @internal 仅供单测访问 dispatch 表 */
+export const _dispatch = RECOVERY_DISPATCH;
 
 /**
  * §19 M5-?：read_file / file_info / list_dir 等「找不到资源」类失败补救：
@@ -206,4 +276,70 @@ export function composeToolResultText(args: {
   if (!args.recovery) return args.primaryText;
   if (!args.recovery.invoked) return args.primaryText;
   return `${args.primaryText}${args.recovery.toolResultText}`;
+}
+
+// ADR-0085 / P2-1：3 个新 handler —— 不调工具，只生成 nextAction 文本。
+//   模型拿到 hint 后下一轮自行改正（无需补救工具）。
+
+/** invalid_input（路径非 regular file / symlink / dir）：提示换路径。 */
+async function recoverInvalidInputHint(args: {
+  primary: ToolCallOutput;
+}): Promise<RecoveryResult | null> {
+  const path = (args.primary.args as { path?: unknown })?.path;
+  const originalMessage = args.primary.out.error?.message ?? '';
+  return {
+    summary: 'invalid_input hint',
+    toolResultText: `\n[auto-recovery] ${originalMessage}` +
+      (path
+        ? ` Check that "${String(path)}" points to a regular file (not a directory or symlink). ` +
+          `If you meant a different file, re-issue with the correct path. ` +
+          `If you need to create the file first, use write_file on a non-existent path.`
+        : ` Re-issue with a valid path argument.`),
+    invoked: false,
+  };
+}
+
+/** timeout（run_command 同步超时）：建议加 timeoutMs 或改 terminal_create 后台跑。 */
+async function recoverTimeoutHint(args: {
+  primary: ToolCallOutput;
+}): Promise<RecoveryResult | null> {
+  const originalMessage = args.primary.out.error?.message ?? '';
+  return {
+    summary: 'timeout hint',
+    toolResultText:
+      `\n[auto-recovery] ${originalMessage}\n` +
+      `Suggestions (choose one):\n` +
+      `  1) Increase timeoutMs (e.g. 300000 for 5min) if the command legitimately takes longer\n` +
+      `  2) Run as background with terminal_create + terminal_send, then poll terminal_read\n` +
+      `  3) Break the command into smaller steps\n` +
+      `Do NOT retry the same call with the same args — it will time out again.`,
+    invoked: false,
+  };
+}
+
+/** output_truncated（read_file / grep / glob 输出超 8KB）：建议 offset/limit 或 grep 缩窄。 */
+async function recoverOutputTruncatedHint(args: {
+  primary: ToolCallOutput;
+}): Promise<RecoveryResult | null> {
+  const toolName = args.primary.toolName;
+  const originalMessage = args.primary.out.error?.message ?? '';
+  let suggestion = '';
+  if (toolName === 'read_file') {
+    suggestion =
+      `Re-issue with offset=<N>&limit=2000 to read a specific range. ` +
+      `Use grep to narrow down to a specific function/section first.`;
+  } else if (toolName === 'grep') {
+    suggestion =
+      `Re-issue with a narrower pattern (e.g. specific function name) or limit the path. ` +
+      `If the result is still large, use grep -c first to count matches.`;
+  } else if (toolName === 'glob') {
+    suggestion = `Re-issue with a more specific pattern (e.g. src/**/*.test.ts).`;
+  } else {
+    suggestion = `Narrow the query or use offset/limit pagination.`;
+  }
+  return {
+    summary: 'output_truncated hint',
+    toolResultText: `\n[auto-recovery] ${originalMessage}\n${suggestion}`,
+    invoked: false,
+  };
 }

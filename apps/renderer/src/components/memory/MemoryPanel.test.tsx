@@ -204,6 +204,178 @@ describe('MemoryPanel (M3-16)', () => {
   });
 });
 
+describe('MemoryPanel compact 嵌入模式 (v1.91+)', () => {
+  it('compact=true：不渲染外层 header（h2 记忆 (N) + × 关闭按钮）', () => {
+    const html = renderToStaticMarkup(
+      <MemoryPanel
+        visible
+        compact
+        entries={SAMPLE}
+        tab="all"
+        search=""
+        layerFilter="all"
+        onTabChange={() => undefined}
+        onSearchChange={() => undefined}
+        onLayerFilterChange={() => undefined}
+        onPromote={() => undefined}
+        onReject={() => undefined}
+        onArchive={() => undefined}
+        onPin={() => undefined}
+        onRemove={() => undefined}
+        onClose={() => undefined}
+      />,
+    );
+    // 没有 "记忆 (3)" 标题（外层 h2 被 compact 抑制）
+    expect(html).not.toContain('记忆 (3)');
+    // 没有关闭按钮
+    expect(html).not.toContain('aria-label="关闭"');
+    // 没有 aria-label="记忆面板"（避免 settings tab 内重复宣告）
+    expect(html).not.toContain('aria-label="记忆面板"');
+    // 列表本体仍然渲染（条目 + 计数 + tabs）
+    expect(html).toContain('以后都用 pnpm');
+    expect(html).toContain('候选 (');  // tabs 仍然带计数
+  });
+
+  it('compact=true：不渲染行内 promote / reject / archive / pin / remove 按钮（无 IPC）', () => {
+    const html = renderToStaticMarkup(
+      <MemoryPanel
+        visible
+        compact
+        entries={SAMPLE}
+        tab="all"
+        search=""
+        layerFilter="all"
+        onTabChange={() => undefined}
+        onSearchChange={() => undefined}
+        onLayerFilterChange={() => undefined}
+        onPromote={() => undefined}
+        onReject={() => undefined}
+        onArchive={() => undefined}
+        onPin={() => undefined}
+        onRemove={() => undefined}
+        onClose={() => undefined}
+      />,
+    );
+    // 行内按钮：检测 row-actions footer 是否渲染
+    expect(html).not.toContain('row-actions');
+    // 进一步：检测 button 内文本（不是 tab 文本"归档 (1)"，而是行内按钮"归档"独占按钮）
+    expect(html).not.toMatch(/<button[^>]*>\s*提升\s*<\/button>/);
+    expect(html).not.toMatch(/<button[^>]*>\s*拒绝\s*<\/button>/);
+    expect(html).not.toMatch(/<button[^>]*>\s*置顶\s*<\/button>/);
+    expect(html).not.toMatch(/<button[^>]*>\s*删除\s*<\/button>/);
+    // 归档按钮文案会跟 tab "归档 (1)" 冲突 —— 用更精准的 row-actions 选择器找
+    expect(html).not.toMatch(/<button[^>]*>\s*归档\s*<\/button>/);
+  });
+
+  it('compact=false（默认）：保留外层 header + 行内按钮（向后兼容）', () => {
+    const html = renderToStaticMarkup(
+      <MemoryPanel
+        visible
+        entries={SAMPLE}
+        tab="all"
+        search=""
+        layerFilter="all"
+        onTabChange={() => undefined}
+        onSearchChange={() => undefined}
+        onLayerFilterChange={() => undefined}
+        onPromote={() => undefined}
+        onReject={() => undefined}
+        onArchive={() => undefined}
+        onPin={() => undefined}
+        onRemove={() => undefined}
+        onClose={() => undefined}
+      />,
+    );
+    expect(html).toContain('记忆 (3)');
+    expect(html).toContain('aria-label="记忆面板"');
+    // 至少有一个行内按钮（候选 m1 应该是 candidate + active 都不是，archived 才看——m3 archived 没有归档按钮）
+    // m1 active 应该出现「置顶」按钮
+    expect(html).toContain('置顶');
+  });
+});
+
+describe('MemoryPanel 防御空字段 (v1.90+)', () => {
+  it('entries / tags / source 缺失时仍能渲染，不抛 "Cannot read length"', () => {
+    // 模拟 IPC 返回的 view 缺字段：tags 缺失、source 缺失、content 缺失
+    // 之前会直接 e.tags.length 抛错把 SettingsDialog → MemoryPanel 整链炸掉
+    const partial = [
+      {
+        id: 'p1',
+        layer: 'longterm',
+        kind: 'user_preference',
+        content: 'partial entry',
+        status: 'active',
+        confidence: 0.8,
+        hitCount: 1,
+        createdAt: '2026-10-16T00:00:00.000Z',
+        updatedAt: '2026-10-16T00:00:00.000Z',
+        source: 'user_explicit',
+        // tags: undefined
+      },
+      // tags 缺失 + source 缺失 + createdAt 缺失的极端 case
+      {
+        id: 'p2',
+        layer: 'project',
+        kind: 'code_style',
+        content: '',
+        status: 'candidate',
+        confidence: 0.5,
+        hitCount: 0,
+        updatedAt: '2026-10-16T00:00:00.000Z',
+        source: undefined,
+        tags: undefined,
+      },
+    ] as unknown as MemoryEntryView[];
+    const html = renderToStaticMarkup(
+      <MemoryPanel
+        visible
+        entries={partial}
+        tab="all"
+        search=""
+        layerFilter="all"
+        onTabChange={() => undefined}
+        onSearchChange={() => undefined}
+        onLayerFilterChange={() => undefined}
+        onPromote={() => undefined}
+        onReject={() => undefined}
+        onArchive={() => undefined}
+        onPin={() => undefined}
+        onRemove={() => undefined}
+        onClose={() => undefined}
+      />,
+    );
+    // 不会出现 tags 段落（tags 是 undefined）但仍能正常渲染条目
+    expect(html).toContain('partial entry');
+    expect(html).toContain('记忆 (2)');
+    // source undefined 时降级为 "unknown"，不抛 "reading 'type'"
+    expect(html).toContain('unknown');
+  });
+
+  it('entries 传 undefined 时不抛 "Cannot read length"', () => {
+    // MemorySettingsPanel 内部已经在用 ?? [] 兜底；这一档再加 MemoryPanel 本地防御
+    const html = renderToStaticMarkup(
+      <MemoryPanel
+        visible
+        entries={undefined as unknown as MemoryEntryView[]}
+        tab="all"
+        search=""
+        layerFilter="all"
+        onTabChange={() => undefined}
+        onSearchChange={() => undefined}
+        onLayerFilterChange={() => undefined}
+        onPromote={() => undefined}
+        onReject={() => undefined}
+        onArchive={() => undefined}
+        onPin={() => undefined}
+        onRemove={() => undefined}
+        onClose={() => undefined}
+      />,
+    );
+    expect(html).toContain('记忆 (0)');
+    expect(html).toContain('无匹配条目');
+  });
+});
+
 describe('memoryPanelReducer (M3-16)', () => {
   it('initialMemoryPanelState 默认 visible=false / tab=candidate', () => {
     const s = initialMemoryPanelState();

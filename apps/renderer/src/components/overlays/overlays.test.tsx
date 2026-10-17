@@ -175,4 +175,21 @@ describe('SettingsDialog — 设置弹窗', () => {
     // permission 域未启用 → empty 提示；原 panel className 不出现
     expect(html).toContain('zh-settings-empty');
   });
+
+  it('v1.90+ 弹窗内置视觉 scrim 层，与点击 backdrop 分离（避免 hover 改变时模糊消失）', () => {
+    // v1.91+：整个 dialog 通过 React portal 挂到 document.body，避开 .zh-app
+    //   的 stacking context 切断 backdrop-filter 合成层 —— 否则鼠标在卡片
+    //   内 / 外切换时浏览器看到的 "blur 时有时无" 视觉异常。
+    // SSR 阶段无 document，renderToStaticMarkup 走到 portalRoot=null fallback：
+    //   dialogNode 直接返回，里面仍然包含 scrim / backdrop / card 的 DOM 树，
+    //   用于回归测试断言结构 + Portal 兜底分支不抛错。
+    const html = renderToStaticMarkup(
+      <SettingsDialog open tab="mcp" onTabChange={noop} onClose={noop} {...makeProps()} />,
+    );
+    // 视觉层：scrim、点击按钮、card 都在 dialogNode 中
+    expect(html).toContain('zh-settings-scrim');
+    expect(html).toContain('zh-settings-backdrop');
+    expect(html).toContain('zh-settings-dialog-backdrop');
+    expect(html).toContain('zh-settings-card');
+  });
 });

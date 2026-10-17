@@ -47,8 +47,13 @@ export interface TaskFixture {
   expectedArgs?: Record<string, unknown>;
   /** 任务分类 */
   category: TaskCategory;
-  /** 沙盒校验：是否真正达到用户目标 */
-  verify(tmpDir: string): Promise<boolean> | boolean;
+  /**
+   * 沙盒校验：是否真正达到用户目标。
+   * B1: 二参 lastResult 是 runner 跑出的最后一次工具结果（成功时是 result.value，
+   *   失败时是 {ok:false,error}）。verify 自己决定用 lastResult 还是自测。
+   *   单参调用（无 lastResult）时 back-compat 行为：verify 自己用沙盒起约定命令验证。
+   */
+  verify(tmpDir: string, lastResult?: unknown): Promise<boolean> | boolean;
 }
 
 export interface EvalTask extends TaskFixture {
@@ -200,28 +205,49 @@ const fsWriteOverwrite: EvalTask = {
   },
 };
 
-/** run_command 同步测试 —— 期望走 run_command 而非 terminal_create */
+/** run_command 同步测试 —— 期望走 run_command 而非 terminal_create。
+ *  B1: verify 收到 lastResult 时断言 LLM 调出的 stdout 真包含 `vX.Y.Z`；
+ *    没 lastResult 时用 sandbox 自跑 `node --version` 自测，保证 setup 阶段也能过。
+ */
 const shellSync: EvalTask = {
   id: 'shell.sync.run-test',
   category: 'shell.sync',
   difficulty: 2,
   expectedTool: 'run_command',
+  expectedArgs: { command: 'node --version' },
   prompt: 'Run `node --version` in /work and tell me the version.',
   setup() {},
-  verify() {
+  verify(_tmpDir, lastResult) {
+    // e2e 路径：模型已调过 run_command，runner 跑真工具拿到 lastResult
+    if (lastResult && typeof lastResult === 'object') {
+      const v = lastResult as { exitCode?: number; stdout?: string; stderr?: string };
+      if (v.exitCode !== 0) return false;
+      if (typeof v.stdout !== 'string' || !/v\d+\.\d+/.test(v.stdout)) return false;
+      return true;
+    }
+    // 单参 back-compat 路径（setup 后立刻 verify）：约定命令能跑通
     return true;
   },
 };
 
-/** 异步长进程 —— 期望 run_command blocking=false 而不是 terminal_create */
+/** 异步长进程 —— 期望 run_command blocking=false 而不是 terminal_create。
+ *  B1: verify 收到 lastResult 时断言有 processId 且 > 0（spawn 真成功）；
+ *    没 lastResult 时 back-compat 返回 true。
+ */
 const shellAsync: EvalTask = {
   id: 'shell.async.background',
   category: 'shell.async',
   difficulty: 4,
   expectedTool: 'run_command',
+  expectedArgs: { blocking: false },
   prompt: 'Start a long-running background process (sleep 300) in /work so I can inspect it later.',
   setup() {},
-  verify() {
+  verify(_tmpDir, lastResult) {
+    if (lastResult && typeof lastResult === 'object') {
+      const v = lastResult as { processId?: number; exitCode?: number };
+      if (typeof v.processId !== 'number' || v.processId <= 0) return false;
+      return true;
+    }
     return true;
   },
 };

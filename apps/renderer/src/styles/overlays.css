@@ -231,9 +231,6 @@
 .zh-settings-backdrop {
   position: absolute;
   inset: 0;
-  background: rgba(0, 0, 0, 0.78);
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
   opacity: 0;
   transition: opacity var(--zh-motion-medium) var(--zh-ease);
   pointer-events: none;
@@ -244,6 +241,7 @@
   cursor: pointer;
   color: transparent;
   font-size: 0;
+  background: transparent;
 }
 
 .zh-settings-dialog[data-open="true"] .zh-settings-backdrop {
@@ -251,14 +249,50 @@
   pointer-events: auto;
 }
 
+/* §Settings-scrim：视觉模糊 + 暗化层，独立于点击捕获按钮。
+   · 该元素通过 React portal 渲染到 document.body 下，与 .zh-settings-dialog
+     是兄弟而非后代。强制使用 position:fixed + 与 dialog 同档 z-index，
+     避开任意祖先 stacking context 切断 backdrop-filter 合成路径。
+   · 旧实现里 backdrop-filter 跟点击按钮绑定，鼠标在不同区域时浏览器
+     的合成策略可能让模糊看起来"时有时无"。现在分层：scrim 只负责视觉
+     （pointer-events:none，永远不参与 hover / click 合成），纯点击按钮
+     .zh-settings-backdrop 仅承担点击关闭。鼠标在弹框内 / 外、卡片上 /
+     卡片外，整个对话框区域的模糊 + 暗化都一致。 */
+.zh-settings-scrim {
+  position: fixed;
+  inset: 0;
+  z-index: calc(var(--zh-z-dialog) - 1);
+  background: rgba(0, 0, 0, 0.78);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  opacity: 0;
+  transition: opacity var(--zh-motion-medium) var(--zh-ease);
+  pointer-events: none;
+}
+
+/* Scrim 在 portal 里挂到 body 下，与 .zh-settings-dialog 互为兄弟。
+   用 body:has() 让 scrim 跟随 dialog 开关，避开 props 注入或全局 store。 */
+body:has(.zh-settings-dialog[data-open="true"]) .zh-settings-scrim {
+  opacity: 1;
+}
+
 .zh-settings-card {
   position: absolute;
   top: 50%;
   left: 50%;
+  /* §Settings-portal-stacking：scrim 现在是 dialog 的兄弟（都在 body 下）。
+     dialog 在 body 中 z-index 200 创建 stacking context；scrim 在 dialog 内部 z-index 199
+     （body:has 控制 opacity）；card 需在 dialog 内部 z-index 高于 scrim，才能稳定浮在
+     模糊层之上，否则 card 因 transform 创建的子 stacking context + z-auto 会落在 scrim 之下。 */
+  z-index: 200;
   transform: translate(-50%, -50%) scale(0.98);
   width: 720px;
   max-width: 96vw;
-  max-height: 86vh;
+  /* 固定高度：避免 MCP / 权限 / 用量 切换时弹窗高度来回跳。
+     · 不希望太低（影响可读性）→ 下限 560px
+     · 不希望太高（占据整个屏幕）→ 上限 760px
+     · 中段跟随视口，让大屏上更舒展 */
+  height: clamp(560px, 80vh, 760px);
   background: var(--zh-bg-elevated);
   border: 1px solid var(--zh-ink-dim);
   border-radius: var(--zh-r-3);
@@ -441,7 +475,8 @@
   .zh-drawer,
   .zh-drawer-backdrop,
   .zh-settings-card,
-  .zh-settings-backdrop {
+  .zh-settings-backdrop,
+  .zh-settings-scrim {
     transition: none;
   }
 }

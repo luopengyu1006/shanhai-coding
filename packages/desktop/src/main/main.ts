@@ -19,11 +19,12 @@
 
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { SessionId } from '@shanhai/contracts';
+import type { IpcChannel, IpcRequestEnvelope, IpcResponseEnvelope, SessionId } from '@shanhai/contracts';
 import { createBuiltinSlashCommandRegistry, SkillsLoaderRuntime } from '@shanhai/plugins';
 import type { BrowserWindow, WebContents } from 'electron';
 import { wireCheckpointRestoreObserver } from '../ipc/checkpoint-restore-handler.ts';
 import { IpcRouter, type IpcRouterHandle } from '../ipc/ipc-router.ts';
+import * as ipcWrap from './ipc-wrap.ts';
 import {
   attachMemorySettingsIpc,
   readMemoryInjectionEnabled,
@@ -190,17 +191,22 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
   //   ~/.shanhai/config.json + OPENAI_API_KEY / OPENAI_BASE_URL / OPENAI_MODEL env。
   const llm = selectDesktopProvider();
   console.warn(`[shanhai] LLM provider = ${llm.source}`);
-  // M5/M6（v1.87）：读取记忆注入开关（settings 文件 > 环境变量 > 默认 false）。
-  //   在 bootstrapRuntime 之前同步读，确保 assembleContext 第一时间看到正确值。
-  const memoryInjectionEnabled = readMemoryInjectionEnabled(opts.dataDir);
+  // M5/M6（v1.87）+ v1.92+（hot-toggle）：
+  //   - 启动期同步读一次 → 喂给 runtime 首屏
+  //   - 用 `let` 持有引用 + getter 透传给 runtime，让 assembleContext 每次现取
+  //   - handler.setInjection 写完盘后通过 onInjectionChange 回调更新这个变量
+  //   → 用户切换开关后，**下一个 run 的下一条 LLM 调用**即按新值走；
+  //     当前正在跑的 run 沿用旧值（中途切上下文会让 LLM 困惑）。
+  let memoryInjectionEnabled = readMemoryInjectionEnabled(opts.dataDir);
+  const getMemoryInjectionEnabled = (): boolean => memoryInjectionEnabled;
   const runtime = await bootstrapRuntime({
     dataDir: opts.dataDir,
     poolMax: 4,
     providers: {
       chat: chatAdapter(llm.provider),
     },
-    // M5-记忆注入开关（v1.87）：透传给 assembleContext.recallMemoryBlock
-    memoryInjectionEnabled,
+    // v1.92+：开关 getter（assembleContext 每次现取，支持 hot-toggle）
+    memoryInjectionEnabled: getMemoryInjectionEnabled,
     // §19 M4-10 / ADR-0055：Skill 自动激活 classifier（duck-type；§3.2 DI 透传）
     //   SkillsLoaderRuntime.matchTrigger / activate 都符合 SkillClassifierLike；
     //   kernel 通过 PromptBuilder 跑 classifyAndActivate。
@@ -224,22 +230,39 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
       return all
         .filter((e) => e.status !== 'rejected')
         .map((e) => ({
+          // §MemoryPanel-render-fix：渲染侧读 e.tags / e.source / e.createdAt —— 旧实现
+          //   漏传 tags / source / createdAt，导致 `e.tags.length` / `e.source.type`
+          //   在 undefined 上抛 "Cannot read properties of undefined (reading 'length')"
+          //   把整个 SettingsDialog → MemoryPanel 渲染链炸掉。补齐 MemoryPanel
+          //   实际访问的所有字段：tags（默认 []）、source（必填，按合约原样透传）、
+          //   createdAt（MemoryPanel line 186 显示用）、detail（可选）。
           id: String(e.id),
           layer: e.layer,
           kind: e.kind,
           content: e.content,
+          ...(e.detail !== undefined ? { detail: e.detail } : {}),
           status: e.status,
           confidence: e.confidence,
           hitCount: e.hitCount,
+          createdAt: e.createdAt,
           updatedAt: e.updatedAt,
+          source: e.source,
+          tags: e.tags ?? [],
         }));
     },
     archiveStale(opts): { archivedIds: string[] } {
-      // 取候选：status='candidate' + hit_count=0 + length(content) < min
-      const minChars = opts?.minContentChars ?? 16;
+      // §Settings-redesign（v1.91+）：之前用「hitCount===0 && length<16」
+      // 把 archiveStale 的命中率压到几乎为 0 —— 用户点"清库存"永远归档 0 条，
+      // 反馈看不出来按钮在干嘛，直接被当 bug 投诉。
+      //
+      // 现在放宽：「候选」状态本身就是"待审未通过"的临时库存，hitCount=0
+      // 即"从未被模型用过"，这是候选里最常见的形态。minContentChars 仍保留
+      // 作为硬底门槛（默认 4）避免归档明显空 stub / 全空白；长候选里如果有
+      // 真正想保留的，用户已经手动 promote / pin 过了，hitCount > 0 自然跳过。
+      const minChars = opts?.minContentChars ?? 4;
       const candidates = runtime.memoryService
         .list({ status: ['candidate'], limit: 500 })
-        .filter((e) => e.hitCount === 0 && e.content.length < minChars);
+        .filter((e) => e.hitCount === 0 && e.content.length >= minChars);
       const archivedIds: string[] = [];
       for (const e of candidates) {
         // MemoryService.archive 是 async 并返 Result<MemoryEntry, MemoryNotFoundError>
@@ -259,12 +282,32 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
       }
       return { archivedIds };
     },
+    // §Settings-redesign（v1.91+）：清空全部记忆（hard delete）——
+    //   走 runtime.memoryService.purgeAll()，对所有非 rejected 条目做物理删除
+    //   （store.remove + markdown 双写同步删）。不写 staleArchiveAppliedAt，
+    //   也不做幂等：用户每次点都是真删。
+    async purgeAll(): Promise<number> {
+      return runtime.memoryService.purgeAll();
+    },
+    // v1.92+（hot-toggle）：handler 写完盘后调一下，把 desktop 进程内的可变变量
+    //   同步成新值 → 下一次 assembleContext 经 getter 读到新值 → 下一条 LLM 调用
+    //   即按新开关走。当前正在跑的 run 沿用启动期/上一轮值（§M5 决策：避免半路切换
+    //   让模型上下文突变）。
+    onInjectionChange(next: boolean): void {
+      memoryInjectionEnabled = Boolean(next);
+      console.warn(
+        `[shanhai] memory injection hot-toggle → ${memoryInjectionEnabled ? 'enabled' : 'disabled'} (下一条消息生效)`,
+      );
+    },
   });
   // 启动时跑一次 M2 清理（幂等：handler 内部会写 staleArchiveAppliedAt）
+  // §Settings-redesign（v1.91+）：archiveStale 现在归档的是「未命中过的候选」
+  // （hitCount=0 + content.length>=minChars），所以首启时多半能归档真正用不上的
+  // 候选。staleArchiveAppliedAt 仍照写，避免重复跑同一批。
   try {
     const result = memoryHandler.archiveStale();
     if (result.archived > 0) {
-      console.warn(`[shanhai] M2 archiveStale 一次性清理，归档 ${result.archived} 条垃圾候选`);
+      console.warn(`[shanhai] M2 archiveStale 一次性清理，归档 ${result.archived} 条未用过的候选`);
     }
   } catch (e) {
     console.warn('[shanhai] M2 archiveStale 失败，不影响启动：', e);
@@ -272,13 +315,41 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
 
   // M5/M6（v1.87）：记忆设置 IPC（list / setInjection / archiveStale）
   //   命名走 shanhai.memorySettings.*（避开 IPC_WHITELIST 里的 shanhai.memory.list/update 占位 stub，
-  //   避免与 IpcRouter.attachToIpcMain 的 ipcMain.handle 撞名）。沿用 shanhai.window.* 范式（plain JSON 回包）。
-  ipcMain.handle('shanhai.memorySettings.list', () => memoryHandler.list());
+  //   避免与 IpcRouter.attachToIpcMain 的 ipcMain.handle 撞名）。
+  //
+  //   与 shanhai.window.* 范式不同的是：window.* 走 plain JSON 回包（renderer 已知
+  //   是直调 BrowserWindow 同步动作，不需要 envelope），但 memorySettings.* 的
+  //   业务结果走通用 ShanhaiApi.invoke 路径，preload 把请求包成 IpcRequestEnvelope，
+  //   并期望主进程按 IpcResponseEnvelope 格式回包（renderer 端按 env.ok / env.result 解包）。
+  //   IpcRouter.attachToIpcMain 已经按这条约定自动包 envelope；直挂的 ipcMain.handle
+  //   没有这个包装 —— 因此这里显式 wrap。失败也走 envelope 错误形态，renderer 不会误判。
+  function wrapHandler<TParams, TResult>(
+    channel: IpcChannel,
+    fn: (params: TParams) => TResult | Promise<TResult>,
+  ): (event: unknown, envelope: IpcRequestEnvelope<TParams>) => Promise<IpcResponseEnvelope<TResult>> {
+    return ipcWrap.wrapHandler<TParams, TResult>(channel, fn);
+  }
+  ipcMain.handle(
+    'shanhai.memorySettings.list',
+    wrapHandler('shanhai.memorySettings.list', () => memoryHandler.list()),
+  );
   ipcMain.handle(
     'shanhai.memorySettings.setInjection',
-    (_e, payload: { enabled: boolean }) => memoryHandler.setInjection(Boolean(payload?.enabled)),
+    wrapHandler<{ enabled: boolean }, { ok: true }>(
+      'shanhai.memorySettings.setInjection',
+      (params) => memoryHandler.setInjection(Boolean(params?.enabled)),
+    ),
   );
-  ipcMain.handle('shanhai.memorySettings.archiveStale', () => memoryHandler.archiveStale());
+  ipcMain.handle(
+    'shanhai.memorySettings.archiveStale',
+    wrapHandler('shanhai.memorySettings.archiveStale', () => memoryHandler.archiveStale()),
+  );
+  // §Settings-redesign（v1.91+）：清空全部记忆。envelope 走通；
+  // purgeAll 是 async，wrapHandler 默认会 await Promise 并把结果包进 result。
+  ipcMain.handle(
+    'shanhai.memorySettings.purgeAll',
+    wrapHandler('shanhai.memorySettings.purgeAll', () => memoryHandler.purgeAll()),
+  );
 
   // §19 M5-06 — 崩溃现场捕获 + 自动重启（3 次上限）
   //   CrashWatcher 接 process.on('uncaughtException' / 'unhandledRejection') →

@@ -14,8 +14,13 @@ import {
 } from '@shanhai/contracts';
 import { sha256Hex } from '@shanhai/contracts/utils/sha256';
 import { classifyAndActivate } from './skill-classifier.ts';
+import { renderWorkflowTemplate } from './workflow-templates.ts';
 
 export const SYSTEM_CORE_VERSION = 'shanhai-core@v1.0.0';
+
+// ADR-0085 / P1-3：JSON schema 字符上限（compactToolSchemas 用），不影响 cache prefix 文本。
+const TOOL_SCHEMA_DESC_MAX = 80;
+const TOOL_SCHEMA_FIELD_DESC_MAX = 40;
 
 export const SYSTEM_CORE_TEMPLATE = `# 山海编码 · Agent System Prompt
 版本：${SYSTEM_CORE_VERSION}
@@ -62,6 +67,13 @@ export interface PromptBuildInput {
   profileId: string;
   yoloActive: boolean;
   budgetRemaining: TokenCount;
+  /**
+   * ADR-0085 / P1-1：runtime（assembleContext 闭包）调 toolRegistry.select
+   *   返回的 selectionGuide 字符串，描述本轮可用工具的 when/not/conflicts。
+   *   - 当 stage 过滤掉某些工具后，selectionGuide 让 LLM 知道「为什么没看到 grep」
+   *   - 空字符串表示无需注入（toolRegistry.select 未开 emitSelectionGuide）
+   */
+  selectionGuide?: string;
 }
 
 export interface PromptSection {
@@ -121,8 +133,12 @@ export class PromptBuilder {
         parameters: t.inputSchema,
       }))
       .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    // ADR-0085 / P1-3：tools[] 段裁剪 schema description 长度。
+    //   原样下发会让单 tool 占 200-400 字符；裁剪后单 tool 平均 ≤80 字符，
+    //   38 个 tool 总长预计减少 40-50%。
+    const compactSchemas = compactToolSchemas(toolSchemas, TOOL_SCHEMA_DESC_MAX);
     sections.push(
-      this.section('tools[]', toolSchemas.map((s) => canonicalStringify(s)).join('\n')),
+      this.section('tools[]', compactSchemas.map((s) => canonicalStringify(s)).join('\n')),
     );
 
     const historyMessages: LlmMessage[] = input.history.map((m) => ({
@@ -134,25 +150,52 @@ export class PromptBuilder {
     const sessionDynamic = this.renderSessionDynamic(input, activeSkill);
     sections.push(this.section('system.session_dynamic', sessionDynamic.text));
 
+    // ADR-0085 / P1-1：runtime 传入的 selectionGuide（toolRegistry.select 产出）
+    //   作为 system.tool_selection_guide 段注入；放在 dynamic 之后，因为
+    //   selection 跨 stage 切换会改文本，但每 run 内通常稳定——放 dynamic 之后
+    //   不参与 cache prefix，命中靠 system.capabilities + tools[]。
+    if (input.selectionGuide !== undefined && input.selectionGuide.length > 0) {
+      sections.push(this.section('system.tool_selection_guide', input.selectionGuide));
+    }
+
+    // ADR-0085 / P2-2：按 stage 注入工作流模板（典型模式 + 失败重试规则）。
+    //   - 放在 selectionGuide 之后，user 之前
+    //   - stage 变化会改文本（不参与 cache prefix）
+    //   - 不超 300 字符（workflow-templates.ts 内置 enforce）
+    const workflow = renderWorkflowTemplate(input.stage);
+    if (workflow.text.length > 0) {
+      sections.push(this.section('system.workflow', workflow.text));
+    }
+
     const currentMessage: LlmMessage = {
       role: input.currentTurn.role,
       content: this.serializeParts(input.currentTurn.parts),
     };
 
-    // SPEC §5.4（改造后）：可缓存前缀 = 稳定 system 段与 tools[]；
-    // system.session_dynamic（Stage/工作记忆 等每轮变化）与 history 不得参与
-    // cachePrefixHash；由 orchestrator 把动态段排在 history 之后、user 之前，
-    // 单断点设在稳定 system 段末尾。
-    // §Cache Prefix 改造 P0-5（方案③）：system.memory 也移出缓存前缀。
-    //   memory 召回列表按 updated_at DESC LIMIT 10 排序，任一 run 结束的 reflect
-    //   写入（或多会话并发写入）都会改变其文本；若留在前缀内会截断整个 history 缓存。
-    //   orchestrator 把 memory 段排到 history 之后（用户轮：memory→user→dynamic；
-    //   工具轮：末尾仅 memory），memory 变化只影响尾部，不再波及 history 缓存。
+    // SPEC §5.4（改造后）：可缓存前缀 = 稳定 system 段与 tools[]。
+    //
+    // ⚠️ 本排除表必须与 Orchestrator.assembleLlmRequest 的 CACHE_PREFIX_EXCLUDED
+    //   **严格一致**（见 orchestrator.ts）。两处不一致 → breakpoint 错位 →
+    //   本该在断点之后的易变段被算进缓存前缀 → 任一段抖动即整段 history 缓存清零。
+    //
+    // 排除项与理由：
+    //   * system.session_dynamic      —— Stage / 工作记忆 / skill / loopGuard，每轮可变
+    //   * system.memory               —— recall 列表随 reflect 写入变化（P0-5）
+    //   * history                     —— 纯累积，本身不构成"稳定前缀"
+    //   * system.tool_selection_guide —— 随工具集合 / select() 预算裁剪变化（ADR-0085 P1-1）
+    //   * system.workflow             —— 随 stage 变化（ADR-0085 P2-2）
+    //
+    // tools[] 保留在 hash 中：它随工具注册表变化，属于"稳定到下次工具变更"的段。
     const cachePrefixSections = sections.filter(
       (s) =>
         s.name !== 'system.session_dynamic' &&
         s.name !== 'system.memory' &&
-        s.name !== 'history',
+        s.name !== 'history' &&
+        // ADR-0085 / P1-1 + P2-2：tool_selection_guide 和 workflow 段
+        //   都是按 stage 变化的（selection 跨 stage 切换会变；workflow 随 stage 变）。
+        //   不进 cache prefix，避免每轮 stage 切换截断整个 history 缓存。
+        s.name !== 'system.tool_selection_guide' &&
+        s.name !== 'system.workflow',
     );
     const cachePrefixHash = sha256Hex(cachePrefixSections.map((s) => s.hash).join('|'));
 
@@ -164,7 +207,7 @@ export class PromptBuilder {
 
     return {
       messages: allMessages,
-      toolSchemas,
+      toolSchemas: compactSchemas,
       sections,
       cachePrefixHash,
       totalTokens,
@@ -181,10 +224,16 @@ export class PromptBuilder {
     // §Cache Prefix 改造 P0-3：按 name 字典序排序后再渲染，保证 tools catalog 稳定。
     //   toolRegistry.all() / MCP 动态工具的迭代顺序若抖动（Map 插入序、插件加载序），
     //   system.capabilities 段会变化 → 截断其后所有内容的 cache。
+    //
+    // 反 ADR-0085 / P1-2：回退单行格式。
+    //   5 行展开（whenToUse / whenNotToUse / conflictsWith）会过分吸引 LLM 注意力到
+    //   "工具列表"，导致每轮都被锚定在调工具上而不是用户当前请求 ——
+    //   实测引发乱调用。同时 5 行 × 38 工具会让 system.capabilities 进 cache 前缀
+    //   后体积暴涨（249 → 727 bytes），hash 漂移致命中率断崖。
     const sorted = [...tools].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
     const lines = ['# 当前可用工具'];
     for (const t of sorted) {
-      lines.push(`- \`${t.name}\` [${t.permission}] — ${t.description}`);
+      lines.push(`- \`${t.name}\` [${t.permission}] — ${t.description ?? ''}`);
     }
     return { text: lines.join('\n') };
   }
@@ -251,6 +300,60 @@ export class PromptBuilder {
     }
     return '';
   }
+}
+
+/**
+ * ADR-0085 / P1-2：长字符串按字符上限截断，超出加 `...`。
+ *   不在多字节边界上做精确截断（避免破坏 UTF-8 emoji），
+ *   因为 LLM 看的是 ASCII 字符数大致，末尾省略 1-2 个字符无伤大雅。
+ */
+export function truncateText(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  return `${text.slice(0, Math.max(0, maxChars - 3))}...`;
+}
+
+/**
+ * ADR-0085 / P1-3：递归压缩 LlmToolSchema 的 description 字段。
+ *   - 顶层 description 截到 maxDescChars
+ *   - properties / items 内嵌对象中的 description 截到 fieldMaxChars
+ *   - 不改 name / type / required / enum 等结构字段
+ *   - 不可变：返回新对象，不改原 schema
+ */
+export function compactToolSchemas(
+  schemas: readonly LlmToolSchema[],
+  maxDescChars: number,
+  fieldMaxChars: number = TOOL_SCHEMA_FIELD_DESC_MAX,
+): LlmToolSchema[] {
+  return schemas.map((s) => ({
+    name: s.name,
+    description: truncateText(s.description ?? '', maxDescChars),
+    parameters: compactObjectSchema(s.parameters, fieldMaxChars),
+  }));
+}
+
+function compactObjectSchema(schema: unknown, fieldMaxChars: number): unknown {
+  if (schema === null || schema === undefined) return schema;
+  if (typeof schema !== 'object') return schema;
+  if (Array.isArray(schema)) return schema.map((v) => compactObjectSchema(v, fieldMaxChars));
+  const obj = schema as Record<string, unknown>;
+  const result: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (k === 'description' && typeof v === 'string' && v.length > fieldMaxChars) {
+      result[k] = `${v.slice(0, fieldMaxChars - 3)}...`;
+    } else if (k === 'properties' && v && typeof v === 'object') {
+      const props = v as Record<string, unknown>;
+      const compacted: Record<string, unknown> = {};
+      for (const [pk, pv] of Object.entries(props)) {
+        compacted[pk] = compactObjectSchema(pv, fieldMaxChars);
+      }
+      result[k] = compacted;
+    } else if (k === 'items') {
+      result[k] = compactObjectSchema(v, fieldMaxChars);
+    } else {
+      result[k] = v;
+    }
+  }
+  return result;
 }
 
 type LoosePart = {

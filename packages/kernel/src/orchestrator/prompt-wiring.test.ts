@@ -411,6 +411,90 @@ describe('Orchestrator prompt wiring (J-1/L0.1+L0.2)', () => {
     expect(allSystemMsgs).toContain('explore');
   });
 
+  // ADR-0085 对齐（v1.93）：`system.tool_selection_guide` / `system.workflow`
+  //   必须与 cachePrefixSections 的排除表一致 —— 不进缓存前缀、排在 history 之后。
+  //   回归背景：曾因 orchestrator 的过滤条件只排除了 dynamic/memory，
+  //   这两段被算出 stableSystemMessages（breakpoint 推到第 6 条），
+  //   任一段随工具集合 / stage 抖动都会让整个 history 缓存作废。
+  it('ADR-0085 alignment: selection guide + workflow stay AFTER the cache breakpoint', async () => {
+    const captured: LlmRequest[] = [];
+    const assembleCtx = (): PromptBuildInput => ({
+      session: {} as never,
+      now: '2026-10-10T00:00:00.000Z',
+      tools: [],
+      memories: { renderedBlock: '' },
+      projectKnowledge: { renderedBlock: '' },
+      workingMemory: { renderedBlock: '' },
+      history: [],
+      currentTurn: {
+        role: 'user',
+        parts: [{ type: 'text', text: 'x' }],
+        createdAt: '2026-10-10T00:00:00.000Z',
+      },
+      stage: 'explore',
+      activeSkill: null,
+      loopGuardNudges: [],
+      workspaceRoot: '/tmp',
+      platform: 'linux',
+      shellType: 'bash',
+      profileId: 'default',
+      yoloActive: false,
+      budgetRemaining: 0,
+      selectionGuide: 'Tool Selection Guide:\n- read_file: when=读文件; not=写文件',
+    });
+    const store = new EventStore(db);
+    const pipeline = new ToolPipeline({
+      authorize: {
+        async authorize() {
+          return { allowed: true };
+        },
+      },
+      snapshot: makeNoopSnapshot(),
+    });
+    const o = new Orchestrator({
+      eventStore: store,
+      tools: new Map(),
+      pipeline,
+      snapshot: makeNoopSnapshot(),
+      chat: (req): AsyncIterable<{ type: 'finish'; finishReason: 'stop' }> => {
+        captured.push(req);
+        return (async function* () {
+          yield { type: 'finish', finishReason: 'stop' as const };
+        })();
+      },
+      now: () => '2026-10-10T00:00:00.000Z',
+      stateOf: async () => 'await_input',
+      publish: () => undefined,
+      assembleContext: assembleCtx,
+    });
+    const handle = await o.start({
+      sessionId,
+      trigger: 'user',
+      history: [{ role: 'user', content: 'hi' }],
+    });
+    await handle.done;
+
+    const req = captured[0] as LlmRequest;
+    const messages = req.messages;
+    // 稳定前缀只剩 4 段（core / capabilities / project / session_stable）
+    const bp = req.cacheControl?.breakpoints?.[0];
+    expect(bp).toBe(3);
+
+    const guideIdx = messages.findIndex(
+      (m) => m.role === 'system' && (m.content ?? '').includes('Tool Selection Guide:'),
+    );
+    const workflowIdx = messages.findIndex(
+      (m) => m.role === 'system' && (m.content ?? '').includes('# 工作流'),
+    );
+    expect(guideIdx).toBeGreaterThan(bp as number);
+    expect(workflowIdx).toBeGreaterThan(bp as number);
+    // 两段都在 user 之前（用户轮），且 guide 在 workflow 之前（sections 顺序）
+    const userIdx = messages.findIndex((m) => m.role === 'user');
+    expect(guideIdx).toBeLessThan(userIdx);
+    expect(workflowIdx).toBeLessThan(userIdx);
+    expect(guideIdx).toBeLessThan(workflowIdx);
+  });
+
   // §Cache Prefix 改造 P0-5（方案③）：memory 段移出稳定前缀，拼到 history 之后。
   //   用户轮：[稳定 system][history(不含末尾 user)][memory][user][dynamic]
   it('P0-5 user turn: memory sits before the last user message, dynamic stays last', async () => {
@@ -488,9 +572,10 @@ describe('Orchestrator prompt wiring (J-1/L0.1+L0.2)', () => {
     expect(memoryIdx).toBeGreaterThan(bp as number);
   });
 
-  // §Cache Prefix 改造 P0-5（方案③）：工具轮末尾仅追加 memory、不插 dynamic。
-  //   [稳定 system][完整 history(assistant(tool_calls)+tool)][memory]
-  it('P0-5 tool turn: memory appended at tail, no dynamic section', async () => {
+  // §Cache Prefix 改造 P0-5（方案③）+ ADR-0085 对齐：
+  //   工具轮 = [稳定 system × 4][完整 history(assistant(tool_calls)+tool)][memory][guide/workflow]
+  //   memory 与 guide/workflow 都在 history 之后；不插 dynamic。
+  it('P0-5 tool turn: memory + guide/workflow appended after history, no dynamic section', async () => {
     const captured: LlmRequest[] = [];
     const assembleCtx = (): PromptBuildInput => ({
       session: {} as never,
@@ -560,12 +645,16 @@ describe('Orchestrator prompt wiring (J-1/L0.1+L0.2)', () => {
     expect(captured.length).toBeGreaterThanOrEqual(2);
     const secondReq = captured[1] as LlmRequest;
     const messages = secondReq.messages;
-    const last = messages[messages.length - 1];
-    // 工具轮末尾 = memory 段（system），其前一条是 role:'tool'
-    expect(last?.role).toBe('system');
-    expect(last?.content ?? '').toContain('长期记忆');
-    const prev = messages[messages.length - 2];
-    expect(prev?.role).toBe('tool');
+    // 工具轮：history 之后依次是 memory 段、guide/workflow 段，全部为 system。
+    const memoryIdx = messages.findIndex(
+      (m) => m.role === 'system' && (m.content ?? '').includes('长期记忆'),
+    );
+    const toolIdx = messages.findIndex((m) => m.role === 'tool');
+    expect(memoryIdx).toBeGreaterThan(toolIdx);
+    // memory 之后只允许易变 system 段（guide/workflow），不得出现 user/assistant
+    for (const m of messages.slice(memoryIdx + 1)) {
+      expect(m.role).toBe('system');
+    }
     // 工具轮不插入 dynamic 段（与改造前一致：工具轮看不到会话状态/工作记忆）
     const hasDynamic = messages.some(
       (m) => m.role === 'system' && (m.content ?? '').includes('# 会话状态'),

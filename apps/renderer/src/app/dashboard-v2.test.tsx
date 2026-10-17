@@ -8,8 +8,6 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import {
   BudgetStatusBar,
-  ByModelTable,
-  ByRoleStackedChart,
   CacheHitSeriesChart,
   DashboardV2,
   type DashboardV2Props,
@@ -19,44 +17,6 @@ import {
 function makeProps(overrides: Partial<DashboardV2Props> = {}): DashboardV2Props {
   return {
     scope: 'today',
-    byRole: [
-      {
-        role: 'executor',
-        totalCostUsd: 0.5,
-        totalPromptTokens: 1000,
-        totalCompletionTokens: 500,
-        totalCachedTokens: 200,
-        callCount: 5,
-      },
-      {
-        role: 'compactor',
-        totalCostUsd: 0.01,
-        totalPromptTokens: 50,
-        totalCompletionTokens: 20,
-        totalCachedTokens: 0,
-        callCount: 1,
-      },
-    ],
-    byModel: [
-      {
-        providerId: 'openai',
-        modelId: 'gpt-4',
-        totalCostUsd: 0.4,
-        totalPromptTokens: 800,
-        totalCompletionTokens: 400,
-        totalCachedTokens: 150,
-        callCount: 4,
-      },
-      {
-        providerId: 'anthropic',
-        modelId: 'claude-3',
-        totalCostUsd: 0.11,
-        totalPromptTokens: 250,
-        totalCompletionTokens: 120,
-        totalCachedTokens: 50,
-        callCount: 2,
-      },
-    ],
     cacheHitSeries: [
       { date: '2026-09-21', totalPromptTokens: 100, totalCachedTokens: 50, hitRatio: 0.5 },
       { date: '2026-09-22', totalPromptTokens: 200, totalCachedTokens: 150, hitRatio: 0.75 },
@@ -83,94 +43,6 @@ function makeProps(overrides: Partial<DashboardV2Props> = {}): DashboardV2Props 
     ...overrides,
   };
 }
-
-describe('ByRoleStackedChart — §14.2.2 堆叠柱状', () => {
-  it('每 role 一行横向条 + 显示 cost / tokens / 调用次数', () => {
-    const html = renderToStaticMarkup(
-      <ByRoleStackedChart
-        rows={[
-          {
-            role: 'executor',
-            totalCostUsd: 0.5,
-            totalPromptTokens: 1000,
-            totalCompletionTokens: 500,
-            totalCachedTokens: 200,
-            callCount: 5,
-          },
-        ]}
-        totalCostUsd={0.51}
-      />,
-    ) as string;
-    expect(html).toContain('executor');
-    expect(html).toContain('0.5000');
-    expect(html).toContain('1.5k'); // prompt tokens (1k)
-    expect(html).toContain('5 calls');
-  });
-
-  it('空 rows → 空态文案', () => {
-    const html = renderToStaticMarkup(<ByRoleStackedChart rows={[]} totalCostUsd={0} />) as string;
-    expect(html).toContain('暂无 role 维度数据');
-  });
-
-  it('按比例显示 bar 宽度（最大 role 占 100%）', () => {
-    const html = renderToStaticMarkup(
-      <ByRoleStackedChart
-        rows={[
-          {
-            role: 'big',
-            totalCostUsd: 0.4,
-            totalPromptTokens: 100,
-            totalCompletionTokens: 100,
-            totalCachedTokens: 0,
-            callCount: 1,
-          },
-          {
-            role: 'small',
-            totalCostUsd: 0.1,
-            totalPromptTokens: 10,
-            totalCompletionTokens: 10,
-            totalCachedTokens: 0,
-            callCount: 1,
-          },
-        ]}
-        totalCostUsd={0.5}
-      />,
-    ) as string;
-    // data-width 与 console 一致（toFixed(1) → 100.0% / 25.0%）
-    expect(html).toContain('data-width="100.0%');
-    expect(html).toContain('data-width="25.0%');
-  });
-});
-
-describe('ByModelTable — §14.2.2 按模型分组表格', () => {
-  it('每行显示 (providerId, modelId, cost, tokens, callCount)', () => {
-    const html = renderToStaticMarkup(
-      <ByModelTable
-        rows={[
-          {
-            providerId: 'openai',
-            modelId: 'gpt-4',
-            totalCostUsd: 0.4,
-            totalPromptTokens: 1000,
-            totalCompletionTokens: 500,
-            totalCachedTokens: 200,
-            callCount: 4,
-          },
-        ]}
-        totalCostUsd={0.4}
-      />,
-    ) as string;
-    expect(html).toContain('openai');
-    expect(html).toContain('gpt-4');
-    expect(html).toContain('0.4000');
-    expect(html).toContain('4 calls');
-  });
-
-  it('空 rows → 空态文案', () => {
-    const html = renderToStaticMarkup(<ByModelTable rows={[]} totalCostUsd={0} />) as string;
-    expect(html).toContain('暂无 model 维度数据');
-  });
-});
 
 describe('CacheHitSeriesChart — §14.2.2 缓存命中率折线', () => {
   it('每个点显示 date + hitRatio%', () => {
@@ -298,14 +170,26 @@ describe('DashboardV2 — 容器', () => {
   it('visible=onRefresh 提供时渲染各子组件', () => {
     const html = renderToStaticMarkup(<DashboardV2 {...makeProps()} />) as string;
     expect(html).toContain('仪表盘');
-    expect(html).toContain('按 role 分布');
-    expect(html).toContain('按 model 分布');
     expect(html).toContain('缓存命中率');
     expect(html).toContain('预算与熔断');
-    // 子组件透传 props
-    expect(html).toContain('executor');
-    expect(html).toContain('openai');
+    // 预算子组件透传 status
     expect(html).toContain('正常');
+  });
+
+  it('v1.90+：按 role / 按 model 费用分布不再渲染', () => {
+    const html = renderToStaticMarkup(<DashboardV2 {...makeProps()} />) as string;
+    expect(html).not.toContain('按 role 分布');
+    expect(html).not.toContain('按 model 分布');
+  });
+
+  it('v1.90+：缓存命中率后面的说明性括号被剥离，标题只剩 "缓存命中率"', () => {
+    const html = renderToStaticMarkup(<DashboardV2 {...makeProps()} />) as string;
+    // 标题只剩 "缓存命中率"
+    expect(html).toMatch(/<h4[^>]*>\s*缓存命中率\s*<\/h4>/);
+    // 不再出现 §14.2.2 / 折线 / < 30% 这类说明性括号
+    expect(html).not.toContain('§14.2.2');
+    expect(html).not.toContain('&lt; 30%');
+    expect(html).not.toContain('< 30%');
   });
 
   it('scope toggle 显示三个时窗按钮', () => {

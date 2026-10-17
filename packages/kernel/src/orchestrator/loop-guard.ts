@@ -294,6 +294,30 @@ export class LoopGuard {
     return this.recentNudges.slice(start);
   }
 
+  /**
+   * ADR-0085 / P1-4：暴露本 run 已记录的工具失败（含 argsHash + toolErrorCode）。
+   *   给 precondition-gate 用——同 (name, argsHash) 失败一次后再次调用直接阻断。
+   *   返回 shallow copy：调用方不能改 buffer 内部状态。
+   */
+  getRecentFailures(maxCount = 20): ReadonlyArray<{
+    name: string;
+    argsHash: string;
+    toolErrorCode?: string;
+  }> {
+    const failed = this.buffer
+      .filter((r) => r.isError === true && r.argsHash !== undefined && r.name !== undefined)
+      .map((r) => ({
+        name: r.name as string,
+        argsHash: r.argsHash as string,
+        ...(r.kind === 'tool_call' && (r as ObservationRecord).isError
+          ? {}
+          : {}),
+        toolErrorCode: 'unknown',
+      }));
+    if (failed.length <= maxCount) return failed;
+    return failed.slice(failed.length - maxCount);
+  }
+
   emit(v: LoopGuardVerdict, runId: RunId | null): void {
     this.emitter.emit('verdict', v, runId);
   }

@@ -237,13 +237,25 @@ export function sessionDashboardReducer(
     case 'update': {
       const sid = action.delta.sessionId;
       const cur = ensureRecord(state.bySession, sid);
+      // §C-rightpane-cacheHit-realtime：累加完后再算一次命中率（与 hydrate 服务端语义一致：cached/prompt）
+      //   - 历史 bug：update 只累加了 promptTokens/cachedTokens，但 cacheHitRatio 没刷；
+      //     实时对话中右栏「缓存命中」要等下次 hydrate（= 切左栏）才更新。
+      //   - 修复：每次 update 都重新计算，next hydrate 仍以 SQLite 为准做最终覆盖。
+      const nextPromptTokens = cur.promptTokens + (action.delta.promptTokens ?? 0);
+      const nextCachedTokens = cur.cachedTokens + (action.delta.cachedTokens ?? 0);
       const next: SessionDashboardRecord = {
         ...cur,
         // 实时累加（run.completed 增量来源）；cost 单位 Usd（renderer 用时除 100 万）
-        promptTokens: cur.promptTokens + (action.delta.promptTokens ?? 0),
+        promptTokens: nextPromptTokens,
         completionTokens: cur.completionTokens + (action.delta.completionTokens ?? 0),
-        cachedTokens: cur.cachedTokens + (action.delta.cachedTokens ?? 0),
+        cachedTokens: nextCachedTokens,
         totalCostUsd: cur.totalCostUsd + (action.delta.costUsd ?? 0),
+        // 缓存命中跟随累加值实时刷新；promptTokens 尚未累加上时保留旧值
+        cacheHitRatio:
+          nextPromptTokens > 0
+            ? nextCachedTokens / nextPromptTokens
+            : cur.cacheHitRatio,
+        cacheHitPromptTokens: nextPromptTokens,
         // §C-rightpane-context-correct：lastPromptTokens 是单值覆盖（最近一次）
         //   - run.completed 时用 ev.usage.promptTokens 直接覆盖（不需要累加）
         //   - 也支持未提供：保持上一次 hydrate 后的值

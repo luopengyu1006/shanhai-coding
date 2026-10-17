@@ -154,11 +154,27 @@ export interface OrchestratorDeps {
   // §34.4.1 Phase 3 余项 / L1.6 / ADR-0068（v1.76）：可选 SessionRepository 注入
   //   用于 L1.6 写入 session.activeSkill（run 收尾前 setActiveSkill）。
   //   duck-type 避免 kernel 强依赖 storage 包。
-  sessionRepo?: { setActiveSkill(id: SessionId, name: string | null): void };
+  sessionRepo?: {
+    setActiveSkill(id: SessionId, name: string | null): void;
+    // ADR-0085 / P2-3：run 收尾时回写 session.totals_json（累加本 run 的 usage）
+    getById(id: SessionId): { totals: import('@shanhai/contracts').Session['totals'] } | null;
+    updateTotals(id: SessionId, totals: import('@shanhai/contracts').Session['totals']): void;
+  };
   chat(req: LlmRequest): AsyncIterable<LlmStreamChunk>;
   now: () => IsoTimestamp;
   stateOf(sessionId: SessionId): Promise<OrchestratorState>;
   publish(event: AgentEvent): void;
+  // ADR-0085 / P1-4：precondition-gate duck-type。
+  //   check() 返回 { allowed: true } | { allowed: false, hint: string }
+  //   未注入时跳过 gate 路径（默认行为不变）。
+  preconditionGate?: {
+    check(input: {
+      sessionId: SessionId;
+      runId: RunId;
+      toolName: string;
+      args: unknown;
+    }): { allowed: true } | { allowed: false; hint: string };
+  };
 }
 
 export class Orchestrator {
@@ -611,37 +627,60 @@ export class Orchestrator {
       ? await this.deps.assembleContext(input, session, { ...(messageLog ? { messageLog } : {}) })
       : this.buildDefaultPromptInput(input, session, messageLog);
     const built = this.promptBuilder.build(promptInput);
-    // §Cache Prefix 改造：把 system.* 段拆成稳定段 + 尾部段（memory / dynamic）。
-    //   稳定段（system.core / capabilities / project / session_stable）进入 cache 前缀；
-    //   memory 段与动态段（system.session_dynamic = Stage/工作记忆）都不参与，
-    //   二者按 P0-5（方案③）排到 history 之后的尾部。
+    // §Cache Prefix 改造：把 system.* 段拆成三类。
+    //   ⚠️ 本过滤表必须与 PromptBuilder.cachePrefixSections 的排除表**严格一致**
+    //   （见 prompt-builder.ts build() 末尾）。两处不一致 → breakpoint 错位
+    //   → 本该在断点之后的易变段被算进缓存前缀 → 任一段抖动即整段 history 缓存清零。
+    //
+    //   1) 稳定段（进 cache 前缀，breakpoint 之前）：
+    //        system.core / capabilities / project / session_stable
+    //   2) 中部段（排在 history 之后、user 之前，不进前缀）：
+    //        system.tool_selection_guide / system.workflow
+    //        —— ADR-0085 明确这两段随 stage / 工具集合变化；若留在前缀内，
+    //           MCP 工具连断或 select() 预算裁剪抖动会让整个 history 缓存作废。
+    //   3) 尾部段（排在 history 之后，不进前缀）：
+    //        system.memory / system.session_dynamic
+    const CACHE_PREFIX_EXCLUDED: ReadonlySet<string> = new Set([
+      'system.session_dynamic',
+      'system.memory',
+      'system.tool_selection_guide',
+      'system.workflow',
+    ]);
     const stableSystemMessages: LlmRequest['messages'] = built.sections
-      .filter(
-        (s) =>
-          s.name.startsWith('system.') &&
-          s.name !== 'system.session_dynamic' &&
-          s.name !== 'system.memory',
-      )
+      .filter((s) => s.name.startsWith('system.') && !CACHE_PREFIX_EXCLUDED.has(s.name))
       .map((s) => ({ role: 'system' as const, content: s.text }));
     const dynamicSystemText = built.sections.find((s) => s.name === 'system.session_dynamic')?.text;
     const memoryText = built.sections.find((s) => s.name === 'system.memory')?.text;
+    // 中部段：按 sections 原顺序（guide 在 workflow 之前）收集，保证字节确定性。
+    //   空文本不注入（避免零长度 system 消息改变 messages 长度）。
+    const midSystemMessages: LlmRequest['messages'] = built.sections
+      .filter(
+        (s) =>
+          (s.name === 'system.tool_selection_guide' || s.name === 'system.workflow') &&
+          s.text.length > 0,
+      )
+      .map((s) => ({ role: 'system' as const, content: s.text }));
     // 历史走 messageLog（保留结构化 tool_calls / toolCallId），不走 PromptBuilder
     const historyMessages: LlmRequest['messages'] = messageLog
       ? this.toProviderLlmMessages(messageLog)
       : built.messages;
-    // §Cache Prefix 改造 P0-4a + P0-5（方案③）：分情况拼接 messages。
+    // §Cache Prefix 改造 P0-4a + P0-5（方案③）+ ADR-0085 对齐：分情况拼接 messages。
+    //   核心不变量：**所有易变段都必须排在 history 之后**。
+    //   理由：prefix cache 的命中长度由「从哪里开始与上一次请求不同」决定；
+    //   history 是纯追加的（messageLog 只 push），所以只要易变段在 history 之后，
+    //   命中长度就能达到「上一轮 history 末尾」，不会被易变段截断。
+    //
     //   情况 A（用户发了新消息）：messageLog 末尾是 user 角色 →
-    //     allMessages = [稳定 system × N] [recentHistory (不含末尾 user)] [memory] [user] [dynamic]
-    //     memory 排在 user 之前：语义顺序「历史 → 长期记忆 → 当前请求」，
-    //     且 system-before-user 更符合 OpenAI 协议惯例（国产兼容模型更稳）。
-    //     dynamic 段保持在绝对末尾。尾部两段每轮变化但不再截断 history 缓存。
+    //     [稳定 system × 4] [history(不含末尾 user)] [memory] [guide/workflow] [user] [dynamic]
+    //     稳定 4 段 = core / capabilities / project / session_stable（breakpoint 落在这里）
     //   情况 B（工具续轮 / 模型自续写）：messageLog 末尾是 tool / assistant 角色 →
-    //     allMessages = [稳定 system × N] [完整 history] [memory]
-    //     只在末尾追加 memory、不插入 dynamic：memory 可见性与改造前一致
-    //     （改造前 memory 在头部稳定段内，工具轮同样可见），workingMemory 可见性不变。
-    //   memory 段的变化（run 结束 reflect 写入 / 多会话并发写入）只影响尾部，
-    //   稳定前缀 + history 的逐字匹配不被破坏，缓存命中率不受影响。
-    //   两种情况下尾部段都不会插进 assistant/tool 序列内部，不破坏 tool 配对。
+    //     [稳定 system × 4] [完整 history] [memory] [guide/workflow]
+    //     不插入 dynamic：memory 可见性与改造前一致；workingMemory 可见性不变。
+    //
+    //   两种情况下：
+    //     * 稳定 4 段 + history 的逐字匹配不被任何易变段破坏
+    //     * memory / guide / workflow / dynamic 的变化只影响自身及其后的 token
+    //     * 尾部段都不会插进 assistant/tool 序列内部，不破坏 tool 配对
     let allMessages: LlmRequest['messages'];
     const lastMsg = historyMessages[historyMessages.length - 1];
     const isUserTurn = lastMsg?.role === 'user';
@@ -654,14 +693,20 @@ export class Orchestrator {
         ...stableSystemMessages,
         ...historyMessages.slice(0, -1),
         ...memoryMessages,
+        ...midSystemMessages,
         lastMsg,
         ...(dynamicSystemText !== undefined && dynamicSystemText.length > 0
           ? [{ role: 'system' as const, content: dynamicSystemText }]
           : []),
       ];
     } else {
-      // 工具续轮 / 模型自续写：保留完整 history，末尾仅追加 memory，不插入 dynamic system
-      allMessages = [...stableSystemMessages, ...historyMessages, ...memoryMessages];
+      // 工具续轮 / 模型自续写：保留完整 history，末尾仅追加 memory + 中部段，不插入 dynamic
+      allMessages = [
+        ...stableSystemMessages,
+        ...historyMessages,
+        ...memoryMessages,
+        ...midSystemMessages,
+      ];
     }
     return {
       role: 'executor',
@@ -1236,6 +1281,40 @@ export class Orchestrator {
       },
       at: this.deps.now(),
     });
+    // ADR-0085 / P2-3：累加 session.totals_json。
+    //   原 bug：appendRunCompletedEvent 只写 run.completed 事件（usage_record 表），
+    //   session.totals_json 永不变（renderer DashboardV2 读这个字段 → 永远显示 0）。
+    //   修法：取原 session.totals，累加本 run 的 usage，再 updateTotals。
+    //   §0.1 hard rule 10：sessionRepo 未注入 / 抛错时降级为只写 event。
+    if (this.deps.sessionRepo) {
+      try {
+        const cur = this.deps.sessionRepo.getById(sessionId);
+        if (cur) {
+          const merged: Session['totals'] = {
+            promptTokens: cur.totals.promptTokens + runUsage.promptTokens,
+            completionTokens: cur.totals.completionTokens + runUsage.completionTokens,
+            cachedTokens: cur.totals.cachedTokens + runUsage.cachedTokens,
+            totalTokens: cur.totals.totalTokens + totalTokens,
+            costUsd: cur.totals.costUsd + runUsage.costUsd,
+            llmCalls: cur.totals.llmCalls + 1,
+            toolCalls: cur.totals.toolCalls + toolCallCount,
+            durationMs: cur.totals.durationMs + (Date.now() - startMs),
+            byRole: cur.totals.byRole, // §0.1 简化：本卡只累顶层，byRole 留待 P2-3.1
+            ...(runUsage.reasoningTokens && runUsage.reasoningTokens > 0
+              ? {
+                  reasoningTokens:
+                    (cur.totals.reasoningTokens ?? 0) + runUsage.reasoningTokens,
+                }
+              : cur.totals.reasoningTokens !== undefined
+                ? { reasoningTokens: cur.totals.reasoningTokens }
+                : {}),
+          };
+          this.deps.sessionRepo.updateTotals(sessionId, merged);
+        }
+      } catch {
+        // §0.1 hard rule 10：totals 回写失败不阻塞 run 收尾
+      }
+    }
   }
 
   /**
@@ -1414,6 +1493,63 @@ export class Orchestrator {
       await this.emitToolNotFound(sessionId, runId, c.name);
       return null;
     }
+    // ADR-0085 / P1-4：precondition-gate 提前检查。
+    //   - 不阻断工具调用（工具内部已实现 read-first 等深度校验）；
+    //   - 但对「同一文件重复 read」「同 args 上一轮失败」两类明显浪费直接阻断。
+    //   - §0.1 hard rule 10：gate 抛错降级为放行。
+    const gate = this.deps.preconditionGate;
+    if (gate) {
+      try {
+        const decision = gate.check({
+          sessionId,
+          runId,
+          toolName: c.name,
+          args: c.args,
+        });
+        if (!decision.allowed) {
+          // ADR-0085 / P1-4：阻断时不弹 error，而是把 hint 当 tool result 返回给 LLM。
+          //   - emit tool.call.requested + tool.call.completed（isError=true）让事件流可观测
+          //   - 返回 hint 文本，下一轮 LLM 看到并改正
+          const tcid = newToolCallId();
+          await this.appendEvent(sessionId, {
+            type: 'tool.call.requested',
+            toolCallId: tcid,
+            runId,
+            name: c.name,
+            input: c.args,
+            at: this.deps.now(),
+          });
+          this.emit(sessionId, {
+            kind: 'tool.call.started',
+            runId,
+            toolCallId: tcid,
+            name: c.name,
+            args: c.args,
+            tier: tool.manifest.permission,
+          });
+          await this.appendEvent(sessionId, {
+            type: 'tool.call.completed',
+            toolCallId: tcid,
+            result: { kind: 'inline', text: decision.hint },
+            isError: true,
+            durationMs: 0,
+            at: this.deps.now(),
+          });
+          this.emit(sessionId, {
+            kind: 'tool.call.completed',
+            runId,
+            toolCallId: tcid,
+            result: { kind: 'inline', text: decision.hint },
+            isError: true,
+            durationMs: 0,
+          });
+          return decision.hint;
+        }
+      } catch {
+        // §0.1 hard rule 10：gate 抛错降级为放行（让工具内部校验继续）
+      }
+    }
+
     const tcid = newToolCallId();
     // M5-02：before_dangerous 时机 — 危险工具调用前 capture
     if (tool.manifest.permission === 'destructive') {

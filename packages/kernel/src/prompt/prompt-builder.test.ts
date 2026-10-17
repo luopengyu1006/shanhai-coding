@@ -194,7 +194,8 @@ describe('PromptBuilder', () => {
     });
     // §Cache Prefix 改造 P0-1：session_stable 上移、memory 下移到稳定段末尾
     // §Cache Prefix 改造 P0-2/P0-4b：Stage 从 stable 移入 dynamic
-    expect(out.sections.length).toBe(8);
+    // ADR-0085 / P2-2：增加 system.workflow 段（按 stage 注入工作流模板）= 9
+    expect(out.sections.length).toBe(9);
     expect(out.sections[0]?.name).toBe('system.core');
     expect(out.sections[1]?.name).toBe('system.capabilities');
     expect(out.sections[2]?.name).toBe('system.project');
@@ -679,5 +680,260 @@ describe('PromptBuilder', () => {
     expect(cap1).toBe(cap2);
     // 排序后 read_file 应在 write_file 之前
     expect(cap1?.indexOf('read_file')).toBeLessThan(cap1?.indexOf('write_file') ?? -1);
+  });
+
+  // 反 ADR-0085 / P1-2：catalog 回退到单行格式（防止 cache 前缀膨胀 + 注意力偏锚到工具列表）
+  //   此前 5 行展开（whenToUse / whenNotToUse / conflictsWith）导致：
+  //     1) system.capabilities 从 249 字节膨胀到 727 字节 → cache 前缀 hash 漂移
+  //     2) 每轮 LLM 注意力被锚定在工具列表 → 用户描述被忽略 → 乱调工具
+  it('catalog 单行格式：不含 whenToUse/whenNotToUse/conflictsWith（反 P1-2）', () => {
+    const b = new PromptBuilder();
+    const tool: ToolManifest = {
+      name: 'search_replace',
+      version: '1.0.0',
+      title: 'Search Replace',
+      description: 'replace a string',
+      whenToUse: 'replace known text in a file',
+      whenNotToUse: 'whole-file rewrite',
+      conflictsWith: ['write_file', 'apply_patch'],
+      inputSchema: { type: 'object' },
+      permission: 'write',
+      cost: { tier: 'low' },
+      stages: ['implement'],
+      tags: [],
+      concurrencySafe: true,
+      externalizesResult: false,
+      timeoutMs: 30_000,
+      retryable: false,
+      maxRetries: 0,
+      requires: [],
+      origin: 'builtin',
+      cacheable: false,
+      schemaTokens: 0,
+    } as unknown as ToolManifest;
+    const base = {
+      session: buildSession(),
+      now: '2026-09-23T10:00:00.000Z',
+      tools: [tool],
+      memories: { renderedBlock: '' },
+      projectKnowledge: { renderedBlock: '' },
+      workingMemory: { renderedBlock: '' },
+      history: [],
+      currentTurn: {
+        role: 'user' as const,
+        parts: [{ type: 'text', text: 'hi' }],
+        createdAt: '2026-09-23T10:00:00.000Z',
+      },
+      stage: 'explore' as const,
+      activeSkill: null,
+      loopGuardNudges: [],
+      workspaceRoot: '/tmp/ws',
+      platform: 'linux' as const,
+      shellType: 'bash',
+      profileId: 'p1',
+      yoloActive: false,
+      budgetRemaining: 100_000,
+    };
+    const out = b.build(base);
+    const cap = out.sections.find((s) => s.name === 'system.capabilities')?.text ?? '';
+    // 单行格式：name [perm] — description
+    expect(cap).toContain('- `search_replace` [write] — replace a string');
+    // 5 行展开标记不能出现
+    expect(cap).not.toContain('✓ when:');
+    expect(cap).not.toContain('✗ not:');
+    expect(cap).not.toContain('⚠ conflicts:');
+    expect(cap).not.toContain('## `search_replace`');
+  });
+
+  // ADR-0085 / P1-1：selectionGuide 注入到 system.tool_selection_guide 段
+  it('injects selectionGuide as system.tool_selection_guide section (P1-1)', () => {
+    const b = new PromptBuilder();
+    const base = {
+      session: buildSession(),
+      now: '2026-09-23T10:00:00.000Z',
+      tools: buildTools(),
+      memories: { renderedBlock: '' },
+      projectKnowledge: { renderedBlock: '' },
+      workingMemory: { renderedBlock: '' },
+      history: [],
+      currentTurn: {
+        role: 'user' as const,
+        parts: [{ type: 'text', text: 'hi' }],
+        createdAt: '2026-09-23T10:00:00.000Z',
+      },
+      stage: 'explore' as const,
+      activeSkill: null,
+      loopGuardNudges: [],
+      workspaceRoot: '/tmp/ws',
+      platform: 'linux' as const,
+      shellType: 'bash',
+      profileId: 'p1',
+      yoloActive: false,
+      budgetRemaining: 100_000,
+    };
+    const out = b.build({
+      ...base,
+      selectionGuide: 'Tool Selection Guide:\n- read_file: when=read content; not=bulk',
+    });
+    const sel = out.sections.find((s) => s.name === 'system.tool_selection_guide');
+    expect(sel).toBeDefined();
+    expect(sel?.text).toContain('Tool Selection Guide:');
+    expect(sel?.text).toContain('read_file');
+  });
+
+  it('omits tool_selection_guide section when selectionGuide is empty', () => {
+    const b = new PromptBuilder();
+    const base = {
+      session: buildSession(),
+      now: '2026-09-23T10:00:00.000Z',
+      tools: buildTools(),
+      memories: { renderedBlock: '' },
+      projectKnowledge: { renderedBlock: '' },
+      workingMemory: { renderedBlock: '' },
+      history: [],
+      currentTurn: {
+        role: 'user' as const,
+        parts: [{ type: 'text', text: 'hi' }],
+        createdAt: '2026-09-23T10:00:00.000Z',
+      },
+      stage: 'explore' as const,
+      activeSkill: null,
+      loopGuardNudges: [],
+      workspaceRoot: '/tmp/ws',
+      platform: 'linux' as const,
+      shellType: 'bash',
+      profileId: 'p1',
+      yoloActive: false,
+      budgetRemaining: 100_000,
+    };
+    const out = b.build({ ...base, selectionGuide: '' });
+    const sel = out.sections.find((s) => s.name === 'system.tool_selection_guide');
+    expect(sel).toBeUndefined();
+  });
+
+  // ADR-0085 / P1-1 + P2-2：cache prefix 不受 selectionGuide / workflow 段影响
+  it('cachePrefixHash stable when only selectionGuide or workflow changes', () => {
+    const b = new PromptBuilder();
+    const base = {
+      session: buildSession(),
+      now: '2026-09-23T10:00:00.000Z',
+      tools: buildTools(),
+      memories: { renderedBlock: '' },
+      projectKnowledge: { renderedBlock: '' },
+      workingMemory: { renderedBlock: '' },
+      history: [],
+      currentTurn: {
+        role: 'user' as const,
+        parts: [{ type: 'text', text: 'hi' }],
+        createdAt: '2026-09-23T10:00:00.000Z',
+      },
+      stage: 'explore' as const,
+      activeSkill: null,
+      loopGuardNudges: [],
+      workspaceRoot: '/tmp/ws',
+      platform: 'linux' as const,
+      shellType: 'bash',
+      profileId: 'p1',
+      yoloActive: false,
+      budgetRemaining: 100_000,
+    };
+    const h0 = b.build({ ...base, selectionGuide: '' }).cachePrefixHash;
+    // selectionGuide 变化 → cache prefix 不变
+    const h1 = b.build({
+      ...base,
+      selectionGuide: 'Tool Selection Guide:\n- read_file: when=read',
+    }).cachePrefixHash;
+    expect(h1).toBe(h0);
+
+    // stage 变化（implictly workflow 变化）→ cache prefix 不变
+    const h2 = b.build({ ...base, stage: 'verify' }).cachePrefixHash;
+    expect(h2).toBe(h0);
+  });
+});
+
+// ADR-0085 / P1-3：compactToolSchemas 单元测试
+describe('compactToolSchemas', () => {
+  it('truncates top-level description to maxDescChars', async () => {
+    const { compactToolSchemas } = await import('./prompt-builder.ts');
+    const out = compactToolSchemas(
+      [
+        {
+          name: 't1',
+          description: 'a'.repeat(200),
+          parameters: { type: 'object' },
+        },
+      ],
+      80,
+    );
+    const desc = out[0]?.description ?? '';
+    expect(desc.length).toBeLessThanOrEqual(80);
+    expect(desc.endsWith('...')).toBe(true);
+  });
+
+  it('walks nested properties and items and truncates field descriptions', async () => {
+    const { compactToolSchemas } = await import('./prompt-builder.ts');
+    const out = compactToolSchemas(
+      [
+        {
+          name: 't1',
+          description: 'tool',
+          parameters: {
+            type: 'object',
+            properties: {
+              path: { type: 'string', description: 'p'.repeat(200) },
+              list: {
+                type: 'array',
+                items: { type: 'string', description: 'i'.repeat(200) },
+              },
+            },
+          },
+        },
+      ],
+      80,
+      40,
+    );
+    const params = (out[0]?.parameters ?? {}) as Record<string, unknown>;
+    const props = (params['properties'] ?? {}) as Record<string, Record<string, unknown>>;
+    const pathDesc = (props['path']?.['description'] ?? '') as string;
+    expect(pathDesc.length).toBeLessThanOrEqual(40);
+    expect(pathDesc.endsWith('...')).toBe(true);
+    const list = props['list'] as Record<string, unknown>;
+    const items = list['items'] as Record<string, unknown>;
+    const itemDesc = items['description'] as string;
+    expect(itemDesc.length).toBeLessThanOrEqual(40);
+  });
+
+  it('does not mutate the input schema', async () => {
+    const { compactToolSchemas } = await import('./prompt-builder.ts');
+    const original = {
+      name: 't1',
+      description: 'a'.repeat(200),
+      parameters: {
+        type: 'object',
+        properties: { path: { description: 'p'.repeat(200) } },
+      },
+    };
+    compactToolSchemas([original], 80, 40);
+    expect(original.description.length).toBe(200);
+    const origParams = original.parameters as Record<string, unknown>;
+    const origProps = origParams['properties'] as Record<string, unknown>;
+    const origPath = origProps['path'] as Record<string, unknown>;
+    const origDesc = origPath['description'] as string;
+    expect(origDesc.length).toBe(200);
+  });
+});
+
+// ADR-0085 / P1-2：truncateText 边界
+describe('truncateText', () => {
+  it('returns original text when within limit', async () => {
+    const { truncateText } = await import('./prompt-builder.ts');
+    expect(truncateText('hello', 10)).toBe('hello');
+  });
+
+  it('truncates with ellipsis when over limit', async () => {
+    const { truncateText } = await import('./prompt-builder.ts');
+    const out = truncateText('hello world this is a long text', 10);
+    expect(out.length).toBeLessThanOrEqual(10);
+    expect(out.endsWith('...')).toBe(true);
   });
 });

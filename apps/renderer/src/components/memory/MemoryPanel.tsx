@@ -28,6 +28,12 @@ export interface MemoryEntryView {
 
 export interface MemoryPanelProps {
   visible: boolean;
+  /**
+   * §Settings-redesign：嵌入到 settings 面板内部时，去掉外层 header（h2 + × close）、
+   * 行内 promote/reject/archive/pin/remove 按钮（暂无 IPC，no-op 显出来反而误导）。
+   * 单独挂载（如 sidebar 侧栏）维持默认 = false 行为不变。
+   */
+  compact?: boolean;
   entries: MemoryEntryView[];
   /** 当前 Tab：'candidate' | 'active' | 'archived' | 'all' */
   tab: MemoryStatus | 'all';
@@ -58,19 +64,47 @@ const STATUS_LABEL: Record<MemoryStatus, string> = {
   rejected: '拒绝',
 };
 
+// §MemoryPanel-content-shape：IPC 实际传入的 content 可能是
+//   * string：正常文本
+//   * { $text: string }：think-tag/块级 AST 叶子节点（被上游误当成 content 透出）
+//   * null / undefined：缺字段
+//   * 其他对象：兜底为 JSON 字符串，避免 React 报「Objects are not valid as a React child」
+function renderContent(c: unknown): string {
+  if (c == null) return '';
+  if (typeof c === 'string') return c;
+  if (typeof c === 'number' || typeof c === 'boolean') return String(c);
+  if (typeof c === 'object') {
+    const obj = c as { $text?: unknown; text?: unknown; content?: unknown };
+    if (typeof obj.$text === 'string') return obj.$text;
+    if (typeof obj.text === 'string') return obj.text;
+    if (typeof obj.content === 'string') return obj.content;
+    try {
+      return JSON.stringify(c);
+    } catch {
+      return '';
+    }
+  }
+  return '';
+}
+
 function matchesFilter(e: MemoryEntryView, search: string, layer: MemoryLayer | 'all'): boolean {
   if (layer !== 'all' && e.layer !== layer) return false;
   if (search.length === 0) return true;
   const q = search.toLowerCase();
+  // §MemoryPanel-render-fix：IPC 漏传/字段未定义时，content/kind 退化为空串、
+  //   tags 退化为空数组 —— 避免 e.tags.length 在 undefined 上抛错把整条
+  //   SettingsDialog → MemoryPanel 渲染链炸掉。
+  const tags = e.tags ?? [];
   return (
-    e.content.toLowerCase().includes(q) ||
-    e.kind.toLowerCase().includes(q) ||
-    e.tags.some((t) => t.toLowerCase().includes(q))
+    (e.content ?? '').toLowerCase().includes(q) ||
+    (e.kind ?? '').toLowerCase().includes(q) ||
+    tags.some((t) => t.toLowerCase().includes(q))
   );
 }
 
 export function MemoryPanel({
   visible,
+  compact = false,
   entries,
   tab,
   search,
@@ -86,22 +120,29 @@ export function MemoryPanel({
   onClose,
 }: MemoryPanelProps): ReactNode | null {
   if (!visible) return null;
-  const filtered = entries.filter(
+  // 防御：entries / tags / content / source 任一字段 undefined 都跳过抛错
+  const safeEntries = entries ?? [];
+  const filtered = safeEntries.filter(
     (e) => (tab === 'all' || e.status === tab) && matchesFilter(e, search, layerFilter),
   );
-  const counts = entries.reduce<Record<string, number>>((acc, e) => {
+  const counts = safeEntries.reduce<Record<string, number>>((acc, e) => {
     acc[e.status] = (acc[e.status] ?? 0) + 1;
     return acc;
   }, {});
 
   return (
-    <aside className="memory-panel" aria-label="记忆面板">
-      <header>
-        <h2>记忆 ({entries.length})</h2>
-        <button type="button" onClick={onClose} aria-label="关闭">
-          ✕
-        </button>
-      </header>
+    <aside
+      className={compact ? 'memory-panel memory-panel--compact' : 'memory-panel'}
+      aria-label={compact ? undefined : '记忆面板'}
+    >
+      {compact ? null : (
+        <header>
+          <h2>记忆 ({safeEntries.length})</h2>
+          <button type="button" onClick={onClose} aria-label="关闭">
+            ✕
+          </button>
+        </header>
+      )}
       <nav className="memory-tabs">
         {(['candidate', 'active', 'archived', 'all'] as const).map((t) => (
           <button
@@ -141,50 +182,58 @@ export function MemoryPanel({
             <li key={e.id} className={`memory-row status-${e.status} layer-${e.layer}`}>
               <header className="row-head">
                 <span className="layer">{LAYER_LABEL[e.layer]}</span>
-                <span className="kind">{e.kind}</span>
-                <span className="confidence">conf {(e.confidence * 100).toFixed(0)}%</span>
-                <span className="hits">hits {e.hitCount}</span>
+                <span className="kind">{renderContent(e.kind)}</span>
+                <span className="confidence">conf {renderContent((e.confidence * 100).toFixed(0))}</span>
+                <span className="hits">hits {renderContent(e.hitCount)}</span>
                 <span className="status">{STATUS_LABEL[e.status]}</span>
               </header>
-              <p className="content">{e.content}</p>
-              {e.detail ? <p className="detail">详情: {e.detail}</p> : null}
-              {e.tags.length > 0 ? (
+              <p className="content">{renderContent(e.content)}</p>
+              {e.detail ? <p className="detail">详情: {renderContent(e.detail)}</p> : null}
+              {(e.tags ?? []).length > 0 ? (
                 <p className="tags">
-                  {e.tags.map((t) => (
-                    <span key={t} className="tag">
-                      #{t}
+                  {(e.tags ?? []).map((t, i) => (
+                    // §MemoryPanel-tag-shape：IPC 偶发把 tag 传成 {$text: ...} AST 节点，
+                    //   用 renderContent 兜底成字符串；index 作 key 后缀去重。
+                    <span key={`${String(t)}#${i}`} className="tag">
+                      #{renderContent(t)}
                     </span>
                   ))}
                 </p>
               ) : null}
-              <footer className="row-actions">
-                {e.status === 'candidate' ? (
-                  <>
-                    <button type="button" onClick={() => onPromote(e.id)}>
-                      提升
+              {compact ? null : (
+                <footer className="row-actions">
+                  {e.status === 'candidate' ? (
+                    <>
+                      <button type="button" onClick={() => onPromote(e.id)}>
+                        提升
+                      </button>
+                      <button type="button" onClick={() => onReject(e.id)}>
+                        拒绝
+                      </button>
+                    </>
+                  ) : null}
+                  {e.status === 'active' ? (
+                    <button type="button" onClick={() => onPin(e.id)}>
+                      置顶
                     </button>
-                    <button type="button" onClick={() => onReject(e.id)}>
-                      拒绝
+                  ) : null}
+                  {e.status !== 'archived' ? (
+                    <button type="button" onClick={() => onArchive(e.id)}>
+                      归档
                     </button>
-                  </>
-                ) : null}
-                {e.status === 'active' ? (
-                  <button type="button" onClick={() => onPin(e.id)}>
-                    置顶
+                  ) : null}
+                  <button type="button" onClick={() => onRemove(e.id)} className="danger">
+                    删除
                   </button>
-                ) : null}
-                {e.status !== 'archived' ? (
-                  <button type="button" onClick={() => onArchive(e.id)}>
-                    归档
-                  </button>
-                ) : null}
-                <button type="button" onClick={() => onRemove(e.id)} className="danger">
-                  删除
-                </button>
-              </footer>
+                </footer>
+              )}
               <p className="meta">
-                创建 {e.createdAt} · 更新 {e.updatedAt} · 来源{' '}
-                {typeof e.source === 'string' ? e.source : e.source.type}
+                创建 {renderContent(e.createdAt ?? '—')} · 更新 {renderContent(e.updatedAt ?? '—')} · 来源{' '}
+                {typeof e.source === 'string'
+                  ? e.source
+                  : e.source
+                    ? renderContent((e.source as { type?: unknown }).type ?? 'unknown')
+                    : 'unknown'}
               </p>
             </li>
           ))

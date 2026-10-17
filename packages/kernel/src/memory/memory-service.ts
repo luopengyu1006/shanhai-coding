@@ -246,6 +246,30 @@ export class MemoryService {
     return this.store.list(filter);
   }
 
+  /**
+   * §Settings-redesign（v1.91+）：批量硬删（not 归档）所有非 rejected 条目。
+   *
+   * 业务背景：用户在「设置 → 记忆」里点"清库存"想要的是真的清空记忆数据，
+   * 不是把候选挪进"归档"tab。归档（status='archived'）只是把条目从注入管线
+   * 里摘掉，物理行还在 SQLite / markdown 双写里 —— 用户能再 promote 出来。
+   *
+   * 真正的"清空"必须走 hard delete（store.remove + 双写 markdown 同步删），
+   * 且只对 candidate / active / pinned 生效（rejected 已经是用户主动拒绝的，
+   * 留着以便未来同 id 的语义审计 + 同 source 抑制再写入）。
+   *
+   * 返回删除条目数，方便 IPC 回包带回来给 UI 当 "上次清空：删 X 条" 反馈。
+   */
+  async purgeAll(): Promise<number> {
+    const all = this.store.list({ limit: 100_000 });
+    let removed = 0;
+    for (const e of all) {
+      if (e.status === 'rejected') continue;
+      const r = await this.remove(e.id);
+      if (r.ok) removed += 1;
+    }
+    return removed;
+  }
+
   async update(
     id: MemoryId,
     patch: MemoryUpdate,

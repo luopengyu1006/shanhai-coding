@@ -239,6 +239,65 @@ describe('emptySessionDashboard 兜底常量', () => {
   });
 });
 
+// §C-rightpane-cacheHit-realtime：update 实时刷新 cacheHitRatio（解决右栏缓存命中不同步问题）
+describe('cacheHitRatio — §C-rightpane-cacheHit-realtime 行为', () => {
+  it('update 累加后，cacheHitRatio 自动按 cached/prompt 重算', () => {
+    const s = createSessionDashboardStore();
+    s.dispatch({ type: 'load/start', sessionId: SID });
+    // 初始 cacheHitRatio 为 null
+    expect(s.getState().bySession[SID]?.cacheHitRatio).toBeNull();
+    s.dispatch({
+      type: 'update',
+      delta: {
+        sessionId: SID,
+        promptTokens: 1000,
+        completionTokens: 200,
+        cachedTokens: 300,
+        costUsd: 0.01,
+      },
+    });
+    let rec = s.getState().bySession[SID];
+    expect(rec?.cacheHitRatio).toBeCloseTo(0.3, 5);
+    expect(rec?.cacheHitPromptTokens).toBe(1000);
+    // 再次累加：只加 promptTokens（说明 cachedTokens 没变也能正确重新计算）
+    s.dispatch({
+      type: 'update',
+      delta: { sessionId: SID, promptTokens: 200, completionTokens: 50 },
+    });
+    rec = s.getState().bySession[SID];
+    // prompt 累计 1000+200=1200，cached 累计仍为 300 → 命中率 300/1200=0.25
+    expect(rec?.cacheHitRatio).toBeCloseTo(0.25, 5);
+    expect(rec?.cacheHitPromptTokens).toBe(1200);
+  });
+
+  it('hydrate 设置 ratio 后，update 即使不带 promptTokens delta 也不破坏 ratio', () => {
+    const s = createSessionDashboardStore();
+    // 先 hydrate 设置一个非 null 的 ratio
+    s.dispatch({
+      type: 'hydrate',
+      sessionId: SID,
+      aggregate: {
+        promptTokens: 500,
+        completionTokens: 100,
+        cachedTokens: 100,
+        totalCostUsd: 0.01,
+        recordCount: 1,
+        lastModel: null,
+        lastPromptTokens: 500,
+      },
+      cacheHit: { promptTokens: 500, cachedTokens: 100, hitRatio: 0.2, recordCount: 1 },
+      windowTokens: null,
+    });
+    expect(s.getState().bySession[SID]?.cacheHitRatio).toBeCloseTo(0.2, 5);
+    // update 累加 promptTokens=0（极特殊场景）：nextPromptTokens=500>0，依然能算
+    s.dispatch({
+      type: 'update',
+      delta: { sessionId: SID, completionTokens: 0 },
+    });
+    expect(s.getState().bySession[SID]?.cacheHitRatio).toBeCloseTo(0.2, 5);
+  });
+});
+
 // §C-rightpane-context-correct：lastPromptTokens 是"覆盖"而非"累加"
 //   单一测试覆盖完整行为：hydrate + 多次 run.completed update
 //   验证：lastPromptTokens 是"最近一次 LLM 调的 prompt 长度"，不是 sum

@@ -76,6 +76,8 @@ const IPC_WHITELIST = Object.freeze([
   'shanhai.memorySettings.archiveStale',
   'shanhai.memorySettings.list',
   'shanhai.memorySettings.setInjection',
+  'shanhai.memorySettings.purgeAll',
+
 
 
   // §P2-AUTO — 自动同步补齐：以下通道在 contracts IPC_WHITELIST 已声明，但 preload 旧版漏注册

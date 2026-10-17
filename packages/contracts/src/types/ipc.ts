@@ -112,6 +112,8 @@ export type IpcChannel =
   | 'shanhai.memorySettings.list'
   | 'shanhai.memorySettings.setInjection'
   | 'shanhai.memorySettings.archiveStale'
+  // v1.91+ / §Settings-redesign：清空全部记忆（hard delete，not 归档）。
+  | 'shanhai.memorySettings.purgeAll'
   | 'shanhai.artifact.read'
   | 'shanhai.tool.invoke'
   | 'shanhai.task.list'
@@ -694,6 +696,7 @@ export const IPC_WHITELIST: readonly IpcChannel[] = [
   'shanhai.memorySettings.list',
   'shanhai.memorySettings.setInjection',
   'shanhai.memorySettings.archiveStale',
+  'shanhai.memorySettings.purgeAll',
   'shanhai.artifact.read',
   'shanhai.tool.invoke',
   'shanhai.task.list',
@@ -774,6 +777,7 @@ export const IPC_ROUTER_SKIPLIST: readonly IpcChannel[] = [
   'shanhai.memorySettings.list',
   'shanhai.memorySettings.setInjection',
   'shanhai.memorySettings.archiveStale',
+  'shanhai.memorySettings.purgeAll',
 ];
 
 // ───── §19 M5-17 / ADR-0051 Trace 浏览器 IPC envelope ─────────────────────

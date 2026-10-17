@@ -846,8 +846,9 @@
 }
 
 .input-box-corner-br {
-  bottom: 2px;
-  right: 2px;
+  /* 让出右下"御"印章的浮层位置，避免 corner 与按钮重叠 */
+  bottom: 8px;
+  right: 8px;
   border-width: 0 1px 1px 0;
   border-bottom-right-radius: var(--zh-r-3);
 }
@@ -873,12 +874,29 @@
   font-size: 14px;
   line-height: 1.7;
   padding: 12px 14px;
+  /* 右下角让位给 .input-actions 浮层：
+     - right：保证「御」印章 + 余量不压字
+     - bottom：保证 hint + 按钮行不被覆盖
+     视图本身的 textarea 高度被用户手动 resize 控制，padding-bottom
+     只是缩小可视"书写区"，并不影响 min/max-height 范围。              */
+  padding-right: 64px;
+  padding-bottom: 48px;
   background: transparent;
   border: none;
   border-radius: var(--zh-r-2);
   color: var(--zh-ink);
   outline: none;
   box-shadow: none;
+}
+
+/* 单行模式 hint 默认隐藏（CSS 控制，避免 JS 切多状态） */
+.input-box:not([data-multiline="true"]) .input-hint {
+  display: none;
+}
+.input-box:not([data-multiline="true"]) textarea {
+  /* 单行只剩右下角"御"印章，纵向 padding 可以稍微收一点 */
+  padding-right: 60px;
+  padding-bottom: 14px;
 }
 
 .input-box textarea::placeholder {
@@ -924,21 +942,39 @@
 }
 
 .input-actions {
+  /* 右下角浮层：相对 input-box-frame（relative） */
+  position: absolute;
+  right: 10px;
+  bottom: 8px;
+  z-index: 2;
   display: flex;
-  justify-content: space-between;
+  justify-content: flex-end; /* hint 与 buttons 都在右下贴齐 */
   align-items: center;
   gap: 10px;
+  max-width: calc(100% - 20px);
+  pointer-events: none; /* 容器不挡 textarea 焦点 */
+}
+.input-actions > * {
+  pointer-events: auto; /* 让按钮 / hint 自身可点 */
 }
 
-/* 快捷键 hint */
+/* 快捷键 hint：浮在输入框内右下，"小药丸"风格 */
 .input-hint {
-  display: flex;
+  display: inline-flex;
   align-items: center;
   gap: 6px;
+  padding: 4px 10px;
   font-size: 11px;
-  color: var(--zh-ink-mute);
+  color: var(--zh-ink-soft);
   font-family: var(--zh-font-mono);
   letter-spacing: 0.04em;
+  /* 玻璃药丸：深底半透 + 铜金细描边 */
+  background: rgba(15, 12, 8, 0.55);
+  border: 1px solid rgba(176, 138, 85, 0.18);
+  border-radius: 999px;
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.35);
 }
 
 .input-hint kbd {
@@ -946,13 +982,17 @@
   padding: 1px 6px;
   font-family: var(--zh-font-mono);
   font-size: 10px;
-  background: var(--zh-bg-raised);
-  border: 1px solid var(--zh-ink-dim);
+  font-weight: 500;
+  background: rgba(255, 220, 200, 0.08);
+  border: 1px solid rgba(255, 200, 170, 0.4);
   border-radius: 3px;
-  color: var(--zh-ink-soft);
-  box-shadow: inset 0 -1px 0 rgba(0, 0, 0, 0.3);
+  color: #fff5e8;
+  box-shadow:
+    inset 0 -1px 0 rgba(0, 0, 0, 0.4),
+    0 0 6px rgba(226, 59, 43, 0.18);
 }
 
+/* 分隔小点 */
 .input-hint-sep {
   opacity: 0.4;
 }
@@ -1009,9 +1049,10 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 30px;
-  height: 30px;
-  font-size: 13px;
+  /* 放大：30 → 36 px，让"御"印章更显眼 */
+  width: 36px;
+  height: 36px;
+  font-size: 14px;
   font-weight: 600;
   letter-spacing: 0;
   color: #fff5e8;
@@ -1024,24 +1065,35 @@
   border: 1px solid var(--zh-vermilion-deep);
   border-radius: 3px;
   box-shadow:
-    0 0 0 1px rgba(176, 138, 85, 0.4),
-    0 3px 10px rgba(226, 59, 43, 0.32),
-    inset 0 1px 0 rgba(255, 220, 200, 0.3);
+    0 0 0 1px rgba(176, 138, 85, 0.45),
+    0 4px 14px rgba(226, 59, 43, 0.42),
+    inset 0 1px 0 rgba(255, 220, 200, 0.35);
   text-shadow: 0 1px 0 rgba(0, 0, 0, 0.35);
   transform: rotate(-3deg);
-  transition: transform var(--zh-motion-fast) var(--zh-ease-seal);
+  transition: transform var(--zh-motion-fast) var(--zh-ease-seal),
+    box-shadow var(--zh-motion-medium) var(--zh-ease);
 }
 
 .zh-seal-button:hover:not(:disabled) .zh-seal-button-mark {
   transform: rotate(0deg) scale(1.05);
   box-shadow:
-    0 0 0 1px rgba(255, 200, 170, 0.6),
+    0 0 0 1px rgba(255, 200, 170, 0.7),
     0 5px 16px rgba(226, 59, 43, 0.5),
     inset 0 1px 0 rgba(255, 220, 200, 0.4);
 }
 
 .zh-seal-button:active:not(:disabled) .zh-seal-button-mark {
   transform: rotate(0deg) scale(0.96);
+}
+
+/* 输入框聚焦时，让"御"印章同步发光：呼应 frame 的朱砂环 */
+.input-box-frame:focus-within .zh-seal-button:not(:disabled) .zh-seal-button-mark {
+  transform: rotate(0deg) scale(1.06);
+  box-shadow:
+    0 0 0 1px rgba(255, 200, 170, 0.85),
+    0 0 22px rgba(226, 59, 43, 0.6),
+    0 4px 14px rgba(226, 59, 43, 0.4),
+    inset 0 1px 0 rgba(255, 220, 200, 0.45);
 }
 
 .zh-seal-button:disabled .zh-seal-button-mark {
@@ -1089,9 +1141,10 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 30px;
-  height: 30px;
-  font-size: 13px;
+  /* 与"御"印章等大，让右上角两种状态视觉一致 */
+  width: 36px;
+  height: 36px;
+  font-size: 14px;
   font-weight: 600;
   color: #fff5e8;
   background: linear-gradient(180deg, var(--zh-ink-soft), #6e695b);

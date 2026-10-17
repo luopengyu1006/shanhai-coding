@@ -67,10 +67,10 @@ export const runCommandTool: Tool<RunCommandInput, RunCommandOutput> = {
     name: 'run_command',
     title: 'Run Command',
     description:
-      '执行 shell 命令。同步模式下输出超过 32 KiB 会截断并写入 artifact store（若 runtime 已装配）；非同步模式返回 processId 用于后续 ps / terminal_send。',
-    whenToUse: '需要执行测试、构建等 shell 命令时',
+      "Run a shell command. blocking=true (default) waits and returns stdout/stderr (truncated to 32 KiB, then externalized to an artifact with an artifact_read hint appended to stdout). blocking=false starts the process in background and returns processId (use OS tools like ps / taskkill to manage it, or use terminal_create instead for an inspectable session). For destructive commands or tier=execute without an allow rule, the user is asked to allow — call ask_user first to confirm intent.",
+    whenToUse: 'Run shell commands (tests, builds, linters, one-off scripts) when no dedicated tool fits (e.g. git_*, test_analyze, project_verify)',
     whenNotToUse:
-      '可被专用工具替代时（如 git_*、test_analyze）；需要持久化交互用 terminal_create',
+      'Persistent interactive sessions (REPL, dev server) → use terminal_create; multi-step or structured verification → use project_verify / test_analyze; read-only file content → use read_file / grep',
     permission: 'execute',
     stages: ['implement', 'verify'],
     tags: ['shell'],
@@ -92,7 +92,10 @@ export const runCommandTool: Tool<RunCommandInput, RunCommandOutput> = {
         },
         blocking: {
           type: 'boolean',
-          description: 'true 同步等待并返回输出；false 后台启动并返回 processId',
+          // B3a: 明确推荐"需要交互 / 后续 inspect 时改用 terminal_create"，
+          //   run_command(blocking=false) 留下的 processId 当前 backend 不能 inspect / kill。
+          description:
+            'true (default): wait and return stdout/stderr. false: start in background and return processId (use OS tools like ps / taskkill to manage it). For an inspectable / killable background process, prefer terminal_create over blocking=false.',
         },
       },
     },
@@ -108,14 +111,40 @@ export const runCommandTool: Tool<RunCommandInput, RunCommandOutput> = {
       },
     ],
     failureRecovery: [
-      {
-        errorCode: 'E_TOOL_EXECUTION',
-        nextAction: '若 "output truncated"：用 artifact_read 取回剩余输出',
-      },
+      // S3/A2/A4: 把每类错误码的恢复路径写齐 + 关联 suggestedTool
       {
         errorCode: 'E_TOOL_TIMEOUT',
-        nextAction: '提高 timeoutMs，或把命令改成 background（terminal_create）',
-        suggestedTool: 'terminal_create',
+        nextAction:
+          'Increase timeoutMs, or re-run with blocking=false to start the process in background and poll output separately',
+        suggestedTool: 'run_command',
+      },
+      {
+        errorCode: 'E_PERMISSION_DENIED',
+        nextAction:
+          'Command was denied by a permission rule. Use ask_user to ask the user to add an allow rule (specify the exact command pattern) or enable yolo for this workspace, then re-run',
+        suggestedTool: 'ask_user',
+      },
+      {
+        errorCode: 'E_PERMISSION_REQUIRED',
+        nextAction:
+          'Tool needs user confirmation (no allow rule / yolo). Use ask_user to ask the user how to proceed: allow once, add allow rule, or cancel',
+        suggestedTool: 'ask_user',
+      },
+      {
+        errorCode: 'E_TOOL_NOT_FOUND',
+        nextAction:
+          'A required runtime service is not provided. If you were trying a long-running interactive process, switch to run_command (synchronous) instead',
+        suggestedTool: 'run_command',
+      },
+      {
+        errorCode: 'E_TOOL_EXECUTION',
+        nextAction:
+          'Command exited with a non-zero status. If the command is destructive, narrow its scope. If output was truncated, use artifact_read with the artifactId from the previous truncated response',
+      },
+      {
+        errorCode: 'E_TOOL_VALIDATION',
+        nextAction:
+          'Fix input: command must be a non-empty shell string; cwd must be a path inside the workspace; timeoutMs must be in 1..600000',
       },
     ],
     conflictsWith: ['terminal_create'],
@@ -143,20 +172,25 @@ export const runCommandTool: Tool<RunCommandInput, RunCommandOutput> = {
     const cwd = input.cwd ?? ctx.workspaceRoot;
 
     if (!blocking) {
-      // 后台启动 — 不用假的 artifactId 糊弄（之前把 PID 当 artifactId）。
-      //   模型要知道「这是子进程 PID」而不是 artifact。
+      // S1: 后台启动 — 用独立的 processId 字段（不再用 'pid:xxx' 拼到 artifactId）。
+      //   之前把 PID 当 artifactId 会让 LLM 用 artifact_read 读它然后 E_TOOL_NOT_FOUND。
+      //   现在 processId 与 artifactId 类型上分得开，LLM 不可能互串。
+      //   后续 W4-B3 会把这里 delegate 到 terminal_create，让 processId 可被
+      //   terminal_status / terminal_kill 直接 inspect / kill。
       const child = spawn(input.command, { shell: true, cwd, detached: true, stdio: 'ignore' });
       return ok({
         exitCode: 0,
         stdout: '',
         stderr: '',
         durationMs: Date.now() - start,
-        ...(child.pid != null ? { artifactId: `pid:${child.pid}` } : {}),
+        ...(child.pid != null ? { processId: child.pid } : {}),
         meta: {
           truncated: false,
           ...(child.pid != null ? { totalItems: child.pid, returnedItems: child.pid } : {}),
           nextAction:
-            'Process started in background. Use terminal_create to interact, or OS tools to inspect/kill',
+            child.pid != null
+              ? `Process started in background with processId=${child.pid}. Use OS tools (ps / taskkill) to inspect or kill it. To get an inspectable terminal session instead, use terminal_create.`
+              : 'Process started in background (pid unavailable). Use terminal_create to manage the process interactively.',
         },
       });
     }

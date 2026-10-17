@@ -286,8 +286,16 @@ export interface RunCommandOutput {
   stderr: string;
   durationMs: number;
   /**
-   * blocking=false 时：是子进程 OS PID（供后续 ps / kill 使用）。
-   * stdout/stderr 截断时：是 artifact id，可通过 artifact_read 取回。
+   * S1: blocking=false 时返回子进程 OS PID，供后续 ps / kill 使用。
+   *   之前用 `artifactId?: 'pid:xxx'` 字符串拼，LLM 会误用 artifact_read 读它。
+   *   拆出独立 processId 字段后类型上不可能互串。
+   *   注意：当前 backend 不在 terminal registry 中挂载，pid 仅供 OS 命令查询；
+   *   后续 W4-B3 会把后台分支 delegate 到 terminal_create 复用 registry。
+   */
+  processId?: number;
+  /**
+   * stdout/stderr 截断外化时是 artifact id（可通过 artifact_read 取回）。
+   * 不会与 processId 同义同时出现。
    */
   artifactId?: string;
   meta: ToolOutputMeta;

@@ -27,6 +27,7 @@
 // ============================================================================
 
 import type { ReactNode } from 'react';
+import { createPortal } from 'react-dom';
 import { DashboardV2 } from '../../app/dashboard-v2.tsx';
 import { McpSettingsPanel } from '../../app/mcp-settings-panel.tsx';
 import { MemorySettingsPanel } from '../../app/memory-settings-panel.tsx';
@@ -68,13 +69,24 @@ export interface SettingsDialogProps {
 
 export function SettingsDialog(props: SettingsDialogProps): ReactNode {
   // 始终 mount，关闭时 display:none —— 保留四个 panel 的 IPC 订阅、状态、表单。
-  return (
+  //
+  // §Settings-portal：整个 dialog（包括 scrim / backdrop 按钮 / card）通过
+  //   React portal 挂到 document.body 下，逃离 .zh-app 的 stacking context。
+  //   关键原因：Chromium / Electron Blink 在 backdrop-filter 元素的祖先若是
+  //   position:fixed + z-index 创建的 stacking context（.zh-app z-index:1），
+  //   backdrop 合成层会被切断，剩下"只剩暗化、blur 不再出现"的视觉异常。
+  //   portal 之后 scrim 与 .zh-app 互为 body 的兄弟节点，backdrop-filter
+  //   才能跨过 .zh-app 命中背后的页面像素。SSR 阶段无 document，renderToStaticMarkup
+  //   看不到 portal 输出 —— 测试走 fallback 分支直接返回 dialogNode。
+  const portalRoot = typeof document !== 'undefined' ? document.body : null;
+  const dialogNode = (
     <div
       className="zh-settings-dialog"
       data-open={props.open}
       data-testid="zh-settings-dialog"
       aria-hidden={!props.open}
     >
+      <div className="zh-settings-scrim" aria-hidden="true" />
       <button
         type="button"
         className="zh-settings-backdrop"
@@ -192,6 +204,8 @@ export function SettingsDialog(props: SettingsDialogProps): ReactNode {
       </div>
     </div>
   );
+  if (!portalRoot) return dialogNode;
+  return createPortal(dialogNode, portalRoot);
 }
 
 /**
@@ -217,8 +231,6 @@ function UsagePane(props: {
     <div data-testid="zh-settings-usage-pane">
       <DashboardV2
         scope={d.scope}
-        byRole={d.byRole}
-        byModel={d.byModel}
         cacheHitSeries={d.cacheHitSeries}
         budgetStatus={d.budgetStatus}
         busy={d.busy}

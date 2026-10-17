@@ -182,6 +182,12 @@ export function scoreTaskCallSequence(opts: {
     };
   }
 
+  // B1: 当 opts.verifyResult=false 但任务有 lastResult 可用时，让 verify 自己看
+  //   lastResult 再判一次（约定调用是不是真跑通）。verify 签名已扩成 (tmpDir, lastResult?)。
+  //   注意：opts.verifyResult 是上游（LLM e2e runner）已经算好的 verify 回执；
+  //   这里**不重跑** verify，只在 verifyResult=false 但 last call 明确是 ok 时提示。
+  //   重跑 verify 是 e2e runner 的事，不在 scoreTaskCallSequence 职责内。
+
   // verify 失败但有结果：判断最后是不是被截断 / conflict 之类
   if (truncateCount >= cfg.truncationStrikes) {
     return {

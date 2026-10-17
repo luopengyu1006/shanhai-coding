@@ -18,6 +18,13 @@ export interface SelectCriteria {
   maxSchemaTokens: TokenCount;
   sessionAllowlist?: string[];
   yolo: boolean;
+  /**
+   * B2 (experimental): 当 true 时，select() 会额外生成一个 selectionGuide 字符串，
+   *   内容是本轮选中工具的 whenToUse / whenNotToUse / conflictsWith 摘要，
+   *   上游可拼进 system.session_dynamic 段供 LLM 看到。
+   *   默认 false —— 上游不显式开就维持原行为，避免无谓增长 message 长度。
+   */
+  emitSelectionGuide?: boolean;
 }
 
 export interface SelectionResult {
@@ -25,6 +32,12 @@ export interface SelectionResult {
   schemas: LlmToolSchema[];
   dropped: string[];
   tokens: TokenCount;
+  /**
+   * B2 (experimental): 工具选择指南。emitSelectionGuide=true 时生成。
+   *   格式：每工具一行 `name: whenToUse; not: whenNotToUse; conflicts: a,b`，
+   *   行数 ≤ 本轮选中工具数。
+   */
+  selectionGuide?: string;
 }
 
 export const CORE_TOOL_NAMES = [
@@ -150,11 +163,18 @@ export class ToolRegistry {
       .filter((t) => !selectedNames.has(t.manifest.name))
       .map((t) => t.manifest.name);
 
+    // B2 (experimental): 工具选择指南 — 仅在调用方显式开启时生成
+    let selectionGuide: string | undefined;
+    if (criteria.emitSelectionGuide === true) {
+      selectionGuide = composeSelectionGuide(selected);
+    }
+
     return {
       tools: selected,
       schemas: toselectedSchemas(selected),
       dropped,
       tokens,
+      ...(selectionGuide !== undefined ? { selectionGuide } : {}),
     };
   }
 
@@ -186,6 +206,29 @@ function toselectedSchemas(tools: Tool[]): LlmToolSchema[] {
 //   内部调用零迁移成本。
 export function toolsToLlmSchemas(tools: Tool[]): LlmToolSchema[] {
   return toselectedSchemas(tools);
+}
+
+/**
+ * B2 (experimental): 把本轮选中的工具清单翻译成"工具选择指南"字符串。
+ *   每行格式：`<name>: when=<whenToUse>; not=<whenNotToUse>; conflicts=<a,b>`
+ *   总长度上限 1800 字符（约 600 token），超出截断并加 `... (truncated)`。
+ *   只在调用方显式开 `emitSelectionGuide: true` 时被 select() 调用。
+ */
+function composeSelectionGuide(tools: readonly Tool[]): string {
+  const lines: string[] = ['Tool Selection Guide:'];
+  for (const t of tools) {
+    const m = t.manifest;
+    const parts: string[] = [];
+    parts.push(`when=${m.whenToUse}`);
+    if (m.whenNotToUse) parts.push(`not=${m.whenNotToUse}`);
+    if (m.conflictsWith && m.conflictsWith.length > 0) {
+      parts.push(`conflicts=${m.conflictsWith.join(',')}`);
+    }
+    lines.push(`- ${m.name}: ${parts.join('; ')}`);
+  }
+  let s = lines.join('\n');
+  if (s.length > 1800) s = `${s.slice(0, 1797)}... (truncated)`;
+  return s;
 }
 
 function scoreIntent(

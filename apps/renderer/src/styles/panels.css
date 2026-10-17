@@ -1330,17 +1330,37 @@
   border-left-color: var(--zh-vermilion);
 }
 
+/* §Settings-redesign：嵌入到 settings 时去掉顶上方的铜金亮线 + h2 头，
+   不让它在 settings 内二次刷出 "记忆 (N)" + 关闭按钮的浮窗感。 */
+.memory-panel--compact::before {
+  display: none;
+}
+
 /* ─── §7.8 / v1.87：记忆设置面板（开关 + 统计 + 列表） ─────── */
 .memory-settings {
   display: flex;
   flex-direction: column;
-  gap: 12px;
-  padding: 12px;
+  gap: 0;
+  padding: 8px 0;
 }
 .memory-settings-head h3 {
-  margin: 0;
+  margin: 0 0 4px;
   font-size: 14px;
   color: var(--zh-ink);
+}
+
+/* §Settings-redesign（v1.91+）：三个分区之间用虚线分隔，视觉上能从顶到底
+   自然分段：注入开关 → 数据概览 + 操作 → 条目列表。
+   section 之间 margin 由 gap 处理时再叠 padding-top 会乱，所以这里显式给虚线。 */
+.memory-settings-section {
+  padding: 12px 12px;
+}
+.memory-settings-section + .memory-settings-section {
+  border-top: 1px dashed var(--zh-line);
+}
+.memory-settings-section--list {
+  /* 列表区不需要上方 padding 太多，给它独立的呼吸空间 */
+  padding-top: 10px;
 }
 .memory-settings-toggle-row {
   border: 1px solid var(--zh-line);
@@ -1409,6 +1429,19 @@
   background: rgba(196, 65, 50, 0.08);
   border-radius: 4px;
 }
+/* §Settings-redesign：归档成功（>0）用弱警告色 + 提示性更高的色块，与"操作了但啥也没动"区分 */
+.memory-settings-hint--ok {
+  color: var(--zh-ok, #7ec27a);
+  background: rgba(126, 194, 122, 0.10);
+}
+
+.memory-settings-feedback {
+  margin-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
 .memory-settings-error {
   margin: 0;
   padding: 6px 10px;

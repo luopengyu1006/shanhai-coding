@@ -51,6 +51,7 @@ import type {
   Session,
   SessionId,
   SnapshotConfig,
+  ToolManifest,
   Tracer,
   VectorBackend,
   VectorIndexSpec,
@@ -98,6 +99,8 @@ import {
   clearReadTracker,
   createRipgrepSearchService,
   createSemanticSearchService,
+  // ADR-0085 / P1-4：precondition-gate 需要 read-tracker 视图
+  getReadTracker,
 } from '@shanhai/tools-builtin';
 import {
   type AssembleContextFn,
@@ -272,7 +275,13 @@ export interface RuntimeBootstrapOptions {
   // M5-记忆注入开关（v1.87）：默认关。开启时 recallMemoryBlock 才会产出非空 block。
   //   desktop 主进程读 ~/.shanhai/config.json 的 memory.injectionEnabled；
   //   未注入时回退到环境变量 SHANHAI_MEMORY_INJECTION；都没有则 false。
-  memoryInjectionEnabled?: boolean;
+  //
+  // v1.92+：改成「getter 形式」让运行时热生效。options 接受两种形态：
+  //   * boolean：旧 API，自动包成 `() => boolean` 闭包（CLI / 测试不动）
+  //   * () => boolean：每次 assembleContext 都现取最新值（desktop 用可变变量驱动）
+  // 运行时切值后，**下一个 run 的下一条 LLM 调用**即按新开关走；
+  // 当前正在跑的 run 沿用旧值（中途切上下文会让 LLM 困惑）。
+  memoryInjectionEnabled?: boolean | (() => boolean);
   providers?: {
     chat(req: {
       role: string;
@@ -355,6 +364,10 @@ export interface RuntimeBootstrapOptions {
   //   - 缺省 = undefined → 不检查（向后兼容，CLI 显式声明才会触发）
   embeddingBackendKind?: 'api' | 'local-onnx' | 'mock';
   embeddingConsentChecker?: (dataDir: string) => Promise<boolean>;
+  // ADR-0085 / P1-4：precondition-gate 开关。
+  //   缺省 = { disabled: false }（开启：阻断重复 read / 同 args 失败重试）
+  //   disabled = true 时 gate 整体放行（保留旧行为）
+  preconditionGate?: { disabled?: boolean };
 }
 
 // §12.4 / §19 M5-07：session_lock TTL（heartbeat_at 早于 now-TTL 即视为崩溃遗留）
@@ -537,6 +550,16 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
     recovery: 'auto',
     // §19 M5-?：tool-call logger —— 失败时落 <dataDir>/tool-calls.log
     toolCallLogger,
+    // ADR-0085 / P1-4：precondition-gate 注入到 Orchestrator。
+    //   - 复用 writeFileReadTracker（已 import）+ loopGuard observation buffer
+    //   - 通过 duck-type 注入；Orchestrator 不依赖 precondition-gate 模块本身
+    //   - disabled 走 opts.preconditionGate?.disabled；缺省 false（开启）
+    preconditionGate: buildPreconditionGate({
+      getReadTracker,
+      // 失败列表：loopGuard 暴露的方法见 loop-guard.ts；这里以轻量接口闭包形式注入
+      getRecentFailures: () => loopGuard.getRecentFailures(),
+      disabled: opts.preconditionGate?.disabled ?? false,
+    }),
     // A-1 / ADR-0022：把 ctx.services.retrieval 注入；A-2 / ADR-0023 加 semantic；
     //   后续（A-3）会再扩 working / memory / guard 等面的类型。
     services: {
@@ -586,6 +609,10 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
       ...(opts.userId !== undefined ? { recallUserId: opts.userId } : {}),
       ...(opts.skillClassifier ? { skillClassifier: opts.skillClassifier } : {}),
       ...(opts.skillClassifierConfig ? { skillClassifierConfig: opts.skillClassifierConfig } : {}),
+      // v1.92+：开关 getter（desktop 用可变变量；CLI/测试传 boolean 也能跑）
+      ...(opts.memoryInjectionEnabled !== undefined
+        ? { getMemoryInjectionEnabled: coerceToGetter(opts.memoryInjectionEnabled) }
+        : {}),
     }),
     // J-1 / ADR-0033 · L1.4：把 StageDetector + LoopGuard 实例注入 Orchestrator
     //   让 buildDefaultPromptInput 也能取 stage / nudges（与 assembleContext 双源）
@@ -1448,7 +1475,11 @@ function buildAssembleContext(opts: {
   // M5-记忆注入开关（v1.87）：默认关。开启后 recallMemoryBlock 才会产出非空 block。
   //   desktop 主进程读 ~/.shanhai/config.json 的 memory.injectionEnabled；
   //   未注入时回退到环境变量 SHANHAI_MEMORY_INJECTION；都没有则 false。
-  memoryInjectionEnabled?: boolean;
+  //
+  // v1.92+：改成「getter 形式」让运行时热生效。`getMemoryInjectionEnabled`
+  //   是 () => boolean；每次 assembleContext 都会再调用一次读取最新值。
+  //   旧 boolean 值由 bootstrapRuntime 入口 coerce 成 getter（coerceToGetter）。
+  getMemoryInjectionEnabled?: () => boolean;
 }): AssembleContextFn {
   // 形参 opts 解构后函数体内直接用（去掉真未用 field）
   const {
@@ -1462,7 +1493,7 @@ function buildAssembleContext(opts: {
     recallUserId,
     skillClassifier,
     skillClassifierConfig,
-    memoryInjectionEnabled,
+    getMemoryInjectionEnabled,
   } = opts;
   return async (input, _session) => {
     // _session 留给 Orchestrator.assembleLlmRequest 调用契约（biome `_` 前缀豁免）
@@ -1488,14 +1519,14 @@ function buildAssembleContext(opts: {
     // M5-记忆开关：默认关闭。开启后，记忆会注入到 LLM system prompt 的尾部。
     //   - 关闭时：memories.renderedBlock 返回空串，模型看不到任何长期记忆；
     //     但 reflect 仍会写库（v1.87 起只写高质量、且仅源自 user 消息）。
-    //   - 读取顺序：opts.memoryInjectionEnabled > process.env.SHANHAI_MEMORY_INJECTION > false。
+    //   - 读取顺序（每次都重读，hot-toggle）：
+    //     1) opts.getMemoryInjectionEnabled()  // desktop 主进程可变变量（v1.92+）
+    //     2) process.env.SHANHAI_MEMORY_INJECTION // CLI 兜底
+    //     3) false
     //   - 设 true/'1'/'on' 视为开；其他（含未设）视为关。
-    const memoryInjectionEnabled: boolean = (() => {
-      if (opts.memoryInjectionEnabled !== undefined) return opts.memoryInjectionEnabled;
-      const env = process.env['SHANHAI_MEMORY_INJECTION'];
-      if (env === undefined) return false;
-      return env === '1' || env.toLowerCase() === 'true' || env.toLowerCase() === 'on';
-    })();
+    const memoryInjectionEnabled: boolean = readMemoryInjectionEffective(
+      getMemoryInjectionEnabled,
+    );
 
     // M3-相关性打分：把 query 和 entry content 的关键词重合度量化 [0, 1]。
     //   与 §7.7 hybrid recall 的语义通道占位：M3-09 接向量通道前，先用 lex 通道 + Jaccard 兜底。
@@ -1572,10 +1603,37 @@ function buildAssembleContext(opts: {
         return '';
       }
     };
+
+    // ADR-0085 / P1-1：按当前 stage 选工具子集（替代之前的 toolRegistry.all()）。
+    //   - tools 段（system.capabilities + tools[]）只包含本阶段合理工具，减少 prompt 30-60%
+    //   - selectionGuide 让 LLM 知道「这些工具何时用 / 不该用 / 互斥」，
+    //     不再仅靠工具名相似度挑工具
+    //   - emitSelectionGuide: true → ToolRegistry 自动生成 usage 指南
+    //   - §0.1 hard rule 10：select() 抛错降级为「全部工具 + 无 guide」
+    let tools: ToolManifest[] = [];
+    let selectionGuide = '';
+    try {
+      const selection = toolRegistry.select({
+        stage: stageDetector.getCurrentStage(),
+        permissions: ['read', 'write', 'execute'],
+        enabledCapabilities: [],
+        maxSchemaTokens: 6000,
+        yolo: false,
+        emitSelectionGuide: true,
+      });
+      tools = selection.tools.map((t) => t.manifest);
+      selectionGuide = selection.selectionGuide ?? '';
+    } catch {
+      // fallback：失败时不阻塞 run，按旧行为传所有工具
+      tools = toolRegistry.all().map((t) => t.manifest);
+    }
+
     return {
       session,
       now,
-      tools: toolRegistry.all().map((t) => t.manifest),
+      tools,
+      // ADR-0085 / P1-1：selectionGuide 注入到 PromptBuilder（system.tool_selection_guide 段）
+      ...(selectionGuide.length > 0 ? { selectionGuide } : {}),
       // L1.3 memories 段：memoryService.recall(last user prompt[:200]) 返 renderedBlock
       memories: { renderedBlock: await recallMemoryBlock() },
       // L1.1 projectKnowledge loader 已实装（AGENTS.md + .shanhai/rules/*.md + package.json）
@@ -1619,6 +1677,30 @@ function buildAssembleContext(opts: {
   };
 }
 
+// v1.92+：开关读取 helper（hot-toggle）
+//   - desktop 主进程传可变变量驱动 → 每次 assembleContext 都现取最新值
+//   - 没传 getter → 回退到环境变量 SHANHAI_MEMORY_INJECTION
+//   - 都没有 → false
+//   §15.5 / §3.2：纯函数，无 IO、可放心在 recall 热路径里反复调
+function readMemoryInjectionEffective(getter: (() => boolean) | undefined): boolean {
+  if (getter) {
+    try {
+      return Boolean(getter());
+    } catch {
+      return false;
+    }
+  }
+  const env = process.env['SHANHAI_MEMORY_INJECTION'];
+  if (env === undefined) return false;
+  return env === '1' || env.toLowerCase() === 'true' || env.toLowerCase() === 'on';
+}
+
+// v1.92+：bootstrapRuntime 入口的向后兼容 helper。
+//   旧 boolean 值自动包成 getter（CLI / 测试零修改）；新 getter 原样透传。
+function coerceToGetter(v: boolean | (() => boolean)): () => boolean {
+  return typeof v === 'function' ? v : () => v;
+}
+
 function makeStubSessionFromInput(sessionId: SessionId, workspaceRoot: string): Session {
   const now = new Date().toISOString();
   return {
@@ -1647,4 +1729,84 @@ function makeStubSessionFromInput(sessionId: SessionId, workspaceRoot: string): 
     totals: { ...EMPTY_RUN_USAGE, byRole: {} as never },
     tags: [],
   };
+}
+
+// ADR-0085 / P1-4：runtime adapter —— 把 precondition-gate 包成 orchestrator 期望的
+//   duck-type（check(sessionId, runId, toolName, args)）。
+//   不直接 import precondition-gate.ts（避免 kernel 强依赖），
+//   而是通过传入闭包把 read-tracker / failures 注入。
+interface PreconditionGateAdapter {
+  check(input: {
+    sessionId: import('@shanhai/contracts').SessionId;
+    runId: import('@shanhai/contracts').RunId;
+    toolName: string;
+    args: unknown;
+  }): { allowed: true } | { allowed: false; hint: string };
+}
+
+function buildPreconditionGate(deps: {
+  getReadTracker: () => Map<string, { hashes: Map<string, string> }>;
+  getRecentFailures: () => ReadonlyArray<{
+    name: string;
+    argsHash: string;
+    toolErrorCode?: string;
+  }>;
+  disabled: boolean;
+}): PreconditionGateAdapter {
+  return {
+    check(input) {
+      if (deps.disabled) return { allowed: true };
+      const path = extractPathFromArgs(input.args);
+      const readTracker = deps.getReadTracker();
+
+      // 规则 1：duplicate_read（同一 path 在本 session 已 read_file 成功）
+      if (
+        (input.toolName === 'read_file' || input.toolName === 'file_info') &&
+        path
+      ) {
+        const sessionEntry = readTracker.get(input.sessionId);
+        if (sessionEntry?.hashes.has(path)) {
+          return {
+            allowed: false,
+            hint: `[precondition gate] 你已经在本会话读过文件 "${path}"。` +
+              `若需要查看新内容请先确认文件未变更；若只是查同一份内容，请使用本地缓存或 grep 搜索特定片段。`,
+          };
+        }
+      }
+
+      // 规则 2：recent_failure（同 name + argsHash 在本 run 已失败）
+      const argsHash = hashArgsQuick(input.args);
+      const failures = deps.getRecentFailures();
+      if (failures.length > 0) {
+        const dup = failures.find((f) => f.name === input.toolName && f.argsHash === argsHash);
+        if (dup) {
+          return {
+            allowed: false,
+            hint: `[precondition gate] 这个工具调用 (${input.toolName}) 本 run 内已失败一次（${dup.toolErrorCode ?? 'unknown'}）。` +
+              `请先换一个调用方式（不同 args 或不同工具），不要盲调同一个调用。`,
+          };
+        }
+      }
+
+      return { allowed: true };
+    },
+  };
+}
+
+function extractPathFromArgs(args: unknown): string | null {
+  if (!args || typeof args !== 'object') return null;
+  const a = args as Record<string, unknown>;
+  for (const key of ['path', 'file_path', 'target']) {
+    const v = a[key];
+    if (typeof v === 'string') return v;
+  }
+  return null;
+}
+
+function hashArgsQuick(args: unknown): string {
+  try {
+    return String(args).length.toString(36) + ':' + (typeof args === 'string' ? 's' : 'o');
+  } catch {
+    return 'invalid';
+  }
 }

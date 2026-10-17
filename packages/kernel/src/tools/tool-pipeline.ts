@@ -71,6 +71,13 @@ export interface PipelineOutput {
     nextAction?: string;
     suggestedTool?: string;
     details?: Record<string, unknown>;
+    /**
+     * S3: 给 LLM 看的拼装好的人类可读提示（用 toolError.nextAction + suggestedTool 拼），
+     *   上游 (orchestrator / renderer) 拼装 tool-result message 时优先用这个字段。
+     *   它是字符串不是结构体，LLM 在 message 文本里一定能看到，不再依赖 schema 嵌套字段。
+     *   长度预算 ≤ 200 字符（与 message 拼在一起不挤占过多 token）。
+     */
+    humanHint?: string;
   };
   artifactRef?: { artifactId: string; summary: string; preview: string; totalBytes: number };
   snapshotId?: string;
@@ -134,7 +141,10 @@ export class ToolPipeline {
 
     const artifactRef = await this.externalizeValue(input, value);
 
-    return this.successOutput(input, value, artifactRef, snapshotId, start);
+    // S2: 截断外化时把 hint 追加进 value.stdout/stderr 末尾，让 LLM 一定看见
+    const finalValue = this.maybeAppendExternalizationHint(value, artifactRef);
+
+    return this.successOutput(input, finalValue, artifactRef, snapshotId, start);
   }
 
   private async checkPermission(
@@ -224,6 +234,40 @@ export class ToolPipeline {
     return undefined;
   }
 
+  /**
+   * S2：截断外化时给 value.stdout/stderr（如果是 JSON 形态）追加可见 hint。
+   *
+   * 为什么在 pipeline 改、不在 tools-builtin 改：
+   *   1) 多个工具（run_command / terminal_read / read_file 大文件）共用同一段截断逻辑
+   *   2) tools-builtin 的 `meta.truncated + nextAction` 字段是结构化的，LLM 在 JSON
+   *      嵌套里常忽略；hint 落在 stdout 末尾，LLM 一定看见
+   *
+   * 安全边界：
+   *   - 只在 (a) value 是对象带 stdout 字段、(b) stdout 是字符串、(c) value.meta.truncated
+   *     为 true、(d) 已有 artifactRef（已外化）这 4 个条件**同时满足**时追加
+   *   - artifact store 里的内容**不**追加（artifactWriter 已经写完，回这里改不到）
+   *   - 提示文案是英文，避免与 LLM prompt 语言不一致
+   */
+  private maybeAppendExternalizationHint(value: unknown, artifactRef: PipelineOutput['artifactRef']): unknown {
+    if (!artifactRef) return value;
+    if (!value || typeof value !== 'object') return value;
+    const v = value as Record<string, unknown>;
+    const meta = v['meta'] as Record<string, unknown> | undefined;
+    if (!meta || meta['truncated'] !== true) return value;
+
+    const HINT = (artifactId: string) =>
+      `\n\n[output truncated; use artifact_read({"artifactId":"${artifactId}"}) to fetch the rest]`;
+
+    const out: Record<string, unknown> = { ...v };
+    if (typeof v['stdout'] === 'string') {
+      out['stdout'] = (v['stdout'] as string) + HINT(artifactRef.artifactId);
+    }
+    if (typeof v['stderr'] === 'string') {
+      out['stderr'] = (v['stderr'] as string) + HINT(artifactRef.artifactId);
+    }
+    return out;
+  }
+
   private successOutput(
     input: PipelineInput,
     value: unknown,
@@ -268,21 +312,29 @@ export class ToolPipeline {
     toolError?: ToolErrorPayload,
   ): PipelineOutput {
     const durationMs = Date.now() - start;
+    const errorBody = toolError
+      ? {
+          code,
+          message,
+          toolErrorCode: toolError.toolErrorCode,
+          retryable: toolError.retryable,
+          ...(toolError.nextAction !== undefined ? { nextAction: toolError.nextAction } : {}),
+          ...(toolError.suggestedTool !== undefined
+            ? { suggestedTool: toolError.suggestedTool }
+            : {}),
+          ...(toolError.details !== undefined ? { details: toolError.details } : {}),
+          // S3: 拼装 humanHint，LLM 在 tool-result message 文本里直接看到
+          humanHint: this.composeHumanHint(input.tool.manifest.name, code, toolError),
+        }
+      : {
+          code,
+          message,
+          // 即使没有 toolError，也给一个最小 hint（说明这是哪类错误）
+          humanHint: `[${input.tool.manifest.name}] ${code}: ${message}`,
+        };
     return {
       status,
-      error: toolError
-        ? {
-            code,
-            message,
-            toolErrorCode: toolError.toolErrorCode,
-            retryable: toolError.retryable,
-            ...(toolError.nextAction !== undefined ? { nextAction: toolError.nextAction } : {}),
-            ...(toolError.suggestedTool !== undefined
-              ? { suggestedTool: toolError.suggestedTool }
-              : {}),
-            ...(toolError.details !== undefined ? { details: toolError.details } : {}),
-          }
-        : { code, message },
+      error: errorBody,
       durationMs,
       record: {
         id: input.ctx.toolCallId,
@@ -299,6 +351,32 @@ export class ToolPipeline {
         completedAt: new Date().toISOString(),
       },
     };
+  }
+
+  /**
+   * S3: 把 ToolErrorPayload 翻译成给 LLM 看的几行可读提示。
+   *   格式：
+   *     [<toolName>] <code> retryable=<true|false>
+   *     Hint: <nextAction>
+   *     Suggested next tool: <suggestedTool>
+   *   长度上限 240 字符，避免污染 message token 预算。
+   */
+  private composeHumanHint(
+    toolName: string,
+    code: string,
+    toolError: ToolErrorPayload,
+  ): string {
+    const lines: string[] = [];
+    lines.push(`[${toolName}] ${code} retryable=${toolError.retryable === true ? 'true' : 'false'}`);
+    if (toolError.nextAction) {
+      lines.push(`Hint: ${toolError.nextAction}`);
+    }
+    if (toolError.suggestedTool) {
+      lines.push(`Suggested next tool: ${toolError.suggestedTool}`);
+    }
+    let s = lines.join('\n');
+    if (s.length > 240) s = `${s.slice(0, 237)}...`;
+    return s;
   }
 
   private abort(input: PipelineInput, start: number): PipelineOutput {

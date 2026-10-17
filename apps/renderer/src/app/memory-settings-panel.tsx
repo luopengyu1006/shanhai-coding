@@ -16,6 +16,7 @@ import { createWindowBridge, type ShanhaiApi } from '../ipc/bridge.ts';
 
 // ── IPC channel 集中常量（与 desktop 主进程 handler 一致）──
 const CH_LIST = 'shanhai.memorySettings.list' as const;
+const CH_PURGE_ALL = 'shanhai.memorySettings.purgeAll' as const;
 const CH_SET_INJECTION = 'shanhai.memorySettings.setInjection' as const;
 const CH_ARCHIVE_STALE = 'shanhai.memorySettings.archiveStale' as const;
 
@@ -48,8 +49,13 @@ export function MemorySettingsPanel({ visible }: MemorySettingsPanelProps): Reac
   const [tab, setTab] = useState<MemoryStatus | 'all'>('all');
   const [search, setSearch] = useState<string>('');
   const [layerFilter, setLayerFilter] = useState<MemoryLayer | 'all'>('all');
-  // 最近一次 archiveStale 的归档数（用户反馈）
-  const [archiveHint, setArchiveHint] = useState<string | null>(null);
+
+  // §Settings-redesign（v1.91+）：区分刷新 vs 清库存的忙碌态，让「清库存」
+  //   按钮反馈更明显 —— 点击后立刻看到 disabled + 文案变化（"清库存" → "归档中..."），
+  //   避免 IPC 太快用户以为没点中。
+  const [archiveBusy, setArchiveBusy] = useState<boolean>(false);
+  // 上次清库存的归档数；null = 还没操作过；非 null = 上次跑过（即便 0 也归过一遍）
+  const [lastArchive, setLastArchive] = useState<number | null>(null);
 
   const refresh = useCallback(async (): Promise<void> => {
     if (!api) return;
@@ -104,27 +110,31 @@ export function MemorySettingsPanel({ visible }: MemorySettingsPanelProps): Reac
     [api],
   );
 
+  // §Settings-redesign（v1.91+）：清空全部记忆 → 走 shanhai.memorySettings.purgeAll，
+  //   真的从 SQLite + markdown 双写里删掉所有非 rejected 条目，不是归档。
+  //   rename 留 onArchiveStale 这个名字为最小破坏；语义切到「硬删」。
   const onArchiveStale = useCallback(async (): Promise<void> => {
     if (!api) return;
-    setBusy(true);
+    setArchiveBusy(true);
     setError(null);
     try {
       const env = await api.invoke(
-        CH_ARCHIVE_STALE,
+        CH_PURGE_ALL,
         {},
-        `mem-arc-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        `mem-purge-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       );
       if (!env.ok) {
-        setError(env.error?.userMessage ?? '清库存失败');
+        setError(env.error?.userMessage ?? '清空失败');
         return;
       }
-      const out = env.result as { archived: number };
-      setArchiveHint(`已归档 ${out.archived} 条低质候选`);
+      const out = env.result as { removed: number };
+      // §Settings-redesign：无论删除多少都记录 lastArchive —— 0 也算一次操作
+      setLastArchive(out.removed);
       await refresh();
     } catch (e) {
       setError((e as Error).message);
     } finally {
-      setBusy(false);
+      setArchiveBusy(false);
     }
   }, [api, refresh]);
 
@@ -147,80 +157,95 @@ export function MemorySettingsPanel({ visible }: MemorySettingsPanelProps): Reac
         <h3>记忆 · Memory</h3>
       </header>
 
-      {/* 注入开关 */}
-      <div className="memory-settings-toggle-row" data-testid="zh-memory-toggle-row">
-        <label className="memory-settings-toggle">
-          <input
-            type="checkbox"
-            data-testid="zh-memory-injection-toggle"
-            checked={injectionEnabled}
-            disabled={busy}
-            onChange={(e) => void onToggleInjection(e.currentTarget.checked)}
-          />
-          <span className="memory-settings-toggle-label">
-            <strong>注入到 LLM system prompt</strong>
-            <small>
-              关闭时模型看不到任何长期记忆（默认）。开启后，与你当前问题相关的记忆（pinned 永远注入）会出现在 messages 尾部。
-            </small>
-          </span>
-        </label>
-      </div>
+      {/* ── 分区 1：注入开关（settings 控件） ─────────────── */}
+      <section className="memory-settings-section" aria-label="注入开关">
+        <div className="memory-settings-toggle-row" data-testid="zh-memory-toggle-row">
+          <label className="memory-settings-toggle">
+            <input
+              type="checkbox"
+              data-testid="zh-memory-injection-toggle"
+              checked={injectionEnabled}
+              disabled={busy}
+              onChange={(e) => void onToggleInjection(e.currentTarget.checked)}
+            />
+            <span className="memory-settings-toggle-label">
+              <strong>注入到 LLM system prompt</strong>
+              <small>
+                关闭时模型看不到任何长期记忆（默认）。开启后，与你当前问题相关的记忆（pinned 永远注入）会出现在 messages 尾部。
+              </small>
+            </span>
+          </label>
+        </div>
+      </section>
 
-      {/* 统计 */}
-      <div className="memory-settings-stats" data-testid="zh-memory-stats">
-        <span>置顶 <b>{counts.pinned}</b></span>
-        <span>生效 <b>{counts.active}</b></span>
-        <span>候选 <b>{counts.candidate}</b></span>
-        <span>归档 <b>{counts.archived}</b></span>
-        <span>拒绝 <b>{counts.rejected}</b></span>
-        <button
-          type="button"
-          data-testid="zh-memory-refresh"
-          onClick={() => void refresh()}
-          disabled={busy}
-        >
-          刷新
-        </button>
-        <button
-          type="button"
-          data-testid="zh-memory-archive-stale"
-          onClick={() => void onArchiveStale()}
-          disabled={busy}
-          title="把 hit_count=0 且内容 < 16 字符的候选一次性归档"
-        >
-          清库存
-        </button>
-      </div>
+      {/* ── 分区 2：数据概览 + 操作 ───────────────────── */}
+      <section className="memory-settings-section" aria-label="数据与操作">
+        <div className="memory-settings-stats" data-testid="zh-memory-stats">
+          <span>置顶 <b>{counts.pinned}</b></span>
+          <span>生效 <b>{counts.active}</b></span>
+          <span>候选 <b>{counts.candidate}</b></span>
+          <span>归档 <b>{counts.archived}</b></span>
+          <span>拒绝 <b>{counts.rejected}</b></span>
+          <button
+            type="button"
+            data-testid="zh-memory-refresh"
+            onClick={() => void refresh()}
+            disabled={busy || archiveBusy}
+          >
+            刷新
+          </button>
+          {/* §Settings-redesign（v1.91+）：点击真的清空所有记忆（hard delete，不是归档）。
+                路径：UI → shanhai.memorySettings.purgeAll IPC → memoryService.purgeAll() →
+                对所有非 rejected 条目走 store.remove + markdown 双写同步删。 */}
+          <button
+            type="button"
+            data-testid="zh-memory-archive-stale"
+            onClick={() => void onArchiveStale()}
+            disabled={busy || archiveBusy}
+            title="硬删所有候选 / 生效 / 置顶 / 归档 的记忆条目（rejected 保留）；不可撤销，请确认"
+          >
+            {archiveBusy ? '清空中...' : '清空所有记忆'}
+          </button>
+        </div>
 
-      {archiveHint ? (
-        <p className="memory-settings-hint" data-testid="zh-memory-archive-hint">
-          {archiveHint}
-        </p>
-      ) : null}
-      {error ? (
-        <p className="memory-settings-error" data-testid="zh-memory-error" role="alert">
-          {error}
-        </p>
-      ) : null}
+        {/* 操作结果 —— 「上次清空删除 X 条」持续可见，区别于"刚操作但什么都没干"的歧义 */}
+        <div className="memory-settings-feedback">
+          {lastArchive !== null ? (
+            <p
+              className={lastArchive > 0 ? 'memory-settings-hint memory-settings-hint--ok' : 'memory-settings-hint'}
+              data-testid="zh-memory-archive-hint"
+            >
+              上次清空：硬删 <b>{lastArchive}</b> 条记忆（rejected 已保留）
+            </p>
+          ) : null}
+          {error ? (
+            <p className="memory-settings-error" data-testid="zh-memory-error" role="alert">
+              {error}
+            </p>
+          ) : null}
+        </div>
+      </section>
 
-      {/* 列表：复用 MemoryPanel（read-only 模式：行内 promote/reject/archive/pin/remove 暂未接 IPC，
-          本期只展示 + 刷新 + 清库存；行内操作后续 PR 补。by design：现阶段 list IPC 只读） */}
-      <MemoryPanel
-        visible
-        entries={entries}
-        tab={tab}
-        search={search}
-        layerFilter={layerFilter}
-        onTabChange={setTab}
-        onSearchChange={setSearch}
-        onLayerFilterChange={setLayerFilter}
-        onPromote={() => undefined}
-        onReject={() => undefined}
-        onArchive={() => undefined}
-        onPin={() => undefined}
-        onRemove={() => undefined}
-        onClose={() => undefined}
-      />
+      {/* ── 分区 3：记忆条目列表（compact 嵌入，去掉外层 header 与行内按钮） ─ */}
+      <section className="memory-settings-section memory-settings-section--list" aria-label="条目列表">
+        <MemoryPanel
+          visible
+          compact
+          entries={entries}
+          tab={tab}
+          search={search}
+          layerFilter={layerFilter}
+          onTabChange={setTab}
+          onSearchChange={setSearch}
+          onLayerFilterChange={setLayerFilter}
+          onPromote={() => undefined}
+          onReject={() => undefined}
+          onArchive={() => undefined}
+          onPin={() => undefined}
+          onRemove={() => undefined}
+          onClose={() => undefined}
+        />
+      </section>
     </section>
   );
 }

@@ -393,18 +393,27 @@ describe('Orchestrator multi-turn LLM-tool message log (J-2 / ADR-0033 L2.1 / L2
     // 期望 chat 被调 2 次（轮 1 + 轮 2）
     expect(recordHistory.length).toBeGreaterThanOrEqual(2);
 
-    // 第 2 次 chat 收到 messages 末尾必须是 role:'tool' + toolCallId='call_r1'
+    // 第 2 次 chat 的 history 段必须包含 role:'tool' + toolCallId='call_r1'。
+    //   ADR-0085 对齐后，tool_selection_guide / workflow 两个易变 system 段
+    //   被排到 history 之后，因此 tool 消息不再必然是 messages 的最后一条。
     const secondCallMessages = recordHistory[1] as Array<{
       role: string;
       toolCallId?: string;
       toolCalls?: unknown[];
     }>;
-    const last = secondCallMessages[secondCallMessages.length - 1];
-    expect(last).toBeDefined();
+    const toolIndexes = secondCallMessages
+      .map((m, i) => (m.role === 'tool' ? i : -1))
+      .filter((i) => i >= 0);
+    expect(toolIndexes.length).toBeGreaterThan(0);
+    const lastToolIndex = toolIndexes[toolIndexes.length - 1] as number;
+    const lastTool = secondCallMessages[lastToolIndex];
+    expect(lastTool).toBeDefined();
     // biome-ignore lint/style/noNonNullAssertion: 测试断言，前一行已 toBeDefined 守门
-    expect(last!.role).toBe('tool');
-    // biome-ignore lint/style/noNonNullAssertion: 测试断言，前一行已 toBeDefined 守门
-    expect(last!.toolCallId).toBe('call_r1');
+    expect(lastTool!.toolCallId).toBe('call_r1');
+    // tool 之后只允许出现易变 system 段，不得混入 user / assistant
+    for (const m of secondCallMessages.slice(lastToolIndex + 1)) {
+      expect(m.role).toBe('system');
+    }
 
     // 在 role:'tool' 之前必须有 assistant(tool_calls) 消息
     const assistant = secondCallMessages.find(
@@ -1039,13 +1048,20 @@ describe('Orchestrator cacheControl (J-4 / ADR-0033 L2.7)', () => {
       snapshot: makeNoopSnapshot(),
       chat: (req) => {
         // §Cache Prefix 改造：稳定 system 段 = messages 中 role='system' 且
-        // 不是 system.session_dynamic 的消息。dynamic 段以 '# 会话状态' 开头标识。
-        const stableSystemCount = req.messages.filter(
-          (m) =>
-            m.role === 'system' &&
-            typeof m.content === 'string' &&
-            !m.content.includes('# 会话状态'),
-        ).length;
+        // 不属于任何「易变段」。识别规则必须与 orchestrator 的
+        // CACHE_PREFIX_EXCLUDED 一致：
+        //   * dynamic 段以 '# 会话状态' 开头
+        //   * workflow 段以 '# 工作流' 开头
+        //   * selection guide 段以 'Tool Selection Guide:' 开头
+        //   * memory 段以 '# 长期记忆' / '<memory>' 开头（开关关时为空串，不注入）
+        // 注意：不做 content.length > 0 过滤 —— orchestrator 的
+        // CACHE_PREFIX_EXCLUDED 只看 section name，空段同样计入 stableSystemCount。
+        const UNSTABLE_MARKERS = ['# 会话状态', '# 工作流', 'Tool Selection Guide:', '# 长期记忆', '<memory>'];
+        const isStableSystem = (m: (typeof req.messages)[number]): boolean =>
+          m.role === 'system' &&
+          typeof m.content === 'string' &&
+          !UNSTABLE_MARKERS.some((marker) => (m.content as string).includes(marker));
+        const stableSystemCount = req.messages.filter(isStableSystem).length;
         const last = req.messages[req.messages.length - 1];
         captured = {
           ...(req.cacheControl ? { breakpoints: req.cacheControl.breakpoints } : {}),
