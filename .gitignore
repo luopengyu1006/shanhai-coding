@@ -20,6 +20,9 @@ sandbox/
 /tmp-*
 /*.txt
 /*.log
+# commit-msg hook 临时文件（FQ-0068 顺手补：避免再次入版本控制）
+/.commit-msg-hygiene.tmp
+/.commit-msg
 
 logs/
 *.log

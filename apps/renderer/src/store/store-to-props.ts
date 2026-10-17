@@ -28,6 +28,7 @@ import type { DashboardV2State } from './dashboard-v2-store.ts';
 import type { McpState } from './mcp-store.ts';
 import type { PermissionState } from './permission-store.ts';
 import type { SessionState, StoreDashboard, StoreMessage } from './session-store.ts';
+import { selectRunningSessionIds } from './session-store.ts';
 import type { SkillsState } from './skills-store.ts';
 import type { TaskState } from './task-store.ts';
 import type { TraceState } from './trace-store.ts';
@@ -101,6 +102,8 @@ function mergeSessionStore(merged: AppProps, sessionStore: SessionState): AppPro
     // tools 现在装在 runsBySession[].toolCalls 里；外层 AppProps.tools 留空避免双渲染
     tools: [],
     dashboard: projectDashboard(sessionStore.dashboard, merged.dashboard),
+    // docs/PLAN-multi-session-parallel P5：侧栏并行运行徽标——只派生 sid 集合
+    runningSessionIds: selectRunningSessionIds(sessionStore),
   };
 }
 

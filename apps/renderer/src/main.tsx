@@ -16,6 +16,7 @@ import type {
   McpToolView,
   McpTransport,
 } from './app/mcp-settings-panel.tsx';
+import { ModelSwitcher } from './app/model-switcher.tsx';
 import type { PermissionRuleView, PermissionScope } from './app/permission-rules.tsx';
 import type { SkillCatalogView, SkillsOriginFilter } from './app/skills-catalog.tsx';
 import type { ScheduledTaskView, TaskKind, TaskRunView } from './app/task-panel.tsx';
@@ -27,7 +28,6 @@ import {
 } from './components/chat/ChatMessage.tsx';
 import { SettingsDialog, type SettingsTab } from './components/overlays/SettingsDialog.tsx';
 import { TaskDrawer } from './components/overlays/TaskDrawer.tsx';
-import { ModelSwitcher } from './app/model-switcher.tsx';
 import { SessionList } from './components/session/SessionList.tsx';
 import { useDashboardPanelProps } from './hooks/panels/use-dashboard-panel-props.ts';
 import { useMcpSettingsPanelProps } from './hooks/panels/use-mcp-settings-panel-props.ts';
@@ -49,6 +49,9 @@ export interface AppProps {
   sessions: Array<{ id: string; title: string; updatedAt: string }>;
   activeSessionId: string | null;
   busy: boolean;
+  // docs/PLAN-multi-session-parallel P5：并行运行中 sessionId 集合（侧栏徽标 + tab 状态）；
+  //   由 store-to-props.mergeSessionStore 从 runsBySession.streaming 派生。
+  runningSessionIds?: readonly string[];
   // §11.2 / §19 M5-15 — YOLO 状态
   //   visible=true 时 YoloPanel 自动渲染；TTL 由 YoloPanelContainer 每 1s 刷新
   yolo: {
@@ -748,6 +751,7 @@ function ZhLeftSidebar(props: {
   onCreateSession(): void;
   onDeleteSession?: ((id: string) => void) | undefined;
   onClearAllSessions?: (() => void) | undefined;
+  runningSessionIds?: readonly string[];
 }): ReactNode {
   return (
     <aside className="zh-sidebar zh-sidebar--left">
@@ -802,6 +806,7 @@ function ZhLeftSidebar(props: {
           onCreate={props.onCreateSession}
           {...(props.onDeleteSession ? { onDelete: props.onDeleteSession } : {})}
           {...(props.onClearAllSessions ? { onClearAll: props.onClearAllSessions } : {})}
+          {...(props.runningSessionIds ? { runningIds: props.runningSessionIds } : {})}
         />
       </div>
     </aside>
@@ -887,8 +892,8 @@ function ZhCenterColumn(props: {
                 sessionId={props.activeSessionId}
                 running={props.busy}
                 runId={
-                  (props.runsBySession?.[props.activeSessionId ?? ''] ?? [])
-                    .slice(-1)[0]?.runId ?? null
+                  (props.runsBySession?.[props.activeSessionId ?? ''] ?? []).slice(-1)[0]?.runId ??
+                  null
                 }
                 {...(props.catalogVersion !== undefined
                   ? { catalogVersion: props.catalogVersion }
@@ -1256,6 +1261,7 @@ function AppLeftSidebar(props: AppProps): ReactNode {
       onCreateSession={props.onCreateSession}
       onDeleteSession={props.onDeleteSession}
       onClearAllSessions={props.onClearAllSessions}
+      {...(props.runningSessionIds ? { runningSessionIds: props.runningSessionIds } : {})}
     />
   );
 }

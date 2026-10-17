@@ -15,6 +15,9 @@ export function SessionListPreview(): ReactNode {
         activeSessionId="s2"
         onSelect={() => undefined}
         onCreate={() => undefined}
+        // docs/PLAN-multi-session-parallel P5：preview 让视觉截图含运行中徽标；
+        //   s1 正在生成 → 截图中能直接看到朱砂红圆点 + 呼吸光环。
+        runningIds={['s1']}
       />
     </div>
   );

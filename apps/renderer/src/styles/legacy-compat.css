@@ -108,6 +108,45 @@
   line-height: 1.2;
 }
 
+/* docs/PLAN-multi-session-parallel P5 — 并行运行中徽标。
+   朱砂小圆点 + 呼吸式外环（§30 ink-rune 系统下的「runeglow」动效）。
+   与 zh-loading-dot 同源（CSS 变量继承），无新依赖。 */
+.session-list .session-running-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 12px;
+  height: 12px;
+  margin-left: 6px;
+  vertical-align: middle;
+  flex-shrink: 0;
+  position: relative;
+}
+.session-list .session-running-dot {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--zh-accent, #c8443a);
+  box-shadow: 0 0 0 0 var(--zh-accent, #c8443a);
+  animation: zh-running-pulse 1.6s ease-out infinite;
+}
+@keyframes zh-running-pulse {
+  0% {
+    box-shadow: 0 0 0 0 var(--zh-accent, #c8443a);
+  }
+  70% {
+    box-shadow: 0 0 0 6px transparent;
+  }
+  100% {
+    box-shadow: 0 0 0 0 transparent;
+  }
+}
+.session-list li[data-running="true"] .title {
+  /* 运行中标题保持主色，不加粗也不变色（避免分散注意力；徽标已足够） */
+  font-style: normal;
+}
+
 /* §P2-D — 单条删除（垃圾桶图标，hover 卡片时显示） */
 .session-list .session-item-delete {
   position: absolute;

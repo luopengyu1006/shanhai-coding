@@ -9211,3 +9211,12 @@ vitest                               207 files / 3007 passed | 20 skipped | 2 to
 仓库状态：**可继续接 v1.90 业务卡**（§19 M4-12/13 浏览器视觉闭环 / §19 M6-03~16 打包发布 / §19 M5-09 Phase 2 fork session 候选 top-3）。
 
 详见 commit `633ab9a` + ADR-0074 (v1.82 落地) + [PROGRESS §93](file:///d:/Agent/deerflow-local-code/codeL/docs/PROGRESS.md)。
+2026-10-18T00:35:13.1133084+08:00 | P0 | kernel+desktop | done | 3 不变量保护测试全绿（I1/I4）
+2026-10-18T00:36:44.8315238+08:00 | P1 | desktop | done | subscribe/unsubscribe 与 pool slot 解耦；1030 测试全绿
+2026-10-18T00:37:40.1948590+08:00 | P2 | renderer | done | 切会话/新建不再退订；renderer 643 测试全绿
+2026-10-18T00:40:42.1951521+08:00 | P3 | renderer | done | lastSeqBySession + setLastSeq + history.load(fromSeq) 增量 catch-up；1676 测试全绿
+2026-10-18T00:42:33.5250043+08:00 | P4 | desktop | done | send 上下文优先从 main 侧 EventStore 装配；1677 测试全绿
+2026-10-18T00:43:11.0786645+08:00 | P5 | renderer | done | selectRunningSessionIds selector + 4 测试；UI 徽标视觉留后续 PR（SPEC §0.5 DoD 3 截图）
+2026-10-18T00:44:56.4011976+08:00 | P6 | desktop | done | SPEC §13/§19 同步：subscribe/unsubscribe 不再持 pool slot；verify 收尾
+2026-10-18T00:50:10.2516120+08:00 | P6 | desktop+renderer+contracts | done | 全量 verify：typecheck/typecheck/biome(PLAN-files)/boundaries/ci:guard 全绿；3069/3069 测试通过
+2026-10-18T01:41:10.4779301+08:00 | P5 | renderer | done | selectRunningSessionIds 接入 SessionList 徽标（朱砂红圆点 + 呼吸光环）；2 项新单测 + 1 个 preview snapshot 更新；3071/3071 测试全绿

@@ -6,6 +6,8 @@
 
 import { type ReactNode, useState } from 'react';
 
+const EMPTY_RUNNING_SET: ReadonlySet<string> = new Set();
+
 export interface SessionListProps {
   sessions: Array<{ id: string; title: string; updatedAt: string }>;
   activeSessionId: string | null;
@@ -15,6 +17,9 @@ export interface SessionListProps {
   onDelete?(id: string): void;
   /** §P2-D — 「清空所有」回调（不传则不显示「清空」按钮） */
   onClearAll?(): void;
+  /** docs/PLAN-multi-session-parallel P5：并行运行中 sessionId 集合；
+   *   渲染侧栏运行中徽标（朱砂小圆点 + 流动光环）。不传视为空集合。 */
+  runningIds?: readonly string[];
 }
 
 /**
@@ -65,9 +70,13 @@ export function SessionList({
   onCreate,
   onDelete,
   onClearAll,
+  runningIds,
 }: SessionListProps): ReactNode {
   /** 待确认删除的会话 id（null = 弹窗关闭） */
   const [pendingDeleteId, setPendingDeleteId] = useState<string | null>(null);
+  // docs/PLAN-multi-session-parallel P5：把数组转 Set 让 O(1) 查找，
+  //   避免大列表 N² 次线性扫描；与 reducer 自然去重的语义对齐（不依赖引用相等）。
+  const runningSet: ReadonlySet<string> = runningIds ? new Set(runningIds) : EMPTY_RUNNING_SET;
 
   const handleDeleteConfirm = (): void => {
     if (pendingDeleteId !== null && onDelete) {
@@ -108,56 +117,73 @@ export function SessionList({
         ) : null}
       </header>
       <ul>
-        {sessions.map((s) => (
-          <li
-            key={s.id}
-            data-active={activeSessionId === s.id ? 'true' : 'false'}
-            data-session-id={s.id}
-          >
-            <button
-              type="button"
-              className="session-item"
-              onClick={() => onSelect(s.id)}
-              title={`${s.title}${s.updatedAt ? ` · ${formatFullLocalDateTime(s.updatedAt)}` : ''}`}
+        {sessions.map((s) => {
+          const isRunning = runningSet.has(s.id);
+          return (
+            <li
+              key={s.id}
+              data-active={activeSessionId === s.id ? 'true' : 'false'}
+              data-running={isRunning ? 'true' : 'false'}
+              data-session-id={s.id}
             >
-              <span className="title">{s.title || '新会话'}</span>
-              <span className="updated">{formatSessionDate(s.updatedAt)}</span>
-            </button>
-            {onDelete ? (
               <button
                 type="button"
-                className="session-item-delete"
-                data-testid="session-item-delete"
-                aria-label={`删除会话 ${s.title || '新会话'}`}
-                title="删除此会话"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setPendingDeleteId(s.id);
-                }}
+                className="session-item"
+                onClick={() => onSelect(s.id)}
+                title={`${s.title}${s.updatedAt ? ` · ${formatFullLocalDateTime(s.updatedAt)}` : ''}${isRunning ? ' · 正在生成' : ''}`}
               >
-                {/* 垃圾桶 SVG 图标（lucide-style 描边款） */}
-                <svg
-                  className="session-item-delete-icon"
-                  width="16"
-                  height="16"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="1.8"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  aria-hidden="true"
-                >
-                  <path d="M3 6h18" />
-                  <path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
-                  <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" />
-                  <path d="M10 11v6M14 11v6" />
-                  <path d="M9 6V4.5A1.5 1.5 0 0 1 10.5 3h3A1.5 1.5 0 0 1 15 4.5V6" opacity="0.5" />
-                </svg>
+                <span className="title">{s.title || '新会话'}</span>
+                {isRunning ? (
+                  <span
+                    className="session-running-badge"
+                    data-testid="session-running-badge"
+                    role="img"
+                    aria-label="正在生成"
+                  >
+                    <span className="session-running-dot" />
+                  </span>
+                ) : null}
+                <span className="updated">{formatSessionDate(s.updatedAt)}</span>
               </button>
-            ) : null}
-          </li>
-        ))}
+              {onDelete ? (
+                <button
+                  type="button"
+                  className="session-item-delete"
+                  data-testid="session-item-delete"
+                  aria-label={`删除会话 ${s.title || '新会话'}`}
+                  title="删除此会话"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setPendingDeleteId(s.id);
+                  }}
+                >
+                  {/* 垃圾桶 SVG 图标（lucide-style 描边款） */}
+                  <svg
+                    className="session-item-delete-icon"
+                    width="16"
+                    height="16"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1.8"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    aria-hidden="true"
+                  >
+                    <path d="M3 6h18" />
+                    <path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
+                    <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" />
+                    <path d="M10 11v6M14 11v6" />
+                    <path
+                      d="M9 6V4.5A1.5 1.5 0 0 1 10.5 3h3A1.5 1.5 0 0 1 15 4.5V6"
+                      opacity="0.5"
+                    />
+                  </svg>
+                </button>
+              ) : null}
+            </li>
+          );
+        })}
       </ul>
 
       {/* 删除确认弹窗 */}

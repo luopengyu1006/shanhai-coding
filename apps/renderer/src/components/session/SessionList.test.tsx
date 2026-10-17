@@ -31,8 +31,37 @@ describe('components/session/SessionList', () => {
         onCreate={() => undefined}
       />,
     );
-    expect(html).toContain('data-active="true" data-session-id="a"');
-    expect(html).toContain('data-active="false" data-session-id="b"');
+    expect(html).toMatch(/<li[^>]*data-active="true"[^>]*data-session-id="a"/);
+    expect(html).toMatch(/<li[^>]*data-active="false"[^>]*data-session-id="b"/);
+  });
+
+  // docs/PLAN-multi-session-parallel P5：并行运行徽标
+  it('runningIds 内会话渲染徽标 + data-running="true"', () => {
+    const html = renderToStaticMarkup(
+      <SessionList
+        sessions={sessions}
+        activeSessionId="a"
+        onSelect={() => undefined}
+        onCreate={() => undefined}
+        runningIds={['a']}
+      />,
+    );
+    expect(html).toMatch(/<li[^>]*data-running="true"[^>]*data-session-id="a"/);
+    expect(html).toMatch(/<li[^>]*data-running="false"[^>]*data-session-id="b"/);
+    expect(html).toContain('session-running-badge');
+    expect(html).toContain('session-running-dot');
+  });
+
+  it('runningIds 为空 / 未传 → 无徽标', () => {
+    const html = renderToStaticMarkup(
+      <SessionList
+        sessions={sessions}
+        activeSessionId="a"
+        onSelect={() => undefined}
+        onCreate={() => undefined}
+      />,
+    );
+    expect(html).not.toContain('session-running-badge');
   });
 });
 
