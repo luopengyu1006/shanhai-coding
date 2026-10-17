@@ -62,7 +62,9 @@ export interface RuntimePoolOptions {
    *
    *   §0.1 hard rule 10：不注入 → subscribe 返 noop，caller 不会抛。
    */
-  subscribe?: (sessionId: SessionId, fn: (e: AgentEvent) => void) => () => void;
+  // docs/PLAN-multi-session-parallel P8：回调可选收 seq 第二参数（EventStore.seq）。
+  //   旧 `(e: AgentEvent) => void` 形式仍兼容（TS 可选参数）。
+  subscribe?: (sessionId: SessionId, fn: (e: AgentEvent, seq?: number) => void) => () => void;
   /**
    * §34.4.2 Phase 4 P0 / L5.4 装配 / ADR-0069（v1.77）：session 释放 hook。
    *   实际由 `bootstrap-runtime.ts` 注入为
@@ -268,7 +270,8 @@ export class RuntimePool {
    *   §4.3 / §19 M5-08：subscribe 仅在订阅侧的 set 增删 fn，不发起 await、不阻塞。
    *   切 tab = 切订阅目标，事件流不重排。
    */
-  subscribe(sessionId: SessionId, fn: (e: AgentEvent) => void): () => void {
+  // docs/PLAN-multi-session-parallel P8：回调可选收 seq 第二参数（EventStore.seq）。
+  subscribe(sessionId: SessionId, fn: (e: AgentEvent, seq?: number) => void): () => void {
     return this.subscribeHook(sessionId, fn);
   }
 

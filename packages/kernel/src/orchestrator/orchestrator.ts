@@ -182,7 +182,8 @@ export class Orchestrator {
   private readonly promptBuilder: PromptBuilder;
   private readonly states = new Map<SessionId, OrchestratorState>();
   private readonly aborts = new Map<RunId, AbortController>();
-  private readonly handlers = new Map<SessionId, Set<(e: AgentEvent) => void>>();
+  // docs/PLAN-multi-session-parallel P8：handler 可选收 seq 第二参数（向后兼容）。
+  private readonly handlers = new Map<SessionId, Set<(e: AgentEvent, seq?: number) => void>>();
   // [PROGRESS §82] / ADR-0064 / §34.4.1 L3.3：overflow 重试计数（per-instance）。
   //   由 OrchestratorDeps.overflowHealer.maxRetries 控制上限（默认 1）；实例级
   //   私有不跨 run 共享（每次 .start 调用都新建实例；不是真正的 session 持久）。
@@ -210,10 +211,7 @@ export class Orchestrator {
         reason: capDecision.reason,
         at,
       };
-      await this.appendEvent(input.sessionId, capEvent);
-      // M5-19 §16.2：广播给订阅者（renderer / telemetry 都依赖这个事件）
-      //   capEvent 不带 'kind' → 转 AgentEvent 形式发出
-      this.emit(input.sessionId, {
+      await this.appendEventAndEmit(input.sessionId, capEvent, {
         kind: 'cost.cap.exceeded',
         scope: capEvent.scope,
         usedCostUsd: capEvent.usedCostUsd,
@@ -362,7 +360,10 @@ export class Orchestrator {
     return [...this.aborts.keys()];
   }
 
-  subscribe(sessionId: SessionId, fn: (e: AgentEvent) => void): () => void {
+  // docs/PLAN-multi-session-parallel P8：subscribe 回调可选收 seq 第二参数；
+  //   router 端转发时填进 IpcEventEnvelope.seq，renderer reducer 按 seq 守卫去重。
+  //   旧单参数回调仍兼容（TS 可选参数自动允许）。
+  subscribe(sessionId: SessionId, fn: (e: AgentEvent, seq?: number) => void): () => void {
     let set = this.handlers.get(sessionId);
     if (!set) {
       set = new Set();
@@ -374,9 +375,12 @@ export class Orchestrator {
     };
   }
 
-  private emit(sessionId: SessionId, ev: AgentEvent): void {
+  // docs/PLAN-multi-session-parallel P8：emit 接受可选 seq（EventStore.append 返回）。
+  //   seq 通过 handler 第二参数透传给 caller（router.forward → IpcEventEnvelope.seq）。
+  //   publish 仍是同步 fire-and-forget（与原语义一致）；seq 仅挂在 handler 派发通道。
+  private emit(sessionId: SessionId, ev: AgentEvent, seq?: number): void {
     const set = this.handlers.get(sessionId);
-    if (set) for (const fn of set) fn(ev);
+    if (set) for (const fn of set) fn(ev, seq);
     this.deps.publish(ev);
   }
 
@@ -543,14 +547,17 @@ export class Orchestrator {
       if (fullText.length > 0) pushRunMessage('assistant', fullText);
       if (fullText.length > 0) {
         const msg = this.assembleAssistantMessage(fullText, toolCalls);
-        await this.appendEvent(sessionId, {
-          type: 'message.appended',
-          messageId: msg.id,
-          runId,
-          message: msg,
-          at: this.deps.now(),
-        });
-        this.emit(sessionId, { kind: 'message.completed', runId, message: msg });
+        await this.appendEventAndEmit(
+          sessionId,
+          {
+            type: 'message.appended',
+            messageId: msg.id,
+            runId,
+            message: msg,
+            at: this.deps.now(),
+          },
+          { kind: 'message.completed', runId, message: msg },
+        );
       }
 
       if (finishReason === 'tool_calls' && toolCalls.length > 0) {
@@ -1517,22 +1524,25 @@ export class Orchestrator {
   //   但不中断本 run（模型下一轮可自行纠正）
   private async emitToolNotFound(sessionId: SessionId, runId: RunId, name: string): Promise<void> {
     const message = `tool not found: ${name}`;
-    await this.appendEvent(sessionId, {
-      type: 'error.occurred',
-      runId,
-      code: 'E_TOOL_NOT_FOUND',
-      retryable: false,
-      message,
-      at: this.deps.now(),
-    });
-    this.emit(sessionId, {
-      kind: 'error',
-      runId,
-      code: 'E_TOOL_NOT_FOUND',
-      message,
-      userMessage: `模型请求了未注册的工具 ${name}，本次调用已跳过`,
-      retryable: false,
-    });
+    await this.appendEventAndEmit(
+      sessionId,
+      {
+        type: 'error.occurred',
+        runId,
+        code: 'E_TOOL_NOT_FOUND',
+        retryable: false,
+        message,
+        at: this.deps.now(),
+      },
+      {
+        kind: 'error',
+        runId,
+        code: 'E_TOOL_NOT_FOUND',
+        message,
+        userMessage: `模型请求了未注册的工具 ${name}，本次调用已跳过`,
+        retryable: false,
+      },
+    );
   }
 
   private async executeToolCall(
@@ -1568,38 +1578,44 @@ export class Orchestrator {
           //   - emit tool.call.requested + tool.call.completed（isError=true）让事件流可观测
           //   - 返回 hint 文本，下一轮 LLM 看到并改正
           const tcid = newToolCallId();
-          await this.appendEvent(sessionId, {
-            type: 'tool.call.requested',
-            toolCallId: tcid,
-            runId,
-            name: c.name,
-            input: c.args,
-            at: this.deps.now(),
-          });
-          this.emit(sessionId, {
-            kind: 'tool.call.started',
-            runId,
-            toolCallId: tcid,
-            name: c.name,
-            args: c.args,
-            tier: tool.manifest.permission,
-          });
-          await this.appendEvent(sessionId, {
-            type: 'tool.call.completed',
-            toolCallId: tcid,
-            result: { kind: 'inline', text: decision.hint },
-            isError: true,
-            durationMs: 0,
-            at: this.deps.now(),
-          });
-          this.emit(sessionId, {
-            kind: 'tool.call.completed',
-            runId,
-            toolCallId: tcid,
-            result: { kind: 'inline', text: decision.hint },
-            isError: true,
-            durationMs: 0,
-          });
+          await this.appendEventAndEmit(
+            sessionId,
+            {
+              type: 'tool.call.requested',
+              toolCallId: tcid,
+              runId,
+              name: c.name,
+              input: c.args,
+              at: this.deps.now(),
+            },
+            {
+              kind: 'tool.call.started',
+              runId,
+              toolCallId: tcid,
+              name: c.name,
+              args: c.args,
+              tier: tool.manifest.permission,
+            },
+          );
+          await this.appendEventAndEmit(
+            sessionId,
+            {
+              type: 'tool.call.completed',
+              toolCallId: tcid,
+              result: { kind: 'inline', text: decision.hint },
+              isError: true,
+              durationMs: 0,
+              at: this.deps.now(),
+            },
+            {
+              kind: 'tool.call.completed',
+              runId,
+              toolCallId: tcid,
+              result: { kind: 'inline', text: decision.hint },
+              isError: true,
+              durationMs: 0,
+            },
+          );
           return decision.hint;
         }
       } catch {
@@ -1620,22 +1636,25 @@ export class Orchestrator {
         targets,
       );
     }
-    await this.appendEvent(sessionId, {
-      type: 'tool.call.requested',
-      toolCallId: tcid,
-      runId,
-      name: c.name,
-      input: c.args,
-      at: this.deps.now(),
-    });
-    this.emit(sessionId, {
-      kind: 'tool.call.started',
-      runId,
-      toolCallId: tcid,
-      name: c.name,
-      args: c.args,
-      tier: tool.manifest.permission,
-    });
+    await this.appendEventAndEmit(
+      sessionId,
+      {
+        type: 'tool.call.requested',
+        toolCallId: tcid,
+        runId,
+        name: c.name,
+        input: c.args,
+        at: this.deps.now(),
+      },
+      {
+        kind: 'tool.call.started',
+        runId,
+        toolCallId: tcid,
+        name: c.name,
+        args: c.args,
+        tier: tool.manifest.permission,
+      },
+    );
     const out = await this.deps.pipeline.run({
       tool,
       args: c.args,
@@ -1662,22 +1681,25 @@ export class Orchestrator {
       },
     });
     const payload = toolCallResultPayload(out);
-    await this.appendEvent(sessionId, {
-      type: 'tool.call.completed',
-      toolCallId: tcid,
-      result: payload,
-      isError: out.status !== 'ok',
-      durationMs: out.durationMs,
-      at: this.deps.now(),
-    });
-    this.emit(sessionId, {
-      kind: 'tool.call.completed',
-      runId,
-      toolCallId: tcid,
-      result: payload,
-      isError: out.status !== 'ok',
-      durationMs: out.durationMs,
-    });
+    await this.appendEventAndEmit(
+      sessionId,
+      {
+        type: 'tool.call.completed',
+        toolCallId: tcid,
+        result: payload,
+        isError: out.status !== 'ok',
+        durationMs: out.durationMs,
+        at: this.deps.now(),
+      },
+      {
+        kind: 'tool.call.completed',
+        runId,
+        toolCallId: tcid,
+        result: payload,
+        isError: out.status !== 'ok',
+        durationMs: out.durationMs,
+      },
+    );
     // §19 M5-?：失败时落盘一条 warn —— 让用户在「为什么反复调 read_file」时能查到 root cause。
     //   logger 是无依赖的可选注入：runtime 在 bootstrap 阶段挂 @shanhai/telemetry.Logger，
     //   单元测试不注入时直接 no-op。
@@ -1775,11 +1797,23 @@ export class Orchestrator {
     return null;
   }
 
+  // docs/PLAN-multi-session-parallel P8：appendEvent 同时负责 emit，把 seq 透传。
+  //   旧调用方 `await appendEvent; emit(ev)` 改为 `await appendEventAndEmit` 一行；
+  //   单入口保证 seq 永远和 emit 同步（避免漏传 / 多传）。
   private async appendEvent(
     sessionId: SessionId,
     event: Parameters<EventStore['append']>[1],
+  ): Promise<number> {
+    return this.deps.eventStore.append(sessionId, event);
+  }
+
+  private async appendEventAndEmit(
+    sessionId: SessionId,
+    sessionEv: Parameters<EventStore['append']>[1],
+    agentEv: AgentEvent,
   ): Promise<void> {
-    await this.deps.eventStore.append(sessionId, event);
+    const seq = await this.appendEvent(sessionId, sessionEv);
+    this.emit(sessionId, agentEv, seq);
   }
 
   private makeMessageId(): MessageId {

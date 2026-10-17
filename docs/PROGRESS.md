@@ -9220,3 +9220,5 @@ vitest                               207 files / 3007 passed | 20 skipped | 2 to
 2026-10-18T00:44:56.4011976+08:00 | P6 | desktop | done | SPEC §13/§19 同步：subscribe/unsubscribe 不再持 pool slot；verify 收尾
 2026-10-18T00:50:10.2516120+08:00 | P6 | desktop+renderer+contracts | done | 全量 verify：typecheck/typecheck/biome(PLAN-files)/boundaries/ci:guard 全绿；3069/3069 测试通过
 2026-10-18T01:41:10.4779301+08:00 | P5 | renderer | done | selectRunningSessionIds 接入 SessionList 徽标（朱砂红圆点 + 呼吸光环）；2 项新单测 + 1 个 preview snapshot 更新；3071/3071 测试全绿
+2026-10-18T01:43:56.1814365+08:00 | P5 | desktop+renderer | done | v1.94 提交完成；.commit-msg-hygiene.tmp 删除 + .gitignore 补；PLAN 文档独立 commit (717fe1d)；仓库干净
+2026-10-18T02:09:36.1404024+08:00 | P8 | kernel+desktop+renderer | done | envelope.seq + orchestrator appendEventAndEmit + reducer seq 守卫去重；5 项新单测；3076/3076 全绿

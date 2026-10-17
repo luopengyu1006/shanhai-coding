@@ -210,6 +210,9 @@ export interface IpcEventEnvelope<_TPayload = unknown> {
   /** §C+ / ADR-0080：从 AgentEvent 扩展到 RendererEvent（含 6 个 request-response 域） */
   event: RendererEvent;
   at: IsoTimestamp;
+  /** docs/PLAN-multi-session-parallel P8：EventStore.seq 序号；
+   *   reducer 按 lastSeq 守卫去重，防止网络抖动 / 重连重复。0 表示未知（旧流）。 */
+  seq?: number;
 }
 
 export interface SessionCreateParams {

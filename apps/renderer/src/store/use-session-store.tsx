@@ -59,7 +59,13 @@ export function StoreProvider({ api, children }: StoreProviderProps): ReactNode 
       // §C+ / ADR-0080：env.event 是 RendererEvent（含 6 个 request-response 域）；
       //   session reducer 只处理 AgentEvent 子集，其它 kind 在 reducer 的 switch 里静默 no-op。
       //   因此 cast 是安全的 —— 非 AgentEvent kind 不进 reducer 业务路径。
-      dispatch({ type: 'event', sessionId: env.sessionId, event: env.event as AgentEvent });
+      // docs/PLAN-multi-session-parallel P8：透传 EventStore.seq 让 reducer 守卫去重
+      dispatch({
+        type: 'event',
+        sessionId: env.sessionId,
+        event: env.event as AgentEvent,
+        ...(typeof env.seq === 'number' ? { seq: env.seq } : {}),
+      });
     });
     return () => off();
   }, [api]);

@@ -1039,8 +1039,10 @@ export class IpcRouter {
     //   pool slot 生命周期由 send (acquire) → run.done (release) 决定。
     //   切会话 / 新建 / 关窗 都不再释放订阅 — 路由一直存在；进程退出或显式 unsubscribe 才清。
     const id = this.nextSubscriptionId++;
-    const off = this.runtime.pool.subscribe(sessionId, (event) => {
-      this.route({ sessionId, event });
+    // docs/PLAN-multi-session-parallel P8：pool.subscribe 回调收 seq 第二参数；
+    //   透传到 route → forward → IpcEventEnvelope.seq → renderer reducer 去重。
+    const off = this.runtime.pool.subscribe(sessionId, (event, seq) => {
+      this.route({ sessionId, event, ...(typeof seq === 'number' ? { seq } : {}) });
     });
     if (!bucket) {
       bucket = new Map();
@@ -1313,7 +1315,12 @@ export class IpcRouter {
     this.subsBySession.clear();
   }
 
-  route(env: { sessionId: string; event: AgentEvent }): void {
+  route(env: {
+    sessionId: string;
+    event: AgentEvent;
+    /** docs/PLAN-multi-session-parallel P8：EventStore.seq（透传到 envelope）。 */
+    seq?: number;
+  }): void {
     const ev = env.event;
     const backpressured =
       !this.sink.isConsumerHealthy() ||
@@ -1440,12 +1447,18 @@ export class IpcRouter {
     }
   }
 
-  private forward(env: { sessionId: string; event: AgentEvent }): void {
+  private forward(env: {
+    sessionId: string;
+    event: AgentEvent;
+    /** docs/PLAN-multi-session-parallel P8：EventStore.seq → IpcEventEnvelope.seq。 */
+    seq?: number;
+  }): void {
     this.sink.send({
       channel: 'shanhai.event',
       sessionId: env.sessionId,
       event: env.event,
       at: new Date().toISOString(),
+      ...(typeof env.seq === 'number' ? { seq: env.seq } : {}),
     } as Parameters<RouterSink['send']>[0]);
   }
 

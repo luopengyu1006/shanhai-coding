@@ -713,6 +713,87 @@ describe('sessionReducer — PLAN P3 setLastSeq', () => {
   });
 });
 
+// ─── docs/PLAN-multi-session-parallel P8 — seq 守卫去重 ───────────────────
+describe('sessionReducer — PLAN P8 seq 守卫', () => {
+  function textDelta(text: string, runId: RunId = RID_R1): AgentEvent {
+    return { kind: 'text.delta', runId, messageId: 'm1' as never, text };
+  }
+
+  it('seq 缺省 → 不守卫，正常 dispatch', () => {
+    const s = sessionReducer(initialSessionState, {
+      type: 'event',
+      sessionId: SID_A,
+      event: textDelta('hi'),
+    });
+    const r = s.runsBySession[SID_A]?.[0];
+    expect(r?.text).toBe('hi');
+  });
+
+  it('seq=5（首次）→ 正常 dispatch 并把 lastSeq 推进到 5', () => {
+    const s = sessionReducer(initialSessionState, {
+      type: 'event',
+      sessionId: SID_A,
+      event: textDelta('hi'),
+      seq: 5,
+    });
+    expect(s.lastSeqBySession[SID_A]).toBe(5);
+  });
+
+  it('seq ≤ lastSeq → 拒绝重复（seqGuard）；原状态不变', () => {
+    const seeded: SessionState = {
+      ...initialSessionState,
+      lastSeqBySession: { [SID_A]: 10 },
+      runsBySession: {
+        [SID_A]: [
+          {
+            runId: RID_R1,
+            sessionId: SID_A,
+            text: 'old',
+            reasoning: '',
+            streaming: true,
+            status: 'running',
+            toolCalls: [],
+            startedAt: '2026-01-01T00:00:00.000Z' as never,
+          },
+        ],
+      },
+    };
+    const s = sessionReducer(seeded, {
+      type: 'event',
+      sessionId: SID_A,
+      event: textDelta('dup'),
+      seq: 10,
+    });
+    expect(s.lastAction).toBe('event:seqGuard(seq=10)');
+    expect(s.runsBySession[SID_A]?.[0]?.text).toBe('old');
+  });
+
+  it('seq > lastSeq → 正常 dispatch 且 lastSeq 推进', () => {
+    const seeded: SessionState = {
+      ...initialSessionState,
+      lastSeqBySession: { [SID_A]: 10 },
+    };
+    const s = sessionReducer(seeded, {
+      type: 'event',
+      sessionId: SID_A,
+      event: textDelta('hi'),
+      seq: 11,
+    });
+    expect(s.lastSeqBySession[SID_A]).toBe(11);
+  });
+
+  it('seq=0 视为未知（与缺省同语义）', () => {
+    const s = sessionReducer(initialSessionState, {
+      type: 'event',
+      sessionId: SID_A,
+      event: textDelta('hi'),
+      seq: 0,
+    });
+    // 不应触发守卫
+    expect(s.runsBySession[SID_A]?.[0]?.text).toBe('hi');
+  });
+});
+
 // ─── docs/PLAN-multi-session-parallel P5 — selectRunningSessionIds ─────────
 describe('selectRunningSessionIds — PLAN P5 侧栏并行徽标', () => {
   function runStartedEv(runId: RunId = RID_R1): AgentEvent {

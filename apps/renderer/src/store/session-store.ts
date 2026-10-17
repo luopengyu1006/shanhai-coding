@@ -139,7 +139,14 @@ export interface SessionTitleUpdate {
 
 /** §C.2：action 形状（reducer 输入） */
 export type SessionAction =
-  | { type: 'event'; sessionId: SessionId; event: AgentEvent }
+  | {
+      type: 'event';
+      sessionId: SessionId;
+      event: AgentEvent;
+      /** docs/PLAN-multi-session-parallel P8：可选 EventStore.seq；
+       *   reducer 按 lastSeq 守卫去重（防网络抖动 / 重连重复）。缺省视为未知（按事件语义去重）。 */
+      seq?: number;
+    }
   | { type: 'setActive'; sessionId: SessionId | null }
   | { type: 'reset' }
   | { type: 'seed'; messagesBySession: Record<SessionId, StoreMessage[]> }
@@ -296,8 +303,29 @@ export function sessionReducer(state: SessionState, action: SessionAction): Sess
         lastAction: 'setLastSeq',
       };
     }
-    case 'event':
-      return reduceEvent(state, action.sessionId, action.event);
+    case 'event': {
+      // docs/PLAN-multi-session-parallel P8：seq 守卫。
+      //   缺省 seq（历史 catch-up 投影事件）→ 不守卫（by-runId 自然幂等）。
+      //   有 seq 且 lastSeq >= seq → 拒绝（重复事件），lastAction 标记 seqGuard。
+      if (typeof action.seq === 'number' && action.seq > 0) {
+        const lastSeq = state.lastSeqBySession[action.sessionId] ?? 0;
+        if (action.seq <= lastSeq) {
+          return { ...state, lastAction: `event:seqGuard(seq=${action.seq})` };
+        }
+      }
+      const next = reduceEvent(state, action.sessionId, action.event);
+      // 推进 lastSeq（与 seqGuard 一致：max 推进）
+      if (typeof action.seq === 'number' && action.seq > 0) {
+        const cur = next.lastSeqBySession[action.sessionId] ?? 0;
+        if (action.seq > cur) {
+          return {
+            ...next,
+            lastSeqBySession: { ...next.lastSeqBySession, [action.sessionId]: action.seq },
+          };
+        }
+      }
+      return next;
+    }
   }
 }
 

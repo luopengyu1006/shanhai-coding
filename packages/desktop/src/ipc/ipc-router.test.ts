@@ -220,6 +220,7 @@ describe('IpcRouter throttling (SPEC §13.3)', () => {
 // ───────────────────── §19 M5-08 / ADR-0042 Step 1 ─────────────────────
 
 type SubscribedHandler = (e: AgentEvent) => void;
+type SubscribedHandlerWithSeq = (e: AgentEvent, seq?: number) => void;
 
 function makePoolRouter(opts: { poolMax?: number; history?: unknown } = {}) {
   const db = openDb({ readonly: false, filePath: ':memory:' });
@@ -257,9 +258,8 @@ function makePoolRouter(opts: { poolMax?: number; history?: unknown } = {}) {
       getState: vi.fn(() => 'await_input' as const),
     },
     // §34.4.2 Phase 4 P0 / L5.4a / ADR-0067：caller 改走 pool.subscribe
-    //   pool.subscribe 转发到 orchestrator.subscribe（测试替身）
     pool: {
-      subscribe: vi.fn((sessionId: SessionId, fn: SubscribedHandler) => {
+      subscribe: vi.fn((sessionId: SessionId, fn: SubscribedHandlerWithSeq) => {
         // 真实 RuntimePool.subscribe 在 bootstrapRuntime 注入
         //   orchestrator.subscribe.bind(orchestrator)；测试替身直接转
         return runtime.orchestrator.subscribe(sessionId, fn);
