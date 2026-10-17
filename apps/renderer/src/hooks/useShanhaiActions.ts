@@ -801,22 +801,51 @@ function restoreActiveOrAutoselect(
   }
 }
 
-/** docs/PLAN-multi-session-parallel P3 — 增量 catch-up 拉取。
- *   fromSeq=0 时全量；>0 时只拉 seq> fromSeq 的事件。
- *   返回 lastSeq 用于 store.setLastSeq。
+/** docs/PLAN-multi-session-parallel P11：分页 catch-up。
+ *   循环拉历史事件直到 lastSeq == fromSeq（无新事件）或事件数 < limit。
+ *   每页 limit=PAGE_LIMIT（IPC 上限 5000，留余量用 200）。同 session 并发安全：
+ *   每次拉到的 lastSeq 立刻 store.setLastSeq，下次循环用新的 fromSeq。
+ *   §0.1 hard rule 10：单次 IPC 失败不抛错，循环退出（让用户看到现有渲染）；
+ *   下次 onSelectSession 触发会从最新 lastSeq 重试。
  */
+const PAGE_LIMIT = 200;
+const MAX_PAGES = 50; // 50 页 × 200 = 10000 条硬上限，避免无限循环（守护真实 bug）
+
 async function loadAndSeedSession(
   store: SessionStoreLike,
   api: ShanhaiApi,
   sessionId: SessionId,
   fromSeq: number,
 ): Promise<number> {
+  let cursor = fromSeq;
+  let lastSeenSeq = fromSeq;
+  for (let page = 0; page < MAX_PAGES; page += 1) {
+    const r = await loadOnePage(store, api, sessionId, cursor);
+    if (r === null) break; // IPC 失败（§0.1 hard rule 10：吞错退出）
+    if (r.newLastSeq <= cursor) break; // 无新事件
+    cursor = r.newLastSeq;
+    lastSeenSeq = r.newLastSeq;
+    if (r.eventsFetched < PAGE_LIMIT) break; // 已拉完
+  }
+  return lastSeenSeq;
+}
+
+/** docs/PLAN-multi-session-parallel P3 — 增量 catch-up 拉取（单页）。
+ *   fromSeq=0 时全量；>0 时只拉 seq> fromSeq 的事件。
+ *   返回 lastSeq 用于 store.setLastSeq。
+ */
+async function loadOnePage(
+  store: SessionStoreLike,
+  api: ShanhaiApi,
+  sessionId: SessionId,
+  fromSeq: number,
+): Promise<{ newLastSeq: number; eventsFetched: number } | null> {
   const res = await api.invoke(
     'shanhai.session.history.load',
-    { sessionId, fromSeq },
+    { sessionId, fromSeq, limit: PAGE_LIMIT },
     cryptoRandomId(),
   );
-  if (!res.ok || !res.result) return 0;
+  if (!res.ok || !res.result) return null;
   const r = res.result as {
     sessionId: string;
     events: Array<{
@@ -889,7 +918,7 @@ async function loadAndSeedSession(
       });
     }
   }
-  if (!store) return 0;
+  if (!store) return null;
   // ① 投影 runs（assistant + run/tool/...) — 一条 dispatch 把所有 event 串进 reduceEvent
   if (agentEvents.length > 0) {
     // 确保 history 模式下不显 busy（避免 UI 转圈）
@@ -931,12 +960,12 @@ async function loadAndSeedSession(
       },
     });
   }
-  // docs/PLAN-multi-session-parallel P3：catch-up 完成后把 lastSeq 写进 store，
+  // docs/PLAN-multi-session-parallel P3 + P11：catch-up 完成后把 lastSeq 写进 store，
   //   下次切回该 sid 时 fromSeq=lastSeq 拿增量。reducer 的 setLastSeq 已做 max 守卫。
   if (r.lastSeq > 0) {
     store.dispatch({ type: 'setLastSeq', sessionId: sid, lastSeq: r.lastSeq });
   }
-  return r.lastSeq;
+  return { newLastSeq: r.lastSeq, eventsFetched: r.events.length };
 }
 
 interface HistoryEventLite {

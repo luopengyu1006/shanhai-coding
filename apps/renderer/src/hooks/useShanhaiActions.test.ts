@@ -583,6 +583,100 @@ describe('useShanhaiActions.onSelectSession（§P2-D：按需加载历史 events
     ref.current?.onSelectSession('s_dev');
     expect(store.getState().activeSessionId).toBe('s_dev');
   });
+
+  // docs/PLAN-multi-session-parallel P11：分页 catch-up
+  it('P11: 大事件量分批拉，每次 lastSeq 推进', async () => {
+    const store = createSessionStore();
+    const bridge = createStubBridge();
+    let callCount = 0;
+    bridge.setInvokeHandler(async (channel, params, requestId) => {
+      if (channel !== 'shanhai.session.history.load') {
+        return {
+          channel,
+          requestId: requestId as never,
+          ok: true,
+          result: {} as never,
+          at: new Date().toISOString() as never,
+        };
+      }
+      callCount += 1;
+      const p = params as { fromSeq?: number; limit?: number };
+      const fromSeq = p.fromSeq ?? 0;
+      const limit = p.limit ?? 200;
+      // 第一页返 200 条（满页 → 继续拉），第二页返 50 条（未满 → 终止）。
+      const count = callCount === 1 ? limit : 50;
+      const events = Array.from({ length: count }, (_, i) => ({
+        seq: fromSeq + i + 1,
+        type: 'message.appended',
+        runId: null,
+        at: '2026-01-01T00:00:00.000Z',
+        payload: {
+          message: {
+            role: 'user' as const,
+            parts: [{ type: 'text', text: `e${fromSeq + i + 1}` }],
+          },
+        },
+      }));
+      return {
+        channel,
+        requestId: requestId as never,
+        ok: true,
+        result: {
+          sessionId: 's_big',
+          events,
+          lastSeq: fromSeq + count,
+          meta: null,
+        } as never,
+        at: new Date().toISOString() as never,
+      };
+    });
+    const ref = captureActionsWithStore(store, bridge);
+    ref.current?.onSelectSession('s_big');
+    await new Promise((r) => setTimeout(r, 30));
+    expect(callCount).toBe(2);
+    expect(store.getState().lastSeqBySession[asSessionId('s_big')]).toBe(250);
+  });
+
+  it('P11: 单页 < limit → 仅 1 次 IPC', async () => {
+    const store = createSessionStore();
+    const bridge = createStubBridge();
+    let callCount = 0;
+    bridge.setInvokeHandler(async (channel, params, requestId) => {
+      if (channel !== 'shanhai.session.history.load') return { ok: true } as never;
+      callCount += 1;
+      const p = params as { fromSeq?: number };
+      const fromSeq = p.fromSeq ?? 0;
+      return {
+        channel,
+        requestId: requestId as never,
+        ok: true,
+        result: {
+          sessionId: 's_small',
+          events: [
+            {
+              seq: fromSeq + 1,
+              type: 'message.appended',
+              runId: null,
+              at: '2026-01-01T00:00:00.000Z',
+              payload: {
+                message: {
+                  role: 'user' as const,
+                  parts: [{ type: 'text', text: 'only' }],
+                },
+              },
+            },
+          ],
+          lastSeq: fromSeq + 1,
+          meta: null,
+        } as never,
+        at: new Date().toISOString() as never,
+      };
+    });
+    const ref = captureActionsWithStore(store, bridge);
+    ref.current?.onSelectSession('s_small');
+    await new Promise((r) => setTimeout(r, 30));
+    expect(callCount).toBe(1);
+  });
 });
 
 // ─── §P2-D — deleteSessions（单条 / 全清 / IPC / dev 三态） ─────────────────
