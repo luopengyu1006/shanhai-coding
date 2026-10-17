@@ -299,6 +299,8 @@ function makePoolRouter(opts: { poolMax?: number } = {}) {
 
 const SID_A = 'sess_a_00000000000000000000000000000' as never;
 const SID_B = 'sess_b_00000000000000000000000000000' as never;
+const SID_C = 'sess_c_00000000000000000000000000000' as never;
+const SID_D = 'sess_d_00000000000000000000000000000' as never;
 
 describe('IpcRouter — §19 M5-08 多 session 路由', () => {
   it('shanhai.pool.status → 返 poolMax/active/attached/orphans', async () => {
@@ -496,6 +498,107 @@ describe('IpcRouter — §19 M5-08 多 session 路由', () => {
       } as never)) as { ok: boolean; error?: { code: string } };
       expect(r.ok).toBe(false);
       expect(r.error?.code).toBe('E_POOL_CAPACITY');
+    } finally {
+      ctx.cleanup();
+    }
+  });
+
+  // §19 M5+ / v1.92+ Models-rescue：subscribe refcount — 单 sub 占用 slot，
+  //   同 sid 多 sub 不重复 acquire，最后 sub 离开时 release。
+  it('subscribe refcount：单 sub 占用 1 slot，多 sub 不增加，unsubscribe 最后 sub 后释放', async () => {
+    const ctx = makePoolRouter({ poolMax: 4 });
+    try {
+      // 初始状态：active = 0
+      let s = (await ctx.router.handle('shanhai.pool.status', {} as never)) as {
+        ok: boolean;
+        result: { active: number };
+      };
+      expect(s.result.active).toBe(0);
+
+      // §回归：第一个 sub → acquire，active = 1
+      const sub1 = (await ctx.router.handle('shanhai.session.subscribe', {
+        params: { sessionId: SID_A },
+      } as never)) as { ok: boolean; result?: { subscriptionId: number } };
+      expect(sub1.ok).toBe(true);
+      const subId1 = sub1.result?.subscriptionId as number;
+      s = (await ctx.router.handle('shanhai.pool.status', {} as never)) as {
+        ok: boolean;
+        result: { active: number };
+      };
+      expect(s.result.active).toBe(1);
+
+      // §回归：同 sid 第二个 sub → 不再 acquire，active 仍为 1
+      const sub2 = (await ctx.router.handle('shanhai.session.subscribe', {
+        params: { sessionId: SID_A },
+      } as never)) as { ok: boolean; result?: { subscriptionId: number } };
+      expect(sub2.ok).toBe(true);
+      const subId2 = sub2.result?.subscriptionId as number;
+      expect(subId2).not.toBe(subId1);
+      s = (await ctx.router.handle('shanhai.pool.status', {} as never)) as {
+        ok: boolean;
+        result: { active: number };
+      };
+      expect(s.result.active).toBe(1);
+
+      // §回归：unsubscribe 第一个 sub → 还有第二个 sub，slot 不释放
+      await ctx.router.handle('shanhai.session.unsubscribe', {
+        params: { sessionId: SID_A, subscriptionId: subId1 },
+      } as never);
+      s = (await ctx.router.handle('shanhai.pool.status', {} as never)) as {
+        ok: boolean;
+        result: { active: number };
+      };
+      expect(s.result.active).toBe(1);
+
+      // §回归：unsubscribe 最后一个 sub → release，active 回到 0
+      const u = (await ctx.router.handle('shanhai.session.unsubscribe', {
+        params: { sessionId: SID_A, subscriptionId: subId2 },
+      } as never)) as { ok: boolean; result?: { releasedPool: boolean } };
+      expect(u.result?.releasedPool).toBe(true);
+      s = (await ctx.router.handle('shanhai.pool.status', {} as never)) as {
+        ok: boolean;
+        result: { active: number };
+      };
+      expect(s.result.active).toBe(0);
+    } finally {
+      ctx.cleanup();
+    }
+  });
+
+  // §19 M5+ / v1.92+ Models-rescue：subscribe refcount — 4 个不同 sid 各有 1 个
+  //   sub 占满 4 个 slot，再 subscribe 第 5 个 → E_POOL_CAPACITY。
+  //   unsubscribe 第 1 个后再 subscribe 第 5 个 → 成功（slot 释放）。
+  it('subscribe refcount：4 个 sid 占满后第 5 个 subscribe → E_POOL_CAPACITY；release 后可再 subscribe', async () => {
+    const ctx = makePoolRouter({ poolMax: 4 });
+    try {
+      const sids = [SID_A, SID_B, SID_C, SID_D];
+      for (const sid of sids) {
+        const r = (await ctx.router.handle('shanhai.session.subscribe', {
+          params: { sessionId: sid },
+        } as never)) as { ok: boolean };
+        expect(r.ok).toBe(true);
+      }
+      // §回归：第 5 个 sid → E_POOL_CAPACITY
+      const SID_E = 'sess_e_00000000000000000000000000000' as never;
+      const over = (await ctx.router.handle('shanhai.session.subscribe', {
+        params: { sessionId: SID_E },
+      } as never)) as { ok: boolean; error?: { code: string } };
+      expect(over.ok).toBe(false);
+      expect(over.error?.code).toBe('E_POOL_CAPACITY');
+
+      // unsubscribe SID_A → slot 释放
+      // §测试 fixture 里 subscribed[] 收集 orchestrator.subscribe 的 callback；
+      //   对应 IPC 的 subscriptionId 由 nextSubscriptionId 自增生成 —— 第一次
+      //   subscribe 拿到的 subId 是 1（mock 测试中 subscribe 顺序固定）。
+      await ctx.router.handle('shanhai.session.unsubscribe', {
+        params: { sessionId: SID_A, subscriptionId: 1 },
+      } as never);
+
+      // §回归：再 subscribe 第 5 个 sid → 成功（slot 已释放）
+      const retry = (await ctx.router.handle('shanhai.session.subscribe', {
+        params: { sessionId: SID_E },
+      } as never)) as { ok: boolean };
+      expect(retry.ok).toBe(true);
     } finally {
       ctx.cleanup();
     }

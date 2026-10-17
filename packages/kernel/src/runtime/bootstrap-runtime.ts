@@ -1651,6 +1651,8 @@ function buildAssembleContext(opts: {
       //   （classifier 缺时 → null；命中 → PromptBuilder 内部 render + 注入）。
       //   slash /skill 路径另由 orchestrator 显式注入。
       activeSkill: null,
+      // §19 M5+ / v1.92+ Models-rescue：activeModelId 同源逻辑（null = 走 models.json.activeModelId 兜底）。
+      activeModelId: null,
       // §19 M4-10 / ADR-0055：自动激活 classifier（duck-type）
       //   - desktop: 注入 SkillsLoaderRuntime 实例（§3.2 DI 通过 opt 透传，kernel 不 import plugins）
       //   - CLI headless: undefined（不跑 classifier）
@@ -1707,6 +1709,8 @@ function makeStubSessionFromInput(sessionId: SessionId, workspaceRoot: string): 
     //   L0.2 stub 阶段不进 SQLite；后续 L0.4+ 走 SessionRepository 真读
     projectKey: '' as ProjectKeyId,
     activeSkill: null,
+    // §19 M5+ / v1.92+ Models-rescue：activeModelId stub 占位（null）
+    activeModelId: null,
     status: 'idle',
     parentSessionId: null,
     createdAt: now,

@@ -34,9 +34,10 @@ import {
   type MemoryEntryView,
   readMemoryInjectionEnabled,
 } from '../ipc/memory-settings-handler.ts';
+import { attachModelsSettingsIpc, toProviderConfig } from '../ipc/models-settings-handler.ts';
 import { webContentsSink } from '../ipc/webcontents-sink.ts';
 import { CrashWatcher, type CrashWatcherPayload } from '../runtime/crash-watcher.ts';
-import { chatAdapter, selectDesktopProvider } from '../runtime/llm-bridge.ts';
+import { chatAdapter, createSessionAwareChatAdapter, selectDesktopProvider } from '../runtime/llm-bridge.ts';
 import { bootstrapRuntime, type RuntimeHandle } from '../runtime/runtime-bootstrap.ts';
 import * as ipcWrap from './ipc-wrap.ts';
 import {
@@ -194,8 +195,15 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
   //   → orchestrator.chat 返空流 → run 完成时 completionTokens=0, llmCalls=0（窗口里
   //   看不到真回声）。现在 selectDesktopProvider 与 CLI selectProvider 共用同一份
   //   ~/.shanhai/config.json + OPENAI_API_KEY / OPENAI_BASE_URL / OPENAI_MODEL env。
-  const llm = selectDesktopProvider();
-  console.warn(`[shanhai] LLM provider = ${llm.source}`);
+  //
+  // v1.92+ Models-rescue：boot 阶段 selectDesktopProvider 仅做"catalog 有没有可用模型"
+  //   的探测，返 source 串给 console.warn；真跑的 provider 由
+  //   createSessionAwareChatAdapter 在每次 LLM 调用时按 req.meta.sessionId 解析
+  //   session.activeModelId 决定。
+  // §11.7 boot 阶段不依赖 LLM 调用（不阻塞窗口显示）—— selectDesktopProvider 仅读
+  //   catalog 文件，不发起网络请求。
+  const llm = selectDesktopProvider({ dataDir: opts.dataDir });
+  console.warn(`[shanhai] LLM boot probe = ${llm.source}`);
   // M5/M6（v1.87）+ v1.92+（hot-toggle）：
   //   - 启动期同步读一次 → 喂给 runtime 首屏
   //   - 用 `let` 持有引用 + getter 透传给 runtime，让 assembleContext 每次现取
@@ -204,10 +212,17 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
   //     当前正在跑的 run 沿用旧值（中途切上下文会让 LLM 困惑）。
   let memoryInjectionEnabled = readMemoryInjectionEnabled(opts.dataDir);
   const getMemoryInjectionEnabled = (): boolean => memoryInjectionEnabled;
+
+  // v1.92+ Models-rescue：先 bootstrapRuntime（拿到 sessionRepo），再把 sessionRepo
+  //   注入 chatAdapter。sessionRepo 在 bootstrapRuntime 内部由 storage 装配，外部只能
+  //   通过 runtime handle 反射拿（与 ipc-router / checkpoint-restore-handler 访问
+  //   runtime 字段同型：duck-type + cast）。
   const runtime = await bootstrapRuntime({
     dataDir: opts.dataDir,
     poolMax: 4,
     providers: {
+      // v1.92+ Models-rescue：先用 v1.83 单 provider 兜底，runtime 就绪后立刻替换为
+      //   session-aware 版本（见下面 runtime 就绪后置代码块）。
       chat: chatAdapter(llm.provider),
     },
     // v1.92+：开关 getter（assembleContext 每次现取，支持 hot-toggle）
@@ -217,6 +232,52 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
     //   kernel 通过 PromptBuilder 跑 classifyAndActivate。
     ...(skillsLoader ? { skillClassifier: skillsLoader } : {}),
   });
+
+  // v1.92+ Models-rescue：runtime 就绪后，把 chat adapter 替换为按 session 选 provider 的版本。
+  //   这里通过 runtime handle 反射取 sessionRepo + orchestrator（与 ipc-router /
+  //   checkpoint-restore-handler 访问 runtime 字段同型：duck-type + cast）。
+  //   拿不到 → 降级单 provider，console.warn。
+  try {
+    const sessionRepo = (
+      runtime as unknown as {
+        sessionRepo?: { getById: (id: string) => { activeModelId: string | null } | null };
+      }
+    ).sessionRepo;
+    const orchestrator = (
+      runtime as unknown as { orchestrator?: { setChat?: (chat: unknown) => void } }
+    ).orchestrator;
+    if (
+      sessionRepo &&
+      typeof sessionRepo.getById === 'function' &&
+      orchestrator &&
+      typeof orchestrator.setChat === 'function'
+    ) {
+      // §0.1 hard rule 10：闭包引用稳定（runtime 闭包持久；同进程内 sessionRepo.getById
+      //   不会换实例）；每次调用现取 activeModelId 反映 SQLite 最新值。
+      const sessionAware = createSessionAwareChatAdapter({
+        dataDir: opts.dataDir,
+        getSessionActiveModelId: (sessionId) => {
+          try {
+            return sessionRepo.getById(sessionId as never)?.activeModelId ?? null;
+          } catch {
+            return null;
+          }
+        },
+      });
+      // 调 orchestrator.setChat —— 让 mid-run 模型切换立即生效（kernel 端 v1.92+ 增
+      // 加的公开方法；见 packages/kernel/src/orchestrator/orchestrator.ts setChat）。
+      orchestrator.setChat(sessionAware as never);
+      console.warn('[shanhai] LLM chat = session-aware (per-session provider, hot-toggle)');
+    } else {
+      console.warn(
+        `[shanhai] LLM chat = single-provider fallback (sessionRepo=${!!sessionRepo}, setChat=${!!orchestrator?.setChat})`,
+      );
+    }
+  } catch (e) {
+    console.warn(
+      `[shanhai] session-aware chat adapter init failed: ${(e as Error).message}`,
+    );
+  }
 
   // M5/M6（v1.87）：记忆设置 IPC handler（list / setInjection / archiveStale）
   //   listEntries 走 runtime.memoryService.list；
@@ -357,6 +418,143 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
   ipcMain.handle(
     'shanhai.memorySettings.purgeAll',
     wrapHandler('shanhai.memorySettings.purgeAll', () => memoryHandler.purgeAll()),
+  );
+
+  // §19 M5+ / v1.92+ Models-rescue：模型设置 IPC（catalog CRUD + 默认）。
+  //   6 个 channel 全部走 IPC_ROUTER_SKIPLIST（不进 IpcRouter），由 main.ts 直挂。
+  //   数据源：
+  //     - catalog: <dataDir>/models.json（与 mcp.json / memory-settings.json 同型）
+  //     - session 绑定: SQLite session.active_model_id（runtime.sessionRepo）
+  //   sessionRepo 通过 runtime handle 反射取（与 ipc-router 等模块同型 duck-type cast）。
+  const sessionRepo = (
+    runtime as unknown as {
+      sessionRepo?: {
+        getById: (id: string) => { activeModelId: string | null } | null;
+        setActiveModel: (id: string, modelId: string | null) => void;
+      };
+    }
+  ).sessionRepo;
+  if (!sessionRepo) {
+    console.warn(
+      '[shanhai] sessionRepo not exposed on runtime handle; session-level model binding disabled',
+    );
+  }
+  const modelsHandler = attachModelsSettingsIpc({
+    dataDir: opts.dataDir,
+    getSessionActiveModelId: (sessionId) => {
+      if (!sessionRepo) return null;
+      try {
+        return sessionRepo.getById(sessionId as never)?.activeModelId ?? null;
+      } catch {
+        return null;
+      }
+    },
+  });
+  // catalog CRUD
+  ipcMain.handle(
+    'shanhai.models.list',
+    wrapHandler('shanhai.models.list', () => modelsHandler.list()),
+  );
+  ipcMain.handle(
+    'shanhai.models.add',
+    wrapHandler('shanhai.models.add', (params: never) => modelsHandler.add(params)),
+  );
+  ipcMain.handle(
+    'shanhai.models.update',
+    wrapHandler('shanhai.models.update', (params: never) => modelsHandler.update(params)),
+  );
+  ipcMain.handle(
+    'shanhai.models.remove',
+    wrapHandler('shanhai.models.remove', (params: never) => modelsHandler.remove(params)),
+  );
+  ipcMain.handle(
+    'shanhai.models.setDefault',
+    wrapHandler('shanhai.models.setDefault', (params: never) =>
+      modelsHandler.setDefault(params),
+    ),
+  );
+  // §19 M5+ / v1.92+ Models-rescue：模型配置探活（铸·模提交前真实发一次最简 chat）。
+  //   不写盘，仅网络可达性 + 鉴权校验；成功后才让 UI 调 add / update 落盘。
+  //   handler 是 async —— wrapHandler 默认 await Promise（§Settings-redesign §B.5 contract）。
+  ipcMain.handle(
+    'shanhai.models.testValidity',
+    wrapHandler('shanhai.models.testValidity', (params: never) =>
+      modelsHandler.testValidity(params),
+    ),
+  );
+  // §19 M5+ / v1.92+ Models-rescue：per-session 模型绑定（写 SQLite）
+  //   envelope: { sessionId, modelId | null }
+  //   handler: setActiveModel 写盘 → resolveModelForSession 拿视图 → 返 envelope
+  //   UI 端调此 channel 后：
+  //     - 立即刷新右栏 maxContext（renderer 端按 model.maxContext 渲染）
+  //     - mid-run 切换：先 session.interrupt → 本 channel → session.send（新 run 走新 provider）
+  ipcMain.handle(
+    'shanhai.session.setActiveModel',
+    wrapHandler<{ sessionId: string; modelId: string | null }, never>(
+      'shanhai.session.setActiveModel',
+      (params) => {
+        if (!sessionRepo) {
+          return {
+            ok: false,
+            error: {
+              code: 'E_NOT_READY',
+              userMessage: 'sessionRepo not bound, per-session model binding unavailable',
+              retryable: false,
+            },
+          } as never;
+        }
+        const sid = params?.sessionId as import('@shanhai/contracts').SessionId;
+        if (typeof sid !== 'string' || sid.length === 0) {
+          return {
+            ok: false,
+            error: {
+              code: 'E_BAD_REQUEST',
+              userMessage: 'sessionId required',
+              retryable: false,
+            },
+          } as never;
+        }
+        try {
+          sessionRepo.setActiveModel(sid, params.modelId ?? null);
+        } catch (e) {
+          return {
+            ok: false,
+            error: {
+              code: 'E_NOT_FOUND',
+              userMessage: `session.setActiveModel failed: ${(e as Error)?.message ?? String(e)}`,
+              retryable: false,
+            },
+          } as never;
+        }
+        return modelsHandler.setSessionActiveModel({
+          sessionId: sid,
+          modelId: params.modelId ?? null,
+        }) as never;
+      },
+    ),
+  );
+  // §19 M5+ / v1.92+ Models-rescue：renderer 端右栏顶部 contextWindow 拉取入口
+  //   - 单次 IPC 拿解析后的 model card（含 maxContext / displayName）
+  //   - 解析路径：session.activeModelId → catalog.activeModelId → null
+  ipcMain.handle(
+    'shanhai.session.getActiveModel',
+    wrapHandler<{ sessionId: string }, never>(
+      'shanhai.session.getActiveModel',
+      (params) => {
+        const sid = params?.sessionId as import('@shanhai/contracts').SessionId;
+        if (typeof sid !== 'string' || sid.length === 0) {
+          return {
+            ok: false,
+            error: {
+              code: 'E_BAD_REQUEST',
+              userMessage: 'sessionId required',
+              retryable: false,
+            },
+          } as never;
+        }
+        return modelsHandler.getSessionActiveModel({ sessionId: sid }) as never;
+      },
+    ),
   );
 
   // §19 M5-06 — 崩溃现场捕获 + 自动重启（3 次上限）

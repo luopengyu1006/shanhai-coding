@@ -73,6 +73,14 @@ const IPC_WHITELIST = Object.freeze([
   'shanhai.session.tags.set',
   'shanhai.session.archive',
   'shanhai.session.export',
+  'shanhai.models.add',
+  'shanhai.models.list',
+  'shanhai.models.remove',
+  'shanhai.models.setDefault',
+  'shanhai.models.update',
+  'shanhai.models.testValidity',
+
+
   'shanhai.memorySettings.archiveStale',
   'shanhai.memorySettings.list',
   'shanhai.memorySettings.setInjection',
@@ -84,6 +92,9 @@ const IPC_WHITELIST = Object.freeze([
   'shanhai.session.history.load',
   // §P2-D — 单条 / 批量删除会话（点 sidebar 删除按钮触发）
   'shanhai.session.delete',
+  'shanhai.session.getActiveModel',
+  'shanhai.session.setActiveModel',
+
   // § permission / question
   'shanhai.permission.decide',
   'shanhai.permission.rules.list',

@@ -4,6 +4,7 @@ import { MIGRATION_002_INDEX_VECTORS_SQL } from './migrations/002_index_vectors.
 import { MIGRATION_003_SESSION_INTERRUPTED_STATUS_SQL } from './migrations/003_session_interrupted_status.ts';
 import { MIGRATION_004_TRACE_COLUMNS_SQL } from './migrations/004_trace_columns.ts';
 import { MIGRATION_005_SESSION_ACTIVE_SKILL_SQL } from './migrations/005_session_active_skill.ts';
+import { MIGRATION_006_SESSION_ACTIVE_MODEL_ID_SQL } from './migrations/006_session_active_model_id.ts';
 
 export interface Migration {
   version: number;
@@ -29,6 +30,12 @@ export const MIGRATIONS: readonly Migration[] = [
     version: 5,
     description: 'session_active_skill',
     sql: MIGRATION_005_SESSION_ACTIVE_SKILL_SQL,
+  },
+  // §19 M5+ / v1.92+ Models-rescue：session.active_model_id 列（per-session 模型绑定）
+  {
+    version: 6,
+    description: 'session_active_model_id',
+    sql: MIGRATION_006_SESSION_ACTIVE_MODEL_ID_SQL,
   },
 ];
 

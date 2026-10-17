@@ -30,6 +30,7 @@ import {
   useEffect,
   useMemo,
   useRef,
+  useState,
   useSyncExternalStore,
 } from 'react';
 import { useShanhaiActions } from './hooks/useShanhaiActions.ts';
@@ -61,7 +62,30 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
   // §C-rightpane-session-agg：右栏「本会话」视图 store + dispatch
   const sessionDashboardStore = useSessionDashboardStoreHandle();
   const sessionDashboardDispatch = useSessionDashboardDispatch();
-  const actions = useShanhaiActions(api);
+  // §19 M5+ / v1.92+ Models-rescue：当前 chat 头部 ModelSwitcher 选中的 modelId。
+  //   - 由 ZhCenterColumn → ModelSwitcher.onChanged 回调写入
+  //   - 透传给 useShanhaiActions → ensureActiveSession 在 session.create 时把 modelId
+  //     写入 SQLite sessions.active_model_id → 下一条 send 时 chat adapter 按 sid
+  //     解析到该 provider，不再落 echo fallback。
+  //   - 设计：useState 锁定引用稳定 → AppPropsBootstrap 每次 render 同一份 getter
+  //     → 不会让 useShanhaiActions 内 useCallback 的 deps 抖动导致 InputBox 重建。
+  const [currentModelId, setCurrentModelId] = useState<string | null>(null);
+  // §Models-rescue：getter 包成 useCallback 包装的版本（依赖 currentModelId），
+  //   每次 currentModelId 变化 getter 引用变；useShanhaiActions 内 ensureActiveSession
+  //   的 useCallback deps 含 getCurrentModelId → ModelSwitcher 切完模型后下次
+  //   onSend 自动拿到新 modelId。
+  const getCurrentModelId = useCallback((): string | null => currentModelId, [currentModelId]);
+  // §Models-rescue：onModelChanged 回调（ZhCenterColumn → ModelSwitcher.onChanged 写入）
+  //   useCallback([]) 锁定引用稳定 —— 父组件 render 时不会传新函数 → ModelSwitcher
+  //   不会因 prop 抖动重渲染。
+  const onModelChanged = useCallback(
+    (input: { modelId: string | null; model: unknown }): void => {
+      void input.model;
+      setCurrentModelId(input.modelId);
+    },
+    [],
+  );
+  const actions = useShanhaiActions(api, { getCurrentModelId });
 
   // §Budget-synth-refactor：把合成逻辑提到 ./store/synthetic-budget.ts（纯函数），这里只剩：
   //   - dedupe ref（fingerprint 命中跳过 dispatch）
@@ -389,26 +413,35 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
   //   - 实时叠加：run.completed → sessionDashboardDispatch({type:'update', delta:{...}})
   // ───────────────────────────────────────────────────────────────────
   const resolveWindowTokens = useCallback(
-    async (_modelProviderId: string | null, _modelId: string | null): Promise<number | null> => {
-      // §C-rightpane-window-tokens：用户要求「优先从配置文件获取，没有则 120_000」。
-      //   配置路径：shanhai.config.get → 读 chat.windowTokens（如有）。
-      //   - 没接通 IPC（api=null）→ 直接 null，让 caller 用 120_000 兜底
-      //   - 配置 key 不存在（schema 还未支持 windowTokens）→ null，同上兜底
-      //   - 配置值 ≤ 0 → null，视为"未配置"
-      if (!api) return null;
+    async (
+      _modelProviderId: string | null,
+      _modelId: string | null,
+      sessionId?: string | null,
+    ): Promise<number | null> => {
+      // §C-rightpane-window-tokens + §19 M5+ / v1.92+ Models-rescue：
+      //   v1.92 之前：读 shanhai.config.get → chat.windowTokens（已弃用）
+      //   v1.92+：调 shanhai.session.getActiveModel 拿当前 session 的模型卡
+      //     → maxContext 直接是上下文窗口上限（与右栏顶部"已用 / 上限"直接关联）。
+      //     解析路径：session.activeModelId → catalog.activeModelId → null
+      //   兼容：fallback 120_000（旧默认）—— 调不通 IPC 时保持旧行为。
+      if (!api) return 120_000;
       try {
-        const env = await api.invoke('shanhai.config.get', { key: 'chat' }, cryptoRid());
-        if (!env.ok) return null;
-        const r = (env as { result?: unknown }).result as
-          | { windowTokens?: number | null; providerId?: string | null; modelId?: string | null }
-          | undefined
-          | null;
-        if (!r) return null;
-        const wt = r.windowTokens;
-        if (typeof wt === 'number' && wt > 0) return wt;
-        return null;
+        // 1) 优先：调新 IPC 拿 session 当前的模型卡 maxContext
+        if (sessionId && sessionId.length > 0) {
+          const env = await api.invoke(
+            'shanhai.session.getActiveModel',
+            { sessionId },
+            cryptoRid(),
+          );
+          if (env.ok) {
+            const r = (env as { result?: { model?: { maxContext?: number } | null } }).result;
+            const mc = r?.model?.maxContext;
+            if (typeof mc === 'number' && mc > 0) return mc;
+          }
+        }
+        return 120_000;
       } catch {
-        return null;
+        return 120_000;
       }
     },
     [api],
@@ -439,7 +472,14 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
           // §C-rightpane-window-tokens：取最匹配的 chat 配置；不阻塞 hydrate（fallback 120_000 由 reducer/UI 兜底）
           (async () => {
             const lp = sessionDashboardStore.getState().bySession[sessionId]?.lastModel;
-            return resolveWindowTokens(lp?.providerId ?? null, lp?.modelId ?? null);
+            // §19 M5+ / v1.92+ Models-rescue：把 sessionId 透传，让 resolveWindowTokens
+            //   走新 IPC shanhai.session.getActiveModel 拿 maxContext（旧路径读
+            //   shanhai.config.get 已弃用）。lp 仍保留向后兼容（如未来 schema 调整）。
+            return resolveWindowTokens(
+              lp?.providerId ?? null,
+              lp?.modelId ?? null,
+              sessionId,
+            );
           })(),
         ]);
         const aggResp = (aggEnv as { ok: boolean; result?: unknown }).result as
@@ -671,6 +711,9 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
       onSend: actions.onSend,
       onInterrupt: actions.onInterrupt,
       onSelectSession: actions.onSelectSession,
+      // §19 M5+ / v1.92+ Models-rescue：模型切换回调（chat 头部 ModelSwitcher →
+      //   ZhCenterColumn.onModelChanged → App.onModelChanged → 这里 setCurrentModelId）
+      onModelChanged,
       onCreateSession: () => {
         void actions.onCreateSession();
       },
@@ -694,6 +737,9 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
     sessionDashboardState,
     onRefreshDashboardV2,
     onChangeDashboardV2Scope,
+    // §Models-rescue：onModelChanged 引用稳定（useCallback []），可放可不放；
+    //   显式列入更稳妥。
+    onModelChanged,
   ]);
 
   return <App {...merged} />;

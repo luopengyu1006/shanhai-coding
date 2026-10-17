@@ -61,6 +61,7 @@
 .skills-catalog-panel,
 .trace-panel,
 .mcp-settings-panel,
+.models-settings-panel,
 .dashboard-v2 {
   display: flex;
   flex-direction: column;
@@ -1412,4 +1413,184 @@
 }
 .dashboard .empty::after {
   bottom: 8px;
+}
+/* ============================================================================
+ * §19 M5+ / v1.92+ Models-rescue：chat 头部模型切换器（slot 紧凑版）
+ *   嵌入到 InputBox 的「发送按钮左边」—— `.input-buttons` flex 容器。
+ *   外层 .model-switcher-slot = <details>，下拉菜单 position: absolute 弹在
+ *   trigger 上方（避免被 input-box-frame 裁切）。
+ * ========================================================================== */
+.model-switcher-slot {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+.model-switcher-slot > summary {
+  list-style: none;
+}
+.model-switcher-slot > summary::-webkit-details-marker {
+  display: none;
+}
+.model-switcher-trigger-slot {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  background: transparent;
+  color: var(--zh-ink);
+  border: 1px solid var(--zh-line);
+  border-radius: 3px;
+  font-family: var(--zh-font-sans);
+  font-size: 11px;
+  cursor: pointer;
+  user-select: none;
+  max-width: 160px;
+}
+.model-switcher-trigger-slot:hover {
+  border-color: var(--zh-jade);
+}
+.model-switcher-trigger-slot[data-empty="true"] {
+  color: var(--zh-ink-mute);
+  border-style: dashed;
+}
+.model-switcher-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+}
+.model-switcher-caret-slot {
+  color: var(--zh-ink-mute);
+  font-size: 9px;
+  flex-shrink: 0;
+}
+.model-switcher-menu-slot {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 4px);
+  z-index: 50;
+  min-width: 180px;
+  max-width: 280px;
+  max-height: 240px;
+  overflow-y: auto;
+  background: var(--zh-bg-elevated);
+  border: 1px solid var(--zh-line);
+  border-radius: 4px;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.4);
+  display: flex;
+  flex-direction: column;
+}
+.model-switcher-item-slot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 5px 10px;
+  background: transparent;
+  color: var(--zh-ink);
+  border: none;
+  border-bottom: 1px solid var(--zh-line);
+  font-family: var(--zh-font-sans);
+  font-size: 11px;
+  cursor: pointer;
+  text-align: left;
+}
+.model-switcher-item-slot:last-child {
+  border-bottom: none;
+}
+.model-switcher-item-slot:hover {
+  background: var(--zh-jade-tint, rgba(95, 164, 156, 0.12));
+}
+.model-switcher-item-slot[data-active="true"] {
+  background: var(--zh-jade-tint, rgba(95, 164, 156, 0.18));
+  color: var(--zh-jade);
+}
+.model-switcher-item-name-slot {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+}
+.model-switcher-item-badge-slot {
+  font-size: 10px;
+  color: var(--zh-jade);
+  font-weight: 600;
+  flex-shrink: 0;
+}
+.model-switcher-empty-slot {
+  margin: 0;
+  padding: 10px 12px;
+  color: var(--zh-ink-mute);
+  font-size: 11px;
+  text-align: center;
+}
+.model-switcher-error-slot {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 4px);
+  z-index: 60;
+  min-width: 180px;
+  margin: 0;
+  padding: 4px 8px;
+  background: rgba(226, 59, 43, 0.12);
+  border-left: 3px solid var(--zh-vermilion, #e23b2b);
+  border-radius: 3px;
+  color: var(--zh-ink);
+  font-size: 11px;
+}
+.model-switcher-confirm-slot {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 4px);
+  z-index: 60;
+  min-width: 220px;
+  max-width: 280px;
+  padding: 10px 12px;
+  background: var(--zh-bg-elevated);
+  border: 1px solid var(--zh-jade);
+  border-radius: 4px;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.4);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  color: var(--zh-ink);
+  font-size: 11px;
+}
+.model-switcher-confirm-slot p {
+  margin: 0;
+}
+.model-switcher-confirm-slot p b {
+  color: var(--zh-jade);
+}
+.model-switcher-confirm-slot small {
+  color: var(--zh-ink-mute);
+  font-size: 10px;
+}
+.model-switcher-confirm-actions-slot {
+  display: flex;
+  gap: 6px;
+  justify-content: flex-end;
+  margin-top: 4px;
+}
+.model-switcher-confirm-actions-slot button {
+  background: var(--zh-bg, #0b0c10);
+  color: var(--zh-ink);
+  border: 1px solid var(--zh-line);
+  border-radius: 3px;
+  padding: 3px 10px;
+  font-family: var(--zh-font-sans);
+  font-size: 10px;
+  cursor: pointer;
+}
+.model-switcher-confirm-actions-slot button:last-child {
+  background: var(--zh-jade-tint, rgba(95, 164, 156, 0.18));
+  border-color: var(--zh-jade);
+  color: var(--zh-jade);
+}
+.model-switcher-confirm-actions-slot button:hover:not(:disabled) {
+  border-color: var(--zh-jade);
+}
+.model-switcher-confirm-actions-slot button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }

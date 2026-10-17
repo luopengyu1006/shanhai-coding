@@ -693,12 +693,19 @@ export class IpcRouter {
    */
   private handleSessionCreate(envelope: unknown): unknown {
     const envObj = (envelope && typeof envelope === 'object' ? envelope : {}) as {
-      params?: { title?: unknown; workspaceRoot?: unknown; profileId?: unknown };
+      params?: {
+        title?: unknown;
+        workspaceRoot?: unknown;
+        profileId?: unknown;
+        // §19 M5+ / v1.92+ Models-rescue：新建会话时直接绑模型（不传 → null）
+        modelId?: unknown;
+      };
     };
     const params = (envObj.params && typeof envObj.params === 'object' ? envObj.params : {}) as {
       title?: unknown;
       workspaceRoot?: unknown;
       profileId?: unknown;
+      modelId?: unknown;
     };
     const repo = (
       this.runtime as unknown as {
@@ -710,6 +717,8 @@ export class IpcRouter {
             profileId: string;
             budget: unknown;
             title?: string;
+            // §19 M5+ / v1.92+ Models-rescue：activeModelId 可选
+            activeModelId?: string | null;
           }) => unknown;
         };
       }
@@ -740,6 +749,11 @@ export class IpcRouter {
         costUsd: 0,
         cachedTokens: 0,
       };
+      // §19 M5+ / v1.92+ Models-rescue：modelId 可空（走 catalog.activeModelId 兜底）
+      const activeModelId =
+        typeof params.modelId === 'string' && params.modelId.length > 0
+          ? params.modelId
+          : null;
       const created = repo.create({
         id: sid,
         workspaceRoot: wsRoot,
@@ -747,6 +761,7 @@ export class IpcRouter {
         profileId,
         budget,
         title,
+        activeModelId,
       });
       return { ok: true, result: { sessionId: sid, session: created ?? null } };
     } catch (e) {
@@ -884,6 +899,25 @@ export class IpcRouter {
         ...(reflectProjectKey !== undefined ? { reflectProjectKey } : {}),
         ...(this.runtime.userId !== undefined ? { reflectUserId: this.runtime.userId } : {}),
       } as never);
+      // §19 M5+ / v1.92+ Models-rescue：send 触发的 run.completed 后释放 pool slot。
+      //   这是用户报告"新建会话后立刻报 E_POOL_CAPACITY"的根治之一。
+      //   - out.done 是 RunOutcome 的 Promise，settle 后必然收到 run.completed 事件
+      //     （成功 / failed / interrupted 都会派发，见 orchestrator.ts runLoop 末尾）
+      //   - 释放与 subscribe-refcount 释放独立：这里专门清"send 期间的临时持有"，
+      //     即便 renderer 忘了 unsubscribe（refcount 路径不释放），下一次 send 也能
+      //     拿到 slot
+      //   - §0.1 hard rule 10：不抛错，吞 release 抛错（不应抛，runtime pool 已幂等）
+      void out.done
+        .then(() => {
+          try {
+            this.pool?.release(sessionId);
+          } catch {
+            /* swallow */
+          }
+        })
+        .catch(() => {
+          /* run 异常时 runLoop catch 已派发 run.completed，done 仍 settle */
+        });
       return { ok: true, result: { runId: out.runId, messageId: '' } };
     } catch (e) {
       // §M5-08 / §B 后续 PR：orchestrator 真正接通后会删
@@ -962,18 +996,50 @@ export class IpcRouter {
     runId: string | undefined,
   ): unknown {
     if (!sessionId) return notFoundSessionError('session.interrupt');
-    // orchestrator 没有公开 abort-by-sessionId API；Step 1 留作 best-effort：
-    //   调 orchestrator.getState 验证 session 存在，runId 缺省 → 返 ok=true 让 renderer 知道已收到请求。
+    if (!runId) {
+      return {
+        ok: false,
+        error: makeError('E_BAD_REQUEST', 'session.interrupt: runId required', false),
+      };
+    }
+    // §19 M5+ / v1.92+ Models-rescue：调 orchestrator.abortRun 真触发 abort
+    //   signal.aborted → consumeChatStream 跳出 → run 收尾（run.completed status=aborted）。
+    //   用途 1：用户在 chat 头部点「停止」（reason='user_request'）
+    //   用途 2：用户中途切模型 → confirm → interrupt(reason='switch_model') → setActive → send
+    const ok = this.runtime.orchestrator.abortRun(
+      runId as RunId,
+      'user_request',
+    );
+    if (!ok) {
+      return {
+        ok: false,
+        error: makeError(
+          'E_NOT_FOUND',
+          `session.interrupt: no active run for runId=${runId}`,
+          false,
+        ),
+      };
+    }
     const state = this.runtime.orchestrator.getState(sessionId);
-    return { ok: true, result: { sessionId, state, runId: (runId ?? '') as RunId } };
+    return { ok: true, result: { sessionId, runId: runId as RunId, state } };
   }
 
   private handleSessionSubscribe(sessionId: SessionId | undefined): unknown {
     if (!sessionId) return notFoundSessionError('session.subscribe');
-    try {
-      this.pool?.acquire(sessionId);
-    } catch (e) {
-      return lockError(e, 'session.subscribe');
+    let bucket = this.subsBySession.get(sessionId);
+    const isFirstSubscriber = bucket === undefined || bucket.size === 0;
+    // §19 M5+ / v1.92+ Models-rescue：subscribe 用 refcount 管理 pool.acquire。
+    //   - 第一个 subscriber 进入 → acquire（之前旧版无脑 acquire，每次新会话订阅都
+    //     永久占一个 pool slot；切会话不释放 → 4 次后 E_POOL_CAPACITY）
+    //   - 后续同 sessionId 的 subscriber 进来 → 仅注册 callback，不重复 acquire
+    //     （pool.acquire 自身同 sid 幂等，但本改法顺便把它收敛到 refcount 边界，
+    //      让 IPC 契约意图更清晰）
+    if (isFirstSubscriber && this.pool) {
+      try {
+        this.pool.acquire(sessionId);
+      } catch (e) {
+        return lockError(e, 'session.subscribe');
+      }
     }
     const id = this.nextSubscriptionId++;
     // §34.4.2 Phase 4 P0 / L5.4a（v1.75）/ ADR-0067：caller 改走 pool.subscribe
@@ -987,7 +1053,6 @@ export class IpcRouter {
     const off = this.runtime.pool.subscribe(sessionId, (event) => {
       this.route({ sessionId, event });
     });
-    let bucket = this.subsBySession.get(sessionId);
     if (!bucket) {
       bucket = new Map();
       this.subsBySession.set(sessionId, bucket);
@@ -1003,6 +1068,7 @@ export class IpcRouter {
     if (!sessionId) return notFoundSessionError('session.unsubscribe');
     const bucket = this.subsBySession.get(sessionId);
     const entry = subscriptionId !== undefined ? bucket?.get(subscriptionId) : undefined;
+    let releasedPool = false;
     if (entry) {
       try {
         entry.unsubscribeOrchestrator();
@@ -1010,9 +1076,20 @@ export class IpcRouter {
         // ignore
       }
       bucket?.delete(entry.id);
-      if (bucket && bucket.size === 0) this.subsBySession.delete(sessionId);
+      if (bucket && bucket.size === 0) {
+        this.subsBySession.delete(sessionId);
+        // §19 M5+ / v1.92+ Models-rescue：最后一个 subscriber 离开 → release。
+        //   这是修复 pool slot 累积的核心路径（与 subscribe 的 refcount 对称）。
+        //   不抛错（§0.1 hard rule 10）：session 可能已不存在 / 已被中断 → release
+        //   返 false 也接受；不影响 unsubscribe 主流程。
+        try {
+          releasedPool = this.pool?.release(sessionId) ?? false;
+        } catch {
+          releasedPool = false;
+        }
+      }
     }
-    return { ok: true, result: { released: !!entry } };
+    return { ok: true, result: { released: !!entry, releasedPool } };
   }
 
   // ───── §19 M5-11 / ADR-0043：任务面板 7 channel 私有方法 ─────

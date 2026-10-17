@@ -26,6 +26,8 @@ export interface SessionRow {
   // §34.4.1 Phase 3 余项 / L1.6 / ADR-0068（v1.76）：session.activeSkill 列
   //   v1.74 之前无 SQLite 列；v1.76 migration 005 新增；rowToSession 真读
   active_skill: string | null;
+  // §19 M5+ / v1.92+ Models-rescue：per-session 模型绑定（migration 006 新增）
+  active_model_id: string | null;
 }
 
 /** §19 M5-09 / ADR-0046：轻量列表视图（history list 返回） */
@@ -53,6 +55,11 @@ function rowToSession(row: SessionRow): Session {
     //   v1.74 L5.3 占位 null；v1.76 写入路径（Orchestrator.runLoop 收尾前
     //   setActiveSkill）真接 SQLite；rowToSession 真读
     activeSkill: row.active_skill,
+    // §19 M5+ / v1.92+ Models-rescue：activeModelId 真读 SQLite 列。
+    //   v1.92 之前占位 null；migration 006 新增列；rowToSession 真读。
+    //   UI 切模型：SessionRepository.setActiveModel → 此字段 → llm-bridge 按
+    //   sessionId 选对应 provider。
+    activeModelId: row.active_model_id,
     status: row.status,
     parentSessionId: row.parent_session_id ? (row.parent_session_id as SessionId) : null,
     createdAt: row.created_at as IsoTimestamp,
@@ -77,6 +84,8 @@ export interface CreateSessionInput {
   // [PROGRESS §84] / ADR-0066 / §34.4.2 L5.3 — activeSkill 占位
   //   v1 始终 null；L1.6 续卡补全 session-level activeSkill 持久化
   activeSkill?: string | null;
+  // §19 M5+ / v1.92+ Models-rescue：创建时直接绑模型（不传 → 走 models.json.activeModelId）
+  activeModelId?: string | null;
 }
 
 export class SessionRepository extends Repository {
@@ -85,9 +94,11 @@ export class SessionRepository extends Repository {
     this.run(
       `INSERT INTO session (
         id, parent_session_id, title, workspace_root, project_key, profile_id, status,
-        created_at, updated_at, last_event_seq, budget_json, totals_json, tags_json
+        created_at, updated_at, last_event_seq, budget_json, totals_json, tags_json,
+        active_model_id
       ) VALUES ($id, $parent_session_id, $title, $workspace_root, $project_key, $profile_id,
-        'idle', $created_at, $updated_at, 0, $budget_json, $totals_json, '[]')`,
+        'idle', $created_at, $updated_at, 0, $budget_json, $totals_json, '[]',
+        $active_model_id)`,
       {
         $id: input.id,
         $parent_session_id: input.parentSessionId ?? null,
@@ -99,6 +110,7 @@ export class SessionRepository extends Repository {
         $updated_at: now,
         $budget_json: JSON.stringify(input.budget),
         $totals_json: JSON.stringify(EMPTY_RUN_USAGE),
+        $active_model_id: input.activeModelId ?? null,
       },
     );
     const created = this.getById(input.id);
@@ -299,6 +311,29 @@ export class SessionRepository extends Repository {
       'UPDATE session SET active_skill = $name, updated_at = $now WHERE id = $id',
       {
         $name: name,
+        $now: new Date().toISOString(),
+        $id: id,
+      },
+    );
+    if (result.changes === 0) {
+      throw new Error(`session not found: ${id}`);
+    }
+  }
+
+  /**
+   * §19 M5+ / v1.92+ Models-rescue：写入 session.activeModelId（per-session 模型绑定）。
+   *   - modelId === null → 清空（回退到 models.json.activeModelId 兜底）
+   *   - modelId 非 null → 持久化到 SQLite
+   *   - 不存在 → 抛错（与 setActiveSkill / setArchived / setStatus 一致）
+   *   - mid-run 切换流程：UI → shanhai.session.setActiveModel → 此方法 → 写盘
+   *     → 下一次 session.send 由 llm-bridge.getProviderForSession 拉到新值
+   *   - 当前正在跑的 run 沿用旧值（§0.1 hard rule 10：避免半路切上下文让 LLM 困惑）
+   */
+  setActiveModel(id: SessionId, modelId: string | null): void {
+    const result = this.run(
+      'UPDATE session SET active_model_id = $modelId, updated_at = $now WHERE id = $id',
+      {
+        $modelId: modelId,
         $now: new Date().toISOString(),
         $id: id,
       },

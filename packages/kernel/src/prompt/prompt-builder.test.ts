@@ -12,6 +12,8 @@ function buildSession(): Session {
     // [PROGRESS §84] / ADR-0066 — 测试 fixture 占位；真值由 deriveProjectKeyId 提供
     projectKey: asProjectKeyId('p1'),
     activeSkill: null,
+    // §19 M5+ / v1.92+ Models-rescue：activeModelId 占位 null
+    activeModelId: null,
     status: 'running',
     parentSessionId: null,
     createdAt: '2026-09-23T10:00:00.000Z',

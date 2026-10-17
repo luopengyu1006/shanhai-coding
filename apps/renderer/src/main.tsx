@@ -1,4 +1,4 @@
-import { Fragment, type ReactNode, useEffect, useRef, useState } from 'react';
+import { Fragment, type ReactNode, useCallback, useEffect, useRef, useState } from 'react';
 import { type ChannelStatus, ChannelStatusBar } from './app/channel-status.tsx';
 import {
   type EmbeddingConsentRecord,
@@ -27,6 +27,7 @@ import {
 } from './components/chat/ChatMessage.tsx';
 import { SettingsDialog, type SettingsTab } from './components/overlays/SettingsDialog.tsx';
 import { TaskDrawer } from './components/overlays/TaskDrawer.tsx';
+import { ModelSwitcher } from './app/model-switcher.tsx';
 import { SessionList } from './components/session/SessionList.tsx';
 import { useDashboardPanelProps } from './hooks/panels/use-dashboard-panel-props.ts';
 import { useMcpSettingsPanelProps } from './hooks/panels/use-mcp-settings-panel-props.ts';
@@ -197,6 +198,10 @@ export interface AppProps {
   ): void;
   onSelectSession(id: string): void;
   onCreateSession(): void;
+  // §19 M5+ / v1.92+ Models-rescue：模型切换回调（chat 头部 ModelSwitcher.onChanged）。
+  //   不传 → ModelSwitcher 不会触发回写，但 useShanhaiActions 仍可独立跑（只是
+  //   session.create 时拿不到 modelId，落 echo fallback —— 旧行为兼容）。
+  onModelChanged?: (input: { modelId: string | null; model: unknown }) => void;
   /** §P2-D — 单条删除（不传则 SessionList 不显示删除按钮） */
   onDeleteSession?: ((id: string) => void) | undefined;
   /** §P2-D — 清空所有（不传则不显示「清空」按钮） */
@@ -814,6 +819,17 @@ function ZhCenterColumn(props: {
   onSend: AppProps['onSend'];
   onInterrupt?: AppProps['onInterrupt'];
   busy: boolean;
+  // §19 M5+ / v1.92+ Models-rescue：mid-run 切模型的救援 replay callback
+  //   父组件 buildHistoryForSend 构造 history → 调 session.send
+  onRescueSend?: (input: { sessionId: string; text: string; history: unknown[] }) => void;
+  // 模型切换后通知（父组件可刷新右栏 contextWindow）
+  onModelChanged?: (input: { modelId: string | null; model: unknown }) => void;
+  // §19 M5+ / v1.92+ Models-rescue：mid-run 救援需要的最近一条 user 文本
+  //   父组件（App）记录到 lastUserText，传给 ModelSwitcher 做 replay。
+  lastUserText?: string;
+  // §19 M5+ / v1.92+ Models-rescue：catalog version token（每次新增/删除/更新
+  //   模型后自增），ModelSwitcher useEffect 依赖此值触发重新拉 catalog。
+  catalogVersion?: number;
 }): ReactNode {
   return (
     <main className="zh-center">
@@ -862,6 +878,32 @@ function ZhCenterColumn(props: {
             busy={props.busy}
             multiLine
             persistKey={props.activeSessionId ?? '__unbound'}
+            // §19 M5+ / v1.92+ Models-rescue：模型选择器嵌入到「发送按钮左边」。
+            //   紧凑 trigger 只显示 active.displayName；点击展开下拉菜单。
+            //   catalogVersion 变化 → ModelSwitcher 重新拉 catalog →
+            //   「设置 → 模型」新增/删除/更新 后立即可见。
+            modelSwitcherSlot={
+              <ModelSwitcher
+                sessionId={props.activeSessionId}
+                running={props.busy}
+                runId={
+                  (props.runsBySession?.[props.activeSessionId ?? ''] ?? [])
+                    .slice(-1)[0]?.runId ?? null
+                }
+                {...(props.catalogVersion !== undefined
+                  ? { catalogVersion: props.catalogVersion }
+                  : {})}
+                onRescueReplay={({ sessionId, targetModelId }) => {
+                  // mid-run 救援第 3 步：父组件记 lastUserText，重发同一段 user 文本
+                  if (props.lastUserText && props.lastUserText.length > 0) {
+                    props.onSend(props.lastUserText);
+                  }
+                  void sessionId;
+                  void targetModelId;
+                }}
+                {...(props.onModelChanged ? { onChanged: props.onModelChanged } : {})}
+              />
+            }
           />
         </div>
       </div>
@@ -899,6 +941,18 @@ export function App(props: AppProps): ReactNode {
   // v1.83+ 阶段 C：任务抽屉 + 设置弹窗 的开关（顶栏图标按钮触发）。
   // settingsTab 持久化在 App 层 —— 用户切回时定位到上次所在 tab。
   const [taskDrawerOpen, setTaskDrawerOpen] = useState<boolean>(false);
+  // §19 M5+ / v1.92+ Models-rescue：mid-run 救援需要"最近一条 user 文本"做 replay。
+  //   用户在 InputBox 发送后即记录；切模型确认后由 rescue 回调取用。
+  //   注意：caller 拿到的 lastUserText 是最近"已发送"的（不在 draft）；rescue 后用户
+  //   需等新 run 开始才能再编辑。
+  const [lastUserText, setLastUserText] = useState<string>('');
+  // §19 M5+ / v1.92+ Models-rescue：catalog version token（每次新增/删除/更新模型
+  //   后自增），让 chat 头部的 ModelSwitcher 重新拉 catalog —— 新模型在
+  //   发送按钮左边立即可见，无需刷新页面。
+  const [catalogVersion, setCatalogVersion] = useState<number>(0);
+  const bumpCatalogVersion = useCallback((): void => {
+    setCatalogVersion((v) => v + 1);
+  }, []);
   const [settingsOpen, setSettingsOpen] = useState<boolean>(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('mcp');
   const openTaskDrawer = () => setTaskDrawerOpen(true);
@@ -922,6 +976,20 @@ export function App(props: AppProps): ReactNode {
   const isCenterEmpty =
     visibleMessages.length === 0 &&
     (props.runsBySession?.[props.activeSessionId ?? '']?.length ?? 0) === 0;
+
+  // §19 M5+ / v1.92+ Models-rescue：wrap onSend 记 lastUserText（mid-run 救援 replay 用）
+  //   排除救援 replay 自己（信号字符串 '__models_rescue_replay__' 不持久化为 last）——
+  //   但实际救援是 setActive 完成后立即调 onSend(lastUserText)，不会传信号串，所以
+  //   无需排除。
+  const wrappedOnSend = useCallback(
+    (text: string): void => {
+      if (text.length > 0) {
+        setLastUserText(text);
+      }
+      props.onSend(text);
+    },
+    [props],
+  );
 
   // 浮层：YOLO / Uncommitted / Permission / Consent（位置脱离 grid 流动）
   const overlayNodes = buildOverlayNodes(props);
@@ -961,9 +1029,15 @@ export function App(props: AppProps): ReactNode {
           tracePanelProps={tracePanelProps}
           showTraceBar={traceHasRunId}
           isEmpty={isCenterEmpty}
-          onSend={props.onSend}
+          onSend={wrappedOnSend}
           onInterrupt={props.onInterrupt}
           busy={props.busy}
+          lastUserText={lastUserText}
+          catalogVersion={catalogVersion}
+          // §19 M5+ / v1.92+ Models-rescue：把 AppPropsBootstrap 的 onModelChanged
+          //   透传到 ZhCenterColumn → ModelSwitcher.onChanged → setCurrentModelId。
+          //   条件展开（exactOptionalPropertyTypes 不允许显式 undefined 赋值）
+          {...(props.onModelChanged ? { onModelChanged: props.onModelChanged } : {})}
         />
 
         {rightVisible ? (
@@ -987,6 +1061,9 @@ export function App(props: AppProps): ReactNode {
         dashboardPanelProps={dashboardPanelProps}
         // §7.8 / v1.87：记忆设置面板（panel 自取 IPC bridge）
         memorySettingsPanelProps={{ visible: true }}
+        // §19 M5+ / v1.92+ Models-rescue：models 面板（panel 自取 IPC bridge）
+        //   onModelsChanged 在 add/remove/update 后调，触发 chat 头部 ModelSwitcher 重新拉 catalog。
+        modelsSettingsPanelProps={{ visible: true, onModelsChanged: bumpCatalogVersion }}
       />
 
       {overlayNodes.permissionDialogNode}

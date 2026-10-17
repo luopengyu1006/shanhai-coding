@@ -31,6 +31,7 @@ import { createPortal } from 'react-dom';
 import { DashboardV2 } from '../../app/dashboard-v2.tsx';
 import { McpSettingsPanel } from '../../app/mcp-settings-panel.tsx';
 import { MemorySettingsPanel } from '../../app/memory-settings-panel.tsx';
+import { ModelsSettingsPanel } from '../../app/models-settings-panel.tsx';
 import { PermissionRulesPanel } from '../../app/permission-rules.tsx';
 import { SkillsCatalogPanel } from '../../app/skills-catalog.tsx';
 import type { useDashboardPanelProps } from '../../hooks/panels/use-dashboard-panel-props.ts';
@@ -39,7 +40,7 @@ import type { usePermissionRulesPanelProps } from '../../hooks/panels/use-permis
 import type { useSkillsCatalogPanelProps } from '../../hooks/panels/use-skills-catalog-panel-props.ts';
 
 /** 设置弹窗 tab 之一 */
-export type SettingsTab = 'mcp' | 'permission' | 'skills' | 'usage' | 'memory';
+export type SettingsTab = 'mcp' | 'permission' | 'skills' | 'usage' | 'memory' | 'models';
 
 const TAB_LABELS: ReadonlyArray<{ key: SettingsTab; label: string; sub: string }> = [
   { key: 'mcp', label: 'MCP', sub: '服务器' },
@@ -47,6 +48,8 @@ const TAB_LABELS: ReadonlyArray<{ key: SettingsTab; label: string; sub: string }
   { key: 'skills', label: 'Skills', sub: '技能目录' },
   { key: 'usage', label: '用量', sub: '费用统计' },
   { key: 'memory', label: '记忆', sub: '设置与列表' },
+  // §19 M5+ / v1.92+ Models-rescue：LLM 模型管理 tab
+  { key: 'models', label: '模型', sub: 'LLM 配置' },
 ];
 
 export interface SettingsDialogProps {
@@ -65,6 +68,13 @@ export interface SettingsDialogProps {
   dashboardPanelProps: ReturnType<typeof useDashboardPanelProps>;
   /** §7.8 / v1.87：记忆设置面板 props（panel 自取 IPC bridge） */
   memorySettingsPanelProps?: { visible: boolean };
+  /**
+   * §19 M5+ / v1.92+ Models-rescue：模型设置面板 props
+   *   - visible：是否展示
+   *   - onModelsChanged：catalog 写盘后通知父组件（用于触发 chat 头部 ModelSwitcher
+   *     重新拉 catalog —— 新增/删除/更新 后立即可见）
+   */
+  modelsSettingsPanelProps?: { visible: boolean; onModelsChanged?: () => void };
 }
 
 export function SettingsDialog(props: SettingsDialogProps): ReactNode {
@@ -197,6 +207,20 @@ export function SettingsDialog(props: SettingsDialogProps): ReactNode {
             hidden={props.tab !== 'memory'}
           >
             <MemorySettingsPanel visible={props.memorySettingsPanelProps?.visible ?? true} />
+          </div>
+          {/* §19 M5+ / v1.92+ Models-rescue：模型管理 tab（catalog CRUD + 默认） */}
+          <div
+            className="zh-settings-pane"
+            data-tab="models"
+            data-active={props.tab === 'models'}
+            hidden={props.tab !== 'models'}
+          >
+            <ModelsSettingsPanel
+              visible
+              {...(props.modelsSettingsPanelProps?.onModelsChanged
+                ? { onModelsChanged: props.modelsSettingsPanelProps.onModelsChanged }
+                : {})}
+            />
           </div>
         </div>
       </div>

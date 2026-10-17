@@ -313,6 +313,55 @@ export class Orchestrator {
     return this.states.get(sessionId) ?? 'await_input';
   }
 
+  /**
+   * 主动 abort 一个正在跑的 run。
+   *   - 命中 → 调 ac.abort(reason)；signal.aborted → consumeChatStream 跳出循环 → run 收尾
+   *     → aborts.delete + run.completed 事件广播（status='aborted'）。
+   *   - 不命中（runId 不存在 / 已结束）→ 返 false，caller 决定是否重试。
+   *
+   * §Models-rescue：本方法是「中途换模型救场」流程的中间件。
+   *   desktop IPC `shanhai.session.interrupt` → 此方法；abort 完成后再起新 run。
+   */
+  abortRun(runId: RunId, reason: 'user_request' | 'switch_model' = 'user_request'): boolean {
+    const ac = this.aborts.get(runId);
+    if (!ac) return false;
+    if (typeof reason === 'string') {
+      ac.abort(reason);
+    } else {
+      ac.abort();
+    }
+    return true;
+  }
+
+  /**
+   * §Models-rescue：取 runId 对应的 AbortSignal（若仍 active）。
+   *   用于 assembleLlmRequest 把 signal 透传给 LlmRequest → provider 的 fetch。
+   *   runId 不在 active 表（已结束）→ 返 undefined（provider 走无 signal 路径）。
+   */
+  private activeAbortSignal(runId: RunId): AbortSignal | undefined {
+    return this.aborts.get(runId)?.signal;
+  }
+
+  /**
+   * §Models-rescue：替换 chat adapter（让 mid-run 模型切换立即生效）。
+   *   旧实现 chat adapter 在构造时由 deps.chat 闭包捕获，运行时无法替换。
+   *   本方法用 "mutate deps.chat" 方式（与 abortRun 同型：caller 不重启 desktop
+   *   即可让下一条 LLM 调用走新 chat）。consumeChatStream 的 this.deps.chat(req)
+   *   每次都现取 → 新 chat 立即生效。
+   *   用途：desktop main.ts boot 后把 boot-probe 单 provider 替换为
+   *   session-aware（createSessionAwareChatAdapter）—— 见 main.ts v1.92+ 注释。
+   *   §0.1 hard rule 10：替换过程中正在跑的 run 仍走旧 chat；替换完成后
+   *   下一次 chat(req) 走新 chat。不会中断正在跑的流式响应。
+   */
+  setChat(chat: OrchestratorDeps['chat']): void {
+    (this.deps as { chat: OrchestratorDeps['chat'] }).chat = chat;
+  }
+
+  /** 当前所有 active run 的 id（调试 / IPC 列举用）。 */
+  activeRunIds(): readonly RunId[] {
+    return [...this.aborts.keys()];
+  }
+
   subscribe(sessionId: SessionId, fn: (e: AgentEvent) => void): () => void {
     let set = this.handlers.get(sessionId);
     if (!set) {
@@ -707,6 +756,9 @@ export class Orchestrator {
         ...midSystemMessages,
       ];
     }
+    // §Models-rescue：signal 是 optional（LlmRequest.signal?），exactOptionalPropertyTypes
+    //   模式不允许显式赋 undefined；只在有值时设。
+    const signal = this.activeAbortSignal(runId);
     return {
       role: 'executor',
       messages: allMessages,
@@ -722,6 +774,13 @@ export class Orchestrator {
         stableSystemMessages.length,
         allMessages.length,
       ),
+      // §Models-rescue：把 orchestrator 持有的 abort signal 透传给 provider。
+      //   provider 端 OpenAiCompatibleProvider.chatStream 把 signal 传给 fetch，
+      //   用户在「中途换模型救场」时 session.interrupt → ac.abort → fetch cancel →
+      //   HTTP 请求真停，runLoop 也立刻跳出。
+      //   旧实现没接 signal → 中途 abort 时 provider 还在跑，orchestrator 拿到
+      //   chunk 但 signal.aborted 已 true 主动 break 仍会浪费带宽 / 占用 fd。
+      ...(signal ? { signal } : {}),
       meta: { sessionId, runId, purpose: input.purpose ?? 'execute', attempt: 1 },
     };
   }
@@ -1069,6 +1128,8 @@ export class Orchestrator {
       //   本函数仅在 L0.2 stub 阶段被调；L0.4+ 注入真 session 时不再走此路径
       projectKey: '' as ProjectKeyId,
       activeSkill: null,
+      // §19 M5+ / v1.92+ Models-rescue：activeModelId stub 占位（null）
+      activeModelId: null,
       status: 'idle' as Session['status'],
       parentSessionId: null,
       createdAt: now,

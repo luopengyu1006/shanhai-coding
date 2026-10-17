@@ -190,11 +190,13 @@ export class EventStore extends Repository {
         id: sessionId,
         title: '',
         workspaceRoot: '',
-        // [PROGRESS §84] / ADR-0066 — fold 是兜底路径；projectKey/activeSkill
+        // [PROGRESS §84] / ADR-0066 — fold 是兜底路径；projectKey/activeSkill/activeModelId
         //   在纯事件流不可得，持久层有 session 行时 resolveSessionFallback 会
         //   再覆盖；此处先用空品牌占位，调用方必须在 finalize 前 patch
         projectKey: '' as ProjectKeyId,
         activeSkill: null,
+        // §19 M5+ / v1.92+ Models-rescue：activeModelId 同上占位 null（被 fallback 覆盖）
+        activeModelId: null,
         profileId: '',
         status,
         parentSessionId: null,

@@ -18,6 +18,7 @@
   --zh-bg-raised: #1c1f29; /* 悬浮层 */
   --zh-bg-overlay: #232633; /* hover/active */
   --zh-bg-inset: #08090c; /* 凹陷层（输入框、terminal 内壁） */
+  --zh-bg-sunken: #06070a; /* §19 M5+ Models-rescue v1.92+：比 --zh-bg-inset 更深一档，用于 dialog 底部动作栏 */
 
   /* ── 烛瞳 · 朱砂强调 ───────────────────────────────────────────── */
   --zh-vermilion: #e23b2b; /* 朱砂原色 */
@@ -36,6 +37,8 @@
   --zh-bronze: #b08a55;
   --zh-bronze-strong: #d4af7a;
   --zh-bronze-soft: rgba(176, 138, 85, 0.32);
+  --zh-bronze-deep: #6b4f2c; /* §19 M5+ Models-rescue v1.92+：青铜深面（印章渐变底色） */
+  --zh-bronze-glow: rgba(232, 192, 122, 0.32); /* §19 M5+ Models-rescue v1.92+：青铜烛光 */
 
   /* ── 素宣 · 文字 ───────────────────────────────────────────────── */
   --zh-ink: #ece4d2; /* 主要文字，米黄而非死白 */

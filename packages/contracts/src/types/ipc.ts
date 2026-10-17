@@ -174,7 +174,19 @@ export type IpcChannel =
   | 'shanhai.window.maximize'
   | 'shanhai.window.toggleMaximize'
   | 'shanhai.window.close'
-  | 'shanhai.window.isMaximized';
+  | 'shanhai.window.isMaximized'
+  // §19 M5+ / v1.92+ Models-rescue：全局模型 catalog（<userData>/models.json）
+  //   走 IPC_ROUTER_SKIPLIST（与 memorySettings 同型）；desktop 主进程直挂 ipcMain.handle
+  | 'shanhai.models.list'
+  | 'shanhai.models.add'
+  | 'shanhai.models.update'
+  | 'shanhai.models.remove'
+  | 'shanhai.models.setDefault'
+  // §19 M5+ / v1.92+ Models-rescue：模型配置探活（铸·模提交前真实发一次最简 chat）
+  | 'shanhai.models.testValidity'
+  // §19 M5+ / v1.92+ Models-rescue：per-session 模型绑定（sessions.active_model_id）
+  | 'shanhai.session.setActiveModel'
+  | 'shanhai.session.getActiveModel';
 
 export interface IpcRequestEnvelope<TParams = unknown> {
   channel: IpcChannel;
@@ -204,6 +216,8 @@ export interface SessionCreateParams {
   workspaceRoot: string;
   title?: string;
   profileId: ProfileId;
+  // §19 M5+ / v1.92+ Models-rescue：创建会话时直接绑模型（不传 → 走 models.json.activeModelId 兜底）
+  modelId?: string | null;
 }
 
 /**
@@ -753,6 +767,16 @@ export const IPC_WHITELIST: readonly IpcChannel[] = [
   'shanhai.window.toggleMaximize',
   'shanhai.window.close',
   'shanhai.window.isMaximized',
+  // §19 M5+ / v1.92+ Models-rescue：全局 catalog + per-session 绑定
+  'shanhai.models.list',
+  'shanhai.models.add',
+  'shanhai.models.update',
+  'shanhai.models.remove',
+  'shanhai.models.setDefault',
+  // §19 M5+ / v1.92+ Models-rescue：模型配置探活（铸·模提交前调用）
+  'shanhai.models.testValidity',
+  'shanhai.session.setActiveModel',
+  'shanhai.session.getActiveModel',
 ];
 
 /**
@@ -778,6 +802,17 @@ export const IPC_ROUTER_SKIPLIST: readonly IpcChannel[] = [
   'shanhai.memorySettings.setInjection',
   'shanhai.memorySettings.archiveStale',
   'shanhai.memorySettings.purgeAll',
+  // §19 M5+ / v1.92+ Models-rescue：catalog CRUD + setActive 走 desktop 主进程
+  //   直挂（IPC_ROUTER_SKIPLIST 与 memorySettings 同型），不进 IpcRouter。
+  'shanhai.models.list',
+  'shanhai.models.add',
+  'shanhai.models.update',
+  'shanhai.models.remove',
+  'shanhai.models.setDefault',
+  // §19 M5+ / v1.92+ Models-rescue：testValidity 走主进程直挂（与同型其他 channel 一致）
+  'shanhai.models.testValidity',
+  'shanhai.session.setActiveModel',
+  'shanhai.session.getActiveModel',
 ];
 
 // ───── §19 M5-17 / ADR-0051 Trace 浏览器 IPC envelope ─────────────────────
@@ -786,6 +821,49 @@ export const IPC_ROUTER_SKIPLIST: readonly IpcChannel[] = [
 import type { TraceGetParams, TraceGetResult, TraceListResult, TraceQueryParams } from './trace.ts';
 
 export type { TraceGetParams, TraceGetResult, TraceListResult, TraceQueryParams };
+
+// ───── §19 M5+ / v1.92+ Models-rescue IPC envelope ────────────────────────
+
+// 类型由 ./types/models.ts 提供：ModelCardView / Models*Params / Models*Result / SessionSetActiveModel*
+import type {
+  ModelCardView,
+  ModelsAddParams,
+  ModelsAddResult,
+  ModelsListResult,
+  ModelsRemoveParams,
+  ModelsRemoveResult,
+  ModelsSetDefaultParams,
+  ModelsSetDefaultResult,
+  ModelsTestValidityParams,
+  ModelsTestValidityResult,
+  ModelsUpdateParams,
+  ModelsUpdateResult,
+  ModelType,
+  SessionGetActiveModelParams,
+  SessionGetActiveModelResult,
+  SessionSetActiveModelParams,
+  SessionSetActiveModelResult,
+} from './models.ts';
+
+export type {
+  ModelCardView,
+  ModelsAddParams,
+  ModelsAddResult,
+  ModelsListResult,
+  ModelsRemoveParams,
+  ModelsRemoveResult,
+  ModelsSetDefaultParams,
+  ModelsSetDefaultResult,
+  ModelsTestValidityParams,
+  ModelsTestValidityResult,
+  ModelsUpdateParams,
+  ModelsUpdateResult,
+  ModelType,
+  SessionGetActiveModelParams,
+  SessionGetActiveModelResult,
+  SessionSetActiveModelParams,
+  SessionSetActiveModelResult,
+};
 
 // ───── §19 M4-09 / ADR-0052 Skills 加载器 IPC envelope ────────────────────
 

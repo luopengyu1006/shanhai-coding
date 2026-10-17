@@ -131,10 +131,11 @@ type CaptureRef = { current: Actions | null };
 function captureActionsWithStore(
   store: ReturnType<typeof createSessionStore>,
   bridge: Parameters<typeof useShanhaiActions>[0],
+  deps?: Parameters<typeof useShanhaiActions>[1],
 ): CaptureRef {
   const ref: CaptureRef = { current: null };
   function Probe(): ReactNode {
-    ref.current = useShanhaiActions(bridge);
+    ref.current = useShanhaiActions(bridge, deps ?? {});
     useEffect(() => {});
     return null;
   }
@@ -225,6 +226,125 @@ describe('useShanhaiActions.ensureActiveSession（§P2-B：dev 模式不复入 s
     await new Promise((r) => setTimeout(r, 0));
     expect(store.getState().activeSessionId).toBe('__dev_local__');
     expect(store.getState().sessions).toHaveLength(0);
+  });
+});
+
+// ─── §19 M5+ / v1.92+ Models-rescue：ensureActiveSession 把当前 modelId 透传给 session.create ──
+
+describe('useShanhaiActions.ensureActiveSession — modelId 透传（§Models-rescue）', () => {
+  // §回归 §Models-rescue：旧版 session.create 收 {} → session.active_model_id 写 NULL →
+  //   chat adapter 落 echo provider，用户感知"配了模型但没回应"。新版必须把
+  //   getCurrentModelId() 拿到的当前 modelId 透传出去。
+  it('getCurrentModelId 返 m-xxx → session.create params 含 modelId=m-xxx', async () => {
+    const store = createSessionStore();
+    const bridge = createStubBridge();
+    const capturedParams: Array<unknown> = [];
+    bridge.setInvokeHandler(async (channel, params, requestId) => {
+      if (channel === 'shanhai.session.create') {
+        capturedParams.push(params);
+        return {
+          channel,
+          requestId: requestId as never,
+          ok: true,
+          result: { sessionId: 's-new' } as never,
+          at: new Date().toISOString() as never,
+        };
+      }
+      return {
+        channel,
+        requestId: requestId as never,
+        ok: true,
+        result: { stub: true, channel } as never,
+        at: new Date().toISOString() as never,
+      };
+    });
+    const ref = captureActionsWithStore(store, bridge, {
+      getCurrentModelId: () => 'm-gpt4o',
+    });
+    expect(ref.current).not.toBeNull();
+    await ref.current?.onSend('hi');
+    await new Promise((r) => setTimeout(r, 0));
+    expect(capturedParams.length).toBeGreaterThan(0);
+    const first = capturedParams[0] as { modelId?: unknown };
+    expect(first?.modelId).toBe('m-gpt4o');
+  });
+
+  it('getCurrentModelId 返 null → session.create params 是 {}（不带 modelId 字段）', async () => {
+    const store = createSessionStore();
+    const bridge = createStubBridge();
+    const capturedParams: Array<unknown> = [];
+    bridge.setInvokeHandler(async (channel, params, requestId) => {
+      if (channel === 'shanhai.session.create') {
+        capturedParams.push(params);
+        return {
+          channel,
+          requestId: requestId as never,
+          ok: true,
+          result: { sessionId: 's-new' } as never,
+          at: new Date().toISOString() as never,
+        };
+      }
+      return {
+        channel,
+        requestId: requestId as never,
+        ok: true,
+        result: { stub: true, channel } as never,
+        at: new Date().toISOString() as never,
+      };
+    });
+    const ref = captureActionsWithStore(store, bridge, {
+      getCurrentModelId: () => null,
+    });
+    expect(ref.current).not.toBeNull();
+    await ref.current?.onSend('hi');
+    await new Promise((r) => setTimeout(r, 0));
+    expect(capturedParams.length).toBeGreaterThan(0);
+    const first = capturedParams[0] as { modelId?: unknown };
+    expect(first).not.toHaveProperty('modelId');
+  });
+
+  it('getCurrentModelId 实时：第一次发 modelId=A，第二次发 modelId=B（getter 反映外部 state）', async () => {
+    const store = createSessionStore();
+    const bridge = createStubBridge();
+    const capturedParams: Array<unknown> = [];
+    bridge.setInvokeHandler(async (channel, params, requestId) => {
+      if (channel === 'shanhai.session.create') {
+        capturedParams.push(params);
+        return {
+          channel,
+          requestId: requestId as never,
+          ok: true,
+          result: { sessionId: `s-${capturedParams.length}` } as never,
+          at: new Date().toISOString() as never,
+        };
+      }
+      return {
+        channel,
+        requestId: requestId as never,
+        ok: true,
+        result: { stub: true, channel } as never,
+        at: new Date().toISOString() as never,
+      };
+    });
+    // 模拟 AppPropsBootstrap 的 currentModelId state —— 第一次 onSend 时是 A，
+    //   第二次（清 active + 再发）是 B
+    const stateRef: { current: string | null } = { current: 'm-A' };
+    const ref = captureActionsWithStore(store, bridge, {
+      getCurrentModelId: () => stateRef.current,
+    });
+    expect(ref.current).not.toBeNull();
+    await ref.current?.onSend('hi A');
+    await new Promise((r) => setTimeout(r, 0));
+    // 切到 B 后清 active，再发
+    stateRef.current = 'm-B';
+    store.dispatch({ type: 'setActive', sessionId: null });
+    await ref.current?.onSend('hi B');
+    await new Promise((r) => setTimeout(r, 0));
+    expect(capturedParams.length).toBe(2);
+    const first = capturedParams[0] as { modelId?: unknown };
+    const second = capturedParams[1] as { modelId?: unknown };
+    expect(first?.modelId).toBe('m-A');
+    expect(second?.modelId).toBe('m-B');
   });
 });
 

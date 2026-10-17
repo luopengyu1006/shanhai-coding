@@ -35,6 +35,14 @@ export interface InputBoxProps {
    *   - 不传 → 不读草稿，初始空串
    */
   persistKey?: string;
+  /**
+   * §19 M5+ / v1.92+ Models-rescue：chat 头部模型选择器（位于发送按钮左侧）。
+   *   - 不传 → 隐藏（向后兼容）
+   *   - 传了 → 在 `input-buttons` 内「发送按钮」左边渲染一个紧凑 trigger：
+   *     显示当前 active model 的 displayName；点击展开下拉菜单。
+   *   - onRescueReplay：mid-run 救援流程（abort → setActive → replay）由 ModelSwitcher 内部驱动。
+   */
+  modelSwitcherSlot?: ReactNode;
 }
 
 export function InputBox({
@@ -44,6 +52,7 @@ export function InputBox({
   busy,
   multiLine,
   persistKey,
+  modelSwitcherSlot,
 }: InputBoxProps): ReactNode {
   const inputId = useId();
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -134,6 +143,9 @@ export function InputBox({
             <span className="input-counter" data-state={ratioBucket} aria-live="polite">
               {len}
             </span>
+            {/* §19 M5+ / v1.92+ Models-rescue：模型选择器（位于发送按钮左侧）—— 父组件
+                通过 modelSwitcherSlot 注入；只展示名字，下拉菜单由子组件自管。 */}
+            {modelSwitcherSlot}
             {busy ? (
               <button type="button" className="zh-stop" onClick={onInterrupt}>
                 <span className="zh-stop-mark">止</span>

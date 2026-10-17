@@ -107,6 +107,8 @@ function buildRealisticSession(): Session {
     title: 'cache baseline fixture',
     workspaceRoot: '/workspace/proj',
     profileId: 'baseline',
+    // §19 M5+ / v1.92+ Models-rescue：activeModelId 占位 null（v1.74 占位 null 同样模式）
+    activeModelId: null,
     projectKey: asProjectKeyId('baseline'),
     activeSkill: null,
     status: 'running',

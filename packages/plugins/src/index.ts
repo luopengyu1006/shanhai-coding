@@ -5,6 +5,7 @@ export * from './mcp-bridge.ts';
 export * from './mcp-config.ts';
 export * from './mcp-sdk-adapter.ts';
 export * from './mcp-stdio-client.ts';
+export * from './models-config.ts';
 export * from './plugin-host.ts';
 export * from './plugin-loader.ts';
 export * from './skills-loader.ts';

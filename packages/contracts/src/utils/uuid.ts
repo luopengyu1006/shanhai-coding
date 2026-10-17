@@ -3,6 +3,7 @@ import type {
   ArtifactId,
   CheckpointId,
   EventId,
+  IsoTimestamp,
   MemoryId,
   MessageId,
   PluginId,
@@ -11,6 +12,7 @@ import type {
   ProviderId,
   RunId,
   SessionId,
+  TokenCount,
   ToolCallId,
 } from './../types/ids.ts';
 
@@ -53,6 +55,13 @@ export function asPluginId(value: string): PluginId {
 }
 export function asProjectKeyId(value: string): ProjectKeyId {
   return value as ProjectKeyId;
+}
+// §19 M5+ / v1.92+ Models-rescue：branded type helpers（与 asProviderId 同型）
+export function asTokenCount(value: number): TokenCount {
+  return value as TokenCount;
+}
+export function asIsoTimestamp(value: string): IsoTimestamp {
+  return value as IsoTimestamp;
 }
 
 export function newSessionId(): SessionId {

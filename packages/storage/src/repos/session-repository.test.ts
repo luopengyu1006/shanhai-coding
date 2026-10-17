@@ -339,6 +339,76 @@ describe('SessionRepository — M5-09 history methods', () => {
     });
   });
 
+  describe('setActiveModel — §19 M5+ / v1.92+ Models-rescue', () => {
+    it('写入 modelId → rowToSession 真读到非 null', () => {
+      const { db, repo } = setup();
+      try {
+        mkSession(repo, 's1');
+        repo.setActiveModel(asSessionId('s1'), 'm-gpt4o');
+        const got = repo.getById(asSessionId('s1'));
+        expect(got?.activeModelId).toBe('m-gpt4o');
+      } finally {
+        closeDb(db);
+      }
+    });
+
+    it('modelId === null → 清空（回退到 models.json.activeModelId 兜底）', () => {
+      const { db, repo } = setup();
+      try {
+        mkSession(repo, 's1');
+        repo.setActiveModel(asSessionId('s1'), 'm-gpt4o');
+        repo.setActiveModel(asSessionId('s1'), null);
+        const got = repo.getById(asSessionId('s1'));
+        expect(got?.activeModelId).toBeNull();
+      } finally {
+        closeDb(db);
+      }
+    });
+
+    it('session 不存在 → 抛错（§0.4 显式失败）', () => {
+      const { db, repo } = setup();
+      try {
+        expect(() => repo.setActiveModel(asSessionId('missing'), 'm-gpt4o')).toThrow(
+          /session not found/,
+        );
+      } finally {
+        closeDb(db);
+      }
+    });
+
+    it('updated_at 也被更新', async () => {
+      const { db, repo } = setup();
+      try {
+        mkSession(repo, 's1');
+        const before = repo.getById(asSessionId('s1'))?.updatedAt;
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        repo.setActiveModel(asSessionId('s1'), 'm-gpt4o');
+        const after = repo.getById(asSessionId('s1'))?.updatedAt;
+        expect(after).not.toBe(before);
+      } finally {
+        closeDb(db);
+      }
+    });
+
+    it('create 时直接绑 activeModelId', () => {
+      const { db, repo } = setup();
+      try {
+        repo.create({
+          id: asSessionId('s1'),
+          workspaceRoot: '/tmp',
+          projectKey: asProjectKeyId('p1'),
+          profileId: asProviderId('default'),
+          budget: BUDGET,
+          activeModelId: 'm-gpt4o',
+        });
+        const got = repo.getById(asSessionId('s1'));
+        expect(got?.activeModelId).toBe('m-gpt4o');
+      } finally {
+        closeDb(db);
+      }
+    });
+  });
+
   describe('exportEventsJson', () => {
     it('returns json with meta + events + version=1', () => {
       const { db, repo } = setup();

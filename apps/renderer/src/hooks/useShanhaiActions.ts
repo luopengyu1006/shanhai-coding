@@ -86,6 +86,20 @@ const SUBSCRIBED_SIDS = (() => {
   return w.__shanhaiSubscribedSids__;
 })();
 
+/**
+ * §19 M5+ / v1.92+ Models-rescue：sid → subscriptionId 映射（module-level）。
+ *   用于 releaseSubscribed 反查 IPC subscriptionId 调 unsubscribe。
+ *   main 端的 IPC router 现在按 refcount 释放 pool slot（unsubscribe 最后一个
+ *   subscriber → pool.release），renderer 必须主动 unsubscribe，否则 slot 累积。
+ */
+const SID_TO_SUBSCRIPTION = (() => {
+  const w = (typeof window !== 'undefined' ? window : globalThis) as unknown as {
+    __shanhaiSidSubMap__?: Map<string, number>;
+  };
+  if (!w.__shanhaiSidSubMap__) w.__shanhaiSidSubMap__ = new Map<string, number>();
+  return w.__shanhaiSidSubMap__;
+})();
+
 function ensureSubscribed(api: ShanhaiApi | null, sid: SessionId): void {
   if (!api) return;
   if (SUBSCRIBED_SIDS.has(sid)) return;
@@ -94,6 +108,10 @@ function ensureSubscribed(api: ShanhaiApi | null, sid: SessionId): void {
     .invoke('shanhai.session.subscribe', { sessionId: sid }, cryptoRandomId())
     .then((sub) => {
       if (sub.ok) {
+        const r = sub.result as { subscriptionId?: number } | undefined;
+        if (typeof r?.subscriptionId === 'number') {
+          SID_TO_SUBSCRIPTION.set(sid, r.subscriptionId);
+        }
       } else {
         SUBSCRIBED_SIDS.delete(sid);
       }
@@ -102,6 +120,46 @@ function ensureSubscribed(api: ShanhaiApi | null, sid: SessionId): void {
       SUBSCRIBED_SIDS.delete(sid);
       // eslint-disable-next-line no-console
       console.warn('[shanhai:onSend] session.subscribe 调用失败', e);
+    });
+}
+
+/**
+ * §19 M5+ / v1.92+ Models-rescue：主动释放某个 sid 的 IPC subscription + 通知 main 端
+ *   释放 pool slot。切会话 / 点「+ 新建」前调一次，避免 pool slot 累积触发
+ *   E_POOL_CAPACITY（poolMax=4 的硬上限）。
+ *
+ *   副作用：
+ *   - SUBSCRIBED_SIDS.delete(sid) —— 模块级去重 set 清掉
+ *   - SID_TO_SUBSCRIPTION.delete(sid) —— 反查表清掉
+ *   - 调 IPC `shanhai.session.unsubscribe` 拿回 pool slot（main 端 refcount）
+ *
+ *   §P2-B：dev sid（`__dev_local__` / `dev-xxx`）不在后端，本地清掉模块级 set 就够，
+ *   不要发 IPC（必然 E_NOT_FOUND）。[onSelectSession](#L440) 已有相同判定，复用之。
+ */
+function releaseSubscribed(api: ShanhaiApi | null, sid: SessionId): void {
+  if (!api) return;
+  if (!SUBSCRIBED_SIDS.has(sid)) return;
+  SUBSCRIBED_SIDS.delete(sid);
+  if (sid === DEV_LOCAL_SID || sid.startsWith('dev-')) return;
+  const subId = SID_TO_SUBSCRIPTION.get(sid);
+  SID_TO_SUBSCRIPTION.delete(sid);
+  if (subId === undefined) {
+    // §防御：subscriptionId 缺失时仍尝试不带 id 的 unsubscribe（main 端会走 fallback）
+    void api
+      .invoke('shanhai.session.unsubscribe', { sessionId: sid }, cryptoRandomId())
+      .catch(() => undefined);
+    return;
+  }
+  void api
+    .invoke(
+      'shanhai.session.unsubscribe',
+      { sessionId: sid, subscriptionId: subId },
+      cryptoRandomId(),
+    )
+    .catch((e: unknown) => {
+      // §0.1 硬规则 10：失败不阻塞上层（切会话 / 新建）；仅记日志
+      // eslint-disable-next-line no-console
+      console.warn('[shanhai:releaseSubscribed] session.unsubscribe 失败', e);
     });
 }
 
@@ -249,8 +307,31 @@ export function buildHistoryForSend(
   return merged.map((x) => x.turn);
 }
 
-export function useShanhaiActions(api: ShanhaiApi | null): ShanhaiActions {
+/**
+ * §19 M5+ / v1.92+ Models-rescue：useShanhaiActions 第二参数 —— 由 caller
+ *   （AppPropsBootstrap）持有当前 chat 头部 ModelSwitcher 选中的 modelId。
+ *   ensureActiveSession 在 session.create 时把 modelId 透传给 main → 写入
+ *   sessions.active_model_id → 下一条 send 时 chat adapter 按 sid 解析到该
+ *   provider。否则 session.active_model_id 永远 NULL，chat adapter 永远落
+ *   echo provider（用户感知"配了模型但没回应"）。
+ *
+ *   设计：getter（而非 value）—— ModelSwitcher 在切模型时改 AppPropsBootstrap
+ *   state；同一份 actions.handle（闭包持久）每次现取最新 modelId，无需重渲染。
+ */
+export interface UseShanhaiActionsDeps {
+  /** 当前 chat 头部 ModelSwitcher 选中的 modelId；null = 无选择（落 echo） */
+  getCurrentModelId?: () => string | null;
+}
+
+export function useShanhaiActions(
+  api: ShanhaiApi | null,
+  deps: UseShanhaiActionsDeps = {},
+): ShanhaiActions {
   const store = useSessionStoreHandle();
+  // §Models-rescue：deps getter 保持引用稳定（useState 锁定，AppPropsBootstrap 每次
+  //   render 传同一函数）—— 让下游 useCallback 的依赖数组不每次变，避免 onSend
+  //   被重建导致 InputBox 失焦 / 草稿误清。
+  const getCurrentModelId = deps.getCurrentModelId ?? ((): string | null => null);
 
   const appendMessage = useCallback(
     (sessionId: SessionId, msg: StoreMessage): void => {
@@ -288,7 +369,19 @@ export function useShanhaiActions(api: ShanhaiApi | null): ShanhaiActions {
       return sid;
     }
     try {
-      const env = await api.invoke('shanhai.session.create', {}, cryptoRandomId());
+      // §Models-rescue：把当前 ModelSwitcher 选中的 modelId 透传给 main 端
+      //   session.create handler，写入 SQLite sessions.active_model_id。
+      //   下次 session.send 时 chat adapter 按 sid 解析到该 provider。
+      //   - 缺省或 null 时 main 端会忽略字段（走 catalog.activeModelId 兜底
+      //     → 进一步 null 时落 echo provider —— 旧行为兼容）。
+      //   - 实时 getter 调用：onSend 时 ModelSwitcher 选了什么就用什么，
+      //     不需要在 useCallback 依赖数组里挂 modelId（避免 InputBox 失焦）。
+      const currentModelId = getCurrentModelId();
+      const env = await api.invoke(
+        'shanhai.session.create',
+        currentModelId ? { modelId: currentModelId } : {},
+        cryptoRandomId(),
+      );
       if (env.ok && env.result && typeof env.result === 'object') {
         const r = env.result as { sessionId?: string };
         if (r.sessionId) {
@@ -310,7 +403,7 @@ export function useShanhaiActions(api: ShanhaiApi | null): ShanhaiActions {
     setActive(devSid);
     addSessionToStore(store, devSid);
     return devSid;
-  }, [api, store, setActive]);
+  }, [api, store, setActive, getCurrentModelId]);
 
   const onSend = useCallback(
     (text: string): void => {
@@ -411,11 +504,26 @@ export function useShanhaiActions(api: ShanhaiApi | null): ShanhaiActions {
     //   这样 sid 只在用户真正发消息时才落进 sidebar，避免一堆空会话堆积。
     //   - 草稿：交给 InputBox + persistKey 处理；这里只需把 activeSessionId 清掉，
     //     父组件 remount InputBox 时会重新读取 DRAFT_UNBOUND_KEY 槽位的草稿。
+    // §19 M5+ / v1.92+ Models-rescue：点「+ 新建」前释放当前 active session 的
+    //   pool slot —— 否则用户多次点「+ 新建」+ 发消息会累积 4 个 slot 后报
+    //   E_POOL_CAPACITY。releaseSubscribed 内部幂等：current 为 null 时不动。
+    const currentSid = store?.getState().activeSessionId ?? null;
+    if (currentSid) {
+      releaseSubscribed(api, currentSid);
+    }
     setActive(null);
-  }, [setActive]);
+  }, [api, store, setActive]);
 
   const onSelectSession = useCallback(
     (id: string): void => {
+      // §19 M5+ / v1.92+ Models-rescue：切会话前先释放上一个 active session 的
+      //   pool slot。否则用户来回切历史会话 + 发新消息，每个旧会话的 subscribe
+      //   一直占 slot，最终 4 个 slot 满 → 新会话报 E_POOL_CAPACITY。
+      //   releaseSubscribed 内部幂等（不在 SUBSCRIBED_SIDS 里就 return）。
+      const currentSid = store?.getState().activeSessionId ?? null;
+      if (currentSid && currentSid !== id) {
+        releaseSubscribed(api, currentSid);
+      }
       setActive(id as SessionId);
       // §P2-C2 — 写入 last active，下次启动恢复
       setLastActiveSessionId(id);
@@ -517,10 +625,16 @@ export function useShanhaiActions(api: ShanhaiApi | null): ShanhaiActions {
           if (opts.deleteAll === true) {
             // 全清：本地一律清空（不论 archived）；简单可靠
             for (const s of store.getState().sessions) {
+              // §19 M5+ / v1.92+ Models-rescue：删 session 时释放它的 pool slot
+              //   （main 端 session.delete 内部会 release，但本端 refcount 仍占
+              //    一个 SUBSCRIBED_SIDS 条目 —— 主动清掉避免下次重启累计脏数据）
+              releaseSubscribed(api, s.id as SessionId);
               store.dispatch({ type: 'removeSession', sessionId: s.id });
             }
           } else if (opts.ids && opts.ids.length > 0) {
             for (const id of opts.ids) {
+              // §Models-rescue：同上 —— 删一个清一个
+              releaseSubscribed(api, id as SessionId);
               store.dispatch({ type: 'removeSession', sessionId: id as SessionId });
             }
           }

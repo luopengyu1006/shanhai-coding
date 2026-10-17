@@ -35,6 +35,12 @@ export interface Session {
   //   §0.1 硬规则 9：v1 仅占位 null（v1.61 SkillClassifier 在 run 内临时激活，
   //   session 级 activeSkill 由 L1.6 续卡补完）
   activeSkill: string | null;
+  // §19 M5+ / v1.92+ Models-rescue：per-session 模型绑定。
+  //   - 与 session.activeSkill 同型：TEXT NULL。
+  //   - null = 走 models.json.activeModelId 兜底（仍为 null 时回退 env）。
+  //   - 切换流程：UI → shanhai.session.setActiveModel → SessionRepository.setActiveModel
+  //     → next session.send 时由 llm-bridge 按 sessionId 选对应 provider。
+  activeModelId: string | null;
   status: SessionStatus;
   parentSessionId: SessionId | null;
   createdAt: IsoTimestamp;
