@@ -389,7 +389,16 @@ export function buildOpenAiChatBody(
     temperature?: number;
     maxOutputTokens?: number;
     stop?: string[];
-    cacheControl?: { breakpoints?: number[]; systemPrefixStable?: boolean };
+    cacheControl?: {
+      breakpoints?: number[];
+      systemPrefixStable?: boolean;
+      /** docs/PLAN-multi-session-parallel P9：cache key 扩展点。
+       *   kernel 端基于 workspaceRoot + sessionId 算稳定 hash 后传入；
+       *   provider 透传到 prompt_cache_key。跨 process / 跨重启时，
+       *   同 hash + 同 prefix → server 侧缓存命中。
+       *   缺省 → 退化为旧 `shanhai:${modelId}`（向后兼容）。 */
+      cacheKey?: string;
+    };
   };
   // J-4 / ADR-0033 §2 L2.7：把 cacheControl.breakpoints 映射到 OpenAI 消息
   //   上的 cache_control 字段（Anthropic 风格；OpenAI 用 prompt_cache_key 但
@@ -440,10 +449,13 @@ export function buildOpenAiChatBody(
   if (r.temperature !== undefined) body.temperature = r.temperature;
   if (r.maxOutputTokens !== undefined) body.max_tokens = r.maxOutputTokens;
   if (r.stop !== undefined) body.stop = r.stop;
-  // J-4：prompt_cache_key 透传（OpenAI 原生语义）；cacheControl.systemPrefixStable
-  //   用于派生稳定 cache key（同一前缀同一 key）。Anthropic 不需要。
+  // J-4：cacheControl.cacheKey 优先（kernel 端基于 workspaceRoot + sessionId 算的稳定 hash）；
+  //   缺省退化到 `shanhai:${modelId}`（向后兼容）。
+  // docs/PLAN-multi-session-parallel P9：跨 process / 跨重启命中靠 cacheKey 包含
+  //   workspaceRoot hash + sessionId 段；同 workspace 同 session → 同 key → server 命中。
   if (r.cacheControl?.systemPrefixStable === true) {
-    (body as unknown as Record<string, unknown>)['prompt_cache_key'] = `shanhai:${modelId}`;
+    const key = r.cacheControl.cacheKey ?? `shanhai:${modelId}`;
+    (body as unknown as Record<string, unknown>)['prompt_cache_key'] = key;
   }
   return body;
 }

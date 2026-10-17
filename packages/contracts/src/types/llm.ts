@@ -32,6 +32,10 @@ export interface CacheControlHint {
   systemPrefixStable: boolean;
   toolsStable: boolean;
   breakpoints: number[];
+  /** docs/PLAN-multi-session-parallel P9：可选 cache key 派生提示。
+   *   kernel 端基于 workspaceRoot + sessionId 算出稳定 hash 后填入；
+   *   provider 透传到 prompt_cache_key。跨 process / 跨重启命中。 */
+  cacheKey?: string;
 }
 
 export interface LlmRequestMeta {

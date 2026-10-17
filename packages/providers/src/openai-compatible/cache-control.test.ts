@@ -50,6 +50,37 @@ describe('buildOpenAiChatBody cacheControl (J-4 / ADR-0033 L2.7)', () => {
     expect((body as unknown as Record<string, unknown>)['prompt_cache_key']).toBeUndefined();
   });
 
+  // docs/PLAN-multi-session-parallel P9：cacheKey 透传到 prompt_cache_key
+  it('PLAN P9: cacheControl.cacheKey 透传到 prompt_cache_key（替代默认 key）', () => {
+    const out = buildOpenAiChatBody(
+      {
+        messages: [],
+        cacheControl: {
+          breakpoints: [0],
+          systemPrefixStable: true,
+          cacheKey: 'shanhai:gpt-4o:abc12345:s1abcdef:c0ffee01',
+        },
+      },
+      'gpt-4o',
+    );
+    expect((out as unknown as Record<string, unknown>)['prompt_cache_key']).toBe(
+      'shanhai:gpt-4o:abc12345:s1abcdef:c0ffee01',
+    );
+  });
+
+  it('PLAN P9: 缺省 cacheKey → fallback 到旧 shanhai:<modelId>', () => {
+    const out = buildOpenAiChatBody(
+      {
+        messages: [],
+        cacheControl: { breakpoints: [0], systemPrefixStable: true },
+      },
+      'claude-3.5',
+    );
+    expect((out as unknown as Record<string, unknown>)['prompt_cache_key']).toBe(
+      'shanhai:claude-3.5',
+    );
+  });
+
   it('no cacheControl → no cache_control on any message, no prompt_cache_key', () => {
     const req = {
       messages: [

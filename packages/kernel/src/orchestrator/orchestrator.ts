@@ -780,10 +780,17 @@ export class Orchestrator {
       //   新实现只设一个断点：在稳定 system 末尾（不含 history / 动态 system），
       //   让整个稳定 system 段作为可缓存前缀，provider（DeepSeek/MiniMax/MiMo/
       //   QianWen 都支持 prefix cache）会复用这段 KV cache。
+      // docs/PLAN-multi-session-parallel P9：modelId 当前 orchestrator 不持有（runtime
+      //   / routing policy 解析），先用空字符串占位。cacheKey 仍含 workspaceRoot +
+      //   sessionId + cachePrefixHash 三段稳定 hash → 跨 process / 跨重启命中。
+      //   后续 P9+ 卡补 modelId 注入（model-rescue plan §3.2）。
       cacheControl: computeCacheControl(
         built.cachePrefixHash,
         stableSystemMessages.length,
         allMessages.length,
+        this.getWorkspaceRoot(input),
+        sessionId,
+        '', // modelId 占位
       ),
       // §Models-rescue：把 orchestrator 持有的 abort signal 透传给 provider。
       //   provider 端 OpenAiCompatibleProvider.chatStream 把 signal 传给 fetch，
@@ -2181,19 +2188,49 @@ const EXPLICIT_INTENT_PATTERNS = [
 //   messages 顺序：稳定 system × N → recent history × M → 动态 system × 1 → user × 1
 //   仅前 N 条参与 cache key 计算，recent history / 动态 system / user 全部排除。
 //   仅有稳定 system 段（stableSystemCount === 0）时不设断点（避免 -1）。
+// docs/PLAN-multi-session-parallel P9：cache key 含 workspaceRoot + sessionId 段。
+//   让 server 侧按 key 哈希 KV cache；跨 process / 跨重启时同 workspace 同
+//   session → 同 key → 命中（OpenAI prompt_cache_key 标准行为）。
+//   workspaceRoot.hashCode 走 simple djb2（无依赖、稳定）。
+function hashWorkspaceRoot(root: string): string {
+  let h = 5381;
+  for (let i = 0; i < root.length; i += 1) {
+    h = ((h << 5) + h + root.charCodeAt(i)) | 0;
+  }
+  return (h >>> 0).toString(16);
+}
+
+function deriveCacheKey(
+  cachePrefixHash: string,
+  workspaceRoot: string,
+  sessionId: SessionId,
+  modelId: string,
+): string {
+  // §5.4 缓存契约：前缀稳定 → key 稳定。
+  //   包含 cachePrefixHash 让 system / tools 内容变更 → key 失效（强制新缓存段）。
+  const wsHash = hashWorkspaceRoot(workspaceRoot || '');
+  const sidShort = sessionId.slice(0, 8);
+  return `shanhai:${modelId}:${wsHash}:${sidShort}:${cachePrefixHash.slice(0, 8)}`;
+}
+
 function computeCacheControl(
   cachePrefixHash: string,
   stableSystemCount: number,
   totalCount: number,
+  workspaceRoot: string,
+  sessionId: SessionId,
+  modelId: string,
 ): CacheControlHint {
   void totalCount;
   const breakpoints: number[] = [];
   if (stableSystemCount > 0) breakpoints.push(stableSystemCount - 1);
-  void cachePrefixHash; // hash 仅供 telemetry / trace，不在 Provider 契约面
+  void cachePrefixHash; // hash 已透传到 cacheKey
   return {
     systemPrefixStable: true,
     toolsStable: true,
     breakpoints,
+    // docs/PLAN-multi-session-parallel P9：稳定 hash 跨 process / 跨重启命中
+    cacheKey: deriveCacheKey(cachePrefixHash, workspaceRoot, sessionId, modelId),
   };
 }
 

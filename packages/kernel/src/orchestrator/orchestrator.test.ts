@@ -1123,6 +1123,66 @@ describe('Orchestrator cacheControl (J-4 / ADR-0033 L2.7)', () => {
     expect(capturedNonNull.lastRole).toBe('system');
     expect(capturedNonNull.lastIsDynamic).toBe(true);
   });
+
+  // docs/PLAN-multi-session-parallel P9：cacheControl 透传 cacheKey 到 provider。
+  //   deps.chat 注入 capture wrapper 抓真实 req；不在 MockProvider 上 monkey-patch。
+  it('PLAN P9: cacheControl.cacheKey 含 workspaceRoot + sessionId + prefixHash', async () => {
+    const p = new MockProvider({
+      scenario: {
+        id: 's',
+        steps: [
+          { kind: 'text', text: 'ok' },
+          { kind: 'finish', reason: 'stop' },
+        ],
+      },
+    });
+    const captured: Array<{ cacheKey?: string }> = [];
+    const buildO = (): Orchestrator => {
+      const store = new EventStore(db);
+      const tools = new Map([['read_file', readFileTool as never]]);
+      const pipeline = new ToolPipeline({
+        authorize: { authorize: async () => ({ allowed: true }) },
+        snapshot: makeNoopSnapshot(),
+      });
+      return new Orchestrator({
+        eventStore: store,
+        tools,
+        pipeline,
+        snapshot: makeNoopSnapshot(),
+        chat: (req) => {
+          const r = req as { cacheControl?: { cacheKey?: string } };
+          captured.push({ cacheKey: r.cacheControl?.cacheKey });
+          return p.chatStream(req as never);
+        },
+        now: () => '2026-10-18T10:00:00.000Z',
+        stateOf: async () => 'await_input',
+        publish: () => undefined,
+      });
+    };
+    const o = buildO();
+    const handle = await o.start({
+      sessionId,
+      trigger: 'user',
+      workspaceRoot: '/home/user/proj',
+      purpose: 'execute',
+    });
+    await handle.done;
+    expect(captured.length).toBeGreaterThan(0);
+    const ck = captured[0]?.cacheKey;
+    expect(ck).toBeTruthy();
+    expect(ck).toMatch(/^shanhai:/);
+    expect(ck!.length).toBeGreaterThan(10);
+    // 同 workspaceRoot 同 sessionId 重跑（同一进程内）应派生相同 key
+    const o2 = buildO();
+    const h2 = await o2.start({
+      sessionId,
+      trigger: 'user',
+      workspaceRoot: '/home/user/proj',
+      purpose: 'execute',
+    });
+    await h2.done;
+    expect(captured[captured.length - 1]?.cacheKey).toBe(ck);
+  });
 });
 
 // ── §19 M5-19 — 全局费用熔断端到端：超限 → run 被拒 + cost.cap.exceeded 事件 ──
