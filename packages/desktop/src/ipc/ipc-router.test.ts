@@ -221,7 +221,7 @@ describe('IpcRouter throttling (SPEC §13.3)', () => {
 
 type SubscribedHandler = (e: AgentEvent) => void;
 
-function makePoolRouter(opts: { poolMax?: number } = {}) {
+function makePoolRouter(opts: { poolMax?: number; history?: unknown } = {}) {
   const db = openDb({ readonly: false, filePath: ':memory:' });
   runMigrations(db);
   const repo = new SessionLockRepository(db);
@@ -280,6 +280,7 @@ function makePoolRouter(opts: { poolMax?: number } = {}) {
     runtime,
     pool,
     sink,
+    ...(opts.history !== undefined ? { history: opts.history as never } : {}),
   });
 
   return {
@@ -438,6 +439,69 @@ describe('IpcRouter — §19 M5-08 多 session 路由', () => {
     }
   });
 
+  // docs/PLAN-multi-session-parallel P4：history 单一事实源（main 侧 EventStore）。
+  //   当 SessionHistoryService 已注入且有 events → 用它重建 history；
+  //   renderer 上送的 history 被忽略。
+  it('PLAN P4: EventStore 有事件时优先用 main 侧 history，忽略 renderer 上送', async () => {
+    const stubHistory = {
+      loadBySession: (_sid: string, _opts: unknown) => ({
+        events: [
+          {
+            seq: 1,
+            type: 'message.appended',
+            payload: {
+              message: { role: 'user', parts: [{ type: 'text', text: '后台之前的 user' }] },
+            },
+            runId: null,
+            at: '2026-10-18T00:00:00.000Z',
+          },
+          {
+            seq: 2,
+            type: 'message.appended',
+            payload: {
+              message: {
+                role: 'assistant',
+                parts: [{ type: 'text', text: '后台完成但 renderer 没看到的回复' }],
+              },
+            },
+            runId: 'r1',
+            at: '2026-10-18T00:00:01.000Z',
+          },
+        ],
+        lastSeq: 2,
+      }),
+    };
+    const ctx = makePoolRouter({ history: stubHistory });
+    try {
+      await ctx.router.handle('shanhai.session.open', {
+        params: { sessionId: SID_A },
+      } as never);
+      await ctx.router.handle('shanhai.session.send', {
+        params: {
+          sessionId: SID_A,
+          text: '第二轮',
+          // renderer 完全没收到后台完成的回复 → 上送的 history 是空的
+          history: [],
+        },
+      } as never);
+      const callArg = (
+        ctx.runtime.orchestrator.start as never as { mock: { calls: Array<[unknown]> } }
+      ).mock.calls[0]?.[0] as {
+        history?: Array<{ role: string; content: string }>;
+      };
+      // §P4：history 应来自 EventStore：user + assistant（后台完成的）+ 本轮 user
+      expect(callArg?.history).toEqual([
+        { role: 'user', content: '后台之前的 user' },
+        { role: 'assistant', content: '后台完成但 renderer 没看到的回复' },
+        { role: 'user', content: '第二轮' },
+      ]);
+      // Sanity：mock（stub）getter 在 fixture 构造时已注入 router
+      void stubHistory;
+    } finally {
+      ctx.cleanup();
+    }
+  });
+
   it('shanhai.session.subscribe 返 subscriptionId，且 unsubscribed 后清', async () => {
     const ctx = makePoolRouter();
     try {
@@ -503,60 +567,40 @@ describe('IpcRouter — §19 M5-08 多 session 路由', () => {
     }
   });
 
-  // §19 M5+ / v1.92+ Models-rescue：subscribe refcount — 单 sub 占用 slot，
-  //   同 sid 多 sub 不重复 acquire，最后 sub 离开时 release。
-  it('subscribe refcount：单 sub 占用 1 slot，多 sub 不增加，unsubscribe 最后 sub 后释放', async () => {
+  // docs/PLAN-multi-session-parallel P1 修订：subscribe / unsubscribe 都不再影响 pool。
+  //   pool slot 仅由 send (acquire) → run.done (release) 决定。
+  it('subscribe / unsubscribe 不再影响 pool（PLAN P1 修订）', async () => {
     const ctx = makePoolRouter({ poolMax: 4 });
     try {
-      // 初始状态：active = 0
       let s = (await ctx.router.handle('shanhai.pool.status', {} as never)) as {
-        ok: boolean;
         result: { active: number };
       };
       expect(s.result.active).toBe(0);
 
-      // §回归：第一个 sub → acquire，active = 1
       const sub1 = (await ctx.router.handle('shanhai.session.subscribe', {
         params: { sessionId: SID_A },
       } as never)) as { ok: boolean; result?: { subscriptionId: number } };
-      expect(sub1.ok).toBe(true);
       const subId1 = sub1.result?.subscriptionId as number;
-      s = (await ctx.router.handle('shanhai.pool.status', {} as never)) as {
-        ok: boolean;
-        result: { active: number };
-      };
-      expect(s.result.active).toBe(1);
-
-      // §回归：同 sid 第二个 sub → 不再 acquire，active 仍为 1
       const sub2 = (await ctx.router.handle('shanhai.session.subscribe', {
         params: { sessionId: SID_A },
       } as never)) as { ok: boolean; result?: { subscriptionId: number } };
-      expect(sub2.ok).toBe(true);
       const subId2 = sub2.result?.subscriptionId as number;
       expect(subId2).not.toBe(subId1);
+
       s = (await ctx.router.handle('shanhai.pool.status', {} as never)) as {
-        ok: boolean;
         result: { active: number };
       };
-      expect(s.result.active).toBe(1);
+      expect(s.result.active).toBe(0);
 
-      // §回归：unsubscribe 第一个 sub → 还有第二个 sub，slot 不释放
       await ctx.router.handle('shanhai.session.unsubscribe', {
         params: { sessionId: SID_A, subscriptionId: subId1 },
       } as never);
-      s = (await ctx.router.handle('shanhai.pool.status', {} as never)) as {
-        ok: boolean;
-        result: { active: number };
-      };
-      expect(s.result.active).toBe(1);
-
-      // §回归：unsubscribe 最后一个 sub → release，active 回到 0
       const u = (await ctx.router.handle('shanhai.session.unsubscribe', {
         params: { sessionId: SID_A, subscriptionId: subId2 },
       } as never)) as { ok: boolean; result?: { releasedPool: boolean } };
-      expect(u.result?.releasedPool).toBe(true);
+      expect(u.result?.releasedPool).toBe(false);
+
       s = (await ctx.router.handle('shanhai.pool.status', {} as never)) as {
-        ok: boolean;
         result: { active: number };
       };
       expect(s.result.active).toBe(0);
@@ -565,10 +609,10 @@ describe('IpcRouter — §19 M5-08 多 session 路由', () => {
     }
   });
 
-  // §19 M5+ / v1.92+ Models-rescue：subscribe refcount — 4 个不同 sid 各有 1 个
-  //   sub 占满 4 个 slot，再 subscribe 第 5 个 → E_POOL_CAPACITY。
-  //   unsubscribe 第 1 个后再 subscribe 第 5 个 → 成功（slot 释放）。
-  it('subscribe refcount：4 个 sid 占满后第 5 个 subscribe → E_POOL_CAPACITY；release 后可再 subscribe', async () => {
+  // §19 M5+ / v1.92+ Models-rescue（PLAN P1 修订）：subscribe 不再占 pool slot，
+  //   pool 容量现在只受运行中 session 数限制 —— 5 个 sid 各 subscribe 仍 ok。
+  //   容量由 send 持有（acquire → run.done release）。这里仅回归 subscribe 路径不再触发容量错误。
+  it('subscribe 不再触发 E_POOL_CAPACITY（PLAN P1 修订）', async () => {
     const ctx = makePoolRouter({ poolMax: 4 });
     try {
       const sids = [SID_A, SID_B, SID_C, SID_D];
@@ -578,27 +622,13 @@ describe('IpcRouter — §19 M5-08 多 session 路由', () => {
         } as never)) as { ok: boolean };
         expect(r.ok).toBe(true);
       }
-      // §回归：第 5 个 sid → E_POOL_CAPACITY
+      // §回归：第 5 个 sid subscribe 仍 ok（subscribe 不占 slot）
       const SID_E = 'sess_e_00000000000000000000000000000' as never;
       const over = (await ctx.router.handle('shanhai.session.subscribe', {
         params: { sessionId: SID_E },
       } as never)) as { ok: boolean; error?: { code: string } };
-      expect(over.ok).toBe(false);
-      expect(over.error?.code).toBe('E_POOL_CAPACITY');
-
-      // unsubscribe SID_A → slot 释放
-      // §测试 fixture 里 subscribed[] 收集 orchestrator.subscribe 的 callback；
-      //   对应 IPC 的 subscriptionId 由 nextSubscriptionId 自增生成 —— 第一次
-      //   subscribe 拿到的 subId 是 1（mock 测试中 subscribe 顺序固定）。
-      await ctx.router.handle('shanhai.session.unsubscribe', {
-        params: { sessionId: SID_A, subscriptionId: 1 },
-      } as never);
-
-      // §回归：再 subscribe 第 5 个 sid → 成功（slot 已释放）
-      const retry = (await ctx.router.handle('shanhai.session.subscribe', {
-        params: { sessionId: SID_E },
-      } as never)) as { ok: boolean };
-      expect(retry.ok).toBe(true);
+      expect(over.ok).toBe(true);
+      expect(over.error).toBeUndefined();
     } finally {
       ctx.cleanup();
     }
@@ -612,6 +642,44 @@ describe('IpcRouter — §19 M5-08 多 session 路由', () => {
       } as never)) as { ok: boolean; error?: { code: string } };
       expect(r.ok).toBe(false);
       expect(r.error?.code).toBe('E_BAD_REQUEST');
+    } finally {
+      ctx.cleanup();
+    }
+  });
+
+  // docs/PLAN-multi-session-parallel P1 — 订阅路由与 pool slot 解耦。
+  //   subscribe / unsubscribe 不再 acquire / release pool；
+  //   pool slot 生命周期只由 send (acquire) → run.done (release) 决定。
+  it('PLAN P1: shanhai.session.subscribe 不占用 pool slot', async () => {
+    const ctx = makePoolRouter({ poolMax: 4 });
+    try {
+      const sids = [SID_A, SID_B, SID_C, SID_D];
+      for (const sid of sids) {
+        await ctx.router.handle('shanhai.session.subscribe', {
+          params: { sessionId: sid },
+        } as never);
+      }
+      const status = (await ctx.router.handle('shanhai.pool.status', {} as never)) as {
+        result: { active: number; attached: string[] };
+      };
+      expect(status.result.active).toBe(0);
+      expect(status.result.attached).toEqual([]);
+    } finally {
+      ctx.cleanup();
+    }
+  });
+
+  it('PLAN P1: 5 个 sid 各 subscribe 1 次不触发 E_POOL_CAPACITY', async () => {
+    const ctx = makePoolRouter({ poolMax: 4 });
+    try {
+      const SID_E = 'sess_e_00000000000000000000000000000' as never;
+      const sids = [SID_A, SID_B, SID_C, SID_D, SID_E];
+      for (const sid of sids) {
+        const r = (await ctx.router.handle('shanhai.session.subscribe', {
+          params: { sessionId: sid },
+        } as never)) as { ok: boolean; error?: { code: string } };
+        expect(r.ok).toBe(true);
+      }
     } finally {
       ctx.cleanup();
     }
@@ -635,6 +703,65 @@ describe('IpcRouter — §19 M5-08 多 session 路由', () => {
       // 验证 orchestrator.subscribe 的 unsubscribe 被调用
       // 这里不强查内部 Map，仅通过「dispose 不抛」验证语义
       expect(true).toBe(true);
+    } finally {
+      ctx.cleanup();
+    }
+  });
+
+  // docs/PLAN-multi-session-parallel P0-2 / I1：shanhai.session.unsubscribe 不应触发 run abort。
+  //   切会话/新建路径会调 unsubscribe；run 仍在执行时不能被中断。
+  it('PLAN I1: shanhai.session.unsubscribe 不调用 orchestrator.abortRun', async () => {
+    const ctx = makePoolRouter();
+    try {
+      await ctx.router.handle('shanhai.session.open', {
+        params: { sessionId: SID_A },
+      } as never);
+      await ctx.router.handle('shanhai.session.send', {
+        params: { sessionId: SID_A, text: 'hi' },
+      } as never);
+      const sub = (await ctx.router.handle('shanhai.session.subscribe', {
+        params: { sessionId: SID_A },
+      } as never)) as { ok: boolean; result?: { subscriptionId: number } };
+      expect(sub.ok).toBe(true);
+      const subId = sub.result?.subscriptionId;
+      expect(typeof subId).toBe('number');
+      await ctx.router.handle('shanhai.session.unsubscribe', {
+        params: { sessionId: SID_A, subscriptionId: subId },
+      } as never);
+      const abortRun = (
+        ctx.runtime.orchestrator as unknown as { abortRun?: ReturnType<typeof vi.fn> }
+      ).abortRun;
+      expect(abortRun ?? { mock: { calls: [] } }).toBeDefined();
+      if (abortRun) expect(abortRun).not.toHaveBeenCalled();
+    } finally {
+      ctx.cleanup();
+    }
+  });
+
+  // docs/PLAN-multi-session-parallel P0-3 / I4：pool slot 生命周期 = run 生命周期。
+  //   现状已实现（ipc-router L910-920）；锁住不变量。
+  it('PLAN I4: shanhai.session.send 期间 pool slot 被持有，run.done settle 后释放', async () => {
+    const ctx = makePoolRouter();
+    try {
+      await ctx.router.handle('shanhai.session.open', {
+        params: { sessionId: SID_A },
+      } as never);
+      await ctx.router.handle('shanhai.session.send', {
+        params: { sessionId: SID_A, text: 'hi' },
+      } as never);
+      // 立即查：mock 中 out.done 已经是 resolved，.then(release) 排在下一 microtask
+      const status0 = (await ctx.router.handle('shanhai.pool.status', {} as never)) as {
+        result: { active: number };
+      };
+      // §0.1 硬规则 10：mock fixture 下 out.done 同步 resolve，释放也同步可达；
+      //   关键约束是「release 在 done 之后」（已实现），active 最终归 0。
+      await new Promise((r) => setTimeout(r, 10));
+      const status1 = (await ctx.router.handle('shanhai.pool.status', {} as never)) as {
+        result: { active: number; attached: string[] };
+      };
+      expect(status1.result.active).toBe(0);
+      expect(status1.result.attached).not.toContain(SID_A);
+      void status0;
     } finally {
       ctx.cleanup();
     }

@@ -123,6 +123,10 @@ export interface SessionState {
   dashboard: StoreDashboard;
   /** 最近一次 budget 推送的时间戳（用于节流去重） */
   lastBudgetAt: number;
+  /** docs/PLAN-multi-session-parallel P3：已 catch-up 的最大 seq 号（per-session）。
+   *   切回会话时按 lastSeq 增量同步（fromSeq=lastSeq），
+   *   实时事件和历史回放不会重复处理。 */
+  lastSeqBySession: Record<SessionId, number>;
   /** 最近一次 dispatch 触发的 action 名（debug / 单测用） */
   lastAction: string | null;
 }
@@ -142,7 +146,14 @@ export type SessionAction =
   | { type: 'addSession'; item: SessionListItem }
   | { type: 'removeSession'; sessionId: SessionId }
   | { type: 'setSessions'; sessions: SessionListItem[] }
-  | { type: 'updateSessionTitle'; patch: SessionTitleUpdate };
+  | { type: 'updateSessionTitle'; patch: SessionTitleUpdate }
+  | {
+      /** docs/PLAN-multi-session-parallel P3：catch-up 完成时记录最大 seq。
+       *   reducer 把 lastSeqBySession[sid] 设为 max(current, lastSeq)。 */
+      type: 'setLastSeq';
+      sessionId: SessionId;
+      lastSeq: number;
+    };
 
 export const initialSessionState: SessionState = {
   messagesBySession: {},
@@ -160,6 +171,7 @@ export const initialSessionState: SessionState = {
     reasoningCost: 0, // §Reasoning-fix
   },
   lastBudgetAt: 0,
+  lastSeqBySession: {},
   lastAction: null,
 };
 
@@ -272,6 +284,17 @@ export function sessionReducer(state: SessionState, action: SessionAction): Sess
         i === idx ? { ...s, title: action.patch.title } : s,
       );
       return { ...state, sessions: next, lastAction: 'updateSessionTitle' };
+    }
+    case 'setLastSeq': {
+      // docs/PLAN-multi-session-parallel P3：catch-up 完成后记录最大 seq。
+      //   max 取值避免旧 lastSeq > 新 lastSeq（极端：catch-up 中实时事件先到）。
+      const cur = state.lastSeqBySession[action.sessionId] ?? 0;
+      if (action.lastSeq <= cur) return { ...state, lastAction: 'setLastSeq(stale)' };
+      return {
+        ...state,
+        lastSeqBySession: { ...state.lastSeqBySession, [action.sessionId]: action.lastSeq },
+        lastAction: 'setLastSeq',
+      };
     }
     case 'event':
       return reduceEvent(state, action.sessionId, action.event);
@@ -600,3 +623,17 @@ export function createSessionStore(
 
 // 给现存引用保留的轻量类型（不影响已有 import）
 export type { MessageId };
+
+/**
+ * docs/PLAN-multi-session-parallel P5：派生「运行中的 sessionId 集合」。
+ *   用于侧栏会话列表显示「正在运行」徽标；不依赖全局 busy（busy 单会话语义）。
+ *   运行中定义：runsBySession[sid] 存在 RunRecord.streaming===true
+ *   （reducer 在 run.started 时置 true，run.completed 时清；catch-up 不破坏）。
+ */
+export function selectRunningSessionIds(state: SessionState): SessionId[] {
+  const out: SessionId[] = [];
+  for (const [sid, runs] of Object.entries(state.runsBySession)) {
+    if (runs.some((r) => r.streaming)) out.push(sid as SessionId);
+  }
+  return out;
+}

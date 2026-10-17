@@ -751,9 +751,7 @@ export class IpcRouter {
       };
       // §19 M5+ / v1.92+ Models-rescue：modelId 可空（走 catalog.activeModelId 兜底）
       const activeModelId =
-        typeof params.modelId === 'string' && params.modelId.length > 0
-          ? params.modelId
-          : null;
+        typeof params.modelId === 'string' && params.modelId.length > 0 ? params.modelId : null;
       const created = repo.create({
         id: sid,
         workspaceRoot: wsRoot,
@@ -867,11 +865,23 @@ export class IpcRouter {
         console.warn(`[ipc] appendUserMessage failed for ${sessionId}:`, e);
       }
     }
-    // §Bug-fix：history 装配 —— 把 renderer 给出的「过去 turn」拼上「本条 user」作为完整 history。
-    //   renderer 已把 user + 已完成 assistant run 按时间交错合并好（store.runsBySession 里的
-    //   text 字段）；这里再 append 这次新 user 即可，保证 orchestrator 喂给 LLM 的 history 是
-    //   全量上下文。修复「每次 send 都是独立 turn」的回归。
-    const historyTurns = normalizeHistoryTurns(history);
+    // docs/PLAN-multi-session-parallel P4：history 单一事实源（main 侧 EventStore）。
+    //   旧实现：完全信任 renderer 上送的 history。后果：renderer 没收到的后台完成
+    //   回复不进下一次 send 的上下文（I5 回归）。
+    //   新策略：以 main 侧 SessionHistoryService.loadBySession 拉的 events 为准，
+    //   renderer 上送的 history 仅作 EventStore 为空时的兜底（dev mode / 启动恢复）。
+    const fromStore = this.history
+      ? (() => {
+          try {
+            const { events } = this.history!.loadBySession(sessionId, { limit: 1000 });
+            return eventsToHistoryTurns(events);
+          } catch {
+            return [];
+          }
+        })()
+      : [];
+    const rendererFallback = normalizeHistoryTurns(history);
+    const historyTurns = fromStore.length > 0 ? fromStore : rendererFallback;
     if (typeof text === 'string' && text.length > 0) {
       historyTurns.push({ role: 'user', content: text });
     }
@@ -1006,10 +1016,7 @@ export class IpcRouter {
     //   signal.aborted → consumeChatStream 跳出 → run 收尾（run.completed status=aborted）。
     //   用途 1：用户在 chat 头部点「停止」（reason='user_request'）
     //   用途 2：用户中途切模型 → confirm → interrupt(reason='switch_model') → setActive → send
-    const ok = this.runtime.orchestrator.abortRun(
-      runId as RunId,
-      'user_request',
-    );
+    const ok = this.runtime.orchestrator.abortRun(runId as RunId, 'user_request');
     if (!ok) {
       return {
         ok: false,
@@ -1027,29 +1034,11 @@ export class IpcRouter {
   private handleSessionSubscribe(sessionId: SessionId | undefined): unknown {
     if (!sessionId) return notFoundSessionError('session.subscribe');
     let bucket = this.subsBySession.get(sessionId);
-    const isFirstSubscriber = bucket === undefined || bucket.size === 0;
-    // §19 M5+ / v1.92+ Models-rescue：subscribe 用 refcount 管理 pool.acquire。
-    //   - 第一个 subscriber 进入 → acquire（之前旧版无脑 acquire，每次新会话订阅都
-    //     永久占一个 pool slot；切会话不释放 → 4 次后 E_POOL_CAPACITY）
-    //   - 后续同 sessionId 的 subscriber 进来 → 仅注册 callback，不重复 acquire
-    //     （pool.acquire 自身同 sid 幂等，但本改法顺便把它收敛到 refcount 边界，
-    //      让 IPC 契约意图更清晰）
-    if (isFirstSubscriber && this.pool) {
-      try {
-        this.pool.acquire(sessionId);
-      } catch (e) {
-        return lockError(e, 'session.subscribe');
-      }
-    }
+    // docs/PLAN-multi-session-parallel P1：订阅路由与 pool slot 解耦。
+    //   subscribe 只注册事件路由 callback，不 acquire pool；
+    //   pool slot 生命周期由 send (acquire) → run.done (release) 决定。
+    //   切会话 / 新建 / 关窗 都不再释放订阅 — 路由一直存在；进程退出或显式 unsubscribe 才清。
     const id = this.nextSubscriptionId++;
-    // §34.4.2 Phase 4 P0 / L5.4a（v1.75）/ ADR-0067：caller 改走 pool.subscribe
-    //   （RuntimePool.subscribe 真接 orchestrator.subscribe；L5.4b utilityProcess
-    //   真进程化时由 MultiInstancePool 自动按 subPool 转发）。
-    //
-    // §B.3.b：callback 不再是 noop；把 orchestrator 派发的 AgentEvent 送进 Router，
-    //   由 route() 统一节流 + 转发到 sink（throttling/buffering/webContents.send）。
-    //   sessionId 在闭包里捕获——同一 sessionId 可多次 subscribe，每个 callback 独立
-    //   派发，dispose 时一并清理。
     const off = this.runtime.pool.subscribe(sessionId, (event) => {
       this.route({ sessionId, event });
     });
@@ -1068,7 +1057,6 @@ export class IpcRouter {
     if (!sessionId) return notFoundSessionError('session.unsubscribe');
     const bucket = this.subsBySession.get(sessionId);
     const entry = subscriptionId !== undefined ? bucket?.get(subscriptionId) : undefined;
-    let releasedPool = false;
     if (entry) {
       try {
         entry.unsubscribeOrchestrator();
@@ -1078,18 +1066,12 @@ export class IpcRouter {
       bucket?.delete(entry.id);
       if (bucket && bucket.size === 0) {
         this.subsBySession.delete(sessionId);
-        // §19 M5+ / v1.92+ Models-rescue：最后一个 subscriber 离开 → release。
-        //   这是修复 pool slot 累积的核心路径（与 subscribe 的 refcount 对称）。
-        //   不抛错（§0.1 hard rule 10）：session 可能已不存在 / 已被中断 → release
-        //   返 false 也接受；不影响 unsubscribe 主流程。
-        try {
-          releasedPool = this.pool?.release(sessionId) ?? false;
-        } catch {
-          releasedPool = false;
-        }
       }
+      // docs/PLAN-multi-session-parallel P1：unsubscribe 不再 release pool。
+      //   pool slot 由 send/done 自行管理；切会话 / 点「+ 新建」都不会走这条路。
+      //   deleted-session 路径由 handleSessionDelete 单独负责 release。
     }
-    return { ok: true, result: { released: !!entry, releasedPool } };
+    return { ok: true, result: { released: !!entry, releasedPool: false } };
   }
 
   // ───── §19 M5-11 / ADR-0043：任务面板 7 channel 私有方法 ─────
@@ -2645,6 +2627,39 @@ function normalizeHistoryTurns(history: unknown): HistoryTurnNorm[] {
     out.push({ role: r as HistoryTurnNorm['role'], content: c });
   }
   return out;
+}
+
+/**
+ * docs/PLAN-multi-session-parallel P4：把 EventStore 事件投影成 HistoryTurnNorm。
+ *   只取「完整闭合」的 turn：user（message.appended role=user）、system、
+ *   assistant（message.appended role=assistant，run.completed 后的完整文本）。
+ *   tool 结果：本实现先聚合进 assistant 文本（保守做法，避免丢上下文）；
+ *   工具调用本轮由 orchestrator 内部从 messageLog 喂给 LLM，不需要在历史里。
+ */
+function eventsToHistoryTurns(
+  events: ReadonlyArray<{ type: string; payload: unknown; at: string }>,
+): HistoryTurnNorm[] {
+  type Turn = { role: HistoryTurnNorm['role']; content: string; at: number };
+  const acc: Turn[] = [];
+  for (const ev of events) {
+    const at = Date.parse(ev.at);
+    if (ev.type === 'message.appended') {
+      const p = ev.payload as {
+        message?: { role?: string; parts?: Array<{ type?: string; text?: string }> };
+      } | null;
+      const role = p?.message?.role;
+      const parts = p?.message?.parts ?? [];
+      const text = parts
+        .filter((pt) => pt.type === 'text' && typeof pt.text === 'string')
+        .map((pt) => pt.text ?? '')
+        .join('');
+      if (role === 'user' || role === 'system' || role === 'assistant') {
+        if (text.length > 0) acc.push({ role, content: text, at });
+      }
+    }
+  }
+  acc.sort((a, b) => a.at - b.at);
+  return acc.map((x) => ({ role: x.role, content: x.content }));
 }
 
 // ───── §19 M5-18 / ADR-0048：仪表盘 v2 envelope 解析 + 视图映射 helpers ─────

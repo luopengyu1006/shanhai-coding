@@ -16,7 +16,12 @@
 import type { AgentEvent, RunId, SessionId } from '@shanhai/contracts';
 import { asRunId, asSessionId } from '@shanhai/contracts';
 import { describe, expect, it } from 'vitest';
-import { initialSessionState, type SessionState, sessionReducer } from './session-store.ts';
+import {
+  initialSessionState,
+  type SessionState,
+  selectRunningSessionIds,
+  sessionReducer,
+} from './session-store.ts';
 
 const SID_A: SessionId = asSessionId('sess_a_00000000000000000000000000000');
 const RID_R1: RunId = asRunId('r1');
@@ -664,5 +669,116 @@ describe('sessionReducer — 未识别 event kind 静默', () => {
       },
     });
     expect(s.lastAction).toBe('event:loop.guard');
+  });
+});
+
+// ─── docs/PLAN-multi-session-parallel P3 — setLastSeq 与 reducer 幂等 ─────
+describe('sessionReducer — PLAN P3 setLastSeq', () => {
+  it('setLastSeq 写入 lastSeqBySession', () => {
+    const s = sessionReducer(initialSessionState, {
+      type: 'setLastSeq',
+      sessionId: SID_A,
+      lastSeq: 42,
+    });
+    expect(s.lastSeqBySession[SID_A]).toBe(42);
+    expect(s.lastAction).toBe('setLastSeq');
+  });
+
+  it('setLastSeq 取 max（catch-up 落后于实时时不倒退）', () => {
+    const seeded: SessionState = {
+      ...initialSessionState,
+      lastSeqBySession: { [SID_A]: 100 },
+    };
+    const s = sessionReducer(seeded, {
+      type: 'setLastSeq',
+      sessionId: SID_A,
+      lastSeq: 50,
+    });
+    // 旧 lastSeq=100 > 新 50 → 不更新
+    expect(s.lastSeqBySession[SID_A]).toBe(100);
+    expect(s.lastAction).toBe('setLastSeq(stale)');
+  });
+
+  it('setLastSeq 接受更大值并前进', () => {
+    const seeded: SessionState = {
+      ...initialSessionState,
+      lastSeqBySession: { [SID_A]: 100 },
+    };
+    const s = sessionReducer(seeded, {
+      type: 'setLastSeq',
+      sessionId: SID_A,
+      lastSeq: 150,
+    });
+    expect(s.lastSeqBySession[SID_A]).toBe(150);
+  });
+});
+
+// ─── docs/PLAN-multi-session-parallel P5 — selectRunningSessionIds ─────────
+describe('selectRunningSessionIds — PLAN P5 侧栏并行徽标', () => {
+  function runStartedEv(runId: RunId = RID_R1): AgentEvent {
+    return { kind: 'run.started', runId, at: '2026-10-18T00:00:00.000Z' as never };
+  }
+  function runCompletedEv(runId: RunId = RID_R1): AgentEvent {
+    return {
+      kind: 'run.completed',
+      runId,
+      status: 'completed',
+      usage: {
+        promptTokens: 0,
+        completionTokens: 0,
+        cachedTokens: 0,
+        costUsd: 0,
+      } as never,
+    };
+  }
+
+  it('空 store → 返回 []', () => {
+    expect(selectRunningSessionIds(initialSessionState)).toEqual([]);
+  });
+
+  it('run.started 后 session 进入运行集合', () => {
+    const s = sessionReducer(initialSessionState, {
+      type: 'event',
+      sessionId: SID_A,
+      event: runStartedEv(),
+    });
+    expect(selectRunningSessionIds(s)).toEqual([SID_A]);
+  });
+
+  it('run.completed 后 session 退出运行集合', () => {
+    let s = sessionReducer(initialSessionState, {
+      type: 'event',
+      sessionId: SID_A,
+      event: runStartedEv(),
+    });
+    s = sessionReducer(s, {
+      type: 'event',
+      sessionId: SID_A,
+      event: runCompletedEv(),
+    });
+    expect(selectRunningSessionIds(s)).toEqual([]);
+  });
+
+  it('多 session 并行：每个 session 独立标记', () => {
+    const SID_B: SessionId = asSessionId('sess_b_00000000000000000000000000000');
+    let s = sessionReducer(initialSessionState, {
+      type: 'event',
+      sessionId: SID_A,
+      event: runStartedEv(),
+    });
+    s = sessionReducer(s, {
+      type: 'event',
+      sessionId: SID_B,
+      event: runStartedEv(RID_R2),
+    });
+    const running = selectRunningSessionIds(s);
+    expect(running.sort()).toEqual([SID_A, SID_B].sort());
+    // A 完成 → 仅 B 仍在跑
+    s = sessionReducer(s, {
+      type: 'event',
+      sessionId: SID_A,
+      event: runCompletedEv(),
+    });
+    expect(selectRunningSessionIds(s)).toEqual([SID_B]);
   });
 });

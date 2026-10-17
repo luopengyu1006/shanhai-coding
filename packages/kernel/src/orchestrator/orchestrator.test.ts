@@ -131,6 +131,19 @@ describe('Orchestrator main loop', () => {
     await (await o.start({ sessionId })).done;
   });
 
+  // docs/PLAN-multi-session-parallel P0-1 / I1：所有订阅者退订后，正在跑的 run 不应被中断。
+  //   现状本就成立（runLoop 与订阅者解耦）；锁住不变量。
+  it('PLAN I1: 退订所有 handler 不会中断正在跑的 run', async () => {
+    const p = new MockProvider({ scenario: { id: 's', steps: [{ kind: 'text', text: 'hi' }] } });
+    const o = buildOrchestrator(p);
+    const off = o.subscribe(sessionId, () => undefined);
+    const handle = await o.start({ sessionId });
+    off();
+    await handle.done;
+    expect(o.getState(sessionId)).toBe('await_input');
+    expect(o.activeRunIds()).not.toContain(handle.runId);
+  });
+
   it('emptyUsage and emptyByRole are stable', () => {
     const u = emptyUsage();
     const b = emptyByRole();

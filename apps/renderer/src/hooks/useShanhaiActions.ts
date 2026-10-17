@@ -499,31 +499,21 @@ export function useShanhaiActions(
   }, [api, store]);
 
   const onCreateSession = useCallback(async (): Promise<void> => {
-    // §P2-A：行为契约变更 ——「+ 新建」只清 UI，不再调 IPC 创建会话。
+    // docs/PLAN-multi-session-parallel P2：「+ 新建」只清 UI，不退订、不释放 pool。
     //   真正的 shanhai.session.create 由 ensureActiveSession（onSend 路径）首次触发；
     //   这样 sid 只在用户真正发消息时才落进 sidebar，避免一堆空会话堆积。
-    //   - 草稿：交给 InputBox + persistKey 处理；这里只需把 activeSessionId 清掉，
-    //     父组件 remount InputBox 时会重新读取 DRAFT_UNBOUND_KEY 槽位的草稿。
-    // §19 M5+ / v1.92+ Models-rescue：点「+ 新建」前释放当前 active session 的
-    //   pool slot —— 否则用户多次点「+ 新建」+ 发消息会累积 4 个 slot 后报
-    //   E_POOL_CAPACITY。releaseSubscribed 内部幂等：current 为 null 时不动。
-    const currentSid = store?.getState().activeSessionId ?? null;
-    if (currentSid) {
-      releaseSubscribed(api, currentSid);
-    }
+    //   旧实现：先调 releaseSubscribed（清 route + 释放 pool slot）。P1+ 已将 pool
+    //   slot 与订阅解耦，P2 进一步移除退订 —— 后台 run 可继续推进。
     setActive(null);
-  }, [api, store, setActive]);
+  }, [setActive]);
 
   const onSelectSession = useCallback(
     (id: string): void => {
-      // §19 M5+ / v1.92+ Models-rescue：切会话前先释放上一个 active session 的
-      //   pool slot。否则用户来回切历史会话 + 发新消息，每个旧会话的 subscribe
-      //   一直占 slot，最终 4 个 slot 满 → 新会话报 E_POOL_CAPACITY。
-      //   releaseSubscribed 内部幂等（不在 SUBSCRIBED_SIDS 里就 return）。
-      const currentSid = store?.getState().activeSessionId ?? null;
-      if (currentSid && currentSid !== id) {
-        releaseSubscribed(api, currentSid);
-      }
+      // docs/PLAN-multi-session-parallel P2：切会话不再退订。
+      //   旧实现调 releaseSubscribed(api, currentSid) —— 撤销事件路由 + 释放 pool slot。
+      //   后果：切走期间旧会话的事件不再推给 renderer，后台完成的回复丢失。
+      //   新行为：只改 activeSessionId；事件持续流入 store（因为订阅未断）；
+      //   切回时直接看到完整结果。pool slot 由 send/done 自行管理（P1 已解耦）。
       setActive(id as SessionId);
       // §P2-C2 — 写入 last active，下次启动恢复
       setLastActiveSessionId(id);
@@ -542,15 +532,18 @@ export function useShanhaiActions(
       } catch {
         /* swallow — dev fallback 静默 */
       }
-      // §P2-D — 按需加载该 session 的历史 events → messagesBySession
+      // docs/PLAN-multi-session-parallel P3：切回会话 → 增量 catch-up。
+      //   旧实现按 messages 长度判断（length > 0 即跳过），导致后台完成的 assistant 回复永远丢。
+      //   新行为：按 store.lastSeqBySession[sid] 与当前活跃 sid 切换无差异；
+      //   切回时调 history.load({fromSeq: lastSeq ?? 0}) 拿增量事件补齐 store。
+      //   实时事件由订阅持续推入（不会丢）；catch-up 与实时并发由 reducer 自然去重
+      //   （message.completed 单条聚合、run.started 已存在的 run 合并）。
       if (!api) return;
-      // §P2-B：dev sid 不在后端，强行拉 history.load 一定 E_NOT_FOUND / 抛错；直接跳过
       if (id.startsWith('dev-') || id === DEV_LOCAL_SID) return;
-      const s = store?.getState();
-      const loaded = s?.messagesBySession[id as SessionId];
-      // 若该 sid 已加载过 messages，跳过；否则 fetch history.load
-      if (loaded && loaded.length > 0) return;
-      void loadAndSeedSession(store, api, id).catch(() => undefined);
+      const sid = id as SessionId;
+      const cur = store?.getState();
+      const lastSeq = cur?.lastSeqBySession[sid] ?? 0;
+      void loadAndSeedSession(store, api, sid, lastSeq).catch(() => undefined);
     },
     [api, setActive, store],
   );
@@ -808,14 +801,22 @@ function restoreActiveOrAutoselect(
   }
 }
 
-/** §P2-D — 拉 history.load 并投影 events → messagesBySession */
+/** docs/PLAN-multi-session-parallel P3 — 增量 catch-up 拉取。
+ *   fromSeq=0 时全量；>0 时只拉 seq> fromSeq 的事件。
+ *   返回 lastSeq 用于 store.setLastSeq。
+ */
 async function loadAndSeedSession(
   store: SessionStoreLike,
   api: ShanhaiApi,
-  sessionId: string,
-): Promise<void> {
-  const res = await api.invoke('shanhai.session.history.load', { sessionId }, cryptoRandomId());
-  if (!res.ok || !res.result) return;
+  sessionId: SessionId,
+  fromSeq: number,
+): Promise<number> {
+  const res = await api.invoke(
+    'shanhai.session.history.load',
+    { sessionId, fromSeq },
+    cryptoRandomId(),
+  );
+  if (!res.ok || !res.result) return 0;
   const r = res.result as {
     sessionId: string;
     events: Array<{
@@ -825,9 +826,10 @@ async function loadAndSeedSession(
       runId: string | null;
       at: string;
     }>;
+    lastSeq: number;
     meta: { title: string; createdAt: string; updatedAt: string } | null;
   };
-  const sid = sessionId as SessionId;
+  const sid = sessionId;
   // §P2-D-fix：历史回放分两路写 store：
   //   - user / system 消息 → messagesBySession（UserMessageBubble 渲染）
   //   - assistant run 链路（run.started / message.appended{role:assistant} /
@@ -887,7 +889,7 @@ async function loadAndSeedSession(
       });
     }
   }
-  if (!store) return;
+  if (!store) return 0;
   // ① 投影 runs（assistant + run/tool/...) — 一条 dispatch 把所有 event 串进 reduceEvent
   if (agentEvents.length > 0) {
     // 确保 history 模式下不显 busy（避免 UI 转圈）
@@ -917,14 +919,24 @@ async function loadAndSeedSession(
   // ② 投影 messages（user / system）
   if (userMessages.length > 0) {
     const cur = store.getState();
+    const existing = cur.messagesBySession[sid] ?? [];
+    // docs/PLAN-multi-session-parallel P3：fromSeq=0 → 全量重放（无 existing 时安全覆盖）；
+    //   fromSeq>0 → 增量追加到现有 messagesBySession 尾部。
+    const next = fromSeq === 0 ? userMessages : [...existing, ...userMessages];
     store.dispatch({
       type: 'seed',
       messagesBySession: {
         ...cur.messagesBySession,
-        [sid]: userMessages,
+        [sid]: next,
       },
     });
   }
+  // docs/PLAN-multi-session-parallel P3：catch-up 完成后把 lastSeq 写进 store，
+  //   下次切回该 sid 时 fromSeq=lastSeq 拿增量。reducer 的 setLastSeq 已做 max 守卫。
+  if (r.lastSeq > 0) {
+    store.dispatch({ type: 'setLastSeq', sessionId: sid, lastSeq: r.lastSeq });
+  }
+  return r.lastSeq;
 }
 
 interface HistoryEventLite {

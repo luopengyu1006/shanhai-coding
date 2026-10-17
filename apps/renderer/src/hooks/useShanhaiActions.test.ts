@@ -530,18 +530,20 @@ describe('useShanhaiActions.onSelectSession（§P2-D：按需加载历史 events
     expect(runs?.[0]?.text).toBe('回声（run 流不重放，丢弃）');
   });
 
-  it('已有 messages → 跳过重复加载', async () => {
+  it('已有 messages 仍触发 catch-up（PLAN P3：按 lastSeq 增量同步）', async () => {
     const store = createSessionStore();
     const bridge = createStubBridge();
     let historyLoadCalled = 0;
-    bridge.setInvokeHandler(async (channel, _params, requestId) => {
+    bridge.setInvokeHandler(async (channel, params, requestId) => {
       if (channel === 'shanhai.session.history.load') {
         historyLoadCalled += 1;
+        // docs/PLAN-multi-session-parallel P3：fromSeq 来自 store.lastSeqBySession
+        const p = params as { fromSeq?: number };
         return {
           channel,
           requestId: requestId as never,
           ok: true,
-          result: { events: [], lastSeq: 0, meta: null } as never,
+          result: { events: [], lastSeq: 7, meta: null, fromSeqEcho: p.fromSeq } as never,
           at: new Date().toISOString() as never,
         };
       }
@@ -553,7 +555,6 @@ describe('useShanhaiActions.onSelectSession（§P2-D：按需加载历史 events
         at: new Date().toISOString() as never,
       };
     });
-    // 预置 messages
     store.dispatch({
       type: 'seed',
       messagesBySession: {
@@ -570,7 +571,10 @@ describe('useShanhaiActions.onSelectSession（§P2-D：按需加载历史 events
     const ref = captureActionsWithStore(store, bridge);
     ref.current?.onSelectSession('s_existing');
     await new Promise((r) => setTimeout(r, 10));
-    expect(historyLoadCalled).toBe(0);
+    // P3 修订：始终调 catch-up；初次 lastSeq=0 → 全量；后续 lastSeq=N → 增量。
+    expect(historyLoadCalled).toBe(1);
+    // reducer 收到 lastSeq=7 后写 store
+    expect(store.getState().lastSeqBySession[asSessionId('s_existing')]).toBe(7);
   });
 
   it('dev 路径（api=null）：只切 activeSessionId，不发 IPC', () => {
