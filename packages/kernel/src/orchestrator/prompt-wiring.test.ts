@@ -384,8 +384,10 @@ describe('Orchestrator prompt wiring (J-1/L0.1+L0.2)', () => {
     // L1.4 标记：system.session 段含 Stage（heuristic 默认 explore；真 stage 切换需真 run）
     expect(sessionMsgs).toContain('Stage: explore');
     // L1.4 标记：system.session 段含 LoopGuard 提示（buffer 里有 3 条 read_file 观察）
+    // §Cache Prefix 改造 P0-4a 之后格式调整：nudge 来自 loopGuard.nudgeMessage（常量字符串），
+    //   evidence（如 'tool=read_file count=3'）不再直接注入 system prompt，仅作内部判定。
     expect(sessionMsgs).toContain('LoopGuard 提示');
-    expect(sessionMsgs).toContain('tool_call:read_file');
+    expect(sessionMsgs).toContain('该调用已重复且结果相同');
   });
 
   it('embeds session context (workspaceRoot / profileId / stage) in prompt', async () => {

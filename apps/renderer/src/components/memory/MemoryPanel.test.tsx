@@ -233,7 +233,7 @@ describe('MemoryPanel compact 嵌入模式 (v1.91+)', () => {
     expect(html).not.toContain('aria-label="记忆面板"');
     // 列表本体仍然渲染（条目 + 计数 + tabs）
     expect(html).toContain('以后都用 pnpm');
-    expect(html).toContain('候选 (');  // tabs 仍然带计数
+    expect(html).toContain('候选 ('); // tabs 仍然带计数
   });
 
   it('compact=true：不渲染行内 promote / reject / archive / pin / remove 按钮（无 IPC）', () => {

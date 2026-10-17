@@ -94,8 +94,6 @@ function ensureSubscribed(api: ShanhaiApi | null, sid: SessionId): void {
     .invoke('shanhai.session.subscribe', { sessionId: sid }, cryptoRandomId())
     .then((sub) => {
       if (sub.ok) {
-        // eslint-disable-next-line no-console
-        console.log(`[shanhai:onSend] subscribed sessionId=${sid}`);
       } else {
         SUBSCRIBED_SIDS.delete(sid);
       }
@@ -318,8 +316,6 @@ export function useShanhaiActions(api: ShanhaiApi | null): ShanhaiActions {
     (text: string): void => {
       const value = text.trim();
       if (!value) return;
-      // eslint-disable-next-line no-console
-      console.log(`[shanhai:onSend] hasApi=${api !== null} text="${value.slice(0, 30)}"`);
       void ensureActiveSession().then((sid) => {
         if (!sid) {
           // eslint-disable-next-line no-console
@@ -338,9 +334,6 @@ export function useShanhaiActions(api: ShanhaiApi | null): ShanhaiActions {
           requestTitle(api, store, sid, value, 32);
         }
         if (!api) {
-          // dev：600ms 后回一个 mock 文本
-          // eslint-disable-next-line no-console
-          console.log('[shanhai:onSend] dev mock 回声路径');
           setTimeout(() => {
             appendMessage(sid, makeMessage('system', `[dev-only] ${DEV_FAKE_REPLY(value)}`));
           }, 600);
@@ -351,10 +344,6 @@ export function useShanhaiActions(api: ShanhaiApi | null): ShanhaiActions {
         //   turn」的回归 —— LLM 现在能看到全量上文。
         const s = store?.getState();
         const priorHistory = buildHistoryForSend(s?.messagesBySession[sid], s?.runsBySession[sid]);
-        // eslint-disable-next-line no-console
-        console.log(
-          `[shanhai:onSend] invoke shanhai.session.send sid=${sid} history=${priorHistory.length}`,
-        );
         void api
           .invoke(
             'shanhai.session.send',
@@ -407,7 +396,7 @@ export function useShanhaiActions(api: ShanhaiApi | null): ShanhaiActions {
           });
       });
     },
-    [api, appendMessage, ensureActiveSession],
+    [api, appendMessage, ensureActiveSession, store],
   );
 
   const onInterrupt = useCallback((): void => {
@@ -472,8 +461,6 @@ export function useShanhaiActions(api: ShanhaiApi | null): ShanhaiActions {
     }): Promise<number> => {
       // 防御：dev 模式不调 IPC
       if (!api) {
-        // eslint-disable-next-line no-console
-        console.log('[shanhai:deleteSessions] dev mode: clearing local store only');
         if (store) {
           const cur = store.getState();
           if (opts.deleteAll === true) {
@@ -481,17 +468,12 @@ export function useShanhaiActions(api: ShanhaiApi | null): ShanhaiActions {
             for (const s of cur.sessions) {
               store.dispatch({ type: 'removeSession', sessionId: s.id });
             }
-            // eslint-disable-next-line no-console
-            console.log(`[shanhai:deleteSessions] cleared ${cur.sessions.length} local entries`);
           } else if (opts.ids && opts.ids.length > 0) {
             for (const id of opts.ids) {
               store.dispatch({ type: 'removeSession', sessionId: id as SessionId });
             }
           }
-          if (
-            cur.activeSessionId &&
-            (opts.deleteAll || (opts.ids && opts.ids.includes(cur.activeSessionId)))
-          ) {
+          if (cur.activeSessionId && (opts.deleteAll || opts.ids?.includes(cur.activeSessionId))) {
             store.dispatch({ type: 'setActive', sessionId: null });
           }
         }
@@ -595,7 +577,7 @@ export function useShanhaiActions(api: ShanhaiApi | null): ShanhaiActions {
     // onSelectSessionRef 由 useMemoRef 在每次 onSelectSession 变时同步 .current；
     //   放 deps 列表里既无意义又会让 lint 持续报（ref 不该进 hook deps）。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [api, store, onSelectSessionRef]);
+  }, [api, store, onSelectSessionRef, setActive]);
 
   return useMemo(
     () => ({
@@ -785,7 +767,9 @@ async function loadAndSeedSession(
     ) {
       store.dispatch({
         type: 'setSessions',
-        sessions: cur.sessions.map((s) => (s.id === sid ? { ...s, title: r.meta!.title } : s)),
+        sessions: cur.sessions.map((s) =>
+          s.id === sid ? { ...s, title: r.meta?.title ?? s.title } : s,
+        ),
       });
     }
   }

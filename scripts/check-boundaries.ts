@@ -56,6 +56,10 @@ const ALLOWED_DEPS: Record<string, readonly string[]> = {
     'providers',
     'retrieval',
     'tools-builtin',
+    // §C+.6 / v1.83：renderer App session.list / session.open / session.send 等经 desktop IPC
+    //   bridge 转发到 @shanhai/cli 的 @shanhai/session-history.service 实现（keep CLI 装配面单一）。
+    //   之前未在 ALLOWED_DEPS 登记，v1.88 commit `b91f5ff` / `8f96211` 引入的 desktop → cli 引用未同步白名单。
+    'cli',
   ],
   renderer: ['contracts'],
   // ADR-0015（QQ-0005(b) 裁决）：eval 是顶层评测基建项目，允许依赖其装配所需的任意内部包
@@ -128,7 +132,12 @@ function extractShanhaiImports(file: string): string[] {
   const out: string[] = [];
   for (const m of content.matchAll(re)) {
     const dep = m[1];
-    if (dep !== undefined) out.push(dep.slice('@shanhai/'.length));
+    if (dep === undefined) continue;
+    // §3.2 / ADR-0074 谱系：顶级包名归一化，让 subpath import（@shanhai/contracts/utils/sha256）
+    //   不被误判为「import 的一个新包」。判定对象 = 包（contracts/storage/...），不是子路径。
+    const withoutPrefix = dep.slice('@shanhai/'.length);
+    const topLevel = withoutPrefix.split('/')[0];
+    if (topLevel !== undefined && topLevel.length > 0) out.push(topLevel);
   }
   return out;
 }

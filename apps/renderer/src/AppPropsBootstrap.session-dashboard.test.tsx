@@ -8,9 +8,7 @@
  */
 import type { SessionId } from '@shanhai/contracts';
 import { describe, expect, it } from 'vitest';
-import {
-  createSessionDashboardStore,
-} from './store/session-dashboard-store.ts';
+import { createSessionDashboardStore } from './store/session-dashboard-store.ts';
 
 /**
  * 不直接测 AppPropsBootstrap 的 React 组件（要 Provider / hooks），改测核心逻辑：
@@ -38,11 +36,7 @@ describe('§C-rightpane-session-agg bug fix — projection 不再回退到跨 se
       completionTokens: sessionRecord?.completionTokens ?? 0,
       cachedTokens: sessionRecord?.cachedTokens ?? 0,
       cacheHitRatio: sessionRecord?.cacheHitRatio ?? null,
-      status: !activeId
-        ? 'idle'
-        : sessionRecord
-          ? sessionRecord.status
-          : 'loading',
+      status: !activeId ? 'idle' : sessionRecord ? sessionRecord.status : 'loading',
       errorCode: sessionRecord?.errorCode ?? null,
     };
     // 关键断言：legacyFallback.promptCost 不应泄漏

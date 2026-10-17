@@ -20,7 +20,12 @@ import {
 describe('Renderer UI components', () => {
   it('UserMessageBubble renders senderRole + text', () => {
     const html = renderToStaticMarkup(
-      <UserMessageBubble id="m1" senderRole="user" text="hi" timestamp="2026-09-23T10:00:00.000Z" />,
+      <UserMessageBubble
+        id="m1"
+        senderRole="user"
+        text="hi"
+        timestamp="2026-09-23T10:00:00.000Z"
+      />,
     );
     expect(html).toContain('user');
     expect(html).toContain('hi');

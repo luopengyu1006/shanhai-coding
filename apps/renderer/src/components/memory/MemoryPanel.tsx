@@ -183,7 +183,9 @@ export function MemoryPanel({
               <header className="row-head">
                 <span className="layer">{LAYER_LABEL[e.layer]}</span>
                 <span className="kind">{renderContent(e.kind)}</span>
-                <span className="confidence">conf {renderContent((e.confidence * 100).toFixed(0))}</span>
+                <span className="confidence">
+                  conf {renderContent((e.confidence * 100).toFixed(0))}
+                </span>
                 <span className="hits">hits {renderContent(e.hitCount)}</span>
                 <span className="status">{STATUS_LABEL[e.status]}</span>
               </header>
@@ -193,7 +195,9 @@ export function MemoryPanel({
                 <p className="tags">
                   {(e.tags ?? []).map((t, i) => (
                     // §MemoryPanel-tag-shape：IPC 偶发把 tag 传成 {$text: ...} AST 节点，
-                    //   用 renderContent 兜底成字符串；index 作 key 后缀去重。
+                    //   用 renderContent 兜底成字符串；index 作 key 后缀去重（同一字符串多
+                    //   节点会被 React 折叠丢弃，加 i 保留每个）。
+                    // biome-ignore lint/suspicious/noArrayIndexKey: 用 index 后缀去重是 §MemoryPanel-tag-shape 设计
                     <span key={`${String(t)}#${i}`} className="tag">
                       #{renderContent(t)}
                     </span>
@@ -228,7 +232,8 @@ export function MemoryPanel({
                 </footer>
               )}
               <p className="meta">
-                创建 {renderContent(e.createdAt ?? '—')} · 更新 {renderContent(e.updatedAt ?? '—')} · 来源{' '}
+                创建 {renderContent(e.createdAt ?? '—')} · 更新 {renderContent(e.updatedAt ?? '—')}{' '}
+                · 来源{' '}
                 {typeof e.source === 'string'
                   ? e.source
                   : e.source

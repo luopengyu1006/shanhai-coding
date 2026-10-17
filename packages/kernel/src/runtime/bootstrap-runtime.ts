@@ -825,9 +825,7 @@ function buildRuntimePool(
     poolMax: opts.poolMax ?? 4,
     // §B 续：lockTtlMs 透传，缺省走 RuntimePool 构造函数默认 30000。
     //   caller（CLI / desktop）可显式覆盖；test 注入 0=禁用过期接管。
-    ...(opts.poolOptions?.lockTtlMs !== undefined
-      ? { lockTtlMs: opts.poolOptions.lockTtlMs }
-      : {}),
+    ...(opts.poolOptions?.lockTtlMs !== undefined ? { lockTtlMs: opts.poolOptions.lockTtlMs } : {}),
     ...(opts.poolOptions?.setHeartbeatTimer !== undefined
       ? { setHeartbeatTimer: opts.poolOptions.setHeartbeatTimer }
       : {}),
@@ -1524,9 +1522,7 @@ function buildAssembleContext(opts: {
     //     2) process.env.SHANHAI_MEMORY_INJECTION // CLI 兜底
     //     3) false
     //   - 设 true/'1'/'on' 视为开；其他（含未设）视为关。
-    const memoryInjectionEnabled: boolean = readMemoryInjectionEffective(
-      getMemoryInjectionEnabled,
-    );
+    const memoryInjectionEnabled: boolean = readMemoryInjectionEffective(getMemoryInjectionEnabled);
 
     // M3-相关性打分：把 query 和 entry content 的关键词重合度量化 [0, 1]。
     //   与 §7.7 hybrid recall 的语义通道占位：M3-09 接向量通道前，先用 lex 通道 + Jaccard 兜底。
@@ -1760,15 +1756,13 @@ function buildPreconditionGate(deps: {
       const readTracker = deps.getReadTracker();
 
       // 规则 1：duplicate_read（同一 path 在本 session 已 read_file 成功）
-      if (
-        (input.toolName === 'read_file' || input.toolName === 'file_info') &&
-        path
-      ) {
+      if ((input.toolName === 'read_file' || input.toolName === 'file_info') && path) {
         const sessionEntry = readTracker.get(input.sessionId);
         if (sessionEntry?.hashes.has(path)) {
           return {
             allowed: false,
-            hint: `[precondition gate] 你已经在本会话读过文件 "${path}"。` +
+            hint:
+              `[precondition gate] 你已经在本会话读过文件 "${path}"。` +
               `若需要查看新内容请先确认文件未变更；若只是查同一份内容，请使用本地缓存或 grep 搜索特定片段。`,
           };
         }
@@ -1782,7 +1776,8 @@ function buildPreconditionGate(deps: {
         if (dup) {
           return {
             allowed: false,
-            hint: `[precondition gate] 这个工具调用 (${input.toolName}) 本 run 内已失败一次（${dup.toolErrorCode ?? 'unknown'}）。` +
+            hint:
+              `[precondition gate] 这个工具调用 (${input.toolName}) 本 run 内已失败一次（${dup.toolErrorCode ?? 'unknown'}）。` +
               `请先换一个调用方式（不同 args 或不同工具），不要盲调同一个调用。`,
           };
         }
@@ -1805,7 +1800,7 @@ function extractPathFromArgs(args: unknown): string | null {
 
 function hashArgsQuick(args: unknown): string {
   try {
-    return String(args).length.toString(36) + ':' + (typeof args === 'string' ? 's' : 'o');
+    return `${String(args).length.toString(36)}:${typeof args === 'string' ? 's' : 'o'}`;
   } catch {
     return 'invalid';
   }

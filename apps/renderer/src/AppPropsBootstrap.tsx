@@ -35,15 +35,15 @@ import {
 import { useShanhaiActions } from './hooks/useShanhaiActions.ts';
 import type { ShanhaiApi } from './ipc/bridge.ts';
 import { App, type AppProps } from './main.tsx';
-import {
-  computeSyntheticBudget,
-  syntheticBudgetRunIdFallback,
-} from './store/synthetic-budget.ts';
+import { computeSyntheticBudget, syntheticBudgetRunIdFallback } from './store/synthetic-budget.ts';
 import {
   useDashboardV2Dispatch,
   useDashboardV2StoreHandle,
 } from './store/use-dashboard-v2-store.tsx';
-import { useSessionDashboardDispatch, useSessionDashboardStoreHandle } from './store/use-session-dashboard-store.tsx';
+import {
+  useSessionDashboardDispatch,
+  useSessionDashboardStoreHandle,
+} from './store/use-session-dashboard-store.tsx';
 import { useSessionStoreHandle } from './store/use-session-store.tsx';
 
 export interface AppPropsBootstrapProps {
@@ -119,11 +119,6 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
     const flag = '__shanhai_bridge_logged__';
     if (!w[flag]) {
       w[flag] = true;
-      // eslint-disable-next-line no-console
-      console.log(
-        `[shanhai:bootstrap] window.shanhai = ${api ? '<ShanhaiApi>' : 'null'} ` +
-          `(${api ? 'preload 已生效' : '走 dev mock 回声'})`,
-      );
     }
   }
 
@@ -141,15 +136,11 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
     w[flag] = true;
     let n = 0;
     const off = api.onEvent((env) => {
-      if (!env || env.channel !== 'shanhai.event') return;
+      if (env?.channel !== 'shanhai.event') return;
       const ev = (env as { event?: AgentEvent }).event;
       if (!ev) return;
       n += 1;
       if (n <= 30) {
-        // eslint-disable-next-line no-console
-        console.log(
-          `[shanhai:event:${n}] kind=${ev.kind} sid=${env.sessionId} runId=${(ev as { runId?: string }).runId ?? '-'}`,
-        );
       }
       try {
         store.dispatch({ type: 'event', sessionId: env.sessionId, event: ev });
@@ -186,14 +177,18 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
         // §C-rightpane-context-correct：同时把 ev.usage.promptTokens 作为 lastPromptTokens
         //   单值覆盖（不是 delta）—— 让右栏上下文条立即反映最新一次的实际投递大小
         if (ev.kind === 'run.completed') {
-          const u = (ev as { usage?: {
-            promptTokens?: number;
-            completionTokens?: number;
-            cachedTokens?: number;
-            costUsd?: number;
-            providerId?: string;
-            modelId?: string;
-          } }).usage;
+          const u = (
+            ev as {
+              usage?: {
+                promptTokens?: number;
+                completionTokens?: number;
+                cachedTokens?: number;
+                costUsd?: number;
+                providerId?: string;
+                modelId?: string;
+              };
+            }
+          ).usage;
           if (u) {
             sessionDashboardDispatch({
               type: 'update',
@@ -206,9 +201,7 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
                 // §C-rightpane-context-correct：覆盖（不是加）
                 //   - u.promptTokens 可能是 undefined（ev.usage 不带 promptTokens）
                 //   - 此时 reducer 会保留上一次 lastPromptTokens（不更新）
-                ...(u.promptTokens !== undefined
-                  ? { lastPromptTokens: u.promptTokens }
-                  : {}),
+                ...(u.promptTokens !== undefined ? { lastPromptTokens: u.promptTokens } : {}),
                 ...(u.providerId && u.modelId
                   ? { providerId: u.providerId, modelId: u.modelId }
                   : {}),
@@ -221,8 +214,6 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
         console.warn(`[shanhai:bootstrap] store.dispatch(event) failed for kind=${ev.kind}:`, e);
       }
     });
-    // eslint-disable-next-line no-console
-    console.log('[shanhai:bootstrap] subscribed to shanhai.event channel');
     return () => {
       try {
         off();
@@ -251,8 +242,6 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
   useEffect(() => {
     if (!store || bootstrappedRef.current) return;
     bootstrappedRef.current = true;
-    // eslint-disable-next-line no-console
-    console.log('[shanhai:bootstrap] calling bootstrapSessionList, api=', api ? 'ok' : 'null');
     void actions.bootstrapSessionList().catch((e: unknown) => {
       // eslint-disable-next-line no-console
       console.warn('[shanhai:bootstrap] bootstrapSessionList failed:', e);
@@ -271,13 +260,11 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
       const w = window as WindowWithClear;
       w.__shanhai_clear_all_sessions__ = async () => {
         const n = await actions.deleteSessions({ deleteAll: true });
-        // eslint-disable-next-line no-console
-        console.log(`[shanhai:bootstrap] clear-all: deleted ${n}`);
         return n;
       };
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [store, actions.bootstrapSessionList, api]);
+  }, [store, actions.bootstrapSessionList, api, actions.deleteSessions]);
   // §P2-C2 兜底：若 store 在 mount 时还没就绪、且后续 1.5s 内任一次 render 命中
   //   store 引用变化、但 bootstrappedRef 还是 false → 立即补一次。
   //   通过 window.__shanhai_post_mount_bootstrap 钩子，store 备好后再调一次。
@@ -291,8 +278,6 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
       if (bootstrappedRef.current) return;
       if (!store) return;
       bootstrappedRef.current = true;
-      // eslint-disable-next-line no-console
-      console.log('[shanhai:bootstrap] post-mount hook called bootstrapSessionList');
       void actions.bootstrapSessionList().catch(() => undefined);
     };
     return () => {
@@ -323,8 +308,6 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
       if (!api || !dashboardV2Store) return;
       const { fromIso, toIso } = computeScopeWindow(scope);
       dashboardV2Dispatch({ type: 'setBusy', busy: true });
-      // eslint-disable-next-line no-console
-      console.log(`[shanhai:bootstrap] fetchDashboardV2 scope=${scope} from=${fromIso}`);
       try {
         const envs = await invokeUsageChannels(api, fromIso, toIso);
         const data = extractDashboardV2Data(envs);
@@ -395,8 +378,6 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
     }
     refreshTimerRef.current = setTimeout(() => {
       refreshTimerRef.current = null;
-      // eslint-disable-next-line no-console
-      console.log('[shanhai:bootstrap] dashboard v2 auto-refresh (debounced 1500ms)');
       void fetchDashboardV2(scopeRef.current);
     }, 1500);
   }, [fetchDashboardV2]);
@@ -409,7 +390,7 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
   //   - 实时叠加：run.completed → sessionDashboardDispatch({type:'update', delta:{...}})
   // ───────────────────────────────────────────────────────────────────
   const resolveWindowTokens = useCallback(
-    async (modelProviderId: string | null, modelId: string | null): Promise<number | null> => {
+    async (_modelProviderId: string | null, _modelId: string | null): Promise<number | null> => {
       // §C-rightpane-window-tokens：用户要求「优先从配置文件获取，没有则 120_000」。
       //   配置路径：shanhai.config.get → 读 chat.windowTokens（如有）。
       //   - 没接通 IPC（api=null）→ 直接 null，让 caller 用 120_000 兜底
@@ -417,11 +398,7 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
       //   - 配置值 ≤ 0 → null，视为"未配置"
       if (!api) return null;
       try {
-        const env = await api.invoke(
-          'shanhai.config.get',
-          { key: 'chat' },
-          cryptoRid(),
-        );
+        const env = await api.invoke('shanhai.config.get', { key: 'chat' }, cryptoRid());
         if (!env.ok) return null;
         const r = (env as { result?: unknown }).result as
           | { windowTokens?: number | null; providerId?: string | null; modelId?: string | null }
@@ -467,24 +444,28 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
           })(),
         ]);
         const aggResp = (aggEnv as { ok: boolean; result?: unknown }).result as
-          | { aggregate?: {
-              promptTokens: number;
-              completionTokens: number;
-              cachedTokens: number;
-              totalCostUsd: number;
-              recordCount: number;
-              lastModel: { providerId: string; modelId: string } | null;
-              // §C-rightpane-context-correct：最近一次 LLM 调用的 prompt 长度
-              lastPromptTokens: number | null;
-            } }
+          | {
+              aggregate?: {
+                promptTokens: number;
+                completionTokens: number;
+                cachedTokens: number;
+                totalCostUsd: number;
+                recordCount: number;
+                lastModel: { providerId: string; modelId: string } | null;
+                // §C-rightpane-context-correct：最近一次 LLM 调用的 prompt 长度
+                lastPromptTokens: number | null;
+              };
+            }
           | undefined;
         const hitResp = (hitEnv as { ok: boolean; result?: unknown }).result as
-          | { hit: {
-              promptTokens: number;
-              cachedTokens: number;
-              hitRatio: number | null;
-              recordCount: number;
-            } | null }
+          | {
+              hit: {
+                promptTokens: number;
+                cachedTokens: number;
+                hitRatio: number | null;
+                recordCount: number;
+              } | null;
+            }
           | undefined;
         if (!aggResp?.aggregate) {
           sessionDashboardDispatch({
@@ -519,23 +500,23 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
   );
 
   // ───────────────────────────────────────────────────────────────────
-// §Budget-synth-triggers — 让右栏在「重启」「切会话」「用户输入」「dashboard
-//   数据落地」4 种时机都有真实值；跨多触发点合流后只 dispatch 真正变化的 budget。
-//
-// §设计取舍（性能优先）：
-//   - 用 store.subscribe() 直接订阅而非 useSyncExternalStore —— 避免每 dispatch
-//     触发 React 重渲染（reducer 即使不影响 activeSessionId / msgLen 也会换 state）
-//   - 同 fingerprint 直接 return，无 dispatch、无对象分配
-//   - char-bucket=50 字符 / ratio-bucket=0.5% / cache-bucket=0.1%：
-//     量化精度足以满足 UI 平滑、避免每键击触发
-//
-// §链路触发：
-//   - activeSessionId 第一次被 bootstrap 设置 → subscribe 回调触发
-//   - 用户消息加载（restoreActiveOrAutoselect → history.load）→ msgLen 累加 → 触发
-//   - 用户手动切会话 → activeSessionId 变 → 触发
-//   - dashboardV2 data 落地 → fetchDashboardV2 success 分支直接 emit（同条路径）
-//   - run.completed / message.completed → onEvent 里的 trigger 同条路径
-// ───────────────────────────────────────────────────────────────────
+  // §Budget-synth-triggers — 让右栏在「重启」「切会话」「用户输入」「dashboard
+  //   数据落地」4 种时机都有真实值；跨多触发点合流后只 dispatch 真正变化的 budget。
+  //
+  // §设计取舍（性能优先）：
+  //   - 用 store.subscribe() 直接订阅而非 useSyncExternalStore —— 避免每 dispatch
+  //     触发 React 重渲染（reducer 即使不影响 activeSessionId / msgLen 也会换 state）
+  //   - 同 fingerprint 直接 return，无 dispatch、无对象分配
+  //   - char-bucket=50 字符 / ratio-bucket=0.5% / cache-bucket=0.1%：
+  //     量化精度足以满足 UI 平滑、避免每键击触发
+  //
+  // §链路触发：
+  //   - activeSessionId 第一次被 bootstrap 设置 → subscribe 回调触发
+  //   - 用户消息加载（restoreActiveOrAutoselect → history.load）→ msgLen 累加 → 触发
+  //   - 用户手动切会话 → activeSessionId 变 → 触发
+  //   - dashboardV2 data 落地 → fetchDashboardV2 success 分支直接 emit（同条路径）
+  //   - run.completed / message.completed → onEvent 里的 trigger 同条路径
+  // ───────────────────────────────────────────────────────────────────
   useEffect(() => {
     if (!store) return undefined;
     // biome-ignore lint/correctness/useExhaustiveDependencies: emitSyntheticBudgetUpdate
@@ -544,7 +525,7 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
       const cur = store.getState();
       const sid = cur.activeSessionId;
       if (!sid) return;
-      const len = (cur.messagesBySession[sid as never]?.length ?? 0);
+      const len = cur.messagesBySession[sid as never]?.length ?? 0;
       if (len === 0) return;
       emitSyntheticBudgetUpdate(sid, syntheticBudgetRunIdFallback());
     });
@@ -683,11 +664,7 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
           // §C-rightpane-context-correct：把最近一次 prompt 长度单独透出（语义清晰）
           lastPromptTokens: sessionRecord?.lastPromptTokens ?? null,
           // §C-rightpane-session-agg：status 决定右栏是否显示 loading 占位
-          status: !activeId
-            ? 'idle'
-            : sessionRecord
-              ? sessionRecord.status
-              : 'loading',
+          status: !activeId ? 'idle' : sessionRecord ? sessionRecord.status : 'loading',
           lastUpdatedAt: sessionRecord?.lastUpdatedAt ?? null,
           // §C-rightpane-session-agg-err：把错误码透传给 UI 用于显示
           errorCode: sessionRecord?.errorCode ?? null,
@@ -713,7 +690,14 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
       onRefreshDashboardV2,
       onChangeDashboardV2Scope,
     };
-  }, [emptyProps, actions, state, sessionDashboardState, onRefreshDashboardV2, onChangeDashboardV2Scope]);
+  }, [
+    emptyProps,
+    actions,
+    state,
+    sessionDashboardState,
+    onRefreshDashboardV2,
+    onChangeDashboardV2Scope,
+  ]);
 
   return <App {...merged} />;
 }

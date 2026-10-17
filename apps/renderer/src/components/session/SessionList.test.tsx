@@ -42,9 +42,7 @@ describe('formatSessionDate', () => {
   const NOW = new Date('2026-10-14T12:00:00.000Z');
 
   it('当天 → HH:mm', () => {
-    expect(
-      formatSessionDate('2026-10-14T03:30:00.000Z', NOW),
-    ).toMatch(/^\d{2}:\d{2}$/);
+    expect(formatSessionDate('2026-10-14T03:30:00.000Z', NOW)).toMatch(/^\d{2}:\d{2}$/);
   });
 
   it('昨天 → "昨天"', () => {

@@ -69,7 +69,12 @@
 .zh-yolo {
   position: relative;
   background:
-    linear-gradient(90deg, rgba(224, 122, 107, 0.08), rgba(224, 122, 107, 0.16), rgba(224, 122, 107, 0.08)),
+    linear-gradient(
+      90deg,
+      rgba(224, 122, 107, 0.08),
+      rgba(224, 122, 107, 0.16),
+      rgba(224, 122, 107, 0.08)
+    ),
     var(--zh-bg-elevated);
   border-bottom: 1px solid var(--zh-err);
   border-top: 1px solid var(--zh-err);
@@ -96,8 +101,7 @@
   align-items: flex-start;
   gap: var(--zh-s-3);
   background:
-    linear-gradient(135deg, rgba(226, 59, 43, 0.08), transparent 60%),
-    var(--zh-bg-elevated);
+    linear-gradient(135deg, rgba(226, 59, 43, 0.08), transparent 60%), var(--zh-bg-elevated);
   color: var(--zh-ink);
   padding: var(--zh-s-3) var(--zh-s-4);
   border: 1px solid var(--zh-vermilion);
@@ -131,8 +135,12 @@
   display: flex;
   align-items: center;
   justify-content: center;
-  background:
-    radial-gradient(120% 120% at 30% 20%, var(--zh-vermilion-strong), var(--zh-vermilion) 60%, var(--zh-vermilion-deep));
+  background: radial-gradient(
+    120% 120% at 30% 20%,
+    var(--zh-vermilion-strong),
+    var(--zh-vermilion) 60%,
+    var(--zh-vermilion-deep)
+  );
   font-family: var(--zh-font-serif);
   font-size: 16px;
   color: #fff5e8;

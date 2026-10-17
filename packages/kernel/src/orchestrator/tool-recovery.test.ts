@@ -1,8 +1,8 @@
 // ADR-0085 / P2-1：tool-recovery dispatch 表测试
 import type { ToolErrorCode } from '@shanhai/contracts';
 import { describe, expect, it } from 'vitest';
-import { _dispatch, defaultRecoveryHook } from './tool-recovery.ts';
 import type { PipelineOutput } from '../tools/tool-pipeline.ts';
+import { _dispatch, defaultRecoveryHook } from './tool-recovery.ts';
 
 function mkErrorOutput(toolErrorCode: ToolErrorCode): PipelineOutput {
   return {

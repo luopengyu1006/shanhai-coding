@@ -12,7 +12,6 @@ if (!fs.existsSync(dbPath)) {
 }
 
 const Database = require('better-sqlite3');
-console.log(`[wipe-memory-repo] db = ${dbPath}`);
 const db = new Database(dbPath);
 try {
   for (const t of ['memory', 'working_memory', 'session_file_touch']) {
@@ -20,32 +19,26 @@ try {
       .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name=?")
       .get(t);
     if (!exists) {
-      console.log(`[wipe-memory-repo] skip ${t} (table does not exist)`);
       continue;
     }
-    const before = db.prepare(`SELECT COUNT(*) AS n FROM ${t}`).get().n;
+    const _before = db.prepare(`SELECT COUNT(*) AS n FROM ${t}`).get().n;
     db.exec(`DELETE FROM ${t}`);
-    console.log(`[wipe-memory-repo] ${t}: deleted ${before} rows`);
   }
   const memoryDir = path.join(dataDir, 'memory');
   if (fs.existsSync(memoryDir)) {
-    let removed = 0;
+    let _removed = 0;
     const walk = (dir) => {
       for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
         const p = path.join(dir, ent.name);
         if (ent.isDirectory()) walk(p);
         else if (ent.isFile() && p.endsWith('.md')) {
           fs.unlinkSync(p);
-          removed += 1;
+          _removed += 1;
         }
       }
     };
     walk(memoryDir);
-    console.log(
-      `[wipe-memory-repo] markdown mirror: deleted ${removed} .md files under ${memoryDir}`,
-    );
   }
-  console.log(`[wipe-memory-repo] done.`);
 } finally {
   db.close();
 }

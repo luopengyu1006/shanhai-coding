@@ -12,6 +12,8 @@
  *    - bySession[sid]?.promptTokens 这种 selector 每次都返回新数字（primitive），
  *      没问题；但 bySession[sid]?.lastModel 每次新对象，需要在 caller 用 useMemo 包一层。
  */
+
+import type { SessionId } from '@shanhai/contracts';
 import {
   createContext,
   type ReactNode,
@@ -20,14 +22,13 @@ import {
   useRef,
   useSyncExternalStore,
 } from 'react';
-import type { SessionId } from '@shanhai/contracts';
 import { createDomainStore, type DomainStore } from './create-domain-store.ts';
 import {
   createSessionDashboardStore,
+  initialSessionDashboardState,
   type SessionDashboardAction,
   type SessionDashboardRecord,
   type SessionDashboardState,
-  initialSessionDashboardState,
 } from './session-dashboard-store.ts';
 
 export type SessionDashboardStore = DomainStore<SessionDashboardState, SessionDashboardAction>;

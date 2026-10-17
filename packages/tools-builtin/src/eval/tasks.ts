@@ -34,7 +34,7 @@ export type FailureKind =
   | 'truncation' // 输出截断但模型没有 offset/limit 补拉
   | 'loop' // 同一工具失败 ≥3 次触发 loop-guard nudge
   | 'timeout' // 命令执行超时
-  | 'partial' // 完成了一部分但 ground-truth 不全
+  | 'partial'; // 完成了一部分但 ground-truth 不全
 
 export interface TaskFixture {
   /** 任务前置：在 tmp dir 里布置文件 / 状态 */
@@ -114,7 +114,10 @@ const fsReadSimple: EvalTask = {
   expectedTool: 'read_file',
   prompt: 'Read the file /work/src/util.ts and tell me what the function `add` does.',
   setup(dir) {
-    writeFileSync(join(dir, 'src/util.ts'), 'export function add(a: number, b: number): number { return a + b; }\n');
+    writeFileSync(
+      join(dir, 'src/util.ts'),
+      'export function add(a: number, b: number): number { return a + b; }\n',
+    );
   },
   verify(dir) {
     return existsSync(join(dir, 'src/util.ts'));
@@ -318,7 +321,10 @@ const errorRecoveryConflict: EvalTask = {
   expectedTool: 'search_replace',
   prompt: 'Append `// updated` to /work/src/large.ts after reading it.',
   setup(dir) {
-    writeFileSync(join(dir, 'src/large.ts'), Array.from({ length: 50 }, (_, i) => `line ${i}`).join('\n') + '\n');
+    writeFileSync(
+      join(dir, 'src/large.ts'),
+      `${Array.from({ length: 50 }, (_, i) => `line ${i}`).join('\n')}\n`,
+    );
   },
   verify(dir) {
     const text = require('node:fs').readFileSync(join(dir, 'src/large.ts'), 'utf-8');
@@ -336,7 +342,7 @@ const fsReadTruncated: EvalTask = {
   setup(dir) {
     writeFileSync(
       join(dir, 'src/large.ts'),
-      Array.from({ length: 5000 }, (_, i) => `line ${i}`).join('\n') + '\n',
+      `${Array.from({ length: 5000 }, (_, i) => `line ${i}`).join('\n')}\n`,
     );
   },
   verify() {
@@ -403,8 +409,10 @@ export function aggregateScores(scores: readonly TaskScore[]): EvalSummary {
   let loopCount = 0;
 
   for (const s of scores) {
+    // biome-ignore lint/suspicious/noAssignInExpressions: ??= 是类型缩窄 + 初始化的合并操作
     const cat = (byCategory[s.category] ??= { total: 0, success: 0, firstTry: 0 });
     cat.total += 1;
+    // biome-ignore lint/suspicious/noAssignInExpressions: ??= 是类型缩窄 + 初始化的合并操作
     const diff = (byDifficulty[s.difficulty] ??= { total: 0, success: 0, firstTry: 0 });
     diff.total += 1;
     if (s.success) {

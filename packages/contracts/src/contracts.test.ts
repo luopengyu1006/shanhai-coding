@@ -1,15 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import {
-  isToolErrorCode,
-  TOOL_ERROR_CODES,
-  TOOL_ERROR_PAYLOAD_KEY,
-} from './types/tool.ts';
-import {
   ModelRoleSchema,
   PermissionTierSchema,
   SessionStatusSchema,
   TruncationPolicySchema,
 } from './schemas/enums.ts';
+import { isToolErrorCode, TOOL_ERROR_CODES, TOOL_ERROR_PAYLOAD_KEY } from './types/tool.ts';
 
 describe('@shanhai/contracts schemas', () => {
   it('parses ModelRole enum', () => {

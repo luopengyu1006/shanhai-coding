@@ -15,6 +15,7 @@
     { "path": "../providers" },
     { "path": "../retrieval" },
     { "path": "../storage" },
-    { "path": "../tools-builtin" }
+    { "path": "../tools-builtin" },
+    { "path": "../cli" }
   ]
 }

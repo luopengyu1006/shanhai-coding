@@ -1,7 +1,5 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
-import { sha256Hex } from '@shanhai/contracts/utils/sha256';
-import { type ToolOutputMeta } from '@shanhai/contracts';
 import {
   err,
   ok,
@@ -10,21 +8,22 @@ import {
   type Tool,
   ToolExecutionError,
   ToolNotFoundError,
+  type ToolOutputMeta,
   ToolValidationError,
 } from '@shanhai/contracts';
+import { sha256Hex } from '@shanhai/contracts/utils/sha256';
 import type { ArtifactListInput, ArtifactListOutput, ArtifactReadInput } from './manifest.ts';
 import {
   type ArtifactReadOutput,
-  commandSchema,
   emptyMeta,
   type FileInfoInput,
   type FileInfoOutput,
   type GlobInput,
   type GlobOutput,
-  globPatternSchema,
-  grepPatternSchema,
   type GrepInput,
   type GrepOutput,
+  globPatternSchema,
+  grepPatternSchema,
   type ListDirInput,
   type ListDirOutput,
   makeManifest,
@@ -35,9 +34,9 @@ import {
   type SearchReplaceInput,
   type SearchReplaceOutput,
   truncatedMeta,
-  withToolError,
   type WriteFileInput,
   type WriteFileOutput,
+  withToolError,
 } from './manifest.ts';
 
 /** sha256 hex 前 16 字符：足以抗碰撞，且短到可以贴回模型。 */
@@ -445,8 +444,7 @@ export const writeFileTool: Tool<WriteFileInput, WriteFileOutput> = {
                 toolErrorCode: 'conflict',
                 message: 'file changed since last read; refusing to overwrite blindly',
                 retryable: false,
-                nextAction:
-                  'Call read_file again to refresh contentHash, then retry write_file',
+                nextAction: 'Call read_file again to refresh contentHash, then retry write_file',
                 suggestedTool: 'read_file',
                 details: {
                   path: abs,
@@ -535,13 +533,11 @@ export const searchReplaceTool: Tool<SearchReplaceInput, SearchReplaceOutput> = 
     failureRecovery: [
       {
         errorCode: 'E_TOOL_EXECUTION',
-        nextAction:
-          '若错误信息包含 "must read_file first"：先 read_file，再 search_replace',
+        nextAction: '若错误信息包含 "must read_file first"：先 read_file，再 search_replace',
       },
       {
         errorCode: 'E_TOOL_EXECUTION',
-        nextAction:
-          '若错误信息包含 "oldString not found"：根据 suggestions 修正 oldString 后重试',
+        nextAction: '若错误信息包含 "oldString not found"：根据 suggestions 修正 oldString 后重试',
       },
       {
         errorCode: 'E_TOOL_EXECUTION',
@@ -987,7 +983,8 @@ export const grepTool: Tool<GrepInput, GrepOutput> = {
     description:
       'ripgrep 封装：按内容搜索；支持 pattern / path / glob / case-insensitive / maxResults。缺 maxResults 时按 50 截断。',
     whenToUse: '在大量文件中按内容（regex / 字面）搜索模式',
-    whenNotToUse: '按文件名用 glob；按符号 / 类型 / 定义用 codeintel_*；按语义召回用 retrieval_search',
+    whenNotToUse:
+      '按文件名用 glob；按符号 / 类型 / 定义用 codeintel_*；按语义召回用 retrieval_search',
     permission: 'read',
     stages: ['explore', 'verify'],
     tags: ['search'],
@@ -1023,7 +1020,8 @@ export const grepTool: Tool<GrepInput, GrepOutput> = {
     failureRecovery: [
       {
         errorCode: 'E_TOOL_NOT_FOUND',
-        nextAction: 'grep 需要 ripgrep 服务；如果 runtime 没装 ripgrep，尝试 retrieval_search 或 codeintel_symbols',
+        nextAction:
+          'grep 需要 ripgrep 服务；如果 runtime 没装 ripgrep，尝试 retrieval_search 或 codeintel_symbols',
         suggestedTool: 'retrieval_search',
       },
     ],
@@ -1220,7 +1218,8 @@ export const artifactReadTool: Tool<ArtifactReadInput, ArtifactReadOutput> = {
             toolErrorCode: 'service_unavailable',
             message: 'artifact store service is not assembled in this runtime',
             retryable: false,
-            nextAction: 'Cannot retrieve externalized content; the tool that produced it is unusable here',
+            nextAction:
+              'Cannot retrieve externalized content; the tool that produced it is unusable here',
             details: { requiredCapability: 'artifacts' },
           }),
         ),
@@ -1328,8 +1327,7 @@ export const readAndEditTool: Tool<ReadAndEditInput, ReadAndEditOutput> = {
       '「读 + search_replace」一次完成：工具先 read_file 拿到当前内容，再在内存中执行 search_replace，校验冲突，最后写盘。模型只需要一次调用、不会触发 precondition_failed。',
     whenToUse:
       '需要改文件但还不确定当前内容（不知道 oldString 是什么）；同一文件有多处要改；想减少 round-trip。',
-    whenNotToUse:
-      '完全新建文件（用 write_file）；改动已知精确文本（用 search_replace 单调用）。',
+    whenNotToUse: '完全新建文件（用 write_file）；改动已知精确文本（用 search_replace 单调用）。',
     permission: 'write',
     stages: ['implement', 'cleanup'],
     tags: ['fs', 'edit', 'shortcut'],
@@ -1355,7 +1353,11 @@ export const readAndEditTool: Tool<ReadAndEditInput, ReadAndEditOutput> = {
     examples: [
       {
         description: '修一个函数名（一次调用搞定）',
-        input: { path: '/repo/src/util.ts', oldString: 'function foo() {', newString: 'function fooV2() {' },
+        input: {
+          path: '/repo/src/util.ts',
+          oldString: 'function foo() {',
+          newString: 'function fooV2() {',
+        },
       },
     ],
     failureRecovery: [
@@ -1433,7 +1435,8 @@ export const readAndEditTool: Tool<ReadAndEditInput, ReadAndEditOutput> = {
             toolErrorCode: 'rejected',
             message: `oldString matches ${occurrences} times; refine or set replaceAll=true`,
             retryable: false,
-            nextAction: 'Either pass replaceAll=true, or include more surrounding lines in oldString',
+            nextAction:
+              'Either pass replaceAll=true, or include more surrounding lines in oldString',
             details: { path: abs, occurrences },
           }),
         ),

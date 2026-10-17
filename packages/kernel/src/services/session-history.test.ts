@@ -129,10 +129,7 @@ class StubEvents {
    * §P2-C — 模拟 EventStore.readEventsForSession。
    *   鸭子类型：仅按 sessionId + (fromSeq?, limit?) 过滤；payload 用自身对象（不入 payloadText 解析）
    */
-  readEventsForSession(
-    sessionId: SessionId,
-    opts: { fromSeq?: number; limit?: number } = {},
-  ) {
+  readEventsForSession(sessionId: SessionId, opts: { fromSeq?: number; limit?: number } = {}) {
     let out = this.rows.filter((r) => r.sessionId === sessionId);
     if (typeof opts.fromSeq === 'number') out = out.filter((r) => r.seq > opts.fromSeq!);
     if (typeof opts.limit === 'number') out = out.slice(0, opts.limit);
@@ -409,8 +406,22 @@ describe('SessionHistoryService — §P2-D deleteSessions', () => {
       },
     ];
     events.rows = [
-      { sessionId: SID_A, seq: 1, type: 'x', runId: null, at: ISO('2026-01-01T00:00:00.000Z'), payloadText: '' },
-      { sessionId: SID_B, seq: 1, type: 'x', runId: null, at: ISO('2026-01-02T00:00:00.000Z'), payloadText: '' },
+      {
+        sessionId: SID_A,
+        seq: 1,
+        type: 'x',
+        runId: null,
+        at: ISO('2026-01-01T00:00:00.000Z'),
+        payloadText: '',
+      },
+      {
+        sessionId: SID_B,
+        seq: 1,
+        type: 'x',
+        runId: null,
+        at: ISO('2026-01-02T00:00:00.000Z'),
+        payloadText: '',
+      },
     ];
   }
 

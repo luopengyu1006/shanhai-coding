@@ -411,7 +411,7 @@ describe('OpenAiCompatibleProvider §Usage-fallback', () => {
     // §Usage-fallback 关键断言：usage chunk 必须存在
     expect(usageChunk).not.toBeNull();
     // 文本 'hi from server' 共 14 chars → ceil(14/4) = 4 completion tokens
-    expect(usageChunk!.completionTokens).toBe(Math.ceil('hi from server'.length / 4));
+    expect(usageChunk?.completionTokens).toBe(Math.ceil('hi from server'.length / 4));
     // 文本 chunk 照常 yield
     expect(textChunks).toBeGreaterThan(0);
   });
@@ -453,8 +453,8 @@ describe('OpenAiCompatibleProvider §Usage-fallback', () => {
 
     // §Usage-fallback 关键断言：真数字优先，不被估算覆盖
     expect(usageChunk).not.toBeNull();
-    expect(usageChunk!.promptTokens).toBe(1523);
-    expect(usageChunk!.completionTokens).toBe(246);
+    expect(usageChunk?.promptTokens).toBe(1523);
+    expect(usageChunk?.completionTokens).toBe(246);
   });
 
   it('DeepSeek 风格 payload（含 hit + miss + reasoning）→ 完整真实字段透传', async () => {
@@ -476,14 +476,12 @@ describe('OpenAiCompatibleProvider §Usage-fallback', () => {
     const localBaseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 
     const provider = makeProvider(localBaseUrl);
-    let usageChunk:
-      | {
-          promptTokens: number;
-          completionTokens: number;
-          cachedPromptTokens: number;
-          reasoningTokens: number | undefined;
-        }
-      | null = null;
+    let usageChunk: {
+      promptTokens: number;
+      completionTokens: number;
+      cachedPromptTokens: number;
+      reasoningTokens: number | undefined;
+    } | null = null;
     for await (const c of provider.chatStream({
       role: 'executor',
       messages: [{ role: 'user', content: 'hi' }],
@@ -504,10 +502,10 @@ describe('OpenAiCompatibleProvider §Usage-fallback', () => {
 
     // §Reasoning-fix 关键断言：DeepSeek-R1 reasoning_tokens 真透传到 LlmUsage
     expect(usageChunk).not.toBeNull();
-    expect(usageChunk!.promptTokens).toBe(1523);
-    expect(usageChunk!.completionTokens).toBe(1000);
-    expect(usageChunk!.cachedPromptTokens).toBe(800); // 平铺 hit 优先
-    expect(usageChunk!.reasoningTokens).toBe(700); // 推理 token 透传
+    expect(usageChunk?.promptTokens).toBe(1523);
+    expect(usageChunk?.completionTokens).toBe(1000);
+    expect(usageChunk?.cachedPromptTokens).toBe(800); // 平铺 hit 优先
+    expect(usageChunk?.reasoningTokens).toBe(700); // 推理 token 透传
   });
 
   it('MiniMax 风格 payload（OpenAI 嵌套 details）→ cached 从 details 拿', async () => {
@@ -545,7 +543,7 @@ describe('OpenAiCompatibleProvider §Usage-fallback', () => {
     );
 
     expect(usageChunk).not.toBeNull();
-    expect(usageChunk!.promptTokens).toBe(100);
-    expect(usageChunk!.cachedPromptTokens).toBe(30); // 从嵌套 details 拿
+    expect(usageChunk?.promptTokens).toBe(100);
+    expect(usageChunk?.cachedPromptTokens).toBe(30); // 从嵌套 details 拿
   });
 });

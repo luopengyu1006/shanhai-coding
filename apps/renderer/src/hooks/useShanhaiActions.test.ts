@@ -1,8 +1,7 @@
 import type { SessionId } from '@shanhai/contracts';
 import { asSessionId } from '@shanhai/contracts';
 import type { ReactNode } from 'react';
-import { useEffect } from 'react';
-import { createElement } from 'react';
+import { createElement, useEffect } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import { createStubBridge } from '../ipc/bridge.ts';

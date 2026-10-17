@@ -52,7 +52,7 @@ const PALETTE = {
  */
 function buildMasterSvg() {
   // 回纹角饰（描金 L 形回纹，4 个角各一份）
-  const cornerOrnament = (x, y, sx, sy) => `
+  const _cornerOrnament = (x, y, sx, sy) => `
     <g transform="translate(${x},${y}) scale(${sx},${sy})" fill="none" stroke="${PALETTE.bronze}" stroke-width="6" stroke-linecap="square">
       <path d="M0 18 L0 0 L18 0" />
       <path d="M6 30 L6 6 L30 6" stroke-width="3" opacity="0.6"/>

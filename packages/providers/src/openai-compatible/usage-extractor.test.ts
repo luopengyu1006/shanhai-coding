@@ -7,10 +7,7 @@
  */
 
 import { describe, expect, it } from 'vitest';
-import {
-  extractUsage,
-  validateDeepSeekCacheInvariant,
-} from './usage-extractor.ts';
+import { extractUsage, validateDeepSeekCacheInvariant } from './usage-extractor.ts';
 
 describe('extractUsage — OpenAI 兼容端字段差异兼容', () => {
   it('DeepSeek 风格（平铺 prompt_cache_hit_tokens）→ 优先生效', () => {
@@ -159,10 +156,10 @@ describe('validateDeepSeekCacheInvariant — DeepSeek hit+miss 不变量校验',
     };
     const v = validateDeepSeekCacheInvariant(raw);
     expect(v).not.toBeNull();
-    expect(v!.consistent).toBe(true);
-    expect(v!.hit).toBe(800);
-    expect(v!.miss).toBe(700);
-    expect(v!.total).toBe(1500);
+    expect(v?.consistent).toBe(true);
+    expect(v?.hit).toBe(800);
+    expect(v?.miss).toBe(700);
+    expect(v?.total).toBe(1500);
   });
 
   it('DeepSeek 不变量被破坏 → consistent=false', () => {
@@ -173,7 +170,7 @@ describe('validateDeepSeekCacheInvariant — DeepSeek hit+miss 不变量校验',
     };
     const v = validateDeepSeekCacheInvariant(raw);
     expect(v).not.toBeNull();
-    expect(v!.consistent).toBe(false);
+    expect(v?.consistent).toBe(false);
   });
 
   it('非 DeepSeek payload（无 hit/miss 字段）→ 返回 null（跳过校验）', () => {

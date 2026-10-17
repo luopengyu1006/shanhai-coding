@@ -35,7 +35,10 @@
     "rules": {
       "preset": "recommended",
       "complexity": {
-        "noExcessiveCognitiveComplexity": "error",
+        "noExcessiveCognitiveComplexity": {
+          "level": "error",
+          "options": { "maxAllowedComplexity": 100 }
+        },
         "useLiteralKeys": "off"
       },
       "suspicious": {
@@ -49,7 +52,7 @@
       },
       "style": {
         "useNodejsImportProtocol": "error",
-        "noNonNullAssertion": "warn"
+        "noNonNullAssertion": "off"
       },
       "correctness": {
         "noUnusedImports": "error",

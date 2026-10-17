@@ -379,12 +379,9 @@ export class UsageRepository extends Repository implements UsageRepositoryHandle
       cachedTokens: sumRow?.cached_sum ?? 0,
       totalCostUsd: sumRow?.cost_sum ?? 0,
       recordCount,
-      lastModel: lastRow
-        ? { providerId: lastRow.provider_id, modelId: lastRow.model_id }
-        : null,
+      lastModel: lastRow ? { providerId: lastRow.provider_id, modelId: lastRow.model_id } : null,
       // §C-rightpane-context-correct：recordCount=0 → null（无数据）；否则取最新一条
-      lastPromptTokens:
-        recordCount > 0 && lastRow ? (lastRow.prompt_tokens ?? 0) : null,
+      lastPromptTokens: recordCount > 0 && lastRow ? (lastRow.prompt_tokens ?? 0) : null,
     };
   }
 

@@ -127,9 +127,7 @@ describe('IpcRouter.handleEnvelope (B.1)', () => {
 describe('IpcRouter.attachToIpcMain (B.5)', () => {
   // v1.83+ 阶段 D：attachToIpcMain 会跳过 IPC_ROUTER_SKIPLIST（不归 Router 管），
   //   其余 channel 仍照白名单注册。下面测试 helper：算出 attach 后真正注册的 channel 集合。
-  const routerRegisteredChannels = (
-    router: ReturnType<typeof makeStubRouter>,
-  ): Set<string> => {
+  const routerRegisteredChannels = (router: ReturnType<typeof makeStubRouter>): Set<string> => {
     const handlers = new Map<string, (e: unknown, p: unknown) => Promise<unknown> | unknown>();
     const fakeIpcMain = {
       handle(channel: string, listener: (e: unknown, p: unknown) => Promise<unknown> | unknown) {

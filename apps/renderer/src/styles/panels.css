@@ -1374,7 +1374,7 @@
   gap: 10px;
   cursor: pointer;
 }
-.memory-settings-toggle input[type='checkbox'] {
+.memory-settings-toggle input[type="checkbox"] {
   margin-top: 2px;
 }
 .memory-settings-toggle-label {
@@ -1432,7 +1432,7 @@
 /* §Settings-redesign：归档成功（>0）用弱警告色 + 提示性更高的色块，与"操作了但啥也没动"区分 */
 .memory-settings-hint--ok {
   color: var(--zh-ok, #7ec27a);
-  background: rgba(126, 194, 122, 0.10);
+  background: rgba(126, 194, 122, 0.1);
 }
 
 .memory-settings-feedback {

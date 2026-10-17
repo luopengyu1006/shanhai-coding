@@ -3,14 +3,14 @@
 // 不依赖 LLM；只用预置的 tool call 序列驱动 scoreTaskCallSequence 判定。
 
 import { afterEach, describe, expect, it } from 'vitest';
+import { scoreTaskCallSequence } from './runner.ts';
 import {
   ALL_EVAL_TASKS,
-  type FailureKind,
   aggregateScores,
+  type FailureKind,
   formatSummary,
   prepareTaskSandbox,
 } from './tasks.ts';
-import { scoreTaskCallSequence } from './runner.ts';
 
 const sandboxCleanup: Array<() => void> = [];
 afterEach(() => {
@@ -39,7 +39,7 @@ describe('eval/tasks fixtures', () => {
 
   it('each task has id / category / difficulty / prompt / expectedTool / verify', () => {
     for (const t of ALL_EVAL_TASKS) {
-      expect(t.id).toMatch(/^[a-z]+\.[a-z\-]+\.[a-z\-]+$/);
+      expect(t.id).toMatch(/^[a-z]+\.[a-z-]+\.[a-z-]+$/);
       expect(t.difficulty).toBeGreaterThanOrEqual(1);
       expect(t.difficulty).toBeLessThanOrEqual(5);
       expect(t.prompt.length).toBeGreaterThan(10);
@@ -52,7 +52,7 @@ describe('eval/tasks fixtures', () => {
     // 「模型要创建文件」类任务的 verify 依赖 LLM 行为，setup 阶段不会落地。
     // 这里只覆盖 verify 只读取（不依赖 LLM 写入）的任务。
     // 「写入类」任务的 verify 在模型执行后才通过；setup 阶段不应通过 verify。
-const writeThenVerifyTasks = new Set([
+    const writeThenVerifyTasks = new Set([
       'fs.write.new-file',
       'fs.edit.local-replace',
       'fs.write.overwrite-needs-read',
@@ -77,7 +77,7 @@ const writeThenVerifyTasks = new Set([
 describe('eval/runner scoreTaskCallSequence', () => {
   it('marks wrong_tool when name != expectedTool', () => {
     const t = ALL_EVAL_TASKS.find((x) => x.id === 'fs.read.simple')!;
-    const sb = useSandbox(t);
+    const _sb = useSandbox(t);
     const score = scoreTaskCallSequence({
       task: t,
       verifyResult: false,

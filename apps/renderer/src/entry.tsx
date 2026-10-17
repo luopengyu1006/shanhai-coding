@@ -18,11 +18,11 @@ import { PreviewHost } from './previews/PreviewHost.tsx';
 import { DashboardV2StoreProvider } from './store/use-dashboard-v2-store.tsx';
 import { McpStoreProvider } from './store/use-mcp-store.tsx';
 import { PermissionStoreProvider } from './store/use-permission-store.tsx';
+import { SessionDashboardStoreProvider } from './store/use-session-dashboard-store.tsx';
 import { StoreProvider } from './store/use-session-store.tsx';
 import { SkillsStoreProvider } from './store/use-skills-store.tsx';
 import { TaskStoreProvider } from './store/use-task-store.tsx';
 import { TraceStoreProvider } from './store/use-trace-store.tsx';
-import { SessionDashboardStoreProvider } from './store/use-session-dashboard-store.tsx';
 import './styles.css';
 
 /**
@@ -134,10 +134,6 @@ const root = isPreview ? (
 );
 
 createRoot(container).render(root);
-
-// v1.83+ 诊断：entry.tsx 加载 → console.log 一行（被 electron-main.cjs 转发到主进程 stdout）
-// eslint-disable-next-line no-console
-console.log(`[shanhai:entry] mounted api=${api ? 'ok' : 'null'} seed-empty=${EMPTY_PROPS.messages.length}`);
 
 // v1.83+ 诊断：捕获未处理的异常 / Promise rejection，方便排查链路
 if (typeof window !== 'undefined') {

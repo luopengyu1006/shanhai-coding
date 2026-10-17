@@ -1,7 +1,7 @@
 import {
   asToolCallId,
-  type LlmStreamChunk,
   type LlmRequest,
+  type LlmStreamChunk,
   type LlmToolSchema,
   ModelToolArgsInvalidError,
   ok,
@@ -9,8 +9,8 @@ import {
   type Result,
   type ToolCallId,
 } from '@shanhai/contracts';
-import { extractUsage, validateDeepSeekCacheInvariant } from './usage-extractor.ts';
 import { convertToolSchemaForOpenAiStrict } from './strict-schema.ts';
+import { extractUsage, validateDeepSeekCacheInvariant } from './usage-extractor.ts';
 
 export interface SseToolCallAccumulator {
   id: string | null;
@@ -222,9 +222,7 @@ export function finalizeAccumulator(
     // §DeepSeek-validate：DeepSeek 风格 payload 自带 hit + miss == total 不变量。
     //   上游网关层（如自建代理）改了字段或漏字段时，这个不变量会被破坏 —— 报警
     //   让 dev 模式早发现上游契约偏差。仅当 inconsistent 时打 warn。
-    const validation = validateDeepSeekCacheInvariant(
-      state.usageBuf as Record<string, unknown>,
-    );
+    const validation = validateDeepSeekCacheInvariant(state.usageBuf as Record<string, unknown>);
     if (validation && !validation.consistent) {
       // eslint-disable-next-line no-console
       console.warn(

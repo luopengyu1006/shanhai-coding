@@ -3,7 +3,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ToolExecutionContext, ToolServices } from '@shanhai/contracts';
 import { asRunId, asSessionId, asToolCallId, runTool } from '@shanhai/contracts';
-import { sha256Hex } from '@shanhai/contracts/utils/sha256';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   artifactListTool,
@@ -404,16 +403,15 @@ describe('M1 core tools', () => {
     const { ctx } = makeCtx(dir);
     // 写一个脚本产生 ~40 KiB 的 stdout，避免 shell quoting 地狱
     const scriptPath = join(dir, 'big.js');
-    writeFileSync(
-      scriptPath,
-      `process.stdout.write('x'.repeat(40000));`,
-    );
+    writeFileSync(scriptPath, `process.stdout.write('x'.repeat(40000));`);
     let storedToolName: string | undefined;
     let storedContent = '';
     (
       ctx as {
         services: {
-          artifacts: { put: (i: { content: string; toolName: string }) => Promise<{ artifactId: string }> };
+          artifacts: {
+            put: (i: { content: string; toolName: string }) => Promise<{ artifactId: string }>;
+          };
         };
       }
     ).services.artifacts = {
@@ -463,16 +461,15 @@ describe('M1 core tools', () => {
 
   it('grep returns meta.truncated=true when hitting maxResults cap', async () => {
     const { ctx } = makeCtx(dir);
-    (
-      ctx as { services: { retrieval?: unknown } }
-    ).services.retrieval = new InMemoryRipgrepSearchService(
-      Array.from({ length: 100 }, () => ({
-        file: join(dir, 'a.ts'),
-        line: 1,
-        column: 1,
-        text: 'x',
-      })),
-    );
+    (ctx as { services: { retrieval?: unknown } }).services.retrieval =
+      new InMemoryRipgrepSearchService(
+        Array.from({ length: 100 }, () => ({
+          file: join(dir, 'a.ts'),
+          line: 1,
+          column: 1,
+          text: 'x',
+        })),
+      );
     const r = await runTool(grepTool, { pattern: 'x', path: dir, maxResults: 10 }, ctx);
     expect(r.ok).toBe(true);
     if (r.ok) {
@@ -507,7 +504,10 @@ describe('M1 core tools', () => {
         (m.examples && m.examples.length > 0) ||
         m.whenNotToUse !== undefined ||
         (m.failureRecovery && m.failureRecovery.length > 0);
-      expect(hasAny, `tool ${m.name} should expose at least one of examples/whenNotToUse/failureRecovery`).toBe(true);
+      expect(
+        hasAny,
+        `tool ${m.name} should expose at least one of examples/whenNotToUse/failureRecovery`,
+      ).toBe(true);
     }
   });
 

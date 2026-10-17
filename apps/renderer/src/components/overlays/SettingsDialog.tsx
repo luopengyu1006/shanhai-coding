@@ -196,9 +196,7 @@ export function SettingsDialog(props: SettingsDialogProps): ReactNode {
             data-active={props.tab === 'memory'}
             hidden={props.tab !== 'memory'}
           >
-            <MemorySettingsPanel
-              visible={props.memorySettingsPanelProps?.visible ?? true}
-            />
+            <MemorySettingsPanel visible={props.memorySettingsPanelProps?.visible ?? true} />
           </div>
         </div>
       </div>

@@ -15,10 +15,7 @@ export function mkToolError(payload: ToolErrorPayload): ToolErrorPayload {
 }
 
 /** 把 ToolErrorPayload 挂到 ShanhaiError.details（用稳定 key，避免字符串拼接漂移）。 */
-export function withToolError(
-  err: ShanhaiError,
-  payload: ToolErrorPayload,
-): ShanhaiError {
+export function withToolError(err: ShanhaiError, payload: ToolErrorPayload): ShanhaiError {
   if (err.details) {
     (err.details as Record<string, unknown>)[TOOL_ERROR_DETAIL_KEY] = payload;
   } else {
@@ -134,8 +131,8 @@ export function sharpenDescription(opts: {
   if (opts.invariants && opts.invariants.length > 0) {
     lines.push(`约束：${opts.invariants.join('；')}。`);
   }
-  lines.push('适用：' + opts.whenToUse.slice(0, 5).join('；') + '。');
-  lines.push('不适用：' + opts.whenNotToUse.slice(0, 5).join('；') + '。');
+  lines.push(`适用：${opts.whenToUse.slice(0, 5).join('；')}。`);
+  lines.push(`不适用：${opts.whenNotToUse.slice(0, 5).join('；')}。`);
   const description = lines.join(' ');
   return {
     description,

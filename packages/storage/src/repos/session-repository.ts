@@ -127,10 +127,11 @@ export class SessionRepository extends Repository {
    *   返回被删的行数。
    */
   deleteMany(opts: { ids?: readonly SessionId[]; includeArchived?: boolean } = {}): number {
-    if (opts.ids && opts.ids.length > 0) {
-      // 走按 id 删；逐条（ids 通常很有限，单条 < 100）。
+    if (opts.ids !== undefined) {
+      // ids 字段被显式传入：按 ids 删（即使 ids=[] 也按"不删任何"处理，避免误删全表）。
       // 注意：必须走 this.run，让 Repository.normalizeParams 去掉 $ 前缀；
       // 直接 stmt.run({ $id }) 会绕过该层，better-sqlite3 找不到裸名 key 而抛错。
+      if (opts.ids.length === 0) return 0;
       let n = 0;
       const ids = opts.ids;
       const tx = this.db.transaction(() => {
@@ -277,14 +278,11 @@ export class SessionRepository extends Repository {
    *   * 不存在 → 抛错（与 setArchived/setActiveSkill 一致）
    */
   setTitle(id: SessionId, title: string): void {
-    const result = this.run(
-      'UPDATE session SET title = $title, updated_at = $now WHERE id = $id',
-      {
-        $title: title,
-        $now: new Date().toISOString(),
-        $id: id,
-      },
-    );
+    const result = this.run('UPDATE session SET title = $title, updated_at = $now WHERE id = $id', {
+      $title: title,
+      $now: new Date().toISOString(),
+      $id: id,
+    });
     if (result.changes === 0) {
       throw new Error(`session not found: ${id}`);
     }

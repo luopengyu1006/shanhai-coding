@@ -10,7 +10,7 @@
  *   不需要 Electron 进程；fake ipcMain + fake webContents 即可。
  */
 
-import { IPC_WHITELIST, type IpcRequestEnvelope } from '@shanhai/contracts';
+import { IPC_ROUTER_SKIPLIST, IPC_WHITELIST, type IpcRequestEnvelope } from '@shanhai/contracts';
 import { describe, expect, it, vi } from 'vitest';
 import { IpcRouter } from './ipc-router.ts';
 import { webContentsSink } from './webcontents-sink.ts';
@@ -63,8 +63,12 @@ describe('B.3.c webContentsSink + IpcRouter 装配集成', () => {
     const wc = makeFakeWebContents();
     const router = makeStubRouter(webContentsSink(wc));
     router.attachToIpcMain(fakeIpcMain);
-    // 验证白名单全注册
+    // §B.3.c：验证白名单中**非 skiplist** 的 channel 全注册；
+    //   skiplist（window.* + memorySettings.*）由 caller 在 attachToIpcMain 之后
+    //   自行 ipcMain.handle，不挂 envelope（避免重复注册报错）。
+    const skip = new Set<string>(IPC_ROUTER_SKIPLIST);
     for (const ch of IPC_WHITELIST) {
+      if (skip.has(ch)) continue;
       expect(fakeIpcMain.handlers.has(ch), `missing handler for ${ch}`).toBe(true);
     }
     // 触发一个未实现的 channel → 走 E_NOT_IMPLEMENTED
@@ -184,12 +188,12 @@ describe('B.3.c webContentsSink + IpcRouter 装配集成', () => {
     expect(r2.requestId).toBe('req-2');
   });
 
-  it('注册的 listener 数量 = IPC_WHITELIST.length（与 §B.5 envelope.test 一致）', () => {
+  it('注册的 listener 数量 = IPC_WHITELIST.length - IPC_ROUTER_SKIPLIST.length（skiplist 由 caller 自挂）', () => {
     const fakeIpcMain = makeFakeIpcMain();
     const wc = makeFakeWebContents();
     const router = makeStubRouter(webContentsSink(wc));
     router.attachToIpcMain(fakeIpcMain);
-    expect(fakeIpcMain.handlers.size).toBe(IPC_WHITELIST.length);
+    expect(fakeIpcMain.handlers.size).toBe(IPC_WHITELIST.length - IPC_ROUTER_SKIPLIST.length);
   });
 
   it('sink 抛错被吞（verify_sink_error_swallowing）', () => {

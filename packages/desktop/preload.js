@@ -45,7 +45,7 @@ try {
   };
 }
 
-log(`preload.js loaded, electron=${(process.versions && process.versions.electron) || 'none'}`);
+log(`preload.js loaded, electron=${process.versions?.electron || 'none'}`);
 
 // ── 通道白名单 ─────────────────────────────────────────────────────
 //   与 packages/contracts IPC_WHITELIST 同步；preload 内联这份避免 ESM require。
@@ -77,8 +77,6 @@ const IPC_WHITELIST = Object.freeze([
   'shanhai.memorySettings.list',
   'shanhai.memorySettings.setInjection',
   'shanhai.memorySettings.purgeAll',
-
-
 
   // §P2-AUTO — 自动同步补齐：以下通道在 contracts IPC_WHITELIST 已声明，但 preload 旧版漏注册
   'shanhai.session.title.generate',
@@ -220,7 +218,7 @@ try {
   contextBridge.exposeInMainWorld('shanhai', api);
   log('contextBridge.exposeInMainWorld OK (inline bridge)');
 } catch (err) {
-  log(`preload failed: ${err && err.message ? err.message : String(err)}`);
+  log(`preload failed: ${err?.message ? err.message : String(err)}`);
   // 兜底：仍暴露一个 stub 让 renderer 不崩 —— 仍包含 onEvent 避免 renderer 报错
   try {
     // eslint-disable-next-line global-require
@@ -229,7 +227,7 @@ try {
     contextBridge.exposeInMainWorld('shanhai', {
       invoke: async () => {
         throw new Error(
-          `shanhai preload bridge unavailable: ${err && err.message ? err.message : String(err)}`,
+          `shanhai preload bridge unavailable: ${err?.message ? err.message : String(err)}`,
         );
       },
       subscribe: noopUnsubscribe,

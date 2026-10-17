@@ -10,11 +10,7 @@
  * Electron IPC structured clone 抛错。
  */
 
-import type {
-  IpcChannel,
-  IpcRequestEnvelope,
-  IpcResponseEnvelope,
-} from '@shanhai/contracts';
+import type { IpcChannel, IpcRequestEnvelope, IpcResponseEnvelope } from '@shanhai/contracts';
 
 export function wrapHandler<TParams, TResult>(
   channel: IpcChannel,

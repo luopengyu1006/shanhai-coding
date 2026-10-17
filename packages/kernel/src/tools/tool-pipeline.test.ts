@@ -70,10 +70,10 @@ function buildFailingTool(name: string, run: (input: unknown) => Promise<unknown
   });
   return {
     ...t,
-    async execute(input, ctx) {
+    async execute(input, _ctx) {
       return (await run(input)) as { ok: true; value: unknown };
     },
-    async run(input, ctx) {
+    async run(input, _ctx) {
       return (await run(input)) as { ok: true; value: unknown };
     },
   } as Tool;

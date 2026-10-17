@@ -10,22 +10,9 @@
 //   3. 把 tool call 序列喂给 scoreTaskCallSequence(task, calls)
 //   4. 累计 TaskScore，aggregator 输出 summary
 
-import type {
-  Result,
-  Tool,
-  ToolExecutionContext,
-  ToolResult,
-} from '@shanhai/contracts';
-import {
-  asRunId,
-  asSessionId,
-  asToolCallId,
-} from '@shanhai/contracts';
-import type {
-  EvalTask,
-  FailureKind,
-  TaskScore,
-} from './tasks.ts';
+import type { Result, Tool, ToolExecutionContext, ToolResult } from '@shanhai/contracts';
+import { asRunId, asSessionId, asToolCallId } from '@shanhai/contracts';
+import type { EvalTask, TaskScore } from './tasks.ts';
 
 export interface ToolCallObserved {
   name: string;
@@ -78,11 +65,17 @@ export async function runToolInSandbox(opts: {
   } catch (e) {
     // 简化的 result 信封：失败路径只需带 message 即可
     const msg = (e as Error).message;
-    return { ok: false, error: { ...new Error(msg), message: msg, code: 'E_TOOL_EXECUTION' } } as Result<unknown>;
+    return {
+      ok: false,
+      error: { ...new Error(msg), message: msg, code: 'E_TOOL_EXECUTION' },
+    } as Result<unknown>;
   }
 }
 
-async function defaultRun(_args: unknown, _ctx: ToolExecutionContext): Promise<ToolResult<unknown>> {
+async function defaultRun(
+  _args: unknown,
+  _ctx: ToolExecutionContext,
+): Promise<ToolResult<unknown>> {
   return { ok: true, value: null };
 }
 

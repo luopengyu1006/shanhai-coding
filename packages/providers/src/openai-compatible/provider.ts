@@ -13,8 +13,8 @@ import { request } from 'undici';
 import {
   buildOpenAiChatBody,
   createSseState,
-  finalizeAccumulator,
   estimatePromptTokensFromRequest,
+  finalizeAccumulator,
   type OpenAiChatRequestBody,
   parseSseLine,
   type SseAccumulatorState,

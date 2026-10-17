@@ -31,8 +31,7 @@ import {
   ToolValidationError,
 } from '@shanhai/contracts';
 import { sha256Hex } from '@shanhai/contracts/utils/sha256';
-import { makeManifest } from './manifest.ts';
-import { emptyMeta, mkToolError, withToolError } from './manifest.ts';
+import { emptyMeta, makeManifest, mkToolError, withToolError } from './manifest.ts';
 
 export type PatchErrorCode =
   | 'malformed_patch'

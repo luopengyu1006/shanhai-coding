@@ -92,10 +92,7 @@ describe('@shanhai/config — title/chat 模型字段（C+.7）', () => {
     const dir = mkdtempSync(join(tmpdir(), 'shanhai-cfg-'));
     try {
       const global = join(dir, 'global.json');
-      writeFileSync(
-        global,
-        JSON.stringify({ title: { providerId: 'qwen', modelId: null } }),
-      );
+      writeFileSync(global, JSON.stringify({ title: { providerId: 'qwen', modelId: null } }));
       const merged = mergeLayers({ global });
       expect(merged.title.providerId).toBe('qwen');
       expect(merged.title.modelId).toBeNull();

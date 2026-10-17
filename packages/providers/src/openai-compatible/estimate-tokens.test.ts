@@ -6,10 +6,7 @@
  */
 
 import { describe, expect, it } from 'vitest';
-import {
-  estimatePromptTokensFromRequest,
-  estimateTokensFromText,
-} from './sse.ts';
+import { estimatePromptTokensFromRequest, estimateTokensFromText } from './sse.ts';
 
 describe('estimateTokensFromText — CJK 感知 token 估算', () => {
   it('空文本 → 0', () => {

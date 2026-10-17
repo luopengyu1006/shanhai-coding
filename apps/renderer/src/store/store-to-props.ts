@@ -258,10 +258,7 @@ function projectMessages(
 function projectRuns(
   bySession: Record<SessionId, import('./session-store.ts').RunRecord[]>,
 ): NonNullable<AppProps['runsBySession']> {
-  const out: Record<
-    string,
-    NonNullable<AppProps['runsBySession']>[string]
-  > = {};
+  const out: Record<string, NonNullable<AppProps['runsBySession']>[string]> = {};
   for (const [sid, list] of Object.entries(bySession)) {
     out[sid] = list.map((r) => ({
       runId: r.runId,

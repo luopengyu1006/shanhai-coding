@@ -617,9 +617,11 @@ export class IpcRouter {
    */
   private persistTitleToSession(sid: SessionId, title: string): void {
     try {
-      const repo = (this.runtime as unknown as {
-        sessionRepo?: { setTitle?: (id: SessionId, t: string) => void };
-      }).sessionRepo;
+      const repo = (
+        this.runtime as unknown as {
+          sessionRepo?: { setTitle?: (id: SessionId, t: string) => void };
+        }
+      ).sessionRepo;
       if (repo?.setTitle) repo.setTitle(sid, title);
     } catch {
       // §0.1 hard rule 10：静默；title 不持久化不影响 IPC 主流程
@@ -630,9 +632,7 @@ export class IpcRouter {
     const envObj = (envelope && typeof envelope === 'object' ? envelope : {}) as {
       params?: { sessionId?: unknown; messages?: unknown; maxOutputChars?: unknown };
     };
-    const params = (envObj.params && typeof envObj.params === 'object'
-      ? envObj.params
-      : {}) as {
+    const params = (envObj.params && typeof envObj.params === 'object' ? envObj.params : {}) as {
       sessionId?: unknown;
       messages?: Array<{ role?: unknown; text?: unknown }>;
       maxOutputChars?: unknown;
@@ -646,19 +646,14 @@ export class IpcRouter {
     if (!Array.isArray(params.messages) || params.messages.length === 0) {
       return {
         ok: false,
-        error: makeError(
-          'E_INVALID_PARAMS',
-          'session.title.generate: messages 至少 1 条',
-          false,
-        ),
+        error: makeError('E_INVALID_PARAMS', 'session.title.generate: messages 至少 1 条', false),
       };
     }
     const maxChars = (() => {
       if (typeof params.maxOutputChars === 'number' && params.maxOutputChars > 0) {
         return Math.floor(params.maxOutputChars);
       }
-      const cfg = (this as unknown as { config?: { title?: { maxOutputChars?: number } } })
-        .config;
+      const cfg = (this as unknown as { config?: { title?: { maxOutputChars?: number } } }).config;
       return cfg?.title?.maxOutputChars ?? 32;
     })();
     const firstUser = params.messages.find((m) => m.role === 'user');
@@ -700,9 +695,7 @@ export class IpcRouter {
     const envObj = (envelope && typeof envelope === 'object' ? envelope : {}) as {
       params?: { title?: unknown; workspaceRoot?: unknown; profileId?: unknown };
     };
-    const params = (envObj.params && typeof envObj.params === 'object'
-      ? envObj.params
-      : {}) as {
+    const params = (envObj.params && typeof envObj.params === 'object' ? envObj.params : {}) as {
       title?: unknown;
       workspaceRoot?: unknown;
       profileId?: unknown;
@@ -731,19 +724,16 @@ export class IpcRouter {
       const sid =
         `s-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}` as SessionId;
       const wsRoot =
-        (typeof params.workspaceRoot === 'string' && params.workspaceRoot.length > 0
+        typeof params.workspaceRoot === 'string' && params.workspaceRoot.length > 0
           ? params.workspaceRoot
-          : this.dataDir ?? process.cwd());
-      const projectKey =
-        wsRoot.replace(/[^a-zA-Z0-9_-]/g, '-').slice(0, 64) || 'dev-project';
+          : (this.dataDir ?? process.cwd());
+      const projectKey = wsRoot.replace(/[^a-zA-Z0-9_-]/g, '-').slice(0, 64) || 'dev-project';
       const profileId =
         typeof params.profileId === 'string' && params.profileId.length > 0
           ? params.profileId
           : 'dev';
       const title =
-        typeof params.title === 'string' && params.title.length > 0
-          ? params.title
-          : '新会话';
+        typeof params.title === 'string' && params.title.length > 0 ? params.title : '新会话';
       const budget = {
         inputTokens: 0,
         outputTokens: 0,
@@ -840,10 +830,11 @@ export class IpcRouter {
     //   orchestrator 只在 assistant 出文本时 appendEvent；user 文本必须由 IPC 这一侧落库），
     //   而是在本 handler 显式调 history.appendUserMessage，保证重启后历史回放能看到用户输入。
     try {
-        if (typeof text === 'string' && text.length > 0) {
-          this.ensureSessionRow(sessionId, this.dataDir);
-        }
-      } catch (e) { /* 容忍 FK 检查失败 — fallback 到 E_NOT_READY */
+      if (typeof text === 'string' && text.length > 0) {
+        this.ensureSessionRow(sessionId, this.dataDir);
+      }
+    } catch (_e) {
+      /* 容忍 FK 检查失败 — fallback 到 E_NOT_READY */
     }
     // §P2-D-fix：把 user 文本作为 message.appended(role='user') 落库。
     //   best-effort：append 失败也不阻塞 send（让用户先把消息发出去，避免锁死对话）。
@@ -877,24 +868,21 @@ export class IpcRouter {
       //   优先级：runtime 全局 projectKey（CLI / desktop boot 时注入）
       //          > sessionRepo 查到的 session.projectKey（每个会话从 workspaceRoot 派生）
       //          > 都没 → undefined（写空 scope，recall 会过滤 —— 旧行为）
-      const sessionRow = (this.runtime as unknown as {
-        sessionRepo?: {
-          getById?: (id: SessionId) => { projectKey?: string } | null;
-        };
-      }).sessionRepo;
+      const sessionRow = (
+        this.runtime as unknown as {
+          sessionRepo?: {
+            getById?: (id: SessionId) => { projectKey?: string } | null;
+          };
+        }
+      ).sessionRepo;
       const sessionProjectKey = sessionRow?.getById?.(sessionId)?.projectKey;
-      const reflectProjectKey =
-        this.runtime.projectKey ?? sessionProjectKey;
+      const reflectProjectKey = this.runtime.projectKey ?? sessionProjectKey;
       const out = await this.runtime.orchestrator.start({
         sessionId,
         trigger: 'user',
         ...(historyTurns.length > 0 ? { history: historyTurns } : {}),
-        ...(reflectProjectKey !== undefined
-          ? { reflectProjectKey }
-          : {}),
-        ...(this.runtime.userId !== undefined
-          ? { reflectUserId: this.runtime.userId }
-          : {}),
+        ...(reflectProjectKey !== undefined ? { reflectProjectKey } : {}),
+        ...(this.runtime.userId !== undefined ? { reflectUserId: this.runtime.userId } : {}),
       } as never);
       return { ok: true, result: { runId: out.runId, messageId: '' } };
     } catch (e) {
@@ -1453,11 +1441,7 @@ export class IpcRouter {
     if (typeof p.sessionId !== 'string' || p.sessionId.length === 0) {
       return {
         ok: false,
-        error: makeError(
-          'E_BAD_REQUEST',
-          'session.history.load: sessionId required',
-          false,
-        ),
+        error: makeError('E_BAD_REQUEST', 'session.history.load: sessionId required', false),
       };
     }
     const opts: { fromSeq?: number; limit?: number } = {};

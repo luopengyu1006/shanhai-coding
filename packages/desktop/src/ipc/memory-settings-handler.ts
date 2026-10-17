@@ -8,7 +8,7 @@
 //   注入开关：先看 settings 文件 → 再看 process.env.SHANHAI_MEMORY_INJECTION → 默认 false。
 //   读取开关的同步入口：readMemoryInjectionEnabled(dataDir)（供 main.ts 启动时喂 runtime）。
 
-import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
 export interface MemoryEntryView {
@@ -96,9 +96,7 @@ export interface MemorySettingsHandlerDeps {
   onInjectionChange?: (next: boolean) => void;
 }
 
-export function attachMemorySettingsIpc(
-  deps: MemorySettingsHandlerDeps,
-): {
+export function attachMemorySettingsIpc(deps: MemorySettingsHandlerDeps): {
   list: () => MemoryListResult;
   setInjection: (enabled: boolean) => { ok: true };
   archiveStale: () => { archived: number };

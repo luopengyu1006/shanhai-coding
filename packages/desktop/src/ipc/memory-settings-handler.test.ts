@@ -153,7 +153,7 @@ describe('attachMemorySettingsIpc.purgeAll — 契约（v1.91+ 真删）', () =>
 describe('attachMemorySettingsIpc.setInjection — 写盘与返回', () => {
   it('setInjection(true) 返回 { ok: true } 且写入最新 updatedAt', () => {
     const h = attachMemorySettingsIpc({
-      dataDir: '/tmp/mem-test-no-existence-setinj-' + Math.random(),
+      dataDir: `/tmp/mem-test-no-existence-setinj-${Math.random()}`,
       listEntries: () => [],
       archiveStale: () => ({ archivedIds: [] }),
       purgeAll: noopPurgeAll,

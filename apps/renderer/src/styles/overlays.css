@@ -322,7 +322,14 @@ body:has(.zh-settings-dialog[data-open="true"]) .zh-settings-scrim {
   left: 12px;
   right: 12px;
   height: 1px;
-  background: linear-gradient(90deg, transparent, var(--zh-bronze) 20%, var(--zh-bronze-strong) 50%, var(--zh-bronze) 80%, transparent);
+  background: linear-gradient(
+    90deg,
+    transparent,
+    var(--zh-bronze) 20%,
+    var(--zh-bronze-strong) 50%,
+    var(--zh-bronze) 80%,
+    transparent
+  );
   opacity: 0.8;
   pointer-events: none;
 }
@@ -335,7 +342,11 @@ body:has(.zh-settings-dialog[data-open="true"]) .zh-settings-scrim {
   width: 320px;
   height: 80px;
   transform: translateX(-50%);
-  background: radial-gradient(ellipse 50% 100% at 50% 100%, rgba(226, 59, 43, 0.3), transparent 70%);
+  background: radial-gradient(
+    ellipse 50% 100% at 50% 100%,
+    rgba(226, 59, 43, 0.3),
+    transparent 70%
+  );
   pointer-events: none;
 }
 

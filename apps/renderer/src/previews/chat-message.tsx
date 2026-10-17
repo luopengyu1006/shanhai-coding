@@ -1,8 +1,5 @@
 import type { ReactNode } from 'react';
-import {
-  RunBubble,
-  UserMessageBubble,
-} from '../components/chat/ChatMessage.tsx';
+import { RunBubble, UserMessageBubble } from '../components/chat/ChatMessage.tsx';
 
 export function ChatMessagePreview(): ReactNode {
   return (

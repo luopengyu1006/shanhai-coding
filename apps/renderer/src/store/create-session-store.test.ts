@@ -355,9 +355,7 @@ describe('sessionReducer — sessions 列表（C+.6）', () => {
     });
     store.dispatch({
       type: 'setSessions',
-      sessions: [
-        { id: SID_B, title: '乙', updatedAt: '' as never },
-      ],
+      sessions: [{ id: SID_B, title: '乙', updatedAt: '' as never }],
     });
     const list = store.getState().sessions;
     expect(list).toHaveLength(1);

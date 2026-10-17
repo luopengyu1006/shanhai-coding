@@ -89,23 +89,19 @@ export function Dashboard(props: DashboardProps): ReactNode {
   const promptTokens = sd?.promptTokens ?? props.promptCost ?? 0;
   const completionTokens = sd?.completionTokens ?? props.completionCost ?? 0;
   const cachedTokens = sd?.cachedTokens ?? props.cachedCost ?? 0;
-  const cacheHitRatio = sd?.cacheHitRatio ?? (
-    typeof props.cachedRatio === 'number' && props.cachedRatio > 0
-      ? props.cachedRatio
-      : null
-  );
+  const cacheHitRatio =
+    sd?.cacheHitRatio ??
+    (typeof props.cachedRatio === 'number' && props.cachedRatio > 0 ? props.cachedRatio : null);
   const contextUsedTokens = sd?.contextUsedTokens ?? promptTokens;
   const contextWindowTokens = sd?.contextWindowTokens ?? 120_000;
   const ratio =
-    contextWindowTokens > 0
-      ? Math.max(0, Math.min(1, contextUsedTokens / contextWindowTokens))
-      : 0;
+    contextWindowTokens > 0 ? Math.max(0, Math.min(1, contextUsedTokens / contextWindowTokens)) : 0;
   // 兼容老 props.contextUsageRatio（如果给了）
   const legacyRatio =
     typeof props.contextUsageRatio === 'number'
       ? Math.max(0, Math.min(1, props.contextUsageRatio))
       : null;
-  const finalRatio = sd ? ratio : legacyRatio ?? 0;
+  const finalRatio = sd ? ratio : (legacyRatio ?? 0);
   const usagePct = finalRatio * 100;
   const usageState = usagePct >= 90 ? 'critical' : usagePct >= 70 ? 'warn' : 'ok';
   const status = sd?.status ?? 'idle';
@@ -123,9 +119,7 @@ export function Dashboard(props: DashboardProps): ReactNode {
               </span>
             ) : (
               <>
-                <span className="dashboard-context-used">
-                  {formatTokens(contextUsedTokens)}
-                </span>
+                <span className="dashboard-context-used">{formatTokens(contextUsedTokens)}</span>
                 <span className="dashboard-context-sep"> / </span>
                 <span className="dashboard-context-window">
                   {formatTokens(contextWindowTokens)}

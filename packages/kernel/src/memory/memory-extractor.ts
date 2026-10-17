@@ -252,7 +252,10 @@ export function cleanMemoryContent(
   // 2) 剔除配对的 ASCII / 全角 / 弯引号
   s = s.replace(/[“”"’']/g, '');
   // 3) 折叠空白
-  s = s.replace(/[\t ]+/g, ' ').replace(/\s*\n\s*/g, ' ').trim();
+  s = s
+    .replace(/[\t ]+/g, ' ')
+    .replace(/\s*\n\s*/g, ' ')
+    .trim();
   // 4) 去除首尾成对无主标点
   s = s.replace(/^[「」『』（）()、，。：；！？!?…—–—]+/, '');
   s = s.replace(/[「」『』（）()、，。：；！？!?…—–—]+$/, '');

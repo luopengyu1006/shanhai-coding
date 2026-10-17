@@ -8,8 +8,8 @@
  * 抛 "An object could not be cloned"。该测试锁住"async 路径必须 await"。
  */
 
-import { describe, expect, it } from 'vitest';
 import type { IpcRequestEnvelope } from '@shanhai/contracts';
+import { describe, expect, it } from 'vitest';
 import { wrapHandler } from './ipc-wrap.ts';
 
 function fakeEnvelope<T>(params: T, requestId = 'req-test-1'): IpcRequestEnvelope<T> {
@@ -23,10 +23,9 @@ function fakeEnvelope<T>(params: T, requestId = 'req-test-1'): IpcRequestEnvelop
 
 describe('wrapHandler — sync fn（向后兼容）', () => {
   it('同步返回值：直接包进 result', async () => {
-    const fn = wrapHandler<unknown, { archived: number }>(
-      'shanhai.memorySettings.list',
-      () => ({ archived: 3 }),
-    );
+    const fn = wrapHandler<unknown, { archived: number }>('shanhai.memorySettings.list', () => ({
+      archived: 3,
+    }));
     const env = await fn({}, fakeEnvelope({}));
     expect(env.ok).toBe(true);
     if (env.ok) {
@@ -36,13 +35,10 @@ describe('wrapHandler — sync fn（向后兼容）', () => {
 
   it('参数 envelope.params 正确传给 fn', async () => {
     const seen: unknown[] = [];
-    const fn = wrapHandler<{ id: string }, { id: string }>(
-      'shanhai.memorySettings.list',
-      (p) => {
-        seen.push(p);
-        return p;
-      },
-    );
+    const fn = wrapHandler<{ id: string }, { id: string }>('shanhai.memorySettings.list', (p) => {
+      seen.push(p);
+      return p;
+    });
     await fn({}, fakeEnvelope({ id: 'm1' }));
     expect(seen).toEqual([{ id: 'm1' }]);
   });
@@ -85,10 +81,9 @@ describe('wrapHandler — async fn（v1.91+ 关键回归）', () => {
 
 describe('wrapHandler — envelope 字段', () => {
   it('回包带原 requestId', async () => {
-    const fn = wrapHandler<unknown, { ok: true }>(
-      'shanhai.memorySettings.list',
-      () => ({ ok: true }),
-    );
+    const fn = wrapHandler<unknown, { ok: true }>('shanhai.memorySettings.list', () => ({
+      ok: true,
+    }));
     const env = await fn({}, fakeEnvelope({}, 'req-abc-123'));
     expect(env.requestId).toBe('req-abc-123');
     expect(env.channel).toBe('shanhai.memorySettings.list');

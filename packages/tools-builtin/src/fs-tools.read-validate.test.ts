@@ -9,14 +9,14 @@
 //     3) 坏 JSON → 用「每个 `{` 往后扩展试 parse，多候选选最长」当真实 args
 //   覆盖：read_file / list_dir / write_file（截图显示 17:11 多次 list_dir 同样失败）
 
-import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, expect, it } from 'vitest';
-import { readFileTool, listDirTool, writeFileTool } from './fs-tools.ts';
-import type { ReadFileInput } from './manifest.ts';
 import type { ToolExecutionContext } from '@shanhai/contracts';
 import { asRunId, asSessionId, asToolCallId } from '@shanhai/contracts';
+import { describe, expect, it } from 'vitest';
+import { listDirTool, readFileTool, writeFileTool } from './fs-tools.ts';
+import type { ReadFileInput } from './manifest.ts';
 
 function makeCtx(): ToolExecutionContext {
   return {
@@ -178,8 +178,7 @@ describe('其它 builtin tools 走同一个 unpackRawArgs（list_dir / write_fil
 
   it('write_file `__raw` 嵌套重复 JSON：抽完整对象还原', () => {
     const malformed =
-      '{"path": "/repo/o' +
-      '{"path": "/repo/out.ts", "content": "export const y = 2;\\n"}';
+      '{"path": "/repo/o' + '{"path": "/repo/out.ts", "content": "export const y = 2;\\n"}';
     const v = writeFileTool.validate({ __raw: malformed });
     expect(v.ok).toBe(true);
     if (v.ok) {

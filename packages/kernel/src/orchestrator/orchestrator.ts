@@ -1302,8 +1302,7 @@ export class Orchestrator {
             byRole: cur.totals.byRole, // §0.1 简化：本卡只累顶层，byRole 留待 P2-3.1
             ...(runUsage.reasoningTokens && runUsage.reasoningTokens > 0
               ? {
-                  reasoningTokens:
-                    (cur.totals.reasoningTokens ?? 0) + runUsage.reasoningTokens,
+                  reasoningTokens: (cur.totals.reasoningTokens ?? 0) + runUsage.reasoningTokens,
                 }
               : cur.totals.reasoningTokens !== undefined
                 ? { reasoningTokens: cur.totals.reasoningTokens }

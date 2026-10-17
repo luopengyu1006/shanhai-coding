@@ -1020,8 +1020,6 @@ function InterleavedConversation(props: {
     const cur = `${msgCount}|${runCount}|${sid}`;
     if (last !== cur) {
       w['__zh_last_interleaved_count'] = cur;
-      // eslint-disable-next-line no-console
-      console.log(`[zh:interleaved] msg=${msgCount} run=${runCount} sid=${sid}`);
     }
   }
   const userMsgs = (props.messages ?? []).map((m, i) => ({

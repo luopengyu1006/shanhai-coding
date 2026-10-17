@@ -8,18 +8,18 @@
 //   env override，让 CLI 与 desktop 共用同一份 LLM 配置。
 
 import {
+  loadConfig,
+  mergeEnvOverrides,
+  type ProfileConfig,
+  resolveEffectiveProfile,
+} from '@shanhai/cli';
+import {
   asProviderId,
   type LlmRequest,
   type LlmStreamChunk,
   type ProviderConfig,
 } from '@shanhai/contracts';
 import { OpenAiCompatibleProvider } from '@shanhai/providers';
-import {
-  type ProfileConfig,
-  loadConfig,
-  mergeEnvOverrides,
-  resolveEffectiveProfile,
-} from '@shanhai/cli';
 
 /** 选 provider：与 CLI selectProvider 等价的 desktop 实现 */
 export function selectDesktopProvider(): {
@@ -99,13 +99,17 @@ export function createEchoProvider(model: string): {
         yield { type: 'text_delta', text: note };
         // 估算：prompt = 所有消息文本长度 / 4（echo 不计 cache；估计偏高可接受）
         const promptChars = req.messages.reduce(
-          (acc, m) => acc + (typeof m === 'object' && 'content' in m ? String((m as { content: unknown }).content ?? '').length : 0),
+          (acc, m) =>
+            acc +
+            (typeof m === 'object' && 'content' in m
+              ? String((m as { content: unknown }).content ?? '').length
+              : 0),
           0,
         );
-        const promptTokens = Math.ceil(promptChars / ECHO_TOKEN_RATE);
-        const completionTokens = Math.ceil(note.length / ECHO_TOKEN_RATE);
-        const costUsd =
-          ((promptTokens + completionTokens) / 1000) * ECHO_USD_PER_1K;
+        // §Echo-usage-fix：保底非 0，让 dev 模式右栏能累计；空 messages 也给 1
+        const promptTokens = Math.max(1, Math.ceil(promptChars / ECHO_TOKEN_RATE));
+        const completionTokens = Math.max(1, Math.ceil(note.length / ECHO_TOKEN_RATE));
+        const costUsd = ((promptTokens + completionTokens) / 1000) * ECHO_USD_PER_1K;
         yield {
           type: 'usage',
           usage: {
@@ -145,7 +149,8 @@ export function chatAdapter(provider: {
       for await (const chunk of provider.chatStream(req)) {
         n++;
         if (firstKind === '' && chunk.type) firstKind = chunk.type;
-        if (chunk.type === 'text_delta' && typeof chunk.text === 'string') bytes += chunk.text.length;
+        if (chunk.type === 'text_delta' && typeof chunk.text === 'string')
+          bytes += chunk.text.length;
         yield chunk;
       }
     } catch (e) {

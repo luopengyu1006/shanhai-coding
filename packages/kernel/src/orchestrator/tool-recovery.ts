@@ -260,7 +260,11 @@ async function defaultReadRun(
 function renderReadResult(v: unknown): { ok: boolean; text: string } {
   if (v === null || v === undefined) return { ok: false, text: 'no content' };
   if (typeof v === 'string') return { ok: true, text: v };
-  if (typeof v === 'object' && 'content' in v && typeof (v as { content: unknown }).content === 'string') {
+  if (
+    typeof v === 'object' &&
+    'content' in v &&
+    typeof (v as { content: unknown }).content === 'string'
+  ) {
     return { ok: true, text: (v as { content: string }).content };
   }
   return { ok: false, text: 'unparseable' };
@@ -289,7 +293,8 @@ async function recoverInvalidInputHint(args: {
   const originalMessage = args.primary.out.error?.message ?? '';
   return {
     summary: 'invalid_input hint',
-    toolResultText: `\n[auto-recovery] ${originalMessage}` +
+    toolResultText:
+      `\n[auto-recovery] ${originalMessage}` +
       (path
         ? ` Check that "${String(path)}" points to a regular file (not a directory or symlink). ` +
           `If you meant a different file, re-issue with the correct path. ` +

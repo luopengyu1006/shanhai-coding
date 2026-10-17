@@ -19,21 +19,26 @@
 
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { IpcChannel, IpcRequestEnvelope, IpcResponseEnvelope, SessionId } from '@shanhai/contracts';
+import type {
+  IpcChannel,
+  IpcRequestEnvelope,
+  IpcResponseEnvelope,
+  SessionId,
+} from '@shanhai/contracts';
 import { createBuiltinSlashCommandRegistry, SkillsLoaderRuntime } from '@shanhai/plugins';
 import type { BrowserWindow, WebContents } from 'electron';
 import { wireCheckpointRestoreObserver } from '../ipc/checkpoint-restore-handler.ts';
 import { IpcRouter, type IpcRouterHandle } from '../ipc/ipc-router.ts';
-import * as ipcWrap from './ipc-wrap.ts';
 import {
   attachMemorySettingsIpc,
-  readMemoryInjectionEnabled,
   type MemoryEntryView,
+  readMemoryInjectionEnabled,
 } from '../ipc/memory-settings-handler.ts';
 import { webContentsSink } from '../ipc/webcontents-sink.ts';
 import { CrashWatcher, type CrashWatcherPayload } from '../runtime/crash-watcher.ts';
 import { chatAdapter, selectDesktopProvider } from '../runtime/llm-bridge.ts';
 import { bootstrapRuntime, type RuntimeHandle } from '../runtime/runtime-bootstrap.ts';
+import * as ipcWrap from './ipc-wrap.ts';
 import {
   CONTENT_SECURITY_POLICY,
   DEFAULT_ALLOWED_EXTERNAL_DOMAINS,
@@ -326,7 +331,10 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
   function wrapHandler<TParams, TResult>(
     channel: IpcChannel,
     fn: (params: TParams) => TResult | Promise<TResult>,
-  ): (event: unknown, envelope: IpcRequestEnvelope<TParams>) => Promise<IpcResponseEnvelope<TResult>> {
+  ): (
+    event: unknown,
+    envelope: IpcRequestEnvelope<TParams>,
+  ) => Promise<IpcResponseEnvelope<TResult>> {
     return ipcWrap.wrapHandler<TParams, TResult>(channel, fn);
   }
   ipcMain.handle(

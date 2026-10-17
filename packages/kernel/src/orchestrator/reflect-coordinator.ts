@@ -160,9 +160,9 @@ export class ReflectCoordinator {
     // M1-质量门：只从 user 消息抽取记忆候选。
     //   历史 v1.86 之前同时扫描 user + assistant，把模型自己的「不要下钻」「好的我先」独白
     //   当成 user_preference 写入，污染记忆库。v1.87 起 assistant 消息不参与抽取。
-    const recentTexts = input.messages.filter((m) => m.role === 'user').slice(
-      -this.maxMessagesToScan,
-    );
+    const recentTexts = input.messages
+      .filter((m) => m.role === 'user')
+      .slice(-this.maxMessagesToScan);
     const items: ExtractOutputItem[] = [];
     for (const m of recentTexts) {
       try {
@@ -293,9 +293,9 @@ export class ReflectCoordinator {
       ...(input.userId !== undefined ? { userId: input.userId } : {}),
     };
     // M1-质量门：同主路径，只扫描 user
-    const recentTexts = input.messages.filter((m) => m.role === 'user').slice(
-      -this.maxMessagesToScan,
-    );
+    const recentTexts = input.messages
+      .filter((m) => m.role === 'user')
+      .slice(-this.maxMessagesToScan);
     const items: ExtractOutputItem[] = [];
     for (const m of recentTexts) {
       try {

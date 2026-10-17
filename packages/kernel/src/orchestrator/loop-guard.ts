@@ -309,9 +309,7 @@ export class LoopGuard {
       .map((r) => ({
         name: r.name as string,
         argsHash: r.argsHash as string,
-        ...(r.kind === 'tool_call' && (r as ObservationRecord).isError
-          ? {}
-          : {}),
+        ...(r.kind === 'tool_call' && (r as ObservationRecord).isError ? {} : {}),
         toolErrorCode: 'unknown',
       }));
     if (failed.length <= maxCount) return failed;

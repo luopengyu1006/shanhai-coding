@@ -11,9 +11,9 @@ export { UncommittedSnapshotBanner } from '../components/banners/UncommittedSnap
 //   旧 import（layout.test.tsx 等）下面 re-export 加回兼容别名 → 让 useXxx hook 的 selectXxx
 //   仍能命中至少一个组件；测试也同步改用 UserMessageBubble / RunBubble。
 export {
-  UserMessageBubble,
   RunBubble,
   type RunToolCallLite,
+  UserMessageBubble,
 } from '../components/chat/ChatMessage.tsx';
 export type { InputBoxProps } from '../components/chat/InputBox.tsx';
 export { InputBox } from '../components/chat/InputBox.tsx';

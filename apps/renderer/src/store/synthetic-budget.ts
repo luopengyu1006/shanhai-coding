@@ -29,7 +29,7 @@ const CHAR_BUCKET = 50;
 /** 比例分桶精度：usageRatio 量化到 0.5%（避免浮点抖动） */
 const USAGE_RATIO_BUCKET = 200;
 /** 缓存命中率分桶精度：cacheHitRatio 量化到 0.1% */
-const CACHE_HIT_BUCKET = 1000;
+const _CACHE_HIT_BUCKET = 1000;
 
 /**
  * 调用方传入的最小数据切片（store-agnostic）。
@@ -138,5 +138,5 @@ export function computeSyntheticBudget(
  *   （只用作事件溯源 tag）。
  */
 export function syntheticBudgetRunIdFallback(now: number = Date.now()): RunId {
-  return ('r_synth_' + now.toString(36)) as RunId;
+  return `r_synth_${now.toString(36)}` as RunId;
 }

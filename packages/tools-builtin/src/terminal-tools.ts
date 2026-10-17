@@ -14,8 +14,8 @@ import {
   type Result,
   type SessionId,
   type Tool,
-  type ToolOutputMeta,
   ToolNotFoundError,
+  type ToolOutputMeta,
   ToolValidationError,
 } from '@shanhai/contracts';
 import { emptyMeta, makeManifest, mkToolError, truncatedMeta, withToolError } from './manifest.ts';

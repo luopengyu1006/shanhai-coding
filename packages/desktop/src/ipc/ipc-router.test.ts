@@ -353,7 +353,9 @@ describe('IpcRouter — §19 M5-08 多 session 路由', () => {
       expect(r.result?.runId).toBe(`run-${SID_A}`);
       expect(ctx.runtime.orchestrator.start).toHaveBeenCalledTimes(1);
       // 没传 history → history 应只有本条 user
-      const callArg = (ctx.runtime.orchestrator.start as never as { mock: { calls: Array<[unknown]> } }).mock.calls[0]?.[0] as {
+      const callArg = (
+        ctx.runtime.orchestrator.start as never as { mock: { calls: Array<[unknown]> } }
+      ).mock.calls[0]?.[0] as {
         history?: Array<{ role: string; content: string }>;
       };
       expect(callArg?.history).toEqual([{ role: 'user', content: 'hi' }]);
@@ -381,7 +383,9 @@ describe('IpcRouter — §19 M5-08 多 session 路由', () => {
         },
       } as never)) as { ok: boolean; result?: { runId: string } };
       expect(r.ok).toBe(true);
-      const callArg = (ctx.runtime.orchestrator.start as never as { mock: { calls: Array<[unknown]> } }).mock.calls[0]?.[0] as {
+      const callArg = (
+        ctx.runtime.orchestrator.start as never as { mock: { calls: Array<[unknown]> } }
+      ).mock.calls[0]?.[0] as {
         history?: Array<{ role: string; content: string }>;
       };
       // 4 条历史 + 本条「继续」= 5 条
@@ -417,7 +421,9 @@ describe('IpcRouter — §19 M5-08 多 session 路由', () => {
         },
       } as never)) as { ok: boolean };
       expect(r.ok).toBe(true);
-      const callArg = (ctx.runtime.orchestrator.start as never as { mock: { calls: Array<[unknown]> } }).mock.calls[0]?.[0] as {
+      const callArg = (
+        ctx.runtime.orchestrator.start as never as { mock: { calls: Array<[unknown]> } }
+      ).mock.calls[0]?.[0] as {
         history?: Array<{ role: string; content: string }>;
       };
       // 只留 role=user+content=string 的一条；assistant content 非 string 被丢；本条 user 'hi' 追加
@@ -1311,10 +1317,7 @@ function makeHistoryRouter() {
         return [];
       },
       /** §P2-C — StubEvents.readEventsForSession */
-      readEventsForSession(
-        sessionId: string,
-        opts: { fromSeq?: number; limit?: number } = {},
-      ) {
+      readEventsForSession(sessionId: string, opts: { fromSeq?: number; limit?: number } = {}) {
         let out = eventsRows.filter((r) => r.sessionId === sessionId);
         const fromSeq = opts.fromSeq;
         const limit = opts.limit;
@@ -1644,9 +1647,7 @@ class InMemoryUsage implements UsageRepositoryHandle {
       }
     );
   }
-  sessionCacheHit(
-    sessionId: string,
-  ): import('@shanhai/storage').SessionCacheHit | null {
+  sessionCacheHit(sessionId: string): import('@shanhai/storage').SessionCacheHit | null {
     if (this.sessionCacheHits.has(sessionId)) {
       return this.sessionCacheHits.get(sessionId) ?? null;
     }

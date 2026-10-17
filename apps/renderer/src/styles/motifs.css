@@ -27,8 +27,12 @@
   font-size: 12px;
   letter-spacing: 0.18em;
   color: #fff5e8;
-  background:
-    radial-gradient(120% 120% at 30% 20%, var(--zh-vermilion-strong), var(--zh-vermilion) 60%, var(--zh-vermilion-deep));
+  background: radial-gradient(
+    120% 120% at 30% 20%,
+    var(--zh-vermilion-strong),
+    var(--zh-vermilion) 60%,
+    var(--zh-vermilion-deep)
+  );
   border: 1px solid rgba(0, 0, 0, 0.35);
   border-radius: 3px;
   box-shadow:
@@ -37,7 +41,8 @@
     inset 0 -2px 0 rgba(0, 0, 0, 0.28);
   text-shadow: 0 1px 0 rgba(0, 0, 0, 0.35);
   transform: rotate(-2deg);
-  transition: transform var(--zh-motion-fast) var(--zh-ease-seal),
+  transition:
+    transform var(--zh-motion-fast) var(--zh-ease-seal),
     box-shadow var(--zh-motion-medium) var(--zh-ease);
   user-select: none;
 }
@@ -124,8 +129,12 @@
   transform: translateY(-50%);
   box-shadow: 0 0 6px rgba(176, 138, 85, 0.6);
 }
-.zh-divider::before { left: -3px; }
-.zh-divider::after { right: -3px; }
+.zh-divider::before {
+  left: -3px;
+}
+.zh-divider::after {
+  right: -3px;
+}
 
 /* ── 4. 楣头 / 小匾 ──────────────────────────────────────────── */
 .zh-cornice {
@@ -137,7 +146,9 @@
   border: 1px solid var(--zh-ink-dim);
   border-radius: 4px;
   position: relative;
-  box-shadow: var(--zh-shadow-1), inset 0 1px 0 rgba(176, 138, 85, 0.18);
+  box-shadow:
+    var(--zh-shadow-1),
+    inset 0 1px 0 rgba(176, 138, 85, 0.18);
 }
 
 .zh-cornice::before,
@@ -166,7 +177,11 @@
   width: 12px;
   height: 12px;
   border-radius: 50%;
-  background: radial-gradient(circle at 35% 35%, var(--zh-vermilion-strong), var(--zh-vermilion-deep));
+  background: radial-gradient(
+    circle at 35% 35%,
+    var(--zh-vermilion-strong),
+    var(--zh-vermilion-deep)
+  );
   box-shadow:
     0 0 10px var(--zh-vermilion-glow),
     0 0 22px rgba(226, 59, 43, 0.25);
@@ -199,20 +214,27 @@
   left: 8px;
   right: 8px;
   height: 1px;
-  background: linear-gradient(90deg, transparent, var(--zh-bronze) 20%, var(--zh-bronze-strong) 50%, var(--zh-bronze) 80%, transparent);
+  background: linear-gradient(
+    90deg,
+    transparent,
+    var(--zh-bronze) 20%,
+    var(--zh-bronze-strong) 50%,
+    var(--zh-bronze) 80%,
+    transparent
+  );
   opacity: 0.7;
 }
 
 /* ── 7. 印泥底纹（朱砂填底，浓度低） ─────────────────────────── */
 .zh-stamp-bg {
   background:
-    linear-gradient(135deg, var(--zh-vermilion-tint), transparent 60%),
-    var(--zh-bg-elevated);
+    linear-gradient(135deg, var(--zh-vermilion-tint), transparent 60%), var(--zh-bg-elevated);
 }
 
 /* ── 8. 烛瞳呼吸光（用于 YOLO、严重告警） ────────────────────── */
 @keyframes zh-breathe-vermilion {
-  0%, 100% {
+  0%,
+  100% {
     box-shadow: 0 0 0 0 rgba(226, 59, 43, 0.45);
   }
   50% {

@@ -61,8 +61,7 @@
 }
 .session-list li[data-active="true"] {
   background:
-    linear-gradient(90deg, var(--zh-vermilion-soft), transparent 80%),
-    var(--zh-bg-raised);
+    linear-gradient(90deg, var(--zh-vermilion-soft), transparent 80%), var(--zh-bg-raised);
   border-color: rgba(226, 59, 43, 0.32);
   box-shadow:
     inset 0 1px 0 rgba(176, 138, 85, 0.18),
@@ -197,7 +196,14 @@
   left: 12px;
   right: 12px;
   height: 1px;
-  background: linear-gradient(90deg, transparent, var(--zh-bronze) 20%, var(--zh-bronze-strong, var(--zh-bronze)) 50%, var(--zh-bronze) 80%, transparent);
+  background: linear-gradient(
+    90deg,
+    transparent,
+    var(--zh-bronze) 20%,
+    var(--zh-bronze-strong, var(--zh-bronze)) 50%,
+    var(--zh-bronze) 80%,
+    transparent
+  );
   opacity: 0.7;
 }
 .session-delete-confirm-title {
@@ -470,7 +476,14 @@
   left: 24px;
   right: 24px;
   height: 1px;
-  background: linear-gradient(90deg, transparent, var(--zh-bronze) 30%, var(--zh-bronze-strong) 50%, var(--zh-bronze) 70%, transparent);
+  background: linear-gradient(
+    90deg,
+    transparent,
+    var(--zh-bronze) 30%,
+    var(--zh-bronze-strong) 50%,
+    var(--zh-bronze) 70%,
+    transparent
+  );
   opacity: 0.7;
 }
 .input-box textarea {
@@ -636,10 +649,10 @@
   background: var(--zh-accent);
   transition: width 0.3s ease;
 }
-.dashboard-progress[data-state='warn'] .dashboard-progress-bar {
+.dashboard-progress[data-state="warn"] .dashboard-progress-bar {
   background: var(--zh-warn, #d97706);
 }
-.dashboard-progress[data-state='critical'] .dashboard-progress-bar {
+.dashboard-progress[data-state="critical"] .dashboard-progress-bar {
   background: var(--zh-danger, #dc2626);
 }
 .dashboard-progress-shimmer {
@@ -737,7 +750,12 @@
 .yolo-panel {
   padding: 14px 22px;
   background:
-    linear-gradient(90deg, rgba(224, 122, 107, 0.08), rgba(224, 122, 107, 0.16), rgba(224, 122, 107, 0.08)),
+    linear-gradient(
+      90deg,
+      rgba(224, 122, 107, 0.08),
+      rgba(224, 122, 107, 0.16),
+      rgba(224, 122, 107, 0.08)
+    ),
     var(--zh-bg-elevated);
   border-bottom: 1px solid var(--zh-err);
   border-top: 1px solid var(--zh-err);

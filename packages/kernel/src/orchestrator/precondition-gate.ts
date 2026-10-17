@@ -18,8 +18,7 @@
 //   - 可关闭：opts.disabled = true → 全部放行
 //   - 跨 run 不持久化：本 run 内观察；run 完成即丢
 
-import type { RunId, SessionId, ToolCallId, ToolManifest } from '@shanhai/contracts';
-import type { ToolExecutionContext } from '@shanhai/contracts';
+import type { ToolCallId, ToolExecutionContext, ToolManifest } from '@shanhai/contracts';
 
 export type GateDecision =
   | { allowed: true }
@@ -74,14 +73,13 @@ export function checkPrecondition(
   // 规则 2：recent_failure —— 同 (name, args) 在本 run 已失败
   if (opts.recentFailures && opts.recentFailures.length > 0) {
     const argsHash = hashArgs(call.args);
-    const dup = opts.recentFailures.find(
-      (f) => f.name === call.name && f.argsHash === argsHash,
-    );
+    const dup = opts.recentFailures.find((f) => f.name === call.name && f.argsHash === argsHash);
     if (dup) {
       return {
         allowed: false,
         code: 'recent_failure',
-        hint: `[precondition gate] 这个工具调用 (${call.name}) 本会话已失败一次（${dup.toolErrorCode ?? 'unknown'}）。` +
+        hint:
+          `[precondition gate] 这个工具调用 (${call.name}) 本会话已失败一次（${dup.toolErrorCode ?? 'unknown'}）。` +
           `请先换一种调用（不同 args 或不同工具），不要盲调同一个调用。`,
       };
     }
@@ -91,11 +89,7 @@ export function checkPrecondition(
   //   工具内部已实现该检查；gate 这里加一层 fast-path，
   //   让 LLM 在 pipeline.run 之前就知道（节省一次工具调用）。
   //   注意：path 不在 readPaths 时放行——工具内部会返回 precondition_failed。
-  if (
-    call.name === 'write_file' ||
-    call.name === 'search_replace' ||
-    call.name === 'apply_patch'
-  ) {
+  if (call.name === 'write_file' || call.name === 'search_replace' || call.name === 'apply_patch') {
     const path = extractPath(call.args);
     if (path && opts.readPaths !== undefined && !opts.readPaths.has(path)) {
       // 不阻断；只 hint
@@ -125,7 +119,7 @@ function hashArgs(args: unknown): string {
   // 这里用简化版：JSON.stringify 后长度 hash（避免引入 sha256 依赖）
   // 注：精确 hash 应在 orchestrator 层计算后传进来；本函数做 best-effort
   try {
-    return String(args).length.toString(36) + ':' + (typeof args === 'string' ? 's' : 'o');
+    return `${String(args).length.toString(36)}:${typeof args === 'string' ? 's' : 'o'}`;
   } catch {
     return 'invalid';
   }
@@ -159,9 +153,7 @@ export function buildGateOpts(opts: {
   return {
     ...(opts.disabled === true ? { disabled: true } : {}),
     ...(opts.readPaths !== undefined ? { readPaths: new Set(opts.readPaths) } : {}),
-    ...(opts.failures !== undefined
-      ? { recentFailures: Array.from(opts.failures) }
-      : {}),
+    ...(opts.failures !== undefined ? { recentFailures: Array.from(opts.failures) } : {}),
   };
 }
 

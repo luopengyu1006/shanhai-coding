@@ -595,7 +595,7 @@ describe('Orchestrator multi-turn LLM-tool message log (J-2 / ADR-0033 L2.1 / L2
           lastPromptTokens: null,
         }),
         sessionCacheHit: () => null,
-        addRecord: () => ({ changes: 0, lastInsertRowid: 0 } as never),
+        addRecord: () => ({ changes: 0, lastInsertRowid: 0 }) as never,
       },
       chat: (req) => p.chatStream(req),
       now: () => '2026-09-23T10:00:00.000Z',
@@ -1056,7 +1056,13 @@ describe('Orchestrator cacheControl (J-4 / ADR-0033 L2.7)', () => {
         //   * memory 段以 '# 长期记忆' / '<memory>' 开头（开关关时为空串，不注入）
         // 注意：不做 content.length > 0 过滤 —— orchestrator 的
         // CACHE_PREFIX_EXCLUDED 只看 section name，空段同样计入 stableSystemCount。
-        const UNSTABLE_MARKERS = ['# 会话状态', '# 工作流', 'Tool Selection Guide:', '# 长期记忆', '<memory>'];
+        const UNSTABLE_MARKERS = [
+          '# 会话状态',
+          '# 工作流',
+          'Tool Selection Guide:',
+          '# 长期记忆',
+          '<memory>',
+        ];
         const isStableSystem = (m: (typeof req.messages)[number]): boolean =>
           m.role === 'system' &&
           typeof m.content === 'string' &&

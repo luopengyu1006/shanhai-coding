@@ -1,12 +1,10 @@
 // §19 M5-?：toolCallLogger 注入测试 —— 验证失败时能记录到 logger，且 logger 抛错不影响主流程。
 
-import type { ToolExecutionContext } from '@shanhai/contracts';
-import { asRunId, asSessionId, asToolCallId } from '@shanhai/contracts';
-import { mkdtempSync, rmSync, existsSync, readFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, expect, it, vi } from 'vitest';
 import { Logger } from '@shanhai/telemetry';
+import { describe, expect, it, vi } from 'vitest';
 
 describe('Orchestrator toolCallLogger integration', () => {
   it('Logger writes warn-level entries with structured meta to disk', () => {

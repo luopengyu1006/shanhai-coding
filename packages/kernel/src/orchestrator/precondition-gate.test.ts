@@ -1,6 +1,6 @@
 // ADR-0085 / P1-4：precondition-gate 单元测试
 import { describe, expect, it } from 'vitest';
-import { checkPrecondition, buildGateOpts } from './precondition-gate.ts';
+import { buildGateOpts, checkPrecondition } from './precondition-gate.ts';
 
 describe('precondition-gate / checkPrecondition', () => {
   const stubCtx = {} as Parameters<typeof checkPrecondition>[1];
@@ -49,12 +49,10 @@ describe('precondition-gate / checkPrecondition', () => {
 
   it('blocks when same (name, argsHash) failed recently', () => {
     const args = { path: '/x', content: '...' };
-    const argsHash = String(args).length.toString(36) + ':' + 'o';
-    const decision = checkPrecondition(
-      { id: 'tc-1' as never, name: 'write_file', args },
-      stubCtx,
-      { recentFailures: [{ name: 'write_file', argsHash, toolErrorCode: 'conflict' }] },
-    );
+    const argsHash = `${String(args).length.toString(36)}:o`;
+    const decision = checkPrecondition({ id: 'tc-1' as never, name: 'write_file', args }, stubCtx, {
+      recentFailures: [{ name: 'write_file', argsHash, toolErrorCode: 'conflict' }],
+    });
     expect(decision.allowed).toBe(false);
     if (!decision.allowed) {
       expect(decision.code).toBe('recent_failure');
@@ -68,9 +66,7 @@ describe('precondition-gate / checkPrecondition', () => {
       { id: 'tc-1' as never, name: 'write_file', args: { path: '/a', content: 'X' } },
       stubCtx,
       {
-        recentFailures: [
-          { name: 'write_file', argsHash: '999:o', toolErrorCode: 'conflict' },
-        ],
+        recentFailures: [{ name: 'write_file', argsHash: '999:o', toolErrorCode: 'conflict' }],
       },
     );
     expect(decision.allowed).toBe(true);
@@ -107,9 +103,7 @@ describe('precondition-gate / buildGateOpts', () => {
 
   it('builds failures array from iterable', () => {
     const opts = buildGateOpts({
-      failures: [
-        { name: 't1', argsHash: 'h1', toolErrorCode: 'precondition_failed' },
-      ],
+      failures: [{ name: 't1', argsHash: 'h1', toolErrorCode: 'precondition_failed' }],
     });
     expect(opts.recentFailures?.length).toBe(1);
     expect(opts.recentFailures?.[0]?.toolErrorCode).toBe('precondition_failed');

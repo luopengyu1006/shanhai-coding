@@ -248,12 +248,15 @@ export class ToolPipeline {
    *   - artifact store 里的内容**不**追加（artifactWriter 已经写完，回这里改不到）
    *   - 提示文案是英文，避免与 LLM prompt 语言不一致
    */
-  private maybeAppendExternalizationHint(value: unknown, artifactRef: PipelineOutput['artifactRef']): unknown {
+  private maybeAppendExternalizationHint(
+    value: unknown,
+    artifactRef: PipelineOutput['artifactRef'],
+  ): unknown {
     if (!artifactRef) return value;
     if (!value || typeof value !== 'object') return value;
     const v = value as Record<string, unknown>;
     const meta = v['meta'] as Record<string, unknown> | undefined;
-    if (!meta || meta['truncated'] !== true) return value;
+    if (meta?.['truncated'] !== true) return value;
 
     const HINT = (artifactId: string) =>
       `\n\n[output truncated; use artifact_read({"artifactId":"${artifactId}"}) to fetch the rest]`;
@@ -361,13 +364,11 @@ export class ToolPipeline {
    *     Suggested next tool: <suggestedTool>
    *   长度上限 240 字符，避免污染 message token 预算。
    */
-  private composeHumanHint(
-    toolName: string,
-    code: string,
-    toolError: ToolErrorPayload,
-  ): string {
+  private composeHumanHint(toolName: string, code: string, toolError: ToolErrorPayload): string {
     const lines: string[] = [];
-    lines.push(`[${toolName}] ${code} retryable=${toolError.retryable === true ? 'true' : 'false'}`);
+    lines.push(
+      `[${toolName}] ${code} retryable=${toolError.retryable === true ? 'true' : 'false'}`,
+    );
     if (toolError.nextAction) {
       lines.push(`Hint: ${toolError.nextAction}`);
     }
@@ -437,12 +438,12 @@ function stringifyResult(result: unknown): string {
 // §19 M5-?：失败路径同时提取 error.details.toolError（tools-builtin 注入的
 //   ToolErrorPayload），让上层把 toolErrorCode/nextAction/suggestedTool 拼进
 //   LLM 可见的错误消息（避免模型盲调同一工具浪费 token）。
-function unwrapToolResult(
-  result: unknown,
-): {
-  ok: true;
-  value: unknown;
-} | { ok: false; message: string; toolError?: ToolErrorPayload } {
+function unwrapToolResult(result: unknown):
+  | {
+      ok: true;
+      value: unknown;
+    }
+  | { ok: false; message: string; toolError?: ToolErrorPayload } {
   if (result !== null && typeof result === 'object' && 'ok' in result) {
     const r = result as {
       ok: unknown;
@@ -454,9 +455,7 @@ function unwrapToolResult(
       const details = r.error?.details;
       const te = details?.['toolError'];
       const toolError =
-        details && typeof te === 'object' && te !== null
-          ? (te as ToolErrorPayload)
-          : undefined;
+        details && typeof te === 'object' && te !== null ? (te as ToolErrorPayload) : undefined;
       return {
         ok: false,
         message: r.error?.message ?? 'tool returned a failure result',

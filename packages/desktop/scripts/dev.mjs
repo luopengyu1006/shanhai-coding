@@ -49,13 +49,12 @@ const DEFAULT_PORT = 5173;
 const DEFAULT_URL = `http://127.0.0.1:${DEFAULT_PORT}`;
 const explicitUrl = process.env['SHANHAI_RENDERER_URL'];
 const explicitPort = Number.parseInt(process.env['SHANHAI_RENDERER_PORT'] ?? '', 10);
-const portOverride =
-  Number.isFinite(explicitPort) && explicitPort > 0 ? explicitPort : null;
-const RENDERER_URL = explicitUrl ?? (portOverride ? `http://127.0.0.1:${portOverride}` : DEFAULT_URL);
-const RENDERER_PORT = portOverride ?? DEFAULT_PORT;
+const portOverride = Number.isFinite(explicitPort) && explicitPort > 0 ? explicitPort : null;
+const RENDERER_URL =
+  explicitUrl ?? (portOverride ? `http://127.0.0.1:${portOverride}` : DEFAULT_URL);
+const _RENDERER_PORT = portOverride ?? DEFAULT_PORT;
 
 if (explicitPort != null || explicitUrl != null || process.env['SHANHAI_DEV_VERBOSE'] === '1') {
-  console.log(`[shanhai] dev: renderer port = ${RENDERER_PORT} (url = ${RENDERER_URL})`);
 }
 
 // ── 0.5 同步 preload.js 的 IPC_WHITELIST ──────────────────────
@@ -67,11 +66,10 @@ if (explicitPort != null || explicitUrl != null || process.env['SHANHAI_DEV_VERB
 //   同步策略（v1.87+）：在 dev.mjs 启动时 spawnSync 调 sync 脚本（独立子进程）。
 //   不能用 dynamic import：sync 脚本顶层 process.exit(0) 会杀掉宿主进程。
 async function syncPreloadWhitelist() {
-  const r = spawnSync(
-    process.execPath,
-    [resolve(here, 'sync-preload-whitelist.mjs')],
-    { cwd: desktopDir, stdio: 'inherit' },
-  );
+  const r = spawnSync(process.execPath, [resolve(here, 'sync-preload-whitelist.mjs')], {
+    cwd: desktopDir,
+    stdio: 'inherit',
+  });
   if (r.status !== 0) {
     console.warn(
       `[shanhai] dev: preload.js whitelist 同步失败（exit ${r.status}）` +
@@ -133,9 +131,7 @@ async function waitForUrl(url, timeoutMs) {
 }
 
 try {
-  console.log(`[shanhai] dev: waiting for renderer at ${RENDERER_URL} …`);
   await waitForUrl(RENDERER_URL, WAIT_TIMEOUT_MS);
-  console.log('[shanhai] dev: renderer ready, launching electron');
 } catch (e) {
   console.error(`[shanhai] dev: ${e.message}`);
   killAll('SIGTERM');

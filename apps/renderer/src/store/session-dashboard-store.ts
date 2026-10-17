@@ -143,14 +143,12 @@ export type SessionDashboardAction =
         /** §C-rightpane-context-correct：最近一次 LLM 调用的 prompt 长度 */
         lastPromptTokens: number | null;
       };
-      cacheHit:
-        | {
-            promptTokens: number;
-            cachedTokens: number;
-            hitRatio: number | null;
-            recordCount: number;
-          }
-        | null;
+      cacheHit: {
+        promptTokens: number;
+        cachedTokens: number;
+        hitRatio: number | null;
+        recordCount: number;
+      } | null;
       windowTokens: number | null;
     }
   | {
@@ -193,7 +191,7 @@ export function sessionDashboardReducer(
       const cur = ensureRecord(state.bySession, action.sessionId);
       // 同步 cacheHit 数据；优先用 cacheHit.hitRatio（语义同 sessionCacheHit 服务端计算）。
       const hitPrompt = action.cacheHit?.promptTokens ?? 0;
-      const hitCached = action.cacheHit?.cachedTokens ?? 0;
+      const _hitCached = action.cacheHit?.cachedTokens ?? 0;
       // 这里 hitRatio 由服务端算好；如果服务端返 null（recordCount=0）也存 null 表示「无数据」。
       const next: SessionDashboardRecord = {
         ...cur,
@@ -202,8 +200,7 @@ export function sessionDashboardReducer(
         cachedTokens: action.aggregate.cachedTokens,
         totalCostUsd: action.aggregate.totalCostUsd,
         cacheHitPromptTokens: hitPrompt,
-        cacheHitRatio:
-          action.cacheHit !== null ? action.cacheHit.hitRatio : cur.cacheHitRatio,
+        cacheHitRatio: action.cacheHit !== null ? action.cacheHit.hitRatio : cur.cacheHitRatio,
         lastModel: action.aggregate.lastModel ?? cur.lastModel,
         // §C-rightpane-context-correct：lastPromptTokens（最近一次而非累计）
         lastPromptTokens: action.aggregate.lastPromptTokens ?? cur.lastPromptTokens,
@@ -252,9 +249,7 @@ export function sessionDashboardReducer(
         totalCostUsd: cur.totalCostUsd + (action.delta.costUsd ?? 0),
         // 缓存命中跟随累加值实时刷新；promptTokens 尚未累加上时保留旧值
         cacheHitRatio:
-          nextPromptTokens > 0
-            ? nextCachedTokens / nextPromptTokens
-            : cur.cacheHitRatio,
+          nextPromptTokens > 0 ? nextCachedTokens / nextPromptTokens : cur.cacheHitRatio,
         cacheHitPromptTokens: nextPromptTokens,
         // §C-rightpane-context-correct：lastPromptTokens 是单值覆盖（最近一次）
         //   - run.completed 时用 ev.usage.promptTokens 直接覆盖（不需要累加）

@@ -16,7 +16,7 @@
 //   - 不一致时把数组里缺的 channel 全部加上（保留文件里现有的顺序与注释）
 
 import { readFile, writeFile } from 'node:fs/promises';
-import { resolve, dirname } from 'node:path';
+import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -28,19 +28,9 @@ const expected = await loadContractsWhitelist(contractsTs);
 const current = await parseInlineWhitelist(preloadPath);
 const missing = expected.filter((c) => !current.includes(c));
 if (missing.length === 0) {
-  console.log(
-    `[shanhai:sync-preload-whitelist] preload.js 与 contracts IPC_WHITELIST 同步（${expected.length} 个通道）`,
-  );
 } else {
-  console.log(
-    `[shanhai:sync-preload-whitelist] 缺失 ${missing.length} 个通道:`,
-    missing,
-  );
   const newBody = await injectChannels(preloadPath, missing);
   await writeFile(preloadPath, newBody, 'utf8');
-  console.log(
-    `[shanhai:sync-preload-whitelist] 已写入 ${missing.length} 个通道到 preload.js`,
-  );
 }
 
 // §dev.mjs 调用方约定：本脚本顶层不调 process.exit —— 无论直接 `node` 跑
@@ -86,7 +76,7 @@ async function injectChannels(path, channels) {
   //   - 缺省找位置：优先挨着同前缀的最后一条通道（同组聚合）
   //   - 找不到同前缀 → 落入 §P2-AUTO 临时区（session.export 之后）
   const lines = src.split('\n');
-  function findInsertionAfterLine(predicate) {
+  function _findInsertionAfterLine(predicate) {
     for (let i = lines.length - 1; i >= 0; i -= 1) {
       if (predicate(lines[i])) return i;
     }
@@ -97,7 +87,7 @@ async function injectChannels(path, channels) {
     for (let i = 0; i < lines.length; i += 1) {
       const ln = lines[i] ?? '';
       const m = ln.match(/^\s*'(shanhai\.[^']+)'/);
-      if (m && m[1] && m[1].startsWith(prefix)) lastIdx = i;
+      if (m?.[1]?.startsWith(prefix)) lastIdx = i;
     }
     return lastIdx;
   }
@@ -113,7 +103,7 @@ async function injectChannels(path, channels) {
     const dot = c.indexOf('.');
     const prefix = dot >= 0 ? c.slice(0, c.indexOf('.', dot + 1) + 1) : c;
     // 标准化 prefix 到第二段点：'shanhai.usage.sessionAggregate' -> 'shanhai.usage.'
-    const normalized = c.split('.').slice(0, 2).join('.') + '.';
+    const normalized = `${c.split('.').slice(0, 2).join('.')}.`;
     if (!groups.has(normalized)) groups.set(normalized, []);
     groups.get(normalized).push(c);
     // 不使用 prefix 变量，避免 lint warning
@@ -127,13 +117,17 @@ async function injectChannels(path, channels) {
     const sameGroupIdx = findLastChannelWithPrefix(normalized);
     const anchorLineIdx = sameGroupIdx >= 0 ? sameGroupIdx : findP2AutoAnchor();
     if (anchorLineIdx < 0) {
-      throw new Error('no anchor for group ' + normalized);
+      throw new Error(`no anchor for group ${normalized}`);
     }
     const anchorLine = lines[anchorLineIdx] ?? '';
     const inserted = sorted
-      .map((c) => (c.startsWith('shanhai.usage.') && !c.includes('sessionAggregate') && !c.includes('sessionCacheHit')
-        ? `  '${c}',`
-        : `  '${c}',`))
+      .map((c) =>
+        c.startsWith('shanhai.usage.') &&
+        !c.includes('sessionAggregate') &&
+        !c.includes('sessionCacheHit')
+          ? `  '${c}',`
+          : `  '${c}',`,
+      )
       .join('\n');
     // 在 anchor 行后插入（newline + inserted + newline）
     const replacement = `${anchorLine}\n${inserted}\n`;

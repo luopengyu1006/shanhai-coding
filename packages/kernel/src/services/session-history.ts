@@ -17,8 +17,7 @@
 //   鸭子类型依赖：SessionHistoryRepoLike / SessionHistoryEventStoreLike，调用方
 //   （bootstrapRuntime）注入真实 SessionRepository / EventStore。测试用 stub。
 
-import { asMessageId, type IsoTimestamp, type SessionId } from '@shanhai/contracts';
-import { newUuidV7 } from '@shanhai/contracts';
+import { asMessageId, type IsoTimestamp, newUuidV7, type SessionId } from '@shanhai/contracts';
 
 // ───── 公共类型 ────────────────────────────────────────────────────────────────
 
@@ -104,10 +103,7 @@ export interface SessionHistoryEventStoreLike {
   /** §P2-D — 删一个 session 的全部 events；返回 affectedRows */
   deleteAllForSession(sessionId: SessionId): number;
   /** §P2-D — 批量删 events；事务内；all=true 清空表 */
-  deleteManyForSessions(opts: {
-    ids?: readonly SessionId[];
-    all?: boolean;
-  }): number;
+  deleteManyForSessions(opts: { ids?: readonly SessionId[]; all?: boolean }): number;
   /**
    * §P2-C — 从 EventStore 拉该 session 全量 / 增量 events。
    *   用于 renderer 重启恢复 / 切到历史 session 时的按需加载。
@@ -226,9 +222,11 @@ export class SessionHistoryService {
     };
     if (repo.getById) {
       try {
-        const row = repo.getById(sessionId) as
-          | { title?: string; createdAt?: string; updatedAt?: string }
-          | null;
+        const row = repo.getById(sessionId) as {
+          title?: string;
+          createdAt?: string;
+          updatedAt?: string;
+        } | null;
         if (row) {
           meta = {
             title: typeof row.title === 'string' ? row.title : '',
@@ -300,11 +298,9 @@ export class SessionHistoryService {
    *   - sessions 删完 → events 一定不存在（FK 没设，但保守地清）
    *   - 返回删除的 sessions 行数（events 行数不计；后者通常远大于前者）
    */
-  deleteSessions(opts: {
-    ids?: readonly SessionId[];
-    deleteAll?: boolean;
-    includeArchived?: boolean;
-  } = {}): number {
+  deleteSessions(
+    opts: { ids?: readonly SessionId[]; deleteAll?: boolean; includeArchived?: boolean } = {},
+  ): number {
     const ids = opts.ids && opts.ids.length > 0 ? opts.ids : undefined;
     const deleteAll = opts.deleteAll === true && !ids;
     if (!ids && !deleteAll) return 0;

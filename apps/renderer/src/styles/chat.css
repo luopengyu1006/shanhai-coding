@@ -1070,7 +1070,8 @@
     inset 0 1px 0 rgba(255, 220, 200, 0.35);
   text-shadow: 0 1px 0 rgba(0, 0, 0, 0.35);
   transform: rotate(-3deg);
-  transition: transform var(--zh-motion-fast) var(--zh-ease-seal),
+  transition:
+    transform var(--zh-motion-fast) var(--zh-ease-seal),
     box-shadow var(--zh-motion-medium) var(--zh-ease);
 }
 
@@ -1660,17 +1661,17 @@
   border-left: 2px solid color-mix(in srgb, var(--zh-jade-strong) 60%, transparent);
   padding-left: 14px;
 }
-.zh-run-bubble[data-run-status='running'] {
+.zh-run-bubble[data-run-status="running"] {
   background: linear-gradient(
     180deg,
     color-mix(in srgb, var(--zh-jade-strong) 6%, transparent),
     transparent 50%
   );
 }
-.zh-run-bubble[data-run-status='failed'] {
+.zh-run-bubble[data-run-status="failed"] {
   border-left-color: var(--zh-vermilion-strong);
 }
-.zh-run-bubble[data-run-status='completed'] {
+.zh-run-bubble[data-run-status="completed"] {
   border-left-color: color-mix(in srgb, var(--zh-bronze-strong) 70%, transparent);
 }
 
@@ -1688,23 +1689,23 @@
   border: 1px solid color-mix(in srgb, currentColor 30%, transparent);
   background: color-mix(in srgb, currentColor 8%, transparent);
 }
-.message-run-status[data-status='running'] {
+.message-run-status[data-status="running"] {
   color: var(--zh-jade-strong);
   animation: zh-pulse-glow 2s ease-in-out infinite;
 }
-.message-run-status[data-status='completed'] {
+.message-run-status[data-status="completed"] {
   color: var(--zh-bronze-strong);
 }
-.message-run-status[data-status='failed'] {
+.message-run-status[data-status="failed"] {
   color: var(--zh-vermilion-strong);
 }
-.message-run-status[data-status='awaiting_user'] {
+.message-run-status[data-status="awaiting_user"] {
   color: var(--zh-bronze-strong);
   animation: zh-pulse-glow 1.6s ease-in-out infinite;
 }
-.message-run-status[data-status='budget_exceeded'],
-.message-run-status[data-status='interrupted'],
-.message-run-status[data-status='aborted'] {
+.message-run-status[data-status="budget_exceeded"],
+.message-run-status[data-status="interrupted"],
+.message-run-status[data-status="aborted"] {
   color: color-mix(in srgb, var(--zh-bronze-strong) 70%, var(--zh-ink-mute));
 }
 
@@ -1757,7 +1758,7 @@
   padding: 12px 14px;
   background: color-mix(in srgb, var(--zh-jade-strong) 6%, var(--zh-screen));
   border-radius: 6px;
-  font-family: ui-monospace, 'Microsoft YaHei Mono', monospace;
+  font-family: ui-monospace, "Microsoft YaHei Mono", monospace;
   font-size: 12px;
   line-height: 1.7;
   color: color-mix(in srgb, var(--zh-ink) 88%, var(--zh-jade-strong));
@@ -1825,10 +1826,10 @@
   border-left: 2px solid color-mix(in srgb, var(--zh-bronze-strong) 40%, transparent);
   padding-left: 8px;
 }
-.zh-run-tools-item[data-status='running'] {
+.zh-run-tools-item[data-status="running"] {
   border-left-color: var(--zh-jade-strong);
 }
-.zh-run-tools-item[data-status='failed'] {
+.zh-run-tools-item[data-status="failed"] {
   border-left-color: var(--zh-vermilion-strong);
   background: color-mix(in srgb, var(--zh-vermilion-strong) 4%, transparent);
 }
@@ -1849,7 +1850,7 @@
 .zh-run-tools-row:hover {
   background: color-mix(in srgb, var(--zh-bronze-strong) 10%, transparent);
 }
-.zh-run-tools-row[aria-expanded='true'] {
+.zh-run-tools-row[aria-expanded="true"] {
   background: color-mix(in srgb, var(--zh-bronze-strong) 14%, transparent);
 }
 .zh-run-tools-status {
@@ -1863,14 +1864,14 @@
   font-size: 11px;
   border: 1px solid color-mix(in srgb, currentColor 30%, transparent);
 }
-.zh-run-tools-status[data-status='succeeded'] {
+.zh-run-tools-status[data-status="succeeded"] {
   color: color-mix(in srgb, var(--zh-jade-strong) 70%, var(--zh-ink));
 }
-.zh-run-tools-status[data-status='running'] {
+.zh-run-tools-status[data-status="running"] {
   color: var(--zh-jade-strong);
   animation: zh-pulse-glow 1.8s ease-in-out infinite;
 }
-.zh-run-tools-status[data-status='failed'] {
+.zh-run-tools-status[data-status="failed"] {
   color: var(--zh-vermilion-strong);
 }
 .zh-run-tools-name {
@@ -1879,7 +1880,7 @@
   color: var(--zh-ink);
 }
 .zh-run-tools-args {
-  font-family: ui-monospace, 'Microsoft YaHei Mono', monospace;
+  font-family: ui-monospace, "Microsoft YaHei Mono", monospace;
   font-size: 11px;
   color: var(--zh-ink-mute);
   overflow: hidden;
@@ -1918,7 +1919,7 @@
 }
 .zh-run-tools-preview-body {
   margin: 0;
-  font-family: ui-monospace, 'Microsoft YaHei Mono', monospace;
+  font-family: ui-monospace, "Microsoft YaHei Mono", monospace;
   font-size: 12px;
   line-height: 1.6;
   white-space: pre-wrap;

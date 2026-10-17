@@ -29,14 +29,20 @@ const aliasEntries: AliasEntry[] = [
     replacement: resolve(repoRoot, 'packages/contracts/src/types/$1'),
   },
   // 根路径 alias（subpath 走完后再回退到 index.ts）
-  { find: /^@shanhai\/contracts$/, replacement: resolve(repoRoot, 'packages/contracts/src/index.ts') },
+  {
+    find: /^@shanhai\/contracts$/,
+    replacement: resolve(repoRoot, 'packages/contracts/src/index.ts'),
+  },
   // 其他包（暂未发现 subpath 用法；保持字符串 alias 简化）
   { find: '@shanhai/storage', replacement: resolve(repoRoot, 'packages/storage/src/index.ts') },
   { find: '@shanhai/providers', replacement: resolve(repoRoot, 'packages/providers/src/index.ts') },
   { find: '@shanhai/retrieval', replacement: resolve(repoRoot, 'packages/retrieval/src/index.ts') },
   { find: '@shanhai/kernel', replacement: resolve(repoRoot, 'packages/kernel/src/index.ts') },
   { find: '@shanhai/guard', replacement: resolve(repoRoot, 'packages/guard/src/index.ts') },
-  { find: '@shanhai/tools-builtin', replacement: resolve(repoRoot, 'packages/tools-builtin/src/index.ts') },
+  {
+    find: '@shanhai/tools-builtin',
+    replacement: resolve(repoRoot, 'packages/tools-builtin/src/index.ts'),
+  },
   { find: '@shanhai/config', replacement: resolve(repoRoot, 'packages/config/src/index.ts') },
   { find: '@shanhai/plugins', replacement: resolve(repoRoot, 'packages/plugins/src/index.ts') },
   { find: '@shanhai/telemetry', replacement: resolve(repoRoot, 'packages/telemetry/src/index.ts') },

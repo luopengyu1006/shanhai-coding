@@ -9,16 +9,21 @@
 //  + 多操作 + 长列表，记忆这里只读为主，开关/清库存瞬时即用 useState 即可）。
 //  副作用全在调用 IPC 处显式 await；失败以 userMessage 文本展示，不抛。
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
 import type { ReactNode } from 'react';
-import { MemoryPanel, type MemoryEntryView, type MemoryLayer, type MemoryStatus } from '../components/memory/MemoryPanel.tsx';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  type MemoryEntryView,
+  type MemoryLayer,
+  MemoryPanel,
+  type MemoryStatus,
+} from '../components/memory/MemoryPanel.tsx';
 import { createWindowBridge, type ShanhaiApi } from '../ipc/bridge.ts';
 
 // ── IPC channel 集中常量（与 desktop 主进程 handler 一致）──
 const CH_LIST = 'shanhai.memorySettings.list' as const;
 const CH_PURGE_ALL = 'shanhai.memorySettings.purgeAll' as const;
 const CH_SET_INJECTION = 'shanhai.memorySettings.setInjection' as const;
-const CH_ARCHIVE_STALE = 'shanhai.memorySettings.archiveStale' as const;
+const _CH_ARCHIVE_STALE = 'shanhai.memorySettings.archiveStale' as const;
 
 // ── list 接口的回包（与 memory-settings-handler.ts 的 MemoryListResult 对应）──
 export interface MemoryListResult {
@@ -171,7 +176,8 @@ export function MemorySettingsPanel({ visible }: MemorySettingsPanelProps): Reac
             <span className="memory-settings-toggle-label">
               <strong>注入到 LLM system prompt</strong>
               <small>
-                关闭时模型看不到任何长期记忆（默认）。开启后，与你当前问题相关的记忆（pinned 永远注入）会出现在 messages 尾部。
+                关闭时模型看不到任何长期记忆（默认）。开启后，与你当前问题相关的记忆（pinned
+                永远注入）会出现在 messages 尾部。
               </small>
             </span>
           </label>
@@ -181,11 +187,21 @@ export function MemorySettingsPanel({ visible }: MemorySettingsPanelProps): Reac
       {/* ── 分区 2：数据概览 + 操作 ───────────────────── */}
       <section className="memory-settings-section" aria-label="数据与操作">
         <div className="memory-settings-stats" data-testid="zh-memory-stats">
-          <span>置顶 <b>{counts.pinned}</b></span>
-          <span>生效 <b>{counts.active}</b></span>
-          <span>候选 <b>{counts.candidate}</b></span>
-          <span>归档 <b>{counts.archived}</b></span>
-          <span>拒绝 <b>{counts.rejected}</b></span>
+          <span>
+            置顶 <b>{counts.pinned}</b>
+          </span>
+          <span>
+            生效 <b>{counts.active}</b>
+          </span>
+          <span>
+            候选 <b>{counts.candidate}</b>
+          </span>
+          <span>
+            归档 <b>{counts.archived}</b>
+          </span>
+          <span>
+            拒绝 <b>{counts.rejected}</b>
+          </span>
           <button
             type="button"
             data-testid="zh-memory-refresh"
@@ -212,7 +228,11 @@ export function MemorySettingsPanel({ visible }: MemorySettingsPanelProps): Reac
         <div className="memory-settings-feedback">
           {lastArchive !== null ? (
             <p
-              className={lastArchive > 0 ? 'memory-settings-hint memory-settings-hint--ok' : 'memory-settings-hint'}
+              className={
+                lastArchive > 0
+                  ? 'memory-settings-hint memory-settings-hint--ok'
+                  : 'memory-settings-hint'
+              }
               data-testid="zh-memory-archive-hint"
             >
               上次清空：硬删 <b>{lastArchive}</b> 条记忆（rejected 已保留）
@@ -227,7 +247,10 @@ export function MemorySettingsPanel({ visible }: MemorySettingsPanelProps): Reac
       </section>
 
       {/* ── 分区 3：记忆条目列表（compact 嵌入，去掉外层 header 与行内按钮） ─ */}
-      <section className="memory-settings-section memory-settings-section--list" aria-label="条目列表">
+      <section
+        className="memory-settings-section memory-settings-section--list"
+        aria-label="条目列表"
+      >
         <MemoryPanel
           visible
           compact

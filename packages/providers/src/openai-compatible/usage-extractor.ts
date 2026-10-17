@@ -58,15 +58,13 @@ const CACHED_PROMPT_TOKENS_PATHS: UsageFieldPath[] = [
 
 // ─── reasoning_tokens：仅推理模型返回 ───
 const REASONING_TOKENS_PATHS: UsageFieldPath[] = [
-  (u) => (u['completion_tokens_details'] as Record<string, unknown> | undefined)?.['reasoning_tokens'], // OpenAI/MiniMax 推理模型
+  (u) =>
+    (u['completion_tokens_details'] as Record<string, unknown> | undefined)?.['reasoning_tokens'], // OpenAI/MiniMax 推理模型
   (u) => u['reasoning_tokens'], // 通用兜底
 ];
 
 // ─── cost_usd：少数端会直接给价格（自建网关 / 计费代理） ───
-const COST_USD_PATHS: UsageFieldPath[] = [
-  (u) => u['cost_usd'],
-  (u) => u['costUsd'],
-];
+const COST_USD_PATHS: UsageFieldPath[] = [(u) => u['cost_usd'], (u) => u['costUsd']];
 
 /**
  * pickNumber：按 lookup 链顺序，第一个返回"有效数字"的路径胜出。

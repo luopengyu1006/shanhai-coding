@@ -12,11 +12,13 @@
  *
  * 不测成本计算精度 —— echo 是 dev fallback，$0.001/1k 是占位值。
  */
-import { asSessionId, asRunId, type LlmRequest } from '@shanhai/contracts';
+import { asRunId, asSessionId, type LlmRequest } from '@shanhai/contracts';
 import { describe, expect, it } from 'vitest';
 import { chatAdapter, createEchoProvider, selectDesktopProvider } from './llm-bridge.ts';
 
-function makeReq(history: ReadonlyArray<{ role: 'user' | 'assistant'; content: string }>): LlmRequest {
+function makeReq(
+  history: ReadonlyArray<{ role: 'user' | 'assistant'; content: string }>,
+): LlmRequest {
   return {
     role: 'executor',
     messages: history.map((m) => ({ role: m.role, content: m.content })),
@@ -41,7 +43,8 @@ describe('selectDesktopProvider — echo fallback', () => {
 
 describe('chatAdapter — echo provider 必须 yield usage chunk', () => {
   it('无 history 时：text_delta → usage → finish，usage 字段非 0', async () => {
-    const { provider } = selectDesktopProvider();
+    // §Echo-usage-fix：直接构造 echo provider，绕开 ~/.shanhai/config.json 影响
+    const provider = createEchoProvider('desktop-echo');
     const adapter = chatAdapter(provider);
     const chunks: Array<{ kind: string }> = [];
     let usageChunk: { promptTokens: number; completionTokens: number; costUsd: number } | null =
@@ -60,13 +63,13 @@ describe('chatAdapter — echo provider 必须 yield usage chunk', () => {
     expect(chunks.map((c) => c.kind)).toEqual(['text_delta', 'usage', 'finish']);
     expect(usageChunk).not.toBeNull();
     // 启发式：echo 的 note 是固定 prefix + userText；即使用户空字符串，也有 token
-    expect(usageChunk!.promptTokens).toBeGreaterThan(0);
-    expect(usageChunk!.completionTokens).toBeGreaterThan(0);
-    expect(usageChunk!.costUsd).toBeGreaterThan(0);
+    expect(usageChunk?.promptTokens).toBeGreaterThan(0);
+    expect(usageChunk?.completionTokens).toBeGreaterThan(0);
+    expect(usageChunk?.costUsd).toBeGreaterThan(0);
   });
 
   it('history 越长 → promptTokens 越大（启发式 text.length / 4 兜底）', async () => {
-    const { provider } = selectDesktopProvider();
+    const provider = createEchoProvider('desktop-echo');
     const adapter = chatAdapter(provider);
     // 短 history
     const shortUsage = await collectUsage(adapter, makeReq([{ role: 'user', content: 'hi' }]));
@@ -79,7 +82,7 @@ describe('chatAdapter — echo provider 必须 yield usage chunk', () => {
     expect(shortUsage).not.toBeNull();
     expect(longUsage).not.toBeNull();
     // §Echo-usage-fix：长 history 的 promptTokens 必然 > 短的（启发式单调）
-    expect(longUsage!.promptTokens).toBeGreaterThan(shortUsage!.promptTokens);
+    expect(longUsage?.promptTokens ?? 0).toBeGreaterThan(shortUsage?.promptTokens ?? 0);
   });
 });
 

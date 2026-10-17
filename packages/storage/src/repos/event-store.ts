@@ -251,19 +251,14 @@ export class EventStore extends Repository {
    *   不带事务：caller 应在事务里调以保证 sessions 表 + events 表的原子性。
    */
   deleteAllForSession(sessionId: SessionId): number {
-    const r = this.db
-      .prepare('DELETE FROM session_event WHERE session_id = ?')
-      .run(sessionId);
+    const r = this.db.prepare('DELETE FROM session_event WHERE session_id = ?').run(sessionId);
     return r.changes;
   }
 
   /**
    * §P2-D — 批量删 events。ids 长度 0 → 全删（不推荐；只在「全清」场景用）。
    */
-  deleteManyForSessions(opts: {
-    ids?: readonly SessionId[];
-    all?: boolean;
-  }): number {
+  deleteManyForSessions(opts: { ids?: readonly SessionId[]; all?: boolean }): number {
     if (opts.all === true) {
       return this.db.prepare('DELETE FROM session_event').run().changes;
     }

@@ -10,10 +10,9 @@
  *    - hit=null 是合法空态（recordCount=0 时）
  */
 
-import type { SessionAggregateView, SessionCacheHitView, SessionId } from '@shanhai/contracts';
-import type { SessionAggregate, SessionCacheHit } from '@shanhai/storage';
+import type { SessionId } from '@shanhai/contracts';
+import type { SessionAggregate, SessionCacheHit, UsageRepositoryHandle } from '@shanhai/storage';
 import { describe, expect, it } from 'vitest';
-import type { UsageRepositoryHandle } from '@shanhai/storage';
 import { IpcRouter } from './ipc-router.ts';
 
 class StubUsage implements UsageRepositoryHandle {

@@ -103,7 +103,12 @@ describe('components/chat/InputBox', () => {
   // 这样 CSS 才能用 absolute 把它贴到输入框右下角浮层。
   it('.input-actions 嵌套在 .input-box-frame 内（右下角浮层结构）', () => {
     const html = renderToStaticMarkup(
-      <InputBox placeholder="x" onSend={() => undefined} onInterrupt={() => undefined} busy={false} />,
+      <InputBox
+        placeholder="x"
+        onSend={() => undefined}
+        onInterrupt={() => undefined}
+        busy={false}
+      />,
     );
     // 取 form 顶层 → 子节点应该是唯一的 input-box-frame
     const frameOpen = html.match(/<form[^>]*class="input-box"[^>]*>([\s\S]*?)<\/form>/);
@@ -112,20 +117,32 @@ describe('components/chat/InputBox', () => {
     // frame 的 class 名要在 form 直系子节点位置出现
     expect(body).toContain('class="input-box-frame"');
     // actions 必须出现在 frame 内部，不在 form / frame 平级
-    expect(body.indexOf('class="input-box-frame"')).toBeLessThan(body.indexOf('class="input-actions"'));
+    expect(body.indexOf('class="input-box-frame"')).toBeLessThan(
+      body.indexOf('class="input-actions"'),
+    );
     // actions 必然在 frame 闭合之前
     expect(body.indexOf('class="input-actions"')).toBeLessThan(body.lastIndexOf('</div>'));
   });
 
   it('form 带 data-multiline 属性（multiLine=true 时为 "true"，否则 "false"）', () => {
     const multi = renderToStaticMarkup(
-      <InputBox placeholder="x" onSend={() => undefined} onInterrupt={() => undefined} busy={false} multiLine />,
+      <InputBox
+        placeholder="x"
+        onSend={() => undefined}
+        onInterrupt={() => undefined}
+        busy={false}
+        multiLine
+      />,
     );
     expect(multi).toContain('data-multiline="true"');
     const single = renderToStaticMarkup(
-      <InputBox placeholder="x" onSend={() => undefined} onInterrupt={() => undefined} busy={false} />,
+      <InputBox
+        placeholder="x"
+        onSend={() => undefined}
+        onInterrupt={() => undefined}
+        busy={false}
+      />,
     );
     expect(single).toContain('data-multiline="false"');
   });
 });
-

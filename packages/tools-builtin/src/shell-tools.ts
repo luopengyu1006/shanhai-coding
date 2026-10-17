@@ -15,6 +15,8 @@ import type { ScratchpadWriteInput } from './manifest.ts';
 import {
   type AskUserInput,
   type AskUserOutput,
+  commandSchema,
+  emptyMeta,
   type FinishRunInput,
   type FinishRunOutput,
   makeManifest,
@@ -26,9 +28,9 @@ import {
   type ScratchpadWriteOutput,
   type TodoWriteInput,
   type TodoWriteOutput,
+  truncatedMeta,
   withToolError,
 } from './manifest.ts';
-import { commandSchema, emptyMeta, truncatedMeta } from './manifest.ts';
 
 /** 同步 run_command 输出截断阈值（字节）。超出后写入 artifact store（若装配）。 */
 const RUN_CMD_INLINE_LIMIT = 32 * 1024;
@@ -47,9 +49,7 @@ interface ArtifactStoreLike {
   }): Promise<{ artifactId: string }>;
 }
 
-function getArtifactStore(ctx: {
-  services: { artifacts?: unknown };
-}): ArtifactStoreLike | null {
+function getArtifactStore(ctx: { services: { artifacts?: unknown } }): ArtifactStoreLike | null {
   const a = ctx.services.artifacts;
   if (
     a &&
@@ -67,8 +67,9 @@ export const runCommandTool: Tool<RunCommandInput, RunCommandOutput> = {
     name: 'run_command',
     title: 'Run Command',
     description:
-      "Run a shell command. blocking=true (default) waits and returns stdout/stderr (truncated to 32 KiB, then externalized to an artifact with an artifact_read hint appended to stdout). blocking=false starts the process in background and returns processId (use OS tools like ps / taskkill to manage it, or use terminal_create instead for an inspectable session). For destructive commands or tier=execute without an allow rule, the user is asked to allow — call ask_user first to confirm intent.",
-    whenToUse: 'Run shell commands (tests, builds, linters, one-off scripts) when no dedicated tool fits (e.g. git_*, test_analyze, project_verify)',
+      'Run a shell command. blocking=true (default) waits and returns stdout/stderr (truncated to 32 KiB, then externalized to an artifact with an artifact_read hint appended to stdout). blocking=false starts the process in background and returns processId (use OS tools like ps / taskkill to manage it, or use terminal_create instead for an inspectable session). For destructive commands or tier=execute without an allow rule, the user is asked to allow — call ask_user first to confirm intent.',
+    whenToUse:
+      'Run shell commands (tests, builds, linters, one-off scripts) when no dedicated tool fits (e.g. git_*, test_analyze, project_verify)',
     whenNotToUse:
       'Persistent interactive sessions (REPL, dev server) → use terminal_create; multi-step or structured verification → use project_verify / test_analyze; read-only file content → use read_file / grep',
     permission: 'execute',
