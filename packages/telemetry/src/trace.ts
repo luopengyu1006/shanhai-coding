@@ -220,7 +220,6 @@ export class TracerImpl implements Tracer {
     this.sink = opts.onSpanEnd ?? null;
   }
 
-  // biome-ignore lint/complexity/noExcessiveCognitiveComplexity: parentId 解析（默认/显式/null）+ 4 路防御
   startSpan(
     name: string,
     opts?: {

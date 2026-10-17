@@ -373,7 +373,6 @@ export class SessionRepository extends Repository {
    *   + 工具调用 inline（参数与结果）。tool_call/tool_result 配对合并展示。
    *   不写盘；调用方负责落盘。用于 IPC `shanhai.session.export` + CLI `shanhai session export --format md`。
    */
-  // biome-ignore lint/complexity/noExcessiveCognitiveComplexity: 4 case 分支（user/assistant/tool.start/tool.done）+ 脚注 helper（§0.1 hard rule 9 做窄）
   exportMarkdown(id: SessionId): {
     markdown: string;
     eventCount: number;

@@ -857,7 +857,6 @@ async function showSession(dataDir: string | null, sessionIdStr: string) {
 //   输出到 stdout（默认）或 --output 指定的文件。
 //   --format=md → SessionRepository.exportMarkdown（人类可读转写）
 //   --format=json → SessionRepository.exportEventsJson（机器可读 / 跨工具导入）
-// biome-ignore lint/complexity/noExcessiveCognitiveComplexity: 4 输出分支 + 错误兜底（§0.1 硬规则 9 做窄）
 async function exportSession(
   dataDir: string | null,
   sessionIdStr: string,

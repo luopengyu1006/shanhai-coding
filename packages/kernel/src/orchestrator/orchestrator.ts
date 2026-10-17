@@ -345,7 +345,6 @@ export class Orchestrator {
     }
   }
 
-  // biome-ignore lint/complexity/noExcessiveCognitiveComplexity: 状态机长流程（§10.1）+ 多轮 trace 注入（§19 M5-17）
   private async runLoop(input: StartInput, runId: RunId, signal: AbortSignal): Promise<void> {
     const sessionId = input.sessionId;
     this.states.set(sessionId, 'assemble_context');
@@ -1091,7 +1090,6 @@ export class Orchestrator {
 
   // §5.2 / R03：流式 tool_calls 分片按 index 归并——id/name 通常只在首片出现，
   //   args 以 JSON 片段逐片到达，需先拼接再解析
-  // biome-ignore lint/complexity/noExcessiveCognitiveComplexity: 流式 chunk 处理 + 4 种 chunk 类型分支 + trace 注入
   private async consumeChatStream(
     sessionId: SessionId,
     runId: RunId,
@@ -1390,7 +1388,6 @@ export class Orchestrator {
     return out;
   }
 
-  // biome-ignore lint/complexity/noExcessiveCognitiveComplexity: tool_call 循环 + trace 注入 + 异常处理
   private async executeTools(
     input: StartInput,
     runId: RunId,

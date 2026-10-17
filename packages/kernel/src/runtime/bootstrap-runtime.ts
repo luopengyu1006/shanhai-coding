@@ -373,7 +373,6 @@ export interface RuntimeBootstrapOptions {
 // §12.4 / §19 M5-07：session_lock TTL（heartbeat_at 早于 now-TTL 即视为崩溃遗留）
 const SESSION_LOCK_TTL_MS = 30000;
 
-// biome-ignore lint/complexity/noExcessiveCognitiveComplexity: bootstrap 全栈装配（13 个子模块 + 4 个 helper）—— §3.2 DI 故意分离以控复杂度
 export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<RuntimeHandle> {
   let state: RuntimeState = 'init';
   // §19 M3-02 / P1-A / ADR-0058：API embedding 启用前检查用户授权

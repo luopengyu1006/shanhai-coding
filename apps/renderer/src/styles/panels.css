@@ -867,7 +867,7 @@
   letter-spacing: 0.06em;
   margin: 0;
 }
-.memory-panel header button {
+.memory-panel header > button {
   font-size: 11px;
   padding: 2px 8px;
 }
@@ -1403,7 +1403,7 @@
   color: var(--zh-ink);
   margin-left: 4px;
 }
-.memory-settings-stats button {
+.memory-settings-stats > button[type="button"] {
   margin-left: auto;
   padding: 4px 10px;
   font-size: 12px;
@@ -1413,11 +1413,11 @@
   color: var(--zh-ink);
   cursor: pointer;
 }
-.memory-settings-stats button:hover {
+.memory-settings-stats > button[type="button"]:hover {
   border-color: var(--zh-vermilion);
   color: var(--zh-vermilion);
 }
-.memory-settings-stats button:disabled {
+.memory-settings-stats > button[type="button"]:disabled {
   opacity: 0.5;
   cursor: not-allowed;
 }

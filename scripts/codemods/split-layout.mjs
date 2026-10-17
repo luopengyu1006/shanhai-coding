@@ -20,7 +20,6 @@ const lines = text.split('\n');
  * 顶层块结束 = 与 export 行缩进相同（通常 0）的下一个非空行，
  * 或者匹配的 { ... } 闭合（用于 function/interface 块）。
  */
-// biome-ignore lint/complexity/noExcessiveCognitiveComplexity: 一次性 codemod（阶段 A.4 已执行，本脚本不再运行）
 function findEnd(startLineIdx, lines) {
   // 找到第一个 '{'（interface/function/const object），或 const = [...]
   const _startLine = lines[startLineIdx];

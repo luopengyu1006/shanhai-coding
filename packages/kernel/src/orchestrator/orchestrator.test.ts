@@ -408,7 +408,6 @@ describe('Orchestrator multi-turn LLM-tool message log (J-2 / ADR-0033 L2.1 / L2
     const lastToolIndex = toolIndexes[toolIndexes.length - 1] as number;
     const lastTool = secondCallMessages[lastToolIndex];
     expect(lastTool).toBeDefined();
-    // biome-ignore lint/style/noNonNullAssertion: 测试断言，前一行已 toBeDefined 守门
     expect(lastTool!.toolCallId).toBe('call_r1');
     // tool 之后只允许出现易变 system 段，不得混入 user / assistant
     for (const m of secondCallMessages.slice(lastToolIndex + 1)) {
@@ -514,11 +513,8 @@ describe('Orchestrator multi-turn LLM-tool message log (J-2 / ADR-0033 L2.1 / L2
     const handle = await o.start({ sessionId });
     await handle.done;
     expect(recorded).not.toBeNull();
-    // biome-ignore lint/style/noNonNullAssertion: 测试断言，前一行已 not.toBeNull 守门
     expect(recorded!.promptTokens).toBe(100);
-    // biome-ignore lint/style/noNonNullAssertion: 测试断言，前一行已 not.toBeNull 守门
     expect(recorded!.completionTokens).toBe(50);
-    // biome-ignore lint/style/noNonNullAssertion: 测试断言，前一行已 not.toBeNull 守门
     expect(recorded!.cachedTokens).toBe(25);
   });
 

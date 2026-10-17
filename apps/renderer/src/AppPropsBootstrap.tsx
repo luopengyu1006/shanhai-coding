@@ -54,7 +54,6 @@ export interface AppPropsBootstrapProps {
 /**
  * 基线 props（结构 + 空态数据）；运行时会被 store 投影覆盖 messages / busy / 等。
  */
-// biome-ignore lint/complexity/noExcessiveCognitiveComplexity: AppPropsBootstrap is the bootstrap coordinator; concerns are already split into helpers (computeSyntheticBudget, fetchDashboardV2, extractDashboardV2Data)
 export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): ReactNode {
   const store = useSessionStoreHandle();
   const dashboardV2Store = useDashboardV2StoreHandle();
@@ -519,8 +518,6 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
   // ───────────────────────────────────────────────────────────────────
   useEffect(() => {
     if (!store) return undefined;
-    // biome-ignore lint/correctness/useExhaustiveDependencies: emitSyntheticBudgetUpdate
-    //   已通过 store / emitSyntheticBudgetUpdate deps 保证 effect 在 mount 时一次性绑定
     const unsub = store.subscribe(() => {
       const cur = store.getState();
       const sid = cur.activeSessionId;

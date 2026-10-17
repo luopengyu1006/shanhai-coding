@@ -17,11 +17,7 @@ body,
   overflow: hidden;
 }
 
-html[data-theme="dark"] body {
-  color-scheme: dark;
-}
-
-body {
+html body {
   font-family: var(--zh-font-sans);
   font-size: 14px;
   line-height: 1.55;
@@ -31,6 +27,10 @@ body {
   -moz-osx-font-smoothing: grayscale;
   text-rendering: optimizeLegibility;
   font-feature-settings: "ss01", "ss02";
+}
+
+html[data-theme="dark"] body {
+  color-scheme: dark;
 }
 
 /* 玄夜 · 全局底纹：
