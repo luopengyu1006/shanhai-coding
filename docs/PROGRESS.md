@@ -9225,3 +9225,4 @@ vitest                               207 files / 3007 passed | 20 skipped | 2 to
 2026-10-18T02:11:53.5782403+08:00 | P10 | desktop | done | router.abortAllRuns + app.before-quit hook；2 项新单测；3078/3078 全绿
 2026-10-18T02:15:35.3940725+08:00 | P11 | renderer | done | 分页 catch-up（PAGE_LIMIT=200, MAX_PAGES=50）；2 项新单测；3080/3080 全绿
 2026-10-18T02:19:41.5952121+08:00 | P9 | providers+kernel | done | prompt_cache_key 含 workspaceRoot + sessionId + cachePrefixHash；3 项新单测；3083/3083 全绿
+2026-10-18T02:20:40.3372734+08:00 | P9-P11 | providers+kernel+renderer | done | P9 cacheKey + P10 abortAllRuns + P11 分页 catch-up；3+2+2 项新单测；3083/3083 全绿；P12 E2E 任务卡 docs/E2E-multi-session.md（需人工执行）
