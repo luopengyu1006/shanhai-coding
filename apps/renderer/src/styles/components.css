@@ -1419,6 +1419,14 @@
  *   嵌入到 InputBox 的「发送按钮左边」—— `.input-buttons` flex 容器。
  *   外层 .model-switcher-slot = <details>，下拉菜单 position: absolute 弹在
  *   trigger 上方（避免被 input-box-frame 裁切）。
+ *
+ *   风格锚点（与 components.css §八 一致）：
+ *     · trigger：砚台凹陷（`--zh-bg-inset`），hover 朱砂软衬，open 朱砂光
+ *     · menu / confirm：古器口沿顶部铜金亮线 + 头顶烛瞳辉光 + 朱砂印章化选中条
+ *     · 选中态用朱砂（项目主色），不用青玉（青玉只在 enable 灯 / 链接用）
+ *     · 确认弹窗走 btn-seal / btn-ink 对位（取消 = 墨印，确认 = 朱砂印章）
+ *     · 空态居中篆体大字「空」+ 山纹淡底（与全项目空态对齐）
+ *     · 错误用朱砂-soft 衬底 + 2px 朱砂左条（印章化警示）
  * ========================================================================== */
 .model-switcher-slot {
   position: relative;
@@ -1427,170 +1435,412 @@
 }
 .model-switcher-slot > summary {
   list-style: none;
+  cursor: pointer;
+  -webkit-app-region: no-drag; /* 跟随 .zh-topbar 子规则，避免拖拽热区干扰 */
 }
 .model-switcher-slot > summary::-webkit-details-marker {
   display: none;
 }
+
+/* ─── trigger（砚台凹陷 + 朱砂顶亮） ────────────────────────────── */
 .model-switcher-trigger-slot {
+  position: relative;
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  padding: 2px 8px;
-  background: transparent;
+  gap: 6px;
+  /* 自适应宽度策略：
+   *   - 不写死 width（避免过短名字撑出 160px 大块留白）
+   *   - min-width 兜底：2–3 字的模型名（如「默认」、「智」）至少有 ~88px 可点击区
+   *   - max-width 上限：与上层 .input-buttons 横向预算对齐，
+   *     配合内层 .model-switcher-name 的 min-width: 0 + ellipsis，
+   *     撑爆父容器时直接省略号，不会产生横向滚动条 */
+  width: auto;
+  min-width: 88px;
+  max-width: 220px;
+  flex-shrink: 0;
+  box-sizing: border-box;
+  padding: 3px 10px;
+  background: var(--zh-bg-inset); /* 砚台凹陷：与输入框内壁同源 */
   color: var(--zh-ink);
-  border: 1px solid var(--zh-line);
-  border-radius: 3px;
+  border: 1px solid var(--zh-ink-dim);
+  border-radius: 3px; /* 印章式锐圆角 */
   font-family: var(--zh-font-sans);
   font-size: 11px;
   cursor: pointer;
   user-select: none;
-  max-width: 160px;
+  /* 古器口沿：顶部 1px 铜金软亮线 */
+  box-shadow:
+    inset 0 1px 0 var(--zh-bronze-soft),
+    var(--zh-shadow-1);
+  transition:
+    background var(--zh-motion-fast) var(--zh-ease),
+    border-color var(--zh-motion-fast) var(--zh-ease),
+    color var(--zh-motion-fast) var(--zh-ease);
 }
 .model-switcher-trigger-slot:hover {
-  border-color: var(--zh-jade);
+  background: var(--zh-bg-overlay);
+  border-color: var(--zh-vermilion-soft);
+  color: var(--zh-vermilion-strong);
+}
+.model-switcher-slot[open] .model-switcher-trigger-slot,
+.model-switcher-trigger-slot:focus-visible {
+  border-color: var(--zh-vermilion);
+  background: var(--zh-vermilion-tint);
+  box-shadow:
+    inset 0 1px 0 var(--zh-bronze-soft),
+    0 0 0 3px var(--zh-vermilion-soft),
+    var(--zh-shadow-1);
+  outline: none;
 }
 .model-switcher-trigger-slot[data-empty="true"] {
   color: var(--zh-ink-mute);
   border-style: dashed;
+  border-color: var(--zh-ink-faint);
+}
+.model-switcher-trigger-slot[data-empty="true"]:hover {
+  color: var(--zh-ink-soft);
 }
 .model-switcher-name {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   font-weight: 500;
+  letter-spacing: 0.04em;
+  font-variant-numeric: tabular-nums;
+  /* flex item 必须设 min-width: 0，text-overflow: ellipsis 才能在 flex 容器里生效 */
+  flex: 1;
+  min-width: 0;
 }
 .model-switcher-caret-slot {
   color: var(--zh-ink-mute);
   font-size: 9px;
   flex-shrink: 0;
+  transition: transform var(--zh-motion-fast) var(--zh-ease);
 }
+.model-switcher-slot[open] .model-switcher-caret-slot {
+  color: var(--zh-vermilion);
+  transform: rotate(180deg);
+}
+
+/* ─── menu 容器（古器口沿 + 烛瞳辉光 + 朱砂滚动条） ─────────────── */
 .model-switcher-menu-slot {
   position: absolute;
   right: 0;
-  bottom: calc(100% + 4px);
-  z-index: 50;
-  min-width: 180px;
-  max-width: 280px;
-  max-height: 240px;
+  bottom: calc(100% + 6px);
+  z-index: var(--zh-z-overlay);
+  /* 自适应宽度（与 trigger 对齐思路）：
+   *   - width: max-content —— 内容驱动，单条短名不会撑出 280px 大块留白
+   *   - min-width ≥ trigger.max-width(220px) —— dropdown 总比 trigger 宽一档，
+   *     视觉上是 trigger 的"扩展"而非独立面板
+   *   - max-width 上限 280px 保证长模型名（如 Claude 3.5 Sonnet + 18px 徽章）
+   *     也能完整一行展示，再多就 ellipsis，避免撑爆视口 */
+  width: max-content;
+  min-width: 220px;
+  max-width: min(280px, calc(100vw - 24px));
+  max-height: 280px;
+  /* 双轴显式声明：横向 hidden + 纵向 auto。任意轴 auto+另轴 visible
+   * 会让某些 webkit 版本把 visible 当 auto，触发横向滚动条。 */
+  overflow-x: hidden;
   overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 4px;
+  box-sizing: border-box;
   background: var(--zh-bg-elevated);
-  border: 1px solid var(--zh-line);
-  border-radius: 4px;
-  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.4);
+  border: 1px solid var(--zh-ink-dim);
+  border-radius: var(--zh-r-3); /* 10px：面板卡 */
+  box-shadow:
+    var(--zh-shadow-2),
+    inset 0 1px 0 var(--zh-bronze-soft); /* 古器口沿 */
   display: flex;
   flex-direction: column;
+  animation: zh-panel-in 220ms var(--zh-ease) both;
+  /* 滚动条朱砂化（与聊天中栏 scrollbar-color 对齐） */
+  scrollbar-color: rgba(226, 59, 43, 0.32) transparent;
 }
+
+/* 菜单头顶烛瞳辉光 —— 从 trigger 上方「点起一盏烛」 */
+.model-switcher-menu-slot::before {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: -28px;
+  width: 240px;
+  height: 56px;
+  transform: translateX(-50%);
+  background: radial-gradient(
+    ellipse 50% 100% at 50% 100%,
+    rgba(226, 59, 43, 0.28),
+    transparent 70%
+  );
+  pointer-events: none;
+  mix-blend-mode: screen;
+}
+
+/* ─── menu items（印章化：左侧 2px 朱砂条 + hover 微推） ─────────── */
 .model-switcher-item-slot {
+  position: relative;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
-  padding: 5px 10px;
+  gap: 8px;
+  padding: 6px 12px 6px 14px; /* 多给左侧 2px 让位给朱砂条 */
+  box-sizing: border-box;
+  min-width: 0;     /* flex item 必须 0，ellipsis 才生效 */
+  max-width: 100%;  /* 不超过父容器 */
   background: transparent;
   color: var(--zh-ink);
   border: none;
-  border-bottom: 1px solid var(--zh-line);
+  border-radius: var(--zh-r-1);
   font-family: var(--zh-font-sans);
   font-size: 11px;
   cursor: pointer;
   text-align: left;
+  letter-spacing: 0.04em;
+  transition:
+    background var(--zh-motion-fast) var(--zh-ease),
+    color var(--zh-motion-fast) var(--zh-ease),
+    transform var(--zh-motion-fast) var(--zh-ease);
 }
-.model-switcher-item-slot:last-child {
-  border-bottom: none;
+
+/* 默认态左侧灰烛条 */
+.model-switcher-item-slot::before {
+  content: "";
+  position: absolute;
+  left: 2px;
+  top: 8px;
+  bottom: 8px;
+  width: 2px;
+  background: var(--zh-ink-faint);
+  border-radius: 2px;
+  transition:
+    background var(--zh-motion-fast) var(--zh-ease),
+    box-shadow var(--zh-motion-fast) var(--zh-ease);
 }
+
 .model-switcher-item-slot:hover {
-  background: var(--zh-jade-tint, rgba(95, 164, 156, 0.12));
+  background: var(--zh-bg-overlay);
+  transform: translateX(2px); /* 与全项目 §11.1 列表悬停对位 */
+  color: var(--zh-ink-strong);
 }
+.model-switcher-item-slot:hover::before {
+  background: var(--zh-ink-mute);
+}
+
+/* 选中态：朱砂印章（项目主色，不用青玉） */
 .model-switcher-item-slot[data-active="true"] {
-  background: var(--zh-jade-tint, rgba(95, 164, 156, 0.18));
-  color: var(--zh-jade);
+  background: var(--zh-vermilion-tint);
+  color: var(--zh-vermilion);
 }
+.model-switcher-item-slot[data-active="true"]::before {
+  background: var(--zh-vermilion);
+  box-shadow: 0 0 6px var(--zh-vermilion-glow);
+}
+.model-switcher-item-slot[data-active="true"]:hover {
+  background: var(--zh-vermilion-soft);
+  color: var(--zh-vermilion-strong);
+}
+
 .model-switcher-item-name-slot {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   font-weight: 500;
+  flex: 1;
+  min-width: 0;
 }
+
+/* 「✓ 当前」徽章：印章化小方块（不用纯字符） */
 .model-switcher-item-badge-slot {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  background: var(--zh-vermilion-tint);
+  color: var(--zh-vermilion);
+  border: 1px solid rgba(226, 59, 43, 0.32);
+  border-radius: 3px;
+  font-family: var(--zh-font-serif);
   font-size: 10px;
-  color: var(--zh-jade);
   font-weight: 600;
+  letter-spacing: 0;
   flex-shrink: 0;
+  box-shadow: 0 0 6px var(--zh-vermilion-glow);
 }
+
+/* ─── 空态：居中烛瞳 + 「空」字（与全项目空态 §11.5 对位） ──────── */
 .model-switcher-empty-slot {
+  position: relative;
   margin: 0;
-  padding: 10px 12px;
+  padding: 20px 16px 16px;
   color: var(--zh-ink-mute);
-  font-size: 11px;
+  font-family: var(--zh-font-serif);
+  font-size: 12px;
   text-align: center;
+  letter-spacing: 0.12em;
+  line-height: 1.6;
 }
+.model-switcher-empty-slot::before {
+  content: "空";
+  display: block;
+  font-size: 28px;
+  letter-spacing: 0;
+  color: var(--zh-vermilion);
+  text-shadow: 0 0 16px var(--zh-vermilion-glow);
+  opacity: 0.6;
+  margin-bottom: 6px;
+}
+
+/* ─── 错误条：朱砂-soft 衬底 + 2px 朱砂左条（印章化警示） ───────── */
 .model-switcher-error-slot {
   position: absolute;
   right: 0;
-  bottom: calc(100% + 4px);
-  z-index: 60;
-  min-width: 180px;
+  bottom: calc(100% + 6px);
+  z-index: calc(var(--zh-z-overlay) + 10);
+  min-width: 200px;
+  width: max-content;
+  max-width: min(360px, calc(100vw - 24px));
   margin: 0;
-  padding: 4px 8px;
-  background: rgba(226, 59, 43, 0.12);
-  border-left: 3px solid var(--zh-vermilion, #e23b2b);
-  border-radius: 3px;
-  color: var(--zh-ink);
+  padding: 6px 12px 6px 14px;
+  box-sizing: border-box;
+  overflow-wrap: anywhere; /* 长错误信息强制折行 */
+  background: var(--zh-vermilion-soft);
+  border: 1px solid var(--zh-vermilion-soft);
+  border-left: 2px solid var(--zh-vermilion); /* 与 .task-item 印章化对齐 */
+  border-radius: var(--zh-r-1);
+  color: var(--zh-ink-strong);
+  font-family: var(--zh-font-serif);
   font-size: 11px;
+  letter-spacing: 0.06em;
+  animation: zh-overlay-in 180ms var(--zh-ease) both;
+  box-shadow: var(--zh-shadow-2);
 }
+
+/* ─── 救援确认（mid-run 切模型）：古器口沿 + 烛瞳辉光 + 朱砂描边 ── */
 .model-switcher-confirm-slot {
   position: absolute;
   right: 0;
-  bottom: calc(100% + 4px);
-  z-index: 60;
-  min-width: 220px;
-  max-width: 280px;
-  padding: 10px 12px;
+  bottom: calc(100% + 6px);
+  z-index: calc(var(--zh-z-overlay) + 10);
+  min-width: 240px;
+  width: max-content;
+  max-width: min(300px, calc(100vw - 24px));
+  padding: 14px 16px;
+  box-sizing: border-box;
+  overflow-wrap: anywhere;
   background: var(--zh-bg-elevated);
-  border: 1px solid var(--zh-jade);
-  border-radius: 4px;
-  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.4);
+  border: 1px solid var(--zh-ink-dim);
+  border-radius: var(--zh-r-3);
+  box-shadow:
+    var(--zh-shadow-2),
+    inset 0 1px 0 var(--zh-bronze-soft);
   display: flex;
   flex-direction: column;
   gap: 6px;
   color: var(--zh-ink);
-  font-size: 11px;
+  animation: zh-overlay-in 220ms var(--zh-ease) both;
+}
+.model-switcher-confirm-slot::before {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: -36px;
+  width: 280px;
+  height: 72px;
+  transform: translateX(-50%);
+  background: radial-gradient(
+    ellipse 50% 100% at 50% 100%,
+    rgba(226, 59, 43, 0.22),
+    transparent 70%
+  );
+  pointer-events: none;
+  mix-blend-mode: screen;
 }
 .model-switcher-confirm-slot p {
   margin: 0;
+  font-family: var(--zh-font-serif);
+  font-size: 13px;
+  letter-spacing: 0.08em;
+  line-height: 1.5;
 }
 .model-switcher-confirm-slot p b {
-  color: var(--zh-jade);
+  color: var(--zh-vermilion);
+  font-weight: 600;
+  text-shadow: 0 0 8px var(--zh-vermilion-glow);
 }
 .model-switcher-confirm-slot small {
   color: var(--zh-ink-mute);
+  font-family: var(--zh-font-sans);
   font-size: 10px;
+  letter-spacing: 0.04em;
+  line-height: 1.5;
 }
 .model-switcher-confirm-actions-slot {
   display: flex;
-  gap: 6px;
+  gap: 8px;
   justify-content: flex-end;
-  margin-top: 4px;
+  margin-top: 6px;
 }
-.model-switcher-confirm-actions-slot button {
-  background: var(--zh-bg, #0b0c10);
-  color: var(--zh-ink);
-  border: 1px solid var(--zh-line);
+
+/* 取消按钮：墨印（与所有次要按钮对齐） */
+.model-switcher-confirm-actions-slot button:first-child {
+  background: transparent;
+  color: var(--zh-ink-soft);
+  border: 1px solid var(--zh-ink-dim);
   border-radius: 3px;
-  padding: 3px 10px;
-  font-family: var(--zh-font-sans);
-  font-size: 10px;
+  padding: 4px 14px;
+  font-family: var(--zh-font-serif);
+  font-size: 12px;
+  letter-spacing: 0.16em;
   cursor: pointer;
+  transition:
+    background var(--zh-motion-fast) var(--zh-ease),
+    color var(--zh-motion-fast) var(--zh-ease);
 }
+.model-switcher-confirm-actions-slot button:first-child:hover:not(:disabled) {
+  background: var(--zh-bg-overlay);
+  color: var(--zh-ink);
+  border-color: var(--zh-ink-mute);
+}
+
+/* 确认按钮：朱砂印章（核心 CTA 对位） */
 .model-switcher-confirm-actions-slot button:last-child {
-  background: var(--zh-jade-tint, rgba(95, 164, 156, 0.18));
-  border-color: var(--zh-jade);
-  color: var(--zh-jade);
+  color: #fff5e8;
+  background: radial-gradient(
+    120% 120% at 30% 20%,
+    var(--zh-vermilion-strong),
+    var(--zh-vermilion) 60%,
+    var(--zh-vermilion-deep)
+  );
+  border: 1px solid var(--zh-vermilion-deep);
+  border-radius: 3px;
+  padding: 4px 14px;
+  font-family: var(--zh-font-serif);
+  font-size: 12px;
+  letter-spacing: 0.16em;
+  cursor: pointer;
+  text-shadow: 0 1px 0 rgba(0, 0, 0, 0.35);
+  box-shadow:
+    0 0 0 1px rgba(176, 138, 85, 0.4),
+    0 4px 14px rgba(226, 59, 43, 0.32),
+    inset 0 1px 0 rgba(255, 220, 200, 0.32);
+  transition:
+    transform var(--zh-motion-fast) var(--zh-ease-seal),
+    box-shadow var(--zh-motion-fast) var(--zh-ease);
 }
-.model-switcher-confirm-actions-slot button:hover:not(:disabled) {
-  border-color: var(--zh-jade);
+.model-switcher-confirm-actions-slot button:last-child:hover:not(:disabled) {
+  transform: translateY(-1px);
+  box-shadow:
+    0 0 0 1px rgba(176, 138, 85, 0.5),
+    0 6px 18px rgba(226, 59, 43, 0.42),
+    inset 0 1px 0 rgba(255, 220, 200, 0.4);
+}
+.model-switcher-confirm-actions-slot button:last-child:active:not(:disabled) {
+  transform: translateY(0);
 }
 .model-switcher-confirm-actions-slot button:disabled {
-  opacity: 0.5;
+  opacity: 0.45;
   cursor: not-allowed;
+  filter: saturate(0.6);
 }
