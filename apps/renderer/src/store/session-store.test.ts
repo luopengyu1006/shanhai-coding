@@ -672,6 +672,64 @@ describe('sessionReducer — 未识别 event kind 静默', () => {
   });
 });
 
+// §human-input：ask_user 工具挂起 → question.asked 事件写 pendingQuestion；
+//   pendingQuestion/clear 清空。
+describe('sessionReducer — §human-input question.asked + clear', () => {
+  it('question.asked 写入 pendingQuestion + busy=false', () => {
+    const s = sessionReducer(
+      { ...initialSessionState, busy: true },
+      {
+        type: 'event',
+        sessionId: SID_A,
+        event: {
+          kind: 'question.asked',
+          runId: RID_R1,
+          requestId: 'req-1',
+          questions: [
+            {
+              question: 'Which logger?',
+              header: 'Logger',
+              options: [
+                { label: 'pino', description: 'fast' },
+                { label: 'winston', description: 'flexible' },
+              ],
+              multiSelect: false,
+            },
+          ],
+        },
+      },
+    );
+    expect(s.busy).toBe(false);
+    expect(s.pendingQuestion?.requestId).toBe('req-1');
+    expect(s.pendingQuestion?.runId).toBe(RID_R1);
+    expect(s.pendingQuestion?.questions).toHaveLength(1);
+    expect(s.lastAction).toBe('event:question.asked(req-1)');
+  });
+
+  it('pendingQuestion/clear 清空挂起', () => {
+    const withPending = sessionReducer(initialSessionState, {
+      type: 'event',
+      sessionId: SID_A,
+      event: {
+        kind: 'question.asked',
+        runId: RID_R1,
+        requestId: 'req-1',
+        questions: [],
+      },
+    });
+    expect(withPending.pendingQuestion).not.toBeNull();
+    const cleared = sessionReducer(withPending, { type: 'pendingQuestion/clear' });
+    expect(cleared.pendingQuestion).toBeNull();
+    expect(cleared.lastAction).toBe('pendingQuestion/clear');
+  });
+
+  it('pendingQuestion 已是 null 时 clear 走 noop', () => {
+    const s = sessionReducer(initialSessionState, { type: 'pendingQuestion/clear' });
+    expect(s.pendingQuestion).toBeNull();
+    expect(s.lastAction).toBe('pendingQuestion/clear(noop)');
+  });
+});
+
 // ─── docs/PLAN-multi-session-parallel P3 — setLastSeq 与 reducer 幂等 ─────
 describe('sessionReducer — PLAN P3 setLastSeq', () => {
   it('setLastSeq 写入 lastSeqBySession', () => {

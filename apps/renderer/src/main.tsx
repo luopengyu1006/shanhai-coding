@@ -26,6 +26,8 @@ import {
   type RunToolCallLite,
   UserMessageBubble,
 } from './components/chat/ChatMessage.tsx';
+import { AskUserDialog } from './components/chat/AskUserDialog.tsx';
+import type { UserQuestion } from '@shanhai/contracts';
 import { SettingsDialog, type SettingsTab } from './components/overlays/SettingsDialog.tsx';
 import { TaskDrawer } from './components/overlays/TaskDrawer.tsx';
 import { SessionList } from './components/session/SessionList.tsx';
@@ -199,6 +201,19 @@ export interface AppProps {
   onDecidePermission(
     decision: 'allow' | 'deny' | 'allow_session' | 'allow_project' | 'allow_global',
   ): void;
+  // §human-input：ask_user 工具挂起时由 question.asked 事件驱动此字段。
+  //   renderer 弹 AskUserDialog；提交后 onAnswerQuestion 调 IPC 'shanhai.question.answer'。
+  pendingQuestion?: {
+    requestId: string;
+    runId: string;
+    questions: readonly UserQuestion[];
+  } | null;
+  onAnswerQuestion?(input: {
+    sessionId: string;
+    requestId: string;
+    answers: Record<string, string>;
+  }): void;
+  onCancelQuestion?(input: { sessionId: string; runId: string }): void;
   onSelectSession(id: string): void;
   onCreateSession(): void;
   // §19 M5+ / v1.92+ Models-rescue：模型切换回调（chat 头部 ModelSwitcher.onChanged）。
@@ -1072,6 +1087,7 @@ export function App(props: AppProps): ReactNode {
       />
 
       {overlayNodes.permissionDialogNode}
+      {overlayNodes.askUserDialogNode}
       {buildConsentDialogNode(props)}
     </div>
   );
@@ -1209,11 +1225,12 @@ function InterleavedConversation(props: {
   );
 }
 
-// ─── 浮层节点抽离（YOLO + Uncommitted + Permission Dialog） ──────────────
+// ─── 浮层节点抽离（YOLO + Uncommitted + Permission Dialog + AskUserDialog） ──
 function buildOverlayNodes(props: AppProps): {
   yoloNode: ReactNode;
   uncommittedNode: ReactNode;
   permissionDialogNode: ReactNode;
+  askUserDialogNode: ReactNode;
 } {
   const yoloNode = (
     <YoloPanelContainer
@@ -1247,7 +1264,32 @@ function buildOverlayNodes(props: AppProps): {
       onDecide={props.onDecidePermission}
     />
   );
-  return { yoloNode, uncommittedNode, permissionDialogNode };
+  // §human-input：ask_user 挂起时弹 AskUserDialog；sessionId/runId/requestId 三个
+  //   字段从 props.pendingQuestion 拿，提交 / 取消回调由 caller (useShanhaiActions)
+  //   注入。空 / undefined 时 visible=false → 返 null，不污染 DOM。
+  //
+  //   修前 visible 同时检查 onAnswerQuestion / onCancelQuestion undefined 守卫，导致
+  //   AskUserDialog 永远 visible=false（emptyProps 路径不带这两个回调）。
+  //   修后改为只检查 pendingQuestion；回调空时给 console.warn 让断点显式可见（避免
+  //   「弹卡了但点提交没反应」静默失败）。
+  const askUserDialogNode = (
+    <AskUserDialog
+      visible={!!props.pendingQuestion}
+      sessionId={(props.activeSessionId ?? '') as never}
+      requestId={props.pendingQuestion?.requestId ?? ''}
+      runId={(props.pendingQuestion?.runId ?? '') as never}
+      questions={props.pendingQuestion?.questions ?? []}
+      onSubmit={props.onAnswerQuestion ?? ((input) => {
+        // eslint-disable-next-line no-console
+        console.warn('[AskUserDialog] onAnswerQuestion callback missing; input=', input);
+      })}
+      onCancel={props.onCancelQuestion ?? ((input) => {
+        // eslint-disable-next-line no-console
+        console.warn('[AskUserDialog] onCancelQuestion callback missing; input=', input);
+      })}
+    />
+  );
+  return { yoloNode, uncommittedNode, permissionDialogNode, askUserDialogNode };
 }
 
 // ─── 拆出 App 内部分渲染单元以降低主函数 complexity ──────────────

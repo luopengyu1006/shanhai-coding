@@ -4,6 +4,8 @@ export * from './compactor/l1-compactor.ts';
 export * from './context/context-budget.ts';
 export * from './cost/global-cost-cap.ts';
 export * from './memory/index.ts';
+export * from './orchestrator/human-input-bridge.ts';
+export * from './orchestrator/human-input-resume-store.ts';
 export * from './orchestrator/orchestrator.ts';
 export * from './orchestrator/reflect-coordinator.ts';
 export * from './prompt/project-knowledge-loader.ts';

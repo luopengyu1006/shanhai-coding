@@ -113,6 +113,11 @@ function wireStoresToBridge(bridge: ShanhaiApi, stores: HarnessStores): () => vo
       case 'tool.call.completed':
       case 'budget.update':
       case 'message.completed':
+      // §human-input：ask_user 工具挂起 → 走 sessionStore 让 AskUserDialog 弹出。
+      //   修前白名单只列 4 个 session 域 kind，question.asked 被 default 静默吞。
+      //   真实 production 路径（AppPropsBootstrap.api.onEvent）不分 kind 全部派发，
+      //   本 fixture 白名单是测试隔离层，按真实 production 行为扩齐。
+      case 'question.asked':
         // session 域（AgentEvent 子集）
         stores.sessionStore.dispatch({
           type: 'event',

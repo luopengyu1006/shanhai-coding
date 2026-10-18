@@ -9,6 +9,7 @@ export * from './types/chunk.ts';
 export * from './types/command.ts';
 export * from './types/context.ts';
 export * from './types/embedding.ts';
+export * from './types/human-input.ts';
 export * from './types/ids.ts';
 export * from './types/ipc.ts';
 export * from './types/llm.ts';

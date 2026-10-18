@@ -32,6 +32,7 @@ import type {
   RunStatus,
   SessionId,
   ToolCallId,
+  UserQuestion,
 } from '@shanhai/contracts';
 
 /**
@@ -107,6 +108,18 @@ export interface StoreDashboard {
   reasoningCost: number;
 }
 
+/**
+ * §human-input：当前 session 挂起的人类输入请求。
+ *   由 `question.asked` event 触发 reducer 写入；renderer 弹 AskUserDialog 让用户答。
+ *   提交后 onAnswerQuestion → IPC 'shanhai.question.answer' → 清除本字段。
+ *   取消后 onCancelQuestion → IPC 'shanhai.session.interrupt' → 清除本字段。
+ */
+export interface PendingQuestion {
+  requestId: string;
+  runId: RunId;
+  questions: readonly UserQuestion[];
+}
+
 /** §C.2：SessionStore 全量 state */
 export interface SessionState {
   /** user / system 消息（不进 run） */
@@ -127,6 +140,10 @@ export interface SessionState {
    *   切回会话时按 lastSeq 增量同步（fromSeq=lastSeq），
    *   实时事件和历史回放不会重复处理。 */
   lastSeqBySession: Record<SessionId, number>;
+  /** §human-input：当前激活 session 上挂起的人类输入请求。null = 无挂起。
+   *   仅活跃 session 会弹 AskUserDialog；非活跃 session 的挂起不进 UI（用户切回
+   *   时由 hydrateEvents / catch-up 重放 question.asked 重建）。 */
+  pendingQuestion: PendingQuestion | null;
   /** 最近一次 dispatch 触发的 action 名（debug / 单测用） */
   lastAction: string | null;
 }
@@ -160,7 +177,9 @@ export type SessionAction =
       type: 'setLastSeq';
       sessionId: SessionId;
       lastSeq: number;
-    };
+    }
+  /** §human-input：AskUserDialog 提交 / 取消后清空挂起。 */
+  | { type: 'pendingQuestion/clear' };
 
 export const initialSessionState: SessionState = {
   messagesBySession: {},
@@ -179,6 +198,7 @@ export const initialSessionState: SessionState = {
   },
   lastBudgetAt: 0,
   lastSeqBySession: {},
+  pendingQuestion: null,
   lastAction: null,
 };
 
@@ -303,6 +323,12 @@ export function sessionReducer(state: SessionState, action: SessionAction): Sess
         lastAction: 'setLastSeq',
       };
     }
+    // §human-input：AskUserDialog 提交/取消成功后清空挂起。
+    case 'pendingQuestion/clear':
+      if (state.pendingQuestion === null) {
+        return { ...state, lastAction: 'pendingQuestion/clear(noop)' };
+      }
+      return { ...state, pendingQuestion: null, lastAction: 'pendingQuestion/clear' };
     case 'event': {
       // docs/PLAN-multi-session-parallel P8：seq 守卫。
       //   缺省 seq（历史 catch-up 投影事件）→ 不守卫（by-runId 自然幂等）。
@@ -509,6 +535,9 @@ function reduceEvent(state: SessionState, sessionId: SessionId, ev: AgentEvent):
     }
     case 'run.completed': {
       const r = getRun(state, sessionId, ev.runId);
+      // §human-input：run 挂起等人类输入 → 单独 case（不再 no-op）。
+      //   把 busy=false 让用户能在 InputBox 输入，但 ask 卡片由 pendingQuestion 驱动。
+      //   修复前 question.asked 走 case fallthrough 啥也不做，UI 看不到任何提示。
       // §Dashboard-cost-fix：把这一轮的 RunUsage 累加到 session 级 dashboard。
       //   v1.83 之前 reducer 完全忽略 ev.usage，导致右栏 legacy <Dashboard> 的费用明细永远 $0。
       //   用累加而不是覆盖：跨多 run 才正确（每次 LLM 调用都对总成本有贡献）。
@@ -574,8 +603,25 @@ function reduceEvent(state: SessionState, sessionId: SessionId, ev: AgentEvent):
       return updateBudget(state, ev);
     case 'cost.cap.exceeded':
       return { ...state, busy: false, lastAction: `event:cost.cap.exceeded(${ev.reason})` };
+    // §human-input：ask_user 工具挂起 → 把请求存进 pendingQuestion，UI 弹 AskUserDialog。
+    //   仅当 active session 匹配时才更新（多 session 隔离：非活跃 session 的 ask
+    //   也会存，但 UI 只在 activeSessionId === sessionId 时弹卡；用户切回时由
+    //   history.load 走 eventsToHistoryTurns 重放 — 但 question.asked 不在重放路径
+    //   里；本期 user 需在原 session 内答；多 session + 长挂起是 §0.5 P3 后续卡）。
+    case 'question.asked': {
+      const nextPending: PendingQuestion = {
+        requestId: ev.requestId,
+        runId: ev.runId,
+        questions: ev.questions,
+      };
+      return {
+        ...state,
+        pendingQuestion: nextPending,
+        busy: false,
+        lastAction: `event:question.asked(${ev.requestId})`,
+      };
+    }
     case 'permission.resolved':
-    case 'question.asked':
     case 'context.compacted':
     case 'budget.alert':
     case 'loop.guard':

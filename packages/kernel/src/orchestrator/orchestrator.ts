@@ -3,6 +3,8 @@ import type {
   AgentStage,
   CacheControlHint,
   FinishReason,
+  HumanInputBridge,
+  HumanInputRequestId,
   IsoTimestamp,
   LlmMessage,
   LlmRequest,
@@ -175,6 +177,13 @@ export interface OrchestratorDeps {
       args: unknown;
     }): { allowed: true } | { allowed: false; hint: string };
   };
+  // §human-input：人类输入桥。注入后 ask_user 调 ctx.requestPermission 时会真正阻塞
+  //   等待 UI 提交答案（见 executeToolCall → ctx.requestPermission 转发）；未注入时
+  //   按旧行为立即返回 allow（向后兼容）。
+  humanInput?: HumanInputBridge;
+  // §human-input：resume 存储。注入后挂起 run 能把 messageLog 持久化；resumeHuman()
+  //   从中取出拼进新一轮 run 的 StartInput._resumeMessageLog。
+  humanInputResumeStore?: import('@shanhai/contracts').HumanInputResumeStore;
 }
 
 export class Orchestrator {
@@ -190,6 +199,29 @@ export class Orchestrator {
   //   v1 简化：单 run 内计数一次（fail 即停）；与 §6.6「最多 3 步」语义对齐但每步
   //   失败不再继续（避免无限循环）。
   private overflowRetryCount?: number;
+  // §human-input：当前 run 上下文，供 ctx.requestPermission 转发时拿到 sessionId / runId；
+  //   多 session 并行下用 activeContexts map（sessionId → { runId, messageLog 快照引用 }）。
+  //   v1 简化：单实例 Orchestrator 不真正并发多个 run（pool 在外层隔离），这里用一个
+  //   字段足够；若将来 orchestrator 自身并发再加 map。
+  private activeCtx: { sessionId: SessionId; runId: RunId; messageLog: LlmMessage[] } | null =
+    null;
+  // §human-input：run 挂起点；executeTools 检测到 ask_user 挂起时填这个，runLoop 据此走
+  //   收尾分支（不写 run.completed；改 awaiting_user 状态）。
+  private pendingHumanInput: {
+    requestId: HumanInputRequestId;
+    /** kernel 内部追踪用 id（tool.call.requested 事件 / bridge 端追踪都基于这个）。 */
+    toolCallId: ToolCallId;
+    /** LLM 给的 tool_call.id（assistant 消息 tool_calls[i].id 用的也是它）。
+     *   resumeHuman() push role:'tool' 时必须用此 id，否则会触发 assertInvariantBeforePush
+     *   "toolCallId does not match any preceding assistant(tool_calls).id"。
+     *   二者差异：toolCallId = newToolCallId()（UUID 内部追踪），
+     *   llmToolCallId = LLM 回的 call_xxx（assistant.tool_calls[i].id）。 */
+    llmToolCallId: string;
+    sessionId: SessionId;
+    runId: RunId;
+    messageLogRef: LlmMessage[];
+    questions: import('@shanhai/contracts').HumanInputQuestion[];
+  } | null = null;
 
   constructor(deps: OrchestratorDeps) {
     this.deps = deps;
@@ -332,6 +364,12 @@ export class Orchestrator {
     } else {
       ac.abort();
     }
+    // §human-input：如果被 abort 的 run 正在挂等 ask_user，cancel 对应 request，
+    //   让 forwardRequestPermission 的 await wait 立即 resolve（cancelled 分支）。
+    if (this.pendingHumanInput && this.pendingHumanInput.runId === runId) {
+      const reqId = this.pendingHumanInput.requestId;
+      this.deps.humanInput?.cancel({ requestId: reqId, reason: `run aborted: ${reason}` });
+    }
     return true;
   }
 
@@ -430,7 +468,17 @@ export class Orchestrator {
     //   - 兜底 buildDefaultPromptInput 与可选 deps.assembleContext 都接受 messageLog
     //     作为第二事实源；第二轮起 input.history 视为「初始 user prompt」保留位，
     //     真正的多轮上下文走 messageLog（§5.4 多轮契约）。
-    let messageLog: LlmMessage[] = this.seedMessageLog(input.history);
+    //
+    // §human-input：resumeHuman() 启动的 run 带 _resumeMessageLog —— 直接续跑，
+    //   不走 seedMessageLog（避免把上一轮 assistant(tool_calls) 拍平成 history 时丢 toolCallId）。
+    let messageLog: LlmMessage[] = input._resumeMessageLog
+      ? [...input._resumeMessageLog]
+      : this.seedMessageLog(input.history);
+
+    // §human-input：ctx.requestPermission 转发时需要 sessionId/runId/messageLog 引用；
+    //   在 runLoop 入口设上，runLoop 退出时清掉（避免下次 run 拿到上次的活跃 ctx）。
+    this.activeCtx = { sessionId, runId, messageLog };
+    this.pendingHumanInput = null;
 
     // §34.4.1 Phase 3 余项 / L1.6 / ADR-0068（v1.76）：activeSkill 数据源
     //   - classifier 注入 + query 非空 → 跑 classifyAndActivate 拿 { name, renderedBody }
@@ -577,6 +625,29 @@ export class Orchestrator {
           runId,
           workspaceRoot: this.getWorkspaceRoot(input),
         });
+        // §human-input：ask_user 触发挂起 → 不 continue，不写 run.completed；
+        //   改 awaiting_user 状态、持久化 messageLog、跳出 runLoop。
+        //   done Promise 仍 settle（status='awaiting_user'）让 caller / IPC 知道挂起点。
+        const suspended = this.pendingHumanInput as {
+          requestId: HumanInputRequestId;
+          toolCallId: ToolCallId;
+          sessionId: SessionId;
+          runId: RunId;
+          messageLogRef: LlmMessage[];
+          questions: import('@shanhai/contracts').HumanInputQuestion[];
+        } | null;
+        // eslint-disable-next-line no-console
+        console.log(
+          `[shanhai:human-input] runLoop: executeTools done, pendingHumanInput=${
+            suspended === null ? 'null' : 'set'
+          } (runId match=${suspended?.runId === runId})`,
+        );
+        if (suspended !== null && suspended.runId === runId) {
+          // eslint-disable-next-line no-console
+          console.log('[shanhai:human-input] runLoop: → handleAwaitingUserExit, return');
+          await this.handleAwaitingUserExit(input, runId, startMs, runUsage);
+          return;
+        }
         turnIndex += 1;
         continue;
       }
@@ -634,7 +705,218 @@ export class Orchestrator {
         attrs: { turns: turnIndex },
       });
     }
+    // §human-input：runLoop 退出时清理 activeCtx / pendingHumanInput；避免下次 run
+    //   错拿上一轮字段。abortRun 路径也会读 pendingHumanInput 来 cancel 对应 request。
+    this.activeCtx = null;
+    this.pendingHumanInput = null;
     this.aborts.delete(runId);
+  }
+
+  // §human-input：ctx.requestPermission 转发到 humanInput 桥。
+  //   ask_user 工具调它时**不真挂起**——只注册请求 + 设 pendingHumanInput，
+  //   返回 sentinel 让 runLoop 走 handleAwaitingUserExit 退出循环。
+  //   答案等待发生在 runLoop 退出后（resumeHuman 时）；避免在 executeTools
+  //   内部 await 让挂起机制失效（修前的 bug：executeTools 内 await
+  //   req.wait 完后 pendingHumanInput 已被置 null，runLoop 检测不到挂起）。
+  private async forwardRequestPermission(input: {
+    toolName: string;
+    toolCallId: ToolCallId;
+    /** LLM 给的 c.id（assistant tool_calls[i].id）；用于 resumeHuman 的 role:'tool' 匹配。 */
+    llmToolCallId: string;
+    args: unknown;
+    detail: unknown;
+  }): Promise<unknown> {
+    // §human-input 诊断：走 desktop stderr，让 dev 一眼看出走到哪一步。
+    // eslint-disable-next-line no-console
+    console.log(`[shanhai:human-input] forwardRequestPermission tool=${input.toolName}`);
+    if (input.toolName !== 'ask_user') {
+      return { effect: 'allow', scope: 'once', remembered: false };
+    }
+    const ctx = this.activeCtx;
+    if (!ctx) {
+      // eslint-disable-next-line no-console
+      console.log('[shanhai:human-input] no activeCtx → allow 兜底');
+      return { effect: 'allow', scope: 'once', remembered: false };
+    }
+    if (!this.deps.humanInput) {
+      // eslint-disable-next-line no-console
+      console.log('[shanhai:human-input] no humanInput bridge → allow 兜底');
+      this.deps.publish({
+        kind: 'error',
+        runId: ctx.runId,
+        code: 'E_HUMAN_INPUT_NOT_READY',
+        message: 'ask_user called but no HumanInputBridge injected',
+        userMessage: '人类输入桥未装配（runtime 必须在 boot 时注入 humanInput）',
+        retryable: false,
+      });
+      return { effect: 'allow', scope: 'once', remembered: false };
+    }
+    const detail = input.detail as { args?: { questions?: unknown } } | undefined;
+    const rawQuestions = detail?.args?.questions;
+    const questions: import('@shanhai/contracts').HumanInputQuestion[] = Array.isArray(rawQuestions)
+      ? (rawQuestions as import('@shanhai/contracts').HumanInputQuestion[])
+      : [];
+    // 1) 注册请求到 humanInput 桥（拿到 requestId；wait 不在此处 await —— 见函数注释）
+    const req = this.deps.humanInput.request({
+      sessionId: ctx.sessionId,
+      runId: ctx.runId,
+      toolCallId: input.toolCallId,
+      questions,
+    });
+    // eslint-disable-next-line no-console
+    console.log(`[shanhai:human-input] registered requestId=${req.requestId} questions=${questions.length}（不 await wait）`);
+
+    // 2) 设 pendingHumanInput 标记，让 runLoop 在 executeTools 后看到挂起。
+    this.pendingHumanInput = {
+      requestId: req.requestId,
+      toolCallId: input.toolCallId,
+      llmToolCallId: input.llmToolCallId,
+      sessionId: ctx.sessionId,
+      runId: ctx.runId,
+      messageLogRef: ctx.messageLog,
+      questions,
+    };
+
+    // 3) 返回 sentinel 给 ask_user.execute —— 不 push tool result，不 await。
+    //    ask_user.execute 看到 { suspended:true, requestId } 应该识别为「runLoop 会挂起」
+    //    并避免把空 answers 写进 meta。tool result 由 handleAwaitingUserExit / resumeHuman 接管。
+    return {
+      effect: 'allow' as const,
+      scope: 'once' as const,
+      remembered: false,
+      suspended: true,
+      requestId: req.requestId,
+    };
+  }
+
+  // §human-input：runLoop 在 executeTools 后检测到 pendingHumanInput 时调。
+  //   改 awaiting_user 状态、把 messageLog 落 resume store、emit run.completed
+  //   status='awaiting_user' 给 UI（runHandle.done 仍 settle）。
+  private async handleAwaitingUserExit(
+    input: StartInput,
+    runId: RunId,
+    startMs: number,
+    runUsage: {
+      promptTokens: number;
+      completionTokens: number;
+      cachedTokens: number;
+      costUsd: number;
+      reasoningTokens?: number;
+    },
+  ): Promise<void> {
+    const sessionId = input.sessionId;
+    const pending = this.pendingHumanInput;
+    if (!pending || pending.runId !== runId) return;
+
+    this.states.set(sessionId, 'awaiting_user');
+
+    if (this.deps.humanInputResumeStore) {
+      try {
+        await this.deps.humanInputResumeStore.save({
+          sessionId,
+          runId,
+          messageLog: pending.messageLogRef,
+          pendingToolCallId: pending.toolCallId,
+          llmToolCallId: pending.llmToolCallId,
+          createdAt: this.deps.now(),
+        });
+      } catch (e) {
+        this.deps.publish({
+          kind: 'error',
+          runId,
+          code: 'E_INTERNAL',
+          message: `human input resume save failed: ${(e as Error).message ?? String(e)}`,
+          userMessage: '人类输入挂起状态保存失败',
+          retryable: false,
+        });
+      }
+    }
+
+    const usage = buildRunUsage(runUsage, {
+      llmCalls: 0,
+      toolCalls: 0,
+      durationMs: Date.now() - startMs,
+    });
+    this.emit(sessionId, {
+      kind: 'run.completed',
+      runId,
+      status: 'awaiting_user',
+      usage,
+    });
+    // eslint-disable-next-line no-console
+    console.log(`[shanhai:human-input] emit run.completed status=awaiting_user runId=${runId}`);
+    // §human-input：发 question.asked 事件给 UI 渲染问题卡片。
+    //   contracts AgentEvent 已有此类型（[types/agent-event.ts:64]）但 kernel 此前没用；
+    //   这里补上 emit，renderer 收到后弹 AskUserDialog。
+    //   缺这条事件时 renderer 只能看到 run status 变 awaiting_user 但无任何 prompt 提示。
+    this.emit(sessionId, {
+      kind: 'question.asked',
+      runId,
+      requestId: pending.requestId,
+      questions: pending.questions.map((q) => ({
+        question: q.question,
+        header: q.header,
+        options: q.options.map((o) => ({ label: o.label, description: o.description })),
+        multiSelect: q.multiSelect,
+      })),
+    });
+    // eslint-disable-next-line no-console
+    console.log(`[shanhai:human-input] emit question.asked requestId=${pending.requestId} count=${pending.questions.length}`);
+  }
+
+  // §human-input：public resume 入口。submit 答案 → 取 resume payload → 起新一轮 run。
+  async resumeHuman(input: {
+    sessionId: SessionId;
+    requestId: HumanInputRequestId;
+    answers: Record<string, string>;
+  }): Promise<RunHandle | null> {
+    if (!this.deps.humanInput) {
+      throw new Error('Orchestrator.resumeHuman: humanInput not injected');
+    }
+    if (!this.deps.humanInputResumeStore) {
+      throw new Error(
+        'Orchestrator.resumeHuman: humanInputResumeStore not injected (required for resume)',
+      );
+    }
+    const ok = this.deps.humanInput.submit({
+      requestId: input.requestId,
+      answers: input.answers,
+    });
+    if (!ok) return null;
+
+    // v1 简化：同一 session 维度取最新一条 payload；bridge 内的 requestId 与 payload
+    //   的 runId 通过 listPending 拿 session→runId 映射（同一 session 不太可能同时
+    //   挂两次 ask_user —— UI 单卡片；并发的 run 由 RuntimePool 隔离 sessionId）。
+    const pendingList = this.deps.humanInput.listPending(input.sessionId);
+    // submit 后 request 已从 bridge 移除，所以这里只看 resume store；按 sessionId 维度即可。
+    void pendingList;
+    const payload = await this.deps.humanInputResumeStore.load(input.sessionId, '' as RunId);
+    if (!payload) {
+      throw new Error(
+        `Orchestrator.resumeHuman: no resume payload for sessionId=${input.sessionId}`,
+      );
+    }
+    const resumedLog: LlmMessage[] = [...payload.messageLog];
+    // §human-input：role:'tool'.toolCallId 必须等于 assistant 上一条 tool_calls[i].id
+    //   （assertInvariantBeforePush 检查）。assistant 的 tool_calls[i].id 是 LLM 给的 c.id，
+    //   不能用 kernel 内部追踪的 pendingToolCallId（UUID）。payload 里已有 llmToolCallId
+    //   —— 老 payload 缺此字段时降级用 pendingToolCallId（不匹配会抛 invariant；
+    //   生产代码需要 store migration，dev 阶段直接更新 store 即可）。
+    const toolCallIdForMessage: ToolCallId = (
+      (payload as { llmToolCallId?: string }).llmToolCallId ?? payload.pendingToolCallId
+    ) as ToolCallId;
+    const toolMsg = this.buildToolResultLlmMessage(
+      toolCallIdForMessage,
+      'ask_user',
+      JSON.stringify({ answers: input.answers }),
+    );
+    this.assertInvariantBeforePush(resumedLog, toolMsg);
+    resumedLog.push(toolMsg);
+    return this.start({
+      sessionId: input.sessionId,
+      trigger: 'resume',
+      _resumeMessageLog: resumedLog,
+    });
   }
 
   private createRunMessageCollector(history: StartInput['history']): {
@@ -1683,14 +1965,64 @@ export class Orchestrator {
         //   未注入时退化为「全部 unknown」的兜底，让工具按 §0.4 显式抛错。
         services: this.deps.services ?? EMPTY_SERVICES,
         emit: () => undefined,
-        async requestPermission() {
-          return { effect: 'allow', scope: 'once', remembered: false };
-        },
+        // §human-input：把 ctx.requestPermission 接到 humanInput 桥；ask_user 工具
+        //   调它时真挂起等 IPC 答案；其它工具（非 ask_user）走旧 allow 兜底。
+        //   修前注释里写的「return allow 立即返回」是 §M1-13 早期 ask_user 没接 human
+        //   input 时的占位；现在桥已实现，去掉该占位。
+        // §human-input：同时传 LLM 的 c.id（assistant 消息的 tool_calls[i].id），
+        //   resumeHuman push role:'tool' 时用这个 id 才能匹配 invariant 检查。
+        requestPermission: (detail: unknown) =>
+          this.forwardRequestPermission({
+            toolName: c.name,
+            toolCallId: tcid,
+            llmToolCallId: c.id,
+            args: c.args,
+            detail,
+          }),
         logger: { info() {}, warn() {}, error() {}, debug() {} } as never,
         budget: { remainingTokens: 0, remainingMs: 0 },
         startTime: Date.now(),
       },
     });
+    // §human-input：ask_user 走 forwardRequestPermission 拿到 { suspended: true } sentinel
+    //   后，pendingHumanInput 被 set。当前 tool 的「真 tool result」要等 resumeHuman 时
+    //   才拼进 messageLog（带真实 answers），所以这里要 return null —— executeTools
+    //   不会 push role:'tool' 消息（避免后续 resumeHuman 再 push 同 toolCallId 的
+    //   role:'tool' 消息触发 assertInvariantBeforePush 重复 tool result 检查）。
+    //   同时保留 tool.call.completed 事件（payload 用 inline 空文本占位 + suspended
+    //   标记，renderer 仍能看到 tool 已「卡住」）。
+    if (c.name === 'ask_user' && this.pendingHumanInput?.runId === runId) {
+      // §human-input：emit tool.call.completed 给 renderer 标记 tool 已「卡住」
+      //   (suspended:true + requestId)，但**不** push role:'tool' 消息到 messageLog
+      //   —— 真 tool result 由 resumeHuman 拼进新一轮 run 的 messageLog。
+      await this.appendEventAndEmit(
+        sessionId,
+        {
+          type: 'tool.call.completed',
+          toolCallId: tcid,
+          result: {
+            kind: 'inline',
+            text: '{"suspended":true,"requestId":"' + this.pendingHumanInput.requestId + '"}',
+          },
+          isError: false,
+          durationMs: 0,
+          at: this.deps.now(),
+        },
+        {
+          kind: 'tool.call.completed',
+          runId,
+          toolCallId: tcid,
+          result: {
+            kind: 'inline',
+            text: '{"suspended":true,"requestId":"' + this.pendingHumanInput.requestId + '"}',
+          },
+          isError: false,
+          durationMs: 0,
+          at: this.deps.now(),
+        },
+      );
+      return null;
+    }
     const payload = toolCallResultPayload(out);
     await this.appendEventAndEmit(
       sessionId,

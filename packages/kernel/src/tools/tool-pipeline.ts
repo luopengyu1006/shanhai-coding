@@ -193,9 +193,16 @@ export class ToolPipeline {
     start: number,
   ): Promise<{ ok: true; value: unknown } | { ok: false; output: PipelineOutput }> {
     try {
+      // §human-input-fix：把 tool 引用挂到 ctx 上，让 defaultRun 能拿到并 dispatch
+      //   到 tool.execute（修前 defaultRun 是空函数，所有只实现 execute 的工具
+      //   的 execute 永远不被调，ask_user 的 ctx.requestPermission 永远不被 await）。
+      const ctxWithTool: ToolExecutionContext & { __tool?: Tool } = {
+        ...input.ctx,
+        __tool: input.tool,
+      };
       const runFn = input.tool.run ?? defaultRun;
       const value = await Promise.race([
-        runFn(input.args, input.ctx),
+        runFn(input.args, ctxWithTool),
         abortAfter(input.ctx.signal),
       ]);
       return { ok: true, value };
@@ -387,12 +394,29 @@ export class ToolPipeline {
 
 const ABORTED = Symbol('aborted');
 
-// 缺省 run 实现：validate + execute（M1-11 Tool 协议允许仅暴露 validate/execute）
-async function defaultRun(args: unknown, ctx: ToolExecutionContext): Promise<unknown> {
-  // 取不到 tool 引用 — 由 pipeline 调用方注入；这里占位仅做语义占位
-  void args;
-  void ctx;
-  return undefined;
+/**
+ * 缺省 run 实现：走 validate + execute 协议（M1-11 Tool 协议允许仅暴露 validate/execute）。
+ *   修前 defaultRun 是空函数（注释"占位仅做语义占位"），导致所有只实现 execute 的
+ *   工具的 execute 永远不被调，ctx.requestPermission 永远不被 await。
+ *   §human-input：ask_user 因此无法真挂起等 UI 答案。
+ *
+ *   修后用 ToolExecutionContext 上挂的 tool 引用（pipeline.executeTool 在 line 196
+ *   已知 tool —— 见 line 197 'input.tool.run ?? defaultRun'）走 runTool 等价逻辑。
+ *   但 defaultRun 签名是 (args, ctx)，拿不到 tool 本身 —— 改用 ctx 上的 `__tool`
+ *   隐藏字段（pipeline 在 input.ctx 注入）；或更直接：把 defaultRun 改成 take tool。
+ *   选了更直接的方案：executeTool 传 tool 引用进 ctx。
+ */
+async function defaultRun(
+  args: unknown,
+  ctx: ToolExecutionContext & { __tool?: Tool },
+): Promise<unknown> {
+  const tool = ctx.__tool;
+  if (!tool) {
+    throw new Error('defaultRun: no tool reference in ctx (pipeline bug)');
+  }
+  const v = tool.validate(args);
+  if (!v.ok) return v;
+  return tool.execute(v.value, ctx as ToolExecutionContext);
 }
 
 async function abortAfter(signal: AbortSignal): Promise<typeof ABORTED> {

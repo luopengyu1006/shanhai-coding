@@ -73,6 +73,7 @@ export type OrchestratorState =
   | 'tool_execute'
   | 'guard_check'
   | 'await_permission'
+  | 'awaiting_user'
   | 'retry_backoff'
   | 'self_heal'
   | 'run_end'
@@ -98,6 +99,9 @@ export interface StartInput {
   //   （与 memory.ts MemoryScope 注释对齐 —— 见 SPEC §7.1 / memory.ts:1564）
   reflectProjectKey?: string;
   reflectUserId?: string;
+  // §human-input：resumeHuman() 注入；携带上一轮 run 截至挂起前的 messageLog。
+  //   runLoop 看到此字段时跳过 seedMessageLog，直接续跑（§types/human-input.ts）。
+  _resumeMessageLog?: ReadonlyArray<import('./llm.ts').LlmMessage>;
 }
 
 export interface RunHandle {

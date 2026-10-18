@@ -1151,7 +1151,8 @@ describe('Orchestrator cacheControl (J-4 / ADR-0033 L2.7)', () => {
         snapshot: makeNoopSnapshot(),
         chat: (req) => {
           const r = req as { cacheControl?: { cacheKey?: string } };
-          captured.push({ cacheKey: r.cacheControl?.cacheKey });
+          const v = r.cacheControl?.cacheKey;
+          captured.push(v === undefined ? {} : { cacheKey: v });
           return p.chatStream(req as never);
         },
         now: () => '2026-10-18T10:00:00.000Z',

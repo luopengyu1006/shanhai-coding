@@ -119,6 +119,365 @@
   box-shadow: 0 6px 20px rgba(226, 59, 43, 0.5);
 }
 
+/* ============================================================================
+ * ask-user dialog — §human-input 烛照篇
+ *   触发：orchestrator 推 question.asked 事件 → renderer 弹此卡让用户答。
+ *   风格：与 permission-dialog 同型（中央卡片 + 楣头 + 行动按钮 + 烛瞳辉光），
+ *   但用「青铜」次主色（tokens.css 已定义：--zh-bronze / --zh-bronze-glow），
+ *   与 permission 的朱砂红配成对：
+ *     - permission 朱砂 = "危险操作 · 待你授权"
+ *     - ask-user  青铜 = "模型请你定夺 · 待你回答"
+ *   修前曾用一组项目 tokens.css 外的蓝 #2c3e63/#d8e6ff，硬塞破坏色彩系统，
+ *   现全部替换为 --zh-bronze* 与 --zh-ink* token，并补 ::after 烛瞳辉光。
+ * ========================================================================== */
+.ask-user-dialog {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.78);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: var(--zh-z-dialog);
+  animation: zh-overlay-in 220ms var(--zh-ease);
+  padding: 20px;
+  overflow-y: auto;
+}
+
+.ask-user-card {
+  position: relative;
+  background: var(--zh-bg-elevated);
+  border: 1px solid var(--zh-ink-dim);
+  border-radius: 10px;
+  padding: 28px;
+  min-width: 480px;
+  max-width: 640px;
+  width: 100%;
+  box-shadow:
+    var(--zh-shadow-3),
+    inset 0 1px 0 var(--zh-bronze-soft);
+  animation: zh-dialog-in 280ms var(--zh-ease);
+}
+
+/* 顶部铜金亮线（古器口沿）——与 permission 同型，仅铜金而非朱砂 */
+.ask-user-card::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 12px;
+  right: 12px;
+  height: 1px;
+  background: linear-gradient(
+    90deg,
+    transparent,
+    var(--zh-bronze) 20%,
+    var(--zh-bronze-strong) 50%,
+    var(--zh-bronze) 80%,
+    transparent
+  );
+  opacity: 0.8;
+}
+
+/* 中央烛瞳辉光（青铜面）——permission 用朱砂，本卡用青铜 */
+.ask-user-card::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: -40px;
+  width: 320px;
+  height: 80px;
+  transform: translateX(-50%);
+  background: radial-gradient(
+    ellipse 50% 100% at 50% 100%,
+    var(--zh-bronze-glow),
+    transparent 70%
+  );
+  pointer-events: none;
+}
+
+.ask-user-card-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 14px;
+  margin-bottom: 18px;
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--zh-ink-dim);
+}
+
+/* 印章：青铜面，深底文字（与 permission 朱砂印章同型） */
+.ask-user-seal {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 42px;
+  height: 42px;
+  border-radius: 6px;
+  font-family: var(--zh-font-serif);
+  font-size: 22px;
+  background: linear-gradient(180deg, var(--zh-bronze-strong), var(--zh-bronze));
+  color: var(--zh-bg);
+  border: 1px solid var(--zh-bronze-deep);
+  box-shadow:
+    0 2px 6px rgba(0, 0, 0, 0.4),
+    inset 0 1px 0 rgba(255, 240, 210, 0.35);
+  flex-shrink: 0;
+  text-shadow: 0 1px 0 rgba(255, 240, 210, 0.2);
+}
+
+.ask-user-head-text {
+  flex: 1;
+  min-width: 0;
+}
+
+.ask-user-card-title {
+  font-family: var(--zh-font-serif);
+  font-size: 17px;
+  font-weight: 500;
+  margin: 0 0 4px 0;
+  color: var(--zh-bronze-strong);
+  letter-spacing: 0.18em;
+  text-shadow: 0 0 10px var(--zh-bronze-glow);
+}
+
+.ask-user-card-sub {
+  font-size: 13px;
+  color: var(--zh-ink-soft);
+  font-family: var(--zh-font-body);
+  margin: 0;
+  letter-spacing: 0.02em;
+}
+
+.ask-user-questions {
+  list-style: none;
+  padding: 0;
+  margin: 0 0 18px 0;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  max-height: 60vh;
+  overflow-y: auto;
+}
+
+.ask-user-question {
+  background: rgba(255, 240, 210, 0.02);
+  border: 1px solid var(--zh-ink-dim);
+  border-radius: 6px;
+  padding: 12px 14px;
+}
+
+.ask-user-question fieldset {
+  border: none;
+  margin: 0;
+  padding: 0;
+}
+
+.ask-user-question-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+  padding: 0;
+  font-family: var(--zh-font-serif);
+  font-size: 14px;
+  color: var(--zh-ink);
+  flex-wrap: wrap;
+}
+
+/* question.header 标签：青铜 section pill（与项目 session list 等其他 section tag 同系） */
+.ask-user-question-header-text {
+  font-weight: 600;
+  letter-spacing: 0.05em;
+  background: var(--zh-bronze-soft);
+  padding: 2px 8px;
+  border-radius: 3px;
+  border: 1px solid var(--zh-bronze-soft);
+  color: var(--zh-bronze-strong);
+}
+
+.ask-user-question-prompt {
+  flex: 1;
+  min-width: 0;
+  color: var(--zh-ink-soft);
+  font-family: var(--zh-font-body);
+  font-weight: 400;
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.ask-user-question-hint {
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 3px;
+  background: rgba(176, 138, 85, 0.1);
+  color: var(--zh-ink-mute);
+  font-family: var(--zh-font-serif);
+  letter-spacing: 0.05em;
+  border: 1px solid var(--zh-ink-faint);
+}
+
+.ask-user-options {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ask-user-option {
+  margin: 0;
+}
+
+.ask-user-option-label {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--zh-ink-dim);
+  border-radius: 4px;
+  cursor: pointer;
+  transition: background 120ms ease, border-color 120ms ease;
+}
+
+.ask-user-option-label:hover {
+  background: var(--zh-bronze-soft);
+  border-color: var(--zh-bronze);
+}
+
+.ask-user-option-label.checked {
+  background: var(--zh-bronze-soft);
+  border-color: var(--zh-bronze);
+  box-shadow: inset 0 1px 0 rgba(232, 192, 122, 0.2);
+}
+
+.ask-user-option-label input[type="radio"],
+.ask-user-option-label input[type="checkbox"] {
+  margin: 0;
+  cursor: pointer;
+  flex-shrink: 0;
+  accent-color: var(--zh-bronze);
+}
+
+.ask-user-option-glyph {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  font-size: 13px;
+  color: var(--zh-bronze-strong);
+  flex-shrink: 0;
+}
+
+.ask-user-option-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.ask-user-option-label-text {
+  font-size: 13px;
+  color: var(--zh-ink);
+  font-weight: 500;
+}
+
+.ask-user-option-desc {
+  font-size: 12px;
+  color: var(--zh-ink-soft);
+  line-height: 1.4;
+}
+
+.ask-user-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  padding-top: 14px;
+  border-top: 1px solid var(--zh-ink-dim);
+}
+
+.ask-user-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 16px;
+  border: 1px solid var(--zh-ink-dim);
+  border-radius: 4px;
+  background: var(--zh-bg-elevated);
+  cursor: pointer;
+  font-family: var(--zh-font-serif);
+  font-size: 13px;
+  color: var(--zh-ink);
+  letter-spacing: 0.1em;
+  transition: background 120ms ease, border-color 120ms ease, opacity 120ms ease, box-shadow 120ms ease;
+}
+
+.ask-user-action:hover:not(:disabled) {
+  background: var(--zh-bg-overlay);
+  border-color: var(--zh-ink-mute);
+}
+
+.ask-user-action:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.ask-user-action--cancel {
+  color: var(--zh-ink-mute);
+}
+
+/* 提交按钮：青铜印章亮面（与 permission primary 同型，仅朱砂 → 青铜） */
+.ask-user-action--submit {
+  background: linear-gradient(180deg, var(--zh-bronze-strong), var(--zh-bronze));
+  border-color: var(--zh-bronze-deep);
+  color: var(--zh-bg);
+  box-shadow:
+    0 4px 14px var(--zh-bronze-glow),
+    inset 0 1px 0 rgba(255, 240, 210, 0.3);
+}
+
+.ask-user-action--submit:hover:not(:disabled) {
+  background: linear-gradient(180deg, #e8c07a, var(--zh-bronze-strong));
+  box-shadow:
+    0 6px 20px var(--zh-bronze-glow),
+    inset 0 1px 0 rgba(255, 240, 210, 0.4);
+}
+
+.ask-user-action--submit:disabled {
+  background: var(--zh-bg-overlay);
+  color: var(--zh-ink-mute);
+  border-color: var(--zh-ink-dim);
+  box-shadow: none;
+}
+
+.ask-user-action-glyph {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.ask-user-action-text {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+}
+
+.ask-user-action-short {
+  font-size: 10px;
+  color: var(--zh-ink-mute);
+  font-family: var(--zh-font-body);
+  font-weight: 400;
+}
+
+.ask-user-action-full {
+  font-weight: 500;
+}
+
 /* privacy consent dialog（与 permission 同型；朱砂色更强） */
 .privacy-consent-dialog {
   position: fixed;

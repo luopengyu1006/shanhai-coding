@@ -47,6 +47,14 @@ export interface ShanhaiActions {
     deleteAll?: boolean;
     includeArchived?: boolean;
   }): Promise<number>;
+  // §human-input：ask_user 卡片回调。caller (AppPropsBootstrap) 把这俩注入
+  //   AppProps.onAnswerQuestion / onCancelQuestion → main.tsx 传给 AskUserDialog。
+  onAnswerQuestion(input: {
+    sessionId: string;
+    requestId: string;
+    answers: Record<string, string>;
+  }): Promise<void>;
+  onCancelQuestion(input: { sessionId: string; runId: string }): Promise<void>;
   hasApi: boolean;
 }
 
@@ -498,6 +506,63 @@ export function useShanhaiActions(
     void api.invoke('shanhai.session.interrupt', { sessionId: sid }, cryptoRandomId());
   }, [api, store]);
 
+  // §human-input：ask_user 卡片提交后调 IPC 'shanhai.question.answer'；
+  //   成功（或后端返 E_NOT_FOUND / cancel 已 settle）后清空本地 pendingQuestion。
+  //   失败 → 不清，等 runtime 重试或用户再次点提交（避免出现「已提交但 UI 仍弹卡」不一致）。
+  const onAnswerQuestion = useCallback(
+    async (input: {
+      sessionId: string;
+      requestId: string;
+      answers: Record<string, string>;
+    }): Promise<void> => {
+      if (!api) return;
+      try {
+        const env = await api.invoke(
+          'shanhai.question.answer',
+          input as never,
+          cryptoRandomId(),
+        ) as { ok: boolean; result?: { accepted: boolean }; error?: { code: string; userMessage: string } };
+        if (env.ok) {
+          // 成功：让 store 清挂起；UI AskUserDialog 隐藏
+          store?.dispatch({ type: 'pendingQuestion/clear' });
+        } else {
+          // 失败：写 stderr；保持挂起（用户可重试或点取消）
+          // eslint-disable-next-line no-console
+          console.warn(
+            `[shanhai] question.answer rejected: ${env.error?.userMessage ?? env.error?.code ?? 'unknown'}`,
+          );
+        }
+      } catch (e) {
+        // eslint-disable-next-line no-console
+        console.warn('[shanhai] question.answer failed:', e);
+      }
+    },
+    [api, store],
+  );
+
+  // §human-input：ask_user 卡片取消 = 中断当前 run；orchestrator.humanInputBridge
+  //   收到 abortRun 信号后 cancel 对应 request，forwardRequestPermission 的 wait
+  //   Promise resolve 为 { ok:false, cancelled:true } → runLoop 跳出 + 不写 run.completed。
+  //   同步清本地 pendingQuestion 避免「已中断但 UI 仍弹卡」状态。
+  const onCancelQuestion = useCallback(
+    async (input: { sessionId: string; runId: string }): Promise<void> => {
+      if (!api) return;
+      try {
+        await api.invoke(
+          'shanhai.session.interrupt',
+          input as never,
+          cryptoRandomId(),
+        );
+      } catch {
+        /* 容忍网络错误——abortRun 本地也调一次更稳妥 */
+      }
+      // 调 abortRun 通过 IPC（已在 onInterrupt 走同样路径），
+      //   顺便清 UI 挂起避免残留。
+      store?.dispatch({ type: 'pendingQuestion/clear' });
+    },
+    [api, store],
+  );
+
   const onCreateSession = useCallback(async (): Promise<void> => {
     // docs/PLAN-multi-session-parallel P2：「+ 新建」只清 UI，不退订、不释放 pool。
     //   真正的 shanhai.session.create 由 ensureActiveSession（onSend 路径）首次触发；
@@ -694,6 +759,9 @@ export function useShanhaiActions(
       onSelectSession,
       bootstrapSessionList,
       deleteSessions,
+      // §human-input：ask_user 卡片回调；AppPropsBootstrap 注入到 AppProps。
+      onAnswerQuestion,
+      onCancelQuestion,
       hasApi: api !== null,
     }),
     [
@@ -704,6 +772,8 @@ export function useShanhaiActions(
       onSelectSession,
       bootstrapSessionList,
       deleteSessions,
+      onAnswerQuestion,
+      onCancelQuestion,
     ],
   );
 }

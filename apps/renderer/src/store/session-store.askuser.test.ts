@@ -1,0 +1,90 @@
+// §human-input end-to-end path：模拟 kernel emit question.asked event
+//   → 走 session-store reducer → AppPropsBootstrap 投影 → AskUserDialog 渲染。
+//   用于排查「run 停了但弹窗没出来」的实际断点。
+
+import { asRunId, asSessionId } from '@shanhai/contracts';
+import { describe, expect, it } from 'vitest';
+import { initialSessionState, sessionReducer } from './session-store.ts';
+
+const SID = asSessionId('s-1');
+const RID = asRunId('r-1');
+
+function dispatchQuestionAsked(state = initialSessionState) {
+  return sessionReducer(
+    { ...state, activeSessionId: SID, busy: true },
+    {
+      type: 'event',
+      sessionId: SID,
+      event: {
+        kind: 'question.asked',
+        runId: RID,
+        requestId: 'req-test',
+        questions: [
+          {
+            question: 'pick one',
+            header: 'Logger',
+            options: [
+              { label: 'pino', description: 'fast' },
+              { label: 'winston', description: 'flexible' },
+            ],
+            multiSelect: false,
+          },
+        ],
+      },
+    },
+  );
+}
+
+describe('e2e ask_user path', () => {
+  it('question.asked → pendingQuestion 写入 + busy=false', () => {
+    const s = dispatchQuestionAsked();
+    expect(s.pendingQuestion).not.toBeNull();
+    expect(s.pendingQuestion?.requestId).toBe('req-test');
+    expect(s.busy).toBe(false);
+  });
+
+  it('pendingQuestion 投影给 AppProps 的逻辑（与 AppPropsBootstrap 一致）', () => {
+    const s = dispatchQuestionAsked();
+    // 模拟 [AppPropsBootstrap.tsx:672-682] 的投影代码
+    const activeId = s.activeSessionId;
+    const projectedPending =
+      s.pendingQuestion !== null && activeId !== null
+        ? {
+            requestId: s.pendingQuestion.requestId,
+            runId: s.pendingQuestion.runId,
+            questions: s.pendingQuestion.questions,
+          }
+        : null;
+    expect(projectedPending).not.toBeNull();
+    expect(projectedPending?.requestId).toBe('req-test');
+  });
+
+  it('activeSessionId 为 null 时不投影（多 session 隔离）', () => {
+    const s = sessionReducer(
+      initialSessionState, // activeSessionId: null
+      {
+        type: 'event',
+        sessionId: SID,
+        event: {
+          kind: 'question.asked',
+          runId: RID,
+          requestId: 'req-test',
+          questions: [],
+        },
+      },
+    );
+    // reducer 仍会写 pendingQuestion
+    expect(s.pendingQuestion).not.toBeNull();
+    // 但 AppPropsBootstrap 不会投影
+    const activeId = s.activeSessionId;
+    const projected = s.pendingQuestion !== null && activeId !== null ? s.pendingQuestion : null;
+    expect(projected).toBeNull();
+  });
+
+  it('user answers → pendingQuestion/clear 清空（重置成初值）', () => {
+    const a = dispatchQuestionAsked();
+    const b = sessionReducer(a, { type: 'pendingQuestion/clear' });
+    expect(b.pendingQuestion).toBeNull();
+    expect(b.busy).toBe(false);
+  });
+});

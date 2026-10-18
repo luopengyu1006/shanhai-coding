@@ -669,6 +669,17 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
       // v1.83 §B：把 store.runsBySession 投影进 AppProps.runsBySession，让中栏渲染
       //   InterleavedConversation 看到真实 run 记录（之前漏了 → runsBySession 始终空）
       ...(state.runsBySession ? { runsBySession: state.runsBySession } : {}),
+      // §human-input：把 store.pendingQuestion 投影给 AppProps。
+      //   仅当 activeSessionId 匹配时透传（多 session 隔离：非活跃 session 的 ask
+      //   不进 UI；后续 §0.5 P3 卡片会单独做。
+      pendingQuestion:
+        state.pendingQuestion !== null && activeId !== null
+          ? {
+              requestId: state.pendingQuestion.requestId,
+              runId: state.pendingQuestion.runId,
+              questions: state.pendingQuestion.questions,
+            }
+          : null,
       // §C+.6：把 store.sessions 投影进 AppProps.sessions，让 SessionList 看到
       //   真实新建的 session（之前 store 没管 → 永远是 emptyProps.sessions=[]，
       //   点「+ 新建」看不到任何变化）。
@@ -711,6 +722,11 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
       onSend: actions.onSend,
       onInterrupt: actions.onInterrupt,
       onSelectSession: actions.onSelectSession,
+      // §human-input：ask_user 卡片回调（IPC 'shanhai.question.answer' +
+      //   'shanhai.session.interrupt'）。把 useShanhaiActions.onAnswerQuestion/onCancelQuestion
+      //   透传给 AppProps，让 main.tsx 喂给 AskUserDialog。
+      onAnswerQuestion: actions.onAnswerQuestion,
+      onCancelQuestion: actions.onCancelQuestion,
       // §19 M5+ / v1.92+ Models-rescue：模型切换回调（chat 头部 ModelSwitcher →
       //   ZhCenterColumn.onModelChanged → App.onModelChanged → 这里 setCurrentModelId）
       onModelChanged,

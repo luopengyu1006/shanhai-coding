@@ -546,6 +546,7 @@ export class IpcRouter {
       case 'shanhai.session.list':
       case 'shanhai.permission.decide':
       case 'shanhai.question.answer':
+        return this.handleQuestionAnswer(envObj);
       case 'shanhai.config.get':
       case 'shanhai.config.set':
       case 'shanhai.memory.list':
@@ -1308,6 +1309,95 @@ export class IpcRouter {
       }
     }
     return { abortedCount: aborted, activeRunIds: ids };
+  }
+
+  // §human-input：renderer 端 ask_user 卡片提交后调本 channel 把答案投回 runtime。
+  //   流程：
+  //     1) orchestrator.humanInputBridge.submit({requestId, answers}) —— 解除 wait Promise
+  //     2) orchestrator.resumeHuman({sessionId, requestId, answers}) —— 起新一轮 run，
+  //        把 messageLog + answers 作为 pendingToolCallId 的 tool result 拼进去
+  //   runtime 必须在 boot 时把 humanInput + humanInputResumeStore 装到 OrchestratorDeps。
+  private handleQuestionAnswer(envObj: { params?: unknown }): unknown {
+    const p = (envObj.params && typeof envObj.params === 'object' ? envObj.params : {}) as {
+      sessionId?: unknown;
+      requestId?: unknown;
+      answers?: unknown;
+    };
+    if (typeof p.sessionId !== 'string' || p.sessionId.length === 0) {
+      return {
+        ok: false,
+        error: makeError('E_BAD_REQUEST', 'question.answer: sessionId required', false),
+      };
+    }
+    if (typeof p.requestId !== 'string' || p.requestId.length === 0) {
+      return {
+        ok: false,
+        error: makeError('E_BAD_REQUEST', 'question.answer: requestId required', false),
+      };
+    }
+    if (!p.answers || typeof p.answers !== 'object') {
+      return {
+        ok: false,
+        error: makeError('E_BAD_REQUEST', 'question.answer: answers (object) required', false),
+      };
+    }
+    // runtime 必须有 orchestrator 且 orchestrator 实现了 resumeHuman；缺能力 → E_NOT_READY
+    const orchestrator = (
+      this.runtime as unknown as {
+        orchestrator?: {
+          resumeHuman?: (input: {
+            sessionId: import('@shanhai/contracts').SessionId;
+            requestId: import('@shanhai/contracts').HumanInputRequestId;
+            answers: Record<string, string>;
+          }) => Promise<unknown>;
+        };
+      }
+    )?.orchestrator;
+    if (!orchestrator || typeof orchestrator.resumeHuman !== 'function') {
+      return {
+        ok: false,
+        error: makeError(
+          'E_NOT_READY',
+          'question.answer: orchestrator.resumeHuman not available (humanInput bridge 未注入)',
+          false,
+        ),
+      };
+    }
+    try {
+      const handle = (orchestrator.resumeHuman as (i: unknown) => Promise<unknown>)({
+        sessionId: p.sessionId,
+        requestId: p.requestId,
+        answers: p.answers as Record<string, string>,
+      });
+      // 不阻塞 IPC 返回；renderer 端通过订阅 run.completed（status=completed/failed）拿到结果
+      handle.catch((e: unknown) => {
+        // eslint-disable-next-line no-console
+        console.warn('[ipc] resumeHuman failed:', e);
+      });
+      return {
+        ok: true,
+        result: { accepted: true },
+      };
+    } catch (e) {
+      // resumeHuman 在 submit 失败（找不到 requestId）时返 null；
+      //   真正抛错一般是 E_NOT_READY（humanInput 未装配）。两种都翻译成对应退出码。
+      const err = e as Error & { name?: string };
+      const msg = err?.message ?? String(e);
+      if (msg.includes('no resume payload')) {
+        return {
+          ok: false,
+          error: makeError(
+            'E_NOT_FOUND',
+            `question.answer: 找不到挂起记录（${msg}）`,
+            false,
+          ),
+        };
+      }
+      return {
+        ok: false,
+        error: makeError('E_INTERNAL', `question.answer failed: ${msg}`, false),
+      };
+    }
   }
 
   async dispose(): Promise<void> {

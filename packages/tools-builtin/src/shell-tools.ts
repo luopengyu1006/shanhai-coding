@@ -516,7 +516,16 @@ export const askUserTool: Tool<AskUserInput, AskUserOutput> = {
     return ok({ questions: i['questions'] as AskUserInput['questions'] });
   },
   async execute(input, ctx): Promise<Result<AskUserOutput>> {
-    const answers = await ctx.requestPermission({
+    // §human-input：ctx.requestPermission 由 orchestrator 转发到 HumanInputBridge。
+    //   修后 forwardRequestPermission **不真挂起**（避免 executeTools 内 await
+    //   req.wait 让 runLoop 挂起检测失效），改为：
+    //     - 调 humanInput.request() 注册并拿 requestId
+    //     - 设 orchestrator.pendingHumanInput
+    //     - 返回 { suspended:true, requestId } sentinel
+    //   ask_user.execute 看到 sentinel 就正常返 ok，runLoop 在 executeTools 后
+    //   检测到 pendingHumanInput → 走 handleAwaitingUserExit 退出循环 + emit
+    //   question.asked → 渲染弹窗。答案等待发生在 runLoop 退出后，由 resumeHuman() 接管。
+    const r = (await ctx.requestPermission({
       tool: 'ask_user',
       tier: 'read',
       args: input,
@@ -524,11 +533,51 @@ export const askUserTool: Tool<AskUserInput, AskUserOutput> = {
       argsDigest: '',
       riskFactors: [],
       explanation: '',
-    });
-    return ok({
-      answers: (answers as unknown as { answers?: Record<string, string> }).answers ?? {},
-      meta: emptyMeta(),
-    });
+    })) as {
+      effect?: string;
+      suspended?: boolean;
+      requestId?: string;
+      answers?: Record<string, string>;
+      timeout?: boolean;
+      cancelled?: boolean;
+    };
+
+    if (r.suspended === true) {
+      // §human-input：正常路径。runLoop 即将走 handleAwaitingUserExit 退出；
+      //   tool result 实际由 resumeHuman() 注入 messageLog（避免我们在这里 push 后
+      //   runLoop 又把 messageLog 当作挂起前状态存进 resume store 引起重复）。
+      //   返 ok({}) 让本 tool_call 在 executeTools 流程中被记为「成功」，messageLog
+      //   里先放一个空 answers 占位 —— resumeHuman 会替换。
+      return ok({
+        answers: {},
+        meta: { ...emptyMeta(), nextAction: 'ask_user 挂起；等待人类输入' },
+      });
+    }
+    if (r.answers && Object.keys(r.answers).length > 0) {
+      return ok({
+        answers: r.answers,
+        meta: emptyMeta(),
+      });
+    }
+    if (r.timeout === true) {
+      return ok({
+        answers: {},
+        meta: { ...emptyMeta(), nextAction: 'ask_user 超时未收到回答；模型应主动收尾或换策略' },
+      });
+    }
+    if (r.cancelled === true) {
+      return ok({
+        answers: {},
+        meta: { ...emptyMeta(), nextAction: 'ask_user 被取消' },
+      });
+    }
+    // §0.4 fail-loud：未注入 humanInput 桥或 orchestrator 走了 allow 兜底
+    return err(
+      new ToolExecutionError({
+        message:
+          'ask_user 未挂起：runtime 未注入 HumanInputBridge（旧行为是直接返空 answers，§0.4 fail-loud 现已 fail-loud）',
+      }),
+    );
   },
 };
 

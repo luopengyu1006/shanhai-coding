@@ -23,6 +23,10 @@ export type { DashboardProps } from '../components/dashboard/Dashboard.tsx';
 export { Dashboard } from '../components/dashboard/Dashboard.tsx';
 export type { PermissionDialogProps } from '../components/permission/PermissionDialog.tsx';
 export { PermissionDialog } from '../components/permission/PermissionDialog.tsx';
+// §human-input：ask_user 工具挂起时由 orchestrator 推 `question.asked` 事件，
+//   renderer 弹此卡片让用户答 / 取消。
+export type { AskUserDialogProps } from '../components/chat/AskUserDialog.tsx';
+export { AskUserDialog } from '../components/chat/AskUserDialog.tsx';
 export type { SessionListProps } from '../components/session/SessionList.tsx';
 export { SessionList } from '../components/session/SessionList.tsx';
 export type {

@@ -122,6 +122,8 @@ import {
   type ToolPipelineHooks,
   ToolRegistry,
   WorkingMemoryService,
+  InMemoryHumanInputBridge,
+  InMemoryHumanInputResumeStore,
 } from '../index.ts';
 import { renderMemoryBlock } from '../memory/memory-injector.ts';
 import { renderWorkingMemoryForInjection } from '../memory/working-memory-injector.ts';
@@ -521,6 +523,11 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
     minLevel: 'warn',
   });
 
+  // §human-input：构造进程内的人类输入桥（submit/cancel/listPending 内存级）。
+  //   desktop 真接 IPC 推 UI 时可替换为桥接 webContents.send 的实现，本期用内存版即可。
+  const humanInput = new InMemoryHumanInputBridge();
+  const humanInputResumeStore = new InMemoryHumanInputResumeStore();
+
   const orchestrator = new Orchestrator({
     eventStore,
     // OrchestratorDeps.tools 契约是 ReadonlyMap<name, Tool>；
@@ -528,6 +535,10 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
     tools: new Map(toolRegistry.all().map((t) => [t.manifest.name, t] as const)),
     pipeline,
     snapshot: kernelSnapshotPort,
+    // §human-input：注入桥 + resume store；ask_user 真挂起等 UI 提交，
+    //   resumeHuman() 把答案回灌新一轮 run。未注入时 §0.4 fail-loud 记 error 并按 allow 兜底。
+    humanInput,
+    humanInputResumeStore,
     // M5-02.1
     snapshotTiming,
     // M5-19.1
