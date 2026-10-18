@@ -377,6 +377,114 @@ describe('SessionHistoryService — §P2-D-fix appendUserMessage', () => {
   });
 });
 
+// §human-input §cross-restart-recovery：appendUserChoice —— resumeHuman 提交答案成功后
+//   把「用户选项」持久化到 EventStore（role='user_choice'），renderer 重启 / 切 session
+//   时能通过 history.load 拉到并回显「我选了 pnpm」。
+describe('SessionHistoryService — §human-input §cross-restart-recovery appendUserChoice', () => {
+  const RUN = 'r-test' as never;
+
+  it('空 questions 数组 → no-op，不调 append', () => {
+    const { svc, events } = setup();
+    const seq = svc.appendUserChoice(SID_A, [], { '0': 'a' }, RUN, ISO('2026-10-14T10:00:00.000Z'));
+    expect(seq).toBe(0);
+    expect(events.appendedEvents).toHaveLength(0);
+  });
+
+  it('正常 questions + answers → append 一次，role=user_choice，meta 含 questions+answers+selectedLabels', () => {
+    const { svc, events } = setup();
+    const at = ISO('2026-10-14T10:00:00.000Z');
+    const questions = [
+      {
+        question: 'Which logger?',
+        header: 'Logger',
+        options: [
+          { label: 'pino', description: 'fast JSON' },
+          { label: 'winston', description: 'configurable' },
+        ],
+        multiSelect: false,
+      },
+    ];
+    // §Contract：answers 的 key 是数字字符串（'0', '1'...）—— AskUserDialog handleSubmit
+    //   用 answers[String(i)] = ... 写入；appendUserChoice 也按 String(i) 读。
+    const seq = svc.appendUserChoice(SID_A, questions, { '0': 'pino' }, RUN, at);
+    expect(seq).toBe(1);
+    expect(events.appendedEvents).toHaveLength(1);
+
+    const call = events.appendedEvents[0]!;
+    expect(call.sessionId).toBe(SID_A);
+    const ev = call.event as {
+      type: string;
+      runId: unknown;
+      message: {
+        id: string;
+        role: string;
+        parts: Array<{ type: string; text: string }>;
+        tokens: number;
+        createdAt: string;
+        meta?: { userChoice?: { questions: unknown[]; answers: Array<{ selectedLabels: string[]; questionIndex: number; header: string }>; runId: unknown } };
+      };
+      at: string;
+    };
+    expect(ev.type).toBe('message.appended');
+    expect(ev.runId).toBe(RUN);
+    expect(ev.message.role).toBe('user_choice');
+    expect(ev.message.tokens).toBe(0); // 不喂 LLM，不计入 context window
+    expect(ev.message.createdAt).toBe(at);
+    // parts[0].text 是 selected labels 串起来（可读 fallback）
+    expect(ev.message.parts[0]?.text).toBe('pino');
+    // meta.userChoice 结构化数据
+    expect(ev.message.meta?.userChoice?.questions).toHaveLength(1);
+    expect(ev.message.meta?.userChoice?.answers).toHaveLength(1);
+    expect(ev.message.meta?.userChoice?.answers[0]?.selectedLabels).toEqual(['pino']);
+    expect(ev.message.meta?.userChoice?.runId).toBe(RUN);
+    // message.id 是字符串（UUIDv7）
+    expect(typeof ev.message.id).toBe('string');
+    expect(ev.message.id.length).toBeGreaterThan(0);
+  });
+
+  it('multiSelect: 多选项用逗号分隔，能正确拆分成 selectedLabels 数组', () => {
+    const { svc, events } = setup();
+    const at = ISO('2026-10-14T10:00:00.000Z');
+    const questions = [
+      {
+        question: '选哪些能力？',
+        header: '能力',
+        options: [
+          { label: 'A', description: 'a' },
+          { label: 'B', description: 'b' },
+          { label: 'C', description: 'c' },
+        ],
+        multiSelect: true,
+      },
+    ];
+    svc.appendUserChoice(SID_A, questions, { '0': 'A, B,C' }, RUN, at);
+    const ev = events.appendedEvents[0]!.event as {
+      message: {
+        parts: Array<{ text: string }>;
+        meta?: { userChoice?: { answers: Array<{ selectedLabels: string[] }> } };
+      };
+    };
+    // parts[0].text 是 answers.join(', ') 原文（保留用户原始输入的空格）
+    expect(ev.message.parts[0]?.text).toBe('A, B,C');
+    // meta.answers[0].selectedLabels 是 trimmed+过滤后的数组（renderer 重渲染用）
+    expect(ev.message.meta?.userChoice?.answers[0]?.selectedLabels).toEqual(['A', 'B', 'C']);
+  });
+
+  it('append 抛错（events 缺 append 方法）→ 兜底返 0 不阻塞 resumeHuman', () => {
+    const { svc } = setup();
+    // 替换 events 为无 append 方法的 stub
+    (svc as unknown as { events: unknown }).events = {};
+    const seq = svc.appendUserChoice(
+      SID_A,
+      [{ question: 'q', header: 'h', options: [], multiSelect: false }],
+      { '0': 'a' },
+      RUN,
+      ISO('2026-10-14T10:00:00.000Z'),
+    );
+    expect(seq).toBe(0);
+  });
+});
+
 // ─── §P2-D — 删除会话（events + sessions 两表） ───────────────────────
 
 describe('SessionHistoryService — §P2-D deleteSessions', () => {

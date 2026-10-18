@@ -6,6 +6,9 @@ export * from './cost/global-cost-cap.ts';
 export * from './memory/index.ts';
 export * from './orchestrator/human-input-bridge.ts';
 export * from './orchestrator/human-input-resume-store.ts';
+// §human-input §cross-restart-recovery：SQLite-backed bridge 实现（production 用）。
+//   InMemory 版保留在 human-input-bridge.ts 给单测用；runtime 装配走 SQLite 版。
+export * from './orchestrator/sqlite-human-input-bridge.ts';
 export * from './orchestrator/orchestrator.ts';
 export * from './orchestrator/reflect-coordinator.ts';
 export * from './prompt/project-knowledge-loader.ts';

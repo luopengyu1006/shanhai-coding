@@ -93,6 +93,9 @@ export type { RouterSink };
 
 export interface RouterOptions {
   runtime: import('../runtime/runtime-bootstrap.ts').RuntimeHandle;
+  // §human-input §cross-restart-recovery：可选 humanInput 句柄。
+  //   注入后 shanhai.humanInput.* channel 可用（不注入返 E_NOT_READY，向后兼容）。
+  humanInput?: import('@shanhai/kernel').SQLiteHumanInputBridge;
   // §19 M5-08 / ADR-0042 Step 1：可选 pool。注入后多 session 并行入口可用
   //   （不注入时 router 仍按旧 runtime 行为；向后兼容）。
   pool?: RuntimePool;
@@ -201,6 +204,10 @@ export class IpcRouter {
   private budgetLastFlushAt = 0;
   private budgetLastRatio = 0;
 
+  // §human-input §cross-restart-recovery：可选 SQLite-backed 人类输入桥。
+  //   注入后 shanhai.humanInput.* channel 路由可用（listPending 等）。
+  private readonly humanInput: import('@shanhai/kernel').SQLiteHumanInputBridge | undefined;
+
   // §19 M5-08：可选 pool（多 session 并行）。注入后 router 路由分发可用
   private readonly pool: RuntimePool | undefined;
 
@@ -251,6 +258,8 @@ export class IpcRouter {
     this.history = opts.history;
     this.usage = opts.usage;
     this.globalCostCap = opts.globalCostCap;
+    // §human-input §cross-restart-recovery
+    this.humanInput = opts.humanInput;
     // §19 M5-17 / ADR-0051
     this.traceRepository = opts.traceRepository;
     // §19 M4-09 / ADR-0052
@@ -468,6 +477,10 @@ export class IpcRouter {
       // §P2-C — 重启恢复 / 切到历史 session 时的按需加载：拉 events + meta
       case 'shanhai.session.history.load':
         return this.handleSessionHistoryLoad(envObj);
+      // §human-input §cross-restart-recovery — 写「用户选项」message。
+      //   kernel resumeHuman 提交答案成功后调本通道。
+      case 'shanhai.session.history.appendUserChoice':
+        return this.handleSessionHistoryAppendUserChoice(envObj);
       // §P2-D — 删除（单条 / 批量 / 全清）
       case 'shanhai.session.delete':
         return this.handleSessionDelete(envObj);
@@ -551,6 +564,10 @@ export class IpcRouter {
       //   替代 `shanhai.session.interrupt` —— 不 abort 整个 run，只清挂起。
       case 'shanhai.question.cancel':
         return this.handleQuestionCancel(envObj);
+      // §human-input §cross-restart-recovery：renderer 启动 / 切 session 时调
+      //   本通道拉所有仍挂起的 ask_user（desktop 重启后立即弹卡）。
+      case 'shanhai.humanInput.listPending':
+        return this.handleHumanInputListPending(envObj);
       case 'shanhai.config.get':
       case 'shanhai.config.set':
       case 'shanhai.memory.list':
@@ -1455,6 +1472,40 @@ export class IpcRouter {
     }
   }
 
+  // §human-input §cross-restart-recovery：renderer 启动 / 切 session 时调本通道
+  //   拉所有仍挂起的 ask_user。返回的 pending 直接进 store.pendingQuestionsBySession。
+  //   - sessionId 可选（不传 = 跨 session 全部；传 = 仅该 session）
+  //   - 返回的 record 含 requestId / sessionId / runId / questions / createdAt —— 足够 UI
+  //     弹 AskUserDialog。
+  private handleHumanInputListPending(envObj: { params?: unknown }): unknown {
+    if (!this.humanInput) {
+      return {
+        ok: false,
+        error: makeError('E_NOT_READY', 'humanInput bridge not bound', false),
+      };
+    }
+    const p = (envObj.params && typeof envObj.params === 'object' ? envObj.params : {}) as {
+      sessionId?: unknown;
+    };
+    const sid =
+      typeof p.sessionId === 'string' && p.sessionId.length > 0
+        ? (p.sessionId as import('@shanhai/contracts').SessionId)
+        : undefined;
+    try {
+      const pending = this.humanInput.listPending(sid);
+      return {
+        ok: true,
+        result: { pending: pending.map((p) => ({ ...p })) },
+      };
+    } catch (e) {
+      const msg = (e as Error).message ?? String(e);
+      return {
+        ok: false,
+        error: makeError('E_INTERNAL', `humanInput.listPending failed: ${msg}`, false),
+      };
+    }
+  }
+
   async dispose(): Promise<void> {
     if (this.textFlushTimer) {
       clearTimeout(this.textFlushTimer);
@@ -1698,6 +1749,102 @@ export class IpcRouter {
         error: makeError(
           'E_INTERNAL',
           `session.history.load failed: ${(e as Error)?.message ?? String(e)}`,
+          false,
+        ),
+      };
+    }
+  }
+
+  // §human-input §cross-restart-recovery：写「用户选项」message 到 message 表。
+  //   kernel resumeHuman 提交答案成功后调本通道 —— 让 renderer 重启 / 切 session
+  //   时能通过 history.load 拉到 user_choice message 并在主对话气泡里回显。
+  //
+  //   设计取舍：kernel 端不直连 SQLite（§3.2 DI 保持 desktop 为唯一 main 进程），
+  //   而是通过 IPC 走 main 进程的 history 服务（已注入 runtime）。
+  //   kernel 端 duck-type 调 api.invoke（与现有 question.answer / question.cancel 同型）。
+  private handleSessionHistoryAppendUserChoice(envObj: { params?: unknown }): unknown {
+    if (!this.history) {
+      return {
+        ok: false,
+        error: makeError('E_NOT_READY', 'history not bound', false),
+      };
+    }
+    // §3.2 duck-type：runtime 注入的 history 必须实现 appendUserChoice（kernel 包了）。
+    const history = this.history as unknown as {
+      appendUserChoice?: (
+        sessionId: import('@shanhai/contracts').SessionId,
+        questions: readonly import('@shanhai/contracts').UserQuestion[],
+        answers: Readonly<Record<string, string>>,
+        runId: import('@shanhai/contracts').RunId,
+        at: import('@shanhai/contracts').IsoTimestamp,
+      ) => number;
+    };
+    if (typeof history.appendUserChoice !== 'function') {
+      return {
+        ok: false,
+        error: makeError(
+          'E_NOT_IMPLEMENTED',
+          'session.history.appendUserChoice: runtime 注入的 history service 未实现此方法（kernel 与 desktop 版本不匹配）',
+          false,
+        ),
+      };
+    }
+    const p = (envObj.params && typeof envObj.params === 'object' ? envObj.params : {}) as {
+      sessionId?: unknown;
+      requestId?: unknown;
+      questions?: unknown;
+      answers?: unknown;
+      runId?: unknown;
+    };
+    if (typeof p.sessionId !== 'string' || p.sessionId.length === 0) {
+      return {
+        ok: false,
+        error: makeError('E_BAD_REQUEST', 'session.history.appendUserChoice: sessionId required', false),
+      };
+    }
+    if (typeof p.requestId !== 'string' || p.requestId.length === 0) {
+      return {
+        ok: false,
+        error: makeError('E_BAD_REQUEST', 'session.history.appendUserChoice: requestId required', false),
+      };
+    }
+    if (typeof p.runId !== 'string' || p.runId.length === 0) {
+      return {
+        ok: false,
+        error: makeError('E_BAD_REQUEST', 'session.history.appendUserChoice: runId required', false),
+      };
+    }
+    if (!Array.isArray(p.questions) || p.questions.length === 0) {
+      return {
+        ok: false,
+        error: makeError('E_BAD_REQUEST', 'session.history.appendUserChoice: questions[] required', false),
+      };
+    }
+    if (!p.answers || typeof p.answers !== 'object') {
+      return {
+        ok: false,
+        error: makeError('E_BAD_REQUEST', 'session.history.appendUserChoice: answers (object) required', false),
+      };
+    }
+    try {
+      const seq = history.appendUserChoice(
+        p.sessionId as import('@shanhai/contracts').SessionId,
+        p.questions as readonly import('@shanhai/contracts').UserQuestion[],
+        p.answers as Record<string, string>,
+        p.runId as import('@shanhai/contracts').RunId,
+        new Date().toISOString() as import('@shanhai/contracts').IsoTimestamp,
+      );
+      return {
+        ok: true,
+        result: { appended: true, seq, requestId: p.requestId },
+      };
+    } catch (e) {
+      const msg = (e as Error)?.message ?? String(e);
+      return {
+        ok: false,
+        error: makeError(
+          'E_INTERNAL',
+          `session.history.appendUserChoice failed: ${msg}`,
           false,
         ),
       };

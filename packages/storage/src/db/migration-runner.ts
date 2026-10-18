@@ -5,6 +5,7 @@ import { MIGRATION_003_SESSION_INTERRUPTED_STATUS_SQL } from './migrations/003_s
 import { MIGRATION_004_TRACE_COLUMNS_SQL } from './migrations/004_trace_columns.ts';
 import { MIGRATION_005_SESSION_ACTIVE_SKILL_SQL } from './migrations/005_session_active_skill.ts';
 import { MIGRATION_006_SESSION_ACTIVE_MODEL_ID_SQL } from './migrations/006_session_active_model_id.ts';
+import { MIGRATION_007_HUMAN_INPUT_PENDING_SQL } from './migrations/007_human_input_pending.ts';
 
 export interface Migration {
   version: number;
@@ -36,6 +37,14 @@ export const MIGRATIONS: readonly Migration[] = [
     version: 6,
     description: 'session_active_model_id',
     sql: MIGRATION_006_SESSION_ACTIVE_MODEL_ID_SQL,
+  },
+  // §human-input §multi-session / §cross-restart-recovery：human_input_pending 表
+  //   把 ask_user 真挂起持久化到 SQLite；product 设计：跨重启恢复、多 session 隔离、
+  //   cancel/abort 原子清理。详见 007_human_input_pending.ts 注释。
+  {
+    version: 7,
+    description: 'human_input_pending',
+    sql: MIGRATION_007_HUMAN_INPUT_PENDING_SQL,
   },
 ];
 

@@ -87,14 +87,15 @@ describe('IpcRouter.handleEnvelope (B.1)', () => {
     expect(err.userMessage).toContain('shanhai.config.get');
   });
 
-  it('9 个占位 case 全部命中 E_NOT_IMPLEMENTED', async () => {
+  it('占位 case 全部命中 E_NOT_IMPLEMENTED', async () => {
     const router = makeStubRouter();
-    // shanhai.session.create 在 v1.84+ §C+.6 已实装（依赖 sessionRepo；stub 没注入会
-    //   返 E_NOT_READY 而非 E_NOT_IMPLEMENTED），所以从占位列表里移除。
+    // 已在 v1.96+ 实现 / 移走的 channel：
+    //   - shanhai.session.create（v1.84+ §C+.6 实装，stub 没注入返 E_NOT_READY）
+    //   - shanhai.question.answer（v1.96+ §Bug4 实装，stub 没 orchestrator 返 E_BAD_REQUEST）
+    //   - shanhai.question.cancel（v1.96+ §Bug4 实装）
+    //   - shanhai.humanInput.listPending（v1.96+ §cross-restart-recovery 实装）
+    //   - shanhai.session.history.appendUserChoice（v1.96+ §cross-restart-recovery 实装）
     const placeholders: ReadonlyArray<IpcRequestEnvelope['channel']> = [
-      'shanhai.session.list',
-      'shanhai.permission.decide',
-      'shanhai.question.answer',
       'shanhai.config.get',
       'shanhai.config.set',
       'shanhai.memory.list',

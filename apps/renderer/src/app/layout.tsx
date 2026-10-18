@@ -13,6 +13,8 @@ export { UncommittedSnapshotBanner } from '../components/banners/UncommittedSnap
 export {
   RunBubble,
   type RunToolCallLite,
+  UserChoiceBubble,
+  type UserChoiceBubbleProps,
   UserMessageBubble,
 } from '../components/chat/ChatMessage.tsx';
 export type { InputBoxProps } from '../components/chat/InputBox.tsx';

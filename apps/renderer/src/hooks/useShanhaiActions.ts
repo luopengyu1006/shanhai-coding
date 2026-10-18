@@ -18,7 +18,13 @@
  *   - 本地合成 user/assistant 消息
  *   - 600ms 后模拟一个简短回声，让 dev 能看到完整流程
  */
-import type { AgentEvent, IsoTimestamp, RunId, SessionId } from '@shanhai/contracts';
+import type {
+  AgentEvent,
+  HumanInputPending,
+  IsoTimestamp,
+  RunId,
+  SessionId,
+} from '@shanhai/contracts';
 import { type asMessageId, asRunId, asToolCallId, EMPTY_RUN_USAGE } from '@shanhai/contracts';
 import { useCallback, useMemo, useRef } from 'react';
 import type { ShanhaiApi } from '../ipc/bridge.ts';
@@ -784,6 +790,33 @@ export function useShanhaiActions(
       // eslint-disable-next-line no-console
       console.warn('[shanhai:bootstrap] history.list 失败', e);
     }
+    // §human-input §cross-restart-recovery：list 完 session 后立刻拉一次
+    //   listPending —— 把 SQLite-backed bridge 里仍挂起的 ask_user 推到 UI。
+    //   失败静默（key=v1 IPC backend 未升级时本地 dev 不报错）。
+    try {
+      const env = (await api.invoke(
+        'shanhai.humanInput.listPending',
+        {},
+        cryptoRandomId(),
+      )) as { ok: boolean; result?: { pending?: HumanInputPending[] }; error?: { code: string } };
+      if (env.ok && env.result?.pending && store) {
+        // 把每条 pending 直接 dispatch 到 store.pendingQuestion 全量缓存。
+        for (const p of env.result.pending) {
+          store.dispatch({
+            type: 'event',
+            sessionId: p.sessionId,
+            event: {
+              kind: 'question.asked',
+              runId: p.runId as never,
+              requestId: p.requestId,
+              questions: p.questions as never,
+            },
+          });
+        }
+      }
+    } catch {
+      // §0.1 hard rule 10：dev fallback / 老 backend 不带 listPending 时静默
+    }
     // onSelectSessionRef 由 useMemoRef 在每次 onSelectSession 变时同步 .current；
     //   放 deps 列表里既无意义又会让 lint 持续报（ref 不该进 hook deps）。
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -991,6 +1024,22 @@ async function loadOnePage(
             timestamp: ev.at,
           });
         }
+      } else if (role === 'user_choice') {
+        // §human-input §cross-restart-recovery：user_choice message 不进 runsBySession
+        //   （不是 LLM 看到的 role），而是塞进 messagesBySession 走 StoreMessage 路径，
+        //   meta.userChoice 装结构化问答数据 —— ChatMessage 渲染时识别 role === 'user_choice'
+        //   并用 UserChoiceBubble 渲染。
+        const text = extractMessageText(ev);
+        const ucMeta = extractUserChoiceMeta(ev);
+        if (ucMeta) {
+          userMessages.push({
+            id: `user_choice-hist-${ev.seq}-${sid}`,
+            role: 'user_choice',
+            text,
+            timestamp: ev.at,
+            meta: { userChoice: ucMeta },
+          });
+        }
       } else if (role === 'assistant') {
         // 旧会话没有 run 流（assistant message.appended 落在 ealier §P2-D 之前的代码），
         //   没有对应 runId 的，给一个稳定合成 runId 让 reducer 接受它。
@@ -1094,14 +1143,71 @@ function extractMessageText(ev: HistoryEventLite): string {
     .join('');
 }
 
-function extractMessageRole(ev: HistoryEventLite): 'user' | 'system' | 'assistant' | null {
+function extractMessageRole(
+  ev: HistoryEventLite,
+): 'user' | 'system' | 'assistant' | 'user_choice' | null {
   if (ev.type !== 'message.appended') return null;
   const p = ev.payload as {
     message?: { role?: string };
   } | null;
   const role = p?.message?.role;
-  if (role === 'user' || role === 'system' || role === 'assistant') return role;
+  if (
+    role === 'user' ||
+    role === 'system' ||
+    role === 'assistant' ||
+    // §human-input §cross-restart-recovery：识别 appendUserChoice 写的 meta 标记
+    role === 'user_choice'
+  ) {
+    return role;
+  }
   return null;
+}
+
+// §human-input §cross-restart-recovery：从 message.appended 事件抽 user_choice
+//   结构化问答数据。返回 null 时按非 user_choice 处理（user/system 走原逻辑）。
+function extractUserChoiceMeta(ev: HistoryEventLite): {
+  questions: Array<{
+    question: string;
+    header: string;
+    multiSelect: boolean;
+    options: Array<{ label: string; description: string }>;
+  }>;
+  answers: Array<{
+    questionIndex: number;
+    header: string;
+    question: string;
+    selectedLabels: string[];
+  }>;
+  runId: string;
+} | null {
+  if (ev.type !== 'message.appended') return null;
+  const p = ev.payload as {
+    message?: {
+      role?: string;
+      meta?: { userChoice?: unknown };
+    };
+  } | null;
+  const uc = p?.message?.meta?.userChoice;
+  if (!uc || typeof uc !== 'object') return null;
+  const obj = uc as Record<string, unknown>;
+  const questions = Array.isArray(obj['questions'])
+    ? (obj['questions'] as Array<{
+        question: string;
+        header: string;
+        multiSelect: boolean;
+        options: Array<{ label: string; description: string }>;
+      }>)
+    : [];
+  const answers = Array.isArray(obj['answers'])
+    ? (obj['answers'] as Array<{
+        questionIndex: number;
+        header: string;
+        question: string;
+        selectedLabels: string[];
+      }>)
+    : [];
+  const runId = typeof obj['runId'] === 'string' ? (obj['runId'] as string) : '';
+  return { questions, answers, runId };
 }
 
 // §P2-D-fix：把 assistant 的 message.appended（带 runId）投影成 message.completed AgentEvent。

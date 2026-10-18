@@ -7,7 +7,12 @@ export type RunStatus =
   | 'failed'
   | 'interrupted'
   | 'budget_exceeded'
-  | 'awaiting_user';
+  | 'awaiting_user'
+  // §Bug5 §timeout-cleanup：5min 内 ask_user 没答；orchestrator.handleAskUserTimeout
+  //   触发。语义区别于 'failed'（不是模型报 4xx/5xx，是用户侧超时），也区别于
+  //   'interrupted'（不是 user_request 中断）—— renderer 看到 timeout 把 pendingQuestion
+  //   缓存里对应项清掉。
+  | 'timeout';
 
 export interface RoleUsage {
   tokens: TokenCount;

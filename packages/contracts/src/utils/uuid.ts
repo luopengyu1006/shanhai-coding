@@ -1,4 +1,8 @@
 import { v7 as uuidv7 } from 'uuid';
+// §human-input：brand 类型声明在 types/human-input.ts（单一来源），这里只提供
+//   cast helper 跟其他 asXxx 对齐。与 ids.ts 的纯 brand 不同 —— brand 是 string 类型，
+//   duck-type 模式 cast 即可。
+import type { HumanInputRequestId } from './../types/human-input.ts';
 import type {
   ArtifactId,
   CheckpointId,
@@ -62,6 +66,10 @@ export function asTokenCount(value: number): TokenCount {
 }
 export function asIsoTimestamp(value: string): IsoTimestamp {
   return value as IsoTimestamp;
+}
+// §human-input：bridge 生成 requestId 时的 brand cast helper（与其它 asXxx 同型）。
+export function asHumanInputRequestId(value: string): HumanInputRequestId {
+  return value as HumanInputRequestId;
 }
 
 export function newSessionId(): SessionId {

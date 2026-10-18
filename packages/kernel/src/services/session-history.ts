@@ -285,6 +285,94 @@ export class SessionHistoryService {
   }
 
   /**
+   * §human-input §cross-restart-recovery — 写「用户选项」message 到 message 表。
+   *   * role='user_choice'（非 LLM 看到的 role，仅 UI 回显 + audit）
+   *   * parts[0].text：用户答案拼串（label 形式），如 "pino" / "pino, fastify"
+   *   * meta.userChoice：结构化（questions / answers / selectedLabels）—— renderer
+   *     渲染 UserChoiceBubble 时读这个字段，不渲染 parts[0].text
+   *   * 与 orchestrator resumeHuman 流程配对：submit 答案成功后调本方法，message
+   *     落 SQLite 后由 renderer 启动 / catch-up 时通过 history.load 拉到
+   *
+   *   返回值：message.seq（EventStore.append 的 seq）—— 让 caller 写入 run-level
+   *   事件流做"seq_first/seq_last"关联（本期暂未使用，预留接口）。
+   */
+  appendUserChoice(
+    sessionId: SessionId,
+    questions: readonly import('@shanhai/contracts').HumanInputQuestion[],
+    answers: Readonly<Record<string, string>>,
+    runId: import('@shanhai/contracts').RunId,
+    at: IsoTimestamp,
+  ): number {
+    if (questions.length === 0) return 0;
+    const events = this.events as unknown as {
+      append?: (
+        sid: SessionId,
+        ev: unknown,
+        opts?: { eventId?: unknown; at?: IsoTimestamp },
+      ) => number;
+    };
+    if (typeof events.append !== 'function') return 0;
+    // 拼 parts[0].text：把 selectedLabels 用 ", " 串成可读文本（renderer UserChoiceBubble
+    //   不依赖 parts[0].text；纯 fallback / 文本检索场景用）。
+    const joined = questions
+      .map((q, i) => answers[String(i)] ?? '')
+      .filter((s) => s.length > 0)
+      .join(', ');
+    // 结构化 answers：把"q0=pino" 拆成 { questionIndex, header, selectedLabels }
+    //   —— renderer 据此重渲染「我选了哪些 option」。
+    const structuredAnswers = questions.map((q, i) => {
+      const raw = answers[String(i)] ?? '';
+      const labels = raw
+        .split(',')
+        .map((s) => s.trim())
+        .filter((s) => s.length > 0);
+      return {
+        questionIndex: i,
+        header: q.header,
+        question: q.question,
+        selectedLabels: labels,
+      };
+    });
+    const messageId = asMessageId(newUuidV7());
+    const message = {
+      id: messageId,
+      // role 是字面量字符串（message table TEXT NOT NULL 无 CHECK 约束）—— renderer
+      //   reducer 在 catch-up 投影时识别 "user_choice"，主对话气泡渲染 UserChoiceBubble。
+      //   LLM 永不读这条 message（OpenAI 协议只认 user / assistant / system / tool），
+      //   所以 role="user_choice" 在 LLM 视角是「不存在」—— 安全。
+      role: 'user_choice' as const,
+      parts: [{ type: 'text' as const, text: joined }],
+      // tokens 估 0：这条 message 不喂 LLM，不计入 context window。
+      tokens: 0,
+      createdAt: at,
+      compactionLevel: 0,
+      // meta JSON 序列化：UserChoiceMessage 完整数据（questions + answers + 拆解后的
+      //   selectedLabels）。renderer ChatMessage 渲染时读 meta.userChoice。
+      meta: {
+        userChoice: {
+          questions: questions.map((q) => ({
+            question: q.question,
+            header: q.header,
+            multiSelect: q.multiSelect,
+            options: q.options,
+          })),
+          answers: structuredAnswers,
+          // 来源 runId —— renderer debug 用（多 session 切换时可定位）
+          runId,
+        },
+      },
+    };
+    const event = {
+      type: 'message.appended' as const,
+      messageId,
+      runId,
+      message,
+      at,
+    };
+    return events.append(sessionId, event, { at });
+  }
+
+  /**
    * §19 M5-09 / ADR-0046：归档 / 取消归档。
    *   * session 不存在 → 抛 Error
    */

@@ -102,6 +102,7 @@ import {
   // ADR-0085 / P1-4：precondition-gate 需要 read-tracker 视图
   getReadTracker,
 } from '@shanhai/tools-builtin';
+import { HumanInputPendingRepository } from '@shanhai/storage';
 import {
   type AssembleContextFn,
   type AuthorizeAdapter,
@@ -124,6 +125,7 @@ import {
   WorkingMemoryService,
   InMemoryHumanInputBridge,
   InMemoryHumanInputResumeStore,
+  SQLiteHumanInputBridge,
 } from '../index.ts';
 import { renderMemoryBlock } from '../memory/memory-injector.ts';
 import { renderWorkingMemoryForInjection } from '../memory/working-memory-injector.ts';
@@ -156,6 +158,11 @@ export interface RuntimeHandle {
   pipeline: ToolPipeline;
   orchestrator: Orchestrator;
   snapshotSelector: SnapshotSelector;
+  // §human-input §cross-restart-recovery：进程内人类输入桥（SQLite-backed），
+  //   暴露给 desktop IPC router 用于 listPending / submit / cancel。
+  humanInput: SQLiteHumanInputBridge;
+  // §human-input：SQLite-backed 的 human_input_pending 行 repo，给 IPC 路由直接读。
+  humanInputRepo: HumanInputPendingRepository;
   // M5-02.1：快照时机调度器（构造完成待 orchestrator 接入）
   snapshotTiming: SnapshotTimingScheduler;
   // M5-19.1：费用熔断 + UsageRepository
@@ -523,10 +530,33 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
     minLevel: 'warn',
   });
 
-  // §human-input：构造进程内的人类输入桥（submit/cancel/listPending 内存级）。
-  //   desktop 真接 IPC 推 UI 时可替换为桥接 webContents.send 的实现，本期用内存版即可。
-  const humanInput = new InMemoryHumanInputBridge();
+  // §human-input §cross-restart-recovery：构造 SQLite-backed 人类输入桥 + repo。
+  //   SQLiteHumanInputBridge 同时承担 HumanInputBridge + HumanInputResumeStore 两件事
+  //   —— messageLog 存在 pending row.message_log_json 里，resumeHuman 直接读。
+  //   process startup 时 sweepExpired 把上次进程没 resolve 的僵尸 row 清掉。
+  const humanInputRepo = new HumanInputPendingRepository(db);
+  const humanInput = new SQLiteHumanInputBridge({ repo: humanInputRepo });
+  // process startup sweep：清理上次进程的 timeout 残留，避免重启后弹卡全是僵尸。
+  humanInput.sweepExpired();
+  // §human-input 兼容：保留 InMemoryResumeStore 引用避免 runtime 类型破坏，但实际
+  //   SQL 真相源都在 SQLite repo。kernel 弃用 resumeStore（接下来 kernel 改造用
+  //   SQLite bridge 自身能力，不依赖 humanInputResumeStore）。
   const humanInputResumeStore = new InMemoryHumanInputResumeStore();
+
+  // §human-input §cross-restart-recovery — resumeHuman 提交答案成功后调此 appender
+  //   写 user_choice message 到 EventStore。注入到 OrchestratorDeps.appendUserChoice：
+  //   kernel 不强耦合 SessionHistoryService 类型（鸭子类型）—— 未来换实现零成本。
+  //   historyService 已在同文件第 410 行构造，本闭包内可见。
+  const appendUserChoiceForRuntime: import('../orchestrator/orchestrator.ts').OrchestratorDeps['appendUserChoice'] = (
+    input,
+  ) =>
+    historyService.appendUserChoice(
+      input.sessionId,
+      input.questions,
+      input.answers,
+      input.runId,
+      new Date().toISOString() as import('@shanhai/contracts').IsoTimestamp,
+    );
 
   const orchestrator = new Orchestrator({
     eventStore,
@@ -560,6 +590,9 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
     recovery: 'auto',
     // §19 M5-?：tool-call logger —— 失败时落 <dataDir>/tool-calls.log
     toolCallLogger,
+    // §human-input §cross-restart-recovery — 写 user_choice message 注入器。
+    //   闭包绑 historyService.appendUserChoice（构造在本块前）。
+    appendUserChoice: appendUserChoiceForRuntime,
     // ADR-0085 / P1-4：precondition-gate 注入到 Orchestrator。
     //   - 复用 writeFileReadTracker（已 import）+ loopGuard observation buffer
     //   - 通过 duck-type 注入；Orchestrator 不依赖 precondition-gate 模块本身
@@ -709,6 +742,21 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
       // §0.1 hard rule 10：clearReadTracker 抛错不阻塞 release
     }
   };
+  // §Bug5 §timeout-cleanup：在 orchestrator 构造完之后 wire bridge.onTimeout
+  //   钩子（构造时 humanInput 还没拿到 orchestrator 引用，所以这里后置装配）。
+  //   5min timeout 时 bridge 调 orchestrator.handleAskUserTimeout 自动收尾 run。
+  humanInput.setOnTimeout(
+    (input: { requestId: import('@shanhai/contracts').HumanInputRequestId; runId: import('@shanhai/contracts').RunId; sessionId: import('@shanhai/contracts').SessionId }) => {
+      void orchestrator
+        .handleAskUserTimeout({
+          requestId: input.requestId,
+          runId: input.runId,
+        })
+        .catch(() => {
+          // §0.1 hard rule 10：timeout 收尾失败不抛（bridge 已 resolve wait，caller 不卡）
+        });
+    },
+  );
   const pool = buildRuntimePool(sessionLockRepo, orchestrator, opts, onSessionReleased);
   // §9.5：MCP 桥接时机点。runtime 已 ready、toolRegistry 已注册 builtin 但 orchestrator 还未消费；
   //   CLI/desktop 在这里连 McpBridge + attachToRegistry(registry) → MCP 工具对后续 select() 立即可见
@@ -736,6 +784,9 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
     toolRegistry,
     pipeline,
     orchestrator,
+    // §human-input §cross-restart-recovery：暴露 SQLite bridge + repo 给 desktop IPC。
+    humanInput,
+    humanInputRepo,
     snapshotSelector,
     snapshotTiming,
     costCap,

@@ -19,8 +19,160 @@
 // ============================================================================
 
 import { type ReactNode, useMemo, useState } from 'react';
+import type { RunStatus } from '@shanhai/contracts';
 import { Markdown } from '../../lib/markdown.tsx';
 import { splitThinkTags } from '../../lib/think-tags.ts';
+
+// ─── UserChoiceBubble — ask_user 提问 + 用户选项的不可交互回显 ──────────────
+//
+//   §human-input §cross-restart-recovery：role='user_choice' message 的渲染。
+//   kernel resumeHuman 提交答案时把 questions + answers 落 SQLite message 表；
+//   renderer 启动 / 切 session 时 history.load 拉到这条 message，由 ChatMessage
+//   渲染循环识别 role === 'user_choice' → 用本组件渲染。
+//
+//   设计：
+//   - 不可交互（用户不能改过去的选择）—— 仅做回显 / audit
+//   - 每个 question 独立 card：header + question + 用户选中的 label（带 ✓）
+//   - 主题走朱砂 / 青铜 + 烛瞳辉光（与 AskUserDialog 风格一致）
+//   - collapsed 默认关闭细节（label description 不展开），hover 才显示完整 context
+export interface UserChoiceBubbleProps {
+  id: string;
+  text: string;
+  timestamp: string;
+  meta: {
+    questions: Array<{
+      question: string;
+      header: string;
+      multiSelect: boolean;
+      options: Array<{ label: string; description: string }>;
+    }>;
+    answers: Array<{
+      questionIndex: number;
+      header: string;
+      question: string;
+      selectedLabels: string[];
+    }>;
+    runId: string;
+  } | undefined;
+}
+
+export function UserChoiceBubble({
+  id,
+  text,
+  timestamp,
+  meta,
+}: UserChoiceBubbleProps): ReactNode {
+  const time = formatTimeForChoice(timestamp);
+  if (!meta) {
+    // 兼容性 fallback：旧版本可能没填 meta，仍渲染带 text 占位
+    return (
+      <div
+        className="message message-user-choice"
+        data-role="user_choice"
+        data-testid="user-choice-bubble"
+        data-msg-id={id}
+      >
+        <span className="sender-avatar" aria-hidden="true">
+          <span className="sender-avatar-char">择</span>
+        </span>
+        <div className="message-body">
+          <div className="message-meta">
+            <span className="message-role-label">我选了</span>
+            <span className="message-time">{time}</span>
+          </div>
+          <div className="user-choice-fallback-text">{text || '(空)'}</div>
+        </div>
+      </div>
+    );
+  }
+  return (
+    <div
+      className="message message-user-choice"
+      data-role="user_choice"
+      data-testid="user-choice-bubble"
+      data-msg-id={id}
+    >
+      <span className="sender-avatar" aria-hidden="true">
+        <span className="sender-avatar-char">择</span>
+      </span>
+      <div className="message-body">
+        <div className="message-meta">
+          <span className="message-role-label">我选了</span>
+          <span className="message-time">{time}</span>
+        </div>
+        <ol className="user-choice-questions" data-testid="user-choice-questions">
+          {meta.questions.map((q, i) => {
+            const a = meta.answers[i];
+            return (
+              <li
+                key={`${id}-q-${i}`}
+                className="user-choice-question"
+                data-testid={`user-choice-question-${i}`}
+              >
+                <div className="user-choice-question-header">
+                  <span className="user-choice-question-header-text">
+                    {q.header || `Q${i + 1}`}
+                  </span>
+                  <span className="user-choice-question-prompt">{q.question}</span>
+                  {q.multiSelect ? (
+                    <span className="user-choice-question-hint" aria-label="多选">
+                      多选
+                    </span>
+                  ) : null}
+                </div>
+                <ul className="user-choice-options" data-testid={`user-choice-options-${i}`}>
+                  {a?.selectedLabels.length ? (
+                    a.selectedLabels.map((label) => (
+                      <li
+                        key={`${id}-q-${i}-a-${label}`}
+                        className="user-choice-option selected"
+                        data-testid={`user-choice-option-${i}-${label}`}
+                        title={q.options.find((o) => o.label === label)?.description ?? ''}
+                      >
+                        <span className="user-choice-option-glyph" aria-hidden="true">
+                          ✓
+                        </span>
+                        <span className="user-choice-option-text">
+                          <span className="user-choice-option-label-text">{label}</span>
+                          {q.options.find((o) => o.label === label)?.description ? (
+                            <span className="user-choice-option-desc">
+                              {q.options.find((o) => o.label === label)?.description}
+                            </span>
+                          ) : null}
+                        </span>
+                      </li>
+                    ))
+                  ) : (
+                    <li
+                      className="user-choice-option empty"
+                      data-testid={`user-choice-option-${i}-empty`}
+                    >
+                      <span className="user-choice-option-text">（未答）</span>
+                    </li>
+                  )}
+                </ul>
+              </li>
+            );
+          })}
+        </ol>
+      </div>
+    </div>
+  );
+}
+
+function formatTimeForChoice(iso: string): string {
+  // 与 UserMessageBubble 共享 time formatter（轻量内联避免跨文件依赖）：
+  //   HH:MM:SS；缺日期上下文时看不出哪一天，但因为主对话气泡自带 run context，
+  //   用户可结合上下文理解。
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  return d.toLocaleTimeString('zh-CN', {
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+  });
+}
 
 // ─── 单字印章 ─────────────────────────────────────────────────────────
 const ROLE_AVATAR: Record<'user' | 'system' | 'assistant', string> = {
@@ -89,14 +241,12 @@ export interface RunToolCallLite {
 
 export interface RunBubbleProps {
   runId: string;
-  status:
-    | 'running'
-    | 'completed'
-    | 'failed'
-    | 'aborted'
-    | 'interrupted'
-    | 'budget_exceeded'
-    | 'awaiting_user';
+  /**
+   * §Bug5 §timeout-cleanup：status 含 'timeout'（5min ask_user 没答）。
+   *   用 RunStatus | 'aborted' | 'running' 联合 —— RunStatus 已是 contracts 类型，
+   *   contracts 加新枚举值时这里自动跟上。
+   */
+  status: 'running' | 'aborted' | RunStatus;
   streaming: boolean;
   text: string;
   reasoning: string;
@@ -114,6 +264,8 @@ const STATUS_GLYPH: Record<RunBubbleProps['status'], string> = {
   interrupted: '∥',
   budget_exceeded: '⚠',
   awaiting_user: '?',
+  // §Bug5 §timeout-cleanup：5min ask_user 没答 → abortRun → 'timeout'
+  timeout: '⌛',
 };
 
 const STATUS_LABEL: Record<RunBubbleProps['status'], string> = {
@@ -124,6 +276,8 @@ const STATUS_LABEL: Record<RunBubbleProps['status'], string> = {
   interrupted: '暂停',
   budget_exceeded: '超额',
   awaiting_user: '待问',
+  // §Bug5 §timeout-cleanup：5min ask_user 没答 → abortRun → 'timeout'
+  timeout: '超时',
 };
 
 export function RunBubble(props: RunBubbleProps): ReactNode {

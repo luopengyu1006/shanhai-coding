@@ -712,6 +712,9 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
 
   const ipc = new IpcRouter({
     runtime,
+    // §human-input §cross-restart-recovery：注入 SQLite-backed bridge 让
+    //   shanhai.humanInput.listPending 路由可用（desktop 重启后立刻弹卡）。
+    ...(runtime.humanInput ? { humanInput: runtime.humanInput } : {}),
     ...(runtime.pool ? { pool: runtime.pool } : {}),
     ...(runtime.taskQueue ? { taskQueue: runtime.taskQueue } : {}),
     guard: runtime.guard,

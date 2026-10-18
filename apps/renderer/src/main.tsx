@@ -24,10 +24,11 @@ import { type SpanDetailView, type SpanView, TracePanel } from './app/trace.tsx'
 import {
   RunBubble,
   type RunToolCallLite,
+  UserChoiceBubble,
   UserMessageBubble,
 } from './components/chat/ChatMessage.tsx';
 import { AskUserDialog } from './components/chat/AskUserDialog.tsx';
-import type { UserQuestion } from '@shanhai/contracts';
+import type { RunStatus, UserQuestion } from '@shanhai/contracts';
 import { SettingsDialog, type SettingsTab } from './components/overlays/SettingsDialog.tsx';
 import { TaskDrawer } from './components/overlays/TaskDrawer.tsx';
 import { SessionList } from './components/session/SessionList.tsx';
@@ -123,11 +124,34 @@ export interface AppProps {
     Array<{
       id: string;
       /** §P2-D：扩到 assistant —— 历史会话按需加载时（无 run 流可重建），把
-       *   `message.completed` 的 assistant 文本也直接塞进 messages 数组。 */
-      role: 'system' | 'user' | 'assistant';
+       *   `message.completed` 的 assistant 文本也直接塞进 messages 数组。
+       *   §human-input §cross-restart-recovery：扩到 'user_choice' —— ask_user
+       *   用户选项的不可交互回显（meta 含 questions + answers）。 */
+      role: 'system' | 'user' | 'assistant' | 'user_choice';
       text: string;
       timestamp: string;
       streaming?: boolean;
+      /**
+       * §human-input §cross-restart-recovery：role='user_choice' 时填结构化问答
+       *   数据。UserChoiceBubble 渲染时读 userChoice.questions / answers。
+       */
+      meta?: {
+        userChoice?: {
+          questions: Array<{
+            question: string;
+            header: string;
+            multiSelect: boolean;
+            options: Array<{ label: string; description: string }>;
+          }>;
+          answers: Array<{
+            questionIndex: number;
+            header: string;
+            question: string;
+            selectedLabels: string[];
+          }>;
+          runId: string;
+        };
+      };
     }>
   >;
   /**
@@ -138,14 +162,12 @@ export interface AppProps {
     string,
     Array<{
       runId: string;
-      status:
-        | 'running'
-        | 'completed'
-        | 'failed'
-        | 'aborted'
-        | 'interrupted'
-        | 'budget_exceeded'
-        | 'awaiting_user';
+      /**
+       * §Bug5 §timeout-cleanup：status 包含 'timeout'（5min ask_user 没答时
+       *   orchestrator.handleAskUserTimeout 触发）—— 用 RunStatus 联合避免
+       *   contracts 加新枚举值时这里漏改。
+       */
+      status: 'running' | 'aborted' | RunStatus;
       streaming: boolean;
       text: string;
       reasoning: string;
@@ -167,11 +189,30 @@ export interface AppProps {
   >;
   messages: Array<{
     id: string;
-    /** §P2-D：扩到 assistant —— 历史 session 按需加载时把 assistant 文本也带回来 */
-    role: 'system' | 'user' | 'assistant';
+    /** §P2-D：扩到 assistant —— 历史 session 按需加载时把 assistant 文本也带回来。
+     *  §human-input §cross-restart-recovery：扩到 'user_choice' —— ask_user 用户
+     *  选项的不可交互回显（meta 含 questions + answers）。 */
+    role: 'system' | 'user' | 'assistant' | 'user_choice';
     text: string;
     timestamp: string;
     streaming?: boolean;
+    meta?: {
+      userChoice?: {
+        questions: Array<{
+          question: string;
+          header: string;
+          multiSelect: boolean;
+          options: Array<{ label: string; description: string }>;
+        }>;
+        answers: Array<{
+          questionIndex: number;
+          header: string;
+          question: string;
+          selectedLabels: string[];
+        }>;
+        runId: string;
+      };
+    };
   }>;
   tools: Array<{
     name: string;
@@ -1164,15 +1205,27 @@ function InterleavedConversation(props: {
       key: x.key,
       ts: x.timestamp,
       msg: x.m,
-      node: (
-        <UserMessageBubble
-          key={x.key}
-          id={x.m.id}
-          senderRole={x.m.role}
-          text={x.m.text}
-          timestamp={x.m.timestamp}
-        />
-      ),
+      // §human-input §cross-restart-recovery：role='user_choice' 走 UserChoiceBubble
+      //   渲染（不可交互回显 questions + 用户选中的 labels），其它 role 走
+      //   UserMessageBubble。type-narrowed 分支避免每次渲染都做 string 比较。
+      node:
+        x.m.role === 'user_choice' ? (
+          <UserChoiceBubble
+            key={x.key}
+            id={x.m.id}
+            text={x.m.text}
+            timestamp={x.m.timestamp}
+            meta={x.m.meta?.userChoice ?? undefined}
+          />
+        ) : (
+          <UserMessageBubble
+            key={x.key}
+            id={x.m.id}
+            senderRole={x.m.role}
+            text={x.m.text}
+            timestamp={x.m.timestamp}
+          />
+        ),
     })),
     ...runs.map<Item>((x) => {
       const toolCalls: RunToolCallLite[] = x.r.toolCalls.map((t) => ({

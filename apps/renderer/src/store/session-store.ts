@@ -42,9 +42,38 @@ import type {
  */
 export interface StoreMessage {
   id: string;
-  role: 'system' | 'user' | 'assistant';
+  /**
+   * §human-input §cross-restart-recovery：扩展 role 取值
+   *   - 'system' | 'user' | 'assistant'（与 message table TEXT NOT NULL 同源）
+   *   - 'user_choice'：ask_user 用户选项卡（appendUserChoice 落库）；text = 答案
+   *     拼串（"pino" / "pino, fastify"），meta.userChoice 装结构化
+   *   LLM 永不读 user_choice（OpenAI 协议只认 user / assistant / system / tool），
+   *   所以不会污染 LLM 上下文。
+   */
+  role: 'system' | 'user' | 'assistant' | 'user_choice';
   text: string;
   timestamp: string;
+  /**
+   * §human-input §cross-restart-recovery：role='user_choice' 时填结构化问答
+   *   数据 —— renderer UserChoiceBubble 渲染时读 userChoice。
+   */
+  meta?: {
+    userChoice?: {
+      questions: Array<{
+        question: string;
+        header: string;
+        multiSelect: boolean;
+        options: Array<{ label: string; description: string }>;
+      }>;
+      answers: Array<{
+        questionIndex: number;
+        header: string;
+        question: string;
+        selectedLabels: string[];
+      }>;
+      runId: string;
+    };
+  };
 }
 
 /** §C+.6：左 sidebar 会话列表条目（结构与 AppProps.sessions 对齐） */

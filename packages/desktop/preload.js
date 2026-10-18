@@ -73,6 +73,8 @@ const IPC_WHITELIST = Object.freeze([
   'shanhai.session.tags.set',
   'shanhai.session.archive',
   'shanhai.session.export',
+  'shanhai.humanInput.listPending',
+
   'shanhai.models.add',
   'shanhai.models.list',
   'shanhai.models.remove',
@@ -94,6 +96,8 @@ const IPC_WHITELIST = Object.freeze([
   'shanhai.session.delete',
   'shanhai.session.getActiveModel',
   'shanhai.session.setActiveModel',
+  'shanhai.session.history.appendUserChoice',
+
 
   // § permission / question
   'shanhai.permission.decide',

@@ -105,6 +105,9 @@ export type IpcChannel =
   | 'shanhai.permission.rules.remove'
   | 'shanhai.question.answer'
   | 'shanhai.question.cancel'
+  // §human-input §cross-restart-recovery：renderer 启动 / 切 session 时拉
+  //   所有仍挂起的 ask_user（用于 desktop 重启后立即弹卡）。
+  | 'shanhai.humanInput.listPending'
   | 'shanhai.config.get'
   | 'shanhai.config.set'
   | 'shanhai.memory.list'
@@ -132,6 +135,9 @@ export type IpcChannel =
   | 'shanhai.session.export'
   // §P2-C — 重启恢复 / 切到历史 session 时的按需加载：从 EventStore 全量拉 events
   | 'shanhai.session.history.load'
+  // §human-input §cross-restart-recovery — 写「用户选项」message：让历史回放能
+  //   在主对话气泡里展示 ask_user 当时的提问 + 用户选的选项。
+  | 'shanhai.session.history.appendUserChoice'
   // §P2-D — 单条 / 批量删除会话（点 sidebar 删除按钮触发）
   | 'shanhai.session.delete'
   // §19 M5-18 / ADR-0048 — 仪表盘 v2：按 role / 按模型 / 缓存命中率 / 预算熔断
@@ -641,6 +647,28 @@ export interface SessionHistoryLoadParams {
 }
 
 /**
+ * §human-input §cross-restart-recovery — shanhai.session.history.appendUserChoice params：
+ *   写「用户选项」message，让历史回放能在主对话气泡里展示 ask_user 当时的提问 + 用户选的选项。
+ *   - sessionId：写哪个 session 的事件流
+ *   - requestId：对应哪一次 ask_user（与 PermissionDecideParams.requestId / QuestionAnswerParams.requestId 同型）
+ *   - questions：当时弹出的问题（用于气泡展示提问原文，与 QuestionAskedResult.questions 同源）
+ *   - answers：用户选的选项（key = 问题 id / multi-select 选项名；value = 选中的标签）
+ */
+export interface SessionHistoryAppendUserChoiceParams {
+  sessionId: SessionId;
+  requestId: string;
+  questions: UserQuestion[];
+  answers: Record<string, string>;
+}
+
+/** shanhai.session.history.appendUserChoice result */
+export interface SessionHistoryAppendUserChoiceResult {
+  appended: true;
+  /** 新写入 message 的 seq（renderer 立即追加到 UI 用） */
+  seq: number;
+}
+
+/**
  * §P2-C — shanhai.session.history.load result。
  *   顺序：按 seq ASC（与 history.search 的 SCAN 输出一致）。
  *   注意：payloads 是 canonicalStringify 形态；caller 反序列化即可。
@@ -707,6 +735,7 @@ export const IPC_WHITELIST: readonly IpcChannel[] = [
   'shanhai.permission.rules.remove',
   'shanhai.question.answer',
   'shanhai.question.cancel',
+  'shanhai.humanInput.listPending',
   'shanhai.config.get',
   'shanhai.config.set',
   'shanhai.memory.list',
@@ -732,6 +761,7 @@ export const IPC_WHITELIST: readonly IpcChannel[] = [
   'shanhai.session.export',
   // §P2-C — 按 sessionId 全量 / 增量拉 events
   'shanhai.session.history.load',
+  'shanhai.session.history.appendUserChoice',
   'shanhai.session.delete',
   // §19 M5-18 / ADR-0048 — 仪表盘 v2
   'shanhai.usage.byRole',

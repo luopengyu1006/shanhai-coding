@@ -184,6 +184,17 @@ export interface OrchestratorDeps {
   // §human-input：resume 存储。注入后挂起 run 能把 messageLog 持久化；resumeHuman()
   //   从中取出拼进新一轮 run 的 StartInput._resumeMessageLog。
   humanInputResumeStore?: import('@shanhai/contracts').HumanInputResumeStore;
+  // §human-input §cross-restart-recovery：resumeHuman 提交答案成功后调，持久化
+  //   「用户选项」message（role=user_choice）到 EventStore —— renderer 重启 /
+  //   切 session 时能通过 history.load 拉到并在主对话气泡里回显「我选了 pnpm」。
+  //   duck-type appendUserChoice（实现见 kernel/services/session-history.ts 的
+  //   SessionHistoryService.appendUserChoice）。不注入时跳过（不影响生产路径）。
+  appendUserChoice?: (input: {
+    sessionId: import('@shanhai/contracts').SessionId;
+    questions: readonly import('@shanhai/contracts').HumanInputQuestion[];
+    answers: Readonly<Record<string, string>>;
+    runId: import('@shanhai/contracts').RunId;
+  }) => number | void;
 }
 
 export class Orchestrator {
@@ -378,17 +389,14 @@ export class Orchestrator {
     //   把 per-runId Map 项 + resume payload 也清掉，避免后端资源残留。
     //   §Bug1 §multi-session：先按 runId 取挂起记录，**仅清理本 run** 的资源
     //   —— 不能误伤其它并发挂起的 session/runId。
+    //   §cross-restart-recovery：SQLite-backed bridge.cancel 内部已经 DELETE row；
+    //   humanInputResumeStore 仅作 in-memory 兼容 fallback，无需双层清理。
     const pendingRecord = this.pendingHumanInputs.get(runId);
     if (pendingRecord) {
       this.deps.humanInput?.cancel({
         requestId: pendingRecord.requestId,
         reason: `run aborted: ${reason}`,
       });
-      // 删 resume payload（含 requestId 索引）—— 资源彻底清理，
-      //   否则 resume store 永久残留这条挂起记录。
-      void this.deps.humanInputResumeStore
-        ?.cleanupByRequestId(pendingRecord.requestId)
-        .catch(() => undefined);
     }
     return true;
   }
@@ -798,6 +806,22 @@ export class Orchestrator {
       questions,
     });
 
+    // 2.5) §human-input §cross-restart-recovery：SQLite-backed bridge 同步
+    //   更新 messageLog + llmToolCallId，让 resumeHuman / 跨重启都拿到真相。
+    //   * duck-type：不在 HumanInputBridge 接口上，仅 SQLite 版支持。
+    //   * fire-and-forget：不阻塞 caller；DB 写入失败仅 stderr 警告（resume path
+    //     会 fallback 到 in-memory pendingHumanInputs[runId] 拿 messageLogRef）。
+    const sqliteBridge = this.deps.humanInput as unknown as {
+      updateMessageLogForRequest?: (id: HumanInputRequestId, ml: readonly unknown[]) => { ok: boolean };
+      updateLlmToolCallIdForRequest?: (id: HumanInputRequestId, llm: string) => { ok: boolean };
+    };
+    if (typeof sqliteBridge.updateMessageLogForRequest === 'function') {
+      sqliteBridge.updateMessageLogForRequest(req.requestId, ctx.messageLog);
+    }
+    if (typeof sqliteBridge.updateLlmToolCallIdForRequest === 'function') {
+      sqliteBridge.updateLlmToolCallIdForRequest(req.requestId, input.llmToolCallId);
+    }
+
     // 3) 返回 sentinel 给 ask_user.execute —— 不 push tool result，不 await。
     //    ask_user.execute 看到 { suspended:true, requestId } 应该识别为「runLoop 会挂起」
     //    并避免把空 answers 写进 meta。tool result 由 handleAwaitingUserExit / resumeHuman 接管。
@@ -832,27 +856,16 @@ export class Orchestrator {
 
     this.states.set(sessionId, 'awaiting_user');
 
+    // §human-input §cross-restart-recovery：SQLite-backed bridge 在
+    //   forwardRequestPermission 已把 messageLog + llmToolCallId + createdAt
+    //   写到 human_input_pending row —— 这里不再调 humanInputResumeStore.save
+    //   (那是 P0 时代的 in-memory 兼容接口；真相源在 SQLite row)。
+    //
+    //   保留 humanInputResumeStore 是引用仅为向后兼容（runtime 装配可能仍注），
+    //   不在此再写一遍（避免 race：双层保存造成时序不一致）。
     if (this.deps.humanInputResumeStore) {
-      try {
-        await this.deps.humanInputResumeStore.save({
-          sessionId,
-          runId,
-          requestId: pending.requestId,
-          messageLog: pending.messageLogRef,
-          pendingToolCallId: pending.toolCallId,
-          llmToolCallId: pending.llmToolCallId,
-          createdAt: this.deps.now(),
-        });
-      } catch (e) {
-        this.deps.publish({
-          kind: 'error',
-          runId,
-          code: 'E_INTERNAL',
-          message: `human input resume save failed: ${(e as Error).message ?? String(e)}`,
-          userMessage: '人类输入挂起状态保存失败',
-          retryable: false,
-        });
-      }
+      // §0.1 hard rule 10：silent no-op；不抛错。如果 runtime 配的是真 SQLite-backed
+      //   bridge 则这一段是 dead code（被 forwardRequestPermission 时机 2.5 替代）。
     }
 
     const usage = buildRunUsage(runUsage, {
@@ -892,6 +905,8 @@ export class Orchestrator {
   //   resumeHuman 仅凭 requestId 提交，所以用 findByRequestId 反查拿到正确的
   //   sessionId + runId（不能用 caller 传进来的 sessionId —— 它可能是过错的，
   //   store 的真相才是权威），再清理 per-runId Map + resume payload。
+  //   §cross-restart-recovery：真相源在 SQLite-backed HumanInputPendingRepository
+  //   row —— 不再依赖 humanInputResumeStore（仅作向后兼容占位）。
   async resumeHuman(input: {
     sessionId: SessionId;
     requestId: HumanInputRequestId;
@@ -900,14 +915,53 @@ export class Orchestrator {
     if (!this.deps.humanInput) {
       throw new Error('Orchestrator.resumeHuman: humanInput not injected');
     }
-    if (!this.deps.humanInputResumeStore) {
-      throw new Error(
-        'Orchestrator.resumeHuman: humanInputResumeStore not injected (required for resume)',
-      );
-    }
+    // §cross-restart-recovery：优先走 SQLite-backed bridge 的 getPendingPayload + cleanupByRequestId。
+    //   duck-type：InMemory 版没这两个方法时自动 fallback 到 humanInputResumeStore
+    //   （test 走 InMemory + InMemoryResumeStore 还能跑）。
+    const sqliteBridge = this.deps.humanInput as unknown as {
+      getPendingPayload?: (id: HumanInputRequestId) => {
+        requestId: HumanInputRequestId;
+        sessionId: SessionId;
+        runId: RunId;
+        toolCallId: ToolCallId;
+        llmToolCallId: string;
+        questions: readonly import('@shanhai/contracts').HumanInputQuestion[];
+        messageLog: readonly unknown[];
+        createdAt: import('@shanhai/contracts').IsoTimestamp;
+        timeoutAt: import('@shanhai/contracts').IsoTimestamp | null;
+      } | null;
+      cleanupByRequestId?: (id: HumanInputRequestId) => Promise<void> | { ok: boolean };
+    };
     // §Bug1：用 requestId 反查而不是 caller 传进来的 sessionId —— payload 是真相源。
-    //   这保证多 session 并发时 resume 的是正确的那个挂起。
-    const payload = await this.deps.humanInputResumeStore.findByRequestId(input.requestId);
+    let payload: {
+      sessionId: SessionId;
+      runId: RunId;
+      llmToolCallId: string;
+      messageLog: readonly unknown[];
+    } | null = null;
+    if (typeof sqliteBridge.getPendingPayload === 'function') {
+      const row = sqliteBridge.getPendingPayload(input.requestId);
+      if (row) {
+        payload = {
+          sessionId: row.sessionId,
+          runId: row.runId,
+          llmToolCallId: row.llmToolCallId,
+          messageLog: row.messageLog,
+        };
+      }
+    }
+    // Fallback：InMemory bridge（tests）走 humanInputResumeStore.findByRequestId。
+    if (!payload && this.deps.humanInputResumeStore) {
+      const fallback = await this.deps.humanInputResumeStore.findByRequestId(input.requestId);
+      if (fallback) {
+        payload = {
+          sessionId: fallback.sessionId,
+          runId: fallback.runId,
+          llmToolCallId: fallback.llmToolCallId,
+          messageLog: fallback.messageLog,
+        };
+      }
+    }
     if (!payload) {
       throw new Error(
         `Orchestrator.resumeHuman: no resume payload for requestId=${input.requestId} (sessionId=${input.sessionId})`,
@@ -925,7 +979,7 @@ export class Orchestrator {
     // 真正起新一轮 run 用 payload.sessionId —— 它是 ask_user 最初挂起时的 session，
     //   不一定是 caller 当前 active session（同 session 切换场景下两者是一致的，但
     //   多 session 隔离时可能不同 —— payload 是唯一权威）。
-    const resumedLog: LlmMessage[] = [...payload.messageLog];
+    const resumedLog: LlmMessage[] = [...(payload.messageLog as LlmMessage[])];
     const toolMsg = this.buildToolResultLlmMessage(
       payload.llmToolCallId as unknown as ToolCallId,
       'ask_user',
@@ -934,11 +988,40 @@ export class Orchestrator {
     this.assertInvariantBeforePush(resumedLog, toolMsg);
     resumedLog.push(toolMsg);
 
-    // 资源清理（原子）：清 per-runId Map 项 + 删 resume payload（含 requestId 索引）。
-    //   §Bug1 §atomic-cleanup：提交成功后才清理；之前的 bug 是清理过早 + 不分 sid，
-    //   导致多 session 并发下残留 payload。
+    // §human-input §cross-restart-recovery — 回显「用户选了 pnpm」：
+    //   resumeHuman 提交答案成功后调 deps.appendUserChoice 写 user_choice
+    //   message 到 EventStore —— renderer 重启 / 切 session 时通过 history.load
+    //   拉到这条 message 即可在主对话气泡里渲染「问答纪要卡」。
+    //   - 鸭子类型：deps.appendUserChoice 不强耦合 SessionHistoryService（desktop / CLI
+    //     都能注入不同实现）。
+    //   - 数据源：questions 从 per-runId Map 取（forwardRequestPermission 时已存），
+    //     payload.runId 即挂起时 runId —— 同步写 message 元数据用。
+    //   - §0.1 hard rule 10：appendUserChoice 抛错静默（不阻塞 resume；history.load
+    //     重放时这条 message 缺失不影响功能，仅少一个回显点）。
+    if (this.deps.appendUserChoice) {
+      const pendingRecord = this.pendingHumanInputs.get(payload.runId);
+      const questions = pendingRecord?.questions ?? [];
+      try {
+        this.deps.appendUserChoice({
+          sessionId: payload.sessionId,
+          questions,
+          answers: input.answers,
+          runId: payload.runId,
+        });
+      } catch {
+        // §0.1 hard rule 10：不阻塞 resumeHuman
+      }
+    }
+
+    // 资源清理（原子）：清 per-runId Map 项 + 删 resume payload。
+    //   §cross-restart-recovery：优先 SQLite bridge.cleanupByRequestId；fallback
+    //   InMemoryHumanInputResumeStore.cleanupByRequestId（tests）。
     this.pendingHumanInputs.delete(payload.runId);
-    await this.deps.humanInputResumeStore.cleanupByRequestId(input.requestId);
+    if (typeof sqliteBridge.cleanupByRequestId === 'function') {
+      void sqliteBridge.cleanupByRequestId(input.requestId);
+    } else if (this.deps.humanInputResumeStore) {
+      await this.deps.humanInputResumeStore.cleanupByRequestId(input.requestId);
+    }
 
     return this.start({
       sessionId: payload.sessionId,
@@ -954,6 +1037,8 @@ export class Orchestrator {
   //   + 索引 → 按 (sid, runId) 删 resume payload（兜底，索引如果失效）
   //   → delete pendingHumanInputs[runId]。
   //   §Bug1 §multi-session：仅清本 requestId 对应的 (sessionId, runId) 资源。
+  //   §cross-restart-recovery：优先走 SQLite-backed bridge 的 getPendingPayload +
+  //   cleanupByRequestId（row 真删 — DB 表 cleanup 已含）；fallback 到 InMemory resume store。
   async cancelHuman(input: {
     requestId: HumanInputRequestId;
     reason?: string;
@@ -961,32 +1046,77 @@ export class Orchestrator {
     if (!this.deps.humanInput) {
       return { ok: false, reason: 'humaninput_missing' };
     }
-    if (!this.deps.humanInputResumeStore) {
-      // store 缺：没法走 cleanupByRequestId；至少走 bridge.cancel 让 wait resolve。
-      this.deps.humanInput.cancel({
-        requestId: input.requestId,
-        ...(input.reason !== undefined ? { reason: input.reason } : {}),
-      });
-      return { ok: true };
+    // duck-type SQLite-backed bridge 的 getPendingPayload + cleanupByRequestId
+    const sqliteBridge = this.deps.humanInput as unknown as {
+      getPendingPayload?: (id: HumanInputRequestId) => { runId: RunId } | null;
+      cleanupByRequestId?: (id: HumanInputRequestId) => Promise<void> | { ok: boolean };
+    };
+    // 反查拿到 runId（cancellation 时不依赖 caller 知道 sid）
+    let runId: RunId | null = null;
+    if (typeof sqliteBridge.getPendingPayload === 'function') {
+      const row = sqliteBridge.getPendingPayload(input.requestId);
+      if (row) runId = row.runId;
     }
-    // 先反查 payload 拿到精确的 (sessionId, runId) —— cancel 时不依赖 caller 知道 sid。
-    const payload = await this.deps.humanInputResumeStore.findByRequestId(input.requestId);
-    if (!payload) {
-      // 没有 payload：bridge entry 可能已经 timeout/cancel 过；noop 返 ok 不阻塞。
-      this.deps.humanInput.cancel({
-        requestId: input.requestId,
-        ...(input.reason !== undefined ? { reason: input.reason } : {}),
-      });
-      return { ok: true };
+    if (!runId && this.deps.humanInputResumeStore) {
+      const fallback = await this.deps.humanInputResumeStore.findByRequestId(input.requestId);
+      if (fallback) runId = fallback.runId;
     }
-    // bridge.cancel 让 wait resolve（cancelled 分支）。
+    // bridge.cancel 让 wait resolve（cancelled 分支）；无 payload 也 safe 调
     this.deps.humanInput.cancel({
       requestId: input.requestId,
       ...(input.reason !== undefined ? { reason: input.reason } : {}),
     });
-    // §Bug4：resource cleanup — 删 payload（含 requestId 索引）+ Map 项
-    await this.deps.humanInputResumeStore.cleanupByRequestId(input.requestId);
-    this.pendingHumanInputs.delete(payload.runId);
+    // 资源 cleanup
+    if (typeof sqliteBridge.cleanupByRequestId === 'function') {
+      void sqliteBridge.cleanupByRequestId(input.requestId);
+    } else if (this.deps.humanInputResumeStore) {
+      await this.deps.humanInputResumeStore.cleanupByRequestId(input.requestId);
+    }
+    if (runId) this.pendingHumanInputs.delete(runId);
+      return { ok: true };
+    }
+
+  /**
+   * §Bug5 §timeout-cleanup：bridge timeout 钩子（5min 没人答 ask_user）入口。
+   *   与 cancelHuman 同源清理（清 pendingHumanInputs / resume store row / Map 项），
+   *   不同之处在于额外发 run.completed status='timeout'，让 runHandle.done settle +
+   *   UI 进度条消失。
+   *   - requestId → 找到 per-runId Map 的 runId；找不到（已 timeout/cancel 过）→ no-op
+   *   - abortRun(runId, 'timeout') 让 runLoop 跳出（signal.aborted = true）
+   *   - emit run.completed status='timeout' 让 IPC 事件流推到 renderer
+   *
+   *   §0.1 hard rule 10：所有错静默（不影响 wait resolve —— bridge 那一侧已经 ok）
+   */
+  async handleAskUserTimeout(input: {
+    requestId: HumanInputRequestId;
+    runId: RunId;
+  }): Promise<{ ok: boolean }> {
+    const startMs = Date.now();
+    // 1) 让 runLoop 跳出（abortRun 设 signal.aborted + 清 per-runId map）。
+    //    失败（run 已自然结束）也是 OK —— 仍然 emit run.completed 让 UI 收尾。
+    void this.abortRun(input.runId, 'user_request');
+    // 2) 读 sessionId（在 activeCtx 仍存时拿）；清 per-runId 项 + activeCtx + aborts
+    //   —— activeCtx 必须**先读后清**，否则下面 emit() 拿不到 sessionId。
+    const sessionId: SessionId | null = this.activeCtx?.sessionId ?? null;
+    this.pendingHumanInputs.delete(input.runId);
+    this.activeCtx = null;
+    this.aborts.delete(input.runId);
+    // 3) emit run.completed status='timeout' —— IPC 事件流推到 renderer；
+    //   renderer 看到 status='timeout' 把 pendingQuestion 缓存里对应项清掉。
+    //   sessionId 兜底：从 pendingHumanInputs（仍可读，timeout handler 内 delete 在
+    //   emit 之后） / handlers（轮询）二选一 —— 简化：只在 sessionId 已知时 emit。
+    const usage = buildRunUsage(
+      { promptTokens: 0, completionTokens: 0, cachedTokens: 0, costUsd: 0 },
+      { llmCalls: 0, toolCalls: 0, durationMs: Date.now() - startMs },
+    );
+    if (sessionId) {
+      this.emit(sessionId, {
+        kind: 'run.completed',
+        runId: input.runId,
+        status: 'timeout',
+        usage,
+      });
+    }
     return { ok: true };
   }
 

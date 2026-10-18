@@ -12,6 +12,7 @@ import {
   SessionList,
   ToolCard,
   UncommittedSnapshotBanner,
+  UserChoiceBubble,
   UserMessageBubble,
   YoloBanner,
   YoloPanel,
@@ -29,6 +30,98 @@ describe('Renderer UI components', () => {
     );
     expect(html).toContain('user');
     expect(html).toContain('hi');
+  });
+
+  // §human-input §cross-restart-recovery：UserChoiceBubble 把 ask_user 的提问 +
+  //   用户选项回显成不可交互的问答纪要卡。结构化数据来自 appendUserChoice 落
+  //   message 表的 user_choice 消息。
+  it('UserChoiceBubble renders questions + selected labels', () => {
+    const html = renderToStaticMarkup(
+      <UserChoiceBubble
+        id="uc1"
+        text="pino"
+        timestamp="2026-09-23T10:00:00.000Z"
+        meta={{
+          questions: [
+            {
+              question: 'Which logger?',
+              header: 'Logger',
+              multiSelect: false,
+              options: [
+                { label: 'pino', description: 'fast' },
+                { label: 'winston', description: 'flexible' },
+              ],
+            },
+          ],
+          answers: [
+            {
+              questionIndex: 0,
+              header: 'Logger',
+              question: 'Which logger?',
+              selectedLabels: ['pino'],
+            },
+          ],
+          runId: 'r-1',
+        }}
+      />,
+    );
+    expect(html).toContain('user-choice-bubble');
+    expect(html).toContain('Which logger?');
+    expect(html).toContain('pino');
+    // 未选中的 option 不渲染
+    expect(html).not.toContain('flexible');
+  });
+
+  it('UserChoiceBubble multiSelect 渲染多个 selectedLabels', () => {
+    const html = renderToStaticMarkup(
+      <UserChoiceBubble
+        id="uc2"
+        text="pino, fastify"
+        timestamp="2026-09-23T10:00:00.000Z"
+        meta={{
+          questions: [
+            {
+              question: 'pick stacks',
+              header: 'Stack',
+              multiSelect: true,
+              options: [
+                { label: 'pino', description: '' },
+                { label: 'fastify', description: '' },
+                { label: 'koa', description: '' },
+              ],
+            },
+          ],
+          answers: [
+            {
+              questionIndex: 0,
+              header: 'Stack',
+              question: 'pick stacks',
+              selectedLabels: ['pino', 'fastify'],
+            },
+          ],
+          runId: 'r-1',
+        }}
+      />,
+    );
+    expect(html).toContain('pino');
+    expect(html).toContain('fastify');
+    expect(html).toContain('多选');
+    expect(html).not.toContain('koa');
+  });
+
+  it('UserChoiceBubble 缺 meta 走 fallback 路径', () => {
+    const html = renderToStaticMarkup(
+      <UserChoiceBubble
+        id="uc3"
+        text="pino"
+        timestamp="2026-09-23T10:00:00.000Z"
+        meta={undefined}
+      />,
+    );
+    expect(html).toContain('user-choice-bubble');
+    expect(html).toContain('pino');
+    // fallback 不应渲染 options 子列表
+    expect(html).not.toContain('user-choice-question');
   });
 
   it('ToolCard shows status + duration', () => {

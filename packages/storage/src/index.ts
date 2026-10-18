@@ -5,6 +5,7 @@ export * from './consent/consent-store.ts';
 export * from './db/connection.ts';
 export * from './db/migration-runner.ts';
 export * from './repos/event-store.ts';
+export * from './repos/human-input-pending-repository.ts';
 export * from './repos/memory-repository.ts';
 export * from './repos/repository.ts';
 export * from './repos/session-lock-repository.ts';
