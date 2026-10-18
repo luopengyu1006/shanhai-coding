@@ -60,6 +60,8 @@ describe('e2e ask_user path', () => {
   });
 
   it('activeSessionId 为 null 时不投影（多 session 隔离）', () => {
+    // §Bug2 §multi-session：active=null 时 reducer 不写 projected 字段，但**仍**
+    //   写真值进 pendingQuestionsBySession 全量缓存 —— 切回到该 session 时立刻投影。
     const s = sessionReducer(
       initialSessionState, // activeSessionId: null
       {
@@ -73,12 +75,10 @@ describe('e2e ask_user path', () => {
         },
       },
     );
-    // reducer 仍会写 pendingQuestion
-    expect(s.pendingQuestion).not.toBeNull();
-    // 但 AppPropsBootstrap 不会投影
-    const activeId = s.activeSessionId;
-    const projected = s.pendingQuestion !== null && activeId !== null ? s.pendingQuestion : null;
-    expect(projected).toBeNull();
+    // §Bug2 projected 字段保持 null —— UI 不弹卡（active 才能弹）
+    expect(s.pendingQuestion).toBeNull();
+    // §Bug2 全量缓存已写（切回时投影立刻出现）
+    expect(s.pendingQuestionsBySession[SID]?.requestId).toBe('req-test');
   });
 
   it('user answers → pendingQuestion/clear 清空（重置成初值）', () => {

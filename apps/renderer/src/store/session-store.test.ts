@@ -676,8 +676,13 @@ describe('sessionReducer — 未识别 event kind 静默', () => {
 //   pendingQuestion/clear 清空。
 describe('sessionReducer — §human-input question.asked + clear', () => {
   it('question.asked 写入 pendingQuestion + busy=false', () => {
-    const s = sessionReducer(
+    // §Bug2 §multi-session：先 setActive 让 reducer 把挂起落到 projected 字段
+    const active = sessionReducer(
       { ...initialSessionState, busy: true },
+      { type: 'setActive', sessionId: SID_A },
+    );
+    const s = sessionReducer(
+      active,
       {
         type: 'event',
         sessionId: SID_A,
@@ -702,12 +707,17 @@ describe('sessionReducer — §human-input question.asked + clear', () => {
     expect(s.busy).toBe(false);
     expect(s.pendingQuestion?.requestId).toBe('req-1');
     expect(s.pendingQuestion?.runId).toBe(RID_R1);
+    expect(s.pendingQuestion?.sessionId).toBe(SID_A);
+    // §Bug2：全量缓存也写到了
+    expect(s.pendingQuestionsBySession[SID_A]?.requestId).toBe('req-1');
     expect(s.pendingQuestion?.questions).toHaveLength(1);
     expect(s.lastAction).toBe('event:question.asked(req-1)');
   });
 
   it('pendingQuestion/clear 清空挂起', () => {
-    const withPending = sessionReducer(initialSessionState, {
+    // §Bug2 §multi-session：先 setActive 让 reducer 投影字段被问到时能落 projected
+    const active = sessionReducer(initialSessionState, { type: 'setActive', sessionId: SID_A });
+    const withPending = sessionReducer(active, {
       type: 'event',
       sessionId: SID_A,
       event: {
@@ -724,9 +734,10 @@ describe('sessionReducer — §human-input question.asked + clear', () => {
   });
 
   it('pendingQuestion 已是 null 时 clear 走 noop', () => {
+    // §Bug2：清时按 activeSessionId 定位 —— 无 active + 无缓存 → no-session 标记
     const s = sessionReducer(initialSessionState, { type: 'pendingQuestion/clear' });
     expect(s.pendingQuestion).toBeNull();
-    expect(s.lastAction).toBe('pendingQuestion/clear(noop)');
+    expect(s.lastAction).toBe('pendingQuestion/clear(no-session)');
   });
 });
 

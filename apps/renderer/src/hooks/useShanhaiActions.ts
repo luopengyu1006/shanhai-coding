@@ -509,6 +509,8 @@ export function useShanhaiActions(
   // §human-input：ask_user 卡片提交后调 IPC 'shanhai.question.answer'；
   //   成功（或后端返 E_NOT_FOUND / cancel 已 settle）后清空本地 pendingQuestion。
   //   失败 → 不清，等 runtime 重试或用户再次点提交（避免出现「已提交但 UI 仍弹卡」不一致）。
+  //   §Bug2：dispatch 清空时按 sid 精确定位（来自 input.sessionId = 真值 sid），
+  //   不依赖 activeSessionId —— 跨 session 切 tab 后清的是原 session 的挂起。
   const onAnswerQuestion = useCallback(
     async (input: {
       sessionId: string;
@@ -523,8 +525,10 @@ export function useShanhaiActions(
           cryptoRandomId(),
         ) as { ok: boolean; result?: { accepted: boolean }; error?: { code: string; userMessage: string } };
         if (env.ok) {
-          // 成功：让 store 清挂起；UI AskUserDialog 隐藏
-          store?.dispatch({ type: 'pendingQuestion/clear' });
+          store?.dispatch({
+            type: 'pendingQuestion/clear',
+            sessionId: input.sessionId as never,
+          });
         } else {
           // 失败：写 stderr；保持挂起（用户可重试或点取消）
           // eslint-disable-next-line no-console
@@ -547,26 +551,41 @@ export function useShanhaiActions(
   //     + 永久 resume payload（多 session 并发时还会污染其它 session 的同 key 清理路径）
   //   - 新通道 shanhai.question.cancel 走 Orchestrator.cancelHuman 原子清理三个资源。
   const onCancelQuestion = useCallback(
-    async (input: { sessionId: string; runId: string }): Promise<void> => {
+    // §Bug4：取消参数带 requestId —— 不再用 runId 推断（防止 stale 状态）。§Bug3：
+    //   sessionId 也来自 store 真值（挂起发生时的 sid），不依赖 caller 传。
+    async (input: {
+      sessionId: string;
+      requestId: string;
+      runId: string;
+    }): Promise<void> => {
       if (!api) return;
-      // §human-input：取消必须有 requestId；store.pendingQuestion 不匹配 → safe noop。
-      const pending = store?.getState().pendingQuestion;
-      if (!pending || pending.runId !== input.runId) {
+      // §human-input：取消必须有 requestId；store 全量缓存里查 ——
+      //   即使用户已切到别的 session，仍能 cancel 那个 session 的 ask。
+      const sidFromCache = (Object.values(
+        store?.getState().pendingQuestionsBySession ?? {},
+      ).find((q) => q.requestId === input.requestId)?.sessionId ?? null) as string | null;
+      // requestId 必须能 match 到一条挂起；否则 safe noop（避免误清）
+      const pendingAll = store?.getState().pendingQuestionsBySession ?? {};
+      if (Object.values(pendingAll).every((q) => q.requestId !== input.requestId)) {
         // eslint-disable-next-line no-console
         console.warn(
-          `[shanhai] onCancelQuestion: no pendingQuestion for runId=${input.runId} (skip cancel)`,
+          `[shanhai] onCancelQuestion: requestId=${input.requestId} not in pendingQuestionsBySession (skip cancel)`,
         );
         return;
       }
-      const { requestId } = pending;
       try {
         const env = (await api.invoke(
           'shanhai.question.cancel',
-          { requestId, reason: 'user_cancelled' },
+          { requestId: input.requestId, reason: 'user_cancelled' },
           cryptoRandomId(),
         )) as { ok: boolean; error?: { userMessage?: string; code?: string } };
         if (env.ok) {
-          store?.dispatch({ type: 'pendingQuestion/clear' });
+          // §Bug2：清时显式带 sid——按 sid 精确定位（不依赖 activeSessionId）。
+          //   sid 来自全量缓存反查 = 当时的真值。
+          store?.dispatch({
+            type: 'pendingQuestion/clear',
+            sessionId: sidFromCache as never,
+          });
         } else {
           // eslint-disable-next-line no-console
           console.warn(
@@ -577,7 +596,7 @@ export function useShanhaiActions(
         // eslint-disable-next-line no-console
         console.warn('[shanhai] question.cancel failed:', e);
       }
-      void input.sessionId;
+      void input.runId;
     },
     [api, store],
   );

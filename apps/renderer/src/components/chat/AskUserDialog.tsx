@@ -35,7 +35,7 @@ export interface AskUserDialogProps {
     requestId: string;
     answers: Record<string, string>;
   }): void;
-  onCancel(input: { sessionId: SessionId; runId: RunId }): void;
+  onCancel(input: { sessionId: SessionId; requestId: string; runId: RunId }): void;
 }
 
 export function AskUserDialog({
@@ -96,7 +96,9 @@ export function AskUserDialog({
     onSubmit({ sessionId, requestId, answers });
   }
   function handleCancel() {
-    onCancel({ sessionId, runId });
+    // §Bug4 §Bug3：取消按钮带 requestId —— store.pendingQuestion.sessionId 是挂起
+    //   时的真值 sid，requestId 是 bridge 唯一键；runId 仅做 fallback 日志用。
+    onCancel({ sessionId, requestId, runId });
   }
 
   return (

@@ -669,17 +669,15 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
       // v1.83 §B：把 store.runsBySession 投影进 AppProps.runsBySession，让中栏渲染
       //   InterleavedConversation 看到真实 run 记录（之前漏了 → runsBySession 始终空）
       ...(state.runsBySession ? { runsBySession: state.runsBySession } : {}),
-      // §human-input：把 store.pendingQuestion 投影给 AppProps。
-      //   仅当 activeSessionId 匹配时透传（多 session 隔离：非活跃 session 的 ask
-      //   不进 UI；后续 §0.5 P3 卡片会单独做。
-      pendingQuestion:
-        state.pendingQuestion !== null && activeId !== null
-          ? {
-              requestId: state.pendingQuestion.requestId,
-              runId: state.pendingQuestion.runId,
-              questions: state.pendingQuestion.questions,
-            }
-          : null,
+      // §human-input §Bug2 §Bug3：把 reducer 已投影的 pendingQuestion 直传给 AppProps。
+      //   - reducer 已保证「仅 activeSessionId 匹配时进 projected 字段」
+      //   - PendingQuestion.sessionId 字段是真值（来自 question.asked 时所在 session）
+      //   - 多 session 并发：切 tab 时 setActive 重投影；侧栏徽标由
+      //     pendingQuestionsBySession 派生 selectedSession 列表
+      pendingQuestion: state.pendingQuestion,
+      // §human-input §Bug2：完整 pendingQuestionsBySession 用于派生侧栏徽标。
+      //   App 内部 SessionList 据此对「有挂起的 session」加 ⚠️ 提示。
+      pendingQuestionsBySession: state.pendingQuestionsBySession,
       // §C+.6：把 store.sessions 投影进 AppProps.sessions，让 SessionList 看到
       //   真实新建的 session（之前 store 没管 → 永远是 emptyProps.sessions=[]，
       //   点「+ 新建」看不到任何变化）。

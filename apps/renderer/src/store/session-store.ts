@@ -109,12 +109,18 @@ export interface StoreDashboard {
 }
 
 /**
- * §human-input：当前 session 挂起的人类输入请求。
+ * §human-input：单条挂起的人类输入请求。
  *   由 `question.asked` event 触发 reducer 写入；renderer 弹 AskUserDialog 让用户答。
- *   提交后 onAnswerQuestion → IPC 'shanhai.question.answer' → 清除本字段。
- *   取消后 onCancelQuestion → IPC 'shanhai.session.interrupt' → 清除本字段。
+ *   提交后 onAnswerQuestion → IPC 'shanhai.question.answer' → reducer 删字段。
+ *   取消后 onCancelQuestion → IPC 'shanhai.question.cancel' → reducer 删字段。
+ *
+ *   §Bug2 §multi-session：本接口的 `sessionId` 字段是**挂起发生时的 session**
+ *   （不是当前 activeSessionId）—— 让 AskUserDialog 提交答案时能用真值调
+ *   IPC，避免「跨 session 切 tab 后 activeSessionId 跟挂起 sid 不匹配」的情况。
  */
 export interface PendingQuestion {
+  /** 挂起发生时所在的 sessionId（不可变；切 tab 也不变）。 */
+  sessionId: SessionId;
   requestId: string;
   runId: RunId;
   questions: readonly UserQuestion[];
@@ -140,9 +146,18 @@ export interface SessionState {
    *   切回会话时按 lastSeq 增量同步（fromSeq=lastSeq），
    *   实时事件和历史回放不会重复处理。 */
   lastSeqBySession: Record<SessionId, number>;
-  /** §human-input：当前激活 session 上挂起的人类输入请求。null = 无挂起。
-   *   仅活跃 session 会弹 AskUserDialog；非活跃 session 的挂起不进 UI（用户切回
-   *   时由 hydrateEvents / catch-up 重放 question.asked 重建）。 */
+  /** §human-input §Bug2 §multi-session：所有 session 上挂起的人类输入请求
+   *  全量缓存。**真相源** —— reducer case 'question.asked' 写入这里，
+   *  case 'pendingQuestion/clear' 按 sessionId 删除这里。
+   *  切 tab / 多并发：每个 session 各自可以挂一条 ask，互不覆盖。 */
+  pendingQuestionsBySession: Record<SessionId, PendingQuestion>;
+  /** §human-input：从 `pendingQuestionsBySession` 按 `activeSessionId` 投影出来的
+   *  单实例视图 —— 让现有 UI 接入点（main.tsx / AppPropsBootstrap）无需判断 sid。
+   *  - null = 无挂起 / 或挂起不在活跃 session
+   *  - reducer 在 setActive / question.asked / pendingQuestion/clear 三处都同步投影
+   *
+   *  §Bug2：旧版单实例字段「谁后写谁覆盖」被替换为全量缓存 + 投影；多 session 并发
+   *  互不干扰，切回旧 session 仍能看到自己 session 的 ask 卡片。 */
   pendingQuestion: PendingQuestion | null;
   /** 最近一次 dispatch 触发的 action 名（debug / 单测用） */
   lastAction: string | null;
@@ -178,8 +193,10 @@ export type SessionAction =
       sessionId: SessionId;
       lastSeq: number;
     }
-  /** §human-input：AskUserDialog 提交 / 取消后清空挂起。 */
-  | { type: 'pendingQuestion/clear' };
+  /** §human-input §Bug2：AskUserDialog 提交 / 取消后清空挂起。
+   *  sessionId 不传时按 activeSessionId 清（兼容旧 caller）；传时按精确 sid 清
+   *  （多 session 并发 / 切 tab 后**只清自己 session 的**，不误清其它挂起）。 */
+  | { type: 'pendingQuestion/clear'; sessionId?: SessionId };
 
 export const initialSessionState: SessionState = {
   messagesBySession: {},
@@ -198,6 +215,7 @@ export const initialSessionState: SessionState = {
   },
   lastBudgetAt: 0,
   lastSeqBySession: {},
+  pendingQuestionsBySession: {},
   pendingQuestion: null,
   lastAction: null,
 };
@@ -284,7 +302,14 @@ export function sessionReducer(state: SessionState, action: SessionAction): Sess
     case 'seed':
       return { ...state, messagesBySession: action.messagesBySession, lastAction: 'seed' };
     case 'setActive':
-      return { ...state, activeSessionId: action.sessionId, lastAction: 'setActive' };
+      // §Bug2：activeSessionId 变 → 重新投影 pendingQuestion。这样切回旧 session 时
+      //   若该 session 还有挂起，弹卡立刻出现。
+      return {
+        ...state,
+        activeSessionId: action.sessionId,
+        pendingQuestion: action.sessionId !== null ? state.pendingQuestionsBySession[action.sessionId] ?? null : null,
+        lastAction: 'setActive',
+      };
     case 'addSession': {
       // §C+.6：按 id 去重（同 sid 重复 addSession 仅更新时间戳）
       const idx = state.sessions.findIndex((s) => s.id === action.item.id);
@@ -294,13 +319,21 @@ export function sessionReducer(state: SessionState, action: SessionAction): Sess
           : [...state.sessions, action.item];
       return { ...state, sessions: next, lastAction: 'addSession' };
     }
-    case 'removeSession':
+    case 'removeSession': {
+      // §Bug2：删 session 时同时清掉该 sid 的 pending question，避免 stale cache。
+      const { [action.sessionId]: _cleared, ...restPending } = state.pendingQuestionsBySession;
+      void _cleared;
       return {
         ...state,
         sessions: state.sessions.filter((s) => s.id !== action.sessionId),
         activeSessionId: state.activeSessionId === action.sessionId ? null : state.activeSessionId,
+        pendingQuestionsBySession: restPending,
+        // §Bug2：若删的就是 active，同步把 projected pendingQuestion 清掉。
+        pendingQuestion:
+          state.activeSessionId === action.sessionId ? null : state.pendingQuestion,
         lastAction: 'removeSession',
       };
+    }
     case 'setSessions':
       return { ...state, sessions: [...action.sessions], lastAction: 'setSessions' };
     case 'updateSessionTitle': {
@@ -323,12 +356,31 @@ export function sessionReducer(state: SessionState, action: SessionAction): Sess
         lastAction: 'setLastSeq',
       };
     }
-    // §human-input：AskUserDialog 提交/取消成功后清空挂起。
-    case 'pendingQuestion/clear':
-      if (state.pendingQuestion === null) {
+    // §human-input §Bug2：清空挂起。按 sid 精确定位，**不误伤其它 session** 的挂起。
+    //   - sessionId 不传（兼容旧 caller）→ 按 activeSessionId 清
+    //   - sessionId 传 → 按 sid 清
+    //   - 同步清全量缓存中对应条目 + projected 字段。
+    case 'pendingQuestion/clear': {
+      const targetSid = (action.sessionId ?? state.activeSessionId) as SessionId | null;
+      if (targetSid === null) {
+        return { ...state, lastAction: 'pendingQuestion/clear(no-session)' };
+      }
+      const hadEntry = state.pendingQuestionsBySession[targetSid] !== undefined;
+      const { [targetSid]: _cleared, ...restPending } = state.pendingQuestionsBySession;
+      void _cleared;
+      if (!hadEntry) {
         return { ...state, lastAction: 'pendingQuestion/clear(noop)' };
       }
-      return { ...state, pendingQuestion: null, lastAction: 'pendingQuestion/clear' };
+      // §Bug2：projected 字段同步 —— 仅当清的就是当前 active 的
+      const projectedClear =
+        state.activeSessionId === targetSid ? null : state.pendingQuestion;
+      return {
+        ...state,
+        pendingQuestionsBySession: restPending,
+        pendingQuestion: projectedClear,
+        lastAction: 'pendingQuestion/clear',
+      };
+    }
     case 'event': {
       // docs/PLAN-multi-session-parallel P8：seq 守卫。
       //   缺省 seq（历史 catch-up 投影事件）→ 不守卫（by-runId 自然幂等）。
@@ -603,20 +655,30 @@ function reduceEvent(state: SessionState, sessionId: SessionId, ev: AgentEvent):
       return updateBudget(state, ev);
     case 'cost.cap.exceeded':
       return { ...state, busy: false, lastAction: `event:cost.cap.exceeded(${ev.reason})` };
-    // §human-input：ask_user 工具挂起 → 把请求存进 pendingQuestion，UI 弹 AskUserDialog。
-    //   仅当 active session 匹配时才更新（多 session 隔离：非活跃 session 的 ask
-    //   也会存，但 UI 只在 activeSessionId === sessionId 时弹卡；用户切回时由
-    //   history.load 走 eventsToHistoryTurns 重放 — 但 question.asked 不在重放路径
-    //   里；本期 user 需在原 session 内答；多 session + 长挂起是 §0.5 P3 后续卡）。
+    // §human-input §Bug2：ask_user 工具挂起 → 把请求存进 pendingQuestionsBySession
+    //   全量缓存（key=sessionId），projected pendingQuestion 按 activeSessionId
+    //   同步覆盖。多 session 并发互不干扰；用户切回旧 session 仍能看到自己 session 的 ask。
+    //   关键改动：ev 来自 sessionId 上下文（reduceEvent 的第二参数），用它做缓存 key —— 不会
+    //   出现「ev 没带 sid，由 reducer 误判该用谁的 sid」的情况。
     case 'question.asked': {
+      const cacheKey = sessionId;
       const nextPending: PendingQuestion = {
+        sessionId: cacheKey,
         requestId: ev.requestId,
         runId: ev.runId,
         questions: ev.questions,
       };
+      const nextCache: Record<SessionId, PendingQuestion> = {
+        ...state.pendingQuestionsBySession,
+        [cacheKey]: nextPending,
+      };
       return {
         ...state,
-        pendingQuestion: nextPending,
+        pendingQuestionsBySession: nextCache,
+        // §Bug2：仅当挂起的就是 active session 时同步到 projected 字段，UI 才弹卡。
+        //   切 tab 时由 setActive reducer 重投影 —— 当前活跃 session 已切换，弹卡立刻出现。
+        pendingQuestion:
+          state.activeSessionId === cacheKey ? nextPending : state.pendingQuestion,
         busy: false,
         lastAction: `event:question.asked(${ev.requestId})`,
       };

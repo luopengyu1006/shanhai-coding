@@ -203,17 +203,29 @@ export interface AppProps {
   ): void;
   // §human-input：ask_user 工具挂起时由 question.asked 事件驱动此字段。
   //   renderer 弹 AskUserDialog；提交后 onAnswerQuestion 调 IPC 'shanhai.question.answer'。
+  //   §Bug3：sessionId 字段是挂起发生时的 sid（不是 activeSessionId）—— 跨 session
+  //   切 tab 后提交答案也带原 sid，让 IPC / kernel 拿到正确上下文。
   pendingQuestion?: {
+    sessionId: string;
     requestId: string;
     runId: string;
     questions: readonly UserQuestion[];
   } | null;
+  // §human-input §Bug2：所有挂起请求的 per-session 缓存 —— 给侧栏 SessionList
+  //   用于「哪些 session 有未答 ask」徽标 + 派生 selectedSessionIds-by-pending。
+  pendingQuestionsBySession?: Record<string, {
+    sessionId: string;
+    requestId: string;
+    runId: string;
+    questions: readonly UserQuestion[];
+  }>;
   onAnswerQuestion?(input: {
     sessionId: string;
     requestId: string;
     answers: Record<string, string>;
   }): void;
-  onCancelQuestion?(input: { sessionId: string; runId: string }): void;
+  // §Bug4：取消按 requestId —— 不再 abort run，仅清 ask_user 挂起。
+  onCancelQuestion?(input: { sessionId: string; requestId: string; runId: string }): void;
   onSelectSession(id: string): void;
   onCreateSession(): void;
   // §19 M5+ / v1.92+ Models-rescue：模型切换回调（chat 头部 ModelSwitcher.onChanged）。
@@ -1272,10 +1284,14 @@ function buildOverlayNodes(props: AppProps): {
   //   AskUserDialog 永远 visible=false（emptyProps 路径不带这两个回调）。
   //   修后改为只检查 pendingQuestion；回调空时给 console.warn 让断点显式可见（避免
   //   「弹卡了但点提交没反应」静默失败）。
+  // §Bug3 §multi-session：sessionId 必须从 pendingQuestion.sessionId 取（挂起发生时的
+  //   sid），不能用 props.activeSessionId —— 用户切 tab 后 activeSessionId 已变化，
+  //   但 ask 卡片跟的是原 session 的 requestId，提交答案必须带回原 sid 才能让 kernel
+  //   resumeHuman 拿到正确的 payload。
   const askUserDialogNode = (
     <AskUserDialog
       visible={!!props.pendingQuestion}
-      sessionId={(props.activeSessionId ?? '') as never}
+      sessionId={(props.pendingQuestion?.sessionId ?? props.activeSessionId ?? '') as never}
       requestId={props.pendingQuestion?.requestId ?? ''}
       runId={(props.pendingQuestion?.runId ?? '') as never}
       questions={props.pendingQuestion?.questions ?? []}
