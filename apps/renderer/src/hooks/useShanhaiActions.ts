@@ -540,25 +540,44 @@ export function useShanhaiActions(
     [api, store],
   );
 
-  // §human-input：ask_user 卡片取消 = 中断当前 run；orchestrator.humanInputBridge
-  //   收到 abortRun 信号后 cancel 对应 request，forwardRequestPermission 的 wait
-  //   Promise resolve 为 { ok:false, cancelled:true } → runLoop 跳出 + 不写 run.completed。
-  //   同步清本地 pendingQuestion 避免「已中断但 UI 仍弹卡」状态。
+  // §human-input §Bug4：ask_user 卡片点「取消」时改调 IPC 'shanhai.question.cancel'
+  //   —— 替代 'shanhai.session.interrupt'。原因：
+  //   - session.interrupt 副作用太大 —— abort 整个 session 的 run 而非仅 ask_user
+  //   - 不会真正清理 ask_user 的 bridge entry + resume payload，留下 5min 内 zombie bridge
+  //     + 永久 resume payload（多 session 并发时还会污染其它 session 的同 key 清理路径）
+  //   - 新通道 shanhai.question.cancel 走 Orchestrator.cancelHuman 原子清理三个资源。
   const onCancelQuestion = useCallback(
     async (input: { sessionId: string; runId: string }): Promise<void> => {
       if (!api) return;
-      try {
-        await api.invoke(
-          'shanhai.session.interrupt',
-          input as never,
-          cryptoRandomId(),
+      // §human-input：取消必须有 requestId；store.pendingQuestion 不匹配 → safe noop。
+      const pending = store?.getState().pendingQuestion;
+      if (!pending || pending.runId !== input.runId) {
+        // eslint-disable-next-line no-console
+        console.warn(
+          `[shanhai] onCancelQuestion: no pendingQuestion for runId=${input.runId} (skip cancel)`,
         );
-      } catch {
-        /* 容忍网络错误——abortRun 本地也调一次更稳妥 */
+        return;
       }
-      // 调 abortRun 通过 IPC（已在 onInterrupt 走同样路径），
-      //   顺便清 UI 挂起避免残留。
-      store?.dispatch({ type: 'pendingQuestion/clear' });
+      const { requestId } = pending;
+      try {
+        const env = (await api.invoke(
+          'shanhai.question.cancel',
+          { requestId, reason: 'user_cancelled' },
+          cryptoRandomId(),
+        )) as { ok: boolean; error?: { userMessage?: string; code?: string } };
+        if (env.ok) {
+          store?.dispatch({ type: 'pendingQuestion/clear' });
+        } else {
+          // eslint-disable-next-line no-console
+          console.warn(
+            `[shanhai] question.cancel rejected: ${env.error?.userMessage ?? env.error?.code ?? 'unknown'}`,
+          );
+        }
+      } catch (e) {
+        // eslint-disable-next-line no-console
+        console.warn('[shanhai] question.cancel failed:', e);
+      }
+      void input.sessionId;
     },
     [api, store],
   );

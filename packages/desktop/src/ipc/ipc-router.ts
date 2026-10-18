@@ -547,6 +547,10 @@ export class IpcRouter {
       case 'shanhai.permission.decide':
       case 'shanhai.question.answer':
         return this.handleQuestionAnswer(envObj);
+      // §human-input §Bug4：UI 端 ask_user 卡片点「取消」时调本通道。
+      //   替代 `shanhai.session.interrupt` —— 不 abort 整个 run，只清挂起。
+      case 'shanhai.question.cancel':
+        return this.handleQuestionCancel(envObj);
       case 'shanhai.config.get':
       case 'shanhai.config.set':
       case 'shanhai.memory.list':
@@ -1396,6 +1400,57 @@ export class IpcRouter {
       return {
         ok: false,
         error: makeError('E_INTERNAL', `question.answer failed: ${msg}`, false),
+      };
+    }
+  }
+
+  // §human-input §Bug4：ask_user 卡片点「取消」时调 —— 比 session.interrupt 轻量：
+  //   不 abort 整个 run，仅清挂起的 ask_user 资源。orchestrator.cancelHuman 内部
+  //   完成 bridge.cancel + cleanupByRequestId + delete pendingHumanInputs[runId]。
+  //   UI 端先 dispatch pendingQuestion/clear → 再调本通道；后端失败 → UI 不清，
+  //   让用户重试点取消。
+  private async handleQuestionCancel(envObj: { params?: unknown }): Promise<unknown> {
+    const p = (envObj.params && typeof envObj.params === 'object' ? envObj.params : {}) as {
+      requestId?: unknown;
+      reason?: unknown;
+    };
+    if (typeof p.requestId !== 'string' || p.requestId.length === 0) {
+      return {
+        ok: false,
+        error: makeError('E_BAD_REQUEST', 'question.cancel: requestId required', false),
+      };
+    }
+    const orchestrator = (
+      this.runtime as unknown as {
+        orchestrator?: {
+          cancelHuman?: (i: unknown) => Promise<{ ok: boolean; reason?: string }>;
+        };
+      }
+    ).orchestrator;
+    if (!orchestrator?.cancelHuman) {
+      return {
+        ok: false,
+        error: makeError(
+          'E_NOT_READY',
+          'question.cancel: orchestrator.cancelHuman not available (humanInput bridge 未注入)',
+          false,
+        ),
+      };
+    }
+    try {
+      const result = await orchestrator.cancelHuman({
+        requestId: p.requestId,
+        ...(typeof p.reason === 'string' ? { reason: p.reason } : {}),
+      });
+      return {
+        ok: result.ok,
+        result: { cancelled: result.ok },
+      };
+    } catch (e) {
+      const msg = (e as Error).message ?? String(e);
+      return {
+        ok: false,
+        error: makeError('E_INTERNAL', `question.cancel failed: ${msg}`, false),
       };
     }
   }

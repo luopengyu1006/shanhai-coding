@@ -91,6 +91,10 @@ export interface HumanInputPending {
 export interface HumanInputResumePayload {
   sessionId: SessionId;
   runId: RunId;
+  /** 触发此挂起的人类输入请求 id（bridge.request() 生成的进程内唯一 id）。
+   *   §Bug1 §multi-session：resumeHuman 仅凭 requestId 提交通知，
+   *     findByRequestId() 用此字段反查 payload 的 (sessionId, runId)。*/
+  requestId: HumanInputRequestId;
   /** 上一轮 run 截至挂起前的 messageLog；不包含 ask_user 的 tool result（resume 时再 push）。 */
   messageLog: ReadonlyArray<LlmMessage>;
   /** 触发挂起的那个 ask_user toolCallId（kernel 内部追踪 id，UUID）—— resume 时把 answers
@@ -104,9 +108,30 @@ export interface HumanInputResumePayload {
   createdAt: IsoTimestamp;
 }
 
-/** Runtime 提供给 Orchestrator 的 resume 存储（duck-type；runtime 落到 SQLite）。 */
+/** Runtime 提供给 Orchestrator 的 resume 存储（duck-type；runtime 落到 SQLite）。
+ *   §Bug1 §multi-session：原版按 sessionId 维度覆盖，SingleInstancePool 下
+ *     多 session 并发 ask_user 时后写覆盖前写。改为按 (sessionId, runId) 二维 key：
+ *     - save() 同样 key 直接覆盖（同 run 反复挂起合法）
+ *     - delete() 精确按 (sid, runId) 单条清理（resume / cancel / abort 收尾）
+ *     - findByRequestId() 给 resumeHuman 用：从 bridge 的 requestId 反查 payload 的 runId
+ *       —— 避免 caller 必须已经知道 runId 才能 load。
+ */
 export interface HumanInputResumeStore {
   save(payload: HumanInputResumePayload): Promise<void>;
   load(sessionId: SessionId, runId: RunId): Promise<HumanInputResumePayload | null>;
   delete(sessionId: SessionId, runId: RunId): Promise<void>;
+  /**
+   * 给 Orchestrator.resumeHuman 用：从 UI/IPC 提交答案时只知道 requestId，
+   *   但 payload 是按 (sessionId, runId) 二维存的，所以需要 requestId → payload 反查。
+   *   没找到 → null（resumeHuman 抛 E_NOT_FOUND）。
+   *   §Bug1 §multi-session：requestId 是进程内唯一（bridge.request() 生成），
+   *   所以反查唯一。多 session 并发时各自 requestId 仍是唯一。
+   */
+  findByRequestId(requestId: HumanInputRequestId): Promise<HumanInputResumePayload | null>;
+  /**
+   * §Bug4：按 requestId 一次性清理 payload + 反查索引 —— 给 cancel / abort 路径用，
+   *   delete(sid, runId) 需要 caller 已知道 sid/runId，而 cancel 路径只传 requestId。
+   *   原子操作：索引删 + payload 删。
+   */
+  cleanupByRequestId(requestId: HumanInputRequestId): Promise<void>;
 }

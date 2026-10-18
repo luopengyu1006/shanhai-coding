@@ -101,6 +101,8 @@ const IPC_WHITELIST = Object.freeze([
   'shanhai.permission.rules.add',
   'shanhai.permission.rules.remove',
   'shanhai.question.answer',
+  'shanhai.question.cancel',
+
   // § config / memory / artifact / tool
   'shanhai.config.get',
   'shanhai.config.set',

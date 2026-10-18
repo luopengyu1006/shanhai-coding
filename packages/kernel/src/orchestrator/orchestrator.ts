@@ -207,7 +207,16 @@ export class Orchestrator {
     null;
   // §human-input：run 挂起点；executeTools 检测到 ask_user 挂起时填这个，runLoop 据此走
   //   收尾分支（不写 run.completed；改 awaiting_user 状态）。
-  private pendingHumanInput: {
+  //
+  // §Bug1 §multi-session：原版用单一 `pendingHumanInput` 字段，SingleInstancePool
+  //   下多 session 并发 ask_user 时第二个 set 会覆盖第一个 → 第一个 session 的
+  //   resumeHuman 拿不到 payload，messageLog invariant 报错。这里改成
+  //   per-sessionId + runId 双键 Map：
+  //     - ask_user A 挂起时 set(sessionId_A, runId_A, record_A)
+  //     - ask_user B 同时挂起时 set(sessionId_B, runId_B, record_B) 不干扰 A
+  //     - runLoop 收尾时按本 sessionId/runId 查自己的 record
+  //     - resumeHuman / cancel / abort / timeout 均按 sessionId+runId 删除
+  private readonly pendingHumanInputs = new Map<RunId, {
     requestId: HumanInputRequestId;
     /** kernel 内部追踪用 id（tool.call.requested 事件 / bridge 端追踪都基于这个）。 */
     toolCallId: ToolCallId;
@@ -221,7 +230,7 @@ export class Orchestrator {
     runId: RunId;
     messageLogRef: LlmMessage[];
     questions: import('@shanhai/contracts').HumanInputQuestion[];
-  } | null = null;
+  }>();
 
   constructor(deps: OrchestratorDeps) {
     this.deps = deps;
@@ -364,11 +373,22 @@ export class Orchestrator {
     } else {
       ac.abort();
     }
-    // §human-input：如果被 abort 的 run 正在挂等 ask_user，cancel 对应 request，
-    //   让 forwardRequestPermission 的 await wait 立即 resolve（cancelled 分支）。
-    if (this.pendingHumanInput && this.pendingHumanInput.runId === runId) {
-      const reqId = this.pendingHumanInput.requestId;
-      this.deps.humanInput?.cancel({ requestId: reqId, reason: `run aborted: ${reason}` });
+    // §human-input：被 abort 的 run 若挂等 ask_user，cancel 对应 request
+    //   让 forwardRequestPermission 的 wait resolve（cancelled 分支）；同时
+    //   把 per-runId Map 项 + resume payload 也清掉，避免后端资源残留。
+    //   §Bug1 §multi-session：先按 runId 取挂起记录，**仅清理本 run** 的资源
+    //   —— 不能误伤其它并发挂起的 session/runId。
+    const pendingRecord = this.pendingHumanInputs.get(runId);
+    if (pendingRecord) {
+      this.deps.humanInput?.cancel({
+        requestId: pendingRecord.requestId,
+        reason: `run aborted: ${reason}`,
+      });
+      // 删 resume payload（含 requestId 索引）—— 资源彻底清理，
+      //   否则 resume store 永久残留这条挂起记录。
+      void this.deps.humanInputResumeStore
+        ?.cleanupByRequestId(pendingRecord.requestId)
+        .catch(() => undefined);
     }
     return true;
   }
@@ -477,8 +497,9 @@ export class Orchestrator {
 
     // §human-input：ctx.requestPermission 转发时需要 sessionId/runId/messageLog 引用；
     //   在 runLoop 入口设上，runLoop 退出时清掉（避免下次 run 拿到上次的活跃 ctx）。
+    //   §Bug1 §multi-session：per-runId Map 项的清理由 runLoop 退出路径 + abortRun 路径负责，
+    //   新 run 进入**不再需要**显式清空所有挂起 —— 自己 runId 在 Map 里没条目即可。
     this.activeCtx = { sessionId, runId, messageLog };
-    this.pendingHumanInput = null;
 
     // §34.4.1 Phase 3 余项 / L1.6 / ADR-0068（v1.76）：activeSkill 数据源
     //   - classifier 注入 + query 非空 → 跑 classifyAndActivate 拿 { name, renderedBody }
@@ -628,21 +649,16 @@ export class Orchestrator {
         // §human-input：ask_user 触发挂起 → 不 continue，不写 run.completed；
         //   改 awaiting_user 状态、持久化 messageLog、跳出 runLoop。
         //   done Promise 仍 settle（status='awaiting_user'）让 caller / IPC 知道挂起点。
-        const suspended = this.pendingHumanInput as {
-          requestId: HumanInputRequestId;
-          toolCallId: ToolCallId;
-          sessionId: SessionId;
-          runId: RunId;
-          messageLogRef: LlmMessage[];
-          questions: import('@shanhai/contracts').HumanInputQuestion[];
-        } | null;
+        //   §Bug1 §multi-session：从 per-runId Map 里查本 run 的挂起记录 —— 不再
+        //     用单实例字段，避免多 session 并发覆盖。
+        const suspended = this.pendingHumanInputs.get(runId) ?? null;
         // eslint-disable-next-line no-console
         console.log(
-          `[shanhai:human-input] runLoop: executeTools done, pendingHumanInput=${
-            suspended === null ? 'null' : 'set'
-          } (runId match=${suspended?.runId === runId})`,
+          `[shanhai:human-input] runLoop: executeTools done, pendingHumanInputs has runId? ${
+            suspended !== null
+          }`,
         );
-        if (suspended !== null && suspended.runId === runId) {
+        if (suspended !== null) {
           // eslint-disable-next-line no-console
           console.log('[shanhai:human-input] runLoop: → handleAwaitingUserExit, return');
           await this.handleAwaitingUserExit(input, runId, startMs, runUsage);
@@ -705,10 +721,13 @@ export class Orchestrator {
         attrs: { turns: turnIndex },
       });
     }
-    // §human-input：runLoop 退出时清理 activeCtx / pendingHumanInput；避免下次 run
-    //   错拿上一轮字段。abortRun 路径也会读 pendingHumanInput 来 cancel 对应 request。
+    // §human-input：runLoop 退出时清理 activeCtx；按 runId 删 pendingHumanInputs 项
+    //   避免下次 run 错拿上一轮字段。abortRun 路径也会读 pendingHumanInputs 来
+    //   cancel 对应 request。
+    //   §Bug1 §multi-session：per-runId Map.delete(runId) 仅清本 run，**不误伤**
+    //   其它并发的 session/runId 挂起。
     this.activeCtx = null;
-    this.pendingHumanInput = null;
+    this.pendingHumanInputs.delete(runId);
     this.aborts.delete(runId);
   }
 
@@ -766,8 +785,10 @@ export class Orchestrator {
     // eslint-disable-next-line no-console
     console.log(`[shanhai:human-input] registered requestId=${req.requestId} questions=${questions.length}（不 await wait）`);
 
-    // 2) 设 pendingHumanInput 标记，让 runLoop 在 executeTools 后看到挂起。
-    this.pendingHumanInput = {
+    // 2) 设 per-runId 挂起记录到 Map，让 runLoop 在 executeTools 后看到挂起。
+    //   §Bug1 §multi-session：多 session 并发时按 runId 隔离 —— 第二个 session
+    //   触发 ask_user 不覆盖第一个。
+    this.pendingHumanInputs.set(ctx.runId, {
       requestId: req.requestId,
       toolCallId: input.toolCallId,
       llmToolCallId: input.llmToolCallId,
@@ -775,7 +796,7 @@ export class Orchestrator {
       runId: ctx.runId,
       messageLogRef: ctx.messageLog,
       questions,
-    };
+    });
 
     // 3) 返回 sentinel 给 ask_user.execute —— 不 push tool result，不 await。
     //    ask_user.execute 看到 { suspended:true, requestId } 应该识别为「runLoop 会挂起」
@@ -789,9 +810,10 @@ export class Orchestrator {
     };
   }
 
-  // §human-input：runLoop 在 executeTools 后检测到 pendingHumanInput 时调。
+  // §human-input：runLoop 在 executeTools 后检测到本 run 的 pendingHumanInput 时调。
   //   改 awaiting_user 状态、把 messageLog 落 resume store、emit run.completed
   //   status='awaiting_user' 给 UI（runHandle.done 仍 settle）。
+  //   §Bug1 §multi-session：从 per-runId Map 取挂起记录（不再用单实例字段）。
   private async handleAwaitingUserExit(
     input: StartInput,
     runId: RunId,
@@ -805,7 +827,7 @@ export class Orchestrator {
     },
   ): Promise<void> {
     const sessionId = input.sessionId;
-    const pending = this.pendingHumanInput;
+    const pending = this.pendingHumanInputs.get(runId);
     if (!pending || pending.runId !== runId) return;
 
     this.states.set(sessionId, 'awaiting_user');
@@ -815,6 +837,7 @@ export class Orchestrator {
         await this.deps.humanInputResumeStore.save({
           sessionId,
           runId,
+          requestId: pending.requestId,
           messageLog: pending.messageLogRef,
           pendingToolCallId: pending.toolCallId,
           llmToolCallId: pending.llmToolCallId,
@@ -865,6 +888,10 @@ export class Orchestrator {
   }
 
   // §human-input：public resume 入口。submit 答案 → 取 resume payload → 起新一轮 run。
+  //   §Bug1 §multi-session：payload 是按 (sessionId, runId) 二维存的；
+  //   resumeHuman 仅凭 requestId 提交，所以用 findByRequestId 反查拿到正确的
+  //   sessionId + runId（不能用 caller 传进来的 sessionId —— 它可能是过错的，
+  //   store 的真相才是权威），再清理 per-runId Map + resume payload。
   async resumeHuman(input: {
     sessionId: SessionId;
     requestId: HumanInputRequestId;
@@ -878,45 +905,89 @@ export class Orchestrator {
         'Orchestrator.resumeHuman: humanInputResumeStore not injected (required for resume)',
       );
     }
+    // §Bug1：用 requestId 反查而不是 caller 传进来的 sessionId —— payload 是真相源。
+    //   这保证多 session 并发时 resume 的是正确的那个挂起。
+    const payload = await this.deps.humanInputResumeStore.findByRequestId(input.requestId);
+    if (!payload) {
+      throw new Error(
+        `Orchestrator.resumeHuman: no resume payload for requestId=${input.requestId} (sessionId=${input.sessionId})`,
+      );
+    }
     const ok = this.deps.humanInput.submit({
       requestId: input.requestId,
       answers: input.answers,
     });
-    if (!ok) return null;
-
-    // v1 简化：同一 session 维度取最新一条 payload；bridge 内的 requestId 与 payload
-    //   的 runId 通过 listPending 拿 session→runId 映射（同一 session 不太可能同时
-    //   挂两次 ask_user —— UI 单卡片；并发的 run 由 RuntimePool 隔离 sessionId）。
-    const pendingList = this.deps.humanInput.listPending(input.sessionId);
-    // submit 后 request 已从 bridge 移除，所以这里只看 resume store；按 sessionId 维度即可。
-    void pendingList;
-    const payload = await this.deps.humanInputResumeStore.load(input.sessionId, '' as RunId);
-    if (!payload) {
+    if (!ok) {
       throw new Error(
-        `Orchestrator.resumeHuman: no resume payload for sessionId=${input.sessionId}`,
+        `Orchestrator.resumeHuman: humanInput.submit(requestId=${input.requestId}) returned false (bridge 已 timeout/cancel)`,
       );
     }
+    // 真正起新一轮 run 用 payload.sessionId —— 它是 ask_user 最初挂起时的 session，
+    //   不一定是 caller 当前 active session（同 session 切换场景下两者是一致的，但
+    //   多 session 隔离时可能不同 —— payload 是唯一权威）。
     const resumedLog: LlmMessage[] = [...payload.messageLog];
-    // §human-input：role:'tool'.toolCallId 必须等于 assistant 上一条 tool_calls[i].id
-    //   （assertInvariantBeforePush 检查）。assistant 的 tool_calls[i].id 是 LLM 给的 c.id，
-    //   不能用 kernel 内部追踪的 pendingToolCallId（UUID）。payload 里已有 llmToolCallId
-    //   —— 老 payload 缺此字段时降级用 pendingToolCallId（不匹配会抛 invariant；
-    //   生产代码需要 store migration，dev 阶段直接更新 store 即可）。
-    const toolCallIdForMessage: ToolCallId = (
-      (payload as { llmToolCallId?: string }).llmToolCallId ?? payload.pendingToolCallId
-    ) as ToolCallId;
     const toolMsg = this.buildToolResultLlmMessage(
-      toolCallIdForMessage,
+      payload.llmToolCallId as unknown as ToolCallId,
       'ask_user',
       JSON.stringify({ answers: input.answers }),
     );
     this.assertInvariantBeforePush(resumedLog, toolMsg);
     resumedLog.push(toolMsg);
+
+    // 资源清理（原子）：清 per-runId Map 项 + 删 resume payload（含 requestId 索引）。
+    //   §Bug1 §atomic-cleanup：提交成功后才清理；之前的 bug 是清理过早 + 不分 sid，
+    //   导致多 session 并发下残留 payload。
+    this.pendingHumanInputs.delete(payload.runId);
+    await this.deps.humanInputResumeStore.cleanupByRequestId(input.requestId);
+
     return this.start({
-      sessionId: input.sessionId,
+      sessionId: payload.sessionId,
       trigger: 'resume',
       _resumeMessageLog: resumedLog,
     });
+  }
+
+  // §human-input §Bug4：public cancel 入口。UI/IPC 端按 requestId 取消挂起的
+  //   ask_user，不 abort 整个 session 的 run —— 比 session.interrupt 轻量，
+  //   不会影响正在跑的其它 run，也能真清理掉 bridge 端 + resume store + Map 的资源。
+  //   资源清理顺序：bridge.cancel 立刻 resolve wait → cleanupByRequestId 删 store
+  //   + 索引 → 按 (sid, runId) 删 resume payload（兜底，索引如果失效）
+  //   → delete pendingHumanInputs[runId]。
+  //   §Bug1 §multi-session：仅清本 requestId 对应的 (sessionId, runId) 资源。
+  async cancelHuman(input: {
+    requestId: HumanInputRequestId;
+    reason?: string;
+  }): Promise<{ ok: true } | { ok: false; reason: 'no_pending' | 'store_missing' | 'humaninput_missing' }> {
+    if (!this.deps.humanInput) {
+      return { ok: false, reason: 'humaninput_missing' };
+    }
+    if (!this.deps.humanInputResumeStore) {
+      // store 缺：没法走 cleanupByRequestId；至少走 bridge.cancel 让 wait resolve。
+      this.deps.humanInput.cancel({
+        requestId: input.requestId,
+        ...(input.reason !== undefined ? { reason: input.reason } : {}),
+      });
+      return { ok: true };
+    }
+    // 先反查 payload 拿到精确的 (sessionId, runId) —— cancel 时不依赖 caller 知道 sid。
+    const payload = await this.deps.humanInputResumeStore.findByRequestId(input.requestId);
+    if (!payload) {
+      // 没有 payload：bridge entry 可能已经 timeout/cancel 过；noop 返 ok 不阻塞。
+      this.deps.humanInput.cancel({
+        requestId: input.requestId,
+        ...(input.reason !== undefined ? { reason: input.reason } : {}),
+      });
+      return { ok: true };
+    }
+    // bridge.cancel 让 wait resolve（cancelled 分支）。
+    this.deps.humanInput.cancel({
+      requestId: input.requestId,
+      ...(input.reason !== undefined ? { reason: input.reason } : {}),
+    });
+    // §Bug4：resource cleanup — 删 payload（含 requestId 索引）+ Map 项
+    await this.deps.humanInputResumeStore.cleanupByRequestId(input.requestId);
+    this.pendingHumanInputs.delete(payload.runId);
+    return { ok: true };
   }
 
   private createRunMessageCollector(history: StartInput['history']): {
@@ -1985,16 +2056,19 @@ export class Orchestrator {
       },
     });
     // §human-input：ask_user 走 forwardRequestPermission 拿到 { suspended: true } sentinel
-    //   后，pendingHumanInput 被 set。当前 tool 的「真 tool result」要等 resumeHuman 时
+    //   后，pendingHumanInputs[runId] 被 set。当前 tool 的「真 tool result」要等 resumeHuman 时
     //   才拼进 messageLog（带真实 answers），所以这里要 return null —— executeTools
     //   不会 push role:'tool' 消息（避免后续 resumeHuman 再 push 同 toolCallId 的
     //   role:'tool' 消息触发 assertInvariantBeforePush 重复 tool result 检查）。
     //   同时保留 tool.call.completed 事件（payload 用 inline 空文本占位 + suspended
     //   标记，renderer 仍能看到 tool 已「卡住」）。
-    if (c.name === 'ask_user' && this.pendingHumanInput?.runId === runId) {
+    //   §Bug1 §multi-session：从 per-runId Map 查本 run 的挂起记录。
+    if (c.name === 'ask_user' && this.pendingHumanInputs.has(runId)) {
       // §human-input：emit tool.call.completed 给 renderer 标记 tool 已「卡住」
       //   (suspended:true + requestId)，但**不** push role:'tool' 消息到 messageLog
       //   —— 真 tool result 由 resumeHuman 拼进新一轮 run 的 messageLog。
+      const pendingRecord = this.pendingHumanInputs.get(runId);
+      if (!pendingRecord) return null;
       await this.appendEventAndEmit(
         sessionId,
         {
@@ -2002,7 +2076,7 @@ export class Orchestrator {
           toolCallId: tcid,
           result: {
             kind: 'inline',
-            text: '{"suspended":true,"requestId":"' + this.pendingHumanInput.requestId + '"}',
+            text: '{"suspended":true,"requestId":"' + pendingRecord.requestId + '"}',
           },
           isError: false,
           durationMs: 0,
@@ -2014,7 +2088,7 @@ export class Orchestrator {
           toolCallId: tcid,
           result: {
             kind: 'inline',
-            text: '{"suspended":true,"requestId":"' + this.pendingHumanInput.requestId + '"}',
+            text: '{"suspended":true,"requestId":"' + pendingRecord.requestId + '"}',
           },
           isError: false,
           durationMs: 0,

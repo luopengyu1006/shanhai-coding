@@ -104,6 +104,7 @@ export type IpcChannel =
   | 'shanhai.permission.rules.add'
   | 'shanhai.permission.rules.remove'
   | 'shanhai.question.answer'
+  | 'shanhai.question.cancel'
   | 'shanhai.config.get'
   | 'shanhai.config.set'
   | 'shanhai.memory.list'
@@ -705,6 +706,7 @@ export const IPC_WHITELIST: readonly IpcChannel[] = [
   'shanhai.permission.rules.add',
   'shanhai.permission.rules.remove',
   'shanhai.question.answer',
+  'shanhai.question.cancel',
   'shanhai.config.get',
   'shanhai.config.set',
   'shanhai.memory.list',
