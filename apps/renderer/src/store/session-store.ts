@@ -726,6 +726,38 @@ function reduceEvent(state: SessionState, sessionId: SessionId, ev: AgentEvent):
     case 'permission.requested':
     case 'runtime.recovered':
       return { ...state, lastAction: `event:${ev.kind}` };
+    // §human-input §cross-restart-recovery（实时下发补齐）：ask_user 用户提交答案
+    //   后 kernel 同步 emit 本事件（orchestrator.resumeHuman）。reducer 把 role='user_choice'
+    //   的 StoreMessage 推到对应 session 的 messagesBySession —— ChatMessage 渲染
+    //   UserChoiceBubble（与 history.load 拉到 user_choice 走同一路径）。
+    //   - message.meta.userChoice 已强类型化（contracts.MessageMeta.userChoice），
+    //     直接透传到 StoreMessage.meta 即可。
+    //   - text 取 parts[0].text（user_choice 已规约 parts 长度=1：join selectedLabels）。
+    //   - id 用 `${kind}-${msgId}` 保证稳定（reducer 跑多次不重复）。
+    //   - seqGuard 已在 case 'event' 处理（重复 user.choice.recorded 也被守卫）。
+    case 'user.choice.recorded': {
+      const sid = ev.sessionId;
+      const text = (ev.message.parts ?? [])
+        .map((p) => (p.type === 'text' ? p.text : ''))
+        .join('');
+      const ucMeta = ev.message.meta?.userChoice ?? null;
+      const newMsg: StoreMessage = {
+        id: `user_choice-live-${ev.message.id}`,
+        role: 'user_choice',
+        text,
+        timestamp: ev.at,
+        ...(ucMeta ? { meta: { userChoice: ucMeta } } : {}),
+      };
+      const cur = state.messagesBySession[sid] ?? [];
+      return {
+        ...state,
+        messagesBySession: {
+          ...state.messagesBySession,
+          [sid]: [...cur, newMsg],
+        },
+        lastAction: `event:user.choice.recorded(${ev.runId})`,
+      };
+    }
   }
 }
 

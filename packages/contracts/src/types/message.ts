@@ -52,6 +52,28 @@ export interface MessageMeta {
   turnIndex?: number;
   truncated?: boolean;
   injectedFrom?: MemoryInjectionSource[];
+  /**
+   * §human-input §cross-restart-recovery：role='user_choice' 时填结构化问答数据。
+   *   renderer UserChoiceBubble 渲染时读 userChoice.questions / answers / selectedLabels。
+   *   与其它 meta 字段互斥语义（LLM 不读 user_choice message）—— 字段冗余存这里便于
+   *   history.load 单次 IO 拿到完整卡内容。
+   */
+  userChoice?: {
+    questions: Array<{
+      question: string;
+      header: string;
+      multiSelect: boolean;
+      options: Array<{ label: string; description: string }>;
+    }>;
+    answers: Array<{
+      questionIndex: number;
+      header: string;
+      question: string;
+      selectedLabels: string[];
+    }>;
+    /** 来源 runId —— renderer debug 用（多 session 切换时可定位） */
+    runId: RunId;
+  };
 }
 
 export interface Message {

@@ -156,6 +156,21 @@ export type AgentEvent =
       at?: IsoTimestamp;
     }
   | {
+      // §human-input §cross-restart-recovery（实时下发补齐）：ask_user 用户提交答案后
+      //   由 kernel orchestrator.resumeHuman 同步 emit。renderer reducer 据此把
+      //   role='user_choice' 的 StoreMessage 推到 messagesBySession，ChatMessage 渲染
+      //   UserChoiceBubble（与 history.load 拉到的 user_choice 共用同一条路径 —— 一致回显）。
+      //   * sessionId 必须带 —— 多 session 并发时 renderer 按 sid 投影写入。
+      //   * message 字段是结构化问答卡内容（与 SessionHistoryService.appendUserChoice
+      //     落 SQLite 的 role='user_choice' message 同源），包含 questions / answers /
+      //     selectedLabels + runId。
+      kind: 'user.choice.recorded';
+      sessionId: SessionId;
+      runId: RunId;
+      message: Message;
+      at: IsoTimestamp;
+    }
+  | {
       kind: 'runtime.recovered';
       sessionId: SessionId;
       recoveryPoint: RecoveryPoint;

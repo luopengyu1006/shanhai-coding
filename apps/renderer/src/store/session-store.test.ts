@@ -741,6 +741,166 @@ describe('sessionReducer — §human-input question.asked + clear', () => {
   });
 });
 
+// §human-input §cross-restart-recovery（实时下发补齐）：kernel orchestrator.resumeHuman
+//   提交 ask_user 答案后 emit 'user.choice.recorded'，reducer 把 role='user_choice'
+//   的 StoreMessage 推入对应 session 的 messagesBySession —— ChatMessage 渲染
+//   UserChoiceBubble（与 history.load 拉到 user_choice 走同一路径）。
+describe('sessionReducer — §human-input user.choice.recorded（实时下发）', () => {
+  // §human-input §cross-restart-recovery（实时下发补齐）：构造 user_choice Message。
+  //   Message.role 是 contracts.Role 联合（user/assistant/system/tool），不含 'user_choice'。
+  //   这里通过 `as never` cast 把 id / role / meta.userChoice 都放进去 —— 与生产
+  //   SessionHistoryService.appendUserChoice + kernel buildUserChoiceMessage 走同一份
+  //   duck-type 字符串流转。
+  function ucMsg(
+    id: string,
+    text: string,
+    runId: RunId,
+    opts: {
+      questions?: Array<{
+        question: string;
+        header: string;
+        multiSelect: boolean;
+        options: Array<{ label: string; description: string }>;
+      }>;
+      selectedLabels?: string[];
+    } = {},
+  ) {
+    const ucMeta = {
+      questions: opts.questions ?? [],
+      answers: [
+        {
+          questionIndex: 0,
+          header: opts.questions?.[0]?.header ?? '',
+          question: opts.questions?.[0]?.question ?? '',
+          selectedLabels: opts.selectedLabels ?? [],
+        },
+      ],
+      runId,
+    };
+    return {
+      id: id as never,
+      role: 'user_choice' as never,
+      parts: [{ type: 'text' as const, text }],
+      tokens: 0,
+      createdAt: '2026-10-13T10:00:00.000Z',
+      compactionLevel: 0 as never,
+      meta: { userChoice: ucMeta } as never,
+    };
+  }
+
+  it('user.choice.recorded → push user_choice StoreMessage 到 messagesBySession', () => {
+    const s = sessionReducer(initialSessionState, {
+      type: 'event',
+      sessionId: SID_A,
+      event: {
+        kind: 'user.choice.recorded',
+        sessionId: SID_A,
+        runId: RID_R1,
+        at: '2026-10-13T10:00:00.000Z' as never,
+        message: ucMsg('m-uc-1', 'pino', RID_R1, {
+          questions: [
+            {
+              question: 'Which logger?',
+              header: 'Logger',
+              multiSelect: false,
+              options: [
+                { label: 'pino', description: 'fast' },
+                { label: 'winston', description: 'flexible' },
+              ],
+            },
+          ],
+          selectedLabels: ['pino'],
+        }),
+      },
+    });
+    expect(s.messagesBySession[SID_A]).toHaveLength(1);
+    const msg = s.messagesBySession[SID_A]?.[0];
+    expect(msg?.role).toBe('user_choice');
+    expect(msg?.text).toBe('pino');
+    expect(msg?.meta?.userChoice?.questions[0]?.header).toBe('Logger');
+    expect(msg?.meta?.userChoice?.answers[0]?.selectedLabels).toEqual(['pino']);
+    expect(s.lastAction).toBe(`event:user.choice.recorded(${RID_R1})`);
+  });
+
+  it('user.choice.recorded 多 session：每个 session 各自维护 messagesBySession', () => {
+    const SID_B = asSessionId('sess_b_00000000000000000000000000000');
+    const afterA = sessionReducer(initialSessionState, {
+      type: 'event',
+      sessionId: SID_A,
+      event: {
+        kind: 'user.choice.recorded',
+        sessionId: SID_A,
+        runId: RID_R1,
+        at: '2026-10-13T10:00:00.000Z' as never,
+        message: ucMsg('m-uc-a', 'pino', RID_R1, { selectedLabels: ['pino'] }),
+      },
+    });
+    const afterB = sessionReducer(afterA, {
+      type: 'event',
+      sessionId: SID_B,
+      event: {
+        kind: 'user.choice.recorded',
+        sessionId: SID_B,
+        runId: RID_R2,
+        at: '2026-10-13T11:00:00.000Z' as never,
+        message: ucMsg('m-uc-b', 'winston', RID_R2, { selectedLabels: ['winston'] }),
+      },
+    });
+    expect(afterB.messagesBySession[SID_A]).toHaveLength(1);
+    expect(afterB.messagesBySession[SID_A]?.[0]?.text).toBe('pino');
+    expect(afterB.messagesBySession[SID_B]).toHaveLength(1);
+    expect(afterB.messagesBySession[SID_B]?.[0]?.text).toBe('winston');
+  });
+
+  it('user.choice.recorded 重复 dispatch（同一 messageId）→ reducer 不抛错，但 seq 守卫也未必拦（user_choice 来自 live 不带 seq）', () => {
+    // §0.4 fail-loud：live event 通常不带 seq（kernel 没明确 emit 序号），
+    //   重复 dispatch 不会触发 seqGuard（缺省视为未知）。Reducer 简单 push —— 但
+    //   StoreMessage.id 用 `${kind}-${msgId}` 派生，React 端 React key 同 id 仍会
+    //   被去重（不重复渲染）。
+    const ev: AgentEvent = {
+      kind: 'user.choice.recorded',
+      sessionId: SID_A,
+      runId: RID_R1,
+      at: '2026-10-13T10:00:00.000Z' as never,
+      message: ucMsg('m-uc-1', 'pino', RID_R1, { selectedLabels: ['pino'] }),
+    };
+    const once = sessionReducer(initialSessionState, { type: 'event', sessionId: SID_A, event: ev });
+    const twice = sessionReducer(once, { type: 'event', sessionId: SID_A, event: ev });
+    // 不抛错 + 两次都 push（reducer 不去重；上层 ChatMessage 用 React key 兜底）
+    expect(twice.messagesBySession[SID_A]).toHaveLength(2);
+    expect(twice.messagesBySession[SID_A]?.[0]?.id).toBe('user_choice-live-m-uc-1');
+    expect(twice.messagesBySession[SID_A]?.[1]?.id).toBe('user_choice-live-m-uc-1');
+  });
+
+  it('user.choice.recorded 缺 meta.userChoice → 仍 push StoreMessage（fallback 用 parts[0].text）', () => {
+    // 防御：未来某版本若 message.meta 缺 userChoice 字段（schema drift），reducer 仍能
+    //   渲染（UserChoiceBubble 走 fallback 路径）。
+    const s = sessionReducer(initialSessionState, {
+      type: 'event',
+      sessionId: SID_A,
+      event: {
+        kind: 'user.choice.recorded',
+        sessionId: SID_A,
+        runId: RID_R1,
+        at: '2026-10-13T10:00:00.000Z' as never,
+        message: {
+          id: 'm-uc-2' as never,
+          role: 'user_choice' as never,
+          parts: [{ type: 'text', text: 'fallback-text' }],
+          tokens: 0,
+          createdAt: '2026-10-13T10:00:00.000Z',
+          compactionLevel: 0 as never,
+          meta: {} as never,
+        },
+      },
+    });
+    const msg = s.messagesBySession[SID_A]?.[0];
+    expect(msg?.role).toBe('user_choice');
+    expect(msg?.text).toBe('fallback-text');
+    expect(msg?.meta?.userChoice).toBeUndefined();
+  });
+});
+
 // ─── docs/PLAN-multi-session-parallel P3 — setLastSeq 与 reducer 幂等 ─────
 describe('sessionReducer — PLAN P3 setLastSeq', () => {
   it('setLastSeq 写入 lastSeqBySession', () => {

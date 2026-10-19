@@ -51,6 +51,7 @@ import { PromptBuilder, type PromptBuildInput } from './../prompt/prompt-builder
 //   §3.2 DI：kernel 不依赖 plugins；duck-type SkillClassifierLike 由 desktop 注入
 //   SkillsLoaderRuntime 实例；未注入时 L1.6 路径不跑（与 overflowHealer 同型）
 import { classifyAndActivate, type LoadedSkillView } from './../prompt/skill-classifier.ts';
+import { buildUserChoiceMessage } from './../services/session-history.ts';
 import type { SnapshotTimingScheduler } from '../tools/snapshot-timing.ts';
 import type { ToolPipeline } from '../tools/tool-pipeline.ts';
 import type { LoopGuard } from './loop-guard.ts';
@@ -998,9 +999,25 @@ export class Orchestrator {
     //     payload.runId 即挂起时 runId —— 同步写 message 元数据用。
     //   - §0.1 hard rule 10：appendUserChoice 抛错静默（不阻塞 resume；history.load
     //     重放时这条 message 缺失不影响功能，仅少一个回显点）。
+    //
+    //   v1.96+ §实时下发补齐：appendUserChoice 写完后由 kernel 同步 emit
+    //     'user.choice.recorded' AgentEvent（§human-input 实时下发补齐）——
+    //     renderer reducer 据此推 user_choice StoreMessage 到 messagesBySession，
+    //     ChatMessage 渲染 UserChoiceBubble。实时弹卡与 history.load 走同一渲染路径，
+    //     不会出现「只在切到历史 session 才看到选项」的偏侧体验。
+    //   - emit 在 appendUserChoice 之后做（§0.1 hard rule 9：build & emit 用共享
+    //     buildUserChoiceMessage 保证字段一致；appendUserChoice 失败时 emit 也走 fallback
+    //     —— 用 kernel 自己构造的 message，不再依赖 appendUserChoice 返值）。
     if (this.deps.appendUserChoice) {
       const pendingRecord = this.pendingHumanInputs.get(payload.runId);
       const questions = pendingRecord?.questions ?? [];
+      const emitAt = this.deps.now();
+      const userChoiceMessage = buildUserChoiceMessage(
+        questions,
+        input.answers,
+        payload.runId,
+        emitAt,
+      );
       try {
         this.deps.appendUserChoice({
           sessionId: payload.sessionId,
@@ -1009,8 +1026,18 @@ export class Orchestrator {
           runId: payload.runId,
         });
       } catch {
-        // §0.1 hard rule 10：不阻塞 resumeHuman
+        // §0.1 hard rule 10：不阻塞 resumeHuman —— emit 仍按构造好的 message 走，
+        //   renderer 至少能拿到 live event（history.load 找不到 fallback 由 renderer 处理）。
       }
+      // 实时下发 user.choice.recorded 给 renderer —— 让 live session 也能立即显示
+      //   「我选了 pnpm」问答卡（与 history.load 拉同一字段）。
+      this.emit(payload.sessionId, {
+        kind: 'user.choice.recorded',
+        sessionId: payload.sessionId,
+        runId: payload.runId,
+        message: userChoiceMessage,
+        at: emitAt,
+      });
     }
 
     // 资源清理（原子）：清 per-runId Map 项 + 删 resume payload。

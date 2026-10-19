@@ -17,7 +17,15 @@
 //   鸭子类型依赖：SessionHistoryRepoLike / SessionHistoryEventStoreLike，调用方
 //   （bootstrapRuntime）注入真实 SessionRepository / EventStore。测试用 stub。
 
-import { asMessageId, type IsoTimestamp, newUuidV7, type SessionId } from '@shanhai/contracts';
+import {
+  asMessageId,
+  type HumanInputQuestion,
+  type IsoTimestamp,
+  type Message,
+  newUuidV7,
+  type RunId,
+  type SessionId,
+} from '@shanhai/contracts';
 
 // ───── 公共类型 ────────────────────────────────────────────────────────────────
 
@@ -43,6 +51,76 @@ export interface SessionHistorySearchHit {
   at: IsoTimestamp;
   /** 含 query 的 payload 文本片段（前后各 60 字符；query 居中） */
   snippet: string;
+}
+
+/**
+ * §human-input §cross-restart-recovery（实时下发补齐）：构造 user_choice Message
+ *   的纯函数。SessionHistoryService.appendUserChoice 与 kernel orchestrator.resumeHuman
+ *   都调本函数，保证「落库的 message」与「emit 的 user.choice.recorded event 里
+ *   message 字段」字段一致 —— renderer history.load 与 live event 渲染同一张卡。
+ *
+ *   为什么 role='user_choice' 不在 contracts Role 联合里：
+ *     - LLM 协议（OpenAI / Anthropic）只认 user / assistant / system / tool，
+ *       role='user_choice' 在 message_log 里属于「给 UI 看的、不喂 LLM」一类。
+ *     - message table 的 role 列是 TEXT NOT NULL 无 CHECK 约束，存任意字符串；
+ *       DB schema 不会因这条 role 拒绝。
+ *     - 上层（renderer reducer / ChatMessage）通过 duck-type 字符串比对识别。
+ */
+export function buildUserChoiceMessage(
+  questions: readonly HumanInputQuestion[],
+  answers: Readonly<Record<string, string>>,
+  runId: RunId,
+  at: IsoTimestamp,
+): Message {
+  // 拼 parts[0].text：把 selectedLabels 用 ", " 串成可读文本（renderer UserChoiceBubble
+  //   不依赖 parts[0].text；纯 fallback / 文本检索场景用）。
+  const joined = questions
+    .map((q, i) => answers[String(i)] ?? '')
+    .filter((s) => s.length > 0)
+    .join(', ');
+  // 结构化 answers：把"q0=pino" 拆成 { questionIndex, header, selectedLabels }
+  //   —— renderer 据此重渲染「我选了哪些 option」。
+  const structuredAnswers = questions.map((q, i) => {
+    const raw = answers[String(i)] ?? '';
+    const labels = raw
+      .split(',')
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0);
+    return {
+      questionIndex: i,
+      header: q.header,
+      question: q.question,
+      selectedLabels: labels,
+    };
+  });
+  // role 字面量字符串 —— 落库 / IPC envelope 都按字面量流转；上层通过 duck-type
+  //   字符串比对识别（renderer reducer、ChatMessage 渲染器）。MessageMeta.userChoice
+  //   已扩展为强类型（contracts MessageMeta.userChoice）。
+  const userChoiceRole = 'user_choice' as unknown as Message['role'];
+  return {
+    id: asMessageId(newUuidV7()),
+    role: userChoiceRole,
+    parts: [{ type: 'text', text: joined }],
+    // tokens 估 0：这条 message 不喂 LLM，不计入 context window。
+    tokens: 0,
+    createdAt: at,
+    compactionLevel: 0,
+    // meta JSON 序列化：UserChoiceMessage 完整数据（questions + answers + 拆解后的
+    //   selectedLabels）。renderer ChatMessage 渲染时读 meta.userChoice。
+    meta: {
+      userChoice: {
+        questions: questions.map((q) => ({
+          question: q.question,
+          header: q.header,
+          multiSelect: q.multiSelect,
+          options: q.options,
+        })),
+        answers: structuredAnswers,
+        // 来源 runId —— renderer debug 用（多 session 切换时可定位）
+        runId,
+      },
+    },
+  };
 }
 
 // ───── 鸭子类型 ────────────────────────────────────────────────────────────────
@@ -312,59 +390,12 @@ export class SessionHistoryService {
       ) => number;
     };
     if (typeof events.append !== 'function') return 0;
-    // 拼 parts[0].text：把 selectedLabels 用 ", " 串成可读文本（renderer UserChoiceBubble
-    //   不依赖 parts[0].text；纯 fallback / 文本检索场景用）。
-    const joined = questions
-      .map((q, i) => answers[String(i)] ?? '')
-      .filter((s) => s.length > 0)
-      .join(', ');
-    // 结构化 answers：把"q0=pino" 拆成 { questionIndex, header, selectedLabels }
-    //   —— renderer 据此重渲染「我选了哪些 option」。
-    const structuredAnswers = questions.map((q, i) => {
-      const raw = answers[String(i)] ?? '';
-      const labels = raw
-        .split(',')
-        .map((s) => s.trim())
-        .filter((s) => s.length > 0);
-      return {
-        questionIndex: i,
-        header: q.header,
-        question: q.question,
-        selectedLabels: labels,
-      };
-    });
-    const messageId = asMessageId(newUuidV7());
-    const message = {
-      id: messageId,
-      // role 是字面量字符串（message table TEXT NOT NULL 无 CHECK 约束）—— renderer
-      //   reducer 在 catch-up 投影时识别 "user_choice"，主对话气泡渲染 UserChoiceBubble。
-      //   LLM 永不读这条 message（OpenAI 协议只认 user / assistant / system / tool），
-      //   所以 role="user_choice" 在 LLM 视角是「不存在」—— 安全。
-      role: 'user_choice' as const,
-      parts: [{ type: 'text' as const, text: joined }],
-      // tokens 估 0：这条 message 不喂 LLM，不计入 context window。
-      tokens: 0,
-      createdAt: at,
-      compactionLevel: 0,
-      // meta JSON 序列化：UserChoiceMessage 完整数据（questions + answers + 拆解后的
-      //   selectedLabels）。renderer ChatMessage 渲染时读 meta.userChoice。
-      meta: {
-        userChoice: {
-          questions: questions.map((q) => ({
-            question: q.question,
-            header: q.header,
-            multiSelect: q.multiSelect,
-            options: q.options,
-          })),
-          answers: structuredAnswers,
-          // 来源 runId —— renderer debug 用（多 session 切换时可定位）
-          runId,
-        },
-      },
-    };
+    // §human-input §cross-restart-recovery：调用共享 buildUserChoiceMessage 构造 Message，
+    //   保证落库内容与 kernel emit 的 user.choice.recorded event.message 字段完全一致。
+    const message = buildUserChoiceMessage(questions, answers, runId, at);
     const event = {
       type: 'message.appended' as const,
-      messageId,
+      messageId: message.id,
       runId,
       message,
       at,

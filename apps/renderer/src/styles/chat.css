@@ -471,6 +471,190 @@
   margin: 0 10px;
 }
 
+/* ============================================================================
+ * user_choice 气泡 — §human-input §cross-restart-recovery（实时下发补齐）
+ *   与 AskUserDialog 同型风格（青铜 + 烛瞳辉光 + 素宣底），但去掉交互元素（不可改
+ *   答过的选项，仅做 audit 回显）。layout 走 .message-user（右侧 row-reverse）
+ *   与其它 user 消息对齐；card 用 bronze 主题与 AskUserDialog 视觉呼应。
+ * ========================================================================== */
+.message-user-choice {
+  flex-direction: row-reverse;
+  animation: zh-msg-in-right 380ms var(--zh-ease) both;
+}
+
+/* 头像：青铜印（与 user 朱砂印对应；区分「普通发言」与「问答回显」） */
+.message-user-choice .sender-avatar {
+  background: radial-gradient(
+    120% 120% at 30% 20%,
+    var(--zh-bronze-strong),
+    var(--zh-bronze) 60%,
+    var(--zh-bronze-deep)
+  );
+  border-color: var(--zh-bronze-deep);
+  box-shadow:
+    0 0 0 1px rgba(176, 138, 85, 0.4),
+    0 4px 12px var(--zh-bronze-glow),
+    inset 0 1px 0 rgba(255, 240, 210, 0.3);
+}
+.message-user-choice .sender-avatar::after {
+  border-color: rgba(255, 240, 210, 0.28);
+}
+.message-user-choice .sender-avatar-char {
+  color: #fff5e8;
+  text-shadow: 0 1px 0 rgba(0, 0, 0, 0.35);
+}
+
+.message-user-choice .message-meta {
+  justify-content: flex-end;
+}
+.message-user-choice .message-role-label {
+  color: var(--zh-bronze-strong);
+}
+
+/* §D 右对齐：user_choice 卡的 body 内部子元素右对齐 —— 配合 .user-choice-questions
+   width:fit-content 把收缩后的卡推回右侧，跟「择」avatar 聚成簇（与 user 文本气泡
+   的右对齐语义一致）。 */
+.message-user-choice .message-body {
+  align-items: flex-end;
+}
+
+/* 问答卡：青铜卡面 + 顶部铜金亮线（与 AskUserDialog 同型，去 dialog 阴影） */
+.user-choice-questions {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-width: 520px;
+  /* §D 右对齐：user_choice 卡要像「择」字一样靠右 —— 卡收缩到内容宽度，
+     配合 .message-user-choice .message-body align-items:flex-end 把卡推回右侧
+     与 avatar 聚成簇。width:100% 会让卡撑满 body 左侧 826px 与 avatar 脱节。 */
+  width: fit-content;
+}
+
+.user-choice-question {
+  position: relative;
+  background: var(--zh-bg-elevated);
+  border: 1px solid var(--zh-ink-dim);
+  border-radius: 8px;
+  padding: 12px 14px;
+  box-shadow: var(--zh-shadow-1), inset 0 1px 0 var(--zh-bronze-soft);
+}
+.user-choice-question::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 12px;
+  right: 12px;
+  height: 1px;
+  background: linear-gradient(
+    90deg,
+    transparent,
+    var(--zh-bronze) 20%,
+    var(--zh-bronze-strong) 50%,
+    var(--zh-bronze) 80%,
+    transparent
+  );
+  opacity: 0.7;
+}
+
+.user-choice-question-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px;
+  margin-bottom: 8px;
+  padding-bottom: 8px;
+  border-bottom: 1px dashed var(--zh-ink-dim);
+}
+.user-choice-question-header-text {
+  font-family: var(--zh-font-serif);
+  font-size: 13px;
+  color: var(--zh-bronze-strong);
+  letter-spacing: 0.08em;
+  font-weight: 600;
+}
+.user-choice-question-prompt {
+  flex: 1 1 100%;
+  font-size: 13px;
+  color: var(--zh-ink);
+  line-height: 1.45;
+  margin-top: 2px;
+}
+.user-choice-question-hint {
+  font-family: var(--zh-font-serif);
+  font-size: 11px;
+  color: var(--zh-ink-mute);
+  letter-spacing: 0.1em;
+  padding: 1px 6px;
+  border: 1px solid var(--zh-ink-dim);
+  border-radius: 3px;
+}
+
+/* 已选选项：青铜软底 + ✓ 朱砂 */
+.user-choice-options {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.user-choice-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 6px 8px;
+  border: 1px solid var(--zh-ink-dim);
+  border-radius: 4px;
+  background: var(--zh-bg-overlay);
+  font-size: 13px;
+}
+.user-choice-option.selected {
+  background: var(--zh-bronze-soft);
+  border-color: var(--zh-bronze);
+  box-shadow: inset 0 1px 0 rgba(232, 192, 122, 0.2);
+}
+.user-choice-option-glyph {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--zh-vermilion-strong);
+  flex-shrink: 0;
+  margin-top: 1px;
+}
+.user-choice-option-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.user-choice-option-label-text {
+  color: var(--zh-ink);
+  font-weight: 500;
+  line-height: 1.3;
+}
+.user-choice-option-desc {
+  color: var(--zh-ink-soft);
+  font-size: 12px;
+  line-height: 1.4;
+}
+.user-choice-option.empty {
+  color: var(--zh-ink-mute);
+  font-style: italic;
+}
+.user-choice-fallback-text {
+  color: var(--zh-ink-soft);
+  font-size: 13px;
+  font-style: italic;
+}
+
 /* ── 流式呼吸圆点 ────────────────────────────────────────────── */
 .streaming-dots {
   display: inline-flex;

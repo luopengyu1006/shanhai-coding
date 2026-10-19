@@ -124,6 +124,51 @@ describe('Renderer UI components', () => {
     expect(html).not.toContain('user-choice-question');
   });
 
+  // §human-input §cross-restart-recovery（实时下发补齐）：user_choice 气泡的 DOM
+  //   类名与 chat.css 中的山海烛龙主题匹配 —— bronze card / bronze avatar / 选项高亮
+  //   走 .user-choice-option.selected。CSS 改动时要回头同步测试。
+  it('UserChoiceBubble CSS classes 匹配山海烛龙主题（bronze card + selected option）', () => {
+    const html = renderToStaticMarkup(
+      <UserChoiceBubble
+        id="uc4"
+        text="pino"
+        timestamp="2026-09-23T10:00:00.000Z"
+        meta={{
+          questions: [
+            {
+              question: 'Which logger?',
+              header: 'Logger',
+              multiSelect: false,
+              options: [
+                { label: 'pino', description: 'fast' },
+                { label: 'winston', description: 'flexible' },
+              ],
+            },
+          ],
+          answers: [
+            {
+              questionIndex: 0,
+              header: 'Logger',
+              question: 'Which logger?',
+              selectedLabels: ['pino'],
+            },
+          ],
+          runId: 'r-1',
+        }}
+      />,
+    );
+    // 顶层 message + user_choice 角色类
+    expect(html).toContain('message-user-choice');
+    expect(html).toContain('data-role="user_choice"');
+    // 问答卡容器 + 每个 question 卡片
+    expect(html).toContain('user-choice-questions');
+    expect(html).toContain('user-choice-question');
+    // 已选 option 走 .selected 高亮（CSS 青铜软底 + ✓ 朱砂）
+    expect(html).toContain('user-choice-option selected');
+    // ✓ glyph
+    expect(html).toContain('user-choice-option-glyph');
+  });
+
   it('ToolCard shows status + duration', () => {
     const html = renderToStaticMarkup(
       <ToolCard

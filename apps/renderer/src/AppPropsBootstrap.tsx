@@ -145,36 +145,39 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
     }
   }
 
-  // v1.83 §B：订阅 shanhai.event 信道 → store.dispatch({ type:'event', ...})
-  //   真 LLM token 流通过这条线路推到中栏。每次 mount 只订阅一次；unmount 清。
-  //
-  //   §Dashboard-v2-auto-refresh：见下方 useEffect —— event 收到特定 kind 后
-  //   调 scheduleDashboardV2Refresh（debounce 1500ms），自动触发 fetchDashboardV2。
+  // v1.83 §B + v1.96+ §human-input §cross-restart-recovery：
+  //   历史：此 hook 原本把 IPC 事件 dispatch 进 SessionStore（store.dispatch
+  //     {type:'event', ...}）。v1.96+ 起 SessionStore 唯一的 IPC 订阅权威已搬到
+  //     StoreProvider（apps/renderer/src/store/use-session-store.tsx）—— 两个订阅
+  //     同时 dispatch 会让 user_choice.recorded / run.started 等事件 reducer 跑 2 次，
+  //     导致同一事件 push 多份 StoreMessage（如"我选了 pnpm"重复 3 次）。
+  //   现在：本 hook 只挂"非 SessionStore"副作用（dashboard refresh / synthetic-budget
+  //     / SessionDashboardStore 实时累加），不再 push SessionStore。
+  //   - 真 LLM token 流 / user_choice.recorded 等仍由 StoreProvider 唯一一条路径进 SessionStore。
+  //   - 每次 mount 只订阅一次（window flag 守）；unmount 清。
   // biome-ignore lint/correctness/useExhaustiveDependencies: flag 守"全局只订阅一次"语义,effect 不应在 deps 变化时重新执行
   useEffect(() => {
-    if (!api || !store) return undefined;
+    if (!api) return undefined;
     const flag = '__shanhai_event_subscribed__';
     const w = window as unknown as Record<string, unknown>;
     if (w[flag]) return undefined;
     w[flag] = true;
-    let n = 0;
     const off = api.onEvent((env) => {
       if (env?.channel !== 'shanhai.event') return;
       const ev = (env as { event?: AgentEvent }).event;
       if (!ev) return;
-      n += 1;
-      if (n <= 30) {
-      }
       try {
-        store.dispatch({ type: 'event', sessionId: env.sessionId, event: ev });
-        // §Dashboard-v2-auto-refresh：事件流触发 schedule；
-        //   schedule 闭包里再读 fetchDashboardV2 / scopeRef（在 effect 执行时已就绪）。
-        //   - run.completed：usage 表新增一条记录 → 4 路聚合可能都变了
-        //   - cost.cap.exceeded：全局费用上限状态变了 → budgetStatus 必须重拉
-        //   - budget.update：长 LLM 任务期间每 ~2s 一次（reducer 端 1s 节流）；
-        //     加它是为了让 context% / cache ratio 在任务中间可见（run.completed
-        //     之前的窗口期有 partial data），由我们的 1.5s debounce 兜底，不会风暴。
-        if (
+        // §E bugfix：去掉重复的 store.dispatch —— SessionStore 不再由此 hook 推进。
+        //   唯一推进路径：StoreProvider (use-session-store.tsx) 的 api.onEvent 订阅。
+        //   此 hook 仅跑 SessionStore 之外的副作用。
+      // §Dashboard-v2-auto-refresh：事件流触发 schedule；
+      //   schedule 闭包里再读 fetchDashboardV2 / scopeRef（在 effect 执行时已就绪）。
+      //   - run.completed：usage 表新增一条记录 → 4 路聚合可能都变了
+      //   - cost.cap.exceeded：全局费用上限状态变了 → budgetStatus 必须重拉
+      //   - budget.update：长 LLM 任务期间每 ~2s 一次（reducer 端 1s 节流）；
+      //     加它是为了让 context% / cache ratio 在任务中间可见（run.completed
+      //     之前的窗口期有 partial data），由我们的 1.5s debounce 兜底，不会风暴。
+      if (
           ev.kind === 'run.completed' ||
           ev.kind === 'cost.cap.exceeded' ||
           ev.kind === 'budget.update'
@@ -234,7 +237,7 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
         }
       } catch (e) {
         // eslint-disable-next-line no-console
-        console.warn(`[shanhai:bootstrap] store.dispatch(event) failed for kind=${ev.kind}:`, e);
+        console.warn(`[shanhai:bootstrap] side-effect handler failed for kind=${ev.kind}:`, e);
       }
     });
     return () => {
@@ -252,7 +255,7 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
     // scheduleDashboardV2Refresh / refreshTimerRef 是局部变量，每次 render 重新绑定；
     //   flag 守"全局只订阅一次"语义保证 effect 不会重复执行（即使 deps 变化）。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [api, store]);
+  }, [api]);
 
   // §P2-C2 — App mount 时拉历史会话列表 → store.sessions；按 localStorage 恢复激活态
   //   - actions.bootstrapSessionList 幂等；内部已用 useCallback 包好
