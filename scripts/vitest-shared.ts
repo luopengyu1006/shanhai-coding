@@ -50,11 +50,13 @@ const aliasEntries: AliasEntry[] = [
   { find: '@shanhai/cli', replacement: resolve(repoRoot, 'packages/cli/src/index.ts') },
 ];
 
-export function sharedTestConfig(): Pick<UserConfig, 'resolve' | 'cacheDir'> {
+export function sharedTestConfig(): Pick<UserConfig, 'resolve' | 'cacheDir' | 'test'> {
   return {
     resolve: {
       alias: aliasEntries,
     },
+    // Windows 上 git-heavy 用例（checkpoint 三方案回退）单测耗时 4~5s，默认 5s 会随机超时
+    test: { testTimeout: 15_000 },
     // §P1-E：vitest fsModuleCache — 把 node_modules transform 结果缓存到 .vitest-cache
     //   （renderer + tools-builtin + kernel 单测 transform 时间从 ~12s 降到 ~6s）
     //   CI 上建议在 worktree 内放（任务完成后清掉）；

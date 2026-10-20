@@ -134,9 +134,7 @@ describe('Orchestrator — 方案 A transcript replay', () => {
       (m) => m.role === 'assistant' && m.toolCalls?.some((c) => c.id === 'call_1'),
     );
     expect(assistantWithCalls).toBeDefined();
-    expect(secondReq?.messages[secondReq.messages.length - 1]).toMatchObject({
-      role: 'user',
-      content: 'follow up',
-    });
+    const lastUser = [...(secondReq?.messages ?? [])].reverse().find((m) => m.role === 'user');
+    expect(lastUser).toMatchObject({ role: 'user', content: 'follow up' });
   });
 });

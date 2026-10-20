@@ -13,6 +13,11 @@ export interface Migration {
   version: number;
   description: string;
   sql: string;
+  /**
+   * SQLite 的 foreign_keys 不能在事务内切换；需要重建被 CASCADE 引用的表时
+   * 由 runner 在事务外关闭外键、跑完迁移并做 integrity check 后再打开。
+   */
+  foreignKeysOff?: boolean;
 }
 
 export const MIGRATIONS: readonly Migration[] = [
@@ -22,6 +27,7 @@ export const MIGRATIONS: readonly Migration[] = [
     version: 3,
     description: 'session_interrupted_status',
     sql: MIGRATION_003_SESSION_INTERRUPTED_STATUS_SQL,
+    foreignKeysOff: true,
   },
   {
     version: 4,
@@ -85,16 +91,40 @@ export function currentVersion(db: DbHandle): number {
 export function runMigrations(db: DbHandle, migrations: readonly Migration[] = MIGRATIONS): number {
   ensureSchemaTable(db);
   const cur = currentVersion(db);
+  const latestKnown = migrations.reduce((max, m) => Math.max(max, m.version), 0);
+  if (cur > latestKnown) {
+    throw new Error(
+      `database schema version ${cur} is newer than code schema version ${latestKnown}; refusing to run migrations`,
+    );
+  }
   let applied = 0;
   const insertStmt = db.prepare(
     'INSERT INTO schema_version (version, applied_at, description) VALUES (?, ?, ?)',
   );
   for (const m of migrations) {
     if (m.version <= cur) continue;
-    db.transaction(() => {
-      db.exec(m.sql);
-      insertStmt.run(m.version, new Date().toISOString(), m.description);
-    })();
+    if (m.foreignKeysOff === true) {
+      db.exec('PRAGMA foreign_keys = OFF');
+      try {
+        db.transaction(() => {
+          db.exec(m.sql);
+          const violations = db.prepare('PRAGMA foreign_key_check').all();
+          if (violations.length > 0) {
+            throw new Error(
+              `migration ${m.version} violated foreign keys: ${JSON.stringify(violations)}`,
+            );
+          }
+          insertStmt.run(m.version, new Date().toISOString(), m.description);
+        })();
+      } finally {
+        db.exec('PRAGMA foreign_keys = ON');
+      }
+    } else {
+      db.transaction(() => {
+        db.exec(m.sql);
+        insertStmt.run(m.version, new Date().toISOString(), m.description);
+      })();
+    }
     applied += 1;
   }
   return applied;

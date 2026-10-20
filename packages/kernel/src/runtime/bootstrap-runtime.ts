@@ -63,6 +63,7 @@ import {
   DEFAULT_LOCAL_EMBEDDING_SPEC,
   EMPTY_RUN_USAGE,
   EmbeddingConsentMissingError,
+  newToolCallId,
 } from '@shanhai/contracts';
 import { createSnapshotSelector, Guard, type SnapshotSelector } from '@shanhai/guard';
 import {
@@ -399,6 +400,10 @@ export interface RuntimeBootstrapOptions {
   //   缺省 = { disabled: false }（开启：阻断重复 read / 同 args 失败重试）
   //   disabled = true 时 gate 整体放行（保留旧行为）
   preconditionGate?: { disabled?: boolean };
+  runLimits?: import('../orchestrator/orchestrator.ts').RunLimits;
+  // J-3 / P1：上下文窗口（tokens）。数字=固定；函数=按 session 现取
+  //   （切模型后下一次 run 生效）。缺省 120000。
+  windowTokens?: number | ((sessionId: SessionId) => number | undefined);
 }
 
 // §12.4 / §19 M5-07：session_lock TTL（heartbeat_at 早于 now-TTL 即视为崩溃遗留）
@@ -648,6 +653,68 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
     //     写 Session.activeSkill）
     //   - sessionRepo 注入 setActiveSkill duck-type（避免 kernel 强依赖 storage 包）
     ...(opts.skillClassifier ? { activeSkillClassifier: opts.skillClassifier } : {}),
+    ...(opts.runLimits !== undefined ? { runLimits: opts.runLimits } : {}),
+    ...(opts.windowTokens !== undefined ? { windowTokens: opts.windowTokens } : {}),
+    // P1 压缩治理：旧工具结果外部化到 ArtifactStore；摘要优先走 LLM（role=compactor），
+    //   未配置 provider 或调用失败时由 compactor 退回确定性摘要。
+    contextCompaction: {
+      externalize: async (input) => {
+        if (!input.sessionId || !input.runId) return null;
+        const put = await artifactStore.put(
+          {
+            sessionId: input.sessionId,
+            runId: input.runId,
+            toolCallId: input.toolCallId ? (input.toolCallId as never) : newToolCallId(),
+            toolName: input.toolName,
+            content: input.content,
+            mimeType: 'text/plain',
+          },
+          { source: `${input.toolName} (compacted)` },
+        );
+        return {
+          artifactId: put.handle.artifactId,
+          summary: put.handle.summary,
+          bytes: put.handle.totalBytes,
+        };
+      },
+      summarize: async ({ messages, goal, sessionId, runId }) => {
+        if (!opts.providers) return null;
+        const transcript = messages
+          .map(
+            (m) =>
+              `${m.role}: ${typeof m.content === 'string' ? m.content : JSON.stringify(m.content ?? '')}`,
+          )
+          .join('\n')
+          .slice(0, 24_000);
+        let text = '';
+        try {
+          const iter = opts.providers.chat({
+            role: 'compactor',
+            messages: [
+              {
+                role: 'system',
+                content:
+                  '你是上下文压缩器。把给定对话压缩为结构化摘要：任务目标、已完成动作、关键发现、未决问题。只输出摘要正文，不超过 800 字。',
+              },
+              { role: 'user', content: `任务目标: ${goal}\n\n对话:\n${transcript}` },
+            ],
+            meta: {
+              sessionId: sessionId ?? '',
+              runId: runId ?? '',
+              purpose: 'context_compaction',
+              attempt: 1,
+            },
+          });
+          for await (const chunk of iter as AsyncIterable<LlmStreamChunk>) {
+            if (chunk.type === 'text_delta') text += chunk.text;
+          }
+        } catch {
+          return null;
+        }
+        const trimmed = text.trim();
+        return trimmed.length > 0 ? { summary: trimmed } : null;
+      },
+    },
     // sessionRepo 始终注入：除了 activeSkill，还用于解析每个会话绑定的 workspaceRoot
     //   （resume / resumeHuman 不会重新传 root，缺了它 Guard 会退回全局默认根）。
     sessionRepo,

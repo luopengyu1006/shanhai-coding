@@ -9226,3 +9226,11 @@ vitest                               207 files / 3007 passed | 20 skipped | 2 to
 2026-10-18T02:15:35.3940725+08:00 | P11 | renderer | done | 分页 catch-up（PAGE_LIMIT=200, MAX_PAGES=50）；2 项新单测；3080/3080 全绿
 2026-10-18T02:19:41.5952121+08:00 | P9 | providers+kernel | done | prompt_cache_key 含 workspaceRoot + sessionId + cachePrefixHash；3 项新单测；3083/3083 全绿
 2026-10-18T02:20:40.3372734+08:00 | P9-P11 | providers+kernel+renderer | done | P9 cacheKey + P10 abortAllRuns + P11 分页 catch-up；3+2+2 项新单测；3083/3083 全绿；P12 E2E 任务卡 docs/E2E-multi-session.md（需人工执行）
+2026-10-21T01:58:00.0000000+08:00 | P0-A | kernel | done | run 生命周期收敛：abort/provider-error/budget 统一 finalize + 单次 run.completed；runCtxs 隔离多 run；runLimits + Session.budget 硬约束；+4 新单测
+2026-10-21T01:58:00.0000000+08:00 | P0-B | storage | done | migration 003 事务外 FK + foreign_key_check；迁移版本上界保护；EventStore.append 同事务投影 last_event_seq/status；+3 新单测
+2026-10-21T02:20:00.0000000+08:00 | P1-A | kernel | done | 新增 context-compactor：预算→工具结果外化→L1 摘要→硬丢弃三级压缩；overflow 自愈复用同一管线；transcript 上限随窗口；+7 新单测
+2026-10-21T02:20:00.0000000+08:00 | P1-B | kernel+storage | done | BudgetGovernor 接入每轮 observe/evaluate（≥75% warn，≥90% forceCompact）；ArtifactStore 外化 + LLM compactor 摘要由 bootstrap 注入；checkpoint 测试超时 15s
+2026-10-21T02:40:00.0000000+08:00 | P1-C | kernel+desktop | done | windowTokens 支持按 session 现取：desktop 从模型卡 maxContext 解析（session 绑定 → catalog 默认），run 开始时读一次；+4 新单测
+
+
+

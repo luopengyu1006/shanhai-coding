@@ -42,7 +42,15 @@ describe('Orchestrator main loop', () => {
 
   function buildOrchestrator(
     provider: MockProvider,
-    opts: { tracer?: import('@shanhai/contracts').Tracer } = {},
+    opts: {
+      tracer?: import('@shanhai/contracts').Tracer;
+      runLimits?: import('./orchestrator.ts').RunLimits;
+      windowTokens?: number | ((sid: import('@shanhai/contracts').SessionId) => number | undefined);
+      contextCompaction?: import('../context/context-compactor.ts').CompactionHooks;
+      chat?: (
+        req: import('@shanhai/contracts').LlmRequest,
+      ) => AsyncIterable<import('@shanhai/contracts').LlmStreamChunk>;
+    } = {},
   ) {
     const store = new EventStore(db);
     const tools = new Map([['read_file', readFileTool as never]]);
@@ -59,14 +67,19 @@ describe('Orchestrator main loop', () => {
       tools,
       pipeline,
       snapshot: makeNoopSnapshot(),
-      chat: () =>
-        provider.chatStream({
-          role: 'executor',
-          messages: [],
-          meta: { sessionId, runId: 'r' as never, purpose: 'x', attempt: 1 },
-        }),
+      chat:
+        opts.chat ??
+        (() =>
+          provider.chatStream({
+            role: 'executor',
+            messages: [],
+            meta: { sessionId, runId: 'r' as never, purpose: 'x', attempt: 1 },
+          })),
       now: () => '2026-09-23T10:00:00.000Z',
       ...(opts.tracer ? { tracer: opts.tracer } : {}),
+      ...(opts.runLimits ? { runLimits: opts.runLimits } : {}),
+      ...(opts.windowTokens !== undefined ? { windowTokens: opts.windowTokens } : {}),
+      ...(opts.contextCompaction ? { contextCompaction: opts.contextCompaction } : {}),
       stateOf: async () => 'await_input',
       publish: () => undefined,
     });
@@ -111,6 +124,86 @@ describe('Orchestrator main loop', () => {
     }, 30);
     await handle.done;
     expect(['await_input', 'failed']).toContain(o.getState(sessionId));
+  });
+
+  it('abort finalizes the run exactly once with status=interrupted', async () => {
+    const p = new MockProvider({
+      scenario: { id: 's', steps: [{ kind: 'text', text: 'slow' }], latencyMs: 200 },
+    });
+    const o = buildOrchestrator(p);
+    const completed: string[] = [];
+    o.subscribe(sessionId, (ev) => {
+      if (ev.kind === 'run.completed') completed.push(ev.status);
+    });
+    const handle = await o.start({ sessionId });
+    setTimeout(() => {
+      void handle.abort();
+    }, 30);
+    const outcome = await handle.done;
+    expect(outcome.status).toBe('interrupted');
+    expect(completed).toEqual(['interrupted']);
+    expect(o.getState(sessionId)).toBe('await_input');
+  });
+
+  it('enforces maxTurns and finalizes as budget_exceeded', async () => {
+    const p = new MockProvider({
+      scenario: {
+        id: 'limit',
+        steps: [
+          {
+            kind: 'tool_calls',
+            calls: [{ id: 'call_1', name: 'read_file', args: { path: '/missing-limit.txt' } }],
+          },
+        ],
+      },
+    });
+    const o = buildOrchestrator(p, { runLimits: { maxTurns: 1, onExceed: 'abort' } });
+    let alertAction: string | null = null;
+    o.subscribe(sessionId, (ev) => {
+      if (ev.kind === 'budget.alert') alertAction = ev.action;
+    });
+    const handle = await o.start({ sessionId, trigger: 'user', workspaceRoot: '/tmp' });
+    const outcome = await handle.done;
+    expect(outcome.status).toBe('budget_exceeded');
+    expect(alertAction).toBe('abort');
+    expect(o.getState(sessionId)).toBe('await_input');
+  });
+
+  it('isolates concurrent runs: aborting one does not finalize the other', async () => {
+    const sessionIdB = asSessionId('s_test_b');
+    new SessionRepository(db).create({
+      id: sessionIdB,
+      workspaceRoot: '/tmp',
+      projectKey: asProjectKeyId('p'),
+      profileId: asProviderId('default'),
+      budget: {
+        maxTokensPerRun: null,
+        maxCostUsdPerRun: null,
+        maxTokensPerSession: null,
+        maxCostUsdPerSession: null,
+        maxToolCallsPerRun: null,
+        maxWallClockMsPerRun: null,
+        onExceed: 'warn',
+      },
+    });
+    const slow = new MockProvider({
+      scenario: { id: 'slow', steps: [{ kind: 'text', text: 'slow' }], latencyMs: 150 },
+    });
+    const fast = new MockProvider({
+      scenario: { id: 'fast', steps: [{ kind: 'text', text: 'fast' }], latencyMs: 0 },
+    });
+    const o = buildOrchestrator(slow, {
+      chat: (req) =>
+        (req.meta.sessionId === sessionId ? slow : fast).chatStream(req as never) as never,
+    });
+    const handleA = await o.start({ sessionId, trigger: 'user' });
+    const handleB = await o.start({ sessionId: sessionIdB, trigger: 'user' });
+    const outcomeB = await handleB.done;
+    void handleA.abort();
+    const outcomeA = await handleA.done;
+    expect(outcomeB.status).toBe('completed');
+    expect(outcomeA.status).toBe('interrupted');
+    expect(o.activeRunIds()).toEqual([]);
   });
 
   it('returns RunHandle with abort and done', async () => {
@@ -697,9 +790,8 @@ describe('Orchestrator context overflow protection (J-3 / ADR-0033 L3.1 / L3.2 /
       tools,
       pipeline,
       snapshot: makeNoopSnapshot(),
-      // windowTokens=200 让 300 * ~30 token = 9000 token 触发 0.8 = 160 threshold
+      // windowTokens=200 → history 预算回退到 100，300 条历史必然超预算触发压缩
       windowTokens: 200,
-      truncationRatio: 0.5,
       keepRecentTurns: 4,
       chat: (req) => p.chatStream(req),
       now: () => '2026-09-23T10:00:00.000Z',
@@ -712,6 +804,104 @@ describe('Orchestrator context overflow protection (J-3 / ADR-0033 L3.1 / L3.2 /
     });
     await handle.done;
     expect(events).toContain('context.compacted');
+  });
+
+  it('injects the L1 summary from the compaction hook into the next request', async () => {
+    const longText = 'x'.repeat(120);
+    const hugeHistory: Array<{ role: 'user'; content: string }> = [
+      { role: 'user', content: 'first user message (must be preserved)' },
+    ];
+    for (let i = 0; i < 300; i += 1) {
+      hugeHistory.push({ role: 'user', content: `${longText} ${i}` });
+    }
+    const requests: Array<Array<{ role?: string; content?: unknown }>> = [];
+    const p = new MockProvider({
+      scenario: { id: 'compact', steps: [{ kind: 'text', text: 'ok' }] },
+    });
+    const o = new Orchestrator({
+      eventStore: new EventStore(db),
+      tools: new Map(),
+      pipeline: new ToolPipeline({
+        authorize: {
+          async authorize() {
+            return { allowed: true };
+          },
+        },
+        snapshot: makeNoopSnapshot(),
+      }),
+      snapshot: makeNoopSnapshot(),
+      windowTokens: 200,
+      keepRecentTurns: 4,
+      contextCompaction: {
+        summarize: async () => ({ summary: 'COMPACT_MARK 已完成若干步骤' }),
+      },
+      chat: (req) => {
+        requests.push(req.messages as never);
+        return p.chatStream(req);
+      },
+      now: () => '2026-09-23T10:00:00.000Z',
+      stateOf: async () => 'await_input',
+      publish: () => undefined,
+    });
+    const handle = await o.start({ sessionId, history: hugeHistory });
+    await handle.done;
+    expect(requests.length).toBeGreaterThan(0);
+    expect(JSON.stringify(requests[0])).toContain('COMPACT_MARK');
+    expect(JSON.stringify(requests[0])).toContain('first user message (must be preserved)');
+  });
+
+  it('windowTokens 按 session 现取：小窗口压缩、大窗口不压缩', async () => {
+    const hugeHistory: Array<{ role: 'user'; content: string }> = [];
+    for (let i = 0; i < 300; i += 1) {
+      hugeHistory.push({ role: 'user', content: `${'x'.repeat(120)} ${i}` });
+    }
+    const otherSession = asSessionId('s_test_big_window');
+    new SessionRepository(db).create({
+      id: otherSession,
+      workspaceRoot: '/tmp',
+      projectKey: asProjectKeyId('p'),
+      profileId: asProviderId('default'),
+      budget: {
+        maxTokensPerRun: null,
+        maxCostUsdPerRun: null,
+        maxTokensPerSession: null,
+        maxCostUsdPerSession: null,
+        maxToolCallsPerRun: null,
+        maxWallClockMsPerRun: null,
+        onExceed: 'warn',
+      },
+    });
+    const p = new MockProvider({
+      scenario: { id: 'w', steps: [{ kind: 'text', text: 'ok' }] },
+    });
+    const o = new Orchestrator({
+      eventStore: new EventStore(db),
+      tools: new Map(),
+      pipeline: new ToolPipeline({
+        authorize: {
+          async authorize() {
+            return { allowed: true };
+          },
+        },
+        snapshot: makeNoopSnapshot(),
+      }),
+      snapshot: makeNoopSnapshot(),
+      windowTokens: (sid) => (sid === sessionId ? 200 : 120_000),
+      contextCompaction: { summarize: async () => ({ summary: 'S' }) },
+      chat: (req) => p.chatStream(req),
+      now: () => '2026-09-23T10:00:00.000Z',
+      stateOf: async () => 'await_input',
+      publish: () => undefined,
+    });
+    const small: string[] = [];
+    o.subscribe(sessionId, (ev) => small.push(ev.kind));
+    await (await o.start({ sessionId, history: hugeHistory })).done;
+    expect(small).toContain('context.compacted');
+
+    const big: string[] = [];
+    o.subscribe(otherSession, (ev) => big.push(ev.kind));
+    await (await o.start({ sessionId: otherSession, history: hugeHistory })).done;
+    expect(big).not.toContain('context.compacted');
   });
 
   it('small messageLog does NOT trigger truncation', async () => {

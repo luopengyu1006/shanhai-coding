@@ -49,6 +49,7 @@ import { CrashWatcher, type CrashWatcherPayload } from '../runtime/crash-watcher
 import {
   chatAdapter,
   createSessionAwareChatAdapter,
+  resolveSessionWindowTokens,
   selectDesktopProvider,
 } from '../runtime/llm-bridge.ts';
 import { bootstrapRuntime, type RuntimeHandle } from '../runtime/runtime-bootstrap.ts';
@@ -228,6 +229,10 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
   let memoryInjectionEnabled = readMemoryInjectionEnabled(opts.dataDir);
   const getMemoryInjectionEnabled = (): boolean => memoryInjectionEnabled;
 
+  // P1 压缩治理：window 需在 runtime 就绪后才能按 session 读模型卡；
+  //   bootstrap 时先注入一个转发闭包，稍后赋值（kernel 在 run 开始时现取）。
+  let windowTokensForSession: ((sessionId: SessionId) => number | undefined) | null = null;
+
   // v1.92+ Models-rescue：先 bootstrapRuntime（拿到 sessionRepo），再把 sessionRepo
   //   注入 chatAdapter。sessionRepo 在 bootstrapRuntime 内部由 storage 装配，外部只能
   //   通过 runtime handle 反射拿（与 ipc-router / checkpoint-restore-handler 访问
@@ -258,6 +263,8 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
     },
     // v1.92+：开关 getter（assembleContext 每次现取，支持 hot-toggle）
     memoryInjectionEnabled: getMemoryInjectionEnabled,
+    // P1：上下文窗口按 session 的模型卡现取（run 开始时解析一次）
+    windowTokens: (sessionId) => windowTokensForSession?.(sessionId),
     // §19 M4-10 / ADR-0055：Skill 自动激活 classifier（duck-type；§3.2 DI 透传）
     //   SkillsLoaderRuntime.matchTrigger / activate 都符合 SkillClassifierLike；
     //   kernel 通过 PromptBuilder 跑 classifyAndActivate。
@@ -277,28 +284,34 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
     const orchestrator = (
       runtime as unknown as { orchestrator?: { setChat?: (chat: unknown) => void } }
     ).orchestrator;
-    if (
-      sessionRepo &&
-      typeof sessionRepo.getById === 'function' &&
-      orchestrator &&
-      typeof orchestrator.setChat === 'function'
-    ) {
+    if (sessionRepo && typeof sessionRepo.getById === 'function') {
       // §0.1 hard rule 10：闭包引用稳定（runtime 闭包持久；同进程内 sessionRepo.getById
       //   不会换实例）；每次调用现取 activeModelId 反映 SQLite 最新值。
-      const sessionAware = createSessionAwareChatAdapter({
-        dataDir: opts.dataDir,
-        getSessionActiveModelId: (sessionId) => {
-          try {
-            return sessionRepo.getById(sessionId as never)?.activeModelId ?? null;
-          } catch {
-            return null;
-          }
-        },
-      });
-      // 调 orchestrator.setChat —— 让 mid-run 模型切换立即生效（kernel 端 v1.92+ 增
-      // 加的公开方法；见 packages/kernel/src/orchestrator/orchestrator.ts setChat）。
-      orchestrator.setChat(sessionAware as never);
-      console.warn('[shanhai] LLM chat = session-aware (per-session provider, hot-toggle)');
+      const getSessionActiveModelId = (sessionId: SessionId): string | null => {
+        try {
+          return sessionRepo.getById(sessionId as never)?.activeModelId ?? null;
+        } catch {
+          return null;
+        }
+      };
+      // P1：同一份解析逻辑供 kernel 的 windowTokens（run 开始时读一次）。
+      windowTokensForSession = (sessionId) =>
+        resolveSessionWindowTokens({ dataDir: opts.dataDir, getSessionActiveModelId }, sessionId);
+
+      if (orchestrator && typeof orchestrator.setChat === 'function') {
+        const sessionAware = createSessionAwareChatAdapter({
+          dataDir: opts.dataDir,
+          getSessionActiveModelId,
+        });
+        // 调 orchestrator.setChat —— 让 mid-run 模型切换立即生效（kernel 端 v1.92+ 增
+        // 加的公开方法；见 packages/kernel/src/orchestrator/orchestrator.ts setChat）。
+        orchestrator.setChat(sessionAware as never);
+        console.warn('[shanhai] LLM chat = session-aware (per-session provider, hot-toggle)');
+      } else {
+        console.warn(
+          `[shanhai] LLM chat = single-provider fallback (sessionRepo=${!!sessionRepo}, setChat=${!!orchestrator?.setChat})`,
+        );
+      }
     } else {
       console.warn(
         `[shanhai] LLM chat = single-provider fallback (sessionRepo=${!!sessionRepo}, setChat=${!!orchestrator?.setChat})`,

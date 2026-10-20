@@ -25,7 +25,7 @@ import {
   type ProviderConfig,
   type SessionId,
 } from '@shanhai/contracts';
-import { type ModelCatalogEntry, loadModelsConfigAt } from '@shanhai/plugins';
+import { loadModelsConfigAt, type ModelCatalogEntry } from '@shanhai/plugins';
 import { OpenAiCompatibleProvider } from '@shanhai/providers';
 
 /**
@@ -54,9 +54,7 @@ function catalogEntryToProviderConfig(card: ModelCatalogEntry): ProviderConfig {
  *   否则 fallback 到 ~/.shanhai/config.json。
  * 返 { provider, source } —— source 给 main.ts console.warn 用。
  */
-export function selectDesktopProvider(opts?: {
-  dataDir?: string;
-}): {
+export function selectDesktopProvider(opts?: { dataDir?: string }): {
   provider: { chatStream(req: LlmRequest): AsyncIterable<LlmStreamChunk> };
   source: string;
 } {
@@ -122,6 +120,29 @@ export interface SessionAwareChatAdapterDeps {
   getSessionActiveModelId: (sessionId: SessionId) => string | null;
 }
 
+/**
+ * P1 压缩治理：按 session 解析当前模型卡的 maxContext（tokens）。
+ *   优先级与 provider 解析一致：session.activeModelId → catalog.activeModelId。
+ *   缺省 / 非法值返回 undefined，由 kernel 回退 120000。
+ */
+export function resolveSessionWindowTokens(
+  deps: SessionAwareChatAdapterDeps,
+  sessionId: SessionId,
+): number | undefined {
+  try {
+    const cfg = loadModelsConfigAt(deps.dataDir);
+    const sessionBound = deps.getSessionActiveModelId(sessionId);
+    const targetId = sessionBound ?? cfg.activeModelId;
+    if (!targetId) return undefined;
+    const card = cfg.models.find((m) => m.id === targetId);
+    const max = card?.maxContext;
+    if (typeof max !== 'number' || !Number.isFinite(max) || max < 1000) return undefined;
+    return Math.floor(max);
+  } catch {
+    return undefined;
+  }
+}
+
 export function createSessionAwareChatAdapter(
   deps: SessionAwareChatAdapterDeps,
 ): (req: LlmRequest) => AsyncIterable<LlmStreamChunk> {
@@ -165,9 +186,7 @@ export function createSessionAwareChatAdapter(
       : { provider: echoProvider, source: 'desktop-echo (no sessionId)' };
     const role = req.role;
     const msgs = req.messages?.length ?? 0;
-    process.stderr.write(
-      `[shanhai:chatAdapter] role=${role} messages=${msgs} source=${source}\n`,
-    );
+    process.stderr.write(`[shanhai:chatAdapter] role=${role} messages=${msgs} source=${source}\n`);
     let n = 0;
     let bytes = 0;
     let firstKind = '';

@@ -21,6 +21,7 @@ import type {
   RunHandle,
   RunId,
   RunOutcome,
+  RunStatus,
   RunUsage,
   Session,
   SessionId,
@@ -35,7 +36,7 @@ import {
   appendToolArgsFragment,
   canonicalStringify,
   EMPTY_RUN_USAGE,
-  estimateMessagesTokens,
+  estimateCharsToTokens,
   extractCompleteJsonObject,
   type LoopGuardObservation,
   newMessageId,
@@ -47,7 +48,13 @@ import {
 } from '@shanhai/contracts';
 import { sha256Hex } from '@shanhai/contracts/utils/sha256';
 import type { EventStore, UsageRepositoryHandle } from '@shanhai/storage';
-import { healOverflow } from '../context/overflow-healer.ts';
+import { BudgetGovernor } from '../context/budget-governor.ts';
+import {
+  type CompactionHooks,
+  compactContext,
+  countLlmMessagesTokens,
+  historyBudgetFor,
+} from '../context/context-compactor.ts';
 import type { CapDecision, GlobalCostCap } from './../cost/global-cost-cap.ts';
 import { PromptBuilder, type PromptBuildInput } from './../prompt/prompt-builder.ts';
 // §34.4.1 Phase 3 余项 / L1.6 / ADR-0068（v1.76）：activeSkill 数据源
@@ -97,12 +104,47 @@ export type AssembleContextFn = (
 ) => PromptBuildInput | Promise<PromptBuildInput>;
 
 // J-3 / ADR-0033 §2 L3.1 / L3.2：上下文溢出默认值。
-//   windowTokens 120000 与 gpt-4o 128k 窗口对齐；truncationRatio 0.8
-//   对齐 §6.8 BudgetGovernor 的 downgradeThreshold；keepRecentTurns=8
-//   与 TruncationPolicy hybrid 默认 softTurns 一致。
+//   windowTokens 120000 与 gpt-4o 128k 窗口对齐；keepRecentTurns=8
+//   与 TruncationPolicy hybrid 默认 softTurns 一致。实际压缩阈值由
+//   context-compactor 用 allocateContextBudget 从窗口扣除固定开销后计算。
 const DEFAULT_WINDOW_TOKENS = 120000;
-const DEFAULT_TRUNCATION_RATIO = 0.8;
 const DEFAULT_KEEP_RECENT_TURNS = 8;
+const DEFAULT_MAX_TURNS = 200;
+
+export interface RunLimits {
+  maxTurns?: number;
+  maxTokensPerRun?: number | null;
+  maxCostUsdPerRun?: number | null;
+  maxToolCallsPerRun?: number | null;
+  maxWallClockMsPerRun?: number | null;
+  onExceed?: 'warn' | 'downgrade_model' | 'compact' | 'pause' | 'abort';
+}
+
+interface ResolvedRunLimits {
+  maxTurns: number;
+  maxTokensPerRun: number | null;
+  maxCostUsdPerRun: number | null;
+  maxToolCallsPerRun: number | null;
+  maxWallClockMsPerRun: number | null;
+  onExceed: NonNullable<RunLimits['onExceed']>;
+}
+
+type RunContext = {
+  sessionId: SessionId;
+  runId: RunId;
+  messageLog: LlmMessage[];
+  overflowRetryCount: number;
+  terminal: RunStatus | null;
+  remainingBudget: { remainingTokens: number; remainingMs: number };
+  windowTokens: number;
+  fixedContextTokens: number;
+  forceCompact: boolean;
+  lastBudgetAction: string | null;
+};
+
+type RunLimitBreach = {
+  reason: string;
+};
 
 export interface OrchestratorDeps {
   eventStore: EventStore;
@@ -143,17 +185,18 @@ export interface OrchestratorDeps {
   //   → 自动调 read_file 把当前内容附在错误文本后）。未注入时不做事。
   recovery?: 'auto';
   // J-3 / ADR-0033 · L3.1 / L3.2：上下文溢出保护。
-  //   - windowTokens：LLM 上下文窗口（tokens）；未注入时默认 120000（与 gpt-4o 对齐）
-  //   - truncationRatio：messageLog tokens / windowTokens 超过此比例触发截断；
-  //     默认 0.8（§6.8 BudgetGovernor 的 downgradeThreshold）
-  //   - keepRecentTurns：sliding_window 保留最近 N 轮；默认 8（每轮 2 条消息）
+  //   - windowTokens：LLM 上下文窗口（tokens），可为常量或按 session 现取（模型切换后
+  //     下一次 run 生效）；未注入/非法时默认 120000（与 gpt-4o 对齐）
+  //   - keepRecentTurns：压缩时保留最近 N 轮；默认 8（每轮 2 条消息）
+  //   - contextCompaction：工具结果外化 / L1 摘要 hook；未注入时用确定性摘要
   //   触发后 emit 'context.compacted' 事件（与 §6.6 同语义）。
-  windowTokens?: number;
-  truncationRatio?: number;
+  windowTokens?: number | ((sessionId: SessionId) => number | undefined);
   keepRecentTurns?: number;
+  contextCompaction?: CompactionHooks;
   // [PROGRESS §82] / ADR-0064 / §34.4.1 L3.3：可选 OverflowHealer 注入；
   //   disabled=true 完全跳过 heal 路径（§0.1 硬规则 9 守门 + 沙箱模式下不可用）。
   overflowHealer?: { disabled?: boolean; maxRetries?: number };
+  runLimits?: RunLimits;
   // [PROGRESS §86] / ADR-0068 / §34.4.1 L1.6（v1.76）：可选 activeSkill
   //   classifier 注入；未注入时 L1.6 写入路径不跑（与 overflowHealer 同型
   //   「可选 + §0.1 hard rule 10 不阻塞」）。
@@ -173,6 +216,7 @@ export interface OrchestratorDeps {
     getById(id: SessionId): {
       totals: import('@shanhai/contracts').Session['totals'];
       workspaceRoot?: string;
+      budget?: import('@shanhai/contracts').Session['budget'];
     } | null;
     updateTotals(id: SessionId, totals: import('@shanhai/contracts').Session['totals']): void;
   };
@@ -245,18 +289,7 @@ export class Orchestrator {
   private readonly aborts = new Map<RunId, AbortController>();
   // docs/PLAN-multi-session-parallel P8：handler 可选收 seq 第二参数（向后兼容）。
   private readonly handlers = new Map<SessionId, Set<(e: AgentEvent, seq?: number) => void>>();
-  // [PROGRESS §82] / ADR-0064 / §34.4.1 L3.3：overflow 重试计数（per-instance）。
-  //   由 OrchestratorDeps.overflowHealer.maxRetries 控制上限（默认 1）；实例级
-  //   私有不跨 run 共享（每次 .start 调用都新建实例；不是真正的 session 持久）。
-  //   v1 简化：单 run 内计数一次（fail 即停）；与 §6.6「最多 3 步」语义对齐但每步
-  //   失败不再继续（避免无限循环）。
-  private overflowRetryCount?: number;
-  // §human-input：当前 run 上下文，供 ctx.requestPermission 转发时拿到 sessionId / runId；
-  //   多 session 并行下用 activeContexts map（sessionId → { runId, messageLog 快照引用 }）。
-  //   v1 简化：单实例 Orchestrator 不真正并发多个 run（pool 在外层隔离），这里用一个
-  //   字段足够；若将来 orchestrator 自身并发再加 map。
-  private activeCtx: { sessionId: SessionId; runId: RunId; messageLog: LlmMessage[] } | null =
-    null;
+  private readonly runCtxs = new Map<RunId, RunContext>();
   // §human-input：run 挂起点；executeTools 检测到 ask_user 挂起时填这个，runLoop 据此走
   //   收尾分支（不写 run.completed；改 awaiting_user 状态）。
   //
@@ -268,21 +301,24 @@ export class Orchestrator {
   //     - ask_user B 同时挂起时 set(sessionId_B, runId_B, record_B) 不干扰 A
   //     - runLoop 收尾时按本 sessionId/runId 查自己的 record
   //     - resumeHuman / cancel / abort / timeout 均按 sessionId+runId 删除
-  private readonly pendingHumanInputs = new Map<RunId, {
-    requestId: HumanInputRequestId;
-    /** kernel 内部追踪用 id（tool.call.requested 事件 / bridge 端追踪都基于这个）。 */
-    toolCallId: ToolCallId;
-    /** LLM 给的 tool_call.id（assistant 消息 tool_calls[i].id 用的也是它）。
-     *   resumeHuman() push role:'tool' 时必须用此 id，否则会触发 assertInvariantBeforePush
-     *   "toolCallId does not match any preceding assistant(tool_calls).id"。
-     *   二者差异：toolCallId = newToolCallId()（UUID 内部追踪），
-     *   llmToolCallId = LLM 回的 call_xxx（assistant.tool_calls[i].id）。 */
-    llmToolCallId: string;
-    sessionId: SessionId;
-    runId: RunId;
-    messageLogRef: LlmMessage[];
-    questions: import('@shanhai/contracts').HumanInputQuestion[];
-  }>();
+  private readonly pendingHumanInputs = new Map<
+    RunId,
+    {
+      requestId: HumanInputRequestId;
+      /** kernel 内部追踪用 id（tool.call.requested 事件 / bridge 端追踪都基于这个）。 */
+      toolCallId: ToolCallId;
+      /** LLM 给的 tool_call.id（assistant 消息 tool_calls[i].id 用的也是它）。
+       *   resumeHuman() push role:'tool' 时必须用此 id，否则会触发 assertInvariantBeforePush
+       *   "toolCallId does not match any preceding assistant(tool_calls).id"。
+       *   二者差异：toolCallId = newToolCallId()（UUID 内部追踪），
+       *   llmToolCallId = LLM 回的 call_xxx（assistant.tool_calls[i].id）。 */
+      llmToolCallId: string;
+      sessionId: SessionId;
+      runId: RunId;
+      messageLogRef: LlmMessage[];
+      questions: import('@shanhai/contracts').HumanInputQuestion[];
+    }
+  >();
 
   constructor(deps: OrchestratorDeps) {
     this.deps = deps;
@@ -340,19 +376,11 @@ export class Orchestrator {
       runId,
       workspaceRoot: this.getWorkspaceRoot(input),
     });
-    this.runLoop(input, runId, ac.signal).catch((e) => {
-      // 方案 A：异常退出也尽量保住本轮已产生的完整 transcript（best-effort）。
-      const ctx = this.activeCtx;
-      if (ctx && ctx.sessionId === input.sessionId && ctx.runId === runId) {
-        this.persistPromptTranscript(ctx.sessionId, ctx.messageLog);
-        this.activeCtx = null;
+    this.runLoop(input, runId, ac.signal).catch(async (e) => {
+      const runCtx = this.runCtxs.get(runId);
+      if (runCtx) {
+        this.persistPromptTranscript(runCtx.sessionId, runCtx.messageLog);
       }
-      // J-DIAG / ADR-0033 §1 L0.x：暴露 stack 便于定位真接 LLM 失败根因。
-      //   之前 message 字段常为空（throw 非 Error 对象 / Error.message=''），
-      //   createDebugPublish 截 200 字节把 stack 也吞了——外部只能看到
-      //   E_INTERNAL / message="" 的无语义信号，无法判别是 fetch ENOTFOUND、
-      //   assembleLlmRequest 类型错误、还是 SQLite 写入错。提至 1200 字符
-      //   + 改用 stack ?? String(e) 是 §0.1 硬规则 10 的最小成本前置诊断。
       const err = e as Error;
       const detail = err?.stack ?? String(e);
       this.deps.publish({
@@ -363,16 +391,31 @@ export class Orchestrator {
         userMessage: 'Orchestrator 内部错误',
         retryable: false,
       });
-      // 主循环异常也必须收尾：置 failed 并广播 run.completed，
-      //   否则 RunHandle.done 永不 settle，调用方只能一直等（§10.2）
       this.states.set(input.sessionId, 'failed');
-      this.emit(input.sessionId, {
-        kind: 'run.completed',
-        runId,
-        status: 'failed',
-        usage: emptyUsage(),
-      });
-      this.aborts.delete(runId);
+      try {
+        await this.appendRunCompletedEvent(
+          input.sessionId,
+          runId,
+          0,
+          Date.now(),
+          { promptTokens: 0, completionTokens: 0, cachedTokens: 0, costUsd: 0 },
+          'failed',
+          0,
+        );
+      } catch {
+        // §0.1 hard rule 10：DB 已关闭 / 写入失败时不阻塞 run 收尾
+      }
+      if (runCtx) {
+        this.finalizeRun(runCtx, 'failed', emptyUsage());
+      } else {
+        this.emit(input.sessionId, {
+          kind: 'run.completed',
+          runId,
+          status: 'failed',
+          usage: emptyUsage(),
+        });
+      }
+      this.cleanupRun(runId, { keepPendingHumanInput: false });
     });
     return {
       sessionId: input.sessionId,
@@ -413,7 +456,7 @@ export class Orchestrator {
   /**
    * 主动 abort 一个正在跑的 run。
    *   - 命中 → 调 ac.abort(reason)；signal.aborted → consumeChatStream 跳出循环 → run 收尾
-   *     → aborts.delete + run.completed 事件广播（status='aborted'）。
+   *     → aborts.delete + run.completed 事件广播（status='interrupted'）。
    *   - 不命中（runId 不存在 / 已结束）→ 返 false，caller 决定是否重试。
    *
    * §Models-rescue：本方法是「中途换模型救场」流程的中间件。
@@ -515,8 +558,100 @@ export class Orchestrator {
     }
   }
 
+  private finalizeRun(runCtx: RunContext, status: RunStatus, usage: RunUsage): boolean {
+    if (runCtx.terminal !== null && runCtx.terminal !== 'awaiting_user') return false;
+    runCtx.terminal = status;
+    this.emit(runCtx.sessionId, {
+      kind: 'run.completed',
+      runId: runCtx.runId,
+      status,
+      usage,
+    });
+    return true;
+  }
+
+  private cleanupRun(runId: RunId, opts: { keepPendingHumanInput: boolean }): void {
+    this.runCtxs.delete(runId);
+    this.aborts.delete(runId);
+    if (!opts.keepPendingHumanInput) this.pendingHumanInputs.delete(runId);
+  }
+
+  private resolveRunLimits(sessionId: SessionId): ResolvedRunLimits {
+    const explicit = this.deps.runLimits;
+    let sessionBudget: import('@shanhai/contracts').Session['budget'] | undefined;
+    try {
+      sessionBudget = this.deps.sessionRepo?.getById(sessionId)?.budget;
+    } catch {
+      sessionBudget = undefined;
+    }
+    return {
+      maxTurns: Math.max(1, explicit?.maxTurns ?? DEFAULT_MAX_TURNS),
+      maxTokensPerRun: explicit?.maxTokensPerRun ?? sessionBudget?.maxTokensPerRun ?? null,
+      maxCostUsdPerRun: explicit?.maxCostUsdPerRun ?? sessionBudget?.maxCostUsdPerRun ?? null,
+      maxToolCallsPerRun: explicit?.maxToolCallsPerRun ?? sessionBudget?.maxToolCallsPerRun ?? null,
+      maxWallClockMsPerRun:
+        explicit?.maxWallClockMsPerRun ?? sessionBudget?.maxWallClockMsPerRun ?? null,
+      onExceed: explicit?.onExceed ?? 'abort',
+    };
+  }
+
+  private evaluateRunLimits(args: {
+    limits: ResolvedRunLimits;
+    turnIndex: number;
+    toolCallCount: number;
+    runUsage: { promptTokens: number; completionTokens: number; costUsd: number };
+    runStartMs: number;
+  }): RunLimitBreach | null {
+    const { limits, turnIndex, toolCallCount, runUsage, runStartMs } = args;
+    if (turnIndex >= limits.maxTurns) {
+      return { reason: `turns ${turnIndex} >= ${limits.maxTurns}` };
+    }
+    if (limits.maxToolCallsPerRun !== null && toolCallCount > limits.maxToolCallsPerRun) {
+      return { reason: `tool calls ${toolCallCount} > ${limits.maxToolCallsPerRun}` };
+    }
+    const totalTokens = runUsage.promptTokens + runUsage.completionTokens;
+    if (limits.maxTokensPerRun !== null && totalTokens > limits.maxTokensPerRun) {
+      return { reason: `tokens ${totalTokens} > ${limits.maxTokensPerRun}` };
+    }
+    if (limits.maxCostUsdPerRun !== null && runUsage.costUsd > limits.maxCostUsdPerRun) {
+      return { reason: `cost ${runUsage.costUsd.toFixed(4)} > ${limits.maxCostUsdPerRun}` };
+    }
+    if (limits.maxWallClockMsPerRun !== null) {
+      const elapsed = Date.now() - runStartMs;
+      if (elapsed > limits.maxWallClockMsPerRun) {
+        return { reason: `elapsed ${elapsed}ms > ${limits.maxWallClockMsPerRun}ms` };
+      }
+    }
+    return null;
+  }
+
+  private async emitBudgetExceeded(
+    sessionId: SessionId,
+    runId: RunId,
+    limits: ResolvedRunLimits,
+    breach: RunLimitBreach,
+    usedCostUsd: number,
+  ): Promise<void> {
+    await this.appendEventAndEmit(
+      sessionId,
+      {
+        type: 'budget.exceeded',
+        runId,
+        action: limits.onExceed,
+        at: this.deps.now(),
+      },
+      {
+        kind: 'budget.alert',
+        runId,
+        action: limits.onExceed,
+        message: `${breach.reason}; usedCostUsd=${usedCostUsd.toFixed(4)}`,
+      },
+    );
+  }
+
   private async runLoop(input: StartInput, runId: RunId, signal: AbortSignal): Promise<void> {
     const sessionId = input.sessionId;
+    const windowTokens = this.resolveWindowTokens(sessionId);
     this.states.set(sessionId, 'assemble_context');
 
     // §19 M5-17 / ADR-0051：本 run 一个 trace 根 span（'run' / kind=internal）
@@ -551,10 +686,20 @@ export class Orchestrator {
       : (this.seedMessageLogFromTranscript(input) ?? this.seedMessageLog(input.history));
 
     // §human-input：ctx.requestPermission 转发时需要 sessionId/runId/messageLog 引用；
-    //   在 runLoop 入口设上，runLoop 退出时清掉（避免下次 run 拿到上次的活跃 ctx）。
-    //   §Bug1 §multi-session：per-runId Map 项的清理由 runLoop 退出路径 + abortRun 路径负责，
-    //   新 run 进入**不再需要**显式清空所有挂起 —— 自己 runId 在 Map 里没条目即可。
-    this.activeCtx = { sessionId, runId, messageLog };
+    //   §Bug1 §multi-session：per-runId Map 项的清理由 runLoop 退出路径 + abortRun 路径负责。
+    const runCtx: RunContext = {
+      sessionId,
+      runId,
+      messageLog,
+      overflowRetryCount: 0,
+      terminal: null,
+      remainingBudget: { remainingTokens: 0, remainingMs: 0 },
+      windowTokens,
+      fixedContextTokens: Math.floor(windowTokens * 0.25),
+      forceCompact: false,
+      lastBudgetAction: null,
+    };
+    this.runCtxs.set(runId, runCtx);
     // 方案 A：transcript 只在 run 收尾写一次；完成分支提前写（避免 UI 立刻发下一条时读到旧值）。
     let transcriptSaved = false;
 
@@ -584,20 +729,33 @@ export class Orchestrator {
       costUsd: number;
       reasoningTokens?: number;
     } = { promptTokens: 0, completionTokens: 0, cachedTokens: 0, costUsd: 0 };
+    const runLimits = this.resolveRunLimits(sessionId);
+    const budgetBase = runLimits.maxTokensPerRun ?? windowTokens;
+    const governor = new BudgetGovernor({ onExceed: runLimits.onExceed });
+    const runStartMs = Date.now();
+    let toolCallCount = 0;
+    let limitBreach: RunLimitBreach | null = null;
     while (!signal.aborted) {
-      const startMs = Date.now();
+      const breach = this.evaluateRunLimits({
+        limits: runLimits,
+        turnIndex,
+        toolCallCount,
+        runUsage,
+        runStartMs,
+      });
+      if (breach !== null) {
+        limitBreach = breach;
+        break;
+      }
       const toolCalls: ToolCallDraft[] = [];
 
-      // J-3 / ADR-0033 · L3.1 / L3.2：每轮 chat 前 token 估算 + 截断。
-      //   入口：messageLog token 估算（用 contracts.estimateMessagesTokens）
-      //   触发：tokens > windowTokens * truncationRatio → sliding_window 截断
-      //   出口：emit context.compacted 事件 + 把新 messageLog 回写（OpenAI 序列
+      // P1 压缩：每轮 chat 前按「窗口 - 固定开销」算 history 预算；
+      //   超预算 → 外部化旧工具结果 → L1 摘要 → 硬丢弃（见 context-compactor）。
+      //   出口：emit context.compacted 并把新 messageLog 回写（OpenAI 序列
       //   valid，tool 永远紧跟 assistant(tool_calls)）。
-      //   注意：首轮（input.history）通常不会超阈值；后续累积触发。
-      messageLog = this.maybeTruncateMessageLog(sessionId, runId, messageLog);
-      // §human-input / 方案 A：截断会换新数组，同步 activeCtx 引用，避免 ask_user 挂起 /
-      //   异常收尾拿到截断前的旧 messageLog。
-      if (this.activeCtx) this.activeCtx.messageLog = messageLog;
+      if (this.needsCompaction(runCtx)) {
+        messageLog = await this.maybeCompactContext(runCtx);
+      }
 
       // J-DIAG / ADR-0033 §1：用阶段标签包住 assembleLlmRequest，定位真接 LLM
       //   失败在「assemble」段还是「chat」段。两段 stack 形态差异巨大：
@@ -618,6 +776,21 @@ export class Orchestrator {
       if (turnUsage.reasoningTokens !== undefined) {
         runUsage.reasoningTokens = (runUsage.reasoningTokens ?? 0) + turnUsage.reasoningTokens;
       }
+      if (signal.aborted) break;
+      runCtx.remainingBudget = {
+        remainingTokens:
+          runLimits.maxTokensPerRun === null
+            ? 0
+            : Math.max(
+                0,
+                runLimits.maxTokensPerRun - (runUsage.promptTokens + runUsage.completionTokens),
+              ),
+        remainingMs:
+          runLimits.maxWallClockMsPerRun === null
+            ? 0
+            : Math.max(0, runLimits.maxWallClockMsPerRun - (Date.now() - runStartMs)),
+      };
+      await this.observeBudget(governor, runCtx, turnUsage, budgetBase);
 
       // [PROGRESS §82] / ADR-0064 / §34.4.1 L3.3：overflow 自愈。
       //   LLM 返回 400/413 + context_length_exceeded 时，本轮 chat 失败但
@@ -635,7 +808,7 @@ export class Orchestrator {
         );
         if (healOutcome.kind === 'healed') {
           messageLog = healOutcome.messageLog;
-          if (this.activeCtx) this.activeCtx.messageLog = messageLog;
+          runCtx.messageLog = messageLog;
           continue;
         }
         if (healOutcome.kind === 'failed') {
@@ -650,27 +823,63 @@ export class Orchestrator {
           });
           this.states.set(sessionId, 'await_input');
           finishRoot('error', { attrs: { reason: 'context_overflow_unrecoverable' } });
-          // §Cost-fix：appendRunCompletedEvent 现在接 runUsage（累加到此刻的真实用量）
-          await this.appendRunCompletedEvent(sessionId, runId, 0, startMs, runUsage);
-          this.emit(sessionId, {
-            kind: 'run.completed',
+          await this.appendRunCompletedEvent(
+            sessionId,
             runId,
-            status: 'failed',
-            usage: buildRunUsage(runUsage, {
-              llmCalls: turnIndex + 1,
-              toolCalls: 0,
-              durationMs: Date.now() - startMs,
-            }),
-          });
-          // 方案 A：overflow 失败也是 run 终止，先保住已有 transcript 并清理 run 上下文；
-          //   否则 return 会跳过循环末尾的 cleanup（activeCtx 泄漏）。
+            toolCallCount,
+            runStartMs,
+            runUsage,
+            'failed',
+            turnIndex + 1,
+          );
           this.persistPromptTranscript(sessionId, messageLog);
-          this.activeCtx = null;
-          this.pendingHumanInputs.delete(runId);
-          this.aborts.delete(runId);
-          return; // runLoop 终止；RunHandle.done 由 start() 的 catch / finish 机制自动 settle
+          this.finalizeRun(
+            runCtx,
+            'failed',
+            buildRunUsage(runUsage, {
+              llmCalls: turnIndex + 1,
+              toolCalls: toolCallCount,
+              durationMs: Date.now() - runStartMs,
+            }),
+          );
+          this.cleanupRun(runId, { keepPendingHumanInput: false });
+          return;
         }
         // 'skipped' → 当成普通错误走下面 throw 路径
+      }
+
+      if (finishReason === 'error') {
+        this.states.set(sessionId, 'failed');
+        finishRoot('error', { attrs: { reason: 'provider_error' } });
+        this.emit(sessionId, {
+          kind: 'error',
+          runId,
+          code: 'E_LLM_PROVIDER_ERROR',
+          message: 'provider 返回 error finish reason',
+          userMessage: '模型调用失败，请检查模型配置或稍后重试',
+          retryable: true,
+        });
+        await this.appendRunCompletedEvent(
+          sessionId,
+          runId,
+          toolCallCount,
+          runStartMs,
+          runUsage,
+          'failed',
+          turnIndex + 1,
+        );
+        this.persistPromptTranscript(sessionId, messageLog);
+        transcriptSaved = true;
+        this.finalizeRun(
+          runCtx,
+          'failed',
+          buildRunUsage(runUsage, {
+            llmCalls: turnIndex + 1,
+            toolCalls: toolCallCount,
+            durationMs: Date.now() - runStartMs,
+          }),
+        );
+        break;
       }
 
       // J-2 / ADR-0033 · L2.1：assistant(tool_calls) 消息回灌 messageLog
@@ -707,6 +916,7 @@ export class Orchestrator {
         //   保证 OpenAI 强制的不变量「tool 消息紧跟其触发 assistant」成立。
         //   invariant 在 executeTools 内部每次 push 之前校验（last 是 assistant(tool_calls)）。
         await this.executeTools(input, runId, toolCalls, signal, turnIndex, messageLog, sessionId);
+        toolCallCount += toolCalls.length;
         // M5-02：每轮结束调用 periodic 触发（如果满足 N 轮阈值）
         void this.deps.snapshotTiming?.onTurnComplete({
           sessionId,
@@ -728,14 +938,12 @@ export class Orchestrator {
         if (suspended !== null) {
           // eslint-disable-next-line no-console
           console.log('[shanhai:human-input] runLoop: → handleAwaitingUserExit, return');
-          await this.handleAwaitingUserExit(input, runId, startMs, runUsage);
+          await this.handleAwaitingUserExit(input, runId, runStartMs, runUsage, runCtx);
           // 方案 A：ask_user 挂起也先落 transcript（去掉悬空 tool 后仍可续跑）；
-          //   return 会跳过循环末尾 cleanup，这里显式清理 activeCtx / abort。
           //   注意：**不能删 pendingHumanInputs** —— resumeHuman 还要从里面取
           //   questions 来渲染「我选了 xxx」问答卡。
           this.persistPromptTranscript(sessionId, messageLog);
-          this.activeCtx = null;
-          this.aborts.delete(runId);
+          this.cleanupRun(runId, { keepPendingHumanInput: true });
           return;
         }
         turnIndex += 1;
@@ -748,7 +956,15 @@ export class Orchestrator {
       transcriptSaved = true;
 
       // §Cost-fix：传 runUsage（跨 LLM 轮次累加的真实值）
-      await this.appendRunCompletedEvent(sessionId, runId, toolCalls.length, startMs, runUsage);
+      await this.appendRunCompletedEvent(
+        sessionId,
+        runId,
+        toolCallCount,
+        runStartMs,
+        runUsage,
+        'completed',
+        turnIndex + 1,
+      );
       // §34.4.1 Phase 3 余项 / L1.6 / ADR-0068（v1.76）：写入 session.activeSkill
       //   - classifier 注入 + 命中 → 写 skill name
       //   - classifier 未注入 / 未命中 → 写 null（解激活）
@@ -761,17 +977,15 @@ export class Orchestrator {
           // §0.1 hard rule 10：失败不阻塞 run 收尾
         }
       }
-      this.emit(sessionId, {
-        kind: 'run.completed',
-        runId,
-        status: 'completed',
-        // §Cost-fix：把跨轮累加的 runUsage + 本轮 toolCalls.length / durationMs 拼成完整 RunUsage
-        usage: buildRunUsage(runUsage, {
+      this.finalizeRun(
+        runCtx,
+        'completed',
+        buildRunUsage(runUsage, {
           llmCalls: turnIndex + 1,
-          toolCalls: toolCalls.length,
-          durationMs: Date.now() - startMs,
+          toolCalls: toolCallCount,
+          durationMs: Date.now() - runStartMs,
         }),
-      });
+      );
       this.states.set(sessionId, 'await_input');
 
       // M3-12：run-end reflect 流程（§7.6 + §10.5）
@@ -785,32 +999,68 @@ export class Orchestrator {
 
       break;
     }
+    if (limitBreach !== null) {
+      this.states.set(sessionId, 'await_input');
+      finishRoot('error', { attrs: { reason: 'budget_exceeded' } });
+      await this.emitBudgetExceeded(sessionId, runId, runLimits, limitBreach, runUsage.costUsd);
+      await this.appendRunCompletedEvent(
+        sessionId,
+        runId,
+        toolCallCount,
+        runStartMs,
+        runUsage,
+        'budget_exceeded',
+        turnIndex,
+      );
+      this.finalizeRun(
+        runCtx,
+        'budget_exceeded',
+        buildRunUsage(runUsage, {
+          llmCalls: turnIndex,
+          toolCalls: toolCallCount,
+          durationMs: Date.now() - runStartMs,
+        }),
+      );
+    }
     // §34.4.1 Phase 3 余项 / L1.6 / ADR-0068（v1.76）：signal.aborted 退出
     //   也写 session.activeSkill（classifier 命中即写，与 run 是否完成无关）
-    if (signal.aborted && this.deps.sessionRepo) {
-      try {
-        this.deps.sessionRepo.setActiveSkill(sessionId, activeSkillName);
-      } catch {
-        // §0.1 hard rule 10
-      }
-    }
-    // §19 M5-17 / ADR-0051：循环因 signal.aborted 退出 → 根 span 记 timeout/denied
     if (signal.aborted) {
+      if (this.deps.sessionRepo) {
+        try {
+          this.deps.sessionRepo.setActiveSkill(sessionId, activeSkillName);
+        } catch {
+          // §0.1 hard rule 10
+        }
+      }
+      // §19 M5-17 / ADR-0051：循环因 signal.aborted 退出 → 根 span 记 timeout/denied
       finishRoot(signal.reason === 'user_request' ? 'denied' : 'timeout', {
         attrs: { turns: turnIndex },
       });
+      if (runCtx.terminal === null) {
+        await this.appendRunCompletedEvent(
+          sessionId,
+          runId,
+          toolCallCount,
+          runStartMs,
+          runUsage,
+          'interrupted',
+          turnIndex,
+        );
+        this.states.set(sessionId, 'await_input');
+        this.finalizeRun(
+          runCtx,
+          'interrupted',
+          buildRunUsage(runUsage, {
+            llmCalls: turnIndex,
+            toolCalls: toolCallCount,
+            durationMs: Date.now() - runStartMs,
+          }),
+        );
+      }
     }
-    // 方案 A：非 completed 退出（awaiting_user / aborted / overflow-failed）也落一次
-    //   transcript；completed 分支已提前写过，这里跳过避免重复写。
+    // 方案 A：非 completed 退出也落一次 transcript；completed / failed 分支已提前写过。
     if (!transcriptSaved) this.persistPromptTranscript(sessionId, messageLog);
-    // §human-input：runLoop 退出时清理 activeCtx；按 runId 删 pendingHumanInputs 项
-    //   避免下次 run 错拿上一轮字段。abortRun 路径也会读 pendingHumanInputs 来
-    //   cancel 对应 request。
-    //   §Bug1 §multi-session：per-runId Map.delete(runId) 仅清本 run，**不误伤**
-    //   其它并发的 session/runId 挂起。
-    this.activeCtx = null;
-    this.pendingHumanInputs.delete(runId);
-    this.aborts.delete(runId);
+    this.cleanupRun(runId, { keepPendingHumanInput: false });
   }
 
   // §human-input：ctx.requestPermission 转发到 humanInput 桥。
@@ -820,6 +1070,7 @@ export class Orchestrator {
   //   内部 await 让挂起机制失效（修前的 bug：executeTools 内 await
   //   req.wait 完后 pendingHumanInput 已被置 null，runLoop 检测不到挂起）。
   private async forwardRequestPermission(input: {
+    runId: RunId;
     toolName: string;
     toolCallId: ToolCallId;
     /** LLM 给的 c.id（assistant tool_calls[i].id）；用于 resumeHuman 的 role:'tool' 匹配。 */
@@ -833,10 +1084,10 @@ export class Orchestrator {
     if (input.toolName !== 'ask_user') {
       return { effect: 'allow', scope: 'once', remembered: false };
     }
-    const ctx = this.activeCtx;
+    const ctx = this.runCtxs.get(input.runId);
     if (!ctx) {
       // eslint-disable-next-line no-console
-      console.log('[shanhai:human-input] no activeCtx → allow 兜底');
+      console.log('[shanhai:human-input] no run context → allow 兜底');
       return { effect: 'allow', scope: 'once', remembered: false };
     }
     if (!this.deps.humanInput) {
@@ -865,7 +1116,9 @@ export class Orchestrator {
       questions,
     });
     // eslint-disable-next-line no-console
-    console.log(`[shanhai:human-input] registered requestId=${req.requestId} questions=${questions.length}（不 await wait）`);
+    console.log(
+      `[shanhai:human-input] registered requestId=${req.requestId} questions=${questions.length}（不 await wait）`,
+    );
 
     // 2) 设 per-runId 挂起记录到 Map，让 runLoop 在 executeTools 后看到挂起。
     //   §Bug1 §multi-session：多 session 并发时按 runId 隔离 —— 第二个 session
@@ -886,7 +1139,10 @@ export class Orchestrator {
     //   * fire-and-forget：不阻塞 caller；DB 写入失败仅 stderr 警告（resume path
     //     会 fallback 到 in-memory pendingHumanInputs[runId] 拿 messageLogRef）。
     const sqliteBridge = this.deps.humanInput as unknown as {
-      updateMessageLogForRequest?: (id: HumanInputRequestId, ml: readonly unknown[]) => { ok: boolean };
+      updateMessageLogForRequest?: (
+        id: HumanInputRequestId,
+        ml: readonly unknown[],
+      ) => { ok: boolean };
       updateLlmToolCallIdForRequest?: (id: HumanInputRequestId, llm: string) => { ok: boolean };
     };
     if (typeof sqliteBridge.updateMessageLogForRequest === 'function') {
@@ -923,6 +1179,7 @@ export class Orchestrator {
       costUsd: number;
       reasoningTokens?: number;
     },
+    runCtx: RunContext,
   ): Promise<void> {
     const sessionId = input.sessionId;
     const pending = this.pendingHumanInputs.get(runId);
@@ -942,17 +1199,15 @@ export class Orchestrator {
       //   bridge 则这一段是 dead code（被 forwardRequestPermission 时机 2.5 替代）。
     }
 
-    const usage = buildRunUsage(runUsage, {
-      llmCalls: 0,
-      toolCalls: 0,
-      durationMs: Date.now() - startMs,
-    });
-    this.emit(sessionId, {
-      kind: 'run.completed',
-      runId,
-      status: 'awaiting_user',
-      usage,
-    });
+    this.finalizeRun(
+      runCtx,
+      'awaiting_user',
+      buildRunUsage(runUsage, {
+        llmCalls: 0,
+        toolCalls: 0,
+        durationMs: Date.now() - startMs,
+      }),
+    );
     // eslint-disable-next-line no-console
     console.log(`[shanhai:human-input] emit run.completed status=awaiting_user runId=${runId}`);
     // §human-input：发 question.asked 事件给 UI 渲染问题卡片。
@@ -971,7 +1226,9 @@ export class Orchestrator {
       })),
     });
     // eslint-disable-next-line no-console
-    console.log(`[shanhai:human-input] emit question.asked requestId=${pending.requestId} count=${pending.questions.length}`);
+    console.log(
+      `[shanhai:human-input] emit question.asked requestId=${pending.requestId} count=${pending.questions.length}`,
+    );
   }
 
   // §human-input：public resume 入口。submit 答案 → 取 resume payload → 起新一轮 run。
@@ -1142,7 +1399,9 @@ export class Orchestrator {
   async cancelHuman(input: {
     requestId: HumanInputRequestId;
     reason?: string;
-  }): Promise<{ ok: true } | { ok: false; reason: 'no_pending' | 'store_missing' | 'humaninput_missing' }> {
+  }): Promise<
+    { ok: true } | { ok: false; reason: 'no_pending' | 'store_missing' | 'humaninput_missing' }
+  > {
     if (!this.deps.humanInput) {
       return { ok: false, reason: 'humaninput_missing' };
     }
@@ -1173,8 +1432,8 @@ export class Orchestrator {
       await this.deps.humanInputResumeStore.cleanupByRequestId(input.requestId);
     }
     if (runId) this.pendingHumanInputs.delete(runId);
-      return { ok: true };
-    }
+    return { ok: true };
+  }
 
   /**
    * §Bug5 §timeout-cleanup：bridge timeout 钩子（5min 没人答 ask_user）入口。
@@ -1195,21 +1454,21 @@ export class Orchestrator {
     // 1) 让 runLoop 跳出（abortRun 设 signal.aborted + 清 per-runId map）。
     //    失败（run 已自然结束）也是 OK —— 仍然 emit run.completed 让 UI 收尾。
     void this.abortRun(input.runId, 'user_request');
-    // 2) 读 sessionId（在 activeCtx 仍存时拿）；清 per-runId 项 + activeCtx + aborts
-    //   —— activeCtx 必须**先读后清**，否则下面 emit() 拿不到 sessionId。
-    const sessionId: SessionId | null = this.activeCtx?.sessionId ?? null;
+    const runCtx = this.runCtxs.get(input.runId) ?? null;
+    const sessionId: SessionId | null =
+      runCtx?.sessionId ?? this.pendingHumanInputs.get(input.runId)?.sessionId ?? null;
     this.pendingHumanInputs.delete(input.runId);
-    this.activeCtx = null;
     this.aborts.delete(input.runId);
     // 3) emit run.completed status='timeout' —— IPC 事件流推到 renderer；
     //   renderer 看到 status='timeout' 把 pendingQuestion 缓存里对应项清掉。
-    //   sessionId 兜底：从 pendingHumanInputs（仍可读，timeout handler 内 delete 在
-    //   emit 之后） / handlers（轮询）二选一 —— 简化：只在 sessionId 已知时 emit。
     const usage = buildRunUsage(
       { promptTokens: 0, completionTokens: 0, cachedTokens: 0, costUsd: 0 },
       { llmCalls: 0, toolCalls: 0, durationMs: Date.now() - startMs },
     );
-    if (sessionId) {
+    if (runCtx) {
+      this.finalizeRun(runCtx, 'timeout', usage);
+      this.runCtxs.delete(input.runId);
+    } else if (sessionId) {
       this.emit(sessionId, {
         kind: 'run.completed',
         runId: input.runId,
@@ -1353,6 +1612,13 @@ export class Orchestrator {
     // §Models-rescue：signal 是 optional（LlmRequest.signal?），exactOptionalPropertyTypes
     //   模式不允许显式赋 undefined；只在有值时设。
     const signal = this.activeAbortSignal(runId);
+    const runCtx = this.runCtxs.get(runId);
+    if (runCtx) {
+      const total = countLlmMessagesTokens(allMessages);
+      const historyTokens = countLlmMessagesTokens(historyMessages);
+      const toolsTokens = estimateCharsToTokens(JSON.stringify(built.toolSchemas).length);
+      runCtx.fixedContextTokens = Math.max(0, total - historyTokens) + toolsTokens;
+    }
     return {
       role: 'executor',
       messages: allMessages,
@@ -1501,14 +1767,13 @@ export class Orchestrator {
   }
 
   /** 方案 A：run 结束覆盖写当前 session 的完整 transcript（失败不阻塞收尾）。 */
-  private persistPromptTranscript(
-    sessionId: SessionId,
-    messages: readonly LlmMessage[],
-  ): void {
+  private persistPromptTranscript(sessionId: SessionId, messages: readonly LlmMessage[]): void {
     if (!this.deps.promptTranscript || messages.length === 0) return;
     try {
       const sanitized = sanitizeTranscriptMessages(messages);
-      const trimmed = trimTranscriptForPersistence(sanitized);
+      const trimmed = trimTranscriptForPersistence(sanitized, {
+        maxTokens: Math.max(20_000, Math.floor(this.resolveWindowTokens(sessionId) * 0.6)),
+      });
       if (trimmed.length > 0) this.deps.promptTranscript.save(sessionId, trimmed);
     } catch {
       // §0.1 hard rule 10：持久化失败不影响 run 结果
@@ -1544,42 +1809,103 @@ export class Orchestrator {
   // - 文本与 tool_calls 同时存在时，content + tool_calls 都填，OpenAI 兼容
   // - 仅文本：只填 content
   // - 仅 tool_calls：content 为空字符串，OpenAI 接受
-  // J-3 / ADR-0033 · L3.1 / L3.2：每轮 chat 前 token 估算 + 截断决策。
-  //   估算超过 windowTokens * truncationRatio 时调 truncateLlmMessages 滑窗
-  //   保留首条 user + 最近 N 轮。emit context.compacted 事件让 trace 可见。
-  //   返回新数组（runLoop messageLog 重新赋值），未触发返回原引用。
-  private maybeTruncateMessageLog(
-    sessionId: SessionId,
-    runId: RunId,
-    log: LlmMessage[],
-  ): LlmMessage[] {
-    const windowTokens = this.deps.windowTokens ?? DEFAULT_WINDOW_TOKENS;
-    const ratio = this.deps.truncationRatio ?? DEFAULT_TRUNCATION_RATIO;
-    const keepRecentTurns = this.deps.keepRecentTurns ?? DEFAULT_KEEP_RECENT_TURNS;
-    const tokens = estimateMessagesTokens(log);
-    if (tokens <= windowTokens * ratio) return log;
-    const truncated = truncateLlmMessages(log, keepRecentTurns);
-    if (truncated.length === log.length) return log;
-    this.emit(sessionId, {
-      kind: 'context.compacted',
-      runId,
-      fromTokens: tokens,
-      toTokens: estimateMessagesTokens(truncated),
-      level: 1,
+  private async observeBudget(
+    governor: BudgetGovernor,
+    runCtx: RunContext,
+    usage: { promptTokens: number; completionTokens: number; costUsd: number },
+    windowTokens: number,
+  ): Promise<void> {
+    governor.observe({
+      sessionId: runCtx.sessionId,
+      runId: runCtx.runId,
+      promptTokens: usage.promptTokens,
+      completionTokens: usage.completionTokens,
+      costUsd: usage.costUsd,
+      windowTokens,
     });
-    return truncated;
+    const report = governor.evaluate({
+      sessionId: runCtx.sessionId,
+      runId: runCtx.runId,
+      windowTokens,
+    });
+    const decision = report.actions[0];
+    const rawAction = decision?.action ?? 'none';
+    if (rawAction === 'compact' || rawAction === 'abort') {
+      runCtx.forceCompact = true;
+    }
+    const alertAction =
+      rawAction === 'abort' ? 'abort' : rawAction === 'compact' ? 'compact' : 'warn';
+    if (rawAction === 'none' || rawAction === runCtx.lastBudgetAction) return;
+    runCtx.lastBudgetAction = rawAction;
+    this.emit(runCtx.sessionId, {
+      kind: 'budget.alert',
+      runId: runCtx.runId,
+      action: alertAction,
+      message: `预算使用 ${(report.usageRatio * 100).toFixed(0)}%（${report.used}/${windowTokens} tokens）`,
+    });
+  }
+
+  private resolveWindowTokens(sessionId: SessionId): number {
+    const configured = this.deps.windowTokens;
+    const value = typeof configured === 'function' ? configured(sessionId) : configured;
+    if (typeof value !== 'number' || !Number.isFinite(value) || value < 1) {
+      return DEFAULT_WINDOW_TOKENS;
+    }
+    return Math.floor(value);
+  }
+
+  private needsCompaction(runCtx: RunContext): boolean {
+    const budget = historyBudgetFor({
+      windowTokens: runCtx.windowTokens,
+      fixedTokens: runCtx.fixedContextTokens,
+    });
+    const trigger = runCtx.forceCompact ? Math.floor(budget * 0.75) : budget;
+    return countLlmMessagesTokens(runCtx.messageLog) > trigger;
+  }
+
+  private async maybeCompactContext(runCtx: RunContext): Promise<LlmMessage[]> {
+    const log = runCtx.messageLog;
+    const windowTokens = runCtx.windowTokens;
+    const keepRecentTurns = this.deps.keepRecentTurns ?? DEFAULT_KEEP_RECENT_TURNS;
+    let result: Awaited<ReturnType<typeof compactContext>> = null;
+    try {
+      result = await compactContext({
+        messages: log,
+        windowTokens,
+        fixedTokens: runCtx.fixedContextTokens,
+        keepRecentTurns,
+        sessionId: runCtx.sessionId,
+        runId: runCtx.runId,
+        force: runCtx.forceCompact,
+        ...(this.deps.contextCompaction ? { hooks: this.deps.contextCompaction } : {}),
+      });
+    } catch {
+      return log;
+    }
+    if (result === null) return log;
+    runCtx.forceCompact = false;
+    this.emit(runCtx.sessionId, {
+      kind: 'context.compacted',
+      runId: runCtx.runId,
+      fromTokens: result.fromTokens,
+      toTokens: result.toTokens,
+      level: result.level,
+    });
+    void this.appendEvent(runCtx.sessionId, {
+      type: 'context.compacted',
+      runId: runCtx.runId,
+      fromTokens: result.fromTokens,
+      toTokens: result.toTokens,
+      producedLevel: result.level,
+      at: this.deps.now(),
+    }).catch(() => undefined);
+    runCtx.messageLog = result.messages;
+    return result.messages;
   }
 
   // [PROGRESS §82] / ADR-0064 / §34.4.1 L3.3：OverflowHealer 入口。
-  //   设计选择：转换 LlmMessage[] → Message[] → Message[] → LlmMessage[]，因为
-  //   LlmMessage 是 Message 的子集（无 `id` / `parts` 多模态字段）—— 转换缺省用
-  //   trivial {role, content} 形态。本卡 v1 范围只接真 Step 1（外部化） +
-  //   Step 5（fail）；Step 2/3/4 留给 L3.4 candidate [PROGRESS §82.6 §3]，
-  //   运行时 maxRetries=1（settings panel 与 §6.6 默认语义对齐 — 一次 heal
-  //   重试；不达 bail out）。
-  // §34.4.1 Phase 3 L3.3 真接：§0.1 hard rule 9 用 `_` 前缀豁免 biome unused-parameter；
-  //   L3.4 §3.4 candidate 续卡会消费 `_overflow.httpStatus + providerMessage`（step1
-  //   externalize 提供「真 overflow vs 其它 4xx」语义），届时取消下划线 + 接入 body。
+  //   与每轮压缩共用 compactContext：应急时强制压缩（keepRecentTurns=2），
+  //   外部化 + L1 摘要 + 硬丢弃三级依次执行；无可压缩区间时保留原 log 重试一次。
   private async maybeHealOverflow(
     sessionId: SessionId,
     runId: RunId,
@@ -1601,8 +1927,9 @@ export class Orchestrator {
       return { kind: 'skipped' };
     }
 
-    this.overflowRetryCount = (this.overflowRetryCount ?? 0) + 1;
-    const overflowCount = this.overflowRetryCount;
+    const runCtx = this.runCtxs.get(runId);
+    const overflowCount = (runCtx?.overflowRetryCount ?? 0) + 1;
+    if (runCtx) runCtx.overflowRetryCount = overflowCount;
     if (overflowCount > maxRetries) {
       return { kind: 'failed', reason: `overflow 自愈重试次数 > ${maxRetries}` };
     }
@@ -1610,79 +1937,51 @@ export class Orchestrator {
       return { kind: 'failed', reason: 'signal aborted during heal' };
     }
 
-    // 1. LlmMessage → Message（heal 期望 interfaces）。`tokens: 0` 与
-    //   `compactionLevel: 0` / `meta: {}` 占位（OverflowHealer 不读这俩字段，
-    //   只关心 `role` + `parts` —— 见 §6.6 + packages/kernel/src/context/
-    //   overflow-healer.ts step1Externalize/externalizeToolMessage）。
-    const asMessages: Message[] = log.map((m) => ({
-      id: newMessageId(),
-      role: m.role,
-      parts:
-        typeof m.content === 'string'
-          ? [{ type: 'text', text: m.content }]
-          : [{ type: 'text', text: JSON.stringify(m.content) }],
-      tokens: 0,
-      createdAt: this.deps.now(),
-      compactionLevel: 0,
-      meta: {},
-    }));
-
-    let healed: Awaited<ReturnType<typeof healOverflow>> | null = null;
+    const before = countLlmMessagesTokens(log);
+    let healed: Awaited<ReturnType<typeof compactContext>> = null;
     try {
-      healed = await healOverflow({
-        messages: asMessages,
-        trigger: 'provider_400',
-        // 沙箱无 runtime 注入时无 summarizer / artifactize / persistLongTerm
-        //   / spawnSubagent / fail / notifyUser —— healer 走 default / noop 路径。
+      healed = await compactContext({
+        messages: log,
+        windowTokens: runCtx?.windowTokens ?? DEFAULT_WINDOW_TOKENS,
+        fixedTokens: runCtx?.fixedContextTokens ?? 0,
+        keepRecentTurns: 2,
+        sessionId,
+        runId,
+        force: true,
+        ...(this.deps.contextCompaction ? { hooks: this.deps.contextCompaction } : {}),
       });
     } catch (e) {
       return {
         kind: 'failed' as const,
-        reason: `OverflowHealer.healOverflow 异常：${(e as Error).message}`,
+        reason: `context compact 异常：${(e as Error).message}`,
       };
     }
 
-    // 2. failure = context_overflow_unrecoverable：emit + 直接退出（与 Step 5 同语义）
-    if (!healed.ok) {
+    if (healed === null) {
+      // 没有可安全压缩的区间：重试一次（可能只是 endpoint 报错），仍保持原 messageLog
       this.emit(sessionId, {
-        kind: 'error',
-        runId: null,
-        code: 'E_CONTEXT_OVERFLOW',
-        message: healed.failedReason ?? 'unrecoverable',
-        userMessage: `上下文溢出：${healed.failedReason ?? 'unrecoverable'}`,
-        retryable: false,
+        kind: 'context.compacted',
+        runId,
+        fromTokens: before,
+        toTokens: before,
+        level: 1,
       });
-      return {
-        kind: 'failed',
-        reason: healed.failedReason ?? 'unrecoverable',
-      };
+      return { kind: 'healed', messageLog: log };
     }
 
-    // 3. healed ok：把 Message[] 转回 LlmMessage[]（Step 1 → 外部化的工具 result
-    //    变 artifact_ref，本卡 v1 不投入 —— 直接 role+parts 转换以保 §6.6 Step 1
-    //    行为，但实际 Step 1 依赖 artifactize 兜底仅新生成 artifactId 不写盘；语义与原文一致。
-    const newLlmMessages: LlmMessage[] = healed.messages.map((m) => {
-      const text = (m.parts as Array<{ type: string; text?: string }>)
-        .filter((p) => p.type === 'text' && typeof p.text === 'string')
-        .map((p) => p.text as string)
-        .join('');
-      // role 收窄到 LlmMessage.role（contract 限制 role ∈ {system, user, assistant, tool}）
-      return { role: m.role, content: text } as LlmMessage;
-    });
-
-    if (newLlmMessages.length === 0) {
+    if (healed.messages.length === 0) {
       return { kind: 'failed', reason: 'heal 后 messageLog 为空' };
     }
 
     this.emit(sessionId, {
       kind: 'context.compacted',
       runId,
-      fromTokens: estimateMessagesTokens(log),
-      toTokens: estimateMessagesTokens(newLlmMessages),
-      level: 1,
+      fromTokens: healed.fromTokens,
+      toTokens: healed.toTokens,
+      level: healed.level,
     });
 
-    return { kind: 'healed', messageLog: newLlmMessages };
+    return { kind: 'healed', messageLog: healed.messages };
   }
 
   private buildAssistantLlmMessage(
@@ -1963,19 +2262,21 @@ export class Orchestrator {
       costUsd: number;
       reasoningTokens?: number;
     },
+    status: RunStatus = 'completed',
+    llmCalls = 1,
   ): Promise<void> {
     const totalTokens = runUsage.promptTokens + runUsage.completionTokens;
     await this.appendEvent(sessionId, {
       type: 'run.completed',
       runId,
-      status: 'completed',
+      status,
       usage: {
         promptTokens: runUsage.promptTokens,
         completionTokens: runUsage.completionTokens,
         cachedTokens: runUsage.cachedTokens,
         totalTokens,
         costUsd: runUsage.costUsd,
-        llmCalls: 1,
+        llmCalls,
         toolCalls: toolCallCount,
         durationMs: Date.now() - startMs,
         byRole: emptyByRole(),
@@ -2320,6 +2621,7 @@ export class Orchestrator {
         //   resumeHuman push role:'tool' 时用这个 id 才能匹配 invariant 检查。
         requestPermission: (detail: unknown) =>
           this.forwardRequestPermission({
+            runId,
             toolName: c.name,
             toolCallId: tcid,
             llmToolCallId: c.id,
@@ -2327,7 +2629,10 @@ export class Orchestrator {
             detail,
           }),
         logger: { info() {}, warn() {}, error() {}, debug() {} } as never,
-        budget: { remainingTokens: 0, remainingMs: 0 },
+        budget: this.runCtxs.get(runId)?.remainingBudget ?? {
+          remainingTokens: 0,
+          remainingMs: 0,
+        },
         startTime: Date.now(),
       },
     });
@@ -2678,7 +2983,10 @@ export class Orchestrator {
         return { effect: 'allow', scope: 'once', remembered: false };
       },
       logger: { info() {}, warn() {}, error() {}, debug() {} } as never,
-      budget: { remainingTokens: 0, remainingMs: 0 },
+      budget: this.runCtxs.get(runId)?.remainingBudget ?? {
+        remainingTokens: 0,
+        remainingMs: 0,
+      },
       startTime: Date.now(),
     };
   }
@@ -2835,54 +3143,6 @@ function computeCacheControl(
     // docs/PLAN-multi-session-parallel P9：稳定 hash 跨 process / 跨重启命中
     cacheKey: deriveCacheKey(cachePrefixHash, workspaceRoot, sessionId, modelId),
   };
-}
-
-// J-3 / ADR-0033 §2 L3.1 / L3.2：LlmMessage[] 截断（保留首条 user + 最近 N 轮）。
-//   入口：messageLog token 估算超过 windowTokens * ratioThreshold。
-//   出口：返回截断后的新 log（OpenAI tool_use/tool_result 配对保持完整）。
-//   简化版 §6.5 sliding_window：head=首条 user（任务目标），tail=最近
-//   `keepRecentTurns * 2` 条消息。从末尾倒着累积，遇 role:'tool' 把其
-//   触发的 assistant(tool_calls) 一起保留；遇 assistant(无 tool_calls)
-//   单独保留。OpenAI sequence valid（tool 永远紧跟 assistant(tool_calls)）。
-function truncateLlmMessages(
-  log: ReadonlyArray<LlmMessage>,
-  keepRecentTurns: number,
-): LlmMessage[] {
-  if (log.length === 0) return [];
-  const firstUserIdx = log.findIndex((m) => m.role === 'user');
-  const head: LlmMessage[] = firstUserIdx >= 0 ? [log[firstUserIdx] as LlmMessage] : [];
-  const tailCapacity = Math.max(0, keepRecentTurns * 2);
-  const startIdx = firstUserIdx + 1;
-  const candidate = log.slice(startIdx);
-  const tail = candidate.slice(Math.max(0, candidate.length - tailCapacity));
-
-  // 校验 tail 起始若是 role:'tool'，必须把其触发的 assistant(tool_calls) 也带上
-  // （从 startIdx 往左回溯最多 keepRecentTurns * 2 步找到那个 assistant）。
-  const finalTail = ensureToolPairPrefixed(log, startIdx, tail);
-
-  const combined = [...head, ...finalTail];
-  if (combined.length === log.length) return [...log];
-  return combined;
-}
-
-// ensureToolPairPrefixed：若 tail[0] 是 role:'tool'，从 log[tailStartIdx..] 反向
-//   查找最近的 assistant(tool_calls)，把它插到 tail 头部以维持 OpenAI 序列。
-function ensureToolPairPrefixed(
-  log: ReadonlyArray<LlmMessage>,
-  startIdx: number,
-  tail: LlmMessage[],
-): LlmMessage[] {
-  if (tail.length === 0) return tail;
-  if (tail[0]?.role !== 'tool') return tail;
-  // 反向在 [0, startIdx) 范围内找最近的 assistant(tool_calls)
-  for (let i = startIdx - 1; i >= 0; i -= 1) {
-    const m = log[i];
-    if (!m) continue;
-    if (m.role === 'assistant' && m.toolCalls && m.toolCalls.length > 0) {
-      return [m, ...tail];
-    }
-  }
-  return tail;
 }
 
 // J-3 / ADR-0033 §2 L3.5：工具结果截断标记（> 8KB 截断 + 注脚）。

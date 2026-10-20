@@ -13,12 +13,7 @@
 //     - 测试用 SQLiteHumanInputBridge + short timeout 真实驱动，避免依赖
 //       setTimeout fake（生产路径就是 setTimeout 触发）。
 
-import {
-  asHumanInputRequestId,
-  asRunId,
-  asSessionId,
-  type AgentEvent,
-} from '@shanhai/contracts';
+import { type AgentEvent, asHumanInputRequestId, asRunId, asSessionId } from '@shanhai/contracts';
 import { MockProvider } from '@shanhai/providers';
 import {
   closeDb,
@@ -136,11 +131,18 @@ describe('Orchestrator §Bug5 §timeout-cleanup handleAskUserTimeout', () => {
 
     // 模拟 run 挂在 ask_user 上：手动设 activeCtx + aborts
     const internal = orchestrator as unknown as {
-      activeCtx: { sessionId: typeof sessionId; runId: typeof runId; messageLog: [] } | null;
+      runCtxs: Map<typeof runId, unknown>;
       aborts: Map<typeof runId, AbortController>;
       pendingHumanInputs: Map<typeof runId, unknown>;
     };
-    internal.activeCtx = { sessionId, runId, messageLog: [] };
+    internal.runCtxs.set(runId, {
+      sessionId,
+      runId,
+      messageLog: [],
+      overflowRetryCount: 0,
+      terminal: null,
+      remainingBudget: { remainingTokens: 0, remainingMs: 0 },
+    });
     const ac = new AbortController();
     internal.aborts.set(runId, ac);
 
@@ -165,20 +167,20 @@ describe('Orchestrator §Bug5 §timeout-cleanup handleAskUserTimeout', () => {
     // 2) abort signal 已 aborted
     expect(ac.signal.aborted).toBe(true);
 
-    // 3) activeCtx / aborts / pendingHumanInputs 全清
-    expect(internal.activeCtx).toBeNull();
+    // 3) runCtxs / aborts / pendingHumanInputs 全清
+    expect(internal.runCtxs.has(runId)).toBe(false);
     expect(internal.aborts.has(runId)).toBe(false);
     expect(internal.pendingHumanInputs.has(runId)).toBe(false);
   });
 
-  it('handleAskUserTimeout 时 activeCtx=null 时 no-op emit，但 aborts 仍被清', async () => {
+  it('handleAskUserTimeout 时没有 run ctx 时 no-op emit，但 aborts 仍被清', async () => {
     orchestrator = buildOrchestrator();
     const runId = asRunId('r-2');
     const internal = orchestrator as unknown as {
-      activeCtx: unknown;
+      runCtxs: Map<typeof runId, unknown>;
       aborts: Map<typeof runId, AbortController>;
     };
-    internal.activeCtx = null;
+    internal.runCtxs.delete(runId);
     const ac = new AbortController();
     internal.aborts.set(runId, ac);
 
@@ -208,15 +210,19 @@ describe('Orchestrator §Bug5 §timeout-cleanup handleAskUserTimeout', () => {
     // runHandle.done 应该 settle（handleAskUserTimeout → emit run.completed → runLoop 收尾）
     await Promise.race([
       handle.done,
-      new Promise<never>((_, rej) => setTimeout(() => rej(new Error('runHandle.done 未 settle')), 500)),
+      new Promise<never>((_, rej) =>
+        setTimeout(() => rej(new Error('runHandle.done 未 settle')), 500),
+      ),
     ]);
 
     // 验证 emit 了 run.completed status='timeout'
     //   - run 触发 ask_user 时 emit 'awaiting_user'（先）
     //   - bridge 5min timeout 触发 onTimeout → handleAskUserTimeout → emit 'timeout'（后）
     // 找最后一个 run.completed 即可
-    const allCompleted = events.filter((e) => e.kind === 'run.completed') as
-      | Extract<AgentEvent, { kind: 'run.completed' }>[];
+    const allCompleted = events.filter((e) => e.kind === 'run.completed') as Extract<
+      AgentEvent,
+      { kind: 'run.completed' }
+    >[];
     const completed = allCompleted[allCompleted.length - 1];
     expect(completed).toBeDefined();
     expect(completed?.status).toBe('timeout');
@@ -228,8 +234,8 @@ describe('Orchestrator §Bug5 §timeout-cleanup handleAskUserTimeout', () => {
     // bridge 内已无挂起
     expect(bridge.listPending(sessionId)).toHaveLength(0);
 
-    // orchestrator 不再受 activeCtx 残留影响
-    const internal = orchestrator as unknown as { activeCtx: unknown };
-    expect(internal.activeCtx).toBeNull();
+    // orchestrator 不再受 run 上下文残留影响
+    const internal = orchestrator as unknown as { runCtxs: Map<unknown, unknown> };
+    expect(internal.runCtxs.size).toBe(0);
   });
 });

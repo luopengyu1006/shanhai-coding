@@ -1,5 +1,11 @@
 import type { SessionEvent } from '@shanhai/contracts';
-import { asProjectKeyId, asProviderId, asRunId, asSessionId } from '@shanhai/contracts';
+import {
+  asProjectKeyId,
+  asProviderId,
+  asRunId,
+  asSessionId,
+  EMPTY_RUN_USAGE,
+} from '@shanhai/contracts';
 import { describe, expect, it } from 'vitest';
 import { closeDb, openDb } from './../db/connection.ts';
 import { runMigrations } from './../db/migration-runner.ts';
@@ -30,6 +36,31 @@ describe('EventStore', () => {
     });
     return { db, sid, store, sessionRepo };
   }
+
+  it('append projects last_event_seq and status onto the session row', () => {
+    const { db, sid, store, sessionRepo } = setup();
+    store.append(sid, {
+      type: 'session.created',
+      sessionId: sid,
+      workspaceRoot: '/tmp',
+      profileId: 'default',
+      at: '2026-09-23T10:00:00.000Z',
+    });
+    expect(sessionRepo.getById(sid)?.status).toBe('running');
+    expect(sessionRepo.getById(sid)?.lastEventSeq).toBe(1);
+
+    store.append(sid, {
+      type: 'run.completed',
+      runId: asRunId('r1'),
+      status: 'completed',
+      usage: EMPTY_RUN_USAGE,
+      at: '2026-09-23T10:00:02.000Z',
+    });
+    const reloaded = sessionRepo.getById(sid);
+    expect(reloaded?.status).toBe('idle');
+    expect(reloaded?.lastEventSeq).toBe(2);
+    closeDb(db);
+  });
 
   it('append assigns monotonically increasing seqs and lastSeq matches', () => {
     const { db, sid, store } = setup();

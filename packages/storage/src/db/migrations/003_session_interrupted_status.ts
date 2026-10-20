@@ -13,7 +13,6 @@
 //
 //   §0.1 硬规则 10：失败不阻塞；migration runner 已知会处理异常。
 export const MIGRATION_003_SESSION_INTERRUPTED_STATUS_SQL = `
-PRAGMA foreign_keys = OFF;
 CREATE TABLE session_new (
   id                  TEXT PRIMARY KEY,
   parent_session_id   TEXT,
@@ -39,5 +38,4 @@ ALTER TABLE session_new RENAME TO session;
 CREATE INDEX idx_session_project ON session(project_key, updated_at DESC);
 CREATE INDEX idx_session_workspace ON session(workspace_root);
 CREATE INDEX idx_session_parent    ON session(parent_session_id);
-PRAGMA foreign_keys = ON;
 `;

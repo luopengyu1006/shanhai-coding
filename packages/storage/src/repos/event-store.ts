@@ -6,6 +6,7 @@ import type {
   SessionEvent,
   SessionId,
   SessionState,
+  SessionStatus,
 } from '@shanhai/contracts';
 import { canonicalStringify, EMPTY_RUN_USAGE, newEventId } from '@shanhai/contracts';
 import { Repository } from './repository.ts';
@@ -54,10 +55,32 @@ export class EventStore extends Repository {
            VALUES (?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(sessionId, seq, eventId, event.type, runId, at, canonicalStringify(event));
+      this.projectEvent(sessionId, seq, at as IsoTimestamp, event);
       return seq;
     })();
 
     return nextSeq;
+  }
+
+  private projectEvent(
+    sessionId: SessionId,
+    seq: number,
+    at: IsoTimestamp,
+    event: SessionEvent,
+  ): void {
+    this.run(
+      `UPDATE session
+          SET last_event_seq = $seq,
+              updated_at = CASE WHEN updated_at < $at THEN $at ELSE updated_at END,
+              status = COALESCE($status, status)
+        WHERE id = $id`,
+      {
+        $seq: seq,
+        $at: at,
+        $status: projectedSessionStatus(event),
+        $id: sessionId,
+      },
+    );
   }
 
   appendBatch(sessionId: SessionId, events: SessionEvent[]): number[] {
@@ -173,12 +196,8 @@ export class EventStore extends Repository {
     let status: SessionState['status'] = 'idle';
     for (const row of rows) {
       foldedSeq = row.seq;
-      if (row.type === 'session.created') status = 'running';
-      if (row.type === 'run.completed' || row.type === 'run.interrupted') {
-        status = 'idle';
-      }
-      if (row.type === 'permission.requested') status = 'awaiting_permission';
-      if (row.type === 'permission.decided') status = 'running';
+      const projected = projectedSessionStatusForType(row.type);
+      if (projected !== null) status = projected;
     }
 
     // fold 必须「相同事件流 → 相同状态」（SPEC §4.3 不变量 5、§12.3 纯函数要求），
@@ -342,4 +361,25 @@ export class EventStore extends Repository {
 function rowToEvent(row: EventRow): SessionEvent {
   const payload = JSON.parse(row.payload) as SessionEvent;
   return payload;
+}
+
+function projectedSessionStatus(event: SessionEvent): SessionStatus | null {
+  return projectedSessionStatusForType(event.type);
+}
+
+function projectedSessionStatusForType(type: string): SessionStatus | null {
+  switch (type) {
+    case 'session.created':
+      return 'running';
+    case 'run.completed':
+      return 'idle';
+    case 'run.interrupted':
+      return 'interrupted';
+    case 'permission.requested':
+      return 'awaiting_permission';
+    case 'permission.decided':
+      return 'running';
+    default:
+      return null;
+  }
 }

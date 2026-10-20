@@ -12,9 +12,18 @@
  *
  * 不测成本计算精度 —— echo 是 dev fallback，$0.001/1k 是占位值。
  */
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { asRunId, asSessionId, type LlmRequest } from '@shanhai/contracts';
+import { saveModelsConfigAt } from '@shanhai/plugins';
 import { describe, expect, it } from 'vitest';
-import { chatAdapter, createEchoProvider, selectDesktopProvider } from './llm-bridge.ts';
+import {
+  chatAdapter,
+  createEchoProvider,
+  resolveSessionWindowTokens,
+  selectDesktopProvider,
+} from './llm-bridge.ts';
 
 function makeReq(
   history: ReadonlyArray<{ role: 'user' | 'assistant'; content: string }>,
@@ -105,6 +114,82 @@ async function collectUsage(
 // §Cache Prefix 改造 P0-4a 回归：dynamic system 段（Stage/工作记忆）现排在
 //   messages 最末；echo 不能再假设「最后一条即用户输入」，否则会把
 //   「# 会话状态 / Stage: xxx」当成用户的话回显。
+describe('resolveSessionWindowTokens — 设置里的 maxContext 进入 kernel', () => {
+  function makeDataDir(): string {
+    const dir = mkdtempSync(join(tmpdir(), 'sh-models-'));
+    const now = '2026-10-21T00:00:00.000Z';
+    saveModelsConfigAt(dir, {
+      version: 1 as never,
+      activeModelId: 'default-model',
+      models: [
+        {
+          id: 'default-model',
+          displayName: 'Default',
+          modelType: 'openai',
+          model: 'gpt-4o-mini',
+          apiKey: 'k',
+          maxContext: 64000,
+          createdAt: now,
+          updatedAt: now,
+        },
+        {
+          id: 'session-model',
+          displayName: 'Session',
+          modelType: 'openai',
+          model: 'claude-sonnet',
+          apiKey: 'k',
+          maxContext: 200000,
+          createdAt: now,
+          updatedAt: now,
+        },
+        {
+          id: 'bad-model',
+          displayName: 'Bad',
+          modelType: 'openai',
+          model: 'x',
+          apiKey: 'k',
+          maxContext: 0,
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+    });
+    return dir;
+  }
+
+  it('session 绑定模型优先，否则用 catalog 默认', () => {
+    const dataDir = makeDataDir();
+    const sid = asSessionId('s_window_test_00000000000000000000000');
+    expect(
+      resolveSessionWindowTokens({ dataDir, getSessionActiveModelId: () => 'session-model' }, sid),
+    ).toBe(200000);
+    expect(resolveSessionWindowTokens({ dataDir, getSessionActiveModelId: () => null }, sid)).toBe(
+      64000,
+    );
+  });
+
+  it('模型不存在 / maxContext 非法 → undefined（kernel 回退 120000）', () => {
+    const dataDir = makeDataDir();
+    const sid = asSessionId('s_window_test_00000000000000000000001');
+    expect(
+      resolveSessionWindowTokens({ dataDir, getSessionActiveModelId: () => 'missing' }, sid),
+    ).toBeUndefined();
+    expect(
+      resolveSessionWindowTokens({ dataDir, getSessionActiveModelId: () => 'bad-model' }, sid),
+    ).toBeUndefined();
+  });
+
+  it('配置文件缺失 → undefined', () => {
+    const emptyDir = mkdtempSync(join(tmpdir(), 'sh-models-empty-'));
+    expect(
+      resolveSessionWindowTokens(
+        { dataDir: emptyDir, getSessionActiveModelId: () => null },
+        asSessionId('s_window_test_00000000000000000000002'),
+      ),
+    ).toBeUndefined();
+  });
+});
+
 describe('echo provider — 末尾消息提取（P0-4a 回归）', () => {
   it('messages 末尾是 dynamic system 段时，回声内容仍取最后一条 user', async () => {
     const echo = createEchoProvider('test-model');
