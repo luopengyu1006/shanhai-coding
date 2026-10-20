@@ -200,7 +200,14 @@ export type IpcChannel =
   | 'shanhai.workspace.open'
   | 'shanhai.workspace.remove'
   // 会话级目录绑定：每条会话一个项目目录（多项目并行）
-  | 'shanhai.session.setWorkspace';
+  | 'shanhai.session.setWorkspace'
+  // 一轮输入的回退点：列表 / 预检 / 执行回退（文件 + 提示词）
+  //   - list：本会话的回退点时间线
+  //   - plan：dry-run 出受影响文件 + 将丢弃的消息数
+  //   - rollback：真正执行（必须用户显式确认；冲突时拒绝）
+  | 'shanhai.checkpoint.list'
+  | 'shanhai.checkpoint.plan'
+  | 'shanhai.checkpoint.rollback';
 
 export interface IpcRequestEnvelope<TParams = unknown> {
   channel: IpcChannel;
@@ -718,6 +725,28 @@ export interface SessionDeleteResult {
   deletedCount: number;
 }
 
+/**
+ * 一轮输入回退点（§turn-checkpoint）IPC 参数
+ *   - list / plan / rollback 共用 sessionId + checkpointId 的定位方式
+ *   - force 仅用于「预检发现三方合并冲突」时由用户显式二次确认后重试；
+ *     默认 false（冲突即拒绝，绝不静默覆盖）
+ */
+export interface CheckpointListParams {
+  sessionId: SessionId;
+}
+export interface CheckpointPlanParams {
+  sessionId: SessionId;
+  checkpointId: string;
+}
+export interface CheckpointRollbackParams {
+  sessionId: SessionId;
+  checkpointId: string;
+  /** true = 用户已在确认弹窗明确点击「仍要回退」 */
+  confirm: boolean;
+  /** true = 忽略冲突强制回退（默认 false；仅 confirm=true 时生效） */
+  force?: boolean;
+}
+
 export interface WhitelistedChannel {
   name: IpcChannel;
   params?: string;
@@ -826,6 +855,10 @@ export const IPC_WHITELIST: readonly IpcChannel[] = [
   'shanhai.workspace.remove',
   // 会话级目录绑定
   'shanhai.session.setWorkspace',
+  // 一轮输入的回退点（列表 / 预检 / 执行）
+  'shanhai.checkpoint.list',
+  'shanhai.checkpoint.plan',
+  'shanhai.checkpoint.rollback',
 ];
 
 /**

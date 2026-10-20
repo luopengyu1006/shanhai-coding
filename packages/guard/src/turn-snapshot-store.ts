@@ -1,0 +1,722 @@
+// TurnSnapshotStore — 「一轮输入」级文件快照引擎（影子 git）
+//
+// 目标：为每个工作区维护一个完全独立的 git 对象库，用于捕获 / 对比 / 三方合并 /
+//       还原「某次用户输入之前」的工作区状态。
+//
+// 与用户项目自带 git 的隔离（硬约束）：
+//   1) GIT_DIR 永远指向 <storageDir>/<projectKey>/repo.git；
+//   2) 只用 --git-dir / --work-tree 显式参数，绝不 cwd 到用户仓库执行 git；
+//   3) 不写用户的 .git / .gitignore / .git/info/exclude / .git/config；
+//   4) 通过 GIT_WORK_TREE 读取用户 .gitignore（只读），并用影子仓库的
+//      info/exclude 追加内置排除（node_modules / dist / build 等）；
+//   5) 启动子进程前清掉继承来的 GIT_* 环境变量，避免被外部 shell 污染。
+//
+// 稳定性：
+//   * 所有操作按工作区串行化（内部 mutex），避免并发 git 操作互相踩 index；
+//   * index 由影子仓库独占（GIT_INDEX_FILE），支持 stat 缓存（重复扫描更快）；
+//   * 每个 commit 都有 refs/checkpoints/<sessionId>/<id> 引用，避免被 gc 回收；
+//   * 还原后由上层做逐文件 hash 校验（本文件提供 blob 读取原语）。
+//
+// 性能：
+//   * 捕获使用 `git add -A`（仅 stat + 变更文件重新 hash），依赖 .gitignore +
+//     内置排除降低文件量；
+//   * 增量捕获（capturePaths）只 add 指定路径，供一轮结束后的 post 树使用；
+//   * 树相同则复用上一个 commit（空闲轮次零新增对象）。
+
+import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { dirname, join, resolve, sep } from 'node:path';
+import type { CheckpointFileAction, SessionId } from '@shanhai/contracts';
+import { deriveProjectKeyId } from '@shanhai/contracts/utils/project-key';
+
+export interface TurnSnapshotCommit {
+  commit: string;
+  tree: string;
+  fileCount: number;
+  /** true = 与父提交树完全相同，复用了父 commit（没有新对象） */
+  reused: boolean;
+}
+
+export interface SnapshotPathDiff {
+  path: string;
+  action: Extract<CheckpointFileAction, 'restore' | 'delete'>;
+}
+
+export interface MergeOutcome {
+  /** merged = 成功合并后的内容；delete = 应删除该文件；unchanged = 保持当前；conflict = 冲突 */
+  kind: 'merged' | 'delete' | 'unchanged' | 'conflict';
+  content?: Buffer;
+  reason?: string;
+}
+
+export interface TurnSnapshotStoreOptions {
+  /** 快照存储根目录，通常是 <dataDir>/checkpoints */
+  storageDir: string;
+  gitBinary?: string;
+  /** 追加到影子仓库 info/exclude 的规则（与内置排除合并） */
+  excludes?: readonly string[];
+  /** 单文件参与三方合并的上限（字节）；超过则视为冲突，避免大文件卡住 */
+  maxMergeBytes?: number;
+  logger?: (line: string) => void;
+}
+
+const DEFAULT_EXCLUDES: readonly string[] = [
+  '.git',
+  '.git/',
+  '.shanhai/',
+  'node_modules/',
+  'dist/',
+  'build/',
+  'out/',
+  'target/',
+  '.venv/',
+  'venv/',
+  '__pycache__/',
+  '.next/',
+  '.nuxt/',
+  '.turbo/',
+  '.cache/',
+  'coverage/',
+  '.nyc_output/',
+  '.DS_Store',
+  'Thumbs.db',
+];
+
+const DEFAULT_MAX_MERGE_BYTES = 2 * 1024 * 1024;
+
+class Mutex {
+  private tail: Promise<void> = Promise.resolve();
+  run<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.tail.then(fn, fn);
+    // 保持队列不因异常中断
+    this.tail = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+}
+
+interface GitResult {
+  code: number;
+  stdout: Buffer;
+  stderr: string;
+}
+
+export class TurnSnapshotStore {
+  private readonly storageDir: string;
+  private readonly gitBinary: string;
+  private readonly excludes: readonly string[];
+  private readonly maxMergeBytes: number;
+  private readonly logger: (line: string) => void;
+  private readonly locks = new Map<string, Mutex>();
+  private readonly readyRepos = new Set<string>();
+  private gitAvailable: boolean | null = null;
+
+  constructor(opts: TurnSnapshotStoreOptions) {
+    this.storageDir = opts.storageDir;
+    this.gitBinary = opts.gitBinary ?? 'git';
+    this.excludes = [...DEFAULT_EXCLUDES, ...(opts.excludes ?? [])];
+    this.maxMergeBytes = opts.maxMergeBytes ?? DEFAULT_MAX_MERGE_BYTES;
+    this.logger = opts.logger ?? (() => undefined);
+  }
+
+  /** git 可用性（缓存结果）；false 时上层应降级为「仅提示词回退」 */
+  async isAvailable(): Promise<boolean> {
+    if (this.gitAvailable !== null) return this.gitAvailable;
+    try {
+      const r = await this.runGit(['--version']);
+      this.gitAvailable = r.code === 0;
+    } catch {
+      this.gitAvailable = false;
+    }
+    return this.gitAvailable;
+  }
+
+  repoPath(workspaceRoot: string): string {
+    return join(this.storageDir, sanitizeKey(deriveProjectKeyId(workspaceRoot)), 'repo.git');
+  }
+
+  /**
+   * 捕获整个工作区。
+   *   - parent 缺省 = 影子仓库当前 refs/heads/main
+   *   - paths 缺省 = 全量 add -A；指定时只 add 这些路径（增量 post 树）
+   */
+  async capture(
+    workspaceRoot: string,
+    opts: {
+      message: string;
+      paths?: readonly string[];
+      parent?: string | null;
+      sessionId?: SessionId;
+      checkpointId?: string;
+      /** 索引隔离键：同一工作区的不同会话各用一份 index（避免互相污染归属） */
+      indexKey: string;
+    },
+  ): Promise<TurnSnapshotCommit> {
+    const repo = this.repoPath(workspaceRoot);
+    return this.withLock(repo, async () => {
+      await this.ensureRepo(repo);
+      const parent = opts.parent === undefined ? await this.head(repo) : opts.parent;
+      await this.add(workspaceRoot, repo, opts.paths ?? null, opts.indexKey);
+      const tree = await this.writeTree(repo, opts.indexKey);
+      const fileCount = await this.countTree(repo, tree);
+      if (parent) {
+        const parentTree = await this.commitTree(repo, parent);
+        if (parentTree === tree) {
+          return { commit: parent, tree, fileCount, reused: true };
+        }
+      }
+      const args = ['commit-tree', tree, '-m', opts.message];
+      if (parent) args.push('-p', parent);
+      const r = await this.runGit(args, { gitDir: repo });
+      if (r.code !== 0) {
+        throw new Error(`git commit-tree failed: ${r.stderr.trim()}`);
+      }
+      const commit = r.stdout.toString('utf8').trim();
+      await this.runGit(['update-ref', 'refs/heads/main', commit], { gitDir: repo });
+      if (opts.sessionId && opts.checkpointId) {
+        await this.runGit(
+          ['update-ref', `refs/checkpoints/${opts.sessionId}/${opts.checkpointId}`, commit],
+          { gitDir: repo },
+        );
+      }
+      return { commit, tree, fileCount, reused: false };
+    });
+  }
+
+  /** 只写 tree、不建 commit（用于计算「当前工作区」的树，供预检/校验） */
+  async writeWorkingTree(
+    workspaceRoot: string,
+    indexKey: string,
+  ): Promise<{ tree: string; fileCount: number }> {
+    const repo = this.repoPath(workspaceRoot);
+    return this.withLock(repo, async () => {
+      await this.ensureRepo(repo);
+      await this.add(workspaceRoot, repo, null, indexKey);
+      const tree = await this.writeTree(repo, indexKey);
+      const fileCount = await this.countTree(repo, tree);
+      return { tree, fileCount };
+    });
+  }
+
+  /** 两个树之间的路径差异（--no-renames，拆成 added/deleted/modified） */
+  async diffTrees(
+    fromTree: string,
+    toTree: string,
+    workspaceRoot: string,
+  ): Promise<SnapshotPathDiff[]> {
+    const repo = this.repoPath(workspaceRoot);
+    return this.withLock(repo, async () => {
+      await this.ensureRepo(repo);
+      const r = await this.runGit(['diff', '--no-renames', '--name-status', fromTree, toTree], {
+        gitDir: repo,
+      });
+      if (r.code !== 0) {
+        // 空树（root commit 之前）diff 可能报错：返回空差异，由上层判断
+        this.logger(`[turn-snapshot] diff failed: ${r.stderr.trim()}`);
+        return [];
+      }
+      const out: SnapshotPathDiff[] = [];
+      for (const line of r.stdout.toString('utf8').split('\n')) {
+        if (!line.trim()) continue;
+        const tab = line.indexOf('\t');
+        if (tab < 0) continue;
+        const status = line.slice(0, tab).trim();
+        const rawPath = line.slice(tab + 1).trim();
+        if (!rawPath) continue;
+        const path = normalizeGitPath(rawPath);
+        if (status.startsWith('A')) out.push({ path, action: 'delete' });
+        else if (status.startsWith('D')) out.push({ path, action: 'restore' });
+        else out.push({ path, action: 'restore' });
+      }
+      return out;
+    });
+  }
+
+  async treeOfCommit(commit: string, workspaceRoot: string): Promise<string> {
+    const repo = this.repoPath(workspaceRoot);
+    return this.commitTree(repo, commit);
+  }
+
+  async pathExistsInCommit(workspaceRoot: string, commit: string, path: string): Promise<boolean> {
+    const repo = this.repoPath(workspaceRoot);
+    const r = await this.runGit(['cat-file', '-e', `${commit}:${gitPath(path)}`], {
+      gitDir: repo,
+    });
+    return r.code === 0;
+  }
+
+  async readBlob(workspaceRoot: string, commit: string, path: string): Promise<Buffer | null> {
+    const repo = this.repoPath(workspaceRoot);
+    const r = await this.runGit(['cat-file', 'blob', `${commit}:${gitPath(path)}`], {
+      gitDir: repo,
+      buffer: true,
+    });
+    if (r.code !== 0) return null;
+    return r.stdout;
+  }
+
+  /** 读取工作区当前文件；不存在 / 非普通文件 → null */
+  readWorkFile(workspaceRoot: string, path: string): Buffer | null {
+    const abs = safeJoin(workspaceRoot, path);
+    if (!abs) return null;
+    try {
+      const st = statSync(abs);
+      if (!st.isFile()) return null;
+      return readFileSync(abs);
+    } catch {
+      return null;
+    }
+  }
+
+  /** 按目标 commit 还原指定路径；commit 中不存在则删除工作区文件 */
+  async restorePaths(
+    workspaceRoot: string,
+    commit: string,
+    paths: readonly string[],
+    indexKey: string,
+  ): Promise<{ restored: string[]; deleted: string[]; failed: string[] }> {
+    const restored: string[] = [];
+    const deleted: string[] = [];
+    const failed: string[] = [];
+    const repo = this.repoPath(workspaceRoot);
+    return this.withLock(repo, async () => {
+      await this.ensureRepo(repo);
+      for (const path of paths) {
+        const exists = await this.pathExistsInCommit(workspaceRoot, commit, path);
+        if (exists) {
+          const r = await this.runGit(['checkout', commit, '--', gitPath(path)], {
+            gitDir: repo,
+            workTree: workspaceRoot,
+            indexKey,
+          });
+          if (r.code === 0) restored.push(path);
+          else failed.push(path);
+        } else {
+          const abs = safeJoin(workspaceRoot, path);
+          if (!abs) {
+            failed.push(path);
+            continue;
+          }
+          try {
+            rmSync(abs, { force: true });
+            deleted.push(path);
+          } catch {
+            failed.push(path);
+          }
+        }
+      }
+      return { restored, deleted, failed };
+    });
+  }
+
+  /** 把单个文件内容写回工作区（三方合并结果） */
+  writeWorkFile(workspaceRoot: string, path: string, content: Buffer): boolean {
+    const abs = safeJoin(workspaceRoot, path);
+    if (!abs) return false;
+    try {
+      mkdirSync(dirname(abs), { recursive: true });
+      writeFileSync(abs, content);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  deleteWorkFile(workspaceRoot: string, path: string): boolean {
+    const abs = safeJoin(workspaceRoot, path);
+    if (!abs) return false;
+    try {
+      rmSync(abs, { force: true });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * 三方合并：把「base→theirs」的变更应用到 ours 上。
+   *   - base/theirs/ours 为 null 表示该版本中文件不存在
+   *   - 返回 delete = 应删除；unchanged = 保持当前；conflict = 需要用户手工处理
+   */
+  async mergeThreeWay(
+    workspaceRoot: string,
+    base: Buffer | null,
+    ours: Buffer | null,
+    theirs: Buffer | null,
+  ): Promise<MergeOutcome> {
+    if (bufEq(base, ours)) {
+      if (theirs === null) return { kind: 'delete' };
+      return { kind: 'merged', content: theirs };
+    }
+    if (bufEq(base, theirs)) {
+      return { kind: 'unchanged' };
+    }
+    // 任一侧从/到「不存在」都不是可自动合并的文本场景：
+    //   - theirs=null 且 ours 已被改过 → 删除会造成数据丢失 → conflict
+    //   - base=null（本轮删除了文件）且 ours 已重建 → 覆盖会造成数据丢失 → conflict
+    if (base === null || theirs === null || ours === null) {
+      return { kind: 'conflict', reason: 'add/delete 冲突' };
+    }
+    if (isBinary(base) || isBinary(ours) || isBinary(theirs)) {
+      return { kind: 'conflict', reason: '二进制文件无法自动合并' };
+    }
+    if (
+      base.length > this.maxMergeBytes ||
+      ours.length > this.maxMergeBytes ||
+      theirs.length > this.maxMergeBytes
+    ) {
+      return { kind: 'conflict', reason: '文件过大，未自动合并' };
+    }
+    const repo = this.repoPath(workspaceRoot);
+    const dir = join(repo, 'merge-tmp');
+    mkdirSync(dir, { recursive: true });
+    const tag = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const oursPath = join(dir, `${tag}.ours`);
+    const basePath = join(dir, `${tag}.base`);
+    const theirsPath = join(dir, `${tag}.theirs`);
+    writeFileSync(oursPath, ours);
+    writeFileSync(basePath, base);
+    writeFileSync(theirsPath, theirs);
+    try {
+      const r = await this.runGit(['merge-file', '-p', oursPath, basePath, theirsPath]);
+      // exit code 0 = 干净；>0 = 冲突数；<0 / 255 = 执行错误
+      if (r.code === 0) return { kind: 'merged', content: r.stdout };
+      if (r.code > 0 && r.code < 128) {
+        return { kind: 'conflict', reason: '同一区域被双方修改' };
+      }
+      return { kind: 'conflict', reason: `merge-file 失败（exit=${r.code}）` };
+    } finally {
+      for (const p of [oursPath, basePath, theirsPath]) {
+        try {
+          unlinkSync(p);
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+  }
+
+  /** 全量还原到某个 commit（安全快照回滚用） */
+  async restoreFull(
+    workspaceRoot: string,
+    commit: string,
+    indexKey: string,
+  ): Promise<{ ok: boolean; deleted: string[]; mismatched: string[] }> {
+    const repo = this.repoPath(workspaceRoot);
+    return this.withLock(repo, async () => {
+      await this.ensureRepo(repo);
+      const targetTree = await this.commitTree(repo, commit);
+      await this.add(workspaceRoot, repo, null, indexKey);
+      const currentTree = await this.writeTree(repo, indexKey);
+      const diff = await this.diffTreesRaw(repo, targetTree, currentTree);
+      const checkout = await this.runGit(['checkout', commit, '--', '.'], {
+        gitDir: repo,
+        workTree: workspaceRoot,
+        indexKey,
+      });
+      const mismatched: string[] = [];
+      if (checkout.code !== 0) {
+        this.logger(`[turn-snapshot] restore checkout failed: ${checkout.stderr.trim()}`);
+      }
+      const deleted: string[] = [];
+      for (const entry of diff) {
+        if (entry.status !== 'A') continue;
+        const abs = safeJoin(workspaceRoot, entry.path);
+        if (!abs) {
+          mismatched.push(entry.path);
+          continue;
+        }
+        try {
+          rmSync(abs, { force: true });
+          deleted.push(entry.path);
+        } catch {
+          mismatched.push(entry.path);
+        }
+      }
+      await this.add(workspaceRoot, repo, null, indexKey);
+      const afterTree = await this.writeTree(repo, indexKey);
+      return { ok: afterTree === targetTree, deleted, mismatched };
+    });
+  }
+
+  /** 删除某会话的全部 ref（会话删除时调用；对象交给后续 gc） */
+  async dropSessionRefs(workspaceRoot: string, sessionId: SessionId): Promise<number> {
+    const repo = this.repoPath(workspaceRoot);
+    if (!existsSync(repo)) return 0;
+    return this.withLock(repo, async () => {
+      const prefix = `refs/checkpoints/${sessionId}/`;
+      const r = await this.runGit(['for-each-ref', '--format=%(refname)', prefix], {
+        gitDir: repo,
+      });
+      if (r.code !== 0) return 0;
+      const refs = r.stdout
+        .toString('utf8')
+        .split('\n')
+        .map((s) => s.trim())
+        .filter((s) => s.length > 0);
+      let removed = 0;
+      for (const ref of refs) {
+        const del = await this.runGit(['update-ref', '-d', ref], { gitDir: repo });
+        if (del.code === 0) removed += 1;
+      }
+      return removed;
+    });
+  }
+
+  // ─── 内部：git 基础操作 ─────────────────────────────
+
+  private async ensureRepo(repo: string): Promise<void> {
+    if (this.readyRepos.has(repo)) return;
+    // 以 HEAD 判定仓库完整：目录存在但初始化中断（如上次崩溃）时也重新 init
+    if (!existsSync(join(repo, 'HEAD'))) {
+      mkdirSync(repo, { recursive: true });
+      const init = await this.runGit(['init', '--bare', repo]);
+      if (init.code !== 0) throw new Error(`git init failed: ${init.stderr.trim()}`);
+    }
+    const infoDir = join(repo, 'info');
+    mkdirSync(infoDir, { recursive: true });
+    const excludePath = join(infoDir, 'exclude');
+    const content = `${this.excludes.join('\n')}\n`;
+    let current = '';
+    try {
+      current = readFileSync(excludePath, 'utf8');
+    } catch {
+      current = '';
+    }
+    if (current !== content) writeFileSync(excludePath, content, 'utf8');
+    // 影子仓库配置：独立、确定、不被用户 git 配置影响
+    const configs: ReadonlyArray<readonly [string, string]> = [
+      ['core.bare', 'false'],
+      ['core.autocrlf', 'false'],
+      ['core.filemode', 'false'],
+      ['core.safecrlf', 'false'],
+      ['core.quotepath', 'false'],
+      ['core.longpaths', 'true'],
+      ['gc.auto', '0'],
+    ];
+    for (const [key, value] of configs) {
+      await this.runGit(['config', key, value], { gitDir: repo });
+    }
+    this.readyRepos.add(repo);
+  }
+
+  private async add(
+    workspaceRoot: string,
+    repo: string,
+    paths: readonly string[] | null,
+    indexKey: string,
+  ): Promise<void> {
+    const args = ['add', '-A', '--ignore-errors'];
+    if (paths && paths.length > 0) {
+      args.push('--', ...paths.map(gitPath));
+    } else if (paths && paths.length === 0) {
+      return;
+    } else {
+      args.push('--', '.');
+    }
+    const r = await this.runGit(args, { gitDir: repo, workTree: workspaceRoot, indexKey });
+    if (r.code !== 0) {
+      throw new Error(`git add failed: ${r.stderr.trim()}`);
+    }
+    if (r.stderr.trim().length > 0) {
+      this.logger(`[turn-snapshot] git add warnings: ${r.stderr.trim().slice(0, 400)}`);
+    }
+  }
+
+  private async writeTree(repo: string, indexKey: string): Promise<string> {
+    const r = await this.runGit(['write-tree'], { gitDir: repo, indexKey });
+    if (r.code !== 0) throw new Error(`git write-tree failed: ${r.stderr.trim()}`);
+    const tree = r.stdout.toString('utf8').trim();
+    if (!/^[0-9a-f]{40,64}$/.test(tree)) {
+      throw new Error(`git write-tree returned invalid tree: ${tree}`);
+    }
+    return tree;
+  }
+
+  private async commitTree(repo: string, commit: string): Promise<string> {
+    const r = await this.runGit(['rev-parse', `${commit}^{tree}`], { gitDir: repo });
+    if (r.code !== 0) throw new Error(`git rev-parse failed: ${r.stderr.trim()}`);
+    return r.stdout.toString('utf8').trim();
+  }
+
+  private async head(repo: string): Promise<string | null> {
+    const r = await this.runGit(['rev-parse', '--verify', 'refs/heads/main'], { gitDir: repo });
+    if (r.code !== 0) return null;
+    const sha = r.stdout.toString('utf8').trim();
+    return sha.length > 0 ? sha : null;
+  }
+
+  private async countTree(repo: string, tree: string): Promise<number> {
+    const r = await this.runGit(['ls-tree', '-r', '--name-only', '-z', tree], { gitDir: repo });
+    if (r.code !== 0) return 0;
+    let count = 0;
+    for (const byte of r.stdout) {
+      if (byte === 0) count += 1;
+    }
+    return count;
+  }
+
+  private async diffTreesRaw(
+    repo: string,
+    fromTree: string,
+    toTree: string,
+  ): Promise<Array<{ path: string; status: string }>> {
+    const r = await this.runGit(['diff', '--no-renames', '--name-status', fromTree, toTree], {
+      gitDir: repo,
+    });
+    if (r.code !== 0) return [];
+    const out: Array<{ path: string; status: string }> = [];
+    for (const line of r.stdout.toString('utf8').split('\n')) {
+      if (!line.trim()) continue;
+      const tab = line.indexOf('\t');
+      if (tab < 0) continue;
+      out.push({
+        status: line.slice(0, tab).trim(),
+        path: normalizeGitPath(line.slice(tab + 1).trim()),
+      });
+    }
+    return out;
+  }
+
+  private withLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+    let lock = this.locks.get(key);
+    if (!lock) {
+      lock = new Mutex();
+      this.locks.set(key, lock);
+    }
+    return lock.run(fn);
+  }
+
+  private runGit(
+    args: readonly string[],
+    opts: {
+      gitDir?: string;
+      workTree?: string;
+      indexKey?: string;
+      buffer?: boolean;
+      input?: Buffer;
+    } = {},
+  ): Promise<GitResult> {
+    const full: string[] = [];
+    // 强制关闭 pager / prompts，避免子进程挂起
+    full.push('--no-pager');
+    if (opts.gitDir) full.push('--git-dir', opts.gitDir);
+    if (opts.workTree) full.push('--work-tree', opts.workTree);
+    full.push(
+      '-c',
+      'core.bare=false',
+      '-c',
+      'core.autocrlf=false',
+      '-c',
+      'core.filemode=false',
+      '-c',
+      'core.safecrlf=false',
+      '-c',
+      'core.quotepath=false',
+      ...args,
+    );
+    return new Promise((resolvePromise, reject) => {
+      const env: NodeJS.ProcessEnv = { ...process.env };
+      for (const key of [
+        'GIT_DIR',
+        'GIT_WORK_TREE',
+        'GIT_INDEX_FILE',
+        'GIT_OBJECT_DIRECTORY',
+        'GIT_ALTERNATE_OBJECT_DIRECTORIES',
+        'GIT_NAMESPACE',
+        'GIT_PREFIX',
+      ]) {
+        delete env[key];
+      }
+      env['GIT_TERMINAL_PROMPT'] = '0';
+      env['GIT_OPTIONAL_LOCKS'] = '0';
+      env['GIT_AUTHOR_NAME'] = 'shanhai';
+      env['GIT_AUTHOR_EMAIL'] = 'noreply@shanhai.local';
+      env['GIT_COMMITTER_NAME'] = 'shanhai';
+      env['GIT_COMMITTER_EMAIL'] = 'noreply@shanhai.local';
+      if (opts.gitDir) {
+        // 每个「影子仓库 × 会话」独立 index：
+        //   - 不碰用户 index
+        //   - stat 缓存可复用（重复扫描更快）
+        //   - 多会话并行时各自的 index 互不污染，post 树才能精确归属本轮
+        const key = sanitizeKey(opts.indexKey ?? 'default');
+        env['GIT_INDEX_FILE'] = join(opts.gitDir, `index-${key}`);
+      }
+      const child = spawn(this.gitBinary, full, {
+        // cwd 固定在工作区，保证 `-- .` 这类 pathspec 相对工作区根解析；
+        // GIT_DIR 已显式指定，git 不会向上发现用户仓库。
+        cwd: opts.workTree ?? process.cwd(),
+        env,
+        windowsHide: true,
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+      const out: Buffer[] = [];
+      let err = '';
+      child.stdout.on('data', (d: Buffer) => out.push(d));
+      child.stderr.on('data', (d: Buffer) => {
+        err += d.toString();
+      });
+      child.on('error', (e) => reject(e));
+      child.on('close', (code) => {
+        resolvePromise({
+          code: code ?? 1,
+          stdout: Buffer.concat(out),
+          stderr: err,
+        });
+      });
+      if (opts.input) child.stdin.end(opts.input);
+      else child.stdin.end();
+    });
+  }
+}
+
+// ─── helpers ─────────────────────────────────────────
+
+function sanitizeKey(key: string): string {
+  return key.replace(/[^a-zA-Z0-9_-]/g, '_');
+}
+
+function normalizeGitPath(path: string): string {
+  return path.replace(/\\/g, '/');
+}
+
+/** git 命令中的路径统一用 `/`；Windows 也接受 */
+function gitPath(path: string): string {
+  return path.replace(/\\/g, '/');
+}
+
+function safeJoin(workspaceRoot: string, relPath: string): string | null {
+  const root = resolve(workspaceRoot);
+  const abs = resolve(root, relPath);
+  if (abs !== root && !abs.startsWith(`${root}${sep}`)) return null;
+  return abs;
+}
+
+function bufEq(a: Buffer | null, b: Buffer | null): boolean {
+  if (a === null || b === null) return a === b;
+  return a.equals(b);
+}
+
+function isBinary(buf: Buffer): boolean {
+  const limit = Math.min(buf.length, 8000);
+  for (let i = 0; i < limit; i += 1) {
+    if (buf[i] === 0) return true;
+  }
+  return false;
+}
+
+/** 稳定内容 hash（供上层逐文件校验） */
+export function sha256Of(buf: Buffer): string {
+  return createHash('sha256').update(buf).digest('hex');
+}

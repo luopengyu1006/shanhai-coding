@@ -6,6 +6,7 @@ import { MIGRATION_004_TRACE_COLUMNS_SQL } from './migrations/004_trace_columns.
 import { MIGRATION_005_SESSION_ACTIVE_SKILL_SQL } from './migrations/005_session_active_skill.ts';
 import { MIGRATION_006_SESSION_ACTIVE_MODEL_ID_SQL } from './migrations/006_session_active_model_id.ts';
 import { MIGRATION_007_HUMAN_INPUT_PENDING_SQL } from './migrations/007_human_input_pending.ts';
+import { MIGRATION_008_TURN_CHECKPOINT_SQL } from './migrations/008_turn_checkpoint.ts';
 
 export interface Migration {
   version: number;
@@ -45,6 +46,12 @@ export const MIGRATIONS: readonly Migration[] = [
     version: 7,
     description: 'human_input_pending',
     sql: MIGRATION_007_HUMAN_INPUT_PENDING_SQL,
+  },
+  // 一轮输入的回退点：文件树锚点 + 会话事件锚点（一键回退）
+  {
+    version: 8,
+    description: 'turn_checkpoint',
+    sql: MIGRATION_008_TURN_CHECKPOINT_SQL,
   },
 ];
 

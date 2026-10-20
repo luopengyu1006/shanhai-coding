@@ -1,0 +1,128 @@
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import { TurnSnapshotStore } from './turn-snapshot-store.ts';
+
+const cleanup: string[] = [];
+
+function makeTemp(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  cleanup.push(dir);
+  return dir;
+}
+
+function write(root: string, rel: string, content: string): void {
+  const abs = join(root, rel);
+  mkdirSync(dirname(abs), { recursive: true });
+  writeFileSync(abs, content, 'utf8');
+}
+
+function read(root: string, rel: string): string {
+  return readFileSync(join(root, rel), 'utf8');
+}
+
+afterEach(() => {
+  while (cleanup.length > 0) {
+    const dir = cleanup.pop();
+    if (dir) rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe('TurnSnapshotStore（影子 git，隔离用户仓库）', () => {
+  it('捕获 / 差异 / 还原：新增、修改、删除都能精确恢复', async () => {
+    const ws = makeTemp('sh-ws-');
+    const storage = makeTemp('sh-store-');
+    write(ws, 'a.txt', 'v1');
+    write(ws, 'b.txt', 'keep');
+    write(ws, 'node_modules/junk.js', 'junk');
+    write(ws, '.git/keep', 'user-git');
+    const store = new TurnSnapshotStore({ storageDir: storage });
+
+    const pre = await store.capture(ws, { message: 'pre', indexKey: 's1' });
+    expect(pre.reused).toBe(false);
+
+    write(ws, 'a.txt', 'v2');
+    write(ws, 'c.txt', 'new');
+    rmSync(join(ws, 'b.txt'));
+
+    const post = await store.capture(ws, {
+      message: 'post',
+      indexKey: 's1',
+      parent: pre.commit,
+    });
+    const diff = await store.diffTrees(pre.tree, post.tree, ws);
+    expect(diff).toEqual(
+      expect.arrayContaining([
+        { path: 'a.txt', action: 'restore' },
+        { path: 'b.txt', action: 'restore' },
+        { path: 'c.txt', action: 'delete' },
+      ]),
+    );
+    // 排除目录 / 用户 .git 不进入快照
+    expect(diff.find((d) => d.path.includes('node_modules'))).toBeUndefined();
+    expect(diff.find((d) => d.path.startsWith('.git'))).toBeUndefined();
+
+    const restored = await store.restorePaths(ws, pre.commit, ['a.txt', 'b.txt', 'c.txt'], 's1');
+    expect(restored.failed).toEqual([]);
+    expect(read(ws, 'a.txt')).toBe('v1');
+    expect(read(ws, 'b.txt')).toBe('keep');
+    expect(() => read(ws, 'c.txt')).toThrow();
+    // 用户 .git 完全不受影响
+    expect(read(ws, '.git/keep')).toBe('user-git');
+  });
+
+  it('增量捕获（按路径）只记录本轮改动，不吞并其它会话的改动', async () => {
+    const ws = makeTemp('sh-ws-');
+    const storage = makeTemp('sh-store-');
+    write(ws, 'a.txt', 'a0');
+    write(ws, 'b.txt', 'b0');
+    const store = new TurnSnapshotStore({ storageDir: storage });
+
+    const pre = await store.capture(ws, { message: 'pre', indexKey: 'session-a' });
+    // 模拟另一个会话在本次 run 期间改了 b.txt（使用独立 index）
+    write(ws, 'b.txt', 'b-other');
+    await store.capture(ws, { message: 'other', indexKey: 'session-b' });
+    // A 会话只改 a.txt，post 只 add a.txt
+    write(ws, 'a.txt', 'a1');
+    const post = await store.capture(ws, {
+      message: 'post',
+      indexKey: 'session-a',
+      parent: pre.commit,
+      paths: ['a.txt'],
+    });
+    const diff = await store.diffTrees(pre.tree, post.tree, ws);
+    expect(diff).toEqual([{ path: 'a.txt', action: 'restore' }]);
+  });
+
+  it('三方合并：无冲突时把撤销结果叠加到当前内容上', async () => {
+    const ws = makeTemp('sh-ws-');
+    const storage = makeTemp('sh-store-');
+    const store = new TurnSnapshotStore({ storageDir: storage });
+
+    const merged = await store.mergeThreeWay(
+      ws,
+      Buffer.from('a\nb\nc\n'),
+      Buffer.from('A\nb\nc\n'),
+      Buffer.from('a\nb\nC\n'),
+    );
+    expect(merged.kind).toBe('merged');
+    expect(merged.content?.toString('utf8')).toBe('A\nb\nC\n');
+  });
+
+  it('全量还原：回到指定 commit，包含删除期间新增的文件', async () => {
+    const ws = makeTemp('sh-ws-');
+    const storage = makeTemp('sh-store-');
+    write(ws, 'a.txt', 'v1');
+    const store = new TurnSnapshotStore({ storageDir: storage });
+    const pre = await store.capture(ws, { message: 'pre', indexKey: 's' });
+    write(ws, 'a.txt', 'v2');
+    write(ws, 'new.txt', 'x');
+    await store.capture(ws, { message: 'post', indexKey: 's', parent: pre.commit });
+
+    const result = await store.restoreFull(ws, pre.commit, 's');
+    expect(result.ok).toBe(true);
+    expect(read(ws, 'a.txt')).toBe('v1');
+    expect(() => read(ws, 'new.txt')).toThrow();
+  });
+});

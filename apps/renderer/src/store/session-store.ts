@@ -254,7 +254,14 @@ export type SessionAction =
    *  （多 session 并发 / 切 tab 后**只清自己 session 的**，不误清其它挂起）。 */
   | { type: 'pendingQuestion/clear'; sessionId?: SessionId }
   /** 人工审核决策提交后清空挂起（同样支持按精确 sid 清） */
-  | { type: 'pendingPermission/clear'; sessionId?: SessionId };
+  | { type: 'pendingPermission/clear'; sessionId?: SessionId }
+  /**
+   * 回退成功后重置某会话的可视历史：
+   *   - 清 messagesBySession / runsBySession / lastSeqBySession
+   *   - 清该会话的挂起（回退只允许在 idle 时执行，这里只做兜底）
+   * 随后 caller 用 history.load(fromSeq=0) 重新 seed。
+   */
+  | { type: 'history/reset'; sessionId: SessionId };
 
 export const initialSessionState: SessionState = {
   messagesBySession: {},
@@ -405,6 +412,31 @@ export function sessionReducer(state: SessionState, action: SessionAction): Sess
         pendingPermission:
           state.activeSessionId === action.sessionId ? null : state.pendingPermission,
         lastAction: 'removeSession',
+      };
+    }
+    case 'history/reset': {
+      const sid = action.sessionId;
+      const { [sid]: _msgs, ...restMsgs } = state.messagesBySession;
+      const { [sid]: _runs, ...restRuns } = state.runsBySession;
+      const { [sid]: _seq, ...restSeq } = state.lastSeqBySession;
+      const { [sid]: _pq, ...restPendingQ } = state.pendingQuestionsBySession;
+      const { [sid]: _pp, ...restPendingP } = state.pendingPermissionsBySession;
+      void _msgs;
+      void _runs;
+      void _seq;
+      void _pq;
+      void _pp;
+      const isActive = state.activeSessionId === sid;
+      return {
+        ...state,
+        messagesBySession: restMsgs,
+        runsBySession: restRuns,
+        lastSeqBySession: restSeq,
+        pendingQuestionsBySession: restPendingQ,
+        pendingPermissionsBySession: restPendingP,
+        pendingQuestion: isActive ? null : state.pendingQuestion,
+        pendingPermission: isActive ? null : state.pendingPermission,
+        lastAction: 'history/reset',
       };
     }
     case 'setSessions':

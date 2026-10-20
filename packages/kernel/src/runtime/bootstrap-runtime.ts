@@ -87,6 +87,7 @@ import {
   TaskRunRepository,
   TaskScheduleRepository,
   TraceRepository,
+  TurnCheckpointRepository,
   UsageRepository,
   VectorIndexRepository,
   WorkingMemoryRepository,
@@ -125,6 +126,7 @@ import {
   ToolPipeline,
   type ToolPipelineHooks,
   ToolRegistry,
+  TurnCheckpointService,
   WorkingMemoryService,
 } from '../index.ts';
 import { renderMemoryBlock } from '../memory/memory-injector.ts';
@@ -165,6 +167,10 @@ export interface RuntimeHandle {
   humanInputRepo: HumanInputPendingRepository;
   // M5-02.1：快照时机调度器（构造完成待 orchestrator 接入）
   snapshotTiming: SnapshotTimingScheduler;
+  // 「一键回退到某次输入之前」：轮次回退点服务（文件 + 提示词）
+  //   * ToolPipeline 通过 preWriteBarrier 在首次写操作前懒捕获
+  //   * IPC 层通过 beginTurn / finalizeTurn 维护事件锚点
+  turnCheckpoints: TurnCheckpointService;
   // M5-19.1：费用熔断 + UsageRepository
   costCap: GlobalCostCap;
   usageRepo: UsageRepository;
@@ -420,6 +426,22 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
   const historyService = new SessionHistoryService({ repo: sessionRepo, events: eventStore });
   const toolRegistry = buildBuiltinToolRegistry();
 
+  // 「一键回退到某次输入之前」：轮次回退点服务（文件快照 + 事件锚点）
+  //   - 懒捕获：只有本轮发生写操作时才落盘快照（只读轮次零成本）
+  //   - 崩溃恢复：启动时处理上次残留的 rollback journal
+  const turnCheckpoints = new TurnCheckpointService({
+    dataDir: opts.dataDir,
+    repo: new TurnCheckpointRepository(db),
+    events: eventStore,
+    sessions: sessionRepo,
+  });
+  try {
+    await turnCheckpoints.recoverIfNeeded();
+  } catch (e) {
+    // §0.1 硬规则 10：恢复失败不阻塞内核启动
+    process.stderr.write(`[turn-checkpoint] recovery skipped: ${(e as Error).message}\n`);
+  }
+
   // M5-03.1：解析 workspaceRoot + snapshotConfig 缺省值
   const workspaceRoot = opts.workspaceRoot ?? process.cwd();
   const { kernelSnapshotPort, snapshotSelector } = await selectSnapshotPort(workspaceRoot, opts);
@@ -500,6 +522,7 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
     kernelSnapshotPort,
     headlessAutoApprove,
     opts.requestPermissionDecision,
+    turnCheckpoints.barrier,
   );
 
   // §19 M5-17 / ADR-0051：tracer 缺省自建 TracerImpl（进程内）；通过 onSpanEnd sink
@@ -807,6 +830,7 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
     humanInputRepo,
     snapshotSelector,
     snapshotTiming,
+    turnCheckpoints,
     costCap,
     usageRepo,
     // P0-2 / ADR-0032：RuntimeHandle.memoryService 是 kernel MemoryService 类型
@@ -1480,6 +1504,7 @@ function buildHeadlessToolPipeline(
     detail: PermissionDetail,
     ctx: import('@shanhai/contracts').ToolExecutionContext,
   ) => Promise<PermissionDecision>,
+  preWriteBarrier?: import('../tools/tool-pipeline.ts').PreWriteSnapshotBarrier,
 ): ToolPipeline {
   const authorize: AuthorizeAdapter = {
     async authorize(
@@ -1519,7 +1544,11 @@ function buildHeadlessToolPipeline(
       detail: PermissionDetail,
       decision: PermissionDecision,
     ) => Promise<void> | void;
-  } = { authorize, snapshot };
+  } = {
+    authorize,
+    snapshot,
+    ...(preWriteBarrier ? { preWriteBarrier } : {}),
+  };
   // 「本会话 / 项目 / 全局允许」→ 落成 Guard 规则；critical 由 pipeline 侧拦截
   opts.rememberPermission = async (detail, decision) => {
     await guard.addRule({

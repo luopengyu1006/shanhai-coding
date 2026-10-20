@@ -20,15 +20,18 @@
  */
 import type {
   AgentEvent,
+  CheckpointPlanView,
+  CheckpointRollbackView,
   HumanInputPending,
   IsoTimestamp,
   RunId,
   SessionId,
+  TurnCheckpointView,
 } from '@shanhai/contracts';
 import { type asMessageId, asRunId, asToolCallId, EMPTY_RUN_USAGE } from '@shanhai/contracts';
 import { useCallback, useMemo, useRef } from 'react';
 import type { ShanhaiApi } from '../ipc/bridge.ts';
-import { getLastActiveSessionId, setLastActiveSessionId } from '../lib/draft.ts';
+import { getLastActiveSessionId, saveDraft, setLastActiveSessionId } from '../lib/draft.ts';
 import type { SessionListItem, StoreMessage } from '../store/session-store.ts';
 import { useSessionStoreHandle } from '../store/use-session-store.tsx';
 
@@ -61,6 +64,27 @@ export interface ShanhaiActions {
     answers: Record<string, string>;
   }): Promise<void>;
   onCancelQuestion(input: { sessionId: string; runId: string }): Promise<void>;
+  /**
+   * 「一键回退」三件套：
+   *   - refreshCheckpoints：拉本会话回退点时间线
+   *   - planCheckpointRollback：dry-run 预检（受影响文件 / 冲突 / 将丢弃消息数）
+   *   - rollbackCheckpoint：执行回退（成功后重置本地历史并重新 seed / 回填输入框）
+   */
+  refreshCheckpoints(sessionId?: string): Promise<TurnCheckpointView[]>;
+  planCheckpointRollback(input: {
+    sessionId?: string;
+    checkpointId: string;
+  }): Promise<
+    { ok: true; plan: CheckpointPlanView } | { ok: false; error: string; conflicts?: string[] }
+  >;
+  rollbackCheckpoint(input: {
+    sessionId?: string;
+    checkpointId: string;
+    force?: boolean;
+  }): Promise<
+    | { ok: true; result: CheckpointRollbackView; promptText: string | null }
+    | { ok: false; error: string; conflicts?: string[] }
+  >;
   hasApi: boolean;
 }
 
@@ -769,6 +793,129 @@ export function useShanhaiActions(
     [api, store],
   );
 
+  // ─── 「一键回退」三件套 ─────────────────────────────────────────────
+  //  - 所有回退点按 sessionId 隔离；未显式传时用 activeSessionId
+  //  - 回退成功后：清本地可视历史 → 从 seq=0 重新 seed → 回填输入框草稿
+  //  - 失败（冲突 / 有会话在跑 / 校验失败）返回可读错误，不静默
+
+  const resolveCheckpointSession = useCallback(
+    (explicit?: string): SessionId | null =>
+      (explicit as SessionId | undefined) ?? store?.getState().activeSessionId ?? null,
+    [store],
+  );
+
+  const refreshCheckpoints = useCallback(
+    async (sessionId?: string): Promise<TurnCheckpointView[]> => {
+      if (!api) return [];
+      const sid = resolveCheckpointSession(sessionId);
+      if (!sid) return [];
+      try {
+        const env = await api.invoke(
+          'shanhai.checkpoint.list',
+          { sessionId: sid },
+          cryptoRandomId(),
+        );
+        if (!env.ok || !env.result) return [];
+        const r = env.result as { checkpoints?: TurnCheckpointView[] };
+        return r.checkpoints ?? [];
+      } catch (e) {
+        // eslint-disable-next-line no-console
+        console.warn('[shanhai:checkpoint] list failed:', e);
+        return [];
+      }
+    },
+    [api, resolveCheckpointSession],
+  );
+
+  const planCheckpointRollback = useCallback(
+    async (input: {
+      sessionId?: string;
+      checkpointId: string;
+    }): Promise<
+      { ok: true; plan: CheckpointPlanView } | { ok: false; error: string; conflicts?: string[] }
+    > => {
+      if (!api) return { ok: false, error: '当前为离线预览模式，无法回退' };
+      const sid = resolveCheckpointSession(input.sessionId);
+      if (!sid) return { ok: false, error: '当前没有活动会话' };
+      try {
+        const env = await api.invoke(
+          'shanhai.checkpoint.plan',
+          { sessionId: sid, checkpointId: input.checkpointId },
+          cryptoRandomId(),
+        );
+        if (!env.ok || !env.result) {
+          const err = env.error as
+            | { userMessage?: string; message?: string; details?: { conflicts?: string[] } }
+            | undefined;
+          return {
+            ok: false,
+            error: err?.userMessage ?? err?.message ?? '预检失败',
+            ...(err?.details?.conflicts ? { conflicts: err.details.conflicts } : {}),
+          };
+        }
+        return { ok: true, plan: env.result as CheckpointPlanView };
+      } catch (e) {
+        return { ok: false, error: (e as Error).message ?? String(e) };
+      }
+    },
+    [api, resolveCheckpointSession],
+  );
+
+  const rollbackCheckpoint = useCallback(
+    async (input: {
+      sessionId?: string;
+      checkpointId: string;
+      force?: boolean;
+    }): Promise<
+      | { ok: true; result: CheckpointRollbackView; promptText: string | null }
+      | { ok: false; error: string; conflicts?: string[] }
+    > => {
+      if (!api) return { ok: false, error: '当前为离线预览模式，无法回退' };
+      const sid = resolveCheckpointSession(input.sessionId);
+      if (!sid) return { ok: false, error: '当前没有活动会话' };
+      try {
+        const env = await api.invoke(
+          'shanhai.checkpoint.rollback',
+          {
+            sessionId: sid,
+            checkpointId: input.checkpointId,
+            confirm: true,
+            ...(input.force === true ? { force: true } : {}),
+          },
+          cryptoRandomId(),
+        );
+        if (!env.ok || !env.result) {
+          const err = env.error as
+            | { userMessage?: string; message?: string; details?: { conflicts?: string[] } }
+            | undefined;
+          return {
+            ok: false,
+            error: err?.userMessage ?? err?.message ?? '回退失败',
+            ...(err?.details?.conflicts ? { conflicts: err.details.conflicts } : {}),
+          };
+        }
+        const result = env.result as CheckpointRollbackView;
+        // 本地历史重置 + 从 0 重新 seed（main 侧事件流已被截断）
+        try {
+          store?.dispatch({ type: 'history/reset', sessionId: sid });
+          await loadAndSeedSession(store, api, sid, 0);
+        } catch (e) {
+          // eslint-disable-next-line no-console
+          console.warn('[shanhai:checkpoint] reload history failed:', e);
+        }
+        // 回填被撤销的提示词（不自动发送）
+        const promptText = result.promptText ?? null;
+        if (promptText && promptText.length > 0) {
+          saveDraft(sid, promptText);
+        }
+        return { ok: true, result, promptText };
+      } catch (e) {
+        return { ok: false, error: (e as Error).message ?? String(e) };
+      }
+    },
+    [api, resolveCheckpointSession, store],
+  );
+
   /**
    * §P2-C2 — 启动时拉历史会话列表 → store.sessions；同时按 localStorage 恢复 lastActive。
    *   - 没 api（pure dev）→ 直接返 ok（不报错，dev fallback 即可）
@@ -851,6 +998,9 @@ export function useShanhaiActions(
       // §human-input：ask_user 卡片回调；AppPropsBootstrap 注入到 AppProps。
       onAnswerQuestion,
       onCancelQuestion,
+      refreshCheckpoints,
+      planCheckpointRollback,
+      rollbackCheckpoint,
       hasApi: api !== null,
     }),
     [
@@ -863,6 +1013,9 @@ export function useShanhaiActions(
       deleteSessions,
       onAnswerQuestion,
       onCancelQuestion,
+      refreshCheckpoints,
+      planCheckpointRollback,
+      rollbackCheckpoint,
     ],
   );
 }

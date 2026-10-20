@@ -23,7 +23,12 @@
  *
  * 注意：本组件必须在 <StoreProvider> 内部挂载，hook 才能拿到 store。
  */
-import type { AgentEvent, RunId, WorkspaceListResult } from '@shanhai/contracts';
+import type {
+  AgentEvent,
+  RunId,
+  TurnCheckpointView,
+  WorkspaceListResult,
+} from '@shanhai/contracts';
 import {
   type ReactNode,
   useCallback,
@@ -98,6 +103,40 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
     [],
   );
   const actions = useShanhaiActions(api, { getCurrentModelId, getWorkspaceRoot });
+  // ─── 一键回退：本会话回退点时间线 ─────────────────────────────────
+  const [checkpoints, setCheckpoints] = useState<readonly TurnCheckpointView[]>([]);
+  const [checkpointsLoading, setCheckpointsLoading] = useState(false);
+  const [checkpointsError, setCheckpointsError] = useState<string | null>(null);
+  // 多会话隔离：记录当前列表属于哪个会话，切换瞬间先清空，避免闪出别的会话的回退点
+  const checkpointsSessionRef = useRef<string | null>(null);
+  const loadCheckpoints = useCallback(
+    async (sid: string | null): Promise<void> => {
+      if (!sid) {
+        checkpointsSessionRef.current = null;
+        setCheckpoints([]);
+        setCheckpointsError(null);
+        return;
+      }
+      if (checkpointsSessionRef.current !== sid) {
+        checkpointsSessionRef.current = sid;
+        setCheckpoints([]);
+        setCheckpointsError(null);
+      }
+      setCheckpointsLoading(true);
+      try {
+        const list = await actions.refreshCheckpoints(sid);
+        if (store?.getState().activeSessionId === sid) {
+          setCheckpoints(list);
+          setCheckpointsError(null);
+        }
+      } catch (e) {
+        setCheckpointsError((e as Error).message ?? String(e));
+      } finally {
+        setCheckpointsLoading(false);
+      }
+    },
+    [actions.refreshCheckpoints, store],
+  );
 
   const [draftRoot, setDraftRoot] = useState<string | null>(null);
   const [workspaceState, setWorkspaceState] = useState<WorkspaceListResult>({
@@ -346,6 +385,20 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
           ev.kind === 'budget.update'
         ) {
           scheduleDashboardV2Refresh();
+        }
+        // 回退点：run 结束后 main 侧会异步 finalize（增量 post 树），
+        //   延迟 1.2s 再拉一次，避免拿到尚未 finalize 的 pending 行。
+        if (ev.kind === 'run.completed') {
+          const sid = env.sessionId;
+          window.setTimeout(() => {
+            if (store?.getState().activeSessionId !== sid) return;
+            void actions
+              .refreshCheckpoints(sid)
+              .then((list) => {
+                if (store?.getState().activeSessionId === sid) setCheckpoints(list);
+              })
+              .catch(() => undefined);
+          }, 1200);
         }
         // §Budget-synth：orchestrator 当前不 emit budget.update（BudgetGovernor 已写但未 wire），
         //   右栏上下文 % / 缓存命中 % 永远 0。这里合成 budget.update 让右栏实时刷新：
@@ -700,6 +753,12 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
     () => (store ? store.getState() : null),
   );
 
+  // 切会话 / 启动恢复 → 拉该会话的回退点（多会话隔离，不串数据）
+  const checkpointSessionId = state?.activeSessionId ?? null;
+  useEffect(() => {
+    void loadCheckpoints(checkpointSessionId);
+  }, [checkpointSessionId, loadCheckpoints]);
+
   // ─── 会话级目录绑定：当前会话根 + draft 根 ───────────────────────────
   //   boundRoot = 当前会话自己的目录；draftRoot = 尚未建会话时的默认目录。
   //   ref 同步给 useShanhaiActions.getWorkspaceRoot，用于 session.create 时携带。
@@ -951,12 +1010,27 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
       // 人工审核：store 的 pendingPermission 投影 + 决策回传 IPC
       pendingPermission: projectPendingPermission(state.pendingPermission),
       onDecidePermission,
+      // 一键回退（仅当前会话）
+      checkpoints,
+      checkpointsLoading,
+      checkpointsError,
+      onRefreshCheckpoints: (): void => {
+        void loadCheckpoints(state.activeSessionId);
+      },
+      onPlanCheckpointRollback: (checkpointId: string) =>
+        actions.planCheckpointRollback({ checkpointId }),
+      onConfirmCheckpointRollback: (checkpointId: string, force: boolean) =>
+        actions.rollbackCheckpoint({ checkpointId, force }),
     };
   }, [
     emptyProps,
     actions,
     state,
     sessionDashboardState,
+    checkpoints,
+    checkpointsLoading,
+    checkpointsError,
+    loadCheckpoints,
     onRefreshDashboardV2,
     onChangeDashboardV2Scope,
     boundWorkspaceRoot,

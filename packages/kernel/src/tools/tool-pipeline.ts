@@ -31,10 +31,32 @@ export interface AuthorizeAdapter {
   >;
 }
 
+/**
+ * 写前回退点栅栏（TurnCheckpointService.barrier 的结构子集）。
+ *   * 写/执行类工具在真正执行前必须 await 它；
+ *   * 失败 → 拒绝执行（fail-closed），避免「这轮写了但无法回退」。
+ */
+export interface PreWriteSnapshotBarrier {
+  beforeWrite(input: {
+    sessionId: import('@shanhai/contracts').SessionId;
+    runId: import('@shanhai/contracts').RunId;
+    workspaceRoot: string;
+    toolName: string;
+    permission: import('@shanhai/contracts').PermissionTier;
+    args: unknown;
+  }): Promise<{ ok: true } | { ok: false; message: string }>;
+}
+
 export interface PipelineOptions {
   hooks?: ToolPipelineHooks;
   authorize: AuthorizeAdapter;
   snapshot: SnapshotPort;
+  /**
+   * 一轮输入的回退点写前栅栏。注入后：
+   *   - write/destructive/execute 工具执行前先确保本轮 pre 快照完成；
+   *   - 不再按 targets 重复拍小快照（整轮只拍一次）。
+   */
+  preWriteBarrier?: PreWriteSnapshotBarrier;
   artifactWriter?: (
     ctx: ToolExecutionContext,
     content: string,
@@ -120,7 +142,11 @@ export class ToolPipeline {
 
     if (input.ctx.signal.aborted) return this.abort(input, start);
 
-    const snapshotId = await this.capturePreSnapshot(input);
+    const preWrite = await this.capturePreSnapshot(input);
+    if (preWrite.error) {
+      return this.fail(input, 'E_CHECKPOINT_REQUIRED', preWrite.error, start);
+    }
+    const snapshotId = preWrite.snapshotId;
 
     if (this.opts.hooks?.before) {
       await this.opts.hooks.before(input.ctx, input.args);
@@ -202,18 +228,36 @@ export class ToolPipeline {
     return null;
   }
 
-  private async capturePreSnapshot(input: PipelineInput): Promise<string | undefined> {
-    if (
-      input.tool.manifest.permission !== 'write' &&
-      input.tool.manifest.permission !== 'destructive'
-    ) {
-      return undefined;
+  private async capturePreSnapshot(
+    input: PipelineInput,
+  ): Promise<{ snapshotId?: string; error?: string }> {
+    const permission = input.tool.manifest.permission;
+    // run_command / terminal_* 是 execute：它们同样可能改文件，必须纳入回退点栅栏
+    const mutating =
+      permission === 'write' || permission === 'destructive' || permission === 'execute';
+    if (!mutating) return {};
+
+    if (this.opts.preWriteBarrier) {
+      const gate = await this.opts.preWriteBarrier.beforeWrite({
+        sessionId: input.ctx.sessionId,
+        runId: input.ctx.runId,
+        workspaceRoot: input.ctx.workspaceRoot,
+        toolName: input.tool.manifest.name,
+        permission,
+        args: input.args,
+      });
+      if (!gate.ok) return { error: gate.message };
+      return {};
     }
+
+    // 兼容路径（CLI / 单测未注入回退点服务）：沿用 per-target 小快照
+    if (permission !== 'write' && permission !== 'destructive') return {};
     const targets = extractWriteTargets(input.args);
     if (targets.length > 0 && (await this.opts.snapshot.isReady(input.ctx.workspaceRoot))) {
-      return await this.opts.snapshot.capture('before_write_batch', targets);
+      const snapshotId = await this.opts.snapshot.capture('before_write_batch', targets);
+      return { snapshotId };
     }
-    return undefined;
+    return {};
   }
 
   private async executeTool(

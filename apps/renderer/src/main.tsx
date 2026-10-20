@@ -1,4 +1,11 @@
-import type { RunStatus, SensitiveFinding, UserQuestion } from '@shanhai/contracts';
+import type {
+  CheckpointPlanView,
+  CheckpointRollbackView,
+  RunStatus,
+  SensitiveFinding,
+  TurnCheckpointView,
+  UserQuestion,
+} from '@shanhai/contracts';
 import { Fragment, type ReactNode, useCallback, useEffect, useRef, useState } from 'react';
 import { type ChannelStatus, ChannelStatusBar } from './app/channel-status.tsx';
 import {
@@ -33,6 +40,8 @@ import {
 import { SettingsDialog, type SettingsTab } from './components/overlays/SettingsDialog.tsx';
 import { TaskDrawer } from './components/overlays/TaskDrawer.tsx';
 import { SessionList } from './components/session/SessionList.tsx';
+import { CheckpointPanel } from './components/trace/CheckpointPanel.tsx';
+import { RollbackDialog } from './components/trace/RollbackDialog.tsx';
 import { useDashboardPanelProps } from './hooks/panels/use-dashboard-panel-props.ts';
 import { useMcpSettingsPanelProps } from './hooks/panels/use-mcp-settings-panel-props.ts';
 import { usePermissionRulesPanelProps } from './hooks/panels/use-permission-rules-panel-props.ts';
@@ -397,6 +406,26 @@ export interface AppProps {
   onDisableYolo?(): void;
   onConfirmYolo?(): void;
   onToggleYoloRisk?(key: string, next: boolean): void;
+  // ─── 一键回退（本轮输入之前的文件 + 对话） ─────────────────────────
+  //   checkpoints 只包含 activeSessionId 的回退点（多会话隔离）
+  checkpoints?: readonly TurnCheckpointView[];
+  checkpointsLoading?: boolean;
+  checkpointsError?: string | null;
+  onRefreshCheckpoints?(): void;
+  /** dry-run 预检：返回受影响文件 / 冲突 / 将丢弃消息数 */
+  onPlanCheckpointRollback?(
+    checkpointId: string,
+  ): Promise<
+    { ok: true; plan: CheckpointPlanView } | { ok: false; error: string; conflicts?: string[] }
+  >;
+  /** 执行回退；成功后 caller 负责刷新回退点列表 */
+  onConfirmCheckpointRollback?(
+    checkpointId: string,
+    force: boolean,
+  ): Promise<
+    | { ok: true; result: CheckpointRollbackView; promptText: string | null }
+    | { ok: false; error: string; conflicts?: string[] }
+  >;
   // §19 M5-18 / ADR-0048：仪表盘 v2（4 channel 数据 + 回调；caller 负责 invoke IPC）
   //   全部 optional —— 不接 usage store 的 caller 不传也能渲染（向后兼容）
   dashboardV2?: {
@@ -953,9 +982,14 @@ function ZhCenterColumn(props: {
   // §19 M5+ / v1.92+ Models-rescue：mid-run 救援需要的最近一条 user 文本
   //   父组件（App）记录到 lastUserText，传给 ModelSwitcher 做 replay。
   lastUserText?: string;
-  // §19 M5+ / v1.92+ Models-rescue：catalog version token（每次新增/删除/更新
-  //   模型后自增），ModelSwitcher useEffect 依赖此值触发重新拉 catalog。
+  // §19 M5+ / v1.92+ Models-rescue：catalog version token（每次新增/删除/更新模型
+  //   后自增），ModelSwitcher useEffect 依赖此值触发重新拉 catalog。
   catalogVersion?: number;
+  /**
+   * 回退成功后自增：强制 remount InputBox，让它重新读取 localStorage 草稿
+   * （回退会把被撤销的原始提示词回填到草稿）。
+   */
+  inputEpoch: number;
 }): ReactNode {
   return (
     <main className="zh-center">
@@ -997,7 +1031,7 @@ function ZhCenterColumn(props: {
             //   - active=具体 sid → 该 sid 的草稿
             //   remount 触发 useState lazy initializer 读取草稿；
             //   切换会话/点 + 新建 → key 变 → InputBox 重生，读取新草稿
-            key={props.activeSessionId ?? '__unbound'}
+            key={`${props.activeSessionId ?? '__unbound'}:${props.inputEpoch}`}
             placeholder="向烛龙许愿…（Enter 发送 / Shift+Enter 换行）"
             onSend={props.onSend}
             onInterrupt={props.onInterrupt ?? (() => {})}
@@ -1037,7 +1071,17 @@ function ZhCenterColumn(props: {
   );
 }
 
-function ZhRightSidebar(props: { dashboard: AppProps['dashboard'] }): ReactNode {
+function ZhRightSidebar(props: {
+  dashboard: AppProps['dashboard'];
+  /** 当前是否有活动会话；无会话（草稿态）不展示回退点，避免空面板干扰 */
+  hasSession: boolean;
+  checkpoints: readonly TurnCheckpointView[];
+  checkpointsLoading: boolean;
+  checkpointsError: string | null;
+  busy: boolean;
+  onRefreshCheckpoints(): void;
+  onRollbackCheckpoint(checkpointId: string): void;
+}): ReactNode {
   // §Dashboard-v2-relocate：右栏只展示 per-session runtime 指标（legacy Dashboard）；
   //   全局聚合（byRole / byModel / cacheHitSeries / 预算熔断）已迁到设置弹窗的 usage tab。
   // §C-rightpane-session-agg：Dashboard 接受全 dashboard props，
@@ -1049,6 +1093,16 @@ function ZhRightSidebar(props: { dashboard: AppProps['dashboard'] }): ReactNode 
           <div className="zh-right-section-title">会话运行时 · Runtime</div>
           <Dashboard {...props.dashboard} />
         </section>
+        {props.hasSession ? (
+          <CheckpointPanel
+            checkpoints={props.checkpoints}
+            busy={props.busy}
+            loading={props.checkpointsLoading}
+            error={props.checkpointsError}
+            onRefresh={props.onRefreshCheckpoints}
+            onRollback={props.onRollbackCheckpoint}
+          />
+        ) : null}
       </div>
     </aside>
   );
@@ -1079,6 +1133,57 @@ export function App(props: AppProps): ReactNode {
   const bumpCatalogVersion = useCallback((): void => {
     setCatalogVersion((v) => v + 1);
   }, []);
+  // ─── 一键回退：确认弹窗 + 输入框重挂载 ─────────────────────────────
+  const [inputEpoch, setInputEpoch] = useState<number>(0);
+  const [rollbackDialog, setRollbackDialog] = useState<{
+    checkpointId: string;
+    plan: CheckpointPlanView | null;
+    loading: boolean;
+    busy: boolean;
+    error: string | null;
+  } | null>(null);
+  const { onPlanCheckpointRollback, onConfirmCheckpointRollback, onRefreshCheckpoints } = props;
+
+  const openRollbackDialog = useCallback(
+    (checkpointId: string): void => {
+      setRollbackDialog({ checkpointId, plan: null, loading: true, busy: false, error: null });
+      void (async () => {
+        if (!onPlanCheckpointRollback) {
+          setRollbackDialog((cur) =>
+            cur ? { ...cur, loading: false, error: '回退预检未接线（caller 未注入回调）' } : cur,
+          );
+          return;
+        }
+        const r = await onPlanCheckpointRollback(checkpointId);
+        setRollbackDialog((cur) => {
+          if (!cur || cur.checkpointId !== checkpointId) return cur;
+          if (r.ok) return { ...cur, loading: false, plan: r.plan, error: null };
+          return { ...cur, loading: false, error: r.error };
+        });
+      })();
+    },
+    [onPlanCheckpointRollback],
+  );
+
+  const confirmRollback = useCallback(
+    (force: boolean): void => {
+      if (!rollbackDialog || !onConfirmCheckpointRollback) return;
+      const checkpointId = rollbackDialog.checkpointId;
+      setRollbackDialog((cur) => (cur ? { ...cur, busy: true, error: null } : cur));
+      void (async () => {
+        const r = await onConfirmCheckpointRollback(checkpointId, force);
+        if (r.ok) {
+          setRollbackDialog(null);
+          // 草稿已由 useShanhaiActions.rollbackCheckpoint 回填 → 重挂 InputBox 读取
+          setInputEpoch((v) => v + 1);
+          onRefreshCheckpoints?.();
+        } else {
+          setRollbackDialog((cur) => (cur ? { ...cur, busy: false, error: r.error } : cur));
+        }
+      })();
+    },
+    [rollbackDialog, onConfirmCheckpointRollback, onRefreshCheckpoints],
+  );
   const [settingsOpen, setSettingsOpen] = useState<boolean>(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('mcp');
   const openTaskDrawer = () => setTaskDrawerOpen(true);
@@ -1164,6 +1269,7 @@ export function App(props: AppProps): ReactNode {
           busy={props.busy}
           lastUserText={lastUserText}
           catalogVersion={catalogVersion}
+          inputEpoch={inputEpoch}
           // §19 M5+ / v1.92+ Models-rescue：把 AppPropsBootstrap 的 onModelChanged
           //   透传到 ZhCenterColumn → ModelSwitcher.onChanged → setCurrentModelId。
           //   条件展开（exactOptionalPropertyTypes 不允许显式 undefined 赋值）
@@ -1173,7 +1279,16 @@ export function App(props: AppProps): ReactNode {
         {rightVisible ? (
           // §Dashboard-v2-relocate：右栏只保留 per-session runtime（legacy Dashboard）；
           //   全局聚合已迁到 SettingsDialog → usage tab。
-          <AppRightSidebar dashboard={props.dashboard} />
+          <AppRightSidebar
+            dashboard={props.dashboard}
+            hasSession={Boolean(props.activeSessionId)}
+            checkpoints={props.checkpoints ?? []}
+            checkpointsLoading={props.checkpointsLoading ?? false}
+            checkpointsError={props.checkpointsError ?? null}
+            busy={props.busy}
+            onRefreshCheckpoints={() => props.onRefreshCheckpoints?.()}
+            onRollbackCheckpoint={openRollbackDialog}
+          />
         ) : null}
       </div>
 
@@ -1198,6 +1313,17 @@ export function App(props: AppProps): ReactNode {
 
       {overlayNodes.permissionDialogNode}
       {overlayNodes.askUserDialogNode}
+      <RollbackDialog
+        visible={rollbackDialog !== null}
+        plan={rollbackDialog?.plan ?? null}
+        loading={rollbackDialog?.loading ?? false}
+        error={rollbackDialog?.error ?? null}
+        busy={rollbackDialog?.busy ?? false}
+        onCancel={() => {
+          if (!rollbackDialog?.busy) setRollbackDialog(null);
+        }}
+        onConfirm={confirmRollback}
+      />
       {buildConsentDialogNode(props)}
     </div>
   );
@@ -1444,6 +1570,26 @@ function AppLeftSidebar(props: AppProps): ReactNode {
   );
 }
 
-function AppRightSidebar(props: { dashboard: AppProps['dashboard'] }): ReactNode {
-  return <ZhRightSidebar dashboard={props.dashboard} />;
+function AppRightSidebar(props: {
+  dashboard: AppProps['dashboard'];
+  hasSession: boolean;
+  checkpoints: readonly TurnCheckpointView[];
+  checkpointsLoading: boolean;
+  checkpointsError: string | null;
+  busy: boolean;
+  onRefreshCheckpoints(): void;
+  onRollbackCheckpoint(checkpointId: string): void;
+}): ReactNode {
+  return (
+    <ZhRightSidebar
+      dashboard={props.dashboard}
+      hasSession={props.hasSession}
+      checkpoints={props.checkpoints}
+      checkpointsLoading={props.checkpointsLoading}
+      checkpointsError={props.checkpointsError}
+      busy={props.busy}
+      onRefreshCheckpoints={props.onRefreshCheckpoints}
+      onRollbackCheckpoint={props.onRollbackCheckpoint}
+    />
+  );
 }

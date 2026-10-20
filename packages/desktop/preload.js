@@ -73,6 +73,9 @@ const IPC_WHITELIST = Object.freeze([
   'shanhai.session.tags.set',
   'shanhai.session.archive',
   'shanhai.session.export',
+  'shanhai.checkpoint.list',
+  'shanhai.checkpoint.plan',
+  'shanhai.checkpoint.rollback',
   'shanhai.workspace.list',
   'shanhai.workspace.open',
   'shanhai.workspace.pick',
@@ -86,7 +89,6 @@ const IPC_WHITELIST = Object.freeze([
   'shanhai.models.setDefault',
   'shanhai.models.update',
   'shanhai.models.testValidity',
-
 
   'shanhai.memorySettings.archiveStale',
   'shanhai.memorySettings.list',
@@ -103,8 +105,6 @@ const IPC_WHITELIST = Object.freeze([
   'shanhai.session.setActiveModel',
   'shanhai.session.history.appendUserChoice',
   'shanhai.session.setWorkspace',
-
-
 
   // § permission / question
   'shanhai.permission.decide',

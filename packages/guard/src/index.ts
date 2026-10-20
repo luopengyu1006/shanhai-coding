@@ -10,4 +10,5 @@ export * from './secret-store.ts';
 export * from './sensitive-operation.ts';
 export * from './shadow-git.ts';
 export * from './snapshot-selector.ts';
+export * from './turn-snapshot-store.ts';
 export * from './workspace.ts';

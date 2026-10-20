@@ -2690,3 +2690,165 @@
   );
   animation: zh-models-seal-shimmer 1.4s linear infinite;
 }
+
+/* ─── 一键回退：右栏回退点时间线 ─────────────────────────────────── */
+.checkpoint-panel-title {
+  color: var(--zh-bronze-strong);
+}
+
+.checkpoint-refresh {
+  background: transparent;
+  border: 1px solid var(--zh-ink-dim);
+  border-radius: var(--zh-r-1);
+  color: var(--zh-ink-soft);
+  width: 22px;
+  height: 22px;
+  line-height: 1;
+  cursor: pointer;
+  transition: color var(--zh-motion-fast) var(--zh-ease),
+    border-color var(--zh-motion-fast) var(--zh-ease);
+}
+
+.checkpoint-refresh:hover:not(:disabled) {
+  color: var(--zh-bronze-strong);
+  border-color: var(--zh-bronze);
+}
+
+.checkpoint-refresh:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.checkpoint-empty {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.7;
+  color: var(--zh-ink-mute);
+}
+
+.checkpoint-panel-error {
+  margin-bottom: var(--zh-s-2);
+  padding: 6px 8px;
+  border: 1px solid rgba(229, 122, 107, 0.4);
+  border-radius: var(--zh-r-1);
+  color: var(--zh-err);
+  font-size: 11px;
+}
+
+.checkpoint-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--zh-s-2);
+}
+
+.checkpoint-item {
+  padding: 8px 10px;
+  border: 1px solid var(--zh-ink-faint);
+  border-left: 2px solid var(--zh-bronze-deep);
+  border-radius: var(--zh-r-1);
+  background: var(--zh-bg-canvas);
+  transition: border-color var(--zh-motion-fast) var(--zh-ease);
+}
+
+.checkpoint-item:hover {
+  border-color: var(--zh-bronze-soft);
+  border-left-color: var(--zh-bronze);
+}
+
+.checkpoint-item[data-status='partial'],
+.checkpoint-item[data-status='failed'] {
+  border-left-color: var(--zh-ink-dim);
+}
+
+.checkpoint-item-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--zh-s-2);
+}
+
+.checkpoint-time {
+  font-family: var(--zh-font-mono);
+  font-size: 10px;
+  color: var(--zh-ink-mute);
+  letter-spacing: 0.04em;
+}
+
+.checkpoint-status {
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--zh-ink-dim);
+  color: var(--zh-ink-soft);
+}
+
+.checkpoint-status[data-status='ready'] {
+  color: var(--zh-jade-strong);
+  border-color: var(--zh-jade-soft);
+}
+
+.checkpoint-status[data-status='pending'] {
+  color: var(--zh-warn);
+  border-color: rgba(224, 162, 58, 0.35);
+}
+
+.checkpoint-status[data-status='failed'] {
+  color: var(--zh-err);
+  border-color: rgba(229, 122, 107, 0.35);
+}
+
+.checkpoint-preview {
+  margin: 6px 0;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--zh-ink);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.checkpoint-item-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--zh-s-2);
+}
+
+.checkpoint-capability {
+  font-size: 10px;
+  color: var(--zh-ink-mute);
+}
+
+.checkpoint-rollback {
+  font-family: var(--zh-font-serif);
+  font-size: 11px;
+  letter-spacing: 0.12em;
+  padding: 3px 10px;
+  color: var(--zh-vermilion-strong);
+  background: var(--zh-vermilion-tint);
+  border: 1px solid var(--zh-vermilion-soft);
+  border-radius: var(--zh-r-1);
+  cursor: pointer;
+  transition: background var(--zh-motion-fast) var(--zh-ease),
+    border-color var(--zh-motion-fast) var(--zh-ease);
+}
+
+.checkpoint-rollback:hover:not(:disabled) {
+  background: var(--zh-vermilion-soft);
+  border-color: var(--zh-vermilion);
+}
+
+.checkpoint-rollback:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.checkpoint-hint {
+  margin: var(--zh-s-2) 0 0;
+  font-size: 10px;
+  color: var(--zh-ink-mute);
+}

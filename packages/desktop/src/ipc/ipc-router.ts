@@ -433,7 +433,12 @@ export class IpcRouter {
       // §C+.7 — 标题生成：纯计算（截断 / 后续接 LLM），不持有 session 锁，不需 pool
       channel !== 'shanhai.session.title.generate' &&
       // 人工审核决策：只释放 broker 里挂起的 Promise，不接触 runtime
-      channel !== 'shanhai.permission.decide';
+      channel !== 'shanhai.permission.decide' &&
+      // 回退点：列表 / 预检 / 回退由 TurnCheckpointService 自行加锁，
+      //   不依赖 pool 持有（否则用户切到其它会话后无法回退本会话）
+      channel !== 'shanhai.checkpoint.list' &&
+      channel !== 'shanhai.checkpoint.plan' &&
+      channel !== 'shanhai.checkpoint.rollback';
     if (needPool && !this.pool) {
       return {
         ok: false,
@@ -506,6 +511,13 @@ export class IpcRouter {
       //   kernel resumeHuman 提交答案成功后调本通道。
       case 'shanhai.session.history.appendUserChoice':
         return this.handleSessionHistoryAppendUserChoice(envObj);
+      // 一轮输入的回退点：列表 / 预检 / 执行（文件 + 提示词）
+      case 'shanhai.checkpoint.list':
+        return this.handleCheckpointList(envObj);
+      case 'shanhai.checkpoint.plan':
+        return this.handleCheckpointPlan(envObj);
+      case 'shanhai.checkpoint.rollback':
+        return this.handleCheckpointRollback(envObj);
       // §P2-D — 删除（单条 / 批量 / 全清）
       case 'shanhai.session.delete':
         return this.handleSessionDelete(envObj);
@@ -913,7 +925,7 @@ export class IpcRouter {
    *   - deleteAll + includeArchived=true → 一锅端（强清空）
    *   - 走 SessionHistoryService.deleteSessions 事务
    */
-  private handleSessionDelete(envObj: { params?: unknown }): unknown {
+  private async handleSessionDelete(envObj: { params?: unknown }): Promise<unknown> {
     if (!this.history) {
       return { ok: false, error: makeError('E_NOT_READY', 'history not bound', false) };
     }
@@ -938,6 +950,32 @@ export class IpcRouter {
       };
     }
     try {
+      // 会话删除 → 级联清理该会话的回退点（行 + 影子仓库 ref）。
+      //   * deleteAll 时先列出待删会话（删除后拿不到 id）
+      //   * 清理失败不阻塞会话删除（§0.1 硬规则 10），仅记日志
+      const checkpointSvc = this.checkpointService();
+      if (checkpointSvc) {
+        const purgeIds = deleteAll
+          ? (() => {
+              try {
+                return this.runtime.sessionRepo
+                  .list(1000)
+                  .filter((s) => includeArchived || s.status !== 'archived')
+                  .map((s) => s.id);
+              } catch {
+                return [] as SessionId[];
+              }
+            })()
+          : ((ids ?? []) as SessionId[]);
+        for (const sid of purgeIds) {
+          try {
+            await checkpointSvc.purgeSession(sid);
+          } catch (err) {
+            // eslint-disable-next-line no-console
+            console.warn(`[ipc] purgeSession failed for ${sid}:`, err);
+          }
+        }
+      }
       const deletedCount = this.history.deleteSessions({
         ...(ids ? { ids: ids as SessionId[] } : {}),
         deleteAll,
@@ -980,6 +1018,13 @@ export class IpcRouter {
       }
     } catch (_e) {
       /* 容忍 FK 检查失败 — fallback 到 E_NOT_READY */
+    }
+    // 回退点事件锚点：user message 落库前的 lastSeq = 回退时要截断到的 seq。
+    let seqBeforeUserMessage = -1;
+    try {
+      seqBeforeUserMessage = this.runtime.eventStore.lastSeq(sessionId);
+    } catch {
+      seqBeforeUserMessage = -1;
     }
     // §P2-D-fix：把 user 文本作为 message.appended(role='user') 落库。
     //   best-effort：append 失败也不阻塞 send（让用户先把消息发出去，避免锁死对话）。
@@ -1041,6 +1086,22 @@ export class IpcRouter {
         sessionWorkspace && sessionWorkspace.length > 0
           ? sessionWorkspace
           : this.getActiveWorkspace?.();
+      // 登记本轮回退点（事件锚点已在 user message 落库前取好）
+      //   * 文件快照是懒捕获：本轮真正发生写操作时才落盘
+      //   * 登记失败不阻塞发送（但会失去提示词回退；记录日志便于排查）
+      try {
+        const anchorSeq = seqBeforeUserMessage >= 0 ? Math.max(seqBeforeUserMessage + 1, 0) : -1;
+        this.runtime.turnCheckpoints.beginTurn({
+          sessionId,
+          workspaceRoot: workspaceRoot ?? '',
+          promptAnchorSeq: anchorSeq,
+          truncateToSeq: seqBeforeUserMessage,
+          inputText: typeof text === 'string' ? text : '',
+        });
+      } catch (e) {
+        // eslint-disable-next-line no-console
+        console.warn('[ipc] turnCheckpoint.beginTurn failed:', e);
+      }
       const out = await this.runtime.orchestrator.start({
         sessionId,
         trigger: 'user',
@@ -1058,18 +1119,40 @@ export class IpcRouter {
       //     拿到 slot
       //   - §0.1 hard rule 10：不抛错，吞 release 抛错（不应抛，runtime pool 已幂等）
       void out.done
+        .catch(() => undefined)
         .then(() => {
           try {
             this.pool?.release(sessionId);
           } catch {
             /* swallow */
           }
-        })
-        .catch(() => {
-          /* run 异常时 runLoop catch 已派发 run.completed，done 仍 settle */
+          // run 收尾：结束本轮回退点（未写入 → prompt-only；写入 → 增量 post 树）
+          //   * 无论 done resolve / reject 都要执行，避免留下永远 pending 的行
+          //   * 老版本 runtime / 单测 stub 可能没有 turnCheckpoints → 直接跳过
+          try {
+            void this.runtime.turnCheckpoints
+              .finalizeTurn({
+                sessionId,
+                runId: out.runId,
+                workspaceRoot: workspaceRoot ?? '',
+              })
+              .catch((err: unknown) => {
+                // eslint-disable-next-line no-console
+                console.warn('[ipc] turnCheckpoint.finalizeTurn failed:', err);
+              });
+          } catch (err) {
+            // eslint-disable-next-line no-console
+            console.warn('[ipc] turnCheckpoint.finalizeTurn unavailable:', err);
+          }
         });
       return { ok: true, result: { runId: out.runId, messageId: '' } };
     } catch (e) {
+      // run 未启动成功：结束回退点，避免留下永远 pending 的行
+      try {
+        this.runtime.turnCheckpoints.abortTurn(sessionId, 'run_start_failed');
+      } catch {
+        /* swallow */
+      }
       // §M5-08 / §B 后续 PR：orchestrator 真正接通后会删
       return {
         ok: false,
@@ -1915,6 +1998,140 @@ export class IpcRouter {
           false,
         ),
       };
+    }
+  }
+
+  // ───── 一轮输入的回退点（文件 + 提示词） ────────────────────────────
+
+  /**
+   * TurnCheckpointService 的鸭子类型句柄。
+   *   - 老版本 runtime / 单测 fake runtime 可能没有该字段 → 返回 null，IPC 返 E_NOT_READY。
+   *   - 避免 ipc-router 在运行时 import 整个 @shanhai/kernel barrel（拉原生 sqlite）。
+   */
+  private checkpointService(): {
+    list(sessionId: SessionId): import('@shanhai/contracts').TurnCheckpointView[];
+    plan(
+      sessionId: SessionId,
+      checkpointId: string,
+    ): Promise<import('@shanhai/contracts').CheckpointPlanView>;
+    rollback(input: {
+      sessionId: SessionId;
+      checkpointId: string;
+      confirm: boolean;
+      force?: boolean;
+    }): Promise<import('@shanhai/contracts').CheckpointRollbackView>;
+    purgeSession(sessionId: SessionId): Promise<void>;
+  } | null {
+    const svc = (
+      this.runtime as unknown as {
+        turnCheckpoints?: {
+          list?: unknown;
+          plan?: unknown;
+          rollback?: unknown;
+        };
+      }
+    ).turnCheckpoints;
+    if (!svc || typeof svc.list !== 'function' || typeof svc.plan !== 'function') return null;
+    if (typeof svc.rollback !== 'function') return null;
+    return svc as never;
+  }
+
+  private handleCheckpointList(envObj: { params?: unknown }): unknown {
+    const svc = this.checkpointService();
+    if (!svc) {
+      return { ok: false, error: makeError('E_NOT_READY', '回退点服务未装配', false) };
+    }
+    const p = (envObj.params && typeof envObj.params === 'object' ? envObj.params : {}) as {
+      sessionId?: unknown;
+    };
+    if (typeof p.sessionId !== 'string' || p.sessionId.length === 0) {
+      return {
+        ok: false,
+        error: makeError('E_BAD_REQUEST', 'checkpoint.list: sessionId required', false),
+      };
+    }
+    try {
+      return { ok: true, result: { checkpoints: svc.list(p.sessionId as SessionId) } };
+    } catch (e) {
+      return {
+        ok: false,
+        error: makeError(
+          'E_CHECKPOINT_RESTORE_FAILED',
+          `checkpoint.list failed: ${(e as Error)?.message ?? String(e)}`,
+          false,
+        ),
+      };
+    }
+  }
+
+  private async handleCheckpointPlan(envObj: { params?: unknown }): Promise<unknown> {
+    const svc = this.checkpointService();
+    if (!svc) {
+      return { ok: false, error: makeError('E_NOT_READY', '回退点服务未装配', false) };
+    }
+    const p = (envObj.params && typeof envObj.params === 'object' ? envObj.params : {}) as {
+      sessionId?: unknown;
+      checkpointId?: unknown;
+    };
+    if (typeof p.sessionId !== 'string' || typeof p.checkpointId !== 'string') {
+      return {
+        ok: false,
+        error: makeError(
+          'E_BAD_REQUEST',
+          'checkpoint.plan: sessionId + checkpointId required',
+          false,
+        ),
+      };
+    }
+    try {
+      const plan = await svc.plan(p.sessionId as SessionId, p.checkpointId);
+      return { ok: true, result: plan };
+    } catch (e) {
+      return { ok: false, error: checkpointErrorOf(e) };
+    }
+  }
+
+  private async handleCheckpointRollback(envObj: { params?: unknown }): Promise<unknown> {
+    const svc = this.checkpointService();
+    if (!svc) {
+      return { ok: false, error: makeError('E_NOT_READY', '回退点服务未装配', false) };
+    }
+    const p = (envObj.params && typeof envObj.params === 'object' ? envObj.params : {}) as {
+      sessionId?: unknown;
+      checkpointId?: unknown;
+      confirm?: unknown;
+      force?: unknown;
+    };
+    if (typeof p.sessionId !== 'string' || typeof p.checkpointId !== 'string') {
+      return {
+        ok: false,
+        error: makeError(
+          'E_BAD_REQUEST',
+          'checkpoint.rollback: sessionId + checkpointId required',
+          false,
+        ),
+      };
+    }
+    if (p.confirm !== true) {
+      return {
+        ok: false,
+        error: makeError(
+          'E_BAD_REQUEST',
+          'checkpoint.rollback: 必须由用户在确认弹窗显式确认（confirm=true）',
+          false,
+        ),
+      };
+    }
+    try {
+      const result = await svc.rollback({
+        sessionId: p.sessionId as SessionId,
+        checkpointId: p.checkpointId,
+        confirm: true,
+        ...(p.force === true ? { force: true } : {}),
+      });
+      return { ok: true, result };
+    } catch (e) {
+      return { ok: false, error: checkpointErrorOf(e) };
     }
   }
 
@@ -3088,6 +3305,25 @@ function makeError(
   retryable: boolean;
 } {
   return { code, userMessage, retryable };
+}
+
+/** CheckpointError（kernel）→ IPC 错误形态；保留 details（冲突文件清单 / 校验失败清单） */
+function checkpointErrorOf(e: unknown): {
+  code: string;
+  userMessage: string;
+  retryable: boolean;
+  details?: unknown;
+} {
+  const err = e as { code?: unknown; message?: unknown; details?: unknown };
+  const code = typeof err?.code === 'string' ? err.code : 'E_CHECKPOINT_RESTORE_FAILED';
+  const userMessage =
+    typeof err?.message === 'string' && err.message.length > 0 ? err.message : String(e);
+  return {
+    code,
+    userMessage,
+    retryable: code === 'E_CHECKPOINT_BUSY',
+    ...(err?.details !== undefined ? { details: err.details } : {}),
+  };
 }
 
 function notFoundSessionError(channel: string): unknown {

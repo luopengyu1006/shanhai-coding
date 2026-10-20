@@ -781,3 +781,225 @@
 .permission-action--deny .permission-action-full {
   color: var(--zh-vermilion-strong);
 }
+
+/* ─── 一键回退确认弹窗 ───────────────────────────────────────────── */
+.rollback-card {
+  min-width: 520px;
+  max-width: 720px;
+  max-height: 82vh;
+  display: flex;
+  flex-direction: column;
+  gap: var(--zh-s-3);
+}
+
+.rollback-loading {
+  margin: 0;
+  font-size: 12px;
+  color: var(--zh-ink-soft);
+}
+
+.rollback-error {
+  padding: 8px 10px;
+  border: 1px solid rgba(229, 122, 107, 0.45);
+  border-radius: var(--zh-r-1);
+  color: var(--zh-err);
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.rollback-warning {
+  padding: 8px 10px;
+  border: 1px solid rgba(224, 162, 58, 0.4);
+  border-radius: var(--zh-r-1);
+  background: rgba(224, 162, 58, 0.08);
+  color: var(--zh-warn);
+  font-size: 11px;
+  line-height: 1.6;
+}
+
+.rollback-prompt {
+  margin: 0;
+  padding: 10px 12px;
+  border-left: 2px solid var(--zh-bronze);
+  background: var(--zh-bg-inset);
+  border-radius: 0 var(--zh-r-1) var(--zh-r-1) 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.rollback-prompt-tag {
+  font-family: var(--zh-font-serif);
+  font-size: 10px;
+  letter-spacing: 0.2em;
+  color: var(--zh-bronze-strong);
+}
+
+.rollback-prompt-text {
+  font-size: 12px;
+  line-height: 1.7;
+  color: var(--zh-ink);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.rollback-stats {
+  display: flex;
+  gap: var(--zh-s-4);
+  font-size: 11px;
+  color: var(--zh-ink-soft);
+}
+
+.rollback-stat strong {
+  color: var(--zh-ink-strong);
+  font-family: var(--zh-font-mono);
+  margin-left: 2px;
+}
+
+.rollback-stat-danger strong {
+  color: var(--zh-vermilion-strong);
+}
+
+.rollback-file-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: 260px;
+  overflow-y: auto;
+  border: 1px solid var(--zh-ink-faint);
+  border-radius: var(--zh-r-1);
+  background: var(--zh-bg-inset);
+}
+
+.rollback-file {
+  display: flex;
+  align-items: center;
+  gap: var(--zh-s-2);
+  padding: 5px 10px;
+  border-bottom: 1px solid var(--zh-ink-faint);
+  font-size: 11px;
+}
+
+.rollback-file:last-child {
+  border-bottom: none;
+}
+
+.rollback-file-glyph {
+  width: 16px;
+  height: 16px;
+  line-height: 16px;
+  text-align: center;
+  border-radius: 2px;
+  font-size: 10px;
+  color: var(--zh-ink-soft);
+  border: 1px solid var(--zh-ink-dim);
+  flex: none;
+}
+
+.rollback-file[data-action='restore'] .rollback-file-glyph {
+  color: var(--zh-jade-strong);
+  border-color: var(--zh-jade-soft);
+}
+
+.rollback-file[data-action='delete'] .rollback-file-glyph,
+.rollback-file[data-action='conflict'] .rollback-file-glyph {
+  color: var(--zh-vermilion-strong);
+  border-color: var(--zh-vermilion-soft);
+}
+
+.rollback-file[data-action='merge'] .rollback-file-glyph {
+  color: var(--zh-bronze-strong);
+  border-color: var(--zh-bronze-soft);
+}
+
+.rollback-file-action {
+  flex: none;
+  width: 28px;
+  color: var(--zh-ink-mute);
+}
+
+.rollback-file-path {
+  font-family: var(--zh-font-mono);
+  font-size: 11px;
+  color: var(--zh-ink);
+  word-break: break-all;
+}
+
+.rollback-file-more {
+  color: var(--zh-ink-mute);
+  justify-content: center;
+}
+
+.rollback-no-files {
+  margin: 0;
+  font-size: 12px;
+  color: var(--zh-ink-mute);
+}
+
+.rollback-ack {
+  display: flex;
+  gap: var(--zh-s-2);
+  align-items: flex-start;
+  font-size: 11px;
+  line-height: 1.6;
+  color: var(--zh-err);
+}
+
+.rollback-ack input {
+  margin-top: 2px;
+  flex: none;
+}
+
+.rollback-safety-hint {
+  margin: 0;
+  font-size: 10px;
+  line-height: 1.6;
+  color: var(--zh-ink-mute);
+}
+
+.rollback-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--zh-s-2);
+  margin-top: var(--zh-s-2);
+}
+
+.rollback-cancel,
+.rollback-confirm {
+  font-family: var(--zh-font-serif);
+  font-size: 12px;
+  letter-spacing: 0.12em;
+  padding: 7px 18px;
+  border-radius: var(--zh-r-1);
+  cursor: pointer;
+  transition: background var(--zh-motion-fast) var(--zh-ease),
+    border-color var(--zh-motion-fast) var(--zh-ease);
+}
+
+.rollback-cancel {
+  color: var(--zh-ink-soft);
+  background: transparent;
+  border: 1px solid var(--zh-ink-dim);
+}
+
+.rollback-cancel:hover:not(:disabled) {
+  color: var(--zh-ink);
+  border-color: var(--zh-ink-mute);
+}
+
+.rollback-confirm {
+  color: #fff5e8;
+  background: linear-gradient(180deg, var(--zh-vermilion-strong), var(--zh-vermilion));
+  border: 1px solid var(--zh-vermilion-deep);
+  box-shadow: 0 0 0 1px rgba(226, 59, 43, 0.18);
+}
+
+.rollback-confirm:hover:not(:disabled) {
+  background: linear-gradient(180deg, var(--zh-vermilion), var(--zh-vermilion-deep));
+}
+
+.rollback-cancel:disabled,
+.rollback-confirm:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
