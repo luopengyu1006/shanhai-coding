@@ -1001,7 +1001,9 @@
   padding: 4px;
   border-radius: var(--zh-r-3);
   background: var(--zh-bg-inset);
-  border: 1px solid var(--zh-ink-dim);
+  /* 未聚焦时也保留一层淡朱砂描边：纯 --zh-ink-dim 在玄夜底上存在感过低，
+     输入区容易被当成背景而不是可交互区域。聚焦态仍由 :focus-within 接过。 */
+  border: 1px solid color-mix(in srgb, var(--zh-vermilion) 32%, var(--zh-ink-dim));
   box-shadow:
     inset 0 2px 10px rgba(0, 0, 0, 0.45),
     inset 0 1px 0 rgba(176, 138, 85, 0.06),

@@ -5,9 +5,97 @@
  *   - .zh-drawer-root/.zh-drawer-*       任务抽屉
  *   - .zh-settings-dialog/.zh-settings-* 设置弹窗（MCP / 权限 / Skills 三 tab）
  *   - .zh-topbar-tools/.zh-topbar-tool-btn  顶栏触发按钮
+ *   - .zh-hover-tip/.zh-hover-tip-*           悬浮提示浮层（替换原生 title=）
  *
  * 与 motifs.css / panels.css 同源；所有颜色 / 间距 / 圆角 引用 tokens.css。
  * ========================================================================== */
+
+/* ─── 悬浮提示浮层（HoverTip） ────────────────────────────────
+ * 高斯透明（glass）：半透明玄夜底 + backdrop-filter 模糊 + 饱和度提升，
+ * 底层侧栏内容透出时仍保持米黄文字可读。z-index 取 overlay 之上，
+ * 保证浮层压住侧栏又不会盖住对话框。
+ */
+.zh-hover-tip {
+  position: fixed;
+  z-index: calc(var(--zh-z-overlay) + 10);
+  max-width: min(340px, calc(100vw - 16px));
+  padding: var(--zh-s-2) var(--zh-s-3);
+  background: color-mix(in srgb, var(--zh-bg-elevated) 78%, transparent);
+  border: 1px solid var(--zh-bronze-soft);
+  border-radius: var(--zh-r-2);
+  box-shadow: var(--zh-shadow-2);
+  backdrop-filter: blur(10px) saturate(140%);
+  -webkit-backdrop-filter: blur(10px) saturate(140%);
+  color: var(--zh-ink);
+  font-family: var(--zh-font-sans);
+  font-size: 12px;
+  line-height: 1.6;
+  pointer-events: none;
+  word-break: break-word;
+  animation: zh-hover-tip-in var(--zh-motion-fast) var(--zh-ease) both;
+}
+
+/* 顶部铜金亮线 —— 与设置弹窗 / 权限弹窗同一「烛照」语汇 */
+.zh-hover-tip::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 10px;
+  right: 10px;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, var(--zh-bronze-strong) 50%, transparent);
+  opacity: 0.9;
+  pointer-events: none;
+}
+
+@keyframes zh-hover-tip-in {
+  from {
+    opacity: 0;
+    transform: translateY(3px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+.zh-hover-tip[data-side="bottom"] {
+  animation-name: zh-hover-tip-in-bottom;
+}
+@keyframes zh-hover-tip-in-bottom {
+  from {
+    opacity: 0;
+    transform: translateY(-3px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+/* 内容层级：完整标题 / 元信息行 / 项目路径 / 运行中标记 */
+.zh-hover-tip-title {
+  display: block;
+  font-family: var(--zh-font-serif);
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--zh-ink-strong);
+  letter-spacing: 0.02em;
+}
+.zh-hover-tip-meta {
+  display: block;
+  margin-top: var(--zh-s-1);
+  color: var(--zh-ink-mute);
+  font-size: 11px;
+}
+.zh-hover-tip-path {
+  font-family: var(--zh-font-mono);
+  font-size: 10px;
+  color: var(--zh-bronze-strong);
+  opacity: 0.9;
+}
+.zh-hover-tip-running {
+  color: var(--zh-vermilion-strong);
+}
 
 /* ─── 顶栏工具按钮（任务 / 设置） ────────────────────────────── */
 .zh-topbar-tools {

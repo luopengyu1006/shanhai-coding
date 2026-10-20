@@ -4,9 +4,14 @@
 // 仅迁移组件本体；事件 / 状态由调用方通过 props 注入，便于单元测试。
 // ============================================================================
 
-import { type ReactNode, useState } from 'react';
+import { type ReactNode, useCallback, useEffect, useRef, useState } from 'react';
+import { HoverTip } from '../overlays/HoverTip.tsx';
 
 const EMPTY_RUNNING_SET: ReadonlySet<string> = new Set();
+
+/** 悬浮提示延迟（ms）。原生 title 在多数平台约 1000ms 才出现，过于迟钝；
+ *  这里压到 140ms —— 扫视列表时几乎无感，但移动鼠标路过不会误触发。 */
+const HOVER_TIP_DELAY_MS = 140;
 
 export interface SessionListProps {
   sessions: Array<{ id: string; title: string; updatedAt: string; workspaceRoot?: string }>;
@@ -84,9 +89,38 @@ export function SessionList({
 }: SessionListProps): ReactNode {
   /** 待确认删除的会话 id（null = 弹窗关闭） */
   const [pendingDeleteId, setPendingDeleteId] = useState<string | null>(null);
+  /** 悬浮提示状态：锚点元素 + 所属会话 id（null = 不显示）。
+   *  挂在卡片按钮上（而非删除按钮 / 项目徽标），这些子目标移动到它们自己时
+   *  不会触发提示。 */
+  const [tip, setTip] = useState<{ anchor: HTMLElement; sessionId: string } | null>(null);
+  const tipTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  /** 关闭提示并停掉尚未到延迟的 pending 定时器 */
+  const cancelTip = useCallback((): void => {
+    if (tipTimerRef.current !== null) {
+      clearTimeout(tipTimerRef.current);
+      tipTimerRef.current = null;
+    }
+    setTip(null);
+  }, []);
+
+  const openTip = useCallback((anchor: HTMLElement, sessionId: string): void => {
+    if (tipTimerRef.current !== null) clearTimeout(tipTimerRef.current);
+    tipTimerRef.current = setTimeout(() => {
+      tipTimerRef.current = null;
+      setTip({ anchor, sessionId });
+    }, HOVER_TIP_DELAY_MS);
+  }, []);
+
+  /** 卸载时停掉 pending 定时器，避免 setState 泄漏 */
+  useEffect(() => cancelTip, [cancelTip]);
+
   // docs/PLAN-multi-session-parallel P5：把数组转 Set 让 O(1) 查找，
   //   避免大列表 N² 次线性扫描；与 reducer 自然去重的语义对齐（不依赖引用相等）。
   const runningSet: ReadonlySet<string> = runningIds ? new Set(runningIds) : EMPTY_RUNNING_SET;
+  /** 悬浮提示的内容源 */
+  const tipSession = tip ? sessions.find((s) => s.id === tip.sessionId) : undefined;
+  const tipRunning = tipSession ? runningSet.has(tipSession.id) : false;
 
   const handleDeleteConfirm = (): void => {
     if (pendingDeleteId !== null && onDelete) {
@@ -140,7 +174,10 @@ export function SessionList({
                 type="button"
                 className="session-item"
                 onClick={() => onSelect(s.id)}
-                title={`${s.title}${s.workspaceRoot ? ` · ${s.workspaceRoot}` : ''}${s.updatedAt ? ` · ${formatFullLocalDateTime(s.updatedAt)}` : ''}${isRunning ? ' · 正在生成' : ''}`}
+                onMouseEnter={(e) => openTip(e.currentTarget, s.id)}
+                onMouseLeave={cancelTip}
+                onFocus={(e) => openTip(e.currentTarget, s.id)}
+                onBlur={cancelTip}
               >
                 <span className="title">{s.title || '新会话'}</span>
                 <span className="session-item-meta">
@@ -149,7 +186,6 @@ export function SessionList({
                       className="session-item-project"
                       data-testid="session-item-project"
                       data-bound="true"
-                      title={s.workspaceRoot}
                     >
                       <svg
                         className="session-item-project-lock"
@@ -260,6 +296,27 @@ export function SessionList({
           </div>
         </div>
       ) : null}
+
+      {/* 会话卡片悬浮提示：完整标题 + 项目路径 + 本地化完整时间 + 运行态。
+       *  替代原生 title=：约 1s 才出现、样式不可控、无法分层排版。 */}
+      <HoverTip anchor={tip?.anchor ?? null} placement="top">
+        {tipSession ? (
+          <>
+            <span className="zh-hover-tip-title">{tipSession.title || '新会话'}</span>
+            {tipSession.workspaceRoot ? (
+              <span className="zh-hover-tip-meta zh-hover-tip-path">
+                {tipSession.workspaceRoot}
+              </span>
+            ) : null}
+            {formatFullLocalDateTime(tipSession.updatedAt) ? (
+              <span className="zh-hover-tip-meta">
+                {formatFullLocalDateTime(tipSession.updatedAt)}
+                {tipRunning ? <span className="zh-hover-tip-running"> · 正在生成</span> : null}
+              </span>
+            ) : null}
+          </>
+        ) : null}
+      </HoverTip>
     </aside>
   );
 }
