@@ -52,6 +52,8 @@ import type {
   SemanticSearchService,
   Session,
   SessionId,
+  SkillCatalogEntry,
+  SkillServiceHandle,
   SnapshotConfig,
   ToolManifest,
   Tracer,
@@ -104,6 +106,7 @@ import { TracerImpl } from '@shanhai/telemetry';
 import {
   ALL_M1_TOOLS,
   ALL_M3_TOOLS,
+  ALL_SKILL_TOOLS,
   // §34.4.2 Phase 4 P0 / L5.4 装配 / ADR-0069（v1.77）：§34.4.2 L5.1
   //   writeFileReadTracker LRU 在 session 关闭时显式清（详见 ADR-0065 §6）
   clearReadTracker,
@@ -381,6 +384,14 @@ export interface RuntimeBootstrapOptions {
   //   desktop / 测试可注入已 scan 完的 SkillsLoaderRuntime 实例。
   skillClassifier?: import('../prompt/skill-classifier.ts').SkillClassifierLike;
   skillClassifierConfig?: import('../prompt/skill-classifier.ts').ClassifierConfig;
+  /**
+   * DeepSeek Harness 式 Skills：
+   *   - skillCatalog：每轮注入 system `<available_skills>` 的轻量目录（name + description）
+   *   - skills：挂到 ctx.services.skills，供模型调用 `skill` 工具加载正文
+   * 缺省 → 不注入目录、skill 工具显式报 service_unavailable。
+   */
+  skillCatalog?: () => readonly SkillCatalogEntry[];
+  skills?: SkillServiceHandle;
   // §19 M3-01 / P1-B：vector 后端配置（与 §5.6.4 三向校验落库 embedding_backend/model/dims 对齐）
   //   - vectorSpec 缺省 = { backend: 'sqlite-vec', model: embeddingSpec.id, dims: embeddingSpec.dimensions }
   //   - sqliteVecExtensionPath 缺省 = <dataDir>/native/<platform>-<arch>/vec0.<dll|so|dylib>
@@ -437,7 +448,7 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
   const sessionLockRepo = new SessionLockRepository(db);
   // §19 M5-09 / ADR-0046：构造 SessionHistoryService（鸭子类型依赖 repo / eventStore）
   const historyService = new SessionHistoryService({ repo: sessionRepo, events: eventStore });
-  const toolRegistry = buildBuiltinToolRegistry();
+  const toolRegistry = buildBuiltinToolRegistry(opts.skills !== undefined);
 
   // 「一键回退到某次输入之前」：轮次回退点服务（文件快照 + 事件锚点）
   //   - 懒捕获：只有本轮发生写操作时才落盘快照（只读轮次零成本）
@@ -752,6 +763,8 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
       // A-3 / ADR-0024：用 contracts 桥接 handle 取代 kernel 类直传；类型守门收口
       memory: memoryServiceHandle,
       working: workingMemoryHandle,
+      // DeepSeek Harness 式 Skills：模型可调用 `skill` 工具按需加载正文
+      ...(opts.skills ? { skills: opts.skills } : {}),
       shadowGit: undefined,
       snapshot: kernelSnapshotPort,
       shell: undefined,
@@ -789,6 +802,7 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
       ...(opts.userId !== undefined ? { recallUserId: opts.userId } : {}),
       ...(opts.skillClassifier ? { skillClassifier: opts.skillClassifier } : {}),
       ...(opts.skillClassifierConfig ? { skillClassifierConfig: opts.skillClassifierConfig } : {}),
+      ...(opts.skillCatalog ? { skillCatalog: opts.skillCatalog } : {}),
       // v1.92+：开关 getter（desktop 用可变变量；CLI/测试传 boolean 也能跑）
       ...(opts.memoryInjectionEnabled !== undefined
         ? { getMemoryInjectionEnabled: coerceToGetter(opts.memoryInjectionEnabled) }
@@ -1047,10 +1061,14 @@ function buildRuntimePool(
 
 // P0-2 / ADR-0032：built-in 工具注册表（拆出以让主函数 cognitive complexity ≤ 15）
 //   注册 ALL_M1_TOOLS + ALL_M3_TOOLS（§19 M1 + M3 范畴）。
-function buildBuiltinToolRegistry(): ToolRegistry {
+function buildBuiltinToolRegistry(includeSkills: boolean): ToolRegistry {
   const registry = new ToolRegistry();
   for (const tool of ALL_M1_TOOLS) registry.register(tool);
   for (const tool of ALL_M3_TOOLS) registry.register(tool);
+  // Skills 工具只在 runtime 注入 services.skills 时注册（否则模型会看到一个必然失败的工具）。
+  if (includeSkills) {
+    for (const tool of ALL_SKILL_TOOLS) registry.register(tool);
+  }
   return registry;
 }
 
@@ -1756,6 +1774,8 @@ function buildAssembleContext(opts: {
   // §19 M4-10 / ADR-0055：Skill 自动激活 classifier（duck-type）
   skillClassifier?: import('../prompt/skill-classifier.ts').SkillClassifierLike;
   skillClassifierConfig?: import('../prompt/skill-classifier.ts').ClassifierConfig;
+  // DeepSeek Harness 式：每轮现取 skill 目录（注入 system <available_skills>）
+  skillCatalog?: () => readonly SkillCatalogEntry[];
   // M5-记忆注入开关（v1.87）：默认关。开启后 recallMemoryBlock 才会产出非空 block。
   //   desktop 主进程读 ~/.shanhai/config.json 的 memory.injectionEnabled；
   //   未注入时回退到环境变量 SHANHAI_MEMORY_INJECTION；都没有则 false。
@@ -1777,6 +1797,7 @@ function buildAssembleContext(opts: {
     recallUserId,
     skillClassifier,
     skillClassifierConfig,
+    skillCatalog,
     getMemoryInjectionEnabled,
   } = opts;
   return async (input, _session) => {
@@ -1953,6 +1974,8 @@ function buildAssembleContext(opts: {
       //   - CLI headless: undefined（不跑 classifier）
       ...(skillClassifier ? { skillClassifier } : {}),
       ...(skillClassifierConfig ? { skillClassifierConfig } : {}),
+      // DeepSeek Harness 式渐进披露：目录进 system，正文由 skill 工具按需加载
+      ...(skillCatalog ? { skillCatalog: safeSkillCatalog(skillCatalog) } : {}),
       // L1.4：LoopGuard.getRecentNudgeMessages(5) 取最近 5 条 nudge 字符串
       loopGuardNudges: [...loopGuard.getRecentNudgeMessages()],
       workspaceRoot: effectiveWorkspaceRoot,
@@ -1967,6 +1990,17 @@ function buildAssembleContext(opts: {
       budgetRemaining: 0,
     };
   };
+}
+
+/** skills 目录 provider 失败不阻塞 run（§0.1 硬规则 10：外部读取失败按空处理）。 */
+function safeSkillCatalog(
+  provider: () => readonly SkillCatalogEntry[],
+): readonly SkillCatalogEntry[] {
+  try {
+    return provider();
+  } catch {
+    return [];
+  }
 }
 
 // v1.92+：开关读取 helper（hot-toggle）

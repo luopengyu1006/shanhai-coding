@@ -13,20 +13,26 @@
 //
 // §0.1 hard rule 5（verify）：本文件必须有 vitest 单测覆盖；扫描 / 激活 / 失败降级全分支。
 
-import { readdir, readFile } from 'node:fs/promises';
+import { readdir, readFile, stat } from 'node:fs/promises';
+import { homedir } from 'node:os';
 import path from 'node:path';
 import type { SkillOrigin, SlashCommand } from '@shanhai/contracts';
-import type { LoadedSkill } from './skills-loader.ts';
+import type { LoadedSkill, SkillDiagnostic } from './skills-loader.ts';
 import { type SkillsFileSystem, SkillsLoader } from './skills-loader.ts';
 
+/** 一个搜索根目录（path + 该目录的 origin 标签）。优先级由数组顺序决定（后者覆盖前者）。 */
+export interface SkillsSearchDir {
+  path: string;
+  origin: SkillOrigin;
+}
+
 export interface SkillsLoaderRuntimeDeps {
-  // §9.8 三源扫描目录（顺序敏感：builtin → user → project）。
-  // builtinDir 通常是 <package>/resources/skills/
-  // userDir 通常是 <userData>/skills
-  // projectDir 通常是 <workspaceRoot>/.shanhai/skills
-  builtinDir: string;
-  userDir: string;
-  projectDir: string;
+  // 旧三源接口（向后兼容）：builtin → user → project（后者优先级更高）
+  builtinDir?: string;
+  userDir?: string;
+  projectDir?: string;
+  // DSH 兼容：显式给出完整搜索目录列表（优先于三源字段）
+  searchDirs?: SkillsSearchDir[];
   // 可选：自定义 fs（测试可注入内存 fs）
   fs?: SkillsFileSystem;
 }
@@ -45,20 +51,23 @@ export class SkillsLoaderRuntime {
   private readonly loader: SkillsLoader;
   private readonly fs: SkillsFileSystem;
   private scanned = false;
+  /** 实际生效的搜索目录（由低到高优先级）；用于诊断 / UI 展示 */
+  readonly searchDirs: SkillsSearchDir[];
 
   constructor(opts: SkillsLoaderRuntimeDeps) {
     const fsImpl: SkillsFileSystem = opts.fs ?? createNodeSkillsFileSystem();
     this.fs = fsImpl;
-    this.searchDirs = { builtin: opts.builtinDir, user: opts.userDir, project: opts.projectDir };
+    this.searchDirs = opts.searchDirs ?? buildLegacySearchDirs(opts);
     this.loader = new SkillsLoader({
-      searchDirs: [opts.builtinDir, opts.userDir, opts.projectDir],
+      searchDirs: this.searchDirs.map((d) => d.path),
+      dirOrigins: this.searchDirs.map((d) => d.origin),
       fs: fsImpl,
     });
   }
 
   /**
-   * 扫描三源目录，构建内存 catalog。
-   * §0.1 hard rule 9：本函数幂等；重复调用不抛，重复扫描亦不破坏已有激活状态。
+   * 扫描全部搜索目录，构建内存 catalog。
+   * §0.1 hard rule 9：本函数幂等；重复调用等价于 reload（保留仍存在的已激活状态）。
    */
   async scan(): Promise<LoadedSkill[]> {
     const built = await this.loader.scan();
@@ -66,22 +75,50 @@ export class SkillsLoaderRuntime {
     return built;
   }
 
-  /** 已加载的 skills（按目录顺序：builtin → user → project）；空数组表示未扫描或全空 */
+  /** 重新扫描磁盘上的 skill（新增 / 修改 / 删除后无需重启）。 */
+  async reload(): Promise<LoadedSkill[]> {
+    return this.scan();
+  }
+
+  /**
+   * 项目级技能根目录（最高优先级搜索根，默认 <workspace>/.dsh/skills）。
+   * create_skill 用它落盘，保证写出的文件一定在 loader 的扫描范围内。
+   */
+  projectSkillsDir(): string | null {
+    return this.searchDirs[this.searchDirs.length - 1]?.path ?? null;
+  }
+
+  /** 已加载的 skills（按目录顺序：低优先级 → 高优先级）；空数组表示未扫描或全空 */
   list(): LoadedSkill[] {
     return this.scanned ? this.loader.list() : [];
+  }
+
+  /** 按名取完整 skill（不改变激活状态）；未扫描 / 未找到 → null */
+  load(name: string): LoadedSkill | null {
+    return this.scanned ? (this.loader.get(name) ?? null) : null;
+  }
+
+  /** 最近一次 scan 的诊断（坏文件 / 覆盖 / 命名告警） */
+  diagnostics(): readonly SkillDiagnostic[] {
+    return this.scanned ? this.loader.diagnostics() : [];
   }
 
   /**
    * 注入到 system prompt 的轻量元数据（§9.8 catalog 段）：
    *   每条约 40-80 tokens；instructions 按需加载（matchTrigger / activate 时）。
+   * DSH 语义：`disable-model-invocation: true` 的技能不进入模型可见目录。
    */
   catalogForInjection(): Array<{
     name: string;
     displayName: string;
     description: string;
+    whenToUse?: string;
     whenNotToUse?: string;
+    disableModelInvocation?: boolean;
+    userInvocable?: boolean;
   }> {
-    return this.scanned ? this.loader.catalogForInjection() : [];
+    if (!this.scanned) return [];
+    return this.loader.catalogForInjection().filter((s) => s.disableModelInvocation !== true);
   }
 
   /** 触发匹配（§9.8 classifier 占位 —— 简化 jaccard）；M4-10 接 classifier 后可替换 */
@@ -122,25 +159,29 @@ export class SkillsLoaderRuntime {
    */
   buildSkillSlashCommands(): SlashCommand[] {
     if (!this.scanned) return [];
-    return this.loader.list().map((s) => ({
-      name: s.name,
-      description: s.description,
-      args: [],
-      kind: 'skill' as const,
-      skillName: s.name,
-    }));
+    return this.loader
+      .list()
+      .filter((s) => s.userInvocable !== false)
+      .map((s) => ({
+        name: s.name,
+        description: s.description,
+        args: [],
+        kind: 'skill' as const,
+        skillName: s.name,
+      }));
   }
 
-  /** 当前三源根目录（用于诊断 / UI 展示） */
-  readonly searchDirs: { builtin: string; user: string; project: string };
-
-  /** 给上层做 catalog 视图用：name / origin / displayName / description / whenNotToUse / triggers */
+  /** 给上层做 catalog 视图用：name / origin / displayName / description / whenToUse / whenNotToUse / triggers */
   catalogView(): Array<{
     name: string;
     origin: SkillOrigin;
     displayName: string;
     description: string;
+    whenToUse?: string;
     whenNotToUse?: string;
+    disableModelInvocation?: boolean;
+    userInvocable?: boolean;
+    resourceCount?: number;
     triggers: readonly string[];
     activated: boolean;
     source: string;
@@ -151,7 +192,11 @@ export class SkillsLoaderRuntime {
       origin: s.origin,
       displayName: s.displayName,
       description: s.description,
+      ...(s.whenToUse ? { whenToUse: s.whenToUse } : {}),
       ...(s.whenNotToUse ? { whenNotToUse: s.whenNotToUse } : {}),
+      ...(s.disableModelInvocation === true ? { disableModelInvocation: true } : {}),
+      ...(s.userInvocable === false ? { userInvocable: false } : {}),
+      ...(s.resources.length > 0 ? { resourceCount: s.resources.length } : {}),
       triggers: s.triggers,
       activated: this.loader.isActivated(s.name),
       source: s.source,
@@ -176,12 +221,48 @@ export function defaultSearchDirs(opts: {
   return { builtin: opts.builtinDir, user: opts.userDir, project: opts.projectDir };
 }
 
+function buildLegacySearchDirs(opts: SkillsLoaderRuntimeDeps): SkillsSearchDir[] {
+  const dirs: SkillsSearchDir[] = [];
+  if (opts.builtinDir) dirs.push({ path: opts.builtinDir, origin: 'builtin' });
+  if (opts.userDir) dirs.push({ path: opts.userDir, origin: 'user' });
+  if (opts.projectDir) dirs.push({ path: opts.projectDir, origin: 'user' });
+  return dirs;
+}
+
+/**
+ * DeepSeek Harness 兼容的默认搜索目录（优先级由低到高，同名后者覆盖前者）：
+ *   builtin                      → <dataDir>/skills/builtin
+ *   ~/.agents/skills             → 跨工具 / 跨项目的用户级兜底
+ *   ~/.dsh/skills                → 用户级
+ *   <workspace>/.shanhai/skills  → 山海自有项目级目录
+ *   <workspace>/.agents/skills   → AGENTS 规范项目级目录
+ *   <workspace>/.dsh/skills      → DSH 项目级目录（最高优先级）
+ * 目录不存在时由 scan 静默跳过。
+ */
+export function defaultDshSearchDirs(opts: {
+  dataDir: string;
+  workspaceRoot: string;
+  homeDir?: string;
+}): SkillsSearchDir[] {
+  const home = opts.homeDir ?? homedir();
+  return [
+    { path: path.join(opts.dataDir, 'skills', 'builtin'), origin: 'builtin' },
+    { path: path.join(home, '.agents', 'skills'), origin: 'user' },
+    { path: path.join(home, '.dsh', 'skills'), origin: 'user' },
+    { path: path.join(opts.workspaceRoot, '.shanhai', 'skills'), origin: 'user' },
+    { path: path.join(opts.workspaceRoot, '.agents', 'skills'), origin: 'user' },
+    { path: path.join(opts.workspaceRoot, '.dsh', 'skills'), origin: 'user' },
+  ];
+}
+
 /** Node 文件系统实现（基于 node:fs/promises）—— 可被测试替身覆盖 */
 export function createNodeSkillsFileSystem(): SkillsFileSystem {
   return {
     async exists(p: string): Promise<boolean> {
+      // 注意：必须用 stat 而不是 readdir —— readdir 对「文件」会抛 ENOTDIR，
+      //   导致 <name>/SKILL.md 这类目录式技能被误判为不存在而静默跳过。
       try {
-        await readdir(p);
+        await stat(p);
         return true;
       } catch {
         return false;
@@ -191,8 +272,11 @@ export function createNodeSkillsFileSystem(): SkillsFileSystem {
       return readFile(p, 'utf-8');
     },
     async listDir(p: string): Promise<string[]> {
+      // 同时返回目录与文件：目录式 <name>/SKILL.md 与单文件式 <name>.md 都支持。
       const entries = await readdir(p, { withFileTypes: true });
-      return entries.filter((e) => e.isDirectory() || e.isSymbolicLink()).map((e) => e.name);
+      return entries
+        .filter((e) => e.isDirectory() || e.isFile() || e.isSymbolicLink())
+        .map((e) => e.name);
     },
   };
 }
@@ -209,6 +293,11 @@ export class InMemorySkillsFileSystem implements SkillsFileSystem {
     this.root = new Map(Object.entries(files));
   }
 
+  /** 测试用：新增 / 覆盖一个文件（驱动 reload 场景） */
+  setFile(p: string, content: string): void {
+    this.root.set(p.replace(/\\/g, '/'), { kind: 'file', content });
+  }
+
   async exists(p: string): Promise<boolean> {
     return this.findEntry(p) !== null;
   }
@@ -218,6 +307,9 @@ export class InMemorySkillsFileSystem implements SkillsFileSystem {
     return e.content ?? '';
   }
   async listDir(p: string): Promise<string[]> {
+    const exact = this.findEntry(p);
+    // 显式登记为 file 的键不是目录 → 抛错（资源遍历据此区分文件 / 目录）
+    if (exact?.kind === 'file') throw new Error(`not a dir: ${p}`);
     const children = new Set<string>();
     const normalized = p.replace(/\\/g, '/');
     for (const key of this.root.keys()) {

@@ -291,6 +291,12 @@ export interface SkillDefinition {
   files?: string[];
   allowedTools?: string[];
   whenNotToUse?: string;
+  /** 何时使用（DSH whenToUse；仅作提示，不参与硬匹配） */
+  whenToUse?: string;
+  /** DSH disable-model-invocation：true 时模型不能主动加载，只能用户手动触发 */
+  disableModelInvocation?: boolean;
+  /** DSH user-invocable：false 时不出现在斜杠命令列表，也不允许手动触发 */
+  userInvocable?: boolean;
   origin: SkillOrigin;
 }
 
@@ -300,7 +306,10 @@ export interface SkillFrontmatter {
   description: string;
   triggers?: string[];
   whenNotToUse?: string;
+  whenToUse?: string;
   allowedTools?: string[];
+  disableModelInvocation?: boolean;
+  userInvocable?: boolean;
 }
 
 export type SlashCommandKind = 'prompt' | 'builtin' | 'skill';

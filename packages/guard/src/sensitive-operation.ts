@@ -1,11 +1,17 @@
+import { existsSync } from 'node:fs';
+import { dirname } from 'node:path';
 import type {
   CommandRiskFlag,
+  PathVerdict,
   PermissionTier,
   SensitiveFinding,
   SensitivityKind,
   SensitivitySeverity,
 } from '@shanhai/contracts';
 import { analyzeCommand, tokenize } from './command-analyzer.ts';
+import { type ExecutionPlan, nearestExistingAncestor, type PlannedPath } from './execution-plan.ts';
+import type { PathGuard } from './path-guard.ts';
+import { normalizePath } from './paths.ts';
 import type { WorkspaceBinder } from './workspace.ts';
 
 /** 参数里可能承载路径的键。工具新增路径字段时在此登记即可被统一扫描。 */
@@ -67,6 +73,139 @@ export interface SensitiveScanInput {
   tier: PermissionTier;
   args: Record<string, unknown> | undefined;
   binder: WorkspaceBinder;
+}
+
+const HARD_SECRET_PATH = /(?:^|\/)\.(?:ssh|aws|gnupg|kube)(?:\/|$)/;
+const CONFIG_SECRET_PATH = /(?:^|\/)\.config(?:\/|$)/;
+
+export interface PlanScanInput {
+  plan: ExecutionPlan;
+  binder: WorkspaceBinder;
+  pathGuard?: PathGuard;
+}
+
+/**
+ * 基于「执行计划」的敏感判定：真实读写路径 + 命令语义。
+ *   与 scanSensitiveOperations 的区别：
+ *   - 路径来自工具语义解析（apply_patch 正文、git workspaceRoot、cd / 重定向），
+ *     而不是只看 args 里的固定键名；
+ *   - 路径经过 PathGuard 的 realpath / symlink / 系统目录检查；
+ *   - 命令按段解析（cd 影响后续段、重定向识别写目标）。
+ */
+export function scanExecutionPlan(input: PlanScanInput): SensitiveFinding[] {
+  const { plan, binder, pathGuard } = input;
+  const findings: SensitiveFinding[] = [];
+  const usePathGuard = pathGuard !== undefined && existsSync(binder.root);
+
+  for (const p of plan.paths) {
+    const severity: SensitivitySeverity = plan.effectiveTier === 'read' ? 'elevated' : 'critical';
+    if (!binder.contains(p.absolute)) {
+      const script = p.source === 'command' && SCRIPT_EXT.test(p.raw);
+      findings.push({
+        kind: script ? 'external_script' : 'outside_workspace',
+        severity,
+        detail: script
+          ? `命令执行绑定目录外的脚本：${p.raw}`
+          : `${intentLabel(p.intent)}路径越出绑定目录：${p.raw}`,
+        subject: p.raw,
+      });
+    }
+    if (usePathGuard) {
+      const mapped = verdictFinding(checkPlannedPath(pathGuard, p), p, binder);
+      if (mapped) findings.push(mapped);
+    }
+    const secret = secretAccessFinding(p, binder);
+    if (secret) findings.push(secret);
+  }
+
+  for (const command of plan.commands) {
+    for (const flag of command.riskFlags) {
+      const mapped = RISK_TO_FINDING[flag];
+      if (mapped) findings.push({ ...mapped, subject: command.raw });
+    }
+    if (INLINE_CODE_RE.test(command.raw) && !findings.some((f) => f.kind === 'remote_code_pipe')) {
+      findings.push({
+        kind: 'inline_interpreter',
+        severity: 'elevated',
+        detail: '命令通过解释器内联执行代码，无法静态审查内容',
+        subject: command.raw,
+      });
+    }
+  }
+
+  return dedupe(findings);
+}
+
+function checkPlannedPath(pathGuard: PathGuard, p: PlannedPath): PathVerdict {
+  const direct = pathGuard.checkPath({ path: p.absolute, kind: p.intent });
+  if (direct.ok || direct.code !== 'nonexistent') return direct;
+  if (p.intent === 'read') return direct;
+  const ancestor = nearestExistingAncestor(dirname(p.absolute));
+  if (ancestor === null) return { ok: false, code: 'outside_workspace' };
+  const parent = pathGuard.checkPath({ path: ancestor, kind: 'read' });
+  return parent.ok ? { ok: true, resolved: p.absolute } : parent;
+}
+
+function verdictFinding(
+  verdict: PathVerdict,
+  p: PlannedPath,
+  binder: WorkspaceBinder,
+): SensitiveFinding | null {
+  if (verdict.ok) return null;
+  switch (verdict.code) {
+    case 'outside_workspace':
+      return {
+        kind: 'outside_workspace',
+        severity: 'critical',
+        detail: `realpath 越出绑定目录：${p.raw}`,
+        subject: p.raw,
+      };
+    case 'symlink_escape':
+      return {
+        kind: 'outside_workspace',
+        severity: 'critical',
+        detail: `符号链接逃逸：${p.raw}`,
+        subject: p.raw,
+      };
+    case 'system_protected':
+      if (binder.contains(p.absolute) && !HARD_SECRET_PATH.test(normalizePath(p.absolute))) {
+        return null;
+      }
+      return {
+        kind: 'secret_access',
+        severity: 'critical',
+        detail: `写入系统保护目录：${p.raw}`,
+        subject: p.raw,
+      };
+    case 'invalid_name':
+      return {
+        kind: 'outside_workspace',
+        severity: 'elevated',
+        detail: `Windows 保留名 / 非法字符：${p.raw}`,
+        subject: p.raw,
+      };
+    case 'nonexistent':
+      return null;
+  }
+}
+
+function secretAccessFinding(p: PlannedPath, binder: WorkspaceBinder): SensitiveFinding | null {
+  const abs = normalizePath(p.absolute);
+  const hard = HARD_SECRET_PATH.test(abs);
+  const configOutside = CONFIG_SECRET_PATH.test(abs) && !binder.contains(p.absolute);
+  if (!hard && !configOutside) return null;
+  return {
+    kind: 'secret_access',
+    severity: 'critical',
+    detail: `访问敏感凭据目录：${p.raw}`,
+    subject: p.raw,
+  };
+}
+
+function intentLabel(intent: PlannedPath['intent']): string {
+  if (intent === 'write') return '写入';
+  if (intent === 'delete') return '删除';
+  return '读取';
 }
 
 /**

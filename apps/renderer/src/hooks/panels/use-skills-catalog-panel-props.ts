@@ -14,18 +14,18 @@ import { useSyncExternalStore } from 'react';
 import type { SkillsOriginFilter } from '../../app/skills-catalog.tsx';
 import type { AppProps } from '../../main.tsx';
 import { useSkillsStoreHandle } from '../../store/use-skills-store.tsx';
-import { useAppContext } from '../context.tsx';
 import { selectSkills } from '../selectors.ts';
 
 export function useSkillsCatalogPanelProps(props: AppProps) {
-  const ctx = useAppContext();
   const store = useSkillsStoreHandle();
   const state = useSyncExternalStore(
     (cb) => (store ? store.subscribe(cb) : () => undefined),
     () => (store ? store.getState() : null),
     () => (store ? store.getState() : null),
   );
-  const { data, busy, error, actions } = selectSkills(ctx ?? props, state);
+  // 数据走 store 投影；动作必须取当前 AppProps（AppProvider seed 是 EMPTY_PROPS，
+  // 从 ctx 取会一直是 noop → 面板按钮点了没反应）。
+  const { data, busy, error, actions } = selectSkills(props, state);
   return {
     visible: props.onActivateSkill !== undefined,
     originFilter: data.originFilter,
@@ -37,5 +37,6 @@ export function useSkillsCatalogPanelProps(props: AppProps) {
     onChangeOriginFilter: (next: SkillsOriginFilter) => actions.onChangeOriginFilter?.(next),
     onActivate: (name: string) => actions.onActivate?.(name),
     onDeactivate: (name: string) => actions.onDeactivate?.(name),
+    ...(props.onReloadSkills ? { onReload: () => props.onReloadSkills?.() } : {}),
   };
 }

@@ -16,6 +16,7 @@ import {
   codeintelReferencesTool,
   codeintelSymbolsTool,
 } from './codeintel-tools.ts';
+import { createSkillTool } from './create-skill-tool.ts';
 import {
   artifactListTool,
   artifactReadTool,
@@ -38,6 +39,7 @@ import {
   scratchpadWriteTool,
   todoWriteTool,
 } from './shell-tools.ts';
+import { skillTool } from './skill-tools.ts';
 import {
   terminalCreateTool,
   terminalKillTool,
@@ -112,6 +114,10 @@ const _terminalReadTool = withRun(terminalReadTool);
 const _terminalStatusTool = withRun(terminalStatusTool);
 const _terminalKillTool = withRun(terminalKillTool);
 const _retrievalSearchTool = withRun(retrievalSearchTool);
+// DeepSeek Harness 式 Skills：模型按需加载 skill 正文
+const _skillTool = withRun(skillTool);
+// 按 DSH 规范创建可复用技能（frontmatter + 正文 + 资源）
+const _createSkillTool = withRun(createSkillTool);
 
 // Memory & checkpoint 工具集本身已定义为 Tool 类型，但其内部对象不显式带 run。
 //   我们改写 ALL_MEMORY_TOOLS / ALL_CHECKPOINT_TOOLS 为包过 run 的版本。
@@ -131,6 +137,7 @@ export {
   _codeintelImpactTool as codeintelImpactTool,
   _codeintelReferencesTool as codeintelReferencesTool,
   _codeintelSymbolsTool as codeintelSymbolsTool,
+  _createSkillTool as createSkillTool,
   _editFileTool as editFileTool,
   _fileInfoTool as fileInfoTool,
   _finishRunTool as finishRunTool,
@@ -143,6 +150,7 @@ export {
   _runCommandTool as runCommandTool,
   _scratchpadWriteTool as scratchpadWriteTool,
   _searchReplaceTool as searchReplaceTool,
+  _skillTool as skillTool,
   _terminalCreateTool as terminalCreateTool,
   _terminalKillTool as terminalKillTool,
   _terminalReadTool as terminalReadTool,
@@ -190,5 +198,13 @@ export const ALL_M3_TOOLS: readonly Tool[] = [..._ALL_MEMORY_TOOLS, _retrievalSe
 // M5-04 checkpoint_* 工具集
 export const ALL_M5_TOOLS: readonly Tool[] = [..._ALL_CHECKPOINT_TOOLS];
 
-// 全部 builtin 工具 = M1 + M2 + M3 + M5 工具集合
-export const ALL_TOOLS: readonly Tool[] = [...ALL_M1_TOOLS, ...ALL_M3_TOOLS, ...ALL_M5_TOOLS];
+// DeepSeek Harness 式 Skills 工具（list / load / create）
+export const ALL_SKILL_TOOLS: readonly Tool[] = [_skillTool, _createSkillTool];
+
+// 全部 builtin 工具 = M1 + M2 + M3 + M5 + Skills 工具集合
+export const ALL_TOOLS: readonly Tool[] = [
+  ...ALL_M1_TOOLS,
+  ...ALL_M3_TOOLS,
+  ...ALL_M5_TOOLS,
+  ...ALL_SKILL_TOOLS,
+];

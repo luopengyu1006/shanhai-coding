@@ -21,7 +21,13 @@ export interface SkillCatalogView {
   origin: SkillOrigin;
   displayName: string;
   description: string;
+  whenToUse?: string;
   whenNotToUse?: string;
+  /** DSH disable-model-invocation：仅用户手动触发 */
+  disableModelInvocation?: boolean;
+  /** DSH user-invocable：false → 不可手动触发 */
+  userInvocable?: boolean;
+  resourceCount?: number;
   triggers: readonly string[];
   activated: boolean;
   source: string;
@@ -34,7 +40,12 @@ export interface SkillActivatedView {
   instructions: string;
   triggers: readonly string[];
   allowedTools?: readonly string[];
+  whenToUse?: string;
   whenNotToUse?: string;
+  disableModelInvocation?: boolean;
+  userInvocable?: boolean;
+  directory?: string;
+  resources?: readonly string[];
   source: string;
 }
 
@@ -134,9 +145,39 @@ export function SkillRow({ skill, busy, onActivate, onDeactivate }: SkillRowProp
         <span className="skill-catalog-display" data-testid="skill-catalog-display">
           {skill.displayName}
         </span>
+        <span
+          className="skill-catalog-status"
+          data-testid="skill-catalog-status"
+          data-status={skill.activated ? 'active' : 'inactive'}
+        >
+          {skill.activated ? '已激活' : '未激活'}
+        </span>
         <span className="skill-catalog-description" data-testid="skill-catalog-description">
           {skill.description}
         </span>
+        {skill.disableModelInvocation ? (
+          <span
+            className="skill-catalog-badge"
+            data-testid="skill-catalog-model-disabled"
+            title="disable-model-invocation: 模型不能主动加载，只能手动 /<name> 触发"
+          >
+            仅手动
+          </span>
+        ) : null}
+        {skill.userInvocable === false ? (
+          <span
+            className="skill-catalog-badge"
+            data-testid="skill-catalog-user-disabled"
+            title="user-invocable: false — 不可手动触发"
+          >
+            不可手动
+          </span>
+        ) : null}
+        {skill.resourceCount !== undefined && skill.resourceCount > 0 ? (
+          <span className="skill-catalog-badge" data-testid="skill-catalog-resources">
+            资源 {skill.resourceCount}
+          </span>
+        ) : null}
         <span className="skill-catalog-triggers" data-testid="skill-catalog-triggers">
           triggers: {formatTriggers(skill.triggers)}
         </span>
@@ -145,13 +186,6 @@ export function SkillRow({ skill, busy, onActivate, onDeactivate }: SkillRowProp
             whenNotToUse: {skill.whenNotToUse}
           </span>
         ) : null}
-        <span
-          className="skill-catalog-status"
-          data-testid="skill-catalog-status"
-          data-status={skill.activated ? 'active' : 'inactive'}
-        >
-          {skill.activated ? '已激活' : '未激活'}
-        </span>
       </div>
       {skill.activated ? (
         <button
@@ -189,7 +223,7 @@ export interface SkillsCatalogEmptyProps {
 export function SkillsCatalogEmpty({ origin }: SkillsCatalogEmptyProps): ReactNode {
   const message =
     origin === 'all'
-      ? '暂无 skill——把 SKILL.md 放到 <dataDir>/skills/{builtin,user} 或 <workspaceRoot>/.shanhai/skills/ 后重启'
+      ? '暂无 skill——把 <name>/SKILL.md 或 <name>.md 放到 <dataDir>/skills/{builtin,user}、~/.dsh/skills/、~/.agents/skills/ 或 <workspaceRoot>/{.dsh,.agents,.shanhai}/skills/ 后重启'
       : `当前 origin=${origin} 下无 skill`;
   return (
     <div className="skill-catalog-empty" data-testid="skill-catalog-empty">
@@ -211,6 +245,8 @@ export interface SkillsCatalogPanelProps {
   error: string | null;
   onActivate(name: string): void;
   onDeactivate(name: string): void;
+  /** DeepSeek Harness 语义：手动重新扫描技能目录（热更新兜底） */
+  onReload?(): void;
 }
 
 export function SkillsCatalogPanel(props: SkillsCatalogPanelProps): ReactNode {
@@ -234,7 +270,19 @@ export function SkillsCatalogPanel(props: SkillsCatalogPanelProps): ReactNode {
       aria-label="Skills 目录"
     >
       <header className="skills-catalog-header">
-        <h2 className="skills-catalog-title">Skills 目录</h2>
+        <span className="skills-catalog-title">Skills 目录</span>
+        {props.onReload ? (
+          <button
+            type="button"
+            className="skills-catalog-reload"
+            data-testid="skills-catalog-reload"
+            disabled={props.busy}
+            onClick={() => props.onReload?.()}
+            title="重新扫描技能目录（文件改动也会自动热更新）"
+          >
+            重新扫描
+          </button>
+        ) : null}
         <div className="skills-catalog-stats" data-testid="skills-catalog-stats">
           共 {props.totalCount} 个 · 已激活 {props.activatedCount}
         </div>

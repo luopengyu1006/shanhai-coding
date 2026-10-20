@@ -278,6 +278,55 @@ export interface MemoryServiceHandle {
   reflect?(candidates: MemoryWriteInput[], scope: MemoryScope): Promise<MemoryEntry[]>;
 }
 
+// ─── Skills 服务（模型可调用的 skill 工具数据源）──────────────
+/** 注入 system prompt 的轻量 skill 目录条目（不含正文）。 */
+export interface SkillCatalogEntry {
+  name: string;
+  displayName: string;
+  description: string;
+  whenToUse?: string;
+  whenNotToUse?: string;
+  /** true → 模型不可主动加载（DSH disable-model-invocation） */
+  disableModelInvocation?: boolean;
+  /** false → 用户不可手动触发（DSH user-invocable: false） */
+  userInvocable?: boolean;
+}
+
+/** skill 工具 load 返回的完整内容。 */
+export interface SkillLoadResult {
+  name: string;
+  displayName: string;
+  description: string;
+  instructions: string;
+  triggers?: readonly string[];
+  allowedTools?: readonly string[];
+  whenToUse?: string;
+  whenNotToUse?: string;
+  disableModelInvocation?: boolean;
+  userInvocable?: boolean;
+  /** 技能所在目录（目录式布局；模型可据此 read_file 资源） */
+  directory?: string;
+  /** 技能目录下的资源文件（相对目录，最多 50 个） */
+  resources?: readonly string[];
+  source: string;
+}
+
+/**
+ * Skills 服务窄接口（contracts 层 duck-type）。
+ *   runtime（desktop / cli）把 SkillsLoaderRuntime 挂到 ctx.services.skills；
+ *   工具侧只依赖此接口，不 import @shanhai/plugins。
+ */
+export interface SkillServiceHandle {
+  list(): readonly SkillCatalogEntry[];
+  load(name: string): SkillLoadResult | null;
+  /** 可选：把 skill 标记为已激活（slash / skill 工具可触发），返加载结果。 */
+  activate?(name: string): SkillLoadResult | null;
+  /** 可选：重新扫描磁盘（create_skill 写盘后立即生效）。 */
+  reload?(): Promise<readonly unknown[]> | readonly unknown[];
+  /** 可选：项目级技能根目录（通常是 <workspace>/.dsh/skills），create_skill 用它落盘。 */
+  projectSkillsDir?(): string | null;
+}
+
 export interface ToolServices {
   // A-3 / ADR-0024：guard / shadowGit / snapshot 等面已挂上 runtime bootstrap 装配，
   //   当前无 builtin 工具直接消费；保持未知以避免误导（Phase 2 后续卡按需收紧）。
@@ -298,6 +347,8 @@ export interface ToolServices {
   //   写入（S scratchpad + T todo）；runtime 把 @shanhai/kernel 的 WorkingMemoryService 包成该接口挂上。
   //   缺失时工具按 §0.4 显式抛错（与 A-2 接真后的「working 注入」语义一致）。
   working?: WorkingMemoryServiceHandle;
+  // Skills：runtime 装配 SkillsLoaderRuntime 后挂上；未装配时 skill 工具按 §0.4 显式报错。
+  skills?: SkillServiceHandle;
   shadowGit: unknown;
   snapshot: unknown;
   // shell / browser / config / metrics 暂留 unknown——备实现尚未落地（M4-12 / M5-08 / ...）；

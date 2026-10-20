@@ -20,6 +20,7 @@ import type {
   SlashCommandHandler,
   SlashCommandHandlerResult,
 } from '@shanhai/contracts';
+import type { SkillsLoaderRuntime } from './skills-loader-runtime.ts';
 
 export type { BuiltinSlashAction, SlashCommand, SlashCommandHandler, SlashCommandHandlerResult };
 
@@ -80,6 +81,8 @@ export interface BuiltinSlashCommandDeps {
   currentSessionId: SessionId | null;
   /** ISO 时间戳生成器（注入便于测试） */
   now?: () => IsoTimestamp;
+  /** DeepSeek Harness 式 Skills：/skill <name> 显式加载 */
+  skillsLoader?: SkillsLoaderRuntime | null;
 }
 
 // ─── handler 工厂：16 个 builtin 一对一 ─────────────────────────────────
@@ -286,15 +289,25 @@ export function createBuiltinSlashCommandHandlers(
       };
     },
 
-    // §14.6: 15) /skill <name> — 显式激活一个 skill
-    //   v1 路径：renderer 走 shanhai.skills.activate IPC（v1.58 已就位）
-    //   CLI stub：调用方通过 SkillsLoaderRuntime.activate(name) 触发
+    // §14.6: 15) /skill <name> — 显式加载并激活一个 skill
+    //   DeepSeek Harness 式：返回完整正文，caller（CLI / UI）可直接消费。
     skill: async (_cmd: SlashCommand, args: readonly string[]) => {
       const name = args[0];
-      if (!name) return { text: 'usage: /skill <name>' };
-      return {
-        text: `skill: ${name}（renderer 走 shanhai.skills.activate；CLI 走 SkillsLoaderRuntime.activate 由 caller 实现）`,
-      };
+      if (!name) {
+        const names =
+          deps.skillsLoader
+            ?.list()
+            .filter((s) => s.userInvocable !== false)
+            .map((s) => s.name) ?? [];
+        return {
+          text:
+            names.length > 0
+              ? `usage: /skill <name>\n可用 skills: ${names.join(', ')}`
+              : 'usage: /skill <name>',
+        };
+      }
+      if (!deps.skillsLoader) return { text: 'skills loader 未装配（§0.4）' };
+      return loadSkillForSlash(deps.skillsLoader, name);
     },
 
     // §14.6: 16) /help — 列出所有斜杠命令
@@ -337,10 +350,46 @@ export function createBuiltinSlashCommandHandlers(
 //     const r = await reg.invoke('/budget');
 
 import { SlashCommandRegistry } from './skills-loader.ts';
-import type { SkillsLoaderRuntime } from './skills-loader-runtime.ts';
 
-export interface BuiltinSlashCommandRegistryDeps extends BuiltinSlashCommandDeps {
-  skillsLoader?: SkillsLoaderRuntime | null;
+export type BuiltinSlashCommandRegistryDeps = BuiltinSlashCommandDeps;
+
+/**
+ * DeepSeek Harness 式 `/skill-name`：加载 skill 正文并标记激活。
+ *   返回完整 instructions，caller 可直接展示 / 注入。
+ */
+export function loadSkillForSlash(
+  loader: SkillsLoaderRuntime,
+  name: string,
+): SlashCommandHandlerResult {
+  const target = loader.load(name);
+  // DSH user-invocable: false → 不允许用户手动触发
+  if (target !== null && target.userInvocable === false) {
+    return {
+      text: `skill "${name}" 未开放用户调用（user-invocable: false）`,
+    };
+  }
+  const skill = loader.activate(name);
+  if (!skill) {
+    const names = loader
+      .list()
+      .filter((s) => s.userInvocable !== false)
+      .map((s) => s.name);
+    return {
+      text:
+        names.length > 0
+          ? `未找到 skill: ${name}\n可用 skills: ${names.join(', ')}`
+          : `未找到 skill: ${name}（当前没有可用 skill）`,
+    };
+  }
+  return {
+    text: [
+      `# Skill: ${skill.name} (${skill.displayName})`,
+      skill.description,
+      '',
+      skill.instructions.trim(),
+    ].join('\n'),
+    refresh: 'session',
+  };
 }
 
 export function createBuiltinSlashCommandRegistry(
@@ -348,8 +397,15 @@ export function createBuiltinSlashCommandRegistry(
 ): SlashCommandRegistry {
   const builtinHandlers = createBuiltinSlashCommandHandlers(deps);
   const skillCommands = deps.skillsLoader?.buildSkillSlashCommands() ?? [];
+  const loader = deps.skillsLoader;
   return new SlashCommandRegistry({
     handlers: builtinHandlers,
     ...(skillCommands.length > 0 ? { extras: skillCommands } : {}),
+    ...(loader
+      ? {
+          skillHandler: async (cmd: SlashCommand) =>
+            loadSkillForSlash(loader, cmd.skillName ?? cmd.name),
+        }
+      : {}),
   });
 }

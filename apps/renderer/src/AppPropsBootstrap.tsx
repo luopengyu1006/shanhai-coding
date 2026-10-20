@@ -26,6 +26,7 @@
 import type {
   AgentEvent,
   RunId,
+  SkillsCatalogResult,
   TurnCheckpointView,
   WorkspaceListResult,
 } from '@shanhai/contracts';
@@ -38,6 +39,7 @@ import {
   useState,
   useSyncExternalStore,
 } from 'react';
+import type { SkillsOriginFilter } from './app/skills-catalog.tsx';
 import { useShanhaiActions } from './hooks/useShanhaiActions.ts';
 import type { ShanhaiApi } from './ipc/bridge.ts';
 import { App, type AppProps } from './main.tsx';
@@ -52,6 +54,7 @@ import {
   useSessionDashboardStoreHandle,
 } from './store/use-session-dashboard-store.tsx';
 import { useSessionStoreHandle } from './store/use-session-store.tsx';
+import { useSkillsDispatch, useSkillsStoreHandle } from './store/use-skills-store.tsx';
 
 export interface AppPropsBootstrapProps {
   api: ShanhaiApi | null;
@@ -68,6 +71,9 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
   // §C-rightpane-session-agg：右栏「本会话」视图 store + dispatch
   const sessionDashboardStore = useSessionDashboardStoreHandle();
   const sessionDashboardDispatch = useSessionDashboardDispatch();
+  // DeepSeek Harness 式 Skills：目录拉取 + 激活 / 反激活（shanhai.skills.* 3 通道）
+  const skillsStore = useSkillsStoreHandle();
+  const skillsDispatch = useSkillsDispatch();
   // §19 M5+ / v1.92+ Models-rescue：当前 chat 头部 ModelSwitcher 选中的 modelId。
   //   - 由 ZhCenterColumn → ModelSwitcher.onChanged 回调写入
   //   - 透传给 useShanhaiActions → ensureActiveSession 在 session.create 时把 modelId
@@ -171,6 +177,121 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
   useEffect(() => {
     void loadWorkspace();
   }, [loadWorkspace]);
+
+  /**
+   * DeepSeek Harness 式 Skills：
+   *   - mount 时拉 catalog（之前面板永远空、按钮 noop）
+   *   - 激活 / 反激活走 IPC 并同步 store
+   *   store 缺位（单测直渲 App）→ 全部短路，不发 IPC。
+   */
+  const refreshSkills = useCallback(async (): Promise<void> => {
+    if (!api || !skillsStore) return;
+    skillsDispatch({ type: 'setBusy', busy: true });
+    try {
+      const env = await api.invoke('shanhai.skills.catalog', {}, cryptoRid());
+      if (!env.ok || !env.result) {
+        skillsDispatch({
+          type: 'setError',
+          error: env.error?.userMessage ?? 'skills.catalog 失败',
+        });
+        return;
+      }
+      const result = env.result as SkillsCatalogResult;
+      skillsDispatch({ type: 'catalog/set', skills: result.skills });
+      skillsDispatch({ type: 'setError', error: null });
+    } catch (e) {
+      skillsDispatch({ type: 'setError', error: (e as Error).message });
+    } finally {
+      skillsDispatch({ type: 'setBusy', busy: false });
+    }
+  }, [api, skillsStore, skillsDispatch]);
+
+  useEffect(() => {
+    void refreshSkills();
+  }, [refreshSkills]);
+
+  const onActivateSkill = useCallback(
+    (name: string): void => {
+      if (!api || !skillsStore) return;
+      void (async () => {
+        skillsDispatch({ type: 'setBusy', busy: true });
+        try {
+          const env = await api.invoke('shanhai.skills.activate', { name }, cryptoRid());
+          if (env.ok) {
+            skillsDispatch({ type: 'setActivated', name, activated: true });
+            skillsDispatch({ type: 'setError', error: null });
+          } else {
+            skillsDispatch({
+              type: 'setError',
+              error: env.error?.userMessage ?? `激活 skill 失败: ${name}`,
+            });
+          }
+        } catch (e) {
+          skillsDispatch({ type: 'setError', error: (e as Error).message });
+        } finally {
+          skillsDispatch({ type: 'setBusy', busy: false });
+        }
+      })();
+    },
+    [api, skillsStore, skillsDispatch],
+  );
+
+  const onDeactivateSkill = useCallback(
+    (name: string): void => {
+      if (!api || !skillsStore) return;
+      void (async () => {
+        skillsDispatch({ type: 'setBusy', busy: true });
+        try {
+          const env = await api.invoke('shanhai.skills.deactivate', { name }, cryptoRid());
+          if (env.ok) {
+            skillsDispatch({ type: 'setActivated', name, activated: false });
+            skillsDispatch({ type: 'setError', error: null });
+          } else {
+            skillsDispatch({
+              type: 'setError',
+              error: env.error?.userMessage ?? `取消激活 skill 失败: ${name}`,
+            });
+          }
+        } catch (e) {
+          skillsDispatch({ type: 'setError', error: (e as Error).message });
+        } finally {
+          skillsDispatch({ type: 'setBusy', busy: false });
+        }
+      })();
+    },
+    [api, skillsStore, skillsDispatch],
+  );
+
+  const onChangeSkillsOriginFilter = useCallback(
+    (filter: SkillsOriginFilter): void => {
+      skillsDispatch({ type: 'setOriginFilter', filter });
+    },
+    [skillsDispatch],
+  );
+
+  const onReloadSkills = useCallback((): void => {
+    if (!api || !skillsStore) return;
+    void (async () => {
+      skillsDispatch({ type: 'setBusy', busy: true });
+      try {
+        const env = await api.invoke('shanhai.skills.reload', {}, cryptoRid());
+        if (!env.ok || !env.result) {
+          skillsDispatch({
+            type: 'setError',
+            error: env.error?.userMessage ?? 'skills.reload 失败',
+          });
+          return;
+        }
+        const result = env.result as SkillsCatalogResult;
+        skillsDispatch({ type: 'catalog/set', skills: result.skills });
+        skillsDispatch({ type: 'setError', error: null });
+      } catch (e) {
+        skillsDispatch({ type: 'setError', error: (e as Error).message });
+      } finally {
+        skillsDispatch({ type: 'setBusy', busy: false });
+      }
+    })();
+  }, [api, skillsStore, skillsDispatch]);
 
   /**
    * 工作区入口闸门：locked 时仅 noop（不发 IPC、不写 store），
@@ -341,6 +462,13 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
   // §force 选项：
   //   - event 触发（run.completed / message.completed）通常想保证 dispatch
   //   - 但 fingerprint 比较贵的话用 force=false 一致更省心（reducer 有 1s throttle 兜底）
+  // §C-rightpane-context-correct：run.completed 后要按 SQLite 真值重新 hydrate
+  //   （与左侧会话加载走同一条路径）。loadSessionDashboard 在下方定义，
+  //   事件订阅 effect 通过 ref 访问，避免声明顺序依赖。
+  const loadSessionDashboardRef = useRef<
+    ((sessionId: string, opts?: { force?: boolean }) => Promise<void>) | null
+  >(null);
+
   const synthFingerprintRef = useRef<Map<string, string>>(new Map());
   const emitSyntheticBudgetUpdate = useCallback(
     (sessionId: string, runId: RunId, opts: { force?: boolean } = {}): boolean => {
@@ -454,8 +582,12 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
         //   - 增量 dispatch（不重拉 SQLite，避免 IPC 风暴）
         //   - 与 1.5s debounce 的 fetchDashboardV2 refresh 并存：
         //     增量负责"即时"，debounce refresh 负责"全局面板"
-        // §C-rightpane-context-correct：同时把 ev.usage.promptTokens 作为 lastPromptTokens
-        //   单值覆盖（不是 delta）—— 让右栏上下文条立即反映最新一次的实际投递大小
+        // §C-rightpane-context-correct：ev.usage.promptTokens 是「本 run 内所有 LLM 轮次
+        //   之和」（orchestrator 跨轮累加），不是「最近一次 LLM 调用的 prompt 长度」。
+        //   用它覆盖 lastPromptTokens 会与点击左侧会话后读取的值（usage_record 最后一条
+        //   的 prompt_tokens）不一致 —— 多轮工具调用时实时值明显偏大。
+        //   因此这里不再用事件值覆盖 lastPromptTokens，改为 run 结束后强制重新 hydrate，
+        //   与「点击会话加载」共用同一条 SQLite 真值路径（同时刷新 windowTokens）。
         if (ev.kind === 'run.completed') {
           const u = (
             ev as {
@@ -478,16 +610,15 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
                 completionTokens: u.completionTokens ?? 0,
                 cachedTokens: u.cachedTokens ?? 0,
                 costUsd: u.costUsd ?? 0,
-                // §C-rightpane-context-correct：覆盖（不是加）
-                //   - u.promptTokens 可能是 undefined（ev.usage 不带 promptTokens）
-                //   - 此时 reducer 会保留上一次 lastPromptTokens（不更新）
-                ...(u.promptTokens !== undefined ? { lastPromptTokens: u.promptTokens } : {}),
                 ...(u.providerId && u.modelId
                   ? { providerId: u.providerId, modelId: u.modelId }
                   : {}),
               },
             });
           }
+          // run 已结束，本条 run 的 usage_record 已落库 → 重拉真值，
+          //   保证右栏上下文值与点击左侧会话加载后完全一致。
+          void loadSessionDashboardRef.current?.(env.sessionId, { force: true });
         }
       } catch (e) {
         // eslint-disable-next-line no-console
@@ -785,6 +916,11 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
     [api, sessionDashboardStore, sessionDashboardDispatch, resolveWindowTokens],
   );
 
+  // §C-rightpane-context-correct：把最新 loadSessionDashboard 暴露给上方事件订阅 effect
+  useEffect(() => {
+    loadSessionDashboardRef.current = loadSessionDashboard;
+  }, [loadSessionDashboard]);
+
   const state = useSyncExternalStore(
     (cb) => store?.subscribe(cb) ?? (() => undefined),
     () => (store ? store.getState() : null),
@@ -1066,6 +1202,11 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
       // 人工审核：store 的 pendingPermission 投影 + 决策回传 IPC
       pendingPermission: projectPendingPermission(state.pendingPermission),
       onDecidePermission,
+      // DeepSeek Harness 式 Skills：catalog 在 skills store，动作走 IPC
+      onChangeSkillsOriginFilter,
+      onActivateSkill,
+      onDeactivateSkill,
+      onReloadSkills,
       // 一键回退（仅当前会话）
       checkpoints,
       checkpointsLoading,
@@ -1100,6 +1241,10 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
     onCreateSession,
     onWorkspaceLockedHint,
     onDecidePermission,
+    onChangeSkillsOriginFilter,
+    onActivateSkill,
+    onDeactivateSkill,
+    onReloadSkills,
     // §Models-rescue：onModelChanged 引用稳定（useCallback []），可放可不放；
     //   显式列入更稳妥。
     onModelChanged,

@@ -266,6 +266,235 @@
 }
 
 /* ============================================================================
+ * SkillsCatalogPanel（技能目录）
+ *   DeepSeek Harness 语义：目录 + 过滤 + 激活状态 + 资源徽标
+ * ========================================================================== */
+
+.skills-catalog-header {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding-bottom: 2px;
+}
+
+.skills-catalog-title {
+  font-family: var(--zh-font-serif);
+  font-size: 13px;
+  color: var(--zh-ink);
+  letter-spacing: 0.14em;
+}
+
+.skills-catalog-reload {
+  font-family: var(--zh-font-serif);
+  font-size: 11px;
+  letter-spacing: 0.1em;
+  padding: 3px 10px;
+  background: var(--zh-bg-elevated);
+  border: 1px solid var(--zh-ink-dim);
+  border-radius: var(--zh-r-1);
+}
+
+.skills-catalog-reload:hover:not(:disabled) {
+  border-color: var(--zh-bronze);
+  color: var(--zh-bronze-strong);
+}
+
+.skills-catalog-stats {
+  margin-left: auto;
+  font-family: var(--zh-font-mono);
+  font-size: 10px;
+  color: var(--zh-ink-mute);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.04em;
+}
+
+.skills-catalog-filter {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.skills-catalog-filter-tab {
+  padding: 3px 9px;
+  font-family: var(--zh-font-serif);
+  font-size: 11px;
+  letter-spacing: 0.08em;
+  color: var(--zh-ink-soft);
+  background: transparent;
+  border: 1px solid var(--zh-ink-dim);
+  border-radius: 999px;
+}
+
+.skills-catalog-filter-tab .count {
+  font-family: var(--zh-font-mono);
+  font-size: 10px;
+  color: var(--zh-ink-mute);
+  font-variant-numeric: tabular-nums;
+}
+
+.skills-catalog-filter-tab:hover:not(.active) {
+  border-color: var(--zh-ink-mute);
+  color: var(--zh-ink);
+}
+
+.skills-catalog-filter-tab.active {
+  background: var(--zh-vermilion-soft);
+  border-color: rgba(226, 59, 43, 0.36);
+  color: var(--zh-vermilion-strong);
+}
+
+.skills-catalog-filter-tab.active .count {
+  color: var(--zh-vermilion-strong);
+}
+
+.skills-catalog-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.skill-catalog-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 12px;
+  background: var(--zh-bg-elevated);
+  border: 1px solid var(--zh-ink-dim);
+  border-left: 2px solid var(--zh-ink-faint);
+  border-radius: var(--zh-r-2);
+  animation: zh-row-in 280ms var(--zh-ease) both;
+  transition:
+    border-color var(--zh-motion-fast) var(--zh-ease),
+    background var(--zh-motion-fast) var(--zh-ease);
+}
+
+.skill-catalog-row:hover {
+  border-color: var(--zh-ink-mute);
+  background: var(--zh-bg-raised);
+}
+
+.skill-catalog-row[data-activated="true"] {
+  border-left-color: var(--zh-jade);
+  background: linear-gradient(90deg, var(--zh-jade-soft), transparent 55%), var(--zh-bg-elevated);
+}
+
+.skill-catalog-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  min-width: 0;
+  flex: 1;
+}
+
+.skill-catalog-origin {
+  font-family: var(--zh-font-serif);
+  font-size: 10px;
+  letter-spacing: 0.16em;
+  padding: 1px 6px;
+  color: var(--zh-bronze-strong);
+  background: var(--zh-bronze-soft);
+  border: 1px solid rgba(176, 138, 85, 0.36);
+  border-radius: 3px;
+}
+
+.skill-catalog-name {
+  font-family: var(--zh-font-mono);
+  font-size: 12px;
+  color: var(--zh-vermilion-strong);
+  letter-spacing: 0.02em;
+}
+
+.skill-catalog-display {
+  font-family: var(--zh-font-serif);
+  font-size: 12px;
+  color: var(--zh-ink);
+  letter-spacing: 0.04em;
+}
+
+.skill-catalog-description {
+  flex-basis: 100%;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--zh-ink-soft);
+}
+
+.skill-catalog-triggers,
+.skill-catalog-when-not {
+  flex-basis: 100%;
+  font-family: var(--zh-font-mono);
+  font-size: 10px;
+  color: var(--zh-ink-mute);
+  letter-spacing: 0.02em;
+}
+
+.skill-catalog-badge {
+  font-family: var(--zh-font-serif);
+  font-size: 10px;
+  letter-spacing: 0.12em;
+  padding: 1px 6px;
+  border-radius: 3px;
+  color: var(--zh-bronze-strong);
+  background: var(--zh-bronze-soft);
+  border: 1px solid rgba(176, 138, 85, 0.36);
+}
+
+.skill-catalog-status {
+  margin-left: auto;
+  font-family: var(--zh-font-serif);
+  font-size: 10px;
+  letter-spacing: 0.14em;
+  padding: 1px 8px;
+  border-radius: 999px;
+  color: var(--zh-ink-mute);
+  border: 1px solid var(--zh-ink-dim);
+}
+
+.skill-catalog-row[data-activated="true"] .skill-catalog-status {
+  color: var(--zh-jade-strong);
+  border-color: rgba(95, 164, 156, 0.45);
+  background: var(--zh-jade-soft);
+}
+
+.skill-catalog-action {
+  flex: none;
+  font-family: var(--zh-font-serif);
+  font-size: 11px;
+  letter-spacing: 0.1em;
+  padding: 4px 12px;
+}
+
+.skill-catalog-row[data-activated="true"] .skill-catalog-action {
+  color: var(--zh-ink-soft);
+}
+
+.skills-catalog-error {
+  padding: 8px 10px;
+  font-family: var(--zh-font-mono);
+  font-size: 11px;
+  color: var(--zh-err);
+  background: rgba(229, 122, 107, 0.08);
+  border: 1px solid rgba(229, 122, 107, 0.32);
+  border-radius: var(--zh-r-1);
+  word-break: break-word;
+}
+
+.skill-catalog-empty {
+  padding: 28px 12px;
+  text-align: center;
+  font-family: var(--zh-font-serif);
+  font-size: 11px;
+  line-height: 1.7;
+  letter-spacing: 0.06em;
+  color: var(--zh-ink-mute);
+  border: 1px dashed var(--zh-ink-dim);
+  border-radius: var(--zh-r-2);
+}
+
+/* ============================================================================
  * SessionHistoryPanel（历史会话）
  * ========================================================================== */
 
@@ -1585,8 +1814,8 @@
   gap: 8px;
   padding: 6px 12px 6px 14px; /* 多给左侧 2px 让位给朱砂条 */
   box-sizing: border-box;
-  min-width: 0;     /* flex item 必须 0，ellipsis 才生效 */
-  max-width: 100%;  /* 不超过父容器 */
+  min-width: 0; /* flex item 必须 0，ellipsis 才生效 */
+  max-width: 100%; /* 不超过父容器 */
   background: transparent;
   color: var(--zh-ink);
   border: none;

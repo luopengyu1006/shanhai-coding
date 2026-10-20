@@ -12,9 +12,15 @@ import type {
 import { canonicalStringify } from '@shanhai/contracts';
 import { sha256Hex } from '@shanhai/contracts/utils/sha256';
 import { type CacheStats, DecisionCache, makeDecisionKey } from './decision-cache.ts';
+import {
+  buildExecutionPlan,
+  type ExecutionPlan,
+  planHasOnlyReadonlyCommands,
+  planOutsideWorkspace,
+} from './execution-plan.ts';
+import { PathGuard } from './path-guard.ts';
 import { normalizePath } from './paths.ts';
-import { isSafeReadonlyCommand } from './safe-command.ts';
-import { scanSensitiveOperations } from './sensitive-operation.ts';
+import { scanExecutionPlan } from './sensitive-operation.ts';
 import { canonicalizeWorkspaceRoot, WorkspaceBinder } from './workspace.ts';
 
 export { normalizePath } from './paths.ts';
@@ -50,6 +56,8 @@ export class Guard {
   private readonly binder: WorkspaceBinder;
   /** 按会话工作区根缓存 binder（多项目并行会话各用自己的边界判定） */
   private readonly binders = new Map<string, WorkspaceBinder>();
+  /** 按会话工作区根缓存 PathGuard（realpath / symlink / 系统目录检查） */
+  private readonly pathGuards = new Map<string, PathGuard>();
   private readonly cache: DecisionCache<AuthorizeOutcome> | null;
   private readonly rules = new Map<string, PermissionRule>();
   private yolo: GuardState['yolo'] = {
@@ -85,26 +93,32 @@ export class Guard {
     const cached = this.cache?.get(key);
     if (cached) return cached;
 
-    const findings = scanSensitiveOperations({
+    const plan = buildExecutionPlan({
       toolName: detail.toolName,
       tier: detail.tier,
       args: detail.args,
       binder,
     });
+    const findings = scanExecutionPlan({
+      plan,
+      binder,
+      pathGuard: this.pathGuardFor(binder.root, binder),
+    });
+    const enriched = withPlan(detail, plan);
     const critical = findings.filter((f) => f.severity === 'critical');
 
-    // 关键项（越界执行 / 提权 / 破坏性）不可被 YOLO、allow 规则或缓存豁免：
+    // 关键项（越界执行 / 提权 / 破坏性 / 凭据目录）不可被 YOLO、allow 规则或缓存豁免：
     //   每次都必须由人确认，因此不进缓存。
     if (critical.length > 0) {
       return {
         allowed: 'ask',
-        request: withFindings(detail, findings, true),
+        request: withFindings(enriched, findings, true),
         findings,
         requiresReview: true,
       };
     }
 
-    const outcome = this.decide(detail, findings, binder);
+    const outcome = this.decide(enriched, findings, binder, plan);
     if (outcome.allowed !== 'ask') this.cache?.set(key, outcome);
     return outcome;
   }
@@ -124,31 +138,44 @@ export class Guard {
     return binder;
   }
 
+  private pathGuardFor(root: string, binder: WorkspaceBinder): PathGuard {
+    const key = normalizePath(root);
+    const cached = this.pathGuards.get(key);
+    if (cached) return cached;
+    const guard = new PathGuard({
+      workspaceRoot: binder.root,
+      additionalRoots: this.additionalRoots,
+    });
+    this.pathGuards.set(key, guard);
+    return guard;
+  }
+
   private decide(
     detail: PermissionDetail,
     findings: SensitiveFinding[],
     binder: WorkspaceBinder,
+    plan: ExecutionPlan,
   ): AuthorizeOutcome {
-    const viaYolo = this.authorizeViaYolo(detail, binder);
+    const viaYolo = this.authorizeViaYolo(detail, binder, plan);
     if (viaYolo !== null) return viaYolo;
 
     const viaRule = this.authorizeViaRule(detail);
     if (viaRule !== null) return viaRule;
 
-    // 安全只读命令（ls / grep / git status / Get-ChildItem …）不需要人工确认：
-    //   execute 级工具里这类命令占日常调用的大多数，逐条弹窗会把 5 分钟超时变成
-    //   「几乎每次失败」。findings 非空（越界 / 破坏性）时绝不走这条捷径。
-    if (detail.tier === 'execute' && findings.length === 0) {
-      const command =
-        typeof detail.args?.['command'] === 'string'
-          ? (detail.args['command'] as string)
-          : detail.command;
-      if (command && isSafeReadonlyCommand(command)) {
-        return { allowed: true, via: 'readonly_command' };
-      }
+    // 只读命令：按执行计划判定（不再看命令前缀白名单）
+    if (
+      planHasOnlyReadonlyCommands(plan) &&
+      findings.length === 0 &&
+      !planOutsideWorkspace(plan, binder)
+    ) {
+      return { allowed: true, via: 'readonly_command' };
     }
 
-    if (detail.tier === 'read' && !this.isOutsideWorkspace(detail, binder)) {
+    if (
+      plan.effectiveTier === 'read' &&
+      findings.length === 0 &&
+      !planOutsideWorkspace(plan, binder)
+    ) {
       return { allowed: true, via: 'tier_readonly' };
     }
     return {
@@ -161,11 +188,13 @@ export class Guard {
   private authorizeViaYolo(
     detail: PermissionDetail,
     binder: WorkspaceBinder,
+    plan: ExecutionPlan,
   ): AuthorizeOutcome | null {
     // YOLO 只对「开启时所在的项目」有效：切到别的项目后必须重新授权
     if (!this.isYoloEnabled() || !this.yoloAppliesForWorkspace(binder.root)) return null;
-    if (detail.tier === 'destructive') return { allowed: 'ask', request: detail };
-    if (this.isOutsideWorkspace(detail, binder)) return { allowed: 'ask', request: detail };
+    // 破坏性语义（manifest 或命令语义）一律不走 YOLO
+    if (plan.effectiveTier === 'destructive') return { allowed: 'ask', request: detail };
+    if (planOutsideWorkspace(plan, binder)) return { allowed: 'ask', request: detail };
     return { allowed: true, via: 'yolo' };
   }
 
@@ -252,23 +281,6 @@ export class Guard {
     return canonicalizeWorkspaceRoot(this.yolo.workspaceRoot) === workspaceRoot;
   }
 
-  private isOutsideWorkspace(detail: PermissionDetail, binder: WorkspaceBinder): boolean {
-    const args = detail.args as
-      | { path?: string; cwd?: string; pathGlobs?: string[]; paths?: string[]; targets?: string[] }
-      | undefined;
-    const candidates = [
-      args?.path,
-      args?.cwd,
-      ...(args?.paths ?? []),
-      ...(args?.targets ?? []),
-      ...(args?.pathGlobs ?? []),
-    ].filter((s): s is string => typeof s === 'string' && s !== '');
-    if (candidates.length === 0) return false;
-    // 相对路径以工作区根为基准解析：`src/index.ts` 与 `<root>/src/index.ts`
-    //   必须得到同一结论，否则每次相对路径调用都会被误判越界。
-    return candidates.some((p) => !binder.contains(p));
-  }
-
   private matchesRule(r: PermissionRule, detail: PermissionDetail): boolean {
     return (
       this.matchesToolName(r, detail) &&
@@ -304,6 +316,22 @@ export class Guard {
     if (!path) return false;
     return globs.some((g) => picomatchLite(g, path));
   }
+}
+
+function withPlan(detail: PermissionDetail, plan: ExecutionPlan): PermissionDetail {
+  const risk = [...new Set(plan.commands.flatMap((c) => c.riskFlags))];
+  const first = plan.commands[0];
+  return {
+    ...detail,
+    explanation: `${plan.summary}（有效级别：${plan.effectiveTier}）`,
+    ...(first
+      ? {
+          command: first.raw,
+          commandTokens: first.raw.split(/\s+/).filter((t) => t !== ''),
+        }
+      : {}),
+    ...(risk.length > 0 ? { commandRisk: risk } : {}),
+  };
 }
 
 function withFindings(

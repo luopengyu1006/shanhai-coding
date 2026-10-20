@@ -73,6 +73,43 @@ describe('Guard 工作区绑定 + 敏感操作审核', () => {
     expect(out.allowed).toBe(true);
   });
 
+  it('YOLO 不再放行 git_branch delete（manifest=write，但命令语义是 destructive）', async () => {
+    const g = new Guard({ workspaceRoot: root });
+    await g.setYolo(true, { workspaceRoot: root, understoodRisks: ['data_loss'] });
+    const out = await g.authorize(
+      req('git_branch', 'write', { workspaceRoot: root, action: 'delete', name: 'main' }),
+    );
+    expect(out.allowed).toBe('ask');
+    if (out.allowed === 'ask') expect(out.requiresReview).toBe(true);
+  });
+
+  it('写入工作区内 .ssh → 凭据目录，必须人工审核', async () => {
+    const g = new Guard({ workspaceRoot: root });
+    const out = await g.authorize(
+      req('write_file', 'write', { path: join(root, '.ssh', 'config'), content: 'x' }),
+    );
+    expect(out.allowed).toBe('ask');
+    if (out.allowed === 'ask') {
+      expect(out.requiresReview).toBe(true);
+      expect(out.findings?.some((f) => f.kind === 'secret_access')).toBe(true);
+    }
+  });
+
+  it('run_command cwd 越界 → ask（cwd 也属于执行计划）', async () => {
+    const g = new Guard({ workspaceRoot: root });
+    const out = await g.authorize(req('run_command', 'execute', { command: 'ls', cwd: '..' }));
+    expect(out.allowed).toBe('ask');
+  });
+
+  it('cat ~/.ssh/id_rsa 不再被当作工作区内相对路径', async () => {
+    const g = new Guard({ workspaceRoot: root });
+    const out = await g.authorize(req('run_command', 'execute', { command: 'cat ~/.ssh/id_rsa' }));
+    expect(out.allowed).toBe('ask');
+    if (out.allowed === 'ask') {
+      expect(out.findings?.some((f) => f.kind === 'secret_access')).toBe(true);
+    }
+  });
+
   it('caches identical decisions and folds path spellings', async () => {
     const g = new Guard({ workspaceRoot: root });
     await g.authorize(req('read_file', 'read', { path: join(root, 'src', 'a.ts') }));

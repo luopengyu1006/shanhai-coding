@@ -851,6 +851,79 @@ describe('PromptBuilder', () => {
     const h2 = b.build({ ...base, stage: 'verify' }).cachePrefixHash;
     expect(h2).toBe(h0);
   });
+
+  // DeepSeek Harness 式 Skills：只注入轻量目录，正文由 skill 工具按需加载
+  it('injects <available_skills> catalog and keeps instructions out of prompt', () => {
+    const b = new PromptBuilder();
+    const base = {
+      session: buildSession(),
+      now: '2026-09-23T10:00:00.000Z',
+      tools: buildTools(),
+      memories: { renderedBlock: '' },
+      projectKnowledge: { renderedBlock: '' },
+      workingMemory: { renderedBlock: '' },
+      history: [],
+      currentTurn: {
+        role: 'user' as const,
+        parts: [{ type: 'text', text: 'hi' }],
+        createdAt: '2026-09-23T10:00:00.000Z',
+      },
+      stage: 'explore' as const,
+      activeSkill: null,
+      loopGuardNudges: [],
+      workspaceRoot: '/tmp/ws',
+      platform: 'linux' as const,
+      shellType: 'bash',
+      profileId: 'p1',
+      yoloActive: false,
+      budgetRemaining: 100_000,
+    };
+    const out = b.build({
+      ...base,
+      skillCatalog: [
+        {
+          name: 'pdf-processing',
+          displayName: 'PDF Processing',
+          description: '处理 PDF 拆分 / 合并',
+        },
+      ],
+    });
+    const section = out.sections.find((s) => s.name === 'system.skills');
+    expect(section).toBeDefined();
+    expect(section?.text).toContain('<available_skills>');
+    expect(section?.text).toContain('<name>pdf-processing</name>');
+    expect(section?.text).toContain('处理 PDF 拆分 / 合并');
+    expect(section?.text).not.toContain('完整正文不应出现');
+  });
+
+  it('omits system.skills when catalog is empty', () => {
+    const b = new PromptBuilder();
+    const base = {
+      session: buildSession(),
+      now: '2026-09-23T10:00:00.000Z',
+      tools: buildTools(),
+      memories: { renderedBlock: '' },
+      projectKnowledge: { renderedBlock: '' },
+      workingMemory: { renderedBlock: '' },
+      history: [],
+      currentTurn: {
+        role: 'user' as const,
+        parts: [{ type: 'text', text: 'hi' }],
+        createdAt: '2026-09-23T10:00:00.000Z',
+      },
+      stage: 'explore' as const,
+      activeSkill: null,
+      loopGuardNudges: [],
+      workspaceRoot: '/tmp/ws',
+      platform: 'linux' as const,
+      shellType: 'bash',
+      profileId: 'p1',
+      yoloActive: false,
+      budgetRemaining: 100_000,
+    };
+    const out = b.build({ ...base, skillCatalog: [] });
+    expect(out.sections.find((s) => s.name === 'system.skills')).toBeUndefined();
+  });
 });
 
 // ADR-0085 / P1-3：compactToolSchemas 单元测试

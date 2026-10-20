@@ -144,6 +144,8 @@ const IPC_WHITELIST = Object.freeze([
   'shanhai.skills.catalog',
   'shanhai.skills.activate',
   'shanhai.skills.deactivate',
+  'shanhai.skills.reload',
+
   // § slash 命令（M4-11 / ADR-0054）
   'shanhai.slash.invoke',
   // § channel 状态（M3-01 / ADR-0056）

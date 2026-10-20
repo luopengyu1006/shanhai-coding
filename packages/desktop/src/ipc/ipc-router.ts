@@ -53,6 +53,7 @@ import type {
   SkillActivatedView,
   SkillCatalogView,
   SkillOrigin,
+  SkillsReloadResult,
   SpanView,
   TaskId,
   TaskRun,
@@ -413,6 +414,7 @@ export class IpcRouter {
       channel !== 'shanhai.skills.catalog' &&
       channel !== 'shanhai.skills.activate' &&
       channel !== 'shanhai.skills.deactivate' &&
+      channel !== 'shanhai.skills.reload' &&
       // §19 M4-11 / ADR-0054：Slash 命令路由（不需 pool）
       channel !== 'shanhai.slash.invoke' &&
       // §19 M3-01 / ADR-0056：channel 状态查询（直接读 runtime.channelStatus，不需 pool）
@@ -546,13 +548,15 @@ export class IpcRouter {
         return this.handleTraceQuery(envObj);
       case 'shanhai.trace.get':
         return this.handleTraceGet(envObj);
-      // §19 M4-09 / ADR-0052：Skills 加载器 3 channel
+      // §19 M4-09 / ADR-0052：Skills 加载器 4 channel
       case 'shanhai.skills.catalog':
         return this.handleSkillsCatalog(envObj);
       case 'shanhai.skills.activate':
         return this.handleSkillsActivate(envObj);
       case 'shanhai.skills.deactivate':
         return this.handleSkillsDeactivate(envObj);
+      case 'shanhai.skills.reload':
+        return this.handleSkillsReload(envObj);
       // §19 M4-11 / ADR-0054
       case 'shanhai.slash.invoke':
         return this.handleSlashInvoke(envObj);
@@ -2632,13 +2636,40 @@ export class IpcRouter {
     return { ok: true, result };
   }
 
-  // ───── §19 M4-09 / ADR-0052：Skills 加载器 3 channel 私有方法 ─────
+  // ───── §19 M4-09 / ADR-0052：Skills 加载器 4 channel 私有方法 ─────
   //
-  //   3 channel 均走 SkillsLoaderRuntime 内的同一实例（§3.2 DI 通过 RouterOptions.skillsLoader 注入）；
+  //   channel 均走 SkillsLoaderRuntime 内的同一实例（§3.2 DI 通过 RouterOptions.skillsLoader 注入）；
   //   未注入时返 E_NOT_READY（向后兼容）。
-  //   M4-09 验收口径：shanhai.skills.catalog 列出三源所有 skill（builtin / user / project），含 activated 状态；
-  //   shanhai.skills.activate 返完整 instructions + allowedTools（caller 拼接到 system prompt）；
-  //   shanhai.skills.deactivate 从内存 set 移除（不影响 disk 文件）。
+  //   shanhai.skills.reload：DeepSeek Harness 语义 —— 手动重新扫描目录（新增 / 修改免重启）。
+
+  /** 把 catalogView 映射成 IPC 视图（catalog / reload 共用） */
+  private buildSkillsCatalog(origin?: SkillOrigin): {
+    skills: SkillCatalogView[];
+    totalCount: number;
+    activatedCount: number;
+  } {
+    const all = this.skillsLoader?.catalogView() ?? [];
+    const filtered = origin ? all.filter((s) => s.origin === origin) : all;
+    const skills: SkillCatalogView[] = filtered.map((s) => ({
+      name: s.name,
+      origin: s.origin,
+      displayName: s.displayName,
+      description: s.description,
+      ...(s.whenToUse ? { whenToUse: s.whenToUse } : {}),
+      ...(s.whenNotToUse ? { whenNotToUse: s.whenNotToUse } : {}),
+      ...(s.disableModelInvocation === true ? { disableModelInvocation: true } : {}),
+      ...(s.userInvocable === false ? { userInvocable: false } : {}),
+      ...(s.resourceCount !== undefined ? { resourceCount: s.resourceCount } : {}),
+      triggers: s.triggers,
+      activated: s.activated,
+      source: s.source,
+    }));
+    return {
+      skills,
+      totalCount: skills.length,
+      activatedCount: skills.filter((s) => s.activated).length,
+    };
+  }
 
   /** shanhai.skills.catalog：列出全部 skill（按 origin 过滤可选） */
   private handleSkillsCatalog(envObj: { params?: unknown }): unknown {
@@ -2651,27 +2682,30 @@ export class IpcRouter {
     const p = (envObj.params && typeof envObj.params === 'object' ? envObj.params : {}) as {
       origin?: SkillOrigin;
     };
-    const all = this.skillsLoader.catalogView();
-    const filtered = p.origin ? all.filter((s) => s.origin === p.origin) : all;
-    const skills: SkillCatalogView[] = filtered.map((s) => ({
-      name: s.name,
-      origin: s.origin,
-      displayName: s.displayName,
-      description: s.description,
-      ...(s.whenNotToUse ? { whenNotToUse: s.whenNotToUse } : {}),
-      triggers: s.triggers,
-      activated: s.activated,
-      source: s.source,
-    }));
-    const activatedCount = filtered.filter((s) => s.activated).length;
-    return {
-      ok: true,
-      result: {
-        skills,
-        totalCount: skills.length,
-        activatedCount,
-      },
+    return { ok: true, result: this.buildSkillsCatalog(p.origin) };
+  }
+
+  /** shanhai.skills.reload：重新扫描磁盘 + 返回最新 catalog / 诊断 */
+  private async handleSkillsReload(envObj: { params?: unknown }): Promise<unknown> {
+    if (!this.skillsLoader) {
+      return {
+        ok: false,
+        error: makeError('E_NOT_READY', 'skills loader not bound', false),
+      };
+    }
+    await this.skillsLoader.reload();
+    const p = (envObj.params && typeof envObj.params === 'object' ? envObj.params : {}) as {
+      origin?: SkillOrigin;
     };
+    const result: SkillsReloadResult = {
+      ...this.buildSkillsCatalog(p.origin),
+      diagnostics: this.skillsLoader.diagnostics().map((d) => ({
+        path: d.path,
+        code: d.code,
+        message: d.message,
+      })),
+    };
+    return { ok: true, result };
   }
 
   /** shanhai.skills.activate：激活 skill 并返完整内容 */
@@ -2702,7 +2736,12 @@ export class IpcRouter {
       instructions: skill.instructions,
       triggers: skill.triggers,
       ...(skill.allowedTools ? { allowedTools: skill.allowedTools } : {}),
+      ...(skill.whenToUse ? { whenToUse: skill.whenToUse } : {}),
       ...(skill.whenNotToUse ? { whenNotToUse: skill.whenNotToUse } : {}),
+      ...(skill.disableModelInvocation === true ? { disableModelInvocation: true } : {}),
+      ...(skill.userInvocable === false ? { userInvocable: false } : {}),
+      ...(skill.directory.length > 0 ? { directory: skill.directory } : {}),
+      ...(skill.resources.length > 0 ? { resources: skill.resources } : {}),
       source: skill.source,
     };
     return { ok: true, result: { skill: view } };

@@ -4,6 +4,7 @@ import type {
   LlmMessage,
   LlmToolSchema,
   Session,
+  SkillCatalogEntry,
   TokenCount,
   ToolManifest,
 } from '@shanhai/contracts';
@@ -60,6 +61,12 @@ export interface PromptBuildInput {
   //   若传了 classifier + 用户没显式传 activeSkill → 自动跑 matchTrigger + activate
   skillClassifier?: import('./skill-classifier.ts').SkillClassifierLike;
   skillClassifierConfig?: import('./skill-classifier.ts').ClassifierConfig;
+  /**
+   * DeepSeek Harness 式渐进披露：本轮可用 skill 的轻量目录（name + description）。
+   *   注入 system 的 `<available_skills>` 段，模型按需调用 `skill` 工具加载正文。
+   *   空 / 未传 → 不注入该段（保持旧行为）。
+   */
+  skillCatalog?: readonly SkillCatalogEntry[];
   loopGuardNudges: string[];
   workspaceRoot: string;
   platform: 'linux' | 'darwin' | 'win32';
@@ -114,6 +121,12 @@ export class PromptBuilder {
     sections.push(this.section('system.capabilities', toolsCatalog.text));
 
     sections.push(this.section('system.project', input.projectKnowledge.renderedBlock || ''));
+
+    // DeepSeek Harness 式 Skills：只注入轻量目录（name + description），正文由 skill 工具按需加载。
+    //   无 skill 时不产生该段（保持既有 prompt 形态与测试断言不变）。
+    if (input.skillCatalog !== undefined && input.skillCatalog.length > 0) {
+      sections.push(this.section('system.skills', this.renderSkillsCatalog(input.skillCatalog)));
+    }
 
     // §Cache Prefix 改造 P0-1：把 system.session_stable 上移到 memory 之前。
     //   段顺序 core → capabilities → project → session_stable → memory。
@@ -219,6 +232,33 @@ export class PromptBuilder {
     return { name, text, tokens, hash: sha256Hex(text) };
   }
 
+  /**
+   * DeepSeek Harness 式 skill 目录段：
+   *   只给 name + description（+ 禁用场景），正文由模型调用 skill 工具按需加载。
+   */
+  private renderSkillsCatalog(catalog: readonly SkillCatalogEntry[]): string {
+    const lines = [
+      '# 可用 Skills',
+      '当任务与某个 skill 的 description 匹配时，先调用 `skill` 工具（action="load", name="<name>"）加载完整指令，再按指令执行；未加载前不要猜测 skill 的具体步骤。',
+      '',
+      '<available_skills>',
+    ];
+    for (const s of [...catalog].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
+      lines.push('  <skill>');
+      lines.push(`    <name>${escapeXml(s.name)}</name>`);
+      lines.push(`    <description>${escapeXml(s.description)}</description>`);
+      if (s.whenToUse) {
+        lines.push(`    <when_to_use>${escapeXml(s.whenToUse)}</when_to_use>`);
+      }
+      if (s.whenNotToUse) {
+        lines.push(`    <when_not_to_use>${escapeXml(s.whenNotToUse)}</when_not_to_use>`);
+      }
+      lines.push('  </skill>');
+    }
+    lines.push('</available_skills>');
+    return lines.join('\n');
+  }
+
   private renderToolsCatalog(tools: ToolManifest[]): { text: string } {
     if (tools.length === 0) return { text: '' };
     // §Cache Prefix 改造 P0-3：按 name 字典序排序后再渲染，保证 tools catalog 稳定。
@@ -300,6 +340,15 @@ export class PromptBuilder {
     }
     return '';
   }
+}
+
+function escapeXml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
 }
 
 /**

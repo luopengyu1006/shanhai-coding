@@ -260,4 +260,60 @@ describe('SkillsCatalogPanel · 容器', () => {
     const errEl = getByTestId(html, 'skills-catalog-error');
     expect(errEl).toContain('skills loader not bound');
   });
+
+  it('onReload 注入 → 渲染「重新扫描」按钮；未注入 → 不渲染', () => {
+    const withReload = renderToStaticMarkup(
+      <SkillsCatalogPanel
+        visible={true}
+        originFilter="all"
+        onChangeOriginFilter={vi.fn()}
+        skills={[]}
+        totalCount={0}
+        activatedCount={0}
+        busy={false}
+        error={null}
+        onActivate={vi.fn()}
+        onDeactivate={vi.fn()}
+        onReload={vi.fn()}
+      />,
+    );
+    expect(countByTestId(withReload, 'skills-catalog-reload')).toBe(1);
+
+    const withoutReload = renderToStaticMarkup(
+      <SkillsCatalogPanel
+        visible={true}
+        originFilter="all"
+        onChangeOriginFilter={vi.fn()}
+        skills={[]}
+        totalCount={0}
+        activatedCount={0}
+        busy={false}
+        error={null}
+        onActivate={vi.fn()}
+        onDeactivate={vi.fn()}
+      />,
+    );
+    expect(countByTestId(withoutReload, 'skills-catalog-reload')).toBe(0);
+  });
+
+  it('DSH 语义徽标：仅手动 / 不可手动 / 资源数量', () => {
+    const dshSkill: SkillCatalogView = {
+      name: 'manual',
+      origin: 'user',
+      displayName: 'Manual',
+      description: 'manual only',
+      disableModelInvocation: true,
+      userInvocable: false,
+      resourceCount: 2,
+      triggers: [],
+      activated: false,
+      source: '/skills/user/manual/SKILL.md',
+    };
+    const html = renderToStaticMarkup(
+      <SkillRow skill={dshSkill} busy={false} onActivate={vi.fn()} onDeactivate={vi.fn()} />,
+    );
+    expect(countByTestId(html, 'skill-catalog-model-disabled')).toBe(1);
+    expect(countByTestId(html, 'skill-catalog-user-disabled')).toBe(1);
+    expect(getByTestId(html, 'skill-catalog-resources')).toContain('2');
+  });
 });

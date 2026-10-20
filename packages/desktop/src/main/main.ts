@@ -33,7 +33,12 @@ import type {
   WorkspaceRemoveParams,
   WorkspaceStateResult,
 } from '@shanhai/contracts';
-import { createBuiltinSlashCommandRegistry, SkillsLoaderRuntime } from '@shanhai/plugins';
+import {
+  createBuiltinSlashCommandRegistry,
+  createSkillsWatcher,
+  defaultDshSearchDirs,
+  SkillsLoaderRuntime,
+} from '@shanhai/plugins';
 import type { BrowserWindow, WebContents } from 'electron';
 import { wireCheckpointRestoreObserver } from '../ipc/checkpoint-restore-handler.ts';
 import { IpcRouter, type IpcRouterHandle } from '../ipc/ipc-router.ts';
@@ -182,26 +187,6 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
   // 隐藏默认菜单（简化 UI；M6-05 按 §14.4 完整）
   Menu.setApplicationMenu(null);
 
-  // §19 M4-09 / ADR-0052：Skills 加载器（三源扫描 + activate / deactivate）
-  //   必须在 bootstrapRuntime 之前构造：M4-10 / ADR-0055 需要把它作为
-  //   skillClassifier 注入 runtime（§3.2 DI 透传；kernel 不 import plugins）。
-  //   SkillsLoaderRuntime 不依赖具体文件系统路径；由 caller (desktop) 提供 builtin / user /
-  //   project 三源根目录。失败不阻塞启动（§9.5 规则 4 与 MCP 同型）。
-  const skillsLoader = await (async (): Promise<SkillsLoaderRuntime | null> => {
-    try {
-      const builtinDir = join(opts.dataDir, 'skills', 'builtin');
-      const userDir = join(opts.dataDir, 'skills', 'user');
-      const projectDir = join(process.cwd(), '.shanhai', 'skills');
-      const slr = new SkillsLoaderRuntime({ builtinDir, userDir, projectDir });
-      const loaded = await slr.scan();
-      console.warn(`[shanhai] skills loader: ${loaded.length} skills scanned`);
-      return slr;
-    } catch (e) {
-      console.warn(`[shanhai] skills loader init failed: ${(e as Error).message}`);
-      return null;
-    }
-  })();
-
   // §19 M5-08 / ADR-0042 Step 1：RuntimePool 默认 4 session 上限（DESK 验收）
   //   pool 装配在 bootstrapRuntime 内部完成（runtime.pool 字段暴露）；
   //   IpcRouter 注入 pool 后支持多 session attach / subscribe。
@@ -247,6 +232,65 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
   });
   const activeWorkspaceRoot = workspaces.getActiveRoot() ?? process.cwd();
   console.warn(`[shanhai] workspace = ${activeWorkspaceRoot}`);
+
+  // §19 M4-09 / ADR-0052 + DeepSeek Harness 兼容：
+  //   搜索目录（低 → 高优先级）：builtin → ~/.agents/skills → ~/.dsh/skills →
+  //   <workspace>/.shanhai/skills → <workspace>/.agents/skills → <workspace>/.dsh/skills。
+  //   支持 <name>/SKILL.md 与 <name>.md 两种布局；失败不阻塞启动（§9.5 规则 4）。
+  const skillsLoader = await (async (): Promise<SkillsLoaderRuntime | null> => {
+    try {
+      const slr = new SkillsLoaderRuntime({
+        searchDirs: defaultDshSearchDirs({
+          dataDir: opts.dataDir,
+          workspaceRoot: activeWorkspaceRoot,
+        }),
+      });
+      const loaded = await slr.scan();
+      const diagnostics = slr.diagnostics();
+      console.warn(
+        `[shanhai] skills loader: ${loaded.length} skills scanned, ${diagnostics.length} diagnostics`,
+      );
+      for (const d of diagnostics.slice(0, 10)) {
+        console.warn(`[shanhai] skills ${d.code}: ${d.path}: ${d.message}`);
+      }
+      return slr;
+    } catch (e) {
+      console.warn(`[shanhai] skills loader init failed: ${(e as Error).message}`);
+      return null;
+    }
+  })();
+
+  // DeepSeek Harness 语义：技能文件改动自动热更新（无需重启）。
+  //   debounce 300ms；目录启动时不存在则由 watcher 低频补挂。
+  let skillsReloading = false;
+  const skillsWatcher =
+    skillsLoader === null
+      ? null
+      : createSkillsWatcher({
+          dirs: skillsLoader.searchDirs.map((d) => d.path),
+          onChange: () => {
+            if (skillsReloading) return;
+            skillsReloading = true;
+            void skillsLoader
+              .reload()
+              .then((skills) => {
+                console.warn(`[shanhai] skills hot reload: ${skills.length} skills`);
+              })
+              .catch((e: unknown) => {
+                console.warn(`[shanhai] skills hot reload failed: ${(e as Error).message}`);
+              })
+              .finally(() => {
+                skillsReloading = false;
+              });
+          },
+          onError: (dir, error) => {
+            if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+              console.warn(`[shanhai] skills watch ${dir} failed: ${error.message}`);
+            }
+          },
+        });
+  skillsWatcher?.start();
+
   // 人工审核闸门：非 critical 的 ask 也走 UI 确认（critical 由 Guard 强制 requiresReview）
   const permissionBroker = new PermissionBroker();
 
@@ -269,6 +313,11 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
     //   SkillsLoaderRuntime.matchTrigger / activate 都符合 SkillClassifierLike；
     //   kernel 通过 PromptBuilder 跑 classifyAndActivate。
     ...(skillsLoader ? { skillClassifier: skillsLoader } : {}),
+    // DeepSeek Harness 式：目录进 system prompt（<available_skills>），
+    //   正文由模型按需调用 `skill` 工具加载（ctx.services.skills）。
+    ...(skillsLoader
+      ? { skillCatalog: () => skillsLoader.catalogForInjection(), skills: skillsLoader }
+      : {}),
   });
 
   // v1.92+ Models-rescue：runtime 就绪后，把 chat adapter 替换为按 session 选 provider 的版本。
@@ -884,6 +933,11 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
   //   LLM provider 收到 AbortSignal → 断流（已发 prompt 不可退，只断后续 token）。
   //   不抛错（§0.1 hard rule 10）：abortAllRuns 内部 try/catch 包裹。
   app.on('before-quit', () => {
+    try {
+      skillsWatcher?.stop();
+    } catch {
+      // ignore
+    }
     try {
       const out = ipc.abortAllRuns();
       if (out.abortedCount > 0) {

@@ -383,6 +383,8 @@ export interface AppProps {
   onChangeSkillsOriginFilter?(next: SkillsOriginFilter): void;
   onActivateSkill?(name: string): void;
   onDeactivateSkill?(name: string): void;
+  /** DeepSeek Harness 语义：重新扫描技能目录（热更新兜底） */
+  onReloadSkills?(): void;
   // §19 M4-04 / ADR-0062：MCP 管理 UI 数据 + 回调（caller 负责 invoke IPC）
   //   全部 optional —— 不接 MCP store 的 caller 不传也能渲染（向后兼容）
   mcpServers?: readonly McpServerListEntryView[];
@@ -1219,6 +1221,14 @@ export function App(props: AppProps): ReactNode {
   const tracePanelProps = useTracePanelProps(props);
   const skillsPanelProps = useSkillsCatalogPanelProps(props);
   const mcpSettingsPanelProps = useMcpSettingsPanelProps(props);
+
+  // 打开「设置 → Skills」时强制重扫：
+  //   create_skill 或手工改动可能发生在本应用启动之后，面板不能停留在 mount 时的 catalog 快照。
+  useEffect(() => {
+    if (settingsOpen && settingsTab === 'skills') {
+      props.onReloadSkills?.();
+    }
+  }, [settingsOpen, settingsTab, props.onReloadSkills]);
 
   // v1.83+：仅在用户输入了 runId（开始查询 trace）时才显示 trace-bar。
   //   避免空状态白占 80px 高度。

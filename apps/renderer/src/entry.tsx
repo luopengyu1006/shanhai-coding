@@ -86,6 +86,7 @@ const EMPTY_PROPS: AppProps = {
   onChangeSkillsOriginFilter: () => undefined,
   onActivateSkill: () => undefined,
   onDeactivateSkill: () => undefined,
+  onReloadSkills: () => undefined,
   onRefreshDashboardV2: () => undefined,
   onChangeDashboardV2Scope: () => undefined,
   onTraceRunIdChange: () => undefined,

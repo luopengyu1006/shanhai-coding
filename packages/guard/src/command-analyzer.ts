@@ -73,6 +73,7 @@ const DESTRUCTIVE_PATTERNS: Array<{ re: RegExp; flag: CommandRiskFlag }> = [
     re: /\bgit\s+(push\s+.*(--force|-f)|reset\s+--hard|clean\s+-[a-z]*f|checkout\s+--\s+\.|branch\s+-D)\b/i,
     flag: 'destructive_rm',
   },
+  { re: /\bgit\s+stash\s+(drop|clear)\b/i, flag: 'destructive_rm' },
   { re: /\b(npm|pnpm)\s+publish\b/i, flag: 'destructive_rm' },
   {
     re: /\b(curl|wget|Invoke-WebRequest)\b[^\n]*\|\s*(sh|bash|powershell|iex)\b/i,

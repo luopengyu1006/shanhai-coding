@@ -363,6 +363,26 @@ describe('createBuiltinSlashCommandRegistry · §14.6 集成工厂', () => {
     expect(budget.text).toContain('budget snapshot');
   });
 
+  it('routes /<skill-name> and /skill <name> to real activation + body', async () => {
+    const slr = makeSkillsLoader('review');
+    await slr.scan();
+    const reg = createBuiltinSlashCommandRegistry({
+      ...makeDeps(),
+      skillsLoader: slr,
+    });
+    const viaNamed = await reg.invoke('/review');
+    expect(viaNamed.text).toContain('# Skill: review');
+    expect(slr.isActivated('review')).toBe(true);
+
+    slr.deactivate('review');
+    const viaSkill = await reg.invoke('/skill review');
+    expect(viaSkill.text).toContain('# Skill: review');
+    expect(slr.isActivated('review')).toBe(true);
+
+    const missing = await reg.invoke('/skill no-such');
+    expect(missing.text).toContain('未找到 skill');
+  });
+
   it('routes /budget to builtin handler returning cost cap snapshot', async () => {
     const reg = createBuiltinSlashCommandRegistry(makeDeps());
     const r = await reg.invoke('/budget');

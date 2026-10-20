@@ -9231,6 +9231,8 @@ vitest                               207 files / 3007 passed | 20 skipped | 2 to
 2026-10-21T02:20:00.0000000+08:00 | P1-A | kernel | done | 新增 context-compactor：预算→工具结果外化→L1 摘要→硬丢弃三级压缩；overflow 自愈复用同一管线；transcript 上限随窗口；+7 新单测
 2026-10-21T02:20:00.0000000+08:00 | P1-B | kernel+storage | done | BudgetGovernor 接入每轮 observe/evaluate（≥75% warn，≥90% forceCompact）；ArtifactStore 外化 + LLM compactor 摘要由 bootstrap 注入；checkpoint 测试超时 15s
 2026-10-21T02:40:00.0000000+08:00 | P1-C | kernel+desktop | done | windowTokens 支持按 session 现取：desktop 从模型卡 maxContext 解析（session 绑定 → catalog 默认），run 开始时读一次；+4 新单测
+2026-10-21T03:15:00.0000000+08:00 | P1-D | guard | done | 权限判定改为执行计划（真实读写路径 + 命令语义）：apply_patch 正文 / git 子命令 / cd·重定向 / ~ 展开；PathGuard realpath·symlink·系统目录并入；YOLO 按 effectiveTier 拦 destructive；+21 新单测
+
 
 
 

@@ -151,10 +151,11 @@ export type IpcChannel =
   // §19 M5-17 / ADR-0051 — Trace 浏览器：按 runId 拉 span 列表 + 单 span 详情
   | 'shanhai.trace.query'
   | 'shanhai.trace.get'
-  // §19 M4-09 / ADR-0052 — Skills 加载器：catalog / activate / deactivate
+  // §19 M4-09 / ADR-0052 — Skills 加载器：catalog / activate / deactivate / reload
   | 'shanhai.skills.catalog'
   | 'shanhai.skills.activate'
   | 'shanhai.skills.deactivate'
+  | 'shanhai.skills.reload'
   // §19 M4-11 / ADR-0054 — Slash 命令路由：invoke 内置 / 技能斜杠命令
   | 'shanhai.slash.invoke'
   // §19 M3-01 / ADR-0056 — Channel 状态查询：embedding / vector / semantic 实际启用 + 降级原因
@@ -814,6 +815,7 @@ export const IPC_WHITELIST: readonly IpcChannel[] = [
   'shanhai.skills.catalog',
   'shanhai.skills.activate',
   'shanhai.skills.deactivate',
+  'shanhai.skills.reload',
   // §19 M4-11 / ADR-0054
   'shanhai.slash.invoke',
   // §19 M3-01 / ADR-0056
@@ -960,7 +962,14 @@ export interface SkillCatalogView {
   origin: 'builtin' | 'user' | 'plugin' | 'mcp_prompt';
   displayName: string;
   description: string;
+  whenToUse?: string;
   whenNotToUse?: string;
+  /** DSH disable-model-invocation：true → 仅用户手动触发 */
+  disableModelInvocation?: boolean;
+  /** DSH user-invocable：false → 不出现在斜杠命令 / 不可手动触发 */
+  userInvocable?: boolean;
+  /** 资源文件数量（references / scripts 等） */
+  resourceCount?: number;
   triggers: readonly string[];
   activated: boolean;
   source: string;
@@ -974,7 +983,12 @@ export interface SkillActivatedView {
   instructions: string;
   triggers: readonly string[];
   allowedTools?: readonly string[];
+  whenToUse?: string;
   whenNotToUse?: string;
+  disableModelInvocation?: boolean;
+  userInvocable?: boolean;
+  directory?: string;
+  resources?: readonly string[];
   source: string;
 }
 
@@ -1003,6 +1017,21 @@ export interface SkillsDeactivateParams {
 
 export interface SkillsDeactivateResult {
   deactivated: boolean;
+}
+
+// §DeepSeek Harness 语义：手动重新扫描技能目录（新增 / 修改后免重启）
+export interface SkillsReloadParams {
+  origin?: 'builtin' | 'user' | 'plugin' | 'mcp_prompt';
+}
+
+export interface SkillDiagnosticView {
+  path: string;
+  code: string;
+  message: string;
+}
+
+export interface SkillsReloadResult extends SkillsCatalogResult {
+  diagnostics: readonly SkillDiagnosticView[];
 }
 
 // §19 M4-11 / ADR-0054 — Slash 命令 invoke envelope
