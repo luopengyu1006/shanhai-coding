@@ -501,3 +501,283 @@
     var(--zh-shadow-3),
     inset 0 1px 0 rgba(176, 138, 85, 0.18);
 }
+
+/* ─── permission dialog 细节（楣头 / 判定列表 / 行动印） ─────────────────── */
+
+.permission-card-head {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  margin-bottom: 16px;
+}
+
+.permission-tier-seal {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 38px;
+  height: 38px;
+  flex: 0 0 auto;
+  font-family: var(--zh-font-serif);
+  font-size: 17px;
+  color: #fff5e8;
+  background: linear-gradient(160deg, var(--zh-vermilion-strong), var(--zh-vermilion-deep));
+  border: 1px solid rgba(0, 0, 0, 0.35);
+  border-radius: 3px;
+  transform: rotate(-3deg);
+  box-shadow: var(--zh-shadow-seal);
+  text-shadow: 0 1px 0 rgba(0, 0, 0, 0.35);
+}
+
+.permission-tier-seal[data-tier="read"] {
+  background: linear-gradient(160deg, var(--zh-jade-strong), var(--zh-jade));
+  box-shadow: 0 0 0 1px rgba(95, 164, 156, 0.36), 0 4px 14px rgba(95, 164, 156, 0.24);
+}
+
+.permission-tier-seal[data-tier="network"] {
+  background: linear-gradient(160deg, var(--zh-bronze-strong), var(--zh-bronze-deep));
+  box-shadow: 0 0 0 1px rgba(176, 138, 85, 0.4), 0 4px 14px rgba(176, 138, 85, 0.24);
+}
+
+.permission-head-text {
+  min-width: 0;
+}
+
+.permission-card .permission-card-title {
+  margin: 0 0 6px;
+  font-family: var(--zh-font-serif);
+  font-size: 17px;
+  font-weight: 500;
+  letter-spacing: 0.2em;
+  color: var(--zh-vermilion);
+  text-shadow: 0 0 12px var(--zh-vermilion-glow);
+}
+
+.permission-head-meta {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.permission-tool-name {
+  font-family: var(--zh-font-mono);
+  font-size: 11px;
+  color: var(--zh-bronze-strong);
+  background: var(--zh-bg-inset);
+  border: 1px solid var(--zh-ink-dim);
+  border-radius: 2px;
+  padding: 2px 6px;
+}
+
+.permission-tier-label {
+  font-family: var(--zh-font-sans);
+  font-size: 10px;
+  letter-spacing: 0.16em;
+  color: var(--zh-ink-mute);
+}
+
+.permission-args {
+  margin: 0 0 14px;
+  font-family: var(--zh-font-sans);
+  font-size: 12px;
+  line-height: 1.75;
+  color: var(--zh-ink-soft);
+  word-break: break-all;
+}
+
+.permission-cmd-wrap,
+.permission-preview-wrap {
+  position: relative;
+  margin-bottom: 12px;
+  background: var(--zh-bg-inset);
+  border: 1px solid var(--zh-ink-dim);
+  border-radius: var(--zh-r-1);
+  padding: 18px 10px 10px;
+}
+
+.permission-cmd-tag,
+.permission-preview-tag,
+.permission-findings-tag {
+  position: absolute;
+  top: 0;
+  left: 0;
+  padding: 2px 7px;
+  font-family: var(--zh-font-serif);
+  font-size: 9px;
+  letter-spacing: 0.28em;
+  color: var(--zh-bronze-strong);
+  background: var(--zh-bg-elevated);
+  border-right: 1px solid var(--zh-ink-dim);
+  border-bottom: 1px solid var(--zh-ink-dim);
+  border-radius: var(--zh-r-1) 0 3px 0;
+}
+
+.permission-cmd,
+.permission-preview {
+  display: block;
+  margin: 0;
+  font-family: var(--zh-font-mono);
+  font-size: 11px;
+  line-height: 1.65;
+  color: var(--zh-ink);
+  white-space: pre-wrap;
+  word-break: break-all;
+  max-height: 180px;
+  overflow: auto;
+}
+
+/* ─── 敏感判定列表（critical 朱砂 / elevated 铜金） ─── */
+
+.permission-findings {
+  position: relative;
+  margin-bottom: 12px;
+  padding: 20px 10px 10px;
+  background: rgba(226, 59, 43, 0.05);
+  border: 1px solid rgba(226, 59, 43, 0.22);
+  border-radius: var(--zh-r-1);
+}
+
+.permission-findings-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.permission-finding {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+}
+
+.permission-finding-seal {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  flex: 0 0 auto;
+  font-family: var(--zh-font-serif);
+  font-size: 10px;
+  border-radius: 2px;
+  color: #fff5e8;
+  background: var(--zh-vermilion);
+}
+
+.permission-finding[data-severity="elevated"] .permission-finding-seal {
+  background: var(--zh-bronze);
+}
+
+.permission-finding-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.permission-finding-kind {
+  font-family: var(--zh-font-serif);
+  font-size: 11px;
+  letter-spacing: 0.14em;
+  color: var(--zh-ink-strong);
+}
+
+.permission-finding-detail {
+  font-family: var(--zh-font-sans);
+  font-size: 11px;
+  line-height: 1.6;
+  color: var(--zh-ink-soft);
+  word-break: break-all;
+}
+
+.permission-review-note {
+  margin: 0 0 4px;
+  padding: 8px 10px;
+  font-family: var(--zh-font-sans);
+  font-size: 11px;
+  line-height: 1.65;
+  color: var(--zh-warn);
+  background: rgba(224, 162, 58, 0.08);
+  border-left: 2px solid var(--zh-warn);
+  border-radius: 0 var(--zh-r-1) var(--zh-r-1) 0;
+}
+
+/* ─── 行动印（允 / 会 / 项 / 全 / 拒） ─── */
+
+.permission-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 12px 7px 7px;
+  background: var(--zh-bg-inset);
+  border: 1px solid var(--zh-ink-dim);
+  border-radius: var(--zh-r-1);
+  cursor: pointer;
+  transition:
+    border-color var(--zh-motion-fast) var(--zh-ease),
+    background var(--zh-motion-fast) var(--zh-ease),
+    transform var(--zh-motion-fast) var(--zh-ease);
+}
+
+.permission-action:hover {
+  background: var(--zh-bg-overlay);
+  border-color: var(--zh-bronze-soft);
+  transform: translateY(-1px);
+}
+
+.permission-action-glyph {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  font-family: var(--zh-font-serif);
+  font-size: 12px;
+  color: var(--zh-bronze-strong);
+  background: var(--zh-bg-elevated);
+  border: 1px solid var(--zh-bronze-soft);
+  border-radius: 2px;
+}
+
+.permission-action-text {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+}
+
+.permission-action-short {
+  font-family: var(--zh-font-mono);
+  font-size: 9px;
+  color: var(--zh-ink-mute);
+}
+
+.permission-action-full {
+  font-family: var(--zh-font-sans);
+  font-size: 12px;
+  letter-spacing: 0.08em;
+  color: var(--zh-ink);
+}
+
+.permission-action--deny {
+  background: rgba(226, 59, 43, 0.1);
+  border-color: rgba(226, 59, 43, 0.4);
+}
+
+.permission-action--deny:hover {
+  background: rgba(226, 59, 43, 0.18);
+  border-color: var(--zh-vermilion);
+}
+
+.permission-action--deny .permission-action-glyph {
+  color: #fff5e8;
+  background: linear-gradient(180deg, var(--zh-vermilion-strong), var(--zh-vermilion));
+  border-color: var(--zh-vermilion-deep);
+}
+
+.permission-action--deny .permission-action-full {
+  color: var(--zh-vermilion-strong);
+}

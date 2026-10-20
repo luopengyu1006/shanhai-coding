@@ -28,6 +28,7 @@ import type {
   AgentEvent,
   IsoTimestamp,
   MessageId,
+  PermissionDetail,
   RunId,
   RunStatus,
   SessionId,
@@ -82,6 +83,11 @@ export interface SessionListItem {
   title: string;
   /** ISO 字符串，最近一次活动（创建 / 用户消息 / assistant 完成） */
   updatedAt: IsoTimestamp;
+  /**
+   * 会话绑定的项目目录（多项目并行：每条会话一个目录）。
+   *   缺失 = 旧数据 / 尚未绑定（UI 显示「未绑定」）。
+   */
+  workspaceRoot?: string;
 }
 
 /** §v1.83：单次工具调用累计（按 toolCallId 合并 started → progress → completed） */
@@ -155,6 +161,18 @@ export interface PendingQuestion {
   questions: readonly UserQuestion[];
 }
 
+/**
+ * 人工审核挂起项（permission.requested）。
+ *   与 PendingQuestion 同型：per-session 缓存 + 按 activeSessionId 投影，
+ *   多 session 并行时互不覆盖；切回旧 session 仍能看到自己的审核卡。
+ */
+export interface PendingPermission {
+  sessionId: SessionId;
+  requestId: string;
+  runId: RunId;
+  detail: PermissionDetail;
+}
+
 /** §C.2：SessionStore 全量 state */
 export interface SessionState {
   /** user / system 消息（不进 run） */
@@ -188,6 +206,10 @@ export interface SessionState {
    *  §Bug2：旧版单实例字段「谁后写谁覆盖」被替换为全量缓存 + 投影；多 session 并发
    *  互不干扰，切回旧 session 仍能看到自己 session 的 ask 卡片。 */
   pendingQuestion: PendingQuestion | null;
+  /** 人工审核：所有 session 上挂起的 permission.requested（真相源） */
+  pendingPermissionsBySession: Record<SessionId, PendingPermission>;
+  /** 人工审核：按 activeSessionId 投影的单实例视图（null = 无挂起） */
+  pendingPermission: PendingPermission | null;
   /** 最近一次 dispatch 触发的 action 名（debug / 单测用） */
   lastAction: string | null;
 }
@@ -215,6 +237,11 @@ export type SessionAction =
   | { type: 'removeSession'; sessionId: SessionId }
   | { type: 'setSessions'; sessions: SessionListItem[] }
   | { type: 'updateSessionTitle'; patch: SessionTitleUpdate }
+  /** 会话改绑项目目录（session.setWorkspace 成功后同步侧栏 / 顶栏） */
+  | {
+      type: 'updateSessionWorkspace';
+      patch: { sessionId: SessionId; workspaceRoot: string };
+    }
   | {
       /** docs/PLAN-multi-session-parallel P3：catch-up 完成时记录最大 seq。
        *   reducer 把 lastSeqBySession[sid] 设为 max(current, lastSeq)。 */
@@ -225,7 +252,9 @@ export type SessionAction =
   /** §human-input §Bug2：AskUserDialog 提交 / 取消后清空挂起。
    *  sessionId 不传时按 activeSessionId 清（兼容旧 caller）；传时按精确 sid 清
    *  （多 session 并发 / 切 tab 后**只清自己 session 的**，不误清其它挂起）。 */
-  | { type: 'pendingQuestion/clear'; sessionId?: SessionId };
+  | { type: 'pendingQuestion/clear'; sessionId?: SessionId }
+  /** 人工审核决策提交后清空挂起（同样支持按精确 sid 清） */
+  | { type: 'pendingPermission/clear'; sessionId?: SessionId };
 
 export const initialSessionState: SessionState = {
   messagesBySession: {},
@@ -246,6 +275,8 @@ export const initialSessionState: SessionState = {
   lastSeqBySession: {},
   pendingQuestionsBySession: {},
   pendingQuestion: null,
+  pendingPermissionsBySession: {},
+  pendingPermission: null,
   lastAction: null,
 };
 
@@ -331,12 +362,19 @@ export function sessionReducer(state: SessionState, action: SessionAction): Sess
     case 'seed':
       return { ...state, messagesBySession: action.messagesBySession, lastAction: 'seed' };
     case 'setActive':
-      // §Bug2：activeSessionId 变 → 重新投影 pendingQuestion。这样切回旧 session 时
-      //   若该 session 还有挂起，弹卡立刻出现。
+      // §Bug2：activeSessionId 变 → 重新投影 pendingQuestion / pendingPermission。
+      //   这样切回旧 session 时若该 session 还有挂起，弹卡立刻出现。
       return {
         ...state,
         activeSessionId: action.sessionId,
-        pendingQuestion: action.sessionId !== null ? state.pendingQuestionsBySession[action.sessionId] ?? null : null,
+        pendingQuestion:
+          action.sessionId !== null
+            ? (state.pendingQuestionsBySession[action.sessionId] ?? null)
+            : null,
+        pendingPermission:
+          action.sessionId !== null
+            ? (state.pendingPermissionsBySession[action.sessionId] ?? null)
+            : null,
         lastAction: 'setActive',
       };
     case 'addSession': {
@@ -349,17 +387,23 @@ export function sessionReducer(state: SessionState, action: SessionAction): Sess
       return { ...state, sessions: next, lastAction: 'addSession' };
     }
     case 'removeSession': {
-      // §Bug2：删 session 时同时清掉该 sid 的 pending question，避免 stale cache。
+      // §Bug2：删 session 时同时清掉该 sid 的 pending question / pending permission，
+      //   避免 stale cache 在切回时误弹卡。
       const { [action.sessionId]: _cleared, ...restPending } = state.pendingQuestionsBySession;
       void _cleared;
+      const { [action.sessionId]: _clearedPerm, ...restPermPending } =
+        state.pendingPermissionsBySession;
+      void _clearedPerm;
       return {
         ...state,
         sessions: state.sessions.filter((s) => s.id !== action.sessionId),
         activeSessionId: state.activeSessionId === action.sessionId ? null : state.activeSessionId,
         pendingQuestionsBySession: restPending,
+        pendingPermissionsBySession: restPermPending,
         // §Bug2：若删的就是 active，同步把 projected pendingQuestion 清掉。
-        pendingQuestion:
-          state.activeSessionId === action.sessionId ? null : state.pendingQuestion,
+        pendingQuestion: state.activeSessionId === action.sessionId ? null : state.pendingQuestion,
+        pendingPermission:
+          state.activeSessionId === action.sessionId ? null : state.pendingPermission,
         lastAction: 'removeSession',
       };
     }
@@ -373,6 +417,15 @@ export function sessionReducer(state: SessionState, action: SessionAction): Sess
         i === idx ? { ...s, title: action.patch.title } : s,
       );
       return { ...state, sessions: next, lastAction: 'updateSessionTitle' };
+    }
+    case 'updateSessionWorkspace': {
+      // 会话级目录绑定：只改对应会话；找不到（尚未进列表）→ no-op，等下次 list 同步
+      const idx = state.sessions.findIndex((s) => s.id === action.patch.sessionId);
+      if (idx < 0) return { ...state, lastAction: 'updateSessionWorkspace(orphan)' };
+      const next = state.sessions.map((s, i) =>
+        i === idx ? { ...s, workspaceRoot: action.patch.workspaceRoot } : s,
+      );
+      return { ...state, sessions: next, lastAction: 'updateSessionWorkspace' };
     }
     case 'setLastSeq': {
       // docs/PLAN-multi-session-parallel P3：catch-up 完成后记录最大 seq。
@@ -401,13 +454,30 @@ export function sessionReducer(state: SessionState, action: SessionAction): Sess
         return { ...state, lastAction: 'pendingQuestion/clear(noop)' };
       }
       // §Bug2：projected 字段同步 —— 仅当清的就是当前 active 的
-      const projectedClear =
-        state.activeSessionId === targetSid ? null : state.pendingQuestion;
+      const projectedClear = state.activeSessionId === targetSid ? null : state.pendingQuestion;
       return {
         ...state,
         pendingQuestionsBySession: restPending,
         pendingQuestion: projectedClear,
         lastAction: 'pendingQuestion/clear',
+      };
+    }
+    case 'pendingPermission/clear': {
+      const targetSid = (action.sessionId ?? state.activeSessionId) as SessionId | null;
+      if (targetSid === null) {
+        return { ...state, lastAction: 'pendingPermission/clear(no-session)' };
+      }
+      const hadEntry = state.pendingPermissionsBySession[targetSid] !== undefined;
+      const { [targetSid]: _clearedPerm, ...restPerm } = state.pendingPermissionsBySession;
+      void _clearedPerm;
+      if (!hadEntry) {
+        return { ...state, lastAction: 'pendingPermission/clear(noop)' };
+      }
+      return {
+        ...state,
+        pendingPermissionsBySession: restPerm,
+        pendingPermission: state.activeSessionId === targetSid ? null : state.pendingPermission,
+        lastAction: 'pendingPermission/clear',
       };
     }
     case 'event': {
@@ -706,13 +776,49 @@ function reduceEvent(state: SessionState, sessionId: SessionId, ev: AgentEvent):
         pendingQuestionsBySession: nextCache,
         // §Bug2：仅当挂起的就是 active session 时同步到 projected 字段，UI 才弹卡。
         //   切 tab 时由 setActive reducer 重投影 —— 当前活跃 session 已切换，弹卡立刻出现。
-        pendingQuestion:
-          state.activeSessionId === cacheKey ? nextPending : state.pendingQuestion,
+        pendingQuestion: state.activeSessionId === cacheKey ? nextPending : state.pendingQuestion,
         busy: false,
         lastAction: `event:question.asked(${ev.requestId})`,
       };
     }
-    case 'permission.resolved':
+    // 人工审核：permission.requested 写入 per-session 缓存并投影给 UI；
+    //   permission.resolved 清掉对应 requestId（可能是别的 session 的，按 requestId 反查）。
+    case 'permission.requested': {
+      const nextPending: PendingPermission = {
+        sessionId,
+        requestId: ev.requestId,
+        runId: ev.runId,
+        detail: ev.detail,
+      };
+      return {
+        ...state,
+        pendingPermissionsBySession: {
+          ...state.pendingPermissionsBySession,
+          [sessionId]: nextPending,
+        },
+        pendingPermission:
+          state.activeSessionId === sessionId ? nextPending : state.pendingPermission,
+        // 等待人工审核期间 run 不再产出 token，输入框保持可编辑状态
+        busy: false,
+        lastAction: `event:permission.requested(${ev.requestId})`,
+      };
+    }
+    case 'permission.resolved': {
+      const rest: Record<SessionId, PendingPermission> = {};
+      for (const [sid, p] of Object.entries(state.pendingPermissionsBySession) as [
+        SessionId,
+        PendingPermission,
+      ][]) {
+        if (p.requestId !== ev.requestId) rest[sid] = p;
+      }
+      return {
+        ...state,
+        pendingPermissionsBySession: rest,
+        pendingPermission:
+          state.pendingPermission?.requestId === ev.requestId ? null : state.pendingPermission,
+        lastAction: `event:permission.resolved(${ev.requestId})`,
+      };
+    }
     case 'context.compacted':
     case 'budget.alert':
     case 'loop.guard':
@@ -723,7 +829,6 @@ function reduceEvent(state: SessionState, sessionId: SessionId, ev: AgentEvent):
     case 'subagent.completed':
     case 'memory.updated':
     case 'index.progress':
-    case 'permission.requested':
     case 'runtime.recovered':
       return { ...state, lastAction: `event:${ev.kind}` };
     // §human-input §cross-restart-recovery（实时下发补齐）：ask_user 用户提交答案
@@ -737,9 +842,7 @@ function reduceEvent(state: SessionState, sessionId: SessionId, ev: AgentEvent):
     //   - seqGuard 已在 case 'event' 处理（重复 user.choice.recorded 也被守卫）。
     case 'user.choice.recorded': {
       const sid = ev.sessionId;
-      const text = (ev.message.parts ?? [])
-        .map((p) => (p.type === 'text' ? p.text : ''))
-        .join('');
+      const text = (ev.message.parts ?? []).map((p) => (p.type === 'text' ? p.text : '')).join('');
       const ucMeta = ev.message.meta?.userChoice ?? null;
       const newMsg: StoreMessage = {
         id: `user_choice-live-${ev.message.id}`,

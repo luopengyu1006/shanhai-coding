@@ -34,6 +34,8 @@ import {
 export interface SessionHistorySummary {
   id: SessionId;
   title: string;
+  /** 会话绑定的项目目录（多项目并行：侧栏按它区分上下文） */
+  workspaceRoot: string;
   projectKey: string;
   status: 'idle' | 'running' | 'awaiting_permission' | 'paused' | 'failed' | 'archived';
   tags: string[];

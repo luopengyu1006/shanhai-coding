@@ -1,6 +1,6 @@
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
-import { formatSessionDate, SessionList } from './SessionList.tsx';
+import { formatSessionDate, SessionList, sessionProjectLabel } from './SessionList.tsx';
 
 describe('components/session/SessionList', () => {
   const sessions = [
@@ -33,6 +33,42 @@ describe('components/session/SessionList', () => {
     );
     expect(html).toMatch(/<li[^>]*data-active="true"[^>]*data-session-id="a"/);
     expect(html).toMatch(/<li[^>]*data-active="false"[^>]*data-session-id="b"/);
+  });
+
+  it('展示会话绑定的项目名（多项目并行）', () => {
+    const html = renderToStaticMarkup(
+      <SessionList
+        sessions={[
+          { ...sessions[0]!, workspaceRoot: 'd:/work/alpha' },
+          { ...sessions[1]!, workspaceRoot: 'd:/work/beta' },
+        ]}
+        activeSessionId="a"
+        onSelect={() => undefined}
+        onCreate={() => undefined}
+      />,
+    );
+    expect(html).toContain('session-item-project');
+    expect(html).toContain('alpha');
+    expect(html).toContain('beta');
+    expect(html.match(/data-testid="session-item-project"/g)).toHaveLength(2);
+  });
+
+  it('未绑定目录时不渲染项目徽标', () => {
+    const html = renderToStaticMarkup(
+      <SessionList
+        sessions={sessions}
+        activeSessionId="a"
+        onSelect={() => undefined}
+        onCreate={() => undefined}
+      />,
+    );
+    expect(html).not.toContain('session-item-project');
+  });
+
+  it('sessionProjectLabel 兼容两种分隔符', () => {
+    expect(sessionProjectLabel('d:/work/alpha')).toBe('alpha');
+    expect(sessionProjectLabel('d:\\work\\beta')).toBe('beta');
+    expect(sessionProjectLabel(undefined)).toBe('');
   });
 
   // docs/PLAN-multi-session-parallel P5：并行运行徽标

@@ -812,3 +812,39 @@
   background: linear-gradient(90deg, transparent, var(--zh-err) 50%, transparent);
   box-shadow: 0 0 12px rgba(224, 122, 107, 0.4);
 }
+
+/* ─── 会话级项目徽标（多项目并行） ──────────────────────────────────────
+ * 侧栏每条会话展示其绑定的项目名，避免「同一条消息发错项目」。
+ * 与 .updated 同处一行，用 sans + 铜金色与宋体标题拉开层次。
+ */
+.session-list .session-item-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.session-list .session-item-meta .updated {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.session-list .session-item-project {
+  flex: 0 1 auto;
+  max-width: 96px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 0 5px;
+  font-family: var(--zh-font-sans);
+  font-size: 10px;
+  line-height: 1.5;
+  letter-spacing: 0.04em;
+  color: var(--zh-bronze-strong);
+  background: var(--zh-bg-inset);
+  border: 1px solid var(--zh-ink-faint);
+  border-radius: 2px;
+}
+.session-list li[data-active="true"] .session-item-project {
+  color: var(--zh-vermilion-strong);
+  border-color: var(--zh-vermilion-soft);
+}

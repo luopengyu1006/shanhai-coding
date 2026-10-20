@@ -27,7 +27,12 @@ import type { AppProps } from '../main.tsx';
 import type { DashboardV2State } from './dashboard-v2-store.ts';
 import type { McpState } from './mcp-store.ts';
 import type { PermissionState } from './permission-store.ts';
-import type { SessionState, StoreDashboard, StoreMessage } from './session-store.ts';
+import type {
+  PendingPermission,
+  SessionState,
+  StoreDashboard,
+  StoreMessage,
+} from './session-store.ts';
 import { selectRunningSessionIds } from './session-store.ts';
 import type { SkillsState } from './skills-store.ts';
 import type { TaskState } from './task-store.ts';
@@ -104,6 +109,33 @@ function mergeSessionStore(merged: AppProps, sessionStore: SessionState): AppPro
     dashboard: projectDashboard(sessionStore.dashboard, merged.dashboard),
     // docs/PLAN-multi-session-parallel P5：侧栏并行运行徽标——只派生 sid 集合
     runningSessionIds: selectRunningSessionIds(sessionStore),
+    // 人工审核：store 的 projected pendingPermission 覆盖 AppProps 基线
+    pendingPermission: projectPendingPermission(
+      sessionStore.pendingPermission,
+      merged.pendingPermission,
+    ),
+  };
+}
+
+/**
+ * 人工审核挂起项投影：PendingPermission(detail) → AppProps.pendingPermission(扁平字段)。
+ *   PermissionDetail 是 Guard 的结构化描述；UI 只需要标题 / 命令 / findings 等展示字段。
+ */
+export function projectPendingPermission(
+  pending: PendingPermission | null,
+  fallback: AppProps['pendingPermission'] = null,
+): NonNullable<AppProps['pendingPermission']> | null {
+  if (!pending) return fallback ?? null;
+  const d = pending.detail;
+  return {
+    sessionId: pending.sessionId,
+    requestId: pending.requestId,
+    tool: d.toolName,
+    tier: d.tier,
+    argsSummary: d.argsSummary ?? '',
+    ...(d.command ? { command: d.command } : {}),
+    ...(d.findings ? { findings: d.findings } : {}),
+    ...(d.requiresReview === true ? { requiresReview: true } : {}),
   };
 }
 

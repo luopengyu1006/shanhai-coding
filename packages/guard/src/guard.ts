@@ -6,10 +6,19 @@ import type {
   PermissionEffect,
   PermissionRule,
   PermissionTier,
+  SensitiveFinding,
   YoloConfirmation,
 } from '@shanhai/contracts';
 import { canonicalStringify } from '@shanhai/contracts';
 import { sha256Hex } from '@shanhai/contracts/utils/sha256';
+import { type CacheStats, DecisionCache, makeDecisionKey } from './decision-cache.ts';
+import { normalizePath } from './paths.ts';
+import { scanSensitiveOperations } from './sensitive-operation.ts';
+import { canonicalizeWorkspaceRoot, WorkspaceBinder } from './workspace.ts';
+
+export { normalizePath } from './paths.ts';
+export type { WorkspaceBinderOptions, WorkspaceBindingErrorCode } from './workspace.ts';
+export { WorkspaceBinder, WorkspaceBindingError } from './workspace.ts';
 
 export interface GuardState {
   rules: PermissionRule[];
@@ -21,14 +30,26 @@ export interface GuardState {
   };
 }
 
+export interface GuardCacheOptions {
+  enabled?: boolean;
+  maxEntries?: number;
+  ttlMs?: number;
+}
+
 export interface GuardOptions {
   workspaceRoot: string;
   additionalRoots?: string[];
+  /** 权限决策缓存；默认开启，可用 enabled:false 关闭 */
+  cache?: GuardCacheOptions;
 }
 
 export class Guard {
   private readonly workspaceRoot: string;
   private readonly additionalRoots: string[];
+  private readonly binder: WorkspaceBinder;
+  /** 按会话工作区根缓存 binder（多项目并行会话各用自己的边界判定） */
+  private readonly binders = new Map<string, WorkspaceBinder>();
+  private readonly cache: DecisionCache<AuthorizeOutcome> | null;
   private readonly rules = new Map<string, PermissionRule>();
   private yolo: GuardState['yolo'] = {
     active: false,
@@ -40,32 +61,98 @@ export class Guard {
   constructor(opts: GuardOptions) {
     this.workspaceRoot = opts.workspaceRoot;
     this.additionalRoots = opts.additionalRoots ?? [];
+    // Guard 允许绑定不存在的路径（测试 / 延迟创建），目录存在性校验在
+    //   WorkspaceBinder.bind（用户选目录入口）做。
+    this.binder = new WorkspaceBinder({
+      root: opts.workspaceRoot,
+      additionalRoots: this.additionalRoots,
+      requireExisting: false,
+    });
+    this.cache =
+      opts.cache?.enabled === false
+        ? null
+        : new DecisionCache<AuthorizeOutcome>({
+            ...(opts.cache?.maxEntries !== undefined ? { maxEntries: opts.cache.maxEntries } : {}),
+            ...(opts.cache?.ttlMs !== undefined ? { ttlMs: opts.cache.ttlMs } : {}),
+          });
   }
 
   async authorize(req: AuthorizeRequest): Promise<AuthorizeOutcome> {
     const detail = req.detail;
-    const viaYolo = this.authorizeViaYolo(req);
+    const binder = this.binderFor(req.workspaceRoot);
+    const key = this.cacheKey(detail, binder);
+    const cached = this.cache?.get(key);
+    if (cached) return cached;
+
+    const findings = scanSensitiveOperations({
+      toolName: detail.toolName,
+      tier: detail.tier,
+      args: detail.args,
+      binder,
+    });
+    const critical = findings.filter((f) => f.severity === 'critical');
+
+    // 关键项（越界执行 / 提权 / 破坏性）不可被 YOLO、allow 规则或缓存豁免：
+    //   每次都必须由人确认，因此不进缓存。
+    if (critical.length > 0) {
+      return {
+        allowed: 'ask',
+        request: withFindings(detail, findings, true),
+        findings,
+        requiresReview: true,
+      };
+    }
+
+    const outcome = this.decide(detail, findings, binder);
+    if (outcome.allowed !== 'ask') this.cache?.set(key, outcome);
+    return outcome;
+  }
+
+  /** 取本会话的工作区绑定器；未指定 / 空串时退回默认根 */
+  private binderFor(workspaceRoot: string | undefined): WorkspaceBinder {
+    if (workspaceRoot === undefined || workspaceRoot === '') return this.binder;
+    const key = canonicalizeWorkspaceRoot(workspaceRoot);
+    const cached = this.binders.get(key);
+    if (cached) return cached;
+    const binder = new WorkspaceBinder({
+      root: workspaceRoot,
+      additionalRoots: this.additionalRoots,
+      requireExisting: false,
+    });
+    this.binders.set(key, binder);
+    return binder;
+  }
+
+  private decide(
+    detail: PermissionDetail,
+    findings: SensitiveFinding[],
+    binder: WorkspaceBinder,
+  ): AuthorizeOutcome {
+    const viaYolo = this.authorizeViaYolo(detail, binder);
     if (viaYolo !== null) return viaYolo;
 
     const viaRule = this.authorizeViaRule(detail);
     if (viaRule !== null) return viaRule;
 
-    if (detail.tier === 'read' && !this.isOutsideWorkspace(req)) {
+    if (detail.tier === 'read' && !this.isOutsideWorkspace(detail, binder)) {
       return { allowed: true, via: 'tier_readonly' };
     }
-    return { allowed: 'ask', request: detail };
+    return {
+      allowed: 'ask',
+      request: withFindings(detail, findings, false),
+      ...(findings.length > 0 ? { findings } : {}),
+    };
   }
 
-  private authorizeViaYolo(req: AuthorizeRequest): AuthorizeOutcome | null {
-    if (!this.isYoloEnabled() || !this.yoloAppliesForWorkspace()) return null;
-    const detail = req.detail;
+  private authorizeViaYolo(
+    detail: PermissionDetail,
+    binder: WorkspaceBinder,
+  ): AuthorizeOutcome | null {
+    // YOLO 只对「开启时所在的项目」有效：切到别的项目后必须重新授权
+    if (!this.isYoloEnabled() || !this.yoloAppliesForWorkspace(binder.root)) return null;
     if (detail.tier === 'destructive') return { allowed: 'ask', request: detail };
-    if (this.isOutsideWorkspace(req)) return { allowed: 'ask', request: detail };
-    if (detail.tier === 'execute') return { allowed: true, via: 'yolo' };
-    if (detail.tier === 'write' || detail.tier === 'network' || detail.tier === 'read') {
-      return { allowed: true, via: 'yolo' };
-    }
-    return null;
+    if (this.isOutsideWorkspace(detail, binder)) return { allowed: 'ask', request: detail };
+    return { allowed: true, via: 'yolo' };
   }
 
   private authorizeViaRule(detail: PermissionDetail): AuthorizeOutcome | null {
@@ -95,11 +182,14 @@ export class Guard {
       hitCount: 0,
     };
     this.rules.set(rule.id, rule);
+    // 规则变化 → 已缓存的决策可能失效，必须整表清空（正确性优先于命中率）
+    this.cache?.clear();
     return { ...rule };
   }
 
   async removeRule(id: string): Promise<void> {
     this.rules.delete(id);
+    this.cache?.clear();
   }
 
   isYoloEnabled(): boolean {
@@ -118,30 +208,51 @@ export class Guard {
       expiresAt: confirmation.expiresAt ?? new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
       understoodRisks: confirmation.understoodRisks,
     };
+    this.cache?.clear();
   }
 
-  private yoloAppliesForWorkspace(): boolean {
-    return this.yolo.workspaceRoot === this.workspaceRoot;
+  /** 目录绑定信息（root 已归一化） */
+  get binding() {
+    return this.binder.binding;
   }
 
-  private isOutsideWorkspace(_req: AuthorizeRequest): boolean {
-    const args = _req.detail.args as
-      | { path?: string; cwd?: string; pathGlobs?: string[] }
+  /** 权限决策缓存命中情况；接到 telemetry 后可观测命中率 */
+  cacheStats(): CacheStats | null {
+    return this.cache?.stats() ?? null;
+  }
+
+  clearCache(): void {
+    this.cache?.clear();
+    this.binder.clearCache();
+  }
+
+  private cacheKey(detail: PermissionDetail, binder: WorkspaceBinder): string {
+    // binder.root 参与键：两个项目里相同的相对路径不能互相命中缓存。
+    const base = `${normalizePath(binder.root)}|${makeDecisionKey(detail, binder)}`;
+    // YOLO 开关参与键：开关切换后旧决策自然失配（TTL 之外的第二道保险）
+    return `${base}|yolo=${this.isYoloEnabled() ? '1' : '0'}`;
+  }
+
+  private yoloAppliesForWorkspace(workspaceRoot: string): boolean {
+    if (this.yolo.workspaceRoot === null) return false;
+    return canonicalizeWorkspaceRoot(this.yolo.workspaceRoot) === workspaceRoot;
+  }
+
+  private isOutsideWorkspace(detail: PermissionDetail, binder: WorkspaceBinder): boolean {
+    const args = detail.args as
+      | { path?: string; cwd?: string; pathGlobs?: string[]; paths?: string[]; targets?: string[] }
       | undefined;
-    const candidates = [args?.path, args?.cwd, ...(args?.pathGlobs ?? [])].filter(
-      (s): s is string => typeof s === 'string',
-    );
+    const candidates = [
+      args?.path,
+      args?.cwd,
+      ...(args?.paths ?? []),
+      ...(args?.targets ?? []),
+      ...(args?.pathGlobs ?? []),
+    ].filter((s): s is string => typeof s === 'string' && s !== '');
     if (candidates.length === 0) return false;
-    return candidates.some((p) => !this.isInsideAllowedRoot(p));
-  }
-
-  private isInsideAllowedRoot(p: string): boolean {
-    const norm = normalizePath(p);
-    if (normalizePath(this.workspaceRoot) === norm) return true;
-    if (norm.startsWith(`${normalizePath(this.workspaceRoot)}/`)) return true;
-    return this.additionalRoots.some(
-      (r) => norm === normalizePath(r) || norm.startsWith(`${normalizePath(r)}/`),
-    );
+    // 相对路径以工作区根为基准解析：`src/index.ts` 与 `<root>/src/index.ts`
+    //   必须得到同一结论，否则每次相对路径调用都会被误判越界。
+    return candidates.some((p) => !binder.contains(p));
   }
 
   private matchesRule(r: PermissionRule, detail: PermissionDetail): boolean {
@@ -181,13 +292,17 @@ export class Guard {
   }
 }
 
-export function normalizePath(p: string): string {
-  let s = p.replace(/\\/g, '/');
-  const isWin = process.platform === 'win32';
-  if (isWin) s = s.toLowerCase();
-  s = s.replace(/\/+/g, '/');
-  if (s.length > 1 && s.endsWith('/')) s = s.slice(0, -1);
-  return s;
+function withFindings(
+  detail: PermissionDetail,
+  findings: SensitiveFinding[],
+  requiresReview: boolean,
+): PermissionDetail {
+  if (findings.length === 0) return detail;
+  return {
+    ...detail,
+    findings,
+    ...(requiresReview ? { requiresReview: true } : {}),
+  };
 }
 
 function picomatchLite(pattern: string, str: string): boolean {

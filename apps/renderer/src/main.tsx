@@ -1,3 +1,4 @@
+import type { RunStatus, SensitiveFinding, UserQuestion } from '@shanhai/contracts';
 import { Fragment, type ReactNode, useCallback, useEffect, useRef, useState } from 'react';
 import { type ChannelStatus, ChannelStatusBar } from './app/channel-status.tsx';
 import {
@@ -18,17 +19,17 @@ import type {
 } from './app/mcp-settings-panel.tsx';
 import { ModelSwitcher } from './app/model-switcher.tsx';
 import type { PermissionRuleView, PermissionScope } from './app/permission-rules.tsx';
+import { ProjectSwitcher, type WorkspaceProjectItem } from './app/project-switcher.tsx';
 import type { SkillCatalogView, SkillsOriginFilter } from './app/skills-catalog.tsx';
 import type { ScheduledTaskView, TaskKind, TaskRunView } from './app/task-panel.tsx';
 import { type SpanDetailView, type SpanView, TracePanel } from './app/trace.tsx';
+import { AskUserDialog } from './components/chat/AskUserDialog.tsx';
 import {
   RunBubble,
   type RunToolCallLite,
   UserChoiceBubble,
   UserMessageBubble,
 } from './components/chat/ChatMessage.tsx';
-import { AskUserDialog } from './components/chat/AskUserDialog.tsx';
-import type { RunStatus, UserQuestion } from '@shanhai/contracts';
 import { SettingsDialog, type SettingsTab } from './components/overlays/SettingsDialog.tsx';
 import { TaskDrawer } from './components/overlays/TaskDrawer.tsx';
 import { SessionList } from './components/session/SessionList.tsx';
@@ -49,7 +50,7 @@ export interface YoloRiskItem {
 }
 
 export interface AppProps {
-  sessions: Array<{ id: string; title: string; updatedAt: string }>;
+  sessions: Array<{ id: string; title: string; updatedAt: string; workspaceRoot?: string }>;
   activeSessionId: string | null;
   busy: boolean;
   // docs/PLAN-multi-session-parallel P5：并行运行中 sessionId 集合（侧栏徽标 + tab 状态）；
@@ -231,12 +232,38 @@ export interface AppProps {
     isError: boolean;
   }>;
   pendingPermission?: {
+    sessionId: string;
+    requestId: string;
     tool: string;
     tier: 'read' | 'write' | 'execute' | 'network' | 'destructive';
     argsSummary: string;
     diffPreview?: string;
     command?: string;
+    /** 敏感操作判定结果（越界 / 外部脚本 / 提权 / 破坏性 …） */
+    findings?: readonly SensitiveFinding[];
+    /** true = critical 敏感项，只允许「仅本次允许」 */
+    requiresReview?: boolean;
   } | null;
+  /**
+   * 项目（工作区）绑定视图。缺省 = caller 未接 workspace IPC，不渲染切换器。
+   */
+  workspace?: {
+    activeRoot: string | null;
+    projects: readonly WorkspaceProjectItem[];
+    busy: boolean;
+    error: string | null;
+    /**
+     * 'session' = 有活动会话，绑定直接作用于它；
+     * 'draft' = 尚未建会话，绑定只作为下一个新会话的默认目录。
+     */
+    context?: 'session' | 'draft';
+  };
+  /** 打开系统目录选择器并绑定为当前项目 */
+  onPickWorkspace?(): void;
+  /** 切换到已登记项目 */
+  onOpenWorkspace?(root: string): void;
+  /** 从列表移除项目（不删除磁盘目录） */
+  onRemoveWorkspace?(root: string): void;
   onSend(text: string): void;
   onInterrupt(): void;
   onDecidePermission(
@@ -254,12 +281,15 @@ export interface AppProps {
   } | null;
   // §human-input §Bug2：所有挂起请求的 per-session 缓存 —— 给侧栏 SessionList
   //   用于「哪些 session 有未答 ask」徽标 + 派生 selectedSessionIds-by-pending。
-  pendingQuestionsBySession?: Record<string, {
-    sessionId: string;
-    requestId: string;
-    runId: string;
-    questions: readonly UserQuestion[];
-  }>;
+  pendingQuestionsBySession?: Record<
+    string,
+    {
+      sessionId: string;
+      requestId: string;
+      runId: string;
+      questions: readonly UserQuestion[];
+    }
+  >;
   onAnswerQuestion?(input: {
     sessionId: string;
     requestId: string;
@@ -552,6 +582,10 @@ function ZhTopbar({
   rightVisible,
   taskDrawerOpen,
   settingsOpen,
+  workspace,
+  onPickWorkspace,
+  onOpenWorkspace,
+  onRemoveWorkspace,
   onToggleLeft,
   onToggleRight,
   onOpenTaskDrawer,
@@ -563,6 +597,10 @@ function ZhTopbar({
   rightVisible: boolean;
   taskDrawerOpen: boolean;
   settingsOpen: boolean;
+  workspace?: AppProps['workspace'];
+  onPickWorkspace?: (() => void) | undefined;
+  onOpenWorkspace?: ((root: string) => void) | undefined;
+  onRemoveWorkspace?: ((root: string) => void) | undefined;
   onToggleLeft(): void;
   onToggleRight(): void;
   onOpenTaskDrawer(): void;
@@ -592,6 +630,21 @@ function ZhTopbar({
           <span className="zh-brand-name-en">shanhai-coding</span>
         </span>
       </div>
+
+      {/* 项目（工作区）切换：绑定目录 / 多项目切换。
+          仅当 caller 接了 workspace IPC 才渲染（向后兼容旧装配 / 测试）。 */}
+      {workspace && onPickWorkspace && onOpenWorkspace && onRemoveWorkspace ? (
+        <ProjectSwitcher
+          activeRoot={workspace.activeRoot}
+          projects={workspace.projects}
+          busy={workspace.busy}
+          error={workspace.error}
+          {...(workspace.context ? { context: workspace.context } : {})}
+          onPick={onPickWorkspace}
+          onOpen={onOpenWorkspace}
+          onRemove={onRemoveWorkspace}
+        />
+      ) : null}
 
       {/* 视图模式切换（三档：仅中 / 含左 / 全） */}
       <nav className="zh-view-toggle" aria-label="视图布局">
@@ -1083,6 +1136,10 @@ export function App(props: AppProps): ReactNode {
         rightVisible={rightVisible}
         taskDrawerOpen={taskDrawerOpen}
         settingsOpen={settingsOpen}
+        {...(props.workspace ? { workspace: props.workspace } : {})}
+        {...(props.onPickWorkspace ? { onPickWorkspace: props.onPickWorkspace } : {})}
+        {...(props.onOpenWorkspace ? { onOpenWorkspace: props.onOpenWorkspace } : {})}
+        {...(props.onRemoveWorkspace ? { onRemoveWorkspace: props.onRemoveWorkspace } : {})}
         onToggleLeft={toggleLeft}
         onToggleRight={toggleRight}
         onOpenTaskDrawer={openTaskDrawer}
@@ -1326,6 +1383,10 @@ function buildOverlayNodes(props: AppProps): {
         ? { diffPreview: props.pendingPermission.diffPreview }
         : {})}
       {...(props.pendingPermission?.command ? { command: props.pendingPermission.command } : {})}
+      {...(props.pendingPermission?.findings ? { findings: props.pendingPermission.findings } : {})}
+      {...(props.pendingPermission?.requiresReview
+        ? { requiresReview: props.pendingPermission.requiresReview }
+        : {})}
       onDecide={props.onDecidePermission}
     />
   );
@@ -1348,14 +1409,20 @@ function buildOverlayNodes(props: AppProps): {
       requestId={props.pendingQuestion?.requestId ?? ''}
       runId={(props.pendingQuestion?.runId ?? '') as never}
       questions={props.pendingQuestion?.questions ?? []}
-      onSubmit={props.onAnswerQuestion ?? ((input) => {
-        // eslint-disable-next-line no-console
-        console.warn('[AskUserDialog] onAnswerQuestion callback missing; input=', input);
-      })}
-      onCancel={props.onCancelQuestion ?? ((input) => {
-        // eslint-disable-next-line no-console
-        console.warn('[AskUserDialog] onCancelQuestion callback missing; input=', input);
-      })}
+      onSubmit={
+        props.onAnswerQuestion ??
+        ((input) => {
+          // eslint-disable-next-line no-console
+          console.warn('[AskUserDialog] onAnswerQuestion callback missing; input=', input);
+        })
+      }
+      onCancel={
+        props.onCancelQuestion ??
+        ((input) => {
+          // eslint-disable-next-line no-console
+          console.warn('[AskUserDialog] onCancelQuestion callback missing; input=', input);
+        })
+      }
     />
   );
   return { yoloNode, uncommittedNode, permissionDialogNode, askUserDialogNode };

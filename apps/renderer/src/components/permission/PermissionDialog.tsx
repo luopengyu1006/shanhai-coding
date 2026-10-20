@@ -2,8 +2,13 @@
 // permission/PermissionDialog.tsx
 // 阶段 A.4 抽取自 src/app/layout.tsx（原行 62-70,72-110）
 // 仅迁移组件本体；事件 / 状态由调用方通过 props 注入，便于单元测试。
+//
+// v1.100（工作区绑定）：
+//   - 展示 Guard 的敏感判定 findings（越界 / 外部脚本 / 提权 / 破坏性…）
+//   - requiresReview=true（critical）时只保留「允许一次 / 拒绝」，并明示不记规则
 // ============================================================================
 
+import type { SensitiveFinding, SensitivityKind } from '@shanhai/contracts';
 import type { ReactNode } from 'react';
 
 export interface PermissionDialogProps {
@@ -13,6 +18,10 @@ export interface PermissionDialogProps {
   argsSummary: string;
   diffPreview?: string;
   command?: string;
+  /** 敏感操作判定结果（来自 Guard.scanSensitiveOperations） */
+  findings?: readonly SensitiveFinding[];
+  /** true = critical 项：只能「仅本次允许」 */
+  requiresReview?: boolean;
   onDecide(decision: 'allow' | 'deny' | 'allow_session' | 'allow_project' | 'allow_global'): void;
 }
 
@@ -30,6 +39,17 @@ const TIER_LABEL: Record<PermissionDialogProps['tier'], string> = {
   execute: '行 · 执行',
   network: '网 · 网络',
   destructive: '毁 · 破坏',
+};
+
+/** 敏感项类别 → 印章旁的短标签 */
+const KIND_LABEL: Record<SensitivityKind, string> = {
+  outside_workspace: '越界路径',
+  external_script: '外部脚本',
+  inline_interpreter: '内联代码',
+  privilege_escalation: '请求提权',
+  destructive_command: '破坏性命令',
+  secret_access: '凭证访问',
+  remote_code_pipe: '远程代码',
 };
 
 interface DecisionDef {
@@ -55,12 +75,19 @@ export function PermissionDialog({
   argsSummary,
   diffPreview,
   command,
+  findings,
+  requiresReview,
   onDecide,
 }: PermissionDialogProps): ReactNode | null {
   if (!visible) return null;
+  const critical = requiresReview === true;
+  // critical 项不提供「记住」：一次审核不能永久扩大权限边界
+  const decisions = critical
+    ? DECISIONS.filter((d) => d.key === 'allow' || d.key === 'deny')
+    : DECISIONS;
   return (
     <div role="dialog" aria-modal="true" className="permission-dialog">
-      <div className="permission-card" data-tier={tier}>
+      <div className="permission-card" data-tier={tier} data-review={critical ? 'true' : 'false'}>
         {/* 顶部小楣头：tier 字符印 + 标题 */}
         <header className="permission-card-head">
           <span className="permission-tier-seal" aria-hidden="true" data-tier={tier}>
@@ -79,13 +106,6 @@ export function PermissionDialog({
 
         <p className="permission-args">{argsSummary}</p>
 
-        {diffPreview ? (
-          <div className="permission-preview-wrap">
-            <div className="permission-preview-tag">DIFF</div>
-            <pre className="permission-preview">{diffPreview}</pre>
-          </div>
-        ) : null}
-
         {command ? (
           <div className="permission-cmd-wrap">
             <div className="permission-cmd-tag">CMD</div>
@@ -93,8 +113,44 @@ export function PermissionDialog({
           </div>
         ) : null}
 
+        {findings && findings.length > 0 ? (
+          <div className="permission-findings" data-testid="permission-findings">
+            <div className="permission-findings-tag">敏感判定 · Findings</div>
+            <ul className="permission-findings-list">
+              {findings.map((f) => (
+                <li
+                  key={`${f.kind}-${f.subject ?? f.detail}`}
+                  className="permission-finding"
+                  data-severity={f.severity}
+                >
+                  <span className="permission-finding-seal" aria-hidden="true">
+                    {f.severity === 'critical' ? '重' : '警'}
+                  </span>
+                  <span className="permission-finding-text">
+                    <span className="permission-finding-kind">{KIND_LABEL[f.kind]}</span>
+                    <span className="permission-finding-detail">{f.detail}</span>
+                  </span>
+                </li>
+              ))}
+            </ul>
+          </div>
+        ) : null}
+
+        {diffPreview ? (
+          <div className="permission-preview-wrap">
+            <div className="permission-preview-tag">DIFF</div>
+            <pre className="permission-preview">{diffPreview}</pre>
+          </div>
+        ) : null}
+
+        {critical ? (
+          <p className="permission-review-note" data-testid="permission-review-note">
+            此项属关键敏感操作：仅本次放行，不会写入允许规则；下次仍需你确认。
+          </p>
+        ) : null}
+
         <div className="permission-actions">
-          {DECISIONS.map((d) => (
+          {decisions.map((d) => (
             <button
               key={d.key}
               type="button"

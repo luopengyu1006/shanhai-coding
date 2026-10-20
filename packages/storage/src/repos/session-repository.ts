@@ -34,6 +34,11 @@ export interface SessionRow {
 export interface SessionSummary {
   id: SessionId;
   title: string;
+  /**
+   * 会话绑定的项目目录（v1.101 起随列表返回）。
+   *   多项目并行时侧栏需要直接展示「这条会话在哪个项目里」，避免切错上下文。
+   */
+  workspaceRoot: string;
   projectKey: ProjectKeyId;
   status: SessionStatus;
   tags: string[];
@@ -209,6 +214,7 @@ export class SessionRepository extends Repository {
     return rows.map((row) => ({
       id: row.id as SessionId,
       title: row.title,
+      workspaceRoot: row.workspace_root,
       projectKey: asProjectKeyId(row.project_key),
       status: row.status,
       tags: JSON.parse(row.tags_json) as string[],
@@ -217,6 +223,28 @@ export class SessionRepository extends Repository {
       updatedAt: row.updated_at as IsoTimestamp,
       lastEventSeq: row.last_event_seq,
     }));
+  }
+
+  /**
+   * 为已存在的会话改绑项目目录（多项目并行：每条会话独立绑定）。
+   *   * 同时更新 project_key（projectKey 由 workspaceRoot 稳定派生，必须一起换）
+   *   * 不存在 → 抛错（与 setTitle 一致）
+   */
+  setWorkspaceRoot(id: SessionId, workspaceRoot: string, projectKey: ProjectKeyId): Session {
+    const result = this.run(
+      `UPDATE session SET workspace_root = $workspace_root, project_key = $project_key,
+        updated_at = $now WHERE id = $id`,
+      {
+        $workspace_root: workspaceRoot,
+        $project_key: projectKey,
+        $now: new Date().toISOString(),
+        $id: id,
+      },
+    );
+    if (result.changes === 0) throw new Error(`session not found: ${id}`);
+    const updated = this.getById(id);
+    if (!updated) throw new Error(`session not found after update: ${id}`);
+    return updated;
   }
 
   setStatus(id: SessionId, status: SessionStatus): void {

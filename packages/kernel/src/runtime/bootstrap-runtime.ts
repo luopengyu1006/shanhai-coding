@@ -78,6 +78,7 @@ import type { DbHandle } from '@shanhai/storage';
 import {
   closeDb,
   EventStore,
+  HumanInputPendingRepository,
   MemoryRepository,
   openDb,
   runMigrations,
@@ -102,7 +103,6 @@ import {
   // ADR-0085 / P1-4：precondition-gate 需要 read-tracker 视图
   getReadTracker,
 } from '@shanhai/tools-builtin';
-import { HumanInputPendingRepository } from '@shanhai/storage';
 import {
   type AssembleContextFn,
   type AuthorizeAdapter,
@@ -110,6 +110,8 @@ import {
   createMemoryService,
   DefaultMarkdownWriter,
   GlobalCostCap,
+  InMemoryHumanInputBridge,
+  InMemoryHumanInputResumeStore,
   type SnapshotPort as KernelSnapshotPort,
   type MemoryService,
   MemoryStore,
@@ -119,13 +121,11 @@ import {
   RecoveryService,
   SessionHistoryService,
   SnapshotTimingScheduler,
+  SQLiteHumanInputBridge,
   ToolPipeline,
   type ToolPipelineHooks,
   ToolRegistry,
   WorkingMemoryService,
-  InMemoryHumanInputBridge,
-  InMemoryHumanInputResumeStore,
-  SQLiteHumanInputBridge,
 } from '../index.ts';
 import { renderMemoryBlock } from '../memory/memory-injector.ts';
 import { renderWorkingMemoryForInjection } from '../memory/working-memory-injector.ts';
@@ -320,6 +320,16 @@ export interface RuntimeBootstrapOptions {
   //   true 时 ask 分支静默放行并 stderr 警告；false 时 ask 分支按 deny 处理
   //   （旧行为，留给未来接 IPC 审批 UI 时使用）。
   headlessAutoApprove?: boolean;
+  /**
+   * 交互式审批回调（desktop 注入）。
+   *   注入后 ask 分支不再静默放行，而是 await 本回调 —— 由 UI 决定 allow / deny。
+   *   未注入时退回 headlessAutoApprove 行为（CLI / 测试不变）。
+   *   ctx 提供 sessionId / workspaceRoot，供 UI 展示「哪个项目、哪个会话」并要求人工审核。
+   */
+  requestPermissionDecision?: (
+    detail: import('@shanhai/contracts').PermissionDetail,
+    ctx: import('@shanhai/contracts').ToolExecutionContext,
+  ) => Promise<import('@shanhai/contracts').PermissionDecision>;
   // M3-02：测试旁路开关。当为 true 时 bootstrapRuntime 用 MockLocalEmbeddingAdapter
   //   替代 OnnxLocalEmbeddingAdapter（避免测试环境必须下载真实 ONNX 模型）。
   //   生产代码路径不应设置此标志（QQ-0006/ADR-0018：禁止静默占位）。
@@ -485,7 +495,12 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
   // M5-03.1 + P0-2 / ADR-0032：构造 ToolPipeline + orchestrator。
   //   拆出 helper 以让 bootstrapRuntime 的 cognitive complexity ≤ 15。
   const headlessAutoApprove = opts.headlessAutoApprove ?? true;
-  const pipeline = buildHeadlessToolPipeline(guard, kernelSnapshotPort, headlessAutoApprove);
+  const pipeline = buildHeadlessToolPipeline(
+    guard,
+    kernelSnapshotPort,
+    headlessAutoApprove,
+    opts.requestPermissionDecision,
+  );
 
   // §19 M5-17 / ADR-0051：tracer 缺省自建 TracerImpl（进程内）；通过 onSpanEnd sink
   //   把 end 后的 span 推到 TraceRepository（§12.1 trace 表）落盘。
@@ -547,16 +562,15 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
   //   写 user_choice message 到 EventStore。注入到 OrchestratorDeps.appendUserChoice：
   //   kernel 不强耦合 SessionHistoryService 类型（鸭子类型）—— 未来换实现零成本。
   //   historyService 已在同文件第 410 行构造，本闭包内可见。
-  const appendUserChoiceForRuntime: import('../orchestrator/orchestrator.ts').OrchestratorDeps['appendUserChoice'] = (
-    input,
-  ) =>
-    historyService.appendUserChoice(
-      input.sessionId,
-      input.questions,
-      input.answers,
-      input.runId,
-      new Date().toISOString() as import('@shanhai/contracts').IsoTimestamp,
-    );
+  const appendUserChoiceForRuntime: import('../orchestrator/orchestrator.ts').OrchestratorDeps['appendUserChoice'] =
+    (input) =>
+      historyService.appendUserChoice(
+        input.sessionId,
+        input.questions,
+        input.answers,
+        input.runId,
+        new Date().toISOString() as import('@shanhai/contracts').IsoTimestamp,
+      );
 
   const orchestrator = new Orchestrator({
     eventStore,
@@ -746,7 +760,11 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
   //   钩子（构造时 humanInput 还没拿到 orchestrator 引用，所以这里后置装配）。
   //   5min timeout 时 bridge 调 orchestrator.handleAskUserTimeout 自动收尾 run。
   humanInput.setOnTimeout(
-    (input: { requestId: import('@shanhai/contracts').HumanInputRequestId; runId: import('@shanhai/contracts').RunId; sessionId: import('@shanhai/contracts').SessionId }) => {
+    (input: {
+      requestId: import('@shanhai/contracts').HumanInputRequestId;
+      runId: import('@shanhai/contracts').RunId;
+      sessionId: import('@shanhai/contracts').SessionId;
+    }) => {
       void orchestrator
         .handleAskUserTimeout({
           requestId: input.requestId,
@@ -1458,6 +1476,10 @@ function buildHeadlessToolPipeline(
   guard: Guard,
   snapshot: ContractsSnapshotPort,
   headlessAutoApprove: boolean,
+  interactiveDecision?: (
+    detail: PermissionDetail,
+    ctx: import('@shanhai/contracts').ToolExecutionContext,
+  ) => Promise<PermissionDecision>,
 ): ToolPipeline {
   const authorize: AuthorizeAdapter = {
     async authorize(
@@ -1467,7 +1489,11 @@ function buildHeadlessToolPipeline(
       | { allowed: 'ask'; request: PermissionDetail }
       | { allowed: false; reason: string }
     > {
-      const outcome = await guard.authorize({ detail: req.detail });
+      // per-session 工作区根：多项目并行会话各自以自己的目录为越界基准
+      const outcome = await guard.authorize({
+        detail: req.detail,
+        ...(req.workspaceRoot !== undefined ? { workspaceRoot: req.workspaceRoot } : {}),
+      });
       if (outcome.allowed === true) return { allowed: true };
       if (outcome.allowed === false) {
         return { allowed: false, reason: outcome.reason };
@@ -1485,9 +1511,30 @@ function buildHeadlessToolPipeline(
     hooks?: ToolPipelineHooks;
     authorize: AuthorizeAdapter;
     snapshot: ContractsSnapshotPort;
-    requestPermissionDecision?: (detail: PermissionDetail) => Promise<PermissionDecision>;
+    requestPermissionDecision?: (
+      detail: PermissionDetail,
+      ctx: import('@shanhai/contracts').ToolExecutionContext,
+    ) => Promise<PermissionDecision>;
+    rememberPermission?: (
+      detail: PermissionDetail,
+      decision: PermissionDecision,
+    ) => Promise<void> | void;
   } = { authorize, snapshot };
-  if (headlessAutoApprove) {
+  // 「本会话 / 项目 / 全局允许」→ 落成 Guard 规则；critical 由 pipeline 侧拦截
+  opts.rememberPermission = async (detail, decision) => {
+    await guard.addRule({
+      scope: decision.scope,
+      projectKey: null,
+      sessionId: null,
+      match: { toolName: detail.toolName },
+      effect: 'allow',
+      fingerprint: '',
+    });
+  };
+  if (interactiveDecision) {
+    // 交互式审批优先：UI 未答前 run 挂起，等于真·人工审核。
+    opts.requestPermissionDecision = interactiveDecision;
+  } else if (headlessAutoApprove) {
     opts.requestPermissionDecision = async (
       detail: PermissionDetail,
     ): Promise<PermissionDecision> => {
@@ -1561,6 +1608,12 @@ function buildAssembleContext(opts: {
     const session: Session =
       (sessionRepo.getById(input.sessionId) as Session | null) ??
       makeStubSessionFromInput(input.sessionId, workspaceRoot);
+    // 工作区绑定：会话级 workspaceRoot 优先（多项目并行时各自的项目知识 / 路径提示
+    //   必须来自自己的目录），缺失时回退 runtime 默认根。
+    const effectiveWorkspaceRoot =
+      session.workspaceRoot && session.workspaceRoot.length > 0
+        ? session.workspaceRoot
+        : workspaceRoot;
     const now = new Date().toISOString();
     const history = input.history ?? [];
     const historyParts = history.map((h) => ({
@@ -1695,7 +1748,7 @@ function buildAssembleContext(opts: {
       memories: { renderedBlock: await recallMemoryBlock() },
       // L1.1 projectKnowledge loader 已实装（AGENTS.md + .shanhai/rules/*.md + package.json）
       //   预算由 loader 内部 enforce（12000 chars cap + 8000 chars cut for AGENTS/Agent）
-      projectKnowledge: loadProjectKnowledge({ workspaceRoot }),
+      projectKnowledge: loadProjectKnowledge({ workspaceRoot: effectiveWorkspaceRoot }),
       // L1.5 workingMemory render helper（MemoryService.snapshotWorkingMemory +
       //   renderWorkingMemoryForInjection 输出 §7.3 压缩视图）
       //   PromptBuildInput.workingMemory 形状是 { renderedBlock }；
@@ -1722,7 +1775,7 @@ function buildAssembleContext(opts: {
       ...(skillClassifierConfig ? { skillClassifierConfig } : {}),
       // L1.4：LoopGuard.getRecentNudgeMessages(5) 取最近 5 条 nudge 字符串
       loopGuardNudges: [...loopGuard.getRecentNudgeMessages()],
-      workspaceRoot,
+      workspaceRoot: effectiveWorkspaceRoot,
       platform: (process.platform === 'linux' ||
       process.platform === 'darwin' ||
       process.platform === 'win32'

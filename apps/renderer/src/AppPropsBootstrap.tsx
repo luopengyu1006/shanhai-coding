@@ -23,7 +23,7 @@
  *
  * 注意：本组件必须在 <StoreProvider> 内部挂载，hook 才能拿到 store。
  */
-import type { AgentEvent, RunId } from '@shanhai/contracts';
+import type { AgentEvent, RunId, WorkspaceListResult } from '@shanhai/contracts';
 import {
   type ReactNode,
   useCallback,
@@ -36,6 +36,7 @@ import {
 import { useShanhaiActions } from './hooks/useShanhaiActions.ts';
 import type { ShanhaiApi } from './ipc/bridge.ts';
 import { App, type AppProps } from './main.tsx';
+import { projectPendingPermission } from './store/store-to-props.ts';
 import { computeSyntheticBudget, syntheticBudgetRunIdFallback } from './store/synthetic-budget.ts';
 import {
   useDashboardV2Dispatch,
@@ -78,14 +79,176 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
   // §Models-rescue：onModelChanged 回调（ZhCenterColumn → ModelSwitcher.onChanged 写入）
   //   useCallback([]) 锁定引用稳定 —— 父组件 render 时不会传新函数 → ModelSwitcher
   //   不会因 prop 抖动重渲染。
-  const onModelChanged = useCallback(
-    (input: { modelId: string | null; model: unknown }): void => {
-      void input.model;
-      setCurrentModelId(input.modelId);
-    },
+  const onModelChanged = useCallback((input: { modelId: string | null; model: unknown }): void => {
+    void input.model;
+    setCurrentModelId(input.modelId);
+  }, []);
+  // ─── 工作区（项目目录）绑定：每条会话一个目录 ─────────────────────────
+  //   - 已登记项目列表来自主进程 workspaces.json（最近使用）
+  //   - 有 activeSessionId → 绑定 / 改绑该会话（session.setWorkspace）
+  //   - 尚未建会话（draft）→ 只记录「新会话默认目录」（workspace.open）
+  //   - 多项目并行：改绑只影响当前会话，其它会话保持各自目录
+  //
+  //   getWorkspaceRoot 用 ref 读取最新值：useShanhaiActions 内部的 useCallback
+  //   依赖稳定，避免 InputBox 因 deps 抖动重建。
+  const draftRootRef = useRef<string | null>(null);
+  const boundRootRef = useRef<string | null>(null);
+  const getWorkspaceRoot = useCallback(
+    (): string | null => draftRootRef.current ?? boundRootRef.current,
     [],
   );
-  const actions = useShanhaiActions(api, { getCurrentModelId });
+  const actions = useShanhaiActions(api, { getCurrentModelId, getWorkspaceRoot });
+
+  const [draftRoot, setDraftRoot] = useState<string | null>(null);
+  const [workspaceState, setWorkspaceState] = useState<WorkspaceListResult>({
+    activeRoot: null,
+    projects: [],
+  });
+  const [workspaceBusy, setWorkspaceBusy] = useState(false);
+  const [workspaceError, setWorkspaceError] = useState<string | null>(null);
+
+  const loadWorkspace = useCallback(async (): Promise<void> => {
+    if (!api) return;
+    try {
+      const env = await api.invoke('shanhai.workspace.list', {}, cryptoRid());
+      if (!env.ok || !env.result) return;
+      const next = env.result as WorkspaceListResult;
+      setWorkspaceState(next);
+      setDraftRoot((prev) => prev ?? next.activeRoot);
+    } catch {
+      // 主进程未接线（dev / 旧装配）→ 保持空态，切换器显示「未绑定项目」
+    }
+  }, [api]);
+  useEffect(() => {
+    void loadWorkspace();
+  }, [loadWorkspace]);
+
+  /**
+   * 把目录应用到「当前会话」；没有会话时只更新 draft 默认目录。
+   *   失败（目录不存在 / 磁盘根 / 会话运行中）写进 error，面板内直接可见。
+   */
+  const applyRoot = useCallback(
+    async (root: string): Promise<void> => {
+      if (!api) return;
+      const sid = store?.getState().activeSessionId ?? null;
+      setWorkspaceBusy(true);
+      setWorkspaceError(null);
+      try {
+        if (!sid) {
+          const env = await api.invoke('shanhai.workspace.open', { root }, cryptoRid());
+          if (!env.ok || !env.result) {
+            setWorkspaceError(workspaceErrorOf(env));
+            return;
+          }
+          setWorkspaceState(env.result as WorkspaceListResult);
+          setDraftRoot(root);
+          return;
+        }
+        const env = await api.invoke(
+          'shanhai.session.setWorkspace',
+          { sessionId: sid, root },
+          cryptoRid(),
+        );
+        if (!env.ok || !env.result) {
+          setWorkspaceError(workspaceErrorOf(env));
+          return;
+        }
+        const applied = env.result as { workspaceRoot: string };
+        store?.dispatch({
+          type: 'updateSessionWorkspace',
+          patch: { sessionId: sid, workspaceRoot: applied.workspaceRoot },
+        });
+        setDraftRoot(applied.workspaceRoot);
+        // 新目录已登记进「最近使用项目」，刷新列表
+        void loadWorkspace();
+      } catch (e) {
+        setWorkspaceError((e as Error).message);
+      } finally {
+        setWorkspaceBusy(false);
+      }
+    },
+    [api, store, loadWorkspace],
+  );
+
+  const onPickWorkspace = useCallback((): void => {
+    if (!api) return;
+    void (async () => {
+      setWorkspaceBusy(true);
+      setWorkspaceError(null);
+      try {
+        const env = await api.invoke('shanhai.workspace.pick', {}, cryptoRid());
+        if (!env.ok || !env.result) {
+          setWorkspaceError(workspaceErrorOf(env));
+          return;
+        }
+        const r = env.result as { cancelled?: boolean; state?: WorkspaceListResult };
+        if (r.state) setWorkspaceState(r.state);
+        if (r.cancelled === true) return;
+        const picked = r.state?.activeRoot ?? null;
+        if (picked) await applyRoot(picked);
+      } catch (e) {
+        setWorkspaceError((e as Error).message);
+      } finally {
+        setWorkspaceBusy(false);
+      }
+    })();
+  }, [api, applyRoot]);
+
+  const onOpenWorkspace = useCallback(
+    (root: string): void => {
+      void applyRoot(root);
+    },
+    [applyRoot],
+  );
+
+  const onRemoveWorkspace = useCallback(
+    (root: string): void => {
+      if (!api) return;
+      void (async () => {
+        setWorkspaceBusy(true);
+        setWorkspaceError(null);
+        try {
+          const env = await api.invoke('shanhai.workspace.remove', { root }, cryptoRid());
+          if (!env.ok || !env.result) {
+            setWorkspaceError(workspaceErrorOf(env));
+            return;
+          }
+          setWorkspaceState(env.result as WorkspaceListResult);
+          setDraftRoot((prev) => (prev === root ? null : prev));
+        } catch (e) {
+          setWorkspaceError((e as Error).message);
+        } finally {
+          setWorkspaceBusy(false);
+        }
+      })();
+    },
+    [api],
+  );
+
+  // ─── 人工审核决策 ────────────────────────────────────────────────────
+  //   乐观清卡（用户立即看到反馈）；主进程随后推 permission.resolved 兜底。
+  //   requestId 从 store 的 projected pendingPermission 取 —— 切 tab 后仍交给原 session。
+  const onDecidePermission = useCallback(
+    (decision: 'allow' | 'deny' | 'allow_session' | 'allow_project' | 'allow_global'): void => {
+      const pending = store?.getState().pendingPermission;
+      if (!pending || !api) return;
+      store?.dispatch({ type: 'pendingPermission/clear', sessionId: pending.sessionId });
+      void api
+        .invoke(
+          'shanhai.permission.decide',
+          { requestId: pending.requestId, decision, sessionId: pending.sessionId },
+          cryptoRid(),
+        )
+        .then((env) => {
+          if (!env.ok) {
+            // 超时 / 已处理：卡片已经清了，不打扰用户；仅诊断日志
+            // eslint-disable-next-line no-console
+            console.warn('[permission] decide failed:', env.error);
+          }
+        });
+    },
+    [api, store],
+  );
 
   // §Budget-synth-refactor：把合成逻辑提到 ./store/synthetic-budget.ts（纯函数），这里只剩：
   //   - dedupe ref（fingerprint 命中跳过 dispatch）
@@ -170,14 +333,14 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
         // §E bugfix：去掉重复的 store.dispatch —— SessionStore 不再由此 hook 推进。
         //   唯一推进路径：StoreProvider (use-session-store.tsx) 的 api.onEvent 订阅。
         //   此 hook 仅跑 SessionStore 之外的副作用。
-      // §Dashboard-v2-auto-refresh：事件流触发 schedule；
-      //   schedule 闭包里再读 fetchDashboardV2 / scopeRef（在 effect 执行时已就绪）。
-      //   - run.completed：usage 表新增一条记录 → 4 路聚合可能都变了
-      //   - cost.cap.exceeded：全局费用上限状态变了 → budgetStatus 必须重拉
-      //   - budget.update：长 LLM 任务期间每 ~2s 一次（reducer 端 1s 节流）；
-      //     加它是为了让 context% / cache ratio 在任务中间可见（run.completed
-      //     之前的窗口期有 partial data），由我们的 1.5s debounce 兜底，不会风暴。
-      if (
+        // §Dashboard-v2-auto-refresh：事件流触发 schedule；
+        //   schedule 闭包里再读 fetchDashboardV2 / scopeRef（在 effect 执行时已就绪）。
+        //   - run.completed：usage 表新增一条记录 → 4 路聚合可能都变了
+        //   - cost.cap.exceeded：全局费用上限状态变了 → budgetStatus 必须重拉
+        //   - budget.update：长 LLM 任务期间每 ~2s 一次（reducer 端 1s 节流）；
+        //     加它是为了让 context% / cache ratio 在任务中间可见（run.completed
+        //     之前的窗口期有 partial data），由我们的 1.5s debounce 兜底，不会风暴。
+        if (
           ev.kind === 'run.completed' ||
           ev.kind === 'cost.cap.exceeded' ||
           ev.kind === 'budget.update'
@@ -478,11 +641,7 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
             // §19 M5+ / v1.92+ Models-rescue：把 sessionId 透传，让 resolveWindowTokens
             //   走新 IPC shanhai.session.getActiveModel 拿 maxContext（旧路径读
             //   shanhai.config.get 已弃用）。lp 仍保留向后兼容（如未来 schema 调整）。
-            return resolveWindowTokens(
-              lp?.providerId ?? null,
-              lp?.modelId ?? null,
-              sessionId,
-            );
+            return resolveWindowTokens(lp?.providerId ?? null, lp?.modelId ?? null, sessionId);
           })(),
         ]);
         const aggResp = (aggEnv as { ok: boolean; result?: unknown }).result as
@@ -540,6 +699,33 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
     () => (store ? store.getState() : null),
     () => (store ? store.getState() : null),
   );
+
+  // ─── 会话级目录绑定：当前会话根 + draft 根 ───────────────────────────
+  //   boundRoot = 当前会话自己的目录；draftRoot = 尚未建会话时的默认目录。
+  //   ref 同步给 useShanhaiActions.getWorkspaceRoot，用于 session.create 时携带。
+  const activeSessionItem = state
+    ? (state.sessions.find((s) => s.id === state.activeSessionId) ?? null)
+    : null;
+  const boundWorkspaceRoot = activeSessionItem?.workspaceRoot ?? null;
+  useEffect(() => {
+    boundRootRef.current = boundWorkspaceRoot;
+  }, [boundWorkspaceRoot]);
+  useEffect(() => {
+    draftRootRef.current = draftRoot;
+  }, [draftRoot]);
+
+  /**
+   * 新建会话 = 回到 draft 态，并继承「当前会话目录」（没有则用最近使用目录）。
+   *   session.create 在首次发送时发生，由 getWorkspaceRoot 取 draftRoot。
+   */
+  const onCreateSession = useCallback((): void => {
+    const current = store?.getState();
+    const cur = current?.activeSessionId
+      ? current.sessions.find((s) => s.id === current.activeSessionId)
+      : null;
+    setDraftRoot(cur?.workspaceRoot ?? draftRoot);
+    void actions.onCreateSession();
+  }, [store, actions, draftRoot]);
 
   // ───────────────────────────────────────────────────────────────────
   // §Budget-synth-triggers — 让右栏在「重启」「切会话」「用户输入」「dashboard
@@ -731,9 +917,7 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
       // §19 M5+ / v1.92+ Models-rescue：模型切换回调（chat 头部 ModelSwitcher →
       //   ZhCenterColumn.onModelChanged → App.onModelChanged → 这里 setCurrentModelId）
       onModelChanged,
-      onCreateSession: () => {
-        void actions.onCreateSession();
-      },
+      // 新建会话：回到 draft 并继承当前会话目录（见上方 onCreateSession 包装）
       // §P2-D — 单条删除 / 全清（侧栏垃圾桶按钮 + × 按钮）
       onDeleteSession: (id: string): void => {
         void actions.deleteSessions({ ids: [id] });
@@ -746,6 +930,27 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
       //   api 为 null 时也提供函数（dashboardV2Store reducer 端兜底 → setError）。
       onRefreshDashboardV2,
       onChangeDashboardV2Scope,
+      // 工作区（项目目录）绑定：每条会话一个目录
+      //   - 有 activeSessionId → context='session'，面板标题/提示按「当前会话」措辞
+      //   - 否则 context='draft'，绑定只影响「下一个新会话」
+      //   - activeRoot 用于顶栏展示：优先当前会话自己的目录，其次 draft 默认目录
+      workspace: {
+        activeRoot: boundWorkspaceRoot ?? draftRoot,
+        projects: workspaceState.projects.map((p) => ({
+          ...p,
+          active: matchesRoot(p.root, boundWorkspaceRoot ?? draftRoot),
+        })),
+        busy: workspaceBusy,
+        error: workspaceError,
+        context: state?.activeSessionId ? 'session' : 'draft',
+      },
+      onPickWorkspace,
+      onOpenWorkspace,
+      onRemoveWorkspace,
+      onCreateSession,
+      // 人工审核：store 的 pendingPermission 投影 + 决策回传 IPC
+      pendingPermission: projectPendingPermission(state.pendingPermission),
+      onDecidePermission,
     };
   }, [
     emptyProps,
@@ -754,6 +959,16 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
     sessionDashboardState,
     onRefreshDashboardV2,
     onChangeDashboardV2Scope,
+    boundWorkspaceRoot,
+    draftRoot,
+    workspaceState.projects,
+    workspaceBusy,
+    workspaceError,
+    onPickWorkspace,
+    onOpenWorkspace,
+    onRemoveWorkspace,
+    onCreateSession,
+    onDecidePermission,
     // §Models-rescue：onModelChanged 引用稳定（useCallback []），可放可不放；
     //   显式列入更稳妥。
     onModelChanged,
@@ -844,4 +1059,16 @@ function firstErrorCode(envs: readonly unknown[]): string | undefined {
     if (!e.ok && e.error?.code) return e.error.code;
   }
   return undefined;
+}
+
+/** 仅用于 UI 高亮：宽松比较两个工作区根（分隔符 / 尾斜杠 / 大小写） */
+function matchesRoot(a: string | null, b: string | null): boolean {
+  if (!a || !b) return false;
+  const norm = (p: string): string => p.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+  return norm(a) === norm(b);
+}
+
+/** IPC 失败 → 用户可读文案（workspace.* / session.setWorkspace 共用） */
+function workspaceErrorOf(env: { error?: { userMessage?: string } }): string {
+  return env.error?.userMessage ?? '工作区操作失败';
 }

@@ -198,12 +198,14 @@ function addSessionToStore(
   store: ReturnType<typeof useSessionStoreHandle>,
   sid: SessionId,
   title = '新会话',
+  workspaceRoot?: string,
 ): void {
   if (!store || !sid) return;
   const item: SessionListItem = {
     id: sid,
     title,
     updatedAt: new Date().toISOString() as IsoTimestamp,
+    ...(workspaceRoot ? { workspaceRoot } : {}),
   };
   store.dispatch({ type: 'addSession', item });
 }
@@ -335,6 +337,12 @@ export function buildHistoryForSend(
 export interface UseShanhaiActionsDeps {
   /** 当前 chat 头部 ModelSwitcher 选中的 modelId；null = 无选择（落 echo） */
   getCurrentModelId?: () => string | null;
+  /**
+   * 新建会话时要绑定的项目目录（多项目并行：每条会话一个目录）。
+   *   null = 不显式指定，由主进程回退到「最近使用的项目」/ dataDir。
+   *   同样是 getter：目录在顶栏切换后，下一次新建要用新值。
+   */
+  getWorkspaceRoot?: () => string | null;
 }
 
 export function useShanhaiActions(
@@ -346,6 +354,7 @@ export function useShanhaiActions(
   //   render 传同一函数）—— 让下游 useCallback 的依赖数组不每次变，避免 onSend
   //   被重建导致 InputBox 失焦 / 草稿误清。
   const getCurrentModelId = deps.getCurrentModelId ?? ((): string | null => null);
+  const getWorkspaceRoot = deps.getWorkspaceRoot ?? ((): string | null => null);
 
   const appendMessage = useCallback(
     (sessionId: SessionId, msg: StoreMessage): void => {
@@ -391,18 +400,27 @@ export function useShanhaiActions(
       //   - 实时 getter 调用：onSend 时 ModelSwitcher 选了什么就用什么，
       //     不需要在 useCallback 依赖数组里挂 modelId（避免 InputBox 失焦）。
       const currentModelId = getCurrentModelId();
+      const workspaceRoot = getWorkspaceRoot();
       const env = await api.invoke(
         'shanhai.session.create',
-        currentModelId ? { modelId: currentModelId } : {},
+        {
+          ...(currentModelId ? { modelId: currentModelId } : {}),
+          ...(workspaceRoot ? { workspaceRoot } : {}),
+        },
         cryptoRandomId(),
       );
       if (env.ok && env.result && typeof env.result === 'object') {
-        const r = env.result as { sessionId?: string };
+        const r = env.result as { sessionId?: string; session?: { workspaceRoot?: string } };
         if (r.sessionId) {
           const sid = r.sessionId as SessionId;
           setActive(sid);
           ensureSubscribed(api, sid);
-          addSessionToStore(store, sid);
+          addSessionToStore(
+            store,
+            sid,
+            '新会话',
+            r.session?.workspaceRoot ?? workspaceRoot ?? undefined,
+          );
           return sid;
         }
       }
@@ -417,7 +435,7 @@ export function useShanhaiActions(
     setActive(devSid);
     addSessionToStore(store, devSid);
     return devSid;
-  }, [api, store, setActive, getCurrentModelId]);
+  }, [api, store, setActive, getCurrentModelId, getWorkspaceRoot]);
 
   const onSend = useCallback(
     (text: string): void => {
@@ -525,11 +543,15 @@ export function useShanhaiActions(
     }): Promise<void> => {
       if (!api) return;
       try {
-        const env = await api.invoke(
+        const env = (await api.invoke(
           'shanhai.question.answer',
           input as never,
           cryptoRandomId(),
-        ) as { ok: boolean; result?: { accepted: boolean }; error?: { code: string; userMessage: string } };
+        )) as {
+          ok: boolean;
+          result?: { accepted: boolean };
+          error?: { code: string; userMessage: string };
+        };
         if (env.ok) {
           store?.dispatch({
             type: 'pendingQuestion/clear',
@@ -559,17 +581,13 @@ export function useShanhaiActions(
   const onCancelQuestion = useCallback(
     // §Bug4：取消参数带 requestId —— 不再用 runId 推断（防止 stale 状态）。§Bug3：
     //   sessionId 也来自 store 真值（挂起发生时的 sid），不依赖 caller 传。
-    async (input: {
-      sessionId: string;
-      requestId: string;
-      runId: string;
-    }): Promise<void> => {
+    async (input: { sessionId: string; requestId: string; runId: string }): Promise<void> => {
       if (!api) return;
       // §human-input：取消必须有 requestId；store 全量缓存里查 ——
       //   即使用户已切到别的 session，仍能 cancel 那个 session 的 ask。
-      const sidFromCache = (Object.values(
-        store?.getState().pendingQuestionsBySession ?? {},
-      ).find((q) => q.requestId === input.requestId)?.sessionId ?? null) as string | null;
+      const sidFromCache = (Object.values(store?.getState().pendingQuestionsBySession ?? {}).find(
+        (q) => q.requestId === input.requestId,
+      )?.sessionId ?? null) as string | null;
       // requestId 必须能 match 到一条挂起；否则 safe noop（避免误清）
       const pendingAll = store?.getState().pendingQuestionsBySession ?? {};
       if (Object.values(pendingAll).every((q) => q.requestId !== input.requestId)) {
@@ -794,11 +812,11 @@ export function useShanhaiActions(
     //   listPending —— 把 SQLite-backed bridge 里仍挂起的 ask_user 推到 UI。
     //   失败静默（key=v1 IPC backend 未升级时本地 dev 不报错）。
     try {
-      const env = (await api.invoke(
-        'shanhai.humanInput.listPending',
-        {},
-        cryptoRandomId(),
-      )) as { ok: boolean; result?: { pending?: HumanInputPending[] }; error?: { code: string } };
+      const env = (await api.invoke('shanhai.humanInput.listPending', {}, cryptoRandomId())) as {
+        ok: boolean;
+        result?: { pending?: HumanInputPending[] };
+        error?: { code: string };
+      };
       if (env.ok && env.result?.pending && store) {
         // 把每条 pending 直接 dispatch 到 store.pendingQuestion 全量缓存。
         for (const p of env.result.pending) {
@@ -876,12 +894,15 @@ async function fetchSessionItems(api: ShanhaiApi): Promise<SessionListItem[]> {
   );
   if (!res.ok || !res.result) return [];
   const r = res.result as {
-    sessions: Array<{ id: string; title: string; updatedAt: string }>;
+    sessions: Array<{ id: string; title: string; updatedAt: string; workspaceRoot?: string }>;
   };
   return r.sessions.map((s) => ({
     id: s.id as SessionId,
     title: s.title,
     updatedAt: s.updatedAt as IsoTimestamp,
+    ...(typeof s.workspaceRoot === 'string' && s.workspaceRoot.length > 0
+      ? { workspaceRoot: s.workspaceRoot }
+      : {}),
   }));
 }
 

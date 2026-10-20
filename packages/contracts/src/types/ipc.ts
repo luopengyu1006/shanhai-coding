@@ -193,7 +193,14 @@ export type IpcChannel =
   | 'shanhai.models.testValidity'
   // §19 M5+ / v1.92+ Models-rescue：per-session 模型绑定（sessions.active_model_id）
   | 'shanhai.session.setActiveModel'
-  | 'shanhai.session.getActiveModel';
+  | 'shanhai.session.getActiveModel'
+  // 工作区绑定：选择目录 / 列出已登记项目 / 切换 / 移除
+  | 'shanhai.workspace.list'
+  | 'shanhai.workspace.pick'
+  | 'shanhai.workspace.open'
+  | 'shanhai.workspace.remove'
+  // 会话级目录绑定：每条会话一个项目目录（多项目并行）
+  | 'shanhai.session.setWorkspace';
 
 export interface IpcRequestEnvelope<TParams = unknown> {
   channel: IpcChannel;
@@ -812,6 +819,13 @@ export const IPC_WHITELIST: readonly IpcChannel[] = [
   'shanhai.models.testValidity',
   'shanhai.session.setActiveModel',
   'shanhai.session.getActiveModel',
+  // 工作区绑定（desktop 主进程直挂：选择目录需 Electron dialog）
+  'shanhai.workspace.list',
+  'shanhai.workspace.pick',
+  'shanhai.workspace.open',
+  'shanhai.workspace.remove',
+  // 会话级目录绑定
+  'shanhai.session.setWorkspace',
 ];
 
 /**
@@ -848,6 +862,11 @@ export const IPC_ROUTER_SKIPLIST: readonly IpcChannel[] = [
   'shanhai.models.testValidity',
   'shanhai.session.setActiveModel',
   'shanhai.session.getActiveModel',
+  // 工作区绑定：选择目录需 Electron dialog + BrowserWindow，desktop 主进程直挂
+  'shanhai.workspace.list',
+  'shanhai.workspace.pick',
+  'shanhai.workspace.open',
+  'shanhai.workspace.remove',
 ];
 
 // ───── §19 M5-17 / ADR-0051 Trace 浏览器 IPC envelope ─────────────────────
@@ -1172,4 +1191,70 @@ export interface McpToolsParams {
 export interface McpToolsResult {
   serverId: string;
   tools: McpToolForUi[];
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 工作区（项目目录）绑定 —— 选择目录 / 多项目切换
+//
+//   channel 走 IPC_ROUTER_SKIPLIST：desktop 主进程直挂 ipcMain.handle，
+//   因为「选择目录」需要 Electron dialog 与 BrowserWindow 关联，IpcRouter
+//   保持零 electron 依赖（单测可在纯 Node 下跑）。
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** 一个已登记项目在 UI 侧的视图 */
+export interface WorkspaceProjectView {
+  /** 规范化后的绝对路径（工作区绑定的唯一基准） */
+  root: string;
+  /** 展示名（目录 basename） */
+  name: string;
+  lastOpenedAt: IsoTimestamp;
+  /** 是否为当前激活项目 */
+  active: boolean;
+  /** 目录当前是否仍存在（缺失时 UI 置灰并提示重新选择） */
+  missing: boolean;
+}
+
+/** shanhai.workspace.list result */
+export interface WorkspaceListResult {
+  activeRoot: string | null;
+  projects: WorkspaceProjectView[];
+}
+
+/** shanhai.workspace.pick result（用户取消时 cancelled=true） */
+export interface WorkspacePickResult {
+  cancelled: boolean;
+  state: WorkspaceListResult;
+}
+
+/** shanhai.workspace.open params */
+export interface WorkspaceOpenParams {
+  root: string;
+}
+
+/** shanhai.workspace.remove params */
+export interface WorkspaceRemoveParams {
+  root: string;
+}
+
+/** open / remove 的统一回包：变更后的完整状态 */
+export type WorkspaceStateResult = WorkspaceListResult;
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 会话级目录绑定 —— 每条会话一个项目目录（多项目并行）
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** shanhai.session.setWorkspace params */
+export interface SessionWorkspaceSetParams {
+  sessionId: string;
+  /** 目标项目目录（绝对路径或可解析路径） */
+  root: string;
+}
+
+/** shanhai.session.setWorkspace result */
+export interface SessionWorkspaceSetResult {
+  sessionId: string;
+  /** 归一化后的绝对路径 */
+  workspaceRoot: string;
+  /** 由 workspaceRoot 稳定派生的 ProjectKeyId */
+  projectKey: string;
 }

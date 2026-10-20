@@ -173,6 +173,76 @@ describe('ToolPipeline', () => {
     expect(r.status).toBe('ok');
   });
 
+  it('remembers allow_session decisions through rememberPermission', async () => {
+    const remembered: Array<{ tool: string; scope: string }> = [];
+    const p = new ToolPipeline({
+      authorize: {
+        async authorize() {
+          return {
+            allowed: 'ask',
+            request: {
+              tool: 'write_file',
+              toolName: 'write_file',
+              tier: 'write',
+              args: {},
+            },
+          };
+        },
+      },
+      snapshot: makeNoopSnapshot(),
+      async requestPermissionDecision() {
+        return { effect: 'allow', scope: 'session', remembered: true };
+      },
+      rememberPermission(detail, decision) {
+        remembered.push({ tool: detail.toolName, scope: decision.scope });
+      },
+    });
+    const ac = new AbortController();
+    const r = await p.run({
+      tool: buildTool('write_file', 'write', async () => ({ ok: true as const, value: 'x' })),
+      args: { path: '/tmp/x' },
+      ctx: ctx(ac.signal),
+    });
+    expect(r.status).toBe('ok');
+    expect(remembered).toEqual([{ tool: 'write_file', scope: 'session' }]);
+  });
+
+  it('never remembers critical requiresReview decisions', async () => {
+    const remembered: string[] = [];
+    const p = new ToolPipeline({
+      authorize: {
+        async authorize() {
+          return {
+            allowed: 'ask',
+            requiresReview: true,
+            request: {
+              tool: 'run_command',
+              toolName: 'run_command',
+              tier: 'execute',
+              args: {},
+              requiresReview: true,
+            },
+          };
+        },
+      },
+      snapshot: makeNoopSnapshot(),
+      async requestPermissionDecision() {
+        return { effect: 'allow', scope: 'project', remembered: true };
+      },
+      rememberPermission(detail) {
+        remembered.push(detail.toolName);
+      },
+    });
+    const ac = new AbortController();
+    const r = await p.run({
+      tool: buildTool('run_command', 'execute', async () => ({ ok: true as const, value: 'x' })),
+      args: { command: 'node x.js' },
+      ctx: ctx(ac.signal),
+    });
+    expect(r.status).toBe('ok');
+    expect(remembered).toEqual([]);
+  });
+
   it('respects user deny during ask', async () => {
     const p = new ToolPipeline({
       authorize: {

@@ -9,7 +9,7 @@ import { type ReactNode, useState } from 'react';
 const EMPTY_RUNNING_SET: ReadonlySet<string> = new Set();
 
 export interface SessionListProps {
-  sessions: Array<{ id: string; title: string; updatedAt: string }>;
+  sessions: Array<{ id: string; title: string; updatedAt: string; workspaceRoot?: string }>;
   activeSessionId: string | null;
   onSelect(id: string): void;
   onCreate(): void;
@@ -61,6 +61,16 @@ export function formatFullLocalDateTime(iso: string): string {
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return '';
   return d.toLocaleString();
+}
+
+/**
+ * 会话绑定的项目名（目录 basename）。多项目并行时侧栏用它区分上下文。
+ *   未绑定（旧数据 / 刚进 draft）→ 空串，调用方决定是否显示占位。
+ */
+export function sessionProjectLabel(root: string | undefined): string {
+  if (!root) return '';
+  const parts = root.split(/[\\/]/).filter((p) => p.length > 0);
+  return parts[parts.length - 1] ?? root;
 }
 
 export function SessionList({
@@ -130,20 +140,31 @@ export function SessionList({
                 type="button"
                 className="session-item"
                 onClick={() => onSelect(s.id)}
-                title={`${s.title}${s.updatedAt ? ` · ${formatFullLocalDateTime(s.updatedAt)}` : ''}${isRunning ? ' · 正在生成' : ''}`}
+                title={`${s.title}${s.workspaceRoot ? ` · ${s.workspaceRoot}` : ''}${s.updatedAt ? ` · ${formatFullLocalDateTime(s.updatedAt)}` : ''}${isRunning ? ' · 正在生成' : ''}`}
               >
                 <span className="title">{s.title || '新会话'}</span>
-                {isRunning ? (
-                  <span
-                    className="session-running-badge"
-                    data-testid="session-running-badge"
-                    role="img"
-                    aria-label="正在生成"
-                  >
-                    <span className="session-running-dot" />
-                  </span>
-                ) : null}
-                <span className="updated">{formatSessionDate(s.updatedAt)}</span>
+                <span className="session-item-meta">
+                  {sessionProjectLabel(s.workspaceRoot) !== '' ? (
+                    <span
+                      className="session-item-project"
+                      data-testid="session-item-project"
+                      title={s.workspaceRoot}
+                    >
+                      {sessionProjectLabel(s.workspaceRoot)}
+                    </span>
+                  ) : null}
+                  {isRunning ? (
+                    <span
+                      className="session-running-badge"
+                      data-testid="session-running-badge"
+                      role="img"
+                      aria-label="正在生成"
+                    >
+                      <span className="session-running-dot" />
+                    </span>
+                  ) : null}
+                  <span className="updated">{formatSessionDate(s.updatedAt)}</span>
+                </span>
               </button>
               {onDelete ? (
                 <button

@@ -8,6 +8,7 @@
 //   session 隔离得到保证。
 
 import { type ChildProcess, type SpawnOptions, spawn, spawnSync } from 'node:child_process';
+import { resolve as resolvePath } from 'node:path';
 import {
   err,
   ok,
@@ -210,8 +211,10 @@ export const terminalCreateTool: Tool<TerminalCreateInput, TerminalCreateOutput>
       );
     }
     const id = nextId();
+    // 相对 cwd 以 workspaceRoot 为基准：否则会落到宿主进程 cwd，跑错项目
+    const cwd = resolvePath(ctx.workspaceRoot, input.cwd ?? '.');
     const proc = spawnTerminal(input.command, {
-      ...(input.cwd !== undefined ? { cwd: input.cwd } : {}),
+      cwd,
       env: { ...process.env, ...(input.env ?? {}) },
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,

@@ -1,4 +1,5 @@
 import { execFile, spawn } from 'node:child_process';
+import { resolve as resolvePath } from 'node:path';
 import { promisify } from 'node:util';
 import {
   err,
@@ -170,7 +171,9 @@ export const runCommandTool: Tool<RunCommandInput, RunCommandOutput> = {
     const start = Date.now();
     const timeout = input.timeoutMs ?? 30_000;
     const blocking = input.blocking ?? true;
-    const cwd = input.cwd ?? ctx.workspaceRoot;
+    // 相对 cwd 以 workspaceRoot 为基准解析：直接透传相对路径会被 Node 按
+    //   宿主进程 cwd 解析，导致命令在错误的项目里执行（「绑定目录」失效）。
+    const cwd = resolvePath(ctx.workspaceRoot, input.cwd ?? '.');
 
     if (!blocking) {
       // S1: 后台启动 — 用独立的 processId 字段（不再用 'pid:xxx' 拼到 artifactId）。

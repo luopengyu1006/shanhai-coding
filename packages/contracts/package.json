@@ -19,6 +19,10 @@
     "./utils/json": {
       "types": "./dist/utils/json.d.ts",
       "default": "./dist/utils/json.js"
+    },
+    "./utils/project-key": {
+      "types": "./dist/utils/project-key.d.ts",
+      "default": "./dist/utils/project-key.js"
     }
   },
   "scripts": {

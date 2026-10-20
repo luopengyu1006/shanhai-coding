@@ -63,7 +63,9 @@ import type {
   UsageByRoleResult,
 } from '@shanhai/contracts';
 import { IPC_ROUTER_SKIPLIST, IPC_WHITELIST } from '@shanhai/contracts';
+import { deriveProjectKeyId } from '@shanhai/contracts/utils/project-key';
 import type { Guard } from '@shanhai/guard';
+import { canonicalizeWorkspaceRoot, WorkspaceBinder, WorkspaceBindingError } from '@shanhai/guard';
 import type { GlobalCostCap, RuntimePool, SessionHistoryService, TaskQueue } from '@shanhai/kernel';
 // §19 M4-04 / ADR-0062 — MCP 配置持久化（走 plugins 包 mcp-config）+ McpBridge 单例
 import {
@@ -132,6 +134,17 @@ export interface RouterOptions {
   //   注入后 shanhai.mcp.{list,get,add,update,remove,setEnabled,reconnect,tools} 8 channel 路由可用
   //   （不注入时 8 条返 E_NOT_READY，向后兼容）。
   mcpBridge?: import('@shanhai/plugins').McpBridge;
+  /**
+   * 当前激活的项目目录（由 desktop 主进程的 WorkspaceService 提供）。
+   *   - session.create 未显式传 workspaceRoot 时用它
+   *   - session.send 从 session 行读，读不到时用它兜底
+   *   缺省 null = 沿用旧行为（dataDir / process.cwd()）。
+   */
+  getActiveWorkspace?: () => string | null;
+  /** 会话改绑目录后登记到「最近使用项目」列表（WorkspaceService.open） */
+  recordWorkspace?: (root: string) => void;
+  /** 人工审核闸门：注入后 shanhai.permission.decide 才真正释放挂起的工具调用 */
+  permissionBroker?: import('./permission-broker.ts').PermissionBroker;
   sink?: RouterSink;
   onRateLimit?: (channel: string) => void;
   textBatchMs?: number;
@@ -235,6 +248,10 @@ export class IpcRouter {
   private readonly dataDir: string | undefined;
   // §19 M4-04 / ADR-0062：可选 mcpBridge（McpBridge 单例）。注入后 shanhai.mcp.* 8 条 channel 路由可用
   private readonly mcpBridge: import('@shanhai/plugins').McpBridge | undefined;
+  // 当前激活项目目录 + 人工审核闸门
+  private readonly getActiveWorkspace: (() => string | null) | undefined;
+  private readonly recordWorkspace: ((root: string) => void) | undefined;
+  private readonly permissionBroker: import('./permission-broker.ts').PermissionBroker | undefined;
 
   // §19 M5-08：renderer 端 subscribe 登记；按 sessionId + subscriptionId 索引
   private readonly subsBySession = new Map<SessionId, Map<number, SessionSubscription>>();
@@ -270,6 +287,9 @@ export class IpcRouter {
     this.dataDir = opts.dataDir;
     // §19 M4-04 / ADR-0062
     this.mcpBridge = opts.mcpBridge;
+    this.getActiveWorkspace = opts.getActiveWorkspace;
+    this.recordWorkspace = opts.recordWorkspace;
+    this.permissionBroker = opts.permissionBroker;
     this.textBatchMs = opts.textBatchMs ?? TEXT_BATCH_MS_DEFAULT;
     this.progressBatchMs = opts.progressBatchMs ?? PROGRESS_BATCH_MS_DEFAULT;
     this.budgetMinIntervalMs = opts.budgetMinIntervalMs ?? BUDGET_MIN_INTERVAL_MS_DEFAULT;
@@ -411,7 +431,9 @@ export class IpcRouter {
       channel !== 'shanhai.mcp.reconnect' &&
       channel !== 'shanhai.mcp.tools' &&
       // §C+.7 — 标题生成：纯计算（截断 / 后续接 LLM），不持有 session 锁，不需 pool
-      channel !== 'shanhai.session.title.generate';
+      channel !== 'shanhai.session.title.generate' &&
+      // 人工审核决策：只释放 broker 里挂起的 Promise，不接触 runtime
+      channel !== 'shanhai.permission.decide';
     if (needPool && !this.pool) {
       return {
         ok: false,
@@ -441,6 +463,9 @@ export class IpcRouter {
         return this.handleSessionClose(sessionId);
       case 'shanhai.session.send':
         return this.handleSessionSend(sessionId, params.text, params.history);
+      // 会话级目录绑定：每条会话独立绑定项目目录（多项目并行）
+      case 'shanhai.session.setWorkspace':
+        return this.handleSessionSetWorkspace(envObj);
       case 'shanhai.session.interrupt':
         return this.handleSessionInterrupt(sessionId, params.runId);
       case 'shanhai.session.subscribe':
@@ -557,9 +582,11 @@ export class IpcRouter {
       case 'shanhai.session.title.generate':
         return this.handleSessionTitleGenerate(envelope);
       case 'shanhai.session.list':
-      case 'shanhai.permission.decide':
       case 'shanhai.question.answer':
         return this.handleQuestionAnswer(envObj);
+      // 人工审核：renderer 对 permission.requested 事件回传决策
+      case 'shanhai.permission.decide':
+        return this.handlePermissionDecide(envObj);
       // §human-input §Bug4：UI 端 ask_user 卡片点「取消」时调本通道。
       //   替代 `shanhai.session.interrupt` —— 不 abort 整个 run，只清挂起。
       case 'shanhai.question.cancel':
@@ -754,11 +781,13 @@ export class IpcRouter {
     try {
       const sid =
         `s-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}` as SessionId;
-      const wsRoot =
+      const rawRoot =
         typeof params.workspaceRoot === 'string' && params.workspaceRoot.length > 0
           ? params.workspaceRoot
-          : (this.dataDir ?? process.cwd());
-      const projectKey = wsRoot.replace(/[^a-zA-Z0-9_-]/g, '-').slice(0, 64) || 'dev-project';
+          : (this.getActiveWorkspace?.() ?? this.dataDir ?? process.cwd());
+      // 归一化后落库 / 派生 projectKey：同一目录的会话共享记忆 / 索引命名空间
+      const wsRoot = canonicalizeWorkspaceRoot(rawRoot);
+      const projectKey = deriveProjectKeyId(wsRoot);
       const profileId =
         typeof params.profileId === 'string' && params.profileId.length > 0
           ? params.profileId
@@ -783,6 +812,8 @@ export class IpcRouter {
         title,
         activeModelId,
       });
+      // 登记到「最近使用项目」，让顶栏 / 其它会话可直接复用该目录
+      this.recordWorkspace?.(wsRoot);
       return { ok: true, result: { sessionId: sid, session: created ?? null } };
     } catch (e) {
       return {
@@ -793,6 +824,85 @@ export class IpcRouter {
           false,
         ),
       };
+    }
+  }
+
+  /**
+   * 会话级目录绑定（多项目并行）。
+   *   - 每条会话各自持有 workspaceRoot；工具 cwd / Guard 越界判定 / projectKey
+   *     都跟着会话走，因此可以同时开「A 项目会话」和「B 项目会话」。
+   *   - 运行中 / 已归档的会话不允许改绑（改动会让正在执行的 run 边界漂移）。
+   *   - 校验走 WorkspaceBinder.bind：目录必须真实存在且不是磁盘根。
+   */
+  private handleSessionSetWorkspace(envelope: unknown): unknown {
+    const envObj = (envelope && typeof envelope === 'object' ? envelope : {}) as {
+      params?: { sessionId?: unknown; root?: unknown };
+    };
+    const p = envObj.params ?? {};
+    if (typeof p.sessionId !== 'string' || p.sessionId.length === 0) {
+      return {
+        ok: false,
+        error: makeError('E_BAD_REQUEST', 'session.setWorkspace: sessionId required', false),
+      };
+    }
+    if (typeof p.root !== 'string' || p.root.trim().length === 0) {
+      return {
+        ok: false,
+        error: makeError('E_BAD_REQUEST', 'session.setWorkspace: root required', false),
+      };
+    }
+    const sessionId = p.sessionId as SessionId;
+    const repo = (
+      this.runtime as unknown as {
+        sessionRepo?: {
+          getById?: (id: SessionId) => {
+            id: SessionId;
+            status: string;
+            workspaceRoot?: string;
+          } | null;
+          setWorkspaceRoot?: (id: SessionId, root: string, projectKey: string) => unknown;
+        };
+      }
+    )?.sessionRepo;
+    if (!repo || typeof repo.getById !== 'function') {
+      return { ok: false, error: makeError('E_NOT_READY', 'sessionRepo not bound', false) };
+    }
+    const session = repo.getById(sessionId);
+    if (!session) return notFoundSessionError('session.setWorkspace');
+    if (session.status === 'running') {
+      return {
+        ok: false,
+        error: makeError('E_CONFLICT', '会话正在运行，请等待本轮结束后再切换项目目录', true),
+      };
+    }
+    if (session.status === 'archived') {
+      return {
+        ok: false,
+        error: makeError('E_CONFLICT', '已归档会话不能切换项目目录，请先取消归档', false),
+      };
+    }
+    if (typeof repo.setWorkspaceRoot !== 'function') {
+      return {
+        ok: false,
+        error: makeError('E_NOT_READY', 'sessionRepo.setWorkspaceRoot not bound', false),
+      };
+    }
+    try {
+      const binder = WorkspaceBinder.bind({ root: p.root });
+      const projectKey = deriveProjectKeyId(binder.root);
+      repo.setWorkspaceRoot(sessionId, binder.root, projectKey);
+      // 登记到「最近使用项目」，下次新建会话可直接复用
+      this.recordWorkspace?.(binder.root);
+      return {
+        ok: true,
+        result: { sessionId, workspaceRoot: binder.root, projectKey },
+      };
+    } catch (e) {
+      const msg =
+        e instanceof WorkspaceBindingError
+          ? e.message
+          : `session.setWorkspace 抛错：${(e as Error)?.message ?? String(e)}`;
+      return { ok: false, error: makeError('E_BAD_REQUEST', msg, false) };
     }
   }
 
@@ -918,18 +1028,26 @@ export class IpcRouter {
       const sessionRow = (
         this.runtime as unknown as {
           sessionRepo?: {
-            getById?: (id: SessionId) => { projectKey?: string } | null;
+            getById?: (id: SessionId) => { projectKey?: string; workspaceRoot?: string } | null;
           };
         }
       ).sessionRepo;
-      const sessionProjectKey = sessionRow?.getById?.(sessionId)?.projectKey;
+      const session = sessionRow?.getById?.(sessionId);
+      const sessionProjectKey = session?.projectKey;
       const reflectProjectKey = this.runtime.projectKey ?? sessionProjectKey;
+      // 会话级工作区根：工具 cwd / Guard 越界判定都以它为准
+      const sessionWorkspace = session?.workspaceRoot;
+      const workspaceRoot =
+        sessionWorkspace && sessionWorkspace.length > 0
+          ? sessionWorkspace
+          : this.getActiveWorkspace?.();
       const out = await this.runtime.orchestrator.start({
         sessionId,
         trigger: 'user',
         ...(historyTurns.length > 0 ? { history: historyTurns } : {}),
         ...(reflectProjectKey !== undefined ? { reflectProjectKey } : {}),
         ...(this.runtime.userId !== undefined ? { reflectUserId: this.runtime.userId } : {}),
+        ...(workspaceRoot ? { workspaceRoot } : {}),
       } as never);
       // §19 M5+ / v1.92+ Models-rescue：send 触发的 run.completed 后释放 pool slot。
       //   这是用户报告"新建会话后立刻报 E_POOL_CAPACITY"的根治之一。
@@ -1000,10 +1118,10 @@ export class IpcRouter {
     try {
       const existing = typeof repo.getById === 'function' ? repo.getById(sessionId) : null;
       if (existing) return;
-      const wsRoot = dataDir ?? process.cwd();
-      // 兜底 projectKey：workspaceRoot 的稳定 hash（schemas 里有 asProjectKeyId 工具）。
-      //   没有导入工具时退化为去除路径分隔符的字符串 brand（仍走 SQLite 写入）。
-      const projectKey = wsRoot.replace(/[^a-zA-Z0-9_-]/g, '-').slice(0, 64) || 'dev-project';
+      const wsRoot = this.getActiveWorkspace?.() ?? dataDir ?? process.cwd();
+      // 兜底 projectKey：与 session.create 同一算法（workspaceRoot 稳定 hash），
+      //   保证「先 send 后 create」两条路径落到同一命名空间。
+      const projectKey = deriveProjectKeyId(wsRoot);
       const budget = {
         inputTokens: 0,
         outputTokens: 0,
@@ -1332,6 +1450,55 @@ export class IpcRouter {
     return { abortedCount: aborted, activeRunIds: ids };
   }
 
+  /**
+   * 人工审核决策入口。
+   *   renderer 收到 'permission.requested' 事件后弹 PermissionDialog，
+   *   用户点「允许一次 / 本会话允许 / 项目允许 / 全局允许 / 拒绝」→ 本 channel。
+   *   critical 敏感项（detail.requiresReview=true）在 broker 内强制降级为 once。
+   */
+  private handlePermissionDecide(envObj: { params?: unknown }): unknown {
+    const p = (envObj.params && typeof envObj.params === 'object' ? envObj.params : {}) as {
+      requestId?: unknown;
+      decision?: unknown;
+      reason?: unknown;
+    };
+    if (typeof p.requestId !== 'string' || p.requestId.length === 0) {
+      return {
+        ok: false,
+        error: makeError('E_BAD_REQUEST', 'permission.decide: requestId required', false),
+      };
+    }
+    const allowed = new Set(['allow', 'deny', 'allow_session', 'allow_project', 'allow_global']);
+    if (typeof p.decision !== 'string' || !allowed.has(p.decision)) {
+      return {
+        ok: false,
+        error: makeError('E_BAD_REQUEST', 'permission.decide: invalid decision', false),
+      };
+    }
+    if (!this.permissionBroker) {
+      return {
+        ok: false,
+        error: makeError('E_NOT_READY', 'permission.decide: broker not bound', false),
+      };
+    }
+    const accepted = this.permissionBroker.resolve(
+      p.requestId,
+      p.decision as 'allow' | 'deny' | 'allow_session' | 'allow_project' | 'allow_global',
+      typeof p.reason === 'string' ? p.reason : undefined,
+    );
+    if (!accepted) {
+      return {
+        ok: false,
+        error: makeError(
+          'E_NOT_FOUND',
+          'permission.decide: request not pending (已超时或已处理)',
+          false,
+        ),
+      };
+    }
+    return { ok: true, result: { accepted: true } };
+  }
+
   // §human-input：renderer 端 ask_user 卡片提交后调本 channel 把答案投回 runtime。
   //   流程：
   //     1) orchestrator.humanInputBridge.submit({requestId, answers}) —— 解除 wait Promise
@@ -1407,11 +1574,7 @@ export class IpcRouter {
       if (msg.includes('no resume payload')) {
         return {
           ok: false,
-          error: makeError(
-            'E_NOT_FOUND',
-            `question.answer: 找不到挂起记录（${msg}）`,
-            false,
-          ),
+          error: makeError('E_NOT_FOUND', `question.answer: 找不到挂起记录（${msg}）`, false),
         };
       }
       return {
@@ -1799,31 +1962,51 @@ export class IpcRouter {
     if (typeof p.sessionId !== 'string' || p.sessionId.length === 0) {
       return {
         ok: false,
-        error: makeError('E_BAD_REQUEST', 'session.history.appendUserChoice: sessionId required', false),
+        error: makeError(
+          'E_BAD_REQUEST',
+          'session.history.appendUserChoice: sessionId required',
+          false,
+        ),
       };
     }
     if (typeof p.requestId !== 'string' || p.requestId.length === 0) {
       return {
         ok: false,
-        error: makeError('E_BAD_REQUEST', 'session.history.appendUserChoice: requestId required', false),
+        error: makeError(
+          'E_BAD_REQUEST',
+          'session.history.appendUserChoice: requestId required',
+          false,
+        ),
       };
     }
     if (typeof p.runId !== 'string' || p.runId.length === 0) {
       return {
         ok: false,
-        error: makeError('E_BAD_REQUEST', 'session.history.appendUserChoice: runId required', false),
+        error: makeError(
+          'E_BAD_REQUEST',
+          'session.history.appendUserChoice: runId required',
+          false,
+        ),
       };
     }
     if (!Array.isArray(p.questions) || p.questions.length === 0) {
       return {
         ok: false,
-        error: makeError('E_BAD_REQUEST', 'session.history.appendUserChoice: questions[] required', false),
+        error: makeError(
+          'E_BAD_REQUEST',
+          'session.history.appendUserChoice: questions[] required',
+          false,
+        ),
       };
     }
     if (!p.answers || typeof p.answers !== 'object') {
       return {
         ok: false,
-        error: makeError('E_BAD_REQUEST', 'session.history.appendUserChoice: answers (object) required', false),
+        error: makeError(
+          'E_BAD_REQUEST',
+          'session.history.appendUserChoice: answers (object) required',
+          false,
+        ),
       };
     }
     try {
@@ -1842,11 +2025,7 @@ export class IpcRouter {
       const msg = (e as Error)?.message ?? String(e);
       return {
         ok: false,
-        error: makeError(
-          'E_INTERNAL',
-          `session.history.appendUserChoice failed: ${msg}`,
-          false,
-        ),
+        error: makeError('E_INTERNAL', `session.history.appendUserChoice failed: ${msg}`, false),
       };
     }
   }

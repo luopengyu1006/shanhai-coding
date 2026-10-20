@@ -45,7 +45,19 @@ export interface PipelineOptions {
     summary: string;
     totalBytes: number;
   }>;
-  requestPermissionDecision?: (detail: PermissionDetail) => Promise<PermissionDecision>;
+  requestPermissionDecision?: (
+    detail: PermissionDetail,
+    ctx: ToolExecutionContext,
+  ) => Promise<PermissionDecision>;
+  /**
+   * 「本会话 / 项目 / 全局允许」落地为规则（Guard.addRule）。
+   *   未注入时这些 scope 仅对本次执行生效（旧行为）。
+   *   critical 敏感项（requiresReview）永不调用 —— 一次审核不能永久放大边界。
+   */
+  rememberPermission?: (
+    detail: PermissionDetail,
+    decision: PermissionDecision,
+  ) => Promise<void> | void;
 }
 
 export interface PipelineInput {
@@ -152,7 +164,11 @@ export class ToolPipeline {
     detail: PermissionDetail,
     start: number,
   ): Promise<PipelineOutput | null> {
-    const authResult = await this.opts.authorize.authorize({ detail });
+    const authResult = await this.opts.authorize.authorize({
+      detail,
+      // 会话级工作区根：多项目并行时各自以自己的目录为边界
+      ...(input.ctx.workspaceRoot ? { workspaceRoot: input.ctx.workspaceRoot } : {}),
+    });
     if (authResult.allowed === false) {
       return this.fail(input, 'E_PERMISSION_DENIED', authResult.reason, start, 'denied');
     }
@@ -166,9 +182,21 @@ export class ToolPipeline {
           'denied',
         );
       }
-      const decision = await this.opts.requestPermissionDecision(authResult.request);
+      const decision = await this.opts.requestPermissionDecision(authResult.request, input.ctx);
       if (decision.effect === 'deny') {
         return this.fail(input, 'E_PERMISSION_DENIED', 'denied by user', start, 'denied');
+      }
+      // 用户选「本会话 / 项目 / 全局允许」→ 落成规则；critical 项一律只放行本次
+      if (
+        decision.scope !== 'once' &&
+        authResult.request.requiresReview !== true &&
+        this.opts.rememberPermission
+      ) {
+        try {
+          await this.opts.rememberPermission(authResult.request, decision);
+        } catch {
+          // 规则落盘失败不应否定本次已获得的允许
+        }
       }
     }
     return null;

@@ -20,10 +20,18 @@
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type {
+  AgentEvent,
   IpcChannel,
+  IpcEventEnvelope,
   IpcRequestEnvelope,
   IpcResponseEnvelope,
+  RunId,
   SessionId,
+  WorkspaceListResult,
+  WorkspaceOpenParams,
+  WorkspacePickResult,
+  WorkspaceRemoveParams,
+  WorkspaceStateResult,
 } from '@shanhai/contracts';
 import { createBuiltinSlashCommandRegistry, SkillsLoaderRuntime } from '@shanhai/plugins';
 import type { BrowserWindow, WebContents } from 'electron';
@@ -35,6 +43,7 @@ import {
   readMemoryInjectionEnabled,
 } from '../ipc/memory-settings-handler.ts';
 import { attachModelsSettingsIpc } from '../ipc/models-settings-handler.ts';
+import { PermissionBroker } from '../ipc/permission-broker.ts';
 import { webContentsSink } from '../ipc/webcontents-sink.ts';
 import { CrashWatcher, type CrashWatcherPayload } from '../runtime/crash-watcher.ts';
 import {
@@ -43,6 +52,7 @@ import {
   selectDesktopProvider,
 } from '../runtime/llm-bridge.ts';
 import { bootstrapRuntime, type RuntimeHandle } from '../runtime/runtime-bootstrap.ts';
+import { WorkspaceService } from '../workspace/workspace-service.ts';
 import * as ipcWrap from './ipc-wrap.ts';
 import {
   CONTENT_SECURITY_POLICY,
@@ -90,6 +100,7 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
     ipcMain,
     session,
     shell,
+    dialog,
   } = await import('electron');
 
   // §11.7：单实例锁
@@ -221,9 +232,25 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
   //   注入 chatAdapter。sessionRepo 在 bootstrapRuntime 内部由 storage 装配，外部只能
   //   通过 runtime handle 反射拿（与 ipc-router / checkpoint-restore-handler 访问
   //   runtime 字段同型：duck-type + cast）。
+  //
+  // 工作区绑定：启动即以「上次激活的项目」为根（没有则用进程 cwd），
+  //   让 snapshot / retrieval / guard 的默认根与用户所选项目一致；
+  //   会话级切换由 ipc-router 在 create/send 时写 session.workspaceRoot 完成。
+  const workspaces = new WorkspaceService({
+    dataDir: opts.dataDir,
+    fallbackRoot: process.cwd(),
+  });
+  const activeWorkspaceRoot = workspaces.getActiveRoot() ?? process.cwd();
+  console.warn(`[shanhai] workspace = ${activeWorkspaceRoot}`);
+  // 人工审核闸门：非 critical 的 ask 也走 UI 确认（critical 由 Guard 强制 requiresReview）
+  const permissionBroker = new PermissionBroker();
+
   const runtime = await bootstrapRuntime({
     dataDir: opts.dataDir,
+    workspaceRoot: activeWorkspaceRoot,
     poolMax: 4,
+    // 交互式审批：注入后 ask 分支挂起等 renderer 决策，而不是静默放行
+    requestPermissionDecision: (detail, ctx) => permissionBroker.request(detail, ctx),
     providers: {
       // v1.92+ Models-rescue：先用 v1.83 单 provider 兜底，runtime 就绪后立刻替换为
       //   session-aware 版本（见下面 runtime 就绪后置代码块）。
@@ -706,6 +733,80 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
   window.on('enter-full-screen', pushWindowState);
   window.on('leave-full-screen', pushWindowState);
 
+  // ─── 人工审核：把挂起的权限请求推给 renderer ────────────────────────────
+  //   链路：ToolPipeline(ask) → permissionBroker.request() → 本订阅 → shanhai.event
+  //   → renderer session-store 写 pendingPermission → PermissionDialog 弹卡。
+  //   critical 敏感项（requiresReview）在卡片上只能「允许一次」。
+  const unsubscribePermissionPush = permissionBroker.onRequest((view) => {
+    if (window.isDestroyed()) return;
+    const event: AgentEvent = {
+      kind: 'permission.requested',
+      runId: (view.runId ?? '') as RunId,
+      requestId: view.requestId,
+      detail: view.detail,
+    };
+    const envelope: IpcEventEnvelope = {
+      channel: 'shanhai.event',
+      sessionId: (view.sessionId ?? '') as SessionId,
+      event,
+      at: new Date().toISOString() as IpcEventEnvelope['at'],
+    };
+    try {
+      window.webContents.send('shanhai.event', envelope);
+    } catch {
+      /* 窗口关闭路径上 webContents 可能不可用 */
+    }
+    console.warn(
+      `[shanhai] permission requested id=${view.requestId} tool=${view.detail.toolName} review=${view.detail.requiresReview === true}`,
+    );
+  });
+
+  // ─── 工作区（项目目录）绑定：list / pick / open / remove ─────────────────
+  //   走 IPC_ROUTER_SKIPLIST：pick 需要 Electron dialog 与主窗口，且这些 channel
+  //   不参与 runtime 业务流。open 成功后新会话自动落到新项目（session.create
+  //   通过 getActiveWorkspace 取根）。
+  const workspaceState = (): WorkspaceListResult => workspaces.list();
+  ipcMain.handle(
+    'shanhai.workspace.list',
+    wrapHandler<void, WorkspaceListResult>('shanhai.workspace.list', () => workspaceState()),
+  );
+  ipcMain.handle(
+    'shanhai.workspace.open',
+    wrapHandler<WorkspaceOpenParams, WorkspaceStateResult>('shanhai.workspace.open', (params) => {
+      if (!params || typeof params.root !== 'string' || params.root.length === 0) {
+        throw new Error('workspace.open: root required');
+      }
+      return workspaces.open(params.root);
+    }),
+  );
+  ipcMain.handle(
+    'shanhai.workspace.remove',
+    wrapHandler<WorkspaceRemoveParams, WorkspaceStateResult>(
+      'shanhai.workspace.remove',
+      (params) => {
+        if (!params || typeof params.root !== 'string' || params.root.length === 0) {
+          throw new Error('workspace.remove: root required');
+        }
+        return workspaces.remove(params.root);
+      },
+    ),
+  );
+  ipcMain.handle(
+    'shanhai.workspace.pick',
+    wrapHandler<void, WorkspacePickResult>('shanhai.workspace.pick', async () => {
+      const result = await dialog.showOpenDialog(window, {
+        title: '选择项目目录',
+        buttonLabel: '绑定此目录',
+        properties: ['openDirectory', 'createDirectory'],
+      });
+      const picked = result.filePaths[0];
+      if (result.canceled || picked === undefined) {
+        return { cancelled: true, state: workspaceState() };
+      }
+      return { cancelled: false, state: workspaces.open(picked) };
+    }),
+  );
+
   // §B.3.c：用 webContents 装一个真 sink（替代原 console-like 占位）。
   //   链路：runtime 事件 → IpcRouter.route → this.sink.send → webContents.send('shanhai.event', env)。
   const sink = webContentsSink(window.webContents);
@@ -731,6 +832,18 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
     // §19 M4-04 / ADR-0062：MCP 管理 UI 路由依赖（McpBridge + dataDir）
     mcpBridge,
     dataDir: opts.dataDir,
+    // 工作区：session.create / send 缺省落到当前激活项目
+    getActiveWorkspace: () => workspaces.getActiveRoot(),
+    // 会话改绑 / 新建时把目录登记进「最近使用项目」
+    recordWorkspace: (root: string) => {
+      try {
+        workspaces.open(root);
+      } catch {
+        // 目录已被删除：保持既有列表，不阻断会话操作
+      }
+    },
+    // 人工审核：permission.decide 真正释放挂起的工具调用
+    permissionBroker,
     // §B.3.c：注入 webContents sink（IpcRouter.route 推 shanhai.event envelope 时调 send）
     sink,
     onRateLimit: (channel) => {
@@ -747,6 +860,9 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
 
   // 窗口关闭时 dispose router（释放 subscribe / timers / 等）
   window.on('closed', () => {
+    // 窗口没了 = 没人能审：挂起的审核一律拒绝，避免 run 永久悬空
+    permissionBroker.cancelAll('window closed');
+    unsubscribePermissionPush();
     void ipc.dispose();
   });
 
@@ -788,6 +904,8 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
     async shutdown() {
       // §19 M5-06 — 主动 shutdown 不算崩溃 → detach watcher 不触发 capture
       crashWatcher.detach();
+      permissionBroker.cancelAll('app shutdown');
+      unsubscribePermissionPush();
       await ipc.dispose();
       await runtime.shutdown();
       window.close();
