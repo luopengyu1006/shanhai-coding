@@ -246,8 +246,9 @@ export const readFileTool: Tool<ReadFileInput, ReadFileOutput> = {
     const totalBytes = Buffer.byteLength(text, 'utf-8');
     const content = joinLines(text, offset, limit);
     const contentHash = shortHash(text);
-    // 标记该文件已读，后续 write_file / search_replace 的 precondition 检查可以放行
-    markRead(ctx.sessionId, abs, contentHash);
+    // 标记该文件已读，后续 write_file / search_replace 的 precondition 检查可以放行。
+    //   同时记录本次切片，gate 才能区分「翻页读」与「重复读同一段」。
+    markRead(ctx.sessionId, abs, contentHash, { slice: { offset, limit }, runId: ctx.runId });
     // 切片（offset+limit）时认为「结果被截断」，模型应知道还有更多行可取
     const returnedLines = content === '' ? 0 : content.split('\n').length;
     const truncated = returnedLines < totalLines;
@@ -279,6 +280,34 @@ export const readFileTool: Tool<ReadFileInput, ReadFileOutput> = {
 interface TrackerEntry {
   hashes: Map<string, string>;
   lastAccess: number;
+  // ADR-0085 修正：gate 判断「重复读」时需要的上下文。
+  //   slices：read_file 最近一次读的切片（offset/limit），用于区分「翻页读另一段」与
+  //           「重复读同一段」；缺省表示没读过（或最近一次是写）。
+  //   afterWrite：最近一次记录来自写工具（write_file / search_replace / read_and_edit）。
+  //           写后允许再读一次做确认，不做重复读拦截。
+  //   runs：最近一次记录所属的 runId —— 重复读只在同一个 run 内拦截；
+  //           新一轮对话（新 run）里模型可能因为上下文压缩丢失了旧内容，需要放行。
+  slices: Map<string, { offset: number; limit: number }>;
+  afterWrite: Set<string>;
+  runs: Map<string, string>;
+}
+
+/** markRead 的可选上下文；缺省 = 只记录 hash（兼容旧调用方）。 */
+export interface MarkReadMeta {
+  /** read_file 本次读取的切片 */
+  slice?: { offset: number; limit: number };
+  /** true 表示本次记录来自写工具（写后允许再读一次） */
+  fromWrite?: boolean;
+  /** 本次工具调用所属 run */
+  runId?: string;
+}
+
+/** gate 查询用的已读状态快照。 */
+export interface ReadState {
+  hash: string;
+  slice?: { offset: number; limit: number };
+  afterWrite: boolean;
+  runId?: string;
 }
 
 const MAX_TRACKER_ENTRIES = 1024;
@@ -289,7 +318,7 @@ const writeFileReadTracker = new Map<string, TrackerEntry>();
  * 记录 sessionId 读过 path，并保存文件 contentHash。
  * 返回保存的 hash（便于调用方贴回 WriteFileOutput / SearchReplaceOutput）。
  */
-export function markRead(sessionId: string, path: string, hash: string): void {
+export function markRead(sessionId: string, path: string, hash: string, meta?: MarkReadMeta): void {
   const now = Date.now();
   let entry = writeFileReadTracker.get(sessionId);
   if (!entry) {
@@ -297,12 +326,45 @@ export function markRead(sessionId: string, path: string, hash: string): void {
     if (writeFileReadTracker.size >= MAX_TRACKER_ENTRIES) {
       evictOldestEntries();
     }
-    entry = { hashes: new Map<string, string>(), lastAccess: now };
+    entry = {
+      hashes: new Map<string, string>(),
+      lastAccess: now,
+      slices: new Map(),
+      afterWrite: new Set(),
+      runs: new Map(),
+    };
     writeFileReadTracker.set(sessionId, entry);
   } else {
     entry.lastAccess = now;
   }
   entry.hashes.set(path, hash);
+  if (meta?.runId !== undefined) entry.runs.set(path, meta.runId);
+  if (meta?.fromWrite === true) {
+    // 写工具：内容已变，切片范围失效；标记「写后待确认」
+    entry.slices.delete(path);
+    entry.afterWrite.add(path);
+  } else if (meta?.slice !== undefined) {
+    entry.slices.set(path, meta.slice);
+    entry.afterWrite.delete(path);
+  }
+}
+
+/**
+ * 查询 sessionId 在 path 处的已读状态（hash + 最近读取切片 + 是否刚写过）。
+ * precondition-gate 判断「这次 read 是否真的重复」时使用。
+ */
+export function getReadState(sessionId: string, path: string): ReadState | undefined {
+  const entry = writeFileReadTracker.get(sessionId);
+  const hash = entry?.hashes.get(path);
+  if (hash === undefined) return undefined;
+  const slice = entry?.slices.get(path);
+  const runId = entry?.runs.get(path);
+  return {
+    hash,
+    ...(slice !== undefined ? { slice } : {}),
+    afterWrite: entry?.afterWrite.has(path) ?? false,
+    ...(runId !== undefined ? { runId } : {}),
+  };
 }
 
 /**
@@ -460,7 +522,7 @@ export const writeFileTool: Tool<WriteFileInput, WriteFileOutput> = {
     mkdirSyncSafe(dirname(abs));
     writeFileSync(abs, input.content, 'utf-8');
     const newHash = shortHash(input.content);
-    markRead(ctx.sessionId, abs, newHash);
+    markRead(ctx.sessionId, abs, newHash, { fromWrite: true, runId: ctx.runId });
     return ok({
       bytes: Buffer.byteLength(input.content, 'utf-8'),
       lines: input.content.split('\n').length,
@@ -672,7 +734,7 @@ export const searchReplaceTool: Tool<SearchReplaceInput, SearchReplaceOutput> = 
       : original.replace(input.oldString, input.newString);
     writeFileSync(abs, replaced, 'utf-8');
     const newHash = shortHash(replaced);
-    markRead(ctx.sessionId, abs, newHash);
+    markRead(ctx.sessionId, abs, newHash, { fromWrite: true, runId: ctx.runId });
     const replacements = input.replaceAll ? occurrences : 1;
     const diff = renderSimpleDiff(input.oldString, input.newString);
     return ok({
@@ -1447,7 +1509,7 @@ export const readAndEditTool: Tool<ReadAndEditInput, ReadAndEditOutput> = {
       : beforeContent.replace(input.oldString, input.newString);
     writeFileSync(abs, afterContent, 'utf-8');
     const newHash = shortHash(afterContent);
-    markRead(ctx.sessionId, abs, newHash);
+    markRead(ctx.sessionId, abs, newHash, { fromWrite: true, runId: ctx.runId });
     return ok({
       beforeContent,
       afterContent,

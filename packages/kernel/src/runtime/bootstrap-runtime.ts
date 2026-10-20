@@ -32,6 +32,8 @@
 //   * shutdown 阶段先 pool.shutdown() 再走原路径。toolPath 顺序：boot → pool 就绪 → heartbeat.
 //   * Step 2（v1.49+）：MultiInstancePool 接 utilityProcess 层级；接口不变。
 
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import type {
   AgentEvent,
@@ -102,7 +104,7 @@ import {
   createRipgrepSearchService,
   createSemanticSearchService,
   // ADR-0085 / P1-4：precondition-gate 需要 read-tracker 视图
-  getReadTracker,
+  getReadState,
 } from '@shanhai/tools-builtin';
 import {
   type AssembleContextFn,
@@ -635,7 +637,7 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
     //   - 通过 duck-type 注入；Orchestrator 不依赖 precondition-gate 模块本身
     //   - disabled 走 opts.preconditionGate?.disabled；缺省 false（开启）
     preconditionGate: buildPreconditionGate({
-      getReadTracker,
+      getReadState,
       // 失败列表：loopGuard 暴露的方法见 loop-guard.ts；这里以轻量接口闭包形式注入
       getRecentFailures: () => loopGuard.getRecentFailures(),
       disabled: opts.preconditionGate?.disabled ?? false,
@@ -1884,11 +1886,20 @@ interface PreconditionGateAdapter {
     runId: import('@shanhai/contracts').RunId;
     toolName: string;
     args: unknown;
+    workspaceRoot: string;
   }): { allowed: true } | { allowed: false; hint: string };
 }
 
+/** read-tracker 快照（tools-builtin getReadState 的返回结构） */
+interface ReadStateSnapshot {
+  hash: string;
+  slice?: { offset: number; limit: number };
+  afterWrite: boolean;
+  runId?: string;
+}
+
 function buildPreconditionGate(deps: {
-  getReadTracker: () => Map<string, { hashes: Map<string, string> }>;
+  getReadState: (sessionId: string, path: string) => ReadStateSnapshot | undefined;
   getRecentFailures: () => ReadonlyArray<{
     name: string;
     argsHash: string;
@@ -1899,19 +1910,38 @@ function buildPreconditionGate(deps: {
   return {
     check(input) {
       if (deps.disabled) return { allowed: true };
-      const path = extractPathFromArgs(input.args);
-      const readTracker = deps.getReadTracker();
+      const rawPath = extractPathFromArgs(input.args);
 
-      // 规则 1：duplicate_read（同一 path 在本 session 已 read_file 成功）
-      if ((input.toolName === 'read_file' || input.toolName === 'file_info') && path) {
-        const sessionEntry = readTracker.get(input.sessionId);
-        if (sessionEntry?.hashes.has(path)) {
-          return {
-            allowed: false,
-            hint:
-              `[precondition gate] 你已经在本会话读过文件 "${path}"。` +
-              `若需要查看新内容请先确认文件未变更；若只是查同一份内容，请使用本地缓存或 grep 搜索特定片段。`,
-          };
+      // 规则 1：duplicate_read —— 只有「内容没变 + 读的还是同一段」才算重复。
+      //   之前的实现只看 path 是否出现过，导致三类误杀：
+      //     a) 大文件翻页（offset/limit 不同）被拒；
+      //     b) 文件被改过（写工具/外部编辑器）后想确认，仍被拒；
+      //     c) 刚写完想 re-read 一次验证，被拒。
+      //   file_info 不再拦截：它只返回 size/mtime，是「确认是否变更」的正规手段。
+      if (input.toolName === 'read_file' && rawPath) {
+        const abs = path.isAbsolute(rawPath) ? rawPath : path.resolve(input.workspaceRoot, rawPath);
+        const state = deps.getReadState(input.sessionId, abs);
+        if (state && !state.afterWrite) {
+          const requested = readSliceFromArgs(input.args);
+          const onDiskHash = shortHashOfFile(abs);
+          const unchanged = onDiskHash !== null && onDiskHash === state.hash;
+          // 只在同一个 run 内拦截：跨 run（新的一轮对话）时上下文可能已被压缩，
+          //   模型确实需要重新拿到文件内容，放行。
+          const sameRun = state.runId === undefined || state.runId === input.runId;
+          const sameSlice =
+            state.slice !== undefined &&
+            state.slice.offset === requested.offset &&
+            state.slice.limit === requested.limit;
+          if (unchanged && sameRun && sameSlice) {
+            return {
+              allowed: false,
+              hint:
+                `[precondition gate] 文件内容未变更（contentHash=${state.hash}），` +
+                `且本会话已读过同一区间（offset=${requested.offset}, limit=${requested.limit}）。` +
+                `请直接使用上文的读取结果；若只想定位某段内容，用 grep 精确搜索；` +
+                `如确实需要重新读取整份文件，请改用不同的 offset/limit 分页参数。`,
+            };
+          }
         }
       }
 
@@ -1933,6 +1963,29 @@ function buildPreconditionGate(deps: {
       return { allowed: true };
     },
   };
+}
+
+/** read_file 的默认切片必须与 fs-tools 里的默认值保持一致。 */
+function readSliceFromArgs(args: unknown): { offset: number; limit: number } {
+  const a = (args ?? {}) as Record<string, unknown>;
+  const offset = typeof a['offset'] === 'number' ? a['offset'] : 0;
+  const limit = typeof a['limit'] === 'number' ? a['limit'] : 2000;
+  return { offset, limit };
+}
+
+/**
+ * 计算磁盘上文件的 contentHash（与 fs-tools.shortHash 同语义：sha256 hex 前 16 位）。
+ * 读不到（已删除 / 无权限）返回 null —— 交给工具自己报 resource_not_found。
+ */
+function shortHashOfFile(abs: string): string | null {
+  try {
+    return createHash('sha256')
+      .update(readFileSync(abs, 'utf-8'), 'utf-8')
+      .digest('hex')
+      .slice(0, 16);
+  } catch {
+    return null;
+  }
 }
 
 function extractPathFromArgs(args: unknown): string | null {

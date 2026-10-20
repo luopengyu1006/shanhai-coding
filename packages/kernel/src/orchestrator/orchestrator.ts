@@ -176,6 +176,8 @@ export interface OrchestratorDeps {
       runId: RunId;
       toolName: string;
       args: unknown;
+      /** 相对路径要按它解析成绝对路径再查 read-tracker */
+      workspaceRoot: string;
     }): { allowed: true } | { allowed: false; hint: string };
   };
   // §human-input：人类输入桥。注入后 ask_user 调 ctx.requestPermission 时会真正阻塞
@@ -2093,6 +2095,7 @@ export class Orchestrator {
           runId,
           toolName: c.name,
           args: c.args,
+          workspaceRoot,
         });
         if (!decision.allowed) {
           // ADR-0085 / P1-4：阻断时不弹 error，而是把 hint 当 tool result 返回给 LLM。

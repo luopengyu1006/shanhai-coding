@@ -48,6 +48,7 @@ import {
 export {
   clearReadTracker,
   getReadHash,
+  getReadState,
   getReadTracker,
   getReadTrackerSize,
   markRead,
