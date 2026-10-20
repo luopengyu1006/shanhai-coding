@@ -96,6 +96,16 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
   //
   //   getWorkspaceRoot 用 ref 读取最新值：useShanhaiActions 内部的 useCallback
   //   依赖稳定，避免 InputBox 因 deps 抖动重建。
+  //
+  // §工作区闸门（gating）：会话一旦激活就锁住顶栏切换器入口。
+  //   - 切会话 / 删会话同步走 reducer 翻转 store.workspaceGate
+  //   - pick / open 默认按 store.workspaceGate 短路 → 不发 IPC，也不写 store
+  //   - 这里读到的 gate 既给顶栏用，也给 onPickWorkspace / onOpenWorkspace 拦截用
+  // ※ store 在下方通过 useSyncExternalStore 拿到，这里先放占位。
+  //   workspaceGate ref 在 store 拿到后回填；onPickWorkspace / onOpenWorkspace
+  //   读 ref 取最新值（caller 通过 .current 同步访问，符合 React 文档建议）。
+  const workspaceGateRef = useRef<'open' | 'locked'>('open');
+  const gateBlockedWarnRef = useRef<'pick' | 'open' | null>(null);
   const draftRootRef = useRef<string | null>(null);
   const boundRootRef = useRef<string | null>(null);
   const getWorkspaceRoot = useCallback(
@@ -163,12 +173,34 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
   }, [loadWorkspace]);
 
   /**
+   * 工作区入口闸门：locked 时仅 noop（不发 IPC、不写 store），
+   *   顶栏触发器本身已 disabled、不会走到这里；同时控制台 warn 一次，便于排查。
+   *   caller 用 'caller' 标记外部传参触发（理论上应用层已禁用）；内部 keep
+   *   'locked' 标记作为兜底。
+   */
+  const workspaceGate = workspaceGateRef.current;
+  const ensureGateOpen = useCallback(
+    (action: 'pick' | 'open'): boolean => {
+      if (workspaceGate === 'open') return true;
+      gateBlockedWarnRef.current = action;
+      // eslint-disable-next-line no-console
+      console.warn(
+        `[shanhai:workspace] ${action} 已被会话归属锁定（gate=${workspaceGate}）。新建会话后可切目录。`,
+      );
+      return false;
+    },
+    [workspaceGate],
+  );
+
+  /**
    * 把目录应用到「当前会话」；没有会话时只更新 draft 默认目录。
+   *   locked 时整个函数短路（防御性：顶栏触发器已 disabled，正常不会进）。
    *   失败（目录不存在 / 磁盘根 / 会话运行中）写进 error，面板内直接可见。
    */
   const applyRoot = useCallback(
     async (root: string): Promise<void> => {
       if (!api) return;
+      if (ensureGateOpen('open') === false) return;
       const sid = store?.getState().activeSessionId ?? null;
       setWorkspaceBusy(true);
       setWorkspaceError(null);
@@ -183,6 +215,9 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
           setDraftRoot(root);
           return;
         }
+        // locked 闸门 + activeSession 同在 → 防止「draft 后才建会话，结果走
+        //   setWorkspace 改绑别人」的竞态：只要看到 activeSessionId 就守住 setWorkspace
+        //   路径（applyRoot 顶部已 ensureGateOpen 双保险）
         const env = await api.invoke(
           'shanhai.session.setWorkspace',
           { sessionId: sid, root },
@@ -206,11 +241,12 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
         setWorkspaceBusy(false);
       }
     },
-    [api, store, loadWorkspace],
+    [api, ensureGateOpen, store, loadWorkspace],
   );
 
   const onPickWorkspace = useCallback((): void => {
     if (!api) return;
+    if (ensureGateOpen('pick') === false) return;
     void (async () => {
       setWorkspaceBusy(true);
       setWorkspaceError(null);
@@ -231,13 +267,15 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
         setWorkspaceBusy(false);
       }
     })();
-  }, [api, applyRoot]);
+  }, [api, applyRoot, ensureGateOpen]);
 
   const onOpenWorkspace = useCallback(
     (root: string): void => {
+      if (!api) return;
+      if (ensureGateOpen('open') === false) return;
       void applyRoot(root);
     },
-    [applyRoot],
+    [api, applyRoot, ensureGateOpen],
   );
 
   const onRemoveWorkspace = useCallback(
@@ -753,6 +791,13 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
     () => (store ? store.getState() : null),
   );
 
+  // ─── 工作区闸门回填：state 拿到后立即同步到 ref ─────────────────────
+  //   ref 的好处是 onPickWorkspace / onOpenWorkspace 的 useCallback 不需要
+  //   把 workspaceGate 进 deps（避免每次闸门切换重建 → InputBox 失焦）。
+  useEffect(() => {
+    workspaceGateRef.current = state?.workspaceGate ?? 'open';
+  }, [state]);
+
   // 切会话 / 启动恢复 → 拉该会话的回退点（多会话隔离，不串数据）
   const checkpointSessionId = state?.activeSessionId ?? null;
   useEffect(() => {
@@ -785,6 +830,14 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
     setDraftRoot(cur?.workspaceRoot ?? draftRoot);
     void actions.onCreateSession();
   }, [store, actions, draftRoot]);
+
+  /**
+   * 锁态提示：locked 时点击触发器调用此回调。
+   *   现在先 console.warn + 让 toast 系统接入更自然；定义在外层以进 useMemo deps。
+   */
+  const onWorkspaceLockedHint = useCallback((): void => {
+    ensureGateOpen('open');
+  }, [ensureGateOpen]);
 
   // ───────────────────────────────────────────────────────────────────
   // §Budget-synth-triggers — 让右栏在「重启」「切会话」「用户输入」「dashboard
@@ -993,6 +1046,7 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
       //   - 有 activeSessionId → context='session'，面板标题/提示按「当前会话」措辞
       //   - 否则 context='draft'，绑定只影响「下一个新会话」
       //   - activeRoot 用于顶栏展示：优先当前会话自己的目录，其次 draft 默认目录
+      //   - gate 直接从 store.workspaceGate 派生：切成 activeSessionId→locked 否则→open
       workspace: {
         activeRoot: boundWorkspaceRoot ?? draftRoot,
         projects: workspaceState.projects.map((p) => ({
@@ -1002,11 +1056,13 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
         busy: workspaceBusy,
         error: workspaceError,
         context: state?.activeSessionId ? 'session' : 'draft',
+        gate: workspaceGate,
       },
       onPickWorkspace,
       onOpenWorkspace,
       onRemoveWorkspace,
       onCreateSession,
+      onWorkspaceLockedHint,
       // 人工审核：store 的 pendingPermission 投影 + 决策回传 IPC
       pendingPermission: projectPendingPermission(state.pendingPermission),
       onDecidePermission,
@@ -1042,10 +1098,13 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
     onOpenWorkspace,
     onRemoveWorkspace,
     onCreateSession,
+    onWorkspaceLockedHint,
     onDecidePermission,
     // §Models-rescue：onModelChanged 引用稳定（useCallback []），可放可不放；
     //   显式列入更稳妥。
     onModelChanged,
+    // §工作区入口闸门：state?.workspaceGate 投影；locked 时 ZhTopbar 锁触发器。
+    workspaceGate,
   ]);
 
   return <App {...merged} />;

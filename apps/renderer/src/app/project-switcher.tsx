@@ -25,10 +25,22 @@ export interface ProjectSwitcherProps {
   busy: boolean;
   error: string | null;
   /**
+   * 'open'   = 当前是 draft（无可用会话），可切换目录
+   * 'locked' = 有已绑定项目的会话被激活，顶栏只让看不让切
+   * 缺省 'open'（向后兼容：caller 没接 AppPropsBootstrap 时仍可点）
+   */
+  gate?: 'open' | 'locked';
+  /**
    * 'session' = 有活动会话，选择目录 = 绑定到该会话；
    * 'draft'   = 尚未建会话，选择目录 = 下一个新会话的默认目录。
    */
   context?: 'session' | 'draft';
+  /**
+   * locked 时点击触发器 / 下拉项 → 触发此回调。
+   *   调用方可以弹一个 toast 说明「先建新会话再切目录」；
+   *   不传则静默忽略，触发器仍不可点。
+   */
+  onLockedHint?(): void;
   onPick(): void;
   onOpen(root: string): void;
   onRemove(root: string): void;
@@ -37,12 +49,15 @@ export interface ProjectSwitcherProps {
 export function ProjectSwitcher(props: ProjectSwitcherProps): ReactNode {
   const [open, setOpen] = useState<boolean>(false);
   const rootRef = useRef<HTMLDivElement | null>(null);
-  const active =
-    props.projects.find((p) => p.active) ??
-    props.projects.find((p) => p.root === props.activeRoot) ??
-    null;
+  const active = props.projects.find((p) => p.active) ?? null;
   const label = active?.name ?? '未绑定项目';
   const context = props.context ?? 'draft';
+  const locked = props.gate === 'locked';
+  const gateTitle = locked
+    ? props.activeRoot
+      ? `已绑定项目 · 会话已归属，新建会话时可切：${props.activeRoot}`
+      : '当前会话已归属新建会话时的目录'
+    : undefined;
 
   // 点击面板外部 / Esc 关闭（标题栏是 drag 区，必须显式监听）
   useEffect(() => {
@@ -62,30 +77,62 @@ export function ProjectSwitcher(props: ProjectSwitcherProps): ReactNode {
     };
   }, [open]);
 
+  // locked 触发器 = 不可点击、不弹面板；点击走 onLockedHint 让 caller 给提示
   return (
     <div
       className="zh-project"
       ref={rootRef}
       data-open={open ? 'true' : 'false'}
       data-context={context}
+      data-locked={locked ? 'true' : 'false'}
     >
       <button
         type="button"
         className="zh-project-trigger"
-        onClick={() => setOpen((v) => !v)}
-        aria-haspopup="menu"
-        aria-expanded={open}
-        title={
-          props.activeRoot
-            ? `${context === 'session' ? '当前会话目录' : '新会话默认目录'}：${props.activeRoot}`
-            : '尚未绑定项目目录'
-        }
+        onClick={() => {
+          if (locked) {
+            props.onLockedHint?.();
+            return;
+          }
+          setOpen((v) => !v);
+        }}
+        aria-haspopup={locked ? undefined : 'menu'}
+        aria-expanded={locked ? undefined : open}
+        title={gateTitle ?? props.activeRoot ?? '尚未绑定项目目录'}
+        disabled={locked}
         data-testid="zh-project-trigger"
       >
         <span className="zh-project-glyph" aria-hidden="true">
           目
         </span>
-        {context === 'draft' ? (
+        {locked ? (
+          <span
+            className="zh-project-lock"
+            // eslint-disable-next-line jsx-a11y/role-has-required-aria-props
+            role="img"
+            aria-label="已锁定"
+            title="会话已归属项目目录，新建会话时可切换"
+            data-testid="zh-project-lock"
+          >
+            {/* 笔尖锁（钩形 + 印底）—— 强调"已归属、不可移动" */}
+            <svg
+              width="11"
+              height="11"
+              viewBox="0 0 16 16"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.4"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
+              <rect x="3" y="7" width="10" height="7" rx="1" />
+              <path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2" />
+              <path d="M8 10v2" />
+            </svg>
+          </span>
+        ) : null}
+        {context === 'draft' && !locked ? (
           <span className="zh-project-draft" title="尚未创建会话，绑定将作为新会话的目录">
             新
           </span>
@@ -93,12 +140,14 @@ export function ProjectSwitcher(props: ProjectSwitcherProps): ReactNode {
         <span className="zh-project-name" data-testid="zh-project-name">
           {label}
         </span>
-        <span className="zh-project-caret" aria-hidden="true">
-          ▾
-        </span>
+        {!locked ? (
+          <span className="zh-project-caret" aria-hidden="true">
+            ▾
+          </span>
+        ) : null}
       </button>
 
-      {open ? (
+      {open && !locked ? (
         <ProjectMenu
           {...(props.activeRoot !== null ? { activeRoot: props.activeRoot } : {})}
           projects={props.projects}
@@ -127,6 +176,8 @@ export interface ProjectMenuProps {
   busy: boolean;
   error: string | null;
   context?: 'session' | 'draft';
+  /** locked 时使用角标提示文案 */
+  lockedHint?: string;
   onPick(): void;
   onOpen(root: string): void;
   onRemove(root: string): void;

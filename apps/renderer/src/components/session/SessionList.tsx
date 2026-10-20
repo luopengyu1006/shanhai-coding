@@ -148,8 +148,25 @@ export function SessionList({
                     <span
                       className="session-item-project"
                       data-testid="session-item-project"
+                      data-bound="true"
                       title={s.workspaceRoot}
                     >
+                      <svg
+                        className="session-item-project-lock"
+                        width="9"
+                        height="9"
+                        viewBox="0 0 16 16"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="1.6"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        aria-label="已归属"
+                        data-testid="session-item-project-lock"
+                      >
+                        <rect x="3" y="7" width="10" height="7" rx="1" />
+                        <path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2" />
+                      </svg>
                       {sessionProjectLabel(s.workspaceRoot)}
                     </span>
                   ) : null}

@@ -210,6 +210,14 @@ export interface SessionState {
   pendingPermissionsBySession: Record<SessionId, PendingPermission>;
   /** 人工审核：按 activeSessionId 投影的单实例视图（null = 无挂起） */
   pendingPermission: PendingPermission | null;
+  /**
+   * 工作区入口闸门——顶栏项目切换器的可用态。
+   *   'open'   = 无活动会话，可选目录给下一个新会话
+   *   'locked' = 有活动会话，会话已绑定项目目录；顶栏只让看不让切
+   * 把闸门放在 store 而不是 AppPropsBootstrap 派生：保证切会话的瞬间
+   *   触发同步重投影，避免输入光标一闪而过。
+   */
+  workspaceGate: 'open' | 'locked';
   /** 最近一次 dispatch 触发的 action 名（debug / 单测用） */
   lastAction: string | null;
 }
@@ -256,6 +264,12 @@ export type SessionAction =
   /** 人工审核决策提交后清空挂起（同样支持按精确 sid 清） */
   | { type: 'pendingPermission/clear'; sessionId?: SessionId }
   /**
+   * 直接翻转工作区入口闸门（不必依赖 activeSessionId 同步链路）。
+   *   - 'open'   → AppPropsBootstrap.onPickWorkspace / onOpenWorkspace 真生效
+   *   - 'locked' → 同上 noop + warn，跳过 IPC
+   */
+  | { type: 'workspaceGate/set'; value: 'open' | 'locked' }
+  /**
    * 回退成功后重置某会话的可视历史：
    *   - 清 messagesBySession / runsBySession / lastSeqBySession
    *   - 清该会话的挂起（回退只允许在 idle 时执行，这里只做兜底）
@@ -284,6 +298,7 @@ export const initialSessionState: SessionState = {
   pendingQuestion: null,
   pendingPermissionsBySession: {},
   pendingPermission: null,
+  workspaceGate: 'open',
   lastAction: null,
 };
 
@@ -371,6 +386,11 @@ export function sessionReducer(state: SessionState, action: SessionAction): Sess
     case 'setActive':
       // §Bug2：activeSessionId 变 → 重新投影 pendingQuestion / pendingPermission。
       //   这样切回旧 session 时若该 session 还有挂起，弹卡立刻出现。
+      //
+      // §工作区闸门：切到 activeSessionId 非空 ⇒ locked（会话已绑定目录）；
+      //   切回 null（无可用会话 / 全部删除）⇒ open。
+      //   reducer 同步翻转比 useEffect 包一层 reactivity 更稳：
+      //   store subscribe 直接覆盖 useState，避免切会话瞬间输入框 / 切换器闪烁。
       return {
         ...state,
         activeSessionId: action.sessionId,
@@ -382,6 +402,7 @@ export function sessionReducer(state: SessionState, action: SessionAction): Sess
           action.sessionId !== null
             ? (state.pendingPermissionsBySession[action.sessionId] ?? null)
             : null,
+        workspaceGate: action.sessionId !== null ? 'locked' : 'open',
         lastAction: 'setActive',
       };
     case 'addSession': {
@@ -401,16 +422,18 @@ export function sessionReducer(state: SessionState, action: SessionAction): Sess
       const { [action.sessionId]: _clearedPerm, ...restPermPending } =
         state.pendingPermissionsBySession;
       void _clearedPerm;
+      // 删除 active session 时——也会回到 draft 态（无 activeSessionId）→ 闸门开
+      const becomingActive = state.activeSessionId === action.sessionId;
+      const nextActive = becomingActive ? null : state.activeSessionId;
       return {
         ...state,
         sessions: state.sessions.filter((s) => s.id !== action.sessionId),
-        activeSessionId: state.activeSessionId === action.sessionId ? null : state.activeSessionId,
+        activeSessionId: nextActive,
         pendingQuestionsBySession: restPending,
         pendingPermissionsBySession: restPermPending,
-        // §Bug2：若删的就是 active，同步把 projected pendingQuestion 清掉。
-        pendingQuestion: state.activeSessionId === action.sessionId ? null : state.pendingQuestion,
-        pendingPermission:
-          state.activeSessionId === action.sessionId ? null : state.pendingPermission,
+        pendingQuestion: becomingActive ? null : state.pendingQuestion,
+        pendingPermission: becomingActive ? null : state.pendingPermission,
+        workspaceGate: becomingActive ? 'open' : state.workspaceGate,
         lastAction: 'removeSession',
       };
     }
@@ -470,10 +493,19 @@ export function sessionReducer(state: SessionState, action: SessionAction): Sess
         lastAction: 'setLastSeq',
       };
     }
+    case 'workspaceGate/set': {
+      // 直接翻转闸门（不动 activeSessionId 与 sessions）。仅供 debug /
+      //   未来"移动会话项目"等需要临时解锁的场景使用，正常路径靠 setActive 同步。
+      if (action.value === state.workspaceGate) {
+        return { ...state, lastAction: 'workspaceGate/set(noop)' };
+      }
+      return { ...state, workspaceGate: action.value, lastAction: 'workspaceGate/set' };
+    }
     // §human-input §Bug2：清空挂起。按 sid 精确定位，**不误伤其它 session** 的挂起。
     //   - sessionId 不传（兼容旧 caller）→ 按 activeSessionId 清
     //   - sessionId 传 → 按 sid 清
     //   - 同步清全量缓存中对应条目 + projected 字段。
+    //   （原先该分支下面紧跟另外 5 个 if 串；保持行内注释风格，只关注 case 顺序）
     case 'pendingQuestion/clear': {
       const targetSid = (action.sessionId ?? state.activeSessionId) as SessionId | null;
       if (targetSid === null) {
@@ -535,6 +567,8 @@ export function sessionReducer(state: SessionState, action: SessionAction): Sess
       }
       return next;
     }
+    default:
+      return state;
   }
 }
 
@@ -813,6 +847,7 @@ function reduceEvent(state: SessionState, sessionId: SessionId, ev: AgentEvent):
         lastAction: `event:question.asked(${ev.requestId})`,
       };
     }
+
     // 人工审核：permission.requested 写入 per-session 缓存并投影给 UI；
     //   permission.resolved 清掉对应 requestId（可能是别的 session 的，按 requestId 反查）。
     case 'permission.requested': {

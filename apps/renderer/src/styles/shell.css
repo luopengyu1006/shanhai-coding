@@ -841,3 +841,36 @@
   border: 1px dashed var(--zh-bronze-soft);
   border-radius: 2px;
 }
+
+/* ═══ 工作区触发器 lock 态 ═══ */
+.zh-project[data-locked="true"] .zh-project-trigger {
+  cursor: default;
+  background: var(--zh-bg-inset);
+  border-style: dashed;
+  border-color: var(--zh-ink-dim);
+  color: var(--zh-ink-soft);
+}
+.zh-project[data-locked="true"] .zh-project-trigger:disabled {
+  opacity: 1; /* 鼠标显示 disabled 但视觉仍可读 */
+}
+.zh-project[data-locked="true"] .zh-project-trigger:hover {
+  /* locked 时取消 hover 提升效果，避免让用户误以为可点击 */
+  background: var(--zh-bg-inset);
+  border-color: var(--zh-ink-dim);
+  box-shadow: none;
+}
+.zh-project-lock {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  color: var(--zh-bronze-strong);
+  border: 1px solid var(--zh-bronze-soft);
+  border-radius: 2px;
+  background: var(--zh-bg-overlay);
+}
+.zh-project[data-locked="true"] .zh-project-name {
+  color: var(--zh-ink-soft);
+  font-style: italic;
+}

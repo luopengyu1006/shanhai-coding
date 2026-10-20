@@ -23,17 +23,17 @@ const noop = (): void => undefined;
 
 describe('ProjectSwitcher', () => {
   it('顶栏显示当前项目名', () => {
-    const html = renderToStaticMarkup(
-      <ProjectSwitcher
-        activeRoot="d:/work/alpha"
-        projects={projects}
-        busy={false}
-        error={null}
-        onPick={noop}
-        onOpen={noop}
-        onRemove={noop}
-      />,
-    );
+    const props = {
+      activeRoot: 'd:/work/alpha',
+      projects,
+      busy: false,
+      error: null,
+      gate: 'open' as const,
+      onPick: noop,
+      onOpen: noop,
+      onRemove: noop,
+    };
+    const html = renderToStaticMarkup(<ProjectSwitcher {...props} />);
     expect(html).toContain('zh-project-trigger');
     expect(html).toContain('alpha');
     expect(html).not.toContain('zh-project-menu');
@@ -46,6 +46,7 @@ describe('ProjectSwitcher', () => {
         projects={[]}
         busy={false}
         error={null}
+        gate="open"
         onPick={noop}
         onOpen={noop}
         onRemove={noop}

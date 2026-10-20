@@ -848,3 +848,13 @@
   color: var(--zh-vermilion-strong);
   border-color: var(--zh-vermilion-soft);
 }
+
+/* 会话项目徽标上的锁 icon —— 与顶栏触发器锁芯同款，「已归属」信号 */
+.session-list .session-item-project-lock {
+  margin-right: 4px;
+  vertical-align: -1px;
+  color: var(--zh-bronze-strong);
+}
+.session-list li[data-active="true"] .session-item-project-lock {
+  color: var(--zh-vermilion-strong);
+}

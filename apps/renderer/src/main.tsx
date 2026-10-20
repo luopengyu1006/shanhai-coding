@@ -62,6 +62,12 @@ export interface AppProps {
   sessions: Array<{ id: string; title: string; updatedAt: string; workspaceRoot?: string }>;
   activeSessionId: string | null;
   busy: boolean;
+  /**
+   * 工作区入口闸门：locked = 顶栏只让看不让切；open = draft，可切。
+   *   由 store.workspaceGate 派生；store-to-props.mergeSessionStore 写进来。
+   *   缺省 = 'open'（AppPropsBootstrap 未接 / 旧装配 / 单测）。
+   */
+  workspaceGate?: 'open' | 'locked';
   // docs/PLAN-multi-session-parallel P5：并行运行中 sessionId 集合（侧栏徽标 + tab 状态）；
   //   由 store-to-props.mergeSessionStore 从 runsBySession.streaming 派生。
   runningSessionIds?: readonly string[];
@@ -262,10 +268,15 @@ export interface AppProps {
     busy: boolean;
     error: string | null;
     /**
-     * 'session' = 有活动会话，绑定直接作用于它；
-     * 'draft' = 尚未建会话，绑定只作为下一个新会话的默认目录。
+     * 'session' = 有活动会话，选择目录 = 绑定到该会话；
+     * 'draft' = 尚未建会话，选择目录 = 下一个新会话的默认目录。
      */
     context?: 'session' | 'draft';
+    /**
+     * 'open' = draft，可切；'locked' = 有会话激活，顶栏只让看不让切。
+     *   AppProps.workspace.gate 与 AppPropsBootstrap 用 store 同步。
+     */
+    gate: 'open' | 'locked';
   };
   /** 打开系统目录选择器并绑定为当前项目 */
   onPickWorkspace?(): void;
@@ -273,6 +284,11 @@ export interface AppProps {
   onOpenWorkspace?(root: string): void;
   /** 从列表移除项目（不删除磁盘目录） */
   onRemoveWorkspace?(root: string): void;
+  /**
+   * 锁态点击触发器时的轻提示回调（AppPropsBootstrap 内通常只 warn；
+   *   接入 toast / tip 系统时再覆盖）。
+   */
+  onWorkspaceLockedHint?(): void;
   onSend(text: string): void;
   onInterrupt(): void;
   onDecidePermission(
@@ -615,6 +631,7 @@ function ZhTopbar({
   onPickWorkspace,
   onOpenWorkspace,
   onRemoveWorkspace,
+  onWorkspaceLockedHint,
   onToggleLeft,
   onToggleRight,
   onOpenTaskDrawer,
@@ -630,6 +647,7 @@ function ZhTopbar({
   onPickWorkspace?: (() => void) | undefined;
   onOpenWorkspace?: ((root: string) => void) | undefined;
   onRemoveWorkspace?: ((root: string) => void) | undefined;
+  onWorkspaceLockedHint?: (() => void) | undefined;
   onToggleLeft(): void;
   onToggleRight(): void;
   onOpenTaskDrawer(): void;
@@ -668,7 +686,9 @@ function ZhTopbar({
           projects={workspace.projects}
           busy={workspace.busy}
           error={workspace.error}
+          gate={workspace.gate}
           {...(workspace.context ? { context: workspace.context } : {})}
+          {...(onWorkspaceLockedHint ? { onLockedHint: onWorkspaceLockedHint } : {})}
           onPick={onPickWorkspace}
           onOpen={onOpenWorkspace}
           onRemove={onRemoveWorkspace}

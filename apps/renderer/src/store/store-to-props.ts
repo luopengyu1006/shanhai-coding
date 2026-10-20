@@ -114,11 +114,13 @@ function mergeSessionStore(merged: AppProps, sessionStore: SessionState): AppPro
       sessionStore.pendingPermission,
       merged.pendingPermission,
     ),
+    // 工作区入口闸门：locked = 顶栏只让看不让切
+    workspaceGate: sessionStore.workspaceGate,
   };
 }
 
 /**
- * 人工审核挂起项投影：PendingPermission(detail) → AppProps.pendingPermission(扁平字段)。
+ * 人工审核挂起项投影：PendingPermission(detail) → AppProps.pendingPermission(扁平字段）。
  *   PermissionDetail 是 Guard 的结构化描述；UI 只需要标题 / 命令 / findings 等展示字段。
  */
 export function projectPendingPermission(
