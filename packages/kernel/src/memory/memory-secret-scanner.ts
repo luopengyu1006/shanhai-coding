@@ -72,8 +72,11 @@ const REGEX_PATTERNS: ReadonlyArray<{
 const ENTROPY_THRESHOLD = 4.5;
 const MIN_HIGH_ENTROPY_LEN = 40;
 
-// 编码形态候选字符集：base64 / hex 及其 padding（真实密钥几乎都落在此集合内）
-const ENCODED_BLOB_RE = /^[A-Za-z0-9+/=]+$/;
+// 编码形态候选字符集：base64 / base64url / hex 及其 padding。
+//   必须先把候选限制在这个集合内，再做熵/形态判断：
+//   中文长句（无空格）同样满足 \S{40,} 且 Shannon 熵 > 4.5，但含 CJK 字符，
+//   不属于任何编码形态，不能按密钥拦截。
+const ENCODED_BLOB_RE = /^[A-Za-z0-9+/=_-]+$/;
 // 顺序结构判定阈值：≥ 75% 的相邻字符对是 ±1 顺序（字母表/数字序列）→ 视为结构化常量
 const SEQUENTIAL_RATIO = 0.75;
 
@@ -120,11 +123,17 @@ function scanHighEntropy(text: string, threshold: number, minLen: number): Secre
     const candidate = m[0];
     const entropy = shannonEntropy(candidate);
     const sequential = isSequentialCharset(candidate);
+    // 0) 先排除非编码形态：中文/日文/韩文长句、带标点的自然语言等。
+    //    这类文本熵可能很高，但不属于 base64/hex 候选，不能按密钥处理。
+    const encodedShape = ENCODED_BLOB_RE.test(candidate);
+    if (!encodedShape) {
+      m = re.exec(text);
+      continue;
+    }
     // 1) 编码形态启发式：base64/hex 样长串（≥2 字符类混合、非顺序结构）。
     //    真实密钥常带重复字符尾段（padding/填充），会拉低 Shannon 熵，
     //    不能只依赖熵阈值，否则漏报
-    const encodedBlob =
-      ENCODED_BLOB_RE.test(candidate) && countCharClasses(candidate) >= 2 && !sequential;
+    const encodedBlob = countCharClasses(candidate) >= 2 && !sequential;
     // 2) 经典高熵路径：Shannon 熵达阈值且非顺序结构
     if (encodedBlob || (entropy >= threshold && !sequential)) {
       hits.push({

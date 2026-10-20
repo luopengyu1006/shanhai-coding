@@ -31,6 +31,7 @@ import {
   type Tool,
   type ToolCallId,
   ToolValidationError,
+  unpackRawArgs,
 } from '@shanhai/contracts';
 import { makeManifest } from './manifest.ts';
 
@@ -181,7 +182,8 @@ export const memoryWriteTool: Tool<MemoryWriteToolInput, MemoryWriteToolOutput> 
   manifest: makeManifest({
     name: 'memory_write',
     title: 'Memory Write',
-    description: '写入长期记忆；自动去重 + 冲突消解（§7.6）',
+    description:
+      '写入长期记忆；自动去重 + 冲突消解（§7.6）。content 是短摘要（≤300 字），完整长文放 detail。',
     whenToUse: '用户明确指令/纠正，或模型抽取稳定事实时',
     whenNotToUse: '临时结论请用 scratchpad_write',
     permission: 'write',
@@ -210,11 +212,11 @@ export const memoryWriteTool: Tool<MemoryWriteToolInput, MemoryWriteToolOutput> 
             'environment',
           ],
         },
-        content: { type: 'string' },
+        content: { type: 'string', minLength: 1, maxLength: 300 },
         detail: { type: 'string' },
         confidence: { type: 'number' },
         scope: { type: 'object' },
-        tags: { type: 'array' },
+        tags: { type: 'array', items: { type: 'string' } },
       },
     },
     origin: 'builtin',
@@ -222,7 +224,8 @@ export const memoryWriteTool: Tool<MemoryWriteToolInput, MemoryWriteToolOutput> 
   validate(input) {
     if (!input || typeof input !== 'object')
       return err(new ToolValidationError({ message: 'invalid input' }));
-    const i = input as Record<string, unknown>;
+    // 与其它工具一致：兼容流式累计/多层 __raw；ToolPipeline 入口已兜底，这里再兜一层。
+    const i = unpackRawArgs(input) as Record<string, unknown>;
     if (typeof i['layer'] !== 'string')
       return err(new ToolValidationError({ message: 'layer required' }));
     if (typeof i['kind'] !== 'string')
@@ -233,7 +236,17 @@ export const memoryWriteTool: Tool<MemoryWriteToolInput, MemoryWriteToolOutput> 
     if (contentVal.length === 0)
       return err(new ToolValidationError({ message: 'content cannot be empty' }));
     if (contentVal.length > 300)
-      return err(new ToolValidationError({ message: 'content exceeds 300 chars' }));
+      return err(
+        new ToolValidationError({
+          message: 'content exceeds 300 chars; put the full text in detail and keep content short',
+        }),
+      );
+    if (
+      i['tags'] !== undefined &&
+      (!Array.isArray(i['tags']) || i['tags'].some((t) => typeof t !== 'string'))
+    ) {
+      return err(new ToolValidationError({ message: 'tags must be an array of strings' }));
+    }
     return ok({
       layer: i['layer'] as MemoryLayer,
       kind: i['kind'] as MemoryKind,

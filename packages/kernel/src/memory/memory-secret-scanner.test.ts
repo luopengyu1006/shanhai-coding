@@ -95,6 +95,27 @@ describe('scanMemoryContent — 高熵检测', () => {
     expect(r.kinds).not.toContain('high_entropy');
   });
 
+  it('长中文自然语言（无空格、熵 > 4.5）→ 不命中', () => {
+    const text =
+      '用户在 2026-05-14 自我介绍为「一名开发者」。后续技术交流默认按开发者语境处理：可直接使用技术术语、关注实现细节、无需基础概念解释。';
+    const r = scanMemoryContent(text);
+    expect(r.kinds).not.toContain('high_entropy');
+    expect(r.hasSecret).toBe(false);
+  });
+
+  it('长中文 detail → guardMemoryWrite 不误拒', () => {
+    const r = guardMemoryWrite({
+      layer: 'longterm',
+      kind: 'user_preference',
+      content: '用户有两个孩子',
+      detail:
+        '2025-10-20 用户主动提到自己有两个孩子。可在合适的闲聊话题中自然地问起孩子年龄和近况，不要追问太密。',
+      scope: {},
+      source: { type: 'user_explicit', messageId: 'msg_test' as MessageId },
+    });
+    expect(r.ok).toBe(true);
+  });
+
   it('disableHighEntropy: 关掉熵检测', () => {
     const b64 = 'a'.repeat(60);
     const r = scanMemoryContent(b64, { enableHighEntropy: false });

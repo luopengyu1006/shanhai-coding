@@ -222,6 +222,17 @@ describe('memoryWriteTool', () => {
       content: 'x'.repeat(301),
     });
     expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.error.message).toMatch(/put the full text in detail/);
+  });
+
+  it('validate: non-string tags → err', () => {
+    const r = memoryWriteTool.validate({
+      layer: 'longterm',
+      kind: 'user_preference',
+      content: 'use pnpm',
+      tags: [{ $text: 'user' }],
+    });
+    expect(r.ok).toBe(false);
   });
 
   it('validate: ok', () => {
@@ -231,6 +242,28 @@ describe('memoryWriteTool', () => {
       content: 'use pnpm',
     });
     expect(r.ok).toBe(true);
+  });
+
+  it('validate: recovers cumulative __raw args', () => {
+    const args = { layer: 'longterm', kind: 'user_preference', content: '用户有两个孩子' };
+    // 模拟流式累积快照：最后一个完整 JSON 对象才是有效参数
+    const raw = `{"layer":"longterm"${JSON.stringify(args)}`;
+    const r = memoryWriteTool.validate({ __raw: raw });
+    expect(r.ok).toBe(true);
+    if (r.ok) expect(r.value.content).toBe('用户有两个孩子');
+  });
+
+  it('validate: takes the last object when snapshots are concatenated', () => {
+    // 真实日志形态：多个完整快照首尾拼接，只有最后一个对象字段齐全
+    const raw =
+      '{"layer":"longterm"}{"layer":"longterm","kind":"api_contract"}' +
+      '{"layer":"longterm","kind":"user_preference","content":"用户有两个孩子"}';
+    const r = memoryWriteTool.validate({ __raw: raw });
+    expect(r.ok).toBe(true);
+    if (r.ok) {
+      expect(r.value.kind).toBe('user_preference');
+      expect(r.value.content).toBe('用户有两个孩子');
+    }
   });
 
   it('execute: invokes svc.write with proper scope', async () => {
