@@ -73,16 +73,21 @@ import {
 import {
   CosineFallbackBackend,
   IndexBuilder,
+  InMemoryIndexWriter,
   SqliteIndexSink,
+  SymbolIndexer,
   selectVectorBackend,
 } from '@shanhai/retrieval';
 import type { DbHandle } from '@shanhai/storage';
 import {
+  ArtifactStore,
   closeDb,
   EventStore,
+  externalizationDecision,
   HumanInputPendingRepository,
   MemoryRepository,
   openDb,
+  PromptTranscriptRepository,
   runMigrations,
   SessionLockRepository,
   SessionRepository,
@@ -113,7 +118,6 @@ import {
   createMemoryService,
   DefaultMarkdownWriter,
   GlobalCostCap,
-  InMemoryHumanInputBridge,
   InMemoryHumanInputResumeStore,
   type SnapshotPort as KernelSnapshotPort,
   type MemoryService,
@@ -423,6 +427,8 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
 
   const sessionRepo = new SessionRepository(db);
   const eventStore = new EventStore(db);
+  // 方案 A：跨轮完整 prompt transcript（每个 session 最近一次 run 的 LlmMessage[]）
+  const promptTranscriptRepo = new PromptTranscriptRepository(db);
   const sessionLockRepo = new SessionLockRepository(db);
   // §19 M5-09 / ADR-0046：构造 SessionHistoryService（鸭子类型依赖 repo / eventStore）
   const historyService = new SessionHistoryService({ repo: sessionRepo, events: eventStore });
@@ -436,6 +442,8 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
     repo: new TurnCheckpointRepository(db),
     events: eventStore,
     sessions: sessionRepo,
+    // 方案 A：checkpoint 回退会截断事件流，必须同步清掉旧 transcript
+    transcript: promptTranscriptRepo,
   });
   try {
     await turnCheckpoints.recoverIfNeeded();
@@ -508,6 +516,16 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
   const { retrievalService, semanticService, embeddingBackend, vectorBackend, channelStatus } =
     await buildSearchChannels(workspaceRoot, db, opts);
 
+  // codeintel_symbols / definition / impact 的符号索引服务。
+  //   之前这里恒为 undefined，工具永远返回 "symbol indexer not provided"。
+  //   真实日志：codeintel_symbols 全部失败。现在装配 in-memory writer，并由工具在
+  //   调用时按 path 惰性索引（indexPath），避免 bootstrap 阶段扫穿整个 workspace。
+  const symbolIndexer = new SymbolIndexer({
+    projectKey: opts.projectKey ?? 'default',
+    workspaceRoot,
+    writer: new InMemoryIndexWriter(),
+  });
+
   // §19 M5-04 + M3-04：vector index 装配（SqliteIndexSink + 占位 IndexBuilder + onCheckpointRestore hook）
   const { vectorIndexRepo, indexBuilder, onCheckpointRestore } = buildVectorIndexHooks(db);
   void indexBuilder; // 占位：M5-22 性能轮接入 scanner；当前仅暴露接口
@@ -516,6 +534,14 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
   //  duck-type：kernelSnapshotPort 暴露 capture(reason, targets) 接口，结构上兼容 SnapshotPortLike。
   const snapshotTiming = new SnapshotTimingScheduler(kernelSnapshotPort as never);
 
+  // 工具结果外部化（§6.3）：原文落盘 + 会话内元数据 sidecar（manifest L0/L1）。
+  //   工具结果超阈值时由 pipeline 写入这里，上下文只留 artifact id / 摘要。
+  const artifactStore = new ArtifactStore({
+    baseDir: `${opts.dataDir}/artifacts`,
+    inlineThreshold: 8 * 1024,
+    maxBytesPerSession: 500 * 1024 * 1024,
+  });
+
   // M5-03.1 + P0-2 / ADR-0032：构造 ToolPipeline + orchestrator。
   //   拆出 helper 以让 bootstrapRuntime 的 cognitive complexity ≤ 15。
   const headlessAutoApprove = opts.headlessAutoApprove ?? true;
@@ -523,6 +549,7 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
     guard,
     kernelSnapshotPort,
     headlessAutoApprove,
+    artifactStore,
     opts.requestPermissionDecision,
     turnCheckpoints.barrier,
   );
@@ -608,6 +635,8 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
     //   resumeHuman() 把答案回灌新一轮 run。未注入时 §0.4 fail-loud 记 error 并按 allow 兜底。
     humanInput,
     humanInputResumeStore,
+    // 方案 A：跨轮完整 prompt transcript（修 text-only history 丢 tool 消息）
+    promptTranscript: promptTranscriptRepo,
     // M5-02.1
     snapshotTiming,
     // M5-19.1
@@ -619,7 +648,9 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
     //     写 Session.activeSkill）
     //   - sessionRepo 注入 setActiveSkill duck-type（避免 kernel 强依赖 storage 包）
     ...(opts.skillClassifier ? { activeSkillClassifier: opts.skillClassifier } : {}),
-    ...(opts.skillClassifier ? { sessionRepo } : {}),
+    // sessionRepo 始终注入：除了 activeSkill，还用于解析每个会话绑定的 workspaceRoot
+    //   （resume / resumeHuman 不会重新传 root，缺了它 Guard 会退回全局默认根）。
+    sessionRepo,
     // §19 M5-17 / ADR-0051
     tracer,
     // M3-12.2：完整 MemoryService（带 MarkdownWriter / WorkingMemoryService）
@@ -646,11 +677,11 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
     //   后续（A-3）会再扩 working / memory / guard 等面的类型。
     services: {
       guard,
-      artifacts: undefined,
+      artifacts: artifactStore,
       events: eventStore,
       retrieval: retrievalService,
       semantic: semanticService,
-      indexer: undefined,
+      indexer: symbolIndexer,
       // A-3 / ADR-0024：用 contracts 桥接 handle 取代 kernel 类直传；类型守门收口
       memory: memoryServiceHandle,
       working: workingMemoryHandle,
@@ -1502,6 +1533,7 @@ function buildHeadlessToolPipeline(
   guard: Guard,
   snapshot: ContractsSnapshotPort,
   headlessAutoApprove: boolean,
+  artifactStore: ArtifactStore,
   interactiveDecision?: (
     detail: PermissionDetail,
     ctx: import('@shanhai/contracts').ToolExecutionContext,
@@ -1538,6 +1570,21 @@ function buildHeadlessToolPipeline(
     hooks?: ToolPipelineHooks;
     authorize: AuthorizeAdapter;
     snapshot: ContractsSnapshotPort;
+    artifactWriter?: (
+      ctx: import('@shanhai/contracts').ToolExecutionContext,
+      content: string,
+      meta: { toolName: string; args: unknown; truncated: boolean },
+    ) => Promise<
+      | { externalized: false }
+      | {
+          externalized?: true;
+          artifactId: string;
+          uri: string;
+          preview: string;
+          summary: string;
+          totalBytes: number;
+        }
+    >;
     requestPermissionDecision?: (
       detail: PermissionDetail,
       ctx: import('@shanhai/contracts').ToolExecutionContext,
@@ -1549,6 +1596,39 @@ function buildHeadlessToolPipeline(
   } = {
     authorize,
     snapshot,
+    artifactWriter: async (ctx, content, meta) => {
+      const bytes = Buffer.byteLength(content, 'utf-8');
+      const lines = content.split('\n').length;
+      if (!externalizationDecision(bytes, lines, 8 * 1024)) {
+        return { externalized: false as const };
+      }
+      const args = (meta.args ?? {}) as Record<string, unknown>;
+      const argPath = typeof args['path'] === 'string' ? args['path'] : undefined;
+      const pattern = typeof args['pattern'] === 'string' ? args['pattern'] : undefined;
+      const put = await artifactStore.put(
+        {
+          sessionId: ctx.sessionId,
+          runId: ctx.runId,
+          toolCallId: ctx.toolCallId,
+          toolName: meta.toolName,
+          content,
+          mimeType: 'text/plain',
+        },
+        {
+          ...(argPath !== undefined ? { path: argPath } : {}),
+          source: pattern !== undefined ? `${meta.toolName} ${pattern}` : meta.toolName,
+          ...(meta.truncated ? { truncated: true } : {}),
+        },
+      );
+      return {
+        externalized: true as const,
+        artifactId: put.handle.artifactId,
+        uri: put.handle.uri,
+        preview: put.handle.preview,
+        summary: put.handle.summary,
+        totalBytes: put.handle.totalBytes,
+      };
+    },
     ...(preWriteBarrier ? { preWriteBarrier } : {}),
   };
   // 「本会话 / 项目 / 全局允许」→ 落成 Guard 规则；critical 由 pipeline 侧拦截
@@ -1749,7 +1829,9 @@ function buildAssembleContext(opts: {
     //   - tools 段（system.capabilities + tools[]）只包含本阶段合理工具，减少 prompt 30-60%
     //   - selectionGuide 让 LLM 知道「这些工具何时用 / 不该用 / 互斥」，
     //     不再仅靠工具名相似度挑工具
-    //   - emitSelectionGuide: true → ToolRegistry 自动生成 usage 指南
+    //   - emitSelectionGuide 默认关闭（实验观察）：guide 最多 1800 字符且每轮
+    //     都排在 history 之后、user 之前，属于未缓存内容；先关掉观察工具准确率
+    //     与 token 成本，需要重新启用时改回 true。
     //   - §0.1 hard rule 10：select() 抛错降级为「全部工具 + 无 guide」
     let tools: ToolManifest[] = [];
     let selectionGuide = '';
@@ -1760,7 +1842,7 @@ function buildAssembleContext(opts: {
         enabledCapabilities: [],
         maxSchemaTokens: 6000,
         yolo: false,
-        emitSelectionGuide: true,
+        emitSelectionGuide: false,
       });
       tools = selection.tools.map((t) => t.manifest);
       selectionGuide = selection.selectionGuide ?? '';

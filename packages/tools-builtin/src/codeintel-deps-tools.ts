@@ -4,7 +4,7 @@
 //   - 循环依赖不死循环（visited 集合）
 
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { dirname, isAbsolute, resolve, sep } from 'node:path';
 import {
   err,
   ok,
@@ -12,6 +12,7 @@ import {
   type Tool,
   ToolNotFoundError,
   ToolValidationError,
+  unpackRawArgs,
 } from '@shanhai/contracts';
 import type { SymbolIndexer } from '@shanhai/retrieval';
 import { makeManifest } from './manifest.ts';
@@ -78,7 +79,7 @@ export const codeintelDependenciesTool: Tool<
   validate(input) {
     if (!input || typeof input !== 'object')
       return err(new ToolValidationError({ message: 'invalid input' }));
-    const i = input as Record<string, unknown>;
+    const i = unpackRawArgs(input) as Record<string, unknown>;
     if (typeof i['path'] !== 'string')
       return err(new ToolValidationError({ message: 'path required' }));
     return ok({
@@ -89,8 +90,8 @@ export const codeintelDependenciesTool: Tool<
     });
   },
   async execute(input, ctx): Promise<Result<CodeintelDependenciesOutput>> {
-    const svc = services(ctx);
-    if (!svc.indexer) return err(new ToolNotFoundError({ message: 'symbol indexer not provided' }));
+    // 依赖图完全基于文件扫描，不需要符号索引；之前误判为必须 indexer，
+    //   导致 codeintel_dependencies 在没有索引服务时无谓失败。
     const maxDepth = input.maxDepth ?? 3;
     const maxResults = input.maxResults ?? 100;
     const direction = input.direction ?? 'both';
@@ -189,7 +190,7 @@ export const codeintelImpactTool: Tool<CodeintelImpactInput, CodeintelImpactOutp
   validate(input) {
     if (!input || typeof input !== 'object')
       return err(new ToolValidationError({ message: 'invalid input' }));
-    const i = input as Record<string, unknown>;
+    const i = unpackRawArgs(input) as Record<string, unknown>;
     if (typeof i['symbolName'] !== 'string')
       return err(new ToolValidationError({ message: 'symbolName required' }));
     return ok({
@@ -204,10 +205,19 @@ export const codeintelImpactTool: Tool<CodeintelImpactInput, CodeintelImpactOutp
     if (!svc.indexer) return err(new ToolNotFoundError({ message: 'symbol indexer not provided' }));
     const maxDepth = input.maxDepth ?? 5;
     const maxResults = input.maxResults ?? 100;
-    const defs = svc.indexer.listSymbolsByName(
-      input.symbolName,
-      input.path ? { pathPrefix: input.path } : undefined,
-    );
+    let filter: { pathPrefix: string } | undefined;
+    if (input.path) {
+      const target = isAbsolute(input.path) ? input.path : resolve(ctx.workspaceRoot, input.path);
+      await svc.indexer.indexPath(target, { maxFiles: 2000 });
+      try {
+        filter = { pathPrefix: statSync(target).isDirectory() ? `${target}${sep}` : target };
+      } catch {
+        filter = { pathPrefix: target };
+      }
+    } else {
+      await svc.indexer.ensureWorkspaceIndexed();
+    }
+    const defs = svc.indexer.listSymbolsByName(input.symbolName, filter);
     if (defs.length === 0) return ok({ impactedFiles: [] });
 
     const impacted = new Map<string, { path: string; via: string[]; depth: number }>();

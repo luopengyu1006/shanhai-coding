@@ -40,12 +40,14 @@ interface PendingEntry {
 }
 
 export interface PermissionBrokerOptions {
-  /** 用户超时未答 → 拒绝（默认 5 分钟，与 ask_user 超时同档） */
+  /** 用户超时未答 → 拒绝（默认 2 分钟；超时会回报 E_PERMISSION_TIMEOUT） */
   timeoutMs?: number;
   now?: () => Date;
 }
 
-const DEFAULT_TIMEOUT_MS = 5 * 60 * 1000;
+// 2 分钟：5 分钟会把一次「没看到弹窗」放大成整轮任务卡死（实测 300s 后 deny）。
+//   超时仍按拒绝处理（安全不变量），但 ToolPipeline 会回报 E_PERMISSION_TIMEOUT。
+const DEFAULT_TIMEOUT_MS = 2 * 60 * 1000;
 
 /** renderer 决策 → PermissionDecision（scope 由 UI 选） */
 export function toPermissionDecision(input: {

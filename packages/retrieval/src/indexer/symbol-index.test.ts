@@ -143,6 +143,42 @@ describe('SymbolIndexer (M2-10)', () => {
     expect(writer.listSymbols('p')).toEqual([]);
     expect(writer.listSymbols('q').length).toBe(1);
   });
+  it('indexPath indexes only the requested subtree', async () => {
+    const r = await idx.indexPath(join(dir, 'src'));
+    expect(r.filesIndexed).toBe(2);
+    expect(r.truncated).toBe(false);
+    const names = writer.listSymbolsByPathPrefix(join(dir, 'src')).map((s) => s.name);
+    expect(names).toContain('alpha');
+    expect(names).toContain('gamma');
+    expect(names).not.toContain('skipped');
+  });
+
+  it('indexPath supports a single file and repeated calls are incremental', async () => {
+    const file = join(dir, 'src', 'a.ts');
+    const first = await idx.indexPath(file);
+    expect(first.filesIndexed).toBe(1);
+    expect(first.symbols).toBeGreaterThan(0);
+    const second = await idx.indexPath(file);
+    // mtime + sha 未变 → 第二次不重新插入符号
+    expect(second.filesIndexed).toBe(1);
+    expect(second.symbols).toBe(0);
+  });
+
+  it('indexPath caps traversal with maxFiles', async () => {
+    const r = await idx.indexPath(dir, { maxFiles: 1 });
+    expect(r.filesIndexed).toBe(1);
+    expect(r.truncated).toBe(true);
+  });
+
+  it('indexPath dedupes concurrent requests for the same path', async () => {
+    const [a, b] = await Promise.all([
+      idx.indexPath(join(dir, 'src')),
+      idx.indexPath(join(dir, 'src')),
+    ]);
+    expect(a).toEqual(b);
+    const names = writer.listSymbols('p').map((s) => s.name);
+    expect(new Set(names).size).toBe(names.length);
+  });
 });
 
 void unlinkSync;

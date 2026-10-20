@@ -10,7 +10,7 @@ import { join } from 'node:path';
 import { err, ok } from '@shanhai/contracts';
 import { describe, expect, it } from 'vitest';
 import type { AskUserInput } from './manifest.ts';
-import { askUserTool, runCommandTool } from './shell-tools.ts';
+import { askUserTool, resolveShell, runCommandTool } from './shell-tools.ts';
 
 function ctxWith(permissionReturn: unknown) {
   return {
@@ -82,23 +82,101 @@ describe('askUserTool (post §human-input fix)', () => {
   });
 });
 
-describe('runCommandTool cwd 绑定', () => {
-  function ctxWithRoot(workspaceRoot: string) {
-    return {
-      sessionId: 's1',
-      runId: 'r1',
-      toolCallId: 't1',
-      workspaceRoot,
-      signal: new AbortController().signal,
-      services: {},
-      emit: () => {},
-      requestPermission: async () => ({ effect: 'allow', scope: 'once', remembered: false }),
-      logger: {},
-      budget: { remainingTokens: 1000, remainingMs: 1000 },
-      startTime: Date.now(),
-    } as unknown as Parameters<typeof runCommandTool.execute>[1];
-  }
+function ctxWithRoot(workspaceRoot: string) {
+  return {
+    sessionId: 's1',
+    runId: 'r1',
+    toolCallId: 't1',
+    workspaceRoot,
+    signal: new AbortController().signal,
+    services: {},
+    emit: () => {},
+    requestPermission: async () => ({ effect: 'allow', scope: 'once', remembered: false }),
+    logger: {},
+    budget: { remainingTokens: 1000, remainingMs: 1000 },
+    startTime: Date.now(),
+  } as unknown as Parameters<typeof runCommandTool.execute>[1];
+}
 
+describe('resolveShell', () => {
+  it('auto keeps cmd syntax on Windows', () => {
+    const shell = resolveShell('dir /b /s *.java', 'auto', 'win32');
+    expect(shell.kind).toBe('cmd');
+    expect(shell.args.slice(0, 3)).toEqual(['/d', '/s', '/c']);
+  });
+
+  it('auto selects PowerShell for cmdlets', () => {
+    const shell = resolveShell('Get-ChildItem -Recurse | Select-Object FullName', 'auto', 'win32');
+    expect(shell.kind).toBe('powershell');
+    expect(shell.args).toContain('-NoProfile');
+  });
+
+  it('honours explicit powershell / bash / sh', () => {
+    expect(resolveShell('dir', 'powershell', 'win32').kind).toBe('powershell');
+    const bash = resolveShell('ls', 'bash', 'win32', 'C:\\Git\\bin\\bash.exe');
+    expect(bash).toMatchObject({
+      kind: 'bash',
+      file: 'C:\\Git\\bin\\bash.exe',
+      args: ['-c', 'ls'],
+    });
+    expect(resolveShell('ls', 'sh', 'win32')).toMatchObject({ kind: 'sh', file: 'sh.exe' });
+  });
+
+  it('auto uses bash for POSIX syntax only when Git Bash is available', () => {
+    expect(resolveShell('grep -rn foo .', 'auto', 'win32', null).kind).toBe('cmd');
+    const detected = resolveShell('grep -rn foo .', 'auto', 'win32', 'C:\\Git\\bin\\bash.exe');
+    expect(detected).toMatchObject({
+      kind: 'bash',
+      file: 'C:\\Git\\bin\\bash.exe',
+      args: ['-c', 'grep -rn foo .'],
+    });
+  });
+
+  it('defaults to /bin/sh on POSIX', () => {
+    const shell = resolveShell('ls -la', 'auto', 'linux');
+    expect(shell).toMatchObject({ kind: 'sh', file: '/bin/sh', args: ['-c', 'ls -la'] });
+  });
+});
+
+describe('runCommandTool validate __raw fallback', () => {
+  it('restores command from a __raw envelope', () => {
+    const result = runCommandTool.validate({ __raw: JSON.stringify({ command: 'ls -la' }) });
+    expect(result.ok).toBe(true);
+    if (result.ok) expect(result.value.command).toBe('ls -la');
+  });
+});
+
+describe('runCommandTool shell selection', () => {
+  it.skipIf(process.platform !== 'win32')('runs a cmd command explicitly', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'shanhai-shell-'));
+    try {
+      const r = await runCommandTool.execute(
+        { command: 'echo hi', shell: 'cmd' },
+        ctxWithRoot(root),
+      );
+      expect(r.ok).toBe(true);
+      if (r.ok) expect(r.value.stdout.trim()).toBe('hi');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform !== 'win32')(
+    'runs a PowerShell command by auto-detection',
+    async () => {
+      const root = mkdtempSync(join(tmpdir(), 'shanhai-shell-'));
+      try {
+        const r = await runCommandTool.execute({ command: 'Write-Output ok' }, ctxWithRoot(root));
+        expect(r.ok).toBe(true);
+        if (r.ok) expect(r.value.stdout.trim()).toBe('ok');
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+  );
+});
+
+describe('runCommandTool cwd 绑定', () => {
   it('resolves a relative cwd against workspaceRoot', async () => {
     const root = mkdtempSync(join(tmpdir(), 'shanhai-cwd-'));
     mkdirSync(join(root, 'sub'));

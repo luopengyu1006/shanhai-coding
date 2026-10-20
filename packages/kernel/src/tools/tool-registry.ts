@@ -43,7 +43,7 @@ export interface SelectionResult {
 export const CORE_TOOL_NAMES = [
   'read_file',
   'write_file',
-  'search_replace',
+  'edit_file',
   'grep',
   'glob',
   'run_command',
@@ -60,7 +60,7 @@ export const INTENT_TOOL_MAP: Record<string, readonly string[]> = {
     'artifact_read',
     'artifact_list',
   ],
-  edit_code: ['search_replace', 'write_file', 'apply_patch', 'codeintel_symbols'],
+  edit_code: ['edit_file', 'write_file', 'apply_patch', 'codeintel_symbols'],
   run_verify: ['run_command', 'test_analyze', 'project_verify'],
   git_ops: [
     'git_status',

@@ -29,6 +29,7 @@ import {
   type Tool,
   ToolExecutionError,
   ToolValidationError,
+  unpackRawArgs,
 } from '@shanhai/contracts';
 import { sha256Hex } from '@shanhai/contracts/utils/sha256';
 import { emptyMeta, makeManifest, mkToolError, withToolError } from './manifest.ts';
@@ -70,7 +71,8 @@ export interface PatchFailure {
 }
 
 export interface ApplyPatchInput {
-  workspaceRoot: string;
+  /** 可选；缺省时使用 ToolExecutionContext.workspaceRoot。 */
+  workspaceRoot?: string;
   patch: string;
   dryRun?: boolean;
   readFiles?: string[];
@@ -727,9 +729,9 @@ export const applyPatchTopTool: Tool<ApplyPatchInput, ApplyPatchOutput> = {
     name: 'apply_patch',
     title: 'Apply V4A Patch',
     description:
-      'V4A 格式多文件事务补丁（ADR-0003）。Update / Delete 操作前必须先 read_file；可选 expectedContentHashes 做冲突检测。',
-    whenToUse: 'LLM 输出 V4A 格式补丁时（替代 search_replace 多文件场景）',
-    whenNotToUse: '单文件小改动用 search_replace；整文件重写用 write_file',
+      'V4A 格式多文件事务补丁（ADR-0003）。Update / Delete 操作前必须先 read_file；可选 expectedContentHashes 做冲突检测。workspaceRoot 缺省时使用当前会话工作区。',
+    whenToUse: '跨文件或需要事务性提交的 V4A 补丁时（替代 edit_file 的多文件场景）',
+    whenNotToUse: '单文件局部改动用 edit_file；整文件重写用 write_file',
     permission: 'write',
     stages: ['implement', 'cleanup'],
     tags: ['patch', 'edit'],
@@ -738,9 +740,12 @@ export const applyPatchTopTool: Tool<ApplyPatchInput, ApplyPatchOutput> = {
     cost: { tier: 'low' },
     schema: {
       type: 'object',
-      required: ['workspaceRoot', 'patch'],
+      required: ['patch'],
       properties: {
-        workspaceRoot: { type: 'string', description: '工作区根目录（绝对路径）' },
+        workspaceRoot: {
+          type: 'string',
+          description: '可选：工作区根目录（绝对路径）；缺省使用 ctx.workspaceRoot',
+        },
         patch: {
           type: 'string',
           description:
@@ -776,14 +781,16 @@ export const applyPatchTopTool: Tool<ApplyPatchInput, ApplyPatchOutput> = {
         nextAction: '根据 failures[].candidates 修正 hunk；缺失的 read_files 走 read_file',
       },
     ],
-    conflictsWith: ['write_file', 'search_replace'],
+    conflictsWith: ['write_file', 'edit_file'],
   }),
   validate(input) {
     if (!input || typeof input !== 'object')
       return err(new ToolValidationError({ message: 'invalid input' }));
-    const i = input as Record<string, unknown>;
-    if (typeof i['workspaceRoot'] !== 'string' || typeof i['patch'] !== 'string')
-      return err(new ToolValidationError({ message: 'workspaceRoot and patch required' }));
+    const i = unpackRawArgs(input) as Record<string, unknown>;
+    if (typeof i['patch'] !== 'string')
+      return err(new ToolValidationError({ message: 'patch required' }));
+    if (i['workspaceRoot'] !== undefined && typeof i['workspaceRoot'] !== 'string')
+      return err(new ToolValidationError({ message: 'workspaceRoot must be a string' }));
     let expectedContentHashes: Record<string, string> | undefined;
     const rawHashes = i['expectedContentHashes'];
     if (rawHashes && typeof rawHashes === 'object' && !Array.isArray(rawHashes)) {
@@ -794,22 +801,23 @@ export const applyPatchTopTool: Tool<ApplyPatchInput, ApplyPatchOutput> = {
       if (Object.keys(expectedContentHashes).length === 0) expectedContentHashes = undefined;
     }
     return ok({
-      workspaceRoot: i['workspaceRoot'],
+      ...(typeof i['workspaceRoot'] === 'string' ? { workspaceRoot: i['workspaceRoot'] } : {}),
       patch: i['patch'],
       ...(i['dryRun'] !== undefined ? { dryRun: i['dryRun'] as boolean } : {}),
       ...(i['readFiles'] !== undefined ? { readFiles: i['readFiles'] as string[] } : {}),
       ...(expectedContentHashes ? { expectedContentHashes } : {}),
     });
   },
-  async execute(input): Promise<Result<ApplyPatchOutput>> {
+  async execute(input, ctx): Promise<Result<ApplyPatchOutput>> {
+    const workspaceRoot = input.workspaceRoot ?? ctx.workspaceRoot;
     const parsed = parsePatch(input.patch);
-    const readSet = new Set((input.readFiles ?? []).map((p) => resolve(input.workspaceRoot, p)));
+    const readSet = new Set((input.readFiles ?? []).map((p) => resolve(workspaceRoot, p)));
     const expectedContentHashes =
       input.expectedContentHashes !== undefined
         ? new Map(Object.entries(input.expectedContentHashes))
         : undefined;
     const r = applyPatch(parsed, {
-      workspaceRoot: input.workspaceRoot,
+      workspaceRoot,
       dryRun: !!input.dryRun,
       readFiles: readSet,
       ...(expectedContentHashes ? { expectedContentHashes } : {}),

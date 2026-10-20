@@ -4,4 +4,5 @@
 //   - 顶层 `@shanhai/contracts` 只放可在浏览器/Electron-renderer 运行的纯类型 + uuid
 //     cast 工厂；apps/renderer 的 vite 不会因此拉到 node:crypto 占位抛错。
 export * from './json.ts';
+export * from './tool-args.ts';
 export * from './uuid.ts';

@@ -25,7 +25,7 @@ describe('Guard.authorize decision table', () => {
     ['read_file', 'read', { path: '/etc/passwd' }, 'ask', true],
     ['write_file', 'write', { path: `${ws}/src/x.ts` }, 'ask', false],
     ['write_file', 'write', { path: '/etc/passwd' }, 'ask', true],
-    ['run_command', 'execute', { command: 'ls' }, 'ask', false],
+    ['run_command', 'execute', { command: 'ls' }, 'allow', false],
     ['http_request', 'network', { url: 'https://example.com' }, 'ask', false],
     ['checkpoint_restore', 'destructive', { path: `${ws}/src/x.ts` }, 'ask', false],
   ])('tier=%s path inside/outside → outcome', async (_label, tier, args, expected, _outside) => {
@@ -38,6 +38,19 @@ describe('Guard.authorize decision table', () => {
     } else {
       expect(out.allowed).toBe(false);
     }
+  });
+
+  it('allows safe read-only commands without prompting', async () => {
+    const g = new Guard({ workspaceRoot: ws });
+    const out = await g.authorize(req('run_command', 'execute', { command: 'grep -rn foo .' }));
+    expect(out.allowed).toBe(true);
+    if (out.allowed === true) expect(out.via).toBe('readonly_command');
+  });
+
+  it('still asks for commands with write redirection', async () => {
+    const g = new Guard({ workspaceRoot: ws });
+    const out = await g.authorize(req('run_command', 'execute', { command: 'echo hi > out.txt' }));
+    expect(out.allowed).toBe('ask');
   });
 
   it('allow rule bypasses decision table', async () => {

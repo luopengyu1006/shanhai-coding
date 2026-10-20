@@ -65,11 +65,19 @@ export interface IndexerOptions {
   maxDepth?: number;
 }
 
+export interface IndexPathResult {
+  filesIndexed: number;
+  symbols: number;
+  /** 命中 maxFiles 上限时为 true（只索引了前缀部分）。 */
+  truncated: boolean;
+}
+
 const DEFAULT_IGNORE = ['node_modules', 'dist', '.git', 'out', '.next', '.cache', 'coverage'];
 
 export class SymbolIndexer {
   private readonly opts: Required<Omit<IndexerOptions, 'parser'>> & { parser: RegexBackend };
   private readonly fileCache = new Map<string, FileRecord>();
+  private readonly indexPathInFlight = new Map<string, Promise<IndexPathResult>>();
 
   constructor(opts: IndexerOptions) {
     this.opts = {
@@ -114,11 +122,56 @@ export class SymbolIndexer {
     return { filesIndexed: files.length, symbols };
   }
 
+  /**
+   * 按需索引一个文件或目录（codeintel_* 工具调用路径）。
+   *
+   * 与 indexAll 的区别：只扫描调用方关心的子树，并带 maxFiles 上限，避免在
+   * 大仓库上第一次调用 tool 时把整个 workspace 扫穿。重复调用会走 fileCache
+   * （mtime + sha）跳过未变化文件。
+   */
+  async indexPath(path: string, opts: { maxFiles?: number } = {}): Promise<IndexPathResult> {
+    const key = resolve(path);
+    const inFlight = this.indexPathInFlight.get(key);
+    if (inFlight) return inFlight;
+    const task = this.doIndexPath(key, opts).finally(() => {
+      this.indexPathInFlight.delete(key);
+    });
+    this.indexPathInFlight.set(key, task);
+    return task;
+  }
+
+  /** codeintel_definition / impact 无 path 时用：索引工作区（带上限，增量刷新）。 */
+  async ensureWorkspaceIndexed(maxFiles = 4000): Promise<IndexPathResult> {
+    return this.indexPath(this.opts.workspaceRoot, { maxFiles });
+  }
+
+  private async doIndexPath(path: string, opts: { maxFiles?: number }): Promise<IndexPathResult> {
+    if (!existsSync(path)) return { filesIndexed: 0, symbols: 0, truncated: false };
+    const st = statSync(path);
+    if (st.isFile()) {
+      return { filesIndexed: 1, symbols: await this.indexFile(path), truncated: false };
+    }
+    if (!st.isDirectory()) return { filesIndexed: 0, symbols: 0, truncated: false };
+
+    const maxFiles = opts.maxFiles ?? 2000;
+    const files: string[] = [];
+    const truncated = this.collectFiles(path, 0, files, maxFiles);
+    let symbols = 0;
+    for (const f of files) {
+      symbols += await this.indexFile(f);
+    }
+    return { filesIndexed: files.length, symbols, truncated };
+  }
+
   async indexFile(path: string): Promise<number> {
     if (!existsSync(path)) return 0;
     const st = statSync(path);
     if (!st.isFile()) return 0;
     if (st.size > 2 * 1024 * 1024) return 0;
+    // 快速路径：mtime 未变直接跳过，避免每次 codeintel_symbols 都重读并 hash 整棵子树。
+    const prev = this.fileCache.get(path);
+    if (prev && prev.mtimeMs === st.mtimeMs) return 0;
+
     const content = readFileSync(path, 'utf-8');
     const sha = sha256Hex(content);
     const file: FileRecord = {
@@ -128,8 +181,6 @@ export class SymbolIndexer {
       language: detectLanguage(path),
       ignored: false,
     };
-    const prev = this.fileCache.get(path);
-    if (prev && prev.sha256 === sha && prev.mtimeMs === file.mtimeMs) return 0;
 
     this.opts.writer.deleteSymbolsByFile(this.opts.projectKey, path);
     this.opts.writer.upsertFile(file);
@@ -167,13 +218,19 @@ export class SymbolIndexer {
     this.fileCache.clear();
   }
 
-  private collectFiles(dir: string, depth: number, out: string[]): void {
-    if (depth > this.opts.maxDepth) return;
+  private collectFiles(
+    dir: string,
+    depth: number,
+    out: string[],
+    maxFiles = Number.POSITIVE_INFINITY,
+  ): boolean {
+    if (depth > this.opts.maxDepth) return false;
+    if (out.length >= maxFiles) return true;
     let entries: import('node:fs').Dirent[];
     try {
       entries = readdirSync(dir, { withFileTypes: true });
     } catch {
-      return;
+      return false;
     }
     const ignore = new Set(this.opts.ignore);
     for (const e of entries) {
@@ -182,10 +239,12 @@ export class SymbolIndexer {
       const full = join(dir, e.name);
       if (e.isFile()) {
         out.push(full);
+        if (out.length >= maxFiles) return true;
       } else if (e.isDirectory()) {
-        this.collectFiles(full, depth + 1, out);
+        if (this.collectFiles(full, depth + 1, out, maxFiles)) return true;
       }
     }
+    return false;
   }
 }
 

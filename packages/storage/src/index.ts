@@ -1,12 +1,16 @@
 export const VERSION = '0.0.0';
 
+export * from './artifacts/artifact-manifest.ts';
+export * from './artifacts/artifact-metrics.ts';
 export * from './artifacts/artifact-store.ts';
+export * from './artifacts/section-map.ts';
 export * from './consent/consent-store.ts';
 export * from './db/connection.ts';
 export * from './db/migration-runner.ts';
 export * from './repos/event-store.ts';
 export * from './repos/human-input-pending-repository.ts';
 export * from './repos/memory-repository.ts';
+export * from './repos/prompt-transcript-repository.ts';
 export * from './repos/repository.ts';
 export * from './repos/session-lock-repository.ts';
 export * from './repos/session-repository.ts';

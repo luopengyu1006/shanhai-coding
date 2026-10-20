@@ -10,6 +10,7 @@ import {
   type ToolErrorCode,
   type ToolErrorPayload,
   type ToolExecutionContext,
+  unpackRawArgs,
 } from '@shanhai/contracts';
 import { sha256Hex } from '@shanhai/contracts/utils/sha256';
 
@@ -60,13 +61,18 @@ export interface PipelineOptions {
   artifactWriter?: (
     ctx: ToolExecutionContext,
     content: string,
-  ) => Promise<{
-    artifactId: string;
-    uri: string;
-    preview: string;
-    summary: string;
-    totalBytes: number;
-  }>;
+    meta: { toolName: string; args: unknown; truncated: boolean },
+  ) => Promise<
+    | { externalized: false }
+    | {
+        externalized?: true;
+        artifactId: string;
+        uri: string;
+        preview: string;
+        summary: string;
+        totalBytes: number;
+      }
+  >;
   requestPermissionDecision?: (
     detail: PermissionDetail,
     ctx: ToolExecutionContext,
@@ -124,6 +130,10 @@ export class ToolPipeline {
 
   async run(input: PipelineInput): Promise<PipelineOutput> {
     const start = Date.now();
+    // 统一入口兜底：非规范网关 / 上游解析失败时 args 可能是 {__raw: "<json>"}。
+    //   在 validate 之前还原，所有工具（不只 run_command）都能受益；
+    //   解析失败则原样透传，保持 fail-loud。
+    input = { ...input, args: unpackRawArgs(input.args) };
     const validate = input.tool.validate(input.args);
     if (!validate.ok) {
       return this.fail(input, 'E_TOOL_VALIDATION', validate.error.message, start);
@@ -210,7 +220,18 @@ export class ToolPipeline {
       }
       const decision = await this.opts.requestPermissionDecision(authResult.request, input.ctx);
       if (decision.effect === 'deny') {
-        return this.fail(input, 'E_PERMISSION_DENIED', 'denied by user', start, 'denied');
+        // 超时未答 ≠ 用户明确拒绝：前者通常是「没看到弹窗 / 离开座位」，
+        //   给模型 / 用户一个可操作的错误码，而不是让它以为被明确否决。
+        const timedOut = decision.reason?.includes('timed out') === true;
+        return timedOut
+          ? this.fail(
+              input,
+              'E_PERMISSION_TIMEOUT',
+              'permission request timed out (denied by default)',
+              start,
+              'denied',
+            )
+          : this.fail(input, 'E_PERMISSION_DENIED', 'denied by user', start, 'denied');
       }
       // 用户选「本会话 / 项目 / 全局允许」→ 落成规则；critical 项一律只放行本次
       if (
@@ -297,20 +318,21 @@ export class ToolPipeline {
     input: PipelineInput,
     value: unknown,
   ): Promise<PipelineOutput['artifactRef']> {
-    if (
-      this.opts.artifactWriter &&
-      input.tool.manifest.externalizesResult &&
-      typeof value === 'string'
-    ) {
-      const handle = await this.opts.artifactWriter(input.ctx, value);
-      return {
-        artifactId: handle.artifactId,
-        summary: handle.summary,
-        preview: handle.preview,
-        totalBytes: handle.totalBytes,
-      };
-    }
-    return undefined;
+    if (!this.opts.artifactWriter || !input.tool.manifest.externalizesResult) return undefined;
+    const content = typeof value === 'string' ? value : stringifyResult(value);
+    if (content.length === 0) return undefined;
+    const handle = await this.opts.artifactWriter(input.ctx, content, {
+      toolName: input.tool.manifest.name,
+      args: input.args,
+      truncated: isTruncatedResult(value),
+    });
+    if (handle.externalized === false) return undefined;
+    return {
+      artifactId: handle.artifactId,
+      summary: handle.summary,
+      preview: handle.preview,
+      totalBytes: handle.totalBytes,
+    };
   }
 
   /**
@@ -527,6 +549,12 @@ function stringifyResult(result: unknown): string {
   } catch {
     return String(result);
   }
+}
+
+function isTruncatedResult(value: unknown): boolean {
+  if (!value || typeof value !== 'object') return false;
+  const meta = (value as { meta?: { truncated?: unknown } }).meta;
+  return meta?.truncated === true;
 }
 
 // ToolResult 信封解包：{ok:true,value} → value；{ok:false,error} → 失败；

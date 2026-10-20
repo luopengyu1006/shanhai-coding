@@ -245,7 +245,7 @@ describe('Cache Prefix Baseline', () => {
             "name": "tools[]",
           },
         ],
-        "totalTokens": 538,
+        "totalTokens": 537,
       }
     `);
   });

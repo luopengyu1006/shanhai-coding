@@ -203,6 +203,20 @@ describe('apply_patch V4A (M2-19)', () => {
     }
   });
 
+  it('falls back to ctx.workspaceRoot when workspaceRoot is omitted', async () => {
+    const patch = '*** Begin Patch\n*** Add File: ctx.txt\n+hello\n*** End Patch\n';
+    const r = await runTool(applyPatchTopTool, { patch }, { workspaceRoot: dir } as never);
+    expect(r.ok).toBe(true);
+    expect(readFileSync(join(dir, 'ctx.txt'), 'utf-8')).toContain('hello');
+  });
+
+  it('unpacks __raw args before validate', () => {
+    const patch = '*** Begin Patch\n*** Add File: raw.txt\n+x\n*** End Patch\n';
+    const v = applyPatchTopTool.validate({ __raw: JSON.stringify({ patch }) });
+    expect(v.ok).toBe(true);
+    if (v.ok) expect(v.value.workspaceRoot).toBeUndefined();
+  });
+
   it('20 malformed samples each return deterministic error code', () => {
     const samples = [
       'no markers at all',

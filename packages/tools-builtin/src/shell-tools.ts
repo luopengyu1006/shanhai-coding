@@ -1,5 +1,6 @@
 import { execFile, spawn } from 'node:child_process';
-import { resolve as resolvePath } from 'node:path';
+import { existsSync } from 'node:fs';
+import { join, resolve as resolvePath } from 'node:path';
 import { promisify } from 'node:util';
 import {
   err,
@@ -10,6 +11,7 @@ import {
   ToolExecutionError,
   ToolServiceUnavailableError,
   ToolValidationError,
+  unpackRawArgs,
   type WorkingMemoryServiceHandle,
 } from '@shanhai/contracts';
 import type { ScratchpadWriteInput } from './manifest.ts';
@@ -26,6 +28,7 @@ import {
   type ReportProgressOutput,
   type RunCommandInput,
   type RunCommandOutput,
+  type RunCommandShell,
   type ScratchpadWriteOutput,
   type TodoWriteInput,
   type TodoWriteOutput,
@@ -37,6 +40,91 @@ import {
 const RUN_CMD_INLINE_LIMIT = 32 * 1024;
 
 const execFileP = promisify(execFile);
+
+const SHELL_KINDS: readonly RunCommandShell[] = ['auto', 'cmd', 'powershell', 'bash', 'sh'];
+
+function isShellKind(value: unknown): value is RunCommandShell {
+  return typeof value === 'string' && (SHELL_KINDS as readonly string[]).includes(value);
+}
+
+export interface ResolvedShell {
+  kind: Exclude<RunCommandShell, 'auto'>;
+  file: string;
+  args: string[];
+}
+
+// Windows 上模型经常混用三种方言：cmd（dir/findstr）、PowerShell（Get-ChildItem）、
+//   POSIX（grep/ls/2>/dev/null）。默认保持 cmd 语义；明显 PowerShell 写法切 PowerShell，
+//   POSIX 写法在检测到 Git Bash 时切 bash；否则仍是 cmd（错误信息里能看到 shell 类型）。
+const POWERSHELL_MARKERS =
+  /(?:^|[|;&]\s*)(?:Get-[A-Za-z]+|Set-[A-Za-z]+|Select-(?:Object|String)|Where-Object|ForEach-Object|Write-Output|Test-Path|Get-ChildItem|Get-Content|Get-Item|Get-Location|\$env:|\[Console\]::)/;
+
+const POSIX_MARKERS =
+  /\b(?:grep|sed|awk|head|tail|ls|cat|find|which|bash|sh|rm|mv|cp|chmod|touch|mkdir|xargs)\b|2>\/dev\/null/;
+
+let cachedBashPath: string | null | undefined;
+
+function findGitBash(): string | null {
+  if (cachedBashPath !== undefined) return cachedBashPath;
+  const roots = [
+    process.env['ProgramFiles'] ?? 'C:\\Program Files',
+    process.env['ProgramFiles(x86)'] ?? 'C:\\Program Files (x86)',
+    process.env['LOCALAPPDATA'] ? join(process.env['LOCALAPPDATA'], 'Programs') : '',
+  ].filter((p) => p.length > 0);
+  cachedBashPath =
+    roots.map((root) => join(root, 'Git', 'bin', 'bash.exe')).find((p) => existsSync(p)) ?? null;
+  return cachedBashPath;
+}
+
+/**
+ * 把「命令 + 期望方言」解析成可直接 execFile 的 shell 调用。
+ *   导出供单测覆盖；实际执行路径与它保持同一份逻辑。
+ *   bashHint 仅用于测试注入；不传时自动探测 Git Bash。
+ */
+export function resolveShell(
+  command: string,
+  requested: RunCommandShell = 'auto',
+  platform: NodeJS.Platform = process.platform,
+  bashHint?: string | null,
+): ResolvedShell {
+  const bash = bashHint === undefined ? findGitBash() : bashHint;
+
+  if (platform !== 'win32') {
+    const kind = requested === 'bash' ? 'bash' : 'sh';
+    const file = kind === 'bash' ? 'bash' : '/bin/sh';
+    return { kind, file, args: ['-c', command] };
+  }
+
+  const comspec = process.env['ComSpec'] ?? 'cmd.exe';
+  const kind: Exclude<RunCommandShell, 'auto'> =
+    requested !== 'auto'
+      ? requested
+      : POWERSHELL_MARKERS.test(command)
+        ? 'powershell'
+        : bash !== null && POSIX_MARKERS.test(command)
+          ? 'bash'
+          : 'cmd';
+
+  if (kind === 'powershell') {
+    const root = process.env['SystemRoot'] ?? 'C:\\Windows';
+    const bundled = join(root, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+    const file = existsSync(bundled) ? bundled : 'powershell.exe';
+    // UTF-8：Windows PowerShell 默认按控制台代码页输出，中文路径/内容会变乱码。
+    const script =
+      `[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; ` +
+      `$OutputEncoding=[System.Text.Encoding]::UTF8; ${command}`;
+    return { kind, file, args: ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script] };
+  }
+  if (kind === 'bash' || kind === 'sh') {
+    if (kind === 'bash') {
+      return { kind, file: bash ?? 'bash.exe', args: ['-c', command] };
+    }
+    return { kind, file: 'sh.exe', args: ['-c', command] };
+  }
+  // cmd：中文命令先切 UTF-8 代码页，否则 findstr/dir 输出按 GBK 编码，Node 按 UTF-8 解码成乱码。
+  const cmdText = /[^\u0020-\u007E\r\n\t]/.test(command) ? `chcp 65001>nul & ${command}` : command;
+  return { kind: 'cmd', file: comspec, args: ['/d', '/s', '/c', cmdText] };
+}
 
 /** 最小面的 artifact store 接口；runtime 在 bootstrap 时挂到 ctx.services.artifacts。 */
 interface ArtifactStoreLike {
@@ -68,7 +156,7 @@ export const runCommandTool: Tool<RunCommandInput, RunCommandOutput> = {
     name: 'run_command',
     title: 'Run Command',
     description:
-      'Run a shell command. blocking=true (default) waits and returns stdout/stderr (truncated to 32 KiB, then externalized to an artifact with an artifact_read hint appended to stdout). blocking=false starts the process in background and returns processId (use OS tools like ps / taskkill to manage it, or use terminal_create instead for an inspectable session). For destructive commands or tier=execute without an allow rule, the user is asked to allow — call ask_user first to confirm intent.',
+      'Run a shell command. blocking=true (default) waits and returns stdout/stderr (truncated to 32 KiB, then externalized to an artifact with an artifact_read hint appended to stdout). blocking=false starts the process in background and returns processId (use OS tools like ps / taskkill to manage it, or use terminal_create instead for an inspectable session). On Windows the default shell is cmd.exe: use cmd syntax (dir / findstr) or pass shell="powershell" / shell="bash". Prefer the cwd argument over `cd` inside the command. For destructive commands or tier=execute without an allow rule, the user is asked to allow — call ask_user first to confirm intent.',
     whenToUse:
       'Run shell commands (tests, builds, linters, one-off scripts) when no dedicated tool fits (e.g. git_*, test_analyze, project_verify)',
     whenNotToUse:
@@ -98,6 +186,12 @@ export const runCommandTool: Tool<RunCommandInput, RunCommandOutput> = {
           //   run_command(blocking=false) 留下的 processId 当前 backend 不能 inspect / kill。
           description:
             'true (default): wait and return stdout/stderr. false: start in background and return processId (use OS tools like ps / taskkill to manage it). For an inspectable / killable background process, prefer terminal_create over blocking=false.',
+        },
+        shell: {
+          type: 'string',
+          enum: ['auto', 'cmd', 'powershell', 'bash', 'sh'],
+          description:
+            'Shell dialect. auto (default): cmd on Windows, /bin/sh on POSIX; PowerShell cmdlets auto-select powershell. Use powershell/bash explicitly when the command uses that syntax.',
         },
       },
     },
@@ -133,6 +227,12 @@ export const runCommandTool: Tool<RunCommandInput, RunCommandOutput> = {
         suggestedTool: 'ask_user',
       },
       {
+        errorCode: 'E_PERMISSION_TIMEOUT',
+        nextAction:
+          'No one answered the permission prompt. Do not retry the same command blindly: use a read-only command, ask the user via ask_user, or ask them to add an allow rule',
+        suggestedTool: 'ask_user',
+      },
+      {
         errorCode: 'E_TOOL_NOT_FOUND',
         nextAction:
           'A required runtime service is not provided. If you were trying a long-running interactive process, switch to run_command (synchronous) instead',
@@ -154,7 +254,8 @@ export const runCommandTool: Tool<RunCommandInput, RunCommandOutput> = {
   validate(input) {
     if (!input || typeof input !== 'object')
       return err(new ToolValidationError({ message: 'invalid input' }));
-    const i = input as Record<string, unknown>;
+    // 兜底：非规范网关可能把整包 args 塞进 __raw（且可能绕过 ToolPipeline 直接调）。
+    const i = unpackRawArgs(input) as Record<string, unknown>;
     if (typeof i['command'] !== 'string')
       return err(new ToolValidationError({ message: 'command required' }));
     return {
@@ -164,6 +265,7 @@ export const runCommandTool: Tool<RunCommandInput, RunCommandOutput> = {
         ...(typeof i['cwd'] === 'string' ? { cwd: i['cwd'] as string } : {}),
         ...(typeof i['timeoutMs'] === 'number' ? { timeoutMs: i['timeoutMs'] as number } : {}),
         ...(typeof i['blocking'] === 'boolean' ? { blocking: i['blocking'] as boolean } : {}),
+        ...(isShellKind(i['shell']) ? { shell: i['shell'] } : {}),
       },
     };
   },
@@ -181,7 +283,13 @@ export const runCommandTool: Tool<RunCommandInput, RunCommandOutput> = {
       //   现在 processId 与 artifactId 类型上分得开，LLM 不可能互串。
       //   后续 W4-B3 会把这里 delegate 到 terminal_create，让 processId 可被
       //   terminal_status / terminal_kill 直接 inspect / kill。
-      const child = spawn(input.command, { shell: true, cwd, detached: true, stdio: 'ignore' });
+      const shell = resolveShell(input.command, input.shell);
+      const child = spawn(shell.file, shell.args, {
+        cwd,
+        detached: true,
+        stdio: 'ignore',
+        windowsHide: true,
+      });
       return ok({
         exitCode: 0,
         stdout: '',
@@ -200,11 +308,12 @@ export const runCommandTool: Tool<RunCommandInput, RunCommandOutput> = {
     }
 
     try {
-      const { stdout, stderr } = await execFileP(input.command, {
+      const shell = resolveShell(input.command, input.shell);
+      const { stdout, stderr } = await execFileP(shell.file, shell.args, {
         cwd,
         timeout,
-        shell: true,
         maxBuffer: 4 * 1024 * 1024,
+        windowsHide: true,
       });
       const durationMs = Date.now() - start;
       const stdOutBytes = Buffer.byteLength(stdout, 'utf-8');

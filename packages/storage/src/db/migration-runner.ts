@@ -7,6 +7,7 @@ import { MIGRATION_005_SESSION_ACTIVE_SKILL_SQL } from './migrations/005_session
 import { MIGRATION_006_SESSION_ACTIVE_MODEL_ID_SQL } from './migrations/006_session_active_model_id.ts';
 import { MIGRATION_007_HUMAN_INPUT_PENDING_SQL } from './migrations/007_human_input_pending.ts';
 import { MIGRATION_008_TURN_CHECKPOINT_SQL } from './migrations/008_turn_checkpoint.ts';
+import { MIGRATION_009_SESSION_PROMPT_TRANSCRIPT_SQL } from './migrations/009_session_prompt_transcript.ts';
 
 export interface Migration {
   version: number;
@@ -52,6 +53,12 @@ export const MIGRATIONS: readonly Migration[] = [
     version: 8,
     description: 'turn_checkpoint',
     sql: MIGRATION_008_TURN_CHECKPOINT_SQL,
+  },
+  // 方案 A：跨轮 prompt transcript（原样重放 LlmMessage[]，修 tool 消息丢失）
+  {
+    version: 9,
+    description: 'session_prompt_transcript',
+    sql: MIGRATION_009_SESSION_PROMPT_TRANSCRIPT_SQL,
   },
 ];
 

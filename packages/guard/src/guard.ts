@@ -13,6 +13,7 @@ import { canonicalStringify } from '@shanhai/contracts';
 import { sha256Hex } from '@shanhai/contracts/utils/sha256';
 import { type CacheStats, DecisionCache, makeDecisionKey } from './decision-cache.ts';
 import { normalizePath } from './paths.ts';
+import { isSafeReadonlyCommand } from './safe-command.ts';
 import { scanSensitiveOperations } from './sensitive-operation.ts';
 import { canonicalizeWorkspaceRoot, WorkspaceBinder } from './workspace.ts';
 
@@ -133,6 +134,19 @@ export class Guard {
 
     const viaRule = this.authorizeViaRule(detail);
     if (viaRule !== null) return viaRule;
+
+    // 安全只读命令（ls / grep / git status / Get-ChildItem …）不需要人工确认：
+    //   execute 级工具里这类命令占日常调用的大多数，逐条弹窗会把 5 分钟超时变成
+    //   「几乎每次失败」。findings 非空（越界 / 破坏性）时绝不走这条捷径。
+    if (detail.tier === 'execute' && findings.length === 0) {
+      const command =
+        typeof detail.args?.['command'] === 'string'
+          ? (detail.args['command'] as string)
+          : detail.command;
+      if (command && isSafeReadonlyCommand(command)) {
+        return { allowed: true, via: 'readonly_command' };
+      }
+    }
 
     if (detail.tier === 'read' && !this.isOutsideWorkspace(detail, binder)) {
       return { allowed: true, via: 'tier_readonly' };

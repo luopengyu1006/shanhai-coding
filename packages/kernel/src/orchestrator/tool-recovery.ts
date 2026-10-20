@@ -66,16 +66,16 @@ const RECOVERY_DISPATCH: ReadonlyArray<{
   tools?: readonly string[];
   handler: RecoveryHandler;
 }> = [
-  // 1) precondition_failed：write_file / search_replace / apply_patch 未 read_file
+  // 1) precondition_failed：write_file / edit_file / search_replace / apply_patch 未 read_file
   {
     code: 'precondition_failed',
-    tools: ['write_file', 'search_replace', 'apply_patch'],
+    tools: ['write_file', 'edit_file', 'search_replace', 'apply_patch'],
     handler: recoverEditPrecondition,
   },
   // 2) conflict：contentHash 不匹配（外部修改）→ 自动 read_file 重读
   {
     code: 'conflict',
-    tools: ['write_file', 'search_replace', 'apply_patch'],
+    tools: ['write_file', 'edit_file', 'search_replace', 'apply_patch'],
     handler: recoverEditPrecondition, // 与 precondition 走相同路径：读最新内容
   },
   // 3) resource_not_found：read_file / file_info / list_dir 路径不对 → 自动列父目录
@@ -87,7 +87,7 @@ const RECOVERY_DISPATCH: ReadonlyArray<{
   // 4) invalid_input：write_file 路径非 regular file（dir / symlink 等）→ 提示
   {
     code: 'invalid_input',
-    tools: ['write_file', 'search_replace'],
+    tools: ['write_file', 'edit_file', 'search_replace'],
     handler: recoverInvalidInputHint,
   },
   // 5) timeout：run_command 超时 → 建议加 timeoutMs 或改 terminal_create

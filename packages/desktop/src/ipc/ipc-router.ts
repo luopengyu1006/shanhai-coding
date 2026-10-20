@@ -1060,7 +1060,13 @@ export class IpcRouter {
     const rendererFallback = normalizeHistoryTurns(history);
     const historyTurns = fromStore.length > 0 ? fromStore : rendererFallback;
     if (typeof text === 'string' && text.length > 0) {
-      historyTurns.push({ role: 'user', content: text });
+      // appendUserMessage 在 loadBySession 之前已把本条 user 写入 EventStore；
+      //   fromStore 通常已经包含它。这里只在末条不是同内容 user 时补，避免
+      //   prompt 里出现两条重复 user（并污染后续 transcript 重放）。
+      const lastTurn = historyTurns[historyTurns.length - 1];
+      if (!(lastTurn?.role === 'user' && lastTurn.content === text)) {
+        historyTurns.push({ role: 'user', content: text });
+      }
     }
     try {
       // v1.84 §B（修 reflection scope）：把 scope 维度透传给 StartInput，让

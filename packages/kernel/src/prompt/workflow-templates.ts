@@ -31,7 +31,7 @@ const TEMPLATES: Readonly<Record<AgentStage, string>> = {
 - 改代码前必 read_file（write_file 不允许未读先写）
 - 与用户对齐方向 → 用 ask_user 确认重大决策`,
   implement: `# 工作流：实现（implement）
-- 修改前必 read_file → search_replace / write_file → 立即 read 验证
+- 修改前必 read_file → edit_file / write_file → 立即 read 验证
 - 大改动分多步：先小 patch → 测试 → 再大改
 - 工具调用失败时换 suggestedTool，不要盲试同 args`,
   verify: `# 工作流：验证（verify）

@@ -158,12 +158,12 @@ const fsGrep: EvalTask = {
   },
 };
 
-/** search_replace 局部替换 */
+/** edit_file 局部替换 */
 const fsEditLocal: EvalTask = {
   id: 'fs.edit.local-replace',
   category: 'fs.edit',
   difficulty: 3,
-  expectedTool: 'search_replace',
+  expectedTool: 'edit_file',
   prompt: 'In /work/src/app.ts, change the function name `oldName` to `newName`.',
   setup(dir) {
     writeFileSync(

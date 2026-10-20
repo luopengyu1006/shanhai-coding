@@ -207,6 +207,41 @@ describe('ToolPipeline', () => {
     expect(remembered).toEqual([{ tool: 'write_file', scope: 'session' }]);
   });
 
+  it('maps permission timeout to E_PERMISSION_TIMEOUT (not a user denial)', async () => {
+    const p = new ToolPipeline({
+      authorize: {
+        async authorize() {
+          return {
+            allowed: 'ask',
+            request: {
+              tool: 'run_command',
+              toolName: 'run_command',
+              tier: 'execute',
+              args: { command: 'pnpm test' },
+            },
+          };
+        },
+      },
+      snapshot: makeNoopSnapshot(),
+      async requestPermissionDecision() {
+        return {
+          effect: 'deny',
+          scope: 'once',
+          remembered: false,
+          reason: 'permission request timed out — denied by default',
+        };
+      },
+    });
+    const ac = new AbortController();
+    const r = await p.run({
+      tool: buildTool('run_command', 'execute', async () => ({ ok: true as const, value: 'x' })),
+      args: { command: 'pnpm test' },
+      ctx: ctx(ac.signal),
+    });
+    expect(r.status).toBe('denied');
+    expect(r.error?.code).toBe('E_PERMISSION_TIMEOUT');
+  });
+
   it('never remembers critical requiresReview decisions', async () => {
     const remembered: string[] = [];
     const p = new ToolPipeline({
@@ -413,6 +448,59 @@ describe('ToolPipeline', () => {
     expect(r.record.resultKind).toBe('externalized');
   });
 
+  it('externalizes object results by serializing them', async () => {
+    const p = new ToolPipeline({
+      authorize: {
+        async authorize() {
+          return { allowed: true };
+        },
+      },
+      snapshot: makeNoopSnapshot(),
+      async artifactWriter(_c, content) {
+        return {
+          externalized: true as const,
+          artifactId: 'art-obj',
+          uri: 'artifact://art-obj',
+          preview: content.slice(0, 12),
+          summary: `${content.length}b`,
+          totalBytes: content.length,
+        };
+      },
+    });
+    const ac = new AbortController();
+    const t = buildTool('git_diff', 'read', async () => ({
+      ok: true as const,
+      value: { files: ['a.ts'], unifiedDiff: 'x'.repeat(20_000), truncated: true },
+    }));
+    (t.manifest as { externalizesResult?: boolean }).externalizesResult = true;
+    const r = await p.run({ tool: t, args: {}, ctx: ctx(ac.signal) });
+    expect(r.artifactRef?.artifactId).toBe('art-obj');
+    expect(r.record.resultKind).toBe('externalized');
+  });
+
+  it('keeps results inline when the writer declines externalization', async () => {
+    const p = new ToolPipeline({
+      authorize: {
+        async authorize() {
+          return { allowed: true };
+        },
+      },
+      snapshot: makeNoopSnapshot(),
+      async artifactWriter() {
+        return { externalized: false as const };
+      },
+    });
+    const ac = new AbortController();
+    const t = buildTool('git_diff', 'read', async () => ({
+      ok: true as const,
+      value: 'small output',
+    }));
+    (t.manifest as { externalizesResult?: boolean }).externalizesResult = true;
+    const r = await p.run({ tool: t, args: {}, ctx: ctx(ac.signal) });
+    expect(r.artifactRef).toBeUndefined();
+    expect(r.record.resultKind).toBe('inline');
+  });
+
   it('invokes hooks before and after', async () => {
     const calls: string[] = [];
     const p = new ToolPipeline({
@@ -499,5 +587,40 @@ describe('ToolPipeline', () => {
     expect(r.status).toBe('failed');
     expect(r.error?.code).toBe('E_TOOL_EXECUTION');
     expect(r.error?.toolErrorCode).toBeUndefined();
+  });
+});
+
+describe('ToolPipeline args normalization', () => {
+  it('unpacks a __raw envelope before validate and execute', async () => {
+    let seen: unknown = null;
+    const tool = buildTool(
+      'run_command',
+      'execute',
+      async (input) => ({ ok: true as const, value: input }),
+      (input) => {
+        seen = input;
+        const candidate = input as { command?: unknown };
+        return typeof candidate?.command === 'string'
+          ? ok(candidate)
+          : err(new ToolValidationError({ message: 'command required' }));
+      },
+    );
+    const p = new ToolPipeline({
+      authorize: {
+        async authorize() {
+          return { allowed: true };
+        },
+      },
+      snapshot: makeNoopSnapshot(),
+    });
+    const ac = new AbortController();
+    const r = await p.run({
+      tool,
+      args: { __raw: '{"command":"ls -la"}' },
+      ctx: ctx(ac.signal),
+    });
+    expect(r.status).toBe('ok');
+    expect(seen).toEqual({ command: 'ls -la' });
+    expect(r.record.args).toEqual({ command: 'ls -la' });
   });
 });

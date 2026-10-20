@@ -32,13 +32,16 @@ import type {
   Tracer,
 } from '@shanhai/contracts';
 import {
+  appendToolArgsFragment,
   canonicalStringify,
   EMPTY_RUN_USAGE,
   estimateMessagesTokens,
+  extractCompleteJsonObject,
   type LoopGuardObservation,
   newMessageId,
   newRunId,
   newToolCallId,
+  parseToolArgsText,
   type ToolExecutionContext,
   type ToolServices,
 } from '@shanhai/contracts';
@@ -55,6 +58,12 @@ import { buildUserChoiceMessage } from './../services/session-history.ts';
 import type { SnapshotTimingScheduler } from '../tools/snapshot-timing.ts';
 import type { ToolPipeline } from '../tools/tool-pipeline.ts';
 import type { LoopGuard } from './loop-guard.ts';
+import {
+  appendHistoryUserMessage,
+  type PromptTranscriptPort,
+  sanitizeTranscriptMessages,
+  trimTranscriptForPersistence,
+} from './prompt-transcript.ts';
 import type { StageDetector } from './stage-detector.ts';
 
 // A-1 / ADR-0022：tools 装配面（ctx.services）的兜底；未注入时关键 service 字段为 undefined，
@@ -160,7 +169,11 @@ export interface OrchestratorDeps {
   sessionRepo?: {
     setActiveSkill(id: SessionId, name: string | null): void;
     // ADR-0085 / P2-3：run 收尾时回写 session.totals_json（累加本 run 的 usage）
-    getById(id: SessionId): { totals: import('@shanhai/contracts').Session['totals'] } | null;
+    //   同时用于解析会话绑定的 workspaceRoot（resume / 未显式传 root 的 start）。
+    getById(id: SessionId): {
+      totals: import('@shanhai/contracts').Session['totals'];
+      workspaceRoot?: string;
+    } | null;
     updateTotals(id: SessionId, totals: import('@shanhai/contracts').Session['totals']): void;
   };
   chat(req: LlmRequest): AsyncIterable<LlmStreamChunk>;
@@ -187,6 +200,10 @@ export interface OrchestratorDeps {
   // §human-input：resume 存储。注入后挂起 run 能把 messageLog 持久化；resumeHuman()
   //   从中取出拼进新一轮 run 的 StartInput._resumeMessageLog。
   humanInputResumeStore?: import('@shanhai/contracts').HumanInputResumeStore;
+  // 方案 A：跨轮 prompt transcript。注入后每个 run 结束覆盖写完整 LlmMessage[]，
+  //   下一个用户轮直接续在它后面，避免 text-only history 丢 tool 消息。
+  //   未注入时退回 seedMessageLog(input.history)（旧行为）。
+  promptTranscript?: PromptTranscriptPort;
   // §human-input §cross-restart-recovery：resumeHuman 提交答案成功后调，持久化
   //   「用户选项」message（role=user_choice）到 EventStore —— renderer 重启 /
   //   切 session 时能通过 history.load 拉到并在主对话气泡里回显「我选了 pnpm」。
@@ -198,6 +215,27 @@ export interface OrchestratorDeps {
     answers: Readonly<Record<string, string>>;
     runId: import('@shanhai/contracts').RunId;
   }) => number | void;
+}
+
+/**
+ * 解析本次 run 实际使用的工作区根。
+ *   1) start() 显式传入的 workspaceRoot 优先；
+ *   2) resume / resumeHuman 等不重复传 root 的路径，回退到 session 绑定的目录；
+ *   3) 都没有才返回 ''（由 Guard 使用 runtime 默认根）。
+ * 这样多会话并行时，工具 ctx / Guard 越界判定始终跟随各自的 session。
+ */
+export function resolveWorkspaceRoot(
+  input: { sessionId: SessionId; workspaceRoot?: string },
+  sessionRepo?: { getById(id: SessionId): { workspaceRoot?: string } | null },
+): string {
+  if (input.workspaceRoot !== undefined && input.workspaceRoot.length > 0) {
+    return input.workspaceRoot;
+  }
+  try {
+    return sessionRepo?.getById(input.sessionId)?.workspaceRoot ?? '';
+  } catch {
+    return '';
+  }
 }
 
 export class Orchestrator {
@@ -303,6 +341,12 @@ export class Orchestrator {
       workspaceRoot: this.getWorkspaceRoot(input),
     });
     this.runLoop(input, runId, ac.signal).catch((e) => {
+      // 方案 A：异常退出也尽量保住本轮已产生的完整 transcript（best-effort）。
+      const ctx = this.activeCtx;
+      if (ctx && ctx.sessionId === input.sessionId && ctx.runId === runId) {
+        this.persistPromptTranscript(ctx.sessionId, ctx.messageLog);
+        this.activeCtx = null;
+      }
       // J-DIAG / ADR-0033 §1 L0.x：暴露 stack 便于定位真接 LLM 失败根因。
       //   之前 message 字段常为空（throw 非 Error 对象 / Error.message=''），
       //   createDebugPublish 截 200 字节把 stack 也吞了——外部只能看到
@@ -504,13 +548,15 @@ export class Orchestrator {
     //   不走 seedMessageLog（避免把上一轮 assistant(tool_calls) 拍平成 history 时丢 toolCallId）。
     let messageLog: LlmMessage[] = input._resumeMessageLog
       ? [...input._resumeMessageLog]
-      : this.seedMessageLog(input.history);
+      : (this.seedMessageLogFromTranscript(input) ?? this.seedMessageLog(input.history));
 
     // §human-input：ctx.requestPermission 转发时需要 sessionId/runId/messageLog 引用；
     //   在 runLoop 入口设上，runLoop 退出时清掉（避免下次 run 拿到上次的活跃 ctx）。
     //   §Bug1 §multi-session：per-runId Map 项的清理由 runLoop 退出路径 + abortRun 路径负责，
     //   新 run 进入**不再需要**显式清空所有挂起 —— 自己 runId 在 Map 里没条目即可。
     this.activeCtx = { sessionId, runId, messageLog };
+    // 方案 A：transcript 只在 run 收尾写一次；完成分支提前写（避免 UI 立刻发下一条时读到旧值）。
+    let transcriptSaved = false;
 
     // §34.4.1 Phase 3 余项 / L1.6 / ADR-0068（v1.76）：activeSkill 数据源
     //   - classifier 注入 + query 非空 → 跑 classifyAndActivate 拿 { name, renderedBody }
@@ -549,6 +595,9 @@ export class Orchestrator {
       //   valid，tool 永远紧跟 assistant(tool_calls)）。
       //   注意：首轮（input.history）通常不会超阈值；后续累积触发。
       messageLog = this.maybeTruncateMessageLog(sessionId, runId, messageLog);
+      // §human-input / 方案 A：截断会换新数组，同步 activeCtx 引用，避免 ask_user 挂起 /
+      //   异常收尾拿到截断前的旧 messageLog。
+      if (this.activeCtx) this.activeCtx.messageLog = messageLog;
 
       // J-DIAG / ADR-0033 §1：用阶段标签包住 assembleLlmRequest，定位真接 LLM
       //   失败在「assemble」段还是「chat」段。两段 stack 形态差异巨大：
@@ -586,6 +635,7 @@ export class Orchestrator {
         );
         if (healOutcome.kind === 'healed') {
           messageLog = healOutcome.messageLog;
+          if (this.activeCtx) this.activeCtx.messageLog = messageLog;
           continue;
         }
         if (healOutcome.kind === 'failed') {
@@ -612,6 +662,12 @@ export class Orchestrator {
               durationMs: Date.now() - startMs,
             }),
           });
+          // 方案 A：overflow 失败也是 run 终止，先保住已有 transcript 并清理 run 上下文；
+          //   否则 return 会跳过循环末尾的 cleanup（activeCtx 泄漏）。
+          this.persistPromptTranscript(sessionId, messageLog);
+          this.activeCtx = null;
+          this.pendingHumanInputs.delete(runId);
+          this.aborts.delete(runId);
           return; // runLoop 终止；RunHandle.done 由 start() 的 catch / finish 机制自动 settle
         }
         // 'skipped' → 当成普通错误走下面 throw 路径
@@ -673,11 +729,23 @@ export class Orchestrator {
           // eslint-disable-next-line no-console
           console.log('[shanhai:human-input] runLoop: → handleAwaitingUserExit, return');
           await this.handleAwaitingUserExit(input, runId, startMs, runUsage);
+          // 方案 A：ask_user 挂起也先落 transcript（去掉悬空 tool 后仍可续跑）；
+          //   return 会跳过循环末尾 cleanup，这里显式清理 activeCtx / abort。
+          //   注意：**不能删 pendingHumanInputs** —— resumeHuman 还要从里面取
+          //   questions 来渲染「我选了 xxx」问答卡。
+          this.persistPromptTranscript(sessionId, messageLog);
+          this.activeCtx = null;
+          this.aborts.delete(runId);
           return;
         }
         turnIndex += 1;
         continue;
       }
+
+      // 方案 A：先落 transcript 再发 run.completed，保证 UI 立刻发下一条时能读到
+      //   本轮完整 messageLog（含 assistant(tool_calls) + tool results）。
+      this.persistPromptTranscript(sessionId, messageLog);
+      transcriptSaved = true;
 
       // §Cost-fix：传 runUsage（跨 LLM 轮次累加的真实值）
       await this.appendRunCompletedEvent(sessionId, runId, toolCalls.length, startMs, runUsage);
@@ -732,6 +800,9 @@ export class Orchestrator {
         attrs: { turns: turnIndex },
       });
     }
+    // 方案 A：非 completed 退出（awaiting_user / aborted / overflow-failed）也落一次
+    //   transcript；completed 分支已提前写过，这里跳过避免重复写。
+    if (!transcriptSaved) this.persistPromptTranscript(sessionId, messageLog);
     // §human-input：runLoop 退出时清理 activeCtx；按 runId 删 pendingHumanInputs 项
     //   避免下次 run 错拿上一轮字段。abortRun 路径也会读 pendingHumanInputs 来
     //   cancel 对应 request。
@@ -1397,6 +1468,51 @@ export class Orchestrator {
   //   首轮 messageLog 初始化用此 helper；之后每轮 push 由 runLoop 自身负责。
   private seedMessageLog(history: StartInput['history']): LlmMessage[] {
     return this.toLlmMessages(history ?? []);
+  }
+
+  /**
+   * 方案 A：优先用上一轮持久化的完整 transcript 作为本 run 的起点。
+   *   - 没有 transcript / 加载失败 / 清洗后为空 → 返回 null，调用方退回 text-only history；
+   *   - 有 transcript → 把当前用户轮的新 user 消息接在尾部（跳过崩溃前已写入的同条消息）。
+   */
+  private seedMessageLogFromTranscript(input: StartInput): LlmMessage[] | null {
+    if (!this.deps.promptTranscript) return null;
+    let restored: LlmMessage[] | null = null;
+    try {
+      restored = this.deps.promptTranscript.load(input.sessionId);
+    } catch {
+      // §0.1 hard rule 10：读失败不阻塞 run，退回 text-only history
+      restored = null;
+    }
+    if (!restored || restored.length === 0) return null;
+    const sanitized = sanitizeTranscriptMessages(restored);
+    if (sanitized.length === 0) return null;
+    const withUser = appendHistoryUserMessage(sanitized, input.history);
+    // cron / task 触发的 run 没有 input.history，只有 initialMessage；
+    //   若直接续 transcript 会丢掉本次任务 prompt，这里显式补一条 user。
+    const initial = input.initialMessage?.trim();
+    if (initial && initial.length > 0) {
+      const tail = withUser[withUser.length - 1];
+      if (!(tail?.role === 'user' && (tail.content ?? '') === initial)) {
+        withUser.push({ role: 'user', content: initial });
+      }
+    }
+    return withUser;
+  }
+
+  /** 方案 A：run 结束覆盖写当前 session 的完整 transcript（失败不阻塞收尾）。 */
+  private persistPromptTranscript(
+    sessionId: SessionId,
+    messages: readonly LlmMessage[],
+  ): void {
+    if (!this.deps.promptTranscript || messages.length === 0) return;
+    try {
+      const sanitized = sanitizeTranscriptMessages(messages);
+      const trimmed = trimTranscriptForPersistence(sanitized);
+      if (trimmed.length > 0) this.deps.promptTranscript.save(sessionId, trimmed);
+    } catch {
+      // §0.1 hard rule 10：持久化失败不影响 run 结果
+    }
   }
 
   private toLlmMessages(history: StartInput['history']): LlmMessage[] {
@@ -2430,7 +2546,7 @@ export class Orchestrator {
 
   // ─── M5-02 助手：提取 workspaceRoot + dangerous targets ───
   private getWorkspaceRoot(input: { sessionId: SessionId; workspaceRoot?: string }): string {
-    return input.workspaceRoot ?? '';
+    return resolveWorkspaceRoot(input, this.deps.sessionRepo);
   }
 
   private extractDangerTargets(args: unknown): string[] {
@@ -2466,6 +2582,7 @@ export class Orchestrator {
     turnIndex: number;
   }): LoopGuardObservation {
     const isFileWrite =
+      args.toolName === 'edit_file' ||
       args.toolName === 'search_replace' ||
       args.toolName === 'write_file' ||
       args.toolName === 'apply_patch' ||
@@ -2570,105 +2687,22 @@ export class Orchestrator {
 // 流式 args 片段拼接完成后的解析：
 //   空串视为无参数；畸形 JSON 不在此处抛（§5.7 修复链属于 provider 层职责），
 //   保留原文交给工具 validate 判失败，避免静默丢参数。
+//   累积快照 / 引号截断等畸形形态由 parseToolArgsText 的「最后一个完整 JSON
+//   对象」兜底恢复；恢复失败才回退 {__raw}，由 ToolPipeline 入口再兜一层。
 function parseToolArgs(raw: string): unknown {
-  const text = raw.trim();
-  if (text.length === 0) return {};
-  try {
-    return JSON.parse(text) as unknown;
-  } catch {
-    // 非规范 provider 兜底：从嵌套串里抽出最外层完整 JSON 对象
-    const extracted = tryExtractOutermostJsonObject(text);
-    if (extracted !== null) return extracted;
-    return { __raw: text };
-  }
+  const parsed = parseToolArgsText(raw);
+  return parsed.ok ? parsed.value : { __raw: raw };
 }
 
 // §5.2 / R03 + 非规范 provider 兜底：
-//   标准 OpenAI 协议下 argsJsonFragment 是「增量」拼接（如 `{"a` + `":1` + `}` = `{"a":1}`）。
-//   但部分非规范 provider（eg. agnes-ai / minmax 在 tool_call 模式）每片都重发
-//   累积值，导致拼接后是嵌套串（`{"a":1{"a":1, "b":2{"a":1, "b":2, "c":3}`），不是合法 JSON。
-//   兜底：标准 JSON.parse 失败时，从累积串里抽出「最外层完整 JSON 对象」
-//   （用栈式扫描匹配配对花括号），作为 args。抽不出才回退到 {__raw} 让工具 validate
-//   报错，避免静默丢参数。
+//   标准 OpenAI 协议下 argsJsonFragment 是「增量」拼接（如 `{"a` + `":1` + `}`）。
+//   但部分非规范 provider（eg. agnes-ai / minimax 在 tool_call 模式）每片重发
+//   累积值，导致拼接后是嵌套串（`{"a":1{"a":1, "b":2{"a":1, "b":2, "c":3}`）。
+//   兜底：从累积串里抽取「最后一个完整 JSON 对象」。
 /** @internal 仅供单测断言；不要从 kernel 包外调用。 */
 export function tryExtractOutermostJsonObject(raw: string): unknown | null {
-  // 非规范 provider（eg. agnes-ai / minmax）的 argsJsonFragment 流是嵌套串，
-  //   简单按配对扫描找不到 depth=0。兜底：每次遇到 `}` 时，**任意 pop 一个未配对 `{`**
-  //   （贪婪）形成一个候选 substring 试 JSON.parse，记录所有成功 parse 过的
-  //   [start, end] 区间，最后取「最长且 end 最大的成功 parse 区间」——
-  //   这通常是完整 JSON 对象（其他候选是嵌套片段中间）。
-  const candidates = collectBraceCandidates(raw);
-  return pickLongestParseable(candidates, raw);
-}
-
-type BraceScanState = { inString: boolean; escaped: boolean };
-type BraceScanAction =
-  | 'skip'
-  | 'open-string'
-  | 'close-string'
-  | 'open-brace'
-  | 'close-brace'
-  | 'escape';
-
-function classifyChar(ch: string, state: BraceScanState): BraceScanAction {
-  if (state.escaped) return 'skip';
-  if (ch === '\\') return 'escape';
-  if (state.inString) return ch === '"' ? 'close-string' : 'skip';
-  if (ch === '"') return 'open-string';
-  if (ch === '{') return 'open-brace';
-  if (ch === '}') return 'close-brace';
-  return 'skip';
-}
-
-function collectBraceCandidates(raw: string): Array<{ start: number; end: number }> {
-  const openPositions: number[] = [];
-  const candidates: Array<{ start: number; end: number }> = [];
-  const state: BraceScanState = { inString: false, escaped: false };
-  for (let i = 0; i < raw.length; i += 1) {
-    const ch = raw[i] ?? '';
-    const action = classifyChar(ch, state);
-    switch (action) {
-      case 'skip':
-        continue;
-      case 'escape':
-        state.escaped = true;
-        continue;
-      case 'open-string':
-        state.inString = true;
-        continue;
-      case 'close-string':
-        state.inString = false;
-        continue;
-      case 'open-brace':
-        openPositions.push(i);
-        continue;
-      case 'close-brace': {
-        const startIdx = openPositions.pop();
-        if (startIdx !== undefined) candidates.push({ start: startIdx, end: i });
-        continue;
-      }
-    }
-  }
-  return candidates;
-}
-
-function pickLongestParseable(
-  candidates: Array<{ start: number; end: number }>,
-  raw: string,
-): unknown | null {
-  let best: { value: unknown; len: number } | null = null;
-  for (const c of candidates) {
-    const candidate = raw.slice(c.start, c.end + 1);
-    try {
-      const parsed = JSON.parse(candidate) as unknown;
-      if (best === null || c.end > best.len) {
-        best = { value: parsed, len: c.end };
-      }
-    } catch {
-      // 候选不合法，跳过
-    }
-  }
-  return best?.value ?? null;
+  const parsed = extractCompleteJsonObject(raw);
+  return parsed.ok ? parsed.value : null;
 }
 
 type ToolCallDraft = { id: ToolCallId; name: string; args: unknown };
@@ -2713,7 +2747,10 @@ function applyToolCallDelta(
   if (call) {
     if (chunk.id) call.id = chunk.id;
     if (chunk.name) call.name = chunk.name;
-    argsBuffers[idx] = `${argsBuffers[idx] ?? ''}${chunk.argsJsonFragment ?? ''}`;
+    // 同时兼容标准增量与「每片重发累积快照」的非规范网关：
+    //   appendToolArgsFragment 检测 incoming.startsWith(previous) 时按快照替换。
+    const step = appendToolArgsFragment(argsBuffers[idx] ?? '', chunk.argsJsonFragment ?? '');
+    argsBuffers[idx] = step.next;
   }
 }
 

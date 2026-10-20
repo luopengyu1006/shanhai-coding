@@ -1,7 +1,8 @@
 export const CORE_M1_TOOL_NAMES = [
   'read_file',
   'write_file',
-  'search_replace',
+  'edit_file',
+  'apply_patch',
   'list_dir',
   'glob',
   'grep',
@@ -12,6 +13,8 @@ export const CORE_M1_TOOL_NAMES = [
   'finish_run',
   'artifact_read',
   'artifact_list',
+  'artifact_stat',
+  'artifact_find',
   'report_progress',
   'scratchpad_write',
 ] as const;

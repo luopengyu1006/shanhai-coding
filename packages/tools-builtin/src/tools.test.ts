@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ToolExecutionContext, ToolServices } from '@shanhai/contracts';
@@ -11,11 +11,11 @@ import {
   globTool,
   grepTool,
   listDirTool,
-  markRead,
   readFileTool,
   searchReplaceTool,
   writeFileTool,
 } from './fs-tools.ts';
+import { ALL_M1_TOOLS, ALL_TOOLS } from './registry.ts';
 import { retrievalSearchTool } from './retrieval-search-tool.ts';
 import { InMemoryRipgrepSearchService } from './services/ripgrep-search.ts';
 import { InMemorySemanticSearchService } from './services/semantic-search.ts';
@@ -86,7 +86,7 @@ describe('M1 core tools', () => {
 
   it('write_file succeeds after read', async () => {
     const { ctx } = makeCtx(dir);
-    markRead(ctx.sessionId, join(dir, 'src/a.ts'), 'dummy_hash');
+    await runTool(readFileTool, { path: join(dir, 'src/a.ts') }, ctx);
     const r = await runTool(
       writeFileTool,
       { path: join(dir, 'src/a.ts'), content: 'new content' },
@@ -95,11 +95,40 @@ describe('M1 core tools', () => {
     expect(r.ok).toBe(true);
   });
 
+  it('read_file hides CRLF in the numbered output', async () => {
+    const path = join(dir, 'crlf.ts');
+    writeFileSync(path, 'a\r\nb\r\n');
+    const r = await runTool(readFileTool, { path }, makeCtx(dir).ctx);
+    expect(r.ok).toBe(true);
+    if (r.ok) expect(r.value.content).not.toContain('\r');
+  });
+
+  it('write_file preserves the existing CRLF style', async () => {
+    const path = join(dir, 'crlf.ts');
+    writeFileSync(path, 'a\r\nb\r\n');
+    const { ctx } = makeCtx(dir);
+    await runTool(readFileTool, { path }, ctx);
+    const r = await runTool(writeFileTool, { path, content: 'x\ny\n' }, ctx);
+    expect(r.ok).toBe(true);
+    expect(readFileSync(path, 'utf-8')).toBe('x\r\ny\r\n');
+  });
+
+  it('write_file detects external changes without expectedContentHash', async () => {
+    const path = join(dir, 'external.ts');
+    writeFileSync(path, 'before\n');
+    const { ctx } = makeCtx(dir);
+    await runTool(readFileTool, { path }, ctx);
+    writeFileSync(path, 'changed\n');
+    const r = await runTool(writeFileTool, { path, content: 'overwrite\n' }, ctx);
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.error.message).toMatch(/file changed after your last read/);
+    expect(readFileSync(path, 'utf-8')).toBe('changed\n');
+  });
+
   it('search_replace rejects ambiguous match', async () => {
     const { ctx } = makeCtx(dir);
     writeFileSync(join(dir, 'dup.txt'), 'aaa\naaa');
-    // seed tracker (read-first precondition)
-    markRead(ctx.sessionId, join(dir, 'dup.txt'), 'precond_hash');
+    await runTool(readFileTool, { path: join(dir, 'dup.txt') }, ctx);
     const r = await runTool(
       searchReplaceTool,
       { path: join(dir, 'dup.txt'), oldString: 'aaa', newString: 'bbb' },
@@ -111,7 +140,7 @@ describe('M1 core tools', () => {
   it('search_replace with replaceAll=true works', async () => {
     const { ctx } = makeCtx(dir);
     writeFileSync(join(dir, 'dup.txt'), 'aaa\naaa');
-    markRead(ctx.sessionId, join(dir, 'dup.txt'), 'precond_hash');
+    await runTool(readFileTool, { path: join(dir, 'dup.txt') }, ctx);
     const r = await runTool(
       searchReplaceTool,
       { path: join(dir, 'dup.txt'), oldString: 'aaa', newString: 'bbb', replaceAll: true },
@@ -540,4 +569,30 @@ describe('M1 core tools', () => {
   function makeCtx(workspaceRoot: string, sessionId = 's1'): { ctx: ToolExecutionContext } {
     return ctx(workspaceRoot, sessionId);
   }
+});
+
+describe('tool registry consistency', () => {
+  const allNames = ALL_TOOLS.map((t) => t.manifest.name);
+  const nameSet = new Set(allNames);
+
+  it('has no duplicate tool names', () => {
+    expect(nameSet.size).toBe(allNames.length);
+  });
+
+  it('exposes edit_file / apply_patch and hides legacy search_replace', () => {
+    expect(ALL_M1_TOOLS.map((t) => t.manifest.name)).toContain('edit_file');
+    expect(nameSet.has('apply_patch')).toBe(true);
+    expect(nameSet.has('edit_file')).toBe(true);
+    expect(nameSet.has('search_replace')).toBe(false);
+  });
+
+  it('conflictsWith references only registered tools', () => {
+    const missing: string[] = [];
+    for (const t of ALL_TOOLS) {
+      for (const conflict of t.manifest.conflictsWith ?? []) {
+        if (!nameSet.has(conflict)) missing.push(`${t.manifest.name} -> ${conflict}`);
+      }
+    }
+    expect(missing).toEqual([]);
+  });
 });

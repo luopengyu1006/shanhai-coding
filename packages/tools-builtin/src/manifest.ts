@@ -269,11 +269,15 @@ export interface FileInfoOutput {
   meta: ToolOutputMeta;
 }
 
+export type RunCommandShell = 'auto' | 'cmd' | 'powershell' | 'bash' | 'sh';
+
 export interface RunCommandInput {
   command: string;
   cwd?: string;
   timeoutMs?: number;
   blocking?: boolean;
+  /** 显式指定 shell 方言；auto 按平台 / 命令内容选择。 */
+  shell?: RunCommandShell;
 }
 
 export interface RunCommandOutput {
@@ -342,26 +346,95 @@ export interface ArtifactReadInput {
   artifactId: string;
   offset?: number;
   limit?: number;
+  section?: string;
+  expectSha8?: string;
 }
 
 export interface ArtifactReadOutput {
   content: string;
+  startLine: number;
+  endLine: number;
   totalLines: number;
+  digestOk: boolean;
+  /** 当前 artifact 的真实 sha8；调用方下次可直接作为 expectSha8。 */
+  sha8?: string;
+  section?: string;
+  hasMore: boolean;
   meta: ToolOutputMeta;
 }
 
 export interface ArtifactListInput {
   sessionId?: string;
+  query?: string;
+  hotLimit?: number;
+}
+
+export interface ArtifactListRow {
+  id: string;
+  alias: string;
+  path: string;
+  toolName: string;
+  kind: string;
+  tokens: number;
+  totalBytes: number;
+  scope: string;
+  state: string;
+  age: string;
+  preview: string;
+  summary: string;
 }
 
 export interface ArtifactListOutput {
-  artifacts: Array<{
-    id: string;
-    toolName: string;
-    totalBytes: number;
-    preview: string;
-    summary: string;
-  }>;
+  artifacts: ArtifactListRow[];
+  table: string;
+  cold: number;
+  meta: ToolOutputMeta;
+}
+
+export interface ArtifactStatInput {
+  artifactId: string;
+}
+
+export interface ArtifactStatSection {
+  name: string;
+  startLine: number;
+  endLine: number;
+}
+
+export interface ArtifactStatOutput {
+  artifactId: string;
+  alias: string;
+  kind: string;
+  path: string;
+  toolName: string;
+  source: string;
+  scope: string;
+  coverage?: string;
+  tokens: number;
+  lines: number;
+  bytes: number;
+  sha8: string;
+  age: string;
+  state: string;
+  sections: ArtifactStatSection[];
+  sectionsTruncated: boolean;
+  meta: ToolOutputMeta;
+}
+
+export interface ArtifactFindInput {
+  query?: string;
+  pathPrefix?: string;
+  state?: string;
+  kind?: string;
+  toolName?: string;
+  limit?: number;
+}
+
+export interface ArtifactFindOutput {
+  table: string;
+  matched: number;
+  cold: number;
+  artifacts: ArtifactListRow[];
   meta: ToolOutputMeta;
 }
 

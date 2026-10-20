@@ -51,6 +51,9 @@ export interface TurnCheckpointServiceOptions {
   repo: TurnCheckpointRepository;
   events: EventStore;
   sessions: SessionRepository;
+  // 方案 A：回退会截断事件流，旧 prompt transcript 必须同步清掉；
+  //   未注入时跳过（旧测试 / 最小启动向后兼容）。
+  transcript?: { clear(sessionId: SessionId): { ok: boolean } };
   git?: TurnSnapshotStore;
   now?: () => number;
   idFactory?: () => string;
@@ -136,6 +139,7 @@ export class TurnCheckpointService {
   private readonly repo: TurnCheckpointRepository;
   private readonly events: EventStore;
   private readonly sessions: SessionRepository;
+  private readonly transcript: { clear(sessionId: SessionId): { ok: boolean } } | undefined;
   private readonly git: TurnSnapshotStore;
   private readonly storageDir: string;
   private readonly now: () => number;
@@ -152,6 +156,7 @@ export class TurnCheckpointService {
     this.repo = opts.repo;
     this.events = opts.events;
     this.sessions = opts.sessions;
+    this.transcript = opts.transcript;
     this.now = opts.now ?? (() => Date.now());
     this.idFactory = opts.idFactory ?? (() => globalThis.crypto.randomUUID());
     this.logger = opts.logger ?? (() => undefined);
@@ -803,6 +808,13 @@ export class TurnCheckpointService {
   private truncateHistory(cp: TurnCheckpoint): number {
     const sid = cp.session_id;
     this.events.truncateAfter(sid, cp.truncate_to_seq);
+    // 方案 A：事件流已回退，旧 transcript 比事件新，必须清掉；
+    //   下一次 run 会退回 text-only history 重新积累。
+    try {
+      this.transcript?.clear(sid);
+    } catch {
+      // §0.1 hard rule 10：清理失败不阻塞回退
+    }
     const seq = this.events.append(sid, {
       type: 'rollback.performed',
       toCheckpointId: cp.id as never,

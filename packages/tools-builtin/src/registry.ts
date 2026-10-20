@@ -7,6 +7,8 @@ import type { Tool, ToolExecutionContext, ToolResult } from '@shanhai/contracts'
 // CORE_M1_TOOL_NAMES / manifest 的 Input-Output 类型 / memory_* / checkpoint_* 由包根
 // index.ts 直接从各自归属模块 export *；此处不重复转出，否则触发 TS2308 歧义导出。
 
+import { applyPatchTopTool } from './apply-patch.ts';
+import { artifactFindTool, artifactStatTool } from './artifact-tools.ts';
 import { ALL_CHECKPOINT_TOOLS } from './checkpoint-tools.ts';
 import { codeintelDependenciesTool, codeintelImpactTool } from './codeintel-deps-tools.ts';
 import {
@@ -17,11 +19,11 @@ import {
 import {
   artifactListTool,
   artifactReadTool,
+  editFileTool,
   fileInfoTool,
   globTool,
   grepTool,
   listDirTool,
-  readAndEditTool,
   readFileTool,
   searchReplaceTool,
   writeFileTool,
@@ -80,9 +82,11 @@ export function withRun<I, O>(tool: Tool<I, O>): Tool<I, O> {
 
 // 顶层 export 之前先把所有工具 wrap 一次
 const _readFileTool = withRun(readFileTool);
-const _readAndEditTool = withRun(readAndEditTool);
+const _editFileTool = withRun(editFileTool);
+const _readAndEditTool = _editFileTool;
 const _writeFileTool = withRun(writeFileTool);
 const _searchReplaceTool = withRun(searchReplaceTool);
+const _applyPatchTool = withRun(applyPatchTopTool);
 const _listDirTool = withRun(listDirTool);
 const _globTool = withRun(globTool);
 const _grepTool = withRun(grepTool);
@@ -93,6 +97,8 @@ const _askUserTool = withRun(askUserTool);
 const _finishRunTool = withRun(finishRunTool);
 const _artifactReadTool = withRun(artifactReadTool);
 const _artifactListTool = withRun(artifactListTool);
+const _artifactStatTool = withRun(artifactStatTool);
+const _artifactFindTool = withRun(artifactFindTool);
 const _reportProgressTool = withRun(reportProgressTool);
 const _scratchpadWriteTool = withRun(scratchpadWriteTool);
 const _codeintelSymbolsTool = withRun(codeintelSymbolsTool);
@@ -114,14 +120,18 @@ const _ALL_CHECKPOINT_TOOLS: readonly Tool[] = ALL_CHECKPOINT_TOOLS.map((t) => w
 
 // re-export 包过的版本给 tests
 export {
+  _applyPatchTool as applyPatchTool,
+  _artifactFindTool as artifactFindTool,
   _artifactListTool as artifactListTool,
   _artifactReadTool as artifactReadTool,
+  _artifactStatTool as artifactStatTool,
   _askUserTool as askUserTool,
   _codeintelDefinitionTool as codeintelDefinitionTool,
   _codeintelDependenciesTool as codeintelDependenciesTool,
   _codeintelImpactTool as codeintelImpactTool,
   _codeintelReferencesTool as codeintelReferencesTool,
   _codeintelSymbolsTool as codeintelSymbolsTool,
+  _editFileTool as editFileTool,
   _fileInfoTool as fileInfoTool,
   _finishRunTool as finishRunTool,
   _globTool as globTool,
@@ -145,8 +155,8 @@ export {
 export const ALL_M1_TOOLS: readonly Tool[] = [
   _readFileTool,
   _writeFileTool,
-  _searchReplaceTool,
-  _readAndEditTool,
+  _editFileTool,
+  _applyPatchTool,
   _listDirTool,
   _globTool,
   _grepTool,
@@ -157,6 +167,8 @@ export const ALL_M1_TOOLS: readonly Tool[] = [
   _finishRunTool,
   _artifactReadTool,
   _artifactListTool,
+  _artifactStatTool,
+  _artifactFindTool,
   _reportProgressTool,
   _scratchpadWriteTool,
   _codeintelSymbolsTool,

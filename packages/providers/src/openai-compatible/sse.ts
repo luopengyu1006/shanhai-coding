@@ -1,4 +1,5 @@
 import {
+  appendToolArgsFragment,
   asToolCallId,
   type LlmRequest,
   type LlmStreamChunk,
@@ -141,13 +142,15 @@ function applyToolCallDelta(
 ): LlmStreamChunk {
   const rawIndex = typeof tcall['index'] === 'number' ? (tcall['index'] as number) : 0;
   const acc = ensureAccumulator(state, rawIndex);
-  mergeToolCallFields(acc, tcall);
+  const emitted = mergeToolCallFields(acc, tcall);
   return {
     type: 'tool_call_delta',
     index: rawIndex,
     ...(acc.id != null ? { id: asToolCallId(acc.id) } : {}),
     ...(acc.name != null ? { name: acc.name } : {}),
-    ...(acc.argsBuffer ? { argsJsonFragment: acc.argsBuffer } : {}),
+    // 契约：argsJsonFragment 是「本片新增」，不是累积快照。消费方（kernel）按增量
+    //   拼接；如果这里发累积值，会被二次拼接成嵌套 JSON。
+    ...(emitted ? { argsJsonFragment: emitted } : {}),
   };
 }
 
@@ -159,19 +162,22 @@ function ensureAccumulator(state: SseAccumulatorState, index: number): SseToolCa
   return acc;
 }
 
-function mergeToolCallFields(acc: SseToolCallAccumulator, tcall: Record<string, unknown>): void {
+function mergeToolCallFields(acc: SseToolCallAccumulator, tcall: Record<string, unknown>): string {
   const id = tcall['id'];
   if (typeof id === 'string' && id) acc.id = id;
   const fn = tcall['function'];
-  if (typeof fn !== 'object' || fn == null) return;
-  mergeFunctionFields(acc, fn as Record<string, unknown>);
+  if (typeof fn !== 'object' || fn == null) return '';
+  return mergeFunctionFields(acc, fn as Record<string, unknown>);
 }
 
-function mergeFunctionFields(acc: SseToolCallAccumulator, fn: Record<string, unknown>): void {
+function mergeFunctionFields(acc: SseToolCallAccumulator, fn: Record<string, unknown>): string {
   const name = fn['name'];
   const args = fn['arguments'];
   if (typeof name === 'string' && name) acc.name = name;
-  if (typeof args === 'string') acc.argsBuffer += args;
+  if (typeof args !== 'string' || args.length === 0) return '';
+  const step = appendToolArgsFragment(acc.argsBuffer, args);
+  acc.argsBuffer = step.next;
+  return step.emitted;
 }
 
 export function finalizeAccumulator(

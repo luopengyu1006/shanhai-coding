@@ -49,7 +49,7 @@ function buildRegistry(): ToolRegistry {
     r.register(
       tool(
         name,
-        name === 'write_file' || name === 'search_replace'
+        name === 'write_file' || name === 'edit_file'
           ? 'write'
           : name === 'run_command'
             ? 'execute'

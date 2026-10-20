@@ -55,6 +55,43 @@ describe('codeintel tools (M2-11)', () => {
     }
   });
 
+  it('codeintel_symbols lazily indexes the requested path', async () => {
+    // 不预先调用 indexAll：工具内部 indexPath 会按需建索引
+    const r = await runTool(codeintelSymbolsTool, { path: dir }, ctx());
+    expect(r.ok).toBe(true);
+    if (r.ok) {
+      const names = r.value.symbols.map((s) => s.name);
+      expect(names).toContain('alpha');
+      expect(r.value.meta?.indexedFiles).toBeGreaterThan(0);
+      expect(r.value.meta?.truncated).toBe(false);
+    }
+  });
+
+  it('codeintel_symbols resolves a relative path against workspaceRoot', async () => {
+    const r = await runTool(codeintelSymbolsTool, { path: '.' }, ctx());
+    expect(r.ok).toBe(true);
+    if (r.ok) expect(r.value.symbols.map((s) => s.name)).toContain('gamma');
+  });
+
+  it('codeintel_symbols unpacks __raw args before validate', () => {
+    const v = codeintelSymbolsTool.validate({ __raw: JSON.stringify({ path: dir }) });
+    expect(v.ok).toBe(true);
+    if (v.ok) expect(v.value.path).toBe(dir);
+  });
+
+  it('codeintel_symbols reports a structured not-found error', async () => {
+    const r = await runTool(codeintelSymbolsTool, { path: join(dir, 'missing.ts') }, ctx());
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect((r.error as { code?: string }).code).toBe('E_TOOL_NOT_FOUND');
+  });
+
+  it('codeintel_definition lazily indexes the workspace when path is omitted', async () => {
+    // 不预先 indexAll：ensureWorkspaceIndexed 会在无 path 时建一次工作区索引
+    const r = await runTool(codeintelDefinitionTool, { symbolName: 'alpha' }, ctx());
+    expect(r.ok).toBe(true);
+    if (r.ok) expect(r.value.definitions.some((d) => d.name === 'alpha')).toBe(true);
+  });
+
   it('codeintel_symbols filters by kind', async () => {
     await indexer.indexAll();
     const r = await runTool(codeintelSymbolsTool, { path: dir, kind: 'class' }, ctx());

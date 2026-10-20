@@ -131,4 +131,30 @@ describe('codeintel deps tools (M2-12)', () => {
       expect(paths.every((p) => !p.endsWith('c.ts'))).toBe(true);
     }
   });
+
+  it('dependencies does not require a symbol indexer', async () => {
+    const c = ctx();
+    const noIndexer = { ...c, services: {} } as ToolExecutionContext;
+    const r = await runTool(
+      codeintelDependenciesTool,
+      { path: join(dir, 'b.ts'), direction: 'imports', maxDepth: 1 },
+      noIndexer,
+    );
+    expect(r.ok).toBe(true);
+  });
+
+  it('impact lazily indexes the requested path', async () => {
+    // 不预先 indexAll：由工具内部 indexPath 触发建索引
+    const r = await runTool(codeintelImpactTool, { symbolName: 'alpha', path: dir }, ctx());
+    expect(r.ok).toBe(true);
+    if (r.ok) {
+      const paths = r.value.impactedFiles.map((f) => f.path);
+      expect(paths.some((p) => p.endsWith('b.ts'))).toBe(true);
+    }
+  });
+
+  it('unpacks __raw args before validate', () => {
+    const v = codeintelImpactTool.validate({ __raw: JSON.stringify({ symbolName: 'alpha' }) });
+    expect(v.ok).toBe(true);
+  });
 });

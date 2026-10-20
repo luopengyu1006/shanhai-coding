@@ -10,8 +10,10 @@ import {
   ToolNotFoundError,
   type ToolOutputMeta,
   ToolValidationError,
+  unpackRawArgs,
 } from '@shanhai/contracts';
 import { sha256Hex } from '@shanhai/contracts/utils/sha256';
+import { type ArtifactMetaLike, renderArtifactTable, toArtifactRow } from './artifact-view.ts';
 import type { ArtifactListInput, ArtifactListOutput, ArtifactReadInput } from './manifest.ts';
 import {
   type ArtifactReadOutput,
@@ -44,90 +46,260 @@ function shortHash(content: string): string {
   return sha256Hex(content).slice(0, 16);
 }
 
-/**
- * §19 M5-?：LLM / 非规范 OpenAI 网关把整个 tool args 对象塞进字符串字段
- *   （常见 `__raw` / `_raw` / `raw`），导致每个工具 validate 都看不到业务字段
- *   （path / oldString / pattern 等）而报 required 错。
- *   实测 tool-calls.log（read_file / list_dir / write_file 都命中）：
- *     {"__raw":"{\"path\": \"...\"{\"path\": \"...完整 JSON...\", ...}"}
- *   —— `_raw` 字符串本身嵌了第二段完整 JSON（流式拼接前段截断 + 后段续上）。
- *   标准 JSON.parse 失败；这里再走一次最外层完整对象提取（对每个 `{` 位置
- *   往后扩展找能 parse 的最短 `{...}`，多候选选最长）。
- *
- *   把该预处理抽成共享 helper，所有 builtin tool 的 validate 都先调它一遍。
- *   不抽出来就在 N 个工具里重复 N 次，是浪费。
- */
-
-/**
- * 输入是 object 时尝试从 `__raw` / `_raw` / `raw` / `_args` / `argsRaw` 字符串里
- *   抽出真正的 args object。不是对象 / 没有上述字段 / 抽不出来 → 返 input 原样。
- */
-export function unpackRawArgs(input: unknown): Record<string, unknown> | unknown {
-  if (!input || typeof input !== 'object') return input;
-  const i = input as Record<string, unknown>;
-  // 先看 input 自己就有 path 等业务字段 —— LLM 偶尔把整包塞 `__raw` *并且*
-  //   同时在顶层放 path（兜底不需要重写），这种情况直接返 input。
-  const raw = pickRawString(i);
-  if (typeof raw !== 'string' || raw.length === 0) return input;
-  const parsed = parseRawArgs(raw);
-  if (parsed && typeof parsed === 'object') {
-    return parsed as Record<string, unknown>;
-  }
-  return input;
+/** 统一按 LF 做匹配 / 展示；写回时再用 restoreEol 还原原文件行尾。 */
+function toLf(text: string): string {
+  return text.includes('\r\n') ? text.replace(/\r\n/g, '\n') : text;
 }
 
-function pickRawString(i: Record<string, unknown>): unknown {
-  const candidates = ['__raw', '_raw', 'raw', '_args', 'argsRaw'];
-  for (const k of candidates) {
-    const v = i[k];
-    if (typeof v === 'string') return v;
-  }
-  return undefined;
+function detectEol(text: string): '\r\n' | '\n' {
+  return text.includes('\r\n') ? '\r\n' : '\n';
 }
 
-function parseRawArgs(raw: string): unknown | null {
-  try {
-    const p = JSON.parse(raw);
-    if (p && typeof p === 'object') return p;
-    return null;
-  } catch {
-    const extracted = extractOutermostJsonObject(raw);
-    if (extracted && typeof extracted === 'object') return extracted;
-    return null;
-  }
+function restoreEol(text: string, eol: '\r\n' | '\n'): string {
+  return eol === '\n' ? text : toLf(text).replace(/\n/g, '\r\n');
 }
 
-function extractOutermostJsonObject(raw: string): unknown | null {
-  const openPositions: number[] = [];
-  for (let i = 0; i < raw.length; i += 1) {
-    if (raw[i] === '{') openPositions.push(i);
+function lineNumberAt(text: string, index: number): number {
+  let line = 1;
+  for (let i = 0; i < index; i++) {
+    if (text.charCodeAt(i) === 10) line += 1;
   }
-  let best: { value: unknown; len: number } | null = null;
-  for (const start of openPositions) {
-    let parsed: unknown = null;
-    let parsedEnd = -1;
-    let anySuccess = false;
-    for (let end = start + 1; end < raw.length; end += 1) {
-      if (raw[end] !== '}') continue;
-      try {
-        const candidate = raw.slice(start, end + 1);
-        parsed = JSON.parse(candidate) as unknown;
-        parsedEnd = end;
-        anySuccess = true;
-        break;
-      } catch {
-        // skip
-      }
-    }
-    if (anySuccess) {
-      const len = parsedEnd - start + 1;
-      if (best === null || len > best.len) {
-        best = { value: parsed, len };
-      }
+  return line;
+}
+
+// NFKC 会把全角标点（：～）归一成半角；再去掉空白，便于给出「差一个字符」的提示。
+//   只用于诊断，不参与实际替换，因此可以比精确匹配宽松。
+function normalizeForHint(text: string): string {
+  return text.normalize('NFKC').replace(/\s+/g, '');
+}
+
+function findNormalizedLineMatches(
+  text: string,
+  target: string,
+): Array<{ line: number; text: string }> {
+  const first = target.split('\n').map(normalizeForHint).find(Boolean);
+  if (!first) return [];
+  const out: Array<{ line: number; text: string }> = [];
+  const lines = text.split('\n');
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i] ?? '';
+    if (normalizeForHint(line).includes(first)) {
+      out.push({ line: i + 1, text: line });
+      if (out.length >= 5) break;
     }
   }
-  return best?.value ?? null;
+  return out;
 }
+
+interface EditSpec {
+  oldString: string;
+  newString: string;
+  replaceAll: boolean;
+}
+
+interface EditHunk {
+  startLine: number;
+  oldLines: number;
+  newLines: number;
+  occurrences: number;
+  removed: string;
+  added: string;
+}
+
+type ApplyEditsResult =
+  | { ok: true; text: string; replacements: number; hunks: EditHunk[] }
+  | {
+      ok: false;
+      kind: 'not_found' | 'ambiguous' | 'short_replace_all';
+      editIndex: number;
+      occurrences: number;
+      suggestions: Array<{ line: number; snippet: string; similarity: number }>;
+      normalizedMatches: Array<{ line: number; text: string }>;
+    };
+
+/**
+ * 在内存中按顺序应用多处替换；任何一处失败都不写盘（原子性）。
+ *   匹配前统一归一化为 LF，避免 Windows CRLF 与模型复制的 LF 对不上。
+ */
+function applyEditsToText(original: string, edits: EditSpec[]): ApplyEditsResult {
+  let working = original;
+  let replacements = 0;
+  const hunks: EditHunk[] = [];
+
+  for (let i = 0; i < edits.length; i++) {
+    const edit = edits[i]!;
+    const oldString = toLf(edit.oldString);
+    const newString = toLf(edit.newString);
+    if (edit.replaceAll && oldString.length < 3) {
+      return {
+        ok: false,
+        kind: 'short_replace_all',
+        editIndex: i,
+        occurrences: 0,
+        suggestions: [],
+        normalizedMatches: [],
+      };
+    }
+    const occurrences = countOccurrences(working, oldString);
+    if (occurrences === 0) {
+      return {
+        ok: false,
+        kind: 'not_found',
+        editIndex: i,
+        occurrences: 0,
+        suggestions: suggestSimilarLines(working.split('\n'), oldString.split('\n').slice(0, 3)),
+        normalizedMatches: findNormalizedLineMatches(working, oldString),
+      };
+    }
+    if (!edit.replaceAll && occurrences > 1) {
+      return {
+        ok: false,
+        kind: 'ambiguous',
+        editIndex: i,
+        occurrences,
+        suggestions: [],
+        normalizedMatches: [],
+      };
+    }
+    const firstIndex = working.indexOf(oldString);
+    hunks.push({
+      startLine: lineNumberAt(working, firstIndex),
+      oldLines: oldString.split('\n').length,
+      newLines: newString.split('\n').length,
+      occurrences: edit.replaceAll ? occurrences : 1,
+      removed: oldString,
+      added: newString,
+    });
+    working = edit.replaceAll
+      ? working.split(oldString).join(newString)
+      : working.replace(oldString, newString);
+    replacements += edit.replaceAll ? occurrences : 1;
+  }
+  return { ok: true, text: working, replacements, hunks };
+}
+
+/** 紧凑 diff：每个 edit 一个 hunk，单侧最多 40 行、最多 20 个 hunk。 */
+function renderEditHunks(hunks: EditHunk[]): string {
+  const shown = hunks.slice(0, 20);
+  const body = shown
+    .map((h) => {
+      const removedLines = h.removed.split('\n');
+      const addedLines = h.added.split('\n');
+      const removed = removedLines
+        .slice(0, 40)
+        .map((l) => `- ${l}`)
+        .join('\n');
+      const added = addedLines
+        .slice(0, 40)
+        .map((l) => `+ ${l}`)
+        .join('\n');
+      const clipped = removedLines.length > 40 || addedLines.length > 40 ? '\n...' : '';
+      const occ = h.occurrences > 1 ? ` (x${h.occurrences})` : '';
+      return `@@ -${h.startLine},${h.oldLines} +${h.startLine},${h.newLines} @@${occ}\n${removed}\n${added}${clipped}`;
+    })
+    .join('\n');
+  return hunks.length > shown.length
+    ? `${body}\n... ${hunks.length - shown.length} more edits`
+    : body;
+}
+
+function conflictError(
+  abs: string,
+  expected: string,
+  onDisk: string,
+  source: 'expectedContentHash' | 'readTracker',
+): Result<never> {
+  const detail =
+    source === 'expectedContentHash'
+      ? `content changed since read (expected=${expected}, on-disk=${onDisk})`
+      : `file changed after your last read (recorded=${expected}, on-disk=${onDisk})`;
+  return err(
+    withToolError(
+      new ToolExecutionError({ message: detail }),
+      mkToolError({
+        toolErrorCode: 'conflict',
+        message: 'file changed since last read; refusing to overwrite blindly',
+        retryable: false,
+        nextAction: 'Call read_file again to refresh contentHash, then retry',
+        suggestedTool: 'read_file',
+        details: { path: abs, expectedHash: expected, onDiskHash: onDisk, source },
+      }),
+    ),
+  );
+}
+
+function editError(
+  abs: string,
+  failure: Extract<ApplyEditsResult, { ok: false }>,
+  originalRaw: string,
+): Result<never> {
+  if (failure.kind === 'short_replace_all') {
+    return err(
+      withToolError(
+        new ToolExecutionError({
+          message: 'replaceAll requires oldString to contain at least 3 characters',
+        }),
+        mkToolError({
+          toolErrorCode: 'invalid_input',
+          message: 'replaceAll with a very short oldString is unsafe',
+          retryable: false,
+          nextAction:
+            'Include at least 3 characters of context in oldString, or set replaceAll=false',
+          details: { path: abs, editIndex: failure.editIndex },
+        }),
+      ),
+    );
+  }
+  if (failure.kind === 'ambiguous') {
+    return err(
+      withToolError(
+        new ToolExecutionError({
+          message: `oldString matches ${failure.occurrences} times; pass replaceAll=true or refine`,
+        }),
+        mkToolError({
+          toolErrorCode: 'rejected',
+          message: `oldString matches ${failure.occurrences} times; refine or set replaceAll=true`,
+          retryable: false,
+          nextAction:
+            'Either pass replaceAll=true, or include more surrounding lines in oldString to make it unique',
+          details: { path: abs, editIndex: failure.editIndex, occurrences: failure.occurrences },
+        }),
+      ),
+    );
+  }
+  const similar = failure.suggestions.length > 0;
+  const normalized = failure.normalizedMatches.length > 0;
+  return err(
+    withToolError(
+      new ToolExecutionError({ message: 'oldString not found in file' }),
+      mkToolError({
+        toolErrorCode: 'rejected',
+        message: 'oldString not found in file',
+        retryable: false,
+        nextAction: normalized
+          ? 'A normalized (NFKC/whitespace) match exists; copy the exact line from read_file output, including punctuation and indentation'
+          : similar
+            ? 'Adjust oldString to match one of the suggested lines, then retry'
+            : 'Re-read the file and copy the exact oldString from read_file output',
+        suggestedTool: 'read_file',
+        details: {
+          path: abs,
+          editIndex: failure.editIndex,
+          eol: detectEol(originalRaw),
+          suggestions: failure.suggestions,
+          normalizedMatches: failure.normalizedMatches,
+        },
+      }),
+    ),
+  );
+}
+
+/**
+ * `__raw` 兜底已收敛到 `@shanhai/contracts` 的 `unpackRawArgs`：
+ *   - ToolPipeline 在 validate 之前统一解包（所有工具共享）；
+ *   - 这里保留 re-export 兼容既有 import（artifact-tools / 单测）。
+ */
+export { unpackRawArgs } from '@shanhai/contracts';
 
 // §19 M5-?：read_file validate —— 先 unpackRawArgs 还原真实 args，再走原校验。
 function readAfterArgsValidation(input: unknown): Result<ReadFileInput> {
@@ -239,13 +411,16 @@ export const readFileTool: Tool<ReadFileInput, ReadFileOutput> = {
         ),
       );
     }
-    const text = readFileSync(abs, 'utf-8');
+    const rawText = readFileSync(abs, 'utf-8');
+    // 展示层统一 LF：Windows CRLF 文件不会在每行末尾带回不可见的 \r；
+    //   contentHash 仍按原始字节文本计算，保证与写工具的冲突检测一致。
+    const text = toLf(rawText);
     const offset = input.offset ?? 0;
     const limit = input.limit ?? 2000;
     const totalLines = text.split('\n').length;
-    const totalBytes = Buffer.byteLength(text, 'utf-8');
+    const totalBytes = Buffer.byteLength(rawText, 'utf-8');
     const content = joinLines(text, offset, limit);
-    const contentHash = shortHash(text);
+    const contentHash = shortHash(rawText);
     // 标记该文件已读，后续 write_file / search_replace 的 precondition 检查可以放行。
     //   同时记录本次切片，gate 才能区分「翻页读」与「重复读同一段」。
     markRead(ctx.sessionId, abs, contentHash, { slice: { offset, limit }, runId: ctx.runId });
@@ -403,9 +578,9 @@ export const writeFileTool: Tool<WriteFileInput, WriteFileOutput> = {
     name: 'write_file',
     title: 'Write File',
     description:
-      '全量覆写文件。覆写已存在文件前必须先 read_file（拿到 contentHash）。可选 expectedContentHash 用于检测外部修改导致的覆盖冲突。',
+      '全量覆写文件。覆写已存在文件前必须先 read_file（拿到 contentHash）；工具会始终比对磁盘 hash，检测外部修改导致的覆盖冲突。会保留原文件的行尾风格（CRLF/LF）。',
     whenToUse: '创建新文件或完整重写时',
-    whenNotToUse: '局部修改用 search_replace；多文件结构化改动用 apply_patch',
+    whenNotToUse: '局部修改用 edit_file；多文件结构化改动用 apply_patch',
     permission: 'write',
     stages: ['implement', 'cleanup'],
     tags: ['fs', 'edit'],
@@ -434,7 +609,7 @@ export const writeFileTool: Tool<WriteFileInput, WriteFileOutput> = {
       {
         description: '新建文件（无需 expectedContentHash）',
         input: { path: '/repo/src/util.ts', content: 'export const x = 1;\n' },
-        outputHint: '返回 contentHash；可保留以便后续 search_replace 校验',
+        outputHint: '返回 contentHash；可保留以便后续 edit_file 校验',
       },
       {
         description: '覆写已有文件（带冲突检测）',
@@ -455,7 +630,7 @@ export const writeFileTool: Tool<WriteFileInput, WriteFileOutput> = {
         nextAction: '若错误信息包含 "content changed since read"：重新 read_file 拿最新 hash 再写',
       },
     ],
-    conflictsWith: ['search_replace', 'apply_patch'],
+    conflictsWith: ['edit_file', 'apply_patch'],
   }),
   validate(input) {
     if (!input || typeof input !== 'object')
@@ -475,6 +650,7 @@ export const writeFileTool: Tool<WriteFileInput, WriteFileOutput> = {
   },
   async execute(input, ctx): Promise<Result<WriteFileOutput>> {
     const abs = isAbsolute(input.path) ? input.path : resolve(ctx.workspaceRoot, input.path);
+    let eol: '\r\n' | '\n' = '\n';
     if (existsSync(abs)) {
       const recorded = getReadHash(ctx.sessionId, abs);
       if (recorded === undefined) {
@@ -492,40 +668,26 @@ export const writeFileTool: Tool<WriteFileInput, WriteFileOutput> = {
           ),
         );
       }
-      if (input.expectedContentHash !== undefined) {
-        // 模型把 read_file 拿到的 hash 带过来了：再读一次磁盘比对。
-        //   若磁盘 hash 不匹配（外部修改），拒绝覆盖。
-        const onDisk = shortHash(readFileSync(abs, 'utf-8'));
-        if (input.expectedContentHash !== onDisk) {
-          return err(
-            withToolError(
-              new ToolExecutionError({
-                message: `content changed since read (expected=${input.expectedContentHash}, on-disk=${onDisk})`,
-              }),
-              mkToolError({
-                toolErrorCode: 'conflict',
-                message: 'file changed since last read; refusing to overwrite blindly',
-                retryable: false,
-                nextAction: 'Call read_file again to refresh contentHash, then retry write_file',
-                suggestedTool: 'read_file',
-                details: {
-                  path: abs,
-                  expectedContentHash: input.expectedContentHash,
-                  onDiskHash: onDisk,
-                },
-              }),
-            ),
-          );
-        }
+      const onDiskRaw = readFileSync(abs, 'utf-8');
+      const onDisk = shortHash(onDiskRaw);
+      if (input.expectedContentHash !== undefined && input.expectedContentHash !== onDisk) {
+        return conflictError(abs, input.expectedContentHash, onDisk, 'expectedContentHash');
       }
+      // 始终比对 read tracker：即使模型没传 expectedContentHash，外部修改也不能被静默覆盖。
+      if (recorded !== onDisk) {
+        return conflictError(abs, recorded, onDisk, 'readTracker');
+      }
+      eol = detectEol(onDiskRaw);
     }
+    // 覆写已有文件时保留原行尾；新文件按模型提供的原样写入。
+    const content = existsSync(abs) ? restoreEol(toLf(input.content), eol) : input.content;
     mkdirSyncSafe(dirname(abs));
-    writeFileSync(abs, input.content, 'utf-8');
-    const newHash = shortHash(input.content);
+    writeFileSync(abs, content, 'utf-8');
+    const newHash = shortHash(content);
     markRead(ctx.sessionId, abs, newHash, { fromWrite: true, runId: ctx.runId });
     return ok({
-      bytes: Buffer.byteLength(input.content, 'utf-8'),
-      lines: input.content.split('\n').length,
+      bytes: Buffer.byteLength(content, 'utf-8'),
+      lines: content.split('\n').length,
       contentHash: newHash,
       meta: emptyMeta(),
     });
@@ -537,9 +699,9 @@ export const searchReplaceTool: Tool<SearchReplaceInput, SearchReplaceOutput> = 
     name: 'search_replace',
     title: 'Search & Replace',
     description:
-      '将文件中 oldString 唯一匹配（默认）替换为 newString；不做模糊匹配。找不到时给出最相似行候选。建议先 read_file 拿到 expectedContentHash 防冲突。',
-    whenToUse: '局部替换已知文本时',
-    whenNotToUse: '跨文件改动用 apply_patch；整文件重写用 write_file',
+      '将文件中 oldString 唯一匹配（默认）替换为 newString；不做模糊匹配。自动兼容 CRLF/LF 并保留原行尾；找不到时给出最相似行候选。建议先 read_file 拿到 expectedContentHash 防冲突。',
+    whenToUse: '局部替换已知文本时（兼容旧调用；新代码优先用 edit_file）',
+    whenNotToUse: '新代码用 edit_file；跨文件改动用 apply_patch；整文件重写用 write_file',
     permission: 'write',
     stages: ['implement', 'cleanup'],
     tags: ['fs', 'edit'],
@@ -606,7 +768,7 @@ export const searchReplaceTool: Tool<SearchReplaceInput, SearchReplaceOutput> = 
         nextAction: '若错误信息包含 "matches N times"：补 replaceAll=true 或扩大 oldString 上下文',
       },
     ],
-    conflictsWith: ['write_file', 'apply_patch'],
+    conflictsWith: ['edit_file', 'write_file', 'apply_patch'],
   }),
   validate(input) {
     if (!input || typeof input !== 'object')
@@ -663,83 +825,34 @@ export const searchReplaceTool: Tool<SearchReplaceInput, SearchReplaceOutput> = 
         ),
       );
     }
-    const original = readFileSync(abs, 'utf-8');
-    const onDiskHash = shortHash(original);
+    const originalRaw = readFileSync(abs, 'utf-8');
+    const onDiskHash = shortHash(originalRaw);
+    // 始终比对 read tracker；expectedContentHash 是模型侧的额外校验。
     if (input.expectedContentHash !== undefined && input.expectedContentHash !== onDiskHash) {
-      return err(
-        withToolError(
-          new ToolExecutionError({
-            message: `content changed since read (expected=${input.expectedContentHash}, on-disk=${onDiskHash})`,
-          }),
-          mkToolError({
-            toolErrorCode: 'conflict',
-            message: 'file changed since last read; refusing to replace blindly',
-            retryable: false,
-            nextAction: 'Call read_file to refresh contentHash, then retry',
-            suggestedTool: 'read_file',
-            details: {
-              path: abs,
-              expectedContentHash: input.expectedContentHash,
-              onDiskHash,
-            },
-          }),
-        ),
-      );
+      return conflictError(abs, input.expectedContentHash, onDiskHash, 'expectedContentHash');
     }
-    const occurrences = countOccurrences(original, input.oldString);
-    if (occurrences === 0) {
-      const lines = original.split('\n');
-      const target = input.oldString.split('\n').slice(0, 3);
-      const suggestions = suggestSimilarLines(lines, target);
-      return err(
-        withToolError(
-          new ToolExecutionError({ message: 'oldString not found in file' }),
-          mkToolError({
-            toolErrorCode: 'rejected',
-            message: 'oldString not found in file',
-            retryable: false,
-            nextAction: suggestions.length
-              ? 'Adjust oldString to match one of the suggested lines, then retry'
-              : 'Re-read the file and copy the exact oldString from read_file output',
-            suggestedTool: 'read_file',
-            details: {
-              path: abs,
-              oldStringLength: input.oldString.length,
-              suggestions,
-            },
-          }),
-        ),
-      );
-    }
-    if (!input.replaceAll && occurrences > 1) {
-      return err(
-        withToolError(
-          new ToolExecutionError({
-            message: `oldString matches ${occurrences} times; pass replaceAll=true or refine`,
-          }),
-          mkToolError({
-            toolErrorCode: 'rejected',
-            message: `oldString matches ${occurrences} times; refine or set replaceAll=true`,
-            retryable: false,
-            nextAction:
-              'Either pass replaceAll=true, or include more surrounding lines in oldString to make it unique',
-            details: { path: abs, occurrences },
-          }),
-        ),
-      );
+    if (recorded !== onDiskHash) {
+      return conflictError(abs, recorded, onDiskHash, 'readTracker');
     }
 
-    const replaced = input.replaceAll
-      ? original.split(input.oldString).join(input.newString)
-      : original.replace(input.oldString, input.newString);
-    writeFileSync(abs, replaced, 'utf-8');
-    const newHash = shortHash(replaced);
+    const applied = applyEditsToText(toLf(originalRaw), [
+      {
+        oldString: input.oldString,
+        newString: input.newString,
+        replaceAll: input.replaceAll === true,
+      },
+    ]);
+    if (!applied.ok) {
+      return editError(abs, applied, originalRaw);
+    }
+
+    const resultRaw = restoreEol(applied.text, detectEol(originalRaw));
+    writeFileSync(abs, resultRaw, 'utf-8');
+    const newHash = shortHash(resultRaw);
     markRead(ctx.sessionId, abs, newHash, { fromWrite: true, runId: ctx.runId });
-    const replacements = input.replaceAll ? occurrences : 1;
-    const diff = renderSimpleDiff(input.oldString, input.newString);
     return ok({
-      replacements,
-      diffPreview: diff,
+      replacements: applied.replacements,
+      diffPreview: renderEditHunks(applied.hunks),
       contentHash: newHash,
       meta: emptyMeta(),
     });
@@ -785,15 +898,6 @@ function countOccurrences(haystack: string, needle: string): number {
     from = idx + needle.length;
   }
   return n;
-}
-
-function renderSimpleDiff(oldStr: string, newStr: string): string {
-  const oldLines = oldStr.split('\n');
-  const newLines = newStr.split('\n');
-  const parts: string[] = [];
-  for (const l of oldLines) parts.push(`- ${l}`);
-  for (const l of newLines) parts.push(`+ ${l}`);
-  return parts.join('\n');
 }
 
 export const listDirTool: Tool<ListDirInput, ListDirOutput> = {
@@ -1221,9 +1325,9 @@ export const artifactReadTool: Tool<ArtifactReadInput, ArtifactReadOutput> = {
     name: 'artifact_read',
     title: 'Read Artifact',
     description:
-      '按 offset/limit 取回外部化的工具结果；永不外部化自身输出。需要 artifact store 服务（runtime M5-18 装配）。',
-    whenToUse: '上下文被外部化的 tool_result 需要取回原文时',
-    whenNotToUse: '不需要取回原文就别调',
+      '按 section / offset / limit 取回外部化结果；返回精确行号与 digestOk；永不外部化自身输出。expectSha8 不匹配时仍返回内容（digestOk=false），并给出当前 sha8。',
+    whenToUse: '上下文被外部化的 tool_result 需要取回原文时；先 artifact_stat 拿 section 名更准',
+    whenNotToUse: '不需要取回原文就别调；只需元数据用 artifact_stat',
     permission: 'read',
     stages: ['explore', 'implement', 'verify', 'review', 'cleanup'],
     tags: ['artifact'],
@@ -1233,25 +1337,54 @@ export const artifactReadTool: Tool<ArtifactReadInput, ArtifactReadOutput> = {
     schema: {
       type: 'object',
       required: ['artifactId'],
+      additionalProperties: false,
       properties: {
-        artifactId: { type: 'string', description: '其他工具返回的 artifact id' },
-        offset: { type: 'number', description: '起始行（0-based）' },
-        limit: { type: 'number', description: '最多取多少行' },
+        artifactId: {
+          type: 'string',
+          description: 'artifact id 或短别名（a1 / a2）',
+        },
+        section: {
+          type: 'string',
+          description: '段落锚点（artifact_stat 的 sections[].name），优先于 offset',
+        },
+        offset: {
+          type: 'number',
+          minimum: 0,
+          description: 'section 内或全文内的起始行（0-based）',
+        },
+        limit: {
+          type: 'number',
+          minimum: 1,
+          maximum: 2000,
+          description: '最多取多少行（默认 400；超出会返回 hasMore）',
+        },
+        expectSha8: {
+          type: 'string',
+          pattern: '^[0-9a-f]{8}$',
+          description: '期望内容摘要；不匹配时报 stale，避免按旧行号读错内容',
+        },
       },
     },
     origin: 'builtin',
     examples: [
       {
-        description: '取回被外部化的命令输出前 200 行',
-        input: { artifactId: 'arb_xxxxx', offset: 0, limit: 200 },
+        description: '按段落名读取（最稳）',
+        input: { artifactId: 'a1', section: '套餐对比' },
+        outputHint: '返回 startLine/endLine 与 digestOk',
+      },
+      {
+        description: '按行区间取回被外部化的命令输出',
+        input: { artifactId: 'a2', offset: 0, limit: 200 },
       },
     ],
     failureRecovery: [
       {
         errorCode: 'E_TOOL_EXECUTION',
-        nextAction: '若 "artifact store not provided"：该工具在当前 runtime 不可用',
+        nextAction: 'section 未命中时用返回的 available 列表改锚点，或先 artifact_stat',
+        suggestedTool: 'artifact_stat',
       },
     ],
+    conflictsWith: ['artifact_stat', 'artifact_list'],
     requiredCapabilities: ['artifacts'],
   }),
   validate(input) {
@@ -1260,50 +1393,181 @@ export const artifactReadTool: Tool<ArtifactReadInput, ArtifactReadOutput> = {
     const i = unpackRawArgs(input) as Record<string, unknown>;
     if (typeof i['artifactId'] !== 'string')
       return err(new ToolValidationError({ message: 'artifactId required' }));
+    if (i['section'] !== undefined && typeof i['section'] !== 'string')
+      return err(new ToolValidationError({ message: 'section must be string' }));
+    if (i['expectSha8'] !== undefined && typeof i['expectSha8'] !== 'string')
+      return err(new ToolValidationError({ message: 'expectSha8 must be string' }));
     return ok({
       artifactId: i['artifactId'],
       ...(i['offset'] !== undefined ? { offset: i['offset'] as number } : {}),
       ...(i['limit'] !== undefined ? { limit: i['limit'] as number } : {}),
+      ...(i['section'] !== undefined ? { section: i['section'] as string } : {}),
+      ...(i['expectSha8'] !== undefined ? { expectSha8: i['expectSha8'] as string } : {}),
     });
   },
   async execute(input, ctx): Promise<Result<ArtifactReadOutput>> {
-    const artifacts = ctx.services.artifacts as
-      | {
-          get(id: string, range?: { offset: number; limit: number }): Promise<string>;
-        }
-      | undefined;
-    if (!artifacts) {
-      return err(
-        withToolError(
-          new ToolExecutionError({ message: 'artifact store not provided' }),
-          mkToolError({
-            toolErrorCode: 'service_unavailable',
-            message: 'artifact store service is not assembled in this runtime',
-            retryable: false,
-            nextAction:
-              'Cannot retrieve externalized content; the tool that produced it is unusable here',
-            details: { requiredCapability: 'artifacts' },
-          }),
-        ),
+    const artifacts = ctx.services.artifacts as ArtifactReadStore | undefined;
+    if (!artifacts) return artifactServiceError('artifact_read');
+    const maxLines = input.limit ?? DEFAULT_ARTIFACT_READ_LINES;
+    try {
+      if (typeof artifacts.read === 'function') {
+        const r = await artifacts.read(input.artifactId, {
+          ...(input.offset !== undefined ? { offset: input.offset } : {}),
+          limit: maxLines,
+          ...(input.section !== undefined ? { section: input.section } : {}),
+          ...(input.expectSha8 !== undefined ? { expectSha8: input.expectSha8 } : {}),
+        });
+        const hasMore = r.hasMore ?? r.endLine < r.totalLines;
+        // section 场景下 offset 是「相对 section 起点」的；直接用绝对 endLine 会跳行。
+        const nextOffset =
+          r.section?.startLine != null ? r.endLine - r.section.startLine + 1 : r.endLine;
+        const digestWarning = r.digestOk
+          ? ''
+          : `Digest mismatch: expectSha8 is stale or the artifact changed. Current sha8=${r.actualSha8 ?? 'unknown'}; call artifact_stat to refresh it before relying on line numbers.`;
+        const meta = hasMore
+          ? truncatedMeta({
+              totalItems: r.totalLines,
+              returnedItems: r.endLine - r.startLine + 1,
+              nextAction:
+                `Pass offset=${nextOffset}${r.section ? ' with the same section' : ''} to continue.` +
+                (digestWarning ? ` ${digestWarning}` : ''),
+            })
+          : digestWarning
+            ? { truncated: false, nextAction: digestWarning }
+            : emptyMeta();
+        return ok({
+          content: r.content,
+          startLine: r.startLine,
+          endLine: r.endLine,
+          totalLines: r.totalLines,
+          digestOk: r.digestOk,
+          ...(r.actualSha8 ? { sha8: r.actualSha8 } : {}),
+          ...(r.section ? { section: r.section.name } : {}),
+          hasMore,
+          meta,
+        });
+      }
+      const content = await artifacts.get(
+        input.artifactId,
+        input.offset != null ? { offset: input.offset, limit: maxLines } : undefined,
       );
+      const totalLines = content.split('\n').length;
+      return ok({
+        content,
+        startLine: (input.offset ?? 0) + 1,
+        endLine: (input.offset ?? 0) + totalLines,
+        totalLines,
+        digestOk: true,
+        hasMore: false,
+        meta: emptyMeta(),
+      });
+    } catch (e) {
+      return err(artifactReadFailure(e, input.artifactId));
     }
-    const content = await artifacts.get(
-      input.artifactId,
-      input.offset != null && input.limit != null
-        ? { offset: input.offset, limit: input.limit }
-        : undefined,
-    );
-    return ok({ content, totalLines: content.split('\n').length, meta: emptyMeta() });
   },
 };
+
+const DEFAULT_ARTIFACT_READ_LINES = 400;
+
+interface ArtifactReadStore {
+  read?(
+    id: string,
+    opts?: { offset?: number; limit?: number; section?: string; expectSha8?: string },
+  ): Promise<{
+    content: string;
+    startLine: number;
+    endLine: number;
+    totalLines: number;
+    digestOk: boolean;
+    actualSha8?: string;
+    hasMore?: boolean;
+    section?: { name: string; startLine?: number; endLine?: number };
+  }>;
+  get(id: string, range?: { offset: number; limit: number }): Promise<string>;
+}
+
+interface ArtifactListStore {
+  list(sessionId?: string): Promise<ArtifactMetaLike[]> | ArtifactMetaLike[];
+  activeIds?(sessionId: string): string[];
+}
+
+function artifactServiceError(toolName: string) {
+  return err(
+    withToolError(
+      new ToolExecutionError({ message: 'artifact store not provided' }),
+      mkToolError({
+        toolErrorCode: 'service_unavailable',
+        message: 'artifact store service is not assembled in this runtime',
+        retryable: false,
+        nextAction:
+          'Artifact retrieval is unavailable in this runtime. Re-run the source tool with a smaller range/limit instead of retrying artifact_read.',
+        details: { toolName, requiredCapability: 'artifacts' },
+      }),
+    ),
+  );
+}
+
+function artifactReadFailure(e: unknown, artifactId: string) {
+  const name = e instanceof Error ? e.name : '';
+  if (name === 'ArtifactSectionNotFoundError') {
+    const available = (e as { available?: string[] }).available ?? [];
+    const section = (e as { section?: string }).section ?? '';
+    return withToolError(
+      new ToolExecutionError({ message: `section not found: ${section}` }),
+      mkToolError({
+        toolErrorCode: 'invalid_input',
+        message: `section "${section}" not found in artifact ${artifactId}`,
+        retryable: true,
+        nextAction:
+          available.length > 0
+            ? `Use one of the available sections: ${available.slice(0, 8).join(' / ')}`
+            : 'Call artifact_stat to get the section map of this artifact',
+        suggestedTool: 'artifact_stat',
+        details: { artifactId, section, availableSections: available },
+      }),
+    );
+  }
+  if (name === 'ArtifactStaleError') {
+    return withToolError(
+      new ToolExecutionError({ message: 'artifact content changed (digest mismatch)' }),
+      mkToolError({
+        toolErrorCode: 'conflict',
+        message: 'artifact digest no longer matches expectSha8',
+        retryable: true,
+        nextAction: 'Call artifact_stat to refresh sha8, then read again',
+        suggestedTool: 'artifact_stat',
+        details: { artifactId },
+      }),
+    );
+  }
+  return withToolError(
+    new ToolExecutionError({
+      message: name === 'ArtifactNotFoundError' ? `artifact not found: ${artifactId}` : String(e),
+    }),
+    mkToolError({
+      toolErrorCode: name === 'ArtifactNotFoundError' ? 'resource_not_found' : 'execution_failed',
+      message: name === 'ArtifactNotFoundError' ? `artifact not found: ${artifactId}` : String(e),
+      retryable: false,
+      nextAction:
+        name === 'ArtifactNotFoundError'
+          ? artifactId.includes(':')
+            ? `"${artifactId}" looks like a synthetic id (tool:path:line), not an artifact id. Use the artifactId from a truncated tool result, or call artifact_list / artifact_find.`
+            : 'Call artifact_list or artifact_find to get a valid id'
+          : 'Inspect the artifact id and retry',
+      suggestedTool: 'artifact_find',
+      details: { artifactId },
+    }),
+  );
+}
 
 export const artifactListTool: Tool<ArtifactListInput, ArtifactListOutput> = {
   manifest: makeManifest({
     name: 'artifact_list',
     title: 'List Artifacts',
-    description: '列出本会话已外部化的 artifacts。',
-    whenToUse: '需要回顾已外部化的内容时',
-    whenNotToUse: '尚未产生 artifact 时调它没用',
+    description:
+      '列出本会话已外部化的 artifacts，渲染为紧凑清单表（id|path|tok|scope|age|state）；超出上限折叠为 "+N more"。',
+    whenToUse: '需要回顾已外部化的内容、找回 id 时',
+    whenNotToUse: '尚未产生 artifact 时调它没用；只记得关键词用 artifact_find',
     permission: 'read',
     stages: ['explore', 'implement', 'verify', 'review', 'cleanup'],
     tags: ['artifact'],
@@ -1312,44 +1576,66 @@ export const artifactListTool: Tool<ArtifactListInput, ArtifactListOutput> = {
     cost: { tier: 'low' },
     schema: {
       type: 'object',
-      properties: { sessionId: { type: 'string', description: '可选；不传则当前会话' } },
+      additionalProperties: false,
+      properties: {
+        sessionId: { type: 'string', description: '可选；不传则当前会话' },
+        query: { type: 'string', description: '在 path/scope/toolName 中做子串过滤' },
+        hotLimit: { type: 'number', minimum: 1, maximum: 100, description: '热区条数（默认 20）' },
+      },
     },
     origin: 'builtin',
+    examples: [
+      {
+        description: '列出最近的 artifacts（默认 20 条）',
+        input: {},
+        outputHint: 'table 列依次为 id|path|tok|scope|age|state',
+      },
+    ],
+    conflictsWith: ['artifact_find', 'artifact_stat'],
     requiredCapabilities: ['artifacts'],
   }),
   validate(input) {
-    if (!input || typeof input !== 'object')
+    if (input == null) return ok({});
+    if (typeof input !== 'object')
       return err(new ToolValidationError({ message: 'invalid input' }));
     const i = unpackRawArgs(input) as Record<string, unknown>;
-    return {
-      ok: true,
-      value: {
-        ...(typeof i['sessionId'] === 'string' ? { sessionId: i['sessionId'] as string } : {}),
-      },
-    };
+    if (i['sessionId'] !== undefined && typeof i['sessionId'] !== 'string')
+      return err(new ToolValidationError({ message: 'sessionId must be string' }));
+    if (i['query'] !== undefined && typeof i['query'] !== 'string')
+      return err(new ToolValidationError({ message: 'query must be string' }));
+    if (i['hotLimit'] !== undefined && typeof i['hotLimit'] !== 'number')
+      return err(new ToolValidationError({ message: 'hotLimit must be number' }));
+    return ok({
+      ...(typeof i['sessionId'] === 'string' ? { sessionId: i['sessionId'] } : {}),
+      ...(typeof i['query'] === 'string' ? { query: i['query'] } : {}),
+      ...(typeof i['hotLimit'] === 'number' ? { hotLimit: i['hotLimit'] } : {}),
+    });
   },
-  async execute(_input, ctx): Promise<Result<ArtifactListOutput>> {
-    const artifacts = ctx.services.artifacts as
-      | { list(): Promise<ArtifactListOutput['artifacts']> }
-      | undefined;
-    if (!artifacts) {
-      return err(
-        withToolError(
-          new ToolExecutionError({ message: 'artifact store not provided' }),
-          mkToolError({
-            toolErrorCode: 'service_unavailable',
-            message: 'artifact store service is not assembled',
-            retryable: false,
-            nextAction: 'Artifacts are not trackable in this runtime; skip this tool',
-            details: { requiredCapability: 'artifacts' },
-          }),
-        ),
-      );
-    }
-    const list = await artifacts.list();
-    return ok({ artifacts: list, meta: emptyMeta() });
+  async execute(input, ctx): Promise<Result<ArtifactListOutput>> {
+    const artifacts = ctx.services.artifacts as ArtifactListStore | undefined;
+    if (!artifacts?.list) return artifactServiceError('artifact_list');
+    const sessionId = input.sessionId ?? ctx.sessionId;
+    const all = await Promise.resolve(artifacts.list(sessionId));
+    const filtered = input.query ? filterArtifactMetas(all, input.query) : all;
+    const rendered = renderArtifactTable(filtered, {
+      hotLimit: input.hotLimit ?? 20,
+      activeIds: artifacts.activeIds?.(sessionId) ?? [],
+    });
+    return ok({
+      artifacts: filtered.map((m) => toArtifactRow(m)),
+      table: rendered.table,
+      cold: rendered.cold,
+      meta: emptyMeta(),
+    });
   },
 };
+
+function filterArtifactMetas(metas: ArtifactMetaLike[], query: string): ArtifactMetaLike[] {
+  const needle = query.toLowerCase();
+  return metas.filter((m) =>
+    `${m.path} ${m.scope} ${m.toolName} ${m.source}`.toLowerCase().includes(needle),
+  );
+}
 
 function mkdirSyncSafe(p: string): void {
   if (!p) return;
@@ -1358,67 +1644,107 @@ function mkdirSyncSafe(p: string): void {
 }
 
 // ───────────────────────────────────────────────────────────────────────────────
-// §19 M5-?：read_and_edit —— 合并 read_file + search_replace，避免 read-first 报错
-//   模型只需要一次调用就能「读 + 替换」；toolError 在 oldString 不存在时给 suggestions。
+// edit_file —— 唯一主编辑工具：自动读取 + 一处/多处精确替换 + 原子写盘
 // ───────────────────────────────────────────────────────────────────────────────
 
-export interface ReadAndEditInput {
-  path: string;
+export interface EditOperation {
   oldString: string;
   newString: string;
   replaceAll?: boolean;
 }
 
-export interface ReadAndEditOutput {
-  /** 替换前的文件内容快照，方便模型回滚/对比 */
-  beforeContent: string;
-  /** 替换后落到磁盘的内容 */
-  afterContent: string;
-  /** 替换次数 */
+export interface EditFileInput {
+  path: string;
+  edits: EditOperation[];
+  expectedContentHash?: string;
+}
+
+export interface EditFileOutput {
+  /** 紧凑 diff（每个 edit 一个 hunk，单侧最多 40 行） */
+  diff: string;
   replacements: number;
-  /** 新内容 hash，供后续 search_replace / write_file 冲突检测 */
   contentHash: string;
   meta: ToolOutputMeta;
 }
 
-export const readAndEditTool: Tool<ReadAndEditInput, ReadAndEditOutput> = {
+/** 兼容旧名字。 */
+export type ReadAndEditInput = EditFileInput;
+export type ReadAndEditOutput = EditFileOutput;
+
+export const editFileTool: Tool<EditFileInput, EditFileOutput> = {
   manifest: makeManifest({
-    name: 'read_and_edit',
-    title: 'Read and Edit',
+    name: 'edit_file',
+    title: 'Edit File',
     description:
-      '「读 + search_replace」一次完成：工具先 read_file 拿到当前内容，再在内存中执行 search_replace，校验冲突，最后写盘。模型只需要一次调用、不会触发 precondition_failed。',
+      '对已有文件做一处或多处精确替换：工具自动读取当前内容，不需要先 read_file；所有 edits 先在内存中校验并应用，全部成功才写盘（原子）。自动兼容 CRLF/LF 并保留原行尾，返回紧凑 diff、替换次数和新的 contentHash。',
     whenToUse:
-      '需要改文件但还不确定当前内容（不知道 oldString 是什么）；同一文件有多处要改；想减少 round-trip。',
-    whenNotToUse: '完全新建文件（用 write_file）；改动已知精确文本（用 search_replace 单调用）。',
+      '修改已有文件的局部内容（一处或多处）；不确定当前内容时也可直接调用；想减少 read + edit 的 round-trip。',
+    whenNotToUse: '新建或整文件重写用 write_file；跨文件/事务性补丁用 apply_patch。',
     permission: 'write',
     stages: ['implement', 'cleanup'],
-    tags: ['fs', 'edit', 'shortcut'],
+    tags: ['fs', 'edit'],
     concurrencySafe: false,
     externalizesResult: false,
     cost: { tier: 'low' },
     schema: {
       type: 'object',
-      required: ['path', 'oldString', 'newString'],
+      required: ['path'],
       additionalProperties: false,
       properties: {
         path: pathSchema({ fileOnly: true, description: '目标文件绝对路径' }),
+        edits: {
+          type: 'array',
+          minItems: 1,
+          description: '按顺序应用的替换列表；任何一处失败都不会写盘',
+          items: {
+            type: 'object',
+            required: ['oldString', 'newString'],
+            additionalProperties: false,
+            properties: {
+              oldString: {
+                type: 'string',
+                minLength: 1,
+                description: '要被替换的精确文本（区分大小写、空白；建议含上下文）',
+              },
+              newString: { type: 'string', description: '替换后的精确文本' },
+              replaceAll: {
+                type: 'boolean',
+                description: 'true 替换全部匹配（仅允许 oldString ≥ 3 字符）',
+              },
+            },
+          },
+        },
         oldString: {
           type: 'string',
           minLength: 1,
-          description: '要被替换的精确文本（区分大小写、空白）',
+          description: '兼容旧调用：单处替换的旧文本（优先使用 edits[]）',
         },
-        newString: { type: 'string', description: '替换后的精确文本' },
-        replaceAll: { type: 'boolean', description: 'true 替换全部匹配（默认 false 要求唯一）' },
+        newString: { type: 'string', description: '兼容旧调用：单处替换的新文本' },
+        replaceAll: { type: 'boolean', description: '兼容旧调用：是否替换全部' },
+        expectedContentHash: {
+          type: 'string',
+          pattern: '^[0-9a-f]{16}$',
+          description: '可选：read_file 返回的 contentHash；不匹配则报 conflict',
+        },
       },
     },
     origin: 'builtin',
     examples: [
       {
-        description: '修一个函数名（一次调用搞定）',
+        description: '一处替换（一次调用搞定）',
         input: {
           path: '/repo/src/util.ts',
-          oldString: 'function foo() {',
-          newString: 'function fooV2() {',
+          edits: [{ oldString: 'function foo() {', newString: 'function fooV2() {' }],
+        },
+      },
+      {
+        description: '同一文件多处替换（原子）',
+        input: {
+          path: '/repo/src/util.ts',
+          edits: [
+            { oldString: 'const a = 1;', newString: 'const a = 2;' },
+            { oldString: 'const b = 3;', newString: 'const b = 4;' },
+          ],
         },
       },
     ],
@@ -1426,10 +1752,10 @@ export const readAndEditTool: Tool<ReadAndEditInput, ReadAndEditOutput> = {
       {
         errorCode: 'E_TOOL_EXECUTION',
         nextAction:
-          '若 oldString 找不到：缩小范围 / 用更长的 oldString（含上下文）；若 expectedContentHash 不匹配：已自动重读，无需重试',
+          '若 oldString 找不到：用更长的 oldString（含上下文），或按 normalizedMatches 提示修正；若 conflict：read_file 刷新 contentHash 后重试',
       },
     ],
-    conflictsWith: ['read_file', 'search_replace', 'write_file'],
+    conflictsWith: ['write_file', 'apply_patch'],
   }),
   validate(input) {
     if (!input || typeof input !== 'object')
@@ -1437,18 +1763,44 @@ export const readAndEditTool: Tool<ReadAndEditInput, ReadAndEditOutput> = {
     const i = unpackRawArgs(input) as Record<string, unknown>;
     if (typeof i['path'] !== 'string')
       return err(new ToolValidationError({ message: 'path required' }));
-    if (typeof i['oldString'] !== 'string')
-      return err(new ToolValidationError({ message: 'oldString required' }));
-    if (typeof i['newString'] !== 'string')
-      return err(new ToolValidationError({ message: 'newString required' }));
+
+    const edits: EditOperation[] = [];
+    if (i['edits'] !== undefined) {
+      if (!Array.isArray(i['edits']) || i['edits'].length === 0)
+        return err(new ToolValidationError({ message: 'edits must be a non-empty array' }));
+      for (const raw of i['edits']) {
+        if (!raw || typeof raw !== 'object')
+          return err(new ToolValidationError({ message: 'each edit must be an object' }));
+        const e = raw as Record<string, unknown>;
+        if (typeof e['oldString'] !== 'string' || e['oldString'].length === 0)
+          return err(new ToolValidationError({ message: 'edits[].oldString required' }));
+        if (typeof e['newString'] !== 'string')
+          return err(new ToolValidationError({ message: 'edits[].newString required' }));
+        edits.push({
+          oldString: e['oldString'],
+          newString: e['newString'],
+          ...(typeof e['replaceAll'] === 'boolean' ? { replaceAll: e['replaceAll'] } : {}),
+        });
+      }
+    } else if (typeof i['oldString'] === 'string' && typeof i['newString'] === 'string') {
+      edits.push({
+        oldString: i['oldString'],
+        newString: i['newString'],
+        ...(typeof i['replaceAll'] === 'boolean' ? { replaceAll: i['replaceAll'] } : {}),
+      });
+    } else {
+      return err(new ToolValidationError({ message: 'edits[] or oldString/newString required' }));
+    }
+
     return ok({
       path: i['path'],
-      oldString: i['oldString'],
-      newString: i['newString'],
-      ...(typeof i['replaceAll'] === 'boolean' ? { replaceAll: i['replaceAll'] } : {}),
+      edits,
+      ...(typeof i['expectedContentHash'] === 'string'
+        ? { expectedContentHash: i['expectedContentHash'] }
+        : {}),
     });
   },
-  async execute(input, ctx): Promise<Result<ReadAndEditOutput>> {
+  async execute(input, ctx): Promise<Result<EditFileOutput>> {
     const abs = isAbsolute(input.path) ? input.path : resolve(ctx.workspaceRoot, input.path);
     if (!existsSync(abs)) {
       return err(
@@ -1465,60 +1817,42 @@ export const readAndEditTool: Tool<ReadAndEditInput, ReadAndEditOutput> = {
         ),
       );
     }
-    const beforeContent = readFileSync(abs, 'utf-8');
-    const occurrences = countOccurrences(beforeContent, input.oldString);
-    if (occurrences === 0) {
-      const lines = beforeContent.split('\n');
-      const target = input.oldString.split('\n').slice(0, 3);
-      const suggestions = suggestSimilarLines(lines, target);
-      return err(
-        withToolError(
-          new ToolExecutionError({ message: 'oldString not found in file' }),
-          mkToolError({
-            toolErrorCode: 'rejected',
-            message: 'oldString not found in file',
-            retryable: false,
-            nextAction: suggestions.length
-              ? 'Adjust oldString to match one of the suggested lines, then retry'
-              : 'Re-read the file and copy the exact oldString from read_file output',
-            suggestedTool: 'read_file',
-            details: { path: abs, oldStringLength: input.oldString.length, suggestions },
-          }),
-        ),
-      );
+    const originalRaw = readFileSync(abs, 'utf-8');
+    const onDiskHash = shortHash(originalRaw);
+    const recorded = getReadHash(ctx.sessionId, abs);
+    // 自动读取并不意味着放弃冲突检测：若本会话读过后文件又被外部改动，仍然拒绝。
+    if (input.expectedContentHash !== undefined && input.expectedContentHash !== onDiskHash) {
+      return conflictError(abs, input.expectedContentHash, onDiskHash, 'expectedContentHash');
     }
-    if (!input.replaceAll && occurrences > 1) {
-      return err(
-        withToolError(
-          new ToolExecutionError({
-            message: `oldString matches ${occurrences} times; pass replaceAll=true or refine`,
-          }),
-          mkToolError({
-            toolErrorCode: 'rejected',
-            message: `oldString matches ${occurrences} times; refine or set replaceAll=true`,
-            retryable: false,
-            nextAction:
-              'Either pass replaceAll=true, or include more surrounding lines in oldString',
-            details: { path: abs, occurrences },
-          }),
-        ),
-      );
+    if (recorded !== undefined && recorded !== onDiskHash) {
+      return conflictError(abs, recorded, onDiskHash, 'readTracker');
     }
-    const afterContent = input.replaceAll
-      ? beforeContent.split(input.oldString).join(input.newString)
-      : beforeContent.replace(input.oldString, input.newString);
-    writeFileSync(abs, afterContent, 'utf-8');
-    const newHash = shortHash(afterContent);
+
+    const applied = applyEditsToText(
+      toLf(originalRaw),
+      input.edits.map((e) => ({
+        oldString: e.oldString,
+        newString: e.newString,
+        replaceAll: e.replaceAll === true,
+      })),
+    );
+    if (!applied.ok) return editError(abs, applied, originalRaw);
+
+    const resultRaw = restoreEol(applied.text, detectEol(originalRaw));
+    writeFileSync(abs, resultRaw, 'utf-8');
+    const newHash = shortHash(resultRaw);
     markRead(ctx.sessionId, abs, newHash, { fromWrite: true, runId: ctx.runId });
     return ok({
-      beforeContent,
-      afterContent,
-      replacements: input.replaceAll ? occurrences : 1,
+      diff: renderEditHunks(applied.hunks),
+      replacements: applied.replacements,
       contentHash: newHash,
       meta: emptyMeta(),
     });
   },
 };
+
+/** 兼容旧名字。 */
+export const readAndEditTool = editFileTool;
 
 export function getReadTracker(): Map<string, TrackerEntry> {
   return writeFileReadTracker;

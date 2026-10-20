@@ -95,7 +95,12 @@ export interface AuthorizeRequest {
   workspaceRoot?: string;
 }
 
-export type AuthorizeVia = 'yolo' | 'rule' | 'tier_readonly' | 'tier_network_allowlist';
+export type AuthorizeVia =
+  | 'yolo'
+  | 'rule'
+  | 'tier_readonly'
+  | 'tier_network_allowlist'
+  | 'readonly_command';
 
 export type AuthorizeOutcome =
   | { allowed: true; via: AuthorizeVia; ruleId?: string }
