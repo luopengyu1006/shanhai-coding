@@ -144,6 +144,25 @@ describe('EventStore', () => {
     closeDb(db);
   });
 
+  it('readEventsForSession 的 fromSeq 是排他边界（只返回 seq > fromSeq）', () => {
+    const { db, sid, store } = setup();
+    for (let i = 1; i <= 3; i += 1) {
+      store.append(sid, {
+        type: 'run.started',
+        runId: asRunId(`r${i}`),
+        sessionId: sid,
+        trigger: 'user',
+        at: '2026-09-23T10:00:00.000Z',
+      });
+    }
+    // 传「已见过的最大 seq」，边界事件（seq===fromSeq）不得再返回，
+    // 否则 renderer catch-up 会把 message.appended(user) 追加成两条。
+    const page = store.readEventsForSession(sid, { fromSeq: 1 });
+    expect(page.map((r) => r.seq)).toEqual([2, 3]);
+    expect(store.readEventsForSession(sid, { fromSeq: 0 }).map((r) => r.seq)).toEqual([1, 2, 3]);
+    closeDb(db);
+  });
+
   it('truncateAfter removes events strictly greater than seq', () => {
     const { db, sid, store } = setup();
     store.append(sid, {

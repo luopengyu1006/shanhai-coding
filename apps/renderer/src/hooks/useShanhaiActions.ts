@@ -1126,6 +1126,52 @@ function restoreActiveOrAutoselect(
 const PAGE_LIMIT = 200;
 const MAX_PAGES = 50; // 50 页 × 200 = 10000 条硬上限，避免无限循环（守护真实 bug）
 
+/**
+ * §fix-catchup-dedupe — catch-up 增量合并 user/system 消息（幂等）。
+ *
+ *  问题：发送时 renderer 已乐观插入一条 user 消息（id=`user-<random>`），主进程
+ *  把同一条消息落库后，点击会话触发的增量 catch-up 会再回放一份持久化版本
+ *  （id=`user-hist-<seq>-<sid>`）。若直接 `[...existing, ...incoming]` 就会显示两遍。
+ *
+ *  规则：
+ *   - 先按 id 去重（同一条事件被重复拉取 / 重放）；
+ *   - user 消息：若存在「同文本 + 非历史 id」的乐观消息，则用持久化消息**原位替换**
+ *     （保证位置不变、不会产生第二条）；
+ *   - 其余消息（system / 真正的重复发送）照常追加 —— 用户真的连续发了两条相同
+ *     文本时，两条乐观消息会分别被两条持久化消息替换，不会被误合并。
+ */
+export function mergeHistoryUserMessages(
+  existing: readonly StoreMessage[],
+  incoming: readonly StoreMessage[],
+): StoreMessage[] {
+  const out = [...existing];
+  const seenIds = new Set(out.map((m) => m.id));
+  // 同一次合并里，一条乐观消息只允许被一条历史消息替换（防止文本相同的多条被吸成一条）
+  const claimedOptimisticIds = new Set<string>();
+  for (const msg of incoming) {
+    if (seenIds.has(msg.id)) continue;
+    let replaced = false;
+    if (msg.role === 'user') {
+      const idx = out.findIndex(
+        (m) =>
+          m.role === 'user' &&
+          !m.id.includes('-hist-') &&
+          m.text === msg.text &&
+          !claimedOptimisticIds.has(m.id),
+      );
+      if (idx >= 0) {
+        const optimistic = out[idx] as StoreMessage;
+        claimedOptimisticIds.add(optimistic.id);
+        out[idx] = msg;
+        replaced = true;
+      }
+    }
+    if (!replaced) out.push(msg);
+    seenIds.add(msg.id);
+  }
+  return out;
+}
+
 async function loadAndSeedSession(
   store: SessionStoreLike,
   api: ShanhaiApi,
@@ -1183,7 +1229,9 @@ async function loadOnePage(
   //   之前把 assistant 文本直接塞 messagesBySession 会丢格式（裸 <think>
   //   文本），现在统一走实时对话同一套 reducer，渲染与对话一致。
   const userMessages: StoreMessage[] = [];
-  const agentEvents: AgentEvent[] = [];
+  // §fix-catchup-dedupe：回放事件同时携带 EventStore.seq —— 交给 reducer 的 seq 守卫
+  //   去重（边界事件 / 已实时接收过的事件不会被二次应用）。
+  const agentEvents: Array<{ event: AgentEvent; seq: number }> = [];
   let fallbackRunId: RunId | null = null;
   for (const ev of r.events) {
     if (ev.type === 'message.appended') {
@@ -1220,7 +1268,7 @@ async function loadOnePage(
         //   runId 用「r-hist-{ev.seq}」保持唯一、可重放稳定。
         const proj = projectAssistantMessageEvent(ev, fallbackRunId);
         if (proj) {
-          agentEvents.push(proj.event);
+          agentEvents.push({ event: proj.event, seq: ev.seq });
           if (proj.runId && fallbackRunId === null) {
             fallbackRunId = proj.runId;
           }
@@ -1230,7 +1278,7 @@ async function loadOnePage(
     }
     // 非 message 事件：尝试投影成等价 AgentEvent
     const proj = projectSessionEventToAgentEvent(ev);
-    if (proj) agentEvents.push(proj);
+    if (proj) agentEvents.push({ event: proj, seq: ev.seq });
   }
   // 顺便把 meta.title 写回 store.sessions 里对应 sid（如果 title 是空）
   if (r.meta && store) {
@@ -1258,7 +1306,7 @@ async function loadOnePage(
       store.dispatch({ type: 'setActive', sessionId: sid });
     }
     for (const e of agentEvents) {
-      store.dispatch({ type: 'event', sessionId: sid, event: e });
+      store.dispatch({ type: 'event', sessionId: sid, event: e.event, seq: e.seq });
     }
     // 历史回放完成：清掉 busy（reduceEvent.run.completed 会清，但保险起见显式兜底）
     const cur1 = store.getState();
@@ -1282,7 +1330,9 @@ async function loadOnePage(
     const existing = cur.messagesBySession[sid] ?? [];
     // docs/PLAN-multi-session-parallel P3：fromSeq=0 → 全量重放（无 existing 时安全覆盖）；
     //   fromSeq>0 → 增量追加到现有 messagesBySession 尾部。
-    const next = fromSeq === 0 ? userMessages : [...existing, ...userMessages];
+    // §fix-catchup-dedupe：增量不能裸追加 —— 发送时已乐观插入一条 user 消息（id=user-xxx），
+    //   回放拿到的是同一条消息的持久化版本（id=user-hist-xxx）；裸追加会让第二条消息显示两遍。
+    const next = fromSeq === 0 ? userMessages : mergeHistoryUserMessages(existing, userMessages);
     store.dispatch({
       type: 'seed',
       messagesBySession: {

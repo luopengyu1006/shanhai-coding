@@ -133,7 +133,9 @@ export class EventStore extends Repository {
   /**
    * §P2-C — 与 read() 等价的语义，但返回 render-friendly 形状（payload 已反序列化）。
    *   给 SessionHistoryService 用于按 sid 全量 / 增量拉 events（renderer 重启恢复 / 切到历史会话）。
-   *   - fromSeq 缺省 0（与 read 一致）
+   *   - fromSeq 缺省 0（与 read 一致）；语义为**排他边界**：只返回 seq > fromSeq
+   *     （caller 传「已见过的最大 seq」，不能把边界事件再回放一次 —— 否则
+   *     message.appended(user) 会在 renderer 侧重复追加成两条）
    *   - limit 缺省 1000；硬上限 5000（与 scanForSearch 同档）
    *   - 不递归 lastSeq：caller 用 events 数组末尾 .seq 自取
    */
@@ -154,7 +156,7 @@ export class EventStore extends Repository {
       .prepare<[string, number, number], EventRow>(
         `SELECT session_id, seq, event_id, type, run_id, at, payload
          FROM session_event
-         WHERE session_id = ? AND seq >= ?
+         WHERE session_id = ? AND seq > ?
          ORDER BY seq ASC LIMIT ?`,
       )
       .all(sessionId, fromSeq, limit);
