@@ -6,7 +6,6 @@ export * from './file-backup-snapshot.ts';
 export * from './guard.ts';
 export * from './path-guard.ts';
 export * from './paths.ts';
-export * from './safe-command.ts';
 export * from './secret-store.ts';
 export * from './sensitive-operation.ts';
 export * from './shadow-git.ts';

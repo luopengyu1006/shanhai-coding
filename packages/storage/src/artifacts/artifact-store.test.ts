@@ -66,6 +66,17 @@ describe('ArtifactStore', () => {
     const r = await store.put(input(content, 's1', 'grep'));
     const hits = await store.search(r.handle.artifactId as unknown as string, 'match-', 5);
     expect(hits.length).toBe(5);
+    expect(hits.map((h) => h.line)).toEqual([1, 2, 3, 4, 5]);
+  });
+
+  it('search reports the 1-based line number of each hit', async () => {
+    const content = ['alpha', 'beta', 'gamma', 'delta', 'epsilon'].join('\n');
+    const r = await store.put(input(content, 's1', 'grep'));
+    const hits = await store.search(r.handle.artifactId as unknown as string, 'gamma|epsilon', 10);
+    expect(hits).toEqual([
+      { line: 3, text: 'gamma' },
+      { line: 5, text: 'epsilon' },
+    ]);
   });
 
   it('gc removes oldest files when over budget', async () => {

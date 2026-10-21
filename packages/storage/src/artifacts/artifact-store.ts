@@ -252,7 +252,7 @@ export class ArtifactStore {
     let last = 0;
     for (const m of content.matchAll(re)) {
       if (m.index === undefined) break;
-      while (last < m.index && content[last] !== '\n') {
+      while (last < m.index) {
         if (content[last] === '\n') line += 1;
         last += 1;
       }

@@ -3,6 +3,7 @@ export const VERSION = '0.0.0';
 export * from './checkpoint/turn-checkpoint-service.ts';
 export * from './compactor/l1-compactor.ts';
 export * from './context/context-budget.ts';
+export * from './context/context-compactor.ts';
 export * from './cost/global-cost-cap.ts';
 export * from './memory/index.ts';
 export * from './orchestrator/human-input-bridge.ts';
