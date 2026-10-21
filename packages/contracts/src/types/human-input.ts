@@ -52,10 +52,7 @@ export interface HumanInputBridge {
    * UI / IPC 端提交答案。返回 false 表示找不到 requestId（已超时 / 已取消 /
    *   跨 session 错配），caller 返 E_NOT_FOUND。
    */
-  submit(input: {
-    requestId: HumanInputRequestId;
-    answers: Record<string, string>;
-  }): boolean;
+  submit(input: { requestId: HumanInputRequestId; answers: Record<string, string> }): boolean;
 
   /** 主动取消（如 run 被 abort）；同 submit 的失败语义。 */
   cancel(input: { requestId: HumanInputRequestId; reason?: string }): boolean;

@@ -187,6 +187,9 @@ export const memoryWriteTool: Tool<MemoryWriteToolInput, MemoryWriteToolOutput> 
     whenToUse: '用户明确指令/纠正，或模型抽取稳定事实时',
     whenNotToUse: '临时结论请用 scratchpad_write',
     permission: 'write',
+    // 步骤 1：memory_* 走内存/DB 服务，不触碰工作区文件系统。
+    //   声明为 in_process 让 Guard 不再把它当成「解析不出路径 → 危险」。
+    effects: [{ kind: 'in_process', scope: 'workspace' }],
     stages: ['explore', 'plan', 'implement', 'verify', 'cleanup'],
     tags: ['memory'],
     concurrencySafe: false,
@@ -353,6 +356,7 @@ export const memoryUpdateTool: Tool<MemoryUpdateInput, { entryId: MemoryId }> = 
     description: '更新记忆条目（content/detail/status/confidence/tags）',
     whenToUse: '需要修订已存在的记忆',
     permission: 'write',
+    effects: [{ kind: 'in_process', scope: 'workspace' }],
     stages: ['plan', 'implement', 'verify', 'cleanup'],
     tags: ['memory'],
     concurrencySafe: false,
@@ -409,6 +413,7 @@ export const memoryRemoveTool: Tool<MemoryIdInput, { removed: true }> = {
     description: '删除记忆条目（不可逆）',
     whenToUse: '用户明确要求删除或确认某条记忆无效',
     permission: 'write',
+    effects: [{ kind: 'in_process', scope: 'workspace' }],
     stages: ['verify', 'cleanup'],
     tags: ['memory'],
     concurrencySafe: false,
@@ -537,6 +542,7 @@ export const memoryArchiveTool: Tool<MemoryIdInput, { entryId: MemoryId }> = {
     description: '把条目转 archived（不再注入；可恢复）',
     whenToUse: '记忆不再相关但想保留历史',
     permission: 'write',
+    effects: [{ kind: 'in_process', scope: 'workspace' }],
     stages: ['cleanup'],
     tags: ['memory'],
     concurrencySafe: false,

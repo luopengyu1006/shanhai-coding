@@ -108,7 +108,7 @@ export function ModelSwitcher(props: ModelSwitcherProps): ReactNode | null {
     if (!props.sessionId) {
       // 无 session：用 catalog default 作为显示用 active
       const fallback = catalogDefaultId
-        ? catalog.find((m) => m.id === catalogDefaultId) ?? null
+        ? (catalog.find((m) => m.id === catalogDefaultId) ?? null)
         : null;
       setActive(fallback);
       setActiveModelId(catalogDefaultId);
@@ -177,11 +177,7 @@ export function ModelSwitcher(props: ModelSwitcherProps): ReactNode | null {
           props.onChanged?.({ modelId: out.modelId, model: out.model });
         } else {
           // 无 session：写 catalog default（下次新建会话即用此模型）
-          const env = await api.invoke(
-            CH_SET_DEFAULT,
-            { id: modelId },
-            rid('ms-default'),
-          );
+          const env = await api.invoke(CH_SET_DEFAULT, { id: modelId }, rid('ms-default'));
           if (!env.ok) {
             setError(env.error?.userMessage ?? '设置默认失败');
             return;
@@ -266,11 +262,7 @@ export function ModelSwitcher(props: ModelSwitcherProps): ReactNode | null {
   //   §Bug-fix v1.92+：active 已由上面 useEffect 同步：
   //     - 有 session：useEffect 拉到 session.activeModelId
   //     - 无 session：useEffect 落到 catalogDefaultId
-  const label = active
-    ? active.displayName
-    : catalog.length === 0
-      ? '未配置模型'
-      : '选择模型';
+  const label = active ? active.displayName : catalog.length === 0 ? '未配置模型' : '选择模型';
   const empty = catalog.length === 0;
 
   return (

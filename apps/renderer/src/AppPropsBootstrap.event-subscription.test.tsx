@@ -11,12 +11,7 @@
 //
 //   历史背景：旧 §AskUserDialog 弹不出 / 用户看到 3 张择卡的根因就是双订阅。
 
-import {
-  asRunId,
-  asSessionId,
-  type AgentEvent,
-  type IsoTimestamp,
-} from '@shanhai/contracts';
+import { asRunId, asSessionId, type AgentEvent, type IsoTimestamp } from '@shanhai/contracts';
 import { describe, expect, it, vi } from 'vitest';
 import { createStubBridge } from './ipc/bridge.ts';
 import { createSessionStore } from './store/session-store.ts';

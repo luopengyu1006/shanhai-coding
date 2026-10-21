@@ -4,7 +4,14 @@
 //   本测试：构造一个只实现 validate/execute 的 tool（不写 run），验证 execute 真被调。
 
 import type { Tool, ToolExecutionContext } from '@shanhai/contracts';
-import { asRunId, asSessionId, asToolCallId, ok, ToolValidationError, err } from '@shanhai/contracts';
+import {
+  asRunId,
+  asSessionId,
+  asToolCallId,
+  ok,
+  ToolValidationError,
+  err,
+} from '@shanhai/contracts';
 import { describe, expect, it } from 'vitest';
 import { makeNoopSnapshot, ToolPipeline } from './tool-pipeline.ts';
 

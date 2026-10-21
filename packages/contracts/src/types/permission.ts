@@ -1,9 +1,22 @@
 import type { IsoTimestamp } from './ids.ts';
+import type { ToolEffect } from './tool.ts';
 import type { SensitiveFinding } from './workspace.ts';
 
 export type PermissionTier = 'read' | 'write' | 'execute' | 'network' | 'destructive';
 
 export type PermissionEffect = 'allow' | 'deny' | 'ask';
+
+/**
+ * 提醒强度（步骤 4：区分「强提醒」与「弱提醒」）。
+ *
+ * modal：必须打断用户。用于不可逆 / 越界 / 提权 / 破坏性 / 凭据访问。
+ * notice：可展示但不必阻塞。用于工作区内、无 findings 的常规 write / execute
+ *        （例如白名单外的构建命令），避免规则不完备时把用户淹没在弹窗里。
+ *
+ * 语义约束：notice 只降低「打断程度」，不改变判定结果——是否放行仍由
+ * Guard.decide 的 allow/ask/deny 决定；notice 也允许被记住（不像 critical）。
+ */
+export type PermissionPromptLevel = 'modal' | 'notice';
 
 export type AllowScope = 'once' | 'session' | 'project' | 'global';
 
@@ -33,6 +46,17 @@ export interface PermissionDetail {
    * 「跨越工作区边界」这类与目录绑定相关的判定。
    */
   requiresReview?: boolean;
+  /**
+   * 提醒强度（步骤 4）。默认 'modal'（强提醒）。
+   *   'notice' 表示本次可以「非阻塞式」告知（如工具卡片打标 / 折叠记录），
+   *   典型场景是工作区内、无敏感 findings 的常规 write / execute。
+   */
+  promptLevel?: PermissionPromptLevel;
+  /**
+   * 工具自述的副作用（ToolManifest.effects 透传）。
+   *   Guard 优先按它构建执行计划；缺失时才回退到 args 键名推断。
+   */
+  effects?: ToolEffect[];
 }
 
 export type CommandRiskFlag =
@@ -100,7 +124,9 @@ export type AuthorizeVia =
   | 'rule'
   | 'tier_readonly'
   | 'tier_network_allowlist'
-  | 'readonly_command';
+  | 'readonly_command'
+  /** 步骤 3：工具声明的副作用全部落在工作区内且无敏感项（manifest.effects） */
+  | 'declared_effects_safe';
 
 export type AuthorizeOutcome =
   | { allowed: true; via: AuthorizeVia; ruleId?: string }
@@ -110,6 +136,12 @@ export type AuthorizeOutcome =
       request: PermissionDetail;
       findings?: SensitiveFinding[];
       requiresReview?: boolean;
+      /**
+       * 步骤 4：本次提醒强度。缺省 'modal'（强提醒 / 必须打断）。
+       *   'notice' = 可非阻塞告知；调用方（desktop broker / renderer）据此决定
+       *   弹模态框还是仅在工具卡片上打标。
+       */
+      promptLevel?: PermissionPromptLevel;
     };
 
 export interface YoloConfirmation {

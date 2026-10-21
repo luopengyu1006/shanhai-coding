@@ -259,6 +259,9 @@ export const terminalSendTool: Tool<TerminalSendInput, TerminalSendOutput> = {
     whenToUse: '需要给 REPL 或交互式程序输入',
     whenNotToUse: '命令单次执行完就行就别建终端',
     permission: 'execute',
+    // 步骤 1：stdin 写入已有会话，不新建文件路径。声明为 in_process 让
+    //   Guard 知道它的语义已知（实际命令已在 terminal_create 时判定过）。
+    effects: [{ kind: 'in_process', scope: 'workspace' }],
     stages: ['implement', 'verify'],
     tags: ['terminal'],
     concurrencySafe: true,

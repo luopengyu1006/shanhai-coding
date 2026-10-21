@@ -681,29 +681,26 @@ describe('sessionReducer — §human-input question.asked + clear', () => {
       { ...initialSessionState, busy: true },
       { type: 'setActive', sessionId: SID_A },
     );
-    const s = sessionReducer(
-      active,
-      {
-        type: 'event',
-        sessionId: SID_A,
-        event: {
-          kind: 'question.asked',
-          runId: RID_R1,
-          requestId: 'req-1',
-          questions: [
-            {
-              question: 'Which logger?',
-              header: 'Logger',
-              options: [
-                { label: 'pino', description: 'fast' },
-                { label: 'winston', description: 'flexible' },
-              ],
-              multiSelect: false,
-            },
-          ],
-        },
+    const s = sessionReducer(active, {
+      type: 'event',
+      sessionId: SID_A,
+      event: {
+        kind: 'question.asked',
+        runId: RID_R1,
+        requestId: 'req-1',
+        questions: [
+          {
+            question: 'Which logger?',
+            header: 'Logger',
+            options: [
+              { label: 'pino', description: 'fast' },
+              { label: 'winston', description: 'flexible' },
+            ],
+            multiSelect: false,
+          },
+        ],
       },
-    );
+    });
     expect(s.busy).toBe(false);
     expect(s.pendingQuestion?.requestId).toBe('req-1');
     expect(s.pendingQuestion?.runId).toBe(RID_R1);
@@ -864,7 +861,11 @@ describe('sessionReducer — §human-input user.choice.recorded（实时下发�
       at: '2026-10-13T10:00:00.000Z' as never,
       message: ucMsg('m-uc-1', 'pino', RID_R1, { selectedLabels: ['pino'] }),
     };
-    const once = sessionReducer(initialSessionState, { type: 'event', sessionId: SID_A, event: ev });
+    const once = sessionReducer(initialSessionState, {
+      type: 'event',
+      sessionId: SID_A,
+      event: ev,
+    });
     const twice = sessionReducer(once, { type: 'event', sessionId: SID_A, event: ev });
     // 不抛错 + 两次都 push（reducer 不去重；上层 ChatMessage 用 React key 兜底）
     expect(twice.messagesBySession[SID_A]).toHaveLength(2);

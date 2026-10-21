@@ -193,6 +193,28 @@ export function createCreateSkillTool(
       ].join('；'),
       whenNotToUse: '一次性任务不需要创建技能；普通文档/代码文件用 write_file',
       permission: 'write',
+      // 步骤 1：自述副作用。目标路径在 execute 里才算出来（取决于 scope 与
+      //   skills 服务注入的项目根），Guard 无法从 args 推断——过去因此被
+      //   惩罚性升格成 execute 而每次弹窗，且 scope=user 真写 ~/.dsh 反而漏报。
+      //   声明后：项目级落工作区内 → 直接放行；user 级写 $home → 明确越界提示。
+      effects: [
+        {
+          kind: 'write',
+          scope: 'workspace',
+          path: '$workspace/.dsh/skills',
+          // scope 缺省或显式 'project' 都写项目目录
+          when: [
+            { key: 'scope', equals: null },
+            { key: 'scope', equals: 'project' },
+          ],
+        },
+        {
+          kind: 'write',
+          scope: 'home',
+          path: '$home/.dsh/skills',
+          when: [{ key: 'scope', equals: 'user' }],
+        },
+      ],
       stages: ['implement', 'cleanup'],
       tags: ['skill', 'fs'],
       concurrencySafe: false,

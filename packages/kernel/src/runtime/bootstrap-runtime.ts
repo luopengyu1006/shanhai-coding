@@ -1630,7 +1630,11 @@ function buildHeadlessToolPipeline(
       req,
     ): Promise<
       | { allowed: true }
-      | { allowed: 'ask'; request: PermissionDetail }
+      | {
+          allowed: 'ask';
+          request: PermissionDetail;
+          promptLevel?: import('@shanhai/contracts').PermissionPromptLevel;
+        }
       | { allowed: false; reason: string }
     > {
       // per-session 工作区根：多项目并行会话各自以自己的目录为越界基准
@@ -1643,12 +1647,21 @@ function buildHeadlessToolPipeline(
         return { allowed: false, reason: outcome.reason };
       }
       // outcome.allowed === 'ask'
+      // 步骤 4：弱提醒（notice）原样透传 → ToolPipeline 直接放行（可回滚的常规写入）；
+      //   强提醒（modal）才要求人工决策。
+      const promptLevel = outcome.promptLevel ?? 'modal';
+      if (promptLevel === 'notice') {
+        process.stderr.write(
+          `[permission:notice] tool=${outcome.request.toolName} tier=${outcome.request.tier} (可回滚的常规操作，不打断)\n`,
+        );
+        return { allowed: 'ask', request: outcome.request, promptLevel: 'notice' };
+      }
       if (!headlessAutoApprove) {
         return { allowed: false, reason: `permission_required: ${outcome.request.tier}` };
       }
       const tag = `[permission:auto-approve] tool=${outcome.request.toolName} tier=${outcome.request.tier} args=${JSON.stringify(outcome.request.args ?? {}).slice(0, 120)}`;
       process.stderr.write(`${tag}\n`);
-      return { allowed: 'ask', request: outcome.request };
+      return { allowed: 'ask', request: outcome.request, promptLevel: 'modal' };
     },
   };
   const opts: {

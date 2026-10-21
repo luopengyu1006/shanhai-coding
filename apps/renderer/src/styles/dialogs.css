@@ -188,11 +188,7 @@
   width: 320px;
   height: 80px;
   transform: translateX(-50%);
-  background: radial-gradient(
-    ellipse 50% 100% at 50% 100%,
-    var(--zh-bronze-glow),
-    transparent 70%
-  );
+  background: radial-gradient(ellipse 50% 100% at 50% 100%, var(--zh-bronze-glow), transparent 70%);
   pointer-events: none;
 }
 
@@ -337,7 +333,9 @@
   border: 1px solid var(--zh-ink-dim);
   border-radius: 4px;
   cursor: pointer;
-  transition: background 120ms ease, border-color 120ms ease;
+  transition:
+    background 120ms ease,
+    border-color 120ms ease;
 }
 
 .ask-user-option-label:hover {
@@ -410,7 +408,11 @@
   font-size: 13px;
   color: var(--zh-ink);
   letter-spacing: 0.1em;
-  transition: background 120ms ease, border-color 120ms ease, opacity 120ms ease, box-shadow 120ms ease;
+  transition:
+    background 120ms ease,
+    border-color 120ms ease,
+    opacity 120ms ease,
+    box-shadow 120ms ease;
 }
 
 .ask-user-action:hover:not(:disabled) {
@@ -532,12 +534,16 @@
 
 .permission-tier-seal[data-tier="read"] {
   background: linear-gradient(160deg, var(--zh-jade-strong), var(--zh-jade));
-  box-shadow: 0 0 0 1px rgba(95, 164, 156, 0.36), 0 4px 14px rgba(95, 164, 156, 0.24);
+  box-shadow:
+    0 0 0 1px rgba(95, 164, 156, 0.36),
+    0 4px 14px rgba(95, 164, 156, 0.24);
 }
 
 .permission-tier-seal[data-tier="network"] {
   background: linear-gradient(160deg, var(--zh-bronze-strong), var(--zh-bronze-deep));
-  box-shadow: 0 0 0 1px rgba(176, 138, 85, 0.4), 0 4px 14px rgba(176, 138, 85, 0.24);
+  box-shadow:
+    0 0 0 1px rgba(176, 138, 85, 0.4),
+    0 4px 14px rgba(176, 138, 85, 0.24);
 }
 
 .permission-head-text {
@@ -896,18 +902,18 @@
   flex: none;
 }
 
-.rollback-file[data-action='restore'] .rollback-file-glyph {
+.rollback-file[data-action="restore"] .rollback-file-glyph {
   color: var(--zh-jade-strong);
   border-color: var(--zh-jade-soft);
 }
 
-.rollback-file[data-action='delete'] .rollback-file-glyph,
-.rollback-file[data-action='conflict'] .rollback-file-glyph {
+.rollback-file[data-action="delete"] .rollback-file-glyph,
+.rollback-file[data-action="conflict"] .rollback-file-glyph {
   color: var(--zh-vermilion-strong);
   border-color: var(--zh-vermilion-soft);
 }
 
-.rollback-file[data-action='merge'] .rollback-file-glyph {
+.rollback-file[data-action="merge"] .rollback-file-glyph {
   color: var(--zh-bronze-strong);
   border-color: var(--zh-bronze-soft);
 }
@@ -972,7 +978,8 @@
   padding: 7px 18px;
   border-radius: var(--zh-r-1);
   cursor: pointer;
-  transition: background var(--zh-motion-fast) var(--zh-ease),
+  transition:
+    background var(--zh-motion-fast) var(--zh-ease),
     border-color var(--zh-motion-fast) var(--zh-ease);
 }
 

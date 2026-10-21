@@ -1,5 +1,6 @@
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
+import type { ToolEffect } from '@shanhai/contracts';
 import { describe, expect, it } from 'vitest';
 import { buildExecutionPlan } from './execution-plan.ts';
 import { normalizePath } from './paths.ts';
@@ -161,5 +162,159 @@ describe('scanExecutionPlan — PathGuard / 命令语义合并', () => {
     expect(
       findings.some((f) => f.kind === 'destructive_command' && f.severity === 'critical'),
     ).toBe(true);
+  });
+});
+
+describe('步骤 1：manifest.effects 声明式副作用', () => {
+  it('$workspace 前缀按工作区根求值', () => {
+    const p = buildExecutionPlan({
+      toolName: 'create_skill',
+      tier: 'write',
+      args: { scope: 'project' },
+      binder,
+      effects: [{ kind: 'write', scope: 'workspace', path: '$workspace/.dsh/skills' }],
+    });
+    expect(p.paths).toHaveLength(1);
+    expect(normalizePath(p.paths[0]?.absolute ?? '')).toBe(abs('.dsh', 'skills'));
+    expect(p.unknownSemantics).toBe(false);
+  });
+
+  it('$home 前缀按用户主目录求值，并被判为越界', () => {
+    const p = buildExecutionPlan({
+      toolName: 'create_skill',
+      tier: 'write',
+      args: { scope: 'user' },
+      binder,
+      effects: [{ kind: 'write', scope: 'home', path: '$home/.dsh/skills' }],
+    });
+    const findings = scanExecutionPlan({ plan: p, binder });
+    expect(normalizePath(p.paths[0]?.absolute ?? '')).toBe(
+      normalizePath(join(homedir(), '.dsh/skills')),
+    );
+    expect(findings.some((f) => f.kind === 'outside_workspace')).toBe(true);
+  });
+
+  it('effects.when 按 args 条件生效（scope 缺省 vs user）', () => {
+    const effects: ToolEffect[] = [
+      {
+        kind: 'write',
+        scope: 'workspace',
+        path: '$workspace/.dsh/skills',
+        when: [
+          { key: 'scope', equals: null },
+          { key: 'scope', equals: 'project' },
+        ],
+      },
+      {
+        kind: 'write',
+        scope: 'home',
+        path: '$home/.dsh/skills',
+        when: [{ key: 'scope', equals: 'user' }],
+      },
+    ];
+
+    const dflt = buildExecutionPlan({
+      toolName: 'create_skill',
+      tier: 'write',
+      args: { name: 'a' },
+      binder,
+      effects,
+    });
+    expect(normalizePath(dflt.paths[0]?.absolute ?? '')).toBe(abs('.dsh', 'skills'));
+
+    const user = buildExecutionPlan({
+      toolName: 'create_skill',
+      tier: 'write',
+      args: { scope: 'user' },
+      binder,
+      effects,
+    });
+    expect(normalizePath(user.paths[0]?.absolute ?? '')).toBe(
+      normalizePath(join(homedir(), '.dsh/skills')),
+    );
+  });
+
+  it('in_process 副作用不产生路径，且语义视为已知', () => {
+    const p = buildExecutionPlan({
+      toolName: 'memory_write',
+      tier: 'write',
+      args: { text: 'x' },
+      binder,
+      effects: [{ kind: 'in_process', scope: 'workspace' }],
+    });
+    expect(p.paths).toHaveLength(0);
+    expect(p.unknownSemantics).toBe(false);
+    expect(p.effectiveTier).toBe('write');
+  });
+});
+
+describe('步骤 2：语义未知不再惩罚性升格', () => {
+  it('write 工具解析不出路径 → 保持 write（改前会被抬到 execute）', () => {
+    const p = plan('some_unknown_tool', 'write', { foo: 'bar' });
+    expect(p.unknownSemantics).toBe(true);
+    expect(p.effectiveTier).toBe('write');
+  });
+
+  it('execute 工具解析不出路径 → 保持 execute', () => {
+    const p = plan('some_unknown_tool', 'execute', { foo: 'bar' });
+    expect(p.effectiveTier).toBe('execute');
+  });
+
+  it('destructive 工具不受影响', () => {
+    expect(plan('checkpoint_restore', 'destructive', {}).effectiveTier).toBe('destructive');
+  });
+});
+
+describe('步骤 3：只读判定覆盖「可执行名 + 参数形态」', () => {
+  const readonly = (command: string) => {
+    const p = plan('run_command', 'execute', { command });
+    return p.commands.every((c) => c.readonly) && p.effectiveTier === 'read';
+  };
+
+  it.each([
+    'pnpm test',
+    'pnpm lint',
+    'pnpm build',
+    'pnpm vitest run',
+    'pnpm vitest run src/a.test.ts',
+    'pnpm --filter @shanhai/guard test',
+    'pnpm -F @shanhai/guard run lint',
+    'pnpm --filter @shanhai/guard exec vitest run',
+    'npm run typecheck',
+    'pnpm build && pnpm test',
+    'Get-ChildItem .',
+    'Select-String -Path a.txt -Pattern x',
+    'where.exe node',
+  ])('%s → 只读放行', (cmd) => {
+    expect(readonly(cmd)).toBe(true);
+  });
+
+  it.each([
+    'pnpm install',
+    'pnpm add left-pad',
+    'pnpm publish',
+    'pnpm exec prettier --write .',
+    'sed -i s/a/b/ file.txt',
+    'find . -name "*.ts" -delete',
+  ])('%s → 不放行', (cmd) => {
+    expect(readonly(cmd)).toBe(false);
+  });
+});
+
+describe('步骤 4：删除意图标记（供提醒分级用）', () => {
+  it('Remove-Item 把裸文件名识别为 delete 路径', () => {
+    const p = plan('run_command', 'execute', { command: 'Remove-Item a.txt' });
+    expect(p.paths.some((x) => x.intent === 'delete')).toBe(true);
+  });
+
+  it('Set-Content 标记为 write 而非 delete', () => {
+    const p = plan('run_command', 'execute', { command: 'Set-Content -Path a.txt -Value x' });
+    expect(p.paths.some((x) => x.intent === 'write')).toBe(true);
+    expect(p.paths.some((x) => x.intent === 'delete')).toBe(false);
+  });
+
+  it('rm 的路径标记为 delete', () => {
+    const p = plan('run_command', 'execute', { command: 'rm out.txt' });
+    expect(p.paths.some((x) => x.intent === 'delete')).toBe(true);
   });
 });

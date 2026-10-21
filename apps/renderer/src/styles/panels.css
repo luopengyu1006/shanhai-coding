@@ -1774,7 +1774,8 @@
 
 /* 错误：表单整体水平震动 */
 @keyframes zh-models-shake {
-  0%, 100% {
+  0%,
+  100% {
     transform: translateX(0);
   }
   15% {
@@ -1994,7 +1995,9 @@
   background-position:
     calc(100% - 14px) center,
     calc(100% - 8px) center;
-  background-size: 6px 6px, 6px 6px;
+  background-size:
+    6px 6px,
+    6px 6px;
   background-repeat: no-repeat;
   padding-right: 28px;
 }
@@ -2065,8 +2068,7 @@
   flex-direction: column;
   gap: 8px;
   background:
-    linear-gradient(180deg, rgba(176, 138, 85, 0.04), transparent 30%),
-    var(--zh-bg-inset);
+    linear-gradient(180deg, rgba(176, 138, 85, 0.04), transparent 30%), var(--zh-bg-inset);
   animation: zh-models-field-rise var(--zh-motion-medium) var(--zh-ease) both;
   animation-delay: 140ms;
 }
@@ -2131,8 +2133,7 @@
   transform: translateY(-1px);
 }
 .models-add-form-ctx-chip[data-active="true"] {
-  background:
-    linear-gradient(180deg, rgba(95, 164, 156, 0.22), rgba(95, 164, 156, 0.08));
+  background: linear-gradient(180deg, rgba(95, 164, 156, 0.22), rgba(95, 164, 156, 0.08));
   border-color: var(--zh-jade);
   color: var(--zh-jade-strong);
   font-weight: 600;
@@ -2143,7 +2144,7 @@
 }
 .models-add-form-ctx-chip[data-active="true"]::before {
   /* 激活态底部小烛芯指示 */
-  content: '';
+  content: "";
   position: absolute;
   left: 50%;
   bottom: -3px;
@@ -2304,7 +2305,7 @@
   overflow: hidden;
 }
 .models-add-form-seal[data-busy="true"] .models-add-form-seal-label::after {
-  content: '';
+  content: "";
   position: absolute;
   inset: 0;
   background: linear-gradient(
@@ -2353,7 +2354,8 @@
   text-shadow: 0 0 6px var(--zh-bronze-glow);
 }
 @keyframes zh-models-validating-breathe {
-  0%, 100% {
+  0%,
+  100% {
     box-shadow:
       inset 0 1px 0 rgba(232, 192, 122, 0.18),
       0 0 0 1px var(--zh-bronze-soft),
@@ -2368,7 +2370,8 @@
   }
 }
 @keyframes zh-models-validating-mark {
-  0%, 100% {
+  0%,
+  100% {
     transform: rotate(0deg);
   }
   50% {
@@ -2394,12 +2397,11 @@
 .zh-confirm-scrim {
   position: fixed;
   inset: 0;
-  background:
-    radial-gradient(
-      ellipse at center,
-      rgba(11, 12, 16, 0.6) 0%,
-      rgba(11, 12, 16, 0.85) 100%
-    );
+  background: radial-gradient(
+    ellipse at center,
+    rgba(11, 12, 16, 0.6) 0%,
+    rgba(11, 12, 16, 0.85) 100%
+  );
   backdrop-filter: blur(2px);
   display: flex;
   align-items: center;
@@ -2435,18 +2437,13 @@
 }
 .zh-confirm-dialog::before {
   /* 朱砂顶带（与 settings dialog 顶铜金亮线同型，但换成朱砂：删除语义） */
-  content: '';
+  content: "";
   position: absolute;
   top: 0;
   left: 0;
   right: 0;
   height: 2px;
-  background: linear-gradient(
-    90deg,
-    transparent 0%,
-    var(--zh-vermilion) 50%,
-    transparent 100%
-  );
+  background: linear-gradient(90deg, transparent 0%, var(--zh-vermilion) 50%, transparent 100%);
   pointer-events: none;
 }
 @keyframes zh-confirm-dialog-rise {
@@ -2486,7 +2483,8 @@
   animation: zh-confirm-stamp-pulse 2s var(--zh-ease) infinite;
 }
 @keyframes zh-confirm-stamp-pulse {
-  0%, 100% {
+  0%,
+  100% {
     box-shadow:
       inset 0 1px 0 rgba(255, 220, 200, 0.45),
       inset 0 -1px 0 rgba(0, 0, 0, 0.3),
@@ -2679,7 +2677,7 @@
   overflow: hidden;
 }
 .zh-confirm-dialog-confirm[data-busy="true"] .zh-confirm-dialog-confirm-label::after {
-  content: '';
+  content: "";
   position: absolute;
   inset: 0;
   background: linear-gradient(
@@ -2705,7 +2703,8 @@
   height: 22px;
   line-height: 1;
   cursor: pointer;
-  transition: color var(--zh-motion-fast) var(--zh-ease),
+  transition:
+    color var(--zh-motion-fast) var(--zh-ease),
     border-color var(--zh-motion-fast) var(--zh-ease);
 }
 
@@ -2758,8 +2757,8 @@
   border-left-color: var(--zh-bronze);
 }
 
-.checkpoint-item[data-status='partial'],
-.checkpoint-item[data-status='failed'] {
+.checkpoint-item[data-status="partial"],
+.checkpoint-item[data-status="failed"] {
   border-left-color: var(--zh-ink-dim);
 }
 
@@ -2785,17 +2784,17 @@
   color: var(--zh-ink-soft);
 }
 
-.checkpoint-status[data-status='ready'] {
+.checkpoint-status[data-status="ready"] {
   color: var(--zh-jade-strong);
   border-color: var(--zh-jade-soft);
 }
 
-.checkpoint-status[data-status='pending'] {
+.checkpoint-status[data-status="pending"] {
   color: var(--zh-warn);
   border-color: rgba(224, 162, 58, 0.35);
 }
 
-.checkpoint-status[data-status='failed'] {
+.checkpoint-status[data-status="failed"] {
   color: var(--zh-err);
   border-color: rgba(229, 122, 107, 0.35);
 }
@@ -2833,7 +2832,8 @@
   border: 1px solid var(--zh-vermilion-soft);
   border-radius: var(--zh-r-1);
   cursor: pointer;
-  transition: background var(--zh-motion-fast) var(--zh-ease),
+  transition:
+    background var(--zh-motion-fast) var(--zh-ease),
     border-color var(--zh-motion-fast) var(--zh-ease);
 }
 

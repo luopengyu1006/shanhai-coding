@@ -39,29 +39,26 @@ export interface UserChoiceBubbleProps {
   id: string;
   text: string;
   timestamp: string;
-  meta: {
-    questions: Array<{
-      question: string;
-      header: string;
-      multiSelect: boolean;
-      options: Array<{ label: string; description: string }>;
-    }>;
-    answers: Array<{
-      questionIndex: number;
-      header: string;
-      question: string;
-      selectedLabels: string[];
-    }>;
-    runId: string;
-  } | undefined;
+  meta:
+    | {
+        questions: Array<{
+          question: string;
+          header: string;
+          multiSelect: boolean;
+          options: Array<{ label: string; description: string }>;
+        }>;
+        answers: Array<{
+          questionIndex: number;
+          header: string;
+          question: string;
+          selectedLabels: string[];
+        }>;
+        runId: string;
+      }
+    | undefined;
 }
 
-export function UserChoiceBubble({
-  id,
-  text,
-  timestamp,
-  meta,
-}: UserChoiceBubbleProps): ReactNode {
+export function UserChoiceBubble({ id, text, timestamp, meta }: UserChoiceBubbleProps): ReactNode {
   const time = formatTimeForChoice(timestamp);
   if (!meta) {
     // 兼容性 fallback：旧版本可能没填 meta，仍渲染带 text 占位

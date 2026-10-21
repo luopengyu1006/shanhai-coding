@@ -58,6 +58,41 @@ export interface FailureRecoveryHint {
   suggestedTool?: string;
 }
 
+/**
+ * 工具副作用声明（§11.1 权限判定的事实来源）。
+ *
+ * 背景：Guard 的执行计划过去靠「猜 args 里的固定键名」推断读写路径，
+ *   导致两类问题：
+ *     1) 目标路径在执行期才算出（如 create_skill 的 skills 根目录）的工具
+ *        解析不到任何路径 → unknownSemantics → 惩罚性升格 execute → 无谓弹窗；
+ *     2) 真正越界的写入（如 scope=user 写 ~/.dsh）反而解析不出路径 → 漏报。
+ *   让工具自述副作用后，Guard 不再猜测，越界与放行都能给出准确依据。
+ *
+ * path 支持三种写法（由 planner 求值）：
+ *   - 绝对路径 / 相对 workspaceRoot 的路径
+ *   - `$home/...`     → 用户主目录（典型是 ~/.dsh/skills 这类用户级配置）
+ *   - `$workspace/...`→ 工作区根
+ */
+export type ToolEffectPath = string;
+
+export type ToolEffect = {
+  /** 该副作用是否命中工作区外的敏感位置（home 下的配置目录、外部路径等） */
+  scope: 'workspace' | 'home' | 'external';
+  /**
+   * 生效条件（可选）。缺省 = 总是生效。
+   *   多个条件之间是「或」：命中任意一个即生效。
+   *   `equals: null` 表示「该参数缺省」——用于表达「不传 scope 默认走项目级」
+   *   这类默认值语义，避免 Guard 把工具的默认值当成未知。
+   */
+  when?: Array<{ key: string; equals: string | null }>;
+} & (
+  | { kind: 'read'; path: ToolEffectPath }
+  | { kind: 'write'; path: ToolEffectPath }
+  | { kind: 'delete'; path: ToolEffectPath }
+  /** 不触碰文件系统（内存 / 进程内服务），如 todo_write、memory_* */
+  | { kind: 'in_process' }
+);
+
 /** 工具在语义上冲突的工具名清单——避免模型同时选择重叠的工具。 */
 export interface ToolManifest {
   name: string;
@@ -96,6 +131,12 @@ export interface ToolManifest {
   conflictsWith?: string[];
   /** 工具运行所需的 ctx.services 字段（让 LLM 看见依赖关系）。 */
   requiredCapabilities?: string[];
+  /**
+   * 声明式副作用清单（§11.1）。Guard 据此构建执行计划，替代「猜 args 键名」：
+   *   声明了 effects 的工具按声明判定路径与作用域；
+   *   未声明的工具回退到 args 键名推断（保持 MCP / plugin 兼容）。
+   */
+  effects?: ToolEffect[];
 }
 
 export interface ToolCallRecord {

@@ -258,6 +258,11 @@ export interface AppProps {
     findings?: readonly SensitiveFinding[];
     /** true = critical 敏感项，只允许「仅本次允许」 */
     requiresReview?: boolean;
+    /**
+     * 提醒强度（步骤 4）。'modal' = 弹模态框要求人工决策（缺省）；
+     *   'notice' = 弱提醒，可在工具卡片上打标而不阻塞流程。
+     */
+    promptLevel?: 'modal' | 'notice';
   } | null;
   /**
    * 项目（工作区）绑定视图。缺省 = caller 未接 workspace IPC，不渲染切换器。
@@ -1531,7 +1536,10 @@ function buildOverlayNodes(props: AppProps): {
   );
   const permissionDialogNode = (
     <PermissionDialog
-      visible={!!props.pendingPermission}
+      // 步骤 4：只有强提醒（modal）才弹模态框。
+      //   弱提醒（notice，工作区内无敏感项的常规 write / execute）不打断用户，
+      //   由工具卡片打标呈现——避免规则不完备时弹窗淹没。
+      visible={!!props.pendingPermission && props.pendingPermission.promptLevel !== 'notice'}
       tool={props.pendingPermission?.tool ?? ''}
       tier={props.pendingPermission?.tier ?? 'read'}
       argsSummary={props.pendingPermission?.argsSummary ?? ''}

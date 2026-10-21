@@ -1,6 +1,7 @@
 import type {
   FailureRecoveryHint,
   ShanhaiError,
+  ToolEffect,
   ToolErrorPayload,
   ToolExample,
   ToolManifest,
@@ -480,6 +481,11 @@ export function makeManifest<_T>(opts: {
   conflictsWith?: string[];
   /** 工具运行所需的 ctx.services 字段名（如 'retrieval' / 'memory'）。 */
   requiredCapabilities?: string[];
+  /**
+   * 声明式副作用（§11.1）。Guard 据此判定权限，不再猜 args 键名——
+   *   目标路径在执行期才算出的工具（create_skill）必须声明，否则会被误判。
+   */
+  effects?: ToolEffect[];
 }): ToolManifest {
   return {
     name: opts.name,
@@ -506,6 +512,7 @@ export function makeManifest<_T>(opts: {
     ...(opts.failureRecovery ? { failureRecovery: opts.failureRecovery } : {}),
     ...(opts.conflictsWith ? { conflictsWith: opts.conflictsWith } : {}),
     ...(opts.requiredCapabilities ? { requiredCapabilities: opts.requiredCapabilities } : {}),
+    ...(opts.effects ? { effects: opts.effects } : {}),
   };
 }
 

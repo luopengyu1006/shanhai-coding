@@ -4,6 +4,7 @@ import type {
   AuthorizeRequest,
   PermissionDetail,
   PermissionEffect,
+  PermissionPromptLevel,
   PermissionRule,
   PermissionTier,
   SensitiveFinding,
@@ -98,6 +99,7 @@ export class Guard {
       tier: detail.tier,
       args: detail.args,
       binder,
+      ...(detail.effects !== undefined ? { effects: detail.effects } : {}),
     });
     const findings = scanExecutionPlan({
       plan,
@@ -115,6 +117,7 @@ export class Guard {
         request: withFindings(enriched, findings, true),
         findings,
         requiresReview: true,
+        promptLevel: 'modal',
       };
     }
 
@@ -162,26 +165,41 @@ export class Guard {
     const viaRule = this.authorizeViaRule(detail);
     if (viaRule !== null) return viaRule;
 
+    const insideWorkspace = !planOutsideWorkspace(plan, binder);
+
     // 只读命令：按执行计划判定（不再看命令前缀白名单）
-    if (
-      planHasOnlyReadonlyCommands(plan) &&
-      findings.length === 0 &&
-      !planOutsideWorkspace(plan, binder)
-    ) {
+    if (planHasOnlyReadonlyCommands(plan) && findings.length === 0 && insideWorkspace) {
       return { allowed: true, via: 'readonly_command' };
     }
 
-    if (
-      plan.effectiveTier === 'read' &&
-      findings.length === 0 &&
-      !planOutsideWorkspace(plan, binder)
-    ) {
+    if (plan.effectiveTier === 'read' && findings.length === 0 && insideWorkspace) {
       return { allowed: true, via: 'tier_readonly' };
     }
+
+    // 步骤 1：工具声明了 effects 且副作用全部落在工作区内、无任何敏感项
+    //   → 语义已知且安全，不弹窗。
+    //   这条让 create_skill（项目级）/ memory_* / todo_* 等「目标路径在执行期
+    //   才算出」的工具按其真实作用域判定，而不是靠猜 args 猜不出来而弹窗。
+    if (
+      detail.effects !== undefined &&
+      findings.length === 0 &&
+      insideWorkspace &&
+      plan.effectiveTier !== 'destructive'
+    ) {
+      return { allowed: true, via: 'declared_effects_safe' };
+    }
+
+    // 步骤 4：提醒分级。
+    //   工作区内、无敏感 findings、且不含不可逆操作 → 弱提醒（notice）：
+    //   常规 write / execute 不必打断用户，规则不完备时也不会淹没弹窗。
+    //   越界 / 有 findings / destructive / 含删除意图 → 强提醒（modal）。
+    const promptLevel: PermissionPromptLevel =
+      findings.length === 0 && insideWorkspace && !hasIrreversibleIntent(plan) ? 'notice' : 'modal';
     return {
       allowed: 'ask',
-      request: withFindings(detail, findings, false),
+      request: withPromptLevel(withFindings(detail, findings, false), promptLevel),
       ...(findings.length > 0 ? { findings } : {}),
+      promptLevel,
     };
   }
 
@@ -193,8 +211,12 @@ export class Guard {
     // YOLO 只对「开启时所在的项目」有效：切到别的项目后必须重新授权
     if (!this.isYoloEnabled() || !this.yoloAppliesForWorkspace(binder.root)) return null;
     // 破坏性语义（manifest 或命令语义）一律不走 YOLO
-    if (plan.effectiveTier === 'destructive') return { allowed: 'ask', request: detail };
-    if (planOutsideWorkspace(plan, binder)) return { allowed: 'ask', request: detail };
+    if (plan.effectiveTier === 'destructive') {
+      return { allowed: 'ask', request: detail, promptLevel: 'modal' };
+    }
+    if (planOutsideWorkspace(plan, binder)) {
+      return { allowed: 'ask', request: detail, promptLevel: 'modal' };
+    }
     return { allowed: true, via: 'yolo' };
   }
 
@@ -345,6 +367,23 @@ function withFindings(
     findings,
     ...(requiresReview ? { requiresReview: true } : {}),
   };
+}
+
+/** 步骤 4：把提醒强度写进 detail，UI 直接读它决定弹模态还是打标 */
+function withPromptLevel(
+  detail: PermissionDetail,
+  promptLevel: PermissionPromptLevel,
+): PermissionDetail {
+  return { ...detail, promptLevel };
+}
+
+/**
+ * 步骤 4：删除意图判定。删除不可逆，因此即便在工作区内也必须强提醒。
+ *   覆盖两类表达：路径语义（intent='delete'）与命令语义（rm / del / Remove-Item）。
+ */
+function hasIrreversibleIntent(plan: ExecutionPlan): boolean {
+  if (plan.paths.some((p) => p.intent === 'delete')) return true;
+  return plan.commands.some((c) => c.riskFlags.includes('destructive_rm'));
 }
 
 function picomatchLite(pattern: string, str: string): boolean {

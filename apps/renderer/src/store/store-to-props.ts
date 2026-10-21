@@ -138,6 +138,8 @@ export function projectPendingPermission(
     ...(d.command ? { command: d.command } : {}),
     ...(d.findings ? { findings: d.findings } : {}),
     ...(d.requiresReview === true ? { requiresReview: true } : {}),
+    // 步骤 4：提醒强度透传给 UI。modal 才弹模态框；notice 仅在工具卡片打标。
+    ...(d.promptLevel !== undefined ? { promptLevel: d.promptLevel } : {}),
   };
 }
 

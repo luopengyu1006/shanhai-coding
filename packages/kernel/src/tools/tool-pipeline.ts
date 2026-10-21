@@ -4,6 +4,7 @@ import {
   canonicalStringify,
   type PermissionDecision,
   type PermissionDetail,
+  type PermissionPromptLevel,
   type SnapshotPort,
   type Tool,
   type ToolCallRecord,
@@ -27,7 +28,7 @@ export interface AuthorizeAdapter {
     req: AuthorizeRequest,
   ): Promise<
     | { allowed: true }
-    | { allowed: 'ask'; request: PermissionDetail }
+    | { allowed: 'ask'; request: PermissionDetail; promptLevel?: PermissionPromptLevel }
     | { allowed: false; reason: string }
   >;
 }
@@ -145,6 +146,11 @@ export class ToolPipeline {
       tier: input.tool.manifest.permission,
       argsSummary: summarizeArgs(input.args),
       args: input.args as Record<string, unknown>,
+      // 步骤 1：把工具自述的副作用透传给 Guard，作为权限判定的事实来源。
+      //   缺失时 Guard 回退到 args 键名推断（MCP / plugin 兼容）。
+      ...(input.tool.manifest.effects !== undefined
+        ? { effects: input.tool.manifest.effects }
+        : {}),
     };
 
     const denied = await this.checkPermission(input, detail, start);
@@ -209,6 +215,16 @@ export class ToolPipeline {
       return this.fail(input, 'E_PERMISSION_DENIED', authResult.reason, start, 'denied');
     }
     if (authResult.allowed === 'ask') {
+      // 步骤 4：弱提醒（notice）不阻塞流程，直接放行。
+      //
+      //   前提（Guard 已保证）：工作区内 + 无任何敏感 findings + 无删除意图。
+      //   因此这类操作全部落在工作区内，且下方 capturePreSnapshot 会在执行前
+      //   建立可回退点（shadow git / 文件备份），失败即 fail-closed 拒绝执行。
+      //   也就是说：弱提醒 = 「可回滚的常规写入」，风险由回退点兜底，
+      //   不必为它反复打断用户。强提醒（modal）仍走 requestPermissionDecision。
+      if (authResult.promptLevel === 'notice') {
+        return null;
+      }
       if (!this.opts.requestPermissionDecision) {
         return this.fail(
           input,

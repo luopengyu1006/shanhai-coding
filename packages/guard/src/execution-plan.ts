@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, resolve as resolvePath } from 'node:path';
-import type { CommandRiskFlag, PermissionTier } from '@shanhai/contracts';
+import type { CommandRiskFlag, PermissionTier, ToolEffect } from '@shanhai/contracts';
 import { analyzeCommand, tokenize } from './command-analyzer.ts';
 import { normalizePath } from './paths.ts';
 import type { WorkspaceBinder } from './workspace.ts';
@@ -40,6 +40,12 @@ export interface BuildPlanInput {
   args: Record<string, unknown> | undefined;
   binder: WorkspaceBinder;
   defaultCwd?: string;
+  /**
+   * 工具自述的副作用（ToolManifest.effects）。给出时按声明构建计划，
+   *   不再从 args 猜路径——这是「生成 / 读取 skill」等目标路径在执行期才算出
+   *   的工具能被正确判定的唯一途径。
+   */
+  effects?: readonly ToolEffect[];
 }
 
 const READ_PATH_KEYS = [
@@ -82,6 +88,36 @@ const FILE_COMMANDS = new Set([
   'xxd',
 ]);
 
+/**
+ * PowerShell 文件操作 cmdlet（步骤 3/4）。
+ *   这些 cmdlet 的参数是「裸文件名」而非显式路径（Remove-Item a.txt），
+ *   不登记的话 a.txt 不会被识别成路径，也就无法判定删除意图。
+ */
+const POWERSHELL_FILE_COMMANDS = new Set([
+  'remove-item',
+  'set-content',
+  'add-content',
+  'out-file',
+  'copy-item',
+  'move-item',
+  'new-item',
+  'rename-item',
+  'get-content',
+  'get-childitem',
+  'select-string',
+  'test-path',
+  'join-path',
+  'resolve-path',
+  'split-path',
+  // Windows cmd 的文件删除 / 复制，参数同样是裸文件名
+  'del',
+  'erase',
+  'copy',
+  'xcopy',
+  'robocopy',
+  'type',
+]);
+
 const STRICT_READONLY = new Set([
   'ls',
   'll',
@@ -118,11 +154,64 @@ const STRICT_READONLY = new Set([
   'npm',
   'pnpm',
   'npx',
+  'yarn',
+  'bun',
   'node',
   'python',
   'python3',
   'py',
 ]);
+
+/**
+ * PowerShell 只读 cmdlet（步骤 3）。
+ *   Windows 上模型大量使用 Get-ChildItem / Select-String 这类写法，
+ *   过去因可执行名不在白名单而全部弹窗。
+ *   只放行「读」语义前缀：Get-/Select-/Test-/Measure-/Show-；
+ *   写 cmdlet（Set-/New-/Remove-/Add-/Out-File/Start-Process…）不在此列。
+ */
+const POWERSHELL_READONLY_PREFIXES = ['get-', 'select-', 'test-', 'measure-', 'show-'];
+const POWERSHELL_READONLY_EXACT = new Set([
+  'compare-object',
+  'resolve-path',
+  'split-path',
+  'join-path',
+  'write-host',
+  'write-output',
+  'read-host',
+  'out-host',
+]);
+
+/**
+ * 包管理器只读脚本（步骤 3）。
+ *   `pnpm test` / `pnpm vitest run` / `pnpm --filter X test` / `pnpm run lint`
+ *   语义相同，过去只有裸 `pnpm test` 命中白名单。
+ */
+const PACKAGE_MANAGER_READONLY_SCRIPTS = new Set([
+  'test',
+  'tests',
+  'lint',
+  'typecheck',
+  'type-check',
+  'check-types',
+  'build',
+  'verify',
+  'check',
+  'list',
+  'ls',
+  'why',
+  'outdated',
+  'vitest',
+  'jest',
+  'tsc',
+  'biome',
+  'eslint',
+]);
+
+/** 包管理器「放行即安全」的顶层子命令（与其后参数无关） */
+const PACKAGE_MANAGER_READONLY_SUBCOMMANDS = new Set(['why', 'list', 'ls', 'outdated', 'licenses']);
+
+/** 支持同一套只读脚本判定的包管理器 */
+const PACKAGE_MANAGERS = new Set(['npm', 'pnpm', 'yarn', 'bun']);
 
 const WRITE_COMMANDS = new Set([
   'rm',
@@ -136,6 +225,23 @@ const WRITE_COMMANDS = new Set([
   'tee',
   'truncate',
   'shred',
+]);
+
+/**
+ * 删除类可执行体：参数语义是 delete（不可逆）。
+ *   与 WRITE_COMMANDS 分开，因为删除需要「强提醒」而写入只需「弱提醒」（步骤 4）。
+ */
+const DELETE_COMMANDS = new Set(['rm', 'rmdir', 'del', 'erase', 'unlink', 'shred', 'remove-item']);
+
+/** PowerShell 写入类 cmdlet：参数语义是 write */
+const POWERSHELL_WRITE_COMMANDS = new Set([
+  'set-content',
+  'add-content',
+  'out-file',
+  'copy-item',
+  'move-item',
+  'new-item',
+  'rename-item',
 ]);
 
 const CRITICAL_RISK: ReadonlySet<CommandRiskFlag> = new Set<CommandRiskFlag>([
@@ -153,6 +259,13 @@ export function buildExecutionPlan(input: BuildPlanInput): ExecutionPlan {
   const { toolName, tier, args, binder } = input;
   const base = input.defaultCwd ?? binder.root;
 
+  // 步骤 1：工具自述了副作用 → 以声明为事实来源，不再猜 args 键名。
+  //   但带 shell 命令的工具（run_command / terminal_*）仍走命令语义解析：
+  //   它的副作用写在命令文本里，effects 只能覆盖路径部分。
+  if (input.effects !== undefined && !carriesShellCommand(toolName, args)) {
+    return planFromEffects(toolName, tier, input.effects, args, binder, base);
+  }
+
   if (toolName === 'apply_patch') return planApplyPatch(toolName, tier, args, binder, base);
   if (toolName.startsWith('git_')) return planGit(toolName, tier, args, binder, base);
   if (toolName === 'project_verify') return planProjectVerify(toolName, tier, args, binder, base);
@@ -164,6 +277,69 @@ export function buildExecutionPlan(input: BuildPlanInput): ExecutionPlan {
     return planShell(toolName, tier, args, binder, base);
   }
   return planGeneric(toolName, tier, args, binder, base);
+}
+
+function carriesShellCommand(toolName: string, args: Record<string, unknown> | undefined): boolean {
+  if (toolName === 'run_command' || toolName === 'terminal_exec' || toolName === 'terminal_send') {
+    return true;
+  }
+  return typeof args?.['command'] === 'string' && args['command'].trim() !== '';
+}
+
+/**
+ * 按 ToolManifest.effects 构建计划（步骤 1）。
+ *
+ * 相对 planGeneric 的关键改进：
+ *   - 目标路径由工具声明（含 $home / $workspace 语义），因此「执行期才算出路径」
+ *     的工具（create_skill）也能被准确判定，既不误报也不漏报；
+ *   - in_process 副作用（todo_write / memory_*）不产生路径，
+ *     语义从 unknown 变为已知，不再触发惩罚性升格（步骤 2）。
+ */
+function planFromEffects(
+  toolName: string,
+  tier: PermissionTier,
+  effects: readonly ToolEffect[],
+  args: Record<string, unknown> | undefined,
+  binder: WorkspaceBinder,
+  base: string,
+): ExecutionPlan {
+  const paths: PlannedPath[] = [];
+  for (const effect of effects) {
+    if (!effectApplies(effect, args)) continue;
+    if (effect.kind === 'in_process') continue;
+    const absolute = resolveEffectPath(effect.path, binder, base);
+    paths.push({
+      raw: effect.path,
+      absolute,
+      intent: effect.kind,
+      source: `effects:${effect.kind}:${effect.scope}`,
+    });
+  }
+  // 声明了 effects 就意味着语义已知：即使本次全部条件不命中 / 全是 in_process，
+  // 也不算未知——工具作者已经说清了它会做什么。
+  return finishPlan({ toolName, tier, paths, commands: [], unknownSemantics: false });
+}
+
+/** effects.when 条件判定：缺省恒真；多个条件之间是「或」，equals:null 表示参数缺省 */
+function effectApplies(effect: ToolEffect, args: Record<string, unknown> | undefined): boolean {
+  if (effect.when === undefined || effect.when.length === 0) return true;
+  return effect.when.some((cond) => {
+    const actual = args?.[cond.key];
+    if (cond.equals === null) return actual === undefined || actual === null;
+    return actual === cond.equals;
+  });
+}
+
+/** 求值 effects 里的路径占位符：$home / $workspace / 普通路径 */
+function resolveEffectPath(raw: string, binder: WorkspaceBinder, base: string): string {
+  if (raw === '$home' || raw.startsWith('$home/') || raw.startsWith('$home\\')) {
+    return resolvePath(homedir(), raw.slice('$home'.length).replace(/^[\\/]+/, ''));
+  }
+  if (raw === '$workspace' || raw.startsWith('$workspace/') || raw.startsWith('$workspace\\')) {
+    return resolvePath(binder.root, raw.slice('$workspace'.length).replace(/^[\\/]+/, ''));
+  }
+  const expanded = expandHome(raw);
+  return isAbsolute(expanded) ? resolvePath(expanded) : resolvePath(base, expanded);
 }
 
 function planGeneric(
@@ -181,6 +357,9 @@ function planGeneric(
       paths.push(plannedPath(raw, base, intent, key, binder));
     }
   }
+  // 步骤 2：解析不出路径 ≠ 更危险。unknownSemantics 只描述「语义未知」这一事实，
+  //   真正的保守处理由 computeEffectiveTier 按 manifest tier 分级决定，
+  //   不在这里直接把 write 工具抬到 execute。
   const unknownSemantics = tier !== 'read' && paths.length === 0;
   return finishPlan({ toolName, tier, paths, commands: [], unknownSemantics });
 }
@@ -365,7 +544,10 @@ function buildCommand(
   const analysis = analyzeCommand(raw, cwd);
   const argv = leadingArgv(words);
   const executable = argv[0] ?? null;
-  const fileCommand = FILE_COMMANDS.has(executable ?? '') || opts.fileCommand;
+  const fileCommand =
+    FILE_COMMANDS.has(executable ?? '') ||
+    (executable !== null && POWERSHELL_FILE_COMMANDS.has(executable.toLowerCase())) ||
+    opts.fileCommand;
   const paths: PlannedPath[] = [];
   const source = 'command';
   let execSeen = false;
@@ -392,8 +574,22 @@ function buildCommand(
     paths.push(plannedPath(word.value, cwd, 'read', source, binder));
   }
 
-  if (executable !== null && WRITE_COMMANDS.has(executable)) {
+  // rm / del 等删除类命令不走 markWritePaths —— 它们的目标语义是 delete，
+  //   交给下面的 DELETE_COMMANDS 分支标记（步骤 4）。
+  if (
+    executable !== null &&
+    WRITE_COMMANDS.has(stripWindowsExeSuffix(executable)) &&
+    !DELETE_COMMANDS.has(stripWindowsExeSuffix(executable).toLowerCase())
+  ) {
     markWritePaths(paths, executable);
+  }
+  if (
+    executable !== null &&
+    POWERSHELL_WRITE_COMMANDS.has(stripWindowsExeSuffix(executable).toLowerCase())
+  ) {
+    for (const p of paths) {
+      if (p.intent === 'read') p.intent = 'write';
+    }
   }
   const argvWords = words.filter((w) => w.kind === 'word').map((w) => w.value);
   if (executable === 'sed' && argvWords.some((a) => a === '-i' || a.startsWith('--in-place'))) {
@@ -402,7 +598,18 @@ function buildCommand(
   if (executable === 'find' && argvWords.includes('-delete')) {
     markWritePaths(paths, executable);
   }
-  if (executable === 'git' && !isReadonlyGit(words, analysis.riskFactors)) {
+  // 步骤 4：删除类命令的路径语义标为 delete（不可逆），
+  //   让「工作区内删除」也走强提醒，而不是与普通写入一样降级为 notice。
+  if (executable !== null && DELETE_COMMANDS.has(stripWindowsExeSuffix(executable).toLowerCase())) {
+    for (const p of paths) {
+      if (p.intent === 'read') p.intent = 'delete';
+    }
+  }
+  if (
+    executable !== null &&
+    stripWindowsExeSuffix(executable).toLowerCase() === 'git' &&
+    !isReadonlyGit(words, analysis.riskFactors)
+  ) {
     paths.push(plannedPath(cwd, cwd, 'write', 'git', binder));
   }
 
@@ -436,44 +643,162 @@ function isReadonlyCommand(
   paths: readonly PlannedPath[],
 ): boolean {
   if (executable === null) return false;
+  // 写路径 / 危险标记是硬否决：先于任何白名单判定，
+  //   保证 `pnpm run build` 之类即使命中脚本名也不会因写产物被放行。
   if (paths.some((p) => p.intent !== 'read')) return false;
   if (flags.some((f) => CRITICAL_RISK.has(f))) return false;
-  if (!STRICT_READONLY.has(executable)) return false;
 
+  // args 含可执行名本身（args[0] === executable），子命令从 args[1] 起。
   const args = words.filter((w) => w.kind === 'word').map((w) => w.value);
+  const sub = args.slice(1);
+
+  // 步骤 3：PowerShell 只读 cmdlet（Get-/Select-/Test-…）
+  if (isPowerShellReadonly(executable)) return true;
+
+  // Windows 上常写成 where.exe / git.exe / pnpm.cmd
+  if (!STRICT_READONLY.has(stripWindowsExeSuffix(executable))) return false;
+
   if (
     executable === 'find' &&
-    args.some((a) => ['-delete', '-exec', '-execdir', '-ok'].includes(a))
+    sub.some((a) => ['-delete', '-exec', '-execdir', '-ok'].includes(a))
   ) {
     return false;
   }
-  if (executable === 'sed' && args.some((a) => a === '-i' || a.startsWith('-i'))) return false;
+  if (executable === 'sed' && sub.some((a) => a === '-i' || a.startsWith('-i'))) return false;
   if (
     executable === 'node' ||
     executable === 'python' ||
     executable === 'python3' ||
     executable === 'py'
   ) {
-    if (args.length === 1) return true;
-    return args.some((a) => a === '--version' || a === '-v' || a === '-V');
+    if (sub.length === 0) return true;
+    return sub.some((a) => a === '--version' || a === '-v' || a === '-V');
   }
   if (executable === 'tsc') {
-    return args.includes('--noEmit') || args.includes('-v') || args.includes('--version');
+    return sub.includes('--noEmit') || sub.includes('-v') || sub.includes('--version');
   }
-  if (executable === 'npm' || executable === 'pnpm') {
-    const sub = args[1] ?? '';
-    if (['list', 'ls', 'why', '--version', '-v'].includes(sub)) return true;
-    if (sub === 'test') return true;
-    if (sub === 'run') {
-      return ['test', 'lint', 'typecheck', 'build'].includes(args[2] ?? '');
-    }
-    return false;
+  if (PACKAGE_MANAGERS.has(stripWindowsExeSuffix(executable))) {
+    return isReadonlyPackageManager(sub);
   }
-  if (executable === 'npx') {
-    return args[1] === 'tsc' && args.includes('--noEmit');
+  if (executable === 'npx') return isReadonlyNpx(sub);
+  if (stripWindowsExeSuffix(executable).toLowerCase() === 'git') {
+    return isReadonlyGit(words, flags);
   }
-  if (executable === 'git') return isReadonlyGit(words, flags);
   return true;
+}
+
+/** 去掉 Windows 可执行文件后缀：where.exe → where，pnpm.cmd → pnpm */
+function stripWindowsExeSuffix(name: string): string {
+  return name.replace(/\.(?:exe|cmd|bat|ps1)$/i, '');
+}
+
+/** 步骤 3：PowerShell 只读 cmdlet 判定（Windows 上 Get-ChildItem / Select-String 等） */
+function isPowerShellReadonly(executable: string): boolean {
+  const name = executable.toLowerCase();
+  if (POWERSHELL_READONLY_EXACT.has(name)) return true;
+  return POWERSHELL_READONLY_PREFIXES.some((prefix) => name.startsWith(prefix));
+}
+
+/**
+ * 步骤 3：包管理器只读判定。
+ *
+ * 覆盖此前缺口（同一语义、写法不同却被弹窗）：
+ *   pnpm test / pnpm vitest run / pnpm --filter X test / pnpm -F X run lint
+ *   npm run typecheck / pnpm exec vitest run / yarn test / bun test
+ * 仍不放行（真写入或不可静态审查）：install / add / remove / publish / dlx / create。
+ */
+function isReadonlyPackageManager(args: readonly string[]): boolean {
+  const meaningful = stripPackageManagerGlobals(args);
+  const sub = meaningful[0] ?? '';
+
+  if (PACKAGE_MANAGER_READONLY_SUBCOMMANDS.has(sub)) return true;
+  if (['--version', '-v'].includes(sub)) return true;
+
+  // pnpm exec <cmd> / npm exec <cmd>：透传给 exec 的命令按其自身规则判定
+  if (sub === 'exec') return isReadonlyForwardedTool(meaningful.slice(1));
+
+  // `run <script>`：pnpm/npm 可省略 run
+  const script = sub === 'run' ? (meaningful[1] ?? '') : sub;
+  if (PACKAGE_MANAGER_READONLY_SCRIPTS.has(script)) {
+    // 放行前再否决一次显式写入意图（如 `pnpm test -- --write`）
+    return !args.some((a) => WRITE_INTENT_FLAGS.has(a));
+  }
+  return false;
+}
+
+/**
+ * 去掉包管理器全局开关，让子命令落到 args[0]。
+ *   需连带跳过「带值的开关」（--filter X / -C dir），否则 @scope/pkg 会被当成子命令。
+ */
+function stripPackageManagerGlobals(args: readonly string[]): string[] {
+  const out: string[] = [];
+  let skipNext = false;
+  for (const arg of args) {
+    if (skipNext) {
+      skipNext = false;
+      continue;
+    }
+    if (PACKAGE_MANAGER_VALUE_FLAGS.has(arg)) {
+      skipNext = true;
+      continue;
+    }
+    if (PACKAGE_MANAGER_GLOBAL_FLAGS.has(arg)) continue;
+    out.push(arg);
+  }
+  return out;
+}
+
+/** pnpm exec / npm exec 之后的透传命令 */
+function isReadonlyForwardedTool(rest: readonly string[]): boolean {
+  const name = rest[0] ?? '';
+  if (name === '') return false;
+  if (name === 'tsc') return rest.includes('--noEmit');
+  if (['vitest', 'jest'].includes(name)) return !rest.some((a) => WRITE_INTENT_FLAGS.has(a));
+  if (['biome', 'eslint', 'prettier', 'oxlint'].includes(name)) {
+    return !rest.some((a) => WRITE_INTENT_FLAGS.has(a));
+  }
+  if (name === 'prettier' && rest.includes('--write')) return false;
+  return false;
+}
+
+/** pnpm/npm 全局开关：出现在子命令前不改变语义（--filter X / -F X / -C dir） */
+const PACKAGE_MANAGER_GLOBAL_FLAGS = new Set([
+  '--workspace-root',
+  '-w',
+  '--silent',
+  '--reporter',
+  '--no-frozen-lockfile',
+  '--frozen-lockfile',
+]);
+
+/** 带值的全局开关：需连带跳过其取值，否则取值会被误当成子命令 */
+const PACKAGE_MANAGER_VALUE_FLAGS = new Set([
+  '--filter',
+  '-F',
+  '--filter-prod',
+  '--dir',
+  '-C',
+  '--loglevel',
+]);
+
+/** 显式写入意图标记：命中即否决只读放行 */
+const WRITE_INTENT_FLAGS = new Set([
+  '--write',
+  '-w',
+  '--fix',
+  '--force',
+  '--publish',
+  '--output',
+  '-o',
+  '--out',
+  '--out-dir',
+]);
+
+/** npx / npx <cmd>：只放行静态可审查的只读调用 */
+function isReadonlyNpx(args: readonly string[]): boolean {
+  const flags = new Set(['--no-install', '--no', '--yes', '-y']);
+  const meaningful = args.filter((a) => !flags.has(a));
+  return isReadonlyForwardedTool(meaningful);
 }
 
 function isReadonlyGit(
@@ -625,7 +950,12 @@ function computeEffectiveTier(input: {
     if (allReadonly && !input.unknownSemantics) return 'read';
     return 'execute';
   }
-  if (input.unknownSemantics) return input.tier === 'network' ? 'network' : 'execute';
+  // 步骤 2（核心）：语义未知不等于更危险。
+  //   过去这里对任何 unknownSemantics 的非 read 工具一律返回 execute，
+  //   导致 manifest.permission='write' 却解析不出路径的工具（create_skill /
+  //   memory_* / terminal_send）被惩罚性抬到 execute → 每次都弹窗。
+  //   现在按 manifest 声明的 tier 原样回落：工具作者声明 write 就是 write，
+  //   Guard 不擅自升级；真正危险的判定交给 findings / riskFlags，不靠「看不懂」。
   return input.tier;
 }
 

@@ -139,6 +139,96 @@ describe('Guard.authorize decision table', () => {
   });
 });
 
+describe('步骤 1/2：effects 声明与语义回落消除误报', () => {
+  const ws = '/home/u/workspace';
+
+  function withEffects(
+    tool: string,
+    tier: PermissionTier,
+    args: unknown,
+    effects: NonNullable<PermissionDetail['effects']>,
+  ) {
+    return { detail: { ...detail(tool, tier, args), effects } };
+  }
+
+  it('声明 effects 且副作用在工作区内 → 直接放行（declared_effects_safe）', async () => {
+    const g = new Guard({ workspaceRoot: ws });
+    const out = await g.authorize(
+      withEffects('create_skill', 'write', { name: 'a' }, [
+        { kind: 'write', scope: 'workspace', path: '$workspace/.dsh/skills' },
+      ]),
+    );
+    expect(out.allowed).toBe(true);
+    if (out.allowed === true) expect(out.via).toBe('declared_effects_safe');
+  });
+
+  it('声明 effects 但写到 $home → 越界强提醒（不再静默漏报）', async () => {
+    const g = new Guard({ workspaceRoot: ws });
+    const out = await g.authorize(
+      withEffects('create_skill', 'write', { scope: 'user' }, [
+        {
+          kind: 'write',
+          scope: 'home',
+          path: '$home/.dsh/skills',
+          when: [{ key: 'scope', equals: 'user' }],
+        },
+      ]),
+    );
+    expect(out.allowed).toBe('ask');
+    if (out.allowed === 'ask') {
+      expect(out.requiresReview).toBe(true);
+      expect(out.promptLevel).toBe('modal');
+    }
+  });
+
+  it('in_process 工具（memory_write）不再因解析不出路径而弹窗', async () => {
+    const g = new Guard({ workspaceRoot: ws });
+    const out = await g.authorize(
+      withEffects('memory_write', 'write', { text: 'x' }, [
+        { kind: 'in_process', scope: 'workspace' },
+      ]),
+    );
+    expect(out.allowed).toBe(true);
+  });
+});
+
+describe('步骤 4：提醒分级', () => {
+  const ws = '/home/u/workspace';
+
+  it('工作区内常规 execute → 弱提醒 notice', async () => {
+    const g = new Guard({ workspaceRoot: ws });
+    const out = await g.authorize(req('run_command', 'execute', { command: 'pnpm add left-pad' }));
+    expect(out.allowed).toBe('ask');
+    if (out.allowed === 'ask') expect(out.promptLevel).toBe('notice');
+  });
+
+  it('工作区内删除 → 强提醒 modal（不可逆）', async () => {
+    const g = new Guard({ workspaceRoot: ws });
+    const out = await g.authorize(
+      req('run_command', 'execute', { command: 'Remove-Item out.txt' }),
+    );
+    expect(out.allowed).toBe('ask');
+    if (out.allowed === 'ask') expect(out.promptLevel).toBe('modal');
+  });
+
+  it('越界写入 → 强提醒 modal', async () => {
+    const g = new Guard({ workspaceRoot: ws });
+    const out = await g.authorize(req('write_file', 'write', { path: '/etc/passwd' }));
+    expect(out.allowed).toBe('ask');
+    if (out.allowed === 'ask') expect(out.promptLevel).toBe('modal');
+  });
+
+  it('critical 敏感项 → 强提醒 modal 且不可记住', async () => {
+    const g = new Guard({ workspaceRoot: ws });
+    const out = await g.authorize(req('run_command', 'execute', { command: 'sudo rm -rf /' }));
+    expect(out.allowed).toBe('ask');
+    if (out.allowed === 'ask') {
+      expect(out.promptLevel).toBe('modal');
+      expect(out.requiresReview).toBe(true);
+    }
+  });
+});
+
 describe('normalizePath', () => {
   it('POSIX: keeps slashes', () => {
     expect(normalizePath('/a/b/c')).toBe('/a/b/c');

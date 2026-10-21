@@ -173,6 +173,95 @@ describe('ToolPipeline', () => {
     expect(r.status).toBe('ok');
   });
 
+  it('步骤 4：promptLevel=notice 直接放行，不调用 requestPermissionDecision', async () => {
+    let asked = false;
+    const p = new ToolPipeline({
+      authorize: {
+        async authorize() {
+          return {
+            allowed: 'ask',
+            request: {
+              tool: 'run_command',
+              toolName: 'run_command',
+              tier: 'execute',
+              args: {},
+            },
+            promptLevel: 'notice' as const,
+          };
+        },
+      },
+      snapshot: makeNoopSnapshot(),
+      async requestPermissionDecision() {
+        asked = true;
+        return { effect: 'allow', scope: 'once', remembered: false };
+      },
+    });
+    const ac = new AbortController();
+    const r = await p.run({
+      tool: buildTool('run_command', 'execute', async () => ({ ok: true as const, value: 'x' })),
+      args: { command: 'pnpm add left-pad' },
+      ctx: ctx(ac.signal),
+    });
+    expect(r.status).toBe('ok');
+    expect(asked).toBe(false);
+  });
+
+  it('步骤 4：promptLevel=modal 仍走人工决策', async () => {
+    let asked = false;
+    const p = new ToolPipeline({
+      authorize: {
+        async authorize() {
+          return {
+            allowed: 'ask',
+            request: {
+              tool: 'run_command',
+              toolName: 'run_command',
+              tier: 'execute',
+              args: {},
+            },
+            promptLevel: 'modal' as const,
+          };
+        },
+      },
+      snapshot: makeNoopSnapshot(),
+      async requestPermissionDecision() {
+        asked = true;
+        return { effect: 'allow', scope: 'once', remembered: false };
+      },
+    });
+    const ac = new AbortController();
+    const r = await p.run({
+      tool: buildTool('run_command', 'execute', async () => ({ ok: true as const, value: 'x' })),
+      args: { command: 'sudo rm -rf /' },
+      ctx: ctx(ac.signal),
+    });
+    expect(r.status).toBe('ok');
+    expect(asked).toBe(true);
+  });
+
+  it('步骤 1：manifest.effects 透传给 authorize', async () => {
+    const effects = [{ kind: 'in_process' as const, scope: 'workspace' as const }];
+    let seen: unknown;
+    const p = new ToolPipeline({
+      authorize: {
+        async authorize(req) {
+          seen = req.detail.effects;
+          return { allowed: true };
+        },
+      },
+      snapshot: makeNoopSnapshot(),
+    });
+    const ac = new AbortController();
+    const tool = buildTool('memory_write', 'write', async () => ({
+      ok: true as const,
+      value: 'x',
+    }));
+    tool.manifest.effects = effects;
+    const r = await p.run({ tool, args: { text: 'x' }, ctx: ctx(ac.signal) });
+    expect(r.status).toBe('ok');
+    expect(seen).toEqual(effects);
+  });
+
   it('remembers allow_session decisions through rememberPermission', async () => {
     const remembered: Array<{ tool: string; scope: string }> = [];
     const p = new ToolPipeline({

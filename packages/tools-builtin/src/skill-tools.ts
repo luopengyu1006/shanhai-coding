@@ -90,6 +90,11 @@ export const skillTool: Tool<SkillToolInput, SkillToolOutput> = {
     ].join('；'),
     whenNotToUse: '没有匹配 skill 时不要为了“看看”而调用；普通文件操作直接用 fs 工具',
     permission: 'read',
+    // 步骤 1：本工具不直接读写文件，而是委托 ctx.services.skills（已装配的
+    //   skills loader）完成。声明 in_process 让 Guard 明确「语义已知且只读」，
+    //   「读取 skill」因此永不弹窗——读操作不需要用户授权。
+    //   注意不能声明成 read $home/.dsh/skills：那会命中越界判定反而弹窗。
+    effects: [{ kind: 'in_process', scope: 'workspace' }],
     stages: ['explore', 'plan', 'implement', 'verify', 'review', 'cleanup'],
     tags: ['skill'],
     concurrencySafe: true,

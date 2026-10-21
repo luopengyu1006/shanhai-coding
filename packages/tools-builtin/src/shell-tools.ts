@@ -162,6 +162,9 @@ export const runCommandTool: Tool<RunCommandInput, RunCommandOutput> = {
     whenNotToUse:
       'Persistent interactive sessions (REPL, dev server) → use terminal_create; multi-step or structured verification → use project_verify / test_analyze; read-only file content → use read_file / grep',
     permission: 'execute',
+    // 步骤 1：shell 命令的副作用写在命令文本里，由 Guard 的命令语义解析器
+    //   （execution-plan.planShell）处理，effects 只补充 cwd 这一项。
+    effects: [{ kind: 'read', scope: 'workspace', path: '$workspace' }],
     stages: ['implement', 'verify'],
     tags: ['shell'],
     concurrencySafe: false,
@@ -478,6 +481,8 @@ export const todoWriteTool: Tool<TodoWriteInput, TodoWriteOutput> = {
     whenToUse: '需要追踪子任务进度时',
     whenNotToUse: '临时草稿用 scratchpad_write',
     permission: 'read',
+    // 步骤 1：走 WorkingMemoryService（内存），不触碰工作区文件
+    effects: [{ kind: 'in_process', scope: 'workspace' }],
     stages: ['explore', 'implement', 'verify', 'cleanup'],
     tags: ['todo'],
     concurrencySafe: false,
@@ -802,6 +807,8 @@ export const scratchpadWriteTool: Tool<ScratchpadWriteInput, ScratchpadWriteOutp
     whenToUse: '需要记录临时结论/假设时',
     whenNotToUse: '结构化任务追踪用 todo_write',
     permission: 'read',
+    // 步骤 1：走 WorkingMemoryService（内存），不触碰工作区文件
+    effects: [{ kind: 'in_process', scope: 'workspace' }],
     stages: ['explore', 'implement', 'verify', 'cleanup'],
     tags: ['memory'],
     concurrencySafe: false,
