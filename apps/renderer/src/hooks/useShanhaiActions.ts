@@ -25,6 +25,7 @@ import type {
   HumanInputPending,
   IsoTimestamp,
   RunId,
+  SendMode,
   SessionId,
   TurnCheckpointView,
 } from '@shanhai/contracts';
@@ -36,7 +37,13 @@ import type { SessionListItem, StoreMessage } from '../store/session-store.ts';
 import { useSessionStoreHandle } from '../store/use-session-store.tsx';
 
 export interface ShanhaiActions {
-  onSend(text: string): void;
+  /**
+   * 发送一条用户消息。
+   *   mode='auto'（默认）：空闲直接发；运行中主进程自动入队
+   *   mode='queue'：强制排队
+   *   mode='steer'：运行中插话（注入当前 run 的下一次 LLM 调用）；空闲时退化为普通发送
+   */
+  onSend(text: string, mode?: SendMode): void;
   onInterrupt(): void;
   /** P1：取消一条排队中的消息（当前会话） */
   onCancelPendingInput(pendingId: string): void;
@@ -464,7 +471,7 @@ export function useShanhaiActions(
   }, [api, store, setActive, getCurrentModelId, getWorkspaceRoot]);
 
   const onSend = useCallback(
-    (text: string): void => {
+    (text: string, mode: SendMode = 'auto'): void => {
       const value = text.trim();
       if (!value) return;
       void ensureActiveSession().then((sid) => {
@@ -475,12 +482,14 @@ export function useShanhaiActions(
         }
         // 真 sid 但还没订阅 → 这次送之前补一次 subscribe（幂等：模块级 SUBSCRIBED_SIDS 去重）
         ensureSubscribed(api, sid);
-        // P1：当前会话已有 run 在跑 → 不乐观插入 user 气泡。
-        //   排队中的消息由主进程维护，派发时通过 pending_input.updated(dispatched) 落进消息流；
-        //   否则它会混进 buildHistoryForSend，被当成已发生的对话。
+        // P1/P2：当前会话已有 run 在跑 → 不乐观插入 user 气泡。
+        //   排队 / 插话都由主进程维护，生效时通过 pending_input.updated(dispatched)
+        //   或 steer.applied 落进消息流；否则它会混进 buildHistoryForSend，
+        //   被当成已发生的对话。空闲时（含 steer 退化为普通发送）仍走乐观插入。
         const before = store?.getState();
         const running = (before?.runsBySession[sid] ?? []).some((r) => r.status === 'running');
-        if (!running) appendMessage(sid, makeMessage('user', value));
+        const deferBubble = running && (mode === 'auto' || mode === 'steer');
+        if (!deferBubble) appendMessage(sid, makeMessage('user', value));
         // §C+.7：取首条 user 文本（这里实际上就是 `value`，但走 store 读以防后续扩展），
         //   触发一次「标题生成」—— IPC 成功用回返的标题；失败走 renderer stub fallback。
         const sidState = store?.getState();
@@ -503,14 +512,15 @@ export function useShanhaiActions(
         void api
           .invoke(
             'shanhai.session.send',
-            { sessionId: sid, text: value, history: priorHistory, mode: 'auto' },
+            { sessionId: sid, text: value, history: priorHistory, mode },
             cryptoRandomId(),
           )
           .then((res) => {
             if (res.ok) {
               // 竞态兜底：renderer 认为在跑 → 没插入气泡，但主进程此刻已空闲、直接派发了。
-              const result = (res as { result?: { queued?: boolean } }).result;
-              if (running && result?.queued !== true) {
+              //   steered=true 时由 steer.applied 事件负责落气泡，这里不重复插入。
+              const result = (res as { result?: { queued?: boolean; steered?: boolean } }).result;
+              if (deferBubble && result?.queued !== true && result?.steered !== true) {
                 appendMessage(sid, makeMessage('user', value));
               }
               return;
@@ -538,6 +548,31 @@ export function useShanhaiActions(
                   // eslint-disable-next-line no-console
                   console.warn('[shanhai:onSend] 排队重试失败', e);
                 });
+              return;
+            }
+            // 业务性错误：给出准确原因，而不是笼统的「未接通 LLM」
+            if (errCode === 'E_POOL_LOCK_HELD') {
+              appendMessage(
+                sid,
+                makeMessage(
+                  'system',
+                  `**会话被占用，消息未发出**：${errMsg}\n\n` +
+                    `通常是另一个实例（或还没完全退出的旧进程）仍持有该会话。\n` +
+                    `· 稍等几秒后重新发送\n` +
+                    `· 确认没有其它实例在运行后，重启应用即可清理残留的会话锁`,
+                ),
+              );
+              return;
+            }
+            if (errCode === 'E_POOL_CAPACITY') {
+              appendMessage(
+                sid,
+                makeMessage(
+                  'system',
+                  `**同时运行的会话已达上限，消息未发出**：${errMsg}\n\n` +
+                    `请先等待其它会话完成或中断它们，再重新发送。`,
+                ),
+              );
               return;
             }
             // 显式暴露主进程错误（code + userMessage），不静默降级到 dev mock；
@@ -1320,12 +1355,19 @@ async function loadOnePage(
       if (role === 'user' || role === 'system') {
         const text = extractMessageText(ev);
         if (text.length > 0) {
-          userMessages.push({
+          // P2 steer：message.appended 的 runId 非空 = 运行中插话；
+          //   渲染时据此排到该 run 气泡之前（紧跟触发该 run 的输入）。
+          const p = ev.payload as { runId?: string | null } | null;
+          const steerRunId =
+            typeof p?.runId === 'string' && p.runId.length > 0 ? (p.runId as RunId) : undefined;
+          const msg: StoreMessage = {
             id: `${role}-hist-${ev.seq}-${sid}`,
             role,
             text,
             timestamp: ev.at,
-          });
+          };
+          if (steerRunId !== undefined) msg.steerRunId = steerRunId;
+          userMessages.push(msg);
         }
       } else if (role === 'user_choice') {
         // §human-input §cross-restart-recovery：user_choice message 不进 runsBySession

@@ -253,7 +253,8 @@ describe('Renderer UI components', () => {
     );
     expect(html).toContain('placeholder="ask"');
     expect(html).toContain('发送');
-    expect(html).toContain('中断');
+    // 中断按钮只在运行中出现（busy=true 由 InputBox.test.tsx 覆盖）
+    expect(html).not.toContain('中断');
   });
 
   it('SessionList highlights active session via data-active', () => {

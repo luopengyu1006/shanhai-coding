@@ -56,6 +56,13 @@ export interface StoreMessage {
   text: string;
   timestamp: string;
   /**
+   * P2 steer：非空 = 这条 user 消息是某个 run 运行期间的「插话」。
+   *   渲染时排到该 run 气泡之前（紧跟触发该 run 的用户输入），
+   *   而不是浮在助手回答下面。运行时由 steer.applied 事件写入，
+   *   历史重放由 message.appended 的 runId 还原。
+   */
+  steerRunId?: RunId;
+  /**
    * §human-input §cross-restart-recovery：role='user_choice' 时填结构化问答
    *   数据 —— renderer UserChoiceBubble 渲染时读 userChoice。
    */
@@ -647,8 +654,12 @@ function reduceEvent(state: SessionState, sessionId: SessionId, ev: AgentEvent):
           ...cur,
           text: text.length > 0 ? text : cur.text,
           streaming: false,
-          // §P2-D-fix：把 ev.at 也回填到 startedAt（stub 创建场景）
-          ...(evAt && cur.startedAt !== evAt ? { startedAt: evAt } : {}),
+          // 注意：这里**不再**用 ev.at 覆盖 startedAt。
+          //   多轮 run（含 steer 插话）里每轮都会发 message.completed，
+          //   覆盖会让 startedAt 漂移到「最后一条 assistant 消息」的时间，
+          //   导致历史重放时本轮 run 气泡排到「插话 user 消息」之后 —— 与运行中
+          //   的渲染顺序（我 → 烛龙 → 我）不一致。
+          //   stub 创建场景已由上面的 ensureRunRecord(..., evAt) 赋初值。
         })),
         lastAction: 'event:message.completed',
       };
@@ -873,6 +884,36 @@ function reduceEvent(state: SessionState, sessionId: SessionId, ev: AgentEvent):
         }
       }
       return next;
+    }
+    // P2：插话已注入当前 run → 作为一条正式 user 气泡落进消息流。
+    //   与 pending_input.updated(dispatched) 同型，但语义是「并进当前 run」。
+    case 'steer.applied': {
+      const list = state.messagesBySession[sessionId] ?? [];
+      const last = list[list.length - 1];
+      const isDuplicate =
+        last?.role === 'user' &&
+        last.text === ev.text &&
+        Math.abs(Date.parse(last.timestamp) - Date.parse(ev.at)) < 5000;
+      if (isDuplicate) {
+        return { ...state, lastAction: 'event:steer.applied(dup)' };
+      }
+      return {
+        ...state,
+        messagesBySession: {
+          ...state.messagesBySession,
+          [sessionId]: [
+            ...list,
+            {
+              id: `user-steer-${ev.runId}-${list.length}`,
+              role: 'user',
+              text: ev.text,
+              timestamp: ev.at,
+              steerRunId: ev.runId,
+            },
+          ],
+        },
+        lastAction: 'event:steer.applied',
+      };
     }
     // §human-input §Bug2：ask_user 工具挂起 → 把请求存进 pendingQuestionsBySession
     //   全量缓存（key=sessionId），projected pendingQuestion 按 activeSessionId

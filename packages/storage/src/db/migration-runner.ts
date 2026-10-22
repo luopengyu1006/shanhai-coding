@@ -13,6 +13,7 @@ import { MIGRATION_011_MEMORY_PACK_SQL } from './migrations/011_memory_pack.ts';
 import { MIGRATION_012_MEMORY_ATTRIBUTION_SQL } from './migrations/012_memory_attribution.ts';
 import { MIGRATION_013_MEMORY_GOVERNANCE_SQL } from './migrations/013_memory_governance.ts';
 import { MIGRATION_014_MEMORY_ROLLBACK_LOCK_SQL } from './migrations/014_memory_rollback_lock.ts';
+import { MIGRATION_015_PENDING_INPUT_SQL } from './migrations/015_pending_input.ts';
 
 export interface Migration {
   version: number;
@@ -100,6 +101,12 @@ export const MIGRATIONS: readonly Migration[] = [
     version: 14,
     description: 'memory_rollback_lock',
     sql: MIGRATION_014_MEMORY_ROLLBACK_LOCK_SQL,
+  },
+  // P2：运行中排队消息持久化（崩溃 / 重启后恢复）
+  {
+    version: 15,
+    description: 'pending_input',
+    sql: MIGRATION_015_PENDING_INPUT_SQL,
   },
 ];
 

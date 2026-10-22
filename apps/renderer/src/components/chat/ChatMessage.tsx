@@ -189,6 +189,8 @@ export interface UserMessageBubbleProps {
   senderRole: 'user' | 'system' | 'assistant';
   text: string;
   timestamp: string;
+  /** P2 steer：运行中插话 —— 加一个轻量「插话」标记，与普通提问区分 */
+  steer?: boolean;
 }
 
 const ROLE_LABEL: Record<'user' | 'system' | 'assistant', string> = {
@@ -201,17 +203,24 @@ export function UserMessageBubble({
   senderRole,
   text,
   timestamp,
+  steer,
 }: UserMessageBubbleProps): ReactNode {
   const roleLabel = ROLE_LABEL[senderRole];
   const time = formatTime(timestamp);
   return (
-    <div className={`message message-${senderRole}`} data-role={senderRole} data-streaming={false}>
+    <div
+      className={`message message-${senderRole}`}
+      data-role={senderRole}
+      data-streaming={false}
+      data-steer={steer === true ? 'true' : undefined}
+    >
       <span className="sender-avatar" aria-hidden="true">
         <span className="sender-avatar-char">{ROLE_AVATAR[senderRole]}</span>
       </span>
       <div className="message-body">
         <div className="message-meta">
           <span className="message-role-label">{roleLabel}</span>
+          {steer === true ? <span className="message-steer-flag">插话</span> : null}
           <span className="message-time">{time}</span>
         </div>
         <div className="message-text-wrap">

@@ -332,7 +332,17 @@ export class SessionHistoryService {
    *
    *   鸭子依赖的 append 形态与 EventStore.append 对齐（见 SessionHistoryEventStoreLike.append）。
    */
-  appendUserMessage(sessionId: SessionId, text: string, at: IsoTimestamp): number {
+  appendUserMessage(
+    sessionId: SessionId,
+    text: string,
+    at: IsoTimestamp,
+    /**
+     * P2 steer：非空 = 这条 user 消息是在该 run 运行期间插入的「插话」。
+     *   普通用户消息传 null/undefined（保持历史数据语义不变）。
+     *   renderer 史重放据此把插话渲染在触发该 run 的用户输入下方。
+     */
+    runId?: RunId | null,
+  ): number {
     if (!text || text.length === 0) return 0;
     const events = this.events as unknown as {
       append?: (
@@ -357,7 +367,7 @@ export class SessionHistoryService {
     const event = {
       type: 'message.appended' as const,
       messageId: message.id,
-      runId: null,
+      runId: runId ?? null,
       message,
       at,
     };

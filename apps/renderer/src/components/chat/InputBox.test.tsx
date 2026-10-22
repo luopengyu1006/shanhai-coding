@@ -75,13 +75,34 @@ describe('components/chat/InputBox', () => {
     expect(idle).toContain('data-busy="false"');
   });
 
-  it('快捷键 hint 含 Enter / Shift+Enter / Esc', () => {
+  it('快捷键说明默认收起为 ? 图标（不常驻占宽）', () => {
     const html = renderToStaticMarkup(
       <InputBox placeholder="x" onSend={() => {}} onInterrupt={() => {}} busy={false} />,
     );
-    expect(html).toContain('<kbd>');
-    expect(html).toContain('Shift+Enter');
-    expect(html).toContain('Esc');
+    // 只保留一个可点击入口
+    expect(html).toContain('input-help-trigger');
+    expect(html).toContain('aria-label="快捷键说明"');
+    expect(html).toContain('aria-expanded="false"');
+    // 默认收起：说明文字与面板都不占布局
+    expect(html).not.toContain('input-help-popover');
+    expect(html).not.toContain('Shift + Enter');
+    expect(html).not.toContain('Esc');
+  });
+
+  it('字符计数平时隐藏（未接近上限）', () => {
+    const html = renderToStaticMarkup(
+      <InputBox placeholder="x" onSend={() => {}} onInterrupt={() => {}} busy={false} />,
+    );
+    expect(html).not.toContain('input-counter');
+  });
+
+  it('中断按钮带 title / aria-label，便于纯图标场景理解', () => {
+    const html = renderToStaticMarkup(
+      <InputBox placeholder="x" onSend={() => {}} onInterrupt={() => {}} busy={true} />,
+    );
+    const stopButton = html.match(/<button[^>]*class="zh-stop"[^>]*>/);
+    expect(stopButton?.[0]).toContain('aria-label="中断当前任务"');
+    expect(stopButton?.[0]).toContain('title="中断当前任务（Esc）"');
   });
 
   it('footerStartSlot 渲染到砚台左下（不传时保持旧布局）', () => {

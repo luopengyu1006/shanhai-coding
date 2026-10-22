@@ -3,6 +3,7 @@ import type {
   CheckpointRollbackView,
   PendingInput,
   RunStatus,
+  SendMode,
   SensitiveFinding,
   TurnCheckpointView,
   UserQuestion,
@@ -158,6 +159,8 @@ export interface AppProps {
       text: string;
       timestamp: string;
       streaming?: boolean;
+      /** P2 steer：该 user 消息是某 run 运行期间的插话（渲染排到该 run 之前） */
+      steerRunId?: string;
       /**
        * §human-input §cross-restart-recovery：role='user_choice' 时填结构化问答
        *   数据。UserChoiceBubble 渲染时读 userChoice.questions / answers。
@@ -223,6 +226,8 @@ export interface AppProps {
     text: string;
     timestamp: string;
     streaming?: boolean;
+    /** P2 steer：该 user 消息是某 run 运行期间的插话（渲染排到该 run 之前） */
+    steerRunId?: string;
     meta?: {
       userChoice?: {
         questions: Array<{
@@ -311,7 +316,7 @@ export interface AppProps {
    *   接入 toast / tip 系统时再覆盖）。
    */
   onWorkspaceLockedHint?(): void;
-  onSend(text: string): void;
+  onSend(text: string, mode?: SendMode): void;
   onInterrupt(): void;
   onDecidePermission(
     decision: 'allow' | 'deny' | 'allow_session' | 'allow_project' | 'allow_global',
@@ -1015,11 +1020,14 @@ function QueuedInputBar(props: {
   items: readonly PendingInput[];
   onCancel?: (pendingId: string) => void;
 }): ReactNode {
+  const hasRestored = props.items.some((x) => x.restored === true);
   return (
     <div className="zh-queued-bar" role="status" aria-live="polite">
       <div className="zh-queued-head">
         <span className="zh-queued-count">排队中 · {props.items.length} 条</span>
-        <span className="zh-queued-hint">当前任务结束后自动发送</span>
+        <span className="zh-queued-hint">
+          {hasRestored ? '重启前未发送，已恢复 · 下一次发送后依次发出' : '当前任务结束后自动发送'}
+        </span>
       </div>
       <ul className="zh-queued-list">
         {props.items.map((item, i) => (
@@ -1028,14 +1036,16 @@ function QueuedInputBar(props: {
             <span className="zh-queued-text" title={item.text}>
               {item.text}
             </span>
+            {item.restored ? <span className="zh-queued-badge">已恢复</span> : null}
             {props.onCancel ? (
               <button
                 type="button"
                 className="zh-queued-cancel"
                 onClick={() => props.onCancel?.(item.id)}
+                title="取消这条排队消息"
                 aria-label={`取消排队消息 ${i + 1}`}
               >
-                取消
+                撤
               </button>
             ) : null}
           </li>
@@ -1315,11 +1325,11 @@ export function App(props: AppProps): ReactNode {
   //   但实际救援是 setActive 完成后立即调 onSend(lastUserText)，不会传信号串，所以
   //   无需排除。
   const wrappedOnSend = useCallback(
-    (text: string): void => {
+    (text: string, mode?: SendMode): void => {
       if (text.length > 0) {
         setLastUserText(text);
       }
-      props.onSend(text);
+      props.onSend(text, mode);
     },
     [props],
   );
@@ -1476,29 +1486,45 @@ function InterleavedConversation(props: {
       w['__zh_last_interleaved_count'] = cur;
     }
   }
-  const userMsgs = (props.messages ?? []).map((m, i) => ({
-    key: `m-${m.id}-${i}`,
-    timestamp: m.timestamp,
-    m,
-  }));
-  const runs = (props.runs[props.activeSessionId ?? ''] ?? []).map((r, i) => ({
+  // P2 steer：插话消息的排序键 = 所属 run 的开始时刻，让它落在
+  //   「触发该 run 的 user 输入」之后、「该 run 气泡」之前；
+  //   否则它会浮在助手回答下面，看起来像一条还没被回答的新提问。
+  const rawRuns = props.runs[props.activeSessionId ?? ''] ?? [];
+  const runStartMs = new Map<string, number>();
+  for (const r of rawRuns) {
+    const ms = Date.parse(r.startedAt);
+    if (Number.isFinite(ms)) runStartMs.set(r.runId, ms);
+  }
+  const toMs = (ts: string): number => {
+    const ms = Date.parse(ts);
+    return Number.isFinite(ms) ? ms : 0;
+  };
+  const userMsgs = (props.messages ?? []).map((m, i) => {
+    const steerStart = m.steerRunId ? runStartMs.get(m.steerRunId) : undefined;
+    return {
+      key: `m-${m.id}-${i}`,
+      ms: steerStart ?? toMs(m.timestamp),
+      m,
+    };
+  });
+  const runs = rawRuns.map((r, i) => ({
     key: `r-${r.runId}-${i}`,
-    timestamp: r.startedAt,
+    ms: toMs(r.startedAt),
     r,
   }));
-  // zip-style merge：按 timestamp 排序交错
+  // zip-style merge：按时间排序交错
   type Item =
     | {
         kind: 'msg';
         key: string;
-        ts: string;
+        ts: number;
         node: ReactNode;
         msg: NonNullable<AppProps['messages']>[number];
       }
     | {
         kind: 'run';
         key: string;
-        ts: string;
+        ts: number;
         node: ReactNode;
         run: NonNullable<AppProps['runsBySession']>[string][number];
       };
@@ -1506,7 +1532,7 @@ function InterleavedConversation(props: {
     ...userMsgs.map<Item>((x) => ({
       kind: 'msg',
       key: x.key,
-      ts: x.timestamp,
+      ts: x.ms,
       msg: x.m,
       // §human-input §cross-restart-recovery：role='user_choice' 走 UserChoiceBubble
       //   渲染（不可交互回显 questions + 用户选中的 labels），其它 role 走
@@ -1527,6 +1553,7 @@ function InterleavedConversation(props: {
             senderRole={x.m.role}
             text={x.m.text}
             timestamp={x.m.timestamp}
+            steer={x.m.steerRunId !== undefined}
           />
         ),
     })),
@@ -1566,15 +1593,16 @@ function InterleavedConversation(props: {
       return {
         kind: 'run',
         key: x.key,
-        ts: x.timestamp,
+        ts: x.ms,
         run: x.r,
         node: <RunBubble key={x.key} {...propsForBubble} />,
       };
     }),
   ];
   items.sort((a, b) => {
-    // §P2-D-fix：同时间戳时 user 排在 assistant 之前（保持对话顺序稳定；与
-    //   buildHistoryForSend 的 LLM 上下文打包规则一致）
+    // 同一时刻：user 排在 assistant 之前（保持对话顺序稳定；与
+    //   buildHistoryForSend 的 LLM 上下文打包规则一致）。
+    //   插话的 ts 取所属 run 的 startedAt，因此会稳定落在该 run 气泡之前。
     if (a.ts === b.ts) {
       const aKind = a.kind;
       const bKind = b.kind;
@@ -1582,7 +1610,7 @@ function InterleavedConversation(props: {
       if (aKind === 'msg') return -1;
       if (bKind === 'msg') return 1;
     }
-    return a.ts < b.ts ? -1 : 1;
+    return a.ts - b.ts;
   });
   return (
     <>

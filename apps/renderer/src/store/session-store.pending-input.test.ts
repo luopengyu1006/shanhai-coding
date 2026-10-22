@@ -117,6 +117,64 @@ describe('session-store — P1 pending_input.updated', () => {
   });
 });
 
+describe('session-store — P2 steer.applied', () => {
+  it('插话生效 → 作为 user 气泡落进消息流，不影响排队列表', () => {
+    const withPending = apply(baseState(), {
+      type: 'event',
+      sessionId: SID,
+      event: {
+        kind: 'pending_input.updated',
+        sessionId: SID,
+        pending: [pending('p1', '还没发')],
+        at: '2026-10-23T00:00:00.000Z',
+      },
+    });
+    const next = apply(withPending, {
+      type: 'event',
+      sessionId: SID,
+      event: {
+        kind: 'steer.applied',
+        runId: 'r1' as never,
+        text: '改用 JWT',
+        at: '2026-10-23T00:00:05.000Z',
+      },
+    });
+    expect(next.messagesBySession[SID]?.map((m) => m.text)).toEqual(['改用 JWT']);
+    expect(next.messagesBySession[SID]?.[0]?.role).toBe('user');
+    // P2：带上所属 runId，渲染时据此排到该 run 气泡之前
+    expect(next.messagesBySession[SID]?.[0]?.steerRunId).toBe('r1');
+    // 插话不是排队消息，队列保持原样
+    expect(next.pendingInputsBySession[SID]?.map((x) => x.text)).toEqual(['还没发']);
+  });
+
+  it('与最近 5s 内同文本 user 消息重复时不再插入', () => {
+    const state: SessionState = {
+      ...baseState(),
+      messagesBySession: {
+        [SID]: [
+          {
+            id: 'user-local',
+            role: 'user',
+            text: '改用 JWT',
+            timestamp: '2026-10-23T00:00:05.000Z',
+          },
+        ],
+      },
+    };
+    const next = apply(state, {
+      type: 'event',
+      sessionId: SID,
+      event: {
+        kind: 'steer.applied',
+        runId: 'r1' as never,
+        text: '改用 JWT',
+        at: '2026-10-23T00:00:06.000Z',
+      },
+    });
+    expect(next.messagesBySession[SID]).toHaveLength(1);
+  });
+});
+
 describe('session-store — P0 per-session running 选择器', () => {
   it('selectActiveSessionRunning 只看当前会话的 run.status', () => {
     const state: SessionState = {

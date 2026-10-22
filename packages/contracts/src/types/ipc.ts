@@ -470,6 +470,8 @@ export interface SessionSendResult {
   messageId: string;
   /** true = 消息已进入该会话的待发送队列（当前 run 结束后自动发送） */
   queued?: boolean;
+  /** true = 消息已作为插话注入当前 run（未起新 run） */
+  steered?: boolean;
   /** queued=true 时本次入队的条目 */
   pending?: PendingInput;
   /** queued=true 时该会话当前的完整队列 */

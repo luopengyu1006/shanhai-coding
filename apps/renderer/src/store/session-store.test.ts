@@ -209,6 +209,38 @@ describe('sessionReducer — Run 聚合 (v1.83 §B)', () => {
     expect(getRecord(next).startedAt).toBe(histAt);
   });
 
+  // 回归：多轮 run（含 steer 插话）里，后续轮次的 message.completed 不能改写
+  //   run.startedAt，否则历史重放会把 run 气泡排到插话 user 消息之后，
+  //   与运行中的渲染顺序（我 → 烛龙 → 我）不一致。
+  it('已有 run.started 时 message.completed 不覆盖 startedAt（steer 重放顺序一致）', () => {
+    const startedAt = '2026-01-01T00:00:00.000Z';
+    const turn2At = '2026-01-01T00:00:20.000Z';
+    let s = sessionReducer(initialSessionState, {
+      type: 'event',
+      sessionId: SID_A,
+      event: { kind: 'run.started', runId: RID_R1, at: startedAt as never },
+    });
+    s = sessionReducer(s, {
+      type: 'event',
+      sessionId: SID_A,
+      event: {
+        kind: 'message.completed',
+        runId: RID_R1,
+        at: turn2At as never,
+        message: {
+          id: 'm2' as never,
+          role: 'assistant',
+          parts: [{ type: 'text', text: '插话后的回答' }],
+          tokens: 0 as never,
+          createdAt: turn2At as never,
+          compactionLevel: 0 as never,
+          meta: {},
+        },
+      },
+    });
+    expect(getRecord(s).startedAt).toBe(startedAt);
+  });
+
   // §P2-D-fix：run.completed 用 ev.at 作 finishedAt
   it('run.completed 用 ev.at 作 finishedAt', () => {
     const startedAt = '2026-01-01T00:00:00.000Z';

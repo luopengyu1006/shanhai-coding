@@ -188,6 +188,17 @@ export type AgentEvent =
       pending: readonly PendingInput[];
       dispatched?: { id: string; text: string };
       at: IsoTimestamp;
+    }
+  | {
+      /**
+       * 插话已生效（P2 steer）：用户消息已注入当前 run 的下一次 LLM 调用。
+       *   renderer 据此把它作为一条正式 user 气泡落进消息流（与 dispatched 同型，
+       *   但语义是「并进当前 run」而不是「起新一轮」）。
+       */
+      kind: 'steer.applied';
+      runId: RunId;
+      text: string;
+      at: IsoTimestamp;
     };
 
 export type AgentEventKind = AgentEvent['kind'];

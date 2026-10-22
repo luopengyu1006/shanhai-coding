@@ -375,6 +375,17 @@ describe('SessionHistoryService — §P2-D-fix appendUserMessage', () => {
     expect(typeof (ev.message as unknown as { id?: string }).id).toBe('string');
     expect((ev.message as unknown as { id: string }).id.length).toBeGreaterThan(0);
   });
+
+  // P2 steer：插话消息要把所属 runId 写进事件，历史重放才能识别并排在原输入下方
+  it('传 runId → 落到 event.runId（插话标记）', () => {
+    const { svc, events } = setup();
+    const at = ISO('2026-10-14T10:00:05.000Z');
+    const runId = 'r-steer-1' as never;
+    svc.appendUserMessage(SID_A, '改用 JWT', at, runId);
+    const ev = events.appendedEvents[0]!.event as { runId: string | null; at: string };
+    expect(ev.runId).toBe(runId);
+    expect(ev.at).toBe(at);
+  });
 });
 
 // §human-input §cross-restart-recovery：appendUserChoice —— resumeHuman 提交答案成功后

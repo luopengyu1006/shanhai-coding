@@ -94,6 +94,7 @@ import {
   MemoryRepository,
   MemorySearchRepository,
   openDb,
+  PendingInputRepository,
   PromptTranscriptRepository,
   runMigrations,
   SessionLockRepository,
@@ -182,6 +183,8 @@ export interface RuntimeHandle {
   humanInput: SQLiteHumanInputBridge;
   // §human-input：SQLite-backed 的 human_input_pending 行 repo，给 IPC 路由直接读。
   humanInputRepo: HumanInputPendingRepository;
+  // P2：运行中排队消息持久化 repo（desktop IPC 队列的落盘适配器）
+  pendingInputRepo: PendingInputRepository;
   // M5-02.1：快照时机调度器（构造完成待 orchestrator 接入）
   snapshotTiming: SnapshotTimingScheduler;
   // 「一键回退到某次输入之前」：轮次回退点服务（文件 + 提示词）
@@ -439,6 +442,22 @@ export interface RuntimeBootstrapOptions {
 // §12.4 / §19 M5-07：session_lock TTL（heartbeat_at 早于 now-TTL 即视为崩溃遗留）
 const SESSION_LOCK_TTL_MS = 30000;
 
+/**
+ * pid 对应进程是否仍存在（用于清理「进程已退出但锁还在」的残留）。
+ *   - process.kill(pid, 0) 只做存在性探测，不投递真实信号
+ *   - EPERM = 进程存在但当前进程无权限 → 视为存活（不能误删别人的锁）
+ *   - 非法 pid（≤0 / 非整数）→ 视为死亡
+ */
+function isProcessAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
+
 export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<RuntimeHandle> {
   let state: RuntimeState = 'init';
   // §19 M3-02 / P1-A / ADR-0058：API embedding 启用前检查用户授权
@@ -464,6 +483,8 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
   const eventStore = new EventStore(db);
   // 方案 A：跨轮完整 prompt transcript（每个 session 最近一次 run 的 LlmMessage[]）
   const promptTranscriptRepo = new PromptTranscriptRepository(db);
+  // P2：运行中排队消息持久化（崩溃 / 重启后恢复）
+  const pendingInputRepo = new PendingInputRepository(db);
   const sessionLockRepo = new SessionLockRepository(db);
   // §19 M5-09 / ADR-0046：构造 SessionHistoryService（鸭子类型依赖 repo / eventStore）
   const historyService = new SessionHistoryService({ repo: sessionRepo, events: eventStore });
@@ -845,6 +866,21 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
     // §human-input §cross-restart-recovery — 写 user_choice message 注入器。
     //   闭包绑 historyService.appendUserChoice（构造在本块前）。
     appendUserChoice: appendUserChoiceForRuntime,
+    // P2 steer：插话消息真正注入 run 时落 EventStore，保证历史回放可见。
+    appendUserMessage: (input) => {
+      try {
+        const at = (opts.now?.() ?? new Date()).toISOString();
+        historyService.appendUserMessage(
+          input.sessionId,
+          input.text,
+          at as import('@shanhai/contracts').IsoTimestamp,
+          // P2 steer：带上 runId，历史重放时可识别「插话」并渲染在原输入下方
+          input.runId,
+        );
+      } catch {
+        // §0.1 hard rule 10：落库失败不阻断 run
+      }
+    },
     // ADR-0085 / P1-4：precondition-gate 注入到 Orchestrator。
     //   - 复用 writeFileReadTracker（已 import）+ loopGuard observation buffer
     //   - 通过 duck-type 注入；Orchestrator 不依赖 precondition-gate 模块本身
@@ -980,6 +1016,14 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
   } catch {
     // §10.4：清理失败不阻塞内核启动
   }
+  // 快速重启 / 崩溃后立刻重开：旧进程心跳还在 30s TTL 内，sweepExpired 打不到，
+  //   于是新进程 acquire 会撞 E_POOL_LOCK_HELD（重启后首次发送即报错）。
+  //   这里再按「持有进程是否存活」清一次；只删已退出进程的锁，不影响并行实例。
+  try {
+    sessionLockRepo.sweepDeadOwners(isProcessAlive);
+  } catch {
+    // 同上：探测失败不阻塞启动
+  }
 
   state = 'ready';
   // §19 M5-08 / ADR-0042 Step 1：RuntimePool 构造（orchestrator + SQLite + sessionLock 就绪后）
@@ -1047,6 +1091,7 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
     // §human-input §cross-restart-recovery：暴露 SQLite bridge + repo 给 desktop IPC。
     humanInput,
     humanInputRepo,
+    pendingInputRepo,
     snapshotSelector,
     snapshotTiming,
     turnCheckpoints,

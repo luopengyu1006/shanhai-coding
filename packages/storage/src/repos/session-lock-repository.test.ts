@@ -227,6 +227,41 @@ describe('SessionLockRepository — §19 M5-07 session_lock', () => {
     }
   });
 
+  // P2 修复：快速重启后旧进程残留锁（heartbeat 仍在 TTL 内）→ 按「进程是否存活」清理
+  it('sweepDeadOwners：只清已退出进程持有的锁，保留存活进程的锁', () => {
+    const { db, repo } = setup();
+    try {
+      repo.acquire(SID_A, 1111, '2026-01-01T00:00:00.000Z');
+      repo.acquire(SID_B, 2222, '2026-01-01T00:00:00.000Z');
+      const cleared = repo.sweepDeadOwners((pid) => pid === 1111);
+      expect(cleared).toEqual([SID_B]);
+      expect(repo.getHolder(SID_A)?.ownerPid).toBe(1111);
+      expect(repo.getHolder(SID_B)).toBeNull();
+    } finally {
+      closeDb(db);
+    }
+  });
+
+  it('sweepDeadOwners：全部存活 → 返回 []，不动锁', () => {
+    const { db, repo } = setup();
+    try {
+      repo.acquire(SID_A, 1111, '2026-01-01T00:00:00.000Z');
+      expect(repo.sweepDeadOwners(() => true)).toEqual([]);
+      expect(repo.listAll()).toHaveLength(1);
+    } finally {
+      closeDb(db);
+    }
+  });
+
+  it('sweepDeadOwners：无锁 → 返回 []', () => {
+    const { db, repo } = setup();
+    try {
+      expect(repo.sweepDeadOwners(() => false)).toEqual([]);
+    } finally {
+      closeDb(db);
+    }
+  });
+
   it('listAll 多锁 → 按 acquired_at ASC 排序', () => {
     const { db, repo } = setup();
     try {

@@ -280,6 +280,15 @@ export interface OrchestratorDeps {
     answers: Readonly<Record<string, string>>;
     runId: import('@shanhai/contracts').RunId;
   }) => number | void;
+  /**
+   * P2 steer：插话消息真正注入 run 时，把它作为一条正式 user message 落 EventStore，
+   *   保证重启 / 切会话后的历史回放也能看到。不注入时只进 prompt transcript。
+   */
+  appendUserMessage?: (input: {
+    sessionId: import('@shanhai/contracts').SessionId;
+    runId: import('@shanhai/contracts').RunId;
+    text: string;
+  }) => void;
 }
 
 /**
@@ -303,6 +312,34 @@ export function resolveWorkspaceRoot(
   }
 }
 
+/**
+ * P2 steer：把同一批插话合并成一条 prompt 消息。
+ *   - 多条 → 编号列表：避免连续 user 消息被模型当成「多个并行指令」
+ *   - 加一行轻量标注：明确这是对当前任务的修订，而不是新需求
+ *   - 只影响 prompt（messageLog）；落库 / UI 仍保留用户逐条输入
+ */
+export function buildSteerPromptContent(texts: readonly string[]): string {
+  const body =
+    texts.length === 1 ? (texts[0] ?? '') : texts.map((t, i) => `${i + 1}. ${t}`).join('\n');
+  return `[运行中插话 · 对当前任务的补充或修正，请以最新指令为准]\n${body}`;
+}
+
+/**
+ * P2 steer：把插话并入 messageLog。
+ *   - 末尾已经是纯文本 user 消息（首轮注入常见）→ 直接拼接，避免连续 user；
+ *     改动只发生在最尾部，已发送过的前缀不受影响，缓存仍然命中
+ *   - 否则新起一条 user 消息
+ */
+export function appendSteerToMessageLog(messageLog: LlmMessage[], texts: readonly string[]): void {
+  const content = buildSteerPromptContent(texts);
+  const last = messageLog[messageLog.length - 1];
+  if (last && last.role === 'user' && typeof last.content === 'string') {
+    last.content = `${last.content}\n\n${content}`;
+    return;
+  }
+  messageLog.push({ role: 'user', content });
+}
+
 export class Orchestrator {
   private readonly deps: OrchestratorDeps;
   private readonly promptBuilder: PromptBuilder;
@@ -316,6 +353,14 @@ export class Orchestrator {
    *   也不会在同会话里并发起两个 run。
    */
   private readonly activeRunBySession = new Map<SessionId, RunId>();
+  /**
+   * P2 插话队列（steer）：runId → 待注入的用户消息（FIFO）。
+   *   - steer() 只写入，不打断当前 run
+   *   - runLoop 在「每次 LLM 调用前」取出全部并 append 到 messageLog
+   *   - run 收尾仍有剩余 → 移入 undeliveredSteers，由 IPC 层回收成新的排队消息
+   */
+  private readonly steers = new Map<RunId, string[]>();
+  private readonly undeliveredSteers = new Map<RunId, string[]>();
   // docs/PLAN-multi-session-parallel P8：handler 可选收 seq 第二参数（向后兼容）。
   private readonly handlers = new Map<SessionId, Set<(e: AgentEvent, seq?: number) => void>>();
   private readonly runCtxs = new Map<RunId, RunContext>();
@@ -519,6 +564,34 @@ export class Orchestrator {
   }
 
   /**
+   * P2：向正在跑的 run 插话。
+   *   - 消息进入该 run 的 steer 队列，在**下一次 LLM 调用前**注入 messageLog
+   *   - 不打断正在执行的工具、不重启 run
+   *   - runId 不再 active（已结束 / 未知）→ 返 false，caller 决定改走排队或直接发送
+   */
+  steer(runId: RunId, text: string): boolean {
+    const value = text.trim();
+    if (value.length === 0) return false;
+    if (!this.aborts.has(runId)) return false;
+    const list = this.steers.get(runId);
+    if (list) list.push(value);
+    else this.steers.set(runId, [value]);
+    return true;
+  }
+
+  /**
+   * 取回「已插入但 run 在生效前就结束」的插话消息。
+   *   IPC 层在 run.completed 后调用，把它们回收成该会话的排队消息，
+   *   避免用户消息静默丢失。
+   */
+  takeUndeliveredSteers(runId: RunId): string[] {
+    const leftover = this.undeliveredSteers.get(runId);
+    if (!leftover) return [];
+    this.undeliveredSteers.delete(runId);
+    return leftover;
+  }
+
+  /**
    * 主动 abort 一个正在跑的 run。
    *   - 命中 → 调 ac.abort(reason)；signal.aborted → consumeChatStream 跳出循环 → run 收尾
    *     → aborts.delete + run.completed 事件广播（status='interrupted'）。
@@ -640,9 +713,49 @@ export class Orchestrator {
     if (ctx && this.activeRunBySession.get(ctx.sessionId) === runId) {
       this.activeRunBySession.delete(ctx.sessionId);
     }
+    // P2：run 结束时仍未生效的插话不静默丢弃 —— 交给 IPC 回收成排队消息。
+    const leftover = this.steers.get(runId);
+    if (leftover && leftover.length > 0) {
+      this.undeliveredSteers.set(runId, leftover);
+    }
+    this.steers.delete(runId);
     this.runCtxs.delete(runId);
     this.aborts.delete(runId);
     if (!opts.keepPendingHumanInput) this.pendingHumanInputs.delete(runId);
+  }
+
+  /**
+   * P2：把该 run 的插话队列注入 messageLog。
+   *   - 在每次 LLM 调用前调用一次；一次取走全部（FIFO 顺序）
+   *   - 同批多条合并成一条 user 消息（编号 + 「插话」标注），避免连续 user
+   *     打断注意力；内容只落在最尾部，不影响前缀缓存
+   *   - 落库 / UI 仍按用户原始条目录入（逐条 append + 逐条 steer.applied）
+   */
+  private applyPendingSteers(
+    sessionId: SessionId,
+    runId: RunId,
+    messageLog: LlmMessage[],
+    runCtx: RunContext,
+  ): void {
+    const queued = this.steers.get(runId);
+    if (!queued || queued.length === 0) return;
+    const texts = queued.splice(0, queued.length);
+    this.steers.delete(runId);
+    appendSteerToMessageLog(messageLog, texts);
+    for (const text of texts) {
+      try {
+        this.deps.appendUserMessage?.({ sessionId, runId, text });
+      } catch {
+        // §0.1 hard rule 10：历史落库失败不影响本轮 run
+      }
+      this.emit(sessionId, {
+        kind: 'steer.applied',
+        runId,
+        text,
+        at: this.deps.now(),
+      });
+    }
+    runCtx.messageLog = messageLog;
   }
 
   private resolveRunLimits(sessionId: SessionId): ResolvedRunLimits {
@@ -832,6 +945,10 @@ export class Orchestrator {
       if (this.needsCompaction(runCtx)) {
         messageLog = await this.maybeCompactContext(runCtx);
       }
+
+      // P2 steer：把用户插话注入本轮上下文（放在压缩之后，保证它不会被摘要掉）。
+      //   此时 messageLog 末尾是上一轮的工具结果，追加 user 消息符合 OpenAI 序列约束。
+      this.applyPendingSteers(sessionId, runId, messageLog, runCtx);
 
       // J-DIAG / ADR-0033 §1：用阶段标签包住 assembleLlmRequest，定位真接 LLM
       //   失败在「assemble」段还是「chat」段。两段 stack 形态差异巨大：

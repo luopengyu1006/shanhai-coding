@@ -179,6 +179,25 @@ export class SessionLockRepository extends Repository {
   }
 
   /**
+   * 清理「持有进程已不存在」的锁。
+   *   - 与 sweepExpired 互补：TTL 只按 heartbeat 时间判断，进程刚崩溃 / 快速重启时
+   *     heartbeat 还在 30s 内，过期清扫打不到，于是新进程 acquire 会撞 E_POOL_LOCK_HELD。
+   *   - isAlive 由 caller 注入（kernel 用 process.kill(pid, 0) 判断），便于单测。
+   *   - 返回被清理的 session_id 列表；§0.1 hard rule 10：不做存活判定失败兜底删除，
+   *     只要 isAlive 返回 false 才删。
+   */
+  sweepDeadOwners(isAlive: (pid: number) => boolean): SessionId[] {
+    const rows = this.all<LockRow>('SELECT * FROM session_lock');
+    const dead = rows.filter((row) => !isAlive(row.owner_pid));
+    if (dead.length === 0) return [];
+    const placeholders = dead.map(() => '?').join(', ');
+    this.db
+      .prepare(`DELETE FROM session_lock WHERE session_id IN (${placeholders})`)
+      .run(...dead.map((r) => r.session_id));
+    return dead.map((r) => r.session_id as SessionId);
+  }
+
+  /**
    * 查询当前持有者。无锁 → null。
    */
   getHolder(sessionId: SessionId): LockHolder | null {

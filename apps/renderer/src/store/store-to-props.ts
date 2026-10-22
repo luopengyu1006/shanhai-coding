@@ -297,6 +297,8 @@ function projectMessages(
       role: m.role,
       text: m.text,
       timestamp: m.timestamp,
+      // P2 steer：保留插话归属，渲染时据此排到对应 run 气泡之前
+      ...(m.steerRunId !== undefined ? { steerRunId: m.steerRunId } : {}),
     }));
   }
   return out;

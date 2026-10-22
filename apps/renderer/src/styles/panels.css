@@ -723,20 +723,72 @@
   white-space: nowrap;
 }
 
+/* 取消：与全局「印章」语言一致的小方印（铜金器缘 + 内嵌底；
+ *   hover 才转为朱砂，避免常驻的破坏性红色打断阅读）。 */
 .zh-queued-cancel {
+  position: relative;
   flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  font-family: var(--zh-font-serif);
   font-size: 11px;
-  padding: 1px 8px;
+  font-weight: 600;
+  line-height: 1;
   color: var(--zh-ink-soft);
-  background: transparent;
-  border: 1px solid var(--zh-ink-dim);
-  border-radius: var(--zh-r-2);
+  background: var(--zh-bg-inset);
+  border: 1px solid var(--zh-bronze-soft);
+  border-radius: 3px;
   cursor: pointer;
+  box-shadow: inset 0 1px 0 rgba(176, 138, 85, 0.12);
+  transition:
+    transform var(--zh-motion-fast) var(--zh-ease-seal),
+    color var(--zh-motion-fast) var(--zh-ease),
+    background var(--zh-motion-fast) var(--zh-ease),
+    border-color var(--zh-motion-fast) var(--zh-ease),
+    box-shadow var(--zh-motion-medium) var(--zh-ease);
+}
+
+/* 古器口沿：顶部铜金亮线 */
+.zh-queued-cancel::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 3px;
+  right: 3px;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, var(--zh-bronze), transparent);
+  opacity: 0.4;
+  pointer-events: none;
 }
 
 .zh-queued-cancel:hover {
-  color: var(--zh-ink);
-  border-color: var(--zh-bronze);
+  transform: translateY(-1px);
+  color: var(--zh-vermilion-strong);
+  background: var(--zh-bg-raised);
+  border-color: var(--zh-vermilion);
+  box-shadow:
+    0 0 0 1px rgba(226, 59, 43, 0.24),
+    0 3px 10px rgba(226, 59, 43, 0.18),
+    inset 0 1px 0 rgba(255, 220, 200, 0.16);
+}
+
+.zh-queued-cancel:active {
+  transform: translateY(0) scale(0.95);
+}
+
+/* P2：重启恢复标记 */
+.zh-queued-badge {
+  flex-shrink: 0;
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: var(--zh-r-2);
+  color: var(--zh-bronze-strong);
+  border: 1px solid var(--zh-bronze);
+  opacity: 0.85;
 }
 
 .zh-input {

@@ -366,6 +366,24 @@
   color: var(--zh-vermilion);
 }
 
+/* P2 steer：运行中插话的轻量标记（铜金细边，弱于正文） */
+.message-steer-flag {
+  padding: 0 5px;
+  font-family: var(--zh-font-serif);
+  font-size: 10px;
+  line-height: 1.5;
+  letter-spacing: 0.04em;
+  color: var(--zh-bronze-strong);
+  border: 1px solid rgba(176, 138, 85, 0.32);
+  border-radius: 3px;
+}
+
+/* 插话气泡常显 meta：连续两个 user 气泡时，标出后一条是「插话」 */
+.message[data-steer="true"] .message-meta {
+  opacity: 1;
+  transform: none;
+}
+
 .message-time {
   font-family: var(--zh-font-mono);
   font-size: 10px;
@@ -1077,10 +1095,7 @@
   box-shadow: none;
 }
 
-/* 单行模式 hint 默认隐藏（CSS 控制，避免 JS 切多状态） */
-.input-box:not([data-multiline="true"]) .input-hint {
-  display: none;
-}
+/* 单行模式：说明面板默认收起，图标保留（点击仍可查看） */
 .input-box:not([data-multiline="true"]) textarea {
   /* 单行只剩右下角"御"印章，纵向 padding 可以稍微收一点 */
   padding-right: 60px;
@@ -1258,27 +1273,77 @@
   pointer-events: none;
 }
 
-/* 快捷键 hint：浮在输入框内右下，"小药丸"风格 */
-.input-hint {
+/* ─── 快捷键说明：收起时只占一个图标位，点击展开 ─────────────────────
+ *   旧实现把「Enter · 排队发送 · Shift+Enter 换行 · Ctrl+Enter 插话 ·
+ *   Esc 中断」常驻成一条药丸，横向吃掉 ~30 字符宽度，小窗口下挤压按钮组。
+ *   现在默认只留一个 ? 图标，说明内容放进浮层。 */
+.input-help {
+  position: relative;
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 4px 10px;
-  font-size: 11px;
-  color: var(--zh-ink-soft);
-  font-family: var(--zh-font-mono);
-  letter-spacing: 0.04em;
-  /* 玻璃药丸：深底半透 + 铜金细描边 */
-  background: rgba(15, 12, 8, 0.55);
-  border: 1px solid rgba(176, 138, 85, 0.18);
-  border-radius: 999px;
-  backdrop-filter: blur(6px);
-  -webkit-backdrop-filter: blur(6px);
-  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.35);
 }
 
-.input-hint kbd {
+.input-help-trigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  flex-shrink: 0;
+  padding: 0;
+  font-family: var(--zh-font-serif);
+  font-size: 12px;
+  line-height: 1;
+  color: var(--zh-ink-mute);
+  background: transparent;
+  border: 1px solid rgba(176, 138, 85, 0.22);
+  border-radius: 50%;
+  cursor: pointer;
+  transition:
+    color var(--zh-motion-fast) var(--zh-ease),
+    background var(--zh-motion-fast) var(--zh-ease),
+    border-color var(--zh-motion-fast) var(--zh-ease);
+}
+
+.input-help-trigger:hover,
+.input-help-trigger[aria-expanded="true"] {
+  color: var(--zh-ink);
+  background: var(--zh-bg-raised);
+  border-color: var(--zh-bronze);
+}
+
+.input-help-popover {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 10px);
+  z-index: 4;
+  min-width: 250px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  background: rgba(15, 12, 8, 0.92);
+  border: 1px solid rgba(176, 138, 85, 0.28);
+  border-radius: var(--zh-r-2);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  box-shadow: var(--zh-shadow-2);
+}
+
+.input-help-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-family: var(--zh-font-mono);
+  font-size: 11px;
+  letter-spacing: 0.04em;
+  color: var(--zh-ink-soft);
+  white-space: nowrap;
+}
+
+.input-help-row kbd {
   display: inline-block;
+  flex-shrink: 0;
   padding: 1px 6px;
   font-family: var(--zh-font-mono);
   font-size: 10px;
@@ -1292,9 +1357,15 @@
     0 0 6px rgba(226, 59, 43, 0.18);
 }
 
-/* 分隔小点 */
-.input-hint-sep {
-  opacity: 0.4;
+.input-help-note {
+  margin: 2px 0 0;
+  padding-top: 6px;
+  border-top: 1px solid rgba(176, 138, 85, 0.18);
+  font-family: var(--zh-font-serif);
+  font-size: 10px;
+  line-height: 1.5;
+  color: var(--zh-ink-mute);
+  white-space: normal;
 }
 
 .input-buttons {

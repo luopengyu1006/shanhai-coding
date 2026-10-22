@@ -1141,6 +1141,8 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
     ...(runtime.humanInput ? { humanInput: runtime.humanInput } : {}),
     ...(runtime.pool ? { pool: runtime.pool } : {}),
     ...(runtime.taskQueue ? { taskQueue: runtime.taskQueue } : {}),
+    // P2：运行中排队消息持久化（崩溃 / 重启后恢复）
+    pendingInputRepo: runtime.pendingInputRepo,
     guard: runtime.guard,
     history: runtime.historyService,
     // §19 M5-18 / ADR-0048：仪表盘 v2 路由依赖（usage 句柄 + GlobalCostCap）
