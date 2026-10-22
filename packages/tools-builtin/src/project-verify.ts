@@ -16,7 +16,12 @@ import {
   ToolExecutionError,
   ToolValidationError,
 } from '@shanhai/contracts';
-import { analyzeCommand } from '@shanhai/guard';
+import {
+  analyzeCommand,
+  buildChildEnv,
+  classifyUntrustedInput,
+  createIsolatedHome,
+} from '@shanhai/guard';
 import { makeManifest } from './manifest.ts';
 
 const execFileP = promisify(execFile);
@@ -180,8 +185,11 @@ async function runVerifyStep(
     };
   }
   const start = Date.now();
+  // AGENTS.md 声明的 verify 命令里可能带 install 步骤，与 run_command 走同一套判据。
+  const isolated = classifyUntrustedInput(step.command).untrusted ? createIsolatedHome() : null;
   try {
-    const { stdout, stderr } = await execFileP(step.command, { cwd, timeout, shell: true });
+    const { env } = buildChildEnv(isolated === null ? {} : { isolatedHome: isolated.path });
+    const { stdout, stderr } = await execFileP(step.command, { cwd, env, timeout, shell: true });
     return {
       purpose: step.purpose,
       command: step.command,
@@ -204,5 +212,7 @@ async function runVerifyStep(
       passed: false,
       skipped: false,
     };
+  } finally {
+    isolated?.dispose();
   }
 }

@@ -38,7 +38,7 @@ import type {
   ToolCallId,
 } from '@shanhai/contracts';
 import { asHumanInputRequestId } from '@shanhai/contracts';
-import { HumanInputPendingRepository, type HumanInputPendingRecord } from '@shanhai/storage';
+import type { HumanInputPendingRecord, HumanInputPendingRepository } from '@shanhai/storage';
 
 const DEFAULT_TIMEOUT_MS = 5 * 60 * 1000;
 
@@ -70,7 +70,11 @@ export interface SQLiteHumanInputBridgeOptions {
    *   * 传 → orchestrator 调 abortRun(runId, 'timeout') + emit run.completed，
    *     全链路自动收尾。
    */
-  onTimeout?: (input: { requestId: HumanInputRequestId; runId: RunId; sessionId: SessionId }) => void;
+  onTimeout?: (input: {
+    requestId: HumanInputRequestId;
+    runId: RunId;
+    sessionId: SessionId;
+  }) => void;
 }
 
 export class SQLiteHumanInputBridge implements HumanInputBridge {
@@ -91,8 +95,7 @@ export class SQLiteHumanInputBridge implements HumanInputBridge {
       throw new Error('SQLiteHumanInputBridge: repo required');
     }
     this.repo = opts.repo;
-    this.setTimer =
-      opts.setTimeout ?? ((cb, ms) => setTimeout(cb, ms));
+    this.setTimer = opts.setTimeout ?? ((cb, ms) => setTimeout(cb, ms));
     this.defaultTimeoutMs = opts.defaultTimeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.onTimeout = opts.onTimeout;
   }
@@ -101,9 +104,7 @@ export class SQLiteHumanInputBridge implements HumanInputBridge {
    * §Bug5 §timeout-cleanup：runtime 装配在构造完 orchestrator 后调用本方法
    *   把 onTimeout 钩子装上 —— 让 5min timeout 自动驱动 orchestrator 收尾。
    */
-  setOnTimeout(
-    fn: SQLiteHumanInputBridgeOptions['onTimeout'],
-  ): void {
+  setOnTimeout(fn: SQLiteHumanInputBridgeOptions['onTimeout']): void {
     this.onTimeout = fn;
   }
 
@@ -145,7 +146,11 @@ export class SQLiteHumanInputBridge implements HumanInputBridge {
       this.inflight.delete(requestId);
       // repo.delete() 同步返 {ok}; SQLite fail-loud 通过底层 throw,
       //   这里 wrap try/catch 不破坏 §0.1 hard rule 10.
-      try { this.repo.delete(requestId); } catch { /* §0.1 hard rule 10 */ }
+      try {
+        this.repo.delete(requestId);
+      } catch {
+        /* §0.1 hard rule 10 */
+      }
       // §Bug5 §timeout-cleanup：先 resolve wait（已有 await 的人拿到结果），
       //   然后 fire-and-forget 调 onTimeout 让 orchestrator 收尾 run。
       //   onTimeout 调 abortRun + emit run.completed status='timeout'，全链路自动收尾。
@@ -210,7 +215,11 @@ export class SQLiteHumanInputBridge implements HumanInputBridge {
     if (rec.timer) clearTimeout(rec.timer);
     this.inflight.delete(input.requestId);
     // DB DELETE fire-and-forget（不阻塞 caller；§0.1 吞错）
-    try { this.repo.delete(input.requestId); } catch { /* §0.1 hard rule 10 */ }
+    try {
+      this.repo.delete(input.requestId);
+    } catch {
+      /* §0.1 hard rule 10 */
+    }
     rec.resolve({
       ok: true,
       answers: input.answers,
@@ -225,7 +234,11 @@ export class SQLiteHumanInputBridge implements HumanInputBridge {
     rec.settled = true;
     if (rec.timer) clearTimeout(rec.timer);
     this.inflight.delete(input.requestId);
-    try { this.repo.delete(input.requestId); } catch { /* §0.1 hard rule 10 */ }
+    try {
+      this.repo.delete(input.requestId);
+    } catch {
+      /* §0.1 hard rule 10 */
+    }
     rec.resolve({
       ok: false,
       cancelled: true,

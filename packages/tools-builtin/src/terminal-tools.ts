@@ -19,6 +19,7 @@ import {
   type ToolOutputMeta,
   ToolValidationError,
 } from '@shanhai/contracts';
+import { buildChildEnv } from '@shanhai/guard';
 import { emptyMeta, makeManifest, mkToolError, truncatedMeta, withToolError } from './manifest.ts';
 
 export interface TerminalCreateInput {
@@ -213,9 +214,15 @@ export const terminalCreateTool: Tool<TerminalCreateInput, TerminalCreateOutput>
     const id = nextId();
     // 相对 cwd 以 workspaceRoot 为基准：否则会落到宿主进程 cwd，跑错项目
     const cwd = resolvePath(ctx.workspaceRoot, input.cwd ?? '.');
+    // 长驻交互式进程只做 L0（白名单 + 密钥剥离），不做 L1 的隔离 HOME：
+    //   - 进程存活期由用户决定，隔离目录无法安全回收；
+    //   - 用户会在终端里跑 git commit 一类需要全局 .gitconfig 的命令，
+    //     隔离 HOME 会让这些命令因「未配置 user.name」直接失败。
+    // 传入的 env 在白名单之后合并，保留 PORT=3000 这类显式覆盖能力。
+    const { env } = buildChildEnv(input.env === undefined ? {} : { extra: input.env });
     const proc = spawnTerminal(input.command, {
       cwd,
-      env: { ...process.env, ...(input.env ?? {}) },
+      env,
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
     });

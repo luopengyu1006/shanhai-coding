@@ -16,14 +16,12 @@
 //   IpcRouter.attachToIpcMain 已经按这条约定自动包 envelope；直挂的 ipcMain.handle
 //   没有这个包装 —— main.ts 用 wrapHandler 包一层。
 
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type {
   IsoTimestamp,
   LlmRequest,
-  LlmStreamChunk,
   ModelCardView,
-  ModelType,
   ModelsAddParams,
   ModelsAddResult,
   ModelsListResult,
@@ -35,11 +33,10 @@ import type {
   ModelsTestValidityResult,
   ModelsUpdateParams,
   ModelsUpdateResult,
-  RunId,
+  ModelType,
   SessionId,
   SessionSetActiveModelParams,
   SessionSetActiveModelResult,
-  TokenCount,
 } from '@shanhai/contracts';
 import {
   asIsoTimestamp,
@@ -48,17 +45,17 @@ import {
   asTokenCount,
   type ProviderConfig,
 } from '@shanhai/contracts';
-import { OpenAiCompatibleProvider } from '@shanhai/providers';
 import {
   buildModelEntry,
+  loadModelsConfigAt,
   type ModelCatalogEntry,
   type ModelsConfigFile,
   removeModel as removeModelFromCatalog,
-  loadModelsConfigAt,
   saveModelsConfigAt,
   setActiveModel as setCatalogActive,
   upsertModel as upsertModelInCatalog,
 } from '@shanhai/plugins';
+import { OpenAiCompatibleProvider } from '@shanhai/providers';
 
 const SETTINGS_FILENAME = 'models.json';
 
@@ -144,9 +141,7 @@ export function attachModelsSettingsIpc(deps: ModelsSettingsHandlerDeps): {
   resolveModelForSession: (sessionId: SessionId) => ModelCatalogEntry | null;
   /** §Models-rescue：解析 session 当前激活的模型（带 source 字段标识解析路径）。
    *  用途：renderer 端右栏顶部 contextWindow 拉取（避免 renderer 自己拼接多个 IPC）。 */
-  getSessionActiveModel: (params: {
-    sessionId: SessionId;
-  }) => {
+  getSessionActiveModel: (params: { sessionId: SessionId }) => {
     sessionId: SessionId;
     modelId: string | null;
     model: ModelCardView | null;
@@ -331,9 +326,6 @@ export function attachModelsSettingsIpc(deps: ModelsSettingsHandlerDeps): {
             if (typeof chunk.providerMessage === 'string') providerMessage = chunk.providerMessage;
             // 拿到 finish chunk 就 break —— 不再消费后续 usage chunk（probe 不需要 usage）
             break;
-          } else if (chunk.type === 'usage') {
-            // 跳过 usage —— probe 不关心 token
-            continue;
           }
         }
       } catch (e) {
@@ -344,7 +336,9 @@ export function attachModelsSettingsIpc(deps: ModelsSettingsHandlerDeps): {
           ok: false,
           latencyMs: Date.now() - startMs,
           errorCode: isTimeout ? 'timeout' : 'network',
-          ...(isTimeout ? { errorMessage: '连接超时（8s）' } : { errorMessage: `网络错误：${msg}` }),
+          ...(isTimeout
+            ? { errorMessage: '连接超时（8s）' }
+            : { errorMessage: `网络错误：${msg}` }),
         };
       }
       clearTimeout(timer);
@@ -422,7 +416,7 @@ export function attachModelsSettingsIpc(deps: ModelsSettingsHandlerDeps): {
 }
 
 // re-export：让 desktop/main.ts 用同一份构造（toProviderConfig 给 llm-bridge 用）
-export { toProviderConfig, catalogToView };
+export { catalogToView, toProviderConfig };
 
 // ─── testValidity 内部 helper ────────────────────────────────────────────
 
@@ -451,9 +445,10 @@ function buildHttpErrorMessage(
   providerMessage?: string,
 ): string {
   // §Models-rescue：ui 上如果 providerMessage 是英文且过长，截前 200 字符
-  const pm = providerMessage && providerMessage.length > 200
-    ? providerMessage.slice(0, 200) + '…'
-    : providerMessage;
+  const pm =
+    providerMessage && providerMessage.length > 200
+      ? `${providerMessage.slice(0, 200)}…`
+      : providerMessage;
   if (pm) {
     return `[HTTP ${status}] ${pm}`;
   }
@@ -464,7 +459,6 @@ function buildHttpErrorMessage(
       return `速率超限（HTTP ${status}）：模型端当前流量过大，稍后再试`;
     case 'bad_request':
       return `请求格式错误（HTTP ${status}）：可能是 model 名称拼错，或 baseUrl 不支持该端点`;
-    case 'server':
     default:
       return `服务端异常（HTTP ${status}）：模型端暂时不可用`;
   }

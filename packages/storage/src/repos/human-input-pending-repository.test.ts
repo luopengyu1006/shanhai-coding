@@ -67,7 +67,12 @@ describe('HumanInputPendingRepository — migration 007', () => {
       toolCallId: 'tc-1' as never,
       llmToolCallId: 'call-llm-1',
       questions: [
-        { question: 'pick', header: 'h', options: [{ label: 'a', description: '' }], multiSelect: false },
+        {
+          question: 'pick',
+          header: 'h',
+          options: [{ label: 'a', description: '' }],
+          multiSelect: false,
+        },
       ],
       messageLog: [{ role: 'assistant', content: 'think...' }] as never,
       createdAt: '2026-01-01T00:00:00.000Z' as never,

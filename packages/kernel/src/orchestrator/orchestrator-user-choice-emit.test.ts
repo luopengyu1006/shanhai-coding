@@ -11,30 +11,19 @@
 //     4) buildUserChoiceMessage 与 appendUserChoice 写入字段一致（共享 builder）。
 
 import {
-  asHumanInputRequestId,
-  asMessageId,
+  type AgentEvent,
   asRunId,
   asSessionId,
   asToolCallId,
-  type AgentEvent,
   type HumanInputQuestion,
-  type HumanInputResumeStore,
   type RunId,
-  type SessionId,
 } from '@shanhai/contracts';
-import {
-  closeDb,
-  EventStore,
-  HumanInputPendingRepository,
-  openDb,
-  runMigrations,
-  SessionRepository,
-} from '@shanhai/storage';
+import { closeDb, EventStore, openDb, runMigrations, SessionRepository } from '@shanhai/storage';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { makeNoopSnapshot, ToolPipeline } from './../tools/tool-pipeline.ts';
-import { Orchestrator } from './orchestrator.ts';
 import { InMemoryHumanInputBridge } from './human-input-bridge.ts';
 import { InMemoryHumanInputResumeStore } from './human-input-resume-store.ts';
+import { Orchestrator } from './orchestrator.ts';
 
 const SID_A = asSessionId('s_emit_a_00000000000000000000000000000');
 const SID_B = asSessionId('s_emit_b_00000000000000000000000000000');
@@ -228,7 +217,11 @@ describe('Orchestrator §human-input §cross-restart-recovery resumeHuman emit u
     // 重新构造 orchestrator，不传 appendUserChoice
     const store = new EventStore(db);
     const pipeline = new ToolPipeline({
-      authorize: { async authorize() { return { allowed: true }; } },
+      authorize: {
+        async authorize() {
+          return { allowed: true };
+        },
+      },
       snapshot: makeNoopSnapshot(),
     });
     const o = new Orchestrator({

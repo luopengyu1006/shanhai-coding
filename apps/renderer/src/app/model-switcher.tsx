@@ -17,8 +17,6 @@
 //     - 父组件在 ModelsSettingsPanel 新增模型成功后，调用 onModelsChanged()（可选 callback）
 //       → 触发 catalog 重新拉取 → 新模型在下拉里立即可见。
 
-import type { ReactNode } from 'react';
-import { useCallback, useEffect, useState } from 'react';
 import type {
   ModelCardView,
   ModelsListResult,
@@ -26,6 +24,8 @@ import type {
   SessionGetActiveModelResult,
   SessionSetActiveModelResult,
 } from '@shanhai/contracts';
+import type { ReactNode } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { createWindowBridge, type ShanhaiApi } from '../ipc/bridge.ts';
 
 // IPC channel 集中常量
@@ -80,6 +80,9 @@ export function ModelSwitcher(props: ModelSwitcherProps): ReactNode | null {
 
   // 拉 catalog（启动 / sessionId 变 / catalogVersion 变 → 重拉）
   useEffect(() => {
+    // catalogVersion 只作为「重拉」触发器：值本身不参与请求体，此处显式引用以
+    //   让依赖声明与实现一致（而不是靠 suppress 注释掩盖）。
+    void props.catalogVersion;
     if (!api) return;
     let cancelled = false;
     (async () => {
@@ -97,8 +100,7 @@ export function ModelSwitcher(props: ModelSwitcherProps): ReactNode | null {
     return () => {
       cancelled = true;
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [api, props.catalogVersion, props.onModelsChanged]);
+  }, [api, props.catalogVersion]);
 
   // sessionId 变化 / 启动时：拉当前激活模型
   //   §Bug-fix v1.92+：无 session 时回退到 catalog default（与 catalogDefaultId state 同步）
@@ -311,7 +313,7 @@ export function ModelSwitcher(props: ModelSwitcherProps): ReactNode | null {
             >
               <span className="model-switcher-item-name-slot">{m.displayName}</span>
               {m.id === (activeModelId ?? catalogDefaultId) ? (
-                <span className="model-switcher-item-badge-slot" aria-label="当前">
+                <span className="model-switcher-item-badge-slot" role="img" aria-label="当前">
                   ✓
                 </span>
               ) : null}

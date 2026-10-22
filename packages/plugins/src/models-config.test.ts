@@ -10,14 +10,14 @@ import {
   defaultModelsConfig,
   describeModelsConfig,
   loadModelsConfigAt,
+  type ModelCatalogEntry,
+  type ModelsConfigFile,
   redactApiKey,
   removeModel,
   resolveModelsConfigPath,
   saveModelsConfigAt,
   setActiveModel,
   upsertModel,
-  type ModelCatalogEntry,
-  type ModelsConfigFile,
 } from './models-config.ts';
 
 const FIXED_NOW = '2026-10-17T00:00:00.000Z';

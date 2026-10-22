@@ -35,7 +35,6 @@ import {
 import { bootstrapRuntime, deriveProjectKeyId, type RuntimeHandle } from '@shanhai/kernel';
 import { formatDescribe, McpBridge, parsePromptTokens } from '@shanhai/plugins';
 import { OpenAiCompatibleProvider } from '@shanhai/providers';
-import { markDaemonRunning } from './daemon-lifecycle.ts';
 import { closeDb, openDb, SessionRepository } from '@shanhai/storage';
 import { runExportBundle } from './bundle.ts';
 import {
@@ -52,6 +51,7 @@ import {
   setActiveProfile,
   upsertProfile,
 } from './config.ts';
+import { markDaemonRunning } from './daemon-lifecycle.ts';
 import { runDoctor } from './doctor.ts';
 import {
   buildServerConfig,

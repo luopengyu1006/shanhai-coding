@@ -14,6 +14,7 @@ import {
   unpackRawArgs,
   type WorkingMemoryServiceHandle,
 } from '@shanhai/contracts';
+import { buildChildEnv, classifyUntrustedInput, createIsolatedHome } from '@shanhai/guard';
 import type { ScratchpadWriteInput } from './manifest.ts';
 import {
   type AskUserInput,
@@ -40,6 +41,27 @@ import {
 const RUN_CMD_INLINE_LIMIT = 32 * 1024;
 
 const execFileP = promisify(execFile);
+
+/**
+ * 用 L0/L1 策略构造子进程 env 并执行。
+ *
+ * L1（命令引入了无法审查的外部代码，如 npm install / npx / curl|sh）会额外挂一个
+ *   一次性隔离 HOME：`.npmrc` / `.gitconfig` 指向临时目录，避免把用户 registry token
+ *   暴露给 postinstall 脚本；命令结束后目录即删。
+ * 非 L1 只做白名单 + 密钥剥离，不隔离 HOME（大量 Windows 工具缺 APPDATA 会直接失败）。
+ */
+async function withChildEnv<T>(
+  command: string,
+  run: (env: Record<string, string>) => Promise<T>,
+): Promise<T> {
+  const isolated = classifyUntrustedInput(command).untrusted ? createIsolatedHome() : null;
+  try {
+    const { env } = buildChildEnv(isolated === null ? {} : { isolatedHome: isolated.path });
+    return await run(env);
+  } finally {
+    isolated?.dispose();
+  }
+}
 
 const SHELL_KINDS: readonly RunCommandShell[] = ['auto', 'cmd', 'powershell', 'bash', 'sh'];
 
@@ -287,8 +309,12 @@ export const runCommandTool: Tool<RunCommandInput, RunCommandOutput> = {
       //   后续 W4-B3 会把这里 delegate 到 terminal_create，让 processId 可被
       //   terminal_status / terminal_kill 直接 inspect / kill。
       const shell = resolveShell(input.command, input.shell);
+      // 后台进程存活期不确定，不做隔离 HOME（命令结束后删目录会破坏仍在跑的进程），
+      //   但仍走白名单 + 密钥剥离，避免它继承宿主全部凭据。
+      const { env } = buildChildEnv();
       const child = spawn(shell.file, shell.args, {
         cwd,
+        env,
         detached: true,
         stdio: 'ignore',
         windowsHide: true,
@@ -312,12 +338,15 @@ export const runCommandTool: Tool<RunCommandInput, RunCommandOutput> = {
 
     try {
       const shell = resolveShell(input.command, input.shell);
-      const { stdout, stderr } = await execFileP(shell.file, shell.args, {
-        cwd,
-        timeout,
-        maxBuffer: 4 * 1024 * 1024,
-        windowsHide: true,
-      });
+      const { stdout, stderr } = await withChildEnv(input.command, (env) =>
+        execFileP(shell.file, shell.args, {
+          cwd,
+          env,
+          timeout,
+          maxBuffer: 4 * 1024 * 1024,
+          windowsHide: true,
+        }),
+      );
       const durationMs = Date.now() - start;
       const stdOutBytes = Buffer.byteLength(stdout, 'utf-8');
       const stdErrBytes = Buffer.byteLength(stderr, 'utf-8');

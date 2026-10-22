@@ -159,7 +159,10 @@ export class HumanInputPendingRepository extends Repository {
    *     在 request() 之后立刻 fire-and-forget）；changes === 0 视为漏写记 warn。
    *   * §0.1 hard rule 10：失败不抛，返 ok=false。
    */
-  updateMessageLog(requestId: HumanInputRequestId, messageLog: readonly unknown[]): { ok: boolean } {
+  updateMessageLog(
+    requestId: HumanInputRequestId,
+    messageLog: readonly unknown[],
+  ): { ok: boolean } {
     try {
       const changes = this.run(
         'UPDATE human_input_pending SET message_log_json = $ml WHERE request_id = $rid',
@@ -175,10 +178,7 @@ export class HumanInputPendingRepository extends Repository {
    * 更新 llm_tool_call_id —— bridge 时机 2：在 orchestrator 拿到 LLM 的 c.id 后
    *   立刻把 row 内的 llm_tool_call_id 改成 LLM 真值，让 resumeHuman 直接命中。
    */
-  updateLlmToolCallId(
-    requestId: HumanInputRequestId,
-    llmToolCallId: string,
-  ): { ok: boolean } {
+  updateLlmToolCallId(requestId: HumanInputRequestId, llmToolCallId: string): { ok: boolean } {
     try {
       const changes = this.run(
         'UPDATE human_input_pending SET llm_tool_call_id = $llm WHERE request_id = $rid',

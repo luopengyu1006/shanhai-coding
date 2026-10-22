@@ -1,4 +1,4 @@
-﻿// §human-input §cross-restart-recovery：SQLiteHumanInputBridge 单测
+// §human-input §cross-restart-recovery：SQLiteHumanInputBridge 单测
 //   * request → DB row
 //   * submit → DELETE row + wait resolve
 //   * cancel → DELETE row + wait resolve
@@ -7,7 +7,6 @@
 //   * 跨重启恢复：构造新 bridge 后 listPending 仍能看到上一进程的 pending
 
 import { asHumanInputRequestId, asRunId, asSessionId, asToolCallId } from '@shanhai/contracts';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   closeDb,
   HumanInputPendingRepository,
@@ -15,6 +14,7 @@ import {
   runMigrations,
   SessionRepository,
 } from '@shanhai/storage';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SQLiteHumanInputBridge } from './sqlite-human-input-bridge.ts';
 
 const SID_A = asSessionId('s_a_0000000000000000000000000000000');
@@ -77,7 +77,12 @@ describe('SQLiteHumanInputBridge', () => {
       runId: RUN_A,
       toolCallId: TC_A,
       questions: [
-        { question: 'pick', header: 'h', options: [{ label: 'a', description: '' }], multiSelect: false },
+        {
+          question: 'pick',
+          header: 'h',
+          options: [{ label: 'a', description: '' }],
+          multiSelect: false,
+        },
       ],
     });
     expect(ret.requestId).toMatch(/^h-/);
@@ -150,9 +155,7 @@ describe('SQLiteHumanInputBridge', () => {
       toolCallId: TC_A,
       questions: [{ question: 'q', header: 'h', options: [], multiSelect: false }],
     });
-    bridge.updateMessageLogForRequest(retA.requestId, [
-      { role: 'assistant', content: 'plan' },
-    ]);
+    bridge.updateMessageLogForRequest(retA.requestId, [{ role: 'assistant', content: 'plan' }]);
 
     // 模拟进程死亡 + 重启：构造新 bridge（同一 db in-memory 模拟 SQLite 持久化）
     void bridge;
@@ -197,12 +200,12 @@ describe('SQLiteHumanInputBridge', () => {
   });
 
   it('submit / cancel 不存在的 requestId 返 false（不抛错）', () => {
-    expect(
-      bridge.submit({ requestId: asHumanInputRequestId('does-not-exist'), answers: {} }),
-    ).toBe(false);
-    expect(
-      bridge.cancel({ requestId: asHumanInputRequestId('does-not-exist'), reason: 'x' }),
-    ).toBe(false);
+    expect(bridge.submit({ requestId: asHumanInputRequestId('does-not-exist'), answers: {} })).toBe(
+      false,
+    );
+    expect(bridge.cancel({ requestId: asHumanInputRequestId('does-not-exist'), reason: 'x' })).toBe(
+      false,
+    );
   });
 
   // §Bug5 §timeout-cleanup：5min ask_user 没答时 onTimeout 钩子被 fire-and-forget 触发
@@ -319,4 +322,3 @@ describe('SQLiteHumanInputBridge', () => {
     });
   });
 });
-

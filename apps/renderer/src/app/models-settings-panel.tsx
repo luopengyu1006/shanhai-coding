@@ -26,7 +26,6 @@ import { createWindowBridge, type ShanhaiApi } from '../ipc/bridge.ts';
 // ── IPC channel 集中常量（与 desktop 主进程 handler 一致）──
 const CH_LIST = 'shanhai.models.list' as const;
 const CH_ADD = 'shanhai.models.add' as const;
-const CH_UPDATE = 'shanhai.models.update' as const;
 const CH_REMOVE = 'shanhai.models.remove' as const;
 const CH_SET_DEFAULT = 'shanhai.models.setDefault' as const;
 const CH_TEST_VALIDITY = 'shanhai.models.testValidity' as const;
@@ -600,9 +599,13 @@ function AddModelForm({ api, busy, onCancel, onSaved, onError }: AddModelFormPro
       </label>
 
       {/* 字段：最大上下文（档位 + 自定义） */}
+      {/* onFocus/onBlur 挂在 fieldset 上（focus 事件会冒泡），避免在内部 div 上
+          叠加交互 handler 而不得不补一个 ARIA role。 */}
       <fieldset
         className="models-add-form-ctx"
         data-focused={focusedField === 'maxContext' ? 'true' : 'false'}
+        onFocus={() => setFocusedField('maxContext')}
+        onBlur={() => setFocusedField(null)}
       >
         <legend>
           <em className="models-add-form-label-mark">度</em>
@@ -611,12 +614,7 @@ function AddModelForm({ api, busy, onCancel, onSaved, onError }: AddModelFormPro
             <b>{formatTokens(finalMaxContext)}</b> tokens
           </span>
         </legend>
-        <div
-          className="models-add-form-ctx-presets"
-          data-testid="zh-models-ctx-presets"
-          onFocus={() => setFocusedField('maxContext')}
-          onBlur={() => setFocusedField(null)}
-        >
+        <div className="models-add-form-ctx-presets" data-testid="zh-models-ctx-presets">
           {CONTEXT_PRESETS.map((p, idx) => (
             <button
               key={p.label}
@@ -721,23 +719,26 @@ function ConfirmDestroyDialog({
     return () => window.removeEventListener('keydown', onKey);
   }, [busy, onCancel]);
 
+  // 「点空白关闭」是鼠标便利路径（键盘用户走 Esc 或下方取消按钮）。
+  //   放在 document 上而不是给遮罩 div 挂 onClick —— 后者必须补 ARIA role，
+  //   而 role="button" 又要求原生 <button>，套在含 alertdialog 的容器上语义更差。
+  useEffect(() => {
+    const onClick = (e: MouseEvent): void => {
+      const el = e.target as HTMLElement | null;
+      if (el?.dataset['scrim'] === 'true' && !busy) onCancel();
+    };
+    document.addEventListener('click', onClick);
+    return () => document.removeEventListener('click', onClick);
+  }, [busy, onCancel]);
+
   return (
-    <div
-      className="zh-confirm-scrim"
-      role="presentation"
-      data-testid="zh-models-confirm-scrim"
-      onClick={(e) => {
-        // 点 scrim 关闭（busy 时不响应）
-        if (e.target === e.currentTarget && !busy) onCancel();
-      }}
-    >
+    <div className="zh-confirm-scrim" data-scrim="true" data-testid="zh-models-confirm-scrim">
       <div
         className="zh-confirm-dialog"
         role="alertdialog"
         aria-modal="true"
         aria-labelledby="zh-models-confirm-title"
         data-testid="zh-models-confirm-dialog"
-        onClick={(e) => e.stopPropagation()}
       >
         <header className="zh-confirm-dialog-head">
           <div className="zh-confirm-dialog-stamp" aria-hidden="true">

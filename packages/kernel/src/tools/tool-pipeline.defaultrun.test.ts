@@ -8,9 +8,9 @@ import {
   asRunId,
   asSessionId,
   asToolCallId,
+  err,
   ok,
   ToolValidationError,
-  err,
 } from '@shanhai/contracts';
 import { describe, expect, it } from 'vitest';
 import { makeNoopSnapshot, ToolPipeline } from './tool-pipeline.ts';

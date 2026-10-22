@@ -7,14 +7,12 @@
 //     4) 删 session 时连带清掉该 sid 的挂起
 //     5) PendingQuestion.sessionId = 真值 sid（用于跨 session 切 tab 时 AskUserDialog 提交 IPC 用）
 
-import { asRunId, asSessionId, type AgentEvent } from '@shanhai/contracts';
+import { type AgentEvent, asRunId, asSessionId } from '@shanhai/contracts';
 import { describe, expect, it } from 'vitest';
-import { initialSessionState, sessionReducer, type SessionState } from './session-store.ts';
+import { initialSessionState, type SessionState, sessionReducer } from './session-store.ts';
 
 const SID_A = asSessionId('sess_a_00000000000000000000000000000');
 const SID_B = asSessionId('sess_b_00000000000000000000000000000');
-const RID_A = asRunId('rA1');
-const RID_B = asRunId('rB1');
 
 function questionAskedEvent(rid: string, reqId: string): AgentEvent {
   return {

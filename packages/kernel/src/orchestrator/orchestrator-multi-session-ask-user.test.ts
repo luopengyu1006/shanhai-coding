@@ -18,12 +18,7 @@
 //   为什么不直接 start()：起 run 是 async 的，ask_user 挂起时 runLoop 已 settle(handle done)。
 //     测试里走更短的路径：手动调 forwardRequestPermission / resumeHuman 验证清理语义。
 
-import {
-  asRunId,
-  asSessionId,
-  asToolCallId,
-  type HumanInputRequestId,
-} from '@shanhai/contracts';
+import { asRunId, asSessionId, asToolCallId, type HumanInputRequestId } from '@shanhai/contracts';
 import { describe, expect, it } from 'vitest';
 import { InMemoryHumanInputBridge } from './human-input-bridge.ts';
 import { InMemoryHumanInputResumeStore } from './human-input-resume-store.ts';

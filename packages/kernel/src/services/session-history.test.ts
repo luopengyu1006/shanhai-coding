@@ -421,7 +421,13 @@ describe('SessionHistoryService — §human-input §cross-restart-recovery appen
         parts: Array<{ type: string; text: string }>;
         tokens: number;
         createdAt: string;
-        meta?: { userChoice?: { questions: unknown[]; answers: Array<{ selectedLabels: string[]; questionIndex: number; header: string }>; runId: unknown } };
+        meta?: {
+          userChoice?: {
+            questions: unknown[];
+            answers: Array<{ selectedLabels: string[]; questionIndex: number; header: string }>;
+            runId: unknown;
+          };
+        };
       };
       at: string;
     };

@@ -125,10 +125,7 @@ export function removeModel(cfg: ModelsConfigFile, id: string): ModelsConfigFile
  *   现改为：id=非 null 且不在 catalog → 抛错（caller 应先 upsert 再 setActive）。
  *   id=null（清空默认）始终合法。
  */
-export function setActiveModel(
-  cfg: ModelsConfigFile,
-  id: string | null,
-): ModelsConfigFile {
+export function setActiveModel(cfg: ModelsConfigFile, id: string | null): ModelsConfigFile {
   if (id !== null && !cfg.models.some((m) => m.id === id)) {
     throw new Error(`setActiveModel: model id not in catalog: ${id}`);
   }
@@ -152,7 +149,8 @@ export function buildModelEntry(
   opts: { id?: string; now?: () => string } = {},
 ): ModelCatalogEntry {
   const now = opts.now ? opts.now() : new Date().toISOString();
-  const id = opts.id ?? input.id ?? `m-${now.replace(/[^0-9]/g, '').slice(0, 14)}-${randomSuffix()}`;
+  const id =
+    opts.id ?? input.id ?? `m-${now.replace(/[^0-9]/g, '').slice(0, 14)}-${randomSuffix()}`;
   const out: ModelCatalogEntry = {
     id,
     displayName: input.displayName,

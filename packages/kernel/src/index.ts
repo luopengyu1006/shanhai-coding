@@ -8,11 +8,11 @@ export * from './cost/global-cost-cap.ts';
 export * from './memory/index.ts';
 export * from './orchestrator/human-input-bridge.ts';
 export * from './orchestrator/human-input-resume-store.ts';
+export * from './orchestrator/orchestrator.ts';
+export * from './orchestrator/reflect-coordinator.ts';
 // §human-input §cross-restart-recovery：SQLite-backed bridge 实现（production 用）。
 //   InMemory 版保留在 human-input-bridge.ts 给单测用；runtime 装配走 SQLite 版。
 export * from './orchestrator/sqlite-human-input-bridge.ts';
-export * from './orchestrator/orchestrator.ts';
-export * from './orchestrator/reflect-coordinator.ts';
 export * from './prompt/project-knowledge-loader.ts';
 export * from './prompt/prompt-builder.ts';
 // F-2 / ADR-0026：从 desktop 重构 bootstrapRuntime 到 kernel（headless runtime 装配），

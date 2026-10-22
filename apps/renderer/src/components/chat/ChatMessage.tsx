@@ -18,8 +18,8 @@
 //     这样无论 provider 走 reasoning 通道还是 inline 块，用户都只看正文。
 // ============================================================================
 
-import { type ReactNode, useMemo, useState } from 'react';
 import type { RunStatus } from '@shanhai/contracts';
+import { type ReactNode, useMemo, useState } from 'react';
 import { Markdown } from '../../lib/markdown.tsx';
 import { splitThinkTags } from '../../lib/think-tags.ts';
 
@@ -102,7 +102,7 @@ export function UserChoiceBubble({ id, text, timestamp, meta }: UserChoiceBubble
             const a = meta.answers[i];
             return (
               <li
-                key={`${id}-q-${i}`}
+                key={`${id}-q-${q.header || q.question}`}
                 className="user-choice-question"
                 data-testid={`user-choice-question-${i}`}
               >
@@ -112,7 +112,7 @@ export function UserChoiceBubble({ id, text, timestamp, meta }: UserChoiceBubble
                   </span>
                   <span className="user-choice-question-prompt">{q.question}</span>
                   {q.multiSelect ? (
-                    <span className="user-choice-question-hint" aria-label="多选">
+                    <span className="user-choice-question-hint" role="img" aria-label="多选">
                       多选
                     </span>
                   ) : null}
@@ -121,7 +121,7 @@ export function UserChoiceBubble({ id, text, timestamp, meta }: UserChoiceBubble
                   {a?.selectedLabels.length ? (
                     a.selectedLabels.map((label) => (
                       <li
-                        key={`${id}-q-${i}-a-${label}`}
+                        key={`${id}-a-${q.header || q.question}-${label}`}
                         className="user-choice-option selected"
                         data-testid={`user-choice-option-${i}-${label}`}
                         title={q.options.find((o) => o.label === label)?.description ?? ''}

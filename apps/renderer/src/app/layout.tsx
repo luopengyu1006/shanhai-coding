@@ -7,6 +7,10 @@
 
 export type { UncommittedSnapshotBannerProps } from '../components/banners/UncommittedSnapshotBanner.tsx';
 export { UncommittedSnapshotBanner } from '../components/banners/UncommittedSnapshotBanner.tsx';
+// §human-input：ask_user 工具挂起时由 orchestrator 推 `question.asked` 事件，
+//   renderer 弹此卡片让用户答 / 取消。
+export type { AskUserDialogProps } from '../components/chat/AskUserDialog.tsx';
+export { AskUserDialog } from '../components/chat/AskUserDialog.tsx';
 // v1.83 §B：ChatMessage 拆为 UserMessageBubble + RunBubble；旧 ChatMessage 类型/组件已删除。
 //   旧 import（layout.test.tsx 等）下面 re-export 加回兼容别名 → 让 useXxx hook 的 selectXxx
 //   仍能命中至少一个组件；测试也同步改用 UserMessageBubble / RunBubble。
@@ -25,10 +29,6 @@ export type { DashboardProps } from '../components/dashboard/Dashboard.tsx';
 export { Dashboard } from '../components/dashboard/Dashboard.tsx';
 export type { PermissionDialogProps } from '../components/permission/PermissionDialog.tsx';
 export { PermissionDialog } from '../components/permission/PermissionDialog.tsx';
-// §human-input：ask_user 工具挂起时由 orchestrator 推 `question.asked` 事件，
-//   renderer 弹此卡片让用户答 / 取消。
-export type { AskUserDialogProps } from '../components/chat/AskUserDialog.tsx';
-export { AskUserDialog } from '../components/chat/AskUserDialog.tsx';
 export type { SessionListProps } from '../components/session/SessionList.tsx';
 export { SessionList } from '../components/session/SessionList.tsx';
 export type {

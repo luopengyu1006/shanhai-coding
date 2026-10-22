@@ -1,5 +1,6 @@
 export const VERSION = '0.0.0';
 
+export * from './child-env.ts';
 export * from './command-analyzer.ts';
 export * from './decision-cache.ts';
 export * from './file-backup-snapshot.ts';
@@ -11,4 +12,5 @@ export * from './sensitive-operation.ts';
 export * from './shadow-git.ts';
 export * from './snapshot-selector.ts';
 export * from './turn-snapshot-store.ts';
+export * from './untrusted-input.ts';
 export * from './workspace.ts';

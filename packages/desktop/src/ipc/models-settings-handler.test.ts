@@ -6,25 +6,19 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { asTokenCount } from '@shanhai/contracts';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import {
-  asIsoTimestamp,
-  asProviderId,
-  asTokenCount,
-} from '@shanhai/contracts';
-import {
-  attachModelsSettingsIpc,
-} from './models-settings-handler.ts';
+import { attachModelsSettingsIpc } from './models-settings-handler.ts';
 
-const FIXED_NOW = '2026-10-17T10:30:00.000Z';
-
-function makeAddParams(overrides: Partial<{
-  displayName: string;
-  model: string;
-  apiKey: string;
-  baseUrl: string | null;
-  maxContext: number;
-}> = {}) {
+function makeAddParams(
+  overrides: Partial<{
+    displayName: string;
+    model: string;
+    apiKey: string;
+    baseUrl: string | null;
+    maxContext: number;
+  }> = {},
+) {
   return {
     displayName: 'GPT-4o mini',
     modelType: 'openai' as const,
@@ -89,7 +83,7 @@ describe('models-settings-handler', () => {
       dataDir: tmpDir,
       getSessionActiveModelId: () => null,
     });
-    const r1 = handler.add(makeAddParams({ displayName: 'A' }));
+    handler.add(makeAddParams({ displayName: 'A' }));
     const r2 = handler.add(makeAddParams({ displayName: 'B' }));
     // §Bug-fix regression：第二个 add 之后 setDefault 第二个必须成功
     const set = handler.setDefault({ id: r2.model.id });
@@ -126,9 +120,7 @@ describe('models-settings-handler', () => {
     });
     handler.add(makeAddParams({ displayName: 'A' }));
     // §Bug-fix v1.92+：原静默置 null 改为抛错（用户能感知"设默认失败"）
-    expect(() => handler.setDefault({ id: 'm-ghost' })).toThrow(
-      /setDefault: model not found/,
-    );
+    expect(() => handler.setDefault({ id: 'm-ghost' })).toThrow(/setDefault: model not found/);
   });
   it('setDefault(id === null) → 清空默认（合法）', () => {
     const handler = attachModelsSettingsIpc({
@@ -199,21 +191,6 @@ describe('models-settings-handler', () => {
       },
     });
     return new Response(stream, {
-      status: 200,
-      headers: { 'content-type': 'text/event-stream' },
-    });
-  }
-
-  function makeErrorResponse(status: number, body: unknown): Response {
-    return new Response(typeof body === 'string' ? body : JSON.stringify(body), {
-      status,
-      headers: { 'content-type': 'application/json' },
-    });
-  }
-
-  function makeHangingResponse(): Response {
-    // 永不结束 + body 永不 close：测试 AbortController.timeout
-    return new Response(new ReadableStream<Uint8Array>({ start(): void { /* hang */ } }), {
       status: 200,
       headers: { 'content-type': 'text/event-stream' },
     });

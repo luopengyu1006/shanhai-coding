@@ -15,6 +15,7 @@ import {
   ToolExecutionError,
   ToolValidationError,
 } from '@shanhai/contracts';
+import { buildChildEnv } from '@shanhai/guard';
 import { externalizedRef, inlineResult, makeManifest } from './manifest.ts';
 
 const execFileP = promisify(execFile);
@@ -130,6 +131,9 @@ async function runGit(
   try {
     const { stdout, stderr } = await execFileP('git', args, {
       cwd,
+      // git 自身不装载外部代码，走 L0 即可；清洗掉宿主凭据变量，
+      //   避免 `git log -p` 的输出意外把 token 带进 trace / prompt。
+      env: buildChildEnv().env,
       maxBuffer: maxBytes ?? 4 * 1024 * 1024,
     });
     return { stdout, stderr, code: 0 };

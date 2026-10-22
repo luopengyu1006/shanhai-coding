@@ -34,7 +34,10 @@ export class InMemoryHumanInputResumeStore implements HumanInputResumeStore {
   // (sessionId, runId) → payload（按二维 key 存，互不覆盖）
   private readonly store = new Map<string, HumanInputResumePayload>();
   // requestId → (sessionId, runId) 反查索引
-  private readonly byRequestId = new Map<HumanInputRequestId, { sessionId: SessionId; runId: RunId }>();
+  private readonly byRequestId = new Map<
+    HumanInputRequestId,
+    { sessionId: SessionId; runId: RunId }
+  >();
 
   async save(payload: HumanInputResumePayload): Promise<void> {
     const k = keyOf(payload.sessionId, payload.runId);
@@ -70,9 +73,7 @@ export class InMemoryHumanInputResumeStore implements HumanInputResumeStore {
     this.store.delete(k);
   }
 
-  async findByRequestId(
-    requestId: HumanInputRequestId,
-  ): Promise<HumanInputResumePayload | null> {
+  async findByRequestId(requestId: HumanInputRequestId): Promise<HumanInputResumePayload | null> {
     const idx = this.byRequestId.get(requestId);
     if (!idx) return null;
     return this.store.get(keyOf(idx.sessionId, idx.runId)) ?? null;

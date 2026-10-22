@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { shouldKeepProcessAlive, shutdownDaemon } from './daemon-lifecycle.ts';
 /**
  * shanhai CLI 入口
  *
@@ -27,7 +28,6 @@ import {
   run,
   setInterruptRequested,
 } from './index.ts';
-import { shouldKeepProcessAlive, shutdownDaemon } from './daemon-lifecycle.ts';
 
 let sigintCount = 0;
 process.on('SIGINT', () => {

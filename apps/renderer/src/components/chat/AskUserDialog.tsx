@@ -20,9 +20,9 @@
 //     本组件 vitest 覆盖渲染 / 单选 / 多选 / 提交
 // ============================================================================
 
+import type { RunId, SessionId, UserQuestion } from '@shanhai/contracts';
 import type { ReactNode } from 'react';
 import { useMemo, useState } from 'react';
-import type { RunId, SessionId, UserQuestion } from '@shanhai/contracts';
 
 export interface AskUserDialogProps {
   visible: boolean;
@@ -60,19 +60,6 @@ export function AskUserDialog({
   }, [questions, selected]);
 
   if (!visible) return null;
-
-  // §human-input 诊断：开发模式弹卡时打 console.log，定位「弹窗没出来」断点。
-  //   正常路径下用户不应看到这条日志；出现 = props 没传对。
-  if (typeof console !== 'undefined') {
-    // eslint-disable-next-line no-console
-    console.log('[AskUserDialog] render', {
-      visible,
-      requestId,
-      runId,
-      sessionId,
-      questionCount: questions.length,
-    });
-  }
 
   function handleSingle(i: number, label: string) {
     setSelected((s) => ({ ...s, [String(i)]: label }));
@@ -135,11 +122,11 @@ export function AskUserDialog({
                     <span className="ask-user-question-header-text">{q.header}</span>
                     <span className="ask-user-question-prompt">{q.question}</span>
                     {isMulti ? (
-                      <span className="ask-user-question-hint" aria-label="多选">
+                      <span className="ask-user-question-hint" role="img" aria-label="多选">
                         多选
                       </span>
                     ) : (
-                      <span className="ask-user-question-hint" aria-label="单选">
+                      <span className="ask-user-question-hint" role="img" aria-label="单选">
                         单选
                       </span>
                     )}
