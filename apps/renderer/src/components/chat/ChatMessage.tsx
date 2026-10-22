@@ -19,7 +19,7 @@
 // ============================================================================
 
 import type { RunStatus } from '@shanhai/contracts';
-import { type ReactNode, useMemo, useState } from 'react';
+import { type ReactNode, useEffect, useMemo, useState } from 'react';
 import { Markdown } from '../../lib/markdown.tsx';
 import { splitThinkTags } from '../../lib/think-tags.ts';
 
@@ -245,6 +245,17 @@ export interface RunToolCallLite {
   startedAt: string;
 }
 
+/**
+ * §Reasoning-UI：按 LLM 轮次聚合的「思考 + 该轮工具调用」。
+ *   一轮 = 一次 LLM 调用；turns.length 即"和模型对话了几轮 / 思考了几次"。
+ *   toolCallIds 指向 RunBubbleProps.toolCalls 里的具体调用。
+ */
+export interface RunTurnView {
+  index: number;
+  reasoning: string;
+  toolCallIds: string[];
+}
+
 export interface RunBubbleProps {
   runId: string;
   /**
@@ -256,6 +267,8 @@ export interface RunBubbleProps {
   streaming: boolean;
   text: string;
   reasoning: string;
+  /** 按 LLM 轮次聚合的思考 / 工具（store 侧由事件流派生） */
+  turns: RunTurnView[];
   toolCalls: RunToolCallLite[];
   errorMessage?: string;
   startedAt: string;
@@ -286,25 +299,109 @@ const STATUS_LABEL: Record<RunBubbleProps['status'], string> = {
   timeout: '超时',
 };
 
+/**
+ * §Reasoning-UI：展示模型。
+ *
+ * 核心原则：思考不抢正文的视觉权重，但必须**始终可访问**。
+ *   - 运行中：一行状态 + 2 行「思考尾巴」速览，同时保留可展开的过程入口；
+ *   - 结束后：折叠成一行收据（思考 N 字 / N 次工具），点开看「思考 → 工具」时序；
+ *   - 失败 / 中断 / 超预算：自动展开（此时它是最有价值的证据）。
+ *
+ * 不设"短思考不展示"阈值 —— 任何思考都必须有入口，否则用户会认为内容丢失。
+ */
+const REASONING_TAIL_LINES = 2;
+const REASONING_TAIL_LINE_MAX = 160;
+
+/** 这些状态下自动展开「思考 / 运行过程」——排障优先于降噪。 */
+const FAILURE_STATUSES: ReadonlySet<RunBubbleProps['status']> = new Set([
+  'failed',
+  'aborted',
+  'interrupted',
+  'budget_exceeded',
+  'timeout',
+]);
+
 export function RunBubble(props: RunBubbleProps): ReactNode {
   const { status, streaming, text, reasoning, toolCalls, errorMessage, startedAt } = props;
+  // 防御式兜底：HMR / 旧调用方可能还没有 turns 字段
+  const turns = props.turns ?? [];
   const startedTime = formatTime(startedAt);
+  const running = status === 'running';
+  const isFailure = errorMessage !== undefined || FAILURE_STATUSES.has(status);
 
-  // v1.84：从 text 中分离 <think>…</think> 块，并合到 reasoning。
+  // 从 text 中分离 <think>…</think> 块，并合到 reasoning。
   //   - provider 通过 reasoning 通道 emit 的内容 + 内联 think 块文本一并折叠展示。
   //   - 主气泡正文只剩 content，按 Markdown 渲染。
-  const { displayText, combinedReasoning } = useMemo(() => {
+  //   - thinkingOpen：内联 think 还没闭合 → 仍在思考，正文保持为空。
+  const { displayText, combinedReasoning, thinkingOpen } = useMemo(() => {
     const split = splitThinkTags(text);
-    const inlineReasoning = split.reasoning;
-    const merged = [reasoning, inlineReasoning].filter((s) => s.trim().length > 0);
+    const merged = [reasoning, split.reasoning].filter((s) => s.trim().length > 0);
     return {
       displayText: split.content,
       combinedReasoning: merged.join('\n\n'),
+      thinkingOpen: split.open,
     };
   }, [text, reasoning]);
 
-  const isReasoningEmpty = combinedReasoning.length === 0;
-  const isToolCallsEmpty = toolCalls.length === 0;
+  const hasAnswer = displayText.trim().length > 0;
+  const hasToolCalls = toolCalls.length > 0;
+  // 按轮次展示的时间线：store 里有 turns 就直接用；
+  //   老数据 / 内联 <think>（不经过 reasoning part）则兜底成单轮，避免思考被吞。
+  const displayTurns = useMemo<RunTurnView[]>(() => {
+    if (turns.length === 0) {
+      if (combinedReasoning.length === 0 && toolCalls.length === 0) return [];
+      return [
+        {
+          index: 1,
+          reasoning: combinedReasoning,
+          toolCallIds: toolCalls.map((t) => t.toolCallId),
+        },
+      ];
+    }
+    const hasTurnReasoning = turns.some((t) => t.reasoning.trim().length > 0);
+    if (combinedReasoning.length === 0 || hasTurnReasoning) return turns;
+    // 内联 think 不产生 reasoning part：RunRecord.text 只会保留最后一轮，
+    //   因此把剥出来的思考补到最后一轮（不虚构更早轮次的内容）。
+    return turns.map((t, i) =>
+      i === turns.length - 1 ? { ...t, reasoning: combinedReasoning } : t,
+    );
+  }, [turns, combinedReasoning, toolCalls]);
+  const thinkingLength = displayTurns.reduce((n, t) => n + t.reasoning.trim().length, 0);
+  const turnCount = displayTurns.length;
+  const hasReasoning = thinkingLength > 0 || combinedReasoning.length > 0;
+  // 过程入口：只要有思考或有工具就渲染（运行中也保留，用户可随时点开看实时全文）。
+  const showProcess = hasReasoning || hasToolCalls;
+  // 尾巴取"当前这几轮"的聚合文本；兼容只有 turns 没有 reasoning 的旧数据。
+  const tailText =
+    combinedReasoning.length > 0
+      ? combinedReasoning
+      : (displayTurns[displayTurns.length - 1]?.reasoning ?? '');
+  // 运行中且还没开始输出正文 → 额外展示 2 行尾巴速览。
+  const thinkingActive = running && !hasAnswer && tailText.length > 0;
+  const activeTool = running ? (toolCalls.find((t) => t.status === 'running') ?? null) : null;
+  const durationMs =
+    running || !props.finishedAt
+      ? null
+      : Math.max(0, Date.parse(props.finishedAt) - Date.parse(startedAt));
+
+  // 正文子树只在 text / streaming 变化时重建缓存；
+  //   reasoning.delta 高频到达时，Markdown 树保持同一元素引用 → 跳过 diff。
+  const answerNode = useMemo(
+    () => (
+      <div className="text">
+        <Markdown source={displayText} />
+        {streaming ? (
+          <span className="streaming-dots" role="status" aria-label="正在输出">
+            <span />
+            <span />
+            <span />
+          </span>
+        ) : null}
+      </div>
+    ),
+    [displayText, streaming],
+  );
+
   return (
     <div
       className={`message message-assistant zh-run-bubble`}
@@ -328,45 +425,47 @@ export function RunBubble(props: RunBubbleProps): ReactNode {
           >
             {STATUS_GLYPH[status]}
           </span>
+          {durationMs !== null ? (
+            <span className="message-run-duration">{formatDuration(durationMs)}</span>
+          ) : null}
         </div>
+
+        {/* 运行态：一行状态，原地更新（不追加、不铺开思考） */}
+        {running ? (
+          <RunProgressLine
+            startedAt={startedAt}
+            activeToolName={activeTool?.name ?? null}
+            thinking={thinkingActive}
+            hasAnswer={hasAnswer}
+            toolCount={toolCalls.length}
+            turnIndex={thinkingActive ? turnCount : null}
+          />
+        ) : null}
+
         <div className="message-text-wrap">
-          {/* 主回复文本（Markdown 渲染；think 块已剥离） */}
-          {displayText.trim().length > 0 ? (
-            <div className="text">
-              <Markdown source={displayText} />
-              {streaming ? (
-                <span className="streaming-dots" role="status" aria-label="正在输出">
-                  <span />
-                  <span />
-                  <span />
-                </span>
-              ) : null}
-            </div>
-          ) : streaming ? (
-            <span className="text-muted">（正在生成…）</span>
-          ) : (
+          {/* 主回复文本（Markdown 渲染；think 块已剥离）。
+              useMemo 让 reasoning.delta 到达时不重渲染整棵 Markdown 树。 */}
+          {hasAnswer ? (
+            answerNode
+          ) : running || thinkingOpen ? null : (
             <span className="text-muted">（无文本回复）</span>
           )}
-          {!streaming && displayText.trim().length > 0 ? (
+          {!streaming && hasAnswer ? (
             <span className="message-seal-end" aria-hidden="true" />
           ) : null}
 
-          {/* 折叠：思考过程（合并 provider reasoning + 内联 think 块） */}
-          {!isReasoningEmpty ? (
-            <details className="zh-run-reasoning" open={false}>
-              <summary>
-                <span className="zh-run-reasoning-glyph" aria-hidden="true">
-                  思
-                </span>
-                <span className="zh-run-reasoning-label">思考过程</span>
-                <span className="zh-run-reasoning-meta">{combinedReasoning.length} 字</span>
-              </summary>
-              <pre className="zh-run-reasoning-body">{combinedReasoning}</pre>
-            </details>
-          ) : null}
+          {/* 运行中：只展示思考的最后两行（固定高度，不撑高气泡） */}
+          {thinkingActive ? <ReasoningTail text={tailText} /> : null}
 
-          {/* 折叠：工具调用 / 运行过程 */}
-          {!isToolCallsEmpty ? <RunToolTimeline toolCalls={toolCalls} /> : null}
+          {/* 收据 / 折叠：按 LLM 轮次展示「思考 → 该轮工具」（懒挂载，失败自动展开） */}
+          {showProcess ? (
+            <RunProcessFold
+              turns={displayTurns}
+              toolCalls={toolCalls}
+              thinkingLength={thinkingLength}
+              defaultOpen={isFailure}
+            />
+          ) : null}
 
           {/* 错误信息 */}
           {errorMessage ? (
@@ -383,84 +482,221 @@ export function RunBubble(props: RunBubbleProps): ReactNode {
   );
 }
 
-// ─── 工具调用时间线（折叠），默认开 ─────────────────────────────────────
+// ─── 运行态：一行状态 + 已用时长 ────────────────────────────────────────
 
-function RunToolTimeline({ toolCalls }: { toolCalls: RunToolCallLite[] }): ReactNode {
-  const [expandedId, setExpandedId] = useState<string | null>(null);
-  const [showAll, setShowAll] = useState(false);
-  const visible = showAll ? toolCalls : toolCalls.slice(0, 4);
-  const hidden = toolCalls.length - visible.length;
+function RunProgressLine(props: {
+  startedAt: string;
+  activeToolName: string | null;
+  thinking: boolean;
+  hasAnswer: boolean;
+  toolCount: number;
+  /** 当前正在进行的 LLM 轮次（1-based）；null 表示不在思考阶段 */
+  turnIndex: number | null;
+}): ReactNode {
+  const elapsed = useElapsedSeconds(props.startedAt);
+  const label = props.activeToolName
+    ? `正在调用 ${props.activeToolName}`
+    : props.thinking
+      ? '正在思考'
+      : props.hasAnswer
+        ? '正在输出'
+        : '准备中';
   return (
-    <details className="zh-run-tools" open={true}>
+    <div className="zh-run-progress" data-testid="zh-run-progress" aria-live="polite">
+      <span className="zh-run-progress-dot" aria-hidden="true" />
+      <span className="zh-run-progress-label">{label}</span>
+      {props.turnIndex !== null ? (
+        <span className="zh-run-progress-turn">第 {props.turnIndex} 轮</span>
+      ) : null}
+      {props.toolCount > 0 ? (
+        <span className="zh-run-progress-meta">{props.toolCount} 次调用</span>
+      ) : null}
+      <span className="zh-run-progress-elapsed">{formatDuration(elapsed * 1000)}</span>
+    </div>
+  );
+}
+
+/**
+ * 运行中每秒刷新一次已用时长；非运行态不启动定时器。
+ *   - 初值 0（而非 Date.now() - startedAt）：让 SSR / 视觉快照输出稳定，
+ *     mount 后 effect 立刻校正为真实值。
+ */
+function useElapsedSeconds(startedAt: string): number {
+  const startMs = Date.parse(startedAt);
+  const [seconds, setSeconds] = useState<number>(0);
+  useEffect(() => {
+    const calc = (): number =>
+      Number.isFinite(startMs) ? Math.max(0, Math.floor((Date.now() - startMs) / 1000)) : 0;
+    setSeconds(calc());
+    const timer = setInterval(() => setSeconds(calc()), 1000);
+    return () => clearInterval(timer);
+  }, [startMs]);
+  return seconds;
+}
+
+// ─── 运行中：思考尾巴（固定 2 行，不撑高气泡） ──────────────────────────
+
+function ReasoningTail({ text }: { text: string }): ReactNode {
+  const lines = text
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0)
+    .slice(-REASONING_TAIL_LINES)
+    .map((line) =>
+      line.length > REASONING_TAIL_LINE_MAX ? `${line.slice(0, REASONING_TAIL_LINE_MAX)}…` : line,
+    );
+  if (lines.length === 0) return null;
+  return (
+    <div className="zh-run-think-tail" data-testid="zh-run-think-tail" aria-live="polite">
+      {lines.map((line) => (
+        <div className="zh-run-think-tail-line" key={line}>
+          {line}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+// ─── 收据 / 折叠：按 LLM 轮次展示「思考 → 该轮工具」（正文懒挂载） ──────
+
+function RunProcessFold(props: {
+  turns: RunTurnView[];
+  toolCalls: RunToolCallLite[];
+  thinkingLength: number;
+  defaultOpen: boolean;
+}): ReactNode {
+  const { turns, toolCalls, thinkingLength } = props;
+  const [open, setOpen] = useState<boolean>(props.defaultOpen);
+  const [expandedTool, setExpandedTool] = useState<string | null>(null);
+  useEffect(() => {
+    // 运行结束转为失败时自动摊开证据
+    if (props.defaultOpen) setOpen(true);
+  }, [props.defaultOpen]);
+
+  const toolById = useMemo(
+    () => new Map(toolCalls.map((t) => [t.toolCallId, t] as const)),
+    [toolCalls],
+  );
+  const toolCount = toolCalls.length;
+  const turnCount = turns.length;
+  const label = toolCount > 0 ? '运行过程' : '思考过程';
+  // 「几轮对话」= 模型被调用了几次 = 思考了几次（无思考的轮次也计入）
+  const meta = [
+    `${turnCount} 轮对话`,
+    ...(toolCount > 0 ? [`${toolCount} 次工具`] : []),
+    ...(thinkingLength > 0 ? [`思考 ${thinkingLength} 字`] : []),
+  ].join(' · ');
+
+  return (
+    <details
+      className="zh-run-process"
+      data-kind={toolCount > 0 ? 'tool' : 'thinking'}
+      open={open}
+      onToggle={(e) => setOpen(e.currentTarget.open)}
+    >
       <summary>
-        <span className="zh-run-tools-glyph" aria-hidden="true">
-          器
+        <span className="zh-run-process-glyph" aria-hidden="true">
+          {toolCount > 0 ? '器' : '思'}
         </span>
-        <span className="zh-run-tools-label">运行过程</span>
-        <span className="zh-run-tools-meta">{toolCalls.length} 个工具调用</span>
-        <span className="zh-run-tools-chevron" aria-hidden="true">
+        <span className="zh-run-process-label">{label}</span>
+        <span className="zh-run-process-meta">{meta}</span>
+        <span className="zh-run-process-chevron" aria-hidden="true">
           ▾
         </span>
       </summary>
-      <ol className="zh-run-tools-list">
-        {visible.map((t, i) => {
-          const key = `${t.toolCallId}-${i}`;
-          const isOpen = expandedId === key;
-          return (
-            <li
-              key={key}
-              className="zh-run-tools-item"
-              data-status={t.status}
-              data-error={t.isError ? 'true' : 'false'}
-            >
-              <button
-                type="button"
-                className="zh-run-tools-row"
-                onClick={() => setExpandedId(isOpen ? null : key)}
-                aria-expanded={isOpen}
-              >
-                <span
-                  className="zh-run-tools-status"
-                  data-status={t.status}
-                  role="status"
-                  aria-label={STATUS_TOOL_LABEL[t.status]}
-                >
-                  {STATUS_TOOL_GLYPH[t.status]}
-                </span>
-                <span className="zh-run-tools-name">{t.name}</span>
-                {t.argsSummary ? <span className="zh-run-tools-args">{t.argsSummary}</span> : null}
-                {t.durationMs != null ? (
-                  <span className="zh-run-tools-duration">{formatDuration(t.durationMs)}</span>
-                ) : null}
-              </button>
-              {isOpen && (t.resultPreview || t.resultFull) ? (
-                <div className="zh-run-tools-preview">
-                  <div className="zh-run-tools-preview-head">
-                    <span className="zh-run-tools-preview-tag">OUTPUT</span>
-                    <span className="zh-run-tools-preview-meta">
-                      {(t.resultFull ?? '').length} chars
-                    </span>
-                  </div>
-                  <pre className="zh-run-tools-preview-body">{t.resultFull ?? t.resultPreview}</pre>
+      {/* 懒挂载：折叠时不把几万字思维链塞进 DOM */}
+      {open ? (
+        <ol className="zh-run-process-list">
+          {turns.map((turn) => {
+            const turnTools = turn.toolCallIds
+              .map((id) => toolById.get(id))
+              .filter((t): t is RunToolCallLite => t !== undefined);
+            if (turn.reasoning.length === 0 && turnTools.length === 0) return null;
+            return (
+              <li className="zh-run-turn" key={`turn:${turn.index}`}>
+                <div className="zh-run-turn-head">
+                  <span className="zh-run-turn-badge">第 {turn.index} 轮</span>
+                  <span className="zh-run-turn-meta">
+                    {turn.reasoning.length > 0 ? `思考 ${turn.reasoning.length} 字` : '本轮无思考'}
+                    {turnTools.length > 0 ? ` · ${turnTools.length} 个工具` : ''}
+                  </span>
                 </div>
-              ) : null}
-            </li>
-          );
-        })}
-      </ol>
-      {hidden > 0 ? (
-        <button
-          type="button"
-          className="zh-run-tools-show-more"
-          onClick={(e) => {
-            e.preventDefault();
-            setShowAll(true);
-          }}
-        >
-          展开剩余 {hidden} 个…
-        </button>
+                {turn.reasoning.length > 0 ? (
+                  <div className="zh-run-turn-thinking">
+                    <span className="zh-run-process-step-label" aria-hidden="true">
+                      思
+                    </span>
+                    <pre className="zh-run-reasoning-body">{turn.reasoning}</pre>
+                  </div>
+                ) : null}
+                {turnTools.length > 0 ? (
+                  <ol className="zh-run-turn-tools">
+                    {turnTools.map((tool) => (
+                      <RunToolRow
+                        key={tool.toolCallId}
+                        tool={tool}
+                        expanded={expandedTool === tool.toolCallId}
+                        onToggle={() =>
+                          setExpandedTool(expandedTool === tool.toolCallId ? null : tool.toolCallId)
+                        }
+                      />
+                    ))}
+                  </ol>
+                ) : null}
+              </li>
+            );
+          })}
+        </ol>
       ) : null}
     </details>
+  );
+}
+
+/** 单个工具调用行；点击展开输出。 */
+function RunToolRow(props: {
+  tool: RunToolCallLite;
+  expanded: boolean;
+  onToggle(): void;
+}): ReactNode {
+  const { tool, expanded } = props;
+  return (
+    <li
+      className="zh-run-tools-item"
+      data-status={tool.status}
+      data-error={tool.isError ? 'true' : 'false'}
+    >
+      <button
+        type="button"
+        className="zh-run-tools-row"
+        onClick={props.onToggle}
+        aria-expanded={expanded}
+      >
+        <span
+          className="zh-run-tools-status"
+          data-status={tool.status}
+          role="status"
+          aria-label={STATUS_TOOL_LABEL[tool.status]}
+        >
+          {STATUS_TOOL_GLYPH[tool.status]}
+        </span>
+        <span className="zh-run-tools-name">{tool.name}</span>
+        {tool.argsSummary ? <span className="zh-run-tools-args">{tool.argsSummary}</span> : null}
+        {tool.durationMs != null ? (
+          <span className="zh-run-tools-duration">{formatDuration(tool.durationMs)}</span>
+        ) : null}
+      </button>
+      {expanded && (tool.resultPreview || tool.resultFull) ? (
+        <div className="zh-run-tools-preview">
+          <div className="zh-run-tools-preview-head">
+            <span className="zh-run-tools-preview-tag">OUTPUT</span>
+            <span className="zh-run-tools-preview-meta">
+              {(tool.resultFull ?? '').length} chars
+            </span>
+          </div>
+          <pre className="zh-run-tools-preview-body">{tool.resultFull ?? tool.resultPreview}</pre>
+        </div>
+      ) : null}
+    </li>
   );
 }
 

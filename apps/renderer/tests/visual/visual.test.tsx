@@ -68,8 +68,11 @@ const CASES: PreviewCase[] = [
       'message-system',
       'message-user',
       'message-assistant',
-      // RunBubble 内的运行过程折叠块（详情 list 用 button 渲染每个 tool row）
+      // §Reasoning-UI：思考 + 工具合成一条时间线；失败用例自动展开出工具行
+      'zh-run-process',
+      '运行过程',
       'zh-run-tools-name',
+      'run_command',
       'data-streaming="true"',
       '山海编码',
     ],

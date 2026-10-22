@@ -959,7 +959,13 @@ export class Orchestrator {
 
       this.states.set(sessionId, 'llm_stream');
       const chatResult = await this.consumeChatStream(sessionId, runId, req, signal, toolCalls);
-      const { fullText, finishReason, overflowDetected, usage: turnUsage } = chatResult;
+      const {
+        fullText,
+        fullReasoning,
+        finishReason,
+        overflowDetected,
+        usage: turnUsage,
+      } = chatResult;
       // §Cost-fix：把本轮 LLM 累加进 runUsage；run 结束时（正常 + overflow-failed）会派发
       runUsage.promptTokens += turnUsage.promptTokens;
       runUsage.completionTokens += turnUsage.completionTokens;
@@ -1087,8 +1093,12 @@ export class Orchestrator {
 
       // M3-12：本轮的 assistant 文本入消息流
       if (fullText.length > 0) pushRunMessage('assistant', fullText);
-      if (fullText.length > 0) {
-        const msg = this.assembleAssistantMessage(fullText, toolCalls);
+      // §Reasoning-UI：每一轮 LLM 调用都要落一条 assistant message ——
+      //   - 只有推理、没有正文：思考内容需要回看；
+      //   - 只有工具调用、没有正文/推理：renderer 靠 message.completed 划分"第 N 轮"，
+      //     否则这一轮会被错误并入上一轮。
+      if (fullText.length > 0 || fullReasoning.length > 0 || toolCalls.length > 0) {
+        const msg = this.assembleAssistantMessage(fullText, toolCalls, fullReasoning);
         await this.appendEventAndEmit(
           sessionId,
           {
@@ -2312,6 +2322,8 @@ export class Orchestrator {
     toolCalls: ToolCallDraft[],
   ): Promise<{
     fullText: string;
+    /** 本轮推理模型的思维链文本（reasoning_delta 累加）；普通模型为空串 */
+    fullReasoning: string;
     finishReason: StreamFinishReason;
     overflowDetected?: { httpStatus: number; providerMessage: string };
     /** §Cost-fix：本轮 LLM 调用累加出的 usage；runLoop 用它做 per-run 累加。 */
@@ -2326,6 +2338,7 @@ export class Orchestrator {
   }> {
     let finishReason: StreamFinishReason = 'stop';
     let fullText = '';
+    let fullReasoning = '';
     let overflowHttpStatus: number | undefined;
     let overflowProviderMessage: string | undefined;
     const argsBuffers: string[] = [];
@@ -2364,6 +2377,14 @@ export class Orchestrator {
             messageId: this.makeMessageId(),
             text: chunk.text,
           });
+        } else if (chunk.type === 'reasoning_delta') {
+          // §Reasoning-UI：推理模型的思维链单独成流，不再静默丢弃。
+          //   - 实时：emit reasoning.delta → renderer 只更新「思考尾巴 / 折叠块」，
+          //     不进入正文；
+          //   - 落库：本轮结束后随 assistant message 的 reasoning part 持久化，
+          //     重启 / 切会话仍可回看。
+          fullReasoning += chunk.text;
+          this.emit(sessionId, { kind: 'reasoning.delta', runId, text: chunk.text });
         } else if (chunk.type === 'tool_call_delta') {
           applyToolCallDelta(chunk, toolCalls, argsBuffers);
         } else if (chunk.type === 'finish') {
@@ -2416,6 +2437,7 @@ export class Orchestrator {
       ) {
         return {
           fullText,
+          fullReasoning,
           finishReason,
           overflowDetected: {
             httpStatus: overflowHttpStatus,
@@ -2433,6 +2455,7 @@ export class Orchestrator {
       }
       return {
         fullText,
+        fullReasoning,
         finishReason: resolveEffectiveFinishReason(finishReason, toolCalls),
         usage: {
           promptTokens: accPrompt,
@@ -3035,11 +3058,15 @@ export class Orchestrator {
   private assembleAssistantMessage(
     text: string,
     toolCalls: Array<{ id: ToolCallId; name: string; args: unknown }>,
+    reasoning = '',
   ): Message {
     return {
       id: newMessageId(),
       role: 'assistant',
+      // §Reasoning-UI：reasoning part 只服务于 UI 回看 / 审计，
+      //   不进 messageLog（buildAssistantLlmMessage 不读它），不污染下一轮 prompt。
       parts: [
+        ...(reasoning ? ([{ type: 'reasoning', text: reasoning }] as const) : []),
         ...(text ? ([{ type: 'text', text }] as const) : []),
         ...toolCalls.map(
           (c) => ({ type: 'tool_use', id: c.id, name: c.name, input: c.args }) as const,

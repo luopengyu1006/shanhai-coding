@@ -8,9 +8,12 @@
  *
  * 行为约定：
  *   1. 提取所有完整闭合的 `<think>...</think>` 块，块内文本拼到 `reasoning`。
- *   2. 剩余文本（含未闭合的 `<think>...`、文末裸 `</think>`）归到 `content`。
- *   3. 不区分大小写（`<think>` / `THINK` 都认），允许行首有空白。
- *   4. 块内容按出现顺序拼接（每个块之间用换行分隔，便于可读）。
+ *   2. 未闭合的 `<think>...`（流式中）也归到 `reasoning`，并用 `open=true`
+ *      告知渲染层"还在思考" —— 绝不能留在 `content` 里被当成正文渲染，
+ *      否则任务执行期间整段思维链会刷满中栏。
+ *   3. 剩余正文（含文末裸 `</think>`）归到 `content`。
+ *   4. 不区分大小写（`<think>` / `THINK` 都认），允许行首有空白。
+ *   5. 块内容按出现顺序拼接（每个块之间用换行分隔，便于可读）。
  *
  * 与 store 的关系：
  *   本工具是无副作用的纯函数，渲染层（RunBubble）调用它把 `text` 拆成
@@ -22,17 +25,20 @@ export interface ThinkTagSplit {
   reasoning: string;
   /** 去掉了 think 块之后的正文（保留其余字符原样） */
   content: string;
+  /** 是否存在尚未闭合的 think 块（流式进行中） */
+  open: boolean;
 }
 
 const THINK_OPEN = '<think>';
 const THINK_CLOSE = '</think>';
 
 export function splitThinkTags(input: string): ThinkTagSplit {
-  if (input.length === 0) return { reasoning: '', content: '' };
+  if (input.length === 0) return { reasoning: '', content: '', open: false };
 
   const reasoningParts: string[] = [];
   const contentParts: string[] = [];
   let cursor = 0;
+  let open = false;
 
   while (cursor < input.length) {
     const openIdx = findOpenTag(input, cursor);
@@ -53,8 +59,10 @@ export function splitThinkTags(input: string): ThinkTagSplit {
     // 闭合标签不要求行首边界（`inline` 之类没有空白的内联写法常见）
     const closeIdx = findCloseTag(input, afterOpen);
     if (closeIdx < 0) {
-      // 还没有遇到闭合标记 → 视作未结束，全部保留到 content（避免吞字）
-      contentParts.push(input.slice(openIdx));
+      // 还没有遇到闭合标记 → 仍在思考：这段是"正在生成"的推理，归 reasoning，
+      //   不能当正文渲染（否则流式期间整段思维链会刷满中栏）。
+      reasoningParts.push(input.slice(afterOpen));
+      open = true;
       break;
     }
     const inner = input.slice(afterOpen, closeIdx);
@@ -69,6 +77,7 @@ export function splitThinkTags(input: string): ThinkTagSplit {
   return {
     reasoning: reasoningParts.join('\n\n').trim(),
     content: contentParts.join('').replace(/^\n+/, ''),
+    open,
   };
 }
 

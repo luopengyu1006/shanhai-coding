@@ -316,6 +316,12 @@ function projectRuns(
       streaming: r.streaming,
       text: r.text,
       reasoning: r.reasoning,
+      // ?? []：兼容 HMR / 旧 store 里没有 turns 字段的 run（避免整段气泡渲染崩溃）
+      turns: (r.turns ?? []).map((t) => ({
+        index: t.index,
+        reasoning: t.reasoning,
+        toolCallIds: t.toolCallIds,
+      })),
       startedAt: r.startedAt,
       ...(r.finishedAt !== undefined ? { finishedAt: r.finishedAt } : {}),
       ...(r.errorMessage !== undefined ? { errorMessage: r.errorMessage } : {}),

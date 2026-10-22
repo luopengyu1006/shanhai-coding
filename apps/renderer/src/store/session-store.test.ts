@@ -241,6 +241,176 @@ describe('sessionReducer — Run 聚合 (v1.83 §B)', () => {
     expect(getRecord(s).startedAt).toBe(startedAt);
   });
 
+  // §Reasoning-UI：思考内容随 assistant message 的 reasoning part 落库，
+  //   历史回放（无 reasoning.delta）必须能从 parts 回填到 run.reasoning。
+  it('message.completed 从 reasoning part 回填思考内容（历史回放）', () => {
+    const histAt = '2026-01-01T00:00:05.000Z';
+    const s = sessionReducer(initialSessionState, {
+      type: 'event',
+      sessionId: SID_A,
+      event: {
+        kind: 'message.completed',
+        runId: RID_R1,
+        at: histAt as never,
+        message: {
+          id: 'm1' as never,
+          role: 'assistant',
+          parts: [
+            { type: 'reasoning', text: '第一轮思考' },
+            { type: 'text', text: '回答' },
+          ],
+          tokens: 0 as never,
+          createdAt: histAt as never,
+          compactionLevel: 0 as never,
+          meta: {},
+        },
+      },
+    });
+    expect(getRecord(s).reasoning).toBe('第一轮思考');
+    expect(getRecord(s).text).toBe('回答');
+  });
+
+  it('实时 reasoning.delta + message.completed 不会重复累加同一段思考', () => {
+    let s = sessionReducer(initialSessionState, {
+      type: 'event',
+      sessionId: SID_A,
+      event: { kind: 'run.started', runId: RID_R1, at: '2026-01-01T00:00:00.000Z' as never },
+    });
+    s = sessionReducer(s, {
+      type: 'event',
+      sessionId: SID_A,
+      event: reasoningEv('先看文件再回答'),
+    });
+    s = sessionReducer(s, {
+      type: 'event',
+      sessionId: SID_A,
+      event: {
+        kind: 'message.completed',
+        runId: RID_R1,
+        message: {
+          id: 'm1' as never,
+          role: 'assistant',
+          parts: [
+            { type: 'reasoning', text: '先看文件再回答' },
+            { type: 'text', text: '好了' },
+          ],
+          tokens: 0 as never,
+          createdAt: '2026-01-01T00:00:01.000Z' as never,
+          compactionLevel: 0 as never,
+          meta: {},
+        },
+      },
+    });
+    expect(getRecord(s).reasoning).toBe('先看文件再回答');
+  });
+
+  it('多轮 run 的 reasoning parts 按轮次追加（不互相覆盖）', () => {
+    const mk = (text: string, id: string): AgentEvent => ({
+      kind: 'message.completed',
+      runId: RID_R1,
+      message: {
+        id: id as never,
+        role: 'assistant',
+        parts: [{ type: 'reasoning', text }],
+        tokens: 0 as never,
+        createdAt: '2026-01-01T00:00:00.000Z' as never,
+        compactionLevel: 0 as never,
+        meta: {},
+      },
+    });
+    let s = sessionReducer(initialSessionState, {
+      type: 'event',
+      sessionId: SID_A,
+      event: mk('第一轮', 'm1'),
+    });
+    s = sessionReducer(s, { type: 'event', sessionId: SID_A, event: mk('第二轮', 'm2') });
+    expect(getRecord(s).reasoning).toBe('第一轮\n\n第二轮');
+  });
+
+  // §Reasoning-UI：按 LLM 轮次聚合「思考 + 该轮工具」，轮数即对话轮数
+  it('reasoning.delta 与 tool.call.started 按轮次归组', () => {
+    let s = sessionReducer(initialSessionState, {
+      type: 'event',
+      sessionId: SID_A,
+      event: { kind: 'run.started', runId: RID_R1, at: '2026-01-01T00:00:00.000Z' as never },
+    });
+    s = sessionReducer(s, { type: 'event', sessionId: SID_A, event: reasoningEv('先看文件') });
+    s = sessionReducer(s, { type: 'event', sessionId: SID_A, event: toolStarted('read_file', {}) });
+    s = sessionReducer(s, { type: 'event', sessionId: SID_A, event: reasoningEv('再改文件') });
+    s = sessionReducer(s, { type: 'event', sessionId: SID_A, event: toolStarted('edit_file', {}) });
+    expect(getRecord(s).turns).toEqual([
+      { index: 1, reasoning: '先看文件', toolCallIds: ['read_file'] },
+      { index: 2, reasoning: '再改文件', toolCallIds: ['edit_file'] },
+    ]);
+  });
+
+  it('历史回放：message.completed + tool.call.started 重建轮次结构', () => {
+    const mk = (reasoning: string, id: string): AgentEvent => ({
+      kind: 'message.completed',
+      runId: RID_R1,
+      at: '2026-01-01T00:00:05.000Z' as never,
+      message: {
+        id: id as never,
+        role: 'assistant',
+        parts: [{ type: 'reasoning', text: reasoning }],
+        tokens: 0 as never,
+        createdAt: '2026-01-01T00:00:05.000Z' as never,
+        compactionLevel: 0 as never,
+        meta: {},
+      },
+    });
+    let s = sessionReducer(initialSessionState, {
+      type: 'event',
+      sessionId: SID_A,
+      event: mk('第一轮思考', 'm1'),
+    });
+    s = sessionReducer(s, { type: 'event', sessionId: SID_A, event: toolStarted('read_file', {}) });
+    s = sessionReducer(s, { type: 'event', sessionId: SID_A, event: mk('第二轮思考', 'm2') });
+    s = sessionReducer(s, {
+      type: 'event',
+      sessionId: SID_A,
+      event: toolStarted('edit_file', {}),
+    });
+    expect(getRecord(s).turns).toEqual([
+      { index: 1, reasoning: '第一轮思考', toolCallIds: ['read_file'] },
+      { index: 2, reasoning: '第二轮思考', toolCallIds: ['edit_file'] },
+    ]);
+  });
+
+  // §Reasoning-UI：内联 think 派模型（网关把思维链塞进正文）也必须逐轮入账，
+  //   否则 RunRecord.text 每轮被替换 → 只有最后一轮有思考。
+  it('内联 think 按轮次入账：每一轮都保留自己的思考', () => {
+    const mk = (text: string, id: string): AgentEvent => ({
+      kind: 'message.completed',
+      runId: RID_R1,
+      at: '2026-01-01T00:00:05.000Z' as never,
+      message: {
+        id: id as never,
+        role: 'assistant',
+        parts: [{ type: 'text', text }],
+        tokens: 0 as never,
+        createdAt: '2026-01-01T00:00:05.000Z' as never,
+        compactionLevel: 0 as never,
+        meta: {},
+      },
+    });
+    let s = sessionReducer(initialSessionState, {
+      type: 'event',
+      sessionId: SID_A,
+      event: mk('<think>第一轮内联思考</think>\n我先看看文件', 'm1'),
+    });
+    s = sessionReducer(s, { type: 'event', sessionId: SID_A, event: toolStarted('read_file', {}) });
+    s = sessionReducer(s, {
+      type: 'event',
+      sessionId: SID_A,
+      event: mk('<think>第二轮内联思考</think>\n好了', 'm2'),
+    });
+    expect(getRecord(s).turns).toEqual([
+      { index: 1, reasoning: '第一轮内联思考', toolCallIds: ['read_file'] },
+      { index: 2, reasoning: '第二轮内联思考', toolCallIds: [] },
+    ]);
+  });
+
   // §P2-D-fix：run.completed 用 ev.at 作 finishedAt
   it('run.completed 用 ev.at 作 finishedAt', () => {
     const startedAt = '2026-01-01T00:00:00.000Z';
@@ -1012,6 +1182,7 @@ describe('sessionReducer — PLAN P8 seq 守卫', () => {
             sessionId: SID_A,
             text: 'old',
             reasoning: '',
+            turns: [],
             streaming: true,
             status: 'running',
             toolCalls: [],

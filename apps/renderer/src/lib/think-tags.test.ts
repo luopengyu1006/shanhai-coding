@@ -3,12 +3,12 @@ import { splitThinkTags } from './think-tags.ts';
 
 describe('lib/splitThinkTags', () => {
   it('空字符串返回空字段', () => {
-    expect(splitThinkTags('')).toEqual({ reasoning: '', content: '' });
+    expect(splitThinkTags('')).toEqual({ reasoning: '', content: '', open: false });
   });
 
   it('没有 think 标签时原样保留到 content', () => {
     const raw = '# 标题\n正文段落';
-    expect(splitThinkTags(raw)).toEqual({ reasoning: '', content: raw });
+    expect(splitThinkTags(raw)).toEqual({ reasoning: '', content: raw, open: false });
   });
 
   it('单个闭合块：正文剥离到 content，块内容到 reasoning', () => {
@@ -25,11 +25,28 @@ describe('lib/splitThinkTags', () => {
     expect(content).toBe('中间\n尾部');
   });
 
-  it('未闭合的 <think>… 视作正文保留（不吞字）', () => {
+  it('未闭合的 <think>… 归到 reasoning 并标记 open（流式中不刷正文）', () => {
     const raw = '<think>还没想好';
-    const { reasoning, content } = splitThinkTags(raw);
-    expect(reasoning).toBe('');
-    expect(content).toBe('<think>还没想好');
+    const { reasoning, content, open } = splitThinkTags(raw);
+    expect(reasoning).toBe('还没想好');
+    expect(content).toBe('');
+    expect(open).toBe(true);
+  });
+
+  it('未闭合块之前的正文保留，之后的内容归 reasoning', () => {
+    const raw = '答案开头\n<think>继续推理';
+    const { reasoning, content, open } = splitThinkTags(raw);
+    expect(reasoning).toBe('继续推理');
+    expect(content.trim()).toBe('答案开头');
+    expect(open).toBe(true);
+  });
+
+  it('闭合块后接未闭合块：前者保留，后者标记 open', () => {
+    const raw = '<think>A</think>\n正文\n<think>B';
+    const { reasoning, content, open } = splitThinkTags(raw);
+    expect(reasoning).toBe('A\n\nB');
+    expect(content.trim()).toBe('正文');
+    expect(open).toBe(true);
   });
 
   it('大小写不敏感（<think> / <think> 都识别）', () => {

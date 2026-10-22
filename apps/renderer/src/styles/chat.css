@@ -2080,6 +2080,14 @@
   color: color-mix(in srgb, var(--zh-bronze-strong) 70%, var(--zh-ink-mute));
 }
 
+.message-run-duration {
+  margin-left: 8px;
+  font-family: var(--zh-font-mono);
+  font-size: 10px;
+  letter-spacing: 0.08em;
+  color: var(--zh-ink-mute);
+}
+
 .text-muted {
   color: var(--zh-ink-mute);
   font-family: var(--zh-font-serif);
@@ -2087,65 +2095,75 @@
   letter-spacing: 0.06em;
 }
 
-/* ── 折叠块：思考过程 ───────────────────────────────────────────── */
-.zh-run-reasoning {
-  margin-top: 12px;
-  border-top: 1px solid color-mix(in srgb, var(--zh-jade-strong) 22%, transparent);
-  padding-top: 8px;
-}
-.zh-run-reasoning > summary {
+/* ── 运行态：一行状态（原地更新，不占正文） ────────────────────── */
+.zh-run-progress {
   display: flex;
   align-items: center;
   gap: 8px;
-  cursor: pointer;
-  list-style: none;
+  margin: 2px 0 8px;
   font-family: var(--zh-font-serif);
   font-size: 11px;
-  letter-spacing: 0.32em;
+  letter-spacing: 0.12em;
+  color: color-mix(in srgb, var(--zh-jade-strong) 75%, var(--zh-ink-mute));
+}
+.zh-run-progress-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--zh-jade-strong);
+  animation: zh-pulse-glow 1.6s ease-in-out infinite;
+}
+.zh-run-progress-turn {
+  padding: 0 6px;
+  border-radius: 3px;
+  border: 1px solid color-mix(in srgb, var(--zh-jade-strong) 28%, transparent);
+  font-family: var(--zh-font-mono);
+  font-size: 9.5px;
+  letter-spacing: 0.08em;
   color: color-mix(in srgb, var(--zh-jade-strong) 80%, var(--zh-ink-mute));
 }
-.zh-run-reasoning > summary::-webkit-details-marker {
-  display: none;
+.zh-run-progress-meta {
+  color: var(--zh-ink-mute);
+  letter-spacing: 0.06em;
 }
-.zh-run-reasoning-glyph {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 18px;
-  height: 18px;
-  border: 1px solid color-mix(in srgb, var(--zh-jade-strong) 35%, transparent);
-  border-radius: 4px;
-  font-size: 12px;
-  color: var(--zh-jade-strong);
-}
-.zh-run-reasoning-meta {
+.zh-run-progress-elapsed {
   margin-left: auto;
+  font-family: var(--zh-font-mono);
   font-size: 10px;
-  letter-spacing: 0.24em;
   color: var(--zh-ink-mute);
 }
-.zh-run-reasoning-body {
-  margin: 8px 0 0;
-  padding: 12px 14px;
-  background: color-mix(in srgb, var(--zh-jade-strong) 6%, var(--zh-screen));
-  border-radius: 6px;
-  font-family: ui-monospace, "Microsoft YaHei Mono", monospace;
-  font-size: 12px;
+
+/* ── 运行中：思考尾巴（固定 2 行，顶部渐隐） ────────────────────── */
+.zh-run-think-tail {
+  position: relative;
+  margin-top: 8px;
+  padding: 8px 12px;
+  max-height: 52px;
+  overflow: hidden;
+  border-left: 1px dashed color-mix(in srgb, var(--zh-jade-strong) 30%, transparent);
+  font-family: var(--zh-font-mono);
+  font-size: 11px;
   line-height: 1.7;
-  color: color-mix(in srgb, var(--zh-ink) 88%, var(--zh-jade-strong));
-  white-space: pre-wrap;
-  word-break: break-word;
-  max-height: 240px;
-  overflow: auto;
+  color: var(--zh-ink-mute);
+  background: color-mix(in srgb, var(--zh-jade-strong) 3%, transparent);
+  mask-image: linear-gradient(180deg, transparent 0, #000 22%);
+}
+.zh-run-think-tail-line {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
-/* ── 折叠块：运行过程（工具调用时间线） ───────────────────────────── */
-.zh-run-tools {
+/* ── 折叠块：过程时间线（思考 + 工具按发生顺序交错） ─────────────── */
+.zh-run-process {
   margin-top: 12px;
-  border-top: 1px solid color-mix(in srgb, var(--zh-bronze-strong) 28%, transparent);
+  border-top: 1px solid color-mix(in srgb, var(--zh-bronze-strong) 24%, transparent);
   padding-top: 8px;
 }
-.zh-run-tools > summary {
+.zh-run-process[data-kind="thinking"] {
+  border-top-color: color-mix(in srgb, var(--zh-jade-strong) 22%, transparent);
+}
+.zh-run-process > summary {
   display: flex;
   align-items: center;
   gap: 8px;
@@ -2156,10 +2174,13 @@
   letter-spacing: 0.32em;
   color: color-mix(in srgb, var(--zh-bronze-strong) 90%, var(--zh-ink-mute));
 }
-.zh-run-tools > summary::-webkit-details-marker {
+.zh-run-process[data-kind="thinking"] > summary {
+  color: color-mix(in srgb, var(--zh-jade-strong) 80%, var(--zh-ink-mute));
+}
+.zh-run-process > summary::-webkit-details-marker {
   display: none;
 }
-.zh-run-tools-glyph {
+.zh-run-process-glyph {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -2170,28 +2191,117 @@
   font-size: 12px;
   color: var(--zh-bronze-strong);
 }
-.zh-run-tools-meta {
+.zh-run-process[data-kind="thinking"] .zh-run-process-glyph {
+  border-color: color-mix(in srgb, var(--zh-jade-strong) 35%, transparent);
+  color: var(--zh-jade-strong);
+}
+.zh-run-process-meta {
   margin-left: auto;
   font-size: 10px;
   letter-spacing: 0.24em;
   color: var(--zh-ink-mute);
 }
-.zh-run-tools-chevron {
+.zh-run-process-chevron {
   display: inline-block;
   transition: transform 160ms ease;
   color: var(--zh-ink-mute);
 }
-.zh-run-tools[open] > summary .zh-run-tools-chevron {
+.zh-run-process[open] > summary .zh-run-process-chevron {
   transform: rotate(180deg);
 }
 
-.zh-run-tools-list {
+.zh-run-process-list {
   list-style: none;
   margin: 8px 0 0;
   padding: 0;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 8px;
+  max-height: 46vh;
+  overflow-y: auto;
+  scrollbar-color: rgba(226, 59, 43, 0.24) transparent;
+}
+
+/* 每一轮：头部（第 N 轮 + 该轮统计）→ 思考 → 该轮工具 */
+.zh-run-turn {
+  position: relative;
+  padding: 8px 0 10px 12px;
+  border-left: 1px solid color-mix(in srgb, var(--zh-bronze-strong) 22%, transparent);
+}
+.zh-run-turn:last-child {
+  padding-bottom: 0;
+}
+.zh-run-turn::before {
+  content: "";
+  position: absolute;
+  left: -3px;
+  top: 12px;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--zh-bronze-strong) 60%, transparent);
+}
+.zh-run-turn-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+.zh-run-turn-badge {
+  font-family: var(--zh-font-serif);
+  font-size: 10px;
+  letter-spacing: 0.22em;
+  color: color-mix(in srgb, var(--zh-bronze-strong) 85%, var(--zh-ink-mute));
+}
+.zh-run-turn-meta {
+  margin-left: auto;
+  font-size: 9.5px;
+  letter-spacing: 0.1em;
+  color: var(--zh-ink-mute);
+}
+.zh-run-turn-thinking {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+.zh-run-turn-tools {
+  list-style: none;
+  margin: 6px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.zh-run-process-step-label {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 16px;
+  height: 16px;
+  margin-top: 6px;
+  border-radius: 3px;
+  border: 1px solid color-mix(in srgb, var(--zh-jade-strong) 30%, transparent);
+  font-family: var(--zh-font-serif);
+  font-size: 10px;
+  color: var(--zh-jade-strong);
+}
+
+.zh-run-reasoning-body {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  padding: 10px 12px;
+  background: color-mix(in srgb, var(--zh-jade-strong) 5%, var(--zh-screen));
+  border-radius: 6px;
+  font-family: ui-monospace, "Microsoft YaHei Mono", monospace;
+  font-size: 12px;
+  line-height: 1.7;
+  color: color-mix(in srgb, var(--zh-ink) 88%, var(--zh-jade-strong));
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 220px;
+  overflow: auto;
 }
 .zh-run-tools-item {
   border-left: 2px solid color-mix(in srgb, var(--zh-bronze-strong) 40%, transparent);

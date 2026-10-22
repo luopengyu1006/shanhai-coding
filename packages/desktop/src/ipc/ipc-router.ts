@@ -185,6 +185,18 @@ interface PendingTextDelta {
   bytes: number;
 }
 
+/**
+ * §Reasoning-UI：推理模型的思维链增量缓冲。
+ *   reasoning.delta 没有 messageId（推理不属于某条 message），按 runId 合并。
+ *   与 text.delta 共用 16ms flush 窗口，避免两路各自计时导致交错抖动。
+ */
+interface PendingReasoningDelta {
+  sessionId: string;
+  runId: RunId;
+  text: string;
+  bytes: number;
+}
+
 interface PendingProgress {
   sessionId: string;
   toolCallId: ToolCallId;
@@ -218,6 +230,8 @@ export class IpcRouter {
   private readonly runtime: import('../runtime/runtime-bootstrap.ts').RuntimeHandle;
 
   private textBuffers = new Map<string, PendingTextDelta>();
+  /** §Reasoning-UI：runId → 思维链增量缓冲（与 textBuffers 共用 flush 定时器） */
+  private reasoningBuffers = new Map<string, PendingReasoningDelta>();
   private textFlushTimer: NodeJS.Timeout | null = null;
 
   private progressBuffer = new Map<string, PendingProgress>();
@@ -2135,10 +2149,14 @@ export class IpcRouter {
       this.sink.pendingDeltaCount() > PENDING_BACKPRESSER_THRESHOLD;
 
     switch (ev.kind) {
-      case 'text.delta':
-      case 'reasoning.delta': {
+      case 'text.delta': {
         if (backpressured) return;
         this.bufferText(env.sessionId, ev);
+        return;
+      }
+      case 'reasoning.delta': {
+        if (backpressured) return;
+        this.bufferReasoning(env.sessionId, ev);
         return;
       }
       case 'tool.call.progress': {
@@ -2204,10 +2222,49 @@ export class IpcRouter {
     });
   }
 
+  /**
+   * §Reasoning-UI：思维链增量按 runId 合并。
+   *   之前 reasoning.delta 走到 bufferText 后被 `ev.kind !== 'text.delta'` 静默丢弃
+   *   —— renderer 的「思考过程」永远是空的，思考只能靠内联 <think> 文本混在正文里。
+   */
+  private bufferReasoning(sessionId: string, ev: AgentEvent): void {
+    if (ev.kind !== 'reasoning.delta') return;
+    const buf = this.reasoningBuffers.get(ev.runId) ?? {
+      sessionId,
+      runId: ev.runId,
+      text: '',
+      bytes: 0,
+    };
+    buf.text += ev.text;
+    buf.bytes += Buffer.byteLength(ev.text, 'utf-8');
+    this.reasoningBuffers.set(ev.runId, buf);
+    if (buf.bytes >= TEXT_BATCH_MAX_BYTES) {
+      this.flushReasoningBuffer(ev.runId);
+      return;
+    }
+    if (!this.textFlushTimer) {
+      this.textFlushTimer = setTimeout(() => this.flushAllTextBuffers(), this.textBatchMs);
+    }
+  }
+
+  private flushReasoningBuffer(runId: string): void {
+    const buf = this.reasoningBuffers.get(runId);
+    if (!buf) return;
+    this.reasoningBuffers.delete(runId);
+    if (buf.text.length === 0) return;
+    this.forward({
+      sessionId: buf.sessionId,
+      event: { kind: 'reasoning.delta', runId: buf.runId, text: buf.text },
+    });
+  }
+
   private flushAllTextBuffers(): void {
     this.textFlushTimer = null;
     for (const [messageId] of this.textBuffers) {
       this.flushTextBuffer(messageId);
+    }
+    for (const [runId] of this.reasoningBuffers) {
+      this.flushReasoningBuffer(runId);
     }
   }
 

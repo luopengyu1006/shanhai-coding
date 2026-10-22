@@ -36,6 +36,7 @@ import { AskUserDialog } from './components/chat/AskUserDialog.tsx';
 import {
   RunBubble,
   type RunToolCallLite,
+  type RunTurnView,
   UserChoiceBubble,
   UserMessageBubble,
 } from './components/chat/ChatMessage.tsx';
@@ -201,6 +202,8 @@ export interface AppProps {
       streaming: boolean;
       text: string;
       reasoning: string;
+      /** §Reasoning-UI：按 LLM 轮次聚合的思考 / 工具（见 RunTurnView） */
+      turns: RunTurnView[];
       startedAt: string;
       finishedAt?: string;
       errorMessage?: string;
@@ -1575,6 +1578,7 @@ function InterleavedConversation(props: {
         streaming: x.r.streaming,
         text: x.r.text,
         reasoning: x.r.reasoning,
+        turns: x.r.turns,
         toolCalls,
         startedAt: x.r.startedAt,
         ...(x.r.finishedAt !== undefined ? { finishedAt: x.r.finishedAt } : {}),
@@ -1585,6 +1589,7 @@ function InterleavedConversation(props: {
         streaming: boolean;
         text: string;
         reasoning: string;
+        turns: RunTurnView[];
         toolCalls: RunToolCallLite[];
         startedAt: string;
         finishedAt?: string;

@@ -146,6 +146,7 @@ describe('applyStoreToProps — runs / busy / dashboard', () => {
             sessionId: SID_A,
             text: 'hello',
             reasoning: '',
+            turns: [],
             streaming: false,
             status: 'completed' as const,
             toolCalls: [],
@@ -234,6 +235,7 @@ describe('applyStoreToProps — runs 投影结构', () => {
             sessionId: SID_A,
             text: 'streamed',
             reasoning: 'thinking',
+            turns: [{ index: 1, reasoning: 'thinking', toolCallIds: ['tc1' as never] }],
             streaming: true,
             status: 'running' as const,
             toolCalls: [
@@ -254,6 +256,9 @@ describe('applyStoreToProps — runs 投影结构', () => {
     const merged = applyStoreToProps(base, store);
     expect(merged.runsBySession?.[SID_A]?.[0]?.text).toBe('streamed');
     expect(merged.runsBySession?.[SID_A]?.[0]?.reasoning).toBe('thinking');
+    expect(merged.runsBySession?.[SID_A]?.[0]?.turns).toEqual([
+      { index: 1, reasoning: 'thinking', toolCallIds: ['tc1'] },
+    ]);
     expect(merged.runsBySession?.[SID_A]?.[0]?.toolCalls.length).toBe(1);
     expect(merged.runsBySession?.[SID_A]?.[0]?.toolCalls[0]?.name).toBe('shell');
   });

@@ -186,6 +186,7 @@ describe('session-store — P0 per-session running 选择器', () => {
             sessionId: SID,
             text: '',
             reasoning: '',
+            turns: [],
             streaming: false,
             status: 'running',
             toolCalls: [],

@@ -36,6 +36,7 @@ import type {
   ToolCallId,
   UserQuestion,
 } from '@shanhai/contracts';
+import { splitThinkTags } from '../lib/think-tags.ts';
 
 /**
  * §C.2：单条消息条目。
@@ -114,6 +115,28 @@ export interface RunToolCall {
   durationMs?: number;
 }
 
+/**
+ * §Reasoning-UI：按 LLM 轮次聚合「思考 + 该轮产出的工具调用」。
+ *
+ *   一次 run 里模型可能被调用多轮：
+ *     第 1 轮：思考 → 调 read_file ×2
+ *     第 2 轮：思考 → 调 edit_file
+ *     第 3 轮：思考 → 给出最终答复
+ *   每轮结束都会有一条 assistant message.completed，随后才是该轮的工具调用。
+ *   因此 turns 既能表达"这段思考调用了哪些工具"，也能直接给出
+ *   "和 LLM 对话了几轮 / 思考了几次"。
+ *
+ *   turns 由事件流派生，不单独持久化；历史回放走同一 reducer，重启后可重建。
+ */
+export interface RunTurn {
+  /** 从 1 开始的 LLM 轮次 */
+  index: number;
+  /** 该轮模型产生的思维链（多次 delta 合并） */
+  reasoning: string;
+  /** 该轮模型请求的工具调用（按请求顺序） */
+  toolCallIds: ToolCallId[];
+}
+
 /** §v1.83：单次 run 累计（run.started → run.completed） */
 export interface RunRecord {
   runId: RunId;
@@ -121,8 +144,10 @@ export interface RunRecord {
   sessionId: SessionId;
   /** 聚合的最终文本（assistant 主气泡内容） */
   text: string;
-  /** 折叠"思考过程"里展示的推理文本 */
+  /** 折叠"思考过程"里展示的推理文本（所有轮次的聚合，便于尾巴 / 字数统计） */
   reasoning: string;
+  /** 按 LLM 轮次聚合的「思考 + 工具」结构（渲染过程时间线用） */
+  turns: RunTurn[];
   /** 当前是否还在跑 */
   streaming: boolean;
   /** 最终状态：'running' | RunStatus（completed/failed/interrupted/budget_exceeded/awaiting_user） */
@@ -336,6 +361,7 @@ function ensureRunRecord(
     sessionId,
     text: '',
     reasoning: '',
+    turns: [],
     streaming: true,
     status: 'running',
     toolCalls: [],
@@ -372,6 +398,51 @@ function patchRun(
 
 function getRun(state: SessionState, sessionId: SessionId, runId: RunId): RunRecord | undefined {
   return (state.runsBySession[sessionId] ?? []).find((r) => r.runId === runId);
+}
+
+// ─── §Reasoning-UI：按 LLM 轮次维护「思考 + 工具」 ──────────────────────
+
+/**
+ * 进入下一轮：只有当上一轮已经产生过工具调用时才真正开新轮。
+ *   - 同一轮内 reasoning.delta → message.completed → tool.call.* 的顺序是固定的，
+ *     所以 message.completed 不该立刻开新轮（该轮工具还在后面）；
+ *   - 下一次 reasoning.delta / message.completed 到来时，上一轮已有工具 → 才是新轮。
+ */
+function advanceTurn(turns: RunTurn[]): RunTurn[] {
+  const last = turns[turns.length - 1];
+  if (!last) return [{ index: 1, reasoning: '', toolCallIds: [] }];
+  if (last.toolCallIds.length > 0) {
+    return [...turns, { index: last.index + 1, reasoning: '', toolCallIds: [] }];
+  }
+  return turns;
+}
+
+/** 把一段完整思考并入"当前轮"（不推进轮次；空串/重复内容安全）。 */
+function mergeTurnReasoning(turns: RunTurn[], text: string): RunTurn[] {
+  const trimmed = text.trim();
+  if (trimmed.length === 0) return turns;
+  const base = turns.length > 0 ? turns : advanceTurn(turns);
+  const last = base[base.length - 1]!;
+  if (!last.reasoning) {
+    return [...base.slice(0, -1), { ...last, reasoning: trimmed }];
+  }
+  // 实时 delta 已累加 → 命中即跳过，避免同一段思考写两遍
+  if (last.reasoning.includes(trimmed)) return base;
+  return [...base.slice(0, -1), { ...last, reasoning: `${last.reasoning}\n\n${trimmed}` }];
+}
+
+/** 实时推理增量：并入当前轮（必要时先开新轮）。 */
+function appendTurnReasoning(turns: RunTurn[], text: string): RunTurn[] {
+  if (text.length === 0) return turns;
+  return mergeTurnReasoning(advanceTurn(turns), text);
+}
+
+/** 工具调用挂到当前轮（即刚刚结束的那次 LLM 调用所请求的工具）。 */
+function attachToolToTurn(turns: RunTurn[], toolCallId: ToolCallId): RunTurn[] {
+  const base: RunTurn[] = turns.length > 0 ? turns : [{ index: 1, reasoning: '', toolCallIds: [] }];
+  const last = base[base.length - 1]!;
+  if (last.toolCallIds.includes(toolCallId)) return base;
+  return [...base.slice(0, -1), { ...last, toolCallIds: [...last.toolCallIds, toolCallId] }];
 }
 
 /** 简短摘要工具参数 */
@@ -634,6 +705,7 @@ function reduceEvent(state: SessionState, sessionId: SessionId, ev: AgentEvent):
         ...patchRun(baseState, sessionId, ev.runId, (cur) => ({
           ...cur,
           reasoning: cur.reasoning + ev.text,
+          turns: appendTurnReasoning(cur.turns, ev.text),
         })),
         lastAction: 'event:reasoning.delta',
       };
@@ -645,6 +717,17 @@ function reduceEvent(state: SessionState, sessionId: SessionId, ev: AgentEvent):
         .filter((p) => p.type === 'text' || p.type === 'reasoning')
         .map((p) => (p.type === 'text' ? p.text : ''))
         .join('');
+      // 思考内容有两条来源：
+      //   1) provider 的 reasoning part（reasoning_content / Anthropic thinking）；
+      //   2) 内联在 text 里的 think 标签（不少网关把思维链塞进正文）。
+      //   必须两条都按"本轮"入账 —— 否则内联派模型只有最后一轮能拿到思考
+      //   （RunRecord.text 每轮会被替换，历史轮次的 think 就丢了）。
+      const fromParts = m.parts
+        .filter((p) => p.type === 'reasoning')
+        .map((p) => p.text)
+        .filter((s) => s.trim().length > 0)
+        .join('\n\n');
+      const inlineReasoning = splitThinkTags(text).reasoning;
       const r = getRun(state, sessionId, ev.runId);
       // §P2-D-fix：历史重放时 ev.at 是历史时间戳；缺省时（实时）走 now
       const evAt = ev.at;
@@ -653,6 +736,18 @@ function reduceEvent(state: SessionState, sessionId: SessionId, ev: AgentEvent):
         ...patchRun(baseState, sessionId, ev.runId, (cur) => ({
           ...cur,
           text: text.length > 0 ? text : cur.text,
+          ...(fromParts.length === 0
+            ? {}
+            : cur.reasoning.length === 0
+              ? { reasoning: fromParts }
+              : cur.reasoning.includes(fromParts)
+                ? {}
+                : { reasoning: `${cur.reasoning}\n\n${fromParts}` }),
+          // 一轮只推进一次，随后把两路思考都并入本轮（merge 内部去重）
+          turns: mergeTurnReasoning(
+            mergeTurnReasoning(advanceTurn(cur.turns), fromParts),
+            inlineReasoning,
+          ),
           streaming: false,
           // 注意：这里**不再**用 ev.at 覆盖 startedAt。
           //   多轮 run（含 steer 插话）里每轮都会发 message.completed，
@@ -686,6 +781,7 @@ function reduceEvent(state: SessionState, sessionId: SessionId, ev: AgentEvent):
               startedAt: toolStartedAt,
             },
           ],
+          turns: attachToolToTurn(cur.turns, ev.toolCallId),
         };
       });
     }
@@ -740,7 +836,12 @@ function reduceEvent(state: SessionState, sessionId: SessionId, ev: AgentEvent):
                     }),
               },
             ];
-        return { ...cur, toolCalls: nextToolCalls };
+        return {
+          ...cur,
+          toolCalls: nextToolCalls,
+          // stub 场景（先 completed 后无 started）也要挂到当前轮；重复调用是幂等的
+          turns: attachToolToTurn(cur.turns, ev.toolCallId),
+        };
       });
     }
     case 'tool.call.progress': {

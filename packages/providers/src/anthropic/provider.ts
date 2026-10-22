@@ -511,8 +511,12 @@ function* applyContentBlockDelta(
     yield { type: 'text_delta', text: delta['text'] };
   } else if (delta['type'] === 'input_json_delta' && typeof delta['partial_json'] === 'string') {
     block.inputJsonBuf += delta['partial_json'];
+  } else if (delta['type'] === 'thinking_delta' && typeof delta['thinking'] === 'string') {
+    // §Reasoning-UI：扩展思考（extended thinking）同样作为思维链暴露给上层，
+    //   不再静默丢弃 —— kernel 会转成 reasoning.delta 并在结束后折叠展示。
+    if (state.ttftMs === 0) state.ttftMs = now - state.startMs;
+    yield { type: 'reasoning_delta', text: delta['thinking'] };
   }
-  // thinking_delta 跳过（§5.4 未规定使用方）
 }
 
 function applyMessageDelta(state: AnthropicStreamState, evt: Record<string, unknown>): void {
