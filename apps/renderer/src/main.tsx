@@ -1,6 +1,7 @@
 import type {
   CheckpointPlanView,
   CheckpointRollbackView,
+  PendingInput,
   RunStatus,
   SensitiveFinding,
   TurnCheckpointView,
@@ -72,6 +73,15 @@ export interface AppProps {
   // docs/PLAN-multi-session-parallel P5：并行运行中 sessionId 集合（侧栏徽标 + tab 状态）；
   //   由 store-to-props.mergeSessionStore 从 runsBySession.streaming 派生。
   runningSessionIds?: readonly string[];
+  /**
+   * P0/P1：当前 active session 是否有 run 在跑（per-session，不是全局 busy）。
+   *   InputBox / ModelSwitcher 用它 —— 多会话并行时 A 在跑不影响 B 的输入。
+   */
+  activeSessionBusy?: boolean;
+  /** P1：当前 active session 排队中的消息（主进程真相源的投影） */
+  pendingInputs?: readonly PendingInput[];
+  /** P1：取消一条排队中的消息 */
+  onCancelPendingInput?: (pendingId: string) => void;
   // §11.2 / §19 M5-15 — YOLO 状态
   //   visible=true 时 YoloPanel 自动渲染；TTL 由 YoloPanelContainer 每 1s 刷新
   yolo: {
@@ -997,6 +1007,44 @@ function ZhLeftSidebar(props: {
   );
 }
 
+/**
+ * P1：运行中排队的消息条（输入框上方）。
+ *   数据来自主进程 pending_input.updated 事件；这里只做展示 + 取消。
+ */
+function QueuedInputBar(props: {
+  items: readonly PendingInput[];
+  onCancel?: (pendingId: string) => void;
+}): ReactNode {
+  return (
+    <div className="zh-queued-bar" role="status" aria-live="polite">
+      <div className="zh-queued-head">
+        <span className="zh-queued-count">排队中 · {props.items.length} 条</span>
+        <span className="zh-queued-hint">当前任务结束后自动发送</span>
+      </div>
+      <ul className="zh-queued-list">
+        {props.items.map((item, i) => (
+          <li key={item.id} className="zh-queued-item">
+            <span className="zh-queued-index">{i + 1}</span>
+            <span className="zh-queued-text" title={item.text}>
+              {item.text}
+            </span>
+            {props.onCancel ? (
+              <button
+                type="button"
+                className="zh-queued-cancel"
+                onClick={() => props.onCancel?.(item.id)}
+                aria-label={`取消排队消息 ${i + 1}`}
+              >
+                取消
+              </button>
+            ) : null}
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
 function ZhCenterColumn(props: {
   visibleMessages: AppProps['messages'];
   tools: AppProps['tools'];
@@ -1008,6 +1056,9 @@ function ZhCenterColumn(props: {
   onSend: AppProps['onSend'];
   onInterrupt?: AppProps['onInterrupt'];
   busy: boolean;
+  /** P1：当前会话排队中的消息 */
+  pendingInputs?: readonly PendingInput[];
+  onCancelPendingInput?: (pendingId: string) => void;
   // §19 M5+ / v1.92+ Models-rescue：mid-run 切模型的救援 replay callback
   //   父组件 buildHistoryForSend 构造 history → 调 session.send
   onRescueSend?: (input: { sessionId: string; text: string; history: unknown[] }) => void;
@@ -1060,6 +1111,12 @@ function ZhCenterColumn(props: {
         </div>
       )}
       <div className="zh-input-area">
+        {props.pendingInputs && props.pendingInputs.length > 0 ? (
+          <QueuedInputBar
+            items={props.pendingInputs}
+            {...(props.onCancelPendingInput ? { onCancel: props.onCancelPendingInput } : {})}
+          />
+        ) : null}
         <div className="zh-input-wrap">
           <InputBox
             // §P2-A：以 activeSessionId 作为草稿命名空间。
@@ -1324,7 +1381,11 @@ export function App(props: AppProps): ReactNode {
           isEmpty={isCenterEmpty}
           onSend={wrappedOnSend}
           onInterrupt={props.onInterrupt}
-          busy={props.busy}
+          busy={props.activeSessionBusy ?? props.busy}
+          {...(props.pendingInputs ? { pendingInputs: props.pendingInputs } : {})}
+          {...(props.onCancelPendingInput
+            ? { onCancelPendingInput: props.onCancelPendingInput }
+            : {})}
           lastUserText={lastUserText}
           catalogVersion={catalogVersion}
           inputEpoch={inputEpoch}

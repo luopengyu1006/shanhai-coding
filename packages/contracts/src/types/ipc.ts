@@ -1,5 +1,6 @@
 import type { AgentEvent } from './agent-event.ts';
 import type { IsoTimestamp, ProfileId, RunId, SessionId, TaskId } from './ids.ts';
+import type { PendingInput, SendMode } from './pending-input.ts';
 import type { AllowScope, PermissionRule, PermissionTier, UserQuestion } from './permission.ts';
 import type { McpServerStatus, McpTransport } from './plugin.ts';
 import type { EnqueueInput, ScheduledTask, TaskKind } from './task.ts';
@@ -93,6 +94,9 @@ export type IpcChannel =
   | 'shanhai.session.open'
   | 'shanhai.session.send'
   | 'shanhai.session.interrupt'
+  // 运行中输入队列（P1）：列出 / 取消该会话排队中的消息
+  | 'shanhai.session.pending.list'
+  | 'shanhai.session.pending.cancel'
   | 'shanhai.session.close'
   | 'shanhai.session.subscribe'
   | 'shanhai.session.unsubscribe'
@@ -295,6 +299,12 @@ export interface SessionTitleGenerateResult {
 export interface SessionSendParams {
   sessionId: SessionId;
   text: string;
+  /**
+   * 运行中输入的发送模式（缺省 'auto'）：
+   *   - 'auto'：会话空闲 → 立即起 run；已有 run → 主进程入队
+   *   - 'queue'：强制入队
+   */
+  mode?: SendMode;
   attachments?: Array<{ kind: 'image' | 'audio' | 'file'; mimeType: string; data: string }>;
 }
 
@@ -458,6 +468,34 @@ export interface BudgetStatusResult {
 export interface SessionSendResult {
   runId: RunId;
   messageId: string;
+  /** true = 消息已进入该会话的待发送队列（当前 run 结束后自动发送） */
+  queued?: boolean;
+  /** queued=true 时本次入队的条目 */
+  pending?: PendingInput;
+  /** queued=true 时该会话当前的完整队列 */
+  pendingAll?: readonly PendingInput[];
+}
+
+/** shanhai.session.pending.list params */
+export interface PendingInputListParams {
+  sessionId: SessionId;
+}
+
+/** shanhai.session.pending.list result */
+export interface PendingInputListResult {
+  pending: readonly PendingInput[];
+}
+
+/** shanhai.session.pending.cancel params */
+export interface PendingInputCancelParams {
+  sessionId: SessionId;
+  pendingId: string;
+}
+
+/** shanhai.session.pending.cancel result */
+export interface PendingInputCancelResult {
+  cancelled: boolean;
+  pending: readonly PendingInput[];
 }
 
 export interface SessionInterruptParams {
@@ -777,6 +815,8 @@ export const IPC_WHITELIST: readonly IpcChannel[] = [
   'shanhai.session.open',
   'shanhai.session.send',
   'shanhai.session.interrupt',
+  'shanhai.session.pending.list',
+  'shanhai.session.pending.cancel',
   'shanhai.session.close',
   'shanhai.session.subscribe',
   'shanhai.session.unsubscribe',

@@ -12,6 +12,7 @@ import type {
 import type { LoopGuardAction, LoopGuardKind } from './loopguard.ts';
 import type { CompactionLevel, MemoryLayer } from './memory.ts';
 import type { Message } from './message.ts';
+import type { PendingInput } from './pending-input.ts';
 import type { PermissionDecision, PermissionDetail, UserQuestion } from './permission.ts';
 import type { RunStatus, RunUsage } from './run.ts';
 import type { RecoveryPoint } from './session.ts';
@@ -174,6 +175,19 @@ export type AgentEvent =
       kind: 'runtime.recovered';
       sessionId: SessionId;
       recoveryPoint: RecoveryPoint;
+    }
+  | {
+      /**
+       * 运行中输入队列变更（P1）。
+       *   - pending：该会话当前排队中的全部条目（真相源在主进程）
+       *   - dispatched：本次变更刚刚派发了一条（renderer 据此把 user 气泡落到消息流）
+       *     renderer 侧不会为排队中的消息做乐观插入，避免「排队中也算历史」。
+       */
+      kind: 'pending_input.updated';
+      sessionId: SessionId;
+      pending: readonly PendingInput[];
+      dispatched?: { id: string; text: string };
+      at: IsoTimestamp;
     };
 
 export type AgentEventKind = AgentEvent['kind'];

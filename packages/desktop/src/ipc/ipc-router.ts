@@ -43,10 +43,14 @@ import type {
   McpUpdateParams,
   McpUpdateResult,
   MessageId,
+  PendingInput,
+  PendingInputCancelResult,
+  PendingInputListResult,
   PermissionRule,
   PoolStatusResult,
   RunId,
   ScheduledTask,
+  SendMode,
   SessionAggregateResult,
   SessionCacheHitResult,
   SessionId,
@@ -90,6 +94,7 @@ import {
 // §B.3.a：RouterSink 类型与 sink 装饰器在 ipc-sink.ts 维护（无 Electron 依赖）。
 // 这里 re-export 保持向后兼容（外部 import { RouterSink } from '.../ipc-router'）。
 import type { RouterSink } from './ipc-sink.ts';
+import { SessionInputQueue } from './session-input-queue.ts';
 
 // re-export：verbatimModuleSyntax 下需要显式 type-only 形式
 export type { RouterSink };
@@ -258,6 +263,14 @@ export class IpcRouter {
   private readonly subsBySession = new Map<SessionId, Map<number, SessionSubscription>>();
   private nextSubscriptionId = 1;
 
+  // P1：会话级待发送队列（运行中继续输入 → 入队，run 结束后自动派发）
+  private readonly inputQueue = new SessionInputQueue();
+  // 防止同会话 drain 重入（run 完成回调 + 手动发送可能同时触发）
+  private readonly drainingSessions = new Set<SessionId>();
+  // 每会话一个 run.completed 监听：队列非空期间保证任何收尾路径都能继续消费
+  //   （send / resume / ask_user 超时 / interrupt 都由这里兜底）
+  private readonly queueWatchers = new Map<SessionId, () => void>();
+
   constructor(opts: RouterOptions) {
     if (!opts.sink) {
       // 默认 sink：转发到 console（仅 dev 模式；生产应注入 webContents.send）
@@ -396,6 +409,9 @@ export class IpcRouter {
       channel !== 'shanhai.session.history.load' &&
       // §P2-D — session.delete 与 history.load 同源（不需 pool）
       channel !== 'shanhai.session.delete' &&
+      // P1 — 排队输入的查询 / 取消（只操作内存队列，不需 pool）
+      channel !== 'shanhai.session.pending.list' &&
+      channel !== 'shanhai.session.pending.cancel' &&
       channel !== 'shanhai.session.tags.set' &&
       channel !== 'shanhai.session.archive' &&
       channel !== 'shanhai.session.export' &&
@@ -458,6 +474,10 @@ export class IpcRouter {
       // §Bug-fix：renderer 把已有 user/assistant turn 按时间交错合并后传入；
       //   normalizeHistoryTurns 进一步白名单收敛。
       history?: unknown;
+      /** P1：'auto' | 'queue'（缺省 auto） */
+      mode?: string;
+      /** P1：取消排队条目时使用 */
+      pendingId?: string;
     };
     const sessionId = params.sessionId as SessionId | undefined;
 
@@ -469,7 +489,17 @@ export class IpcRouter {
       case 'shanhai.session.close':
         return this.handleSessionClose(sessionId);
       case 'shanhai.session.send':
-        return this.handleSessionSend(sessionId, params.text, params.history);
+        return this.handleSessionSend(
+          sessionId,
+          params.text,
+          params.history,
+          params.mode === 'queue' ? 'queue' : 'auto',
+        );
+      // P1：运行中输入队列（列出 / 取消）
+      case 'shanhai.session.pending.list':
+        return this.handlePendingInputList(sessionId);
+      case 'shanhai.session.pending.cancel':
+        return this.handlePendingInputCancel(sessionId, params.pendingId);
       // 会话级目录绑定：每条会话独立绑定项目目录（多项目并行）
       case 'shanhai.session.setWorkspace':
         return this.handleSessionSetWorkspace(envObj);
@@ -661,6 +691,9 @@ export class IpcRouter {
 
   private handleSessionClose(sessionId: SessionId | undefined): unknown {
     if (!sessionId) return notFoundSessionError('session.close');
+    // P1：关闭会话即丢弃未派发的排队消息
+    if (this.inputQueue.clear(sessionId) > 0) this.emitPendingInputs(sessionId);
+    this.releaseQueueWatcherIfIdle(sessionId);
     const released = this.pool?.release(sessionId) ?? false;
     return { ok: true, result: { released } };
   }
@@ -985,6 +1018,12 @@ export class IpcRouter {
         deleteAll,
         includeArchived,
       });
+      // P1：被删会话的排队消息一并丢弃（否则 run 结束后还会往已删会话里发）
+      const clearedIds = deleteAll ? this.inputQueue.clearAll() : ((ids ?? []) as SessionId[]);
+      for (const sid of clearedIds) {
+        if (deleteAll || this.inputQueue.clear(sid) > 0) this.emitPendingInputs(sid);
+        this.releaseQueueWatcherIfIdle(sid);
+      }
       return {
         ok: true,
         result: { deletedCount },
@@ -1001,12 +1040,197 @@ export class IpcRouter {
     }
   }
 
+  /**
+   * P1 — 运行中发送：当前会话已有 active run → 入队；否则直接派发。
+   *   mode='queue' 时即使空闲也先入队再立即 drain（走同一通道，语义一致）。
+   */
   private async handleSessionSend(
     sessionId: SessionId | undefined,
     text: unknown,
     history: unknown,
+    mode: SendMode = 'auto',
   ): Promise<unknown> {
     if (!sessionId) return notFoundSessionError('session.send');
+    if (typeof text !== 'string' || text.trim().length === 0) {
+      return {
+        ok: false,
+        error: makeError('E_BAD_REQUEST', 'session.send: text required', false),
+      };
+    }
+    const value = text.trim();
+    const activeRunId = this.activeRunIdOf(sessionId);
+    // ask_user 挂起时 run 已经收尾（activeRunId=null），但用户应先回答问题卡。
+    //   此时新消息入队，等 resume / cancel / timeout 后再派发。
+    const awaitingUser = this.orchestratorStateOf(sessionId) === 'awaiting_user';
+    if (mode === 'queue' || activeRunId !== null || awaitingUser) {
+      const pending = this.inputQueue.enqueue(sessionId, value);
+      this.ensureQueueWatcher(sessionId);
+      this.emitPendingInputs(sessionId);
+      if (activeRunId === null && !awaitingUser) {
+        // 强制 queue 但当前空闲 → 立刻走排队通道派发
+        void this.drainNextPending(sessionId);
+      }
+      return {
+        ok: true,
+        result: {
+          runId: '' as RunId,
+          messageId: '',
+          queued: true,
+          pending,
+          pendingAll: this.inputQueue.list(sessionId),
+        },
+      };
+    }
+    return this.dispatchUserMessage(sessionId, value, history);
+  }
+
+  /** P1：列出该会话排队中的消息。 */
+  private handlePendingInputList(sessionId: SessionId | undefined): unknown {
+    if (!sessionId) return notFoundSessionError('session.pending.list');
+    return {
+      ok: true,
+      result: { pending: this.inputQueue.list(sessionId) } satisfies PendingInputListResult,
+    };
+  }
+
+  /** P1：取消一条排队中的消息（只影响未派发的消息）。 */
+  private handlePendingInputCancel(
+    sessionId: SessionId | undefined,
+    pendingId: string | undefined,
+  ): unknown {
+    if (!sessionId) return notFoundSessionError('session.pending.cancel');
+    if (!pendingId) {
+      return {
+        ok: false,
+        error: makeError('E_BAD_REQUEST', 'session.pending.cancel: pendingId required', false),
+      };
+    }
+    const cancelled = this.inputQueue.cancel(sessionId, pendingId);
+    this.emitPendingInputs(sessionId);
+    this.releaseQueueWatcherIfIdle(sessionId);
+    return {
+      ok: true,
+      result: {
+        cancelled,
+        pending: this.inputQueue.list(sessionId),
+      } satisfies PendingInputCancelResult,
+    };
+  }
+
+  /** 该会话当前 active runId；orchestrator 未提供探测能力时返回 null（旧 runtime 兼容）。 */
+  private activeRunIdOf(sessionId: SessionId): RunId | null {
+    const orch = this.runtime.orchestrator as unknown as {
+      getActiveRunId?: (sid: SessionId) => RunId | null;
+    };
+    return typeof orch.getActiveRunId === 'function' ? orch.getActiveRunId(sessionId) : null;
+  }
+
+  /** 该会话 orchestrator 状态；旧 runtime / 单测 stub 缺失时视为空闲。 */
+  private orchestratorStateOf(sessionId: SessionId): string {
+    try {
+      return this.runtime.orchestrator.getState(sessionId);
+    } catch {
+      return 'await_input';
+    }
+  }
+
+  /**
+   * 队列非空期间监听该会话的 run.completed。
+   *   目的：覆盖所有 run 收尾路径（正常完成 / 中断 / ask_user resume / 超时），
+   *   避免「队列卡住等下一条 run 才恢复」。
+   */
+  private ensureQueueWatcher(sessionId: SessionId): void {
+    if (this.queueWatchers.has(sessionId)) return;
+    try {
+      const off = this.runtime.orchestrator.subscribe(sessionId, (ev) => {
+        if (ev.kind !== 'run.completed') return;
+        // awaiting_user 只是挂起，不是本轮真正结束 —— 等人回答后再消费
+        if (ev.status === 'awaiting_user') return;
+        // 让 orchestrator.cleanupRun 先清掉 activeRunBySession，再尝试 drain
+        queueMicrotask(() => {
+          void this.drainNextPending(sessionId);
+        });
+      });
+      this.queueWatchers.set(sessionId, off);
+    } catch {
+      // 单测 stub / 旧 runtime 没有 subscribe → 由 done handler 兜底
+    }
+  }
+
+  /** 队列清空后释放监听，避免长期持有。 */
+  private releaseQueueWatcherIfIdle(sessionId: SessionId): void {
+    if (this.inputQueue.has(sessionId)) return;
+    const off = this.queueWatchers.get(sessionId);
+    if (!off) return;
+    try {
+      off();
+    } catch {
+      /* swallow */
+    }
+    this.queueWatchers.delete(sessionId);
+  }
+
+  /** 把队列最新状态推给 renderer（renderer 不自行维护队列真相）。 */
+  private emitPendingInputs(sessionId: SessionId, dispatched?: { id: string; text: string }): void {
+    this.forward({
+      sessionId,
+      event: {
+        kind: 'pending_input.updated',
+        sessionId,
+        pending: this.inputQueue.list(sessionId),
+        ...(dispatched ? { dispatched } : {}),
+        at: new Date().toISOString() as IsoTimestamp,
+      },
+    });
+  }
+
+  /**
+   * 队列消费：当前 run 结束后取队首派发。
+   *   - 有 active run / 正在 drain → 直接返回（由下一次 run 完成回调再触发）
+   *   - 派发失败 → 条目放回队首，保留用户输入
+   */
+  private async drainNextPending(sessionId: SessionId): Promise<void> {
+    if (this.drainingSessions.has(sessionId)) return;
+    if (this.activeRunIdOf(sessionId) !== null) return;
+    this.drainingSessions.add(sessionId);
+    let next: PendingInput | undefined;
+    try {
+      next = this.inputQueue.shift(sessionId);
+      if (!next) {
+        this.releaseQueueWatcherIfIdle(sessionId);
+        return;
+      }
+      const res = (await this.dispatchUserMessage(sessionId, next.text, undefined, next.id)) as {
+        ok?: boolean;
+      };
+      if (res?.ok === false) {
+        this.inputQueue.unshift(sessionId, next);
+        this.ensureQueueWatcher(sessionId);
+        this.emitPendingInputs(sessionId);
+      } else {
+        this.releaseQueueWatcherIfIdle(sessionId);
+      }
+    } catch {
+      if (next) {
+        this.inputQueue.unshift(sessionId, next);
+        this.ensureQueueWatcher(sessionId);
+        this.emitPendingInputs(sessionId);
+      }
+    } finally {
+      this.drainingSessions.delete(sessionId);
+    }
+  }
+
+  /**
+   * 真正起一轮 run：落 user message → beginTurn → orchestrator.start。
+   *   调用前必须保证该会话没有 active run（handleSessionSend / drainNextPending 已保证）。
+   */
+  private async dispatchUserMessage(
+    sessionId: SessionId,
+    text: string,
+    history: unknown,
+    dispatchedPendingId?: string,
+  ): Promise<unknown> {
     try {
       this.pool?.acquire(sessionId);
     } catch (e) {
@@ -1045,6 +1269,11 @@ export class IpcRouter {
         // eslint-disable-next-line no-console
         console.warn(`[ipc] appendUserMessage failed for ${sessionId}:`, e);
       }
+    }
+    // P1：队列派发 → 通知 renderer 把这条 user 消息落进消息流（renderer 排队时
+    //   不做乐观插入，避免排队中的消息被当成历史）。
+    if (dispatchedPendingId) {
+      this.emitPendingInputs(sessionId, { id: dispatchedPendingId, text });
     }
     // docs/PLAN-multi-session-parallel P4：history 单一事实源（main 侧 EventStore）。
     //   旧实现：完全信任 renderer 上送的 history。后果：renderer 没收到的后台完成
@@ -1130,7 +1359,7 @@ export class IpcRouter {
       //   - §0.1 hard rule 10：不抛错，吞 release 抛错（不应抛，runtime pool 已幂等）
       void out.done
         .catch(() => undefined)
-        .then(() => {
+        .then(async (outcome) => {
           try {
             this.pool?.release(sessionId);
           } catch {
@@ -1140,19 +1369,19 @@ export class IpcRouter {
           //   * 无论 done resolve / reject 都要执行，避免留下永远 pending 的行
           //   * 老版本 runtime / 单测 stub 可能没有 turnCheckpoints → 直接跳过
           try {
-            void this.runtime.turnCheckpoints
-              .finalizeTurn({
-                sessionId,
-                runId: out.runId,
-                workspaceRoot: workspaceRoot ?? '',
-              })
-              .catch((err: unknown) => {
-                // eslint-disable-next-line no-console
-                console.warn('[ipc] turnCheckpoint.finalizeTurn failed:', err);
-              });
+            await this.runtime.turnCheckpoints.finalizeTurn({
+              sessionId,
+              runId: out.runId,
+              workspaceRoot: workspaceRoot ?? '',
+            });
           } catch (err) {
             // eslint-disable-next-line no-console
-            console.warn('[ipc] turnCheckpoint.finalizeTurn unavailable:', err);
+            console.warn('[ipc] turnCheckpoint.finalizeTurn failed:', err);
+          }
+          // P1：本轮结束后自动派发队列里的下一条。
+          //   awaiting_user（ask_user 挂起）时挂起不消费 —— 用户应先回答问题卡。
+          if (outcome?.status !== 'awaiting_user') {
+            void this.drainNextPending(sessionId);
           }
         });
       return { ok: true, result: { runId: out.runId, messageId: '' } };
@@ -1163,14 +1392,19 @@ export class IpcRouter {
       } catch {
         /* swallow */
       }
+      const msg = (e as Error).message ?? String(e);
+      // P0：同会话已有 active run（并发保护触发）→ 明确返回 E_CONFLICT，
+      //   由 renderer 决定提示 / 入队，而不是伪装成 E_NOT_READY。
+      if (msg.includes('E_SESSION_BUSY')) {
+        return {
+          ok: false,
+          error: makeError('E_CONFLICT', '会话已有任务在运行，请稍后或排队发送', true),
+        };
+      }
       // §M5-08 / §B 后续 PR：orchestrator 真正接通后会删
       return {
         ok: false,
-        error: makeError(
-          'E_NOT_READY',
-          `orchestrator.start 抛错：${(e as Error).message ?? String(e)}`,
-          false,
-        ),
+        error: makeError('E_NOT_READY', `orchestrator.start 抛错：${msg}`, false),
       };
     }
   }
@@ -1651,10 +1885,23 @@ export class IpcRouter {
         answers: p.answers as Record<string, string>,
       });
       // 不阻塞 IPC 返回；renderer 端通过订阅 run.completed（status=completed/failed）拿到结果
-      handle.catch((e: unknown) => {
-        // eslint-disable-next-line no-console
-        console.warn('[ipc] resumeHuman failed:', e);
-      });
+      // P1：resume 起的新 run 结束后，继续消费该会话的排队消息。
+      void handle
+        .then((h) => {
+          const rh = h as { done?: Promise<{ status?: string }> } | null;
+          if (!rh?.done) return;
+          void rh.done
+            .catch(() => undefined)
+            .then((outcome) => {
+              if (outcome?.status !== 'awaiting_user') {
+                void this.drainNextPending(p.sessionId as SessionId);
+              }
+            });
+        })
+        .catch((e: unknown) => {
+          // eslint-disable-next-line no-console
+          console.warn('[ipc] resumeHuman failed:', e);
+        });
       return {
         ok: true,
         result: { accepted: true },
@@ -1686,6 +1933,8 @@ export class IpcRouter {
     const p = (envObj.params && typeof envObj.params === 'object' ? envObj.params : {}) as {
       requestId?: unknown;
       reason?: unknown;
+      /** P1：可选；带上来后 cancel 成功即可继续消费该会话的排队消息 */
+      sessionId?: unknown;
     };
     if (typeof p.requestId !== 'string' || p.requestId.length === 0) {
       return {
@@ -1715,6 +1964,10 @@ export class IpcRouter {
         requestId: p.requestId,
         ...(typeof p.reason === 'string' ? { reason: p.reason } : {}),
       });
+      // P1：ask_user 被取消 → 本轮不会再 resume，排队消息现在可以继续派发
+      if (result.ok && typeof p.sessionId === 'string' && p.sessionId.length > 0) {
+        void this.drainNextPending(p.sessionId as SessionId);
+      }
       return {
         ok: result.ok,
         result: { cancelled: result.ok },
@@ -1782,6 +2035,15 @@ export class IpcRouter {
       }
     }
     this.subsBySession.clear();
+    // P1：释放排队监听（队列本身随进程结束，不需要落盘）
+    for (const [, off] of this.queueWatchers) {
+      try {
+        off();
+      } catch {
+        // ignore
+      }
+    }
+    this.queueWatchers.clear();
   }
 
   route(env: {

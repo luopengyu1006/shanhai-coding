@@ -38,6 +38,8 @@ import { useSessionStoreHandle } from '../store/use-session-store.tsx';
 export interface ShanhaiActions {
   onSend(text: string): void;
   onInterrupt(): void;
+  /** P1：取消一条排队中的消息（当前会话） */
+  onCancelPendingInput(pendingId: string): void;
   onCreateSession(): Promise<void>;
   onSelectSession(id: string): void;
   /**
@@ -473,12 +475,17 @@ export function useShanhaiActions(
         }
         // 真 sid 但还没订阅 → 这次送之前补一次 subscribe（幂等：模块级 SUBSCRIBED_SIDS 去重）
         ensureSubscribed(api, sid);
-        appendMessage(sid, makeMessage('user', value));
+        // P1：当前会话已有 run 在跑 → 不乐观插入 user 气泡。
+        //   排队中的消息由主进程维护，派发时通过 pending_input.updated(dispatched) 落进消息流；
+        //   否则它会混进 buildHistoryForSend，被当成已发生的对话。
+        const before = store?.getState();
+        const running = (before?.runsBySession[sid] ?? []).some((r) => r.status === 'running');
+        if (!running) appendMessage(sid, makeMessage('user', value));
         // §C+.7：取首条 user 文本（这里实际上就是 `value`，但走 store 读以防后续扩展），
         //   触发一次「标题生成」—— IPC 成功用回返的标题；失败走 renderer stub fallback。
         const sidState = store?.getState();
         const priorCount = sidState?.messagesBySession[sid]?.length ?? 0;
-        const isFirstUser = priorCount <= 1; // 算上刚 append 的那条 = 1
+        const isFirstUser = running ? priorCount === 0 : priorCount <= 1; // 算上刚 append 的那条 = 1
         if (isFirstUser) {
           requestTitle(api, store, sid, value, 32);
         }
@@ -496,40 +503,60 @@ export function useShanhaiActions(
         void api
           .invoke(
             'shanhai.session.send',
-            { sessionId: sid, text: value, history: priorHistory },
+            { sessionId: sid, text: value, history: priorHistory, mode: 'auto' },
             cryptoRandomId(),
           )
           .then((res) => {
-            if (!res.ok) {
-              // 打印真实 error code，方便定位断在哪
-              // eslint-disable-next-line no-console
-              const errCode =
-                (res as { error?: { code?: string; userMessage?: string } }).error?.code ?? '?';
-              const errMsg =
-                (res as { error?: { code?: string; userMessage?: string } }).error?.userMessage ??
-                '?';
-              console.warn(
-                `[shanhai:onSend] session.send 返 ok=false (code=${errCode}, msg=${errMsg})`,
-                res,
-              );
-              // 显式暴露主进程错误（code + userMessage），不静默降级到 dev mock；
-              // 之前静默降级会让"重启后接不上 LLM"这类问题难定位（用户只看到 dev
-              // 提示文案，看不到主进程真实原因）。
-              setTimeout(() => {
-                appendMessage(
-                  sid,
-                  makeMessage(
-                    'system',
-                    `**主进程未接通 LLM**（code=${errCode}）：${errMsg}\n\n` +
-                      `可能原因：\n` +
-                      `1) orchestrator.start 抛错（看主进程 stdout：上一行 "[shanhai:onSend] session.send 返 ok=false" 后面有 console.warn(res) 的完整堆栈）\n` +
-                      `2) session 在 DB 存在但 orchestrator 不知道（重启后 session.subscribe 未触发、in-memory state 未 warm-up）\n` +
-                      `3) vite HMR 让 api 引用变成 null（DevTools Console 查 window.shanhai 是否为 undefined）\n\n` +
-                      `终端 \`sh run "<msg>"\` 走的是真 LLM 通路。`,
-                  ),
-                );
-              }, 0);
+            if (res.ok) {
+              // 竞态兜底：renderer 认为在跑 → 没插入气泡，但主进程此刻已空闲、直接派发了。
+              const result = (res as { result?: { queued?: boolean } }).result;
+              if (running && result?.queued !== true) {
+                appendMessage(sid, makeMessage('user', value));
+              }
+              return;
             }
+            // 打印真实 error code，方便定位断在哪
+            // eslint-disable-next-line no-console
+            const errCode =
+              (res as { error?: { code?: string; userMessage?: string } }).error?.code ?? '?';
+            const errMsg =
+              (res as { error?: { code?: string; userMessage?: string } }).error?.userMessage ??
+              '?';
+            console.warn(
+              `[shanhai:onSend] session.send 返 ok=false (code=${errCode}, msg=${errMsg})`,
+              res,
+            );
+            // 竞态兜底：renderer 判定空闲但主进程已有 run（E_CONFLICT）→ 强制入队重试。
+            if (errCode === 'E_CONFLICT') {
+              void api
+                .invoke(
+                  'shanhai.session.send',
+                  { sessionId: sid, text: value, mode: 'queue' },
+                  cryptoRandomId(),
+                )
+                .catch((e: unknown) => {
+                  // eslint-disable-next-line no-console
+                  console.warn('[shanhai:onSend] 排队重试失败', e);
+                });
+              return;
+            }
+            // 显式暴露主进程错误（code + userMessage），不静默降级到 dev mock；
+            // 之前静默降级会让"重启后接不上 LLM"这类问题难定位（用户只看到 dev
+            // 提示文案，看不到主进程真实原因）。
+            setTimeout(() => {
+              appendMessage(
+                sid,
+                makeMessage(
+                  'system',
+                  `**主进程未接通 LLM**（code=${errCode}）：${errMsg}\n\n` +
+                    `可能原因：\n` +
+                    `1) orchestrator.start 抛错（看主进程 stdout：上一行 "[shanhai:onSend] session.send 返 ok=false" 后面有 console.warn(res) 的完整堆栈）\n` +
+                    `2) session 在 DB 存在但 orchestrator 不知道（重启后 session.subscribe 未触发、in-memory state 未 warm-up）\n` +
+                    `3) vite HMR 让 api 引用变成 null（DevTools Console 查 window.shanhai 是否为 undefined）\n\n` +
+                    `终端 \`sh run "<msg>"\` 走的是真 LLM 通路。`,
+                ),
+              );
+            }, 0);
           })
           .catch((err: unknown) => {
             console.warn('[shanhai:onSend] session.send IPC 抛错', err);
@@ -548,11 +575,59 @@ export function useShanhaiActions(
     [api, appendMessage, ensureActiveSession, store],
   );
 
+  // P0：中断必须带 runId（主进程校验 sessionId + runId）；失败要给用户可见反馈，
+  //   不能再 void 吞掉 —— 旧实现漏传 runId，按钮实际永远 E_BAD_REQUEST。
   const onInterrupt = useCallback((): void => {
-    const sid = store?.getState().activeSessionId ?? null;
+    const state = store?.getState();
+    const sid = state?.activeSessionId ?? null;
     if (!sid || !api) return;
-    void api.invoke('shanhai.session.interrupt', { sessionId: sid }, cryptoRandomId());
-  }, [api, store]);
+    const runs = state?.runsBySession[sid] ?? [];
+    const active = [...runs].reverse().find((r) => r.status === 'running');
+    if (!active) return;
+    void api
+      .invoke(
+        'shanhai.session.interrupt',
+        { sessionId: sid, runId: active.runId },
+        cryptoRandomId(),
+      )
+      .then((res) => {
+        if (res.ok) return;
+        const code = (res as { error?: { code?: string } }).error?.code;
+        // run 已经自然结束（读完状态到 abort 之间的窗口）→ 不打扰用户
+        if (code === 'E_NOT_FOUND') return;
+        const msg =
+          (res as { error?: { userMessage?: string; code?: string } }).error?.userMessage ??
+          code ??
+          '未知错误';
+        appendMessage(sid, makeMessage('system', `**中断失败**：${msg}`));
+      })
+      .catch((err: unknown) => {
+        appendMessage(
+          sid,
+          makeMessage('system', `**中断失败**：${(err as Error).message ?? String(err)}`),
+        );
+      });
+  }, [api, appendMessage, store]);
+
+  // P1：取消一条排队中的消息（队列真相源在主进程；renderer 只发指令）。
+  const onCancelPendingInput = useCallback(
+    (pendingId: string): void => {
+      const sid = store?.getState().activeSessionId ?? null;
+      if (!sid || !api || !pendingId) return;
+      void api
+        .invoke('shanhai.session.pending.cancel', { sessionId: sid, pendingId }, cryptoRandomId())
+        .then((res) => {
+          if (res.ok) return;
+          // eslint-disable-next-line no-console
+          console.warn('[shanhai:onCancelPendingInput] 取消失败', res);
+        })
+        .catch((err: unknown) => {
+          // eslint-disable-next-line no-console
+          console.warn('[shanhai:onCancelPendingInput] IPC 抛错', err);
+        });
+    },
+    [api, store],
+  );
 
   // §human-input：ask_user 卡片提交后调 IPC 'shanhai.question.answer'；
   //   成功（或后端返 E_NOT_FOUND / cancel 已 settle）后清空本地 pendingQuestion。
@@ -624,7 +699,11 @@ export function useShanhaiActions(
       try {
         const env = (await api.invoke(
           'shanhai.question.cancel',
-          { requestId: input.requestId, reason: 'user_cancelled' },
+          {
+            requestId: input.requestId,
+            reason: 'user_cancelled',
+            ...(sidFromCache ? { sessionId: sidFromCache } : {}),
+          },
           cryptoRandomId(),
         )) as { ok: boolean; error?: { userMessage?: string; code?: string } };
         if (env.ok) {
@@ -991,6 +1070,7 @@ export function useShanhaiActions(
     () => ({
       onSend,
       onInterrupt,
+      onCancelPendingInput,
       onCreateSession,
       onSelectSession,
       bootstrapSessionList,
@@ -1007,6 +1087,7 @@ export function useShanhaiActions(
       api,
       onSend,
       onInterrupt,
+      onCancelPendingInput,
       onCreateSession,
       onSelectSession,
       bootstrapSessionList,

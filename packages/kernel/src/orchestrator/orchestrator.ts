@@ -308,6 +308,14 @@ export class Orchestrator {
   private readonly promptBuilder: PromptBuilder;
   private readonly states = new Map<SessionId, OrchestratorState>();
   private readonly aborts = new Map<RunId, AbortController>();
+  /**
+   * 单会话串行化（P0）：同一 session 同时只允许一个 active run。
+   *   - start() 入口检查；已有 active run → 抛 E_SESSION_BUSY（IPC 侧会转成 E_CONFLICT）
+   *   - runLoop 收尾 cleanupRun() 清理
+   *   这是最后一道防线：即使 renderer 绕过输入框（模型救援 replay / 竞态窗口），
+   *   也不会在同会话里并发起两个 run。
+   */
+  private readonly activeRunBySession = new Map<SessionId, RunId>();
   // docs/PLAN-multi-session-parallel P8：handler 可选收 seq 第二参数（向后兼容）。
   private readonly handlers = new Map<SessionId, Set<(e: AgentEvent, seq?: number) => void>>();
   private readonly runCtxs = new Map<RunId, RunContext>();
@@ -348,6 +356,13 @@ export class Orchestrator {
   }
 
   async start(input: StartInput): Promise<RunHandle> {
+    // P0：同会话串行化保护。已存在 active run → 拒绝启动第二个。
+    const activeRunId = this.activeRunBySession.get(input.sessionId);
+    if (activeRunId) {
+      throw new Error(
+        `E_SESSION_BUSY: session ${input.sessionId} already has active run ${activeRunId}`,
+      );
+    }
     // M5-19：先检查全局费用上限；超限则拒收并发 cost.cap.exceeded 事件
     const capDecision = await this.checkCostCap(input.sessionId);
     if (capDecision && !capDecision.allowed) {
@@ -383,6 +398,7 @@ export class Orchestrator {
     const runId = newRunId();
     const ac = new AbortController();
     this.aborts.set(runId, ac);
+    this.activeRunBySession.set(input.sessionId, runId);
     this.states.set(input.sessionId, 'run_start');
     await this.appendEvent(input.sessionId, {
       type: 'run.started',
@@ -492,6 +508,14 @@ export class Orchestrator {
 
   getState(sessionId: SessionId): OrchestratorState {
     return this.states.get(sessionId) ?? 'await_input';
+  }
+
+  /**
+   * P0：该会话当前是否有 active run；返回其 runId（无 → null）。
+   *   IPC 层用它决定「直接发送 / 入队」，也作为 start() 串行化保护的前置探测。
+   */
+  getActiveRunId(sessionId: SessionId): RunId | null {
+    return this.activeRunBySession.get(sessionId) ?? null;
   }
 
   /**
@@ -612,6 +636,10 @@ export class Orchestrator {
   }
 
   private cleanupRun(runId: RunId, opts: { keepPendingHumanInput: boolean }): void {
+    const ctx = this.runCtxs.get(runId);
+    if (ctx && this.activeRunBySession.get(ctx.sessionId) === runId) {
+      this.activeRunBySession.delete(ctx.sessionId);
+    }
     this.runCtxs.delete(runId);
     this.aborts.delete(runId);
     if (!opts.keepPendingHumanInput) this.pendingHumanInputs.delete(runId);

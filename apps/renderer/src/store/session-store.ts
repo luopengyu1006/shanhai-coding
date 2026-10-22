@@ -28,6 +28,7 @@ import type {
   AgentEvent,
   IsoTimestamp,
   MessageId,
+  PendingInput,
   PermissionDetail,
   RunId,
   RunStatus,
@@ -211,6 +212,12 @@ export interface SessionState {
   /** 人工审核：按 activeSessionId 投影的单实例视图（null = 无挂起） */
   pendingPermission: PendingPermission | null;
   /**
+   * P1：各会话「运行中排队的消息」。
+   *   真相源在主进程（SessionInputQueue），renderer 仅按 pending_input.updated 事件投影；
+   *   排队中的消息不进 messagesBySession / 历史，派发时才由事件把 user 气泡落进消息流。
+   */
+  pendingInputsBySession: Record<SessionId, PendingInput[]>;
+  /**
    * 工作区入口闸门——顶栏项目切换器的可用态。
    *   'open'   = 无活动会话，可选目录给下一个新会话
    *   'locked' = 有活动会话，会话已绑定项目目录；顶栏只让看不让切
@@ -298,6 +305,7 @@ export const initialSessionState: SessionState = {
   pendingQuestion: null,
   pendingPermissionsBySession: {},
   pendingPermission: null,
+  pendingInputsBySession: {},
   workspaceGate: 'open',
   lastAction: null,
 };
@@ -422,6 +430,9 @@ export function sessionReducer(state: SessionState, action: SessionAction): Sess
       const { [action.sessionId]: _clearedPerm, ...restPermPending } =
         state.pendingPermissionsBySession;
       void _clearedPerm;
+      const { [action.sessionId]: _clearedPendingInputs, ...restPendingInputs } =
+        state.pendingInputsBySession;
+      void _clearedPendingInputs;
       // 删除 active session 时——也会回到 draft 态（无 activeSessionId）→ 闸门开
       const becomingActive = state.activeSessionId === action.sessionId;
       const nextActive = becomingActive ? null : state.activeSessionId;
@@ -431,6 +442,7 @@ export function sessionReducer(state: SessionState, action: SessionAction): Sess
         activeSessionId: nextActive,
         pendingQuestionsBySession: restPending,
         pendingPermissionsBySession: restPermPending,
+        pendingInputsBySession: restPendingInputs,
         pendingQuestion: becomingActive ? null : state.pendingQuestion,
         pendingPermission: becomingActive ? null : state.pendingPermission,
         workspaceGate: becomingActive ? 'open' : state.workspaceGate,
@@ -444,11 +456,13 @@ export function sessionReducer(state: SessionState, action: SessionAction): Sess
       const { [sid]: _seq, ...restSeq } = state.lastSeqBySession;
       const { [sid]: _pq, ...restPendingQ } = state.pendingQuestionsBySession;
       const { [sid]: _pp, ...restPendingP } = state.pendingPermissionsBySession;
+      const { [sid]: _pi, ...restPendingInputs } = state.pendingInputsBySession;
       void _msgs;
       void _runs;
       void _seq;
       void _pq;
       void _pp;
+      void _pi;
       const isActive = state.activeSessionId === sid;
       return {
         ...state,
@@ -457,6 +471,7 @@ export function sessionReducer(state: SessionState, action: SessionAction): Sess
         lastSeqBySession: restSeq,
         pendingQuestionsBySession: restPendingQ,
         pendingPermissionsBySession: restPendingP,
+        pendingInputsBySession: restPendingInputs,
         pendingQuestion: isActive ? null : state.pendingQuestion,
         pendingPermission: isActive ? null : state.pendingPermission,
         lastAction: 'history/reset',
@@ -820,6 +835,45 @@ function reduceEvent(state: SessionState, sessionId: SessionId, ev: AgentEvent):
       return updateBudget(state, ev);
     case 'cost.cap.exceeded':
       return { ...state, busy: false, lastAction: `event:cost.cap.exceeded(${ev.reason})` };
+    // P1：运行中输入队列（真相源在主进程）。
+    //   - 排队中的消息不写 messagesBySession（避免被当成历史 / 参与 history 拼装）
+    //   - dispatched：刚派发的一条 → 落成正式 user 气泡
+    case 'pending_input.updated': {
+      const pending = [...ev.pending];
+      let next: SessionState = {
+        ...state,
+        pendingInputsBySession: { ...state.pendingInputsBySession, [sessionId]: pending },
+        lastAction: `event:pending_input.updated(${pending.length})`,
+      };
+      if (ev.dispatched) {
+        const list = next.messagesBySession[sessionId] ?? [];
+        const last = list[list.length - 1];
+        // 竞态兜底：renderer 以为是空闲 → 已乐观插入 → main 实际入队后派发，
+        //   此时同文本 user 消息已在末尾，不重复插入。
+        const isDuplicate =
+          last?.role === 'user' &&
+          last.text === ev.dispatched.text &&
+          Math.abs(Date.parse(last.timestamp) - Date.parse(ev.at)) < 5000;
+        if (!isDuplicate) {
+          next = {
+            ...next,
+            messagesBySession: {
+              ...next.messagesBySession,
+              [sessionId]: [
+                ...list,
+                {
+                  id: `user-${ev.dispatched.id}`,
+                  role: 'user',
+                  text: ev.dispatched.text,
+                  timestamp: ev.at,
+                },
+              ],
+            },
+          };
+        }
+      }
+      return next;
+    }
     // §human-input §Bug2：ask_user 工具挂起 → 把请求存进 pendingQuestionsBySession
     //   全量缓存（key=sessionId），projected pendingQuestion 按 activeSessionId
     //   同步覆盖。多 session 并发互不干扰；用户切回旧 session 仍能看到自己 session 的 ask。
@@ -1000,7 +1054,25 @@ export type { MessageId };
 export function selectRunningSessionIds(state: SessionState): SessionId[] {
   const out: SessionId[] = [];
   for (const [sid, runs] of Object.entries(state.runsBySession)) {
-    if (runs.some((r) => r.streaming)) out.push(sid as SessionId);
+    // status==='running' 一直保持到 run.completed（streaming 会在 message.completed 提前落 false）
+    if (runs.some((r) => r.status === 'running')) out.push(sid as SessionId);
   }
   return out;
+}
+
+/**
+ * P1：当前 active session 是否真的有一个 run 在跑。
+ *   InputBox / ModelSwitcher 用它替代全局 busy —— 多会话并行时互不影响。
+ */
+export function selectActiveSessionRunning(state: SessionState): boolean {
+  const sid = state.activeSessionId;
+  if (!sid) return false;
+  return (state.runsBySession[sid] ?? []).some((r) => r.status === 'running');
+}
+
+/** P1：当前 active session 排队中的消息（无 → 空数组）。 */
+export function selectActivePendingInputs(state: SessionState): readonly PendingInput[] {
+  const sid = state.activeSessionId;
+  if (!sid) return [];
+  return state.pendingInputsBySession[sid] ?? [];
 }

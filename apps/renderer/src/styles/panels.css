@@ -660,6 +660,85 @@
   gap: 10px;
 }
 
+/* ── P1：运行中排队消息条 ─────────────────────────────────── */
+.zh-queued-bar {
+  max-width: min(880px, 100%);
+  margin: 0 auto 10px;
+  border: 1px solid var(--zh-ink-dim);
+  border-radius: var(--zh-r-3);
+  background: var(--zh-bg-inset);
+  padding: 8px 12px;
+}
+
+.zh-queued-head {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  margin-bottom: 6px;
+}
+
+.zh-queued-count {
+  font-family: var(--zh-font-mono);
+  font-size: 11px;
+  letter-spacing: 0.06em;
+  color: var(--zh-bronze-strong);
+}
+
+.zh-queued-hint {
+  font-size: 11px;
+  color: var(--zh-ink-soft);
+}
+
+.zh-queued-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 120px;
+  overflow-y: auto;
+}
+
+.zh-queued-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--zh-ink-soft);
+}
+
+.zh-queued-index {
+  font-family: var(--zh-font-mono);
+  font-size: 10px;
+  color: var(--zh-ink-dim);
+  min-width: 14px;
+}
+
+.zh-queued-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.zh-queued-cancel {
+  flex-shrink: 0;
+  font-size: 11px;
+  padding: 1px 8px;
+  color: var(--zh-ink-soft);
+  background: transparent;
+  border: 1px solid var(--zh-ink-dim);
+  border-radius: var(--zh-r-2);
+  cursor: pointer;
+}
+
+.zh-queued-cancel:hover {
+  color: var(--zh-ink);
+  border-color: var(--zh-bronze);
+}
+
 .zh-input {
   width: 100%;
   min-height: 56px;

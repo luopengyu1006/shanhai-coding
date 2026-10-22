@@ -20,6 +20,7 @@ export * from './types/model.ts';
 // §19 M5+ / v1.92+ Models-rescue：IPC envelope 类型（ModelCardView / Models*Params / Result）
 export * from './types/models.ts';
 export * from './types/path-guard.ts';
+export * from './types/pending-input.ts';
 export * from './types/permission.ts';
 export * from './types/plugin.ts';
 export * from './types/provider.ts';

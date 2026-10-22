@@ -94,11 +94,20 @@ export function applyStoreToProps(
 
 /** §C+.1：session 域投影 — sessions / activeSessionId / busy / messages / runs / dashboard */
 function mergeSessionStore(merged: AppProps, sessionStore: SessionState): AppProps {
+  const activeSid = sessionStore.activeSessionId;
   return {
     ...merged,
     sessions: deriveSessionsFromStore(sessionStore, merged.sessions),
     activeSessionId: sessionStore.activeSessionId ?? merged.activeSessionId,
     busy: sessionStore.busy,
+    // P0：per-session 运行态（多会话并行时不再互相禁用输入框）
+    //   ask_user 挂起时 run 已收尾但本轮对话未结束 —— 视作 busy（新输入走排队）
+    activeSessionBusy: activeSid
+      ? (sessionStore.runsBySession[activeSid] ?? []).some((r) => r.status === 'running') ||
+        Boolean(sessionStore.pendingQuestionsBySession?.[activeSid])
+      : false,
+    // P1：运行中排队消息（主进程事件投影）
+    pendingInputs: activeSid ? (sessionStore.pendingInputsBySession?.[activeSid] ?? []) : [],
     messagesBySession: projectMessages(sessionStore.messagesBySession),
     messages: sessionStore.activeSessionId
       ? (sessionStore.messagesBySession[sessionStore.activeSessionId] ?? merged.messages)

@@ -91,7 +91,7 @@ export function InputBox({
   }
   function handleSubmit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
-    if (busy) return;
+    // P1：运行中不再静默拒绝 —— 提交走主进程 'auto' 模式，自动入队。
     const trimmed = value.trim();
     if (!trimmed) return;
     onSend(trimmed);
@@ -105,11 +105,11 @@ export function InputBox({
       return;
     }
     if (!multiLine) return;
-    // Enter 直接发送；Shift+Enter 换行
+    // Enter 直接发送（运行中 = 排队）；Shift+Enter 换行
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
       const trimmed = value.trim();
-      if (!trimmed || busy) return;
+      if (!trimmed) return;
       onSend(trimmed);
       clearLocal();
     }
@@ -144,7 +144,9 @@ export function InputBox({
             <div className="input-hint">
               <kbd>{multiLine ? 'Enter' : 'Enter'}</kbd>
               <span className="input-hint-sep">·</span>
-              <span>{multiLine ? 'Shift+Enter 换行' : 'Shift+Enter 换行'}</span>
+              <span>{busy ? '排队发送' : '发送'}</span>
+              <span className="input-hint-sep">·</span>
+              <span>Shift+Enter 换行</span>
               <span className="input-hint-sep">·</span>
               <span>Esc 中断</span>
             </div>
@@ -155,22 +157,23 @@ export function InputBox({
               {/* §19 M5+ / v1.92+ Models-rescue：模型选择器（位于发送按钮左侧）—— 父组件
                   通过 modelSwitcherSlot 注入；只展示名字，下拉菜单由子组件自管。 */}
               {modelSwitcherSlot}
+              {/* P1：运行中同时提供「中断」+「排队发送」；不再把发送按钮换成中断 */}
               {busy ? (
                 <button type="button" className="zh-stop" onClick={onInterrupt}>
                   <span className="zh-stop-mark">止</span>
                   <span className="zh-stop-label">中断</span>
                 </button>
-              ) : (
-                <button
-                  type="submit"
-                  className="zh-seal-button"
-                  disabled={value.trim().length === 0}
-                  aria-label="发送"
-                >
-                  <span className="zh-seal-button-mark">御</span>
-                  <span className="zh-seal-button-label">发送</span>
-                </button>
-              )}
+              ) : null}
+              <button
+                type="submit"
+                className="zh-seal-button"
+                data-queued={busy ? 'true' : 'false'}
+                disabled={value.trim().length === 0}
+                aria-label={busy ? '排队发送' : '发送'}
+              >
+                <span className="zh-seal-button-mark">{busy ? '候' : '御'}</span>
+                <span className="zh-seal-button-label">{busy ? '排队' : '发送'}</span>
+              </button>
             </div>
           </div>
         </div>

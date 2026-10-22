@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { InputBox } from './InputBox.tsx';
 
 describe('components/chat/InputBox', () => {
-  it('渲染 textarea + 发送 + 中断按钮（busy=false 时同时显示 发送；busy=true 时只显示 中断）', () => {
+  it('渲染 textarea + 发送 + 中断按钮（busy=false 只显示 发送；busy=true 同时显示 中断 + 排队）', () => {
     const html = renderToStaticMarkup(
       <InputBox
         placeholder="输入…"
@@ -19,7 +19,7 @@ describe('components/chat/InputBox', () => {
     expect(html).not.toContain('zh-stop');
   });
 
-  it('busy=true 时 仅显示中断按钮（zh-stop），无发送按钮', () => {
+  it('busy=true 时同时显示 中断按钮（zh-stop）与排队发送按钮', () => {
     const html = renderToStaticMarkup(
       <InputBox
         placeholder="x"
@@ -28,10 +28,11 @@ describe('components/chat/InputBox', () => {
         busy={true}
       />,
     );
-    // busy 时只渲染 中断
+    // P1：运行中保留发送入口（文案改为「排队」），否则用户无法继续输入
     expect(html).toContain('zh-stop');
     expect(html).toContain('zh-stop-label');
-    expect(html).not.toContain('zh-seal-button');
+    expect(html).toContain('zh-seal-button');
+    expect(html).toContain('aria-label="排队发送"');
     // 中断按钮可点击
     const stopButton = html.match(/<button[^>]*class="zh-stop"[^>]*>/);
     expect(stopButton).not.toBeNull();

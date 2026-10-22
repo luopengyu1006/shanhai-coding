@@ -1148,6 +1148,14 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
       ...emptyProps,
       activeSessionId: activeId,
       busy: state.busy,
+      // P0：per-session 运行态（InputBox / ModelSwitcher 用这个，不用全局 busy）
+      //   ask_user 挂起时 run 已收尾但本轮对话未结束 —— 视作 busy（新输入走排队）
+      activeSessionBusy: activeId
+        ? (state.runsBySession[activeId] ?? []).some((r) => r.status === 'running') ||
+          Boolean(state.pendingQuestionsBySession?.[activeId])
+        : false,
+      // P1：运行中排队消息（主进程事件投影）
+      pendingInputs: activeId ? (state.pendingInputsBySession?.[activeId] ?? []) : [],
       messages,
       // v1.83 §B：工具调用全部装进 RunRecord.toolCalls；外层 AppProps.tools 留空避免双渲染
       tools: [],
@@ -1204,6 +1212,7 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
       // IPC actions
       onSend: actions.onSend,
       onInterrupt: actions.onInterrupt,
+      onCancelPendingInput: actions.onCancelPendingInput,
       onSelectSession: actions.onSelectSession,
       // §human-input：ask_user 卡片回调（IPC 'shanhai.question.answer' +
       //   'shanhai.session.interrupt'）。把 useShanhaiActions.onAnswerQuestion/onCancelQuestion
