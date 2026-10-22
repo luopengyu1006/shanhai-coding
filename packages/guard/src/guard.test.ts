@@ -227,6 +227,38 @@ describe('步骤 4：提醒分级', () => {
       expect(out.requiresReview).toBe(true);
     }
   });
+
+  it('Windows 只读检索命令（dir / findstr）→ 直接放行，不弹窗', async () => {
+    const g = new Guard({ workspaceRoot: ws });
+    const a = await g.authorize(req('run_command', 'execute', { command: 'dir /b' }));
+    expect(a.allowed).toBe(true);
+    const b = await g.authorize(
+      req('run_command', 'execute', { command: 'findstr /S /N /C:"x" src\\*.ts' }),
+    );
+    expect(b.allowed).toBe(true);
+  });
+
+  it('Format-Table 不再被判破坏性 → 工作区内只读放行', async () => {
+    const g = new Guard({ workspaceRoot: ws });
+    const out = await g.authorize(
+      req('run_command', 'execute', {
+        command: 'Get-ChildItem -Recurse -File | Select-Object Name | Format-Table -AutoSize',
+      }),
+    );
+    expect(out.allowed).toBe(true);
+  });
+
+  it('工作区内只读 PowerShell 内联（elevated）→ notice，不弹 modal', async () => {
+    const g = new Guard({ workspaceRoot: ws });
+    const out = await g.authorize(
+      req('run_command', 'execute', {
+        command:
+          'powershell -NoProfile -Command "Get-ChildItem -Recurse -Include *.java | Select-String -Pattern x"',
+      }),
+    );
+    expect(out.allowed).toBe('ask');
+    if (out.allowed === 'ask') expect(out.promptLevel).toBe('notice');
+  });
 });
 
 describe('normalizePath', () => {

@@ -1,7 +1,7 @@
 // SPEC §9.3.3 代码智能工具：codeintel_symbols / codeintel_definition / codeintel_references
 // 通过 ctx.services.codeintel 调用（注入式），M2 提供基于 indexer + 文件扫描的最小实现
 
-import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { isAbsolute, resolve, sep } from 'node:path';
 import {
   err,
@@ -304,7 +304,6 @@ const REFERENCE_SOURCE_RE = /\.(ts|tsx|js|jsx|py|go|rs|java)$/;
 type ReferenceHit = CodeintelReferencesOutput['references'][number];
 
 function readDirEntries(dir: string): import('node:fs').Dirent[] {
-  const { readdirSync } = require('node:fs') as typeof import('node:fs');
   try {
     return readdirSync(dir, { withFileTypes: true });
   } catch {

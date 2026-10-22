@@ -37,6 +37,7 @@ import {
   UserChoiceBubble,
   UserMessageBubble,
 } from './components/chat/ChatMessage.tsx';
+import { QuickLaunch } from './components/chat/QuickLaunch.tsx';
 import { SettingsDialog, type SettingsTab } from './components/overlays/SettingsDialog.tsx';
 import { TaskDrawer } from './components/overlays/TaskDrawer.tsx';
 import { SessionList } from './components/session/SessionList.tsx';
@@ -285,6 +286,12 @@ export interface AppProps {
   };
   /** 打开系统目录选择器并绑定为当前项目 */
   onPickWorkspace?(): void;
+  /** 在工作根打开系统终端（cmd.exe / Terminal.app） */
+  onOpenTerminal?(root: string): void;
+  /** 在资源管理器打开工作根 */
+  onRevealWorkspace?(root: string): void;
+  /** 快捷入口失败提示（caller 负责超时清除） */
+  workspaceLaunchError?: string | null;
   /** 切换到已登记项目 */
   onOpenWorkspace?(root: string): void;
   /** 从列表移除项目（不删除磁盘目录） */
@@ -1017,6 +1024,8 @@ function ZhCenterColumn(props: {
    * （回退会把被撤销的原始提示词回填到草稿）。
    */
   inputEpoch: number;
+  /** 砚台左下插槽（工作目录快捷印）；不传则不渲染 */
+  quickLaunchSlot?: ReactNode;
 }): ReactNode {
   return (
     <main className="zh-center">
@@ -1065,6 +1074,7 @@ function ZhCenterColumn(props: {
             busy={props.busy}
             multiLine
             persistKey={props.activeSessionId ?? '__unbound'}
+            {...(props.quickLaunchSlot ? { footerStartSlot: props.quickLaunchSlot } : {})}
             // §19 M5+ / v1.92+ Models-rescue：模型选择器嵌入到「发送按钮左边」。
             //   紧凑 trigger 只显示 active.displayName；点击展开下拉菜单。
             //   catalogVersion 变化 → ModelSwitcher 重新拉 catalog →
@@ -1260,6 +1270,19 @@ export function App(props: AppProps): ReactNode {
   // 浮层：YOLO / Uncommitted / Permission / Consent（位置脱离 grid 流动）
   const overlayNodes = buildOverlayNodes(props);
 
+  // 砚台左下「快捷印」：工作根与顶栏项目切换器同源（当前会话目录 → draft 目录）。
+  //   两个回调都没接（旧装配 / 单测）时不渲染，保持旧布局。
+  const quickLaunchSlot =
+    props.onOpenTerminal || props.onRevealWorkspace ? (
+      <QuickLaunch
+        workspaceRoot={props.workspace?.activeRoot ?? null}
+        busy={props.workspace?.busy === true}
+        {...(props.workspaceLaunchError ? { error: props.workspaceLaunchError } : {})}
+        {...(props.onOpenTerminal ? { onOpenTerminal: props.onOpenTerminal } : {})}
+        {...(props.onRevealWorkspace ? { onRevealWorkspace: props.onRevealWorkspace } : {})}
+      />
+    ) : null;
+
   return (
     <div
       className="zh-app"
@@ -1305,6 +1328,7 @@ export function App(props: AppProps): ReactNode {
           lastUserText={lastUserText}
           catalogVersion={catalogVersion}
           inputEpoch={inputEpoch}
+          {...(quickLaunchSlot ? { quickLaunchSlot } : {})}
           // §19 M5+ / v1.92+ Models-rescue：把 AppPropsBootstrap 的 onModelChanged
           //   透传到 ZhCenterColumn → ModelSwitcher.onChanged → setCurrentModelId。
           //   条件展开（exactOptionalPropertyTypes 不允许显式 undefined 赋值）

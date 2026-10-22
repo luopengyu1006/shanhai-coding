@@ -214,6 +214,9 @@ export type IpcChannel =
   | 'shanhai.workspace.pick'
   | 'shanhai.workspace.open'
   | 'shanhai.workspace.remove'
+  // 中栏快捷入口：在已登记的工作根打开系统终端 / 资源管理器
+  | 'shanhai.workspace.openTerminal'
+  | 'shanhai.workspace.reveal'
   // 会话级目录绑定：每条会话一个项目目录（多项目并行）
   | 'shanhai.session.setWorkspace'
   // 一轮输入的回退点：列表 / 预检 / 执行回退（文件 + 提示词）
@@ -883,6 +886,9 @@ export const IPC_WHITELIST: readonly IpcChannel[] = [
   'shanhai.workspace.pick',
   'shanhai.workspace.open',
   'shanhai.workspace.remove',
+  // 中栏快捷入口：打开终端 / 资源管理器（主进程直挂，需 shell / child_process）
+  'shanhai.workspace.openTerminal',
+  'shanhai.workspace.reveal',
   // 会话级目录绑定
   'shanhai.session.setWorkspace',
   // 一轮输入的回退点（列表 / 预检 / 执行）
@@ -944,6 +950,9 @@ export const IPC_ROUTER_SKIPLIST: readonly IpcChannel[] = [
   'shanhai.workspace.pick',
   'shanhai.workspace.open',
   'shanhai.workspace.remove',
+  // 快捷打开终端 / 资源管理器：主进程直挂（不参与 runtime 业务流）
+  'shanhai.workspace.openTerminal',
+  'shanhai.workspace.reveal',
 ];
 
 // ───── §19 M5-17 / ADR-0051 Trace 浏览器 IPC envelope ─────────────────────
@@ -1338,6 +1347,20 @@ export interface WorkspaceOpenParams {
 /** shanhai.workspace.remove params */
 export interface WorkspaceRemoveParams {
   root: string;
+}
+
+/**
+ * shanhai.workspace.openTerminal / shanhai.workspace.reveal params。
+ *   root 必须是已登记（workspaces.json）且磁盘仍存在的项目根；
+ *   主进程会再做一次白名单 + 目录校验，不信任渲染进程传入的任意路径。
+ */
+export interface WorkspaceLaunchParams {
+  root: string;
+}
+
+/** 快捷打开（终端 / 资源管理器）统一回包；失败走 envelope.error */
+export interface WorkspaceLaunchResult {
+  opened: boolean;
 }
 
 /** open / remove 的统一回包：变更后的完整状态 */

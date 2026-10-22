@@ -62,7 +62,11 @@ const DESTRUCTIVE_PATTERNS: Array<{ re: RegExp; flag: CommandRiskFlag }> = [
   { re: /\brmdir\s+\/s/i, flag: 'destructive_rm' },
   { re: /\bdel\s+\/[sfq]/i, flag: 'destructive_rm' },
   { re: /\bRemove-Item\s+.*-Recurse/i, flag: 'destructive_rm' },
-  { re: /\b(?:mkfs|diskpart|format(?:\.exe)?)\b|\bdd\s+if=/i, flag: 'destructive_disk' },
+  // format 只在「格式化盘符」时命中；PowerShell 的 Format-Table / Format-List 是只读排版，不算破坏
+  {
+    re: /\b(?:mkfs|diskpart)\b|\bdd\s+if=|\bformat(?:\.(?:exe|com))?\s+[A-Za-z]:/i,
+    flag: 'destructive_disk',
+  },
   { re: /:\(\)\s*\{.*\};\s*:/, flag: 'destructive_disk' },
   { re: /\bchmod\s+(-R\s+)?777\b/i, flag: 'permission_change' },
   { re: /\bchown\s+-R\b/i, flag: 'permission_change' },
@@ -79,7 +83,8 @@ const DESTRUCTIVE_PATTERNS: Array<{ re: RegExp; flag: CommandRiskFlag }> = [
     re: /\b(curl|wget|Invoke-WebRequest)\b[^\n]*\|\s*(sh|bash|powershell|iex)\b/i,
     flag: 'downloads_script',
   },
-  { re: /\beval\s/i, flag: 'downloads_script' },
+  // eval 只在「段首 / 命令分隔符之后」才是求值执行；参数里的目录名（如 packages,apps,eval）不算
+  { re: /(?:^|[;&|]\s*|\bsudo\s+)eval\s/i, flag: 'downloads_script' },
   { re: /\bInvoke-Expression\b|\biex\s/i, flag: 'downloads_script' },
   { re: /\b(sudo|su\s-|runas|Start-Process\s+-Verb\s+RunAs)\b/i, flag: 'elevated_shell' },
   { re: /\b(--no-sandbox|--disable-web-security)\b/i, flag: 'elevated_shell' },
@@ -125,7 +130,7 @@ export function analyzeCommand(raw: string, _cwd: string): CommandAnalysis {
 
 type Token =
   | { kind: 'word'; value: string }
-  | { kind: 'op'; value: '&&' | '||' | '|' | ';' }
+  | { kind: 'op'; value: '&&' | '&' | '||' | '|' | ';' }
   | { kind: 'pipeline'; value: '|' }
   | { kind: 'subshell'; value: string }
   | { kind: 'redirect'; value: string }
@@ -260,6 +265,10 @@ function scanSpecial(input: string, i: number): { token: Token; next: number } |
   const pair = input.slice(i, i + 2);
   if (pair === '||') return { token: { kind: 'op', value: '||' }, next: i + 2 };
   if (pair === '&&') return { token: { kind: 'op', value: '&&' }, next: i + 2 };
+  // 单个 & 是 cmd 的命令分隔符；2>&1 里的 & 紧跟重定向，不算分隔符
+  if (ch === '&' && input[i - 1] !== '>') {
+    return { token: { kind: 'op', value: '&' }, next: i + 1 };
+  }
   if (ch === '|' || ch === ';') return { token: { kind: 'op', value: ch }, next: i + 1 };
   if (ch === '>' || ch === '<') return { token: { kind: 'redirect', value: ch }, next: i + 1 };
   return null;

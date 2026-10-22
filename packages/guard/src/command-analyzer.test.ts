@@ -54,8 +54,29 @@ describe('analyzeCommand', () => {
     'rg "foo" src',
     'echo hello',
     'env | grep PATH',
+    // 回归：PowerShell 的排版 cmdlet 不是磁盘格式化
+    'Get-ChildItem -Recurse | Format-Table -AutoSize',
+    'Get-ChildItem -Path packages,apps,eval | Select-Object Name',
   ])('"%s" is safe (not destructive)', (cmd) => {
     expect(detectDestructive(cmd)).toBe(false);
+  });
+
+  it('Format-Table 不产生破坏性标记，format d: 仍然产生', () => {
+    expect(analyzeCommand('dir | Format-Table', '/repo').riskFactors).not.toContain(
+      'destructive_disk',
+    );
+    expect(analyzeCommand('format d: /q', '/repo').riskFactors).toContain('destructive_disk');
+  });
+
+  it('参数里的目录名 eval 不算内联求值', () => {
+    const a = analyzeCommand(
+      'Get-ChildItem -Path packages,apps,eval | Select-Object Name',
+      '/repo',
+    );
+    expect(a.riskFactors).not.toContain('downloads_script');
+    expect(analyzeCommand('eval $(echo danger)', '/repo').riskFactors).toContain(
+      'downloads_script',
+    );
   });
 
   it('detects subshell and redirect', () => {

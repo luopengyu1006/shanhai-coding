@@ -1146,6 +1146,118 @@
   pointer-events: auto; /* 让按钮 / hint 自身可点 */
 }
 
+/* 有左下插槽（工作目录快捷印）时：浮层横跨输入框，左插槽 / 右 hint+按钮分组 */
+.input-box .input-actions[data-has-start="true"] {
+  left: 10px;
+  justify-content: space-between;
+}
+
+.input-actions-end {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+/* ─── 砚台左下「快捷印」：打开终端 / 资源管理器 ───────────────────────
+ *   两枚独立的小印章：砚台凹陷底 + 铜金器缘 + 顶部亮线。
+ *   hover 时整体上浮（translateY）+ 朱砂辉光，保持「印章可拿起」的手感。 */
+.zh-quick-launch {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 32px;
+}
+
+.zh-quick-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  flex-shrink: 0;
+  padding: 0;
+  font-family: var(--zh-font-serif);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1;
+  letter-spacing: 0;
+  color: var(--zh-vermilion);
+  background: var(--zh-bg-inset);
+  border: 1px solid var(--zh-bronze-soft);
+  border-radius: 3px;
+  cursor: pointer;
+  text-shadow: 0 0 6px var(--zh-vermilion-glow);
+  box-shadow:
+    inset 0 1px 0 rgba(176, 138, 85, 0.14),
+    0 1px 2px rgba(0, 0, 0, 0.4);
+  transition:
+    transform var(--zh-motion-fast) var(--zh-ease-seal),
+    background var(--zh-motion-fast) var(--zh-ease),
+    border-color var(--zh-motion-fast) var(--zh-ease),
+    color var(--zh-motion-fast) var(--zh-ease),
+    box-shadow var(--zh-motion-medium) var(--zh-ease);
+}
+
+/* 顶部铜金亮线（古器口沿） */
+.zh-quick-btn::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 3px;
+  right: 3px;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, var(--zh-bronze), transparent);
+  opacity: 0.45;
+  pointer-events: none;
+}
+
+.zh-quick-btn:hover:not(:disabled) {
+  transform: translateY(-2px) scale(1.04);
+  background: var(--zh-bg-raised);
+  border-color: var(--zh-bronze);
+  color: var(--zh-vermilion-strong);
+  box-shadow:
+    0 0 0 1px rgba(176, 138, 85, 0.32),
+    0 4px 12px rgba(226, 59, 43, 0.24),
+    inset 0 1px 0 rgba(255, 220, 200, 0.18);
+}
+
+.zh-quick-btn:active:not(:disabled) {
+  transform: translateY(0) scale(0.97);
+}
+
+.zh-quick-btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+  text-shadow: none;
+  box-shadow: none;
+}
+
+/* 失败提示：签条上方浮出的小印条（不占布局、不打断输入） */
+.zh-quick-error {
+  position: absolute;
+  left: 0;
+  bottom: calc(100% + 6px);
+  z-index: 3;
+  max-width: 260px;
+  padding: 4px 8px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--zh-font-serif);
+  font-size: 10px;
+  letter-spacing: 0.08em;
+  color: var(--zh-vermilion-strong);
+  background: var(--zh-bg-raised);
+  border: 1px solid rgba(226, 59, 43, 0.32);
+  border-left: 2px solid var(--zh-vermilion);
+  border-radius: var(--zh-r-1);
+  box-shadow: var(--zh-shadow-2);
+  pointer-events: none;
+}
+
 /* 快捷键 hint：浮在输入框内右下，"小药丸"风格 */
 .input-hint {
   display: inline-flex;

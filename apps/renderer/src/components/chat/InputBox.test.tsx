@@ -83,6 +83,26 @@ describe('components/chat/InputBox', () => {
     expect(html).toContain('Esc');
   });
 
+  it('footerStartSlot 渲染到砚台左下（不传时保持旧布局）', () => {
+    const withSlot = renderToStaticMarkup(
+      <InputBox
+        placeholder="x"
+        onSend={() => {}}
+        onInterrupt={() => {}}
+        busy={false}
+        footerStartSlot={<span>QUICK</span>}
+      />,
+    );
+    expect(withSlot).toContain('data-has-start="true"');
+    expect(withSlot).toContain('QUICK');
+
+    const withoutSlot = renderToStaticMarkup(
+      <InputBox placeholder="x" onSend={() => {}} onInterrupt={() => {}} busy={false} />,
+    );
+    expect(withoutSlot).toContain('data-has-start="false"');
+    expect(withoutSlot).not.toContain('input-actions-start');
+  });
+
   // §P2-A：persistKey 是可选 prop；存在时进入 useState lazy initializer。
   // 草稿读写盘的真实行为由 lib/draft.test.ts 覆盖；这里只断言「不传 persistKey
   // → 静态渲染不报错 + textarea 在初始 dom 里为空」即可。

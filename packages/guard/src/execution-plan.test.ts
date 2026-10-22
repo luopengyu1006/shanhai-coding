@@ -285,6 +285,10 @@ describe('步骤 3：只读判定覆盖「可执行名 + 参数形态」', () =>
     'Get-ChildItem .',
     'Select-String -Path a.txt -Pattern x',
     'where.exe node',
+    'dir /b',
+    'dir /s /b src\\main\\java\\cn\\com\\chinatelecom\\*.java',
+    'findstr /S /N /C:"cache" packages\\core\\*.ts',
+    'Get-ChildItem -Recurse -File | Select-Object Name,Length | Format-Table -AutoSize',
   ])('%s → 只读放行', (cmd) => {
     expect(readonly(cmd)).toBe(true);
   });
@@ -316,5 +320,35 @@ describe('步骤 4：删除意图标记（供提醒分级用）', () => {
   it('rm 的路径标记为 delete', () => {
     const p = plan('run_command', 'execute', { command: 'rm out.txt' });
     expect(p.paths.some((x) => x.intent === 'delete')).toBe(true);
+  });
+});
+
+describe('Windows 命令行：开关 / 重定向 / 正则参数不再误判为路径', () => {
+  it('dir /b 的 /b 是开关，不是 D:\\b', () => {
+    const p = plan('run_command', 'execute', { command: 'dir /b' });
+    expect(p.paths.map((x) => x.raw)).not.toContain('/b');
+    expect(scanExecutionPlan({ plan: p, binder })).toHaveLength(0);
+  });
+
+  it('findstr /C:"..." 的模式参数不产生越界 finding', () => {
+    const p = plan('run_command', 'execute', {
+      command: 'findstr /S /N /I /C:"Interceptor" jeecg-boot-base\\*.java',
+    });
+    expect(scanExecutionPlan({ plan: p, binder })).toHaveLength(0);
+  });
+
+  it('2>nul 不产生写路径（大小写不敏感）', () => {
+    const p = plan('run_command', 'execute', {
+      command: 'dir /s /b SKILL.md 2>nul | more +0',
+    });
+    expect(p.paths.some((x) => x.raw.toLowerCase() === 'nul')).toBe(false);
+  });
+
+  it('以反斜杠开头的正则参数（\\.ts$）不当成路径', () => {
+    const p = plan('run_command', 'execute', {
+      command: 'node script.cjs . "\\\\.ts$"',
+    });
+    const findings = scanExecutionPlan({ plan: p, binder });
+    expect(findings.every((f) => f.kind !== 'outside_workspace')).toBe(true);
   });
 });

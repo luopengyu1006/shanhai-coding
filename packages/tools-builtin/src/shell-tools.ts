@@ -526,9 +526,9 @@ export const todoWriteTool: Tool<TodoWriteInput, TodoWriteOutput> = {
           description: '覆盖式列表（每次传入即替换前一次的列表）',
           items: {
             type: 'object',
-            required: ['id', 'content', 'status', 'priority'],
+            required: ['content', 'status', 'priority'],
             properties: {
-              id: { type: 'string' },
+              id: { type: 'string', description: '可省略；缺省按序号生成（todo-1、todo-2…）' },
               content: { type: 'string' },
               status: { type: 'string', enum: ['pending', 'in_progress', 'completed'] },
               priority: { type: 'string', enum: ['low', 'medium', 'high'] },
@@ -562,7 +562,36 @@ export const todoWriteTool: Tool<TodoWriteInput, TodoWriteOutput> = {
     const i = input as Record<string, unknown>;
     if (!Array.isArray(i['items']))
       return err(new ToolValidationError({ message: 'items must be array' }));
-    return ok({ items: i['items'] as TodoWriteInput['items'] });
+    const items: TodoWriteInput['items'] = [];
+    for (let idx = 0; idx < i['items'].length; idx += 1) {
+      const raw = i['items'][idx];
+      if (!raw || typeof raw !== 'object') {
+        return err(new ToolValidationError({ message: `items[${idx}] must be object` }));
+      }
+      const it = raw as Record<string, unknown>;
+      if (typeof it['content'] !== 'string' || it['content'].trim() === '') {
+        return err(new ToolValidationError({ message: `items[${idx}].content required` }));
+      }
+      const status = it['status'];
+      if (status !== 'pending' && status !== 'in_progress' && status !== 'completed') {
+        return err(
+          new ToolValidationError({
+            message: `items[${idx}].status must be pending/in_progress/completed`,
+          }),
+        );
+      }
+      const priority = it['priority'];
+      if (priority !== 'low' && priority !== 'medium' && priority !== 'high') {
+        return err(
+          new ToolValidationError({ message: `items[${idx}].priority must be low/medium/high` }),
+        );
+      }
+      // 模型经常漏 id：id 只是工作记忆的主键，缺省按序号补齐即可，不必让整次工具失败
+      const id =
+        typeof it['id'] === 'string' && it['id'].trim() !== '' ? it['id'] : `todo-${idx + 1}`;
+      items.push({ id, content: it['content'], status, priority });
+    }
+    return ok({ items });
   },
   async execute(input, ctx): Promise<Result<TodoWriteOutput>> {
     const svc = getWorkingMemoryService(ctx);

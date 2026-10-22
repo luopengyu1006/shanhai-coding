@@ -28,6 +28,8 @@ import type {
   MemoryEntry,
   RunId,
   SessionId,
+  WorkspaceLaunchParams,
+  WorkspaceLaunchResult,
   WorkspaceListResult,
   WorkspaceOpenParams,
   WorkspacePickResult,
@@ -60,6 +62,7 @@ import {
   selectDesktopProvider,
 } from '../runtime/llm-bridge.ts';
 import { bootstrapRuntime, type RuntimeHandle } from '../runtime/runtime-bootstrap.ts';
+import { resolveLaunchRoot, spawnWorkspaceTerminal } from '../workspace/launch-workspace.ts';
 import { WorkspaceService } from '../workspace/workspace-service.ts';
 import * as ipcWrap from './ipc-wrap.ts';
 import {
@@ -1093,6 +1096,38 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
       }
       return { cancelled: false, state: workspaces.open(picked) };
     }),
+  );
+
+  // ─── 中栏快捷入口：打开系统终端 / 资源管理器 ─────────────────────────────
+  //   与 pick 同型走 IPC_ROUTER_SKIPLIST：主进程直挂，不参与 runtime 业务流。
+  //   安全：root 必须命中已登记项目（resolveLaunchRoot 校验），且终端不拼命令行。
+  const launchRoot = (params: WorkspaceLaunchParams | undefined): string =>
+    resolveLaunchRoot(
+      params?.root,
+      workspaceState().projects.map((p) => p.root),
+    );
+  ipcMain.handle(
+    'shanhai.workspace.openTerminal',
+    wrapHandler<WorkspaceLaunchParams, WorkspaceLaunchResult>(
+      'shanhai.workspace.openTerminal',
+      async (params) => {
+        await spawnWorkspaceTerminal(launchRoot(params));
+        return { opened: true };
+      },
+    ),
+  );
+  ipcMain.handle(
+    'shanhai.workspace.reveal',
+    wrapHandler<WorkspaceLaunchParams, WorkspaceLaunchResult>(
+      'shanhai.workspace.reveal',
+      async (params) => {
+        const message = await shell.openPath(launchRoot(params));
+        if (message !== '') {
+          throw new Error(`打开目录失败：${message}`);
+        }
+        return { opened: true };
+      },
+    ),
   );
 
   // §B.3.c：用 webContents 装一个真 sink（替代原 console-like 占位）。

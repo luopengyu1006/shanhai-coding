@@ -80,6 +80,8 @@ const IPC_WHITELIST = Object.freeze([
   'shanhai.workspace.open',
   'shanhai.workspace.pick',
   'shanhai.workspace.remove',
+  'shanhai.workspace.openTerminal',
+  'shanhai.workspace.reveal',
 
   'shanhai.humanInput.listPending',
 

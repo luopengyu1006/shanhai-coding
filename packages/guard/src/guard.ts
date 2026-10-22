@@ -190,11 +190,13 @@ export class Guard {
     }
 
     // 步骤 4：提醒分级。
-    //   工作区内、无敏感 findings、且不含不可逆操作 → 弱提醒（notice）：
+    //   工作区内、无 critical 敏感项、且不含不可逆操作 → 弱提醒（notice）：
     //   常规 write / execute 不必打断用户，规则不完备时也不会淹没弹窗。
-    //   越界 / 有 findings / destructive / 含删除意图 → 强提醒（modal）。
+    //   elevated 级 finding（内联解释器 / 非法名等）只做提示，不升级为模态；
+    //   越界 / critical findings / destructive / 含删除意图 → 强提醒（modal）。
+    const hasCritical = findings.some((f) => f.severity === 'critical');
     const promptLevel: PermissionPromptLevel =
-      findings.length === 0 && insideWorkspace && !hasIrreversibleIntent(plan) ? 'notice' : 'modal';
+      !hasCritical && insideWorkspace && !hasIrreversibleIntent(plan) ? 'notice' : 'modal';
     return {
       allowed: 'ask',
       request: withPromptLevel(withFindings(detail, findings, false), promptLevel),

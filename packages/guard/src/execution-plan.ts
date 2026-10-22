@@ -143,6 +143,9 @@ const STRICT_READONLY = new Set([
   'rg',
   'fd',
   'find',
+  'findstr',
+  'more',
+  'less',
   'awk',
   'sed',
   'git',
@@ -179,6 +182,12 @@ const POWERSHELL_READONLY_EXACT = new Set([
   'write-output',
   'read-host',
   'out-host',
+  // 排版类 cmdlet 只影响展示，不写文件（format 不在磁盘格式化白名单里，命中前缀也不会误放行 format-volume）
+  'format-table',
+  'format-list',
+  'format-wide',
+  'format-custom',
+  'format-hex',
 ]);
 
 /**
@@ -570,7 +579,7 @@ function buildCommand(
     }
     if (isFdNumber(word.value, words, i)) continue;
     if (word.value.startsWith('-')) continue;
-    if (!isPathWord(word.value, fileCommand)) continue;
+    if (!isPathWord(word.value, fileCommand, executable)) continue;
     paths.push(plannedPath(word.value, cwd, 'read', source, binder));
   }
 
@@ -844,7 +853,8 @@ function nextRedirectTarget(
     if (w.kind !== 'word') return null;
     const value = w.value;
     if (value.startsWith('&') || /^\d+$/.test(value)) return null;
-    if (value === '/dev/null' || value === 'NUL') return null;
+    const lower = value.toLowerCase();
+    if (lower === '/dev/null' || lower === 'nul' || lower === 'nul:') return null;
     return value;
   }
   return null;
@@ -859,18 +869,66 @@ function isFdNumber(
   return words[index + 1]?.kind === 'redirect';
 }
 
-function isPathWord(word: string, fileCommand: boolean): boolean {
+function isPathWord(word: string, fileCommand: boolean, executable: string | null): boolean {
   if (word === '' || word.startsWith('-') || word.startsWith('+')) return false;
   if (/^\d+$/.test(word)) return false;
   if (/^s([/|#]).*\1/.test(word)) return false;
   if (word.includes('://') || /[*?]/.test(word)) return false;
+  // Windows 命令开关（dir /s /b、findstr /C:"x"、cmd /v:on）不是路径；
+  //   过去 /b 会被解析成 D:\b，导致「工作区内只读命令」被判越界弹窗。
+  if (isCommandSwitch(word, executable)) return false;
+  // 盘符路径优先：允许 "C:\Program Files (x86)\..." 这类含括号的真实路径
   if (/^[A-Za-z]:[\\/]/.test(word)) return true;
+  // 正则 / 内联代码片段（\.ts$、$_、name=value、\\target\\）不是路径
+  if (isCodeFragment(word)) return false;
   if (word.startsWith('/') || word.startsWith('\\')) return true;
   if (/^\.{1,2}[\\/]/.test(word) || word === '.' || word === '..' || word.startsWith('~')) {
     return true;
   }
   if (word.includes('/') || word.includes('\\')) return true;
   return fileCommand;
+}
+
+/** 引号里的正则 / 代码片段：这类词不能当路径，否则会把模式串判成越界路径 */
+function isCodeFragment(word: string): boolean {
+  if (/[=${}^|(){}]/.test(word)) return true;
+  if (/^\\\./.test(word)) return true;
+  // UNC（\\server\share）仍是路径；其余 \\ 开头视为正则转义
+  if (word.startsWith('\\\\')) return !/^\\\\[^\\/]+\\[^\\/]+/.test(word);
+  return false;
+}
+
+/** 斜杠开头的 Windows 开关：只在对应可执行体下生效，避免误伤 POSIX 的 /home 这类真实路径 */
+// 长度上限 3：/c /b /ad /v:on 是开关；/home /tmp /etc 这类目录仍是路径
+const WINDOWS_SWITCH = /^\/[A-Za-z][\w-]{0,2}(?::.*)?$/;
+
+const WINDOWS_SWITCH_TOOLS = new Set([
+  'dir',
+  'findstr',
+  'find',
+  'cmd',
+  'powershell',
+  'pwsh',
+  'robocopy',
+  'xcopy',
+  'del',
+  'erase',
+  'copy',
+  'where',
+  'tree',
+  'attrib',
+  'icacls',
+  'reg',
+  'sc',
+]);
+
+function isCommandSwitch(word: string, executable: string | null): boolean {
+  if (executable === null) return false;
+  const name = stripWindowsExeSuffix(executable).toLowerCase();
+  if (!WINDOWS_SWITCH_TOOLS.has(name)) return false;
+  if (!WINDOWS_SWITCH.test(word)) return false;
+  // 形如 /c:/path 的不当开关处理
+  return !/^\/[A-Za-z]:[\\/]/.test(word);
 }
 
 function plannedPath(

@@ -1,5 +1,5 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
-import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import {
   err,
   ok,
@@ -27,6 +27,7 @@ import {
   type FileInfoOutput,
   type GlobInput,
   type GlobOutput,
+  type GrepHit,
   type GrepInput,
   type GrepOutput,
   globPatternSchema,
@@ -686,7 +687,7 @@ export const writeFileTool: Tool<WriteFileInput, WriteFileOutput> = {
     }
     // 覆写已有文件时保留原行尾；新文件按模型提供的原样写入。
     const content = existsSync(abs) ? restoreEol(toLf(input.content), eol) : input.content;
-    mkdirSyncSafe(dirname(abs));
+    ensureParentDir(abs);
     writeFileSync(abs, content, 'utf-8');
     const newHash = shortHash(content);
     markRead(ctx.sessionId, abs, newHash, { fromWrite: true, runId: ctx.runId });
@@ -1166,6 +1167,200 @@ function normalizeGlobs(glob: GrepInput['glob']): string[] | undefined {
   return cleaned.length > 0 ? cleaned : undefined;
 }
 
+// ─── grep 内置兜底 ────────────────────────────────────────────────────────────
+// 没装 ripgrep（或 retrieval 服务未装配）时，用纯 Node 扫描兜底，保证 grep 可用。
+// 语义与 rg 对齐的部分：path / glob(含 ! 排除) / caseInsensitive / fixedStrings /
+// contextLines / offset / maxResults；差异：不读 .gitignore（用固定重目录黑名单）、
+// 单文件上限 2MB、总扫描文件数/时长有硬上限。
+const GREP_FALLBACK_IGNORED_DIRS = new Set([
+  'node_modules',
+  'dist',
+  'build',
+  'out',
+  'target',
+  '.git',
+  '.svn',
+  '.hg',
+  '.venv',
+  'venv',
+  '__pycache__',
+  '.next',
+  '.nuxt',
+  '.turbo',
+  '.cache',
+  'coverage',
+  '.idea',
+  '.gradle',
+  '.mvn',
+]);
+const GREP_FALLBACK_MAX_FILE_BYTES = 2 * 1024 * 1024;
+const GREP_FALLBACK_MAX_SCAN_FILES = 50_000;
+const GREP_FALLBACK_DEADLINE_MS = 20_000;
+
+function escapeRegexSource(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+interface BuiltinGrepOptions {
+  base: string;
+  re: RegExp;
+  include: RegExp[];
+  exclude: RegExp[];
+  contextLines: number;
+  offset: number;
+  maxResults: number;
+}
+
+interface BuiltinGrepResult {
+  hits: GrepHit[];
+  hasMore: boolean;
+  totalMatches?: number;
+}
+
+function runBuiltinGrep(o: BuiltinGrepOptions): BuiltinGrepResult {
+  const hits: GrepHit[] = [];
+  const seen = new Set<string>();
+  const deadline = Date.now() + GREP_FALLBACK_DEADLINE_MS;
+  const wantEnd = o.offset + o.maxResults;
+  let matchCount = 0;
+  let stopped = false;
+  let moreFound = false;
+  let scannedFiles = 0;
+
+  const passesGlob = (rel: string, name: string): boolean => {
+    const relNorm = rel.replace(/\\/g, '/');
+    if (o.include.length > 0) {
+      const included = o.include.some((re) => re.test(relNorm) || re.test(name));
+      if (!included) return false;
+    }
+    return !o.exclude.some((re) => re.test(relNorm) || re.test(name));
+  };
+
+  const pushHit = (
+    file: string,
+    line: number,
+    column: number,
+    text: string,
+    isContext: boolean,
+  ): void => {
+    const key = `${file}:${line}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    hits.push({ file, line, column, text, ...(isContext ? { isContext: true } : {}) });
+  };
+
+  const scanFile = (file: string): void => {
+    if (stopped) return;
+    scannedFiles += 1;
+    if (scannedFiles > GREP_FALLBACK_MAX_SCAN_FILES || Date.now() > deadline) {
+      stopped = true;
+      return;
+    }
+    let size = 0;
+    try {
+      size = statSync(file).size;
+    } catch {
+      return;
+    }
+    if (size > GREP_FALLBACK_MAX_FILE_BYTES) return;
+    let text = '';
+    try {
+      text = readFileSync(file, 'utf-8');
+    } catch {
+      return;
+    }
+    if (text.indexOf('\u0000') !== -1) return; // 二进制文件跳过
+    const lines = text.split(/\r?\n/);
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i] ?? '';
+      o.re.lastIndex = 0;
+      const m = o.re.exec(line);
+      if (m === null) continue;
+      const hitIndex = matchCount;
+      matchCount += 1;
+      if (hitIndex < o.offset) continue;
+      if (hitIndex >= wantEnd) {
+        moreFound = true;
+        stopped = true;
+        return;
+      }
+      const from = Math.max(0, i - o.contextLines);
+      const to = Math.min(lines.length - 1, i + o.contextLines);
+      for (let c = from; c <= to; c += 1) {
+        pushHit(file, c + 1, c === i ? m.index + 1 : 1, lines[c] ?? '', c !== i);
+      }
+    }
+  };
+
+  const walk = (dir: string): void => {
+    if (stopped) return;
+    let entries: import('node:fs').Dirent[];
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    for (const e of entries) {
+      if (stopped) return;
+      if (e.isSymbolicLink()) continue;
+      const full = join(dir, e.name);
+      if (e.isDirectory()) {
+        if (GREP_FALLBACK_IGNORED_DIRS.has(e.name)) continue;
+        walk(full);
+        continue;
+      }
+      if (!e.isFile()) continue;
+      if (!passesGlob(relative(o.base, full), e.name)) continue;
+      scanFile(full);
+    }
+  };
+
+  let baseIsFile = false;
+  try {
+    baseIsFile = statSync(o.base).isFile();
+  } catch {
+    /* 由调用方先校验存在性 */
+  }
+  if (baseIsFile) {
+    const name = o.base.split(/[\\/]/).pop() ?? '';
+    if (passesGlob(name, name)) scanFile(o.base);
+  } else {
+    walk(o.base);
+  }
+
+  const hitCount = hits.filter((h) => h.isContext !== true).length;
+  // 扫描被上限/超时打断时无法确认真实总数；只有完整扫完才给 totalMatches
+  const totalMatches = stopped ? undefined : matchCount;
+  const hasMore = moreFound || (stopped && hitCount > 0);
+  return { hits, hasMore, ...(totalMatches !== undefined ? { totalMatches } : {}) };
+}
+
+/** rg 与内置兜底共用的输出整形（分页提示 / 命中计数保持一致） */
+function formatGrepOutput(
+  hits: GrepHit[],
+  hasMore: boolean,
+  totalMatches: number | undefined,
+  offset: number,
+): GrepOutput {
+  const hitCount = hits.filter((h) => h.isContext !== true).length;
+  const meta: ToolOutputMeta = hasMore
+    ? {
+        truncated: true,
+        ...(totalMatches !== undefined ? { totalItems: totalMatches } : {}),
+        returnedItems: hitCount,
+        nextAction: `Use offset=${offset + hitCount} to fetch the next page, or narrow path / pattern / glob`,
+      }
+    : emptyMeta();
+  return {
+    hits,
+    totalHits: hitCount,
+    ...(totalMatches !== undefined ? { totalMatches } : {}),
+    hasMore,
+    meta,
+  };
+}
+
 /** rg 不可用 / 超时 / 非法正则分别映射到可路由的 toolError，避免静默「0 命中」 */
 function mapGrepError(e: unknown): ShanhaiError {
   if (e instanceof RgNotFoundError || e instanceof RgVersionIncompatibleError) {
@@ -1258,9 +1453,9 @@ function mapGrepError(e: unknown): ShanhaiError {
 export const grepTool: Tool<GrepInput, GrepOutput> = {
   manifest: makeManifest({
     name: 'grep',
-    title: 'Grep (ripgrep)',
+    title: 'Grep (ripgrep / builtin fallback)',
     description:
-      'ripgrep 封装：按内容搜索；支持 pattern / path / glob(可多个、支持 ! 排除) / case-insensitive / fixedStrings / contextLines / offset / maxResults。缺 maxResults 时按 50 截断。',
+      '按内容搜索：优先用 ripgrep，未安装时自动降级为内置扫描（纯 Node，不需要外部二进制）。支持 pattern / path / glob(可多个、支持 ! 排除) / case-insensitive / fixedStrings / contextLines / offset / maxResults。缺 maxResults 时按 50 截断。',
     whenToUse: '在大量文件中按内容（regex / 字面量）搜索模式',
     whenNotToUse:
       '按文件名用 glob；按符号 / 类型 / 定义用 codeintel_*；按语义召回用 retrieval_search',
@@ -1329,18 +1524,11 @@ export const grepTool: Tool<GrepInput, GrepOutput> = {
     ],
     failureRecovery: [
       {
-        errorCode: 'E_TOOL_NOT_FOUND',
-        nextAction:
-          'grep 需要 ripgrep 服务；如果 runtime 没装 ripgrep，尝试 retrieval_search 或 codeintel_symbols',
-        suggestedTool: 'retrieval_search',
-      },
-      {
         errorCode: 'E_TOOL_TIMEOUT',
         nextAction: '缩小 path / pattern、加 glob 过滤或降低 maxResults 后重试',
         suggestedTool: 'grep',
       },
     ],
-    requiredCapabilities: ['retrieval'],
     conflictsWith: ['retrieval_search'],
   }),
   validate(input) {
@@ -1380,24 +1568,6 @@ export const grepTool: Tool<GrepInput, GrepOutput> = {
     });
   },
   async execute(input, ctx): Promise<Result<GrepOutput>> {
-    const rg: RipgrepSearchService | undefined = ctx.services.retrieval;
-    if (!rg) {
-      return err(
-        withToolError(
-          new ToolServiceUnavailableError({ message: 'retrieval service not provided' }),
-          mkToolError({
-            toolErrorCode: 'service_unavailable',
-            message:
-              'ripgrep (retrieval) service is not assembled; install ripgrep or use a different search tool',
-            retryable: false,
-            nextAction:
-              'If retrieval_search is available, try that. Otherwise ask the user to enable ripgrep in runtime settings',
-            suggestedTool: 'retrieval_search',
-            details: { requiredCapability: 'retrieval' },
-          }),
-        ),
-      );
-    }
     const base = isAbsolute(input.path ?? ctx.workspaceRoot)
       ? (input.path ?? ctx.workspaceRoot)
       : resolve(ctx.workspaceRoot, input.path ?? '');
@@ -1405,6 +1575,48 @@ export const grepTool: Tool<GrepInput, GrepOutput> = {
     const offset = clampInt(input.offset, 0, 1_000_000) ?? 0;
     const contextLines = clampInt(input.contextLines, 0, 10) ?? 0;
     const globs = normalizeGlobs(input.glob);
+
+    // 没装 rg / retrieval 未装配时的内置兜底：用纯 Node 扫描，保证 grep 仍然可用
+    const runFallback = (): Result<GrepOutput> => {
+      if (!existsSync(base)) {
+        return err(new ToolExecutionError({ message: `not found: ${base}` }));
+      }
+      let re: RegExp;
+      try {
+        const source =
+          input.fixedStrings === true ? escapeRegexSource(input.pattern) : input.pattern;
+        re = new RegExp(source, input.caseInsensitive === true ? 'i' : '');
+      } catch {
+        return err(
+          withToolError(
+            new ToolValidationError({ message: 'pattern 不是合法正则' }),
+            mkToolError({
+              toolErrorCode: 'invalid_input',
+              message: 'pattern 不是合法正则',
+              retryable: true,
+              nextAction:
+                'Escape regex metacharacters (e.g. `foo\\(`), or set fixedStrings=true for a literal search.',
+              suggestedTool: 'grep',
+            }),
+          ),
+        );
+      }
+      const include: RegExp[] = [];
+      const exclude: RegExp[] = [];
+      for (const g of globs ?? []) {
+        if (g.startsWith('!')) {
+          const body = g.slice(1).trim();
+          if (body !== '') exclude.push(globToRegExp(body));
+        } else {
+          include.push(globToRegExp(g));
+        }
+      }
+      const out = runBuiltinGrep({ base, re, include, exclude, contextLines, offset, maxResults });
+      return ok(formatGrepOutput(out.hits, out.hasMore, out.totalMatches, offset));
+    };
+
+    const rg: RipgrepSearchService | undefined = ctx.services.retrieval;
+    if (!rg) return runFallback();
 
     let result: Awaited<ReturnType<RipgrepSearchService['search']>>;
     try {
@@ -1420,27 +1632,15 @@ export const grepTool: Tool<GrepInput, GrepOutput> = {
         timeoutMs: GREP_TIMEOUT_MS,
       });
     } catch (e) {
+      // rg 缺失/版本不兼容不阻断搜索：降级到内置扫描
+      if (e instanceof RgNotFoundError || e instanceof RgVersionIncompatibleError) {
+        return runFallback();
+      }
       return err(mapGrepError(e));
     }
 
-    const { hits, stats, hasMore } = result;
-    const hitCount = hits.filter((h) => h.isContext !== true).length;
-    const totalMatches = stats?.complete === true ? stats.matchedLines : undefined;
-    const meta: ToolOutputMeta = hasMore
-      ? {
-          truncated: true,
-          ...(totalMatches !== undefined ? { totalItems: totalMatches } : {}),
-          returnedItems: hitCount,
-          nextAction: `Use offset=${offset + hitCount} to fetch the next page, or narrow path / pattern / glob`,
-        }
-      : emptyMeta();
-    return ok({
-      hits,
-      totalHits: hitCount,
-      ...(totalMatches !== undefined ? { totalMatches } : {}),
-      hasMore,
-      meta,
-    });
+    const totalMatches = result.stats?.complete === true ? result.stats.matchedLines : undefined;
+    return ok(formatGrepOutput(result.hits, result.hasMore, totalMatches, offset));
   },
 };
 
@@ -1829,9 +2029,10 @@ function filterArtifactMetas(metas: ArtifactMetaLike[], query: string): Artifact
   );
 }
 
-function mkdirSyncSafe(p: string): void {
-  if (!p) return;
-  const dir = dirname(p);
+/** 确保目标文件的父目录存在（recursive）；入参是文件路径，不是目录 */
+function ensureParentDir(filePath: string): void {
+  if (!filePath) return;
+  const dir = dirname(filePath);
   if (dir && !existsSync(dir)) mkdirSync(dir, { recursive: true });
 }
 

@@ -43,6 +43,12 @@ export interface InputBoxProps {
    *   - onRescueReplay：mid-run 救援流程（abort → setActive → replay）由 ModelSwitcher 内部驱动。
    */
   modelSwitcherSlot?: ReactNode;
+  /**
+   * 砚台左下角插槽（工作目录快捷印等）。
+   *   - 不传 → 保持旧布局（hint + 按钮都在右下）
+   *   - 传了 → 插槽固定在左下，hint + 按钮组留在右下
+   */
+  footerStartSlot?: ReactNode;
 }
 
 export function InputBox({
@@ -53,6 +59,7 @@ export function InputBox({
   multiLine,
   persistKey,
   modelSwitcherSlot,
+  footerStartSlot,
 }: InputBoxProps): ReactNode {
   const inputId = useId();
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -131,37 +138,40 @@ export function InputBox({
           autoComplete="off"
         />
         {/* 浮层：贴着 input-box-frame 右下角，比 textarea 在更高 z-index */}
-        <div className="input-actions">
-          <div className="input-hint">
-            <kbd>{multiLine ? 'Enter' : 'Enter'}</kbd>
-            <span className="input-hint-sep">·</span>
-            <span>{multiLine ? 'Shift+Enter 换行' : 'Shift+Enter 换行'}</span>
-            <span className="input-hint-sep">·</span>
-            <span>Esc 中断</span>
-          </div>
-          <div className="input-buttons">
-            <span className="input-counter" data-state={ratioBucket} aria-live="polite">
-              {len}
-            </span>
-            {/* §19 M5+ / v1.92+ Models-rescue：模型选择器（位于发送按钮左侧）—— 父组件
-                通过 modelSwitcherSlot 注入；只展示名字，下拉菜单由子组件自管。 */}
-            {modelSwitcherSlot}
-            {busy ? (
-              <button type="button" className="zh-stop" onClick={onInterrupt}>
-                <span className="zh-stop-mark">止</span>
-                <span className="zh-stop-label">中断</span>
-              </button>
-            ) : (
-              <button
-                type="submit"
-                className="zh-seal-button"
-                disabled={value.trim().length === 0}
-                aria-label="发送"
-              >
-                <span className="zh-seal-button-mark">御</span>
-                <span className="zh-seal-button-label">发送</span>
-              </button>
-            )}
+        <div className="input-actions" data-has-start={footerStartSlot ? 'true' : 'false'}>
+          {footerStartSlot ? <div className="input-actions-start">{footerStartSlot}</div> : null}
+          <div className="input-actions-end">
+            <div className="input-hint">
+              <kbd>{multiLine ? 'Enter' : 'Enter'}</kbd>
+              <span className="input-hint-sep">·</span>
+              <span>{multiLine ? 'Shift+Enter 换行' : 'Shift+Enter 换行'}</span>
+              <span className="input-hint-sep">·</span>
+              <span>Esc 中断</span>
+            </div>
+            <div className="input-buttons">
+              <span className="input-counter" data-state={ratioBucket} aria-live="polite">
+                {len}
+              </span>
+              {/* §19 M5+ / v1.92+ Models-rescue：模型选择器（位于发送按钮左侧）—— 父组件
+                  通过 modelSwitcherSlot 注入；只展示名字，下拉菜单由子组件自管。 */}
+              {modelSwitcherSlot}
+              {busy ? (
+                <button type="button" className="zh-stop" onClick={onInterrupt}>
+                  <span className="zh-stop-mark">止</span>
+                  <span className="zh-stop-label">中断</span>
+                </button>
+              ) : (
+                <button
+                  type="submit"
+                  className="zh-seal-button"
+                  disabled={value.trim().length === 0}
+                  aria-label="发送"
+                >
+                  <span className="zh-seal-button-mark">御</span>
+                  <span className="zh-seal-button-label">发送</span>
+                </button>
+              )}
+            </div>
           </div>
         </div>
       </div>

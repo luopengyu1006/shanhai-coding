@@ -162,6 +162,54 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
   const [workspaceBusy, setWorkspaceBusy] = useState(false);
   const [workspaceError, setWorkspaceError] = useState<string | null>(null);
 
+  // ─── 砚台左下快捷印：打开终端 / 资源管理器 ─────────────────────────
+  //   错误在输入区就地提示 2.6s 后自动消失，不弹模态、不打断输入。
+  const [workspaceLaunchError, setWorkspaceLaunchError] = useState<string | null>(null);
+  const launchErrorTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const showLaunchError = useCallback((message: string): void => {
+    setWorkspaceLaunchError(message);
+    if (launchErrorTimerRef.current) clearTimeout(launchErrorTimerRef.current);
+    launchErrorTimerRef.current = setTimeout(() => {
+      launchErrorTimerRef.current = null;
+      setWorkspaceLaunchError(null);
+    }, 2600);
+  }, []);
+  useEffect(
+    () => () => {
+      if (launchErrorTimerRef.current) clearTimeout(launchErrorTimerRef.current);
+    },
+    [],
+  );
+  /**
+   * root 由 QuickLaunch 传入（展示用值）；主进程仍会按 workspace 登记表复核，
+   *   因此这里不做二次校验（避免两处规则漂移）。
+   */
+  const runWorkspaceLaunch = useCallback(
+    (
+      channel: 'shanhai.workspace.openTerminal' | 'shanhai.workspace.reveal',
+      root: string,
+    ): void => {
+      if (!api) return;
+      void (async () => {
+        try {
+          const env = await api.invoke(channel, { root }, cryptoRid());
+          if (!env.ok) showLaunchError(env.error?.userMessage ?? '打开失败');
+        } catch (e) {
+          showLaunchError((e as Error).message ?? String(e));
+        }
+      })();
+    },
+    [api, showLaunchError],
+  );
+  const onOpenTerminal = useCallback(
+    (root: string): void => runWorkspaceLaunch('shanhai.workspace.openTerminal', root),
+    [runWorkspaceLaunch],
+  );
+  const onRevealWorkspace = useCallback(
+    (root: string): void => runWorkspaceLaunch('shanhai.workspace.reveal', root),
+    [runWorkspaceLaunch],
+  );
+
   const loadWorkspace = useCallback(async (): Promise<void> => {
     if (!api) return;
     try {
@@ -1197,6 +1245,10 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
       onPickWorkspace,
       onOpenWorkspace,
       onRemoveWorkspace,
+      // 砚台左下快捷印：工作根复用 workspace.activeRoot（当前会话目录 → draft 目录）
+      onOpenTerminal,
+      onRevealWorkspace,
+      workspaceLaunchError,
       onCreateSession,
       onWorkspaceLockedHint,
       // 人工审核：store 的 pendingPermission 投影 + 决策回传 IPC
@@ -1238,6 +1290,9 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
     onPickWorkspace,
     onOpenWorkspace,
     onRemoveWorkspace,
+    onOpenTerminal,
+    onRevealWorkspace,
+    workspaceLaunchError,
     onCreateSession,
     onWorkspaceLockedHint,
     onDecidePermission,

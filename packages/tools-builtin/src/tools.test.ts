@@ -80,6 +80,14 @@ describe('M1 core tools', () => {
     expect(r.ok).toBe(true);
   });
 
+  it('write_file creates missing nested parent directories', async () => {
+    const { ctx } = makeCtx(dir);
+    const path = join(dir, 'a', 'b', 'c.ts');
+    const r = await runTool(writeFileTool, { path, content: 'x\n' }, ctx);
+    expect(r.ok).toBe(true);
+    expect(readFileSync(path, 'utf-8')).toBe('x\n');
+  });
+
   it('write_file rejects overwriting without read', async () => {
     const { ctx } = makeCtx(dir);
     const r = await runTool(
@@ -175,10 +183,70 @@ describe('M1 core tools', () => {
     if (r.ok) expect(r.value.files.length).toBeGreaterThanOrEqual(1);
   });
 
-  it('grep returns no hits when retrieval service not provided', async () => {
+  it('grep falls back to builtin scan when retrieval service not provided', async () => {
     const { ctx } = makeCtx(dir);
-    const r = await runTool(grepTool, { pattern: 'foo', path: dir }, ctx);
-    expect(r.ok).toBe(false);
+    const r = await runTool(grepTool, { pattern: 'line2', path: dir }, ctx);
+    expect(r.ok).toBe(true);
+    if (r.ok) {
+      expect(r.value.hits).toHaveLength(1);
+      expect(r.value.hits[0]?.line).toBe(2);
+      expect(r.value.hits[0]?.text).toContain('line2');
+      expect(r.value.hasMore).toBe(false);
+    }
+  });
+
+  it('builtin grep supports caseInsensitive / contextLines / glob exclusion', async () => {
+    writeFileSync(join(dir, 'src/keep.ts'), 'before\nNEEDLE\nafter\n');
+    writeFileSync(join(dir, 'src/b.test.ts'), 'NEEDLE\n');
+    const { ctx } = makeCtx(dir);
+    const r = await runTool(
+      grepTool,
+      {
+        pattern: 'needle',
+        path: dir,
+        caseInsensitive: true,
+        contextLines: 1,
+        glob: ['*.ts', '!*.test.ts'],
+      },
+      ctx,
+    );
+    expect(r.ok).toBe(true);
+    if (r.ok) {
+      const hit = r.value.hits.find((h) => h.file.endsWith('keep.ts') && h.isContext !== true);
+      expect(hit?.line).toBe(2);
+      expect(r.value.hits.every((h) => !h.file.endsWith('b.test.ts'))).toBe(true);
+      expect(r.value.hits.filter((h) => h.isContext === true).length).toBeGreaterThanOrEqual(2);
+    }
+  });
+
+  it('builtin grep honors offset / maxResults pagination', async () => {
+    writeFileSync(join(dir, 'multi.txt'), 'x1\nx2\nx3\n');
+    const { ctx } = makeCtx(dir);
+    const r = await runTool(
+      grepTool,
+      { pattern: '^x', path: dir, glob: ['multi.txt'], maxResults: 1, offset: 1 },
+      ctx,
+    );
+    expect(r.ok).toBe(true);
+    if (r.ok) {
+      expect(r.value.hits[0]?.text).toBe('x2');
+      expect(r.value.hasMore).toBe(true);
+    }
+  });
+
+  it('builtin grep honors fixedStrings and rejects invalid regex', async () => {
+    writeFileSync(join(dir, 'literal.txt'), 'call foo( now\n');
+    const { ctx } = makeCtx(dir);
+    const ok = await runTool(
+      grepTool,
+      { pattern: 'foo(', path: dir, fixedStrings: true, glob: ['*.txt'] },
+      ctx,
+    );
+    expect(ok.ok).toBe(true);
+    if (ok.ok) expect(ok.value.hits).toHaveLength(1);
+    const bad = await runTool(grepTool, { pattern: '(bad', path: dir }, ctx);
+    expect(bad.ok).toBe(false);
+    if (!bad.ok) expect(bad.error.message).toContain('pattern 不是合法正则');
   });
 
   it('grep returns hits when retrieval service is provided (A-1 assembly path)', async () => {
@@ -274,7 +342,7 @@ describe('M1 core tools', () => {
     });
   });
 
-  it('grep maps missing ripgrep to service_unavailable (不静默返回 0 命中)', async () => {
+  it('grep falls back to builtin scan when ripgrep is missing', async () => {
     const svc = {
       async search() {
         throw new RgNotFoundError({
@@ -286,17 +354,9 @@ describe('M1 core tools', () => {
     };
     const { ctx } = makeCtx(dir);
     (ctx as { services: { retrieval?: unknown } }).services.retrieval = svc;
-    const r = await runTool(grepTool, { pattern: 'foo', path: dir }, ctx);
-    expect(r.ok).toBe(false);
-    if (!r.ok) {
-      const error = r.error as unknown as {
-        code: string;
-        details?: { toolError?: { toolErrorCode?: string; retryable?: boolean } };
-      };
-      expect(error.code).toBe('E_TOOL_NOT_FOUND');
-      expect(error.details?.toolError?.toolErrorCode).toBe('service_unavailable');
-      expect(error.details?.toolError?.retryable).toBe(false);
-    }
+    const r = await runTool(grepTool, { pattern: 'line2', path: dir }, ctx);
+    expect(r.ok).toBe(true);
+    if (r.ok) expect(r.value.hits.length).toBeGreaterThanOrEqual(1);
   });
 
   it('grep maps timeout to retryable timeout toolError', async () => {
@@ -365,6 +425,17 @@ describe('M1 core tools', () => {
     );
     expect(r.ok).toBe(true);
     if (r.ok) expect(r.value.stdout).toMatch(/^v\d/);
+  });
+
+  it('todo_write 缺省 id 时按序号补齐（不再整次失败）', () => {
+    const v = todoWriteTool.validate({
+      items: [
+        { content: 'a', status: 'pending', priority: 'high' },
+        { content: 'b', status: 'completed', priority: 'low' },
+      ],
+    });
+    expect(v.ok).toBe(true);
+    if (v.ok) expect(v.value.items.map((x) => x.id)).toEqual(['todo-1', 'todo-2']);
   });
 
   it('todo_write returns err when working-memory service is not assembled (B-02)', async () => {
