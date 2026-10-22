@@ -798,6 +798,25 @@
   gap: var(--zh-s-3);
 }
 
+/* 头部与底部固定，中间内容独立滚动：
+   否则「将撤销的输入」等长文本会把底部按钮挤出卡片可视区。 */
+.rollback-card-head,
+.rollback-actions {
+  flex: none;
+}
+
+.rollback-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  display: flex;
+  flex-direction: column;
+  gap: var(--zh-s-3);
+  /* 滚动条朱砂化（与聊天中栏 / 模型切换菜单 scrollbar-color 对齐） */
+  scrollbar-color: rgba(226, 59, 43, 0.32) transparent;
+}
+
 .rollback-loading {
   margin: 0;
   font-size: 12px;

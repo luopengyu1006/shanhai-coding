@@ -91,4 +91,16 @@ describe('RollbackDialog', () => {
     const html = renderToStaticMarkup(<RollbackDialog {...baseProps} plan={plan({ files: [] })} />);
     expect(html).toContain('本轮没有检测到文件改动，仅回退对话');
   });
+
+  it('长输入文本 → 行动按钮位于独立滚动区之外（按钮始终可见）', () => {
+    const html = renderToStaticMarkup(
+      <RollbackDialog {...baseProps} plan={plan({ promptText: '长'.repeat(2000) })} />,
+    );
+    const bodyStart = html.indexOf('class="rollback-body"');
+    const bodyEnd = html.indexOf('</div>', html.indexOf('rollback-safety-hint'));
+    expect(bodyStart).toBeGreaterThan(-1);
+    // 按钮渲染在滚动区闭合之后 → 内容再长也不会把按钮顶出卡片
+    expect(html.indexOf('data-testid="rollback-confirm"')).toBeGreaterThan(bodyEnd);
+    expect(html.indexOf('data-testid="rollback-cancel"')).toBeGreaterThan(bodyEnd);
+  });
 });
