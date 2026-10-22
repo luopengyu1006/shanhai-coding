@@ -108,7 +108,14 @@ export function sanitizeTranscriptMessages(messages: readonly LlmMessage[]): Llm
  */
 export function appendHistoryUserMessage(
   transcript: readonly LlmMessage[],
-  history: ReadonlyArray<{ role: LlmMessage['role']; content: string }> | undefined,
+  history:
+    | ReadonlyArray<{
+        role: LlmMessage['role'];
+        content: string;
+        /** §M4-18-a：图片 parts（content 可能为空） */
+        parts?: LlmMessage['parts'];
+      }>
+    | undefined,
 ): LlmMessage[] {
   const out = [...transcript];
   if (!history || history.length === 0) return out;
@@ -116,7 +123,11 @@ export function appendHistoryUserMessage(
   const lastHistoryUser = (() => {
     for (let i = history.length - 1; i >= 0; i--) {
       const item = history[i];
-      if (item?.role === 'user' && typeof item.content === 'string' && item.content.length > 0) {
+      if (
+        item?.role === 'user' &&
+        typeof item.content === 'string' &&
+        (item.content.length > 0 || (item.parts?.length ?? 0) > 0)
+      ) {
         return { index: i, content: item.content };
       }
     }
@@ -150,10 +161,16 @@ export function appendHistoryUserMessage(
     const item = history[i];
     if (!item) continue;
     if (item.role !== 'user' || typeof item.content !== 'string') continue;
-    if (item.content.length === 0) continue;
+    const hasParts = (item.parts?.length ?? 0) > 0;
+    if (item.content.length === 0 && !hasParts) continue;
     const tail = out[out.length - 1];
-    if (tail?.role === 'user' && (tail.content ?? '') === item.content) continue;
-    out.push({ role: 'user', content: item.content });
+    // 纯文本重复才跳过；带 parts（图片）的消息必须逐条保留。
+    if (!hasParts && tail?.role === 'user' && (tail.content ?? '') === item.content) continue;
+    out.push({
+      role: 'user',
+      content: item.content,
+      ...(hasParts && item.parts ? { parts: item.parts } : {}),
+    });
   }
   return out;
 }

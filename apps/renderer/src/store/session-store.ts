@@ -39,6 +39,19 @@ import type {
 import { splitThinkTags } from '../lib/think-tags.ts';
 
 /**
+ * §M4-18-a：用户消息携带的附件视图（仅用于气泡回显）。
+ *   - image：dataUrl 直接给 <img>（历史回放时从 message.parts 还原）
+ *   - text：文本附件不回显全文（text 附件已内联进 StoreMessage.text）
+ */
+export interface StoreMessageAttachment {
+  kind: 'image' | 'text';
+  name: string;
+  mimeType: string;
+  dataUrl?: string;
+  size?: number;
+}
+
+/**
  * §C.2：单条消息条目。
  *   v1.83+ 仅放 user / system；assistant 一律走 runsBySession（reduceEvent 投影 + RunBubble 渲染），
  *   与实时对话使用同一套 reducer，markdown / think-tag 折叠 / 工具链全一致。
@@ -56,6 +69,8 @@ export interface StoreMessage {
   role: 'system' | 'user' | 'assistant' | 'user_choice';
   text: string;
   timestamp: string;
+  /** §M4-18-a：本条 user 消息附带的图片 / 文本附件（气泡回显用） */
+  attachments?: StoreMessageAttachment[];
   /**
    * P2 steer：非空 = 这条 user 消息是某个 run 运行期间的「插话」。
    *   渲染时排到该 run 气泡之前（紧跟触发该 run 的用户输入），

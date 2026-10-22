@@ -66,9 +66,30 @@ export function estimateCharsToTokens(chars: number, charsPerToken = 3.5): Token
   return Math.ceil(chars / charsPerToken);
 }
 
-export function estimateMessagesTokens(messages: ReadonlyArray<{ content?: unknown }>): TokenCount {
+/**
+ * §M4-18-a：单张图片的 prompt token 粗估。
+ *   OpenAI 低细节模式 85 tokens、高细节按 170×格数，各模型差异大；
+ *   这里取 258 作为保守中位值 —— 只用于 transcript 裁剪 / 预算提示，不参与计费。
+ */
+export const IMAGE_TOKEN_ESTIMATE = 258;
+
+export function estimateMessagesTokens(
+  messages: ReadonlyArray<{ content?: unknown; parts?: unknown }>,
+): TokenCount {
   let total = 0;
   for (const m of messages) {
+    // 多模态消息（图片输入）：parts 优先，base64 量级不能按字符折算。
+    if (Array.isArray(m.parts) && m.parts.length > 0) {
+      for (const raw of m.parts) {
+        if (!raw || typeof raw !== 'object') continue;
+        const part = raw as { type?: unknown; text?: unknown };
+        if (part.type === 'image') total += IMAGE_TOKEN_ESTIMATE;
+        else if (part.type === 'text' && typeof part.text === 'string') {
+          total += estimateCharsToTokens(part.text.length);
+        }
+      }
+      continue;
+    }
     if (typeof m.content === 'string') total += estimateCharsToTokens(m.content.length);
     else total += estimateCharsToTokens(JSON.stringify(m.content ?? '').length);
   }

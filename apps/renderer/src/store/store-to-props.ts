@@ -299,6 +299,8 @@ function projectMessages(
       timestamp: m.timestamp,
       // P2 steer：保留插话归属，渲染时据此排到对应 run 气泡之前
       ...(m.steerRunId !== undefined ? { steerRunId: m.steerRunId } : {}),
+      // §M4-18-a：图片 / 文本附件（气泡回显）
+      ...(m.attachments !== undefined ? { attachments: m.attachments } : {}),
     }));
   }
   return out;

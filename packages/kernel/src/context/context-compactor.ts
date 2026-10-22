@@ -1,5 +1,5 @@
 import type { LlmMessage, RunId, SessionId, TokenCount } from '@shanhai/contracts';
-import { estimateCharsToTokens } from '@shanhai/contracts';
+import { estimateCharsToTokens, IMAGE_TOKEN_ESTIMATE } from '@shanhai/contracts';
 import { allocateContextBudget } from './context-budget.ts';
 
 export interface ExternalizeResult {
@@ -52,6 +52,15 @@ const MIN_HISTORY_TOKENS = 4000;
 const SUMMARY_PREFIX = '[L1 上下文摘要]';
 
 export function countLlmMessageTokens(m: LlmMessage): TokenCount {
+  // §M4-18-a：多模态消息按 parts 估算（图片固定 token，文本按字符）。
+  if (m.parts && m.parts.length > 0) {
+    let total = 0;
+    for (const part of m.parts) {
+      if (part.type === 'image') total += IMAGE_TOKEN_ESTIMATE;
+      else if (part.type === 'text') total += estimateCharsToTokens(part.text.length);
+    }
+    return total;
+  }
   const contentChars =
     typeof m.content === 'string' ? m.content.length : JSON.stringify(m.content ?? '').length;
   let toolChars = 0;

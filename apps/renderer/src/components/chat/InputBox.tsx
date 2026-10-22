@@ -8,11 +8,20 @@
 //  草稿持久化（localStorage）由 persistKey + initialValue 协作（持久化层
 //  在父组件 / store；本组件仅在 mount 时读，发送时清；持久化由本组件自行
 //  saveDraft 实现 —— 见 lib/draft.ts）。
+//
+// §M4-18-a 附件输入：
+//   - 粘贴 / 拖拽 / 选择文件 → 图片与文本附件统一进 attachments 条；
+//   - 粘贴纯文本超过 PASTE_TEXT_ATTACH_THRESHOLD 字 → 直接转成文本附件，
+//     不再把几千字塞进 textarea；
+//   - 发送时把附件交给 onSend；图片由上层转成 IPC attachments（image part），
+//     文本附件由上层内联进发送文本。
 // ============================================================================
 
 import type { SendMode } from '@shanhai/contracts';
 import {
   type ChangeEvent,
+  type ClipboardEvent,
+  type DragEvent,
   type FormEvent,
   type ReactNode,
   useEffect,
@@ -20,6 +29,16 @@ import {
   useRef,
   useState,
 } from 'react';
+import {
+  filesFromClipboardData,
+  filesToAttachments,
+  formatAttachmentBytes,
+  type InputAttachment,
+  isImageAttachment,
+  MAX_ATTACHMENTS,
+  makePastedTextAttachment,
+  PASTE_TEXT_ATTACH_THRESHOLD,
+} from '../../lib/attachments.ts';
 import { clearDraft, loadDraft, saveDraft } from '../../lib/draft.ts';
 
 const MAX_LEN_SOFT = 8000;
@@ -30,8 +49,9 @@ export interface InputBoxProps {
    * 发送回调。
    *   - 普通 Enter / 点击：mode 省略（等价 'auto'）—— 空闲直接发、运行中自动排队
    *   - Ctrl/Cmd+Enter（运行中）：mode='steer' —— 插话进当前 run，不打断
+   *   - attachments：图片 / 文本附件（可为空数组）
    */
-  onSend(text: string, mode?: SendMode): void;
+  onSend(text: string, mode?: SendMode, attachments?: readonly InputAttachment[]): void;
   onInterrupt(): void;
   busy: boolean;
   multiLine?: boolean;
@@ -70,7 +90,10 @@ export function InputBox({
   const inputId = useId();
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const helpRef = useRef<HTMLDivElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [value, setValue] = useState<string>(() => (persistKey ? loadDraft(persistKey) : ''));
+  const [attachments, setAttachments] = useState<readonly InputAttachment[]>([]);
+  const [dragActive, setDragActive] = useState(false);
   // 快捷键说明面板：默认收起，避免提示文字常驻右下角挤压布局
   const [helpOpen, setHelpOpen] = useState(false);
   const len = value.length;
@@ -108,15 +131,83 @@ export function InputBox({
   }
   function clearLocal(): void {
     setValue('');
+    setAttachments([]);
     if (persistKey) clearDraft(persistKey);
+  }
+  function addAttachments(next: readonly InputAttachment[]): void {
+    if (next.length === 0) return;
+    setAttachments((prev) => {
+      const room = MAX_ATTACHMENTS - prev.length;
+      if (room <= 0) return prev;
+      return [...prev, ...next.slice(0, room)];
+    });
+  }
+  function removeAttachment(id: string): void {
+    setAttachments((prev) => prev.filter((a) => a.id !== id));
+  }
+  const canSend = value.trim().length > 0 || attachments.length > 0;
+  function submit(mode?: SendMode): void {
+    const trimmed = value.trim();
+    if (!trimmed && attachments.length === 0) return;
+    // 文本附件内联 / 图片载荷转换由上层（useShanhaiActions）负责；
+    //   这里只把「用户实际输入的文本 + 附件」原样交出去，气泡回显才不会带上全文。
+    if (mode) onSend(trimmed, mode, attachments);
+    else onSend(trimmed, undefined, attachments);
+    clearLocal();
   }
   function handleSubmit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
     // P1：运行中不再静默拒绝 —— 提交走主进程 'auto' 模式，自动入队。
-    const trimmed = value.trim();
-    if (!trimmed) return;
-    onSend(trimmed);
-    clearLocal();
+    submit();
+  }
+  function handlePaste(e: ClipboardEvent<HTMLTextAreaElement>): void {
+    const files = filesFromClipboardData(e.clipboardData);
+    const text = e.clipboardData?.getData('text/plain') ?? '';
+    const longText = text.length > PASTE_TEXT_ATTACH_THRESHOLD;
+    if (files.length === 0 && !longText) return;
+    // 图片 / 文本文件：统一走附件（异步读文件，不阻塞输入）。
+    //   普通短文本不拦截默认行为 —— 让浏览器照常插入光标处，只额外挂上文件。
+    if (files.length > 0) {
+      void filesToAttachments(files)
+        .then((list) => addAttachments(list))
+        .catch(() => undefined);
+      if (!longText) return;
+      e.preventDefault();
+      addAttachments([makePastedTextAttachment(text, attachments.length)]);
+      return;
+    }
+    // 纯长文本：转成文本附件，避免 textarea 被几千字撑爆
+    e.preventDefault();
+    addAttachments([makePastedTextAttachment(text, attachments.length)]);
+  }
+  function handleDragOver(e: DragEvent<HTMLFormElement>): void {
+    if (!hasDraggedFiles(e.dataTransfer)) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'copy';
+    setDragActive(true);
+  }
+  function handleDragLeave(e: DragEvent<HTMLFormElement>): void {
+    // 只有真正离开 form 才收起高亮（子元素间移动会连续触发 enter/leave）
+    if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+    setDragActive(false);
+  }
+  function handleDrop(e: DragEvent<HTMLFormElement>): void {
+    const files = e.dataTransfer?.files ? Array.from(e.dataTransfer.files) : [];
+    setDragActive(false);
+    if (files.length === 0) return;
+    e.preventDefault();
+    void filesToAttachments(files)
+      .then((list) => addAttachments(list))
+      .catch(() => undefined);
+  }
+  function handleFilePick(e: ChangeEvent<HTMLInputElement>): void {
+    const files = e.currentTarget.files ? Array.from(e.currentTarget.files) : [];
+    // 允许重复选同一个文件
+    e.currentTarget.value = '';
+    if (files.length === 0) return;
+    void filesToAttachments(files)
+      .then((list) => addAttachments(list))
+      .catch(() => undefined);
   }
   function handleKey(e: React.KeyboardEvent<HTMLTextAreaElement>) {
     // Esc 优先关闭说明面板，其次才是中断
@@ -135,19 +226,13 @@ export function InputBox({
     // P2：Ctrl/Cmd+Enter = 插话（运行中生效；空闲时退化为普通发送）
     if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
       e.preventDefault();
-      const trimmed = value.trim();
-      if (!trimmed) return;
-      onSend(trimmed, 'steer');
-      clearLocal();
+      submit('steer');
       return;
     }
     // Enter 直接发送（运行中 = 排队）；Shift+Enter 换行
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
-      const trimmed = value.trim();
-      if (!trimmed) return;
-      onSend(trimmed);
-      clearLocal();
+      submit();
     }
   }
   return (
@@ -156,10 +241,51 @@ export function InputBox({
       className="input-box"
       data-busy={busy ? 'true' : 'false'}
       data-multiline={multiLine ? 'true' : 'false'}
+      data-drag-active={dragActive ? 'true' : 'false'}
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDrop}
     >
       <div className="input-box-frame">
         <span className="input-box-corner input-box-corner-tl" aria-hidden="true" />
         <span className="input-box-corner input-box-corner-br" aria-hidden="true" />
+        {attachments.length > 0 ? (
+          <ul className="input-attachments" aria-label="待发送附件">
+            {attachments.map((a) => (
+              <li key={a.id} className="input-attachment" data-kind={a.kind}>
+                {isImageAttachment(a) ? (
+                  <img
+                    className="input-attachment-thumb"
+                    src={a.dataUrl}
+                    alt={a.name}
+                    title={`${a.name} · ${formatAttachmentBytes(a.size)}`}
+                  />
+                ) : (
+                  <span className="input-attachment-icon" aria-hidden="true">
+                    文
+                  </span>
+                )}
+                <span className="input-attachment-meta">
+                  <span className="input-attachment-name" title={a.name}>
+                    {a.name}
+                  </span>
+                  <span className="input-attachment-size">
+                    {a.kind === 'text' ? `${a.size} 字` : formatAttachmentBytes(a.size)}
+                  </span>
+                </span>
+                <button
+                  type="button"
+                  className="input-attachment-remove"
+                  title="移除附件"
+                  aria-label={`移除附件 ${a.name}`}
+                  onClick={() => removeAttachment(a.id)}
+                >
+                  ×
+                </button>
+              </li>
+            ))}
+          </ul>
+        ) : null}
         <textarea
           id={inputId}
           ref={textareaRef}
@@ -169,10 +295,17 @@ export function InputBox({
           value={value}
           onChange={handleChange}
           onKeyDown={handleKey}
+          onPaste={handlePaste}
           maxLength={MAX_LEN_SOFT * 2}
           spellCheck={false}
           autoComplete="off"
         />
+        {dragActive ? (
+          <div className="input-drop-hint" aria-hidden="true">
+            <span className="input-drop-hint-mark">附</span>
+            <span>松手添加图片 / 文本附件</span>
+          </div>
+        ) : null}
         {/* 浮层：贴着 input-box-frame 右下角，比 textarea 在更高 z-index */}
         <div className="input-actions" data-has-start={footerStartSlot ? 'true' : 'false'}>
           {footerStartSlot ? <div className="input-actions-start">{footerStartSlot}</div> : null}
@@ -184,6 +317,26 @@ export function InputBox({
                   {len}
                 </span>
               ) : null}
+              {/* 附件入口：图片 / 文本文件；与粘贴、拖拽等价 */}
+              <input
+                ref={fileInputRef}
+                type="file"
+                className="input-file-hidden"
+                multiple
+                accept="image/*,text/*,.md,.markdown,.json,.yaml,.yml,.toml,.csv,.log,.ts,.tsx,.js,.jsx,.py,.go,.rs,.java,.c,.cpp,.h,.css,.html,.xml,.sh,.sql"
+                aria-hidden="true"
+                tabIndex={-1}
+                onChange={handleFilePick}
+              />
+              <button
+                type="button"
+                className="input-attach-trigger"
+                title="添加图片 / 文本附件（也可直接粘贴或拖拽文件）"
+                aria-label="添加附件"
+                onClick={() => fileInputRef.current?.click()}
+              >
+                <span className="input-attach-mark">附</span>
+              </button>
               {/* §19 M5+ / v1.92+ Models-rescue：模型选择器（位于发送按钮左侧）—— 父组件
                   通过 modelSwitcherSlot 注入；只展示名字，下拉菜单由子组件自管。 */}
               {modelSwitcherSlot}
@@ -217,11 +370,20 @@ export function InputBox({
                       </div>
                     ) : null}
                     <div className="input-help-row">
+                      <kbd>粘贴 / 拖拽</kbd>
+                      <span>
+                        图片、文本文件；超过 {PASTE_TEXT_ATTACH_THRESHOLD} 字的文本自动转附件
+                      </span>
+                    </div>
+                    <div className="input-help-row">
                       <kbd>Esc</kbd>
                       <span>中断当前任务</span>
                     </div>
                     {busy ? (
                       <p className="input-help-note">运行中发送会先排队，当前任务结束后自动发出</p>
+                    ) : null}
+                    {busy && attachments.some(isImageAttachment) ? (
+                      <p className="input-help-note">运行中暂不能发送图片，请等当前任务结束</p>
                     ) : null}
                   </div>
                 ) : null}
@@ -243,7 +405,7 @@ export function InputBox({
                 type="submit"
                 className="zh-seal-button"
                 data-queued={busy ? 'true' : 'false'}
-                disabled={value.trim().length === 0}
+                disabled={!canSend}
                 aria-label={busy ? '排队发送' : '发送'}
               >
                 <span className="zh-seal-button-mark">{busy ? '候' : '御'}</span>
@@ -255,4 +417,10 @@ export function InputBox({
       </div>
     </form>
   );
+}
+
+function hasDraggedFiles(data: DataTransfer | null): boolean {
+  if (!data) return false;
+  const types = Array.from(data.types ?? []);
+  return types.includes('Files');
 }

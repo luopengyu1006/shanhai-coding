@@ -2002,6 +2002,8 @@ export class Orchestrator {
     return (history ?? []).map((h) => ({
       role: h.role as 'system' | 'user' | 'assistant' | 'tool',
       ...(h.content ? { content: h.content } : {}),
+      // §M4-18-a：图片 part 透传（provider 侧序列化成 image_url）。
+      ...(h.parts && h.parts.length > 0 ? { parts: h.parts } : {}),
     }));
   }
 
@@ -3479,7 +3481,11 @@ function llmMessageToHistoryPart(
 } {
   const role = m.role as 'system' | 'user' | 'assistant' | 'tool';
   const parts: unknown[] = [];
-  if (m.content && m.content.length > 0) {
+  // §M4-18-a：多模态消息直接把 parts 映射过来（PromptBuilder.serializePart 会把
+  //   image 渲染成 `[image]` 占位，不会把 base64 塞进 system prompt）。
+  if (m.parts && m.parts.length > 0) {
+    for (const p of m.parts) parts.push(p);
+  } else if (m.content && m.content.length > 0) {
     parts.push({ type: 'text', text: m.content });
   }
   if (m.toolCalls && m.toolCalls.length > 0) {

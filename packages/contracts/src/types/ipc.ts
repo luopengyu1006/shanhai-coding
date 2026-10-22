@@ -305,7 +305,22 @@ export interface SessionSendParams {
    *   - 'queue'：强制入队
    */
   mode?: SendMode;
-  attachments?: Array<{ kind: 'image' | 'audio' | 'file'; mimeType: string; data: string }>;
+  /**
+   * §M4-18-a — 输入框附件。
+   *   - image：data 为纯 base64（不含 `data:` 前缀）；主进程转成
+   *     `ContentPart{type:'image'}` 落库，并在 LlmMessage.parts 里作为 vision part 发给模型；
+   *   - file：本期仅承载文本类文件（内容已在 renderer 内联进 text），预留 kind；
+   *   - 运行中（有 active run / 会话待答）带图片的发送会被显式拒绝（E_BAD_REQUEST），
+   *     排队通道不承载图片，避免静默丢失。
+   */
+  attachments?: Array<{
+    kind: 'image' | 'audio' | 'file';
+    mimeType: string;
+    /** 纯 base64（image） */
+    data: string;
+    /** 展示名（可选；缺省由主进程补 "图片"） */
+    name?: string;
+  }>;
 }
 
 export interface PermissionDecideParams {

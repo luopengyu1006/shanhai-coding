@@ -502,6 +502,8 @@ export class IpcRouter {
       mode?: string;
       /** P1：取消排队条目时使用 */
       pendingId?: string;
+      /** §M4-18-a：输入框图片附件（base64） */
+      attachments?: unknown;
     };
     const sessionId = params.sessionId as SessionId | undefined;
 
@@ -518,6 +520,7 @@ export class IpcRouter {
           params.text,
           params.history,
           params.mode === 'queue' ? 'queue' : params.mode === 'steer' ? 'steer' : 'auto',
+          params.attachments,
         );
       // P1：运行中输入队列（列出 / 取消）
       case 'shanhai.session.pending.list':
@@ -1075,19 +1078,28 @@ export class IpcRouter {
     text: unknown,
     history: unknown,
     mode: SendMode = 'auto',
+    rawAttachments?: unknown,
   ): Promise<unknown> {
     if (!sessionId) return notFoundSessionError('session.send');
-    if (typeof text !== 'string' || text.trim().length === 0) {
+    const images = normalizeSendAttachments(rawAttachments);
+    const hasText = typeof text === 'string' && text.trim().length > 0;
+    // §M4-18-a：允许「只发图片」—— text 为空但带 image part 也算有效消息。
+    if (!hasText && images.length === 0) {
       return {
         ok: false,
         error: makeError('E_BAD_REQUEST', 'session.send: text required', false),
       };
     }
-    const value = text.trim();
+    const value = typeof text === 'string' ? text.trim() : '';
     const activeRunId = this.activeRunIdOf(sessionId);
     // P2 steer：运行中插话 —— 不打断当前 run，注入下一次 LLM 调用。
     //   没有活跃 run 时退化为普通发送（走下面的排队 / 直接派发）。
-    if (mode === 'steer' && activeRunId !== null && this.steerRun(activeRunId, value)) {
+    if (
+      mode === 'steer' &&
+      images.length === 0 &&
+      activeRunId !== null &&
+      this.steerRun(activeRunId, value)
+    ) {
       this.steerPending.add(sessionId);
       this.ensureQueueWatcher(sessionId);
       return {
@@ -1098,6 +1110,18 @@ export class IpcRouter {
     // ask_user 挂起时 run 已经收尾（activeRunId=null），但用户应先回答问题卡。
     //   此时新消息入队，等 resume / cancel / timeout 后再派发。
     const awaitingUser = this.orchestratorStateOf(sessionId) === 'awaiting_user';
+    // §M4-18-a：排队 / 插话通道只承载文本（PendingInput 未持久化附件）。
+    //   带图片时显式拒绝，避免用户以为图片已排队、实际被静默丢弃。
+    if (images.length > 0 && (mode === 'queue' || activeRunId !== null || awaitingUser)) {
+      return {
+        ok: false,
+        error: makeError(
+          'E_BAD_REQUEST',
+          'session.send: 当前会话正在运行，暂不支持发送图片附件；请等本轮结束后再发送',
+          false,
+        ),
+      };
+    }
     if (mode === 'queue' || activeRunId !== null || awaitingUser) {
       const pending = this.inputQueue.enqueue(sessionId, value);
       this.ensureQueueWatcher(sessionId);
@@ -1117,7 +1141,7 @@ export class IpcRouter {
         },
       };
     }
-    return this.dispatchUserMessage(sessionId, value, history);
+    return this.dispatchUserMessage(sessionId, value, history, undefined, images);
   }
 
   /** P1：列出该会话排队中的消息。 */
@@ -1319,18 +1343,27 @@ export class IpcRouter {
     text: string,
     history: unknown,
     dispatchedPendingId?: string,
+    images: readonly IncomingImageAttachment[] = [],
   ): Promise<unknown> {
     try {
       this.pool?.acquire(sessionId);
     } catch (e) {
       return lockError(e, 'session.send');
     }
+    const hasContent = text.length > 0 || images.length > 0;
+    // §M4-18-a：user message 的 parts —— 文本（可空）+ 图片（ContentPart 需要 source）。
+    const contentImageParts = images.map((img) => ({
+      type: 'image' as const,
+      mimeType: img.mimeType,
+      data: img.data,
+      source: 'user_upload' as const,
+    }));
     // v1.83 修复 §13 — 兜底：确保 sessions 表里有这行（dev sid / mock fallback 路径）。
     //   §P2-D-fix：user message 不再依赖 orchestrator.start 内部入库（之前的注释错了，
     //   orchestrator 只在 assistant 出文本时 appendEvent；user 文本必须由 IPC 这一侧落库），
     //   而是在本 handler 显式调 history.appendUserMessage，保证重启后历史回放能看到用户输入。
     try {
-      if (typeof text === 'string' && text.length > 0) {
+      if (hasContent) {
         this.ensureSessionRow(sessionId, this.dataDir);
       }
     } catch (_e) {
@@ -1345,14 +1378,15 @@ export class IpcRouter {
     }
     // §P2-D-fix：把 user 文本作为 message.appended(role='user') 落库。
     //   best-effort：append 失败也不阻塞 send（让用户先把消息发出去，避免锁死对话）。
-    if (
-      typeof text === 'string' &&
-      text.length > 0 &&
-      this.history &&
-      typeof this.history.appendUserMessage === 'function'
-    ) {
+    if (hasContent && this.history && typeof this.history.appendUserMessage === 'function') {
       try {
-        this.history.appendUserMessage(sessionId, text, new Date().toISOString() as IsoTimestamp);
+        this.history.appendUserMessage(
+          sessionId,
+          text,
+          new Date().toISOString() as IsoTimestamp,
+          null,
+          contentImageParts,
+        );
       } catch (e) {
         // 不阻塞 send：仅记日志
         // eslint-disable-next-line no-console
@@ -1381,13 +1415,23 @@ export class IpcRouter {
       : [];
     const rendererFallback = normalizeHistoryTurns(history);
     const historyTurns = fromStore.length > 0 ? fromStore : rendererFallback;
-    if (typeof text === 'string' && text.length > 0) {
+    if (hasContent) {
       // appendUserMessage 在 loadBySession 之前已把本条 user 写入 EventStore；
       //   fromStore 通常已经包含它。这里只在末条不是同内容 user 时补，避免
       //   prompt 里出现两条重复 user（并污染后续 transcript 重放）。
+      const imageParts = images.map((img) => ({
+        type: 'image' as const,
+        mimeType: img.mimeType,
+        data: img.data,
+      }));
+      const parts = [...(text.length > 0 ? [{ type: 'text' as const, text }] : []), ...imageParts];
       const lastTurn = historyTurns[historyTurns.length - 1];
       if (!(lastTurn?.role === 'user' && lastTurn.content === text)) {
-        historyTurns.push({ role: 'user', content: text });
+        historyTurns.push({
+          role: 'user',
+          content: text,
+          ...(imageParts.length > 0 ? { parts } : {}),
+        });
       }
     }
     try {
@@ -3786,6 +3830,49 @@ function notFoundSessionError(channel: string): unknown {
 interface HistoryTurnNorm {
   role: 'system' | 'user' | 'assistant' | 'tool';
   content: string;
+  /** §M4-18-a：多模态 parts（目前仅 user 轮图片） */
+  parts?: import('@shanhai/contracts').LlmMessagePart[];
+}
+
+/** §M4-18-a：renderer 上送的图片附件（已归一化）。 */
+interface IncomingImageAttachment {
+  kind: 'image';
+  name: string;
+  mimeType: string;
+  /** 纯 base64（不含 `data:` 前缀） */
+  data: string;
+}
+
+const MAX_SEND_IMAGES = 8;
+/** base64 字符数上限（≈ 9MB 原始字节，压缩后远小于此）。 */
+const MAX_SEND_IMAGE_BASE64 = 12 * 1024 * 1024;
+const SEND_IMAGE_MIME_RE = /^image\/(png|jpe?g|webp|gif|bmp)$/i;
+
+/**
+ * §M4-18-a：归一化 renderer 上送的 attachments。
+ *   - 只接受 kind='image' 且 mime 在白名单内；
+ *   - 过滤空 data / 超大项（不抛错，静默丢弃非法项，避免一条坏数据阻断整条消息）；
+ *   - 最多 MAX_SEND_IMAGES 张。
+ */
+function normalizeSendAttachments(raw: unknown): IncomingImageAttachment[] {
+  if (!Array.isArray(raw) || raw.length === 0) return [];
+  const out: IncomingImageAttachment[] = [];
+  for (const item of raw) {
+    if (out.length >= MAX_SEND_IMAGES) break;
+    if (!item || typeof item !== 'object') continue;
+    const a = item as { kind?: unknown; name?: unknown; mimeType?: unknown; data?: unknown };
+    if (a.kind !== 'image') continue;
+    if (typeof a.mimeType !== 'string' || !SEND_IMAGE_MIME_RE.test(a.mimeType)) continue;
+    if (typeof a.data !== 'string' || a.data.length === 0) continue;
+    if (a.data.length > MAX_SEND_IMAGE_BASE64) continue;
+    out.push({
+      kind: 'image',
+      name: typeof a.name === 'string' && a.name.length > 0 ? a.name : `图片 ${out.length + 1}`,
+      mimeType: a.mimeType,
+      data: a.data,
+    });
+  }
+  return out;
 }
 const HISTORY_ROLES: ReadonlySet<HistoryTurnNorm['role']> = new Set([
   'system',
@@ -3817,13 +3904,21 @@ function normalizeHistoryTurns(history: unknown): HistoryTurnNorm[] {
 function eventsToHistoryTurns(
   events: ReadonlyArray<{ type: string; payload: unknown; at: string }>,
 ): HistoryTurnNorm[] {
-  type Turn = { role: HistoryTurnNorm['role']; content: string; at: number };
+  type Turn = {
+    role: HistoryTurnNorm['role'];
+    content: string;
+    at: number;
+    parts?: import('@shanhai/contracts').LlmMessagePart[];
+  };
   const acc: Turn[] = [];
   for (const ev of events) {
     const at = Date.parse(ev.at);
     if (ev.type === 'message.appended') {
       const p = ev.payload as {
-        message?: { role?: string; parts?: Array<{ type?: string; text?: string }> };
+        message?: {
+          role?: string;
+          parts?: Array<{ type?: string; text?: string; mimeType?: string; data?: string }>;
+        };
       } | null;
       const role = p?.message?.role;
       const parts = p?.message?.parts ?? [];
@@ -3831,13 +3926,41 @@ function eventsToHistoryTurns(
         .filter((pt) => pt.type === 'text' && typeof pt.text === 'string')
         .map((pt) => pt.text ?? '')
         .join('');
+      // §M4-18-a：图片 part 继续带进下一条 prompt 的 history（多模态对话语义）。
+      const imageParts = parts
+        .filter(
+          (pt): pt is { type: 'image'; mimeType: string; data: string } =>
+            pt.type === 'image' &&
+            typeof pt.mimeType === 'string' &&
+            typeof pt.data === 'string' &&
+            pt.data.length > 0,
+        )
+        .map((pt) => ({ type: 'image' as const, mimeType: pt.mimeType, data: pt.data }));
       if (role === 'user' || role === 'system' || role === 'assistant') {
-        if (text.length > 0) acc.push({ role, content: text, at });
+        if (text.length > 0 || imageParts.length > 0) {
+          acc.push({
+            role,
+            content: text,
+            at,
+            ...(imageParts.length > 0
+              ? {
+                  parts: [
+                    ...(text.length > 0 ? [{ type: 'text' as const, text }] : []),
+                    ...imageParts,
+                  ],
+                }
+              : {}),
+          });
+        }
       }
     }
   }
   acc.sort((a, b) => a.at - b.at);
-  return acc.map((x) => ({ role: x.role, content: x.content }));
+  return acc.map((x) => ({
+    role: x.role,
+    content: x.content,
+    ...(x.parts ? { parts: x.parts } : {}),
+  }));
 }
 
 // ───── §19 M5-18 / ADR-0048：仪表盘 v2 envelope 解析 + 视图映射 helpers ─────

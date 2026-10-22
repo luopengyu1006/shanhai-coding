@@ -2094,15 +2094,26 @@ function buildAssembleContext(opts: {
         : workspaceRoot;
     const now = new Date().toISOString();
     const history = input.history ?? [];
+    // §M4-18-a：多模态 parts 优先（image-only 的 user 轮 content 为空）。
     const historyParts = history.map((h) => ({
       role: h.role as 'system' | 'user' | 'assistant' | 'tool',
-      parts: h.content ? [{ type: 'text', text: h.content }] : [],
+      parts:
+        h.parts && h.parts.length > 0
+          ? h.parts
+          : h.content
+            ? [{ type: 'text', text: h.content }]
+            : [],
       createdAt: now,
     }));
     const lastHistory = history[history.length - 1];
     const currentTurn = {
       role: (lastHistory?.role ?? 'user') as 'user' | 'assistant' | 'tool',
-      parts: lastHistory?.content ? [{ type: 'text', text: lastHistory.content }] : [],
+      parts:
+        lastHistory?.parts && lastHistory.parts.length > 0
+          ? lastHistory.parts
+          : lastHistory?.content
+            ? [{ type: 'text', text: lastHistory.content }]
+            : [],
       createdAt: now,
     };
     // L1.3 memory recall query 触发：从 user prompt 末尾取 top-200 字符作 query

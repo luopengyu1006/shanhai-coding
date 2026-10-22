@@ -95,6 +95,12 @@ export interface StartInput {
     role: 'system' | 'user' | 'assistant' | 'tool';
     content: string;
     toolCalls?: Array<{ id: string; name: string; args: unknown }>;
+    /**
+     * §M4-18-a — 多模态 parts（图片输入）。
+     *   存在时 `content` 仍保留文本部分（用于 transcript 去重 / 标题 / token 估算），
+     *   实际发给模型的内容以 parts 为准（provider 序列化成 image_url）。
+     */
+    parts?: import('./llm.ts').LlmMessagePart[];
   }>;
   // LLM 请求 purpose（M1-12 LlmRequest meta 用；M5 Profile 也消费）
   purpose?: 'execute' | 'plan' | 'compact' | 'classify' | 'embed' | 'vision';

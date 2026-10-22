@@ -1,6 +1,8 @@
 import {
   appendToolArgsFragment,
   asToolCallId,
+  IMAGE_TOKEN_ESTIMATE,
+  type LlmMessagePart,
   type LlmRequest,
   type LlmStreamChunk,
   type LlmToolSchema,
@@ -322,10 +324,20 @@ export function estimateTokensFromText(text: string): number {
 export function estimatePromptTokensFromRequest(req: LlmRequest): number {
   let total = 0;
   for (const m of req.messages) {
-    if (typeof m === 'object' && m !== null && 'content' in m) {
+    if (typeof m !== 'object' || m === null) continue;
+    // §M4-18-a：多模态消息按 part 估算（图片不能把 base64 当文本折算）。
+    const parts = (m as { parts?: LlmMessagePart[] }).parts;
+    if (Array.isArray(parts) && parts.length > 0) {
+      for (const part of parts) {
+        if (part.type === 'image') total += IMAGE_TOKEN_ESTIMATE;
+        else if (part.type === 'text') total += estimateTokensFromText(part.text);
+      }
+      continue;
+    }
+    if ('content' in m) {
       const c = (m as { content: unknown }).content;
       if (typeof c === 'string') total += estimateTokensFromText(c);
-      // tool_calls / 多模态 content array 暂时不估（罕见 + 数据形态多）；后续按需扩展
+      // tool_calls 暂时不估（数据形态多）；后续按需扩展
     }
   }
   return total;
@@ -486,6 +498,22 @@ function normalizeLlmMessageToOpenAI(m: unknown): unknown {
   if (m === null || typeof m !== 'object') return m;
   const obj = m as Record<string, unknown>;
   const role = obj['role'];
+  // §M4-18-a：多模态 parts → OpenAI content 数组（text / image_url）。
+  //   契约里的 `parts` 不是 OpenAI 字段，必须搬进 `content` 且从消息上移除。
+  if (Array.isArray(obj['parts']) && obj['parts'].length > 0) {
+    const { parts, ...rest } = obj;
+    return {
+      ...rest,
+      content: (parts as LlmMessagePart[]).map((part) =>
+        part.type === 'text'
+          ? { type: 'text', text: part.text }
+          : {
+              type: 'image_url',
+              image_url: { url: `data:${part.mimeType};base64,${part.data}` },
+            },
+      ),
+    };
+  }
   if (role === 'assistant' && Array.isArray(obj['toolCalls']) && obj['toolCalls'].length > 0) {
     const toolCalls = (obj['toolCalls'] as Array<Record<string, unknown>>).map((tc) => ({
       id: tc['id'],

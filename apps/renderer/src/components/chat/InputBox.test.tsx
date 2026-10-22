@@ -166,6 +166,22 @@ describe('components/chat/InputBox', () => {
     expect(body.indexOf('class="input-actions"')).toBeLessThan(body.lastIndexOf('</div>'));
   });
 
+  it('附件入口：渲染「附」按钮 + 隐藏 file input，初始无附件条', () => {
+    const html = renderToStaticMarkup(
+      <InputBox
+        placeholder="x"
+        onSend={() => undefined}
+        onInterrupt={() => undefined}
+        busy={false}
+      />,
+    );
+    expect(html).toContain('input-attach-trigger');
+    expect(html).toContain('aria-label="添加附件"');
+    expect(html).toContain('type="file"');
+    expect(html).toContain('data-drag-active="false"');
+    expect(html).not.toContain('input-attachments');
+  });
+
   it('form 带 data-multiline 属性（multiLine=true 时为 "true"，否则 "false"）', () => {
     const multi = renderToStaticMarkup(
       <InputBox

@@ -32,8 +32,18 @@ import type {
 import { type asMessageId, asRunId, asToolCallId, EMPTY_RUN_USAGE } from '@shanhai/contracts';
 import { useCallback, useMemo, useRef } from 'react';
 import type { ShanhaiApi } from '../ipc/bridge.ts';
+import {
+  composeTextWithAttachments,
+  type InputAttachment,
+  isImageAttachment,
+  toSendImagePayload,
+} from '../lib/attachments.ts';
 import { getLastActiveSessionId, saveDraft, setLastActiveSessionId } from '../lib/draft.ts';
-import type { SessionListItem, StoreMessage } from '../store/session-store.ts';
+import type {
+  SessionListItem,
+  StoreMessage,
+  StoreMessageAttachment,
+} from '../store/session-store.ts';
 import { useSessionStoreHandle } from '../store/use-session-store.tsx';
 
 export interface ShanhaiActions {
@@ -43,7 +53,12 @@ export interface ShanhaiActions {
    *   mode='queue'：强制排队
    *   mode='steer'：运行中插话（注入当前 run 的下一次 LLM 调用）；空闲时退化为普通发送
    */
-  onSend(text: string, mode?: SendMode): void;
+  /**
+   * attachments：输入框附件（图片 / 文本）。
+   *   - 文本附件在这里内联进实际发送的 text（气泡仍只显示用户输入的文字）；
+   *   - 图片转成 IPC attachments（base64 image part）。
+   */
+  onSend(text: string, mode?: SendMode, attachments?: readonly InputAttachment[]): void;
   onInterrupt(): void;
   /** P1：取消一条排队中的消息（当前会话） */
   onCancelPendingInput(pendingId: string): void;
@@ -306,13 +321,35 @@ function requestTitle(
     });
 }
 
-export function makeMessage(role: StoreMessage['role'], text: string): StoreMessage {
-  return {
+export function makeMessage(
+  role: StoreMessage['role'],
+  text: string,
+  attachments?: readonly InputAttachment[],
+): StoreMessage {
+  const msg: StoreMessage = {
     id: `${role}-${cryptoRandomId()}`,
     role,
     text,
     timestamp: new Date().toISOString(),
   };
+  if (attachments && attachments.length > 0) {
+    msg.attachments = attachments.map(toStoreAttachment);
+  }
+  return msg;
+}
+
+/** 输入框附件 → 气泡回显用的轻量视图（图片保留 dataURL，文本不带全文）。 */
+function toStoreAttachment(a: InputAttachment): StoreMessageAttachment {
+  if (isImageAttachment(a)) {
+    return {
+      kind: 'image',
+      name: a.name,
+      mimeType: a.mimeType,
+      dataUrl: a.dataUrl,
+      size: a.size,
+    };
+  }
+  return { kind: 'text', name: a.name, mimeType: a.mimeType, size: a.size };
 }
 
 /**
@@ -471,9 +508,14 @@ export function useShanhaiActions(
   }, [api, store, setActive, getCurrentModelId, getWorkspaceRoot]);
 
   const onSend = useCallback(
-    (text: string, mode: SendMode = 'auto'): void => {
-      const value = text.trim();
-      if (!value) return;
+    (text: string, mode: SendMode = 'auto', attachments?: readonly InputAttachment[]): void => {
+      const displayText = text.trim();
+      const attachmentList = attachments ?? [];
+      const imagePayload = toSendImagePayload(attachmentList);
+      // §M4-18-a：文本附件内联进实际发送的 text（模型要读到全文）；
+      //   气泡回显仍只显示用户输入的文字 + 附件胶囊。
+      const value = composeTextWithAttachments(displayText, attachmentList);
+      if (!value && imagePayload.length === 0) return;
       void ensureActiveSession().then((sid) => {
         if (!sid) {
           // eslint-disable-next-line no-console
@@ -488,15 +530,19 @@ export function useShanhaiActions(
         //   被当成已发生的对话。空闲时（含 steer 退化为普通发送）仍走乐观插入。
         const before = store?.getState();
         const running = (before?.runsBySession[sid] ?? []).some((r) => r.status === 'running');
-        const deferBubble = running && (mode === 'auto' || mode === 'steer');
-        if (!deferBubble) appendMessage(sid, makeMessage('user', value));
+        //   §M4-18-a：带图片时主进程不做排队（会显式报错），这里乐观插入气泡，
+        //   让用户能看到「自己发了什么 + 为什么失败」。
+        const deferBubble =
+          running && (mode === 'auto' || mode === 'steer') && imagePayload.length === 0;
+        if (!deferBubble) appendMessage(sid, makeMessage('user', displayText, attachmentList));
         // §C+.7：取首条 user 文本（这里实际上就是 `value`，但走 store 读以防后续扩展），
         //   触发一次「标题生成」—— IPC 成功用回返的标题；失败走 renderer stub fallback。
         const sidState = store?.getState();
         const priorCount = sidState?.messagesBySession[sid]?.length ?? 0;
         const isFirstUser = running ? priorCount === 0 : priorCount <= 1; // 算上刚 append 的那条 = 1
         if (isFirstUser) {
-          requestTitle(api, store, sid, value, 32);
+          // 纯附件输入：用 <100 字时优先取附件头（【附件 1：xxx.txt】），纯图片用「图片」。
+          requestTitle(api, store, sid, displayText || value || '图片', 32);
         }
         if (!api) {
           setTimeout(() => {
@@ -512,7 +558,13 @@ export function useShanhaiActions(
         void api
           .invoke(
             'shanhai.session.send',
-            { sessionId: sid, text: value, history: priorHistory, mode },
+            {
+              sessionId: sid,
+              text: value,
+              history: priorHistory,
+              mode,
+              ...(imagePayload.length > 0 ? { attachments: imagePayload } : {}),
+            },
             cryptoRandomId(),
           )
           .then((res) => {
@@ -521,7 +573,7 @@ export function useShanhaiActions(
               //   steered=true 时由 steer.applied 事件负责落气泡，这里不重复插入。
               const result = (res as { result?: { queued?: boolean; steered?: boolean } }).result;
               if (deferBubble && result?.queued !== true && result?.steered !== true) {
-                appendMessage(sid, makeMessage('user', value));
+                appendMessage(sid, makeMessage('user', displayText, attachmentList));
               }
               return;
             }
@@ -537,6 +589,18 @@ export function useShanhaiActions(
               res,
             );
             // 竞态兜底：renderer 判定空闲但主进程已有 run（E_CONFLICT）→ 强制入队重试。
+            //   §M4-18-a：排队通道不承载图片附件，这里改为显式提示，避免图片静默丢失。
+            if (errCode === 'E_CONFLICT' && imagePayload.length > 0) {
+              appendMessage(
+                sid,
+                makeMessage(
+                  'system',
+                  '**图片附件未能发送**：当前会话仍在运行中。\n\n' +
+                    '请等本轮任务结束后重新发送图片（运行中的普通文本仍可排队）。',
+                ),
+              );
+              return;
+            }
             if (errCode === 'E_CONFLICT') {
               void api
                 .invoke(
@@ -548,6 +612,11 @@ export function useShanhaiActions(
                   // eslint-disable-next-line no-console
                   console.warn('[shanhai:onSend] 排队重试失败', e);
                 });
+              return;
+            }
+            // §M4-18-a：附件类请求被主进程拒绝（例如运行中发送图片）→ 直接展示原因。
+            if (errCode === 'E_BAD_REQUEST') {
+              appendMessage(sid, makeMessage('system', `**消息未发出**：${errMsg}`));
               return;
             }
             // 业务性错误：给出准确原因，而不是笼统的「未接通 LLM」
@@ -1354,7 +1423,9 @@ async function loadOnePage(
       const role = extractMessageRole(ev);
       if (role === 'user' || role === 'system') {
         const text = extractMessageText(ev);
-        if (text.length > 0) {
+        // §M4-18-a：图片附件可能让 text 为空（只发图）；只要 parts 里有图片就要回显。
+        const attachments = extractMessageAttachments(ev);
+        if (text.length > 0 || attachments !== undefined) {
           // P2 steer：message.appended 的 runId 非空 = 运行中插话；
           //   渲染时据此排到该 run 气泡之前（紧跟触发该 run 的输入）。
           const p = ev.payload as { runId?: string | null } | null;
@@ -1367,6 +1438,7 @@ async function loadOnePage(
             timestamp: ev.at,
           };
           if (steerRunId !== undefined) msg.steerRunId = steerRunId;
+          if (attachments !== undefined) msg.attachments = attachments;
           userMessages.push(msg);
         }
       } else if (role === 'user_choice') {
@@ -1488,6 +1560,33 @@ function extractMessageText(ev: HistoryEventLite): string {
   return (p?.message?.parts ?? [])
     .map((part) => (typeof part.text === 'string' ? part.text : ''))
     .join('');
+}
+
+/** §M4-18-a：从历史 message.parts 还原图片附件（文本附件已内联进 text）。 */
+function extractMessageAttachments(ev: HistoryEventLite): StoreMessageAttachment[] | undefined {
+  if (ev.type !== 'message.appended') return undefined;
+  const p = ev.payload as {
+    message?: {
+      parts?: Array<{ type?: string; mimeType?: string; data?: string; name?: string }>;
+    };
+  } | null;
+  const parts = p?.message?.parts ?? [];
+  const out: StoreMessageAttachment[] = [];
+  for (const part of parts) {
+    if (part.type !== 'image') continue;
+    if (typeof part.mimeType !== 'string' || typeof part.data !== 'string') continue;
+    out.push({
+      kind: 'image',
+      name:
+        typeof part.name === 'string' && part.name.length > 0
+          ? part.name
+          : `图片 ${out.length + 1}`,
+      mimeType: part.mimeType,
+      dataUrl: `data:${part.mimeType};base64,${part.data}`,
+      size: Math.floor((part.data.length * 3) / 4),
+    });
+  }
+  return out.length > 0 ? out : undefined;
 }
 
 function extractMessageRole(

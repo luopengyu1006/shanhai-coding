@@ -180,6 +180,16 @@ const ROLE_AVATAR: Record<'user' | 'system' | 'assistant', string> = {
 
 // ─── User / system 简易气泡（assistant 已统一走 RunBubble，详见 useShanhaiActions.loadAndSeedSession） ─────
 
+export interface UserMessageAttachmentView {
+  kind: 'image' | 'text';
+  name: string;
+  mimeType: string;
+  /** 图片附件的 dataURL 预览 */
+  dataUrl?: string;
+  /** 文本附件字数 / 图片字节数 */
+  size?: number;
+}
+
 export interface UserMessageBubbleProps {
   id: string;
   /**
@@ -191,6 +201,8 @@ export interface UserMessageBubbleProps {
   timestamp: string;
   /** P2 steer：运行中插话 —— 加一个轻量「插话」标记，与普通提问区分 */
   steer?: boolean;
+  /** §M4-18-a：本条消息附带的图片 / 文本附件 */
+  attachments?: readonly UserMessageAttachmentView[];
 }
 
 const ROLE_LABEL: Record<'user' | 'system' | 'assistant', string> = {
@@ -199,11 +211,21 @@ const ROLE_LABEL: Record<'user' | 'system' | 'assistant', string> = {
   assistant: '烛龙',
 };
 
+function formatAttachmentSize(a: UserMessageAttachmentView): string {
+  if (a.kind === 'text') return `${a.size ?? 0} 字`;
+  const bytes = a.size ?? 0;
+  if (bytes <= 0) return '';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
 export function UserMessageBubble({
   senderRole,
   text,
   timestamp,
   steer,
+  attachments,
 }: UserMessageBubbleProps): ReactNode {
   const roleLabel = ROLE_LABEL[senderRole];
   const time = formatTime(timestamp);
@@ -223,9 +245,32 @@ export function UserMessageBubble({
           {steer === true ? <span className="message-steer-flag">插话</span> : null}
           <span className="message-time">{time}</span>
         </div>
-        <div className="message-text-wrap">
-          <span className="text">{text}</span>
-        </div>
+        {attachments && attachments.length > 0 ? (
+          <ul className="message-attachments" aria-label="附件">
+            {attachments.map((a) => (
+              <li key={`${a.kind}-${a.name}`} className="message-attachment" data-kind={a.kind}>
+                {a.kind === 'image' && a.dataUrl ? (
+                  <img className="message-attachment-thumb" src={a.dataUrl} alt={a.name} />
+                ) : (
+                  <span className="message-attachment-icon" aria-hidden="true">
+                    文
+                  </span>
+                )}
+                <span className="message-attachment-meta">
+                  <span className="message-attachment-name" title={a.name}>
+                    {a.name}
+                  </span>
+                  <span className="message-attachment-size">{formatAttachmentSize(a)}</span>
+                </span>
+              </li>
+            ))}
+          </ul>
+        ) : null}
+        {text.length > 0 ? (
+          <div className="message-text-wrap">
+            <span className="text">{text}</span>
+          </div>
+        ) : null}
       </div>
     </div>
   );

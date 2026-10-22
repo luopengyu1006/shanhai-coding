@@ -342,8 +342,14 @@ export class SessionHistoryService {
      *   renderer 史重放据此把插话渲染在触发该 run 的用户输入下方。
      */
     runId?: RunId | null,
+    /**
+     * §M4-18-a：额外的 ContentPart（目前是图片）。
+     *   text 可为空（只发图片）—— 只要 parts 非空就落库。
+     */
+    extraParts?: ReadonlyArray<import('@shanhai/contracts').ContentPart>,
   ): number {
-    if (!text || text.length === 0) return 0;
+    const extra = extraParts ?? [];
+    if ((!text || text.length === 0) && extra.length === 0) return 0;
     const events = this.events as unknown as {
       append?: (
         sid: SessionId,
@@ -352,14 +358,15 @@ export class SessionHistoryService {
       ) => number;
     };
     if (typeof events.append !== 'function') return 0;
-    // Message 形态最小可用：仅 parts[0].text（与 orchestrator 写出对齐）。
-    //   tokens 简单估 1 字符 ≈ 0.28 token（与 assembleAssistantMessage 同口径）。
+    // Message 形态：文本 part（可空）+ 额外多模态 part。
+    //   tokens：文本 1 字符 ≈ 0.28 token；图片按 §M4-18-a 固定估算 258 token/张。
     //   createdAt = 落库时间；meta 留空对象（renderer 不读历史 meta）。
+    const parts = [...(text && text.length > 0 ? [{ type: 'text' as const, text }] : []), ...extra];
     const message = {
       id: asMessageId(newUuidV7()),
       role: 'user' as const,
-      parts: [{ type: 'text' as const, text }],
-      tokens: Math.ceil(text.length / 3.6),
+      parts,
+      tokens: Math.ceil((text?.length ?? 0) / 3.6) + extra.length * 258,
       createdAt: at,
       compactionLevel: 0,
       meta: {},

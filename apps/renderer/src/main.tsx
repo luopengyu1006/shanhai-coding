@@ -53,6 +53,7 @@ import { useSkillsCatalogPanelProps } from './hooks/panels/use-skills-catalog-pa
 import { useTaskPanelProps } from './hooks/panels/use-task-panel-props.ts';
 import { useTracePanelProps } from './hooks/panels/use-trace-panel-props.ts';
 import type { ShanhaiApi } from './ipc/bridge.ts';
+import type { InputAttachment } from './lib/attachments.ts';
 import { useDensity } from './lib/use-density.ts';
 
 export interface YoloRiskItem {
@@ -231,6 +232,14 @@ export interface AppProps {
     streaming?: boolean;
     /** P2 steer：该 user 消息是某 run 运行期间的插话（渲染排到该 run 之前） */
     steerRunId?: string;
+    /** §M4-18-a：user 消息附带的图片 / 文本附件 */
+    attachments?: Array<{
+      kind: 'image' | 'text';
+      name: string;
+      mimeType: string;
+      dataUrl?: string;
+      size?: number;
+    }>;
     meta?: {
       userChoice?: {
         questions: Array<{
@@ -319,7 +328,7 @@ export interface AppProps {
    *   接入 toast / tip 系统时再覆盖）。
    */
   onWorkspaceLockedHint?(): void;
-  onSend(text: string, mode?: SendMode): void;
+  onSend(text: string, mode?: SendMode, attachments?: readonly InputAttachment[]): void;
   onInterrupt(): void;
   onDecidePermission(
     decision: 'allow' | 'deny' | 'allow_session' | 'allow_project' | 'allow_global',
@@ -1328,11 +1337,11 @@ export function App(props: AppProps): ReactNode {
   //   但实际救援是 setActive 完成后立即调 onSend(lastUserText)，不会传信号串，所以
   //   无需排除。
   const wrappedOnSend = useCallback(
-    (text: string, mode?: SendMode): void => {
+    (text: string, mode?: SendMode, attachments?: readonly InputAttachment[]): void => {
       if (text.length > 0) {
         setLastUserText(text);
       }
-      props.onSend(text, mode);
+      props.onSend(text, mode, attachments);
     },
     [props],
   );
@@ -1557,6 +1566,7 @@ function InterleavedConversation(props: {
             text={x.m.text}
             timestamp={x.m.timestamp}
             steer={x.m.steerRunId !== undefined}
+            {...(x.m.attachments ? { attachments: x.m.attachments } : {})}
           />
         ),
     })),
