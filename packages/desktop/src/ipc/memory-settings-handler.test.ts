@@ -162,3 +162,128 @@ describe('attachMemorySettingsIpc.setInjection — 写盘与返回', () => {
     expect(r.ok).toBe(true);
   });
 });
+
+describe('attachMemorySettingsIpc P3 — feedback / why', () => {
+  it('feedback 透传；why 返回曝光列表', async () => {
+    const h = attachMemorySettingsIpc({
+      dataDir: `/tmp/mem-test-no-existence-p3-${Math.random()}`,
+      listEntries: () => [],
+      archiveStale: () => ({ archivedIds: [] }),
+      purgeAll: noopPurgeAll,
+      feedback: async (id, signal) => ({
+        entryId: id,
+        utility: signal === 'useful' ? 0.7 : 0.3,
+        confidence: 0.8,
+        status: 'active',
+      }),
+      why: (_id) => [
+        {
+          runId: 'r1',
+          sessionId: 's1',
+          turnIndex: 1,
+          zone: 'volatile',
+          rank: 1,
+          score: 0.5,
+          channels: { fts: 0.3, vector: 0.1, prior: 0.1 },
+          tokens: 10,
+          injected: true,
+          createdAt: '2026-10-22T00:00:00.000Z',
+        },
+      ],
+    });
+    expect(await h.feedback('m1', 'useful')).toMatchObject({ utility: 0.7 });
+    expect(h.why('m1').exposures).toHaveLength(1);
+  });
+
+  it('未注入 feedback 时抛错（fail-closed）', async () => {
+    const h = attachMemorySettingsIpc({
+      dataDir: `/tmp/mem-test-no-existence-p3b-${Math.random()}`,
+      listEntries: () => [],
+      archiveStale: () => ({ archivedIds: [] }),
+      purgeAll: noopPurgeAll,
+    });
+    await expect(h.feedback('m1', 'useful')).rejects.toThrow('not available');
+    expect(h.why('m1').exposures).toEqual([]);
+  });
+});
+
+describe('attachMemorySettingsIpc P4 — 编辑 / 待确认 / Pack', () => {
+  const base = () => ({
+    dataDir: `/tmp/mem-test-no-existence-p4-${Math.random()}`,
+    listEntries: () => [],
+    archiveStale: () => ({ archivedIds: [] }),
+    purgeAll: noopPurgeAll,
+  });
+
+  it('update / remove 透传（用户操作）', async () => {
+    const h = attachMemorySettingsIpc({
+      ...base(),
+      update: async (id, patch) => entry({ id, content: patch.content ?? 'x', status: 'active' }),
+      remove: async () => ({ ok: true as const }),
+    });
+    const updated = await h.update('m1', { content: 'new' });
+    expect(updated.content).toBe('new');
+    expect(await h.remove('m1')).toEqual({ ok: true });
+  });
+
+  it('未注入 update 时 fail-closed；reviewQueue 默认空', async () => {
+    const h = attachMemorySettingsIpc(base());
+    await expect(h.update('m1', { content: 'x' })).rejects.toThrow('not available');
+    expect(h.reviewQueue().items).toEqual([]);
+    expect(h.packVersions().packs).toEqual([]);
+  });
+
+  it('resolveReview 只接受合法 action；consolidate 默认 dryRun', async () => {
+    let received: { dryRun: boolean } | null = null;
+    const h = attachMemorySettingsIpc({
+      ...base(),
+      resolveReview: async (id, action) => ({
+        id,
+        kind: 'user_preference',
+        reason: 'conflict',
+        entryIds: [],
+        suggestedAction: action,
+        summary: '',
+        status: 'approved',
+        createdAt: '2026-10-22T00:00:00.000Z',
+      }),
+      consolidate: async (dryRun) => {
+        received = { dryRun };
+        return {
+          dryRun,
+          clusters: 0,
+          merged: 0,
+          conflicted: 0,
+          reviewQueued: 0,
+          archived: 0,
+          canonicalIds: [],
+          proposals: [],
+        };
+      },
+    });
+    await expect(h.resolveReview('r1', 'bogus')).rejects.toThrow('invalid review action');
+    expect((await h.resolveReview('r1', 'merge')).item?.suggestedAction).toBe('merge');
+
+    await h.consolidate(true);
+    expect(received).toEqual({ dryRun: true });
+  });
+
+  it('packRollback 校验版本号', () => {
+    const h = attachMemorySettingsIpc({
+      ...base(),
+      packRollback: (version) => ({
+        id: `pack-${version}`,
+        version,
+        contentHash: 'h',
+        tokens: 1,
+        entryCount: 1,
+        status: 'published',
+        publishedAt: '2026-10-22T00:00:00.000Z',
+        renderedText: '',
+        pinned: true,
+      }),
+    });
+    expect(h.packRollback(2).pack?.version).toBe(2);
+    expect(() => h.packRollback(0)).toThrow('version must be a positive integer');
+  });
+});

@@ -216,8 +216,15 @@ export interface GlobOutput {
 export interface GrepInput {
   pattern: string;
   path?: string;
-  glob?: string;
+  /** 文件 glob 过滤；可传单个字符串或数组，`!` 前缀表示排除 */
+  glob?: string | string[];
   caseInsensitive?: boolean;
+  /** 按字面量而非正则匹配（搜 `foo(` / `a.b` 等含元字符的串） */
+  fixedStrings?: boolean;
+  /** 命中行前后附带的上下文行数（0..10） */
+  contextLines?: number;
+  /** 跳过前 N 条命中（分页；配 meta.nextAction 使用） */
+  offset?: number;
   maxResults?: number;
 }
 
@@ -226,11 +233,18 @@ export interface GrepHit {
   line: number;
   column: number;
   text: string;
+  /** true = 上下文行（非命中行） */
+  isContext?: boolean;
 }
 
 export interface GrepOutput {
   hits: GrepHit[];
+  /** 本次返回的命中行数（不含上下文行） */
   totalHits: number;
+  /** 完整扫描时的真实命中总数（rg --stats）；截断时为 undefined */
+  totalMatches?: number;
+  /** 是否还有下一页（可配 offset 继续取） */
+  hasMore: boolean;
   meta: ToolOutputMeta;
 }
 

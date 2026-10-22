@@ -19,12 +19,14 @@ import {
   err,
   type IsoTimestamp,
   type MemoryEntry,
+  type MemoryExposureView,
   type MemoryId,
   type MemoryKind,
   type MemoryLayer,
   type MemoryScope,
   type MemoryServiceHandle,
   type MemoryStatus,
+  type MemoryTrigger,
   type MemoryUpdate,
   ok,
   type Result,
@@ -70,6 +72,8 @@ export interface MemoryWriteToolInput {
   confidence?: number;
   scope?: MemoryScope;
   tags?: string[];
+  // P4：触发条件（command / error_signature / file_glob）
+  trigger?: MemoryTrigger;
 }
 
 export interface MemoryWriteToolOutput {
@@ -158,7 +162,13 @@ export const memoryRecallTool: Tool<MemoryRecallInput, MemoryRecallOutput> = {
   async execute(input, ctx): Promise<Result<MemoryRecallOutput>> {
     const svc = getMemoryService(ctx);
     if (!svc) return err(new ToolValidationError({ message: 'memory service not available' }));
-    const scope: MemoryScope = { sessionId: ctx.sessionId };
+    // P0 修复：longterm/project 召回必须带 projectKey / userId（sessionId 只用于 working 层）。
+    //   MemoryStore 对「无任何 scope 维度」是 fail-closed；原实现只传 sessionId →
+    //   memory_recall 实际永远返回空。这里从 ctx.memoryScope 取 runtime 注入的默认 scope。
+    const scope: MemoryScope = {
+      ...(ctx.memoryScope ?? {}),
+      sessionId: ctx.sessionId,
+    };
     const result = await svc.recall({
       text: input.text,
       ...(input.layer ? { layer: input.layer } : {}),
@@ -220,6 +230,17 @@ export const memoryWriteTool: Tool<MemoryWriteToolInput, MemoryWriteToolOutput> 
         confidence: { type: 'number' },
         scope: { type: 'object' },
         tags: { type: 'array', items: { type: 'string' } },
+        // P4：触发式记忆
+        trigger: {
+          type: 'object',
+          required: ['type'],
+          properties: {
+            type: { type: 'string', enum: ['command', 'error_signature', 'file_glob'] },
+            command: { type: 'string' },
+            pattern: { type: 'string' },
+            glob: { type: 'string' },
+          },
+        },
       },
     },
     origin: 'builtin',
@@ -250,6 +271,14 @@ export const memoryWriteTool: Tool<MemoryWriteToolInput, MemoryWriteToolOutput> 
     ) {
       return err(new ToolValidationError({ message: 'tags must be an array of strings' }));
     }
+    const trigger = parseTriggerInput(i['trigger']);
+    if (trigger === null) {
+      return err(
+        new ToolValidationError({
+          message: 'trigger must be {type:command|error_signature|file_glob, ...}',
+        }),
+      );
+    }
     return ok({
       layer: i['layer'] as MemoryLayer,
       kind: i['kind'] as MemoryKind,
@@ -258,12 +287,16 @@ export const memoryWriteTool: Tool<MemoryWriteToolInput, MemoryWriteToolOutput> 
       ...(i['confidence'] !== undefined ? { confidence: i['confidence'] as number } : {}),
       ...(i['scope'] !== undefined ? { scope: i['scope'] as MemoryScope } : {}),
       ...(i['tags'] !== undefined ? { tags: i['tags'] as string[] } : {}),
+      ...(trigger !== undefined ? { trigger } : {}),
     });
   },
   async execute(input, ctx): Promise<Result<MemoryWriteToolOutput>> {
     const svc = getMemoryService(ctx);
     if (!svc) return err(new ToolValidationError({ message: 'memory service not available' }));
+    // P0：以 runtime 注入的 projectKey/userId 为默认 scope；input.scope 可显式覆盖。
+    //   否则模型用 memory_write 写的 longterm 条目只有 sessionId → 后续召回不可见。
     const scope: MemoryScope = {
+      ...(ctx.memoryScope ?? {}),
       sessionId: ctx.sessionId,
       ...(input.scope ?? {}),
     };
@@ -275,6 +308,7 @@ export const memoryWriteTool: Tool<MemoryWriteToolInput, MemoryWriteToolOutput> 
       ...(input.detail !== undefined ? { detail: input.detail } : {}),
       ...(input.confidence !== undefined ? { confidence: input.confidence } : {}),
       ...(input.tags !== undefined ? { tags: input.tags } : {}),
+      ...(input.trigger !== undefined ? { trigger: input.trigger } : {}),
       source: { type: 'user_explicit', messageId: `msg_${ctx.toolCallId}` as never },
     });
     if (!r.ok) {
@@ -568,6 +602,126 @@ export const memoryArchiveTool: Tool<MemoryIdInput, { entryId: MemoryId }> = {
   },
 };
 
+// ─── P3：反馈 / 为什么注入 ───────────────────────────
+export interface MemoryFeedbackToolInput {
+  id: string;
+  signal: 'useful' | 'not_useful';
+  note?: string;
+}
+
+export const memoryFeedbackTool: Tool<
+  MemoryFeedbackToolInput,
+  { entryId: MemoryId; utility: number; confidence: number; status: string }
+> = {
+  manifest: makeManifest({
+    name: 'memory_feedback',
+    title: 'Memory Feedback',
+    description: '记录一条记忆是否有用（仅在用户明确认可 / 否定时调用，不要自行猜测）',
+    whenToUse: '用户明确说「这条对」「以后就这样」或「这条不对」时',
+    permission: 'write',
+    stages: ['explore', 'plan', 'implement', 'verify', 'review', 'cleanup'],
+    tags: ['memory'],
+    concurrencySafe: false,
+    externalizesResult: false,
+    cost: { tier: 'low' },
+    schema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string' },
+        signal: { type: 'string', enum: ['useful', 'not_useful'] },
+        note: { type: 'string' },
+      },
+      required: ['id', 'signal'],
+    },
+    origin: 'builtin',
+  }),
+  validate(input) {
+    if (!input || typeof input !== 'object')
+      return err(new ToolValidationError({ message: 'invalid input' }));
+    const i = input as Record<string, unknown>;
+    if (typeof i['id'] !== 'string' || i['id'].length === 0) {
+      return err(new ToolValidationError({ message: 'id is required' }));
+    }
+    if (i['signal'] !== 'useful' && i['signal'] !== 'not_useful') {
+      return err(new ToolValidationError({ message: 'signal must be useful | not_useful' }));
+    }
+    return ok({
+      id: i['id'],
+      signal: i['signal'],
+      ...(typeof i['note'] === 'string' ? { note: i['note'] } : {}),
+    });
+  },
+  async execute(input, ctx) {
+    const svc = getMemoryService(ctx);
+    if (!svc?.feedback) {
+      return err(new ToolValidationError({ message: 'memory feedback not available' }));
+    }
+    const r = await svc.feedback(
+      {
+        id: input.id as MemoryId,
+        signal: input.signal,
+        source: 'model',
+        ...(input.note ? { note: input.note } : {}),
+      },
+      ctx.sessionId,
+    );
+    if (!r.ok) return err(r.error);
+    return ok({
+      entryId: r.value.id,
+      utility: r.value.utility ?? 0.5,
+      confidence: r.value.confidence,
+      status: r.value.status,
+    });
+  },
+};
+
+export interface MemoryWhyToolInput {
+  id: string;
+}
+
+export const memoryWhyTool: Tool<
+  MemoryWhyToolInput,
+  { entryId: MemoryId; exposures: MemoryExposureView[] }
+> = {
+  manifest: makeManifest({
+    name: 'memory_why',
+    title: 'Memory Why',
+    description: '解释一条记忆最近为什么被注入（曝光记录 / 通道贡献 / 是否真的注入）',
+    whenToUse: '用户问「你怎么知道这个」「为什么带上这条记忆」时',
+    permission: 'read',
+    stages: ['explore', 'plan', 'implement', 'verify', 'review', 'cleanup'],
+    tags: ['memory'],
+    concurrencySafe: true,
+    externalizesResult: false,
+    cost: { tier: 'low' },
+    schema: {
+      type: 'object',
+      properties: { id: { type: 'string' } },
+      required: ['id'],
+    },
+    origin: 'builtin',
+  }),
+  validate(input) {
+    if (!input || typeof input !== 'object')
+      return err(new ToolValidationError({ message: 'invalid input' }));
+    const i = input as Record<string, unknown>;
+    if (typeof i['id'] !== 'string' || i['id'].length === 0) {
+      return err(new ToolValidationError({ message: 'id is required' }));
+    }
+    return ok({ id: i['id'] });
+  },
+  async execute(input, ctx) {
+    const svc = getMemoryService(ctx);
+    if (!svc?.why) {
+      return ok({ entryId: input.id as MemoryId, exposures: [] });
+    }
+    return ok({
+      entryId: input.id as MemoryId,
+      exposures: svc.why(input.id as MemoryId),
+    });
+  },
+};
+
 // ─── 4. 集合 ────────────────────────────────────────
 export const MEMORY_TOOL_NAMES = [
   'memory_recall',
@@ -579,6 +733,8 @@ export const MEMORY_TOOL_NAMES = [
   'memory_reject',
   'memory_pin',
   'memory_archive',
+  'memory_feedback',
+  'memory_why',
 ] as const;
 
 export const ALL_MEMORY_TOOLS: readonly Tool[] = [
@@ -591,6 +747,29 @@ export const ALL_MEMORY_TOOLS: readonly Tool[] = [
   memoryRejectTool,
   memoryPinTool,
   memoryArchiveTool,
+  memoryFeedbackTool,
+  memoryWhyTool,
 ];
 
 export type { ToolCallId };
+
+// P4：解析 trigger 输入。undefined = 未提供；null = 非法
+function parseTriggerInput(value: unknown): MemoryTrigger | undefined | null {
+  if (value === undefined) return undefined;
+  if (!value || typeof value !== 'object') return null;
+  const v = value as { type?: unknown; command?: unknown; pattern?: unknown; glob?: unknown };
+  if (v.type === 'command' && typeof v.command === 'string' && v.command.trim().length > 0) {
+    return { type: 'command', command: v.command.trim() };
+  }
+  if (
+    v.type === 'error_signature' &&
+    typeof v.pattern === 'string' &&
+    v.pattern.trim().length > 0
+  ) {
+    return { type: 'error_signature', pattern: v.pattern.trim() };
+  }
+  if (v.type === 'file_glob' && typeof v.glob === 'string' && v.glob.trim().length > 0) {
+    return { type: 'file_glob', glob: v.glob.trim() };
+  }
+  return null;
+}

@@ -94,7 +94,14 @@ function makeFakeChild(script: RgScript): FakeChildHandle {
     pid: 4321,
     kill: () => {
       kills += 1;
-      killed = true;
+      if (!killed) {
+        killed = true;
+        // 真实子进程被杀后 stdout/stderr 会 EOF 并触发 close；fake 同步模拟，
+        //   超时路径才能从 for-await 中退出
+        stdout.end();
+        stderr.end();
+        queueMicrotask(() => emitter.emit('close', null, null));
+      }
       return true;
     },
   }) as unknown as ChildProcess;
@@ -309,10 +316,11 @@ describe('rg 版本解析与比较', () => {
 // ─── 3. argv 构造 ───────────────────────────────────────────
 
 describe('buildRgSearchArgs', () => {
-  it('固定带 --json --no-config，并用 -- 分隔 pattern 与路径', () => {
+  it('固定带 --json --no-config --stats，并用 -- 分隔 pattern 与路径', () => {
     expect(buildRgSearchArgs({ pattern: 'foo', paths: ['/ws'] })).toEqual([
       '--json',
       '--no-config',
+      '--stats',
       '--',
       'foo',
       '/ws',
@@ -323,6 +331,7 @@ describe('buildRgSearchArgs', () => {
     expect(buildRgSearchArgs({ pattern: 'foo', paths: [] })).toEqual([
       '--json',
       '--no-config',
+      '--stats',
       '--',
       'foo',
       '.',
@@ -341,6 +350,7 @@ describe('buildRgSearchArgs', () => {
     ).toEqual([
       '--json',
       '--no-config',
+      '--stats',
       '--ignore-case',
       '--fixed-strings',
       '--glob',
@@ -352,6 +362,18 @@ describe('buildRgSearchArgs', () => {
       '/ws',
       '/ws2',
     ]);
+  });
+
+  it('contextLines 映射为 --context（上限 20）', () => {
+    expect(buildRgSearchArgs({ pattern: 'a', paths: ['.'], contextLines: 3 })).toContain(
+      '--context',
+    );
+    expect(buildRgSearchArgs({ pattern: 'a', paths: ['.'], contextLines: 3 })).toContain('3');
+    expect(buildRgSearchArgs({ pattern: 'a', paths: ['.'], contextLines: 0 })).not.toContain(
+      '--context',
+    );
+    const args = buildRgSearchArgs({ pattern: 'a', paths: ['.'], contextLines: 999 });
+    expect(args[args.indexOf('--context') + 1]).toBe('20');
   });
 
   it('不使用 rg 不存在的 --case-insensitive（该 flag 会让 rg 退出码 2）', () => {
@@ -439,6 +461,21 @@ describe('parseRgJsonLine', () => {
       },
     });
     expect(parseRgJsonLine(raw)[0]?.text).toBe('const a = 1;');
+  });
+
+  it('context 消息产出 isContext=true 的上下文行', () => {
+    const raw = JSON.stringify({
+      type: 'context',
+      data: {
+        path: { text: 'a.ts' },
+        lines: { text: 'ctx line\n' },
+        line_number: 7,
+        submatches: [],
+      },
+    });
+    expect(parseRgJsonLine(raw)).toEqual([
+      { file: 'a.ts', line: 7, column: 1, text: 'ctx line', isContext: true },
+    ]);
   });
 });
 
@@ -647,6 +684,7 @@ describe('RipgrepAdapter 检索（--json 流式）', () => {
     expect(searchCall?.args).toEqual([
       '--json',
       '--no-config',
+      '--stats',
       '--glob',
       '*.ts',
       '--',
@@ -691,12 +729,78 @@ describe('RipgrepAdapter 检索（--json 流式）', () => {
     ).join('');
     const fake = makeFakeRg({ chunks: [five], code: 0 });
     const adapter = new RipgrepAdapter({ env: envPointingAtNode(), spawnImpl: fake.spawnImpl });
+    let stats: { complete: boolean } | undefined;
     const hits = await drain(
-      await adapter.search({ pattern: 'alpha', paths: ['.'], maxResults: 2 }),
+      await adapter.search({
+        pattern: 'alpha',
+        paths: ['.'],
+        maxResults: 2,
+        onStats: (s) => {
+          stats = s;
+        },
+      }),
     );
     expect(hits).toHaveLength(2);
     expect(hits.map((h) => h.line)).toEqual([1, 2]);
     // 恰好一次 kill：来自命中上限（finally 因 killed=true 不再重复 kill）
+    expect(fake.handles.at(-1)?.killCount()).toBe(1);
+    // 提前 kill 时没有 summary → complete=false
+    expect(stats).toEqual({ complete: false });
+  });
+
+  it('summary 里的 --stats 通过 onStats 回调带回真实总数', async () => {
+    const summary = `${JSON.stringify({
+      type: 'summary',
+      data: { stats: { matched_lines: 9, matched_files: 3 } },
+    })}\n`;
+    const fake = makeFakeRg({ chunks: [`${matchLine('a.ts', 1, 'alpha', 0)}${summary}`], code: 0 });
+    const adapter = new RipgrepAdapter({ env: envPointingAtNode(), spawnImpl: fake.spawnImpl });
+    let stats: unknown;
+    const hits = await drain(
+      await adapter.search({
+        pattern: 'alpha',
+        paths: ['.'],
+        onStats: (s) => {
+          stats = s;
+        },
+      }),
+    );
+    expect(hits).toHaveLength(1);
+    expect(stats).toEqual({ complete: true, matchedLines: 9, matchedFiles: 3 });
+  });
+
+  it('context 消息进入流且标记 isContext，不占 maxResults 配额', async () => {
+    const contextLine = `${JSON.stringify({
+      type: 'context',
+      data: {
+        path: { text: 'a.ts' },
+        lines: { text: 'before\n' },
+        line_number: 1,
+        submatches: [],
+      },
+    })}\n`;
+    const fake = makeFakeRg({
+      chunks: [`${contextLine}${matchLine('a.ts', 2, 'alpha', 0)}`],
+      code: 0,
+    });
+    const adapter = new RipgrepAdapter({ env: envPointingAtNode(), spawnImpl: fake.spawnImpl });
+    const hits = await drain(
+      await adapter.search({ pattern: 'alpha', paths: ['.'], maxResults: 1, contextLines: 1 }),
+    );
+    expect(hits).toEqual([
+      { file: 'a.ts', line: 1, column: 1, text: 'before', isContext: true },
+      { file: 'a.ts', line: 2, column: 1, text: 'alpha' },
+    ]);
+  });
+
+  it('timeoutMs 到期 kill 子进程并抛 E_RETRIEVAL_INTERNAL(reason=timeout)', async () => {
+    const fake = makeFakeRg({ manual: true });
+    const adapter = new RipgrepAdapter({ env: envPointingAtNode(), spawnImpl: fake.spawnImpl });
+    const error = await captureError(
+      drain(await adapter.search({ pattern: 'x', paths: ['.'], timeoutMs: 20 })),
+    );
+    expect(error?.code).toBe('E_RETRIEVAL_INTERNAL');
+    expect(error?.details).toMatchObject({ reason: 'timeout', timeoutMs: 20 });
     expect(fake.handles.at(-1)?.killCount()).toBe(1);
   });
 

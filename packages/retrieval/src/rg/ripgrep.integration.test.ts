@@ -251,7 +251,16 @@ describe('集成 A：真实 spawn 假 rg 脚本（跨平台确定性）', () => 
     ]);
     expect(hits[1]?.text).not.toContain('\uFFFD');
     const searchArgv = argvLog.at(-1);
-    expect(searchArgv).toEqual(['--json', '--no-config', '--glob', '*.ts', '--', 'alpha', dir]);
+    expect(searchArgv).toEqual([
+      '--json',
+      '--no-config',
+      '--stats',
+      '--glob',
+      '*.ts',
+      '--',
+      'alpha',
+      dir,
+    ]);
   });
 
   it('以 - 开头的 pattern 经 -- 屏蔽后仍被当作字面 pattern（真实进程未报 argv 违约）', async () => {

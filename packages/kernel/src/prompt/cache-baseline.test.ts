@@ -217,11 +217,11 @@ describe('Cache Prefix Baseline', () => {
     //    的改动必须 explicit 解释接受（更新 snapshot）或者回退。
     expect(profile).toMatchInlineSnapshot(`
       {
-        "cachePrefixHash": "2f3721d49834cb04f42772166d7b3fa80d4ba850f7d73c5eddf54cb7ba191abf",
+        "cachePrefixHash": "0b5970937a6d1e264d4be21ade0e921c3074703b7abec2b1f8e26e445b3480dd",
         "prefixSections": [
           {
-            "bytes": 363,
-            "hash": "398106e535560db110005041c682c70c8119fa3c83278dc2401bd8b7f0c828f1",
+            "bytes": 454,
+            "hash": "aa1e0f16e5fb9b385cdab342406261dc7ae4a3f98459d09084d6ccecb304437c",
             "name": "system.core",
           },
           {
@@ -245,7 +245,7 @@ describe('Cache Prefix Baseline', () => {
             "name": "tools[]",
           },
         ],
-        "totalTokens": 537,
+        "totalTokens": 563,
       }
     `);
   });
@@ -256,5 +256,36 @@ describe('Cache Prefix Baseline', () => {
     const h1 = b.build(input).cachePrefixHash;
     const h2 = b.build(input).cachePrefixHash;
     expect(h1).toBe(h2);
+  });
+
+  // P2：Stable Memory Pack 是唯一进入 cache 前缀的记忆段。
+  //   断言三件事：进前缀、同内容稳定、内容变化才改变 prefix hash。
+  it('memory_pack 进入缓存前缀；同内容稳定、内容变化才漂移', () => {
+    const b = new PromptBuilder();
+    const base = buildRealisticInput();
+    const pack = {
+      renderedBlock:
+        '<memory_pack>\n<!-- memory-pack v1 hash=abcdef12 -->\n<!-- 永久保留 -->\n- [pinned/偏好] 用 pnpm\n</memory_pack>',
+    };
+    const withPack = { ...base, memoryPack: pack };
+
+    const out = b.build(withPack);
+    expect(out.sections.some((s) => s.name === 'system.memory_pack')).toBe(true);
+    expect(out.sections.find((s) => s.name === 'system.memory_pack')?.text).toBe(
+      pack.renderedBlock,
+    );
+
+    const h1 = out.cachePrefixHash;
+    const h2 = b.build({
+      ...base,
+      memoryPack: { renderedBlock: pack.renderedBlock },
+    }).cachePrefixHash;
+    expect(h2).toBe(h1);
+
+    const changed = b.build({
+      ...base,
+      memoryPack: { renderedBlock: pack.renderedBlock.replace('pnpm', 'yarn') },
+    });
+    expect(changed.cachePrefixHash).not.toBe(h1);
   });
 });

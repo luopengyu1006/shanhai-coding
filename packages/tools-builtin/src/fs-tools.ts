@@ -4,11 +4,16 @@ import {
   err,
   ok,
   type Result,
+  RetrievalInternalError,
+  RgNotFoundError,
+  RgVersionIncompatibleError,
   type RipgrepSearchService,
+  type ShanhaiError,
   type Tool,
   ToolExecutionError,
-  ToolNotFoundError,
   type ToolOutputMeta,
+  ToolServiceUnavailableError,
+  ToolTimeoutError,
   ToolValidationError,
   unpackRawArgs,
 } from '@shanhai/contracts';
@@ -1142,13 +1147,121 @@ function globToRegExp(glob: string): RegExp {
   return new RegExp(`(^|/)${pattern}$`);
 }
 
+const GREP_TIMEOUT_MS = 30_000;
+
+function clampInt(value: unknown, min: number, max: number): number | undefined {
+  const n =
+    typeof value === 'number'
+      ? value
+      : typeof value === 'string' && value.trim() !== ''
+        ? Number(value)
+        : Number.NaN;
+  if (!Number.isFinite(n)) return undefined;
+  return Math.min(max, Math.max(min, Math.trunc(n)));
+}
+
+function normalizeGlobs(glob: GrepInput['glob']): string[] | undefined {
+  const list = typeof glob === 'string' ? [glob] : Array.isArray(glob) ? glob : [];
+  const cleaned = list.filter((g): g is string => typeof g === 'string' && g.trim() !== '');
+  return cleaned.length > 0 ? cleaned : undefined;
+}
+
+/** rg 不可用 / 超时 / 非法正则分别映射到可路由的 toolError，避免静默「0 命中」 */
+function mapGrepError(e: unknown): ShanhaiError {
+  if (e instanceof RgNotFoundError || e instanceof RgVersionIncompatibleError) {
+    return withToolError(
+      new ToolServiceUnavailableError({
+        message: e.message,
+        userMessage: e.userMessage,
+        ...(e.details !== undefined ? { details: e.details } : {}),
+        cause: e,
+      }),
+      mkToolError({
+        toolErrorCode: 'service_unavailable',
+        message: 'ripgrep 不可用：grep 需要 rg 可执行文件',
+        retryable: false,
+        nextAction:
+          'Install ripgrep or set SHANHAI_RG_PATH to its binary. Until then use list_dir + read_file, or retrieval_search.',
+        suggestedTool: 'retrieval_search',
+        details: { code: e.code },
+      }),
+    );
+  }
+  if (e instanceof RetrievalInternalError) {
+    const details = e.details ?? {};
+    if (details['reason'] === 'timeout') {
+      return withToolError(
+        new ToolTimeoutError({
+          message: e.message,
+          userMessage: 'grep 检索超时',
+          retryable: true,
+          details,
+          cause: e,
+        }),
+        mkToolError({
+          toolErrorCode: 'timeout',
+          message: 'grep 检索超时（默认 30s）',
+          retryable: true,
+          nextAction:
+            'Narrow path / pattern, add a glob filter (e.g. "!**/*.test.ts"), or reduce maxResults.',
+          suggestedTool: 'grep',
+          details,
+        }),
+      );
+    }
+    const stderr = String(details['stderr'] ?? '');
+    if (/regex parse error|error parsing regex|unrecognized escape/i.test(stderr)) {
+      return withToolError(
+        new ToolValidationError({
+          message: e.message,
+          userMessage: 'pattern 不是合法正则',
+          details,
+          cause: e,
+        }),
+        mkToolError({
+          toolErrorCode: 'invalid_input',
+          message: 'pattern 不是合法正则',
+          retryable: true,
+          nextAction:
+            'Escape regex metacharacters (e.g. `foo\\(`), or set fixedStrings=true for a literal search.',
+          suggestedTool: 'grep',
+          details,
+        }),
+      );
+    }
+    return withToolError(
+      new ToolExecutionError({ message: e.message, details, cause: e }),
+      mkToolError({
+        toolErrorCode: 'execution_failed',
+        message: 'ripgrep 执行失败',
+        retryable: true,
+        nextAction: 'Retry; if it persists, check readability of the target path.',
+        details,
+      }),
+    );
+  }
+  return withToolError(
+    new ToolExecutionError({
+      message: e instanceof Error ? e.message : String(e),
+      details: { reason: String(e) },
+      cause: e,
+    }),
+    mkToolError({
+      toolErrorCode: 'execution_failed',
+      message: 'grep 执行失败',
+      retryable: true,
+      nextAction: 'Retry; if it persists, check permission on the target path.',
+    }),
+  );
+}
+
 export const grepTool: Tool<GrepInput, GrepOutput> = {
   manifest: makeManifest({
     name: 'grep',
     title: 'Grep (ripgrep)',
     description:
-      'ripgrep 封装：按内容搜索；支持 pattern / path / glob / case-insensitive / maxResults。缺 maxResults 时按 50 截断。',
-    whenToUse: '在大量文件中按内容（regex / 字面）搜索模式',
+      'ripgrep 封装：按内容搜索；支持 pattern / path / glob(可多个、支持 ! 排除) / case-insensitive / fixedStrings / contextLines / offset / maxResults。缺 maxResults 时按 50 截断。',
+    whenToUse: '在大量文件中按内容（regex / 字面量）搜索模式',
     whenNotToUse:
       '按文件名用 glob；按符号 / 类型 / 定义用 codeintel_*；按语义召回用 retrieval_search',
     permission: 'read',
@@ -1164,10 +1277,28 @@ export const grepTool: Tool<GrepInput, GrepOutput> = {
         pattern: grepPatternSchema(),
         path: pathSchema({ description: '搜索根目录（默认 workspaceRoot）' }),
         glob: {
-          type: 'string',
-          description: '文件 glob 过滤，如 "*.ts"（传给 --glob）',
+          type: 'array',
+          items: { type: 'string', minLength: 1 },
+          maxItems: 20,
+          description:
+            '文件 glob 过滤，可传多个：["*.ts", "!**/*.test.ts"]（传给 --glob；! 前缀表示排除）',
         },
         caseInsensitive: { type: 'boolean', description: '忽略大小写（默认 false）' },
+        fixedStrings: {
+          type: 'boolean',
+          description: '按字面量而非正则匹配（搜 `foo(`、`a.b` 等含元字符的串时置 true）',
+        },
+        contextLines: {
+          type: 'number',
+          minimum: 0,
+          maximum: 10,
+          description: '命中行前后附带的上下文行数（默认 0；上下文行带 isContext=true）',
+        },
+        offset: {
+          type: 'number',
+          minimum: 0,
+          description: '跳过前 N 条命中（分页；截断时按 meta.nextAction 的 offset 继续取）',
+        },
         maxResults: {
           type: 'number',
           minimum: 1,
@@ -1180,7 +1311,20 @@ export const grepTool: Tool<GrepInput, GrepOutput> = {
     examples: [
       {
         description: '找使用某函数的文件',
-        input: { pattern: 'verifyCredentials\\(', path: '/repo', glob: '*.ts' },
+        input: { pattern: 'verifyCredentials\\(', path: '/repo', glob: ['*.ts'] },
+      },
+      {
+        description: '字面量搜索（含正则元字符）',
+        input: { pattern: 'import { useState }', path: '/repo', fixedStrings: true },
+      },
+      {
+        description: '排除测试文件并带 2 行上下文',
+        input: {
+          pattern: 'TODO',
+          path: '/repo',
+          glob: ['**/*.ts', '!**/*.test.ts'],
+          contextLines: 2,
+        },
       },
     ],
     failureRecovery: [
@@ -1189,6 +1333,11 @@ export const grepTool: Tool<GrepInput, GrepOutput> = {
         nextAction:
           'grep 需要 ripgrep 服务；如果 runtime 没装 ripgrep，尝试 retrieval_search 或 codeintel_symbols',
         suggestedTool: 'retrieval_search',
+      },
+      {
+        errorCode: 'E_TOOL_TIMEOUT',
+        nextAction: '缩小 path / pattern、加 glob 过滤或降低 maxResults 后重试',
+        suggestedTool: 'grep',
       },
     ],
     requiredCapabilities: ['retrieval'],
@@ -1200,13 +1349,33 @@ export const grepTool: Tool<GrepInput, GrepOutput> = {
     const i = unpackRawArgs(input) as Record<string, unknown>;
     if (typeof i['pattern'] !== 'string')
       return err(new ToolValidationError({ message: 'pattern required' }));
+    const glob = i['glob'];
+    if (glob !== undefined) {
+      const okGlob =
+        typeof glob === 'string' ||
+        (Array.isArray(glob) && glob.every((g) => typeof g === 'string'));
+      if (!okGlob)
+        return err(new ToolValidationError({ message: 'glob must be string or string[]' }));
+    }
+    const caseInsensitive = i['caseInsensitive'];
+    if (caseInsensitive !== undefined && typeof caseInsensitive !== 'boolean')
+      return err(new ToolValidationError({ message: 'caseInsensitive must be boolean' }));
+    const fixedStrings = i['fixedStrings'];
+    if (fixedStrings !== undefined && typeof fixedStrings !== 'boolean')
+      return err(new ToolValidationError({ message: 'fixedStrings must be boolean' }));
+    for (const key of ['contextLines', 'offset', 'maxResults'] as const) {
+      const v = i[key];
+      if (v !== undefined && typeof v !== 'number')
+        return err(new ToolValidationError({ message: `${key} must be number` }));
+    }
     return ok({
       pattern: i['pattern'],
       ...(i['path'] !== undefined ? { path: i['path'] as string } : {}),
-      ...(i['glob'] !== undefined ? { glob: i['glob'] as string } : {}),
-      ...(i['caseInsensitive'] !== undefined
-        ? { caseInsensitive: i['caseInsensitive'] as boolean }
-        : {}),
+      ...(glob !== undefined ? { glob: glob as string | string[] } : {}),
+      ...(caseInsensitive !== undefined ? { caseInsensitive: caseInsensitive as boolean } : {}),
+      ...(fixedStrings !== undefined ? { fixedStrings: fixedStrings as boolean } : {}),
+      ...(i['contextLines'] !== undefined ? { contextLines: i['contextLines'] as number } : {}),
+      ...(i['offset'] !== undefined ? { offset: i['offset'] as number } : {}),
       ...(i['maxResults'] !== undefined ? { maxResults: i['maxResults'] as number } : {}),
     });
   },
@@ -1215,7 +1384,7 @@ export const grepTool: Tool<GrepInput, GrepOutput> = {
     if (!rg) {
       return err(
         withToolError(
-          new ToolNotFoundError({ message: 'retrieval service not provided' }),
+          new ToolServiceUnavailableError({ message: 'retrieval service not provided' }),
           mkToolError({
             toolErrorCode: 'service_unavailable',
             message:
@@ -1232,23 +1401,46 @@ export const grepTool: Tool<GrepInput, GrepOutput> = {
     const base = isAbsolute(input.path ?? ctx.workspaceRoot)
       ? (input.path ?? ctx.workspaceRoot)
       : resolve(ctx.workspaceRoot, input.path ?? '');
-    const maxResults = input.maxResults ?? 50;
-    const hits = await rg.search({
-      pattern: input.pattern,
-      paths: [base],
-      ...(input.glob !== undefined ? { glob: [input.glob] } : {}),
-      ...(input.caseInsensitive !== undefined ? { caseInsensitive: input.caseInsensitive } : {}),
-      maxResults,
-    });
-    const truncated = hits.length >= maxResults;
-    const meta = truncated
-      ? truncatedMeta({
-          totalItems: hits.length,
-          returnedItems: hits.length,
-          nextAction: 'Raise maxResults, or narrow path / pattern',
-        })
+    const maxResults = clampInt(input.maxResults, 1, 10_000) ?? 50;
+    const offset = clampInt(input.offset, 0, 1_000_000) ?? 0;
+    const contextLines = clampInt(input.contextLines, 0, 10) ?? 0;
+    const globs = normalizeGlobs(input.glob);
+
+    let result: Awaited<ReturnType<RipgrepSearchService['search']>>;
+    try {
+      result = await rg.search({
+        pattern: input.pattern,
+        paths: [base],
+        ...(globs !== undefined ? { glob: globs } : {}),
+        ...(input.caseInsensitive !== undefined ? { caseInsensitive: input.caseInsensitive } : {}),
+        ...(input.fixedStrings === true ? { fixedStrings: true } : {}),
+        ...(contextLines > 0 ? { contextLines } : {}),
+        ...(offset > 0 ? { offset } : {}),
+        maxResults,
+        timeoutMs: GREP_TIMEOUT_MS,
+      });
+    } catch (e) {
+      return err(mapGrepError(e));
+    }
+
+    const { hits, stats, hasMore } = result;
+    const hitCount = hits.filter((h) => h.isContext !== true).length;
+    const totalMatches = stats?.complete === true ? stats.matchedLines : undefined;
+    const meta: ToolOutputMeta = hasMore
+      ? {
+          truncated: true,
+          ...(totalMatches !== undefined ? { totalItems: totalMatches } : {}),
+          returnedItems: hitCount,
+          nextAction: `Use offset=${offset + hitCount} to fetch the next page, or narrow path / pattern / glob`,
+        }
       : emptyMeta();
-    return ok({ hits, totalHits: hits.length, meta });
+    return ok({
+      hits,
+      totalHits: hitCount,
+      ...(totalMatches !== undefined ? { totalMatches } : {}),
+      hasMore,
+      meta,
+    });
   },
 };
 

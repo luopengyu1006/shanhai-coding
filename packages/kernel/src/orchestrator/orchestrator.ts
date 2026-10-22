@@ -39,6 +39,7 @@ import {
   estimateCharsToTokens,
   extractCompleteJsonObject,
   type LoopGuardObservation,
+  type MemoryScope,
   newMessageId,
   newRunId,
   newToolCallId,
@@ -46,6 +47,7 @@ import {
   type ToolExecutionContext,
   type ToolServices,
 } from '@shanhai/contracts';
+import { deriveProjectKeyId } from '@shanhai/contracts/utils/project-key';
 import { sha256Hex } from '@shanhai/contracts/utils/sha256';
 import type { EventStore, UsageRepositoryHandle } from '@shanhai/storage';
 import { BudgetGovernor } from '../context/budget-governor.ts';
@@ -100,7 +102,11 @@ const EMPTY_SERVICES: ToolServices = {
 export type AssembleContextFn = (
   input: StartInput,
   session: Session,
-  opts?: { messageLog?: ReadonlyArray<LlmMessage> },
+  opts?: {
+    messageLog?: ReadonlyArray<LlmMessage>;
+    // P0：曝光日志需要 runId；runtime 未消费该参数时保持向后兼容（可选）
+    runId?: import('@shanhai/contracts').RunId;
+  },
 ) => PromptBuildInput | Promise<PromptBuildInput>;
 
 // J-3 / ADR-0033 §2 L3.1 / L3.2：上下文溢出默认值。
@@ -133,6 +139,8 @@ type RunContext = {
   sessionId: SessionId;
   runId: RunId;
   messageLog: LlmMessage[];
+  // P0：memory_* 工具 / 归因使用的默认 scope（projectKey + userId）
+  memoryScope: MemoryScope;
   overflowRetryCount: number;
   terminal: RunStatus | null;
   remainingBudget: { remainingTokens: number; remainingMs: number };
@@ -162,6 +170,19 @@ export interface OrchestratorDeps {
   memory?: {
     reflect(ctx: ReflectContext): Promise<MemoryEntry[]>;
     list(filter: { layer?: MemoryLayer[]; status?: string[] }): MemoryEntry[];
+    // P3：价值闭环（缺省 = 不做归因，保持旧行为）
+    recordRunOutcome?(input: {
+      runId: RunId;
+      sessionId: SessionId;
+      success: boolean;
+    }): void | Promise<void>;
+    attributeUserMessage?(input: {
+      sessionId: SessionId;
+      currentRunId?: RunId;
+      text: string;
+      // P4：同一偏好重复提出时用于找相似记忆
+      scope?: MemoryScope;
+    }): void | Promise<void>;
   };
   // A-1 / ADR-0022：tools 装配层（ctx.services）依赖；未注入则 tools 看到空 services（仅
   //   service.working=undefined / service.retrieval=undefined 等）；
@@ -370,6 +391,26 @@ export class Orchestrator {
       trigger: input.trigger ?? 'user',
       at: this.deps.now(),
     });
+    // P3：新一轮用户消息里若有「纠正」，惩罚上一 run 曝光过的记忆。
+    //   fire-and-forget；失败不影响 run 主链路。
+    if (input.initialMessage && this.deps.memory?.attributeUserMessage) {
+      try {
+        void Promise.resolve(
+          this.deps.memory.attributeUserMessage({
+            sessionId: input.sessionId,
+            currentRunId: runId,
+            text: input.initialMessage,
+            scope: {
+              projectKey:
+                input.reflectProjectKey ?? deriveProjectKeyId(this.getWorkspaceRoot(input)),
+              userId: input.reflectUserId ?? 'local',
+            },
+          }),
+        ).catch(() => undefined);
+      } catch {
+        // §0.1 hard rule 10
+      }
+    }
     // M5-02：run_start 时机 capture（fire-and-forget）
     void this.deps.snapshotTiming?.onRunStart({
       sessionId: input.sessionId,
@@ -691,6 +732,13 @@ export class Orchestrator {
       sessionId,
       runId,
       messageLog,
+      // P0：memory_* 工具与归因使用的默认 scope。
+      //   caller（desktop / CLI / task-queue）会传 reflectProjectKey/UserId；
+      //   缺省时按 workspaceRoot 派生 projectKey + 单机用户 'local'，避免 fail-closed 召回为空。
+      memoryScope: {
+        projectKey: input.reflectProjectKey ?? deriveProjectKeyId(this.getWorkspaceRoot(input)),
+        userId: input.reflectUserId ?? 'local',
+      },
       overflowRetryCount: 0,
       terminal: null,
       remainingBudget: { remainingTokens: 0, remainingMs: 0 },
@@ -986,6 +1034,17 @@ export class Orchestrator {
           durationMs: Date.now() - runStartMs,
         }),
       );
+      // P3：run 成功 → 对本 run 曝光过的记忆 +0.4（系统弱信号）。
+      //   失败/超时不惩罚（没有信号 ≠ 负反馈）。
+      if (this.deps.memory?.recordRunOutcome) {
+        try {
+          void Promise.resolve(
+            this.deps.memory.recordRunOutcome({ runId, sessionId, success: true }),
+          ).catch(() => undefined);
+        } catch {
+          // §0.1 hard rule 10
+        }
+      }
       this.states.set(sessionId, 'await_input');
 
       // M3-12：run-end reflect 流程（§7.6 + §10.5）
@@ -1525,7 +1584,10 @@ export class Orchestrator {
   ): Promise<LlmRequest> {
     const session = this.makeStubSession(sessionId);
     const promptInput = this.deps.assembleContext
-      ? await this.deps.assembleContext(input, session, { ...(messageLog ? { messageLog } : {}) })
+      ? await this.deps.assembleContext(input, session, {
+          ...(messageLog ? { messageLog } : {}),
+          runId,
+        })
       : this.buildDefaultPromptInput(input, session, messageLog);
     const built = this.promptBuilder.build(promptInput);
     // §Cache Prefix 改造：把 system.* 段拆成三类。
@@ -1534,7 +1596,8 @@ export class Orchestrator {
     //   → 本该在断点之后的易变段被算进缓存前缀 → 任一段抖动即整段 history 缓存清零。
     //
     //   1) 稳定段（进 cache 前缀，breakpoint 之前）：
-    //        system.core / capabilities / project / session_stable
+    //        system.core / capabilities / project / memory_pack / session_stable
+    //        —— memory_pack 由 PackService 按 epoch 发布，run 内冻结（P2）
     //   2) 中部段（排在 history 之后、user 之前，不进前缀）：
     //        system.tool_selection_guide / system.workflow
     //        —— ADR-0085 明确这两段随 stage / 工具集合变化；若留在前缀内，
@@ -1572,14 +1635,14 @@ export class Orchestrator {
     //   命中长度就能达到「上一轮 history 末尾」，不会被易变段截断。
     //
     //   情况 A（用户发了新消息）：messageLog 末尾是 user 角色 →
-    //     [稳定 system × 4] [history(不含末尾 user)] [memory] [guide/workflow] [user] [dynamic]
-    //     稳定 4 段 = core / capabilities / project / session_stable（breakpoint 落在这里）
+    //     [稳定 system 段（含 memory_pack）] [history(不含末尾 user)] [memory] [guide/workflow] [user] [dynamic]
+    //     breakpoint 落在稳定 system 段末尾
     //   情况 B（工具续轮 / 模型自续写）：messageLog 末尾是 tool / assistant 角色 →
-    //     [稳定 system × 4] [完整 history] [memory] [guide/workflow]
+    //     [稳定 system 段（含 memory_pack）] [完整 history] [memory] [guide/workflow]
     //     不插入 dynamic：memory 可见性与改造前一致；workingMemory 可见性不变。
     //
     //   两种情况下：
-    //     * 稳定 4 段 + history 的逐字匹配不被任何易变段破坏
+    //     * 稳定 system 段 + history 的逐字匹配不被任何易变段破坏
     //     * memory / guide / workflow / dynamic 的变化只影响自身及其后的 token
     //     * 尾部段都不会插进 assistant/tool 序列内部，不破坏 tool 配对
     let allMessages: LlmRequest['messages'];
@@ -2603,6 +2666,12 @@ export class Orchestrator {
         sessionId,
         runId,
         toolCallId: tcid,
+        // P0：memory_* 工具的默认 scope（projectKey / userId）。
+        //   缺省时按 workspaceRoot 派生，避免 memory_recall / memory_write 只拿到 sessionId。
+        memoryScope: this.runCtxs.get(runId)?.memoryScope ?? {
+          projectKey: deriveProjectKeyId(workspaceRoot),
+          userId: 'local',
+        },
         // P0-3 / ADR-0032：ctx.workspaceRoot 用 start() 时的 workspaceRoot（之前硬编码 ''，
         //   导致 write_file 等工具有相对路径 resolve 到 process.cwd()，与 read_file
         //   实际文件路径不一致，read-first 校验误判为「未读」并 deny）。
@@ -2976,6 +3045,10 @@ export class Orchestrator {
       runId,
       toolCallId: newToolCallId(),
       workspaceRoot,
+      memoryScope: this.runCtxs.get(runId)?.memoryScope ?? {
+        projectKey: deriveProjectKeyId(workspaceRoot),
+        userId: 'local',
+      },
       signal,
       services: this.deps.services ?? EMPTY_SERVICES,
       emit() {},

@@ -22,6 +22,7 @@
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { locateRipgrep } from '@shanhai/retrieval';
 import { loadConfig, resolveEffectiveProfile } from './config.ts';
 
 // ─── 公共类型 ──────────────────────────────────
@@ -167,42 +168,21 @@ function checkGit(): Promise<DoctorCheck> {
 }
 
 function checkRipgrep(): Promise<DoctorCheck> {
+  // 与运行时同一套定位逻辑：SHANHAI_RG_PATH（桌面端会指向随包 resources/bin/rg）> 平台 well-known > PATH
+  const located = locateRipgrep();
+  if (!located.ok) {
+    return Promise.resolve({
+      name: 'ripgrep',
+      ok: false,
+      detail: located.error.message,
+      fix: '安装 ripgrep（https://github.com/BurntSushi/ripgrep/releases），或设置 SHANHAI_RG_PATH 指向 rg 可执行文件；桌面端会自动使用 resources/bin/rg',
+    });
+  }
+  const { binaryPath, source } = located.value;
   return new Promise<DoctorCheck>((resolve) => {
-    const proc = spawn('rg', ['--version'], { stdio: 'pipe', shell: true });
+    const proc = spawn(binaryPath, ['--version'], { stdio: 'pipe', windowsHide: true });
     let out = '';
-    proc.stdout?.on('data', (d: Buffer) => {
-      out += d.toString('utf-8');
-    });
-    proc.on('error', (e) => {
-      resolve({
-        name: 'ripgrep',
-        ok: false,
-        detail: `rg 未找到：${e.message}`,
-        fix: '安装 ripgrep：https://github.com/BurntSushi/ripgrep/releases（M0-14 三平台资源待 M6-03 网络可达后自动放置）',
-      });
-    });
-    proc.on('close', (code) => {
-      if (code !== 0 || out.length === 0) {
-        resolve({
-          name: 'ripgrep',
-          ok: false,
-          detail: `rg --version 退出码 ${code}；stdout 空`,
-        });
-        return;
-      }
-      // "ripgrep 14.1.0\n\n..."
-      const m = /^ripgrep (\d+\.\d+)/.exec(out.trim());
-      if (!m) {
-        resolve({
-          name: 'ripgrep',
-          ok: false,
-          detail: `rg --version 输出无法解析：${out.trim()}`,
-        });
-        return;
-      }
-      resolve({ name: 'ripgrep', ok: true, detail: `ripgrep ${m[1]} (from PATH)` });
-    });
-    setTimeout(() => {
+    const timer = setTimeout(() => {
       try {
         proc.kill();
       } catch {
@@ -211,9 +191,46 @@ function checkRipgrep(): Promise<DoctorCheck> {
       resolve({
         name: 'ripgrep',
         ok: false,
-        detail: 'rg --version 2s 超时',
+        detail: `${binaryPath} --version 2s 超时`,
+        fix: '检查 antimalware 是否拦截 spawn，或换一个 rg 二进制',
       });
     }, 2000);
+    const finish = (check: DoctorCheck): void => {
+      clearTimeout(timer);
+      resolve(check);
+    };
+    proc.stdout?.on('data', (d: Buffer) => {
+      out += d.toString('utf-8');
+    });
+    proc.on('error', (e) => {
+      finish({
+        name: 'ripgrep',
+        ok: false,
+        detail: `rg 无法执行（${binaryPath}）：${e.message}`,
+        fix: '确认该文件可执行；或设置 SHANHAI_RG_PATH 指向正确的 rg',
+      });
+    });
+    proc.on('close', (code) => {
+      if (code !== 0 || out.length === 0) {
+        finish({
+          name: 'ripgrep',
+          ok: false,
+          detail: `rg --version 退出码 ${code}；stdout 空（${binaryPath}）`,
+        });
+        return;
+      }
+      // "ripgrep 14.1.0\n\n..."
+      const m = /^ripgrep (\d+\.\d+)/.exec(out.trim());
+      if (!m) {
+        finish({
+          name: 'ripgrep',
+          ok: false,
+          detail: `rg --version 输出无法解析：${out.trim()}`,
+        });
+        return;
+      }
+      finish({ name: 'ripgrep', ok: true, detail: `ripgrep ${m[1]} (${source}: ${binaryPath})` });
+    });
   });
 }
 

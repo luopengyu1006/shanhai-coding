@@ -118,6 +118,20 @@ export type IpcChannel =
   | 'shanhai.memorySettings.archiveStale'
   // v1.91+ / §Settings-redesign：清空全部记忆（hard delete，not 归档）。
   | 'shanhai.memorySettings.purgeAll'
+  // P3：记忆价值闭环（点赞/点踩 + 为什么注入）
+  | 'shanhai.memorySettings.feedback'
+  | 'shanhai.memorySettings.why'
+  // P3/P4：记忆编辑 / 删除 / 待确认队列 / 固化 / AGENTS 提案 / Pack 版本管理
+  | 'shanhai.memorySettings.update'
+  | 'shanhai.memorySettings.remove'
+  | 'shanhai.memorySettings.reviewQueue'
+  | 'shanhai.memorySettings.resolveReview'
+  | 'shanhai.memorySettings.consolidate'
+  | 'shanhai.memorySettings.agentsProposal'
+  | 'shanhai.memorySettings.packPreview'
+  | 'shanhai.memorySettings.packRefresh'
+  | 'shanhai.memorySettings.packVersions'
+  | 'shanhai.memorySettings.packRollback'
   | 'shanhai.artifact.read'
   | 'shanhai.tool.invoke'
   | 'shanhai.task.list'
@@ -782,6 +796,20 @@ export const IPC_WHITELIST: readonly IpcChannel[] = [
   'shanhai.memorySettings.setInjection',
   'shanhai.memorySettings.archiveStale',
   'shanhai.memorySettings.purgeAll',
+  // P3：记忆价值闭环
+  'shanhai.memorySettings.feedback',
+  'shanhai.memorySettings.why',
+  // P3/P4：编辑 / 删除 / 待确认 / 固化 / 提案 / Pack
+  'shanhai.memorySettings.update',
+  'shanhai.memorySettings.remove',
+  'shanhai.memorySettings.reviewQueue',
+  'shanhai.memorySettings.resolveReview',
+  'shanhai.memorySettings.consolidate',
+  'shanhai.memorySettings.agentsProposal',
+  'shanhai.memorySettings.packPreview',
+  'shanhai.memorySettings.packRefresh',
+  'shanhai.memorySettings.packVersions',
+  'shanhai.memorySettings.packRollback',
   'shanhai.artifact.read',
   'shanhai.tool.invoke',
   'shanhai.task.list',
@@ -886,6 +914,20 @@ export const IPC_ROUTER_SKIPLIST: readonly IpcChannel[] = [
   'shanhai.memorySettings.setInjection',
   'shanhai.memorySettings.archiveStale',
   'shanhai.memorySettings.purgeAll',
+  // P3：记忆价值闭环
+  'shanhai.memorySettings.feedback',
+  'shanhai.memorySettings.why',
+  // P3/P4：编辑 / 删除 / 待确认 / 固化 / 提案 / Pack
+  'shanhai.memorySettings.update',
+  'shanhai.memorySettings.remove',
+  'shanhai.memorySettings.reviewQueue',
+  'shanhai.memorySettings.resolveReview',
+  'shanhai.memorySettings.consolidate',
+  'shanhai.memorySettings.agentsProposal',
+  'shanhai.memorySettings.packPreview',
+  'shanhai.memorySettings.packRefresh',
+  'shanhai.memorySettings.packVersions',
+  'shanhai.memorySettings.packRollback',
   // §19 M5+ / v1.92+ Models-rescue：catalog CRUD + setActive 走 desktop 主进程
   //   直挂（IPC_ROUTER_SKIPLIST 与 memorySettings 同型），不进 IpcRouter。
   'shanhai.models.list',

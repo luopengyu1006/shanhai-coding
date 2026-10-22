@@ -3,6 +3,8 @@ import type { ShanhaiError } from '../errors/shanhai-error.ts';
 import type { IsoTimestamp, MemoryId, SessionId, TokenCount, ToolCallId } from './ids.ts';
 import type {
   MemoryEntry,
+  MemoryExposureView,
+  MemoryFeedbackInput,
   MemoryFilter,
   MemoryQuery,
   MemoryScope,
@@ -224,6 +226,17 @@ export interface RipgrepSearchHit {
   line: number;
   column: number;
   text: string;
+  /** true = 上下文行（非命中行）；仅在 contextLines > 0 时出现 */
+  isContext?: boolean;
+}
+
+export interface RipgrepSearchStats {
+  /** 完整扫描时的命中行总数（rg --stats 的 matched_lines）；提前截断时为 undefined */
+  matchedLines?: number;
+  /** 完整扫描时的命中文件数（rg --stats 的 matched_files） */
+  matchedFiles?: number;
+  /** 是否完整扫描（false = 因 maxResults 提前 kill 子进程） */
+  complete: boolean;
 }
 
 export interface RipgrepSearchOptions {
@@ -234,10 +247,24 @@ export interface RipgrepSearchOptions {
   maxResults?: number;
   cwd?: string;
   fixedStrings?: boolean;
+  /** 跳过前 N 条命中（分页）；offset 不消耗 maxResults */
+  offset?: number;
+  /** 命中行前后附带的上下文行数（rg -C） */
+  contextLines?: number;
+  /** 单次检索超时（毫秒）；超时 kill 子进程并抛错 */
+  timeoutMs?: number;
+}
+
+export interface RipgrepSearchResult {
+  hits: RipgrepSearchHit[];
+  /** 完整扫描时带回真实总数；提前截断时 complete=false */
+  stats?: RipgrepSearchStats;
+  /** 是否还有下一页（可配 offset 继续取） */
+  hasMore: boolean;
 }
 
 export interface RipgrepSearchService {
-  search(opts: RipgrepSearchOptions): Promise<RipgrepSearchHit[]>;
+  search(opts: RipgrepSearchOptions): Promise<RipgrepSearchResult>;
 }
 
 // A-2 / ADR-0023：tools-builtin 的 retrieval_search 工具经 ctx.services.semantic 注入 semantic
@@ -317,6 +344,12 @@ export interface MemoryServiceHandle {
   archive(id: MemoryId): Promise<Result<MemoryEntry, ShanhaiError | Error>>;
   pin(id: MemoryId): Promise<Result<MemoryEntry, ShanhaiError | Error>>;
   reflect?(candidates: MemoryWriteInput[], scope: MemoryScope): Promise<MemoryEntry[]>;
+  // P3：显式反馈 + 「为什么注入」
+  feedback?(
+    input: MemoryFeedbackInput,
+    sessionId?: SessionId,
+  ): Promise<Result<MemoryEntry, ShanhaiError | Error>>;
+  why?(id: MemoryId): MemoryExposureView[];
 }
 
 // ─── Skills 服务（模型可调用的 skill 工具数据源）──────────────
@@ -405,6 +438,9 @@ export interface ToolExecutionContext {
   runId: import('./ids.ts').RunId;
   toolCallId: ToolCallId;
   workspaceRoot: string;
+  // memory_* 工具默认 scope：由 runtime / orchestrator 注入（projectKey / userId）。
+  //   缺省时工具只能按 sessionId 写入 → longterm/project 召回会 fail-closed 返回空。
+  memoryScope?: MemoryScope;
   signal: AbortSignal;
   services: ToolServices;
   emit(event: ToolProgressEventPayload): void;

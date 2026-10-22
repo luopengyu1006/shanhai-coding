@@ -30,11 +30,20 @@ import type { MarkdownWriter } from './markdown-serializer.ts';
 export interface MemoryStoreOptions {
   root: string; // <userData>/memory 根目录
   now?: () => IsoTimestamp;
+  // P1：FTS 索引同步（MemorySearchRepository 实现）。缺省 = 不维护倒排索引
+  //   （单测 / 未装配检索层的场景），searchFts 会走「行数对账 → 重建」兜底。
+  fts?: MemoryFtsSync;
+}
+
+export interface MemoryFtsSync {
+  upsert(entry: MemoryEntry): void;
+  remove(id: MemoryId): void;
 }
 
 export class MemoryStore {
   private readonly root: string;
   private readonly now: () => IsoTimestamp;
+  private readonly fts: MemoryFtsSync | undefined;
   private markdownWriteFailures = 0;
   private markdownReadFailures = 0;
 
@@ -45,6 +54,7 @@ export class MemoryStore {
   ) {
     this.root = opts.root;
     this.now = opts.now ?? (() => new Date().toISOString() as IsoTimestamp);
+    this.fts = opts.fts;
   }
 
   // §7.6 写入守则 4：禁止写入密钥（写前扫描）
@@ -92,6 +102,7 @@ export class MemoryStore {
       confidence: input.confidence ?? 0.5,
       source: input.source,
       tags: input.tags ?? [],
+      ...(input.trigger !== undefined ? { trigger: input.trigger } : {}),
     });
     // createdAt/updatedAt 由 repo 填充；reflect 到 entry
     entry.createdAt = (entry.createdAt || now) as IsoTimestamp;
@@ -101,6 +112,7 @@ export class MemoryStore {
     if (input.layer === 'longterm' || input.layer === 'project') {
       await this.tryWriteMarkdown(entry);
     }
+    this.syncFts(entry);
 
     return { entry, action: 'created' };
   }
@@ -134,6 +146,7 @@ export class MemoryStore {
     if (updated.layer === 'longterm' || updated.layer === 'project') {
       await this.tryWriteMarkdown(updated);
     }
+    this.syncFts(updated);
     return { entry: updated, action: 'updated', previousId: existingId };
   }
 
@@ -172,6 +185,7 @@ export class MemoryStore {
     if (updated && (updated.layer === 'longterm' || updated.layer === 'project')) {
       void this.tryWriteMarkdown(updated);
     }
+    if (updated) this.syncFts(updated);
     return updated;
   }
 
@@ -208,6 +222,7 @@ export class MemoryStore {
   async remove(id: MemoryId): Promise<void> {
     const existing = this.repo.getById(id);
     this.repo.remove(id);
+    this.fts?.remove(id);
     if (existing && (existing.layer === 'longterm' || existing.layer === 'project')) {
       const path = `${this.root}/memory/${existing.kind}/${id}.md`;
       try {
@@ -224,6 +239,16 @@ export class MemoryStore {
   }
 
   // ─── 5. Markdown 双写 ─────────────────────────────
+  // FTS 同步失败不能影响 SQLite 主链路：下一次 searchFts 的行数对账会兜底重建。
+  private syncFts(entry: MemoryEntry): void {
+    if (!this.fts) return;
+    try {
+      this.fts.upsert(entry);
+    } catch {
+      // 忽略：索引可重建
+    }
+  }
+
   private async tryWriteMarkdown(entry: MemoryEntry): Promise<void> {
     try {
       await this.writer.writeMemoryMarkdown(this.root, entry);
@@ -252,7 +277,7 @@ export class MemoryStore {
           const existing = this.repo.getById(entry.id);
           if (!existing) {
             // 用 source='file_import' 标记
-            this.repo.create({
+            const created = this.repo.create({
               id: entry.id,
               layer: entry.layer,
               kind: entry.kind,
@@ -264,6 +289,7 @@ export class MemoryStore {
               source: { type: 'file_import', path },
               tags: entry.tags,
             });
+            this.syncFts(created);
             added++;
           }
         } catch {
@@ -307,16 +333,20 @@ function matchesMemoryFilter(e: MemoryEntry, filter: MemoryFilter): boolean {
   return true;
 }
 
-// recallByLayer 的 scope 语义：projectKey 优先，其次 userId（与 repo SQL 的 else-if 一致）
+// recallByLayer 的 scope 语义：
+//   * 条目带 projectKey → 只在本项目可见（projectKey 严格匹配）
+//   * 条目只有 userId   → 该用户在所有项目可见
+//   * 两个维度都没有    → fail closed
 //
-// v1.84 §B（修 B2）：fail-closed —— 任何 scope 维度都没传时，recall 必须返回空。
-//   原行为 `return true` 会让漏传 scope 的 caller 拿到整个 longterm/project 池，
-//   进而污染 LLM system prompt（「重启后带着上次启动的内容」就是这个路径）。
-//   SPEC §7.1 / memory.ts MemoryScope 注释明确 sessionId 是 working 层的字段，
-//   caller 给 longterm/project recall 传 sessionId 是类目错配 —— 应直接拒绝匹配。
+// v1.84 §B（修 B2）：漏传 scope 时不能全表泄漏，因此必须 fail closed。
+// P0 修复：原实现是「projectKey 优先、否则 userId」；桌面端同时传 projectKey + userId 时，
+//   userId 级的 longterm 记忆永远看不到。现在保留项目隔离的同时让用户级记忆可见。
 function matchesRecallScope(entryScope: MemoryScope, scope: MemoryScope): boolean {
-  if (scope.projectKey) return entryScope.projectKey === scope.projectKey;
-  if (scope.userId) return entryScope.userId === scope.userId;
-  // 无任何 scope 维度 → fail closed
+  if (entryScope.projectKey !== undefined) {
+    return scope.projectKey !== undefined && entryScope.projectKey === scope.projectKey;
+  }
+  if (entryScope.userId !== undefined) {
+    return scope.userId !== undefined && entryScope.userId === scope.userId;
+  }
   return false;
 }

@@ -94,6 +94,20 @@ const IPC_WHITELIST = Object.freeze([
   'shanhai.memorySettings.list',
   'shanhai.memorySettings.setInjection',
   'shanhai.memorySettings.purgeAll',
+  // P3：记忆价值闭环
+  'shanhai.memorySettings.feedback',
+  'shanhai.memorySettings.why',
+  // P4：编辑 / 删除 / 待确认 / 固化 / 提案 / Pack
+  'shanhai.memorySettings.update',
+  'shanhai.memorySettings.remove',
+  'shanhai.memorySettings.reviewQueue',
+  'shanhai.memorySettings.resolveReview',
+  'shanhai.memorySettings.consolidate',
+  'shanhai.memorySettings.agentsProposal',
+  'shanhai.memorySettings.packPreview',
+  'shanhai.memorySettings.packRefresh',
+  'shanhai.memorySettings.packVersions',
+  'shanhai.memorySettings.packRollback',
 
   // §P2-AUTO — 自动同步补齐：以下通道在 contracts IPC_WHITELIST 已声明，但 preload 旧版漏注册
   'shanhai.session.title.generate',

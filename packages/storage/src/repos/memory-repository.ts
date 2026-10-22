@@ -22,6 +22,7 @@ import type {
   MemoryScope,
   MemorySource,
   MemoryStatus,
+  MemoryTrigger,
   OpenQuestionItem,
   ScratchpadItem,
   SessionId,
@@ -49,9 +50,13 @@ export interface MemoryRow {
   supersedes: string | null;
   file_path: string | null;
   tags_json: string;
+  utility?: number;
+  confirmations?: number;
+  contradictions?: number;
+  trigger_json?: string | null;
 }
 
-function rowToMemoryEntry(row: MemoryRow): MemoryEntry {
+export function rowToMemoryEntry(row: MemoryRow): MemoryEntry {
   const scope = JSON.parse(row.scope_json) as MemoryScope;
   const source = JSON.parse(row.source_json) as MemorySource;
   const tags = JSON.parse(row.tags_json) as string[];
@@ -72,7 +77,38 @@ function rowToMemoryEntry(row: MemoryRow): MemoryEntry {
     supersedes: (row.supersedes as MemoryId | null) ?? null,
     embeddingKey: null,
     tags,
+    utility: row.utility ?? 0.5,
+    confirmations: row.confirmations ?? 0,
+    contradictions: row.contradictions ?? 0,
+    ...(row.trigger_json ? withTrigger(parseTrigger(row.trigger_json)) : {}),
   };
+}
+
+function parseTrigger(json: string): MemoryTrigger | undefined {
+  try {
+    const raw = JSON.parse(json) as {
+      type?: unknown;
+      command?: unknown;
+      pattern?: unknown;
+      glob?: unknown;
+    };
+    if (raw.type === 'command' && typeof raw.command === 'string') {
+      return { type: 'command', command: raw.command };
+    }
+    if (raw.type === 'error_signature' && typeof raw.pattern === 'string') {
+      return { type: 'error_signature', pattern: raw.pattern };
+    }
+    if (raw.type === 'file_glob' && typeof raw.glob === 'string') {
+      return { type: 'file_glob', glob: raw.glob };
+    }
+  } catch {
+    // 触发条件损坏时按「无触发」处理，不影响条目本身
+  }
+  return undefined;
+}
+
+function withTrigger(trigger: MemoryTrigger | undefined): { trigger?: MemoryTrigger } {
+  return trigger ? { trigger } : {};
 }
 
 export interface CreateMemoryInput {
@@ -88,6 +124,7 @@ export interface CreateMemoryInput {
   supersedes?: MemoryId | null;
   filePath?: string | null;
   tags: string[];
+  trigger?: MemoryTrigger;
 }
 
 // ─── 2. MemoryRepository ────────────────────────────────
@@ -98,11 +135,11 @@ export class MemoryRepository extends Repository {
       `INSERT INTO memory (
         id, layer, kind, content, detail, scope_json, status, confidence,
         hit_count, last_hit_at, created_at, updated_at, source_json,
-        supersedes, file_path, tags_json
+        supersedes, file_path, tags_json, trigger_json
       ) VALUES (
         $id, $layer, $kind, $content, $detail, $scope_json, $status, $confidence,
         0, NULL, $now, $now, $source_json,
-        $supersedes, $file_path, $tags_json
+        $supersedes, $file_path, $tags_json, $trigger_json
       )`,
       {
         $id: input.id,
@@ -118,6 +155,7 @@ export class MemoryRepository extends Repository {
         $supersedes: input.supersedes ?? null,
         $file_path: input.filePath ?? null,
         $tags_json: JSON.stringify(input.tags),
+        $trigger_json: input.trigger ? JSON.stringify(input.trigger) : null,
       },
     );
     const row = this.get<MemoryRow>('SELECT * FROM memory WHERE id = $id', { $id: input.id });
@@ -175,12 +213,15 @@ export class MemoryRepository extends Repository {
   }
 
   // §7.6 去重：返回同 scope + 同 kind 下的活跃条目（向量相似度判定在 kernel 层做）
+  //   scope 语义与 recall 一致：项目严格匹配 OR 用户级（无 projectKey）；
+  //   空 scope fail-closed —— 否则会把所有项目/用户的记忆拉进来做去重。
   findCandidatesForDedupe(opts: {
     kind: MemoryKind;
     scope: MemoryScope;
     statuses?: MemoryStatus[];
     limit?: number;
   }): MemoryEntry[] {
+    if (!opts.scope.projectKey && !opts.scope.userId) return [];
     const statuses = opts.statuses ?? ['active', 'candidate', 'pinned'];
     const where: string[] = ['kind = $kind'];
     const params: Record<string, unknown> = {
@@ -195,12 +236,21 @@ export class MemoryRepository extends Repository {
         params[`$status${i}`] = s;
       });
     }
-    if (opts.scope.projectKey) {
+    if (opts.scope.projectKey && opts.scope.userId) {
+      where.push(`(
+        (json_extract(scope_json,'$.projectKey') IS NOT NULL
+          AND json_extract(scope_json,'$.projectKey') = $proj)
+        OR (json_extract(scope_json,'$.projectKey') IS NULL
+          AND json_extract(scope_json,'$.userId') = $user)
+      )`);
+      params['$proj'] = opts.scope.projectKey;
+      params['$user'] = opts.scope.userId;
+    } else if (opts.scope.projectKey) {
       where.push(`json_extract(scope_json,'$.projectKey') = $proj`);
       params['$proj'] = opts.scope.projectKey;
-    }
-    if (opts.scope.userId) {
-      where.push(`json_extract(scope_json,'$.userId') = $user`);
+    } else {
+      where.push(`json_extract(scope_json,'$.projectKey') IS NULL
+        AND json_extract(scope_json,'$.userId') = $user`);
       params['$user'] = opts.scope.userId;
     }
     params['$limit'] = opts.limit ?? 200;
@@ -213,22 +263,36 @@ export class MemoryRepository extends Repository {
 
   // §7.7 recall 排序：先 status 优先级（pinned > active > candidate > archived），
   //   再 updated_at DESC
+  //
+  // P0 修复：scope 语义由「projectKey 优先、否则 userId」改为「并集」。
+  //   原 else-if 会让 project 会话看不到 userId 级的 longterm 记忆
+  //   （桌面端永远同时有 projectKey + userId），这是「记忆写了但召回不到」的主因之一。
   recallByLayer(layer: MemoryLayer, scope: MemoryScope, limit: number): MemoryEntry[] {
     // v1.84 §B（修 B2）：fail-closed —— 任何 scope 维度都没传时直接返回空。
-    //   原 else-if 链在没有 projectKey/userId 时不加 WHERE，导致整张 memory 表被全捞。
-    //   配合 memory-store.matchesRecallScope 的 fail closed（双保险），
-    //   caller 漏传 scope → recall 必返回空 → 不污染 LLM system prompt。
     if (!scope.projectKey && !scope.userId) return [];
     const params: Record<string, unknown> = {
       $layer: layer,
       $limit: limit,
     };
     const where: string[] = ['layer = $layer'];
-    if (scope.projectKey) {
+    if (scope.projectKey && scope.userId) {
+      // 项目条目严格按 projectKey 隔离；只有「无 projectKey 的用户级条目」才按 userId 命中。
+      //   这样同一个用户在不同项目里的纠正不会互相串（v1.84 §B 的隔离语义保留），
+      //   同时 userId 级的 longterm 记忆在项目会话里仍然可见。
+      where.push(`(
+        (json_extract(scope_json,'$.projectKey') IS NOT NULL
+          AND json_extract(scope_json,'$.projectKey') = $proj)
+        OR (json_extract(scope_json,'$.projectKey') IS NULL
+          AND json_extract(scope_json,'$.userId') = $user)
+      )`);
+      params['$proj'] = scope.projectKey;
+      params['$user'] = scope.userId;
+    } else if (scope.projectKey) {
       where.push(`json_extract(scope_json,'$.projectKey') = $proj`);
       params['$proj'] = scope.projectKey;
     } else if (scope.userId) {
-      where.push(`json_extract(scope_json,'$.userId') = $user`);
+      where.push(`json_extract(scope_json,'$.projectKey') IS NULL
+        AND json_extract(scope_json,'$.userId') = $user`);
       params['$user'] = scope.userId;
     }
     const rows = this.all<MemoryRow>(
@@ -238,6 +302,38 @@ export class MemoryRepository extends Repository {
          CASE status WHEN 'pinned' THEN 0 WHEN 'active' THEN 1 WHEN 'candidate' THEN 2 ELSE 3 END,
          updated_at DESC
        LIMIT $limit`,
+      params,
+    );
+    return rows.map(rowToMemoryEntry);
+  }
+
+  // P4：带触发条件的条目（触发式记忆注入。scope 语义与 recallByLayer 一致）
+  //   只注入 pinned / active：candidate 尚未被验证，不应占用触发预算。
+  listWithTriggers(scope: MemoryScope): MemoryEntry[] {
+    if (!scope.projectKey && !scope.userId) return [];
+    const params: Record<string, unknown> = {};
+    const where: string[] = ['trigger_json IS NOT NULL', `status IN ('pinned','active')`];
+    if (scope.projectKey && scope.userId) {
+      where.push(`(
+        (json_extract(scope_json,'$.projectKey') IS NOT NULL
+          AND json_extract(scope_json,'$.projectKey') = $proj)
+        OR (json_extract(scope_json,'$.projectKey') IS NULL
+          AND json_extract(scope_json,'$.userId') = $user)
+      )`);
+      params['$proj'] = scope.projectKey;
+      params['$user'] = scope.userId;
+    } else if (scope.projectKey) {
+      where.push(`json_extract(scope_json,'$.projectKey') = $proj`);
+      params['$proj'] = scope.projectKey;
+    } else {
+      where.push(`json_extract(scope_json,'$.projectKey') IS NULL
+        AND json_extract(scope_json,'$.userId') = $user`);
+      params['$user'] = scope.userId;
+    }
+    const rows = this.all<MemoryRow>(
+      `SELECT * FROM memory WHERE ${where.join(' AND ')}
+       ORDER BY utility DESC, updated_at DESC
+       LIMIT 200`,
       params,
     );
     return rows.map(rowToMemoryEntry);
@@ -358,6 +454,37 @@ export class MemoryRepository extends Repository {
       params['$tags'] = JSON.stringify(patch.tags);
     }
     this.run(`UPDATE memory SET ${sets.join(', ')} WHERE id = $id`, params);
+  }
+
+  // P3 归因写回：utility / confirmations / contradictions / confidence / status
+  //   * 不更新 updated_at：价值变化不应被当成「内容更新」（会影响 pack 排序与 recency）
+  updateUtility(
+    id: MemoryId,
+    patch: {
+      utility: number;
+      confirmations: number;
+      contradictions: number;
+      confidence: number;
+      status?: MemoryStatus;
+    },
+  ): void {
+    this.run(
+      `UPDATE memory SET
+         utility = $utility,
+         confirmations = $confirmations,
+         contradictions = $contradictions,
+         confidence = $confidence,
+         status = COALESCE($status, status)
+       WHERE id = $id`,
+      {
+        $utility: patch.utility,
+        $confirmations: patch.confirmations,
+        $contradictions: patch.contradictions,
+        $confidence: patch.confidence,
+        $status: patch.status ?? null,
+        $id: id,
+      },
+    );
   }
 
   // §7.6 守则 2：supersedes 设置

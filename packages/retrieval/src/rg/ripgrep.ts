@@ -174,6 +174,24 @@ export interface RgSearchOpts {
   cwd?: string;
   /** 以字面量而非正则匹配（rg --fixed-strings） */
   fixedStrings?: boolean;
+  /** 命中行前后附带的上下文行数（rg --context） */
+  contextLines?: number;
+  /** 检索超时（毫秒）：到期 kill 子进程并抛 E_RETRIEVAL_INTERNAL(reason=timeout) */
+  timeoutMs?: number;
+  /**
+   * 检索结束时回调统计信息（有 --stats summary 时 complete=true）。
+   * 在 generator 的 finally 中触发，consumer 提前 break 也会拿到 complete=false。
+   */
+  onStats?: (stats: RgSearchStats) => void;
+}
+
+export interface RgSearchStats {
+  /** 完整扫描时的命中行总数 */
+  matchedLines?: number;
+  /** 完整扫描时的命中文件数 */
+  matchedFiles?: number;
+  /** 是否完整扫描（false = 因 maxResults 提前终止） */
+  complete: boolean;
 }
 
 export interface RgHit {
@@ -182,13 +200,19 @@ export interface RgHit {
   /** 1 基字符列号（已由 rg 的 UTF-8 字节偏移换算，中文行不会错位） */
   column: number;
   text: string;
+  /** true = 上下文行（rg --context 产出的 context 消息，非命中行） */
+  isContext?: boolean;
 }
 
 export function buildRgSearchArgs(opts: RgSearchOpts): string[] {
-  const args = ['--json', '--no-config'];
+  // --stats：让 rg 在 summary 消息里给出真实命中总数（matched_lines / matched_files）
+  const args = ['--json', '--no-config', '--stats'];
   // 注意：rg 没有 --case-insensitive 长选项（会被拒绝并退出码 2），正确写法是 -i/--ignore-case
   if (opts.caseInsensitive === true) args.push('--ignore-case');
   if (opts.fixedStrings === true) args.push('--fixed-strings');
+  if (opts.contextLines !== undefined && opts.contextLines > 0) {
+    args.push('--context', String(Math.min(opts.contextLines, 20)));
+  }
   for (const g of opts.glob ?? []) args.push('--glob', g);
   // `--` 之后才是 pattern 与路径，避免以 '-' 开头的 pattern 被当成开关
   args.push('--', opts.pattern, ...(opts.paths.length > 0 ? opts.paths : ['.']));
@@ -247,21 +271,44 @@ function tryParseJsonObject(line: string): Record<string, unknown> | null {
   }
 }
 
-/** 解析单行 --json 消息：只有 type='match' 产出命中，begin/end/summary 返回空数组 */
-export function parseRgJsonLine(line: string): RgHit[] {
+/** 解析单行 --json 消息：match / context 产出命中，summary 产出统计，其余返回空 */
+export function parseRgJsonMessage(line: string): { hits: RgHit[]; summary?: RgSearchStats } {
   const message = tryParseJsonObject(line);
-  if (message === null || message['type'] !== 'match') return [];
+  if (message === null) return { hits: [] };
+  const kind = message['type'];
+  if (kind === 'summary') {
+    const data = message['data'];
+    const stats = isRecord(data) ? data['stats'] : undefined;
+    if (!isRecord(stats)) return { hits: [], summary: { complete: true } };
+    const matchedLines = stats['matched_lines'];
+    const matchedFiles = stats['matched_files'];
+    return {
+      hits: [],
+      summary: {
+        complete: true,
+        ...(typeof matchedLines === 'number' ? { matchedLines } : {}),
+        ...(typeof matchedFiles === 'number' ? { matchedFiles } : {}),
+      },
+    };
+  }
+  if (kind !== 'match' && kind !== 'context') return { hits: [] };
   const data = message['data'];
-  if (!isRecord(data)) return [];
+  if (!isRecord(data)) return { hits: [] };
   const lineText = decodeRgTextField(data['lines']);
-  return [
-    {
-      file: decodeRgTextField(data['path']),
-      line: toNumber(data['line_number'], 0),
-      column: firstSubmatchColumn(lineText, data['submatches']),
-      text: stripLineTerminator(lineText),
-    },
-  ];
+  const hit: RgHit = {
+    file: decodeRgTextField(data['path']),
+    line: toNumber(data['line_number'], 0),
+    column: firstSubmatchColumn(lineText, data['submatches']),
+    text: stripLineTerminator(lineText),
+  };
+  // context 消息是 --context 带出的上下文行，不是命中行
+  if (kind === 'context') hit.isContext = true;
+  return { hits: [hit] };
+}
+
+/** 单行解析的薄包装（保持既有调用方语义：只取命中） */
+export function parseRgJsonLine(line: string): RgHit[] {
+  return parseRgJsonMessage(line).hits;
 }
 
 export function splitCompleteLines(buffer: string): { lines: string[]; rest: string } {
@@ -283,18 +330,27 @@ function chunksOf(stream: Readable): AsyncIterable<Buffer | string> {
 /**
  * 按 UTF-8 增量解码 stdout 并逐条产出命中。
  * StringDecoder 保证多字节字符跨 chunk 切分时不会变成 U+FFFD。
+ * onSummary 收到 rg --stats 的 summary 统计（仅完整扫描时出现）。
  */
-export async function* parseRgJsonStream(stdout: Readable): AsyncGenerator<RgHit, void, unknown> {
+export async function* parseRgJsonStream(
+  stdout: Readable,
+  onSummary?: (stats: RgSearchStats) => void,
+): AsyncGenerator<RgHit, void, unknown> {
   const decoder = new StringDecoder('utf8');
   let pending = '';
+  const parse = (line: string): RgHit[] => {
+    const parsed = parseRgJsonMessage(line);
+    if (parsed.summary !== undefined) onSummary?.(parsed.summary);
+    return parsed.hits;
+  };
   for await (const chunk of chunksOf(stdout)) {
     pending += typeof chunk === 'string' ? chunk : decoder.write(chunk);
     const split = splitCompleteLines(pending);
     pending = split.rest;
-    for (const line of split.lines) yield* parseRgJsonLine(line);
+    for (const line of split.lines) yield* parse(line);
   }
   pending += decoder.end();
-  yield* parseRgJsonLine(pending);
+  yield* parse(pending);
 }
 
 const MAX_CAPTURED_BYTES = 64 * 1024;
@@ -441,6 +497,17 @@ function assertRgCompleted(binaryPath: string, outcome: RgChildOutcome, stderr: 
   });
 }
 
+function rgTimeoutError(
+  binaryPath: string,
+  timeoutMs: number,
+): InstanceType<typeof RetrievalInternalError> {
+  return new RetrievalInternalError({
+    message: `ripgrep timed out after ${timeoutMs}ms`,
+    userMessage: `词法检索超时（${timeoutMs}ms）：请缩小 path / pattern 或提高 timeoutMs`,
+    details: { binaryPath, reason: 'timeout', timeoutMs },
+  });
+}
+
 export class RipgrepAdapter implements RgAdapter {
   private readonly opts: RgAdapterOptions;
   private readonly spawnImpl: RgSpawn;
@@ -509,20 +576,42 @@ export class RipgrepAdapter implements RgAdapter {
     }
     const closed = trackChildClose(child);
     const stderrText = collectCappedSafely(child.stderr, MAX_CAPTURED_BYTES);
+    // 超时兜底：rg 在超大仓 / 病态正则下可能长时间不产出，必须能主动终止
+    const timeoutMs = opts.timeoutMs;
+    let timedOut = false;
+    const timer =
+      timeoutMs !== undefined && timeoutMs > 0
+        ? setTimeout(() => {
+            timedOut = true;
+            child.kill();
+          }, timeoutMs)
+        : null;
+    // 回调里赋值，TS 不跨闭包窄化 → 用 holder 承接 summary 统计
+    const holder: { stats: RgSearchStats | null } = { stats: null };
     try {
       const limit = opts.maxResults;
-      let yielded = 0;
-      for await (const hit of parseRgJsonStream(stdout)) {
+      let matches = 0;
+      for await (const hit of parseRgJsonStream(stdout, (s) => {
+        holder.stats = s;
+      })) {
         yield hit;
-        yielded += 1;
-        if (limit !== undefined && yielded >= limit) {
+        // 上下文行不占 maxResults 配额（只有真正命中才计数）
+        if (hit.isContext === true) continue;
+        matches += 1;
+        if (limit !== undefined && matches >= limit) {
           child.kill(); // 命中上限即刻终止子进程，不做无谓的全量扫描
           return;
         }
       }
+      // 正常走完先停表，避免「刚好在超时点完成」被误判为超时
+      if (timer !== null) clearTimeout(timer);
+      if (timedOut) throw rgTimeoutError(binaryPath, timeoutMs ?? 0);
       assertRgCompleted(binaryPath, await closed, await stderrText);
     } finally {
+      if (timer !== null) clearTimeout(timer);
       if (!child.killed) child.kill();
+      // summary 只在完整扫描时出现；提前 kill / 消费方 break 均标记 complete=false
+      opts.onStats?.(holder.stats ?? { complete: false });
     }
   }
 }

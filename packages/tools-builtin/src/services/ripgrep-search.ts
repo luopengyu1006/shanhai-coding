@@ -11,7 +11,9 @@
 import type {
   RipgrepSearchHit,
   RipgrepSearchOptions,
+  RipgrepSearchResult,
   RipgrepSearchService,
+  RipgrepSearchStats,
 } from '@shanhai/contracts';
 import {
   RetrievalInternalError,
@@ -60,15 +62,25 @@ export class RipgrepSearchAdapter implements RipgrepSearchService {
     this.propagateErrors = opts.propagateErrors === true;
   }
 
-  async search(opts: RipgrepSearchOptions): Promise<RipgrepSearchHit[]> {
+  async search(opts: RipgrepSearchOptions): Promise<RipgrepSearchResult> {
+    const offset = Math.max(0, opts.offset ?? 0);
+    const limit = opts.maxResults;
+    // summary 统计在 generator finally 里回调，用 holder 承接
+    const holder: { stats: RipgrepSearchStats | undefined } = { stats: undefined };
     const rgOpts: RgSearchOpts = {
       pattern: opts.pattern,
       paths: opts.paths,
       ...(opts.glob !== undefined ? { glob: opts.glob } : {}),
       ...(opts.caseInsensitive === true ? { caseInsensitive: true } : {}),
-      ...(opts.maxResults !== undefined ? { maxResults: opts.maxResults } : {}),
+      // 多取 1 条用于判定 hasMore（offset 不消耗 maxResults）
+      ...(limit !== undefined ? { maxResults: offset + limit + 1 } : {}),
       cwd: opts.cwd ?? this.defaultCwd,
       ...(opts.fixedStrings === true ? { fixedStrings: true } : {}),
+      ...(opts.contextLines !== undefined ? { contextLines: opts.contextLines } : {}),
+      ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
+      onStats: (s) => {
+        holder.stats = s;
+      },
     };
     let iter: AsyncIterable<RgHit>;
     try {
@@ -78,23 +90,48 @@ export class RipgrepSearchAdapter implements RipgrepSearchService {
       // 默认吞为「无结果」，让 grepTool 与"无命中"语义对齐；
       // 调用方需要区分「无命中」与「rg 不可用」时显式 propagateErrors=true。
       if (this.propagateErrors) throw e;
-      return [];
+      return { hits: [], hasMore: false };
     }
-    const out: RipgrepSearchHit[] = [];
+
+    const hits: RipgrepSearchHit[] = [];
+    let skipped = 0;
+    let returned = 0;
+    let overflow = false;
     try {
       for await (const hit of iter) {
-        out.push({ file: hit.file, line: hit.line, column: hit.column, text: hit.text });
-        if (opts.maxResults !== undefined && out.length >= opts.maxResults) break;
+        if (hit.isContext === true) {
+          // offset 之前命中的上下文一并丢弃；落到当前页后保留上下文行
+          if (skipped >= offset) hits.push({ ...hit });
+          continue;
+        }
+        if (skipped < offset) {
+          skipped += 1;
+          continue;
+        }
+        if (limit !== undefined && returned >= limit) {
+          overflow = true;
+          break;
+        }
+        hits.push({ ...hit });
+        returned += 1;
       }
     } catch (e) {
       if (this.propagateErrors) throw e;
       // 流式消费中途失败（典型为退出码 ≥2）——已收集的部分保留，
       //   但为符合 grepTool「无命中 = 空数组」语义，整段丢弃。
-      //   调用方用 propagateErrors=true 时直接走 catch 分支。
-      void e;
-      return [];
+      return { hits: [], hasMore: false };
     }
-    return out;
+
+    const stats = holder.stats;
+    let hasMore = overflow;
+    if (!hasMore && stats?.complete === true && stats.matchedLines !== undefined) {
+      hasMore = offset + returned < stats.matchedLines;
+    }
+    return {
+      hits,
+      ...(stats !== undefined ? { stats } : {}),
+      hasMore,
+    };
   }
 }
 
@@ -134,19 +171,52 @@ export class InMemoryRipgrepSearchService implements RipgrepSearchService {
     this.allHits = hits;
   }
 
-  async search(opts: RipgrepSearchOptions): Promise<RipgrepSearchHit[]> {
-    const out: RipgrepSearchHit[] = [];
+  async search(opts: RipgrepSearchOptions): Promise<RipgrepSearchResult> {
+    const offset = Math.max(0, opts.offset ?? 0);
+    const limit = opts.maxResults;
+    const matched: RipgrepSearchHit[] = [];
     for (const hit of this.allHits) {
       if (!opts.paths.some((p) => hit.file.startsWith(p))) continue;
-      if (!matchesPattern(hit.text, opts.pattern, opts.caseInsensitive === true)) continue;
-      out.push(hit);
-      if (opts.maxResults !== undefined && out.length >= opts.maxResults) break;
+      if (
+        hit.isContext !== true &&
+        !matchesPattern(
+          hit.text,
+          opts.pattern,
+          opts.caseInsensitive === true,
+          opts.fixedStrings === true,
+        )
+      ) {
+        continue;
+      }
+      matched.push(hit);
     }
-    return out;
+    const page =
+      limit !== undefined ? matched.slice(offset, offset + limit) : matched.slice(offset);
+    const totalMatches = matched.filter((h) => h.isContext !== true);
+    const stats: RipgrepSearchStats = {
+      complete: true,
+      matchedLines: totalMatches.length,
+      matchedFiles: new Set(totalMatches.map((h) => h.file)).size,
+    };
+    return {
+      hits: page.map((h) => ({ ...h })),
+      stats,
+      hasMore: offset + page.filter((h) => h.isContext !== true).length < totalMatches.length,
+    };
   }
 }
 
-function matchesPattern(text: string, pattern: string, caseInsensitive: boolean): boolean {
+function matchesPattern(
+  text: string,
+  pattern: string,
+  caseInsensitive: boolean,
+  fixedStrings: boolean,
+): boolean {
+  if (fixedStrings) {
+    return caseInsensitive
+      ? text.toLowerCase().includes(pattern.toLowerCase())
+      : text.includes(pattern);
+  }
   try {
     const re = new RegExp(pattern, caseInsensitive ? 'i' : '');
     return re.test(text);

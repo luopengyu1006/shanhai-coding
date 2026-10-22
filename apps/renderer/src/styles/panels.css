@@ -2718,6 +2718,73 @@
   cursor: not-allowed;
 }
 
+/* ─── P4：记忆编辑 / 待确认 / Pack 预览 ─────────────────────────── */
+.memory-edit {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 6px;
+}
+.memory-edit textarea {
+  width: 100%;
+  resize: vertical;
+  font: inherit;
+  padding: 6px 8px;
+  border: 1px solid var(--zh-line);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--zh-ink);
+}
+.memory-edit-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.memory-review-queue h4 {
+  margin: 10px 0 4px;
+  font-size: 13px;
+  color: var(--zh-ink);
+}
+.memory-review-queue ul,
+.memory-pack-versions {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.memory-review-queue li,
+.memory-pack-versions li {
+  border: 1px solid var(--zh-line);
+  border-radius: 6px;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.memory-pack-versions li {
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+}
+.memory-agents-proposal pre,
+.memory-pack-preview pre {
+  max-height: 260px;
+  overflow: auto;
+  padding: 8px;
+  border: 1px solid var(--zh-line);
+  border-radius: 6px;
+  background: var(--zh-surface, transparent);
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-size: 12px;
+}
+.memory-why {
+  white-space: pre-wrap;
+}
+
 .checkpoint-empty {
   margin: 0;
   font-size: 11px;

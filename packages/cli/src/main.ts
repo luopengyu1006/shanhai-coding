@@ -27,9 +27,16 @@ import {
   run,
   setInterruptRequested,
 } from './index.ts';
+import { shouldKeepProcessAlive, shutdownDaemon } from './daemon-lifecycle.ts';
 
 let sigintCount = 0;
 process.on('SIGINT', () => {
+  // daemon 命令：首次 Ctrl+C 优雅关闭服务器（Unix socket / 命名管道）
+  if (shouldKeepProcessAlive()) {
+    process.stderr.write('\nshanhai: shutting down memory daemon...\n');
+    void shutdownDaemon().finally(() => process.exit(0));
+    return;
+  }
   sigintCount += 1;
   const inFlight = getCurrentInFlightAbort();
   if (sigintCount === 1 && inFlight !== null) {
@@ -55,4 +62,11 @@ try {
 
 // 清零标记（防止多次 run() 调用之间 SIGINT 状态泄漏）
 clearInterruptRequested();
-process.exit(code);
+// daemon 常驻：server 自己保持事件循环；退出由 SIGINT / SIGTERM 触发优雅关闭。
+if (shouldKeepProcessAlive()) {
+  process.on('SIGTERM', () => {
+    void shutdownDaemon().finally(() => process.exit(0));
+  });
+} else {
+  process.exit(code);
+}

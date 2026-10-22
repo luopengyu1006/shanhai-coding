@@ -2,7 +2,14 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ToolExecutionContext, ToolServices } from '@shanhai/contracts';
-import { asRunId, asSessionId, asToolCallId, runTool } from '@shanhai/contracts';
+import {
+  asRunId,
+  asSessionId,
+  asToolCallId,
+  RetrievalInternalError,
+  RgNotFoundError,
+  runTool,
+} from '@shanhai/contracts';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   artifactListTool,
@@ -217,7 +224,7 @@ describe('M1 core tools', () => {
     const svc = {
       async search(opts: { pattern: string; caseInsensitive?: boolean; maxResults?: number }) {
         receivedOpts = opts;
-        return [{ file: aTs, line: 1, column: 1, text: 'FOO' }];
+        return { hits: [{ file: aTs, line: 1, column: 1, text: 'FOO' }], hasMore: false };
       },
     };
     const { ctx } = makeCtx(dir);
@@ -230,6 +237,112 @@ describe('M1 core tools', () => {
     expect(captured.pattern).toBe('foo');
     // maxResults 缺省 = 50（grepTool 内部 fallback）
     expect(captured.maxResults).toBe(50);
+  });
+
+  it('grep forwards fixedStrings / contextLines / offset / glob array / timeout', async () => {
+    let captured: Record<string, unknown> | null = null;
+    const svc = {
+      async search(opts: Record<string, unknown>) {
+        captured = opts;
+        return { hits: [], hasMore: false };
+      },
+    };
+    const { ctx } = makeCtx(dir);
+    (ctx as { services: { retrieval?: unknown } }).services.retrieval = svc;
+    const r = await runTool(
+      grepTool,
+      {
+        pattern: 'a.b',
+        path: dir,
+        glob: ['*.ts', '!*.test.ts'],
+        fixedStrings: true,
+        contextLines: 2,
+        offset: 3,
+        maxResults: 10,
+      },
+      ctx,
+    );
+    expect(r.ok).toBe(true);
+    expect(captured).toMatchObject({
+      pattern: 'a.b',
+      glob: ['*.ts', '!*.test.ts'],
+      fixedStrings: true,
+      contextLines: 2,
+      offset: 3,
+      maxResults: 10,
+      timeoutMs: 30_000,
+    });
+  });
+
+  it('grep maps missing ripgrep to service_unavailable (不静默返回 0 命中)', async () => {
+    const svc = {
+      async search() {
+        throw new RgNotFoundError({
+          message: 'ripgrep not found',
+          userMessage: '未找到 ripgrep：请安装 rg',
+          details: { envVar: 'SHANHAI_RG_PATH' },
+        });
+      },
+    };
+    const { ctx } = makeCtx(dir);
+    (ctx as { services: { retrieval?: unknown } }).services.retrieval = svc;
+    const r = await runTool(grepTool, { pattern: 'foo', path: dir }, ctx);
+    expect(r.ok).toBe(false);
+    if (!r.ok) {
+      const error = r.error as unknown as {
+        code: string;
+        details?: { toolError?: { toolErrorCode?: string; retryable?: boolean } };
+      };
+      expect(error.code).toBe('E_TOOL_NOT_FOUND');
+      expect(error.details?.toolError?.toolErrorCode).toBe('service_unavailable');
+      expect(error.details?.toolError?.retryable).toBe(false);
+    }
+  });
+
+  it('grep maps timeout to retryable timeout toolError', async () => {
+    const svc = {
+      async search() {
+        throw new RetrievalInternalError({
+          message: 'ripgrep timed out after 30000ms',
+          details: { reason: 'timeout', timeoutMs: 30_000 },
+        });
+      },
+    };
+    const { ctx } = makeCtx(dir);
+    (ctx as { services: { retrieval?: unknown } }).services.retrieval = svc;
+    const r = await runTool(grepTool, { pattern: 'foo', path: dir }, ctx);
+    expect(r.ok).toBe(false);
+    if (!r.ok) {
+      const error = r.error as unknown as {
+        code: string;
+        details?: { toolError?: { toolErrorCode?: string; retryable?: boolean } };
+      };
+      expect(error.code).toBe('E_TOOL_TIMEOUT');
+      expect(error.details?.toolError?.toolErrorCode).toBe('timeout');
+      expect(error.details?.toolError?.retryable).toBe(true);
+    }
+  });
+
+  it('grep maps invalid regex (rg exit 2) to invalid_input with fixedStrings hint', async () => {
+    const svc = {
+      async search() {
+        throw new RetrievalInternalError({
+          message: 'ripgrep exited with code 2',
+          details: { exitCode: 2, stderr: 'regex parse error: unclosed group' },
+        });
+      },
+    };
+    const { ctx } = makeCtx(dir);
+    (ctx as { services: { retrieval?: unknown } }).services.retrieval = svc;
+    const r = await runTool(grepTool, { pattern: '(bad', path: dir }, ctx);
+    expect(r.ok).toBe(false);
+    if (!r.ok) {
+      const error = r.error as unknown as {
+        details?: { toolError?: { toolErrorCode?: string; nextAction?: string } };
+      };
+      expect(error.details?.toolError?.toolErrorCode).toBe('invalid_input');
+      expect(error.details?.toolError?.nextAction).toMatch(/fixedStrings/);
+    }
   });
 
   it('file_info returns size and encoding', async () => {
@@ -503,8 +616,11 @@ describe('M1 core tools', () => {
     expect(r.ok).toBe(true);
     if (r.ok) {
       expect(r.value.hits.length).toBe(10);
+      expect(r.value.hasMore).toBe(true);
+      // --stats 场景下 totalMatches 是真实总数；测试替身直接给出全量
+      expect(r.value.totalMatches).toBe(100);
       expect(r.value.meta.truncated).toBe(true);
-      expect(r.value.meta.nextAction).toMatch(/maxResults/);
+      expect(r.value.meta.nextAction).toMatch(/offset/i);
     }
   });
 

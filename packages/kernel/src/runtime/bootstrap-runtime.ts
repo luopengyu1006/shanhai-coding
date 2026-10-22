@@ -67,6 +67,7 @@ import {
   EmbeddingConsentMissingError,
   newToolCallId,
 } from '@shanhai/contracts';
+import { deriveProjectKeyId } from '@shanhai/contracts/utils/project-key';
 import { createSnapshotSelector, Guard, type SnapshotSelector } from '@shanhai/guard';
 import {
   EmbeddingDownloader,
@@ -88,7 +89,10 @@ import {
   EventStore,
   externalizationDecision,
   HumanInputPendingRepository,
+  MemoryGovernanceRepository,
+  MemoryPackRepository,
   MemoryRepository,
+  MemorySearchRepository,
   openDb,
   PromptTranscriptRepository,
   runMigrations,
@@ -124,6 +128,10 @@ import {
   GlobalCostCap,
   InMemoryHumanInputResumeStore,
   type SnapshotPort as KernelSnapshotPort,
+  MemoryConsolidationService,
+  type MemoryEmbeddingPort,
+  MemoryPackService,
+  type MemoryPackSnapshot,
   type MemoryService,
   MemoryStore,
   makeNoopSnapshot,
@@ -139,7 +147,6 @@ import {
   TurnCheckpointService,
   WorkingMemoryService,
 } from '../index.ts';
-import { renderMemoryBlock } from '../memory/memory-injector.ts';
 import { renderWorkingMemoryForInjection } from '../memory/working-memory-injector.ts';
 import { LoopGuard } from '../orchestrator/loop-guard.ts';
 import { StageDetector } from '../orchestrator/stage-detector.ts';
@@ -189,6 +196,18 @@ export interface RuntimeHandle {
   taskScheduler: TaskScheduler;
   // M3-12.2：完整 MemoryService
   memoryService: MemoryService;
+  /**
+   * P2：手动刷新稳定记忆包（设置面板「整理记忆」入口）。
+   *   - 忽略 delta 门槛，立即编译
+   *   - 内容与当前 published 完全一致时 no-op（不 bump version、不改 cache 前缀）
+   *   - 注入关闭时仍可手动调用；是否注入由 memoryInjectionEnabled 控制
+   */
+  refreshMemoryPack: () => MemoryPackSnapshot | null;
+  // P4：Pack 预览 / 版本列表 / 回滚（设置面板）
+  memoryPackService: MemoryPackService;
+  // P4：待确认队列 + 固化（设置面板 / CLI）
+  memoryGovernanceRepo: MemoryGovernanceRepository;
+  memoryConsolidation: MemoryConsolidationService;
   // M3-04 + M5-04 §19 验收：vector 索引存储 + 重建 hook（restore 后清理索引）
   vectorIndexRepo: VectorIndexRepository;
   /**
@@ -487,10 +506,26 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
 
   // M3-12.2：完整装配 MemoryService（MemoryStore + MarkdownWriter + WorkingMemoryService）
   //   拆出 helper 以让主函数 cognitive complexity ≤ 15
-  const { memoryService, memoryServiceHandle, workingMemoryHandle } = buildMemoryHandles(
-    db,
-    opts.dataDir,
-  );
+  //
+  // P1：embedding 后端在 buildSearchChannels（下方 await）才就绪；这里用 getter 延迟注入，
+  //   recall 发生在 run 期间，那时端口已赋值。未就绪时 hybrid recall 自动只用 FTS + 先验。
+  let memoryEmbeddingPort: MemoryEmbeddingPort | null = null;
+  const {
+    memoryService,
+    memoryServiceHandle,
+    workingMemoryHandle,
+    memorySearchRepo,
+    memoryGovernanceRepo,
+    memoryConsolidation,
+  } = buildMemoryHandles(db, opts.dataDir, () => memoryEmbeddingPort);
+
+  // P2：Stable Memory Pack —— 编译 / epoch 发布 / run 内冻结由 buildAssembleContext 负责，
+  //   本服务只做「编译 + 发布决策 + 持久化」。
+  const memoryPackService = new MemoryPackService({
+    repo: new MemoryPackRepository(db),
+    search: memorySearchRepo,
+    ...(opts.now ? { now: opts.now } : {}),
+  });
 
   // A-3 / ADR-0024：把 @shanhai/kernel 的 WorkingMemoryService 包成 contracts 同步接口
   //   WorkingMemoryServiceHandle。工具层只消费 contracts 接口（todo_writeTool /
@@ -531,6 +566,43 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
   //   embeddingDownloader → EmbeddingDownloader.downloadModel() → 拉完再重试构造 OnnxLocal。
   const { retrievalService, semanticService, embeddingBackend, vectorBackend, channelStatus } =
     await buildSearchChannels(workspaceRoot, db, opts);
+
+  // P1：把 embeddingBackend 包成 MemoryEmbeddingPort（记忆侧 passage / query 前缀由
+  //   backend 内部按 purpose 处理，这里只做「失败返回 null」的降级）。
+  memoryEmbeddingPort = {
+    get model() {
+      return embeddingBackend.spec.id;
+    },
+    get dimensions() {
+      return embeddingBackend.dimensions;
+    },
+    async embed(text, purpose) {
+      try {
+        const [vec] = await embeddingBackend.embed({
+          inputs: [text],
+          model: embeddingBackend.spec.id,
+          purpose,
+        });
+        return vec ?? null;
+      } catch {
+        return null;
+      }
+    },
+  };
+
+  // P1：启动对账 + 后台补向量（不阻塞 boot；失败静默）
+  try {
+    memorySearchRepo.ensureFtsIndexed();
+  } catch {
+    // 索引可重建
+  }
+  // 曝光/归因日志只保留最近 30 天（每次启动清一批，避免无限增长）
+  try {
+    memoryService.pruneTelemetry();
+  } catch {
+    // 清理失败不影响启动
+  }
+  void memoryService.backfillVectors(200).catch(() => undefined);
 
   // codeintel_symbols / definition / impact 的符号索引服务。
   //   之前这里恒为 undefined，工具永远返回 "symbol indexer not provided"。
@@ -640,6 +712,36 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
         new Date().toISOString() as import('@shanhai/contracts').IsoTimestamp,
       );
 
+  // P4：自动固化触发器（每 20 个成功 run，或 candidate 超过 200 条）
+  //   * 与 Pack epoch 解耦：固化只改记忆库，下一次 Pack epoch 才会反映到前缀
+  //   * 串行执行，避免两次 run 同时固化产生竞争
+  const consolidationScopeKey = opts.projectKey ?? deriveProjectKeyId(workspaceRoot);
+  const consolidationScope = {
+    projectKey: consolidationScopeKey,
+    userId: opts.userId ?? 'local',
+  };
+  let runsSinceConsolidation = 0;
+  let consolidationRunning = false;
+  const maybeAutoConsolidate = (): void => {
+    runsSinceConsolidation += 1;
+    if (consolidationRunning) return;
+    let candidateCount = 0;
+    try {
+      candidateCount = memoryService.list({ status: ['candidate'], limit: 201 }).length;
+    } catch {
+      // 读失败不触发自动固化
+    }
+    if (runsSinceConsolidation < 20 && candidateCount <= 200) return;
+    runsSinceConsolidation = 0;
+    consolidationRunning = true;
+    void memoryConsolidation
+      .consolidate({ scopeKey: consolidationScopeKey, scope: consolidationScope })
+      .catch(() => undefined)
+      .finally(() => {
+        consolidationRunning = false;
+      });
+  };
+
   const orchestrator = new Orchestrator({
     eventStore,
     // OrchestratorDeps.tools 契约是 ReadonlyMap<name, Tool>；
@@ -733,7 +835,9 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
     tracer,
     // M3-12.2：完整 MemoryService（带 MarkdownWriter / WorkingMemoryService）
     //   拆出 buildMemoryReflectAdapter helper（含 memoryService 引用）
-    memory: buildMemoryReflectAdapter(memoryService),
+    memory: buildMemoryReflectAdapter(memoryService, {
+      onRunSuccess: maybeAutoConsolidate,
+    }),
     // §19 M5-?：tool-recovery —— failure 时自动跑 read_file 等补救工具
     recovery: 'auto',
     // §19 M5-?：tool-call logger —— 失败时落 <dataDir>/tool-calls.log
@@ -793,6 +897,7 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
       sessionRepo,
       toolRegistry,
       memoryService,
+      memoryPackService,
       workspaceRoot,
       stageDetector,
       loopGuard,
@@ -950,7 +1055,20 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
     // P0-2 / ADR-0032：RuntimeHandle.memoryService 是 kernel MemoryService 类型
     //   （reflect / list 直接走 kernel.MemoryService 方法；同型兼容）。
     memoryService,
-    // §19 M5-04：vector index 装配（§3.2 DI 通过 sqlite 间接访问）
+    // P2：手动刷新稳定记忆包（设置面板 / CLI 可调用）
+    refreshMemoryPack: () => {
+      const scopeKey = opts.projectKey ?? deriveProjectKeyId(workspaceRoot);
+      return memoryPackService.refresh({
+        scopeKey,
+        scope: { projectKey: scopeKey, userId: opts.userId ?? 'local' },
+        sessionId: 'manual',
+        runId: `manual:${Date.now()}`,
+      });
+    },
+    // P4：Pack 预览 / 版本列表 / 回滚 + 固化 / 待确认队列
+    memoryPackService,
+    memoryGovernanceRepo,
+    memoryConsolidation,
     vectorIndexRepo,
     onCheckpointRestore,
     // §19 M5-22：全量索引重建 hook（IndexBuilder + embedding + scanner 三件套闭环）
@@ -1113,7 +1231,12 @@ async function buildSearchChannels(
   vectorBackend: VectorBackend;
   channelStatus: ChannelStatus;
 }> {
-  const retrievalService = createRipgrepSearchService({ defaultCwd: workspaceRoot });
+  // propagateErrors=true：rg 缺失 / 版本不兼容 / 非法正则必须显式冒泡，
+  //   由 grepTool 映射成 service_unavailable / invalid_input；否则会静默返回「0 命中」。
+  const retrievalService = createRipgrepSearchService({
+    defaultCwd: workspaceRoot,
+    propagateErrors: true,
+  });
   const embeddingSpec: EmbeddingModelSpec = opts.embeddingSpec ?? DEFAULT_LOCAL_EMBEDDING_SPEC;
   const projectKey = opts.projectKey ?? 'default';
   // §19 M3-01 / ADR-0056 + P1-B：channel 状态收集（embeddingKind / vectorKind / degraded / reason）
@@ -1405,24 +1528,69 @@ async function selectSnapshotPort(
 function buildMemoryHandles(
   db: DbHandle,
   dataDir: string,
+  getEmbedding: () => MemoryEmbeddingPort | null,
 ): {
   memoryService: MemoryService;
   memoryServiceHandle: MemoryServiceHandle;
   workingMemoryHandle: WorkingMemoryServiceHandle;
   workingRepo: WorkingMemoryRepository;
+  memorySearchRepo: MemorySearchRepository;
+  memoryGovernanceRepo: MemoryGovernanceRepository;
+  memoryConsolidation: MemoryConsolidationService;
 } {
   const memoryRepo = new MemoryRepository(db);
+  // P0/P1：FTS5 倒排 + 向量 BLOB + 曝光日志
+  const memorySearchRepo = new MemorySearchRepository(db);
   const workingRepo = new WorkingMemoryRepository(db);
   const memoryFs = new NodeFileSystem();
   const memoryRoot = `${dataDir}/memory`;
   const memoryWriter = new DefaultMarkdownWriter(memoryFs);
-  const memoryStore = new MemoryStore(memoryRepo, memoryWriter, { root: memoryRoot });
+  const memoryStore = new MemoryStore(memoryRepo, memoryWriter, {
+    root: memoryRoot,
+    fts: memorySearchRepo,
+  });
   const workingMemory = new WorkingMemoryService(workingRepo);
+  // embedding 延迟注入：bootstrap 期间为 null，run 期间已就绪。
+  //   query 向量按文本缓存（同一次 assemble 会因工具续轮被调用多次；同一 query 不重复编码）。
+  const queryVecCache = new Map<string, number[] | null>();
+  const embeddingProxy: MemoryEmbeddingPort = {
+    get model() {
+      return getEmbedding()?.model ?? 'none';
+    },
+    get dimensions() {
+      return getEmbedding()?.dimensions ?? 0;
+    },
+    async embed(text, purpose) {
+      const port = getEmbedding();
+      if (!port) return null;
+      if (purpose !== 'query') return port.embed(text, purpose);
+      if (queryVecCache.has(text)) return queryVecCache.get(text) ?? null;
+      const vec = await port.embed(text, purpose);
+      queryVecCache.set(text, vec);
+      if (queryVecCache.size > 200) {
+        const first = queryVecCache.keys().next();
+        if (!first.done) queryVecCache.delete(first.value);
+      }
+      return vec;
+    },
+  };
+  const memoryGovernanceRepo = new MemoryGovernanceRepository(db);
+  const memoryConsolidation = new MemoryConsolidationService({
+    store: memoryStore,
+    repo: memoryRepo,
+    search: memorySearchRepo,
+    governance: memoryGovernanceRepo,
+    embedding: embeddingProxy,
+  });
   const memoryService: MemoryService = createMemoryService({
     store: memoryStore,
     repo: memoryRepo,
     working: workingMemory,
     policy: createDefaultMemoryPolicy(),
+    search: memorySearchRepo,
+    embedding: embeddingProxy,
+    governance: memoryGovernanceRepo,
+    consolidation: memoryConsolidation,
   });
   const memoryServiceHandle = buildMemoryServiceHandle(memoryService);
   const workingMemoryHandle: WorkingMemoryServiceHandle = {
@@ -1462,7 +1630,15 @@ function buildMemoryHandles(
       });
     },
   };
-  return { memoryService, memoryServiceHandle, workingMemoryHandle, workingRepo };
+  return {
+    memoryService,
+    memoryServiceHandle,
+    workingMemoryHandle,
+    workingRepo,
+    memorySearchRepo,
+    memoryGovernanceRepo,
+    memoryConsolidation,
+  };
 }
 
 // §19 M5-04 + M3-04 / M5-22 wiring：vector index 装配层
@@ -1543,11 +1719,12 @@ function buildMemoryServiceHandle(memoryService: MemoryService): MemoryServiceHa
       return memoryService.getById(id);
     },
     async update(id, patch) {
-      const r = await memoryService.update(id, patch);
+      // 模型工具编辑不产生 user_edit 信号（避免自激）
+      const r = await memoryService.update(id, patch, { emitEditSignal: false });
       return r.ok ? { ok: true, value: r.value } : { ok: false, error: r.error };
     },
     async remove(id) {
-      const r = await memoryService.remove(id);
+      const r = await memoryService.remove(id, { emitDeleteSignal: false });
       return r.ok ? { ok: true, value: true } : { ok: false, error: r.error };
     },
     async promote(id) {
@@ -1566,15 +1743,36 @@ function buildMemoryServiceHandle(memoryService: MemoryService): MemoryServiceHa
       const r = await memoryService.pin(id);
       return r.ok ? { ok: true, value: r.value } : { ok: false, error: r.error };
     },
+    // P3：显式反馈 / 为什么注入
+    feedback(input, sessionId) {
+      return memoryService.feedback(input, sessionId);
+    },
+    why(id) {
+      return memoryService.why(id);
+    },
   };
 }
 
 // P0-2 / ADR-0032：OrchestratorDeps.memory 最小面（reflect + list）
 //   从 kernel MemoryService 暴露给 Orchestrator；kernel.MemoryService.list 接受
 //   MemoryFilter（强类型），contracts 最小面不再含 status filter 强类型，cast。
-function buildMemoryReflectAdapter(memoryService: MemoryService): {
+function buildMemoryReflectAdapter(
+  memoryService: MemoryService,
+  opts: { onRunSuccess?: () => void } = {},
+): {
   reflect(ctx: ReflectContext): Promise<MemoryEntry[]>;
   list(filter: { layer?: never[]; status?: string[] }): MemoryEntry[];
+  recordRunOutcome(input: {
+    runId: import('@shanhai/contracts').RunId;
+    sessionId: import('@shanhai/contracts').SessionId;
+    success: boolean;
+  }): Promise<void>;
+  attributeUserMessage(input: {
+    sessionId: import('@shanhai/contracts').SessionId;
+    currentRunId?: import('@shanhai/contracts').RunId;
+    text: string;
+    scope?: import('@shanhai/contracts').MemoryScope;
+  }): Promise<void>;
 } {
   return {
     async reflect(ctx: ReflectContext): Promise<MemoryEntry[]> {
@@ -1587,6 +1785,21 @@ function buildMemoryReflectAdapter(memoryService: MemoryService): {
       // sync 接口：Orchestrator 期望 list 是同步返回；kernel.MemoryService.list 同步
       //   返 MemoryEntry[]，cast 为契约最小面。
       return memoryService.list(filter as Parameters<MemoryService['list']>[0]) as MemoryEntry[];
+    },
+    // P3：run 成功 → 正向归因；新消息纠正 → 惩罚上一 run
+    // P4：成功 run 同时驱动自动固化触发器（每 20 个 run / candidate 超阈值）
+    async recordRunOutcome(input) {
+      await memoryService.recordRunOutcome(input);
+      if (input.success) {
+        try {
+          opts.onRunSuccess?.();
+        } catch {
+          // 自动固化是后台增强项，失败不影响 run 收尾
+        }
+      }
+    },
+    attributeUserMessage(input) {
+      return memoryService.attributeUserMessage(input);
     },
   };
 }
@@ -1626,9 +1839,7 @@ function buildHeadlessToolPipeline(
   preWriteBarrier?: import('../tools/tool-pipeline.ts').PreWriteSnapshotBarrier,
 ): ToolPipeline {
   const authorize: AuthorizeAdapter = {
-    async authorize(
-      req,
-    ): Promise<
+    async authorize(req): Promise<
       | { allowed: true }
       | {
           allowed: 'ask';
@@ -1777,6 +1988,8 @@ function buildAssembleContext(opts: {
   sessionRepo: SessionRepository;
   toolRegistry: ToolRegistry;
   memoryService: MemoryService;
+  // P2：稳定记忆包（epoch 发布；run 内冻结）
+  memoryPackService: MemoryPackService;
   workspaceRoot: string;
   stageDetector: StageDetector;
   loopGuard: LoopGuard;
@@ -1801,6 +2014,7 @@ function buildAssembleContext(opts: {
   // 形参 opts 解构后函数体内直接用（去掉真未用 field）
   const {
     memoryService,
+    memoryPackService,
     sessionRepo,
     toolRegistry,
     workspaceRoot,
@@ -1813,7 +2027,14 @@ function buildAssembleContext(opts: {
     skillCatalog,
     getMemoryInjectionEnabled,
   } = opts;
-  return async (input, _session) => {
+  // P2：run 内冻结的 pack 文本。key = runId（无 runId 时退回 session），
+  //   保证「同一次 run 的多次 LLM 请求」看到完全相同的 pack 字节。
+  // P3：同时保留 entryIds，用于记录 zone='pack' 的曝光（参与归因）。
+  const runPackBlocks = new Map<
+    string,
+    { block: string; entryIds: import('@shanhai/contracts').MemoryId[]; tokens: number }
+  >();
+  return async (input, _session, callOpts) => {
     // _session 留给 Orchestrator.assembleLlmRequest 调用契约（biome `_` 前缀豁免）
     // J-1 / ADR-0033 · L0.4：从 sessionRepo 拿真 session（兜底：拿不到时
     //   用 stub Session 保证 Orchestrator.assembleLlmRequest 不抛）
@@ -1850,78 +2071,125 @@ function buildAssembleContext(opts: {
     //   - 设 true/'1'/'on' 视为开；其他（含未设）视为关。
     const memoryInjectionEnabled: boolean = readMemoryInjectionEffective(getMemoryInjectionEnabled);
 
-    // M3-相关性打分：把 query 和 entry content 的关键词重合度量化 [0, 1]。
-    //   与 §7.7 hybrid recall 的语义通道占位：M3-09 接向量通道前，先用 lex 通道 + Jaccard 兜底。
-    //   pinned 条目得分硬设为 1 永远保留（与 §7.7 第 1 守则一致）。
-    function pickRelevantMemories(
-      query: string,
-      entries: ReadonlyArray<import('@shanhai/contracts').MemoryEntry>,
-      limit: number,
-    ): import('@shanhai/contracts').MemoryEntry[] {
-      const qTokens = new Set(
-        query
-          .toLowerCase()
-          .split(/[^a-z0-9一-鿿]+/)
-          .filter((t) => t.length >= 2),
-      );
-      if (qTokens.size === 0) {
-        // 无有效 query tokens → 回退到 §7.7 排序（pinned 优先 + layer + id 升序）
-        return [...entries]
-          .sort((a, b) => {
-            const pa = a.status === 'pinned' ? 0 : 1;
-            const pb = b.status === 'pinned' ? 0 : 1;
-            if (pa !== pb) return pa - pb;
-            return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
-          })
-          .slice(0, limit);
+    // P2：Stable Memory Pack。
+    //   * 只在 run 的第一次 assemble 计算（后续请求复用冻结文本）
+    //   * 注入关闭时不做 pack 编译/发布，避免无意义地改动 cache 前缀
+    const packScopeKey = recallProjectKey ?? deriveProjectKeyId(effectiveWorkspaceRoot);
+    const packScope: import('@shanhai/contracts').MemoryScope = {
+      projectKey: packScopeKey,
+      userId: recallUserId ?? 'local',
+    };
+    const packCacheKey = callOpts?.runId ?? `session:${input.sessionId}`;
+    const packTurnIndex = (input.history ?? []).filter((h) => h.role === 'user').length;
+    let packEntry = runPackBlocks.get(packCacheKey);
+    if (packEntry === undefined) {
+      packEntry = { block: '', entryIds: [], tokens: 0 };
+      if (memoryInjectionEnabled) {
+        try {
+          const snapshot = memoryPackService.ensurePack({
+            scopeKey: packScopeKey,
+            scope: packScope,
+            sessionId: input.sessionId,
+            ...(callOpts?.runId !== undefined ? { runId: callOpts.runId } : {}),
+          });
+          if (snapshot) {
+            packEntry = {
+              block: snapshot.renderedBlock,
+              entryIds: snapshot.entryIds,
+              tokens: snapshot.tokens,
+            };
+            // P3：常驻包曝光（参与归因 / 「为什么注入」）
+            memoryService.logPackExposure({
+              sessionId: input.sessionId,
+              ...(callOpts?.runId !== undefined ? { runId: callOpts.runId } : {}),
+              turnIndex: packTurnIndex,
+              entryIds: snapshot.entryIds,
+              tokens: snapshot.tokens,
+            });
+          }
+        } catch {
+          // pack 是增强项：编译/发布失败不阻塞 run
+        }
       }
-      const scored = entries.map((e) => {
-        if (e.status === 'pinned') return { entry: e, score: 1 };
-        const eTokens = new Set(
-          e.content
-            .toLowerCase()
-            .split(/[^a-z0-9一-鿿]+/)
-            .filter((t) => t.length >= 2),
-        );
-        if (eTokens.size === 0) return { entry: e, score: 0 };
-        let inter = 0;
-        for (const t of qTokens) if (eTokens.has(t)) inter++;
-        return { entry: e, score: inter / Math.max(qTokens.size, eTokens.size) };
-      });
-      scored.sort((a, b) => b.score - a.score || (a.entry.id < b.entry.id ? -1 : 1));
-      return scored.slice(0, limit).map((s) => s.entry);
+      runPackBlocks.set(packCacheKey, packEntry);
+      if (runPackBlocks.size > 64) {
+        const first = runPackBlocks.keys().next();
+        if (!first.done) runPackBlocks.delete(first.value);
+      }
     }
+    const memoryPackBlock = packEntry.block;
 
-    const recallMemoryBlock = async (): Promise<string> => {
-      // M5-记忆开关：关闭时直接返回空串，不查库、不打日志。
+    // P0/P1：召回统一走 MemoryService.recall（hybrid：FTS + 向量 + 先验 + MMR）。
+    //   * 注入开关关闭时仍跑召回并记录 exposure（影子召回，用于评估），只是不返回 block。
+    //   * scope 缺省按 effectiveWorkspaceRoot 派生 projectKey + 单机用户 'local'，
+    //     避免桌面端未显式传 projectKey 时 fail-closed 永远召回为空。
+    const recallMemoryBlock = async (callOpts?: {
+      runId?: import('@shanhai/contracts').RunId;
+    }): Promise<string> => {
+      try {
+        const lastUser = (input.history ?? []).filter((h) => h.role === 'user').pop();
+        // e5-small 上限 512 token；中文 500 字符是保守上界（末尾通常才是真实诉求）
+        const queryText = (lastUser?.content ?? '').slice(-500).trim();
+        if (queryText.length === 0) return '';
+        const recallScope: import('@shanhai/contracts').MemoryScope = {
+          projectKey: recallProjectKey ?? deriveProjectKeyId(effectiveWorkspaceRoot),
+          userId: recallUserId ?? 'local',
+        };
+        const turnIndex = (input.history ?? []).filter((h) => h.role === 'user').length;
+        const result = await memoryService.recall(
+          {
+            text: queryText,
+            scope: recallScope,
+            limit: 30,
+            minConfidence: 0.3,
+            strategy: 'hybrid',
+          },
+          {
+            topK: 8,
+            // 注入关闭时只跑 FTS 影子召回，不做 query embedding（避免无收益的推理开销）
+            skipEmbedding: !memoryInjectionEnabled,
+            // 已在 Stable Pack 的条目不再重复走 Volatile Slice
+            excludeEntryIds: packEntry.entryIds,
+            exposure: {
+              sessionId: input.sessionId,
+              ...(callOpts?.runId !== undefined ? { runId: callOpts.runId } : {}),
+              turnIndex,
+              zone: 'volatile',
+              injected: memoryInjectionEnabled,
+            },
+          },
+        );
+        if (!memoryInjectionEnabled || result.entries.length === 0) return '';
+        return result.renderedBlock;
+      } catch {
+        // §3.2 失败降级：recall 失败不阻塞 run；return 空字符串
+        return '';
+      }
+    };
+
+    // P4：触发式记忆（command / error_signature）。与语义召回共用 memories 段，
+    //   位置在 history 之后，不影响缓存前缀。
+    const buildTriggerBlock = async (): Promise<string> => {
       if (!memoryInjectionEnabled) return '';
       try {
         const lastUser = (input.history ?? []).filter((h) => h.role === 'user').pop();
-        const queryText = (lastUser?.content ?? '').slice(-200);
-        if (queryText.length === 0) return '';
-        // v1.84 §B（修 B2）：recall scope 必须传 projectKey / userId；
-        //   sessionId 是 working 层的 scope 字段，对 longterm/project recall 无意义。
-        //   （见 SPEC §7.1 memory.ts MemoryScope 注释 + matchesRecallScope fail-closed 行为）
-        //   既不传 → matchesRecallScope fail closed → recall 返回空串 → LLM 不会「带着上次的内容」。
-        const recallScope: import('@shanhai/contracts').MemoryScope = {
-          ...(recallProjectKey !== undefined ? { projectKey: recallProjectKey } : {}),
-          ...(recallUserId !== undefined ? { userId: recallUserId } : {}),
-        };
-        const result = await memoryService.recall({
-          text: queryText,
-          scope: recallScope,
-          // M3：扩大召回上界（混合通道候选宽一些），相关性排序在客户端做
-          limit: 30,
-          minConfidence: 0.3,
-          strategy: 'hybrid',
+        const lastTool = (input.history ?? []).filter((h) => h.role === 'tool').pop();
+        const turnIndex = (input.history ?? []).filter((h) => h.role === 'user').length;
+        const hint = memoryService.matchTriggerHints({
+          scope: {
+            projectKey: recallProjectKey ?? deriveProjectKeyId(effectiveWorkspaceRoot),
+            userId: recallUserId ?? 'local',
+          },
+          context: {
+            text: lastUser?.content ?? '',
+            ...(lastTool?.content ? { errorText: lastTool.content } : {}),
+          },
+          sessionId: input.sessionId,
+          ...(callOpts?.runId !== undefined ? { runId: callOpts.runId } : {}),
+          turnIndex,
         });
-        if (result.entries.length === 0) return '';
-        // M3：取 top 8 相关性条目（pinned 永远在前），再渲染
-        const picked = pickRelevantMemories(queryText, result.entries, 8);
-        if (picked.length === 0) return '';
-        return renderMemoryBlock(picked);
+        return hint.block;
       } catch {
-        // §3.2 失败降级：recall 失败不阻塞 run；return 空字符串
         return '';
       }
     };
@@ -1958,8 +2226,15 @@ function buildAssembleContext(opts: {
       tools,
       // ADR-0085 / P1-1：selectionGuide 注入到 PromptBuilder（system.tool_selection_guide 段）
       ...(selectionGuide.length > 0 ? { selectionGuide } : {}),
-      // L1.3 memories 段：memoryService.recall(last user prompt[:200]) 返 renderedBlock
-      memories: { renderedBlock: await recallMemoryBlock() },
+      // L1.3 memories 段：memoryService.recall（P1 hybrid）+ exposure 日志
+      // P4：触发提示与语义召回合并到同一段（都在 history 之后）
+      memories: {
+        renderedBlock: [await recallMemoryBlock(callOpts), await buildTriggerBlock()]
+          .filter((s) => s.length > 0)
+          .join('\n'),
+      },
+      // P2：稳定记忆包（进 cache 前缀；run 内冻结）
+      memoryPack: { renderedBlock: memoryPackBlock },
       // L1.1 projectKnowledge loader 已实装（AGENTS.md + .shanhai/rules/*.md + package.json）
       //   预算由 loader 内部 enforce（12000 chars cap + 8000 chars cut for AGENTS/Agent）
       projectKnowledge: loadProjectKnowledge({ workspaceRoot: effectiveWorkspaceRoot }),

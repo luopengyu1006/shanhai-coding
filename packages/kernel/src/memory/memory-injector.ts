@@ -82,10 +82,12 @@ function layerPriority(layer: MemoryLayer): number {
   return 2;
 }
 
-// ─── 2. score 公式（§7.7）────────────────────────────
-// confidence*0.4 + relevance*0.45 + recency*0.15
+// ─── 2. score 公式（§7.7 / P3）───────────────────────
+// confidence*0.3 + relevance*0.4 + utility*0.2 + recency*0.1
+//   P3：utility = 归因得到的「是否真的有用」，与 confidence（可信度）分离
 function computeScore(entry: MemoryEntry, relevance: number, now: number): number {
   const confidence = clamp01(entry.confidence);
+  const utility = clamp01(entry.utility ?? 0.5);
   const rel = clamp01(relevance);
   const recency = entry.lastHitAt
     ? 1 / (1 + (now - Date.parse(entry.lastHitAt)) / 86_400_000)
@@ -93,7 +95,7 @@ function computeScore(entry: MemoryEntry, relevance: number, now: number): numbe
       ? 1 / (1 + (now - Date.parse(entry.createdAt)) / 86_400_000)
       : 0.3;
   const rec = clamp01(recency);
-  return confidence * 0.4 + rel * 0.45 + rec * 0.15;
+  return confidence * 0.3 + rel * 0.4 + utility * 0.2 + rec * 0.1;
 }
 
 function clamp01(v: number): number {
@@ -159,8 +161,20 @@ export function renderMemoryBlock(entries: readonly MemoryEntry[]): string {
 }
 
 function formatLine(e: MemoryEntry, tag: string): string {
-  const safe = e.content.replace(/\r?\n/g, ' ');
-  return `- [${tag}] ${safe}`;
+  return `- [${tag}] ${escapePromptText(e.content)}`;
+}
+
+/**
+ * 记忆正文来自用户 / 模型 / 外部工具，必须当成纯数据渲染：
+ *   - `<` / `>` / `&` 转义，防止 `</memory>` / `</memory_pack>` 提前闭合标签
+ *   - 换行压平成空格，保证一条记忆只占一行（确定性 & 不可插入伪指令行）
+ */
+export function escapePromptText(text: string): string {
+  return text
+    .replace(/\r?\n/g, ' ')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
 }
 
 function labelFor(kind: MemoryKind): string {

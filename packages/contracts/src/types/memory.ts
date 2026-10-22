@@ -16,6 +16,16 @@ export type MemoryKind =
 
 export type MemoryStatus = 'candidate' | 'active' | 'pinned' | 'archived' | 'rejected';
 
+// ─── P4 触发式记忆 ───────────────────────────────────
+//   trigger 让记忆不依赖「语义相似」也能命中：
+//     * command          用户输入 / 即将执行的命令前缀
+//     * error_signature  工具失败输出的正则片段
+//     * file_glob        即将读写的文件路径
+export type MemoryTrigger =
+  | { type: 'command'; command: string }
+  | { type: 'error_signature'; pattern: string }
+  | { type: 'file_glob'; glob: string };
+
 export interface MemoryScope {
   userId?: string;
   projectKey?: string;
@@ -47,6 +57,12 @@ export interface MemoryEntry {
   supersedes: MemoryId | null;
   embeddingKey: string | null;
   tags: string[];
+  // P3 价值闭环：utility ∈ [0,1]；confirmations / contradictions 是 Beta 校准计数
+  utility?: number;
+  confirmations?: number;
+  contradictions?: number;
+  // P4 触发式记忆（缺省 = 纯语义召回）
+  trigger?: MemoryTrigger;
 }
 
 export interface MemoryQuery {
@@ -60,11 +76,118 @@ export interface MemoryQuery {
   strategy: 'semantic' | 'keyword' | 'hybrid';
 }
 
+// 召回通道贡献（用于曝光日志 / UI「为什么注入这条」）
+export interface MemoryRecallChannelScores {
+  fts: number;
+  vector: number;
+  prior: number;
+}
+
+export interface MemoryRecallHitMeta {
+  entryId: MemoryId;
+  rank: number;
+  score: number;
+  channels: MemoryRecallChannelScores;
+}
+
 export interface MemoryInjection {
   entries: MemoryEntry[];
   tokens: TokenCount;
   renderedBlock: string;
   omittedCount: number;
+  // 召回命中明细（§7.7 hybrid recall）；缺省 = 未走 hybrid 通道
+  hits?: MemoryRecallHitMeta[];
+}
+
+// ─── P3 价值闭环 ─────────────────────────────────────
+export type MemoryFeedbackSignal = 'useful' | 'not_useful';
+
+export interface MemoryFeedbackInput {
+  id: MemoryId;
+  signal: MemoryFeedbackSignal;
+  note?: string;
+  // 'user'（默认）= 用户在面板点赞/点踩（强信号）
+  // 'model'      = 模型根据用户口头确认调用工具（弱信号，避免自激）
+  source?: 'user' | 'model';
+}
+
+// 「为什么注入这条」：最近一次曝光的可解释视图
+export interface MemoryExposureView {
+  runId: string | null;
+  sessionId: string;
+  turnIndex: number;
+  zone: string;
+  rank: number;
+  score: number;
+  channels: MemoryRecallChannelScores;
+  tokens: number;
+  injected: boolean;
+  createdAt: IsoTimestamp;
+}
+
+// ─── P4 固化 / 待确认队列 ───────────────────────────
+export type MemoryReviewReason = 'conflict' | 'duplicate' | 'low_confidence' | 'consolidation';
+export type MemoryReviewAction = 'keep_a' | 'keep_b' | 'merge' | 'discard';
+export type MemoryReviewStatus = 'pending' | 'approved' | 'rejected' | 'auto_resolved';
+
+export interface MemoryReviewItem {
+  id: string;
+  scopeKey: string;
+  kind: MemoryKind;
+  reason: MemoryReviewReason;
+  entryIds: MemoryId[];
+  suggestedAction: MemoryReviewAction;
+  summary: string;
+  status: MemoryReviewStatus;
+  createdAt: IsoTimestamp;
+  resolvedAt: IsoTimestamp | null;
+}
+
+// 固化记录：canonical 条目由哪些 source 合并而来；revertedAt 非空 = 已回滚
+export interface MemoryConsolidationRecord {
+  id: string;
+  scopeKey: string;
+  canonicalId: MemoryId;
+  sourceIds: MemoryId[];
+  // 回滚时恢复原状态（缺省 = candidate）
+  sourceStatuses?: Record<string, MemoryStatus>;
+  strategy: 'merge' | 'conflict_resolve';
+  createdAt: IsoTimestamp;
+  revertedAt: IsoTimestamp | null;
+}
+
+export interface MemoryConsolidationReport {
+  scopeKey: string;
+  dryRun: boolean;
+  // true = 已有另一个固化任务在跑（进程内/跨进程锁未获取）
+  skipped?: boolean;
+  clusters: number;
+  merged: number;
+  conflicted: number;
+  reviewQueued: number;
+  archived: number;
+  canonicalIds: MemoryId[];
+  proposals: MemoryAgentsProposal[];
+}
+
+export interface MemoryAgentsProposal {
+  kind: MemoryKind;
+  content: string;
+  support: number;
+  markdown: string;
+}
+
+// 待确认队列 / 固化 / Pack 的 IPC 视图
+export interface MemoryPackSummary {
+  id: string;
+  version: number;
+  contentHash: string;
+  tokens: number;
+  entryCount: number;
+  status: 'published' | 'retired';
+  publishedAt: IsoTimestamp;
+  renderedText: string;
+  pinned: boolean;
 }
 
 // ─── 1. 写入输入（§7.6 / §19 M3-06）──────────────────────
@@ -79,6 +202,8 @@ export interface MemoryWriteInput {
   confidence?: number;
   source: MemorySource;
   tags?: string[];
+  // P4：触发式记忆（可选）
+  trigger?: MemoryTrigger;
   // §7.6 去重阈值（默认 0.92）；高相似度命中已有条目 → 更新而非新建
   dedupeThreshold?: number;
 }

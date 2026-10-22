@@ -25,6 +25,7 @@ import type {
   IpcEventEnvelope,
   IpcRequestEnvelope,
   IpcResponseEnvelope,
+  MemoryEntry,
   RunId,
   SessionId,
   WorkspaceListResult,
@@ -33,6 +34,7 @@ import type {
   WorkspaceRemoveParams,
   WorkspaceStateResult,
 } from '@shanhai/contracts';
+import { deriveProjectKeyId } from '@shanhai/kernel';
 import {
   createBuiltinSlashCommandRegistry,
   createSkillsWatcher,
@@ -376,6 +378,27 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
   //   （避免在 main.ts 直引 storage 层）。
   //   handler 自带 settings 文件幂等：启动时若 staleArchiveAppliedAt 未置位，
   //   主进程调一次 archiveStale 并写标记。
+  // P4：记忆 scope（与 runtime assembleContext 的 pack/recall scope 保持一致）
+  const memoryScopeKey = deriveProjectKeyId(activeWorkspaceRoot);
+  const memoryScope = { projectKey: memoryScopeKey, userId: 'local' };
+  const toMemoryView = (e: MemoryEntry): MemoryEntryView => ({
+    id: String(e.id),
+    layer: e.layer,
+    kind: e.kind,
+    content: e.content,
+    ...(e.detail !== undefined ? { detail: e.detail } : {}),
+    status: e.status,
+    confidence: e.confidence,
+    hitCount: e.hitCount,
+    createdAt: e.createdAt,
+    updatedAt: e.updatedAt,
+    source: e.source,
+    tags: e.tags ?? [],
+    ...(e.utility !== undefined ? { utility: e.utility } : {}),
+    ...(e.confirmations !== undefined ? { confirmations: e.confirmations } : {}),
+    ...(e.contradictions !== undefined ? { contradictions: e.contradictions } : {}),
+  });
+
   const memoryHandler = attachMemorySettingsIpc({
     dataDir: opts.dataDir,
     listEntries(filter): MemoryEntryView[] {
@@ -384,28 +407,7 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
         ...(filter.status ? { status: filter.status as never } : {}),
         limit: filter.limit ?? 500,
       });
-      return all
-        .filter((e) => e.status !== 'rejected')
-        .map((e) => ({
-          // §MemoryPanel-render-fix：渲染侧读 e.tags / e.source / e.createdAt —— 旧实现
-          //   漏传 tags / source / createdAt，导致 `e.tags.length` / `e.source.type`
-          //   在 undefined 上抛 "Cannot read properties of undefined (reading 'length')"
-          //   把整个 SettingsDialog → MemoryPanel 渲染链炸掉。补齐 MemoryPanel
-          //   实际访问的所有字段：tags（默认 []）、source（必填，按合约原样透传）、
-          //   createdAt（MemoryPanel line 186 显示用）、detail（可选）。
-          id: String(e.id),
-          layer: e.layer,
-          kind: e.kind,
-          content: e.content,
-          ...(e.detail !== undefined ? { detail: e.detail } : {}),
-          status: e.status,
-          confidence: e.confidence,
-          hitCount: e.hitCount,
-          createdAt: e.createdAt,
-          updatedAt: e.updatedAt,
-          source: e.source,
-          tags: e.tags ?? [],
-        }));
+      return all.filter((e) => e.status !== 'rejected').map(toMemoryView);
     },
     archiveStale(opts): { archivedIds: string[] } {
       // §Settings-redesign（v1.91+）：之前用「hitCount===0 && length<16」
@@ -455,6 +457,158 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
       console.warn(
         `[shanhai] memory injection hot-toggle → ${memoryInjectionEnabled ? 'enabled' : 'disabled'} (下一条消息生效)`,
       );
+    },
+    // P3：显式点赞 / 点踩 → utility 更新（异步，失败由 wrapHandler 转成错误包）
+    async feedback(id: string, signal: 'useful' | 'not_useful') {
+      const r = await runtime.memoryService.feedback({
+        id: id as never,
+        signal,
+      });
+      if (!r.ok) throw r.error;
+      return {
+        entryId: String(r.value.id),
+        utility: r.value.utility ?? 0.5,
+        confidence: r.value.confidence,
+        status: r.value.status,
+      };
+    },
+    // P3：「为什么注入这条」→ 最近 10 次曝光
+    why(id: string) {
+      return runtime.memoryService.why(id as never);
+    },
+    // P4：用户编辑 / 删除（emit 信号是默认行为，模型工具路径已显式关闭）
+    async update(id: string, patch) {
+      const r = await runtime.memoryService.update(id as never, patch as never);
+      if (!r.ok) throw r.error;
+      return toMemoryView(r.value);
+    },
+    async remove(id: string) {
+      const r = await runtime.memoryService.remove(id as never);
+      if (!r.ok) throw r.error;
+      return { ok: true as const };
+    },
+    // P4：待确认队列
+    reviewQueue() {
+      return runtime.memoryGovernanceRepo.listReviews(memoryScopeKey).map((item) => ({
+        id: item.id,
+        kind: item.kind,
+        reason: item.reason,
+        entryIds: item.entryIds.map(String),
+        suggestedAction: item.suggestedAction,
+        summary: item.summary,
+        status: item.status,
+        createdAt: item.createdAt,
+      }));
+    },
+    async resolveReview(id: string, action: string) {
+      const item = await runtime.memoryConsolidation.resolveReview({
+        id,
+        action: action as never,
+        scopeKey: memoryScopeKey,
+      });
+      return item
+        ? {
+            id: item.id,
+            kind: item.kind,
+            reason: item.reason,
+            entryIds: item.entryIds.map(String),
+            suggestedAction: item.suggestedAction,
+            summary: item.summary,
+            status: item.status,
+            createdAt: item.createdAt,
+          }
+        : null;
+    },
+    // P4：固化（dryRun 由 UI 显式传 false 才落库）
+    async consolidate(dryRun: boolean) {
+      const report = await runtime.memoryService.consolidate(memoryScopeKey, memoryScope, {
+        dryRun,
+      });
+      return {
+        dryRun: report.dryRun,
+        clusters: report.clusters,
+        merged: report.merged,
+        conflicted: report.conflicted,
+        reviewQueued: report.reviewQueued,
+        archived: report.archived,
+        canonicalIds: report.canonicalIds.map(String),
+        proposals: report.proposals.map((p) => ({
+          kind: p.kind,
+          support: p.support,
+          markdown: p.markdown,
+        })),
+      };
+    },
+    // P4：AGENTS.md 提案（只返回文本，不写仓库）
+    agentsProposal() {
+      const proposals = runtime.memoryService.proposeAgentsMd(memoryScopeKey, memoryScope);
+      return {
+        markdown: proposals.map((p) => p.markdown).join('\n'),
+        proposals: proposals.map((p) => ({
+          kind: p.kind,
+          support: p.support,
+          markdown: p.markdown,
+        })),
+      };
+    },
+    // P4：Pack 预览 / 刷新 / 版本 / 回滚
+    packPreview() {
+      const preview = runtime.memoryPackService.preview(memoryScopeKey, memoryScope);
+      if (!preview) return null;
+      return {
+        id: `preview-v${preview.version}`,
+        version: preview.version,
+        contentHash: preview.contentHash,
+        tokens: preview.tokens,
+        entryCount: preview.entryIds.length,
+        status: 'preview',
+        publishedAt: new Date().toISOString(),
+        renderedText: preview.renderedBlock,
+        pinned: false,
+      };
+    },
+    packRefresh() {
+      const snapshot = runtime.refreshMemoryPack();
+      if (!snapshot) return null;
+      return {
+        id: snapshot.id,
+        version: snapshot.version,
+        contentHash: snapshot.contentHash,
+        tokens: snapshot.tokens,
+        entryCount: snapshot.entryIds.length,
+        status: 'published',
+        publishedAt: snapshot.publishedAt,
+        renderedText: snapshot.renderedBlock,
+        pinned: snapshot.pinned,
+      };
+    },
+    packVersions() {
+      return runtime.memoryPackService.listVersions(memoryScopeKey).map((record) => ({
+        id: record.id,
+        version: record.version,
+        contentHash: record.contentHash,
+        tokens: record.tokens,
+        entryCount: record.entryCount,
+        status: record.status,
+        publishedAt: record.publishedAt,
+        renderedText: record.renderedText,
+        pinned: record.pinned,
+      }));
+    },
+    packRollback(version: number) {
+      const snapshot = runtime.memoryPackService.rollback(memoryScopeKey, version);
+      if (!snapshot) return null;
+      return {
+        id: snapshot.id,
+        version: snapshot.version,
+        contentHash: snapshot.contentHash,
+        tokens: snapshot.tokens,
+        entryCount: snapshot.entryIds.length,
+        status: 'published',
+        publishedAt: snapshot.publishedAt,
+        renderedText: snapshot.renderedBlock,
+        pinned: snapshot.pinned,
+      };
     },
   });
   // 启动时跑一次 M2 清理（幂等：handler 内部会写 staleArchiveAppliedAt）
@@ -509,6 +663,78 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
   ipcMain.handle(
     'shanhai.memorySettings.purgeAll',
     wrapHandler('shanhai.memorySettings.purgeAll', () => memoryHandler.purgeAll()),
+  );
+  // P3：记忆价值闭环（点赞/点踩 + 为什么注入）
+  ipcMain.handle(
+    'shanhai.memorySettings.feedback',
+    wrapHandler<{ id: string; signal: 'useful' | 'not_useful' }, unknown>(
+      'shanhai.memorySettings.feedback',
+      (params) => memoryHandler.feedback(String(params?.id ?? ''), params?.signal),
+    ),
+  );
+  ipcMain.handle(
+    'shanhai.memorySettings.why',
+    wrapHandler<{ id: string }, unknown>('shanhai.memorySettings.why', (params) =>
+      memoryHandler.why(String(params?.id ?? '')),
+    ),
+  );
+  // P4：编辑 / 删除 / 待确认 / 固化 / 提案 / Pack
+  ipcMain.handle(
+    'shanhai.memorySettings.update',
+    wrapHandler<{ id: string; patch: Record<string, unknown> }, unknown>(
+      'shanhai.memorySettings.update',
+      (params) =>
+        memoryHandler.update(
+          String(params?.id ?? ''),
+          (params?.patch ?? {}) as Parameters<typeof memoryHandler.update>[1],
+        ),
+    ),
+  );
+  ipcMain.handle(
+    'shanhai.memorySettings.remove',
+    wrapHandler<{ id: string }, unknown>('shanhai.memorySettings.remove', (params) =>
+      memoryHandler.remove(String(params?.id ?? '')),
+    ),
+  );
+  ipcMain.handle(
+    'shanhai.memorySettings.reviewQueue',
+    wrapHandler('shanhai.memorySettings.reviewQueue', () => memoryHandler.reviewQueue()),
+  );
+  ipcMain.handle(
+    'shanhai.memorySettings.resolveReview',
+    wrapHandler<{ id: string; action: string }, unknown>(
+      'shanhai.memorySettings.resolveReview',
+      (params) =>
+        memoryHandler.resolveReview(String(params?.id ?? ''), String(params?.action ?? '')),
+    ),
+  );
+  ipcMain.handle(
+    'shanhai.memorySettings.consolidate',
+    wrapHandler<{ dryRun?: boolean }, unknown>('shanhai.memorySettings.consolidate', (params) =>
+      memoryHandler.consolidate(params?.dryRun !== false),
+    ),
+  );
+  ipcMain.handle(
+    'shanhai.memorySettings.agentsProposal',
+    wrapHandler('shanhai.memorySettings.agentsProposal', () => memoryHandler.agentsProposal()),
+  );
+  ipcMain.handle(
+    'shanhai.memorySettings.packPreview',
+    wrapHandler('shanhai.memorySettings.packPreview', () => memoryHandler.packPreview()),
+  );
+  ipcMain.handle(
+    'shanhai.memorySettings.packRefresh',
+    wrapHandler('shanhai.memorySettings.packRefresh', () => memoryHandler.packRefresh()),
+  );
+  ipcMain.handle(
+    'shanhai.memorySettings.packVersions',
+    wrapHandler('shanhai.memorySettings.packVersions', () => memoryHandler.packVersions()),
+  );
+  ipcMain.handle(
+    'shanhai.memorySettings.packRollback',
+    wrapHandler<{ version: number }, unknown>('shanhai.memorySettings.packRollback', (params) =>
+      memoryHandler.packRollback(Number(params?.version ?? 0)),
+    ),
   );
 
   // §19 M5+ / v1.92+ Models-rescue：模型设置 IPC（catalog CRUD + 默认）。
@@ -1020,10 +1246,47 @@ async function resolveWindowIcon(metaUrl: string): Promise<string | undefined> {
   return undefined;
 }
 
+/**
+ * v1.90+ — 随包 ripgrep 对接。
+ *
+ *   grep 工具依赖 rg 可执行文件；发布流水线把二进制放到 resources/bin/ 后
+ *   （electron-builder 已声明 asarUnpack: resources/bin/**），这里在启动期把它
+ *   映射为 SHANHAI_RG_PATH，供 @shanhai/retrieval 的 locateRipgrep 三层定位复用。
+ *
+ *   用户显式设置的 SHANHAI_RG_PATH 优先级更高，不覆盖。
+ *   asar 内 spawn 无法直接执行，故优先 app.asar.unpacked 路径。
+ */
+async function ensureBundledRipgrepEnv(metaUrl: string): Promise<void> {
+  const existing = process.env['SHANHAI_RG_PATH'];
+  if (existing !== undefined && existing !== '') return;
+  const exe = process.platform === 'win32' ? 'rg.exe' : 'rg';
+  const resourcesPath = (process as unknown as { resourcesPath?: string }).resourcesPath;
+  const hereDir = dirname(fileURLToPath(metaUrl));
+  const candidates = [
+    resourcesPath ? join(resourcesPath, 'app.asar.unpacked', 'resources', 'bin', exe) : undefined,
+    resourcesPath ? join(resourcesPath, 'resources', 'bin', exe) : undefined,
+    join(hereDir, '..', '..', 'resources', 'bin', exe),
+    join(hereDir, '..', 'resources', 'bin', exe),
+  ].filter((p): p is string => p !== undefined);
+  const fs = await import('node:fs');
+  for (const candidate of candidates) {
+    try {
+      if (fs.existsSync(candidate)) {
+        process.env['SHANHAI_RG_PATH'] = candidate;
+        return;
+      }
+    } catch {
+      /* swallow */
+    }
+  }
+}
+
 export async function bootstrapElectronEntry(): Promise<void> {
   if (!IS_ELECTRON_ENTRY) return;
   // 已确认运行在 Electron 主进程内，此时动态 import 才能取到真实 app 绑定
   const { app } = await import('electron');
+  // 随包 rg（若存在）→ SHANHAI_RG_PATH，必须先于 startDesktop（runtime 装配 grep 服务）
+  await ensureBundledRipgrepEnv(import.meta.url);
   // 通过环境变量 / argv 拿到 renderer 与 preload 路径
   // 与 apps/renderer/vite.config.ts 的 server.host 保持一致（127.0.0.1）；
   //   部分 Windows 上 localhost 解析为 ::1 时连不上 127.0.0.1 的 vite，会 ERR_CONNECTION_REFUSED。

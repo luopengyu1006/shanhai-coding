@@ -35,6 +35,7 @@ import {
 import { bootstrapRuntime, deriveProjectKeyId, type RuntimeHandle } from '@shanhai/kernel';
 import { formatDescribe, McpBridge, parsePromptTokens } from '@shanhai/plugins';
 import { OpenAiCompatibleProvider } from '@shanhai/providers';
+import { markDaemonRunning } from './daemon-lifecycle.ts';
 import { closeDb, openDb, SessionRepository } from '@shanhai/storage';
 import { runExportBundle } from './bundle.ts';
 import {
@@ -1291,6 +1292,39 @@ async function dispatchSecret(cmd: ParsedCommand): Promise<number> {
 async function dispatchMemory(cmd: ParsedCommand): Promise<number> {
   const sub = cmd.args[0];
   switch (sub) {
+    // P5：外置记忆服务（应用关闭后仍可固化 / 回答 recall）
+    case 'daemon': {
+      const dbPath = cmd.flags['--db'] as string | undefined;
+      if (!dbPath) {
+        return emitError(
+          {
+            code: 'E_MEMORYD_MISSING_DB',
+            message: 'memory daemon requires --db',
+            hint: 'usage: shanhai memory daemon --db <data.sqlite> [--pipe <path>] [--token <token>]',
+          },
+          EXIT.USAGE_ERROR,
+        );
+      }
+      const { startMemoryd, defaultMemorydPipe } = await import('./memoryd.ts');
+      const pipePath =
+        (cmd.flags['--pipe'] as string | undefined) ??
+        defaultMemorydPipe(dbPath.replace(/[\\/][^\\/]+$/, ''));
+      const token = cmd.flags['--token'] as string | undefined;
+      const handle = await startMemoryd({
+        dbPath,
+        pipePath,
+        ...(token ? { token } : {}),
+      });
+      // 关键：main.ts 看到这个标记后不会 process.exit，服务器继续监听
+      markDaemonRunning(handle.close);
+      return emit({
+        command: 'memory daemon',
+        status: 'listening',
+        pipePath: handle.pipePath,
+        token: handle.token,
+        hint: 'send NDJSON requests to the pipe; Ctrl+C to stop',
+      });
+    }
     case 'list': {
       const layer = cmd.flags['--layer'] as string | undefined;
       return emit({
@@ -2823,6 +2857,10 @@ const program: CommandSpec[] = [
       },
       '--content': { type: 'string', description: 'add：memory 内容' },
       '--scope': { type: 'string', description: 'add：scope（global | project）' },
+      // P5：memory daemon
+      '--db': { type: 'string', description: 'daemon：SQLite 数据库路径' },
+      '--pipe': { type: 'string', description: 'daemon：命名管道 / unix socket 路径' },
+      '--token': { type: 'string', description: 'daemon：访问 token（缺省随机生成）' },
     },
     async run(cmd) {
       try {

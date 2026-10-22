@@ -4,7 +4,7 @@
 //   过滤：layer / kind / 关键字搜索
 //   纯 React 组件，无副作用，事件从 store 注入便于单测
 
-import type { ReactNode } from 'react';
+import { type ReactNode, useState } from 'react';
 
 export type MemoryLayer = 'working' | 'longterm' | 'project';
 export type MemoryStatus = 'candidate' | 'active' | 'pinned' | 'archived' | 'rejected';
@@ -24,6 +24,10 @@ export interface MemoryEntryView {
   //   renderer 端不强类型，渲染层会序列化为字符串展示。
   source: string | { type: string; [k: string]: unknown };
   tags: string[];
+  // P3：价值闭环
+  utility?: number;
+  confirmations?: number;
+  contradictions?: number;
 }
 
 export interface MemoryPanelProps {
@@ -48,6 +52,13 @@ export interface MemoryPanelProps {
   onPin(id: string): void;
   onRemove(id: string): void;
   onClose(): void;
+  // P3：点赞 / 点踩 / 为什么注入（compact 模式也展示）
+  onFeedback?(id: string, signal: 'useful' | 'not_useful'): void;
+  onWhy?(id: string): void;
+  whyById?: Record<string, string>;
+  // P4：编辑 / 删除（compact 设置面板也提供；会产生 user_edit / user_delete 信号）
+  onEdit?(id: string, content: string): void;
+  onDelete?(id: string): void;
 }
 
 const LAYER_LABEL: Record<MemoryLayer, string> = {
@@ -118,7 +129,15 @@ export function MemoryPanel({
   onPin,
   onRemove,
   onClose,
+  onFeedback,
+  onWhy,
+  whyById,
+  onEdit,
+  onDelete,
 }: MemoryPanelProps): ReactNode | null {
+  // P4：行内编辑（hooks 必须在 early return 之前）
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [editText, setEditText] = useState('');
   if (!visible) return null;
   // 防御：entries / tags / content / source 任一字段 undefined 都跳过抛错
   const safeEntries = entries ?? [];
@@ -187,6 +206,11 @@ export function MemoryPanel({
                   conf {renderContent((e.confidence * 100).toFixed(0))}
                 </span>
                 <span className="hits">hits {renderContent(e.hitCount)}</span>
+                {e.utility !== undefined ? (
+                  <span className="utility" title="归因得到的有用分（0-100）">
+                    utility {Math.round(e.utility * 100)}
+                  </span>
+                ) : null}
                 <span className="status">{STATUS_LABEL[e.status]}</span>
               </header>
               <p className="content">{renderContent(e.content)}</p>
@@ -204,6 +228,85 @@ export function MemoryPanel({
                   ))}
                 </p>
               ) : null}
+              {/* P3/P4：价值闭环 + 编辑/删除 —— compact 模式也保留 */}
+              {(onFeedback ?? onWhy ?? onEdit ?? onDelete) ? (
+                <footer className="row-actions row-actions--feedback">
+                  {onFeedback ? (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => onFeedback(e.id, 'useful')}
+                        title="这条记忆有用 → utility 上调"
+                      >
+                        👍 有用
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onFeedback(e.id, 'not_useful')}
+                        title="这条记忆没用/错误 → utility 下调"
+                      >
+                        👎 没用
+                      </button>
+                    </>
+                  ) : null}
+                  {onWhy ? (
+                    <button type="button" onClick={() => onWhy(e.id)}>
+                      为什么
+                    </button>
+                  ) : null}
+                  {onEdit ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditingId(e.id);
+                        setEditText(e.content);
+                      }}
+                    >
+                      编辑
+                    </button>
+                  ) : null}
+                  {onDelete ? (
+                    <button
+                      type="button"
+                      className="danger"
+                      onClick={() => {
+                        if (typeof window !== 'undefined' && !window.confirm('删除这条记忆？'))
+                          return;
+                        onDelete(e.id);
+                      }}
+                    >
+                      删除
+                    </button>
+                  ) : null}
+                </footer>
+              ) : null}
+              {editingId === e.id ? (
+                <div className="memory-edit">
+                  <textarea
+                    value={editText}
+                    maxLength={300}
+                    rows={3}
+                    onChange={(ev) => setEditText(ev.currentTarget.value)}
+                  />
+                  <div className="memory-edit-actions">
+                    <span>{editText.length}/300</span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const next = editText.trim();
+                        if (next.length > 0 && next !== e.content) onEdit?.(e.id, next);
+                        setEditingId(null);
+                      }}
+                    >
+                      保存
+                    </button>
+                    <button type="button" onClick={() => setEditingId(null)}>
+                      取消
+                    </button>
+                  </div>
+                </div>
+              ) : null}
+              {whyById?.[e.id] ? <p className="detail memory-why">{whyById[e.id]}</p> : null}
               {compact ? null : (
                 <footer className="row-actions">
                   {e.status === 'candidate' ? (

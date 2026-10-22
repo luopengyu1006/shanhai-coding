@@ -158,6 +158,10 @@ class MockMemoryRepository implements Pick<MemoryRepository, keyof MemoryReposit
       r.last_hit_at = new Date().toISOString();
     }
   }
+  updateUtility(): void {}
+  listWithTriggers(): MemoryEntry[] {
+    return [];
+  }
   countActive(): number {
     return [...this.rows.values()].filter((r) => r.status === 'active').length;
   }

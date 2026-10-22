@@ -28,6 +28,30 @@ export interface MemoryEntryView {
   source: string | { type: string; [k: string]: unknown };
   // renderer MemoryPanel 对 tags 调 .length / .map —— 必须保证是数组
   tags: string[];
+  // P3：价值闭环展示
+  utility?: number;
+  confirmations?: number;
+  contradictions?: number;
+}
+
+export interface MemoryFeedbackResult {
+  entryId: string;
+  utility: number;
+  confidence: number;
+  status: string;
+}
+
+export interface MemoryWhyExposure {
+  runId: string | null;
+  sessionId: string;
+  turnIndex: number;
+  zone: string;
+  rank: number;
+  score: number;
+  channels: { fts: number; vector: number; prior: number };
+  tokens: number;
+  injected: boolean;
+  createdAt: string;
 }
 
 export interface MemoryListResult {
@@ -37,6 +61,50 @@ export interface MemoryListResult {
   totalPinned: number;
   totalArchived: number;
   injectionEnabled: boolean;
+}
+
+// P4：待确认队列 / 固化 / Pack
+export interface MemoryReviewItemView {
+  id: string;
+  kind: string;
+  reason: string;
+  entryIds: string[];
+  suggestedAction: string;
+  summary: string;
+  status: string;
+  createdAt: string;
+}
+
+export interface MemoryPackView {
+  id: string;
+  version: number;
+  contentHash: string;
+  tokens: number;
+  entryCount: number;
+  status: string;
+  publishedAt: string;
+  renderedText: string;
+  // 回滚锁定的版本
+  pinned: boolean;
+}
+
+export interface MemoryConsolidationView {
+  dryRun: boolean;
+  clusters: number;
+  merged: number;
+  conflicted: number;
+  reviewQueued: number;
+  archived: number;
+  canonicalIds: string[];
+  proposals: Array<{ kind: string; support: number; markdown: string }>;
+}
+
+export interface MemoryUpdatePatch {
+  content?: string;
+  detail?: string;
+  status?: string;
+  confidence?: number;
+  tags?: string[];
 }
 
 export interface MemorySettingsFile {
@@ -94,6 +162,21 @@ export interface MemorySettingsHandlerDeps {
   //   让下一次 assembleContext 立即按新值走 —— 不用重启 desktop。
   //   缺省不提供时降级为「仅持久化，重启后生效」（旧行为，向后兼容）。
   onInjectionChange?: (next: boolean) => void;
+  // P3：显式反馈（点赞/点踩）→ utility 更新（可选；旧测试/调用方不提供时降级）
+  feedback?: (id: string, signal: 'useful' | 'not_useful') => Promise<MemoryFeedbackResult>;
+  // P3：「为什么注入」→ 最近曝光记录
+  why?: (id: string) => MemoryWhyExposure[];
+  // P4：编辑 / 删除 / 待确认 / 固化 / 提案 / Pack
+  update?: (id: string, patch: MemoryUpdatePatch) => Promise<MemoryEntryView>;
+  remove?: (id: string) => Promise<{ ok: true }>;
+  reviewQueue?: () => MemoryReviewItemView[];
+  resolveReview?: (id: string, action: string) => Promise<MemoryReviewItemView | null>;
+  consolidate?: (dryRun: boolean) => Promise<MemoryConsolidationView>;
+  agentsProposal?: () => { markdown: string; proposals: MemoryConsolidationView['proposals'] };
+  packPreview?: () => MemoryPackView | null;
+  packRefresh?: () => MemoryPackView | null;
+  packVersions?: () => MemoryPackView[];
+  packRollback?: (version: number) => MemoryPackView | null;
 }
 
 export function attachMemorySettingsIpc(deps: MemorySettingsHandlerDeps): {
@@ -101,6 +184,21 @@ export function attachMemorySettingsIpc(deps: MemorySettingsHandlerDeps): {
   setInjection: (enabled: boolean) => { ok: true };
   archiveStale: () => { archived: number };
   purgeAll: () => Promise<{ removed: number }>;
+  feedback: (id: string, signal: 'useful' | 'not_useful') => Promise<MemoryFeedbackResult>;
+  why: (id: string) => { entryId: string; exposures: MemoryWhyExposure[] };
+  update: (id: string, patch: MemoryUpdatePatch) => Promise<MemoryEntryView>;
+  remove: (id: string) => Promise<{ ok: true }>;
+  reviewQueue: () => { items: MemoryReviewItemView[] };
+  resolveReview: (id: string, action: string) => Promise<{ item: MemoryReviewItemView | null }>;
+  consolidate: (dryRun: boolean) => Promise<MemoryConsolidationView>;
+  agentsProposal: () => {
+    markdown: string;
+    proposals: MemoryConsolidationView['proposals'];
+  };
+  packPreview: () => { pack: MemoryPackView | null };
+  packRefresh: () => { pack: MemoryPackView | null };
+  packVersions: () => { packs: MemoryPackView[] };
+  packRollback: (version: number) => { pack: MemoryPackView | null };
 } {
   return {
     list(): MemoryListResult {
@@ -146,6 +244,66 @@ export function attachMemorySettingsIpc(deps: MemorySettingsHandlerDeps): {
     async purgeAll(): Promise<{ removed: number }> {
       const removed = await deps.purgeAll();
       return { removed };
+    },
+    // P3：显式反馈
+    async feedback(id: string, signal: 'useful' | 'not_useful'): Promise<MemoryFeedbackResult> {
+      if (signal !== 'useful' && signal !== 'not_useful') {
+        throw new Error('signal must be useful | not_useful');
+      }
+      if (!deps.feedback) throw new Error('memory feedback not available');
+      return deps.feedback(id, signal);
+    },
+    // P3：为什么注入
+    why(id: string): { entryId: string; exposures: MemoryWhyExposure[] } {
+      return { entryId: id, exposures: deps.why?.(id) ?? [] };
+    },
+    // P4：编辑 / 删除（用户操作，会产生 user_edit / user_delete 信号）
+    async update(id: string, patch: MemoryUpdatePatch): Promise<MemoryEntryView> {
+      if (!deps.update) throw new Error('memory update not available');
+      if (!id) throw new Error('id required');
+      return deps.update(id, patch);
+    },
+    async remove(id: string): Promise<{ ok: true }> {
+      if (!deps.remove) throw new Error('memory remove not available');
+      if (!id) throw new Error('id required');
+      return deps.remove(id);
+    },
+    // P4：待确认队列
+    reviewQueue(): { items: MemoryReviewItemView[] } {
+      return { items: deps.reviewQueue?.() ?? [] };
+    },
+    async resolveReview(
+      id: string,
+      action: string,
+    ): Promise<{ item: MemoryReviewItemView | null }> {
+      if (!deps.resolveReview) throw new Error('memory review not available');
+      const allowed = ['keep_a', 'keep_b', 'merge', 'discard'];
+      if (!allowed.includes(action)) throw new Error(`invalid review action: ${action}`);
+      return { item: await deps.resolveReview(id, action) };
+    },
+    // P4：固化（dryRun 默认 true，避免误触；UI 需显式传 false 才落库）
+    async consolidate(dryRun: boolean): Promise<MemoryConsolidationView> {
+      if (!deps.consolidate) throw new Error('memory consolidation not available');
+      return deps.consolidate(dryRun !== false);
+    },
+    agentsProposal(): { markdown: string; proposals: MemoryConsolidationView['proposals'] } {
+      return deps.agentsProposal?.() ?? { markdown: '', proposals: [] };
+    },
+    // P4：Pack 预览 / 刷新 / 版本 / 回滚
+    packPreview(): { pack: MemoryPackView | null } {
+      return { pack: deps.packPreview?.() ?? null };
+    },
+    packRefresh(): { pack: MemoryPackView | null } {
+      return { pack: deps.packRefresh?.() ?? null };
+    },
+    packVersions(): { packs: MemoryPackView[] } {
+      return { packs: deps.packVersions?.() ?? [] };
+    },
+    packRollback(version: number): { pack: MemoryPackView | null } {
+      if (!Number.isInteger(version) || version <= 0) {
+        throw new Error('version must be a positive integer');
+      }
+      return { pack: deps.packRollback?.(version) ?? null };
     },
     archiveStale(): { archived: number } {
       const out = deps.archiveStale({ minContentChars: 16 });

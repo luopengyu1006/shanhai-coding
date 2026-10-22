@@ -147,6 +147,10 @@ class StubRepo implements Pick<MemoryRepository, keyof MemoryRepository> {
   setSupersedes(): void {}
   remove(): void {}
   recordHit(): void {}
+  updateUtility(): void {}
+  listWithTriggers(): MemoryEntry[] {
+    return [];
+  }
   countActive(): number {
     return 0;
   }

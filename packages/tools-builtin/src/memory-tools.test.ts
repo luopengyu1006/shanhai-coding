@@ -1,6 +1,6 @@
 // SPEC §7.8 / §19 M3-18 — memory_* 工具集单测
 //   覆盖：
-//     1. 9 个 memory_* 工具全部注册到 ALL_MEMORY_TOOLS
+//     1. 11 个 memory_* 工具全部注册到 ALL_MEMORY_TOOLS
 //     2. validate：合法输入返回 ok；缺失字段返回 err
 //     3. execute：service 不存在时返回 err；service 存在时正常返回结果
 
@@ -25,6 +25,7 @@ import {
   getMemoryService,
   MEMORY_TOOL_NAMES,
   memoryArchiveTool,
+  memoryFeedbackTool,
   memoryListTool,
   memoryPinTool,
   memoryPromoteTool,
@@ -32,6 +33,7 @@ import {
   memoryRejectTool,
   memoryRemoveTool,
   memoryUpdateTool,
+  memoryWhyTool,
   memoryWriteTool,
 } from './memory-tools.ts';
 
@@ -65,6 +67,8 @@ class StubMemoryService implements MemoryServiceHandle {
   recalls: MemoryQuery[] = [];
   updates: Array<{ id: MemoryId; patch: MemoryUpdate }> = [];
   removes: MemoryId[] = [];
+  feedbacks: Array<{ id: MemoryId; signal: 'useful' | 'not_useful' }> = [];
+  whyCalls: MemoryId[] = [];
   async recall(q: MemoryQuery): Promise<MemoryInjectionLike> {
     this.recalls.push(q);
     const injection: MemoryInjection = {
@@ -123,24 +127,44 @@ class StubMemoryService implements MemoryServiceHandle {
     if (!e) return { ok: false, error: new Error('not found') };
     return { ok: true, value: { ...e, status: 'pinned' } };
   }
+  async feedback(input: {
+    id: MemoryId;
+    signal: 'useful' | 'not_useful';
+    note?: string;
+    source?: 'user' | 'model';
+  }): Promise<Result<MemoryEntry, Error>> {
+    this.feedbacks.push({ id: input.id, signal: input.signal });
+    const e = await this.getById(input.id);
+    if (!e) return { ok: false, error: new Error('not found') };
+    return { ok: true, value: { ...e, utility: input.signal === 'useful' ? 0.7 : 0.3 } };
+  }
+  why(mid: MemoryId): import('@shanhai/contracts').MemoryExposureView[] {
+    this.whyCalls.push(mid);
+    return [];
+  }
 }
 
-function mkCtx(svc: MemoryServiceHandle | null | undefined): {
+function mkCtx(
+  svc: MemoryServiceHandle | null | undefined,
+  memoryScope?: MemoryScope,
+): {
   services: { memory: MemoryServiceHandle | null | undefined };
   sessionId: MemoryScope['sessionId'];
   toolCallId: string;
+  memoryScope?: MemoryScope;
 } {
   return {
     services: { memory: svc },
     sessionId: 'sess_test' as never,
     toolCallId: 'tc_test',
+    ...(memoryScope ? { memoryScope } : {}),
   };
 }
 
 describe('ALL_MEMORY_TOOLS registry', () => {
-  it('contains all 9 expected tool names', () => {
+  it('contains all expected tool names', () => {
     const names = ALL_MEMORY_TOOLS.map((t: Tool) => t.manifest.name);
-    expect(MEMORY_TOOL_NAMES).toHaveLength(9);
+    expect(MEMORY_TOOL_NAMES).toHaveLength(11);
     for (const n of MEMORY_TOOL_NAMES) {
       expect(names).toContain(n);
     }
@@ -202,6 +226,15 @@ describe('memoryRecallTool', () => {
     expect(svc.recalls[0]?.text).toBe('pnpm');
     expect(svc.recalls[0]?.limit).toBe(5);
   });
+
+  it('execute: P0 修复 — ctx.memoryScope 合入 recall scope（否则 longterm/project 召回为空）', async () => {
+    const svc = new StubMemoryService();
+    const ctx = mkCtx(svc, { projectKey: 'proj-1', userId: 'user-1' });
+    await memoryRecallTool.execute({ text: 'pnpm' }, ctx as never);
+    expect(svc.recalls[0]?.scope.projectKey).toBe('proj-1');
+    expect(svc.recalls[0]?.scope.userId).toBe('user-1');
+    expect(svc.recalls[0]?.scope.sessionId).toBe('sess_test');
+  });
 });
 
 describe('memoryWriteTool', () => {
@@ -242,6 +275,27 @@ describe('memoryWriteTool', () => {
       content: 'use pnpm',
     });
     expect(r.ok).toBe(true);
+  });
+
+  it('validate: trigger 合法时透传，非法时拒绝（P4）', () => {
+    const okTrigger = memoryWriteTool.validate({
+      layer: 'longterm',
+      kind: 'workflow',
+      content: '跑测试前先编译',
+      trigger: { type: 'command', command: 'pnpm test' },
+    });
+    expect(okTrigger.ok).toBe(true);
+    if (okTrigger.ok) {
+      expect(okTrigger.value.trigger).toEqual({ type: 'command', command: 'pnpm test' });
+    }
+
+    const bad = memoryWriteTool.validate({
+      layer: 'longterm',
+      kind: 'workflow',
+      content: 'x',
+      trigger: { type: 'command' },
+    });
+    expect(bad.ok).toBe(false);
   });
 
   it('validate: recovers cumulative __raw args', () => {
@@ -349,5 +403,30 @@ describe('memoryPromoteTool / memoryRejectTool / memoryPinTool / memoryArchiveTo
     svc.entries = [mkEntry({ id: id('e1') })];
     const r = await memoryArchiveTool.execute({ id: id('e1') }, mkCtx(svc) as never);
     expect(r.ok).toBe(true);
+  });
+});
+
+describe('memoryFeedbackTool / memoryWhyTool（P3）', () => {
+  it('feedback: 校验 signal', () => {
+    expect(memoryFeedbackTool.validate({ id: 'e1', signal: 'useful' }).ok).toBe(true);
+    expect(memoryFeedbackTool.validate({ id: 'e1', signal: 'bad' } as never).ok).toBe(false);
+    expect(memoryFeedbackTool.validate({ signal: 'useful' } as never).ok).toBe(false);
+  });
+
+  it('feedback: 调 svc.feedback 并返回 utility', async () => {
+    const svc = new StubMemoryService();
+    svc.entries = [mkEntry({ id: id('e1') })];
+    const r = await memoryFeedbackTool.execute({ id: 'e1', signal: 'useful' }, mkCtx(svc) as never);
+    expect(r.ok).toBe(true);
+    expect(svc.feedbacks).toEqual([{ id: 'e1', signal: 'useful' }]);
+    if (r.ok) expect(r.value.utility).toBe(0.7);
+  });
+
+  it('why: 调 svc.why 并返回曝光列表', async () => {
+    const svc = new StubMemoryService();
+    const r = await memoryWhyTool.execute({ id: 'e1' }, mkCtx(svc) as never);
+    expect(r.ok).toBe(true);
+    expect(svc.whyCalls).toEqual(['e1']);
+    if (r.ok) expect(r.value.exposures).toEqual([]);
   });
 });

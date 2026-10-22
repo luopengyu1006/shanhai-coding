@@ -8,6 +8,11 @@ import { MIGRATION_006_SESSION_ACTIVE_MODEL_ID_SQL } from './migrations/006_sess
 import { MIGRATION_007_HUMAN_INPUT_PENDING_SQL } from './migrations/007_human_input_pending.ts';
 import { MIGRATION_008_TURN_CHECKPOINT_SQL } from './migrations/008_turn_checkpoint.ts';
 import { MIGRATION_009_SESSION_PROMPT_TRANSCRIPT_SQL } from './migrations/009_session_prompt_transcript.ts';
+import { MIGRATION_010_MEMORY_RETRIEVAL_SQL } from './migrations/010_memory_retrieval.ts';
+import { MIGRATION_011_MEMORY_PACK_SQL } from './migrations/011_memory_pack.ts';
+import { MIGRATION_012_MEMORY_ATTRIBUTION_SQL } from './migrations/012_memory_attribution.ts';
+import { MIGRATION_013_MEMORY_GOVERNANCE_SQL } from './migrations/013_memory_governance.ts';
+import { MIGRATION_014_MEMORY_ROLLBACK_LOCK_SQL } from './migrations/014_memory_rollback_lock.ts';
 
 export interface Migration {
   version: number;
@@ -65,6 +70,36 @@ export const MIGRATIONS: readonly Migration[] = [
     version: 9,
     description: 'session_prompt_transcript',
     sql: MIGRATION_009_SESSION_PROMPT_TRANSCRIPT_SQL,
+  },
+  // P0/P1：记忆 FTS5 倒排 + 向量 BLOB + 曝光日志
+  {
+    version: 10,
+    description: 'memory_retrieval',
+    sql: MIGRATION_010_MEMORY_RETRIEVAL_SQL,
+  },
+  // P2：稳定记忆包（缓存前缀内、按 epoch 发布、内容寻址、可回滚）
+  {
+    version: 11,
+    description: 'memory_pack',
+    sql: MIGRATION_011_MEMORY_PACK_SQL,
+  },
+  // P3：归因 + utility（价值闭环）
+  {
+    version: 12,
+    description: 'memory_attribution',
+    sql: MIGRATION_012_MEMORY_ATTRIBUTION_SQL,
+  },
+  // P4：触发式记忆 + 待确认队列 + 固化记录
+  {
+    version: 13,
+    description: 'memory_governance',
+    sql: MIGRATION_013_MEMORY_GOVERNANCE_SQL,
+  },
+  // P4/P5：Pack 回滚锁定 + 固化跨进程租约锁
+  {
+    version: 14,
+    description: 'memory_rollback_lock',
+    sql: MIGRATION_014_MEMORY_ROLLBACK_LOCK_SQL,
   },
 ];
 

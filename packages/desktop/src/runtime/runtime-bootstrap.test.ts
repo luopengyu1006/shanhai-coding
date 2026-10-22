@@ -71,7 +71,7 @@ describe('Runtime bootstrap', () => {
     const spyService = {
       async search() {
         called = true;
-        return [];
+        return { hits: [], hasMore: false };
       },
     };
     // 通过 orchestrator 拿到的 services（公开访问）注入到 ctx。
