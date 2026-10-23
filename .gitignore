@@ -51,6 +51,8 @@ desktop.ini
 resources/bin/
 resources/models/
 resources/native/
+# prebuild 从 apps/renderer/dist 拷入的 UI 产物（生成物，不入版本控制）
+packages/desktop/resources/renderer/
 
 eval/reports/
 
@@ -67,3 +69,6 @@ stats.html
 
 # F-2：shanhai run 真跑后的运行时产物（SQLite + backup manifest JSON）
 /.shanhai/
+# 桌面端 dev 模式的 userData（Electron userData 被重定向到这里，见 main.ts bootstrapElectronEntry）
+#   含 shanhai.db / models.json（含 apiKey）/ Chromium Cache —— 全部是本机私有数据
+/.shanhai-dev/

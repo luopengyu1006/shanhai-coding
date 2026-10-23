@@ -1,7 +1,9 @@
 {
   "name": "@shanhai/desktop",
   "private": true,
-  "version": "0.0.0",
+  "version": "0.1.0",
+  "description": "山海烛龙 · shanhai-coding 桌面客户端",
+  "author": "Shanhai",
   "type": "module",
   "main": "./electron-main.cjs",
   "exports": {
@@ -14,7 +16,8 @@
     "build": "tsc -b",
     "typecheck": "tsc -b",
     "dev": "node ./scripts/dev.mjs",
-    "dist": "electron-builder --publish never",
+    "bundle": "node ./scripts/bundle-main.mjs",
+    "dist": "pnpm build && pnpm bundle && electron-builder --publish never",
     "prebuild": "node ./scripts/prebuild.mjs",
     "prebuild:whitelist": "node ./scripts/sync-preload-whitelist.mjs",
     "build:icon": "node ./scripts/build-icon.mjs",
@@ -22,6 +25,9 @@
     "lint": "biome check ."
   },
   "dependencies": {
+    "better-sqlite3": "^11.3.0"
+  },
+  "devDependencies": {
     "@shanhai/cli": "workspace:*",
     "@shanhai/contracts": "workspace:*",
     "@shanhai/guard": "workspace:*",
@@ -30,16 +36,16 @@
     "@shanhai/providers": "workspace:*",
     "@shanhai/retrieval": "workspace:*",
     "@shanhai/storage": "workspace:*",
-    "@shanhai/tools-builtin": "workspace:*"
-  },
-  "devDependencies": {
+    "@shanhai/tools-builtin": "workspace:*",
     "electron": "33.0.0",
     "electron-builder": "^25.1.8",
+    "esbuild": "^0.28.2",
     "sharp": "^0.34.1"
   },
   "build": {
     "appId": "dev.shanhai.coding",
     "productName": "山海编码",
+    "electronDist": "node_modules/electron/dist",
     "artifactName": "${productName}-${version}-${os}-${arch}.${ext}",
     "asar": true,
     "asarUnpack": [
@@ -53,13 +59,15 @@
     ],
     "files": [
       "dist/**",
+      "!dist/**/*.test.js",
       "electron-main.cjs",
+      "preload.js",
       "package.json",
       "resources/**",
       "!**/*.map",
       "!**/*.tsbuildinfo"
     ],
-    "npmRebuild": true,
+    "npmRebuild": false,
     "directories": {
       "output": "release",
       "buildResources": "resources"
@@ -79,17 +87,19 @@
           ]
         }
       ],
-      "icon": "resources/icons/icon.ico",
-      "signAndEditExecutable": false,
-      "artifactName": "${productName}-Setup-${version}-win-${arch}.${ext}"
+      "icon": "resources/icons/icon.ico"
     },
     "nsis": {
+      "artifactName": "${productName}-Setup-${version}-${arch}.${ext}",
       "oneClick": false,
       "perMachine": false,
       "allowToChangeInstallationDirectory": true,
       "createDesktopShortcut": true,
       "shortcutName": "山海编码",
       "differentialPackage": false
+    },
+    "portable": {
+      "artifactName": "${productName}-Portable-${version}-${arch}.${ext}"
     },
     "mac": {
       "target": [

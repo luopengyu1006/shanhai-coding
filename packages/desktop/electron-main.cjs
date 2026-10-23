@@ -13,6 +13,15 @@
 
 let launched = false;
 
+// 是否运行在安装包内。
+//   不能用 app.isPackaged：它由 process.defaultApp 推导，而 dev 的 `electron .`
+//   （dev.mjs 就是以 ['.'] + cwd=desktop 启动）同样会得到 true —— 用它分流会让
+//   dev 误读 dist/main.bundle.js 的陈旧快照。
+//   安装包里本文件位于 resources/app.asar 内，dev 下就是源码目录，据此判定。
+function isPackagedApp() {
+  return __dirname.includes('app.asar');
+}
+
 // §19 M6-02 / ADR-0074：better-sqlite3 Electron ABI 覆盖。
 //
 //   pnpm 11 isolated linker 把 better-sqlite3 物理放在 .pnpm 共享目录，
@@ -31,6 +40,10 @@ let launched = false;
 (function installBetterSqlite3AbiSwap() {
   // 仅 Electron 主进程做这件事（utility / renderer 不需要，原生模块只在主进程加载）
   if (process.type !== 'browser') return;
+  // 打包态直接跳过：这只是开发期 hack（让 storage 单测的 Node ABI 与 Electron ABI
+  // 共用一份 .pnpm 产物）。安装目录通常不可写，且 asar 内也没有 .cache/ 与兄弟包，
+  // 跑下去只会在用户机器上抛 EPERM。
+  if (isPackagedApp()) return;
   const path = require('node:path');
   const fs = require('node:fs');
   const { createRequire } = require('node:module');
@@ -86,17 +99,25 @@ let launched = false;
 
 async function main() {
   launched = true;
+  // 打包态加载 esbuild 单文件产物（workspace 包已内联，node_modules 只剩 better-sqlite3）。
+  // dev 仍然加载 tsc 产物 dist/index.js —— 两条路径结构性隔离，dev 永远不会读到
+  // 上一次 pnpm dist 留下的陈旧 bundle。
+  const isPackaged = isPackagedApp();
+  const entrySpecifier = isPackaged ? './dist/main.bundle.js' : './dist/index.js';
   let dist;
   try {
-    dist = await import('./dist/index.js');
+    dist = await import(entrySpecifier);
   } catch (err) {
     const code = err && typeof err === 'object' ? err.code : null;
     if (code === 'ERR_MODULE_NOT_FOUND' || code === 'MODULE_NOT_FOUND') {
       // §0.1 硬规则 10：缺产物 → 明确指引而非静默失败
       console.error(
-        '[shanhai] electron-main: ./dist/index.js 未找到。\n' +
-          '          这是 @shanhai/desktop 的 tsc -b 产物。\n' +
-          '          请先运行 `pnpm --filter @shanhai/desktop build` 后再启动 Electron。',
+        `[shanhai] electron-main: ${entrySpecifier} 未找到。\n` +
+          (isPackaged
+            ? '          安装包损坏或未执行 bundle 步骤。\n' +
+              '          请重新运行 pnpm --filter @shanhai/desktop dist。\n'
+            : '          这是 @shanhai/desktop 的 tsc -b 产物。\n' +
+              '          请先运行 `pnpm --filter @shanhai/desktop build` 后再启动 Electron。\n'),
       );
       process.exit(1);
       return;

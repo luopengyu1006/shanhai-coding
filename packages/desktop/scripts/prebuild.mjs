@@ -11,12 +11,24 @@
 //   §0.1 hard rule 9：不在本卡做 SPEC 外工作 —— 不接 §M6-02 native rebuild 流水线（CI 卡）；
 //   不接 §M6-05 首次启动引导（v2）；不动 §18.1 之外的配置。
 
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const desktopDir = resolve(here, '..');
+
+// pnpm 二进制在 Windows PATH 里通常是 pnpm.cmd，spawn 需要显式区分
+const pnpmBin = process.platform === 'win32' ? 'pnpm.cmd' : 'pnpm';
 
 const log = (msg) => process.stdout.write(`[shanhai:prebuild] ${msg}\n`);
 
@@ -195,6 +207,138 @@ mkdirSync(join(desktopDir, 'release'), { recursive: true });
 writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), 'utf-8');
 log(`manifest written to ${manifestPath}`);
 
+// ─── 5) renderer 产物 → resources/renderer ────────────────────────────────
+//
+//   electron-builder 的 files 只收 desktop 包内的文件，apps/renderer/dist 在兄弟目录
+//   → 必须拷进来才能进安装包。dev 链路完全不受影响（dev 仍用 vite dev server，
+//   从不读 resources/renderer）。
+//
+//   打包后由 main.ts 的 isPackagedApp 分支以 file:// 加载
+//   <app.getAppPath()>/resources/renderer/index.html。
+//
+//   §关键：必须保证打进去的是「最新」renderer，而不是上次构建留下的陈旧快照。
+//     历史事故：apps/renderer/dist 停留在 10-20，而源码已提交到 10-23，
+//     prebuild 忠实地复制了陈旧产物 → 安装包里没有新功能，dev 与打包表现不一致。
+//     根因是 prebuild 只「复制」，从不「构建」，且 dist 脚本绕过了 build 链。
+//
+//   策略（自动重建）：
+//     · 缺产物 → 调 renderer build
+//     · 产物陈旧（任一输入文件 mtime > dist/index.html mtime）→ 调 renderer build
+//     · 产物新鲜 → 直接复制
+//   选自动重建而非 fail：dist 本就是发布命令，多花几秒换「不会悄悄打出旧包」。
+const rendererDist = resolve(desktopDir, '..', '..', 'apps', 'renderer', 'dist');
+const rendererIndex = join(rendererDist, 'index.html');
+const rendererPkgDir = resolve(desktopDir, '..', '..', 'apps', 'renderer');
+const rendererSrc = join(rendererPkgDir, 'src');
+const rendererTarget = join(desktopDir, 'resources', 'renderer');
+
+// 陈旧判定的输入集合：
+//   · renderer/src/**            —— UI 源码
+//   · renderer/index.html        —— vite 入口模板
+//   · renderer/vite.config.ts    —— 构建配置
+//   · packages/contracts/src/**  —— renderer 的 runtime dependency（类型 + 运行时常量）
+//     漏掉 contracts 会导致：contracts 改了但 renderer 产物没重建 → 打包版行为与 dev 不一致。
+const staleInputs = [
+  rendererSrc,
+  join(rendererPkgDir, 'index.html'),
+  join(rendererPkgDir, 'vite.config.ts'),
+  resolve(desktopDir, '..', 'contracts', 'src'),
+];
+
+// 收集上述输入的最新 mtime（用于陈旧判定）
+function latestSourceMtime(paths) {
+  let latest = 0;
+  const visit = (p) => {
+    let st;
+    try {
+      st = statSync(p);
+    } catch {
+      return;
+    }
+    if (st.isDirectory()) {
+      let entries;
+      try {
+        entries = readdirSync(p, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const e of entries) visit(join(p, e.name));
+    } else if (st.isFile()) {
+      if (st.mtimeMs > latest) latest = st.mtimeMs;
+    }
+  };
+  for (const p of paths) visit(p);
+  return latest;
+}
+
+// 触发 renderer 构建（从 desktop 目录执行，pnpm --filter 会向上定位 workspace root）
+//
+//   顺序要点：必须先确保 @shanhai/contracts 的 dist 是新的，再构建 renderer。
+//     renderer 的 vite build 会把 contracts 内联进 bundle（它走 packages/contracts/dist），
+//     而 prebuild 跑在 desktop 的 `tsc -b` 之前 —— 若 contracts 源码比 dist 新，
+//     重建出的 renderer 会内联旧 contracts，打包版与 dev 再次不一致。
+function runPnpm(args, label) {
+  const r = spawnSync(pnpmBin, args, {
+    cwd: desktopDir,
+    stdio: 'inherit',
+    shell: process.platform === 'win32',
+  });
+  if (r.status !== 0) {
+    log(`ERROR: ${label} failed (exit ${r.status})`);
+    return false;
+  }
+  return true;
+}
+
+function buildRenderer() {
+  // 先补齐 contracts（renderer 的 runtime dependency）
+  const contractsSrc = resolve(desktopDir, '..', 'contracts', 'src');
+  const contractsDist = resolve(desktopDir, '..', 'contracts', 'dist');
+  const contractsDistIndex = join(contractsDist, 'index.js');
+  const contractsStale =
+    !existsSync(contractsDistIndex) ||
+    latestSourceMtime([contractsSrc]) > statSync(contractsDistIndex).mtimeMs;
+  if (contractsStale) {
+    log('contracts dist missing or stale -> running `pnpm --filter @shanhai/contracts build`');
+    if (!runPnpm(['--filter', '@shanhai/contracts', 'build'], 'contracts build')) {
+      return false;
+    }
+  }
+
+  log('renderer dist missing or stale -> running `pnpm --filter renderer build`');
+  if (!runPnpm(['--filter', 'renderer', 'build'], 'renderer build')) {
+    return false;
+  }
+  return existsSync(rendererIndex);
+}
+
+let needsBuild = !existsSync(rendererIndex);
+let reason = 'missing';
+if (!needsBuild) {
+  const distMtime = statSync(rendererIndex).mtimeMs;
+  const srcMtime = latestSourceMtime(staleInputs);
+  if (srcMtime > distMtime) {
+    needsBuild = true;
+    reason = 'stale';
+  }
+}
+
+if (needsBuild) {
+  log(`renderer dist ${reason} (dist=${existsSync(rendererIndex) ? 'exists' : 'absent'})`);
+  if (!buildRenderer()) {
+    log('ERROR: renderer build did not produce index.html.');
+    log('  -> packaged app will have NO UI. Fix the renderer build, then retry.');
+    process.exit(1);
+  }
+}
+
+rmSync(rendererTarget, { recursive: true, force: true });
+cpSync(rendererDist, rendererTarget, {
+  recursive: true,
+  filter: (src) => !src.endsWith('.map'),
+});
+log(`copied renderer dist -> ${rendererTarget}`);
+
 // ─── 4) §P2-D — 同步 preload.js 的 IPC_WHITELIST（sandbox CJS 不能 require ESM）────
 //
 //   背景：preload.js 在 sandbox 下不能 require dist 的 ESM 编译产物，
@@ -204,7 +348,6 @@ log(`manifest written to ${manifestPath}`);
 try {
   const syncScript = resolve(here, 'sync-preload-whitelist.mjs');
   if (existsSync(syncScript)) {
-    const { spawnSync } = await import('node:child_process');
     const r = spawnSync(process.execPath, [syncScript], { stdio: 'inherit' });
     if (r.status !== 0) {
       log(`preload-whitelist sync exited with code ${r.status} (non-fatal)`);

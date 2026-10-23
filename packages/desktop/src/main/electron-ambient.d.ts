@@ -6,6 +6,7 @@ declare module 'electron' {
     quit(): void;
     whenReady(): Promise<void>;
     getPath(name: string): string;
+    setPath(name: string, value: string): void;
     isReady(): boolean;
     requestSingleInstanceLock(): boolean;
     getAppPath(): string;
@@ -86,7 +87,8 @@ declare module 'electron' {
 
 declare module 'node:url' {
   export function fileURLToPath(url: string): string;
-  export function pathToFileURL(path: string): string;
+  /** 真实返回 URL 对象；这里只声明本仓库用到的 href 字段 */
+  export function pathToFileURL(path: string): { href: string };
 }
 
 declare const __dirname: string;

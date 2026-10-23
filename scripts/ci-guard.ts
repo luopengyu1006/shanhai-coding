@@ -22,7 +22,10 @@ interface GuardResult {
   details: string[];
 }
 
-const IGNORE_DIRS = new Set(['node_modules', 'dist', '.git', 'tmp']);
+// 'release'：electron-builder 的安装包输出目录（win-unpacked 内含 Electron 自带的
+//   LICENSES.chromium.html 等 CRLF 文件）。它已被 .gitignore 排除，但 walk() 只看
+//   目录名不读 gitignore —— 不跳过会让打包后守卫恒定误报。
+const IGNORE_DIRS = new Set(['node_modules', 'dist', '.git', 'tmp', 'release']);
 const ALLOW_CRLF_EXTS = new Set(['.cmd', '.bat', '.ps1', '.crlf-fixture']);
 const TEXT_EXTS_FOR_BOM_SCAN = new Set([
   '.ts',

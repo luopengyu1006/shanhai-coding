@@ -103,8 +103,15 @@ function parsePkgDeps(pkgJsonPath: string): Set<string> {
   if (!existsSync(pkgJsonPath)) return deps;
   const data = JSON.parse(readFileSync(pkgJsonPath, 'utf-8')) as {
     dependencies?: Record<string, string>;
+    devDependencies?: Record<string, string>;
   };
-  for (const name of Object.keys(data.dependencies ?? {})) {
+  // 同时认 dependencies 与 devDependencies：workspace 包在打包时被内联进主进程单文件，
+  // 因而 @shanhai/desktop 把它们放在 devDependencies（生产依赖图只留 better-sqlite3）。
+  // 校验意图不变——「导入了就必须声明」，只是声明位置允许两处之一。
+  for (const name of [
+    ...Object.keys(data.dependencies ?? {}),
+    ...Object.keys(data.devDependencies ?? {}),
+  ]) {
     if (name.startsWith('@shanhai/')) {
       deps.add(name.slice('@shanhai/'.length));
     }

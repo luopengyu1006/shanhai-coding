@@ -18,7 +18,7 @@
  */
 
 import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import type {
   AgentEvent,
   IpcChannel,
@@ -115,6 +115,9 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
   } = await import('electron');
 
   // §11.7：单实例锁
+  //   注意：Electron 的单实例锁（Windows 上是按 userData 路径派生的 named mutex）
+  //   必须在 setPath('userData') 之后调用 —— 否则锁名仍指向默认 userData，
+  //   dev 与安装包会互相抢锁。startDesktop 之前已由 bootstrapElectronEntry 完成分流。
   if (!app.requestSingleInstanceLock()) {
     app.quit();
     throw new Error('shanhai desktop: another instance is running');
@@ -1332,13 +1335,55 @@ export async function bootstrapElectronEntry(): Promise<void> {
   const explicitUrl = process.env['SHANHAI_RENDERER_URL'];
   const explicitPort = Number.parseInt(process.env['SHANHAI_RENDERER_PORT'] ?? '', 10);
   const port = Number.isFinite(explicitPort) && explicitPort > 0 ? explicitPort : 5173;
-  const rendererEntry = explicitUrl ?? `http://127.0.0.1:${port}`;
-  const preloadEntry = process.env['SHANHAI_PRELOAD_ENTRY'] ?? join(process.cwd(), 'preload.js');
+  // 打包态：renderer 产物由 prebuild 拷进 resources/renderer（见 scripts/prebuild.mjs）。
+  //   优先级刻意保持 explicitUrl 最高——start.ps1 的 file:// 模式依赖这个覆盖点；
+  //   是否走内置产物只在「没有显式覆盖」时才决定，因此 dev 链路行为与改造前一致。
+  //
+  //   注意：这里不能用 app.isPackaged —— 它由 process.defaultApp 推导，而 dev 的
+  //   `electron .`（dev.mjs 就是以 ['.'] 启动）同样会返回 true，会把 dev 误判成安装包。
+  //   安装包内 getAppPath() 是 .../resources/app.asar，dev 下是源码包目录。
+  const appPath = app.getAppPath();
+  const isPackagedApp = appPath.includes('app.asar');
+
+  // §数据目录隔离：dev 与安装包各用各的 dataDir / userData。
+  //
+  //   背景：此前两者都落在 app.getPath('userData')（由 app.name=@shanhai/desktop 推导，
+  //   dev 与 asar 内 package.json 同名 → 路径完全相同），带来三个问题：
+  //     1) 单实例锁互斥 —— 锁名按 userData 派生，打包版开着时 dev 直接起不来；
+  //     2) 数据污染 —— runMigrations 含 DROP TABLE 重建（003），dev 加迁移会改用户正式库；
+  //     3) 密钥同源 —— models.json 明文存 apiKey，dev 的实验配置会流进正式用户目录。
+  //
+  //   做法：dev 指向 <repo>/.shanhai-dev，并通过 app.setPath('userData') 真正改掉
+  //     Electron 侧的 userData —— 因为单实例锁与 Chromium 缓存（Cache/GPUCache/
+  //     Local Storage 等，实测可达数 GB）都挂在 userData 上，只改传给 runtime 的
+  //     dataDir 并不能让它们分流。
+  //
+  //   顺序约束：setPath 必须在 startDesktop 内的 requestSingleInstanceLock() 之前，
+  //     本函数满足这一点（setPath 在此，锁在 startDesktop 里）。
+  //
+  //   SHANHAI_DATA_DIR 仍是最高优先级（start.ps1 / CI 可显式指定），且保持向后兼容。
+  if (!isPackagedApp) {
+    const devUserData = join(appPath, '..', '..', '.shanhai-dev');
+    app.setPath('userData', devUserData);
+    console.warn(`[shanhai] dev mode: userData -> ${devUserData}`);
+  }
+
+  const packagedRendererEntry = pathToFileURL(
+    join(appPath, 'resources', 'renderer', 'index.html'),
+  ).href;
+  const rendererEntry =
+    explicitUrl ?? (isPackagedApp ? packagedRendererEntry : `http://127.0.0.1:${port}`);
+  // preload 同理：dev 沿用 process.cwd()（dev.mjs 以 desktop 包为 cwd），
+  //   打包态必须走 app.getAppPath()——安装后 cwd 是快捷方式的「起始位置」，不可依赖。
+  const preloadEntry =
+    process.env['SHANHAI_PRELOAD_ENTRY'] ??
+    (isPackagedApp ? join(appPath, 'preload.js') : join(process.cwd(), 'preload.js'));
 
   try {
     await startDesktop({
       rendererEntry,
       preloadEntry,
+      // dev 已把 userData 改到 .shanhai-dev，故 getPath 在两种形态下都返回正确目录
       dataDir: process.env['SHANHAI_DATA_DIR'] ?? app.getPath('userData'),
       devTools: process.env['SHANHAI_DEVTOOLS'] === '1',
     });
