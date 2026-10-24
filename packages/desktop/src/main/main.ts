@@ -26,6 +26,8 @@ import type {
   IpcRequestEnvelope,
   IpcResponseEnvelope,
   MemoryEntry,
+  MissionPickDocParams,
+  MissionPickDocResult,
   RunId,
   SessionId,
   WorkspaceLaunchParams,
@@ -51,6 +53,7 @@ import {
   type MemoryEntryView,
   readMemoryInjectionEnabled,
 } from '../ipc/memory-settings-handler.ts';
+import { attachMissionIpc, createMissionService } from '../ipc/mission-handler.ts';
 import { attachModelsSettingsIpc } from '../ipc/models-settings-handler.ts';
 import { PermissionBroker } from '../ipc/permission-broker.ts';
 import { webContentsSink } from '../ipc/webcontents-sink.ts';
@@ -61,6 +64,7 @@ import {
   resolveSessionWindowTokens,
   selectDesktopProvider,
 } from '../runtime/llm-bridge.ts';
+import { createDesktopMissionRunner } from '../runtime/mission-runner.ts';
 import { bootstrapRuntime, type RuntimeHandle } from '../runtime/runtime-bootstrap.ts';
 import { resolveLaunchRoot, spawnWorkspaceTerminal } from '../workspace/launch-workspace.ts';
 import { WorkspaceService } from '../workspace/workspace-service.ts';
@@ -1133,6 +1137,34 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
     ),
   );
 
+  // ─── 任务书（Mission）：规格驱动开发 ─────────────────────────────────────
+  //   与 CLI 共用 @shanhai/cli 的执行器（状态机 / 防作弊 / CHANGELOG / 阶段门禁）。
+  //   cwd = 当前激活工作区（规格文件所在目录）；过程事件通过独立通道推给 renderer。
+  const missionService = createMissionService({
+    getWorkspaceRoot: () => workspaces.getActiveRoot(),
+    createRunner: (args) =>
+      createDesktopMissionRunner({
+        dataDir: args.dataDir,
+        catalogDataDir: opts.dataDir,
+        timeoutSec: args.timeoutSec,
+      }),
+    onEvent: (event) => {
+      if (window.isDestroyed()) return;
+      try {
+        window.webContents.send('shanhai.mission.event', event);
+      } catch {
+        /* 窗口关闭路径上 webContents 可能不可用 */
+      }
+    },
+  });
+  attachMissionIpc({
+    ipcMain,
+    wrapHandler,
+    service: missionService,
+    pickDoc: (params: MissionPickDocParams): Promise<MissionPickDocResult> =>
+      pickMissionDoc(window, workspaces.getActiveRoot(), params),
+  });
+
   // §B.3.c：用 webContents 装一个真 sink（替代原 console-like 占位）。
   //   链路：runtime 事件 → IpcRouter.route → this.sink.send → webContents.send('shanhai.event', env)。
   const sink = webContentsSink(window.webContents);
@@ -1249,6 +1281,34 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
 function focusMainWindow(): void {
   // 仅聚焦当前已开窗口；多窗口逻辑留待 M6
   // BrowserWindow.getAllWindows() 在 ambient 中未声明；此处省略
+}
+
+/** 任务书文档选择：走 Electron dialog（主进程直挂，renderer 不碰文件系统） */
+async function pickMissionDoc(
+  window: BrowserWindow,
+  activeRoot: string | null,
+  params: MissionPickDocParams,
+): Promise<MissionPickDocResult> {
+  const { dialog } = await import('electron');
+  const label =
+    params.kind === 'decisions'
+      ? '裁决文档（DECISIONS.md）'
+      : params.kind === 'changelog'
+        ? '变更流水（CHANGELOG.md）'
+        : '规格文档（AgentHub.md）';
+  const defaultDir = (params.workspaceRoot ?? activeRoot ?? '').trim();
+  const result = await dialog.showOpenDialog(window, {
+    title: `选择${label}`,
+    buttonLabel: '选择此文件',
+    properties: ['openFile'],
+    filters: [{ name: 'Markdown', extensions: ['md', 'markdown', 'txt'] }],
+    ...(defaultDir.length > 0 ? { defaultPath: defaultDir } : {}),
+  });
+  const picked = result.filePaths[0];
+  if (result.canceled || picked === undefined) {
+    return { cancelled: true, path: null };
+  }
+  return { cancelled: false, path: picked };
 }
 
 // ─── Electron 自执行入口检测 ─────────────────

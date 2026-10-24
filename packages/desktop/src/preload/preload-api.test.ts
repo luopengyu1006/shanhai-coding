@@ -70,6 +70,28 @@ describe('Preload bridge', () => {
     const list = bridge.getWhitelistedChannels();
     expect(list).toBe(IPC_WHITELIST);
   });
+
+  it('onMissionEvent 转发任务书事件；未注入订阅时安全降级', () => {
+    const received: unknown[] = [];
+    const slot: { fn: ((event: unknown) => void) | null } = { fn: null };
+    const bridge = createPreloadBridge({
+      ipcInvoke: async () => ({}) as never,
+      ipcSubscribe: () => () => undefined,
+      ipcMissionSubscribe: (handler) => {
+        slot.fn = handler as (event: unknown) => void;
+        return () => undefined;
+      },
+    });
+    bridge.onMissionEvent((event) => received.push(event));
+    slot.fn?.({ kind: 'mission.attempt.finished', ts: '', taskId: 'T0.1', data: {} });
+    expect(received).toHaveLength(1);
+
+    const fallback = createPreloadBridge({
+      ipcInvoke: async () => ({}) as never,
+      ipcSubscribe: () => () => undefined,
+    });
+    expect(typeof fallback.onMissionEvent(() => undefined)).toBe('function');
+  });
 });
 
 // §19 M5-08 / ADR-0042 Step 1：subscribeSession 行为

@@ -6,6 +6,9 @@ export * from './context/context-budget.ts';
 export * from './context/context-compactor.ts';
 export * from './cost/global-cost-cap.ts';
 export * from './memory/index.ts';
+// W1 mission 层：规格任务书编译（spec → backlog + 契约锁）
+//   与既有 run 路径完全解耦：只做纯解析/哈希，不启动 orchestrator、不写工作区。
+export * from './mission/index.ts';
 export * from './orchestrator/human-input-bridge.ts';
 export * from './orchestrator/human-input-resume-store.ts';
 export * from './orchestrator/orchestrator.ts';

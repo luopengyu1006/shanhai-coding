@@ -1255,6 +1255,8 @@ describe('Orchestrator cacheControl (J-4 / ADR-0033 L2.7)', () => {
         //   * memory 段以 '# 长期记忆' / '<memory>' 开头（开关关时为空串，不注入）
         // 注意：不做 content.length > 0 过滤 —— orchestrator 的
         // CACHE_PREFIX_EXCLUDED 只看 section name，空段同样计入 stableSystemCount。
+        // 注意：markers 必须匹配「段首」而不是任意包含 —— system.core 正文里
+        // 也出现了 `<memory>` 字样（安全提示），用 includes 会把核心段误判为易变段。
         const UNSTABLE_MARKERS = [
           '# 会话状态',
           '# 工作流',
@@ -1265,7 +1267,7 @@ describe('Orchestrator cacheControl (J-4 / ADR-0033 L2.7)', () => {
         const isStableSystem = (m: (typeof req.messages)[number]): boolean =>
           m.role === 'system' &&
           typeof m.content === 'string' &&
-          !UNSTABLE_MARKERS.some((marker) => (m.content as string).includes(marker));
+          !UNSTABLE_MARKERS.some((marker) => (m.content as string).trimStart().startsWith(marker));
         const stableSystemCount = req.messages.filter(isStableSystem).length;
         const last = req.messages[req.messages.length - 1];
         captured = {

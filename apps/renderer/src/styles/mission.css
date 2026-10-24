@@ -1,0 +1,715 @@
+/* ============================================================================
+ * mission.css — 任务书（规格驱动开发）抽屉
+ *
+ * 视觉：沿用烛照篇的玄夜 / 朱砂 / 青玉 / 铜金语汇；
+ * 结构：文档定位 → 规格摘要 → 执行控制 → 阶段任务表 → 最近结果 → 日志 → 报告。
+ * ========================================================================== */
+
+.zh-drawer-root--mission .zh-drawer--mission {
+  width: 560px;
+}
+
+.zh-mission {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  font-family: var(--zh-font-serif);
+  color: var(--zh-ink);
+}
+
+.zh-mission-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.zh-mission-title-block {
+  min-width: 0;
+}
+
+.zh-mission-title {
+  margin: 0;
+  font-size: 15px;
+  letter-spacing: 0.08em;
+  color: var(--zh-ink);
+}
+
+.zh-mission-path {
+  margin: 4px 0 0;
+  font-family: var(--zh-font-mono);
+  font-size: 10px;
+  color: var(--zh-ink-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.zh-mission-btn {
+  padding: 5px 10px;
+  font-family: var(--zh-font-serif);
+  font-size: 11px;
+  letter-spacing: 0.12em;
+  color: var(--zh-ink-soft);
+  background: var(--zh-bg-inset);
+  border: 1px solid var(--zh-ink-dim);
+  border-radius: var(--zh-r-1);
+  cursor: pointer;
+  transition:
+    background var(--zh-motion-fast) var(--zh-ease),
+    color var(--zh-motion-fast) var(--zh-ease),
+    border-color var(--zh-motion-fast) var(--zh-ease);
+}
+
+.zh-mission-btn:hover:not(:disabled) {
+  color: var(--zh-ink);
+  border-color: var(--zh-bronze);
+}
+
+.zh-mission-btn--primary {
+  color: #fff5e8;
+  background: linear-gradient(160deg, var(--zh-vermilion), var(--zh-vermilion-deep));
+  border-color: var(--zh-vermilion-deep);
+}
+
+.zh-mission-btn--danger {
+  color: var(--zh-vermilion-strong);
+  border-color: rgba(226, 59, 43, 0.45);
+}
+
+.zh-mission-btn--danger:hover:not(:disabled) {
+  color: #fff5e8;
+  background: var(--zh-vermilion-deep);
+  border-color: var(--zh-vermilion-deep);
+}
+
+/* ─── 页签 ─────────────────────────────────────────────────── */
+
+.zh-mission-tabs {
+  display: flex;
+  gap: 4px;
+  padding-bottom: 2px;
+  border-bottom: 1px solid var(--zh-ink-dim);
+}
+
+.zh-mission-tab {
+  position: relative;
+  padding: 4px 10px 6px;
+  font-family: var(--zh-font-serif);
+  font-size: 11px;
+  letter-spacing: 0.12em;
+  color: var(--zh-ink-dim);
+  background: none;
+  border: none;
+  cursor: pointer;
+  transition: color var(--zh-motion-fast) var(--zh-ease);
+}
+
+.zh-mission-tab:hover {
+  color: var(--zh-ink-soft);
+}
+
+.zh-mission-tab[data-active="true"] {
+  color: var(--zh-bronze-strong);
+}
+
+.zh-mission-tab[data-active="true"]::after {
+  content: "";
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  bottom: -3px;
+  height: 2px;
+  background: linear-gradient(90deg, transparent, var(--zh-bronze), transparent);
+}
+
+.zh-mission-tab-count {
+  display: inline-block;
+  margin-left: 5px;
+  padding: 0 5px;
+  font-family: var(--zh-font-mono);
+  font-size: 9px;
+  color: var(--zh-ink-soft);
+  background: var(--zh-bg-inset);
+  border: 1px solid var(--zh-ink-dim);
+  border-radius: 999px;
+}
+
+/* ─── 执行历史 ─────────────────────────────────────────────── */
+
+.zh-mission-history {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  max-height: 70vh;
+  overflow: auto;
+  padding-right: 2px;
+}
+
+.zh-mission-history-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.zh-mission-history-task {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 8px 10px;
+  background: var(--zh-bg-inset);
+  border-left: 2px solid var(--zh-ink-dim);
+  border-radius: 0 var(--zh-r-1) var(--zh-r-1) 0;
+}
+
+.zh-mission-history-task[data-status="passed"] {
+  border-left-color: #7fb08a;
+}
+
+.zh-mission-history-task[data-status="failed"],
+.zh-mission-history-task[data-status="blocked"],
+.zh-mission-history-task[data-status="phase_gate_failed"] {
+  border-left-color: var(--zh-vermilion);
+}
+
+.zh-mission-history-task[data-status="interrupted"],
+.zh-mission-history-task[data-status="awaiting_human"],
+.zh-mission-history-task[data-status="budget_exceeded"] {
+  border-left-color: var(--zh-bronze);
+}
+
+.zh-mission-history-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+}
+
+.zh-mission-history-head time {
+  margin-left: auto;
+  font-family: var(--zh-font-mono);
+  font-size: 9px;
+  color: var(--zh-ink-dim);
+}
+
+.zh-mission-history-evidence {
+  font-family: var(--zh-font-mono);
+  font-size: 9px;
+  color: var(--zh-ink-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.zh-mission-history-attempts,
+.zh-mission-history-batches {
+  width: 100%;
+  border-collapse: collapse;
+  font-family: var(--zh-font-mono);
+  font-size: 9px;
+  color: var(--zh-ink-soft);
+}
+
+.zh-mission-history-attempts th,
+.zh-mission-history-batches th {
+  padding: 3px 4px;
+  font-weight: 400;
+  text-align: left;
+  letter-spacing: 0.08em;
+  color: var(--zh-ink-dim);
+  border-bottom: 1px solid var(--zh-ink-dim);
+}
+
+.zh-mission-history-attempts td,
+.zh-mission-history-batches td {
+  padding: 3px 4px;
+  border-bottom: 1px dashed rgba(127, 111, 86, 0.18);
+  max-width: 170px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.zh-mission-history-attempts tr[data-outcome="passed"] td:nth-child(2) {
+  color: #7fb08a;
+}
+
+.zh-mission-history-attempts tr[data-outcome="interrupted"] td:nth-child(2),
+.zh-mission-history-attempts tr[data-outcome="blocked"] td:nth-child(2),
+.zh-mission-history-attempts tr[data-outcome="error"] td:nth-child(2),
+.zh-mission-history-attempts tr[data-outcome="acceptance_failed"] td:nth-child(2) {
+  color: var(--zh-vermilion-strong);
+}
+
+.zh-mission-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.zh-mission-error {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+  padding: 8px 10px;
+  font-size: 11px;
+  color: var(--zh-vermilion-strong);
+  background: var(--zh-vermilion-soft);
+  border: 1px solid rgba(226, 59, 43, 0.35);
+  border-radius: var(--zh-r-1);
+}
+
+.zh-mission-busy {
+  margin: 0;
+  font-size: 11px;
+  color: var(--zh-bronze-strong);
+}
+
+.zh-mission-empty {
+  margin: 0;
+  font-size: 11px;
+  color: var(--zh-ink-dim);
+}
+
+/* ─── 文档定位 ─────────────────────────────────────────────── */
+
+.zh-mission-docs {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  background: var(--zh-bg-inset);
+  border: 1px solid var(--zh-ink-dim);
+  border-radius: var(--zh-r-1);
+}
+
+.zh-mission-doc {
+  display: grid;
+  grid-template-columns: 34px 1fr auto;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+}
+
+.zh-mission-doc-label {
+  color: var(--zh-ink-dim);
+  letter-spacing: 0.12em;
+}
+
+.zh-mission-doc-value {
+  font-family: var(--zh-font-mono);
+  font-size: 10px;
+  color: var(--zh-ink-soft);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.zh-mission-link {
+  padding: 0;
+  font-family: inherit;
+  font-size: 10px;
+  color: var(--zh-bronze-strong);
+  background: none;
+  border: none;
+  cursor: pointer;
+}
+
+.zh-mission-link:hover:not(:disabled) {
+  color: var(--zh-vermilion-strong);
+}
+
+.zh-mission-link:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+/* ─── 规格摘要 ─────────────────────────────────────────────── */
+
+.zh-mission-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.zh-mission-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.zh-mission-chip {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+  padding: 3px 8px;
+  font-size: 10px;
+  background: var(--zh-bg-raised);
+  border: 1px solid var(--zh-ink-dim);
+  border-radius: 999px;
+}
+
+.zh-mission-chip[data-warn="true"] {
+  border-color: rgba(226, 59, 43, 0.45);
+}
+
+.zh-mission-chip-label {
+  color: var(--zh-ink-dim);
+  letter-spacing: 0.12em;
+}
+
+.zh-mission-chip-value {
+  color: var(--zh-ink);
+  font-family: var(--zh-font-mono);
+}
+
+.zh-mission-warn {
+  margin: 0;
+  font-size: 11px;
+  color: var(--zh-vermilion-strong);
+}
+
+.zh-mission-note {
+  margin: 0;
+  font-size: 10px;
+  color: var(--zh-ink-dim);
+}
+
+.zh-mission-issues {
+  margin: 0;
+  padding-left: 16px;
+  font-size: 10px;
+  color: var(--zh-bronze-strong);
+}
+
+.zh-mission-issues li[data-level="error"] {
+  color: var(--zh-vermilion-strong);
+}
+
+/* ─── 执行控制 ─────────────────────────────────────────────── */
+
+.zh-mission-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px 10px;
+  background: var(--zh-bg-raised);
+  border: 1px solid var(--zh-ink-dim);
+  border-radius: var(--zh-r-1);
+}
+
+.zh-mission-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  font-size: 10px;
+  color: var(--zh-ink-soft);
+}
+
+.zh-mission-option {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.zh-mission-option input[type="number"] {
+  width: 54px;
+}
+
+.zh-mission-option select,
+.zh-mission-option input[type="number"] {
+  padding: 2px 4px;
+  font-family: var(--zh-font-mono);
+  font-size: 10px;
+  color: var(--zh-ink);
+  background: var(--zh-bg-inset);
+  border: 1px solid var(--zh-ink-dim);
+  border-radius: 3px;
+}
+
+.zh-mission-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+/* ─── 阶段任务表 ───────────────────────────────────────────── */
+
+.zh-mission-tasks {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-height: 320px;
+  overflow: auto;
+  padding-right: 2px;
+}
+
+.zh-mission-phase {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.zh-mission-phase-title {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  margin: 0;
+  padding-bottom: 3px;
+  font-size: 11px;
+  letter-spacing: 0.12em;
+  color: var(--zh-bronze-strong);
+  border-bottom: 1px solid var(--zh-ink-dim);
+}
+
+.zh-mission-phase-count {
+  font-family: var(--zh-font-mono);
+  font-size: 10px;
+  color: var(--zh-ink-dim);
+}
+
+.zh-mission-task-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.zh-mission-task {
+  display: grid;
+  grid-template-columns: 52px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 6px;
+  font-size: 10px;
+  border-radius: 3px;
+}
+
+.zh-mission-task:hover {
+  background: rgba(176, 138, 85, 0.06);
+}
+
+.zh-mission-task-id {
+  padding: 1px 0;
+  font-family: var(--zh-font-mono);
+  font-size: 10px;
+  text-align: left;
+  color: var(--zh-bronze-strong);
+  background: none;
+  border: none;
+  cursor: pointer;
+}
+
+.zh-mission-task-id:hover:not(:disabled) {
+  color: var(--zh-vermilion-strong);
+  text-decoration: underline;
+}
+
+.zh-mission-task-id:disabled {
+  color: var(--zh-ink-dim);
+  cursor: default;
+}
+
+.zh-mission-task-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--zh-ink-soft);
+}
+
+.zh-mission-task-state {
+  font-size: 10px;
+  letter-spacing: 0.06em;
+  color: var(--zh-ink-dim);
+}
+
+.zh-mission-task[data-status="done"] .zh-mission-task-state,
+.zh-mission-task[data-status="passed"] .zh-mission-task-state {
+  color: #7fb08a;
+}
+
+.zh-mission-task[data-status="failed"] .zh-mission-task-state,
+.zh-mission-task[data-status="blocked"] .zh-mission-task-state,
+.zh-mission-task[data-status="phase_gate_failed"] .zh-mission-task-state {
+  color: var(--zh-vermilion-strong);
+}
+
+.zh-mission-task[data-status="awaiting_human"] .zh-mission-task-state,
+.zh-mission-task[data-status="budget_exceeded"] .zh-mission-task-state {
+  color: var(--zh-bronze-strong);
+}
+
+.zh-mission-task-cmd {
+  grid-column: 2 / -1;
+  font-family: var(--zh-font-mono);
+  font-size: 9px;
+  color: var(--zh-ink-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ─── 最近一次结果 ─────────────────────────────────────────── */
+
+.zh-mission-result {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  background: var(--zh-bg-inset);
+  border-left: 2px solid var(--zh-bronze);
+  border-radius: 0 var(--zh-r-1) var(--zh-r-1) 0;
+}
+
+.zh-mission-result > header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+}
+
+.zh-mission-result[data-final="passed"] {
+  border-left-color: #7fb08a;
+}
+
+.zh-mission-result[data-final="failed"],
+.zh-mission-result[data-final="blocked"],
+.zh-mission-result[data-final="phase_gate_failed"] {
+  border-left-color: var(--zh-vermilion);
+}
+
+.zh-mission-badge {
+  padding: 1px 6px;
+  font-family: var(--zh-font-mono);
+  font-size: 9px;
+  letter-spacing: 0.08em;
+  border: 1px solid var(--zh-ink-dim);
+  border-radius: 999px;
+  color: var(--zh-ink-soft);
+}
+
+.zh-mission-badge[data-final="passed"] {
+  color: #7fb08a;
+  border-color: rgba(127, 176, 138, 0.45);
+}
+
+.zh-mission-badge[data-final="failed"],
+.zh-mission-badge[data-final="blocked"],
+.zh-mission-badge[data-final="phase_gate_failed"] {
+  color: var(--zh-vermilion-strong);
+  border-color: rgba(226, 59, 43, 0.45);
+}
+
+.zh-mission-batch-list {
+  margin: 0;
+  padding-left: 16px;
+  font-family: var(--zh-font-mono);
+  font-size: 9px;
+  color: var(--zh-ink-soft);
+}
+
+.zh-mission-batch-list li[data-final="passed"] {
+  color: #7fb08a;
+}
+
+.zh-mission-batch-list li[data-final="blocked"],
+.zh-mission-batch-list li[data-final="failed"] {
+  color: var(--zh-vermilion-strong);
+}
+
+/* ─── 报告 ─────────────────────────────────────────────────── */
+
+.zh-mission-report {
+  font-size: 10px;
+  color: var(--zh-ink-soft);
+  border: 1px solid var(--zh-ink-dim);
+  border-radius: var(--zh-r-1);
+}
+
+.zh-mission-report > summary {
+  padding: 6px 10px;
+  cursor: pointer;
+  color: var(--zh-bronze-strong);
+}
+
+.zh-mission-report-body {
+  max-height: 320px;
+  margin: 0;
+  padding: 8px 10px;
+  overflow: auto;
+  font-family: var(--zh-font-mono);
+  font-size: 9px;
+  line-height: 1.6;
+  color: var(--zh-ink-soft);
+  background: var(--zh-bg-inset);
+  border-top: 1px solid var(--zh-ink-dim);
+  white-space: pre-wrap;
+}
+
+/* ─── 过程日志 ─────────────────────────────────────────────── */
+
+.zh-mission-events {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.zh-mission-events-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 10px;
+  letter-spacing: 0.12em;
+  color: var(--zh-ink-dim);
+}
+
+.zh-mission-log {
+  max-height: 200px;
+  margin: 0;
+  padding: 6px 8px;
+  overflow: auto;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  background: var(--zh-bg-inset);
+  border: 1px solid var(--zh-ink-dim);
+  border-radius: var(--zh-r-1);
+}
+
+.zh-mission-log li {
+  display: grid;
+  grid-template-columns: 54px auto auto 1fr;
+  gap: 6px;
+  align-items: baseline;
+  font-family: var(--zh-font-mono);
+  font-size: 9px;
+  color: var(--zh-ink-dim);
+}
+
+.zh-mission-log time {
+  color: var(--zh-ink-dim);
+}
+
+.zh-mission-log strong {
+  color: var(--zh-bronze-strong);
+  font-weight: 500;
+}
+
+.zh-mission-log span {
+  color: var(--zh-ink-soft);
+}
+
+.zh-mission-log code {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media (max-width: 900px) {
+  .zh-drawer-root--mission .zh-drawer--mission {
+    width: 92vw;
+  }
+}

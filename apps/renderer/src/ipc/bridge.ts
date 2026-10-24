@@ -13,6 +13,7 @@ import type {
   IpcEventEnvelope,
   IpcRequestEnvelope,
   IpcResponseEnvelope,
+  MissionEventView,
   RendererEvent,
   SessionId,
 } from '@shanhai/contracts';
@@ -42,6 +43,11 @@ export interface ShanhaiApi {
    *   preload 端 ipcRenderer.on('shanhai.window.state', listener)。
    */
   onWindowState?: (handler: (payload: { isMaximized: boolean }) => void) => () => void;
+  /**
+   * 任务书（Mission）过程事件订阅；preload 端监听 shanhai.mission.event。
+   *   旧装配 / 单测未实现时缺省 → 不订阅（面板仍可通过最终结果刷新）。
+   */
+  onMissionEvent?: (handler: (event: MissionEventView) => void) => () => void;
 }
 
 export interface ShanhaiApiWindow {
@@ -92,6 +98,8 @@ export function createStubBridge(): ShanhaiApi & {
   ) => void;
   /** 手动派发一条事件（测试用） */
   emitEvent: (sessionId: SessionId, event: RendererEvent) => void;
+  /** 手动派发一条 mission 过程事件（测试用） */
+  emitMissionEvent: (event: MissionEventView) => void;
   /** 测试断言：累计 invoke 调用 */
   invocations: Array<{ channel: IpcChannel; params: unknown; requestId: string }>;
 } {
@@ -109,6 +117,7 @@ export function createStubBridge(): ShanhaiApi & {
   const invocations: Array<{ channel: IpcChannel; params: unknown; requestId: string }> = [];
   const eventListeners = new Set<(env: IpcEventEnvelope) => void>();
   const windowStateListeners = new Set<(payload: { isMaximized: boolean }) => void>();
+  const missionListeners = new Set<(event: MissionEventView) => void>();
   return {
     invocations,
     setInvokeHandler(fn) {
@@ -122,6 +131,9 @@ export function createStubBridge(): ShanhaiApi & {
         at: new Date().toISOString() as IpcEventEnvelope['at'],
       };
       for (const l of eventListeners) l(env);
+    },
+    emitMissionEvent(event) {
+      for (const l of missionListeners) l(event);
     },
     async invoke(channel, params, requestId) {
       invocations.push({ channel, params, requestId });
@@ -137,6 +149,12 @@ export function createStubBridge(): ShanhaiApi & {
         windowStateListeners.delete(handler);
       };
     },
+    onMissionEvent(handler) {
+      missionListeners.add(handler);
+      return () => {
+        missionListeners.delete(handler);
+      };
+    },
     // §P2-AUTO 测试用：手动派发一次窗口状态变化
     __emitWindowState(payload) {
       for (const l of windowStateListeners) l(payload);
@@ -146,6 +164,7 @@ export function createStubBridge(): ShanhaiApi & {
       fn: (channel: IpcChannel, params: unknown, requestId: string) => Promise<IpcResponseEnvelope>,
     ) => void;
     emitEvent: (sessionId: SessionId, event: RendererEvent) => void;
+    emitMissionEvent: (event: MissionEventView) => void;
     invocations: Array<{ channel: IpcChannel; params: unknown; requestId: string }>;
     __emitWindowState: (payload: { isMaximized: boolean }) => void;
   };

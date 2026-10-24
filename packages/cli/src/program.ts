@@ -63,6 +63,16 @@ import {
   saveMcpConfig,
   upsertServer,
 } from './mcp-config.ts';
+import { MissionPlanError, parseLockedSectionIds, runMissionPlan } from './mission.ts';
+import { runMissionBatch } from './mission-batch.ts';
+import { createMissionEventSink, type MissionEventListener } from './mission-events.ts';
+import { runMissionReport } from './mission-report.ts';
+import {
+  approveMissionTask,
+  MissionRunError,
+  readMissionStatus,
+  runMissionTask,
+} from './mission-run.ts';
 import { VERSION } from './version.ts';
 
 // §19 M5-04：onCheckpointRestore 钩子的项目键（CLI 旧固定 'default'，
@@ -628,6 +638,149 @@ async function startRun(
 
 function truncate(s: string, n: number): string {
   return s.length > n ? `${s.slice(0, n)}…` : s;
+}
+
+/** mission 批量入口：`mission batch` 或 `mission run --all/--phase`；不匹配返回 null */
+async function dispatchMissionBatch(cmd: ParsedCommand): Promise<number | null> {
+  const sub = cmd.args[0] ?? 'plan';
+  const wantBatch =
+    sub === 'batch' || cmd.flags['--all'] === true || cmd.flags['--phase'] !== undefined;
+  if (!wantBatch) return null;
+
+  const phase = (cmd.flags['--phase'] as string | undefined)?.trim() ?? null;
+  const all = cmd.flags['--all'] === true;
+  if (!all && phase === null) {
+    return emitError(
+      {
+        code: 'E_MISSION_USAGE',
+        message: '批量模式需要 --all 或 --phase <ID>',
+        hint: 'shanhai mission run --phase A --workspace <repo>',
+      },
+      EXIT.USAGE_ERROR,
+    );
+  }
+  if (cmd.flags['--task'] !== undefined) {
+    return emitError(
+      { code: 'E_MISSION_USAGE', message: '--task 与 --all/--phase 不能同时使用' },
+      EXIT.USAGE_ERROR,
+    );
+  }
+  const gate = parseHumanGate(cmd.flags['--human-gate'] as string | undefined);
+  if (gate === 'invalid') {
+    return emitError(
+      { code: 'E_MISSION_USAGE', message: '--human-gate 只接受 on / off' },
+      EXIT.USAGE_ERROR,
+    );
+  }
+  const budget = buildBudgetInput(cmd.flags);
+  if (budget === 'invalid') {
+    return emitError(
+      {
+        code: 'E_MISSION_USAGE',
+        message: '--max-tokens / --max-usd / --max-wall-sec 必须是非负数字',
+      },
+      EXIT.USAGE_ERROR,
+    );
+  }
+  try {
+    const eventSink = missionEventSink(cmd);
+    const { report, exitCode } = await runMissionBatch({
+      cwd: cmd.globals.cwd,
+      specPath: (cmd.flags['--spec'] as string | undefined) ?? null,
+      decisionsPath: (cmd.flags['--decisions'] as string | undefined) ?? null,
+      changelogPath: (cmd.flags['--changelog'] as string | undefined) ?? null,
+      lockedSectionIds: parseLockedSectionIds(cmd.flags['--locked-sections'] as string | undefined),
+      workspace: (cmd.flags['--workspace'] as string | undefined) ?? cmd.globals.cwd,
+      dataDir: cmd.globals.dataDir ?? join(cmd.globals.cwd, '.shanhai'),
+      dryRun: cmd.flags['--dry-run'] === true,
+      maxRepair: parsePositiveInt(cmd.flags['--max-repair'] as string | undefined, 2),
+      timeoutSec: parsePositiveInt(cmd.flags['--timeout-sec'] as string | undefined, 600),
+      commit: cmd.flags['--no-commit'] !== true,
+      evidenceDir: (cmd.flags['--evidence-dir'] as string | undefined) ?? null,
+      force: cmd.flags['--force'] === true,
+      model: (cmd.flags['--model'] as string | undefined) ?? null,
+      frozenPaths: parseCsvList(cmd.flags['--frozen'] as string | undefined),
+      baselinePath: (cmd.flags['--baseline'] as string | undefined) ?? null,
+      humanGate: gate,
+      budget,
+      resume: cmd.flags['--resume'] === true,
+      fresh: cmd.flags['--fresh'] === true,
+      phase,
+      all,
+      maxTasks: parsePositiveInt(cmd.flags['--max-tasks'] as string | undefined, 0),
+      parallel: parsePositiveInt(cmd.flags['--parallel'] as string | undefined, 1),
+      ...(eventSink === undefined ? {} : { onEvent: eventSink }),
+    });
+    emit(report, cmd.globals);
+    return exitCode;
+  } catch (e) {
+    if (e instanceof MissionRunError) {
+      return emitError({ code: e.code, message: e.message }, EXIT.USAGE_ERROR);
+    }
+    return emitError(
+      { code: 'E_MISSION_BATCH', message: e instanceof Error ? e.message : String(e) },
+      EXIT.TASK_FAILED,
+    );
+  }
+}
+
+function parsePositiveInt(raw: string | undefined, fallback: number): number {
+  if (raw === undefined) return fallback;
+  const n = Number.parseInt(raw, 10);
+  return Number.isFinite(n) && n >= 0 ? n : fallback;
+}
+
+function parseCsvList(raw: string | undefined): string[] | null {
+  if (raw === undefined) return null;
+  const items = raw
+    .split(',')
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+  return items.length > 0 ? items : null;
+}
+
+function missionEventSink(cmd: ParsedCommand): MissionEventListener | undefined {
+  if (cmd.flags['--quiet'] === true) return undefined;
+  const envFmt = process.env['SHANHAI_FORMAT'] as OutputFormat | undefined;
+  const fmt: OutputFormat =
+    cmd.globals.format ?? (envFmt !== undefined && envFmt.length > 0 ? envFmt : 'text');
+  if (fmt === 'ndjson') {
+    return createMissionEventSink('ndjson', (line) => {
+      process.stdout.write(`${line}\n`);
+    });
+  }
+  if (fmt === 'text') {
+    // 进度写 stderr，stdout 留给最终结构化结果
+    return createMissionEventSink('text', (line) => {
+      process.stderr.write(`${line}\n`);
+    });
+  }
+  return undefined;
+}
+
+function parseHumanGate(raw: string | undefined): boolean | null | 'invalid' {
+  if (raw === undefined) return null;
+  const value = raw.trim().toLowerCase();
+  if (value === 'on' || value === 'true' || value === '1') return true;
+  if (value === 'off' || value === 'false' || value === '0') return false;
+  return 'invalid';
+}
+
+function parseOptionalNonNeg(raw: string | undefined): number | null | 'invalid' {
+  if (raw === undefined) return null;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? n : 'invalid';
+}
+
+function buildBudgetInput(
+  flags: Record<string, unknown>,
+): { maxTokens: number; maxUsd: number; maxWallSec: number } | null | 'invalid' {
+  const tokens = parseOptionalNonNeg(flags['--max-tokens'] as string | undefined);
+  const usd = parseOptionalNonNeg(flags['--max-usd'] as string | undefined);
+  const wall = parseOptionalNonNeg(flags['--max-wall-sec'] as string | undefined);
+  if (tokens === 'invalid' || usd === 'invalid' || wall === 'invalid') return 'invalid';
+  if (tokens === null && usd === null && wall === null) return null;
+  return { maxTokens: tokens ?? 0, maxUsd: usd ?? 0, maxWallSec: wall ?? 0 };
 }
 
 // ─── v1.80 / ADR-0072：§9.5 规则 6 —— CLI `/mcp__<server>__<promptName>` 前缀解析 ───
@@ -2605,6 +2758,242 @@ const program: CommandSpec[] = [
       return exitCode;
     },
   },
+  // W1/W2 mission：规格任务书编译（plan）+ 单任务自动驾驶（run）
+  {
+    name: 'mission',
+    description: '规格任务书：plan / report / run / batch / resume / approve / status',
+    flags: {
+      '--spec': {
+        type: 'string',
+        description: '规格文档路径（默认探测 AgentHub.md / docs/AgentHub.md / SPEC.md）',
+      },
+      '--decisions': {
+        type: 'string',
+        description: '裁决文档路径（默认规格同目录 DECISIONS.md）',
+      },
+      '--changelog': {
+        type: 'string',
+        description: '变更流水路径（默认规格同目录 CHANGELOG.md）',
+      },
+      '--out': {
+        type: 'string',
+        description: 'plan 产物目录 / report 输出文件（默认 .shanhai/mission）',
+      },
+      '--check': { type: 'boolean', description: '只校验，不写盘' },
+      '--baseline': { type: 'string', description: '对比既有 spec.lock.json，输出漂移' },
+      '--fail-on-drift': { type: 'boolean', description: '检测到漂移时以退出码 2 结束' },
+      '--locked-sections': {
+        type: 'string',
+        description: '锁定小节号，逗号分隔（默认 3,4,5,6,7,8）',
+      },
+      '--task': { type: 'string', description: 'run：要执行的任务 ID（如 T0.1）' },
+      '--workspace': { type: 'string', description: 'run：目标仓库根（默认 cwd）' },
+      '--dry-run': { type: 'boolean', description: 'run：只打印任务书与验收命令，不执行' },
+      '--max-repair': { type: 'string', description: 'run：失败后的修复尝试次数（默认 2）' },
+      '--timeout-sec': {
+        type: 'string',
+        description: 'run：单次验收/整轮执行超时秒数（默认 600）',
+      },
+      '--no-commit': { type: 'boolean', description: 'run：验收通过后不自动 git commit' },
+      '--evidence-dir': {
+        type: 'string',
+        description: 'run：证据目录（默认 <cwd>/.shanhai/mission/runs）',
+      },
+      '--force': { type: 'boolean', description: 'run：允许重跑已标记完成的任务' },
+      '--model': { type: 'string', description: 'run：覆盖本次执行使用的模型名' },
+      '--frozen': {
+        type: 'string',
+        description: 'run：额外冻结路径（逗号分隔；验收脚本与构建清单已默认自动保护）',
+      },
+      '--resume': { type: 'boolean', description: '续跑上次未完成的 mission' },
+      '--fresh': { type: 'boolean', description: '忽略既有状态，重新开始' },
+      '--human-gate': {
+        type: 'string',
+        description: 'on|off：锁定契约变更是否需人工批准（默认读 mission 配置，缺省 on）',
+      },
+      '--max-tokens': { type: 'string', description: '单任务 token 上限（0/缺省 = 不限）' },
+      '--max-usd': { type: 'string', description: '单任务花费上限 USD（0/缺省 = 不限）' },
+      '--max-wall-sec': { type: 'string', description: '单任务总墙钟上限秒（0/缺省 = 不限）' },
+      '--all': { type: 'boolean', description: 'batch：按 DAG 连续推进全部任务' },
+      '--phase': { type: 'string', description: 'batch：只推进某个阶段（如 A）' },
+      '--max-tasks': { type: 'string', description: 'batch：本批次最多执行多少任务（0 = 不限）' },
+      '--parallel': {
+        type: 'string',
+        description: 'batch：并行度（>1 需要干净 git 仓库 + humanGate off）',
+      },
+      '--quiet': {
+        type: 'boolean',
+        description: '关闭实时进度（stdout/stderr 只保留最终结果）',
+      },
+    },
+    async run(cmd) {
+      const sub = cmd.args[0] ?? 'plan';
+      if (sub === 'plan') {
+        try {
+          const { report, exitCode } = await runMissionPlan({
+            cwd: cmd.globals.cwd,
+            specPath: (cmd.flags['--spec'] as string | undefined) ?? null,
+            decisionsPath: (cmd.flags['--decisions'] as string | undefined) ?? null,
+            changelogPath: (cmd.flags['--changelog'] as string | undefined) ?? null,
+            outDir: (cmd.flags['--out'] as string | undefined) ?? null,
+            check: cmd.flags['--check'] === true,
+            baselinePath: (cmd.flags['--baseline'] as string | undefined) ?? null,
+            failOnDrift: cmd.flags['--fail-on-drift'] === true,
+            lockedSectionIds: parseLockedSectionIds(
+              cmd.flags['--locked-sections'] as string | undefined,
+            ),
+          });
+          emit(report, cmd.globals);
+          return exitCode;
+        } catch (e) {
+          if (e instanceof MissionPlanError) {
+            return emitError({ code: e.code, message: e.message }, EXIT.USAGE_ERROR);
+          }
+          return emitError(
+            {
+              code: 'E_MISSION_PLAN',
+              message: e instanceof Error ? e.message : String(e),
+            },
+            EXIT.TASK_FAILED,
+          );
+        }
+      }
+      const batchExit = await dispatchMissionBatch(cmd);
+      if (batchExit !== null) return batchExit;
+      if (sub === 'report') {
+        try {
+          const { report, exitCode } = await runMissionReport({
+            cwd: cmd.globals.cwd,
+            specPath: (cmd.flags['--spec'] as string | undefined) ?? null,
+            decisionsPath: (cmd.flags['--decisions'] as string | undefined) ?? null,
+            changelogPath: (cmd.flags['--changelog'] as string | undefined) ?? null,
+            lockedSectionIds: parseLockedSectionIds(
+              cmd.flags['--locked-sections'] as string | undefined,
+            ),
+            workspace: (cmd.flags['--workspace'] as string | undefined) ?? null,
+            outPath: (cmd.flags['--out'] as string | undefined) ?? null,
+          });
+          emit(report, cmd.globals);
+          return exitCode;
+        } catch (e) {
+          if (e instanceof MissionPlanError) {
+            return emitError({ code: e.code, message: e.message }, EXIT.USAGE_ERROR);
+          }
+          return emitError(
+            { code: 'E_MISSION_REPORT', message: e instanceof Error ? e.message : String(e) },
+            EXIT.TASK_FAILED,
+          );
+        }
+      }
+      if (sub === 'run' || sub === 'resume' || sub === 'approve' || sub === 'status') {
+        const taskId = cmd.flags['--task'] as string | undefined;
+        if (taskId === undefined || taskId.length === 0) {
+          return emitError(
+            {
+              code: 'E_MISSION_USAGE',
+              message: `mission ${sub} 需要 --task <ID>`,
+              hint: `shanhai mission ${sub} --task T0.1 --workspace <repo>`,
+            },
+            EXIT.USAGE_ERROR,
+          );
+        }
+        const workspace = (cmd.flags['--workspace'] as string | undefined) ?? cmd.globals.cwd;
+        const lockedSectionIds = parseLockedSectionIds(
+          cmd.flags['--locked-sections'] as string | undefined,
+        );
+        if (sub === 'status') {
+          try {
+            const { report, exitCode } = await readMissionStatus({
+              cwd: cmd.globals.cwd,
+              specPath: (cmd.flags['--spec'] as string | undefined) ?? null,
+              decisionsPath: (cmd.flags['--decisions'] as string | undefined) ?? null,
+              changelogPath: (cmd.flags['--changelog'] as string | undefined) ?? null,
+              lockedSectionIds,
+              workspace,
+              taskId,
+            });
+            emit(report, cmd.globals);
+            return exitCode;
+          } catch (e) {
+            if (e instanceof MissionRunError) {
+              return emitError({ code: e.code, message: e.message }, EXIT.USAGE_ERROR);
+            }
+            return emitError(
+              { code: 'E_MISSION_STATUS', message: e instanceof Error ? e.message : String(e) },
+              EXIT.TASK_FAILED,
+            );
+          }
+        }
+        const gate = parseHumanGate(cmd.flags['--human-gate'] as string | undefined);
+        if (gate === 'invalid') {
+          return emitError(
+            { code: 'E_MISSION_USAGE', message: '--human-gate 只接受 on / off' },
+            EXIT.USAGE_ERROR,
+          );
+        }
+        const budget = buildBudgetInput(cmd.flags);
+        if (budget === 'invalid') {
+          return emitError(
+            {
+              code: 'E_MISSION_USAGE',
+              message: '--max-tokens / --max-usd / --max-wall-sec 必须是非负数字',
+            },
+            EXIT.USAGE_ERROR,
+          );
+        }
+        try {
+          const run = sub === 'approve' ? approveMissionTask : runMissionTask;
+          const eventSink = missionEventSink(cmd);
+          const { report, exitCode } = await run({
+            cwd: cmd.globals.cwd,
+            specPath: (cmd.flags['--spec'] as string | undefined) ?? null,
+            decisionsPath: (cmd.flags['--decisions'] as string | undefined) ?? null,
+            changelogPath: (cmd.flags['--changelog'] as string | undefined) ?? null,
+            lockedSectionIds,
+            taskId,
+            workspace,
+            dataDir: cmd.globals.dataDir ?? join(cmd.globals.cwd, '.shanhai'),
+            dryRun: cmd.flags['--dry-run'] === true,
+            maxRepair: parsePositiveInt(cmd.flags['--max-repair'] as string | undefined, 2),
+            timeoutSec: parsePositiveInt(cmd.flags['--timeout-sec'] as string | undefined, 600),
+            commit: cmd.flags['--no-commit'] !== true,
+            writeChangelog: true,
+            evidenceDir: (cmd.flags['--evidence-dir'] as string | undefined) ?? null,
+            force: cmd.flags['--force'] === true,
+            model: (cmd.flags['--model'] as string | undefined) ?? null,
+            frozenPaths: parseCsvList(cmd.flags['--frozen'] as string | undefined),
+            baselinePath: (cmd.flags['--baseline'] as string | undefined) ?? null,
+            humanGate: gate,
+            budget,
+            resume: sub === 'resume' || sub === 'approve',
+            fresh: cmd.flags['--fresh'] === true,
+            ...(eventSink === undefined ? {} : { onEvent: eventSink }),
+          });
+          emit(report, cmd.globals);
+          return exitCode;
+        } catch (e) {
+          if (e instanceof MissionRunError) {
+            return emitError({ code: e.code, message: e.message }, EXIT.USAGE_ERROR);
+          }
+          return emitError(
+            {
+              code: 'E_MISSION_RUN',
+              message: e instanceof Error ? e.message : String(e),
+            },
+            EXIT.TASK_FAILED,
+          );
+        }
+      }
+      return emitError(
+        {
+          code: 'E_MISSION_USAGE',
+          message: `mission 子命令 ${sub} 尚未实现`,
+          hint: '可用：plan | report | run | batch | resume | approve | status',
+        },
+        EXIT.USAGE_ERROR,
+      );
+    },
+  },
   // M5-13.2：run 真接 Orchestrator（headless runtime bootstrap）
   {
     name: 'run',
@@ -3385,6 +3774,265 @@ function formatDoctorReport(obj: Record<string, unknown>): string {
   return lines.join('\n');
 }
 
+function formatMissionRunReport(obj: Record<string, unknown>): string {
+  const attempts = obj['attempts'] as Array<{
+    attempt: number;
+    prompt?: string;
+    agent: { status: string; detail: string } | null;
+    acceptance: {
+      ok: boolean;
+      results: Array<{ command: string; exitCode: number; durationMs: number; timedOut: boolean }>;
+      failedCommands: string[];
+    } | null;
+  }>;
+  const changelog = obj['changelog'] as null | { file: string; appended: boolean };
+  const commit = obj['commit'] as null | {
+    committed: boolean;
+    commitId: string | null;
+    reason: string | null;
+  };
+
+  const lines: string[] = [
+    `mission run: ${String(obj['taskId'])} (phase ${String(obj['phase'])}) — ${String(obj['final'])}`,
+    `  workspace: ${String(obj['workspace'])}`,
+    `  attempts: ${attempts.length}`,
+  ];
+  for (const a of attempts) {
+    const agent = a.agent === null ? 'not-run' : a.agent.status;
+    const verdict = a.acceptance === null ? 'not-run' : a.acceptance.ok ? 'passed' : 'failed';
+    lines.push(`    #${a.attempt} agent=${agent} acceptance=${verdict}`);
+    if (a.acceptance !== null) {
+      for (const r of a.acceptance.results) {
+        const mark = r.timedOut ? 'timeout' : r.exitCode === 0 ? 'ok' : `exit=${r.exitCode}`;
+        lines.push(`      [${mark}] ${r.command} (${r.durationMs}ms)`);
+      }
+    }
+  }
+  if (changelog !== null) {
+    lines.push(`  changelog: ${changelog.file}${changelog.appended ? ' (appended)' : ''}`);
+  }
+  const guard = obj['guard'] as null | {
+    violations: Array<{ code: string; path: string; detail: string }>;
+  };
+  if (guard !== null && guard.violations.length > 0) {
+    lines.push('', '  门禁违规：');
+    for (const v of guard.violations) {
+      lines.push(`    [blocked] ${v.code} ${v.path} — ${v.detail}`);
+    }
+  }
+  if (commit !== null) {
+    lines.push(
+      commit.committed
+        ? `  commit: ${commit.commitId ?? '(unknown)'}`
+        : `  commit: skipped (${commit.reason ?? 'disabled'})`,
+    );
+  }
+  if (obj['evidenceDir'] !== null && obj['evidenceDir'] !== undefined) {
+    lines.push(`  evidence: ${String(obj['evidenceDir'])}`);
+  }
+  const state = obj['state'] as null | {
+    missionId: string;
+    status: string;
+    attempts: number;
+    approvals: number;
+    usage: { tokens: number; costUsd: number; wallMs: number };
+    budget: { maxTokensPerTask: number; maxUsdPerTask: number; maxWallSecPerTask: number };
+    humanGate: boolean;
+    file: string;
+  };
+  if (state !== null) {
+    lines.push(
+      `  state: ${state.file} status=${state.status} attempts=${state.attempts} approvals=${state.approvals}` +
+        (obj['resumed'] === true ? ' (resumed)' : ''),
+    );
+    lines.push(
+      `  usage: ${state.usage.tokens} tokens · $${state.usage.costUsd.toFixed(4)} · ` +
+        `${(state.usage.wallMs / 1000).toFixed(1)}s  (budget: ${fmtBudget(state.budget)}, humanGate=${state.humanGate ? 'on' : 'off'})`,
+    );
+  }
+  const pending = obj['pendingDecision'] as null | { kind: string; detail: string };
+  if (pending !== null) {
+    lines.push(`  pending: ${pending.kind} — ${pending.detail}`);
+    lines.push(`  下一步: shanhai mission approve --task ${String(obj['taskId'])}`);
+  }
+  const gate = obj['phaseGate'] as null | {
+    phase: string;
+    status: string;
+    commands: string[];
+    failedCommands: string[];
+  };
+  if (gate !== null) {
+    lines.push(`  phase gate: ${gate.phase} → ${gate.status}`);
+    if (gate.failedCommands.length > 0) {
+      lines.push(`    failed: ${gate.failedCommands.join(', ')}`);
+    }
+  }
+  if (obj['dryRun'] === true) {
+    lines.push('', '--- 任务书 ---', attempts[0]?.prompt ?? '(empty)');
+  }
+  return lines.join('\n');
+}
+
+function fmtBudget(budget: {
+  maxTokensPerTask: number;
+  maxUsdPerTask: number;
+  maxWallSecPerTask: number;
+}): string {
+  const tokens = budget.maxTokensPerTask > 0 ? String(budget.maxTokensPerTask) : '∞';
+  const usd = budget.maxUsdPerTask > 0 ? `$${budget.maxUsdPerTask}` : '$∞';
+  const wall = budget.maxWallSecPerTask > 0 ? `${budget.maxWallSecPerTask}s` : '∞';
+  return `${tokens} tokens / ${usd} / ${wall}`;
+}
+
+function formatMissionStatusReport(obj: Record<string, unknown>): string {
+  const state = obj['state'] as null | {
+    missionId: string;
+    status: string;
+    taskStatus: string;
+    attempts: number;
+    approvals: number;
+    usage: { tokens: number; costUsd: number; wallMs: number };
+    budget: { maxTokensPerTask: number; maxUsdPerTask: number; maxWallSecPerTask: number };
+    humanGate: boolean;
+    phaseGates: Record<string, string>;
+    file: string;
+  };
+  if (state === null || obj['found'] !== true) {
+    return [
+      `mission status: ${String(obj['taskId'])} — 未找到状态`,
+      `  file: ${String(obj['file'])}`,
+    ].join('\n');
+  }
+  const attempts = obj['attempts'] as Array<{
+    attempt: number;
+    outcome: string;
+    agentStatus: string | null;
+    acceptanceOk: boolean | null;
+    failedCommands: string[];
+    tokens: number;
+    costUsd: number;
+    wallMs: number;
+    finishedAt: string | null;
+  }>;
+  const lines = [
+    `mission status: ${String(obj['taskId'])} — ${state.status}`,
+    `  file: ${state.file}`,
+    `  attempts: ${attempts.length} · approvals: ${state.approvals} · humanGate=${state.humanGate ? 'on' : 'off'}`,
+    `  usage: ${state.usage.tokens} tokens · $${state.usage.costUsd.toFixed(4)} · ${(state.usage.wallMs / 1000).toFixed(1)}s (budget: ${fmtBudget(state.budget)})`,
+  ];
+  for (const a of attempts) {
+    const verdict = a.acceptanceOk === null ? 'not-run' : a.acceptanceOk ? 'passed' : 'failed';
+    lines.push(
+      `    #${a.attempt} ${a.outcome} agent=${a.agentStatus ?? '-'} acceptance=${verdict}` +
+        (a.failedCommands.length > 0 ? ` (${a.failedCommands.join(', ')})` : ''),
+    );
+  }
+  const gates = state.phaseGates ?? {};
+  const gateEntries = Object.entries(gates);
+  if (gateEntries.length > 0) {
+    lines.push(`  phase gates: ${gateEntries.map(([p, s]) => `${p}=${s}`).join(', ')}`);
+  }
+  return lines.join('\n');
+}
+
+function formatMissionBatchReport(obj: Record<string, unknown>): string {
+  const tasks = obj['tasks'] as Array<{
+    taskId: string;
+    final: string;
+    worktree: string | null;
+    message: string | null;
+  }>;
+  const phase = obj['phase'] as string | null;
+  const lines = [
+    `mission batch: ${String(obj['status'])}${phase !== null ? ` (phase ${phase})` : ''}`,
+    `  tasks: ${tasks.length}`,
+  ];
+  for (const task of tasks) {
+    lines.push(
+      `    ${task.taskId} → ${task.final}${task.message !== null ? ` — ${task.message}` : ''}`,
+    );
+    if (task.worktree !== null) lines.push(`      worktree: ${task.worktree}`);
+  }
+  const state = obj['state'] as null | { batchId: string; file: string };
+  if (state !== null) lines.push(`  state: ${state.file}`);
+  return lines.join('\n');
+}
+
+function formatMissionReportReport(obj: Record<string, unknown>): string {
+  const stats = obj['stats'] as {
+    total: number;
+    done: number;
+    pending: number;
+    gates: Record<string, string>;
+  };
+  const lines = [
+    `mission report: ${String(obj['file'])}`,
+    `  progress: ${stats.done}/${stats.total} done, ${stats.pending} pending`,
+  ];
+  const gates = Object.entries(stats.gates);
+  if (gates.length > 0) {
+    lines.push(`  gates: ${gates.map(([phase, status]) => `${phase}=${status}`).join(', ')}`);
+  }
+  return lines.join('\n');
+}
+
+function formatMissionPlanReport(obj: Record<string, unknown>): string {
+  const stats = obj['stats'] as { total: number; done: number; pending: number };
+  const phases = obj['phases'] as Array<{ id: string; title: string; tasks: number }>;
+  const scenarios = obj['scenarios'] as Array<{ id: number; title: string }>;
+  const questions = obj['openQuestions'] as Array<{ id: string; question: string }>;
+  const issues = obj['issues'] as Array<{ level: string; code: string; message: string }>;
+  const drift = obj['drift'] as null | {
+    hasDrift: boolean;
+    specHashChanged: boolean;
+    sectionChanges: { changed: string[]; added: string[]; removed: string[] };
+    taskChanges: { changed: string[]; added: string[]; removed: string[] };
+  };
+  const written = obj['written'] as null | { backlog: string; lock: string };
+
+  const lines: string[] = [
+    `mission plan: ${String(obj['specFile'])} (v${String(obj['version'])})`,
+    `  tasks ${stats.total} (done ${stats.done}, pending ${stats.pending}) · phases ${phases.length} · scenarios ${scenarios.length} · open questions ${questions.length}`,
+    '',
+  ];
+  for (const p of phases) lines.push(`  phase ${p.id} ${p.title} (${p.tasks})`);
+  if (questions.length > 0) {
+    lines.push('', '  待确认：');
+    for (const q of questions) lines.push(`    ${q.id} ${q.question}`);
+  }
+  if (issues.length > 0) {
+    lines.push('', '  issues：');
+    for (const i of issues) lines.push(`    [${i.level}] ${i.code} ${i.message}`);
+  } else {
+    lines.push('', '  issues: none');
+  }
+  if (drift === null) {
+    lines.push('  drift: (no baseline)');
+  } else if (!drift.hasDrift) {
+    lines.push('  drift: none');
+  } else {
+    const parts: string[] = [];
+    if (drift.specHashChanged) parts.push('spec hash changed');
+    if (drift.sectionChanges.changed.length > 0) {
+      parts.push(`sections ${drift.sectionChanges.changed.join(',')}`);
+    }
+    if (drift.taskChanges.changed.length > 0) {
+      parts.push(`tasks ${drift.taskChanges.changed.join(',')}`);
+    }
+    if (drift.taskChanges.added.length > 0) {
+      parts.push(`added ${drift.taskChanges.added.join(',')}`);
+    }
+    if (drift.taskChanges.removed.length > 0) {
+      parts.push(`removed ${drift.taskChanges.removed.join(',')}`);
+    }
+    lines.push(`  drift: ${parts.join('; ')}`);
+  }
+  lines.push(
+    `  written: ${written === null ? '(check mode)' : `${written.backlog}, ${written.lock}`}`,
+  );
+  return lines.join('\n');
+}
+
 // 严格守卫：仅当 payload 形态符合某专属 formatter 才分派，避免 'version' 字段在
 // 任何对象里都误命中（bug-2：实测 `mcp list` 输出 "shanhai 1 ..." 因为 MCPConfigFile
 // 顶层有 version 字段被误判为 version command 输出）
@@ -3404,6 +4052,11 @@ export function formatText(payload: unknown, globals?: GlobalOptions): string {
     if (typeof obj['program'] === 'string' && Array.isArray(obj['commands'])) {
       return formatCommandList(obj);
     }
+    if (obj['missionCommand'] === 'run') return formatMissionRunReport(obj);
+    if (obj['missionCommand'] === 'status') return formatMissionStatusReport(obj);
+    if (obj['missionCommand'] === 'report') return formatMissionReportReport(obj);
+    if (obj['missionCommand'] === 'batch') return formatMissionBatchReport(obj);
+    if (obj['missionCommand'] === 'plan') return formatMissionPlanReport(obj);
     // doctor report：`{dryRun?, checks[], summary}`
     if (Array.isArray(obj['checks']) && obj['summary'] !== undefined) {
       return formatDoctorReport(obj);

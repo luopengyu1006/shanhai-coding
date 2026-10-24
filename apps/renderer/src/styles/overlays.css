@@ -200,6 +200,16 @@
   pointer-events: auto;
 }
 
+/* 遮罩是 <button>，会被 reset.css 的 button:hover:not(:disabled)（特异性 0,2,1）
+   覆盖成不透明 --zh-bg-overlay，把 backdrop-filter 背后的页面像素整块盖住，
+   视觉上就变成"鼠标一放上去模糊消失、只剩纯色"。这里用更高特异性还原背景，
+   同时抵消 button:active 的 translateY 抖动。 */
+.zh-drawer-backdrop:hover:not(:disabled),
+.zh-drawer-backdrop:active:not(:disabled) {
+  background: rgba(0, 0, 0, 0.5);
+  transform: none;
+}
+
 .zh-drawer {
   position: absolute;
   top: 0;
@@ -298,12 +308,6 @@
   letter-spacing: 0.1em;
 }
 
-/* 抽屉打开时，主区左移避免遮挡（左栏可见 + 抽屉可见时） */
-.zh-app[data-task-drawer="open"][data-left-sidebar="visible"] .zh-main {
-  padding-left: 380px;
-  transition: padding-left var(--zh-motion-medium) var(--zh-ease);
-}
-
 /* ─── 设置弹窗 ─────────────────────────────────────────── */
 .zh-settings-dialog {
   position: fixed;
@@ -335,6 +339,15 @@
 .zh-settings-dialog[data-open="true"] .zh-settings-backdrop {
   opacity: 1;
   pointer-events: auto;
+}
+
+/* 同 .zh-drawer-backdrop：按钮在 hover 时会被全局 button:hover 规则刷成
+   不透明 --zh-bg-overlay，使上层的 .zh-settings-scrim 只能模糊到这块纯色。
+   这里保持透明，让 scrim 始终采样真正的页面内容。 */
+.zh-settings-backdrop:hover:not(:disabled),
+.zh-settings-backdrop:active:not(:disabled) {
+  background: transparent;
+  transform: none;
 }
 
 /* §Settings-scrim：视觉模糊 + 暗化层，独立于点击捕获按钮。

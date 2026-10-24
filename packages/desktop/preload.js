@@ -73,6 +73,15 @@ const IPC_WHITELIST = Object.freeze([
   'shanhai.session.tags.set',
   'shanhai.session.archive',
   'shanhai.session.export',
+  'shanhai.mission.approve',
+  'shanhai.mission.batch',
+  'shanhai.mission.pickDoc',
+  'shanhai.mission.plan',
+  'shanhai.mission.report',
+  'shanhai.mission.run',
+  'shanhai.mission.abort',
+  'shanhai.mission.history',
+
   'shanhai.checkpoint.list',
   'shanhai.checkpoint.plan',
   'shanhai.checkpoint.rollback',
@@ -123,7 +132,6 @@ const IPC_WHITELIST = Object.freeze([
   'shanhai.session.setWorkspace',
   'shanhai.session.pending.cancel',
   'shanhai.session.pending.list',
-
 
   // § permission / question
   'shanhai.permission.decide',
@@ -244,6 +252,13 @@ try {
     return () => ipcRenderer.removeListener('shanhai.window.state', wrapped);
   }
 
+  // 任务书（Mission）：main 进程通过 webContents.send('shanhai.mission.event', event) 推过程事件。
+  function onMissionEvent(handler) {
+    const wrapped = (_event, event) => handler(event);
+    ipcRenderer.on('shanhai.mission.event', wrapped);
+    return () => ipcRenderer.removeListener('shanhai.mission.event', wrapped);
+  }
+
   // 双名同体：subscribe 是历史名，onEvent 是 §C.1 renderer 契约名
   const subscribe = (handler) => onEventRaw(handler);
   const subscribeSession = (sessionId, handler) =>
@@ -257,6 +272,7 @@ try {
     onEvent: onEventRaw,
     subscribeSession,
     onWindowState,
+    onMissionEvent,
     getWhitelistedChannels: () => IPC_WHITELIST,
   };
 
@@ -279,6 +295,7 @@ try {
       onEvent: noopUnsubscribe,
       subscribeSession: noopUnsubscribe,
       onWindowState: noopUnsubscribe,
+      onMissionEvent: noopUnsubscribe,
       getWhitelistedChannels: () => [],
     });
   } catch (_e) {

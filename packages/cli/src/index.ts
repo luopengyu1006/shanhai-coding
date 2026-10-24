@@ -11,6 +11,77 @@ export {
   resolveEffectiveProfile,
   type ShanhaiConfig,
 } from './config.ts';
+// Mission（规格驱动开发）：desktop 主进程复用同一套执行器 / 状态机 / 配置，
+//   避免 CLI 与 GUI 双实现 drift。
+export {
+  displayPath,
+  type LoadedMissionPlan,
+  loadMissionPlan,
+  type MissionDocsInput,
+  type MissionPlanCommandInput,
+  MissionPlanError,
+  type MissionPlanReport,
+  parseLockedSectionIds,
+  runMissionPlan,
+} from './mission.ts';
+export {
+  type BatchTaskResult,
+  type MissionBatchExecution,
+  type MissionBatchInput,
+  type MissionBatchReport,
+  runMissionBatch,
+} from './mission-batch.ts';
+export {
+  DEFAULT_MISSION_CONFIG,
+  loadMissionConfig,
+  type MissionConfig,
+  MissionConfigError,
+  type MissionGuardConfig,
+  type MissionModels,
+  missionConfigPath,
+} from './mission-config.ts';
+export {
+  createMissionEventSink,
+  emitMissionEvent,
+  formatMissionEvent,
+  type MissionEvent,
+  type MissionEventListener,
+  type MissionEventMode,
+} from './mission-events.ts';
+export {
+  type MissionReportExecution,
+  type MissionReportInput,
+  runMissionReport,
+} from './mission-report.ts';
+export type {
+  AgentRunner,
+  AgentRunRequest,
+  AgentRunResult,
+  MissionFinal,
+  MissionRunAttempt,
+  MissionRunExecution,
+  MissionRunInput,
+  MissionRunReport,
+  MissionStatusReport,
+  PhaseGateReport,
+} from './mission-run.ts';
+export {
+  approveMissionTask,
+  MissionRunError,
+  readMissionStatus,
+  runMissionTask,
+} from './mission-run.ts';
+export {
+  type MissionBudget,
+  type MissionState,
+  type MissionStatus,
+  type MissionUsage,
+  newMissionState,
+  readMissionState,
+  stateFilePath,
+  summarizeState,
+  writeMissionState,
+} from './mission-state.ts';
 export type {
   CommandSpec,
   GlobalOptions,

@@ -41,6 +41,7 @@ import {
   UserMessageBubble,
 } from './components/chat/ChatMessage.tsx';
 import { QuickLaunch } from './components/chat/QuickLaunch.tsx';
+import { MissionDrawer } from './components/overlays/MissionDrawer.tsx';
 import { SettingsDialog, type SettingsTab } from './components/overlays/SettingsDialog.tsx';
 import { TaskDrawer } from './components/overlays/TaskDrawer.tsx';
 import { SessionList } from './components/session/SessionList.tsx';
@@ -667,6 +668,7 @@ function ZhTopbar({
   leftVisible,
   rightVisible,
   taskDrawerOpen,
+  missionDrawerOpen,
   settingsOpen,
   workspace,
   onPickWorkspace,
@@ -676,6 +678,7 @@ function ZhTopbar({
   onToggleLeft,
   onToggleRight,
   onOpenTaskDrawer,
+  onOpenMissionDrawer,
   onOpenSettings,
 }: {
   activeSessionId: string | null;
@@ -683,6 +686,7 @@ function ZhTopbar({
   leftVisible: boolean;
   rightVisible: boolean;
   taskDrawerOpen: boolean;
+  missionDrawerOpen: boolean;
   settingsOpen: boolean;
   workspace?: AppProps['workspace'];
   onPickWorkspace?: (() => void) | undefined;
@@ -692,6 +696,7 @@ function ZhTopbar({
   onToggleLeft(): void;
   onToggleRight(): void;
   onOpenTaskDrawer(): void;
+  onOpenMissionDrawer(): void;
   onOpenSettings(): void;
 }): ReactNode {
   return (
@@ -807,6 +812,21 @@ function ZhTopbar({
             历
           </span>
           <span className="zh-tool-label">任务</span>
+        </button>
+        <button
+          type="button"
+          className="zh-topbar-tool-btn"
+          data-tool="mission"
+          data-active={missionDrawerOpen ? 'true' : 'false'}
+          aria-pressed={missionDrawerOpen}
+          onClick={onOpenMissionDrawer}
+          data-testid="zh-topbar-tool-mission"
+          title="任务书 · 规格驱动开发"
+        >
+          <span className="zh-tool-glyph" aria-hidden="true">
+            书
+          </span>
+          <span className="zh-tool-label">任务书</span>
         </button>
         <button
           type="button"
@@ -1237,6 +1257,8 @@ export function App(props: AppProps): ReactNode {
   // v1.83+ 阶段 C：任务抽屉 + 设置弹窗 的开关（顶栏图标按钮触发）。
   // settingsTab 持久化在 App 层 —— 用户切回时定位到上次所在 tab。
   const [taskDrawerOpen, setTaskDrawerOpen] = useState<boolean>(false);
+  // 任务书（Mission）抽屉：规格驱动开发（plan / run / batch / approve / report）
+  const [missionDrawerOpen, setMissionDrawerOpen] = useState<boolean>(false);
   // §19 M5+ / v1.92+ Models-rescue：mid-run 救援需要"最近一条 user 文本"做 replay。
   //   用户在 InputBox 发送后即记录；切模型确认后由 rescue 回调取用。
   //   注意：caller 拿到的 lastUserText 是最近"已发送"的（不在 draft）；rescue 后用户
@@ -1377,6 +1399,7 @@ export function App(props: AppProps): ReactNode {
         leftVisible={leftVisible}
         rightVisible={rightVisible}
         taskDrawerOpen={taskDrawerOpen}
+        missionDrawerOpen={missionDrawerOpen}
         settingsOpen={settingsOpen}
         {...(props.workspace ? { workspace: props.workspace } : {})}
         {...(props.onPickWorkspace ? { onPickWorkspace: props.onPickWorkspace } : {})}
@@ -1385,6 +1408,7 @@ export function App(props: AppProps): ReactNode {
         onToggleLeft={toggleLeft}
         onToggleRight={toggleRight}
         onOpenTaskDrawer={openTaskDrawer}
+        onOpenMissionDrawer={() => setMissionDrawerOpen(true)}
         onOpenSettings={openSettings}
       />
       {overlayNodes.yoloNode}
@@ -1436,6 +1460,11 @@ export function App(props: AppProps): ReactNode {
 
       {/* v1.83+ 阶段 C：任务抽屉 + 设置弹窗（始终 mount，data-open 控显隐） */}
       <TaskDrawer open={taskDrawerOpen} taskPanelProps={taskPanelProps} onClose={closeTaskDrawer} />
+      <MissionDrawer
+        open={missionDrawerOpen}
+        workspaceRoot={props.workspace?.activeRoot ?? null}
+        onClose={() => setMissionDrawerOpen(false)}
+      />
       <SettingsDialog
         open={settingsOpen}
         tab={settingsTab}

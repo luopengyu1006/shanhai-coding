@@ -10,6 +10,7 @@ import type {
   IpcEventEnvelope,
   IpcRequestEnvelope,
   IpcResponseEnvelope,
+  MissionEventView,
   SessionId,
 } from '@shanhai/contracts';
 import { IPC_WHITELIST } from '@shanhai/contracts';
@@ -41,6 +42,11 @@ export interface PreloadBridge {
    *   renderer 收到后切换 max 按钮图标。返回 unsubscribe 函数。
    */
   onWindowState(handler: (payload: { isMaximized: boolean }) => void): () => void;
+  /**
+   * 任务书（Mission）过程事件：main 进程通过 webContents.send('shanhai.mission.event', event)
+   * 推送；返回 unsubscribe。
+   */
+  onMissionEvent(handler: (event: MissionEventView) => void): () => void;
   getWhitelistedChannels(): readonly IpcChannel[];
 }
 
@@ -49,6 +55,8 @@ export interface PreloadBridgeOptions {
     env: IpcRequestEnvelope<TParams>,
   ) => Promise<IpcResponseEnvelope<TResult>>;
   ipcSubscribe: <TPayload>(handler: (payload: TPayload) => void) => () => void;
+  /** 任务书事件订阅（缺省 noop，保证旧装配 / 单测向后兼容） */
+  ipcMissionSubscribe?: (handler: (payload: MissionEventView) => void) => () => void;
 }
 
 export function createPreloadBridge(opts: PreloadBridgeOptions): PreloadBridge {
@@ -81,6 +89,11 @@ export function createPreloadBridge(opts: PreloadBridgeOptions): PreloadBridge {
       return opts.ipcSubscribe<{ isMaximized: boolean }>((payload) => {
         handler(payload);
       });
+    },
+    onMissionEvent(handler) {
+      const subscribe = opts.ipcMissionSubscribe;
+      if (subscribe === undefined) return () => undefined;
+      return subscribe(handler);
     },
     getWhitelistedChannels() {
       return IPC_WHITELIST;
@@ -123,6 +136,8 @@ export interface WindowShanhaiApi {
   ) => () => void;
   // v1.83+ 阶段 D — 自定义标题栏：订阅窗口状态变化
   onWindowState: (handler: (payload: { isMaximized: boolean }) => void) => () => void;
+  /** 任务书（Mission）过程事件订阅 */
+  onMissionEvent: (handler: (event: MissionEventView) => void) => () => void;
   getWhitelistedChannels: () => readonly IpcChannel[];
 }
 
@@ -131,6 +146,8 @@ export interface ElectronBridgeBindings {
   invoke: (channel: string, envelope: IpcRequestEnvelope) => Promise<IpcResponseEnvelope>;
   /** ipcRenderer.on('shanhai.event', handler) → unsubscribe */
   onEvent: (handler: (env: IpcEventEnvelope) => void) => () => void;
+  /** ipcRenderer.on('shanhai.mission.event', handler) → unsubscribe（可选） */
+  onMissionEvent?: (handler: (event: MissionEventView) => void) => () => void;
 }
 
 /**
@@ -155,6 +172,12 @@ export function buildContextBridgeExpose(bindings: ElectronBridgeBindings): Wind
     ipcInvoke: ((env: import('@shanhai/contracts').IpcRequestEnvelope) =>
       bindings.invoke(env.channel, env)) as never,
     ipcSubscribe: (handler) => bindings.onEvent((env) => handler(env as never)),
+    ...(bindings.onMissionEvent !== undefined
+      ? {
+          ipcMissionSubscribe: (handler: (payload: MissionEventView) => void) =>
+            bindings.onMissionEvent?.(handler) ?? (() => undefined),
+        }
+      : {}),
   });
   return {
     invoke: bridge.invoke,
@@ -163,6 +186,7 @@ export function buildContextBridgeExpose(bindings: ElectronBridgeBindings): Wind
     onEvent: bridge.subscribe,
     subscribeSession: bridge.subscribeSession,
     onWindowState: bridge.onWindowState,
+    onMissionEvent: bridge.onMissionEvent,
     getWhitelistedChannels: bridge.getWhitelistedChannels,
   };
 }

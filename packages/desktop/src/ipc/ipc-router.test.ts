@@ -1509,7 +1509,12 @@ describe('IpcRouter — §19 M5-16 权限规则管理 3 channel', () => {
           args: { path: '/ws/foo.ts' },
         },
       });
-      expect(outcome2).toEqual({ allowed: 'ask', request: expect.anything() });
+      // guard 对 ask 结果附带提醒级别（workspace 内普通写 → notice，不弹模态框）
+      expect(outcome2).toEqual({
+        allowed: 'ask',
+        promptLevel: 'notice',
+        request: expect.anything(),
+      });
     } finally {
       void ctx.router.dispose();
     }

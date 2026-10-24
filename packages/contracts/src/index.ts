@@ -16,6 +16,7 @@ export * from './types/llm.ts';
 export * from './types/loopguard.ts';
 export * from './types/memory.ts';
 export * from './types/message.ts';
+export * from './types/mission.ts';
 export * from './types/model.ts';
 // §19 M5+ / v1.92+ Models-rescue：IPC envelope 类型（ModelCardView / Models*Params / Result）
 export * from './types/models.ts';

@@ -229,7 +229,18 @@ export type IpcChannel =
   //   - rollback：真正执行（必须用户显式确认；冲突时拒绝）
   | 'shanhai.checkpoint.list'
   | 'shanhai.checkpoint.plan'
-  | 'shanhai.checkpoint.rollback';
+  | 'shanhai.checkpoint.rollback'
+  // 任务书（Mission）· 规格驱动开发：计划 / 执行 / 批量 / 批准 / 报告 / 选择文档
+  //   首版由 desktop 主进程直挂（IPC_ROUTER_SKIPLIST），复用 @shanhai/cli 的 mission 状态机；
+  //   过程事件走独立推送通道 shanhai.mission.event（见 MissionEventView）。
+  | 'shanhai.mission.plan'
+  | 'shanhai.mission.run'
+  | 'shanhai.mission.batch'
+  | 'shanhai.mission.approve'
+  | 'shanhai.mission.abort'
+  | 'shanhai.mission.report'
+  | 'shanhai.mission.history'
+  | 'shanhai.mission.pickDoc';
 
 export interface IpcRequestEnvelope<TParams = unknown> {
   channel: IpcChannel;
@@ -952,6 +963,15 @@ export const IPC_WHITELIST: readonly IpcChannel[] = [
   'shanhai.checkpoint.list',
   'shanhai.checkpoint.plan',
   'shanhai.checkpoint.rollback',
+  // 任务书（Mission）
+  'shanhai.mission.plan',
+  'shanhai.mission.run',
+  'shanhai.mission.batch',
+  'shanhai.mission.approve',
+  'shanhai.mission.abort',
+  'shanhai.mission.report',
+  'shanhai.mission.history',
+  'shanhai.mission.pickDoc',
 ];
 
 /**
@@ -1010,6 +1030,15 @@ export const IPC_ROUTER_SKIPLIST: readonly IpcChannel[] = [
   // 快捷打开终端 / 资源管理器：主进程直挂（不参与 runtime 业务流）
   'shanhai.workspace.openTerminal',
   'shanhai.workspace.reveal',
+  // 任务书（Mission）：复用 @shanhai/cli 的 mission 执行器，desktop 主进程直挂
+  'shanhai.mission.plan',
+  'shanhai.mission.run',
+  'shanhai.mission.batch',
+  'shanhai.mission.approve',
+  'shanhai.mission.abort',
+  'shanhai.mission.report',
+  'shanhai.mission.history',
+  'shanhai.mission.pickDoc',
 ];
 
 // ───── §19 M5-17 / ADR-0051 Trace 浏览器 IPC envelope ─────────────────────
