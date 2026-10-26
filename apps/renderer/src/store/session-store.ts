@@ -33,6 +33,7 @@ import type {
   RunId,
   RunStatus,
   SessionId,
+  TodoListItem,
   ToolCallId,
   UserQuestion,
 } from '@shanhai/contracts';
@@ -265,6 +266,12 @@ export interface SessionState {
    */
   pendingInputsBySession: Record<SessionId, PendingInput[]>;
   /**
+   * P2-9：各会话的 todo 清单快照（由 `todo.updated` 事件投影）。
+   *   - 只在 todo_write 成功后更新；不做历史回填（重启后为空，等下一次写入）
+   *   - 多会话互不覆盖，切回旧会话仍能看到自己的清单
+   */
+  todosBySession: Record<SessionId, readonly TodoListItem[]>;
+  /**
    * 工作区入口闸门——顶栏项目切换器的可用态。
    *   'open'   = 无活动会话，可选目录给下一个新会话
    *   'locked' = 有活动会话，会话已绑定项目目录；顶栏只让看不让切
@@ -353,6 +360,7 @@ export const initialSessionState: SessionState = {
   pendingPermissionsBySession: {},
   pendingPermission: null,
   pendingInputsBySession: {},
+  todosBySession: {},
   workspaceGate: 'open',
   lastAction: null,
 };
@@ -526,6 +534,9 @@ export function sessionReducer(state: SessionState, action: SessionAction): Sess
       const { [action.sessionId]: _clearedPendingInputs, ...restPendingInputs } =
         state.pendingInputsBySession;
       void _clearedPendingInputs;
+      // P2-9：会话删除后清掉其 todo 快照，避免 id 复用 / 泄漏
+      const { [action.sessionId]: _clearedTodos, ...restTodos } = state.todosBySession;
+      void _clearedTodos;
       // 删除 active session 时——也会回到 draft 态（无 activeSessionId）→ 闸门开
       const becomingActive = state.activeSessionId === action.sessionId;
       const nextActive = becomingActive ? null : state.activeSessionId;
@@ -536,6 +547,7 @@ export function sessionReducer(state: SessionState, action: SessionAction): Sess
         pendingQuestionsBySession: restPending,
         pendingPermissionsBySession: restPermPending,
         pendingInputsBySession: restPendingInputs,
+        todosBySession: restTodos,
         pendingQuestion: becomingActive ? null : state.pendingQuestion,
         pendingPermission: becomingActive ? null : state.pendingPermission,
         workspaceGate: becomingActive ? 'open' : state.workspaceGate,
@@ -1095,6 +1107,14 @@ function reduceEvent(state: SessionState, sessionId: SessionId, ev: AgentEvent):
         pendingPermission:
           state.pendingPermission?.requestId === ev.requestId ? null : state.pendingPermission,
         lastAction: `event:permission.resolved(${ev.requestId})`,
+      };
+    }
+    // P2-9：todo 清单快照（todo_write 成功后由 orchestrator 发布）
+    case 'todo.updated': {
+      return {
+        ...state,
+        todosBySession: { ...state.todosBySession, [ev.sessionId]: ev.items },
+        lastAction: `event:todo.updated(${ev.items.length})`,
       };
     }
     case 'context.compacted':

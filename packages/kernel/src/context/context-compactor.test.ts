@@ -91,6 +91,27 @@ describe('compactContext', () => {
     expect(result!.toTokens).toBeLessThan(result!.fromTokens);
   });
 
+  // §7.3：摘要 hook 产出的不可遗忘事实必须透传到结果，供 orchestrator 回填工作记忆
+  it('passes preservedFacts from the summarize hook into the result', async () => {
+    const messages: LlmMessage[] = [user('目标')];
+    for (let i = 0; i < 12; i += 1) messages.push(...turn(i, 300));
+
+    const result = await compactContext({
+      messages,
+      windowTokens: 4000,
+      fixedTokens: 0,
+      keepRecentTurns: 2,
+      hooks: {
+        summarize: async () => ({
+          summary: 'S',
+          preservedFacts: [{ kind: 'decision', text: 'use pnpm', refs: [] }],
+        }),
+      },
+    });
+    expect(result).not.toBeNull();
+    expect(result?.preservedFacts).toEqual([{ kind: 'decision', text: 'use pnpm', refs: [] }]);
+  });
+
   it('falls back to deterministic summary without an LLM hook', async () => {
     const messages: LlmMessage[] = [user('目标 A')];
     for (let i = 0; i < 10; i += 1) messages.push(...turn(i, 400));
@@ -103,6 +124,8 @@ describe('compactContext', () => {
     expect(result).not.toBeNull();
     expect(result?.summary).toContain('[L1 上下文摘要]');
     expect(result?.summary).toContain('任务目标');
+    // hook 缺失时事实为空数组（orchestrator 据此跳过回填）
+    expect(result?.preservedFacts).toEqual([]);
   });
 
   it('hard-drops middle turns without leaving orphan tool messages (level 3)', async () => {

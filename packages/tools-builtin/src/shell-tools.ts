@@ -31,6 +31,8 @@ import {
   type RunCommandOutput,
   type RunCommandShell,
   type ScratchpadWriteOutput,
+  type TodoReadInput,
+  type TodoReadOutput,
   type TodoWriteInput,
   type TodoWriteOutput,
   truncatedMeta,
@@ -477,21 +479,43 @@ export const runCommandTool: Tool<RunCommandInput, RunCommandOutput> = {
 //
 // §0.4 + QQ-0006(b) 教训：无 service 时**绝不**退回内存 Map——必须显式抛错。
 //   单元测试可注入 Stub；e2e / runtime 必须保证装配到位。
-import type { TodoStatus } from '@shanhai/contracts';
+import type { TodoListItem, TodoProgress, TodoStatus } from '@shanhai/contracts';
+import { tallyTodoProgress } from '@shanhai/contracts';
 
 // ── WorkingMemory 服务接口（避免循环依赖 §3.2）─────────
 //   runtime 在 ToolPipeline 装配时挂到 ctx.services.working。
 //   与 memory-tools.ts 中 MemoryServiceHandle 同型。
 //   A-3 / ADR-0024：TodoWriteItemInput / WorkingMemoryServiceHandle 已迁到 contracts/tool.ts（§3.2），
 //   工具侧直接 import contracts 版本（消除本地重复定义）。
+//   P0-1：接口新增 listTodos，todo_write 回显进度、todo_read 读回全量清单都依赖它。
 export function getWorkingMemoryService(ctx: {
   services: { working?: WorkingMemoryServiceHandle };
 }): WorkingMemoryServiceHandle | null {
   const svc = ctx.services.working;
-  if (svc && typeof svc === 'object' && 'replaceTodos' in svc && 'upsertScratchpad' in svc) {
+  if (
+    svc &&
+    typeof svc === 'object' &&
+    'replaceTodos' in svc &&
+    'listTodos' in svc &&
+    'upsertScratchpad' in svc
+  ) {
     return svc as WorkingMemoryServiceHandle;
   }
   return null;
+}
+
+/** 清单写入上限（防止模型一次性灌入超长清单把 prompt / DB 撑爆）。 */
+export const TODO_MAX_ITEMS = 50;
+/** 单条 content 上限；注入视图按 200 截断，存储侧保持一致。 */
+export const TODO_MAX_CONTENT_CHARS = 200;
+/** Scratchpad 单条上限（§7.3；与 kernel WorkingMemoryService 的校验一致）。 */
+export const SCRATCHPAD_MAX_CHARS = 300;
+
+/** 按工具侧状态统计清单进度（todo_write / todo_read 共用）。 */
+export function computeTodoProgress(
+  items: readonly { status: TodoListItem['status'] }[],
+): TodoProgress {
+  return tallyTodoProgress(items);
 }
 
 // §7.3 TodoStatus 契约（kernel/storage 用 done/cancelled）vs 工具入参（completed）的桥接：
@@ -506,9 +530,10 @@ export const todoWriteTool: Tool<TodoWriteInput, TodoWriteOutput> = {
   manifest: makeManifest({
     name: 'todo_write',
     title: 'Write Todo List',
-    description: '维护结构化任务清单（覆盖式）。',
+    description:
+      '维护结构化任务清单：items 覆盖待办工作集（pending / in_progress），已完成项默认作为历史保留。',
     whenToUse: '需要追踪子任务进度时',
-    whenNotToUse: '临时草稿用 scratchpad_write',
+    whenNotToUse: '临时草稿用 scratchpad_write；只想看清单用 todo_read',
     permission: 'read',
     // 步骤 1：走 WorkingMemoryService（内存），不触碰工作区文件
     effects: [{ kind: 'in_process', scope: 'workspace' }],
@@ -523,17 +548,28 @@ export const todoWriteTool: Tool<TodoWriteInput, TodoWriteOutput> = {
       properties: {
         items: {
           type: 'array',
-          description: '覆盖式列表（每次传入即替换前一次的列表）',
+          description: `工作集列表（覆盖 pending / in_progress；最多 ${TODO_MAX_ITEMS} 条，传 [] 表示清空工作集）`,
           items: {
             type: 'object',
             required: ['content', 'status', 'priority'],
             properties: {
               id: { type: 'string', description: '可省略；缺省按序号生成（todo-1、todo-2…）' },
-              content: { type: 'string' },
-              status: { type: 'string', enum: ['pending', 'in_progress', 'completed'] },
+              content: {
+                type: 'string',
+                description: `任务描述（≤ ${TODO_MAX_CONTENT_CHARS} 字）`,
+              },
+              status: {
+                type: 'string',
+                description: 'pending / in_progress / completed / cancelled（这次不做了）',
+                enum: ['pending', 'in_progress', 'completed', 'cancelled'],
+              },
               priority: { type: 'string', enum: ['low', 'medium', 'high'] },
             },
           },
+        },
+        pruneCompleted: {
+          type: 'boolean',
+          description: 'true → 连同已完成/已取消历史一起清空；缺省 false 保留历史',
         },
       },
     },
@@ -562,7 +598,16 @@ export const todoWriteTool: Tool<TodoWriteInput, TodoWriteOutput> = {
     const i = input as Record<string, unknown>;
     if (!Array.isArray(i['items']))
       return err(new ToolValidationError({ message: 'items must be array' }));
+    if (i['items'].length > TODO_MAX_ITEMS) {
+      return err(
+        new ToolValidationError({
+          message: `items exceeds limit ${TODO_MAX_ITEMS} (got ${i['items'].length})`,
+        }),
+      );
+    }
     const items: TodoWriteInput['items'] = [];
+    const seenIds = new Set<string>();
+    let inProgressCount = 0;
     for (let idx = 0; idx < i['items'].length; idx += 1) {
       const raw = i['items'][idx];
       if (!raw || typeof raw !== 'object') {
@@ -572,11 +617,24 @@ export const todoWriteTool: Tool<TodoWriteInput, TodoWriteOutput> = {
       if (typeof it['content'] !== 'string' || it['content'].trim() === '') {
         return err(new ToolValidationError({ message: `items[${idx}].content required` }));
       }
-      const status = it['status'];
-      if (status !== 'pending' && status !== 'in_progress' && status !== 'completed') {
+      const content = it['content'].trim();
+      if (content.length > TODO_MAX_CONTENT_CHARS) {
         return err(
           new ToolValidationError({
-            message: `items[${idx}].status must be pending/in_progress/completed`,
+            message: `items[${idx}].content exceeds ${TODO_MAX_CONTENT_CHARS} chars (got ${content.length})`,
+          }),
+        );
+      }
+      const status = it['status'];
+      if (
+        status !== 'pending' &&
+        status !== 'in_progress' &&
+        status !== 'completed' &&
+        status !== 'cancelled'
+      ) {
+        return err(
+          new ToolValidationError({
+            message: `items[${idx}].status must be pending/in_progress/completed/cancelled`,
           }),
         );
       }
@@ -588,10 +646,29 @@ export const todoWriteTool: Tool<TodoWriteInput, TodoWriteOutput> = {
       }
       // 模型经常漏 id：id 只是工作记忆的主键，缺省按序号补齐即可，不必让整次工具失败
       const id =
-        typeof it['id'] === 'string' && it['id'].trim() !== '' ? it['id'] : `todo-${idx + 1}`;
-      items.push({ id, content: it['content'], status, priority });
+        typeof it['id'] === 'string' && it['id'].trim() !== ''
+          ? it['id'].trim()
+          : `todo-${idx + 1}`;
+      // 重复 id 会被 repo 的 ON CONFLICT 静默合并，导致 count 与实际存储数不一致
+      if (seenIds.has(id)) {
+        return err(new ToolValidationError({ message: `duplicate item id: ${id}` }));
+      }
+      seenIds.add(id);
+      if (status === 'in_progress') inProgressCount += 1;
+      items.push({ id, content, status, priority });
     }
-    return ok({ items });
+    if (inProgressCount > 1) {
+      return err(
+        new ToolValidationError({
+          message: `at most one item may be in_progress (got ${inProgressCount})`,
+        }),
+      );
+    }
+    const prune = i['pruneCompleted'];
+    if (prune !== undefined && typeof prune !== 'boolean') {
+      return err(new ToolValidationError({ message: 'pruneCompleted must be boolean' }));
+    }
+    return ok({ items, ...(prune === undefined ? {} : { pruneCompleted: prune }) });
   },
   async execute(input, ctx): Promise<Result<TodoWriteOutput>> {
     const svc = getWorkingMemoryService(ctx);
@@ -614,8 +691,75 @@ export const todoWriteTool: Tool<TodoWriteInput, TodoWriteOutput> = {
         ),
       );
     }
-    svc.replaceTodos(ctx.sessionId, input.items);
-    return ok({ count: input.items.length, meta: emptyMeta() });
+    svc.replaceTodos(
+      ctx.sessionId,
+      input.items,
+      input.pruneCompleted === undefined ? {} : { pruneCompleted: input.pruneCompleted },
+    );
+    // P0-4：回显全量进度（含被保留的已完成历史），模型据此确认写入结果而无需再猜
+    const progress = computeTodoProgress(svc.listTodos(ctx.sessionId));
+    return ok({ count: input.items.length, progress, meta: emptyMeta() });
+  },
+};
+
+// §7.3 TodoStore 读回（P0-1）：注入视图只给「前 N 条 + 统计」，模型需要全量时调本工具。
+export const todoReadTool: Tool<TodoReadInput, TodoReadOutput> = {
+  manifest: makeManifest({
+    name: 'todo_read',
+    title: 'Read Todo List',
+    description: '读取完整任务清单（含已完成 / 已取消历史）与进度统计。',
+    whenToUse: '注入块提示清单未展示完整、或需要确认当前任务状态时',
+    whenNotToUse: '修改清单用 todo_write',
+    permission: 'read',
+    // 纯读取，不触碰工作区文件
+    effects: [{ kind: 'in_process', scope: 'workspace' }],
+    stages: ['explore', 'plan', 'implement', 'verify', 'review', 'cleanup'],
+    tags: ['todo'],
+    concurrencySafe: true,
+    externalizesResult: false,
+    cost: { tier: 'low' },
+    schema: { type: 'object', properties: {} },
+    origin: 'builtin',
+    examples: [{ description: '读回完整清单', input: {} }],
+    failureRecovery: [
+      {
+        errorCode: 'E_TOOL_NOT_FOUND',
+        nextAction:
+          'todo_read needs the runtime WorkingMemoryService; skip it in this runtime or finish_run',
+        suggestedTool: 'finish_run',
+      },
+    ],
+    requiredCapabilities: ['working'],
+  }),
+  validate(input) {
+    if (input !== undefined && input !== null && typeof input !== 'object') {
+      return err(new ToolValidationError({ message: 'invalid input' }));
+    }
+    return ok({} as TodoReadInput);
+  },
+  async execute(_input, ctx): Promise<Result<TodoReadOutput>> {
+    const svc = getWorkingMemoryService(ctx);
+    if (!svc) {
+      return err(
+        withToolError(
+          new ToolServiceUnavailableError({
+            message:
+              'working memory service not available; todo_read requires runtime assembly (M1-21/M5-*)',
+          }),
+          mkToolError({
+            toolErrorCode: 'service_unavailable',
+            message:
+              'working memory service is not assembled; todo_read cannot run in this runtime',
+            retryable: false,
+            nextAction:
+              'Skip todo_read in this runtime, or ask the user to enable working-memory service',
+            details: { requiredCapability: 'working' },
+          }),
+        ),
+      );
+    }
+    const items = svc.listTodos(ctx.sessionId);
+    return ok({ items, progress: computeTodoProgress(items), meta: emptyMeta() });
   },
 };
 
@@ -875,7 +1019,9 @@ export const scratchpadWriteTool: Tool<ScratchpadWriteInput, ScratchpadWriteOutp
     schema: {
       type: 'object',
       required: ['content'],
-      properties: { content: { type: 'string', description: '便签内容' } },
+      properties: {
+        content: { type: 'string', description: `便签内容（≤ ${SCRATCHPAD_MAX_CHARS} 字）` },
+      },
     },
     origin: 'builtin',
     examples: [{ description: '记一条临时假设', input: { content: 'hypothesis: ...' } }],
@@ -893,7 +1039,20 @@ export const scratchpadWriteTool: Tool<ScratchpadWriteInput, ScratchpadWriteOutp
     const i = input as Record<string, unknown>;
     if (typeof i['content'] !== 'string')
       return err(new ToolValidationError({ message: 'content required' }));
-    return ok({ content: i['content'] as string });
+    // P2-10：超长不再静默截断（上层曾把 300 字以后无声剪掉，模型永远不知道），
+    //   改成明确的校验错误，让模型自己收敛成短句。
+    const content = i['content'].trim();
+    if (content.length === 0) {
+      return err(new ToolValidationError({ message: 'content must not be empty' }));
+    }
+    if (content.length > SCRATCHPAD_MAX_CHARS) {
+      return err(
+        new ToolValidationError({
+          message: `content exceeds ${SCRATCHPAD_MAX_CHARS} chars (got ${content.length}); split it into multiple short notes`,
+        }),
+      );
+    }
+    return ok({ content });
   },
   async execute(input, ctx): Promise<Result<ScratchpadWriteOutput>> {
     const svc = getWorkingMemoryService(ctx);

@@ -15,6 +15,7 @@ import type {
   MessageId,
   ModelRole,
   OrchestratorState,
+  PreservedFact,
   ProjectKeyId,
   ReflectContext,
   RoleUsage,
@@ -46,6 +47,7 @@ import {
   parseToolArgsText,
   type ToolExecutionContext,
   type ToolServices,
+  tallyTodoProgress,
 } from '@shanhai/contracts';
 import { deriveProjectKeyId } from '@shanhai/contracts/utils/project-key';
 import { sha256Hex } from '@shanhai/contracts/utils/sha256';
@@ -58,6 +60,8 @@ import {
   historyBudgetFor,
 } from '../context/context-compactor.ts';
 import type { CapDecision, GlobalCostCap } from './../cost/global-cost-cap.ts';
+import type { WorkingMemoryService } from '../memory/working-memory.ts';
+import { backfillPreservedFacts } from '../memory/working-memory-injector.ts';
 import { PromptBuilder, type PromptBuildInput } from './../prompt/prompt-builder.ts';
 // §34.4.1 Phase 3 余项 / L1.6 / ADR-0068（v1.76）：activeSkill 数据源
 //   §3.2 DI：kernel 不依赖 plugins；duck-type SkillClassifierLike 由 desktop 注入
@@ -214,6 +218,9 @@ export interface OrchestratorDeps {
   windowTokens?: number | ((sessionId: SessionId) => number | undefined);
   keepRecentTurns?: number;
   contextCompaction?: CompactionHooks;
+  // §7.3 / M3-08：压缩后把 PreservedFact 回填到工作记忆（未注入时跳过，行为不变）。
+  //   只回填「摘要 hook 明确产出」的事实；hook 未产出时保持工作记忆原状。
+  workingMemory?: WorkingMemoryService;
   // [PROGRESS §82] / ADR-0064 / §34.4.1 L3.3：可选 OverflowHealer 注入；
   //   disabled=true 完全跳过 heal 路径（§0.1 硬规则 9 守门 + 沙箱模式下不可用）。
   overflowHealer?: { disabled?: boolean; maxRetries?: number };
@@ -2104,12 +2111,17 @@ export class Orchestrator {
     }
     if (result === null) return log;
     runCtx.forceCompact = false;
+    const factCount = result.preservedFacts.length;
+    // §7.3：压缩会丢弃原始对话 —— 把「不可遗忘事实」先回填工作记忆，
+    //   否则下一轮注入视图里再也看不到这些结论。
+    this.backfillCompactionFacts(runCtx.sessionId, result.preservedFacts);
     this.emit(runCtx.sessionId, {
       kind: 'context.compacted',
       runId: runCtx.runId,
       fromTokens: result.fromTokens,
       toTokens: result.toTokens,
       level: result.level,
+      ...(factCount > 0 ? { preservedFactCount: factCount } : {}),
     });
     void this.appendEvent(runCtx.sessionId, {
       type: 'context.compacted',
@@ -2117,10 +2129,24 @@ export class Orchestrator {
       fromTokens: result.fromTokens,
       toTokens: result.toTokens,
       producedLevel: result.level,
+      ...(factCount > 0 ? { preservedFactCount: factCount } : {}),
       at: this.deps.now(),
     }).catch(() => undefined);
     runCtx.messageLog = result.messages;
     return result.messages;
+  }
+
+  /**
+   * §7.3 / M3-08：把压缩摘要产出的 PreservedFact 回填到工作记忆。
+   *   尽力而为：未注入 workingMemory / 无事实 / 写入失败都不影响压缩后的主链路。
+   */
+  private backfillCompactionFacts(sessionId: SessionId, facts: readonly PreservedFact[]): void {
+    if (!this.deps.workingMemory || facts.length === 0) return;
+    try {
+      backfillPreservedFacts(this.deps.workingMemory, { sessionId, facts });
+    } catch {
+      // §0.1 硬规则 10：回填失败只丢观察数据，不阻断 run
+    }
   }
 
   // [PROGRESS §82] / ADR-0064 / §34.4.1 L3.3：OverflowHealer 入口。
@@ -2193,12 +2219,17 @@ export class Orchestrator {
       return { kind: 'failed', reason: 'heal 后 messageLog 为空' };
     }
 
+    // §7.3：应急压缩同样会硬丢历史 —— 回填事实后再继续
+    const healedFactCount = healed.preservedFacts.length;
+    this.backfillCompactionFacts(sessionId, healed.preservedFacts);
+
     this.emit(sessionId, {
       kind: 'context.compacted',
       runId,
       fromTokens: healed.fromTokens,
       toTokens: healed.toTokens,
       level: healed.level,
+      ...(healedFactCount > 0 ? { preservedFactCount: healedFactCount } : {}),
     });
 
     return { kind: 'healed', messageLog: healed.messages };
@@ -2937,6 +2968,11 @@ export class Orchestrator {
         durationMs: out.durationMs,
       },
     );
+    // P2-9：todo 清单写入成功 → 发布快照事件（UI 可直接渲染，不必从 tool args 反推）。
+    //   观测失败不阻断 run（与 memory.updated 同型）。
+    if (out.status === 'ok' && c.name === 'todo_write') {
+      this.publishTodoUpdated(sessionId);
+    }
     // §19 M5-?：失败时落盘一条 warn —— 让用户在「为什么反复调 read_file」时能查到 root cause。
     //   logger 是无依赖的可选注入：runtime 在 bootstrap 阶段挂 @shanhai/telemetry.Logger，
     //   单元测试不注入时直接 no-op。
@@ -3051,6 +3087,38 @@ export class Orchestrator {
   ): Promise<void> {
     const seq = await this.appendEvent(sessionId, sessionEv);
     this.emit(sessionId, agentEv, seq);
+  }
+
+  /**
+   * P2-9：把工作记忆里的 todo 清单快照发布给 UI。
+   *   只在 todo_write 成功后调用；任何异常都吞掉（观测事件不能阻断 run）。
+   *   必须走 emit（而不是 deps.publish）：renderer 只订阅 emit 的 handler 通道，
+   *   deps.publish 在 runtime 装配里只是 stderr 调试日志。
+   */
+  private publishTodoUpdated(sessionId: SessionId): void {
+    const working = this.deps.services?.working;
+    if (!working || typeof working.listTodos !== 'function') return;
+    try {
+      const items = working.listTodos(sessionId);
+      const progress = tallyTodoProgress(items);
+      // P2-9 落库：切会话 / 重启后的历史回放能看到写入时的清单快照
+      //   （fire-and-forget；落库失败不影响实时推送）。
+      void this.appendEvent(sessionId, {
+        type: 'todo.updated',
+        items,
+        progress,
+        at: this.deps.now(),
+      }).catch(() => undefined);
+      this.emit(sessionId, {
+        kind: 'todo.updated',
+        sessionId,
+        items,
+        progress,
+        at: this.deps.now(),
+      });
+    } catch {
+      // 观测失败不影响 run 主链路
+    }
   }
 
   private makeMessageId(): MessageId {

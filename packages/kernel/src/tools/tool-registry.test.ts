@@ -229,3 +229,34 @@ describe('toolsToLlmSchemas', () => {
     expect(schemas.map((s) => s.name)).toEqual(tools.map((t) => t.manifest.name));
   });
 });
+
+// P1-8：requiredCapabilities 从「纯声明」变成选择阶段的硬门禁。
+describe('ToolRegistry.select — requiredCapabilities gate', () => {
+  function registry(): ToolRegistry {
+    const r = new ToolRegistry();
+    r.register(
+      tool('todo_write', 'read', ['implement'], [], { requiredCapabilities: ['working'] }),
+    );
+    r.register(tool('read_file', 'read', ['implement']));
+    return r;
+  }
+
+  it('没有 availableCapabilities 时保持旧行为（不过滤）', () => {
+    const res = registry().select(makeDefaultCriteria({ stage: 'implement' }));
+    expect(res.tools.map((t) => t.manifest.name).sort()).toEqual(['read_file', 'todo_write']);
+  });
+
+  it('硬依赖未装配 → 从目录裁掉', () => {
+    const res = registry().select(
+      makeDefaultCriteria({ stage: 'implement', availableCapabilities: [] }),
+    );
+    expect(res.tools.map((t) => t.manifest.name)).toEqual(['read_file']);
+  });
+
+  it('硬依赖已装配 → 保留', () => {
+    const res = registry().select(
+      makeDefaultCriteria({ stage: 'implement', availableCapabilities: ['working'] }),
+    );
+    expect(res.tools.map((t) => t.manifest.name).sort()).toEqual(['read_file', 'todo_write']);
+  });
+});

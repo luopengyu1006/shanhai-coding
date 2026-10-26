@@ -55,13 +55,16 @@ import type {
   SkillCatalogEntry,
   SkillServiceHandle,
   SnapshotConfig,
+  TodoStatus,
   ToolManifest,
+  ToolServices,
   Tracer,
   VectorBackend,
   VectorIndexSpec,
   WorkingMemoryServiceHandle,
 } from '@shanhai/contracts';
 import {
+  availableServiceCapabilities,
   DEFAULT_LOCAL_EMBEDDING_SPEC,
   EMPTY_RUN_USAGE,
   EmbeddingConsentMissingError,
@@ -119,7 +122,10 @@ import {
   createSemanticSearchService,
   // ADR-0085 / P1-4：precondition-gate 需要 read-tracker 视图
   getReadState,
+  // ADR-0019 / P0-5：工具侧与 kernel 侧的 TodoStatus 契约桥接（completed ↔ done）只保留一份实现
+  toCanonicalTodoStatus,
 } from '@shanhai/tools-builtin';
+import { parsePreservedFacts } from '../compactor/preserved-facts.ts';
 import {
   type AssembleContextFn,
   type AuthorizeAdapter,
@@ -534,6 +540,7 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
   const {
     memoryService,
     memoryServiceHandle,
+    workingMemory,
     workingMemoryHandle,
     memorySearchRepo,
     memoryGovernanceRepo,
@@ -763,6 +770,30 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
       });
   };
 
+  // A-1 / ADR-0022：把 ctx.services.retrieval 注入；A-2 / ADR-0023 加 semantic；
+  //   后续（A-3）会再扩 working / memory / guard 等面的类型。
+  // P1-8：同一份对象既交给 Orchestrator，也用于工具目录的能力门禁
+  //   （availableServiceCapabilities 只统计非 undefined 的键）。
+  const toolServices: ToolServices = {
+    guard,
+    artifacts: artifactStore,
+    events: eventStore,
+    retrieval: retrievalService,
+    semantic: semanticService,
+    indexer: symbolIndexer,
+    // A-3 / ADR-0024：用 contracts 桥接 handle 取代 kernel 类直传；类型守门收口
+    memory: memoryServiceHandle,
+    working: workingMemoryHandle,
+    // DeepSeek Harness 式 Skills：模型可调用 `skill` 工具按需加载正文
+    ...(opts.skills ? { skills: opts.skills } : {}),
+    shadowGit: undefined,
+    snapshot: kernelSnapshotPort,
+    shell: undefined,
+    browser: undefined,
+    config: undefined,
+    metrics: undefined,
+  };
+
   const orchestrator = new Orchestrator({
     eventStore,
     // OrchestratorDeps.tools 契约是 ReadonlyMap<name, Tool>；
@@ -828,7 +859,11 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
               {
                 role: 'system',
                 content:
-                  '你是上下文压缩器。把给定对话压缩为结构化摘要：任务目标、已完成动作、关键发现、未决问题。只输出摘要正文，不超过 800 字。',
+                  '你是上下文压缩器。把给定对话压缩为结构化摘要：任务目标、已完成动作、关键发现、未决问题。' +
+                  '先输出摘要正文（不超过 800 字），然后另起一行输出 `FACTS:` 加上 JSON 数组，' +
+                  '列出「压缩后绝不能忘」的事实，元素形如 ' +
+                  '{"kind":"decision|file_changed|constraint|todo|error_resolved|api_contract|user_preference","text":"≤300字","refs":[{"filePath":"可选"}]}。' +
+                  '没有此类事实时输出 `FACTS: []`。',
               },
               { role: 'user', content: `任务目标: ${goal}\n\n对话:\n${transcript}` },
             ],
@@ -845,10 +880,14 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
         } catch {
           return null;
         }
-        const trimmed = text.trim();
-        return trimmed.length > 0 ? { summary: trimmed } : null;
+        // §7.3：正文 + FACTS 段一起解析；格式不合规时退化为「只有摘要、没有事实」。
+        const parsed = parsePreservedFacts(text);
+        if (parsed.summary.length === 0) return null;
+        return { summary: parsed.summary, preservedFacts: parsed.facts };
       },
     },
+    // §7.3 / M3-08：压缩后的 PreservedFact 回填工作记忆（未产出事实时自动跳过）
+    workingMemory,
     // sessionRepo 始终注入：除了 activeSkill，还用于解析每个会话绑定的 workspaceRoot
     //   （resume / resumeHuman 不会重新传 root，缺了它 Guard 会退回全局默认根）。
     sessionRepo,
@@ -893,25 +932,7 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
     }),
     // A-1 / ADR-0022：把 ctx.services.retrieval 注入；A-2 / ADR-0023 加 semantic；
     //   后续（A-3）会再扩 working / memory / guard 等面的类型。
-    services: {
-      guard,
-      artifacts: artifactStore,
-      events: eventStore,
-      retrieval: retrievalService,
-      semantic: semanticService,
-      indexer: symbolIndexer,
-      // A-3 / ADR-0024：用 contracts 桥接 handle 取代 kernel 类直传；类型守门收口
-      memory: memoryServiceHandle,
-      working: workingMemoryHandle,
-      // DeepSeek Harness 式 Skills：模型可调用 `skill` 工具按需加载正文
-      ...(opts.skills ? { skills: opts.skills } : {}),
-      shadowGit: undefined,
-      snapshot: kernelSnapshotPort,
-      shell: undefined,
-      browser: undefined,
-      config: undefined,
-      metrics: undefined,
-    },
+    services: toolServices,
     chat: (req): AsyncIterable<LlmStreamChunk> => {
       // P0-3 / ADR-0032：chat() 包装 opts.providers.chat；opts 未提供则返空流
       //   （与之前 noop 等价；E2E 测试场景下 E2E 自带 providers）
@@ -948,6 +969,8 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
       ...(opts.memoryInjectionEnabled !== undefined
         ? { getMemoryInjectionEnabled: coerceToGetter(opts.memoryInjectionEnabled) }
         : {}),
+      // P1-8：把实际装配的服务键交给工具选择（requiredCapabilities 门禁）
+      availableCapabilities: availableServiceCapabilities(toolServices),
     }),
     // J-1 / ADR-0033 · L1.4：把 StageDetector + LoopGuard 实例注入 Orchestrator
     //   让 buildDefaultPromptInput 也能取 stage / nudges（与 assembleContext 双源）
@@ -1568,8 +1591,13 @@ async function selectSnapshotPort(
 
 // P0-2 / ADR-0032：MemoryService + WorkingMemoryService 双 handle 装配 helper
 //   拆出以让主函数 cognitive complexity ≤ 15。
-//   §7.6 状态契约桥接：tools 传 'completed' → kernel 内部 'done'；WorkingMemoryServiceHandle
-//   不直接暴露 replaceTodos，因此走底层 repo.clear/upsert 实现覆盖式语义。
+//   §7.6 状态契约桥接：tools 传 'completed' → kernel 内部 'done'（toCanonicalTodoStatus）；
+//   写入走 kernel.WorkingMemoryService.replaceTodos（position + 事务 + 保留已完成历史）。
+// P0-5：kernel canonical TodoStatus → 工具侧只读视图状态（done → completed）。
+function toToolTodoStatus(s: TodoStatus): 'pending' | 'in_progress' | 'completed' | 'cancelled' {
+  return s === 'done' ? 'completed' : s;
+}
+
 function buildMemoryHandles(
   db: DbHandle,
   dataDir: string,
@@ -1577,8 +1605,8 @@ function buildMemoryHandles(
 ): {
   memoryService: MemoryService;
   memoryServiceHandle: MemoryServiceHandle;
+  workingMemory: WorkingMemoryService;
   workingMemoryHandle: WorkingMemoryServiceHandle;
-  workingRepo: WorkingMemoryRepository;
   memorySearchRepo: MemorySearchRepository;
   memoryGovernanceRepo: MemoryGovernanceRepository;
   memoryConsolidation: MemoryConsolidationService;
@@ -1639,47 +1667,42 @@ function buildMemoryHandles(
   });
   const memoryServiceHandle = buildMemoryServiceHandle(memoryService);
   const workingMemoryHandle: WorkingMemoryServiceHandle = {
-    replaceTodos(sessionId, items) {
-      const nowIso = new Date().toISOString() as never;
-      const kernelItems = items.map((it) => {
-        const status: 'pending' | 'in_progress' | 'done' | 'cancelled' =
-          it.status === 'completed' ? 'done' : (it.status as 'pending' | 'in_progress');
-        return {
+    replaceTodos(sessionId, items, opts) {
+      // P0-5：状态桥接复用 tools 侧唯一实现，避免两处手写映射漂移；
+      //   P0-1/P0-3：写入交给 WorkingMemoryService（position + 事务 + 保留历史），
+      //   不再绕过服务层直写 repo。
+      workingMemory.replaceTodos(
+        sessionId,
+        items.map((it) => ({
           id: it.id,
           content: it.content,
-          status,
+          status: toCanonicalTodoStatus(it.status),
           priority: it.priority,
-          updatedAt: nowIso,
-        };
-      });
-      workingRepo.clear(sessionId, 'todo');
-      for (const it of kernelItems) {
-        workingRepo.upsert(sessionId, { component: 'todo', item: it });
-      }
+        })),
+        opts ?? {},
+      );
+    },
+    listTodos(sessionId) {
+      return workingMemory.listTodos(sessionId).map((it) => ({
+        id: it.id,
+        content: it.content,
+        status: toToolTodoStatus(it.status),
+        priority: it.priority,
+      }));
     },
     upsertScratchpad(sessionId, text) {
-      const trimmed = text.trim();
-      const nowIso = new Date().toISOString() as never;
-      const idStr = `sp_${trimmed.length}_${Date.now()}`;
-      if (trimmed.length === 0) return;
-      if (trimmed.length > 300) {
-        workingRepo.upsert(sessionId, {
-          component: 'scratchpad',
-          item: { id: idStr, text: trimmed.slice(0, 300), updatedAt: nowIso },
-        });
-        return;
-      }
-      workingRepo.upsert(sessionId, {
-        component: 'scratchpad',
-        item: { id: idStr, text: trimmed, updatedAt: nowIso },
-      });
+      // P2-10：走 kernel service（trim / 非空 / ≤300 校验 + 唯一 id），
+      //   不再直写 repo、也不再静默截断。
+      workingMemory.upsertScratchpad(sessionId, text);
     },
   };
   return {
     memoryService,
     memoryServiceHandle,
+    // §7.3 / M3-08：压缩回填需要完整 service（含 scratchpad / file_touch），
+    //   与工具面的最小 handle 分开暴露，避免把内部 API 塞进 contracts。
+    workingMemory,
     workingMemoryHandle,
-    workingRepo,
     memorySearchRepo,
     memoryGovernanceRepo,
     memoryConsolidation,
@@ -2055,6 +2078,11 @@ function buildAssembleContext(opts: {
   //   是 () => boolean；每次 assembleContext 都会再调用一次读取最新值。
   //   旧 boolean 值由 bootstrapRuntime 入口 coerce 成 getter（coerceToGetter）。
   getMemoryInjectionEnabled?: () => boolean;
+  /**
+   * P1-8：runtime 实际装配的服务键。提供时工具选择按 `requiredCapabilities` 裁剪目录；
+   *   未提供（如单测）则保持旧行为（不过滤）。
+   */
+  availableCapabilities?: string[];
 }): AssembleContextFn {
   // 形参 opts 解构后函数体内直接用（去掉真未用 field）
   const {
@@ -2071,6 +2099,7 @@ function buildAssembleContext(opts: {
     skillClassifierConfig,
     skillCatalog,
     getMemoryInjectionEnabled,
+    availableCapabilities,
   } = opts;
   // P2：run 内冻结的 pack 文本。key = runId（无 runId 时退回 session），
   //   保证「同一次 run 的多次 LLM 请求」看到完全相同的 pack 字节。
@@ -2265,6 +2294,8 @@ function buildAssembleContext(opts: {
         stage: stageDetector.getCurrentStage(),
         permissions: ['read', 'write', 'execute'],
         enabledCapabilities: [],
+        // P1-8：按实际装配的服务裁剪目录（未装配 memory / semantic / skills 等不出现）
+        ...(availableCapabilities ? { availableCapabilities } : {}),
         maxSchemaTokens: 6000,
         yolo: false,
         emitSelectionGuide: false,

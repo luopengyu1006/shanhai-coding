@@ -530,6 +530,71 @@ describe('IpcRouter — §19 M5-08 多 session 路由', () => {
     }
   });
 
+  // P2-9：切会话 / 重启后按需拉取 todo 快照（canonical done → 工具语义 completed）
+  it('shanhai.session.todos 返回映射后的清单 + 统计', async () => {
+    const snapshot = {
+      sessionId: SID_A,
+      scratchpad: [],
+      fileTouches: [],
+      openQuestions: [],
+      updatedAt: '2026-09-23T10:00:00.000Z',
+      todos: [
+        {
+          id: 't1',
+          content: 'A',
+          status: 'in_progress',
+          priority: 'high',
+          position: 0,
+          updatedAt: '2026-09-23T10:00:00.000Z',
+        },
+        {
+          id: 't2',
+          content: 'B',
+          status: 'done',
+          priority: 'low',
+          position: 1,
+          updatedAt: '2026-09-23T10:00:00.000Z',
+        },
+      ],
+    };
+    const runtime = {
+      memoryService: { snapshotWorkingMemory: () => snapshot },
+    } as unknown as RuntimeHandle;
+    const router = new IpcRouter({
+      sink: { isConsumerHealthy: () => true, pendingDeltaCount: () => 0, send: () => undefined },
+      runtime,
+    });
+    const r = (await router.handle('shanhai.session.todos', {
+      params: { sessionId: SID_A },
+    } as never)) as {
+      ok: boolean;
+      result?: { items: unknown[]; progress: unknown };
+    };
+    expect(r.ok).toBe(true);
+    expect(r.result?.items).toEqual([
+      { id: 't1', content: 'A', status: 'in_progress', priority: 'high' },
+      { id: 't2', content: 'B', status: 'completed', priority: 'low' },
+    ]);
+    expect(r.result?.progress).toEqual({
+      pending: 0,
+      in_progress: 1,
+      completed: 1,
+      cancelled: 0,
+    });
+  });
+
+  it('shanhai.session.todos 缺 sessionId → 显式错误', async () => {
+    const runtime = {
+      memoryService: { snapshotWorkingMemory: () => ({ todos: [] }) },
+    } as unknown as RuntimeHandle;
+    const router = new IpcRouter({
+      sink: { isConsumerHealthy: () => true, pendingDeltaCount: () => 0, send: () => undefined },
+      runtime,
+    });
+    const r = (await router.handle('shanhai.session.todos', {} as never)) as { ok: boolean };
+    expect(r.ok).toBe(false);
+  });
+
   it('shanhai.session.close → 释放 + status.active 减 1', async () => {
     const ctx = makePoolRouter();
     try {

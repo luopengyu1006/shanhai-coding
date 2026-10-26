@@ -27,6 +27,8 @@ import type {
   RunId,
   SendMode,
   SessionId,
+  TodoListItem,
+  TodoProgress,
   TurnCheckpointView,
 } from '@shanhai/contracts';
 import { type asMessageId, asRunId, asToolCallId, EMPTY_RUN_USAGE } from '@shanhai/contracts';
@@ -878,6 +880,9 @@ export function useShanhaiActions(
       const cur = store?.getState();
       const lastSeq = cur?.lastSeqBySession[sid] ?? 0;
       void loadAndSeedSession(store, api, sid, lastSeq).catch(() => undefined);
+      // P2-9：`todo.updated` 只在写入时下发 —— 切回历史会话 / 重启后要显式拉一次快照，
+      //   否则输入框上方的任务条会一直空着（历史回放里没有 todo 事件）。
+      void loadSessionTodos(store, api, sid).catch(() => undefined);
     },
     [api, setActive, store],
   );
@@ -1376,6 +1381,36 @@ async function loadAndSeedSession(
   return lastSeenSeq;
 }
 
+/**
+ * P2-9 — 拉取会话的 todo 快照并投影进 store。
+ *   复用 `todo.updated` 的 reducer 分支（与实时事件同一条投影路径，避免两套状态）。
+ */
+async function loadSessionTodos(
+  store: SessionStoreLike | null | undefined,
+  api: ShanhaiApi,
+  sessionId: SessionId,
+): Promise<void> {
+  if (!store) return;
+  const res = await api.invoke('shanhai.session.todos', { sessionId }, cryptoRandomId());
+  if (!res.ok || !res.result) return;
+  const r = res.result as { items?: TodoListItem[]; progress?: TodoProgress };
+  const items = r.items ?? [];
+  // 空结果不覆盖已有快照：历史回放（todo.updated 已落库）与实时事件都可能是更新的真值，
+  //   只有「本地还没有任何快照」时才用空数组占位（避免 Undefined 分支）。
+  if (items.length === 0 && (store.getState().todosBySession[sessionId]?.length ?? 0) > 0) return;
+  store.dispatch({
+    type: 'event',
+    sessionId,
+    event: {
+      kind: 'todo.updated',
+      sessionId,
+      items,
+      progress: r.progress ?? { pending: 0, in_progress: 0, completed: 0, cancelled: 0 },
+      at: new Date().toISOString() as IsoTimestamp,
+    },
+  });
+}
+
 /** docs/PLAN-multi-session-parallel P3 — 增量 catch-up 拉取（单页）。
  *   fromSeq=0 时全量；>0 时只拉 seq> fromSeq 的事件。
  *   返回 lastSeq 用于 store.setLastSeq。
@@ -1472,7 +1507,7 @@ async function loadOnePage(
       continue;
     }
     // 非 message 事件：尝试投影成等价 AgentEvent
-    const proj = projectSessionEventToAgentEvent(ev);
+    const proj = projectSessionEventToAgentEvent(ev, sid);
     if (proj) agentEvents.push({ event: proj, seq: ev.seq });
   }
   // 顺便把 meta.title 写回 store.sessions 里对应 sid（如果 title 是空）
@@ -1733,7 +1768,26 @@ function projectAssistantMessageEvent(
 //   - tool.call.requested → tool.call.started
 //   - tool.call.completed → 透传
 //   - 其它事件 no-op（reducer 收到也不认，没关系）
-function projectSessionEventToAgentEvent(ev: HistoryEventLite): AgentEvent | null {
+function projectSessionEventToAgentEvent(
+  ev: HistoryEventLite,
+  sessionId: SessionId,
+): AgentEvent | null {
+  // P2-9：todo 快照回放（每次 todo_write 落库一条，后者覆盖前者）
+  if (ev.type === 'todo.updated') {
+    const p = ev.payload as { items?: unknown; progress?: unknown } | null;
+    const items = Array.isArray(p?.items) ? (p.items as TodoListItem[]) : [];
+    const progress =
+      p?.progress && typeof p.progress === 'object'
+        ? (p.progress as TodoProgress)
+        : { pending: 0, in_progress: 0, completed: 0, cancelled: 0 };
+    return {
+      kind: 'todo.updated',
+      sessionId,
+      items,
+      progress,
+      at: ev.at as IsoTimestamp,
+    };
+  }
   if (ev.type === 'run.started') {
     const p = ev.payload as { runId?: string; at?: string } | null;
     const rid = (p?.runId ?? ev.runId) as string | null | undefined;

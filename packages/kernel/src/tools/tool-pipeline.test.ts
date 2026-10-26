@@ -11,14 +11,18 @@ import {
 import { describe, expect, it } from 'vitest';
 import { makeNoopSnapshot, ToolPipeline } from './tool-pipeline.ts';
 
-function ctx(signal: AbortSignal, workspaceRoot = '/home/u/workspace'): ToolExecutionContext {
+function ctx(
+  signal: AbortSignal,
+  workspaceRoot = '/home/u/workspace',
+  services: Record<string, unknown> = {},
+): ToolExecutionContext {
   return {
     sessionId: asSessionId('s1'),
     runId: asRunId('r1'),
     toolCallId: asToolCallId('tc1'),
     workspaceRoot,
     signal,
-    services: {} as never,
+    services: services as never,
     emit(_ev: ToolProgressEvent) {},
     async requestPermission() {
       return { effect: 'allow', scope: 'once', remembered: false };
@@ -119,6 +123,55 @@ describe('ToolPipeline', () => {
     const r = await p.run({ tool: t, args: {}, ctx: ctx(ac.signal) });
     expect(r.status).toBe('failed');
     expect(r.error?.code).toBe('E_TOOL_VALIDATION');
+  });
+
+  // P1-8：requiredCapabilities 未装配 → 在权限判定前 fail-fast
+  it('fails fast when requiredCapabilities is not assembled', async () => {
+    const p = new ToolPipeline({
+      authorize: {
+        async authorize() {
+          return { allowed: true };
+        },
+      },
+      snapshot: makeNoopSnapshot(),
+    });
+    const ac = new AbortController();
+    const base = buildTool('todo_write', 'read', async () => ({
+      ok: true as const,
+      value: null,
+    }));
+    const t: Tool = {
+      ...base,
+      manifest: { ...base.manifest, requiredCapabilities: ['working'] },
+    };
+    const r = await p.run({ tool: t, args: {}, ctx: ctx(ac.signal) });
+    expect(r.status).toBe('failed');
+    expect(r.error?.code).toBe('E_TOOL_NOT_FOUND');
+    expect(r.error?.toolErrorCode).toBe('service_unavailable');
+    expect(r.error?.details?.['requiredCapabilities']).toEqual(['working']);
+  });
+
+  it('runs when requiredCapabilities is available', async () => {
+    const p = new ToolPipeline({
+      authorize: {
+        async authorize() {
+          return { allowed: true };
+        },
+      },
+      snapshot: makeNoopSnapshot(),
+    });
+    const ac = new AbortController();
+    const base = buildTool('todo_write', 'read', async () => ({ ok: true as const, value: 1 }));
+    const t: Tool = {
+      ...base,
+      manifest: { ...base.manifest, requiredCapabilities: ['working'] },
+    };
+    const r = await p.run({
+      tool: t,
+      args: {},
+      ctx: ctx(ac.signal, '/home/u/workspace', { working: {} }),
+    });
+    expect(r.status).toBe('ok');
   });
 
   it('returns denied when authorization denies', async () => {

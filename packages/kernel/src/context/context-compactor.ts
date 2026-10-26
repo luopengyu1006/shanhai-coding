@@ -1,4 +1,4 @@
-import type { LlmMessage, RunId, SessionId, TokenCount } from '@shanhai/contracts';
+import type { LlmMessage, PreservedFact, RunId, SessionId, TokenCount } from '@shanhai/contracts';
 import { estimateCharsToTokens, IMAGE_TOKEN_ESTIMATE } from '@shanhai/contracts';
 import { allocateContextBudget } from './context-budget.ts';
 
@@ -21,7 +21,7 @@ export interface CompactionHooks {
     goal: string;
     sessionId?: SessionId;
     runId?: RunId;
-  }) => Promise<{ summary: string } | null>;
+  }) => Promise<{ summary: string; preservedFacts?: PreservedFact[] } | null>;
 }
 
 export interface CompactContextInput {
@@ -45,6 +45,11 @@ export interface CompactContextResult {
   summarized: number;
   dropped: number;
   summary: string | null;
+  /**
+   * §7.3：摘要 hook 返回的「不可遗忘事实」。
+   *   orchestrator 据此回填工作记忆（backfillPreservedFacts），避免压缩把关键决策丢出上下文。
+   */
+  preservedFacts: PreservedFact[];
 }
 
 const DEFAULT_EXTERNALIZE_THRESHOLD = 4096;
@@ -114,6 +119,7 @@ export async function compactContext(
   let summarized = 0;
   let dropped = 0;
   let summary: string | null = null;
+  let preservedFacts: PreservedFact[] = [];
 
   const range = findCompactionRange(messages, input.keepRecentTurns);
   if (range === null) return null;
@@ -132,7 +138,16 @@ export async function compactContext(
   }
   let level: 1 | 2 | 3 = 1;
   if (countLlmMessagesTokens(messages) <= target) {
-    return finish(level, messages, fromTokens, externalized, summarized, dropped, summary);
+    return finish(
+      level,
+      messages,
+      fromTokens,
+      externalized,
+      summarized,
+      dropped,
+      summary,
+      preservedFacts,
+    );
   }
 
   level = 2;
@@ -144,16 +159,16 @@ export async function compactContext(
   const toSummarize = messages.slice(range.start, summaryEnd);
   if (toSummarize.length > 0) {
     const goal = findGoal(messages);
+    const fromHook = await input.hooks?.summarize?.({
+      messages: toSummarize,
+      goal,
+      ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+      ...(input.runId ? { runId: input.runId } : {}),
+    });
     const text =
-      (
-        await input.hooks?.summarize?.({
-          messages: toSummarize,
-          goal,
-          ...(input.sessionId ? { sessionId: input.sessionId } : {}),
-          ...(input.runId ? { runId: input.runId } : {}),
-        })
-      )?.summary ??
+      fromHook?.summary ??
       deterministicSummary(toSummarize, goal, Math.max(400, Math.min(4000, target * 2)));
+    preservedFacts = fromHook?.preservedFacts ?? [];
     summary = `${SUMMARY_PREFIX}\n${text}`;
     messages = [
       ...messages.slice(0, range.start),
@@ -163,14 +178,32 @@ export async function compactContext(
     summarized = toSummarize.length;
   }
   if (countLlmMessagesTokens(messages) <= target) {
-    return finish(level, messages, fromTokens, externalized, summarized, dropped, summary);
+    return finish(
+      level,
+      messages,
+      fromTokens,
+      externalized,
+      summarized,
+      dropped,
+      summary,
+      preservedFacts,
+    );
   }
 
   level = 3;
   const before = messages.length;
   messages = hardDrop(messages, input.keepRecentTurns);
   dropped = Math.max(0, before - messages.length);
-  return finish(level, messages, fromTokens, externalized, summarized, dropped, summary);
+  return finish(
+    level,
+    messages,
+    fromTokens,
+    externalized,
+    summarized,
+    dropped,
+    summary,
+    preservedFacts,
+  );
 }
 
 function finish(
@@ -181,6 +214,7 @@ function finish(
   summarized: number,
   dropped: number,
   summary: string | null,
+  preservedFacts: PreservedFact[],
 ): CompactContextResult {
   return {
     messages,
@@ -191,6 +225,7 @@ function finish(
     summarized,
     dropped,
     summary,
+    preservedFacts,
   };
 }
 

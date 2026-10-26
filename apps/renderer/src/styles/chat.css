@@ -2683,3 +2683,91 @@
   font-size: 12px;
   color: var(--zh-vermilion-strong);
 }
+
+/* ── P2-9：todo 任务条（输入框上方） ─────────────────────────── */
+.todo-strip {
+  margin: 0 0 6px;
+  padding: 6px 10px;
+  border-left: 2px solid color-mix(in srgb, var(--zh-bronze-strong) 55%, transparent);
+  background: color-mix(in srgb, var(--zh-bronze-strong) 5%, transparent);
+  border-radius: 3px;
+  font-size: 11px;
+  color: var(--zh-ink-mute);
+}
+.todo-strip-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+.todo-strip-title {
+  font-family: var(--zh-font-serif);
+  letter-spacing: 0.2em;
+  color: var(--zh-bronze-strong);
+}
+.todo-strip-stat {
+  font-size: 10px;
+  letter-spacing: 0.08em;
+}
+.todo-strip-list {
+  margin: 4px 0 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  /* 展开全部后不挤占输入区：超过视口 30% 时内部滚动 */
+  max-height: 30vh;
+  overflow-y: auto;
+}
+.todo-strip-item {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+}
+.todo-strip-mark {
+  width: 1em;
+  text-align: center;
+  color: var(--zh-bronze-strong);
+}
+.todo-strip-item[data-status="in_progress"] .todo-strip-text {
+  color: var(--zh-ink);
+}
+.todo-strip-item[data-status="in_progress"] .todo-strip-mark {
+  color: var(--zh-vermilion-strong);
+}
+.todo-strip-text {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.todo-strip-priority {
+  font-size: 9px;
+  letter-spacing: 0.08em;
+  opacity: 0.75;
+}
+.todo-strip-priority[data-priority="high"] {
+  color: var(--zh-vermilion-strong);
+  opacity: 1;
+}
+.todo-strip-more,
+.todo-strip-empty {
+  font-size: 10px;
+  opacity: 0.7;
+}
+
+.todo-strip-toggle {
+  margin-top: 4px;
+  padding: 0;
+  border: none;
+  background: none;
+  font-size: 10px;
+  letter-spacing: 0.08em;
+  color: var(--zh-bronze-strong);
+  cursor: pointer;
+  opacity: 0.8;
+}
+
+.todo-strip-toggle:hover {
+  opacity: 1;
+}

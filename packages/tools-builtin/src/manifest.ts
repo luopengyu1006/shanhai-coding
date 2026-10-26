@@ -1,12 +1,16 @@
 import type {
   FailureRecoveryHint,
   ShanhaiError,
+  TodoListItem,
+  TodoProgress,
+  Tool,
   ToolEffect,
   ToolErrorPayload,
   ToolExample,
   ToolManifest,
   ToolOutputMeta,
   ToolResultContent,
+  ToolServices,
 } from '@shanhai/contracts';
 import { asArtifactId } from '@shanhai/contracts';
 
@@ -320,16 +324,35 @@ export interface RunCommandOutput {
 export interface TodoItem {
   id: string;
   content: string;
-  status: 'pending' | 'in_progress' | 'completed';
+  status: 'pending' | 'in_progress' | 'completed' | 'cancelled';
   priority: 'low' | 'medium' | 'high';
 }
 
 export interface TodoWriteInput {
   items: TodoItem[];
+  /**
+   * 缺省 false：items 只覆盖「工作集」（pending / in_progress），已完成/已取消项作为历史保留，
+   *   避免模型看不到已完成项时回写把它们静默删掉。
+   * true：连同历史一起清空（真正的全量覆盖）。
+   */
+  pruneCompleted?: boolean;
 }
 
 export interface TodoWriteOutput {
+  /** 本次写入的工作集条目数（不含保留的历史项） */
   count: number;
+  /** 写入后全量统计（含保留的已完成 / 已取消历史） */
+  progress: TodoProgress;
+  meta: ToolOutputMeta;
+}
+
+/** todo_read 无入参。 */
+export type TodoReadInput = Record<string, never>;
+
+export interface TodoReadOutput {
+  /** 全量清单（pending / in_progress / completed / cancelled），按 position 排序 */
+  items: TodoListItem[];
+  progress: TodoProgress;
   meta: ToolOutputMeta;
 }
 
@@ -473,6 +496,15 @@ export interface ScratchpadWriteOutput {
   meta: ToolOutputMeta;
 }
 
+/**
+ * P1-8：在集合装配处为工具补 `requiredCapabilities`（硬依赖）。
+ *   选择阶段会裁剪、执行前会 fail-fast；适用于「整组工具共享同一硬依赖」的场景
+ *   （如 memory_* 全部依赖 ctx.services.memory），避免逐个 manifest 重复声明。
+ */
+export function withRequiredCapabilities(tool: Tool, ...caps: Array<keyof ToolServices>): Tool {
+  return { ...tool, manifest: { ...tool.manifest, requiredCapabilities: [...caps] } };
+}
+
 export function makeManifest<_T>(opts: {
   name: string;
   title: string;
@@ -494,7 +526,7 @@ export function makeManifest<_T>(opts: {
   /** 与本工具在语义上重叠 / 二选一的工具名。 */
   conflictsWith?: string[];
   /** 工具运行所需的 ctx.services 字段名（如 'retrieval' / 'memory'）。 */
-  requiredCapabilities?: string[];
+  requiredCapabilities?: Array<keyof ToolServices>;
   /**
    * 声明式副作用（§11.1）。Guard 据此判定权限，不再猜 args 键名——
    *   目标路径在执行期才算出的工具（create_skill）必须声明，否则会被误判。

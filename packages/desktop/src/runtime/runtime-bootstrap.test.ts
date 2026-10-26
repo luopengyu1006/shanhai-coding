@@ -190,6 +190,8 @@ describe('Runtime bootstrap', () => {
     expect(typeof (services?.memory as { write: unknown })?.write).toBe('function');
     expect(services?.working).toBeDefined();
     expect(typeof (services?.working as { replaceTodos: unknown })?.replaceTodos).toBe('function');
+    // P0-1 / P2-9：todo_read + 事件快照都依赖 listTodos
+    expect(typeof (services?.working as { listTodos: unknown })?.listTodos).toBe('function');
     expect(typeof (services?.working as { upsertScratchpad: unknown })?.upsertScratchpad).toBe(
       'function',
     );

@@ -22,6 +22,7 @@ import type {
   PermissionTier,
 } from './permission.ts';
 import type { RunStatus, RunTrigger, RunUsage } from './run.ts';
+import type { TodoListItem, TodoProgress } from './tool.ts';
 
 export type InterruptReason = 'user_cancel' | 'app_quit' | 'crash' | 'timeout' | 'guard';
 
@@ -99,6 +100,19 @@ export type SessionEvent =
       fromTokens: TokenCount;
       toTokens: TokenCount;
       producedLevel: CompactionLevel;
+      /** §7.3：本次压缩摘要产出并回填到工作记忆的事实条数（0 = 未回填）。 */
+      preservedFactCount?: number;
+      at: IsoTimestamp;
+    }
+  | {
+      /**
+       * §7.3 / P2-9：工作记忆 todo 清单快照（每次 todo_write 成功后落库）。
+       *   落库目的：切会话 / 重启回放时任务条能恢复到写入时的状态，
+       *   不依赖 `shanhai.session.todos` 的额外读取。
+       */
+      type: 'todo.updated';
+      items: TodoListItem[];
+      progress: TodoProgress;
       at: IsoTimestamp;
     }
   | {

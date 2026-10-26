@@ -217,6 +217,8 @@ class MockWorkingMemoryRepository
   remove(sessionId: string, component: WorkingMemoryPayload['component'], itemKey: string): void {
     this.rows.delete(`${sessionId}::${component}::${itemKey}`);
   }
+  // P0：覆盖式写入在 repo 层实现；本 mock 用不到，留空即可（clear/listTodos 会自行读回）。
+  replaceTodos(_sessionId: string, _items: readonly never[]): void {}
   clear(): void {}
   listByComponent(): WorkingMemoryPayload[] {
     return [];

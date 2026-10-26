@@ -5,6 +5,7 @@ import type {
   RunStatus,
   SendMode,
   SensitiveFinding,
+  TodoListItem,
   TurnCheckpointView,
   UserQuestion,
 } from '@shanhai/contracts';
@@ -18,6 +19,7 @@ import {
   Dashboard,
   InputBox,
   PermissionDialog,
+  TodoStrip,
   UncommittedSnapshotBanner,
   YoloPanel,
 } from './app/layout.tsx';
@@ -86,6 +88,11 @@ export interface AppProps {
   pendingInputs?: readonly PendingInput[];
   /** P1：取消一条排队中的消息 */
   onCancelPendingInput?: (pendingId: string) => void;
+  /**
+   * P2-9：当前 active session 的 todo 清单（`todo.updated` 事件投影）。
+   *   空 / 缺省 = 不渲染输入框上方的任务条。
+   */
+  todos?: readonly TodoListItem[];
   // §11.2 / §19 M5-15 — YOLO 状态
   //   visible=true 时 YoloPanel 自动渲染；TTL 由 YoloPanelContainer 每 1s 刷新
   yolo: {
@@ -1101,6 +1108,8 @@ function ZhCenterColumn(props: {
   /** P1：当前会话排队中的消息 */
   pendingInputs?: readonly PendingInput[];
   onCancelPendingInput?: (pendingId: string) => void;
+  /** P2-9：当前会话 todo 清单（输入框上方任务条） */
+  todos?: readonly TodoListItem[];
   // §19 M5+ / v1.92+ Models-rescue：mid-run 切模型的救援 replay callback
   //   父组件 buildHistoryForSend 构造 history → 调 session.send
   onRescueSend?: (input: { sessionId: string; text: string; history: unknown[] }) => void;
@@ -1153,6 +1162,7 @@ function ZhCenterColumn(props: {
         </div>
       )}
       <div className="zh-input-area">
+        {props.todos && props.todos.length > 0 ? <TodoStrip items={props.todos} /> : null}
         {props.pendingInputs && props.pendingInputs.length > 0 ? (
           <QueuedInputBar
             items={props.pendingInputs}
@@ -1429,6 +1439,7 @@ export function App(props: AppProps): ReactNode {
           onInterrupt={props.onInterrupt}
           busy={props.activeSessionBusy ?? props.busy}
           {...(props.pendingInputs ? { pendingInputs: props.pendingInputs } : {})}
+          {...(props.todos ? { todos: props.todos } : {})}
           {...(props.onCancelPendingInput
             ? { onCancelPendingInput: props.onCancelPendingInput }
             : {})}

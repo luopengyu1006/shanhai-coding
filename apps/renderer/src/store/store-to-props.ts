@@ -108,6 +108,8 @@ function mergeSessionStore(merged: AppProps, sessionStore: SessionState): AppPro
       : false,
     // P1：运行中排队消息（主进程事件投影）
     pendingInputs: activeSid ? (sessionStore.pendingInputsBySession?.[activeSid] ?? []) : [],
+    // P2-9：todo 清单快照（todo.updated 事件投影；切会话互不覆盖）
+    todos: activeSid ? (sessionStore.todosBySession[activeSid] ?? []) : [],
     messagesBySession: projectMessages(sessionStore.messagesBySession),
     messages: sessionStore.activeSessionId
       ? (sessionStore.messagesBySession[sessionStore.activeSessionId] ?? merged.messages)

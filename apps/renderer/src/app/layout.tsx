@@ -23,6 +23,9 @@ export {
 } from '../components/chat/ChatMessage.tsx';
 export type { InputBoxProps } from '../components/chat/InputBox.tsx';
 export { InputBox } from '../components/chat/InputBox.tsx';
+// P2-9：todo 清单条（chat 输入框上方）
+export type { TodoStripProps } from '../components/chat/TodoStrip.tsx';
+export { TodoStrip } from '../components/chat/TodoStrip.tsx';
 export type { ToolCardProps } from '../components/chat/ToolCard.tsx';
 export { ToolCard } from '../components/chat/ToolCard.tsx';
 export type { DashboardProps } from '../components/dashboard/Dashboard.tsx';

@@ -67,7 +67,7 @@ import type {
   UsageByModelResult,
   UsageByRoleResult,
 } from '@shanhai/contracts';
-import { IPC_ROUTER_SKIPLIST, IPC_WHITELIST } from '@shanhai/contracts';
+import { IPC_ROUTER_SKIPLIST, IPC_WHITELIST, tallyTodoProgress } from '@shanhai/contracts';
 import { deriveProjectKeyId } from '@shanhai/contracts/utils/project-key';
 import type { Guard } from '@shanhai/guard';
 import { canonicalizeWorkspaceRoot, WorkspaceBinder, WorkspaceBindingError } from '@shanhai/guard';
@@ -474,6 +474,8 @@ export class IpcRouter {
       channel !== 'shanhai.mcp.tools' &&
       // §C+.7 — 标题生成：纯计算（截断 / 后续接 LLM），不持有 session 锁，不需 pool
       channel !== 'shanhai.session.title.generate' &&
+      // P2-9 — todo 快照：直接读 working_memory 表，不需 pool
+      channel !== 'shanhai.session.todos' &&
       // 人工审核决策：只释放 broker 里挂起的 Promise，不接触 runtime
       channel !== 'shanhai.permission.decide' &&
       // 回退点：列表 / 预检 / 回退由 TurnCheckpointService 自行加锁，
@@ -536,6 +538,9 @@ export class IpcRouter {
         return this.handleSessionSubscribe(sessionId);
       case 'shanhai.session.unsubscribe':
         return this.handleSessionUnsubscribe(sessionId, params.subscriptionId);
+      // P2-9：todo.updated 只在写入时下发；恢复会话时按需拉一次快照
+      case 'shanhai.session.todos':
+        return this.handleSessionTodos(sessionId);
       // §19 M5-11 / ADR-0043：任务面板 7 channel
       case 'shanhai.task.list':
         return this.handleTaskList(envObj);
@@ -1676,6 +1681,22 @@ export class IpcRouter {
       //   deleted-session 路径由 handleSessionDelete 单独负责 release。
     }
     return { ok: true, result: { released: !!entry, releasedPool: false } };
+  }
+
+  /**
+   * P2-9：会话 todo 快照（切会话 / 重启后回填输入框上方的任务条）。
+   *   读 working_memory 表里的 canonical TodoItem（done），映射回工具语义（completed）。
+   */
+  private handleSessionTodos(sessionId: SessionId | undefined): unknown {
+    if (!sessionId) return notFoundSessionError('session.todos');
+    const snap = this.runtime.memoryService.snapshotWorkingMemory(sessionId);
+    const items = snap.todos.map((t) => ({
+      id: t.id,
+      content: t.content,
+      status: t.status === 'done' ? ('completed' as const) : t.status,
+      priority: t.priority,
+    }));
+    return { ok: true, result: { items, progress: tallyTodoProgress(items) } };
   }
 
   // ───── §19 M5-11 / ADR-0043：任务面板 7 channel 私有方法 ─────

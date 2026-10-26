@@ -2,6 +2,7 @@ import {
   type AuthorizeRequest,
   asCheckpointId,
   canonicalStringify,
+  missingRequiredCapabilities,
   type PermissionDecision,
   type PermissionDetail,
   type PermissionPromptLevel,
@@ -138,6 +139,30 @@ export class ToolPipeline {
     const validate = input.tool.validate(input.args);
     if (!validate.ok) {
       return this.fail(input, 'E_TOOL_VALIDATION', validate.error.message, start);
+    }
+
+    // P1-8：requiredCapabilities 是硬依赖 —— 服务未装配时在权限判定 / 快照之前 fail-fast，
+    //   不再让模型先付一次权限往返再拿到「服务未装配」。
+    const missingCaps = missingRequiredCapabilities(
+      input.tool.manifest.requiredCapabilities,
+      input.ctx.services,
+    );
+    if (missingCaps.length > 0) {
+      return this.fail(
+        input,
+        'E_TOOL_NOT_FOUND',
+        `tool ${input.tool.manifest.name} requires unavailable service(s): ${missingCaps.join(', ')}`,
+        start,
+        'failed',
+        {
+          toolErrorCode: 'service_unavailable',
+          message: `service not assembled: ${missingCaps.join(', ')}`,
+          retryable: false,
+          nextAction: `该工具依赖 ${missingCaps.join(' / ')} 服务，当前 runtime 未装配；改用其它工具或 finish_run`,
+          suggestedTool: 'finish_run',
+          details: { requiredCapabilities: missingCaps },
+        },
+      );
     }
 
     const detail: PermissionDetail = {

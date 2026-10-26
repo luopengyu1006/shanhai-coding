@@ -14,6 +14,12 @@ export interface SelectCriteria {
   compoundStages?: AgentStage[];
   permissions: PermissionTier[];
   enabledCapabilities: string[];
+  /**
+   * 当前 runtime 实际装配的服务键（`availableServiceCapabilities(ctx.services)`）。
+   *   提供时，`manifest.requiredCapabilities` 未满足的工具会从目录中裁掉（P1-8）；
+   *   不提供则跳过该过滤（测试 / 离线场景保持旧行为）。
+   */
+  availableCapabilities?: string[];
   intent?: string;
   maxSchemaTokens: TokenCount;
   sessionAllowlist?: string[];
@@ -107,6 +113,8 @@ export class ToolRegistry {
   select(criteria: SelectCriteria): SelectionResult {
     const allowedTiers = new Set(criteria.permissions);
     const enabledCaps = new Set(criteria.enabledCapabilities);
+    const availableCaps =
+      criteria.availableCapabilities !== undefined ? new Set(criteria.availableCapabilities) : null;
 
     // §9.2 步骤 1：基础集 = origin 已启用 && requires 全部满足 && permission ∈ 允许等级
     const base = this.all().filter((t) => {
@@ -115,6 +123,12 @@ export class ToolRegistry {
       if (t.manifest.enabled === false) return false;
       if (!allowedTiers.has(t.manifest.permission)) return false;
       if (!this.requirementsSatisfied(t.manifest.requires, enabledCaps)) return false;
+      // P1-8：requiredCapabilities 是硬依赖 —— runtime 未装配的服务不再出现在目录里，
+      //   避免模型调用一个必然失败的工具。
+      if (availableCaps !== null) {
+        const required = t.manifest.requiredCapabilities ?? [];
+        if (required.some((name) => !availableCaps.has(name))) return false;
+      }
       return true;
     });
     const baseByName = new Map(base.map((t) => [t.manifest.name, t]));
@@ -254,6 +268,7 @@ export function makeDefaultCriteria(opts: Partial<SelectCriteria> = {}): SelectC
     enabledCapabilities: opts.enabledCapabilities ?? [],
     maxSchemaTokens: opts.maxSchemaTokens ?? 6000,
     yolo: opts.yolo ?? false,
+    ...(opts.availableCapabilities ? { availableCapabilities: opts.availableCapabilities } : {}),
     ...(opts.compoundStages ? { compoundStages: opts.compoundStages } : {}),
     ...(opts.intent ? { intent: opts.intent } : {}),
     ...(opts.sessionAllowlist ? { sessionAllowlist: opts.sessionAllowlist } : {}),

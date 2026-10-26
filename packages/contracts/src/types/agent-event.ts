@@ -16,7 +16,7 @@ import type { PendingInput } from './pending-input.ts';
 import type { PermissionDecision, PermissionDetail, UserQuestion } from './permission.ts';
 import type { RunStatus, RunUsage } from './run.ts';
 import type { RecoveryPoint } from './session.ts';
-import type { ToolProgressEventPayload } from './tool.ts';
+import type { TodoListItem, TodoProgress, ToolProgressEventPayload } from './tool.ts';
 
 export type AgentEvent =
   | { kind: 'run.started'; runId: RunId; at: IsoTimestamp }
@@ -69,6 +69,8 @@ export type AgentEvent =
       fromTokens: TokenCount;
       toTokens: TokenCount;
       level: CompactionLevel;
+      /** §7.3 / M3-08：本次压缩回填到工作记忆的 PreservedFact 条数（观测用）。 */
+      preservedFactCount?: number;
     }
   | { kind: 'budget.update'; runId: RunId; report: BudgetReport }
   | {
@@ -175,6 +177,18 @@ export type AgentEvent =
       kind: 'runtime.recovered';
       sessionId: SessionId;
       recoveryPoint: RecoveryPoint;
+    }
+  | {
+      /**
+       * P2-9：todo 清单变更（todo_write 成功后由 orchestrator 发布）。
+       *   携带写入后的完整清单（含被保留的已完成历史），renderer 可直接展示，
+       *   不必再从 tool_call args 反推。
+       */
+      kind: 'todo.updated';
+      sessionId: SessionId;
+      items: readonly TodoListItem[];
+      progress: TodoProgress;
+      at: IsoTimestamp;
     }
   | {
       /**

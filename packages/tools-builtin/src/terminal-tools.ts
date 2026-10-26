@@ -177,7 +177,8 @@ export const terminalCreateTool: Tool<TerminalCreateInput, TerminalCreateOutput>
         suggestedTool: 'run_command',
       },
     ],
-    requiredCapabilities: ['terminals'],
+    // 注意：terminals 不是硬依赖 —— 模块级 fallback registry 保证未注入时仍可用，
+    //   因此不声明 requiredCapabilities（P1-8：该字段只用于硬依赖门禁）。
     conflictsWith: ['run_command'],
   }),
   validate(input) {
@@ -296,7 +297,6 @@ export const terminalSendTool: Tool<TerminalSendInput, TerminalSendOutput> = {
         suggestedTool: 'terminal_status',
       },
     ],
-    requiredCapabilities: ['terminals'],
   }),
   validate(input) {
     if (!input || typeof input !== 'object')
@@ -377,7 +377,6 @@ export const terminalReadTool: Tool<TerminalReadInput, TerminalReadOutput> = {
         input: { terminalId: 't_xxx', outputPriority: 'bottom' },
       },
     ],
-    requiredCapabilities: ['terminals'],
   }),
   validate(input) {
     if (!input || typeof input !== 'object')
@@ -489,7 +488,6 @@ export const terminalStatusTool: Tool<TerminalStatusInput, TerminalStatusOutput>
         input: { terminalId: 't_xxx' },
       },
     ],
-    requiredCapabilities: ['terminals'],
   }),
   validate(input) {
     if (!input || typeof input !== 'object')
@@ -570,7 +568,6 @@ export const terminalKillTool: Tool<TerminalKillInput, TerminalKillOutput> = {
         input: { terminalId: 't_xxx', signal: 'SIGTERM' },
       },
     ],
-    requiredCapabilities: ['terminals'],
   }),
   validate(input) {
     if (!input || typeof input !== 'object')

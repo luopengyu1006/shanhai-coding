@@ -1,7 +1,13 @@
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { ToolExecutionContext, ToolServices } from '@shanhai/contracts';
+import type {
+  SessionId,
+  TodoListItem,
+  TodoWriteItemInput,
+  ToolExecutionContext,
+  ToolServices,
+} from '@shanhai/contracts';
 import {
   asRunId,
   asSessionId,
@@ -32,6 +38,9 @@ import {
   reportProgressTool,
   runCommandTool,
   scratchpadWriteTool,
+  TODO_MAX_CONTENT_CHARS,
+  TODO_MAX_ITEMS,
+  todoReadTool,
   todoWriteTool,
 } from './shell-tools.ts';
 
@@ -53,6 +62,51 @@ function ctx(workspaceRoot: string, sessionId = 's1'): { ctx: ToolExecutionConte
     startTime: Date.now(),
   };
   return { ctx: ctxObj };
+}
+
+// P0：todo 工具的 WorkingMemoryServiceHandle 测试替身（不写内存 Map，只记录调用）
+function makeWorkingStub(initial: TodoListItem[] = []): {
+  handle: {
+    replaceTodos(
+      sessionId: SessionId,
+      items: TodoWriteItemInput[],
+      opts?: { pruneCompleted?: boolean },
+    ): void;
+    listTodos(sessionId: SessionId): TodoListItem[];
+    upsertScratchpad(sessionId: SessionId, text: string): void;
+  };
+  replaceCalls: Array<{ items: TodoWriteItemInput[]; opts?: { pruneCompleted?: boolean } }>;
+} {
+  let items: TodoListItem[] = [...initial];
+  const replaceCalls: Array<{
+    items: TodoWriteItemInput[];
+    opts?: { pruneCompleted?: boolean };
+  }> = [];
+  return {
+    replaceCalls,
+    handle: {
+      replaceTodos(_sessionId, next, opts) {
+        const kept =
+          opts?.pruneCompleted === true
+            ? []
+            : items.filter((t) => t.status === 'completed' || t.status === 'cancelled');
+        items = [
+          ...next.map((it) => ({
+            id: it.id,
+            content: it.content,
+            status: it.status,
+            priority: it.priority,
+          })),
+          ...kept,
+        ];
+        replaceCalls.push(opts === undefined ? { items: next } : { items: next, opts });
+      },
+      listTodos() {
+        return items;
+      },
+      upsertScratchpad() {},
+    },
+  };
 }
 
 describe('M1 core tools', () => {
@@ -455,11 +509,150 @@ describe('M1 core tools', () => {
     expect(r.ok).toBe(true);
   });
 
+  // ── P0-4：todo_write 输入加固 ─────────────────────────
+  it('todo_write 拒绝重复 id', () => {
+    const v = todoWriteTool.validate({
+      items: [
+        { id: 'x', content: 'a', status: 'pending', priority: 'high' },
+        { id: 'x', content: 'b', status: 'pending', priority: 'low' },
+      ],
+    });
+    expect(v.ok).toBe(false);
+    if (!v.ok) expect(v.error.message).toMatch(/duplicate item id/);
+  });
+
+  it('todo_write 拒绝超量清单', () => {
+    const items = Array.from({ length: TODO_MAX_ITEMS + 1 }, (_, i) => ({
+      id: `t${i}`,
+      content: 'x',
+      status: 'pending',
+      priority: 'low',
+    }));
+    const v = todoWriteTool.validate({ items });
+    expect(v.ok).toBe(false);
+    if (!v.ok) expect(v.error.message).toMatch(/exceeds limit/);
+  });
+
+  it('todo_write 拒绝超长 content', () => {
+    const v = todoWriteTool.validate({
+      items: [
+        {
+          id: 't1',
+          content: 'x'.repeat(TODO_MAX_CONTENT_CHARS + 1),
+          status: 'pending',
+          priority: 'low',
+        },
+      ],
+    });
+    expect(v.ok).toBe(false);
+    if (!v.ok) expect(v.error.message).toMatch(/exceeds \d+ chars/);
+  });
+
+  it('todo_write 拒绝多个 in_progress', () => {
+    const v = todoWriteTool.validate({
+      items: [
+        { id: 't1', content: 'a', status: 'in_progress', priority: 'high' },
+        { id: 't2', content: 'b', status: 'in_progress', priority: 'low' },
+      ],
+    });
+    expect(v.ok).toBe(false);
+    if (!v.ok) expect(v.error.message).toMatch(/at most one item may be in_progress/);
+  });
+
+  it('todo_write 接受 cancelled（这次不做了，保留为历史）', async () => {
+    const stub = makeWorkingStub();
+    const { ctx } = makeCtx(dir);
+    ctx.services.working = stub.handle as never;
+    const r = await runTool(
+      todoWriteTool,
+      { items: [{ id: 'c1', content: '不做了', status: 'cancelled', priority: 'low' }] },
+      ctx,
+    );
+    expect(r.ok).toBe(true);
+    if (r.ok) expect(r.value.progress.cancelled).toBe(1);
+    expect(stub.replaceCalls).toHaveLength(1);
+  });
+
+  it('todo_write 返回写入后的全量进度', async () => {
+    const stub = makeWorkingStub([
+      { id: 'old', content: 'old', status: 'completed', priority: 'low' },
+    ]);
+    const { ctx } = makeCtx(dir);
+    ctx.services.working = stub.handle as never;
+    const r = await runTool(
+      todoWriteTool,
+      { items: [{ id: '1', content: 'a', status: 'in_progress', priority: 'high' }] },
+      ctx,
+    );
+    expect(r.ok).toBe(true);
+    if (r.ok) {
+      expect(r.value.count).toBe(1);
+      // 旧已完成项被保留，计数里能体现出来
+      expect(r.value.progress).toEqual({
+        pending: 0,
+        in_progress: 1,
+        completed: 1,
+        cancelled: 0,
+      });
+    }
+    expect(stub.replaceCalls).toHaveLength(1);
+  });
+
+  it('todo_write 透传 pruneCompleted', async () => {
+    const stub = makeWorkingStub();
+    const { ctx } = makeCtx(dir);
+    ctx.services.working = stub.handle as never;
+    const r = await runTool(
+      todoWriteTool,
+      {
+        items: [{ id: '1', content: 'a', status: 'pending', priority: 'low' }],
+        pruneCompleted: true,
+      },
+      ctx,
+    );
+    expect(r.ok).toBe(true);
+    expect(stub.replaceCalls[0]?.opts).toEqual({ pruneCompleted: true });
+  });
+
+  // ── P0-1：todo_read 读回全量清单 ──────────────────────
+  it('todo_read 返回全量清单与进度', async () => {
+    const stub = makeWorkingStub([
+      { id: 'a', content: 'done', status: 'completed', priority: 'low' },
+      { id: 'b', content: 'todo', status: 'pending', priority: 'medium' },
+    ]);
+    const { ctx } = makeCtx(dir);
+    ctx.services.working = stub.handle as never;
+    const r = await runTool(todoReadTool, {}, ctx);
+    expect(r.ok).toBe(true);
+    if (r.ok) {
+      expect(r.value.items.map((x) => x.id)).toEqual(['a', 'b']);
+      expect(r.value.progress).toEqual({ pending: 1, in_progress: 0, completed: 1, cancelled: 0 });
+    }
+  });
+
+  it('todo_read returns err when working-memory service is not assembled', async () => {
+    const { ctx } = makeCtx(dir);
+    const r = await runTool(todoReadTool, {}, ctx);
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.error.message).toMatch(/working memory service not available/);
+  });
+
   it('scratchpad_write returns err when working-memory service is not assembled (B-02)', async () => {
     const { ctx } = makeCtx(dir);
     const r = await runTool(scratchpadWriteTool, { content: 'tmp' }, ctx);
     expect(r.ok).toBe(false);
     if (!r.ok) expect(r.error.message).toMatch(/working memory service not available/);
+  });
+
+  // P2-10：超长 / 空文本显式报错，不再静默截断
+  it('scratchpad_write 校验非空与 300 字上限', () => {
+    expect(scratchpadWriteTool.validate({ content: '   ' }).ok).toBe(false);
+    const long = scratchpadWriteTool.validate({ content: 'x'.repeat(301) });
+    expect(long.ok).toBe(false);
+    if (!long.ok) expect(long.error.message).toMatch(/exceeds 300 chars/);
+    const okv = scratchpadWriteTool.validate({ content: '  hi  ' });
+    expect(okv.ok).toBe(true);
+    if (okv.ok) expect(okv.value.content).toBe('hi');
   });
 
   it('report_progress emits via ctx.emit', async () => {

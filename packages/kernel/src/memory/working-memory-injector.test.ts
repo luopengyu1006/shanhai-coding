@@ -240,6 +240,73 @@ describe('renderWorkingMemoryForInjection', () => {
     expect(out.counts.todos).toBe(10);
   });
 
+  // P0-1：统计行让模型知道工作集之外还有已完成历史
+  it('todos 块带统计行（含已完成数量）', () => {
+    const snap = makeSnap({
+      todos: [
+        { id: 'a', content: 'done task', status: 'done', priority: 'medium', updatedAt: NOW },
+        { id: 'b', content: 'active task', status: 'pending', priority: 'medium', updatedAt: NOW },
+      ],
+    });
+    const out = renderWorkingMemoryForInjection(snap);
+    expect(out.block).toContain('统计：进行中 0 / 待办 1 / 已完成 1');
+  });
+
+  // P0-1：截断时显式提示，不再让模型以为清单只有 10 条
+  it('超出上限时给出未展示提示', () => {
+    const todos: TodoItem[] = Array.from({ length: 12 }, (_, i) => ({
+      id: `t${i}`,
+      content: `task ${i}`,
+      status: 'pending',
+      priority: 'medium',
+      updatedAt: NOW,
+    }));
+    const out = renderWorkingMemoryForInjection(makeSnap({ todos }));
+    expect(out.block).toContain('另有 2 条待办未展示');
+  });
+
+  // P0-2：in_progress 优先于 pending，且高优先级排在前面
+  it('排序：in_progress 优先，其次 high > medium > low，最后按 position', () => {
+    const todos: TodoItem[] = [
+      {
+        id: 'p1',
+        content: 'pending-low',
+        status: 'pending',
+        priority: 'low',
+        position: 0,
+        updatedAt: NOW,
+      },
+      {
+        id: 'p2',
+        content: 'pending-high',
+        status: 'pending',
+        priority: 'high',
+        position: 1,
+        updatedAt: NOW,
+      },
+      {
+        id: 'p3',
+        content: 'pending-high-2',
+        status: 'pending',
+        priority: 'high',
+        position: 2,
+        updatedAt: NOW,
+      },
+      {
+        id: 'a1',
+        content: 'active-low',
+        status: 'in_progress',
+        priority: 'low',
+        position: 3,
+        updatedAt: NOW,
+      },
+    ];
+    const block = renderWorkingMemoryForInjection(makeSnap({ todos })).block;
+    expect(block.indexOf('active-low')).toBeLessThan(block.indexOf('pending-high'));
+    expect(block.indexOf('pending-high')).toBeLessThan(block.indexOf('pending-high-2'));
+    expect(block.indexOf('pending-high')).toBeLessThan(block.indexOf('pending-low'));
+  });
+
   it('fileTouches limit default 20', () => {
     expect(WORKING_MEMORY_DEFAULT_MAX_FILE_TOUCHES).toBe(20);
     const touches: FileTouchItem[] = Array.from({ length: 50 }, (_, i) => ({

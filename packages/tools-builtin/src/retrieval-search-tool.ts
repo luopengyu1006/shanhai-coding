@@ -33,6 +33,8 @@ export const retrievalSearchTool: Tool<RetrievalSearchInput, RetrievalSearchOutp
     stages: ['explore', 'implement', 'verify'],
     tags: ['search', 'semantic'],
     concurrencySafe: true,
+    // P1-8：当前实现只走 semantic 通道，未装配 semantic 时必然失败 → 声明为硬依赖
+    requiredCapabilities: ['semantic'],
     cost: { tier: 'medium' },
     schema: {
       type: 'object',

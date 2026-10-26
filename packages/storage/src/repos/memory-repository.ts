@@ -568,6 +568,39 @@ export type WorkingMemoryPayload =
   | { component: 'open_question'; item: OpenQuestionItem };
 
 export class WorkingMemoryRepository extends Repository {
+  /**
+   * 覆盖式写入 TodoStore（P0-1 / P0-2 / P0-3）。
+   *
+   * 语义：items 覆盖「工作集」（pending / in_progress）；done / cancelled 是历史记录，
+   *   默认保留，避免模型看不到已完成项时回写把它们静默删掉。
+   *   `pruneCompleted: true` 时连同历史一起清空。
+   *
+   * 整个「清理 + 逐条 upsert」在一个事务内完成，中途失败不会留下半截清单。
+   */
+  replaceTodos(
+    sessionId: SessionId,
+    items: readonly TodoItem[],
+    opts: { pruneCompleted?: boolean } = {},
+  ): void {
+    const tx = this.db.transaction(() => {
+      if (opts.pruneCompleted === true) {
+        this.clear(sessionId, 'todo');
+      } else {
+        const rows = this.listByComponent(sessionId, 'todo');
+        for (const row of rows) {
+          const existing = row.item as TodoItem;
+          if (existing.status !== 'done' && existing.status !== 'cancelled') {
+            this.remove(sessionId, 'todo', existing.id);
+          }
+        }
+      }
+      for (const it of items) {
+        this.upsert(sessionId, { component: 'todo', item: it });
+      }
+    });
+    tx();
+  }
+
   upsert(sessionId: SessionId, payload: WorkingMemoryPayload): void {
     const now = new Date().toISOString();
     const key =

@@ -2,7 +2,7 @@ import { type AgentEvent, asProjectKeyId, asProviderId, asSessionId } from '@sha
 import { MockProvider } from '@shanhai/providers';
 import { closeDb, EventStore, openDb, runMigrations, SessionRepository } from '@shanhai/storage';
 import { TracerImpl } from '@shanhai/telemetry';
-import { readFileTool } from '@shanhai/tools-builtin';
+import { readFileTool, todoWriteTool } from '@shanhai/tools-builtin';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { makeNoopSnapshot, ToolPipeline } from './../tools/tool-pipeline.ts';
 import {
@@ -527,6 +527,75 @@ describe('Orchestrator multi-turn LLM-tool message log (J-2 / ADR-0033 L2.1 / L2
     expect(assistant).toBeDefined();
   });
 
+  // P2-9 / P1-8：todo_write 成功 → 广播 todo.updated（携带全量清单 + 统计）。
+  //   必须经 subscribe（renderer 只订阅 emit 的 handler 通道；deps.publish 仅是调试日志）。
+  it('broadcasts todo.updated after a successful todo_write', async () => {
+    const p = new MockProvider({
+      scenario: {
+        id: 'todo',
+        steps: [
+          {
+            kind: 'tool_calls',
+            calls: [
+              {
+                id: 'call_todo',
+                name: 'todo_write',
+                args: {
+                  items: [{ id: 't1', content: 'A', status: 'in_progress', priority: 'high' }],
+                },
+              },
+            ],
+          },
+          { kind: 'text', text: 'done' },
+        ],
+      },
+    });
+    const items = [
+      { id: 't1', content: 'A', status: 'in_progress' as const, priority: 'high' as const },
+    ];
+    const working = {
+      replaceTodos: () => undefined,
+      listTodos: () => items,
+      upsertScratchpad: () => undefined,
+    };
+    const published: AgentEvent[] = [];
+    const subscribed: AgentEvent[] = [];
+    const o = new Orchestrator({
+      eventStore: new EventStore(db),
+      tools: new Map([['todo_write', todoWriteTool as never]]),
+      pipeline: new ToolPipeline({
+        authorize: {
+          async authorize() {
+            return { allowed: true };
+          },
+        },
+        snapshot: makeNoopSnapshot(),
+      }),
+      snapshot: makeNoopSnapshot(),
+      // P1-8：requiredCapabilities=['working'] 已装配
+      services: { working } as never,
+      chat: (req) => p.chatStream(req),
+      now: () => '2026-09-23T10:00:00.000Z',
+      stateOf: async () => 'await_input',
+      publish: (ev) => published.push(ev),
+    });
+    o.subscribe(sessionId, (ev) => subscribed.push(ev));
+    const handle = await o.start({
+      sessionId,
+      history: [{ role: 'user', content: '列个计划' }],
+    });
+    await handle.done;
+
+    const todoEvents = subscribed.filter((e) => e.kind === 'todo.updated');
+    expect(todoEvents).toHaveLength(1);
+    const ev = todoEvents[0] as Extract<AgentEvent, { kind: 'todo.updated' }>;
+    expect(ev.sessionId).toBe(sessionId);
+    expect(ev.items).toEqual(items);
+    expect(ev.progress).toEqual({ pending: 0, in_progress: 1, completed: 0, cancelled: 0 });
+    // emit 同时也会调用 deps.publish（调试日志通道），两路都只能有 1 条
+    expect(published.filter((e) => e.kind === 'todo.updated')).toHaveLength(1);
+  });
+
   // J-2.8 / ADR-0033 §2 L2.8：usage chunk 真值化 + GlobalCostCap 联动。
   //   mock yield text + usage(promptTokens/completionTokens/costUsd) + finish=stop。
   //   验证 usageRepo.addRecord 被调，GlobalCostCap 读到累计 cost 触发拒收。
@@ -848,6 +917,61 @@ describe('Orchestrator context overflow protection (J-3 / ADR-0033 L3.1 / L3.2 /
     expect(requests.length).toBeGreaterThan(0);
     expect(JSON.stringify(requests[0])).toContain('COMPACT_MARK');
     expect(JSON.stringify(requests[0])).toContain('first user message (must be preserved)');
+  });
+
+  // §7.3 / M3-08：压缩摘要产出的 PreservedFact 要回填工作记忆（否则压缩后彻底丢失）
+  it('backfills compaction facts into working memory', async () => {
+    const hugeHistory: Array<{ role: 'user'; content: string }> = [
+      { role: 'user', content: 'goal' },
+    ];
+    for (let i = 0; i < 300; i += 1) {
+      hugeHistory.push({ role: 'user', content: `${'x'.repeat(120)} ${i}` });
+    }
+    const scratchpad: string[] = [];
+    const workingMemory = {
+      listTodos: () => [],
+      upsertTodo: () => undefined,
+      listScratchpad: () => [],
+      upsertScratchpad: (_sid: string, text: string) => scratchpad.push(text),
+      recordFileTouch: () => undefined,
+      listFileTouches: () => [],
+    };
+    const p = new MockProvider({
+      scenario: { id: 'backfill', steps: [{ kind: 'text', text: 'ok' }] },
+    });
+    const events: AgentEvent[] = [];
+    const o = new Orchestrator({
+      eventStore: new EventStore(db),
+      tools: new Map(),
+      pipeline: new ToolPipeline({
+        authorize: {
+          async authorize() {
+            return { allowed: true };
+          },
+        },
+        snapshot: makeNoopSnapshot(),
+      }),
+      snapshot: makeNoopSnapshot(),
+      windowTokens: 200,
+      keepRecentTurns: 4,
+      contextCompaction: {
+        summarize: async () => ({
+          summary: 'S',
+          preservedFacts: [{ kind: 'decision', text: 'use pnpm', refs: [] }],
+        }),
+      },
+      workingMemory: workingMemory as never,
+      chat: (req) => p.chatStream(req),
+      now: () => '2026-09-23T10:00:00.000Z',
+      stateOf: async () => 'await_input',
+      publish: (ev) => events.push(ev),
+    });
+    const handle = await o.start({ sessionId, history: hugeHistory });
+    await handle.done;
+    expect(scratchpad).toContain('use pnpm');
+    // 观测：压缩事件带 preservedFactCount，便于确认回填确实发生
+    const compacted = events.find((e) => e.kind === 'context.compacted');
+    expect(compacted).toMatchObject({ preservedFactCount: 1 });
   });
 
   it('windowTokens 按 session 现取：小窗口压缩、大窗口不压缩', async () => {

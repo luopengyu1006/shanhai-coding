@@ -131,8 +131,12 @@ export interface ToolManifest {
   failureRecovery?: FailureRecoveryHint[];
   /** 与本工具在语义上重叠/二选一的工具名（帮助模型避免重复选择）。 */
   conflictsWith?: string[];
-  /** 工具运行所需的 ctx.services 字段（让 LLM 看见依赖关系）。 */
-  requiredCapabilities?: string[];
+  /**
+   * 工具运行所需的 ctx.services 字段（硬依赖）。
+   *   P1-8：选择阶段按此裁剪目录、执行前 fail-fast；键名必须来自 `ToolServices`，
+   *   写成不存在的服务名（如曾经的 'terminals'）会让工具被静默裁掉，故用 keyof 收紧。
+   */
+  requiredCapabilities?: Array<keyof ToolServices>;
   /**
    * 声明式副作用清单（§11.1）。Guard 据此构建执行计划，替代「猜 args 键名」：
    *   声明了 effects 的工具按声明判定路径与作用域；
@@ -304,12 +308,77 @@ export interface SemanticSearchService {
 export interface TodoWriteItemInput {
   id: string;
   content: string;
-  status: 'pending' | 'in_progress' | 'completed';
+  /** 'cancelled' 表示这次不做了（保留历史但退出工作集）。 */
+  status: 'pending' | 'in_progress' | 'completed' | 'cancelled';
   priority: 'low' | 'medium' | 'high';
 }
 
+/** replaceTodos 的写入选项。 */
+export interface TodoReplaceOptions {
+  /**
+   * true → 连同已完成/已取消项一起清空（full replace）。
+   * 缺省 false → 只覆盖 pending / in_progress 工作集，done / cancelled 作为历史保留，
+   *   避免「注入视图看不到已完成项 → 模型回写时静默丢历史」（P0-1）。
+   */
+  pruneCompleted?: boolean;
+}
+
+/** 工具侧只读视图：kernel 的 done 统一回映为工具语义的 completed。 */
+export interface TodoListItem {
+  id: string;
+  content: string;
+  status: 'pending' | 'in_progress' | 'completed' | 'cancelled';
+  priority: 'low' | 'medium' | 'high';
+}
+
+/** 清单进度统计（todo_write / todo_read 输出，也是注入视图的统计行来源）。 */
+export interface TodoProgress {
+  pending: number;
+  in_progress: number;
+  /** 工具语义：kernel 的 done */
+  completed: number;
+  cancelled: number;
+}
+
+/** 兼容工具语义（completed）与 kernel 语义（done）的状态集合。 */
+export type TodoProgressStatus = 'pending' | 'in_progress' | 'completed' | 'cancelled' | 'done';
+
+/**
+ * 统计清单进度。
+ *   接受只带 status 的结构（`TodoListItem` 与 kernel 的 `TodoItem` 都能直接传入），
+ *   避免各层各写一份计数逻辑（orchestrator / 工具 / 注入视图共用一个真源）。
+ */
+export function tallyTodoProgress(items: readonly { status: TodoProgressStatus }[]): TodoProgress {
+  const progress: TodoProgress = { pending: 0, in_progress: 0, completed: 0, cancelled: 0 };
+  for (const it of items) {
+    switch (it.status) {
+      case 'pending':
+        progress.pending += 1;
+        break;
+      case 'in_progress':
+        progress.in_progress += 1;
+        break;
+      case 'done':
+      case 'completed':
+        progress.completed += 1;
+        break;
+      case 'cancelled':
+        progress.cancelled += 1;
+        break;
+    }
+  }
+  return progress;
+}
+
+/** 进度统计的单行文案（注入视图 / 任务条共用，避免文案漂移）。 */
+export function formatTodoProgress(progress: TodoProgress): string {
+  const text = `进行中 ${progress.in_progress} / 待办 ${progress.pending} / 已完成 ${progress.completed}`;
+  return progress.cancelled > 0 ? `${text} / 已取消 ${progress.cancelled}` : text;
+}
+
 export interface WorkingMemoryServiceHandle {
-  replaceTodos(sessionId: SessionId, items: TodoWriteItemInput[]): void;
+  replaceTodos(sessionId: SessionId, items: TodoWriteItemInput[], opts?: TodoReplaceOptions): void;
+  listTodos(sessionId: SessionId): TodoListItem[];
   upsertScratchpad(sessionId: SessionId, text: string): void;
 }
 
@@ -431,6 +500,29 @@ export interface ToolServices {
   browser: unknown;
   config: unknown;
   metrics: unknown;
+}
+
+/**
+ * 当前 runtime 实际装配了哪些服务（用于工具选择与执行门禁）。
+ *   只统计非 null/undefined 的键，避免「EMPTY_SERVICES 里键存在但值为 undefined」
+ *   被误判为已装配。
+ */
+export function availableServiceCapabilities(services: ToolServices): string[] {
+  const bag = services as unknown as Record<string, unknown>;
+  return Object.keys(bag).filter((k) => bag[k] !== undefined && bag[k] !== null);
+}
+
+/**
+ * 工具声明了但 runtime 未装配的服务名（`ToolManifest.requiredCapabilities` 为硬依赖）。
+ *   空数组 = 可以执行。选择阶段用它裁剪目录，执行前用它 fail-fast（P1-8）。
+ */
+export function missingRequiredCapabilities(
+  required: readonly string[] | undefined,
+  services: ToolServices,
+): string[] {
+  if (!required || required.length === 0) return [];
+  const available = new Set(availableServiceCapabilities(services));
+  return required.filter((name) => !available.has(name));
 }
 
 export interface ToolExecutionContext {

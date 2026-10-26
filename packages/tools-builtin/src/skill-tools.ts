@@ -98,6 +98,8 @@ export const skillTool: Tool<SkillToolInput, SkillToolOutput> = {
     stages: ['explore', 'plan', 'implement', 'verify', 'review', 'cleanup'],
     tags: ['skill'],
     concurrencySafe: true,
+    // P1-8：skill 工具的全部数据来自 ctx.services.skills，未装配时无法工作 → 硬依赖
+    requiredCapabilities: ['skills'],
     cost: { tier: 'low' },
     origin: 'builtin',
     schema: {

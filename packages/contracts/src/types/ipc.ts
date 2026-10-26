@@ -4,6 +4,7 @@ import type { PendingInput, SendMode } from './pending-input.ts';
 import type { AllowScope, PermissionRule, PermissionTier, UserQuestion } from './permission.ts';
 import type { McpServerStatus, McpTransport } from './plugin.ts';
 import type { EnqueueInput, ScheduledTask, TaskKind } from './task.ts';
+import type { TodoListItem, TodoProgress } from './tool.ts';
 import type { SpanView } from './trace.ts';
 
 /**
@@ -100,6 +101,8 @@ export type IpcChannel =
   | 'shanhai.session.close'
   | 'shanhai.session.subscribe'
   | 'shanhai.session.unsubscribe'
+  // P2-9：切会话 / 重启后拉取工作记忆 todo 快照（todo.updated 事件只在写入时下发）
+  | 'shanhai.session.todos'
   // §C+.7 — 标题生成：取 session 首条 user 消息 + 前一两条 assistant 摘要，调 model 出短标题
   | 'shanhai.session.title.generate'
   | 'shanhai.pool.status'
@@ -831,6 +834,12 @@ export interface CheckpointRollbackParams {
   force?: boolean;
 }
 
+/** shanhai.session.todos 的返回体（P2-9：切会话 / 重启后的任务条回填）。 */
+export interface SessionTodosResult {
+  items: TodoListItem[];
+  progress: TodoProgress;
+}
+
 export interface WhitelistedChannel {
   name: IpcChannel;
   params?: string;
@@ -848,6 +857,8 @@ export const IPC_WHITELIST: readonly IpcChannel[] = [
   'shanhai.session.close',
   'shanhai.session.subscribe',
   'shanhai.session.unsubscribe',
+  // P2-9 — 会话 todo 快照
+  'shanhai.session.todos',
   // §C+.7 — 标题生成
   'shanhai.session.title.generate',
   'shanhai.pool.status',

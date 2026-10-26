@@ -25,8 +25,9 @@ import type {
   TodoStatus,
   WorkingMemorySnapshot,
 } from '@shanhai/contracts';
+import { formatTodoProgress, tallyTodoProgress } from '@shanhai/contracts';
 import type { WorkingMemoryRepository } from '@shanhai/storage';
-import { WorkingMemoryService } from './working-memory.ts';
+import { compareTodoPosition, WorkingMemoryService } from './working-memory.ts';
 
 // ─── 1. PreservedFact → WorkingMemory 回填 ────────────
 // §6.2 / §7.3：压缩后的事实必须落进 working memory，
@@ -39,6 +40,10 @@ import { WorkingMemoryService } from './working-memory.ts';
 //   error_resolved → Scratchpad
 //   api_contract → Scratchpad
 //   user_preference → Scratchpad
+//
+// 接线点（M3-08）：Orchestrator.maybeCompactContext / maybeHealOverflow 在
+//   compactContext 返回后调用 backfillCompactionFacts → 本函数；
+//   facts 来自 compression 的 summarize hook（runtime 用 LLM 输出的 FACTS 段解析）。
 export interface PreservedFactBackfillOptions {
   sessionId: SessionId;
   facts: readonly PreservedFact[];
@@ -155,6 +160,26 @@ export interface WorkingMemoryInjectorOptions {
 export const WORKING_MEMORY_DEFAULT_MAX_TODOS = 10;
 export const WORKING_MEMORY_DEFAULT_MAX_FILE_TOUCHES = 20;
 
+const TODO_PRIORITY_RANK: Record<TodoPriority, number> = { high: 0, medium: 1, low: 2 };
+
+/**
+ * 注入视图的排序（P0-2）：
+ *   1) in_progress 先于 pending（截断时不能把「正在做」的项挤掉）
+ *   2) 同状态下 high → medium → low
+ *   3) 最后按 position 保持清单原序（同毫秒批量写入时 updated_at 不可靠）
+ */
+export function sortTodosForInjection(todos: readonly TodoItem[]): TodoItem[] {
+  return [...todos].sort((a, b) => {
+    const sa = a.status === 'in_progress' ? 0 : 1;
+    const sb = b.status === 'in_progress' ? 0 : 1;
+    if (sa !== sb) return sa - sb;
+    const pa = TODO_PRIORITY_RANK[a.priority] ?? 1;
+    const pb = TODO_PRIORITY_RANK[b.priority] ?? 1;
+    if (pa !== pb) return pa - pb;
+    return compareTodoPosition(a, b);
+  });
+}
+
 export function renderWorkingMemoryForInjection(
   snap: WorkingMemorySnapshot,
   opts?: WorkingMemoryInjectorOptions,
@@ -162,9 +187,12 @@ export function renderWorkingMemoryForInjection(
   const maxTodos = opts?.maxTodos ?? WORKING_MEMORY_DEFAULT_MAX_TODOS;
   const maxFileTouches = opts?.maxFileTouches ?? WORKING_MEMORY_DEFAULT_MAX_FILE_TOUCHES;
 
-  const todoVisible = snap.todos
-    .filter((t) => t.status === 'in_progress' || t.status === 'pending')
-    .slice(0, maxTodos);
+  const activeTodos = snap.todos.filter(
+    (t) => t.status === 'in_progress' || t.status === 'pending',
+  );
+  const todoVisible = sortTodosForInjection(activeTodos).slice(0, maxTodos);
+  const hiddenTodos = activeTodos.length - todoVisible.length;
+  const progress = tallyTodoProgress(snap.todos);
   const fileVisible = snap.fileTouches.slice(0, maxFileTouches);
 
   const sections: string[] = [];
@@ -175,15 +203,19 @@ export function renderWorkingMemoryForInjection(
     );
   }
 
-  if (todoVisible.length > 0) {
-    sections.push(
-      `<todos>\n${todoVisible
-        .map(
-          (t) =>
-            `- [${t.status === 'in_progress' ? '~' : ' '}] (${t.priority}) ${truncate(t.content, 200)}`,
-        )
-        .join('\n')}\n</todos>`,
-    );
+  // P0-1：统计行让模型知道「工作集之外还有已完成历史」，避免回写时误以为清单被清空；
+  //   截断时显式提示，并指向 todo_read 读回全量。
+  if (snap.todos.length > 0) {
+    const lines = [`统计：${formatTodoProgress(progress)}`];
+    for (const t of todoVisible) {
+      lines.push(
+        `- [${t.status === 'in_progress' ? '~' : ' '}] (${t.priority}) ${truncate(t.content, 200)}`,
+      );
+    }
+    if (hiddenTodos > 0) {
+      lines.push(`- …另有 ${hiddenTodos} 条待办未展示（todo_read 查看完整清单）`);
+    }
+    sections.push(`<todos>\n${lines.join('\n')}\n</todos>`);
   }
 
   if (fileVisible.length > 0) {

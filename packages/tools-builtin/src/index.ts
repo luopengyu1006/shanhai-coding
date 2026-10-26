@@ -12,3 +12,7 @@ export * from './retrieval-search-tool.ts';
 export * from './services/ripgrep-search.ts';
 // A-2 / ADR-0023：同上模式，把 SemanticChannelSource（@shanhai/retrieval）包成 SemanticSearchService。
 export * from './services/semantic-search.ts';
+// ADR-0019 / P0-5：runtime 装配需要 todo 状态桥接（completed ↔ done）与 working memory 守卫，
+//   与 memory_* 同型经本转出口暴露给 kernel。
+//   只导出 helper（不用 export *）：shell-tools 的同名 tool 由 registry.ts 提供 withRun 包装版。
+export { getWorkingMemoryService, toCanonicalTodoStatus } from './shell-tools.ts';

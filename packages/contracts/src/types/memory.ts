@@ -284,6 +284,11 @@ export interface TodoItem {
   status: TodoStatus;
   priority: TodoPriority;
   updatedAt: IsoTimestamp;
+  /**
+   * 清单内稳定顺序（0 起）。updated_at 在同一毫秒内批量写入时相等，
+   * 不能作为排序依据（ADR-0019 后续修复：P0-2）。
+   */
+  position?: number;
 }
 
 // §7.3 FileTouchSet 条目

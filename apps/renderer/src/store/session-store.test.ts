@@ -1296,3 +1296,57 @@ describe('selectRunningSessionIds — PLAN P5 侧栏并行徽标', () => {
     expect(selectRunningSessionIds(s)).toEqual([SID_B]);
   });
 });
+
+// P2-9：todo 清单快照 —— 事件投影 / 多会话隔离 / 删除会话清理
+describe('sessionReducer — todo.updated (P2-9)', () => {
+  const ITEMS = [
+    { id: 't1', content: 'A', status: 'in_progress' as const, priority: 'high' as const },
+    { id: 't2', content: 'B', status: 'completed' as const, priority: 'low' as const },
+  ];
+
+  function todoEv(sessionId: SessionId, items = ITEMS): AgentEvent {
+    return {
+      kind: 'todo.updated',
+      sessionId,
+      items,
+      progress: { pending: 0, in_progress: 1, completed: 1, cancelled: 0 },
+      at: '2026-10-13T10:00:00.000Z' as never,
+    };
+  }
+
+  it('按事件 sessionId 写入清单快照', () => {
+    const s = sessionReducer(initialSessionState, {
+      type: 'event',
+      sessionId: SID_A,
+      event: todoEv(SID_A),
+    });
+    expect(s.todosBySession[SID_A]).toEqual(ITEMS);
+    expect(s.lastAction).toBe('event:todo.updated(2)');
+  });
+
+  it('多会话互不覆盖', () => {
+    const SID_B: SessionId = asSessionId('sess_b_00000000000000000000000000000');
+    let s = sessionReducer(initialSessionState, {
+      type: 'event',
+      sessionId: SID_A,
+      event: todoEv(SID_A),
+    });
+    s = sessionReducer(s, {
+      type: 'event',
+      sessionId: SID_B,
+      event: todoEv(SID_B, []),
+    });
+    expect(s.todosBySession[SID_A]).toEqual(ITEMS);
+    expect(s.todosBySession[SID_B]).toEqual([]);
+  });
+
+  it('removeSession 清掉该会话清单', () => {
+    let s = sessionReducer(initialSessionState, {
+      type: 'event',
+      sessionId: SID_A,
+      event: todoEv(SID_A),
+    });
+    s = sessionReducer(s, { type: 'removeSession', sessionId: SID_A });
+    expect(s.todosBySession[SID_A]).toBeUndefined();
+  });
+});

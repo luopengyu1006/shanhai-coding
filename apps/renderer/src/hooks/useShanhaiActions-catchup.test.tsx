@@ -69,7 +69,12 @@ interface Harness {
 }
 
 /** 构造 store + hook，并把 history.load 固定返回给定事件页 */
-function setup(store: SessionStore, events: HistoryEventLite[], lastSeq: number): Harness {
+function setup(
+  store: SessionStore,
+  events: HistoryEventLite[],
+  lastSeq: number,
+  todos?: unknown,
+): Harness {
   const dispatched: SessionAction[] = [];
   const rawDispatch = store.dispatch.bind(store);
   store.dispatch = (action: SessionAction): void => {
@@ -89,6 +94,9 @@ function setup(store: SessionStore, events: HistoryEventLite[], lastSeq: number)
             meta: null,
           },
         };
+      }
+      if (channel === 'shanhai.session.todos') {
+        return { ok: true, result: todos ?? {} };
       }
       return { ok: true, result: {} };
     }) as never,
@@ -217,7 +225,8 @@ describe('onSelectSession 增量 catch-up — 回归', () => {
     });
 
     const replayed = harness.dispatched.filter(
-      (a): a is Extract<SessionAction, { type: 'event' }> => a.type === 'event',
+      (a): a is Extract<SessionAction, { type: 'event' }> =>
+        a.type === 'event' && a.event.kind !== 'todo.updated',
     );
     expect(replayed).toHaveLength(1);
     expect(replayed[0]?.seq).toBe(7);
@@ -228,5 +237,51 @@ describe('onSelectSession 增量 catch-up — 回归', () => {
       (m) => m.role === 'user' && m.text === '新消息',
     );
     expect(hits).toHaveLength(1);
+  });
+
+  // P2-9：todo_write 已落库 —— 历史回放也能恢复任务条（不依赖额外 IPC 读取）
+  it('历史回放 todo.updated 恢复任务条', async () => {
+    const store = createSessionStore();
+    const items = [{ id: 't1', content: 'A', status: 'pending', priority: 'medium' }];
+    const harness = setup(
+      store,
+      [
+        {
+          seq: 4,
+          type: 'todo.updated',
+          runId: null,
+          at: AT,
+          payload: {
+            items,
+            progress: { pending: 1, in_progress: 0, completed: 0, cancelled: 0 },
+          },
+        },
+      ],
+      4,
+    );
+
+    await act(async () => {
+      harness.onSelectSession(SID);
+      await flushMicrotasks();
+    });
+
+    expect(store.getState().todosBySession[SID]).toEqual(items);
+  });
+
+  // P2-9：todo.updated 只在写入时下发 —— 切会话要显式拉一次快照
+  it('切会话时用 session.todos 回填任务条', async () => {
+    const store = createSessionStore();
+    const items = [{ id: 't1', content: 'A', status: 'in_progress', priority: 'high' }];
+    const harness = setup(store, [], 0, {
+      items,
+      progress: { pending: 0, in_progress: 1, completed: 0, cancelled: 0 },
+    });
+
+    await act(async () => {
+      harness.onSelectSession(SID);
+      await flushMicrotasks();
+    });
+
+    expect(store.getState().todosBySession[SID]).toEqual(items);
   });
 });

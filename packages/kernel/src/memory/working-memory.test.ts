@@ -8,14 +8,14 @@
 //     6. renderWorkingMemory 输出 §7.3 压缩视图
 //     7. clearAll 全清
 
-import type { FileTouchItem, IsoTimestamp, SessionId } from '@shanhai/contracts';
+import type { FileTouchItem, IsoTimestamp, SessionId, TodoItem } from '@shanhai/contracts';
 import type {
   WorkingMemoryPayload,
   WorkingMemoryRepository,
   WorkingMemoryRow,
 } from '@shanhai/storage';
 import { describe, expect, it } from 'vitest';
-import { renderWorkingMemory, WorkingMemory, WorkingMemoryService } from './working-memory.ts';
+import { WorkingMemoryService } from './working-memory.ts';
 
 // ─── Mocks ──────────────────────────────────────────────
 class MockWorkingMemoryRepository
@@ -42,6 +42,23 @@ class MockWorkingMemoryRepository
   }
   remove(sessionId: string, component: WorkingMemoryPayload['component'], itemKey: string): void {
     this.rows.delete(`${sessionId}::${component}::${itemKey}`);
+  }
+  replaceTodos(
+    sessionId: string,
+    items: readonly TodoItem[],
+    opts: { pruneCompleted?: boolean } = {},
+  ): void {
+    if (opts.pruneCompleted === true) {
+      this.clear(sessionId, 'todo');
+    } else {
+      for (const p of this.listByComponent(sessionId, 'todo')) {
+        const it = p.item as TodoItem;
+        if (it.status !== 'done' && it.status !== 'cancelled') {
+          this.remove(sessionId, 'todo', it.id);
+        }
+      }
+    }
+    for (const it of items) this.upsert(sessionId, { component: 'todo', item: it });
   }
   clear(sessionId: string, component?: WorkingMemoryPayload['component']): void {
     if (component) {
@@ -144,6 +161,32 @@ describe('WorkingMemoryService.scratchpad (M3-06 §7.3)', () => {
     const sp = svc.upsertScratchpad(SESSION, '  hello  ');
     expect(sp.text).toBe('hello');
   });
+
+  // P2-10：旧 id 用「文本长度 + 时分秒」→ 同长度文本同一秒内会互相覆盖
+  it('同长度文本在同一时间戳下生成不同 id', () => {
+    const repo = new MockWorkingMemoryRepository();
+    const fixed = (): IsoTimestamp => '2026-01-01T00:00:00.000Z' as IsoTimestamp;
+    const svc = new WorkingMemoryService(repo as unknown as WorkingMemoryRepository, fixed);
+    svc.upsertScratchpad(SESSION, 'aaa');
+    svc.upsertScratchpad(SESSION, 'bbb');
+    const list = svc.listScratchpad(SESSION);
+    expect(list).toHaveLength(2);
+    expect(new Set(list.map((x) => x.id)).size).toBe(2);
+
+    // todo / open_question 同样不能碰撞（之前仍是「长度 + 时分秒」）
+    svc.upsertTodo(SESSION, 'same len');
+    svc.upsertTodo(SESSION, 'other len');
+    svc.upsertOpenQuestion(SESSION, 'why?');
+    svc.upsertOpenQuestion(SESSION, 'why!');
+    const todos = svc.listTodos(SESSION);
+    expect(todos).toHaveLength(2);
+    expect(new Set(todos.map((x) => x.id)).size).toBe(2);
+    // 追加的 todo 有递增 position，排序不依赖 id
+    expect(todos.map((x) => x.position)).toEqual([0, 1]);
+    const oqs = svc.listOpenQuestions(SESSION);
+    expect(oqs).toHaveLength(2);
+    expect(new Set(oqs.map((x) => x.id)).size).toBe(2);
+  });
 });
 
 // ─── 2. TodoStore ──────────────────────────────────────
@@ -186,6 +229,39 @@ describe('WorkingMemoryService.todo (M3-06 §7.3)', () => {
   it('rejects empty content', () => {
     const { svc } = setup();
     expect(() => svc.upsertTodo(SESSION, '   ')).toThrow(/cannot be empty/);
+  });
+
+  // P0-1 / P0-2：覆盖式写入 —— position 落库、listTodos 按 position 而非 updated_at 排序
+  it('replaceTodos 保留 done 历史且 listTodos 按写入顺序返回', () => {
+    const { svc } = setup();
+    svc.replaceTodos(SESSION, [
+      { id: 'a', content: 'A', status: 'done', priority: 'low' },
+      { id: 'b', content: 'B', status: 'pending', priority: 'medium' },
+    ]);
+    svc.replaceTodos(SESSION, [
+      { id: 'c', content: 'C', status: 'in_progress', priority: 'high' },
+      { id: 'b', content: 'B', status: 'pending', priority: 'medium' },
+    ]);
+    expect(svc.listTodos(SESSION).map((t) => t.id)).toEqual(['c', 'b', 'a']);
+    expect(svc.listTodos(SESSION).map((t) => t.position)).toEqual([0, 1, 0]);
+  });
+
+  it('replaceTodos pruneCompleted 清空历史', () => {
+    const { svc } = setup();
+    svc.replaceTodos(SESSION, [{ id: 'a', content: 'A', status: 'done', priority: 'low' }]);
+    svc.replaceTodos(SESSION, [], { pruneCompleted: true });
+    expect(svc.listTodos(SESSION)).toHaveLength(0);
+  });
+
+  it('replaceTodos trims content 并拒绝空文本', () => {
+    const { svc } = setup();
+    svc.replaceTodos(SESSION, [
+      { id: 'a', content: '  padded  ', status: 'pending', priority: 'low' },
+    ]);
+    expect(svc.listTodos(SESSION)[0]?.content).toBe('padded');
+    expect(() =>
+      svc.replaceTodos(SESSION, [{ id: 'b', content: '   ', status: 'pending', priority: 'low' }]),
+    ).toThrow(/cannot be empty/);
   });
 });
 
@@ -276,66 +352,6 @@ describe('WorkingMemoryService.snapshot / clearAll (M3-06 §7.3)', () => {
   });
 });
 
-// ─── 6. renderWorkingMemory (§7.3 压缩视图)───────────
-describe('renderWorkingMemory (M3-06 §7.3)', () => {
-  it('renders all 4 component sections', () => {
-    const { svc } = setup();
-    svc.upsertScratchpad(SESSION, 'a hypothesis');
-    svc.upsertTodo(SESSION, 'fix bug');
-    svc.recordFileTouch(SESSION, 'src/foo.ts', 'write');
-    svc.upsertOpenQuestion(SESSION, 'why?');
-    const snap = svc.snapshot(SESSION);
-    const r = renderWorkingMemory(snap);
-    expect(r.fullBlock).toContain('<scratchpad>');
-    expect(r.fullBlock).toContain('<todos>');
-    expect(r.fullBlock).toContain('<file_touches>');
-    expect(r.fullBlock).toContain('<open_questions>');
-    expect(r.fullBlock).toContain('a hypothesis');
-    expect(r.fullBlock).toContain('fix bug');
-    expect(r.fullBlock).toContain('why?');
-  });
-
-  it('todos block only contains in_progress + pending', () => {
-    const { svc } = setup();
-    const a = svc.upsertTodo(SESSION, 'pending task');
-    const b = svc.upsertTodo(SESSION, 'in progress task');
-    svc.upsertTodo(SESSION, 'done task', { status: 'done' });
-    svc.upsertTodo(SESSION, 'cancelled task', { status: 'cancelled' });
-    svc.updateTodoStatus(SESSION, b.id, 'in_progress');
-    void a;
-    const snap = svc.snapshot(SESSION);
-    const r = renderWorkingMemory(snap);
-    expect(r.todosBlock).toContain('pending task');
-    expect(r.todosBlock).toContain('in progress task');
-    expect(r.todosBlock).not.toContain('done task');
-    expect(r.todosBlock).not.toContain('cancelled task');
-  });
-
-  it('file touches block respects MAX_FILE_TOUCHES_VISIBLE (20)', () => {
-    const { svc } = setup();
-    for (let i = 0; i < 30; i++) {
-      svc.recordFileTouch(SESSION, `src/file${i}.ts`, 'read');
-    }
-    const snap = svc.snapshot(SESSION);
-    const r = renderWorkingMemory(snap);
-    expect(r.fileTouchesBlock).toBeDefined();
-    // 30 条记录但 renderWorkingMemory 只显示 20 行
-    expect(snap.fileTouches).toHaveLength(30);
-  });
-
-  it('WorkingMemory adapter wraps the service', () => {
-    const { svc } = setup();
-    svc.upsertScratchpad(SESSION, 'hello');
-    const wm = new WorkingMemory(svc);
-    const snap = wm.snapshot(SESSION);
-    expect(snap.scratchpad).toHaveLength(1);
-    const r = wm.render(SESSION);
-    expect(r.scratchpadBlock).toContain('hello');
-  });
-
-  it('returns empty block when session has nothing', () => {
-    const { svc } = setup();
-    const r = renderWorkingMemory(svc.snapshot(SESSION));
-    expect(r.fullBlock).toBe('');
-  });
-});
+// ─── 6. renderWorkingMemory 已下线 ─────────────────────
+//   渲染统一走 working-memory-injector.ts 的 renderWorkingMemoryForInjection
+//   （测试见 working-memory-injector.test.ts），避免两套渲染逻辑漂移。

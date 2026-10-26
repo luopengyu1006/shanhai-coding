@@ -66,6 +66,8 @@ const IPC_WHITELIST = Object.freeze([
   'shanhai.session.close',
   'shanhai.session.subscribe',
   'shanhai.session.unsubscribe',
+  // P2-9 — 会话 todo 快照
+  'shanhai.session.todos',
   'shanhai.pool.status',
   // § session 历史管理（M5-09 / ADR-0046）
   'shanhai.session.history.list',

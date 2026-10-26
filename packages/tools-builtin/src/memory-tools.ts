@@ -35,7 +35,7 @@ import {
   ToolValidationError,
   unpackRawArgs,
 } from '@shanhai/contracts';
-import { makeManifest } from './manifest.ts';
+import { makeManifest, withRequiredCapabilities } from './manifest.ts';
 
 export function getMemoryService(ctx: {
   services: { memory?: MemoryServiceHandle };
@@ -737,6 +737,8 @@ export const MEMORY_TOOL_NAMES = [
   'memory_why',
 ] as const;
 
+// P1-8：memory_* 全部硬依赖 ctx.services.memory（未装配时工具内部会抛错），
+//   在集合装配处统一声明 → 选择阶段裁剪 + 执行前 fail-fast。
 export const ALL_MEMORY_TOOLS: readonly Tool[] = [
   memoryRecallTool,
   memoryWriteTool,
@@ -749,7 +751,7 @@ export const ALL_MEMORY_TOOLS: readonly Tool[] = [
   memoryArchiveTool,
   memoryFeedbackTool,
   memoryWhyTool,
-];
+].map((t) => withRequiredCapabilities(t, 'memory'));
 
 export type { ToolCallId };
 

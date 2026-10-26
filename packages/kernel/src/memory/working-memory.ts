@@ -6,7 +6,8 @@
 //     * OpenQuestions —— 模型标记的待决疑问
 //   §3.2 DI：WorkingMemoryRepository 由 kernel runtime 注入
 //   §7.3「压缩后 PreservedFact 回填」由 M3-08 接入；本卡只交付 4 组件的
-//   CRUD + 压缩视图渲染（不依赖 l1-compactor / l2-compactor）。
+//   CRUD（渲染视图统一由 working-memory-injector.ts 的
+//   renderWorkingMemoryForInjection 负责，避免两套渲染逻辑漂移）。
 
 import type {
   FileTouchItem,
@@ -22,72 +23,49 @@ import type {
 } from '@shanhai/contracts';
 import type { WorkingMemoryRepository } from '@shanhai/storage';
 
-// ─── 1. 压缩视图（每轮注入）───────────────────────────
-// §7.3 表格：每轮注入「压缩视图」
-//   * TodoStore: 仅 in_progress + pending 前 10 项
-//   * FileTouchSet: 仅本会话最近 20 条 path
-//   * Scratchpad: 全部
-//   * OpenQuestions: 全部
-export interface RenderedWorkingMemory {
-  scratchpadBlock: string;
-  todosBlock: string;
-  fileTouchesBlock: string;
-  openQuestionsBlock: string;
-  fullBlock: string;
-}
-
-export const MAX_TODOS_VISIBLE = 10;
-export const MAX_FILE_TOUCHES_VISIBLE = 20;
-
-export function renderWorkingMemory(snap: WorkingMemorySnapshot): RenderedWorkingMemory {
-  const sp = snap.scratchpad.map((it) => `- ${truncate(it.text, 300)}`).join('\n');
-  const todoVisible = snap.todos
-    .filter((t) => t.status === 'in_progress' || t.status === 'pending')
-    .slice(0, MAX_TODOS_VISIBLE)
-    .map(
-      (t) =>
-        `- [${t.status === 'in_progress' ? '~' : ' '}] (${t.priority}) ${truncate(t.content, 200)}`,
-    )
-    .join('\n');
-  const fileVisible = snap.fileTouches
-    .slice(0, MAX_FILE_TOUCHES_VISIBLE)
-    .map(renderFileTouch)
-    .join('\n');
-  const oq = snap.openQuestions
-    .map((q) => `- ${truncate(q.question, 300)}${q.context ? `\n    context: ${q.context}` : ''}`)
-    .join('\n');
-
-  const sections: string[] = [];
-  if (sp) sections.push(`<scratchpad>\n${sp}\n</scratchpad>`);
-  if (todoVisible) sections.push(`<todos>\n${todoVisible}\n</todos>`);
-  if (fileVisible) sections.push(`<file_touches>\n${fileVisible}\n</file_touches>`);
-  if (oq) sections.push(`<open_questions>\n${oq}\n</open_questions>`);
-
-  return {
-    scratchpadBlock: sp,
-    todosBlock: todoVisible,
-    fileTouchesBlock: fileVisible,
-    openQuestionsBlock: oq,
-    fullBlock: sections.join('\n\n'),
-  };
-}
-
-function renderFileTouch(t: FileTouchItem): string {
-  const base = `- ${t.op.padEnd(6)} ${t.path} × ${t.count}  (last: ${t.lastAt})`;
-  return t.summary ? `${base}\n    summary: ${t.summary}` : base;
-}
-
-function truncate(s: string, max: number): string {
-  return s.length <= max ? s : `${s.slice(0, max - 1)}…`;
+/**
+ * 清单稳定顺序：
+ *   1) 工作集（pending / in_progress）在前，done / cancelled 历史在后——历史项保留旧 position，
+ *      直接比 position 会与新一轮写入的 0..n-1 撞车；
+ *   2) position 升序（缺省排最后）；
+ *   3) 同序按 id 兜底保证确定性。
+ */
+export function compareTodoPosition(a: TodoItem, b: TodoItem): number {
+  const ra = a.status === 'done' || a.status === 'cancelled' ? 1 : 0;
+  const rb = b.status === 'done' || b.status === 'cancelled' ? 1 : 0;
+  if (ra !== rb) return ra - rb;
+  const pa = a.position ?? Number.MAX_SAFE_INTEGER;
+  const pb = b.position ?? Number.MAX_SAFE_INTEGER;
+  if (pa !== pb) return pa - pb;
+  return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
 }
 
 // ─── 2. WorkingMemoryService（高层 API）─────────────────
 // §3.2 DI 友好：构造函数只接 repo（来自 storage 包）
+/** replaceTodos 的入参（canonical status：done / cancelled，而非工具侧 completed）。 */
+export interface TodoReplaceItem {
+  id: string;
+  content: string;
+  status: TodoStatus;
+  priority: TodoPriority;
+}
+
 export class WorkingMemoryService {
+  /**
+   * 条目序号：id 必须唯一，否则同长度文本在同一个 now() 粒度内会互相覆盖
+   *   （repo 的 PK 是 item_key）。scratchpad / todo / open_question 共用一个计数器。
+   */
+  private itemSeq = 0;
+
   constructor(
     private readonly repo: WorkingMemoryRepository,
     private readonly now: () => IsoTimestamp = () => new Date().toISOString() as IsoTimestamp,
   ) {}
+
+  private nextItemId(prefix: string, at: IsoTimestamp): string {
+    this.itemSeq += 1;
+    return `${prefix}_${at}_${this.itemSeq}`;
+  }
 
   // ── Scratchpad ──────────────────────────────────────
   upsertScratchpad(sessionId: SessionId, text: string): ScratchpadItem {
@@ -95,10 +73,11 @@ export class WorkingMemoryService {
     if (trimmed.length === 0) throw new Error('scratchpad text cannot be empty');
     if (trimmed.length > 300)
       throw new Error(`scratchpad text exceeds 300 chars (got ${trimmed.length})`);
+    const at = this.now();
     const item: ScratchpadItem = {
-      id: `sp_${trimmed.length}_${this.now().slice(11, 19)}`,
+      id: this.nextItemId('sp', at),
       text: trimmed,
-      updatedAt: this.now(),
+      updatedAt: at,
     };
     this.repo.upsert(sessionId, { component: 'scratchpad', item });
     return item;
@@ -107,12 +86,39 @@ export class WorkingMemoryService {
   clearScratchpad(sessionId: SessionId): void {
     this.repo.clear(sessionId, 'scratchpad');
   }
-
   listScratchpad(sessionId: SessionId): ScratchpadItem[] {
     return this.repo.listByComponent(sessionId, 'scratchpad').map((p) => p.item as ScratchpadItem);
   }
 
   // ── TodoStore ────────────────────────────────────────
+  /**
+   * 覆盖式写入工作集（P0-1 / P0-3）：
+   *   - 入参顺序即清单顺序，落库为 position（updated_at 同一毫秒不可靠，不能排序）；
+   *   - done / cancelled 默认保留（历史），pruneCompleted=true 时一并清空；
+   *   - 清理 + 写入在 repo 层单事务内完成。
+   */
+  replaceTodos(
+    sessionId: SessionId,
+    items: readonly TodoReplaceItem[],
+    opts: { pruneCompleted?: boolean } = {},
+  ): TodoItem[] {
+    const now = this.now();
+    const normalized = items.map((it, idx) => {
+      const content = it.content.trim();
+      if (content.length === 0) throw new Error('todo content cannot be empty');
+      return {
+        id: it.id,
+        content,
+        status: it.status,
+        priority: it.priority,
+        position: idx,
+        updatedAt: now,
+      } satisfies TodoItem;
+    });
+    this.repo.replaceTodos(sessionId, normalized, opts);
+    return normalized;
+  }
+
   upsertTodo(
     sessionId: SessionId,
     content: string,
@@ -120,12 +126,20 @@ export class WorkingMemoryService {
   ): TodoItem {
     const trimmed = content.trim();
     if (trimmed.length === 0) throw new Error('todo content cannot be empty');
+    const at = this.now();
+    // 追加到清单末尾：replaceTodos 写的是 0..n-1，这里取现有最大 position + 1，
+    //   避免 position 缺省时退化成按 id 排序（回填多条时顺序不稳定）。
+    const maxPosition = this.listTodos(sessionId).reduce(
+      (max, t) => Math.max(max, t.position ?? -1),
+      -1,
+    );
     const item: TodoItem = {
-      id: `todo_${trimmed.length}_${this.now().slice(11, 19)}`,
+      id: this.nextItemId('todo', at),
       content: trimmed,
       status: opts.status ?? 'pending',
       priority: opts.priority ?? 'medium',
-      updatedAt: this.now(),
+      position: maxPosition + 1,
+      updatedAt: at,
     };
     this.repo.upsert(sessionId, { component: 'todo', item });
     return item;
@@ -145,7 +159,10 @@ export class WorkingMemoryService {
   }
 
   listTodos(sessionId: SessionId): TodoItem[] {
-    return this.repo.listByComponent(sessionId, 'todo').map((p) => p.item as TodoItem);
+    return this.repo
+      .listByComponent(sessionId, 'todo')
+      .map((p) => p.item as TodoItem)
+      .sort(compareTodoPosition);
   }
 
   // ── FileTouchSet ─────────────────────────────────────
@@ -168,11 +185,12 @@ export class WorkingMemoryService {
   upsertOpenQuestion(sessionId: SessionId, question: string, context?: string): OpenQuestionItem {
     const trimmed = question.trim();
     if (trimmed.length === 0) throw new Error('open question cannot be empty');
+    const at = this.now();
     const item: OpenQuestionItem = {
-      id: `oq_${trimmed.length}_${this.now().slice(11, 19)}`,
+      id: this.nextItemId('oq', at),
       question: trimmed,
       ...(context !== undefined ? { context } : {}),
-      updatedAt: this.now(),
+      updatedAt: at,
     };
     this.repo.upsert(sessionId, { component: 'open_question', item });
     return item;
@@ -202,23 +220,5 @@ export class WorkingMemoryService {
 
   clearAll(sessionId: SessionId): void {
     this.repo.clear(sessionId);
-  }
-}
-
-// ─── 3. WorkingMemory — §7.7 MemoryService.working 字段 ─
-//   提供给 MemoryService.recall() 把工作记忆一并装入 injection
-//   本卡是骨架：M3-08 接入 PreservedFact 回填；M3-06 仅暴露 read 接口。
-export interface WorkingMemoryView {
-  snapshot(sessionId: SessionId): WorkingMemorySnapshot;
-  render(sessionId: SessionId): RenderedWorkingMemory;
-}
-
-export class WorkingMemory implements WorkingMemoryView {
-  constructor(private readonly svc: WorkingMemoryService) {}
-  snapshot(sessionId: SessionId): WorkingMemorySnapshot {
-    return this.svc.snapshot(sessionId);
-  }
-  render(sessionId: SessionId): RenderedWorkingMemory {
-    return renderWorkingMemory(this.svc.snapshot(sessionId));
   }
 }
