@@ -67,13 +67,14 @@ import { MissionPlanError, parseLockedSectionIds, runMissionPlan } from './missi
 import { runMissionBatch } from './mission-batch.ts';
 import { createMissionEventSink, type MissionEventListener } from './mission-events.ts';
 import { runMissionReport } from './mission-report.ts';
+import { missionErrorExit } from './mission-result.ts';
 import {
   approveMissionTask,
   MissionRunError,
   readMissionStatus,
   runMissionTask,
 } from './mission-run.ts';
-import { VERSION } from './version.ts';
+import { MISSION_PROTOCOL_VERSION, MISSION_RESULT_SCHEMA_VERSION, VERSION } from './version.ts';
 
 // §19 M5-04：onCheckpointRestore 钩子的项目键（CLI 旧固定 'default'，
 //   L5.2 改为 workspaceRoot 派生；index 命令无 workspace 时兜底 'default'）
@@ -2724,9 +2725,15 @@ export interface CommandSpec {
 const program: CommandSpec[] = [
   {
     name: 'version',
-    description: '输出版本号',
+    description: '输出版本号与 mission 协议版本',
     run() {
-      return emit({ version: VERSION, node: process.versions.node, platform: process.platform });
+      return emit({
+        version: VERSION,
+        missionProtocol: MISSION_PROTOCOL_VERSION,
+        missionResultSchema: MISSION_RESULT_SCHEMA_VERSION,
+        node: process.versions.node,
+        platform: process.platform,
+      });
     },
   },
   {
@@ -2973,7 +2980,10 @@ const program: CommandSpec[] = [
           return exitCode;
         } catch (e) {
           if (e instanceof MissionRunError) {
-            return emitError({ code: e.code, message: e.message }, EXIT.USAGE_ERROR);
+            return emitError(
+              { code: e.code, message: e.message },
+              missionErrorExit(e.code) as ExitCode,
+            );
           }
           return emitError(
             {

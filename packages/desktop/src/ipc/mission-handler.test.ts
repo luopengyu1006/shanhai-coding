@@ -164,7 +164,7 @@ describe('desktop mission service · run / batch / approve', () => {
             taskId: input.taskId,
             data: { outcome: 'passed' },
           } as MissionEvent);
-          return { report: runReport(input.taskId), exitCode: 0 };
+          return { report: runReport(input.taskId), exitCode: 0, result: null };
         },
       },
     });
@@ -200,7 +200,7 @@ describe('desktop mission service · run / batch / approve', () => {
       deps: {
         runTask: async (input) => {
           calls.push(input);
-          return { report: runReport(input.taskId), exitCode: 0 };
+          return { report: runReport(input.taskId), exitCode: 0, result: null };
         },
       },
     });
@@ -247,7 +247,7 @@ describe('desktop mission service · run / batch / approve', () => {
       deps: {
         approveTask: async (input) => {
           calls.push(input);
-          return { report: runReport(input.taskId), exitCode: 0 };
+          return { report: runReport(input.taskId), exitCode: 0, result: null };
         },
       },
     });
@@ -278,6 +278,7 @@ describe('desktop mission service · run / batch / approve', () => {
                 resolve({
                   report: { ...runReport(input.taskId), final: 'interrupted' },
                   exitCode: 5,
+                  result: null,
                 });
               },
               { once: true },

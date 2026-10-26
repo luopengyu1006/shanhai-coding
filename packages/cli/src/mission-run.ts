@@ -6,7 +6,7 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import {
@@ -61,6 +61,7 @@ import {
   mergeViolations,
   snapshotProtected,
 } from './mission-guard.ts';
+import { buildErrorResult, type MissionResultFile, writeMissionResult } from './mission-result.ts';
 import {
   type AttemptRecord,
   addUsage,
@@ -77,6 +78,7 @@ import {
   summarizeState,
   writeMissionState,
 } from './mission-state.ts';
+import { MISSION_PROTOCOL_VERSION, MISSION_RESULT_SCHEMA_VERSION, VERSION } from './version.ts';
 
 const execFileP = promisify(execFile);
 
@@ -217,6 +219,8 @@ export interface MissionStatusReport {
 export interface MissionRunExecution {
   report: MissionRunReport;
   exitCode: number;
+  /** 内部结果信封；dry-run 为 null。不写入 stdout。 */
+  result: MissionResultFile | null;
 }
 
 const DEFAULT_TIMEOUT_SEC = 600;
@@ -233,11 +237,19 @@ const CHEAT_CODES = new Set<string>([
 const CONTRACT_CODES = new Set<string>(['E_GUARD_FROZEN_FILE_MODIFIED', 'E_GUARD_SPEC_MODIFIED']);
 
 export async function runMissionTask(input: MissionRunInput): Promise<MissionRunExecution> {
-  return execute(input);
+  return persistAndRun(input, () => execute(input));
 }
 
 /** 人工批准：刷新锁/接受契约变更后自动 resume */
 export async function approveMissionTask(input: MissionRunInput): Promise<MissionRunExecution> {
+  // 批准必然产生状态变更，dry-run 无意义；显式拒绝，避免“看起来没跑、实际跑了”
+  if (input.dryRun) {
+    throw new MissionRunError('E_MISSION_USAGE', 'approve 不支持 --dry-run');
+  }
+  return persistAndRun(input, () => approveMissionTaskInternal(input));
+}
+
+async function approveMissionTaskInternal(input: MissionRunInput): Promise<MissionRunExecution> {
   const loaded = await loadMissionPlan({
     cwd: input.cwd,
     specPath: input.specPath,
@@ -289,22 +301,7 @@ export async function approveMissionTask(input: MissionRunInput): Promise<Missio
     state.pendingDecision = null;
     setMissionStatus(state, gate.status === 'failed' ? 'phase_gate_failed' : 'passed');
     await writeMissionState(statePath, state);
-    emitMissionEvent(input.onEvent, 'mission.phase_gate.finished', input.taskId, {
-      phase: gate.phase,
-      status: gate.status,
-      failedCommands: gate.failedCommands,
-    });
-    emitMissionEvent(
-      input.onEvent,
-      gate.status === 'failed' ? 'mission.stopped' : 'mission.run.finished',
-      input.taskId,
-      {
-        final: gate.status === 'failed' ? 'phase_gate_failed' : 'passed',
-        tokens: state.usage.tokens,
-        costUsd: state.usage.costUsd,
-      },
-    );
-    return buildReport({
+    return finish({
       input,
       task: selection.task,
       workspace,
@@ -316,6 +313,24 @@ export async function approveMissionTask(input: MissionRunInput): Promise<Missio
       prompts: new Map(),
       resumed: true,
       phaseGate: gate,
+      events: [
+        {
+          kind: 'mission.phase_gate.finished',
+          data: {
+            phase: gate.phase,
+            status: gate.status,
+            failedCommands: gate.failedCommands,
+          },
+        },
+        {
+          kind: gate.status === 'failed' ? 'mission.stopped' : 'mission.run.finished',
+          data: {
+            final: gate.status === 'failed' ? 'phase_gate_failed' : 'passed',
+            tokens: state.usage.tokens,
+            costUsd: state.usage.costUsd,
+          },
+        },
+      ],
     });
   }
 
@@ -332,6 +347,59 @@ export async function approveMissionTask(input: MissionRunInput): Promise<Missio
   setMissionStatus(state, 'paused');
   await writeMissionState(statePath, state);
   return execute({ ...input, resume: true, fresh: false, dryRun: false });
+}
+
+/**
+ * 执行包装：正常终态的 result 由 finish() 在终态事件之前落盘；
+ * 这里只负责异常路径的 error 结果。
+ * 结果文件是 state/退出码之外的附加产物：写盘失败不允许掩盖原始异常。
+ */
+async function persistAndRun(
+  input: MissionRunInput,
+  action: () => Promise<MissionRunExecution>,
+): Promise<MissionRunExecution> {
+  try {
+    return await action();
+  } catch (error) {
+    // 异常路径尽量还原已有 state；还原失败也不能掩盖原始异常
+    const state = await findExistingMissionState(input).catch(() => null);
+    await writeMissionResult(
+      {
+        cwd: input.cwd,
+        taskId: input.taskId,
+        evidenceDir: input.evidenceDir ?? state?.evidenceDir ?? null,
+        dryRun: input.dryRun,
+      },
+      buildErrorResult({
+        taskId: input.taskId,
+        workspace: input.workspace,
+        error,
+        state,
+      }),
+    ).catch(() => undefined); // 结果写盘失败不应掩盖原始异常
+    throw error;
+  }
+}
+
+/** 异常路径尽量还原已有 mission 状态，用于填充 result.attempts/usage。 */
+async function findExistingMissionState(input: MissionRunInput): Promise<MissionState | null> {
+  const dir = join(input.cwd, '.shanhai', 'mission', 'state');
+  if (!existsSync(dir)) return null;
+  const targetWorkspace = resolve(input.workspace);
+  // 指定了 spec 时同时校验 spec 路径，避免同 cwd 多规格下串味
+  const targetSpec = input.specPath === null ? null : resolve(input.cwd, input.specPath);
+  let matched: MissionState | null = null;
+  for (const entry of await readdir(dir)) {
+    if (!entry.endsWith('.json')) continue;
+    const state = await readMissionState(join(dir, entry));
+    if (state === null) continue;
+    if (state.taskId !== input.taskId) continue;
+    if (resolve(state.workspace) !== targetWorkspace) continue;
+    if (targetSpec !== null && resolve(input.cwd, state.spec.file) !== targetSpec) continue;
+    // readdir 顺序不稳定；同键多条时取最近更新的一条
+    if (matched === null || state.updatedAt > matched.updatedAt) matched = state;
+  }
+  return matched;
 }
 
 export async function readMissionStatus(input: {
@@ -503,6 +571,7 @@ async function execute(input: MissionRunInput): Promise<MissionRunExecution> {
         evidenceDir: null,
       },
       exitCode: 0,
+      result: null,
     };
   }
 
@@ -546,6 +615,9 @@ async function execute(input: MissionRunInput): Promise<MissionRunExecution> {
     resumed,
     attemptStart: state.task.attempts.length,
     humanGate,
+    missionProtocol: MISSION_PROTOCOL_VERSION,
+    missionResultSchema: MISSION_RESULT_SCHEMA_VERSION,
+    cliVersion: VERSION,
   });
 
   if (isAborted(input)) {
@@ -562,13 +634,7 @@ async function execute(input: MissionRunInput): Promise<MissionRunExecution> {
 
   if (state.status === 'passed') {
     await writeMissionState(statePath, state);
-    emitEvent('mission.run.finished', {
-      final: 'passed',
-      tokens: state.usage.tokens,
-      costUsd: state.usage.costUsd,
-      alreadyDone: true,
-    });
-    return buildReport({
+    return finish({
       input,
       task,
       workspace,
@@ -579,6 +645,17 @@ async function execute(input: MissionRunInput): Promise<MissionRunExecution> {
       driftDetail: null,
       prompts: new Map(),
       resumed: true,
+      events: [
+        {
+          kind: 'mission.run.finished',
+          data: {
+            final: 'passed',
+            tokens: state.usage.tokens,
+            costUsd: state.usage.costUsd,
+            alreadyDone: true,
+          },
+        },
+      ],
     });
   }
 
@@ -603,13 +680,7 @@ async function execute(input: MissionRunInput): Promise<MissionRunExecution> {
       };
       setMissionStatus(state, 'awaiting_human');
       await writeMissionState(statePath, state);
-      emitEvent('mission.stopped', { final: 'awaiting_human', pendingKind: 'spec_drift' });
-      emitEvent('mission.run.finished', {
-        final: 'awaiting_human',
-        tokens: state.usage.tokens,
-        costUsd: state.usage.costUsd,
-      });
-      return buildReport({
+      return finish({
         input,
         task,
         workspace,
@@ -620,6 +691,17 @@ async function execute(input: MissionRunInput): Promise<MissionRunExecution> {
         driftDetail,
         prompts: new Map(),
         resumed,
+        events: [
+          {
+            kind: 'mission.run.finished',
+            data: {
+              final: 'awaiting_human',
+              pendingKind: 'spec_drift',
+              tokens: state.usage.tokens,
+              costUsd: state.usage.costUsd,
+            },
+          },
+        ],
       });
     }
     if (state.baselinePath !== null) {
@@ -968,23 +1050,28 @@ async function execute(input: MissionRunInput): Promise<MissionRunExecution> {
     if (done.pendingDecision !== null) pendingDecision = done.pendingDecision;
   }
 
-  await writeResult(evidenceAbs, state);
-  if (final === 'passed') {
-    emitEvent('mission.run.finished', {
-      final,
-      tokens: state.usage.tokens,
-      costUsd: state.usage.costUsd,
-      attempts: state.task.attempts.length,
-    });
-  } else {
-    emitEvent('mission.stopped', {
-      final,
-      pendingKind: pendingDecision?.kind ?? null,
-      tokens: state.usage.tokens,
-      costUsd: state.usage.costUsd,
-    });
-  }
-  return buildReport({
+  // 终态只发一条事件，避免 text 模式出现 stopped + finished 两行
+  const terminalEvent: FinishEvent =
+    final === 'passed'
+      ? {
+          kind: 'mission.run.finished',
+          data: {
+            final,
+            tokens: state.usage.tokens,
+            costUsd: state.usage.costUsd,
+            attempts: state.task.attempts.length,
+          },
+        }
+      : {
+          kind: 'mission.stopped',
+          data: {
+            final,
+            pendingKind: pendingDecision?.kind ?? null,
+            tokens: state.usage.tokens,
+            costUsd: state.usage.costUsd,
+          },
+        };
+  return finish({
     input,
     task,
     workspace,
@@ -999,6 +1086,7 @@ async function execute(input: MissionRunInput): Promise<MissionRunExecution> {
     phaseGate,
     changelog,
     commit: committed,
+    events: [terminalEvent],
   });
 }
 
@@ -1082,22 +1170,7 @@ async function resumePhaseGateIfFailed(args: {
       : await runPhaseGate(phase, record.commands, args.workspace, args.timeoutSec, args.state);
   setMissionStatus(args.state, gate.status === 'failed' ? 'phase_gate_failed' : 'passed');
   await writeMissionState(args.statePath, args.state);
-  emitMissionEvent(args.input.onEvent, 'mission.phase_gate.finished', args.task.id, {
-    phase: gate.phase,
-    status: gate.status,
-    failedCommands: gate.failedCommands,
-  });
-  emitMissionEvent(
-    args.input.onEvent,
-    gate.status === 'failed' ? 'mission.stopped' : 'mission.run.finished',
-    args.task.id,
-    {
-      final: gate.status === 'failed' ? 'phase_gate_failed' : 'passed',
-      tokens: args.state.usage.tokens,
-      costUsd: args.state.usage.costUsd,
-    },
-  );
-  return buildReport({
+  return finish({
     input: args.input,
     task: args.task,
     workspace: args.workspace,
@@ -1109,6 +1182,24 @@ async function resumePhaseGateIfFailed(args: {
     prompts: new Map(),
     resumed: true,
     phaseGate: gate,
+    events: [
+      {
+        kind: 'mission.phase_gate.finished',
+        data: {
+          phase: gate.phase,
+          status: gate.status,
+          failedCommands: gate.failedCommands,
+        },
+      },
+      {
+        kind: gate.status === 'failed' ? 'mission.stopped' : 'mission.run.finished',
+        data: {
+          final: gate.status === 'failed' ? 'phase_gate_failed' : 'passed',
+          tokens: args.state.usage.tokens,
+          costUsd: args.state.usage.costUsd,
+        },
+      },
+    ],
   });
 }
 
@@ -1249,13 +1340,7 @@ async function finalizeInterrupted(args: InterruptedInput): Promise<MissionRunEx
   }
   setMissionStatus(args.state, 'interrupted');
   await writeMissionState(args.statePath, args.state);
-  emitMissionEvent(args.input.onEvent, 'mission.stopped', args.task.id, { final: 'interrupted' });
-  emitMissionEvent(args.input.onEvent, 'mission.run.finished', args.task.id, {
-    final: 'interrupted',
-    tokens: args.state.usage.tokens,
-    costUsd: args.state.usage.costUsd,
-  });
-  return buildReport({
+  return finish({
     input: args.input,
     task: args.task,
     workspace: args.workspace,
@@ -1266,7 +1351,50 @@ async function finalizeInterrupted(args: InterruptedInput): Promise<MissionRunEx
     driftDetail: null,
     prompts: args.prompts,
     resumed: args.resumed,
+    events: [
+      {
+        kind: 'mission.run.finished',
+        data: {
+          final: 'interrupted',
+          tokens: args.state.usage.tokens,
+          costUsd: args.state.usage.costUsd,
+        },
+      },
+    ],
   });
+}
+
+interface FinishEvent {
+  kind: string;
+  data?: Record<string, unknown>;
+}
+
+interface FinishArgs extends ReportInput {
+  /** 终态事件；在 result 落盘之后按序发出 */
+  events: readonly FinishEvent[];
+}
+
+/**
+ * 终态收尾：先落 result（失败降级），再发终态事件。
+ * 保证事件消费方收到 finished/stopped 时，result.json 已是本次运行的结果。
+ */
+async function finish(args: FinishArgs): Promise<MissionRunExecution> {
+  const execution = buildReport(args);
+  if (execution.result !== null) {
+    await writeMissionResult(
+      {
+        cwd: args.input.cwd,
+        taskId: args.task.id,
+        evidenceDir: execution.report.evidenceDir,
+        dryRun: args.input.dryRun,
+      },
+      execution.result,
+    ).catch(() => undefined); // 写盘失败只丢 result，不改变本次执行结果
+  }
+  for (const event of args.events) {
+    emitMissionEvent(args.input.onEvent, event.kind, args.task.id, event.data ?? {});
+  }
+  return execution;
 }
 
 function buildReport(args: ReportInput): MissionRunExecution {
@@ -1275,52 +1403,99 @@ function buildReport(args: ReportInput): MissionRunExecution {
     ...summarizeState(args.state),
     file: displayPath(args.input.cwd, args.statePath),
   };
-  return {
-    report: {
-      missionCommand: 'run',
-      ok: args.final === 'passed',
-      final: args.final,
-      taskId: args.task.id,
-      phase: args.task.phase,
-      workspace: args.workspace,
-      dryRun: false,
-      resumed: args.resumed,
-      attempts: args.state.task.attempts.map((a) => ({
-        attempt: a.attempt,
-        prompt: args.prompts.get(a.attempt) ?? '',
-        agent: a.agentStatus === null ? null : { status: a.agentStatus as 'completed', detail: '' },
-        acceptance:
-          a.acceptanceOk === null
-            ? null
-            : {
-                ok: a.acceptanceOk,
-                results: [],
-                failedCommands: a.failedCommands,
-                signature: a.signature ?? '',
-              },
-      })),
-      guard:
-        args.driftDetail === null
-          ? { violations: unique, summary: summarizeViolations(unique) }
-          : {
-              violations: [
-                ...unique,
-                {
-                  code: 'E_GUARD_SPEC_MODIFIED',
-                  path: args.state.spec.file,
-                  detail: args.driftDetail,
-                },
-              ],
-              summary: args.driftDetail,
+  const guard: MissionRunReport['guard'] =
+    args.driftDetail === null
+      ? { violations: unique, summary: summarizeViolations(unique) }
+      : {
+          violations: [
+            ...unique,
+            {
+              code: 'E_GUARD_SPEC_MODIFIED',
+              path: args.state.spec.file,
+              detail: args.driftDetail,
             },
-      pendingDecision: args.pendingDecision ?? args.state.pendingDecision,
-      phaseGate: args.phaseGate ?? null,
-      state: stateSummary,
-      changelog: args.changelog ?? null,
-      commit: args.commit ?? null,
-      evidenceDir: args.state.evidenceDir,
-    },
+          ],
+          summary: args.driftDetail,
+        };
+  const pendingDecision = args.pendingDecision ?? args.state.pendingDecision;
+  const changelog = args.changelog ?? null;
+  const commit = args.commit ?? null;
+  const phaseGate = args.phaseGate ?? null;
+  const report: MissionRunReport = {
+    missionCommand: 'run',
+    ok: args.final === 'passed',
+    final: args.final,
+    taskId: args.task.id,
+    phase: args.task.phase,
+    workspace: args.workspace,
+    dryRun: false,
+    resumed: args.resumed,
+    attempts: args.state.task.attempts.map((a) => ({
+      attempt: a.attempt,
+      prompt: args.prompts.get(a.attempt) ?? '',
+      agent: a.agentStatus === null ? null : { status: a.agentStatus as 'completed', detail: '' },
+      acceptance:
+        a.acceptanceOk === null
+          ? null
+          : {
+              ok: a.acceptanceOk,
+              results: [],
+              failedCommands: a.failedCommands,
+              signature: a.signature ?? '',
+            },
+    })),
+    guard,
+    pendingDecision,
+    phaseGate,
+    state: stateSummary,
+    changelog,
+    commit,
+    evidenceDir: args.state.evidenceDir,
+  };
+  const result: MissionResultFile = {
+    schemaVersion: MISSION_RESULT_SCHEMA_VERSION,
+    missionProtocol: MISSION_PROTOCOL_VERSION,
+    cliVersion: VERSION,
+    missionCommand: 'run',
+    missionId: args.state.missionId,
+    taskId: args.task.id,
+    phase: args.task.phase,
+    final: args.final,
+    status: args.state.status,
+    ok: args.final === 'passed',
+    workspace: args.workspace,
+    spec: args.state.spec,
+    createdAt: args.state.createdAt,
+    updatedAt: args.state.updatedAt,
+    finishedAt: new Date().toISOString(),
+    usage: args.state.usage,
+    budget: args.state.budget,
+    humanGate: args.state.humanGate,
+    dryRun: false,
+    attempts: args.state.task.attempts.map((a) => ({
+      attempt: a.attempt,
+      outcome: a.outcome,
+      agentStatus: a.agentStatus,
+      acceptanceOk: a.acceptanceOk,
+      failedCommands: a.failedCommands,
+      guardViolations: a.guardViolations,
+      usage: a.usage,
+      startedAt: a.startedAt,
+      finishedAt: a.finishedAt,
+      signature: a.signature,
+    })),
+    guard,
+    pendingDecision,
+    phaseGate,
+    changelog,
+    commit,
+    evidenceDir: args.state.evidenceDir,
+    error: null,
+  };
+  return {
+    report,
     exitCode: exitCodeFor(args.final),
+    result,
   };
 }
 
@@ -1611,33 +1786,6 @@ async function writeAttemptEvidence(
   await writeFile(
     join(runDir, `attempt-${attempt}-agent.json`),
     `${JSON.stringify(agent, null, 2)}\n`,
-    'utf8',
-  );
-}
-
-async function writeResult(runDir: string, state: MissionState): Promise<void> {
-  await mkdir(runDir, { recursive: true });
-  await writeFile(
-    join(runDir, 'result.json'),
-    `${JSON.stringify(
-      {
-        missionId: state.missionId,
-        taskId: state.taskId,
-        status: state.status,
-        usage: state.usage,
-        budget: state.budget,
-        attempts: state.task.attempts.map((a) => ({
-          attempt: a.attempt,
-          outcome: a.outcome,
-          agentStatus: a.agentStatus,
-          acceptanceOk: a.acceptanceOk,
-          failedCommands: a.failedCommands,
-          usage: a.usage,
-        })),
-      },
-      null,
-      2,
-    )}\n`,
     'utf8',
   );
 }

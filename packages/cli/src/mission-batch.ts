@@ -335,6 +335,7 @@ async function runOneSerialTask(
           evidenceDir: null,
         },
         exitCode: 1,
+        result: null,
       },
     };
   }
@@ -492,7 +493,8 @@ function subInput(input: MissionBatchInput, taskId: string): MissionRunInput {
     timeoutSec: input.timeoutSec,
     commit: input.commit,
     writeChangelog: true,
-    evidenceDir: input.evidenceDir,
+    // 批次级 evidence 目录按 taskId 隔离，避免多任务覆盖同一份 result.json / attempt 证据
+    evidenceDir: input.evidenceDir === null ? null : join(input.evidenceDir, taskId),
     force: input.force,
     model: input.model,
     frozenPaths: input.frozenPaths,

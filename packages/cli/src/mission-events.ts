@@ -60,7 +60,8 @@ function formatText(event: MissionEvent): string | null {
       const failed = strArray(d['failedCommands']);
       return `[${id}] phase gate ${str(d['phase'])}: ${gate}${failed.length > 0 ? ` (${failed.join(', ')})` : ''}`;
     }
-    case 'mission.run.stopped':
+    case 'mission.stopped':
+    case 'mission.run.stopped': // 兼容旧事件名
       return `[${id}] stopped: ${str(d['final'])}${str(d['pendingKind']) !== '' ? ` (${str(d['pendingKind'])})` : ''}`;
     case 'mission.run.finished':
       return `[${id}] finished: ${str(d['final'])} · ${num(d['tokens'])} tok · $${num(d['costUsd']).toFixed(4)}`;

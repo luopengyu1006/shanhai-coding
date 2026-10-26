@@ -1,6 +1,7 @@
 // W6 mission 层：批量连跑与并行 worktree 合并测试
 
 import { execFile } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -148,6 +149,21 @@ describe('mission batch · 串行连跑', () => {
     expect(changelog).toContain('| T0.1 |');
     expect(changelog).toContain('| T0.2 |');
     expect(report.state?.file).toBeDefined();
+  });
+
+  it('显式 evidence dir 时按任务隔离 result.json', async () => {
+    const env = await makeEnv('process.exit(0)');
+
+    await runMissionBatch(batchInput(env, { evidenceDir: 'evidence-batch' }));
+
+    for (const taskId of ['T0.1', 'T0.2']) {
+      const resultFile = join(env.specDir, 'evidence-batch', taskId, 'result.json');
+      expect(existsSync(resultFile)).toBe(true);
+      const payload = JSON.parse(await readFile(resultFile, 'utf8')) as { taskId: string };
+      expect(payload.taskId).toBe(taskId);
+    }
+    // 不再写到批次根目录，避免任务间互相覆盖
+    expect(existsSync(join(env.specDir, 'evidence-batch', 'result.json'))).toBe(false);
   });
 
   it('--max-tasks 限制推进数量', async () => {

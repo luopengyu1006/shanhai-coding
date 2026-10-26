@@ -67,6 +67,8 @@ describe('shanhai CLI program', () => {
       // JSON formatter 输出 2-space indented JSON；text formatter 输出 "shanhai X.X.X ..."
       expect(joined).toContain('"version"');
       expect(joined).toContain('\n  "version"'); // 缩进证明走的是 json 而非 text
+      expect(joined).toContain('"missionProtocol": 1');
+      expect(joined).toContain('"missionResultSchema": "1"');
     } finally {
       process.stdout.write = origWrite;
       delete process.env['SHANHAI_FORMAT'];

@@ -3,7 +3,7 @@
 //   dry-run 零副作用 / 一次通过 / 失败修复 / 依赖未满足 / 修复耗尽 / 已完成任务保护。
 
 import { execFile } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -167,8 +167,98 @@ describe('mission run · 单任务自动驾驶', () => {
 
     const resultFile = join(env.specDir, report.evidenceDir ?? '', 'result.json');
     expect(existsSync(resultFile)).toBe(true);
-    const evidence = JSON.parse(await readFile(resultFile, 'utf8')) as { taskId: string };
+    const evidence = JSON.parse(await readFile(resultFile, 'utf8')) as {
+      taskId: string;
+      schemaVersion: string;
+      missionProtocol: number;
+      final: string;
+      status: string;
+      error: unknown;
+      attempts: unknown[];
+    };
     expect(evidence.taskId).toBe('T0.1');
+    expect(evidence.schemaVersion).toBe('1');
+    expect(evidence.missionProtocol).toBe(1);
+    expect(evidence.final).toBe('passed');
+    expect(evidence.status).toBe('passed');
+    expect(evidence.error).toBeNull();
+    expect(evidence.attempts).toHaveLength(1);
+  });
+
+  it('result.json 先于终态事件落盘', async () => {
+    const env = await makeEnv('process.exit(0)');
+    const evidenceDir = join(env.specDir, 'evidence-order');
+    let finalSeen: string | null = null;
+
+    await runMissionTask(
+      baseInput(env, {
+        runAgent: noopAgent,
+        evidenceDir,
+        onEvent: (event) => {
+          if (event.kind !== 'mission.run.finished') return;
+          const file = join(evidenceDir, 'result.json');
+          finalSeen = existsSync(file)
+            ? (JSON.parse(readFileSync(file, 'utf8')) as { final: string }).final
+            : null;
+        },
+      }),
+    );
+
+    expect(finalSeen).toBe('passed');
+  });
+
+  it('中断路径也写 result.json', async () => {
+    const env = await makeEnv('process.exit(0)');
+    const evidenceDir = join(env.specDir, 'evidence-interrupted');
+    const controller = new AbortController();
+    controller.abort();
+
+    const { report, exitCode } = await runMissionTask(
+      baseInput(env, {
+        runAgent: noopAgent,
+        signal: controller.signal,
+        evidenceDir,
+      }),
+    );
+
+    expect(exitCode).toBe(5);
+    expect(report.final).toBe('interrupted');
+    const evidence = JSON.parse(await readFile(join(evidenceDir, 'result.json'), 'utf8')) as {
+      final: string;
+      status: string;
+      schemaVersion: string;
+    };
+    expect(evidence.schemaVersion).toBe('1');
+    expect(evidence.final).toBe('interrupted');
+    expect(evidence.status).toBe('interrupted');
+  });
+
+  it('执行异常也写 error 结果', async () => {
+    const env = await makeEnv('process.exit(0)');
+    const evidenceDir = join(env.specDir, 'evidence-error');
+
+    await expect(
+      runMissionTask(
+        baseInput(env, {
+          evidenceDir,
+          runAgent: async () => {
+            throw new MissionRunError('E_MISSION_NO_PROVIDER', 'missing provider');
+          },
+        }),
+      ),
+    ).rejects.toBeInstanceOf(MissionRunError);
+
+    const evidence = JSON.parse(await readFile(join(evidenceDir, 'result.json'), 'utf8')) as {
+      final: string;
+      status: string;
+      error: { code: string; message: string };
+    };
+    expect(evidence.final).toBe('error');
+    expect(evidence.status).toBe('failed');
+    expect(evidence.error).toEqual({
+      code: 'E_MISSION_NO_PROVIDER',
+      message: 'missing provider',
+    });
   });
 
   it('失败后修复：第二轮任务书带失败证据，验收通过后收尾', async () => {
@@ -578,6 +668,16 @@ describe('mission run · W4 状态 / 预算 / 人闸', () => {
     expect(lock.tasks['T0.1']).not.toBe('deadbeef');
   });
 
+  it('approve 拒绝 --dry-run：批准必然产生状态变更', async () => {
+    const env = await makeEnv('process.exit(0)');
+
+    await expect(
+      approveMissionTask(baseInput(env, { dryRun: true, runAgent: noopAgent })),
+    ).rejects.toMatchObject({ code: 'E_MISSION_USAGE' });
+    // 拒绝发生在任何状态/结果落盘之前
+    expect(existsSync(join(env.specDir, '.shanhai', 'mission', 'state'))).toBe(false);
+  });
+
   it('mission 配置文件的 humanGate=false 生效', async () => {
     const env = await makeEnv('process.exit(0)');
     await mkdir(join(env.specDir, '.shanhai', 'mission'), { recursive: true });
@@ -837,12 +937,10 @@ describe('mission run · 中止运行', () => {
     expect(report.state?.status).toBe('interrupted');
     expect(report.attempts).toHaveLength(1);
     expect(events.map((event) => event.kind)).toEqual(
-      expect.arrayContaining([
-        'mission.attempt.finished',
-        'mission.stopped',
-        'mission.run.finished',
-      ]),
+      expect.arrayContaining(['mission.attempt.finished', 'mission.run.finished']),
     );
+    // 终态只发一条事件：interrupted 不再额外发 mission.stopped
+    expect(events.some((event) => event.kind === 'mission.stopped')).toBe(false);
     const stateFile = join(env.specDir, '.shanhai', 'mission', 'state');
     expect(existsSync(stateFile)).toBe(true);
 
