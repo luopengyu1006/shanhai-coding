@@ -1156,6 +1156,10 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
         : false,
       // P1：运行中排队消息（主进程事件投影）
       pendingInputs: activeId ? (state.pendingInputsBySession?.[activeId] ?? []) : [],
+      // P2-9：输入框上方任务条（todo.updated 事件投影；切会话互不覆盖）。
+      //   注意：本对象是手工投影，新增 session 域字段时要与 mergeSessionStore 同步，
+      //   否则会出现「store 有值但 UI 拿不到」——之前 todos 就是漏在这里。
+      todos: activeId ? (state.todosBySession[activeId] ?? []) : [],
       messages,
       // v1.83 §B：工具调用全部装进 RunRecord.toolCalls；外层 AppProps.tools 留空避免双渲染
       tools: [],
