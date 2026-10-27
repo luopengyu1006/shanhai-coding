@@ -3,7 +3,11 @@
 // P2-9：把工作记忆里的 todo 清单显示在输入框上方。
 //   数据来自 `todo.updated` AgentEvent（store.todosBySession → AppProps.todos），
 //   会话恢复时由 `shanhai.session.todos` 拉一次快照补齐。
-//   纯展示组件：空清单返回 null；不接任何 IPC / 副作用。
+//
+//   展示策略（贴合山海「少即是多」的砚台风格）：
+//     * 折叠：只展示 in_progress（当前正在做的事），其余只在统计里出现；
+//     * 展开：展示全部状态（进行中 → 待办 → 已完成 → 已取消），列表限高内部滚动；
+//     * 空清单返回 null；不接任何 IPC / 副作用。
 // ============================================================================
 
 import type { TodoListItem } from '@shanhai/contracts';
@@ -12,8 +16,6 @@ import { type ReactNode, useState } from 'react';
 
 export interface TodoStripProps {
   items: readonly TodoListItem[];
-  /** 折叠状态下最多展示多少条待办（超出折叠为「另有 N 条」）。缺省 6。 */
-  maxVisible?: number;
 }
 
 const PRIORITY_LABEL: Record<TodoListItem['priority'], string> = {
@@ -29,25 +31,43 @@ const STATUS_MARK: Record<TodoListItem['status'], string> = {
   cancelled: '×',
 };
 
-export function TodoStrip({ items, maxVisible = 6 }: TodoStripProps): ReactNode {
+/** 展开后的分组顺序：正在做 → 待办 → 已完成 → 已取消。 */
+const STATUS_ORDER: Record<TodoListItem['status'], number> = {
+  in_progress: 0,
+  pending: 1,
+  completed: 2,
+  cancelled: 3,
+};
+
+export function TodoStrip({ items }: TodoStripProps): ReactNode {
   const [expanded, setExpanded] = useState(false);
   if (items.length === 0) return null;
 
-  const active = items.filter((t) => t.status === 'in_progress' || t.status === 'pending');
-  const inProgress = active.filter((t) => t.status === 'in_progress');
-  const pending = active.filter((t) => t.status === 'pending');
-
-  // 与注入视图同序：进行中在前，其余保持 store 顺序（store 侧已按 position 排序）
-  const ordered = [...inProgress, ...pending];
-  const visible = ordered.slice(0, expanded ? ordered.length : Math.max(0, maxVisible));
-  const hidden = ordered.length - visible.length;
+  const ordered = [...items].sort((a, b) => STATUS_ORDER[a.status] - STATUS_ORDER[b.status]);
+  const inProgress = ordered.filter((t) => t.status === 'in_progress');
+  const visible = expanded ? ordered : inProgress;
+  const canExpand = items.length > inProgress.length;
   const statsText = formatTodoProgress(tallyTodoProgress(items));
 
   return (
-    <section className="todo-strip" aria-label="任务清单">
+    <section
+      className="todo-strip"
+      aria-label="任务清单"
+      data-expanded={expanded ? 'true' : 'false'}
+    >
       <div className="todo-strip-head">
         <span className="todo-strip-title">任务</span>
         <span className="todo-strip-stat">{statsText}</span>
+        {canExpand ? (
+          <button
+            type="button"
+            className="todo-strip-toggle"
+            aria-expanded={expanded}
+            onClick={() => setExpanded((v) => !v)}
+          >
+            {expanded ? '收起' : '展开全部'}
+          </button>
+        ) : null}
       </div>
       {visible.length > 0 ? (
         <ul className="todo-strip-list">
@@ -62,21 +82,10 @@ export function TodoStrip({ items, maxVisible = 6 }: TodoStripProps): ReactNode 
               </span>
             </li>
           ))}
-          {hidden > 0 ? <li className="todo-strip-more">…另有 {hidden} 条</li> : null}
         </ul>
       ) : (
         <div className="todo-strip-empty">没有进行中的任务</div>
       )}
-      {ordered.length > maxVisible ? (
-        <button
-          type="button"
-          className="todo-strip-toggle"
-          aria-expanded={expanded}
-          onClick={() => setExpanded((v) => !v)}
-        >
-          {expanded ? '收起' : '展开全部'}
-        </button>
-      ) : null}
     </section>
   );
 }

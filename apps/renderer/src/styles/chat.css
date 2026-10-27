@@ -2686,46 +2686,72 @@
 
 /* ── P2-9：todo 任务条（输入框上方） ─────────────────────────── */
 .todo-strip {
-  margin: 0 0 6px;
-  padding: 6px 10px;
-  border-left: 2px solid color-mix(in srgb, var(--zh-bronze-strong) 55%, transparent);
-  background: color-mix(in srgb, var(--zh-bronze-strong) 5%, transparent);
-  border-radius: 3px;
-  font-size: 11px;
-  color: var(--zh-ink-mute);
+  margin: 0 0 10px;
+  padding: 8px 12px 9px;
+  border-left: 2px solid color-mix(in srgb, var(--zh-bronze-strong) 60%, transparent);
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--zh-bronze-strong) 7%, transparent),
+    color-mix(in srgb, var(--zh-bronze-strong) 3%, transparent)
+  );
+  border-radius: 2px;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--zh-ink-soft);
 }
 .todo-strip-head {
   display: flex;
   align-items: baseline;
-  gap: 8px;
+  gap: 10px;
 }
 .todo-strip-title {
   font-family: var(--zh-font-serif);
-  letter-spacing: 0.2em;
+  font-size: 12.5px;
+  letter-spacing: 0.22em;
   color: var(--zh-bronze-strong);
 }
 .todo-strip-stat {
-  font-size: 10px;
-  letter-spacing: 0.08em;
+  font-size: 11.5px;
+  letter-spacing: 0.06em;
+  color: var(--zh-ink-mute);
 }
 .todo-strip-list {
-  margin: 4px 0 0;
+  margin: 6px 0 0;
   padding: 0;
   list-style: none;
   display: flex;
   flex-direction: column;
-  gap: 2px;
-  /* 展开全部后不挤占输入区：超过视口 30% 时内部滚动 */
-  max-height: 30vh;
+  gap: 4px;
+}
+/* 展开全部时限制高度：超长清单内部滚动，不挤占输入区 */
+.todo-strip[data-expanded="true"] .todo-strip-list {
+  max-height: 240px;
   overflow-y: auto;
+  padding-right: 6px;
+  scrollbar-width: thin;
+  /* 与全局滚动条同色系（reset.css: --zh-ink-faint / hover --zh-ink-dim） */
+  scrollbar-color: var(--zh-ink-faint) transparent;
+}
+.todo-strip[data-expanded="true"] .todo-strip-list::-webkit-scrollbar {
+  width: 3px;
+}
+.todo-strip[data-expanded="true"] .todo-strip-list::-webkit-scrollbar-track {
+  background: transparent;
+}
+.todo-strip[data-expanded="true"] .todo-strip-list::-webkit-scrollbar-thumb {
+  background: var(--zh-ink-faint);
+  border-radius: 2px;
+}
+.todo-strip[data-expanded="true"] .todo-strip-list::-webkit-scrollbar-thumb:hover {
+  background: var(--zh-ink-dim);
 }
 .todo-strip-item {
   display: flex;
   align-items: baseline;
-  gap: 6px;
+  gap: 8px;
 }
 .todo-strip-mark {
-  width: 1em;
+  width: 1.1em;
   text-align: center;
   color: var(--zh-bronze-strong);
 }
@@ -2735,6 +2761,16 @@
 .todo-strip-item[data-status="in_progress"] .todo-strip-mark {
   color: var(--zh-vermilion-strong);
 }
+/* 历史项（已完成 / 已取消）弱化，避免与「正在做」争夺注意力 */
+.todo-strip-item[data-status="completed"] .todo-strip-text,
+.todo-strip-item[data-status="cancelled"] .todo-strip-text {
+  opacity: 0.55;
+  text-decoration: line-through;
+  text-decoration-thickness: 1px;
+}
+.todo-strip-item[data-status="cancelled"] .todo-strip-mark {
+  color: var(--zh-ink-dim);
+}
 .todo-strip-text {
   flex: 1;
   overflow: hidden;
@@ -2742,7 +2778,7 @@
   white-space: nowrap;
 }
 .todo-strip-priority {
-  font-size: 9px;
+  font-size: 10.5px;
   letter-spacing: 0.08em;
   opacity: 0.75;
 }
@@ -2750,24 +2786,22 @@
   color: var(--zh-vermilion-strong);
   opacity: 1;
 }
-.todo-strip-more,
 .todo-strip-empty {
-  font-size: 10px;
-  opacity: 0.7;
-}
-
-.todo-strip-toggle {
   margin-top: 4px;
+  font-size: 11.5px;
+  color: var(--zh-ink-mute);
+}
+.todo-strip-toggle {
+  margin-left: auto;
   padding: 0;
   border: none;
   background: none;
-  font-size: 10px;
+  font-size: 11.5px;
   letter-spacing: 0.08em;
   color: var(--zh-bronze-strong);
   cursor: pointer;
   opacity: 0.8;
 }
-
 .todo-strip-toggle:hover {
   opacity: 1;
 }
