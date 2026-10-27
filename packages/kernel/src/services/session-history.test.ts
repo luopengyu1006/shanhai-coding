@@ -459,6 +459,25 @@ describe('SessionHistoryService — §human-input §cross-restart-recovery appen
     expect(ev.message.id.length).toBeGreaterThan(0);
   });
 
+  it('§dedupe：传 opts.messageId → 落库 message.id 与 live 事件共用同一个 id', () => {
+    const { svc, events } = setup();
+    const at = ISO('2026-10-14T10:00:00.000Z');
+    const questions = [
+      {
+        question: 'Which logger?',
+        header: 'Logger',
+        options: [{ label: 'pino', description: 'fast JSON' }],
+        multiSelect: false,
+      },
+    ];
+    const sharedId = 'm-shared-user-choice';
+    svc.appendUserChoice(SID_A, questions, { '0': 'pino' }, RUN, at, {
+      messageId: sharedId as never,
+    });
+    const ev = events.appendedEvents[0]!.event as { message: { id: string } };
+    expect(ev.message.id).toBe(sharedId);
+  });
+
   it('multiSelect: 多选项用逗号分隔，能正确拆分成 selectedLabels 数组', () => {
     const { svc, events } = setup();
     const at = ISO('2026-10-14T10:00:00.000Z');

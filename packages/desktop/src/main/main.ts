@@ -1218,6 +1218,14 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
   //   requestId 透传给 renderer 端 await 解析。
   ipc.attachToIpcMain(ipcMain);
 
+  // §dedupe-fix：renderer 重载（Ctrl+R / dev HMR / 渲染进程重建）时清掉上一代 renderer
+  //   遗留的事件订阅路由。否则旧 route 仍指向同一个 webContents，新 renderer 再
+  //   subscribe 后同一 AgentEvent 会被 forward 多次 —— 不带 seq 的 user.choice.recorded
+  //   因此会重复渲染「我选了 X」。窗口真正关闭仍走下面的 dispose（全量清理）。
+  window.webContents.on('did-start-loading', () => {
+    ipc.resetRendererSubscriptions();
+  });
+
   // 窗口关闭时 dispose router（释放 subscribe / timers / 等）
   window.on('closed', () => {
     // 窗口没了 = 没人能审：挂起的审核一律拒绝，避免 run 永久悬空

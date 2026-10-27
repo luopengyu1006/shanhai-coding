@@ -286,6 +286,14 @@ export interface OrchestratorDeps {
     questions: readonly import('@shanhai/contracts').HumanInputQuestion[];
     answers: Readonly<Record<string, string>>;
     runId: import('@shanhai/contracts').RunId;
+    /**
+     * §dedupe：与 live 事件 `user.choice.recorded` 共享的 message id。
+     *   不传 → 实现自行生成（旧行为）。传了以后 renderer 的 live 卡片与
+     *   history.load 回放的卡片 id 完全一致，天然按 id 去重。
+     */
+    messageId?: import('@shanhai/contracts').MessageId;
+    /** 落库 message.createdAt（与 emit 的 at 保持一致；不传则实现自取）。 */
+    at?: import('@shanhai/contracts').IsoTimestamp;
   }) => number | void;
   /**
    * P2 steer：插话消息真正注入 run 时，把它作为一条正式 user message 落 EventStore，
@@ -1569,26 +1577,39 @@ export class Orchestrator {
         payload.runId,
         emitAt,
       );
+      // §dedupe：落库与 emit 共享同一个 message.id / at —— renderer 的 live 卡片和
+      //   history.load 回放出来的卡片是同一 id，按 id 去重后不会出现「两张我选了 X」。
+      //   同时把 appendUserChoice 返回的 EventStore.seq 透传给 emit：
+      //   - reducer 的 seqGuard 能拦住重复投递的 user.choice.recorded；
+      //   - renderer 的 lastSeq 会被推进过这条消息，catch-up 不会再把它当新事件回放。
+      let appendedSeq: number | undefined;
       try {
-        this.deps.appendUserChoice({
+        const r = this.deps.appendUserChoice({
           sessionId: payload.sessionId,
           questions,
           answers: input.answers,
           runId: payload.runId,
+          messageId: userChoiceMessage.id,
+          at: emitAt,
         });
+        if (typeof r === 'number' && r > 0) appendedSeq = r;
       } catch {
         // §0.1 hard rule 10：不阻塞 resumeHuman —— emit 仍按构造好的 message 走，
         //   renderer 至少能拿到 live event（history.load 找不到 fallback 由 renderer 处理）。
       }
       // 实时下发 user.choice.recorded 给 renderer —— 让 live session 也能立即显示
       //   「我选了 pnpm」问答卡（与 history.load 拉同一字段）。
-      this.emit(payload.sessionId, {
-        kind: 'user.choice.recorded',
-        sessionId: payload.sessionId,
-        runId: payload.runId,
-        message: userChoiceMessage,
-        at: emitAt,
-      });
+      this.emit(
+        payload.sessionId,
+        {
+          kind: 'user.choice.recorded',
+          sessionId: payload.sessionId,
+          runId: payload.runId,
+          message: userChoiceMessage,
+          at: emitAt,
+        },
+        appendedSeq,
+      );
     }
 
     // 资源清理（原子）：清 per-runId Map 项 + 删 resume payload。
@@ -2688,7 +2709,7 @@ export class Orchestrator {
       try {
         // J-2 / ADR-0033 · L2.2：executeToolCall 返回 tool_result 字符串文本（inline 路径）；
         //   push 进 messageLog 让下一轮 LLM 看到。每个 tool_call 必须有对应 role:'tool' 消息。
-        const toolResultText = await this.executeToolCall(
+        const outcome = await this.executeToolCall(
           input.sessionId,
           runId,
           c,
@@ -2696,6 +2717,23 @@ export class Orchestrator {
           workspaceRoot,
           turnIndex,
         );
+        // §19 M5-17：工具失败是 Result err（不抛异常），旧版 finally 永远拿到初始 'ok'，
+        //   导致 trace 里 3456 个 tool span 全是 ok、失败率恒为 0。这里把 pipeline 状态
+        //   回传到 span，并带上 errorCode / toolErrorCode 供后续排查。
+        if (outcome.status !== 'ok') {
+          toolStatus = outcome.status;
+          if (toolSpan) {
+            try {
+              if (outcome.errorCode) toolSpan.setAttr('errorCode', outcome.errorCode);
+              if (outcome.toolErrorCode) {
+                toolSpan.setAttr('toolErrorCode', outcome.toolErrorCode);
+              }
+            } catch {
+              /* §0.1 硬规则 10：span 属性失败不影响主流程 */
+            }
+          }
+        }
+        const toolResultText = outcome.text;
         if (toolResultText !== null) {
           const toolMsg = this.buildToolResultLlmMessage(c.id, c.name, toolResultText);
           this.assertInvariantBeforePush(messageLog, toolMsg);
@@ -2756,13 +2794,13 @@ export class Orchestrator {
     signal: AbortSignal,
     workspaceRoot: string,
     turnIndex: number,
-  ): Promise<string | null> {
+  ): Promise<ToolCallOutcome> {
     const tool = this.deps.tools.get(c.name);
     if (!tool) {
       // J-2 / ADR-0033 · L2.2：tool 不存在时不回灌 messageLog（避免污染 OpenAI tool schema）；
       //   错误已通过 error.occurred / kind:error 广播；模型下一轮可改用别的工具。
       await this.emitToolNotFound(sessionId, runId, c.name);
-      return null;
+      return { text: null, status: 'error', errorCode: 'E_TOOL_NOT_FOUND' };
     }
     // ADR-0085 / P1-4：precondition-gate 提前检查。
     //   - 不阻断工具调用（工具内部已实现 read-first 等深度校验）；
@@ -2821,7 +2859,7 @@ export class Orchestrator {
               durationMs: 0,
             },
           );
-          return decision.hint;
+          return { text: decision.hint, status: 'error', errorCode: 'E_PRECONDITION_BLOCKED' };
         }
       } catch {
         // §0.1 hard rule 10：gate 抛错降级为放行（让工具内部校验继续）
@@ -2919,7 +2957,7 @@ export class Orchestrator {
       //   (suspended:true + requestId)，但**不** push role:'tool' 消息到 messageLog
       //   —— 真 tool result 由 resumeHuman 拼进新一轮 run 的 messageLog。
       const pendingRecord = this.pendingHumanInputs.get(runId);
-      if (!pendingRecord) return null;
+      if (!pendingRecord) return { text: null, status: 'ok' };
       await this.appendEventAndEmit(
         sessionId,
         {
@@ -2946,7 +2984,7 @@ export class Orchestrator {
           at: this.deps.now(),
         },
       );
-      return null;
+      return { text: null, status: 'ok' };
     }
     const payload = toolCallResultPayload(out);
     await this.appendEventAndEmit(
@@ -3042,6 +3080,7 @@ export class Orchestrator {
       const baseText = `[tool ${status}] ${code}: ${message}${hintSuffix}`;
       // §19 M5-?：tool-recovery —— failure 时尝试自动跑补救工具，结果附加在 baseText 后。
       //   模型下一次 LLM 调用就能拿到完整上下文，无需自己再补跑 read_file。
+      let text = baseText;
       if (this.deps.recovery === 'auto') {
         const recovery = await this.tryAutoRecovery({
           toolName: c.name,
@@ -3050,24 +3089,32 @@ export class Orchestrator {
           ctx: this.buildRecoveryCtx(sessionId, runId, workspaceRoot, signal),
         });
         if (recovery?.invoked) {
-          return `${baseText}${recovery.toolResultText}`;
+          text = `${baseText}${recovery.toolResultText}`;
         }
       }
-      return baseText;
+      return {
+        text,
+        status: out.status === 'denied' ? 'denied' : 'error',
+        errorCode: code,
+        ...(errInfo?.toolErrorCode ? { toolErrorCode: errInfo.toolErrorCode } : {}),
+      };
     }
     if (payload.kind === 'inline') {
       // J-3 / ADR-0033 §2 L3.5：工具结果 > 8KB 截断 + 注脚。
       //   避免巨型 read_file / grep 结果占满上下文窗口。
-      return truncateToolResultText(payload.text);
+      return { text: truncateToolResultText(payload.text), status: 'ok' };
     }
     if (payload.kind === 'externalized') {
       const preview =
         payload.preview.length > 500 ? `${payload.preview.slice(0, 500)}…` : payload.preview;
-      return truncateToolResultText(
-        `[artifact ${payload.artifactId}] ${payload.summary}\n${preview}`,
-      );
+      return {
+        text: truncateToolResultText(
+          `[artifact ${payload.artifactId}] ${payload.summary}\n${preview}`,
+        ),
+        status: 'ok',
+      };
     }
-    return null;
+    return { text: null, status: 'ok' };
   }
 
   // docs/PLAN-multi-session-parallel P8：appendEvent 同时负责 emit，把 seq 透传。
@@ -3329,6 +3376,16 @@ export function tryExtractOutermostJsonObject(raw: string): unknown | null {
 }
 
 type ToolCallDraft = { id: ToolCallId; name: string; args: unknown };
+/**
+ * §19 M5-17：tool 执行结果 + 应写进 span 的状态。
+ *   pipeline 的失败是 Result err（不抛异常），必须显式回传，否则 span 只能是 ok。
+ */
+type ToolCallOutcome = {
+  text: string | null;
+  status: 'ok' | 'error' | 'denied';
+  errorCode?: string;
+  toolErrorCode?: string;
+};
 type RunMessageRole = 'user' | 'assistant' | 'system' | 'tool';
 type RunMessage = { role: RunMessageRole; content: string };
 type StreamFinishReason = 'stop' | 'tool_calls' | 'length' | 'error';

@@ -1136,20 +1136,30 @@ function reduceEvent(state: SessionState, sessionId: SessionId, ev: AgentEvent):
     //   - message.meta.userChoice 已强类型化（contracts.MessageMeta.userChoice），
     //     直接透传到 StoreMessage.meta 即可。
     //   - text 取 parts[0].text（user_choice 已规约 parts 长度=1：join selectedLabels）。
-    //   - id 用 `${kind}-${msgId}` 保证稳定（reducer 跑多次不重复）。
-    //   - seqGuard 已在 case 'event' 处理（重复 user.choice.recorded 也被守卫）。
+    //   - id 用 `user_choice-${message.id}`：与 history.load 回放这条消息（message.appended
+    //     里的同一个 message.id）共用同一 id —— 两条路径天然按 id 去重。
+    //   - §dedupe-fix：本事件可能不带 seq（kernel 旧版本 / 退化路径），也可能被重复投递
+    //     （多路订阅转发）。因此这里做**幂等**：同 id 已存在 → 直接 no-op，
+    //     不能依赖「React key 同 id 会去重」（外层列表 key 带索引，会真的渲染两张）。
     case 'user.choice.recorded': {
       const sid = ev.sessionId;
       const text = (ev.message.parts ?? []).map((p) => (p.type === 'text' ? p.text : '')).join('');
       const ucMeta = ev.message.meta?.userChoice ?? null;
+      const newId = `user_choice-${ev.message.id}`;
+      const cur = state.messagesBySession[sid] ?? [];
+      if (cur.some((m) => m.id === newId)) {
+        return {
+          ...state,
+          lastAction: `event:user.choice.recorded(dup:${ev.runId})`,
+        };
+      }
       const newMsg: StoreMessage = {
-        id: `user_choice-live-${ev.message.id}`,
+        id: newId,
         role: 'user_choice',
         text,
         timestamp: ev.at,
         ...(ucMeta ? { meta: { userChoice: ucMeta } } : {}),
       };
-      const cur = state.messagesBySession[sid] ?? [];
       return {
         ...state,
         messagesBySession: {

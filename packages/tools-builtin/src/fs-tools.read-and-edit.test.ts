@@ -55,6 +55,24 @@ describe('edit_file', () => {
     }
   });
 
+  it('empty expectedContentHash is treated as absent (no false conflict)', async () => {
+    const path = join(tmpDir, 'empty-hash.ts');
+    writeFileSync(path, 'before\n');
+    await runTool(readFileTool, { path }, ctx(tmpDir));
+
+    const r = await runTool(
+      editFileTool,
+      {
+        path,
+        edits: [{ oldString: 'before', newString: 'after' }],
+        expectedContentHash: '',
+      },
+      ctx(tmpDir),
+    );
+    expect(r.ok).toBe(true);
+    expect(readFileSync(path, 'utf-8')).toBe('after\n');
+  });
+
   it('applies multiple edits atomically', async () => {
     const path = join(tmpDir, 'multi.ts');
     writeFileSync(path, 'const a = 1;\nconst b = 3;\n');

@@ -18,6 +18,9 @@
 import {
   err,
   type IsoTimestamp,
+  MEMORY_KINDS,
+  MEMORY_LAYERS,
+  MEMORY_STATUSES,
   type MemoryEntry,
   type MemoryExposureView,
   type MemoryId,
@@ -321,6 +324,38 @@ export const memoryWriteTool: Tool<MemoryWriteToolInput, MemoryWriteToolOutput> 
   },
 };
 
+/**
+ * 兼容部分网关把标量包成 `{"$text": "..."}` 的形态（真实日志：memory_list 因此崩在
+ *   `t.includes is not a function` / `SQLite3 can only bind ...`）。
+ */
+function unwrapTextEnvelope(value: unknown): string | null {
+  if (typeof value === 'string') return value;
+  if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
+    const text = (value as Record<string, unknown>)['$text'];
+    if (typeof text === 'string') return text;
+  }
+  return null;
+}
+
+/** 过滤条件：允许单值或数组，逐项校验枚举并去掉重复项；非法值 fail-loud。 */
+function normalizeEnumFilter<T extends string>(
+  value: unknown,
+  allowed: readonly T[],
+  field: string,
+): { ok: true; value?: T[] } | { ok: false; message: string } {
+  if (value === undefined || value === null) return { ok: true };
+  const list = Array.isArray(value) ? value : [value];
+  const out: T[] = [];
+  for (const item of list) {
+    const text = unwrapTextEnvelope(item);
+    if (text === null || !(allowed as readonly string[]).includes(text)) {
+      return { ok: false, message: `${field} must be one of: ${allowed.join(' | ')}` };
+    }
+    if (!out.includes(text as T)) out.push(text as T);
+  }
+  return { ok: true, value: out };
+}
+
 export const memoryListTool: Tool<MemoryListInput, MemoryListOutput> = {
   manifest: makeManifest({
     name: 'memory_list',
@@ -349,12 +384,29 @@ export const memoryListTool: Tool<MemoryListInput, MemoryListOutput> = {
     if (!input || typeof input !== 'object')
       return err(new ToolValidationError({ message: 'invalid input' }));
     const i = input as Record<string, unknown>;
+    const layer = normalizeEnumFilter(i['layer'], MEMORY_LAYERS, 'layer');
+    if (!layer.ok) return err(new ToolValidationError({ message: layer.message }));
+    const kind = normalizeEnumFilter(i['kind'], MEMORY_KINDS, 'kind');
+    if (!kind.ok) return err(new ToolValidationError({ message: kind.message }));
+    const status = normalizeEnumFilter(i['status'], MEMORY_STATUSES, 'status');
+    if (!status.ok) return err(new ToolValidationError({ message: status.message }));
+    let searchText: string | undefined;
+    if (i['searchText'] !== undefined) {
+      const text = unwrapTextEnvelope(i['searchText']);
+      if (text === null) {
+        return err(new ToolValidationError({ message: 'searchText must be a string' }));
+      }
+      searchText = text;
+    }
+    if (i['limit'] !== undefined && typeof i['limit'] !== 'number') {
+      return err(new ToolValidationError({ message: 'limit must be a number' }));
+    }
     return ok({
-      ...(i['layer'] !== undefined ? { layer: i['layer'] as MemoryLayer[] } : {}),
-      ...(i['kind'] !== undefined ? { kind: i['kind'] as MemoryKind[] } : {}),
-      ...(i['status'] !== undefined ? { status: i['status'] as MemoryStatus[] } : {}),
-      ...(i['searchText'] !== undefined ? { searchText: i['searchText'] as string } : {}),
-      ...(i['limit'] !== undefined ? { limit: i['limit'] as number } : {}),
+      ...(layer.value !== undefined ? { layer: layer.value } : {}),
+      ...(kind.value !== undefined ? { kind: kind.value } : {}),
+      ...(status.value !== undefined ? { status: status.value } : {}),
+      ...(searchText !== undefined ? { searchText } : {}),
+      ...(typeof i['limit'] === 'number' ? { limit: i['limit'] } : {}),
     });
   },
   async execute(input, ctx): Promise<Result<MemoryListOutput>> {
@@ -756,22 +808,37 @@ export const ALL_MEMORY_TOOLS: readonly Tool[] = [
 export type { ToolCallId };
 
 // P4：解析 trigger 输入。undefined = 未提供；null = 非法
+function firstNonEmptyString(...values: unknown[]): string | null {
+  for (const v of values) {
+    if (typeof v === 'string' && v.trim().length > 0) return v.trim();
+  }
+  return null;
+}
+
 function parseTriggerInput(value: unknown): MemoryTrigger | undefined | null {
   if (value === undefined) return undefined;
   if (!value || typeof value !== 'object') return null;
-  const v = value as { type?: unknown; command?: unknown; pattern?: unknown; glob?: unknown };
-  if (v.type === 'command' && typeof v.command === 'string' && v.command.trim().length > 0) {
-    return { type: 'command', command: v.command.trim() };
+  const v = value as {
+    type?: unknown;
+    command?: unknown;
+    cmd?: unknown;
+    pattern?: unknown;
+    glob?: unknown;
+    value?: unknown;
+  };
+  // 模型常把字段名写成同义形态（真实日志：file_glob 用了 pattern）。
+  //   这里按「主字段 → 别名」顺序取第一个非空字符串，避免整次写入被 schema 卡死。
+  if (v.type === 'command') {
+    const command = firstNonEmptyString(v.command, v.cmd, v.value);
+    return command ? { type: 'command', command } : null;
   }
-  if (
-    v.type === 'error_signature' &&
-    typeof v.pattern === 'string' &&
-    v.pattern.trim().length > 0
-  ) {
-    return { type: 'error_signature', pattern: v.pattern.trim() };
+  if (v.type === 'error_signature') {
+    const pattern = firstNonEmptyString(v.pattern, v.value);
+    return pattern ? { type: 'error_signature', pattern } : null;
   }
-  if (v.type === 'file_glob' && typeof v.glob === 'string' && v.glob.trim().length > 0) {
-    return { type: 'file_glob', glob: v.glob.trim() };
+  if (v.type === 'file_glob') {
+    const glob = firstNonEmptyString(v.glob, v.pattern, v.value);
+    return glob ? { type: 'file_glob', glob } : null;
   }
   return null;
 }

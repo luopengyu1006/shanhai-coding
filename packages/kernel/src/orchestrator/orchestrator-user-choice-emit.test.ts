@@ -175,11 +175,14 @@ describe('Orchestrator §human-input §cross-restart-recovery resumeHuman emit u
 
     // 1) appendUserChoice 被调一次（写库路径）
     expect(appendUserChoiceSpy).toHaveBeenCalledTimes(1);
+    // §dedupe：额外携带 messageId + at —— 让落库版本与 live 事件是同一条消息。
     expect(appendUserChoiceSpy).toHaveBeenCalledWith({
       sessionId: SID_A,
       questions: QUESTIONS,
       answers: { '0': 'pino' },
       runId: RUN_A,
+      messageId: expect.any(String),
+      at: '2026-09-23T10:00:00.000Z',
     });
 
     // 2) emit user.choice.recorded 一次
@@ -189,6 +192,11 @@ describe('Orchestrator §human-input §cross-restart-recovery resumeHuman emit u
     expect(ev?.sessionId).toBe(SID_A);
     expect(ev?.runId).toBe(RUN_A);
     expect(ev?.message.role).toBe('user_choice');
+    // §dedupe：emit 与落库共用同一个 message id
+    const firstAppendCall = appendUserChoiceSpy.mock.calls[0]?.[0] as
+      | { messageId?: string }
+      | undefined;
+    expect(ev?.message.id).toBe(firstAppendCall?.messageId);
     expect(ev?.message.parts).toEqual([{ type: 'text', text: 'pino' }]);
     // meta.userChoice 结构化数据
     expect(ev?.message.meta?.userChoice?.questions).toHaveLength(1);
@@ -196,6 +204,22 @@ describe('Orchestrator §human-input §cross-restart-recovery resumeHuman emit u
     expect(ev?.message.meta?.userChoice?.answers).toHaveLength(1);
     expect(ev?.message.meta?.userChoice?.answers[0]?.selectedLabels).toEqual(['pino']);
     expect(ev?.message.meta?.userChoice?.runId).toBe(RUN_A);
+  });
+
+  it('appendUserChoice 返回 seq → emit 的 user.choice.recorded 带同一 seq（seqGuard / lastSeq 前进）', async () => {
+    const seqs: Array<number | undefined> = [];
+    orchestrator.subscribe(SID_A, (e, seq) => {
+      if (e.kind === 'user.choice.recorded') seqs.push(seq);
+    });
+    appendUserChoiceSpy.mockImplementationOnce(() => 42);
+    const reqId = bridge.listPending(SID_A)[0]?.requestId;
+    await orchestrator.resumeHuman({
+      sessionId: SID_A,
+      requestId: reqId as never,
+      answers: { '0': 'pino' },
+    });
+    // renderer reducer 的 seqGuard 与 lastSeq 推进都依赖这个 seq
+    expect(seqs).toEqual([42]);
   });
 
   it('appendUserChoice 抛错 → emit user.choice.recorded 仍走（§0.1 hard rule 10）', async () => {

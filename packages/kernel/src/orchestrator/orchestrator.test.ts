@@ -415,6 +415,32 @@ describe('Orchestrator main loop', () => {
     const traceIds = new Set(runSpans.map((s) => s.traceId));
     expect(traceIds.size).toBe(2);
   });
+
+  it('§19 M5-17: 工具失败 → tool.exec span 记为 error 并带 errorCode', async () => {
+    const tracer = new TracerImpl();
+    const p = new MockProvider({
+      scenario: {
+        id: 'tool-fail',
+        steps: [
+          {
+            kind: 'tool_calls',
+            calls: [
+              { id: 'call_fail', name: 'read_file', args: { path: '/tmp/trace-missing.txt' } },
+            ],
+          },
+          { kind: 'text', text: 'done' },
+        ],
+      },
+    });
+    const o = buildOrchestrator(p, { tracer });
+    const handle = await o.start({ sessionId, trigger: 'user', workspaceRoot: '/tmp' });
+    await handle.done;
+
+    const toolSpan = tracer.listSpans().find((s) => s.name === 'tool.exec');
+    expect(toolSpan).toBeDefined();
+    expect(toolSpan?.status).toBe('error');
+    expect(typeof toolSpan?.attrs['errorCode']).toBe('string');
+  });
 });
 
 // J-2 / ADR-0033 · L2.1 / L2.2：多轮回灌测试。

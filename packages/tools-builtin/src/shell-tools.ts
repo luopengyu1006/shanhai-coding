@@ -763,6 +763,42 @@ export const todoReadTool: Tool<TodoReadInput, TodoReadOutput> = {
   },
 };
 
+/**
+ * ask_user 参数归一化（真实日志：36 次 `questions must be array`）。
+ *   兼容三种模型/网关形态：
+ *     1. 标准：questions = [{...}]
+ *     2. 单问题对象：{questions: {question, header, options, multiSelect}} 或直接扁平对象
+ *     3. 字符串：questions = "[{...}]"（偶发 JSON 序列化后没解开）
+ *   归一化不了就返回 null，由 validate fail-loud。
+ */
+function normalizeAskUserQuestions(value: unknown, depth = 0): AskUserInput['questions'] | null {
+  if (depth > 3) return null;
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (trimmed.length === 0) return null;
+    try {
+      return normalizeAskUserQuestions(JSON.parse(trimmed) as unknown, depth + 1);
+    } catch {
+      return null;
+    }
+  }
+  if (Array.isArray(value)) {
+    const allObjects = value.every((item) => item !== null && typeof item === 'object');
+    return allObjects ? (value as AskUserInput['questions']) : null;
+  }
+  if (value === null || typeof value !== 'object') return null;
+  const obj = value as Record<string, unknown>;
+  // 信封形态：{questions: ...}
+  if (obj['questions'] !== undefined) {
+    return normalizeAskUserQuestions(obj['questions'], depth + 1);
+  }
+  // 旧形态 / 单问题对象
+  if (typeof obj['question'] === 'string' && Array.isArray(obj['options'])) {
+    return [obj as unknown as AskUserInput['questions'][number]];
+  }
+  return null;
+}
+
 export const askUserTool: Tool<AskUserInput, AskUserOutput> = {
   manifest: makeManifest({
     name: 'ask_user',
@@ -830,9 +866,16 @@ export const askUserTool: Tool<AskUserInput, AskUserOutput> = {
     if (!input || typeof input !== 'object')
       return err(new ToolValidationError({ message: 'invalid input' }));
     const i = input as Record<string, unknown>;
-    if (!Array.isArray(i['questions']))
-      return err(new ToolValidationError({ message: 'questions must be array' }));
-    return ok({ questions: i['questions'] as AskUserInput['questions'] });
+    const questions = normalizeAskUserQuestions(i['questions'] ?? i);
+    if (questions === null) {
+      return err(
+        new ToolValidationError({
+          message:
+            'questions must be an array of question objects (a single question object or JSON string is also accepted)',
+        }),
+      );
+    }
+    return ok({ questions });
   },
   async execute(input, ctx): Promise<Result<AskUserOutput>> {
     // §human-input：ctx.requestPermission 由 orchestrator 转发到 HumanInputBridge。

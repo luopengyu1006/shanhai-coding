@@ -298,6 +298,37 @@ describe('memoryWriteTool', () => {
     expect(bad.ok).toBe(false);
   });
 
+  it('validate: trigger 同义字段名（file_glob.pattern / error_signature.value / command.cmd）', () => {
+    const glob = memoryWriteTool.validate({
+      layer: 'project',
+      kind: 'pitfall',
+      content: 'WAL 模式下不要直接复制 sqlite 文件',
+      trigger: { type: 'file_glob', pattern: '*.sqlite3' },
+    });
+    expect(glob.ok).toBe(true);
+    if (glob.ok) expect(glob.value.trigger).toEqual({ type: 'file_glob', glob: '*.sqlite3' });
+
+    const signature = memoryWriteTool.validate({
+      layer: 'project',
+      kind: 'pitfall',
+      content: '看到 ENOENT 先检查父目录',
+      trigger: { type: 'error_signature', value: 'ENOENT' },
+    });
+    expect(signature.ok).toBe(true);
+    if (signature.ok) {
+      expect(signature.value.trigger).toEqual({ type: 'error_signature', pattern: 'ENOENT' });
+    }
+
+    const cmd = memoryWriteTool.validate({
+      layer: 'longterm',
+      kind: 'workflow',
+      content: '跑测试前先编译',
+      trigger: { type: 'command', cmd: 'pnpm build' },
+    });
+    expect(cmd.ok).toBe(true);
+    if (cmd.ok) expect(cmd.value.trigger).toEqual({ type: 'command', command: 'pnpm build' });
+  });
+
   it('validate: recovers cumulative __raw args', () => {
     const args = { layer: 'longterm', kind: 'user_preference', content: '用户有两个孩子' };
     // 模拟流式累积快照：最后一个完整 JSON 对象才是有效参数
@@ -336,6 +367,38 @@ describe('memoryWriteTool', () => {
 describe('memoryListTool', () => {
   it('validate: empty → ok', () => {
     expect(memoryListTool.validate({}).ok).toBe(true);
+  });
+
+  it('validate: 剥 `$text` 包装并按枚举校验（真实日志形态）', () => {
+    const r = memoryListTool.validate({
+      layer: [{ $text: 'project' }, { $text: 'longterm' }],
+      kind: [{ $text: 'user_preference' }],
+      status: ['active'],
+      searchText: 'name',
+      limit: 20,
+    });
+    expect(r.ok).toBe(true);
+    if (r.ok) {
+      expect(r.value.layer).toEqual(['project', 'longterm']);
+      expect(r.value.kind).toEqual(['user_preference']);
+      expect(r.value.status).toEqual(['active']);
+    }
+  });
+
+  it('validate: 单值字符串按数组处理', () => {
+    const r = memoryListTool.validate({ layer: 'project', kind: 'pitfall' });
+    expect(r.ok).toBe(true);
+    if (r.ok) {
+      expect(r.value.layer).toEqual(['project']);
+      expect(r.value.kind).toEqual(['pitfall']);
+    }
+  });
+
+  it('validate: 非法枚举 / 非法 limit → fail-loud（不再崩在 SQLite bind）', () => {
+    expect(memoryListTool.validate({ layer: ['nope'] }).ok).toBe(false);
+    expect(memoryListTool.validate({ kind: [{ foo: 'bar' }] }).ok).toBe(false);
+    expect(memoryListTool.validate({ limit: { $text: '20' } }).ok).toBe(false);
+    expect(memoryListTool.validate({ searchText: { $text: 1 } }).ok).toBe(false);
   });
 
   it('execute: returns count + entries', () => {

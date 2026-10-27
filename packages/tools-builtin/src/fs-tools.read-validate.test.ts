@@ -15,7 +15,13 @@ import { join } from 'node:path';
 import type { ToolExecutionContext } from '@shanhai/contracts';
 import { asRunId, asSessionId, asToolCallId } from '@shanhai/contracts';
 import { describe, expect, it } from 'vitest';
-import { listDirTool, readFileTool, writeFileTool } from './fs-tools.ts';
+import {
+  editFileTool,
+  listDirTool,
+  readFileTool,
+  searchReplaceTool,
+  writeFileTool,
+} from './fs-tools.ts';
 import type { ReadFileInput } from './manifest.ts';
 
 function makeCtx(): ToolExecutionContext {
@@ -207,5 +213,59 @@ describe('其它 builtin tools 走同一个 unpackRawArgs（list_dir / write_fil
       // tmp 自动清理
       mkdirSync; // no-op
     }
+  });
+});
+
+describe('expectedContentHash 归一化（空串按「未提供」处理）', () => {
+  it('write_file：空串 / 全空白 → 不写入 expectedContentHash', () => {
+    for (const hash of ['', '   ']) {
+      const v = writeFileTool.validate({
+        path: '/repo/a.ts',
+        content: 'x',
+        expectedContentHash: hash,
+      });
+      expect(v.ok).toBe(true);
+      if (v.ok) expect('expectedContentHash' in (v.value as object)).toBe(false);
+    }
+  });
+
+  it('write_file：合法 16 hex → 透传并归一化小写', () => {
+    const v = writeFileTool.validate({
+      path: '/repo/a.ts',
+      content: 'x',
+      expectedContentHash: 'ABCDEF0123456789',
+    });
+    expect(v.ok).toBe(true);
+    if (v.ok) expect(v.value.expectedContentHash).toBe('abcdef0123456789');
+  });
+
+  it('write_file：非法形状 → fail-loud 而不是静默冲突', () => {
+    const v = writeFileTool.validate({
+      path: '/repo/a.ts',
+      content: 'x',
+      expectedContentHash: 'abc',
+    });
+    expect(v.ok).toBe(false);
+  });
+
+  it('edit_file：空串不再触发 content changed 假冲突', () => {
+    const v = editFileTool.validate({
+      path: '/repo/a.ts',
+      edits: [{ oldString: 'a', newString: 'b' }],
+      expectedContentHash: '',
+    });
+    expect(v.ok).toBe(true);
+    if (v.ok) expect('expectedContentHash' in (v.value as object)).toBe(false);
+  });
+
+  it('search_replace：空串不再触发 content changed 假冲突', () => {
+    const v = searchReplaceTool.validate({
+      path: '/repo/a.ts',
+      oldString: 'a',
+      newString: 'b',
+      expectedContentHash: '',
+    });
+    expect(v.ok).toBe(true);
+    if (v.ok) expect('expectedContentHash' in (v.value as object)).toBe(false);
   });
 });

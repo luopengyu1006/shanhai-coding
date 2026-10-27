@@ -737,7 +737,10 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
         input.questions,
         input.answers,
         input.runId,
-        new Date().toISOString() as import('@shanhai/contracts').IsoTimestamp,
+        input.at ?? (new Date().toISOString() as import('@shanhai/contracts').IsoTimestamp),
+        // §dedupe：把 emit 用的 message.id 透传进落库路径 —— live 卡片与 history
+        //   回放卡片同 id，renderer 按 id 去重（不会「我选了 X」重复两张）。
+        input.messageId !== undefined ? { messageId: input.messageId } : {},
       );
 
   // P4：自动固化触发器（每 20 个成功 run，或 candidate 超过 200 条）

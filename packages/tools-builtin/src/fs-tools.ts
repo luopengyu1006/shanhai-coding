@@ -209,6 +209,29 @@ function renderEditHunks(hunks: EditHunk[]): string {
     : body;
 }
 
+/** read_file 返回的 contentHash 形态；空串视为「未提供」（模型常见噪声，不能当哈希比较）。 */
+const CONTENT_HASH_RE = /^[0-9a-f]{16}$/;
+
+function normalizeExpectedContentHash(
+  input: Record<string, unknown>,
+): { ok: true; value?: string } | { ok: false; message: string } {
+  const raw = input['expectedContentHash'];
+  if (raw === undefined || raw === null) return { ok: true };
+  if (typeof raw !== 'string') {
+    return { ok: false, message: 'expectedContentHash must be a 16-char hex string' };
+  }
+  const value = raw.trim().toLowerCase();
+  if (value.length === 0) return { ok: true };
+  if (!CONTENT_HASH_RE.test(value)) {
+    return {
+      ok: false,
+      message:
+        'expectedContentHash must be a 16-char hex string; omit the field instead of sending an empty/invalid value',
+    };
+  }
+  return { ok: true, value };
+}
+
 function conflictError(
   abs: string,
   expected: string,
@@ -646,12 +669,12 @@ export const writeFileTool: Tool<WriteFileInput, WriteFileOutput> = {
       return err(new ToolValidationError({ message: 'path required' }));
     if (typeof i['content'] !== 'string')
       return err(new ToolValidationError({ message: 'content required' }));
+    const hash = normalizeExpectedContentHash(i);
+    if (!hash.ok) return err(new ToolValidationError({ message: hash.message }));
     return ok({
       path: i['path'],
       content: i['content'],
-      ...(typeof i['expectedContentHash'] === 'string'
-        ? { expectedContentHash: i['expectedContentHash'] as string }
-        : {}),
+      ...(hash.value ? { expectedContentHash: hash.value } : {}),
     });
   },
   async execute(input, ctx): Promise<Result<WriteFileOutput>> {
@@ -787,14 +810,14 @@ export const searchReplaceTool: Tool<SearchReplaceInput, SearchReplaceOutput> = 
     ) {
       return err(new ToolValidationError({ message: 'path/oldString/newString required' }));
     }
+    const hash = normalizeExpectedContentHash(i);
+    if (!hash.ok) return err(new ToolValidationError({ message: hash.message }));
     return ok({
       path: i['path'],
       oldString: i['oldString'],
       newString: i['newString'],
       ...(i['replaceAll'] !== undefined ? { replaceAll: i['replaceAll'] as boolean } : {}),
-      ...(typeof i['expectedContentHash'] === 'string'
-        ? { expectedContentHash: i['expectedContentHash'] as string }
-        : {}),
+      ...(hash.value ? { expectedContentHash: hash.value } : {}),
     });
   },
   async execute(input, ctx): Promise<Result<SearchReplaceOutput>> {
@@ -2185,12 +2208,12 @@ export const editFileTool: Tool<EditFileInput, EditFileOutput> = {
       return err(new ToolValidationError({ message: 'edits[] or oldString/newString required' }));
     }
 
+    const hash = normalizeExpectedContentHash(i);
+    if (!hash.ok) return err(new ToolValidationError({ message: hash.message }));
     return ok({
       path: i['path'],
       edits,
-      ...(typeof i['expectedContentHash'] === 'string'
-        ? { expectedContentHash: i['expectedContentHash'] }
-        : {}),
+      ...(hash.value ? { expectedContentHash: hash.value } : {}),
     });
   },
   async execute(input, ctx): Promise<Result<EditFileOutput>> {

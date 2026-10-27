@@ -82,6 +82,38 @@ describe('askUserTool (post §human-input fix)', () => {
   });
 });
 
+describe('askUserTool validate 归一化', () => {
+  const single = validInput().questions[0];
+
+  it('标准数组形态', () => {
+    const v = askUserTool.validate(validInput());
+    expect(v.ok).toBe(true);
+    if (v.ok) expect(v.value.questions).toHaveLength(1);
+  });
+
+  it('单问题对象 / 扁平对象 → 单元素数组', () => {
+    const wrapped = askUserTool.validate({ questions: single });
+    expect(wrapped.ok).toBe(true);
+    if (wrapped.ok) expect(wrapped.value.questions).toEqual([single]);
+
+    const flat = askUserTool.validate(single);
+    expect(flat.ok).toBe(true);
+    if (flat.ok) expect(flat.value.questions).toEqual([single]);
+  });
+
+  it('questions 是 JSON 字符串 → 解析成数组', () => {
+    const v = askUserTool.validate({ questions: JSON.stringify([single]) });
+    expect(v.ok).toBe(true);
+    if (v.ok) expect(v.value.questions).toEqual([single]);
+  });
+
+  it('无法归一化 → fail-loud（不再只报 questions must be array）', () => {
+    const v = askUserTool.validate({ questions: 'not-json' });
+    expect(v.ok).toBe(false);
+    if (!v.ok) expect(v.error.message).toContain('questions must be an array');
+  });
+});
+
 function ctxWithRoot(workspaceRoot: string) {
   return {
     sessionId: 's1',

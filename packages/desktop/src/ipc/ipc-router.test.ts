@@ -530,6 +530,45 @@ describe('IpcRouter — §19 M5-08 多 session 路由', () => {
     }
   });
 
+  // §dedupe-fix：renderer 重载（Ctrl+R / dev HMR）后旧订阅 route 不会被窗口 closed 清理，
+  //   新 renderer 再 subscribe 会导致同一事件被 forward 多次。resetRendererSubscriptions
+  //   负责在重载时清掉上一代 route（不动后台 run）。
+  it('resetRendererSubscriptions 清掉旧订阅路由 → 事件只 forward 一次', async () => {
+    const ctx = makePoolRouter();
+    try {
+      await ctx.router.handle('shanhai.session.open', {
+        params: { sessionId: SID_A },
+      } as never);
+      await ctx.router.handle('shanhai.session.subscribe', {
+        params: { sessionId: SID_A },
+      } as never);
+      // 模拟「重载后的新 renderer 又订阅了一次」而旧 route 还在
+      await ctx.router.handle('shanhai.session.subscribe', {
+        params: { sessionId: SID_A },
+      } as never);
+      expect(ctx.subscribed).toHaveLength(2);
+
+      ctx.router.resetRendererSubscriptions();
+      expect(ctx.subscribed).toHaveLength(0);
+
+      // 新 renderer 重新订阅 → 只留一条 route，事件只 forward 一次
+      await ctx.router.handle('shanhai.session.subscribe', {
+        params: { sessionId: SID_A },
+      } as never);
+      const handler = ctx.subscribed[0]?.fn;
+      expect(handler).toBeDefined();
+      handler?.({
+        kind: 'run.started',
+        runId: 'r-reset-test',
+        at: '2026-09-23T10:00:00.000Z',
+      } as AgentEvent);
+      const hits = ctx.sent.filter((e) => e.event.kind === 'run.started');
+      expect(hits).toHaveLength(1);
+    } finally {
+      ctx.cleanup();
+    }
+  });
+
   // P2-9：切会话 / 重启后按需拉取 todo 快照（canonical done → 工具语义 completed）
   it('shanhai.session.todos 返回映射后的清单 + 统计', async () => {
     const snapshot = {

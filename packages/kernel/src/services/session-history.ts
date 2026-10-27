@@ -73,6 +73,11 @@ export function buildUserChoiceMessage(
   answers: Readonly<Record<string, string>>,
   runId: RunId,
   at: IsoTimestamp,
+  /**
+   * §dedupe：caller（orchestrator.resumeHuman）可注入与 live 事件共享的 message id，
+   *   让「落库版本」和「实时下发版本」是同一条消息；不传则自生成。
+   */
+  messageId?: Message['id'],
 ): Message {
   // 拼 parts[0].text：把 selectedLabels 用 ", " 串成可读文本（renderer UserChoiceBubble
   //   不依赖 parts[0].text；纯 fallback / 文本检索场景用）。
@@ -100,7 +105,7 @@ export function buildUserChoiceMessage(
   //   已扩展为强类型（contracts MessageMeta.userChoice）。
   const userChoiceRole = 'user_choice' as unknown as Message['role'];
   return {
-    id: asMessageId(newUuidV7()),
+    id: messageId ?? asMessageId(newUuidV7()),
     role: userChoiceRole,
     parts: [{ type: 'text', text: joined }],
     // tokens 估 0：这条 message 不喂 LLM，不计入 context window。
@@ -399,6 +404,11 @@ export class SessionHistoryService {
     answers: Readonly<Record<string, string>>,
     runId: import('@shanhai/contracts').RunId,
     at: IsoTimestamp,
+    /**
+     * §dedupe：可选 message id —— orchestrator.resumeHuman 会把 live 事件用的
+     *   message.id 传进来，保证落库版本与实时下发版本是同一条消息（renderer 按 id 去重）。
+     */
+    opts: { messageId?: Message['id'] } = {},
   ): number {
     if (questions.length === 0) return 0;
     const events = this.events as unknown as {
@@ -411,7 +421,7 @@ export class SessionHistoryService {
     if (typeof events.append !== 'function') return 0;
     // §human-input §cross-restart-recovery：调用共享 buildUserChoiceMessage 构造 Message，
     //   保证落库内容与 kernel emit 的 user.choice.recorded event.message 字段完全一致。
-    const message = buildUserChoiceMessage(questions, answers, runId, at);
+    const message = buildUserChoiceMessage(questions, answers, runId, at, opts.messageId);
     const event = {
       type: 'message.appended' as const,
       messageId: message.id,

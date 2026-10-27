@@ -2202,6 +2202,36 @@ export class IpcRouter {
     this.queueWatchers.clear();
   }
 
+  /**
+   * §dedupe-fix：renderer 重载（Ctrl+R / dev HMR / 渲染进程崩溃后重建）时清掉
+   *   上一代 renderer 遗留的事件订阅路由。
+   *
+   *   背景：`session.subscribe` 是「每次调用加一条 route」，只有窗口 `closed` 才
+   *   dispose。renderer 重载后旧 route 仍指向同一个 webContents，新 renderer 再
+   *   subscribe 会让同一个 AgentEvent 被 forward 多次；带 seq 的事件会被 reducer
+   *   seqGuard 挡住，不带 seq 的（user.choice.recorded / question.asked / todo.updated
+   *   / run.completed）会真的重复下发。
+   *
+   *   只清订阅路由与增量缓冲，不动 orchestrator / pool / 排队队列 —— 后台 run 继续推进，
+   *   新 renderer 会重新走 `session.subscribe` 建立自己的路由，并用 history.load 补齐历史。
+   */
+  resetRendererSubscriptions(): void {
+    for (const [, bucket] of this.subsBySession) {
+      for (const [, sub] of bucket) {
+        try {
+          sub.unsubscribeOrchestrator();
+        } catch {
+          // §0.1 hard rule 10：单个取消失败不影响整体清理
+        }
+      }
+    }
+    this.subsBySession.clear();
+    // 跨代 renderer 的增量缓冲直接丢弃：新 renderer 会通过 history.load 拿全量快照。
+    this.textBuffers.clear();
+    this.reasoningBuffers.clear();
+    this.progressBuffer.clear();
+  }
+
   route(env: {
     sessionId: string;
     event: AgentEvent;

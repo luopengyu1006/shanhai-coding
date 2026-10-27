@@ -1051,11 +1051,10 @@ describe('sessionReducer — §human-input user.choice.recorded（实时下发�
     expect(afterB.messagesBySession[SID_B]?.[0]?.text).toBe('winston');
   });
 
-  it('user.choice.recorded 重复 dispatch（同一 messageId）→ reducer 不抛错，但 seq 守卫也未必拦（user_choice 来自 live 不带 seq）', () => {
-    // §0.4 fail-loud：live event 通常不带 seq（kernel 没明确 emit 序号），
-    //   重复 dispatch 不会触发 seqGuard（缺省视为未知）。Reducer 简单 push —— 但
-    //   StoreMessage.id 用 `${kind}-${msgId}` 派生，React 端 React key 同 id 仍会
-    //   被去重（不重复渲染）。
+  it('user.choice.recorded 重复 dispatch（同一 messageId）→ reducer 幂等，只保留 1 张卡', () => {
+    // §dedupe-fix：本事件可能不带 seq（多路订阅 / 重载后旧 route 会重复 forward），
+    //   而且外层列表 key 带索引（`m-${id}-${i}`），不能指望 React key 去重。
+    //   所以 reducer 自己按 message id 做幂等：第二次 dispatch → no-op + dup 标记。
     const ev: AgentEvent = {
       kind: 'user.choice.recorded',
       sessionId: SID_A,
@@ -1069,10 +1068,17 @@ describe('sessionReducer — §human-input user.choice.recorded（实时下发�
       event: ev,
     });
     const twice = sessionReducer(once, { type: 'event', sessionId: SID_A, event: ev });
-    // 不抛错 + 两次都 push（reducer 不去重；上层 ChatMessage 用 React key 兜底）
-    expect(twice.messagesBySession[SID_A]).toHaveLength(2);
-    expect(twice.messagesBySession[SID_A]?.[0]?.id).toBe('user_choice-live-m-uc-1');
-    expect(twice.messagesBySession[SID_A]?.[1]?.id).toBe('user_choice-live-m-uc-1');
+    expect(twice.messagesBySession[SID_A]).toHaveLength(1);
+    expect(twice.messagesBySession[SID_A]?.[0]?.id).toBe('user_choice-m-uc-1');
+    expect(twice.lastAction).toBe(`event:user.choice.recorded(dup:${RID_R1})`);
+    // 带 seq 的重复投递仍然先被 seqGuard 拦（两层守卫互不冲突）
+    const withSeq = sessionReducer(once, {
+      type: 'event',
+      sessionId: SID_A,
+      event: ev,
+      seq: 1,
+    });
+    expect(withSeq.messagesBySession[SID_A]).toHaveLength(1);
   });
 
   it('user.choice.recorded 缺 meta.userChoice → 仍 push StoreMessage（fallback 用 parts[0].text）', () => {

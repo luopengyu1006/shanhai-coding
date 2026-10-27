@@ -62,7 +62,7 @@ function buildUserChoiceEvent(seq = 1): AgentEvent {
 }
 
 describe('§E bugfix — IPC 事件订阅唯一性：SessionStore.dispatch 每事件只调 1 次', () => {
-  it('修复前：双订阅（AppPropsBootstrap + StoreProvider 都在 dispatch）→ 2 次 dispatch + 2 张 user_choice 卡', () => {
+  it('修复前：双订阅（AppPropsBootstrap + StoreProvider 都在 dispatch）→ dispatch 仍 2 次，但 reducer 幂等兜底只出 1 张卡', () => {
     const bridge = createStubBridge();
     const store = createSessionStore();
     const dispatchSpy = vi.spyOn(store, 'dispatch');
@@ -88,10 +88,11 @@ describe('§E bugfix — IPC 事件订阅唯一性：SessionStore.dispatch 每�
     bridge.emitEvent(SID, buildUserChoiceEvent());
 
     expect(dispatchSpy).toHaveBeenCalledTimes(2);
-    // 2 次 dispatch → 2 张 user_choice StoreMessage（视觉重复 3 次的根因之一）
+    // §dedupe-fix：双订阅问题本身仍需避免（dispatch 2 次），但 reducer 现在按
+    //   message id 幂等 —— 同一事件重复 dispatch 不会再 push 第二张 user_choice 卡。
     const msgs = store.getState().messagesBySession[SID] ?? [];
     const userChoice = msgs.filter((m: StoreMessage) => m.role === 'user_choice');
-    expect(userChoice).toHaveLength(2);
+    expect(userChoice).toHaveLength(1);
   });
 
   it('修复后：单订阅（AppPropsBootstrap 不再 dispatch，仅 StoreProvider 推 SessionStore）→ 1 次 dispatch + 1 张卡', () => {

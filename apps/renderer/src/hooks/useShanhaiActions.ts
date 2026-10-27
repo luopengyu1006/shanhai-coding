@@ -1327,6 +1327,8 @@ const MAX_PAGES = 50; // 50 页 × 200 = 10000 条硬上限，避免无限循环
  *   - 先按 id 去重（同一条事件被重复拉取 / 重放）；
  *   - user 消息：若存在「同文本 + 非历史 id」的乐观消息，则用持久化消息**原位替换**
  *     （保证位置不变、不会产生第二条）；
+ *   - user_choice 消息：若存在「同 runId 的非历史 id」实时卡片，同样原位替换 ——
+ *     兜底新旧版本 id 不一致 / 老数据里 id 派生规则不同的情况，避免「我选了 X」出现两张；
  *   - 其余消息（system / 真正的重复发送）照常追加 —— 用户真的连续发了两条相同
  *     文本时，两条乐观消息会分别被两条持久化消息替换，不会被误合并。
  */
@@ -1338,6 +1340,7 @@ export function mergeHistoryUserMessages(
   const seenIds = new Set(out.map((m) => m.id));
   // 同一次合并里，一条乐观消息只允许被一条历史消息替换（防止文本相同的多条被吸成一条）
   const claimedOptimisticIds = new Set<string>();
+  const isHistId = (m: StoreMessage): boolean => m.id.includes('-hist-');
   for (const msg of incoming) {
     if (seenIds.has(msg.id)) continue;
     let replaced = false;
@@ -1345,9 +1348,26 @@ export function mergeHistoryUserMessages(
       const idx = out.findIndex(
         (m) =>
           m.role === 'user' &&
-          !m.id.includes('-hist-') &&
+          !isHistId(m) &&
           m.text === msg.text &&
           !claimedOptimisticIds.has(m.id),
+      );
+      if (idx >= 0) {
+        const optimistic = out[idx] as StoreMessage;
+        claimedOptimisticIds.add(optimistic.id);
+        out[idx] = msg;
+        replaced = true;
+      }
+    } else if (msg.role === 'user_choice') {
+      const incomingRunId = msg.meta?.userChoice?.runId;
+      const idx = out.findIndex(
+        (m) =>
+          m.role === 'user_choice' &&
+          !isHistId(m) &&
+          !claimedOptimisticIds.has(m.id) &&
+          (incomingRunId !== undefined && incomingRunId.length > 0
+            ? m.meta?.userChoice?.runId === incomingRunId
+            : m.text === msg.text),
       );
       if (idx >= 0) {
         const optimistic = out[idx] as StoreMessage;
@@ -1481,11 +1501,19 @@ async function loadOnePage(
         //   （不是 LLM 看到的 role），而是塞进 messagesBySession 走 StoreMessage 路径，
         //   meta.userChoice 装结构化问答数据 —— ChatMessage 渲染时识别 role === 'user_choice'
         //   并用 UserChoiceBubble 渲染。
+        //
+        // §dedupe-fix：id 用 payload 里的 message.id（与 live 事件 user.choice.recorded
+        //   共享同一个 id）—— 实时卡片 + catch-up 回放落到同一条 StoreMessage 上，
+        //   不再出现「我选了 X」两张。缺 message.id 时才退回 seq 派生 id。
         const text = extractMessageText(ev);
         const ucMeta = extractUserChoiceMeta(ev);
+        const ucMessageId = extractMessageId(ev);
         if (ucMeta) {
           userMessages.push({
-            id: `user_choice-hist-${ev.seq}-${sid}`,
+            id:
+              ucMessageId !== null
+                ? `user_choice-${ucMessageId}`
+                : `user_choice-hist-${ev.seq}-${sid}`,
             role: 'user_choice',
             text,
             timestamp: ev.at,
@@ -1595,6 +1623,15 @@ function extractMessageText(ev: HistoryEventLite): string {
   return (p?.message?.parts ?? [])
     .map((part) => (typeof part.text === 'string' ? part.text : ''))
     .join('');
+}
+
+/** §dedupe-fix：从历史 message.appended 抽取 message.id —— user_choice 的稳定去重键
+ *   （与 live 事件 user.choice.recorded 的 message.id 是同一个值）。 */
+function extractMessageId(ev: HistoryEventLite): string | null {
+  if (ev.type !== 'message.appended') return null;
+  const p = ev.payload as { message?: { id?: unknown } } | null;
+  const id = p?.message?.id;
+  return typeof id === 'string' && id.length > 0 ? id : null;
 }
 
 /** §M4-18-a：从历史 message.parts 还原图片附件（文本附件已内联进 text）。 */

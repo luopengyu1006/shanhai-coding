@@ -62,6 +62,66 @@ function historyRunStarted(seq: number, runId: string): HistoryEventLite {
   };
 }
 
+/** §human-input：user_choice 的 message.appended（appendUserChoice 落库形态） */
+function historyUserChoice(
+  seq: number,
+  messageId: string,
+  runId: string,
+  text: string,
+): HistoryEventLite {
+  return {
+    seq,
+    type: 'message.appended',
+    runId,
+    at: AT,
+    payload: {
+      runId,
+      message: {
+        id: messageId,
+        role: 'user_choice',
+        parts: [{ type: 'text', text }],
+        meta: {
+          userChoice: {
+            questions: [
+              {
+                question: 'Which logger?',
+                header: 'Logger',
+                multiSelect: false,
+                options: [{ label: 'pino', description: 'fast' }],
+              },
+            ],
+            answers: [
+              {
+                questionIndex: 0,
+                header: 'Logger',
+                question: 'Which logger?',
+                selectedLabels: [text],
+              },
+            ],
+            runId,
+          },
+        },
+      },
+    },
+  };
+}
+
+function makeUserChoice(id: string, text: string, runId: string): StoreMessage {
+  return {
+    id,
+    role: 'user_choice',
+    text,
+    timestamp: AT,
+    meta: {
+      userChoice: {
+        questions: [],
+        answers: [],
+        runId,
+      },
+    },
+  };
+}
+
 interface Harness {
   store: SessionStore;
   dispatched: SessionAction[];
@@ -171,6 +231,23 @@ describe('mergeHistoryUserMessages — 幂等合并', () => {
     const merged = mergeHistoryUserMessages(existing, incoming);
     expect(merged).toHaveLength(2);
   });
+
+  // §dedupe-fix：老数据 / 旧版本下 live 卡与落库 message 的 id 派生规则不同，
+  //   此时按 meta.userChoice.runId 原位替换，避免「我选了 X」出现两张。
+  it('user_choice：id 不同但 runId 相同 → 原位替换，不产生第二张', () => {
+    const existing = [makeUserChoice('user_choice-live-m-uc-1', 'pino', 'r-ask')];
+    const incoming = [makeUserChoice(`user_choice-hist-43-${SID}`, 'pino', 'r-ask')];
+    const merged = mergeHistoryUserMessages(existing, incoming);
+    expect(merged).toHaveLength(1);
+    expect(merged[0]?.id).toBe(`user_choice-hist-43-${SID}`);
+  });
+
+  it('user_choice：不同 runId（两轮问答）即使答案文本相同也保留两张', () => {
+    const existing = [makeUserChoice('user_choice-m-1', 'pino', 'r-ask-1')];
+    const incoming = [makeUserChoice('user_choice-m-2', 'pino', 'r-ask-2')];
+    const merged = mergeHistoryUserMessages(existing, incoming);
+    expect(merged).toHaveLength(2);
+  });
 });
 
 describe('onSelectSession 增量 catch-up — 回归', () => {
@@ -206,6 +283,38 @@ describe('onSelectSession 增量 catch-up — 回归', () => {
     expect(messages.filter((m) => m.text === '第一条消息')).toHaveLength(1);
     // lastSeq 推进到本页末尾
     expect(store.getState().lastSeqBySession[SID]).toBe(7);
+  });
+
+  // §dedupe-fix：答完 ask_user 后立刻切回会话（resume run 的首个带 seq 事件还没到）
+  //   时，catch-up 会回放刚刚落库的 user_choice message —— 与实时卡同 id，只保留一张。
+  it('user_choice：实时卡 + catch-up 回放同 message.id → 只保留 1 张', async () => {
+    const store = createSessionStore();
+    store.dispatch({
+      type: 'seed',
+      messagesBySession: {
+        [SID]: [makeUserChoice('user_choice-m-uc-1', 'pino', 'r-ask')],
+      },
+    });
+    store.dispatch({ type: 'setLastSeq', sessionId: SID, lastSeq: 42 });
+
+    const harness = setup(
+      store,
+      [historyUserChoice(43, 'm-uc-1', 'r-ask', 'pino'), historyRunStarted(44, 'r-resume')],
+      44,
+    );
+
+    await act(async () => {
+      harness.onSelectSession(SID);
+      await flushMicrotasks();
+    });
+
+    const cards = (store.getState().messagesBySession[SID] ?? []).filter(
+      (m) => m.role === 'user_choice',
+    );
+    expect(cards).toHaveLength(1);
+    expect(cards[0]?.id).toBe('user_choice-m-uc-1');
+    // lastSeq 推过 user_choice 的 seq → 下次 catch-up 不会再回放它
+    expect(store.getState().lastSeqBySession[SID]).toBe(44);
   });
 
   it('回放事件携带 seq，已见过的边界事件被 reducer seq 守卫拒绝', async () => {
