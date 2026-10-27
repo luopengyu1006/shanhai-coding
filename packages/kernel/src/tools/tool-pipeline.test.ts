@@ -259,6 +259,72 @@ describe('ToolPipeline', () => {
     expect(asked).toBe(false);
   });
 
+  it('P1.5：forcePermissionPrompt=true 时 notice 也走人工决策', async () => {
+    let asked = false;
+    const p = new ToolPipeline({
+      authorize: {
+        async authorize() {
+          return {
+            allowed: 'ask',
+            request: {
+              tool: 'write_file',
+              toolName: 'write_file',
+              tier: 'write',
+              args: {},
+            },
+            promptLevel: 'notice' as const,
+          };
+        },
+      },
+      snapshot: makeNoopSnapshot(),
+      forcePermissionPrompt: true,
+      async requestPermissionDecision() {
+        asked = true;
+        return { effect: 'allow', scope: 'once', remembered: false };
+      },
+    });
+    const ac = new AbortController();
+    const r = await p.run({
+      tool: buildTool('write_file', 'write', async () => ({ ok: true as const, value: 'x' })),
+      args: { path: '/tmp/x' },
+      ctx: ctx(ac.signal),
+    });
+    expect(r.status).toBe('ok');
+    expect(asked).toBe(true);
+  });
+
+  it('P1.5：forcePermissionPrompt=true 时 notice 的 deny 生效', async () => {
+    const p = new ToolPipeline({
+      authorize: {
+        async authorize() {
+          return {
+            allowed: 'ask',
+            request: {
+              tool: 'write_file',
+              toolName: 'write_file',
+              tier: 'write',
+              args: {},
+            },
+            promptLevel: 'notice' as const,
+          };
+        },
+      },
+      snapshot: makeNoopSnapshot(),
+      forcePermissionPrompt: true,
+      async requestPermissionDecision() {
+        return { effect: 'deny', scope: 'once', remembered: false, reason: 'denied by user' };
+      },
+    });
+    const ac = new AbortController();
+    const r = await p.run({
+      tool: buildTool('write_file', 'write', async () => ({ ok: true as const, value: 'x' })),
+      args: { path: '/tmp/x' },
+      ctx: ctx(ac.signal),
+    });
+    expect(r.status).toBe('denied');
+    expect(r.error?.code).toBe('E_PERMISSION_DENIED');
+  });
+
   it('步骤 4：promptLevel=modal 仍走人工决策', async () => {
     let asked = false;
     const p = new ToolPipeline({

@@ -72,6 +72,7 @@ import { deriveProjectKeyId } from '@shanhai/contracts/utils/project-key';
 import type { Guard } from '@shanhai/guard';
 import { canonicalizeWorkspaceRoot, WorkspaceBinder, WorkspaceBindingError } from '@shanhai/guard';
 import type { GlobalCostCap, RuntimePool, SessionHistoryService, TaskQueue } from '@shanhai/kernel';
+import { readControlPlaneLease, workspaceBusyMessage } from '@shanhai/kernel';
 // §19 M4-04 / ADR-0062 — MCP 配置持久化（走 plugins 包 mcp-config）+ McpBridge 单例
 import {
   loadMcpConfigAt,
@@ -1340,6 +1341,30 @@ export class IpcRouter {
   }
 
   /**
+   * P2.5：AgentHub 正在该工作区跑托管任务时，拒绝手动发起新一轮 run。
+   *   只读检查，不写入、不阻塞 codeL 自身的多会话并行。
+   */
+  private workspaceBusyResponse(sessionId: SessionId): unknown | null {
+    const sessionRepo = (
+      this.runtime as unknown as {
+        sessionRepo?: { getById?: (id: SessionId) => { workspaceRoot?: string } | null };
+      }
+    ).sessionRepo;
+    const sessionWorkspace = sessionRepo?.getById?.(sessionId)?.workspaceRoot;
+    const workspaceRoot =
+      sessionWorkspace && sessionWorkspace.length > 0
+        ? sessionWorkspace
+        : this.getActiveWorkspace?.();
+    if (!workspaceRoot) return null;
+    const lease = readControlPlaneLease(workspaceRoot);
+    if (!lease.active || lease.lease === null) return null;
+    return {
+      ok: false,
+      error: makeError('E_WORKSPACE_BUSY', workspaceBusyMessage(lease.lease), true),
+    };
+  }
+
+  /**
    * 真正起一轮 run：落 user message → beginTurn → orchestrator.start。
    *   调用前必须保证该会话没有 active run（handleSessionSend / drainNextPending 已保证）。
    */
@@ -1350,6 +1375,8 @@ export class IpcRouter {
     dispatchedPendingId?: string,
     images: readonly IncomingImageAttachment[] = [],
   ): Promise<unknown> {
+    const busy = this.workspaceBusyResponse(sessionId);
+    if (busy !== null) return busy;
     try {
       this.pool?.acquire(sessionId);
     } catch (e) {

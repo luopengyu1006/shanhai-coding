@@ -42,11 +42,13 @@ import {
   type MissionPlan,
   type PhaseGateStatus,
   parseSpecLockJson,
+  readControlPlaneLease,
   resolvePhaseGateCommands,
   type SpecTask,
   scanAddedLines,
   selectRunnableTask,
   summarizeViolations,
+  workspaceBusyMessage,
 } from '@shanhai/kernel';
 import { OpenAiCompatibleProvider } from '@shanhai/providers';
 import { loadConfig, mergeEnvOverrides, resolveEffectiveProfile } from './config.ts';
@@ -1872,6 +1874,12 @@ async function runAgentWithRuntime(
   const chat = async function* (request: LlmRequest): AsyncIterable<LlmStreamChunk> {
     yield* provider.chatStream(request);
   };
+
+  // P2.5：AgentHub 正在该工作区跑托管任务 → 直接拒绝，避免同目录并发写
+  const workspaceLease = readControlPlaneLease(req.workspace);
+  if (workspaceLease.active && workspaceLease.lease !== null) {
+    throw new MissionRunError('E_WORKSPACE_BUSY', workspaceBusyMessage(workspaceLease.lease));
+  }
 
   await mkdir(opts.dataDir, { recursive: true });
   const rt = await bootstrapRuntime({

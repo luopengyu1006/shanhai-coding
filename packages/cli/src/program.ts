@@ -28,11 +28,18 @@ import {
   asProviderId,
   asSessionId,
   type Budget,
+  type HumanInputRequestId,
   type LlmRequest,
   type LlmStreamChunk,
   type ProviderConfig,
 } from '@shanhai/contracts';
-import { bootstrapRuntime, deriveProjectKeyId, type RuntimeHandle } from '@shanhai/kernel';
+import {
+  bootstrapRuntime,
+  deriveProjectKeyId,
+  type RuntimeHandle,
+  readControlPlaneLease,
+  workspaceBusyMessage,
+} from '@shanhai/kernel';
 import { formatDescribe, McpBridge, parsePromptTokens } from '@shanhai/plugins';
 import { OpenAiCompatibleProvider } from '@shanhai/providers';
 import { closeDb, openDb, SessionRepository } from '@shanhai/storage';
@@ -74,6 +81,7 @@ import {
   readMissionStatus,
   runMissionTask,
 } from './mission-run.ts';
+import { createStdioPermissionBroker } from './permission-control.ts';
 import { MISSION_PROTOCOL_VERSION, MISSION_RESULT_SCHEMA_VERSION, VERSION } from './version.ts';
 
 // §19 M5-04：onCheckpointRestore 钩子的项目键（CLI 旧固定 'default'，
@@ -117,8 +125,11 @@ async function executeRun(input: {
   // P0-1 / ADR-0032：headless YOLO（§11.2 + §19 M5-15）
   yolo: boolean;
   understoodRisks: string[];
+  // Supervisor-driven permission channel (AgentHub P1)
+  permissionControl: boolean;
 }): Promise<number> {
-  const { prompt, workspace, format, resume, budgetUsd, yolo, understoodRisks } = input;
+  const { prompt, workspace, format, resume, budgetUsd, yolo, understoodRisks, permissionControl } =
+    input;
   // 路径归一化（bug-3）：--data-dir 在 PowerShell 下可能残留双反斜杠
   const dataDir = normalizeDataDir(input.dataDir);
 
@@ -128,6 +139,19 @@ async function executeRun(input: {
 
   // 经过 validateRunArgs 后 prompt 必非 null；显式断言让 TS 收窄
   const safePrompt = prompt as string;
+
+  // P2.5：AgentHub 正在该工作区跑托管任务 → 直接拒绝，避免同目录并发写
+  const workspaceLease = readControlPlaneLease(workspace);
+  if (workspaceLease.active && workspaceLease.lease !== null) {
+    return emitError(
+      {
+        code: 'E_WORKSPACE_BUSY',
+        message: workspaceBusyMessage(workspaceLease.lease),
+        hint: '在 AgentHub「托管运行」中等待或中止该任务后再试',
+      },
+      EXIT.TASK_FAILED,
+    );
+  }
 
   // 2. 确保 dataDir 存在
   await mkdir(dataDir, { recursive: true });
@@ -154,6 +178,9 @@ async function executeRun(input: {
   const printEvent = (kind: string, data: unknown): void => {
     collector.record(kind, data);
   };
+  const permissionBroker = permissionControl
+    ? createStdioPermissionBroker({ emit: printEvent })
+    : null;
 
   // 装配 runtime
   const startMs = Date.now();
@@ -170,6 +197,13 @@ async function executeRun(input: {
             enabled: true,
             understoodRisks,
           },
+        }
+      : {}),
+    ...(permissionBroker
+      ? {
+          requestPermissionDecision: (detail, ctx) => permissionBroker.request(detail, ctx),
+          // P1.5：控制面全量审批 —— notice 级写入/执行也交给 AgentHub 决策
+          forcePermissionPrompt: true,
         }
       : {}),
     // M5-19（§19 §16.2）：USD cap 注入（null = 不限制，由 GlobalCostCap 与 §16.2 守门）
@@ -193,8 +227,16 @@ async function executeRun(input: {
   //   （RuntimePool.subscribe 真接 orchestrator.subscribe；L5.4b utilityProcess
   //   真进程化时由 MultiInstancePool 自动按 subPool 转发）
   const toolNameByCallId = new Map<string, string>();
+  // §human-input bridge：``question.asked`` 后 CLI 进入 awaiting_user；有 permission
+  //   control 通道时在这里记录 requestId，run 结束后等 AgentHub 回答案再 resumeHuman。
+  //   用数组而不是 null 变量，避免 TS 对闭包内赋值的控制流收窄误判。
+  const pendingQuestions: string[] = [];
   const unsubscribe = rt.pool.subscribe(sessionId, (ev: AgentEvent) => {
     printEvent(ev.kind, ev);
+    if (ev.kind === 'question.asked') {
+      pendingQuestions.push(ev.requestId);
+      return;
+    }
     if (ev.kind === 'tool.call.started') {
       toolNameByCallId.set(ev.toolCallId, ev.name);
       return;
@@ -213,9 +255,38 @@ async function executeRun(input: {
 
   // 等待完成：SIGINT 通过 currentInFlightAbort 触发 handle.abort()，
   //   orchestrator.runLoop 检测 signal.aborted 后退出循环，handle.done 自然 resolve
-  const outcome = await handle.done;
+  let outcome = await handle.done;
+  // §human-input：ask_user 挂起 → 等控制面回答案 → resumeHuman 续跑（可多轮）
+  while (
+    permissionBroker !== null &&
+    pendingQuestions.length > 0 &&
+    outcome.status === 'awaiting_user'
+  ) {
+    const questionRequestId = pendingQuestions.shift();
+    if (questionRequestId === undefined) break;
+    currentInFlightAbort = null;
+    const answers = await permissionBroker.waitForHumanAnswers(questionRequestId);
+    if (answers === null) break;
+    let next: Awaited<ReturnType<RuntimeHandle['orchestrator']['resumeHuman']>>;
+    try {
+      next = await rt.orchestrator.resumeHuman({
+        sessionId,
+        requestId: questionRequestId as HumanInputRequestId,
+        answers,
+      });
+    } catch {
+      break;
+    }
+    if (next === null) break;
+    const resumed = next;
+    currentInFlightAbort = () => {
+      void resumed.abort();
+    };
+    outcome = await resumed.done;
+  }
   currentInFlightAbort = null;
   unsubscribe();
+  permissionBroker?.close();
   const durationMs = Date.now() - startMs;
 
   // 收尾（shutdown 必须先做，避免日志中残留）
@@ -3025,6 +3096,10 @@ const program: CommandSpec[] = [
         type: 'string',
         description: 'YOLO 风险清单（逗号分隔；默认 ["workspace-writes","process-execute"]）',
       },
+      '--permission-control': {
+        type: 'boolean',
+        description: '把 ask 决策交给 stdin 控制通道（AgentHub 使用）',
+      },
     },
     async run(cmd) {
       const format = cmd.globals.format;
@@ -3032,6 +3107,7 @@ const program: CommandSpec[] = [
       const resume = (cmd.flags['--resume'] as string | undefined) ?? null;
       const budgetUsd = (cmd.flags['--budget-usd'] as string | undefined) ?? null;
       const yolo = cmd.flags['--yolo'] === true;
+      const permissionControl = cmd.flags['--permission-control'] === true;
       const yoloRisksRaw = cmd.flags['--yolo-understood-risks'] as string | undefined;
       const understoodRisks =
         yoloRisksRaw !== undefined && yoloRisksRaw.length > 0
@@ -3052,6 +3128,7 @@ const program: CommandSpec[] = [
         budgetUsd,
         yolo,
         understoodRisks,
+        permissionControl,
       });
     },
   },

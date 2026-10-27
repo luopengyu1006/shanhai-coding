@@ -9,7 +9,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdir } from 'node:fs/promises';
 import type { AgentRunRequest, AgentRunResult } from '@shanhai/cli';
 import { asSessionId, type Budget, type LlmRequest, type LlmStreamChunk } from '@shanhai/contracts';
-import { bootstrapRuntime, deriveProjectKeyId } from '@shanhai/kernel';
+import { assertWorkspaceFree, bootstrapRuntime, deriveProjectKeyId } from '@shanhai/kernel';
 import { selectDesktopProvider } from './llm-bridge.ts';
 
 export interface DesktopMissionRunnerOptions {
@@ -24,6 +24,8 @@ export function createDesktopMissionRunner(
   opts: DesktopMissionRunnerOptions,
 ): (req: AgentRunRequest) => Promise<AgentRunResult> {
   return async (req: AgentRunRequest): Promise<AgentRunResult> => {
+    // P2.5：AgentHub 托管任务占用该工作区时拒绝启动，避免同目录并发写
+    assertWorkspaceFree(req.workspace);
     const { provider, source } = selectDesktopProvider({
       ...(opts.catalogDataDir !== undefined ? { dataDir: opts.catalogDataDir } : {}),
     });

@@ -80,6 +80,12 @@ export interface PipelineOptions {
     ctx: ToolExecutionContext,
   ) => Promise<PermissionDecision>;
   /**
+   * P1.5：控制面（AgentHub）全量审批。
+   *   true 时 promptLevel=notice 也不再本地放行，而是走 requestPermissionDecision，
+   *   保证「工作区内常规写入/执行」同样经过审批网关。
+   */
+  forcePermissionPrompt?: boolean;
+  /**
    * 「本会话 / 项目 / 全局允许」落地为规则（Guard.addRule）。
    *   未注入时这些 scope 仅对本次执行生效（旧行为）。
    *   critical 敏感项（requiresReview）永不调用 —— 一次审核不能永久放大边界。
@@ -245,9 +251,10 @@ export class ToolPipeline {
       //   前提（Guard 已保证）：工作区内 + 无任何敏感 findings + 无删除意图。
       //   因此这类操作全部落在工作区内，且下方 capturePreSnapshot 会在执行前
       //   建立可回退点（shadow git / 文件备份），失败即 fail-closed 拒绝执行。
-      //   也就是说：弱提醒 = 「可回滚的常规写入」，风险由回退点兜底，
-      //   不必为它反复打断用户。强提醒（modal）仍走 requestPermissionDecision。
-      if (authResult.promptLevel === 'notice') {
+      // 弱提醒 = 「可回滚的常规写入」，风险由回退点兜底，默认不必为它反复打断用户。
+      //   强提醒（modal）仍走 requestPermissionDecision。
+      //   P1.5：控制面驱动时（forcePermissionPrompt）notice 也升级为人工决策。
+      if (authResult.promptLevel === 'notice' && this.opts.forcePermissionPrompt !== true) {
         return null;
       }
       if (!this.opts.requestPermissionDecision) {

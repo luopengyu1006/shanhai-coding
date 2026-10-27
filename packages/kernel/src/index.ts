@@ -25,6 +25,8 @@ export * from './prompt/prompt-builder.ts';
 // §19 M5-08 / ADR-0042 Step 1：RuntimePool（多 session 并行）同放 kernel；
 //   desktop / CLI 双方消费同一接口，Step 2 接入 utilityProcess 时接口不变。
 export * from './runtime/bootstrap-runtime.ts';
+// P2.5：AgentHub 控制面租约（只读）—— 避免手动任务与托管任务抢同一工作区
+export * from './runtime/control-plane-lease.ts';
 export * from './runtime/runtime-pool.ts';
 // §19 M5-09 / ADR-0046 — 会话历史管理（搜索 / 标签 / 归档 / 导出）
 export * from './services/session-history.ts';

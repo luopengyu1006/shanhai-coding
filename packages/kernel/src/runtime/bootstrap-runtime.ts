@@ -374,6 +374,12 @@ export interface RuntimeBootstrapOptions {
     detail: import('@shanhai/contracts').PermissionDetail,
     ctx: import('@shanhai/contracts').ToolExecutionContext,
   ) => Promise<import('@shanhai/contracts').PermissionDecision>;
+  /**
+   * P1.5：控制面（AgentHub）全量审批。
+   *   true 时 promptLevel=notice 也不在本地放行，而是走 requestPermissionDecision，
+   *   让工作区内的常规写入/执行同样经过审批网关。默认 false（交互式 UI 不被打断）。
+   */
+  forcePermissionPrompt?: boolean;
   // M3-02：测试旁路开关。当为 true 时 bootstrapRuntime 用 MockLocalEmbeddingAdapter
   //   替代 OnnxLocalEmbeddingAdapter（避免测试环境必须下载真实 ONNX 模型）。
   //   生产代码路径不应设置此标志（QQ-0006/ADR-0018：禁止静默占位）。
@@ -668,6 +674,7 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
     artifactStore,
     opts.requestPermissionDecision,
     turnCheckpoints.barrier,
+    opts.forcePermissionPrompt ?? false,
   );
 
   // §19 M5-17 / ADR-0051：tracer 缺省自建 TracerImpl（进程内）；通过 onSpanEnd sink
@@ -1908,6 +1915,7 @@ function buildHeadlessToolPipeline(
     ctx: import('@shanhai/contracts').ToolExecutionContext,
   ) => Promise<PermissionDecision>,
   preWriteBarrier?: import('../tools/tool-pipeline.ts').PreWriteSnapshotBarrier,
+  forcePermissionPrompt = false,
 ): ToolPipeline {
   const authorize: AuthorizeAdapter = {
     async authorize(req): Promise<
@@ -1933,8 +1941,11 @@ function buildHeadlessToolPipeline(
       //   强提醒（modal）才要求人工决策。
       const promptLevel = outcome.promptLevel ?? 'modal';
       if (promptLevel === 'notice') {
+        // P1.5：控制面全量审批时，notice 也要交给上层决策，不再本地静默放行
         process.stderr.write(
-          `[permission:notice] tool=${outcome.request.toolName} tier=${outcome.request.tier} (可回滚的常规操作，不打断)\n`,
+          forcePermissionPrompt
+            ? `[permission:escalated] tool=${outcome.request.toolName} tier=${outcome.request.tier} (控制面全量审批)\n`
+            : `[permission:notice] tool=${outcome.request.toolName} tier=${outcome.request.tier} (可回滚的常规操作，不打断)\n`,
         );
         return { allowed: 'ask', request: outcome.request, promptLevel: 'notice' };
       }
@@ -1969,6 +1980,7 @@ function buildHeadlessToolPipeline(
       detail: PermissionDetail,
       ctx: import('@shanhai/contracts').ToolExecutionContext,
     ) => Promise<PermissionDecision>;
+    forcePermissionPrompt?: boolean;
     rememberPermission?: (
       detail: PermissionDetail,
       decision: PermissionDecision,
@@ -2010,6 +2022,7 @@ function buildHeadlessToolPipeline(
       };
     },
     ...(preWriteBarrier ? { preWriteBarrier } : {}),
+    ...(forcePermissionPrompt ? { forcePermissionPrompt: true } : {}),
   };
   // 「本会话 / 项目 / 全局允许」→ 落成 Guard 规则；critical 由 pipeline 侧拦截
   opts.rememberPermission = async (detail, decision) => {
