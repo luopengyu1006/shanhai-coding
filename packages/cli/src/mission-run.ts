@@ -1906,6 +1906,13 @@ async function runAgentWithRuntime(
       budget,
       title: `mission ${req.task.id}`,
     });
+    // §P2.6：mission 运行期同样持有 session_lock —— 进程被超时杀掉后，桌面端能凭
+    //   「锁 owner 已死亡 + 只有 run.started」把该 run 收尾为 interrupted。
+    try {
+      rt.pool.acquire(sessionId);
+    } catch {
+      // 锁被占：沿用旧行为，不阻塞 mission 执行
+    }
     const handle = await rt.orchestrator.start({
       sessionId,
       trigger: 'user',

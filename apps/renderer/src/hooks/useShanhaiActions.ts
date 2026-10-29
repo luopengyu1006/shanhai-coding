@@ -698,7 +698,20 @@ export function useShanhaiActions(
     void api
       .invoke('shanhai.session.interrupt', { sessionId: sid, runId: targetRunId }, cryptoRandomId())
       .then((res) => {
-        if (res.ok) return;
+        if (res.ok) {
+          // §P2.6 §orphan-run：run 由外部进程（AgentHub 托管 worker）拉起且进程已退出时，
+          //   主进程会补一条 run.completed(interrupted) 并回 recovered=true。
+          //   不给反馈的话用户会以为「点了停止什么都没发生」。
+          const recovered =
+            (res as { result?: { recovered?: boolean } }).result?.recovered === true;
+          if (recovered) {
+            appendMessage(
+              sid,
+              makeMessage('system', '该运行已结束（执行进程已退出，未留下最终结果）。'),
+            );
+          }
+          return;
+        }
         const code = (res as { error?: { code?: string } }).error?.code;
         // run 已经自然结束（读完状态到 abort 之间的窗口）→ 不打扰用户
         if (code === 'E_NOT_FOUND') return;

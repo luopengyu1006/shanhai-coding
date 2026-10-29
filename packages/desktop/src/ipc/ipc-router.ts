@@ -67,7 +67,12 @@ import type {
   UsageByModelResult,
   UsageByRoleResult,
 } from '@shanhai/contracts';
-import { IPC_ROUTER_SKIPLIST, IPC_WHITELIST, tallyTodoProgress } from '@shanhai/contracts';
+import {
+  EMPTY_RUN_USAGE,
+  IPC_ROUTER_SKIPLIST,
+  IPC_WHITELIST,
+  tallyTodoProgress,
+} from '@shanhai/contracts';
 import { deriveProjectKeyId } from '@shanhai/contracts/utils/project-key';
 import type { Guard } from '@shanhai/guard';
 import { canonicalizeWorkspaceRoot, WorkspaceBinder, WorkspaceBindingError } from '@shanhai/guard';
@@ -1650,6 +1655,31 @@ export class IpcRouter {
     //   用途 2：用户中途切模型 → confirm → interrupt(reason='switch_model') → setActive → send
     const ok = this.runtime.orchestrator.abortRun(runId as RunId, 'user_request');
     if (!ok) {
+      // §P2.6 §orphan-run：外部进程（AgentHub 托管 worker / 另一个 CLI）拉起、进程已被杀时，
+      //   DB 里只剩 run.started；本进程没有这条 run，旧实现直接 E_NOT_FOUND，renderer 静默
+      //   忽略 → 用户看到的就是「点了停止没反应、会话永远执行中」。
+      const orphan = this.closeOrphanRuns(sessionId, runId as RunId);
+      if (orphan.closed > 0) {
+        return {
+          ok: true,
+          result: {
+            sessionId,
+            runId: runId as RunId,
+            state: this.runtime.orchestrator.getState(sessionId),
+            recovered: true,
+          },
+        };
+      }
+      if (orphan.externalAlive) {
+        return {
+          ok: false,
+          error: makeError(
+            'E_RUN_EXTERNAL',
+            '该会话正由外部进程执行（AgentHub 托管运行 / 另一个 CLI），请到对应控制面中止',
+            true,
+          ),
+        };
+      }
       return {
         ok: false,
         error: makeError(
@@ -1661,6 +1691,96 @@ export class IpcRouter {
     }
     const state = this.runtime.orchestrator.getState(sessionId);
     return { ok: true, result: { sessionId, runId: runId as RunId, state } };
+  }
+
+  /**
+   * §P2.6 §orphan-run — 收尾「执行进程已经消失」的僵尸 run。
+   *
+   * 场景：AgentHub 托管运行（`shanhai run --permission-control`）或另一个 CLI 进程在
+   *   同一个 dataDir 里建会话写事件；进程被超时 taskkill / daemon 重启杀掉时，来不及补
+   *   run.completed。renderer 的 event fold 只看 run.started → 该 run 永远停在 running，
+   *   侧栏常驻「正在生成」、停止按钮点了只拿到 E_NOT_FOUND。
+   *
+   * 判定（必须同时满足才收尾）：
+   *   1) 本进程没有该会话的 active run（否则就是真在跑）；
+   *   2) 会话锁没有被「别的存活进程」持有（CLI 运行期现在会持有 session_lock）；
+   *   3) 该 run 只有 run.started，没有 run.completed / run.interrupted。
+   *
+   * 收尾动作：补一条 run.completed(status='interrupted', 零 usage) + 清理该 run 残留的
+   *   挂起提问；事件同时 route 给已订阅的 renderer，UI 立刻收敛。
+   *
+   * @param onlyRunId 只处理指定 run（interrupt 路径）；缺省处理该会话全部僵尸 run。
+   */
+  private closeOrphanRuns(
+    sessionId: SessionId,
+    onlyRunId?: RunId,
+  ): { closed: number; externalAlive: boolean } {
+    const rt = this.runtime as Partial<import('../runtime/runtime-bootstrap.ts').RuntimeHandle>;
+    const store = rt.eventStore;
+    const locks = rt.sessionLockRepo;
+    const orchestrator = rt.orchestrator;
+    if (!store || !locks || !orchestrator) return { closed: 0, externalAlive: false };
+    try {
+      if (orchestrator.getActiveRunId(sessionId) !== null) {
+        return { closed: 0, externalAlive: false };
+      }
+      const holder = locks.getHolder(sessionId);
+      if (holder !== null && holder.ownerPid !== process.pid && isPidAlive(holder.ownerPid)) {
+        return { closed: 0, externalAlive: true };
+      }
+      const events = store.readEventsForSession(sessionId, { limit: 5000 });
+      const started = new Set<string>();
+      const finished = new Set<string>();
+      for (const ev of events) {
+        const runId = ev.runId;
+        if (typeof runId !== 'string' || runId.length === 0) continue;
+        if (ev.type === 'run.started') started.add(runId);
+        else if (ev.type === 'run.completed' || ev.type === 'run.interrupted') finished.add(runId);
+      }
+      let closed = 0;
+      for (const runId of started) {
+        if (finished.has(runId)) continue;
+        if (onlyRunId !== undefined && runId !== onlyRunId) continue;
+        const at = new Date().toISOString() as IsoTimestamp;
+        store.append(sessionId, {
+          type: 'run.completed',
+          runId: runId as RunId,
+          status: 'interrupted',
+          usage: EMPTY_RUN_USAGE,
+          at,
+        });
+        closed += 1;
+        this.route({
+          sessionId,
+          event: {
+            kind: 'run.completed',
+            runId: runId as RunId,
+            status: 'interrupted',
+            usage: EMPTY_RUN_USAGE,
+            at,
+          },
+        });
+        this.dropPendingHumanInputs(sessionId, runId as RunId);
+      }
+      return { closed, externalAlive: false };
+    } catch {
+      // §0.1 硬规则 10：收尾失败不阻塞 IPC 主流程
+      return { closed: 0, externalAlive: false };
+    }
+  }
+
+  /** 僵尸 run 收尾时清掉它残留的挂起提问（外进程被杀后 human_input_pending 会留下孤儿行）。 */
+  private dropPendingHumanInputs(sessionId: SessionId, runId: RunId): void {
+    const repo = (this.runtime as Partial<import('../runtime/runtime-bootstrap.ts').RuntimeHandle>)
+      .humanInputRepo;
+    if (!repo) return;
+    try {
+      for (const row of repo.list({ sessionId })) {
+        if (row.runId === runId) repo.delete(row.requestId);
+      }
+    } catch {
+      // §0.1 硬规则 10
+    }
   }
 
   private handleSessionSubscribe(sessionId: SessionId | undefined): unknown {
@@ -2513,6 +2633,9 @@ export class IpcRouter {
     if (typeof p.limit === 'number' && p.limit > 0) opts.limit = p.limit;
     if (typeof p.fromSeq === 'number' && p.fromSeq >= 0) opts.fromSeq = p.fromSeq;
     try {
+      // §P2.6 §orphan-run：外部进程（AgentHub 托管 worker）被杀后只剩 run.started，
+      //   先补终态再回放，否则侧栏/聊天头会一直显示「执行中」且停止按钮无效。
+      this.closeOrphanRuns(p.sessionId as SessionId);
       const r = this.history.loadSessionWithMeta(p.sessionId as SessionId, opts);
       return {
         ok: true,
@@ -3900,6 +4023,17 @@ function notFoundSessionError(channel: string): unknown {
     ok: false,
     error: makeError('E_BAD_REQUEST', `${channel}: sessionId required`, false),
   };
+}
+
+/** pid 存活判定（EPERM = 存在但无权发信号）；§P2.6 僵尸 run 收尾用。 */
+function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'EPERM';
+  }
 }
 
 /**

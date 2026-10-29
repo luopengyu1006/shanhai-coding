@@ -1,5 +1,5 @@
-import type { AgentEvent, RendererEvent, SessionId } from '@shanhai/contracts';
-import { asSessionId } from '@shanhai/contracts';
+﻿import type { AgentEvent, RendererEvent, SessionId } from '@shanhai/contracts';
+import { asSessionId, EMPTY_RUN_USAGE } from '@shanhai/contracts';
 import { describe, expect, it, vi } from 'vitest';
 import type { RuntimeHandle } from './../runtime/runtime-bootstrap.ts';
 import { IpcRouter, isStateChangeEvent, truncateForTitle } from './ipc-router.ts';
@@ -31,9 +31,11 @@ import type {
 } from '@shanhai/storage';
 import {
   closeDb,
+  EventStore,
   openDb,
   runMigrations,
   SessionLockRepository,
+  SessionRepository,
   TaskRunRepository,
   TaskScheduleRepository,
 } from '@shanhai/storage';
@@ -3116,3 +3118,164 @@ describe('IpcRouter.handleEnvelope — shanhai.session.title.generate（§C+.7�
 });
 
 void asSessionId;
+
+// ───────────────────── §P2.6 僵尸 run 收尾（外部托管进程被杀） ─────────────────────
+
+function makeOrphanRouter(
+  opts: { dangling?: readonly string[]; finished?: readonly string[]; lockPid?: number } = {},
+) {
+  const db = openDb({ readonly: false, filePath: ':memory:' });
+  runMigrations(db);
+  const sid = 'sess_orphan_000000000000000000000000' as never;
+  const sessionRepo = new SessionRepository(db);
+  sessionRepo.create({
+    id: sid,
+    workspaceRoot: 'D:/ws',
+    projectKey: 'pk' as never,
+    profileId: 'cli-default',
+    budget: {
+      maxTokensPerRun: null,
+      maxCostUsdPerRun: null,
+      maxTokensPerSession: null,
+      maxCostUsdPerSession: null,
+      maxToolCallsPerRun: null,
+      maxWallClockMsPerRun: null,
+      onExceed: 'pause',
+    },
+    title: 'orphan',
+  });
+  const eventStore = new EventStore(db);
+  const at = new Date().toISOString();
+  for (const runId of opts.dangling ?? []) {
+    eventStore.append(sid, {
+      type: 'run.started',
+      runId,
+      sessionId: sid,
+      trigger: 'user',
+      at,
+    } as never);
+  }
+  for (const runId of opts.finished ?? []) {
+    eventStore.append(sid, {
+      type: 'run.started',
+      runId,
+      sessionId: sid,
+      trigger: 'user',
+      at,
+    } as never);
+    eventStore.append(sid, {
+      type: 'run.completed',
+      runId,
+      status: 'completed',
+      usage: EMPTY_RUN_USAGE,
+      at,
+    } as never);
+  }
+  const lockRepo = new SessionLockRepository(db);
+  if (opts.lockPid !== undefined) lockRepo.acquire(sid, opts.lockPid);
+
+  const runtime = {
+    eventStore,
+    sessionLockRepo: lockRepo,
+    humanInputRepo: undefined,
+    orchestrator: {
+      abortRun: vi.fn(() => false),
+      getActiveRunId: vi.fn(() => null),
+      getState: vi.fn(() => 'await_input' as const),
+      subscribe: vi.fn(() => () => undefined),
+    },
+  } as unknown as RuntimeHandle;
+  const pool = new RuntimePool({
+    sessionLockRepo: lockRepo,
+    ownerPid: process.pid,
+    poolMax: 4,
+    setHeartbeatTimer: () => () => undefined,
+  });
+  const sent: Array<{ channel: string; event: RendererEvent; sessionId: string }> = [];
+  const sink = {
+    isConsumerHealthy: () => true,
+    pendingDeltaCount: () => 0,
+    send: (env: { channel: string; event: RendererEvent; sessionId: string }) => {
+      sent.push(env);
+    },
+  };
+  const router = new IpcRouter({ runtime, pool, sink });
+  return {
+    sid,
+    eventStore,
+    lockRepo,
+    router,
+    sent,
+    cleanup: () => {
+      void router.dispose();
+      void pool.shutdown();
+      closeDb(db);
+    },
+  };
+}
+
+describe('IpcRouter — §P2.6 僵尸 run 收尾', () => {
+  it('interrupt：本进程没有该 run + 只有 run.started → 补 run.completed(interrupted) 并回 recovered', async () => {
+    const ctx = makeOrphanRouter({ dangling: ['run-orphan-1'] });
+    try {
+      const r = (await ctx.router.handle('shanhai.session.interrupt', {
+        params: { sessionId: ctx.sid, runId: 'run-orphan-1' },
+      } as never)) as {
+        ok: boolean;
+        result?: { recovered?: boolean };
+      };
+      expect(r.ok).toBe(true);
+      expect(r.result?.recovered).toBe(true);
+      const events = ctx.eventStore.readEventsForSession(ctx.sid, { limit: 100 });
+      const terminal = events.filter((e) => e.type === 'run.completed');
+      expect(terminal).toHaveLength(1);
+      expect((terminal[0]?.payload as { status?: string } | undefined)?.status).toBe('interrupted');
+
+      // 同时 route 给 renderer，UI 立即收敛（不必等下次 history.load）
+      expect(ctx.sent.some((s) => s.event.kind === 'run.completed')).toBe(true);
+    } finally {
+      ctx.cleanup();
+    }
+  });
+
+  it('interrupt：会话锁属于本进程（桌面端已打开该会话）也能收尾', async () => {
+    const ctx = makeOrphanRouter({ dangling: ['run-orphan-2'], lockPid: process.pid });
+    try {
+      const r = (await ctx.router.handle('shanhai.session.interrupt', {
+        params: { sessionId: ctx.sid, runId: 'run-orphan-2' },
+      } as never)) as { ok: boolean; result?: { recovered?: boolean } };
+      expect(r.ok).toBe(true);
+      expect(r.result?.recovered).toBe(true);
+    } finally {
+      ctx.cleanup();
+    }
+  });
+
+  it('interrupt：锁持有进程已死亡 → 视为僵尸并收尾', async () => {
+    const ctx = makeOrphanRouter({ dangling: ['run-orphan-3'], lockPid: 999_999_999 });
+    try {
+      const r = (await ctx.router.handle('shanhai.session.interrupt', {
+        params: { sessionId: ctx.sid, runId: 'run-orphan-3' },
+      } as never)) as { ok: boolean; result?: { recovered?: boolean } };
+      expect(r.ok).toBe(true);
+      expect(r.result?.recovered).toBe(true);
+    } finally {
+      ctx.cleanup();
+    }
+  });
+
+  it('interrupt：已完成的 run → 仍返 E_NOT_FOUND（不重复补终态）', async () => {
+    const ctx = makeOrphanRouter({ finished: ['run-done-1'] });
+    try {
+      const r = (await ctx.router.handle('shanhai.session.interrupt', {
+        params: { sessionId: ctx.sid, runId: 'run-done-1' },
+      } as never)) as { ok: boolean; error?: { code?: string } };
+      expect(r.ok).toBe(false);
+      expect(r.error?.code).toBe('E_NOT_FOUND');
+      const events = ctx.eventStore.readEventsForSession(ctx.sid, { limit: 100 });
+      expect(events.filter((e) => e.type === 'run.completed')).toHaveLength(1);
+    } finally {
+      ctx.cleanup();
+    }
+  });
+});

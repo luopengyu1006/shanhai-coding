@@ -220,6 +220,16 @@ async function executeRun(input: {
 
   const sessionId = createSession(rt, safePrompt, workspace);
 
+  // §P2.6：headless 运行也持有 session_lock —— 让同 dataDir 的其他进程（codeL 桌面端）
+  //   能区分「外部进程仍在跑」和「进程被超时/重启杀掉、run 永远停在 running 的僵尸会话」。
+  //   锁在 rt.shutdown()（pool.shutdown）时释放；被硬杀时残留行 + owner pid 已死亡，
+  //   桌面端据此把 run 收尾为 interrupted（见 ipc-router closeOrphanRuns）。
+  try {
+    rt.pool.acquire(sessionId);
+  } catch {
+    // 锁被别的进程持有（例如同会话正由桌面端驱动）：沿用旧行为，不阻塞 headless 运行
+  }
+
   // 订阅事件（在 start 之前订阅，确保 run_start 等事件不丢）
   // §19 M5-04：CLI 层 wiring — 监听 tool.call.started/completed 配对识别 checkpoint_restore，
   //   executed=true → 调 rt.onCheckpointRestore 清理索引
