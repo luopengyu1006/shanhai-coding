@@ -171,6 +171,14 @@ describe('Orchestrator §Bug5 §timeout-cleanup handleAskUserTimeout', () => {
     expect(internal.runCtxs.has(runId)).toBe(false);
     expect(internal.aborts.has(runId)).toBe(false);
     expect(internal.pendingHumanInputs.has(runId)).toBe(false);
+
+    // §Bug6 §persist-awaiting：timeout 的 run.completed 必须落 EventStore ——
+    //   否则重启 / 历史回放里这个 run 永远 running（DB 只有 run.started）。
+    const persistedTimeout = new EventStore(db)
+      .read(sessionId)
+      .filter((e) => e.type === 'run.completed')
+      .map((e) => (e as { status?: string }).status);
+    expect(persistedTimeout).toContain('timeout');
   });
 
   it('handleAskUserTimeout 时没有 run ctx 时 no-op emit，但 aborts 仍被清', async () => {
@@ -237,5 +245,52 @@ describe('Orchestrator §Bug5 §timeout-cleanup handleAskUserTimeout', () => {
     // orchestrator 不再受 run 上下文残留影响
     const internal = orchestrator as unknown as { runCtxs: Map<unknown, unknown> };
     expect(internal.runCtxs.size).toBe(0);
+
+    // §Bug6 §persist-awaiting：awaiting_user / timeout 两个终态都必须落 EventStore，
+    //   否则桌面端重启后这个 run 永远 running（activeSessionBusy 恒真）。
+    const persistedStatuses = new EventStore(db)
+      .read(sessionId)
+      .filter((e) => e.type === 'run.completed')
+      .map((e) => (e as { status?: string }).status);
+    expect(persistedStatuses).toContain('awaiting_user');
+    expect(persistedStatuses).toContain('timeout');
+  });
+
+  // §Bug6 §suspended-run：挂起（runLoop 已退出、runCtx/abort controller 已被 cleanupRun
+  //   删除，只剩 pendingHumanInputs）时点「中断」必须能收尾 —— 修前 abortRun 只查
+  //   aborts → 返 false → IPC E_NOT_FOUND → UI 永远「执行中」且停不下来。
+  it('挂起状态点中断：abortRun 收尾 interrupted 并落 EventStore', async () => {
+    orchestrator = buildOrchestrator();
+    const runId = asRunId('r-suspended');
+    const internal = orchestrator as unknown as {
+      pendingHumanInputs: Map<typeof runId, unknown>;
+      aborts: Map<typeof runId, AbortController>;
+    };
+    internal.pendingHumanInputs.set(runId, {
+      requestId: asHumanInputRequestId('h-suspended'),
+      toolCallId: 'tc-suspended' as never,
+      llmToolCallId: 'call_suspended',
+      sessionId,
+      runId,
+      messageLogRef: [],
+      questions: [],
+    });
+    expect(internal.aborts.has(runId)).toBe(false);
+
+    const events: AgentEvent[] = [];
+    orchestrator.subscribe(sessionId, (ev) => events.push(ev));
+
+    expect(orchestrator.abortRun(runId, 'user_request')).toBe(true);
+    expect(internal.pendingHumanInputs.has(runId)).toBe(false);
+    const completed = events.find((e) => e.kind === 'run.completed') as
+      | Extract<AgentEvent, { kind: 'run.completed' }>
+      | undefined;
+    expect(completed?.status).toBe('interrupted');
+
+    const persistedInterrupted = new EventStore(db)
+      .read(sessionId)
+      .filter((e) => e.type === 'run.completed')
+      .map((e) => (e as { status?: string }).status);
+    expect(persistedInterrupted).toContain('interrupted');
   });
 });

@@ -12,7 +12,7 @@
 //     · 可由 SHANHAI_RENDERER_PORT 环境变量覆盖（dev.mjs 与 vite.config.ts 同步读）
 //     · 可由 SHANHAI_RENDERER_URL 整体覆盖（最高优先级；含 scheme + host + port）
 
-import { spawn, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -26,6 +26,18 @@ const procs = [];
 function killAll(sig) {
   for (const p of procs) {
     if (!p.killed && p.exitCode == null) {
+      if (process.platform === 'win32' && p.pid) {
+        // Windows 上 shell:true 起的 cmd.exe 杀掉后，真正的 vite node 进程
+        // 会变成孤儿继续占着 5173 —— 用 taskkill /T 连带杀整个进程树。
+        runSafe(() =>
+          execFileSync('taskkill', ['/pid', String(p.pid), '/T', '/F'], {
+            stdio: 'ignore',
+            windowsHide: true,
+            timeout: 5000,
+          }),
+        );
+        continue;
+      }
       try {
         p.kill(sig);
       } catch {
@@ -43,6 +55,34 @@ for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
   });
 }
 
+// ── 还原 better-sqlite3 的 Node ABI ────────────────────────────
+//   Electron 启动时把共享 .pnpm 的 better_sqlite3.node 覆盖成 Electron ABI
+//   （见 electron-main.cjs 的 swap hook），正常退出时由 Electron 自己的
+//   exit hook 还原。但 dev.mjs 用 taskkill /T /F 强杀进程树 → Electron 的
+//   exit hook 不会跑 → 共享 .node 停在 Electron ABI，Node 侧
+//   require('better-sqlite3') 直接 NODE_MODULE_VERSION 130 vs 127 报错，
+//   storage/desktop 单测全挂。
+//
+//   两处兜底（都幂等）：
+//     · 启动前 —— 回收"上次被强杀"遗留的 Electron ABI 状态；
+//     · 退出时 —— 正常 Ctrl+C 收尾后立刻还原，Node 侧测试随时可用。
+function restoreNodeAbi() {
+  runSafe(() =>
+    spawnSync(process.execPath, [resolve(here, 'rebuild-electron.cjs'), 'restore-node-abi'], {
+      cwd: desktopDir,
+      stdio: 'ignore',
+      timeout: 20_000,
+    }),
+  );
+}
+
+// 无论怎么退出（含未捕获异常 / Ctrl+C 强杀父 shell），都收掉子进程树并还原 ABI。
+// 顺序要紧：先杀（Electron 退出后才不会被占用），再还原 .node。
+process.on('exit', () => {
+  killAll('SIGTERM');
+  restoreNodeAbi();
+});
+
 // ── 0. 端口解析 ───────────────────────────────────────────────
 //   SHANHAI_RENDERER_URL（最高优，含 scheme） → SHANHAI_RENDERER_PORT（覆盖 5173）→ 默认 5173
 const DEFAULT_PORT = 5173;
@@ -52,10 +92,17 @@ const explicitPort = Number.parseInt(process.env['SHANHAI_RENDERER_PORT'] ?? '',
 const portOverride = Number.isFinite(explicitPort) && explicitPort > 0 ? explicitPort : null;
 const RENDERER_URL =
   explicitUrl ?? (portOverride ? `http://127.0.0.1:${portOverride}` : DEFAULT_URL);
-const _RENDERER_PORT = portOverride ?? DEFAULT_PORT;
-
-if (explicitPort != null || explicitUrl != null || process.env['SHANHAI_DEV_VERBOSE'] === '1') {
-}
+// 实际要监听的端口：URL 里带端口时以 URL 为准，否则用 portOverride / 默认值
+const urlPort = (() => {
+  try {
+    const u = new URL(RENDERER_URL);
+    const p = Number.parseInt(u.port ?? '', 10);
+    return Number.isFinite(p) && p > 0 ? p : null;
+  } catch {
+    return null;
+  }
+})();
+const _RENDERER_PORT = urlPort ?? portOverride ?? DEFAULT_PORT;
 
 // ── 0.5 同步 preload.js 的 IPC_WHITELIST ──────────────────────
 //   preload.js 在 sandbox 下不能 require ESM dist，IPC_WHITELIST 硬编码
@@ -79,6 +126,128 @@ async function syncPreloadWhitelist() {
   }
 }
 await syncPreloadWhitelist();
+
+// 启动前先回收"上次被强杀"遗留的 Electron ABI 状态：
+// 共享 .node 若停在 Electron ABI，Node 侧 require('better-sqlite3') 会
+// NODE_MODULE_VERSION 130 vs 127 直接报错，storage/desktop 单测全挂。
+restoreNodeAbi();
+
+// ── 0.6 释放端口 ───────────────────────────────────────────────
+//   vite 用 strictPort:true，端口被占会直接 exit(1)（"Port 5173 is already in use"）。
+//   典型原因：上一次 pnpm dev 被强杀，vite 子进程残留仍占着端口。
+//   启动前探测占用者并结束它，避免每次手动查 PID 再杀。
+async function freePort(port) {
+  const holders = findPortHolders(port);
+  if (holders.length === 0) return;
+
+  // 只清理本项目的残留进程（node / electron）；别的程序占用则提示换端口
+  const pids = holders.filter((p) => isDevProcess(p));
+  const others = holders.filter((p) => !isDevProcess(p));
+  if (others.length > 0) {
+    console.warn(
+      `[shanhai] dev: port ${port} is occupied by non-dev process (pid ${others.join(', ')}). ` +
+        `Set SHANHAI_RENDERER_PORT=<free port> to use another port.`,
+    );
+    return;
+  }
+  if (pids.length === 0) return;
+
+  console.warn(
+    `[shanhai] dev: port ${port} is occupied by stale dev process (pid ${pids.join(', ')}) — killing it`,
+  );
+  for (const pid of pids) {
+    try {
+      process.kill(pid, 'SIGKILL');
+    } catch (e) {
+      console.warn(`[shanhai] dev: failed to kill pid ${pid}: ${e.message}`);
+    }
+  }
+
+  // 等端口真正释放（最多 ~3s）
+  for (let i = 0; i < 30; i++) {
+    await new Promise((r) => setTimeout(r, 100));
+    if (findPortHolders(port).length === 0) {
+      console.warn(`[shanhai] dev: port ${port} released`);
+      return;
+    }
+  }
+  console.warn(`[shanhai] dev: port ${port} still occupied after 3s — vite may fail`);
+}
+
+// 判断 PID 是否为本项目的残留进程（node / electron）
+function isDevProcess(pid) {
+  const name = processName(pid);
+  return /^(node|electron)(\.exe)?$/i.test(name);
+}
+
+function processName(pid) {
+  if (process.platform === 'win32') {
+    const out = runSafe(() =>
+      execFileSync('tasklist', ['/FI', `PID eq ${pid}`, '/FO', 'CSV', '/NH'], {
+        encoding: 'utf8',
+        windowsHide: true,
+        timeout: 5000,
+      }),
+    );
+    // "node.exe","12868","Console","1","123,456 K"
+    const m = out.match(/"([^"]+)"/);
+    return m ? m[1] : '';
+  }
+  const out = runSafe(() =>
+    execFileSync('ps', ['-o', 'comm=', '-p', String(pid)], {
+      encoding: 'utf8',
+      timeout: 5000,
+    }),
+  );
+  return out.trim().split(/\r?\n/).pop() ?? '';
+}
+
+// 列出监听该端口的进程 PID（跨平台）
+function findPortHolders(port) {
+  const out = runSafe(() => {
+    if (process.platform === 'win32') {
+      return execFileSync('netstat', ['-ano', '-p', 'TCP'], {
+        encoding: 'utf8',
+        windowsHide: true,
+        timeout: 5000,
+      });
+    }
+    return execFileSync('lsof', ['-nP', '-iTCP', `-sTCP:LISTEN`, '-t'], {
+      encoding: 'utf8',
+      timeout: 5000,
+    });
+  });
+  if (!out) return [];
+
+  const pids = new Set();
+  if (process.platform === 'win32') {
+    // 形如：  TCP    127.0.0.1:5173    0.0.0.0:0    LISTENING    12868
+    for (const line of out.split(/\r?\n/)) {
+      if (!/LISTENING/i.test(line)) continue;
+      const cols = line.trim().split(/\s+/);
+      const local = cols[1] ?? '';
+      if (!local.endsWith(`:${port}`)) continue;
+      const pid = Number.parseInt(cols[cols.length - 1] ?? '', 10);
+      if (Number.isFinite(pid) && pid > 0) pids.add(pid);
+    }
+  } else {
+    for (const line of out.split(/\r?\n/)) {
+      const pid = Number.parseInt(line.trim(), 10);
+      if (Number.isFinite(pid) && pid > 0) pids.add(pid);
+    }
+  }
+  return [...pids];
+}
+
+function runSafe(fn) {
+  try {
+    return fn();
+  } catch {
+    return '';
+  }
+}
+
+await freePort(_RENDERER_PORT);
 
 // ── 1. vite dev server（apps/renderer） ──────────────────────────────
 //   pnpm 11 isolated linker 下 pnpm 二进制在 PATH 里不一定可直接 spawn，

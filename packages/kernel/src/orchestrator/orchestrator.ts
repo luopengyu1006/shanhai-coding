@@ -616,17 +616,13 @@ export class Orchestrator {
    *   desktop IPC `shanhai.session.interrupt` → 此方法；abort 完成后再起新 run。
    */
   // docs/PLAN-multi-session-parallel P10：reason 枚举扩展 'shutdown'（主进程退出 / 关窗）。
+  // §human-input §suspended-run：reason 增加 'timeout'（bridge 5min 到期由
+  //   handleAskUserTimeout 调）；挂起 run 的收尾状态由调用方决定（timeout vs interrupted）。
   abortRun(
     runId: RunId,
-    reason: 'user_request' | 'switch_model' | 'shutdown' = 'user_request',
+    reason: 'user_request' | 'switch_model' | 'shutdown' | 'timeout' = 'user_request',
   ): boolean {
     const ac = this.aborts.get(runId);
-    if (!ac) return false;
-    if (typeof reason === 'string') {
-      ac.abort(reason);
-    } else {
-      ac.abort();
-    }
     // §human-input：被 abort 的 run 若挂等 ask_user，cancel 对应 request
     //   让 forwardRequestPermission 的 wait resolve（cancelled 分支）；同时
     //   把 per-runId Map 项 + resume payload 也清掉，避免后端资源残留。
@@ -635,11 +631,45 @@ export class Orchestrator {
     //   §cross-restart-recovery：SQLite-backed bridge.cancel 内部已经 DELETE row；
     //   humanInputResumeStore 仅作 in-memory 兼容 fallback，无需双层清理。
     const pendingRecord = this.pendingHumanInputs.get(runId);
+    // §suspended-run：run 挂起等 ask_user 时 runLoop 已退出、cleanupRun 已删
+    //   abort controller / runCtx。此时只看 aborts 会误判「没有 active run」→
+    //   IPC 的「中断」返回 E_NOT_FOUND，UI 永远停不下来。挂起记录本身就是
+    //   仍在等待的 run —— 必须允许按它收尾。
+    if (!ac && !pendingRecord) return false;
+    if (ac) {
+      if (typeof reason === 'string') {
+        ac.abort(reason);
+      } else {
+        ac.abort();
+      }
+    }
     if (pendingRecord) {
       this.deps.humanInput?.cancel({
         requestId: pendingRecord.requestId,
         reason: `run aborted: ${reason}`,
       });
+      this.pendingHumanInputs.delete(runId);
+      // 挂起 run 没有活的 runLoop 消费 signal —— 在这里直接收尾，
+      //  emit + 落库 run.completed，让 renderer 的 busy / 停止按钮复位。
+      //  reason='timeout' 时状态由 handleAskUserTimeout 负责发（status='timeout'），
+      //  这里不重复 emit。
+      if (!ac && reason !== 'timeout') {
+        const usage = emptyUsage();
+        this.states.set(pendingRecord.sessionId, 'await_input');
+        void this.appendEvent(pendingRecord.sessionId, {
+          type: 'run.completed',
+          runId,
+          status: 'interrupted',
+          usage,
+          at: this.deps.now(),
+        }).catch(() => undefined);
+        this.emit(pendingRecord.sessionId, {
+          kind: 'run.completed',
+          runId,
+          status: 'interrupted',
+          usage,
+        });
+      }
     }
     return true;
   }
@@ -1428,15 +1458,32 @@ export class Orchestrator {
       //   bridge 则这一段是 dead code（被 forwardRequestPermission 时机 2.5 替代）。
     }
 
-    this.finalizeRun(
-      runCtx,
-      'awaiting_user',
-      buildRunUsage(runUsage, {
-        llmCalls: 0,
-        toolCalls: 0,
-        durationMs: Date.now() - startMs,
-      }),
-    );
+    const awaitingUsage = buildRunUsage(runUsage, {
+      llmCalls: 0,
+      toolCalls: 0,
+      durationMs: Date.now() - startMs,
+    });
+    // §Bug6 §persist-awaiting：awaiting_user 的 run.completed 必须落 EventStore。
+    //   修前只 finalizeRun（emit）不 appendEvent —— 桌面端重启 / 切会话历史回放时
+    //   这个 run 永远停在 running（DB 里只有 run.started，没有 run.completed），
+    //   renderer 的 activeSessionBusy 恒真、停止按钮常驻且「中断」无效。
+    //   先落库再 emit：append 失败静默（§0.1 hard rule 10），emit 仍照常发。
+    if (runCtx.terminal === null || runCtx.terminal === 'awaiting_user') {
+      try {
+        await this.appendRunCompletedEvent(
+          sessionId,
+          runId,
+          0,
+          startMs,
+          runUsage,
+          'awaiting_user',
+          0,
+        );
+      } catch {
+        // §0.1 hard rule 10：落库失败不阻塞挂起流程
+      }
+    }
+    this.finalizeRun(runCtx, 'awaiting_user', awaitingUsage);
     // eslint-disable-next-line no-console
     console.log(`[shanhai:human-input] emit run.completed status=awaiting_user runId=${runId}`);
     // §human-input：发 question.asked 事件给 UI 渲染问题卡片。
@@ -1693,20 +1740,39 @@ export class Orchestrator {
     runId: RunId;
   }): Promise<{ ok: boolean }> {
     const startMs = Date.now();
-    // 1) 让 runLoop 跳出（abortRun 设 signal.aborted + 清 per-runId map）。
-    //    失败（run 已自然结束）也是 OK —— 仍然 emit run.completed 让 UI 收尾。
-    void this.abortRun(input.runId, 'user_request');
+    // §suspended-run：挂起时 runLoop 已退出、runCtx 已被 cleanupRun 删 —— sessionId
+    //   必须在 abortRun 清 pendingHumanInputs 之前捕获，否则 timeout 事件没有落点。
+    const pendingRecord = this.pendingHumanInputs.get(input.runId) ?? null;
+    // 1) 让 runLoop 跳出（若仍活）。reason='timeout' → abortRun 只清资源、不发
+    //    run.completed（本方法统一发 status='timeout'，避免 interrupted+timeout 双发）。
+    void this.abortRun(input.runId, 'timeout');
     const runCtx = this.runCtxs.get(input.runId) ?? null;
-    const sessionId: SessionId | null =
-      runCtx?.sessionId ?? this.pendingHumanInputs.get(input.runId)?.sessionId ?? null;
+    const sessionId: SessionId | null = runCtx?.sessionId ?? pendingRecord?.sessionId ?? null;
     this.pendingHumanInputs.delete(input.runId);
     this.aborts.delete(input.runId);
-    // 3) emit run.completed status='timeout' —— IPC 事件流推到 renderer；
-    //   renderer 看到 status='timeout' 把 pendingQuestion 缓存里对应项清掉。
     const usage = buildRunUsage(
       { promptTokens: 0, completionTokens: 0, cachedTokens: 0, costUsd: 0 },
       { llmCalls: 0, toolCalls: 0, durationMs: Date.now() - startMs },
     );
+    // 2) §Bug6 §persist-awaiting：run.completed status='timeout' 落 EventStore。
+    //   与 awaiting_user 同理：不落库的话重启/历史回放里 run 永远 running。
+    if (sessionId) {
+      try {
+        await this.appendRunCompletedEvent(
+          sessionId,
+          input.runId,
+          0,
+          startMs,
+          { promptTokens: 0, completionTokens: 0, cachedTokens: 0, costUsd: 0 },
+          'timeout',
+          0,
+        );
+      } catch {
+        // §0.1 hard rule 10：落库失败不阻塞 timeout 收尾
+      }
+    }
+    // 3) emit run.completed status='timeout' —— IPC 事件流推到 renderer；
+    //   renderer 看到 status='timeout' 把 pendingQuestion 缓存里对应项清掉。
     if (runCtx) {
       this.finalizeRun(runCtx, 'timeout', usage);
       this.runCtxs.delete(input.runId);
@@ -1718,6 +1784,8 @@ export class Orchestrator {
         usage,
       });
     }
+    // 挂起态复位：否则 stateOf 永远停在 awaiting_user（观测值脏）。
+    if (sessionId) this.states.set(sessionId, 'await_input');
     return { ok: true };
   }
 

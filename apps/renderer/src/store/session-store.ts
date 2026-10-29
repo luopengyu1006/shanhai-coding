@@ -927,11 +927,31 @@ function reduceEvent(state: SessionState, sessionId: SessionId, ev: AgentEvent):
           ? { reasoningCost: state.dashboard.reasoningCost + u.reasoningTokens }
           : {}),
       };
+      // §Bug6 §stale-question：run 进入终态（非 awaiting_user）时，清掉本 sid 上
+      //   该 run 残留的 ask_user 挂起项。contracts/types/run.ts 的 timeout 语义要求
+      //   renderer 在 timeout 时清 pendingQuestion；修前 run.completed 从不清 ——
+      //   5min 超时后弹窗仍在，activeSessionBusy 由 pendingQuestion 驱动恒真，
+      //   用户还能提交过期答案（后端 no resume payload → 会话突然停止）。
+      const pendingForSid = state.pendingQuestionsBySession[sessionId];
+      const shouldClearPending =
+        ev.status !== 'awaiting_user' &&
+        pendingForSid !== undefined &&
+        pendingForSid.runId === ev.runId;
+      const stateAfterStalePending: SessionState = shouldClearPending
+        ? (() => {
+            const { [sessionId]: _cleared, ...restPending } = state.pendingQuestionsBySession;
+            return {
+              ...state,
+              pendingQuestionsBySession: restPending,
+              pendingQuestion: state.activeSessionId === sessionId ? null : state.pendingQuestion,
+            };
+          })()
+        : state;
       if (!r) {
         // 子 agent 完成（subagent.completed）时可能没自己的 record —— 跳过 record
         //   patch，但成本仍要累加。
         return {
-          ...state,
+          ...stateAfterStalePending,
           dashboard: dashboardAfter,
           busy: false,
           lastAction: `event:run.completed(orphan, ${ev.status})`,
@@ -940,7 +960,7 @@ function reduceEvent(state: SessionState, sessionId: SessionId, ev: AgentEvent):
       // §P2-D-fix：历史重放下 ev.at 是历史时间戳
       const finishedAt = (ev.at ?? (new Date().toISOString() as IsoTimestamp)) as IsoTimestamp;
       return {
-        ...patchRun(state, sessionId, ev.runId, (cur) => ({
+        ...patchRun(stateAfterStalePending, sessionId, ev.runId, (cur) => ({
           ...cur,
           streaming: false,
           status: ev.status as RunRecord['status'],

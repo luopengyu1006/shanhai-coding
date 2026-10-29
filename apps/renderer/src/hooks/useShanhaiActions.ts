@@ -689,13 +689,14 @@ export function useShanhaiActions(
     if (!sid || !api) return;
     const runs = state?.runsBySession[sid] ?? [];
     const active = [...runs].reverse().find((r) => r.status === 'running');
-    if (!active) return;
+    // §Bug6 §suspended-run：run 挂起等 ask_user 时后端没有 status==='running' 的 run
+    //   （runLoop 已退出、run.completed 已发 awaiting_user）—— 此时 busy 由
+    //   pendingQuestion 驱动，输入框显示「执行中」。用户点停止必须能收尾，
+    //   否则永远停不下来。回退用挂起项的 runId 调 interrupt。
+    const targetRunId = active?.runId ?? state?.pendingQuestionsBySession?.[sid]?.runId;
+    if (!targetRunId) return;
     void api
-      .invoke(
-        'shanhai.session.interrupt',
-        { sessionId: sid, runId: active.runId },
-        cryptoRandomId(),
-      )
+      .invoke('shanhai.session.interrupt', { sessionId: sid, runId: targetRunId }, cryptoRandomId())
       .then((res) => {
         if (res.ok) return;
         const code = (res as { error?: { code?: string } }).error?.code;
@@ -762,19 +763,41 @@ export function useShanhaiActions(
             type: 'pendingQuestion/clear',
             sessionId: input.sessionId as never,
           });
-        } else {
-          // 失败：写 stderr；保持挂起（用户可重试或点取消）
-          // eslint-disable-next-line no-console
-          console.warn(
-            `[shanhai] question.answer rejected: ${env.error?.userMessage ?? env.error?.code ?? 'unknown'}`,
-          );
+          return;
         }
+        const code = env.error?.code ?? 'unknown';
+        // §Bug6 §stale-question：后端已没有这条挂起记录（5min 超时 / 已取消 / 重启
+        //   丢了 row）→ 提交必然续跑失败。必须清掉本地弹窗并告诉用户；修前只
+        //   console.warn：弹窗消失、聊天记录无选择、todo 不执行、busy 恒真，
+        //   用户看到的就是「会话突然停止」。
+        if (code === 'E_NOT_FOUND') {
+          store?.dispatch({
+            type: 'pendingQuestion/clear',
+            sessionId: input.sessionId as never,
+          });
+          appendMessage(
+            input.sessionId as SessionId,
+            makeMessage(
+              'system',
+              '这次提问已失效（等待超时或已取消），任务没有继续。可以重新发送消息让我接着做。',
+            ),
+          );
+          return;
+        }
+        // 其他错误：保留挂起让用户可重试，同时给可见反馈
+        appendMessage(
+          input.sessionId as SessionId,
+          makeMessage(
+            'system',
+            `**提交失败**：${env.error?.userMessage ?? env.error?.code ?? 'unknown'}`,
+          ),
+        );
       } catch (e) {
         // eslint-disable-next-line no-console
         console.warn('[shanhai] question.answer failed:', e);
       }
     },
-    [api, store],
+    [api, store, appendMessage],
   );
 
   // §human-input §Bug4：ask_user 卡片点「取消」时改调 IPC 'shanhai.question.cancel'

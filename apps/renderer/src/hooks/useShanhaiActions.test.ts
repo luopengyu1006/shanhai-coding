@@ -1,5 +1,5 @@
 import type { SessionId } from '@shanhai/contracts';
-import { asSessionId } from '@shanhai/contracts';
+import { asRunId, asSessionId } from '@shanhai/contracts';
 import type { ReactNode } from 'react';
 import { createElement, useEffect } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
@@ -790,5 +790,125 @@ describe('useShanhaiActions.deleteSessions（§P2-D：删 / 全清）', () => {
     const ref = captureActionsWithStore(store, bridge);
     await ref.current?.deleteSessions({ ids: ['other'] });
     expect(store.getState().activeSessionId).toBe('keep_me');
+  });
+});
+
+// §Bug6 §suspended-run：run 挂起等 ask_user 时后端没有 status==='running' 的 run
+//   （runLoop 已退出、run.completed 已发 awaiting_user），busy 由 pendingQuestion
+//   驱动。此时点「停止」必须能中断 —— 修前 onInterrupt 只找 running run → 直接 return，
+//   用户表现为「任务一直执行中，点中断没反应」。
+describe('useShanhaiActions.onInterrupt（挂起 run 也能中断）', () => {
+  it('没有 running run 但有 pendingQuestion → 用挂起项的 runId 调 interrupt', async () => {
+    const store = createSessionStore();
+    const bridge = createStubBridge();
+    const calls: Array<{ channel: string; params: unknown }> = [];
+    bridge.setInvokeHandler(async (channel, params, requestId) => {
+      calls.push({ channel, params });
+      return {
+        channel,
+        requestId: requestId as never,
+        ok: true,
+        result: {} as never,
+        at: new Date().toISOString() as never,
+      };
+    });
+    const sid = asSessionId('s-suspended');
+    store.dispatch({ type: 'setActive', sessionId: sid });
+    store.dispatch({
+      type: 'event',
+      sessionId: sid,
+      event: {
+        kind: 'question.asked',
+        runId: asRunId('r-suspended'),
+        requestId: 'req-suspended',
+        questions: [],
+      } as never,
+    });
+    expect(store.getState().runsBySession[sid] ?? []).toHaveLength(0);
+
+    const ref = captureActionsWithStore(store, bridge);
+    ref.current?.onInterrupt();
+    await new Promise((r) => setTimeout(r, 0));
+
+    const call = calls.find((c) => c.channel === 'shanhai.session.interrupt');
+    expect(call).toBeDefined();
+    expect((call?.params as { runId: string } | undefined)?.runId).toBe('r-suspended');
+  });
+});
+
+// §Bug6 §stale-question：ask_user 挂起超过 5min 被 bridge 超时清掉后再提交，
+//   后端 resumeHuman 已无 payload（E_NOT_FOUND）。renderer 必须清掉弹窗并给
+//   可见反馈 —— 修前只 console.warn：弹窗消失、聊天记录无选择、todo 不执行，
+//   用户看到的就是「会话突然停止」。
+describe('useShanhaiActions.onAnswerQuestion（过期提问要有可见反馈）', () => {
+  it('E_NOT_FOUND → 清挂起 + 追加 system 提示', async () => {
+    const store = createSessionStore();
+    const bridge = createStubBridge();
+    bridge.setInvokeHandler(async (channel, _params, requestId) => ({
+      channel,
+      requestId: requestId as never,
+      ok: false,
+      error: { code: 'E_NOT_FOUND', userMessage: '挂起记录已失效' } as never,
+      at: new Date().toISOString() as never,
+    }));
+    const sid = asSessionId('s-stale');
+    store.dispatch({ type: 'setActive', sessionId: sid });
+    store.dispatch({
+      type: 'event',
+      sessionId: sid,
+      event: {
+        kind: 'question.asked',
+        runId: asRunId('r-stale'),
+        requestId: 'req-stale',
+        questions: [],
+      } as never,
+    });
+    expect(store.getState().pendingQuestion?.requestId).toBe('req-stale');
+
+    const ref = captureActionsWithStore(store, bridge);
+    await ref.current?.onAnswerQuestion({
+      sessionId: 's-stale',
+      requestId: 'req-stale',
+      answers: { q0: 'A' },
+    });
+
+    expect(store.getState().pendingQuestion).toBeNull();
+    const msgs = store.getState().messagesBySession[sid] ?? [];
+    expect(msgs.some((m) => m.role === 'system' && m.text.includes('已失效'))).toBe(true);
+  });
+
+  it('E_INTERNAL → 保留挂起（可重试）+ 追加可见错误提示', async () => {
+    const store = createSessionStore();
+    const bridge = createStubBridge();
+    bridge.setInvokeHandler(async (channel, _params, requestId) => ({
+      channel,
+      requestId: requestId as never,
+      ok: false,
+      error: { code: 'E_INTERNAL', userMessage: 'boom' } as never,
+      at: new Date().toISOString() as never,
+    }));
+    const sid = asSessionId('s-retry');
+    store.dispatch({ type: 'setActive', sessionId: sid });
+    store.dispatch({
+      type: 'event',
+      sessionId: sid,
+      event: {
+        kind: 'question.asked',
+        runId: asRunId('r-retry'),
+        requestId: 'req-retry',
+        questions: [],
+      } as never,
+    });
+
+    const ref = captureActionsWithStore(store, bridge);
+    await ref.current?.onAnswerQuestion({
+      sessionId: 's-retry',
+      requestId: 'req-retry',
+      answers: { q0: 'A' },
+    });
+
+    expect(store.getState().pendingQuestion?.requestId).toBe('req-retry');
+    const msgs = store.getState().messagesBySession[sid] ?? [];
+    expect(msgs.some((m) => m.role === 'system' && m.text.includes('提交失败'))).toBe(true);
   });
 });

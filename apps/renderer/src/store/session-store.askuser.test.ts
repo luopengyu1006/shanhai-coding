@@ -2,7 +2,7 @@
 //   → 走 session-store reducer → AppPropsBootstrap 投影 → AskUserDialog 渲染。
 //   用于排查「run 停了但弹窗没出来」的实际断点。
 
-import { asRunId, asSessionId } from '@shanhai/contracts';
+import { asRunId, asSessionId, EMPTY_RUN_USAGE } from '@shanhai/contracts';
 import { describe, expect, it } from 'vitest';
 import { initialSessionState, sessionReducer } from './session-store.ts';
 
@@ -86,5 +86,67 @@ describe('e2e ask_user path', () => {
     const b = sessionReducer(a, { type: 'pendingQuestion/clear' });
     expect(b.pendingQuestion).toBeNull();
     expect(b.busy).toBe(false);
+  });
+
+  // §Bug6 §stale-question：run 终态（非 awaiting_user）必须清掉本 run 的挂起项。
+  //   修前 run.completed 不清 pendingQuestionsBySession —— 5min 超时后弹窗仍在，
+  //   activeSessionBusy 由 pendingQuestion 驱动恒真，用户还能提交过期答案。
+  it('run.completed(timeout) → 清掉本 run 的 pendingQuestion', () => {
+    const a = dispatchQuestionAsked();
+    const b = sessionReducer(a, {
+      type: 'event',
+      sessionId: SID,
+      event: { kind: 'run.completed', runId: RID, status: 'timeout', usage: EMPTY_RUN_USAGE },
+    });
+    expect(b.pendingQuestionsBySession[SID]).toBeUndefined();
+    expect(b.pendingQuestion).toBeNull();
+  });
+
+  it('run.completed(interrupted) → 清掉本 run 的 pendingQuestion（点中断可真正收尾）', () => {
+    let s = sessionReducer(initialSessionState, {
+      type: 'event',
+      sessionId: SID,
+      event: { kind: 'run.started', runId: RID, at: '2026-10-28T00:00:00.000Z' as never },
+    });
+    s = dispatchQuestionAsked({ ...s, activeSessionId: SID });
+    expect(s.pendingQuestion?.requestId).toBe('req-test');
+    s = sessionReducer(s, {
+      type: 'event',
+      sessionId: SID,
+      event: { kind: 'run.completed', runId: RID, status: 'interrupted', usage: EMPTY_RUN_USAGE },
+    });
+    expect(s.pendingQuestion).toBeNull();
+    expect(s.pendingQuestionsBySession[SID]).toBeUndefined();
+    expect(s.runsBySession[SID]?.[0]?.status).toBe('interrupted');
+  });
+
+  it('run.completed(awaiting_user) → 保留 pendingQuestion（弹窗要继续显示）', () => {
+    const a = dispatchQuestionAsked();
+    const b = sessionReducer(a, {
+      type: 'event',
+      sessionId: SID,
+      event: {
+        kind: 'run.completed',
+        runId: RID,
+        status: 'awaiting_user',
+        usage: EMPTY_RUN_USAGE,
+      },
+    });
+    expect(b.pendingQuestion?.requestId).toBe('req-test');
+  });
+
+  it('其它 run 的 run.completed 不清当前挂起（多 run / 子 agent 隔离）', () => {
+    const a = dispatchQuestionAsked();
+    const b = sessionReducer(a, {
+      type: 'event',
+      sessionId: SID,
+      event: {
+        kind: 'run.completed',
+        runId: asRunId('r-other'),
+        status: 'completed',
+        usage: EMPTY_RUN_USAGE,
+      },
+    });
+    expect(b.pendingQuestion?.requestId).toBe('req-test');
   });
 });

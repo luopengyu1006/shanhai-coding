@@ -2015,7 +2015,7 @@ export class IpcRouter {
   //     2) orchestrator.resumeHuman({sessionId, requestId, answers}) —— 起新一轮 run，
   //        把 messageLog + answers 作为 pendingToolCallId 的 tool result 拼进去
   //   runtime 必须在 boot 时把 humanInput + humanInputResumeStore 装到 OrchestratorDeps。
-  private handleQuestionAnswer(envObj: { params?: unknown }): unknown {
+  private async handleQuestionAnswer(envObj: { params?: unknown }): Promise<unknown> {
     const p = (envObj.params && typeof envObj.params === 'object' ? envObj.params : {}) as {
       sessionId?: unknown;
       requestId?: unknown;
@@ -2062,28 +2062,34 @@ export class IpcRouter {
       };
     }
     try {
-      const handle = (orchestrator.resumeHuman as (i: unknown) => Promise<unknown>)({
+      // §Bug6 §resume-truth：必须 await resumeHuman 的同步段（submit + 取 payload +
+      //   start 新一轮）才能把「挂起记录已失效」真实返回给 renderer。
+      //   修前 fire-and-forget + .catch(console.warn) 吞错 → renderer 收到 ok:true
+      //   清掉弹窗，但后端根本没起新一轮 run（聊天记录无 user.choice、todo 不执行），
+      //   表现为「会话突然停止」。典型触发：ask_user 挂起超过 5min 被 bridge DELETE。
+      const handle = (await (orchestrator.resumeHuman as (i: unknown) => Promise<unknown>)({
         sessionId: p.sessionId,
         requestId: p.requestId,
         answers: p.answers as Record<string, string>,
-      });
-      // 不阻塞 IPC 返回；renderer 端通过订阅 run.completed（status=completed/failed）拿到结果
+      })) as { done?: Promise<{ status?: string; runId?: RunId }> } | null;
+      if (!handle?.done) {
+        return {
+          ok: false,
+          error: makeError(
+            'E_NOT_FOUND',
+            `question.answer: 挂起记录已失效（已超时/取消，requestId=${p.requestId}）`,
+            false,
+          ),
+        };
+      }
+      // 新 run 的收尾不阻塞 IPC 返回；renderer 端通过订阅 run.completed 拿结果
       // P1：resume 起的新 run 结束后，继续消费该会话的排队消息。
-      void handle
-        .then((h) => {
-          const rh = h as { done?: Promise<{ status?: string; runId?: RunId }> } | null;
-          if (!rh?.done) return;
-          void rh.done
-            .catch(() => undefined)
-            .then((outcome) => {
-              this.handleRunSettled(p.sessionId as SessionId, outcome?.runId ?? ('' as RunId), {
-                drain: outcome?.status !== 'awaiting_user',
-              });
-            });
-        })
-        .catch((e: unknown) => {
-          // eslint-disable-next-line no-console
-          console.warn('[ipc] resumeHuman failed:', e);
+      void handle.done
+        .catch(() => undefined)
+        .then((outcome) => {
+          this.handleRunSettled(p.sessionId as SessionId, outcome?.runId ?? ('' as RunId), {
+            drain: outcome?.status !== 'awaiting_user',
+          });
         });
       return {
         ok: true,

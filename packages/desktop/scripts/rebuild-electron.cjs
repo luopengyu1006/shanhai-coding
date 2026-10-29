@@ -18,7 +18,8 @@
 // §0.1 hard rule 10 实证：编完真跑 `pnpm dev` 验启动 + `pnpm verify` 验不动 Node ABI。
 
 const { createRequire } = require('node:module');
-const { existsSync, mkdirSync, readFileSync, writeFileSync, copyFileSync } = require('node:fs');
+const { existsSync, mkdirSync, readFileSync, writeFileSync, copyFileSync, realpathSync } =
+  require('node:fs');
 const { dirname, join, resolve } = require('node:path');
 
 const here = __dirname;
@@ -121,8 +122,27 @@ async function main() {
     writeFileSync(join(desktopBsDir, 'package.json'), srcPkg, 'utf-8');
   }
   const desktopBsBuild = join(desktopBsDir, 'build', 'Release', 'better_sqlite3.node');
-  copyFileSync(electronBsCached, desktopBsBuild);
-  log(`installed Electron-ABI .node -> ${desktopBsBuild}`);
+  //   pnpm 11 isolated linker 下 packages/desktop/node_modules/better-sqlite3 是
+  //   .pnpm 共享目录的 junction —— desktopBsBuild 与 storageBsBuild 是同一个物理文件。
+  //   此时把 Electron ABI 拷进去会把共享文件也污染掉，Node 侧
+  //   require('better-sqlite3') 立刻 NODE_MODULE_VERSION 错配。
+  //   Electron 运行时的 ABI 切换由 electron-main.cjs 的 swap hook 负责
+  //   （启动时从 .cache/electron-rebuild 覆盖，退出时还原），此处只保证静态态是 Node ABI。
+  //
+  //   比 build/Release 目录而不是比文件：文件可能还没建出来（首次运行），比目录更稳。
+  const sameFile =
+    realpathSync(join(desktopBsDir, 'build', 'Release')) === realpathSync(dirname(storageBsBuild));
+  if (sameFile) {
+    copyFileSync(nodeAbiBackup, storageBsBuild);
+    log(
+      `desktop nested copy is a junction to the shared .pnpm file — kept Node-ABI ` +
+        `at ${storageBsBuild} (${readFileSync(storageBsBuild).byteLength} bytes); ` +
+        `Electron-ABI swap is handled by electron-main.cjs at runtime`,
+    );
+  } else {
+    copyFileSync(electronBsCached, desktopBsBuild);
+    log(`installed Electron-ABI .node -> ${desktopBsBuild}`);
+  }
 
   // 7) 写 manifest
   const manifest = {
@@ -154,15 +174,32 @@ async function restoreNodeAbi() {
   const storageBsPkgPath = req.resolve('better-sqlite3/package.json', { paths: [storagePkg] });
   const bsDir = dirname(storageBsPkgPath);
   const sharedNodeFile = join(bsDir, 'build', 'Release', 'better_sqlite3.node');
+  //   权威 Node-ABI 源：.cache/electron-rebuild/better_sqlite3.node.node-abi.bak
+  //   （共享目录旁的 .node-abi.bak 可能是 Electron ABI 误备份，见 electron-main.cjs 注释）
+  const cacheDir = join(desktopDir, '.cache', 'electron-rebuild');
+  const authoritative = join(cacheDir, 'better_sqlite3.node.node-abi.bak');
   const backup = `${sharedNodeFile}.node-abi.bak`;
-  if (!existsSync(backup)) {
-    log(`no backup at ${backup}; nothing to restore`);
+  const source = existsSync(authoritative) ? authoritative : backup;
+  if (!existsSync(source)) {
+    log(`no Node-ABI backup at ${authoritative} or ${backup}; nothing to restore`);
     return;
   }
-  copyFileSync(backup, sharedNodeFile);
-  log(
-    `restored Node-ABI .node -> ${sharedNodeFile} (${readFileSync(sharedNodeFile).byteLength} bytes)`,
-  );
+  //   Electron 进程刚被强杀时，Windows 上 .node 可能还被占用（EBUSY / EPERM）。
+  //   重试一小段时间，等句柄释放。
+  let lastErr;
+  for (let i = 0; i < 20; i++) {
+    try {
+      copyFileSync(source, sharedNodeFile);
+      log(
+        `restored Node-ABI .node -> ${sharedNodeFile} (${readFileSync(sharedNodeFile).byteLength} bytes) from ${source}`,
+      );
+      return;
+    } catch (e) {
+      lastErr = e;
+      await new Promise((r) => setTimeout(r, 250));
+    }
+  }
+  log(`FAILED to restore Node-ABI .node -> ${sharedNodeFile}: ${lastErr?.message ?? lastErr}`);
 }
 
 if (process.argv[2] === 'restore-node-abi') {

@@ -74,7 +74,21 @@ function isPackagedApp() {
   const sharedNodeFile = path.join(bsDir, 'build', 'Release', 'better_sqlite3.node');
   if (!fs.existsSync(sharedNodeFile)) return;
   const backup = `${sharedNodeFile}.node-abi.bak`;
-  if (!fs.existsSync(backup)) {
+  //   备份必须取自权威的 Node-ABI 源（.cache/electron-rebuild/*.node-abi.bak），
+  //   不能直接拷 sharedNodeFile —— pnpm 11 isolated linker 下 desktop 与 storage
+  //   的 node_modules/better-sqlite3 都是 .pnpm 共享目录的 junction（同一物理文件），
+  //   rebuild-electron.cjs 把 Electron ABI 写进去后，sharedNodeFile 已经是 Electron ABI。
+  //   直接拷它会把 Electron ABI 当成"备份"，退出时还原回去后 Node 侧
+  //   require('better-sqlite3') 必然 NODE_MODULE_VERSION 错配（130 vs 127）。
+  const nodeAbiBackup = path.join(
+    desktopDir,
+    '.cache',
+    'electron-rebuild',
+    'better_sqlite3.node.node-abi.bak',
+  );
+  if (fs.existsSync(nodeAbiBackup)) {
+    fs.copyFileSync(nodeAbiBackup, backup);
+  } else if (!fs.existsSync(backup)) {
     fs.copyFileSync(sharedNodeFile, backup);
   }
   fs.copyFileSync(electronAbiCache, sharedNodeFile);

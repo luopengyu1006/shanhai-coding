@@ -2068,7 +2068,7 @@ export function adapterToKernelSnapshotPort(input: ContractsSnapshotPort): Kerne
 //
 //   注意：user prompt 入口是 StartInput.history (CLI 已把 user prompt 作为
 //   { role: 'user', content } 喂入)，PromptBuilder.history 已包含；不需重复。
-function buildAssembleContext(opts: {
+export function buildAssembleContext(opts: {
   sessionRepo: SessionRepository;
   toolRegistry: ToolRegistry;
   memoryService: MemoryService;
@@ -2084,7 +2084,8 @@ function buildAssembleContext(opts: {
   // §19 M4-10 / ADR-0055：Skill 自动激活 classifier（duck-type）
   skillClassifier?: import('../prompt/skill-classifier.ts').SkillClassifierLike;
   skillClassifierConfig?: import('../prompt/skill-classifier.ts').ClassifierConfig;
-  // DeepSeek Harness 式：每轮现取 skill 目录（注入 system <available_skills>）
+  // DeepSeek Harness 式：skill 目录（注入 system <available_skills>）
+  //   §Cache Prefix：provider 仅在 run 首次 assemble 调用一次，run 内冻结。
   skillCatalog?: () => readonly SkillCatalogEntry[];
   // M5-记忆注入开关（v1.87）：默认关。开启后 recallMemoryBlock 才会产出非空 block。
   //   desktop 主进程读 ~/.shanhai/config.json 的 memory.injectionEnabled；
@@ -2124,6 +2125,20 @@ function buildAssembleContext(opts: {
     string,
     { block: string; entryIds: import('@shanhai/contracts').MemoryId[]; tokens: number }
   >();
+  // §Cache Prefix：run 内冻结的「稳定前缀快照」。
+  //   项目知识（AGENTS.md / .shanhai/rules / package.json）与 skill 目录都进
+  //   cache prefix，但来源是磁盘：工具执行（write_file / edit_file / run_command
+  //   / create_skill）随时可能改写它。若每轮重读，前缀会在同一 run 中途变化 →
+  //   稳定 system 段抖动 → 整段 prefix cache（含其后全部 history）作废。
+  //   与 memory_pack 同策略：只在 run 的首次 assemble 读一次。
+  //   - key = runId；无 runId（单测 / 未接线路径）不缓存，保持原「每轮现取」行为。
+  const runStaticBlocks = new Map<
+    string,
+    {
+      projectKnowledge: ReturnType<typeof loadProjectKnowledge>;
+      skillCatalog: readonly SkillCatalogEntry[] | undefined;
+    }
+  >();
   return async (input, _session, callOpts) => {
     // _session 留给 Orchestrator.assembleLlmRequest 调用契约（biome `_` 前缀豁免）
     // J-1 / ADR-0033 · L0.4：从 sessionRepo 拿真 session（兜底：拿不到时
@@ -2137,6 +2152,22 @@ function buildAssembleContext(opts: {
       session.workspaceRoot && session.workspaceRoot.length > 0
         ? session.workspaceRoot
         : workspaceRoot;
+    // §Cache Prefix：稳定前缀快照（run 内冻结；见 runStaticBlocks 注释）。
+    const runKey = callOpts?.runId;
+    let runStatic = runKey !== undefined ? runStaticBlocks.get(runKey) : undefined;
+    if (runStatic === undefined) {
+      runStatic = {
+        projectKnowledge: loadProjectKnowledge({ workspaceRoot: effectiveWorkspaceRoot }),
+        skillCatalog: skillCatalog ? safeSkillCatalog(skillCatalog) : undefined,
+      };
+      if (runKey !== undefined) {
+        runStaticBlocks.set(runKey, runStatic);
+        if (runStaticBlocks.size > 64) {
+          const firstRunKey = runStaticBlocks.keys().next();
+          if (!firstRunKey.done) runStaticBlocks.delete(firstRunKey.value);
+        }
+      }
+    }
     const now = new Date().toISOString();
     const history = input.history ?? [];
     // §M4-18-a：多模态 parts 优先（image-only 的 user 轮 content 为空）。
@@ -2338,9 +2369,10 @@ function buildAssembleContext(opts: {
       },
       // P2：稳定记忆包（进 cache 前缀；run 内冻结）
       memoryPack: { renderedBlock: memoryPackBlock },
-      // L1.1 projectKnowledge loader 已实装（AGENTS.md + .shanhai/rules/*.md + package.json）
+      // L1.1 projectKnowledge loader（AGENTS.md + .shanhai/rules/*.md + package.json）
       //   预算由 loader 内部 enforce（12000 chars cap + 8000 chars cut for AGENTS/Agent）
-      projectKnowledge: loadProjectKnowledge({ workspaceRoot: effectiveWorkspaceRoot }),
+      //   §Cache Prefix：run 内冻结（工具改写这些文件不应让前缀中途变化）
+      projectKnowledge: runStatic.projectKnowledge,
       // L1.5 workingMemory render helper（MemoryService.snapshotWorkingMemory +
       //   renderWorkingMemoryForInjection 输出 §7.3 压缩视图）
       //   PromptBuildInput.workingMemory 形状是 { renderedBlock }；
@@ -2366,7 +2398,9 @@ function buildAssembleContext(opts: {
       ...(skillClassifier ? { skillClassifier } : {}),
       ...(skillClassifierConfig ? { skillClassifierConfig } : {}),
       // DeepSeek Harness 式渐进披露：目录进 system，正文由 skill 工具按需加载
-      ...(skillCatalog ? { skillCatalog: safeSkillCatalog(skillCatalog) } : {}),
+      //   §Cache Prefix：run 内冻结（create_skill / 编辑 SKILL.md 触发的 reload
+      //   只在下一个 run 生效，避免工具轮中途截断前缀缓存）
+      ...(runStatic.skillCatalog !== undefined ? { skillCatalog: runStatic.skillCatalog } : {}),
       // L1.4：LoopGuard.getRecentNudgeMessages(5) 取最近 5 条 nudge 字符串
       loopGuardNudges: [...loopGuard.getRecentNudgeMessages()],
       workspaceRoot: effectiveWorkspaceRoot,
