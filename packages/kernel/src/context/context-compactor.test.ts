@@ -43,8 +43,11 @@ describe('compactContext', () => {
   });
 
   it('externalizes large old tool results first (level 1)', async () => {
+    // §M5-13.3：估算器改成「CJK/ASCII 分算」后，ASCII 密度从 3.5 提到 2.5
+    //   chars/token —— 同样大小的工具结果估算值更高。这组数据的取值让
+    //   「外部化后仍高于 level-1 目标」成立，即只外置、不触发摘要/丢弃。
     const messages: LlmMessage[] = [user('目标')];
-    for (let i = 0; i < 4; i += 1) messages.push(...bigToolResult(`call_${i}`));
+    for (let i = 0; i < 4; i += 1) messages.push(...bigToolResult(`call_${i}`, 4300));
     messages.push(...turn(1, 100));
 
     const result = await compactContext({

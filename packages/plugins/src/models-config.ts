@@ -103,6 +103,54 @@ export function findModel(cfg: ModelsConfigFile, id: string): ModelCatalogEntry 
   return cfg.models.find((m) => m.id === id);
 }
 
+/**
+ * 从模型 catalog 解析上下文窗口（tokens）。
+ *
+ *   优先级与 provider 解析一致：session 绑定模型 → catalog.activeModelId。
+ *   读不到 / 非法值 → undefined，由调用方决定回退策略
+ *   （kernel 缺省回退 DEFAULT_WINDOW_TOKENS = 120000）。
+ *
+ *   为什么放在这里：models.json 是「用户级模型卡」的唯一事实源，
+ *   desktop 与 headless CLI 都要按同一份卡片决定窗口 —— 放在 plugins 层
+ *   避免两份实现漂移（CLI 不反向依赖 desktop）。
+ */
+export function resolveWindowTokensFromCatalog(
+  dataDir: string,
+  sessionModelId?: string | null,
+): number | undefined {
+  try {
+    const cfg = loadModelsConfigAt(dataDir);
+    const targetId = sessionModelId ?? cfg.activeModelId;
+    if (!targetId) return undefined;
+    const card = cfg.models.find((m) => m.id === targetId);
+    const max = card?.maxContext;
+    if (typeof max !== 'number' || !Number.isFinite(max) || max < 1000) return undefined;
+    return Math.floor(max);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * 从模型 catalog 解析「当前生效的模型卡」（provider 选型用）。
+ *
+ *   与 resolveWindowTokensFromCatalog 同源：session 绑定模型优先，
+ *   否则用 catalog.activeModelId。没有可用卡片 → null。
+ */
+export function resolveActiveCatalogEntry(
+  dataDir: string,
+  sessionModelId?: string | null,
+): ModelCatalogEntry | null {
+  try {
+    const cfg = loadModelsConfigAt(dataDir);
+    const targetId = sessionModelId ?? cfg.activeModelId;
+    if (!targetId) return null;
+    return cfg.models.find((m) => m.id === targetId) ?? null;
+  } catch {
+    return null;
+  }
+}
+
 /** upsert：id 已存在则覆盖，不存在则 push 末尾。 */
 export function upsertModel(cfg: ModelsConfigFile, entry: ModelCatalogEntry): ModelsConfigFile {
   const idx = cfg.models.findIndex((m) => m.id === entry.id);

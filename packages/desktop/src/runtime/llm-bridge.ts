@@ -25,7 +25,11 @@ import {
   type ProviderConfig,
   type SessionId,
 } from '@shanhai/contracts';
-import { loadModelsConfigAt, type ModelCatalogEntry } from '@shanhai/plugins';
+import {
+  loadModelsConfigAt,
+  type ModelCatalogEntry,
+  resolveWindowTokensFromCatalog,
+} from '@shanhai/plugins';
 import { OpenAiCompatibleProvider } from '@shanhai/providers';
 
 /**
@@ -124,23 +128,15 @@ export interface SessionAwareChatAdapterDeps {
  * P1 压缩治理：按 session 解析当前模型卡的 maxContext（tokens）。
  *   优先级与 provider 解析一致：session.activeModelId → catalog.activeModelId。
  *   缺省 / 非法值返回 undefined，由 kernel 回退 120000。
+ *
+ *   §M5-13.3：解析逻辑下沉到 @shanhai/plugins 的 resolveWindowTokensFromCatalog，
+ *   headless CLI 与 desktop 共用同一份实现，避免两边漂移。
  */
 export function resolveSessionWindowTokens(
   deps: SessionAwareChatAdapterDeps,
   sessionId: SessionId,
 ): number | undefined {
-  try {
-    const cfg = loadModelsConfigAt(deps.dataDir);
-    const sessionBound = deps.getSessionActiveModelId(sessionId);
-    const targetId = sessionBound ?? cfg.activeModelId;
-    if (!targetId) return undefined;
-    const card = cfg.models.find((m) => m.id === targetId);
-    const max = card?.maxContext;
-    if (typeof max !== 'number' || !Number.isFinite(max) || max < 1000) return undefined;
-    return Math.floor(max);
-  } catch {
-    return undefined;
-  }
+  return resolveWindowTokensFromCatalog(deps.dataDir, deps.getSessionActiveModelId(sessionId));
 }
 
 export function createSessionAwareChatAdapter(

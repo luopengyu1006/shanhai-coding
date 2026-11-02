@@ -1,5 +1,9 @@
 import type { LlmMessage, PreservedFact, RunId, SessionId, TokenCount } from '@shanhai/contracts';
-import { estimateCharsToTokens, IMAGE_TOKEN_ESTIMATE } from '@shanhai/contracts';
+import {
+  estimateCharsToTokens,
+  estimateTextTokens,
+  IMAGE_TOKEN_ESTIMATE,
+} from '@shanhai/contracts';
 import { allocateContextBudget } from './context-budget.ts';
 
 export interface ExternalizeResult {
@@ -62,19 +66,22 @@ export function countLlmMessageTokens(m: LlmMessage): TokenCount {
     let total = 0;
     for (const part of m.parts) {
       if (part.type === 'image') total += IMAGE_TOKEN_ESTIMATE;
-      else if (part.type === 'text') total += estimateCharsToTokens(part.text.length);
+      else if (part.type === 'text') total += estimateTextTokens(part.text);
     }
     return total;
   }
-  const contentChars =
-    typeof m.content === 'string' ? m.content.length : JSON.stringify(m.content ?? '').length;
+  // §M5-13.3：文本走「CJK/ASCII 分算」的估算器。
+  //   这里只用于**预算判定**（何时压缩、固定开销多大）—— 混算的 chars/3.5
+  //   会系统性低估约 20%，让压缩触发过晚，真实 token 冲过模型硬上限。
+  //   持久化裁剪那套（estimateMessagesTokens）保持原样，不受影响。
+  const content = typeof m.content === 'string' ? m.content : JSON.stringify(m.content ?? '');
   let toolChars = 0;
   if (m.toolCalls) {
     for (const c of m.toolCalls) {
       toolChars += c.name.length + JSON.stringify(c.args ?? {}).length + 24;
     }
   }
-  return estimateCharsToTokens(contentChars + toolChars);
+  return estimateTextTokens(content) + estimateCharsToTokens(toolChars);
 }
 
 export function countLlmMessagesTokens(messages: readonly LlmMessage[]): TokenCount {

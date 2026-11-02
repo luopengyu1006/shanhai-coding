@@ -14,7 +14,9 @@ import {
   type ModelsConfigFile,
   redactApiKey,
   removeModel,
+  resolveActiveCatalogEntry,
   resolveModelsConfigPath,
+  resolveWindowTokensFromCatalog,
   saveModelsConfigAt,
   setActiveModel,
   upsertModel,
@@ -64,6 +66,65 @@ describe('models-config', () => {
     it('不存在 → 返默认', () => {
       const cfg = loadModelsConfigAt(tmpDir);
       expect(cfg).toEqual(defaultModelsConfig());
+    });
+  });
+
+  // §M5-13.3：上下文窗口按模型卡解析（desktop 与 headless CLI 共用）
+  describe('resolveWindowTokensFromCatalog', () => {
+    it('按 activeModelId 取该卡片的 maxContext', () => {
+      let cfg = defaultModelsConfig();
+      cfg = upsertModel(cfg, makeEntry({ id: 'm-a', maxContext: 512_000 }));
+      cfg = upsertModel(cfg, makeEntry({ id: 'm-b', maxContext: 32_000 }));
+      cfg = setActiveModel(cfg, 'm-b');
+      saveModelsConfigAt(tmpDir, cfg);
+      expect(resolveWindowTokensFromCatalog(tmpDir)).toBe(32_000);
+    });
+
+    it('session 绑定的模型优先于 activeModelId', () => {
+      let cfg = defaultModelsConfig();
+      cfg = upsertModel(cfg, makeEntry({ id: 'm-a', maxContext: 512_000 }));
+      cfg = upsertModel(cfg, makeEntry({ id: 'm-b', maxContext: 32_000 }));
+      cfg = setActiveModel(cfg, 'm-b');
+      saveModelsConfigAt(tmpDir, cfg);
+      expect(resolveWindowTokensFromCatalog(tmpDir, 'm-a')).toBe(512_000);
+    });
+
+    it('没有 catalog / 没有 activeModelId → undefined（调用方回退默认窗口）', () => {
+      expect(resolveWindowTokensFromCatalog(tmpDir)).toBeUndefined();
+      saveModelsConfigAt(tmpDir, upsertModel(defaultModelsConfig(), makeEntry()));
+      expect(resolveWindowTokensFromCatalog(tmpDir)).toBeUndefined();
+    });
+
+    it('maxContext 非法（< 1000）→ undefined', () => {
+      let cfg = defaultModelsConfig();
+      cfg = upsertModel(cfg, makeEntry({ id: 'm-a', maxContext: 500 }));
+      cfg = setActiveModel(cfg, 'm-a');
+      // normalize 会丢掉非法卡片 → catalog 里没有 active → undefined
+      saveModelsConfigAt(tmpDir, cfg);
+      expect(resolveWindowTokensFromCatalog(tmpDir)).toBeUndefined();
+    });
+  });
+
+  describe('resolveActiveCatalogEntry', () => {
+    it('返回 activeModelId 对应的卡片', () => {
+      let cfg = defaultModelsConfig();
+      cfg = upsertModel(cfg, makeEntry({ id: 'm-a', model: 'gpt-4o' }));
+      cfg = setActiveModel(cfg, 'm-a');
+      saveModelsConfigAt(tmpDir, cfg);
+      expect(resolveActiveCatalogEntry(tmpDir)?.model).toBe('gpt-4o');
+    });
+
+    it('session 绑定的模型优先', () => {
+      let cfg = defaultModelsConfig();
+      cfg = upsertModel(cfg, makeEntry({ id: 'm-a', model: 'gpt-4o' }));
+      cfg = upsertModel(cfg, makeEntry({ id: 'm-b', model: 'MiniMax-M3' }));
+      cfg = setActiveModel(cfg, 'm-a');
+      saveModelsConfigAt(tmpDir, cfg);
+      expect(resolveActiveCatalogEntry(tmpDir, 'm-b')?.model).toBe('MiniMax-M3');
+    });
+
+    it('无 catalog → null', () => {
+      expect(resolveActiveCatalogEntry(tmpDir)).toBeNull();
     });
   });
 
