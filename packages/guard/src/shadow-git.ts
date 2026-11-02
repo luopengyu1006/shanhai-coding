@@ -28,10 +28,11 @@ import type {
   ShadowGitConfig,
   ShadowGitOptions,
 } from '@shanhai/contracts';
+import { resolveGitBinary } from './git-locator.ts';
 
 // ─── 1. ShellGitExecutor（生产）────────────────────
 export interface ShellGitExecutorOptions {
-  // git 二进制路径（默认 'git'）
+  // git 二进制路径（默认走 resolveGitBinary 定位器）
   gitBinary?: string;
   // 默认作者
   defaultAuthor?: string;
@@ -42,7 +43,7 @@ export class ShellGitExecutor implements GitExecutor {
   private readonly defaultAuthor: string;
 
   constructor(opts: ShellGitExecutorOptions = {}) {
-    this.binary = opts.gitBinary ?? 'git';
+    this.binary = opts.gitBinary ?? resolveGitBinary();
     this.defaultAuthor = opts.defaultAuthor ?? 'shanhai <noreply@shanhai.local>';
   }
 

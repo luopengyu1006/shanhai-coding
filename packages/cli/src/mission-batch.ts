@@ -10,6 +10,7 @@ import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
+import { locateGit, resolveGitBinary } from '@shanhai/guard';
 import {
   appendChangelogEntry,
   type ChangelogEntry,
@@ -510,6 +511,14 @@ function subInput(input: MissionBatchInput, taskId: string): MissionRunInput {
 }
 
 async function assertGitReady(workspace: string): Promise<void> {
+  // 先确认 git 可执行：否则下面所有 worktree / merge 调用都会以 spawn ENOENT 裸崩，
+  //   清理阶段还会残留临时 worktree 与分支。
+  if (!locateGit().ok) {
+    throw new MissionRunError(
+      'E_MISSION_PARALLEL_REQUIRES_GIT',
+      '并行模式需要 git（worktree 隔离与合并）：未找到 git 可执行文件，请安装 git 或设置 SHANHAI_GIT_PATH',
+    );
+  }
   if (!existsSync(join(workspace, '.git'))) {
     throw new MissionRunError(
       'E_MISSION_PARALLEL_REQUIRES_GIT',
@@ -603,7 +612,7 @@ async function runCommands(
 }
 
 async function git(cwd: string, args: readonly string[]): Promise<string> {
-  const { stdout } = await execFileP('git', [...args], {
+  const { stdout } = await execFileP(resolveGitBinary(), [...args], {
     cwd,
     maxBuffer: 20 * 1024 * 1024,
     windowsHide: true,

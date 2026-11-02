@@ -37,6 +37,7 @@ import {
 import { dirname, join, resolve, sep } from 'node:path';
 import type { CheckpointFileAction, SessionId } from '@shanhai/contracts';
 import { deriveProjectKeyId } from '@shanhai/contracts/utils/project-key';
+import { resolveGitBinary } from './git-locator.ts';
 
 export interface TurnSnapshotCommit {
   commit: string;
@@ -124,7 +125,9 @@ export class TurnSnapshotStore {
 
   constructor(opts: TurnSnapshotStoreOptions) {
     this.storageDir = opts.storageDir;
-    this.gitBinary = opts.gitBinary ?? 'git';
+    // 缺省走统一定位器（SHANHAI_GIT_PATH > PATH > well-known），
+    //   定位失败时退回裸 'git'，由 isAvailable() 统一判定「不可用」。
+    this.gitBinary = opts.gitBinary ?? resolveGitBinary();
     this.excludes = [...DEFAULT_EXCLUDES, ...(opts.excludes ?? [])];
     this.maxMergeBytes = opts.maxMergeBytes ?? DEFAULT_MAX_MERGE_BYTES;
     this.logger = opts.logger ?? (() => undefined);

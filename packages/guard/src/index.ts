@@ -5,6 +5,7 @@ export * from './classifier.ts';
 export * from './command-analyzer.ts';
 export * from './decision-cache.ts';
 export * from './file-backup-snapshot.ts';
+export * from './git-locator.ts';
 export * from './guard.ts';
 export * from './path-guard.ts';
 export * from './paths.ts';

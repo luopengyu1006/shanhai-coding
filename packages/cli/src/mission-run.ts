@@ -17,6 +17,7 @@ import {
   type LlmStreamChunk,
   type ProviderConfig,
 } from '@shanhai/contracts';
+import { resolveGitBinary } from '@shanhai/guard';
 import {
   type AcceptanceReport,
   type AddedLine,
@@ -1812,17 +1813,18 @@ async function tryGitCommit(
   if (!existsSync(join(workspace, '.git'))) {
     return { committed: false, commitId: null, reason: 'not a git repository' };
   }
+  const gitBin = resolveGitBinary();
   try {
     try {
-      await execFileP('git', ['add', '-A', '--', '.', ':(exclude).shanhai'], {
+      await execFileP(gitBin, ['add', '-A', '--', '.', ':(exclude).shanhai'], {
         cwd: workspace,
         windowsHide: true,
       });
     } catch {
-      await execFileP('git', ['add', '-A'], { cwd: workspace, windowsHide: true });
+      await execFileP(gitBin, ['add', '-A'], { cwd: workspace, windowsHide: true });
     }
-    await execFileP('git', ['commit', '-m', message], { cwd: workspace, windowsHide: true });
-    const { stdout } = await execFileP('git', ['rev-parse', '--short', 'HEAD'], {
+    await execFileP(gitBin, ['commit', '-m', message], { cwd: workspace, windowsHide: true });
+    const { stdout } = await execFileP(gitBin, ['rev-parse', '--short', 'HEAD'], {
       cwd: workspace,
       windowsHide: true,
     });

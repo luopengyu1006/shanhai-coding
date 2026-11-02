@@ -22,6 +22,7 @@
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { locateGit } from '@shanhai/guard';
 import { locateRipgrep } from '@shanhai/retrieval';
 import { loadConfig, resolveEffectiveProfile } from './config.ts';
 
@@ -31,6 +32,11 @@ export interface DoctorCheck {
   ok: boolean;
   detail: string;
   fix?: string;
+  /**
+   * 'warn' = 不影响可用性的降级项（如未安装 git：仅失去文件级回退）。
+   * 不计入失败数，也不会把退出码变成 11。
+   */
+  severity?: 'warn';
 }
 
 export interface DoctorReport {
@@ -70,7 +76,7 @@ export async function runDoctor(input: { dryRun: boolean; cwd: string; dataDir: 
   // 8. provider 连通性（仅当 profile 为 openai_compatible 且 apiKey 存在）
   checks.push(await checkProvider(input.dryRun));
 
-  const failed = checks.filter((c) => !c.ok).length;
+  const failed = checks.filter((c) => !c.ok && c.severity !== 'warn').length;
   const report: DoctorReport = {
     dryRun: input.dryRun,
     checks,
@@ -114,8 +120,22 @@ function checkCwdReadable(cwd: string): DoctorCheck {
 }
 
 function checkGit(): Promise<DoctorCheck> {
+  // 与运行时同一套定位逻辑：SHANHAI_GIT_PATH > PATH > 平台 well-known。
+  const located = locateGit();
+  if (!located.ok) {
+    // git 已从硬依赖降级为可选增强（缺失时只有提示词回退）：
+    //   记 warn，不拉红 doctor / 不影响退出码。
+    return Promise.resolve({
+      name: 'git',
+      ok: false,
+      severity: 'warn',
+      detail: '未找到 git：文件级回退不可用，已降级为仅提示词回退',
+      fix: '安装 git（https://git-scm.com/downloads），或设置 SHANHAI_GIT_PATH 指向 git 可执行文件',
+    });
+  }
+  const { binaryPath, source } = located.value;
   return new Promise<DoctorCheck>((resolve) => {
-    const proc = spawn('git', ['--version'], { stdio: 'pipe', shell: true });
+    const proc = spawn(binaryPath, ['--version'], { stdio: 'pipe', windowsHide: true });
     let out = '';
     proc.stdout?.on('data', (d: Buffer) => {
       out += d.toString('utf-8');
@@ -124,8 +144,9 @@ function checkGit(): Promise<DoctorCheck> {
       resolve({
         name: 'git',
         ok: false,
-        detail: `git 未找到：${e.message}`,
-        fix: '安装 git：https://git-scm.com/downloads',
+        severity: 'warn',
+        detail: `git 无法启动（${source}）：${e.message}`,
+        fix: '确认该文件可执行；或设置 SHANHAI_GIT_PATH 指向正确的 git',
       });
     });
     proc.on('close', (code) => {
@@ -133,8 +154,9 @@ function checkGit(): Promise<DoctorCheck> {
         resolve({
           name: 'git',
           ok: false,
+          severity: 'warn',
           detail: `git --version 退出码 ${code}；stdout 空`,
-          fix: '确认 git 在 PATH 中且可执行',
+          fix: '确认 git 可执行；或设置 SHANHAI_GIT_PATH 指向正确的 git',
         });
         return;
       }
@@ -144,11 +166,12 @@ function checkGit(): Promise<DoctorCheck> {
         resolve({
           name: 'git',
           ok: false,
+          severity: 'warn',
           detail: `git --version 输出无法解析：${out.trim()}`,
         });
         return;
       }
-      resolve({ name: 'git', ok: true, detail: `git version ${m[1]} (from PATH)` });
+      resolve({ name: 'git', ok: true, detail: `git version ${m[1]} (from ${source})` });
     });
     // 2s 超时：避免卡住整个 doctor
     setTimeout(() => {
@@ -160,6 +183,7 @@ function checkGit(): Promise<DoctorCheck> {
       resolve({
         name: 'git',
         ok: false,
+        severity: 'warn',
         detail: 'git --version 2s 超时',
         fix: '检查 antimalware 是否拦截 spawn',
       });

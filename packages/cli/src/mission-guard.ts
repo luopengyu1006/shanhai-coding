@@ -7,6 +7,7 @@ import { existsSync } from 'node:fs';
 import { readdir, readFile, stat } from 'node:fs/promises';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import { promisify } from 'node:util';
+import { locateGit } from '@shanhai/guard';
 import type { AddedLine, GuardConfig, GuardSnapshot, GuardViolation } from '@shanhai/kernel';
 
 const execFileP = promisify(execFile);
@@ -221,9 +222,23 @@ async function readUntrackedLines(absPath: string, workspace: string): Promise<A
   }
 }
 
+let warnedMissingGit = false;
+
 async function git(cwd: string, args: readonly string[]): Promise<string> {
   try {
-    const { stdout } = await execFileP('git', [...args], {
+    const located = locateGit();
+    if (!located.ok) {
+      // 不能静默：无 git 时 diff 恒为空，越界/作弊检测会形同虚设，
+      //   必须让用户在 stderr 看到「守护已降级」。
+      if (!warnedMissingGit) {
+        warnedMissingGit = true;
+        process.stderr.write(
+          '[mission-guard] 未找到 git：无法采集 diff，越界/作弊检测已降级（结果不可信）\n',
+        );
+      }
+      return '';
+    }
+    const { stdout } = await execFileP(located.value.binaryPath, [...args], {
       cwd,
       maxBuffer: 50 * 1024 * 1024,
       windowsHide: true,

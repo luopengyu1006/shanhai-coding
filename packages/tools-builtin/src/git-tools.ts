@@ -15,7 +15,7 @@ import {
   ToolExecutionError,
   ToolValidationError,
 } from '@shanhai/contracts';
-import { buildChildEnv } from '@shanhai/guard';
+import { buildChildEnv, resolveGitBinary } from '@shanhai/guard';
 import { externalizedRef, inlineResult, makeManifest } from './manifest.ts';
 
 const execFileP = promisify(execFile);
@@ -129,7 +129,7 @@ async function runGit(
   maxBytes?: number,
 ): Promise<{ stdout: string; stderr: string; code: number }> {
   try {
-    const { stdout, stderr } = await execFileP('git', args, {
+    const { stdout, stderr } = await execFileP(resolveGitBinary(), args, {
       cwd,
       // git 自身不装载外部代码，走 L0 即可；清洗掉宿主凭据变量，
       //   避免 `git log -p` 的输出意外把 token 带进 trace / prompt。
@@ -138,10 +138,15 @@ async function runGit(
     });
     return { stdout, stderr, code: 0 };
   } catch (e) {
-    const err_ = e as { stdout?: string; stderr?: string; code?: number };
+    const err_ = e as { stdout?: string; stderr?: string; code?: number | string };
+    // 未安装 git（或不在 PATH / 随包缺失）时 execFile 抛 ENOENT：
+    //   转成可执行的中文提示，而不是把 `spawn git ENOENT` 直接丢给模型。
+    const missing = err_.code === 'ENOENT' || /ENOENT/.test((e as Error).message ?? '');
     return {
       stdout: err_.stdout ?? '',
-      stderr: err_.stderr ?? (e as Error).message,
+      stderr: missing
+        ? '未找到 git 可执行文件：请安装 git（https://git-scm.com/downloads），或设置 SHANHAI_GIT_PATH 指向 git'
+        : (err_.stderr ?? (e as Error).message),
       code: typeof err_.code === 'number' ? err_.code : 1,
     };
   }
