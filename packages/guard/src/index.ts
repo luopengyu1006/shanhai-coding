@@ -1,6 +1,7 @@
 export const VERSION = '0.0.0';
 
 export * from './child-env.ts';
+export * from './classifier.ts';
 export * from './command-analyzer.ts';
 export * from './decision-cache.ts';
 export * from './file-backup-snapshot.ts';

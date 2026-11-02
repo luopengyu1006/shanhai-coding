@@ -2,8 +2,11 @@ import type {
   AllowScope,
   AuthorizeOutcome,
   AuthorizeRequest,
+  IsoTimestamp,
+  PermissionClassifierVerdict,
   PermissionDetail,
   PermissionEffect,
+  PermissionMode,
   PermissionPromptLevel,
   PermissionRule,
   PermissionTier,
@@ -12,6 +15,11 @@ import type {
 } from '@shanhai/contracts';
 import { canonicalStringify } from '@shanhai/contracts';
 import { sha256Hex } from '@shanhai/contracts/utils/sha256';
+import type {
+  PermissionClassificationInput,
+  PermissionClassificationPlan,
+  PermissionClassifier,
+} from './classifier.ts';
 import { type CacheStats, DecisionCache, makeDecisionKey } from './decision-cache.ts';
 import {
   buildExecutionPlan,
@@ -44,11 +52,44 @@ export interface GuardCacheOptions {
   ttlMs?: number;
 }
 
+export interface GuardDecisionEvent {
+  at: IsoTimestamp;
+  sessionId?: string;
+  runId?: string;
+  toolName: string;
+  tier: PermissionTier;
+  mode: PermissionMode;
+  classKey?: string;
+  reversible?: boolean;
+  outcome: 'allow' | 'ask' | 'deny';
+  via?: string;
+  promptLevel?: PermissionPromptLevel;
+  requiresReview?: boolean;
+  classifier?: PermissionClassifierVerdict;
+  findings?: Array<{ kind: string; severity: string }>;
+  latencyMs?: number;
+}
+
 export interface GuardOptions {
   workspaceRoot: string;
   additionalRoots?: string[];
   /** 权限决策缓存；默认开启，可用 enabled:false 关闭 */
   cache?: GuardCacheOptions;
+  /** 审批模式；缺省 balanced */
+  mode?: PermissionMode;
+  /**
+   * 删除是否可回滚：true = 运行时有写前快照（/ 回收站），
+   *   工作区内的删除可降级为 notice（仍会被快照兜底）。
+   *   缺省 false（保守：删除仍走 modal）。
+   */
+  reversibleDeletes?: boolean;
+  /** 灰色区分类器；缺省 undefined = 灰色区一律人工审核 */
+  classifier?: PermissionClassifier | null;
+  /** 分类器结果缓存 TTL（默认 10 分钟；按类别键命中） */
+  classifierCacheTtlMs?: number;
+  /** 决策审计回调（批量落盘 / 统计由装配层决定） */
+  onDecision?: (event: GuardDecisionEvent) => void;
+  now?: () => number;
 }
 
 export class Guard {
@@ -61,6 +102,14 @@ export class Guard {
   private readonly pathGuards = new Map<string, PathGuard>();
   private readonly cache: DecisionCache<AuthorizeOutcome> | null;
   private readonly rules = new Map<string, PermissionRule>();
+  private readonly classifier: PermissionClassifier | null;
+  private readonly classifierCache: DecisionCache<PermissionClassifierVerdict | null> | null;
+  /** `${runId}|${classKey}` → 过期时间戳（run 级授权） */
+  private readonly runAllowances = new Map<string, number>();
+  private readonly now: () => number;
+  private readonly onDecision: ((event: GuardDecisionEvent) => void) | undefined;
+  private mode: PermissionMode;
+  private reversibleDeletes: boolean;
   private yolo: GuardState['yolo'] = {
     active: false,
     workspaceRoot: null,
@@ -71,6 +120,11 @@ export class Guard {
   constructor(opts: GuardOptions) {
     this.workspaceRoot = opts.workspaceRoot;
     this.additionalRoots = opts.additionalRoots ?? [];
+    this.mode = opts.mode ?? 'balanced';
+    this.reversibleDeletes = opts.reversibleDeletes ?? false;
+    this.classifier = opts.classifier ?? null;
+    this.now = opts.now ?? Date.now;
+    this.onDecision = opts.onDecision;
     // Guard 允许绑定不存在的路径（测试 / 延迟创建），目录存在性校验在
     //   WorkspaceBinder.bind（用户选目录入口）做。
     this.binder = new WorkspaceBinder({
@@ -85,14 +139,26 @@ export class Guard {
             ...(opts.cache?.maxEntries !== undefined ? { maxEntries: opts.cache.maxEntries } : {}),
             ...(opts.cache?.ttlMs !== undefined ? { ttlMs: opts.cache.ttlMs } : {}),
           });
+    // 分类器结果按「操作类别」缓存：同类操作不重复调用 LLM（长任务的关键）。
+    this.classifierCache =
+      this.classifier === null
+        ? null
+        : new DecisionCache<PermissionClassifierVerdict | null>({
+            maxEntries: 512,
+            ttlMs: opts.classifierCacheTtlMs ?? 10 * 60 * 1000,
+          });
   }
 
   async authorize(req: AuthorizeRequest): Promise<AuthorizeOutcome> {
+    const start = this.now();
     const detail = req.detail;
     const binder = this.binderFor(req.workspaceRoot);
     const key = this.cacheKey(detail, binder);
     const cached = this.cache?.get(key);
-    if (cached) return cached;
+    if (cached) {
+      this.emitDecision(req, cached, start, undefined);
+      return cached;
+    }
 
     const plan = buildExecutionPlan({
       toolName: detail.toolName,
@@ -101,29 +167,77 @@ export class Guard {
       binder,
       ...(detail.effects !== undefined ? { effects: detail.effects } : {}),
     });
-    const findings = scanExecutionPlan({
+    const rawFindings = scanExecutionPlan({
       plan,
       binder,
       pathGuard: this.pathGuardFor(binder.root, binder),
     });
-    const enriched = withPlan(detail, plan);
+    const reversible = this.isReversible(plan, binder);
+    const findings = this.applyReversibility(rawFindings, plan, binder, reversible);
+    const enriched = withContext(withPlan(detail, plan), {
+      classKey: deriveClassKey(detail, plan, binder),
+      reversible,
+      mode: this.mode,
+    });
     const critical = findings.filter((f) => f.severity === 'critical');
 
-    // 关键项（越界执行 / 提权 / 破坏性 / 凭据目录）不可被 YOLO、allow 规则或缓存豁免：
-    //   每次都必须由人确认，因此不进缓存。
+    // 关键项（越界执行 / 提权 / 破坏性 / 凭据目录）不可被 YOLO、allow 规则、
+    //   分类器或缓存豁免：每次都必须由人确认，因此不进缓存。
     if (critical.length > 0) {
-      return {
-        allowed: 'ask',
-        request: withFindings(enriched, findings, true),
-        findings,
-        requiresReview: true,
-        promptLevel: 'modal',
-      };
+      const outcome = this.ask(enriched, findings, { requiresReview: true });
+      this.emitDecision(req, outcome, start, enriched);
+      return outcome;
     }
 
-    const outcome = this.decide(enriched, findings, binder, plan);
-    if (outcome.allowed !== 'ask') this.cache?.set(key, outcome);
+    const outcome = await this.decide(enriched, findings, binder, plan, req);
+    // run 级授权与 runId 绑定；缓存键不含 runId，若缓存会跨 run 泄漏
+    if (outcome.allowed === true && outcome.via !== 'run_allowance') {
+      this.cache?.set(key, outcome);
+    }
+    this.emitDecision(req, outcome, start, enriched);
     return outcome;
+  }
+
+  /** 决策审计：失败不影响判定（§0.1 hard rule 10） */
+  private emitDecision(
+    req: AuthorizeRequest,
+    outcome: AuthorizeOutcome,
+    start: number,
+    detail: PermissionDetail | undefined,
+  ): void {
+    if (this.onDecision === undefined) return;
+    const requestDetail = outcome.allowed === 'ask' ? outcome.request : detail;
+    try {
+      this.onDecision({
+        at: new Date(this.now()).toISOString() as IsoTimestamp,
+        ...(req.sessionId !== undefined ? { sessionId: req.sessionId } : {}),
+        ...(req.runId !== undefined ? { runId: req.runId } : {}),
+        toolName: req.detail.toolName,
+        tier: req.detail.tier,
+        mode: this.mode,
+        ...(requestDetail?.classKey !== undefined ? { classKey: requestDetail.classKey } : {}),
+        ...(requestDetail?.reversible !== undefined
+          ? { reversible: requestDetail.reversible }
+          : {}),
+        outcome: outcome.allowed === true ? 'allow' : outcome.allowed === false ? 'deny' : 'ask',
+        ...(outcome.allowed === true ? { via: outcome.via } : {}),
+        ...(outcome.allowed === 'ask' && outcome.promptLevel !== undefined
+          ? { promptLevel: outcome.promptLevel }
+          : {}),
+        ...(outcome.allowed === 'ask' && outcome.requiresReview === true
+          ? { requiresReview: true }
+          : {}),
+        ...(outcome.allowed === 'ask' && outcome.request.classifier !== undefined
+          ? { classifier: outcome.request.classifier }
+          : {}),
+        ...(outcome.allowed === 'ask' && outcome.findings !== undefined
+          ? { findings: outcome.findings.map((f) => ({ kind: f.kind, severity: f.severity })) }
+          : {}),
+        latencyMs: this.now() - start,
+      });
+    } catch {
+      // 审计失败不阻断工具调用
+    }
   }
 
   /** 取本会话的工作区绑定器；未指定 / 空串时退回默认根 */
@@ -153,19 +267,27 @@ export class Guard {
     return guard;
   }
 
-  private decide(
+  private async decide(
     detail: PermissionDetail,
     findings: SensitiveFinding[],
     binder: WorkspaceBinder,
     plan: ExecutionPlan,
-  ): AuthorizeOutcome {
+    req: AuthorizeRequest,
+  ): Promise<AuthorizeOutcome> {
     const viaYolo = this.authorizeViaYolo(detail, binder, plan);
     if (viaYolo !== null) return viaYolo;
 
     const viaRule = this.authorizeViaRule(detail);
     if (viaRule !== null) return viaRule;
 
+    // run 级授权：同一 run 内已批准的同类操作直接放行（critical 已在前面截断）
+    if (this.hasRunAllowance(detail, req)) {
+      return { allowed: true, via: 'run_allowance' };
+    }
+
     const insideWorkspace = !planOutsideWorkspace(plan, binder);
+    const onlyElevated = findings.every((f) => f.severity !== 'critical');
+    const reversibleDestructive = this.canDowngradeDestructive(plan, binder);
 
     // 只读命令：按执行计划判定（不再看命令前缀白名单）
     if (planHasOnlyReadonlyCommands(plan) && findings.length === 0 && insideWorkspace) {
@@ -189,20 +311,173 @@ export class Guard {
       return { allowed: true, via: 'declared_effects_safe' };
     }
 
-    // 步骤 4：提醒分级。
-    //   工作区内、无 critical 敏感项、且不含不可逆操作 → 弱提醒（notice）：
-    //   常规 write / execute 不必打断用户，规则不完备时也不会淹没弹窗。
-    //   elevated 级 finding（内联解释器 / 非法名等）只做提示，不升级为模态；
-    //   越界 / critical findings / destructive / 含删除意图 → 强提醒（modal）。
-    const hasCritical = findings.some((f) => f.severity === 'critical');
-    const promptLevel: PermissionPromptLevel =
-      !hasCritical && insideWorkspace && !hasIrreversibleIntent(plan) ? 'notice' : 'modal';
+    // L1.5-a：越界只读 → 弱提醒。读不改变任何状态，不必为它打断长任务；
+    //   凭据目录 / 外部脚本仍是 critical，已在上面被截断。
+    if (onlyElevated && isReadOnlyPlan(plan) && !insideWorkspace) {
+      return this.ask(detail, findings, { promptLevel: 'notice' });
+    }
+
+    // L1.5-b：工作区内、有写前快照（/ 回收站）的写入与删除 → 弱提醒（可回退）。
+    //   destructive 语义只有在该破坏确实来自「工作区内的文件删除」时才降级：
+    //   磁盘级破坏 / 没有文件路径的破坏性工具（如 git_branch delete）仍 modal。
+    //   仅覆盖 write / execute：network 等外部副作用没有「工作区内」语义，留给灰色区。
+    if (
+      onlyElevated &&
+      insideWorkspace &&
+      (detail.tier === 'write' || detail.tier === 'execute') &&
+      (!hasIrreversibleIntent(plan) || reversibleDestructive)
+    ) {
+      return this.ask(detail, findings, { promptLevel: 'notice' });
+    }
+
+    // 毁灭级语义（manifest destructive / 命令语义 destructive）不交给分类器：
+    //   即使模型说「可回滚」也不自动放行，必须人看（L0 边界的延伸）。
+    if (plan.effectiveTier === 'destructive') {
+      return this.ask(detail, findings);
+    }
+
+    // L2 灰色区：按审批模式收敛。
+    //   strict    → 全部人工（notice 也升级 modal）
+    //   open      → 除毁灭级（critical / destructive 语义）外自动放行
+    //   balanced  → 分类器裁决：low+可回滚放行；low 弱提醒；其余人工
+    if (this.mode === 'strict') return this.ask(detail, findings);
+    if (this.mode === 'open') {
+      return { allowed: true, via: 'mode_open' };
+    }
+    if (this.mode === 'balanced') {
+      const verdict = await this.classify(
+        detail,
+        findings,
+        binder,
+        plan,
+        req,
+        reversibleDestructive,
+      );
+      if (verdict !== null) {
+        const enriched = withClassifier(detail, verdict);
+        if (verdict.risk === 'low' && verdict.reversible) {
+          return { allowed: true, via: 'classifier' };
+        }
+        if (verdict.risk === 'low') {
+          return this.ask(enriched, findings, { promptLevel: 'notice' });
+        }
+        return this.ask(enriched, findings);
+      }
+    }
+    return this.ask(detail, findings);
+  }
+
+  /** 统一的 ask 出口：strict 模式在此把 notice 升级为 modal */
+  private ask(
+    detail: PermissionDetail,
+    findings: SensitiveFinding[],
+    opts: { requiresReview?: boolean; promptLevel?: PermissionPromptLevel } = {},
+  ): AuthorizeOutcome {
+    const requiresReview = opts.requiresReview === true;
+    const requested = opts.promptLevel ?? 'modal';
+    const promptLevel: PermissionPromptLevel = this.mode === 'strict' ? 'modal' : requested;
     return {
       allowed: 'ask',
-      request: withPromptLevel(withFindings(detail, findings, false), promptLevel),
+      request: withPromptLevel(withFindings(detail, findings, requiresReview), promptLevel),
       ...(findings.length > 0 ? { findings } : {}),
+      ...(requiresReview ? { requiresReview: true } : {}),
       promptLevel,
     };
+  }
+
+  /** 写前快照覆盖的删除是否可降级为 notice */
+  private canDowngradeDestructive(plan: ExecutionPlan, binder: WorkspaceBinder): boolean {
+    if (!this.reversibleDeletes) return false;
+    if (plan.commands.some((c) => c.riskFlags.includes('destructive_disk'))) return false;
+    const mutations = plan.paths.filter((p) => p.intent !== 'read');
+    if (mutations.length === 0) return false;
+    return mutations.every((p) => binder.contains(p.absolute));
+  }
+
+  private isReversible(plan: ExecutionPlan, binder: WorkspaceBinder): boolean {
+    if (!this.reversibleDeletes) return false;
+    return plan.paths.every((p) => p.intent === 'read' || binder.contains(p.absolute));
+  }
+
+  /** destructive_command 的 critical 仅在「可回退的工作区内删除」时降为 elevated */
+  private applyReversibility(
+    findings: SensitiveFinding[],
+    plan: ExecutionPlan,
+    binder: WorkspaceBinder,
+    reversible: boolean,
+  ): SensitiveFinding[] {
+    if (!reversible || !this.canDowngradeDestructive(plan, binder)) return findings;
+    return findings.map((f) =>
+      f.kind === 'destructive_command' && f.severity === 'critical'
+        ? {
+            ...f,
+            severity: 'elevated' as const,
+            detail: `${f.detail}（工作区内，已建立可回退点）`,
+          }
+        : f,
+    );
+  }
+
+  private async classify(
+    detail: PermissionDetail,
+    findings: SensitiveFinding[],
+    binder: WorkspaceBinder,
+    plan: ExecutionPlan,
+    req: AuthorizeRequest,
+    reversibleDestructive: boolean,
+  ): Promise<PermissionClassifierVerdict | null> {
+    if (this.classifier === null) return null;
+    const cacheKey = `${detail.classKey ?? detail.toolName}|${findings
+      .map((f) => `${f.kind}:${f.severity}`)
+      .sort()
+      .join(',')}`;
+    if (this.classifierCache !== null) {
+      const cached = this.classifierCache.get(cacheKey);
+      if (cached !== undefined) return cached;
+    }
+    const input: PermissionClassificationInput = {
+      mode: this.mode,
+      detail,
+      plan: toClassificationPlan(plan, binder),
+      findings,
+      reversible: this.isReversible(plan, binder) || reversibleDestructive,
+      workspaceRoot: binder.root,
+      ...(req.sessionId !== undefined ? { sessionId: req.sessionId } : {}),
+      ...(req.runId !== undefined ? { runId: req.runId } : {}),
+    };
+    let verdict: PermissionClassifierVerdict | null = null;
+    try {
+      verdict = normalizeVerdict(await this.classifier.classify(input));
+    } catch {
+      // 分类器失败 = 无法判断 → 交回人工（fail-closed）
+      verdict = null;
+    }
+    this.classifierCache?.set(cacheKey, verdict);
+    return verdict;
+  }
+
+  /** 记录「本次 run 内允许这一类操作」；runId 缺省时不做任何事 */
+  addRunAllowance(detail: PermissionDetail, runId: string, ttlMs = 12 * 60 * 60 * 1000): void {
+    if (detail.classKey === undefined || detail.classKey === '') return;
+    this.runAllowances.set(`${runId}|${detail.classKey}`, this.now() + ttlMs);
+  }
+
+  clearRunAllowance(runId: string): void {
+    for (const key of [...this.runAllowances.keys()]) {
+      if (key.startsWith(`${runId}|`)) this.runAllowances.delete(key);
+    }
+  }
+
+  private hasRunAllowance(detail: PermissionDetail, req: AuthorizeRequest): boolean {
+    if (req.runId === undefined || detail.classKey === undefined) return false;
+    const key = `${req.runId}|${detail.classKey}`;
+    const expiresAt = this.runAllowances.get(key);
+    if (expiresAt === undefined) return false;
+    if (expiresAt <= this.now()) {
+      this.runAllowances.delete(key);
+      return false;
+    }
+    return true;
   }
 
   private authorizeViaYolo(
@@ -259,6 +534,25 @@ export class Guard {
     this.cache?.clear();
   }
 
+  getMode(): PermissionMode {
+    return this.mode;
+  }
+
+  /** 切换审批模式（立即生效；清空缓存与分类器缓存） */
+  setMode(mode: PermissionMode): void {
+    if (mode === this.mode) return;
+    this.mode = mode;
+    this.cache?.clear();
+    this.classifierCache?.clear();
+  }
+
+  /** 运行时开关「删除可回滚」（写前快照就绪后由装配层调用） */
+  setReversibleDeletes(on: boolean): void {
+    if (on === this.reversibleDeletes) return;
+    this.reversibleDeletes = on;
+    this.cache?.clear();
+  }
+
   isYoloEnabled(): boolean {
     if (!this.yolo.active) return false;
     if (this.yolo.expiresAt != null && Date.now() > Date.parse(this.yolo.expiresAt)) {
@@ -297,7 +591,8 @@ export class Guard {
     // binder.root 参与键：两个项目里相同的相对路径不能互相命中缓存。
     const base = `${normalizePath(binder.root)}|${makeDecisionKey(detail, binder)}`;
     // YOLO 开关参与键：开关切换后旧决策自然失配（TTL 之外的第二道保险）
-    return `${base}|yolo=${this.isYoloEnabled() ? '1' : '0'}`;
+    // 审批模式同理：strict 下的「人工审核」不能命中 balanced 的自动放行结果。
+    return `${base}|yolo=${this.isYoloEnabled() ? '1' : '0'}|mode=${this.mode}`;
   }
 
   private yoloAppliesForWorkspace(workspaceRoot: string): boolean {
@@ -306,11 +601,28 @@ export class Guard {
   }
 
   private matchesRule(r: PermissionRule, detail: PermissionDetail): boolean {
+    // 类别规则优先：classKey 相等即命中（不依赖 args 的具体写法）
+    if (r.match.classKey !== undefined) {
+      return r.match.classKey === detail.classKey && this.matchesToolName(r, detail);
+    }
     return (
       this.matchesToolName(r, detail) &&
       this.matchesArgPatterns(r, detail) &&
-      this.matchesPathGlobs(r, detail)
+      this.matchesPathGlobs(r, detail) &&
+      this.matchesCommandPattern(r, detail)
     );
+  }
+
+  private matchesCommandPattern(r: PermissionRule, detail: PermissionDetail): boolean {
+    const pattern = r.match.commandPattern;
+    if (pattern === undefined) return true;
+    const command = detail.command ?? '';
+    if (command === '') return false;
+    try {
+      return new RegExp(pattern, 'i').test(command);
+    } catch {
+      return false;
+    }
   }
 
   private matchesToolName(r: PermissionRule, detail: PermissionDetail): boolean {
@@ -356,6 +668,161 @@ function withPlan(detail: PermissionDetail, plan: ExecutionPlan): PermissionDeta
       : {}),
     ...(risk.length > 0 ? { commandRisk: risk } : {}),
   };
+}
+
+function withContext(
+  detail: PermissionDetail,
+  ctx: { classKey: string; reversible: boolean; mode: PermissionMode },
+): PermissionDetail {
+  return { ...detail, ...ctx };
+}
+
+function withClassifier(
+  detail: PermissionDetail,
+  verdict: PermissionClassifierVerdict,
+): PermissionDetail {
+  return { ...detail, classifier: verdict };
+}
+
+/**
+ * 操作类别键：同工具 + 同命令形态 / 同目录 = 同一类。
+ *   - 普通命令：可执行体 + 至多两个子命令词（`npm run build`）
+ *   - 破坏性命令：优先按「删除目标所在目录」归类（run 级清理循环可复用）
+ *   - 路径型工具：按目标所在目录归类；工作区外的路径按绝对目录归类
+ *   - 其余：工具 + tier
+ */
+export function deriveClassKey(
+  detail: PermissionDetail,
+  plan: ExecutionPlan,
+  binder: WorkspaceBinder,
+): string {
+  const tool = detail.toolName;
+  const command = plan.commands.find((c) => c.raw.trim() !== '');
+  if (command !== undefined) {
+    const destructive =
+      command.riskFlags.includes('destructive_rm') ||
+      command.riskFlags.includes('destructive_disk');
+    if (destructive) {
+      const dir = mutationDir(plan, binder);
+      if (dir !== null) return `${tool}|rmdir:${dir}`;
+      return `${tool}|exact:${normalizeCommandForClass(command.raw, binder)}`;
+    }
+    const signature = commandSignature(command.raw);
+    if (signature !== '') return `${tool}|cmd:${signature}`;
+  }
+  const target = plan.paths.find((p) => p.intent !== 'read') ?? plan.paths[0];
+  if (target !== undefined) {
+    const rel = binder.relative(target.absolute);
+    if (rel !== null) return `${tool}|dir:${dirOf(rel)}`;
+    const abs = normalizePath(target.absolute);
+    return `${tool}|abs:${dirOf(abs)}`;
+  }
+  return `${tool}|tier:${detail.tier}`;
+}
+
+/** 「本会话 / 项目 / 全局允许」落规则时的匹配条件（破坏性命令只精确匹配） */
+export function deriveRuleMatch(detail: PermissionDetail): PermissionRule['match'] {
+  const destructive =
+    detail.commandRisk?.some((f) => f === 'destructive_rm' || f === 'destructive_disk') === true;
+  if (destructive && detail.command !== undefined) {
+    return {
+      toolName: detail.toolName,
+      commandPattern: `^\\s*${escapeRegExp(detail.command.trim())}\\s*$`,
+    };
+  }
+  if (detail.classKey !== undefined && detail.classKey !== '') {
+    return { toolName: detail.toolName, classKey: detail.classKey };
+  }
+  return { toolName: detail.toolName };
+}
+
+function mutationDir(plan: ExecutionPlan, binder: WorkspaceBinder): string | null {
+  const mutation = plan.paths.find((p) => p.intent !== 'read');
+  if (mutation === undefined) return null;
+  const rel = binder.relative(mutation.absolute);
+  if (rel !== null) return dirOf(rel);
+  return dirOf(normalizePath(mutation.absolute));
+}
+
+function dirOf(path: string): string {
+  const idx = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'));
+  return idx <= 0 ? '.' : path.slice(0, idx);
+}
+
+/** 命令类别签名：可执行体 + 至多两个非选项词 */
+function commandSignature(raw: string): string {
+  const tokens = raw
+    .trim()
+    .split(/\s+/)
+    .map((t) => stripQuotes(t))
+    .filter((t) => t !== '');
+  if (tokens.length === 0) return '';
+  const parts = [tokens[0]!.toLowerCase()];
+  for (let i = 1; i < tokens.length && parts.length < 3; i += 1) {
+    const token = tokens[i]!;
+    if (token.startsWith('-')) continue;
+    if (token.includes('/') || token.includes('\\') || token.includes(':')) continue;
+    parts.push(token.toLowerCase());
+  }
+  return parts.join(' ');
+}
+
+function normalizeCommandForClass(raw: string, binder: WorkspaceBinder): string {
+  let text = raw.trim().replace(/\s+/g, ' ').toLowerCase();
+  for (const root of [binder.root, ...binder.additionalRoots]) {
+    if (root === '') continue;
+    text = text.replace(new RegExp(escapeRegExp(root), 'gi'), '<ws>');
+  }
+  return text;
+}
+
+function stripQuotes(value: string): string {
+  const first = value[0];
+  if ((first === '"' || first === "'") && value.endsWith(first)) return value.slice(1, -1);
+  return value;
+}
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/** 只读计划：所有路径都是读、所有命令只读、无语义未知 */
+function isReadOnlyPlan(plan: ExecutionPlan): boolean {
+  if (plan.paths.some((p) => p.intent !== 'read')) return false;
+  return plan.commands.every((c) => c.readonly) && !plan.unknownSemantics;
+}
+
+function toClassificationPlan(
+  plan: ExecutionPlan,
+  binder: WorkspaceBinder,
+): PermissionClassificationPlan {
+  return {
+    toolName: plan.toolName,
+    tier: plan.tier,
+    effectiveTier: plan.effectiveTier,
+    unknownSemantics: plan.unknownSemantics,
+    summary: plan.summary,
+    commands: plan.commands.map((c) => ({
+      raw: c.raw.slice(0, 400),
+      readonly: c.readonly,
+      riskFlags: [...c.riskFlags],
+    })),
+    paths: plan.paths.map((p) => ({
+      raw: p.raw.slice(0, 300),
+      intent: p.intent,
+      insideWorkspace: binder.contains(p.absolute),
+    })),
+  };
+}
+
+function normalizeVerdict(value: unknown): PermissionClassifierVerdict | null {
+  if (typeof value !== 'object' || value === null) return null;
+  const obj = value as Record<string, unknown>;
+  const risk = obj['risk'];
+  if (risk !== 'low' && risk !== 'medium' && risk !== 'high') return null;
+  if (typeof obj['reversible'] !== 'boolean') return null;
+  const reasonCode = typeof obj['reasonCode'] === 'string' ? obj['reasonCode'] : '';
+  return { risk, reversible: obj['reversible'], reasonCode: reasonCode.slice(0, 120) };
 }
 
 function withFindings(
