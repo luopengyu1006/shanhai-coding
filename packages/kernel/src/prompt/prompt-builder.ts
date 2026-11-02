@@ -326,6 +326,12 @@ export class PromptBuilder {
       '# 工作记忆',
       input.workingMemory.renderedBlock || '(空)',
     ];
+    // 任务推进纪律：只给一行，避免长段落占用动态段 token。
+    if (input.workingMemory.renderedBlock.includes('<todos>')) {
+      lines.push(
+        '- 推进方式：开始一项先标 in_progress，完成立即标 completed，用 todo_patch 增量更新，不要最后批量回写。',
+      );
+    }
     if (activeSkill !== null) {
       lines.push('', `# 激活 Skill: ${activeSkill.name}`, activeSkill.renderedBody);
     }

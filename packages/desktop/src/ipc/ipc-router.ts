@@ -1837,12 +1837,15 @@ export class IpcRouter {
   private handleSessionTodos(sessionId: SessionId | undefined): unknown {
     if (!sessionId) return notFoundSessionError('session.todos');
     const snap = this.runtime.memoryService.snapshotWorkingMemory(sessionId);
-    const items = snap.todos.map((t) => ({
-      id: t.id,
-      content: t.content,
-      status: t.status === 'done' ? ('completed' as const) : t.status,
-      priority: t.priority,
-    }));
+    // 旧代际（archived）的任务不回到任务条：与 todo.updated / todo_read 的可见面一致。
+    const items = snap.todos
+      .filter((t) => t.archived !== true)
+      .map((t) => ({
+        id: t.id,
+        content: t.content,
+        status: t.status === 'done' ? ('completed' as const) : t.status,
+        priority: t.priority,
+      }));
     return { ok: true, result: { items, progress: tallyTodoProgress(items) } };
   }
 

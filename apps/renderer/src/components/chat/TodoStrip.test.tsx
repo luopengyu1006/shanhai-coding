@@ -18,7 +18,7 @@ describe('TodoStrip', () => {
     expect(renderToStaticMarkup(<TodoStrip items={[]} />)).toBe('');
   });
 
-  it('折叠时只展示进行中，其余只计数', () => {
+  it('折叠时展示进行中 + 后续待办，已完成只计数', () => {
     const html = renderToStaticMarkup(
       <TodoStrip
         items={[
@@ -29,12 +29,29 @@ describe('TodoStrip', () => {
       />,
     );
     expect(html).toContain('当前任务');
-    // 待办 / 已完成项折叠时不渲染，只留统计
-    expect(html).not.toContain('p1');
+    // 折叠态 = 当前正在做 + 接下来 2 项；已完成项只在统计里
+    expect(html).toContain('p1');
     expect(html).not.toContain('d1');
     expect(html).toContain('进行中 1 / 待办 1 / 已完成 1');
     expect(html).toContain('展开全部');
     expect(html).toContain('data-expanded="false"');
+  });
+
+  it('折叠态最多展示 3 项（当前 + 后续 2 项）', () => {
+    const html = renderToStaticMarkup(
+      <TodoStrip
+        items={[
+          item('a1', 'in_progress'),
+          item('p1', 'pending'),
+          item('p2', 'pending'),
+          item('p3', 'pending'),
+        ]}
+      />,
+    );
+    expect(html).toContain('a1');
+    expect(html).toContain('p1');
+    expect(html).toContain('p2');
+    expect(html).not.toContain('p3');
   });
 
   it('全部都是进行中时不渲染展开按钮', () => {
@@ -42,9 +59,9 @@ describe('TodoStrip', () => {
     expect(html).not.toContain('展开全部');
   });
 
-  it('没有进行中任务时展示空态行，但仍给出统计', () => {
+  it('没有待办任务时展示空态行，但仍给出统计', () => {
     const html = renderToStaticMarkup(<TodoStrip items={[item('d1', 'completed')]} />);
-    expect(html).toContain('没有进行中的任务');
+    expect(html).toContain('暂无待办任务');
     expect(html).toContain('已完成 1');
     // 全已完成 → 有可展开的历史项
     expect(html).toContain('展开全部');

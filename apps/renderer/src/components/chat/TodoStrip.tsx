@@ -45,8 +45,12 @@ export function TodoStrip({ items }: TodoStripProps): ReactNode {
 
   const ordered = [...items].sort((a, b) => STATUS_ORDER[a.status] - STATUS_ORDER[b.status]);
   const inProgress = ordered.filter((t) => t.status === 'in_progress');
-  const visible = expanded ? ordered : inProgress;
-  const canExpand = items.length > inProgress.length;
+  const pending = ordered.filter((t) => t.status === 'pending');
+  // 折叠态只给「当前正在做 + 接下来 2 项」，与注入视图一致：
+  //   任务条不再一次性铺满整张清单，模型/用户都聚焦在下一步。
+  const collapsedVisible = [...inProgress, ...pending].slice(0, 3);
+  const visible = expanded ? ordered : collapsedVisible;
+  const canExpand = items.length > collapsedVisible.length;
   const statsText = formatTodoProgress(tallyTodoProgress(items));
 
   return (
@@ -84,7 +88,7 @@ export function TodoStrip({ items }: TodoStripProps): ReactNode {
           ))}
         </ul>
       ) : (
-        <div className="todo-strip-empty">没有进行中的任务</div>
+        <div className="todo-strip-empty">暂无待办任务</div>
       )}
     </section>
   );
