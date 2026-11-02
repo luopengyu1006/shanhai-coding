@@ -196,7 +196,7 @@ describe('echo provider — 末尾消息提取（P0-4a 回归）', () => {
     const req: LlmRequest = {
       role: 'executor',
       messages: [
-        { role: 'system', content: '山海编码 system prompt' },
+        { role: 'system', content: '山海烛龙 system prompt' },
         { role: 'user', content: '帮我看看 greeting 函数' },
         // orchestrator P0-4a：动态段排在 messages 最末（user 之后）
         { role: 'system', content: '# 会话状态\n- Stage: explore\n\n# 工作记忆\n(空)' },

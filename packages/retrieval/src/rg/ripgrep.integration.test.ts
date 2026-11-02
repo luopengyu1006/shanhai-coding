@@ -338,7 +338,7 @@ describe.skipIf(realRgPath === null)('集成 B：真实 ripgrep 端到端', () =
       [
         "export const shanhaiToken = 'a';",
         'export function findToken() { return shanhaiToken; }',
-        'const msg = "山海编码 start";',
+        'const msg = "山海烛龙 start";',
         '',
       ].join('\n'),
       'utf8',
@@ -385,7 +385,7 @@ describe.skipIf(realRgPath === null)('集成 B：真实 ripgrep 端到端', () =
     expect(hits).toHaveLength(1);
     expect(hits[0]?.line).toBe(3);
     expect(hits[0]?.column).toBe(19);
-    expect(hits[0]?.text).toBe('const msg = "山海编码 start";');
+    expect(hits[0]?.text).toBe('const msg = "山海烛龙 start";');
   });
 
   it('caseInsensitive 开关改变命中集合', async () => {

@@ -74,7 +74,7 @@ const CASES: PreviewCase[] = [
       'zh-run-tools-name',
       'run_command',
       'data-streaming="true"',
-      '山海编码',
+      '山海烛龙',
     ],
   },
   {

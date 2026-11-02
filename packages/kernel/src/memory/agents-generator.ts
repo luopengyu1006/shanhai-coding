@@ -264,7 +264,7 @@ export function defaultMonorepoSkeleton(projectName: string): FullSkeletonInput 
         '禁止在 src/ 添加解释性注释（仅允许 TODO/正则说明/复杂度论证）',
       ],
       terminology: [
-        { term: 'shanhai', meaning: '山海编码项目代号（@shanhai/* scope）' },
+        { term: 'shanhai', meaning: '山海烛龙项目代号（@shanhai/* scope）' },
         { term: 'memory layer', meaning: 'working / longterm / project 三层（§7.1）' },
         { term: 'stage', meaning: 'explore / plan / implement / verify / review / cleanup 六态' },
       ],

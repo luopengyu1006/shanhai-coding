@@ -92,7 +92,7 @@ describe('Orchestrator prompt wiring (J-1/L0.1+L0.2)', () => {
     });
   }
 
-  it('sends system.core prompt (山海编码 Agent behavior) in req.messages[0]', async () => {
+  it('sends system.core prompt (山海烛龙 Agent behavior) in req.messages[0]', async () => {
     const captured: LlmRequest[] = [];
     const o = buildOrchestrator({ tools: buildTools(), capturedReq: captured });
     await o.start({
@@ -105,7 +105,7 @@ describe('Orchestrator prompt wiring (J-1/L0.1+L0.2)', () => {
     const firstMsg = firstReq.messages[0];
     expect(firstMsg).toBeDefined();
     expect(firstMsg?.role).toBe('system');
-    expect(firstMsg?.content).toContain('山海编码');
+    expect(firstMsg?.content).toContain('山海烛龙');
     expect(firstMsg?.content).toContain('行为准则');
     expect(firstMsg?.content).toContain('先理解再动手');
     expect(firstMsg?.content).toContain('finish_run');

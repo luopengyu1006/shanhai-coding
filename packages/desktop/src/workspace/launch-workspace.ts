@@ -78,7 +78,7 @@ export function buildTerminalLaunchSpec(
 }
 
 /**
- * 新开一个独立终端窗口；关掉山海编码后终端继续存活（unref）。
+ * 新开一个独立终端窗口；关掉山海烛龙后终端继续存活（unref）。
  *   返回 Promise：spawn 失败（终端不存在 / 权限不足）会 reject，让渲染层能提示，
  *   而不是静默什么都不发生。
  */

@@ -44,7 +44,7 @@
   },
   "build": {
     "appId": "dev.shanhai.coding",
-    "productName": "山海编码",
+    "productName": "山海烛龙",
     "electronDist": "node_modules/electron/dist",
     "artifactName": "${productName}-${version}-${os}-${arch}.${ext}",
     "asar": true,
@@ -96,7 +96,7 @@
       "perMachine": false,
       "allowToChangeInstallationDirectory": true,
       "createDesktopShortcut": true,
-      "shortcutName": "山海编码",
+      "shortcutName": "山海烛龙",
       "differentialPackage": false
     },
     "portable": {

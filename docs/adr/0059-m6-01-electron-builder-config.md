@@ -22,7 +22,7 @@ M6-01 electron-builder 三平台配置 + 图标 + asar + asarUnpack（§18.1）�
 ```
 
 §18.1 完整配置：
-- `appId: dev.shanhai.coding` / `productName: 山海编码`
+- `appId: dev.shanhai.coding` / `productName: 山海烛龙`
 - `asar: true` + `asarUnpack: [**/*.node, resources/bin/**, resources/native/**, resources/models/**, node_modules/web-tree-sitter/**, node_modules/better-sqlite3/**, node_modules/sqlite-vec/**]`
 - `files: [dist/**, electron-main.cjs, package.json, resources/**]`
 - `npmRebuild: true`

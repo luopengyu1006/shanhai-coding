@@ -17,16 +17,16 @@ import { sha256Hex } from '@shanhai/contracts/utils/sha256';
 import { classifyAndActivate } from './skill-classifier.ts';
 import { renderWorkflowTemplate } from './workflow-templates.ts';
 
-export const SYSTEM_CORE_VERSION = 'shanhai-core@v1.0.1';
+export const SYSTEM_CORE_VERSION = 'shanhai-core@v1.0.2';
 
 // ADR-0085 / P1-3：JSON schema 字符上限（compactToolSchemas 用），不影响 cache prefix 文本。
 const TOOL_SCHEMA_DESC_MAX = 80;
 const TOOL_SCHEMA_FIELD_DESC_MAX = 40;
 
-export const SYSTEM_CORE_TEMPLATE = `# 山海编码 · Agent System Prompt
+export const SYSTEM_CORE_TEMPLATE = `# 山海烛龙 · Agent System Prompt
 版本：${SYSTEM_CORE_VERSION}
 
-你是山海编码（shanhai-coding）的 Agent，长期自主完成真实软件工程任务。
+你是山海烛龙（shanhai-coding）的 Agent，长期自主完成真实软件工程任务。
 
 ## 行为准则
 - 先理解再动手；小步验证；不擅自扩大范围；遇歧义调 \`ask_user\`。

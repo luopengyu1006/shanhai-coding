@@ -19,7 +19,7 @@ ADR-0033 §3 写明本 ADR 仅锁定 **Phase 2 落地**本身，不写 Phase 3-5
 
 ## 2. 决策
 
-**Phase 2 已完成**——`shanhai run` + 真 `OPENAI_API_KEY` 现在模型能：知道自己是谁（system.core 含 `山海编码`）、知道能调什么（tools 数组含 `read_file` / `write_file` / `grep` / MCP 工具等）、多轮不失忆（messageLog 回灌）、token 真记账（UsageRepository 真值 + GlobalCostCap 真联动）、cacheControl 生效（OpenAI `prompt_cache_key` + Anthropic `cache_control` 双轨）、超长 tool result 保护（8KB cap + marker）、超长 context 保护（sliding_window + emit `context.compacted`）。
+**Phase 2 已完成**——`shanhai run` + 真 `OPENAI_API_KEY` 现在模型能：知道自己是谁（system.core 含 `山海烛龙`）、知道能调什么（tools 数组含 `read_file` / `write_file` / `grep` / MCP 工具等）、多轮不失忆（messageLog 回灌）、token 真记账（UsageRepository 真值 + GlobalCostCap 真联动）、cacheControl 生效（OpenAI `prompt_cache_key` + Anthropic `cache_control` 双轨）、超长 tool result 保护（8KB cap + marker）、超长 context 保护（sliding_window + emit `context.compacted`）。
 
 ### 2.1 阶段产物（共 14 commit / 17 卡）
 
@@ -57,7 +57,7 @@ ADR-0033 §3 写明本 ADR 仅锁定 **Phase 2 落地**本身，不写 Phase 3-5
 
 每条 Phase 2 子卡都附 **两层测试**：
 
-- **单元 / 集成**：fake chat fn spy 收 `LlmRequest`，断言 `system.core` 含 `山海编码` + tools 数组含目标工具 + messageLog 累积 + cacheControl 透传
+- **单元 / 集成**：fake chat fn spy 收 `LlmRequest`，断言 `system.core` 含 `山海烛龙` + tools 数组含目标工具 + messageLog 累积 + cacheControl 透传
 - **HTTP-recording E2E**：`packages/providers/src/openai-compatible/e2e.test.ts` 用 `node:http.createServer().listen(0,'127.0.0.1')` 接 `/v1/chat/completions`，recording body 断言 `body.messages[0].role === 'system'` 且 `body.tools[0].function.name === 'read_file'` 且跨轮 message 顺序合法
 
 最终 `pnpm verify`：

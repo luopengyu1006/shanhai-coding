@@ -487,7 +487,7 @@ describe('byteOffsetToColumn / stripLineTerminator / splitCompleteLines', () => 
   });
 
   it('含中文的行：字节偏移换算为字符列号（rg 实测 start=26 → 第 19 列）', () => {
-    const line = 'const msg = "山海编码 start";';
+    const line = 'const msg = "山海烛龙 start";';
     expect(byteOffsetToColumn(line, 26)).toBe(19);
     expect(byteOffsetToColumn(line, 13)).toBe(14);
   });
@@ -522,7 +522,7 @@ describe('parseRgJsonStream（跨 chunk 增量解码）', () => {
   });
 
   it('多字节字符被切在中间时不会变成 U+FFFD', async () => {
-    const line = matchLine('zh.ts', 2, 'const msg = "山海编码 start";', 26);
+    const line = matchLine('zh.ts', 2, 'const msg = "山海烛龙 start";', 26);
     const buf = Buffer.from(line, 'utf8');
     const cut = buf.indexOf(Buffer.from('山', 'utf8')) + 1; // 落在「山」的第二个字节后
     const stdout = new PassThrough();
@@ -531,7 +531,7 @@ describe('parseRgJsonStream（跨 chunk 增量解码）', () => {
     stdout.write(buf.subarray(cut));
     stdout.end();
     const hits = await collected;
-    expect(hits[0]?.text).toBe('const msg = "山海编码 start";');
+    expect(hits[0]?.text).toBe('const msg = "山海烛龙 start";');
     expect(hits[0]?.text).not.toContain('\uFFFD');
     expect(hits[0]?.column).toBe(19);
   });

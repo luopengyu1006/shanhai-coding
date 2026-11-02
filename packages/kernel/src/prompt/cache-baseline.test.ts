@@ -215,13 +215,15 @@ describe('Cache Prefix Baseline', () => {
     //
     // 🟢 BASELINE @ d6f05f9 (v1.87) — 此 snapshot 是稳定基线，任何使它漂移
     //    的改动必须 explicit 解释接受（更新 snapshot）或者回退。
+    // 📌 本次漂移原因：产品名改名「山海编码」→「山海烛龙」，system.core 文本随之
+    //    变化（字节数不变，仅内容 hash 变）→ 整条 cachePrefixHash 漂移。
     expect(profile).toMatchInlineSnapshot(`
       {
-        "cachePrefixHash": "0b5970937a6d1e264d4be21ade0e921c3074703b7abec2b1f8e26e445b3480dd",
+        "cachePrefixHash": "24371741856ba738bbb7b29eebe32aa221d3630e84f2fd37d62f168268b12c32",
         "prefixSections": [
           {
             "bytes": 454,
-            "hash": "aa1e0f16e5fb9b385cdab342406261dc7ae4a3f98459d09084d6ccecb304437c",
+            "hash": "3b131d09812d7cbb28ced80ef856e5f263c1b4ad9c91ede8c93b26c43c6814aa",
             "name": "system.core",
           },
           {

@@ -15,7 +15,7 @@ export function ChatMessagePreview(): ReactNode {
       <UserMessageBubble
         id="m1"
         senderRole="system"
-        text="山海编码 · shanhai-coding 已就绪"
+        text="山海烛龙 · shanhai-coding 已就绪"
         timestamp="2026-10-13T10:00:00.000Z"
       />
       <UserMessageBubble

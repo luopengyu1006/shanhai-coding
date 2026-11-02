@@ -116,7 +116,7 @@
 - **lint**：`pnpm lint` 0 errors
 - **typecheck**：`pnpm typecheck` 14 workspace 全过
 - **boundary**：`pnpm check:boundaries` 0 违规
-- **集成测试**（阶段必）：fake chat fn spy 收 `LlmRequest`，断言 system.core 段含 '山海编码' + tools 数组含 `read_file` / `write_file` / `grep` 等
+- **集成测试**（阶段必）：fake chat fn spy 收 `LlmRequest`，断言 system.core 段含 '山海烛龙' + tools 数组含 `read_file` / `write_file` / `grep` 等
 - **HTTP-recording E2E**（Phase 2 末尾必）：本地 `http.createServer().listen(0,'127.0.0.1')` 接 `/v1/chat/completions`，recording body，断言 `body.messages[0].role === 'system'` 且 `body.tools[0].function.name === 'read_file'`
 
 ---
