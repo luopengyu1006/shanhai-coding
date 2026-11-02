@@ -679,6 +679,21 @@ export class TurnCheckpointService {
 
   // ─── 4. 文件分析（归属 + 三方合并） ───────────────────────
 
+  /**
+   * 三方合并基线：目标点及之后「最近一次完整轮」的 post 快照。
+   *   * 不能用 latestWithFiles(session) 兜底到目标点之前：目标轮快照不完整
+   *     （有 pre 无 post）时，上一轮的 post 往往正好等于目标轮的 pre，
+   *     合并会判定「无需变更」→ 回退静默不还原任何文件。
+   *   * 目标点之后没有任何完整轮 → 返回 null，调用方退化为直接还原。
+   */
+  private baseCommitOf(cp: TurnCheckpoint): string | null {
+    let base: string | null = null;
+    for (const turn of this.repo.listTurnsAtOrAfter(cp.session_id, cp.created_at)) {
+      if (turn.post_commit !== null && turn.post_tree !== null) base = turn.post_commit;
+    }
+    return base;
+  }
+
   private async analyzeFiles(cp: TurnCheckpoint): Promise<{
     files: CheckpointPlanFile[];
     conflicts: string[];
@@ -706,7 +721,7 @@ export class TurnCheckpointService {
       const fallback = await this.git.diffTrees(cp.pre_tree as string, current.tree, ws);
       for (const d of fallback) attributed.add(d.path);
     }
-    const baseCommit = this.repo.latestWithFiles(cp.session_id)?.post_commit ?? null;
+    const baseCommit = this.baseCommitOf(cp);
     const files: CheckpointPlanFile[] = [];
     const conflicts: string[] = [];
     for (const relPath of attributed) {
@@ -754,7 +769,7 @@ export class TurnCheckpointService {
     counters: { restored: number; deleted: number; merged: number; conflicts: string[] },
   ): Promise<void> {
     const ws = cp.workspace_root;
-    const baseCommit = this.repo.latestWithFiles(cp.session_id)?.post_commit ?? null;
+    const baseCommit = this.baseCommitOf(cp);
     const restorePaths: string[] = [];
     for (const f of files) {
       if (f.action === 'restore') restorePaths.push(f.path);

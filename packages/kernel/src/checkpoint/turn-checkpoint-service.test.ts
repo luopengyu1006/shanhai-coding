@@ -478,6 +478,68 @@ describe('TurnCheckpointService', () => {
     expect(events.lastSeq(sidA)).toBe(aSeqBefore + 1);
   });
 
+  it('目标轮快照不完整（有 pre 无 post）→ 上一轮 post 与目标 pre 相同时仍能回退文件', async () => {
+    const ws = temp('sh-turn-ws-');
+    const dataDir = temp('sh-turn-data-');
+    write(ws, 'a.txt', 'a0');
+    const events = fakeEvents();
+    const sid = asSessionId('s_partial_rollback');
+    const { service, repo } = makeService({ dataDir, events });
+
+    // 第 1 轮：捕获快照但未改文件 → post 复用 pre 的 commit
+    const s1 = appendUser(events, sid, '只看一下');
+    service.beginTurn({
+      sessionId: sid,
+      workspaceRoot: ws,
+      promptAnchorSeq: s1,
+      truncateToSeq: s1 - 1,
+      inputText: '只看一下',
+    });
+    await service.barrier.beforeWrite({
+      sessionId: sid,
+      runId: 'r1' as never,
+      workspaceRoot: ws,
+      toolName: 'write_file',
+      permission: 'write',
+      args: { path: 'a.txt' },
+    });
+    await service.finalizeTurn({ sessionId: sid, runId: 'r1' as never, workspaceRoot: ws });
+
+    // 第 2 轮：捕获 pre 后改了文件，但应用在 finalize 之前被关闭
+    const s2 = appendUser(events, sid, '改 a');
+    const cp2 = service.beginTurn({
+      sessionId: sid,
+      workspaceRoot: ws,
+      promptAnchorSeq: s2,
+      truncateToSeq: s2 - 1,
+      inputText: '改 a',
+    });
+    await service.barrier.beforeWrite({
+      sessionId: sid,
+      runId: 'r2' as never,
+      workspaceRoot: ws,
+      toolName: 'write_file',
+      permission: 'write',
+      args: { path: 'a.txt' },
+    });
+    write(ws, 'a.txt', 'a1');
+
+    // 模拟重启：新实例收敛残留 pending 行，再进行回退
+    const { service: restarted } = makeService({ dataDir, events, repo });
+    await restarted.recoverIfNeeded();
+
+    const target = restarted.list(sid).find((v) => v.id === cp2);
+    expect(target?.status).toBe('partial');
+
+    const plan = await restarted.plan(sid, cp2);
+    expect(plan.canRollback).toBe(true);
+    expect(plan.degraded).toBe(true);
+    expect(plan.files).toEqual([{ path: 'a.txt', action: 'restore' }]);
+
+    await restarted.rollback({ sessionId: sid, checkpointId: cp2, confirm: true });
+    expect(read(ws, 'a.txt')).toBe('a0');
+  });
+
   it('重启恢复：残留 pending 行收敛为 partial（有 pre）/ ready（无 pre）', async () => {
     const ws = temp('sh-turn-ws-');
     const dataDir = temp('sh-turn-data-');
