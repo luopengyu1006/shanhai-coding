@@ -278,6 +278,8 @@ export interface ScratchpadItem {
 // §7.3 TodoStore 条目
 export type TodoStatus = 'pending' | 'in_progress' | 'done' | 'cancelled';
 export type TodoPriority = 'low' | 'medium' | 'high';
+/** 任务来源：user=用户明确要求 / model=模型规划 / compaction=压缩回填（仅存档）。 */
+export type TodoSource = 'user' | 'model' | 'compaction';
 export interface TodoItem {
   id: string;
   content: string;
@@ -289,6 +291,16 @@ export interface TodoItem {
    * 不能作为排序依据（ADR-0019 后续修复：P0-2）。
    */
   position?: number;
+  /** 任务来源；缺省 = 历史数据（legacy）。 */
+  source?: TodoSource;
+  /**
+   * 计划代际：新用户消息开启新代际（+1）。
+   *   注入 / 任务条只展示当前代际；旧代际未完成项被归档，不再推进。
+   *   缺省 / 0 = legacy（旧数据）。
+   */
+  planEpoch?: number;
+  /** true = 已归档（旧代际未完成项）；不注入、不出现在任务条与 todo_read。 */
+  archived?: boolean;
 }
 
 // §7.3 FileTouchSet 条目

@@ -2,6 +2,7 @@ import type {
   FailureRecoveryHint,
   ShanhaiError,
   TodoListItem,
+  TodoPatchItemInput,
   TodoProgress,
   Tool,
   ToolEffect,
@@ -352,6 +353,19 @@ export type TodoReadInput = Record<string, never>;
 export interface TodoReadOutput {
   /** 全量清单（pending / in_progress / completed / cancelled），按 position 排序 */
   items: TodoListItem[];
+  progress: TodoProgress;
+  meta: ToolOutputMeta;
+}
+
+/** todo_patch：按 id 增量改状态（不新建条目）。 */
+export interface TodoPatchInput {
+  patches: TodoPatchItemInput[];
+}
+
+export interface TodoPatchOutput {
+  /** 实际更新的条目数 */
+  updated: number;
+  /** 更新后全量统计 */
   progress: TodoProgress;
   meta: ToolOutputMeta;
 }

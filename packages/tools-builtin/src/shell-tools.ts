@@ -6,6 +6,7 @@ import {
   err,
   ok,
   type Result,
+  type TodoPatchItemInput,
   type TodoWriteItemInput,
   type Tool,
   ToolExecutionError,
@@ -31,6 +32,8 @@ import {
   type RunCommandOutput,
   type RunCommandShell,
   type ScratchpadWriteOutput,
+  type TodoPatchInput,
+  type TodoPatchOutput,
   type TodoReadInput,
   type TodoReadOutput,
   type TodoWriteInput,
@@ -699,6 +702,157 @@ export const todoWriteTool: Tool<TodoWriteInput, TodoWriteOutput> = {
     // P0-4：回显全量进度（含被保留的已完成历史），模型据此确认写入结果而无需再猜
     const progress = computeTodoProgress(svc.listTodos(ctx.sessionId));
     return ok({ count: input.items.length, progress, meta: emptyMeta() });
+  },
+};
+
+// 方案 A：增量状态机。一次 todo_write 建计划，之后用 todo_patch 按 id 推进，
+//   避免每轮整表回写（旧的「最后批量写」会让 UI 只看到最后一次变化）。
+export const todoPatchTool: Tool<TodoPatchInput, TodoPatchOutput> = {
+  manifest: makeManifest({
+    name: 'todo_patch',
+    title: 'Patch Todo Status',
+    description:
+      '按 id 增量更新任务状态：开始做某项标 in_progress，完成后立即标 completed，再推进下一项。',
+    whenToUse: '已有计划，只需推进某项状态时（每次只改发生变化的那几项）',
+    whenNotToUse: '新建 / 重排计划用 todo_write；只读清单用 todo_read',
+    permission: 'read',
+    // 走 WorkingMemoryService（内存），不触碰工作区文件
+    effects: [{ kind: 'in_process', scope: 'workspace' }],
+    stages: ['explore', 'plan', 'implement', 'verify', 'review', 'cleanup'],
+    tags: ['todo'],
+    concurrencySafe: false,
+    externalizesResult: false,
+    cost: { tier: 'low' },
+    schema: {
+      type: 'object',
+      required: ['patches'],
+      properties: {
+        patches: {
+          type: 'array',
+          description: `要更新的条目（最多 ${TODO_MAX_ITEMS} 条；只传 id + 新状态）`,
+          items: {
+            type: 'object',
+            required: ['id', 'status'],
+            properties: {
+              id: { type: 'string', description: 'todo_write / 注入块里显示的条目 id' },
+              status: {
+                type: 'string',
+                description: 'pending / in_progress / completed / cancelled',
+                enum: ['pending', 'in_progress', 'completed', 'cancelled'],
+              },
+            },
+          },
+        },
+      },
+    },
+    origin: 'builtin',
+    examples: [
+      {
+        description: '开始下一项',
+        input: {
+          patches: [
+            { id: 'todo-1', status: 'completed' },
+            { id: 'todo-2', status: 'in_progress' },
+          ],
+        },
+      },
+    ],
+    failureRecovery: [
+      {
+        errorCode: 'E_TOOL_NOT_FOUND',
+        nextAction:
+          'todo_patch needs the runtime WorkingMemoryService; skip it in this runtime or finish_run',
+        suggestedTool: 'finish_run',
+      },
+    ],
+    requiredCapabilities: ['working'],
+  }),
+  validate(input) {
+    if (!input || typeof input !== 'object')
+      return err(new ToolValidationError({ message: 'invalid input' }));
+    const i = input as Record<string, unknown>;
+    if (!Array.isArray(i['patches']))
+      return err(new ToolValidationError({ message: 'patches must be array' }));
+    if (i['patches'].length === 0) {
+      return err(new ToolValidationError({ message: 'patches must not be empty' }));
+    }
+    if (i['patches'].length > TODO_MAX_ITEMS) {
+      return err(
+        new ToolValidationError({
+          message: `patches exceeds limit ${TODO_MAX_ITEMS} (got ${i['patches'].length})`,
+        }),
+      );
+    }
+    const patches: TodoPatchItemInput[] = [];
+    const seenIds = new Set<string>();
+    let inProgressCount = 0;
+    for (let idx = 0; idx < i['patches'].length; idx += 1) {
+      const raw = i['patches'][idx];
+      if (!raw || typeof raw !== 'object') {
+        return err(new ToolValidationError({ message: `patches[${idx}] must be object` }));
+      }
+      const it = raw as Record<string, unknown>;
+      if (typeof it['id'] !== 'string' || it['id'].trim() === '') {
+        return err(new ToolValidationError({ message: `patches[${idx}].id required` }));
+      }
+      const id = it['id'].trim();
+      if (seenIds.has(id)) {
+        return err(new ToolValidationError({ message: `duplicate item id: ${id}` }));
+      }
+      seenIds.add(id);
+      const status = it['status'];
+      if (
+        status !== 'pending' &&
+        status !== 'in_progress' &&
+        status !== 'completed' &&
+        status !== 'cancelled'
+      ) {
+        return err(
+          new ToolValidationError({
+            message: `patches[${idx}].status must be pending/in_progress/completed/cancelled`,
+          }),
+        );
+      }
+      if (status === 'in_progress') inProgressCount += 1;
+      patches.push({ id, status });
+    }
+    if (inProgressCount > 1) {
+      return err(
+        new ToolValidationError({
+          message: `at most one item may be in_progress (got ${inProgressCount})`,
+        }),
+      );
+    }
+    return ok({ patches });
+  },
+  async execute(input, ctx): Promise<Result<TodoPatchOutput>> {
+    const svc = getWorkingMemoryService(ctx);
+    if (!svc || typeof svc.patchTodos !== 'function') {
+      return err(
+        withToolError(
+          new ToolServiceUnavailableError({
+            message:
+              'working memory service (patchTodos) not available; todo_patch requires runtime assembly',
+          }),
+          mkToolError({
+            toolErrorCode: 'service_unavailable',
+            message:
+              'working memory service is not assembled; todo_patch cannot run in this runtime',
+            retryable: false,
+            nextAction: 'Use todo_write instead, or ask the user to enable working-memory service',
+            details: { requiredCapability: 'working' },
+          }),
+        ),
+      );
+    }
+    try {
+      svc.patchTodos(ctx.sessionId, input.patches);
+    } catch (e) {
+      // 未知 id / 多个 in_progress 等由 kernel 服务 fail-loud；回灌模型让它改用 todo_write。
+      return err(new ToolExecutionError({ message: (e as Error).message }));
+    }
+    const progress = computeTodoProgress(svc.listTodos(ctx.sessionId));
+    return ok({ updated: input.patches.length, progress, meta: emptyMeta() });
   },
 };
 

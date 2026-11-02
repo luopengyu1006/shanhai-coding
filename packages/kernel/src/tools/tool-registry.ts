@@ -54,6 +54,7 @@ export const CORE_TOOL_NAMES = [
   'glob',
   'run_command',
   'todo_write',
+  'todo_patch',
   'subagent',
 ] as const;
 

@@ -37,6 +37,7 @@ import {
   reportProgressTool,
   runCommandTool,
   scratchpadWriteTool,
+  todoPatchTool,
   todoReadTool,
   todoWriteTool,
 } from './shell-tools.ts';
@@ -96,6 +97,7 @@ const _grepTool = withRun(grepTool);
 const _fileInfoTool = withRun(fileInfoTool);
 const _runCommandTool = withRun(runCommandTool);
 const _todoWriteTool = withRun(todoWriteTool);
+const _todoPatchTool = withRun(todoPatchTool);
 const _todoReadTool = withRun(todoReadTool);
 const _askUserTool = withRun(askUserTool);
 const _finishRunTool = withRun(finishRunTool);
@@ -158,6 +160,7 @@ export {
   _terminalReadTool as terminalReadTool,
   _terminalSendTool as terminalSendTool,
   _terminalStatusTool as terminalStatusTool,
+  _todoPatchTool as todoPatchTool,
   _todoReadTool as todoReadTool,
   _todoWriteTool as todoWriteTool,
   _writeFileTool as writeFileTool,
@@ -174,6 +177,7 @@ export const ALL_M1_TOOLS: readonly Tool[] = [
   _fileInfoTool,
   _runCommandTool,
   _todoWriteTool,
+  _todoPatchTool,
   _todoReadTool,
   _askUserTool,
   _finishRunTool,

@@ -10,6 +10,7 @@ import type {
   MemoryScope,
   MemoryUpdate,
   MemoryWriteInput,
+  TodoSource,
 } from './memory.ts';
 import type { PermissionTier } from './permission.ts';
 
@@ -329,6 +330,21 @@ export interface TodoListItem {
   content: string;
   status: 'pending' | 'in_progress' | 'completed' | 'cancelled';
   priority: 'low' | 'medium' | 'high';
+  /** 计划代际（todo_read 可据此区分当前计划与历史）；缺省 = legacy。 */
+  planEpoch?: number;
+  source?: TodoSource;
+}
+
+/** todo_patch 的单条增量：按 id 改状态，不新增 / 不删除。 */
+export interface TodoPatchItemInput {
+  id: string;
+  status: 'pending' | 'in_progress' | 'completed' | 'cancelled';
+}
+
+/** 开启新计划代际的结果：epoch 为新代际编号，archived 为被归档的旧代际未完成项数。 */
+export interface PlanEpochChange {
+  epoch: number;
+  archived: number;
 }
 
 /** 清单进度统计（todo_write / todo_read 输出，也是注入视图的统计行来源）。 */
@@ -380,6 +396,16 @@ export interface WorkingMemoryServiceHandle {
   replaceTodos(sessionId: SessionId, items: TodoWriteItemInput[], opts?: TodoReplaceOptions): void;
   listTodos(sessionId: SessionId): TodoListItem[];
   upsertScratchpad(sessionId: SessionId, text: string): void;
+  /**
+   * 增量更新状态（todo_patch 用）：按 id 改 status，不新建条目。
+   *   可选 —— 旧装配 / 测试替身未实现时，todo_patch 显式报服务不可用。
+   */
+  patchTodos?(sessionId: SessionId, patches: readonly TodoPatchItemInput[]): TodoListItem[];
+  /**
+   * 新用户消息开启新计划代际：旧代际未完成项归档，不再注入。
+   *   可选 —— 未实现时保持旧行为（不切换代际）。
+   */
+  startNewPlanEpoch?(sessionId: SessionId): PlanEpochChange;
 }
 
 // A-3 / ADR-0024：tools-builtin 的 memory_* 工具集经 ctx.services.memory 注入长期记忆

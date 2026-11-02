@@ -9,6 +9,7 @@ export const CORE_M1_TOOL_NAMES = [
   'file_info',
   'run_command',
   'todo_write',
+  'todo_patch',
   'ask_user',
   'finish_run',
   'artifact_read',

@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import type {
   SessionId,
   TodoListItem,
+  TodoPatchItemInput,
   TodoWriteItemInput,
   ToolExecutionContext,
   ToolServices,
@@ -40,6 +41,7 @@ import {
   scratchpadWriteTool,
   TODO_MAX_CONTENT_CHARS,
   TODO_MAX_ITEMS,
+  todoPatchTool,
   todoReadTool,
   todoWriteTool,
 } from './shell-tools.ts';
@@ -73,17 +75,21 @@ function makeWorkingStub(initial: TodoListItem[] = []): {
       opts?: { pruneCompleted?: boolean },
     ): void;
     listTodos(sessionId: SessionId): TodoListItem[];
+    patchTodos(sessionId: SessionId, patches: readonly TodoPatchItemInput[]): TodoListItem[];
     upsertScratchpad(sessionId: SessionId, text: string): void;
   };
   replaceCalls: Array<{ items: TodoWriteItemInput[]; opts?: { pruneCompleted?: boolean } }>;
+  patchCalls: TodoPatchItemInput[][];
 } {
   let items: TodoListItem[] = [...initial];
   const replaceCalls: Array<{
     items: TodoWriteItemInput[];
     opts?: { pruneCompleted?: boolean };
   }> = [];
+  const patchCalls: TodoPatchItemInput[][] = [];
   return {
     replaceCalls,
+    patchCalls,
     handle: {
       replaceTodos(_sessionId, next, opts) {
         const kept =
@@ -102,6 +108,15 @@ function makeWorkingStub(initial: TodoListItem[] = []): {
         replaceCalls.push(opts === undefined ? { items: next } : { items: next, opts });
       },
       listTodos() {
+        return items;
+      },
+      patchTodos(_sessionId, patches) {
+        patchCalls.push([...patches]);
+        const byId = new Map(patches.map((p) => [p.id, p.status]));
+        items = items.map((t) => {
+          const status = byId.get(t.id);
+          return status === undefined ? t : { ...t, status };
+        });
         return items;
       },
       upsertScratchpad() {},
@@ -635,6 +650,59 @@ describe('M1 core tools', () => {
     const r = await runTool(todoReadTool, {}, ctx);
     expect(r.ok).toBe(false);
     if (!r.ok) expect(r.error.message).toMatch(/working memory service not available/);
+  });
+
+  // ── 方案 A：todo_patch 增量推进 ────────────────────────
+  it('todo_patch validate 拒绝空 / 重复 id / 多个 in_progress', () => {
+    expect(todoPatchTool.validate({ patches: [] }).ok).toBe(false);
+    expect(
+      todoPatchTool.validate({
+        patches: [
+          { id: 'a', status: 'done' },
+          { id: 'a', status: 'pending' },
+        ],
+      }).ok,
+    ).toBe(false);
+    const many = todoPatchTool.validate({
+      patches: [
+        { id: 'a', status: 'in_progress' },
+        { id: 'b', status: 'in_progress' },
+      ],
+    });
+    expect(many.ok).toBe(false);
+    if (!many.ok) expect(many.error.message).toMatch(/at most one/);
+  });
+
+  it('todo_patch 更新状态并返回进度', async () => {
+    const stub = makeWorkingStub([
+      { id: 'a', content: 'A', status: 'in_progress', priority: 'high' },
+      { id: 'b', content: 'B', status: 'pending', priority: 'medium' },
+    ]);
+    const { ctx } = makeCtx(dir);
+    ctx.services.working = stub.handle as never;
+    const r = await runTool(
+      todoPatchTool,
+      {
+        patches: [
+          { id: 'a', status: 'completed' },
+          { id: 'b', status: 'in_progress' },
+        ],
+      },
+      ctx,
+    );
+    expect(r.ok).toBe(true);
+    if (r.ok) {
+      expect(r.value.updated).toBe(2);
+      expect(r.value.progress).toEqual({ pending: 0, in_progress: 1, completed: 1, cancelled: 0 });
+    }
+    expect(stub.patchCalls).toHaveLength(1);
+  });
+
+  it('todo_patch returns err when working-memory service is not assembled', async () => {
+    const { ctx } = makeCtx(dir);
+    const r = await runTool(todoPatchTool, { patches: [{ id: 'a', status: 'completed' }] }, ctx);
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.error.message).toMatch(/working memory service/);
   });
 
   it('scratchpad_write returns err when working-memory service is not assembled (B-02)', async () => {
