@@ -260,6 +260,8 @@ function makeService(params: {
   dataDir: string;
   events: ReturnType<typeof fakeEvents>;
   repo?: ReturnType<typeof fakeRepo>;
+  /** 注入替代快照存储（模拟 git 缺失等场景） */
+  git?: unknown;
 }): { service: TurnCheckpointService; repo: ReturnType<typeof fakeRepo> } {
   const repo = params.repo ?? fakeRepo();
   const service = new TurnCheckpointService({
@@ -267,6 +269,7 @@ function makeService(params: {
     repo: repo as never,
     events: params.events as never,
     sessions: { updateLastEventSeq: () => undefined } as never,
+    ...(params.git !== undefined ? { git: params.git as never } : {}),
   });
   return { service, repo };
 }
@@ -516,6 +519,62 @@ describe('TurnCheckpointService', () => {
     expect(repo.getById(cpWritten)?.status).toBe('partial');
     expect(repo.getById(cpWritten)?.error).toBe('app_interrupted_before_finalize');
     expect(repo.getById(cpReadonly)?.status).toBe('ready');
+  });
+
+  it('git 不可用 → 写操作不被阻断，降级为仅提示词回退', async () => {
+    const ws = temp('sh-turn-ws-');
+    const dataDir = temp('sh-turn-data-');
+    write(ws, 'a.txt', 'a0');
+    const events = fakeEvents();
+    let captureCalled = false;
+    const { service } = makeService({
+      dataDir,
+      events,
+      git: {
+        isAvailable: async () => false,
+        capture: async () => {
+          captureCalled = true;
+          throw new Error('捕获不应被调用');
+        },
+      },
+    });
+    const sid = asSessionId('s_nogit');
+    const seqBefore = events.lastSeq(sid);
+    const seqUser = appendUser(events, sid, '改 a');
+    const cpId = service.beginTurn({
+      sessionId: sid,
+      workspaceRoot: ws,
+      promptAnchorSeq: seqUser,
+      truncateToSeq: seqBefore,
+      inputText: '改 a',
+    });
+
+    // 关键：无 git 不再 fail-closed（旧行为会返回 ok:false 并阻断写入）
+    const gate = await service.barrier.beforeWrite({
+      sessionId: sid,
+      runId: 'r1' as never,
+      workspaceRoot: ws,
+      toolName: 'write_file',
+      permission: 'write',
+      args: { path: join(ws, 'a.txt') },
+    });
+    expect(gate.ok).toBe(true);
+    expect(captureCalled).toBe(false);
+    expect(await service.isFileSnapshotAvailable()).toBe(false);
+
+    write(ws, 'a.txt', 'a1');
+    await service.finalizeTurn({ sessionId: sid, runId: 'r1' as never, workspaceRoot: ws });
+
+    const view = service.list(sid).find((v) => v.id === cpId);
+    expect(view?.status).toBe('ready');
+    expect(view?.hasFileSnapshot).toBe(false);
+    expect(view?.hasPromptRollback).toBe(true);
+
+    // 提示词回退仍然可用
+    const plan = await service.plan(sid, cpId);
+    expect(plan.canRollback).toBe(true);
+    expect(plan.files).toEqual([]);
+    expect(plan.discardedMessages).toBe(1);
   });
 });
 

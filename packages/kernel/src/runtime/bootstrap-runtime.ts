@@ -71,7 +71,14 @@ import {
   newToolCallId,
 } from '@shanhai/contracts';
 import { deriveProjectKeyId } from '@shanhai/contracts/utils/project-key';
-import { createSnapshotSelector, Guard, type SnapshotSelector } from '@shanhai/guard';
+import {
+  createSnapshotSelector,
+  deriveRuleMatch,
+  Guard,
+  HeuristicPermissionClassifier,
+  type PermissionClassifier,
+  type SnapshotSelector,
+} from '@shanhai/guard';
 import {
   EmbeddingDownloader,
   MockLocalEmbeddingAdapter,
@@ -158,6 +165,8 @@ import { renderWorkingMemoryForInjection } from '../memory/working-memory-inject
 import { LoopGuard } from '../orchestrator/loop-guard.ts';
 import { StageDetector } from '../orchestrator/stage-detector.ts';
 import { loadProjectKnowledge } from '../prompt/project-knowledge-loader.ts';
+import { createLlmPermissionClassifier } from '../security/llm-permission-classifier.ts';
+import { PermissionAuditLog } from '../security/permission-audit.ts';
 import {
   createTaskQueue,
   createTaskScheduler,
@@ -281,6 +290,8 @@ export interface RuntimeHandle {
   clearUncommittedSnapshot: () => Promise<void>;
   // M5-15.1：Guard（权限决策 + YOLO 三要素 + 不可豁免项）
   guard: Guard;
+  // 权限决策审计（JSONL + 内存聚合；summary() 给出候选规则）
+  permissionAudit: PermissionAuditLog;
   // A-2 / ADR-0023：语义通道（mock embedding + cosine-js 后端）。可被上层 / 测试访问
   semanticService: SemanticSearchService;
   // A-2 / ADR-0023：vector 后端（cosine-js）；semantic indexer 装配（M5-22）时直接写入
@@ -380,6 +391,18 @@ export interface RuntimeBootstrapOptions {
    *   让工作区内的常规写入/执行同样经过审批网关。默认 false（交互式 UI 不被打断）。
    */
   forcePermissionPrompt?: boolean;
+  /**
+   * 审批模式（三档）：strict / balanced / open。缺省 balanced。
+   *   strict  = 规则判不了就人工；balanced = 灰色区交给分类器；open = 除毁灭级全放行。
+   */
+  permissionMode?: import('@shanhai/contracts').PermissionMode;
+  /**
+   * 灰色区分类器实现：'llm'（默认，需 providers.chat）/ 'heuristic' / 'off'。
+   *   没有 provider 时 llm 自动降级为 heuristic（仍不会放行不确定操作）。
+   */
+  permissionClassifier?: 'llm' | 'heuristic' | 'off';
+  /** 分类器单次调用超时（毫秒，默认 8000） */
+  permissionClassifierTimeoutMs?: number;
   // M3-02：测试旁路开关。当为 true 时 bootstrapRuntime 用 MockLocalEmbeddingAdapter
   //   替代 OnnxLocalEmbeddingAdapter（避免测试环境必须下载真实 ONNX 模型）。
   //   生产代码路径不应设置此标志（QQ-0006/ADR-0018：禁止静默占位）。
@@ -573,7 +596,8 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
   //   不可豁免项：destructive 类工具永远 ask，即使 YOLO（§11.2 规则 4）
   //   工作区外：永远 ask（§11.2 规则 3）
   //   集成：runtime-bootstrap 暴露 guard 字段给上层调用 setYolo / revoke / 添加规则
-  const guard = await buildGuardAndYolo(workspaceRoot, opts);
+  const permissionAudit = new PermissionAuditLog(`${opts.dataDir}/permission-audit.jsonl`);
+  const guard = await buildGuardAndYolo(workspaceRoot, opts, permissionAudit);
 
   // J-1 / ADR-0033 · L1.4：StageDetector + LoopGuard 实例化（heuristic 默认；classifier 关闭）
   //   这两个对象随 run 推进持续更新 state；assembleContext 闭包直接 close over 它们读最新值
@@ -667,6 +691,10 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
   // M5-03.1 + P0-2 / ADR-0032：构造 ToolPipeline + orchestrator。
   //   拆出 helper 以让 bootstrapRuntime 的 cognitive complexity ≤ 15。
   const headlessAutoApprove = opts.headlessAutoApprove ?? true;
+  // 写前回退点可用 → 工作区内删除可降级为 notice（仍由快照兜底）。
+  //   barrier 恒存在，真正决定「能不能兜底」的是 git 是否可用：
+  //   无 git 时文件快照缺失，删除必须回到需审批，不能按可回滚放行。
+  guard.setReversibleDeletes(await turnCheckpoints.isFileSnapshotAvailable());
   const pipeline = buildHeadlessToolPipeline(
     guard,
     kernelSnapshotPort,
@@ -675,6 +703,7 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
     opts.requestPermissionDecision,
     turnCheckpoints.barrier,
     opts.forcePermissionPrompt ?? false,
+    permissionAudit,
   );
 
   // §19 M5-17 / ADR-0051：tracer 缺省自建 TracerImpl（进程内）；通过 onSpanEnd sink
@@ -1163,6 +1192,8 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
     taskQueue,
     taskScheduler,
     guard,
+    // 权限决策审计：summary() 给出「反复被打断的类别」与候选规则
+    permissionAudit,
     semanticService,
     vectorBackend,
     embeddingBackend,
@@ -1275,8 +1306,14 @@ function buildBuiltinToolRegistry(includeSkills: boolean): ToolRegistry {
 async function buildGuardAndYolo(
   workspaceRoot: string,
   opts: RuntimeBootstrapOptions,
+  audit: PermissionAuditLog,
 ): Promise<Guard> {
-  const guard = new Guard({ workspaceRoot });
+  const guard = new Guard({
+    workspaceRoot,
+    mode: opts.permissionMode ?? 'balanced',
+    classifier: buildPermissionClassifier(opts),
+    onDecision: (event) => audit.record(event),
+  });
   if (opts.yolo?.enabled === true) {
     await guard.setYolo(true, {
       workspaceRoot,
@@ -1289,6 +1326,26 @@ async function buildGuardAndYolo(
     process.stderr.write(`${notice}\n`);
   }
   return guard;
+}
+
+/**
+ * 灰色区分类器装配：
+ *   - 'off'       → null（灰色区一律人工）
+ *   - 'heuristic' → 确定性兜底（只敢判 low 的是只读 / 工作区内可回滚）
+ *   - 'llm'       → 有 provider 用 LLM，没有 provider 自动降级 heuristic
+ */
+function buildPermissionClassifier(opts: RuntimeBootstrapOptions): PermissionClassifier | null {
+  const kind = opts.permissionClassifier ?? 'llm';
+  if (kind === 'off') return null;
+  if (kind === 'heuristic') return new HeuristicPermissionClassifier();
+  const chat = opts.providers?.chat;
+  if (chat === undefined) return new HeuristicPermissionClassifier();
+  return createLlmPermissionClassifier({
+    chat: chat as unknown as Parameters<typeof createLlmPermissionClassifier>[0]['chat'],
+    ...(opts.permissionClassifierTimeoutMs !== undefined
+      ? { timeoutMs: opts.permissionClassifierTimeoutMs }
+      : {}),
+  });
 }
 
 // A-1 / ADR-0022 + A-2 / ADR-0023：retrieval + semantic 通道装配（拆出以让主函数 cognitive complexity ≤ 15）
@@ -1916,10 +1973,11 @@ function buildHeadlessToolPipeline(
   ) => Promise<PermissionDecision>,
   preWriteBarrier?: import('../tools/tool-pipeline.ts').PreWriteSnapshotBarrier,
   forcePermissionPrompt = false,
+  audit?: PermissionAuditLog,
 ): ToolPipeline {
   const authorize: AuthorizeAdapter = {
     async authorize(req): Promise<
-      | { allowed: true }
+      | { allowed: true; via?: string }
       | {
           allowed: 'ask';
           request: PermissionDetail;
@@ -1931,8 +1989,10 @@ function buildHeadlessToolPipeline(
       const outcome = await guard.authorize({
         detail: req.detail,
         ...(req.workspaceRoot !== undefined ? { workspaceRoot: req.workspaceRoot } : {}),
+        ...(req.sessionId !== undefined ? { sessionId: req.sessionId } : {}),
+        ...(req.runId !== undefined ? { runId: req.runId } : {}),
       });
-      if (outcome.allowed === true) return { allowed: true };
+      if (outcome.allowed === true) return { allowed: true, via: outcome.via };
       if (outcome.allowed === false) {
         return { allowed: false, reason: outcome.reason };
       }
@@ -1985,6 +2045,12 @@ function buildHeadlessToolPipeline(
       detail: PermissionDetail,
       decision: PermissionDecision,
     ) => Promise<void> | void;
+    allowForRun?: (detail: PermissionDetail, runId: string) => void;
+    onPermissionDecided?: (
+      detail: PermissionDetail,
+      decision: PermissionDecision,
+      ctx: import('@shanhai/contracts').ToolExecutionContext,
+    ) => void;
   } = {
     authorize,
     snapshot,
@@ -2024,15 +2090,43 @@ function buildHeadlessToolPipeline(
     ...(preWriteBarrier ? { preWriteBarrier } : {}),
     ...(forcePermissionPrompt ? { forcePermissionPrompt: true } : {}),
   };
-  // 「本会话 / 项目 / 全局允许」→ 落成 Guard 规则；critical 由 pipeline 侧拦截
+  // 「本会话 / 项目 / 全局允许」→ 落成「类别规则」（tool + classKey 或精确命令），
+  //   而不是「允许整个工具」；重复类别不重复落盘。
   opts.rememberPermission = async (detail, decision) => {
+    if (decision.scope === 'run') return;
+    const match = deriveRuleMatch(detail);
+    const exists = guard
+      .listRules()
+      .some(
+        (r) =>
+          r.effect === 'allow' &&
+          r.match.toolName === match.toolName &&
+          r.match.classKey === match.classKey &&
+          r.match.commandPattern === match.commandPattern,
+      );
+    if (exists) return;
     await guard.addRule({
       scope: decision.scope,
       projectKey: null,
       sessionId: null,
-      match: { toolName: detail.toolName },
+      match,
       effect: 'allow',
       fingerprint: '',
+    });
+  };
+  // 「本次任务允许」→ Guard 内按 runId + classKey 记住，不写长期规则
+  opts.allowForRun = (detail, runId) => guard.addRunAllowance(detail, runId);
+  // 人工决策审计：后续可用 audit.summary() 找出「批准率高的类别」沉淀为规则
+  opts.onPermissionDecided = (detail, decision, ctx) => {
+    audit?.recordHuman({
+      at: new Date().toISOString(),
+      ...(ctx.sessionId !== undefined ? { sessionId: ctx.sessionId } : {}),
+      ...(ctx.runId !== undefined ? { runId: ctx.runId } : {}),
+      toolName: detail.toolName,
+      ...(detail.classKey !== undefined ? { classKey: detail.classKey } : {}),
+      effect: decision.effect === 'allow' ? 'allow' : 'deny',
+      scope: decision.scope,
+      ...(detail.requiresReview === true ? { requiresReview: true } : {}),
     });
   };
   if (interactiveDecision) {

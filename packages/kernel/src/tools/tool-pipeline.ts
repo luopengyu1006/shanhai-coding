@@ -28,7 +28,7 @@ export interface AuthorizeAdapter {
   authorize(
     req: AuthorizeRequest,
   ): Promise<
-    | { allowed: true }
+    | { allowed: true; via?: string }
     | { allowed: 'ask'; request: PermissionDetail; promptLevel?: PermissionPromptLevel }
     | { allowed: false; reason: string }
   >;
@@ -94,6 +94,17 @@ export interface PipelineOptions {
     detail: PermissionDetail,
     decision: PermissionDecision,
   ) => Promise<void> | void;
+  /**
+   * 「本次任务允许」（scope='run'）：只放行该 runId 下的同一类操作。
+   *   runId 由 UI 决策回传；缺省时忽略（退化为 once）。
+   */
+  allowForRun?: (detail: PermissionDetail, runId: string) => void;
+  /** 人工决策审计（allow / deny 都会回调；notice 自动放行不会触发） */
+  onPermissionDecided?: (
+    detail: PermissionDetail,
+    decision: PermissionDecision,
+    ctx: ToolExecutionContext,
+  ) => void;
 }
 
 export interface PipelineInput {
@@ -241,6 +252,8 @@ export class ToolPipeline {
       detail,
       // 会话级工作区根：多项目并行时各自以自己的目录为边界
       ...(input.ctx.workspaceRoot ? { workspaceRoot: input.ctx.workspaceRoot } : {}),
+      sessionId: input.ctx.sessionId,
+      runId: input.ctx.runId,
     });
     if (authResult.allowed === false) {
       return this.fail(input, 'E_PERMISSION_DENIED', authResult.reason, start, 'denied');
@@ -267,6 +280,7 @@ export class ToolPipeline {
         );
       }
       const decision = await this.opts.requestPermissionDecision(authResult.request, input.ctx);
+      this.opts.onPermissionDecided?.(authResult.request, decision, input.ctx);
       if (decision.effect === 'deny') {
         // 超时未答 ≠ 用户明确拒绝：前者通常是「没看到弹窗 / 离开座位」，
         //   给模型 / 用户一个可操作的错误码，而不是让它以为被明确否决。
@@ -281,8 +295,11 @@ export class ToolPipeline {
             )
           : this.fail(input, 'E_PERMISSION_DENIED', 'denied by user', start, 'denied');
       }
-      // 用户选「本会话 / 项目 / 全局允许」→ 落成规则；critical 项一律只放行本次
-      if (
+      // 「本次任务允许」→ 只在该 run 内放行同一类操作，不落长期规则
+      if (decision.scope === 'run' && decision.runId !== undefined) {
+        this.opts.allowForRun?.(authResult.request, decision.runId);
+      } else if (
+        // 用户选「本会话 / 项目 / 全局允许」→ 落成类别规则；critical 项一律只放行本次
         decision.scope !== 'once' &&
         authResult.request.requiresReview !== true &&
         this.opts.rememberPermission

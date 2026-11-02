@@ -312,10 +312,30 @@ export class TurnCheckpointService {
 
   // ─── 2. 写前栅栏（ToolPipeline 调用） ─────────────────────
 
+  /**
+   * 文件级快照是否可用（依赖系统 git）。
+   *   false → 本轮只能做「提示词回退」，调用方（bootstrap）据此把删除收紧为需审批。
+   */
+  async isFileSnapshotAvailable(): Promise<boolean> {
+    try {
+      return await this.git.isAvailable();
+    } catch {
+      return false;
+    }
+  }
+
   private async beforeWrite(
     input: BeforeWriteInput,
   ): Promise<{ ok: true } | { ok: false; message: string }> {
     if (!WRITE_PERMISSIONS.has(input.permission)) return { ok: true };
+    // git 缺失不再 fail-closed：降级为「仅提示词回退」，写操作照常放行。
+    //   桌面端在用户发消息时已由 IPC 调 beginTurn 建好回退点行，
+    //   plan() 在 pre_commit 为空时只提供提示词回退（见 plan()）。
+    //   只有「git 可用但快照真的失败」才继续阻断，避免静默丢回退能力。
+    if (!(await this.isFileSnapshotAvailable())) {
+      this.logger('[turn-checkpoint] git 不可用：本轮跳过文件快照，仅保留提示词回退');
+      return { ok: true };
+    }
     let active = this.active.get(input.sessionId);
     if (!active) {
       // CLI / 非 IPC 路径兜底：没有 beginTurn 时仍可做文件回退（提示词回退不可用）
