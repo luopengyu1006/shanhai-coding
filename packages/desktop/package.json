@@ -17,7 +17,7 @@
     "typecheck": "tsc -b",
     "dev": "node ./scripts/dev.mjs",
     "bundle": "node ./scripts/bundle-main.mjs",
-    "dist": "pnpm build && pnpm bundle && electron-builder --publish never",
+    "dist": "pnpm build && pnpm bundle && node ./scripts/rebuild-electron.cjs && electron-builder --publish never",
     "prebuild": "node ./scripts/prebuild.mjs",
     "prebuild:whitelist": "node ./scripts/sync-preload-whitelist.mjs",
     "build:icon": "node ./scripts/build-icon.mjs",
@@ -68,6 +68,7 @@
       "!**/*.tsbuildinfo"
     ],
     "npmRebuild": false,
+    "afterPack": "./scripts/after-pack.cjs",
     "directories": {
       "output": "release",
       "buildResources": "resources"

@@ -48,9 +48,11 @@ desktop.ini
 *.sqlite
 *.sqlite3
 
-resources/bin/
-resources/models/
-resources/native/
+# 随包二进制定位（下载/生成物，不入版本控制）
+#   带中间的斜杠会被锚定到 .gitignore 所在目录，故用 **/ 覆盖 packages/desktop/resources/**
+**/resources/bin/
+**/resources/models/
+**/resources/native/
 # prebuild 从 apps/renderer/dist 拷入的 UI 产物（生成物，不入版本控制）
 packages/desktop/resources/renderer/
 

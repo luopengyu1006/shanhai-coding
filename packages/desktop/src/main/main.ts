@@ -38,6 +38,7 @@ import type {
   WorkspaceRemoveParams,
   WorkspaceStateResult,
 } from '@shanhai/contracts';
+import { locateGit } from '@shanhai/guard';
 import { deriveProjectKeyId } from '@shanhai/kernel';
 import {
   createBuiltinSlashCommandRegistry,
@@ -1413,12 +1414,59 @@ async function ensureBundledRipgrepEnv(metaUrl: string): Promise<void> {
   }
 }
 
+/**
+ * 随包 git 对接（与随包 ripgrep 同构）。
+ *
+ *   「一键回退到某次输入之前」依赖 git（影子仓库）。用户机器没装 git 时，
+ *   发布流水线把 MinGit 放到 resources/bin/git/ 后（electron-builder 已声明
+ *   asarUnpack: resources/bin/**），这里在启动期把它映射为 SHANHAI_GIT_PATH，
+ *   供 @shanhai/guard 的 locateGit 复用。
+ *
+ *   关键：只有系统里「真找不到 git」时才启用随包版本 ——
+ *   已经装了 git 的用户继续用自己那份（版本/凭据/配置都熟悉），行为不变。
+ *   用户显式设置的 SHANHAI_GIT_PATH 优先级更高，不覆盖。
+ */
+async function ensureBundledGitEnv(metaUrl: string): Promise<void> {
+  const existing = process.env['SHANHAI_GIT_PATH'];
+  if (existing !== undefined && existing !== '') return;
+  // 系统 git 已可用（PATH / well-known）→ 不覆盖
+  if (locateGit().ok) return;
+  const exe = process.platform === 'win32' ? 'git.exe' : 'git';
+  const resourcesPath = (process as unknown as { resourcesPath?: string }).resourcesPath;
+  const hereDir = dirname(fileURLToPath(metaUrl));
+  const baseDirs = [
+    ...(resourcesPath
+      ? [
+          join(resourcesPath, 'app.asar.unpacked', 'resources', 'bin', 'git'),
+          join(resourcesPath, 'resources', 'bin', 'git'),
+        ]
+      : []),
+    join(hereDir, '..', '..', 'resources', 'bin', 'git'),
+    join(hereDir, '..', 'resources', 'bin', 'git'),
+  ];
+  // MinGit 解压后 git.exe 在 cmd/ 下（与 Git for Windows 安装目录一致），两种布局都试
+  const candidates = baseDirs.flatMap((dir) => [join(dir, exe), join(dir, 'cmd', exe)]);
+  const fs = await import('node:fs');
+  for (const candidate of candidates) {
+    try {
+      if (fs.existsSync(candidate)) {
+        process.env['SHANHAI_GIT_PATH'] = candidate;
+        return;
+      }
+    } catch {
+      /* swallow */
+    }
+  }
+}
+
 export async function bootstrapElectronEntry(): Promise<void> {
   if (!IS_ELECTRON_ENTRY) return;
   // 已确认运行在 Electron 主进程内，此时动态 import 才能取到真实 app 绑定
   const { app } = await import('electron');
   // 随包 rg（若存在）→ SHANHAI_RG_PATH，必须先于 startDesktop（runtime 装配 grep 服务）
   await ensureBundledRipgrepEnv(import.meta.url);
+  // 随包 git（若存在）→ SHANHAI_GIT_PATH；同样必须先于 startDesktop（回退点服务读取它）
+  await ensureBundledGitEnv(import.meta.url);
   // 通过环境变量 / argv 拿到 renderer 与 preload 路径
   // 与 apps/renderer/vite.config.ts 的 server.host 保持一致（127.0.0.1）；
   //   部分 Windows 上 localhost 解析为 ::1 时连不上 127.0.0.1 的 vite，会 ERR_CONNECTION_REFUSED。

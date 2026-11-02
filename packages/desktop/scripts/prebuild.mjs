@@ -167,6 +167,27 @@ if (!existsSync(iconIcnsPath)) {
   log(`Mac icon missing at ${iconIcnsPath} — electron-builder will auto-generate from icon.png`);
 }
 
+// ─── 1.5) 随包 git（MinGit）─────────────────────────────────────────────────
+//
+//   「一键回退到某次输入之前」依赖 git；没装 git 的机器需要安装包自带的 MinGit 兜底。
+//   下载到 resources/bin/git/（asarUnpack 已覆盖），启动期由 main.ts 映射为
+//   SHANHAI_GIT_PATH，且仅在系统找不到 git 时才启用。
+//
+//   失败语义：默认不阻断打包（§0.1 hard rule 10），安装包退化为「仅提示词回退」；
+//   发布流水线设 SHANHAI_REQUIRE_MINGIT=1 让缺失变成致命错误。
+try {
+  const fetchMingit = resolve(here, 'fetch-mingit.mjs');
+  if (existsSync(fetchMingit)) {
+    const r = spawnSync(process.execPath, [fetchMingit], { stdio: 'inherit' });
+    if (r.status !== 0) {
+      log(`ERROR: fetch-mingit exited with code ${r.status}（要求随包 git 时请检查网络/镜像）`);
+      process.exit(1);
+    }
+  }
+} catch (e) {
+  log(`fetch-mingit failed: ${e?.message ?? e} (non-fatal)`);
+}
+
 // ─── 2) 资源占位 sanity check ─────────────────────────────────────────────
 //
 //   §18.1 / §0.4 / §0.1 hard rule 9：download-binaries.ts / download-sqlite-vec.ts 是 scripts/

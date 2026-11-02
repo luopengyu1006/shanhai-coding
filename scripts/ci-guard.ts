@@ -26,6 +26,10 @@ interface GuardResult {
 //   LICENSES.chromium.html 等 CRLF 文件）。它已被 .gitignore 排除，但 walk() 只看
 //   目录名不读 gitignore —— 不跳过会让打包后守卫恒定误报。
 const IGNORE_DIRS = new Set(['node_modules', 'dist', '.git', 'tmp', 'release']);
+// 随包二进制（MinGit / rg / 模型）落在 resources/{bin,models,native} 下，全是下载产物
+//   且已被 .gitignore 排除；它们自带 CRLF 的 LICENSE.txt，不跳过会让守卫在
+//   「下载过随包 git」的机器上恒定误报（与上面 release 目录同一类问题）。
+const IGNORE_PATH_RE = /[\\/]resources[\\/](?:bin|models|native)(?:[\\/]|$)/;
 const ALLOW_CRLF_EXTS = new Set(['.cmd', '.bat', '.ps1', '.crlf-fixture']);
 const TEXT_EXTS_FOR_BOM_SCAN = new Set([
   '.ts',
@@ -51,6 +55,7 @@ function walk(dir: string): string[] {
       if (entry.name.startsWith('.')) continue;
     }
     const p = resolve(dir, entry.name);
+    if (IGNORE_PATH_RE.test(p)) continue;
     if (entry.isDirectory()) {
       out.push(...walk(p));
     } else if (entry.isFile()) {
