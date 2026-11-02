@@ -622,6 +622,55 @@ describe('Orchestrator multi-turn LLM-tool message log (J-2 / ADR-0033 L2.1 / L2
     expect(published.filter((e) => e.kind === 'todo.updated')).toHaveLength(1);
   });
 
+  // 方案 B：新用户消息开启新代际 → 归档旧代际未完成项并广播给 UI。
+  it('broadcasts todo.updated when a new user run archives the previous plan epoch', async () => {
+    const p = new MockProvider({
+      scenario: { id: 'epoch', steps: [{ kind: 'text', text: 'ok' }] },
+    });
+    const items = [
+      { id: 'old', content: 'old', status: 'pending' as const, priority: 'medium' as const },
+    ];
+    let epochSwitched = false;
+    const working = {
+      replaceTodos: () => undefined,
+      listTodos: () => items,
+      upsertScratchpad: () => undefined,
+      startNewPlanEpoch: () => {
+        epochSwitched = true;
+        return { epoch: 1, archived: 1 };
+      },
+    };
+    const subscribed: AgentEvent[] = [];
+    const o = new Orchestrator({
+      eventStore: new EventStore(db),
+      tools: new Map(),
+      pipeline: new ToolPipeline({
+        authorize: {
+          async authorize() {
+            return { allowed: true };
+          },
+        },
+        snapshot: makeNoopSnapshot(),
+      }),
+      snapshot: makeNoopSnapshot(),
+      services: { working } as never,
+      chat: (req) => p.chatStream(req),
+      now: () => '2026-09-23T10:00:00.000Z',
+      stateOf: async () => 'await_input',
+      publish: () => undefined,
+    });
+    o.subscribe(sessionId, (ev) => subscribed.push(ev));
+    await o
+      .start({ sessionId, history: [{ role: 'user', content: '新任务' }] })
+      .then((h) => h.done);
+
+    expect(epochSwitched).toBe(true);
+    const todoEvents = subscribed.filter((e) => e.kind === 'todo.updated');
+    expect(todoEvents).toHaveLength(1);
+    const ev = todoEvents[0] as Extract<AgentEvent, { kind: 'todo.updated' }>;
+    expect(ev.items).toEqual(items);
+  });
+
   // J-2.8 / ADR-0033 §2 L2.8：usage chunk 真值化 + GlobalCostCap 联动。
   //   mock yield text + usage(promptTokens/completionTokens/costUsd) + finish=stop。
   //   验证 usageRepo.addRecord 被调，GlobalCostCap 读到累计 cost 触发拒收。

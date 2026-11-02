@@ -27,7 +27,7 @@ const TEMPLATES: Readonly<Record<AgentStage, string>> = {
 - 找到关键文件后 read_file 拿内容
 - 不确定时 ask_user 澄清，不要硬猜`,
   plan: `# 工作流：规划（plan）
-- 用 todo_write 列出子任务（含 id / priority / status）
+- 用 todo_write 列出子任务；之后用 todo_patch 按 id 增量改状态
 - 改代码前必 read_file（write_file 不允许未读先写）
 - 与用户对齐方向 → 用 ask_user 确认重大决策`,
   implement: `# 工作流：实现（implement）

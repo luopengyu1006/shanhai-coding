@@ -18,10 +18,23 @@ import type {
   SessionId,
   TodoItem,
   TodoPriority,
+  TodoSource,
   TodoStatus,
   WorkingMemorySnapshot,
 } from '@shanhai/contracts';
 import type { WorkingMemoryRepository } from '@shanhai/storage';
+
+/** 开启新计划代际的结果（与 contracts 的 PlanEpochChange 同义）。 */
+export interface PlanEpochChange {
+  epoch: number;
+  archived: number;
+}
+
+/** 增量状态更新入参（工具侧 completed 已在 runtime handle 桥接为 done）。 */
+export interface TodoPatch {
+  id: string;
+  status: TodoStatus;
+}
 
 /**
  * 清单稳定顺序：
@@ -100,9 +113,12 @@ export class WorkingMemoryService {
   replaceTodos(
     sessionId: SessionId,
     items: readonly TodoReplaceItem[],
-    opts: { pruneCompleted?: boolean } = {},
+    opts: { pruneCompleted?: boolean; source?: TodoSource; planEpoch?: number } = {},
   ): TodoItem[] {
     const now = this.now();
+    // 代际：缺省沿用当前代际（新用户消息已由 startNewPlanEpoch 推进）。
+    const planEpoch = opts.planEpoch ?? this.currentPlanEpoch(sessionId);
+    const source = opts.source ?? 'model';
     const normalized = items.map((it, idx) => {
       const content = it.content.trim();
       if (content.length === 0) throw new Error('todo content cannot be empty');
@@ -113,16 +129,91 @@ export class WorkingMemoryService {
         priority: it.priority,
         position: idx,
         updatedAt: now,
+        source,
+        planEpoch,
       } satisfies TodoItem;
     });
-    this.repo.replaceTodos(sessionId, normalized, opts);
+    this.repo.replaceTodos(
+      sessionId,
+      normalized,
+      opts.pruneCompleted === undefined ? {} : { pruneCompleted: opts.pruneCompleted },
+    );
     return normalized;
+  }
+
+  /**
+   * 当前计划代际：清单里的最大 planEpoch（legacy / 空清单 = 0）。
+   *   包含归档条目 —— 否则旧代际全部归档后 epoch 会回退到 0，新计划与历史混淆。
+   */
+  currentPlanEpoch(sessionId: SessionId): number {
+    let max = 0;
+    for (const t of this.listTodos(sessionId)) {
+      const epoch = t.planEpoch ?? 0;
+      if (epoch > max) max = epoch;
+    }
+    return max;
+  }
+
+  /**
+   * 新用户消息开启新计划代际（方案 B）：
+   *   - 仅在存在未完成项时推进 epoch；
+   *   - 旧代际 pending / in_progress 标记 archived=true（保留历史，但不再注入 / 展示）；
+   *   - 已完成 / 已取消项保留为历史，不归档（用户展开任务条仍可看到）。
+   */
+  startNewPlanEpoch(sessionId: SessionId): PlanEpochChange {
+    const active = this.listTodos(sessionId).filter(
+      (t) => !t.archived && (t.status === 'pending' || t.status === 'in_progress'),
+    );
+    const current = this.currentPlanEpoch(sessionId);
+    if (active.length === 0) return { epoch: current, archived: 0 };
+    const at = this.now();
+    const nextEpoch = current + 1;
+    for (const t of active) {
+      // 归档项也打上新代际编号 —— 否则「当前代际」无从持久化，
+      //   新计划会退回 epoch 0 与历史混淆。
+      this.repo.upsert(sessionId, {
+        component: 'todo',
+        item: { ...t, archived: true, planEpoch: nextEpoch, updatedAt: at },
+      });
+    }
+    return { epoch: nextEpoch, archived: active.length };
+  }
+
+  /**
+   * 增量状态更新（方案 A）：按 id 改 status，不新建条目。
+   *   - 未知 / 已归档 id 显式抛错（模型据此改用 todo_write 重建计划）；
+   *   - 更新后同时最多一个 in_progress（与 todo_write 同守则）。
+   */
+  patchTodos(sessionId: SessionId, patches: readonly TodoPatch[]): TodoItem[] {
+    const active = this.listTodos(sessionId).filter((t) => !t.archived);
+    const byId = new Map(active.map((t) => [t.id, t]));
+    const at = this.now();
+    const next = new Map(active.map((t) => [t.id, t]));
+    for (const p of patches) {
+      const existing = byId.get(p.id);
+      if (!existing) throw new Error(`todo not found: ${p.id}`);
+      next.set(p.id, { ...existing, status: p.status, updatedAt: at });
+    }
+    const inProgress = [...next.values()].filter((t) => t.status === 'in_progress');
+    if (inProgress.length > 1) {
+      throw new Error(`at most one todo may be in_progress (got ${inProgress.length})`);
+    }
+    for (const p of patches) {
+      const item = next.get(p.id);
+      if (item) this.repo.upsert(sessionId, { component: 'todo', item });
+    }
+    return this.listTodos(sessionId).filter((t) => !t.archived);
   }
 
   upsertTodo(
     sessionId: SessionId,
     content: string,
-    opts: { priority?: TodoPriority; status?: TodoStatus } = {},
+    opts: {
+      priority?: TodoPriority;
+      status?: TodoStatus;
+      source?: TodoSource;
+      planEpoch?: number;
+    } = {},
   ): TodoItem {
     const trimmed = content.trim();
     if (trimmed.length === 0) throw new Error('todo content cannot be empty');
@@ -140,6 +231,8 @@ export class WorkingMemoryService {
       priority: opts.priority ?? 'medium',
       position: maxPosition + 1,
       updatedAt: at,
+      source: opts.source ?? 'model',
+      planEpoch: opts.planEpoch ?? this.currentPlanEpoch(sessionId),
     };
     this.repo.upsert(sessionId, { component: 'todo', item });
     return item;

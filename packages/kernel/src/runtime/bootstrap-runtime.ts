@@ -55,6 +55,7 @@ import type {
   SkillCatalogEntry,
   SkillServiceHandle,
   SnapshotConfig,
+  TodoListItem,
   TodoStatus,
   ToolManifest,
   ToolServices,
@@ -1733,6 +1734,19 @@ function buildMemoryHandles(
     consolidation: memoryConsolidation,
   });
   const memoryServiceHandle = buildMemoryServiceHandle(memoryService);
+  // 工具侧只读视图：归档项（旧代际）不出现在工具面 / 任务条 / todo_read。
+  const toHandleTodos = (sessionId: SessionId): TodoListItem[] =>
+    workingMemory
+      .listTodos(sessionId)
+      .filter((it) => it.archived !== true)
+      .map((it) => ({
+        id: it.id,
+        content: it.content,
+        status: toToolTodoStatus(it.status),
+        priority: it.priority,
+        ...(it.planEpoch !== undefined ? { planEpoch: it.planEpoch } : {}),
+        ...(it.source !== undefined ? { source: it.source } : {}),
+      }));
   const workingMemoryHandle: WorkingMemoryServiceHandle = {
     replaceTodos(sessionId, items, opts) {
       // P0-5：状态桥接复用 tools 侧唯一实现，避免两处手写映射漂移；
@@ -1750,12 +1764,17 @@ function buildMemoryHandles(
       );
     },
     listTodos(sessionId) {
-      return workingMemory.listTodos(sessionId).map((it) => ({
-        id: it.id,
-        content: it.content,
-        status: toToolTodoStatus(it.status),
-        priority: it.priority,
-      }));
+      return toHandleTodos(sessionId);
+    },
+    patchTodos(sessionId, patches) {
+      workingMemory.patchTodos(
+        sessionId,
+        patches.map((p) => ({ id: p.id, status: toCanonicalTodoStatus(p.status) })),
+      );
+      return toHandleTodos(sessionId);
+    },
+    startNewPlanEpoch(sessionId) {
+      return workingMemory.startNewPlanEpoch(sessionId);
     },
     upsertScratchpad(sessionId, text) {
       // P2-10：走 kernel service（trim / 非空 / ≤300 校验 + 唯一 id），

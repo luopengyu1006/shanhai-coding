@@ -22,7 +22,6 @@ import type {
   SessionId,
   TodoItem,
   TodoPriority,
-  TodoStatus,
   WorkingMemorySnapshot,
 } from '@shanhai/contracts';
 import { formatTodoProgress, tallyTodoProgress } from '@shanhai/contracts';
@@ -77,16 +76,10 @@ export function backfillPreservedFacts(
   for (const fact of opts.facts) {
     switch (fact.kind) {
       case 'todo': {
-        const exists = svc.listTodos(opts.sessionId).find((t) => t.content === fact.text);
-        if (exists) {
-          report.todosSkipped++;
-          continue;
-        }
-        svc.upsertTodo(opts.sessionId, fact.text, {
-          status: 'pending' as TodoStatus,
-          priority: 'medium' as TodoPriority,
-        });
-        report.todosAdded++;
+        // 方案 B：压缩摘要里的 todo 是「历史文本」，不是当前计划的真值。
+        //   过去每次压缩都 upsert 成 pending，14 次压缩就凭空长出 17 条幽灵待办。
+        //   这里只跳过（不计新增），当前计划的真值始终以 todo_write / todo_patch 为准。
+        report.todosSkipped++;
         break;
       }
       case 'file_changed': {
@@ -157,7 +150,12 @@ export interface WorkingMemoryInjectorOptions {
   capTokens?: number;
 }
 
-export const WORKING_MEMORY_DEFAULT_MAX_TODOS = 10;
+/**
+ * 注入的 todo 上限：in_progress（最多 1）+ 后续 2 项 pending。
+ *   旧值 10 让模型每轮看到一长串清单，更容易「最后批量回写」；
+ *   只给当前动作 + 下一步，配合 todo_patch 增量推进。
+ */
+export const WORKING_MEMORY_DEFAULT_MAX_TODOS = 3;
 export const WORKING_MEMORY_DEFAULT_MAX_FILE_TOUCHES = 20;
 
 const TODO_PRIORITY_RANK: Record<TodoPriority, number> = { high: 0, medium: 1, low: 2 };
@@ -187,12 +185,17 @@ export function renderWorkingMemoryForInjection(
   const maxTodos = opts?.maxTodos ?? WORKING_MEMORY_DEFAULT_MAX_TODOS;
   const maxFileTouches = opts?.maxFileTouches ?? WORKING_MEMORY_DEFAULT_MAX_FILE_TOUCHES;
 
-  const activeTodos = snap.todos.filter(
-    (t) => t.status === 'in_progress' || t.status === 'pending',
+  // 方案 B：只注入「当前代际」的未完成项。
+  //   旧代际 / 归档项是历史，不再进入模型视野（避免模型去推进早已过期的任务）。
+  const liveTodos = snap.todos.filter((t) => t.archived !== true);
+  const currentEpoch = liveTodos.reduce((max, t) => Math.max(max, t.planEpoch ?? 0), 0);
+  const activeTodos = liveTodos.filter(
+    (t) =>
+      (t.planEpoch ?? 0) === currentEpoch && (t.status === 'in_progress' || t.status === 'pending'),
   );
   const todoVisible = sortTodosForInjection(activeTodos).slice(0, maxTodos);
   const hiddenTodos = activeTodos.length - todoVisible.length;
-  const progress = tallyTodoProgress(snap.todos);
+  const progress = tallyTodoProgress(liveTodos);
   const fileVisible = snap.fileTouches.slice(0, maxFileTouches);
 
   const sections: string[] = [];
@@ -205,15 +208,18 @@ export function renderWorkingMemoryForInjection(
 
   // P0-1：统计行让模型知道「工作集之外还有已完成历史」，避免回写时误以为清单被清空；
   //   截断时显式提示，并指向 todo_read 读回全量。
-  if (snap.todos.length > 0) {
+  if (liveTodos.length > 0) {
     const lines = [`统计：${formatTodoProgress(progress)}`];
     for (const t of todoVisible) {
+      // 带 id：模型可以用 todo_patch 按 id 增量改状态，不必整表回写。
       lines.push(
-        `- [${t.status === 'in_progress' ? '~' : ' '}] (${t.priority}) ${truncate(t.content, 200)}`,
+        `- [${t.status === 'in_progress' ? '~' : ' '}] (${t.priority}) ${t.id}: ${truncate(t.content, 200)}`,
       );
     }
     if (hiddenTodos > 0) {
-      lines.push(`- …另有 ${hiddenTodos} 条待办未展示（todo_read 查看完整清单）`);
+      lines.push(
+        `- …另有 ${hiddenTodos} 条待办未展示（todo_read 查看完整清单，todo_patch 按 id 更新）`,
+      );
     }
     sections.push(`<todos>\n${lines.join('\n')}\n</todos>`);
   }

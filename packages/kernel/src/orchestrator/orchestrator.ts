@@ -467,6 +467,17 @@ export class Orchestrator {
       trigger: input.trigger ?? 'user',
       at: this.deps.now(),
     });
+    // 方案 B：新用户消息开启新的计划代际 —— 旧代际未完成项归档，不再注入 / 展示。
+    //   resume（ask_user 回来）/ schedule / subagent 继续同一计划，不切换。
+    //   归档失败不阻塞 run（观测事件不能阻断主链路）。
+    if ((input.trigger ?? 'user') === 'user') {
+      try {
+        const change = this.deps.services?.working?.startNewPlanEpoch?.(input.sessionId);
+        if (change && change.archived > 0) this.publishTodoUpdated(input.sessionId);
+      } catch {
+        // §0.1 hard rule 10
+      }
+    }
     // P3：新一轮用户消息里若有「纠正」，惩罚上一 run 曝光过的记忆。
     //   fire-and-forget；失败不影响 run 主链路。
     if (input.initialMessage && this.deps.memory?.attributeUserMessage) {
@@ -3076,7 +3087,7 @@ export class Orchestrator {
     );
     // P2-9：todo 清单写入成功 → 发布快照事件（UI 可直接渲染，不必从 tool args 反推）。
     //   观测失败不阻断 run（与 memory.updated 同型）。
-    if (out.status === 'ok' && c.name === 'todo_write') {
+    if (out.status === 'ok' && (c.name === 'todo_write' || c.name === 'todo_patch')) {
       this.publishTodoUpdated(sessionId);
     }
     // §19 M5-?：失败时落盘一条 warn —— 让用户在「为什么反复调 read_file」时能查到 root cause。

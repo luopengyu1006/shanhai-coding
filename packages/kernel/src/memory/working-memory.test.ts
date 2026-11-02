@@ -53,7 +53,7 @@ class MockWorkingMemoryRepository
     } else {
       for (const p of this.listByComponent(sessionId, 'todo')) {
         const it = p.item as TodoItem;
-        if (it.status !== 'done' && it.status !== 'cancelled') {
+        if (it.archived !== true && it.status !== 'done' && it.status !== 'cancelled') {
           this.remove(sessionId, 'todo', it.id);
         }
       }
@@ -262,6 +262,70 @@ describe('WorkingMemoryService.todo (M3-06 §7.3)', () => {
     expect(() =>
       svc.replaceTodos(SESSION, [{ id: 'b', content: '   ', status: 'pending', priority: 'low' }]),
     ).toThrow(/cannot be empty/);
+  });
+
+  // 方案 A：增量推进
+  it('patchTodos 按 id 改状态，未知 id 显式报错', () => {
+    const { svc } = setup();
+    svc.replaceTodos(SESSION, [
+      { id: 'a', content: 'A', status: 'in_progress', priority: 'high' },
+      { id: 'b', content: 'B', status: 'pending', priority: 'medium' },
+    ]);
+    svc.patchTodos(SESSION, [
+      { id: 'a', status: 'done' },
+      { id: 'b', status: 'in_progress' },
+    ]);
+    const after = svc.listTodos(SESSION);
+    expect(after.find((t) => t.id === 'a')?.status).toBe('done');
+    expect(after.find((t) => t.id === 'b')?.status).toBe('in_progress');
+    expect(() => svc.patchTodos(SESSION, [{ id: 'nope', status: 'done' }])).toThrow(
+      /todo not found/,
+    );
+  });
+
+  it('patchTodos 拒绝同时出现两个 in_progress', () => {
+    const { svc } = setup();
+    svc.replaceTodos(SESSION, [
+      { id: 'a', content: 'A', status: 'pending', priority: 'high' },
+      { id: 'b', content: 'B', status: 'pending', priority: 'medium' },
+    ]);
+    expect(() =>
+      svc.patchTodos(SESSION, [
+        { id: 'a', status: 'in_progress' },
+        { id: 'b', status: 'in_progress' },
+      ]),
+    ).toThrow(/at most one/);
+  });
+
+  // 方案 B：代际切换
+  it('startNewPlanEpoch 归档旧代际未完成项，保留完成历史', () => {
+    const { svc } = setup();
+    svc.replaceTodos(SESSION, [
+      { id: 'done', content: 'done', status: 'done', priority: 'low' },
+      { id: 'active', content: 'active', status: 'in_progress', priority: 'high' },
+      { id: 'next', content: 'next', status: 'pending', priority: 'medium' },
+    ]);
+    const change = svc.startNewPlanEpoch(SESSION);
+    expect(change).toEqual({ epoch: 1, archived: 2 });
+    const all = svc.listTodos(SESSION);
+    expect(all.find((t) => t.id === 'active')?.archived).toBe(true);
+    expect(all.find((t) => t.id === 'next')?.archived).toBe(true);
+    expect(all.find((t) => t.id === 'done')?.archived).toBeUndefined();
+    // 新计划写入当前代际；归档项不会被 replaceTodos 顺手删掉
+    svc.replaceTodos(SESSION, [{ id: 'new', content: 'new', status: 'pending', priority: 'high' }]);
+    expect(svc.listTodos(SESSION).find((t) => t.id === 'new')?.planEpoch).toBe(1);
+    expect(svc.listTodos(SESSION).find((t) => t.id === 'next')).toBeDefined();
+  });
+
+  it('空清单时不推进代际', () => {
+    const { svc } = setup();
+    expect(svc.startNewPlanEpoch(SESSION)).toEqual({ epoch: 0, archived: 0 });
+  });
+
+  it('replaceTodos 标记 source=model', () => {
+    const { svc } = setup();
+    svc.replaceTodos(SESSION, [{ id: 'a', content: 'A', status: 'pending', priority: 'low' }]);
+    expect(svc.listTodos(SESSION)[0]?.source).toBe('model');
   });
 });
 

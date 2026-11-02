@@ -227,8 +227,8 @@ describe('renderWorkingMemoryForInjection', () => {
     expect(out.block).not.toContain('c');
   });
 
-  it('todos limit default 10', () => {
-    expect(WORKING_MEMORY_DEFAULT_MAX_TODOS).toBe(10);
+  it('todos limit default 3（in_progress + 后续 2 项 pending）', () => {
+    expect(WORKING_MEMORY_DEFAULT_MAX_TODOS).toBe(3);
     const todos: TodoItem[] = Array.from({ length: 30 }, (_, i) => ({
       id: `t${i}`,
       content: `task ${i}`,
@@ -237,7 +237,7 @@ describe('renderWorkingMemoryForInjection', () => {
       updatedAt: NOW,
     }));
     const out = renderWorkingMemoryForInjection(makeSnap({ todos }));
-    expect(out.counts.todos).toBe(10);
+    expect(out.counts.todos).toBe(3);
   });
 
   // P0-1：统计行让模型知道工作集之外还有已完成历史
@@ -262,7 +262,7 @@ describe('renderWorkingMemoryForInjection', () => {
       updatedAt: NOW,
     }));
     const out = renderWorkingMemoryForInjection(makeSnap({ todos }));
-    expect(out.block).toContain('另有 2 条待办未展示');
+    expect(out.block).toContain('另有 9 条待办未展示');
   });
 
   // P0-2：in_progress 优先于 pending，且高优先级排在前面
@@ -301,7 +301,7 @@ describe('renderWorkingMemoryForInjection', () => {
         updatedAt: NOW,
       },
     ];
-    const block = renderWorkingMemoryForInjection(makeSnap({ todos })).block;
+    const block = renderWorkingMemoryForInjection(makeSnap({ todos }), { maxTodos: 10 }).block;
     expect(block.indexOf('active-low')).toBeLessThan(block.indexOf('pending-high'));
     expect(block.indexOf('pending-high')).toBeLessThan(block.indexOf('pending-high-2'));
     expect(block.indexOf('pending-high')).toBeLessThan(block.indexOf('pending-low'));
@@ -330,7 +330,7 @@ describe('renderWorkingMemoryForInjection', () => {
 
   it('defaultInjectorOptions returns sane defaults', () => {
     const opts = defaultInjectorOptions();
-    expect(opts.maxTodos).toBe(10);
+    expect(opts.maxTodos).toBe(3);
     expect(opts.maxFileTouches).toBe(20);
   });
 
@@ -350,13 +350,13 @@ describe('backfillPreservedFacts', () => {
     expect(svc.listScratchpad(SID)[0]?.text).toBe('use pnpm');
   });
 
-  it('todo → TodoStore', () => {
+  it('todo → 跳过（不再生成幽灵活跃待办）', () => {
     const svc = makeService();
     const facts: PreservedFact[] = [{ kind: 'todo', text: 'migrate db', refs: [] }];
     const r = backfillPreservedFacts(svc, { sessionId: SID, facts });
-    expect(r.todosAdded).toBe(1);
-    expect(svc.listTodos(SID)).toHaveLength(1);
-    expect(svc.listTodos(SID)[0]?.content).toBe('migrate db');
+    expect(r.todosAdded).toBe(0);
+    expect(r.todosSkipped).toBe(1);
+    expect(svc.listTodos(SID)).toHaveLength(0);
   });
 
   it('file_changed → FileTouchSet with file path', () => {
@@ -406,7 +406,8 @@ describe('backfillPreservedFacts', () => {
     ];
     const r = backfillPreservedFacts(svc, { sessionId: SID, facts });
     expect(r.scratchpadAdded).toBe(5); // decision + constraint + api_contract + user_preference + error_resolved
-    expect(r.todosAdded).toBe(1);
+    expect(r.todosAdded).toBe(0);
+    expect(r.todosSkipped).toBe(1);
     expect(r.fileTouchesAdded).toBe(1);
   });
 

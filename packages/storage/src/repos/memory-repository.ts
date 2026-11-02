@@ -589,7 +589,12 @@ export class WorkingMemoryRepository extends Repository {
         const rows = this.listByComponent(sessionId, 'todo');
         for (const row of rows) {
           const existing = row.item as TodoItem;
-          if (existing.status !== 'done' && existing.status !== 'cancelled') {
+          // 已归档（旧代际）是历史记录，不能被下一次全量写入顺手删掉。
+          if (
+            existing.archived !== true &&
+            existing.status !== 'done' &&
+            existing.status !== 'cancelled'
+          ) {
             this.remove(sessionId, 'todo', existing.id);
           }
         }
