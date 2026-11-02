@@ -29,14 +29,17 @@ import {
   asSessionId,
   type Budget,
   type HumanInputRequestId,
+  type IsoTimestamp,
   type LlmRequest,
   type LlmStreamChunk,
   type ProviderConfig,
+  type SessionId,
 } from '@shanhai/contracts';
 import {
   bootstrapRuntime,
   deriveProjectKeyId,
   type RuntimeHandle,
+  RuntimePoolLockHeldError,
   readControlPlaneLease,
   workspaceBusyMessage,
 } from '@shanhai/kernel';
@@ -127,6 +130,13 @@ async function executeRun(input: {
   dataDir: string;
   format: 'text' | 'json' | 'ndjson' | 'yaml';
   resume: string | null;
+  /**
+   * §M5-13.3：续跑已存在的 session（--session-id）。
+   *   - null → 新建 session（默认行为）。
+   *   - 非 null → 该 session 在库里就复用（上下文由 prompt transcript 恢复），
+   *     不在库里就用这个 id 新建（保持 id 稳定，后续续跑仍能接上）。
+   */
+  sessionId: string | null;
   budgetUsd: string | null;
   // P0-1 / ADR-0032：headless YOLO（§11.2 + §19 M5-15）
   yolo: boolean;
@@ -134,8 +144,17 @@ async function executeRun(input: {
   // Supervisor-driven permission channel (AgentHub P1)
   permissionControl: boolean;
 }): Promise<number> {
-  const { prompt, workspace, format, resume, budgetUsd, yolo, understoodRisks, permissionControl } =
-    input;
+  const {
+    prompt,
+    workspace,
+    format,
+    resume,
+    sessionId: requestedSessionId,
+    budgetUsd,
+    yolo,
+    understoodRisks,
+    permissionControl,
+  } = input;
   // 路径归一化（bug-3）：--data-dir 在 PowerShell 下可能残留双反斜杠
   const dataDir = normalizeDataDir(input.dataDir);
 
@@ -230,7 +249,16 @@ async function executeRun(input: {
   //   细节见 attachMcpAndResolvePrompt（helper，避免 executeRun 认知复杂度超限）。
   const effectivePrompt = await attachMcpAndResolvePrompt(rt, safePrompt, printEvent);
 
-  const sessionId = createSession(rt, safePrompt, workspace);
+  // §M5-13.3：解析本次 run 使用的 session（复用 / 新建）。
+  const sessionPlan = resolveSession(rt, requestedSessionId, safePrompt, workspace);
+  if (!sessionPlan.ok) {
+    await rt.shutdown();
+    return emitError(
+      { code: sessionPlan.code, message: sessionPlan.message, hint: sessionPlan.hint },
+      EXIT.USAGE_ERROR,
+    );
+  }
+  const sessionId = sessionPlan.sessionId;
 
   // §P2.6：headless 运行也持有 session_lock —— 让同 dataDir 的其他进程（codeL 桌面端）
   //   能区分「外部进程仍在跑」和「进程被超时/重启杀掉、run 永远停在 running 的僵尸会话」。
@@ -238,8 +266,38 @@ async function executeRun(input: {
   //   桌面端据此把 run 收尾为 interrupted（见 ipc-router closeOrphanRuns）。
   try {
     rt.pool.acquire(sessionId);
-  } catch {
+  } catch (err) {
+    // 续跑同一个 session 时锁被占 = 上一轮进程还活着。两个进程同时往同一 session
+    //   的事件流写 seq 会撞主键 (session_id, seq) → 显式报错，不静默继续。
+    // 只在「显式指定了 session」时收紧：新建的随机 session 撞锁只是运气问题，
+    //   沿用旧行为（不阻塞 headless 运行）即可。
+    if (requestedSessionId !== null && err instanceof RuntimePoolLockHeldError) {
+      await rt.shutdown();
+      return emitError(
+        {
+          code: 'E_SESSION_BUSY',
+          message: `session ${sessionId} 正被另一个进程占用，无法在其上续跑`,
+          hint: '等上一轮任务结束（或在 AgentHub 中中止它）后再续跑',
+        },
+        EXIT.TASK_FAILED,
+      );
+    }
     // 锁被别的进程持有（例如同会话正由桌面端驱动）：沿用旧行为，不阻塞 headless 运行
+  }
+
+  // §P2-D-fix（CLI 侧对齐）：user 文本必须进 EventStore。
+  //   orchestrator 只在 assistant 出文本时落库；user 文本由调用侧落。
+  //   不落 → codeL 桌面端「查看历史」只有输出、看不到输入；AgentHub 的 transcript
+  //   视图同样看不到用户输入。
+  try {
+    rt.historyService.appendUserMessage(
+      sessionId,
+      safePrompt,
+      new Date().toISOString() as IsoTimestamp,
+      null,
+    );
+  } catch {
+    // §0.1 hard rule 10：落库失败不阻塞 run
   }
 
   // 订阅事件（在 start 之前订阅，确保 run_start 等事件不丢）
@@ -343,8 +401,8 @@ function validateRunArgs(
     return emitError(
       {
         code: 'E_RESUME_UNSUPPORTED',
-        message: 'shanhai run --resume is not yet implemented in M5-13.2',
-        hint: '后续 M5-13.3 卡：session history 接入 StartInput.history',
+        message: 'shanhai run --resume is deprecated',
+        hint: '请用 shanhai run --session-id <id> "<prompt>"',
       },
       EXIT.USAGE_ERROR,
     );
@@ -708,8 +766,13 @@ function chatAdapter(provider: ModelProviderLike) {
 }
 
 // 在 RuntimeHandle 上创建一条 CLI 用的 session（写 SQLite + 唯一 ID）
-function createSession(rt: RuntimeHandle, prompt: string, workspace: string) {
-  const sessionId = asSessionId(`cli-${randomUUID()}`);
+function createSession(
+  rt: RuntimeHandle,
+  prompt: string,
+  workspace: string,
+  requestedId: string | null = null,
+): SessionId {
+  const sessionId = requestedId ? asSessionId(requestedId) : asSessionId(`cli-${randomUUID()}`);
   const budget: Budget = {
     maxTokensPerRun: null,
     maxCostUsdPerRun: null,
@@ -719,17 +782,77 @@ function createSession(rt: RuntimeHandle, prompt: string, workspace: string) {
     maxWallClockMsPerRun: null,
     onExceed: 'pause',
   };
-  rt.sessionRepo.create({
-    id: sessionId,
-    workspaceRoot: workspace,
-    // [PROGRESS §84] / ADR-0066 / §34.4.2 L5.2 — projectKey 从 workspaceRoot 派生
-    //   跨进程 / 跨 OS 同目录 → 同 hash；归一化在 deriveProjectKeyId 内完成
-    projectKey: deriveProjectKeyId(workspace),
-    profileId: 'cli-default',
-    budget,
-    title: truncate(prompt, 80),
-  });
+  try {
+    rt.sessionRepo.create({
+      id: sessionId,
+      workspaceRoot: workspace,
+      // [PROGRESS §84] / ADR-0066 / §34.4.2 L5.2 — projectKey 从 workspaceRoot 派生
+      //   跨进程 / 跨 OS 同目录 → 同 hash；归一化在 deriveProjectKeyId 内完成
+      projectKey: deriveProjectKeyId(workspace),
+      profileId: 'cli-default',
+      budget,
+      title: truncate(prompt, 80),
+    });
+  } catch (err) {
+    // 并发下同 id 已被别的进程建好 → 直接复用，不报错（幂等）。
+    const existing = rt.sessionRepo.getById(sessionId);
+    if (existing === null) throw err;
+    return existing.id;
+  }
   return sessionId;
+}
+
+/**
+ * §M5-13.3：解析本次 run 使用的 session。
+ *
+ *   - 未传 --session-id → 新建 session（`cli-<uuid>`），行为与旧版一致。
+ *   - 传了且该 session 已在库里 → **复用**（不新建）：orchestrator 会从
+ *     session_prompt_transcript 恢复上一轮的完整 messageLog，实现「在同一个
+ *     会话里续跑」。
+ *   - 传了但库里没有（DB 被清 / 首次预生成 id）→ 用该 id 新建，保持 id 稳定，
+ *     后续续跑仍能接上。
+ *   - 复用时校验工作区一致：session 绑定的 workspace 与本次 --workspace 不同则报错，
+ *     否则会出现「上下文属于 A 目录、工具却在 B 目录跑」的错位。
+ */
+function resolveSession(
+  rt: RuntimeHandle,
+  requestedId: string | null,
+  prompt: string,
+  workspace: string,
+):
+  | { ok: true; sessionId: SessionId }
+  | {
+      ok: false;
+      code: string;
+      message: string;
+      hint: string;
+    } {
+  if (requestedId === null || requestedId.trim().length === 0) {
+    return { ok: true, sessionId: createSession(rt, prompt, workspace) };
+  }
+  const wanted = asSessionId(requestedId);
+  const existing = rt.sessionRepo.getById(wanted);
+  if (existing === null) {
+    return { ok: true, sessionId: createSession(rt, prompt, workspace, requestedId) };
+  }
+  if (!sameWorkspace(existing.workspaceRoot, workspace)) {
+    return {
+      ok: false,
+      code: 'E_SESSION_WORKSPACE_MISMATCH',
+      message: `session ${requestedId} 绑定的工作区是 ${existing.workspaceRoot}，与本次的 ${workspace} 不一致`,
+      hint: '续跑必须沿用同一工作区；换工作区请新建一次 run',
+    };
+  }
+  return { ok: true, sessionId: existing.id };
+}
+
+/** 工作区路径比较：Windows 大小写不敏感，统一分隔符与尾斜杠。 */
+function sameWorkspace(left: string, right: string): boolean {
+  const norm = (value: string): string => {
+    const resolved = path.resolve(value).replace(/[\\/]+$/, '');
+    return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+  };
+  return norm(left) === norm(right);
 }
 
 // 启动一次 run（user 触发，单条 history）
@@ -3126,7 +3249,12 @@ const program: CommandSpec[] = [
     description: '启动一次 run（headless；bootstrap runtime + 真接 Provider）',
     flags: {
       '--workspace': { type: 'string', description: '工作区根（默认 cwd）' },
-      '--resume': { type: 'string', description: '从历史 session 续跑（待 M5-13.3）' },
+      '--resume': { type: 'string', description: '（已废弃）请用 --session-id' },
+      // §M5-13.3：续跑已存在的 session —— 复用它的 prompt transcript 与事件流。
+      '--session-id': {
+        type: 'string',
+        description: '在指定 session 上续跑（复用其上下文与历史；不存在则用该 id 新建）',
+      },
       '--budget-usd': { type: 'string', description: '本次 run 美元上限（待 M5-13.3）' },
       // P0-1 / ADR-0032：headless YOLO 模式（§11.2 规则 5 + §19 M5-15）
       //   启用后：工作区内 write/execute 静默放行；destructive + workspace-out 仍 ask。
@@ -3150,6 +3278,7 @@ const program: CommandSpec[] = [
       const format = cmd.globals.format;
       const workspace = (cmd.flags['--workspace'] as string | undefined) ?? cmd.globals.cwd;
       const resume = (cmd.flags['--resume'] as string | undefined) ?? null;
+      const sessionId = (cmd.flags['--session-id'] as string | undefined) ?? null;
       const budgetUsd = (cmd.flags['--budget-usd'] as string | undefined) ?? null;
       const yolo = cmd.flags['--yolo'] === true;
       const permissionControl = cmd.flags['--permission-control'] === true;
@@ -3170,6 +3299,7 @@ const program: CommandSpec[] = [
         dataDir,
         format,
         resume,
+        sessionId,
         budgetUsd,
         yolo,
         understoodRisks,
