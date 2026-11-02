@@ -143,6 +143,8 @@ async function executeRun(input: {
   understoodRisks: string[];
   // Supervisor-driven permission channel (AgentHub P1)
   permissionControl: boolean;
+  /** 审批模式：strict / balanced / open（缺省 balanced） */
+  permissionMode?: import('@shanhai/contracts').PermissionMode;
 }): Promise<number> {
   const {
     prompt,
@@ -237,6 +239,7 @@ async function executeRun(input: {
           forcePermissionPrompt: true,
         }
       : {}),
+    ...(input.permissionMode !== undefined ? { permissionMode: input.permissionMode } : {}),
     // M5-19（§19 §16.2）：USD cap 注入（null = 不限制，由 GlobalCostCap 与 §16.2 守门）
     ...(costCaps.dailyCostUsdCap !== null ? { dailyCostUsdCap: costCaps.dailyCostUsdCap } : {}),
     ...(costCaps.monthlyCostUsdCap !== null
@@ -3273,6 +3276,11 @@ const program: CommandSpec[] = [
         type: 'boolean',
         description: '把 ask 决策交给 stdin 控制通道（AgentHub 使用）',
       },
+      '--permission-mode': {
+        type: 'string',
+        description:
+          '审批模式：strict（规则判不了就人工）/ balanced（默认，灰色区交给分类器）/ open（除毁灭级外自动放行）',
+      },
     },
     async run(cmd) {
       const format = cmd.globals.format;
@@ -3282,6 +3290,22 @@ const program: CommandSpec[] = [
       const budgetUsd = (cmd.flags['--budget-usd'] as string | undefined) ?? null;
       const yolo = cmd.flags['--yolo'] === true;
       const permissionControl = cmd.flags['--permission-control'] === true;
+      const permissionModeRaw = cmd.flags['--permission-mode'] as string | undefined;
+      const permissionMode =
+        permissionModeRaw === 'strict' ||
+        permissionModeRaw === 'balanced' ||
+        permissionModeRaw === 'open'
+          ? permissionModeRaw
+          : undefined;
+      if (permissionModeRaw !== undefined && permissionMode === undefined) {
+        return emitError(
+          {
+            code: 'E_BAD_ARGS',
+            message: `--permission-mode 只接受 strict | balanced | open（收到 ${permissionModeRaw}）`,
+          },
+          EXIT.USAGE_ERROR,
+        );
+      }
       const yoloRisksRaw = cmd.flags['--yolo-understood-risks'] as string | undefined;
       const understoodRisks =
         yoloRisksRaw !== undefined && yoloRisksRaw.length > 0
@@ -3304,6 +3328,7 @@ const program: CommandSpec[] = [
         yolo,
         understoodRisks,
         permissionControl,
+        ...(permissionMode !== undefined ? { permissionMode } : {}),
       });
     },
   },

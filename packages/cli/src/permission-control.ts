@@ -30,6 +30,8 @@ export interface StdioPermissionBroker {
 interface PendingRequest {
   resolve: (decision: PermissionDecision) => void;
   timer: ReturnType<typeof setTimeout> | null;
+  /** 本次请求所属的 runId —— 「本次任务允许」必须绑定到具体 run */
+  runId: string | null;
 }
 
 interface PendingHumanRequest {
@@ -77,7 +79,6 @@ export function createStdioPermissionBroker(
     entry.resolve(decision);
     return true;
   };
-
   const settleHuman = (requestId: string, answers: Record<string, string> | null): boolean => {
     const entry = humanPending.get(requestId);
     if (entry === undefined) {
@@ -130,7 +131,10 @@ export function createStdioPermissionBroker(
     if (raw['type'] !== 'permission.resolve') return;
     const requestId = raw['requestId'];
     if (typeof requestId !== 'string' || requestId.length === 0) return;
-    settle(requestId, normalizeDecision(raw['decision'], raw['reason']));
+    settle(
+      requestId,
+      normalizeDecision(raw['decision'], raw['reason'], pending.get(requestId)?.runId ?? undefined),
+    );
   });
   rl.on('close', () => {
     if (closed) return;
@@ -154,7 +158,11 @@ export function createStdioPermissionBroker(
               }, timeoutMs)
             : null;
         if (timer !== null && typeof timer.unref === 'function') timer.unref();
-        pending.set(requestId, { resolve, timer });
+        pending.set(requestId, {
+          resolve,
+          timer,
+          runId: typeof ctx?.runId === 'string' && ctx.runId.length > 0 ? ctx.runId : null,
+        });
         try {
           opts.emit('permission.requested', {
             requestId,
@@ -209,7 +217,7 @@ function normalizeAnswers(value: unknown): Record<string, string> | null {
   return answers;
 }
 
-function normalizeDecision(value: unknown, reason: unknown): PermissionDecision {
+function normalizeDecision(value: unknown, reason: unknown, runId?: string): PermissionDecision {
   const fallbackReason = typeof reason === 'string' && reason.length > 0 ? reason : undefined;
   if (value === 'allow' || value === 'deny') {
     return {
@@ -226,17 +234,22 @@ function normalizeDecision(value: unknown, reason: unknown): PermissionDecision 
   }
   const scope = value['scope'];
   const normalizedScope =
-    scope === 'session' || scope === 'project' || scope === 'global' ? scope : 'once';
+    scope === 'session' || scope === 'project' || scope === 'global' || scope === 'run'
+      ? scope
+      : 'once';
   const remembered = value['remembered'] === true && normalizedScope !== 'once';
   const decisionReason = value['reason'];
   const finalReason =
     typeof decisionReason === 'string' && decisionReason.length > 0
       ? decisionReason
       : fallbackReason;
+  // run 级授权只在绑定了 runId 时生效；缺省降级为 once（不放权给未知 run）
+  const runScope = normalizedScope === 'run' && typeof runId === 'string' && runId.length > 0;
   return {
     effect,
-    scope: normalizedScope,
+    scope: runScope ? 'run' : normalizedScope === 'run' ? 'once' : normalizedScope,
     remembered,
+    ...(runScope ? { runId: runId as NonNullable<PermissionDecision['runId']> } : {}),
     ...(finalReason !== undefined ? { reason: finalReason } : {}),
   };
 }

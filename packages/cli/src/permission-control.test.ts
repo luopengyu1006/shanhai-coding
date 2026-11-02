@@ -46,6 +46,55 @@ describe('createStdioPermissionBroker', () => {
     broker.close();
   });
 
+  it('「本次任务允许」(scope=run) 绑定到本次 runId', async () => {
+    const input = new PassThrough();
+    const events: Array<{ kind: string; data: unknown }> = [];
+    const broker = createStdioPermissionBroker({
+      input,
+      timeoutMs: 0,
+      emit: (kind, data) => events.push({ kind, data }),
+    });
+
+    const pending = broker.request(detail, ctx);
+    const request = events[0]?.data as { requestId: string };
+    input.write(
+      `${JSON.stringify({
+        type: 'permission.resolve',
+        requestId: request.requestId,
+        decision: { effect: 'allow', scope: 'run', remembered: false },
+      })}\n`,
+    );
+
+    await expect(pending).resolves.toMatchObject({ effect: 'allow', scope: 'run', runId: 'run-1' });
+    broker.close();
+  });
+
+  it('scope=run 但请求没有 runId → 降级 once（不放权给未知 run）', async () => {
+    const input = new PassThrough();
+    const events: Array<{ kind: string; data: unknown }> = [];
+    const broker = createStdioPermissionBroker({
+      input,
+      timeoutMs: 0,
+      emit: (kind, data) => events.push({ kind, data }),
+    });
+
+    const pending = broker.request(detail, {
+      sessionId: 'session-1',
+      toolCallId: 'tool-1',
+    } as unknown as ToolExecutionContext);
+    const request = events[0]?.data as { requestId: string };
+    input.write(
+      `${JSON.stringify({
+        type: 'permission.resolve',
+        requestId: request.requestId,
+        decision: { effect: 'allow', scope: 'run', remembered: false },
+      })}\n`,
+    );
+
+    await expect(pending).resolves.toMatchObject({ effect: 'allow', scope: 'once' });
+    broker.close();
+  });
+
   it('denies when the control channel closes', async () => {
     const input = new PassThrough();
     const broker = createStdioPermissionBroker({
