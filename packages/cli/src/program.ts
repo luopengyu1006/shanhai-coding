@@ -40,7 +40,13 @@ import {
   readControlPlaneLease,
   workspaceBusyMessage,
 } from '@shanhai/kernel';
-import { formatDescribe, McpBridge, parsePromptTokens } from '@shanhai/plugins';
+import {
+  formatDescribe,
+  McpBridge,
+  parsePromptTokens,
+  resolveActiveCatalogEntry,
+  resolveWindowTokensFromCatalog,
+} from '@shanhai/plugins';
 import { OpenAiCompatibleProvider } from '@shanhai/providers';
 import { closeDb, openDb, SessionRepository } from '@shanhai/storage';
 import { runExportBundle } from './bundle.ts';
@@ -156,13 +162,17 @@ async function executeRun(input: {
   // 2. 确保 dataDir 存在
   await mkdir(dataDir, { recursive: true });
 
-  // 3. 选 provider：先 load config → resolve profile → env 覆盖
+  // 3. 选 provider：catalog（models.json）优先 → 否则 load config → profile → env 覆盖
   const config = loadConfig();
   const resolved = resolveEffectiveProfile(config);
   const effectiveProfile = mergeEnvOverrides(resolved.profile);
-  const { provider, source } = selectProvider(effectiveProfile);
+  const { provider, source } = selectProvider(effectiveProfile, dataDir);
   const providerLabel = `${provider.constructor.name} (${source})`;
   const profileName = resolved.profileName;
+
+  // §M5-13.3：上下文窗口按模型卡的 maxContext 决定（models.json 唯一事实源）。
+  //   读不到（无 catalog / 卡片缺 maxContext）→ undefined → kernel 回退 120000（旧行为）。
+  const windowTokens = resolveWindowTokensFromCatalog(dataDir);
 
   // M5-19（§19 §16.2）：解析合并 env 后的 USD cap（profile.dailyCostUsdCap +
   //   SHANHAI_DAILY_CAP_USD env），传给 bootstrapRuntime；null = 不限制
@@ -190,6 +200,8 @@ async function executeRun(input: {
     providers: {
       chat: chatAdapter(provider),
     },
+    // §M5-13.3：按模型卡的 maxContext 设定上下文窗口；缺省 → kernel 回退 120000。
+    ...(windowTokens !== undefined ? { windowTokens } : {}),
     // P0-1 / ADR-0032：headless YOLO + 默认 ask → allow_once（详见 runtime-bootstrap.ts 注释）
     ...(yolo
       ? {
@@ -632,7 +644,30 @@ class MultiRoundMockProvider implements ModelProviderLike {
 //   轮 3：text + finish='stop'
 //   让 shanhai run 在不接真 LLM 时也能跑通「模型 → tool → 模型 → ... → 完成」完整链路。
 //   真 OpenAI 端到端：export OPENAI_API_KEY=sk-... 即可走 OpenAiCompatibleProvider 路径。
-function selectProvider(profile: ProfileConfig): { provider: ModelProviderLike; source: string } {
+function selectProvider(
+  profile: ProfileConfig,
+  dataDir: string,
+): { provider: ModelProviderLike; source: string } {
+  // §M5-13.3：catalog（<dataDir>/models.json）优先于 ~/.shanhai/config.json 的 profile。
+  //   models.json 是「用户级模型卡」的唯一事实源（apiKey / maxContext / baseUrl）；
+  //   desktop 端按同一优先级选模型 —— 两边保持一致，模型切换不会漂移。
+  const card = resolveActiveCatalogEntry(dataDir);
+  if (card !== null && card.apiKey.length > 0) {
+    const catalogCfg: ProviderConfig = {
+      id: asProviderId('openai'),
+      kind: 'openai_compatible',
+      baseUrl: card.baseUrl ?? 'https://api.openai.com/v1',
+      apiKey: card.apiKey,
+      enabled: true,
+      createdAt: new Date().toISOString() as never,
+      updatedAt: new Date().toISOString() as never,
+    };
+    return {
+      provider: new OpenAiCompatibleProvider({ config: catalogCfg, modelId: card.model }),
+      source: `catalog:${card.id} model=${card.model}`,
+    };
+  }
+
   const model = profile.model;
   const baseUrl = profile.baseUrl;
 
