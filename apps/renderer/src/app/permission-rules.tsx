@@ -16,11 +16,11 @@ import type { ReactNode } from 'react';
 
 // ───── 类型（复用 contracts 形状；renderer 端不 brand）───────────────────
 
-export type PermissionScope = 'all' | 'once' | 'session' | 'project' | 'global';
+export type PermissionScope = 'all' | 'once' | 'run' | 'session' | 'project' | 'global';
 
 export type PermissionRuleView = {
   id: string;
-  scope: 'once' | 'session' | 'project' | 'global';
+  scope: 'once' | 'run' | 'session' | 'project' | 'global';
   effect: 'allow' | 'deny' | 'ask';
   toolName: string | readonly string[];
   pathGlobs?: readonly string[];
@@ -35,6 +35,7 @@ export type PermissionRuleView = {
 const SCOPE_LABELS: ReadonlyArray<{ value: PermissionScope; label: string }> = [
   { value: 'all', label: '全部' },
   { value: 'once', label: 'once' },
+  { value: 'run', label: 'run' },
   { value: 'session', label: 'session' },
   { value: 'project', label: 'project' },
   { value: 'global', label: 'global' },
@@ -165,6 +166,45 @@ export function PermissionRulesEmpty({ scope }: PermissionRulesEmptyProps): Reac
   );
 }
 
+// ───── PermissionModeSelector — 三档审批模式 ─────────────────────────────
+
+export type PermissionMode = 'strict' | 'balanced' | 'open';
+
+const MODE_OPTIONS: ReadonlyArray<{ value: PermissionMode; label: string; hint: string }> = [
+  { value: 'strict', label: '严格审批', hint: '规则判不了就弹窗' },
+  { value: 'balanced', label: '平衡', hint: '灰色区交给分类器' },
+  { value: 'open', label: '放开', hint: '除毁灭级外自动通过' },
+];
+
+export interface PermissionModeSelectorProps {
+  mode: PermissionMode;
+  onChange(mode: PermissionMode): void;
+}
+
+export function PermissionModeSelector({ mode, onChange }: PermissionModeSelectorProps): ReactNode {
+  return (
+    <div className="permission-mode-selector" data-testid="permission-mode-selector">
+      <div className="permission-mode-title">审批模式</div>
+      <div className="permission-mode-options" data-testid="permission-mode-options">
+        {MODE_OPTIONS.map((opt) => (
+          <button
+            key={opt.value}
+            type="button"
+            aria-pressed={mode === opt.value}
+            className={`permission-mode-option${mode === opt.value ? ' active' : ''}`}
+            data-mode={opt.value}
+            data-testid={`permission-mode-${opt.value}`}
+            onClick={() => onChange(opt.value)}
+          >
+            <span className="permission-mode-label">{opt.label}</span>
+            <span className="permission-mode-hint">{opt.hint}</span>
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
 // ───── PermissionRulesPanel — 容器 ───────────────────────────────────────
 
 export interface PermissionRulesPanelProps {
@@ -175,6 +215,9 @@ export interface PermissionRulesPanelProps {
   error: string | null;
   onFilterChange(next: PermissionScope): void;
   onRemove(id: string): void;
+  /** 审批模式（可选：旧 caller 不传时隐藏选择器） */
+  mode?: PermissionMode;
+  onModeChange?(mode: PermissionMode): void;
 }
 
 /**
@@ -195,6 +238,7 @@ export function PermissionRulesPanel(props: PermissionRulesPanelProps): ReactNod
   const scopeCounts: Partial<Record<PermissionScope, number>> = {
     all: props.rules.length,
     once: props.rules.filter((r) => r.scope === 'once').length,
+    run: props.rules.filter((r) => r.scope === 'run').length,
     session: props.rules.filter((r) => r.scope === 'session').length,
     project: props.rules.filter((r) => r.scope === 'project').length,
     global: props.rules.filter((r) => r.scope === 'global').length,
@@ -212,6 +256,9 @@ export function PermissionRulesPanel(props: PermissionRulesPanelProps): ReactNod
         <p className="permission-rules-error" data-testid="permission-rules-error">
           {props.error}
         </p>
+      ) : null}
+      {props.mode !== undefined && props.onModeChange !== undefined ? (
+        <PermissionModeSelector mode={props.mode} onChange={props.onModeChange} />
       ) : null}
       <PermissionRuleScopeFilter
         value={props.scope}

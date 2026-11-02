@@ -33,9 +33,11 @@ export function usePermissionRulesPanelProps(props: AppProps) {
     visible: props.onRemovePermissionRule !== undefined,
     rules: data.rules,
     scope: data.scope,
+    ...(data.mode !== undefined ? { mode: data.mode } : {}),
     busy,
     error,
     onFilterChange: actions.onFilter ?? NOOP_PERMISSION,
     onRemove: actions.onRemove ?? NOOP_PERMISSION,
+    ...(actions.onModeChange !== undefined ? { onModeChange: actions.onModeChange } : {}),
   };
 }

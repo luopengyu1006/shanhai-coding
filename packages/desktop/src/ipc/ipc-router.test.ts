@@ -1,4 +1,4 @@
-﻿import type { AgentEvent, RendererEvent, SessionId } from '@shanhai/contracts';
+import type { AgentEvent, RendererEvent, SessionId } from '@shanhai/contracts';
 import { asSessionId, EMPTY_RUN_USAGE } from '@shanhai/contracts';
 import { describe, expect, it, vi } from 'vitest';
 import type { RuntimeHandle } from './../runtime/runtime-bootstrap.ts';

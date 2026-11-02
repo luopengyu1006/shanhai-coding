@@ -56,6 +56,10 @@ import {
 import { attachMissionIpc, createMissionService } from '../ipc/mission-handler.ts';
 import { attachModelsSettingsIpc } from '../ipc/models-settings-handler.ts';
 import { PermissionBroker } from '../ipc/permission-broker.ts';
+import {
+  attachPermissionSettingsIpc,
+  readPermissionMode,
+} from '../ipc/permission-settings-handler.ts';
 import { webContentsSink } from '../ipc/webcontents-sink.ts';
 import { CrashWatcher, type CrashWatcherPayload } from '../runtime/crash-watcher.ts';
 import {
@@ -305,11 +309,14 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
 
   // 人工审核闸门：非 critical 的 ask 也走 UI 确认（critical 由 Guard 强制 requiresReview）
   const permissionBroker = new PermissionBroker();
+  // 审批模式：启动时从 <dataDir>/permission-settings.json 读取（缺省 balanced）
+  const initialPermissionMode = readPermissionMode(opts.dataDir);
 
   const runtime = await bootstrapRuntime({
     dataDir: opts.dataDir,
     workspaceRoot: activeWorkspaceRoot,
     poolMax: 4,
+    permissionMode: initialPermissionMode,
     // 交互式审批：注入后 ask 分支挂起等 renderer 决策，而不是静默放行
     requestPermissionDecision: (detail, ctx) => permissionBroker.request(detail, ctx),
     providers: {
@@ -653,6 +660,23 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
   ) => Promise<IpcResponseEnvelope<TResult>> {
     return ipcWrap.wrapHandler<TParams, TResult>(channel, fn);
   }
+  // 审批模式（strict / balanced / open）读写：Guard 内存态 + settings 文件双写，
+  //   切换后对下一次工具调用立即生效（Guard.setMode 会清决策缓存）。
+  const permissionSettingsHandler = attachPermissionSettingsIpc({
+    dataDir: opts.dataDir,
+    getMode: () => runtime.guard.getMode(),
+    onModeChange: (mode) => runtime.guard.setMode(mode),
+  });
+  ipcMain.handle(
+    'shanhai.permission.mode.get',
+    wrapHandler('shanhai.permission.mode.get', () => permissionSettingsHandler.getMode()),
+  );
+  ipcMain.handle(
+    'shanhai.permission.mode.set',
+    wrapHandler<{ mode?: unknown }, unknown>('shanhai.permission.mode.set', (params) =>
+      permissionSettingsHandler.setMode(params?.mode),
+    ),
+  );
   ipcMain.handle(
     'shanhai.memorySettings.list',
     wrapHandler('shanhai.memorySettings.list', () => memoryHandler.list()),

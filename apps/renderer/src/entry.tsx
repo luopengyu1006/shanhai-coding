@@ -83,6 +83,8 @@ const EMPTY_PROPS: AppProps = {
   onTriggerTask: () => undefined,
   onFilterPermissionRules: () => undefined,
   onRemovePermissionRule: () => undefined,
+  permissionMode: 'balanced',
+  onSetPermissionMode: () => undefined,
   onChangeSkillsOriginFilter: () => undefined,
   onActivateSkill: () => undefined,
   onDeactivateSkill: () => undefined,

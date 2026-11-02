@@ -29,7 +29,11 @@ import type {
   McpTransport,
 } from './app/mcp-settings-panel.tsx';
 import { ModelSwitcher } from './app/model-switcher.tsx';
-import type { PermissionRuleView, PermissionScope } from './app/permission-rules.tsx';
+import type {
+  PermissionMode,
+  PermissionRuleView,
+  PermissionScope,
+} from './app/permission-rules.tsx';
 import { ProjectSwitcher, type WorkspaceProjectItem } from './app/project-switcher.tsx';
 import type { SkillCatalogView, SkillsOriginFilter } from './app/skills-catalog.tsx';
 import type { ScheduledTaskView, TaskKind, TaskRunView } from './app/task-panel.tsx';
@@ -299,6 +303,14 @@ export interface AppProps {
      *   'notice' = 弱提醒，可在工具卡片上打标而不阻塞流程。
      */
     promptLevel?: 'modal' | 'notice';
+    /** 灰色区分类器裁决（balanced 模式） */
+    classifier?: { risk: 'low' | 'medium' | 'high'; reversible: boolean; reasonCode: string };
+    /** 该操作是否可回滚（工作区内 + 写前快照） */
+    reversible?: boolean;
+    /** 本次判定生效的审批模式 */
+    mode?: 'strict' | 'balanced' | 'open';
+    /** 操作类别键（同一类操作共享） */
+    classKey?: string;
   } | null;
   /**
    * 项目（工作区）绑定视图。缺省 = caller 未接 workspace IPC，不渲染切换器。
@@ -339,7 +351,7 @@ export interface AppProps {
   onSend(text: string, mode?: SendMode, attachments?: readonly InputAttachment[]): void;
   onInterrupt(): void;
   onDecidePermission(
-    decision: 'allow' | 'deny' | 'allow_session' | 'allow_project' | 'allow_global',
+    decision: 'allow' | 'deny' | 'allow_run' | 'allow_session' | 'allow_project' | 'allow_global',
   ): void;
   // §human-input：ask_user 工具挂起时由 question.asked 事件驱动此字段。
   //   renderer 弹 AskUserDialog；提交后 onAnswerQuestion 调 IPC 'shanhai.question.answer'。
@@ -419,6 +431,9 @@ export interface AppProps {
   permissionRulesError?: string | null;
   onFilterPermissionRules?(next: PermissionScope): void;
   onRemovePermissionRule?(id: string): void;
+  /** 审批模式（strict / balanced / open）；由 caller 通过 IPC 读写 */
+  permissionMode?: PermissionMode;
+  onSetPermissionMode?(mode: PermissionMode): void;
   // §19 M4-09 / ADR-0052：Skills 加载器面板数据 + 回调（caller 负责 invoke IPC）
   //   全部 optional —— 不接 skills store 的 caller 不传也能渲染（向后兼容）
   skillsCatalog?: readonly SkillCatalogView[];
@@ -1719,6 +1734,13 @@ function buildOverlayNodes(props: AppProps): {
       {...(props.pendingPermission?.requiresReview
         ? { requiresReview: props.pendingPermission.requiresReview }
         : {})}
+      {...(props.pendingPermission?.classifier
+        ? { classifier: props.pendingPermission.classifier }
+        : {})}
+      {...(props.pendingPermission?.reversible !== undefined
+        ? { reversible: props.pendingPermission.reversible }
+        : {})}
+      {...(props.pendingPermission?.mode ? { mode: props.pendingPermission.mode } : {})}
       onDecide={props.onDecidePermission}
     />
   );

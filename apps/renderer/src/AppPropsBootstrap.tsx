@@ -39,6 +39,7 @@ import {
   useState,
   useSyncExternalStore,
 } from 'react';
+import type { PermissionMode } from './app/permission-rules.tsx';
 import type { SkillsOriginFilter } from './app/skills-catalog.tsx';
 import { useShanhaiActions } from './hooks/useShanhaiActions.ts';
 import type { ShanhaiApi } from './ipc/bridge.ts';
@@ -87,6 +88,27 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
   //   的 useCallback deps 含 getCurrentModelId → ModelSwitcher 切完模型后下次
   //   onSend 自动拿到新 modelId。
   const getCurrentModelId = useCallback((): string | null => currentModelId, [currentModelId]);
+  // 审批模式（strict / balanced / open）：主进程持久化 + Guard 热切换。
+  //   renderer 只做乐观更新，失败时下次启动以主进程读到的文件为准。
+  const [permissionMode, setPermissionModeState] = useState<PermissionMode>('balanced');
+  useEffect(() => {
+    if (!api) return;
+    void api
+      .invoke('shanhai.permission.mode.get', {}, cryptoRid())
+      .then((env) => {
+        const result = env.result as { mode?: PermissionMode } | undefined;
+        if (env.ok && result?.mode !== undefined) setPermissionModeState(result.mode);
+      })
+      .catch(() => undefined);
+  }, [api]);
+  const onSetPermissionMode = useCallback(
+    (mode: PermissionMode): void => {
+      setPermissionModeState(mode);
+      if (!api) return;
+      void api.invoke('shanhai.permission.mode.set', { mode }, cryptoRid()).catch(() => undefined);
+    },
+    [api],
+  );
   // §Models-rescue：onModelChanged 回调（ZhCenterColumn → ModelSwitcher.onChanged 写入）
   //   useCallback([]) 锁定引用稳定 —— 父组件 render 时不会传新函数 → ModelSwitcher
   //   不会因 prop 抖动重渲染。
@@ -475,7 +497,9 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
   //   乐观清卡（用户立即看到反馈）；主进程随后推 permission.resolved 兜底。
   //   requestId 从 store 的 projected pendingPermission 取 —— 切 tab 后仍交给原 session。
   const onDecidePermission = useCallback(
-    (decision: 'allow' | 'deny' | 'allow_session' | 'allow_project' | 'allow_global'): void => {
+    (
+      decision: 'allow' | 'deny' | 'allow_run' | 'allow_session' | 'allow_project' | 'allow_global',
+    ): void => {
       const pending = store?.getState().pendingPermission;
       if (!pending || !api) return;
       store?.dispatch({ type: 'pendingPermission/clear', sessionId: pending.sessionId });
@@ -1267,6 +1291,8 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
       // 人工审核：store 的 pendingPermission 投影 + 决策回传 IPC
       pendingPermission: projectPendingPermission(state.pendingPermission),
       onDecidePermission,
+      permissionMode,
+      onSetPermissionMode,
       // DeepSeek Harness 式 Skills：catalog 在 skills store，动作走 IPC
       onChangeSkillsOriginFilter,
       onActivateSkill,
@@ -1309,6 +1335,8 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
     onCreateSession,
     onWorkspaceLockedHint,
     onDecidePermission,
+    permissionMode,
+    onSetPermissionMode,
     onChangeSkillsOriginFilter,
     onActivateSkill,
     onDeactivateSkill,

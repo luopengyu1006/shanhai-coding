@@ -22,7 +22,15 @@ export interface PermissionDialogProps {
   findings?: readonly SensitiveFinding[];
   /** true = critical 项：只能「仅本次允许」 */
   requiresReview?: boolean;
-  onDecide(decision: 'allow' | 'deny' | 'allow_session' | 'allow_project' | 'allow_global'): void;
+  /** 灰色区分类器裁决（balanced 模式） */
+  classifier?: { risk: 'low' | 'medium' | 'high'; reversible: boolean; reasonCode: string };
+  /** 该操作是否可回滚（工作区内 + 写前快照） */
+  reversible?: boolean;
+  /** 本次判定生效的审批模式 */
+  mode?: 'strict' | 'balanced' | 'open';
+  onDecide(
+    decision: 'allow' | 'deny' | 'allow_run' | 'allow_session' | 'allow_project' | 'allow_global',
+  ): void;
 }
 
 const TIER_GLYPH: Record<PermissionDialogProps['tier'], string> = {
@@ -53,7 +61,7 @@ const KIND_LABEL: Record<SensitivityKind, string> = {
 };
 
 interface DecisionDef {
-  key: 'allow' | 'allow_session' | 'deny' | 'allow_project' | 'allow_global';
+  key: 'allow' | 'allow_run' | 'allow_session' | 'deny' | 'allow_project' | 'allow_global';
   glyph: string;
   short: string;
   full: string;
@@ -62,6 +70,7 @@ interface DecisionDef {
 
 const DECISIONS: readonly DecisionDef[] = [
   { key: 'allow', glyph: '允', short: 'A', full: '允许一次' },
+  { key: 'allow_run', glyph: '任', short: 'T', full: '本次任务允许' },
   { key: 'allow_session', glyph: '会', short: 'S', full: '本会话允许' },
   { key: 'allow_project', glyph: '项', short: 'P', full: '项目允许' },
   { key: 'allow_global', glyph: '全', short: 'G', full: '全局允许' },
@@ -77,6 +86,9 @@ export function PermissionDialog({
   command,
   findings,
   requiresReview,
+  classifier,
+  reversible,
+  mode,
   onDecide,
 }: PermissionDialogProps): ReactNode | null {
   if (!visible) return null;
@@ -110,6 +122,24 @@ export function PermissionDialog({
           <div className="permission-cmd-wrap">
             <div className="permission-cmd-tag">CMD</div>
             <code className="permission-cmd">{command}</code>
+          </div>
+        ) : null}
+
+        {classifier !== undefined || reversible === true || mode !== undefined ? (
+          <div className="permission-verdict" data-testid="permission-verdict">
+            {classifier !== undefined ? (
+              <span className="permission-verdict-risk" data-risk={classifier.risk}>
+                分类器 · {classifier.risk} · {classifier.reasonCode}
+              </span>
+            ) : null}
+            {reversible === true ? (
+              <span className="permission-verdict-reversible">可回滚（写前快照）</span>
+            ) : null}
+            {mode !== undefined ? (
+              <span className="permission-verdict-mode" data-mode={mode}>
+                模式 · {mode}
+              </span>
+            ) : null}
           </div>
         ) : null}
 

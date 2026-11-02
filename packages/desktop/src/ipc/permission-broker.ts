@@ -51,9 +51,10 @@ const DEFAULT_TIMEOUT_MS = 2 * 60 * 1000;
 
 /** renderer 决策 → PermissionDecision（scope 由 UI 选） */
 export function toPermissionDecision(input: {
-  decision: 'allow' | 'deny' | 'allow_session' | 'allow_project' | 'allow_global';
+  decision: 'allow' | 'deny' | 'allow_run' | 'allow_session' | 'allow_project' | 'allow_global';
   detail?: PermissionDetail;
   reason?: string;
+  runId?: string;
 }): PermissionDecision {
   if (input.decision === 'deny') {
     return {
@@ -64,19 +65,25 @@ export function toPermissionDecision(input: {
     };
   }
   const scope: AllowScope =
-    input.decision === 'allow_session'
-      ? 'session'
-      : input.decision === 'allow_project'
-        ? 'project'
-        : input.decision === 'allow_global'
-          ? 'global'
-          : 'once';
+    input.decision === 'allow_run'
+      ? 'run'
+      : input.decision === 'allow_session'
+        ? 'session'
+        : input.decision === 'allow_project'
+          ? 'project'
+          : input.decision === 'allow_global'
+            ? 'global'
+            : 'once';
   // critical 敏感项不可记住 —— 本次放行，但下一次仍需人工确认
   const forcedOnce = input.detail?.requiresReview === true && scope !== 'once';
   return {
     effect: 'allow',
     scope: forcedOnce ? 'once' : scope,
     remembered: !forcedOnce && scope !== 'once',
+    // run 级授权只在绑定了 runId 时生效（缺省会被 pipeline 忽略，退化为 once）
+    ...(forcedOnce || scope !== 'run' || typeof input.runId !== 'string'
+      ? {}
+      : { runId: input.runId as NonNullable<PermissionDecision['runId']> }),
   };
 }
 
@@ -132,7 +139,7 @@ export class PermissionBroker {
   /** UI 决策入口。找不到 requestId（已超时 / 已撤销）→ false */
   resolve(
     requestId: string,
-    decision: 'allow' | 'deny' | 'allow_session' | 'allow_project' | 'allow_global',
+    decision: 'allow' | 'deny' | 'allow_run' | 'allow_session' | 'allow_project' | 'allow_global',
     reason?: string,
   ): boolean {
     const entry = this.pending.get(requestId);
@@ -142,6 +149,7 @@ export class PermissionBroker {
       toPermissionDecision({
         decision,
         detail: entry.view.detail,
+        ...(entry.view.runId !== null ? { runId: entry.view.runId } : {}),
         ...(reason !== undefined ? { reason } : {}),
       }),
     );

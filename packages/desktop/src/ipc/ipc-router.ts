@@ -2098,7 +2098,14 @@ export class IpcRouter {
         error: makeError('E_BAD_REQUEST', 'permission.decide: requestId required', false),
       };
     }
-    const allowed = new Set(['allow', 'deny', 'allow_session', 'allow_project', 'allow_global']);
+    const allowed = new Set([
+      'allow',
+      'deny',
+      'allow_run',
+      'allow_session',
+      'allow_project',
+      'allow_global',
+    ]);
     if (typeof p.decision !== 'string' || !allowed.has(p.decision)) {
       return {
         ok: false,
@@ -2113,7 +2120,13 @@ export class IpcRouter {
     }
     const accepted = this.permissionBroker.resolve(
       p.requestId,
-      p.decision as 'allow' | 'deny' | 'allow_session' | 'allow_project' | 'allow_global',
+      p.decision as
+        | 'allow'
+        | 'deny'
+        | 'allow_run'
+        | 'allow_session'
+        | 'allow_project'
+        | 'allow_global',
       typeof p.reason === 'string' ? p.reason : undefined,
     );
     if (!accepted) {

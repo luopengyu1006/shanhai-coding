@@ -8,6 +8,8 @@
  *   2. hook 抛错路径单独测试（不在此处）
  *   3. 阶段 C+：session 域（useSession）走 store 投影；其它域保持 AppProps
  */
+
+import type { PermissionMode } from '../app/permission-rules.tsx';
 import type { AppProps, YoloRiskItem } from '../main.tsx';
 import type { DashboardV2State } from '../store/dashboard-v2-store.ts';
 import type { McpState } from '../store/mcp-store.ts';
@@ -55,6 +57,7 @@ export function selectPermissions(p: AppProps, permissionStore: PermissionState 
       pendingPermission: p.pendingPermission,
       rules: merged.permissionRules ?? [],
       scope: merged.permissionRulesScope ?? ('all' as never),
+      mode: (merged.permissionMode ?? 'balanced') as PermissionMode,
     },
     busy: merged.permissionRulesBusy ?? false,
     error: merged.permissionRulesError ?? null,
@@ -62,6 +65,7 @@ export function selectPermissions(p: AppProps, permissionStore: PermissionState 
       onDecide: p.onDecidePermission,
       onFilter: p.onFilterPermissionRules,
       onRemove: p.onRemovePermissionRule,
+      onModeChange: p.onSetPermissionMode,
     },
   };
 }

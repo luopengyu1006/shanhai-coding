@@ -140,6 +140,9 @@ const IPC_WHITELIST = Object.freeze([
   'shanhai.permission.rules.list',
   'shanhai.permission.rules.add',
   'shanhai.permission.rules.remove',
+  'shanhai.permission.mode.get',
+  'shanhai.permission.mode.set',
+
   'shanhai.question.answer',
   'shanhai.question.cancel',
 
