@@ -62,6 +62,9 @@ const ALLOWED_DEPS: Record<string, readonly string[]> = {
     'cli',
   ],
   renderer: ['contracts'],
+  // Browser Host 是独立 MCP 子进程：只依赖外部 SDK，不依赖任何 @shanhai 包，
+  //   以免把主进程/内核依赖带进浏览器进程，破坏进程隔离边界。
+  'browser-agent': [],
   // ADR-0015（QQ-0005(b) 裁决）：eval 是顶层评测基建项目，允许依赖其装配所需的任意内部包
   eval: ['contracts', 'kernel', 'providers', 'storage', 'tools-builtin'],
 };

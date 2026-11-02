@@ -1,0 +1,841 @@
+import type { BrowserAgentConfig } from '../config.ts';
+import { fingerprintOf, semanticSignature } from '../perception/fingerprint.ts';
+import {
+  type DiffResult,
+  type FormattedSnapshot,
+  formatDiff,
+  formatSnapshot,
+} from '../perception/format.ts';
+import { PROBE_RUNTIME_SOURCE, PROBE_RUNTIME_VERSION } from '../perception/runtime-source.ts';
+import type { ProbeNode, ProbeResult, SettleResult } from '../perception/types.ts';
+import type { UrlPolicy } from '../security/url-policy.ts';
+import { BrowserAgentError, errorMessage } from '../util/errors.ts';
+import { normalizeWhitespace, urlPatternOf } from '../util/hash.ts';
+import type { Logger } from '../util/logger.ts';
+import type { CdpClient, CdpEvent } from './client.ts';
+
+interface RuntimeEvaluateResult {
+  result?: {
+    value?: unknown;
+    objectId?: string;
+    subtype?: string;
+    description?: string;
+  };
+  exceptionDetails?: {
+    text?: string;
+    exception?: { description?: string };
+  };
+}
+
+interface NavigationResult {
+  frameId?: string;
+  loaderId?: string;
+  errorText?: string;
+}
+
+export interface TargetSpec {
+  ref?: string | undefined;
+  role?: string | undefined;
+  name?: string | undefined;
+  selector?: string | undefined;
+}
+
+export interface BrowserPageOptions {
+  client: CdpClient;
+  sessionId: string;
+  targetId: string;
+  config: BrowserAgentConfig;
+  logger: Logger;
+  urlPolicy: UrlPolicy;
+}
+
+const KEY_MAP: Record<string, { key: string; code: number; codeName: string }> = {
+  Enter: { key: 'Enter', code: 13, codeName: 'Enter' },
+  Tab: { key: 'Tab', code: 9, codeName: 'Tab' },
+  Escape: { key: 'Escape', code: 27, codeName: 'Escape' },
+  Backspace: { key: 'Backspace', code: 8, codeName: 'Backspace' },
+  Delete: { key: 'Delete', code: 46, codeName: 'Delete' },
+  Space: { key: ' ', code: 32, codeName: 'Space' },
+  ArrowUp: { key: 'ArrowUp', code: 38, codeName: 'ArrowUp' },
+  ArrowDown: { key: 'ArrowDown', code: 40, codeName: 'ArrowDown' },
+  ArrowLeft: { key: 'ArrowLeft', code: 37, codeName: 'ArrowLeft' },
+  ArrowRight: { key: 'ArrowRight', code: 39, codeName: 'ArrowRight' },
+  Home: { key: 'Home', code: 36, codeName: 'Home' },
+  End: { key: 'End', code: 35, codeName: 'End' },
+  PageUp: { key: 'PageUp', code: 33, codeName: 'PageUp' },
+  PageDown: { key: 'PageDown', code: 34, codeName: 'PageDown' },
+};
+
+/**
+ * 一个 CDP target 上的页面会话（主 frame 或 OOPIF frame）。
+ * 所有动作都走 raw CDP；执行期不调用 LLM。
+ */
+export class BrowserPage {
+  readonly client: CdpClient;
+  readonly sessionId: string;
+  readonly targetId: string;
+  private readonly config: BrowserAgentConfig;
+  private readonly logger: Logger;
+  private readonly urlPolicy: UrlPolicy;
+  private refs = new Map<string, ProbeNode>();
+  private lastProbe: ProbeResult | null = null;
+  private initialized = false;
+  private blockedUrl: string | null = null;
+  private lastDialog: string | null = null;
+  private readonly unsubscribers: Array<() => void> = [];
+
+  constructor(options: BrowserPageOptions) {
+    this.client = options.client;
+    this.sessionId = options.sessionId;
+    this.targetId = options.targetId;
+    this.config = options.config;
+    this.logger = options.logger.child('page');
+    this.urlPolicy = options.urlPolicy;
+  }
+
+  get currentProbe(): ProbeResult | null {
+    return this.lastProbe;
+  }
+
+  get currentRefs(): Map<string, ProbeNode> {
+    return this.refs;
+  }
+
+  get blocked(): string | null {
+    return this.blockedUrl;
+  }
+
+  get lastDialogMessage(): string | null {
+    return this.lastDialog;
+  }
+
+  async initialize(): Promise<void> {
+    if (this.initialized) return;
+    await this.send('Page.enable');
+    await this.send('Runtime.enable');
+    try {
+      await this.send('Emulation.setDeviceMetricsOverride', {
+        width: this.config.browser.viewport.width,
+        height: this.config.browser.viewport.height,
+        deviceScaleFactor: 1,
+        mobile: false,
+      });
+    } catch (error) {
+      this.logger.debug('setDeviceMetricsOverride failed', { error: errorMessage(error) });
+    }
+    try {
+      await this.send('Page.setDownloadBehavior', {
+        behavior: this.config.security.allowDownloads ? 'allow' : 'deny',
+        ...(this.config.security.allowDownloads ? { downloadPath: this.config.memory.dir } : {}),
+      });
+    } catch (error) {
+      this.logger.debug('setDownloadBehavior failed', { error: errorMessage(error) });
+    }
+
+    this.unsubscribers.push(
+      this.client.onMethod('Page.javascriptDialogOpening', (event) => {
+        if (!this.isOurs(event)) return;
+        void this.handleDialog(event);
+      }),
+    );
+    this.unsubscribers.push(
+      this.client.onMethod('Page.frameNavigated', (event) => {
+        if (!this.isOurs(event)) return;
+        const frame = event.params['frame'] as
+          | { url?: unknown; parentId?: unknown; id?: unknown }
+          | undefined;
+        if (frame === undefined || typeof frame.url !== 'string') return;
+        // about:blank / chrome-error 是浏览器内部页面（初始页、被中止的加载），不做业务 URL 校验。
+        if (
+          frame.url.length === 0 ||
+          frame.url === 'about:blank' ||
+          frame.url.startsWith('chrome-error://')
+        ) {
+          return;
+        }
+        const check = this.urlPolicy.check(frame.url);
+        if (!check.allowed) {
+          const isMainFrame = frame.parentId === undefined;
+          if (isMainFrame) this.blockedUrl = frame.url;
+          this.logger.warn('blocked frame navigation', {
+            url: frame.url,
+            reason: check.reason,
+            mainFrame: isMainFrame,
+          });
+          void this.send('Page.stopLoading').catch(() => undefined);
+        }
+      }),
+    );
+
+    await this.send('Page.addScriptToEvaluateOnNewDocument', {
+      source: PROBE_RUNTIME_SOURCE,
+    });
+    await this.ensureRuntime();
+    this.initialized = true;
+  }
+
+  async evaluate<T = unknown>(
+    expression: string,
+    options: { awaitPromise?: boolean; timeoutMs?: number } = {},
+  ): Promise<T> {
+    const response = await this.send<RuntimeEvaluateResult>(
+      'Runtime.evaluate',
+      {
+        expression,
+        returnByValue: true,
+        awaitPromise: options.awaitPromise ?? false,
+        userGesture: true,
+      },
+      options.timeoutMs,
+    );
+    if (response.exceptionDetails !== undefined) {
+      const message =
+        response.exceptionDetails.exception?.description ??
+        response.exceptionDetails.text ??
+        '页面脚本执行异常';
+      throw new BrowserAgentError('CDP_ERROR', `页面脚本执行异常：${message}`, {
+        details: { expression: expression.slice(0, 200) },
+      });
+    }
+    return response.result?.value as T;
+  }
+
+  async ensureRuntime(): Promise<void> {
+    const check = `Boolean(window.__codelRuntime && window.__codelRuntime.version === ${PROBE_RUNTIME_VERSION})`;
+    const ready = await this.evaluate<boolean>(check).catch(() => false);
+    if (ready) return;
+    // 注入源码返回 runtime 对象；returnByValue 无法序列化函数，追加 void 0 让表达式结果为 undefined。
+    await this.evaluate(`${PROBE_RUNTIME_SOURCE}\nvoid 0;`).catch((error: unknown) => {
+      this.logger.debug('runtime inject failed', { error: errorMessage(error) });
+    });
+    const retry = await this.evaluate<boolean>(check).catch(() => false);
+    if (!retry) {
+      throw new BrowserAgentError(
+        'TARGET_NOT_FOUND',
+        '页面感知运行时不可用（可能仍在导航中，或页面禁止脚本执行）',
+        { recoverable: true },
+      );
+    }
+  }
+
+  async navigate(
+    rawUrl: string,
+    timeoutMs = this.config.execution.navigationTimeoutMs,
+  ): Promise<{
+    url: string;
+    settle: SettleResult | null;
+    snapshot: FormattedSnapshot;
+  }> {
+    const url = this.urlPolicy.assertNavigable(rawUrl);
+    this.blockedUrl = null;
+    await this.send('Page.bringToFront');
+    const response = await this.send<NavigationResult>(
+      'Page.navigate',
+      { url: url.href },
+      timeoutMs,
+    );
+    if (response.errorText !== undefined && response.errorText.length > 0) {
+      throw new BrowserAgentError('NAVIGATION_FAILED', `导航失败：${response.errorText}`, {
+        details: { url: url.href },
+      });
+    }
+
+    const ready = await this.waitForReady(timeoutMs);
+    await this.ensureRuntime();
+    const settle = ready ? await this.settle() : null;
+    const probe = await this.probe();
+    const snapshot = formatSnapshot(probe, {
+      maxNodes: this.config.perception.maxNodes,
+      maxNameLength: this.config.perception.maxNameLength,
+    });
+    this.applyProbe(probe, snapshot.refs);
+    if (this.blockedUrl !== null) {
+      throw new BrowserAgentError('URL_BLOCKED', `导航被安全策略阻断：${this.blockedUrl}`);
+    }
+    return { url: probe.url, settle, snapshot };
+  }
+
+  async probe(): Promise<ProbeResult> {
+    await this.ensureRuntime();
+    const probe = await this.evaluate<ProbeResult>('window.__codelRuntime.probe()', {
+      timeoutMs: this.config.execution.actionTimeoutMs,
+    });
+    if (probe === null || typeof probe !== 'object' || !Array.isArray(probe.nodes)) {
+      throw new BrowserAgentError('CDP_ERROR', '页面探针返回结构非法');
+    }
+    // 最新感知始终是 role+name 定位与后续动作的事实来源；refs 仍由快照/增量单独维护。
+    this.lastProbe = probe;
+    return probe;
+  }
+
+  async snapshot(previous: ProbeResult | null = this.lastProbe): Promise<{
+    probe: ProbeResult;
+    result: DiffResult | FormattedSnapshot;
+  }> {
+    const settle = await this.settle();
+    const probe = await this.probe();
+    const options = {
+      maxNodes: this.config.perception.maxNodes,
+      maxNameLength: this.config.perception.maxNameLength,
+    };
+    if (previous === null) {
+      const snapshot = formatSnapshot(probe, options);
+      this.applyProbe(probe, snapshot.refs);
+      return { probe, result: snapshot };
+    }
+    const result = formatDiff(previous?.nodes ?? null, probe, settle, options);
+    this.applyProbe(probe, result.refs);
+    return { probe, result };
+  }
+
+  fingerprint(probe: ProbeResult): { fingerprint: string; signature: string[] } {
+    const signature = semanticSignature(probe, this.config.perception.maxNameLength);
+    return { fingerprint: fingerprintOf(probe, signature), signature };
+  }
+
+  urlPattern(probe: ProbeResult): string {
+    return urlPatternOf(probe.url);
+  }
+
+  async settle(): Promise<SettleResult> {
+    const result = await this.evaluate<SettleResult>(
+      `window.__codelRuntime.waitSettled(${JSON.stringify({
+        quietMs: this.config.perception.quietMs,
+        maxWaitMs: this.config.perception.maxWaitMs,
+        maxActiveAnimations: this.config.perception.maxActiveAnimations,
+      })})`,
+      {
+        awaitPromise: true,
+        timeoutMs: this.config.perception.maxWaitMs + 5_000,
+      },
+    );
+    return result;
+  }
+
+  resolveNode(target: TargetSpec): ProbeNode {
+    if (target.ref !== undefined) {
+      const node = this.refs.get(target.ref);
+      if (node === undefined) {
+        throw new BrowserAgentError('TARGET_NOT_FOUND', `ref ${target.ref} 不在最近一次快照中`, {
+          recoverable: true,
+          details: { ref: target.ref },
+        });
+      }
+      return node;
+    }
+
+    if (target.role === undefined || target.name === undefined) {
+      throw new BrowserAgentError('TARGET_NOT_FOUND', '必须提供 ref 或 role+name');
+    }
+    const role = target.role.toLowerCase();
+    const name = normalizeWhitespace(target.name).toLowerCase();
+    const probe = this.lastProbe;
+    if (probe === null) {
+      throw new BrowserAgentError('TARGET_NOT_FOUND', '尚无页面快照，请先调用 browser_snapshot');
+    }
+
+    let matches = probe.nodes.filter(
+      (node) =>
+        node.kind === 'interactive' &&
+        node.role.toLowerCase() === role &&
+        normalizeWhitespace(node.name).toLowerCase() === name,
+    );
+    if (matches.length === 0) {
+      matches = probe.nodes.filter(
+        (node) =>
+          node.kind === 'interactive' &&
+          node.role.toLowerCase() === role &&
+          normalizeWhitespace(node.name).toLowerCase().includes(name),
+      );
+    }
+    if (matches.length > 1 && target.selector !== undefined) {
+      const selector = target.selector;
+      const narrowed = matches.filter((node) => node.path.includes(selector));
+      if (narrowed.length > 0) matches = narrowed;
+    }
+    if (matches.length === 1) {
+      const node = matches[0];
+      if (node === undefined) throw new BrowserAgentError('TARGET_NOT_FOUND', '目标解析失败');
+      return node;
+    }
+    if (matches.length === 0) {
+      throw new BrowserAgentError('TARGET_NOT_FOUND', `未找到 ${target.role} "${target.name}"`, {
+        recoverable: true,
+        details: { role: target.role, name: target.name },
+      });
+    }
+    throw new BrowserAgentError(
+      'AMBIGUOUS_TARGET',
+      `找到 ${matches.length} 个 ${target.role} "${target.name}"，请提供更精确的 selector 或用 ref`,
+      {
+        recoverable: true,
+        details: { role: target.role, name: target.name, count: matches.length },
+      },
+    );
+  }
+
+  async click(target: TargetSpec): Promise<{
+    diff: DiffResult;
+    node: ProbeNode;
+    probe: ProbeResult;
+    settle: SettleResult | null;
+  }> {
+    const resolved = this.resolveNode(target);
+    if (resolved.kind !== 'interactive') {
+      throw new BrowserAgentError('NOT_ACTIONABLE', `${resolved.role} 不是可交互节点`);
+    }
+    if (!resolved.actionable) {
+      throw new BrowserAgentError(
+        'NOT_ACTIONABLE',
+        `${resolved.role} "${resolved.name}" 不可点击：${resolved.reason ?? 'unknown'}${
+          resolved.coveredBy === null ? '' : `（被 ${resolved.coveredBy} 覆盖）`
+        }`,
+        { recoverable: true, details: { ref: target.ref ?? null, node: resolved } },
+      );
+    }
+
+    let node = resolved;
+    if (node.viewport !== 'full') {
+      await this.evaluate<unknown>(`window.__codelRuntime.scrollIntoView(${node.id})`, {
+        timeoutMs: this.config.execution.actionTimeoutMs,
+      });
+      await this.settle();
+      const probe = await this.probe();
+      const refreshed = probe.nodes.find((item) => item.id === node.id);
+      if (refreshed !== undefined) {
+        this.applyProbe(probe, this.refsFor(probe));
+        node = refreshed;
+      }
+    }
+
+    await this.send('Page.bringToFront');
+    await this.evaluate<number>('window.__codelRuntime.markAction()');
+    const previousProbe = this.lastProbe;
+
+    if (this.config.execution.clickStrategy === 'dom-first') {
+      await this.domClick(node);
+    } else {
+      const x = node.bbox.x + node.bbox.width / 2;
+      const y = node.bbox.y + node.bbox.height / 2;
+      await this.mouseClick(x, y);
+    }
+
+    if (this.config.execution.postActionDelayMs > 0) {
+      await delay(this.config.execution.postActionDelayMs);
+    }
+    const settle = await this.settleSafe();
+    const probe = await this.probe();
+    const diff = formatDiff(previousProbe?.nodes ?? null, probe, settle, {
+      maxNodes: this.config.perception.maxNodes,
+      maxNameLength: this.config.perception.maxNameLength,
+    });
+    this.applyProbe(probe, diff.refs);
+    return { diff, node, probe, settle };
+  }
+
+  async type(
+    target: TargetSpec,
+    text: string,
+    options: { clear?: boolean; submitKey?: string } = {},
+  ): Promise<{
+    diff: DiffResult;
+    node: ProbeNode;
+    probe: ProbeResult;
+    settle: SettleResult | null;
+  }> {
+    const node = this.resolveNode(target);
+    if (node.kind !== 'interactive') {
+      throw new BrowserAgentError('NOT_ACTIONABLE', `${node.role} 不是可输入节点`);
+    }
+    const inputRoles = new Set(['textbox', 'searchbox', 'combobox', 'spinbutton']);
+    if (!inputRoles.has(node.role.toLowerCase())) {
+      throw new BrowserAgentError(
+        'NOT_ACTIONABLE',
+        `${node.role} "${node.name}" 不是文本输入控件`,
+        { details: { role: node.role } },
+      );
+    }
+    if (!node.actionable) {
+      throw new BrowserAgentError(
+        'NOT_ACTIONABLE',
+        `${node.role} "${node.name}" 不可输入：${node.reason ?? 'unknown'}`,
+        { recoverable: true, details: { node } },
+      );
+    }
+
+    const objectId = await this.elementObjectId(node.id);
+    if (objectId === null) {
+      throw new BrowserAgentError('TARGET_NOT_FOUND', '输入目标已从页面移除', {
+        recoverable: true,
+      });
+    }
+    await this.send('Page.bringToFront');
+    await this.callOn(objectId, 'function(){ this.focus(); }');
+    if (options.clear !== false) await this.clearFocused();
+    await this.evaluate<number>('window.__codelRuntime.markAction()');
+    const previousProbe = this.lastProbe;
+
+    for (const char of Array.from(text)) {
+      await this.typeChar(char);
+    }
+    if (options.submitKey !== undefined) {
+      await this.pressKey(options.submitKey);
+    }
+
+    const settle = await this.settleSafe();
+    const probe = await this.probe();
+    const diff = formatDiff(previousProbe?.nodes ?? null, probe, settle, {
+      maxNodes: this.config.perception.maxNodes,
+      maxNameLength: this.config.perception.maxNameLength,
+    });
+    this.applyProbe(probe, diff.refs);
+    return { diff, node, probe, settle };
+  }
+
+  async press(
+    key: string,
+  ): Promise<{ diff: DiffResult; probe: ProbeResult; settle: SettleResult | null }> {
+    await this.send('Page.bringToFront');
+    await this.evaluate<number>('window.__codelRuntime.markAction()');
+    const previousProbe = this.lastProbe;
+    await this.pressKey(key);
+    const settle = await this.settleSafe();
+    const probe = await this.probe();
+    const diff = formatDiff(previousProbe?.nodes ?? null, probe, settle, {
+      maxNodes: this.config.perception.maxNodes,
+      maxNameLength: this.config.perception.maxNameLength,
+    });
+    this.applyProbe(probe, diff.refs);
+    return { diff, probe, settle };
+  }
+
+  async scroll(
+    deltaX: number,
+    deltaY: number,
+  ): Promise<{
+    diff: DiffResult;
+    probe: ProbeResult;
+    settle: SettleResult | null;
+  }> {
+    await this.send('Page.bringToFront');
+    await this.evaluate<number>('window.__codelRuntime.markAction()');
+    const previousProbe = this.lastProbe;
+    const x = Math.round(this.config.browser.viewport.width / 2);
+    const y = Math.round(this.config.browser.viewport.height / 2);
+    await this.send('Input.dispatchMouseEvent', {
+      type: 'mouseWheel',
+      x,
+      y,
+      deltaX,
+      deltaY,
+    });
+    const settle = await this.settleSafe();
+    const probe = await this.probe();
+    const diff = formatDiff(previousProbe?.nodes ?? null, probe, settle, {
+      maxNodes: this.config.perception.maxNodes,
+      maxNameLength: this.config.perception.maxNameLength,
+    });
+    this.applyProbe(probe, diff.refs);
+    return { diff, probe, settle };
+  }
+
+  async select(
+    target: TargetSpec,
+    value: string,
+  ): Promise<{ diff: DiffResult; probe: ProbeResult; settle: SettleResult | null }> {
+    const node = this.resolveNode(target);
+    const objectId = await this.elementObjectId(node.id);
+    if (objectId === null) {
+      throw new BrowserAgentError('TARGET_NOT_FOUND', 'select 目标已从页面移除', {
+        recoverable: true,
+      });
+    }
+    await this.evaluate<number>('window.__codelRuntime.markAction()');
+    const previousProbe = this.lastProbe;
+    const result = await this.callOn(
+      objectId,
+      `function(value){
+        if (!(this instanceof HTMLSelectElement)) return false;
+        const option = Array.from(this.options).find((item) => item.value === value || item.text.trim() === value);
+        if (!option) return false;
+        this.value = option.value;
+        this.dispatchEvent(new Event('input', { bubbles: true }));
+        this.dispatchEvent(new Event('change', { bubbles: true }));
+        return true;
+      }`,
+      [{ value }],
+    );
+    if (result !== true) {
+      throw new BrowserAgentError('TARGET_NOT_FOUND', `select 中不存在选项 ${value}`, {
+        recoverable: true,
+      });
+    }
+    const settle = await this.settleSafe();
+    const probe = await this.probe();
+    const diff = formatDiff(previousProbe?.nodes ?? null, probe, settle, {
+      maxNodes: this.config.perception.maxNodes,
+      maxNameLength: this.config.perception.maxNameLength,
+    });
+    this.applyProbe(probe, diff.refs);
+    return { diff, probe, settle };
+  }
+
+  async waitForState(
+    matches: (probe: ProbeResult) => boolean,
+    timeoutMs: number,
+  ): Promise<{ matched: boolean; probe: ProbeResult }> {
+    const deadline = Date.now() + timeoutMs;
+    let last = await this.probe();
+    while (Date.now() < deadline) {
+      if (matches(last)) return { matched: true, probe: last };
+      await delay(100);
+      last = await this.probe();
+    }
+    return { matched: matches(last), probe: last };
+  }
+
+  async elementObjectId(id: number): Promise<string | null> {
+    const response = await this.send<RuntimeEvaluateResult>(
+      'Runtime.evaluate',
+      {
+        expression: `window.__codelRuntime.getElement(${id})`,
+        returnByValue: false,
+        awaitPromise: false,
+      },
+      this.config.execution.actionTimeoutMs,
+    );
+    return response.result?.objectId ?? null;
+  }
+
+  async callOn(
+    objectId: string,
+    functionDeclaration: string,
+    args: Array<{ value?: unknown; objectId?: string }> = [],
+  ): Promise<unknown> {
+    const response = await this.send<RuntimeEvaluateResult>(
+      'Runtime.callFunctionOn',
+      {
+        objectId,
+        functionDeclaration,
+        returnByValue: true,
+        awaitPromise: true,
+        arguments: args.map((arg) =>
+          arg.objectId !== undefined ? { objectId: arg.objectId } : { value: arg.value },
+        ),
+      },
+      this.config.execution.actionTimeoutMs,
+    );
+    if (response.exceptionDetails !== undefined) {
+      throw new BrowserAgentError(
+        'CDP_ERROR',
+        `页面函数执行异常：${response.exceptionDetails.exception?.description ?? response.exceptionDetails.text ?? ''}`,
+      );
+    }
+    return response.result?.value;
+  }
+
+  async goBack(): Promise<boolean> {
+    const canGoBack = await this.evaluate<boolean>('window.history.length > 1').catch(() => false);
+    if (!canGoBack) return false;
+    await this.evaluate<unknown>('window.history.back()');
+    await this.waitForReady(this.config.execution.navigationTimeoutMs);
+    await this.ensureRuntime();
+    await this.settleSafe();
+    const probe = await this.probe();
+    this.applyProbe(probe, this.refsFor(probe));
+    return true;
+  }
+
+  async closeTarget(): Promise<void> {
+    await this.client
+      .send('Target.closeTarget', { targetId: this.targetId })
+      .catch(() => undefined);
+  }
+
+  async dispose(): Promise<void> {
+    for (const unsubscribe of this.unsubscribers) unsubscribe();
+    this.unsubscribers.length = 0;
+  }
+
+  private refsFor(probe: ProbeResult): Map<string, ProbeNode> {
+    const snapshot = formatSnapshot(probe, {
+      maxNodes: this.config.perception.maxNodes,
+      maxNameLength: this.config.perception.maxNameLength,
+    });
+    return snapshot.refs;
+  }
+
+  private applyProbe(probe: ProbeResult, refs: Map<string, ProbeNode>): void {
+    this.lastProbe = probe;
+    this.refs = refs;
+  }
+
+  async waitForReady(timeoutMs: number): Promise<boolean> {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      try {
+        const state = await this.evaluate<string>('document.readyState');
+        if (state === 'complete' || state === 'interactive') return true;
+      } catch {
+        // 导航中 Execution context 可能被销毁，继续重试。
+      }
+      await delay(50);
+    }
+    return false;
+  }
+
+  private async settleSafe(): Promise<SettleResult | null> {
+    try {
+      return await this.settle();
+    } catch (error) {
+      this.logger.debug('settle failed', { error: errorMessage(error) });
+      return null;
+    }
+  }
+
+  private async handleDialog(event: CdpEvent): Promise<void> {
+    const type = String(event.params['type'] ?? 'alert');
+    const message = String(event.params['message'] ?? '');
+    this.lastDialog = `${type}: ${message}`;
+    this.logger.warn('javascript dialog opened', { type, message });
+    const accept = this.config.security.dialogPolicy === 'accept';
+    try {
+      await this.send('Page.handleJavaScriptDialog', {
+        accept,
+        ...(accept ? { promptText: '' } : {}),
+      });
+    } catch (error) {
+      this.logger.warn('handle dialog failed', { error: errorMessage(error) });
+    }
+  }
+
+  private isOurs(event: CdpEvent): boolean {
+    return event.sessionId === undefined || event.sessionId === this.sessionId;
+  }
+
+  private async mouseClick(x: number, y: number): Promise<void> {
+    await this.send('Input.dispatchMouseEvent', {
+      type: 'mouseMoved',
+      x,
+      y,
+      button: 'none',
+      buttons: 0,
+    });
+    await this.send('Input.dispatchMouseEvent', {
+      type: 'mousePressed',
+      x,
+      y,
+      button: 'left',
+      buttons: 1,
+      clickCount: 1,
+    });
+    await this.send('Input.dispatchMouseEvent', {
+      type: 'mouseReleased',
+      x,
+      y,
+      button: 'left',
+      buttons: 0,
+      clickCount: 1,
+    });
+  }
+
+  private async domClick(node: ProbeNode): Promise<void> {
+    const objectId = await this.elementObjectId(node.id);
+    if (objectId === null) {
+      throw new BrowserAgentError('TARGET_NOT_FOUND', '点击目标已从页面移除', {
+        recoverable: true,
+      });
+    }
+    const clicked = await this.callOn(
+      objectId,
+      `function(){
+        if (typeof this.click === 'function') { this.click(); return true; }
+        this.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window }));
+        return true;
+      }`,
+    );
+    if (clicked !== true) {
+      throw new BrowserAgentError('NOT_ACTIONABLE', 'DOM click 失败');
+    }
+  }
+
+  private async clearFocused(): Promise<void> {
+    const modifier = process.platform === 'darwin' ? 4 : 2;
+    await this.send('Input.dispatchKeyEvent', {
+      type: 'keyDown',
+      key: 'a',
+      code: 'KeyA',
+      windowsVirtualKeyCode: 65,
+      nativeVirtualKeyCode: 65,
+      modifiers: modifier,
+      commands: ['selectAll'],
+    });
+    await this.send('Input.dispatchKeyEvent', {
+      type: 'keyUp',
+      key: 'a',
+      code: 'KeyA',
+      windowsVirtualKeyCode: 65,
+      nativeVirtualKeyCode: 65,
+      modifiers: modifier,
+    });
+    await this.pressKey('Backspace');
+  }
+
+  private async typeChar(char: string): Promise<void> {
+    await this.send('Input.dispatchKeyEvent', {
+      type: 'keyDown',
+      key: char,
+      text: char,
+      unmodifiedText: char,
+    });
+    await this.send('Input.dispatchKeyEvent', {
+      type: 'keyUp',
+      key: char,
+    });
+  }
+
+  async pressKey(key: string): Promise<void> {
+    const mapped = KEY_MAP[key];
+    if (mapped === undefined) {
+      // 单字符按键：直接按文本输入处理。
+      if (Array.from(key).length === 1) {
+        await this.typeChar(key);
+        return;
+      }
+      throw new BrowserAgentError('PROGRAM_INVALID', `不支持的按键：${key}`);
+    }
+    await this.send('Input.dispatchKeyEvent', {
+      type: 'keyDown',
+      key: mapped.key,
+      code: mapped.codeName,
+      windowsVirtualKeyCode: mapped.code,
+      nativeVirtualKeyCode: mapped.code,
+      ...(mapped.key === ' ' ? { text: ' ' } : {}),
+    });
+    await this.send('Input.dispatchKeyEvent', {
+      type: 'keyUp',
+      key: mapped.key,
+      code: mapped.codeName,
+      windowsVirtualKeyCode: mapped.code,
+      nativeVirtualKeyCode: mapped.code,
+    });
+  }
+
+  private send<T = unknown>(
+    method: string,
+    params: Record<string, unknown> = {},
+    timeoutMs?: number,
+  ): Promise<T> {
+    return this.client.send<T>(
+      method,
+      params,
+      timeoutMs === undefined
+        ? { sessionId: this.sessionId }
+        : { sessionId: this.sessionId, timeoutMs },
+    );
+  }
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
