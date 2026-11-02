@@ -1,10 +1,27 @@
-import type { IsoTimestamp } from './ids.ts';
+import type { IsoTimestamp, RunId, SessionId } from './ids.ts';
 import type { ToolEffect } from './tool.ts';
 import type { SensitiveFinding } from './workspace.ts';
 
 export type PermissionTier = 'read' | 'write' | 'execute' | 'network' | 'destructive';
 
 export type PermissionEffect = 'allow' | 'deny' | 'ask';
+
+/**
+ * 审批模式（三档）：
+ *   strict   严格审批：规则无法判定为安全的一律人工审核（notice 也升级为 modal）
+ *   balanced 平衡（默认）：确定性规则优先；灰色区交给分类器，low+可回滚自动放行
+ *   open     放开：除毁灭级（critical findings / destructive 语义）外自动放行
+ */
+export type PermissionMode = 'strict' | 'balanced' | 'open';
+
+/** 分类器对灰色区操作的风险裁决 */
+export interface PermissionClassifierVerdict {
+  risk: 'low' | 'medium' | 'high';
+  /** 该操作是否可回滚（有快照 / 回收站 / 只读） */
+  reversible: boolean;
+  /** 结构化理由码（用于审计与规则沉淀，不做自由文本展示） */
+  reasonCode: string;
+}
 
 /**
  * 提醒强度（步骤 4：区分「强提醒」与「弱提醒」）。
@@ -18,7 +35,10 @@ export type PermissionEffect = 'allow' | 'deny' | 'ask';
  */
 export type PermissionPromptLevel = 'modal' | 'notice';
 
-export type AllowScope = 'once' | 'session' | 'project' | 'global';
+/**
+ * 授权作用域。'run' = 仅本次任务（runId 绑定，run 结束后不再命中）。
+ */
+export type AllowScope = 'once' | 'run' | 'session' | 'project' | 'global';
 
 export interface PermissionDetail {
   tool?: string;
@@ -57,6 +77,19 @@ export interface PermissionDetail {
    *   Guard 优先按它构建执行计划；缺失时才回退到 args 键名推断。
    */
   effects?: ToolEffect[];
+  /**
+   * 操作类别键（由 Guard 依据执行计划派生）。
+   *   同一类操作（同工具 + 同命令形态 / 同目录）共享 classKey：
+   *   - 规则按 classKey 命中（「本会话允许」= 允许这一类，而不是仅这一次）
+   *   - run 级授权、分类器结果缓存、审计聚合都以它为键
+   */
+  classKey?: string;
+  /** 该操作是否可回滚（工作区内且有写前快照 / 回收站） */
+  reversible?: boolean;
+  /** 灰色区分类器裁决（仅 balanced 模式可能给出） */
+  classifier?: PermissionClassifierVerdict;
+  /** 本次判定生效的审批模式 */
+  mode?: PermissionMode;
 }
 
 export type CommandRiskFlag =
@@ -87,6 +120,8 @@ export interface PermissionDecision {
   scope: AllowScope;
   reason?: string;
   remembered: boolean;
+  /** scope='run' 时绑定到哪个 run；缺省视为不生效（避免误扩权） */
+  runId?: RunId;
 }
 
 export interface PermissionRule {
@@ -100,6 +135,10 @@ export interface PermissionRule {
     pattern?: string;
     argPatterns?: Record<string, string>;
     pathGlobs?: string[];
+    /** 操作类别键：与 PermissionDetail.classKey 相等即命中 */
+    classKey?: string;
+    /** 命令类操作的类别前缀（如 `^npm\s+run\s+build\b`） */
+    commandPattern?: string;
   };
   effect: PermissionEffect;
   fingerprint: string;
@@ -117,6 +156,9 @@ export interface AuthorizeRequest {
    * 从而让「多项目并行会话」各自以自己的目录为边界。
    */
   workspaceRoot?: string;
+  /** 会话 / run 标识：run 级授权与审计需要（可选，缺省不影响判定） */
+  sessionId?: SessionId;
+  runId?: RunId;
 }
 
 export type AuthorizeVia =
@@ -126,7 +168,17 @@ export type AuthorizeVia =
   | 'tier_network_allowlist'
   | 'readonly_command'
   /** 步骤 3：工具声明的副作用全部落在工作区内且无敏感项（manifest.effects） */
-  | 'declared_effects_safe';
+  | 'declared_effects_safe'
+  /** 工作区内、可回滚（写前快照 / 回收站）的删除或写入 */
+  | 'reversible'
+  /** 越界只读：不改变任何状态，仅弱提醒 */
+  | 'readonly_outside'
+  /** 本次 run 内同类操作已授权 */
+  | 'run_allowance'
+  /** 灰色区分类器判定 low 风险 */
+  | 'classifier'
+  /** open 模式：除毁灭级外自动放行 */
+  | 'mode_open';
 
 export type AuthorizeOutcome =
   | { allowed: true; via: AuthorizeVia; ruleId?: string }

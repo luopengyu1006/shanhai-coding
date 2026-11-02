@@ -1,7 +1,13 @@
 import type { AgentEvent } from './agent-event.ts';
 import type { IsoTimestamp, ProfileId, RunId, SessionId, TaskId } from './ids.ts';
 import type { PendingInput, SendMode } from './pending-input.ts';
-import type { AllowScope, PermissionRule, PermissionTier, UserQuestion } from './permission.ts';
+import type {
+  AllowScope,
+  PermissionMode,
+  PermissionRule,
+  PermissionTier,
+  UserQuestion,
+} from './permission.ts';
 import type { McpServerStatus, McpTransport } from './plugin.ts';
 import type { EnqueueInput, ScheduledTask, TaskKind } from './task.ts';
 import type { TodoListItem, TodoProgress } from './tool.ts';
@@ -110,6 +116,9 @@ export type IpcChannel =
   | 'shanhai.permission.rules.list'
   | 'shanhai.permission.rules.add'
   | 'shanhai.permission.rules.remove'
+  // 审批模式（strict / balanced / open）读取与切换
+  | 'shanhai.permission.mode.get'
+  | 'shanhai.permission.mode.set'
   | 'shanhai.question.answer'
   | 'shanhai.question.cancel'
   // §human-input §cross-restart-recovery：renderer 启动 / 切 session 时拉
@@ -339,7 +348,7 @@ export interface SessionSendParams {
 
 export interface PermissionDecideParams {
   requestId: string;
-  decision: 'allow' | 'deny' | 'allow_session' | 'allow_project' | 'allow_global';
+  decision: 'allow' | 'deny' | 'allow_run' | 'allow_session' | 'allow_project' | 'allow_global';
   reason?: string;
 }
 
@@ -599,6 +608,21 @@ export interface QuestionAskedResult {
 }
 
 // ───── §19 M5-16 权限规则管理 IPC envelope ─────────────────────
+
+/** shanhai.permission.mode.get result */
+export interface PermissionModeGetResult {
+  mode: PermissionMode;
+}
+
+/** shanhai.permission.mode.set params */
+export interface PermissionModeSetParams {
+  mode: PermissionMode;
+}
+
+/** shanhai.permission.mode.set result */
+export interface PermissionModeSetResult {
+  mode: PermissionMode;
+}
 
 /** shanhai.permission.rules.list params：可选 scope 过滤 */
 export interface PermissionRulesListParams {
@@ -866,6 +890,8 @@ export const IPC_WHITELIST: readonly IpcChannel[] = [
   'shanhai.permission.rules.list',
   'shanhai.permission.rules.add',
   'shanhai.permission.rules.remove',
+  'shanhai.permission.mode.get',
+  'shanhai.permission.mode.set',
   'shanhai.question.answer',
   'shanhai.question.cancel',
   'shanhai.humanInput.listPending',
@@ -1003,6 +1029,9 @@ export const IPC_ROUTER_SKIPLIST: readonly IpcChannel[] = [
   'shanhai.window.toggleMaximize',
   'shanhai.window.close',
   'shanhai.window.isMaximized',
+  // 审批模式读写：desktop 主进程直挂（settings 文件 + Guard 热切换，与 memorySettings 同型）
+  'shanhai.permission.mode.get',
+  'shanhai.permission.mode.set',
   // v1.87 / §7.8：记忆设置面板（直调主进程 side-effect handler，不走 envelope）
   'shanhai.memorySettings.list',
   'shanhai.memorySettings.setInjection',

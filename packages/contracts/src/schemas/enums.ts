@@ -124,7 +124,8 @@ export const ImageSourceSchema = z.enum([
   'browser_preview',
 ]);
 
-export const AllowScopeSchema = z.enum(['once', 'session', 'project', 'global']);
+export const AllowScopeSchema = z.enum(['once', 'run', 'session', 'project', 'global']);
+export const PermissionModeSchema = z.enum(['strict', 'balanced', 'open']);
 
 export const PermissionEffectSchema = z.enum(['allow', 'deny', 'ask']);
 
