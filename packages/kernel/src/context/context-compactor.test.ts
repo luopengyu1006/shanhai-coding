@@ -1,6 +1,7 @@
 import type { LlmMessage } from '@shanhai/contracts';
 import { describe, expect, it } from 'vitest';
 import {
+  buildFileLedger,
   compactContext,
   countLlmMessagesTokens,
   findCompactionRange,
@@ -29,6 +30,136 @@ function bigToolResult(id: string, chars = 6000): LlmMessage[] {
     { role: 'tool', content: 'X'.repeat(chars), toolCallId: id as never, name: 'run_command' },
   ];
 }
+
+describe('§文件账本', () => {
+  it('读条目带 artifact；写后标记过期；无 artifact 时明确需重读', () => {
+    const messages: LlmMessage[] = [
+      user('目标'),
+      {
+        role: 'assistant',
+        content: '',
+        toolCalls: [{ id: 'c1', name: 'read_file', args: { path: '/a.ts' } }],
+      },
+      {
+        role: 'tool',
+        name: 'read_file',
+        toolCallId: 'c1',
+        content: '[artifact a111] /a.ts 摘要',
+      },
+      {
+        role: 'assistant',
+        content: '',
+        toolCalls: [{ id: 'c2', name: 'read_file', args: { path: '/b.ts' } }],
+      },
+      { role: 'tool', name: 'read_file', toolCallId: 'c2', content: 'short' },
+      {
+        role: 'assistant',
+        content: '',
+        toolCalls: [{ id: 'c3', name: 'edit_file', args: { path: '/a.ts' } }],
+      },
+      { role: 'tool', name: 'edit_file', toolCallId: 'c3', content: 'ok' },
+    ] as never;
+
+    const ledger = buildFileLedger(messages);
+    expect(ledger).toContain('/a.ts');
+    expect(ledger).toContain('快照已过期');
+    expect(ledger).toContain('/b.ts');
+    expect(ledger).toContain('需重新读取');
+    // 已修改的文件不得再声称有可用 artifact
+    expect(ledger).not.toContain('[artifact a111]');
+  });
+});
+
+describe('§2A compaction hardening', () => {
+  it('L3 hardDrop 保留落在中段的 user 消息', async () => {
+    // 构造：大量工具结果（会被 L2 摘要掉）+ 中段两条 user 约束 + 尾部若干轮。
+    //   中段 user 在 L3 的「头 + 尾」策略里原本会被删掉。
+    const messages: LlmMessage[] = [user('原始目标')];
+    for (let i = 0; i < 10; i += 1) messages.push(...bigToolResult(`call_${i}`, 6000));
+    messages.push(user('中途约束 A'));
+    messages.push(assistant('收到 A'));
+    messages.push(user('中途约束 B'));
+    messages.push(assistant('收到 B'));
+    for (let i = 0; i < 4; i += 1) messages.push(...turn(i, 400));
+
+    const result = await compactContext({
+      messages,
+      windowTokens: 3000,
+      fixedTokens: 0,
+      keepRecentTurns: 2,
+      // 返回超大摘要，迫使流程从 L2 落到 L3 hardDrop
+      hooks: { summarize: async () => ({ summary: 'Y'.repeat(200_000) }) },
+    });
+    expect(result?.level).toBe(3);
+    const userTexts = (result?.messages ?? [])
+      .filter((m) => m.role === 'user')
+      .map((m) => String(m.content ?? ''));
+    expect(userTexts).toContain('原始目标');
+    expect(userTexts).toContain('中途约束 A');
+    expect(userTexts).toContain('中途约束 B');
+  });
+
+  it('增量摘要：已有摘要作为 previousSummary 传入，且不会被再次摘要', async () => {
+    const messages: LlmMessage[] = [
+      user('目标'),
+      { role: 'system', content: '[L1 上下文摘要]\n旧摘要内容' },
+    ];
+    for (let i = 0; i < 8; i += 1) messages.push(...turn(i, 400));
+
+    // exactOptionalPropertyTypes：可选属性不能显式赋 undefined，这里用「必选 + undefined 联合」
+    const captured: { previousSummary: string | undefined; messages: LlmMessage[] } = {
+      previousSummary: undefined,
+      messages: [],
+    };
+    const result = await compactContext({
+      messages,
+      windowTokens: 3000,
+      fixedTokens: 0,
+      keepRecentTurns: 2,
+      hooks: {
+        summarize: async (input) => {
+          captured.previousSummary = input.previousSummary;
+          captured.messages = input.messages;
+          return { summary: '新摘要' };
+        },
+      },
+    });
+    expect(result).not.toBeNull();
+    expect(captured.previousSummary).toBe('旧摘要内容');
+    expect(
+      captured.messages.some((m) => String(m.content ?? '').startsWith('[L1 上下文摘要]')),
+    ).toBe(false);
+  });
+
+  it('迟滞：刚压过且未严重超预算时跳过；对照组正常压缩', async () => {
+    const budget = historyBudgetFor({ windowTokens: 3000, fixedTokens: 0 });
+    // 构造「刚好超过预算、但未到 1.15 倍紧急阈值」的日志 —— 这正是迟滞生效的区间。
+    const messages: LlmMessage[] = [user('目标')];
+    let i = 0;
+    while (countLlmMessagesTokens(messages) <= budget + 20) {
+      messages.push(...turn(i, 40));
+      i += 1;
+    }
+
+    const skipped = await compactContext({
+      messages,
+      windowTokens: 3000,
+      fixedTokens: 0,
+      keepRecentTurns: 2,
+      compactionStreak: 1,
+      turnsSinceCompaction: 1,
+    });
+    expect(skipped).toBeNull();
+
+    const control = await compactContext({
+      messages,
+      windowTokens: 3000,
+      fixedTokens: 0,
+      keepRecentTurns: 2,
+    });
+    expect(control).not.toBeNull();
+  });
+});
 
 describe('compactContext', () => {
   it('returns null when history is within budget', async () => {

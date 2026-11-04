@@ -682,9 +682,16 @@ describe('Orchestrator prompt wiring (J-1/L0.1+L0.2)', () => {
       tools,
       pipeline,
       snapshot: makeNoopSnapshot(),
-      chat: (req): AsyncIterable<{ type: 'finish'; finishReason: 'stop' }> => {
+      chat: (
+        req,
+      ): AsyncIterable<
+        { type: 'text_delta'; text: string } | { type: 'finish'; finishReason: 'stop' }
+      > => {
         captured.push(req);
         return (async function* () {
+          // §empty-guard：空流会被判为失败；本用例验证的是 prompt/tools 装配，
+          //   所以给一个最小的真实回复。
+          yield { type: 'text_delta', text: 'ok' } as const;
           yield { type: 'finish', finishReason: 'stop' as const };
         })();
       },

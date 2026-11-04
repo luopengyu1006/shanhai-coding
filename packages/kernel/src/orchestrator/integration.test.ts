@@ -39,7 +39,14 @@ describe('Integration: 8 Mock-driven scenarios', () => {
   });
   afterEach(() => closeDb(db));
 
-  function buildSut(provider: MockProvider, toolNames: string[] = []): Sut {
+  function buildSut(
+    provider: MockProvider,
+    toolNames: string[] = [],
+    // §empty-guard：允许按「第 N 次 chat 调用」覆盖返回流。
+    //   MockProvider 会在一次 chatStream 里把 steps 全部吐完，无法表达
+    //   「工具轮之后的下一轮回复」，因此需要这个钩子。
+    chatOverride?: (callIndex: number) => ReturnType<MockProvider['chatStream']> | null,
+  ): Sut {
     const store = new EventStore(db);
     const tools = new Map<string, never>();
     for (const n of toolNames) {
@@ -56,17 +63,22 @@ describe('Integration: 8 Mock-driven scenarios', () => {
       snapshot: makeNoopSnapshot(),
     });
     const events: string[] = [];
+    let chatCalls = 0;
     const orchestrator = new Orchestrator({
       eventStore: store,
       tools,
       pipeline,
       snapshot: makeNoopSnapshot(),
-      chat: () =>
-        provider.chatStream({
+      chat: () => {
+        chatCalls += 1;
+        const overridden = chatOverride?.(chatCalls) ?? null;
+        if (overridden) return overridden;
+        return provider.chatStream({
           role: 'executor',
           messages: [],
           meta: { sessionId, runId: 'r' as never, purpose: 'x', attempt: 1 },
-        }),
+        });
+      },
       now: () => '2026-09-23T10:00:00.000Z',
       stateOf: async () => 'await_input',
       publish: (e: { kind: string }) => events.push(e.kind),
@@ -103,6 +115,14 @@ describe('Integration: 8 Mock-driven scenarios', () => {
         },
       }),
       ['read_file'],
+      // §empty-guard：工具轮之后的续轮返回一段文本，否则全空响应会被判为 failed。
+      (callIndex) =>
+        callIndex === 1
+          ? null
+          : (async function* () {
+              yield { type: 'text_delta' as const, text: 'done' };
+              yield { type: 'finish' as const, finishReason: 'stop' as const };
+            })(),
     );
     const handle = await sut.orchestrator.start({ sessionId });
     await handle.done;

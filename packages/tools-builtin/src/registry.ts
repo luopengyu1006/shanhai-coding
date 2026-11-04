@@ -57,6 +57,7 @@ export {
   getReadState,
   getReadTracker,
   getReadTrackerSize,
+  invalidateReadSlices,
   markRead,
 } from './fs-tools.ts';
 

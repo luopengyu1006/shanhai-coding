@@ -13,8 +13,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   clearReadTracker,
   getReadHash,
+  getReadState,
   getReadTracker,
   getReadTrackerSize,
+  invalidateReadSlices,
   markRead,
 } from './fs-tools.ts';
 
@@ -29,6 +31,20 @@ describe('L5.1 · writeFileReadTracker LRU + cleanup', () => {
     vi.restoreAllMocks();
     // 每个 it 后清干净，避免互相影响
     for (const k of [...getReadTracker().keys()]) clearReadTracker(k);
+  });
+
+  it('§gate-compaction-fix：invalidateReadSlices 只清 slices，保留 hashes', () => {
+    markRead('s1', '/a.ts', 'hash_a', { slice: { offset: 0, limit: 2000 } });
+    expect(getReadState('s1', '/a.ts')?.slice).toEqual({ offset: 0, limit: 2000 });
+
+    invalidateReadSlices('s1');
+
+    const st = getReadState('s1', '/a.ts');
+    expect(st).toBeDefined();
+    // 区间失效 → 压缩后允许重读
+    expect(st?.slice).toBeUndefined();
+    // hash 保留 → write_file 的 read-first 校验不受影响
+    expect(st?.hash).toBe('hash_a');
   });
 
   it('markRead / getReadHash basic round-trip via getReadTracker', () => {

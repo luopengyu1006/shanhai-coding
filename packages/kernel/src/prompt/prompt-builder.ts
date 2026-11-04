@@ -287,7 +287,12 @@ export class PromptBuilder {
     //   实测引发乱调用。同时 5 行 × 38 工具会让 system.capabilities 进 cache 前缀
     //   后体积暴涨（249 → 727 bytes），hash 漂移致命中率断崖。
     const sorted = [...tools].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
-    const lines = ['# 当前可用工具'];
+    const lines = [
+      '# 当前可用工具',
+      // §并行调用引导：实测长任务里模型几乎「一次一个工具」，273 次工具调用耗掉 150 轮往返。
+      //   这段是全局策略（不是逐工具描述），体积固定且进 cache 前缀，不会造成 hash 漂移。
+      '- 互不依赖的读取/搜索/查看应在**同一次回复里一并发起**（一条消息多个 tool call），有依赖时再串行。',
+    ];
     for (const t of sorted) {
       lines.push(`- \`${t.name}\` [${t.permission}] — ${t.description ?? ''}`);
     }

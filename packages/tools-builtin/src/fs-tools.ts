@@ -598,6 +598,22 @@ export function clearReadTracker(sessionId: string): boolean {
   return writeFileReadTracker.delete(sessionId);
 }
 
+/**
+ * §gate-compaction-fix：上下文压缩后让「读取区间」失效。
+ *
+ *   precondition-gate 用 slices 判断「这次 read 是否真的重复」，但压缩会把工具结果
+ *   从上下文里删掉 —— 此时「已读过」的结论已经失效，再拦截就是死锁：
+ *   模型拿不到内容，又被告知不要重读，只能去 grep / 读别的文件，上下文继续膨胀。
+ *
+ *   只清 slices，不动 hashes / afterWrite：
+ *     - hashes 保留 → write_file / search_replace 的 read-first 校验不受影响；
+ *     - afterWrite 保留 → 「刚写完」的判定不变；
+ *     - slices 清空 → 下一次读放行；读完后 markRead 会自动回填，去重继续生效。
+ */
+export function invalidateReadSlices(sessionId: string): void {
+  writeFileReadTracker.get(sessionId)?.slices.clear();
+}
+
 export function getReadTrackerSize(): number {
   return writeFileReadTracker.size;
 }

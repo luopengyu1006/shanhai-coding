@@ -163,6 +163,60 @@ describe('Orchestrator §human-input §cross-restart-recovery resumeHuman emit u
     return null;
   }
 
+  it('§empty-guard：resumeHuman 把 ask_user 结果放到 tool_calls 声明顺序的位置', async () => {
+    const reqId = bridge.listPending(SID_A)[0]?.requestId as never;
+    expect(reqId).toBeDefined();
+    // 覆盖 payload：assistant 同一轮声明了 [ask_user, read_file]，且 read_file 结果已入日志。
+    //   旧实现会把 ask_user 的结果追加到末尾 → [read_file, ask_user]，与 tool_calls 顺序相反。
+    await resumeStore.save({
+      sessionId: SID_A,
+      runId: RUN_A,
+      requestId: reqId,
+      messageLog: [
+        {
+          role: 'assistant',
+          content: '',
+          toolCalls: [
+            { id: 'call-ask', name: 'ask_user', args: { questions: [] } },
+            { id: 'call-read', name: 'read_file', args: { path: '/a.ts' } },
+          ],
+        },
+        { role: 'tool', name: 'read_file', toolCallId: 'call-read', content: 'file body' },
+      ] as never,
+      pendingToolCallId: TC_A,
+      llmToolCallId: 'call-ask',
+      createdAt: '2026-09-23T10:00:00.000Z' as never,
+    });
+
+    // 截获 start 的入参（本用例不跑真实 run）
+    const internal = orchestrator as unknown as {
+      start: (input: {
+        _resumeMessageLog?: Array<{ role: string; toolCallId?: string }>;
+      }) => unknown;
+    };
+    const captured: { log: Array<{ role: string; toolCallId?: string }> | null } = { log: null };
+    const originalStart = orchestrator.start.bind(orchestrator);
+    internal.start = (input) => {
+      captured.log = input._resumeMessageLog ?? null;
+      return Promise.resolve({ runId: RUN_A, done: Promise.resolve({ status: 'completed' }) });
+    };
+    try {
+      await orchestrator.resumeHuman({
+        sessionId: SID_A,
+        requestId: reqId,
+        answers: { '0': 'pino' },
+      });
+    } finally {
+      (orchestrator as unknown as { start: unknown }).start = originalStart;
+    }
+
+    const log = captured.log;
+    expect(log).not.toBeNull();
+    expect(log?.map((m) => m.role)).toEqual(['assistant', 'tool', 'tool']);
+    expect(log?.[1]?.toolCallId).toBe('call-ask');
+    expect(log?.[2]?.toolCallId).toBe('call-read');
+  });
+
   it('resumeHuman → emit user.choice.recorded 一次（结构化 message 字段一致）', async () => {
     // 拿 requestId（A session 上挂的那条）
     const reqId = bridge.listPending(SID_A)[0]?.requestId;

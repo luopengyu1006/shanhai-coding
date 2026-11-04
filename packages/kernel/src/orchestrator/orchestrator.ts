@@ -129,6 +129,15 @@ const DEFAULT_WINDOW_TOKENS = 120000;
 const DEFAULT_KEEP_RECENT_TURNS = 8;
 const DEFAULT_MAX_TURNS = 200;
 
+// §empty-guard §human-input-ordering：ask_user 挂起时写入 messageLog 的占位 tool 结果。
+//   resumeHuman 会用真实 answers 原地替换它。它同时保证同轮多个 tool_call 的结果
+//   仍按 tool_calls 声明顺序排列（旧实现在 resume 时追加到末尾 → 顺序错乱）。
+const ASK_USER_SUSPENDED_PLACEHOLDER = '{"suspended":true}';
+
+// §empty-guard：单轮「全空响应」（无正文 / 无推理 / 无 tool_call）的重试次数。
+//   设 1 次即可覆盖上游瞬时故障；再空则按失败收尾，避免无上限重试烧钱。
+const MAX_EMPTY_RESPONSE_RETRIES = 1;
+
 export interface RunLimits {
   maxTurns?: number;
   maxTokensPerRun?: number | null;
@@ -160,6 +169,10 @@ type RunContext = {
   fixedContextTokens: number;
   forceCompact: boolean;
   lastBudgetAction: string | null;
+  /** §2A 迟滞：本 run 内已发生的上下文压缩次数（>0 → 本次属于连续压缩）。 */
+  compactionStreak: number;
+  /** §2A 迟滞：上次压缩发生在第几轮；未压过为 null。 */
+  lastCompactTurn: number | null;
 };
 
 type RunLimitBreach = {
@@ -260,6 +273,11 @@ export interface OrchestratorDeps {
   now: () => IsoTimestamp;
   stateOf(sessionId: SessionId): Promise<OrchestratorState>;
   publish(event: AgentEvent): void;
+  // §gate-compaction-fix：上下文压缩成功后的回调。
+  //   压缩会把工具结果从上下文里删掉，read-tracker 里「已读过该区间」的结论随之失效；
+  //   不清掉的话 precondition-gate 会拦住必要重读，形成「拿不到内容又不能重读」的死锁。
+  //   未注入时不做事（kernel 不依赖 tools-builtin）。
+  onContextCompacted?: (sessionId: SessionId) => void;
   // ADR-0085 / P1-4：precondition-gate duck-type。
   //   check() 返回 { allowed: true } | { allowed: false, hint: string }
   //   未注入时跳过 gate 路径（默认行为不变）。
@@ -951,6 +969,8 @@ export class Orchestrator {
       fixedContextTokens: Math.floor(windowTokens * 0.25),
       forceCompact: false,
       lastBudgetAction: null,
+      compactionStreak: 0,
+      lastCompactTurn: null,
     };
     this.runCtxs.set(runId, runCtx);
     // 方案 A：transcript 只在 run 收尾写一次；完成分支提前写（避免 UI 立刻发下一条时读到旧值）。
@@ -1007,7 +1027,7 @@ export class Orchestrator {
       //   出口：emit context.compacted 并把新 messageLog 回写（OpenAI 序列
       //   valid，tool 永远紧跟 assistant(tool_calls)）。
       if (this.needsCompaction(runCtx)) {
-        messageLog = await this.maybeCompactContext(runCtx);
+        messageLog = await this.maybeCompactContext(runCtx, turnIndex);
       }
 
       // P2 steer：把用户插话注入本轮上下文（放在压缩之后，保证它不会被摘要掉）。
@@ -1022,7 +1042,36 @@ export class Orchestrator {
       const req = await this.assembleLlmRequest(input, sessionId, runId, messageLog);
 
       this.states.set(sessionId, 'llm_stream');
-      const chatResult = await this.consumeChatStream(sessionId, runId, req, signal, toolCalls);
+      let chatResult = await this.consumeChatStream(sessionId, runId, req, signal, toolCalls);
+      // §empty-guard：空响应重试一次。
+      //   背景：部分 OpenAI 兼容端（如 MiniMax）在请求序列不合法或瞬时故障时会返回
+      //   「HTTP 200 + 空流」—— 没有正文、没有 tool_call、也没有 finish 标记。
+      //   旧逻辑把这种结果当正常 stop 收尾 → UI 显示「已完成」但什么都没发生。
+      //   这里在同一 req 上重发一次；仍为空则走 failed 终态（绝不写 completed）。
+      //   注意：只有「全空」才重试；有任意增量输出（哪怕被截断）都不重试，避免重复输出。
+      let emptyRetries = 0;
+      while (
+        !signal.aborted &&
+        emptyRetries < MAX_EMPTY_RESPONSE_RETRIES &&
+        chatResult.overflowDetected === undefined &&
+        chatResult.fullText.length === 0 &&
+        chatResult.fullReasoning.length === 0 &&
+        toolCalls.length === 0
+      ) {
+        emptyRetries += 1;
+        // 失败尝试的 usage 也要计入本 run（通常为 0，但静默空响应可能已计费）
+        runUsage.promptTokens += chatResult.usage.promptTokens;
+        runUsage.completionTokens += chatResult.usage.completionTokens;
+        runUsage.cachedTokens += chatResult.usage.cachedTokens;
+        runUsage.costUsd += chatResult.usage.costUsd;
+        // eslint-disable-next-line no-console
+        console.warn(
+          `[shanhai:llm] empty response (promptTokens=${chatResult.usage.promptTokens}, ` +
+            `sawFinishChunk=${chatResult.sawFinishChunk}, sawDeltaChunks=${chatResult.sawDeltaChunks}) ` +
+            `→ retry ${emptyRetries}/${MAX_EMPTY_RESPONSE_RETRIES} (run=${runId})`,
+        );
+        chatResult = await this.consumeChatStream(sessionId, runId, req, signal, toolCalls);
+      }
       const {
         fullText,
         fullReasoning,
@@ -1143,6 +1192,52 @@ export class Orchestrator {
           }),
         );
         break;
+      }
+
+      // §empty-guard：重试后仍然「全空」→ 诚实失败收尾，绝不写 completed。
+      //   修前这里会继续走「非 tool_calls 结束」分支写 completed，用户看到
+      //   「运行已完成」但对话里没有任何新回复（表现为：任务莫名其妙停了）。
+      if (
+        !signal.aborted &&
+        fullText.length === 0 &&
+        fullReasoning.length === 0 &&
+        toolCalls.length === 0
+      ) {
+        this.states.set(sessionId, 'failed');
+        finishRoot('error', { attrs: { reason: 'empty_response' } });
+        this.emit(sessionId, {
+          kind: 'error',
+          runId,
+          code: 'E_LLM_EMPTY_RESPONSE',
+          message:
+            `provider 返回空响应（retries=${emptyRetries}, ` +
+            `sawFinishChunk=${chatResult.sawFinishChunk}, sawDeltaChunks=${chatResult.sawDeltaChunks}, ` +
+            `promptTokens=${turnUsage.promptTokens}）`,
+          userMessage: '模型没有返回任何内容，请重试；若持续出现请检查模型配置或上下文长度',
+          retryable: true,
+        });
+        await this.appendRunCompletedEvent(
+          sessionId,
+          runId,
+          toolCallCount,
+          runStartMs,
+          runUsage,
+          'failed',
+          turnIndex + 1,
+        );
+        this.persistPromptTranscript(sessionId, messageLog);
+        transcriptSaved = true;
+        this.finalizeRun(
+          runCtx,
+          'failed',
+          buildRunUsage(runUsage, {
+            llmCalls: turnIndex + 1,
+            toolCalls: toolCallCount,
+            durationMs: Date.now() - runStartMs,
+          }),
+        );
+        this.cleanupRun(runId, { keepPendingHumanInput: false });
+        return;
       }
 
       // J-2 / ADR-0033 · L2.1：assistant(tool_calls) 消息回灌 messageLog
@@ -1611,8 +1706,24 @@ export class Orchestrator {
       'ask_user',
       JSON.stringify({ answers: input.answers }),
     );
-    this.assertInvariantBeforePush(resumedLog, toolMsg);
-    resumedLog.push(toolMsg);
+    // §empty-guard §human-input-ordering：挂起时已按 tool_calls 顺序写入占位 tool 结果
+    //   （见 executeToolCall 的 ask_user 分支），这里优先「原地替换」内容，避免：
+    //     1) 追加到末尾导致 tool 结果顺序与 assistant.tool_calls 声明顺序不一致
+    //        （MiniMax 等 OpenAI 兼容端会对这种序列返回 200 + 空流）；
+    //     2) 同一个 toolCallId 出现两条 tool 结果。
+    //   旧 payload（修复前产生的挂起记录，没有占位）才退回「按 tool_calls 顺序插入」。
+    const existingIdx = resumedLog.findIndex(
+      (m) => m.role === 'tool' && String(m.toolCallId ?? '') === String(payload.llmToolCallId),
+    );
+    if (existingIdx >= 0) {
+      resumedLog[existingIdx] = toolMsg;
+    } else {
+      resumedLog.splice(
+        this.findToolResultInsertIndex(resumedLog, String(payload.llmToolCallId)),
+        0,
+        toolMsg,
+      );
+    }
 
     // §human-input §cross-restart-recovery — 回显「用户选了 pnpm」：
     //   resumeHuman 提交答案成功后调 deps.appendUserChoice 写 user_choice
@@ -2214,10 +2325,14 @@ export class Orchestrator {
     return countLlmMessagesTokens(runCtx.messageLog) > trigger;
   }
 
-  private async maybeCompactContext(runCtx: RunContext): Promise<LlmMessage[]> {
+  private async maybeCompactContext(runCtx: RunContext, turnIndex: number): Promise<LlmMessage[]> {
     const log = runCtx.messageLog;
     const windowTokens = runCtx.windowTokens;
     const keepRecentTurns = this.deps.keepRecentTurns ?? DEFAULT_KEEP_RECENT_TURNS;
+    // §2A 迟滞：把「连续压缩次数」和「距上次压缩的轮次」传给压缩器，
+    //   由它决定跳过本次 / 压得更狠，避免「压完立刻回涨再压」的抖动。
+    const turnsSinceCompaction =
+      runCtx.lastCompactTurn === null ? undefined : turnIndex - runCtx.lastCompactTurn;
     let result: Awaited<ReturnType<typeof compactContext>> = null;
     try {
       result = await compactContext({
@@ -2228,6 +2343,8 @@ export class Orchestrator {
         sessionId: runCtx.sessionId,
         runId: runCtx.runId,
         force: runCtx.forceCompact,
+        compactionStreak: runCtx.compactionStreak,
+        ...(turnsSinceCompaction !== undefined ? { turnsSinceCompaction } : {}),
         ...(this.deps.contextCompaction ? { hooks: this.deps.contextCompaction } : {}),
       });
     } catch {
@@ -2235,6 +2352,14 @@ export class Orchestrator {
     }
     if (result === null) return log;
     runCtx.forceCompact = false;
+    runCtx.compactionStreak += 1;
+    runCtx.lastCompactTurn = turnIndex;
+    // §gate-compaction-fix：让 read-tracker 的「读取区间」失效（失败不阻塞压缩）
+    try {
+      this.deps.onContextCompacted?.(runCtx.sessionId);
+    } catch {
+      // §0.1 hard rule 10：副作用失败不影响压缩结果
+    }
     const factCount = result.preservedFacts.length;
     // §7.3：压缩会丢弃原始对话 —— 把「不可遗忘事实」先回填工作记忆，
     //   否则下一轮注入视图里再也看不到这些结论。
@@ -2378,6 +2503,35 @@ export class Orchestrator {
     };
   }
 
+  /**
+   * §empty-guard §human-input-ordering：定位某条 tool 结果在 messageLog 中的正确插入位置。
+   *   规则：找到最后一个声明了该 toolCallId 的 assistant(tool_calls)，把结果插到
+   *   「它前面那些已产出结果的兄弟调用」之后 —— 保证 tool 结果顺序与 tool_calls 声明顺序一致。
+   *   找不到声明者（例如已被压缩删除）时退回追加到末尾，避免 resume 直接抛错。
+   */
+  private findToolResultInsertIndex(log: ReadonlyArray<LlmMessage>, toolCallId: string): number {
+    for (let i = log.length - 1; i >= 0; i -= 1) {
+      const m = log[i];
+      if (m?.role !== 'assistant' || !m.toolCalls || m.toolCalls.length === 0) continue;
+      const idx = m.toolCalls.findIndex((c) => String(c.id) === toolCallId);
+      if (idx < 0) continue;
+      // 该 assistant 之后连续的 tool 结果（正常情况下就是同一轮的全部结果）
+      const present = new Set<string>();
+      let j = i + 1;
+      while (j < log.length && log[j]?.role === 'tool') {
+        present.add(String(log[j]?.toolCallId ?? ''));
+        j += 1;
+      }
+      let prior = 0;
+      for (let k = 0; k < idx; k += 1) {
+        const c = m.toolCalls[k];
+        if (c && present.has(String(c.id))) prior += 1;
+      }
+      return i + 1 + prior;
+    }
+    return log.length;
+  }
+
   // J-2 / ADR-0033 · L2.3：顺序不变量校验。
   //   真 LLM（OpenAI / Anthropic）硬要求：每条 role:'tool' 必须由一条
   //   assistant(tool_calls) 触发，且 toolCallId 与该 assistant.toolCalls 一一对应。
@@ -2482,6 +2636,13 @@ export class Orchestrator {
     /** 本轮推理模型的思维链文本（reasoning_delta 累加）；普通模型为空串 */
     fullReasoning: string;
     finishReason: StreamFinishReason;
+    /**
+     * §empty-guard：是否收到过 provider 的正常结束标记（type==='finish'）。
+     *   `finishReason` 初值就是 'stop'，没有这个信号无法区分「正常 stop」和「流被截断/上游空响应」。
+     */
+    sawFinishChunk: boolean;
+    /** §empty-guard：收到的增量 chunk 数（text/reasoning/tool_call）；>0 表示确有输出。 */
+    sawDeltaChunks: number;
     overflowDetected?: { httpStatus: number; providerMessage: string };
     /** §Cost-fix：本轮 LLM 调用累加出的 usage；runLoop 用它做 per-run 累加。 */
     usage: {
@@ -2496,6 +2657,9 @@ export class Orchestrator {
     let finishReason: StreamFinishReason = 'stop';
     let fullText = '';
     let fullReasoning = '';
+    // §empty-guard：流完整性信号
+    let sawFinishChunk = false;
+    let sawDeltaChunks = 0;
     let overflowHttpStatus: number | undefined;
     let overflowProviderMessage: string | undefined;
     const argsBuffers: string[] = [];
@@ -2527,6 +2691,7 @@ export class Orchestrator {
         if (signal.aborted) break;
         if (chunk.type === 'text_delta') {
           fullText += chunk.text;
+          sawDeltaChunks += 1;
           if (ttftMs === null) ttftMs = Date.now() - llmStartMs;
           this.emit(sessionId, {
             kind: 'text.delta',
@@ -2541,10 +2706,13 @@ export class Orchestrator {
           //   - 落库：本轮结束后随 assistant message 的 reasoning part 持久化，
           //     重启 / 切会话仍可回看。
           fullReasoning += chunk.text;
+          sawDeltaChunks += 1;
           this.emit(sessionId, { kind: 'reasoning.delta', runId, text: chunk.text });
         } else if (chunk.type === 'tool_call_delta') {
           applyToolCallDelta(chunk, toolCalls, argsBuffers);
+          sawDeltaChunks += 1;
         } else if (chunk.type === 'finish') {
+          sawFinishChunk = true;
           const mapped = mapFinishReason(chunk.finishReason);
           if (mapped) finishReason = mapped;
           // [PROGRESS §82] / ADR-0064 / §34.4.1 L3.3：finish chunk 内识别 overflow
@@ -2596,6 +2764,8 @@ export class Orchestrator {
           fullText,
           fullReasoning,
           finishReason,
+          sawFinishChunk,
+          sawDeltaChunks,
           overflowDetected: {
             httpStatus: overflowHttpStatus,
             providerMessage: overflowProviderMessage ?? '',
@@ -2614,6 +2784,8 @@ export class Orchestrator {
         fullText,
         fullReasoning,
         finishReason: resolveEffectiveFinishReason(finishReason, toolCalls),
+        sawFinishChunk,
+        sawDeltaChunks,
         usage: {
           promptTokens: accPrompt,
           completionTokens: accCompletion,
@@ -3048,17 +3220,18 @@ export class Orchestrator {
       },
     });
     // §human-input：ask_user 走 forwardRequestPermission 拿到 { suspended: true } sentinel
-    //   后，pendingHumanInputs[runId] 被 set。当前 tool 的「真 tool result」要等 resumeHuman 时
-    //   才拼进 messageLog（带真实 answers），所以这里要 return null —— executeTools
-    //   不会 push role:'tool' 消息（避免后续 resumeHuman 再 push 同 toolCallId 的
-    //   role:'tool' 消息触发 assertInvariantBeforePush 重复 tool result 检查）。
-    //   同时保留 tool.call.completed 事件（payload 用 inline 空文本占位 + suspended
-    //   标记，renderer 仍能看到 tool 已「卡住」）。
-    //   §Bug1 §multi-session：从 per-runId Map 查本 run 的挂起记录。
+    //   后，pendingHumanInputs[runId] 被 set。
+    //   §empty-guard §human-input-ordering（修复）：
+    //   旧实现这里 return null —— 不 push role:'tool'，等 resumeHuman 再把答案追加到末尾。
+    //   但同一轮 assistant 可能同时声明了兄弟工具（例如 [ask_user, read_file]）：
+    //   兄弟结果先入日志、ask_user 结果被追加到最后 → tool 结果顺序与 tool_calls 声明顺序不一致
+    //   → 部分 OpenAI 兼容端（如 MiniMax）返回「200 + 空流」→ run 被静默判为 completed。
+    //   现在改为「挂起时就按 tool_calls 顺序写入占位 tool 结果」，resumeHuman 只做原地替换：
+    //     * 顺序天然正确（executeTools 串行按声明顺序 push）
+    //     * transcript 落盘时 tool 配对完整，不再被 sanitizeTranscriptMessages 整段丢弃
     if (c.name === 'ask_user' && this.pendingHumanInputs.has(runId)) {
       // §human-input：emit tool.call.completed 给 renderer 标记 tool 已「卡住」
-      //   (suspended:true + requestId)，但**不** push role:'tool' 消息到 messageLog
-      //   —— 真 tool result 由 resumeHuman 拼进新一轮 run 的 messageLog。
+      //   (suspended:true + requestId)；真 tool result 的内容由 resumeHuman 原地替换。
       const pendingRecord = this.pendingHumanInputs.get(runId);
       if (!pendingRecord) return { text: null, status: 'ok' };
       await this.appendEventAndEmit(
@@ -3087,7 +3260,9 @@ export class Orchestrator {
           at: this.deps.now(),
         },
       );
-      return { text: null, status: 'ok' };
+      // §empty-guard §human-input-ordering：写入占位 tool 结果，保证同轮 tool 结果顺序
+      //   与 assistant.tool_calls 一致（resumeHuman 稍后原地替换为真实 answers）。
+      return { text: ASK_USER_SUSPENDED_PLACEHOLDER, status: 'ok' };
     }
     const payload = toolCallResultPayload(out);
     await this.appendEventAndEmit(

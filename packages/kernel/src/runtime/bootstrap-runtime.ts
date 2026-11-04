@@ -33,7 +33,7 @@
 //   * Step 2（v1.49+）：MultiInstancePool 接 utilityProcess 层级；接口不变。
 
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 import type {
   AgentEvent,
@@ -47,6 +47,7 @@ import type {
   MemoryServiceHandle,
   PermissionDecision,
   PermissionDetail,
+  PreservedFact,
   ProjectKeyId,
   ReflectContext,
   SemanticSearchService,
@@ -130,6 +131,8 @@ import {
   createSemanticSearchService,
   // ADR-0085 / P1-4：precondition-gate 需要 read-tracker 视图
   getReadState,
+  // §gate-compaction-fix：压缩后让 read-tracker 的读取区间失效
+  invalidateReadSlices,
   // ADR-0019 / P0-5：工具侧与 kernel 侧的 TodoStatus 契约桥接（completed ↔ done）只保留一份实现
   toCanonicalTodoStatus,
 } from '@shanhai/tools-builtin';
@@ -887,48 +890,86 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
           bytes: put.handle.totalBytes,
         };
       },
-      summarize: async ({ messages, goal, sessionId, runId }) => {
+      summarize: async ({ messages, goal, previousSummary, sessionId, runId }) => {
         if (!opts.providers) return null;
-        const transcript = messages
-          .map(
-            (m) =>
-              `${m.role}: ${typeof m.content === 'string' ? m.content : JSON.stringify(m.content ?? '')}`,
-          )
-          .join('\n')
-          .slice(0, 24_000);
-        let text = '';
-        try {
-          const iter = opts.providers.chat({
-            role: 'compactor',
-            messages: [
-              {
-                role: 'system',
-                content:
-                  '你是上下文压缩器。把给定对话压缩为结构化摘要：任务目标、已完成动作、关键发现、未决问题。' +
-                  '先输出摘要正文（不超过 800 字），然后另起一行输出 `FACTS:` 加上 JSON 数组，' +
-                  '列出「压缩后绝不能忘」的事实，元素形如 ' +
-                  '{"kind":"decision|file_changed|constraint|todo|error_resolved|api_contract|user_preference","text":"≤300字","refs":[{"filePath":"可选"}]}。' +
-                  '没有此类事实时输出 `FACTS: []`。',
-              },
-              { role: 'user', content: `任务目标: ${goal}\n\n对话:\n${transcript}` },
-            ],
-            meta: {
-              sessionId: sessionId ?? '',
-              runId: runId ?? '',
-              purpose: 'context_compaction',
-              attempt: 1,
-            },
-          });
-          for await (const chunk of iter as AsyncIterable<LlmStreamChunk>) {
-            if (chunk.type === 'text_delta') text += chunk.text;
+        // §2A 分块增量摘要：取代旧实现「只取前 24,000 字符」的单次摘要。
+        //   旧做法下，超出截断点的内容没被摘要模型看到，却被整段替换掉 —— 信息直接蒸发。
+        //   现在：
+        //     1) 按 24K 字符切块（保持消息边界），最多处理 MAX_CHUNKS 块；
+        //     2) 超出时保留**最近**的若干块（更早的内容由 previousSummary 承载）；
+        //     3) 逐块把「上一版摘要 + 新增片段」合并，避免对摘要再摘要。
+        const CHUNK_CHARS = 24_000;
+        const MAX_CHUNKS = 6;
+        const CHUNK_OVERLAP = 400;
+
+        const lines = messages.map(
+          (m) =>
+            `${m.role}: ${typeof m.content === 'string' ? m.content : JSON.stringify(m.content ?? '')}`,
+        );
+        const chunks: string[] = [];
+        let current = '';
+        for (const line of lines) {
+          const piece = line.length > CHUNK_CHARS ? `${line.slice(0, CHUNK_CHARS)}…` : line;
+          if (current.length > 0 && current.length + piece.length + 1 > CHUNK_CHARS) {
+            chunks.push(current);
+            // 少量重叠，避免在边界处切断上下文
+            current = current.slice(-CHUNK_OVERLAP);
           }
-        } catch {
-          return null;
+          current += (current.length > 0 ? '\n' : '') + piece;
         }
-        // §7.3：正文 + FACTS 段一起解析；格式不合规时退化为「只有摘要、没有事实」。
-        const parsed = parsePreservedFacts(text);
-        if (parsed.summary.length === 0) return null;
-        return { summary: parsed.summary, preservedFacts: parsed.facts };
+        if (current.trim().length > 0) chunks.push(current);
+        const kept = chunks.length > MAX_CHUNKS ? chunks.slice(chunks.length - MAX_CHUNKS) : chunks;
+
+        const SYSTEM_PROMPT =
+          '你是上下文压缩器。把给定对话压缩为结构化摘要：任务目标、已完成动作、关键发现、未决问题。' +
+          '先输出摘要正文（不超过 800 字），然后另起一行输出 `FACTS:` 加上 JSON 数组，' +
+          '列出「压缩后绝不能忘」的事实，元素形如 ' +
+          '{"kind":"decision|file_changed|constraint|todo|error_resolved|api_contract|user_preference","text":"≤300字","refs":[{"filePath":"可选"}]}。' +
+          '没有此类事实时输出 `FACTS: []`。';
+
+        let running = previousSummary ?? '';
+        const facts: PreservedFact[] = [];
+        for (let i = 0; i < kept.length; i += 1) {
+          const chunk = kept[i] ?? '';
+          if (chunk.trim().length === 0) continue;
+          let text = '';
+          try {
+            const iter = opts.providers.chat({
+              role: 'compactor',
+              messages: [
+                { role: 'system', content: SYSTEM_PROMPT },
+                {
+                  role: 'user',
+                  content:
+                    `任务目标: ${goal}\n\n` +
+                    (running.length > 0
+                      ? `已有摘要（需要与新对话合并，不得丢弃其中的既有事实）:\n${running}\n\n`
+                      : '') +
+                    `新增对话（第 ${i + 1}/${kept.length} 段）:\n${chunk}`,
+                },
+              ],
+              meta: {
+                sessionId: sessionId ?? '',
+                runId: runId ?? '',
+                purpose: 'context_compaction',
+                attempt: i + 1,
+              },
+            });
+            for await (const c of iter as AsyncIterable<LlmStreamChunk>) {
+              if (c.type === 'text_delta') text += c.text;
+            }
+          } catch {
+            // 单块失败不丢整段：保留 running 继续下一块（最坏退化为旧摘要）
+            continue;
+          }
+          const parsed = parsePreservedFacts(text);
+          if (parsed.summary.length > 0) running = parsed.summary;
+          for (const f of parsed.facts) {
+            if (!facts.some((x) => x.text === f.text)) facts.push(f);
+          }
+        }
+        if (running.length === 0) return null;
+        return { summary: running, preservedFacts: facts };
       },
     },
     // §7.3 / M3-08：压缩后的 PreservedFact 回填工作记忆（未产出事实时自动跳过）
@@ -969,6 +1010,10 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
     //   - 复用 writeFileReadTracker（已 import）+ loopGuard observation buffer
     //   - 通过 duck-type 注入；Orchestrator 不依赖 precondition-gate 模块本身
     //   - disabled 走 opts.preconditionGate?.disabled；缺省 false（开启）
+    // §gate-compaction-fix：压缩成功后让 read-tracker 的「读取区间」失效。
+    //   压缩会把工具结果从上下文删掉，此时「已读过」已不成立；不清掉会让
+    //   precondition-gate 拦住必要重读，模型只能去 grep / 读别的文件。
+    onContextCompacted: (sid) => invalidateReadSlices(String(sid)),
     preconditionGate: buildPreconditionGate({
       getReadState,
       // 失败列表：loopGuard 暴露的方法见 loop-guard.ts；这里以轻量接口闭包形式注入
@@ -2700,16 +2745,38 @@ function readSliceFromArgs(args: unknown): { offset: number; limit: number } {
 }
 
 /**
+ * §gate-compaction-fix P2：contentHash 缓存。
+ *   旧实现每次 read_file 都会 readFileSync 整个文件来算 hash —— 长会话里
+ *   read_file 上百次、且可能命中 1MB+ 的大文件，纯属浪费。
+ *   这里用 (mtimeMs, size) 作为廉价校验：两者都没变就复用上次的 hash。
+ *   任一变化都重算，所以外部编辑器改文件、我们自己的写工具改文件都能被感知。
+ */
+const fileHashCache = new Map<string, { mtimeMs: number; size: number; hash: string }>();
+const FILE_HASH_CACHE_MAX = 512;
+
+/**
  * 计算磁盘上文件的 contentHash（与 fs-tools.shortHash 同语义：sha256 hex 前 16 位）。
  * 读不到（已删除 / 无权限）返回 null —— 交给工具自己报 resource_not_found。
  */
 function shortHashOfFile(abs: string): string | null {
   try {
-    return createHash('sha256')
+    const st = statSync(abs);
+    const cached = fileHashCache.get(abs);
+    if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+      return cached.hash;
+    }
+    const hash = createHash('sha256')
       .update(readFileSync(abs, 'utf-8'), 'utf-8')
       .digest('hex')
       .slice(0, 16);
+    if (fileHashCache.size >= FILE_HASH_CACHE_MAX) {
+      const oldest = fileHashCache.keys().next().value;
+      if (oldest !== undefined) fileHashCache.delete(oldest);
+    }
+    fileHashCache.set(abs, { mtimeMs: st.mtimeMs, size: st.size, hash });
+    return hash;
   } catch {
+    fileHashCache.delete(abs);
     return null;
   }
 }

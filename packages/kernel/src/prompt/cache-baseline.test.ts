@@ -219,7 +219,7 @@ describe('Cache Prefix Baseline', () => {
     //    变化（字节数不变，仅内容 hash 变）→ 整条 cachePrefixHash 漂移。
     expect(profile).toMatchInlineSnapshot(`
       {
-        "cachePrefixHash": "24371741856ba738bbb7b29eebe32aa221d3630e84f2fd37d62f168268b12c32",
+        "cachePrefixHash": "74ba6a59efa32b5cb4cf23df0543267ede8780703fad5332e0fcc6fb44decf9a",
         "prefixSections": [
           {
             "bytes": 454,
@@ -227,8 +227,8 @@ describe('Cache Prefix Baseline', () => {
             "name": "system.core",
           },
           {
-            "bytes": 249,
-            "hash": "6caaa6f6c610aae18bd57b0b933f63e731730f301b3b5ea91a363f491016a8c6",
+            "bytes": 308,
+            "hash": "497baa2cbdd91cf1bb21ac363ede8a87441dee9905b86c166586604e9331f75c",
             "name": "system.capabilities",
           },
           {
@@ -247,7 +247,7 @@ describe('Cache Prefix Baseline', () => {
             "name": "tools[]",
           },
         ],
-        "totalTokens": 563,
+        "totalTokens": 579,
       }
     `);
   });
