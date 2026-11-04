@@ -13,7 +13,11 @@ import {
   type ToolCallId,
 } from '@shanhai/contracts';
 import { convertToolSchemaForOpenAiStrict } from './strict-schema.ts';
-import { extractUsage, validateDeepSeekCacheInvariant } from './usage-extractor.ts';
+import {
+  describeCachedTokens,
+  extractUsage,
+  validateDeepSeekCacheInvariant,
+} from './usage-extractor.ts';
 
 export interface SseToolCallAccumulator {
   id: string | null;
@@ -235,6 +239,16 @@ export function finalizeAccumulator(
       // eslint-disable-next-line no-console
       console.warn(
         `[shanhai:usage-validate] DeepSeek invariant violated: hit=${validation.hit} + miss=${validation.miss} != total=${validation.total}`,
+      );
+    }
+    // §Cache-diag：SHANHAI_DEBUG_USAGE=1 时打印「原始 usage + 命中的 cached 字段」。
+    //   用途：区分「真没命中」（path 存在但 value=0）与「端没返缓存字段」（path=null）。
+    //   后者说明"命中率低"是没测到，必须先修字段映射而不是改缓存策略。
+    if (process.env['SHANHAI_DEBUG_USAGE'] === '1') {
+      const src = describeCachedTokens(state.usageBuf as Record<string, unknown>);
+      // eslint-disable-next-line no-console
+      console.warn(
+        `[shanhai:usage-raw] cached=${src.value} via=${src.path ?? 'NONE'} raw=${JSON.stringify(state.usageBuf)}`,
       );
     }
     chunks.push({

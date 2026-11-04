@@ -44,6 +44,24 @@ export interface DashboardProps {
     /** 本会话缓存命中率；null = 无数据 */
     cacheHitRatio: number | null;
     /**
+     * §Cache-diag / P1：逐次 LLM 请求的缓存命中明细（每轮覆盖率 + 断链标记）。
+     *   - 用于定位"断链发生在第几次请求"
+     */
+    cacheHitRequests?: Array<{
+      seq: number;
+      at: string;
+      runId: string | null;
+      promptTokens: number;
+      cachedTokens: number;
+      cacheableTokens: number;
+      coverageRatio: number | null;
+      /** 上一条请求的 prompt token（null = 本会话第 1 条） */
+      prevPromptTokens: number | null;
+      /** 断链：命中量 < 上一条 prompt 的 20% → 前缀在早期分叉 */
+      isChainBreak: boolean;
+      isColdStart: boolean;
+    }>;
+    /**
      * 最近一次 LLM 调用的 prompt 长度（单 run 真值）
      * - null：recordCount=0（该 sid 从未跑过 run）
      */
@@ -92,6 +110,9 @@ export function Dashboard(props: DashboardProps): ReactNode {
   const cacheHitRatio =
     sd?.cacheHitRatio ??
     (typeof props.cachedRatio === 'number' && props.cachedRatio > 0 ? props.cachedRatio : null);
+  // §Cache-diag / P1：逐次明细（最多展示最近 8 次）
+  const cacheHitRequests = sd?.cacheHitRequests ?? [];
+  const shownRequests = cacheHitRequests.slice(-8);
   const contextUsedTokens = sd?.contextUsedTokens ?? promptTokens;
   const contextWindowTokens = sd?.contextWindowTokens ?? 120_000;
   const ratio =
@@ -169,6 +190,39 @@ export function Dashboard(props: DashboardProps): ReactNode {
           <span className="dashboard-stat-big-unit">%</span>
         </div>
       </div>
+
+      {/* ── §Cache-diag / P1：逐轮命中率（定位断链发生在第几次请求） ── */}
+      {shownRequests.length > 0 ? (
+        <div className="dashboard-block">
+          <div className="dashboard-block-head">
+            <span className="dashboard-block-title">逐轮命中</span>
+            <span className="dashboard-block-meta dashboard-block-meta-sub">
+              共 {cacheHitRequests.length} 次
+            </span>
+          </div>
+          <ul className="dashboard-stat-list">
+            {shownRequests.map((p) => (
+              <li className="dashboard-stat-row" key={String(p.seq)}>
+                <span>
+                  #{p.seq}
+                  {p.isColdStart ? ' · 冷启动' : ''}
+                </span>
+                <span
+                  className="dashboard-stat-val"
+                  title={`prompt=${p.promptTokens} cached=${p.cachedTokens} cacheable=${p.cacheableTokens} prev=${p.prevPromptTokens ?? '—'}`}
+                >
+                  覆盖 {p.coverageRatio === null ? '—' : (p.coverageRatio * 100).toFixed(1)}%{' · '}
+                  {p.isChainBreak
+                    ? '⚠ 断链'
+                    : p.prevPromptTokens !== null && p.prevPromptTokens > 0
+                      ? `复用上轮 ${((p.cachedTokens / p.prevPromptTokens) * 100).toFixed(1)}%`
+                      : '—'}
+                </span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
 
       {/* ── 费用（token 累计，单位格式化） ─────────── */}
       <div className="dashboard-block">

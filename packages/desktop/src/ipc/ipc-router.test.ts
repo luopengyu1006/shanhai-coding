@@ -2038,6 +2038,12 @@ class InMemoryUsage implements UsageRepositoryHandle {
     }
     return null;
   }
+  // §Cache-diag / P1：逐次请求明细（默认空）
+  sessionCacheHitByRequest(
+    _sessionId: string,
+  ): import('@shanhai/storage').SessionCacheHitRequestRow[] {
+    return [];
+  }
   addRecord(): { changes: number; lastInsertRowid: number | bigint } {
     return { changes: 1, lastInsertRowid: 1 };
   }

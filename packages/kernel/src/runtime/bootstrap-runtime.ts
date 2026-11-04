@@ -496,6 +496,11 @@ function isProcessAlive(pid: number): boolean {
 
 export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<RuntimeHandle> {
   let state: RuntimeState = 'init';
+  // §Cache-diag / P4：缓存前缀诊断日志落 <dataDir>/cache-diag.log。
+  //   env 优先（排障时可指到别处）；SHANHAI_CACHE_DIAG=0 可整体关闭。
+  if (process.env['SHANHAI_CACHE_DIAG_FILE'] === undefined) {
+    process.env['SHANHAI_CACHE_DIAG_FILE'] = path.join(opts.dataDir, 'cache-diag.log');
+  }
   // §19 M3-02 / P1-A / ADR-0058：API embedding 启用前检查用户授权
   //   - 缺省 embeddingBackendKind = 'local-onnx'（与 buildSearchChannels 里的 wantedEmbeddingKind 一致）
   //     即 caller 不显式声明 'api' → 不走 consent 检查（向后兼容）

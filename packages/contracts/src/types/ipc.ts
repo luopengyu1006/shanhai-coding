@@ -178,6 +178,8 @@ export type IpcChannel =
   // §C-rightpane-session-agg：右栏「本会话」聚合（session 级 SQLite 真值）
   | 'shanhai.usage.sessionAggregate'
   | 'shanhai.usage.sessionCacheHit'
+  // §Cache-diag / P1：逐次 LLM 请求的缓存命中明细（定位断链发生在哪一轮）
+  | 'shanhai.usage.sessionCacheHitRequests'
   // §19 M5-17 / ADR-0051 — Trace 浏览器：按 runId 拉 span 列表 + 单 span 详情
   | 'shanhai.trace.query'
   | 'shanhai.trace.get'
@@ -480,6 +482,40 @@ export interface SessionCacheHitView {
 export interface SessionCacheHitResult {
   sessionId: SessionId;
   hit: SessionCacheHitView | null;
+}
+
+/**
+ * §Cache-diag / P1：本会话「逐次 LLM 请求」的缓存命中明细。
+ *   - 一行 = 一次 LLM 请求（usage_record 一行一次请求），按时间升序
+ *   - coverageRatio：缓存覆盖率 = cached / prompt（分母含结构性不可缓存部分）
+ *   - prevPromptTokens：上一条请求的 prompt token（null = 本会话第 1 条）
+ *   - isChainBreak：断链 —— 命中量 < 上一条 prompt 的 20%
+ *     → 请求前缀在**早期**就与已缓存内容分叉了
+ *   - isColdStart：是否为该 session 的第 1 次请求（冷启动，预期 cached=0）
+ *
+ *   ⚠️ 已删除 prefixHitRatio（cached / cacheable）：provider 的缓存单元是**整个请求**
+ *   （tools + system + history + 当前消息），cacheable 只是我们自设的稳定 system 段，
+ *   两者不是同一个单元 → 比值可以 > 1（实测 485%），那个口径没有意义。
+ */
+export interface SessionCacheHitRequestPointView {
+  /** 会话内第几次 LLM 请求（1-based，稳定序号） */
+  seq: number;
+  at: IsoTimestamp;
+  runId: string | null;
+  promptTokens: number;
+  cachedTokens: number;
+  cacheableTokens: number;
+  coverageRatio: number | null;
+  /** 上一条请求的 prompt token（null = 本会话第 1 条） */
+  prevPromptTokens: number | null;
+  /** 断链：命中量 < 上一条 prompt 的 20% → 前缀在早期分叉 */
+  isChainBreak: boolean;
+  isColdStart: boolean;
+}
+
+export interface SessionCacheHitRequestsResult {
+  sessionId: SessionId;
+  points: SessionCacheHitRequestPointView[];
 }
 
 // §16.6 / §6.8 — BudgetStatus（仪表盘 v2 预算条 + 熔断状态）
@@ -944,6 +980,8 @@ export const IPC_WHITELIST: readonly IpcChannel[] = [
   // §C-rightpane-session-agg：右栏「本会话」聚合
   'shanhai.usage.sessionAggregate',
   'shanhai.usage.sessionCacheHit',
+  // §Cache-diag / P1：逐次请求明细
+  'shanhai.usage.sessionCacheHitRequests',
   // §19 M5-17 / ADR-0051
   'shanhai.trace.query',
   'shanhai.trace.get',

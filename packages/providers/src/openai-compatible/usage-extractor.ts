@@ -48,12 +48,18 @@ const COMPLETION_TOKENS_PATHS: UsageFieldPath[] = [
 
 // ─── cached_prompt_tokens：字段名差异最大，lookup 链最长 ───
 //   优先级：DeepSeek 平铺 > OpenAI 嵌套 details > 部分兼容端平铺 > Anthropic > 通用兜底
-const CACHED_PROMPT_TOKENS_PATHS: UsageFieldPath[] = [
-  (u) => u['prompt_cache_hit_tokens'], // DeepSeek 平铺（用户反馈"优先读前者"）
-  (u) => u['cached_prompt_tokens'], // 部分 OpenAI 兼容端用 snake_case 平铺
-  (u) => (u['prompt_tokens_details'] as Record<string, unknown> | undefined)?.['cached_tokens'], // OpenAI 嵌套
-  (u) => u['cache_read_input_tokens'], // Anthropic（跨 provider 兼容）
-  (u) => u['cached_tokens'], // 通用兜底
+//   §Cache-diag：每条 path 带 label —— 用于诊断"命中率低"到底是真没命中，
+//   还是端上根本没返这个字段（label=null 说明一条都没命中）。
+const CACHED_PROMPT_TOKENS_PATHS: { label: string; path: UsageFieldPath }[] = [
+  { label: 'prompt_cache_hit_tokens', path: (u) => u['prompt_cache_hit_tokens'] }, // DeepSeek 平铺（用户反馈"优先读前者"）
+  { label: 'cached_prompt_tokens', path: (u) => u['cached_prompt_tokens'] }, // 部分 OpenAI 兼容端用 snake_case 平铺
+  {
+    label: 'prompt_tokens_details.cached_tokens',
+    path: (u) =>
+      (u['prompt_tokens_details'] as Record<string, unknown> | undefined)?.['cached_tokens'],
+  }, // OpenAI 嵌套
+  { label: 'cache_read_input_tokens', path: (u) => u['cache_read_input_tokens'] }, // Anthropic（跨 provider 兼容）
+  { label: 'cached_tokens', path: (u) => u['cached_tokens'] }, // 通用兜底
 ];
 
 // ─── reasoning_tokens：仅推理模型返回 ───
@@ -108,10 +114,36 @@ export function extractUsage(rawUsage: Record<string, unknown>): {
   return {
     promptTokens: pickNumber(rawUsage, PROMPT_TOKENS_PATHS),
     completionTokens: pickNumber(rawUsage, COMPLETION_TOKENS_PATHS),
-    cachedPromptTokens: pickNumber(rawUsage, CACHED_PROMPT_TOKENS_PATHS),
+    cachedPromptTokens: pickNumber(
+      rawUsage,
+      CACHED_PROMPT_TOKENS_PATHS.map((e) => e.path),
+    ),
     reasoningTokens: pickNumber(rawUsage, REASONING_TOKENS_PATHS),
     costUsd: pickNumber(rawUsage, COST_USD_PATHS),
   };
+}
+
+/**
+ * §Cache-diag：诊断"缓存命中率低"的真伪。
+ *
+ *   返回值语义：
+ *     - path !== null → usage 里有这个字段，value 是它报的值（0 = 真没命中）
+ *     - path === null → usage 里**一条 cached 字段都没有** → 端没返缓存数据，
+ *       此时"命中率 0"是**没测到**，不是没命中（先修字段映射，再谈缓存策略）
+ *
+ *   仅用于诊断日志 / 单测，不进 LlmUsage contract。
+ */
+export function describeCachedTokens(rawUsage: Record<string, unknown>): {
+  path: string | null;
+  value: number;
+} {
+  for (const entry of CACHED_PROMPT_TOKENS_PATHS) {
+    const v = entry.path(rawUsage);
+    if (typeof v === 'number' && Number.isFinite(v) && v >= 0) {
+      return { path: entry.label, value: v };
+    }
+  }
+  return { path: null, value: 0 };
 }
 
 /**

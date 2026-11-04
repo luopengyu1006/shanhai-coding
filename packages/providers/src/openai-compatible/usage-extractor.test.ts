@@ -7,7 +7,11 @@
  */
 
 import { describe, expect, it } from 'vitest';
-import { extractUsage, validateDeepSeekCacheInvariant } from './usage-extractor.ts';
+import {
+  describeCachedTokens,
+  extractUsage,
+  validateDeepSeekCacheInvariant,
+} from './usage-extractor.ts';
 
 describe('extractUsage — OpenAI 兼容端字段差异兼容', () => {
   it('DeepSeek 风格（平铺 prompt_cache_hit_tokens）→ 优先生效', () => {
@@ -179,5 +183,44 @@ describe('validateDeepSeekCacheInvariant — DeepSeek hit+miss 不变量校验',
       prompt_tokens_details: { cached_tokens: 50 },
     });
     expect(v).toBeNull();
+  });
+});
+
+// §Cache-diag：区分「真没命中」与「没测到」
+//   - path !== null → 端返了缓存字段；value=0 是**真没命中**
+//   - path === null → 端**一条 cached 字段都没返** → 「命中率低」是没测到，不是没命中
+describe('describeCachedTokens — §Cache-diag：区分「真没命中」与「没测到」', () => {
+  it('DeepSeek 平铺字段 → path=prompt_cache_hit_tokens', () => {
+    const src = describeCachedTokens({
+      prompt_tokens: 1500,
+      prompt_cache_hit_tokens: 800,
+      prompt_cache_miss_tokens: 700,
+    });
+    expect(src.path).toBe('prompt_cache_hit_tokens');
+    expect(src.value).toBe(800);
+  });
+
+  it('字段存在但值为 0 → 仍是「有路径 + 真没命中」（不是没测到）', () => {
+    const src = describeCachedTokens({
+      prompt_tokens: 1500,
+      prompt_cache_hit_tokens: 0,
+    });
+    expect(src.path).toBe('prompt_cache_hit_tokens');
+    expect(src.value).toBe(0);
+  });
+
+  it('OpenAI 嵌套字段 → path=prompt_tokens_details.cached_tokens', () => {
+    const src = describeCachedTokens({
+      prompt_tokens: 100,
+      prompt_tokens_details: { cached_tokens: 50 },
+    });
+    expect(src.path).toBe('prompt_tokens_details.cached_tokens');
+    expect(src.value).toBe(50);
+  });
+
+  it('usage 里一条 cached 字段都没有 → path=null（= 没测到）', () => {
+    const src = describeCachedTokens({ prompt_tokens: 100, completion_tokens: 20 });
+    expect(src.path).toBeNull();
+    expect(src.value).toBe(0);
   });
 });

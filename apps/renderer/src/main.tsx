@@ -144,6 +144,22 @@ export interface AppProps {
       cachedTokens: number;
       cacheHitRatio: number | null;
       /**
+       * §Cache-diag / P1：逐次 LLM 请求的缓存命中明细（每轮命中率 + 冷启动标记）。
+       *   - 未拉取时为空数组（UI 显示「暂无数据」）
+       */
+      cacheHitRequests?: Array<{
+        seq: number;
+        at: string;
+        runId: string | null;
+        promptTokens: number;
+        cachedTokens: number;
+        cacheableTokens: number;
+        coverageRatio: number | null;
+        prevPromptTokens: number | null;
+        isChainBreak: boolean;
+        isColdStart: boolean;
+      }>;
+      /**
        * §C-rightpane-context-correct：最近一次 LLM 调用的 prompt 长度（单次真值）。
        *   - 与 contextUsedTokens 关系：contextUsedTokens = lastPromptTokens ?? 0
        *   - null 表示 recordCount=0（该 sid 从未跑过 run）

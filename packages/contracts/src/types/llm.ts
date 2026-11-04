@@ -33,8 +33,10 @@ export interface CacheControlHint {
   toolsStable: boolean;
   breakpoints: number[];
   /** docs/PLAN-multi-session-parallel P9：可选 cache key 派生提示。
-   *   kernel 端基于 workspaceRoot + sessionId 算出稳定 hash 后填入；
-   *   provider 透传到 prompt_cache_key。跨 process / 跨重启命中。 */
+   *   kernel 端基于 workspaceRoot + 稳定前缀 hash 算出后填入；
+   *   provider 透传到 prompt_cache_key。
+   *   §Cache-diag / P3：**不含 sessionId** —— 同 workspace + 同前缀时跨会话共享
+   *   同一份 provider 侧前缀缓存（新会话第一轮不再必 miss）。 */
   cacheKey?: string;
 }
 

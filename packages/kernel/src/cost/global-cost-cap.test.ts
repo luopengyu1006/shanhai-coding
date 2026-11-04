@@ -66,6 +66,12 @@ class InMemoryUsageRepo implements UsageRepositoryHandle {
   sessionCacheHit(_sessionId: string): import('@shanhai/storage').SessionCacheHit | null {
     return null;
   }
+  // §Cache-diag / P1：逐次请求明细（本用例未用）
+  sessionCacheHitByRequest(
+    _sessionId: string,
+  ): import('@shanhai/storage').SessionCacheHitRequestRow[] {
+    return [];
+  }
 
   // J-2.8 / ADR-0033 §2 L2.8：实现 UsageRepositoryHandle.addRecord（kernel.ConsumeChatStream 会调）。
   addRecord(input: Parameters<UsageRepositoryHandle['addRecord']>[0]): {

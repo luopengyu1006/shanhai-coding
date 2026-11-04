@@ -52,6 +52,7 @@ import type {
   ScheduledTask,
   SendMode,
   SessionAggregateResult,
+  SessionCacheHitRequestsResult,
   SessionCacheHitResult,
   SessionId,
   SkillActivatedView,
@@ -453,6 +454,8 @@ export class IpcRouter {
       // §C-rightpane-session-agg：右栏「本会话」聚合（session 级真值）→ 需 usage，不需 pool
       channel !== 'shanhai.usage.sessionAggregate' &&
       channel !== 'shanhai.usage.sessionCacheHit' &&
+      // §Cache-diag / P1：逐次请求的缓存命中明细 → 需 usage，不需 pool
+      channel !== 'shanhai.usage.sessionCacheHitRequests' &&
       // §19 M5-17：trace 浏览器（trace.*）→ 需 traceRepository，不需 pool
       channel !== 'shanhai.trace.query' &&
       channel !== 'shanhai.trace.get' &&
@@ -611,6 +614,9 @@ export class IpcRouter {
         return this.handleUsageSessionAggregate(envObj);
       case 'shanhai.usage.sessionCacheHit':
         return this.handleUsageSessionCacheHit(envObj);
+      // §Cache-diag / P1：逐次 LLM 请求的缓存命中明细（定位断链发生在哪一轮）
+      case 'shanhai.usage.sessionCacheHitRequests':
+        return this.handleUsageSessionCacheHitRequests(envObj);
       // §19 M5-17 / ADR-0051：Trace 浏览器 2 channel
       case 'shanhai.trace.query':
         return this.handleTraceQuery(envObj);
@@ -3180,6 +3186,46 @@ export class IpcRouter {
         sessionId: sid as SessionId,
         hit,
       } satisfies SessionCacheHitResult,
+    };
+  }
+
+  // §Cache-diag / P1：本会话「逐次 LLM 请求」的缓存命中明细。
+  //   - sessionId 必填（缺 -> E_BAD_REQUEST）
+  //   - 无记录 → points=[]（合法空态，UI 显示「暂无数据」）
+  //   - 每点含 coverageRatio（覆盖率）+ prevPromptTokens / isChainBreak（断链）+ isColdStart
+  private handleUsageSessionCacheHitRequests(envObj: { params?: unknown }): unknown {
+    if (!this.usage) {
+      return { ok: false, error: makeError('E_NOT_READY', 'usage repo not bound', false) };
+    }
+    const sid = parseSessionIdParam(envObj.params);
+    if (sid === null) {
+      return {
+        ok: false,
+        error: makeError(
+          'E_BAD_REQUEST',
+          'sessionCacheHitRequests requires {sessionId} string',
+          false,
+        ),
+      };
+    }
+    const rows = this.usage.sessionCacheHitByRequest(sid);
+    return {
+      ok: true,
+      result: {
+        sessionId: sid as SessionId,
+        points: rows.map((r) => ({
+          seq: r.seq,
+          at: r.at,
+          runId: r.runId,
+          promptTokens: r.promptTokens,
+          cachedTokens: r.cachedTokens,
+          cacheableTokens: r.cacheableTokens,
+          coverageRatio: r.coverageRatio,
+          prevPromptTokens: r.prevPromptTokens,
+          isChainBreak: r.isChainBreak,
+          isColdStart: r.isColdStart,
+        })),
+      } satisfies SessionCacheHitRequestsResult,
     };
   }
 

@@ -70,6 +70,39 @@ class StubUsage implements UsageRepositoryHandle {
       recordCount: 3,
     };
   }
+
+  // §Cache-diag / P1：逐次请求明细
+  sessionCacheHitByRequest(
+    sessionId: string,
+  ): import('@shanhai/storage').SessionCacheHitRequestRow[] {
+    if (sessionId === 'sess_nohit') return [];
+    return [
+      {
+        seq: 1,
+        at: '2026-10-01T10:00:00.000Z' as never,
+        runId: 'run_1',
+        promptTokens: 12_345,
+        cachedTokens: 0,
+        cacheableTokens: 2_000,
+        coverageRatio: 0,
+        prevPromptTokens: null,
+        isChainBreak: false,
+        isColdStart: true,
+      },
+      {
+        seq: 2,
+        at: '2026-10-01T10:00:05.000Z' as never,
+        runId: 'run_2',
+        promptTokens: 13_000,
+        cachedTokens: 2_000,
+        cacheableTokens: 2_000,
+        coverageRatio: 2_000 / 13_000,
+        prevPromptTokens: 12_345,
+        isChainBreak: false,
+        isColdStart: false,
+      },
+    ];
+  }
 }
 
 interface HandleEnvelope {
@@ -183,6 +216,63 @@ describe('IpcRouter — §C-rightpane-session-agg 路由', () => {
       expect(out.ok).toBe(true);
       const result = out.result as { hit: SessionCacheHit | null };
       expect(result.hit).toBeNull();
+    } finally {
+      await router.dispose();
+    }
+  });
+
+  // §Cache-diag / P1：逐次明细 channel
+  it('shanhai.usage.sessionCacheHitRequests → 逐次明细（含冷启动标记）', async () => {
+    const router = new IpcRouter({
+      runtime: {} as never,
+      usage: new StubUsage(),
+      textBatchMs: 16,
+      progressBatchMs: 100,
+      budgetMinIntervalMs: 2000,
+      budgetSignificantDelta: 0.01,
+      partialOutputMaxBytes: 4096,
+    });
+    try {
+      const out = await invoke(router, 'shanhai.usage.sessionCacheHitRequests', {
+        sessionId: 'sess_abc' as SessionId,
+      });
+      expect(out.ok).toBe(true);
+      const result = out.result as {
+        sessionId: string;
+        points: Array<{
+          seq: number;
+          isColdStart: boolean;
+          coverageRatio: number | null;
+          prevPromptTokens: number | null;
+          isChainBreak: boolean;
+        }>;
+      };
+      expect(result.sessionId).toBe('sess_abc');
+      expect(result.points).toHaveLength(2);
+      expect(result.points[0]?.seq).toBe(1);
+      expect(result.points[0]?.isColdStart).toBe(true);
+      expect(result.points[1]?.isColdStart).toBe(false);
+      expect(result.points[1]?.prevPromptTokens).toBe(12_345);
+      expect(result.points[1]?.isChainBreak).toBe(false);
+    } finally {
+      await router.dispose();
+    }
+  });
+
+  it('shanhai.usage.sessionCacheHitRequests sessionId 缺失 → E_BAD_REQUEST', async () => {
+    const router = new IpcRouter({
+      runtime: {} as never,
+      usage: new StubUsage(),
+      textBatchMs: 16,
+      progressBatchMs: 100,
+      budgetMinIntervalMs: 2000,
+      budgetSignificantDelta: 0.01,
+      partialOutputMaxBytes: 4096,
+    });
+    try {
+      const out = await invoke(router, 'shanhai.usage.sessionCacheHitRequests', {});
+      expect(out.ok).toBe(false);
+      expect(out.error?.code).toBe('E_BAD_REQUEST');
     } finally {
       await router.dispose();
     }

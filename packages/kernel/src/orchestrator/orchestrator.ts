@@ -70,6 +70,14 @@ import { classifyAndActivate, type LoadedSkillView } from './../prompt/skill-cla
 import { buildUserChoiceMessage } from './../services/session-history.ts';
 import type { SnapshotTimingScheduler } from '../tools/snapshot-timing.ts';
 import type { ToolPipeline } from '../tools/tool-pipeline.ts';
+// §Cache-diag / P4：缓存前缀诊断插桩 —— 定位「那一轮到底哪一段变了」。
+import {
+  type CacheDiagSnapshot,
+  captureCacheDiag,
+  diffCacheDiag,
+  emitCacheDiag,
+  isCacheDiagEnabled,
+} from './cache-diag.ts';
 import type { LoopGuard } from './loop-guard.ts';
 import {
   appendHistoryUserMessage,
@@ -1944,7 +1952,18 @@ export class Orchestrator {
       const toolsTokens = estimateCharsToTokens(JSON.stringify(built.toolSchemas).length);
       runCtx.fixedContextTokens = Math.max(0, total - historyTokens) + toolsTokens;
     }
-    return {
+    // §Cache-diag / P4：采集本次请求的前缀构成快照。
+    //   注意：system.capabilities（工具目录）在稳定段**内部** —— 它一变，
+    //   稳定段之后的全部内容（history 也在内）都会失去缓存复用。
+    const cacheDiagSnapshot = captureCacheDiag({
+      sections: built.sections
+        .filter((s) => s.name.startsWith('system.'))
+        .map((s) => ({ name: s.name, hash: s.hash, tokens: s.tokens })),
+      toolSchemas: built.toolSchemas,
+      stableMessages: stableSystemMessages.length,
+      prefixHash: built.cachePrefixHash,
+    });
+    const request: LlmRequest = {
       role: 'executor',
       messages: allMessages,
       tools: built.toolSchemas,
@@ -1954,17 +1973,20 @@ export class Orchestrator {
       //   新实现只设一个断点：在稳定 system 末尾（不含 history / 动态 system），
       //   让整个稳定 system 段作为可缓存前缀，provider（DeepSeek/MiniMax/MiMo/
       //   QianWen 都支持 prefix cache）会复用这段 KV cache。
-      // docs/PLAN-multi-session-parallel P9：modelId 当前 orchestrator 不持有（runtime
-      //   / routing policy 解析），先用空字符串占位。cacheKey 仍含 workspaceRoot +
-      //   sessionId + cachePrefixHash 三段稳定 hash → 跨 process / 跨重启命中。
-      //   后续 P9+ 卡补 modelId 注入（model-rescue plan §3.2）。
+      // §Cache-diag / P3：cacheKey 不再绑定 sessionId。
+      //   旧 key 含 sessionId 前 8 位 → 每个新会话都是 provider 侧一张全新缓存表，
+      //   跨会话字节相同的稳定 system 段永远无法复用 → "新会话第一轮必 miss"。
+      //   新 key = model + workspace + 稳定前缀 hash：
+      //     - 同 workspace + 同前缀 → 跨会话共享同一份 KV cache
+      //     - 前缀内容变（system / tools / memory_pack 变）→ hash 变 → 显式换桶
+      //   modelId 当前 orchestrator 不持有（runtime / routing policy 解析），
+      //   先用 'unknown' 占位；后续卡补 modelId 注入（model-rescue plan §3.2）。
       cacheControl: computeCacheControl(
         built.cachePrefixHash,
         stableSystemMessages.length,
         allMessages.length,
         this.getWorkspaceRoot(input),
-        sessionId,
-        '', // modelId 占位
+        '', // modelId 占位（kernel 不持有）
       ),
       // §Models-rescue：把 orchestrator 持有的 abort signal 透传给 provider。
       //   provider 端 OpenAiCompatibleProvider.chatStream 把 signal 传给 fetch，
@@ -1975,6 +1997,8 @@ export class Orchestrator {
       ...(signal ? { signal } : {}),
       meta: { sessionId, runId, purpose: input.purpose ?? 'execute', attempt: 1 },
     };
+    cacheDiagSnapshots.set(request, cacheDiagSnapshot);
+    return request;
   }
 
   // J-2 / ADR-0033 · L2.1：把跨轮累积的 LlmMessage 序列映射到 Provider 接受的形状。
@@ -3550,10 +3574,10 @@ const EXPLICIT_INTENT_PATTERNS = [
 //   messages 顺序：稳定 system × N → recent history × M → 动态 system × 1 → user × 1
 //   仅前 N 条参与 cache key 计算，recent history / 动态 system / user 全部排除。
 //   仅有稳定 system 段（stableSystemCount === 0）时不设断点（避免 -1）。
-// docs/PLAN-multi-session-parallel P9：cache key 含 workspaceRoot + sessionId 段。
-//   让 server 侧按 key 哈希 KV cache；跨 process / 跨重启时同 workspace 同
-//   session → 同 key → 命中（OpenAI prompt_cache_key 标准行为）。
-//   workspaceRoot.hashCode 走 simple djb2（无依赖、稳定）。
+// §Cache-diag / P3：cache key 不含 sessionId —— 跨会话共享同一份稳定前缀缓存。
+//   硬约束：**任何用户私有内容都不许进稳定 system 段**（见 CACHE_PREFIX_EXCLUDED），
+//   否则跨会话共享会泄露用户数据。
+// workspaceRoot.hashCode 走 simple djb2（无依赖、稳定）。
 function hashWorkspaceRoot(root: string): string {
   let h = 5381;
   for (let i = 0; i < root.length; i += 1) {
@@ -3562,17 +3586,20 @@ function hashWorkspaceRoot(root: string): string {
   return (h >>> 0).toString(16);
 }
 
-function deriveCacheKey(
-  cachePrefixHash: string,
-  workspaceRoot: string,
-  sessionId: SessionId,
-  modelId: string,
-): string {
+// §Cache-diag / P3：OpenAI 的 prompt_cache_key 上限 64 字符 —— 各段长度都受限。
+const CACHE_KEY_MODEL_MAX_LEN = 24;
+const CACHE_KEY_PREFIX_HASH_LEN = 16;
+
+function deriveCacheKey(cachePrefixHash: string, workspaceRoot: string, modelId: string): string {
   // §5.4 缓存契约：前缀稳定 → key 稳定。
-  //   包含 cachePrefixHash 让 system / tools 内容变更 → key 失效（强制新缓存段）。
+  //   含 cachePrefixHash 让 system / tools 内容变更 → key 失效（强制新缓存段）。
+  //   ⚠️ 不含 sessionId：key 一旦绑定会话，每个新会话都是一张全新缓存表，
+  //      跨会话字节相同的稳定 system 段永远无法复用（"新会话第一轮必 miss"）。
   const wsHash = hashWorkspaceRoot(workspaceRoot || '');
-  const sidShort = sessionId.slice(0, 8);
-  return `shanhai:${modelId}:${wsHash}:${sidShort}:${cachePrefixHash.slice(0, 8)}`;
+  const model = (modelId || 'unknown').slice(0, CACHE_KEY_MODEL_MAX_LEN);
+  const prefix = cachePrefixHash.slice(0, CACHE_KEY_PREFIX_HASH_LEN);
+  // 最坏长度：8 + 24 + 1 + 8 + 1 + 16 = 58 ≤ 64
+  return `shanhai:${model}:${wsHash}:${prefix}`;
 }
 
 function computeCacheControl(
@@ -3580,7 +3607,6 @@ function computeCacheControl(
   stableSystemCount: number,
   totalCount: number,
   workspaceRoot: string,
-  sessionId: SessionId,
   modelId: string,
 ): CacheControlHint {
   void totalCount;
@@ -3591,8 +3617,9 @@ function computeCacheControl(
     systemPrefixStable: true,
     toolsStable: true,
     breakpoints,
-    // docs/PLAN-multi-session-parallel P9：稳定 hash 跨 process / 跨重启命中
-    cacheKey: deriveCacheKey(cachePrefixHash, workspaceRoot, sessionId, modelId),
+    // §Cache-diag / P3：key 含 workspace + 稳定前缀 hash（跨会话共享）；
+    //   前缀内容变 → key 变 → provider 侧显式换桶，不再是"神秘漂移"。
+    cacheKey: deriveCacheKey(cachePrefixHash, workspaceRoot, modelId),
   };
 }
 
@@ -3609,6 +3636,65 @@ function truncateToolResultText(text: string): string {
   return `${truncated}${TOOL_RESULT_TRUNCATION_MARKER.replace('{BYTES}', String(text.length))}`;
 }
 
+// §Cache-diag / P4：请求对象 → 前缀快照（弱引用；请求对象短命，不会泄漏）。
+const cacheDiagSnapshots = new WeakMap<object, CacheDiagSnapshot>();
+// §Cache-diag / P4：上一次请求的前缀快照。
+//   刻意跨会话共用 —— 跨会话差异正是要看的（同一 workspace 下新会话首轮为何只命中 ~180 token）。
+let lastCacheDiagSnapshot: CacheDiagSnapshot | null = null;
+
+// §Cache-diag / P4：落一条诊断行。
+//   包含：provider 回报的 prompt / cached / cacheable + 各 system 段 hash + tools hash
+//        + 与上一次请求相比「哪些段变了」（changed）。
+//   断链那一轮看 changed 即可定位到具体段，无需再猜。
+function emitCacheDiagLine(
+  req: LlmRequest,
+  usage: Extract<LlmStreamChunk, { type: 'usage' }>['usage'],
+  sessionId: SessionId,
+  runId: RunId,
+): void {
+  if (!isCacheDiagEnabled()) return;
+  const snapshot = cacheDiagSnapshots.get(req);
+  if (snapshot === undefined) return;
+  const changed = diffCacheDiag(lastCacheDiagSnapshot, snapshot);
+  lastCacheDiagSnapshot = snapshot;
+  const prompt = usage.promptTokens;
+  const cached = usage.cachedPromptTokens;
+  emitCacheDiag(
+    JSON.stringify({
+      t: new Date().toISOString(),
+      sid: sessionId,
+      run: runId,
+      model: usage.modelId,
+      prompt,
+      cached,
+      cacheable: countCacheablePrefixTokens(req),
+      cov: prompt > 0 ? Number((cached / prompt).toFixed(4)) : null,
+      sections: Object.fromEntries(
+        snapshot.sections.map((s) => [s.name.replace(/^system\./, ''), s.hash]),
+      ),
+      tools: snapshot.toolsHash,
+      toolsCount: snapshot.toolsCount,
+      stableMessages: snapshot.stableMessages,
+      prefix: snapshot.prefixHash,
+      changed,
+    }),
+  );
+}
+
+// §Cache-diag / P1：本次请求「理论可进缓存前缀」的 token 数。
+//   cache 断点落在稳定 system 段末尾（cacheControl.breakpoints[0] = stableSystemCount - 1），
+//   所以可缓存前缀 = messages[0 .. breakpoints[0]]，即前 breakpoints[0]+1 条。
+//   没有断点（无稳定段）→ 0 = 未知（下游前缀命中率按 null 处理，不参与计算）。
+//   ⚠️ 注意：**不含 tools** —— tools 走 body.tools 单独下发，当前不在 messages 前缀里
+//      （§P4-c 只做「显式换桶」，不把 tools 纳入缓存单元）。
+function countCacheablePrefixTokens(req: LlmRequest): number {
+  const bp = req.cacheControl?.breakpoints?.[0];
+  if (bp === undefined || bp < 0) return 0;
+  const prefix = req.messages.slice(0, bp + 1);
+  if (prefix.length === 0) return 0;
+  return countLlmMessagesTokens(prefix);
+}
+
 // J-2.8 / ADR-0033 §2 L2.8：把 usage chunk 落 usage_record（best-effort）。
 //   之前此分支缺失 → UsageRepository 永远为 0 → GlobalCostCap 形同虚设，
 //   与 §19 M5-19 承诺冲突。本卡补 addRecord（失败不阻塞 run，telemetry 后续补）。
@@ -3619,6 +3705,8 @@ function recordUsageChunk(
   req: LlmRequest,
   chunk: Extract<LlmStreamChunk, { type: 'usage' }>,
 ): void {
+  // §Cache-diag / P4：先落诊断（诊断不依赖 usageRepo —— DB 写失败也要能看到现场）。
+  emitCacheDiagLine(req, chunk.usage, sessionId, runId);
   if (!usageRepo) return;
   try {
     usageRepo.addRecord({
@@ -3632,6 +3720,8 @@ function recordUsageChunk(
       promptTokens: chunk.usage.promptTokens,
       completionTokens: chunk.usage.completionTokens,
       cachedTokens: chunk.usage.cachedPromptTokens,
+      // §Cache-diag / P1：带上前缀长度 → 能算「前缀命中率」剔除结构性不可缓存部分
+      cacheableTokens: countCacheablePrefixTokens(req),
       costUsd: chunk.usage.costUsd,
       latencyMs: chunk.usage.latencyMs,
       ttftMs: chunk.usage.ttftMs,

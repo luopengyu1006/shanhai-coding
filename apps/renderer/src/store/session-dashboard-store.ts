@@ -32,6 +32,29 @@ import type { IsoTimestamp, SessionId, Usd } from '@shanhai/contracts';
 import { createDomainStore, type DomainStore } from './create-domain-store.ts';
 
 /**
+ * §Cache-diag / P1：单次 LLM 请求的缓存命中明细（与 contracts 的
+ *   SessionCacheHitRequestPointView 同形；renderer 不引 contracts 类型避免包体依赖）。
+ */
+export interface SessionCacheHitRequestPoint {
+  /** 会话内第几次 LLM 请求（1-based，稳定序号 —— 用作 React key） */
+  seq: number;
+  at: string;
+  runId: string | null;
+  promptTokens: number;
+  cachedTokens: number;
+  /** 本次请求"理论可进缓存前缀"的 token 数；0 = 未知 */
+  cacheableTokens: number;
+  /** 缓存覆盖率 = cached / prompt（分母含结构性不可缓存部分） */
+  coverageRatio: number | null;
+  /** 上一条请求的 prompt token（null = 本会话第 1 条） */
+  prevPromptTokens: number | null;
+  /** 断链：命中量 < 上一条 prompt 的 20% → 前缀在早期分叉 */
+  isChainBreak: boolean;
+  /** 是否为该 session 的第 1 次请求（冷启动） */
+  isColdStart: boolean;
+}
+
+/**
  * §C-rightpane-session-agg：单 session 的运行时聚合视图。
  * 字段重命名（新名字更准确；旧 promptCost/completionCost/cachedCost 全部去掉：
  *   那些字段实际是 token，不是 cost，命名误导已多处吐槽）。
@@ -47,6 +70,12 @@ export interface SessionDashboardRecord {
   totalCostUsd: number;
   /** 累计 cache hit ratio（cached/prompt，0~1）；null = 无数据 */
   cacheHitRatio: number | null;
+  /**
+   * §Cache-diag / P1：逐次 LLM 请求的缓存命中明细（按时间升序）。
+   *   - 用于右栏展示"每轮命中率"，一眼看出断链发生在第几次请求
+   *   - 空数组 = 未拉取 / 无记录
+   */
+  cacheHitRequests: SessionCacheHitRequestPoint[];
   /** prompt token 数（用于 cache hit 比例计算，恒与 promptTokens 同值，预留便于 audit） */
   cacheHitPromptTokens: number;
   /** 最近一次 LLM 调用的 provider/model（用于解析 contextWindow） */
@@ -76,6 +105,7 @@ export const EMPTY_SESSION_DASHBOARD: SessionDashboardRecord = {
   cachedTokens: 0,
   totalCostUsd: 0,
   cacheHitRatio: null,
+  cacheHitRequests: [],
   cacheHitPromptTokens: 0,
   lastModel: null,
   // §C-rightpane-context-correct：最近一次 LLM 调用的 prompt 长度（区分于累计）
@@ -149,6 +179,8 @@ export type SessionDashboardAction =
         hitRatio: number | null;
         recordCount: number;
       } | null;
+      /** §Cache-diag / P1：逐次请求的缓存命中明细（可空 = 未拉取） */
+      cacheHitRequests?: SessionCacheHitRequestPoint[] | null;
       windowTokens: number | null;
     }
   | {
@@ -201,6 +233,8 @@ export function sessionDashboardReducer(
         totalCostUsd: action.aggregate.totalCostUsd,
         cacheHitPromptTokens: hitPrompt,
         cacheHitRatio: action.cacheHit !== null ? action.cacheHit.hitRatio : cur.cacheHitRatio,
+        // §Cache-diag / P1：逐次明细（未拉取时保留旧值，不清空）
+        cacheHitRequests: action.cacheHitRequests ?? cur.cacheHitRequests,
         lastModel: action.aggregate.lastModel ?? cur.lastModel,
         // §C-rightpane-context-correct：lastPromptTokens（最近一次而非累计）
         lastPromptTokens: action.aggregate.lastPromptTokens ?? cur.lastPromptTokens,

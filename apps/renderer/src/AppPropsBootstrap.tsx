@@ -926,9 +926,11 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
       }
       sessionDashboardDispatch({ type: 'load/start', sessionId: sessionId as never });
       try {
-        const [aggEnv, hitEnv, windowTokens] = await Promise.all([
+        const [aggEnv, hitEnv, reqsEnv, windowTokens] = await Promise.all([
           api.invoke('shanhai.usage.sessionAggregate', { sessionId }, cryptoRid()),
           api.invoke('shanhai.usage.sessionCacheHit', { sessionId }, cryptoRid()),
+          // §Cache-diag / P1：逐次请求明细（定位断链发生在哪一轮）
+          api.invoke('shanhai.usage.sessionCacheHitRequests', { sessionId }, cryptoRid()),
           // §C-rightpane-window-tokens：取最匹配的 chat 配置；不阻塞 hydrate（fallback 120_000 由 reducer/UI 兜底）
           (async () => {
             const lp = sessionDashboardStore.getState().bySession[sessionId]?.lastModel;
@@ -962,6 +964,23 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
               } | null;
             }
           | undefined;
+        // §Cache-diag / P1：逐次明细（拉失败不阻断 hydrate —— 降级为空数组）
+        const reqsResp = (reqsEnv as { ok: boolean; result?: unknown }).result as
+          | {
+              points: Array<{
+                seq: number;
+                at: string;
+                runId: string | null;
+                promptTokens: number;
+                cachedTokens: number;
+                cacheableTokens: number;
+                coverageRatio: number | null;
+                prevPromptTokens: number | null;
+                isChainBreak: boolean;
+                isColdStart: boolean;
+              }>;
+            }
+          | undefined;
         if (!aggResp?.aggregate) {
           sessionDashboardDispatch({
             type: 'error',
@@ -975,6 +994,7 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
           sessionId: sessionId as never,
           aggregate: aggResp.aggregate,
           cacheHit: hitResp?.hit ?? null,
+          cacheHitRequests: reqsResp?.points ?? null,
           windowTokens,
         });
       } catch (e) {
@@ -1228,6 +1248,8 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
           cachedTokens: sessionRecord?.cachedTokens ?? 0,
           // §C-rightpane-cacheHit：本会话级。没 record 时 null（UI 显示 —），不用旧 cachedRatio 兜底
           cacheHitRatio: sessionRecord?.cacheHitRatio ?? null,
+          // §Cache-diag / P1：逐次请求明细（右栏展示"每轮命中率"）
+          cacheHitRequests: sessionRecord?.cacheHitRequests ?? [],
           // §C-rightpane-context-correct：把最近一次 prompt 长度单独透出（语义清晰）
           lastPromptTokens: sessionRecord?.lastPromptTokens ?? null,
           // §C-rightpane-session-agg：status 决定右栏是否显示 loading 占位

@@ -496,3 +496,149 @@ describe('UsageRepository — cacheHitSeries (§19 M5-18 仪表盘 v2 / §14.2.2
     }
   });
 });
+
+// ─── 4. §Cache-diag / P1：逐次请求的缓存命中明细 ──────────────────────────
+//   用途：会话级 Σcached/Σprompt 看不出「哪一轮断链」，
+//   逐次明细能直接定位冷启动（第 1 次）与断链发生的位置。
+describe('UsageRepository — sessionCacheHitByRequest (§Cache-diag / P1 逐次明细)', () => {
+  function seedSession(ctx: { db: ReturnType<typeof openDb> }, id: string): void {
+    // usage_record.session_id 有 FK → 先建 session 行
+    ctx.db.exec(
+      `INSERT INTO session (id, workspace_root, project_key, profile_id, status, budget_json, totals_json, created_at, updated_at)
+       VALUES ('${id}', '/tmp', 'p', 'default', 'idle', '{}', '{}', '2026-10-01T00:00:00.000Z', '2026-10-01T00:00:00.000Z')`,
+    );
+  }
+
+  it('按时间升序返回每次请求的覆盖率 / 断链标记 + 冷启动标记', () => {
+    const ctx = setupSqliteRepo();
+    try {
+      const sid = 'sess_cache';
+      seedSession(ctx, sid);
+      ctx.repo.record({
+        sessionId: sid,
+        runId: 'run_1',
+        at: '2026-10-01T10:00:00.000Z' as IsoTimestamp,
+        providerId: 'openai',
+        modelId: 'gpt-4o',
+        role: 'executor',
+        promptTokens: 12_000,
+        completionTokens: 100,
+        cachedTokens: 0,
+        cacheableTokens: 2_000,
+        costUsd: 0,
+        status: 'ok',
+      });
+      ctx.repo.record({
+        sessionId: sid,
+        runId: 'run_2',
+        at: '2026-10-01T10:00:05.000Z' as IsoTimestamp,
+        providerId: 'openai',
+        modelId: 'gpt-4o',
+        role: 'executor',
+        promptTokens: 13_000,
+        completionTokens: 100,
+        cachedTokens: 2_000,
+        cacheableTokens: 2_000,
+        costUsd: 0,
+        status: 'ok',
+      });
+      const rows = ctx.repo.sessionCacheHitByRequest(sid);
+      expect(rows).toHaveLength(2);
+      // 第 1 次 = 冷启动（没有上一条 → 不构成断链）
+      expect(rows[0]?.seq).toBe(1);
+      expect(rows[0]?.isColdStart).toBe(true);
+      expect(rows[0]?.coverageRatio).toBe(0);
+      expect(rows[0]?.prevPromptTokens).toBeNull();
+      expect(rows[0]?.isChainBreak).toBe(false);
+      // 第 2 次：覆盖率 = cached/prompt；命中量 2000 < 上一条 prompt 12000 的 20% → 断链
+      expect(rows[1]?.seq).toBe(2);
+      expect(rows[1]?.isColdStart).toBe(false);
+      expect(rows[1]?.coverageRatio).toBeCloseTo(2_000 / 13_000, 6);
+      expect(rows[1]?.prevPromptTokens).toBe(12_000);
+      expect(rows[1]?.isChainBreak).toBe(true);
+    } finally {
+      ctx.cleanup();
+    }
+  });
+
+  it('命中量接近上一条 prompt → 不是断链', () => {
+    const ctx = setupSqliteRepo();
+    try {
+      const sid = 'sess_chain';
+      seedSession(ctx, sid);
+      ctx.repo.record({
+        sessionId: sid,
+        runId: 'run_1',
+        at: '2026-10-01T10:00:00.000Z' as IsoTimestamp,
+        providerId: 'openai',
+        modelId: 'gpt-4o',
+        role: 'executor',
+        promptTokens: 12_000,
+        completionTokens: 100,
+        cachedTokens: 0,
+        cacheableTokens: 2_000,
+        costUsd: 0,
+        status: 'ok',
+      });
+      ctx.repo.record({
+        sessionId: sid,
+        runId: 'run_2',
+        at: '2026-10-01T10:00:05.000Z' as IsoTimestamp,
+        providerId: 'openai',
+        modelId: 'gpt-4o',
+        role: 'executor',
+        promptTokens: 13_000,
+        completionTokens: 100,
+        cachedTokens: 12_000,
+        cacheableTokens: 2_000,
+        costUsd: 0,
+        status: 'ok',
+      });
+      const rows = ctx.repo.sessionCacheHitByRequest(sid);
+      expect(rows).toHaveLength(2);
+      // 命中 12000 ≥ 12000 × 20% → 链没断
+      expect(rows[1]?.prevPromptTokens).toBe(12_000);
+      expect(rows[1]?.isChainBreak).toBe(false);
+    } finally {
+      ctx.cleanup();
+    }
+  });
+
+  it('cacheable_tokens=0（未知）→ 仍能算覆盖率；首条不算断链', () => {
+    const ctx = setupSqliteRepo();
+    try {
+      const sid = 'sess_unknown';
+      seedSession(ctx, sid);
+      ctx.repo.record({
+        sessionId: sid,
+        runId: 'run_1',
+        at: '2026-10-01T10:00:00.000Z' as IsoTimestamp,
+        providerId: 'openai',
+        modelId: 'gpt-4o',
+        role: 'executor',
+        promptTokens: 100,
+        completionTokens: 10,
+        cachedTokens: 30,
+        costUsd: 0,
+        status: 'ok',
+      });
+      const rows = ctx.repo.sessionCacheHitByRequest(sid);
+      expect(rows).toHaveLength(1);
+      expect(rows[0]?.cacheableTokens).toBe(0);
+      expect(rows[0]?.prevPromptTokens).toBeNull();
+      expect(rows[0]?.isChainBreak).toBe(false);
+      expect(rows[0]?.coverageRatio).toBeCloseTo(0.3, 6);
+    } finally {
+      ctx.cleanup();
+    }
+  });
+
+  it('无记录 → 空数组（合法空态）', () => {
+    const ctx = setupSqliteRepo();
+    try {
+      expect(ctx.repo.sessionCacheHitByRequest('sess_none')).toEqual([]);
+    } finally {
+      ctx.cleanup();
+    }
+  });
+});

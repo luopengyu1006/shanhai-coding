@@ -12,6 +12,11 @@
 import type { IsoTimestamp, Usd } from '@shanhai/contracts';
 import { Repository } from './repository.ts';
 
+// §Cache-diag / P4：断链判定阈值。
+//   命中量 < 上一条请求 prompt 的 20% → 视为「断链」：
+//   请求前缀在**早期**就与已缓存内容分叉了（而不是「内容变多」造成的自然下降）。
+const CHAIN_BREAK_RATIO = 0.2;
+
 // ─── 1. 行结构 ─────────────────────────────────────
 export interface UsageRow extends Record<string, unknown> {
   id: number;
@@ -127,6 +132,38 @@ export interface SessionCacheHit {
   recordCount: number;
 }
 
+// §Cache-diag / P1：逐次 LLM 请求的缓存命中明细（会话级）。
+//   为什么要逐次而不是只给会话聚合：
+//     会话级 Σcached/Σprompt 把**结构上不可缓存**的部分（本轮 user 消息、dynamic 段、
+//     tool schema）也算进分母，且第一轮冷启动的 0 命中被摊进整个会话 ——
+//     数字天然偏低，且看不出"哪一轮断链"。逐次明细能一眼定位断点。
+export interface SessionCacheHitRequestRow {
+  /** 会话内第几次 LLM 请求（1-based，稳定序号 —— renderer 用它做 React key） */
+  seq: number;
+  at: IsoTimestamp;
+  runId: string | null;
+  promptTokens: number;
+  cachedTokens: number;
+  /** 本次请求"理论可进缓存前缀"的 token 数（稳定 system 段）；0 = 未知 */
+  cacheableTokens: number;
+  /** 缓存覆盖率 = cached / prompt（分母含结构性不可缓存部分；prompt=0 → null） */
+  coverageRatio: number | null;
+  /** 上一条请求的 prompt token（null = 本会话第 1 条）；断链判定的基准 */
+  prevPromptTokens: number | null;
+  /**
+   * 断链：命中量远小于上一条请求的 prompt（< 20%）→ 请求前缀在**早期**就与
+   *   已缓存内容分叉了（不是「内容变多」造成的自然下降）。
+   *
+   *   ⚠️ 不能用 cached / cacheable 判断「前缀命中」：provider 的缓存单元是
+   *   **整个请求**（tools + system + history + 当前消息），而 cacheable 只是
+   *   我们自设的「稳定 system 段」，两者不是同一个单元 → 比值可以 > 1（实测 485%），
+   *   那个口径没有意义（已删除 prefixHitRatio）。
+   */
+  isChainBreak: boolean;
+  /** 是否为该 session 的第 1 次请求（冷启动） */
+  isColdStart: boolean;
+}
+
 // §3.2 DI 句柄（让 kernel 不必依赖 Repository 子类，仅依赖接口）
 //
 // J-2.8 / ADR-0033 §2 L2.8：扩 addRecord 写入接口（kernel.ConsumeChatStream
@@ -143,6 +180,8 @@ export interface UsageRepositoryHandle {
   // §C-rightpane-session-agg：右栏「本会话」聚合（session 级 SQLite 真值）
   sessionAggregate(sessionId: string): SessionAggregate;
   sessionCacheHit(sessionId: string): SessionCacheHit | null;
+  // §Cache-diag / P1：逐次请求的缓存命中明细（定位断链发生在哪一轮）
+  sessionCacheHitByRequest(sessionId: string): SessionCacheHitRequestRow[];
   addRecord(input: UsageRecordInput): { changes: number; lastInsertRowid: number | bigint };
 }
 
@@ -159,6 +198,8 @@ export interface UsageRecordInput {
   promptTokens: number;
   completionTokens: number;
   cachedTokens?: number;
+  /** §Cache-diag / P1：本次请求可进缓存前缀的 token 数（稳定 system 段）；缺省 0 = 未知 */
+  cacheableTokens?: number;
   costUsd: number;
   latencyMs?: number | null;
   ttftMs?: number | null;
@@ -413,17 +454,57 @@ export class UsageRepository extends Repository implements UsageRepositoryHandle
     };
   }
 
+  // §Cache-diag / P1：逐次请求的缓存命中明细。
+  //   一行 usage_record = 一次 LLM 请求（见 kernel recordUsageChunk），
+  //   所以按 at 升序即是"会话内的请求顺序"，可直接看出冷启动 / 断链发生在第几次。
+  sessionCacheHitByRequest(sessionId: string): SessionCacheHitRequestRow[] {
+    const rows = this.all<{
+      at: string;
+      run_id: string | null;
+      prompt_tokens: number | null;
+      cached_tokens: number | null;
+      cacheable_tokens: number | null;
+    }>(
+      `SELECT at, run_id, prompt_tokens, cached_tokens, cacheable_tokens
+       FROM usage_record
+       WHERE session_id = $sid
+       ORDER BY at ASC, id ASC`,
+      { sid: sessionId },
+    );
+    return rows.map((r, idx) => {
+      const prompt = r.prompt_tokens ?? 0;
+      const cached = r.cached_tokens ?? 0;
+      const cacheable = r.cacheable_tokens ?? 0;
+      // 上一条请求的 prompt（断链判定的基准）。
+      const prevPrompt = idx === 0 ? null : (rows[idx - 1]?.prompt_tokens ?? 0);
+      const isChainBreak =
+        prevPrompt !== null && prevPrompt > 0 && cached < prevPrompt * CHAIN_BREAK_RATIO;
+      return {
+        seq: idx + 1,
+        at: r.at as IsoTimestamp,
+        runId: r.run_id,
+        promptTokens: prompt,
+        cachedTokens: cached,
+        cacheableTokens: cacheable,
+        coverageRatio: prompt > 0 ? cached / prompt : null,
+        prevPromptTokens: prevPrompt,
+        isChainBreak,
+        isColdStart: idx === 0,
+      };
+    });
+  }
+
   // J-2.8 / ADR-0033 §2 L2.8：实现 UsageRepositoryHandle.addRecord；
   //   alias of record(input) 保持向后兼容（外部 caller 走 UsageRepository.record）。
   addRecord(input: UsageRecordInput): { changes: number; lastInsertRowid: number | bigint } {
     return this.run(
       `INSERT INTO usage_record
          (session_id, run_id, at, provider_id, model_id, role, purpose,
-          prompt_tokens, completion_tokens, cached_tokens, cost_usd,
+          prompt_tokens, completion_tokens, cached_tokens, cacheable_tokens, cost_usd,
           latency_ms, ttft_ms, attempt, status, error_code)
        VALUES
          ($session_id, $run_id, $at, $provider_id, $model_id, $role, $purpose,
-          $prompt_tokens, $completion_tokens, $cached_tokens, $cost_usd,
+          $prompt_tokens, $completion_tokens, $cached_tokens, $cacheable_tokens, $cost_usd,
           $latency_ms, $ttft_ms, $attempt, $status, $error_code)`,
       {
         session_id: input.sessionId,
@@ -436,6 +517,7 @@ export class UsageRepository extends Repository implements UsageRepositoryHandle
         prompt_tokens: input.promptTokens,
         completion_tokens: input.completionTokens,
         cached_tokens: input.cachedTokens ?? 0,
+        cacheable_tokens: input.cacheableTokens ?? 0,
         cost_usd: input.costUsd,
         latency_ms: input.latencyMs ?? null,
         ttft_ms: input.ttftMs ?? null,

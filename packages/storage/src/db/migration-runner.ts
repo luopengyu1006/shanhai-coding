@@ -14,6 +14,7 @@ import { MIGRATION_012_MEMORY_ATTRIBUTION_SQL } from './migrations/012_memory_at
 import { MIGRATION_013_MEMORY_GOVERNANCE_SQL } from './migrations/013_memory_governance.ts';
 import { MIGRATION_014_MEMORY_ROLLBACK_LOCK_SQL } from './migrations/014_memory_rollback_lock.ts';
 import { MIGRATION_015_PENDING_INPUT_SQL } from './migrations/015_pending_input.ts';
+import { MIGRATION_016_USAGE_CACHEABLE_TOKENS_SQL } from './migrations/016_usage_cacheable_tokens.ts';
 
 export interface Migration {
   version: number;
@@ -107,6 +108,13 @@ export const MIGRATIONS: readonly Migration[] = [
     version: 15,
     description: 'pending_input',
     sql: MIGRATION_015_PENDING_INPUT_SQL,
+  },
+  // §Cache-diag / P1：usage_record 加 cacheable_tokens（可缓存前缀 token 数）
+  //   → 用于算「前缀命中率」= cached / cacheable，剔除结构性不可缓存部分的干扰
+  {
+    version: 16,
+    description: 'usage_cacheable_tokens',
+    sql: MIGRATION_016_USAGE_CACHEABLE_TOKENS_SQL,
   },
 ];
 

@@ -746,6 +746,8 @@ describe('Orchestrator multi-turn LLM-tool message log (J-2 / ADR-0033 L2.1 / L2
           lastPromptTokens: null,
         }),
         sessionCacheHit: () => null,
+        // §Cache-diag / P1：逐次请求明细（未用）
+        sessionCacheHitByRequest: () => [],
         addRecord: (input) => {
           recorded = {
             promptTokens: input.promptTokens,
@@ -841,6 +843,8 @@ describe('Orchestrator multi-turn LLM-tool message log (J-2 / ADR-0033 L2.1 / L2
           lastPromptTokens: null,
         }),
         sessionCacheHit: () => null,
+        // §Cache-diag / P1：逐次请求明细（未用）
+        sessionCacheHitByRequest: () => [],
         addRecord: () => ({ changes: 0, lastInsertRowid: 0 }) as never,
       },
       chat: (req) => p.chatStream(req),
@@ -1515,9 +1519,10 @@ describe('Orchestrator cacheControl (J-4 / ADR-0033 L2.7)', () => {
     expect(capturedNonNull.lastIsDynamic).toBe(true);
   });
 
-  // docs/PLAN-multi-session-parallel P9：cacheControl 透传 cacheKey 到 provider。
+  // §Cache-diag / P3：cacheControl 透传 cacheKey 到 provider。
   //   deps.chat 注入 capture wrapper 抓真实 req；不在 MockProvider 上 monkey-patch。
-  it('PLAN P9: cacheControl.cacheKey 含 workspaceRoot + sessionId + prefixHash', async () => {
+  //   P3 后：key **不再含 sessionId** —— 同 workspace + 同前缀 → 跨会话共享缓存桶。
+  it('P3: cacheControl.cacheKey 不含 sessionId（跨会话共享）+ workspace 隔离', async () => {
     const p = new MockProvider({
       scenario: {
         id: 's',
@@ -1564,6 +1569,8 @@ describe('Orchestrator cacheControl (J-4 / ADR-0033 L2.7)', () => {
     expect(ck).toBeTruthy();
     expect(ck).toMatch(/^shanhai:/);
     expect(ck!.length).toBeGreaterThan(10);
+    // OpenAI prompt_cache_key 上限 64 字符 —— 超长会被端拒
+    expect(ck!.length).toBeLessThanOrEqual(64);
     // 同 workspaceRoot 同 sessionId 重跑（同一进程内）应派生相同 key
     const o2 = buildO();
     const h2 = await o2.start({
@@ -1574,6 +1581,42 @@ describe('Orchestrator cacheControl (J-4 / ADR-0033 L2.7)', () => {
     });
     await h2.done;
     expect(captured[captured.length - 1]?.cacheKey).toBe(ck);
+    // §Cache-diag / P3：不同 sessionId → **相同 key**（跨会话共享稳定前缀缓存）
+    const otherSession = asSessionId('s_cache_other');
+    new SessionRepository(db).create({
+      id: otherSession,
+      workspaceRoot: '/home/user/proj',
+      projectKey: asProjectKeyId('p'),
+      profileId: asProviderId('default'),
+      budget: {
+        maxTokensPerRun: null,
+        maxCostUsdPerRun: null,
+        maxTokensPerSession: null,
+        maxCostUsdPerSession: null,
+        maxToolCallsPerRun: null,
+        maxWallClockMsPerRun: null,
+        onExceed: 'warn',
+      },
+    });
+    const o3 = buildO();
+    const h3 = await o3.start({
+      sessionId: otherSession,
+      trigger: 'user',
+      workspaceRoot: '/home/user/proj',
+      purpose: 'execute',
+    });
+    await h3.done;
+    expect(captured[captured.length - 1]?.cacheKey).toBe(ck);
+    // 不同 workspaceRoot → 不同 key（不跨项目串缓存）
+    const o4 = buildO();
+    const h4 = await o4.start({
+      sessionId,
+      trigger: 'user',
+      workspaceRoot: '/home/user/other',
+      purpose: 'execute',
+    });
+    await h4.done;
+    expect(captured[captured.length - 1]?.cacheKey).not.toBe(ck);
   });
 });
 
@@ -1668,6 +1711,8 @@ describe('Orchestrator §19 M5-19 cost cap (J-2.9 / L2.9)', () => {
           lastPromptTokens: null,
         }),
         sessionCacheHit: () => null,
+        // §Cache-diag / P1：逐次请求明细（未用）
+        sessionCacheHitByRequest: () => [],
         addRecord: () => ({ changes: 0, lastInsertRowid: 0 }),
       },
       costCap: {

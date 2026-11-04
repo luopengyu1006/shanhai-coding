@@ -169,6 +169,8 @@ const IPC_WHITELIST = Object.freeze([
   // § §C-rightpane-session-agg：右栏「本会话」聚合（session 级 SQLite 真值）
   'shanhai.usage.sessionAggregate',
   'shanhai.usage.sessionCacheHit',
+  'shanhai.usage.sessionCacheHitRequests',
+
   // § trace（M5-17 / ADR-0051）
   'shanhai.trace.query',
   'shanhai.trace.get',
