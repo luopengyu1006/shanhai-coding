@@ -15,14 +15,19 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import type {
+  CheckpointAskQuestionView,
   CheckpointFileAction,
   CheckpointPlanFile,
   CheckpointPlanView,
   CheckpointRollbackView,
+  HumanInputQuestion,
   IsoTimestamp,
+  LlmMessage,
   PermissionTier,
   RunId,
   SessionId,
+  ToolCallId,
+  TurnCheckpointKind,
   TurnCheckpointStatus,
   TurnCheckpointView,
 } from '@shanhai/contracts';
@@ -84,6 +89,36 @@ export interface FinalizeTurnInput {
   sessionId: SessionId;
   runId: RunId;
   workspaceRoot: string;
+}
+
+/**
+ * 方案 B：ask_user 挂起时落一条 kind='ask' 的回退点。
+ *   pre 快照 = **提问时刻**的工作区（已包含提问之前本轮的写入）。
+ */
+export interface RecordAskAnchorInput {
+  sessionId: SessionId;
+  runId: RunId;
+  workspaceRoot: string;
+  requestId: string;
+  /** kernel 内部追踪 id（tool.call.* 事件用的） */
+  toolCallId: ToolCallId;
+  /** LLM 给的 tool_call.id（resume 时 role:'tool' 必须用它） */
+  llmToolCallId: string;
+  questions: readonly HumanInputQuestion[];
+  /** 挂起时刻的 messageLog（末尾含 ask_user 占位 tool 结果） */
+  messageLog: readonly LlmMessage[];
+  /** 挂起时刻 events.lastSeq —— question.asked 不落库，只能此刻取 */
+  seqAtSuspend: number;
+}
+
+/** question_json 的形态：重建 resume payload 所需的一切 */
+export interface AskAnchorSnapshot {
+  requestId: string;
+  runId: RunId;
+  pendingToolCallId: string;
+  llmToolCallId: string;
+  questions: HumanInputQuestion[];
+  messageLog: LlmMessage[];
 }
 
 export interface TurnSnapshotBarrier {
@@ -233,7 +268,19 @@ export class TurnCheckpointService {
   /** run 未能启动 / 被拒绝时调用，避免留下永远 pending 的行 */
   abortTurn(sessionId: SessionId, reason: string): void {
     const active = this.active.get(sessionId);
-    if (!active) return;
+    if (!active) {
+      // §checkpoint-settle：同 finalizeTurn 的兜底 —— 内存里没有也要把行收掉。
+      const pending = this.repo.findLatestPending(sessionId);
+      if (!pending) return;
+      this.repo.updateFinalize(pending.id, {
+        postCommit: pending.pre_commit,
+        postTree: pending.pre_tree,
+        status: 'ready',
+        finalizedAt: this.isoNow(),
+        error: reason,
+      });
+      return;
+    }
     // start 失败发生在任何工具执行之前：文件状态未变，post = pre。
     // 无论是否捕获过 pre，都可以安全地做提示词回退。
     this.repo.updateFinalize(active.id, {
@@ -247,13 +294,117 @@ export class TurnCheckpointService {
   }
 
   /**
+   * §checkpoint-settle：收敛该会话所有残留 pending（排除仍在内存里活跃的那条）。
+   *   每次 run 结束后调用一次，作为「某条链路忘了收尾」的兜底。
+   *   幂等：没有残留行时返回 0。
+   */
+  settlePending(sessionId: SessionId): number {
+    const activeId = this.active.get(sessionId)?.id ?? '';
+    const settled = this.repo.settlePendingBySession(sessionId, activeId, this.isoNow());
+    if (settled > 0) {
+      this.logger(
+        `[turn-checkpoint] settled ${settled} orphan pending checkpoint(s) for ${sessionId}`,
+      );
+    }
+    return settled;
+  }
+
+  // ─── 1.5 方案 B：提问点锚点 ───────────────────────────────
+
+  /**
+   * ask_user 挂起时调用：把「提问那一刻」整体落成一个可回退点。
+   *   * 快照包含提问之前本轮已经写入的文件 → 回退到该点不会撤销它们；
+   *   * truncate_to_seq 取挂起时的 lastSeq（question.asked 不落 session_event）；
+   *   * question_json 存 messageLog 等，用于回退后重建 resume payload 重新发问。
+   *   * 失败只记日志并返回 null —— 不能因为「备份失败」阻塞用户看到问题卡片。
+   */
+  async recordAskAnchor(input: RecordAskAnchorInput): Promise<string | null> {
+    if (!input.workspaceRoot) {
+      this.logger('[turn-checkpoint] ask anchor skipped: empty workspaceRoot');
+      return null;
+    }
+    const id = this.idFactory();
+    try {
+      if (!(await this.git.isAvailable())) {
+        this.logger('[turn-checkpoint] ask anchor skipped: git unavailable');
+        return null;
+      }
+      const snap = await this.git.capture(input.workspaceRoot, {
+        message: `ask anchor ${id}`,
+        sessionId: input.sessionId,
+        checkpointId: id,
+        // 独立 index：不污染本轮 turn 的增量 index（否则 post 归属会被带偏）
+        indexKey: `${input.sessionId}-ask`,
+      });
+      const snapshot: AskAnchorSnapshot = {
+        requestId: input.requestId,
+        runId: input.runId,
+        pendingToolCallId: input.toolCallId,
+        llmToolCallId: input.llmToolCallId,
+        questions: [...input.questions],
+        messageLog: [...input.messageLog],
+      };
+      this.repo.createAskAnchor({
+        id,
+        sessionId: input.sessionId,
+        runId: input.runId,
+        projectKey: deriveProjectKeyId(input.workspaceRoot),
+        workspaceRoot: input.workspaceRoot,
+        preCommit: snap.commit,
+        preTree: snap.tree,
+        // file_count 语义是「本轮回退会影响多少文件」；提问点自身不改文件，
+        //   不能把工作区文件总数（snap.fileCount）当受影响数展示给用户。
+        fileCount: 0,
+        truncateToSeq: Math.max(0, input.seqAtSuspend),
+        inputPreview: makePreview(
+          `提问：${input.questions[0]?.question ?? input.questions[0]?.header ?? ''}`,
+        ),
+        questionJson: JSON.stringify(snapshot),
+        createdAt: this.isoNow(),
+      });
+      this.logger(`[turn-checkpoint] ask anchor ${id} captured (${snap.fileCount} files)`);
+      return id;
+    } catch (e) {
+      this.logger(`[turn-checkpoint] ask anchor failed: ${(e as Error).message}`);
+      return null;
+    }
+  }
+
+  /** 回退到提问点后，取回重建 resume payload 所需的快照（损坏 / 缺失 → null） */
+  loadAskAnchorPayload(sessionId: SessionId, checkpointId: string): AskAnchorSnapshot | null {
+    const cp = this.repo.getById(checkpointId);
+    if (!cp || cp.session_id !== sessionId || cp.kind !== 'ask') return null;
+    if (!cp.question_json) return null;
+    try {
+      return JSON.parse(cp.question_json) as AskAnchorSnapshot;
+    } catch {
+      this.logger(`[turn-checkpoint] corrupt question_json on ${checkpointId}`);
+      return null;
+    }
+  }
+
+  /**
    * run 结束（成功 / 失败 / 中断都会调用）：
    *   - 未发生写操作 → prompt-only 回退点；
    *   - 发生了写操作 → 增量 post 树（精确归属本轮改动）。
    */
   async finalizeTurn(input: FinalizeTurnInput): Promise<void> {
     const active = this.active.get(input.sessionId);
-    if (!active) return;
+    if (!active) {
+      // §checkpoint-settle：内存 active 丢失（跨实例 / 并发 / 进程重启）时，
+      //   按 session 收敛最新 pending 行 —— 否则该行永远停在「准备中」。
+      const pending = this.repo.findLatestPending(input.sessionId);
+      if (!pending) return;
+      this.repo.updateFinalize(pending.id, {
+        postCommit: pending.post_commit,
+        postTree: pending.post_tree,
+        status: pending.captured_at === null ? 'ready' : 'partial',
+        finalizedAt: this.isoNow(),
+        error: 'settled_without_active_state',
+      });
+      this.logger(`[turn-checkpoint] finalized orphan pending ${pending.id}`);
+      return;
+    }
     this.active.delete(input.sessionId);
     if (active.capturePromise) {
       try {
@@ -488,7 +639,7 @@ export class TurnCheckpointService {
     }
     let analysis: { files: CheckpointPlanFile[]; conflicts: string[]; degraded: boolean };
     try {
-      analysis = await this.analyzeFiles(cp);
+      analysis = cp.kind === 'ask' ? await this.analyzeAskAnchor(cp) : await this.analyzeFiles(cp);
     } catch (e) {
       return {
         checkpointId,
@@ -546,11 +697,14 @@ export class TurnCheckpointService {
         );
       }
       const promptText = this.readPromptText(cp);
+      const isAsk = cp.kind === 'ask';
       let analysis: { files: CheckpointPlanFile[]; conflicts: string[]; degraded: boolean };
       try {
-        analysis = cp.pre_commit
-          ? await this.analyzeFiles(cp)
-          : { files: [], conflicts: [], degraded: false };
+        analysis = !cp.pre_commit
+          ? { files: [], conflicts: [], degraded: false }
+          : isAsk
+            ? await this.analyzeAskAnchor(cp)
+            : await this.analyzeFiles(cp);
       } catch (e) {
         throw new CheckpointError(
           'E_CHECKPOINT_PLAN_FAILED',
@@ -647,7 +801,28 @@ export class TurnCheckpointService {
       }
 
       // 4) 标记回退点状态
-      this.repo.markRolledBack(cp.session_id, cp.id, cp.created_at);
+      //   * 普通轮次：目标点标 rolled_back（已用掉），之后的全部 superseded；
+      //   * 提问点：目标行保持 ready —— 回退后要重新发问，用户可能再次回到同一点。
+      let question: CheckpointAskQuestionView | undefined;
+      if (isAsk) {
+        this.repo.supersedeAfter(cp.session_id, cp.created_at, cp.id);
+        const snapshot = this.loadAskAnchorPayload(cp.session_id, cp.id);
+        if (snapshot) {
+          question = {
+            // requestId 在 reopenQuestion 时重新生成；这里只是占位空串
+            requestId: '',
+            runId: snapshot.runId,
+            questions: snapshot.questions.map((q) => ({
+              question: q.question,
+              header: q.header,
+              options: q.options.map((o) => ({ label: o.label, description: o.description })),
+              multiSelect: q.multiSelect,
+            })),
+          };
+        }
+      } else {
+        this.repo.markRolledBack(cp.session_id, cp.id, cp.created_at);
+      }
       this.removeJournal(cp.project_key);
 
       return {
@@ -658,6 +833,8 @@ export class TurnCheckpointService {
         conflicts: applied.conflicts,
         historyLastSeq: lastSeq,
         promptText,
+        kind: cp.kind === 'ask' ? 'ask' : 'turn',
+        ...(question ? { question } : {}),
       };
     });
   }
@@ -678,6 +855,31 @@ export class TurnCheckpointService {
   }
 
   // ─── 4. 文件分析（归属 + 三方合并） ───────────────────────
+
+  /**
+   * 方案 B：提问点回退的差异分析。
+   *   pre_tree 是「提问那一刻」的完整工作区快照 —— 提问之前本轮的写入已经包含
+   *   在里面，所以 pre_tree → 当前工作区 的全量差异**恰好**就是提问之后发生的
+   *   改动（包括重新作答那一轮的写入）。这些改动都应当撤销，按 diff 给出的
+   *   revert 动作直接还原即可，不需要三方合并（不会有「谁的改动」歧义）。
+   */
+  private async analyzeAskAnchor(cp: TurnCheckpoint): Promise<{
+    files: CheckpointPlanFile[];
+    conflicts: string[];
+    degraded: boolean;
+  }> {
+    if (!cp.pre_tree) return { files: [], conflicts: [], degraded: false };
+    const ws = cp.workspace_root;
+    const current = await this.git.writeWorkingTree(ws, 'verify');
+    const diffs = await this.git.diffTrees(cp.pre_tree, current.tree, ws);
+    const files: CheckpointPlanFile[] = diffs.map((d) => ({
+      path: d.path,
+      // diffTrees 只会产出 added→'delete' / deleted|modified→'restore'，都是 revert 语义
+      action: d.action as CheckpointFileAction,
+    }));
+    files.sort((a, b) => a.path.localeCompare(b.path));
+    return { files, conflicts: [], degraded: false };
+  }
 
   /**
    * 三方合并基线：目标点及之后「最近一次完整轮」的 post 快照。
@@ -936,6 +1138,7 @@ export class TurnCheckpointService {
 
   private toView(cp: TurnCheckpoint): TurnCheckpointView {
     const status = cp.status as TurnCheckpointStatus;
+    const kind: TurnCheckpointKind = cp.kind === 'ask' ? 'ask' : 'turn';
     return {
       id: cp.id,
       sessionId: cp.session_id,
@@ -944,6 +1147,7 @@ export class TurnCheckpointService {
       capturedAt: (cp.captured_at ?? null) as IsoTimestamp | null,
       preview: cp.input_preview,
       status,
+      kind,
       fileCount: cp.file_count,
       hasFileSnapshot: cp.pre_commit !== null,
       hasPromptRollback: cp.truncate_to_seq >= 0,
@@ -1032,7 +1236,12 @@ export class TurnCheckpointService {
           const cp = this.repo.getById(j.checkpointId);
           if (cp && cp.truncate_to_seq >= 0) {
             this.truncateHistory(cp);
-            this.repo.markRolledBack(cp.session_id, cp.id, cp.created_at);
+            // 提问点回退同样保持 ready（与 rollback 的成功路径一致）
+            if (cp.kind === 'ask') {
+              this.repo.supersedeAfter(cp.session_id, cp.created_at, cp.id);
+            } else {
+              this.repo.markRolledBack(cp.session_id, cp.id, cp.created_at);
+            }
           }
           this.removeJournal(j.projectKey);
         }

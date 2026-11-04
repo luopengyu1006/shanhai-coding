@@ -51,6 +51,8 @@ interface Row {
   created_at: string;
   captured_at: string | null;
   finalized_at: string | null;
+  kind: string;
+  question_json: string | null;
   sessionId: SessionId;
   runId: string | null;
 }
@@ -69,6 +71,23 @@ function fakeRepo(): {
     inputPreview: string;
     createdAt: string;
   }): Row;
+  createAskAnchor(input: {
+    id: string;
+    sessionId: SessionId;
+    runId: string | null;
+    projectKey: string;
+    workspaceRoot: string;
+    preCommit: string;
+    preTree: string;
+    fileCount: number;
+    truncateToSeq: number;
+    inputPreview: string;
+    questionJson: string;
+    createdAt: string;
+  }): Row;
+  supersedeAfter(sid: SessionId, at: string, exceptId: string): number;
+  findLatestPending(sid: SessionId): Row | null;
+  settlePendingBySession(sid: SessionId, excludeId: string, at: string): number;
   getById(id: string): Row | null;
   listBySession(sid: SessionId, opts?: { includeInactive?: boolean; limit?: number }): Row[];
   latestWithFiles(sid: SessionId): Row | null;
@@ -118,11 +137,70 @@ function fakeRepo(): {
         created_at: input.createdAt,
         captured_at: null,
         finalized_at: null,
+        kind: 'turn',
+        question_json: null,
         sessionId: input.sessionId,
         runId: input.runId,
       };
       rows.set(row.id, row);
       return row;
+    },
+    createAskAnchor(input) {
+      const row: Row = {
+        id: input.id,
+        session_id: input.sessionId,
+        run_id: input.runId,
+        project_key: input.projectKey,
+        workspace_root: input.workspaceRoot,
+        pre_commit: input.preCommit,
+        pre_tree: input.preTree,
+        post_commit: input.preCommit,
+        post_tree: input.preTree,
+        prompt_anchor_seq: -1,
+        truncate_to_seq: input.truncateToSeq,
+        prompt_message_id: null,
+        input_preview: input.inputPreview,
+        status: 'ready',
+        file_count: input.fileCount,
+        error: null,
+        created_at: input.createdAt,
+        captured_at: input.createdAt,
+        finalized_at: input.createdAt,
+        kind: 'ask',
+        question_json: input.questionJson,
+        sessionId: input.sessionId,
+        runId: input.runId,
+      };
+      rows.set(row.id, row);
+      return row;
+    },
+    supersedeAfter(sid, at, exceptId) {
+      let n = 0;
+      for (const r of bySession(sid)) {
+        if (r.id === exceptId || r.created_at <= at) continue;
+        if (r.status === 'superseded' || r.status === 'rolled_back') continue;
+        r.status = 'superseded';
+        n += 1;
+      }
+      return n;
+    },
+    findLatestPending(sid) {
+      return (
+        bySession(sid)
+          .filter((r) => r.status === 'pending' && r.kind === 'turn')
+          .slice(-1)[0] ?? null
+      );
+    },
+    settlePendingBySession(sid, excludeId, at) {
+      let n = 0;
+      for (const r of bySession(sid)) {
+        if (r.status !== 'pending' || r.kind !== 'turn' || r.id === excludeId) continue;
+        r.status = r.pre_commit === null ? 'ready' : 'partial';
+        r.error = 'app_interrupted_before_finalize';
+        r.finalized_at = at;
+        n += 1;
+      }
+      return n;
     },
     getById(id) {
       return rows.get(id) ?? null;
@@ -637,6 +715,93 @@ describe('TurnCheckpointService', () => {
     expect(plan.canRollback).toBe(true);
     expect(plan.files).toEqual([]);
     expect(plan.discardedMessages).toBe(1);
+  });
+
+  it('方案 B：回退到提问点 → 保留提问前的写入、撤销之后的写入、锚点仍可再次回退', async () => {
+    const ws = temp('sh-turn-ws-');
+    const dataDir = temp('sh-turn-data-');
+    write(ws, 'before.txt', 'v0');
+    write(ws, 'after.txt', 'a0');
+    const events = fakeEvents();
+    const sid = asSessionId('s_ask');
+    const { service, repo } = makeService({ dataDir, events });
+
+    // 1) 普通轮次：用户输入 → 提问前写入 before.txt
+    const seqBefore = events.append(sid, { type: 'session.created', at: ts() });
+    const seqUser = appendUser(events, sid, '先改 before.txt，然后问我');
+    const cpTurn = service.beginTurn({
+      sessionId: sid,
+      workspaceRoot: ws,
+      promptAnchorSeq: seqUser,
+      truncateToSeq: seqBefore,
+      inputText: '先改 before.txt，然后问我',
+    });
+    await service.barrier.beforeWrite({
+      sessionId: sid,
+      runId: 'r1' as never,
+      workspaceRoot: ws,
+      toolName: 'write_file',
+      permission: 'write',
+      args: { path: join(ws, 'before.txt') },
+    });
+    write(ws, 'before.txt', 'v1');
+    await service.finalizeTurn({ sessionId: sid, runId: 'r1' as never, workspaceRoot: ws });
+
+    // 2) ask_user 挂起 → 落提问点锚点（此刻 before.txt=v1 已在快照内）
+    const seqAtSuspend = events.lastSeq(sid);
+    const askId = await service.recordAskAnchor({
+      sessionId: sid,
+      runId: 'r1' as never,
+      workspaceRoot: ws,
+      requestId: 'h1',
+      toolCallId: 't1' as never,
+      llmToolCallId: 'call_1',
+      questions: [
+        {
+          question: '选哪个方案？',
+          header: '方案',
+          options: [{ label: 'A', description: '方案 A' }],
+          multiSelect: false,
+        },
+      ],
+      messageLog: [
+        { role: 'assistant', content: '需要确认一下' },
+        { role: 'tool', toolCallId: 'call_1' as never, content: '{"suspended":true}' },
+      ] as never,
+      seqAtSuspend,
+    });
+    expect(askId).toBeTruthy();
+
+    // 3) 用户作答后继续跑：又改了 before.txt 并新写 after.txt
+    events.append(sid, { type: 'message.appended', message: { role: 'user' } } as never);
+    write(ws, 'before.txt', 'v2');
+    write(ws, 'after.txt', 'a1');
+
+    const plan = await service.plan(sid, askId as string);
+    expect(plan.files.map((f) => `${f.path}:${f.action}`)).toEqual([
+      'after.txt:restore',
+      'before.txt:restore',
+    ]);
+
+    const result = await service.rollback({
+      sessionId: sid,
+      checkpointId: askId as string,
+      confirm: true,
+    });
+    expect(result.kind).toBe('ask');
+    expect(result.question?.questions[0]?.question).toBe('选哪个方案？');
+    // 提问前的写入保留（v1），提问后的写入被撤销
+    expect(read(ws, 'before.txt')).toBe('v1');
+    expect(read(ws, 'after.txt')).toBe('a0');
+    // 锚点保持 ready（可再次点同一回退点重新选答案），普通轮次行不受影响
+    expect(repo.getById(askId as string)?.status).toBe('ready');
+    expect(repo.getById(cpTurn)?.status).toBe('ready');
+    // 事件流截断到提问时刻（+ rollback.performed）
+    expect(events.lastSeq(sid)).toBe(seqAtSuspend + 1);
+    // resume payload 完整 → 可再次作答
+    const payload = service.loadAskAnchorPayload(sid, askId as string);
+    expect(payload?.llmToolCallId).toBe('call_1');
+    expect(payload?.messageLog).toHaveLength(2);
   });
 });
 

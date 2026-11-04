@@ -30,6 +30,10 @@ export interface TurnCheckpointRow {
   created_at: string;
   captured_at: string | null;
   finalized_at: string | null;
+  /** 'turn' = 一次用户输入；'ask' = ask_user 提问点（方案 B） */
+  kind: string;
+  /** kind='ask' 时重建 resume payload 所需的 JSON 快照 */
+  question_json: string | null;
 }
 
 /**
@@ -53,6 +57,28 @@ export interface CreateTurnCheckpointInput {
   truncateToSeq: number;
   promptMessageId: string | null;
   inputPreview: string;
+  createdAt: IsoTimestamp;
+}
+
+/**
+ * 方案 B：提问点锚点 —— 一次性插入完整行（status 直接 ready）。
+ *   * 不做「先 create pending、再 updateCapture、再 updateFinalize」三步，
+ *     避免进程中途崩溃留下一条既没有文件快照、又会被 pending 收敛逻辑
+ *     误判成 ready 的残缺行；
+ *   * post_commit/post_tree 与 pre 相同（提问点自身不产生改动）。
+ */
+export interface CreateAskAnchorInput {
+  id: string;
+  sessionId: SessionId;
+  runId: RunId | null;
+  projectKey: string;
+  workspaceRoot: string;
+  preCommit: string;
+  preTree: string;
+  fileCount: number;
+  truncateToSeq: number;
+  inputPreview: string;
+  questionJson: string;
   createdAt: IsoTimestamp;
 }
 
@@ -95,6 +121,42 @@ export class TurnCheckpointRepository extends Repository {
         $prompt_message_id: input.promptMessageId,
         $input_preview: input.inputPreview,
         $created_at: input.createdAt,
+      },
+    );
+    const created = this.getById(input.id);
+    if (!created) throw new Error(`turn_checkpoint not found after insert: ${input.id}`);
+    return created;
+  }
+
+  /** 方案 B：插入提问点锚点（status 直接 ready，pre/post 同快照）。 */
+  createAskAnchor(input: CreateAskAnchorInput): TurnCheckpoint {
+    this.run(
+      `INSERT INTO turn_checkpoint (
+        id, session_id, run_id, project_key, workspace_root,
+        pre_commit, pre_tree, post_commit, post_tree,
+        prompt_anchor_seq, truncate_to_seq, prompt_message_id,
+        input_preview, status, file_count, error,
+        created_at, captured_at, finalized_at, kind, question_json
+      ) VALUES (
+        $id, $session_id, $run_id, $project_key, $workspace_root,
+        $pre_commit, $pre_tree, $pre_commit, $pre_tree,
+        -1, $truncate_to_seq, NULL,
+        $input_preview, 'ready', $file_count, NULL,
+        $created_at, $created_at, $created_at, 'ask', $question_json
+      )`,
+      {
+        $id: input.id,
+        $session_id: input.sessionId,
+        $run_id: input.runId,
+        $project_key: input.projectKey,
+        $workspace_root: input.workspaceRoot,
+        $pre_commit: input.preCommit,
+        $pre_tree: input.preTree,
+        $truncate_to_seq: input.truncateToSeq,
+        $input_preview: input.inputPreview,
+        $file_count: input.fileCount,
+        $created_at: input.createdAt,
+        $question_json: input.questionJson,
       },
     );
     const created = this.getById(input.id);
@@ -237,6 +299,20 @@ export class TurnCheckpointRepository extends Repository {
   }
 
   /**
+   * 方案 B：回退到提问点后，只把目标之后的回退点标 superseded，
+   *   **目标行保持 ready** —— 用户可能在重新作答后又想回到同一个提问点。
+   */
+  supersedeAfter(sessionId: SessionId, createdAt: string, exceptId: string): number {
+    return this.run(
+      `UPDATE turn_checkpoint
+       SET status = 'superseded'
+       WHERE session_id = $sid AND created_at > $at AND id <> $except
+         AND status NOT IN ('superseded','rolled_back')`,
+      { $sid: sessionId, $at: createdAt, $except: exceptId },
+    ).changes;
+  }
+
+  /**
    * 进程重启时收敛残留的 pending 行（启动时调用）。
    *   - 有 pre 无 post → partial（文件快照不完整，提示词仍可回退）
    *   - 无 pre → ready（本轮没有写过文件，仅提示词回退）
@@ -248,8 +324,39 @@ export class TurnCheckpointRepository extends Repository {
        SET status = CASE WHEN pre_commit IS NULL THEN 'ready' ELSE 'partial' END,
            error = 'app_interrupted_before_finalize',
            finalized_at = $at
-       WHERE status = 'pending'`,
+       WHERE status = 'pending' AND kind = 'turn'`,
       { $at: at },
+    ).changes;
+  }
+
+  /**
+   * §checkpoint-settle：取该会话最新的 pending 行。
+   *   finalizeTurn 在内存 active 丢失（跨实例 / 并发 / 进程重启）时用它兜底，
+   *   避免回退点永久停在「准备中」。
+   */
+  findLatestPending(sessionId: SessionId): TurnCheckpoint | null {
+    const row = this.get<TurnCheckpointRow>(
+      `SELECT * FROM turn_checkpoint
+       WHERE session_id = $sid AND status = 'pending' AND kind = 'turn'
+       ORDER BY created_at DESC LIMIT 1`,
+      { $sid: sessionId },
+    );
+    return row ? rowToCheckpoint(row) : null;
+  }
+
+  /**
+   * §checkpoint-settle：收敛该会话所有残留 pending（排除仍活跃的那条）。
+   *   与 markStalePendingAsInterrupted 同一收敛规则，但只作用于单个会话，
+   *   可在每次 run 结束后调用（幂等、开销极小）。
+   */
+  settlePendingBySession(sessionId: SessionId, excludeId: string, at: IsoTimestamp): number {
+    return this.run(
+      `UPDATE turn_checkpoint
+       SET status = CASE WHEN pre_commit IS NULL THEN 'ready' ELSE 'partial' END,
+           error = 'app_interrupted_before_finalize',
+           finalized_at = $at
+       WHERE session_id = $sid AND status = 'pending' AND kind = 'turn' AND id <> $exclude`,
+      { $sid: sessionId, $exclude: excludeId, $at: at },
     ).changes;
   }
 

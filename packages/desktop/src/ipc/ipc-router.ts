@@ -1278,8 +1278,44 @@ export class IpcRouter {
   ): void {
     this.recoverUndeliveredSteers(sessionId, runId);
     this.steerPending.delete(sessionId);
-    if (opts.drain) void this.drainNextPending(sessionId);
-    else this.releaseQueueWatcherIfIdle(sessionId);
+    // §checkpoint-settle：回退点收尾统一收敛到这里（send / resume / 中断都会经过）。
+    //   必须先 finalize 再 drain —— drain 会 beginTurn 开新一轮并覆盖内存 active。
+    void (async () => {
+      await this.settleCheckpoint(sessionId, runId);
+      try {
+        if (opts.drain) await this.drainNextPending(sessionId);
+        else this.releaseQueueWatcherIfIdle(sessionId);
+      } catch (e) {
+        // eslint-disable-next-line no-console
+        console.warn('[ipc] drainNextPending failed:', e);
+      }
+    })();
+  }
+
+  /**
+   * §checkpoint-settle：结束本轮回退点，并收敛该会话所有残留 pending。
+   *   - finalizeTurn：正常落 ready / partial（内存 active 丢失时内部按 session 兜底）
+   *   - settlePending：把任何漏掉收尾的行一并收敛，避免 UI 永久显示「准备中」
+   */
+  private async settleCheckpoint(sessionId: SessionId, runId: RunId): Promise<void> {
+    const svc = this.runtime.turnCheckpoints;
+    if (!svc) return;
+    try {
+      await svc.finalizeTurn({
+        sessionId,
+        runId,
+        workspaceRoot: this.getActiveWorkspace?.() ?? '',
+      });
+    } catch (err) {
+      // eslint-disable-next-line no-console
+      console.warn('[ipc] turnCheckpoint.finalizeTurn failed:', err);
+    }
+    try {
+      (svc as unknown as { settlePending?: (sid: SessionId) => number }).settlePending?.(sessionId);
+    } catch (err) {
+      // eslint-disable-next-line no-console
+      console.warn('[ipc] turnCheckpoint.settlePending failed:', err);
+    }
   }
 
   /** 队列清空后释放监听，避免长期持有。 */
@@ -1541,19 +1577,8 @@ export class IpcRouter {
           } catch {
             /* swallow */
           }
-          // run 收尾：结束本轮回退点（未写入 → prompt-only；写入 → 增量 post 树）
-          //   * 无论 done resolve / reject 都要执行，避免留下永远 pending 的行
-          //   * 老版本 runtime / 单测 stub 可能没有 turnCheckpoints → 直接跳过
-          try {
-            await this.runtime.turnCheckpoints.finalizeTurn({
-              sessionId,
-              runId: out.runId,
-              workspaceRoot: workspaceRoot ?? '',
-            });
-          } catch (err) {
-            // eslint-disable-next-line no-console
-            console.warn('[ipc] turnCheckpoint.finalizeTurn failed:', err);
-          }
+          // §checkpoint-settle：回退点收尾已统一移到 handleRunSettled（send / resume /
+          //   中断共用同一出口），这里不再单独调用 finalizeTurn，避免两套收尾逻辑漂移。
           // P1/P2：本轮结束后回收插话 + 自动派发队列里的下一条。
           //   awaiting_user（ask_user 挂起）时不消费 —— 用户应先回答问题卡。
           this.handleRunSettled(sessionId, out.runId, {
@@ -2699,6 +2724,8 @@ export class IpcRouter {
       confirm: boolean;
       force?: boolean;
     }): Promise<import('@shanhai/contracts').CheckpointRollbackView>;
+    /** 方案 B：取提问点锚点里保存的 resume payload（messageLog 等，不回传 renderer） */
+    loadAskAnchorPayload?(sessionId: SessionId, checkpointId: string): AskAnchorPayloadLike | null;
     purgeSession(sessionId: SessionId): Promise<void>;
   } | null {
     const svc = (
@@ -2808,9 +2835,67 @@ export class IpcRouter {
         confirm: true,
         ...(p.force === true ? { force: true } : {}),
       });
+      // 方案 B：回退到提问点 —— 不启动 run，而是重新注册挂起请求并再弹一次问题卡片。
+      //   用户重新作答后由 question.answer → resumeHuman 正常续跑。
+      if (result.kind === 'ask') {
+        const requestId = await this.reopenAskQuestion(p.sessionId as SessionId, p.checkpointId);
+        if (requestId && result.question) {
+          result.question = { ...result.question, requestId };
+        } else {
+          // 重新发问失败：不留一张 requestId 为空的死卡（用户可再次点击该回退点重试）
+          delete result.question;
+        }
+      }
       return { ok: true, result };
     } catch (e) {
       return { ok: false, error: checkpointErrorOf(e) };
+    }
+  }
+
+  /**
+   * 方案 B：把提问点锚点里保存的 messageLog 等交给 orchestrator 重新挂起、重新发问。
+   *   返回新的 requestId；失败（锚点缺失 / bridge 未装配 / 会话仍在跑）返回 null。
+   */
+  private async reopenAskQuestion(
+    sessionId: SessionId,
+    checkpointId: string,
+  ): Promise<string | null> {
+    const payload =
+      this.checkpointService()?.loadAskAnchorPayload?.(sessionId, checkpointId) ?? null;
+    if (!payload) {
+      // eslint-disable-next-line no-console
+      console.warn('[ipc] checkpoint.rollback: ask anchor payload missing, skip reopen');
+      return null;
+    }
+    const orchestrator = (
+      this.runtime as unknown as {
+        orchestrator?: {
+          reopenQuestion?: (input: {
+            sessionId: SessionId;
+            runId: RunId;
+            toolCallId: string;
+            llmToolCallId: string;
+            questions: import('@shanhai/contracts').HumanInputQuestion[];
+            messageLog: import('@shanhai/contracts').LlmMessage[];
+          }) => Promise<{ requestId: string } | null>;
+        };
+      }
+    ).orchestrator;
+    if (!orchestrator || typeof orchestrator.reopenQuestion !== 'function') return null;
+    try {
+      const r = await orchestrator.reopenQuestion({
+        sessionId,
+        runId: payload.runId,
+        toolCallId: payload.pendingToolCallId,
+        llmToolCallId: payload.llmToolCallId,
+        questions: payload.questions,
+        messageLog: payload.messageLog,
+      });
+      return r?.requestId ?? null;
+    } catch (e) {
+      // eslint-disable-next-line no-console
+      console.warn('[ipc] checkpoint.rollback: reopenQuestion failed:', e);
+      return null;
     }
   }
 
@@ -4059,6 +4144,16 @@ function makeError(
   retryable: boolean;
 } {
   return { code, userMessage, retryable };
+}
+
+/** 方案 B：提问点锚点的内部 payload（只用于重建 resume，不回传 renderer） */
+interface AskAnchorPayloadLike {
+  requestId: string;
+  runId: RunId;
+  pendingToolCallId: string;
+  llmToolCallId: string;
+  questions: import('@shanhai/contracts').HumanInputQuestion[];
+  messageLog: import('@shanhai/contracts').LlmMessage[];
 }
 
 /** CheckpointError（kernel）→ IPC 错误形态；保留 details（冲突文件清单 / 校验失败清单） */

@@ -322,6 +322,24 @@ export interface OrchestratorDeps {
     at?: import('@shanhai/contracts').IsoTimestamp;
   }) => number | void;
   /**
+   * 方案 B：ask_user 挂起时回调（runtime 接线到 TurnCheckpointService.recordAskAnchor）。
+   *   * 在 emit question.asked **之前** await —— 保证用户看到卡片时回退点已可用；
+   *   * 捕获「提问那一刻」的文件树 + messageLog，回退后可重新发问；
+   *   * 失败不阻塞挂起（§0.1 hard rule 10）；未注入时跳过（旧行为）。
+   */
+  onAskUserSuspended?: (input: {
+    sessionId: SessionId;
+    runId: RunId;
+    workspaceRoot: string;
+    requestId: HumanInputRequestId;
+    toolCallId: ToolCallId;
+    llmToolCallId: string;
+    questions: readonly import('@shanhai/contracts').HumanInputQuestion[];
+    messageLog: readonly LlmMessage[];
+    /** 挂起时刻 events.lastSeq（question.asked 不落库，只能此刻取） */
+    seqAtSuspend: number;
+  }) => Promise<void> | void;
+  /**
    * P2 steer：插话消息真正注入 run 时，把它作为一条正式 user message 落 EventStore，
    *   保证重启 / 切会话后的历史回放也能看到。不注入时只进 prompt transcript。
    */
@@ -1600,6 +1618,28 @@ export class Orchestrator {
     this.finalizeRun(runCtx, 'awaiting_user', awaitingUsage);
     // eslint-disable-next-line no-console
     console.log(`[shanhai:human-input] emit run.completed status=awaiting_user runId=${runId}`);
+    // 方案 B：先把「提问那一刻」落成回退点（文件树 + messageLog + 事件 seq），
+    //   再弹卡片 —— 用户看到问题时回退点已经可用，回退后能重新选答案。
+    //   * 捕获包含提问之前本轮已写入的文件（回退到该点不会撤销它们）；
+    //   * 失败只记日志，绝不阻塞挂起（§0.1 hard rule 10）。
+    if (this.deps.onAskUserSuspended) {
+      try {
+        await this.deps.onAskUserSuspended({
+          sessionId,
+          runId,
+          workspaceRoot: this.getWorkspaceRoot(input),
+          requestId: pending.requestId,
+          toolCallId: pending.toolCallId,
+          llmToolCallId: pending.llmToolCallId,
+          questions: pending.questions,
+          messageLog: runCtx.messageLog,
+          seqAtSuspend: this.deps.eventStore.lastSeq(sessionId),
+        });
+      } catch (e) {
+        // eslint-disable-next-line no-console
+        console.warn(`[shanhai:human-input] ask anchor failed: ${(e as Error).message}`);
+      }
+    }
     // §human-input：发 question.asked 事件给 UI 渲染问题卡片。
     //   contracts AgentEvent 已有此类型（[types/agent-event.ts:64]）但 kernel 此前没用；
     //   这里补上 emit，renderer 收到后弹 AskUserDialog。
@@ -1619,6 +1659,81 @@ export class Orchestrator {
     console.log(
       `[shanhai:human-input] emit question.asked requestId=${pending.requestId} count=${pending.questions.length}`,
     );
+  }
+
+  // 方案 B：回退到提问点后重新发问。
+  //   * 旧的 requestId 在用户作答时已被 bridge 清理，必须重新 request() 注册；
+  //   * 把回退时保存的 messageLog / llmToolCallId 写回 SQLite row —— resumeHuman
+  //     以 row 为真相源，缺失会抛 "no resume payload"；
+  //   * 重新写入 per-runId 挂起记录（resumeHuman 取 questions 渲染「我选了…」卡片）；
+  //   * 重新 emit question.asked，renderer 据此再次弹出问题卡片。
+  //   返回新的 requestId；bridge 未注入 / 会话仍在运行时返回 null（不弹卡）。
+  async reopenQuestion(input: {
+    sessionId: SessionId;
+    runId: RunId;
+    toolCallId: ToolCallId;
+    llmToolCallId: string;
+    questions: readonly import('@shanhai/contracts').HumanInputQuestion[];
+    messageLog: readonly LlmMessage[];
+  }): Promise<{ requestId: HumanInputRequestId } | null> {
+    if (!this.deps.humanInput) return null;
+    if (this.activeRunBySession.has(input.sessionId)) return null;
+    const req = this.deps.humanInput.request({
+      sessionId: input.sessionId,
+      runId: input.runId,
+      toolCallId: input.toolCallId,
+      questions: input.questions,
+    });
+    const sqliteBridge = this.deps.humanInput as unknown as {
+      updateMessageLogForRequest?: (id: HumanInputRequestId, ml: readonly unknown[]) => unknown;
+      updateLlmToolCallIdForRequest?: (id: HumanInputRequestId, llm: string) => unknown;
+    };
+    try {
+      if (typeof sqliteBridge.updateMessageLogForRequest === 'function') {
+        sqliteBridge.updateMessageLogForRequest(req.requestId, input.messageLog);
+        sqliteBridge.updateLlmToolCallIdForRequest?.(req.requestId, input.llmToolCallId);
+      } else if (this.deps.humanInputResumeStore) {
+        // InMemory bridge（tests / 最小启动）：payload 走 resume store，
+        //   resumeHuman 的 findByRequestId 才拿得到。
+        await this.deps.humanInputResumeStore.save({
+          sessionId: input.sessionId,
+          runId: input.runId,
+          requestId: req.requestId,
+          messageLog: input.messageLog,
+          pendingToolCallId: input.toolCallId,
+          llmToolCallId: input.llmToolCallId,
+          createdAt: this.deps.now(),
+        });
+      }
+    } catch {
+      // §0.1 hard rule 10：写 resume payload 失败不阻塞重新发问
+    }
+    this.pendingHumanInputs.set(input.runId, {
+      requestId: req.requestId,
+      toolCallId: input.toolCallId,
+      llmToolCallId: input.llmToolCallId,
+      sessionId: input.sessionId,
+      runId: input.runId,
+      messageLogRef: input.messageLog as LlmMessage[],
+      questions: [...input.questions],
+    });
+    this.states.set(input.sessionId, 'awaiting_user');
+    this.emit(input.sessionId, {
+      kind: 'question.asked',
+      runId: input.runId,
+      requestId: req.requestId,
+      questions: input.questions.map((q) => ({
+        question: q.question,
+        header: q.header,
+        options: q.options.map((o) => ({ label: o.label, description: o.description })),
+        multiSelect: q.multiSelect,
+      })),
+    });
+    // eslint-disable-next-line no-console
+    console.log(
+      `[shanhai:human-input] reopen question requestId=${req.requestId} runId=${input.runId}`,
+    );
+    return { requestId: req.requestId };
   }
 
   // §human-input：public resume 入口。submit 答案 → 取 resume payload → 起新一轮 run。

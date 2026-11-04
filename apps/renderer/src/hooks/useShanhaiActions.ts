@@ -1127,6 +1127,25 @@ export function useShanhaiActions(
           // eslint-disable-next-line no-console
           console.warn('[shanhai:checkpoint] reload history failed:', e);
         }
+        // 方案 B：回退到提问点 → 后端已重新挂起提问，这里把问题卡片重新投影到 store。
+        //   必须在 history/reset 之后 dispatch —— reset 会清掉 pendingQuestion。
+        if (result.kind === 'ask' && result.question) {
+          try {
+            store?.dispatch({
+              type: 'event',
+              sessionId: sid,
+              event: {
+                kind: 'question.asked',
+                runId: result.question.runId,
+                requestId: result.question.requestId,
+                questions: result.question.questions,
+              },
+            });
+          } catch (e) {
+            // eslint-disable-next-line no-console
+            console.warn('[shanhai:checkpoint] reopen question card failed:', e);
+          }
+        }
         // 回填被撤销的提示词（不自动发送）
         const promptText = result.promptText ?? null;
         if (promptText && promptText.length > 0) {

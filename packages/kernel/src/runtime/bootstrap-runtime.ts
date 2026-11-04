@@ -853,6 +853,16 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
     //   resumeHuman() 把答案回灌新一轮 run。未注入时 §0.4 fail-loud 记 error 并按 allow 兜底。
     humanInput,
     humanInputResumeStore,
+    // 方案 B：ask_user 挂起时落「提问点回退点」（含提问前的写入 + messageLog）。
+    //   回退到该点后由 desktop 调 orchestrator.reopenQuestion 重新发问。
+    onAskUserSuspended: async (ask) => {
+      try {
+        await turnCheckpoints.recordAskAnchor(ask);
+      } catch (e) {
+        // §0.1 hard rule 10：备份失败不阻塞挂起
+        process.stderr.write(`[turn-checkpoint] ask anchor failed: ${(e as Error).message}\n`);
+      }
+    },
     // 方案 A：跨轮完整 prompt transcript（修 text-only history 丢 tool 消息）
     promptTranscript: promptTranscriptRepo,
     // M5-02.1

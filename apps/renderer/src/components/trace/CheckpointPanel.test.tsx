@@ -12,6 +12,7 @@ function checkpoint(overrides: Partial<TurnCheckpointView> = {}): TurnCheckpoint
     capturedAt: null,
     preview: '把登录页改成暗色主题',
     status: 'ready',
+    kind: 'turn',
     fileCount: 3,
     hasFileSnapshot: true,
     hasPromptRollback: true,

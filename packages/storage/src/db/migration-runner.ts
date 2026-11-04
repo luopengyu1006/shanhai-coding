@@ -15,6 +15,7 @@ import { MIGRATION_013_MEMORY_GOVERNANCE_SQL } from './migrations/013_memory_gov
 import { MIGRATION_014_MEMORY_ROLLBACK_LOCK_SQL } from './migrations/014_memory_rollback_lock.ts';
 import { MIGRATION_015_PENDING_INPUT_SQL } from './migrations/015_pending_input.ts';
 import { MIGRATION_016_USAGE_CACHEABLE_TOKENS_SQL } from './migrations/016_usage_cacheable_tokens.ts';
+import { MIGRATION_017_TURN_CHECKPOINT_ASK_SQL } from './migrations/017_turn_checkpoint_ask.ts';
 
 export interface Migration {
   version: number;
@@ -115,6 +116,12 @@ export const MIGRATIONS: readonly Migration[] = [
     version: 16,
     description: 'usage_cacheable_tokens',
     sql: MIGRATION_016_USAGE_CACHEABLE_TOKENS_SQL,
+  },
+  // 方案 B：提问点回退（kind='ask' + question_json）
+  {
+    version: 17,
+    description: 'turn_checkpoint_ask',
+    sql: MIGRATION_017_TURN_CHECKPOINT_ASK_SQL,
   },
 ];
 

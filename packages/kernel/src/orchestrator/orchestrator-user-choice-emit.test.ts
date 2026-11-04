@@ -379,4 +379,50 @@ describe('Orchestrator §human-input §cross-restart-recovery resumeHuman emit u
     // appendUserChoice 被调 2 次（每次 resumeHuman 各自一次）
     expect(appendUserChoiceSpy).toHaveBeenCalledTimes(2);
   });
+
+  it('方案 B：reopenQuestion 重新注册挂起 + 重新 emit question.asked，且可再次作答', async () => {
+    // 模拟「回退到提问点」后旧挂起记录已随作答被清理
+    const internal = orchestrator as unknown as {
+      pendingHumanInputs: Map<RunId, unknown>;
+      activeRunBySession: Map<unknown, RunId>;
+    };
+    internal.pendingHumanInputs.delete(RUN_A);
+    internal.activeRunBySession.delete(SID_A);
+
+    const messageLog = [
+      { role: 'user', content: '帮我看看' },
+      {
+        role: 'assistant',
+        content: '',
+        toolCalls: [{ id: 'call-llm-A', name: 'ask_user', args: { questions: [] } }],
+      },
+      { role: 'tool', toolCallId: 'call-llm-A', content: '{"suspended":true}' },
+    ] as never;
+
+    const reopened = await orchestrator.reopenQuestion({
+      sessionId: SID_A,
+      runId: RUN_A,
+      toolCallId: TC_A,
+      llmToolCallId: 'call-llm-A',
+      questions: QUESTIONS,
+      messageLog,
+    });
+    expect(reopened?.requestId).toBeTruthy();
+
+    // 1) bridge 里出现新的挂起请求（旧 requestId 已失效）
+    const pendingIds = bridge.listPending(SID_A).map((p) => p.requestId);
+    expect(pendingIds).toContain(reopened?.requestId as never);
+
+    // 2) renderer 收到新的 question.asked（据此重新弹卡）
+    const asked = published.find(
+      (e) => e.kind === 'question.asked' && e.requestId === reopened?.requestId,
+    );
+    expect(asked).toBeTruthy();
+    expect(asked && 'questions' in asked ? asked.questions[0]?.header : null).toBe('Logger');
+
+    // 3) resume payload 已按新 requestId 就位 → 用户可以再次作答
+    const payload = await resumeStore.findByRequestId(reopened?.requestId as never);
+    expect(payload?.llmToolCallId).toBe('call-llm-A');
+    expect(payload?.sessionId).toBe(SID_A);
+  });
 });

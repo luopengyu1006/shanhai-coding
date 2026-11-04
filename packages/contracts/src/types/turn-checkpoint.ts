@@ -17,6 +17,7 @@
 // §0.1 硬规则 10：所有可失败步骤都要把失败原因写入 error 字段，不静默。
 
 import type { IsoTimestamp, RunId, SessionId } from './ids.ts';
+import type { UserQuestion } from './permission.ts';
 
 export type TurnCheckpointStatus =
   | 'pending'
@@ -26,6 +27,9 @@ export type TurnCheckpointStatus =
   | 'superseded'
   | 'rolled_back';
 
+/** 回退点类型：'turn' = 一次用户输入；'ask' = ask_user 提问时刻（方案 B） */
+export type TurnCheckpointKind = 'turn' | 'ask';
+
 /** 回退点列表项（renderer 侧展示用；不含内部 commit sha） */
 export interface TurnCheckpointView {
   id: string;
@@ -33,9 +37,11 @@ export interface TurnCheckpointView {
   runId: RunId | null;
   createdAt: IsoTimestamp;
   capturedAt: IsoTimestamp | null;
-  /** 该轮用户输入的前 160 字（时间线展示） */
+  /** 该轮用户输入的前 160 字（时间线展示）；ask 锚点为「提问：…」 */
   preview: string;
   status: TurnCheckpointStatus;
+  /** 回退点类型（ask 锚点回退后会重新弹出问题卡片） */
+  kind: TurnCheckpointKind;
   /** 捕获到的文件数；无文件快照时为 0 */
   fileCount: number;
   /** 是否具备文件回退能力 */
@@ -73,6 +79,14 @@ export interface CheckpointPlanView {
   degraded: boolean;
 }
 
+/** 方案 B：回退到提问点后重新弹卡所需的最小信息 */
+export interface CheckpointAskQuestionView {
+  /** 重新注册后的 requestId（用户提交答案时用它） */
+  requestId: string;
+  runId: RunId;
+  questions: UserQuestion[];
+}
+
 /** 回退执行结果 */
 export interface CheckpointRollbackView {
   checkpointId: string;
@@ -83,6 +97,15 @@ export interface CheckpointRollbackView {
   /** 截断后会话的最后事件 seq（0 = 会话被清空到起点之前） */
   historyLastSeq: number;
   promptText: string | null;
+  /**
+   * 回退类别：
+   *   * 'turn'（缺省）→ 普通轮次回退，撤销该条输入及其后的全部动作；
+   *   * 'ask'        → 回到提问时刻：**提问之前的写入保留**，之后的重来，
+   *                    并且 question 会重新弹出供用户改选。
+   */
+  kind?: TurnCheckpointKind;
+  /** kind='ask' 时：重新弹出的问题（renderer 据此重新渲染卡片） */
+  question?: CheckpointAskQuestionView;
 }
 
 export interface CheckpointListResult {
