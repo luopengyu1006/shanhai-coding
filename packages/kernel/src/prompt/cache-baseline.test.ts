@@ -215,15 +215,16 @@ describe('Cache Prefix Baseline', () => {
     //
     // 🟢 BASELINE @ d6f05f9 (v1.87) — 此 snapshot 是稳定基线，任何使它漂移
     //    的改动必须 explicit 解释接受（更新 snapshot）或者回退。
-    // 📌 本次漂移原因：产品名改名「山海编码」→「山海烛龙」，system.core 文本随之
-    //    变化（字节数不变，仅内容 hash 变）→ 整条 cachePrefixHash 漂移。
+    // 📌 本次漂移原因：system.core 模板重写 —— 行为准则改为「指令优先级 + 工作准则」
+    //    结构化表述，并去掉内联的版本行（版本号由 SYSTEM_CORE_VERSION 常量单独管理）。
+    //    字节数 454 → 671，system.core 与整条 cachePrefixHash 的 hash 随之变化。
     expect(profile).toMatchInlineSnapshot(`
       {
-        "cachePrefixHash": "74ba6a59efa32b5cb4cf23df0543267ede8780703fad5332e0fcc6fb44decf9a",
+        "cachePrefixHash": "5d430e3e007e81ffc70d47fe8effb56417599d03026e934c768456d428e2a6b0",
         "prefixSections": [
           {
-            "bytes": 454,
-            "hash": "3b131d09812d7cbb28ced80ef856e5f263c1b4ad9c91ede8c93b26c43c6814aa",
+            "bytes": 678,
+            "hash": "f90169d046c7bdcb587cc50e5802314653836195c19c649c5e4fe822e0601094",
             "name": "system.core",
           },
           {
@@ -247,7 +248,7 @@ describe('Cache Prefix Baseline', () => {
             "name": "tools[]",
           },
         ],
-        "totalTokens": 579,
+        "totalTokens": 641,
       }
     `);
   });

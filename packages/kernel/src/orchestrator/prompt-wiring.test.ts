@@ -106,8 +106,8 @@ describe('Orchestrator prompt wiring (J-1/L0.1+L0.2)', () => {
     expect(firstMsg).toBeDefined();
     expect(firstMsg?.role).toBe('system');
     expect(firstMsg?.content).toContain('山海烛龙');
-    expect(firstMsg?.content).toContain('行为准则');
-    expect(firstMsg?.content).toContain('先理解再动手');
+    expect(firstMsg?.content).toContain('指令优先级');
+    expect(firstMsg?.content).toContain('先读后写');
     expect(firstMsg?.content).toContain('finish_run');
   });
 
