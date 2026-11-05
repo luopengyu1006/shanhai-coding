@@ -28,6 +28,8 @@ import type {
   MemoryEntry,
   MissionPickDocParams,
   MissionPickDocResult,
+  RemoteSettingsSaveParams,
+  RemoteSettingsSaveResult,
   RunId,
   SessionId,
   WorkspaceLaunchParams,
@@ -46,6 +48,7 @@ import {
   defaultDshSearchDirs,
   SkillsLoaderRuntime,
 } from '@shanhai/plugins';
+import { loadRemoteSettings, registerAutoProject } from '@shanhai/remote';
 import type { BrowserWindow, WebContents } from 'electron';
 import { wireCheckpointRestoreObserver } from '../ipc/checkpoint-restore-handler.ts';
 import { IpcRouter, type IpcRouterHandle } from '../ipc/ipc-router.ts';
@@ -61,7 +64,13 @@ import {
   attachPermissionSettingsIpc,
   readPermissionMode,
 } from '../ipc/permission-settings-handler.ts';
+import { attachRemoteSettingsIpc } from '../ipc/remote-settings-handler.ts';
 import { webContentsSink } from '../ipc/webcontents-sink.ts';
+import {
+  type AttachedRemote,
+  attachRemote,
+  createRemoteFileLogger,
+} from '../remote/attach-remote.ts';
 import { CrashWatcher, type CrashWatcherPayload } from '../runtime/crash-watcher.ts';
 import {
   chatAdapter,
@@ -117,6 +126,7 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
     app,
     BrowserWindow: BrowserWindowCtor,
     Menu,
+    Tray,
     ipcMain,
     session,
     shell,
@@ -139,9 +149,16 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
 
   await app.whenReady();
 
-  // §11.7：关闭所有窗口时退出（macOS 例外）
+  // §remote-v1：托盘常驻开关 —— 飞书远程启用时，关窗只隐藏窗口，不退出进程。
+  let keepInTray = false;
+  let isQuitting = false;
+  let tray: InstanceType<typeof Tray> | null = null;
+  let trayTimer: NodeJS.Timeout | null = null;
+
+  // §11.7：关闭所有窗口时退出（macOS / 托盘常驻例外）
   app.on('window-all-closed', () => {
-    if (process.platform !== 'darwin') app.quit();
+    if (process.platform === 'darwin' || keepInTray) return;
+    app.quit();
   });
 
   // §11.7：拒绝新窗口导航到外链（默认 deny）；外链通过 shell.openExternal 白名单开启
@@ -309,7 +326,14 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
   skillsWatcher?.start();
 
   // 人工审核闸门：非 critical 的 ask 也走 UI 确认（critical 由 Guard 强制 requiresReview）
-  const permissionBroker = new PermissionBroker();
+  // §remote-v1：远程启用时把审批超时拉长到 settings.permissionTimeoutMs（默认 30min），
+  //   否则人不在电脑前 2 分钟就自动拒绝。
+  const remotePreview = await loadRemoteSettings(opts.dataDir);
+  const permissionBroker = new PermissionBroker(
+    remotePreview.settings !== null
+      ? { timeoutMs: remotePreview.settings.permissionTimeoutMs }
+      : {},
+  );
   // 审批模式：启动时从 <dataDir>/permission-settings.json 读取（缺省 balanced）
   const initialPermissionMode = readPermissionMode(opts.dataDir);
 
@@ -318,6 +342,10 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
     workspaceRoot: activeWorkspaceRoot,
     poolMax: 4,
     permissionMode: initialPermissionMode,
+    // §remote-v1：ask_user 挂起默认 24h（远程审核场景）；本地可用 remote.json 覆盖
+    ...(remotePreview.settings !== null
+      ? { humanInputTimeoutMs: remotePreview.settings.askUserTimeoutMs }
+      : {}),
     // 交互式审批：注入后 ask 分支挂起等 renderer 决策，而不是静默放行
     requestPermissionDecision: (detail, ctx) => permissionBroker.request(detail, ctx),
     providers: {
@@ -1194,6 +1222,10 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
   //   链路：runtime 事件 → IpcRouter.route → this.sink.send → webContents.send('shanhai.event', env)。
   const sink = webContentsSink(window.webContents);
 
+  // §remote-v1 / §remote-settings / §remote-sync：飞书远程桥句柄。
+  //   router 创建早于 attachRemote，闭包在调用时读取最新值。
+  let remote: AttachedRemote | null = null;
+
   const ipc = new IpcRouter({
     runtime,
     // §human-input §cross-restart-recovery：注入 SQLite-backed bridge 让
@@ -1229,6 +1261,19 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
     },
     // 人工审核：permission.decide 真正释放挂起的工具调用
     permissionBroker,
+    // §remote-sync：桌面端新建会话 → 飞书同步话题（未启用远程时是 no-op）
+    onSessionCreated: (info) => {
+      if (remote === null) return;
+      // §remote-auto-project：把桌面端用过的目录登记成手机端可选项
+      try {
+        registerAutoProject(opts.dataDir, { workspaceRoot: info.workspaceRoot });
+      } catch {
+        // 登记失败不影响同步
+      }
+      void remote.service.notifySessionCreated(info).catch((e: unknown) => {
+        console.warn(`[shanhai] remote session sync failed: ${(e as Error).message}`);
+      });
+    },
     // §B.3.c：注入 webContents sink（IpcRouter.route 推 shanhai.event envelope 时调 send）
     sink,
     onRateLimit: (channel) => {
@@ -1242,6 +1287,172 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
   //   preload 端用 ipcRenderer.invoke 而非 send，配合 ipcMain.handle 形成 Promise 链，
   //   requestId 透传给 renderer 端 await 解析。
   ipc.attachToIpcMain(ipcMain);
+
+  // §remote-v1 / §remote-settings：飞书远程桥。配置缺失 / 未启用时 attachRemote
+  //   返回 null，桌面行为不变；设置页保存后可热重启（dispose + 重新装配）。
+  // 关窗只隐藏：托盘常驻期间 run / 飞书审核不能被窗口关闭打断。
+  //   常驻开关是 keepInTray —— 设置页停用远程后恢复"关窗即退出"。
+  window.on('close', (event: unknown) => {
+    if (isQuitting || !keepInTray || remote === null) return;
+    const ev = event as { preventDefault?: () => void };
+    ev.preventDefault?.();
+    window.hide();
+  });
+
+  const ensureRemoteTray = (): void => {
+    if (tray !== null || windowIcon === undefined) return;
+    try {
+      tray = new Tray(windowIcon);
+      tray.setToolTip('shanhai · 飞书远程已启用');
+      const refreshTray = (): void => {
+        if (tray === null) return;
+        const s = remote?.status();
+        tray.setContextMenu(
+          Menu.buildFromTemplate([
+            {
+              label: '显示主窗口',
+              click: () => {
+                if (!window.isDestroyed?.()) {
+                  window.show();
+                  window.focus();
+                }
+              },
+            },
+            { type: 'separator' },
+            { label: `飞书远程：${s?.connected === true ? '已连接' : '未连接'}`, enabled: false },
+            { label: `待处理：${s?.pending ?? 0}`, enabled: false },
+            {
+              label: '停用飞书远程',
+              click: () => {
+                void stopRemote();
+              },
+            },
+            { type: 'separator' },
+            {
+              label: '退出 shanhai',
+              click: () => {
+                isQuitting = true;
+                app.quit();
+              },
+            },
+          ]),
+        );
+      };
+      refreshTray();
+      trayTimer = setInterval(refreshTray, 15_000);
+      tray.on('click', () => {
+        if (!window.isDestroyed?.()) {
+          window.show();
+          window.focus();
+        }
+      });
+    } catch (e) {
+      console.warn(`[shanhai] tray init failed: ${(e as Error).message}`);
+      tray = null;
+    }
+  };
+
+  const stopRemote = async (): Promise<void> => {
+    const current = remote;
+    remote = null;
+    keepInTray = false;
+    if (current !== null) await current.dispose().catch(() => undefined);
+    if (trayTimer !== null) {
+      clearInterval(trayTimer);
+      trayTimer = null;
+    }
+    try {
+      tray?.destroy();
+    } catch {
+      // ignore
+    }
+    tray = null;
+  };
+
+  const startRemote = async (): Promise<{ ok: boolean; error: string | null }> => {
+    if (remote !== null) return { ok: true, error: null };
+    try {
+      remote = await attachRemote({
+        runtime,
+        permissionBroker,
+        missionService,
+        dataDir: opts.dataDir,
+        // §remote-context：与桌面右栏同一数据源（usage.lastPromptTokens / 当前模型 maxContext）
+        contextUsage: (sessionId) => {
+          try {
+            const used = runtime.usageRepo.sessionAggregate(sessionId).lastPromptTokens;
+            if (used === null) return null;
+            const row = (
+              runtime as unknown as {
+                sessionRepo?: { getById: (id: string) => { activeModelId: string | null } | null };
+              }
+            ).sessionRepo?.getById(sessionId);
+            const total =
+              resolveSessionWindowTokens(
+                {
+                  dataDir: opts.dataDir,
+                  getSessionActiveModelId: () => row?.activeModelId ?? null,
+                },
+                sessionId as never,
+              ) ?? 120_000;
+            return { used, total };
+          } catch {
+            return null;
+          }
+        },
+        logger: createRemoteFileLogger(opts.dataDir, (message, detail) => {
+          if (detail === undefined) console.warn(message);
+          else console.warn(message, detail);
+        }),
+      });
+    } catch (e) {
+      return { ok: false, error: (e as Error).message };
+    }
+    if (remote === null) {
+      const loaded = await loadRemoteSettings(opts.dataDir);
+      return { ok: false, error: loaded.reason ?? '远程配置未启用' };
+    }
+    keepInTray = true;
+    ensureRemoteTray();
+    return { ok: true, error: null };
+  };
+
+  const restartRemote = async (): Promise<{ ok: boolean; error: string | null }> => {
+    await stopRemote();
+    return startRemote();
+  };
+
+  // §remote-settings：设置页 IPC（get / set / status / restart）
+  const remoteSettingsHandler = attachRemoteSettingsIpc({
+    dataDir: opts.dataDir,
+    status: () => (remote === null ? null : remote.status()),
+    restart: restartRemote,
+  });
+  ipcMain.handle(
+    'shanhai.remoteSettings.get',
+    wrapHandler('shanhai.remoteSettings.get', () => remoteSettingsHandler.get()),
+  );
+  ipcMain.handle(
+    'shanhai.remoteSettings.set',
+    wrapHandler<RemoteSettingsSaveParams, RemoteSettingsSaveResult>(
+      'shanhai.remoteSettings.set',
+      (params) => remoteSettingsHandler.set(params),
+    ),
+  );
+  ipcMain.handle(
+    'shanhai.remoteSettings.status',
+    wrapHandler('shanhai.remoteSettings.status', () => remoteSettingsHandler.status()),
+  );
+  ipcMain.handle(
+    'shanhai.remoteSettings.restart',
+    wrapHandler('shanhai.remoteSettings.restart', () => remoteSettingsHandler.restart()),
+  );
+
+  const started = await startRemote();
+  if (!started.ok) {
+    // attachRemote 内部已记录详细原因；这里只标记未启动，避免重复刷屏。
+    console.warn('[shanhai] remote bridge not attached');
+  }
 
   // §dedupe-fix：renderer 重载（Ctrl+R / dev HMR / 渲染进程重建）时清掉上一代 renderer
   //   遗留的事件订阅路由。否则旧 route 仍指向同一个 webContents，新 renderer 再
@@ -1264,6 +1475,17 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
   //   LLM provider 收到 AbortSignal → 断流（已发 prompt 不可退，只断后续 token）。
   //   不抛错（§0.1 hard rule 10）：abortAllRuns 内部 try/catch 包裹。
   app.on('before-quit', () => {
+    isQuitting = true;
+    if (trayTimer !== null) {
+      clearInterval(trayTimer);
+      trayTimer = null;
+    }
+    try {
+      tray?.destroy();
+    } catch {
+      // ignore
+    }
+    void remote?.dispose().catch(() => undefined);
     try {
       skillsWatcher?.stop();
     } catch {
@@ -1304,6 +1526,7 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
       crashWatcher.detach();
       permissionBroker.cancelAll('app shutdown');
       unsubscribePermissionPush();
+      await remote?.dispose().catch(() => undefined);
       await ipc.dispose();
       await runtime.shutdown();
       window.close();

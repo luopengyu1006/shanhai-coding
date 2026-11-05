@@ -161,6 +161,11 @@ export interface RouterOptions {
   pendingInputRepo?: PendingInputStore;
   /** 人工审核闸门：注入后 shanhai.permission.decide 才真正释放挂起的工具调用 */
   permissionBroker?: import('./permission-broker.ts').PermissionBroker;
+  /**
+   * §remote-sync：会话创建成功后的旁路通知（飞书同步话题）。
+   *   只读通知，不改变 session.create 的返回值 / 错误语义。
+   */
+  onSessionCreated?: (info: { sessionId: SessionId; workspaceRoot: string; title: string }) => void;
   sink?: RouterSink;
   onRateLimit?: (channel: string) => void;
   textBatchMs?: number;
@@ -297,6 +302,8 @@ export class IpcRouter {
   private readonly queueWatchers = new Map<SessionId, () => void>();
   // P2：该会话有「已插话但尚未结算」的 run —— 监听要保留到 run 收尾回收为止
   private readonly steerPending = new Set<SessionId>();
+  // §remote-sync：会话创建后的旁路通知（不改变 session.create 语义）
+  private readonly onSessionCreated?: RouterOptions['onSessionCreated'];
 
   constructor(opts: RouterOptions) {
     if (!opts.sink) {
@@ -310,6 +317,7 @@ export class IpcRouter {
     }
     this.sink = opts.sink;
     this.runtime = opts.runtime;
+    this.onSessionCreated = opts.onSessionCreated;
     // P2：把 pendingInputRepo 作为落盘适配器注入队列；构造时自动做一次恢复。
     this.inputQueue = new SessionInputQueue(
       opts.pendingInputRepo ? { store: opts.pendingInputRepo } : {},
@@ -909,6 +917,12 @@ export class IpcRouter {
       });
       // 登记到「最近使用项目」，让顶栏 / 其它会话可直接复用该目录
       this.recordWorkspace?.(wsRoot);
+      // §remote-sync：旁路通知（失败不影响会话创建）
+      try {
+        this.onSessionCreated?.({ sessionId: sid, workspaceRoot: wsRoot, title });
+      } catch {
+        // 通知失败不影响桌面主链路
+      }
       return { ok: true, result: { sessionId: sid, session: created ?? null } };
     } catch (e) {
       return {

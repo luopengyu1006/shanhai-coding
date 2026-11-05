@@ -34,6 +34,7 @@
     "@shanhai/kernel": "workspace:*",
     "@shanhai/plugins": "workspace:*",
     "@shanhai/providers": "workspace:*",
+    "@shanhai/remote": "workspace:*",
     "@shanhai/retrieval": "workspace:*",
     "@shanhai/storage": "workspace:*",
     "@shanhai/tools-builtin": "workspace:*",

@@ -75,6 +75,11 @@ const IPC_WHITELIST = Object.freeze([
   'shanhai.session.tags.set',
   'shanhai.session.archive',
   'shanhai.session.export',
+  'shanhai.remoteSettings.get',
+  'shanhai.remoteSettings.restart',
+  'shanhai.remoteSettings.set',
+  'shanhai.remoteSettings.status',
+
   'shanhai.mission.approve',
   'shanhai.mission.batch',
   'shanhai.mission.pickDoc',

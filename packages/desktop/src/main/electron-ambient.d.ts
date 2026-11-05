@@ -28,6 +28,9 @@ declare module 'electron' {
     close(): void;
     once(event: string, listener: (...args: unknown[]) => void): void;
     show(): void;
+    hide(): void;
+    focus(): void;
+    isDestroyed?(): boolean;
   }
   export interface BrowserWindowOptions {
     width: number;
@@ -53,7 +56,16 @@ declare module 'electron' {
   export const BrowserWindow: new (options: BrowserWindowOptions) => BrowserWindow;
   export const Menu: {
     setApplicationMenu(menu: unknown): void;
+    buildFromTemplate(template: Array<Record<string, unknown>>): unknown;
   };
+  // §remote-v1：托盘常驻（飞书远程桥需要应用在关窗后继续存活）
+  export interface Tray {
+    setToolTip(text: string): void;
+    setContextMenu(menu: unknown): void;
+    on(event: string, listener: (...args: unknown[]) => void): void;
+    destroy(): void;
+  }
+  export const Tray: new (image: string) => Tray;
   // §B.3.c：IpcMain 用于 IpcRouter.attachToIpcMain(ipcMain) 装配
   export interface IpcMain {
     handle(
