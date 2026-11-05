@@ -768,6 +768,18 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
     };
   }, [store, actions.bootstrapSessionList]);
 
+  // §remote-sync-list — 会话列表轮询：飞书远程桥 / CLI / 定时任务在主进程（或别的进程）
+  //   新建会话时没有事件推到 renderer，之前必须重启窗口才看得到。
+  //   3s 回查一次（页面不可见时跳过），有变化才写 store，不改变当前激活会话。
+  useEffect(() => {
+    if (!store || !api) return undefined;
+    const timer = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      void actions.refreshSessionList().catch(() => undefined);
+    }, 3_000);
+    return () => window.clearInterval(timer);
+  }, [store, api, actions.refreshSessionList]);
+
   // §Dashboard-cost-fix — 仪表盘 v2 数据拉取（4 条 IPC channel 并发）
   //
   //  时窗换算（renderer 端）：

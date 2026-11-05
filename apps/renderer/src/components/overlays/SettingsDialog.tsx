@@ -33,6 +33,7 @@ import { McpSettingsPanel } from '../../app/mcp-settings-panel.tsx';
 import { MemorySettingsPanel } from '../../app/memory-settings-panel.tsx';
 import { ModelsSettingsPanel } from '../../app/models-settings-panel.tsx';
 import { PermissionRulesPanel } from '../../app/permission-rules.tsx';
+import { RemoteSettingsPanel } from '../../app/remote-settings-panel.tsx';
 import { SkillsCatalogPanel } from '../../app/skills-catalog.tsx';
 import type { useDashboardPanelProps } from '../../hooks/panels/use-dashboard-panel-props.ts';
 import type { useMcpSettingsPanelProps } from '../../hooks/panels/use-mcp-settings-panel-props.ts';
@@ -40,7 +41,14 @@ import type { usePermissionRulesPanelProps } from '../../hooks/panels/use-permis
 import type { useSkillsCatalogPanelProps } from '../../hooks/panels/use-skills-catalog-panel-props.ts';
 
 /** 设置弹窗 tab 之一 */
-export type SettingsTab = 'mcp' | 'permission' | 'skills' | 'usage' | 'memory' | 'models';
+export type SettingsTab =
+  | 'mcp'
+  | 'permission'
+  | 'skills'
+  | 'usage'
+  | 'memory'
+  | 'models'
+  | 'remote';
 
 const TAB_LABELS: ReadonlyArray<{ key: SettingsTab; label: string; sub: string }> = [
   { key: 'mcp', label: 'MCP', sub: '服务器' },
@@ -50,6 +58,8 @@ const TAB_LABELS: ReadonlyArray<{ key: SettingsTab; label: string; sub: string }
   { key: 'memory', label: '记忆', sub: '设置与列表' },
   // §19 M5+ / v1.92+ Models-rescue：LLM 模型管理 tab
   { key: 'models', label: '模型', sub: 'LLM 配置' },
+  // §remote-settings：飞书机器人 + 手机远程处理
+  { key: 'remote', label: '飞书', sub: '远程控制' },
 ];
 
 export interface SettingsDialogProps {
@@ -221,6 +231,15 @@ export function SettingsDialog(props: SettingsDialogProps): ReactNode {
                 ? { onModelsChanged: props.modelsSettingsPanelProps.onModelsChanged }
                 : {})}
             />
+          </div>
+          {/* §remote-settings：飞书机器人配置（启用 / 凭据 / 白名单 / 项目 / 超时） */}
+          <div
+            className="zh-settings-pane"
+            data-tab="remote"
+            data-active={props.tab === 'remote'}
+            hidden={props.tab !== 'remote'}
+          >
+            <RemoteSettingsPanel visible />
           </div>
         </div>
       </div>

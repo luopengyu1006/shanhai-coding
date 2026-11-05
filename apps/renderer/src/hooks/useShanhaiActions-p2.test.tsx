@@ -93,6 +93,19 @@ describe('useShanhaiActions — PLAN P2 多会话并行', () => {
     expect(unsub).toEqual([]);
   });
 
+  it('§remote-view-live: 点击会话补订阅 → 远程驱动的会话也能实时刷新', () => {
+    const api = makeStubApi();
+    const a = captureActions(api);
+    const sid = asSessionId('sess_remote_0000000000000000000000');
+    act(() => {
+      a.onSelectSession(sid);
+    });
+    const subs = api.invokes.filter((x) => x.channel === 'shanhai.session.subscribe');
+    expect(subs).toHaveLength(1);
+    const params = subs[0]?.params as { sessionId?: string } | undefined;
+    expect(params?.sessionId).toBe(sid);
+  });
+
   it('P2: 切到同一 sid 不重复 subscribe（模块级 SUBSCRIBED_SIDS 去重）', () => {
     const api = makeStubApi();
     const a = captureActions(api);

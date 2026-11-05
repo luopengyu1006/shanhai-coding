@@ -72,6 +72,11 @@ export interface ShanhaiActions {
    */
   bootstrapSessionList(): Promise<void>;
   /**
+   * §remote-sync-list — 轻量回查会话列表（飞书 / CLI / 定时任务在别处新建的会话不会推事件）。
+   *   只在列表有变化时写 store；不改变当前激活会话、不回填标题。返回是否发生了更新。
+   */
+  refreshSessionList(): Promise<boolean>;
+  /**
    * §P2-D — 删除会话（单条 / 批量 / 全清）。
    *   - ids 不为空 → 删指定 sid 列表
    *   - deleteAll=true → 全清（侧栏垃圾桶按钮触发）
@@ -913,6 +918,10 @@ export function useShanhaiActions(
       if (!api) return;
       if (id.startsWith('dev-') || id === DEV_LOCAL_SID) return;
       const sid = id as SessionId;
+      // §remote-view-live：飞书远程桥建/驱动的会话，桌面从未 send 过 → 没有 IPC 订阅，
+      //   切过来只能看到点击那一刻的历史快照，后续事件（思考/工具/回复）全部收不到。
+      //   这里补一次订阅（幂等；P2 之后订阅不再占 pool slot，多订几个也没有代价）。
+      ensureSubscribed(api, sid);
       const cur = store?.getState();
       const lastSeq = cur?.lastSeqBySession[sid] ?? 0;
       void loadAndSeedSession(store, api, sid, lastSeq).catch(() => undefined);
@@ -1230,6 +1239,24 @@ export function useShanhaiActions(
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [api, store, onSelectSessionRef, setActive]);
 
+  /**
+   * §remote-sync-list — 定时回查会话列表。
+   *   飞书远程桥 / CLI / 定时任务建的会话发生在主进程或别的进程里，没有事件推到 renderer，
+   *   之前只能重启窗口才看得到。这里做一次廉价 diff：只有变化才 setSessions。
+   */
+  const refreshSessionList = useCallback(async (): Promise<boolean> => {
+    if (!api || !store) return false;
+    try {
+      const items = await fetchSessionItems(api);
+      if (sameSessionList(store.getState().sessions, items)) return false;
+      store.dispatch({ type: 'setSessions', sessions: items });
+      return true;
+    } catch {
+      // §0.1 hard rule 10：静默
+      return false;
+    }
+  }, [api, store]);
+
   return useMemo(
     () => ({
       onSend,
@@ -1238,6 +1265,7 @@ export function useShanhaiActions(
       onCreateSession,
       onSelectSession,
       bootstrapSessionList,
+      refreshSessionList,
       deleteSessions,
       // §human-input：ask_user 卡片回调；AppPropsBootstrap 注入到 AppProps。
       onAnswerQuestion,
@@ -1255,6 +1283,7 @@ export function useShanhaiActions(
       onCreateSession,
       onSelectSession,
       bootstrapSessionList,
+      refreshSessionList,
       deleteSessions,
       onAnswerQuestion,
       onCancelQuestion,
@@ -1302,6 +1331,22 @@ async function fetchSessionItems(api: ShanhaiApi): Promise<SessionListItem[]> {
       ? { workspaceRoot: s.workspaceRoot }
       : {}),
   }));
+}
+
+/**
+ * §remote-sync-list — 列表等价判断（id / 标题 / 更新时间 / 工作区）。
+ *   轮询回查时用它做 diff，避免无变化也 setSessions 触发重渲染。
+ */
+function sameSessionList(a: readonly SessionListItem[], b: readonly SessionListItem[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const x = a[i];
+    const y = b[i];
+    if (x === undefined || y === undefined) return false;
+    if (x.id !== y.id || x.title !== y.title || x.updatedAt !== y.updatedAt) return false;
+    if ((x.workspaceRoot ?? '') !== (y.workspaceRoot ?? '')) return false;
+  }
+  return true;
 }
 
 /**

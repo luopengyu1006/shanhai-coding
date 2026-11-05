@@ -444,7 +444,48 @@ describe('useShanhaiActions.bootstrapSessionList（§P2-C2：重启恢复）', (
   });
 });
 
-// ─── §P2-D — onSelectSession 触发按需加载历史 messages ─────────────────────
+// ─── §remote-sync-list — 定时回查会话列表（飞书/CLI 新建会话） ──────────────
+
+describe('useShanhaiActions.refreshSessionList（§remote-sync-list）', () => {
+  it('无变化不写 store；新增会话才 setSessions 且不动激活会话', async () => {
+    const store = createSessionStore();
+    const bridge = createStubBridge();
+    let sessions = [{ id: 's1', title: '会话 1', updatedAt: '2026-01-01T00:00:00.000Z' }];
+    bridge.setInvokeHandler(async (channel, _params, requestId) => {
+      if (channel === 'shanhai.session.history.list') {
+        return {
+          channel,
+          requestId: requestId as never,
+          ok: true,
+          result: { sessions } as never,
+          at: new Date().toISOString() as never,
+        };
+      }
+      return {
+        channel,
+        requestId: requestId as never,
+        ok: true,
+        result: { stub: true, channel } as never,
+        at: new Date().toISOString() as never,
+      };
+    });
+    const ref = captureActionsWithStore(store, bridge);
+    expect(await ref.current?.refreshSessionList()).toBe(true);
+    expect(store.getState().sessions).toHaveLength(1);
+    store.dispatch({ type: 'setActive', sessionId: 's1' as never });
+    // 第二次：内容没变 → 返回 false（不重复 dispatch）
+    expect(await ref.current?.refreshSessionList()).toBe(false);
+    // 飞书侧新建了一个会话 → 下一次回查就能看到
+    sessions = [
+      { id: 's2', title: '飞书 · 新任务', updatedAt: '2026-01-02T00:00:00.000Z' },
+      ...sessions,
+    ];
+    expect(await ref.current?.refreshSessionList()).toBe(true);
+    expect(store.getState().sessions).toHaveLength(2);
+    expect(store.getState().sessions[0]?.id).toBe('s2');
+    expect(store.getState().activeSessionId).toBe('s1');
+  });
+});
 
 describe('useShanhaiActions.onSelectSession（§P2-D：按需加载历史 events）', () => {
   it('IPC 路径：切换到历史 session → 调 history.load → seed messagesBySession', async () => {
