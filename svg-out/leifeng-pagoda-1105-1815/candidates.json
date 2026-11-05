@@ -1,0 +1,32 @@
+[
+  {
+    "file": "01-flat-geometry.svg",
+    "label": "扁平几何",
+    "note": "纯色块分层切出八角塔身，无渐变无阴影"
+  },
+  {
+    "file": "02-soft-gradient.svg",
+    "label": "柔和渐变",
+    "note": "黄昏天空径向光晕 + 塔身柔渐变体积 + 落日倒影"
+  },
+  {
+    "file": "03-ink-line-art.svg",
+    "label": "水墨线描",
+    "note": "墨线勾勒轮廓，檐口留白弧线，纸纹与朱砂印章"
+  },
+  {
+    "file": "04-duotone-silhouette.svg",
+    "label": "双色剪影",
+    "note": "朱赭纯剪影 + 错位青蓝底影，只用两色"
+  },
+  {
+    "file": "05-clay-3d.svg",
+    "label": "黏土立体",
+    "note": "圆角块层叠 + 大范围软阴影 + 顶部高光"
+  },
+  {
+    "file": "06-minimal-swiss.svg",
+    "label": "极简构成",
+    "note": "大留白细线勾塔骨，金点作塔刹与日轮"
+  }
+]
