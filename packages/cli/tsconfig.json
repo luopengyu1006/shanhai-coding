@@ -12,6 +12,7 @@
     { "path": "../guard" },
     { "path": "../plugins" },
     { "path": "../providers" },
+    { "path": "../remote" },
     { "path": "../retrieval" },
     { "path": "../storage" },
     { "path": "../tools-builtin" },

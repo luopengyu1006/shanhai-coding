@@ -3727,6 +3727,96 @@ const program: CommandSpec[] = [
       }
     },
   },
+  // ─── §remote-v1：`remote` 命令组（飞书远程控制）────────────────────────
+  //   start / stop / status / run 与 daemon 同构，只是强制 remote=true。
+  {
+    name: 'remote',
+    description: '飞书远程控制（长连接；可用手机下发任务与审核）',
+    flags: {
+      '--workspace': { type: 'string', description: 'start 时的工作区根' },
+      '--profile': { type: 'string', description: 'start 时的 profile 名' },
+      '--value': { type: 'string', description: 'set-secret：app_secret 明文（不落日志）' },
+      '--ref': {
+        type: 'string',
+        description: 'set-secret：SecretStore 键名（默认 feishu.appSecret）',
+      },
+    },
+    async run(cmd) {
+      const sub = cmd.args[0];
+      const dataDir = cmd.globals.dataDir ?? join(process.cwd(), '.shanhai');
+      if (sub === 'set-secret') {
+        const value = cmd.flags['--value'] as string | undefined;
+        const ref = (cmd.flags['--ref'] as string | undefined) ?? 'feishu.appSecret';
+        if (typeof value !== 'string' || value.length === 0) {
+          return emitError(
+            { code: 'E_USAGE', message: 'set-secret 需要 --value <app_secret>' },
+            EXIT.USAGE_ERROR,
+          );
+        }
+        const { saveRemoteAppSecret } = await import('@shanhai/remote');
+        await saveRemoteAppSecret(dataDir, value, ref);
+        emit({ command: 'remote set-secret', ok: true, dataDir, ref });
+        return EXIT.SUCCESS;
+      }
+      if (sub === 'run') {
+        const { runDaemon } = await import('./daemon.ts');
+        const workspace = (cmd.flags['--workspace'] as string | undefined) ?? process.cwd();
+        const profileName = (cmd.flags['--profile'] as string | undefined) ?? 'default';
+        return runDaemon({ dataDir, workspace, profileName, remote: true });
+      }
+      if (sub === 'start') {
+        const { startDaemon } = await import('./daemon.ts');
+        const workspace = (cmd.flags['--workspace'] as string | undefined) ?? process.cwd();
+        const profileName = (cmd.flags['--profile'] as string | undefined) ?? 'default';
+        const r = startDaemon({ workspace, dataDir, profileName, remote: true });
+        if (!r.ok) {
+          return emitError(
+            { code: 'E_REMOTE_START', message: r.reason ?? 'unknown' },
+            EXIT.TASK_FAILED,
+          );
+        }
+        emit({
+          command: 'remote start',
+          status: 'started',
+          pid: r.pid,
+          statePath: r.statePath,
+          hint: '需要 <dataDir>/remote.json；用 `shanhai remote status` 查看连接状态',
+        });
+        return EXIT.SUCCESS;
+      }
+      if (sub === 'stop') {
+        const { stopDaemon } = await import('./daemon.ts');
+        const r = stopDaemon(dataDir);
+        emit({ command: 'remote stop', outcome: r.outcome, dataDir });
+        return r.ok ? EXIT.SUCCESS : EXIT.TASK_FAILED;
+      }
+      if (sub === 'status') {
+        const [{ daemonStatus }, { remoteLeaseStatus }] = await Promise.all([
+          import('./daemon.ts'),
+          import('./remote.ts'),
+        ]);
+        const d = daemonStatus(dataDir);
+        const lease = remoteLeaseStatus(dataDir);
+        emit({
+          command: 'remote status',
+          daemonRunning: d.running,
+          pid: d.pid ?? lease.pid ?? null,
+          bridgeRunning: lease.running,
+          dataDir,
+          hint: lease.running
+            ? '飞书长连接桥在运行'
+            : d.running
+              ? 'daemon 在运行但远程桥未启动（检查 remote.json / 日志）'
+              : '未运行：shanhai remote start',
+        });
+        return EXIT.SUCCESS;
+      }
+      return emitError(
+        { code: 'E_USAGE', message: `unknown remote subcommand: ${sub ?? '(none)'}` },
+        EXIT.USAGE_ERROR,
+      );
+    },
+  },
   // ─── §17.1 / §19 M5-12：`daemon` 命令组 ───────────────────────────────
   //   daemon start：后台 spawn `shanhai daemon run` 子进程（detached + unref）
   //   daemon stop：读 state file → 跨平台发 SIGTERM (POSIX) / taskkill /F (Windows)
@@ -3745,6 +3835,7 @@ const program: CommandSpec[] = [
     flags: {
       '--workspace': { type: 'string', description: 'daemon 工作区根（start 时用）' },
       '--profile': { type: 'string', description: 'daemon profile 名（start 时用）' },
+      '--remote': { type: 'boolean', description: 'run/start：同时启动飞书远程桥' },
     },
     async run(cmd) {
       const sub = cmd.args[0];
@@ -3779,8 +3870,9 @@ async function dispatchDaemonRun(cmd: ParsedCommand, dataDir: string): Promise<n
   const { runDaemon } = await import('./daemon.ts');
   const workspace = (cmd.flags['--workspace'] as string | undefined) ?? process.cwd();
   const profileName = (cmd.flags['--profile'] as string | undefined) ?? 'default';
+  const remote = cmd.flags['--remote'] === true;
   try {
-    return await runDaemon({ dataDir, workspace, profileName });
+    return await runDaemon({ dataDir, workspace, profileName, remote });
   } catch (e) {
     process.stderr.write(`[shanhai daemon] runDaemon failed: ${(e as Error).message}\n`);
     return EXIT.TASK_FAILED;
@@ -3793,7 +3885,12 @@ async function dispatchDaemonStart(cmd: ParsedCommand, dataDir: string): Promise
   const { startDaemon } = await import('./daemon.ts');
   const workspace = (cmd.flags['--workspace'] as string | undefined) ?? process.cwd();
   const profileName = (cmd.flags['--profile'] as string | undefined) ?? 'default';
-  const r = startDaemon({ workspace, dataDir, profileName });
+  const r = startDaemon({
+    workspace,
+    dataDir,
+    profileName,
+    remote: cmd.flags['--remote'] === true,
+  });
   if (!r.ok) {
     return emitError({ code: 'E_DAEMON_START', message: r.reason ?? 'unknown' }, EXIT.TASK_FAILED);
   }

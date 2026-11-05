@@ -109,6 +109,8 @@ export interface StartDaemonOptions {
   dataDir: string;
   /** profile 名（决定 provider / model） */
   profileName: string;
+  /** §remote-v1：同时启动飞书远程桥（需要 <dataDir>/remote.json） */
+  remote?: boolean;
   /** spawn 的 node 可执行路径；缺省 = process.execPath */
   nodePath?: string;
   /** spawn 的 entry path；缺省 = `process.argv[1]`（当前 CLI 入口） */
@@ -148,6 +150,7 @@ export function startDaemon(opts: StartDaemonOptions): StartDaemonResult {
     opts.workspace,
     '--profile',
     opts.profileName,
+    ...(opts.remote === true ? ['--remote'] : []),
   ];
 
   let child: ReturnType<typeof spawn>;
@@ -318,6 +321,8 @@ export async function runDaemon(opts: {
   dataDir: string;
   workspace: string;
   profileName: string;
+  /** §remote-v1：同时启动飞书远程桥（runtime / 权限 broker 由 remote.ts 装配） */
+  remote?: boolean;
 }): Promise<number> {
   const { bootstrapRuntime } = await import('@shanhai/kernel');
 
@@ -365,6 +370,25 @@ export async function runDaemon(opts: {
     return 1;
   }
 
+  // §remote-v1：远程桥（飞书）。启用时由 remote.ts 自行 bootstrap 一份带 provider 的
+  //   runtime；这里的 rt 只负责 cron。两者共享同一 SQLite（WAL + session_lock）。
+  let remoteHandle: { stop: () => Promise<void> } | null = null;
+  if (opts.remote === true) {
+    try {
+      const { startRemoteService } = await import('./remote.ts');
+      remoteHandle = await startRemoteService({
+        dataDir: opts.dataDir,
+        workspace: opts.workspace,
+        profileName: opts.profileName,
+      });
+    } catch (e) {
+      process.stderr.write(`[shanhai daemon] remote start failed: ${(e as Error).message}\n`);
+      clearDaemonState(opts.dataDir);
+      await rt.shutdown();
+      return 1;
+    }
+  }
+
   // 优雅关闭：监听 SIGTERM / SIGINT
   let shutdownPromise: Promise<void> | null = null;
   const requestShutdown = (signal: NodeJS.Signals): void => {
@@ -378,7 +402,12 @@ export async function runDaemon(opts: {
     shutdownPromise = (async () => {
       try {
         rt.taskScheduler.stop();
-        await rt.shutdown();
+        if (remoteHandle !== null) {
+          // remote.stop 内部会 shutdown 它自己的 runtime
+          await remoteHandle.stop();
+        } else {
+          await rt.shutdown();
+        }
       } finally {
         clearDaemonState(opts.dataDir);
       }
