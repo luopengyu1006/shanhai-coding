@@ -1,0 +1,25 @@
+{
+  "name": "@shanhai/remote",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -b",
+    "typecheck": "tsc -b",
+    "test": "vitest run",
+    "lint": "biome check ."
+  },
+  "dependencies": {
+    "@larksuiteoapi/node-sdk": "^1.76.0",
+    "@shanhai/contracts": "workspace:*",
+    "@shanhai/guard": "workspace:*",
+    "@shanhai/kernel": "workspace:*",
+    "@shanhai/storage": "workspace:*"
+  }
+}

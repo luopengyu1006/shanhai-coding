@@ -33,6 +33,9 @@ const ALLOWED_DEPS: Record<string, readonly string[]> = {
     'tools-builtin',
     'telemetry',
   ],
+  // §remote-v1：飞书远程控制层（app 层）—— 只依赖契约 / 持久化 / 内核，
+  //   不依赖 electron / desktop，desktop 与 CLI daemon 都能复用。
+  remote: ['contracts', 'storage', 'kernel', 'guard'],
   // F-2 / ADR-0026：CLI 与 desktop 同为 app 层（headless vs GUI）；F-2 后 shanhai run 真接
   //   runtime bootstrapRuntime（已在 kernel），需 providers / retrieval / storage / tools-builtin
   //   在 Node ESM 解析时直连；与 desktop 获相同的 allowed deps（不再受「cli 只看 contracts」早期 M5-13 约束）。
@@ -43,6 +46,7 @@ const ALLOWED_DEPS: Record<string, readonly string[]> = {
     'guard',
     'kernel',
     'providers',
+    'remote',
     'retrieval',
     'tools-builtin',
     'plugins',
@@ -54,6 +58,7 @@ const ALLOWED_DEPS: Record<string, readonly string[]> = {
     'kernel',
     'plugins',
     'providers',
+    'remote',
     'retrieval',
     'tools-builtin',
     // §C+.6 / v1.83：renderer App session.list / session.open / session.send 等经 desktop IPC
