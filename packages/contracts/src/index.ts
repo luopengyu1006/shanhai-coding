@@ -25,6 +25,7 @@ export * from './types/pending-input.ts';
 export * from './types/permission.ts';
 export * from './types/plugin.ts';
 export * from './types/provider.ts';
+export * from './types/remote.ts';
 export * from './types/retrieval-search.ts';
 export * from './types/run.ts';
 export * from './types/semantic-index.ts';

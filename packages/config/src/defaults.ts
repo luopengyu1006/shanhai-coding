@@ -81,6 +81,40 @@ export interface TelemetryConfig {
   traceRetentionDays: number;
 }
 
+/** §remote-v1：飞书远程控制的项目别名（手机端只能从这里选项目）。 */
+export interface RemoteProjectConfig {
+  alias: string;
+  label: string;
+  workspaceRoot: string;
+}
+
+/** §remote-v1：飞书远程控制配置。 */
+export interface RemoteFeishuConfig {
+  enabled: boolean;
+  appId: string;
+  /** SecretStore 里的键名；app_secret 不明文落 config。 */
+  appSecretRef: string;
+  /** 白名单（open_id）；空 = 拒绝所有人（fail-closed）。 */
+  allowedOpenIds: string[];
+  projects: RemoteProjectConfig[];
+  defaultProject: string | null;
+  /** ask_user 挂起超时（毫秒）；默认 24h。 */
+  askUserTimeoutMs: number;
+  /** 权限审批超时（毫秒）；默认 30min。 */
+  permissionTimeoutMs: number;
+  /** 进度卡片原地更新节流（毫秒）；默认 5s。 */
+  progressUpdateMs: number;
+  /** 远程是否允许「本会话记住」（critical 仍强制 once）。 */
+  allowSessionScope: boolean;
+  /** 群聊模式：topic = 仅话题群；off = 只支持单聊。 */
+  groupMode: 'topic' | 'off';
+  historyExportFormat: 'markdown';
+}
+
+export interface RemoteConfig {
+  feishu: RemoteFeishuConfig;
+}
+
 export interface AppConfig {
   routing: RoutingConfig;
   context: ContextConfig;
@@ -93,6 +127,7 @@ export interface AppConfig {
   title: TitleConfig;
   chat: ChatConfig;
   telemetry: TelemetryConfig;
+  remote: RemoteConfig;
 }
 
 export const DEFAULT_CONFIG: AppConfig = {
@@ -160,5 +195,21 @@ export const DEFAULT_CONFIG: AppConfig = {
     redactKeys: ['apiKey', 'token', 'secret', 'password', 'authorization'],
     logRetentionDays: 14,
     traceRetentionDays: 14,
+  },
+  remote: {
+    feishu: {
+      enabled: false,
+      appId: '',
+      appSecretRef: 'feishu.appSecret',
+      allowedOpenIds: [],
+      projects: [],
+      defaultProject: null,
+      askUserTimeoutMs: 24 * 60 * 60 * 1000,
+      permissionTimeoutMs: 30 * 60 * 1000,
+      progressUpdateMs: 5_000,
+      allowSessionScope: true,
+      groupMode: 'topic',
+      historyExportFormat: 'markdown',
+    },
   },
 };

@@ -94,6 +94,31 @@ export const TelemetryConfigSchema = z.object({
   traceRetentionDays: z.number().int().positive(),
 });
 
+export const RemoteProjectConfigSchema = z.object({
+  alias: z.string().min(1),
+  label: z.string().min(1),
+  workspaceRoot: z.string().min(1),
+});
+
+export const RemoteFeishuConfigSchema = z.object({
+  enabled: z.boolean(),
+  appId: z.string(),
+  appSecretRef: z.string().min(1),
+  allowedOpenIds: z.array(z.string()),
+  projects: z.array(RemoteProjectConfigSchema),
+  defaultProject: z.string().min(1).nullable(),
+  askUserTimeoutMs: z.number().int().positive(),
+  permissionTimeoutMs: z.number().int().positive(),
+  progressUpdateMs: z.number().int().positive(),
+  allowSessionScope: z.boolean(),
+  groupMode: z.enum(['topic', 'off']),
+  historyExportFormat: z.literal('markdown'),
+});
+
+export const RemoteConfigSchema = z.object({
+  feishu: RemoteFeishuConfigSchema,
+});
+
 export const AppConfigSchema = z.object({
   routing: RoutingConfigSchema,
   context: ContextConfigSchema,
@@ -107,6 +132,7 @@ export const AppConfigSchema = z.object({
   title: TitleConfigSchema,
   chat: ChatConfigSchema,
   telemetry: TelemetryConfigSchema,
+  remote: RemoteConfigSchema,
 });
 
 export type AppConfigInput = z.input<typeof AppConfigSchema>;

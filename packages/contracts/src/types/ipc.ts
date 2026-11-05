@@ -254,7 +254,12 @@ export type IpcChannel =
   | 'shanhai.mission.abort'
   | 'shanhai.mission.report'
   | 'shanhai.mission.history'
-  | 'shanhai.mission.pickDoc';
+  | 'shanhai.mission.pickDoc'
+  // §remote-settings — 飞书远程机器人配置（desktop 主进程直挂，IPC_ROUTER_SKIPLIST）
+  | 'shanhai.remoteSettings.get'
+  | 'shanhai.remoteSettings.set'
+  | 'shanhai.remoteSettings.status'
+  | 'shanhai.remoteSettings.restart';
 
 export interface IpcRequestEnvelope<TParams = unknown> {
   channel: IpcChannel;
@@ -1047,6 +1052,11 @@ export const IPC_WHITELIST: readonly IpcChannel[] = [
   'shanhai.mission.report',
   'shanhai.mission.history',
   'shanhai.mission.pickDoc',
+  // §remote-settings — 飞书机器人配置（主进程直挂）
+  'shanhai.remoteSettings.get',
+  'shanhai.remoteSettings.set',
+  'shanhai.remoteSettings.status',
+  'shanhai.remoteSettings.restart',
 ];
 
 /**
@@ -1117,6 +1127,11 @@ export const IPC_ROUTER_SKIPLIST: readonly IpcChannel[] = [
   'shanhai.mission.report',
   'shanhai.mission.history',
   'shanhai.mission.pickDoc',
+  // §remote-settings — 飞书机器人配置（主进程直挂，不参与 runtime 业务流）
+  'shanhai.remoteSettings.get',
+  'shanhai.remoteSettings.set',
+  'shanhai.remoteSettings.status',
+  'shanhai.remoteSettings.restart',
 ];
 
 // ───── §19 M5-17 / ADR-0051 Trace 浏览器 IPC envelope ─────────────────────
