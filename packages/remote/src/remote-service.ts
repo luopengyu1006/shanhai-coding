@@ -104,6 +104,8 @@ export class RemoteService {
   private readonly progress = new Map<string, ProgressState>();
   private readonly partialAnswers = new Map<string, Record<string, string>>();
   private readonly lastMessageByThread = new Map<string, string>();
+  /** 已处理的审批 requestId → 结果文案（飞书回调重试时幂等回放） */
+  private readonly resolvedPermissions = new Map<string, string>();
   private readonly launcherMessage = new Map<string, string>();
   private readonly subscriptions = new Map<string, () => void>();
   private readonly ensureInFlight = new Set<string>();
@@ -814,6 +816,9 @@ export class RemoteService {
   private permissionAction(action: FeishuInboundAction): FeishuActionResponse {
     const requestId = String(action.value['requestId'] ?? '');
     const decision = String(action.value['decision'] ?? 'deny');
+    this.logger(
+      `[remote] perm action request=${requestId || '(none)'} decision=${decision} form=${JSON.stringify(action.formValue)}`,
+    );
     if (
       decision !== 'allow' &&
       decision !== 'deny' &&
@@ -825,13 +830,6 @@ export class RemoteService {
       return { toast: { type: 'error', content: '无效决策' } };
     }
     const reason = (action.formValue['reason'] ?? '').trim();
-    const ok = this.deps.runtime.decidePermission({
-      requestId,
-      decision,
-      ...(reason.length > 0 ? { reason } : {}),
-    });
-    if (!ok) return { toast: { type: 'error', content: '审批已超时或已被处理' } };
-    this.markResolved(requestId, decision);
     const label =
       decision === 'allow'
         ? '已允许（本次）'
@@ -846,6 +844,48 @@ export class RemoteService {
                 : reason.length > 0
                   ? `已拒绝：${reason}`
                   : '已拒绝';
+
+    // §remote-perm-ack：重复点击 / 飞书回调重试 —— 同一个 requestId 已经处理过就直接回放结果，
+    //   否则第二次会拿到「已超时或已被处理」的错误提示。
+    const prior = this.resolvedPermissions.get(requestId);
+    if (prior !== undefined) {
+      return {
+        toast: { type: 'success', content: prior },
+        card: rawCard(buildNoticeCard({ title: '审批完成', content: prior, template: 'grey' })),
+      };
+    }
+    // 记录已不在 open 状态 → 真的过期了
+    let state: string | null = null;
+    try {
+      state = this.deps.repo.getPending(requestId)?.state ?? null;
+    } catch {
+      state = null;
+    }
+    if (state !== null && state !== 'open') {
+      return { toast: { type: 'error', content: '该审批已过期或已在其他地方处理' } };
+    }
+
+    // 关键：先把 ack 还给飞书，再释放挂起的工具调用。
+    //   放行会唤醒工具链路，重活跑在同一个事件循环里，同步 resolve 可能把回调响应拖过
+    //   飞书 3s 超时 → 客户端提示「操作失败」并重试。
+    setImmediate(() => {
+      try {
+        const ok = this.deps.runtime.decidePermission({
+          requestId,
+          decision,
+          ...(reason.length > 0 ? { reason } : {}),
+        });
+        if (!ok) this.logger(`[remote] permission resolve failed (expired?) request=${requestId}`);
+      } catch (e) {
+        this.logger('[remote] permission resolve error', e);
+      }
+    });
+    this.markResolved(requestId, decision);
+    this.resolvedPermissions.set(requestId, label);
+    if (this.resolvedPermissions.size > 100) {
+      const oldest = this.resolvedPermissions.keys().next().value;
+      if (oldest !== undefined) this.resolvedPermissions.delete(oldest);
+    }
     return {
       toast: { type: 'success', content: label },
       card: rawCard(buildNoticeCard({ title: '审批完成', content: label, template: 'grey' })),

@@ -532,6 +532,7 @@ describe('RemoteService', () => {
       value: { k: 'perm.decide', requestId: 'p-1', decision: 'deny' },
       formValue: { reason: '命令范围太大' },
     });
+    await new Promise((resolve) => setImmediate(resolve));
     expect(runtime.decided[0]).toEqual({
       requestId: 'p-1',
       decision: 'deny',
@@ -547,7 +548,31 @@ describe('RemoteService', () => {
       value: { k: 'perm.decide', requestId: 'p-2', decision: 'allow_global' },
       formValue: {},
     });
+    await new Promise((resolve) => setImmediate(resolve));
     expect(runtime.decided[1]?.decision).toBe('allow_global');
+  });
+
+  it('审批：重复点击同一请求幂等回放，不重复决策也不报错', async () => {
+    const { service, runtime } = makeService({ allowBroadScope: true });
+    const svc = service as unknown as {
+      onCardAction: (a: FeishuInboundAction) => Promise<{ toast?: { content: string } }>;
+    };
+    const action: FeishuInboundAction = {
+      eventId: 'act:once',
+      messageId: 'om_perm',
+      chatId: 'chat_1',
+      chatType: 'p2p',
+      threadKey: 'chat_1',
+      sender: { openId: 'ou_user' },
+      value: { k: 'perm.decide', requestId: 'p-9', decision: 'allow' },
+      formValue: {},
+    };
+    const first = await svc.onCardAction(action);
+    const second = await svc.onCardAction({ ...action, eventId: 'act:once-again' });
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(first.toast?.content).toBe('已允许（本次）');
+    expect(second.toast?.content).toBe('已允许（本次）');
+    expect(runtime.decided).toHaveLength(1);
   });
 
   it('/sessions 列出同项目的桌面会话', async () => {
