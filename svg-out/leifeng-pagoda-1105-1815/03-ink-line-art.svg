@@ -12,7 +12,7 @@
     <rect x="0" y="0" width="800" height="1000" fill="#F8F3E7"/>
     <circle cx="400" cy="290" r="130" fill="#C0392B" opacity="0.09" stroke="#2A2622" stroke-width="1.6"/>
     <path d="M 0 872 C 70 872 96 810 158 806 C 220 802 246 842 306 848 C 366 854 400 828 470 824 C 540 820 584 852 644 856 C 704 860 752 828 800 826 L 800 872 Z" fill="#BFB8A8" opacity="0.45"/>
-    <path d="M 0 872 C 70 872 96 810 158 806 C 220 802 246 842 306 848 C 366 854 400 828 470 824 C 540 820 584 852 644 856 C 704 860 752 828 800 826" fill="none" stroke="#2A2622" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round" fill="none"/>
+    <path d="M 0 872 C 70 872 96 810 158 806 C 220 802 246 842 306 848 C 366 854 400 828 470 824 C 540 820 584 852 644 856 C 704 860 752 828 800 826" fill="none" stroke="#2A2622" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round"/>
     <rect x="0" y="872" width="800" height="128" fill="#B7CBC8" opacity="0.28"/>
     <path d="M 60 906 L 250 906 M 300 934 L 520 934 M 120 962 L 380 962 M 430 986 L 700 986" stroke="#2A2622" stroke-width="1.6" stroke-linecap="round" opacity="0.55" fill="none"/>
     <rect x="0" y="0" width="800" height="1000" filter="url(#i-paper)" opacity="0.07"/>
