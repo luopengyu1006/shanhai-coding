@@ -16,6 +16,7 @@ import { MIGRATION_014_MEMORY_ROLLBACK_LOCK_SQL } from './migrations/014_memory_
 import { MIGRATION_015_PENDING_INPUT_SQL } from './migrations/015_pending_input.ts';
 import { MIGRATION_016_USAGE_CACHEABLE_TOKENS_SQL } from './migrations/016_usage_cacheable_tokens.ts';
 import { MIGRATION_017_TURN_CHECKPOINT_ASK_SQL } from './migrations/017_turn_checkpoint_ask.ts';
+import { MIGRATION_018_REMOTE_SQL } from './migrations/018_remote.ts';
 
 export interface Migration {
   version: number;
@@ -122,6 +123,12 @@ export const MIGRATIONS: readonly Migration[] = [
     version: 17,
     description: 'turn_checkpoint_ask',
     sql: MIGRATION_017_TURN_CHECKPOINT_ASK_SQL,
+  },
+  // §remote-v1：飞书远程控制层的会话绑定 / 待办映射 / 事件幂等
+  {
+    version: 18,
+    description: 'remote_control',
+    sql: MIGRATION_018_REMOTE_SQL,
   },
 ];
 

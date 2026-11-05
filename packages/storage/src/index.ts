@@ -15,6 +15,7 @@ export * from './repos/memory-repository.ts';
 export * from './repos/memory-search-repository.ts';
 export * from './repos/pending-input-repository.ts';
 export * from './repos/prompt-transcript-repository.ts';
+export * from './repos/remote-repository.ts';
 export * from './repos/repository.ts';
 export * from './repos/session-lock-repository.ts';
 export * from './repos/session-repository.ts';
