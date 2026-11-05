@@ -40,7 +40,10 @@ import type {
 import { asHumanInputRequestId } from '@shanhai/contracts';
 import type { HumanInputPendingRecord, HumanInputPendingRepository } from '@shanhai/storage';
 
-const DEFAULT_TIMEOUT_MS = 5 * 60 * 1000;
+// v1（远程控制）：默认从 5 分钟调整为 24 小时 —— 用户离开电脑后用手机/飞书
+//   处理 ask_user 是核心场景，5 分钟会让几乎所有远程审核变成「超时失败」。
+//   需要更严格语义的调用方仍可通过 runtime opts.humanInputTimeoutMs 覆盖。
+const DEFAULT_TIMEOUT_MS = 24 * 60 * 60 * 1000;
 
 /** 进程内 resolver 与 SQLite row 双层追踪；resolver 给当前进程，row 给跨进程 + 重启恢复。 */
 interface PendingResolver {
@@ -140,38 +143,7 @@ export class SQLiteHumanInputBridge implements HumanInputBridge {
     };
 
     // 2) timeout：到点 resolve wait 为 timeout + DELETE row + 通知 orchestrator 收尾
-    rec.timer = this.setTimer(() => {
-      if (rec.settled) return;
-      rec.settled = true;
-      this.inflight.delete(requestId);
-      // repo.delete() 同步返 {ok}; SQLite fail-loud 通过底层 throw,
-      //   这里 wrap try/catch 不破坏 §0.1 hard rule 10.
-      try {
-        this.repo.delete(requestId);
-      } catch {
-        /* §0.1 hard rule 10 */
-      }
-      // §Bug5 §timeout-cleanup：先 resolve wait（已有 await 的人拿到结果），
-      //   然后 fire-and-forget 调 onTimeout 让 orchestrator 收尾 run。
-      //   onTimeout 调 abortRun + emit run.completed status='timeout'，全链路自动收尾。
-      //   失败也不影响 wait resolve —— 桥自身承诺的契约不依赖外部行为。
-      rec.resolve({
-        ok: false,
-        timeout: true,
-        error: `ask_user 超时（${timeoutMs}ms 未收到回答）`,
-      });
-      if (this.onTimeout) {
-        try {
-          this.onTimeout({
-            requestId: rec.requestId,
-            runId: rec.runId,
-            sessionId: rec.sessionId,
-          });
-        } catch {
-          // §0.1 hard rule 10：orchestrator 收尾失败也不重 throw 出去
-        }
-      }
-    }, timeoutMs);
+    this.armTimeout(rec, timeoutMs);
 
     this.inflight.set(requestId, rec);
 
@@ -201,6 +173,78 @@ export class SQLiteHumanInputBridge implements HumanInputBridge {
     }
 
     return { requestId, wait };
+  }
+
+  /**
+   * §remote-v1 §cross-restart-recovery：进程重启后把未过期的 human_input_pending
+   *   row 重新装进 inflight 表（resolver 是空实现 —— 旧 run 已随进程消失，没有
+   *   awaiter）。这样 `submit()` 不再返回 false，`Orchestrator.resumeHuman` 能用
+   *   row 里的 messageLog 起新一轮 run，用户 24h 内在手机上回答仍然有效。
+   *
+   *   * 必须在 sweepExpired() 之后调用（过期 row 先删掉）
+   *   * timeoutAt 非空 → 按剩余时间重挂定时器；null → 不超时
+   *   * 重复调用幂等（inflight 已有同 requestId 时跳过）
+   */
+  hydratePending(): { hydrated: number } {
+    let hydrated = 0;
+    const now = Date.now();
+    for (const row of this.repo.list()) {
+      if (this.inflight.has(row.requestId)) continue;
+      const remaining = row.timeoutAt === null ? null : Date.parse(row.timeoutAt) - now;
+      if (remaining !== null && (!Number.isFinite(remaining) || remaining <= 0)) continue;
+      let resolver: PendingResolver['resolve'] = () => undefined;
+      // wait 没有任何 awaiter；只为让接口形态保持一致（submit 仍会走 resolve）。
+      const wait = new Promise<HumanInputResult>((resolve) => {
+        resolver = resolve;
+      });
+      void wait;
+      const rec: PendingResolver = {
+        requestId: row.requestId,
+        sessionId: row.sessionId,
+        runId: row.runId,
+        resolve: resolver,
+        timer: null,
+        settled: false,
+      };
+      if (remaining !== null) this.armTimeout(rec, remaining);
+      this.inflight.set(row.requestId, rec);
+      hydrated += 1;
+    }
+    return { hydrated };
+  }
+
+  /** 统一 timeout 装配：request() 与 hydratePending() 共用，避免两份超时语义漂移。 */
+  private armTimeout(rec: PendingResolver, timeoutMs: number): void {
+    rec.timer = this.setTimer(() => {
+      if (rec.settled) return;
+      rec.settled = true;
+      this.inflight.delete(rec.requestId);
+      // repo.delete() 同步返 {ok}; SQLite fail-loud 通过底层 throw,
+      //   这里 wrap try/catch 不破坏 §0.1 hard rule 10.
+      try {
+        this.repo.delete(rec.requestId);
+      } catch {
+        /* §0.1 hard rule 10 */
+      }
+      // §Bug5 §timeout-cleanup：先 resolve wait（已有 await 的人拿到结果），
+      //   然后 fire-and-forget 调 onTimeout 让 orchestrator 收尾 run。
+      rec.resolve({
+        ok: false,
+        timeout: true,
+        error: `ask_user 超时（${timeoutMs}ms 未收到回答）`,
+      });
+      if (this.onTimeout) {
+        try {
+          this.onTimeout({
+            requestId: rec.requestId,
+            runId: rec.runId,
+            sessionId: rec.sessionId,
+          });
+        } catch {
+          // §0.1 hard rule 10：orchestrator 收尾失败也不重 throw 出去
+        }
+      }
+    }, timeoutMs);
   }
 
   /**

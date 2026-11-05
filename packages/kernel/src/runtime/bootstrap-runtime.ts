@@ -108,6 +108,7 @@ import {
   openDb,
   PendingInputRepository,
   PromptTranscriptRepository,
+  RemoteRepository,
   runMigrations,
   SessionLockRepository,
   SessionRepository,
@@ -202,6 +203,8 @@ export interface RuntimeHandle {
   humanInput: SQLiteHumanInputBridge;
   // §human-input：SQLite-backed 的 human_input_pending 行 repo，给 IPC 路由直接读。
   humanInputRepo: HumanInputPendingRepository;
+  /** §remote-v1：飞书远程控制层（绑定 / 待办映射 / 事件幂等）持久化句柄。 */
+  remoteRepo: RemoteRepository;
   // P2：运行中排队消息持久化 repo（desktop IPC 队列的落盘适配器）
   pendingInputRepo: PendingInputRepository;
   // M5-02.1：快照时机调度器（构造完成待 orchestrator 接入）
@@ -407,6 +410,12 @@ export interface RuntimeBootstrapOptions {
   permissionClassifier?: 'llm' | 'heuristic' | 'off';
   /** 分类器单次调用超时（毫秒，默认 8000） */
   permissionClassifierTimeoutMs?: number;
+  /**
+   * §remote-v1：ask_user 挂起默认超时（毫秒）。
+   *   缺省 = SQLiteHumanInputBridge 的 24 小时（手机远程审核场景）。
+   *   desktop / daemon 可用 config.remote.askUserTimeoutMs 覆盖。
+   */
+  humanInputTimeoutMs?: number;
   // M3-02：测试旁路开关。当为 true 时 bootstrapRuntime 用 MockLocalEmbeddingAdapter
   //   替代 OnnxLocalEmbeddingAdapter（避免测试环境必须下载真实 ONNX 模型）。
   //   生产代码路径不应设置此标志（QQ-0006/ADR-0018：禁止静默占位）。
@@ -763,7 +772,14 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
   //   —— messageLog 存在 pending row.message_log_json 里，resumeHuman 直接读。
   //   process startup 时 sweepExpired 把上次进程没 resolve 的僵尸 row 清掉。
   const humanInputRepo = new HumanInputPendingRepository(db);
-  const humanInput = new SQLiteHumanInputBridge({ repo: humanInputRepo });
+  // §remote-v1：远程控制层持久化（migration 018）
+  const remoteRepo = new RemoteRepository(db);
+  const humanInput = new SQLiteHumanInputBridge({
+    repo: humanInputRepo,
+    ...(opts.humanInputTimeoutMs !== undefined
+      ? { defaultTimeoutMs: opts.humanInputTimeoutMs }
+      : {}),
+  });
   // process startup sweep：清理上次进程的 timeout 残留，避免重启后弹卡全是僵尸。
   humanInput.sweepExpired();
   // §human-input 兼容：保留 InMemoryResumeStore 引用避免 runtime 类型破坏，但实际
@@ -1184,6 +1200,10 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
         });
     },
   );
+  // §remote-v1 §cross-restart-recovery：把未过期的 pending row 重新装回 inflight，
+  //   让「重启后用户再回答 ask_user」仍能 resumeHuman（否则 submit 返回 false）。
+  //   必须在 sweepExpired() 之后、onTimeout 装配之后执行。
+  humanInput.hydratePending();
   const pool = buildRuntimePool(sessionLockRepo, orchestrator, opts, onSessionReleased);
   // §9.5：MCP 桥接时机点。runtime 已 ready、toolRegistry 已注册 builtin 但 orchestrator 还未消费；
   //   CLI/desktop 在这里连 McpBridge + attachToRegistry(registry) → MCP 工具对后续 select() 立即可见
@@ -1214,6 +1234,7 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
     // §human-input §cross-restart-recovery：暴露 SQLite bridge + repo 给 desktop IPC。
     humanInput,
     humanInputRepo,
+    remoteRepo,
     pendingInputRepo,
     snapshotSelector,
     snapshotTiming,
