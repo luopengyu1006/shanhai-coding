@@ -26,6 +26,29 @@ interface GuardResult {
 //   LICENSES.chromium.html 等 CRLF 文件）。它已被 .gitignore 排除，但 walk() 只看
 //   目录名不读 gitignore —— 不跳过会让打包后守卫恒定误报。
 const IGNORE_DIRS = new Set(['node_modules', 'dist', '.git', 'tmp', 'release']);
+
+// 守卫只管「受版本控制」的文件（守卫说明第 ③ 条原文：全部受版本文本文件）。
+//   walk() 按目录名跳过 node_modules/dist 等，但仍会扫到已被 .gitignore 排除的目录
+//   （打包验证产物 release-verify/、业务文档目录 工时评估/ 与 需求方案/）——
+//   这些目录里有 Excel 导出的 CSV（带 BOM）与 docx，不该被编码守卫判违规。
+//   用 git ls-files 取受版本文件，从根上与守卫语义对齐，也免掉逐个补 IGNORE_DIRS。
+function listTrackedFiles(): string[] {
+  try {
+    const stdout = execFileSync('git', ['ls-files', '-z'], {
+      cwd: ROOT,
+      encoding: 'utf-8',
+      maxBuffer: 64 * 1024 * 1024,
+    });
+    return stdout
+      .split('\0')
+      .filter((rel) => rel.length > 0)
+      .map((rel) => resolve(ROOT, rel));
+  } catch {
+    // 非 git 仓库 / git 不可用 → 回退到目录遍历（保持守卫可用，不静默跳过）
+    return walk(ROOT);
+  }
+}
+
 // 随包二进制（MinGit / rg / 模型）落在 resources/{bin,models,native} 下，全是下载产物
 //   且已被 .gitignore 排除；它们自带 CRLF 的 LICENSE.txt，不跳过会让守卫在
 //   「下载过随包 git」的机器上恒定误报（与上面 release 目录同一类问题）。
@@ -121,7 +144,7 @@ export function guardPnpmConfig(): GuardResult {
 
 export function guardEncoding(): GuardResult {
   const details: string[] = [];
-  const files = walk(ROOT);
+  const files = listTrackedFiles();
   for (const f of files) {
     const ext = extname(f);
     const buf = readFileSync(f);
