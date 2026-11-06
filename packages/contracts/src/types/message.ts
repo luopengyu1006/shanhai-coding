@@ -1,3 +1,4 @@
+import type { AttachmentKind, AttachmentStatus } from './attachment.ts';
 import type {
   ArtifactId,
   Bytes,
@@ -24,6 +25,24 @@ export type ContentPart =
       summary: string;
       bytes: Bytes;
       preview: string;
+    }
+  /**
+   * 用户附件元数据（正文不进消息文本）。
+   * history 回放据此渲染附件胶囊；LLM 侧由 history 投影转成一行 manifest。
+   */
+  | {
+      type: 'attachment_ref';
+      attachmentId: string;
+      name: string;
+      mimeType: string;
+      kind: AttachmentKind;
+      bytes: Bytes;
+      status: AttachmentStatus;
+      artifactId?: ArtifactId;
+      artifactAlias?: string;
+      tokens?: TokenCount;
+      sections?: number;
+      media?: number;
     }
   | { type: 'tool_use'; id: ToolCallId; name: string; input: unknown }
   | {

@@ -1,4 +1,5 @@
 import type { AgentEvent } from './agent-event.ts';
+import type { AttachmentSummary, SessionSendAttachment } from './attachment.ts';
 import type { IsoTimestamp, ProfileId, RunId, SessionId, TaskId } from './ids.ts';
 import type { PendingInput, SendMode } from './pending-input.ts';
 import type {
@@ -339,18 +340,13 @@ export interface SessionSendParams {
    * §M4-18-a — 输入框附件。
    *   - image：data 为纯 base64（不含 `data:` 前缀）；主进程转成
    *     `ContentPart{type:'image'}` 落库，并在 LlmMessage.parts 里作为 vision part 发给模型；
-   *   - file：本期仅承载文本类文件（内容已在 renderer 内联进 text），预留 kind；
-   *   - 运行中（有 active run / 会话待答）带图片的发送会被显式拒绝（E_BAD_REQUEST），
-   *     排队通道不承载图片，避免静默丢失。
+   *   - text：文本类文件 / 粘贴的长文本，正文由主进程 ingest 后外置到 ArtifactStore，
+   *     消息文本只保留用户输入 + 附件清单；
+   *   - file：二进制文件，优先携带本地绝对路径，由主进程解析（docx 等）；
+   *   - 运行中（有 active run / 会话待答）带附件的发送会被显式拒绝（E_BAD_REQUEST），
+   *     排队通道不承载附件，避免静默丢失。
    */
-  attachments?: Array<{
-    kind: 'image' | 'audio' | 'file';
-    mimeType: string;
-    /** 纯 base64（image） */
-    data: string;
-    /** 展示名（可选；缺省由主进程补 "图片"） */
-    name?: string;
-  }>;
+  attachments?: SessionSendAttachment[];
 }
 
 export interface PermissionDecideParams {
@@ -555,6 +551,8 @@ export interface SessionSendResult {
   pending?: PendingInput;
   /** queued=true 时该会话当前的完整队列 */
   pendingAll?: readonly PendingInput[];
+  /** 本次发送附件的解析摘要（供 UI 提示 unsupported / 大文件等） */
+  attachments?: AttachmentSummary[];
 }
 
 /** shanhai.session.pending.list params */

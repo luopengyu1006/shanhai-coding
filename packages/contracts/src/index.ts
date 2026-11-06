@@ -4,6 +4,7 @@ export * from './errors/index.ts';
 export * from './schemas/enums.ts';
 export * from './schemas/ids.ts';
 export * from './types/agent-event.ts';
+export * from './types/attachment.ts';
 export * from './types/checkpoint.ts';
 export * from './types/chunk.ts';
 export * from './types/command.ts';
