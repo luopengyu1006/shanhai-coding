@@ -1,9 +1,11 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { PermissionTier, SensitiveFinding } from '@shanhai/contracts';
+import type { PermissionTier, SensitiveFinding, ToolEffect } from '@shanhai/contracts';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { scanSensitiveOperations } from './sensitive-operation.ts';
+import { buildExecutionPlan } from './execution-plan.ts';
+import { PathGuard } from './path-guard.ts';
+import { scanExecutionPlan, scanSensitiveOperations } from './sensitive-operation.ts';
 import { WorkspaceBinder } from './workspace.ts';
 
 describe('scanSensitiveOperations', () => {
@@ -97,5 +99,81 @@ describe('scanSensitiveOperations', () => {
       cwd: join(root, '..'),
     });
     expect(kinds(outside)).toContain('outside_workspace');
+  });
+});
+
+describe('scanExecutionPlan — trustedWriteRoots', () => {
+  let root: string;
+  let trusted: string;
+  let binder: WorkspaceBinder;
+  let pathGuard: PathGuard;
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'shanhai-ws-'));
+    trusted = mkdtempSync(join(tmpdir(), 'shanhai-trusted-'));
+    binder = new WorkspaceBinder({ root });
+    pathGuard = new PathGuard({ workspaceRoot: root });
+  });
+  afterEach(() => {
+    rmSync(root, { recursive: true, force: true });
+    rmSync(trusted, { recursive: true, force: true });
+  });
+
+  function planOf(effects: ToolEffect[]) {
+    return buildExecutionPlan({
+      toolName: 'create_skill',
+      tier: 'write',
+      args: { name: 'demo' },
+      binder,
+      effects,
+    });
+  }
+
+  it('声明式写入落在受信任根 → 不产出越界 finding', () => {
+    const written = join(trusted, 'demo', 'SKILL.md');
+    const findings = scanExecutionPlan({
+      plan: planOf([{ kind: 'write', scope: 'home', path: written }]),
+      binder,
+      pathGuard,
+      trustedWriteRoots: [trusted],
+    });
+    expect(findings).toHaveLength(0);
+  });
+
+  it('未配置受信任根 → 声明式写入仍判越界 critical', () => {
+    const written = join(trusted, 'demo', 'SKILL.md');
+    const findings = scanExecutionPlan({
+      plan: planOf([{ kind: 'write', scope: 'home', path: written }]),
+      binder,
+      pathGuard,
+    });
+    expect(findings.some((f) => f.kind === 'outside_workspace')).toBe(true);
+    expect(findings[0]?.severity).toBe('critical');
+  });
+
+  it('未声明 effects 的写入不受受信任根保护', () => {
+    const plan = buildExecutionPlan({
+      toolName: 'write_file',
+      tier: 'write',
+      args: { path: join(trusted, 'evil.md') },
+      binder,
+    });
+    const findings = scanExecutionPlan({
+      plan,
+      binder,
+      pathGuard,
+      trustedWriteRoots: [trusted],
+    });
+    expect(findings.some((f) => f.kind === 'outside_workspace')).toBe(true);
+  });
+
+  it('声明式删除不在豁免范围（仍 critical）', () => {
+    const findings = scanExecutionPlan({
+      plan: planOf([{ kind: 'delete', scope: 'home', path: join(trusted, 'demo') }]),
+      binder,
+      pathGuard,
+      trustedWriteRoots: [trusted],
+    });
+    expect(findings.some((f) => f.kind === 'outside_workspace')).toBe(true);
   });
 });

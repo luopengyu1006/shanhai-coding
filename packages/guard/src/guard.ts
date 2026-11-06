@@ -1,3 +1,4 @@
+import { resolve as resolvePath } from 'node:path';
 import type {
   AllowScope,
   AuthorizeOutcome,
@@ -24,11 +25,11 @@ import { type CacheStats, DecisionCache, makeDecisionKey } from './decision-cach
 import {
   buildExecutionPlan,
   type ExecutionPlan,
+  type PlannedPath,
   planHasOnlyReadonlyCommands,
-  planOutsideWorkspace,
 } from './execution-plan.ts';
 import { PathGuard } from './path-guard.ts';
-import { normalizePath } from './paths.ts';
+import { isPathInside, normalizePath } from './paths.ts';
 import { scanExecutionPlan } from './sensitive-operation.ts';
 import { canonicalizeWorkspaceRoot, WorkspaceBinder } from './workspace.ts';
 
@@ -73,6 +74,14 @@ export interface GuardDecisionEvent {
 export interface GuardOptions {
   workspaceRoot: string;
   additionalRoots?: string[];
+  /**
+   * 受信任写根（技能 / 用户级配置目录，必须为绝对路径）。
+   *   只对「工具声明了 effects」的写路径生效：声明路径落在这些根内时不判越界，
+   *   从而让 create_skill(scope=user) 这类已知语义的工具免审核。
+   *   与 additionalRoots 的区别：不放开 run_command / write_file 等任意工具，
+   *   删除（intent=delete）也不在豁免范围内。
+   */
+  trustedWriteRoots?: string[];
   /** 权限决策缓存；默认开启，可用 enabled:false 关闭 */
   cache?: GuardCacheOptions;
   /** 审批模式；缺省 balanced */
@@ -95,6 +104,7 @@ export interface GuardOptions {
 export class Guard {
   private readonly workspaceRoot: string;
   private readonly additionalRoots: string[];
+  private readonly trustedWriteRoots: string[];
   private readonly binder: WorkspaceBinder;
   /** 按会话工作区根缓存 binder（多项目并行会话各用自己的边界判定） */
   private readonly binders = new Map<string, WorkspaceBinder>();
@@ -120,6 +130,9 @@ export class Guard {
   constructor(opts: GuardOptions) {
     this.workspaceRoot = opts.workspaceRoot;
     this.additionalRoots = opts.additionalRoots ?? [];
+    this.trustedWriteRoots = (opts.trustedWriteRoots ?? []).map((r) =>
+      normalizePath(resolvePath(r)),
+    );
     this.mode = opts.mode ?? 'balanced';
     this.reversibleDeletes = opts.reversibleDeletes ?? false;
     this.classifier = opts.classifier ?? null;
@@ -171,6 +184,7 @@ export class Guard {
       plan,
       binder,
       pathGuard: this.pathGuardFor(binder.root, binder),
+      ...(this.trustedWriteRoots.length > 0 ? { trustedWriteRoots: this.trustedWriteRoots } : {}),
     });
     const reversible = this.isReversible(plan, binder);
     const findings = this.applyReversibility(rawFindings, plan, binder, reversible);
@@ -267,6 +281,22 @@ export class Guard {
     return guard;
   }
 
+  /**
+   * 边界判定：所有路径都在工作区内，或属于「声明式写入 + 受信任写根」。
+   *   受信任根只豁免写路径（create_skill 的 $home/.dsh/skills 等）；
+   *   读 / 删除 / 未声明 effects 的路径仍按工作区边界处理。
+   */
+  private outsideBoundary(plan: ExecutionPlan, binder: WorkspaceBinder): boolean {
+    return plan.paths.some((p) => !binder.contains(p.absolute) && !this.isTrustedDeclaredWrite(p));
+  }
+
+  private isTrustedDeclaredWrite(path: PlannedPath): boolean {
+    if (this.trustedWriteRoots.length === 0) return false;
+    if (path.intent !== 'write') return false;
+    if (!path.source.startsWith('effects:')) return false;
+    return this.trustedWriteRoots.some((root) => isPathInside(root, path.absolute));
+  }
+
   private async decide(
     detail: PermissionDetail,
     findings: SensitiveFinding[],
@@ -285,7 +315,7 @@ export class Guard {
       return { allowed: true, via: 'run_allowance' };
     }
 
-    const insideWorkspace = !planOutsideWorkspace(plan, binder);
+    const insideWorkspace = !this.outsideBoundary(plan, binder);
     const onlyElevated = findings.every((f) => f.severity !== 'critical');
     const reversibleDestructive = this.canDowngradeDestructive(plan, binder);
 
@@ -491,7 +521,7 @@ export class Guard {
     if (plan.effectiveTier === 'destructive') {
       return { allowed: 'ask', request: detail, promptLevel: 'modal' };
     }
-    if (planOutsideWorkspace(plan, binder)) {
+    if (this.outsideBoundary(plan, binder)) {
       return { allowed: 'ask', request: detail, promptLevel: 'modal' };
     }
     return { allowed: true, via: 'yolo' };

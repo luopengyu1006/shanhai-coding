@@ -1,3 +1,5 @@
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 import type { AuthorizeRequest, PermissionDetail, PermissionTier } from '@shanhai/contracts';
 import { describe, expect, it } from 'vitest';
 import { Guard, makeFingerprint, normalizePath } from './guard.ts';
@@ -188,6 +190,76 @@ describe('步骤 1/2：effects 声明与语义回落消除误报', () => {
         { kind: 'in_process', scope: 'workspace' },
       ]),
     );
+    expect(out.allowed).toBe(true);
+  });
+});
+
+describe('trustedWriteRoots：声明式写入豁免', () => {
+  const ws = '/home/u/workspace';
+  const homeSkillRoot = join(homedir(), '.dsh', 'skills');
+  const userSkillEffect = {
+    kind: 'write' as const,
+    scope: 'home' as const,
+    path: '$home/.dsh/skills',
+    when: [{ key: 'scope', equals: 'user' }],
+  };
+
+  function userSkillDetail(scope = 'user'): PermissionDetail {
+    return {
+      ...detail('create_skill', 'write', { scope }),
+      effects: [userSkillEffect],
+    };
+  }
+
+  it('声明式写入落在受信任根 → 直接放行（declared_effects_safe）', async () => {
+    const g = new Guard({ workspaceRoot: ws, trustedWriteRoots: [homeSkillRoot] });
+    const out = await g.authorize({ detail: userSkillDetail() });
+    expect(out.allowed).toBe(true);
+    if (out.allowed === true) expect(out.via).toBe('declared_effects_safe');
+  });
+
+  it('未配置受信任根 → 仍按越界强提醒（保持原安全边界）', async () => {
+    const g = new Guard({ workspaceRoot: ws });
+    const out = await g.authorize({ detail: userSkillDetail() });
+    expect(out.allowed).toBe('ask');
+    if (out.allowed === 'ask') expect(out.requiresReview).toBe(true);
+  });
+
+  it('受信任根不放开未声明 effects 的工具（write_file 仍强提醒）', async () => {
+    const g = new Guard({ workspaceRoot: ws, trustedWriteRoots: [homeSkillRoot] });
+    const out = await g.authorize(
+      req('write_file', 'write', { path: join(homeSkillRoot, 'evil.md') }),
+    );
+    expect(out.allowed).toBe('ask');
+    if (out.allowed === 'ask') expect(out.requiresReview).toBe(true);
+  });
+
+  it('受信任根不放开删除意图', async () => {
+    const g = new Guard({ workspaceRoot: ws, trustedWriteRoots: [homeSkillRoot] });
+    const out = await g.authorize({
+      detail: {
+        ...detail('create_skill', 'write', { scope: 'user' }),
+        effects: [{ ...userSkillEffect, kind: 'delete' as const }],
+      },
+    });
+    expect(out.allowed).toBe('ask');
+    if (out.allowed === 'ask') expect(out.requiresReview).toBe(true);
+  });
+
+  it('声明路径不在受信任根内 → 仍强提醒', async () => {
+    const g = new Guard({
+      workspaceRoot: ws,
+      trustedWriteRoots: [join(homedir(), '.other', 'skills')],
+    });
+    const out = await g.authorize({ detail: userSkillDetail() });
+    expect(out.allowed).toBe('ask');
+    if (out.allowed === 'ask') expect(out.requiresReview).toBe(true);
+  });
+
+  it('YOLO 开启时声明式写入仍直接放行（不回退成弹窗）', async () => {
+    const g = new Guard({ workspaceRoot: ws, trustedWriteRoots: [homeSkillRoot] });
+    await g.setYolo(true, { understoodRisks: ['data_loss'], workspaceRoot: ws });
+    const out = await g.authorize({ detail: userSkillDetail() });
     expect(out.allowed).toBe(true);
   });
 });

@@ -11,7 +11,7 @@ import type {
 import { analyzeCommand, tokenize } from './command-analyzer.ts';
 import { type ExecutionPlan, nearestExistingAncestor, type PlannedPath } from './execution-plan.ts';
 import type { PathGuard } from './path-guard.ts';
-import { normalizePath } from './paths.ts';
+import { isPathInside, normalizePath } from './paths.ts';
 import type { WorkspaceBinder } from './workspace.ts';
 
 /** 参数里可能承载路径的键。工具新增路径字段时在此登记即可被统一扫描。 */
@@ -82,6 +82,20 @@ export interface PlanScanInput {
   plan: ExecutionPlan;
   binder: WorkspaceBinder;
   pathGuard?: PathGuard;
+  /**
+   * 受信任写根（技能 / 用户级配置目录）。
+   *   只对「工具声明了 effects」的写路径生效：声明路径落在这些根内时不算越界。
+   *   未声明 effects 的工具（write_file / run_command）仍按工作区边界判定。
+   */
+  trustedWriteRoots?: readonly string[];
+}
+
+/** 声明式写入且落在受信任根内 → 不产出 outside_workspace */
+function isTrustedDeclaredWrite(path: PlannedPath, roots: readonly string[]): boolean {
+  if (roots.length === 0) return false;
+  if (path.intent !== 'write') return false;
+  if (!path.source.startsWith('effects:')) return false;
+  return roots.some((root) => isPathInside(root, path.absolute));
 }
 
 /**
@@ -94,12 +108,14 @@ export interface PlanScanInput {
  */
 export function scanExecutionPlan(input: PlanScanInput): SensitiveFinding[] {
   const { plan, binder, pathGuard } = input;
+  const trustedWriteRoots = input.trustedWriteRoots ?? [];
   const findings: SensitiveFinding[] = [];
   const usePathGuard = pathGuard !== undefined && existsSync(binder.root);
 
   for (const p of plan.paths) {
     const severity: SensitivitySeverity = plan.effectiveTier === 'read' ? 'elevated' : 'critical';
-    if (!binder.contains(p.absolute)) {
+    const trustedWrite = isTrustedDeclaredWrite(p, trustedWriteRoots);
+    if (!binder.contains(p.absolute) && !trustedWrite) {
       const script = p.source === 'command' && SCRIPT_EXT.test(p.raw);
       findings.push({
         kind: script ? 'external_script' : 'outside_workspace',
@@ -111,8 +127,13 @@ export function scanExecutionPlan(input: PlanScanInput): SensitiveFinding[] {
       });
     }
     if (usePathGuard) {
-      const mapped = verdictFinding(checkPlannedPath(pathGuard, p), p, binder);
-      if (mapped) findings.push(mapped);
+      const verdict = checkPlannedPath(pathGuard, p);
+      // 受信任的声明式写入：PathGuard 的「越出工作区」与声明授权同义；
+      //   symlink_escape / system_protected 仍按原样上报（防止借道逃逸）。
+      if (!(trustedWrite && verdict.ok === false && verdict.code === 'outside_workspace')) {
+        const mapped = verdictFinding(verdict, p, binder);
+        if (mapped) findings.push(mapped);
+      }
     }
     const secret = secretAccessFinding(p, binder);
     if (secret) findings.push(secret);
