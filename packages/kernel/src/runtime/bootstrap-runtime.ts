@@ -194,6 +194,10 @@ export interface RuntimeHandle {
   sessionLockRepo: SessionLockRepository;
   sessionRepo: SessionRepository;
   eventStore: EventStore;
+  /** 附件 ingest 复用 runtime 的 ArtifactStore（与工具外部化同一实例，别名不重复）。 */
+  artifacts: ArtifactStore;
+  /** 附件原件落盘根目录（<dataDir>/attachments/...）。 */
+  dataDir: string;
   toolRegistry: ToolRegistry;
   pipeline: ToolPipeline;
   orchestrator: Orchestrator;
@@ -403,6 +407,12 @@ export interface RuntimeBootstrapOptions {
    *   strict  = 规则判不了就人工；balanced = 灰色区交给分类器；open = 除毁灭级全放行。
    */
   permissionMode?: import('@shanhai/contracts').PermissionMode;
+  /**
+   * 受信任写根（技能 / 用户级配置目录，绝对路径）。
+   *   仅对声明了 effects 的写入生效：create_skill(scope=user) 写 ~/.dsh/skills
+   *   不再被判越界弹窗；run_command / write_file 仍按工作区边界审核。
+   */
+  trustedWriteRoots?: string[];
   /**
    * 灰色区分类器实现：'llm'（默认，需 providers.chat）/ 'heuristic' / 'off'。
    *   没有 provider 时 llm 自动降级为 heuristic（仍不会放行不确定操作）。
@@ -1228,6 +1238,8 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
     sessionLockRepo,
     sessionRepo,
     eventStore,
+    artifacts: artifactStore,
+    dataDir: opts.dataDir,
     toolRegistry,
     pipeline,
     orchestrator,
@@ -1395,6 +1407,9 @@ async function buildGuardAndYolo(
     mode: opts.permissionMode ?? 'balanced',
     classifier: buildPermissionClassifier(opts),
     onDecision: (event) => audit.record(event),
+    ...(opts.trustedWriteRoots !== undefined && opts.trustedWriteRoots.length > 0
+      ? { trustedWriteRoots: opts.trustedWriteRoots }
+      : {}),
   });
   if (opts.yolo?.enabled === true) {
     await guard.setYolo(true, {

@@ -364,14 +364,19 @@ export class SessionHistoryService {
     };
     if (typeof events.append !== 'function') return 0;
     // Message 形态：文本 part（可空）+ 额外多模态 part。
-    //   tokens：文本 1 字符 ≈ 0.28 token；图片按 §M4-18-a 固定估算 258 token/张。
+    //   tokens：文本 1 字符 ≈ 0.28 token；图片固定估算 258 token/张；
+    //   附件元数据只占一行清单，按 24 token/个估算。
     //   createdAt = 落库时间；meta 留空对象（renderer 不读历史 meta）。
     const parts = [...(text && text.length > 0 ? [{ type: 'text' as const, text }] : []), ...extra];
+    const extraTokens = extra.reduce(
+      (sum, p) => sum + (p.type === 'image' ? 258 : p.type === 'attachment_ref' ? 24 : 0),
+      0,
+    );
     const message = {
       id: asMessageId(newUuidV7()),
       role: 'user' as const,
       parts,
-      tokens: Math.ceil((text?.length ?? 0) / 3.6) + extra.length * 258,
+      tokens: Math.ceil((text?.length ?? 0) / 3.6) + extraTokens,
       createdAt: at,
       compactionLevel: 0,
       meta: {},

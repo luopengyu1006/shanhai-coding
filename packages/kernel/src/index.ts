@@ -1,5 +1,13 @@
 export const VERSION = '0.0.0';
 
+export * from './attachments/attachment-error.ts';
+export * from './attachments/attachment-ingest.ts';
+export * from './attachments/doc-extract.ts';
+export * from './attachments/docx-extract.ts';
+export * from './attachments/epub-extract.ts';
+export * from './attachments/html-text.ts';
+export * from './attachments/xlsx-extract.ts';
+export * from './attachments/zip-archive.ts';
 export * from './checkpoint/turn-checkpoint-service.ts';
 export * from './compactor/l1-compactor.ts';
 export * from './compactor/preserved-facts.ts';
