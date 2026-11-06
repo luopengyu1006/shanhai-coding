@@ -69,6 +69,13 @@ packages/desktop/.cache/
 
 stats.html
 
+# 打包验证产物：安装包 exe 与解包目录（生成物，不入版本控制）
+packages/desktop/release-verify/
+
+# 业务文档目录（非代码，不入版本控制）
+/工时评估/
+/需求方案/
+
 # F-2：shanhai run 真跑后的运行时产物（SQLite + backup manifest JSON）
 /.shanhai/
 # 桌面端 dev 模式的 userData（Electron userData 被重定向到这里，见 main.ts bootstrapElectronEntry）
