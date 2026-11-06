@@ -45,11 +45,14 @@ import { splitThinkTags } from '../lib/think-tags.ts';
  *   - text：文本附件不回显全文（text 附件已内联进 StoreMessage.text）
  */
 export interface StoreMessageAttachment {
-  kind: 'image' | 'text';
+  kind: 'image' | 'text' | 'file';
   name: string;
   mimeType: string;
   dataUrl?: string;
   size?: number;
+  /** 主进程解析状态（历史回放来自 attachment_ref） */
+  status?: 'ready' | 'needs_decision' | 'unsupported' | 'failed';
+  reason?: string;
 }
 
 /**

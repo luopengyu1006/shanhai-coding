@@ -181,13 +181,16 @@ const ROLE_AVATAR: Record<'user' | 'system' | 'assistant', string> = {
 // ─── User / system 简易气泡（assistant 已统一走 RunBubble，详见 useShanhaiActions.loadAndSeedSession） ─────
 
 export interface UserMessageAttachmentView {
-  kind: 'image' | 'text';
+  kind: 'image' | 'text' | 'file';
   name: string;
   mimeType: string;
   /** 图片附件的 dataURL 预览 */
   dataUrl?: string;
-  /** 文本附件字数 / 图片字节数 */
+  /** 文本附件字数 / 图片、文件字节数 */
   size?: number;
+  /** 主进程解析结果（历史回放来自 attachment_ref） */
+  status?: 'ready' | 'needs_decision' | 'unsupported' | 'failed';
+  reason?: string;
 }
 
 export interface UserMessageBubbleProps {
@@ -218,6 +221,13 @@ function formatAttachmentSize(a: UserMessageAttachmentView): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function attachmentStatusLabel(status: UserMessageAttachmentView['status']): string {
+  if (status === 'needs_decision') return '需确认';
+  if (status === 'unsupported') return '未解析';
+  if (status === 'failed') return '解析失败';
+  return '';
 }
 
 export function UserMessageBubble({
@@ -253,14 +263,17 @@ export function UserMessageBubble({
                   <img className="message-attachment-thumb" src={a.dataUrl} alt={a.name} />
                 ) : (
                   <span className="message-attachment-icon" aria-hidden="true">
-                    文
+                    {a.kind === 'file' ? '件' : '文'}
                   </span>
                 )}
                 <span className="message-attachment-meta">
-                  <span className="message-attachment-name" title={a.name}>
+                  <span className="message-attachment-name" title={a.reason ?? a.name}>
                     {a.name}
                   </span>
-                  <span className="message-attachment-size">{formatAttachmentSize(a)}</span>
+                  <span className="message-attachment-size">
+                    {formatAttachmentSize(a)}
+                    {attachmentStatusLabel(a.status) ? ` · ${attachmentStatusLabel(a.status)}` : ''}
+                  </span>
                 </span>
               </li>
             ))}

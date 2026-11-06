@@ -5,8 +5,9 @@
 //     - 粘贴 / 拖拽 / 选择文件 → 统一成 InputAttachment；
 //     - 图片超过 2MB 自动压缩（长边 ≤ 1568，JPEG 质量 0.85），避免 IPC / 上下文爆炸；
 //     - 粘贴的纯文本超过 PASTE_TEXT_ATTACH_THRESHOLD 字 → 转成文本附件（不再塞进
-//       textarea），发送时以带标题的分隔块拼进 user 文本，保证模型仍然读到全文；
-//     - 发送时图片走 `SessionSendParams.attachments`（base64），文本附件已内联进 text。
+//       textarea），正文由主进程 ingest 后外置，消息里只保留附件胶囊 + 清单；
+//     - 图片 / 文本 / 其它文件统一走 `SessionSendParams.attachments`，不再把正文
+//       拼进 user 文本（否则历史回放会把附件内容当成用户输入）。
 //
 //   本文件保持纯函数 + 极少 DOM 依赖（toDataURL / canvas 只在压缩分支使用），
 //   便于在 node 环境下做单测。
@@ -44,7 +45,25 @@ export interface TextAttachment {
   text: string;
 }
 
-export type InputAttachment = ImageAttachment | TextAttachment;
+/**
+ * 非文本文件（docx / pdf / 压缩包 / 超大文本等）。
+ *   - path：Electron 下由 preload 取到的本地绝对路径，主进程直接读盘；
+ *   - dataBase64：无本地路径时的兜底（仅小文件）；
+ *   - status：unsupported 表示当前环境无法获取内容，但附件仍会显示，不再静默消失。
+ */
+export interface FileAttachment {
+  id: string;
+  kind: 'file';
+  name: string;
+  mimeType: string;
+  size: number;
+  path?: string;
+  dataBase64?: string;
+  status: 'ready' | 'unsupported' | 'failed';
+  reason?: string;
+}
+
+export type InputAttachment = ImageAttachment | TextAttachment | FileAttachment;
 
 /** 发送给主进程的图片载荷（data 为纯 base64，不含 `data:` 前缀）。 */
 export interface SendImageAttachment {
@@ -52,6 +71,21 @@ export interface SendImageAttachment {
   name: string;
   mimeType: string;
   data: string;
+}
+
+export type SendDocumentAttachment =
+  | { kind: 'text'; name: string; mimeType: string; text: string; bytes: number }
+  | { kind: 'file'; name: string; mimeType: string; bytes: number; path?: string; data?: string };
+
+/** 文本附件读取上限：超过后不再在 renderer 里读全文，交给主进程按路径解析。 */
+export const MAX_TEXT_READ_BYTES = 4 * 1024 * 1024;
+
+/** 无路径时的 base64 兜底上限（再大就不适合走 IPC）。 */
+export const MAX_INLINE_FILE_BYTES = 16 * 1024 * 1024;
+
+export interface FileToAttachmentOptions {
+  /** Electron preload 暴露的 webUtils.getPathForFile */
+  getFilePath?: (file: File) => string;
 }
 
 let attachmentSeq = 0;
@@ -67,6 +101,10 @@ export function isImageAttachment(a: InputAttachment): a is ImageAttachment {
 
 export function isTextAttachment(a: InputAttachment): a is TextAttachment {
   return a.kind === 'text';
+}
+
+export function isFileAttachment(a: InputAttachment): a is FileAttachment {
+  return a.kind === 'file';
 }
 
 export function formatAttachmentBytes(bytes: number): string {
@@ -184,12 +222,88 @@ export function estimateDataUrlBytes(dataUrl: string): number {
 }
 
 /**
- * File → InputAttachment。
- *   图片：读 dataURL，必要时压缩；
- *   文本类文件：读全文（保留原文件名）；
- *   其它类型：返回 null（调用方提示不支持）。
+ * Electron 33 起 `File.path` 已移除，必须走 preload 暴露的 webUtils.getPathForFile。
+ * 浏览器 / dev 环境没有该 API 时返回空串，由小文件 base64 兜底。
  */
-export async function fileToAttachment(file: File): Promise<InputAttachment | null> {
+export function getLocalFilePath(file: File): string {
+  try {
+    const api = (globalThis as { shanhai?: { getFilePath?: (f: File) => string } }).shanhai;
+    return api?.getFilePath?.(file) ?? '';
+  } catch {
+    return '';
+  }
+}
+
+function stripDataUrlPrefix(dataUrl: string): string {
+  const comma = dataUrl.indexOf(',');
+  return comma >= 0 ? dataUrl.slice(comma + 1) : dataUrl;
+}
+
+/** 二进制文件 → FileAttachment：优先路径；无路径时小文件走 base64 兜底。 */
+async function makeFileAttachment(
+  file: File,
+  opts?: FileToAttachmentOptions,
+): Promise<FileAttachment> {
+  const name = file.name || '附件';
+  const mimeType = file.type || 'application/octet-stream';
+  const size = file.size;
+  const path = (opts?.getFilePath?.(file) ?? getLocalFilePath(file)).trim();
+  if (path.length > 0) {
+    return {
+      id: nextAttachmentId('file'),
+      kind: 'file',
+      name,
+      mimeType,
+      size,
+      path,
+      status: 'ready',
+    };
+  }
+  if (size > MAX_INLINE_FILE_BYTES) {
+    return {
+      id: nextAttachmentId('file'),
+      kind: 'file',
+      name,
+      mimeType,
+      size,
+      status: 'unsupported',
+      reason: `文件 ${formatAttachmentBytes(size)}，当前环境无法获取本地路径，改用“复制到工作区”让 agent 用 shell/skill 处理`,
+    };
+  }
+  try {
+    const dataUrl = await readFileAsDataUrl(file);
+    return {
+      id: nextAttachmentId('file'),
+      kind: 'file',
+      name,
+      mimeType,
+      size,
+      dataBase64: stripDataUrlPrefix(dataUrl),
+      status: 'ready',
+    };
+  } catch (e) {
+    return {
+      id: nextAttachmentId('file'),
+      kind: 'file',
+      name,
+      mimeType,
+      size,
+      status: 'failed',
+      reason: `读取失败：${(e as Error).message}`,
+    };
+  }
+}
+
+/**
+ * File → InputAttachment。任何文件都会产出一个可见附件：
+ *   图片：读 dataURL，必要时压缩；
+ *   文本类文件（≤4MB）：读全文；更大时走文件通道，由主进程解析；
+ *   其它类型：走文件通道（docx/pdf 等由主进程 ingest）。
+ */
+export async function fileToAttachment(
+  file: File,
+  opts?: FileToAttachmentOptions,
+): Promise<InputAttachment> {
   const mime = file.type || '';
   if (mime.startsWith('image/')) {
     const raw = await readFileAsDataUrl(file);
@@ -203,10 +317,10 @@ export async function fileToAttachment(file: File): Promise<InputAttachment | nu
       dataUrl: compressed.dataUrl,
     };
   }
-  if (isTextLikeFile(file)) {
+  if (isTextLikeFile(file) && file.size <= MAX_TEXT_READ_BYTES) {
     const text = await file.text();
     return {
-      id: nextAttachmentId('file'),
+      id: nextAttachmentId('text'),
       kind: 'text',
       name: file.name || '文本附件.txt',
       mimeType: mime || 'text/plain',
@@ -214,19 +328,58 @@ export async function fileToAttachment(file: File): Promise<InputAttachment | nu
       text,
     };
   }
-  return null;
+  return makeFileAttachment(file, opts);
 }
 
-/** 批量转换：失败 / 不支持的条目静默跳过（返回成功项）。 */
-export async function filesToAttachments(files: readonly File[]): Promise<InputAttachment[]> {
+/** 批量转换：单个失败返回带 failed 状态的附件，绝不静默丢弃。 */
+export async function filesToAttachments(
+  files: readonly File[],
+  opts?: FileToAttachmentOptions,
+): Promise<InputAttachment[]> {
   const out: InputAttachment[] = [];
   for (const f of files) {
     try {
-      const a = await fileToAttachment(f);
-      if (a) out.push(a);
-    } catch {
-      // 单个文件读失败不影响其它附件
+      out.push(await fileToAttachment(f, opts));
+    } catch (e) {
+      out.push({
+        id: nextAttachmentId('file'),
+        kind: 'file',
+        name: f.name || '附件',
+        mimeType: f.type || 'application/octet-stream',
+        size: f.size,
+        status: 'failed',
+        reason: `读取失败：${(e as Error).message}`,
+      });
     }
+  }
+  return out;
+}
+
+/** 文本 / 文件附件 → IPC 载荷。unsupported/failed 的条目不会发送（由 UI 提示用户）。 */
+export function toSendDocumentPayload(
+  attachments: readonly InputAttachment[],
+): SendDocumentAttachment[] {
+  const out: SendDocumentAttachment[] = [];
+  for (const a of attachments) {
+    if (isTextAttachment(a)) {
+      out.push({
+        kind: 'text',
+        name: a.name,
+        mimeType: a.mimeType,
+        text: a.text,
+        bytes: a.size,
+      });
+      continue;
+    }
+    if (!isFileAttachment(a) || a.status !== 'ready') continue;
+    out.push({
+      kind: 'file',
+      name: a.name,
+      mimeType: a.mimeType,
+      bytes: a.size,
+      ...(a.path ? { path: a.path } : {}),
+      ...(a.dataBase64 ? { data: a.dataBase64 } : {}),
+    });
   }
   return out;
 }

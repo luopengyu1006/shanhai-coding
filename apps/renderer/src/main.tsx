@@ -260,13 +260,15 @@ export interface AppProps {
     streaming?: boolean;
     /** P2 steer：该 user 消息是某 run 运行期间的插话（渲染排到该 run 之前） */
     steerRunId?: string;
-    /** §M4-18-a：user 消息附带的图片 / 文本附件 */
+    /** §M4-18-a：user 消息附带的图片 / 文本 / 文件附件（正文不在这里） */
     attachments?: Array<{
-      kind: 'image' | 'text';
+      kind: 'image' | 'text' | 'file';
       name: string;
       mimeType: string;
       dataUrl?: string;
       size?: number;
+      status?: 'ready' | 'needs_decision' | 'unsupported' | 'failed';
+      reason?: string;
     }>;
     meta?: {
       userChoice?: {

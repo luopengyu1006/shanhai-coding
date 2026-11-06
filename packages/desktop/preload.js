@@ -234,7 +234,7 @@ function cryptoRandomId() {
 // ── 主路径 ─────────────────────────────────────────────────────────
 try {
   // eslint-disable-next-line global-require
-  const { contextBridge, ipcRenderer } = require('electron');
+  const { contextBridge, ipcRenderer, webUtils } = require('electron');
 
   // 通用 invoke：包 envelope + 调 ipcRenderer.invoke
   async function invoke(channel, params) {
@@ -278,6 +278,15 @@ try {
       if (env && env.sessionId === sessionId) handler(env);
     });
 
+  // Electron 33 起 File.path 已移除，附件必须通过 webUtils 取本地路径。
+  const getFilePath = (file) => {
+    try {
+      return webUtils?.getPathForFile?.(file) ?? '';
+    } catch {
+      return '';
+    }
+  };
+
   const api = {
     invoke,
     subscribe,
@@ -286,6 +295,7 @@ try {
     onWindowState,
     onMissionEvent,
     getWhitelistedChannels: () => IPC_WHITELIST,
+    getFilePath,
   };
 
   contextBridge.exposeInMainWorld('shanhai', api);
@@ -309,6 +319,7 @@ try {
       onWindowState: noopUnsubscribe,
       onMissionEvent: noopUnsubscribe,
       getWhitelistedChannels: () => [],
+      getFilePath: () => '',
     });
   } catch (_e) {
     /* swallow */

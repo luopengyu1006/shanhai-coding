@@ -35,9 +35,9 @@ import { type asMessageId, asRunId, asToolCallId, EMPTY_RUN_USAGE } from '@shanh
 import { useCallback, useMemo, useRef } from 'react';
 import type { ShanhaiApi } from '../ipc/bridge.ts';
 import {
-  composeTextWithAttachments,
   type InputAttachment,
   isImageAttachment,
+  toSendDocumentPayload,
   toSendImagePayload,
 } from '../lib/attachments.ts';
 import { getLastActiveSessionId, saveDraft, setLastActiveSessionId } from '../lib/draft.ts';
@@ -356,6 +356,16 @@ function toStoreAttachment(a: InputAttachment): StoreMessageAttachment {
       size: a.size,
     };
   }
+  if (a.kind === 'file') {
+    return {
+      kind: 'file',
+      name: a.name,
+      mimeType: a.mimeType,
+      size: a.size,
+      status: a.status,
+      ...(a.reason ? { reason: a.reason } : {}),
+    };
+  }
   return { kind: 'text', name: a.name, mimeType: a.mimeType, size: a.size };
 }
 
@@ -519,15 +529,27 @@ export function useShanhaiActions(
       const displayText = text.trim();
       const attachmentList = attachments ?? [];
       const imagePayload = toSendImagePayload(attachmentList);
-      // §M4-18-a：文本附件内联进实际发送的 text（模型要读到全文）；
-      //   气泡回显仍只显示用户输入的文字 + 附件胶囊。
-      const value = composeTextWithAttachments(displayText, attachmentList);
-      if (!value && imagePayload.length === 0) return;
+      // 附件正文不再进 user 文本：文本/文件统一交给主进程 ingest，
+      //   消息落库只保留 displayText + attachment_ref（历史回放显示胶囊）。
+      const documentPayload = toSendDocumentPayload(attachmentList);
+      const sendPayload = [...imagePayload, ...documentPayload];
+      const value = displayText;
+      if (!value && sendPayload.length === 0) return;
+      const unsendable = attachmentList.filter((a) => a.kind === 'file' && a.status !== 'ready');
+      const unsendableNotice =
+        unsendable.length > 0
+          ? `**部分附件未发送**：\n${unsendable
+              .map((a) => `· ${a.name}：${a.kind === 'file' ? a.reason : '当前环境无法读取'}`)
+              .join('\n')}`
+          : '';
       void ensureActiveSession().then((sid) => {
         if (!sid) {
           // eslint-disable-next-line no-console
           console.warn('[shanhai:onSend] ensureActiveSession returned null');
           return;
+        }
+        if (unsendableNotice) {
+          appendMessage(sid, makeMessage('system', unsendableNotice));
         }
         // 真 sid 但还没订阅 → 这次送之前补一次 subscribe（幂等：模块级 SUBSCRIBED_SIDS 去重）
         ensureSubscribed(api, sid);
@@ -540,7 +562,7 @@ export function useShanhaiActions(
         //   §M4-18-a：带图片时主进程不做排队（会显式报错），这里乐观插入气泡，
         //   让用户能看到「自己发了什么 + 为什么失败」。
         const deferBubble =
-          running && (mode === 'auto' || mode === 'steer') && imagePayload.length === 0;
+          running && (mode === 'auto' || mode === 'steer') && sendPayload.length === 0;
         if (!deferBubble) appendMessage(sid, makeMessage('user', displayText, attachmentList));
         // §C+.7：取首条 user 文本（这里实际上就是 `value`，但走 store 读以防后续扩展），
         //   触发一次「标题生成」—— IPC 成功用回返的标题；失败走 renderer stub fallback。
@@ -549,11 +571,14 @@ export function useShanhaiActions(
         const isFirstUser = running ? priorCount === 0 : priorCount <= 1; // 算上刚 append 的那条 = 1
         if (isFirstUser) {
           // 纯附件输入：用 <100 字时优先取附件头（【附件 1：xxx.txt】），纯图片用「图片」。
-          requestTitle(api, store, sid, displayText || value || '图片', 32);
+          requestTitle(api, store, sid, displayText || attachmentList[0]?.name || '附件', 32);
         }
         if (!api) {
           setTimeout(() => {
-            appendMessage(sid, makeMessage('system', `[dev-only] ${DEV_FAKE_REPLY(value)}`));
+            appendMessage(
+              sid,
+              makeMessage('system', `[dev-only] ${DEV_FAKE_REPLY(value || '[附件]')}`),
+            );
           }, 600);
           return;
         }
@@ -570,7 +595,7 @@ export function useShanhaiActions(
               text: value,
               history: priorHistory,
               mode,
-              ...(imagePayload.length > 0 ? { attachments: imagePayload } : {}),
+              ...(sendPayload.length > 0 ? { attachments: sendPayload } : {}),
             },
             cryptoRandomId(),
           )
@@ -597,13 +622,13 @@ export function useShanhaiActions(
             );
             // 竞态兜底：renderer 判定空闲但主进程已有 run（E_CONFLICT）→ 强制入队重试。
             //   §M4-18-a：排队通道不承载图片附件，这里改为显式提示，避免图片静默丢失。
-            if (errCode === 'E_CONFLICT' && imagePayload.length > 0) {
+            if (errCode === 'E_CONFLICT' && sendPayload.length > 0) {
               appendMessage(
                 sid,
                 makeMessage(
                   'system',
-                  '**图片附件未能发送**：当前会话仍在运行中。\n\n' +
-                    '请等本轮任务结束后重新发送图片（运行中的普通文本仍可排队）。',
+                  '**附件未能发送**：当前会话仍在运行中。\n\n' +
+                    '请等本轮任务结束后重新发送附件（运行中的普通文本仍可排队）。',
                 ),
               );
               return;
@@ -1734,28 +1759,52 @@ function extractMessageId(ev: HistoryEventLite): string | null {
   return typeof id === 'string' && id.length > 0 ? id : null;
 }
 
-/** §M4-18-a：从历史 message.parts 还原图片附件（文本附件已内联进 text）。 */
+/** §M4-18-a：从历史 message.parts 还原图片 + 附件胶囊（正文不进消息文本）。 */
 function extractMessageAttachments(ev: HistoryEventLite): StoreMessageAttachment[] | undefined {
   if (ev.type !== 'message.appended') return undefined;
   const p = ev.payload as {
     message?: {
-      parts?: Array<{ type?: string; mimeType?: string; data?: string; name?: string }>;
+      parts?: Array<{
+        type?: string;
+        mimeType?: string;
+        data?: string;
+        name?: string;
+        kind?: string;
+        bytes?: number;
+        status?: string;
+      }>;
     };
   } | null;
   const parts = p?.message?.parts ?? [];
   const out: StoreMessageAttachment[] = [];
   for (const part of parts) {
-    if (part.type !== 'image') continue;
-    if (typeof part.mimeType !== 'string' || typeof part.data !== 'string') continue;
+    if (part.type === 'image') {
+      if (typeof part.mimeType !== 'string' || typeof part.data !== 'string') continue;
+      out.push({
+        kind: 'image',
+        name:
+          typeof part.name === 'string' && part.name.length > 0
+            ? part.name
+            : `图片 ${out.length + 1}`,
+        mimeType: part.mimeType,
+        dataUrl: `data:${part.mimeType};base64,${part.data}`,
+        size: Math.floor((part.data.length * 3) / 4),
+      });
+      continue;
+    }
+    if (part.type !== 'attachment_ref') continue;
+    if (typeof part.name !== 'string') continue;
+    const kind = part.kind === 'text' ? 'text' : 'file';
+    const status =
+      part.status === 'needs_decision' || part.status === 'unsupported' || part.status === 'failed'
+        ? part.status
+        : 'ready';
     out.push({
-      kind: 'image',
-      name:
-        typeof part.name === 'string' && part.name.length > 0
-          ? part.name
-          : `图片 ${out.length + 1}`,
-      mimeType: part.mimeType,
-      dataUrl: `data:${part.mimeType};base64,${part.data}`,
-      size: Math.floor((part.data.length * 3) / 4),
+      kind,
+      name: part.name,
+      mimeType: typeof part.mimeType === 'string' ? part.mimeType : 'application/octet-stream',
+      size: typeof part.bytes === 'number' ? part.bytes : 0,
+      status,
     });
   }
   return out.length > 0 ? out : undefined;

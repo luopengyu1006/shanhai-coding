@@ -16,6 +16,7 @@
 import type {
   AgentEvent,
   AllowScope,
+  AttachmentSummary,
   BudgetStatusResult,
   CacheHitSeriesResult,
   EmbeddingConsentCheckResult,
@@ -55,6 +56,7 @@ import type {
   SessionCacheHitRequestsResult,
   SessionCacheHitResult,
   SessionId,
+  SessionSendDocument,
   SkillActivatedView,
   SkillCatalogView,
   SkillOrigin,
@@ -78,7 +80,15 @@ import { deriveProjectKeyId } from '@shanhai/contracts/utils/project-key';
 import type { Guard } from '@shanhai/guard';
 import { canonicalizeWorkspaceRoot, WorkspaceBinder, WorkspaceBindingError } from '@shanhai/guard';
 import type { GlobalCostCap, RuntimePool, SessionHistoryService, TaskQueue } from '@shanhai/kernel';
-import { readControlPlaneLease, workspaceBusyMessage } from '@shanhai/kernel';
+import {
+  buildAttachmentPrompt,
+  type IngestedAttachment,
+  ingestAttachment,
+  MAX_ATTACHMENTS_PER_MESSAGE,
+  MAX_TEXT_ATTACHMENT_CHARS,
+  readControlPlaneLease,
+  workspaceBusyMessage,
+} from '@shanhai/kernel';
 // §19 M4-04 / ADR-0062 — MCP 配置持久化（走 plugins 包 mcp-config）+ McpBridge 单例
 import {
   loadMcpConfigAt,
@@ -1113,9 +1123,10 @@ export class IpcRouter {
   ): Promise<unknown> {
     if (!sessionId) return notFoundSessionError('session.send');
     const images = normalizeSendAttachments(rawAttachments);
+    const documents = normalizeDocumentAttachments(rawAttachments);
     const hasText = typeof text === 'string' && text.trim().length > 0;
-    // §M4-18-a：允许「只发图片」—— text 为空但带 image part 也算有效消息。
-    if (!hasText && images.length === 0) {
+    // 附件（图片 / 文本 / 文件）都算有效消息内容。
+    if (!hasText && images.length === 0 && documents.length === 0) {
       return {
         ok: false,
         error: makeError('E_BAD_REQUEST', 'session.send: text required', false),
@@ -1128,6 +1139,7 @@ export class IpcRouter {
     if (
       mode === 'steer' &&
       images.length === 0 &&
+      documents.length === 0 &&
       activeRunId !== null &&
       this.steerRun(activeRunId, value)
     ) {
@@ -1141,14 +1153,17 @@ export class IpcRouter {
     // ask_user 挂起时 run 已经收尾（activeRunId=null），但用户应先回答问题卡。
     //   此时新消息入队，等 resume / cancel / timeout 后再派发。
     const awaitingUser = this.orchestratorStateOf(sessionId) === 'awaiting_user';
-    // §M4-18-a：排队 / 插话通道只承载文本（PendingInput 未持久化附件）。
-    //   带图片时显式拒绝，避免用户以为图片已排队、实际被静默丢弃。
-    if (images.length > 0 && (mode === 'queue' || activeRunId !== null || awaitingUser)) {
+    // 排队 / 插话通道只承载文本（PendingInput 未持久化附件）。
+    //   带任何附件时显式拒绝，避免用户以为附件已排队、实际被静默丢弃。
+    if (
+      (images.length > 0 || documents.length > 0) &&
+      (mode === 'queue' || activeRunId !== null || awaitingUser)
+    ) {
       return {
         ok: false,
         error: makeError(
           'E_BAD_REQUEST',
-          'session.send: 当前会话正在运行，暂不支持发送图片附件；请等本轮结束后再发送',
+          'session.send: 当前会话正在运行，暂不支持发送附件；请等本轮结束后再发送',
           false,
         ),
       };
@@ -1172,7 +1187,76 @@ export class IpcRouter {
         },
       };
     }
-    return this.dispatchUserMessage(sessionId, value, history, undefined, images);
+    // 附件 ingest 在派发前完成：正文落 ArtifactStore，消息文本只保留清单。
+    const ingested =
+      documents.length > 0 ? await this.ingestDocumentAttachments(sessionId, documents) : [];
+    const prompt = buildAttachmentPrompt({ userText: value, attachments: ingested });
+    return this.dispatchUserMessage(sessionId, value, history, undefined, images, {
+      promptText: prompt.promptText,
+      attachments: ingested.map((item) => item.summary),
+      ingested,
+    });
+  }
+
+  /**
+   * 逐个 ingest 附件（串行，避免 ArtifactStore 别名/序号并发竞争）。
+   * runtime 未暴露 artifacts / dataDir 时降级为 failed 摘要，仍显式告知 UI。
+   */
+  private async ingestDocumentAttachments(
+    sessionId: SessionId,
+    documents: SessionSendDocument[],
+  ): Promise<IngestedAttachment[]> {
+    const artifacts = this.runtime.artifacts;
+    const dataDir = this.runtime.dataDir;
+    if (!artifacts || !dataDir) {
+      return documents.map((doc) => ({
+        summary: {
+          attachmentId: `unavailable:${doc.kind}`,
+          name: doc.name ?? '附件',
+          kind: doc.kind === 'text' ? 'text' : 'file',
+          mimeType: doc.mimeType ?? 'application/octet-stream',
+          bytes: (doc.bytes ?? 0) as AttachmentSummary['bytes'],
+          status: 'failed',
+          needsDecision: true,
+          error: {
+            code: 'attachment_ingest_unavailable',
+            message: '主进程附件解析服务不可用，请把文件放入工作区后让 agent 用 skill 处理',
+          },
+        },
+      }));
+    }
+    const out: IngestedAttachment[] = [];
+    for (const doc of documents) {
+      try {
+        out.push(
+          await ingestAttachment(
+            {
+              ...(doc.name ? { name: doc.name } : {}),
+              ...(doc.mimeType ? { mimeType: doc.mimeType } : {}),
+              ...(doc.bytes !== undefined ? { bytes: doc.bytes } : {}),
+              ...(doc.kind === 'text' ? { text: doc.text } : {}),
+              ...(doc.kind === 'file' && doc.path ? { path: doc.path } : {}),
+              ...(doc.kind === 'file' && doc.data ? { data: doc.data } : {}),
+            },
+            { sessionId, dataDir, artifacts },
+          ),
+        );
+      } catch (e) {
+        out.push({
+          summary: {
+            attachmentId: `failed:${doc.kind}`,
+            name: doc.name ?? '附件',
+            kind: doc.kind === 'text' ? 'text' : 'file',
+            mimeType: doc.mimeType ?? 'application/octet-stream',
+            bytes: (doc.bytes ?? 0) as AttachmentSummary['bytes'],
+            status: 'failed',
+            needsDecision: true,
+            error: { code: 'ingest_failed', message: (e as Error).message },
+          },
+        });
+      }
+    }
+    return out;
   }
 
   /** P1：列出该会话排队中的消息。 */
@@ -1435,6 +1519,11 @@ export class IpcRouter {
     history: unknown,
     dispatchedPendingId?: string,
     images: readonly IncomingImageAttachment[] = [],
+    attachmentOpts?: {
+      promptText?: string;
+      attachments?: AttachmentSummary[];
+      ingested?: IngestedAttachment[];
+    },
   ): Promise<unknown> {
     const busy = this.workspaceBusyResponse(sessionId);
     if (busy !== null) return busy;
@@ -1443,13 +1532,30 @@ export class IpcRouter {
     } catch (e) {
       return lockError(e, 'session.send');
     }
-    const hasContent = text.length > 0 || images.length > 0;
+    const attachments = attachmentOpts?.attachments ?? [];
+    const promptText = attachmentOpts?.promptText ?? text;
+    const hasContent = text.length > 0 || images.length > 0 || attachments.length > 0;
     // §M4-18-a：user message 的 parts —— 文本（可空）+ 图片（ContentPart 需要 source）。
     const contentImageParts = images.map((img) => ({
       type: 'image' as const,
       mimeType: img.mimeType,
       data: img.data,
       source: 'user_upload' as const,
+    }));
+    // 附件正文不进消息：只持久化 attachment_ref，history 回放据此显示胶囊。
+    const contentAttachmentParts = attachments.map((a) => ({
+      type: 'attachment_ref' as const,
+      attachmentId: a.attachmentId,
+      name: a.name,
+      mimeType: a.mimeType,
+      kind: a.kind,
+      bytes: a.bytes,
+      status: a.status,
+      ...(a.artifactId ? { artifactId: a.artifactId } : {}),
+      ...(a.artifactAlias ? { artifactAlias: a.artifactAlias } : {}),
+      ...(a.tokens !== undefined ? { tokens: a.tokens } : {}),
+      ...(a.sections !== undefined ? { sections: a.sections } : {}),
+      ...(a.media !== undefined ? { media: a.media } : {}),
     }));
     // v1.83 修复 §13 — 兜底：确保 sessions 表里有这行（dev sid / mock fallback 路径）。
     //   §P2-D-fix：user message 不再依赖 orchestrator.start 内部入库（之前的注释错了，
@@ -1471,14 +1577,15 @@ export class IpcRouter {
     }
     // §P2-D-fix：把 user 文本作为 message.appended(role='user') 落库。
     //   best-effort：append 失败也不阻塞 send（让用户先把消息发出去，避免锁死对话）。
+    let appendedUserSeq = -1;
     if (hasContent && this.history && typeof this.history.appendUserMessage === 'function') {
       try {
-        this.history.appendUserMessage(
+        appendedUserSeq = this.history.appendUserMessage(
           sessionId,
           text,
           new Date().toISOString() as IsoTimestamp,
           null,
-          contentImageParts,
+          [...contentImageParts, ...contentAttachmentParts],
         );
       } catch (e) {
         // 不阻塞 send：仅记日志
@@ -1500,7 +1607,11 @@ export class IpcRouter {
       ? (() => {
           try {
             const { events } = this.history!.loadBySession(sessionId, { limit: 1000 });
-            return eventsToHistoryTurns(events);
+            return eventsToHistoryTurns(
+              appendedUserSeq >= 0
+                ? events.filter((ev) => (ev as { seq?: number }).seq !== appendedUserSeq)
+                : events,
+            );
           } catch {
             return [];
           }
@@ -1509,23 +1620,24 @@ export class IpcRouter {
     const rendererFallback = normalizeHistoryTurns(history);
     const historyTurns = fromStore.length > 0 ? fromStore : rendererFallback;
     if (hasContent) {
-      // appendUserMessage 在 loadBySession 之前已把本条 user 写入 EventStore；
-      //   fromStore 通常已经包含它。这里只在末条不是同内容 user 时补，避免
-      //   prompt 里出现两条重复 user（并污染后续 transcript 重放）。
+      // 当前这条 user 已被 fromStore 排除，直接以 promptText（含清单/小文本）入 prompt，
+      //   避免历史里同时出现「纯文本」和「带附件」两条重复 user。
       const imageParts = images.map((img) => ({
         type: 'image' as const,
         mimeType: img.mimeType,
         data: img.data,
       }));
-      const parts = [...(text.length > 0 ? [{ type: 'text' as const, text }] : []), ...imageParts];
-      const lastTurn = historyTurns[historyTurns.length - 1];
-      if (!(lastTurn?.role === 'user' && lastTurn.content === text)) {
-        historyTurns.push({
-          role: 'user',
-          content: text,
-          ...(imageParts.length > 0 ? { parts } : {}),
-        });
-      }
+      const parts = [
+        ...(promptText.length > 0 ? [{ type: 'text' as const, text: promptText }] : []),
+        ...imageParts,
+      ];
+      historyTurns.push({
+        role: 'user',
+        content: promptText,
+        // 纯文本 / 纯附件消息不带 parts，保持旧 transcript 形态；
+        // 附件清单已在 content 里，图片仍需 parts 走 vision。
+        ...(imageParts.length > 0 ? { parts } : {}),
+      });
     }
     try {
       // v1.84 §B（修 reflection scope）：把 scope 维度透传给 StartInput，让
@@ -1599,7 +1711,14 @@ export class IpcRouter {
             drain: outcome?.status !== 'awaiting_user',
           });
         });
-      return { ok: true, result: { runId: out.runId, messageId: '' } };
+      return {
+        ok: true,
+        result: {
+          runId: out.runId,
+          messageId: '',
+          ...(attachments.length > 0 ? { attachments } : {}),
+        },
+      };
     } catch (e) {
       // run 未启动成功：结束回退点，避免留下永远 pending 的行
       try {
@@ -4263,6 +4382,62 @@ function normalizeSendAttachments(raw: unknown): IncomingImageAttachment[] {
   }
   return out;
 }
+
+/**
+ * 文本 / 文件附件归一化。正文不在这里读取（除了 renderer 已读好的小文本），
+ * 主进程只在 ingest 阶段按 path 读盘，避免 IPC 传输大字节。
+ */
+function normalizeDocumentAttachments(raw: unknown): SessionSendDocument[] {
+  if (!Array.isArray(raw) || raw.length === 0) return [];
+  const out: SessionSendDocument[] = [];
+  for (const item of raw) {
+    if (out.length >= MAX_ATTACHMENTS_PER_MESSAGE) break;
+    if (!item || typeof item !== 'object') continue;
+    const a = item as {
+      kind?: unknown;
+      name?: unknown;
+      mimeType?: unknown;
+      text?: unknown;
+      path?: unknown;
+      data?: unknown;
+      bytes?: unknown;
+    };
+    if (a.kind !== 'text' && a.kind !== 'file') continue;
+    const name =
+      typeof a.name === 'string' && a.name.trim().length > 0
+        ? a.name.trim().slice(0, 200)
+        : `附件 ${out.length + 1}`;
+    const mimeType =
+      typeof a.mimeType === 'string' && a.mimeType.length > 0
+        ? a.mimeType
+        : 'application/octet-stream';
+    const bytes =
+      typeof a.bytes === 'number' && Number.isFinite(a.bytes) && a.bytes > 0 ? a.bytes : undefined;
+    if (a.kind === 'text') {
+      if (typeof a.text !== 'string' || a.text.length === 0) continue;
+      if (a.text.length > MAX_TEXT_ATTACHMENT_CHARS) continue;
+      out.push({
+        kind: 'text',
+        name,
+        mimeType,
+        text: a.text,
+        ...(bytes !== undefined ? { bytes } : {}),
+      });
+      continue;
+    }
+    if (typeof a.path !== 'string' && typeof a.data !== 'string') continue;
+    out.push({
+      kind: 'file',
+      name,
+      mimeType,
+      ...(bytes !== undefined ? { bytes } : {}),
+      ...(typeof a.path === 'string' ? { path: a.path } : {}),
+      ...(typeof a.data === 'string' ? { data: a.data } : {}),
+    });
+  }
+  return out;
+}
+
 const HISTORY_ROLES: ReadonlySet<HistoryTurnNorm['role']> = new Set([
   'system',
   'user',
@@ -4306,7 +4481,16 @@ function eventsToHistoryTurns(
       const p = ev.payload as {
         message?: {
           role?: string;
-          parts?: Array<{ type?: string; text?: string; mimeType?: string; data?: string }>;
+          parts?: Array<{
+            type?: string;
+            text?: string;
+            mimeType?: string;
+            data?: string;
+            name?: string;
+            status?: string;
+            artifactId?: string;
+            artifactAlias?: string;
+          }>;
         };
       } | null;
       const role = p?.message?.role;
@@ -4325,16 +4509,26 @@ function eventsToHistoryTurns(
             pt.data.length > 0,
         )
         .map((pt) => ({ type: 'image' as const, mimeType: pt.mimeType, data: pt.data }));
+      // 附件正文不在消息里：只投影一行引用，模型需要时用 artifact_read 重读。
+      const attachmentLines = parts
+        .filter((pt) => pt.type === 'attachment_ref' && typeof pt.name === 'string')
+        .map(
+          (pt, i) =>
+            `【历史附件 ${i + 1}：${pt.name}｜${pt.status ?? 'ready'}｜artifact ${
+              pt.artifactAlias ?? pt.artifactId ?? '不可读'
+            }】`,
+        );
+      const content = attachmentLines.length > 0 ? `${text}\n${attachmentLines.join('\n')}` : text;
       if (role === 'user' || role === 'system' || role === 'assistant') {
-        if (text.length > 0 || imageParts.length > 0) {
+        if (content.length > 0 || imageParts.length > 0) {
           acc.push({
             role,
-            content: text,
+            content,
             at,
             ...(imageParts.length > 0
               ? {
                   parts: [
-                    ...(text.length > 0 ? [{ type: 'text' as const, text }] : []),
+                    ...(content.length > 0 ? [{ type: 'text' as const, text: content }] : []),
                     ...imageParts,
                   ],
                 }

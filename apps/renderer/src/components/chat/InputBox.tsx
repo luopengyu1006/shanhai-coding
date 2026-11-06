@@ -262,15 +262,19 @@ export function InputBox({
                   />
                 ) : (
                   <span className="input-attachment-icon" aria-hidden="true">
-                    文
+                    {a.kind === 'file' ? '件' : '文'}
                   </span>
                 )}
                 <span className="input-attachment-meta">
-                  <span className="input-attachment-name" title={a.name}>
+                  <span
+                    className="input-attachment-name"
+                    title={a.kind === 'file' && a.reason ? a.reason : a.name}
+                  >
                     {a.name}
                   </span>
                   <span className="input-attachment-size">
                     {a.kind === 'text' ? `${a.size} 字` : formatAttachmentBytes(a.size)}
+                    {a.kind === 'file' && a.status !== 'ready' ? ' · 未发送' : ''}
                   </span>
                 </span>
                 <button
@@ -303,7 +307,7 @@ export function InputBox({
         {dragActive ? (
           <div className="input-drop-hint" aria-hidden="true">
             <span className="input-drop-hint-mark">附</span>
-            <span>松手添加图片 / 文本附件</span>
+            <span>松手添加图片 / 文本 / 文档附件</span>
           </div>
         ) : null}
         {/* 浮层：贴着 input-box-frame 右下角，比 textarea 在更高 z-index */}
@@ -323,7 +327,7 @@ export function InputBox({
                 type="file"
                 className="input-file-hidden"
                 multiple
-                accept="image/*,text/*,.md,.markdown,.json,.yaml,.yml,.toml,.csv,.log,.ts,.tsx,.js,.jsx,.py,.go,.rs,.java,.c,.cpp,.h,.css,.html,.xml,.sh,.sql"
+                accept="image/*,text/*,.md,.markdown,.json,.yaml,.yml,.toml,.csv,.tsv,.log,.ts,.tsx,.js,.jsx,.py,.go,.rs,.java,.c,.cpp,.h,.css,.html,.htm,.xml,.sh,.sql,.docx,.doc,.pdf,.xlsx,.xlsm,.xls,.pptx,.ppt,.epub,.zip,.txt"
                 aria-hidden="true"
                 tabIndex={-1}
                 onChange={handleFilePick}
@@ -331,7 +335,7 @@ export function InputBox({
               <button
                 type="button"
                 className="input-attach-trigger"
-                title="添加图片 / 文本附件（也可直接粘贴或拖拽文件）"
+                title="添加图片 / 文本 / 文档附件（也可直接粘贴或拖拽文件）"
                 aria-label="添加附件"
                 onClick={() => fileInputRef.current?.click()}
               >

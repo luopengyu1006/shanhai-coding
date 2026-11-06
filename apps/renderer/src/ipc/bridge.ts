@@ -48,6 +48,11 @@ export interface ShanhaiApi {
    *   旧装配 / 单测未实现时缺省 → 不订阅（面板仍可通过最终结果刷新）。
    */
   onMissionEvent?: (handler: (event: MissionEventView) => void) => () => void;
+  /**
+   * Electron 33 起 File.path 已移除；附件通过 preload 的 webUtils.getPathForFile
+   * 取本地绝对路径，交给主进程 ingest。浏览器 / 单测环境可缺省。
+   */
+  getFilePath?: (file: File) => string;
 }
 
 export interface ShanhaiApiWindow {

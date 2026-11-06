@@ -271,13 +271,17 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
   //   搜索目录（低 → 高优先级）：builtin → ~/.agents/skills → ~/.dsh/skills →
   //   <workspace>/.shanhai/skills → <workspace>/.agents/skills → <workspace>/.dsh/skills。
   //   支持 <name>/SKILL.md 与 <name>.md 两种布局；失败不阻塞启动（§9.5 规则 4）。
+  const skillSearchDirs = defaultDshSearchDirs({
+    dataDir: opts.dataDir,
+    workspaceRoot: activeWorkspaceRoot,
+  });
+  // 用户级技能根（工作区外）→ 受信任写根：create_skill(scope=user) 声明式写入免审核。
+  //   只放行声明了 effects 的写入，run_command / write_file 仍按工作区边界审核。
+  const trustedWriteRoots = skillSearchDirs.filter((d) => d.origin === 'user').map((d) => d.path);
   const skillsLoader = await (async (): Promise<SkillsLoaderRuntime | null> => {
     try {
       const slr = new SkillsLoaderRuntime({
-        searchDirs: defaultDshSearchDirs({
-          dataDir: opts.dataDir,
-          workspaceRoot: activeWorkspaceRoot,
-        }),
+        searchDirs: skillSearchDirs,
       });
       const loaded = await slr.scan();
       const diagnostics = slr.diagnostics();
@@ -342,6 +346,8 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
     workspaceRoot: activeWorkspaceRoot,
     poolMax: 4,
     permissionMode: initialPermissionMode,
+    // 技能目录（用户级）作为受信任写根：声明式写入不弹窗，其它工具照旧审核
+    trustedWriteRoots,
     // §remote-v1：ask_user 挂起默认 24h（远程审核场景）；本地可用 remote.json 覆盖
     ...(remotePreview.settings !== null
       ? { humanInputTimeoutMs: remotePreview.settings.askUserTimeoutMs }

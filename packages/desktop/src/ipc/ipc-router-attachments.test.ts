@@ -6,15 +6,22 @@
  *     2. 同一轮 StartInput.history 的 user turn 带 LlmMessagePart{type:'image'}；
  *     3. 运行中（有 active run）带图片发送 → E_BAD_REQUEST，而不是静默丢弃。
  */
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import type { RendererEvent } from '@shanhai/contracts';
-import { describe, expect, it, vi } from 'vitest';
+import { ArtifactStore } from '@shanhai/storage';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { RuntimeHandle } from './../runtime/runtime-bootstrap.ts';
 import { IpcRouter } from './ipc-router.ts';
 
 const SID = 'sess_img_000000000000000000000000000' as never;
 const IMAGE = { kind: 'image', name: 'shot.png', mimeType: 'image/png', data: 'QUJD' };
 
-function makeRouter(opts: { activeRunId?: string | null } = {}) {
+function makeRouter(
+  opts: { activeRunId?: string | null } = {},
+  runtimeExtra: Record<string, unknown> = {},
+) {
   const appendUserMessage = vi.fn(() => 1);
   const start = vi.fn(() => ({
     sessionId: SID,
@@ -35,6 +42,7 @@ function makeRouter(opts: { activeRunId?: string | null } = {}) {
       finalizeTurn: vi.fn(async () => undefined),
       abortTurn: vi.fn(),
     },
+    ...runtimeExtra,
   } as unknown as RuntimeHandle;
   const history = {
     appendUserMessage,
@@ -145,5 +153,111 @@ describe('IpcRouter — §M4-18-a 图片附件', () => {
     ];
     expect(parts).toEqual([]);
     void ctx.router.dispose();
+  });
+});
+
+/**
+ * 回归：复制 md / 长文本 → 输入框显示附件胶囊 → 历史回放不能把附件正文
+ * 还原成用户输入。消息只落 displayText + attachment_ref，正文只进 prompt。
+ */
+describe('IpcRouter — 附件正文与用户消息分离', () => {
+  let dir: string;
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'shanhai-att-'));
+  });
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  function makeRouterWithArtifacts() {
+    const artifacts = new ArtifactStore({
+      baseDir: join(dir, 'artifacts'),
+      inlineThreshold: 2_000,
+      maxBytesPerSession: 50 * 1024 * 1024,
+    });
+    return makeRouter({}, { artifacts, dataDir: dir });
+  }
+
+  async function sendTextAttachment(
+    router: IpcRouter,
+    text: string,
+    body: string,
+  ): Promise<{ ok: boolean; error?: { code?: string } }> {
+    const ctx = router as unknown as {
+      handle: (
+        channel: string,
+        env: unknown,
+      ) => Promise<{ ok: boolean; error?: { code?: string } }>;
+    };
+    const r = await ctx.handle('shanhai.session.send', {
+      params: {
+        sessionId: SID,
+        text,
+        attachments: [{ kind: 'text', name: 'notes.md', mimeType: 'text/markdown', text: body }],
+      },
+    });
+    void router.dispose();
+    return r as never;
+  }
+
+  it('落库文本只含用户输入，正文放进 attachment_ref', async () => {
+    const marker = 'ATTACHMENT_BODY_MARKER';
+    const ctx = makeRouterWithArtifacts();
+    const r = await sendTextAttachment(ctx.router, '帮我总结', `${marker}\n正文内容`);
+    expect(r.ok).toBe(true);
+
+    const call = ctx.appendUserMessage.mock.calls[0] as unknown as [
+      string,
+      string,
+      string,
+      null,
+      Array<Record<string, unknown>>,
+    ];
+    expect(call[1]).toBe('帮我总结');
+    expect(call[1]).not.toContain(marker);
+    expect(call[4]).toHaveLength(1);
+    expect(call[4][0]).toMatchObject({
+      type: 'attachment_ref',
+      name: 'notes.md',
+      kind: 'text',
+      status: 'ready',
+    });
+    expect(typeof call[4][0]?.['artifactAlias']).toBe('string');
+  });
+
+  it('小文本内联进 prompt（模型能直接读），但不进消息正文', async () => {
+    const marker = 'SMALL_BODY_MARKER';
+    const ctx = makeRouterWithArtifacts();
+    const r = await sendTextAttachment(ctx.router, '看看这个', `${marker}\n一小段内容`);
+    expect(r.ok).toBe(true);
+
+    const input = (ctx.start.mock.calls[0] as unknown as [Record<string, unknown>])[0];
+    const history = input['history'] as Array<{ role: string; content: string }>;
+    const lastUser = history[history.length - 1];
+    expect(lastUser?.role).toBe('user');
+    expect(lastUser?.content).toContain(marker);
+    expect(lastUser?.content).not.toContain('attachment_ref');
+
+    const call = ctx.appendUserMessage.mock.calls[0] as unknown as [string, string];
+    expect(call[1]).not.toContain(marker);
+  });
+
+  it('大文本只给清单与 artifact 引用，正文不进入 history', async () => {
+    const marker = 'HUGE_BODY_MARKER';
+    const body = `${marker}\n${'长文本内容'.repeat(8_000)}`;
+    const ctx = makeRouterWithArtifacts();
+    const r = await sendTextAttachment(ctx.router, '总结要点', body);
+    expect(r.ok).toBe(true);
+
+    const input = (ctx.start.mock.calls[0] as unknown as [Record<string, unknown>])[0];
+    const history = input['history'] as Array<{ role: string; content: string }>;
+    const lastUser = history[history.length - 1];
+    expect(lastUser?.role).toBe('user');
+    expect(lastUser?.content).not.toContain(marker);
+    expect(lastUser?.content).toContain('附件清单');
+    expect(lastUser?.content).toContain('artifact_read');
+
+    const call = ctx.appendUserMessage.mock.calls[0] as unknown as [string, string];
+    expect(call[1]).toBe('总结要点');
   });
 });
