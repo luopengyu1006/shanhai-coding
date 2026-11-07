@@ -59,7 +59,7 @@ describe('Guard.authorize decision table', () => {
     const g = new Guard({ workspaceRoot: ws });
     const rule = await g.addRule({
       scope: 'project',
-      projectKey: ws,
+      projectKey: g.projectKeyFor(),
       sessionId: null,
       match: { toolName: 'write_file', pathGlobs: [`${ws}/src/**`] },
       effect: 'allow',
@@ -76,7 +76,7 @@ describe('Guard.authorize decision table', () => {
     const g = new Guard({ workspaceRoot: ws });
     await g.addRule({
       scope: 'project',
-      projectKey: ws,
+      projectKey: g.projectKeyFor(),
       sessionId: null,
       match: { toolName: 'read_file', pathGlobs: [`${ws}/secrets/**`] },
       effect: 'deny',

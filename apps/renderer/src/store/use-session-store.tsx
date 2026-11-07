@@ -5,9 +5,8 @@
  *   - useSessionStore(selector)：用 useSyncExternalStore 订阅 store + selector 派生
  *   - useStoreDispatch()：返 dispatch 函数（用于 action：setActive / reset）
  *
- *   与 A.5 兼容：AppProvider 仍包在最外层；C 阶段把 StoreProvider 嵌进 AppProvider 内部，
- *   既不破坏现有 main.test.tsx 的 <App {...SEED_PROPS}/> 直接渲染路径，又让真 IPC 路径
- *   能拿到 store。
+ *   Option C：StoreProvider 是 renderer 唯一的全局数据来源（不再有 AppProvider），
+ *   main.test.tsx 的 <App {...props}/> 直接渲染路径仍可用（store=null 时退化为 props）。
  */
 
 import type { AgentEvent, IpcEventEnvelope, SessionId } from '@shanhai/contracts';

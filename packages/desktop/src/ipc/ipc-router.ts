@@ -2176,6 +2176,9 @@ export class IpcRouter {
       match?: unknown;
       effect?: 'allow' | 'deny' | 'ask';
       note?: string;
+      projectKey?: string;
+      sessionId?: string;
+      runId?: string;
     };
     if (p.scope === undefined || p.match === undefined || p.effect === undefined) {
       return {
@@ -2187,11 +2190,52 @@ export class IpcRouter {
         ),
       };
     }
+    // scope 绑定校验：长期规则必须带自己的作用域标识，否则永远匹配不上
+    //   （fail-closed），不允许创建「有 scope 名但无绑定」的死规则。
+    if (p.scope === 'once') {
+      return {
+        ok: false,
+        error: makeError(
+          'E_BAD_REQUEST',
+          'permission.rules.add: scope=once is not persistable (use permission.decide)',
+          false,
+        ),
+      };
+    }
+    if (p.scope === 'session' && (typeof p.sessionId !== 'string' || p.sessionId === '')) {
+      return {
+        ok: false,
+        error: makeError('E_BAD_REQUEST', 'permission.rules.add: sessionId required', false),
+      };
+    }
+    if (p.scope === 'project' && (typeof p.projectKey !== 'string' || p.projectKey === '')) {
+      return {
+        ok: false,
+        error: makeError('E_BAD_REQUEST', 'permission.rules.add: projectKey required', false),
+      };
+    }
+    if (
+      p.scope === 'run' &&
+      (typeof p.sessionId !== 'string' ||
+        p.sessionId === '' ||
+        typeof p.runId !== 'string' ||
+        p.runId === '')
+    ) {
+      return {
+        ok: false,
+        error: makeError(
+          'E_BAD_REQUEST',
+          'permission.rules.add: sessionId + runId required for scope=run',
+          false,
+        ),
+      };
+    }
     try {
       const input: Omit<PermissionRule, 'id' | 'createdAt' | 'hitCount'> = {
         scope: p.scope,
-        projectKey: null,
-        sessionId: null,
+        projectKey: p.scope === 'project' ? (p.projectKey as string) : null,
+        sessionId: p.scope === 'session' || p.scope === 'run' ? (p.sessionId as SessionId) : null,
+        ...(p.scope === 'run' ? { runId: p.runId as RunId } : {}),
         match: p.match as PermissionRule['match'],
         effect: p.effect,
         fingerprint: '',

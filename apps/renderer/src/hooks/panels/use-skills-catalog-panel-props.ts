@@ -23,8 +23,8 @@ export function useSkillsCatalogPanelProps(props: AppProps) {
     () => (store ? store.getState() : null),
     () => (store ? store.getState() : null),
   );
-  // 数据走 store 投影；动作必须取当前 AppProps（AppProvider seed 是 EMPTY_PROPS，
-  // 从 ctx 取会一直是 noop → 面板按钮点了没反应）。
+  // 数据走 store 投影；动作必须取当前 AppProps（Option C：已移除 AppProvider /
+  // useAppContext，所有 panel hook 统一「数据 store / 动作 props」）。
   const { data, busy, error, actions } = selectSkills(props, state);
   return {
     visible: props.onActivateSkill !== undefined,

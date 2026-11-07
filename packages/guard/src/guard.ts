@@ -15,6 +15,7 @@ import type {
   YoloConfirmation,
 } from '@shanhai/contracts';
 import { canonicalStringify } from '@shanhai/contracts';
+import { deriveProjectKeyId } from '@shanhai/contracts/utils/project-key';
 import { sha256Hex } from '@shanhai/contracts/utils/sha256';
 import type {
   PermissionClassificationInput,
@@ -30,6 +31,7 @@ import {
 } from './execution-plan.ts';
 import { PathGuard } from './path-guard.ts';
 import { isPathInside, normalizePath } from './paths.ts';
+import type { PermissionRuleStore } from './rule-store.ts';
 import { scanExecutionPlan } from './sensitive-operation.ts';
 import { canonicalizeWorkspaceRoot, WorkspaceBinder } from './workspace.ts';
 
@@ -87,6 +89,17 @@ export interface GuardOptions {
   /** 审批模式；缺省 balanced */
   mode?: PermissionMode;
   /**
+   * 规则持久化端口（启动时 load、add/remove 后 save）。
+   *   缺省 null = 纯内存（测试 / 临时进程）。desktop / CLI 的 runtime 会在
+   *   bootstrap 时注入 FilePermissionRuleStore。
+   */
+  ruleStore?: PermissionRuleStore | null;
+  /**
+   * 命中次数（hitCount）落盘节流。add/remove 永远立即落盘；
+   *   命中的增量写入按此间隔合并，避免每个工具调用都写文件。缺省 1000ms。
+   */
+  rulePersistDebounceMs?: number;
+  /**
    * 删除是否可回滚：true = 运行时有写前快照（/ 回收站），
    *   工作区内的删除可降级为 notice（仍会被快照兜底）。
    *   缺省 false（保守：删除仍走 modal）。
@@ -112,6 +125,9 @@ export class Guard {
   private readonly pathGuards = new Map<string, PathGuard>();
   private readonly cache: DecisionCache<AuthorizeOutcome> | null;
   private readonly rules = new Map<string, PermissionRule>();
+  private readonly ruleStore: PermissionRuleStore | null;
+  private readonly rulePersistDebounceMs: number;
+  private rulePersistTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly classifier: PermissionClassifier | null;
   private readonly classifierCache: DecisionCache<PermissionClassifierVerdict | null> | null;
   /** `${runId}|${classKey}` → 过期时间戳（run 级授权） */
@@ -138,6 +154,8 @@ export class Guard {
     this.classifier = opts.classifier ?? null;
     this.now = opts.now ?? Date.now;
     this.onDecision = opts.onDecision;
+    this.ruleStore = opts.ruleStore ?? null;
+    this.rulePersistDebounceMs = Math.max(0, opts.rulePersistDebounceMs ?? 1000);
     // Guard 允许绑定不存在的路径（测试 / 延迟创建），目录存在性校验在
     //   WorkspaceBinder.bind（用户选目录入口）做。
     this.binder = new WorkspaceBinder({
@@ -160,13 +178,25 @@ export class Guard {
             maxEntries: 512,
             ttlMs: opts.classifierCacheTtlMs ?? 10 * 60 * 1000,
           });
+    // 启动恢复：规则表是权威内存态；持久化介质损坏时退化为空表（fail-closed）。
+    if (this.ruleStore !== null) {
+      try {
+        for (const rule of this.ruleStore.load()) {
+          if (!this.rules.has(rule.id)) this.rules.set(rule.id, rule);
+        }
+      } catch {
+        // 读取失败不影响启动；用户可在设置页重新沉淀规则
+      }
+    }
   }
 
   async authorize(req: AuthorizeRequest): Promise<AuthorizeOutcome> {
     const start = this.now();
     const detail = req.detail;
     const binder = this.binderFor(req.workspaceRoot);
-    const key = this.cacheKey(detail, binder);
+    // 规则可能按 session / run 绑定 → 缓存键必须带 sessionId + runId，否则
+    //   A 会话的「本会话允许」/ run-1 的「本次任务允许」会被其它作用域命中。
+    const key = this.cacheKey(detail, binder, req.sessionId, req.runId);
     const cached = this.cache?.get(key);
     if (cached) {
       this.emitDecision(req, cached, start, undefined);
@@ -307,7 +337,7 @@ export class Guard {
     const viaYolo = this.authorizeViaYolo(detail, binder, plan);
     if (viaYolo !== null) return viaYolo;
 
-    const viaRule = this.authorizeViaRule(detail);
+    const viaRule = this.authorizeViaRule(detail, req, binder);
     if (viaRule !== null) return viaRule;
 
     // run 级授权：同一 run 内已批准的同类操作直接放行（critical 已在前面截断）
@@ -527,16 +557,105 @@ export class Guard {
     return { allowed: true, via: 'yolo' };
   }
 
-  private authorizeViaRule(detail: PermissionDetail): AuthorizeOutcome | null {
+  private authorizeViaRule(
+    detail: PermissionDetail,
+    req: AuthorizeRequest,
+    binder: WorkspaceBinder,
+  ): AuthorizeOutcome | null {
+    // projectKey 每次 authorize 只算一次（sha256 不便宜），供所有 project 规则复用
+    const projectKey = this.projectKeyForBinder(binder);
     for (const r of this.rules.values()) {
+      if (!this.ruleAppliesTo(r, req, projectKey)) continue;
       if (!this.matchesRule(r, detail)) continue;
       if (r.effect === 'allow') {
         r.hitCount += 1;
+        // 命中次数是低频增量 → 节流落盘；规则本身的新增/删除立即落盘
+        this.schedulePersistRules();
         return { allowed: true, via: 'rule', ruleId: r.id };
       }
       if (r.effect === 'deny') return { allowed: false, reason: 'denied_by_rule' };
     }
     return null;
+  }
+
+  /**
+   * scope 绑定校验 —— 规则只在它「购买」的范围内生效。
+   *   global  → 恒生效
+   *   project → projectKey 必须等于当前工作区 root 派生的 key
+   *   session → sessionId 必须等于本次调用的 sessionId
+   *   run     → sessionId + runId 都相等（run 授权日常走 runAllowances）
+   *   once    → 规则表里不存在（单次授权不落规则），一律不匹配
+   * 任何绑定缺失一律 fail-closed，避免「本会话允许」退化成全局。
+   */
+  private ruleAppliesTo(
+    rule: PermissionRule,
+    req: AuthorizeRequest,
+    projectKey: string,
+  ): boolean {
+    switch (rule.scope) {
+      case 'global':
+        return true;
+      case 'project':
+        return rule.projectKey !== null && rule.projectKey === projectKey;
+      case 'session':
+        return (
+          rule.sessionId !== null && req.sessionId !== undefined && rule.sessionId === req.sessionId
+        );
+      case 'run':
+        return (
+          rule.sessionId !== null &&
+          rule.runId !== undefined &&
+          rule.runId !== null &&
+          req.sessionId !== undefined &&
+          req.runId !== undefined &&
+          rule.sessionId === req.sessionId &&
+          rule.runId === req.runId
+        );
+      case 'once':
+        return false;
+      default:
+        return false;
+    }
+  }
+
+  private projectKeyForBinder(binder: WorkspaceBinder): string {
+    return deriveProjectKeyId(binder.root);
+  }
+
+  /**
+   * workspaceRoot → projectKey（与 ruleAppliesTo 使用同一算法）。
+   *   装配层（rememberPermission）用它给 scope='project' 的规则补绑定。
+   */
+  projectKeyFor(workspaceRoot?: string): string {
+    return this.projectKeyForBinder(this.binderFor(workspaceRoot));
+  }
+
+  private persistRulesNow(): void {
+    if (this.ruleStore === null) return;
+    if (this.rulePersistTimer !== null) {
+      clearTimeout(this.rulePersistTimer);
+      this.rulePersistTimer = null;
+    }
+    try {
+      this.ruleStore.save([...this.rules.values()]);
+    } catch {
+      // 落盘失败不阻断判定（§0.1 hard rule 10）
+    }
+  }
+
+  private schedulePersistRules(): void {
+    if (this.ruleStore === null || this.rulePersistTimer !== null) return;
+    this.rulePersistTimer = setTimeout(() => {
+      this.rulePersistTimer = null;
+      this.persistRulesNow();
+    }, this.rulePersistDebounceMs);
+    const timer = this.rulePersistTimer as unknown as { unref?: () => void };
+    if (typeof timer.unref === 'function') timer.unref();
+  }
+
+  /** 立即把规则表落盘（before-quit / 测试用）；无 ruleStore 时 no-op。 */
+  flushRuleStore(): void {
+    this.persistRulesNow();
   }
 
   listRules(scope?: AllowScope): PermissionRule[] {
@@ -556,12 +675,14 @@ export class Guard {
     this.rules.set(rule.id, rule);
     // 规则变化 → 已缓存的决策可能失效，必须整表清空（正确性优先于命中率）
     this.cache?.clear();
+    this.persistRulesNow();
     return { ...rule };
   }
 
   async removeRule(id: string): Promise<void> {
-    this.rules.delete(id);
+    const existed = this.rules.delete(id);
     this.cache?.clear();
+    if (existed) this.persistRulesNow();
   }
 
   getMode(): PermissionMode {
@@ -617,12 +738,18 @@ export class Guard {
     this.binder.clearCache();
   }
 
-  private cacheKey(detail: PermissionDetail, binder: WorkspaceBinder): string {
+  private cacheKey(
+    detail: PermissionDetail,
+    binder: WorkspaceBinder,
+    sessionId?: string,
+    runId?: string,
+  ): string {
     // binder.root 参与键：两个项目里相同的相对路径不能互相命中缓存。
     const base = `${normalizePath(binder.root)}|${makeDecisionKey(detail, binder)}`;
     // YOLO 开关参与键：开关切换后旧决策自然失配（TTL 之外的第二道保险）
     // 审批模式同理：strict 下的「人工审核」不能命中 balanced 的自动放行结果。
-    return `${base}|yolo=${this.isYoloEnabled() ? '1' : '0'}|mode=${this.mode}`;
+    // sessionId / runId 参与键：session / run 级规则只在自己的作用域生效。
+    return `${base}|yolo=${this.isYoloEnabled() ? '1' : '0'}|mode=${this.mode}|sid=${sessionId ?? ''}|rid=${runId ?? ''}`;
   }
 
   private yoloAppliesForWorkspace(workspaceRoot: string): boolean {

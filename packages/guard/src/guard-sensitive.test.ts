@@ -132,7 +132,7 @@ describe('Guard 工作区绑定 + 敏感操作审核', () => {
     const g = new Guard({ workspaceRoot: root });
     const rule = await g.addRule({
       scope: 'project',
-      projectKey: null,
+      projectKey: g.projectKeyFor(),
       sessionId: null,
       match: { toolName: 'write_file' },
       effect: 'allow',

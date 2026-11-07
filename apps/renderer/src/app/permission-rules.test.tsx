@@ -1,6 +1,7 @@
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
 import {
+  PermissionModeSelector,
   PermissionRuleRow,
   PermissionRuleScopeFilter,
   PermissionRulesEmpty,
@@ -212,5 +213,37 @@ describe('§19 M5-16 — PermissionRulesPanel / 子组件', () => {
   it('EmptyState scope=session → 「当前 scope=session 下无规则」', () => {
     const html = renderToStaticMarkup(<PermissionRulesEmpty scope="session" />);
     expect(html).toContain('scope=session 下无规则');
+  });
+
+  // ───── 审批模式：失败回滚后的错误展示 / busy 禁用 ─────
+
+  it('modeBusy=true → 三档按钮 disabled（防连点）', () => {
+    const html = renderToStaticMarkup(
+      <PermissionModeSelector mode="open" busy onChange={() => undefined} />,
+    );
+    expect(html).toContain('data-testid="permission-mode-strict"');
+    expect(html).toContain('disabled=""');
+    expect(html).toContain('data-mode="open"');
+  });
+
+  it('modeError 非空 → 在模式选择器下方展示错误（与 rules error 分开）', () => {
+    const html = renderToStaticMarkup(
+      <PermissionRulesPanel
+        visible
+        rules={[]}
+        scope="all"
+        busy={false}
+        error={null}
+        mode="balanced"
+        modeBusy={false}
+        modeError="切换审批模式失败：磁盘只读"
+        onFilterChange={() => undefined}
+        onRemove={() => undefined}
+        onModeChange={() => undefined}
+      />,
+    );
+    expect(html).toContain('permission-mode-selector');
+    expect(html).toContain('data-testid="permission-mode-error"');
+    expect(html).toContain('切换审批模式失败：磁盘只读');
   });
 });

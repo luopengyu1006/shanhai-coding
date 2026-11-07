@@ -10,7 +10,6 @@
 
 import { createRoot } from 'react-dom/client';
 import { AppPropsBootstrap } from './AppPropsBootstrap.tsx';
-import { AppProvider } from './hooks/index.ts';
 import { createWindowBridge } from './ipc/bridge.ts';
 import { DensityBridge } from './lib/density-bridge.tsx';
 import type { AppProps } from './main.tsx';
@@ -113,27 +112,25 @@ const api = createWindowBridge();
 const root = isPreview ? (
   <PreviewHost />
 ) : (
-  <AppProvider seed={EMPTY_PROPS}>
-    <StoreProvider api={api}>
-      <TaskStoreProvider>
-        <McpStoreProvider>
-          <PermissionStoreProvider>
-            <SkillsStoreProvider>
-              <DashboardV2StoreProvider>
-                <SessionDashboardStoreProvider>
-                  <TraceStoreProvider>
-                    <DensityBridge>
-                      <AppPropsBootstrap api={api} emptyProps={EMPTY_PROPS} />
-                    </DensityBridge>
-                  </TraceStoreProvider>
-                </SessionDashboardStoreProvider>
-              </DashboardV2StoreProvider>
-            </SkillsStoreProvider>
-          </PermissionStoreProvider>
-        </McpStoreProvider>
-      </TaskStoreProvider>
-    </StoreProvider>
-  </AppProvider>
+  <StoreProvider api={api}>
+    <TaskStoreProvider>
+      <McpStoreProvider>
+        <PermissionStoreProvider>
+          <SkillsStoreProvider>
+            <DashboardV2StoreProvider>
+              <SessionDashboardStoreProvider>
+                <TraceStoreProvider>
+                  <DensityBridge>
+                    <AppPropsBootstrap api={api} emptyProps={EMPTY_PROPS} />
+                  </DensityBridge>
+                </TraceStoreProvider>
+              </SessionDashboardStoreProvider>
+            </DashboardV2StoreProvider>
+          </SkillsStoreProvider>
+        </PermissionStoreProvider>
+      </McpStoreProvider>
+    </TaskStoreProvider>
+  </StoreProvider>
 );
 
 createRoot(container).render(root);

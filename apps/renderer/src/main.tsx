@@ -449,6 +449,8 @@ export interface AppProps {
   permissionRulesError?: string | null;
   onFilterPermissionRules?(next: PermissionScope): void;
   onRemovePermissionRule?(id: string): void;
+  /** 重新拉取规则列表（打开「设置 → 权限」时调用，审批沉淀的规则无需重启可见） */
+  onRefreshPermissionRules?(): void;
   /** 审批模式（strict / balanced / open）；由 caller 通过 IPC 读写 */
   permissionMode?: PermissionMode;
   onSetPermissionMode?(mode: PermissionMode): void;
@@ -1388,6 +1390,13 @@ export function App(props: AppProps): ReactNode {
       props.onReloadSkills?.();
     }
   }, [settingsOpen, settingsTab, props.onReloadSkills]);
+
+  // 打开「设置 → 权限」时重拉规则：本会话内审批沉淀的规则不该等到重启才出现。
+  useEffect(() => {
+    if (settingsOpen && settingsTab === 'permission') {
+      props.onRefreshPermissionRules?.();
+    }
+  }, [settingsOpen, settingsTab, props.onRefreshPermissionRules]);
 
   // v1.83+：仅在用户输入了 runId（开始查询 trace）时才显示 trace-bar。
   //   避免空状态白占 80px 高度。

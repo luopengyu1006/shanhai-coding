@@ -179,9 +179,15 @@ const MODE_OPTIONS: ReadonlyArray<{ value: PermissionMode; label: string; hint: 
 export interface PermissionModeSelectorProps {
   mode: PermissionMode;
   onChange(mode: PermissionMode): void;
+  /** 切换中：禁用三档按钮，避免连点导致请求乱序 */
+  busy?: boolean;
 }
 
-export function PermissionModeSelector({ mode, onChange }: PermissionModeSelectorProps): ReactNode {
+export function PermissionModeSelector({
+  mode,
+  onChange,
+  busy = false,
+}: PermissionModeSelectorProps): ReactNode {
   return (
     <div className="permission-mode-selector" data-testid="permission-mode-selector">
       <div className="permission-mode-title">审批模式</div>
@@ -191,6 +197,7 @@ export function PermissionModeSelector({ mode, onChange }: PermissionModeSelecto
             key={opt.value}
             type="button"
             aria-pressed={mode === opt.value}
+            disabled={busy}
             className={`permission-mode-option${mode === opt.value ? ' active' : ''}`}
             data-mode={opt.value}
             data-testid={`permission-mode-${opt.value}`}
@@ -218,6 +225,10 @@ export interface PermissionRulesPanelProps {
   /** 审批模式（可选：旧 caller 不传时隐藏选择器） */
   mode?: PermissionMode;
   onModeChange?(mode: PermissionMode): void;
+  /** 模式切换中：禁用三档按钮 */
+  modeBusy?: boolean;
+  /** 模式切换失败信息（失败时 mode 已回滚） */
+  modeError?: string | null;
 }
 
 /**
@@ -258,7 +269,18 @@ export function PermissionRulesPanel(props: PermissionRulesPanelProps): ReactNod
         </p>
       ) : null}
       {props.mode !== undefined && props.onModeChange !== undefined ? (
-        <PermissionModeSelector mode={props.mode} onChange={props.onModeChange} />
+        <>
+          <PermissionModeSelector
+            mode={props.mode}
+            busy={props.modeBusy === true}
+            onChange={props.onModeChange}
+          />
+          {props.modeError ? (
+            <p className="permission-rules-error" data-testid="permission-mode-error">
+              {props.modeError}
+            </p>
+          ) : null}
+        </>
       ) : null}
       <PermissionRuleScopeFilter
         value={props.scope}

@@ -93,6 +93,7 @@ export interface PipelineOptions {
   rememberPermission?: (
     detail: PermissionDetail,
     decision: PermissionDecision,
+    ctx: ToolExecutionContext,
   ) => Promise<void> | void;
   /**
    * 「本次任务允许」（scope='run'）：只放行该 runId 下的同一类操作。
@@ -305,7 +306,8 @@ export class ToolPipeline {
         this.opts.rememberPermission
       ) {
         try {
-          await this.opts.rememberPermission(authResult.request, decision);
+          // ctx 提供 sessionId / runId / workspaceRoot → 装配层据此给规则补 scope 绑定
+          await this.opts.rememberPermission(authResult.request, decision, input.ctx);
         } catch {
           // 规则落盘失败不应否定本次已获得的允许
         }

@@ -155,21 +155,24 @@ describe('Guard 审批模式 / 可回滚降级 / 类别授权', () => {
 
   it('类别规则：同 classKey 的不同参数命中同一条 allow 规则', async () => {
     const g = new Guard({ workspaceRoot: root });
-    const first = await g.authorize(
-      req('http_request', 'network', { url: 'https://a.example.com' }),
-    );
+    const sessionId = 'sess-rule-class' as never;
+    const first = await g.authorize({
+      ...req('http_request', 'network', { url: 'https://a.example.com' }),
+      sessionId,
+    });
     if (first.allowed !== 'ask') throw new Error('expected ask');
     await g.addRule({
       scope: 'session',
       projectKey: null,
-      sessionId: null,
+      sessionId,
       match: deriveRuleMatch(first.request),
       effect: 'allow',
       fingerprint: '',
     });
-    const second = await g.authorize(
-      req('http_request', 'network', { url: 'https://b.example.com' }),
-    );
+    const second = await g.authorize({
+      ...req('http_request', 'network', { url: 'https://b.example.com' }),
+      sessionId,
+    });
     expect(second.allowed).toBe(true);
     if (second.allowed === true) expect(second.via).toBe('rule');
   });

@@ -4,6 +4,7 @@
  *   - applyStoreToProps permission 域：覆盖 / fallback / 不可变
  *   - selectPermissions 双参形态
  */
+import type { PermissionRule } from '@shanhai/contracts';
 import { describe, expect, it } from 'vitest';
 import type { PermissionRuleView } from '../app/permission-rules.tsx';
 import type { AppProps } from '../main.tsx';
@@ -11,6 +12,7 @@ import {
   initialPermissionState,
   type PermissionState,
   permissionReducer,
+  permissionRuleToView,
 } from './permission-store.ts';
 import { applyStoreToProps } from './store-to-props.ts';
 
@@ -78,6 +80,33 @@ describe('permissionReducer — list/set / upsert / remove', () => {
   });
 });
 
+describe('permissionReducer — 审批模式 mode/set / setModeBusy / setModeError', () => {
+  it('初始 mode=balanced，切换后保留', () => {
+    expect(initialPermissionState.mode).toBe('balanced');
+    const s = permissionReducer(initialPermissionState, { type: 'mode/set', mode: 'open' });
+    expect(s.mode).toBe('open');
+    expect(s.lastAction).toBe('mode/set');
+  });
+
+  it('setModeBusy / setModeError 独立于规则列表 busy / error', () => {
+    let s = permissionReducer(initialPermissionState, { type: 'setModeBusy', busy: true });
+    s = permissionReducer(s, { type: 'setModeError', error: 'disk full' });
+    expect(s.modeBusy).toBe(true);
+    expect(s.modeError).toBe('disk full');
+    // 规则列表的 busy / error 不受影响
+    expect(s.busy).toBe(false);
+    expect(s.error).toBeNull();
+  });
+
+  it('reset 连模式一起还原', () => {
+    let s = permissionReducer(initialPermissionState, { type: 'mode/set', mode: 'strict' });
+    s = permissionReducer(s, { type: 'setModeError', error: 'x' });
+    s = permissionReducer(s, { type: 'reset' });
+    expect(s.mode).toBe('balanced');
+    expect(s.modeError).toBeNull();
+  });
+});
+
 describe('permissionReducer — setScope / setBusy / setError', () => {
   it('setScope 5 档过滤', () => {
     let s = permissionReducer(initialPermissionState, { type: 'setScope', scope: 'session' });
@@ -95,6 +124,38 @@ describe('permissionReducer — setScope / setBusy / setError', () => {
   it('setError', () => {
     const s = permissionReducer(initialPermissionState, { type: 'setError', error: 'oops' });
     expect(s.error).toBe('oops');
+  });
+});
+
+describe('permissionRuleToView — Guard 原始规则 → 面板视图', () => {
+  it('扁平化 match.toolName / pathGlobs / argPatterns，并透传 note', () => {
+    const raw: PermissionRule = {
+      id: 'pr_1',
+      scope: 'session',
+      projectKey: null,
+      sessionId: null,
+      match: {
+        toolName: 'run_command',
+        pathGlobs: ['src/**'],
+        argPatterns: { command: '^npm run build$' },
+      },
+      effect: 'allow',
+      fingerprint: 'fp',
+      hitCount: 2,
+      createdAt: '2026-10-01T00:00:00.000Z',
+      note: 'remembered',
+    };
+    expect(permissionRuleToView(raw)).toEqual({
+      id: 'pr_1',
+      scope: 'session',
+      effect: 'allow',
+      toolName: 'run_command',
+      pathGlobs: ['src/**'],
+      commandPrefixes: ['command'],
+      hitCount: 2,
+      createdAt: '2026-10-01T00:00:00.000Z',
+      note: 'remembered',
+    });
   });
 });
 

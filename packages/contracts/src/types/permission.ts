@@ -127,8 +127,16 @@ export interface PermissionDecision {
 export interface PermissionRule {
   id: string;
   scope: AllowScope;
+  /** scope='project' 时必填：deriveProjectKeyId(workspaceRoot)；其它 scope 为 null */
   projectKey: string | null;
-  sessionId: string | null;
+  /** scope='session' 时必填：绑定的会话；其它 scope 为 null */
+  sessionId: SessionId | null;
+  /**
+   * scope='run' 时必填：绑定的 run。
+   *   run 级授权日常走 Guard.runAllowances（内存 TTL）；此字段只服务于
+   *   rules.add / 远端显式落规则等「把 run 规则真写进规则表」的路径。
+   */
+  runId?: RunId | null;
   match: {
     toolName: string | readonly string[];
     argsHash?: string;

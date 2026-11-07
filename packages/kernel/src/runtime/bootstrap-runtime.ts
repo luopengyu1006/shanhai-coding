@@ -76,6 +76,7 @@ import { deriveProjectKeyId } from '@shanhai/contracts/utils/project-key';
 import {
   createSnapshotSelector,
   deriveRuleMatch,
+  FilePermissionRuleStore,
   Guard,
   HeuristicPermissionClassifier,
   type PermissionClassifier,
@@ -1407,6 +1408,8 @@ async function buildGuardAndYolo(
     mode: opts.permissionMode ?? 'balanced',
     classifier: buildPermissionClassifier(opts),
     onDecision: (event) => audit.record(event),
+    // 规则持久化：<dataDir>/permission-rules.json（session / project / global scope）
+    ruleStore: new FilePermissionRuleStore({ dataDir: opts.dataDir }),
     ...(opts.trustedWriteRoots !== undefined && opts.trustedWriteRoots.length > 0
       ? { trustedWriteRoots: opts.trustedWriteRoots }
       : {}),
@@ -2159,6 +2162,7 @@ function buildHeadlessToolPipeline(
     rememberPermission?: (
       detail: PermissionDetail,
       decision: PermissionDecision,
+      ctx: import('@shanhai/contracts').ToolExecutionContext,
     ) => Promise<void> | void;
     allowForRun?: (detail: PermissionDetail, runId: string) => void;
     onPermissionDecided?: (
@@ -2207,14 +2211,26 @@ function buildHeadlessToolPipeline(
   };
   // 「本会话 / 项目 / 全局允许」→ 落成「类别规则」（tool + classKey 或精确命令），
   //   而不是「允许整个工具」；重复类别不重复落盘。
-  opts.rememberPermission = async (detail, decision) => {
-    if (decision.scope === 'run') return;
+  //
+  //   scope 绑定（v1.93+）：
+  //     session → sessionId = ctx.sessionId（缺 sessionId 则不落规则，fail-closed）
+  //     project → projectKey = deriveProjectKeyId(ctx.workspaceRoot)
+  //     global  → 两者 null
+  //   绑定后 Guard.ruleAppliesTo 会做匹配校验，避免「本会话允许」退化成全局授权。
+  opts.rememberPermission = async (detail, decision, ctx) => {
+    if (decision.scope === 'run' || decision.scope === 'once') return;
+    const sessionId = decision.scope === 'session' ? ctx.sessionId : null;
+    if (decision.scope === 'session' && (sessionId === null || sessionId === undefined)) return;
+    const projectKey = decision.scope === 'project' ? guard.projectKeyFor(ctx.workspaceRoot) : null;
     const match = deriveRuleMatch(detail);
     const exists = guard
       .listRules()
       .some(
         (r) =>
           r.effect === 'allow' &&
+          r.scope === decision.scope &&
+          (r.sessionId ?? null) === (sessionId ?? null) &&
+          (r.projectKey ?? null) === (projectKey ?? null) &&
           r.match.toolName === match.toolName &&
           r.match.classKey === match.classKey &&
           r.match.commandPattern === match.commandPattern,
@@ -2222,8 +2238,8 @@ function buildHeadlessToolPipeline(
     if (exists) return;
     await guard.addRule({
       scope: decision.scope,
-      projectKey: null,
-      sessionId: null,
+      projectKey,
+      sessionId,
       match,
       effect: 'allow',
       fingerprint: '',

@@ -5,8 +5,10 @@
  *    addBusy / addError / toolsBusyByServer / toolsErrorByServer）走 mcp store 投影；
  *    actions 仍走 AppProps。
  *
- *  §P1 / ADR-0082：
- *    - nullable context + nullable store；store=null 退化到 props-only 投影。
+ *  §P1 / ADR-0082 + Option C：
+ *    - 数据只来自 mcp store；动作只来自当前 AppProps（不取 useAppContext ——
+ *      其 seed 是静态 EMPTY_PROPS，会把 9 个 action 全部变成 noop）。
+ *    - store=null 退化到 props-only 投影。
  *    - mcp 是最复杂的 panel：12 个 store 字段 + 9 个 action；本 hook 是 ADR-0082 范式的
  *      "压力测试"——所有字段都得正确透传。
  *
@@ -19,11 +21,9 @@ import { useSyncExternalStore } from 'react';
 import type { McpTransport } from '../../app/mcp-settings-panel.tsx';
 import type { AppProps } from '../../main.tsx';
 import { useMcpStoreHandle } from '../../store/use-mcp-store.tsx';
-import { useAppContext } from '../context.tsx';
 import { selectMcp } from '../selectors.ts';
 
 export function useMcpSettingsPanelProps(props: AppProps) {
-  const ctx = useAppContext();
   const store = useMcpStoreHandle();
   const state = useSyncExternalStore(
     (cb) => (store ? store.subscribe(cb) : () => undefined),
@@ -31,7 +31,7 @@ export function useMcpSettingsPanelProps(props: AppProps) {
     () => (store ? store.getState() : null),
   );
   const { data, busy, addBusy, error, addError, toolsBusyByServer, toolsErrorByServer, actions } =
-    selectMcp(ctx ?? props, state);
+    selectMcp(props, state);
   return {
     visible: props.onRefreshMcp !== undefined,
     servers: data.servers,

@@ -108,8 +108,12 @@ describe('SettingsDialog — 设置弹窗', () => {
         scope: 'all' as const,
         busy: false,
         error: null,
+        mode: 'balanced' as const,
+        modeBusy: false,
+        modeError: null,
         onFilterChange: noop,
         onRemove: noop,
+        onModeChange: noop,
       },
       skillsPanelProps: {
         visible: true,

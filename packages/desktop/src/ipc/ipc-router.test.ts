@@ -1586,10 +1586,11 @@ describe('IpcRouter — §19 M5-16 权限规则管理 3 channel', () => {
   it('§19 M5-16 验收：撤销后 Guard.authorize 不再命中该规则', async () => {
     const ctx = makeGuardRouter();
     try {
+      const sessionId = 'sess-rule-remove' as never;
       const rule = await ctx.guard.addRule({
         scope: 'session',
         projectKey: null,
-        sessionId: null,
+        sessionId,
         match: { toolName: 'write_file' },
         effect: 'allow',
         fingerprint: '',
@@ -1601,6 +1602,7 @@ describe('IpcRouter — §19 M5-16 权限规则管理 3 channel', () => {
           tier: 'write',
           args: { path: '/ws/foo.ts' },
         },
+        sessionId,
       });
       expect(outcome1).toMatchObject({ allowed: true, via: 'rule', ruleId: rule.id });
       // 撤销
@@ -1614,6 +1616,7 @@ describe('IpcRouter — §19 M5-16 权限规则管理 3 channel', () => {
           tier: 'write',
           args: { path: '/ws/foo.ts' },
         },
+        sessionId,
       });
       // guard 对 ask 结果附带提醒级别（workspace 内普通写 → notice，不弹模态框）
       expect(outcome2).toEqual({

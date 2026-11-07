@@ -2,13 +2,13 @@
  * panel hooks 单测（ADR-0082 §P1 收尾卡 + §P1-C 升级到 harness）
  *
  *  三个场景：
- *    1. context/store 都为 null → 走 props-only 投影
- *       （向后兼容 main.test.tsx 29 个直渲染用例）
- *    2. context=null，store 提供（直接 createXxxStore + dispatch）→ 走 store 投影
+ *    1. store 为 null → 走 props-only 投影（main.test.tsx 直渲染用例）
+ *    2. store 提供（直接 createXxxStore + dispatch）→ 走 store 投影
  *    3. §P1-C 升级：用 createHarness() 走完整 7 域 e2e 链路（bridge.emitEvent → 7 store）
  *       覆盖整链路 → hook 输出
  *
- *  范式：useSyncExternalStore + selectXxx(ctx ?? props, state)
+ *  范式（Option C）：useSyncExternalStore + selectXxx(props, state)
+ *    —— 数据只来自域 store，动作只来自当前 AppProps；不再有 AppProvider / useAppContext。
  *  render 用 renderToStaticMarkup（server-side 同步渲染，ref 即时拿到）
  */
 
@@ -79,7 +79,7 @@ function captureHook<T>(hook: () => T): { current: T | null } {
 }
 
 describe('hooks/panels/useTaskPanelProps — ADR-0082 范式', () => {
-  it('store=null + ctx=null → 走 props-only 投影（兼容 main.test.tsx 直渲染）', () => {
+  it('store=null → 走 props-only 投影（兼容 main.test.tsx 直渲染）', () => {
     const p = { ...baseProps(), tasks: [], taskError: null } as AppProps;
     const r = captureHook(() => useTaskPanelProps(p));
     expect(r.current).not.toBeNull();
@@ -184,6 +184,62 @@ describe('hooks/panels/usePermissionRulesPanelProps — ADR-0082 范式', () => 
       </PermissionStoreContext.Provider>,
     );
     expect(html).toContain('data-scope="session"');
+  });
+
+  it('Option C：mode 取自 permission store，动作取自当前 AppProps', () => {
+    const store: PermissionStore = createPermissionStore();
+    store.dispatch({ type: 'mode/set', mode: 'open' });
+    const onSetPermissionMode = vi.fn();
+    const onFilterPermissionRules = vi.fn();
+    const onRemovePermissionRule = vi.fn();
+    const p = {
+      ...baseProps(),
+      onSetPermissionMode,
+      onFilterPermissionRules,
+      onRemovePermissionRule,
+    } as AppProps;
+    const ref: { current: ReturnType<typeof usePermissionRulesPanelProps> | null } = {
+      current: null,
+    };
+    function W(): ReactNode {
+      ref.current = usePermissionRulesPanelProps(p);
+      return <div data-mode={ref.current.mode} data-visible={String(ref.current.visible)} />;
+    }
+    const html = renderToStaticMarkup(
+      <PermissionStoreContext.Provider value={store}>
+        <W />
+      </PermissionStoreContext.Provider>,
+    );
+    expect(html).toContain('data-mode="open"');
+    expect(html).toContain('data-visible="true"');
+    ref.current?.onModeChange?.('strict');
+    expect(onSetPermissionMode).toHaveBeenCalledWith('strict');
+    ref.current?.onFilterChange('global');
+    expect(onFilterPermissionRules).toHaveBeenCalledWith('global');
+    ref.current?.onRemove('r1');
+    expect(onRemovePermissionRule).toHaveBeenCalledWith('r1');
+  });
+
+  it('modeBusy / modeError 从 store 透传给面板（失败回滚后的错误可见）', () => {
+    const store: PermissionStore = createPermissionStore();
+    store.dispatch({ type: 'setModeBusy', busy: true });
+    store.dispatch({ type: 'setModeError', error: '磁盘只读，模式切换失败' });
+    const p = { ...baseProps(), onSetPermissionMode: vi.fn() } as AppProps;
+    const ref: { current: ReturnType<typeof usePermissionRulesPanelProps> | null } = {
+      current: null,
+    };
+    function W(): ReactNode {
+      ref.current = usePermissionRulesPanelProps(p);
+      return <div data-mode-busy={String(ref.current.modeBusy)} />;
+    }
+    const html = renderToStaticMarkup(
+      <PermissionStoreContext.Provider value={store}>
+        <W />
+      </PermissionStoreContext.Provider>,
+    );
+    expect(html).toContain('data-mode-busy="true"');
+    expect(ref.current?.modeError).toBe('磁盘只读，模式切换失败');
+    expect(ref.current?.mode).toBe('balanced');
   });
 
   it('§P1-C：bridge → store → hook 整链路', () => {

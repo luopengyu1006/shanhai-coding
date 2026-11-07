@@ -26,19 +26,13 @@
  *   （history 域已并入 sessionStore，详见 ADR-0046）；
  *  §P1-C：抽到 test-utils/，供 panel hook 单测复用
  */
-import type {
-  IpcEventEnvelope,
-  PermissionRule,
-  RendererEvent,
-  SessionId,
-} from '@shanhai/contracts';
+import type { IpcEventEnvelope, RendererEvent, SessionId } from '@shanhai/contracts';
 import type { ReactNode } from 'react';
-import { AppProvider } from '../hooks/context.tsx';
 import { createStubBridge, type ShanhaiApi } from '../ipc/bridge.ts';
 import type { AppProps } from '../main.tsx';
 import { createDashboardV2Store } from '../store/dashboard-v2-store.ts';
 import { createMcpStore } from '../store/mcp-store.ts';
-import { createPermissionStore } from '../store/permission-store.ts';
+import { createPermissionStore, permissionRuleToView } from '../store/permission-store.ts';
 import { createSessionStore } from '../store/session-store.ts';
 import { createSkillsStore } from '../store/skills-store.ts';
 import { createTaskStore } from '../store/task-store.ts';
@@ -93,7 +87,7 @@ export interface Harness {
   webContents: VirtualWebContents;
   /** 直接派发一条 RendererEvent 到 bridge（自动走 wireStoresToBridge） */
   dispatch: (event: RendererEvent) => void;
-  /** 包装 React 节点为"6 store Provider + AppProvider + children" */
+  /** 包装 React 节点为"域 store Provider + children"（Option C：无 AppProvider） */
   renderWithProviders: (props: AppProps, children: ReactNode) => ReactNode;
   /** 解绑所有 bridge 监听器 */
   teardown: () => void;
@@ -152,20 +146,6 @@ function wireStoresToBridge(bridge: ShanhaiApi, stores: HarnessStores): () => vo
   });
 }
 
-/** PermissionRule → PermissionRuleView 最小 transform（从 e2e/pipeline.test 抽出） */
-function permissionRuleToView(r: PermissionRule) {
-  return {
-    id: r.id,
-    scope: r.scope,
-    effect: r.effect,
-    toolName: r.match.toolName,
-    ...(r.match.pathGlobs ? { pathGlobs: r.match.pathGlobs } : {}),
-    ...(r.match.argPatterns ? { commandPrefixes: Object.keys(r.match.argPatterns) } : {}),
-    hitCount: r.hitCount,
-    createdAt: r.createdAt,
-  };
-}
-
 /**
  * 构造 harness：8 store + bridge + 虚拟 webContents + 自动桥接 + render helper
  */
@@ -191,18 +171,17 @@ export function createHarness(sessionId: SessionId = 'sess-e2e' as SessionId): H
     dispatch: (event) => {
       bridge.emitEvent(sessionId, event);
     },
-    renderWithProviders: (props, children) => (
-      <AppProvider seed={props}>
-        <TaskStoreProvider>
-          <PermissionStoreProvider>
-            <SkillsStoreProvider>
-              <McpStoreProvider>
-                <TraceStoreProvider>{children}</TraceStoreProvider>
-              </McpStoreProvider>
-            </SkillsStoreProvider>
-          </PermissionStoreProvider>
-        </TaskStoreProvider>
-      </AppProvider>
+    // Option C：app 级 props 不再经 context 注入，只保留域 store Provider。
+    renderWithProviders: (_props, children) => (
+      <TaskStoreProvider>
+        <PermissionStoreProvider>
+          <SkillsStoreProvider>
+            <McpStoreProvider>
+              <TraceStoreProvider>{children}</TraceStoreProvider>
+            </McpStoreProvider>
+          </SkillsStoreProvider>
+        </PermissionStoreProvider>
+      </TaskStoreProvider>
     ),
     teardown: () => {
       unsub();

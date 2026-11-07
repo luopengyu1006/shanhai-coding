@@ -7,8 +7,9 @@
  *    cachedCost / totalCost）由 SessionStore 通过 AppPropsBootstrap 直接 merge 进
  *    AppProps.dashboard（不在本 hook 处理 —— main.tsx 直接 props.dashboard 透传）。
  *
- *  §P1 / ADR-0082：
- *    - nullable context + nullable store；store=null 退化到 props-only 投影。
+ *  §P1 / ADR-0082 + Option C：
+ *    - 数据只来自 dashboard v2 store；动作只来自当前 AppProps（不取 useAppContext）。
+ *    - store=null 退化到 props-only 投影。
  *    - panel 装配仅消费 `{ dashboardV2, onRefreshDashboardV2, onChangeDashboardV2Scope }`。
  *
  *  v1.83+：本 hook 是右栏 dashboard v2 的"启动装载"装配层 —— AppPropsBootstrap 在 mount
@@ -18,7 +19,6 @@
 import { useSyncExternalStore } from 'react';
 import type { AppProps } from '../../main.tsx';
 import { useDashboardV2StoreHandle } from '../../store/use-dashboard-v2-store.tsx';
-import { useAppContext } from '../context.tsx';
 import { selectDashboard } from '../selectors.ts';
 
 export interface DashboardPanelProps {
@@ -35,7 +35,6 @@ export interface DashboardPanelProps {
 const NOOP = (): void => undefined;
 
 export function useDashboardPanelProps(props: AppProps): DashboardPanelProps {
-  const ctx = useAppContext();
   const store = useDashboardV2StoreHandle();
   const state = useSyncExternalStore(
     (cb) => (store ? store.subscribe(cb) : () => undefined),
@@ -43,7 +42,7 @@ export function useDashboardPanelProps(props: AppProps): DashboardPanelProps {
     () => (store ? store.getState() : null),
   );
   // selectDashboard 走通用 store → props 投影管道；这里直接读 data.v2 即可
-  const { data } = selectDashboard(ctx ?? props, state);
+  const { data } = selectDashboard(props, state);
   return {
     visible: typeof props.onRefreshDashboardV2 === 'function',
     // selectDashboard.data.v2 类型是 readonly {...} | undefined（AppProps.dashboardV2 是 optional）；

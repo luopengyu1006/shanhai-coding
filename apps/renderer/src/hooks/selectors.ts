@@ -2,7 +2,8 @@
  * 纯选择器：从 AppProps 派生各域结果。
  *
  * 设计动机：hook 测试在 node 环境跑（无 DOM），不能依赖 React Context。
- * 把每个 hook 的"挑字段"逻辑抽成纯函数，hook 内部只是 ctx + selector 的薄壳。
+ * 把每个 hook 的"挑字段"逻辑抽成纯函数，hook 内部只是 props + selector 的薄壳
+ * （Option C：数据来自域 store，动作来自当前 AppProps）。
  * 这样：
  *   1. selector 可独立单测（纯函数，秒级反馈）
  *   2. hook 抛错路径单独测试（不在此处）
@@ -57,10 +58,14 @@ export function selectPermissions(p: AppProps, permissionStore: PermissionState 
       pendingPermission: p.pendingPermission,
       rules: merged.permissionRules ?? [],
       scope: merged.permissionRulesScope ?? ('all' as never),
-      mode: (merged.permissionMode ?? 'balanced') as PermissionMode,
+      // mode 的唯一事实源是 permission store；props.permissionMode 仅作
+      //   store 缺位（<App {...props}/> 直渲染测试）时的兜底
+      mode: (permissionStore?.mode ?? merged.permissionMode ?? 'balanced') as PermissionMode,
     },
     busy: merged.permissionRulesBusy ?? false,
     error: merged.permissionRulesError ?? null,
+    modeBusy: permissionStore?.modeBusy ?? false,
+    modeError: permissionStore?.modeError ?? null,
     actions: {
       onDecide: p.onDecidePermission,
       onFilter: p.onFilterPermissionRules,

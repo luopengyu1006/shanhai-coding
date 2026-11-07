@@ -708,9 +708,14 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
   );
   ipcMain.handle(
     'shanhai.permission.mode.set',
-    wrapHandler<{ mode?: unknown }, unknown>('shanhai.permission.mode.set', (params) =>
-      permissionSettingsHandler.setMode(params?.mode),
-    ),
+    wrapHandler<{ mode?: unknown }, unknown>('shanhai.permission.mode.set', (params) => {
+      const result = permissionSettingsHandler.setMode(params?.mode);
+      // 旧 handler 把业务错误放在 ok:true 的 result.error 里 → renderer 无法区分。
+      // 这里抛错，wrapHandler 会包成 ok:false（E_INTERNAL + userMessage），
+      // renderer 据此回滚模式并展示错误。
+      if ('error' in result) throw new Error(result.error);
+      return result;
+    }),
   );
   ipcMain.handle(
     'shanhai.memorySettings.list',
@@ -1502,6 +1507,12 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
       if (out.abortedCount > 0) {
         console.warn(`[shanhai] before-quit aborted ${out.abortedCount} run(s)`);
       }
+    } catch {
+      // ignore
+    }
+    // 规则命中次数是节流落盘 → 退出前强制 flush，避免最后一次命中丢失
+    try {
+      runtime.guard.flushRuleStore();
     } catch {
       // ignore
     }

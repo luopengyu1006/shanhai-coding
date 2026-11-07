@@ -9,6 +9,7 @@ export * from './git-locator.ts';
 export * from './guard.ts';
 export * from './path-guard.ts';
 export * from './paths.ts';
+export * from './rule-store.ts';
 export * from './secret-store.ts';
 export * from './sensitive-operation.ts';
 export * from './shadow-git.ts';
