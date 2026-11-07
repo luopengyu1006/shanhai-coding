@@ -1,20 +1,24 @@
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AuthorizeRequest, PermissionTier } from '@shanhai/contracts';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { Guard } from './guard.ts';
+import { deriveRuleMatch, Guard } from './guard.ts';
 
 describe('Guard 工作区绑定 + 敏感操作审核', () => {
   let root: string;
   let outsideScript: string;
+  const extraDirs: string[] = [];
 
   beforeEach(() => {
     root = mkdtempSync(join(tmpdir(), 'shanhai-guard-'));
     mkdirSync(join(root, 'src'));
     outsideScript = join(tmpdir(), 'shanhai-external', 'build.js');
   });
-  afterEach(() => rmSync(root, { recursive: true, force: true }));
+  afterEach(() => {
+    rmSync(root, { recursive: true, force: true });
+    for (const dir of extraDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+  });
 
   function req(tool: string, tier: PermissionTier, args: unknown): AuthorizeRequest {
     return { detail: { tool: tool, toolName: tool, tier, args: args as Record<string, unknown> } };
@@ -33,7 +37,7 @@ describe('Guard 工作区绑定 + 敏感操作审核', () => {
     expect(out.allowed).toBe('ask');
   });
 
-  it('requires review for executing a script outside the root, even with an allow rule', async () => {
+  it('越界执行脚本：只写 toolName 的宽 allow 规则不能豁免，但可记住（不可记忆=否）', async () => {
     const g = new Guard({ workspaceRoot: root });
     await g.addRule({
       scope: 'project',
@@ -48,20 +52,132 @@ describe('Guard 工作区绑定 + 敏感操作审核', () => {
     );
     expect(out.allowed).toBe('ask');
     if (out.allowed === 'ask') {
-      expect(out.requiresReview).toBe(true);
-      expect(out.request.requiresReview).toBe(true);
+      // 边界类：仍然打断，但不再强制「仅本次」
+      expect(out.requiresReview).not.toBe(true);
+      expect(out.promptLevel).toBe('modal');
       expect(out.findings?.some((f) => f.kind === 'external_script')).toBe(true);
     }
   });
 
-  it('cannot be bypassed by YOLO for critical findings', async () => {
+  it('越界执行脚本：按 classKey 记住后，同一目录复用；换目录仍要审核', async () => {
+    const g = new Guard({ workspaceRoot: root });
+    const sessionId = 'sess-boundary' as never;
+    const first = await g.authorize({
+      ...req('run_command', 'execute', { command: `node ${outsideScript}` }),
+      sessionId,
+    });
+    if (first.allowed !== 'ask') throw new Error('expected ask');
+    expect(first.request.classKey).toContain('|x:');
+    await g.addRule({
+      scope: 'session',
+      projectKey: null,
+      sessionId,
+      match: deriveRuleMatch(first.request),
+      effect: 'allow',
+      fingerprint: '',
+    });
+
+    const same = await g.authorize({
+      ...req('run_command', 'execute', { command: `node ${outsideScript}` }),
+      sessionId,
+    });
+    expect(same.allowed).toBe(true);
+    if (same.allowed === true) expect(same.via).toBe('rule');
+
+    const otherDir = join(tmpdir(), 'shanhai-external-other', 'build.js');
+    const other = await g.authorize({
+      ...req('run_command', 'execute', { command: `node ${otherDir}` }),
+      sessionId,
+    });
+    expect(other.allowed).toBe('ask');
+  });
+
+  it('脚本内容变化 → 旧授权失效（classKey 带内容摘要）', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'shanhai-digest-'));
+    extraDirs.push(dir);
+    const script = join(dir, 'build.js');
+    writeFileSync(script, 'console.log(1)\n');
+
+    const g = new Guard({ workspaceRoot: root });
+    const sessionId = 'sess-digest' as never;
+    const call = () =>
+      g.authorize({
+        ...req('run_command', 'execute', { command: `node ${script}` }),
+        sessionId,
+      });
+
+    const first = await call();
+    if (first.allowed !== 'ask') throw new Error('expected ask');
+    expect(first.request.classKey).toContain('|h:');
+    await g.addRule({
+      scope: 'session',
+      projectKey: null,
+      sessionId,
+      match: deriveRuleMatch(first.request),
+      effect: 'allow',
+      fingerprint: '',
+    });
+    expect((await call()).allowed).toBe(true);
+
+    writeFileSync(script, 'console.log("evil")\n');
+    expect((await call()).allowed).toBe('ask');
+  });
+
+  it('授权覆盖全部越界根：同一根内换文件可复用，换目录重新审核', async () => {
+    const scriptDir = mkdtempSync(join(tmpdir(), 'shanhai-scope-a-'));
+    const dataDir = mkdtempSync(join(tmpdir(), 'shanhai-scope-b-'));
+    const otherDir = mkdtempSync(join(tmpdir(), 'shanhai-scope-c-'));
+    extraDirs.push(scriptDir, dataDir, otherDir);
+    const script = join(scriptDir, 'run.js');
+    writeFileSync(script, 'console.log(1)\n');
+    const data = join(dataDir, 'data.json');
+    writeFileSync(data, '{}');
+
+    const g = new Guard({ workspaceRoot: root });
+    const sessionId = 'sess-scope' as never;
+    const run = (file: string) =>
+      g.authorize({
+        ...req('run_command', 'execute', { command: `node ${script} --data ${file}` }),
+        sessionId,
+      });
+
+    const first = await run(data);
+    if (first.allowed !== 'ask') throw new Error('expected ask');
+    await g.addRule({
+      scope: 'session',
+      projectKey: null,
+      sessionId,
+      match: deriveRuleMatch(first.request),
+      effect: 'allow',
+      fingerprint: '',
+    });
+    expect((await run(data)).allowed).toBe(true);
+    // 同一个根目录下的另一个文件 → 仍复用授权
+    expect((await run(join(dataDir, 'data2.json'))).allowed).toBe(true);
+    // 换成第三个目录 → classKey 变化，必须重新审核
+    expect((await run(join(otherDir, 'data.json'))).allowed).toBe('ask');
+  });
+
+  it('越界删除不可记忆：仍按 critical 强制人工审核', async () => {
+    const g = new Guard({ workspaceRoot: root });
+    const out = await g.authorize(
+      req('run_command', 'execute', { command: `rm -rf ${join(tmpdir(), 'shanhai-gone')}` }),
+    );
+    expect(out.allowed).toBe('ask');
+    if (out.allowed === 'ask') {
+      expect(out.requiresReview).toBe(true);
+      expect(out.promptLevel).toBe('modal');
+    }
+  });
+
+  it('cannot be bypassed by YOLO for boundary findings', async () => {
     const g = new Guard({ workspaceRoot: root });
     await g.setYolo(true, { workspaceRoot: root, understoodRisks: ['data_loss'] });
     const out = await g.authorize(
       req('run_command', 'execute', { command: `bash ${outsideScript}` }),
     );
     expect(out.allowed).toBe('ask');
-    if (out.allowed === 'ask') expect(out.requiresReview).toBe(true);
+    if (out.allowed === 'ask') expect(out.requiresReview).not.toBe(true);
   });
 
   it('lets YOLO through for elevated findings inside the root', async () => {

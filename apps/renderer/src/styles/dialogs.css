@@ -700,7 +700,8 @@
   word-break: break-all;
 }
 
-.permission-review-note {
+.permission-review-note,
+.permission-boundary-note {
   margin: 0 0 4px;
   padding: 8px 10px;
   font-family: var(--zh-font-sans);

@@ -61,9 +61,10 @@ export interface PermissionDetail {
   /** 敏感操作判定结果（见 SensitiveFinding）；命中 critical 时必须人工审核 */
   findings?: SensitiveFinding[];
   /**
-   * true = 该次调用命中了 critical 敏感项，UI 必须弹审核且不提供「本会话记住」。
-   * 与 riskFactors 的区别：riskFactors 只描述命令自身的危险度，findings 还包含
-   * 「跨越工作区边界」这类与目录绑定相关的判定。
+   * true = 命中了「行为危险」类 critical（提权 / 破坏性 / 凭据 / 远程代码），
+   * UI 必须弹审核且不提供「本会话记住」。
+   * 越界路径 / 外部脚本（boundary）不再置 true：仍然 modal 打断，但允许按
+   * classKey 记住（授权绑定越界根目录）；越界删除同样不可记忆。
    */
   requiresReview?: boolean;
   /**

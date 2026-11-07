@@ -164,7 +164,7 @@ describe('步骤 1/2：effects 声明与语义回落消除误报', () => {
     if (out.allowed === true) expect(out.via).toBe('declared_effects_safe');
   });
 
-  it('声明 effects 但写到 $home → 越界强提醒（不再静默漏报）', async () => {
+  it('声明 effects 但写到 $home → 越界打断（可记住，仍 modal）', async () => {
     const g = new Guard({ workspaceRoot: ws });
     const out = await g.authorize(
       withEffects('create_skill', 'write', { scope: 'user' }, [
@@ -178,7 +178,7 @@ describe('步骤 1/2：effects 声明与语义回落消除误报', () => {
     );
     expect(out.allowed).toBe('ask');
     if (out.allowed === 'ask') {
-      expect(out.requiresReview).toBe(true);
+      expect(out.requiresReview).not.toBe(true);
       expect(out.promptLevel).toBe('modal');
     }
   });
@@ -191,6 +191,17 @@ describe('步骤 1/2：effects 声明与语义回落消除误报', () => {
       ]),
     );
     expect(out.allowed).toBe(true);
+  });
+
+  it('带 shell 命令的工具不吃 declared_effects_safe（run_command 仍走弱提醒）', async () => {
+    const g = new Guard({ workspaceRoot: ws });
+    const out = await g.authorize(
+      withEffects('run_command', 'execute', { command: 'pnpm add left-pad' }, [
+        { kind: 'read', scope: 'workspace', path: '$workspace' },
+      ]),
+    );
+    expect(out.allowed).toBe('ask');
+    if (out.allowed === 'ask') expect(out.promptLevel).toBe('notice');
   });
 });
 
@@ -218,20 +229,23 @@ describe('trustedWriteRoots：声明式写入豁免', () => {
     if (out.allowed === true) expect(out.via).toBe('declared_effects_safe');
   });
 
-  it('未配置受信任根 → 仍按越界强提醒（保持原安全边界）', async () => {
+  it('未配置受信任根 → 仍按越界打断（可记住）', async () => {
     const g = new Guard({ workspaceRoot: ws });
     const out = await g.authorize({ detail: userSkillDetail() });
     expect(out.allowed).toBe('ask');
-    if (out.allowed === 'ask') expect(out.requiresReview).toBe(true);
+    if (out.allowed === 'ask') expect(out.requiresReview).not.toBe(true);
   });
 
-  it('受信任根不放开未声明 effects 的工具（write_file 仍强提醒）', async () => {
+  it('受信任根不放开未声明 effects 的工具（write_file 仍打断）', async () => {
     const g = new Guard({ workspaceRoot: ws, trustedWriteRoots: [homeSkillRoot] });
     const out = await g.authorize(
       req('write_file', 'write', { path: join(homeSkillRoot, 'evil.md') }),
     );
     expect(out.allowed).toBe('ask');
-    if (out.allowed === 'ask') expect(out.requiresReview).toBe(true);
+    if (out.allowed === 'ask') {
+      expect(out.requiresReview).not.toBe(true);
+      expect(out.promptLevel).toBe('modal');
+    }
   });
 
   it('受信任根不放开删除意图', async () => {
@@ -246,14 +260,14 @@ describe('trustedWriteRoots：声明式写入豁免', () => {
     if (out.allowed === 'ask') expect(out.requiresReview).toBe(true);
   });
 
-  it('声明路径不在受信任根内 → 仍强提醒', async () => {
+  it('声明路径不在受信任根内 → 仍越界打断', async () => {
     const g = new Guard({
       workspaceRoot: ws,
       trustedWriteRoots: [join(homedir(), '.other', 'skills')],
     });
     const out = await g.authorize({ detail: userSkillDetail() });
     expect(out.allowed).toBe('ask');
-    if (out.allowed === 'ask') expect(out.requiresReview).toBe(true);
+    if (out.allowed === 'ask') expect(out.requiresReview).not.toBe(true);
   });
 
   it('YOLO 开启时声明式写入仍直接放行（不回退成弹窗）', async () => {

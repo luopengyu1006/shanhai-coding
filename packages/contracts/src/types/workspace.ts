@@ -30,8 +30,10 @@ export type SensitivityKind =
   | 'remote_code_pipe';
 
 /**
- * elevated：需要人工确认，但允许在本次会话内记住（如越界读）
- * critical：每次执行都需要人工确认，不允许记住（如执行工作区外脚本）
+ * elevated：可弱提醒 / 可按类别记住（如工作区内常规写入、越界只读）
+ * critical：必须 modal 打断。Guard 再按 kind 细分两类：
+ *   - 行为危险（提权 / 破坏性 / 凭据 / 远程代码）：不可记忆，每次人工确认；
+ *   - 边界越界（outside_workspace / external_script）：可记忆，但授权绑定越界根目录。
  */
 export type SensitivitySeverity = 'elevated' | 'critical';
 

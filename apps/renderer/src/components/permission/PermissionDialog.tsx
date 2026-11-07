@@ -93,6 +93,10 @@ export function PermissionDialog({
 }: PermissionDialogProps): ReactNode | null {
   if (!visible) return null;
   const critical = requiresReview === true;
+  // 边界类（越界路径 / 外部脚本）：可以记住，但只覆盖当前目录 + 同一类命令
+  const boundary =
+    !critical &&
+    (findings ?? []).some((f) => f.kind === 'outside_workspace' || f.kind === 'external_script');
   // critical 项不提供「记住」：一次审核不能永久扩大权限边界
   const decisions = critical
     ? DECISIONS.filter((d) => d.key === 'allow' || d.key === 'deny')
@@ -176,6 +180,11 @@ export function PermissionDialog({
         {critical ? (
           <p className="permission-review-note" data-testid="permission-review-note">
             此项属关键敏感操作：仅本次放行，不会写入允许规则；下次仍需你确认。
+          </p>
+        ) : boundary ? (
+          <p className="permission-boundary-note" data-testid="permission-boundary-note">
+            边界外路径：选择「本会话 / 项目 / 全局允许」后，仅对该目录下的同类操作生效；
+            脚本内容变化后会重新审核。
           </p>
         ) : null}
 

@@ -19,11 +19,13 @@ import type {
 import { canonicalStringify } from '@shanhai/contracts';
 import { deriveProjectKeyId } from '@shanhai/contracts/utils/project-key';
 import { sha256Hex } from '@shanhai/contracts/utils/sha256';
+import { boundaryDigestOf, boundaryRootsOf } from './boundary-scope.ts';
 import type {
   PermissionClassificationInput,
   PermissionClassificationPlan,
   PermissionClassifier,
 } from './classifier.ts';
+import { tokenize } from './command-analyzer.ts';
 import { type CacheStats, DecisionCache, makeDecisionKey } from './decision-cache.ts';
 import {
   buildExecutionPlan,
@@ -40,6 +42,24 @@ import { canonicalizeWorkspaceRoot, WorkspaceBinder } from './workspace.ts';
 export { normalizePath } from './paths.ts';
 export type { WorkspaceBinderOptions, WorkspaceBindingErrorCode } from './workspace.ts';
 export { WorkspaceBinder, WorkspaceBindingError } from './workspace.ts';
+
+/**
+ * 「边界类」敏感项：路径越出工作区 / 执行外部脚本。
+ *   这类 critical 与「行为危险」（提权 / 破坏性 / 凭据 / 远程代码）分开：
+ *   - 仍然 modal 打断，不能静默放行；
+ *   - 但允许按 classKey 记忆（classKey 里带越界根目录，授权不会放大到任意路径）。
+ */
+const BOUNDARY_SENSITIVITY_KINDS: ReadonlySet<SensitiveFinding['kind']> = new Set([
+  'outside_workspace',
+  'external_script',
+]);
+
+/** 带 shell 命令的工具：副作用写在命令文本里，不能按 manifest.effects 声明放行 */
+const SHELL_TOOL_NAMES: ReadonlySet<string> = new Set([
+  'run_command',
+  'terminal_exec',
+  'terminal_send',
+]);
 
 export interface GuardState {
   rules: PermissionRule[];
@@ -203,10 +223,13 @@ export class Guard {
     const start = this.now();
     const detail = req.detail;
     const binder = this.binderFor(req.workspaceRoot);
+    // 可能越界的调用不读 / 不写决策缓存：边界类授权把脚本内容摘要放进 classKey，
+    //   缓存键不含摘要，只有每次都走 prepare 才能发现「脚本被改过」。
+    const cacheable = !crossesBoundaryHint(detail, binder);
     // 规则可能按 session / run 绑定 → 缓存键必须带 sessionId + runId，否则
     //   A 会话的「本会话允许」/ run-1 的「本次任务允许」会被其它作用域命中。
-    const key = this.cacheKey(detail, binder, req.sessionId, req.runId);
-    const cached = this.cache?.get(key);
+    const key = cacheable ? this.cacheKey(detail, binder, req.sessionId, req.runId) : '';
+    const cached = key === '' ? undefined : this.cache?.get(key);
     if (cached) {
       this.emitDecision(req, cached, start, undefined);
       return cached;
@@ -215,17 +238,26 @@ export class Guard {
     const { plan, findings, enriched } = this.prepare(req, binder);
     const critical = findings.filter((f) => f.severity === 'critical');
 
-    // 关键项（越界执行 / 提权 / 破坏性 / 凭据目录）不可被 YOLO、allow 规则、
-    //   分类器或缓存豁免：每次都必须由人确认，因此不进缓存。
-    if (critical.length > 0) {
+    // critical 分两类：
+    //   hard     —— 提权 / 破坏性 / 凭据目录 / 远程代码：不可被 YOLO、allow 规则、
+    //               分类器或缓存豁免，每次都必须由人确认。
+    //   boundary —— 越界路径 / 外部脚本：仍然 modal 打断，但允许按 classKey 记忆
+    //               （classKey 已绑定越界根目录，见 deriveClassKey）。
+    //   越界「删除」按 hard 处理：不可逆，不能靠一次点击记住。
+    const hardCritical = critical.filter((f) => !BOUNDARY_SENSITIVITY_KINDS.has(f.kind));
+    const outsideDelete = plan.paths.some(
+      (p) => p.intent === 'delete' && !binder.contains(p.absolute),
+    );
+    if (hardCritical.length > 0 || (critical.length > 0 && outsideDelete)) {
       const outcome = this.ask(enriched, findings, { requiresReview: true });
       this.emitDecision(req, outcome, start, enriched);
       return outcome;
     }
+    const boundaryOnly = critical.length > 0;
 
-    const outcome = await this.decide(enriched, findings, binder, plan, req);
+    const outcome = await this.decide(enriched, findings, binder, plan, req, { boundaryOnly });
     // run 级授权与 runId 绑定；缓存键不含 runId，若缓存会跨 run 泄漏
-    if (outcome.allowed === true && outcome.via !== 'run_allowance') {
+    if (key !== '' && outcome.allowed === true && outcome.via !== 'run_allowance') {
       this.cache?.set(key, outcome);
     }
     this.emitDecision(req, outcome, start, enriched);
@@ -353,27 +385,50 @@ export class Guard {
     return this.trustedWriteRoots.some((root) => isPathInside(root, path.absolute));
   }
 
+  /** 规则层结果落地：命中计数 + 节流落盘 + deny/ask/allow 分派 */
+  private applyRuleOutcome(
+    ruleOutcome: { kind: 'allow' | 'deny' | 'ask'; rule: PermissionRule },
+    detail: PermissionDetail,
+    findings: SensitiveFinding[],
+  ): AuthorizeOutcome {
+    ruleOutcome.rule.hitCount += 1;
+    ruleOutcome.rule.lastHitAt = new Date(this.now()).toISOString() as IsoTimestamp;
+    // 命中次数是低频增量 → 节流落盘；规则本身的新增/删除立即落盘
+    this.schedulePersistRules();
+    if (ruleOutcome.kind === 'deny') return { allowed: false, reason: 'denied_by_rule' };
+    // 显式 ask 规则：即使同时命中 allow / 处于 open 模式，也必须人看
+    if (ruleOutcome.kind === 'ask') return this.ask(detail, findings);
+    return { allowed: true, via: 'rule', ruleId: ruleOutcome.rule.id };
+  }
+
   private async decide(
     detail: PermissionDetail,
     findings: SensitiveFinding[],
     binder: WorkspaceBinder,
     plan: ExecutionPlan,
     req: AuthorizeRequest,
+    opts: { boundaryOnly?: boolean } = {},
   ): Promise<AuthorizeOutcome> {
+    // 边界类（越界路径 / 外部脚本）：仍然打断，但允许「本会话 / 项目 / 全局允许」。
+    //   1) 只接受带 classKey 的精确类别规则 —— 只写 toolName 的宽规则不能豁免越界；
+    //   2) YOLO 不参与（越界永远需要人看）；
+    //   3) 没有命中规则/run 授权时 modal 询问，UI 可给出「记住」选项。
+    if (opts.boundaryOnly === true) {
+      const boundaryRule = this.evaluateRules(detail, req, binder, {
+        allowRequiresClassKey: true,
+      });
+      if (boundaryRule !== null) return this.applyRuleOutcome(boundaryRule, detail, findings);
+      if (this.hasRunAllowance(detail, req)) {
+        return { allowed: true, via: 'run_allowance' };
+      }
+      return this.ask(detail, findings);
+    }
+
     const viaYolo = this.authorizeViaYolo(detail, binder, plan);
     if (viaYolo !== null) return viaYolo;
 
     const ruleOutcome = this.evaluateRules(detail, req, binder);
-    if (ruleOutcome !== null) {
-      ruleOutcome.rule.hitCount += 1;
-      ruleOutcome.rule.lastHitAt = new Date(this.now()).toISOString() as IsoTimestamp;
-      // 命中次数是低频增量 → 节流落盘；规则本身的新增/删除立即落盘
-      this.schedulePersistRules();
-      if (ruleOutcome.kind === 'deny') return { allowed: false, reason: 'denied_by_rule' };
-      // 显式 ask 规则：即使同时命中 allow / 处于 open 模式，也必须人看
-      if (ruleOutcome.kind === 'ask') return this.ask(detail, findings);
-      return { allowed: true, via: 'rule', ruleId: ruleOutcome.rule.id };
-    }
+    if (ruleOutcome !== null) return this.applyRuleOutcome(ruleOutcome, detail, findings);
 
     // run 级授权：同一 run 内已批准的同类操作直接放行（critical 已在前面截断）
     if (this.hasRunAllowance(detail, req)) {
@@ -397,11 +452,14 @@ export class Guard {
     //   → 语义已知且安全，不弹窗。
     //   这条让 create_skill（项目级）/ memory_* / todo_* 等「目标路径在执行期
     //   才算出」的工具按其真实作用域判定，而不是靠猜 args 猜不出来而弹窗。
+    //   带 shell 命令的工具除外：它们的副作用写在命令文本里（effects 只描述了
+    //   cwd），按声明放行等于给任意命令开静默通道。
     if (
       detail.effects !== undefined &&
       findings.length === 0 &&
       insideWorkspace &&
-      plan.effectiveTier !== 'destructive'
+      plan.effectiveTier !== 'destructive' &&
+      !carriesShellCommand(detail)
     ) {
       return { allowed: true, via: 'declared_effects_safe' };
     }
@@ -598,11 +656,15 @@ export class Guard {
    *   2) 否则命中 ask → ask（即使同时有 allow，也必须人看）
    *   3) 否则取 scope 最具体的 allow（run > session > project > global）
    * 只对「最终胜出的那条规则」累加 hitCount。
+   *
+   * allowRequiresClassKey：边界类（越界路径 / 外部脚本）授权只接受带 classKey 的
+   *   类别规则。只写 toolName 的宽规则（历史遗留 / 手工添加）不能豁免越界执行。
    */
   private evaluateRules(
     detail: PermissionDetail,
     req: AuthorizeRequest,
     binder: WorkspaceBinder,
+    opts: { allowRequiresClassKey?: boolean } = {},
   ): { kind: 'allow' | 'deny' | 'ask'; rule: PermissionRule } | null {
     // projectKey 每次 authorize 只算一次（sha256 不便宜），供所有 project 规则复用
     const projectKey = this.projectKeyForBinder(binder);
@@ -619,6 +681,7 @@ export class Guard {
         if (bestAsk === null || rank > bestAsk.rank) bestAsk = { rule, rank };
         continue;
       }
+      if (opts.allowRequiresClassKey === true && rule.match.classKey === undefined) continue;
       if (bestAllow === null || rank > bestAllow.rank) bestAllow = { rule, rank };
     }
     if (bestAsk !== null) return { kind: 'ask', rule: bestAsk.rule };
@@ -1041,7 +1104,16 @@ export function deriveClassKey(
       return `${tool}|exact:${normalizeCommandForClass(command.raw, binder)}`;
     }
     const signature = commandSignature(command.raw);
-    if (signature !== '') return `${tool}|cmd:${signature}`;
+    if (signature !== '') {
+      // 越界执行的授权必须绑定「用户当时批准的作用域」：
+      //   |x: 收录本次调用涉及的全部越界根目录（不只是第一个）；
+      //   |h: 是实际执行脚本的内容摘要 —— 脚本被修改后 classKey 变化，
+      //       旧授权自然失效（等价于技能目录 hash 固定）。
+      const roots = boundaryRootsOf(plan, binder);
+      if (roots.length === 0) return `${tool}|cmd:${signature}`;
+      const digest = boundaryDigestOf(plan);
+      return `${tool}|cmd:${signature}|x:${roots.join(',')}${digest === null ? '' : `|h:${digest}`}`;
+    }
   }
   const target = plan.paths.find((p) => p.intent !== 'read') ?? plan.paths[0];
   if (target !== undefined) {
@@ -1123,6 +1195,62 @@ function escapeRegExp(s: string): string {
 function isReadOnlyPlan(plan: ExecutionPlan): boolean {
   if (plan.paths.some((p) => p.intent !== 'read')) return false;
   return plan.commands.every((c) => c.readonly) && !plan.unknownSemantics;
+}
+
+/**
+ * 带 shell 命令的工具：真实副作用写在命令文本里，manifest.effects 只描述了 cwd。
+ *   这类工具不能走 declared_effects_safe，否则工作区内任意 execute 命令都会被静默放行。
+ */
+function carriesShellCommand(detail: PermissionDetail): boolean {
+  if (SHELL_TOOL_NAMES.has(detail.toolName)) return true;
+  const command = detail.args?.['command'];
+  return typeof command === 'string' && command.trim() !== '';
+}
+
+/**
+ * 快速判断「这次调用可能越界」，用于跳过决策缓存。
+ *   边界类授权的 classKey 含脚本内容摘要，而缓存键不含摘要；
+ *   若命中旧缓存，脚本被修改后最多 60s 内仍会复用旧授权。
+ *   这里只做保守判断：宁可多走一次完整判定，也不让摘要校验被缓存绕过。
+ */
+function crossesBoundaryHint(detail: PermissionDetail, binder: WorkspaceBinder): boolean {
+  const args = detail.args;
+  if (args === undefined) return false;
+  const cwd = args['cwd'];
+  if (typeof cwd === 'string' && cwd !== '' && !binder.contains(cwd)) return true;
+
+  const command = args['command'];
+  if (typeof command === 'string' && commandCarriesBoundary(command, binder)) return true;
+
+  for (const value of Object.values(args)) {
+    if (typeof value !== 'string' || value === command) continue;
+    if (value.startsWith('~') || value.includes('..')) return true;
+    if (looksLikeAbsolutePath(value) && !binder.contains(value)) return true;
+  }
+  return false;
+}
+
+function commandCarriesBoundary(command: string, binder: WorkspaceBinder): boolean {
+  for (const token of tokenize(command)) {
+    if (token.kind !== 'word') continue;
+    const word = stripQuotes(token.value);
+    if (word === '' || word.startsWith('-')) continue;
+    if (
+      word === '..' ||
+      word.startsWith('../') ||
+      word.startsWith('..\\') ||
+      word.startsWith('~')
+    ) {
+      return true;
+    }
+    if (!looksLikeAbsolutePath(word)) continue;
+    if (!binder.contains(word)) return true;
+  }
+  return false;
+}
+
+function looksLikeAbsolutePath(value: string): boolean {
+  return /^[A-Za-z]:[\\/]/.test(value) || value.startsWith('/') || value.startsWith('\\\\');
 }
 
 function toClassificationPlan(

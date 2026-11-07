@@ -39,6 +39,21 @@ describe('PermissionDialog — 敏感判定展示', () => {
     expect(html).toContain('不会写入允许规则');
   });
 
+  it('边界类 findings：保留全部决策，并说明授权作用域', () => {
+    const html = renderToStaticMarkup(
+      <PermissionDialog
+        {...baseProps}
+        findings={[
+          { kind: 'outside_workspace', severity: 'critical', detail: '读取路径越出绑定目录' },
+        ]}
+      />,
+    );
+    expect(html).toContain('permission-boundary-note');
+    expect(html).toContain('仅对该目录下的同类操作生效');
+    expect(html).toContain('data-decision="allow_project"');
+    expect(html).not.toContain('permission-review-note');
+  });
+
   it('普通请求保留全部 5 个决策', () => {
     const html = renderToStaticMarkup(<PermissionDialog {...baseProps} />);
     expect(html).toContain('data-decision="allow_session"');

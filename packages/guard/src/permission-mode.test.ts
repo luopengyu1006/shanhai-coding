@@ -69,7 +69,7 @@ describe('Guard 审批模式 / 可回滚降级 / 类别授权', () => {
     else expect(out.allowed).toBe('ask');
   });
 
-  it('open 模式：灰色区自动放行，但 critical 仍人工', async () => {
+  it('open 模式：灰色区自动放行，但边界越界仍人工（可记住）', async () => {
     const g = new Guard({ workspaceRoot: root, mode: 'open' });
     const network = await g.authorize(
       req('http_request', 'network', { url: 'https://example.com' }),
@@ -77,11 +77,14 @@ describe('Guard 审批模式 / 可回滚降级 / 类别授权', () => {
     expect(network.allowed).toBe(true);
     if (network.allowed === true) expect(network.via).toBe('mode_open');
 
-    const critical = await g.authorize(
+    const boundary = await g.authorize(
       req('write_file', 'write', { path: join(outside, 'x.txt'), content: 'x' }),
     );
-    expect(critical.allowed).toBe('ask');
-    if (critical.allowed === 'ask') expect(critical.requiresReview).toBe(true);
+    expect(boundary.allowed).toBe('ask');
+    if (boundary.allowed === 'ask') {
+      expect(boundary.requiresReview).not.toBe(true);
+      expect(boundary.promptLevel).toBe('modal');
+    }
   });
 
   it('balanced 分类器：low+可回滚自动放行；无法表态则人工', async () => {

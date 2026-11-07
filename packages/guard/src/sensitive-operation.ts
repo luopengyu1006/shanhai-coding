@@ -31,7 +31,7 @@ const PATH_ARG_KEYS = [
 ] as const;
 
 /** 可执行脚本 / 二进制后缀：命中即视为「执行外部脚本」而不是普通越界访问 */
-const SCRIPT_EXT =
+export const SCRIPT_EXT =
   /\.(?:sh|bash|zsh|fish|ps1|psm1|bat|cmd|js|mjs|cjs|ts|mts|cts|py|rb|pl|php|jar|lua|exe|dll|com)$/i;
 
 /** 命令内联求值：解释器 + 代码参数 */
