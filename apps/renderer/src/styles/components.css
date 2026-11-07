@@ -2126,6 +2126,63 @@
   color: var(--zh-ink-dim);
 }
 
+.permission-mode-footnote {
+  margin: 6px 0 0;
+  font-size: 11px;
+  color: var(--zh-ink-dim);
+}
+
+/* 最近审批（session events 投影） */
+.permission-history {
+  margin-top: 16px;
+  border-top: 1px solid var(--zh-ink-dim);
+  padding-top: 10px;
+}
+
+.permission-history-header {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.permission-history-header h3 {
+  margin: 0;
+  font-size: 13px;
+  color: var(--zh-ink);
+}
+
+.permission-history-hint {
+  font-size: 11px;
+  color: var(--zh-ink-dim);
+}
+
+.permission-history-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.permission-history-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 12px;
+  font-family: var(--zh-font-mono);
+  color: var(--zh-ink-dim);
+}
+
+.permission-history-effect[data-effect="allow"] {
+  color: var(--zh-jade);
+}
+
+.permission-history-effect[data-effect="deny"] {
+  color: var(--zh-vermilion);
+}
+
 .permission-verdict {
   display: flex;
   flex-wrap: wrap;

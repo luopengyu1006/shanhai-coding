@@ -226,6 +226,83 @@ describe('§19 M5-16 — PermissionRulesPanel / 子组件', () => {
     expect(html).toContain('data-mode="open"');
   });
 
+  it('最近审批：渲染已裁决请求（工具 / effect / scope / 是否沉淀）', () => {
+    const html = renderToStaticMarkup(
+      <PermissionRulesPanel
+        visible
+        rules={[]}
+        scope="all"
+        busy={false}
+        error={null}
+        history={[
+          {
+            requestId: 'r1',
+            at: '2026-10-02T00:00:00.000Z',
+            sessionId: 's1' as never,
+            sessionTitle: '写文档',
+            runId: null,
+            toolName: 'write_file',
+            tier: 'write',
+            effect: 'allow',
+            scope: 'session',
+            remembered: true,
+          },
+          {
+            requestId: 'r2',
+            at: '2026-10-02T00:00:01.000Z',
+            sessionId: 's2' as never,
+            sessionTitle: null,
+            runId: null,
+            toolName: 'run_command',
+            tier: 'execute',
+            effect: 'deny',
+            scope: 'once',
+            remembered: false,
+          },
+        ]}
+        onFilterChange={() => undefined}
+        onRemove={() => undefined}
+      />,
+    );
+    expect(html).toContain('data-testid="permission-history"');
+    expect(html).toContain('data-testid="permission-history-row"');
+    expect(html).toContain('write_file');
+    expect(html).toContain('run_command');
+    expect(html).toContain('session · 已沉淀');
+    expect(html).toContain('写文档');
+  });
+
+  it('最近审批为空 → 空态；busy 时显示加载中', () => {
+    const empty = renderToStaticMarkup(
+      <PermissionRulesPanel
+        visible
+        rules={[]}
+        scope="all"
+        busy={false}
+        error={null}
+        history={[]}
+        historyBusy={false}
+        onFilterChange={() => undefined}
+        onRemove={() => undefined}
+      />,
+    );
+    expect(empty).toContain('暂无审批记录');
+    const loading = renderToStaticMarkup(
+      <PermissionRulesPanel
+        visible
+        rules={[]}
+        scope="all"
+        busy={false}
+        error={null}
+        history={[]}
+        historyBusy
+        onFilterChange={() => undefined}
+        onRemove={() => undefined}
+      />,
+    );
+    expect(loading).toContain('加载中');
+  });
+
   it('modeError 非空 → 在模式选择器下方展示错误（与 rules error 分开）', () => {
     const html = renderToStaticMarkup(
       <PermissionRulesPanel
@@ -245,5 +322,134 @@ describe('§19 M5-16 — PermissionRulesPanel / 子组件', () => {
     expect(html).toContain('permission-mode-selector');
     expect(html).toContain('data-testid="permission-mode-error"');
     expect(html).toContain('切换审批模式失败：磁盘只读');
+  });
+
+  // ───── 可解释性：绑定 / 来源 / 最近命中 / 启停 ─────
+
+  it('规则行展示绑定范围 / 来源 / 最近命中，停用行带 disabled 标记', () => {
+    const html = renderToStaticMarkup(
+      <PermissionRulesPanel
+        visible
+        rules={[
+          {
+            ...baseRule,
+            id: 'pr_session',
+            sessionId: 'sess_1234567890',
+            source: 'remote',
+            lastHitAt: '2026-11-07T10:00:00.000Z',
+          },
+          {
+            id: 'pr_project',
+            scope: 'project',
+            effect: 'allow',
+            toolName: 'run_command',
+            projectKey: 'pk_abcdef123456',
+            hitCount: 0,
+            createdAt: '2026-10-11T10:00:00.000Z',
+            enabled: false,
+          },
+        ]}
+        scope="all"
+        busy={false}
+        error={null}
+        onFilterChange={() => undefined}
+        onRemove={() => undefined}
+        onToggleEnabled={() => undefined}
+      />,
+    );
+    expect(html).toContain('data-testid="permission-rule-binding"');
+    expect(html).toContain('会话 sess_123');
+    expect(html).toContain('项目 pk_abcde');
+    expect(html).toContain('远程');
+    expect(html).toContain('最近命中 2026-11-07T10:00:00.000Z');
+    expect(html).toContain('data-enabled="false"');
+    expect(html).toContain('data-testid="permission-rule-toggle"');
+    expect(html).toContain('启用');
+  });
+
+  it('搜索框 / 分组开关渲染；旧 caller 无 onToggleEnabled → 不渲染启停按钮', () => {
+    const html = renderToStaticMarkup(
+      <PermissionRulesPanel
+        visible
+        rules={[baseRule]}
+        scope="all"
+        busy={false}
+        error={null}
+        onFilterChange={() => undefined}
+        onRemove={() => undefined}
+      />,
+    );
+    expect(html).toContain('data-testid="permission-rules-search"');
+    expect(html).toContain('data-testid="permission-rules-group"');
+    expect(html).not.toContain('data-testid="permission-rule-toggle"');
+  });
+
+  // ───── 规则试算 ─────
+
+  it('onPreview 已传 → 渲染试算区；结果展示胜出 / 停用 / 不匹配标记', () => {
+    const html = renderToStaticMarkup(
+      <PermissionRulesPanel
+        visible
+        rules={[]}
+        scope="all"
+        busy={false}
+        error={null}
+        onFilterChange={() => undefined}
+        onRemove={() => undefined}
+        onPreview={() => undefined}
+        preview={{
+          toolName: 'write_file',
+          classKey: 'write_file|dir:src',
+          final: 'allow',
+          winnerRuleId: 'pr_1',
+          candidates: [
+            {
+              ruleId: 'pr_1',
+              scope: 'global',
+              effect: 'allow',
+              enabled: true,
+              applies: true,
+              matched: true,
+              selected: true,
+            },
+            {
+              ruleId: 'pr_2',
+              scope: 'session',
+              effect: 'allow',
+              enabled: false,
+              applies: false,
+              matched: false,
+              selected: false,
+            },
+          ],
+        }}
+      />,
+    );
+    expect(html).toContain('data-testid="permission-preview"');
+    expect(html).toContain('data-testid="permission-preview-tool"');
+    expect(html).toContain('data-testid="permission-preview-final"');
+    expect(html).toContain('classKey=write_file|dir:src');
+    expect(html).toContain('胜出规则 pr_1');
+    expect(html).toContain('已停用');
+    expect(html).toContain('范围不适用');
+    expect(html).toContain('胜出');
+  });
+
+  it('previewError 非空 → 展示试算错误', () => {
+    const html = renderToStaticMarkup(
+      <PermissionRulesPanel
+        visible
+        rules={[]}
+        scope="all"
+        busy={false}
+        error={null}
+        onFilterChange={() => undefined}
+        onRemove={() => undefined}
+        onPreview={() => undefined}
+        previewError="参数不是合法 JSON"
+      />,
+    );
+    expect(html).toContain('data-testid="permission-preview-error"');
+    expect(html).toContain('参数不是合法 JSON');
   });
 });

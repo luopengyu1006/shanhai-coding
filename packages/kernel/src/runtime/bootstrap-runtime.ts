@@ -404,6 +404,12 @@ export interface RuntimeBootstrapOptions {
    */
   forcePermissionPrompt?: boolean;
   /**
+   * 权限规则表增删时回调（装载恢复不触发）。
+   *   desktop 装配层用它向 renderer 推 `shanhai.permission.changed`，
+   *   让设置页在审批沉淀规则后实时刷新，而不必重新打开面板。
+   */
+  onPermissionRulesChanged?: () => void;
+  /**
    * 审批模式（三档）：strict / balanced / open。缺省 balanced。
    *   strict  = 规则判不了就人工；balanced = 灰色区交给分类器；open = 除毁灭级全放行。
    */
@@ -1410,6 +1416,9 @@ async function buildGuardAndYolo(
     onDecision: (event) => audit.record(event),
     // 规则持久化：<dataDir>/permission-rules.json（session / project / global scope）
     ruleStore: new FilePermissionRuleStore({ dataDir: opts.dataDir }),
+    ...(opts.onPermissionRulesChanged !== undefined
+      ? { onRulesChanged: opts.onPermissionRulesChanged }
+      : {}),
     ...(opts.trustedWriteRoots !== undefined && opts.trustedWriteRoots.length > 0
       ? { trustedWriteRoots: opts.trustedWriteRoots }
       : {}),
@@ -2243,6 +2252,7 @@ function buildHeadlessToolPipeline(
       match,
       effect: 'allow',
       fingerprint: '',
+      source: 'user',
     });
   };
   // 「本次任务允许」→ Guard 内按 runId + classKey 记住，不写长期规则

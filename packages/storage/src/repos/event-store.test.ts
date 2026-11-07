@@ -191,4 +191,32 @@ describe('EventStore', () => {
     expect(store.lastSeq(sid)).toBe(2);
     closeDb(db);
   });
+
+  it('listRecentEvents：按 type 过滤 + 时间倒序 + 反序列化 payload', () => {
+    const { db, sid, store } = setup();
+    store.append(sid, {
+      type: 'permission.requested',
+      requestId: 'r1',
+      toolCallId: 'tc1' as never,
+      tier: 'write',
+      detail: { toolName: 'write_file', tier: 'write', args: { path: 'a.ts' } },
+      at: '2026-09-23T10:00:00.000Z',
+    });
+    store.append(sid, {
+      type: 'permission.decided',
+      requestId: 'r1',
+      decision: { effect: 'allow', scope: 'session', remembered: true },
+      scope: 'session',
+      at: '2026-09-23T10:00:01.000Z',
+    });
+    const rows = store.listRecentEvents({
+      types: ['permission.requested', 'permission.decided'],
+      limit: 10,
+    });
+    expect(rows.map((r) => r.type)).toEqual(['permission.decided', 'permission.requested']);
+    expect(rows[0]?.sessionId).toBe(sid);
+    expect(rows[0]?.payload).toMatchObject({ requestId: 'r1' });
+    expect(store.listRecentEvents({ types: [] })).toEqual([]);
+    closeDb(db);
+  });
 });

@@ -49,6 +49,11 @@ export interface ShanhaiApi {
    */
   onMissionEvent?: (handler: (event: MissionEventView) => void) => () => void;
   /**
+   * 权限规则变化订阅（Guard addRule/removeRule 后由 main 推 shanhai.permission.changed）。
+   *   旧装配缺失时缺省 → 仅依赖「打开设置时刷新」。
+   */
+  onPermissionChanged?: (handler: () => void) => () => void;
+  /**
    * Electron 33 起 File.path 已移除；附件通过 preload 的 webUtils.getPathForFile
    * 取本地绝对路径，交给主进程 ingest。浏览器 / 单测环境可缺省。
    */
@@ -105,6 +110,10 @@ export function createStubBridge(): ShanhaiApi & {
   emitEvent: (sessionId: SessionId, event: RendererEvent) => void;
   /** 手动派发一条 mission 过程事件（测试用） */
   emitMissionEvent: (event: MissionEventView) => void;
+  /** 手动派发一次窗口状态变化（测试用） */
+  __emitWindowState: (payload: { isMaximized: boolean }) => void;
+  /** 手动派发一次 permission.changed（测试用） */
+  __emitPermissionChanged: () => void;
   /** 测试断言：累计 invoke 调用 */
   invocations: Array<{ channel: IpcChannel; params: unknown; requestId: string }>;
 } {
@@ -123,6 +132,7 @@ export function createStubBridge(): ShanhaiApi & {
   const eventListeners = new Set<(env: IpcEventEnvelope) => void>();
   const windowStateListeners = new Set<(payload: { isMaximized: boolean }) => void>();
   const missionListeners = new Set<(event: MissionEventView) => void>();
+  const permissionChangedListeners = new Set<() => void>();
   return {
     invocations,
     setInvokeHandler(fn) {
@@ -154,6 +164,12 @@ export function createStubBridge(): ShanhaiApi & {
         windowStateListeners.delete(handler);
       };
     },
+    onPermissionChanged(handler) {
+      permissionChangedListeners.add(handler);
+      return () => {
+        permissionChangedListeners.delete(handler);
+      };
+    },
     onMissionEvent(handler) {
       missionListeners.add(handler);
       return () => {
@@ -164,6 +180,9 @@ export function createStubBridge(): ShanhaiApi & {
     __emitWindowState(payload) {
       for (const l of windowStateListeners) l(payload);
     },
+    __emitPermissionChanged() {
+      for (const l of permissionChangedListeners) l();
+    },
   } as ShanhaiApi & {
     setInvokeHandler: (
       fn: (channel: IpcChannel, params: unknown, requestId: string) => Promise<IpcResponseEnvelope>,
@@ -172,5 +191,6 @@ export function createStubBridge(): ShanhaiApi & {
     emitMissionEvent: (event: MissionEventView) => void;
     invocations: Array<{ channel: IpcChannel; params: unknown; requestId: string }>;
     __emitWindowState: (payload: { isMaximized: boolean }) => void;
+    __emitPermissionChanged: () => void;
   };
 }

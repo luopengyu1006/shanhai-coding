@@ -117,6 +117,11 @@ export type IpcChannel =
   | 'shanhai.permission.rules.list'
   | 'shanhai.permission.rules.add'
   | 'shanhai.permission.rules.remove'
+  // 规则启停 / 规则试算（设置页排障）
+  | 'shanhai.permission.rules.setEnabled'
+  | 'shanhai.permission.rules.preview'
+  // 审批历史（最近 N 条已裁决请求；数据源 session events）
+  | 'shanhai.permission.history.list'
   // 审批模式（strict / balanced / open）读取与切换
   | 'shanhai.permission.mode.get'
   | 'shanhai.permission.mode.set'
@@ -683,6 +688,20 @@ export interface PermissionRuleRemoveResult {
   removed: true;
 }
 
+/** shanhai.permission.rules.setEnabled params：启用 / 停用一条规则 */
+export interface PermissionRuleSetEnabledParams {
+  id: string;
+  enabled: boolean;
+}
+
+/** shanhai.permission.rules.setEnabled result */
+export interface PermissionRuleSetEnabledResult {
+  ruleId: string;
+  enabled: boolean;
+  /** false = 规则不存在（例如已被其它窗口撤销） */
+  found: boolean;
+}
+
 /**
  * shanhai.permission.rules.add params：M5-16 不暴露 UI 入口，留口给 M5-09 或后续卡。
  *   形状 = Omit<PermissionRule, 'id' | 'createdAt' | 'hitCount'>
@@ -929,6 +948,9 @@ export const IPC_WHITELIST: readonly IpcChannel[] = [
   'shanhai.permission.rules.list',
   'shanhai.permission.rules.add',
   'shanhai.permission.rules.remove',
+  'shanhai.permission.rules.setEnabled',
+  'shanhai.permission.rules.preview',
+  'shanhai.permission.history.list',
   'shanhai.permission.mode.get',
   'shanhai.permission.mode.set',
   'shanhai.question.answer',

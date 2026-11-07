@@ -451,9 +451,15 @@ export interface AppProps {
   onRemovePermissionRule?(id: string): void;
   /** 重新拉取规则列表（打开「设置 → 权限」时调用，审批沉淀的规则无需重启可见） */
   onRefreshPermissionRules?(): void;
+  /** 重新拉取最近审批历史（与规则列表分开：历史包含「允许一次」） */
+  onRefreshPermissionHistory?(): void;
   /** 审批模式（strict / balanced / open）；由 caller 通过 IPC 读写 */
   permissionMode?: PermissionMode;
   onSetPermissionMode?(mode: PermissionMode): void;
+  /** 规则启停（不删除，便于恢复） */
+  onSetPermissionRuleEnabled?(id: string, enabled: boolean): void;
+  /** 规则试算（只读；argsText 由 caller 解析 JSON） */
+  onPreviewPermissionRules?(input: { toolName: string; argsText: string }): void;
   // §19 M4-09 / ADR-0052：Skills 加载器面板数据 + 回调（caller 负责 invoke IPC）
   //   全部 optional —— 不接 skills store 的 caller 不传也能渲染（向后兼容）
   skillsCatalog?: readonly SkillCatalogView[];
@@ -1395,8 +1401,9 @@ export function App(props: AppProps): ReactNode {
   useEffect(() => {
     if (settingsOpen && settingsTab === 'permission') {
       props.onRefreshPermissionRules?.();
+      props.onRefreshPermissionHistory?.();
     }
-  }, [settingsOpen, settingsTab, props.onRefreshPermissionRules]);
+  }, [settingsOpen, settingsTab, props.onRefreshPermissionRules, props.onRefreshPermissionHistory]);
 
   // v1.83+：仅在用户输入了 runId（开始查询 trace）时才显示 trace-bar。
   //   避免空状态白占 80px 高度。

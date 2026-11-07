@@ -361,6 +361,7 @@ export class RuntimeRemoteAdapter implements RemoteRuntimePort {
         effect: input.effect,
         fingerprint: `remote:${input.toolName}`,
         note: '飞书远程创建',
+        source: 'remote',
       });
       return true;
     } catch {

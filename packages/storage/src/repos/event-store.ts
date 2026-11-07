@@ -177,6 +177,66 @@ export class EventStore extends Repository {
     });
   }
 
+  /**
+   * 跨会话按时间倒序取最近的事件（设置页「最近审批」等轻量聚合用）。
+   *   * types 为空 → 返回空数组（避免误扫全表）
+   *   * limit 硬上限 500
+   *   * 带上 session.title（LEFT JOIN），前端不用二次查询
+   *   * 坏 payload 静默为 null（§0.1 hard rule 10）
+   */
+  listRecentEvents(opts: { types: readonly string[]; limit?: number }): Array<{
+    sessionId: SessionId;
+    sessionTitle: string | null;
+    seq: number;
+    type: string;
+    runId: string | null;
+    at: string;
+    payload: unknown;
+  }> {
+    const types = opts.types.filter((t) => t.length > 0);
+    if (types.length === 0) return [];
+    const limit = Math.min(Math.max(opts.limit ?? 20, 1), 500);
+    const placeholders = types.map((_, i) => `$t${i}`).join(',');
+    const rows = this.all<{
+      session_id: string;
+      session_title: string | null;
+      seq: number;
+      type: string;
+      run_id: string | null;
+      at: string;
+      payload: string;
+    }>(
+      `SELECT e.session_id AS session_id, s.title AS session_title, e.seq AS seq,
+              e.type AS type, e.run_id AS run_id, e.at AS at, e.payload AS payload
+         FROM session_event e
+         LEFT JOIN session s ON s.id = e.session_id
+         WHERE e.type IN (${placeholders})
+         ORDER BY e.at DESC, e.seq DESC
+         LIMIT $limit`,
+      {
+        ...Object.fromEntries(types.map((t, i) => [`$t${i}`, t])),
+        $limit: limit,
+      },
+    );
+    return rows.map((r) => {
+      let payload: unknown = null;
+      try {
+        payload = JSON.parse(r.payload) as unknown;
+      } catch {
+        payload = null;
+      }
+      return {
+        sessionId: r.session_id as SessionId,
+        sessionTitle: r.session_title,
+        seq: r.seq,
+        type: r.type,
+        runId: r.run_id,
+        at: r.at,
+        payload,
+      };
+    });
+  }
+
   lastSeq(sessionId: SessionId): number {
     const row = this.db
       .prepare<[string], { seq: number }>(

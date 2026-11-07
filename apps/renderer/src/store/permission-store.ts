@@ -17,7 +17,11 @@
  *
  *  与 task / mcp store 同型：基于 createDomainStore 范式。
  */
-import type { PermissionRule } from '@shanhai/contracts';
+import type {
+  PermissionHistoryEntry,
+  PermissionRule,
+  PermissionRulePreviewResult,
+} from '@shanhai/contracts';
 import type {
   PermissionMode,
   PermissionRuleView,
@@ -36,6 +40,14 @@ export interface PermissionState {
   modeBusy: boolean;
   /** 模式切换失败信息（失败时 mode 已回滚到切换前） */
   modeError: string | null;
+  /** 最近审批历史（来自 session events，不是规则表） */
+  history: readonly PermissionHistoryEntry[];
+  historyBusy: boolean;
+  historyError: string | null;
+  /** 规则试算结果（只读预览，不落盘） */
+  preview: PermissionRulePreviewResult | null;
+  previewBusy: boolean;
+  previewError: string | null;
   lastAction: string | null;
 }
 
@@ -47,6 +59,12 @@ export const initialPermissionState: PermissionState = {
   mode: 'balanced',
   modeBusy: false,
   modeError: null,
+  history: [],
+  historyBusy: false,
+  historyError: null,
+  preview: null,
+  previewBusy: false,
+  previewError: null,
   lastAction: null,
 };
 
@@ -60,6 +78,13 @@ export type PermissionAction =
   | { type: 'mode/set'; mode: PermissionMode }
   | { type: 'setModeBusy'; busy: boolean }
   | { type: 'setModeError'; error: string | null }
+  | { type: 'history/set'; entries: readonly PermissionHistoryEntry[] }
+  | { type: 'setHistoryBusy'; busy: boolean }
+  | { type: 'setHistoryError'; error: string | null }
+  | { type: 'setEnabled'; id: string; enabled: boolean }
+  | { type: 'preview/set'; preview: PermissionRulePreviewResult }
+  | { type: 'setPreviewBusy'; busy: boolean }
+  | { type: 'setPreviewError'; error: string | null }
   | { type: 'reset' };
 
 export function permissionReducer(
@@ -97,6 +122,24 @@ export function permissionReducer(
       return { ...state, modeBusy: action.busy, lastAction: 'setModeBusy' };
     case 'setModeError':
       return { ...state, modeError: action.error, lastAction: 'setModeError' };
+    case 'history/set':
+      return { ...state, history: action.entries, lastAction: 'history/set' };
+    case 'setHistoryBusy':
+      return { ...state, historyBusy: action.busy, lastAction: 'setHistoryBusy' };
+    case 'setHistoryError':
+      return { ...state, historyError: action.error, lastAction: 'setHistoryError' };
+    case 'setEnabled':
+      return {
+        ...state,
+        rules: state.rules.map((r) => (r.id === action.id ? { ...r, enabled: action.enabled } : r)),
+        lastAction: 'setEnabled',
+      };
+    case 'preview/set':
+      return { ...state, preview: action.preview, lastAction: 'preview/set' };
+    case 'setPreviewBusy':
+      return { ...state, previewBusy: action.busy, lastAction: 'setPreviewBusy' };
+    case 'setPreviewError':
+      return { ...state, previewError: action.error, lastAction: 'setPreviewError' };
   }
 }
 
@@ -118,6 +161,11 @@ export function permissionRuleToView(r: PermissionRule): PermissionRuleView {
     hitCount: r.hitCount,
     createdAt: r.createdAt,
     ...(r.note !== undefined ? { note: r.note } : {}),
+    projectKey: r.projectKey ?? null,
+    sessionId: r.sessionId ?? null,
+    ...(r.source !== undefined ? { source: r.source } : {}),
+    ...(r.lastHitAt !== undefined ? { lastHitAt: r.lastHitAt } : {}),
+    ...(r.enabled !== undefined ? { enabled: r.enabled } : {}),
   };
 }
 

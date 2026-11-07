@@ -66,11 +66,19 @@ export function selectPermissions(p: AppProps, permissionStore: PermissionState 
     error: merged.permissionRulesError ?? null,
     modeBusy: permissionStore?.modeBusy ?? false,
     modeError: permissionStore?.modeError ?? null,
+    history: permissionStore?.history ?? [],
+    historyBusy: permissionStore?.historyBusy ?? false,
+    historyError: permissionStore?.historyError ?? null,
+    preview: permissionStore?.preview ?? null,
+    previewBusy: permissionStore?.previewBusy ?? false,
+    previewError: permissionStore?.previewError ?? null,
     actions: {
       onDecide: p.onDecidePermission,
       onFilter: p.onFilterPermissionRules,
       onRemove: p.onRemovePermissionRule,
       onModeChange: p.onSetPermissionMode,
+      onToggleEnabled: p.onSetPermissionRuleEnabled,
+      onPreview: p.onPreviewPermissionRules,
     },
   };
 }

@@ -114,6 +114,57 @@ describe('FilePermissionRuleStore', () => {
     expect(raw).toContain('"version": 1');
   });
 
+  it('可解释字段（enabled / source / lastHitAt）持久化并恢复', () => {
+    const store = new FilePermissionRuleStore({ dataDir });
+    store.save([
+      makeRule({
+        id: 'x',
+        scope: 'global',
+        projectKey: null,
+        enabled: false,
+        source: 'remote',
+        lastHitAt: '2026-11-07T10:00:00.000Z' as never,
+      }),
+    ]);
+    const loaded = store.load();
+    expect(loaded[0]).toMatchObject({
+      enabled: false,
+      source: 'remote',
+      lastHitAt: '2026-11-07T10:00:00.000Z',
+    });
+  });
+
+  it('并发保存：两个实例互不覆盖新增，本地墓碑删除生效', () => {
+    const storeA = new FilePermissionRuleStore({ dataDir });
+    const storeB = new FilePermissionRuleStore({ dataDir });
+
+    // A 先写 a1；B 尚未 load（无 knownIds），它的 save 应保留磁盘上的 a1
+    storeA.save([makeRule({ id: 'a1', scope: 'global', projectKey: null })]);
+    storeB.save([makeRule({ id: 'b1', scope: 'global', projectKey: null })]);
+    expect(
+      new FilePermissionRuleStore({ dataDir })
+        .load()
+        .map((r) => r.id)
+        .sort(),
+    ).toEqual(['a1', 'b1']);
+
+    // A 删除自己写过的 a1（墓碑）；B 新增的 b1 不在 A 的 knownIds 里 → 保留
+    storeA.save([]);
+    expect(new FilePermissionRuleStore({ dataDir }).load().map((r) => r.id)).toEqual(['b1']);
+
+    // B 重新 load 后只保留自己修改过的 b1 版本 + 新增 b2
+    storeB.load();
+    storeB.save([
+      makeRule({ id: 'b1', scope: 'global', projectKey: null, hitCount: 5 }),
+      makeRule({ id: 'b2', scope: 'global', projectKey: null }),
+    ]);
+    const loaded = new FilePermissionRuleStore({ dataDir }).load();
+    expect(loaded.map((r) => r.id).sort()).toEqual(['b1', 'b2']);
+    expect(loaded.find((r) => r.id === 'b1')?.hitCount).toBe(5);
+    // 锁文件必须被清理
+    expect(() => readFileSync(join(dataDir, `${PERMISSION_RULES_FILENAME}.lock`))).toThrow();
+  });
+
   it('isPersistableRule 对应长期 scope 且绑定齐全', () => {
     expect(isPersistableRule(makeRule({ scope: 'global' }))).toBe(true);
     expect(isPersistableRule(makeRule({ scope: 'project', projectKey: 'pk' }))).toBe(true);

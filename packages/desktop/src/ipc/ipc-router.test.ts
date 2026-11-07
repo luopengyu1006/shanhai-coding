@@ -224,7 +224,9 @@ describe('IpcRouter throttling (SPEC §13.3)', () => {
 type SubscribedHandler = (e: AgentEvent) => void;
 type SubscribedHandlerWithSeq = (e: AgentEvent, seq?: number) => void;
 
-function makePoolRouter(opts: { poolMax?: number; history?: unknown } = {}) {
+function makePoolRouter(
+  opts: { poolMax?: number; history?: unknown; runtimeExtra?: Record<string, unknown> } = {},
+) {
   const db = openDb({ readonly: false, filePath: ':memory:' });
   runMigrations(db);
   const repo = new SessionLockRepository(db);
@@ -272,6 +274,7 @@ function makePoolRouter(opts: { poolMax?: number; history?: unknown } = {}) {
         return runtime.orchestrator.subscribe(sessionId, fn);
       }),
     },
+    ...(opts.runtimeExtra ?? {}),
   } as unknown as RuntimeHandle;
   void subscriptionIdBySession;
 
@@ -1633,6 +1636,70 @@ describe('IpcRouter — §19 M5-16 权限规则管理 3 channel', () => {
     const ctx = makeGuardRouter();
     try {
       const r = (await ctx.router.handle('shanhai.permission.rules.remove', {
+        params: {},
+      } as never)) as { ok: boolean; error?: { code: string } };
+      expect(r.ok).toBe(false);
+      expect(r.error?.code).toBe('E_BAD_REQUEST');
+    } finally {
+      void ctx.router.dispose();
+    }
+  });
+
+  it('shanhai.permission.rules.setEnabled 停用后 preview/authorize 不再命中，启用后恢复', async () => {
+    const ctx = makeGuardRouter();
+    try {
+      const rule = await ctx.guard.addRule({
+        scope: 'global',
+        projectKey: null,
+        sessionId: null,
+        match: { toolName: 'write_file' },
+        effect: 'allow',
+        fingerprint: '',
+      });
+      const off = (await ctx.router.handle('shanhai.permission.rules.setEnabled', {
+        params: { id: rule.id, enabled: false },
+      } as never)) as { ok: boolean; result?: { found: boolean; enabled: boolean } };
+      expect(off.ok).toBe(true);
+      expect(off.result).toMatchObject({ found: true, enabled: false });
+
+      const p1 = (await ctx.router.handle('shanhai.permission.rules.preview', {
+        params: { toolName: 'write_file', tier: 'write', args: { path: '/ws/a.ts' } },
+      } as never)) as { ok: boolean; result?: { final: string; candidates: unknown[] } };
+      expect(p1.ok).toBe(true);
+      expect(p1.result?.final).toBe('none');
+      expect(p1.result?.candidates).toHaveLength(1);
+
+      const on = (await ctx.router.handle('shanhai.permission.rules.setEnabled', {
+        params: { id: rule.id, enabled: true },
+      } as never)) as { ok: boolean; result?: { found: boolean } };
+      expect(on.result?.found).toBe(true);
+      const p2 = (await ctx.router.handle('shanhai.permission.rules.preview', {
+        params: { toolName: 'write_file', tier: 'write', args: { path: '/ws/a.ts' } },
+      } as never)) as { ok: boolean; result?: { final: string; winnerRuleId: string | null } };
+      expect(p2.result?.final).toBe('allow');
+      expect(p2.result?.winnerRuleId).toBe(rule.id);
+    } finally {
+      void ctx.router.dispose();
+    }
+  });
+
+  it('shanhai.permission.rules.setEnabled 非法参数 / 缺 id → E_BAD_REQUEST', async () => {
+    const ctx = makeGuardRouter();
+    try {
+      const r = (await ctx.router.handle('shanhai.permission.rules.setEnabled', {
+        params: { id: '', enabled: true },
+      } as never)) as { ok: boolean; error?: { code: string } };
+      expect(r.ok).toBe(false);
+      expect(r.error?.code).toBe('E_BAD_REQUEST');
+    } finally {
+      void ctx.router.dispose();
+    }
+  });
+
+  it('shanhai.permission.rules.preview 缺 toolName → E_BAD_REQUEST', async () => {
+    const ctx = makeGuardRouter();
+    try {
+      const r = (await ctx.router.handle('shanhai.permission.rules.preview', {
         params: {},
       } as never)) as { ok: boolean; error?: { code: string } };
       expect(r.ok).toBe(false);
@@ -3283,6 +3350,143 @@ describe('IpcRouter — §P2.6 僵尸 run 收尾', () => {
       expect(r.error?.code).toBe('E_NOT_FOUND');
       const events = ctx.eventStore.readEventsForSession(ctx.sid, { limit: 100 });
       expect(events.filter((e) => e.type === 'run.completed')).toHaveLength(1);
+    } finally {
+      ctx.cleanup();
+    }
+  });
+});
+
+describe('IpcRouter — 审批历史（permission.history.list）', () => {
+  function historyCtx(rows: unknown[]) {
+    const listRecentEvents = vi.fn(() => rows);
+    const ctx = makePoolRouter({ runtimeExtra: { eventStore: { listRecentEvents } } });
+    return { ctx, listRecentEvents };
+  }
+
+  it('配对 requested/decided，按时间倒序返回工具 + 作用域 + 是否沉淀', async () => {
+    const { ctx, listRecentEvents } = historyCtx([
+      // 事件按 at DESC（与 EventStore 契约一致）
+      {
+        sessionId: 's2',
+        sessionTitle: '重构权限页',
+        seq: 20,
+        type: 'permission.decided',
+        runId: 'run-2',
+        at: '2026-10-02T00:00:02.000Z',
+        payload: {
+          requestId: 'r2',
+          decision: { effect: 'deny', scope: 'once', remembered: false },
+          scope: 'once',
+        },
+      },
+      {
+        sessionId: 's1',
+        sessionTitle: '写文档',
+        seq: 11,
+        type: 'permission.decided',
+        runId: 'run-1',
+        at: '2026-10-02T00:00:01.000Z',
+        payload: {
+          requestId: 'r1',
+          decision: { effect: 'allow', scope: 'session', remembered: true },
+          scope: 'session',
+        },
+      },
+      {
+        sessionId: 's1',
+        sessionTitle: '写文档',
+        seq: 10,
+        type: 'permission.requested',
+        runId: 'run-1',
+        at: '2026-10-02T00:00:00.000Z',
+        payload: { requestId: 'r1', detail: { toolName: 'write_file', tier: 'write' } },
+      },
+      {
+        sessionId: 's2',
+        sessionTitle: '重构权限页',
+        seq: 19,
+        type: 'permission.requested',
+        runId: 'run-2',
+        at: '2026-10-02T00:00:01.500Z',
+        payload: { requestId: 'r2', detail: { toolName: 'run_command', tier: 'execute' } },
+      },
+    ]);
+    try {
+      const r = (await ctx.router.handle('shanhai.permission.history.list', {
+        params: { limit: 5 },
+      } as never)) as {
+        ok: boolean;
+        result?: { entries: Array<Record<string, unknown>> };
+      };
+      expect(r.ok).toBe(true);
+      const entries = r.result?.entries ?? [];
+      expect(entries).toHaveLength(2);
+      expect(entries[0]).toMatchObject({
+        requestId: 'r2',
+        toolName: 'run_command',
+        tier: 'execute',
+        effect: 'deny',
+        scope: 'once',
+        remembered: false,
+        sessionTitle: '重构权限页',
+      });
+      expect(entries[1]).toMatchObject({
+        requestId: 'r1',
+        toolName: 'write_file',
+        effect: 'allow',
+        scope: 'session',
+        remembered: true,
+      });
+      // 扫描窗口 = limit*4+20
+      expect(listRecentEvents).toHaveBeenCalledWith(expect.objectContaining({ limit: 40 }));
+    } finally {
+      ctx.cleanup();
+    }
+  });
+
+  it('limit 夹紧：0 → 1，超大 → 100', async () => {
+    const { ctx, listRecentEvents } = historyCtx([]);
+    try {
+      await ctx.router.handle('shanhai.permission.history.list', {
+        params: { limit: 0 },
+      } as never);
+      expect(listRecentEvents).toHaveBeenLastCalledWith(expect.objectContaining({ limit: 24 }));
+      await ctx.router.handle('shanhai.permission.history.list', {
+        params: { limit: 999 },
+      } as never);
+      expect(listRecentEvents).toHaveBeenLastCalledWith(expect.objectContaining({ limit: 420 }));
+    } finally {
+      ctx.cleanup();
+    }
+  });
+
+  it('decided 找不到对应 requested / 坏 payload → 跳过（不抛）', async () => {
+    const { ctx } = historyCtx([
+      {
+        sessionId: 's1',
+        sessionTitle: null,
+        seq: 2,
+        type: 'permission.decided',
+        runId: null,
+        at: '2026-10-02T00:00:02.000Z',
+        payload: { requestId: 'orphan', decision: { effect: 'allow', scope: 'once' } },
+      },
+      {
+        sessionId: 's1',
+        sessionTitle: null,
+        seq: 1,
+        type: 'permission.decided',
+        runId: null,
+        at: '2026-10-02T00:00:01.000Z',
+        payload: null,
+      },
+    ]);
+    try {
+      const r = (await ctx.router.handle('shanhai.permission.history.list', {
+        params: {},
+      } as never)) as { ok: boolean; result?: { entries: unknown[] } };
+      expect(r.ok).toBe(true);
+      expect(r.result?.entries).toEqual([]);
     } finally {
       ctx.cleanup();
     }

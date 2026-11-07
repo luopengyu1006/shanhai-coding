@@ -107,6 +107,90 @@ describe('permissionReducer — 审批模式 mode/set / setModeBusy / setModeErr
   });
 });
 
+describe('permissionReducer — 审批历史 history/set / busy / error', () => {
+  it('history/set 写入最近审批；busy / error 独立', () => {
+    const entry = {
+      requestId: 'r1',
+      at: '2026-10-02T00:00:00.000Z',
+      sessionId: 's1',
+      sessionTitle: '写文档',
+      runId: 'run-1',
+      toolName: 'write_file',
+      tier: 'write',
+      effect: 'allow',
+      scope: 'session',
+      remembered: true,
+    } as never;
+    let s = permissionReducer(initialPermissionState, { type: 'setHistoryBusy', busy: true });
+    s = permissionReducer(s, { type: 'history/set', entries: [entry] });
+    s = permissionReducer(s, { type: 'setHistoryError', error: 'boom' });
+    expect(s.history).toHaveLength(1);
+    expect(s.history[0]?.requestId).toBe('r1');
+    expect(s.historyBusy).toBe(true);
+    expect(s.historyError).toBe('boom');
+    // 规则列表的 busy / error 不受影响
+    expect(s.busy).toBe(false);
+    expect(s.error).toBeNull();
+  });
+
+  it('reset 清空历史', () => {
+    let s = permissionReducer(initialPermissionState, {
+      type: 'history/set',
+      entries: [{ requestId: 'r1' } as never],
+    });
+    s = permissionReducer(s, { type: 'reset' });
+    expect(s.history).toEqual([]);
+    expect(s.historyBusy).toBe(false);
+    expect(s.historyError).toBeNull();
+  });
+});
+
+describe('permissionReducer — 规则启停 / 试算', () => {
+  it('setEnabled 只改目标行，其它规则保持不变', () => {
+    const base = {
+      scope: 'global' as const,
+      effect: 'allow' as const,
+      toolName: 'write_file',
+      hitCount: 0,
+      createdAt: '2026-10-01T00:00:00.000Z',
+    };
+    let s = permissionReducer(initialPermissionState, {
+      type: 'list/set',
+      rules: [
+        { ...base, id: 'a' },
+        { ...base, id: 'b' },
+      ],
+    });
+    s = permissionReducer(s, { type: 'setEnabled', id: 'a', enabled: false });
+    expect(s.rules.find((r) => r.id === 'a')?.enabled).toBe(false);
+    expect(s.rules.find((r) => r.id === 'b')?.enabled).toBeUndefined();
+    expect(s.lastAction).toBe('setEnabled');
+  });
+
+  it('preview/set + busy / error 独立于规则列表', () => {
+    let s = permissionReducer(initialPermissionState, { type: 'setPreviewBusy', busy: true });
+    s = permissionReducer(s, {
+      type: 'preview/set',
+      preview: {
+        toolName: 'write_file',
+        classKey: null,
+        final: 'none',
+        winnerRuleId: null,
+        candidates: [],
+      },
+    });
+    s = permissionReducer(s, { type: 'setPreviewError', error: 'boom' });
+    expect(s.preview?.final).toBe('none');
+    expect(s.previewBusy).toBe(true);
+    expect(s.previewError).toBe('boom');
+    expect(s.busy).toBe(false);
+    expect(s.error).toBeNull();
+    const reset = permissionReducer(s, { type: 'reset' });
+    expect(reset.preview).toBeNull();
+    expect(reset.previewError).toBeNull();
+  });
+});
+
 describe('permissionReducer — setScope / setBusy / setError', () => {
   it('setScope 5 档过滤', () => {
     let s = permissionReducer(initialPermissionState, { type: 'setScope', scope: 'session' });
@@ -155,6 +239,9 @@ describe('permissionRuleToView — Guard 原始规则 → 面板视图', () => {
       hitCount: 2,
       createdAt: '2026-10-01T00:00:00.000Z',
       note: 'remembered',
+      // 可解释性字段：绑定关系与来源 / 最近命中一并透传
+      projectKey: null,
+      sessionId: null,
     });
   });
 });

@@ -47,6 +47,7 @@ import type {
   PendingInput,
   PendingInputCancelResult,
   PendingInputListResult,
+  PermissionHistoryEntry,
   PermissionRule,
   PoolStatusResult,
   RunId,
@@ -452,6 +453,8 @@ export class IpcRouter {
       channel !== 'shanhai.permission.rules.list' &&
       channel !== 'shanhai.permission.rules.add' &&
       channel !== 'shanhai.permission.rules.remove' &&
+      channel !== 'shanhai.permission.rules.setEnabled' &&
+      channel !== 'shanhai.permission.rules.preview' &&
       channel !== 'shanhai.session.history.list' &&
       channel !== 'shanhai.session.history.search' &&
       // §P2-C — history.load 与 history.list 同源（不修改并发状态；不需 pool）
@@ -590,6 +593,12 @@ export class IpcRouter {
         return this.handlePermissionRulesAdd(envObj);
       case 'shanhai.permission.rules.remove':
         return this.handlePermissionRulesRemove((params as { id?: string }).id);
+      case 'shanhai.permission.rules.setEnabled':
+        return this.handlePermissionRulesSetEnabled(envObj);
+      case 'shanhai.permission.rules.preview':
+        return this.handlePermissionRulesPreview(envObj);
+      case 'shanhai.permission.history.list':
+        return this.handlePermissionHistoryList(envObj);
       // §19 M5-09 / ADR-0046：会话历史管理 5 channel
       case 'shanhai.session.history.list':
         return this.handleSessionHistoryList(envObj);
@@ -1088,6 +1097,15 @@ export class IpcRouter {
         deleteAll,
         includeArchived,
       });
+      // 规则级联清理：session / run 规则绑定的是已删除的会话，必须一并移除，
+      //   否则规则列表出现孤儿条目（且会话 id 复用时可能误放行）。
+      try {
+        if (deleteAll) this.runtime.guard.removeSessionRules();
+        else this.runtime.guard.removeRulesForSessions(ids ?? []);
+      } catch (err) {
+        // eslint-disable-next-line no-console
+        console.warn('[ipc] cleanup permission rules after session.delete failed:', err);
+      }
       // P1：被删会话的排队消息一并丢弃（否则 run 结束后还会往已删会话里发）
       const clearedIds = deleteAll ? this.inputQueue.clearAll() : ((ids ?? []) as SessionId[]);
       for (const sid of clearedIds) {
@@ -2179,6 +2197,8 @@ export class IpcRouter {
       projectKey?: string;
       sessionId?: string;
       runId?: string;
+      source?: PermissionRule['source'];
+      enabled?: boolean;
     };
     if (p.scope === undefined || p.match === undefined || p.effect === undefined) {
       return {
@@ -2240,6 +2260,8 @@ export class IpcRouter {
         effect: p.effect,
         fingerprint: '',
         ...(p.note !== undefined ? { note: p.note } : {}),
+        ...(p.source !== undefined ? { source: p.source } : {}),
+        ...(p.enabled !== undefined ? { enabled: p.enabled } : {}),
       };
       const rule = await this.guard.addRule(input);
       return { ok: true, result: { rule } };
@@ -2268,6 +2290,152 @@ export class IpcRouter {
     // §11.1 / §19 M5-16 验收：撤销后立即生效 = 内存 Map.delete 同步生效
     await this.guard.removeRule(id);
     return { ok: true, result: { removed: true } };
+  }
+
+  /** 规则启停：不删除规则，只切换是否参与判定。 */
+  private handlePermissionRulesSetEnabled(envObj: { params?: unknown }): unknown {
+    if (!this.guard) {
+      return { ok: false, error: makeError('E_NOT_READY', 'guard not bound', false) };
+    }
+    const p = (envObj.params && typeof envObj.params === 'object' ? envObj.params : {}) as {
+      id?: unknown;
+      enabled?: unknown;
+    };
+    if (typeof p.id !== 'string' || p.id === '' || typeof p.enabled !== 'boolean') {
+      return {
+        ok: false,
+        error: makeError(
+          'E_BAD_REQUEST',
+          'permission.rules.setEnabled: id + enabled required',
+          false,
+        ),
+      };
+    }
+    const found = this.guard.setRuleEnabled(p.id, p.enabled);
+    return { ok: true, result: { ruleId: p.id, enabled: p.enabled, found } };
+  }
+
+  /**
+   * 规则试算：走 Guard.preview（与 authorize 同一条加工链），只读、不改 hitCount。
+   */
+  private handlePermissionRulesPreview(envObj: { params?: unknown }): unknown {
+    if (!this.guard) {
+      return { ok: false, error: makeError('E_NOT_READY', 'guard not bound', false) };
+    }
+    const p = (envObj.params && typeof envObj.params === 'object' ? envObj.params : {}) as {
+      toolName?: unknown;
+      tier?: unknown;
+      args?: unknown;
+      sessionId?: unknown;
+      runId?: unknown;
+      workspaceRoot?: unknown;
+    };
+    if (typeof p.toolName !== 'string' || p.toolName === '') {
+      return {
+        ok: false,
+        error: makeError('E_BAD_REQUEST', 'permission.rules.preview: toolName required', false),
+      };
+    }
+    const tier =
+      p.tier === 'read' ||
+      p.tier === 'write' ||
+      p.tier === 'execute' ||
+      p.tier === 'network' ||
+      p.tier === 'destructive'
+        ? p.tier
+        : 'write';
+    const args =
+      typeof p.args === 'object' && p.args !== null && !Array.isArray(p.args)
+        ? (p.args as Record<string, unknown>)
+        : undefined;
+    const result = this.guard.preview({
+      detail: { toolName: p.toolName, tier, ...(args !== undefined ? { args } : {}) },
+      ...(typeof p.sessionId === 'string' && p.sessionId !== ''
+        ? { sessionId: p.sessionId as SessionId }
+        : {}),
+      ...(typeof p.runId === 'string' && p.runId !== '' ? { runId: p.runId as RunId } : {}),
+      ...(typeof p.workspaceRoot === 'string' && p.workspaceRoot !== ''
+        ? { workspaceRoot: p.workspaceRoot }
+        : {}),
+    });
+    return { ok: true, result };
+  }
+
+  /**
+   * 最近审批历史：跨会话读取 session events 里的
+   * permission.requested / permission.decided 并按 requestId 配对。
+   *
+   *   - 数据源是 EventStore（持久化），不是 Guard 规则表
+   *   - 只返回已裁决的请求（pending 不进历史）
+   *   - limit 缺省 20，硬上限 100；为保证配对率，扫描窗口放大到 limit*4+20
+   */
+  private handlePermissionHistoryList(envObj: { params?: unknown }): unknown {
+    const raw = (envObj.params && typeof envObj.params === 'object' ? envObj.params : {}) as {
+      limit?: unknown;
+    };
+    const requested =
+      typeof raw.limit === 'number' && Number.isFinite(raw.limit) ? Math.floor(raw.limit) : 20;
+    const limit = Math.min(Math.max(requested, 1), 100);
+    const events = this.runtime.eventStore.listRecentEvents({
+      types: ['permission.requested', 'permission.decided'],
+      limit: Math.min(limit * 4 + 20, 500),
+    });
+
+    const asRecord = (v: unknown): Record<string, unknown> | null =>
+      typeof v === 'object' && v !== null && !Array.isArray(v)
+        ? (v as Record<string, unknown>)
+        : null;
+    const isScope = (v: unknown): v is AllowScope =>
+      v === 'once' || v === 'run' || v === 'session' || v === 'project' || v === 'global';
+    const isEffect = (v: unknown): v is PermissionHistoryEntry['effect'] =>
+      v === 'allow' || v === 'deny' || v === 'ask';
+
+    // 先建 requestId → 工具元数据索引（事件按时间倒序，decided 可能排在 requested 前）
+    const requests = new Map<string, { toolName: string; tier: PermissionHistoryEntry['tier'] }>();
+    for (const ev of events) {
+      if (ev.type !== 'permission.requested') continue;
+      const payload = asRecord(ev.payload);
+      if (payload === null) continue;
+      const requestId = typeof payload['requestId'] === 'string' ? payload['requestId'] : null;
+      const detail = asRecord(payload['detail']);
+      const toolName =
+        detail !== null && typeof detail['toolName'] === 'string' ? detail['toolName'] : null;
+      const tier =
+        detail !== null && typeof detail['tier'] === 'string'
+          ? (detail['tier'] as PermissionHistoryEntry['tier'])
+          : null;
+      if (requestId === null || toolName === null || tier === null) continue;
+      requests.set(`${ev.sessionId}:${requestId}`, { toolName, tier });
+    }
+
+    const entries: PermissionHistoryEntry[] = [];
+    for (const ev of events) {
+      if (ev.type !== 'permission.decided') continue;
+      const payload = asRecord(ev.payload);
+      if (payload === null) continue;
+      const requestId = typeof payload['requestId'] === 'string' ? payload['requestId'] : null;
+      if (requestId === null) continue;
+      const meta = requests.get(`${ev.sessionId}:${requestId}`);
+      if (meta === undefined) continue;
+      const decision = asRecord(payload['decision']);
+      const effect = decision !== null ? decision['effect'] : null;
+      const scope = payload['scope'] ?? (decision !== null ? decision['scope'] : null);
+      if (!isEffect(effect) || !isScope(scope)) continue;
+      entries.push({
+        requestId,
+        at: ev.at as IsoTimestamp,
+        sessionId: ev.sessionId,
+        sessionTitle: ev.sessionTitle,
+        runId: ev.runId as RunId | null,
+        toolName: meta.toolName,
+        tier: meta.tier,
+        effect,
+        scope,
+        remembered: decision !== null && decision['remembered'] === true,
+      });
+      if (entries.length >= limit) break;
+    }
+    return { ok: true, result: { entries } };
   }
 
   /**

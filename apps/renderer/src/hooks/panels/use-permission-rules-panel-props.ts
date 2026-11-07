@@ -28,7 +28,20 @@ export function usePermissionRulesPanelProps(props: AppProps) {
     () => (store ? store.getState() : null),
     () => (store ? store.getState() : null),
   );
-  const { data, busy, error, modeBusy, modeError, actions } = selectPermissions(props, state);
+  const {
+    data,
+    busy,
+    error,
+    modeBusy,
+    modeError,
+    history,
+    historyBusy,
+    historyError,
+    preview,
+    previewBusy,
+    previewError,
+    actions,
+  } = selectPermissions(props, state);
   return {
     visible: props.onRemovePermissionRule !== undefined,
     rules: data.rules,
@@ -38,8 +51,16 @@ export function usePermissionRulesPanelProps(props: AppProps) {
     modeError,
     busy,
     error,
+    history,
+    historyBusy,
+    historyError,
+    preview,
+    previewBusy,
+    previewError,
     onFilterChange: actions.onFilter ?? NOOP_PERMISSION,
     onRemove: actions.onRemove ?? NOOP_PERMISSION,
     ...(actions.onModeChange !== undefined ? { onModeChange: actions.onModeChange } : {}),
+    ...(actions.onToggleEnabled !== undefined ? { onToggleEnabled: actions.onToggleEnabled } : {}),
+    ...(actions.onPreview !== undefined ? { onPreview: actions.onPreview } : {}),
   };
 }

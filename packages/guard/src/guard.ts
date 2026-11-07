@@ -10,6 +10,8 @@ import type {
   PermissionMode,
   PermissionPromptLevel,
   PermissionRule,
+  PermissionRulePreviewCandidate,
+  PermissionRulePreviewResult,
   PermissionTier,
   SensitiveFinding,
   YoloConfirmation,
@@ -100,6 +102,11 @@ export interface GuardOptions {
    */
   rulePersistDebounceMs?: number;
   /**
+   * 规则表发生增删时回调（load 恢复不触发）。
+   *   desktop 装配层据此向 renderer 推 permission.changed，实现设置页实时刷新。
+   */
+  onRulesChanged?: () => void;
+  /**
    * 删除是否可回滚：true = 运行时有写前快照（/ 回收站），
    *   工作区内的删除可降级为 notice（仍会被快照兜底）。
    *   缺省 false（保守：删除仍走 modal）。
@@ -127,6 +134,7 @@ export class Guard {
   private readonly rules = new Map<string, PermissionRule>();
   private readonly ruleStore: PermissionRuleStore | null;
   private readonly rulePersistDebounceMs: number;
+  private readonly onRulesChanged: (() => void) | undefined;
   private rulePersistTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly classifier: PermissionClassifier | null;
   private readonly classifierCache: DecisionCache<PermissionClassifierVerdict | null> | null;
@@ -156,6 +164,7 @@ export class Guard {
     this.onDecision = opts.onDecision;
     this.ruleStore = opts.ruleStore ?? null;
     this.rulePersistDebounceMs = Math.max(0, opts.rulePersistDebounceMs ?? 1000);
+    this.onRulesChanged = opts.onRulesChanged;
     // Guard 允许绑定不存在的路径（测试 / 延迟创建），目录存在性校验在
     //   WorkspaceBinder.bind（用户选目录入口）做。
     this.binder = new WorkspaceBinder({
@@ -203,26 +212,7 @@ export class Guard {
       return cached;
     }
 
-    const plan = buildExecutionPlan({
-      toolName: detail.toolName,
-      tier: detail.tier,
-      args: detail.args,
-      binder,
-      ...(detail.effects !== undefined ? { effects: detail.effects } : {}),
-    });
-    const rawFindings = scanExecutionPlan({
-      plan,
-      binder,
-      pathGuard: this.pathGuardFor(binder.root, binder),
-      ...(this.trustedWriteRoots.length > 0 ? { trustedWriteRoots: this.trustedWriteRoots } : {}),
-    });
-    const reversible = this.isReversible(plan, binder);
-    const findings = this.applyReversibility(rawFindings, plan, binder, reversible);
-    const enriched = withContext(withPlan(detail, plan), {
-      classKey: deriveClassKey(detail, plan, binder),
-      reversible,
-      mode: this.mode,
-    });
+    const { plan, findings, enriched } = this.prepare(req, binder);
     const critical = findings.filter((f) => f.severity === 'critical');
 
     // 关键项（越界执行 / 提权 / 破坏性 / 凭据目录）不可被 YOLO、allow 规则、
@@ -284,6 +274,42 @@ export class Guard {
     }
   }
 
+  /**
+   * 授权 / 试算共用的前置加工：执行计划 → 敏感项 → 类别键 / 可回滚 / 模式。
+   *   authorize 与 preview 必须走同一条加工链，否则「试算结果」与「真实判定」会漂移。
+   */
+  private prepare(
+    req: AuthorizeRequest,
+    binder: WorkspaceBinder,
+  ): {
+    plan: ExecutionPlan;
+    findings: SensitiveFinding[];
+    enriched: PermissionDetail;
+  } {
+    const detail = req.detail;
+    const plan = buildExecutionPlan({
+      toolName: detail.toolName,
+      tier: detail.tier,
+      args: detail.args,
+      binder,
+      ...(detail.effects !== undefined ? { effects: detail.effects } : {}),
+    });
+    const rawFindings = scanExecutionPlan({
+      plan,
+      binder,
+      pathGuard: this.pathGuardFor(binder.root, binder),
+      ...(this.trustedWriteRoots.length > 0 ? { trustedWriteRoots: this.trustedWriteRoots } : {}),
+    });
+    const reversible = this.isReversible(plan, binder);
+    const findings = this.applyReversibility(rawFindings, plan, binder, reversible);
+    const enriched = withContext(withPlan(detail, plan), {
+      classKey: deriveClassKey(detail, plan, binder),
+      reversible,
+      mode: this.mode,
+    });
+    return { plan, findings, enriched };
+  }
+
   /** 取本会话的工作区绑定器；未指定 / 空串时退回默认根 */
   private binderFor(workspaceRoot: string | undefined): WorkspaceBinder {
     if (workspaceRoot === undefined || workspaceRoot === '') return this.binder;
@@ -337,8 +363,17 @@ export class Guard {
     const viaYolo = this.authorizeViaYolo(detail, binder, plan);
     if (viaYolo !== null) return viaYolo;
 
-    const viaRule = this.authorizeViaRule(detail, req, binder);
-    if (viaRule !== null) return viaRule;
+    const ruleOutcome = this.evaluateRules(detail, req, binder);
+    if (ruleOutcome !== null) {
+      ruleOutcome.rule.hitCount += 1;
+      ruleOutcome.rule.lastHitAt = new Date(this.now()).toISOString() as IsoTimestamp;
+      // 命中次数是低频增量 → 节流落盘；规则本身的新增/删除立即落盘
+      this.schedulePersistRules();
+      if (ruleOutcome.kind === 'deny') return { allowed: false, reason: 'denied_by_rule' };
+      // 显式 ask 规则：即使同时命中 allow / 处于 open 模式，也必须人看
+      if (ruleOutcome.kind === 'ask') return this.ask(detail, findings);
+      return { allowed: true, via: 'rule', ruleId: ruleOutcome.rule.id };
+    }
 
     // run 级授权：同一 run 内已批准的同类操作直接放行（critical 已在前面截断）
     if (this.hasRunAllowance(detail, req)) {
@@ -557,24 +592,37 @@ export class Guard {
     return { allowed: true, via: 'yolo' };
   }
 
-  private authorizeViaRule(
+  /**
+   * 规则评估（deny-overrides + scope 具体度）：
+   *   1) 任意命中 deny → deny（不受规则添加顺序影响）
+   *   2) 否则命中 ask → ask（即使同时有 allow，也必须人看）
+   *   3) 否则取 scope 最具体的 allow（run > session > project > global）
+   * 只对「最终胜出的那条规则」累加 hitCount。
+   */
+  private evaluateRules(
     detail: PermissionDetail,
     req: AuthorizeRequest,
     binder: WorkspaceBinder,
-  ): AuthorizeOutcome | null {
+  ): { kind: 'allow' | 'deny' | 'ask'; rule: PermissionRule } | null {
     // projectKey 每次 authorize 只算一次（sha256 不便宜），供所有 project 规则复用
     const projectKey = this.projectKeyForBinder(binder);
-    for (const r of this.rules.values()) {
-      if (!this.ruleAppliesTo(r, req, projectKey)) continue;
-      if (!this.matchesRule(r, detail)) continue;
-      if (r.effect === 'allow') {
-        r.hitCount += 1;
-        // 命中次数是低频增量 → 节流落盘；规则本身的新增/删除立即落盘
-        this.schedulePersistRules();
-        return { allowed: true, via: 'rule', ruleId: r.id };
+    let bestAllow: { rule: PermissionRule; rank: number } | null = null;
+    let bestAsk: { rule: PermissionRule; rank: number } | null = null;
+    for (const rule of this.rules.values()) {
+      // 停用的规则保留在列表里（便于恢复），但不参与任何判定
+      if (rule.enabled === false) continue;
+      if (!this.ruleAppliesTo(rule, req, projectKey)) continue;
+      if (!this.matchesRule(rule, detail)) continue;
+      if (rule.effect === 'deny') return { kind: 'deny', rule };
+      const rank = scopeRank(rule.scope);
+      if (rule.effect === 'ask') {
+        if (bestAsk === null || rank > bestAsk.rank) bestAsk = { rule, rank };
+        continue;
       }
-      if (r.effect === 'deny') return { allowed: false, reason: 'denied_by_rule' };
+      if (bestAllow === null || rank > bestAllow.rank) bestAllow = { rule, rank };
     }
+    if (bestAsk !== null) return { kind: 'ask', rule: bestAsk.rule };
+    if (bestAllow !== null) return { kind: 'allow', rule: bestAllow.rule };
     return null;
   }
 
@@ -587,11 +635,7 @@ export class Guard {
    *   once    → 规则表里不存在（单次授权不落规则），一律不匹配
    * 任何绑定缺失一律 fail-closed，避免「本会话允许」退化成全局。
    */
-  private ruleAppliesTo(
-    rule: PermissionRule,
-    req: AuthorizeRequest,
-    projectKey: string,
-  ): boolean {
+  private ruleAppliesTo(rule: PermissionRule, req: AuthorizeRequest, projectKey: string): boolean {
     switch (rule.scope) {
       case 'global':
         return true;
@@ -669,20 +713,134 @@ export class Guard {
     const rule: PermissionRule = {
       ...input,
       id: `pr_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
-      createdAt: new Date().toISOString(),
+      createdAt: new Date(this.now()).toISOString() as IsoTimestamp,
       hitCount: 0,
+      // 来源缺省视为用户手动沉淀；远端 / 系统规则由调用方显式传入
+      source: input.source ?? 'user',
     };
     this.rules.set(rule.id, rule);
     // 规则变化 → 已缓存的决策可能失效，必须整表清空（正确性优先于命中率）
     this.cache?.clear();
     this.persistRulesNow();
+    this.emitRulesChanged();
     return { ...rule };
   }
 
   async removeRule(id: string): Promise<void> {
     const existed = this.rules.delete(id);
     this.cache?.clear();
-    if (existed) this.persistRulesNow();
+    if (existed) {
+      this.persistRulesNow();
+      this.emitRulesChanged();
+    }
+  }
+
+  /**
+   * 启用 / 停用规则（不删除，便于用户随时恢复）。
+   *   返回 false = 规则不存在（例如已被其它窗口撤销）。
+   */
+  setRuleEnabled(id: string, enabled: boolean): boolean {
+    const rule = this.rules.get(id);
+    if (rule === undefined) return false;
+    rule.enabled = enabled;
+    // 规则参与判定的方式变了 → 决策缓存必须整表清空（与 add/remove 同型）
+    this.cache?.clear();
+    this.persistRulesNow();
+    this.emitRulesChanged();
+    return true;
+  }
+
+  /**
+   * 规则试算：用与 authorize 相同的加工链，列出每条规则的适用范围 / 匹配结果，
+   *   并给出「仅看规则层」的结论。不累加 hitCount、不写缓存（纯只读）。
+   */
+  preview(req: AuthorizeRequest): PermissionRulePreviewResult {
+    const binder = this.binderFor(req.workspaceRoot);
+    const { enriched } = this.prepare(req, binder);
+    const projectKey = this.projectKeyForBinder(binder);
+    const candidates: PermissionRulePreviewCandidate[] = [];
+    let bestAllow: { candidate: PermissionRulePreviewCandidate; rank: number } | null = null;
+    let bestAsk: { candidate: PermissionRulePreviewCandidate; rank: number } | null = null;
+    let deny: PermissionRulePreviewCandidate | null = null;
+
+    for (const rule of this.rules.values()) {
+      const candidate: PermissionRulePreviewCandidate = {
+        ruleId: rule.id,
+        scope: rule.scope,
+        effect: rule.effect,
+        enabled: rule.enabled !== false,
+        applies: this.ruleAppliesTo(rule, req, projectKey),
+        matched: this.matchesRule(rule, enriched),
+        selected: false,
+      };
+      candidates.push(candidate);
+      if (!candidate.enabled || !candidate.applies || !candidate.matched) continue;
+      const rank = scopeRank(rule.scope);
+      if (candidate.effect === 'deny') {
+        if (deny === null) deny = candidate;
+      } else if (candidate.effect === 'ask') {
+        if (bestAsk === null || rank > bestAsk.rank) bestAsk = { candidate, rank };
+      } else if (bestAllow === null || rank > bestAllow.rank) {
+        bestAllow = { candidate, rank };
+      }
+    }
+
+    const winner = deny ?? bestAsk?.candidate ?? bestAllow?.candidate ?? null;
+    if (winner !== null) winner.selected = true;
+    return {
+      toolName: enriched.toolName,
+      classKey: enriched.classKey ?? null,
+      final: winner === null ? 'none' : winner.effect,
+      winnerRuleId: winner?.ruleId ?? null,
+      candidates,
+    };
+  }
+
+  /**
+   * 会话删除时级联清理该会话的 session / run 规则（含持久化）。
+   *   返回被移除的规则数；0 表示无变化（不写盘、不通知）。
+   */
+  removeRulesForSessions(sessionIds: readonly string[]): number {
+    if (sessionIds.length === 0) return 0;
+    const ids = new Set(sessionIds);
+    let removed = 0;
+    for (const [id, rule] of this.rules) {
+      if (rule.sessionId !== null && ids.has(rule.sessionId)) {
+        this.rules.delete(id);
+        removed += 1;
+      }
+    }
+    if (removed > 0) {
+      this.cache?.clear();
+      this.persistRulesNow();
+      this.emitRulesChanged();
+    }
+    return removed;
+  }
+
+  /** 清空所有 session / run 规则（session.delete deleteAll 时用）。 */
+  removeSessionRules(): number {
+    let removed = 0;
+    for (const [id, rule] of this.rules) {
+      if (rule.scope === 'session' || rule.scope === 'run') {
+        this.rules.delete(id);
+        removed += 1;
+      }
+    }
+    if (removed > 0) {
+      this.cache?.clear();
+      this.persistRulesNow();
+      this.emitRulesChanged();
+    }
+    return removed;
+  }
+
+  private emitRulesChanged(): void {
+    try {
+      this.onRulesChanged?.();
+    } catch {
+      // 通知失败不影响规则变更
+    }
   }
 
   getMode(): PermissionMode {
@@ -808,6 +966,24 @@ export class Guard {
     const path = args?.path;
     if (!path) return false;
     return globs.some((g) => picomatchLite(g, path));
+  }
+}
+
+/** scope 具体度：越具体越优先（allow 冲突时用；deny 永远全胜）。 */
+function scopeRank(scope: AllowScope): number {
+  switch (scope) {
+    case 'run':
+      return 4;
+    case 'session':
+      return 3;
+    case 'project':
+      return 2;
+    case 'global':
+      return 1;
+    case 'once':
+      return 0;
+    default:
+      return 0;
   }
 }
 

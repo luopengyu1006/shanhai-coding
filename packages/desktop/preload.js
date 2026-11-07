@@ -145,6 +145,9 @@ const IPC_WHITELIST = Object.freeze([
   'shanhai.permission.rules.list',
   'shanhai.permission.rules.add',
   'shanhai.permission.rules.remove',
+  'shanhai.permission.rules.setEnabled',
+  'shanhai.permission.rules.preview',
+  'shanhai.permission.history.list',
   'shanhai.permission.mode.get',
   'shanhai.permission.mode.set',
 
@@ -271,6 +274,14 @@ try {
     return () => ipcRenderer.removeListener('shanhai.mission.event', wrapped);
   }
 
+  // 权限规则变化：main 在 Guard.addRule/removeRule 后推 `shanhai.permission.changed`。
+  //   设置页据此实时重拉规则 / 审批历史，无需重新打开面板。
+  function onPermissionChanged(handler) {
+    const wrapped = () => handler();
+    ipcRenderer.on('shanhai.permission.changed', wrapped);
+    return () => ipcRenderer.removeListener('shanhai.permission.changed', wrapped);
+  }
+
   // 双名同体：subscribe 是历史名，onEvent 是 §C.1 renderer 契约名
   const subscribe = (handler) => onEventRaw(handler);
   const subscribeSession = (sessionId, handler) =>
@@ -294,6 +305,7 @@ try {
     subscribeSession,
     onWindowState,
     onMissionEvent,
+    onPermissionChanged,
     getWhitelistedChannels: () => IPC_WHITELIST,
     getFilePath,
   };
@@ -318,6 +330,7 @@ try {
       subscribeSession: noopUnsubscribe,
       onWindowState: noopUnsubscribe,
       onMissionEvent: noopUnsubscribe,
+      onPermissionChanged: noopUnsubscribe,
       getWhitelistedChannels: () => [],
       getFilePath: () => '',
     });

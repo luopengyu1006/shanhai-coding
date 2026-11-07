@@ -251,6 +251,8 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
   // P1 压缩治理：window 需在 runtime 就绪后才能按 session 读模型卡；
   //   bootstrap 时先注入一个转发闭包，稍后赋值（kernel 在 run 开始时现取）。
   let windowTokensForSession: ((sessionId: SessionId) => number | undefined) | null = null;
+  // 规则变化 push 的目标窗口：runtime 在窗口创建前就 bootstrap，用可变引用延后绑定。
+  let permissionNotifyWindow: BrowserWindow | null = null;
 
   // v1.92+ Models-rescue：先 bootstrapRuntime（拿到 sessionRepo），再把 sessionRepo
   //   注入 chatAdapter。sessionRepo 在 bootstrapRuntime 内部由 storage 装配，外部只能
@@ -354,6 +356,18 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
       : {}),
     // 交互式审批：注入后 ask 分支挂起等 renderer 决策，而不是静默放行
     requestPermissionDecision: (detail, ctx) => permissionBroker.request(detail, ctx),
+    // 规则增删 → 通知 renderer 实时刷新设置页（窗口创建前触发时静默跳过）
+    onPermissionRulesChanged: () => {
+      if (permissionNotifyWindow === null) return;
+      if (permissionNotifyWindow.isDestroyed?.() === true) return;
+      try {
+        permissionNotifyWindow.webContents.send('shanhai.permission.changed', {
+          at: new Date().toISOString(),
+        });
+      } catch {
+        /* 窗口关闭路径上 webContents 可能不可用 */
+      }
+    },
     providers: {
       // v1.92+ Models-rescue：先用 v1.83 单 provider 兜底，runtime 就绪后立刻替换为
       //   session-aware 版本（见下面 runtime 就绪后置代码块）。
@@ -1049,6 +1063,7 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
       preload: opts.preloadEntry,
     },
   });
+  permissionNotifyWindow = window;
   window.once('ready-to-show', () => {
     window.show();
     window.focus();

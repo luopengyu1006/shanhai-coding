@@ -16,7 +16,7 @@ import type {
   RunId,
   SessionId,
 } from '@shanhai/contracts';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Guard } from './guard.ts';
 import { FilePermissionRuleStore } from './rule-store.ts';
 
@@ -170,6 +170,203 @@ describe('Guard — 规则 scope 绑定', () => {
     expect((await g.authorize({ ...writeReq({ sessionId: SID_A }), runId: RUN_2 })).allowed).toBe(
       'ask',
     );
+  });
+});
+
+describe('Guard — 规则优先级（deny-overrides / ask / scope 具体度）', () => {
+  it('deny-overrides：先加 allow 后加 deny 仍然拒绝（不依赖插入顺序）', async () => {
+    const g = new Guard({ workspaceRoot: rootA });
+    await g.addRule({
+      scope: 'global',
+      projectKey: null,
+      sessionId: null,
+      match: { toolName: 'write_file' },
+      effect: 'allow',
+      fingerprint: '',
+    });
+    await g.addRule({
+      scope: 'global',
+      projectKey: null,
+      sessionId: null,
+      match: { toolName: 'write_file' },
+      effect: 'deny',
+      fingerprint: '',
+    });
+    const out = await g.authorize(writeReq());
+    expect(out).toMatchObject({ allowed: false, reason: 'denied_by_rule' });
+  });
+
+  it('ask 覆盖 allow，且在 open 模式下仍强制弹窗', async () => {
+    const g = new Guard({ workspaceRoot: rootA, mode: 'open' });
+    await g.addRule({
+      scope: 'global',
+      projectKey: null,
+      sessionId: null,
+      match: { toolName: 'write_file' },
+      effect: 'allow',
+      fingerprint: '',
+    });
+    await g.addRule({
+      scope: 'global',
+      projectKey: null,
+      sessionId: null,
+      match: { toolName: 'write_file' },
+      effect: 'ask',
+      fingerprint: '',
+    });
+    const out = await g.authorize(writeReq());
+    expect(out.allowed).toBe('ask');
+  });
+
+  it('多条 allow 冲突 → 取 scope 更具体的一条（session > global）', async () => {
+    const g = new Guard({ workspaceRoot: rootA });
+    const globalRule = await g.addRule({
+      scope: 'global',
+      projectKey: null,
+      sessionId: null,
+      match: { toolName: 'write_file' },
+      effect: 'allow',
+      fingerprint: '',
+    });
+    const sessionRule = await g.addRule({
+      scope: 'session',
+      projectKey: null,
+      sessionId: SID_A,
+      match: { toolName: 'write_file' },
+      effect: 'allow',
+      fingerprint: '',
+    });
+    const out = await g.authorize(writeReq({ sessionId: SID_A }));
+    expect(out).toMatchObject({ allowed: true, via: 'rule', ruleId: sessionRule.id });
+    // 只对胜出规则累加 hitCount
+    const rules = g.listRules();
+    expect(rules.find((r) => r.id === sessionRule.id)?.hitCount).toBe(1);
+    expect(rules.find((r) => r.id === globalRule.id)?.hitCount).toBe(0);
+  });
+
+  it('deny 命中同样累加 hitCount', async () => {
+    const g = new Guard({ workspaceRoot: rootA });
+    const rule = await g.addRule({
+      scope: 'global',
+      projectKey: null,
+      sessionId: null,
+      match: { toolName: 'read_file' },
+      effect: 'deny',
+      fingerprint: '',
+    });
+    await g.authorize(readReq());
+    expect(g.listRules().find((r) => r.id === rule.id)?.hitCount).toBe(1);
+  });
+});
+
+describe('Guard — 会话删除级联清理', () => {
+  it('removeRulesForSessions 只删绑定该会话的规则，并持久化', async () => {
+    const g1 = new Guard({
+      workspaceRoot: rootA,
+      ruleStore: new FilePermissionRuleStore({ dataDir }),
+    });
+    await g1.addRule({
+      scope: 'session',
+      projectKey: null,
+      sessionId: SID_A,
+      match: { toolName: 'write_file' },
+      effect: 'allow',
+      fingerprint: '',
+    });
+    await g1.addRule({
+      scope: 'session',
+      projectKey: null,
+      sessionId: SID_B,
+      match: { toolName: 'read_file' },
+      effect: 'allow',
+      fingerprint: '',
+    });
+    await g1.addRule({
+      scope: 'global',
+      projectKey: null,
+      sessionId: null,
+      match: { toolName: 'run_command' },
+      effect: 'allow',
+      fingerprint: '',
+    });
+
+    expect(g1.removeRulesForSessions([SID_A])).toBe(1);
+    expect(
+      g1
+        .listRules()
+        .map((r) => r.sessionId ?? 'global')
+        .sort(),
+    ).toEqual([SID_B, 'global'].sort());
+
+    const g2 = new Guard({
+      workspaceRoot: rootA,
+      ruleStore: new FilePermissionRuleStore({ dataDir }),
+    });
+    expect(g2.listRules()).toHaveLength(2);
+  });
+
+  it('removeSessionRules 清空 session / run，保留 project / global', async () => {
+    const g = new Guard({ workspaceRoot: rootA });
+    await g.addRule({
+      scope: 'session',
+      projectKey: null,
+      sessionId: SID_A,
+      match: { toolName: 'write_file' },
+      effect: 'allow',
+      fingerprint: '',
+    });
+    await g.addRule({
+      scope: 'run',
+      projectKey: null,
+      sessionId: SID_A,
+      runId: RUN_1,
+      match: { toolName: 'run_command' },
+      effect: 'allow',
+      fingerprint: '',
+    });
+    await g.addRule({
+      scope: 'project',
+      projectKey: g.projectKeyFor(rootA),
+      sessionId: null,
+      match: { toolName: 'read_file' },
+      effect: 'allow',
+      fingerprint: '',
+    });
+    await g.addRule({
+      scope: 'global',
+      projectKey: null,
+      sessionId: null,
+      match: { toolName: 'write_file' },
+      effect: 'allow',
+      fingerprint: '',
+    });
+
+    expect(g.removeSessionRules()).toBe(2);
+    expect(
+      g
+        .listRules()
+        .map((r) => r.scope)
+        .sort(),
+    ).toEqual(['global', 'project']);
+  });
+
+  it('规则增删触发 onRulesChanged（供 renderer 实时刷新）', async () => {
+    const onRulesChanged = vi.fn();
+    const g = new Guard({ workspaceRoot: rootA, onRulesChanged });
+    const rule = await g.addRule({
+      scope: 'session',
+      projectKey: null,
+      sessionId: SID_A,
+      match: { toolName: 'write_file' },
+      effect: 'allow',
+      fingerprint: '',
+    });
+    expect(onRulesChanged).toHaveBeenCalledTimes(1);
+    await g.removeRule(rule.id);
+    expect(onRulesChanged).toHaveBeenCalledTimes(2);
+    // 无变化的级联清理不触发
+    g.removeRulesForSessions([SID_A]);
+    expect(onRulesChanged).toHaveBeenCalledTimes(2);
   });
 });
 

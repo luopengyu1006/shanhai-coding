@@ -124,6 +124,9 @@ export interface PermissionDecision {
   runId?: RunId;
 }
 
+/** 规则来源：用户手工沉淀 / 远端（飞书）创建 / 系统内置 */
+export type PermissionRuleSource = 'user' | 'remote' | 'system';
+
 export interface PermissionRule {
   id: string;
   scope: AllowScope;
@@ -153,6 +156,15 @@ export interface PermissionRule {
   hitCount: number;
   createdAt: IsoTimestamp;
   note?: string;
+  /**
+   * 是否启用；缺省 = true（旧持久化文件没有该字段）。
+   *   false 时规则保留但不参与匹配（设置页可随时恢复）。
+   */
+  enabled?: boolean;
+  /** 规则来源（用于设置页区分「我加的」与「远端同步的」） */
+  source?: PermissionRuleSource;
+  /** 最近一次命中时间（evaluateRules 命中时更新；用于「规则为什么没生效」排查） */
+  lastHitAt?: IsoTimestamp;
 }
 
 export interface AuthorizeRequest {
@@ -208,4 +220,74 @@ export interface YoloConfirmation {
   workspaceRoot: string;
   understoodRisks: string[];
   expiresAt?: string;
+}
+
+// ───── 审批历史（设置页「最近审批」）───────────────────────────────────────
+//   * 数据源是持久化的 session events（permission.requested / permission.decided），
+//     与「规则表」是两件事：规则是沉淀结果，历史是每一次人工裁决。
+//   * 只返回已经裁决过的请求（pending 不进入历史）。
+
+/** shanhai.permission.history.list params */
+export interface PermissionHistoryListParams {
+  /** 返回条数上限（缺省 20，主进程硬上限 100） */
+  limit?: number;
+}
+
+export interface PermissionHistoryEntry {
+  /** 一次审批请求的唯一 id（permission.requested / decided 共用） */
+  requestId: string;
+  at: IsoTimestamp;
+  sessionId: SessionId;
+  sessionTitle: string | null;
+  runId: RunId | null;
+  toolName: string;
+  tier: PermissionTier;
+  /** 用户最终选择的效果（allow / deny） */
+  effect: PermissionEffect;
+  /** 该次裁决的作用域（once / run / session / project / global） */
+  scope: AllowScope;
+  /** 是否沉淀成长期规则 */
+  remembered: boolean;
+}
+
+/** shanhai.permission.history.list result */
+export interface PermissionHistoryListResult {
+  entries: PermissionHistoryEntry[];
+}
+
+// ───── 规则试算（设置页「规则试算」/ 排障）─────────────────────────────
+
+/** shanhai.permission.rules.preview params */
+export interface PermissionRulePreviewParams {
+  toolName: string;
+  /** 缺省 write（只看规则匹配时通常足够；classKey 会随之派生） */
+  tier?: PermissionTier;
+  args?: Record<string, unknown>;
+  sessionId?: SessionId;
+  runId?: RunId;
+  /** 本次调用所属会话的工作区根（用于 project 规则绑定与 classKey） */
+  workspaceRoot?: string;
+}
+
+export interface PermissionRulePreviewCandidate {
+  ruleId: string;
+  scope: AllowScope;
+  effect: PermissionEffect;
+  enabled: boolean;
+  /** scope 绑定是否适用（session / project 是否匹配本次请求） */
+  applies: boolean;
+  /** 匹配条件（toolName / classKey / args / path / command）是否命中 */
+  matched: boolean;
+  /** 是否为规则层最终胜出的那条 */
+  selected: boolean;
+}
+
+/** shanhai.permission.rules.preview result */
+export interface PermissionRulePreviewResult {
+  toolName: string;
+  classKey: string | null;
+  /** 规则层结论；none = 无规则命中（后续由 YOLO / 模式 / 分类器决定） */
+  final: 'allow' | 'deny' | 'ask' | 'none';
+  winnerRuleId: string | null;
+  candidates: PermissionRulePreviewCandidate[];
 }

@@ -242,6 +242,40 @@ describe('hooks/panels/usePermissionRulesPanelProps — ADR-0082 范式', () => 
     expect(ref.current?.mode).toBe('balanced');
   });
 
+  it('最近审批 history 从 store 投影到 hook', () => {
+    const store: PermissionStore = createPermissionStore();
+    const entry = {
+      requestId: 'r1',
+      at: '2026-10-02T00:00:00.000Z',
+      sessionId: 's1',
+      sessionTitle: '写文档',
+      runId: null,
+      toolName: 'write_file',
+      tier: 'write',
+      effect: 'allow',
+      scope: 'session',
+      remembered: true,
+    } as never;
+    store.dispatch({ type: 'history/set', entries: [entry] });
+    store.dispatch({ type: 'setHistoryError', error: '加载失败' });
+    const p = { ...baseProps(), onRemovePermissionRule: vi.fn() } as AppProps;
+    const ref: { current: ReturnType<typeof usePermissionRulesPanelProps> | null } = {
+      current: null,
+    };
+    function W(): ReactNode {
+      ref.current = usePermissionRulesPanelProps(p);
+      return <div />;
+    }
+    renderToStaticMarkup(
+      <PermissionStoreContext.Provider value={store}>
+        <W />
+      </PermissionStoreContext.Provider>,
+    );
+    expect(ref.current?.history).toHaveLength(1);
+    expect(ref.current?.history[0]?.toolName).toBe('write_file');
+    expect(ref.current?.historyError).toBe('加载失败');
+  });
+
   it('§P1-C：bridge → store → hook 整链路', () => {
     const h = createHarness();
     h.dispatch({

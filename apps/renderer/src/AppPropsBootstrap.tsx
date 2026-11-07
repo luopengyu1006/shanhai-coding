@@ -25,7 +25,6 @@
  */
 import type {
   AgentEvent,
-  PermissionRule,
   RunId,
   SkillsCatalogResult,
   TurnCheckpointView,
@@ -45,8 +44,8 @@ import type { SkillsOriginFilter } from './app/skills-catalog.tsx';
 import { useShanhaiActions } from './hooks/useShanhaiActions.ts';
 import type { ShanhaiApi } from './ipc/bridge.ts';
 import { App, type AppProps } from './main.tsx';
+import { createPermissionActions } from './store/permission-actions.ts';
 import { createPermissionModeActions } from './store/permission-mode-actions.ts';
-import { permissionRuleToView } from './store/permission-store.ts';
 import { projectPendingPermission } from './store/store-to-props.ts';
 import { computeSyntheticBudget, syntheticBudgetRunIdFallback } from './store/synthetic-budget.ts';
 import {
@@ -116,37 +115,35 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
     },
     [permissionModeActions],
   );
-  // ─── 权限规则（§19 M5-16 / ADR-0045）────────────────────────────────
+  // ─── 权限规则 / 审批历史（§19 M5-16 / ADR-0045）─────────────────────
   //   §Option C：数据写 permission store，面板只消费 props；
-  //   actions 在本装配层 invoke IPC（与 skills 的 load/activate 同型）。
-  const refreshPermissionRules = useCallback(async (): Promise<void> => {
-    if (!api) return;
-    permissionDispatch({ type: 'setBusy', busy: true });
-    try {
-      const env = await api.invoke('shanhai.permission.rules.list', {}, cryptoRid());
-      if (!env.ok) {
-        permissionDispatch({
-          type: 'setError',
-          error: env.error?.userMessage ?? '权限规则加载失败',
-        });
-        return;
-      }
-      const result = env.result as { rules?: readonly PermissionRule[] } | undefined;
-      permissionDispatch({
-        type: 'list/set',
-        rules: (result?.rules ?? []).map(permissionRuleToView),
-      });
-      permissionDispatch({ type: 'setError', error: null });
-    } catch (e) {
-      permissionDispatch({ type: 'setError', error: (e as Error).message });
-    } finally {
-      permissionDispatch({ type: 'setBusy', busy: false });
-    }
-  }, [api, permissionDispatch]);
+  //   IPC 动作集中在 store/permission-actions（可直接用 stub api 单测）。
+  const permissionActions = useMemo(
+    () =>
+      createPermissionActions({
+        api,
+        dispatch: permissionDispatch,
+        requestId: cryptoRid,
+        getSessionContext: () => {
+          const sessionState = store?.getState();
+          const activeId = sessionState?.activeSessionId ?? null;
+          if (activeId === null) return {};
+          const workspaceRoot = sessionState?.sessions.find(
+            (s) => s.id === activeId,
+          )?.workspaceRoot;
+          return {
+            sessionId: activeId,
+            ...(workspaceRoot !== undefined ? { workspaceRoot } : {}),
+          };
+        },
+      }),
+    [api, permissionDispatch, store],
+  );
   // mount 时拉一次；打开「设置 → 权限」时再刷新（审批沉淀的规则无需重启即可见）。
   useEffect(() => {
-    void refreshPermissionRules();
-  }, [refreshPermissionRules]);
+    void permissionActions.loadRules();
+    void permissionActions.loadHistory();
+  }, [permissionActions]);
   const onFilterPermissionRules = useCallback(
     (next: PermissionScope): void => {
       permissionDispatch({ type: 'setScope', scope: next });
@@ -155,31 +152,24 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
   );
   const onRemovePermissionRule = useCallback(
     (id: string): void => {
-      if (!api) return;
-      permissionDispatch({ type: 'setBusy', busy: true });
-      void api
-        .invoke('shanhai.permission.rules.remove', { id }, cryptoRid())
-        .then((env) => {
-          if (!env.ok) {
-            permissionDispatch({
-              type: 'setError',
-              error: env.error?.userMessage ?? '撤销权限规则失败',
-            });
-            return;
-          }
-          // 撤销后立即生效：Guard 已同步删内存 Map，UI 同步移除该行（§11.1）
-          permissionDispatch({ type: 'remove', id });
-          permissionDispatch({ type: 'setError', error: null });
-        })
-        .catch((e: unknown) => {
-          permissionDispatch({ type: 'setError', error: (e as Error).message });
-        })
-        .finally(() => {
-          permissionDispatch({ type: 'setBusy', busy: false });
-        });
+      void permissionActions.removeRule(id);
     },
-    [api, permissionDispatch],
+    [permissionActions],
   );
+  const onSetPermissionRuleEnabled = useCallback(
+    (id: string, enabled: boolean): void => {
+      void permissionActions.setEnabled(id, enabled);
+    },
+    [permissionActions],
+  );
+  const onPreviewPermissionRules = useCallback(
+    (input: { toolName: string; argsText: string }): void => {
+      void permissionActions.preview(input);
+    },
+    [permissionActions],
+  );
+  // 主进程在 Guard 规则增删后推 permission.changed → 实时刷新规则 + 历史
+  useEffect(() => permissionActions.subscribe(), [permissionActions]);
   // §Models-rescue：onModelChanged 回调（ZhCenterColumn → ModelSwitcher.onChanged 写入）
   //   useCallback([]) 锁定引用稳定 —— 父组件 render 时不会传新函数 → ModelSwitcher
   //   不会因 prop 抖动重渲染。
@@ -1260,9 +1250,23 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
       onSetPermissionMode,
       onFilterPermissionRules,
       onRemovePermissionRule,
-      onRefreshPermissionRules: refreshPermissionRules,
+      onSetPermissionRuleEnabled,
+      onPreviewPermissionRules,
+      onRefreshPermissionRules: () => {
+        void permissionActions.loadRules();
+      },
+      onRefreshPermissionHistory: () => {
+        void permissionActions.loadHistory();
+      },
     }),
-    [onSetPermissionMode, onFilterPermissionRules, onRemovePermissionRule, refreshPermissionRules],
+    [
+      onSetPermissionMode,
+      onFilterPermissionRules,
+      onRemovePermissionRule,
+      onSetPermissionRuleEnabled,
+      onPreviewPermissionRules,
+      permissionActions,
+    ],
   );
 
   const merged = useMemo<AppProps>(() => {

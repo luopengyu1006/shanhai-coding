@@ -1361,6 +1361,120 @@ function normalizeDataDir(p: string): string {
   return path.resolve(p);
 }
 
+// ─── 权限：规则列表 / 撤销 / 审批历史（与桌面共用同一份持久化）────────
+//   规则：<dataDir>/permission-rules.json（FilePermissionRuleStore）
+//   历史：<dataDir>/shanhai.db 的 session_event（permission.requested / decided）
+
+async function listPermissionRules(dataDir: string | null, scope: string | undefined) {
+  const dir = resolveDataDir(dataDir);
+  const { FilePermissionRuleStore } = await import('@shanhai/guard');
+  const store = new FilePermissionRuleStore({ dataDir: dir });
+  const rules = store.load();
+  const filtered = scope === undefined ? rules : rules.filter((r) => r.scope === scope);
+  return {
+    command: 'permission rules list',
+    dataDir: dir,
+    filePath: store.filePath,
+    total: filtered.length,
+    ...(scope !== undefined ? { scope } : {}),
+    rules: filtered,
+  };
+}
+
+async function removePermissionRule(dataDir: string | null, id: string) {
+  const dir = resolveDataDir(dataDir);
+  const { FilePermissionRuleStore } = await import('@shanhai/guard');
+  const store = new FilePermissionRuleStore({ dataDir: dir });
+  const rules = store.load();
+  const next = rules.filter((r) => r.id !== id);
+  if (next.length === rules.length) {
+    return {
+      command: 'permission rules remove',
+      dataDir: dir,
+      ruleId: id,
+      removed: false,
+      hint: `rule ${id} not found; use \`shanhai permission rules list\``,
+    };
+  }
+  store.save(next);
+  return { command: 'permission rules remove', dataDir: dir, ruleId: id, removed: true };
+}
+
+async function listPermissionHistory(dataDir: string | null, limit: number) {
+  const dir = resolveDataDir(dataDir);
+  const dbPath = join(dir, 'shanhai.db');
+  if (!existsSync(dbPath)) {
+    return {
+      command: 'permission history',
+      dataDir: dir,
+      entries: [],
+      hint: `no database at ${dbPath}; run "shanhai run <prompt>" first`,
+    };
+  }
+  const db = openDb({ readonly: true, filePath: dbPath });
+  try {
+    const { EventStore } = await import('@shanhai/storage');
+    const store = new EventStore(db);
+    const events = store.listRecentEvents({
+      types: ['permission.requested', 'permission.decided'],
+      limit: Math.min(limit * 4 + 20, 500),
+    });
+    const asRecord = (v: unknown): Record<string, unknown> | null =>
+      typeof v === 'object' && v !== null && !Array.isArray(v)
+        ? (v as Record<string, unknown>)
+        : null;
+    const requests = new Map<string, { toolName: string; tier: string }>();
+    for (const ev of events) {
+      if (ev.type !== 'permission.requested') continue;
+      const payload = asRecord(ev.payload);
+      if (payload === null) continue;
+      const requestId = typeof payload['requestId'] === 'string' ? payload['requestId'] : null;
+      const detail = asRecord(payload['detail']);
+      const toolName =
+        detail !== null && typeof detail['toolName'] === 'string' ? detail['toolName'] : null;
+      const tier = detail !== null && typeof detail['tier'] === 'string' ? detail['tier'] : null;
+      if (requestId === null || toolName === null || tier === null) continue;
+      requests.set(`${ev.sessionId}:${requestId}`, { toolName, tier });
+    }
+    const entries: Array<Record<string, unknown>> = [];
+    for (const ev of events) {
+      if (ev.type !== 'permission.decided') continue;
+      const payload = asRecord(ev.payload);
+      if (payload === null) continue;
+      const requestId = typeof payload['requestId'] === 'string' ? payload['requestId'] : null;
+      if (requestId === null) continue;
+      const meta = requests.get(`${ev.sessionId}:${requestId}`);
+      if (meta === undefined) continue;
+      const decision = asRecord(payload['decision']);
+      const effect = decision !== null ? decision['effect'] : null;
+      const scope = payload['scope'] ?? (decision !== null ? decision['scope'] : null);
+      if (typeof effect !== 'string' || typeof scope !== 'string') continue;
+      entries.push({
+        requestId,
+        at: ev.at,
+        sessionId: ev.sessionId,
+        sessionTitle: ev.sessionTitle,
+        runId: ev.runId,
+        toolName: meta.toolName,
+        tier: meta.tier,
+        effect,
+        scope,
+        remembered: decision !== null && decision['remembered'] === true,
+      });
+      if (entries.length >= limit) break;
+    }
+    return {
+      command: 'permission history',
+      dataDir: dir,
+      total: entries.length,
+      limit,
+      entries,
+    };
+  } finally {
+    closeDb(db);
+  }
+}
+
 function parseSessionStatus(
   input: string | undefined,
 ): 'idle' | 'running' | 'awaiting_permission' | 'paused' | 'failed' | 'archived' | undefined {
@@ -3406,6 +3520,85 @@ const program: CommandSpec[] = [
         return emitError(
           {
             code: 'E_SESSION_QUERY',
+            message: e instanceof Error ? e.message : String(e),
+          },
+          EXIT.TASK_FAILED,
+        );
+      }
+    },
+  },
+  // ─── 权限规则 / 审批历史（CLI 与桌面共用同一份持久化）────────────
+  {
+    name: 'permission',
+    description: '权限管理（rules list/remove、history）',
+    flags: {
+      '--scope': {
+        type: 'string',
+        description: 'rules list 时按 scope 过滤（once/run/session/project/global）',
+      },
+      '--limit': { type: 'string', description: 'history 时的最大条目数（默认 20）' },
+    },
+    async run(cmd) {
+      const sub = cmd.args[0];
+      const scope = cmd.flags['--scope'] as string | undefined;
+      const limitRaw = Number(cmd.flags['--limit'] ?? 20);
+      const limit =
+        Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(Math.floor(limitRaw), 100) : 20;
+      try {
+        switch (sub) {
+          case 'rules': {
+            const action = cmd.args[1];
+            if (action === 'list') {
+              const validScopes = ['once', 'run', 'session', 'project', 'global'];
+              if (scope !== undefined && !validScopes.includes(scope)) {
+                return emitError(
+                  {
+                    code: 'E_BAD_SCOPE',
+                    message: `unknown scope: ${scope}`,
+                    hint: `use one of: ${validScopes.join(' | ')}`,
+                  },
+                  EXIT.USAGE_ERROR,
+                );
+              }
+              return emit(await listPermissionRules(cmd.globals.dataDir, scope));
+            }
+            if (action === 'remove') {
+              const id = cmd.args[2];
+              if (!id) {
+                return emitError(
+                  {
+                    code: 'E_MISSING_RULE_ID',
+                    message: 'permission rules remove requires a rule id',
+                    hint: 'usage: shanhai permission rules remove <id>',
+                  },
+                  EXIT.USAGE_ERROR,
+                );
+              }
+              return emit(await removePermissionRule(cmd.globals.dataDir, id));
+            }
+            return emit({
+              command: 'permission rules',
+              status: 'partial',
+              sub: action ?? null,
+              supported: ['list', 'remove'],
+              hint: 'usage: shanhai permission rules <list|remove>',
+            });
+          }
+          case 'history':
+            return emit(await listPermissionHistory(cmd.globals.dataDir, limit));
+          default:
+            return emit({
+              command: 'permission',
+              status: 'partial',
+              sub: sub ?? null,
+              supported: ['rules', 'history'],
+              hint: 'usage: shanhai permission <rules list|rules remove|history>',
+            });
+        }
+      } catch (e) {
+        return emitError(
+          {
+            code: 'E_PERMISSION_QUERY',
             message: e instanceof Error ? e.message : String(e),
           },
           EXIT.TASK_FAILED,

@@ -15,7 +15,17 @@
  *     4) 读取时强制校验绑定关系：session 规则必须有 sessionId，project 规则必须
  *        有 projectKey —— 否则该规则永远不该生效，直接丢弃。
  */
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  closeSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { dirname, join } from 'node:path';
 import type {
   AllowScope,
@@ -27,6 +37,11 @@ import type {
 
 export const PERMISSION_RULES_FILENAME = 'permission-rules.json';
 const SCHEMA_VERSION = 1;
+/** 锁文件等待上限；超时后退化为「无锁写入」（可用性优先于严格串行） */
+const LOCK_TIMEOUT_MS = 2000;
+/** 锁文件超过该时长视为进程崩溃留下的陈锁 */
+const LOCK_STALE_MS = 5000;
+const LOCK_RETRY_INTERVAL_MS = 10;
 
 /** Guard ←→ 持久化介质的最小端口。 */
 export interface PermissionRuleStore {
@@ -42,9 +57,17 @@ export interface FilePermissionRuleStoreOptions {
 
 export class FilePermissionRuleStore implements PermissionRuleStore {
   private readonly path: string;
+  private readonly lockPath: string;
+  /**
+   * 本实例「最后一次看到」的磁盘规则 id 集合。
+   *   save 时用它识别本地删除（known - local = 墓碑），避免把其它窗口
+   *   删除的规则又写回去；同时在合并后更新为最新集合。
+   */
+  private knownIds = new Set<string>();
 
   constructor(opts: FilePermissionRuleStoreOptions) {
     this.path = join(opts.dataDir, opts.filename ?? PERMISSION_RULES_FILENAME);
+    this.lockPath = `${this.path}.lock`;
   }
 
   get filePath(): string {
@@ -52,6 +75,62 @@ export class FilePermissionRuleStore implements PermissionRuleStore {
   }
 
   load(): PermissionRule[] {
+    const out = this.readFromDisk();
+    this.knownIds = new Set(out.map((r) => r.id));
+    return out;
+  }
+
+  /**
+   * 并发安全保存：锁文件串行化 → 重新读盘 → 合并本地变更 → 原子写。
+   *
+   *   合并规则（多窗口 / 多进程共享同一 dataDir）：
+   *     - 本地存在的 id → 以本地为准（覆盖磁盘同 id）
+   *     - 本地删除（knownIds - 本地 id）→ 从磁盘结果中剔除（墓碑）
+   *     - 仅磁盘存在的 id（其它窗口新增）→ 保留
+   *     - 仅本地存在的 id（本地新增）→ 追加
+   */
+  save(rules: readonly PermissionRule[]): void {
+    const local = rules.filter(isPersistableRule);
+    mkdirSync(dirname(this.path), { recursive: true });
+    const lockFd = this.acquireLock();
+    try {
+      const latest = this.readFromDisk();
+      const localById = new Map(local.map((r) => [r.id, r]));
+      const latestById = new Map(latest.map((r) => [r.id, r]));
+      const tombstones = new Set([...this.knownIds].filter((id) => !localById.has(id)));
+
+      const merged: PermissionRule[] = [];
+      for (const [id, rule] of latestById) {
+        const mine = localById.get(id);
+        if (mine !== undefined) {
+          merged.push(mine);
+        } else if (!tombstones.has(id)) {
+          merged.push(rule);
+        }
+      }
+      for (const [id, rule] of localById) {
+        if (!latestById.has(id)) merged.push(rule);
+      }
+      this.writeRules(merged);
+      this.knownIds = new Set(merged.map((r) => r.id));
+    } finally {
+      if (lockFd !== null) {
+        try {
+          closeSync(lockFd);
+        } catch {
+          /* ignore */
+        }
+        try {
+          rmSync(this.lockPath, { force: true });
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+  }
+
+  /** 读取并校验磁盘内容；损坏 / 非法条目一律丢弃（fail-closed）。 */
+  private readFromDisk(): PermissionRule[] {
     try {
       if (!existsSync(this.path)) return [];
       const parsed: unknown = JSON.parse(readFileSync(this.path, 'utf-8'));
@@ -71,12 +150,11 @@ export class FilePermissionRuleStore implements PermissionRuleStore {
     }
   }
 
-  save(rules: readonly PermissionRule[]): void {
+  private writeRules(rules: readonly PermissionRule[]): void {
     const payload = {
       version: SCHEMA_VERSION,
-      rules: rules.filter(isPersistableRule).map(serializeRule),
+      rules: rules.map(serializeRule),
     };
-    mkdirSync(dirname(this.path), { recursive: true });
     const body = JSON.stringify(payload, null, 2);
     const tmp = `${this.path}.tmp`;
     try {
@@ -92,6 +170,41 @@ export class FilePermissionRuleStore implements PermissionRuleStore {
       writeFileSync(this.path, body, 'utf-8');
     }
   }
+
+  /**
+   * 以 O_EXCL 创建锁文件；等待期间清理陈锁。超时返回 null（退化为无锁写入）。
+   */
+  private acquireLock(): number | null {
+    const deadline = Date.now() + LOCK_TIMEOUT_MS;
+    for (;;) {
+      try {
+        return openSync(this.lockPath, 'wx');
+      } catch (e) {
+        if (!isEexist(e)) return null;
+        try {
+          const st = statSync(this.lockPath);
+          if (Date.now() - st.mtimeMs > LOCK_STALE_MS) {
+            rmSync(this.lockPath, { force: true });
+            continue;
+          }
+        } catch {
+          // 锁文件刚被释放 / 无法 stat → 立即重试
+          continue;
+        }
+        if (Date.now() >= deadline) return null;
+        sleepSync(LOCK_RETRY_INTERVAL_MS);
+      }
+    }
+  }
+}
+
+function isEexist(e: unknown): boolean {
+  return typeof e === 'object' && e !== null && (e as { code?: string }).code === 'EEXIST';
+}
+
+/** 同步休眠（Node 主线程可用 Atomics.wait；避免引入异步 save 破坏端口契约） */
+function sleepSync(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 
 /** 长期 scope 才落盘（once 单次、run 由 runAllowances 管）。 */
@@ -132,6 +245,9 @@ function serializeRule(rule: PermissionRule): PermissionRule {
     hitCount: rule.hitCount,
     createdAt: rule.createdAt,
     ...(rule.note !== undefined ? { note: rule.note } : {}),
+    ...(rule.enabled !== undefined ? { enabled: rule.enabled } : {}),
+    ...(rule.source !== undefined ? { source: rule.source } : {}),
+    ...(rule.lastHitAt !== undefined ? { lastHitAt: rule.lastHitAt } : {}),
   };
 }
 
@@ -166,9 +282,18 @@ function sanitizeRule(raw: unknown): PermissionRule | null {
         : 0,
     createdAt: raw['createdAt'],
     ...(typeof raw['note'] === 'string' ? { note: raw['note'] } : {}),
+    ...(typeof raw['enabled'] === 'boolean' ? { enabled: raw['enabled'] } : {}),
+    ...(isSource(raw['source']) ? { source: raw['source'] } : {}),
+    ...(typeof raw['lastHitAt'] === 'string' && raw['lastHitAt'] !== ''
+      ? { lastHitAt: raw['lastHitAt'] as NonNullable<PermissionRule['lastHitAt']> }
+      : {}),
   };
   if (!isPersistableRule(rule)) return null;
   return rule;
+}
+
+function isSource(value: unknown): value is 'user' | 'remote' | 'system' {
+  return value === 'user' || value === 'remote' || value === 'system';
 }
 
 function sanitizeMatch(value: unknown): PermissionRule['match'] | null {
