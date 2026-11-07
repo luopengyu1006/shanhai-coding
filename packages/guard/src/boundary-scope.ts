@@ -2,10 +2,12 @@
 //
 //   1) boundaryRootsOf：一次调用涉及的所有越界根目录（不只是第一个）；
 //      classKey 收录全部根，避免「授权 A 目录」被 B 目录的调用复用。
-//   2) boundaryDigestOf：命令实际执行的脚本文件内容摘要。
-//      摘要进入 classKey → 脚本被修改后旧授权自然失效（不需要额外的规则字段）。
-import { readFileSync, statSync } from 'node:fs';
-import { dirname, isAbsolute, resolve } from 'node:path';
+//   2) boundaryDigestOf：命令实际执行的脚本 + 所属技能目录树的内容摘要。
+//      摘要进入 classKey → 脚本或技能内容被修改后旧授权自然失效。
+//      生成物（__pycache__ / *.pyc / 日志 / 依赖目录）不参与摘要，避免每次运行
+//      都被误判成「内容已变化」。
+import { type Dirent, readdirSync, readFileSync, statSync } from 'node:fs';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { sha256Hex } from '@shanhai/contracts/utils/sha256';
 import { tokenize } from './command-analyzer.ts';
 import type { ExecutionPlan } from './execution-plan.ts';
@@ -15,8 +17,30 @@ import type { WorkspaceBinder } from './workspace.ts';
 
 /** 单个脚本的固定上限：超过则跳过（仍会由路径边界审核兜底） */
 const MAX_SCRIPT_BYTES = 2 * 1024 * 1024;
-/** 一条命令涉及多个脚本时的总量上限 */
-const MAX_TOTAL_BYTES = 8 * 1024 * 1024;
+/** 技能目录树摘要的规模上限 */
+const MAX_TREE_FILES = 200;
+const MAX_TREE_FILE_BYTES = 1024 * 1024;
+const MAX_TREE_BYTES = 8 * 1024 * 1024;
+const MAX_TREE_DEPTH = 8;
+/** 从越界根向上找 SKILL.md 的层数上限 */
+const MAX_SKILL_UP = 8;
+
+/** 生成物 / 依赖目录：内容会随运行变化，不能进入摘要 */
+const SKIP_DIRS: ReadonlySet<string> = new Set([
+  '__pycache__',
+  'node_modules',
+  '.git',
+  '.svn',
+  '.hg',
+  '.venv',
+  'venv',
+  '.mypy_cache',
+  '.pytest_cache',
+  '.ruff_cache',
+  '.cache',
+  'tmp',
+]);
+const SKIP_FILE = /\.(?:pyc|pyo|log|tmp|swp|swo|lock)$|^\.DS_Store$/i;
 
 /**
  * 本次调用涉及的全部越界根目录（已归一化、排序、去重）。
@@ -33,28 +57,25 @@ export function boundaryRootsOf(plan: ExecutionPlan, binder: WorkspaceBinder): s
 }
 
 /**
- * 命令实际执行的脚本文件的内容摘要。
+ * 命令实际执行的脚本 + 所属技能目录树的内容摘要。
  *   脚本不存在 / 超限 / 无权限时不参与摘要；若一个都取不到则返回 null
- *   （此时 classKey 只按目录定界，脚本之后出现会让 classKey 变化并重新审核）。
+ *   （此时 classKey 只按目录定界，内容之后出现会让 classKey 变化并重新审核）。
  */
-export function boundaryDigestOf(plan: ExecutionPlan): string | null {
-  const files = scriptFilesOf(plan);
-  if (files.length === 0) return null;
-  const lines: string[] = [];
-  let total = 0;
-  for (const file of files) {
-    try {
-      const stat = statSync(file);
-      if (!stat.isFile() || stat.size > MAX_SCRIPT_BYTES) continue;
-      const buf = readFileSync(file);
-      total += buf.length;
-      if (total > MAX_TOTAL_BYTES) break;
-      lines.push(`${file}|${buf.length}|${sha256Hex(buf.toString('utf8'))}`);
-    } catch {
-      // 脚本尚未创建 / 无权限：留给后续调用重新判定
-    }
+export function boundaryDigestOf(plan: ExecutionPlan, binder: WorkspaceBinder): string | null {
+  const lines = new Set<string>();
+  for (const file of scriptFilesOf(plan)) {
+    const line = fileLine(file);
+    if (line !== null) lines.add(`script:${line}`);
   }
-  return lines.length === 0 ? null : sha256Hex(lines.join('\n'));
+  const skillRoots = new Set<string>();
+  for (const root of boundaryRootsOf(plan, binder)) {
+    const skillRoot = findSkillRoot(root);
+    if (skillRoot !== null) skillRoots.add(skillRoot);
+  }
+  for (const root of [...skillRoots].sort()) {
+    for (const line of skillTreeLines(root)) lines.add(`tree:${root}|${line}`);
+  }
+  return lines.size === 0 ? null : sha256Hex([...lines].sort().join('\n'));
 }
 
 /** 从每条命令段里取第一个脚本参数（跳过可执行体与选项） */
@@ -74,6 +95,81 @@ function scriptFilesOf(plan: ExecutionPlan): string[] {
     }
   }
   return [...files].sort();
+}
+
+function fileLine(file: string): string | null {
+  try {
+    const stat = statSync(file);
+    if (!stat.isFile() || stat.size > MAX_SCRIPT_BYTES) return null;
+    const buf = readFileSync(file);
+    return `${file}|${buf.length}|${sha256Hex(buf.toString('utf8'))}`;
+  } catch {
+    return null;
+  }
+}
+
+/** 越界根向上找技能目录（含 SKILL.md 的最近一层） */
+function findSkillRoot(dir: string): string | null {
+  let current = normalizePath(dir);
+  for (let i = 0; i <= MAX_SKILL_UP; i += 1) {
+    try {
+      if (statSync(join(current, 'SKILL.md')).isFile()) return current;
+    } catch {
+      // 继续向上
+    }
+    const parent = normalizePath(dirname(current));
+    if (parent === current) return null;
+    current = parent;
+  }
+  return null;
+}
+
+/** 技能目录树摘要：相对路径 + 大小 + 内容 sha256，排除生成物与依赖目录 */
+function skillTreeLines(root: string): string[] {
+  const lines: string[] = [];
+  const state = { files: 0, bytes: 0 };
+  walkTree(root, root, 0, lines, state);
+  return lines;
+}
+
+function walkTree(
+  root: string,
+  dir: string,
+  depth: number,
+  lines: string[],
+  state: { files: number; bytes: number },
+): void {
+  if (depth > MAX_TREE_DEPTH || state.files >= MAX_TREE_FILES || state.bytes >= MAX_TREE_BYTES) {
+    return;
+  }
+  let entries: Dirent[];
+  try {
+    entries = readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  entries.sort((a, b) => a.name.localeCompare(b.name));
+  for (const entry of entries) {
+    if (state.files >= MAX_TREE_FILES || state.bytes >= MAX_TREE_BYTES) return;
+    const abs = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      if (SKIP_DIRS.has(entry.name.toLowerCase())) continue;
+      walkTree(root, abs, depth + 1, lines, state);
+      continue;
+    }
+    if (!entry.isFile() || SKIP_FILE.test(entry.name)) continue;
+    try {
+      const stat = statSync(abs);
+      if (!stat.isFile() || stat.size > MAX_TREE_FILE_BYTES) continue;
+      const buf = readFileSync(abs);
+      state.files += 1;
+      state.bytes += buf.length;
+      const rel = normalizePath(relative(root, abs));
+      lines.push(`${rel}|${buf.length}|${sha256Hex(buf.toString('utf8'))}`);
+    } catch {
+      // 读取失败的文件不参与摘要
+    }
+  }
 }
 
 function stripQuotes(s: string): string {

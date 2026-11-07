@@ -1111,7 +1111,7 @@ export function deriveClassKey(
       //       旧授权自然失效（等价于技能目录 hash 固定）。
       const roots = boundaryRootsOf(plan, binder);
       if (roots.length === 0) return `${tool}|cmd:${signature}`;
-      const digest = boundaryDigestOf(plan);
+      const digest = boundaryDigestOf(plan, binder);
       return `${tool}|cmd:${signature}|x:${roots.join(',')}${digest === null ? '' : `|h:${digest}`}`;
     }
   }

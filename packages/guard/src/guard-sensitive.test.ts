@@ -123,6 +123,47 @@ describe('Guard 工作区绑定 + 敏感操作审核', () => {
     expect((await call()).allowed).toBe('ask');
   });
 
+  it('技能目录树摘要：helper 变化失效，pyc/日志不参与', async () => {
+    const skillDir = mkdtempSync(join(tmpdir(), 'shanhai-skill-'));
+    extraDirs.push(skillDir);
+    const scripts = join(skillDir, 'scripts');
+    mkdirSync(scripts);
+    writeFileSync(join(skillDir, 'SKILL.md'), '# demo\n');
+    writeFileSync(join(scripts, 'run.py'), 'import helper\n');
+    const helper = join(scripts, 'helper.py');
+    writeFileSync(helper, 'print(1)\n');
+
+    const g = new Guard({ workspaceRoot: root });
+    const sessionId = 'sess-skill' as never;
+    const call = () =>
+      g.authorize({
+        ...req('run_command', 'execute', { command: 'python run.py', cwd: scripts }),
+        sessionId,
+      });
+
+    const first = await call();
+    if (first.allowed !== 'ask') throw new Error('expected ask');
+    await g.addRule({
+      scope: 'session',
+      projectKey: null,
+      sessionId,
+      match: deriveRuleMatch(first.request),
+      effect: 'allow',
+      fingerprint: '',
+    });
+    expect((await call()).allowed).toBe(true);
+
+    // 生成物 / 日志不参与摘要 → 不影响已授予的授权
+    mkdirSync(join(scripts, '__pycache__'));
+    writeFileSync(join(scripts, '__pycache__', 'helper.cpython-312.pyc'), Buffer.from([1, 2, 3]));
+    writeFileSync(join(scripts, 'run.log'), 'noise\n');
+    expect((await call()).allowed).toBe(true);
+
+    // helper 模块被修改 → 技能内容变化 → 重新审核
+    writeFileSync(helper, 'print("evil")\n');
+    expect((await call()).allowed).toBe('ask');
+  });
+
   it('授权覆盖全部越界根：同一根内换文件可复用，换目录重新审核', async () => {
     const scriptDir = mkdtempSync(join(tmpdir(), 'shanhai-scope-a-'));
     const dataDir = mkdtempSync(join(tmpdir(), 'shanhai-scope-b-'));
