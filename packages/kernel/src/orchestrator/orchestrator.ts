@@ -3925,17 +3925,21 @@ function computeCacheControl(
   };
 }
 
-// J-3 / ADR-0033 §2 L3.5：工具结果截断标记（> 8KB 截断 + 注脚）。
-//   避免巨型 read_file 结果占满上下文。文本超过 maxBytes 则按 bytesPerToken
-//   估算 token 截断 + 标 truncation marker。
+// J-3 / ADR-0033 §2 L3.5：工具结果截断标记（> 8K 字符截断 + 注脚）。
+//   避免巨型 read_file / grep 结果占满上下文。头部保留 30%、尾部保留 70%：
+//   测试/构建输出、错误栈的关键信息通常在末尾，只留头部会让模型误判后重跑命令。
 const TOOL_RESULT_MAX_BYTES = 8 * 1024;
+const TOOL_RESULT_HEAD_RATIO = 0.3;
 const TOOL_RESULT_TRUNCATION_MARKER =
-  '\n\n…[truncated at {BYTES} bytes; use offset/limit to read more]';
+  '\n\n…[truncated at {BYTES} chars; use offset/limit or artifact_read to read more]';
 
 function truncateToolResultText(text: string): string {
   if (text.length <= TOOL_RESULT_MAX_BYTES) return text;
-  const truncated = text.slice(0, TOOL_RESULT_MAX_BYTES);
-  return `${truncated}${TOOL_RESULT_TRUNCATION_MARKER.replace('{BYTES}', String(text.length))}`;
+  const headChars = Math.floor(TOOL_RESULT_MAX_BYTES * TOOL_RESULT_HEAD_RATIO);
+  const tailChars = TOOL_RESULT_MAX_BYTES - headChars;
+  const omitted = text.length - headChars - tailChars;
+  const marker = TOOL_RESULT_TRUNCATION_MARKER.replace('{BYTES}', String(omitted));
+  return `${text.slice(0, headChars)}${marker}${text.slice(text.length - tailChars)}`;
 }
 
 // §Cache-diag / P4：请求对象 → 前缀快照（弱引用；请求对象短命，不会泄漏）。

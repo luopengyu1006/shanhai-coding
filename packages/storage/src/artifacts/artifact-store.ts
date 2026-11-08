@@ -173,7 +173,7 @@ export class ArtifactStore {
       uri: `artifact://${id}`,
       totalBytes: bytes,
       totalLines: lines,
-      preview: makePreview(input.content),
+      preview: makePreview(input.toolName, input.content),
       summary: makeSummary(input.toolName, input.content),
       digest: { sha256: sha },
     };
@@ -528,7 +528,23 @@ function countLines(text: string): number {
   return n;
 }
 
-function makePreview(text: string): string {
+function makePreview(toolName: string, text: string): string {
+  // §context-grep：grep 的 artifact 内容是 JSON；直接取前 12 行只会看到
+  //   `{"hits":[{"file":...` 这样的噪音。这里按文件聚合前 8 条命中行。
+  if (toolName === 'grep') {
+    const payload = parseGrepArtifactPayload(text);
+    if (payload !== null) {
+      const hits = payload.hits.filter((h) => h.isContext !== true);
+      const shown = hits.slice(0, 8).map((h) => {
+        const line = h.text.length > 160 ? `${h.text.slice(0, 160)}…` : h.text;
+        return `${h.file}:${h.line}: ${line}`;
+      });
+      const omitted = hits.length - shown.length;
+      return `${shown.join('\n')}${
+        omitted > 0 ? `\n...(${omitted} more hits; use artifact_read to fetch full output)` : ''
+      }`;
+    }
+  }
   const lines = text.split('\n');
   const head = lines.slice(0, 12).join('\n');
   const tail = lines.slice(-4).join('\n');
@@ -536,10 +552,66 @@ function makePreview(text: string): string {
   return `${head}\n...[truncated]...\n${tail}`;
 }
 
+interface GrepArtifactHit {
+  file: string;
+  line: number;
+  text: string;
+  isContext?: boolean;
+}
+
+interface GrepArtifactPayload {
+  hits: GrepArtifactHit[];
+  totalMatches?: number;
+  hasMore: boolean;
+}
+
+function parseGrepArtifactPayload(content: string): GrepArtifactPayload | null {
+  const trimmed = content.trimStart();
+  if (!trimmed.startsWith('{')) return null;
+  try {
+    const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+    const rawHits = parsed['hits'];
+    if (!Array.isArray(rawHits)) return null;
+    const hits: GrepArtifactHit[] = [];
+    for (const raw of rawHits) {
+      if (raw === null || typeof raw !== 'object') continue;
+      const h = raw as Record<string, unknown>;
+      if (typeof h['file'] !== 'string' || typeof h['line'] !== 'number') continue;
+      hits.push({
+        file: h['file'],
+        line: h['line'],
+        text: typeof h['text'] === 'string' ? h['text'] : '',
+        ...(h['isContext'] === true ? { isContext: true } : {}),
+      });
+    }
+    if (hits.length === 0) return null;
+    return {
+      hits,
+      ...(typeof parsed['totalMatches'] === 'number'
+        ? { totalMatches: parsed['totalMatches'] }
+        : {}),
+      hasMore: parsed['hasMore'] === true,
+    };
+  } catch {
+    return null;
+  }
+}
+
 function makeSummary(toolName: string, content: string): string {
-  const lines = countLines(content);
   const bytes = Buffer.byteLength(content, 'utf-8');
+  const lines = countLines(content);
   if (toolName === 'grep') {
+    const payload = parseGrepArtifactPayload(content);
+    if (payload !== null) {
+      const hits = payload.hits.filter((h) => h.isContext !== true);
+      const files = new Set(hits.map((h) => h.file));
+      const parts = [`grep: ${hits.length} hits in ${files.size} files`];
+      if (payload.totalMatches !== undefined) parts.push(`totalMatches=${payload.totalMatches}`);
+      if (payload.hasMore) parts.push('hasMore=true (use offset/maxResults for next page)');
+      parts.push(`bytes=${bytes}`);
+      return parts.join('; ');
+    }
+    // legacy line-oriented fallback（非 JSON 形态）
     const hits = (content.match(/^/gm) ?? []).length;
     const files = new Set<string>();
     for (const line of content.split('\n')) {

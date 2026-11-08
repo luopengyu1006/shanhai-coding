@@ -264,6 +264,10 @@ describe('M1 core tools', () => {
     }
   });
 
+  it('grep large results are externalized to artifact instead of lost after 8K', () => {
+    expect(grepTool.manifest.externalizesResult).toBe(true);
+  });
+
   it('builtin grep supports caseInsensitive / contextLines / glob exclusion', async () => {
     writeFileSync(join(dir, 'src/keep.ts'), 'before\nNEEDLE\nafter\n');
     writeFileSync(join(dir, 'src/b.test.ts'), 'NEEDLE\n');

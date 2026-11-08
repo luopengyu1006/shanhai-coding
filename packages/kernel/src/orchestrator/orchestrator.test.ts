@@ -1353,9 +1353,10 @@ describe('Orchestrator context overflow protection (J-3 / ADR-0033 L3.1 / L3.2 /
   });
 
   // L3.5 单独验证：tool result > 8KB 截断（不通过 Orchestrator，直接读 truncation 函数行为）。
-  it('tool result > 8KB is truncated with marker (L3.5)', async () => {
-    // 用 stub tool 直接返大文本 inline result，绕过 read_file 的 line/col 截断
-    const bigText = 'A'.repeat(20 * 1024); // 20KB > 8KB threshold
+  it('tool result > 8KB keeps head and tail with marker (L3.5)', async () => {
+    // 用 stub tool 直接返大文本 inline result，绕过 read_file 的 line/col 截断。
+    // 头尾都要有可识别标记：错误栈/测试摘要通常在尾部，不能只保留头部。
+    const bigText = `HEAD-${'A'.repeat(10 * 1024)}${'B'.repeat(10 * 1024)}-TAIL`;
     const stubBigTool = {
       manifest: {
         name: 'big_inline',
@@ -1424,6 +1425,9 @@ describe('Orchestrator context overflow protection (J-3 / ADR-0033 L3.1 / L3.2 /
     if (last?.content) {
       expect(last.content.length).toBeLessThanOrEqual(8300);
       expect(last.content).toContain('truncated at');
+      // 头尾窗口：头部和尾部都要保留，避免丢掉测试/构建的最终错误摘要
+      expect(last.content).toContain('HEAD-');
+      expect(last.content).toContain('-TAIL');
     }
   });
 });

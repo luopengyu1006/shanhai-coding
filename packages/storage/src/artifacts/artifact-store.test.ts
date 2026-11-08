@@ -42,6 +42,29 @@ describe('ArtifactStore', () => {
     expect(r.handle.summary).toContain('10');
   });
 
+  it('grep artifact summary/preview aggregates hits instead of raw JSON', async () => {
+    const filler = 'x'.repeat(3000);
+    const content = JSON.stringify({
+      hits: [
+        { file: 'src/a.ts', line: 3, column: 1, text: filler },
+        { file: 'src/a.ts', line: 9, column: 2, text: `foo ${filler}` },
+        { file: 'src/b.ts', line: 1, column: 1, text: `bar ${filler}` },
+      ],
+      totalHits: 3,
+      totalMatches: 12,
+      hasMore: true,
+      meta: { truncated: true, returnedItems: 3 },
+    });
+    const r = await store.put(input(content, 's1', 'grep'));
+    expect(r.externalized).toBe(true);
+    expect(r.handle.summary).toContain('3 hits in 2 files');
+    expect(r.handle.summary).toContain('totalMatches=12');
+    expect(r.handle.summary).toContain('hasMore=true');
+    expect(r.handle.preview).toContain('src/a.ts:3:');
+    expect(r.handle.preview).toContain('src/b.ts:1:');
+    expect(r.handle.preview).not.toContain('"hits"');
+  });
+
   it('externalizes outputs > 200 lines', async () => {
     const long = Array.from({ length: 250 }, (_, i) => `line ${i}`).join('\n');
     const r = await store.put(input(long, 's1', 'read_file'));

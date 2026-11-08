@@ -1503,6 +1503,9 @@ export const grepTool: Tool<GrepInput, GrepOutput> = {
     tags: ['search'],
     concurrencySafe: true,
     cost: { tier: 'low' },
+    // §context-grep：大结果（>8KB 或 >200 行）走 artifact，避免只保留前 8K
+    //   丢掉中间/尾部命中；artifact 的 summary/preview 会按文件聚合命中。
+    externalizesResult: true,
     schema: {
       type: 'object',
       required: ['pattern'],
