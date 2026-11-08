@@ -113,6 +113,45 @@ describe('Orchestrator main loop', () => {
     expect(o.getState(sessionId)).toBe('await_input');
   });
 
+  it('inline <think> reasoning is not written back to messageLog (§think-strip)', async () => {
+    const p = new MockProvider({
+      scenario: {
+        id: 'think',
+        steps: [
+          {
+            kind: 'tool_calls',
+            calls: [{ id: 'call_t', name: 'read_file', args: { path: '/tmp/missing-think.txt' } }],
+            text: '<think>secret reasoning</think>reading',
+          },
+          { kind: 'text', text: '<think>second secret</think>done' },
+        ],
+      },
+    });
+    const requests: unknown[][] = [];
+    let uiMessages = '';
+    const o = buildOrchestrator(p, {
+      chat: (req) => {
+        requests.push(req.messages as unknown[]);
+        return p.chatStream(req);
+      },
+    });
+    o.subscribe(sessionId, (ev) => {
+      if (ev.kind === 'message.completed') uiMessages += JSON.stringify(ev.message);
+    });
+    const handle = await o.start({ sessionId, history: [{ role: 'user', content: 'go' }] });
+    await handle.done;
+
+    expect(requests.length).toBeGreaterThanOrEqual(2);
+    const secondRequest = JSON.stringify(requests[1]);
+    // 推理不进入下一次请求
+    expect(secondRequest).not.toContain('secret reasoning');
+    expect(secondRequest).not.toContain('<think>');
+    // 正文仍然保留
+    expect(secondRequest).toContain('reading');
+    // UI 仍保留推理，便于回看
+    expect(uiMessages).toContain('secret reasoning');
+  });
+
   it('handles abort via RunHandle.abort', async () => {
     const p = new MockProvider({
       scenario: { id: 's', steps: [{ kind: 'text', text: 'slow' }], latencyMs: 200 },

@@ -3,7 +3,12 @@
 //   输入是 EventStore 的事件流（session_event.payload），输出一份手机/桌面都能
 //   直接阅读的 Markdown。长工具输出只保留摘要，避免文件过大。
 
+import { splitThinking } from '@shanhai/contracts';
 import type { RemoteEventRecord } from './types.ts';
+
+// §think-strip：实现已上移到 @shanhai/contracts/utils/thinking，kernel 与 remote 共用。
+//   这里保留 re-export，避免 remote-service / 测试的既有 import 路径变化。
+export { splitThinking };
 
 export interface SessionMarkdownInput {
   sessionId: string;
@@ -125,46 +130,6 @@ function partsText(parts: MessagePart[] | undefined): string {
     })
     .filter((s) => s.length > 0)
     .join('\n');
-}
-
-/**
- * §remote-strip-think — 有些模型（如 DeepSeek 思考模式）把推理直接写进正文（不是
- *   reasoning_delta），形态包括  thinking…<｜end▁of▁thinking｜>、<thinking>…</thinking>、
- *   <|begin_of_thought|>…<|end_of_thought|>、｜begin▁of▁thinking｜…｜end▁of▁thinking｜。
- *   飞书卡片 / .md 文件都不应该带这段：这里把完整块抽出来（可选展示），正文只留回答。
- */
-const THINK_CLOSED: Array<{ re: RegExp; inner: number }> = [
-  { re: /<\s*(think|thinking|reasoning)\s*>([\s\S]*?)<\s*\/\s*\1\s*>/gi, inner: 2 },
-  { re: /<\|begin_of_thought\|>([\s\S]*?)<\|end_of_thought\|>/gi, inner: 1 },
-  { re: /<｜begin▁of▁thinking｜>([\s\S]*?)<｜end▁of▁thinking｜>/gi, inner: 1 },
-];
-const THINK_OPENERS = [
-  /<\s*(think|thinking|reasoning)\s*>/i,
-  /<\|begin_of_thought\|>/i,
-  /<｜begin▁of▁thinking｜>/i,
-];
-
-export function splitThinking(text: string): { text: string; thinking: string } {
-  const blocks: string[] = [];
-  let out = text;
-  for (const { re, inner } of THINK_CLOSED) {
-    out = out.replace(re, (...args: unknown[]) => {
-      const value = args[inner];
-      if (typeof value === 'string' && value.trim().length > 0) blocks.push(value.trim());
-      return '';
-    });
-  }
-  // 未闭合的思考块（流式被截断）：从开标签起到末尾都算思考
-  for (const opener of THINK_OPENERS) {
-    const m = opener.exec(out);
-    if (m !== null && m.index >= 0) {
-      const rest = out.slice(m.index + m[0].length).trim();
-      if (rest.length > 0) blocks.push(rest);
-      out = out.slice(0, m.index);
-      break;
-    }
-  }
-  return { text: out.trim(), thinking: blocks.join('\n').trim() };
 }
 
 function asRecord(value: unknown): Record<string, unknown> {

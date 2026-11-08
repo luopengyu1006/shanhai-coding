@@ -51,6 +51,49 @@ describe('sanitizeTranscriptMessages', () => {
     ];
     expect(sanitizeTranscriptMessages(input)).toEqual([{ role: 'user', content: 'fix' }]);
   });
+
+  it('剥掉 assistant 内联思维链，只保留正文（§think-strip）', () => {
+    const input: LlmMessage[] = [
+      { role: 'user', content: '分析' },
+      { role: 'assistant', content: '<think>secret reasoning</think>最终结论' },
+    ];
+    expect(sanitizeTranscriptMessages(input)).toEqual([
+      { role: 'user', content: '分析' },
+      { role: 'assistant', content: '最终结论' },
+    ]);
+  });
+
+  it('只有思维链的 assistant 消息被丢弃', () => {
+    const input: LlmMessage[] = [
+      { role: 'user', content: 'hi' },
+      { role: 'assistant', content: '<think>只有推理</think>' },
+    ];
+    expect(sanitizeTranscriptMessages(input)).toEqual([{ role: 'user', content: 'hi' }]);
+  });
+
+  it('有 toolCalls 的 assistant 保留空正文，不破坏 tool 配对', () => {
+    const input: LlmMessage[] = [
+      { role: 'user', content: 'fix' },
+      { role: 'assistant', content: '<think>先读文件</think>', toolCalls: [toolCall('c1')] },
+      toolResult('c1'),
+    ];
+    expect(sanitizeTranscriptMessages(input)).toEqual([
+      { role: 'user', content: 'fix' },
+      { role: 'assistant', content: '', toolCalls: [toolCall('c1')] },
+      toolResult('c1'),
+    ]);
+  });
+
+  it('多模态 text part 里的思维链也会被剥离', () => {
+    const input: LlmMessage[] = [
+      { role: 'user', content: '看图' },
+      { role: 'assistant', parts: [{ type: 'text', text: '<think>推理</think>回答' }] },
+    ];
+    expect(sanitizeTranscriptMessages(input)).toEqual([
+      { role: 'user', content: '看图' },
+      { role: 'assistant', parts: [{ type: 'text', text: '回答' }] },
+    ]);
+  });
 });
 
 describe('appendHistoryUserMessage', () => {

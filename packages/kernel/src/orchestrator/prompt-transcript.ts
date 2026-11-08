@@ -6,7 +6,12 @@
 //     避免把上一轮已经持久化的 user 消息重复追加；
 //   * trim：超过上限时按 user 轮边界裁掉最老的一段，并留 25% headroom，
 //     避免每轮都从头部裁剪导致 prefix cache 反复冷启动。
-import { estimateMessagesTokens, type LlmMessage, type SessionId } from '@shanhai/contracts';
+import {
+  estimateMessagesTokens,
+  type LlmMessage,
+  type SessionId,
+  stripInlineThinking,
+} from '@shanhai/contracts';
 
 /** Orchestrator 只依赖这个窄接口；storage 的 PromptTranscriptRepository 结构兼容。 */
 export interface PromptTranscriptPort {
@@ -33,16 +38,72 @@ function isValidMessage(value: unknown): value is LlmMessage {
 }
 
 /**
+ * §think-strip：剥掉 assistant 消息里的内联思维链（`<think>` / `<thinking>` 等）。
+ *
+ *   为什么在 transcript 层做：历史 transcript 会被 seed 回 messageLog 并再次发送。
+ *   如果模型把推理写在正文里，原样保留会让上下文每轮膨胀，模型也会把旧推理当成
+ *   已说过的话。这里做一次确定性清洗；只有真的包含思维链时才改写正文，
+ *   普通内容保持原样，避免破坏 prefix cache 的字节稳定性。
+ *
+ *   - 剥完只剩空正文、且没有 toolCalls 的消息直接丢弃（它没有任何可复用信息）；
+ *   - 有 toolCalls 的消息保留（content 可以为空，OpenAI 允许 tool_calls + 空 content）。
+ */
+export function stripInlineThinkingFromMessages(messages: readonly LlmMessage[]): LlmMessage[] {
+  const out: LlmMessage[] = [];
+  for (const m of messages) {
+    if (m.role !== 'assistant') {
+      out.push({ ...m });
+      continue;
+    }
+    const next = stripAssistantThinking(m);
+    if (next !== null) out.push(next);
+  }
+  return out;
+}
+
+function stripAssistantThinking(m: LlmMessage): LlmMessage | null {
+  let content = m.content;
+  let changed = false;
+  if (typeof content === 'string' && content.length > 0) {
+    const stripped = stripInlineThinking(content);
+    if (stripped !== content) {
+      content = stripped;
+      changed = true;
+    }
+  }
+
+  let parts = m.parts;
+  if (parts !== undefined && parts.length > 0) {
+    parts = parts.map((p) => {
+      if (p.type !== 'text') return p;
+      const stripped = stripInlineThinking(p.text);
+      if (stripped === p.text) return p;
+      changed = true;
+      return { ...p, text: stripped };
+    });
+  }
+
+  const hasContent = typeof content === 'string' && content.length > 0;
+  const hasParts = parts !== undefined && parts.length > 0;
+  if (!hasContent && !hasParts && (!m.toolCalls || m.toolCalls.length === 0)) return null;
+  if (!changed) return { ...m };
+  return {
+    ...m,
+    ...(content !== undefined ? { content } : {}),
+    ...(parts !== undefined ? { parts } : {}),
+  };
+}
+
+/**
  * 清洗 transcript：只保留合法 role，并删掉尾部的悬空工具调用。
  *   - 最后一条是 assistant(tool_calls) 且没有对应 tool 结果 → 删掉该 assistant；
  *   - 最后一条是 tool，但找不到匹配的 assistant(tool_calls) → 逐条删掉；
  *   - 最后一段 tool 结果不完整（assistant 的某些 toolCallId 没有结果）→ 删掉整段。
  */
 export function sanitizeTranscriptMessages(messages: readonly LlmMessage[]): LlmMessage[] {
-  const out: LlmMessage[] = [];
-  for (const m of messages) {
-    if (isValidMessage(m)) out.push({ ...m });
-  }
+  // §think-strip：先剥内联思维链，再做序列合法性检查 —— 丢弃「只有推理」的
+  //   assistant 消息不会破坏 tool 配对（它本身没有 toolCalls）。
+  const out: LlmMessage[] = stripInlineThinkingFromMessages(messages.filter(isValidMessage));
 
   // 1) 尾部孤儿 tool（找不到前面的 assistant(tool_calls)）
   while (true) {

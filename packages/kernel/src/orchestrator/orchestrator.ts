@@ -45,6 +45,7 @@ import {
   newRunId,
   newToolCallId,
   parseToolArgsText,
+  stripInlineThinking,
   type ToolExecutionContext,
   type ToolServices,
   tallyTodoProgress,
@@ -83,6 +84,7 @@ import {
   appendHistoryUserMessage,
   type PromptTranscriptPort,
   sanitizeTranscriptMessages,
+  stripInlineThinkingFromMessages,
   trimTranscriptForPersistence,
 } from './prompt-transcript.ts';
 import type { StageDetector } from './stage-detector.ts';
@@ -963,8 +965,9 @@ export class Orchestrator {
     //
     // §human-input：resumeHuman() 启动的 run 带 _resumeMessageLog —— 直接续跑，
     //   不走 seedMessageLog（避免把上一轮 assistant(tool_calls) 拍平成 history 时丢 toolCallId）。
+    // §think-strip：resume 日志同样要清洗 —— 旧版本可能把内联思维链写进了 log。
     let messageLog: LlmMessage[] = input._resumeMessageLog
-      ? [...input._resumeMessageLog]
+      ? stripInlineThinkingFromMessages(input._resumeMessageLog)
       : (this.seedMessageLogFromTranscript(input) ?? this.seedMessageLog(input.history));
 
     // §human-input：ctx.requestPermission 转发时需要 sessionId/runId/messageLog 引用；
@@ -1097,6 +1100,12 @@ export class Orchestrator {
         overflowDetected,
         usage: turnUsage,
       } = chatResult;
+      // §think-strip：部分 OpenAI 兼容模型（MiniMax 等）把推理内联在正文里
+      //   （<think>...</think> / <thinking>...</thinking>）。这段推理只应出现在 UI，
+      //   **绝不能写回 messageLog** —— 否则下一轮会把旧思维链当成 assistant 正文
+      //   重新发送，上下文每轮膨胀数千 token，模型也会把旧推理当成已说过的话。
+      //   没有思维链时 stripInlineThinking 原样返回，保证普通模型请求字节不变。
+      const assistantText = stripInlineThinking(fullText);
       // §Cost-fix：把本轮 LLM 累加进 runUsage；run 结束时（正常 + overflow-failed）会派发
       runUsage.promptTokens += turnUsage.promptTokens;
       runUsage.completionTokens += turnUsage.completionTokens;
@@ -1262,14 +1271,14 @@ export class Orchestrator {
       //   - 即使 toolCalls 为空也要 push（否则 LLM 看不到自己的纯文本回答）
       //   - 顺序保证：先 push assistant，再 push 每个 tool result
       //   - 顺序不变量：tool result 必须紧跟其触发 assistant（OpenAI / Anthropic 都要求）
-      if (fullText.length > 0 || toolCalls.length > 0) {
-        const assistantMsg = this.buildAssistantLlmMessage(fullText, toolCalls);
+      if (assistantText.length > 0 || toolCalls.length > 0) {
+        const assistantMsg = this.buildAssistantLlmMessage(assistantText, toolCalls);
         this.assertInvariantBeforePush(messageLog, assistantMsg);
         messageLog.push(assistantMsg);
       }
 
-      // M3-12：本轮的 assistant 文本入消息流
-      if (fullText.length > 0) pushRunMessage('assistant', fullText);
+      // M3-12：本轮的 assistant 文本入消息流（同样只入正文，不把思维链喂给反思链路）
+      if (assistantText.length > 0) pushRunMessage('assistant', assistantText);
       // §Reasoning-UI：每一轮 LLM 调用都要落一条 assistant message ——
       //   - 只有推理、没有正文：思考内容需要回看；
       //   - 只有工具调用、没有正文/推理：renderer 靠 message.completed 划分"第 N 轮"，
@@ -2356,12 +2365,15 @@ export class Orchestrator {
   }
 
   private toLlmMessages(history: StartInput['history']): LlmMessage[] {
-    return (history ?? []).map((h) => ({
+    const mapped: LlmMessage[] = (history ?? []).map((h) => ({
       role: h.role as 'system' | 'user' | 'assistant' | 'tool',
       ...(h.content ? { content: h.content } : {}),
       // §M4-18-a：图片 part 透传（provider 侧序列化成 image_url）。
       ...(h.parts && h.parts.length > 0 ? { parts: h.parts } : {}),
     }));
+    // §think-strip：history 兜底路径也剥一次 —— transcript 不可用时，
+    //   caller 传入的 assistant 历史可能同样带内联思维链。
+    return stripInlineThinkingFromMessages(mapped);
   }
 
   /**
