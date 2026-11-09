@@ -5,6 +5,7 @@ import type {
   LlmStreamChunk,
   ModelCapabilities,
   ModelDescriptor,
+  ModelEffort,
   ModelProvider,
   ProviderConfig,
   ProviderHealth,
@@ -54,8 +55,12 @@ function isParsableLine(line: string): boolean {
   return line.startsWith('data:') || line.startsWith('event:') || line.length > 0;
 }
 
-function buildChatRequestBody(req: LlmRequest, modelId: string): OpenAiChatRequestBody {
-  const body = buildOpenAiChatBody(req, modelId, req.tools);
+function buildChatRequestBody(
+  req: LlmRequest,
+  modelId: string,
+  effort?: ModelEffort,
+): OpenAiChatRequestBody {
+  const body = buildOpenAiChatBody(req, modelId, req.tools, effort);
   if (body.model.length === 0) body.model = DEFAULT_MODEL;
   return body;
 }
@@ -145,7 +150,7 @@ export class OpenAiCompatibleProvider implements ModelProvider {
 
   async *chatStream(req: LlmRequest): AsyncIterable<LlmStreamChunk> {
     const url = `${this.config.baseUrl.replace(/\/$/, '')}/v1/chat/completions`;
-    const body = buildChatRequestBody(req, this.modelId);
+    const body = buildChatRequestBody(req, this.modelId, this.config.effort);
     const startMs = Date.now();
     // §Usage-fallback 配套：在请求发出前预估算 promptTokens（CJK-aware），
     //   端点不发 usage chunk 时 fallback 用这个值，避免 0。

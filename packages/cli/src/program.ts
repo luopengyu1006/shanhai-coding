@@ -719,6 +719,8 @@ function selectProvider(
       kind: 'openai_compatible',
       baseUrl: card.baseUrl ?? 'https://api.openai.com/v1',
       apiKey: card.apiKey,
+      // §Effort：仅当模型卡显式设了档位才带 —— 未设置时请求体不带 output_config。
+      ...(card.effort !== undefined ? { effort: card.effort } : {}),
       enabled: true,
       createdAt: new Date().toISOString() as never,
       updatedAt: new Date().toISOString() as never,

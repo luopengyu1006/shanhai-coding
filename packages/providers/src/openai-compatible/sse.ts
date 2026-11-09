@@ -6,6 +6,7 @@ import {
   type LlmRequest,
   type LlmStreamChunk,
   type LlmToolSchema,
+  type ModelEffort,
   ModelToolArgsInvalidError,
   ok,
   type ProviderId,
@@ -407,12 +408,26 @@ export interface OpenAiChatRequestBody {
   temperature?: number;
   max_tokens?: number;
   stop?: string[];
+  /**
+   * §Effort：思考深度档位（请求体顶层 `output_config: { effort }`）。
+   *   档位越高思考越充分；**省略时服务端按 max 档位处理**。
+   *
+   *   不注入 = 请求体与既有链路逐字节一致（默认行为不变）。
+   *   刻意不带 `thinking: { type: 'disabled' }` —— 深度思考不支持关闭，
+   *   服务端对 disabled / effort:'none' 一律返 400。
+   */
+  output_config?: { effort: ModelEffort };
 }
 
 export function buildOpenAiChatBody(
   req: unknown,
   modelId: string,
   _tools?: LlmToolSchema[],
+  /**
+   * §Effort：思考深度档位（来自 ProviderConfig.effort）。
+   *   undefined → **不注入** output_config，请求体与既有链路逐字节一致。
+   */
+  effort?: ModelEffort,
 ): OpenAiChatRequestBody {
   const r = req as {
     messages: unknown[];
@@ -481,6 +496,11 @@ export function buildOpenAiChatBody(
   if (r.temperature !== undefined) body.temperature = r.temperature;
   if (r.maxOutputTokens !== undefined) body.max_tokens = r.maxOutputTokens;
   if (r.stop !== undefined) body.stop = r.stop;
+  // §Effort：仅当显式设了档位才注入 output_config —— 未设置时服务端按默认档
+  //   （max）处理，行为与本项目既有链路完全一致。
+  //   刻意不注入 `thinking: { type: 'disabled' }`：深度思考不支持关闭，
+  //   服务端对 disabled / effort:'none' 一律返 400。
+  if (effort !== undefined) body.output_config = { effort };
   // J-4：cacheControl.cacheKey 优先（kernel 端基于 workspaceRoot + sessionId 算的稳定 hash）；
   //   缺省退化到 `shanhai:${modelId}`（向后兼容）。
   // docs/PLAN-multi-session-parallel P9：跨 process / 跨重启命中靠 cacheKey 包含

@@ -6,7 +6,7 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { asTokenCount } from '@shanhai/contracts';
+import { asTokenCount, type ModelEffort } from '@shanhai/contracts';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { attachModelsSettingsIpc } from './models-settings-handler.ts';
 
@@ -17,6 +17,7 @@ function makeAddParams(
     apiKey: string;
     baseUrl: string | null;
     maxContext: number;
+    effort: ModelEffort | null;
   }> = {},
 ) {
   return {
@@ -146,6 +147,70 @@ describe('models-settings-handler', () => {
     const list = handler.list();
     expect(list.activeModelId).toBeNull();
     expect(list.models).toHaveLength(0);
+  });
+
+  // ── §Effort：思考深度档位 ───────────────────────────────────────────
+
+  it('add 不带 effort → 视图里 effort=null（未设置）', () => {
+    const handler = attachModelsSettingsIpc({
+      dataDir: tmpDir,
+      getSessionActiveModelId: () => null,
+    });
+    const r = handler.add(makeAddParams({ displayName: 'A' }));
+    expect(r.model.effort).toBeNull();
+    expect(handler.list().models[0]?.effort).toBeNull();
+  });
+
+  it('add 带 effort → 落盘 + 视图回显', () => {
+    const handler = attachModelsSettingsIpc({
+      dataDir: tmpDir,
+      getSessionActiveModelId: () => null,
+    });
+    const r = handler.add(makeAddParams({ displayName: 'A', effort: 'high' }));
+    expect(r.model.effort).toBe('high');
+    // 重新 attach（模拟重启读盘）→ 仍为 high
+    const handler2 = attachModelsSettingsIpc({
+      dataDir: tmpDir,
+      getSessionActiveModelId: () => null,
+    });
+    expect(handler2.list().models[0]?.effort).toBe('high');
+  });
+
+  it('update 改 effort → 生效', () => {
+    const handler = attachModelsSettingsIpc({
+      dataDir: tmpDir,
+      getSessionActiveModelId: () => null,
+    });
+    const r = handler.add(makeAddParams({ displayName: 'A' }));
+    const upd = handler.update({ id: r.model.id, effort: 'xhigh' });
+    expect(upd.model.effort).toBe('xhigh');
+    expect(handler.list().models[0]?.effort).toBe('xhigh');
+  });
+
+  it('update effort=null → 清空（回到「不注入 output_config」）', () => {
+    const handler = attachModelsSettingsIpc({
+      dataDir: tmpDir,
+      getSessionActiveModelId: () => null,
+    });
+    const r = handler.add(makeAddParams({ displayName: 'A', effort: 'max' }));
+    const upd = handler.update({ id: r.model.id, effort: null });
+    expect(upd.model.effort).toBeNull();
+    // 清空后重读盘仍是 null
+    const handler2 = attachModelsSettingsIpc({
+      dataDir: tmpDir,
+      getSessionActiveModelId: () => null,
+    });
+    expect(handler2.list().models[0]?.effort).toBeNull();
+  });
+
+  it('update 不带 effort 参数 → 保留原值（patch 语义）', () => {
+    const handler = attachModelsSettingsIpc({
+      dataDir: tmpDir,
+      getSessionActiveModelId: () => null,
+    });
+    const r = handler.add(makeAddParams({ displayName: 'A', effort: 'low' }));
+    const upd = handler.update({ id: r.model.id, displayName: 'A2' });
+    expect(upd.model.effort).toBe('low');
   });
 
   it('resolveModelForSession：session 绑定优先于 catalog 默认', () => {

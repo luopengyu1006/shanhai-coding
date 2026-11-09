@@ -200,6 +200,37 @@ describe('models-config', () => {
       );
       expect(e.baseUrl).toBeUndefined();
     });
+
+    // §Effort：思考深度档位
+    it('effort 缺省 → 不写入 effort 字段（未设置）', () => {
+      const e = buildModelEntry(
+        { displayName: 'X', model: 'g', apiKey: 'k', maxContext: 1 },
+        { now: () => FIXED_NOW },
+      );
+      expect(e.effort).toBeUndefined();
+    });
+
+    it('effort 合法档位 → 写入', () => {
+      const e = buildModelEntry(
+        { displayName: 'X', model: 'g', apiKey: 'k', maxContext: 1, effort: 'xhigh' },
+        { now: () => FIXED_NOW },
+      );
+      expect(e.effort).toBe('xhigh');
+    });
+
+    it('effort 非法值（如 none）→ 不写入（避免透传到服务端触发 400）', () => {
+      const e = buildModelEntry(
+        {
+          displayName: 'X',
+          model: 'g',
+          apiKey: 'k',
+          maxContext: 1,
+          effort: 'none' as never,
+        },
+        { now: () => FIXED_NOW },
+      );
+      expect(e.effort).toBeUndefined();
+    });
   });
 
   describe('save / load roundtrip', () => {
@@ -212,6 +243,14 @@ describe('models-config', () => {
       const loaded = loadModelsConfigAt(tmpDir);
       expect(loaded.models).toHaveLength(2);
       expect(loaded.activeModelId).toBe('m-b');
+    });
+
+    // §Effort：档位跨写盘/读盘保持
+    it('effort 写盘后再读 → 档位保持', () => {
+      let cfg = defaultModelsConfig();
+      cfg = upsertModel(cfg, makeEntry({ effort: 'medium' }));
+      saveModelsConfigAt(tmpDir, cfg);
+      expect(loadModelsConfigAt(tmpDir).models[0]?.effort).toBe('medium');
     });
 
     it('磁盘坏 JSON → 兜底默认', () => {
@@ -254,6 +293,31 @@ describe('models-config', () => {
     it('非对象 root → 兜底默认', () => {
       writeFileSync(join(tmpDir, 'models.json'), 'null', 'utf-8');
       expect(loadModelsConfigAt(tmpDir)).toEqual(defaultModelsConfig());
+    });
+
+    // §Effort：不可信 JSON 里的非法档位必须被丢弃
+    it('effort 非法值 → 归一为「未设置」（不写盘）', () => {
+      const raw: unknown = {
+        version: 1,
+        activeModelId: 'm-test-1',
+        models: [
+          { ...makeEntry(), effort: 'none' },
+          { ...makeEntry({ id: 'm-ok' }), effort: 'high' },
+        ],
+      };
+      writeFileSync(join(tmpDir, 'models.json'), JSON.stringify(raw), 'utf-8');
+      const cfg = loadModelsConfigAt(tmpDir);
+      expect(cfg.models).toHaveLength(2);
+      const bad = cfg.models.find((m) => m.id === 'm-test-1');
+      const good = cfg.models.find((m) => m.id === 'm-ok');
+      expect(bad?.effort).toBeUndefined();
+      expect(good?.effort).toBe('high');
+    });
+
+    it('effort 缺省 → 归一为「未设置」', () => {
+      const raw: unknown = { version: 1, activeModelId: 'm-test-1', models: [makeEntry()] };
+      writeFileSync(join(tmpDir, 'models.json'), JSON.stringify(raw), 'utf-8');
+      expect(loadModelsConfigAt(tmpDir).models[0]?.effort).toBeUndefined();
     });
   });
 

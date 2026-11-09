@@ -1810,6 +1810,42 @@
   color: var(--zh-ink);
   font-family: var(--zh-font-mono);
 }
+/* §Effort：行内思考深度选择 */
+.models-row-effort {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--zh-ink-mute);
+  font-family: var(--zh-font-mono);
+}
+.models-row-effort-label {
+  letter-spacing: 0.05em;
+}
+.models-row-effort select {
+  background: var(--zh-bg);
+  color: var(--zh-ink);
+  border: 1px solid var(--zh-line);
+  border-radius: 3px;
+  padding: 2px 6px;
+  font-family: var(--zh-font-mono);
+  font-size: 11px;
+  cursor: pointer;
+  transition: border-color var(--zh-motion-fast) var(--zh-ease);
+}
+.models-row-effort select:hover:not(:disabled) {
+  border-color: var(--zh-jade);
+}
+.models-row-effort select:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+.models-row-effort-hint {
+  color: var(--zh-ink-mute);
+  font-size: 10px;
+  letter-spacing: 0.03em;
+}
 .models-row-actions {
   display: flex;
   gap: 6px;
@@ -2303,6 +2339,15 @@
   font-family: var(--zh-font-mono);
   letter-spacing: 0.05em;
   flex-shrink: 0;
+}
+/* §Effort：思考深度档位说明 */
+.models-add-form-effort-note {
+  margin: 0;
+  font-size: 10px;
+  line-height: 1.5;
+  color: var(--zh-ink-mute);
+  font-family: var(--zh-font-sans);
+  letter-spacing: 0.03em;
 }
 
 /* 错误条 */

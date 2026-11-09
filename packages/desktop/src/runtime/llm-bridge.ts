@@ -46,6 +46,9 @@ function catalogEntryToProviderConfig(card: ModelCatalogEntry): ProviderConfig {
     kind: 'openai_compatible',
     baseUrl,
     apiKey: card.apiKey,
+    // §Effort：仅当模型卡显式设了档位才带 —— 未设置时请求体不带 output_config，
+    //   与本项目既有行为逐字节一致（服务端按默认档 max 处理）。
+    ...(card.effort !== undefined ? { effort: card.effort } : {}),
     enabled: true,
     createdAt: now,
     updatedAt: now,

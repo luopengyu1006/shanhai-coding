@@ -1166,6 +1166,7 @@ export type { TraceGetParams, TraceGetResult, TraceListResult, TraceQueryParams 
 // 类型由 ./types/models.ts 提供：ModelCardView / Models*Params / Models*Result / SessionSetActiveModel*
 import type {
   ModelCardView,
+  ModelEffort,
   ModelsAddParams,
   ModelsAddResult,
   ModelsListResult,
@@ -1186,6 +1187,7 @@ import type {
 
 export type {
   ModelCardView,
+  ModelEffort,
   ModelsAddParams,
   ModelsAddResult,
   ModelsListResult,

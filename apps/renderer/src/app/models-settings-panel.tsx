@@ -13,9 +13,11 @@
 import {
   asTokenCount,
   type ModelCardView,
+  type ModelEffort,
   type ModelsListResult,
   type ModelsSetDefaultResult,
   type ModelsTestValidityResult,
+  type ModelsUpdateResult,
   type ModelType,
   type TokenCount,
 } from '@shanhai/contracts';
@@ -26,9 +28,21 @@ import { createWindowBridge, type ShanhaiApi } from '../ipc/bridge.ts';
 // ── IPC channel 集中常量（与 desktop 主进程 handler 一致）──
 const CH_LIST = 'shanhai.models.list' as const;
 const CH_ADD = 'shanhai.models.add' as const;
+const CH_UPDATE = 'shanhai.models.update' as const;
 const CH_REMOVE = 'shanhai.models.remove' as const;
 const CH_SET_DEFAULT = 'shanhai.models.setDefault' as const;
 const CH_TEST_VALIDITY = 'shanhai.models.testValidity' as const;
+
+// ── effort 档位（§Effort）────────────────────────────────────────────
+//   协议：`output_config: { effort }`，档位越高思考越充分；省略时服务端按 max 档处理。
+//   刻意**不提供**「关闭思考」选项 —— 服务端对 effort:'none' / thinking:disabled 一律返 400。
+const EFFORT_PRESETS: ReadonlyArray<{ label: string; value: ModelEffort; hint: string }> = [
+  { label: 'low', value: 'low', hint: '轻思考 —— 最快，思考最少' },
+  { label: 'medium', value: 'medium', hint: '中等思考' },
+  { label: 'high', value: 'high', hint: '深度思考' },
+  { label: 'xhigh', value: 'xhigh', hint: '超深度思考' },
+  { label: 'max', value: 'max', hint: '最强思考 —— 服务端缺省档位' },
+];
 
 // ── maxContext 档位（用户提的"几个档位点击选择，也可以输入"）──
 const CONTEXT_PRESETS: ReadonlyArray<{ label: string; value: TokenCount }> = [
@@ -118,6 +132,33 @@ export function ModelsSettingsPanel({
         }
         const out = env.result as ModelsSetDefaultResult;
         setActiveModelId(out.activeModelId);
+        // §19 M5+ / v1.92+ Models-rescue：catalog 变化 → 通知父组件
+        onModelsChanged?.();
+      } catch (e) {
+        setError((e as Error).message);
+      } finally {
+        setBusy(false);
+      }
+    },
+    [api, onModelsChanged],
+  );
+
+  // §Effort：行内改思考深度档位（走 shanhai.models.update）。
+  //   传 null = 清空（回到「不注入 output_config」）。
+  const onUpdateEffort = useCallback(
+    async (id: string, effort: ModelEffort | null): Promise<void> => {
+      if (!api) return;
+      setBusy(true);
+      setError(null);
+      try {
+        const env = await api.invoke(CH_UPDATE, { id, effort }, rid('models-effort'));
+        if (!env.ok) {
+          setError(env.error?.userMessage ?? '修改思考深度失败');
+          return;
+        }
+        const out = env.result as ModelsUpdateResult;
+        // 原地更新列表（不重拉 —— 列表通常只有几条，但重拉更简单且不会闪烁）
+        setModels((prev) => prev.map((m) => (m.id === id ? out.model : m)));
         // §19 M5+ / v1.92+ Models-rescue：catalog 变化 → 通知父组件
         onModelsChanged?.();
       } catch (e) {
@@ -229,6 +270,7 @@ export function ModelsSettingsPanel({
               busy={busy}
               onSetDefault={() => void onSetDefault(m.id)}
               onRemove={() => onRemove(m.id)}
+              onUpdateEffort={(effort) => void onUpdateEffort(m.id, effort)}
             />
           ))
         )}
@@ -255,9 +297,18 @@ interface ModelRowProps {
   busy: boolean;
   onSetDefault(): void;
   onRemove(): void;
+  /** §Effort：改思考深度档位；null = 清空（回到「不注入 output_config」）。 */
+  onUpdateEffort(effort: ModelEffort | null): void;
 }
 
-function ModelRow({ model, isDefault, busy, onSetDefault, onRemove }: ModelRowProps): ReactNode {
+export function ModelRow({
+  model,
+  isDefault,
+  busy,
+  onSetDefault,
+  onRemove,
+  onUpdateEffort,
+}: ModelRowProps): ReactNode {
   return (
     <li className="models-row" data-testid={`zh-models-row-${model.id}`} data-default={isDefault}>
       <div className="models-row-head">
@@ -281,6 +332,33 @@ function ModelRow({ model, isDefault, busy, onSetDefault, onRemove }: ModelRowPr
           </span>
         ) : null}
       </div>
+      {/* §Effort：行内思考深度选择。
+          下拉第一个选项是「默认」= 不注入 output_config（服务端按 max 档处理），
+          与本项目既有行为一致；其余为显式档位。 */}
+      <label className="models-row-effort" data-testid={`zh-models-effort-field-${model.id}`}>
+        <span className="models-row-effort-label">思考深度</span>
+        <select
+          value={model.effort ?? ''}
+          data-testid={`zh-models-effort-select-${model.id}`}
+          disabled={busy}
+          onChange={(e) => {
+            const v = e.currentTarget.value;
+            onUpdateEffort(v === '' ? null : (v as ModelEffort));
+          }}
+        >
+          <option value="">默认</option>
+          {EFFORT_PRESETS.map((p) => (
+            <option key={p.value} value={p.value}>
+              {p.label}
+            </option>
+          ))}
+        </select>
+        <span className="models-row-effort-hint">
+          {model.effort === null
+            ? '未设置 —— 请求体不带 output_config（服务端按 max 档）'
+            : (EFFORT_PRESETS.find((p) => p.value === model.effort)?.hint ?? '')}
+        </span>
+      </label>
       <div className="models-row-actions">
         {!isDefault ? (
           <button
@@ -323,7 +401,13 @@ interface AddModelFormProps {
  */
 type SubmitPhase = 'idle' | 'validating' | 'saving';
 
-function AddModelForm({ api, busy, onCancel, onSaved, onError }: AddModelFormProps): ReactNode {
+export function AddModelForm({
+  api,
+  busy,
+  onCancel,
+  onSaved,
+  onError,
+}: AddModelFormProps): ReactNode {
   const [displayName, setDisplayName] = useState('');
   const [modelType, setModelType] = useState<ModelType>('openai');
   const [model, setModel] = useState('gpt-4o-mini');
@@ -331,6 +415,8 @@ function AddModelForm({ api, busy, onCancel, onSaved, onError }: AddModelFormPro
   const [baseUrl, setBaseUrl] = useState('');
   const [maxContextPreset, setMaxContextPreset] = useState<TokenCount>(asTokenCount(128_000));
   const [maxContextCustom, setMaxContextCustom] = useState<string>('');
+  // §Effort：思考深度档位；'' = 未设置（不注入 output_config，服务端按 max 档）。
+  const [effort, setEffort] = useState<ModelEffort | ''>('');
   const [showKey, setShowKey] = useState(false);
   const [phase, setPhase] = useState<SubmitPhase>('idle');
   const [localError, setLocalError] = useState<string | null>(null);
@@ -376,6 +462,8 @@ function AddModelForm({ api, busy, onCancel, onSaved, onError }: AddModelFormPro
             ...(trimmedBaseUrl ? { baseUrl: trimmedBaseUrl } : {}),
             model: model.trim(),
             modelType,
+            // §Effort：探活带上档位 —— 服务端若不支持该档，探活阶段就报错
+            ...(effort !== '' ? { effort } : {}),
           },
           rid('models-validity'),
         );
@@ -412,6 +500,8 @@ function AddModelForm({ api, busy, onCancel, onSaved, onError }: AddModelFormPro
             apiKey: apiKey.trim(),
             ...(trimmedBaseUrl ? { baseUrl: trimmedBaseUrl } : {}),
             maxContext: finalMaxContext,
+            // §Effort：未选 → 不传（缺省 = 不注入 output_config，与既有行为一致）
+            ...(effort !== '' ? { effort } : {}),
           },
           rid('models-add'),
         );
@@ -436,6 +526,7 @@ function AddModelForm({ api, busy, onCancel, onSaved, onError }: AddModelFormPro
       apiKey,
       baseUrl,
       finalMaxContext,
+      effort,
       onSaved,
       onError,
       triggerShake,
@@ -646,6 +737,54 @@ function AddModelForm({ api, busy, onCancel, onSaved, onError }: AddModelFormPro
             disabled={isBusy}
           />
         </label>
+      </fieldset>
+
+      {/* 字段：思考深度 effort（§Effort）
+          留空 = 未设置 → 请求体不带 output_config（服务端按 max 档处理，与既有行为一致）。
+          刻意不提供「关闭思考」—— 服务端对 effort:'none' / thinking:disabled 一律返 400。 */}
+      <fieldset
+        className="models-add-form-ctx"
+        data-focused={focusedField === 'effort' ? 'true' : 'false'}
+        onFocus={() => setFocusedField('effort')}
+        onBlur={() => setFocusedField(null)}
+      >
+        <legend>
+          <em className="models-add-form-label-mark">思</em>
+          思考深度
+          <span className="models-add-form-ctx-preview">
+            effort: <b>{effort === '' ? '默认' : effort}</b>
+          </span>
+        </legend>
+        <div className="models-add-form-ctx-presets" data-testid="zh-models-effort-presets">
+          <button
+            type="button"
+            className="models-add-form-ctx-chip"
+            data-testid="zh-models-effort-default"
+            data-active={effort === ''}
+            onClick={() => setEffort('')}
+            disabled={isBusy}
+          >
+            <span className="models-add-form-ctx-chip-label">默认</span>
+          </button>
+          {EFFORT_PRESETS.map((p, idx) => (
+            <button
+              key={p.value}
+              type="button"
+              className="models-add-form-ctx-chip"
+              data-testid={`zh-models-effort-${p.value}`}
+              data-active={effort === p.value}
+              title={p.hint}
+              style={{ animationDelay: `${(idx + 1) * 30}ms` }}
+              onClick={() => setEffort(p.value)}
+              disabled={isBusy}
+            >
+              <span className="models-add-form-ctx-chip-label">{p.label}</span>
+            </button>
+          ))}
+        </div>
+        <p className="models-add-form-effort-note">
+          档位越高思考越充分；留空则不发送 output_config，由服务端按默认档（max）处理。
+        </p>
       </fieldset>
 
       {/* 错误条：朱砂底 + 描边 + 自带入场 */}

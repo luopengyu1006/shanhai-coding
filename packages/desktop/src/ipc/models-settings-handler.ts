@@ -80,6 +80,8 @@ function catalogToView(e: ModelCatalogEntry): ModelCardView {
     apiKey: e.apiKey,
     baseUrl: e.baseUrl ?? null,
     maxContext: asTokenCount(e.maxContext),
+    // §Effort：未设置 → null（UI 显示「默认」，请求体不带 output_config）
+    effort: e.effort ?? null,
     createdAt: asIsoTimestamp(e.createdAt),
     updatedAt: asIsoTimestamp(e.updatedAt),
   };
@@ -96,6 +98,9 @@ function toProviderConfig(card: ModelCatalogEntry): ProviderConfig {
     kind: card.modelType === 'openai' ? 'openai_compatible' : 'openai_compatible',
     baseUrl,
     apiKey: card.apiKey,
+    // §Effort：仅当模型卡显式设了档位才带 —— 未设置时请求体不带 output_config，
+    //   与本项目既有行为逐字节一致。
+    ...(card.effort !== undefined ? { effort: card.effort } : {}),
     enabled: true,
     createdAt: now,
     updatedAt: now,
@@ -179,6 +184,8 @@ export function attachModelsSettingsIpc(deps: ModelsSettingsHandlerDeps): {
         apiKey: params.apiKey,
         maxContext: params.maxContext as unknown as number,
         ...(params.baseUrl ? { baseUrl: params.baseUrl } : {}),
+        // §Effort：仅落合法档位；缺省 / null = 不设置
+        ...(params.effort ? { effort: params.effort } : {}),
       });
       for (let i = 0; i < 8 && cfg.models.some((m) => m.id === entry.id); i++) {
         entry = buildModelEntry({
@@ -188,6 +195,7 @@ export function attachModelsSettingsIpc(deps: ModelsSettingsHandlerDeps): {
           apiKey: params.apiKey,
           maxContext: params.maxContext as unknown as number,
           ...(params.baseUrl ? { baseUrl: params.baseUrl } : {}),
+          ...(params.effort ? { effort: params.effort } : {}),
         });
       }
       if (cfg.models.some((m) => m.id === entry.id)) {
@@ -208,8 +216,9 @@ export function attachModelsSettingsIpc(deps: ModelsSettingsHandlerDeps): {
       // merge patch → 新 entry；保留 createdAt 不变
       //   baseUrl 特殊处理：null = 清空，string = 覆盖；exactOptionalPropertyTypes
       //   不允许 baseUrl: undefined 显式赋，只能省略键。
+      //   effort 同型：null = 清空（回到「不注入 output_config」），string = 覆盖。
       const now = new Date().toISOString();
-      const { baseUrl: _omit, ...rest } = existing;
+      const { baseUrl: _omit, effort: existingEffort, ...rest } = existing;
       const updated: ModelCatalogEntry = {
         ...rest,
         ...(params.displayName !== undefined ? { displayName: params.displayName } : {}),
@@ -227,6 +236,17 @@ export function attachModelsSettingsIpc(deps: ModelsSettingsHandlerDeps): {
         } else {
           updated.baseUrl = params.baseUrl;
         }
+      }
+      if (params.effort !== undefined) {
+        if (params.effort === null) {
+          // 清空：键省略（请求体不带 output_config）
+        } else {
+          updated.effort = params.effort;
+        }
+      } else if (existingEffort !== undefined) {
+        // §Effort：patch 未带 effort → 保留原值（普通 patch 语义）。
+        //   注意：rest 里已把 effort 解构掉了，这里显式补回。
+        updated.effort = existingEffort;
       }
       const next = upsertModelInCatalog(cfg, updated);
       writeCatalog(deps.dataDir, next);
@@ -281,6 +301,9 @@ export function attachModelsSettingsIpc(deps: ModelsSettingsHandlerDeps): {
         kind: 'openai_compatible',
         baseUrl,
         apiKey: params.apiKey,
+        // §Effort：探活时带上档位 —— 让探活请求体与真实请求体形状一致
+        //   （服务端若不支持该档位，探活阶段就能报错，而不是等真发消息时才 400）。
+        ...(params.effort ? { effort: params.effort } : {}),
         enabled: true,
         createdAt: now,
         updatedAt: now,

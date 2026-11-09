@@ -7,6 +7,33 @@ import type { IsoTimestamp, SessionId, TokenCount } from './ids.ts';
 /** 渲染层可见的模型类型：v1 仅 openai；v2 扩 anthropic / gemini / ollama */
 export type ModelType = 'openai' | 'anthropic' | 'gemini' | 'ollama';
 
+/**
+ * §Effort：模型思考深度档位。
+ *
+ *   协议来源（MiniMax / OpenAI 兼容）：请求体顶层 `output_config: { effort }`，
+ *   档位越高思考越充分；**省略时服务端按 max 档位处理**（与本项目「留空 = 不注入」
+ *   的默认行为一致 —— 不注入 output_config，服务端用自身默认档）。
+ *
+ *   注意：`none` **不是**合法档位 —— 服务端对 `effort: "none"` 与
+ *   `thinking: { type: "disabled" }` 一律返回 400（深度思考不支持关闭）。
+ *   因此本类型刻意不含 'none'，UI 也不提供「关闭思考」选项。
+ */
+export type ModelEffort = 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+
+/** 所有合法 effort 档位（UI 芯片 + 落盘校验共用同一份来源）。 */
+export const MODEL_EFFORT_VALUES: readonly ModelEffort[] = [
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+];
+
+/** 类型守卫：不可信输入（IPC params / models.json）→ 合法档位判定。 */
+export function isModelEffort(value: unknown): value is ModelEffort {
+  return typeof value === 'string' && (MODEL_EFFORT_VALUES as readonly string[]).includes(value);
+}
+
 /** 单条模型卡（与 plugins/models-config.ts ModelCatalogEntry 字段一一对应；renderer 端不 brand） */
 export interface ModelCardView {
   id: string;
@@ -19,6 +46,11 @@ export interface ModelCardView {
   baseUrl: string | null;
   /** 与右栏顶部 contextWindowTokens 关联 —— UI 直接拿此值显示。 */
   maxContext: TokenCount;
+  /**
+   * §Effort：思考深度档位；null = 未设置（请求体不带 output_config，
+   * 服务端按自身默认档处理 —— 与本项目既有行为完全一致）。
+   */
+  effort: ModelEffort | null;
   createdAt: IsoTimestamp;
   updatedAt: IsoTimestamp;
 }
@@ -38,6 +70,8 @@ export interface ModelsAddParams {
   apiKey: string;
   baseUrl?: string | null;
   maxContext: TokenCount;
+  /** §Effort：思考深度档位；缺省 / null = 不设置（不注入 output_config）。 */
+  effort?: ModelEffort | null;
 }
 
 /** shanhai.models.add result：完整模型卡（含自动分配的 id） */
@@ -54,6 +88,8 @@ export interface ModelsUpdateParams {
   apiKey?: string;
   baseUrl?: string | null;
   maxContext?: TokenCount;
+  /** §Effort：思考深度档位；null = 清空（回到「不注入 output_config」）。 */
+  effort?: ModelEffort | null;
 }
 
 /** shanhai.models.update result */
@@ -129,6 +165,8 @@ export interface ModelsTestValidityParams {
   baseUrl?: string | null;
   model: string;
   modelType?: ModelType;
+  /** §Effort：思考深度档位；探活时带上，让探活请求与真实请求体形状一致。 */
+  effort?: ModelEffort | null;
   /** 测试 prompt（缺省 'hi'）；用户填写的多 token 文本也用于 stress test。 */
   prompt?: string;
   /** 超时毫秒（缺省 8000）；超时 → ok=false / errorMessage='timeout'。 */

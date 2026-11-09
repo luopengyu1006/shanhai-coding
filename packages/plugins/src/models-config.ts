@@ -14,6 +14,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { isModelEffort, type ModelEffort } from '@shanhai/contracts';
 
 export const MODELS_CONFIG_VERSION = 1 as const;
 
@@ -32,6 +33,11 @@ export interface ModelCatalogEntry {
   baseUrl?: string;
   /** 模型上下文窗口 token 上限 —— 与右栏顶部 contextWindowTokens 直接关联。 */
   maxContext: number;
+  /**
+   * §Effort：思考深度档位（请求体 `output_config: { effort }`）。
+   *   缺省 / undefined = 不设置 —— 请求体不带 output_config，行为与既有链路完全一致。
+   */
+  effort?: ModelEffort;
   createdAt: string;
   updatedAt: string;
 }
@@ -189,6 +195,8 @@ export interface BuildModelInput {
   apiKey: string;
   baseUrl?: string;
   maxContext: number;
+  /** §Effort：思考深度档位；缺省 = 不设置。 */
+  effort?: ModelEffort;
 }
 
 /** 由 caller 给的字段 + 缺省值生成一条 catalog 条目（自动补 id / createdAt / updatedAt）。 */
@@ -211,6 +219,10 @@ export function buildModelEntry(
   };
   if (input.baseUrl !== undefined && input.baseUrl.length > 0) {
     out.baseUrl = input.baseUrl;
+  }
+  // §Effort：只写合法档位（非法值视为未设置）—— 避免把 'none' 等非法值写到盘上。
+  if (input.effort !== undefined && isModelEffort(input.effort)) {
+    out.effort = input.effort;
   }
   return out;
 }
@@ -275,6 +287,11 @@ function normalizeModelEntry(raw: unknown): ModelCatalogEntry | null {
   };
   if (typeof o.baseUrl === 'string' && o.baseUrl.length > 0) {
     out.baseUrl = o.baseUrl;
+  }
+  // §Effort：不可信 JSON → 只保留合法档位；非法 / 缺失一律视为「未设置」。
+  //   （含 'none' —— 服务端对 effort:'none' 返 400，不该透传到请求体。）
+  if (isModelEffort(o.effort)) {
+    out.effort = o.effort;
   }
   return out;
 }

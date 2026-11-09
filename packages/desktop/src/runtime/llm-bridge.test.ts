@@ -12,7 +12,10 @@
  *
  * 不测成本计算精度 —— echo 是 dev fallback，$0.001/1k 是占位值。
  */
+
 import { mkdtempSync } from 'node:fs';
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { asRunId, asSessionId, type LlmRequest } from '@shanhai/contracts';
@@ -216,5 +219,89 @@ describe('echo provider — 末尾消息提取（P0-4a 回归）', () => {
     expect(text).toContain('帮我看看 greeting 函数');
     expect(text).not.toContain('# 会话状态');
     expect(text).not.toContain('Stage: explore');
+  });
+});
+
+// ─── §Effort：models.json → provider → HTTP 请求体（端到端） ──────────
+//   这是整条链路的最后一环断言：
+//     模型卡（models.json）的 effort 档位 → ProviderConfig.effort
+//     → OpenAI 兼容请求体的 output_config: { effort }。
+//   未设置档位时，请求体**不带** output_config（与既有行为逐字节一致）。
+describe('selectDesktopProvider — effort 进 HTTP 请求体 (§Effort)', () => {
+  async function startServer(recorded: unknown[]): Promise<{ server: Server; baseUrl: string }> {
+    const server = createServer(async (req: IncomingMessage, res: ServerResponse) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (c: Buffer) => chunks.push(c));
+      await new Promise<void>((resolve) => req.on('end', () => resolve()));
+      recorded.push(JSON.parse(Buffer.concat(chunks).toString('utf-8')));
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.end(
+        `data: {"id":"x","object":"chat.completion.chunk","created":0,"model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":"hi"},"finish_reason":null}]}\n\n` +
+          `data: {"id":"x","object":"chat.completion.chunk","created":0,"model":"m","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n` +
+          `data: [DONE]\n\n`,
+      );
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    const port = (server.address() as AddressInfo).port;
+    return { server, baseUrl: `http://127.0.0.1:${port}` };
+  }
+
+  function makeCatalogDir(baseUrl: string, effort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max') {
+    const dir = mkdtempSync(join(tmpdir(), 'sh-effort-bridge-'));
+    const now = '2026-10-21T00:00:00.000Z';
+    saveModelsConfigAt(dir, {
+      version: 1 as never,
+      activeModelId: 'm-effort',
+      models: [
+        {
+          id: 'm-effort',
+          displayName: 'Effort',
+          modelType: 'openai',
+          model: 'MiniMax-M3.1-Flash',
+          apiKey: 'k',
+          baseUrl,
+          maxContext: 128000,
+          ...(effort !== undefined ? { effort } : {}),
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+    });
+    return dir;
+  }
+
+  it('模型卡设了 effort → HTTP 请求体带 output_config.effort', async () => {
+    const recorded: unknown[] = [];
+    const { server, baseUrl } = await startServer(recorded);
+    try {
+      const dataDir = makeCatalogDir(baseUrl, 'high');
+      const { provider } = selectDesktopProvider({ dataDir });
+      for await (const _ of provider.chatStream(makeReq([{ role: 'user', content: 'hi' }]))) {
+        void _;
+      }
+      expect(recorded).toHaveLength(1);
+      const body = recorded[0] as { output_config?: { effort: string } };
+      expect(body.output_config).toEqual({ effort: 'high' });
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('模型卡未设 effort → HTTP 请求体不带 output_config（默认行为不变）', async () => {
+    const recorded: unknown[] = [];
+    const { server, baseUrl } = await startServer(recorded);
+    try {
+      const dataDir = makeCatalogDir(baseUrl);
+      const { provider } = selectDesktopProvider({ dataDir });
+      for await (const _ of provider.chatStream(makeReq([{ role: 'user', content: 'hi' }]))) {
+        void _;
+      }
+      expect(recorded).toHaveLength(1);
+      const body = recorded[0] as Record<string, unknown>;
+      expect(body['output_config']).toBeUndefined();
+      expect(Object.keys(body)).not.toContain('output_config');
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 });
