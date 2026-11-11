@@ -448,6 +448,12 @@ describe('ToolPipeline', () => {
     });
     expect(r.status).toBe('denied');
     expect(r.error?.code).toBe('E_PERMISSION_TIMEOUT');
+    // §permission-timeout-loop：超时不是明确拒绝 —— 必须给模型可执行的下一步，
+    //   且不能再把 suggestedTool 指回 ask_user（否则模型把同一问题再问一遍，
+    //   用户看不到权限弹窗只看到 ask_user，形成自激循环）。
+    expect(r.error?.retryable).toBe(true);
+    expect(r.error?.suggestedTool).toBe('run_command');
+    expect(r.error?.humanHint).toContain('Re-run the same tool once');
   });
 
   it('never remembers critical requiresReview decisions', async () => {

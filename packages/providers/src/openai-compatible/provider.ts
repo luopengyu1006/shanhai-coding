@@ -310,6 +310,10 @@ async function undiciFetch(url: string, init: RequestInit | undefined): Promise<
     method: method as 'GET' | 'POST' | 'PUT' | 'DELETE' | 'PATCH' | 'HEAD' | 'OPTIONS',
     headers: normalizeHeaders(init?.headers),
     ...(init?.body != null ? { body: init.body as string } : {}),
+    // §abort-fix：必须把 signal 透传给 undici.request —— 旧实现只取 method/headers/body，
+    //   把 init.signal 丢掉，导致「用户点停止 / run 看门狗超时」都无法真正断开上游 SSE 连接，
+    //   run 会永远停在 llm_stream，会话输入队列随之永久排队。
+    ...(init?.signal ? { signal: init.signal as AbortSignal } : {}),
   });
   return new Response(res.body, {
     status: res.statusCode,

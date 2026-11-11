@@ -293,6 +293,19 @@ export class ToolPipeline {
               'permission request timed out (denied by default)',
               start,
               'denied',
+              // §permission-timeout-loop：超时不是用户明确拒绝，但过去这里只给
+              //   一行 message，模型读不到「下一步做什么」，于是习惯性转 ask_user
+              //   把同一个问题再问一遍 → 用户看不到权限弹窗、只看到 ask_user，
+              //   形成自激循环。这里显式带上可执行的下一步，并把 suggestedTool
+              //   指回 run_command（而不是 ask_user）。
+              {
+                toolErrorCode: 'timeout',
+                message: 'permission request timed out (denied by default)',
+                retryable: true,
+                nextAction:
+                  'The permission prompt timed out (nobody answered — this is NOT an explicit denial). Re-run the same tool once so a fresh prompt appears; if it still times out, use a read-only alternative. Do not re-ask the same question via ask_user',
+                suggestedTool: 'run_command',
+              },
             )
           : this.fail(input, 'E_PERMISSION_DENIED', 'denied by user', start, 'denied');
       }

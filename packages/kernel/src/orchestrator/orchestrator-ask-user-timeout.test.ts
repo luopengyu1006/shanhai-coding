@@ -293,4 +293,72 @@ describe('Orchestrator §Bug5 §timeout-cleanup handleAskUserTimeout', () => {
       .map((e) => (e as { status?: string }).status);
     expect(persistedInterrupted).toContain('interrupted');
   });
+
+  // §cancel-state-reset：点「取消」ask_user 后必须复位 orchestrator 状态。
+  //   修前 cancelHuman 只清 bridge / resume row / pendingHumanInputs，states 仍停在
+  //   'awaiting_user' → ipc-router 的 session.send 把新消息当「还在等答案」入队且
+  //   不 drain、queue retry ticker 也跳过 → 用户表现为「取消后再输入没有任何响应」。
+  it('cancelHuman：复位 states 到 await_input、emit interrupted、清 pendingHumanInputs', async () => {
+    orchestrator = buildOrchestrator();
+    const runId = asRunId('r-cancel');
+    const requestId = asHumanInputRequestId('h-cancel');
+    const internal = orchestrator as unknown as {
+      states: Map<typeof sessionId, string>;
+      pendingHumanInputs: Map<typeof runId, unknown>;
+    };
+    internal.states.set(sessionId, 'awaiting_user');
+    internal.pendingHumanInputs.set(runId, {
+      requestId,
+      toolCallId: 'tc-cancel' as never,
+      llmToolCallId: 'call_cancel',
+      sessionId,
+      runId,
+      messageLogRef: [],
+      questions: [],
+    });
+
+    const events: AgentEvent[] = [];
+    orchestrator.subscribe(sessionId, (ev) => events.push(ev));
+
+    const ret = await orchestrator.cancelHuman({ requestId, reason: 'user_cancelled' });
+    expect(ret.ok).toBe(true);
+
+    // 1) 状态复位 —— 这是修复的核心不变量
+    expect(internal.states.get(sessionId)).toBe('await_input');
+    // 2) 挂起表已清
+    expect(internal.pendingHumanInputs.has(runId)).toBe(false);
+    // 3) emit run.completed status='interrupted'，让 renderer 的 busy / pendingQuestion 复位
+    const completed = events.find((e) => e.kind === 'run.completed') as
+      | Extract<AgentEvent, { kind: 'run.completed' }>
+      | undefined;
+    expect(completed?.status).toBe('interrupted');
+    expect(completed?.runId).toBe(runId);
+
+    // 4) 落库（appendEvent 是 fire-and-forget，等一个 tick）
+    await new Promise((r) => setTimeout(r, 20));
+    const persisted = new EventStore(db)
+      .read(sessionId)
+      .filter((e) => e.type === 'run.completed')
+      .map((e) => (e as { status?: string }).status);
+    expect(persisted).toContain('interrupted');
+  });
+
+  // 取消一个不存在的 requestId：保持既有契约（ok 但无状态副作用），
+  //   不能把别的会话状态误复位。
+  it('cancelHuman：未知 requestId 不误改会话状态', async () => {
+    orchestrator = buildOrchestrator();
+    const internal = orchestrator as unknown as {
+      states: Map<typeof sessionId, string>;
+      pendingHumanInputs: Map<unknown, unknown>;
+    };
+    internal.states.set(sessionId, 'awaiting_user');
+
+    const ret = await orchestrator.cancelHuman({
+      requestId: asHumanInputRequestId('h-unknown'),
+      reason: 'user_cancelled',
+    });
+    expect(ret.ok).toBe(true);
+    expect(internal.states.get(sessionId)).toBe('awaiting_user');
+    expect(internal.pendingHumanInputs.size).toBe(0);
+  });
 });
