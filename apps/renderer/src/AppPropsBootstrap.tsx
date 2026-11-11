@@ -43,9 +43,11 @@ import type { PermissionMode, PermissionScope } from './app/permission-rules.tsx
 import type { SkillsOriginFilter } from './app/skills-catalog.tsx';
 import { useShanhaiActions } from './hooks/useShanhaiActions.ts';
 import type { ShanhaiApi } from './ipc/bridge.ts';
+import { decideRightPaneLive, RIGHT_PANE_DASHBOARD_INTERVAL_MS } from './lib/right-pane-live.ts';
 import { App, type AppProps } from './main.tsx';
 import { createPermissionActions } from './store/permission-actions.ts';
 import { createPermissionModeActions } from './store/permission-mode-actions.ts';
+import { selectRunningSessionIds } from './store/session-store.ts';
 import { projectPendingPermission } from './store/store-to-props.ts';
 import { computeSyntheticBudget, syntheticBudgetRunIdFallback } from './store/synthetic-budget.ts';
 import {
@@ -831,15 +833,63 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
 
   // §remote-sync-list — 会话列表轮询：飞书远程桥 / CLI / 定时任务在主进程（或别的进程）
   //   新建会话时没有事件推到 renderer，之前必须重启窗口才看得到。
-  //   3s 回查一次（页面不可见时跳过），有变化才写 store，不改变当前激活会话。
+  // §sidebar-order — 自适应频率：只有「确实会有变化」时才 3s 回查（有 run 在跑 /
+  //   待答 / 排队消息），完全空闲时降到 20s。固定 3s 全量拉取会让运行中的会话
+  //   （updated_at 被每个 delta 刷新）每 3s 重排一次，列表看起来很跳。
+  //   页面不可见时跳过本轮，但仍继续调度。
+  useEffect(() => {
+    if (!store || !api) return undefined;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const tick = (): void => {
+      if (cancelled) return;
+      const st = store.getState();
+      const busy =
+        Object.values(st.runsBySession).some((runs) => runs.some((r) => r.status === 'running')) ||
+        Object.keys(st.pendingQuestionsBySession ?? {}).length > 0 ||
+        Object.values(st.pendingInputsBySession ?? {}).some((items) => items.length > 0);
+      if (typeof document === 'undefined' || document.visibilityState !== 'hidden') {
+        void actions.refreshSessionList().catch(() => undefined);
+      }
+      timer = setTimeout(tick, busy ? 3_000 : 20_000);
+    };
+    timer = setTimeout(tick, 3_000);
+    return () => {
+      cancelled = true;
+      if (timer !== null) clearTimeout(timer);
+    };
+  }, [store, api, actions.refreshSessionList]);
+
+  // §stale-run-heal — 「永远执行中」自愈：若 renderer 认为当前会话还有 run 在跑，
+  //   但连续 60s 没有任何新事件（lastSeq 不变），就从磁盘增量回放一次事件。
+  //   · 真在跑的慢 run：没有新事件 → 一次 no-op IPC，不影响
+  //   · run.completed 丢过（订阅晚于事件 / handler 抛错 / IPC 丢包）：补到即复位 busy
+  //   修前只能靠「回退」（history/reset 清空 runsBySession）才能恢复输入。
+  const staleRunHealRef = useRef<{ sid: string; seq: number; since: number } | null>(null);
   useEffect(() => {
     if (!store || !api) return undefined;
     const timer = window.setInterval(() => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
-      void actions.refreshSessionList().catch(() => undefined);
-    }, 3_000);
+      const st = store.getState();
+      const sid = st.activeSessionId;
+      if (!sid) return;
+      const running = (st.runsBySession[sid] ?? []).some((r) => r.status === 'running');
+      if (!running) {
+        staleRunHealRef.current = null;
+        return;
+      }
+      const seq = st.lastSeqBySession[sid] ?? 0;
+      const prev = staleRunHealRef.current;
+      if (!prev || prev.sid !== sid || prev.seq !== seq) {
+        staleRunHealRef.current = { sid, seq, since: Date.now() };
+        return;
+      }
+      if (Date.now() - prev.since < 60_000) return;
+      staleRunHealRef.current = null;
+      void actions.catchUpSession(sid).catch(() => undefined);
+    }, 20_000);
     return () => window.clearInterval(timer);
-  }, [store, api, actions.refreshSessionList]);
+  }, [store, api, actions.catchUpSession]);
 
   // §Dashboard-cost-fix — 仪表盘 v2 数据拉取（4 条 IPC channel 并发）
   //
@@ -1086,6 +1136,71 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
     loadSessionDashboardRef.current = loadSessionDashboard;
   }, [loadSessionDashboard]);
 
+  // ───────────────────────────────────────────────────────────────────
+  // §C-rightpane-live — 右栏在 run 进行中实时刷新
+  //
+  //   问题：右栏两块数据的刷新入口只有「切会话」与「run.completed」——
+  //     · Dashboard  → sessionDashboardStore（切会话 / run 结束后 hydrate）
+  //     · 回退点列表 → checkpoints state（切会话 / run 结束后 1.2s 刷新）
+  //     于是一轮 run 跑完之前，右栏数值完全冻结在上一轮（token / 命中率 /
+  //     上下文占用 / 回退点都是旧的），用户感知为「右栏不刷新」。
+  //
+  //   事实：每轮 LLM 的 usage 其实**已经在写 SQLite**（orchestrator 的
+  //     recordUsageChunk），只是运行期没人去读。
+  //
+  //   方案：run 进行中按节拍拉 SQLite 真值：
+  //     · Dashboard  : 每 2s 一次（force hydrate，覆盖 run.completed 的增量 update）
+  //     · 回退点列表 : 每 4s 一次（本轮 beginTurn 已建行，partial→ready 在 finalize 变）
+  //   空闲时自动停止拉取（回到 0 IPC），不打扰。
+  // ───────────────────────────────────────────────────────────────────
+  const rightPaneLiveRef = useRef<{ sid: string; lastCheckpointAt: number } | null>(null);
+  useEffect(() => {
+    if (!store || !api) return undefined;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const tick = async (): Promise<void> => {
+      if (cancelled) return;
+      try {
+        const st = store.getState();
+        const sid = st.activeSessionId;
+        const running = sid
+          ? (st.runsBySession[sid] ?? []).some((r) => r.status === 'running')
+          : false;
+        const prev = rightPaneLiveRef.current;
+        const decision = decideRightPaneLive({
+          activeSessionId: sid ?? null,
+          hasRunningRun: running,
+          lastCheckpointAt: prev && prev.sid === sid ? prev.lastCheckpointAt : null,
+          now: Date.now(),
+        });
+        if (decision.refreshDashboard && sid) {
+          // Dashboard：拉 SQLite 真值（usage_record 每轮 LLM 都会写）
+          await loadSessionDashboardRef.current?.(sid, { force: true });
+        }
+        if (decision.refreshCheckpoints && sid) {
+          // 回退点：本轮 beginTurn 行已存在；状态变更频率低 → 4s 一次足够
+          rightPaneLiveRef.current = { sid, lastCheckpointAt: Date.now() };
+          const list = await actions.refreshCheckpoints(sid);
+          if (!cancelled && store.getState().activeSessionId === sid) {
+            setCheckpoints(list);
+          }
+        }
+        if (!running) {
+          rightPaneLiveRef.current = null;
+        }
+      } catch {
+        // §0.1 硬规则 10：右栏刷新失败不打断对话，静默重试下一拍
+      }
+      if (cancelled) return;
+      timer = setTimeout(() => void tick(), RIGHT_PANE_DASHBOARD_INTERVAL_MS);
+    };
+    timer = setTimeout(() => void tick(), RIGHT_PANE_DASHBOARD_INTERVAL_MS);
+    return () => {
+      cancelled = true;
+      if (timer !== null) clearTimeout(timer);
+    };
+  }, [store, api, actions.refreshCheckpoints]);
+
   const state = useSyncExternalStore(
     (cb) => store?.subscribe(cb) ?? (() => undefined),
     () => (store ? store.getState() : null),
@@ -1310,6 +1425,9 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
       // v1.83 §B：把 store.runsBySession 投影进 AppProps.runsBySession，让中栏渲染
       //   InterleavedConversation 看到真实 run 记录（之前漏了 → runsBySession 始终空）
       ...(state.runsBySession ? { runsBySession: state.runsBySession } : {}),
+      // §multi-session P5：侧栏运行徽标 / 呼吸竖条依赖 runningSessionIds。
+      //   本对象是手工投影，漏掉它 → SessionList 永远拿不到 data-running。
+      runningSessionIds: selectRunningSessionIds(state),
       // §human-input §Bug2 §Bug3：把 reducer 已投影的 pendingQuestion 直传给 AppProps。
       //   - reducer 已保证「仅 activeSessionId 匹配时进 projected 字段」
       //   - PendingQuestion.sessionId 字段是真值（来自 question.asked 时所在 session）

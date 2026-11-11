@@ -1370,6 +1370,23 @@ function useMemoRef<T>(value: T): { current: T } {
 
 type SessionStoreLike = ReturnType<typeof useSessionStoreHandle>;
 
+/**
+ * §sidebar-order — 侧栏排序的稳定比较器：updatedAt DESC，id ASC 兜底。
+ *
+ *   后端 `ORDER BY updated_at DESC` 没有第二排序键：同一毫秒创建（远程同步 /
+ *   批量恢复）的会话在多次查询间相对顺序不保证稳定，轮询时会来回互换。
+ *   这里在 renderer 再排一次，用 id 做确定性兜底，彻底消除同位抖动。
+ */
+function compareSessionItems(a: SessionListItem, b: SessionListItem): number {
+  const ta = Date.parse(a.updatedAt);
+  const tb = Date.parse(b.updatedAt);
+  const aValid = Number.isFinite(ta);
+  const bValid = Number.isFinite(tb);
+  if (aValid && bValid && ta !== tb) return tb - ta;
+  if (aValid !== bValid) return aValid ? -1 : 1;
+  return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+}
+
 /** §P2-C2 — 拉后端 history.list → SessionListItem[] */
 async function fetchSessionItems(api: ShanhaiApi): Promise<SessionListItem[]> {
   const res = await api.invoke(
@@ -1381,14 +1398,16 @@ async function fetchSessionItems(api: ShanhaiApi): Promise<SessionListItem[]> {
   const r = res.result as {
     sessions: Array<{ id: string; title: string; updatedAt: string; workspaceRoot?: string }>;
   };
-  return r.sessions.map((s) => ({
-    id: s.id as SessionId,
-    title: s.title,
-    updatedAt: s.updatedAt as IsoTimestamp,
-    ...(typeof s.workspaceRoot === 'string' && s.workspaceRoot.length > 0
-      ? { workspaceRoot: s.workspaceRoot }
-      : {}),
-  }));
+  return r.sessions
+    .map((s) => ({
+      id: s.id as SessionId,
+      title: s.title,
+      updatedAt: s.updatedAt as IsoTimestamp,
+      ...(typeof s.workspaceRoot === 'string' && s.workspaceRoot.length > 0
+        ? { workspaceRoot: s.workspaceRoot }
+        : {}),
+    }))
+    .sort(compareSessionItems);
 }
 
 /**

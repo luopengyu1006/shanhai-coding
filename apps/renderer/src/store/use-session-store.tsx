@@ -59,12 +59,20 @@ export function StoreProvider({ api, children }: StoreProviderProps): ReactNode 
       //   session reducer 只处理 AgentEvent 子集，其它 kind 在 reducer 的 switch 里静默 no-op。
       //   因此 cast 是安全的 —— 非 AgentEvent kind 不进 reducer 业务路径。
       // docs/PLAN-multi-session-parallel P8：透传 EventStore.seq 让 reducer 守卫去重
-      dispatch({
-        type: 'event',
-        sessionId: env.sessionId,
-        event: env.event as AgentEvent,
-        ...(typeof env.seq === 'number' ? { seq: env.seq } : {}),
-      });
+      // §event-isolation：单条事件处理异常不能拖垮整条事件流 —— 否则一次脏事件
+      //   （模型不稳定时的畸形 payload）就让该会话再也收不到后续事件，
+      //   run 永远停在 running（表现为「卡死，只能回退」）。这里隔离并记录。
+      try {
+        dispatch({
+          type: 'event',
+          sessionId: env.sessionId,
+          event: env.event as AgentEvent,
+          ...(typeof env.seq === 'number' ? { seq: env.seq } : {}),
+        });
+      } catch (e) {
+        // eslint-disable-next-line no-console
+        console.error('[shanhai:store] 事件处理失败（已隔离，后续事件继续）', env.event?.kind, e);
+      }
     });
     return () => off();
   }, [api]);

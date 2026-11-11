@@ -519,11 +519,14 @@ export function sessionReducer(state: SessionState, action: SessionAction): Sess
       };
     case 'addSession': {
       // §C+.6：按 id 去重（同 sid 重复 addSession 仅更新时间戳）
+      // §sidebar-order：新会话插到**头部**。后端 list 按 updated_at DESC 排序，
+      //   新会话必然在最前；此前 append 到尾部，会让它先出现在底部、下一次
+      //   3s 轮询再跳到顶部（用户感知为「顺序一直变」）。
       const idx = state.sessions.findIndex((s) => s.id === action.item.id);
       const next =
         idx >= 0
           ? state.sessions.map((s, i) => (i === idx ? action.item : s))
-          : [...state.sessions, action.item];
+          : [action.item, ...state.sessions];
       return { ...state, sessions: next, lastAction: 'addSession' };
     }
     case 'removeSession': {

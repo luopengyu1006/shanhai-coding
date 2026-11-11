@@ -286,7 +286,7 @@ describe('sessionReducer — sessions 列表（C+.6）', () => {
     expect(store.getState().sessions).toEqual([]);
   });
 
-  it('addSession 把新条目 append 到末尾', () => {
+  it('addSession 把新条目插到头部（与后端 updated_at DESC 一致）', () => {
     const store = createSessionStore();
     store.dispatch({
       type: 'addSession',
@@ -298,8 +298,9 @@ describe('sessionReducer — sessions 列表（C+.6）', () => {
     });
     const list = store.getState().sessions;
     expect(list).toHaveLength(2);
-    expect(list[0]?.id).toBe(SID_A);
-    expect(list[1]?.id).toBe(SID_B);
+    // 后加入的会话更新，应排最前 —— 避免「先出现在底部、轮询后跳到顶部」的抖动
+    expect(list[0]?.id).toBe(SID_B);
+    expect(list[1]?.id).toBe(SID_A);
     expect(store.getState().lastAction).toBe('addSession');
   });
 

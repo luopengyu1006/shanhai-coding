@@ -147,6 +147,32 @@
   font-style: normal;
 }
 
+/* §running-bar-glow — 运行态指示：最左侧 2px 竖杠呼吸式忽明忽暗（朱砂）。
+   放在 [data-active] 规则之后，保证「运行中且被选中」的条目也闪烁；
+   与 meta 行小红点互补：竖杠负责远处扫视时快速定位哪条在跑。 */
+.session-list li[data-running="true"]::before {
+  background: var(--zh-vermilion);
+  animation: zh-running-bar-breathe 1.6s ease-in-out infinite;
+}
+@keyframes zh-running-bar-breathe {
+  0%,
+  100% {
+    opacity: 0.25;
+    box-shadow: 0 0 0 transparent;
+  }
+  50% {
+    opacity: 1;
+    box-shadow: 0 0 8px var(--zh-vermilion-glow);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .session-list li[data-running="true"]::before {
+    animation: none;
+    opacity: 1;
+    box-shadow: 0 0 8px var(--zh-vermilion-glow);
+  }
+}
+
 /* §P2-D — 单条删除（垃圾桶图标，hover 卡片时显示） */
 .session-list .session-item-delete {
   position: absolute;
