@@ -171,6 +171,13 @@ export class TurnCheckpointRepository extends Repository {
     return row ? rowToCheckpoint(row) : null;
   }
 
+  /** 仍存在回退点行的项目 key（用于清理无主的影子仓库目录与 gc） */
+  listProjectKeys(): string[] {
+    return this.all<{ project_key: string }>(
+      `SELECT DISTINCT project_key FROM turn_checkpoint`,
+    ).map((row) => row.project_key);
+  }
+
   listBySession(
     sessionId: SessionId,
     opts: { limit?: number; includeInactive?: boolean } = {},

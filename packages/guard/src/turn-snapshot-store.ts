@@ -26,8 +26,10 @@
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
+  copyFileSync,
   existsSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   rmSync,
   statSync,
@@ -81,7 +83,18 @@ const DEFAULT_EXCLUDES: readonly string[] = [
   'target/',
   '.venv/',
   'venv/',
+  // Python 虚拟环境 / 依赖目录的各种命名形态（venv2、.venv-old、.agent-venv…）：
+  //   这些目录动辄 GB 级，纳入快照会让每次捕获都扫穿磁盘且对象库暴涨。
+  'venv*/',
+  '.venv*/',
+  '.agent-venv/',
+  'site-packages/',
   '__pycache__/',
+  '.tox/',
+  '.nox/',
+  '.mypy_cache/',
+  '.ruff_cache/',
+  '.pytest_cache/',
   '.next/',
   '.nuxt/',
   '.turbo/',
@@ -91,6 +104,9 @@ const DEFAULT_EXCLUDES: readonly string[] = [
   '.DS_Store',
   'Thumbs.db',
 ];
+
+/** 陈旧 index 锁的判定阈值：超过该时长仍未释放，视为崩溃残留 */
+const STALE_LOCK_MS = 10 * 60 * 1000;
 
 const DEFAULT_MAX_MERGE_BYTES = 2 * 1024 * 1024;
 
@@ -164,6 +180,12 @@ export class TurnSnapshotStore {
       checkpointId?: string;
       /** 索引隔离键：同一工作区的不同会话各用一份 index（避免互相污染归属） */
       indexKey: string;
+      /**
+       * 捕获完成后把 index 复制到另一个 key。
+       *   pre 捕获共用 'pre' 索引（跨会话复用 stat 缓存，省掉重复 hash），
+       *   再复制给会话自己的索引，供本轮 post 增量捕获使用。
+       */
+      copyIndexTo?: string;
     },
   ): Promise<TurnSnapshotCommit> {
     const repo = this.repoPath(workspaceRoot);
@@ -171,6 +193,7 @@ export class TurnSnapshotStore {
       await this.ensureRepo(repo);
       const parent = opts.parent === undefined ? await this.head(repo) : opts.parent;
       await this.add(workspaceRoot, repo, opts.paths ?? null, opts.indexKey);
+      if (opts.copyIndexTo) this.copyIndex(repo, opts.indexKey, opts.copyIndexTo);
       const tree = await this.writeTree(repo, opts.indexKey);
       const fileCount = await this.countTree(repo, tree);
       if (parent) {
@@ -477,6 +500,84 @@ export class TurnSnapshotStore {
     });
   }
 
+  /**
+   * 相对某个 commit 的工作区改动路径（含新增的未跟踪文件）。
+   *   供「不透明写入」的 post 捕获使用：只 add 真正变过的路径，
+   *   避免每轮都做一次全量 `git add -A`（大仓库会反复扫穿工作区）。
+   */
+  async changedPaths(workspaceRoot: string, commit: string, indexKey: string): Promise<string[]> {
+    const repo = this.repoPath(workspaceRoot);
+    return this.withLock(repo, async () => {
+      await this.ensureRepo(repo);
+      const out = new Set<string>();
+      // 1) 已跟踪文件：commit 树 vs 工作区（index 只提供 stat 缓存）
+      const diff = await this.runGit(
+        ['diff', '--name-only', '-z', '--no-renames', '--ignore-submodules=all', commit, '--'],
+        { gitDir: repo, workTree: workspaceRoot, indexKey },
+      );
+      if (diff.code === 0) {
+        for (const p of splitNulPaths(diff.stdout)) out.add(p);
+      } else {
+        this.logger(`[turn-snapshot] changedPaths diff failed: ${diff.stderr.trim()}`);
+      }
+      // 2) 新增文件（未跟踪）：git diff 不会列出它们
+      const untracked = await this.runGit(
+        ['ls-files', '--others', '--exclude-standard', '-z', '--', '.'],
+        { gitDir: repo, workTree: workspaceRoot, indexKey },
+      );
+      if (untracked.code === 0) {
+        for (const p of splitNulPaths(untracked.stdout)) out.add(p);
+      }
+      return [...out];
+    });
+  }
+
+  /**
+   * 清理影子仓库：pack 掉松散对象并删除不可达对象。
+   *   `gc.auto=0` 只关闭自动 gc（避免与捕获抢锁），显式 gc 仍然需要，
+   *   否则被删除的会话 ref 对应对象会永久占盘。
+   */
+  async gcProject(projectKey: string): Promise<void> {
+    const repo = join(this.storageDir, sanitizeKey(projectKey), 'repo.git');
+    if (!existsSync(repo)) return;
+    await this.withLock(repo, async () => {
+      const r = await this.runGit(['gc', '--prune=now', '--quiet'], { gitDir: repo });
+      if (r.code !== 0) {
+        this.logger(`[turn-snapshot] gc failed for ${projectKey}: ${r.stderr.trim()}`);
+      }
+    });
+  }
+
+  /**
+   * 删除数据库里已无任何回退点的项目仓库（孤儿目录）。
+   *   keepProjectKeys = turn_checkpoint 表中仍存在的 project_key。
+   *   只删 repo.git，保留同目录下的 journal 等文件，避免破坏崩溃恢复。
+   */
+  async pruneOrphanRepos(keepProjectKeys: readonly string[]): Promise<string[]> {
+    const keep = new Set(keepProjectKeys.map((k) => sanitizeKey(k)));
+    let dirs: string[] = [];
+    try {
+      dirs = readdirSync(this.storageDir, { withFileTypes: true })
+        .filter((d) => d.isDirectory())
+        .map((d) => d.name);
+    } catch {
+      return [];
+    }
+    const removed: string[] = [];
+    for (const dir of dirs) {
+      if (keep.has(dir)) continue;
+      const repo = join(this.storageDir, dir, 'repo.git');
+      if (!existsSync(repo)) continue;
+      try {
+        rmSync(repo, { recursive: true, force: true });
+        removed.push(dir);
+      } catch (e) {
+        this.logger(`[turn-snapshot] prune ${dir} failed: ${(e as Error).message}`);
+      }
+    }
+    return removed;
+  }
+
   // ─── 内部：git 基础操作 ─────────────────────────────
 
   private async ensureRepo(repo: string): Promise<void> {
@@ -520,6 +621,7 @@ export class TurnSnapshotStore {
     paths: readonly string[] | null,
     indexKey: string,
   ): Promise<void> {
+    this.repairStaleIndexLocks(repo);
     const args = ['add', '-A', '--ignore-errors'];
     if (paths && paths.length > 0) {
       args.push('--', ...paths.map(gitPath));
@@ -534,6 +636,51 @@ export class TurnSnapshotStore {
     }
     if (r.stderr.trim().length > 0) {
       this.logger(`[turn-snapshot] git add warnings: ${r.stderr.trim().slice(0, 400)}`);
+    }
+  }
+
+  /** 共享 pre index → 会话 index（stat 缓存复用；不改动源 index） */
+  private copyIndex(repo: string, fromKey: string, toKey: string): void {
+    const from = join(repo, `index-${sanitizeKey(fromKey)}`);
+    const to = join(repo, `index-${sanitizeKey(toKey)}`);
+    if (from === to || !existsSync(from)) return;
+    try {
+      copyFileSync(from, to);
+    } catch (e) {
+      // 复制失败不影响正确性：后续 add 会按需重建索引（只是慢一点）
+      this.logger(`[turn-snapshot] copy index failed: ${(e as Error).message}`);
+    }
+  }
+
+  private readonly lockRepairAt = new Map<string, number>();
+
+  /**
+   * 自愈陈旧 index 锁：进程崩溃后 index-xxx.lock 会残留，之后所有 add/write-tree
+   *   都会报 "index.lock exists"。超过 10 分钟未释放的锁视为残留并删除。
+   *   每分钟最多检查一次，避免每次 add 都 readdir。
+   */
+  private repairStaleIndexLocks(repo: string): void {
+    const now = Date.now();
+    const last = this.lockRepairAt.get(repo) ?? 0;
+    if (now - last < 60_000) return;
+    this.lockRepairAt.set(repo, now);
+    let entries: import('node:fs').Dirent[];
+    try {
+      entries = readdirSync(repo, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const e of entries) {
+      if (!e.isFile() || !e.name.startsWith('index') || !e.name.endsWith('.lock')) continue;
+      const p = join(repo, e.name);
+      try {
+        if (now - statSync(p).mtimeMs > STALE_LOCK_MS) {
+          unlinkSync(p);
+          this.logger(`[turn-snapshot] removed stale index lock: ${e.name}`);
+        }
+      } catch {
+        /* ignore */
+      }
     }
   }
 
@@ -692,6 +839,16 @@ function sanitizeKey(key: string): string {
 
 function normalizeGitPath(path: string): string {
   return path.replace(/\\/g, '/');
+}
+
+/** 解析 `-z` 输出（NUL 分隔，路径可能带引号/空格） */
+function splitNulPaths(buf: Buffer): string[] {
+  return buf
+    .toString('utf8')
+    .split('\u0000')
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0)
+    .map(normalizeGitPath);
 }
 
 /** git 命令中的路径统一用 `/`；Windows 也接受 */

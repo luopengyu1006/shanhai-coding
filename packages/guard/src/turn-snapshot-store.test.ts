@@ -1,4 +1,12 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -124,5 +132,64 @@ describe('TurnSnapshotStore（影子 git，隔离用户仓库）', () => {
     expect(result.ok).toBe(true);
     expect(read(ws, 'a.txt')).toBe('v1');
     expect(() => read(ws, 'new.txt')).toThrow();
+  });
+
+  it('changedPaths + copyIndex：不透明写入也能得到完整的 post 树', async () => {
+    const ws = makeTemp('sh-ws-');
+    const storage = makeTemp('sh-store-');
+    write(ws, 'a.txt', 'v1');
+    write(ws, 'keep.txt', 'k');
+    write(ws, 'unchanged.txt', 'u');
+    const store = new TurnSnapshotStore({ storageDir: storage });
+
+    // 共享 pre index → 复制给会话 index（模拟 capturePre 的行为）
+    const pre = await store.capture(ws, {
+      message: 'pre',
+      indexKey: 'pre',
+      copyIndexTo: 's1',
+    });
+    write(ws, 'a.txt', 'v2');
+    write(ws, 'new.txt', 'n');
+    rmSync(join(ws, 'keep.txt'));
+
+    const changed = await store.changedPaths(ws, pre.commit, 's1');
+    expect([...changed].sort()).toEqual(['a.txt', 'keep.txt', 'new.txt']);
+
+    const post = await store.capture(ws, {
+      message: 'post',
+      indexKey: 's1',
+      parent: pre.commit,
+      paths: changed,
+    });
+    const diff = await store.diffTrees(pre.tree, post.tree, ws);
+    expect(diff).toEqual(
+      expect.arrayContaining([
+        { path: 'a.txt', action: 'restore' },
+        { path: 'keep.txt', action: 'restore' },
+        { path: 'new.txt', action: 'delete' },
+      ]),
+    );
+    // 增量 add 不能把未改动文件写丢（否则会被记成删除）
+    expect(diff.find((d) => d.path === 'unchanged.txt')).toBeUndefined();
+  });
+
+  it('陈旧 index 锁自愈：超过 10 分钟的 index-*.lock 会被清掉', async () => {
+    const ws = makeTemp('sh-ws-');
+    const storage = makeTemp('sh-store-');
+    write(ws, 'a.txt', 'v1');
+    const store = new TurnSnapshotStore({ storageDir: storage });
+    const pre = await store.capture(ws, { message: 'pre', indexKey: 's' });
+
+    const lock = join(store.repoPath(ws), 'index-s.lock');
+    writeFileSync(lock, 'stale', 'utf8');
+    const old = new Date(Date.now() - 11 * 60 * 1000);
+    utimesSync(lock, old, old);
+
+    // 新实例：节流表为空，第一次 add 就会做一次陈旧锁检查
+    const store2 = new TurnSnapshotStore({ storageDir: storage });
+    write(ws, 'a.txt', 'v2');
+    const post = await store2.capture(ws, { message: 'post', indexKey: 's', parent: pre.commit });
+    expect(existsSync(lock)).toBe(false);
+    expect(post.commit).not.toBe(pre.commit);
   });
 });

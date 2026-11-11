@@ -309,6 +309,27 @@ export class TurnCheckpointService {
     return settled;
   }
 
+  /**
+   * 启动期后台维护（调用方 fire-and-forget，不阻塞启动）：
+   *   * 删除 turn_checkpoint 里已无任何回退点的影子仓库（孤儿目录）；
+   *   * 对仍在用的影子仓库做显式 gc（`gc.auto=0` 关闭了自动回收，
+   *     删会话只删 ref，松散对象会一直占盘）。
+   */
+  async maintainStorage(): Promise<void> {
+    try {
+      const keys = this.repo.listProjectKeys();
+      const removed = await this.git.pruneOrphanRepos(keys);
+      if (removed.length > 0) {
+        this.logger(`[turn-checkpoint] pruned ${removed.length} orphan snapshot repo(s)`);
+      }
+      for (const key of keys) {
+        await this.git.gcProject(key);
+      }
+    } catch (e) {
+      this.logger(`[turn-checkpoint] storage maintenance failed: ${(e as Error).message}`);
+    }
+  }
+
   // ─── 1.5 方案 B：提问点锚点 ───────────────────────────────
 
   /**
@@ -333,8 +354,8 @@ export class TurnCheckpointService {
         message: `ask anchor ${id}`,
         sessionId: input.sessionId,
         checkpointId: id,
-        // 独立 index：不污染本轮 turn 的增量 index（否则 post 归属会被带偏）
-        indexKey: `${input.sessionId}-ask`,
+        // 共享 pre 索引：复用 stat 缓存（提问点只做全量快照，不写会话增量索引）
+        indexKey: 'pre',
       });
       const snapshot: AskAnchorSnapshot = {
         requestId: input.requestId,
@@ -424,8 +445,22 @@ export class TurnCheckpointService {
       return;
     }
     try {
-      const paths =
-        active.opaqueWrite || active.writtenPaths.size === 0 ? undefined : [...active.writtenPaths];
+      // 不透明写入（execute / 无法解析路径）：用 diff 求出真实改动路径，
+      //   避免每轮都全量 `git add -A` 扫穿工作区。
+      let paths: string[] | undefined;
+      if (active.opaqueWrite) {
+        if (active.preCommit) {
+          const changed = await this.git.changedPaths(
+            active.workspaceRoot,
+            active.preCommit,
+            active.sessionId,
+          );
+          // 空集合退回全量：增量 add 空路径不会更新 index，写出的树会缺文件
+          paths = changed.length > 0 ? changed : undefined;
+        }
+      } else if (active.writtenPaths.size > 0) {
+        paths = [...active.writtenPaths];
+      }
       const post = await this.git.capture(active.workspaceRoot, {
         message: `turn post ${active.id}`,
         ...(paths ? { paths } : {}),
@@ -559,7 +594,10 @@ export class TurnCheckpointService {
         message: `turn pre ${active.id}`,
         sessionId: active.sessionId,
         checkpointId: active.id,
-        indexKey: active.sessionId,
+        // 共享 pre 索引：跨会话复用 stat 缓存（新会话不再把整仓重新 hash 一遍）；
+        //   捕获后复制给会话自己的索引，供本轮 post 增量捕获使用。
+        indexKey: 'pre',
+        copyIndexTo: active.sessionId,
       });
       active.preCommit = res.commit;
       active.preTree = res.tree;
