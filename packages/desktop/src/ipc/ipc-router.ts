@@ -199,6 +199,8 @@ const PARTIAL_OUTPUT_MAX_BYTES_DEFAULT = 4 * 1024;
 const PENDING_BACKPRESSER_THRESHOLD = 1000;
 // §13.3：text.delta / reasoning.delta 单批 ≤ 8 KB，超过立即拆批下发
 const TEXT_BATCH_MAX_BYTES = 8 * 1024;
+// §queue-retry：队列兜底轮询间隔。只在「有排队 + 有会话监听」时运行。
+const QUEUE_RETRY_INTERVAL_MS = 5_000;
 
 interface PendingTextDelta {
   sessionId: string;
@@ -311,6 +313,9 @@ export class IpcRouter {
   // 每会话一个 run.completed 监听：队列非空期间保证任何收尾路径都能继续消费
   //   （send / resume / ask_user 超时 / interrupt 都由这里兜底）
   private readonly queueWatchers = new Map<SessionId, () => void>();
+  // §queue-retry：队列兜底轮询。run.completed 事件可能永远不来（派发失败后
+  //   没有 active run、或旧版僵尸 run），只靠事件会让队列永久卡死。
+  private queueRetryTimer: ReturnType<typeof setInterval> | null = null;
   // P2：该会话有「已插话但尚未结算」的 run —— 监听要保留到 run 收尾回收为止
   private readonly steerPending = new Set<SessionId>();
   // §remote-sync：会话创建后的旁路通知（不改变 session.create 语义）
@@ -1365,6 +1370,9 @@ export class IpcRouter {
    *   避免「队列卡住等下一条 run 才恢复」。
    */
   private ensureQueueWatcher(sessionId: SessionId): void {
+    // 兜底轮询与事件监听同时就位：即使本次 subscribe 失败 / 收尾事件丢失，
+    //   队列仍会在下一个 tick 被消费，不会静默卡死。
+    this.ensureQueueRetryTicker();
     if (this.queueWatchers.has(sessionId)) return;
     try {
       const off = this.runtime.orchestrator.subscribe(sessionId, (ev) => {
@@ -1432,6 +1440,46 @@ export class IpcRouter {
       // eslint-disable-next-line no-console
       console.warn('[ipc] turnCheckpoint.settlePending failed:', err);
     }
+  }
+
+  /**
+   * §queue-retry：队列兜底轮询。
+   *
+   * 背景：队列消费原本只依赖 run.completed 事件。但有两类路径不会有事件：
+   *   1. drainNextPending 派发失败（如 E_WORKSPACE_BUSY）后把条目放回队首，
+   *      此时并没有 active run，永远等不到 run.completed；
+   *   2. 旧版僵尸 run 让 activeRunIdOf 一直非 null（现已由 run 看门狗兜底）。
+   * 轮询每个有监听的会话：空闲且有排队 → 立即消费；队列全空 → 停止轮询。
+   */
+  private ensureQueueRetryTicker(): void {
+    if (this.queueRetryTimer !== null) return;
+    const timer = setInterval(() => {
+      try {
+        if (this.queueWatchers.size === 0) {
+          this.stopQueueRetryTicker();
+          return;
+        }
+        for (const sessionId of [...this.queueWatchers.keys()]) {
+          if (!this.inputQueue.has(sessionId)) continue;
+          if (this.drainingSessions.has(sessionId)) continue;
+          if (this.activeRunIdOf(sessionId) !== null) continue;
+          if (this.orchestratorStateOf(sessionId) === 'awaiting_user') continue;
+          void this.drainNextPending(sessionId);
+        }
+      } catch (e) {
+        // eslint-disable-next-line no-console
+        console.warn('[ipc] queue retry tick failed:', e);
+      }
+    }, QUEUE_RETRY_INTERVAL_MS);
+    // 不要因为兜底定时器而阻止进程退出（Electron 主进程 quit）。
+    (timer as unknown as { unref?: () => void }).unref?.();
+    this.queueRetryTimer = timer;
+  }
+
+  private stopQueueRetryTicker(): void {
+    if (this.queueRetryTimer === null) return;
+    clearInterval(this.queueRetryTimer);
+    this.queueRetryTimer = null;
   }
 
   /** 队列清空后释放监听，避免长期持有。 */
@@ -2532,6 +2580,7 @@ export class IpcRouter {
       sessionId?: unknown;
       requestId?: unknown;
       answers?: unknown;
+      custom?: unknown;
     };
     if (typeof p.sessionId !== 'string' || p.sessionId.length === 0) {
       return {
@@ -2559,6 +2608,7 @@ export class IpcRouter {
             sessionId: import('@shanhai/contracts').SessionId;
             requestId: import('@shanhai/contracts').HumanInputRequestId;
             answers: Record<string, string>;
+            custom?: Record<string, string>;
           }) => Promise<unknown>;
         };
       }
@@ -2583,6 +2633,9 @@ export class IpcRouter {
         sessionId: p.sessionId,
         requestId: p.requestId,
         answers: p.answers as Record<string, string>,
+        ...(p.custom && typeof p.custom === 'object'
+          ? { custom: p.custom as Record<string, string> }
+          : {}),
       })) as { done?: Promise<{ status?: string; runId?: RunId }> } | null;
       if (!handle?.done) {
         return {
@@ -2745,6 +2798,7 @@ export class IpcRouter {
       }
     }
     this.queueWatchers.clear();
+    this.stopQueueRetryTicker();
   }
 
   /**

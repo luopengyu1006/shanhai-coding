@@ -41,6 +41,38 @@ describe('askUserTool (post §human-input fix)', () => {
     if (r.ok) expect(r.value.answers).toEqual({ q1: 'pino' });
   });
 
+  it('透传「其他（自行输入）」的 custom 字段', async () => {
+    const r = await askUserTool.execute(
+      validInput(),
+      ctxWith({ answers: { '0': '' }, custom: { '0': '用 winston，但别引入新依赖' } }),
+    );
+    expect(r.ok).toBe(true);
+    if (r.ok) expect(r.value.custom).toEqual({ '0': '用 winston，但别引入新依赖' });
+  });
+
+  it('模型自带的「其他」选项会被过滤（UI 固定追加）', () => {
+    const input = {
+      ...validInput(),
+      questions: [
+        {
+          question: 'Which logger?',
+          header: 'Logger',
+          options: [
+            { label: 'pino', description: 'fast' },
+            { label: '其他', description: 'model-provided' },
+          ],
+          multiSelect: false,
+        },
+      ],
+    } as AskUserInput;
+    const parsed = askUserTool.validate(input as never);
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) {
+      const labels = parsed.value.questions[0]?.options.map((o) => o.label) ?? [];
+      expect(labels).toEqual(['pino']);
+    }
+  });
+
   it('returns ok({ answers: {} }) + nextAction hint on timeout', async () => {
     const r = await askUserTool.execute(
       validInput(),

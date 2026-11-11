@@ -381,6 +381,8 @@ export interface AskUserInput {
 
 export interface AskUserOutput {
   answers: Record<string, string>;
+  /** 「其他（自行输入）」的自由文本：key = 问题下标（模型据此区分选项与用户原话） */
+  custom?: Record<string, string>;
   meta: ToolOutputMeta;
 }
 

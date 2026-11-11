@@ -10,6 +10,12 @@ import type { LlmMessage } from './llm.ts';
 /** 一次人类输入请求的稳定 id（UI 卡片 / IPC requestId 共用）。 */
 export type HumanInputRequestId = string & { readonly __brand: 'HumanInputRequestId' };
 
+/**
+ * 用户在「其他（自行输入）」里填的自由文本：key = 问题下标（"0" / "1" / ...）。
+ *   与 answers（选中选项标签）分开存，避免模型分不清「选了某个选项」和「用户自己写的」。
+ */
+export type HumanInputCustomAnswers = Record<string, string>;
+
 /** ask_user 的入参（与 AskUserInput 一致；这里独立列出便于 runtime 层不依赖 tools-builtin）。 */
 export interface HumanInputQuestion {
   question: string;
@@ -52,7 +58,12 @@ export interface HumanInputBridge {
    * UI / IPC 端提交答案。返回 false 表示找不到 requestId（已超时 / 已取消 /
    *   跨 session 错配），caller 返 E_NOT_FOUND。
    */
-  submit(input: { requestId: HumanInputRequestId; answers: Record<string, string> }): boolean;
+  submit(input: {
+    requestId: HumanInputRequestId;
+    answers: Record<string, string>;
+    /** 「其他」自由文本（可选，key = 问题下标） */
+    custom?: HumanInputCustomAnswers;
+  }): boolean;
 
   /** 主动取消（如 run 被 abort）；同 submit 的失败语义。 */
   cancel(input: { requestId: HumanInputRequestId; reason?: string }): boolean;
@@ -66,7 +77,12 @@ export interface HumanInputBridge {
 
 /** request() 的 wait Promise 解析结果。 */
 export type HumanInputResult =
-  | { ok: true; answers: Record<string, string>; submittedAt: IsoTimestamp }
+  | {
+      ok: true;
+      answers: Record<string, string>;
+      custom?: HumanInputCustomAnswers;
+      submittedAt: IsoTimestamp;
+    }
   | { ok: false; timeout: true; error: string }
   | { ok: false; cancelled: true; reason?: string };
 

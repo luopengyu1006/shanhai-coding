@@ -24,6 +24,42 @@ import type { RunId, SessionId, UserQuestion } from '@shanhai/contracts';
 import type { ReactNode } from 'react';
 import { useMemo, useState } from 'react';
 
+/** UI 固定追加的「其他」项：模型不能自定义，也不会出现在 answers 里 */
+const CUSTOM_LABEL = '其他（自行输入）';
+const CUSTOM_MAX_LENGTH = 500;
+
+/** 「其他」是否被勾选（单选 = 值等于 label；多选 = 数组包含） */
+export function isCustomSelected(value: string | string[] | undefined): boolean {
+  return Array.isArray(value) ? value.includes(CUSTOM_LABEL) : value === CUSTOM_LABEL;
+}
+
+/**
+ * 把 UI 选择整理成提交载荷：
+ *   answers = 选中的选项标签（逗号分隔，不含「其他」）
+ *   custom  = 「其他」里填的文本（仅在该项被勾选时提交）
+ */
+export function buildAskUserAnswerPayload(
+  questions: readonly UserQuestion[],
+  selected: Readonly<Record<string, string | string[]>>,
+  custom: Readonly<Record<string, string>>,
+): { answers: Record<string, string>; custom?: Record<string, string> } {
+  const answers: Record<string, string> = {};
+  const customAnswers: Record<string, string> = {};
+  for (let i = 0; i < questions.length; i += 1) {
+    const value = selected[String(i)];
+    const picked = (Array.isArray(value) ? value : value === undefined ? [] : [value]).filter(
+      (label) => label !== CUSTOM_LABEL,
+    );
+    answers[String(i)] = picked.join(', ');
+    const text = (custom[String(i)] ?? '').trim();
+    if (text.length > 0 && isCustomSelected(value)) customAnswers[String(i)] = text;
+  }
+  return {
+    answers,
+    ...(Object.keys(customAnswers).length === 0 ? {} : { custom: customAnswers }),
+  };
+}
+
 export interface AskUserDialogProps {
   visible: boolean;
   sessionId: SessionId;
@@ -34,6 +70,8 @@ export interface AskUserDialogProps {
     sessionId: SessionId;
     requestId: string;
     answers: Record<string, string>;
+    /** 「其他（自行输入）」自由文本：key = 问题下标 */
+    custom?: Record<string, string>;
   }): void;
   onCancel(input: { sessionId: SessionId; requestId: string; runId: RunId }): void;
 }
@@ -47,19 +85,55 @@ export function AskUserDialog({
   onSubmit,
   onCancel,
 }: AskUserDialogProps): ReactNode | null {
-  // 单选：单值；多选：Set<optionLabel>。
-  // 用 questionIndex 作 React key，组件 unmount/remount 时初始化。
+  // 单选：单值；多选：Set<optionLabel>；custom 存「其他」自由文本。
   const [selected, setSelected] = useState<Record<string, string | string[]>>({});
+  const [custom, setCustom] = useState<Record<string, string>>({});
+  const [minimized, setMinimized] = useState(false);
+  // 同一组件可能被连续复用给不同提问：requestId 变化时清空草稿与最小化状态
+  const [draftRequestId, setDraftRequestId] = useState(requestId);
+  if (draftRequestId !== requestId) {
+    setDraftRequestId(requestId);
+    setSelected({});
+    setCustom({});
+    setMinimized(false);
+  }
+
+  const isCustomPicked = (i: number): boolean => isCustomSelected(selected[String(i)]);
 
   const allAnswered = useMemo(() => {
     return questions.every((q, i) => {
       const v = selected[String(i)];
-      if (q.multiSelect) return Array.isArray(v) && v.length > 0;
+      const hasCustom = (custom[String(i)] ?? '').trim().length > 0;
+      if (q.multiSelect) {
+        const picked = Array.isArray(v) ? v.filter((x) => x !== CUSTOM_LABEL) : [];
+        const customPicked = Array.isArray(v) && v.includes(CUSTOM_LABEL);
+        return customPicked ? hasCustom : picked.length > 0;
+      }
+      if (v === CUSTOM_LABEL) return hasCustom;
       return typeof v === 'string' && v.length > 0;
     });
-  }, [questions, selected]);
+  }, [questions, selected, custom]);
 
   if (!visible) return null;
+
+  // 最小化：只留一个悬浮胶囊，方便先去看推演路径再回来回答
+  if (minimized) {
+    return (
+      <div className="ask-user-minimized" data-testid="ask-user-minimized">
+        <button
+          type="button"
+          className="ask-user-minimized-button"
+          onClick={() => setMinimized(false)}
+          data-testid="ask-user-restore"
+        >
+          <span className="ask-user-minimized-seal" aria-hidden="true">
+            问
+          </span>
+          <span>模型在等你回答（点击展开）</span>
+        </button>
+      </div>
+    );
+  }
 
   function handleSingle(i: number, label: string) {
     setSelected((s) => ({ ...s, [String(i)]: label }));
@@ -74,13 +148,12 @@ export function AskUserDialog({
       return { ...s, [String(i)]: arr };
     });
   }
+  function handleCustomChange(i: number, text: string) {
+    setCustom((c) => ({ ...c, [String(i)]: text }));
+  }
   function handleSubmit() {
-    const answers: Record<string, string> = {};
-    for (let i = 0; i < questions.length; i += 1) {
-      const v = selected[String(i)];
-      answers[String(i)] = Array.isArray(v) ? v.join(', ') : (v ?? '');
-    }
-    onSubmit({ sessionId, requestId, answers });
+    const payload = buildAskUserAnswerPayload(questions, selected, custom);
+    onSubmit({ sessionId, requestId, ...payload });
   }
   function handleCancel() {
     // §Bug4 §Bug3：取消按钮带 requestId —— store.pendingQuestion.sessionId 是挂起
@@ -105,6 +178,16 @@ export function AskUserDialog({
             <h2 className="ask-user-card-title">需示下 · 模型请你定夺</h2>
             <p className="ask-user-card-sub">回答下列问题后，模型将继续执行任务。</p>
           </div>
+          <button
+            type="button"
+            className="ask-user-minimize"
+            onClick={() => setMinimized(true)}
+            data-testid="ask-user-minimize"
+            aria-label="最小化提问卡片"
+            title="最小化（先去看推演路径）"
+          >
+            —
+          </button>
         </header>
 
         <ol className="ask-user-questions" data-testid="ask-user-questions">
@@ -164,6 +247,43 @@ export function AskUserDialog({
                         </li>
                       );
                     })}
+                    {/* 「其他」固定项：模型给的选项不合适时写自己的想法 */}
+                    <li className="ask-user-option ask-user-option--custom" key="__custom__">
+                      <label
+                        className={`ask-user-option-label${isCustomPicked(i) ? ' checked' : ''}`}
+                        data-checked={isCustomPicked(i) ? 'true' : 'false'}
+                      >
+                        <input
+                          type={isMulti ? 'checkbox' : 'radio'}
+                          name={`ask-user-${idx}`}
+                          value={CUSTOM_LABEL}
+                          checked={isCustomPicked(i)}
+                          onChange={() =>
+                            isMulti ? handleToggle(i, CUSTOM_LABEL) : handleSingle(i, CUSTOM_LABEL)
+                          }
+                          data-testid={`ask-user-option-${idx}-custom`}
+                        />
+                        <span className="ask-user-option-glyph" aria-hidden="true">
+                          {isCustomPicked(i) ? '✓' : ''}
+                        </span>
+                        <span className="ask-user-option-text">
+                          <span className="ask-user-option-label-text">{CUSTOM_LABEL}</span>
+                          <span className="ask-user-option-desc">选项不合适？写你自己的想法</span>
+                        </span>
+                      </label>
+                      {isCustomPicked(i) ? (
+                        <input
+                          type="text"
+                          className="ask-user-custom-input"
+                          value={custom[idx] ?? ''}
+                          maxLength={CUSTOM_MAX_LENGTH}
+                          placeholder="输入你的答案…"
+                          onChange={(e) => handleCustomChange(i, e.target.value)}
+                          data-testid={`ask-user-custom-input-${idx}`}
+                          aria-label={`问题 ${idx} 的自定义答案`}
+                        />
+                      ) : null}
+                    </li>
                   </ul>
                 </fieldset>
               </li>

@@ -396,6 +396,7 @@ export interface AppProps {
     sessionId: string;
     requestId: string;
     answers: Record<string, string>;
+    custom?: Record<string, string>;
   }): void;
   // §Bug4：取消按 requestId —— 不再 abort run，仅清 ask_user 挂起。
   onCancelQuestion?(input: { sessionId: string; requestId: string; runId: string }): void;

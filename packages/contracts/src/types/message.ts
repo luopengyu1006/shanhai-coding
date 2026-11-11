@@ -89,6 +89,8 @@ export interface MessageMeta {
       header: string;
       question: string;
       selectedLabels: string[];
+      /** 用户通过「其他（自行输入）」补充的自由文本 */
+      custom?: string;
     }>;
     /** 来源 runId —— renderer debug 用（多 session 切换时可定位） */
     runId: RunId;

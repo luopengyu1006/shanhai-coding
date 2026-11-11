@@ -5,7 +5,7 @@
 import type { RunId, SessionId, UserQuestion } from '@shanhai/contracts';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
-import { AskUserDialog } from './AskUserDialog.tsx';
+import { AskUserDialog, buildAskUserAnswerPayload, isCustomSelected } from './AskUserDialog.tsx';
 
 const sessionId = 's-test' as SessionId;
 const runId = 'r-test' as RunId;
@@ -75,9 +75,52 @@ describe('components/chat/AskUserDialog', () => {
   it('多选 input 节点带 type=checkbox', () => {
     const html = renderDialogHtml({ questions: multiQuestions });
     expect(html).toContain('type="checkbox"');
-    // 3 个 option（auth / i18n / theme）—— label 形态含字母数字即可
+    // 3 个模型选项 + UI 固定追加的「其他（自行输入）」= 4
     const matches = html.match(/data-testid="ask-user-option-0-[a-zA-Z0-9]+"/g);
-    expect(matches?.length).toBe(3);
+    expect(matches?.length).toBe(4);
+    expect(html).toContain('data-testid="ask-user-option-0-custom"');
+  });
+
+  it('提供最小化入口 + 固定「其他」选项', () => {
+    const html = renderDialogHtml();
+    expect(html).toContain('data-testid="ask-user-minimize"');
+    expect(html).toContain('data-testid="ask-user-option-0-custom"');
+    expect(html).toContain('其他（自行输入）');
+  });
+
+  it('isCustomSelected：单选/多选判定', () => {
+    expect(isCustomSelected('其他（自行输入）')).toBe(true);
+    expect(isCustomSelected(['pino', '其他（自行输入）'])).toBe(true);
+    expect(isCustomSelected('pino')).toBe(false);
+    expect(isCustomSelected(undefined)).toBe(false);
+  });
+
+  it('buildAskUserAnswerPayload：选项与自定义文本分开，空文本不提交', () => {
+    const questions = singleQuestions;
+    expect(buildAskUserAnswerPayload(questions, { '0': 'pino' }, {})).toEqual({
+      answers: { '0': 'pino' },
+    });
+    expect(
+      buildAskUserAnswerPayload(questions, { '0': '其他（自行输入）' }, { '0': '  用 winston  ' }),
+    ).toEqual({
+      answers: { '0': '' },
+      custom: { '0': '用 winston' },
+    });
+    // 勾了「其他」但没输入 → custom 不提交（提交按钮此时也是 disabled）
+    expect(
+      buildAskUserAnswerPayload(questions, { '0': '其他（自行输入）' }, { '0': '   ' }),
+    ).toEqual({ answers: { '0': '' } });
+    // 多选：已选选项 + 补充文本并存
+    expect(
+      buildAskUserAnswerPayload(
+        multiQuestions,
+        { '0': ['auth', '其他（自行输入）'] },
+        { '0': '还要审计日志' },
+      ),
+    ).toEqual({
+      answers: { '0': 'auth' },
+      custom: { '0': '还要审计日志' },
+    });
   });
 
   it('header 透传 question.header + 多选/单选 hint', () => {

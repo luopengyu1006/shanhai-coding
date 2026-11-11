@@ -82,7 +82,11 @@ export class InMemoryHumanInputBridge implements HumanInputBridge {
     return { requestId, wait };
   }
 
-  submit(input: { requestId: HumanInputRequestId; answers: Record<string, string> }): boolean {
+  submit(input: {
+    requestId: HumanInputRequestId;
+    answers: Record<string, string>;
+    custom?: Record<string, string>;
+  }): boolean {
     const rec = this.pending.get(input.requestId);
     if (!rec || rec.settled) return false;
     rec.settled = true;
@@ -91,6 +95,7 @@ export class InMemoryHumanInputBridge implements HumanInputBridge {
     rec.resolve({
       ok: true,
       answers: input.answers,
+      ...(input.custom === undefined ? {} : { custom: input.custom }),
       submittedAt: new Date().toISOString() as IsoTimestamp,
     });
     return true;

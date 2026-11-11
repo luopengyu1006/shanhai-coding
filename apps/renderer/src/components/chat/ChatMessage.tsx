@@ -52,6 +52,8 @@ export interface UserChoiceBubbleProps {
           header: string;
           question: string;
           selectedLabels: string[];
+          /** 「其他（自行输入）」的补充文本 */
+          custom?: string;
         }>;
         runId: string;
       }
@@ -139,7 +141,7 @@ export function UserChoiceBubble({ id, text, timestamp, meta }: UserChoiceBubble
                         </span>
                       </li>
                     ))
-                  ) : (
+                  ) : a?.custom ? null : (
                     <li
                       className="user-choice-option empty"
                       data-testid={`user-choice-option-${i}-empty`}
@@ -147,6 +149,20 @@ export function UserChoiceBubble({ id, text, timestamp, meta }: UserChoiceBubble
                       <span className="user-choice-option-text">（未答）</span>
                     </li>
                   )}
+                  {a?.custom ? (
+                    <li
+                      className="user-choice-option selected"
+                      data-testid={`user-choice-custom-${i}`}
+                    >
+                      <span className="user-choice-option-glyph" aria-hidden="true">
+                        ✎
+                      </span>
+                      <span className="user-choice-option-text">
+                        <span className="user-choice-option-label-text">{a.custom}</span>
+                        <span className="user-choice-option-desc">自行补充</span>
+                      </span>
+                    </li>
+                  ) : null}
                 </ul>
               </li>
             );

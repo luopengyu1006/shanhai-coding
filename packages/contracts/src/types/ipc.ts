@@ -363,6 +363,8 @@ export interface PermissionDecideParams {
 export interface QuestionAnswerParams {
   requestId: string;
   answers: Record<string, string>;
+  /** 「其他（自行输入）」的自由文本：key = 问题下标 */
+  custom?: Record<string, string>;
 }
 
 export interface ConfigSetParams {

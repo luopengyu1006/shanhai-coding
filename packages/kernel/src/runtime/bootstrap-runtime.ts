@@ -170,6 +170,11 @@ import {
 import { renderWorkingMemoryForInjection } from '../memory/working-memory-injector.ts';
 import { LoopGuard } from '../orchestrator/loop-guard.ts';
 import { StageDetector } from '../orchestrator/stage-detector.ts';
+// §compaction-watchdog：压缩摘要调用复用 run 主链路的流式看门狗
+import {
+  resolveStreamWatchdogTimeouts,
+  withStreamWatchdog,
+} from '../orchestrator/stream-watchdog.ts';
 import { loadProjectKnowledge } from '../prompt/project-knowledge-loader.ts';
 import { createLlmPermissionClassifier } from '../security/llm-permission-classifier.ts';
 import { PermissionAuditLog } from '../security/permission-audit.ts';
@@ -577,6 +582,16 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
     // §0.1 硬规则 10：恢复失败不阻塞内核启动
     process.stderr.write(`[turn-checkpoint] recovery skipped: ${(e as Error).message}\n`);
   }
+  // 启动后延迟做一次快照仓库维护（孤儿仓库清理 + 显式 gc），不阻塞启动：
+  //   gc.auto=0 关闭了自动回收，长期只删 ref 会让影子仓库持续膨胀。
+  try {
+    const timer = setTimeout(() => {
+      void turnCheckpoints.maintainStorage();
+    }, 10_000);
+    timer.unref();
+  } catch {
+    /* ignore */
+  }
 
   // M5-03.1：解析 workspaceRoot + snapshotConfig 缺省值
   const workspaceRoot = opts.workspaceRoot ?? process.cwd();
@@ -818,7 +833,11 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
         input.at ?? (new Date().toISOString() as import('@shanhai/contracts').IsoTimestamp),
         // §dedupe：把 emit 用的 message.id 透传进落库路径 —— live 卡片与 history
         //   回放卡片同 id，renderer 按 id 去重（不会「我选了 X」重复两张）。
-        input.messageId !== undefined ? { messageId: input.messageId } : {},
+        //   同时透传「其他（自行输入）」自由文本（custom）。
+        {
+          ...(input.messageId !== undefined ? { messageId: input.messageId } : {}),
+          ...(input.custom === undefined ? {} : { custom: input.custom }),
+        },
       );
 
   // P4：自动固化触发器（每 20 个成功 run，或 candidate 超过 200 条）
@@ -976,34 +995,54 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
           const chunk = kept[i] ?? '';
           if (chunk.trim().length === 0) continue;
           let text = '';
+          // §compaction-watchdog：压缩是对模型的额外调用，同样会「连接还在但不再
+          //   下发数据」。旧实现直接 for await 且不传 signal —— 上游一旦卡住，
+          //   maybeCompactContext 永远不返回，runLoop 停在 assemble_context，
+          //   既不 emit run.completed 也不释放会话队列，用户看到的就是「服务卡死，
+          //   只能回退（回退把历史截短后不再触发压缩）再重新输入」。
+          //   这里复用 run 主链路的流式看门狗：首包 / 帧间空闲超时后立即抛错并放弃
+          //   该迭代器，由下面的 catch 走「单块失败继续」的既有降级路径，
+          //   因此压缩调用最坏也只占用 firstChunk/idle 超时，不再无限挂起。
+          const summaryAc = new AbortController();
           try {
-            const iter = opts.providers.chat({
-              role: 'compactor',
-              messages: [
-                { role: 'system', content: SYSTEM_PROMPT },
-                {
-                  role: 'user',
-                  content:
-                    `任务目标: ${goal}\n\n` +
-                    (running.length > 0
-                      ? `已有摘要（需要与新对话合并，不得丢弃其中的既有事实）:\n${running}\n\n`
-                      : '') +
-                    `新增对话（第 ${i + 1}/${kept.length} 段）:\n${chunk}`,
+            const watchdogTimeouts = resolveStreamWatchdogTimeouts();
+            const stream = withStreamWatchdog(
+              opts.providers.chat({
+                role: 'compactor',
+                messages: [
+                  { role: 'system', content: SYSTEM_PROMPT },
+                  {
+                    role: 'user',
+                    content:
+                      `任务目标: ${goal}\n\n` +
+                      (running.length > 0
+                        ? `已有摘要（需要与新对话合并，不得丢弃其中的既有事实）:\n${running}\n\n`
+                        : '') +
+                      `新增对话（第 ${i + 1}/${kept.length} 段）:\n${chunk}`,
+                  },
+                ],
+                meta: {
+                  sessionId: sessionId ?? '',
+                  runId: runId ?? '',
+                  purpose: 'context_compaction',
+                  attempt: i + 1,
                 },
-              ],
-              meta: {
-                sessionId: sessionId ?? '',
-                runId: runId ?? '',
-                purpose: 'context_compaction',
-                attempt: i + 1,
+              }) as AsyncIterable<LlmStreamChunk>,
+              {
+                firstChunkMs: watchdogTimeouts.firstChunkMs,
+                idleMs: watchdogTimeouts.idleMs,
+                signal: summaryAc.signal,
+                onStall: () => summaryAc.abort('compaction_stalled'),
               },
-            });
-            for await (const c of iter as AsyncIterable<LlmStreamChunk>) {
+            );
+            for await (const c of stream) {
               if (c.type === 'text_delta') text += c.text;
             }
           } catch {
             // 单块失败不丢整段：保留 running 继续下一块（最坏退化为旧摘要）
             continue;
+          } finally {
+            summaryAc.abort('compaction_done');
           }
           const parsed = parsePreservedFacts(text);
           if (parsed.summary.length > 0) running = parsed.summary;

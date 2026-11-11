@@ -78,26 +78,34 @@ export function buildUserChoiceMessage(
    *   让「落库版本」和「实时下发版本」是同一条消息；不传则自生成。
    */
   messageId?: Message['id'],
+  /** 「其他（自行输入）」自由文本（key = 问题下标） */
+  custom?: Readonly<Record<string, string>>,
 ): Message {
   // 拼 parts[0].text：把 selectedLabels 用 ", " 串成可读文本（renderer UserChoiceBubble
   //   不依赖 parts[0].text；纯 fallback / 文本检索场景用）。
   const joined = questions
-    .map((q, i) => answers[String(i)] ?? '')
+    .map((_q, i) => {
+      const picked = answers[String(i)] ?? '';
+      const extra = custom?.[String(i)] ?? '';
+      return [picked, extra === '' ? '' : `补充：${extra}`].filter((s) => s !== '').join('；');
+    })
     .filter((s) => s.length > 0)
     .join(', ');
   // 结构化 answers：把"q0=pino" 拆成 { questionIndex, header, selectedLabels }
-  //   —— renderer 据此重渲染「我选了哪些 option」。
+  //   —— renderer 据此重渲染「我选了哪些 option」；custom 单独存，不混进 labels。
   const structuredAnswers = questions.map((q, i) => {
     const raw = answers[String(i)] ?? '';
     const labels = raw
       .split(',')
       .map((s) => s.trim())
       .filter((s) => s.length > 0);
+    const extra = custom?.[String(i)] ?? '';
     return {
       questionIndex: i,
       header: q.header,
       question: q.question,
       selectedLabels: labels,
+      ...(extra === '' ? {} : { custom: extra }),
     };
   });
   // role 字面量字符串 —— 落库 / IPC envelope 都按字面量流转；上层通过 duck-type
@@ -413,7 +421,7 @@ export class SessionHistoryService {
      * §dedupe：可选 message id —— orchestrator.resumeHuman 会把 live 事件用的
      *   message.id 传进来，保证落库版本与实时下发版本是同一条消息（renderer 按 id 去重）。
      */
-    opts: { messageId?: Message['id'] } = {},
+    opts: { messageId?: Message['id']; custom?: Readonly<Record<string, string>> } = {},
   ): number {
     if (questions.length === 0) return 0;
     const events = this.events as unknown as {
@@ -426,7 +434,14 @@ export class SessionHistoryService {
     if (typeof events.append !== 'function') return 0;
     // §human-input §cross-restart-recovery：调用共享 buildUserChoiceMessage 构造 Message，
     //   保证落库内容与 kernel emit 的 user.choice.recorded event.message 字段完全一致。
-    const message = buildUserChoiceMessage(questions, answers, runId, at, opts.messageId);
+    const message = buildUserChoiceMessage(
+      questions,
+      answers,
+      runId,
+      at,
+      opts.messageId,
+      opts.custom,
+    );
     const event = {
       type: 'message.appended' as const,
       messageId: message.id,

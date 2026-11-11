@@ -88,6 +88,11 @@ import {
   trimTranscriptForPersistence,
 } from './prompt-transcript.ts';
 import type { StageDetector } from './stage-detector.ts';
+import {
+  LlmStreamStalledError,
+  resolveStreamWatchdogTimeouts,
+  withStreamWatchdog,
+} from './stream-watchdog.ts';
 
 // A-1 / ADR-0022：tools 装配面（ctx.services）的兜底；未注入时关键 service 字段为 undefined，
 //   触发工具按 §0.4 显式抛错（参考 B-02 todo_write 无 service 必抛）。
@@ -313,6 +318,8 @@ export interface OrchestratorDeps {
     sessionId: import('@shanhai/contracts').SessionId;
     questions: readonly import('@shanhai/contracts').HumanInputQuestion[];
     answers: Readonly<Record<string, string>>;
+    /** 「其他（自行输入）」自由文本（key = 问题下标） */
+    custom?: Readonly<Record<string, string>>;
     runId: import('@shanhai/contracts').RunId;
     /**
      * §dedupe：与 live 事件 `user.choice.recorded` 共享的 message id。
@@ -556,13 +563,16 @@ export class Orchestrator {
         this.persistPromptTranscript(runCtx.sessionId, runCtx.messageLog);
       }
       const err = e as Error;
-      const detail = err?.stack ?? String(e);
+      // §run-watchdog：流式响应卡死是可预期的上游故障，给用户明确提示，
+      //   而不是抛一句「Orchestrator 内部错误」。
+      const stalled = e instanceof LlmStreamStalledError;
+      const detail = stalled ? err.message : (err?.stack ?? String(e));
       this.deps.publish({
         kind: 'error',
         runId,
-        code: 'E_INTERNAL',
+        code: stalled ? 'E_LLM_STALLED' : 'E_INTERNAL',
         message: detail,
-        userMessage: 'Orchestrator 内部错误',
+        userMessage: stalled ? err.message : 'Orchestrator 内部错误',
         retryable: false,
       });
       this.states.set(input.sessionId, 'failed');
@@ -1756,6 +1766,8 @@ export class Orchestrator {
     sessionId: SessionId;
     requestId: HumanInputRequestId;
     answers: Record<string, string>;
+    /** 「其他（自行输入）」自由文本（key = 问题下标） */
+    custom?: Record<string, string>;
   }): Promise<RunHandle | null> {
     if (!this.deps.humanInput) {
       throw new Error('Orchestrator.resumeHuman: humanInput not injected');
@@ -1815,6 +1827,7 @@ export class Orchestrator {
     const ok = this.deps.humanInput.submit({
       requestId: input.requestId,
       answers: input.answers,
+      ...(input.custom === undefined ? {} : { custom: input.custom }),
     });
     if (!ok) {
       throw new Error(
@@ -1828,7 +1841,11 @@ export class Orchestrator {
     const toolMsg = this.buildToolResultLlmMessage(
       payload.llmToolCallId as unknown as ToolCallId,
       'ask_user',
-      JSON.stringify({ answers: input.answers }),
+      JSON.stringify(
+        input.custom === undefined
+          ? { answers: input.answers }
+          : { answers: input.answers, custom: input.custom },
+      ),
     );
     // §empty-guard §human-input-ordering：挂起时已按 tool_calls 顺序写入占位 tool 结果
     //   （见 executeToolCall 的 ask_user 分支），这里优先「原地替换」内容，避免：
@@ -1877,6 +1894,8 @@ export class Orchestrator {
         input.answers,
         payload.runId,
         emitAt,
+        undefined,
+        input.custom,
       );
       // §dedupe：落库与 emit 共享同一个 message.id / at —— renderer 的 live 卡片和
       //   history.load 回放出来的卡片是同一 id，按 id 去重后不会出现「两张我选了 X」。
@@ -1889,6 +1908,7 @@ export class Orchestrator {
           sessionId: payload.sessionId,
           questions,
           answers: input.answers,
+          ...(input.custom === undefined ? {} : { custom: input.custom }),
           runId: payload.runId,
           messageId: userChoiceMessage.id,
           at: emitAt,
@@ -1950,18 +1970,38 @@ export class Orchestrator {
     }
     // duck-type SQLite-backed bridge 的 getPendingPayload + cleanupByRequestId
     const sqliteBridge = this.deps.humanInput as unknown as {
-      getPendingPayload?: (id: HumanInputRequestId) => { runId: RunId } | null;
+      getPendingPayload?: (
+        id: HumanInputRequestId,
+      ) => { runId: RunId; sessionId?: SessionId } | null;
       cleanupByRequestId?: (id: HumanInputRequestId) => Promise<void> | { ok: boolean };
     };
     // 反查拿到 runId（cancellation 时不依赖 caller 知道 sid）
     let runId: RunId | null = null;
+    // §cancel-state-reset：sessionId 必须在 cleanup 之前捕获 —— SQLite row /
+    //   resume row 被删后就没地方再拿了。
+    let sessionId: SessionId | null = null;
     if (typeof sqliteBridge.getPendingPayload === 'function') {
       const row = sqliteBridge.getPendingPayload(input.requestId);
-      if (row) runId = row.runId;
+      if (row) {
+        runId = row.runId;
+        if (row.sessionId) sessionId = row.sessionId;
+      }
     }
     if (!runId && this.deps.humanInputResumeStore) {
       const fallback = await this.deps.humanInputResumeStore.findByRequestId(input.requestId);
-      if (fallback) runId = fallback.runId;
+      if (fallback) {
+        runId = fallback.runId;
+        sessionId = fallback.sessionId;
+      }
+    }
+    // in-memory 挂起表兜底（bridge 没有 getPendingPayload / row 已被清理时）
+    if (!runId || !sessionId) {
+      for (const [rid, rec] of this.pendingHumanInputs) {
+        if (rec.requestId !== input.requestId) continue;
+        if (!runId) runId = rid;
+        if (!sessionId) sessionId = rec.sessionId;
+        break;
+      }
     }
     // bridge.cancel 让 wait resolve（cancelled 分支）；无 payload 也 safe 调
     this.deps.humanInput.cancel({
@@ -1975,6 +2015,31 @@ export class Orchestrator {
       await this.deps.humanInputResumeStore.cleanupByRequestId(input.requestId);
     }
     if (runId) this.pendingHumanInputs.delete(runId);
+    // §cancel-state-reset：取消 ask_user 后必须把会话状态从 'awaiting_user' 复位回
+    //   'await_input'。否则 ipc-router 的 session.send 会把新消息当「还在等答案」
+    //   塞进排队队列（awaitingUser=true → 不派发），而 queue retry 兜底轮询也因
+    //   同样的判断跳过 —— 消息永远躺在队列里，用户表现为「取消后再输入没有任何响应」。
+    if (sessionId) {
+      this.states.set(sessionId, 'await_input');
+      // 与 abortRun 的挂起收尾同型：run 已收尾，把 renderer 的 busy /
+      //   pendingQuestion 一并复位（否则 UI 仍显示「等待回答」）。
+      if (runId) {
+        const usage = emptyUsage();
+        void this.appendEvent(sessionId, {
+          type: 'run.completed',
+          runId,
+          status: 'interrupted',
+          usage,
+          at: this.deps.now(),
+        }).catch(() => undefined);
+        this.emit(sessionId, {
+          kind: 'run.completed',
+          runId,
+          status: 'interrupted',
+          usage,
+        });
+      }
+    }
     return { ok: true };
   }
 
@@ -2814,7 +2879,25 @@ export class Orchestrator {
     const llmStartMs = Date.now();
 
     try {
-      for await (const chunk of this.deps.chat(req)) {
+      // §run-watchdog：给本轮流式响应套首包 / 帧间空闲超时。
+      //   上游（模型 / 网关 / 代理）如果「连接还在但不再下发任何数据」，
+      //   旧实现会永远挂在 reader.read()，run 停在 llm_stream 不结束，
+      //   会话级输入队列也只能一直排队 —— 这就是「卡断后再发消息没反应」。
+      //   超时后先 abort 底层请求（provider 已把 signal 透传给 undici），
+      //   再抛 LlmStreamStalledError → run 以 failed 收尾 → 队列继续消费。
+      const watchdogTimeouts = resolveStreamWatchdogTimeouts();
+      const chatStream = withStreamWatchdog(this.deps.chat(req), {
+        firstChunkMs: watchdogTimeouts.firstChunkMs,
+        idleMs: watchdogTimeouts.idleMs,
+        signal,
+        onStall: () => {
+          // 复用 run 自己的 AbortController：abort 会同时断开 HTTP 连接；
+          //   随后抛出的 LlmStreamStalledError 优先于 signal.aborted 的
+          //   interrupted 收尾路径，run 仍会落 failed。
+          this.aborts.get(runId)?.abort('llm_stalled');
+        },
+      });
+      for await (const chunk of chatStream) {
         if (signal.aborted) break;
         if (chunk.type === 'text_delta') {
           fullText += chunk.text;

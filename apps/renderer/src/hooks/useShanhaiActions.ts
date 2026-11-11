@@ -77,6 +77,11 @@ export interface ShanhaiActions {
    */
   refreshSessionList(): Promise<boolean>;
   /**
+   * §stale-run-heal — 从磁盘增量回放某会话漏掉的事件（自愈「UI 永远执行中」）。
+   *   返回补齐的新事件条数；真在跑 / 无变化时为 0。
+   */
+  catchUpSession(sessionId: string): Promise<number>;
+  /**
    * §P2-D — 删除会话（单条 / 批量 / 全清）。
    *   - ids 不为空 → 删指定 sid 列表
    *   - deleteAll=true → 全清（侧栏垃圾桶按钮触发）
@@ -789,6 +794,7 @@ export function useShanhaiActions(
       sessionId: string;
       requestId: string;
       answers: Record<string, string>;
+      custom?: Record<string, string>;
     }): Promise<void> => {
       if (!api) return;
       try {
@@ -1282,6 +1288,31 @@ export function useShanhaiActions(
     }
   }, [api, store]);
 
+  /**
+   * §stale-run-heal — 增量回放磁盘事件，自愈「UI 永远执行中」。
+   *
+   *   场景：run 在主进程其实已失败/中断（EventStore 已落 run.completed），但
+   *   renderer 因为订阅建立晚于事件、IPC 事件丢失、或上一次 handler 抛错而没收到
+   *   → runsBySession 里那条 run 永远 'running'，输入框一直「排队发送」，
+   *   消息进主进程队列后也没有 run 收尾来 drain —— 用户只能点「回退」
+   *   （history/reset 会清掉 runsBySession）才恢复。
+   *
+   *   这里按 lastSeq 做一次增量 catch-up：把磁盘上漏掉的事件补进 reducer。
+   *   - 真在跑的 run：没有新事件，no-op（代价仅一次 IPC）
+   *   - 已收尾但丢事件：补到 run.completed → busy 复位
+   *   返回补齐的新事件条数。
+   */
+  const catchUpSession = useCallback(
+    async (sessionId: SessionId): Promise<number> => {
+      if (!api || !store) return 0;
+      if (sessionId.startsWith('dev-') || sessionId === DEV_LOCAL_SID) return 0;
+      const lastSeq = store.getState().lastSeqBySession[sessionId] ?? 0;
+      const nextSeq = await loadAndSeedSession(store, api, sessionId, lastSeq);
+      return Math.max(0, nextSeq - lastSeq);
+    },
+    [api, store],
+  );
+
   return useMemo(
     () => ({
       onSend,
@@ -1291,6 +1322,7 @@ export function useShanhaiActions(
       onSelectSession,
       bootstrapSessionList,
       refreshSessionList,
+      catchUpSession,
       deleteSessions,
       // §human-input：ask_user 卡片回调；AppPropsBootstrap 注入到 AppProps。
       onAnswerQuestion,
@@ -1309,6 +1341,7 @@ export function useShanhaiActions(
       onSelectSession,
       bootstrapSessionList,
       refreshSessionList,
+      catchUpSession,
       deleteSessions,
       onAnswerQuestion,
       onCancelQuestion,

@@ -252,7 +252,11 @@ export class SQLiteHumanInputBridge implements HumanInputBridge {
    *   * 进程内 resolver 同步 resolve（bridge.wait Promise 的 awaiter 立刻拿到结果）。
    *   * DB 行删（防御性 —— 即使进程崩溃，下次启动也不会再恢复这条）。
    */
-  submit(input: { requestId: HumanInputRequestId; answers: Record<string, string> }): boolean {
+  submit(input: {
+    requestId: HumanInputRequestId;
+    answers: Record<string, string>;
+    custom?: Record<string, string>;
+  }): boolean {
     const rec = this.inflight.get(input.requestId);
     if (!rec || rec.settled) return false;
     rec.settled = true;
@@ -267,6 +271,7 @@ export class SQLiteHumanInputBridge implements HumanInputBridge {
     rec.resolve({
       ok: true,
       answers: input.answers,
+      ...(input.custom === undefined ? {} : { custom: input.custom }),
       submittedAt: new Date().toISOString() as IsoTimestamp,
     });
     return true;

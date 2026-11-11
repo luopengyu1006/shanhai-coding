@@ -259,8 +259,8 @@ export const runCommandTool: Tool<RunCommandInput, RunCommandOutput> = {
       {
         errorCode: 'E_PERMISSION_TIMEOUT',
         nextAction:
-          'No one answered the permission prompt. Do not retry the same command blindly: use a read-only command, ask the user via ask_user, or ask them to add an allow rule',
-        suggestedTool: 'ask_user',
+          'The permission prompt timed out (nobody answered — this is NOT an explicit denial). Re-run the same command once so a fresh prompt appears; if it still times out, switch to a read-only command. Do not ask the user the same question via ask_user',
+        suggestedTool: 'run_command',
       },
       {
         errorCode: 'E_TOOL_NOT_FOUND',
@@ -918,6 +918,21 @@ export const todoReadTool: Tool<TodoReadInput, TodoReadOutput> = {
 };
 
 /**
+ * 模型自带的"其他 / other / 以上都不是"会被 UI 固定追加的同名项覆盖，
+ *   这里直接过滤，避免同一问题出现两个"其他"。
+ */
+const CUSTOM_OPTION_LABEL = /^(?:其他|其它|other|others|以上都不是|以上皆非|none of the above)$/i;
+
+function stripCustomOptions(questions: AskUserInput['questions']): AskUserInput['questions'] {
+  return questions.map((q) => ({
+    ...q,
+    options: (Array.isArray(q.options) ? q.options : []).filter(
+      (o) => !CUSTOM_OPTION_LABEL.test(String(o?.label ?? '').trim()),
+    ),
+  }));
+}
+
+/**
  * ask_user 参数归一化（真实日志：36 次 `questions must be array`）。
  *   兼容三种模型/网关形态：
  *     1. 标准：questions = [{...}]
@@ -972,7 +987,8 @@ export const askUserTool: Tool<AskUserInput, AskUserOutput> = {
       properties: {
         questions: {
           type: 'array',
-          description: '1-4 个问题，每个问题有 2-4 个选项',
+          description:
+            '1-4 个问题，每个问题有 2-4 个选项。UI 会自动追加「其他（自行输入）」，不要在 options 里再写其他/other。',
           items: {
             type: 'object',
             required: ['question', 'header', 'options', 'multiSelect'],
@@ -1029,7 +1045,7 @@ export const askUserTool: Tool<AskUserInput, AskUserOutput> = {
         }),
       );
     }
-    return ok({ questions });
+    return ok({ questions: stripCustomOptions(questions) });
   },
   async execute(input, ctx): Promise<Result<AskUserOutput>> {
     // §human-input：ctx.requestPermission 由 orchestrator 转发到 HumanInputBridge。
@@ -1054,6 +1070,7 @@ export const askUserTool: Tool<AskUserInput, AskUserOutput> = {
       suspended?: boolean;
       requestId?: string;
       answers?: Record<string, string>;
+      custom?: Record<string, string>;
       timeout?: boolean;
       cancelled?: boolean;
     };
@@ -1070,8 +1087,10 @@ export const askUserTool: Tool<AskUserInput, AskUserOutput> = {
       });
     }
     if (r.answers && Object.keys(r.answers).length > 0) {
+      const custom = r.custom && Object.keys(r.custom).length > 0 ? r.custom : undefined;
       return ok({
         answers: r.answers,
+        ...(custom === undefined ? {} : { custom }),
         meta: emptyMeta(),
       });
     }
