@@ -51,6 +51,10 @@ import {
   summarizeViolations,
   workspaceBusyMessage,
 } from '@shanhai/kernel';
+import {
+  resolveActiveCatalogEntry,
+  resolveWindowTokensFromCatalog,
+} from '@shanhai/plugins';
 import { OpenAiCompatibleProvider } from '@shanhai/providers';
 import { loadConfig, mergeEnvOverrides, resolveEffectiveProfile } from './config.ts';
 import { displayPath, loadMissionPlan } from './mission.ts';
@@ -129,6 +133,8 @@ export interface MissionRunInput {
   taskId: string;
   workspace: string;
   dataDir: string;
+  /** AgentHub 托管：从该目录的 models.json 读取活动模型与窗口（不写 profile）。 */
+  catalogDir?: string | null;
   dryRun: boolean;
   maxRepair: number;
   timeoutSec: number;
@@ -724,6 +730,7 @@ async function execute(input: MissionRunInput): Promise<MissionRunExecution> {
       runAgentWithRuntime(req, {
         dataDir: input.dataDir,
         timeoutSec,
+        catalogDir: input.catalogDir ?? null,
       }));
 
   // P0 门禁：验收资产（命令引用的脚本/目录）+ 构建清单 + CHANGELOG 台账都纳入保护
@@ -754,6 +761,10 @@ async function execute(input: MissionRunInput): Promise<MissionRunExecution> {
   });
   let baselineLines = await collectAddedLines(workspace);
 
+  const catalogCard =
+    input.catalogDir !== null && input.catalogDir !== undefined
+      ? resolveActiveCatalogEntry(input.catalogDir)
+      : null;
   const maxAttempts = Math.max(0, input.maxRepair) + 1;
   const initialAttempts = state.task.attempts.length;
   const prompts = new Map<number, string>();
@@ -803,7 +814,11 @@ async function execute(input: MissionRunInput): Promise<MissionRunExecution> {
     setMissionStatus(state, 'running');
     await writeMissionState(statePath, state);
 
-    const attemptModel = resolveModel(input.model, config.models, attempt);
+    const attemptModel = resolveModel(
+      input.model ?? (catalogCard !== null ? catalogCard.model : null),
+      config.models,
+      attempt,
+    );
     emitEvent('mission.attempt.started', { attempt, model: attemptModel });
 
     let agent: AgentRunResult;
@@ -1851,28 +1866,56 @@ function uniquePaths(paths: readonly string[]): string[] {
 /** 真实执行：bootstrap runtime + 当前 profile 的模型（mission 不接受 mock provider） */
 async function runAgentWithRuntime(
   req: AgentRunRequest,
-  opts: { dataDir: string; timeoutSec: number },
+  opts: { dataDir: string; timeoutSec: number; catalogDir: string | null },
 ): Promise<AgentRunResult> {
-  const config = loadConfig();
-  const resolved = resolveEffectiveProfile(config);
-  const profile = mergeEnvOverrides(resolved.profile);
-  if (profile.provider === 'mock' || profile.apiKey === null) {
-    throw new MissionRunError(
-      'E_MISSION_NO_PROVIDER',
-      'mission 需要真实 LLM provider：请先配置 profile.apiKey / OPENAI_API_KEY',
-    );
+  const catalogCard =
+    opts.catalogDir !== null ? resolveActiveCatalogEntry(opts.catalogDir) : null;
+  const windowTokens =
+    opts.catalogDir !== null ? resolveWindowTokensFromCatalog(opts.catalogDir) : undefined;
+  let model: string;
+  let provider: OpenAiCompatibleProvider;
+  if (opts.catalogDir !== null) {
+    // AgentHub 托管：catalog 是唯一事实源，完全不写 profile。
+    if (catalogCard === null || catalogCard.apiKey.length === 0) {
+      throw new MissionRunError(
+        'E_MISSION_NO_PROVIDER',
+        `mission catalog 没有可用模型卡：${opts.catalogDir}/models.json`,
+      );
+    }
+    model = req.model ?? catalogCard.model;
+    const catalogConfig: ProviderConfig = {
+      id: asProviderId('mission'),
+      kind: 'openai_compatible',
+      baseUrl: catalogCard.baseUrl ?? 'https://api.openai.com/v1',
+      apiKey: catalogCard.apiKey,
+      ...(catalogCard.effort !== undefined ? { effort: catalogCard.effort } : {}),
+      enabled: true,
+      createdAt: new Date().toISOString() as never,
+      updatedAt: new Date().toISOString() as never,
+    };
+    provider = new OpenAiCompatibleProvider({ config: catalogConfig, modelId: model });
+  } else {
+    const config = loadConfig();
+    const resolved = resolveEffectiveProfile(config);
+    const profile = mergeEnvOverrides(resolved.profile);
+    if (profile.provider === 'mock' || profile.apiKey === null) {
+      throw new MissionRunError(
+        'E_MISSION_NO_PROVIDER',
+        'mission 需要真实 LLM provider：请先配置 profile.apiKey / OPENAI_API_KEY',
+      );
+    }
+    model = req.model ?? profile.model;
+    const providerConfig: ProviderConfig = {
+      id: asProviderId('mission'),
+      kind: 'openai_compatible',
+      baseUrl: profile.baseUrl,
+      apiKey: profile.apiKey,
+      enabled: true,
+      createdAt: new Date().toISOString() as never,
+      updatedAt: new Date().toISOString() as never,
+    };
+    provider = new OpenAiCompatibleProvider({ config: providerConfig, modelId: model });
   }
-  const model = req.model ?? profile.model;
-  const providerConfig: ProviderConfig = {
-    id: asProviderId('mission'),
-    kind: 'openai_compatible',
-    baseUrl: profile.baseUrl,
-    apiKey: profile.apiKey,
-    enabled: true,
-    createdAt: new Date().toISOString() as never,
-    updatedAt: new Date().toISOString() as never,
-  };
-  const provider = new OpenAiCompatibleProvider({ config: providerConfig, modelId: model });
   const chat = async function* (request: LlmRequest): AsyncIterable<LlmStreamChunk> {
     yield* provider.chatStream(request);
   };
@@ -1888,6 +1931,7 @@ async function runAgentWithRuntime(
     dataDir: opts.dataDir,
     workspaceRoot: req.workspace,
     providers: { chat },
+    ...(windowTokens !== undefined ? { windowTokens } : {}),
   });
   try {
     const sessionId = asSessionId(`mission-${randomUUID()}`);

@@ -3166,6 +3166,11 @@ const program: CommandSpec[] = [
       },
       '--force': { type: 'boolean', description: 'run：允许重跑已标记完成的任务' },
       '--model': { type: 'string', description: 'run：覆盖本次执行使用的模型名' },
+      '--catalog-dir': {
+        type: 'string',
+        description:
+          'run：从该目录的 models.json 读取活动模型与上下文窗口（AgentHub 托管；不写 profile）',
+      },
       '--frozen': {
         type: 'string',
         description: 'run：额外冻结路径（逗号分隔；验收脚本与构建清单已默认自动保护）',
@@ -3326,6 +3331,8 @@ const program: CommandSpec[] = [
             evidenceDir: (cmd.flags['--evidence-dir'] as string | undefined) ?? null,
             force: cmd.flags['--force'] === true,
             model: (cmd.flags['--model'] as string | undefined) ?? null,
+            catalogDir:
+              ((cmd.flags['--catalog-dir'] as string | undefined)?.trim() ?? '') || null,
             frozenPaths: parseCsvList(cmd.flags['--frozen'] as string | undefined),
             baselinePath: (cmd.flags['--baseline'] as string | undefined) ?? null,
             humanGate: gate,

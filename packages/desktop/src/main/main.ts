@@ -49,6 +49,7 @@ import {
   SkillsLoaderRuntime,
 } from '@shanhai/plugins';
 import { loadRemoteSettings, registerAutoProject } from '@shanhai/remote';
+import { locateRipgrep } from '@shanhai/retrieval';
 import type { BrowserWindow, WebContents } from 'electron';
 import { wireCheckpointRestoreObserver } from '../ipc/checkpoint-restore-handler.ts';
 import { IpcRouter, type IpcRouterHandle } from '../ipc/ipc-router.ts';
@@ -1650,12 +1651,18 @@ async function ensureBundledRipgrepEnv(metaUrl: string): Promise<void> {
   const exe = process.platform === 'win32' ? 'rg.exe' : 'rg';
   const resourcesPath = (process as unknown as { resourcesPath?: string }).resourcesPath;
   const hereDir = dirname(fileURLToPath(metaUrl));
-  const candidates = [
-    resourcesPath ? join(resourcesPath, 'app.asar.unpacked', 'resources', 'bin', exe) : undefined,
-    resourcesPath ? join(resourcesPath, 'resources', 'bin', exe) : undefined,
-    join(hereDir, '..', '..', 'resources', 'bin', exe),
-    join(hereDir, '..', 'resources', 'bin', exe),
-  ].filter((p): p is string => p !== undefined);
+  // 两种随包布局都支持：resources/bin/rg.exe（单文件）与 resources/bin/rg/rg.exe（目录）
+  const baseDirs = [
+    ...(resourcesPath
+      ? [
+          join(resourcesPath, 'app.asar.unpacked', 'resources', 'bin'),
+          join(resourcesPath, 'resources', 'bin'),
+        ]
+      : []),
+    join(hereDir, '..', '..', 'resources', 'bin'),
+    join(hereDir, '..', 'resources', 'bin'),
+  ];
+  const candidates = baseDirs.flatMap((dir) => [join(dir, exe), join(dir, 'rg', exe)]);
   const fs = await import('node:fs');
   for (const candidate of candidates) {
     try {
@@ -1666,6 +1673,16 @@ async function ensureBundledRipgrepEnv(metaUrl: string): Promise<void> {
     } catch {
       /* swallow */
     }
+  }
+  // 随包与系统都没有 rg：grep 会退化为内置异步扫描（能跑但慢），这里只提示一次
+  try {
+    if (!locateRipgrep().ok) {
+      process.stderr.write(
+        '[shanhai:grep] 未找到 ripgrep：grep 将退化到内置扫描（大仓库明显变慢）。可安装 rg 或设置 SHANHAI_RG_PATH；随包构建可把 rg 放到 resources/bin/rg/\n',
+      );
+    }
+  } catch {
+    /* swallow */
   }
 }
 

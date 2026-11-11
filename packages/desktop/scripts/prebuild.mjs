@@ -188,6 +188,21 @@ try {
   log(`fetch-mingit failed: ${e?.message ?? e} (non-fatal)`);
 }
 
+// ─── 1.6) 随包 ripgrep ─────────────────────────────────────────────────────
+//
+//   grep 优先走 rg；没有 rg 时退化到内置异步扫描（大仓库明显更慢）。
+//   这里只做「本地已有二进制 → resources/bin/rg/」的复制，不联网下载：
+//   缺资源时 warning 并跳过（§0.1 hard rule 10），安装包仍可正常启动。
+try {
+  const copyRg = resolve(here, 'copy-rg.mjs');
+  if (existsSync(copyRg)) {
+    const r = spawnSync(process.execPath, [copyRg], { stdio: 'inherit' });
+    if (r.status !== 0) log(`copy-rg exited with code ${r.status} (non-fatal)`);
+  }
+} catch (e) {
+  log(`copy-rg failed: ${e?.message ?? e} (non-fatal)`);
+}
+
 // ─── 2) 资源占位 sanity check ─────────────────────────────────────────────
 //
 //   §18.1 / §0.4 / §0.1 hard rule 9：download-binaries.ts / download-sqlite-vec.ts 是 scripts/

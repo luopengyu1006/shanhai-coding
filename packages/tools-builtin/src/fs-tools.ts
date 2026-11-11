@@ -1,4 +1,5 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { readdir, readFile, stat } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import {
   err,
@@ -1209,8 +1210,12 @@ function normalizeGlobs(glob: GrepInput['glob']): string[] | undefined {
 // ─── grep 内置兜底 ────────────────────────────────────────────────────────────
 // 没装 ripgrep（或 retrieval 服务未装配）时，用纯 Node 扫描兜底，保证 grep 可用。
 // 语义与 rg 对齐的部分：path / glob(含 ! 排除) / caseInsensitive / fixedStrings /
-// contextLines / offset / maxResults；差异：不读 .gitignore（用固定重目录黑名单）、
-// 单文件上限 2MB、总扫描文件数/时长有硬上限。
+// contextLines / offset / maxResults；差异：只读工作区根目录的 .gitignore（轻量解析）、
+// 单文件上限 2MB、总读取预算 64MB、总扫描文件数/时长有硬上限。
+//
+// 关键约束（§性能）：扫描必须是异步的 —— 同步 readdir/readFile 会把 Electron 主进程
+//   的事件循环卡死（界面无响应），并且会让磁盘读数持续打满。这里改为 fs/promises，
+//   每扫 64 个文件再主动 setImmediate 让出一次，配合字节预算避免读穿 GB 级目录。
 const GREP_FALLBACK_IGNORED_DIRS = new Set([
   'node_modules',
   'dist',
@@ -1231,13 +1236,99 @@ const GREP_FALLBACK_IGNORED_DIRS = new Set([
   '.idea',
   '.gradle',
   '.mvn',
+  '.tox',
+  '.nox',
+  '.mypy_cache',
+  '.ruff_cache',
+  '.pytest_cache',
+  '.agent-venv',
+  'site-packages',
 ]);
 const GREP_FALLBACK_MAX_FILE_BYTES = 2 * 1024 * 1024;
 const GREP_FALLBACK_MAX_SCAN_FILES = 50_000;
 const GREP_FALLBACK_DEADLINE_MS = 20_000;
+// 总读取预算：即使没到 20s，也不能把 GB 级目录读穿（磁盘读数会持续打满）
+const GREP_FALLBACK_MAX_TOTAL_BYTES = 64 * 1024 * 1024;
+const GREP_FALLBACK_YIELD_EVERY = 64;
+// 兜底降级提示只打一次，避免每次 grep 都刷屏
+let grepFallbackWarned = false;
+
+/** venv / venv2 / .venv-old / .agent-venv / agent_venv 等虚拟环境目录一律跳过 */
+function isIgnoredFallbackDir(name: string): boolean {
+  if (GREP_FALLBACK_IGNORED_DIRS.has(name)) return true;
+  const lower = name.toLowerCase();
+  return (
+    lower.startsWith('venv') ||
+    lower.endsWith('-venv') ||
+    lower.endsWith('_venv') ||
+    lower === 'site-packages'
+  );
+}
+
+interface IgnoreRule {
+  re: RegExp;
+  dirOnly: boolean;
+}
 
 function escapeRegexSource(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * 轻量 .gitignore 解析：只处理最常见形态（目录 / 名称 / * 通配 / ** 递归 / 前导 /）。
+ *   刻意不支持 `!` 取反（直接忽略该行）—— 兜底只求「少扫大目录」，多扫漏扫都可接受。
+ */
+function compileIgnoreRules(text: string): IgnoreRule[] {
+  const rules: IgnoreRule[] = [];
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (line === '' || line.startsWith('#') || line.startsWith('!')) continue;
+    const dirOnly = line.endsWith('/');
+    let body = dirOnly ? line.replace(/\/+$/, '') : line;
+    if (body === '') continue;
+    const anchored = body.startsWith('/');
+    if (anchored) body = body.slice(1);
+    let src = '';
+    for (let i = 0; i < body.length; i += 1) {
+      const ch = body[i]!;
+      if (ch === '*') {
+        if (body[i + 1] === '*') {
+          src += '.*';
+          i += 1;
+          if (body[i + 1] === '/') i += 1;
+        } else {
+          src += '[^/]*';
+        }
+      } else if (ch === '?') {
+        src += '[^/]';
+      } else {
+        src += escapeRegexSource(ch);
+      }
+    }
+    const prefix = anchored || body.includes('/') ? '^' : '(^|.*/)';
+    rules.push({ re: new RegExp(`${prefix}${src}(/|$)`), dirOnly });
+  }
+  return rules;
+}
+
+function matchesIgnoreRules(
+  rules: readonly IgnoreRule[],
+  relPath: string,
+  isDir: boolean,
+): boolean {
+  for (const rule of rules) {
+    if (rule.dirOnly && !isDir) continue;
+    if (rule.re.test(relPath)) return true;
+  }
+  return false;
+}
+
+async function loadGitignoreRules(base: string): Promise<IgnoreRule[]> {
+  try {
+    return compileIgnoreRules(await readFile(join(base, '.gitignore'), 'utf-8'));
+  } catch {
+    return [];
+  }
 }
 
 interface BuiltinGrepOptions {
@@ -1256,7 +1347,7 @@ interface BuiltinGrepResult {
   totalMatches?: number;
 }
 
-function runBuiltinGrep(o: BuiltinGrepOptions): BuiltinGrepResult {
+async function runBuiltinGrep(o: BuiltinGrepOptions): Promise<BuiltinGrepResult> {
   const hits: GrepHit[] = [];
   const seen = new Set<string>();
   const deadline = Date.now() + GREP_FALLBACK_DEADLINE_MS;
@@ -1265,6 +1356,8 @@ function runBuiltinGrep(o: BuiltinGrepOptions): BuiltinGrepResult {
   let stopped = false;
   let moreFound = false;
   let scannedFiles = 0;
+  let consumedBytes = 0;
+  let filesSinceYield = 0;
 
   const passesGlob = (rel: string, name: string): boolean => {
     const relNorm = rel.replace(/\\/g, '/');
@@ -1288,26 +1381,37 @@ function runBuiltinGrep(o: BuiltinGrepOptions): BuiltinGrepResult {
     hits.push({ file, line, column, text, ...(isContext ? { isContext: true } : {}) });
   };
 
-  const scanFile = (file: string): void => {
+  const overBudget = (): boolean =>
+    scannedFiles > GREP_FALLBACK_MAX_SCAN_FILES ||
+    Date.now() > deadline ||
+    consumedBytes >= GREP_FALLBACK_MAX_TOTAL_BYTES;
+
+  const scanFile = async (file: string): Promise<void> => {
     if (stopped) return;
     scannedFiles += 1;
-    if (scannedFiles > GREP_FALLBACK_MAX_SCAN_FILES || Date.now() > deadline) {
+    if (overBudget()) {
       stopped = true;
       return;
     }
     let size = 0;
     try {
-      size = statSync(file).size;
+      size = (await stat(file)).size;
     } catch {
       return;
     }
     if (size > GREP_FALLBACK_MAX_FILE_BYTES) return;
+    if (consumedBytes + size > GREP_FALLBACK_MAX_TOTAL_BYTES) {
+      consumedBytes = GREP_FALLBACK_MAX_TOTAL_BYTES;
+      stopped = true;
+      return;
+    }
     let text = '';
     try {
-      text = readFileSync(file, 'utf-8');
+      text = await readFile(file, 'utf-8');
     } catch {
       return;
     }
+    consumedBytes += size;
     if (text.indexOf('\u0000') !== -1) return; // 二进制文件跳过
     const lines = text.split(/\r?\n/);
     for (let i = 0; i < lines.length; i += 1) {
@@ -1331,11 +1435,12 @@ function runBuiltinGrep(o: BuiltinGrepOptions): BuiltinGrepResult {
     }
   };
 
-  const walk = (dir: string): void => {
+  const rules: IgnoreRule[] = [];
+  const walk = async (dir: string): Promise<void> => {
     if (stopped) return;
     let entries: import('node:fs').Dirent[];
     try {
-      entries = readdirSync(dir, { withFileTypes: true });
+      entries = await readdir(dir, { withFileTypes: true });
     } catch {
       return;
     }
@@ -1345,31 +1450,41 @@ function runBuiltinGrep(o: BuiltinGrepOptions): BuiltinGrepResult {
       if (e.isSymbolicLink()) continue;
       const full = join(dir, e.name);
       if (e.isDirectory()) {
-        if (GREP_FALLBACK_IGNORED_DIRS.has(e.name)) continue;
-        walk(full);
+        if (isIgnoredFallbackDir(e.name)) continue;
+        const relDir = `${relative(o.base, full).replace(/\\/g, '/')}/`;
+        if (matchesIgnoreRules(rules, relDir, true)) continue;
+        await walk(full);
         continue;
       }
       if (!e.isFile()) continue;
       if (!passesGlob(relative(o.base, full), e.name)) continue;
-      scanFile(full);
+      await scanFile(full);
+      filesSinceYield += 1;
+      if (filesSinceYield >= GREP_FALLBACK_YIELD_EVERY) {
+        filesSinceYield = 0;
+        // 主动让出事件循环：避免长扫描把主进程的 IPC / 渲染通信饿死
+        await new Promise<void>((r) => setImmediate(r));
+        if (Date.now() > deadline) stopped = true;
+      }
     }
   };
 
   let baseIsFile = false;
   try {
-    baseIsFile = statSync(o.base).isFile();
+    baseIsFile = (await stat(o.base)).isFile();
   } catch {
     /* 由调用方先校验存在性 */
   }
   if (baseIsFile) {
     const name = o.base.split(/[\\/]/).pop() ?? '';
-    if (passesGlob(name, name)) scanFile(o.base);
+    if (passesGlob(name, name)) await scanFile(o.base);
   } else {
-    walk(o.base);
+    rules.push(...(await loadGitignoreRules(o.base)));
+    await walk(o.base);
   }
 
   const hitCount = hits.filter((h) => h.isContext !== true).length;
-  // 扫描被上限/超时打断时无法确认真实总数；只有完整扫完才给 totalMatches
+  // 扫描被上限/超时/字节预算打断时无法确认真实总数；只有完整扫完才给 totalMatches
   const totalMatches = stopped ? undefined : matchCount;
   const hasMore = moreFound || (stopped && hitCount > 0);
   return { hits, hasMore, ...(totalMatches !== undefined ? { totalMatches } : {}) };
@@ -1619,9 +1734,15 @@ export const grepTool: Tool<GrepInput, GrepOutput> = {
     const globs = normalizeGlobs(input.glob);
 
     // 没装 rg / retrieval 未装配时的内置兜底：用纯 Node 扫描，保证 grep 仍然可用
-    const runFallback = (): Result<GrepOutput> => {
+    const runFallback = async (): Promise<Result<GrepOutput>> => {
       if (!existsSync(base)) {
         return err(new ToolExecutionError({ message: `not found: ${base}` }));
+      }
+      if (!grepFallbackWarned) {
+        grepFallbackWarned = true;
+        process.stderr.write(
+          '[shanhai:grep] ripgrep 不可用，grep 已退化到内置扫描（大仓库明显变慢；安装 rg 或设置 SHANHAI_RG_PATH 可恢复）\n',
+        );
       }
       let re: RegExp;
       try {
@@ -1653,12 +1774,20 @@ export const grepTool: Tool<GrepInput, GrepOutput> = {
           include.push(globToRegExp(g));
         }
       }
-      const out = runBuiltinGrep({ base, re, include, exclude, contextLines, offset, maxResults });
+      const out = await runBuiltinGrep({
+        base,
+        re,
+        include,
+        exclude,
+        contextLines,
+        offset,
+        maxResults,
+      });
       return ok(formatGrepOutput(out.hits, out.hasMore, out.totalMatches, offset));
     };
 
     const rg: RipgrepSearchService | undefined = ctx.services.retrieval;
-    if (!rg) return runFallback();
+    if (!rg) return await runFallback();
 
     let result: Awaited<ReturnType<RipgrepSearchService['search']>>;
     try {
@@ -1676,7 +1805,7 @@ export const grepTool: Tool<GrepInput, GrepOutput> = {
     } catch (e) {
       // rg 缺失/版本不兼容不阻断搜索：降级到内置扫描
       if (e instanceof RgNotFoundError || e instanceof RgVersionIncompatibleError) {
-        return runFallback();
+        return await runFallback();
       }
       return err(mapGrepError(e));
     }

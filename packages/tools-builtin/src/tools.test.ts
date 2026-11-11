@@ -292,6 +292,43 @@ describe('M1 core tools', () => {
     }
   });
 
+  it('builtin grep skips venv / site-packages / .gitignore-listed dirs', async () => {
+    mkdirSync(join(dir, 'venv2', 'lib'), { recursive: true });
+    writeFileSync(join(dir, 'venv2', 'lib', 'dep.ts'), 'SECRET_NEEDLE\n');
+    mkdirSync(join(dir, 'site-packages'));
+    writeFileSync(join(dir, 'site-packages', 'pkg.ts'), 'SECRET_NEEDLE\n');
+    mkdirSync(join(dir, 'generated'));
+    writeFileSync(join(dir, 'generated', 'gen.ts'), 'SECRET_NEEDLE\n');
+    writeFileSync(join(dir, '.gitignore'), 'generated/\n');
+    writeFileSync(join(dir, 'src', 'hit.ts'), 'SECRET_NEEDLE\n');
+    const { ctx } = makeCtx(dir);
+    const r = await runTool(grepTool, { pattern: 'SECRET_NEEDLE', path: dir }, ctx);
+    expect(r.ok).toBe(true);
+    if (r.ok) {
+      const files = r.value.hits.map((h) => h.file.replace(/\\/g, '/'));
+      expect(files.some((f) => f.endsWith('src/hit.ts'))).toBe(true);
+      expect(files.some((f) => f.includes('venv2'))).toBe(false);
+      expect(files.some((f) => f.includes('site-packages'))).toBe(false);
+      expect(files.some((f) => f.includes('generated'))).toBe(false);
+    }
+  });
+
+  it('builtin grep scan yields to the event loop (timers still fire)', async () => {
+    for (let i = 0; i < 200; i += 1) {
+      writeFileSync(join(dir, `many-${i}.txt`), 'no match here\n');
+    }
+    let timerFired = false;
+    const timer = setTimeout(() => {
+      timerFired = true;
+    }, 0);
+    const { ctx } = makeCtx(dir);
+    const r = await runTool(grepTool, { pattern: 'NOT_PRESENT_ANYWHERE', path: dir }, ctx);
+    await new Promise<void>((res) => setImmediate(res));
+    clearTimeout(timer);
+    expect(r.ok).toBe(true);
+    expect(timerFired).toBe(true);
+  });
+
   it('builtin grep honors offset / maxResults pagination', async () => {
     writeFileSync(join(dir, 'multi.txt'), 'x1\nx2\nx3\n');
     const { ctx } = makeCtx(dir);
