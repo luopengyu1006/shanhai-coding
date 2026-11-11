@@ -23,6 +23,7 @@
 import type { RunId, SessionId, UserQuestion } from '@shanhai/contracts';
 import type { ReactNode } from 'react';
 import { useMemo, useState } from 'react';
+import { createPortal } from 'react-dom';
 
 /** UI 固定追加的「其他」项：模型不能自定义，也不会出现在 answers 里 */
 const CUSTOM_LABEL = '其他（自行输入）';
@@ -89,6 +90,8 @@ export function AskUserDialog({
   const [selected, setSelected] = useState<Record<string, string | string[]>>({});
   const [custom, setCustom] = useState<Record<string, string>>({});
   const [minimized, setMinimized] = useState(false);
+  // 收起动画进行中：卡片先缩向左下角，animationend 后再切到胶囊
+  const [minimizing, setMinimizing] = useState(false);
   // 同一组件可能被连续复用给不同提问：requestId 变化时清空草稿与最小化状态
   const [draftRequestId, setDraftRequestId] = useState(requestId);
   if (draftRequestId !== requestId) {
@@ -96,6 +99,7 @@ export function AskUserDialog({
     setSelected({});
     setCustom({});
     setMinimized(false);
+    setMinimizing(false);
   }
 
   const isCustomPicked = (i: number): boolean => isCustomSelected(selected[String(i)]);
@@ -116,23 +120,29 @@ export function AskUserDialog({
 
   if (!visible) return null;
 
-  // 最小化：只留一个悬浮胶囊，方便先去看推演路径再回来回答
+  // 最小化：只留一个悬浮胶囊，方便先去看推演路径再回来回答。
+  //   胶囊 Portal 到输入区的锚点（「令 / 径」上方），让用户知道“收去哪了”。
   if (minimized) {
-    return (
+    const pill = (
       <div className="ask-user-minimized" data-testid="ask-user-minimized">
         <button
           type="button"
           className="ask-user-minimized-button"
           onClick={() => setMinimized(false)}
           data-testid="ask-user-restore"
+          title="展开提问卡片"
         >
           <span className="ask-user-minimized-seal" aria-hidden="true">
             问
           </span>
-          <span>模型在等你回答（点击展开）</span>
+          <span className="ask-user-minimized-text">模型在等你回答</span>
+          <span className="ask-user-minimized-action">展开</span>
         </button>
       </div>
     );
+    const anchor =
+      typeof document === 'undefined' ? null : document.querySelector('[data-ask-user-anchor]');
+    return anchor ? createPortal(pill, anchor) : pill;
   }
 
   function handleSingle(i: number, label: string) {
@@ -168,8 +178,17 @@ export function AskUserDialog({
       aria-label="ask_user — 模型向你提问"
       className="ask-user-dialog"
       data-testid="ask-user-dialog"
+      data-minimizing={minimizing ? 'true' : 'false'}
     >
-      <div className="ask-user-card">
+      <div
+        className="ask-user-card"
+        onAnimationEnd={() => {
+          if (minimizing) {
+            setMinimizing(false);
+            setMinimized(true);
+          }
+        }}
+      >
         <header className="ask-user-card-head">
           <span className="ask-user-seal" aria-hidden="true">
             问
@@ -181,12 +200,15 @@ export function AskUserDialog({
           <button
             type="button"
             className="ask-user-minimize"
-            onClick={() => setMinimized(true)}
+            onClick={() => setMinimizing(true)}
+            disabled={minimizing}
             data-testid="ask-user-minimize"
             aria-label="最小化提问卡片"
             title="最小化（先去看推演路径）"
           >
-            —
+            <svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true" focusable="false">
+              <path d="M3.2 7h7.6" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
+            </svg>
           </button>
         </header>
 

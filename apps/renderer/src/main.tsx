@@ -1212,6 +1212,8 @@ function ZhCenterColumn(props: {
           />
         ) : null}
         <div className="zh-input-wrap">
+          {/* ask_user 最小化胶囊的锚点：Portal 到这里，落在「令 / 径」上方 */}
+          <div className="zh-ask-user-anchor" data-ask-user-anchor aria-hidden="true" />
           <InputBox
             // §P2-A：以 activeSessionId 作为草稿命名空间。
             //   - active=null → '__unbound'（新建态草稿）

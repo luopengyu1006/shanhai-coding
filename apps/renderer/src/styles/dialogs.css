@@ -226,18 +226,25 @@
   min-width: 0;
 }
 
-/* 最小化：把整张卡收成右下角胶囊，先去看推演路径 */
+/* 最小化：把整张卡收成输入区左上方（「令 / 径」上方）的胶囊，先去看推演路径 */
 .ask-user-minimize {
   flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   width: 28px;
   height: 28px;
+  padding: 0;
   border-radius: 4px;
   border: 1px solid var(--zh-ink-dim);
   background: transparent;
   color: var(--zh-ink-soft);
-  font-size: 15px;
-  line-height: 1;
   cursor: pointer;
+}
+
+.ask-user-minimize:disabled {
+  opacity: 0.4;
+  cursor: default;
 }
 
 .ask-user-minimize:hover {
@@ -246,11 +253,56 @@
   background: var(--zh-bronze-soft);
 }
 
+/* 收起动画：整卡缩向输入区左下角，落点与「令 / 径」上方的胶囊一致 */
+.ask-user-dialog[data-minimizing="true"] {
+  animation: zh-ask-user-overlay-out 200ms ease forwards;
+  pointer-events: none;
+}
+
+.ask-user-dialog[data-minimizing="true"] .ask-user-card {
+  animation: zh-ask-user-card-out 200ms cubic-bezier(0.4, 0, 0.2, 1) forwards;
+  transform-origin: 8% 92%;
+}
+
+@keyframes zh-ask-user-overlay-out {
+  to {
+    opacity: 0;
+  }
+}
+
+@keyframes zh-ask-user-card-out {
+  to {
+    opacity: 0;
+    transform: translate(-38vw, 34vh) scale(0.18);
+  }
+}
+
+/* 最小化后的胶囊：优先 Portal 到输入区锚点（「令 / 径」上方）；
+   没有锚点时退回视口左下角。 */
 .ask-user-minimized {
   position: fixed;
-  right: 24px;
-  bottom: 88px;
+  left: 24px;
+  bottom: 120px;
   z-index: 60;
+  animation: zh-ask-user-pill-in 220ms var(--zh-ease);
+}
+
+.zh-ask-user-anchor .ask-user-minimized {
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  animation: zh-ask-user-pill-in 220ms var(--zh-ease);
+}
+
+@keyframes zh-ask-user-pill-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.9);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
 }
 
 .ask-user-minimized-button {
@@ -265,10 +317,38 @@
   font-size: 12px;
   cursor: pointer;
   box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35);
+  animation: zh-ask-user-pill-pulse 1.4s ease-out 1;
+}
+
+@keyframes zh-ask-user-pill-pulse {
+  0% {
+    box-shadow:
+      0 0 0 0 var(--zh-bronze-glow),
+      0 6px 18px rgba(0, 0, 0, 0.35);
+  }
+  100% {
+    box-shadow:
+      0 0 0 10px transparent,
+      0 6px 18px rgba(0, 0, 0, 0.35);
+  }
+}
+
+.ask-user-minimized-action {
+  color: var(--zh-bronze-strong);
 }
 
 .ask-user-minimized-button:hover {
   background: var(--zh-bronze-soft);
+}
+
+/* 减少动效时保留 1ms 动画：组件依赖 animationend 切换到胶囊 */
+@media (prefers-reduced-motion: reduce) {
+  .ask-user-dialog[data-minimizing="true"],
+  .ask-user-dialog[data-minimizing="true"] .ask-user-card,
+  .ask-user-minimized,
+  .ask-user-minimized-button {
+    animation-duration: 1ms;
+  }
 }
 
 .ask-user-minimized-seal {

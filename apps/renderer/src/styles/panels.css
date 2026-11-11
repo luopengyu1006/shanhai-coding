@@ -658,6 +658,21 @@
   display: flex;
   flex-direction: column;
   gap: 10px;
+  position: relative;
+}
+
+/* ask_user 最小化胶囊的落点：输入框上方、与「令 / 径」同一左边界 */
+.zh-ask-user-anchor {
+  position: absolute;
+  left: 0;
+  bottom: calc(100% + 8px);
+  width: 0;
+  height: 0;
+  pointer-events: none;
+}
+
+.zh-ask-user-anchor .ask-user-minimized {
+  pointer-events: auto;
 }
 
 /* ── P1：运行中排队消息条 ─────────────────────────────────── */
