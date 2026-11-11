@@ -35,6 +35,16 @@ export function isCustomSelected(value: string | string[] | undefined): boolean 
 }
 
 /**
+ * 是否要清空草稿。
+ *   - requestId 变成空串只表示「当前会话暂时没有挂起提问」（例如切到别的会话），
+ *     此时组件仍然 mounted，必须保留已选内容，切回来才能继续作答。
+ *   - 只有真正切换到另一条提问（非空且不同）才清空。
+ */
+export function shouldResetAskDraft(prevRequestId: string, nextRequestId: string): boolean {
+  return prevRequestId !== '' && nextRequestId !== '' && prevRequestId !== nextRequestId;
+}
+
+/**
  * 把 UI 选择整理成提交载荷：
  *   answers = 选中的选项标签（逗号分隔，不含「其他」）
  *   custom  = 「其他」里填的文本（仅在该项被勾选时提交）
@@ -92,14 +102,18 @@ export function AskUserDialog({
   const [minimized, setMinimized] = useState(false);
   // 收起动画进行中：卡片先缩向左下角，animationend 后再切到胶囊
   const [minimizing, setMinimizing] = useState(false);
-  // 同一组件可能被连续复用给不同提问：requestId 变化时清空草稿与最小化状态
+  // 同一组件可能被连续复用给不同提问：只在「换了另一条非空提问」时清空草稿。
+  //   切到别的会话（requestId 临时变成 ''）不能清空，也不能把 draftRequestId 覆盖成 ''，
+  //   否则切回来会被误判成「新提问」而清空。
   const [draftRequestId, setDraftRequestId] = useState(requestId);
-  if (draftRequestId !== requestId) {
+  if (requestId !== '' && requestId !== draftRequestId) {
+    if (shouldResetAskDraft(draftRequestId, requestId)) {
+      setSelected({});
+      setCustom({});
+      setMinimized(false);
+      setMinimizing(false);
+    }
     setDraftRequestId(requestId);
-    setSelected({});
-    setCustom({});
-    setMinimized(false);
-    setMinimizing(false);
   }
 
   const isCustomPicked = (i: number): boolean => isCustomSelected(selected[String(i)]);

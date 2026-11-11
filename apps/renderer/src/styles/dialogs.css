@@ -278,12 +278,15 @@
 }
 
 /* 最小化后的胶囊：优先 Portal 到输入区锚点（「令 / 径」上方）；
-   没有锚点时退回视口左下角。 */
+   没有锚点时退回视口左下角。max-content 防止父级 0 宽导致文字换行。 */
 .ask-user-minimized {
   position: fixed;
   left: 24px;
   bottom: 120px;
   z-index: 60;
+  width: max-content;
+  max-width: calc(100vw - 48px);
+  white-space: nowrap;
   animation: zh-ask-user-pill-in 220ms var(--zh-ease);
 }
 
@@ -291,6 +294,7 @@
   position: absolute;
   left: 0;
   bottom: 0;
+  width: max-content;
   animation: zh-ask-user-pill-in 220ms var(--zh-ease);
 }
 
@@ -306,18 +310,49 @@
 }
 
 .ask-user-minimized-button {
+  position: relative;
   display: inline-flex;
   align-items: center;
   gap: 8px;
   padding: 8px 12px;
   border-radius: 999px;
-  border: 1px solid var(--zh-bronze);
-  background: var(--zh-bg-card);
+  white-space: nowrap;
   color: var(--zh-ink);
   font-size: 12px;
   cursor: pointer;
+  /* 双层背景：内层填充卡面，外层 conic-gradient 作为滚动渐变边框 */
+  border: 1px solid transparent;
+  background:
+    linear-gradient(var(--zh-bg-card), var(--zh-bg-card)) padding-box,
+    conic-gradient(
+      from var(--zh-pill-angle, 0deg),
+      var(--zh-bronze),
+      var(--zh-vermilion),
+      var(--zh-bronze)
+    )
+    border-box;
   box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35);
-  animation: zh-ask-user-pill-pulse 1.4s ease-out 1;
+  animation:
+    zh-ask-user-pill-pulse 1.4s ease-out 1,
+    zh-ask-user-border-spin 4s linear infinite;
+}
+
+/* 渐变边框旋转：现代 Chromium / Electron 支持 @property 插值 */
+@property --zh-pill-angle {
+  syntax: "<angle>";
+  initial-value: 0deg;
+  inherits: false;
+}
+
+@keyframes zh-ask-user-border-spin {
+  to {
+    --zh-pill-angle: 360deg;
+  }
+}
+
+.ask-user-minimized-text {
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 @keyframes zh-ask-user-pill-pulse {
@@ -335,19 +370,24 @@
 
 .ask-user-minimized-action {
   color: var(--zh-bronze-strong);
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .ask-user-minimized-button:hover {
-  background: var(--zh-bronze-soft);
+  filter: brightness(1.12);
 }
 
-/* 减少动效时保留 1ms 动画：组件依赖 animationend 切换到胶囊 */
+/* 减少动效：收起动画保留 1ms（组件依赖 animationend 切换），胶囊装饰动效直接关闭 */
 @media (prefers-reduced-motion: reduce) {
   .ask-user-dialog[data-minimizing="true"],
-  .ask-user-dialog[data-minimizing="true"] .ask-user-card,
+  .ask-user-dialog[data-minimizing="true"] .ask-user-card {
+    animation-duration: 1ms;
+  }
+
   .ask-user-minimized,
   .ask-user-minimized-button {
-    animation-duration: 1ms;
+    animation: none;
   }
 }
 

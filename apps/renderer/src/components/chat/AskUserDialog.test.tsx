@@ -5,7 +5,12 @@
 import type { RunId, SessionId, UserQuestion } from '@shanhai/contracts';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
-import { AskUserDialog, buildAskUserAnswerPayload, isCustomSelected } from './AskUserDialog.tsx';
+import {
+  AskUserDialog,
+  buildAskUserAnswerPayload,
+  isCustomSelected,
+  shouldResetAskDraft,
+} from './AskUserDialog.tsx';
 
 const sessionId = 's-test' as SessionId;
 const runId = 'r-test' as RunId;
@@ -93,6 +98,17 @@ describe('components/chat/AskUserDialog', () => {
     expect(isCustomSelected(['pino', '其他（自行输入）'])).toBe(true);
     expect(isCustomSelected('pino')).toBe(false);
     expect(isCustomSelected(undefined)).toBe(false);
+  });
+
+  it('shouldResetAskDraft：切走会话不清草稿，换新提问才清', () => {
+    // 切到别的会话：requestId 变空 → 保留草稿
+    expect(shouldResetAskDraft('req-1', '')).toBe(false);
+    // 切回来：requestId 恢复 → 保留草稿
+    expect(shouldResetAskDraft('', 'req-1')).toBe(false);
+    // 同一条提问 → 不动
+    expect(shouldResetAskDraft('req-1', 'req-1')).toBe(false);
+    // 换成另一条提问 → 清空
+    expect(shouldResetAskDraft('req-1', 'req-2')).toBe(true);
   });
 
   it('buildAskUserAnswerPayload：选项与自定义文本分开，空文本不提交', () => {
