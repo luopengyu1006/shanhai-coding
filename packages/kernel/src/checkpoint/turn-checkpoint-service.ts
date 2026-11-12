@@ -677,7 +677,7 @@ export class TurnCheckpointService {
     }
     let analysis: { files: CheckpointPlanFile[]; conflicts: string[]; degraded: boolean };
     try {
-      analysis = cp.kind === 'ask' ? await this.analyzeAskAnchor(cp) : await this.analyzeFiles(cp);
+      analysis = await this.analyzeFiles(cp);
     } catch (e) {
       return {
         checkpointId,
@@ -740,9 +740,7 @@ export class TurnCheckpointService {
       try {
         analysis = !cp.pre_commit
           ? { files: [], conflicts: [], degraded: false }
-          : isAsk
-            ? await this.analyzeAskAnchor(cp)
-            : await this.analyzeFiles(cp);
+          : await this.analyzeFiles(cp);
       } catch (e) {
         throw new CheckpointError(
           'E_CHECKPOINT_PLAN_FAILED',
@@ -895,29 +893,17 @@ export class TurnCheckpointService {
   // ─── 4. 文件分析（归属 + 三方合并） ───────────────────────
 
   /**
-   * 方案 B：提问点回退的差异分析。
-   *   pre_tree 是「提问那一刻」的完整工作区快照 —— 提问之前本轮的写入已经包含
-   *   在里面，所以 pre_tree → 当前工作区 的全量差异**恰好**就是提问之后发生的
-   *   改动（包括重新作答那一轮的写入）。这些改动都应当撤销，按 diff 给出的
-   *   revert 动作直接还原即可，不需要三方合并（不会有「谁的改动」歧义）。
+   * 普通轮次与提问点共用同一套归属 + 三方合并分析。
+   *
+   *   * 归属：只把「本会话在目标点之后真正写过的文件」纳入回退范围 ——
+   *     提问前本轮的写入在 pre_tree 里，提问后重新作答的写入会形成新的一轮
+   *     （resume 后第一次写由 beforeWrite 懒建 beginTurn），因此都能落到
+   *     本会话的 pre/post 差集里；别的会话在同一目录的改动不会被算进来。
+   *   * 三方合并：base 取最近的完整快照，用来识别「别人之后又改过同一文件」，
+   *     能合并就合并、重叠就报冲突，绝不静默覆盖其他会话的成果。
+   *
+   *   只有照片段缺失（有 pre 无 post）时才退化为全量差异，并显式标记 degraded。
    */
-  private async analyzeAskAnchor(cp: TurnCheckpoint): Promise<{
-    files: CheckpointPlanFile[];
-    conflicts: string[];
-    degraded: boolean;
-  }> {
-    if (!cp.pre_tree) return { files: [], conflicts: [], degraded: false };
-    const ws = cp.workspace_root;
-    const current = await this.git.writeWorkingTree(ws, 'verify');
-    const diffs = await this.git.diffTrees(cp.pre_tree, current.tree, ws);
-    const files: CheckpointPlanFile[] = diffs.map((d) => ({
-      path: d.path,
-      // diffTrees 只会产出 added→'delete' / deleted|modified→'restore'，都是 revert 语义
-      action: d.action as CheckpointFileAction,
-    }));
-    files.sort((a, b) => a.path.localeCompare(b.path));
-    return { files, conflicts: [], degraded: false };
-  }
 
   /**
    * 三方合并基线：目标点及之后「最近一次完整轮」的 post 快照。
@@ -925,10 +911,13 @@ export class TurnCheckpointService {
    *     （有 pre 无 post）时，上一轮的 post 往往正好等于目标轮的 pre，
    *     合并会判定「无需变更」→ 回退静默不还原任何文件。
    *   * 目标点之后没有任何完整轮 → 返回 null，调用方退化为直接还原。
+   *   * 提问点锚点自身要跳过：它的 post 恒等于 pre（不是「之后的完整轮」），
+   *     若被当成 base，三方合并会把所有改动都判定为 unchanged。
    */
   private baseCommitOf(cp: TurnCheckpoint): string | null {
     let base: string | null = null;
     for (const turn of this.repo.listTurnsAtOrAfter(cp.session_id, cp.created_at)) {
+      if (turn.id === cp.id && turn.kind === 'ask') continue;
       if (turn.post_commit !== null && turn.post_tree !== null) base = turn.post_commit;
     }
     return base;

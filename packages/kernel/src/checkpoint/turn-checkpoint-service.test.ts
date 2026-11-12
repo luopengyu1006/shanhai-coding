@@ -773,9 +773,28 @@ describe('TurnCheckpointService', () => {
     expect(askId).toBeTruthy();
 
     // 3) 用户作答后继续跑：又改了 before.txt 并新写 after.txt
+    //    resume 后的第一次写会经 beforeWrite 懒建新的一轮回退点（真实链路），
+    //    这一轮的 pre/post 才让「提问之后的写入」可被精确归属。
+    await service.barrier.beforeWrite({
+      sessionId: sid,
+      runId: 'r2' as never,
+      workspaceRoot: ws,
+      toolName: 'write_file',
+      permission: 'write',
+      args: { path: join(ws, 'before.txt') },
+    });
+    await service.barrier.beforeWrite({
+      sessionId: sid,
+      runId: 'r2' as never,
+      workspaceRoot: ws,
+      toolName: 'write_file',
+      permission: 'write',
+      args: { path: join(ws, 'after.txt') },
+    });
     events.append(sid, { type: 'message.appended', message: { role: 'user' } } as never);
     write(ws, 'before.txt', 'v2');
     write(ws, 'after.txt', 'a1');
+    await service.finalizeTurn({ sessionId: sid, runId: 'r2' as never, workspaceRoot: ws });
 
     const plan = await service.plan(sid, askId as string);
     expect(plan.files.map((f) => `${f.path}:${f.action}`)).toEqual([
@@ -802,6 +821,44 @@ describe('TurnCheckpointService', () => {
     const payload = service.loadAskAnchorPayload(sid, askId as string);
     expect(payload?.llmToolCallId).toBe('call_1');
     expect(payload?.messageLog).toHaveLength(2);
+  });
+  it('提问点：本会话没有写入 → 回退清单为空，不包含其他会话后来改的文件', async () => {
+    const ws = temp('sh-turn-ws-');
+    const dataDir = temp('sh-turn-data-');
+    write(ws, 'mine.txt', 'm0');
+    write(ws, 'other.txt', 'o0');
+    const events = fakeEvents();
+    const sid = asSessionId('s_ask_idle');
+    const { service } = makeService({ dataDir, events });
+
+    const askId = await service.recordAskAnchor({
+      sessionId: sid,
+      runId: 'r1' as never,
+      workspaceRoot: ws,
+      requestId: 'h1',
+      toolCallId: 't1' as never,
+      llmToolCallId: 'call_1',
+      questions: [
+        {
+          question: '选哪个方案？',
+          header: '方案',
+          options: [{ label: 'A', description: '方案 A' }],
+          multiSelect: false,
+        },
+      ],
+      messageLog: [{ role: 'assistant', content: '需要确认一下' }] as never,
+      seqAtSuspend: events.lastSeq(sid),
+    });
+    expect(askId).toBeTruthy();
+
+    // 另一个会话（同一目录）在提问之后继续写文件：不属于本会话，必须被排除
+    write(ws, 'other.txt', 'o1');
+
+    const plan = await service.plan(sid, askId as string);
+    expect(plan.files).toEqual([]);
+    expect(plan.conflicts).toEqual([]);
+    expect(plan.degraded).toBe(false);
+    expect(plan.canRollback).toBe(true);
   });
 });
 

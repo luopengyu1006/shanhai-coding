@@ -173,6 +173,31 @@ describe('TurnSnapshotStore（影子 git，隔离用户仓库）', () => {
     expect(diff.find((d) => d.path === 'unchanged.txt')).toBeUndefined();
   });
 
+  it('新增 .gitignore 后，全量树 / 差异都不再带着历史遗留的已忽略文件', async () => {
+    const ws = makeTemp('sh-ws-');
+    const storage = makeTemp('sh-store-');
+    write(ws, 'src/a.txt', 'v1');
+    write(ws, 'build/out.txt', 'artifact');
+    const store = new TurnSnapshotStore({ storageDir: storage });
+
+    // 先在没有忽略规则时全量捕获一次：build/out.txt 进了 shadow index
+    const before = await store.capture(ws, { message: 'pre', indexKey: 'pre' });
+
+    // 之后补上忽略规则（真实场景：打包产物 / 文档目录后来才被 ignore）
+    write(ws, '.gitignore', 'build/\n');
+
+    const current = await store.writeWorkingTree(ws, 'verify');
+    const diff = await store.diffTrees(before.tree, current.tree, ws);
+    expect(diff.map((d) => d.path)).not.toContain('build/out.txt');
+
+    // 再全量捕获：新树扁平化后也不该再出现这些幽灵条目
+    const after = await store.capture(ws, { message: 'pre2', indexKey: 'pre' });
+    const diff2 = await store.diffTrees(before.tree, after.tree, ws);
+    expect(diff2.map((d) => d.path)).not.toContain('build/out.txt');
+    // 正常源码文件不能被误伤
+    expect(diff2.map((d) => d.path)).not.toContain('src/a.txt');
+  });
+
   it('陈旧 index 锁自愈：超过 10 分钟的 index-*.lock 会被清掉', async () => {
     const ws = makeTemp('sh-ws-');
     const storage = makeTemp('sh-store-');

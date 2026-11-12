@@ -110,6 +110,15 @@ const STALE_LOCK_MS = 10 * 60 * 1000;
 
 const DEFAULT_MAX_MERGE_BYTES = 2 * 1024 * 1024;
 
+/**
+ * `git add -A --ignore-errors` 的「静默失败」特征：
+ *   - unable to index file <path>
+ *   - failed to insert into database
+ *   - insufficient permission for adding an object ...
+ * 命中即说明 index 没有真正刷新，快照树不可信。
+ */
+const ADD_INDEX_ERROR = /unable to index file|failed to insert into database|insufficient permission/i;
+
 class Mutex {
   private tail: Promise<void> = Promise.resolve();
   run<T>(fn: () => Promise<T>): Promise<T> {
@@ -265,7 +274,15 @@ export class TurnSnapshotStore {
         else if (status.startsWith('D')) out.push({ path, action: 'restore' });
         else out.push({ path, action: 'restore' });
       }
-      return out;
+      if (out.length === 0) return out;
+      // 历史快照里可能残留「后来才被 .gitignore 覆盖」的路径（打包产物、文档目录等）。
+      // 这些文件不属于本轮改动，也绝不该被回退动作触碰，这里按当前忽略规则过滤掉。
+      const ignored = await this.ignoredPaths(
+        workspaceRoot,
+        repo,
+        out.map((d) => d.path),
+      );
+      return ignored.size === 0 ? out : out.filter((d) => !ignored.has(d.path));
     });
   }
 
@@ -630,13 +647,89 @@ export class TurnSnapshotStore {
     } else {
       args.push('--', '.');
     }
+    const full = paths === null;
     const r = await this.runGit(args, { gitDir: repo, workTree: workspaceRoot, indexKey });
     if (r.code !== 0) {
       throw new Error(`git add failed: ${r.stderr.trim()}`);
     }
     if (r.stderr.trim().length > 0) {
       this.logger(`[turn-snapshot] git add warnings: ${r.stderr.trim().slice(0, 400)}`);
+      // --ignore-errors 会把「有文件没能写进对象库」也吞成 exit=0：
+      //   这时 index 里仍是旧内容，write-tree 得到的树看起来「没变化」，
+      //   capture 会误判 reused（复用父提交），后续回退就拿着过期基线比对。
+      //   全量快照遇到这种情况改为严格重试，失败则抛错（上层 fail-closed）。
+      if (full && ADD_INDEX_ERROR.test(r.stderr)) {
+        const strict = await this.runGit(['add', '-A', '--', '.'], {
+          gitDir: repo,
+          workTree: workspaceRoot,
+          indexKey,
+        });
+        if (strict.code !== 0) {
+          throw new Error(`git add failed: ${strict.stderr.trim() || r.stderr.trim()}`);
+        }
+      }
     }
+    if (full) await this.pruneIgnoredTracked(workspaceRoot, repo, indexKey);
+  }
+
+  /**
+   * 全量快照前剔除「已在 index 里、但按当前规则应被忽略」的条目。
+   *
+   * 为什么必须做：shadow index 是长期复用的。某个文件曾经没被 .gitignore 覆盖
+   * （或被显式 pathspec add 进来）之后，即使后来加了忽略规则，`git add -A`
+   * 也不会把它从 index 里删掉（文件还在磁盘上），于是：
+   *   * 「当前工作区树」比 pre/ask 快照多出这些幽灵文件 → 回退预检把它们列为
+   *     「本轮新增，需删除」（用户看到一堆没碰过的文件，甚至打包产物 / 其他目录）；
+   *   * 不同 index（pre / verify / 会话）之间的漂移还会让 diff 反向，
+   *     把别的会话的改动当成「本轮改动」列进回退清单。
+   * 这里按 git 自己的忽略判定把它们从 index 中移除，让树只反映「当前可跟踪文件」。
+   */
+  private async pruneIgnoredTracked(
+    workspaceRoot: string,
+    repo: string,
+    indexKey: string,
+  ): Promise<void> {
+    const listed = await this.runGit(
+      ['ls-files', '-i', '-c', '--exclude-standard', '-z', '--', '.'],
+      { gitDir: repo, workTree: workspaceRoot, indexKey },
+    );
+    if (listed.code !== 0) return;
+    const stale = splitNulPaths(listed.stdout);
+    if (stale.length === 0) return;
+    const removed = await this.runGit(
+      ['update-index', '--force-remove', '--', ...stale.map(gitPath)],
+      { gitDir: repo, workTree: workspaceRoot, indexKey },
+    );
+    if (removed.code !== 0) {
+      this.logger(
+        `[turn-snapshot] prune ignored index entries failed: ${removed.stderr.trim().slice(0, 200)}`,
+      );
+      return;
+    }
+    this.logger(
+      `[turn-snapshot] pruned ${stale.length} stale ignored index entr${
+        stale.length === 1 ? 'y' : 'ies'
+      }`,
+    );
+  }
+
+  /** 按当前 .gitignore / exclude 规则筛出「现在应当被忽略」的路径 */
+  private async ignoredPaths(
+    workspaceRoot: string,
+    repo: string,
+    paths: readonly string[],
+  ): Promise<Set<string>> {
+    const empty = new Set<string>();
+    if (paths.length === 0) return empty;
+    const r = await this.runGit(['check-ignore', '--no-index', '-z', '--stdin'], {
+      gitDir: repo,
+      workTree: workspaceRoot,
+      input: Buffer.from(paths.map(gitPath).join('\0') + '\0', 'utf8'),
+    });
+    // exit 1 = 没有任何路径命中忽略规则，属于正常结果
+    if (r.code !== 0 && r.code !== 1) return empty;
+    const matched = splitNulPaths(r.stdout);
+    return matched.length === 0 ? empty : new Set(matched.map((p) => normalizeGitPath(p)));
   }
 
   /** 共享 pre index → 会话 index（stat 缓存复用；不改动源 index） */
