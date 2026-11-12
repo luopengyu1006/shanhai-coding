@@ -64,8 +64,8 @@ export interface ProviderConfig {
   apiKey?: string;
   headers?: Record<string, string>;
   /**
-   * §Effort：思考深度档位（请求体 `output_config: { effort }`）。
-   *   缺省 / undefined = **不注入** output_config —— 请求体与本项目既有行为
+   * §Effort：思考深度档位（请求体 `reasoning_effort`）。
+   *   缺省 / undefined = **不注入** reasoning_effort —— 请求体与本项目既有行为
    *   逐字节一致（服务端按自身默认档处理）。
    *
    *   不含 'none'：深度思考不支持关闭（服务端对 effort:'none' / thinking:disabled

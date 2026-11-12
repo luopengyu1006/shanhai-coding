@@ -47,6 +47,30 @@ export interface LlmRequestMeta {
   attempt: number;
 }
 
+/**
+ * §llm-resilience P2：一次「即将重试」的通知。
+ *   provider 在「建连阶段重试」时回调 req.onRetry，kernel 转成 llm.retry 事件推给 UI。
+ *   语义边界：只有**尚未产出任何 chunk** 时才会有这个回调 —— 已出内容后不允许重试。
+ */
+export interface LlmRetryInfo {
+  /** 即将开始第几次尝试（1-based）。attempt=2 即「第 2 次尝试」。 */
+  attempt: number;
+  /** 总尝试次数上限。 */
+  maxAttempts: number;
+  /** 重试前等待的毫秒数。 */
+  delayMs: number;
+  /** 为何重试：http_status / network_code。 */
+  reason: string;
+  /** HTTP 状态码（reason=http_status 时）。 */
+  status?: number;
+  /** 网络错误码（reason=network_code 时），如 UND_ERR_CONNECT_TIMEOUT。 */
+  code?: string;
+  /** 出错的 provider（日志 / 降级定位用）。 */
+  providerId?: string;
+  /** 出错的模型。 */
+  modelId?: string;
+}
+
 export interface LlmRequest {
   role: ModelRole;
   messages: LlmMessage[];
@@ -57,6 +81,13 @@ export interface LlmRequest {
   stop?: string[];
   cacheControl?: CacheControlHint;
   signal?: AbortSignal;
+  /**
+   * §llm-resilience P2：建连阶段「即将重试」通知。
+   *   - 运行时字段（与 signal 同型），不参与序列化 / 落库；
+   *   - kernel 用它把重试进度发成 llm.retry 事件（UI 显示「正在重试 2/4」）；
+   *   - provider 未接重试时该字段自然被忽略。
+   */
+  onRetry?: (info: LlmRetryInfo) => void;
   meta: LlmRequestMeta;
 }
 

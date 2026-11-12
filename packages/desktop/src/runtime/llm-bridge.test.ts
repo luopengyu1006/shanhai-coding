@@ -225,8 +225,8 @@ describe('echo provider — 末尾消息提取（P0-4a 回归）', () => {
 // ─── §Effort：models.json → provider → HTTP 请求体（端到端） ──────────
 //   这是整条链路的最后一环断言：
 //     模型卡（models.json）的 effort 档位 → ProviderConfig.effort
-//     → OpenAI 兼容请求体的 output_config: { effort }。
-//   未设置档位时，请求体**不带** output_config（与既有行为逐字节一致）。
+//     → OpenAI 兼容请求体的 reasoning_effort。
+//   未设置档位时，请求体**不带** reasoning_effort（与既有行为逐字节一致）。
 describe('selectDesktopProvider — effort 进 HTTP 请求体 (§Effort)', () => {
   async function startServer(recorded: unknown[]): Promise<{ server: Server; baseUrl: string }> {
     const server = createServer(async (req: IncomingMessage, res: ServerResponse) => {
@@ -270,7 +270,7 @@ describe('selectDesktopProvider — effort 进 HTTP 请求体 (§Effort)', () =>
     return dir;
   }
 
-  it('模型卡设了 effort → HTTP 请求体带 output_config.effort', async () => {
+  it('模型卡设了 effort → HTTP 请求体带 reasoning_effort', async () => {
     const recorded: unknown[] = [];
     const { server, baseUrl } = await startServer(recorded);
     try {
@@ -280,14 +280,14 @@ describe('selectDesktopProvider — effort 进 HTTP 请求体 (§Effort)', () =>
         void _;
       }
       expect(recorded).toHaveLength(1);
-      const body = recorded[0] as { output_config?: { effort: string } };
-      expect(body.output_config).toEqual({ effort: 'high' });
+      const body = recorded[0] as { reasoning_effort?: string };
+      expect(body.reasoning_effort).toBe('high');
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
 
-  it('模型卡未设 effort → HTTP 请求体不带 output_config（默认行为不变）', async () => {
+  it('模型卡未设 effort → HTTP 请求体不带 reasoning_effort（默认行为不变）', async () => {
     const recorded: unknown[] = [];
     const { server, baseUrl } = await startServer(recorded);
     try {
@@ -298,8 +298,8 @@ describe('selectDesktopProvider — effort 进 HTTP 请求体 (§Effort)', () =>
       }
       expect(recorded).toHaveLength(1);
       const body = recorded[0] as Record<string, unknown>;
-      expect(body['output_config']).toBeUndefined();
-      expect(Object.keys(body)).not.toContain('output_config');
+      expect(body['reasoning_effort']).toBeUndefined();
+      expect(Object.keys(body)).not.toContain('reasoning_effort');
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }

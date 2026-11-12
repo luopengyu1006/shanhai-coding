@@ -187,7 +187,7 @@ describe('models-settings-handler', () => {
     expect(handler.list().models[0]?.effort).toBe('xhigh');
   });
 
-  it('update effort=null → 清空（回到「不注入 output_config」）', () => {
+  it('update effort=null → 清空（回到「不注入 reasoning_effort」）', () => {
     const handler = attachModelsSettingsIpc({
       dataDir: tmpDir,
       getSessionActiveModelId: () => null,
@@ -211,6 +211,50 @@ describe('models-settings-handler', () => {
     const r = handler.add(makeAddParams({ displayName: 'A', effort: 'low' }));
     const upd = handler.update({ id: r.model.id, displayName: 'A2' });
     expect(upd.model.effort).toBe('low');
+  });
+
+  // ── §Bug-fix：只改思考深度不得抹掉 baseUrl ─────────────────────────
+
+  it('update 只改 effort → baseUrl 保留（不被回落成默认值）', () => {
+    const handler = attachModelsSettingsIpc({
+      dataDir: tmpDir,
+      getSessionActiveModelId: () => null,
+    });
+    const r = handler.add(makeAddParams({ displayName: 'A', baseUrl: 'https://example.com/v1' }));
+    expect(r.model.baseUrl).toBe('https://example.com/v1');
+    // renderer 切换思考深度时只传 { id, effort }
+    const upd = handler.update({ id: r.model.id, effort: 'high' });
+    expect(upd.model.effort).toBe('high');
+    expect(upd.model.baseUrl).toBe('https://example.com/v1');
+    // 落盘重读后仍是原 baseUrl
+    const handler2 = attachModelsSettingsIpc({
+      dataDir: tmpDir,
+      getSessionActiveModelId: () => null,
+    });
+    expect(handler2.list().models[0]?.baseUrl).toBe('https://example.com/v1');
+  });
+
+  it('update 只改 effort=null → baseUrl 仍保留', () => {
+    const handler = attachModelsSettingsIpc({
+      dataDir: tmpDir,
+      getSessionActiveModelId: () => null,
+    });
+    const r = handler.add(
+      makeAddParams({ displayName: 'A', baseUrl: 'https://example.com/v1', effort: 'max' }),
+    );
+    const upd = handler.update({ id: r.model.id, effort: null });
+    expect(upd.model.effort).toBeNull();
+    expect(upd.model.baseUrl).toBe('https://example.com/v1');
+  });
+
+  it('update 显式传 baseUrl=null → 清空（patch 语义不被覆盖）', () => {
+    const handler = attachModelsSettingsIpc({
+      dataDir: tmpDir,
+      getSessionActiveModelId: () => null,
+    });
+    const r = handler.add(makeAddParams({ displayName: 'A', baseUrl: 'https://example.com/v1' }));
+    const upd = handler.update({ id: r.model.id, baseUrl: null });
+    expect(upd.model.baseUrl).toBeNull();
   });
 
   it('resolveModelForSession：session 绑定优先于 catalog 默认', () => {

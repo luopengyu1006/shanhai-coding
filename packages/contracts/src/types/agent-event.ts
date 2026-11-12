@@ -152,6 +152,24 @@ export type AgentEvent =
       at?: IsoTimestamp;
     }
   | {
+      /**
+       * §llm-resilience P2：上游建连失败后即将重试（指数退避中）。
+       *   - 只在**尚未产出任何 chunk** 时会出现（已出内容绝不重试）。
+       *   - 纯观测事件，不落库（不进 SessionEvent），UI 用它显示「正在重试 2/4」。
+       *   - 失败终态仍由后续 error 事件告知；重试成功则后续正常 text.delta。
+       */
+      kind: 'llm.retry';
+      runId: RunId;
+      attempt: number;
+      maxAttempts: number;
+      delayMs: number;
+      reason: string;
+      status?: number;
+      code?: string;
+      providerId?: string;
+      modelId?: string;
+    }
+  | {
       kind: 'run.completed';
       runId: RunId;
       status: RunStatus;

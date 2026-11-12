@@ -314,30 +314,37 @@
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  padding: 8px 12px;
+  padding: 8px 14px;
   border-radius: 999px;
   white-space: nowrap;
   color: var(--zh-ink);
   font-size: 12px;
   cursor: pointer;
-  /* 双层背景：内层填充卡面，外层 conic-gradient 作为滚动渐变边框 */
-  border: 1px solid transparent;
-  background:
-    linear-gradient(var(--zh-bg-card), var(--zh-bg-card)) padding-box,
+  /* 双层背景：内层填充卡面，外层 conic-gradient 作为滚动渐变边框。
+     注意：变量名必须是 tokens.css 里真实存在的（--zh-bg-elevated），
+     写错会导致整条 background 声明失效 → 胶囊全透明。 */
+  border: 2px solid transparent;
+  background-color: var(--zh-bg-elevated);
+  background-image:
+    linear-gradient(var(--zh-bg-elevated), var(--zh-bg-elevated)),
     conic-gradient(
       from var(--zh-pill-angle, 0deg),
-      var(--zh-bronze),
+      var(--zh-bronze-strong),
       var(--zh-vermilion),
-      var(--zh-bronze)
-    )
-    border-box;
-  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35);
+      var(--zh-bronze-strong),
+      var(--zh-vermilion)
+    );
+  background-origin: border-box;
+  background-clip: padding-box, border-box;
+  box-shadow:
+    0 6px 18px rgba(0, 0, 0, 0.45),
+    0 0 12px var(--zh-bronze-glow);
   animation:
     zh-ask-user-pill-pulse 1.4s ease-out 1,
-    zh-ask-user-border-spin 4s linear infinite;
+    zh-ask-user-border-spin 3s linear infinite;
 }
 
-/* 渐变边框旋转：现代 Chromium / Electron 支持 @property 插值 */
+/* 渐变边框旋转：--zh-pill-angle 由 @property 注册后可插值 */
 @property --zh-pill-angle {
   syntax: "<angle>";
   initial-value: 0deg;

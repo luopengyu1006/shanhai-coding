@@ -2,7 +2,7 @@
 //
 //   覆盖：
 //     1) ModelRow：effort 下拉渲染 + 当前值选中 + 「默认」选项存在
-//     2) ModelRow：effort 未设置（null）→ 选中「默认」，提示「不带 output_config」
+//     2) ModelRow：effort 未设置（null）→ 选中「默认」，提示「不带 reasoning_effort」
 //     3) ModelRow：下拉变更 → 回调 onUpdateEffort（值 / null 两种）
 //     4) AddModelForm：effort 档位芯片渲染（含「默认」），且**不提供** 'none'
 //     5) AddModelForm：未选 effort → 提交参数里不带 effort 键
@@ -22,6 +22,7 @@ function makeCard(over: Partial<ModelCardView> = {}): ModelCardView {
     baseUrl: null,
     maxContext: asTokenCount(128_000),
     effort: null,
+    fallbackModelIds: [],
     createdAt: '2026-10-17T00:00:00.000Z' as never,
     updatedAt: '2026-10-17T00:00:00.000Z' as never,
     ...over,
@@ -42,11 +43,11 @@ describe('ModelRow — effort 行内选择 (§Effort)', () => {
     );
     expect(html).toContain('zh-models-effort-select-m-1');
     expect(html).toContain('思考深度');
-    // 「默认」= 不注入 output_config
+    // 「默认」= 不注入 reasoning_effort
     expect(html).toContain('>默认</option>');
   });
 
-  it('effort=null → 选中「默认」，且提示请求体不带 output_config', () => {
+  it('effort=null → 选中「默认」，且提示请求体不带 reasoning_effort', () => {
     const html = renderToStaticMarkup(
       <ModelRow
         model={makeCard({ effort: null })}
@@ -58,7 +59,7 @@ describe('ModelRow — effort 行内选择 (§Effort)', () => {
       />,
     );
     expect(html).toContain('未设置');
-    expect(html).toContain('output_config');
+    expect(html).toContain('reasoning_effort');
   });
 
   it('effort=high → 下拉选中 high', () => {

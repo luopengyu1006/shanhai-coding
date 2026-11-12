@@ -45,6 +45,7 @@ import {
   newRunId,
   newToolCallId,
   parseToolArgsText,
+  ShanhaiError,
   stripInlineThinking,
   type ToolExecutionContext,
   type ToolServices,
@@ -566,14 +567,25 @@ export class Orchestrator {
       // §run-watchdog：流式响应卡死是可预期的上游故障，给用户明确提示，
       //   而不是抛一句「Orchestrator 内部错误」。
       const stalled = e instanceof LlmStreamStalledError;
-      const detail = stalled ? err.message : (err?.stack ?? String(e));
+      // §llm-resilience P2：上游故障（建连超时 / 限流 / 熔断）不是本程序的 bug。
+      //   旧实现一律上报 E_INTERNAL + retryable:false + 「Orchestrator 内部错误」
+      //   → 厂商抽一下用户只看到"内部错误"且无法重试，误导性极强。
+      //   现在按 ShanhaiError 自带的 code / userMessage / retryable 上报
+      //   （E_PROVIDER_TIMEOUT / E_PROVIDER_UNAVAILABLE / E_PROVIDER_RATE_LIMITED ...）。
+      const shanhai = e instanceof ShanhaiError ? e : null;
+      const detail = stalled || shanhai !== null ? err.message : (err?.stack ?? String(e));
+      const errorCode = stalled ? 'E_LLM_STALLED' : (shanhai?.code ?? 'E_INTERNAL');
+      const errorUserMessage = stalled
+        ? err.message
+        : (shanhai?.userMessage ?? 'Orchestrator 内部错误');
+      const errorRetryable = stalled ? false : (shanhai?.retryable ?? false);
       this.deps.publish({
         kind: 'error',
         runId,
-        code: stalled ? 'E_LLM_STALLED' : 'E_INTERNAL',
+        code: errorCode,
         message: detail,
-        userMessage: stalled ? err.message : 'Orchestrator 内部错误',
-        retryable: false,
+        userMessage: errorUserMessage,
+        retryable: errorRetryable,
       });
       this.states.set(input.sessionId, 'failed');
       try {
@@ -2295,6 +2307,23 @@ export class Orchestrator {
       //   旧实现没接 signal → 中途 abort 时 provider 还在跑，orchestrator 拿到
       //   chunk 但 signal.aborted 已 true 主动 break 仍会浪费带宽 / 占用 fd。
       ...(signal ? { signal } : {}),
+      // §llm-resilience P2：把 provider 的「建连阶段即将重试」回调转发成 UI 事件。
+      //   语义边界：provider 只在尚未 yield 任何 chunk 时才会回调 —— 已出内容不重试，
+      //   所以 UI 不会看到「重试把已显示内容重写一遍」。
+      onRetry: (info) => {
+        this.emit(sessionId, {
+          kind: 'llm.retry',
+          runId,
+          attempt: info.attempt,
+          maxAttempts: info.maxAttempts,
+          delayMs: info.delayMs,
+          reason: info.reason,
+          ...(info.status !== undefined ? { status: info.status } : {}),
+          ...(info.code !== undefined ? { code: info.code } : {}),
+          ...(info.providerId !== undefined ? { providerId: info.providerId } : {}),
+          ...(info.modelId !== undefined ? { modelId: info.modelId } : {}),
+        });
+      },
       meta: { sessionId, runId, purpose: input.purpose ?? 'execute', attempt: 1 },
     };
     cacheDiagSnapshots.set(request, cacheDiagSnapshot);

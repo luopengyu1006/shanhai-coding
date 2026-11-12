@@ -34,10 +34,17 @@ export interface ModelCatalogEntry {
   /** 模型上下文窗口 token 上限 —— 与右栏顶部 contextWindowTokens 直接关联。 */
   maxContext: number;
   /**
-   * §Effort：思考深度档位（请求体 `output_config: { effort }`）。
-   *   缺省 / undefined = 不设置 —— 请求体不带 output_config，行为与既有链路完全一致。
+   * §Effort：思考深度档位（请求体 `reasoning_effort`）。
+   *   缺省 / undefined = 不设置 —— 请求体不带 reasoning_effort，行为与既有链路完全一致。
    */
   effort?: ModelEffort;
+  /**
+   * §llm-resilience P3：同一次请求内的备用模型链（catalog id 列表，按顺序尝试）。
+   *   语义：主卡**建连阶段失败且尚未产出任何内容**时，适配器按此链切到下一张卡；
+   *   已经出字后绝不切换（否则用户会看到两段不同的回答。
+   *   缺省 / 空数组 = 不降级（与改造前一致）。
+   */
+  fallbackModelIds?: string[];
   createdAt: string;
   updatedAt: string;
 }
@@ -157,6 +164,41 @@ export function resolveActiveCatalogEntry(
   }
 }
 
+/**
+ * §llm-resilience P3：解析「主卡 + 备用卡」的有序链（provider 降级用）。
+ *
+ *   语义约定：
+ *   - 第一项永远是当前生效卡（session 绑定 → catalog.activeModelId）；
+ *   - 后续项 = 主卡的 fallbackModelIds，按声明顺序；
+ *   - 只返回 **有 apiKey** 的卡（无 key 的卡发不出请求，拿来做备用只会白等一轮）；
+ *   - 去重（主卡重复出现在 fallback 里不会导致自己降级自己）；
+ *   - 主卡不存在 / 无 key → 返回空数组，由调用方走 echo / 报错兜底。
+ */
+export function resolveProviderChain(
+  dataDir: string,
+  sessionModelId?: string | null,
+): ModelCatalogEntry[] {
+  try {
+    const cfg = loadModelsConfigAt(dataDir);
+    const targetId = sessionModelId ?? cfg.activeModelId;
+    if (!targetId) return [];
+    const primary = cfg.models.find((m) => m.id === targetId);
+    if (!primary || primary.apiKey.length === 0) return [];
+    const chain: ModelCatalogEntry[] = [primary];
+    const seen = new Set<string>([primary.id]);
+    for (const id of primary.fallbackModelIds ?? []) {
+      if (seen.has(id)) continue;
+      const card = cfg.models.find((m) => m.id === id);
+      if (!card || card.apiKey.length === 0) continue;
+      seen.add(card.id);
+      chain.push(card);
+    }
+    return chain;
+  } catch {
+    return [];
+  }
+}
+
 /** upsert：id 已存在则覆盖，不存在则 push 末尾。 */
 export function upsertModel(cfg: ModelsConfigFile, entry: ModelCatalogEntry): ModelsConfigFile {
   const idx = cfg.models.findIndex((m) => m.id === entry.id);
@@ -197,6 +239,8 @@ export interface BuildModelInput {
   maxContext: number;
   /** §Effort：思考深度档位；缺省 = 不设置。 */
   effort?: ModelEffort;
+  /** §llm-resilience P3：备用模型链（catalog id）。缺省 = 不降级。 */
+  fallbackModelIds?: string[];
 }
 
 /** 由 caller 给的字段 + 缺省值生成一条 catalog 条目（自动补 id / createdAt / updatedAt）。 */
@@ -223,6 +267,22 @@ export function buildModelEntry(
   // §Effort：只写合法档位（非法值视为未设置）—— 避免把 'none' 等非法值写到盘上。
   if (input.effort !== undefined && isModelEffort(input.effort)) {
     out.effort = input.effort;
+  }
+  // §llm-resilience P3：备用链去重 / 去空 / 去自引用（写盘前就洗干净，读侧不再猜）。
+  const chain = sanitizeFallbackIds(input.fallbackModelIds, id);
+  if (chain.length > 0) out.fallbackModelIds = chain;
+  return out;
+}
+
+/** 备用链清洗：只留非空字符串、去重、不包含自己。 */
+function sanitizeFallbackIds(raw: unknown, selfId?: string): string[] {
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  for (const v of raw) {
+    if (typeof v !== 'string') continue;
+    const id = v.trim();
+    if (id.length === 0 || id === selfId) continue;
+    if (!out.includes(id)) out.push(id);
   }
   return out;
 }
@@ -293,6 +353,9 @@ function normalizeModelEntry(raw: unknown): ModelCatalogEntry | null {
   if (isModelEffort(o.effort)) {
     out.effort = o.effort;
   }
+  // §llm-resilience P3：备用链同样按「不可信 JSON」处理。
+  const chain = sanitizeFallbackIds(o.fallbackModelIds, o.id);
+  if (chain.length > 0) out.fallbackModelIds = chain;
   return out;
 }
 

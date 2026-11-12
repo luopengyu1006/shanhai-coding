@@ -175,6 +175,13 @@ export interface RunRecord {
   toolCalls: RunToolCall[];
   /** 错误信息（若有） */
   errorMessage?: string;
+  /**
+   * §llm-resilience P2：上游建连重试提示（正在退避重试中）。
+   *   - 由 llm.retry 事件写入；一旦模型真开始出字（text.delta）就清掉，
+   *     避免「已经成功了但提示还挂着」。
+   *   - 只是展示用，不影响 run 状态 / busy。
+   */
+  retryNotice?: { attempt: number; maxAttempts: number; reason: string };
   startedAt: IsoTimestamp;
   finishedAt?: IsoTimestamp;
 }
@@ -724,10 +731,12 @@ function reduceEvent(state: SessionState, sessionId: SessionId, ev: AgentEvent):
       const r = getRun(state, sessionId, ev.runId);
       const baseState = r ? state : ensureRunRecord(state, sessionId, ev.runId).state;
       return {
-        ...patchRun(baseState, sessionId, ev.runId, (cur) => ({
-          ...cur,
-          text: cur.text + ev.text,
-        })),
+        ...patchRun(baseState, sessionId, ev.runId, (cur) => {
+          // §llm-resilience P2：已出字 → 重试提示作废（重试已完成使命）。
+          //   exactOptionalPropertyTypes 下不能写 retryNotice: undefined，只能用解构删键。
+          const { retryNotice: _dropRetryNotice, ...rest } = cur;
+          return { ...rest, text: cur.text + ev.text };
+        }),
         lastAction: 'event:text.delta',
       };
     }
@@ -994,6 +1003,23 @@ function reduceEvent(state: SessionState, sessionId: SessionId, ev: AgentEvent):
         })),
         busy: false,
         lastAction: `event:error(${ev.code})`,
+      };
+    }
+    // §llm-resilience P2：上游建连失败 → provider 正在指数退避重试。
+    //   只把提示挂在 run 上，**不改 busy / streaming** —— run 还在跑，若误置
+    //   busy=false 用户会在退避窗口里以为它已结束。
+    case 'llm.retry': {
+      const retryNotice = {
+        attempt: ev.attempt,
+        maxAttempts: ev.maxAttempts,
+        reason: ev.reason,
+      };
+      const base = getRun(state, sessionId, ev.runId)
+        ? state
+        : ensureRunRecord(state, sessionId, ev.runId).state;
+      return {
+        ...patchRun(base, sessionId, ev.runId, (cur) => ({ ...cur, retryNotice })),
+        lastAction: `event:llm.retry(${ev.attempt}/${ev.maxAttempts}, ${ev.reason})`,
       };
     }
     case 'budget.update':

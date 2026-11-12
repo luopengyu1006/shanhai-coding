@@ -80,8 +80,10 @@ function catalogToView(e: ModelCatalogEntry): ModelCardView {
     apiKey: e.apiKey,
     baseUrl: e.baseUrl ?? null,
     maxContext: asTokenCount(e.maxContext),
-    // §Effort：未设置 → null（UI 显示「默认」，请求体不带 output_config）
+    // §Effort：未设置 → null（UI 显示「默认」，请求体不带 reasoning_effort）
     effort: e.effort ?? null,
+    // §llm-resilience P3：备用链缺省 → []（UI 可展示为空，不降级）
+    fallbackModelIds: e.fallbackModelIds ?? [],
     createdAt: asIsoTimestamp(e.createdAt),
     updatedAt: asIsoTimestamp(e.updatedAt),
   };
@@ -98,7 +100,7 @@ function toProviderConfig(card: ModelCatalogEntry): ProviderConfig {
     kind: card.modelType === 'openai' ? 'openai_compatible' : 'openai_compatible',
     baseUrl,
     apiKey: card.apiKey,
-    // §Effort：仅当模型卡显式设了档位才带 —— 未设置时请求体不带 output_config，
+    // §Effort：仅当模型卡显式设了档位才带 —— 未设置时请求体不带 reasoning_effort，
     //   与本项目既有行为逐字节一致。
     ...(card.effort !== undefined ? { effort: card.effort } : {}),
     enabled: true,
@@ -186,6 +188,10 @@ export function attachModelsSettingsIpc(deps: ModelsSettingsHandlerDeps): {
         ...(params.baseUrl ? { baseUrl: params.baseUrl } : {}),
         // §Effort：仅落合法档位；缺省 / null = 不设置
         ...(params.effort ? { effort: params.effort } : {}),
+        // §llm-resilience P3：备用链（buildModelEntry 内部会去重 / 去自引用）
+        ...(params.fallbackModelIds && params.fallbackModelIds.length > 0
+          ? { fallbackModelIds: params.fallbackModelIds }
+          : {}),
       });
       for (let i = 0; i < 8 && cfg.models.some((m) => m.id === entry.id); i++) {
         entry = buildModelEntry({
@@ -196,6 +202,9 @@ export function attachModelsSettingsIpc(deps: ModelsSettingsHandlerDeps): {
           maxContext: params.maxContext as unknown as number,
           ...(params.baseUrl ? { baseUrl: params.baseUrl } : {}),
           ...(params.effort ? { effort: params.effort } : {}),
+          ...(params.fallbackModelIds && params.fallbackModelIds.length > 0
+            ? { fallbackModelIds: params.fallbackModelIds }
+            : {}),
         });
       }
       if (cfg.models.some((m) => m.id === entry.id)) {
@@ -216,9 +225,9 @@ export function attachModelsSettingsIpc(deps: ModelsSettingsHandlerDeps): {
       // merge patch → 新 entry；保留 createdAt 不变
       //   baseUrl 特殊处理：null = 清空，string = 覆盖；exactOptionalPropertyTypes
       //   不允许 baseUrl: undefined 显式赋，只能省略键。
-      //   effort 同型：null = 清空（回到「不注入 output_config」），string = 覆盖。
+      //   effort 同型：null = 清空（回到「不注入 reasoning_effort」），string = 覆盖。
       const now = new Date().toISOString();
-      const { baseUrl: _omit, effort: existingEffort, ...rest } = existing;
+      const { baseUrl: existingBaseUrl, effort: existingEffort, ...rest } = existing;
       const updated: ModelCatalogEntry = {
         ...rest,
         ...(params.displayName !== undefined ? { displayName: params.displayName } : {}),
@@ -236,10 +245,16 @@ export function attachModelsSettingsIpc(deps: ModelsSettingsHandlerDeps): {
         } else {
           updated.baseUrl = params.baseUrl;
         }
+      } else if (existingBaseUrl !== undefined) {
+        // §Bug-fix：patch 未带 baseUrl → 保留原值（普通 patch 语义）。
+        //   否则「只改思考深度」（renderer 只传 { id, effort }）会把 baseUrl 抹掉，
+        //   导致 provider 侧回落成默认 https://api.openai.com/v1。
+        //   注意：rest 里已把 baseUrl 解构掉了，这里显式补回。
+        updated.baseUrl = existingBaseUrl;
       }
       if (params.effort !== undefined) {
         if (params.effort === null) {
-          // 清空：键省略（请求体不带 output_config）
+          // 清空：键省略（请求体不带 reasoning_effort）
         } else {
           updated.effort = params.effort;
         }
@@ -247,6 +262,18 @@ export function attachModelsSettingsIpc(deps: ModelsSettingsHandlerDeps): {
         // §Effort：patch 未带 effort → 保留原值（普通 patch 语义）。
         //   注意：rest 里已把 effort 解构掉了，这里显式补回。
         updated.effort = existingEffort;
+      }
+      // §llm-resilience P3：备用链 patch 语义 —— undefined 保留原值（已在 rest 里），
+      //   [] = 清空（删键，models.json 不留空数组），非空 = 覆盖（去重 / 去自引用）。
+      if (params.fallbackModelIds !== undefined) {
+        const chain = [...new Set(params.fallbackModelIds)].filter(
+          (id) => typeof id === 'string' && id.length > 0 && id !== updated.id,
+        );
+        if (chain.length === 0) {
+          delete updated.fallbackModelIds;
+        } else {
+          updated.fallbackModelIds = chain;
+        }
       }
       const next = upsertModelInCatalog(cfg, updated);
       writeCatalog(deps.dataDir, next);

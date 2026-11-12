@@ -34,7 +34,7 @@ const CH_SET_DEFAULT = 'shanhai.models.setDefault' as const;
 const CH_TEST_VALIDITY = 'shanhai.models.testValidity' as const;
 
 // ── effort 档位（§Effort）────────────────────────────────────────────
-//   协议：`output_config: { effort }`，档位越高思考越充分；省略时服务端按 max 档处理。
+//   协议：`reasoning_effort: 'max'`（顶层字符串，非对象），档位越高思考越充分；省略时服务端按 max 档处理。
 //   刻意**不提供**「关闭思考」选项 —— 服务端对 effort:'none' / thinking:disabled 一律返 400。
 const EFFORT_PRESETS: ReadonlyArray<{ label: string; value: ModelEffort; hint: string }> = [
   { label: 'low', value: 'low', hint: '轻思考 —— 最快，思考最少' },
@@ -144,7 +144,7 @@ export function ModelsSettingsPanel({
   );
 
   // §Effort：行内改思考深度档位（走 shanhai.models.update）。
-  //   传 null = 清空（回到「不注入 output_config」）。
+  //   传 null = 清空（回到「不注入 reasoning_effort」）。
   const onUpdateEffort = useCallback(
     async (id: string, effort: ModelEffort | null): Promise<void> => {
       if (!api) return;
@@ -297,7 +297,7 @@ interface ModelRowProps {
   busy: boolean;
   onSetDefault(): void;
   onRemove(): void;
-  /** §Effort：改思考深度档位；null = 清空（回到「不注入 output_config」）。 */
+  /** §Effort：改思考深度档位；null = 清空（回到「不注入 reasoning_effort」）。 */
   onUpdateEffort(effort: ModelEffort | null): void;
 }
 
@@ -333,7 +333,7 @@ export function ModelRow({
         ) : null}
       </div>
       {/* §Effort：行内思考深度选择。
-          下拉第一个选项是「默认」= 不注入 output_config（服务端按 max 档处理），
+          下拉第一个选项是「默认」= 不注入 reasoning_effort（服务端按 max 档处理），
           与本项目既有行为一致；其余为显式档位。 */}
       <label className="models-row-effort" data-testid={`zh-models-effort-field-${model.id}`}>
         <span className="models-row-effort-label">思考深度</span>
@@ -355,7 +355,7 @@ export function ModelRow({
         </select>
         <span className="models-row-effort-hint">
           {model.effort === null
-            ? '未设置 —— 请求体不带 output_config（服务端按 max 档）'
+            ? '未设置 —— 请求体不带 reasoning_effort（服务端按 max 档）'
             : (EFFORT_PRESETS.find((p) => p.value === model.effort)?.hint ?? '')}
         </span>
       </label>
@@ -415,7 +415,7 @@ export function AddModelForm({
   const [baseUrl, setBaseUrl] = useState('');
   const [maxContextPreset, setMaxContextPreset] = useState<TokenCount>(asTokenCount(128_000));
   const [maxContextCustom, setMaxContextCustom] = useState<string>('');
-  // §Effort：思考深度档位；'' = 未设置（不注入 output_config，服务端按 max 档）。
+  // §Effort：思考深度档位；'' = 未设置（不注入 reasoning_effort，服务端按 max 档）。
   const [effort, setEffort] = useState<ModelEffort | ''>('');
   const [showKey, setShowKey] = useState(false);
   const [phase, setPhase] = useState<SubmitPhase>('idle');
@@ -500,7 +500,7 @@ export function AddModelForm({
             apiKey: apiKey.trim(),
             ...(trimmedBaseUrl ? { baseUrl: trimmedBaseUrl } : {}),
             maxContext: finalMaxContext,
-            // §Effort：未选 → 不传（缺省 = 不注入 output_config，与既有行为一致）
+            // §Effort：未选 → 不传（缺省 = 不注入 reasoning_effort，与既有行为一致）
             ...(effort !== '' ? { effort } : {}),
           },
           rid('models-add'),
@@ -740,7 +740,7 @@ export function AddModelForm({
       </fieldset>
 
       {/* 字段：思考深度 effort（§Effort）
-          留空 = 未设置 → 请求体不带 output_config（服务端按 max 档处理，与既有行为一致）。
+          留空 = 未设置 → 请求体不带 reasoning_effort（服务端按 max 档处理，与既有行为一致）。
           刻意不提供「关闭思考」—— 服务端对 effort:'none' / thinking:disabled 一律返 400。 */}
       <fieldset
         className="models-add-form-ctx"
@@ -783,7 +783,7 @@ export function AddModelForm({
           ))}
         </div>
         <p className="models-add-form-effort-note">
-          档位越高思考越充分；留空则不发送 output_config，由服务端按默认档（max）处理。
+          档位越高思考越充分；留空则不发送 reasoning_effort，由服务端按默认档（max）处理。
         </p>
       </fieldset>
 

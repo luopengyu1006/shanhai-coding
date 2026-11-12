@@ -24,10 +24,12 @@ import {
   type LlmStreamChunk,
   type ProviderConfig,
   type SessionId,
+  ShanhaiError,
 } from '@shanhai/contracts';
 import {
   loadModelsConfigAt,
   type ModelCatalogEntry,
+  resolveProviderChain,
   resolveWindowTokensFromCatalog,
 } from '@shanhai/plugins';
 import { OpenAiCompatibleProvider } from '@shanhai/providers';
@@ -46,7 +48,7 @@ function catalogEntryToProviderConfig(card: ModelCatalogEntry): ProviderConfig {
     kind: 'openai_compatible',
     baseUrl,
     apiKey: card.apiKey,
-    // §Effort：仅当模型卡显式设了档位才带 —— 未设置时请求体不带 output_config，
+    // §Effort：仅当模型卡显式设了档位才带 —— 未设置时请求体不带 reasoning_effort，
     //   与本项目既有行为逐字节一致（服务端按默认档 max 处理）。
     ...(card.effort !== undefined ? { effort: card.effort } : {}),
     enabled: true,
@@ -148,67 +150,103 @@ export function createSessionAwareChatAdapter(
   const providerCache = new Map<string, OpenAiCompatibleProvider>();
   const echoProvider = createEchoProvider('echo');
 
-  function resolveProvider(sessionId: SessionId): {
+  /** 同一个 catalog 卡复用同一个 provider 实例（provider 无状态，HTTP 是 per-call 的）。 */
+  function providerFor(card: ModelCatalogEntry): OpenAiCompatibleProvider {
+    let p = providerCache.get(card.id);
+    if (!p) {
+      p = new OpenAiCompatibleProvider({
+        config: catalogEntryToProviderConfig(card),
+        modelId: card.model,
+      });
+      providerCache.set(card.id, p);
+    }
+    return p;
+  }
+
+  interface ChainLink {
     provider: { chatStream(req: LlmRequest): AsyncIterable<LlmStreamChunk> };
     source: string;
-  } {
-    const cfg = loadModelsConfigAt(deps.dataDir);
-    const sessionBound = deps.getSessionActiveModelId(sessionId);
-    const targetId = sessionBound ?? cfg.activeModelId;
+  }
 
-    if (targetId) {
-      const card = cfg.models.find((m) => m.id === targetId);
-      if (card && card.apiKey) {
-        let p = providerCache.get(card.id);
-        if (!p) {
-          p = new OpenAiCompatibleProvider({
-            config: catalogEntryToProviderConfig(card),
-            modelId: card.model,
-          });
-          providerCache.set(card.id, p);
-        }
-        return { provider: p, source: `catalog:${card.id} model=${card.model}` };
-      }
-    }
-
-    // §Models-rescue：catalog 没条目 / 没 apiKey → 走 echo fallback
-    return {
-      provider: echoProvider,
-      source: 'desktop-echo (no apiKey — add a model in Settings → Models)',
-    };
+  /**
+   * §llm-resilience P3：主卡 + 备用卡的有序链。
+   *   主卡解析优先级不变（session 绑定 → catalog.activeModelId）；仅多出「备用链」。
+   *   catalog 没条目 / 没 apiKey → 返回空链，调用方走 echo fallback（与 v1.92 一致）。
+   */
+  function resolveChain(sessionId: SessionId): ChainLink[] {
+    const cards = resolveProviderChain(deps.dataDir, deps.getSessionActiveModelId(sessionId));
+    return cards.map((card) => ({
+      provider: providerFor(card),
+      source: `catalog:${card.id} model=${card.model}`,
+    }));
   }
 
   return async function* chatStreamImpl(req: LlmRequest): AsyncIterable<LlmStreamChunk> {
     const sessionId = req.meta?.sessionId as SessionId | undefined;
-    const { provider, source } = sessionId
-      ? resolveProvider(sessionId)
-      : { provider: echoProvider, source: 'desktop-echo (no sessionId)' };
+    const chain = sessionId ? resolveChain(sessionId) : [];
+    const links: ChainLink[] =
+      chain.length > 0
+        ? chain
+        : [
+            {
+              provider: echoProvider,
+              source: sessionId
+                ? 'desktop-echo (no apiKey — add a model in Settings → Models)'
+                : 'desktop-echo (no sessionId)',
+            },
+          ];
     const role = req.role;
     const msgs = req.messages?.length ?? 0;
-    process.stderr.write(`[shanhai:chatAdapter] role=${role} messages=${msgs} source=${source}\n`);
-    let n = 0;
-    let bytes = 0;
-    let firstKind = '';
-    try {
-      for await (const chunk of provider.chatStream(req)) {
-        n++;
-        if (firstKind === '' && chunk.type) firstKind = chunk.type;
-        if (chunk.type === 'text_delta' && typeof chunk.text === 'string')
-          bytes += chunk.text.length;
-        yield chunk;
-      }
-    } catch (e) {
+
+    for (let i = 0; i < links.length; i += 1) {
+      const link = links[i] as ChainLink;
+      const isLast = i === links.length - 1;
       process.stderr.write(
-        `[shanhai:chatAdapter] provider.chat threw after ${n} chunks: ${
-          (e as Error).message ?? String(e)
-        }\n`,
+        `[shanhai:chatAdapter] role=${role} messages=${msgs} source=${link.source}\n`,
       );
-      throw e;
+      let n = 0;
+      let bytes = 0;
+      let firstKind = '';
+      try {
+        for await (const chunk of link.provider.chatStream(req)) {
+          n++;
+          if (firstKind === '' && chunk.type) firstKind = chunk.type;
+          if (chunk.type === 'text_delta' && typeof chunk.text === 'string')
+            bytes += chunk.text.length;
+          yield chunk;
+        }
+      } catch (e) {
+        process.stderr.write(
+          `[shanhai:chatAdapter] provider.chat threw after ${n} chunks: ${
+            (e as Error).message ?? String(e)
+          }\n`,
+        );
+        // §llm-resilience P3：只有「尚未产出任何 chunk」才允许降级。
+        //   已出内容再切模型 → 用户会看到两段不同回答拼在一起，比直接报错更糟。
+        if (n > 0 || isLast || !isFallbackWorthy(e, req.signal)) throw e;
+        process.stderr.write(
+          `[shanhai:chatAdapter] model fallback: ${link.source} → ${links[i + 1]?.source ?? '?'}\n`,
+        );
+        continue;
+      }
+      process.stderr.write(
+        `[shanhai:chatAdapter] done role=${role} chunks=${n} first=${firstKind} bytes=${bytes}\n`,
+      );
+      return;
     }
-    process.stderr.write(
-      `[shanhai:chatAdapter] done role=${role} chunks=${n} first=${firstKind} bytes=${bytes}\n`,
-    );
   };
+}
+
+/**
+ * §llm-resilience P3：这个异常值不值得换下一个模型。
+ *   - 用户主动中止（signal.aborted）→ 不降级（用户想要的就是停）。
+ *   - 带 retryable 标记的上游错误（建连超时 / 不可用 / 限流 / 熔断）→ 降级。
+ *   - 其他未知错误 → 不猜，原样抛出（不能把自身 bug 洗成「模型不行」。
+ */
+function isFallbackWorthy(e: unknown, signal?: AbortSignal): boolean {
+  if (signal?.aborted === true) return false;
+  if (e instanceof ShanhaiError) return e.retryable;
+  return false;
 }
 
 /** echo provider：单轮把 user 文本原样回声。

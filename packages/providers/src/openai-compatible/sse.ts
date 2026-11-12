@@ -409,14 +409,21 @@ export interface OpenAiChatRequestBody {
   max_tokens?: number;
   stop?: string[];
   /**
-   * §Effort：思考深度档位（请求体顶层 `output_config: { effort }`）。
+   * §Effort：思考深度档位（请求体顶层 `reasoning_effort`）。
    *   档位越高思考越充分；**省略时服务端按 max 档位处理**。
    *
    *   不注入 = 请求体与既有链路逐字节一致（默认行为不变）。
    *   刻意不带 `thinking: { type: 'disabled' }` —— 深度思考不支持关闭，
    *   服务端对 disabled / effort:'none' 一律返 400。
+   *
+   *   字段名依据（2026-11 实测 api.minimax.cn / MiniMax-M3.1-Flash）：
+   *     - `reasoning_effort` → 服务端**校验**（非法档位返 400，allowed:
+   *       low/medium/high/xhigh/max），且**真实生效**（reasoning token 数随
+   *       档位变化）；同时是 OpenAI Chat Completions 的标准字段名。
+   *     - `output_config` → 服务端**静默忽略**（塞非法档位照样返 200），
+   *       思考深度不生效 —— 故不再使用。
    */
-  output_config?: { effort: ModelEffort };
+  reasoning_effort?: ModelEffort;
 }
 
 export function buildOpenAiChatBody(
@@ -425,7 +432,7 @@ export function buildOpenAiChatBody(
   _tools?: LlmToolSchema[],
   /**
    * §Effort：思考深度档位（来自 ProviderConfig.effort）。
-   *   undefined → **不注入** output_config，请求体与既有链路逐字节一致。
+   *   undefined → **不注入** reasoning_effort，请求体与既有链路逐字节一致。
    */
   effort?: ModelEffort,
 ): OpenAiChatRequestBody {
@@ -496,11 +503,11 @@ export function buildOpenAiChatBody(
   if (r.temperature !== undefined) body.temperature = r.temperature;
   if (r.maxOutputTokens !== undefined) body.max_tokens = r.maxOutputTokens;
   if (r.stop !== undefined) body.stop = r.stop;
-  // §Effort：仅当显式设了档位才注入 output_config —— 未设置时服务端按默认档
+  // §Effort：仅当显式设了档位才注入 reasoning_effort —— 未设置时服务端按默认档
   //   （max）处理，行为与本项目既有链路完全一致。
   //   刻意不注入 `thinking: { type: 'disabled' }`：深度思考不支持关闭，
   //   服务端对 disabled / effort:'none' 一律返 400。
-  if (effort !== undefined) body.output_config = { effort };
+  if (effort !== undefined) body.reasoning_effort = effort;
   // J-4：cacheControl.cacheKey 优先（kernel 端基于 workspaceRoot + sessionId 算的稳定 hash）；
   //   缺省退化到 `shanhai:${modelId}`（向后兼容）。
   // docs/PLAN-multi-session-parallel P9：跨 process / 跨重启命中靠 cacheKey 包含

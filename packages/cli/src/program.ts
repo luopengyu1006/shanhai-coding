@@ -719,7 +719,7 @@ function selectProvider(
       kind: 'openai_compatible',
       baseUrl: card.baseUrl ?? 'https://api.openai.com/v1',
       apiKey: card.apiKey,
-      // §Effort：仅当模型卡显式设了档位才带 —— 未设置时请求体不带 output_config。
+      // §Effort：仅当模型卡显式设了档位才带 —— 未设置时请求体不带 reasoning_effort。
       ...(card.effort !== undefined ? { effort: card.effort } : {}),
       enabled: true,
       createdAt: new Date().toISOString() as never,
@@ -3331,8 +3331,7 @@ const program: CommandSpec[] = [
             evidenceDir: (cmd.flags['--evidence-dir'] as string | undefined) ?? null,
             force: cmd.flags['--force'] === true,
             model: (cmd.flags['--model'] as string | undefined) ?? null,
-            catalogDir:
-              ((cmd.flags['--catalog-dir'] as string | undefined)?.trim() ?? '') || null,
+            catalogDir: ((cmd.flags['--catalog-dir'] as string | undefined)?.trim() ?? '') || null,
             frozenPaths: parseCsvList(cmd.flags['--frozen'] as string | undefined),
             baselinePath: (cmd.flags['--baseline'] as string | undefined) ?? null,
             humanGate: gate,

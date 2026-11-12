@@ -10,9 +10,13 @@ export type ModelType = 'openai' | 'anthropic' | 'gemini' | 'ollama';
 /**
  * §Effort：模型思考深度档位。
  *
- *   协议来源（MiniMax / OpenAI 兼容）：请求体顶层 `output_config: { effort }`，
+ *   协议来源（MiniMax / OpenAI 兼容）：请求体顶层 `reasoning_effort: 'max'`，
  *   档位越高思考越充分；**省略时服务端按 max 档位处理**（与本项目「留空 = 不注入」
- *   的默认行为一致 —— 不注入 output_config，服务端用自身默认档）。
+ *   的默认行为一致 —— 不注入 reasoning_effort，服务端用自身默认档）。
+ *
+ *   字段名依据（2026-11 实测 api.minimax.cn / MiniMax-M3.1-Flash）：
+ *     `reasoning_effort` 被服务端校验（非法档位返 400）且**真实生效**；
+ *     `output_config` 被服务端静默忽略（非法档位仍返 200，深度不生效）→ 不可用。
  *
  *   注意：`none` **不是**合法档位 —— 服务端对 `effort: "none"` 与
  *   `thinking: { type: "disabled" }` 一律返回 400（深度思考不支持关闭）。
@@ -47,10 +51,15 @@ export interface ModelCardView {
   /** 与右栏顶部 contextWindowTokens 关联 —— UI 直接拿此值显示。 */
   maxContext: TokenCount;
   /**
-   * §Effort：思考深度档位；null = 未设置（请求体不带 output_config，
+   * §Effort：思考深度档位；null = 未设置（请求体不带 reasoning_effort，
    * 服务端按自身默认档处理 —— 与本项目既有行为完全一致）。
    */
   effort: ModelEffort | null;
+  /**
+   * §llm-resilience P3：备用模型链（catalog id 列表，按顺序降级）。
+   *   空数组 = 不降级（与改造前行为一致）。
+   */
+  fallbackModelIds: string[];
   createdAt: IsoTimestamp;
   updatedAt: IsoTimestamp;
 }
@@ -70,8 +79,10 @@ export interface ModelsAddParams {
   apiKey: string;
   baseUrl?: string | null;
   maxContext: TokenCount;
-  /** §Effort：思考深度档位；缺省 / null = 不设置（不注入 output_config）。 */
+  /** §Effort：思考深度档位；缺省 / null = 不设置（不注入 reasoning_effort）。 */
   effort?: ModelEffort | null;
+  /** §llm-resilience P3：备用模型链（catalog id）；缺省 / [] = 不降级。 */
+  fallbackModelIds?: string[];
 }
 
 /** shanhai.models.add result：完整模型卡（含自动分配的 id） */
@@ -88,8 +99,10 @@ export interface ModelsUpdateParams {
   apiKey?: string;
   baseUrl?: string | null;
   maxContext?: TokenCount;
-  /** §Effort：思考深度档位；null = 清空（回到「不注入 output_config」）。 */
+  /** §Effort：思考深度档位；null = 清空（回到「不注入 reasoning_effort」）。 */
   effort?: ModelEffort | null;
+  /** §llm-resilience P3：备用模型链；undefined = 保留原值，[] = 清空。 */
+  fallbackModelIds?: string[];
 }
 
 /** shanhai.models.update result */
