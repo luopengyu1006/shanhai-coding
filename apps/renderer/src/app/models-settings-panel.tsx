@@ -357,6 +357,9 @@ export function ModelRow({
           {model.effort === null
             ? '未设置 —— 请求体不带 reasoning_effort（服务端按 max 档）'
             : (EFFORT_PRESETS.find((p) => p.value === model.effort)?.hint ?? '')}
+          {/* §Effort-hot-toggle（方案 A）：per-turn 生效 —— 切换后从「下一次模型
+              请求」起生效（新会话同样立即生效）；已发出的请求体不变。 */}
+          <em className="models-row-effort-effect">· 切换后从下一次模型请求起生效</em>
         </span>
       </label>
       <div className="models-row-actions">

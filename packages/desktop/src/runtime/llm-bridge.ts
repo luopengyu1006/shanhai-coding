@@ -4,6 +4,10 @@
 //   v1.92+：改为按 session 动态选 provider。
 //     - 优先级：session.activeModelId → models.json.activeModelId → echo fallback
 //     - provider cache 按 modelId 缓存（provider 自身无状态，per-call HTTP 隔离）
+//       §Effort-hot-toggle（方案 A）：缓存项带 fingerprint（model/effort/baseUrl/
+//       apiKey/modelType）—— 配置一变就重建 provider → **下一次 LLM 请求**
+//       （turn 边界）即生效；已发出的请求体不变。新建会话同样生效
+//       （resolveChain 每次调用都重新读盘 models.json）。
 //     - 中途切模型：UI 调 shanhai.session.setActiveModel 写盘 → 下一次 session.send
 //       由 getProviderForSession 拉到新值。当前正在跑的 run 沿用旧值（避免半路切
 //       上下文让 LLM 困惑）。
@@ -147,20 +151,53 @@ export function resolveSessionWindowTokens(
 export function createSessionAwareChatAdapter(
   deps: SessionAwareChatAdapterDeps,
 ): (req: LlmRequest) => AsyncIterable<LlmStreamChunk> {
-  const providerCache = new Map<string, OpenAiCompatibleProvider>();
+  /**
+   * provider 缓存：key = catalog 卡 id，value = { fingerprint, provider }。
+   *
+   * §Effort-hot-toggle（方案 A：per-turn 生效）：
+   *   之前缓存只存 provider 实例，而 OpenAiCompatibleProvider 在**构造时**把
+   *   config（含 effort / baseUrl / apiKey）快照进 this.config
+   *   （packages/providers/src/openai-compatible/provider.ts）。用户改「思考深度」
+   *   后 models.json 里的 effort 变了，但缓存命中 → 仍用旧档位 → 配置不生效，
+   *   且**重启应用 / 新建会话都救不回来**（adapter 与 providerCache 跨会话常驻）。
+   *
+   *   修法：缓存项带 fingerprint（覆盖所有影响请求体的字段）。fingerprint 变了
+   *   → 重建 provider 实例 → 下一次 LLM 请求（即 turn 边界）即生效。
+   *   - 已发出的请求体不受影响（请求体在发送那一刻构造，物理上无法中途改）。
+   *   - 新建会话同样生效：resolveChain 每次调用都重新读盘 catalog，
+   *     拿到的是新 effort；重建 provider 后即生效。
+   */
+  const providerCache = new Map<
+    string,
+    { fingerprint: string; provider: OpenAiCompatibleProvider }
+  >();
   const echoProvider = createEchoProvider('echo');
 
-  /** 同一个 catalog 卡复用同一个 provider 实例（provider 无状态，HTTP 是 per-call 的）。 */
+  /** 请求体相关字段的指纹 —— 变了就必须重建 provider（否则用旧 config 快照）。 */
+  function providerFingerprint(card: ModelCatalogEntry): string {
+    return JSON.stringify([
+      card.model,
+      card.effort ?? null,
+      card.baseUrl ?? null,
+      card.apiKey,
+      card.modelType,
+    ]);
+  }
+
+  /**
+   * 同一个 catalog 卡 + 同一份配置 → 复用 provider 实例（provider 无状态，
+   * HTTP 是 per-call 的）。配置变了 → 重建（热更新生效）。
+   */
   function providerFor(card: ModelCatalogEntry): OpenAiCompatibleProvider {
-    let p = providerCache.get(card.id);
-    if (!p) {
-      p = new OpenAiCompatibleProvider({
-        config: catalogEntryToProviderConfig(card),
-        modelId: card.model,
-      });
-      providerCache.set(card.id, p);
-    }
-    return p;
+    const fingerprint = providerFingerprint(card);
+    const cached = providerCache.get(card.id);
+    if (cached && cached.fingerprint === fingerprint) return cached.provider;
+    const provider = new OpenAiCompatibleProvider({
+      config: catalogEntryToProviderConfig(card),
+      modelId: card.model,
+    });
+    providerCache.set(card.id, { fingerprint, provider });
+    return provider;
   }
 
   interface ChainLink {

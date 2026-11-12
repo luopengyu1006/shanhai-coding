@@ -90,6 +90,23 @@ describe('ModelRow — effort 行内选择 (§Effort)', () => {
     );
     expect(html).toMatch(/<select[^>]*disabled/);
   });
+
+  // §Effort-hot-toggle（方案 A）：per-turn 生效 —— UI 必须告知生效时机，
+  //   否则用户以为「改了没反应」（实际是从下一次模型请求起才生效）。
+  it('渲染生效时机提示（切换后从下一次模型请求起生效）', () => {
+    const html = renderToStaticMarkup(
+      <ModelRow
+        model={makeCard({ effort: 'high' })}
+        isDefault={false}
+        busy={false}
+        onSetDefault={() => {}}
+        onRemove={() => {}}
+        onUpdateEffort={() => {}}
+      />,
+    );
+    expect(html).toContain('models-row-effort-effect');
+    expect(html).toContain('切换后从下一次模型请求起生效');
+  });
 });
 
 describe('AddModelForm — effort 档位芯片 (§Effort)', () => {

@@ -1861,6 +1861,12 @@
   font-size: 10px;
   letter-spacing: 0.03em;
 }
+/* §Effort-hot-toggle：生效时机提示（per-turn） */
+.models-row-effort-effect {
+  font-style: normal;
+  opacity: 0.75;
+  margin-left: 4px;
+}
 .models-row-actions {
   display: flex;
   gap: 6px;

@@ -24,6 +24,7 @@ import { describe, expect, it } from 'vitest';
 import {
   chatAdapter,
   createEchoProvider,
+  createSessionAwareChatAdapter,
   resolveSessionWindowTokens,
   selectDesktopProvider,
 } from './llm-bridge.ts';
@@ -298,6 +299,153 @@ describe('selectDesktopProvider — effort 进 HTTP 请求体 (§Effort)', () =>
       }
       expect(recorded).toHaveLength(1);
       const body = recorded[0] as Record<string, unknown>;
+      expect(body['reasoning_effort']).toBeUndefined();
+      expect(Object.keys(body)).not.toContain('reasoning_effort');
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+});
+
+// ─── §Effort-hot-toggle（方案 A：per-turn 生效） ─────────────────────────
+//   回归点：provider 缓存曾只按 card.id 存实例，而 OpenAiCompatibleProvider
+//   在构造时快照 config（含 effort）→ 用户改思考深度后缓存命中旧实例，
+//   配置不生效，且**重启应用 / 新建会话都救不回来**（adapter 跨会话常驻）。
+//   现在缓存项带 fingerprint：配置一变 → 重建 provider → 下一次 LLM 请求
+//   （turn 边界）即生效。
+describe('createSessionAwareChatAdapter — effort 热更新 (§Effort-hot-toggle)', () => {
+  async function startServer(recorded: unknown[]): Promise<{ server: Server; baseUrl: string }> {
+    const server = createServer(async (req: IncomingMessage, res: ServerResponse) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (c: Buffer) => chunks.push(c));
+      await new Promise<void>((resolve) => req.on('end', () => resolve()));
+      recorded.push(JSON.parse(Buffer.concat(chunks).toString('utf-8')));
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.end(
+        `data: {"id":"x","object":"chat.completion.chunk","created":0,"model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":"hi"},"finish_reason":null}]}\n\n` +
+          `data: {"id":"x","object":"chat.completion.chunk","created":0,"model":"m","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n` +
+          `data: [DONE]\n\n`,
+      );
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    const port = (server.address() as AddressInfo).port;
+    return { server, baseUrl: `http://127.0.0.1:${port}` };
+  }
+
+  /** 写一份 catalog（单卡，activeModelId = m-hot）。 */
+  function writeCatalog(
+    dataDir: string,
+    baseUrl: string,
+    effort: 'low' | 'medium' | 'high' | 'xhigh' | 'max' | undefined,
+  ): void {
+    const now = '2026-10-21T00:00:00.000Z';
+    saveModelsConfigAt(dataDir, {
+      version: 1 as never,
+      activeModelId: 'm-hot',
+      models: [
+        {
+          id: 'm-hot',
+          displayName: 'Hot',
+          modelType: 'openai',
+          model: 'MiniMax-M3.1-Flash',
+          apiKey: 'k',
+          baseUrl,
+          maxContext: 128000,
+          ...(effort !== undefined ? { effort } : {}),
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+    });
+  }
+
+  function makeReqFor(sessionId: string): LlmRequest {
+    return {
+      role: 'executor',
+      messages: [{ role: 'user', content: 'hi' }],
+      meta: {
+        sessionId: asSessionId(sessionId),
+        runId: asRunId('r_hot_toggle'),
+        purpose: 'execute',
+        attempt: 1,
+      },
+    };
+  }
+
+  it('改 effort → 下一次 LLM 请求即带新档位（同一 adapter 实例，无需重启）', async () => {
+    const recorded: unknown[] = [];
+    const { server, baseUrl } = await startServer(recorded);
+    try {
+      const dataDir = mkdtempSync(join(tmpdir(), 'sh-effort-hot-'));
+      writeCatalog(dataDir, baseUrl, 'low');
+      const adapter = createSessionAwareChatAdapter({
+        dataDir,
+        getSessionActiveModelId: () => null,
+      });
+
+      // 第 1 次请求：low
+      for await (const _ of adapter(makeReqFor('s_hot_toggle_00000000000000000000001'))) void _;
+      expect((recorded[0] as { reasoning_effort?: string }).reasoning_effort).toBe('low');
+
+      // 用户在设置页把思考深度改成 high（写盘）
+      writeCatalog(dataDir, baseUrl, 'high');
+
+      // 第 2 次请求：**同一个 adapter** → 必须带 high（这是修复前的回归点）
+      for await (const _ of adapter(makeReqFor('s_hot_toggle_00000000000000000000001'))) void _;
+      expect((recorded[1] as { reasoning_effort?: string }).reasoning_effort).toBe('high');
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('改 effort → 新建会话（另一个 sessionId）同样生效', async () => {
+    const recorded: unknown[] = [];
+    const { server, baseUrl } = await startServer(recorded);
+    try {
+      const dataDir = mkdtempSync(join(tmpdir(), 'sh-effort-hot-new-'));
+      writeCatalog(dataDir, baseUrl, 'medium');
+      const adapter = createSessionAwareChatAdapter({
+        dataDir,
+        getSessionActiveModelId: () => null,
+      });
+
+      // 会话 A（先建）：medium
+      for await (const _ of adapter(makeReqFor('s_hot_new_0000000000000000000000001'))) void _;
+      expect((recorded[0] as { reasoning_effort?: string }).reasoning_effort).toBe('medium');
+
+      // 改档位
+      writeCatalog(dataDir, baseUrl, 'xhigh');
+
+      // 会话 B（新建会话）：xhigh
+      for await (const _ of adapter(makeReqFor('s_hot_new_0000000000000000000000002'))) void _;
+      expect((recorded[1] as { reasoning_effort?: string }).reasoning_effort).toBe('xhigh');
+
+      // 会话 A 之后再发一次：也应立刻变成 xhigh
+      for await (const _ of adapter(makeReqFor('s_hot_new_0000000000000000000000001'))) void _;
+      expect((recorded[2] as { reasoning_effort?: string }).reasoning_effort).toBe('xhigh');
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('清空 effort（→ 默认）→ 下一次请求不再带 reasoning_effort', async () => {
+    const recorded: unknown[] = [];
+    const { server, baseUrl } = await startServer(recorded);
+    try {
+      const dataDir = mkdtempSync(join(tmpdir(), 'sh-effort-hot-clear-'));
+      writeCatalog(dataDir, baseUrl, 'max');
+      const adapter = createSessionAwareChatAdapter({
+        dataDir,
+        getSessionActiveModelId: () => null,
+      });
+
+      for await (const _ of adapter(makeReqFor('s_hot_clear_00000000000000000000001'))) void _;
+      expect((recorded[0] as { reasoning_effort?: string }).reasoning_effort).toBe('max');
+
+      writeCatalog(dataDir, baseUrl, undefined);
+
+      for await (const _ of adapter(makeReqFor('s_hot_clear_00000000000000000000001'))) void _;
+      const body = recorded[1] as Record<string, unknown>;
       expect(body['reasoning_effort']).toBeUndefined();
       expect(Object.keys(body)).not.toContain('reasoning_effort');
     } finally {
