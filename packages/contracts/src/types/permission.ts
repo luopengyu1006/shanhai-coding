@@ -10,7 +10,7 @@ export type PermissionEffect = 'allow' | 'deny' | 'ask';
  * 审批模式（三档）：
  *   strict   严格审批：规则无法判定为安全的一律人工审核（notice 也升级为 modal）
  *   balanced 平衡（默认）：确定性规则优先；灰色区交给分类器，low+可回滚自动放行
- *   open     放开：除毁灭级（critical findings / destructive 语义）外自动放行
+ *   open     放开：不再弹窗，全部自动放行（仅显式 deny 规则仍生效）
  */
 export type PermissionMode = 'strict' | 'balanced' | 'open';
 
@@ -91,6 +91,12 @@ export interface PermissionDetail {
   classifier?: PermissionClassifierVerdict;
   /** 本次判定生效的审批模式 */
   mode?: PermissionMode;
+  /**
+   * 本次调用涉及的越界根目录（由 Guard 依据执行计划派生，已归一化）。
+   *   「全局 / 项目 / 会话允许」用它沉淀目录级规则（match.dirRoots），
+   *   从而让同一目录下的后续操作复用授权，而不是每次生成新的 classKey。
+   */
+  outsideRoots?: string[];
 }
 
 export type CommandRiskFlag =
@@ -149,6 +155,12 @@ export interface PermissionRule {
     pathGlobs?: string[];
     /** 操作类别键：与 PermissionDetail.classKey 相等即命中 */
     classKey?: string;
+    /**
+     * 目录级授权：本次调用的所有越界根目录都落在这些目录内时命中。
+     *   用于「全局允许」一个工作区外目录后，该目录下的后续操作不再重复弹窗。
+     *   比 classKey 更稳定（不含文件名 / 脚本摘要），但只覆盖路径边界类判定。
+     */
+    dirRoots?: string[];
     /** 命令类操作的类别前缀（如 `^npm\s+run\s+build\b`） */
     commandPattern?: string;
   };
@@ -198,7 +210,7 @@ export type AuthorizeVia =
   | 'run_allowance'
   /** 灰色区分类器判定 low 风险 */
   | 'classifier'
-  /** open 模式：除毁灭级外自动放行 */
+  /** open 模式：不弹窗，全部自动放行（仅显式 deny 规则可拒绝） */
   | 'mode_open';
 
 export type AuthorizeOutcome =

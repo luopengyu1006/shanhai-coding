@@ -1024,6 +1024,7 @@ export function planHasOnlyReadonlyCommands(plan: ExecutionPlan): boolean {
 
 export function planOutsideWorkspace(plan: ExecutionPlan, binder: WorkspaceBinder): boolean {
   return plan.paths.some((p) => {
+    if (p.intent === 'read' && (p.source === 'cwd' || p.source === 'cd')) return false;
     const abs = normalizePath(p.absolute);
     return !binder.contains(abs);
   });

@@ -79,6 +79,7 @@ import {
   FilePermissionRuleStore,
   Guard,
   HeuristicPermissionClassifier,
+  resolveTrustedSystemRoots,
   type PermissionClassifier,
   type SnapshotSelector,
 } from '@shanhai/guard';
@@ -419,6 +420,12 @@ export interface RuntimeBootstrapOptions {
    *   strict  = 规则判不了就人工；balanced = 灰色区交给分类器；open = 除毁灭级全放行。
    */
   permissionMode?: import('@shanhai/contracts').PermissionMode;
+  /**
+   * 是否把系统临时目录 / 常见构建缓存目录视为常规可写范围。
+   *   桌面端开启后，%TEMP%、.m2、.gradle、.npm 等不再因「工作区外」弹窗；
+   *   缺省 false（CLI / 测试保持严格的越界语义）。
+   */
+  trustedSystemRoots?: boolean;
   /**
    * 受信任写根（技能 / 用户级配置目录，绝对路径）。
    *   仅对声明了 effects 的写入生效：create_skill(scope=user) 写 ~/.dsh/skills
@@ -1455,6 +1462,9 @@ async function buildGuardAndYolo(
     onDecision: (event) => audit.record(event),
     // 规则持久化：<dataDir>/permission-rules.json（session / project / global scope）
     ruleStore: new FilePermissionRuleStore({ dataDir: opts.dataDir }),
+    ...(opts.trustedSystemRoots === true
+      ? { additionalRoots: resolveTrustedSystemRoots() }
+      : {}),
     ...(opts.onPermissionRulesChanged !== undefined
       ? { onRulesChanged: opts.onPermissionRulesChanged }
       : {}),

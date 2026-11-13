@@ -24,6 +24,61 @@ describe('Guard 审批模式 / 可回滚降级 / 类别授权', () => {
     return { detail: { tool, toolName: tool, tier, args: args as Record<string, unknown> } };
   }
 
+  it('附加根（临时目录 / 构建缓存）内写入不再判越界', async () => {
+    const g = new Guard({ workspaceRoot: root, additionalRoots: [outside], mode: 'balanced' });
+    const out = await g.authorize(
+      req('write_file', 'write', { path: join(outside, 'x.txt'), content: 'x' }),
+    );
+    expect(out.allowed).not.toBe(false);
+    if (out.allowed === 'ask') expect(out.promptLevel).toBe('notice');
+    else expect(out.allowed).toBe(true);
+  });
+
+  it('命令 cwd 在工作区外：无害命令不再模态打断', async () => {
+    const g = new Guard({ workspaceRoot: root, mode: 'balanced' });
+    const out = await g.authorize(
+      req('run_command', 'execute', { command: 'echo hi', cwd: outside }),
+    );
+    // echo 是只读命令 → 直接放行；至少不能弹 modal
+    if (out.allowed === 'ask') expect(out.promptLevel).not.toBe('modal');
+    else expect(out.allowed).toBe(true);
+  });
+
+  it('全局允许按越界目录沉淀：同目录不同文件复用授权，其它目录仍询问', async () => {
+    const g = new Guard({ workspaceRoot: root });
+    const first = await g.authorize(
+      req('write_file', 'write', { path: join(outside, 'a.txt'), content: 'x' }),
+    );
+    expect(first.allowed).toBe('ask');
+    if (first.allowed !== 'ask') return;
+    expect(first.request.outsideRoots?.length ?? 0).toBeGreaterThan(0);
+
+    await g.addRule({
+      scope: 'global',
+      projectKey: null,
+      sessionId: null,
+      match: deriveRuleMatch(first.request),
+      effect: 'allow',
+      fingerprint: '',
+    });
+
+    const second = await g.authorize(
+      req('write_file', 'write', { path: join(outside, 'b.txt'), content: 'y' }),
+    );
+    expect(second.allowed).toBe(true);
+    if (second.allowed === true) expect(second.via).toBe('rule');
+
+    const other = mkdtempSync(join(tmpdir(), 'shanhai-other-'));
+    try {
+      const third = await g.authorize(
+        req('write_file', 'write', { path: join(other, 'c.txt'), content: 'z' }),
+      );
+      expect(third.allowed).toBe('ask');
+    } finally {
+      rmSync(other, { recursive: true, force: true });
+    }
+  });
+
   it('越界只读 → notice（不打断），strict 模式升级回 modal', async () => {
     const related = await new Guard({ workspaceRoot: root, mode: 'balanced' }).authorize(
       req('read_file', 'read', { path: join(outside, 'a.txt') }),
@@ -69,7 +124,7 @@ describe('Guard 审批模式 / 可回滚降级 / 类别授权', () => {
     else expect(out.allowed).toBe('ask');
   });
 
-  it('open 模式：灰色区自动放行，但边界越界仍人工（可记住）', async () => {
+  it('open 模式：边界越界 / critical 也自动放行（不再弹窗）', async () => {
     const g = new Guard({ workspaceRoot: root, mode: 'open' });
     const network = await g.authorize(
       req('http_request', 'network', { url: 'https://example.com' }),
@@ -80,11 +135,15 @@ describe('Guard 审批模式 / 可回滚降级 / 类别授权', () => {
     const boundary = await g.authorize(
       req('write_file', 'write', { path: join(outside, 'x.txt'), content: 'x' }),
     );
-    expect(boundary.allowed).toBe('ask');
-    if (boundary.allowed === 'ask') {
-      expect(boundary.requiresReview).not.toBe(true);
-      expect(boundary.promptLevel).toBe('modal');
-    }
+    expect(boundary.allowed).toBe(true);
+    if (boundary.allowed === true) expect(boundary.via).toBe('mode_open');
+
+    // 行为危险类 critical（凭据目录）同样不再打断：open = 用户已明确接受风险
+    const secret = await g.authorize(
+      req('write_file', 'write', { path: join(outside, '.ssh', 'config'), content: 'x' }),
+    );
+    expect(secret.allowed).toBe(true);
+    if (secret.allowed === true) expect(secret.via).toBe('mode_open');
   });
 
   it('balanced 分类器：low+可回滚自动放行；无法表态则人工', async () => {

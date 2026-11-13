@@ -349,6 +349,9 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
     workspaceRoot: activeWorkspaceRoot,
     poolMax: 4,
     permissionMode: initialPermissionMode,
+    // 桌面端把系统临时目录 / 构建缓存视为常规可写范围：
+    //   %TEMP%、.m2、.gradle 等不再因「工作区外」反复要求审核。
+    trustedSystemRoots: true,
     // 技能目录（用户级）作为受信任写根：声明式写入不弹窗，其它工具照旧审核
     trustedWriteRoots,
     // §remote-v1：ask_user 挂起默认 24h（远程审核场景）；本地可用 remote.json 覆盖

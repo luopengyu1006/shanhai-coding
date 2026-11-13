@@ -252,10 +252,11 @@ describe('Guard 工作区绑定 + 敏感操作审核', () => {
     }
   });
 
-  it('run_command cwd 越界 → ask（cwd 也属于执行计划）', async () => {
+  it('run_command cwd 越界本身不再触发审核（只读命令照常放行）', async () => {
     const g = new Guard({ workspaceRoot: root });
     const out = await g.authorize(req('run_command', 'execute', { command: 'ls', cwd: '..' }));
-    expect(out.allowed).toBe('ask');
+    expect(out.allowed).toBe(true);
+    if (out.allowed === true) expect(out.via).toBe('readonly_command');
   });
 
   it('cat ~/.ssh/id_rsa 不再被当作工作区内相对路径', async () => {

@@ -10,7 +10,7 @@ import { type Dirent, readdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { sha256Hex } from '@shanhai/contracts/utils/sha256';
 import { tokenize } from './command-analyzer.ts';
-import type { ExecutionPlan } from './execution-plan.ts';
+import type { ExecutionPlan, PlannedPath } from './execution-plan.ts';
 import { normalizePath } from './paths.ts';
 import { SCRIPT_EXT } from './sensitive-operation.ts';
 import type { WorkspaceBinder } from './workspace.ts';
@@ -49,11 +49,37 @@ const SKIP_FILE = /\.(?:pyc|pyo|log|tmp|swp|swo|lock)$|^\.DS_Store$/i;
 export function boundaryRootsOf(plan: ExecutionPlan, binder: WorkspaceBinder): string[] {
   const roots = new Set<string>();
   for (const p of plan.paths) {
+    // cwd / cd 只是工作目录，不是一次文件访问：它不构成越界风险，
+    //   也不应让 classKey 随「在哪个目录执行」漂移。
+    if (isWorkingDirPath(p)) continue;
     if (binder.contains(p.absolute)) continue;
     const abs = normalizePath(p.absolute);
-    roots.add(p.source === 'cwd' || p.source === 'cd' ? abs : normalizePath(dirname(abs)));
+    // cwd / cd / git / workspaceRoot 的路径本身就是目录；
+    //   其它路径（文件）取所在目录，避免把「允许这个文件」放大成「允许整个父目录」以外的误差。
+    const isDirLike =
+      p.source === 'cwd' ||
+      p.source === 'cd' ||
+      p.source === 'git' ||
+      p.source === 'workspaceRoot';
+    roots.add(isDirLike ? abs : normalizePath(dirname(abs)));
+  }
+  // 越界脚本本身必须进入作用域：`python run.py`（cwd 在工作区外）这类
+  //   命令行里没有显式绝对路径，只有 cwd 能定位脚本；脚本目录因此仍要
+  //   计入 boundary roots，才能让内容摘要（|h:）生效。
+  for (const file of scriptFilesOf(plan)) {
+    if (!binder.contains(file)) roots.add(normalizePath(dirname(file)));
   }
   return [...roots].sort();
+}
+
+/** 本次调用是否执行了脚本文件（决定 classKey 是否带内容摘要） */
+export function planExecutesScript(plan: ExecutionPlan): boolean {
+  return scriptFilesOf(plan).length > 0;
+}
+
+/** 只读的 cwd / cd 路径：表示「在哪里执行」，不是「访问了什么」 */
+export function isWorkingDirPath(p: Pick<PlannedPath, 'intent' | 'source'>): boolean {
+  return p.intent === 'read' && (p.source === 'cwd' || p.source === 'cd');
 }
 
 /**

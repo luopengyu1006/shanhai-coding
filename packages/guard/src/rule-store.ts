@@ -236,6 +236,7 @@ function serializeRule(rule: PermissionRule): PermissionRule {
         : {}),
       ...(rule.match.pathGlobs !== undefined ? { pathGlobs: [...rule.match.pathGlobs] } : {}),
       ...(rule.match.classKey !== undefined ? { classKey: rule.match.classKey } : {}),
+      ...(rule.match.dirRoots !== undefined ? { dirRoots: [...rule.match.dirRoots] } : {}),
       ...(rule.match.commandPattern !== undefined
         ? { commandPattern: rule.match.commandPattern }
         : {}),
@@ -312,6 +313,7 @@ function sanitizeMatch(value: unknown): PermissionRule['match'] | null {
   if (isStringRecord(value['argPatterns'])) match.argPatterns = { ...value['argPatterns'] };
   if (isStringArray(value['pathGlobs'])) match.pathGlobs = [...value['pathGlobs']];
   if (typeof value['classKey'] === 'string') match.classKey = value['classKey'];
+  if (isStringArray(value['dirRoots'])) match.dirRoots = [...value['dirRoots']];
   if (typeof value['commandPattern'] === 'string') match.commandPattern = value['commandPattern'];
   return match;
 }

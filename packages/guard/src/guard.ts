@@ -1,3 +1,4 @@
+import { homedir, tmpdir } from 'node:os';
 import { resolve as resolvePath } from 'node:path';
 import type {
   AllowScope,
@@ -19,7 +20,12 @@ import type {
 import { canonicalStringify } from '@shanhai/contracts';
 import { deriveProjectKeyId } from '@shanhai/contracts/utils/project-key';
 import { sha256Hex } from '@shanhai/contracts/utils/sha256';
-import { boundaryDigestOf, boundaryRootsOf } from './boundary-scope.ts';
+import {
+  boundaryDigestOf,
+  boundaryRootsOf,
+  isWorkingDirPath,
+  planExecutesScript,
+} from './boundary-scope.ts';
 import type {
   PermissionClassificationInput,
   PermissionClassificationPlan,
@@ -236,6 +242,24 @@ export class Guard {
     }
 
     const { plan, findings, enriched } = this.prepare(req, binder);
+
+    // open 模式 = 用户明确选择「放开」：任何敏感项（越界路径 / 外部脚本 / critical）
+    //   都不再弹窗，包括临时目录、脚本执行与破坏性命令。
+    //   唯一保留的是显式 deny 规则（拒绝不需要用户确认，也不打断任务）；
+    //   ask 规则同样不弹窗 —— 否则历史沉淀的 ask 会让「放开」名不副实。
+    if (this.mode === 'open') {
+      const ruleOutcome = this.evaluateRules(enriched, req, binder);
+      const outcome: AuthorizeOutcome =
+        ruleOutcome !== null && ruleOutcome.kind === 'deny'
+          ? this.applyRuleOutcome(ruleOutcome, enriched, findings)
+          : { allowed: true, via: 'mode_open' };
+      if (key !== '' && outcome.allowed === true) {
+        this.cache?.set(key, outcome);
+      }
+      this.emitDecision(req, outcome, start, enriched);
+      return outcome;
+    }
+
     const critical = findings.filter((f) => f.severity === 'critical');
 
     // critical 分两类：
@@ -338,6 +362,9 @@ export class Guard {
       classKey: deriveClassKey(detail, plan, binder),
       reversible,
       mode: this.mode,
+      // 越界根目录：供「全局允许」沉淀目录级规则（dirRoots），
+      //   避免同一目录下每个文件 / 每条命令都生成一次性 classKey。
+      outsideRoots: boundaryRootsOf(plan, binder),
     });
     return { plan, findings, enriched };
   }
@@ -375,7 +402,9 @@ export class Guard {
    *   读 / 删除 / 未声明 effects 的路径仍按工作区边界处理。
    */
   private outsideBoundary(plan: ExecutionPlan, binder: WorkspaceBinder): boolean {
-    return plan.paths.some((p) => !binder.contains(p.absolute) && !this.isTrustedDeclaredWrite(p));
+    return plan.paths.some(
+      (p) => !isWorkingDirPath(p) && !binder.contains(p.absolute) && !this.isTrustedDeclaredWrite(p),
+    );
   }
 
   private isTrustedDeclaredWrite(path: PlannedPath): boolean {
@@ -396,7 +425,7 @@ export class Guard {
     // 命中次数是低频增量 → 节流落盘；规则本身的新增/删除立即落盘
     this.schedulePersistRules();
     if (ruleOutcome.kind === 'deny') return { allowed: false, reason: 'denied_by_rule' };
-    // 显式 ask 规则：即使同时命中 allow / 处于 open 模式，也必须人看
+    // 显式 ask 规则优先于 allow（open 模式在 authorize 入口已整体放行，不会走到这里）
     if (ruleOutcome.kind === 'ask') return this.ask(detail, findings);
     return { allowed: true, via: 'rule', ruleId: ruleOutcome.rule.id };
   }
@@ -491,12 +520,9 @@ export class Guard {
 
     // L2 灰色区：按审批模式收敛。
     //   strict    → 全部人工（notice 也升级 modal）
-    //   open      → 除毁灭级（critical / destructive 语义）外自动放行
     //   balanced  → 分类器裁决：low+可回滚放行；low 弱提醒；其余人工
+    //   open      → 已在 authorize 入口整体放行（含边界 / critical），不会走到这里
     if (this.mode === 'strict') return this.ask(detail, findings);
-    if (this.mode === 'open') {
-      return { allowed: true, via: 'mode_open' };
-    }
     if (this.mode === 'balanced') {
       const verdict = await this.classify(
         detail,
@@ -681,7 +707,13 @@ export class Guard {
         if (bestAsk === null || rank > bestAsk.rank) bestAsk = { rule, rank };
         continue;
       }
-      if (opts.allowRequiresClassKey === true && rule.match.classKey === undefined) continue;
+      if (
+        opts.allowRequiresClassKey === true &&
+        rule.match.classKey === undefined &&
+        rule.match.dirRoots === undefined
+      ) {
+        continue;
+      }
       if (bestAllow === null || rank > bestAllow.rank) bestAllow = { rule, rank };
     }
     if (bestAsk !== null) return { kind: 'ask', rule: bestAsk.rule };
@@ -979,6 +1011,17 @@ export class Guard {
   }
 
   private matchesRule(r: PermissionRule, detail: PermissionDetail): boolean {
+    // 目录级规则：本次调用涉及的所有越界根目录都落在已授权目录内才算命中。
+    //   这样用户「全局允许」一个目录后，该目录下不同文件 / 不同命令都能复用，
+    //   而不会因为 classKey（含脚本摘要 / 绝对路径）每次都变而重新弹窗。
+    if (r.match.dirRoots !== undefined) {
+      if (!this.matchesToolName(r, detail)) return false;
+      const roots = detail.outsideRoots ?? [];
+      if (roots.length === 0) return false;
+      return roots.every((root) =>
+        (r.match.dirRoots as readonly string[]).some((dir) => isPathInside(dir, root)),
+      );
+    }
     // 类别规则优先：classKey 相等即命中（不依赖 args 的具体写法）
     if (r.match.classKey !== undefined) {
       return r.match.classKey === detail.classKey && this.matchesToolName(r, detail);
@@ -1068,9 +1111,19 @@ function withPlan(detail: PermissionDetail, plan: ExecutionPlan): PermissionDeta
 
 function withContext(
   detail: PermissionDetail,
-  ctx: { classKey: string; reversible: boolean; mode: PermissionMode },
+  ctx: {
+    classKey: string;
+    reversible: boolean;
+    mode: PermissionMode;
+    outsideRoots: string[];
+  },
 ): PermissionDetail {
-  return { ...detail, ...ctx };
+  const { outsideRoots, ...rest } = ctx;
+  return {
+    ...detail,
+    ...rest,
+    ...(outsideRoots.length > 0 ? { outsideRoots } : {}),
+  };
 }
 
 function withClassifier(
@@ -1111,7 +1164,9 @@ export function deriveClassKey(
       //       旧授权自然失效（等价于技能目录 hash 固定）。
       const roots = boundaryRootsOf(plan, binder);
       if (roots.length === 0) return `${tool}|cmd:${signature}`;
-      const digest = boundaryDigestOf(plan, binder);
+      // 只有真正执行脚本时摘要才有意义；纯路径越界（cd / git add 等）
+      //   不该因为目录树里有 SKILL.md 就把 classKey 打成一次性键。
+      const digest = planExecutesScript(plan) ? boundaryDigestOf(plan, binder) : null;
       return `${tool}|cmd:${signature}|x:${roots.join(',')}${digest === null ? '' : `|h:${digest}`}`;
     }
   }
@@ -1120,6 +1175,10 @@ export function deriveClassKey(
     const rel = binder.relative(target.absolute);
     if (rel !== null) return `${tool}|dir:${dirOf(rel)}`;
     const abs = normalizePath(target.absolute);
+    // 附加根（系统临时目录 / 构建缓存）：只按「根」归类。
+    //   子目录名往往是 mkdtemp 随机串，按它归类会导致全局允许永远命中不了。
+    const addRoot = additionalRootTag(binder, abs);
+    if (addRoot !== null) return `${tool}|${addRoot}`;
     return `${tool}|abs:${dirOf(abs)}`;
   }
   return `${tool}|tier:${detail.tier}`;
@@ -1135,6 +1194,21 @@ export function deriveRuleMatch(detail: PermissionDetail): PermissionRule['match
       commandPattern: `^\\s*${escapeRegExp(detail.command.trim())}\\s*$`,
     };
   }
+  // 越界操作：按「目录」沉淀，而不是按一次性的 classKey。
+  //   否则同一目录下换个文件名 / 命令参数就会生成新 classKey，用户点过的
+  //   「全局允许」几乎永远不会复用。destructive 已在上面单独精确匹配。
+  //   但「执行越界脚本」必须保留 classKey（含脚本 / 技能内容摘要）：
+  //   脚本内容变了就要重新审核，不能被目录级授权一路放行。
+  const executesExternalScript =
+    detail.findings?.some((f) => f.kind === 'external_script') === true ||
+    detail.classKey?.includes('|h:') === true;
+  if (
+    !executesExternalScript &&
+    detail.outsideRoots !== undefined &&
+    detail.outsideRoots.length > 0
+  ) {
+    return { toolName: detail.toolName, dirRoots: [...detail.outsideRoots] };
+  }
   if (detail.classKey !== undefined && detail.classKey !== '') {
     return { toolName: detail.toolName, classKey: detail.classKey };
   }
@@ -1146,7 +1220,14 @@ function mutationDir(plan: ExecutionPlan, binder: WorkspaceBinder): string | nul
   if (mutation === undefined) return null;
   const rel = binder.relative(mutation.absolute);
   if (rel !== null) return dirOf(rel);
-  return dirOf(normalizePath(mutation.absolute));
+  const abs = normalizePath(mutation.absolute);
+  return additionalRootTag(binder, abs) ?? dirOf(abs);
+}
+
+/** 路径落在第几个附加根内（附加根按 Guard 配置顺序稳定） */
+function additionalRootTag(binder: WorkspaceBinder, abs: string): string | null {
+  const idx = binder.additionalRoots.findIndex((root) => isPathInside(root, abs));
+  return idx < 0 ? null : `add:${idx}`;
 }
 
 function dirOf(path: string): string {
@@ -1369,4 +1450,34 @@ export function defaultPermissionEffect(tier: PermissionTier): PermissionEffect 
   if (tier === 'execute') return 'ask';
   if (tier === 'network') return 'ask';
   return 'ask';
+}
+
+/**
+ * 桌面端可选的「系统默认可信根」：系统临时目录 + 常见构建工具缓存。
+ *
+ *   这些目录不属于用户项目，但构建 / 运行 / 测试会高频读写（%TEMP%、.m2、
+ *   .gradle、.npm …）。把它们作为 Guard 的附加根后，balanced 模式不会再因为
+ *   「工作区外」而反复打断。默认关闭：CLI / 测试必须显式开启，避免改变
+ *   它们对「越界」的严格语义。
+ */
+export function resolveTrustedSystemRoots(env: NodeJS.ProcessEnv = process.env): string[] {
+  const roots = new Set<string>();
+  for (const dir of [tmpdir(), env['TMP'], env['TEMP'], env['TMPDIR']]) {
+    if (typeof dir === 'string' && dir.trim() !== '') roots.add(resolvePath(dir));
+  }
+  const home = homedir();
+  const caches = [
+    '.m2/repository',
+    '.gradle',
+    '.npm',
+    '.pnpm-store',
+    '.yarn',
+    '.bun',
+    '.cargo/registry',
+    '.nuget/packages',
+    '.cache',
+    '.local/share/pnpm',
+  ];
+  for (const rel of caches) roots.add(resolvePath(home, rel));
+  return [...roots];
 }

@@ -155,6 +155,7 @@ export function permissionRuleToView(r: PermissionRule): PermissionRuleView {
     effect: r.effect,
     toolName: r.match.toolName,
     ...(r.match.pathGlobs !== undefined ? { pathGlobs: r.match.pathGlobs } : {}),
+    ...(r.match.dirRoots !== undefined ? { dirRoots: r.match.dirRoots } : {}),
     ...(r.match.argPatterns !== undefined
       ? { commandPrefixes: Object.keys(r.match.argPatterns) }
       : {}),

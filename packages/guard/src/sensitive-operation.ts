@@ -9,6 +9,7 @@ import type {
   SensitivitySeverity,
 } from '@shanhai/contracts';
 import { analyzeCommand, tokenize } from './command-analyzer.ts';
+import { isWorkingDirPath } from './boundary-scope.ts';
 import { type ExecutionPlan, nearestExistingAncestor, type PlannedPath } from './execution-plan.ts';
 import type { PathGuard } from './path-guard.ts';
 import { isPathInside, normalizePath } from './paths.ts';
@@ -113,6 +114,10 @@ export function scanExecutionPlan(input: PlanScanInput): SensitiveFinding[] {
   const usePathGuard = pathGuard !== undefined && existsSync(binder.root);
 
   for (const p of plan.paths) {
+    // cwd / cd 只描述「在哪里执行」，本身不读写任何文件：
+    //   把它当作越界路径会让「工作区外目录里跑一条只读命令」也弹窗。
+    //   真实访问仍由命令里的路径 token / 工具参数单独扫描。
+    if (isWorkingDirPath(p)) continue;
     const severity: SensitivitySeverity = plan.effectiveTier === 'read' ? 'elevated' : 'critical';
     const trustedWrite = isTrustedDeclaredWrite(p, trustedWriteRoots);
     if (!binder.contains(p.absolute) && !trustedWrite) {

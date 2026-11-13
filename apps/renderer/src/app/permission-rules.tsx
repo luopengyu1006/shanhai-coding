@@ -29,6 +29,8 @@ export type PermissionRuleView = {
   effect: 'allow' | 'deny' | 'ask';
   toolName: string | readonly string[];
   pathGlobs?: readonly string[];
+  /** 目录级授权（越界目录）：命中该目录下的后续操作 */
+  dirRoots?: readonly string[];
   commandPrefixes?: readonly string[];
   hitCount: number;
   createdAt: string;
@@ -170,6 +172,11 @@ export function PermissionRuleRow({
             {pathHint}
           </span>
         ) : null}
+        {rule.dirRoots && rule.dirRoots.length > 0 ? (
+          <span className="permission-rule-paths" data-testid="permission-rule-dir-roots">
+            目录 {formatPathGlobs(rule.dirRoots)}
+          </span>
+        ) : null}
         <span className="permission-rule-hit" data-testid="permission-rule-hit">
           命中 {rule.hitCount} 次
         </span>
@@ -238,7 +245,7 @@ export type PermissionMode = 'strict' | 'balanced' | 'open';
 const MODE_OPTIONS: ReadonlyArray<{ value: PermissionMode; label: string; hint: string }> = [
   { value: 'strict', label: '严格审批', hint: '规则判不了就弹窗，弱提示也升级' },
   { value: 'balanced', label: '平衡', hint: '确定性规则 + 分类器，越界/毁灭级仍弹窗' },
-  { value: 'open', label: '放开', hint: '只放开灰色区，毁灭级与 critical 仍弹窗' },
+  { value: 'open', label: '放开', hint: '不再弹窗，全部自动放行（仅显式拒绝规则生效）' },
 ];
 
 export interface PermissionModeSelectorProps {
@@ -508,7 +515,7 @@ export function PermissionRulesPanel(props: PermissionRulesPanelProps): ReactNod
             </p>
           ) : null}
           <p className="permission-mode-footnote" data-testid="permission-mode-footnote">
-            审批模式只影响灰色区；critical / 毁灭级操作始终需要人工确认。
+            「放开」不再弹出任何审核；「严格 / 平衡」下 critical / 毁灭级操作仍需人工确认。
           </p>
         </>
       ) : null}

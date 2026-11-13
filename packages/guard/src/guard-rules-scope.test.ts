@@ -196,7 +196,7 @@ describe('Guard — 规则优先级（deny-overrides / ask / scope 具体度）'
     expect(out).toMatchObject({ allowed: false, reason: 'denied_by_rule' });
   });
 
-  it('ask 覆盖 allow，且在 open 模式下仍强制弹窗', async () => {
+  it('open 模式：ask 规则不再弹窗，deny 规则仍然生效', async () => {
     const g = new Guard({ workspaceRoot: rootA, mode: 'open' });
     await g.addRule({
       scope: 'global',
@@ -214,8 +214,23 @@ describe('Guard — 规则优先级（deny-overrides / ask / scope 具体度）'
       effect: 'ask',
       fingerprint: '',
     });
+    // open = 全部自动放行：历史 ask 规则不能继续打断
     const out = await g.authorize(writeReq());
-    expect(out.allowed).toBe('ask');
+    expect(out).toMatchObject({ allowed: true, via: 'mode_open' });
+
+    // 显式 deny 仍然优先（拒绝不需要弹窗，也不打断任务）
+    await g.addRule({
+      scope: 'global',
+      projectKey: null,
+      sessionId: null,
+      match: { toolName: 'write_file' },
+      effect: 'deny',
+      fingerprint: '',
+    });
+    expect(await g.authorize(writeReq())).toMatchObject({
+      allowed: false,
+      reason: 'denied_by_rule',
+    });
   });
 
   it('多条 allow 冲突 → 取 scope 更具体的一条（session > global）', async () => {
