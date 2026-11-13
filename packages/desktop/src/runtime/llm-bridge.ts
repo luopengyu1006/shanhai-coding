@@ -244,12 +244,20 @@ export function createSessionAwareChatAdapter(
       let n = 0;
       let bytes = 0;
       let firstKind = '';
+      // §provider-error-diag：error finish 时记录 status / 正文，避免日志只剩
+      //   「chunks=1 first=finish bytes=0」——那无法区分 401 / 429 / 5xx / 序列非法。
+      let errStatus: number | undefined;
+      let errMessage: string | undefined;
       try {
         for await (const chunk of link.provider.chatStream(req)) {
           n++;
           if (firstKind === '' && chunk.type) firstKind = chunk.type;
           if (chunk.type === 'text_delta' && typeof chunk.text === 'string')
             bytes += chunk.text.length;
+          if (chunk.type === 'finish' && chunk.finishReason === 'error') {
+            if (typeof chunk.httpStatus === 'number') errStatus = chunk.httpStatus;
+            if (typeof chunk.providerMessage === 'string') errMessage = chunk.providerMessage;
+          }
           yield chunk;
         }
       } catch (e) {
@@ -267,7 +275,10 @@ export function createSessionAwareChatAdapter(
         continue;
       }
       process.stderr.write(
-        `[shanhai:chatAdapter] done role=${role} chunks=${n} first=${firstKind} bytes=${bytes}\n`,
+        `[shanhai:chatAdapter] done role=${role} chunks=${n} first=${firstKind} bytes=${bytes}` +
+          (errStatus !== undefined ? ` http=${errStatus}` : '') +
+          (errMessage !== undefined ? ` msg=${errMessage.slice(0, 300)}` : '') +
+          '\n',
       );
       return;
     }

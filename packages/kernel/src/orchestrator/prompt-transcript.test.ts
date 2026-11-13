@@ -94,6 +94,21 @@ describe('sanitizeTranscriptMessages', () => {
       { role: 'assistant', parts: [{ type: 'text', text: '回答' }] },
     ]);
   });
+
+  // §transcript-sequence-guard：历史裁剪切错位置会产出「以 tool 开头」的片段。
+  //   合法的 OpenAI 序列不允许首条是 role:'tool'（没有可归属的 assistant(tool_calls)）。
+  it('丢弃头部的孤儿 tool（合法序列不能以 tool 开头）', () => {
+    const input: LlmMessage[] = [
+      toolResult('orphan1'),
+      toolResult('orphan2'),
+      { role: 'user', content: 'hi' },
+      { role: 'assistant', content: 'ok' },
+    ];
+    expect(sanitizeTranscriptMessages(input)).toEqual([
+      { role: 'user', content: 'hi' },
+      { role: 'assistant', content: 'ok' },
+    ]);
+  });
 });
 
 describe('appendHistoryUserMessage', () => {
@@ -184,5 +199,36 @@ describe('trimTranscriptForPersistence', () => {
       { role: 'user', content: 'u1' },
       { role: 'assistant', content: 'a1' },
     ]);
+  });
+
+  // §transcript-sequence-guard 复现用例：
+  //   单条 user 触发的长 agentic run（1 条 user + 数百条 tool/assistant，唯一的
+  //   user 在 index 0）。旧实现按条数从尾部切 150 条，切点落在工具循环中间，
+  //   且「向后找 user」返回 -1 后不动 → 切出以 tool 开头、完全不含 user 的片段。
+  it('单条 user 的超长 agentic 历史裁剪后仍以 user 开头且保留 user', () => {
+    const messages: LlmMessage[] = [{ role: 'user', content: '帮我把表建好' }];
+    for (let i = 0; i < 160; i += 1) {
+      messages.push({ role: 'assistant', toolCalls: [toolCall(`c${i}`)] });
+      messages.push(toolResult(`c${i}`));
+    }
+    messages.push({ role: 'assistant', content: '完成' });
+
+    const trimmed = trimTranscriptForPersistence(messages, { maxMessages: 200 });
+    expect(trimmed.length).toBeGreaterThan(0);
+    expect(trimmed[0]?.role).toBe('user');
+    expect(trimmed.some((m) => m.role === 'user')).toBe(true);
+  });
+
+  //   完全没有 user 的片段（理论上不该出现）也不能被裁成以 tool 开头 ——
+  //   头部孤儿 tool 会被 sanitize 丢掉。
+  it('不含 user 的片段不会被裁成以 tool 开头', () => {
+    const messages: LlmMessage[] = [toolResult('orphan')];
+    for (let i = 0; i < 160; i += 1) {
+      messages.push({ role: 'assistant', toolCalls: [toolCall(`d${i}`)] });
+      messages.push(toolResult(`d${i}`));
+    }
+
+    const trimmed = trimTranscriptForPersistence(messages, { maxMessages: 200 });
+    expect(trimmed[0]?.role).not.toBe('tool');
   });
 });

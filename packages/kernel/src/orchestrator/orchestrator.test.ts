@@ -1,4 +1,10 @@
-import { type AgentEvent, asProjectKeyId, asProviderId, asSessionId } from '@shanhai/contracts';
+import {
+  type AgentEvent,
+  asProjectKeyId,
+  asProviderId,
+  asSessionId,
+  type LlmMessage,
+} from '@shanhai/contracts';
 import { MockProvider } from '@shanhai/providers';
 import { closeDb, EventStore, openDb, runMigrations, SessionRepository } from '@shanhai/storage';
 import { TracerImpl } from '@shanhai/telemetry';
@@ -8,6 +14,7 @@ import { makeNoopSnapshot, ToolPipeline } from './../tools/tool-pipeline.ts';
 import {
   emptyByRole,
   emptyUsage,
+  isOverflowProviderMessage,
   Orchestrator,
   resolveEffectiveFinishReason,
   tryExtractOutermostJsonObject,
@@ -50,6 +57,15 @@ describe('Orchestrator main loop', () => {
       chat?: (
         req: import('@shanhai/contracts').LlmRequest,
       ) => AsyncIterable<import('@shanhai/contracts').LlmStreamChunk>;
+      /** §transcript-sequence-guard：注入伪 transcript，验证 seed 侧的判废逻辑。 */
+      promptTranscript?: {
+        load: (sid: import('@shanhai/contracts').SessionId) => LlmMessage[] | null;
+        save: (
+          sid: import('@shanhai/contracts').SessionId,
+          messages: readonly LlmMessage[],
+        ) => { ok: boolean };
+        clear: (sid: import('@shanhai/contracts').SessionId) => { ok: boolean };
+      };
     } = {},
   ) {
     const store = new EventStore(db);
@@ -80,6 +96,7 @@ describe('Orchestrator main loop', () => {
       ...(opts.runLimits ? { runLimits: opts.runLimits } : {}),
       ...(opts.windowTokens !== undefined ? { windowTokens: opts.windowTokens } : {}),
       ...(opts.contextCompaction ? { contextCompaction: opts.contextCompaction } : {}),
+      ...(opts.promptTranscript ? { promptTranscript: opts.promptTranscript } : {}),
       stateOf: async () => 'await_input',
       publish: () => undefined,
     });
@@ -91,6 +108,48 @@ describe('Orchestrator main loop', () => {
     const handle = await o.start({ sessionId, trigger: 'user' });
     await handle.done;
     expect(o.getState(sessionId)).toBe('await_input');
+  });
+
+  // §transcript-sequence-guard：落盘 transcript 若不含任何 user（历史裁剪切错位置的
+  //   产物），必须判废并回落 text-only history。否则每次提问都会把非法序列发给
+  //   provider，且失败分支会把它再存一遍 → 会话永久不可用，只能靠「回退」清库。
+  it('无 user 的 transcript 被判废，回落 text-only history', async () => {
+    const p = new MockProvider({
+      scenario: { id: 'bad-transcript', steps: [{ kind: 'text', text: 'ok' }] },
+    });
+    const requests: Array<ReadonlyArray<{ role: string }>> = [];
+    const o = buildOrchestrator(p, {
+      promptTranscript: {
+        load: () =>
+          [
+            {
+              role: 'tool',
+              toolCallId: 'c1' as never,
+              name: 'read_file',
+              content: 'stale tool output',
+            },
+            { role: 'assistant', content: 'stale reply' },
+          ] as LlmMessage[],
+        save: () => ({ ok: true }),
+        clear: () => ({ ok: true }),
+      },
+      chat: (req) => {
+        requests.push(req.messages as ReadonlyArray<{ role: string }>);
+        return p.chatStream(req);
+      },
+    });
+    const handle = await o.start({
+      sessionId,
+      trigger: 'user',
+      history: [{ role: 'user', content: 'hello' }],
+    });
+    await handle.done;
+
+    const sent = requests[0] ?? [];
+    expect(sent.some((m) => m.role === 'tool')).toBe(false);
+    // 坏 transcript 的内容不应出现在请求里（出现即说明 seed 没判废）
+    expect(JSON.stringify(sent)).not.toContain('stale reply');
+    expect(JSON.stringify(sent)).toContain('hello');
   });
 
   it('emits run.completed event with status=completed', async () => {
@@ -2098,6 +2157,32 @@ describe('resolveEffectiveFinishReason (helper unit tests)', () => {
 
   it('keeps "error" when declared (provider error case)', () => {
     expect(resolveEffectiveFinishReason('error', [])).toBe('error');
+  });
+});
+
+// §6.6 / ADR-0064：溢出识别正则。
+//   回归点：旧实现写成 `/(context|token)\b.*\b(length|exceed|limit)/i`，
+//   而 `context_length_exceeded` 里 `context` 后紧跟 `_`（单词字符），`\b` 导致
+//   永远匹配不上 → 真溢出时不触发自愈，直接 run failed。
+describe('isOverflowProviderMessage (overflow detection regex)', () => {
+  it('识别机器可读错误码 context_length_exceeded', () => {
+    expect(isOverflowProviderMessage('context_length_exceeded')).toBe(true);
+  });
+
+  it('识别自然语言描述（OpenAI 风格）', () => {
+    expect(isOverflowProviderMessage("This model's maximum context length is 204800 tokens")).toBe(
+      true,
+    );
+  });
+
+  it('识别 token ... exceed 类文案', () => {
+    expect(isOverflowProviderMessage('input tokens exceed limit')).toBe(true);
+  });
+
+  it('非溢出的 4xx/5xx 不误判', () => {
+    expect(isOverflowProviderMessage('Invalid API key')).toBe(false);
+    expect(isOverflowProviderMessage('rate limit exceeded')).toBe(false);
+    expect(isOverflowProviderMessage('Request failed with status code 500')).toBe(false);
   });
 });
 

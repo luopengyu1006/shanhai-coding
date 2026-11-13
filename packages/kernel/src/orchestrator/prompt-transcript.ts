@@ -103,7 +103,14 @@ function stripAssistantThinking(m: LlmMessage): LlmMessage | null {
 export function sanitizeTranscriptMessages(messages: readonly LlmMessage[]): LlmMessage[] {
   // §think-strip：先剥内联思维链，再做序列合法性检查 —— 丢弃「只有推理」的
   //   assistant 消息不会破坏 tool 配对（它本身没有 toolCalls）。
-  const out: LlmMessage[] = stripInlineThinkingFromMessages(messages.filter(isValidMessage));
+  const cleaned = stripInlineThinkingFromMessages(messages.filter(isValidMessage));
+
+  // 0) 头部孤儿 tool：合法序列不能以 role:'tool' 开头（它没有可归属的
+  //   assistant(tool_calls)）。历史裁剪切错位置时会产出这种片段 —— 只清理尾部
+  //   是不够的，必须把头部的孤立 tool 一并丢掉。
+  let head = 0;
+  while (head < cleaned.length && cleaned[head]?.role === 'tool') head += 1;
+  const out: LlmMessage[] = head > 0 ? cleaned.slice(head) : cleaned;
 
   // 1) 尾部孤儿 tool（找不到前面的 assistant(tool_calls)）
   while (true) {
@@ -243,6 +250,14 @@ function nextUserIndex(messages: readonly LlmMessage[], from: number): number {
   return -1;
 }
 
+/** 从 from 向「前」找最近一条 user；找不到返回 -1。 */
+function prevUserIndex(messages: readonly LlmMessage[], from: number): number {
+  for (let i = Math.min(from, messages.length - 1); i >= 0; i -= 1) {
+    if (messages[i]?.role === 'user') return i;
+  }
+  return -1;
+}
+
 /**
  * 超过上限时，从最老的 user 轮边界裁到 75% 以下。
  *   返回新数组；未超限时原样返回（浅拷贝）。
@@ -262,10 +277,19 @@ export function trimTranscriptForPersistence(
   const targetMessages = Math.max(1, Math.floor(maxMessages * TRIM_LOW_WATERMARK));
   const targetTokens = Math.max(1, Math.floor(maxTokens * TRIM_LOW_WATERMARK));
 
-  // 先按条数把起点推到目标区间内的第一个 user 边界
+  // 先把起点推到目标区间内的第一个 user 边界。
+  //   §transcript-sequence-guard：若 start 之后根本没有 user（典型场景：单条 user
+  //   触发的长 agentic run —— 唯一的 user 在 index 0，后面全是 tool/assistant），
+  //   必须向「前」找最近的 user；旧实现找不到就原地不动，会把切点留在工具循环
+  //   中间，切出「以 tool 开头、完全不含 user」的非法序列。
   let start = Math.max(0, messages.length - targetMessages);
-  const userBoundary = nextUserIndex(messages, start);
-  if (userBoundary >= 0) start = userBoundary;
+  const forwardUser = nextUserIndex(messages, start);
+  if (forwardUser >= 0) {
+    start = forwardUser;
+  } else {
+    const backwardUser = prevUserIndex(messages, start);
+    start = backwardUser >= 0 ? backwardUser : 0;
+  }
 
   // 再按 token 继续向前推到目标 token 以下的 user 边界
   while (start < messages.length) {
@@ -276,5 +300,15 @@ export function trimTranscriptForPersistence(
     start = next;
   }
 
-  return sanitizeTranscriptMessages(messages.slice(start));
+  const out = sanitizeTranscriptMessages(messages.slice(start));
+  // §transcript-sequence-guard 硬不变量：结果必须以 user / system 开头。
+  //   裁剪的目的是「省体积」，而非法序列会让整个会话不可用（且会被失败分支反复
+  //   落盘、自我复制）。两者冲突时体积让步：宁可多保留历史，也不产出以 tool 或
+  //   孤立 assistant 开头的片段。
+  if (out.length > 0 && out[0]?.role !== 'user' && out[0]?.role !== 'system') {
+    const firstUser = messages.findIndex((m) => m.role === 'user');
+    if (firstUser >= 0) return sanitizeTranscriptMessages(messages.slice(firstUser));
+    return sanitizeTranscriptMessages(messages);
+  }
+  return out;
 }

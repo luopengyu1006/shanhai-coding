@@ -32,15 +32,46 @@ export interface ObserveInput {
   windowTokens: number;
 }
 
+/**
+ * 一个 run 的累计容器。必须区分两种口径：
+ *   - `promptTokens / completionTokens / costUsd`：**累计值**（账单/报表口径，snapshotRun 使用）；
+ *   - `lastPromptTokens / lastCompletionTokens`：**最近一次调用**的用量，
+ *     它才代表「当前上下文占用」。
+ *
+ *   为什么不能拿累计值算占比：长 agentic run 会调几十上百次，每次 prompt 都是
+ *   几万 token，累计值轻易超过窗口（实测 9.6M / 512K ≈ 1881%）。旧实现据此判定
+ *   「用量 ≥ 90%」→ 每轮都把 forceCompact 打开 → 压缩阈值被提前到 75%、
+ *   3 轮冷却被绕过 → 表现为「300K 左右就开始压缩，而且压得很频繁」。
+ */
+interface RunAccumulator {
+  promptTokens: number;
+  completionTokens: number;
+  costUsd: number;
+  lastPromptTokens: number;
+  lastCompletionTokens: number;
+}
+
+function emptyAccumulator(): RunAccumulator {
+  return {
+    promptTokens: 0,
+    completionTokens: 0,
+    costUsd: 0,
+    lastPromptTokens: 0,
+    lastCompletionTokens: 0,
+  };
+}
+
+/** 当前上下文占用 = 最近一次调用的 prompt + completion。 */
+function currentUsageOf(a: RunAccumulator): number {
+  return a.lastPromptTokens + a.lastCompletionTokens;
+}
+
 export class BudgetGovernor {
   private readonly opts: Required<Omit<BudgetGovernorOptions, 'onExceed'>> & {
     onExceed: BudgetAction;
   };
   private readonly emitter = new EventEmitter();
-  private readonly usageByRun = new Map<
-    string,
-    { promptTokens: number; completionTokens: number; costUsd: number }
-  >();
+  private readonly usageByRun = new Map<string, RunAccumulator>();
   private readonly actions: BudgetEvent[] = [];
 
   constructor(opts: BudgetGovernorOptions) {
@@ -55,13 +86,16 @@ export class BudgetGovernor {
 
   observe(input: ObserveInput): void {
     const key = `${input.sessionId}::${input.runId}`;
-    const cur = this.usageByRun.get(key) ?? { promptTokens: 0, completionTokens: 0, costUsd: 0 };
+    const cur = this.usageByRun.get(key) ?? emptyAccumulator();
     cur.promptTokens += input.promptTokens;
     cur.completionTokens += input.completionTokens;
     cur.costUsd += input.costUsd;
+    // 上下文占用：覆盖为「最近一次调用」，不累加（累加会远超窗口）。
+    cur.lastPromptTokens = input.promptTokens;
+    cur.lastCompletionTokens = input.completionTokens;
     this.usageByRun.set(key, cur);
 
-    const ratio = (cur.promptTokens + cur.completionTokens) / Math.max(1, input.windowTokens);
+    const ratio = currentUsageOf(cur) / Math.max(1, input.windowTokens);
     let action: BudgetAction = 'warn';
     if (ratio >= this.opts.emergencyThreshold) action = this.opts.onExceed;
     else if (ratio >= this.opts.compactThreshold) action = 'compact';
@@ -82,12 +116,8 @@ export class BudgetGovernor {
   }
 
   evaluate(input: { sessionId: SessionId; runId: RunId; windowTokens: number }): BudgetReport {
-    const cur = this.usageByRun.get(`${input.sessionId}::${input.runId}`) ?? {
-      promptTokens: 0,
-      completionTokens: 0,
-      costUsd: 0,
-    };
-    const used = cur.promptTokens + cur.completionTokens;
+    const cur = this.usageByRun.get(`${input.sessionId}::${input.runId}`) ?? emptyAccumulator();
+    const used = currentUsageOf(cur);
     const usageRatio = used / Math.max(1, input.windowTokens);
     const decisions: BudgetReport['actions'] = [];
     if (usageRatio >= this.opts.emergencyThreshold)
@@ -132,11 +162,8 @@ export class BudgetGovernor {
   }
 
   snapshotRun(sessionId: SessionId, runId: RunId): RunUsage {
-    const cur = this.usageByRun.get(`${sessionId}::${runId}`) ?? {
-      promptTokens: 0,
-      completionTokens: 0,
-      costUsd: 0,
-    };
+    // 报表口径：这里返回的是「本 run 累计」，与上下文占用的最近值不同。
+    const cur = this.usageByRun.get(`${sessionId}::${runId}`) ?? emptyAccumulator();
     return {
       promptTokens: cur.promptTokens,
       completionTokens: cur.completionTokens,

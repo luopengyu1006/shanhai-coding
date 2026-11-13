@@ -136,6 +136,10 @@ export type AssembleContextFn = (
 const DEFAULT_WINDOW_TOKENS = 120000;
 const DEFAULT_KEEP_RECENT_TURNS = 8;
 const DEFAULT_MAX_TURNS = 200;
+// §2A：连续压缩惩罚（compactionStreak）只应反映「短期内反复压缩」。
+//   连续这么多轮都没再触发压缩 → 上下文已稳定，清零惩罚，让下一次压缩
+//   回到较温和的首次目标（50%），而不是一直按 45% 的重复目标压。
+const COMPACTION_STREAK_RESET_TURNS = 8;
 
 // §empty-guard §human-input-ordering：ask_user 挂起时写入 messageLog 的占位 tool 结果。
 //   resumeHuman 会用真实 answers 原地替换它。它同时保证同轮多个 tool_call 的结果
@@ -1071,6 +1075,9 @@ export class Orchestrator {
       //   valid，tool 永远紧跟 assistant(tool_calls)）。
       if (this.needsCompaction(runCtx)) {
         messageLog = await this.maybeCompactContext(runCtx, turnIndex);
+      } else {
+        // §2A：本轮没触发压缩 → 顺便判断「连续压缩惩罚」是否该清零
+        this.maybeResetCompactionStreak(runCtx, turnIndex);
       }
 
       // P2 steer：把用户插话注入本轮上下文（放在压缩之后，保证它不会被摘要掉）。
@@ -1097,6 +1104,11 @@ export class Orchestrator {
         !signal.aborted &&
         emptyRetries < MAX_EMPTY_RESPONSE_RETRIES &&
         chatResult.overflowDetected === undefined &&
+        // §empty-guard：`finishReason==='error'` 是 provider 明确返回的失败
+        //   （4xx/5xx），不是「空响应」。原样重发只会再失败一次并白烧一次
+        //   完整请求（长 agentic 历史下单次开销很大），日志也会被
+        //   「empty response」掩盖真实原因。
+        chatResult.finishReason !== 'error' &&
         chatResult.fullText.length === 0 &&
         chatResult.fullReasoning.length === 0 &&
         toolCalls.length === 0
@@ -1212,11 +1224,24 @@ export class Orchestrator {
       if (finishReason === 'error') {
         this.states.set(sessionId, 'failed');
         finishRoot('error', { attrs: { reason: 'provider_error' } });
+        // §provider-error-diag：把 provider 的原始错误带出来（status + 正文），
+        //   否则只剩一句无信息的文案，无法区分 401 / 429 / 5xx / 序列非法。
+        const providerDiag = [
+          chatResult.providerError?.httpStatus !== undefined
+            ? `http=${chatResult.providerError.httpStatus}`
+            : '',
+          (chatResult.providerError?.providerMessage ?? '').slice(0, 512),
+        ]
+          .filter((s) => s.length > 0)
+          .join(' ');
         this.emit(sessionId, {
           kind: 'error',
           runId,
           code: 'E_LLM_PROVIDER_ERROR',
-          message: 'provider 返回 error finish reason',
+          message:
+            providerDiag.length > 0
+              ? `provider error finish（${providerDiag}）`
+              : 'provider 返回 error finish reason',
           userMessage: '模型调用失败，请检查模型配置或稍后重试',
           retryable: true,
         });
@@ -2431,6 +2456,13 @@ export class Orchestrator {
     if (!restored || restored.length === 0) return null;
     const sanitized = sanitizeTranscriptMessages(restored);
     if (sanitized.length === 0) return null;
+    // §transcript-sequence-guard：没有任何 user 的历史不可能是合法对话序列。
+    //   典型成因：单条 user 触发的长 agentic run（1 条 user + 数百条 tool/assistant），
+    //   历史裁剪的切点落在工具循环中间 → 产出一段以 tool 开头、完全没有 user 的片段。
+    //   这种 transcript 一旦被 seed 回 messageLog，provider 必然 400；更糟的是失败分支
+    //   会把它原样再存一遍 → 该会话每次提问都立即失败，只有「回退」清库才能恢复。
+    //   这里直接判废，回落 text-only history（input.history 里有真正的 user 消息）。
+    if (!sanitized.some((m) => m.role === 'user')) return null;
     const withUser = appendHistoryUserMessage(sanitized, input.history);
     // cron / task 触发的 run 没有 input.history，只有 initialMessage；
     //   若直接续 transcript 会丢掉本次任务 prompt，这里显式补一条 user。
@@ -2452,7 +2484,12 @@ export class Orchestrator {
       const trimmed = trimTranscriptForPersistence(sanitized, {
         maxTokens: Math.max(20_000, Math.floor(this.resolveWindowTokens(sessionId) * 0.6)),
       });
-      if (trimmed.length > 0) this.deps.promptTranscript.save(sessionId, trimmed);
+      // §transcript-sequence-guard：只写「含 user 且序列合法」的历史。
+      //   裁剪/清洗的产物若不含 user，说明切点已经破坏对话结构 —— 宁可不写，
+      //   也不能把非法序列落盘（否则下一轮 seed 回来必然被 provider 拒绝）。
+      if (trimmed.length > 0 && trimmed.some((m) => m.role === 'user')) {
+        this.deps.promptTranscript.save(sessionId, trimmed);
+      }
     } catch {
       // §0.1 hard rule 10：持久化失败不影响 run 结果
     }
@@ -2544,6 +2581,18 @@ export class Orchestrator {
     });
     const trigger = runCtx.forceCompact ? Math.floor(budget * 0.75) : budget;
     return countLlmMessagesTokens(runCtx.messageLog) > trigger;
+  }
+
+  /**
+   * §2A：连续压缩惩罚只反映「短期内反复压缩」。
+   *   本轮没有触发压缩、且距上次压缩已过 COMPACTION_STREAK_RESET_TURNS 轮
+   *   → 上下文已经稳定，把 streak 清零，让下一次压缩回到较温和的首次目标，
+   *   而不是一直沿用更狠的重复目标。
+   */
+  private maybeResetCompactionStreak(runCtx: RunContext, turnIndex: number): void {
+    if (runCtx.compactionStreak === 0 || runCtx.lastCompactTurn === null) return;
+    if (turnIndex - runCtx.lastCompactTurn < COMPACTION_STREAK_RESET_TURNS) return;
+    runCtx.compactionStreak = 0;
   }
 
   private async maybeCompactContext(runCtx: RunContext, turnIndex: number): Promise<LlmMessage[]> {
@@ -2865,6 +2914,13 @@ export class Orchestrator {
     /** §empty-guard：收到的增量 chunk 数（text/reasoning/tool_call）；>0 表示确有输出。 */
     sawDeltaChunks: number;
     overflowDetected?: { httpStatus: number; providerMessage: string };
+    /**
+     * §provider-error-diag：provider 返回 `finishReason==='error'` 时的原始诊断信息。
+     *   无论状态码是多少都保留 —— 旧实现只在 400/413 时留存，导致 401 / 429 / 5xx
+     *   以及「400 但文案不匹配 overflow 正则」的场景全部丢失证据，日志里只剩一句
+     *   「provider 返回 error finish reason」，只能靠猜。
+     */
+    providerError?: { httpStatus?: number; providerMessage?: string };
     /** §Cost-fix：本轮 LLM 调用累加出的 usage；runLoop 用它做 per-run 累加。 */
     usage: {
       promptTokens: number;
@@ -2883,6 +2939,8 @@ export class Orchestrator {
     let sawDeltaChunks = 0;
     let overflowHttpStatus: number | undefined;
     let overflowProviderMessage: string | undefined;
+    // §provider-error-diag：error finish 的原始诊断（任意状态码都留）
+    let providerError: { httpStatus?: number; providerMessage?: string } | undefined;
     const argsBuffers: string[] = [];
 
     // §19 M5-17 / ADR-0051：本轮 llm.call span（自动 child of 当前 active span）
@@ -2958,12 +3016,18 @@ export class Orchestrator {
           //   （httpStatus=400/413 + providerMessage 匹配 §6.6 正则 `(context|token).
           //   *(length|exceed|limit)`）。runner orchestrator 之后会用这个判定
           //   是否调 OverflowHealer.healOverflow（自愈 5 步）。
-          if (
-            chunk.finishReason === 'error' &&
-            (chunk.httpStatus === 400 || chunk.httpStatus === 413)
-          ) {
-            overflowHttpStatus = chunk.httpStatus;
-            overflowProviderMessage = chunk.providerMessage;
+          if (chunk.finishReason === 'error') {
+            // §provider-error-diag：无条件留存，供 runLoop 拼进 error 事件
+            providerError = {
+              ...(typeof chunk.httpStatus === 'number' ? { httpStatus: chunk.httpStatus } : {}),
+              ...(typeof chunk.providerMessage === 'string'
+                ? { providerMessage: chunk.providerMessage }
+                : {}),
+            };
+            if (chunk.httpStatus === 400 || chunk.httpStatus === 413) {
+              overflowHttpStatus = chunk.httpStatus;
+              overflowProviderMessage = chunk.providerMessage;
+            }
           }
         } else if (chunk.type === 'usage') {
           recordUsageChunk(this.deps.usageRepo, sessionId, runId, req, chunk);
@@ -2997,7 +3061,7 @@ export class Orchestrator {
         overflowHttpStatus !== undefined &&
         // §6.6 触发模式：(context|token) + (length|exceed|limit)；不匹配视为普通错误
         //   走 catch / 抛错路径（§0.4 fail-loud 而非静默触发 heal）。
-        /(context|token)\b.*\b(length|exceed|limit)/i.test(overflowProviderMessage ?? '')
+        isOverflowProviderMessage(overflowProviderMessage ?? '')
       ) {
         return {
           fullText,
@@ -3009,6 +3073,7 @@ export class Orchestrator {
             httpStatus: overflowHttpStatus,
             providerMessage: overflowProviderMessage ?? '',
           },
+          ...(providerError ? { providerError } : {}),
           // §Cost-fix：overflow 路径仍返回 usage（已累加的 acc 值），便于 runLoop 聚合
           usage: {
             promptTokens: accPrompt,
@@ -3025,6 +3090,7 @@ export class Orchestrator {
         finishReason: resolveEffectiveFinishReason(finishReason, toolCalls),
         sawFinishChunk,
         sawDeltaChunks,
+        ...(providerError ? { providerError } : {}),
         usage: {
           promptTokens: accPrompt,
           completionTokens: accCompletion,
@@ -3929,6 +3995,21 @@ export function resolveEffectiveFinishReason(
     return 'tool_calls';
   }
   return rawFinishReason;
+}
+
+/**
+ * §6.6 / ADR-0064：判断 provider 的错误文案是否属于「上下文溢出」类，
+ *   决定是否交给 OverflowHealer 自愈（压缩后重试）。
+ *
+ *   ⚠️ 正则里**不能**加 `\b`：`context_length_exceeded` 这类机器可读错误码里
+ *   `context` 后面紧跟 `_`（属于单词字符），`/(context|token)\b.../` 会永远
+ *   匹配不上 —— 那样真溢出时不会自愈，直接变成 run failed，且日志里只剩一句
+ *   「provider 返回 error finish reason」，极难排查。
+ *
+ *   @internal 仅供单测断言；不要从 kernel 包外调用。
+ */
+export function isOverflowProviderMessage(providerMessage: string): boolean {
+  return /(context|token).*(length|exceed|limit)/i.test(providerMessage);
 }
 function applyToolCallDelta(
   chunk: Extract<LlmStreamChunk, { type: 'tool_call_delta' }>,

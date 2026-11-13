@@ -82,7 +82,10 @@ const SUMMARY_PREFIX = '[L1 上下文摘要]';
 const MIN_COMPACT_INTERVAL_TURNS = 3;
 const CRITICAL_OVERFLOW_RATIO = 1.15;
 const TARGET_RATIO_FIRST = 0.5;
-const TARGET_RATIO_REPEAT = 0.35;
+// §2A：重复压缩的目标从 0.35 提到 0.45 —— 0.35 一次丢掉 65% 历史，
+//   在长 agentic 会话里会把还在用的工具证据成片删掉。0.45 仍能制造
+//   足够的 headroom（避免下一轮立刻回涨），但不会「压一次就失忆」。
+const TARGET_RATIO_REPEAT = 0.45;
 
 export function countLlmMessageTokens(m: LlmMessage): TokenCount {
   // §M4-18-a：多模态消息按 parts 估算（图片固定 token，文本按字符）。
