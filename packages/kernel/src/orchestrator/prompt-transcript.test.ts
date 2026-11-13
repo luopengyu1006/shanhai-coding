@@ -176,29 +176,75 @@ describe('trimTranscriptForPersistence', () => {
     expect(trimTranscriptForPersistence(messages, { maxMessages: 20 })).toHaveLength(6);
   });
 
-  it('超条数上限时裁到 75% 以下，且从 user 边界开始', () => {
+  it('超 token 上限时折叠旧轮次：所有 user 保留、最近轮次逐字保留', () => {
     const messages = buildTurns(20); // 40 条
-    const trimmed = trimTranscriptForPersistence(messages, { maxMessages: 20 });
-    expect(trimmed.length).toBeLessThanOrEqual(20);
-    expect(trimmed[0]?.role).toBe('user');
-    expect(trimmed[trimmed.length - 1]).toEqual({ role: 'assistant', content: 'a19' });
+    const trimmed = trimTranscriptForPersistence(messages, { maxTokens: 1, keepRecentTurns: 4 });
+    // 首条是确定性锚点（system），之后才是内容
+    expect(trimmed[0]?.role).toBe('system');
+    expect(String(trimmed[0]?.content)).toContain('[上下文锚点]');
+    // 20 条 user 一条都不能少
+    expect(trimmed.filter((m) => m.role === 'user').map((m) => m.content)).toEqual(
+      Array.from({ length: 20 }, (_, i) => `u${i}`),
+    );
+    // 最近 4 轮逐字保留（u16..a19）
+    expect(trimmed.slice(-8).map((m) => m.content)).toEqual([
+      'u16',
+      'a16',
+      'u17',
+      'a17',
+      'u18',
+      'a18',
+      'u19',
+      'a19',
+    ]);
   });
 
   it('裁剪后仍保持合法的 tool 配对', () => {
-    const messages: LlmMessage[] = [
-      { role: 'user', content: 'u0' },
-      { role: 'assistant', toolCalls: [toolCall('c1')] },
-      toolResult('c1'),
-      { role: 'assistant', content: 'a0' },
-      { role: 'user', content: 'u1' },
-      { role: 'assistant', content: 'a1' },
-    ];
-    const trimmed = trimTranscriptForPersistence(messages, { maxMessages: 4 });
-    expect(trimmed[0]?.role).toBe('user');
-    expect(trimmed).toEqual([
-      { role: 'user', content: 'u1' },
-      { role: 'assistant', content: 'a1' },
-    ]);
+    const messages: LlmMessage[] = [];
+    for (let i = 0; i < 10; i += 1) {
+      messages.push({ role: 'user', content: `u${i}` });
+      messages.push({ role: 'assistant', toolCalls: [toolCall(`c${i}`)] });
+      messages.push(toolResult(`c${i}`));
+      messages.push({ role: 'assistant', content: `a${i}` });
+    }
+    const trimmed = trimTranscriptForPersistence(messages, { maxTokens: 1, keepRecentTurns: 2 });
+    const declared = new Set<string>();
+    for (const m of trimmed) {
+      if (m.role === 'assistant' && m.toolCalls)
+        for (const c of m.toolCalls) declared.add(String(c.id));
+    }
+    expect(trimmed.filter((m) => m.role === 'tool' && !declared.has(String(m.toolCallId)))).toEqual(
+      [],
+    );
+    expect(trimmed.filter((m) => m.role === 'user').map((m) => m.content)).toEqual(
+      Array.from({ length: 10 }, (_, i) => `u${i}`),
+    );
+  });
+
+  it('锚点包含文件账本与搜索记录（避免重探索）', () => {
+    const messages: LlmMessage[] = [];
+    for (let i = 0; i < 10; i += 1) {
+      messages.push({ role: 'user', content: `u${i}` });
+      messages.push({ role: 'assistant', toolCalls: [toolCall(`c${i}`)] });
+      messages.push(toolResult(`c${i}`, '[artifact a1] 内容已外置'));
+      messages.push({ role: 'assistant', content: `a${i}` });
+    }
+    messages.splice(1, 0, {
+      role: 'assistant',
+      toolCalls: [{ id: 'g1' as never, name: 'grep', args: { pattern: 'order_assess_id' } }],
+    });
+    messages.splice(2, 0, {
+      role: 'tool',
+      toolCallId: 'g1' as never,
+      name: 'grep',
+      content: 'hit 12 files',
+    });
+
+    const trimmed = trimTranscriptForPersistence(messages, { maxTokens: 1, keepRecentTurns: 2 });
+    const anchorText = String(trimmed[0]?.content ?? '');
+    expect(anchorText).toContain('[上下文锚点]');
+    expect(anchorText).toContain('[文件账本]');
+    expect(anchorText).toContain('搜索 grep');
   });
 
   // §transcript-sequence-guard 复现用例：

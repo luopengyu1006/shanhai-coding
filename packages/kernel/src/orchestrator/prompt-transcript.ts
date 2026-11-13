@@ -6,12 +6,8 @@
 //     避免把上一轮已经持久化的 user 消息重复追加；
 //   * trim：超过上限时按 user 轮边界裁掉最老的一段，并留 25% headroom，
 //     避免每轮都从头部裁剪导致 prefix cache 反复冷启动。
-import {
-  estimateMessagesTokens,
-  type LlmMessage,
-  type SessionId,
-  stripInlineThinking,
-} from '@shanhai/contracts';
+import { type LlmMessage, type SessionId, stripInlineThinking } from '@shanhai/contracts';
+import { buildFileLedger, countLlmMessagesTokens } from '../context/context-compactor.ts';
 
 /** Orchestrator 只依赖这个窄接口；storage 的 PromptTranscriptRepository 结构兼容。 */
 export interface PromptTranscriptPort {
@@ -27,9 +23,29 @@ const VALID_ROLES: ReadonlySet<LlmMessage['role']> = new Set([
   'tool',
 ]);
 
-export const TRANSCRIPT_MAX_MESSAGES = 200;
+// §trim-budget：**不再按消息条数裁剪**。对 agentic 会话而言「条数」与信息量无关
+//   （一次 92 次工具调用的 run 可能有 300+ 条消息，但只有几万 token），按条数硬切
+//   会周期性把还在用的上下文切掉，表现为「每过一段时间就断链一次」。
+//   保留常量名仅为兼容显式传参的调用方；生产路径走 token 水位。
+export const TRANSCRIPT_MAX_MESSAGES = Number.POSITIVE_INFINITY;
 export const TRANSCRIPT_MAX_TOKENS = 60_000;
 const TRIM_LOW_WATERMARK = 0.75;
+// 落盘裁剪时逐字保留的最近轮次（以 user 轮计）。正在做的任务证据都在里面，
+// 避免压缩后立刻重新读文件。
+const PERSIST_KEEP_RECENT_TURNS = 8;
+// 锚点里单条文本的最大长度（字符）。确定性截断，保证多次裁剪字节一致。
+const ANCHOR_USER_CHARS = 200;
+const ANCHOR_CONCLUSION_CHARS = 300;
+const ANCHOR_GOAL_CHARS = 400;
+const ANCHOR_PAIR_CONCLUSION_CHARS = 400;
+const SEARCH_LEDGER_MAX_LINES = 20;
+const SEARCH_TOOL_NAMES: ReadonlySet<string> = new Set([
+  'grep',
+  'list_dir',
+  'glob',
+  'search_files',
+  'codebase_search',
+]);
 
 function isValidMessage(value: unknown): value is LlmMessage {
   if (!value || typeof value !== 'object') return false;
@@ -243,72 +259,158 @@ export function appendHistoryUserMessage(
   return out;
 }
 
-function nextUserIndex(messages: readonly LlmMessage[], from: number): number {
-  for (let i = from; i < messages.length; i++) {
-    if (messages[i]?.role === 'user') return i;
-  }
-  return -1;
+function clip(text: string, max: number): string {
+  const flat = text.replace(/\s+/g, ' ').trim();
+  return flat.length > max ? `${flat.slice(0, max)}…` : flat;
 }
 
-/** 从 from 向「前」找最近一条 user；找不到返回 -1。 */
-function prevUserIndex(messages: readonly LlmMessage[], from: number): number {
-  for (let i = Math.min(from, messages.length - 1); i >= 0; i -= 1) {
-    if (messages[i]?.role === 'user') return i;
+/** 搜索类工具的调用记录（文件账本只覆盖 read/write，这里补「搜过了」）。 */
+function buildSearchLedger(messages: readonly LlmMessage[]): string {
+  const seen = new Set<string>();
+  const lines: string[] = [];
+  for (const m of messages) {
+    if (m.role !== 'assistant' || !m.toolCalls) continue;
+    for (const c of m.toolCalls) {
+      if (!SEARCH_TOOL_NAMES.has(c.name)) continue;
+      const args = (c.args ?? {}) as Record<string, unknown>;
+      const target = [args['pattern'], args['query'], args['path']].find(
+        (v): v is string => typeof v === 'string' && v.length > 0,
+      );
+      const key = `${c.name}:${target ?? ''}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      lines.push(
+        `- 搜索 ${c.name}${target ? ` "${clip(target, 120)}"` : ''}（结果已压缩，需要细节时重跑或读 artifact）`,
+      );
+      if (lines.length >= SEARCH_LEDGER_MAX_LINES) return lines.join('\n');
+    }
   }
-  return -1;
+  return lines.join('\n');
 }
 
 /**
- * 超过上限时，从最老的 user 轮边界裁到 75% 以下。
- *   返回新数组；未超限时原样返回（浅拷贝）。
+ * 把「更早的轮次」折叠成最小可用的文本对：
+ *   - 每条 user 原样保留（用户意图最贵，永不丢弃）；
+ *   - 每轮只保留最后一条纯文本 assistant（结论 / 交付物），丢掉中间工具流水。
+ *   被丢掉的都是 assistant(tool_calls) + tool 成对出现的内容，不破坏序列配对。
+ */
+function compactOlderRounds(messages: readonly LlmMessage[]): {
+  pairs: LlmMessage[];
+  summaryLines: string[];
+} {
+  const pairs: LlmMessage[] = [];
+  const summaryLines: string[] = [];
+  let i = 0;
+  while (i < messages.length) {
+    const m = messages[i];
+    if (m?.role !== 'user') {
+      i += 1;
+      continue;
+    }
+    const userText = typeof m.content === 'string' ? m.content : '';
+    let next = i + 1;
+    while (next < messages.length && messages[next]?.role !== 'user') next += 1;
+    let conclusion = '';
+    for (let k = next - 1; k > i; k -= 1) {
+      const c = messages[k];
+      if (
+        c?.role === 'assistant' &&
+        (!c.toolCalls || c.toolCalls.length === 0) &&
+        typeof c.content === 'string' &&
+        c.content.trim().length > 0
+      ) {
+        conclusion = c.content;
+        break;
+      }
+    }
+    if (userText.trim().length > 0) {
+      pairs.push({ role: 'user', content: userText });
+      if (conclusion.length > 0) {
+        pairs.push({ role: 'assistant', content: clip(conclusion, ANCHOR_PAIR_CONCLUSION_CHARS) });
+      }
+      summaryLines.push(
+        `- 用户: ${clip(userText, ANCHOR_USER_CHARS)}` +
+          (conclusion.length > 0 ? `\n  结论: ${clip(conclusion, ANCHOR_CONCLUSION_CHARS)}` : ''),
+      );
+    }
+    i = next;
+  }
+  return { pairs, summaryLines };
+}
+
+/** 确定性的「不可裁锚点」：任务目标 + 更早轮次摘要 + 文件 / 搜索账本。 */
+function buildAnchor(messages: readonly LlmMessage[], summaryLines: readonly string[]): LlmMessage {
+  const parts: string[] = [
+    '[上下文锚点] 更早轮次的确定性摘要（原始工具输出已压缩；需要细节请重新读取或 artifact_read）',
+  ];
+  const goal = messages.find(
+    (m) => m.role === 'user' && typeof m.content === 'string' && m.content.trim().length > 0,
+  );
+  if (goal !== undefined && typeof goal.content === 'string') {
+    parts.push(`任务目标: ${clip(goal.content, ANCHOR_GOAL_CHARS)}`);
+  }
+  if (summaryLines.length > 0) parts.push(`更早的轮次:\n${summaryLines.join('\n')}`);
+  const fileLedger = buildFileLedger(messages);
+  if (fileLedger.length > 0) parts.push(fileLedger);
+  const searchLedger = buildSearchLedger(messages);
+  if (searchLedger.length > 0) parts.push(`[搜索记录]\n${searchLedger}`);
+  return { role: 'system', content: parts.join('\n\n') };
+}
+
+function isPlainAssistant(m: LlmMessage): boolean {
+  return m.role === 'assistant' && (!m.toolCalls || m.toolCalls.length === 0);
+}
+
+/**
+ * 落盘裁剪：只按 token 水位触发（不再按条数）。
+ *
+ * 不变量（「不聪明的操作」不得进入这里）：
+ *   1. 所有 user 消息原样保留 —— 用户意图不可丢；
+ *   2. 最近 PERSIST_KEEP_RECENT_TURNS 轮逐字保留 —— 正在用的证据不丢，避免重读文件；
+ *   3. 更早轮次只保留「user + 最终结论」，中间工具对成对丢弃；
+ *   4. 折叠掉的信息写进确定性锚点（目标 / 轮次摘要 / 文件账本 / 搜索记录）；
+ *   5. 预算仍超时只丢锚点里的旧结论，**绝不丢 user**；
+ *   6. 结果必须能被 sanitize 成合法序列（user/system 开头、无孤儿 tool）。
  */
 export function trimTranscriptForPersistence(
   messages: readonly LlmMessage[],
-  opts: { maxMessages?: number; maxTokens?: number } = {},
+  opts: { maxMessages?: number; maxTokens?: number; keepRecentTurns?: number } = {},
 ): LlmMessage[] {
   const maxMessages = opts.maxMessages ?? TRANSCRIPT_MAX_MESSAGES;
   const maxTokens = opts.maxTokens ?? TRANSCRIPT_MAX_TOKENS;
   if (messages.length === 0) return [];
 
   const overMessages = messages.length > maxMessages;
-  const overTokens = estimateMessagesTokens(messages) > maxTokens;
+  const overTokens = countLlmMessagesTokens(messages) > maxTokens;
   if (!overMessages && !overTokens) return [...messages];
 
-  const targetMessages = Math.max(1, Math.floor(maxMessages * TRIM_LOW_WATERMARK));
-  const targetTokens = Math.max(1, Math.floor(maxTokens * TRIM_LOW_WATERMARK));
-
-  // 先把起点推到目标区间内的第一个 user 边界。
-  //   §transcript-sequence-guard：若 start 之后根本没有 user（典型场景：单条 user
-  //   触发的长 agentic run —— 唯一的 user 在 index 0，后面全是 tool/assistant），
-  //   必须向「前」找最近的 user；旧实现找不到就原地不动，会把切点留在工具循环
-  //   中间，切出「以 tool 开头、完全不含 user」的非法序列。
-  let start = Math.max(0, messages.length - targetMessages);
-  const forwardUser = nextUserIndex(messages, start);
-  if (forwardUser >= 0) {
-    start = forwardUser;
-  } else {
-    const backwardUser = prevUserIndex(messages, start);
-    start = backwardUser >= 0 ? backwardUser : 0;
+  const keepRecentTurns = Math.max(1, opts.keepRecentTurns ?? PERSIST_KEEP_RECENT_TURNS);
+  const userIndices: number[] = [];
+  for (let i = 0; i < messages.length; i += 1) {
+    if (messages[i]?.role === 'user') userIndices.push(i);
   }
-
-  // 再按 token 继续向前推到目标 token 以下的 user 边界
-  while (start < messages.length) {
-    const slice = messages.slice(start);
-    if (estimateMessagesTokens(slice) <= targetTokens) break;
-    const next = nextUserIndex(messages, start + 1);
-    if (next < 0) break;
-    start = next;
-  }
-
-  const out = sanitizeTranscriptMessages(messages.slice(start));
-  // §transcript-sequence-guard 硬不变量：结果必须以 user / system 开头。
-  //   裁剪的目的是「省体积」，而非法序列会让整个会话不可用（且会被失败分支反复
-  //   落盘、自我复制）。两者冲突时体积让步：宁可多保留历史，也不产出以 tool 或
-  //   孤立 assistant 开头的片段。
-  if (out.length > 0 && out[0]?.role !== 'user' && out[0]?.role !== 'system') {
-    const firstUser = messages.findIndex((m) => m.role === 'user');
-    if (firstUser >= 0) return sanitizeTranscriptMessages(messages.slice(firstUser));
+  const firstUser = userIndices[0];
+  // 轮次不足以切分（或完全没有 user）：全部保留 —— 体积让步，绝不制造失忆历史
+  if (userIndices.length <= keepRecentTurns || firstUser === undefined) {
     return sanitizeTranscriptMessages(messages);
   }
-  return out;
+
+  const recentStart = userIndices[userIndices.length - keepRecentTurns] as number;
+  const headSystems = messages.slice(0, firstUser).filter((m) => m.role === 'system');
+  const older = messages.slice(0, recentStart);
+  const recent = messages.slice(recentStart);
+
+  const { pairs, summaryLines } = compactOlderRounds(older);
+  const anchor = buildAnchor(messages, summaryLines);
+  const targetTokens = Math.max(1, Math.floor(maxTokens * TRIM_LOW_WATERMARK));
+
+  let keptPairs = pairs;
+  const build = (): LlmMessage[] => [...headSystems, anchor, ...keptPairs, ...recent];
+  // 预算仍超：从最老的「结论」开始丢（user 永远保留）
+  while (countLlmMessagesTokens(build()) > targetTokens) {
+    const idx = keptPairs.findIndex(isPlainAssistant);
+    if (idx < 0) break;
+    keptPairs = [...keptPairs.slice(0, idx), ...keptPairs.slice(idx + 1)];
+  }
+  return sanitizeTranscriptMessages(build());
 }
