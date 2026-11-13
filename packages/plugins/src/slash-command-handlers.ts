@@ -294,9 +294,11 @@ export function createBuiltinSlashCommandHandlers(
     skill: async (_cmd: SlashCommand, args: readonly string[]) => {
       const name = args[0];
       if (!name) {
+        const loader = deps.skillsLoader;
         const names =
-          deps.skillsLoader
-            ?.list()
+          loader
+            ?.listAll()
+            .filter((s) => !loader.isDisabled(s.name))
             .filter((s) => s.userInvocable !== false)
             .map((s) => s.name) ?? [];
         return {
@@ -361,7 +363,13 @@ export function loadSkillForSlash(
   loader: SkillsLoaderRuntime,
   name: string,
 ): SlashCommandHandlerResult {
-  const target = loader.load(name);
+  // §19 M4-09 修复：已禁用的 skill 不再能通过斜杠命令使用
+  if (loader.isDisabled(name)) {
+    return {
+      text: `skill "${name}" 已被禁用，无法使用`,
+    };
+  }
+  const target = loader.loadForUser(name);
   // DSH user-invocable: false → 不允许用户手动触发
   if (target !== null && target.userInvocable === false) {
     return {
@@ -371,7 +379,8 @@ export function loadSkillForSlash(
   const skill = loader.activate(name);
   if (!skill) {
     const names = loader
-      .list()
+      .listAll()
+      .filter((s) => !loader.isDisabled(s.name))
       .filter((s) => s.userInvocable !== false)
       .map((s) => s.name);
     return {

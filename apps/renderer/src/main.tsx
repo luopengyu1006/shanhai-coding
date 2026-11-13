@@ -472,6 +472,9 @@ export interface AppProps {
   onChangeSkillsOriginFilter?(next: SkillsOriginFilter): void;
   onActivateSkill?(name: string): void;
   onDeactivateSkill?(name: string): void;
+  /** §19 M4-09 修复：禁用 / 解除禁用 skill */
+  onDisableSkill?(name: string): void;
+  onEnableSkill?(name: string): void;
   /** DeepSeek Harness 语义：重新扫描技能目录（热更新兜底） */
   onReloadSkills?(): void;
   // §19 M4-04 / ADR-0062：MCP 管理 UI 数据 + 回调（caller 负责 invoke IPC）
@@ -1163,6 +1166,10 @@ function ZhCenterColumn(props: {
   // §19 M5+ / v1.92+ Models-rescue：catalog version token（每次新增/删除/更新模型
   //   后自增），ModelSwitcher useEffect 依赖此值触发重新拉 catalog。
   catalogVersion?: number;
+  // §Effort：输入框里改「思考深度」后通知父组件（catalog 变了）—— 父组件自增
+  //   catalogVersion，ModelSwitcher 与「设置 → 模型」面板都重拉 catalog。
+  //   两处读写同一个 catalog 条目的 effort 字段 → 始终一致。
+  onModelsChanged?: () => void;
   /**
    * 回退成功后自增：强制 remount InputBox，让它重新读取 localStorage 草稿
    * （回退会把被撤销的原始提示词回填到草稿）。
@@ -1243,6 +1250,7 @@ function ZhCenterColumn(props: {
                 {...(props.catalogVersion !== undefined
                   ? { catalogVersion: props.catalogVersion }
                   : {})}
+                {...(props.onModelsChanged ? { onModelsChanged: props.onModelsChanged } : {})}
                 onRescueReplay={({ sessionId, targetModelId }) => {
                   // mid-run 救援第 3 步：父组件记 lastUserText，重发同一段 user 文本
                   if (props.lastUserText && props.lastUserText.length > 0) {
@@ -1497,6 +1505,7 @@ export function App(props: AppProps): ReactNode {
             : {})}
           lastUserText={lastUserText}
           catalogVersion={catalogVersion}
+          onModelsChanged={bumpCatalogVersion}
           inputEpoch={inputEpoch}
           {...(quickLaunchSlot ? { quickLaunchSlot } : {})}
           // §19 M5+ / v1.92+ Models-rescue：把 AppPropsBootstrap 的 onModelChanged
@@ -1542,7 +1551,13 @@ export function App(props: AppProps): ReactNode {
         memorySettingsPanelProps={{ visible: true }}
         // §19 M5+ / v1.92+ Models-rescue：models 面板（panel 自取 IPC bridge）
         //   onModelsChanged 在 add/remove/update 后调，触发 chat 头部 ModelSwitcher 重新拉 catalog。
-        modelsSettingsPanelProps={{ visible: true, onModelsChanged: bumpCatalogVersion }}
+        //   catalogVersion 一并传入 —— 输入框里改了「思考深度」后，本面板重拉
+        //   catalog，两处看到的档位始终一致。
+        modelsSettingsPanelProps={{
+          visible: true,
+          onModelsChanged: bumpCatalogVersion,
+          catalogVersion,
+        }}
       />
 
       {overlayNodes.permissionDialogNode}

@@ -412,6 +412,7 @@ describe('hooks/panels/useSkillsCatalogPanelProps — ADR-0082 范式', () => {
           description: 'd',
           triggers: ['/c'],
           activated: true,
+          disabled: false,
           source: 'builtin://commit',
         },
         {
@@ -421,6 +422,7 @@ describe('hooks/panels/useSkillsCatalogPanelProps — ADR-0082 范式', () => {
           description: 'd',
           triggers: ['/r'],
           activated: false,
+          disabled: false,
           source: 'builtin://review',
         },
       ],
@@ -453,6 +455,7 @@ describe('hooks/panels/useSkillsCatalogPanelProps — ADR-0082 范式', () => {
           description: 'd',
           triggers: ['/c'],
           activated: true,
+          disabled: false,
           source: 'builtin://commit',
         },
       ],

@@ -395,6 +395,64 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
     [api, skillsStore, skillsDispatch],
   );
 
+  /**
+   * §19 M4-09 修复：禁用 skill —— 禁用后模型完全不可见 / 不可 load / 不可自动激活。
+   */
+  const onDisableSkill = useCallback(
+    (name: string): void => {
+      if (!api || !skillsStore) return;
+      void (async () => {
+        skillsDispatch({ type: 'setBusy', busy: true });
+        try {
+          const env = await api.invoke('shanhai.skills.disable', { name }, cryptoRid());
+          if (env.ok) {
+            skillsDispatch({ type: 'setDisabled', name, disabled: true });
+            skillsDispatch({ type: 'setError', error: null });
+          } else {
+            skillsDispatch({
+              type: 'setError',
+              error: env.error?.userMessage ?? `禁用 skill 失败: ${name}`,
+            });
+          }
+        } catch (e) {
+          skillsDispatch({ type: 'setError', error: (e as Error).message });
+        } finally {
+          skillsDispatch({ type: 'setBusy', busy: false });
+        }
+      })();
+    },
+    [api, skillsStore, skillsDispatch],
+  );
+
+  /**
+   * §19 M4-09 修复：解除禁用（恢复为「未激活」—— 需再点「激活」才能被模型使用）。
+   */
+  const onEnableSkill = useCallback(
+    (name: string): void => {
+      if (!api || !skillsStore) return;
+      void (async () => {
+        skillsDispatch({ type: 'setBusy', busy: true });
+        try {
+          const env = await api.invoke('shanhai.skills.enable', { name }, cryptoRid());
+          if (env.ok) {
+            skillsDispatch({ type: 'setDisabled', name, disabled: false });
+            skillsDispatch({ type: 'setError', error: null });
+          } else {
+            skillsDispatch({
+              type: 'setError',
+              error: env.error?.userMessage ?? `启用 skill 失败: ${name}`,
+            });
+          }
+        } catch (e) {
+          skillsDispatch({ type: 'setError', error: (e as Error).message });
+        } finally {
+          skillsDispatch({ type: 'setBusy', busy: false });
+        }
+      })();
+    },
+    [api, skillsStore, skillsDispatch],
+  );
+
   const onChangeSkillsOriginFilter = useCallback(
     (filter: SkillsOriginFilter): void => {
       skillsDispatch({ type: 'setOriginFilter', filter });
@@ -1536,6 +1594,8 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
       onChangeSkillsOriginFilter,
       onActivateSkill,
       onDeactivateSkill,
+      onDisableSkill,
+      onEnableSkill,
       onReloadSkills,
       // 一键回退（仅当前会话）
       checkpoints,
@@ -1578,6 +1638,8 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
     onChangeSkillsOriginFilter,
     onActivateSkill,
     onDeactivateSkill,
+    onDisableSkill,
+    onEnableSkill,
     onReloadSkills,
     // §Models-rescue：onModelChanged 引用稳定（useCallback []），可放可不放；
     //   显式列入更稳妥。

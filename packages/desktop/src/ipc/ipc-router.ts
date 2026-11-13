@@ -490,6 +490,8 @@ export class IpcRouter {
       channel !== 'shanhai.skills.activate' &&
       channel !== 'shanhai.skills.deactivate' &&
       channel !== 'shanhai.skills.reload' &&
+      channel !== 'shanhai.skills.disable' &&
+      channel !== 'shanhai.skills.enable' &&
       // §19 M4-11 / ADR-0054：Slash 命令路由（不需 pool）
       channel !== 'shanhai.slash.invoke' &&
       // §19 M3-01 / ADR-0056：channel 状态查询（直接读 runtime.channelStatus，不需 pool）
@@ -663,6 +665,10 @@ export class IpcRouter {
         return this.handleSkillsDeactivate(envObj);
       case 'shanhai.skills.reload':
         return this.handleSkillsReload(envObj);
+      case 'shanhai.skills.disable':
+        return this.handleSkillsDisable(envObj);
+      case 'shanhai.skills.enable':
+        return this.handleSkillsEnable(envObj);
       // §19 M4-11 / ADR-0054
       case 'shanhai.slash.invoke':
         return this.handleSlashInvoke(envObj);
@@ -3855,6 +3861,7 @@ export class IpcRouter {
       ...(s.resourceCount !== undefined ? { resourceCount: s.resourceCount } : {}),
       triggers: s.triggers,
       activated: s.activated,
+      disabled: s.disabled,
       source: s.source,
     }));
     return {
@@ -3960,6 +3967,55 @@ export class IpcRouter {
     const wasActivated = this.skillsLoader.isActivated(p.name);
     this.skillsLoader.deactivate(p.name);
     return { ok: true, result: { deactivated: wasActivated } };
+  }
+
+  /**
+   * shanhai.skills.disable：用户显式禁用 skill。
+   *   §19 M4-09 修复：禁用优先级高于激活 —— 禁用后模型完全不可见 / 不可 load /
+   *   classifier 不再匹配 / 斜杠命令不可用；禁用同时取消激活。
+   */
+  private handleSkillsDisable(envObj: { params?: unknown }): unknown {
+    if (!this.skillsLoader) {
+      return {
+        ok: false,
+        error: makeError('E_NOT_READY', 'skills loader not bound', false),
+      };
+    }
+    const p = (envObj.params && typeof envObj.params === 'object' ? envObj.params : {}) as {
+      name?: string;
+    };
+    if (!p.name || typeof p.name !== 'string') {
+      return {
+        ok: false,
+        error: makeError('E_BAD_REQUEST', 'skills.disable requires name (string)', false),
+      };
+    }
+    const disabled = this.skillsLoader.disable(p.name);
+    return { ok: true, result: { disabled } };
+  }
+
+  /**
+   * shanhai.skills.enable：解除禁用（恢复为「未激活」）。
+   *   注意：解除禁用 ≠ 激活；用户仍需点「激活」才能让模型使用。
+   */
+  private handleSkillsEnable(envObj: { params?: unknown }): unknown {
+    if (!this.skillsLoader) {
+      return {
+        ok: false,
+        error: makeError('E_NOT_READY', 'skills loader not bound', false),
+      };
+    }
+    const p = (envObj.params && typeof envObj.params === 'object' ? envObj.params : {}) as {
+      name?: string;
+    };
+    if (!p.name || typeof p.name !== 'string') {
+      return {
+        ok: false,
+        error: makeError('E_BAD_REQUEST', 'skills.enable requires name (string)', false),
+      };
+    }
+    const enabled = this.skillsLoader.enable(p.name);
+    return { ok: true, result: { enabled } };
   }
 
   // ───── §19 M4-11 / ADR-0054：Slash 命令 invoke（builtin / skill） ─────

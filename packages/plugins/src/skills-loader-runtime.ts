@@ -17,6 +17,7 @@ import { readdir, readFile, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import type { SkillOrigin, SlashCommand } from '@shanhai/contracts';
+import { readSkillStateAt, SkillStateStore, writeSkillStateAt } from './skill-state.ts';
 import type { LoadedSkill, SkillDiagnostic } from './skills-loader.ts';
 import { type SkillsFileSystem, SkillsLoader } from './skills-loader.ts';
 
@@ -35,6 +36,13 @@ export interface SkillsLoaderRuntimeDeps {
   searchDirs?: SkillsSearchDir[];
   // 可选：自定义 fs（测试可注入内存 fs）
   fs?: SkillsFileSystem;
+  /**
+   * 激活 / 禁用状态存储（全局持久化的真值来源）。
+   *   缺省 → 从 dataDir/skills.json 读取；dataDir 也缺省 → 纯内存态（不落盘）。
+   */
+  state?: SkillStateStore;
+  /** 状态持久化目录（<dataDir>）；缺省 → 不落盘（进程内生效）。 */
+  dataDir?: string | null;
 }
 
 /**
@@ -53,16 +61,53 @@ export class SkillsLoaderRuntime {
   private scanned = false;
   /** 实际生效的搜索目录（由低到高优先级）；用于诊断 / UI 展示 */
   readonly searchDirs: SkillsSearchDir[];
+  /** 激活 / 禁用状态（模型侧三处门禁的唯一真值来源） */
+  private readonly state: SkillStateStore;
+  /** 状态持久化目录；null → 不落盘 */
+  private readonly dataDir: string | null;
 
   constructor(opts: SkillsLoaderRuntimeDeps) {
     const fsImpl: SkillsFileSystem = opts.fs ?? createNodeSkillsFileSystem();
     this.fs = fsImpl;
     this.searchDirs = opts.searchDirs ?? buildLegacySearchDirs(opts);
+    this.dataDir = opts.dataDir ?? null;
+    this.state =
+      opts.state ??
+      new SkillStateStore(this.dataDir === null ? undefined : readSkillStateAt(this.dataDir));
     this.loader = new SkillsLoader({
       searchDirs: this.searchDirs.map((d) => d.path),
       dirOrigins: this.searchDirs.map((d) => d.origin),
       fs: fsImpl,
     });
+  }
+
+  // ─── 状态门禁（激活 / 禁用） ──────────────────────────────────────────
+  //
+  //   语义（用户确认口径）：
+  //     - 激活 = 模型可直接使用：进 <available_skills> 目录、skill 工具可 load、
+  //       classifier 可自动命中
+  //     - 未激活 = 模型完全看不到也调不到（白名单语义）
+  //     - 禁用 = 优先级高于激活；模型完全不可见 / 不可 load / 斜杠命令不可用
+
+  /** 状态存储（诊断 / 持久化用） */
+  stateStore(): SkillStateStore {
+    return this.state;
+  }
+
+  /** 是否「模型可用」= 已激活且未禁用 */
+  isEnabled(name: string): boolean {
+    return this.state.isActivated(name);
+  }
+
+  /** 是否被用户显式禁用 */
+  isDisabled(name: string): boolean {
+    return this.state.isDisabled(name);
+  }
+
+  /** 把内存状态落盘（无 dataDir → no-op） */
+  private persistState(): void {
+    if (this.dataDir === null) return;
+    writeSkillStateAt(this.dataDir, this.state.toFile());
   }
 
   /**
@@ -88,14 +133,42 @@ export class SkillsLoaderRuntime {
     return this.searchDirs[this.searchDirs.length - 1]?.path ?? null;
   }
 
-  /** 已加载的 skills（按目录顺序：低优先级 → 高优先级）；空数组表示未扫描或全空 */
+  /**
+   * 模型可见的 skills（白名单语义：已激活且未禁用）。
+   *   §19 M4-09 修复：未激活的 skill 不再进入模型侧任何链路。
+   *   UI / catalog 视图请用 listAll()。
+   */
   list(): LoadedSkill[] {
+    if (!this.scanned) return [];
+    return this.loader.list().filter((s) => this.state.isActivated(s.name));
+  }
+
+  /** 全部已扫描的 skills（含未激活 / 已禁用）—— 供 UI 与内部编排使用 */
+  listAll(): LoadedSkill[] {
     return this.scanned ? this.loader.list() : [];
   }
 
-  /** 按名取完整 skill（不改变激活状态）；未扫描 / 未找到 → null */
+  /**
+   * 按名取完整 skill（模型侧入口）。
+   *   未扫描 / 未找到 / 未激活 / 已禁用 → null（模型拿不到正文）。
+   *   用户显式触发的路径请用 loadForUser()。
+   */
   load(name: string): LoadedSkill | null {
-    return this.scanned ? (this.loader.get(name) ?? null) : null;
+    if (!this.scanned) return null;
+    const skill = this.loader.get(name);
+    if (!skill) return null;
+    if (!this.state.isActivated(name)) return null;
+    return skill;
+  }
+
+  /**
+   * 用户显式触发时的取用（斜杠命令）：
+   *   已禁用 → null（禁用后不再能使用）；未激活 → 仍可取（调用方随后显式激活）。
+   */
+  loadForUser(name: string): LoadedSkill | null {
+    if (!this.scanned) return null;
+    if (this.state.isDisabled(name)) return null;
+    return this.loader.get(name) ?? null;
   }
 
   /** 最近一次 scan 的诊断（坏文件 / 覆盖 / 命名告警） */
@@ -118,38 +191,84 @@ export class SkillsLoaderRuntime {
     userInvocable?: boolean;
   }> {
     if (!this.scanned) return [];
-    return this.loader.catalogForInjection().filter((s) => s.disableModelInvocation !== true);
-  }
-
-  /** 触发匹配（§9.8 classifier 占位 —— 简化 jaccard）；M4-10 接 classifier 后可替换 */
-  matchTrigger(query: string, threshold?: number): Array<{ name: string; score: number }> {
-    if (!this.scanned) return [];
-    return this.loader.matchTrigger(query, threshold);
+    return (
+      this.loader
+        .catalogForInjection()
+        .filter((s) => s.disableModelInvocation !== true)
+        // §19 M4-09 修复：只有「已激活且未禁用」的 skill 进入模型可见目录
+        .filter((s) => this.state.isActivated(s.name))
+    );
   }
 
   /**
-   * 显式激活（/skill <name> 命中后调用）。
-   * 返回激活后的 skill 完整内容（含 instructions 正文），null 表示未找到。
+   * 触发匹配（§9.8 classifier 占位 —— 简化 jaccard）；M4-10 接 classifier 后可替换。
+   *   §19 M4-09 修复：只对「已激活且未禁用」的 skill 匹配 —— 自动激活不会
+   *   把用户未激活的 skill 拉起来。
+   */
+  matchTrigger(query: string, threshold?: number): Array<{ name: string; score: number }> {
+    if (!this.scanned) return [];
+    return this.loader.matchTrigger(query, threshold).filter((h) => this.state.isActivated(h.name));
+  }
+
+  /**
+   * 显式激活（设置页「激活」按钮 / 用户斜杠命令）。
+   *   - 未找到 / 未扫描 / 已禁用 → null
+   *   - 成功 → 写入持久化状态 + 内存状态，立即对模型生效
+   * 返回激活后的 skill 完整内容（含 instructions 正文）。
    */
   activate(name: string): LoadedSkill | null {
-    return this.scanned ? this.loader.activate(name) : null;
+    if (!this.scanned) return null;
+    const skill = this.loader.get(name);
+    if (!skill) return null;
+    // 禁用优先：已禁用的 skill 不可激活
+    if (this.state.isDisabled(name)) return null;
+    this.state.setActivated(name, true);
+    this.loader.activate(name);
+    this.persistState();
+    return skill;
   }
 
+  /** 「已激活」= 模型可用（已激活且未禁用） */
   isActivated(name: string): boolean {
-    return this.scanned ? this.loader.isActivated(name) : false;
+    return this.state.isActivated(name);
   }
 
+  /** 取消激活（模型侧立即不可见 / 不可 load） */
   deactivate(name: string): void {
+    this.state.setActivated(name, false);
     if (this.scanned) this.loader.deactivate(name);
+    this.persistState();
+  }
+
+  /**
+   * 禁用 skill（用户显式禁用）。
+   *   禁用后：模型完全不可见 / 不可 load / classifier 不再匹配 / 斜杠命令不可用；
+   *   同时取消激活（避免「禁用 + 已激活」矛盾态）。
+   */
+  disable(name: string): boolean {
+    if (!this.scanned) return false;
+    const skill = this.loader.get(name);
+    if (!skill) return false;
+    this.state.setDisabled(name, true);
+    this.loader.deactivate(name);
+    this.persistState();
+    return true;
+  }
+
+  /** 解除禁用（恢复为「未激活」—— 需用户再点激活才能被模型使用） */
+  enable(name: string): boolean {
+    if (!this.scanned) return false;
+    const skill = this.loader.get(name);
+    if (!skill) return false;
+    this.state.setDisabled(name, false);
+    this.persistState();
+    return true;
   }
 
   /** 已激活的全部 skill（instructions 正文供 caller 拼接到上下文） */
   activatedInstructions(): Array<LoadedSkill> {
     if (!this.scanned) return [];
-    return this.loader
-      .list()
-      .filter((s) => this.loader.isActivated(s.name))
-      .map((s) => s);
+    return this.loader.list().filter((s) => this.state.isActivated(s.name));
   }
 
   /**
@@ -159,16 +278,20 @@ export class SkillsLoaderRuntime {
    */
   buildSkillSlashCommands(): SlashCommand[] {
     if (!this.scanned) return [];
-    return this.loader
-      .list()
-      .filter((s) => s.userInvocable !== false)
-      .map((s) => ({
-        name: s.name,
-        description: s.description,
-        args: [],
-        kind: 'skill' as const,
-        skillName: s.name,
-      }));
+    return (
+      this.loader
+        .list()
+        // 禁用优先：已禁用的 skill 不注册斜杠命令
+        .filter((s) => !this.state.isDisabled(s.name))
+        .filter((s) => s.userInvocable !== false)
+        .map((s) => ({
+          name: s.name,
+          description: s.description,
+          args: [],
+          kind: 'skill' as const,
+          skillName: s.name,
+        }))
+    );
   }
 
   /** 给上层做 catalog 视图用：name / origin / displayName / description / whenToUse / whenNotToUse / triggers */
@@ -184,6 +307,8 @@ export class SkillsLoaderRuntime {
     resourceCount?: number;
     triggers: readonly string[];
     activated: boolean;
+    /** 用户显式禁用（§19 M4-09 修复：禁用优先级高于激活） */
+    disabled: boolean;
     source: string;
   }> {
     if (!this.scanned) return [];
@@ -198,7 +323,8 @@ export class SkillsLoaderRuntime {
       ...(s.userInvocable === false ? { userInvocable: false } : {}),
       ...(s.resources.length > 0 ? { resourceCount: s.resources.length } : {}),
       triggers: s.triggers,
-      activated: this.loader.isActivated(s.name),
+      activated: this.state.isActivated(s.name),
+      disabled: this.state.isDisabled(s.name),
       source: s.source,
     }));
   }

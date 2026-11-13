@@ -24,6 +24,7 @@ import {
 import type { ReactNode } from 'react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { createWindowBridge, type ShanhaiApi } from '../ipc/bridge.ts';
+import { EFFORT_PRESETS, effortHint } from './model-effort-presets.ts';
 
 // ── IPC channel 集中常量（与 desktop 主进程 handler 一致）──
 const CH_LIST = 'shanhai.models.list' as const;
@@ -34,15 +35,10 @@ const CH_SET_DEFAULT = 'shanhai.models.setDefault' as const;
 const CH_TEST_VALIDITY = 'shanhai.models.testValidity' as const;
 
 // ── effort 档位（§Effort）────────────────────────────────────────────
+//   档位表抽到 model-effort-presets.ts —— 设置页与输入框共用同一份，
+//   保证「设置 → 模型 → 思考深度」与输入框里模型名右边的下拉永远一致。
 //   协议：`reasoning_effort: 'max'`（顶层字符串，非对象），档位越高思考越充分；省略时服务端按 max 档处理。
 //   刻意**不提供**「关闭思考」选项 —— 服务端对 effort:'none' / thinking:disabled 一律返 400。
-const EFFORT_PRESETS: ReadonlyArray<{ label: string; value: ModelEffort; hint: string }> = [
-  { label: 'low', value: 'low', hint: '轻思考 —— 最快，思考最少' },
-  { label: 'medium', value: 'medium', hint: '中等思考' },
-  { label: 'high', value: 'high', hint: '深度思考' },
-  { label: 'xhigh', value: 'xhigh', hint: '超深度思考' },
-  { label: 'max', value: 'max', hint: '最强思考 —— 服务端缺省档位' },
-];
 
 // ── maxContext 档位（用户提的"几个档位点击选择，也可以输入"）──
 const CONTEXT_PRESETS: ReadonlyArray<{ label: string; value: TokenCount }> = [
@@ -79,11 +75,19 @@ export interface ModelsSettingsPanelProps {
    *   后立即可见。
    */
   onModelsChanged?: () => void;
+  /**
+   * §Effort：catalog 变化 token（父组件每次 catalog 写盘后自增）。
+   *   面板 useEffect 依赖它触发重新拉 catalog —— 这样在**输入框里**改了
+   *   「思考深度」后，本面板打开/停留时也会看到同一份档位（两处读写同一个
+   *   catalog 条目的 effort 字段，天然一致）。
+   */
+  catalogVersion?: number;
 }
 
 export function ModelsSettingsPanel({
   visible,
   onModelsChanged,
+  catalogVersion,
 }: ModelsSettingsPanelProps): ReactNode | null {
   const api: ShanhaiApi | null = createWindowBridge();
 
@@ -116,8 +120,11 @@ export function ModelsSettingsPanel({
   }, [api]);
 
   useEffect(() => {
+    // catalogVersion 只作为「重拉」触发器：值本身不参与请求体，此处显式引用以
+    //   让依赖声明与实现一致（而不是靠 suppress 注释掩盖）。
+    void catalogVersion;
     if (visible) void refresh();
-  }, [visible, refresh]);
+  }, [visible, refresh, catalogVersion]);
 
   const onSetDefault = useCallback(
     async (id: string): Promise<void> => {
@@ -354,9 +361,7 @@ export function ModelRow({
           ))}
         </select>
         <span className="models-row-effort-hint">
-          {model.effort === null
-            ? '未设置 —— 请求体不带 reasoning_effort（服务端按 max 档）'
-            : (EFFORT_PRESETS.find((p) => p.value === model.effort)?.hint ?? '')}
+          {effortHint(model.effort)}
           {/* §Effort-hot-toggle（方案 A）：per-turn 生效 —— 切换后从「下一次模型
               请求」起生效（新会话同样立即生效）；已发出的请求体不变。 */}
           <em className="models-row-effort-effect">· 切换后从下一次模型请求起生效</em>

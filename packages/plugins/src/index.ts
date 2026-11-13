@@ -8,6 +8,7 @@ export * from './mcp-stdio-client.ts';
 export * from './models-config.ts';
 export * from './plugin-host.ts';
 export * from './plugin-loader.ts';
+export * from './skill-state.ts';
 export * from './skills-loader.ts';
 export * from './skills-loader-runtime.ts';
 export * from './skills-watcher.ts';

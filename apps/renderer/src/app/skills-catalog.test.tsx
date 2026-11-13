@@ -32,6 +32,7 @@ const skill1: SkillCatalogView = {
   description: 'review code',
   triggers: ['review', 'audit'],
   activated: false,
+  disabled: false,
   source: '/skills/builtin/review/SKILL.md',
 };
 
@@ -43,6 +44,7 @@ const skill2: SkillCatalogView = {
   triggers: ['commit'],
   whenNotToUse: 'not for amend',
   activated: true,
+  disabled: false,
   source: '/skills/user/commit/SKILL.md',
 };
 
@@ -53,7 +55,19 @@ const skill3: SkillCatalogView = {
   description: 'review via MCP',
   triggers: [],
   activated: false,
+  disabled: false,
   source: '/skills/mcp/review.md',
+};
+
+const skill4: SkillCatalogView = {
+  name: 'legacy',
+  origin: 'user',
+  displayName: 'Legacy Skill',
+  description: 'disabled skill',
+  triggers: ['legacy'],
+  activated: false,
+  disabled: true,
+  source: '/skills/user/legacy/SKILL.md',
 };
 
 function getByTestId(html: string, id: string): string | null {
@@ -142,6 +156,76 @@ describe('SkillRow · 单行渲染', () => {
     );
     const triggers = getByTestId(html, 'skill-catalog-triggers');
     expect(triggers).toContain('triggers: —');
+  });
+
+  // §19 M4-09 修复：禁用按钮 + 三态渲染
+  it('未激活 → 同时提供「激活」与「禁用」两个按钮', () => {
+    const html = renderToStaticMarkup(
+      <SkillRow
+        skill={skill1}
+        busy={false}
+        onActivate={vi.fn()}
+        onDeactivate={vi.fn()}
+        onDisable={vi.fn()}
+        onEnable={vi.fn()}
+      />,
+    );
+    expect(countByTestId(html, 'skill-catalog-activate')).toBe(1);
+    expect(countByTestId(html, 'skill-catalog-disable')).toBe(1);
+    expect(countByTestId(html, 'skill-catalog-deactivate')).toBe(0);
+    expect(countByTestId(html, 'skill-catalog-enable')).toBe(0);
+  });
+
+  it('已激活 → 提供「取消激活」与「禁用」，不提供「激活」', () => {
+    const html = renderToStaticMarkup(
+      <SkillRow
+        skill={skill2}
+        busy={false}
+        onActivate={vi.fn()}
+        onDeactivate={vi.fn()}
+        onDisable={vi.fn()}
+        onEnable={vi.fn()}
+      />,
+    );
+    expect(countByTestId(html, 'skill-catalog-deactivate')).toBe(1);
+    expect(countByTestId(html, 'skill-catalog-disable')).toBe(1);
+    expect(countByTestId(html, 'skill-catalog-activate')).toBe(0);
+  });
+
+  it('已禁用 → 状态「已禁用」+ 只提供「启用」按钮', () => {
+    const html = renderToStaticMarkup(
+      <SkillRow
+        skill={skill4}
+        busy={false}
+        onActivate={vi.fn()}
+        onDeactivate={vi.fn()}
+        onDisable={vi.fn()}
+        onEnable={vi.fn()}
+      />,
+    );
+    expect(getAttr(html, 'skill-catalog-row', 'data-disabled')).toBe('true');
+    expect(getAttr(html, 'skill-catalog-row', 'data-activated')).toBe('false');
+    expect(getByTestId(html, 'skill-catalog-status')).toContain('已禁用');
+    expect(countByTestId(html, 'skill-catalog-enable')).toBe(1);
+    // 禁用态下不提供激活 / 取消激活 / 禁用
+    expect(countByTestId(html, 'skill-catalog-activate')).toBe(0);
+    expect(countByTestId(html, 'skill-catalog-deactivate')).toBe(0);
+    expect(countByTestId(html, 'skill-catalog-disable')).toBe(0);
+  });
+
+  it('busy=true → 「禁用」按钮同样 disabled', () => {
+    const html = renderToStaticMarkup(
+      <SkillRow
+        skill={skill1}
+        busy={true}
+        onActivate={vi.fn()}
+        onDeactivate={vi.fn()}
+        onDisable={vi.fn()}
+        onEnable={vi.fn()}
+      />,
+    );
+    const re = /data-testid="skill-catalog-disable"[^>]*disabled=""/;
+    expect(re.test(html)).toBe(true);
   });
 });
 
@@ -307,6 +391,7 @@ describe('SkillsCatalogPanel · 容器', () => {
       resourceCount: 2,
       triggers: [],
       activated: false,
+      disabled: false,
       source: '/skills/user/manual/SKILL.md',
     };
     const html = renderToStaticMarkup(

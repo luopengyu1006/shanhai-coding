@@ -248,6 +248,7 @@ describe('hooks/selectors/selectSkills', () => {
       description: 'd',
       triggers: ['/c'],
       activated: false,
+      disabled: false,
       source: 'builtin://commit',
     };
     const p = { ...baseProps(), skillsCatalog: [skill] } as AppProps;
@@ -264,6 +265,7 @@ describe('hooks/selectors/selectSkills', () => {
       description: 'd',
       triggers: [],
       activated: false,
+      disabled: false,
       source: 'builtin://seed',
     };
     const live: SkillCatalogView = { ...seed, name: 'live' };

@@ -30,6 +30,11 @@ export interface SkillCatalogView {
   resourceCount?: number;
   triggers: readonly string[];
   activated: boolean;
+  /**
+   * 用户显式禁用（§19 M4-09 修复）。
+   *   禁用优先级高于激活：禁用后模型完全不可见 / 不可 load / 斜杠命令不可用。
+   */
+  disabled: boolean;
   source: string;
 }
 
@@ -110,6 +115,9 @@ export interface SkillRowProps {
   busy: boolean;
   onActivate(name: string): void;
   onDeactivate(name: string): void;
+  /** §19 M4-09 修复：禁用 / 解除禁用 */
+  onDisable?(name: string): void;
+  onEnable?(name: string): void;
 }
 
 const ORIGIN_LABELS_MAP: Record<SkillOrigin, string> = {
@@ -125,8 +133,18 @@ function formatTriggers(triggers: readonly string[]): string {
   return `${triggers.slice(0, 3).join(', ')} …(+${triggers.length - 3})`;
 }
 
-export function SkillRow({ skill, busy, onActivate, onDeactivate }: SkillRowProps): ReactNode {
+export function SkillRow({
+  skill,
+  busy,
+  onActivate,
+  onDeactivate,
+  onDisable,
+  onEnable,
+}: SkillRowProps): ReactNode {
   const originLabel = ORIGIN_LABELS_MAP[skill.origin];
+  // §19 M4-09 修复：三态 —— 已激活 / 未激活 / 已禁用（禁用优先于激活）
+  const status = skill.disabled ? 'disabled' : skill.activated ? 'active' : 'inactive';
+  const statusLabel = skill.disabled ? '已禁用' : skill.activated ? '已激活' : '未激活';
   return (
     <li
       className="skill-catalog-row"
@@ -134,6 +152,7 @@ export function SkillRow({ skill, busy, onActivate, onDeactivate }: SkillRowProp
       data-name={skill.name}
       data-origin={skill.origin}
       data-activated={skill.activated ? 'true' : 'false'}
+      data-disabled={skill.disabled ? 'true' : 'false'}
     >
       <div className="skill-catalog-meta">
         <span className="skill-catalog-origin" data-testid="skill-catalog-origin">
@@ -148,9 +167,9 @@ export function SkillRow({ skill, busy, onActivate, onDeactivate }: SkillRowProp
         <span
           className="skill-catalog-status"
           data-testid="skill-catalog-status"
-          data-status={skill.activated ? 'active' : 'inactive'}
+          data-status={status}
         >
-          {skill.activated ? '已激活' : '未激活'}
+          {statusLabel}
         </span>
         <span className="skill-catalog-description" data-testid="skill-catalog-description">
           {skill.description}
@@ -187,7 +206,22 @@ export function SkillRow({ skill, busy, onActivate, onDeactivate }: SkillRowProp
           </span>
         ) : null}
       </div>
-      {skill.activated ? (
+      {/* §19 M4-09 修复：三态互斥按钮
+          - 已禁用   → 「启用」（解除禁用；恢复为未激活）
+          - 已激活   → 「取消激活」+「禁用」
+          - 未激活   → 「激活」+「禁用」 */}
+      {skill.disabled ? (
+        <button
+          type="button"
+          className="skill-catalog-action"
+          data-testid="skill-catalog-enable"
+          data-action="enable"
+          disabled={busy}
+          onClick={() => onEnable?.(skill.name)}
+        >
+          启用
+        </button>
+      ) : skill.activated ? (
         <button
           type="button"
           className="skill-catalog-action"
@@ -208,6 +242,18 @@ export function SkillRow({ skill, busy, onActivate, onDeactivate }: SkillRowProp
           onClick={() => onActivate(skill.name)}
         >
           激活
+        </button>
+      )}
+      {skill.disabled ? null : (
+        <button
+          type="button"
+          className="skill-catalog-action skill-catalog-action-danger"
+          data-testid="skill-catalog-disable"
+          data-action="disable"
+          disabled={busy}
+          onClick={() => onDisable?.(skill.name)}
+        >
+          禁用
         </button>
       )}
     </li>
@@ -245,6 +291,9 @@ export interface SkillsCatalogPanelProps {
   error: string | null;
   onActivate(name: string): void;
   onDeactivate(name: string): void;
+  /** §19 M4-09 修复：禁用 / 解除禁用 */
+  onDisable?(name: string): void;
+  onEnable?(name: string): void;
   /** DeepSeek Harness 语义：手动重新扫描技能目录（热更新兜底） */
   onReload?(): void;
 }
@@ -308,6 +357,8 @@ export function SkillsCatalogPanel(props: SkillsCatalogPanelProps): ReactNode {
               busy={props.busy}
               onActivate={props.onActivate}
               onDeactivate={props.onDeactivate}
+              {...(props.onDisable ? { onDisable: props.onDisable } : {})}
+              {...(props.onEnable ? { onEnable: props.onEnable } : {})}
             />
           ))}
         </ul>

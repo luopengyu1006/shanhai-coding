@@ -2794,12 +2794,101 @@ describe('IpcRouter — §19 M4-09 Skills 加载器 3 channel', () => {
         'shanhai.skills.catalog',
         'shanhai.skills.activate',
         'shanhai.skills.deactivate',
+        'shanhai.skills.disable',
+        'shanhai.skills.enable',
       ] as const) {
         const r = (await ctx.router.handle(ch, {
           params: ch === 'shanhai.skills.catalog' ? {} : { name: 'x' },
         } as never)) as { ok: boolean; error?: { code: string } };
         expect(r.ok).toBe(false);
         expect(r.error?.code).toBe('E_NOT_READY');
+      }
+    } finally {
+      void ctx.router.dispose();
+    }
+  });
+
+  // §19 M4-09 修复：禁用 / 解除禁用 channel
+  it('shanhai.skills.disable → catalog 中 disabled=true 且激活被取消', async () => {
+    const slr = makeSkillsLoaderRuntimeWithFiles([
+      {
+        dir: '/builtin',
+        name: 'review',
+        md: makeSkillMd({ name: 'review', displayName: 'Review', description: 'r' }),
+      },
+    ]);
+    await slr.scan();
+    const ctx = makeSkillsRouter({ skills: slr });
+    try {
+      await ctx.router.handle('shanhai.skills.activate', {
+        params: { name: 'review' },
+      } as never);
+      const dis = (await ctx.router.handle('shanhai.skills.disable', {
+        params: { name: 'review' },
+      } as never)) as { ok: boolean; result?: { disabled: boolean } };
+      expect(dis.ok).toBe(true);
+      expect(dis.result?.disabled).toBe(true);
+
+      const cat = (await ctx.router.handle('shanhai.skills.catalog', {
+        params: {},
+      } as never)) as {
+        result?: {
+          activatedCount: number;
+          skills: Array<{ name: string; activated: boolean; disabled: boolean }>;
+        };
+      };
+      expect(cat.result?.skills[0]?.disabled).toBe(true);
+      // 禁用优先于激活 —— 禁用后不再算激活
+      expect(cat.result?.activatedCount).toBe(0);
+    } finally {
+      void ctx.router.dispose();
+    }
+  });
+
+  it('shanhai.skills.enable → 解除禁用（恢复为未激活）', async () => {
+    const slr = makeSkillsLoaderRuntimeWithFiles([
+      {
+        dir: '/builtin',
+        name: 'review',
+        md: makeSkillMd({ name: 'review', displayName: 'Review', description: 'r' }),
+      },
+    ]);
+    await slr.scan();
+    const ctx = makeSkillsRouter({ skills: slr });
+    try {
+      await ctx.router.handle('shanhai.skills.disable', {
+        params: { name: 'review' },
+      } as never);
+      const en = (await ctx.router.handle('shanhai.skills.enable', {
+        params: { name: 'review' },
+      } as never)) as { ok: boolean; result?: { enabled: boolean } };
+      expect(en.ok).toBe(true);
+      expect(en.result?.enabled).toBe(true);
+
+      const cat = (await ctx.router.handle('shanhai.skills.catalog', {
+        params: {},
+      } as never)) as {
+        result?: { activatedCount: number; skills: Array<{ disabled: boolean }> };
+      };
+      expect(cat.result?.skills[0]?.disabled).toBe(false);
+      // 解除禁用 ≠ 激活 —— 仍需用户点「激活」
+      expect(cat.result?.activatedCount).toBe(0);
+    } finally {
+      void ctx.router.dispose();
+    }
+  });
+
+  it('shanhai.skills.disable / enable 缺 name → E_BAD_REQUEST', async () => {
+    const slr = makeSkillsLoaderRuntimeWithFiles([]);
+    await slr.scan();
+    const ctx = makeSkillsRouter({ skills: slr });
+    try {
+      for (const ch of ['shanhai.skills.disable', 'shanhai.skills.enable'] as const) {
+        const r = (await ctx.router.handle(ch, {
+          params: {},
+        } as never)) as { ok: boolean; error?: { code: string } };
+        expect(r.ok).toBe(false);
+        expect(r.error?.code).toBe('E_BAD_REQUEST');
       }
     } finally {
       void ctx.router.dispose();

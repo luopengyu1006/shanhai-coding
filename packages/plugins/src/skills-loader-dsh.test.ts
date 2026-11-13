@@ -66,13 +66,14 @@ describe('Skills discovery · DeepSeek Harness 兼容', () => {
       ].join('\n'),
     });
     await rt.scan();
+    // §19 M4-09 修复：list() 只返「已激活」；发现语义断言用 listAll()
     const names = rt
-      .list()
+      .listAll()
       .map((s) => s.name)
       .sort();
     expect(names).toEqual(['pdf', 'quick-note']);
-    expect(rt.load('quick-note')?.instructions).toBe('按这个流程做。');
-    expect(rt.load('pdf')?.source).toContain('SKILL.md');
+    expect(rt.loadForUser('quick-note')?.instructions).toBe('按这个流程做。');
+    expect(rt.loadForUser('pdf')?.source).toContain('SKILL.md');
   });
 
   it('displayName 可省略；allowed-tools / 引号冒号 / 块标量 description 正确解析', async () => {
@@ -96,12 +97,12 @@ describe('Skills discovery · DeepSeek Harness 兼容', () => {
       ].join('\n'),
     });
     await rt.scan();
-    const release = rt.load('release');
+    const release = rt.loadForUser('release');
     expect(release?.displayName).toBe('release');
     expect(release?.description).toContain('发布流程：先跑测试');
     expect(release?.description).toContain('再打 tag');
     expect(release?.allowedTools).toEqual(['read_file', 'run_command']);
-    expect(rt.load('style')?.description).toBe('提交规范: Conventional Commits');
+    expect(rt.loadForUser('style')?.description).toBe('提交规范: Conventional Commits');
   });
 
   it('引号内联数组：保留逗号 / 还原转义引号', async () => {
@@ -116,8 +117,8 @@ describe('Skills discovery · DeepSeek Harness 兼容', () => {
       ].join('\n'),
     });
     await rt.scan();
-    expect(rt.load('quoted')?.description).toBe('含 "引号" 的描述');
-    expect(rt.load('quoted')?.triggers).toEqual(['a, b', "it's"]);
+    expect(rt.loadForUser('quoted')?.description).toBe('含 "引号" 的描述');
+    expect(rt.loadForUser('quoted')?.triggers).toEqual(['a, b', "it's"]);
   });
 
   it('后扫描目录覆盖先扫描目录，并产生 overridden 诊断', async () => {
@@ -138,7 +139,7 @@ describe('Skills discovery · DeepSeek Harness 兼容', () => {
       ].join('\n'),
     });
     await rt.scan();
-    expect(rt.load('shared')?.description).toBe('project version');
+    expect(rt.loadForUser('shared')?.description).toBe('project version');
     expect(rt.diagnostics().some((d) => d.code === 'overridden')).toBe(true);
   });
 
@@ -147,7 +148,7 @@ describe('Skills discovery · DeepSeek Harness 兼容', () => {
       [`${projectDir}/broken/SKILL.md`]: '没有 front-matter 的普通文件',
     });
     await rt.scan();
-    expect(rt.list()).toEqual([]);
+    expect(rt.listAll()).toEqual([]);
     const diag = rt.diagnostics();
     expect(diag).toHaveLength(1);
     expect(diag[0]?.code).toBe('invalid_frontmatter');
@@ -157,7 +158,7 @@ describe('Skills discovery · DeepSeek Harness 兼容', () => {
   it('reload 能发现新增的 skill 文件', async () => {
     const { rt, fs } = makeRuntime({});
     await rt.scan();
-    expect(rt.list()).toEqual([]);
+    expect(rt.listAll()).toEqual([]);
 
     fs.setFile(
       `${projectDir}/new-skill.md`,
@@ -196,12 +197,16 @@ describe('Skills discovery · DeepSeek Harness 兼容', () => {
     });
     await rt.scan();
 
+    // §19 M4-09 修复：模型可见目录只含「已激活」→ 先激活再断言
+    rt.activate('manual');
+    rt.activate('hidden');
+
     // disable-model-invocation → 不进入模型可见目录
     const catalogNames = rt.catalogForInjection().map((s) => s.name);
     expect(catalogNames).not.toContain('manual');
     expect(catalogNames).toContain('hidden');
-    expect(rt.load('manual')?.disableModelInvocation).toBe(true);
-    expect(rt.load('manual')?.whenToUse).toBe('用户明确要求时');
+    expect(rt.loadForUser('manual')?.disableModelInvocation).toBe(true);
+    expect(rt.loadForUser('manual')?.whenToUse).toBe('用户明确要求时');
 
     // user-invocable: false → 不注册斜杠命令
     const slashNames = rt.buildSkillSlashCommands().map((c) => c.name);
@@ -222,7 +227,7 @@ describe('Skills discovery · DeepSeek Harness 兼容', () => {
       [`${projectDir}/pdf/scripts/run.py`]: 'print(1)',
     });
     await rt.scan();
-    const pdf = rt.load('pdf');
+    const pdf = rt.loadForUser('pdf');
     expect(pdf?.directory).toBe(`${projectDir}/pdf`);
     expect(pdf?.resources).toEqual(['references/spec.md', 'scripts/run.py']);
     const view = rt.catalogView().find((s) => s.name === 'pdf');
@@ -270,11 +275,11 @@ describe('Node FS adapter · 目录式技能', () => {
 
       const rt = new SkillsLoaderRuntime({ searchDirs: [{ path: root, origin: 'user' }] });
       await rt.scan();
-      expect(rt.list().map((s) => s.name)).toEqual(['real-skill']);
-      expect(rt.load('real-skill')?.directory?.replace(/\\/g, '/')).toBe(
+      expect(rt.listAll().map((s) => s.name)).toEqual(['real-skill']);
+      expect(rt.loadForUser('real-skill')?.directory?.replace(/\\/g, '/')).toBe(
         skillDir.replace(/\\/g, '/'),
       );
-      expect(rt.load('real-skill')?.resources).toEqual(['references/spec.md']);
+      expect(rt.loadForUser('real-skill')?.resources).toEqual(['references/spec.md']);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

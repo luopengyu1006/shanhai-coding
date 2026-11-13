@@ -19,17 +19,21 @@
 
 import type {
   ModelCardView,
+  ModelEffort,
   ModelsListResult,
   ModelsSetDefaultResult,
+  ModelsUpdateResult,
   SessionGetActiveModelResult,
   SessionSetActiveModelResult,
 } from '@shanhai/contracts';
 import type { ReactNode } from 'react';
 import { useCallback, useEffect, useState } from 'react';
 import { createWindowBridge, type ShanhaiApi } from '../ipc/bridge.ts';
+import { EFFORT_PRESETS, effortLabel } from './model-effort-presets.ts';
 
 // IPC channel 集中常量
 const CH_LIST = 'shanhai.models.list' as const;
+const CH_UPDATE = 'shanhai.models.update' as const;
 const CH_SET_DEFAULT = 'shanhai.models.setDefault' as const;
 const CH_SET_ACTIVE = 'shanhai.session.setActiveModel' as const;
 const CH_GET_ACTIVE = 'shanhai.session.getActiveModel' as const;
@@ -62,6 +66,53 @@ export interface ModelSwitcherProps {
   catalogVersion?: number;
 }
 
+/**
+ * §Effort：模型名右边的「思考深度」下拉（纯展示组件）。
+ *
+ *   与「设置 → 模型 → 思考深度」读写**同一个** catalog 条目的 effort 字段，
+ *   且共用 model-effort-presets.ts 的档位表 → 两处永远一致。
+ *
+ *   刻意不包进 <summary> —— summary 内点击会顺带 toggle 模型下拉菜单。
+ */
+export function ModelSwitcherEffort(props: {
+  /** 当前激活模型卡（null = 没有模型 → 不渲染）。 */
+  active: ModelCardView | null;
+  /** 写入中（IPC 未回） → 置灰。 */
+  busy: boolean;
+  /** 档位变更回调；'' 表示「默认」→ 传 null（清空 effort）。 */
+  onChange(effort: ModelEffort | null): void;
+}): ReactNode | null {
+  const { active, busy } = props;
+  // 没模型 → 整块隐藏（用户选择：无模型时不多余控件）
+  if (!active) return null;
+  return (
+    <label
+      className="model-switcher-effort"
+      data-testid="zh-model-switcher-effort-field"
+      title={`思考深度：${effortLabel(active.effort)} —— 与「设置 → 模型」同一份配置，切换后从下一次模型请求起生效`}
+    >
+      <span className="model-switcher-effort-label">思考</span>
+      <select
+        className="model-switcher-effort-select"
+        data-testid="zh-model-switcher-effort-select"
+        value={active.effort ?? ''}
+        disabled={busy}
+        onChange={(e) => {
+          const v = e.currentTarget.value;
+          props.onChange(v === '' ? null : (v as ModelEffort));
+        }}
+      >
+        <option value="">默认</option>
+        {EFFORT_PRESETS.map((p) => (
+          <option key={p.value} value={p.value}>
+            {p.label}
+          </option>
+        ))}
+      </select>
+    </label>
+  );
+}
+
 export function ModelSwitcher(props: ModelSwitcherProps): ReactNode | null {
   const api: ShanhaiApi | null = createWindowBridge();
 
@@ -72,6 +123,9 @@ export function ModelSwitcher(props: ModelSwitcherProps): ReactNode | null {
   const [catalogDefaultId, setCatalogDefaultId] = useState<string | null>(null);
   const [open, setOpen] = useState<boolean>(false);
   const [busy, setBusy] = useState<boolean>(false);
+  // §Effort：思考深度下拉自身的写入中态（与切模型的 busy 分开，
+  //   避免切模型时把 effort 下拉也一起置灰）。
+  const [effortBusy, setEffortBusy] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
   const [confirmPending, setConfirmPending] = useState<{
     targetModelId: string;
@@ -199,6 +253,36 @@ export function ModelSwitcher(props: ModelSwitcherProps): ReactNode | null {
     [api, props, catalog, activeModelId, catalogDefaultId],
   );
 
+  // §Effort：输入框里模型名右边的「思考深度」下拉 —— 写回**模型卡**本身
+  //   （shanhai.models.update 的 effort patch），与「设置 → 模型 → 思考深度」
+  //   是同一份数据（catalog 条目的 effort 字段），两处永远一致。
+  //   生效时机：per-turn（从下一次模型请求起生效），与设置页一致。
+  const updateEffort = useCallback(
+    async (modelId: string, effort: ModelEffort | null): Promise<void> => {
+      if (!api) return;
+      setEffortBusy(true);
+      setError(null);
+      try {
+        const env = await api.invoke(CH_UPDATE, { id: modelId, effort }, rid('ms-effort'));
+        if (!env.ok) {
+          setError(env.error?.userMessage ?? '修改思考深度失败');
+          return;
+        }
+        const out = env.result as ModelsUpdateResult;
+        // 原地更新 catalog + active（不重拉 —— 避免下拉跳动）
+        setCatalog((prev) => prev.map((m) => (m.id === out.model.id ? out.model : m)));
+        setActive((prev) => (prev && prev.id === out.model.id ? out.model : prev));
+        // 通知父组件：catalog 变了（设置页若开着也要刷新）
+        props.onModelsChanged?.();
+      } catch (e) {
+        setError((e as Error).message);
+      } finally {
+        setEffortBusy(false);
+      }
+    },
+    [api, props],
+  );
+
   // confirm 救援：3 步
   //   1) 停当前 run
   //   2) 切模型（写盘）
@@ -268,102 +352,119 @@ export function ModelSwitcher(props: ModelSwitcherProps): ReactNode | null {
   const empty = catalog.length === 0;
 
   return (
-    <details
-      className="model-switcher-slot"
-      data-testid="zh-model-switcher"
-      data-open={open}
-      data-busy={busy}
-      data-active-model-id={activeModelId ?? ''}
-      onToggle={(e) => setOpen((e.currentTarget as HTMLDetailsElement).open)}
-    >
-      <summary
-        className="model-switcher-trigger-slot"
-        data-testid="zh-model-switcher-trigger"
-        data-empty={empty}
+    <div className="model-switcher-wrap" data-testid="zh-model-switcher-wrap">
+      <details
+        className="model-switcher-slot"
+        data-testid="zh-model-switcher"
+        data-open={open}
+        data-busy={busy}
+        data-active-model-id={activeModelId ?? ''}
+        onToggle={(e) => setOpen((e.currentTarget as HTMLDetailsElement).open)}
       >
-        <span className="model-switcher-name">{label}</span>
-        {catalog.length > 0 ? (
-          <span className="model-switcher-caret-slot" aria-hidden="true">
-            ▾
-          </span>
-        ) : null}
-      </summary>
-      {open && catalog.length > 0 ? (
-        <div
-          className="model-switcher-menu-slot"
-          data-testid="zh-model-switcher-menu"
-          role="listbox"
+        <summary
+          className="model-switcher-trigger-slot"
+          data-testid="zh-model-switcher-trigger"
+          data-empty={empty}
         >
-          {catalog.map((m) => (
-            <button
-              type="button"
-              key={m.id}
-              className="model-switcher-item-slot"
-              data-testid={`zh-model-switcher-item-${m.id}`}
-              // §Bug-fix v1.92+：无 session 时 activeModelId 为 null，
-              //   退到 catalogDefaultId（catalog 列表的默认）。两种来源都要高亮 ✓。
-              data-active={m.id === (activeModelId ?? catalogDefaultId)}
-              onClick={(e) => {
-                // 阻止 summary 收起
-                e.preventDefault();
-                void selectModel(m.id);
-              }}
-              role="option"
-              aria-selected={m.id === (activeModelId ?? catalogDefaultId)}
-            >
-              <span className="model-switcher-item-name-slot">{m.displayName}</span>
-              {m.id === (activeModelId ?? catalogDefaultId) ? (
-                <span className="model-switcher-item-badge-slot" role="img" aria-label="当前">
-                  ✓
-                </span>
-              ) : null}
-            </button>
-          ))}
-        </div>
-      ) : null}
-      {open && catalog.length === 0 ? (
-        <div className="model-switcher-menu-slot" data-testid="zh-model-switcher-menu">
-          <p className="model-switcher-empty-slot" data-testid="zh-model-switcher-empty">
-            尚未配置模型。请到「设置 → 模型」里添加。
-          </p>
-        </div>
-      ) : null}
-      {error ? (
-        <p className="model-switcher-error-slot" data-testid="zh-model-switcher-error" role="alert">
-          {error}
-        </p>
-      ) : null}
-      {confirmPending ? (
-        <div
-          className="model-switcher-confirm-slot"
-          data-testid="zh-model-switcher-confirm"
-          role="alertdialog"
-          aria-label="确认切换模型"
-        >
-          <p>
-            放弃当前输出，使用 <b>{confirmPending.targetModelName}</b> 继续？
-          </p>
-          <small>当前输出将作为上下文传入新模型。</small>
-          <div className="model-switcher-confirm-actions-slot">
-            <button
-              type="button"
-              data-testid="zh-model-switcher-confirm-cancel"
-              disabled={busy}
-              onClick={() => setConfirmPending(null)}
-            >
-              取消
-            </button>
-            <button
-              type="button"
-              data-testid="zh-model-switcher-confirm-ok"
-              disabled={busy}
-              onClick={() => void confirmRescue()}
-            >
-              {busy ? '切换中…' : '确认切换'}
-            </button>
+          <span className="model-switcher-name">{label}</span>
+          {catalog.length > 0 ? (
+            <span className="model-switcher-caret-slot" aria-hidden="true">
+              ▾
+            </span>
+          ) : null}
+        </summary>
+        {open && catalog.length > 0 ? (
+          <div
+            className="model-switcher-menu-slot"
+            data-testid="zh-model-switcher-menu"
+            role="listbox"
+          >
+            {catalog.map((m) => (
+              <button
+                type="button"
+                key={m.id}
+                className="model-switcher-item-slot"
+                data-testid={`zh-model-switcher-item-${m.id}`}
+                // §Bug-fix v1.92+：无 session 时 activeModelId 为 null，
+                //   退到 catalogDefaultId（catalog 列表的默认）。两种来源都要高亮 ✓。
+                data-active={m.id === (activeModelId ?? catalogDefaultId)}
+                onClick={(e) => {
+                  // 阻止 summary 收起
+                  e.preventDefault();
+                  void selectModel(m.id);
+                }}
+                role="option"
+                aria-selected={m.id === (activeModelId ?? catalogDefaultId)}
+              >
+                <span className="model-switcher-item-name-slot">{m.displayName}</span>
+                {m.id === (activeModelId ?? catalogDefaultId) ? (
+                  <span className="model-switcher-item-badge-slot" role="img" aria-label="当前">
+                    ✓
+                  </span>
+                ) : null}
+              </button>
+            ))}
           </div>
-        </div>
-      ) : null}
-    </details>
+        ) : null}
+        {open && catalog.length === 0 ? (
+          <div className="model-switcher-menu-slot" data-testid="zh-model-switcher-menu">
+            <p className="model-switcher-empty-slot" data-testid="zh-model-switcher-empty">
+              尚未配置模型。请到「设置 → 模型」里添加。
+            </p>
+          </div>
+        ) : null}
+        {error ? (
+          <p
+            className="model-switcher-error-slot"
+            data-testid="zh-model-switcher-error"
+            role="alert"
+          >
+            {error}
+          </p>
+        ) : null}
+        {confirmPending ? (
+          <div
+            className="model-switcher-confirm-slot"
+            data-testid="zh-model-switcher-confirm"
+            role="alertdialog"
+            aria-label="确认切换模型"
+          >
+            <p>
+              放弃当前输出，使用 <b>{confirmPending.targetModelName}</b> 继续？
+            </p>
+            <small>当前输出将作为上下文传入新模型。</small>
+            <div className="model-switcher-confirm-actions-slot">
+              <button
+                type="button"
+                data-testid="zh-model-switcher-confirm-cancel"
+                disabled={busy}
+                onClick={() => setConfirmPending(null)}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                data-testid="zh-model-switcher-confirm-ok"
+                disabled={busy}
+                onClick={() => void confirmRescue()}
+              >
+                {busy ? '切换中…' : '确认切换'}
+              </button>
+            </div>
+          </div>
+        ) : null}
+      </details>
+      {/* §Effort：思考深度下拉 —— 紧邻模型名右侧。
+          写回模型卡（shanhai.models.update），与「设置 → 模型 → 思考深度」
+          同一份数据；生效时机同为「从下一次模型请求起生效」。 */}
+      <ModelSwitcherEffort
+        active={active}
+        busy={effortBusy || busy}
+        onChange={(effort) => {
+          if (!active) return;
+          void updateEffort(active.id, effort);
+        }}
+      />
+    </div>
   );
 }

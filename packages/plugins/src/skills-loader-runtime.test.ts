@@ -11,6 +11,9 @@
 //     8) catalogView 形态正确（含 origin / source / activated / triggers）
 //     9) defaultSearchDirs 仅字符串透传
 
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import type { SkillOrigin } from '@shanhai/contracts';
 import { describe, expect, it } from 'vitest';
 import {
@@ -103,12 +106,13 @@ describe('SkillsLoaderRuntime · §9.8 三源扫描', () => {
       ],
     });
     await rt.scan();
+    // §19 M4-09 修复：list() 只返「已激活」；扫描结果断言用 listAll()
     const names = rt
-      .list()
+      .listAll()
       .map((s) => s.name)
       .sort();
     expect(names).toEqual(['commit', 'project-test', 'review']);
-    const origins = new Map(rt.list().map((s) => [s.name, s.origin] as const));
+    const origins = new Map(rt.listAll().map((s) => [s.name, s.origin] as const));
     expect(origins.get('review')).toBe('builtin');
     expect(origins.get('commit')).toBe('user');
     expect(origins.get('project-test')).toBe('user'); // project 走 inferOrigin → user 分支（dirs[0] 不匹配）
@@ -147,7 +151,7 @@ describe('SkillsLoaderRuntime · §9.8 三源扫描', () => {
       }),
     });
     await rt.scan();
-    const shared = rt.list().find((s) => s.name === 'shared');
+    const shared = rt.listAll().find((s) => s.name === 'shared');
     expect(shared?.displayName).toBe('Project Shared');
     expect(shared?.description).toBe('project version');
   });
@@ -179,7 +183,7 @@ describe('SkillsLoaderRuntime · §9.8 三源扫描', () => {
     const rt = new SkillsLoaderRuntime({ builtinDir, userDir, projectDir, fs });
     await rt.scan();
     const names = rt
-      .list()
+      .listAll()
       .map((s) => s.name)
       .sort();
     expect(names).toEqual(['a', 'b']);
@@ -241,6 +245,8 @@ describe('SkillsLoaderRuntime · §9.8 激活 / catalog 视图', () => {
       ],
     });
     await rt.scan();
+    // §19 M4-09 修复：模型可见目录只含「已激活」→ 先激活再断言
+    rt.activate('review');
     const cat = rt.catalogForInjection();
     expect(cat).toHaveLength(1);
     expect(cat[0]).toEqual({
@@ -341,6 +347,9 @@ describe('SkillsLoaderRuntime · §9.8 trigger 匹配', () => {
       ],
     });
     await rt.scan();
+    // §19 M4-09 修复：matchTrigger 只匹配「已激活」→ 先激活再断言
+    rt.activate('review');
+    rt.activate('commit');
     const matched = rt.matchTrigger('please review this code now');
     expect(matched.length).toBeGreaterThan(0);
     expect(matched[0]?.name).toBe('review');
@@ -358,5 +367,190 @@ describe('SkillsLoaderRuntime · 默认三源目录 helper', () => {
       projectDir: '/c',
     });
     expect(dirs).toEqual({ builtin: '/a', user: '/b', project: '/c' });
+  });
+});
+
+// §19 M4-09 修复 —— 「激活」真正生效 + 「禁用」彻底封杀
+//
+//   本组用例锁定用户确认的三条口径：
+//     1) 未激活 → 模型完全看不到也调不到（目录注入 / skill 工具 / 自动激活 三处）
+//     2) 激活   → 模型可直接使用
+//     3) 禁用   → 优先级高于激活，模型彻底不可用
+describe('SkillsLoaderRuntime · §19 M4-09 激活门禁 / 禁用门禁', () => {
+  function makeGatedRuntime(): SkillsLoaderRuntime {
+    const rt = makeRuntime({
+      files: [
+        {
+          dir: builtinDir,
+          name: 'review',
+          md: makeSkillMd({
+            name: 'review',
+            displayName: 'Review',
+            description: 'review code',
+            triggers: ['review code'],
+            instructions: 'REVIEW_BODY',
+          }),
+        },
+        {
+          dir: userDir,
+          name: 'commit',
+          md: makeSkillMd({
+            name: 'commit',
+            displayName: 'Commit',
+            description: 'commit helper',
+            triggers: ['git commit'],
+            instructions: 'COMMIT_BODY',
+          }),
+        },
+      ],
+    });
+    return rt;
+  }
+
+  it('未激活 → 三处门禁全部关闭（目录注入 / load / 自动激活）', async () => {
+    const rt = makeGatedRuntime();
+    await rt.scan();
+    // 门禁 1：模型可见目录为空
+    expect(rt.catalogForInjection()).toEqual([]);
+    // 门禁 2：模型按名 load 拿不到正文
+    expect(rt.load('review')).toBeNull();
+    expect(rt.loadForUser('review')?.instructions).toBe('REVIEW_BODY');
+    // 门禁 3：classifier 不会自动命中未激活的 skill
+    expect(rt.matchTrigger('please review this code now')).toEqual([]);
+    // list() 只返已激活
+    expect(rt.list()).toEqual([]);
+    expect(
+      rt
+        .listAll()
+        .map((s) => s.name)
+        .sort(),
+    ).toEqual(['commit', 'review']);
+  });
+
+  it('激活 → 三处门禁全部打开', async () => {
+    const rt = makeGatedRuntime();
+    await rt.scan();
+    expect(rt.activate('review')?.instructions).toBe('REVIEW_BODY');
+    expect(rt.isActivated('review')).toBe(true);
+    expect(rt.catalogForInjection().map((s) => s.name)).toEqual(['review']);
+    expect(rt.load('review')?.instructions).toBe('REVIEW_BODY');
+    expect(rt.matchTrigger('please review this code now').length).toBeGreaterThan(0);
+    expect(rt.list().map((s) => s.name)).toEqual(['review']);
+  });
+
+  it('取消激活 → 模型立即不可见 / 不可 load', async () => {
+    const rt = makeGatedRuntime();
+    await rt.scan();
+    rt.activate('review');
+    rt.deactivate('review');
+    expect(rt.isActivated('review')).toBe(false);
+    expect(rt.catalogForInjection()).toEqual([]);
+    expect(rt.load('review')).toBeNull();
+    expect(rt.matchTrigger('please review this code now')).toEqual([]);
+  });
+
+  it('禁用 → 模型彻底不可用（目录 / load / 自动激活 / 斜杠命令 全封）', async () => {
+    const rt = makeGatedRuntime();
+    await rt.scan();
+    rt.activate('review');
+    expect(rt.disable('review')).toBe(true);
+    expect(rt.isDisabled('review')).toBe(true);
+    expect(rt.isActivated('review')).toBe(false);
+    expect(rt.catalogForInjection()).toEqual([]);
+    expect(rt.load('review')).toBeNull();
+    expect(rt.loadForUser('review')).toBeNull();
+    expect(rt.matchTrigger('please review this code now')).toEqual([]);
+    expect(rt.buildSkillSlashCommands().map((c) => c.name)).not.toContain('review');
+  });
+
+  it('已禁用的 skill 不能被重新激活（禁用优先）', async () => {
+    const rt = makeGatedRuntime();
+    await rt.scan();
+    rt.disable('review');
+    expect(rt.activate('review')).toBeNull();
+    expect(rt.isActivated('review')).toBe(false);
+    expect(rt.catalogForInjection()).toEqual([]);
+  });
+
+  it('解除禁用 → 恢复为「未激活」（需再点激活才能被模型使用）', async () => {
+    const rt = makeGatedRuntime();
+    await rt.scan();
+    rt.activate('review');
+    rt.disable('review');
+    expect(rt.enable('review')).toBe(true);
+    expect(rt.isDisabled('review')).toBe(false);
+    expect(rt.isActivated('review')).toBe(false);
+    expect(rt.catalogForInjection()).toEqual([]);
+    rt.activate('review');
+    expect(rt.catalogForInjection().map((s) => s.name)).toEqual(['review']);
+  });
+
+  it('disable / enable 对不存在的 skill 返回 false', async () => {
+    const rt = makeGatedRuntime();
+    await rt.scan();
+    expect(rt.disable('nonexistent')).toBe(false);
+    expect(rt.enable('nonexistent')).toBe(false);
+  });
+
+  it('catalogView 含 disabled 标志（UI 三态渲染依据）', async () => {
+    const rt = makeGatedRuntime();
+    await rt.scan();
+    rt.disable('commit');
+    const view = rt.catalogView();
+    expect(view.find((s) => s.name === 'commit')?.disabled).toBe(true);
+    expect(view.find((s) => s.name === 'review')?.disabled).toBe(false);
+  });
+
+  it('状态持久化到 <dataDir>/skills.json —— 新实例读回（跨重启生效）', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'skills-gate-'));
+    try {
+      const build = (): SkillsLoaderRuntime =>
+        new SkillsLoaderRuntime({
+          builtinDir,
+          userDir,
+          projectDir,
+          dataDir: dir,
+          fs: new InMemorySkillsFileSystem({
+            [joinFsKey(builtinDir, 'review/SKILL.md')]: {
+              kind: 'file',
+              content: makeSkillMd({
+                name: 'review',
+                displayName: 'Review',
+                description: 'review code',
+                triggers: ['review'],
+              }),
+            },
+            [joinFsKey(userDir, 'commit/SKILL.md')]: {
+              kind: 'file',
+              content: makeSkillMd({
+                name: 'commit',
+                displayName: 'Commit',
+                description: 'commit helper',
+                triggers: ['commit'],
+              }),
+            },
+            [builtinDir]: { kind: 'dir' },
+            [userDir]: { kind: 'dir' },
+            [projectDir]: { kind: 'dir' },
+            [joinFsKey(builtinDir, 'review')]: { kind: 'dir' },
+            [joinFsKey(userDir, 'commit')]: { kind: 'dir' },
+          }),
+        });
+
+      const first = build();
+      await first.scan();
+      first.activate('review');
+      first.disable('commit');
+      expect(existsSync(join(dir, 'skills.json'))).toBe(true);
+
+      // 新实例（模拟重启）→ 状态读回
+      const second = build();
+      await second.scan();
+      expect(second.isActivated('review')).toBe(true);
+      expect(second.isDisabled('commit')).toBe(true);
+      expect(second.catalogForInjection().map((s) => s.name)).toEqual(['review']);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

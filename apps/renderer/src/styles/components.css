@@ -471,6 +471,22 @@
   color: var(--zh-ink-soft);
 }
 
+/* §19 M4-09 修复：已禁用行 —— 状态徽标转错误色，行整体降饱和 */
+.skill-catalog-row[data-disabled="true"] {
+  opacity: 0.72;
+}
+
+.skill-catalog-row[data-disabled="true"] .skill-catalog-status {
+  color: var(--zh-err);
+  border-color: rgba(229, 122, 107, 0.45);
+  background: rgba(229, 122, 107, 0.08);
+}
+
+/* §19 M4-09 修复：危险操作按钮（禁用） */
+.skill-catalog-action-danger {
+  color: var(--zh-err);
+}
+
 .skills-catalog-error {
   padding: 8px 10px;
   font-family: var(--zh-font-mono);
@@ -2072,6 +2088,95 @@
   opacity: 0.45;
   cursor: not-allowed;
   filter: saturate(0.6);
+}
+
+/* ============================================================================
+ * §Effort：模型名右边的「思考深度」下拉
+ *   结构：.model-switcher-wrap = inline-flex 容器
+ *     ├─ <details class="model-switcher-slot">  模型名 trigger + 下拉菜单
+ *     └─ <label class="model-switcher-effort">  思考深度 select
+ *   风格与 trigger 对齐（砚台凹陷 + 铜金顶亮线），但更紧凑（11px → 10px）。
+ *   刻意不包进 <summary> —— summary 内点击会顺带 toggle 模型下拉菜单。
+ * ========================================================================== */
+.model-switcher-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  min-width: 0;
+}
+.model-switcher-effort {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  -webkit-app-region: no-drag;
+}
+.model-switcher-effort-label {
+  color: var(--zh-ink-mute);
+  font-family: var(--zh-font-sans);
+  font-size: 10px;
+  letter-spacing: 0.08em;
+  white-space: nowrap;
+  user-select: none;
+}
+.model-switcher-effort-select {
+  appearance: none;
+  -webkit-appearance: none;
+  min-width: 74px;
+  max-width: 104px;
+  padding: 3px 18px 3px 8px;
+  box-sizing: border-box;
+  background: var(--zh-bg-inset); /* 砚台凹陷：与 trigger 同源 */
+  color: var(--zh-ink);
+  border: 1px solid var(--zh-ink-dim);
+  border-radius: 3px;
+  font-family: var(--zh-font-sans);
+  font-size: 10px;
+  letter-spacing: 0.04em;
+  cursor: pointer;
+  box-shadow:
+    inset 0 1px 0 var(--zh-bronze-soft),
+    var(--zh-shadow-1);
+  transition:
+    background var(--zh-motion-fast) var(--zh-ease),
+    border-color var(--zh-motion-fast) var(--zh-ease),
+    color var(--zh-motion-fast) var(--zh-ease);
+  /* 自绘箭头（朱砂小三角，呼应 caret-slot） */
+  background-image:
+    linear-gradient(45deg, transparent 50%, var(--zh-ink-mute) 50%),
+    linear-gradient(135deg, var(--zh-ink-mute) 50%, transparent 50%);
+  background-position:
+    right 8px center,
+    right 4px center;
+  background-size:
+    4px 4px,
+    4px 4px;
+  background-repeat: no-repeat;
+}
+.model-switcher-effort-select:hover:not(:disabled) {
+  background-color: var(--zh-bg-overlay);
+  border-color: var(--zh-vermilion-soft);
+  color: var(--zh-vermilion-strong);
+}
+.model-switcher-effort-select:focus-visible {
+  border-color: var(--zh-vermilion);
+  box-shadow:
+    inset 0 1px 0 var(--zh-bronze-soft),
+    0 0 0 3px var(--zh-vermilion-soft),
+    var(--zh-shadow-1);
+  outline: none;
+}
+.model-switcher-effort-select:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+  filter: saturate(0.6);
+}
+/* 选项文字在部分平台默认白底黑字，与深色底反差过大 —— 强制跟主题 */
+.model-switcher-effort-select option {
+  background: var(--zh-bg-elevated);
+  color: var(--zh-ink);
 }
 
 /* ============================================================================

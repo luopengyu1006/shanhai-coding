@@ -84,7 +84,15 @@ export interface SettingsDialogProps {
    *   - onModelsChanged：catalog 写盘后通知父组件（用于触发 chat 头部 ModelSwitcher
    *     重新拉 catalog —— 新增/删除/更新 后立即可见）
    */
-  modelsSettingsPanelProps?: { visible: boolean; onModelsChanged?: () => void };
+  modelsSettingsPanelProps?: {
+    visible: boolean;
+    onModelsChanged?: () => void;
+    /**
+     * §Effort：catalog 变化 token —— 输入框里改「思考深度」后，
+     *   面板重拉 catalog，两处看到的档位始终一致。
+     */
+    catalogVersion?: number;
+  };
 }
 
 export function SettingsDialog(props: SettingsDialogProps): ReactNode {
@@ -229,6 +237,9 @@ export function SettingsDialog(props: SettingsDialogProps): ReactNode {
               visible
               {...(props.modelsSettingsPanelProps?.onModelsChanged
                 ? { onModelsChanged: props.modelsSettingsPanelProps.onModelsChanged }
+                : {})}
+              {...(props.modelsSettingsPanelProps?.catalogVersion !== undefined
+                ? { catalogVersion: props.modelsSettingsPanelProps.catalogVersion }
                 : {})}
             />
           </div>

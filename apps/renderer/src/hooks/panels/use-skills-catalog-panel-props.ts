@@ -9,6 +9,7 @@
  *
  *  投影字段：visible / originFilter / skills / totalCount / activatedCount / busy / error
  *    + 3 个 action（onChangeOriginFilter / onActivate / onDeactivate）
+ *    + §19 M4-09 修复：2 个 action（onDisable / onEnable）
  */
 import { useSyncExternalStore } from 'react';
 import type { SkillsOriginFilter } from '../../app/skills-catalog.tsx';
@@ -37,6 +38,8 @@ export function useSkillsCatalogPanelProps(props: AppProps) {
     onChangeOriginFilter: (next: SkillsOriginFilter) => actions.onChangeOriginFilter?.(next),
     onActivate: (name: string) => actions.onActivate?.(name),
     onDeactivate: (name: string) => actions.onDeactivate?.(name),
+    onDisable: (name: string) => actions.onDisable?.(name),
+    onEnable: (name: string) => actions.onEnable?.(name),
     ...(props.onReloadSkills ? { onReload: () => props.onReloadSkills?.() } : {}),
   };
 }

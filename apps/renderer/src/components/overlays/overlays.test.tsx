@@ -132,6 +132,8 @@ describe('SettingsDialog — 设置弹窗', () => {
         onChangeOriginFilter: noop,
         onActivate: noop,
         onDeactivate: noop,
+        onDisable: noop,
+        onEnable: noop,
       },
       // §Dashboard-v2-relocate：新增 dashboardPanelProps；visible=false 测空态文案
       dashboardPanelProps: {

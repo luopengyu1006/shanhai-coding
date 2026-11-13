@@ -285,6 +285,8 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
     try {
       const slr = new SkillsLoaderRuntime({
         searchDirs: skillSearchDirs,
+        // §19 M4-09 修复：激活 / 禁用状态全局持久化到 <dataDir>/skills.json
+        dataDir: opts.dataDir,
       });
       const loaded = await slr.scan();
       const diagnostics = slr.diagnostics();

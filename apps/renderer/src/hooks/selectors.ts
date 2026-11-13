@@ -127,6 +127,8 @@ export function selectSkills(p: AppProps, skillsStore: SkillsState | null = null
       onChangeOriginFilter: p.onChangeSkillsOriginFilter,
       onActivate: p.onActivateSkill,
       onDeactivate: p.onDeactivateSkill,
+      onDisable: p.onDisableSkill,
+      onEnable: p.onEnableSkill,
     },
   };
 }

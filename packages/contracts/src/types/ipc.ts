@@ -194,6 +194,9 @@ export type IpcChannel =
   | 'shanhai.skills.activate'
   | 'shanhai.skills.deactivate'
   | 'shanhai.skills.reload'
+  // §19 M4-09 修复：禁用 / 解除禁用
+  | 'shanhai.skills.disable'
+  | 'shanhai.skills.enable'
   // §19 M4-11 / ADR-0054 — Slash 命令路由：invoke 内置 / 技能斜杠命令
   | 'shanhai.slash.invoke'
   // §19 M3-01 / ADR-0056 — Channel 状态查询：embedding / vector / semantic 实际启用 + 降级原因
@@ -1017,6 +1020,9 @@ export const IPC_WHITELIST: readonly IpcChannel[] = [
   'shanhai.skills.activate',
   'shanhai.skills.deactivate',
   'shanhai.skills.reload',
+  // §19 M4-09 修复：禁用 / 解除禁用
+  'shanhai.skills.disable',
+  'shanhai.skills.enable',
   // §19 M4-11 / ADR-0054
   'shanhai.slash.invoke',
   // §19 M3-01 / ADR-0056
@@ -1226,6 +1232,11 @@ export interface SkillCatalogView {
   resourceCount?: number;
   triggers: readonly string[];
   activated: boolean;
+  /**
+   * 用户显式禁用（§19 M4-09 修复）。
+   *   禁用优先级高于激活：禁用后模型完全不可见 / 不可 load / 斜杠命令不可用。
+   */
+  disabled: boolean;
   source: string;
 }
 
@@ -1271,6 +1282,24 @@ export interface SkillsDeactivateParams {
 
 export interface SkillsDeactivateResult {
   deactivated: boolean;
+}
+
+/** §19 M4-09 修复：用户显式禁用 skill（优先级高于激活） */
+export interface SkillsDisableParams {
+  name: string;
+}
+
+export interface SkillsDisableResult {
+  disabled: boolean;
+}
+
+/** §19 M4-09 修复：解除禁用（恢复为「未激活」） */
+export interface SkillsEnableParams {
+  name: string;
+}
+
+export interface SkillsEnableResult {
+  enabled: boolean;
 }
 
 // §DeepSeek Harness 语义：手动重新扫描技能目录（新增 / 修改后免重启）

@@ -47,7 +47,7 @@ function getSkillService(ctx: {
 function renderSkillList(list: readonly SkillCatalogEntry[]): string {
   const visible = list.filter((s) => s.disableModelInvocation !== true);
   if (visible.length === 0) {
-    return '当前没有模型可调用的 skill。可把 SKILL.md 放到 ~/.dsh/skills/ 或 <workspace>/.dsh/skills/ 后重载。';
+    return '当前没有模型可调用的 skill。可把 SKILL.md 放到 ~/.dsh/skills/ 或 <workspace>/.dsh/skills/ 后重载，并在「设置 → 技能」中激活。';
   }
   const lines = [`可用 skills（${visible.length}）：`];
   for (const s of [...visible].sort((a, b) => a.name.localeCompare(b.name))) {
@@ -180,17 +180,18 @@ export const skillTool: Tool<SkillToolInput, SkillToolOutput> = {
         .list()
         .map((s) => s.name)
         .join(', ');
+      // §19 M4-09 修复：未激活 / 已禁用的 skill 不再能被模型加载
       return err(
         withToolError(
-          new ToolExecutionError({ message: `skill not found: ${name}` }),
+          new ToolExecutionError({ message: `skill not available: ${name}` }),
           mkToolError({
             toolErrorCode: 'resource_not_found',
-            message: `skill not found: ${name}`,
+            message: `skill "${name}" is not available (not activated or disabled)`,
             retryable: false,
             nextAction:
               available.length > 0
-                ? `Call skill with action="list" to see available skills (${available})`
-                : 'Call skill with action="list" to see available skills',
+                ? `Call skill with action="list" to see available skills (${available}); ask the user to activate "${name}" in Settings > Skills if it is missing`
+                : `Ask the user to activate "${name}" in Settings > Skills`,
             details: { name },
           }),
         ),

@@ -164,6 +164,7 @@ function makeEvents() {
           description: 'auto commit',
           triggers: ['/c'] as readonly string[],
           activated: true,
+          disabled: false,
           source: 'builtin://commit',
         },
       ] as readonly SkillCatalogView[],
