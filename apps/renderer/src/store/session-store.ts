@@ -36,6 +36,7 @@ import type {
   TodoListItem,
   ToolCallId,
   UserQuestion,
+  ViewEnvelope,
 } from '@shanhai/contracts';
 import { splitThinkTags } from '../lib/think-tags.ts';
 
@@ -129,6 +130,8 @@ export interface RunToolCall {
   resultPreview?: string;
   /** 整段 result（用于"输出"折叠块） */
   resultFull?: string;
+  /** ADR-0088：结构化视图（存在时优先渲染） */
+  view?: ViewEnvelope;
   isError: boolean;
   startedAt: IsoTimestamp;
   durationMs?: number;
@@ -846,6 +849,17 @@ function reduceEvent(state: SessionState, sessionId: SessionId, ev: AgentEvent):
                   resultFull: ev.result.text,
                 };
               }
+              if (ev.result.kind === 'view') {
+                return {
+                  ...t,
+                  status: (ev.isError ? 'failed' : 'succeeded') as RunToolCall['status'],
+                  isError: ev.isError,
+                  durationMs: ev.durationMs,
+                  resultPreview: ev.result.text.slice(-500),
+                  resultFull: ev.result.text,
+                  view: ev.result.envelope,
+                };
+              }
               const extText = `[externalized] ${ev.result.preview}`;
               return {
                 ...t,
@@ -872,10 +886,16 @@ function reduceEvent(state: SessionState, sessionId: SessionId, ev: AgentEvent):
                       resultPreview: ev.result.text.slice(-500),
                       resultFull: ev.result.text,
                     }
-                  : {
-                      resultPreview: ev.result.preview,
-                      resultFull: `[externalized] ${ev.result.preview}`,
-                    }),
+                  : ev.result.kind === 'view'
+                    ? {
+                        resultPreview: ev.result.text.slice(-500),
+                        resultFull: ev.result.text,
+                        view: ev.result.envelope,
+                      }
+                    : {
+                        resultPreview: ev.result.preview,
+                        resultFull: `[externalized] ${ev.result.preview}`,
+                      }),
               },
             ];
         return {

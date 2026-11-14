@@ -12,6 +12,7 @@ import type {
   ToolOutputMeta,
   ToolResultContent,
   ToolServices,
+  ViewEnvelope,
 } from '@shanhai/contracts';
 import { asArtifactId } from '@shanhai/contracts';
 
@@ -489,6 +490,11 @@ export interface ArtifactFindOutput {
   matched: number;
   cold: number;
   artifacts: ArtifactListRow[];
+  /**
+   * ADR-0088：给 UI 的结构化视图。
+   *   pipeline 会把它剥离到 PipelineOutput.view，模型只看到上面的文本字段。
+   */
+  __view?: ViewEnvelope;
   meta: ToolOutputMeta;
 }
 

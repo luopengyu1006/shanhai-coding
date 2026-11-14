@@ -30,6 +30,10 @@ import type {
   MissionPickDocResult,
   RemoteSettingsSaveParams,
   RemoteSettingsSaveResult,
+  ResourceActionParams,
+  ResourceActionResult,
+  ResourceStatParams,
+  ResourceStatResult,
   RunId,
   SessionId,
   WorkspaceLaunchParams,
@@ -85,6 +89,13 @@ import { resolveLaunchRoot, spawnWorkspaceTerminal } from '../workspace/launch-w
 import { WorkspaceService } from '../workspace/workspace-service.ts';
 import * as ipcWrap from './ipc-wrap.ts';
 import {
+  type ProtocolLike,
+  pickBaseRoot,
+  registerResourceProtocol,
+  resolveResourcePath,
+  statResource,
+} from './resource-protocol.ts';
+import {
   CONTENT_SECURITY_POLICY,
   DEFAULT_ALLOWED_EXTERNAL_DOMAINS,
   isAllowedExternalUrl,
@@ -132,6 +143,7 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
     session,
     shell,
     dialog,
+    protocol,
   } = await import('electron');
 
   // §11.7：单实例锁
@@ -207,7 +219,9 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
     ? "default-src 'self' ipc: http://ipc.localhost; " +
       "script-src 'self' 'unsafe-inline' 'unsafe-eval'; " +
       "style-src 'self' 'unsafe-inline'; " +
-      "img-src 'self' data: blob:; " +
+      "img-src 'self' data: blob: shanhai-resource:; " +
+      "media-src 'self' data: blob: shanhai-resource:; " +
+      "frame-src 'self' shanhai-resource:; " +
       "connect-src 'self' ipc: http://ipc.localhost ws://127.0.0.1:5173 http://127.0.0.1:5173 ws://localhost:5173 http://localhost:5173"
     : CONTENT_SECURITY_POLICY;
   webRequest.onHeadersReceived((details, cb) => {
@@ -269,6 +283,14 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
   });
   const activeWorkspaceRoot = workspaces.getActiveRoot() ?? process.cwd();
   console.warn(`[shanhai] workspace = ${activeWorkspaceRoot}`);
+
+  // ADR-0088：本地资源协议。渲染进程只能拿到 shanhai-resource:// URL，
+  //   真正的 fs 读取与越界校验都留在主进程。
+  const resourceRoots = (): readonly string[] => {
+    const roots = workspaces.list().projects.map((p) => p.root);
+    return roots.length > 0 ? roots : [process.cwd()];
+  };
+  registerResourceProtocol(protocol as unknown as ProtocolLike, resourceRoots);
 
   // §19 M4-09 / ADR-0052 + DeepSeek Harness 兼容：
   //   搜索目录（低 → 高优先级）：builtin → ~/.agents/skills → ~/.dsh/skills →
@@ -1220,6 +1242,53 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
         return { opened: true };
       },
     ),
+  );
+
+  // ─── 资源卡片（ADR-0088）：stat / 系统打开 / 在文件夹中显示 ──────────────
+  //   path 可为绝对路径或相对 workspaceRoot 的路径；主进程 realpath + 根目录
+  //   包含判定后才放行，避免模型/渲染进程拿到任意本地文件。
+  const resolveForAction = (params: ResourceActionParams | undefined): { file: string } => {
+    if (!params || typeof params.path !== 'string' || params.path.trim().length === 0) {
+      throw new Error('resource: path required');
+    }
+    const roots = resourceRoots();
+    const base = pickBaseRoot(params.workspaceRoot, roots);
+    const resolved = resolveResourcePath(params.path, roots, base);
+    if (!resolved.ok) {
+      throw new Error(`resource: ${resolved.reason} (${params.path})`);
+    }
+    return { file: resolved.file };
+  };
+  ipcMain.handle(
+    'shanhai.resource.stat',
+    wrapHandler<ResourceStatParams, ResourceStatResult>('shanhai.resource.stat', (params) => {
+      if (!params || typeof params.path !== 'string') {
+        throw new Error('resource.stat: path required');
+      }
+      const roots = resourceRoots();
+      const base = pickBaseRoot(params.workspaceRoot, roots);
+      return statResource(params.path, roots, base);
+    }),
+  );
+  ipcMain.handle(
+    'shanhai.resource.open',
+    wrapHandler<ResourceActionParams, ResourceActionResult>(
+      'shanhai.resource.open',
+      async (params) => {
+        const { file } = resolveForAction(params);
+        const message = await shell.openPath(file);
+        if (message !== '') throw new Error(`打开文件失败：${message}`);
+        return { opened: true };
+      },
+    ),
+  );
+  ipcMain.handle(
+    'shanhai.resource.reveal',
+    wrapHandler<ResourceActionParams, ResourceActionResult>('shanhai.resource.reveal', (params) => {
+      const { file } = resolveForAction(params);
+      shell.showItemInFolder(file);
+      return { opened: true };
+    }),
   );
 
   // ─── 任务书（Mission）：规格驱动开发 ─────────────────────────────────────

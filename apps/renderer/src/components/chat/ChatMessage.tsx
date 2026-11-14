@@ -18,10 +18,11 @@
 //     这样无论 provider 走 reasoning 通道还是 inline 块，用户都只看正文。
 // ============================================================================
 
-import type { RunStatus } from '@shanhai/contracts';
+import type { RunStatus, ViewEnvelope } from '@shanhai/contracts';
 import { type ReactNode, useEffect, useMemo, useState } from 'react';
 import { Markdown } from '../../lib/markdown.tsx';
 import { splitThinkTags } from '../../lib/think-tags.ts';
+import { ViewErrorBoundary, ViewRenderer } from '../views/ViewRenderer.tsx';
 
 // ─── UserChoiceBubble — ask_user 提问 + 用户选项的不可交互回显 ──────────────
 //
@@ -315,6 +316,8 @@ export interface RunToolCallLite {
   isError: boolean;
   resultPreview?: string;
   resultFull?: string;
+  /** ADR-0088：工具结果的结构化视图（有则优先于纯文本渲染） */
+  view?: ViewEnvelope;
   durationMs?: number;
   startedAt: string;
 }
@@ -347,6 +350,8 @@ export interface RunBubbleProps {
   errorMessage?: string;
   startedAt: string;
   finishedAt?: string;
+  /** 当前会话工作区根：资源卡片的相对路径基准 */
+  workspaceRoot?: string;
 }
 
 const STATUS_GLYPH: Record<RunBubbleProps['status'], string> = {
@@ -397,6 +402,7 @@ const FAILURE_STATUSES: ReadonlySet<RunBubbleProps['status']> = new Set([
 
 export function RunBubble(props: RunBubbleProps): ReactNode {
   const { status, streaming, text, reasoning, toolCalls, errorMessage, startedAt } = props;
+  const workspaceRoot = props.workspaceRoot;
   // 防御式兜底：HMR / 旧调用方可能还没有 turns 字段
   const turns = props.turns ?? [];
   const startedTime = formatTime(startedAt);
@@ -463,7 +469,7 @@ export function RunBubble(props: RunBubbleProps): ReactNode {
   const answerNode = useMemo(
     () => (
       <div className="text">
-        <Markdown source={displayText} />
+        <Markdown source={displayText} {...(workspaceRoot ? { workspaceRoot } : {})} />
         {streaming ? (
           <span className="streaming-dots" role="status" aria-label="正在输出">
             <span />
@@ -473,7 +479,7 @@ export function RunBubble(props: RunBubbleProps): ReactNode {
         ) : null}
       </div>
     ),
-    [displayText, streaming],
+    [displayText, streaming, workspaceRoot],
   );
 
   return (
@@ -538,6 +544,7 @@ export function RunBubble(props: RunBubbleProps): ReactNode {
               toolCalls={toolCalls}
               thinkingLength={thinkingLength}
               defaultOpen={isFailure}
+              {...(workspaceRoot ? { workspaceRoot } : {})}
             />
           ) : null}
 
@@ -638,6 +645,7 @@ function RunProcessFold(props: {
   toolCalls: RunToolCallLite[];
   thinkingLength: number;
   defaultOpen: boolean;
+  workspaceRoot?: string;
 }): ReactNode {
   const { turns, toolCalls, thinkingLength } = props;
   const [open, setOpen] = useState<boolean>(props.defaultOpen);
@@ -713,6 +721,7 @@ function RunProcessFold(props: {
                         onToggle={() =>
                           setExpandedTool(expandedTool === tool.toolCallId ? null : tool.toolCallId)
                         }
+                        {...(props.workspaceRoot ? { workspaceRoot: props.workspaceRoot } : {})}
                       />
                     ))}
                   </ol>
@@ -731,8 +740,11 @@ function RunToolRow(props: {
   tool: RunToolCallLite;
   expanded: boolean;
   onToggle(): void;
+  workspaceRoot?: string;
 }): ReactNode {
   const { tool, expanded } = props;
+  const hasOutput =
+    tool.view !== undefined || tool.resultPreview !== undefined || tool.resultFull !== undefined;
   return (
     <li
       className="zh-run-tools-item"
@@ -759,15 +771,29 @@ function RunToolRow(props: {
           <span className="zh-run-tools-duration">{formatDuration(tool.durationMs)}</span>
         ) : null}
       </button>
-      {expanded && (tool.resultPreview || tool.resultFull) ? (
+      {expanded && hasOutput ? (
         <div className="zh-run-tools-preview">
           <div className="zh-run-tools-preview-head">
-            <span className="zh-run-tools-preview-tag">OUTPUT</span>
+            <span className="zh-run-tools-preview-tag">
+              {tool.view !== undefined ? 'VIEW' : 'OUTPUT'}
+            </span>
             <span className="zh-run-tools-preview-meta">
               {(tool.resultFull ?? '').length} chars
             </span>
           </div>
-          <pre className="zh-run-tools-preview-body">{tool.resultFull ?? tool.resultPreview}</pre>
+          {tool.view !== undefined ? (
+            <ViewErrorBoundary
+              {...(tool.resultFull !== undefined ? { fallbackText: tool.resultFull } : {})}
+            >
+              <ViewRenderer
+                envelope={tool.view}
+                {...(tool.resultFull !== undefined ? { fallbackText: tool.resultFull } : {})}
+                {...(props.workspaceRoot ? { workspaceRoot: props.workspaceRoot } : {})}
+              />
+            </ViewErrorBoundary>
+          ) : (
+            <pre className="zh-run-tools-preview-body">{tool.resultFull ?? tool.resultPreview}</pre>
+          )}
         </div>
       ) : null}
     </li>

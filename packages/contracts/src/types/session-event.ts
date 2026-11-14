@@ -23,6 +23,7 @@ import type {
 } from './permission.ts';
 import type { RunStatus, RunTrigger, RunUsage } from './run.ts';
 import type { TodoListItem, TodoProgress } from './tool.ts';
+import type { ViewEnvelope } from './view.ts';
 
 export type InterruptReason = 'user_cancel' | 'app_quit' | 'crash' | 'timeout' | 'guard';
 
@@ -89,7 +90,8 @@ export type SessionEvent =
             summary: string;
             preview: string;
             totalBytes: number;
-          };
+          }
+        | { kind: 'view'; text: string; envelope: ViewEnvelope };
       isError: boolean;
       durationMs: number;
       at: IsoTimestamp;

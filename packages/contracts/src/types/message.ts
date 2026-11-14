@@ -1,3 +1,4 @@
+import type { ResourceRef } from '../utils/resource.ts';
 import type { AttachmentKind, AttachmentStatus } from './attachment.ts';
 import type {
   ArtifactId,
@@ -10,6 +11,7 @@ import type {
 } from './ids.ts';
 import type { CompactionLevel, MemoryLayer } from './memory.ts';
 import type { ModelRole } from './model.ts';
+import type { ViewEnvelope } from './view.ts';
 
 export type Role = 'system' | 'user' | 'assistant' | 'tool';
 
@@ -44,6 +46,16 @@ export type ContentPart =
       sections?: number;
       media?: number;
     }
+  | {
+      type: 'resource_ref';
+      /**
+       * 用户可见文件 / 媒体的结构化引用。
+       *   - 视觉信息由正文里的 resource 围栏块表达；本 part 只做「稳定标识」，
+       *     便于压缩 / 导出 / 未来插件直接消费；
+       *   - 不进 prompt（prompt-builder 序列化为空串）。
+       */
+      ref: ResourceRef;
+    }
   | { type: 'tool_use'; id: ToolCallId; name: string; input: unknown }
   | {
       type: 'tool_result';
@@ -61,6 +73,13 @@ export type ToolResultContent =
       summary: string;
       preview: string;
       totalBytes: Bytes;
+    }
+  | {
+      kind: 'view';
+      /** 给模型看的文本（受控、可截断）；与 inline 的语义一致。 */
+      text: string;
+      /** 给人看的结构化视图；不进 prompt。 */
+      envelope: ViewEnvelope;
     };
 
 export interface MessageMeta {

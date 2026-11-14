@@ -28,7 +28,10 @@
  *   单次解析，无 AST 复用；典型 LLM 输出（< 50KB）渲染 < 5ms。流式场景下
  *   由于 React 自带 diff，加上 memo 包裹，重复输入不会触发额外渲染。
  */
+import { parseResourceBlock, type ResourceRef } from '@shanhai/contracts';
 import { Fragment, type ReactNode, useMemo } from 'react';
+import { ResourceCard } from '../components/resource/ResourceCard.tsx';
+import { CodeBlock } from '../components/views/CodeBlock.tsx';
 
 // ─── 公共组件 ─────────────────────────────────────────────────────
 
@@ -36,20 +39,27 @@ export interface MarkdownProps {
   source: string;
   /** 包裹元素（默认 <div>） */
   as?: keyof Pick<JSX.IntrinsicElements, 'div' | 'span' | 'article'>;
+  /** 资源卡片的相对路径基准（当前会话工作区根） */
+  workspaceRoot?: string;
 }
 
-export function Markdown({ source, as: As = 'div' }: MarkdownProps): ReactNode {
+interface RenderCtx {
+  workspaceRoot?: string;
+}
+
+export function Markdown({ source, as: As = 'div', workspaceRoot }: MarkdownProps): ReactNode {
   const blocks = useMemo(() => parseBlocks(source), [source]);
+  const ctx: RenderCtx = workspaceRoot !== undefined ? { workspaceRoot } : {};
   return (
     <As className="zh-md" data-zh-md="">
-      {blocks.map((block, i) => renderBlock(block, i))}
+      {blocks.map((block, i) => renderBlock(block, i, ctx))}
     </As>
   );
 }
 
 // ─── Block 模型 ─────────────────────────────────────────────────
 
-type Inline = Text | Em | Strong | Strike | Code | Link | AutoLink | Br;
+type Inline = Text | Em | Strong | Strike | Code | Link | AutoLink | Image | Br;
 
 interface Text {
   kind: 'text';
@@ -80,6 +90,11 @@ interface AutoLink {
   kind: 'autolink';
   href: string;
 }
+interface Image {
+  kind: 'image';
+  src: string;
+  alt: string;
+}
 interface Br {
   kind: 'br';
 }
@@ -88,6 +103,8 @@ type Block =
   | { kind: 'heading'; level: 1 | 2 | 3 | 4 | 5 | 6; inlines: Inline[] }
   | { kind: 'paragraph'; inlines: Inline[] }
   | { kind: 'code'; lang: string; raw: string }
+  | { kind: 'image'; src: string; alt: string }
+  | { kind: 'resource'; resource: ResourceRef }
   | { kind: 'list'; ordered: boolean; items: Inline[][] }
   | { kind: 'blockquote'; children: Block[] }
   | { kind: 'thematic' }
@@ -119,7 +136,27 @@ export function parseBlocks(input: string): Block[] {
       }
       // 吃掉闭合围栏（如果有）
       if (i < lines.length) i += 1;
+      if (lang === 'resource') {
+        const resource = parseResourceBlock(buf.join('\n'));
+        // 解析失败 → 按普通代码块渲染（永不空白）
+        if (resource !== null) {
+          blocks.push({ kind: 'resource', resource });
+          continue;
+        }
+      }
       blocks.push({ kind: 'code', lang, raw: buf.join('\n') });
+      continue;
+    }
+
+    // 独占一行的图片：![alt](src)
+    const imageLine = /^!\[([^\]]*)\]\((.+)\)\s*$/.exec(line.trim());
+    if (imageLine) {
+      blocks.push({
+        kind: 'image',
+        alt: imageLine[1] ?? '',
+        src: (imageLine[2] ?? '').trim(),
+      });
+      i += 1;
       continue;
     }
 
@@ -198,6 +235,7 @@ export function parseBlocks(input: string): Block[] {
         /^\s*(?:[-*+]|\d+\.)\s+/.test(next) ||
         /^\s*>\s?/.test(next) ||
         /^(?:---|\*\*\*|___)\s*$/.test(next) ||
+        /^!\[[^\]]*\]\(.+\)\s*$/.test(next.trim()) ||
         /^(?: {4}|\t)/.test(next)
       ) {
         break;
@@ -309,6 +347,27 @@ export function parseInlines(input: string): Inline[] {
         out.push({ kind: 'code', raw: input.slice(i + 1, end) });
         i = end + 1;
         continue;
+      }
+    }
+
+    // 图片：![alt](src) —— 本地路径交给 ResourceCard，http(s) 只做外链
+    if (ch === '!' && input[i + 1] === '[') {
+      const closeText = input.indexOf(']', i + 2);
+      if (closeText > i) {
+        const afterText = input[closeText + 1];
+        if (afterText === '(') {
+          const closeUrl = input.indexOf(')', closeText + 2);
+          if (closeUrl > closeText) {
+            const alt = input.slice(i + 2, closeText);
+            const src = input.slice(closeText + 2, closeUrl).trim();
+            if (src.length > 0 && !/^(javascript|vbscript):/i.test(src)) {
+              flushBuf();
+              out.push({ kind: 'image', src, alt });
+              i = closeUrl + 1;
+              continue;
+            }
+          }
+        }
       }
     }
 
@@ -434,38 +493,48 @@ function matchWrap(src: string, from: number): WrapMatch | null {
 
 // ─── 渲染 ─────────────────────────────────────────────────────
 
-function renderBlock(block: Block, key: number): ReactNode {
+function renderBlock(block: Block, key: number, ctx: RenderCtx): ReactNode {
   switch (block.kind) {
     case 'heading': {
       const level = `h${block.level}` as 'h1' | 'h2' | 'h3' | 'h4' | 'h5' | 'h6';
       const Tag = level;
       return (
         <Tag key={key} className={`zh-md-h zh-md-h${block.level}`}>
-          {renderInlines(block.inlines)}
+          {renderInlines(block.inlines, ctx)}
         </Tag>
       );
     }
     case 'paragraph':
       return (
         <p key={key} className="zh-md-p">
-          {renderInlines(block.inlines)}
+          {renderInlines(block.inlines, ctx)}
         </p>
       );
-    case 'code': {
-      const className = block.lang ? `zh-md-pre language-${block.lang}` : 'zh-md-pre';
+    case 'code':
       return (
-        <pre key={key} className={className}>
-          <code className={block.lang ? `language-${block.lang}` : undefined}>{block.raw}</code>
-        </pre>
+        <CodeBlock
+          key={key}
+          code={block.raw}
+          {...(block.lang.length > 0 ? { language: block.lang } : {})}
+        />
       );
-    }
+    case 'image':
+      return <MarkdownImage key={key} src={block.src} alt={block.alt} ctx={ctx} />;
+    case 'resource':
+      return (
+        <ResourceCard
+          key={key}
+          resource={block.resource}
+          {...(ctx.workspaceRoot !== undefined ? { workspaceRoot: ctx.workspaceRoot } : {})}
+        />
+      );
     case 'list': {
       const Tag = block.ordered ? 'ol' : 'ul';
       return (
         <Tag key={key} className={block.ordered ? 'zh-md-ol' : 'zh-md-ul'}>
           {block.items.map((item, i) => (
             <li key={i} className="zh-md-li">
-              {renderInlines(item)}
+              {renderInlines(item, ctx)}
             </li>
           ))}
         </Tag>
@@ -474,7 +543,7 @@ function renderBlock(block: Block, key: number): ReactNode {
     case 'blockquote':
       return (
         <blockquote key={key} className="zh-md-quote">
-          {block.children.map((b, i) => renderBlock(b, i))}
+          {block.children.map((b, i) => renderBlock(b, i, ctx))}
         </blockquote>
       );
     case 'thematic':
@@ -486,7 +555,7 @@ function renderBlock(block: Block, key: number): ReactNode {
             <thead>
               <tr>
                 {block.head.map((c, i) => (
-                  <th key={i}>{renderInlines(c)}</th>
+                  <th key={i}>{renderInlines(c, ctx)}</th>
                 ))}
               </tr>
             </thead>
@@ -494,7 +563,7 @@ function renderBlock(block: Block, key: number): ReactNode {
               {block.rows.map((row, i) => (
                 <tr key={i}>
                   {row.map((c, j) => (
-                    <td key={j}>{renderInlines(c)}</td>
+                    <td key={j}>{renderInlines(c, ctx)}</td>
                   ))}
                 </tr>
               ))}
@@ -505,7 +574,7 @@ function renderBlock(block: Block, key: number): ReactNode {
   }
 }
 
-function renderInlines(nodes: Inline[]): ReactNode {
+function renderInlines(nodes: Inline[], ctx: RenderCtx): ReactNode {
   return nodes.map((n, i) => {
     switch (n.kind) {
       case 'text':
@@ -518,28 +587,30 @@ function renderInlines(nodes: Inline[]): ReactNode {
             {n.raw}
           </code>
         );
+      case 'image':
+        return <MarkdownImage key={i} src={n.src} alt={n.alt} ctx={ctx} inline />;
       case 'em':
         return (
           <em key={i} className="zh-md-em">
-            {renderInlines(n.children)}
+            {renderInlines(n.children, ctx)}
           </em>
         );
       case 'strong':
         return (
           <strong key={i} className="zh-md-strong">
-            {renderInlines(n.children)}
+            {renderInlines(n.children, ctx)}
           </strong>
         );
       case 'strike':
         return (
           <del key={i} className="zh-md-strike">
-            {renderInlines(n.children)}
+            {renderInlines(n.children, ctx)}
           </del>
         );
       case 'link':
         return (
           <a key={i} className="zh-md-link" href={n.href} target="_blank" rel="noreferrer noopener">
-            {renderInlines(n.children)}
+            {renderInlines(n.children, ctx)}
           </a>
         );
       case 'autolink':
@@ -559,6 +630,53 @@ function renderInlines(nodes: Inline[]): ReactNode {
         return <Fragment key={i}>{(n as { raw?: string }).raw ?? ''}</Fragment>;
     }
   });
+}
+
+// ─── 图片：远端 / data 直出，本地路径交给 ResourceCard ─────────────────────
+
+function MarkdownImage({
+  src,
+  alt,
+  ctx,
+  inline,
+}: {
+  src: string;
+  alt: string;
+  ctx: RenderCtx;
+  inline?: boolean;
+}): ReactNode {
+  const label = alt.trim().length > 0 ? alt : src;
+  if (/^https?:/i.test(src)) {
+    // 远端图片不直接加载（CSP 未放行 https 图片；也避免泄漏 referrer），
+    // 退成外链，用户点击后由系统浏览器打开。
+    return (
+      <a
+        className="zh-md-link zh-md-image-link"
+        href={src}
+        target="_blank"
+        rel="noreferrer noopener"
+      >
+        {label}
+      </a>
+    );
+  }
+  if (/^(data:image\/|blob:|shanhai-resource:)/i.test(src)) {
+    return (
+      <img
+        className={inline === true ? 'zh-md-image zh-md-image-inline' : 'zh-md-image'}
+        src={src}
+        alt={alt}
+        loading="lazy"
+      />
+    );
+  }
+  return (
+    <ResourceCard
+      resource={{ kind: 'image', path: src, ...(alt.length > 0 ? { title: alt } : {}) }}
+      {...(ctx.workspaceRoot !== undefined ? { workspaceRoot: ctx.workspaceRoot } : {})}
+      compact
+    />
+  );
 }
 
 // ─── HTML / URL 安全工具 ──────────────────────────────────────

@@ -3,7 +3,14 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' ipc: http://ipc.localhost ws: http://localhost:* http://127.0.0.1:*" />
+    <!--
+      ADR-0088：本地文件预览走 shanhai-resource:// 特权协议，因此 img/media/frame
+      三个指令必须放行该 scheme，否则 ResourceCard 的 <img>/<video>/<iframe> 会被
+      拦截并退化成文件卡（dev 与打包后都生效）。
+      改这里时请同步 packages/desktop/src/main/window-security.ts 的
+      CONTENT_SECURITY_POLICY，避免两套 CSP 再次漂移。
+    -->
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: shanhai-resource:; media-src 'self' data: blob: shanhai-resource:; frame-src 'self' shanhai-resource:; connect-src 'self' ipc: http://ipc.localhost ws: http://localhost:* http://127.0.0.1:*" />
     <title>山海烛龙 · shanhai-coding</title>
   </head>
   <body>

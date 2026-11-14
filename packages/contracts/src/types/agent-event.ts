@@ -17,6 +17,7 @@ import type { PermissionDecision, PermissionDetail, UserQuestion } from './permi
 import type { RunStatus, RunUsage } from './run.ts';
 import type { RecoveryPoint } from './session.ts';
 import type { TodoListItem, TodoProgress, ToolProgressEventPayload } from './tool.ts';
+import type { ViewEnvelope } from './view.ts';
 
 export type AgentEvent =
   | { kind: 'run.started'; runId: RunId; at: IsoTimestamp }
@@ -50,7 +51,8 @@ export type AgentEvent =
             summary: string;
             preview: string;
             totalBytes: number;
-          };
+          }
+        | { kind: 'view'; text: string; envelope: ViewEnvelope };
       isError: boolean;
       durationMs: number;
       at?: IsoTimestamp;

@@ -341,6 +341,7 @@ function projectRuns(
         isError: t.isError,
         ...(t.resultPreview !== undefined ? { resultPreview: t.resultPreview } : {}),
         ...(t.resultFull !== undefined ? { resultFull: t.resultFull } : {}),
+        ...(t.view !== undefined ? { view: t.view } : {}),
         ...(t.durationMs !== undefined ? { durationMs: t.durationMs } : {}),
         startedAt: t.startedAt,
       })),

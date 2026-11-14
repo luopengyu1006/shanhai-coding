@@ -220,11 +220,11 @@ describe('Cache Prefix Baseline', () => {
     //    字节数 454 → 671，system.core 与整条 cachePrefixHash 的 hash 随之变化。
     expect(profile).toMatchInlineSnapshot(`
       {
-        "cachePrefixHash": "5d430e3e007e81ffc70d47fe8effb56417599d03026e934c768456d428e2a6b0",
+        "cachePrefixHash": "b2aad54893cff9a808de25b97963c8e6ebf0ec4ba8204f6bd703efb0acb92982",
         "prefixSections": [
           {
-            "bytes": 678,
-            "hash": "f90169d046c7bdcb587cc50e5802314653836195c19c649c5e4fe822e0601094",
+            "bytes": 872,
+            "hash": "87615355911f911049be4c44e8ad388e2d9e8fbce93c3ffb7991c8e9c80b744a",
             "name": "system.core",
           },
           {
@@ -248,7 +248,7 @@ describe('Cache Prefix Baseline', () => {
             "name": "tools[]",
           },
         ],
-        "totalTokens": 641,
+        "totalTokens": 695,
       }
     `);
   });

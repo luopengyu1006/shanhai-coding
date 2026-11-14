@@ -25,7 +25,11 @@ export const SECURITY_PRESET_WEB_PREFERENCES: WebPreferences = {
 };
 
 export const CONTENT_SECURITY_POLICY =
-  "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' ipc: http://ipc.localhost";
+  "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; " +
+  "img-src 'self' data: blob: shanhai-resource:; " +
+  "media-src 'self' data: blob: shanhai-resource:; " +
+  "frame-src 'self' shanhai-resource:; " +
+  "connect-src 'self' ipc: http://ipc.localhost";
 
 export const DEFAULT_ALLOWED_EXTERNAL_DOMAINS = [
   'https://docs.npmjs.com',

@@ -94,6 +94,18 @@ declare module 'electron' {
   };
   export const shell: {
     openExternal(url: string): Promise<void>;
+    openPath(path: string): Promise<string>;
+    showItemInFolder(path: string): void;
+  };
+  export const protocol: {
+    handle(
+      scheme: string,
+      handler: (request: {
+        url: string;
+        method: string;
+        headers: { get(name: string): string | null };
+      }) => Promise<Response>,
+    ): void;
   };
 }
 

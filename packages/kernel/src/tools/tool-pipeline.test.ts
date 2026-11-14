@@ -104,6 +104,60 @@ describe('ToolPipeline', () => {
     expect(r.record.isError).toBe(false);
   });
 
+  it('strips __view from model value and exposes it as PipelineOutput.view', async () => {
+    const p = new ToolPipeline({
+      authorize: {
+        async authorize() {
+          return { allowed: true };
+        },
+      },
+      snapshot: makeNoopSnapshot(),
+    });
+    const ac = new AbortController();
+    const r = await p.run({
+      tool: buildTool('demo', 'read', async () => ({
+        ok: true as const,
+        value: {
+          answer: 42,
+          __view: {
+            kind: 'keyvalue',
+            items: [{ label: 'answer', value: '42' }],
+          },
+        },
+      })),
+      args: {},
+      ctx: ctx(ac.signal),
+    });
+    expect(r.status).toBe('ok');
+    expect(r.value).toEqual({ answer: 42 });
+    expect(r.view?.view.kind).toBe('keyvalue');
+  });
+
+  it('write_file gets an implicit file view resolved against workspaceRoot', async () => {
+    const p = new ToolPipeline({
+      authorize: {
+        async authorize() {
+          return { allowed: true };
+        },
+      },
+      snapshot: makeNoopSnapshot(),
+    });
+    const ac = new AbortController();
+    const r = await p.run({
+      tool: buildTool('write_file', 'write', async () => ({
+        ok: true as const,
+        value: { bytes: 1, lines: 1, contentHash: 'x', meta: {} },
+      })),
+      args: { path: 'out/chart.png', content: 'x' },
+      ctx: ctx(ac.signal),
+    });
+    expect(r.status).toBe('ok');
+    expect(r.view?.view.kind).toBe('image');
+    if (r.view?.view.kind === 'image') {
+      expect(r.view.view.path.replace(/\\/g, '/')).toContain('home/u/workspace/out/chart.png');
+    }
+  });
+
   it('returns validation failure with E_TOOL_VALIDATION', async () => {
     const p = new ToolPipeline({
       authorize: {

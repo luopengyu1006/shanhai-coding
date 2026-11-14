@@ -38,5 +38,6 @@ export * from './types/tool.ts';
 export * from './types/trace.ts';
 export * from './types/turn-checkpoint.ts';
 export * from './types/vector.ts';
+export * from './types/view.ts';
 export * from './types/workspace.ts';
 export * from './utils/index.ts';

@@ -1,8 +1,11 @@
+import { basename, isAbsolute, resolve } from 'node:path';
 import {
   type AuthorizeRequest,
   asCheckpointId,
   canonicalStringify,
+  inferResourceKind,
   missingRequiredCapabilities,
+  normalizeViewEnvelope,
   type PermissionDecision,
   type PermissionDetail,
   type PermissionPromptLevel,
@@ -13,6 +16,7 @@ import {
   type ToolErrorPayload,
   type ToolExecutionContext,
   unpackRawArgs,
+  type ViewEnvelope,
 } from '@shanhai/contracts';
 import { sha256Hex } from '@shanhai/contracts/utils/sha256';
 
@@ -140,6 +144,13 @@ export interface PipelineOutput {
     humanHint?: string;
   };
   artifactRef?: { artifactId: string; summary: string; preview: string; totalBytes: number };
+  /**
+   * ADR-0088：工具结果的结构化视图（给人看，不进 prompt）。
+   *   - 工具可返回 `{ ..., __view: <ViewSpec | ViewEnvelope> }` 显式声明；
+   *   - 写入类工具在未声明时由 pipeline 隐式补一张文件卡；
+   *   - 校验失败一律丢弃，不阻断工具结果。
+   */
+  view?: ViewEnvelope;
   snapshotId?: string;
   durationMs: number;
   record: ToolCallRecord;
@@ -236,12 +247,22 @@ export class ToolPipeline {
     }
     const value = unwrapped.value;
 
-    const artifactRef = await this.externalizeValue(input, value);
+    // ADR-0088：把工具自带的 `__view` 从模型可见结果里剥离（避免多付 token），
+    //   只作为 PipelineOutput.view 往下游传。
+    const { value: valueForModel, view } = splitDeclaredView(value);
+    const artifactRef = await this.externalizeValue(input, valueForModel);
 
     // S2: 截断外化时把 hint 追加进 value.stdout/stderr 末尾，让 LLM 一定看见
-    const finalValue = this.maybeAppendExternalizationHint(value, artifactRef);
+    const finalValue = this.maybeAppendExternalizationHint(valueForModel, artifactRef);
 
-    return this.successOutput(input, finalValue, artifactRef, snapshotId, start);
+    return this.successOutput(
+      input,
+      finalValue,
+      artifactRef,
+      snapshotId,
+      start,
+      view ?? deriveImplicitFileView(input),
+    );
   }
 
   private async checkPermission(
@@ -458,6 +479,7 @@ export class ToolPipeline {
     artifactRef: PipelineOutput['artifactRef'],
     snapshotId: string | undefined,
     start: number,
+    view?: ViewEnvelope,
   ): PipelineOutput {
     const durationMs = Date.now() - start;
     const record: ToolCallRecord = {
@@ -483,6 +505,7 @@ export class ToolPipeline {
       record,
       durationMs,
       ...(artifactRef ? { artifactRef } : {}),
+      ...(view ? { view } : {}),
       ...(snapshotId ? { snapshotId } : {}),
     };
   }
@@ -635,6 +658,46 @@ function isTruncatedResult(value: unknown): boolean {
   if (!value || typeof value !== 'object') return false;
   const meta = (value as { meta?: { truncated?: unknown } }).meta;
   return meta?.truncated === true;
+}
+
+const VIEW_KEY = '__view';
+
+/**
+ * 剥离工具结果里的 `__view`：
+ *   - 用 `__view` 而不是 `view`，避免和业务数据里同名字段冲突；
+ *   - 值可以是完整 ViewEnvelope 或裸 ViewSpec，统一走 normalizeViewEnvelope；
+ *   - 无论校验成功与否，`__view` 都不进入 LLM 可见文本。
+ */
+function splitDeclaredView(value: unknown): { value: unknown; view?: ViewEnvelope } {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return { value };
+  const record = value as Record<string, unknown>;
+  if (!(VIEW_KEY in record)) return { value };
+  const { [VIEW_KEY]: declared, ...rest } = record;
+  const view = normalizeViewEnvelope(declared);
+  return view ? { value: rest, view } : { value: rest };
+}
+
+/**
+ * 写入类工具的隐式文件卡：模型不必额外输出 resource 块也能看到"生成了什么"。
+ *   只对单文件写入生效；失败 / 多文件补丁不猜。
+ */
+function deriveImplicitFileView(input: PipelineInput): ViewEnvelope | undefined {
+  const name = input.tool.manifest.name;
+  if (name !== 'write_file') return undefined;
+  const args = input.args;
+  if (!args || typeof args !== 'object') return undefined;
+  const rawPath = (args as { path?: unknown }).path;
+  if (typeof rawPath !== 'string' || rawPath.length === 0) return undefined;
+  const abs = isAbsolute(rawPath) ? rawPath : resolve(input.ctx.workspaceRoot, rawPath);
+  return {
+    version: 1,
+    tool: name,
+    view: {
+      kind: inferResourceKind(abs),
+      path: abs,
+      title: basename(abs),
+    },
+  };
 }
 
 // ToolResult 信封解包：{ok:true,value} → value；{ok:false,error} → 失败；

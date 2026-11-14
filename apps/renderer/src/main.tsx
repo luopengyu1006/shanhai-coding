@@ -8,6 +8,7 @@ import type {
   TodoListItem,
   TurnCheckpointView,
   UserQuestion,
+  ViewEnvelope,
 } from '@shanhai/contracts';
 import { Fragment, type ReactNode, useCallback, useEffect, useRef, useState } from 'react';
 import { type ChannelStatus, ChannelStatusBar } from './app/channel-status.tsx';
@@ -244,6 +245,8 @@ export interface AppProps {
         isError: boolean;
         resultPreview?: string;
         resultFull?: string;
+        /** ADR-0088：结构化视图（存在时优先于纯文本） */
+        view?: ViewEnvelope;
         durationMs?: number;
         startedAt: string;
       }>;
@@ -1177,6 +1180,8 @@ function ZhCenterColumn(props: {
   inputEpoch: number;
   /** 砚台左下插槽（工作目录快捷印）；不传则不渲染 */
   quickLaunchSlot?: ReactNode;
+  /** 当前会话工作区根：资源卡片的相对路径基准 */
+  workspaceRoot?: string;
 }): ReactNode {
   return (
     <main className="zh-center">
@@ -1207,6 +1212,7 @@ function ZhCenterColumn(props: {
             messages={props.visibleMessages}
             runs={props.runsBySession}
             activeSessionId={props.activeSessionId}
+            {...(props.workspaceRoot ? { workspaceRoot: props.workspaceRoot } : {})}
           />
         </div>
       )}
@@ -1424,6 +1430,12 @@ export function App(props: AppProps): ReactNode {
     visibleMessages.length === 0 &&
     (props.runsBySession?.[props.activeSessionId ?? '']?.length ?? 0) === 0;
 
+  // 资源卡片的相对路径基准：优先用会话自己的 workspaceRoot，其次当前项目根。
+  const activeWorkspaceRoot =
+    props.sessions.find((s) => s.id === props.activeSessionId)?.workspaceRoot ??
+    props.workspace?.activeRoot ??
+    undefined;
+
   // §19 M5+ / v1.92+ Models-rescue：wrap onSend 记 lastUserText（mid-run 救援 replay 用）
   //   排除救援 replay 自己（信号字符串 '__models_rescue_replay__' 不持久化为 last）——
   //   但实际救援是 setActive 完成后立即调 onSend(lastUserText)，不会传信号串，所以
@@ -1508,6 +1520,7 @@ export function App(props: AppProps): ReactNode {
           onModelsChanged={bumpCatalogVersion}
           inputEpoch={inputEpoch}
           {...(quickLaunchSlot ? { quickLaunchSlot } : {})}
+          {...(activeWorkspaceRoot ? { workspaceRoot: activeWorkspaceRoot } : {})}
           // §19 M5+ / v1.92+ Models-rescue：把 AppPropsBootstrap 的 onModelChanged
           //   透传到 ZhCenterColumn → ModelSwitcher.onChanged → setCurrentModelId。
           //   条件展开（exactOptionalPropertyTypes 不允许显式 undefined 赋值）
@@ -1593,6 +1606,7 @@ function InterleavedConversation(props: {
   messages: AppProps['messages'];
   runs: NonNullable<AppProps['runsBySession']>;
   activeSessionId: string | null;
+  workspaceRoot?: string;
 }): ReactNode {
   if (typeof window !== 'undefined') {
     const sid = props.activeSessionId ?? '';
@@ -1686,6 +1700,7 @@ function InterleavedConversation(props: {
         isError: t.isError,
         ...(t.resultPreview !== undefined ? { resultPreview: t.resultPreview } : {}),
         ...(t.resultFull !== undefined ? { resultFull: t.resultFull } : {}),
+        ...(t.view !== undefined ? { view: t.view } : {}),
         ...(t.durationMs !== undefined ? { durationMs: t.durationMs } : {}),
         startedAt: t.startedAt,
       }));
@@ -1700,6 +1715,7 @@ function InterleavedConversation(props: {
         startedAt: x.r.startedAt,
         ...(x.r.finishedAt !== undefined ? { finishedAt: x.r.finishedAt } : {}),
         ...(x.r.errorMessage !== undefined ? { errorMessage: x.r.errorMessage } : {}),
+        ...(props.workspaceRoot ? { workspaceRoot: props.workspaceRoot } : {}),
       } satisfies {
         runId: string;
         status: NonNullable<AppProps['runsBySession']>[string][number]['status'];
@@ -1711,6 +1727,7 @@ function InterleavedConversation(props: {
         startedAt: string;
         finishedAt?: string;
         errorMessage?: string;
+        workspaceRoot?: string;
       };
       return {
         kind: 'run',

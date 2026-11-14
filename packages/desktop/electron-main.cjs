@@ -158,6 +158,27 @@ function isElectronMain() {
 }
 
 if (isElectronMain()) {
+  // ADR-0088：资源预览协议必须在 app ready 之前登记（Electron 要求）。
+  //   standard + secure + stream：让 <img>/<video>/<iframe> 能直接消费，
+  //   并支持 Range 请求；真正的路径校验在 protocol.handle 里做。
+  try {
+    const { protocol } = require('electron');
+    protocol.registerSchemesAsPrivileged([
+      {
+        scheme: 'shanhai-resource',
+        privileges: {
+          standard: true,
+          secure: true,
+          supportFetchAPI: true,
+          stream: true,
+          corsEnabled: false,
+        },
+      },
+    ]);
+  } catch (e) {
+    process.stdout.write(`[shanhai:resource] registerSchemesAsPrivileged failed: ${e}\n`);
+  }
+
   // [DEV] forward renderer console + load failures to main stdout (debug-only)
   //   Helps diagnose blank window: surface JS errors that would otherwise only
   //   show in DevTools. Safe to leave on — no behavior change in main process.

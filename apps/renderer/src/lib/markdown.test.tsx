@@ -64,4 +64,42 @@ describe('lib/Markdown', () => {
     expect(html).not.toContain('<script>alert(1)</script>');
     expect(html).toContain('&lt;script&gt;');
   });
+
+  it('代码块带语言标签与复制按钮', () => {
+    const html = renderToStaticMarkup(<Markdown source={'```ts\nconst x = 1;\n```'} />);
+    expect(html).toContain('zh-code-block');
+    expect(html).toContain('zh-code-copy');
+    expect(html).toContain('复制');
+  });
+
+  it('resource 围栏块渲染为资源卡片（而不是代码块）', () => {
+    const html = renderToStaticMarkup(
+      <Markdown source={'```resource\nkind: image\npath: out/a.png\ntitle: 趋势图\n```'} />,
+    );
+    expect(html).toContain('zh-resource-card');
+    expect(html).toContain('趋势图');
+    expect(html).not.toContain('zh-code-block');
+  });
+
+  it('resource 块缺 path 时降级为代码块，不空白', () => {
+    const html = renderToStaticMarkup(
+      <Markdown source={'```resource\nkind: image\ntitle: 无路径\n```'} />,
+    );
+    expect(html).toContain('zh-code-block');
+    expect(html).toContain('无路径');
+  });
+
+  it('本地图片路径交给资源卡片，data 图片直接渲染 img', () => {
+    const local = renderToStaticMarkup(<Markdown source={'![图](out/a.png)'} />);
+    expect(local).toContain('zh-resource-card');
+    const data = renderToStaticMarkup(<Markdown source={'![点](data:image/png;base64,AAAA)'} />);
+    expect(data).toContain('<img');
+    expect(data).toContain('data:image/png;base64,AAAA');
+  });
+
+  it('远端图片不直接加载，降级为外链', () => {
+    const html = renderToStaticMarkup(<Markdown source={'![远端](https://example.com/a.png)'} />);
+    expect(html).not.toContain('<img');
+    expect(html).toContain('href="https://example.com/a.png"');
+  });
 });

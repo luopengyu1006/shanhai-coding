@@ -98,6 +98,9 @@ const IPC_WHITELIST = Object.freeze([
   'shanhai.workspace.remove',
   'shanhai.workspace.openTerminal',
   'shanhai.workspace.reveal',
+  'shanhai.resource.stat',
+  'shanhai.resource.open',
+  'shanhai.resource.reveal',
 
   'shanhai.humanInput.listPending',
 
@@ -187,6 +190,8 @@ const IPC_WHITELIST = Object.freeze([
   'shanhai.skills.activate',
   'shanhai.skills.deactivate',
   'shanhai.skills.reload',
+  'shanhai.skills.disable',
+  'shanhai.skills.enable',
 
   // § slash 命令（M4-11 / ADR-0054）
   'shanhai.slash.invoke',

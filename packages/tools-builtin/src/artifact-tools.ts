@@ -266,11 +266,36 @@ export const artifactFindTool: Tool<ArtifactFindInput, ArtifactFindOutput> = {
       hotLimit: limit,
       activeIds: store.activeIds?.(ctx.sessionId) ?? [],
     });
+    const rows = metas.map((m) => toArtifactRow(m));
     return ok({
       table: rendered.table,
       matched: metas.length,
       cold: rendered.cold,
-      artifacts: metas.map((m) => toArtifactRow(m)),
+      artifacts: rows,
+      // ADR-0088：结构化视图（pipeline 剥离后只给 UI；模型仍读上面的紧凑表）
+      __view: {
+        version: 1,
+        tool: 'artifact_find',
+        view: {
+          kind: 'table',
+          columns: [
+            { key: 'alias', label: 'id' },
+            { key: 'path', label: 'path' },
+            { key: 'tokens', label: 'tok', align: 'right' },
+            { key: 'scope', label: 'scope' },
+            { key: 'age', label: 'age' },
+            { key: 'state', label: 'state' },
+          ],
+          rows: rows.map((r) => ({
+            alias: r.alias,
+            path: r.path,
+            tokens: r.tokens,
+            scope: r.scope,
+            age: r.age,
+            state: r.state,
+          })),
+        },
+      },
       meta: emptyMeta(),
     });
   },

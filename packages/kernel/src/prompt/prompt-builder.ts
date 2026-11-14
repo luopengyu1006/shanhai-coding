@@ -17,7 +17,7 @@ import { sha256Hex } from '@shanhai/contracts/utils/sha256';
 import { classifyAndActivate } from './skill-classifier.ts';
 import { renderWorkflowTemplate } from './workflow-templates.ts';
 
-export const SYSTEM_CORE_VERSION = 'shanhai-core@v1.0.2';
+export const SYSTEM_CORE_VERSION = 'shanhai-core@v1.0.3';
 
 // ADR-0085 / P1-3：JSON schema 字符上限（compactToolSchemas 用），不影响 cache prefix 文本。
 const TOOL_SCHEMA_DESC_MAX = 80;
@@ -44,6 +44,13 @@ export const SYSTEM_CORE_TEMPLATE = `# 山海烛龙 · Agent System Prompt
 
 ## 输出与收尾
 - 简洁，不复述用户输入或工具输出；Markdown 仅在需要表格/列表/代码块时使用。
+- 交付文件（图片 / 视频 / 音频 / 网页 / 文档）时不要粘贴文件内容，在正文末尾输出：
+  \`\`\`resource
+  kind: image|video|audio|file|html|pdf
+  path: 相对工作区根的路径（必须是你实际写入或生成的文件）
+  title: 20 字以内
+  \`\`\`
+  渲染器会把它显示成可预览、可打开的文件卡；路径不确定时不要编造。
 - 结束调用 finish_run，summary 包含：改了什么、为什么、验证方式（命令/结果）、遗留风险。
 `;
 
@@ -458,6 +465,10 @@ function serializePart(p: unknown): string {
       return '[audio]';
     case 'artifact_ref':
       return `[artifact_ref ${String(part.artifactId ?? '')}]`;
+    case 'resource_ref':
+      // 资源引用只服务 UI；正文里的 resource 围栏块已经表达了同一信息，
+      // 这里再序列化一次会重复计费，故不进 prompt。
+      return '';
     case 'reasoning':
       return typeof part.text === 'string' ? `[reasoning]\n${part.text}` : '';
     case 'tool_use':

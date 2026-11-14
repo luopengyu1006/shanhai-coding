@@ -1,3 +1,4 @@
+import type { ResourceKind } from '../utils/resource.ts';
 import type { AgentEvent } from './agent-event.ts';
 import type { AttachmentSummary, SessionSendAttachment } from './attachment.ts';
 import type { IsoTimestamp, ProfileId, RunId, SessionId, TaskId } from './ids.ts';
@@ -246,6 +247,10 @@ export type IpcChannel =
   | 'shanhai.workspace.reveal'
   // 会话级目录绑定：每条会话一个项目目录（多项目并行）
   | 'shanhai.session.setWorkspace'
+  // ADR-0088 / 资源卡片：本地文件 stat / 系统打开 / 在文件夹中显示。
+  | 'shanhai.resource.stat'
+  | 'shanhai.resource.open'
+  | 'shanhai.resource.reveal'
   // 一轮输入的回退点：列表 / 预检 / 执行回退（文件 + 提示词）
   //   - list：本会话的回退点时间线
   //   - plan：dry-run 出受影响文件 + 将丢弃的消息数
@@ -1065,6 +1070,10 @@ export const IPC_WHITELIST: readonly IpcChannel[] = [
   // 中栏快捷入口：打开终端 / 资源管理器（主进程直挂，需 shell / child_process）
   'shanhai.workspace.openTerminal',
   'shanhai.workspace.reveal',
+  // 资源卡片（ADR-0088）：主进程直挂，需要 fs / shell
+  'shanhai.resource.stat',
+  'shanhai.resource.open',
+  'shanhai.resource.reveal',
   // 会话级目录绑定
   'shanhai.session.setWorkspace',
   // 一轮输入的回退点（列表 / 预检 / 执行）
@@ -1146,6 +1155,10 @@ export const IPC_ROUTER_SKIPLIST: readonly IpcChannel[] = [
   // 快捷打开终端 / 资源管理器：主进程直挂（不参与 runtime 业务流）
   'shanhai.workspace.openTerminal',
   'shanhai.workspace.reveal',
+  // 资源卡片（ADR-0088）：主进程直挂，需要 fs / shell
+  'shanhai.resource.stat',
+  'shanhai.resource.open',
+  'shanhai.resource.reveal',
   // 任务书（Mission）：复用 @shanhai/cli 的 mission 执行器，desktop 主进程直挂
   'shanhai.mission.plan',
   'shanhai.mission.run',
@@ -1592,6 +1605,44 @@ export interface WorkspaceLaunchParams {
 
 /** 快捷打开（终端 / 资源管理器）统一回包；失败走 envelope.error */
 export interface WorkspaceLaunchResult {
+  opened: boolean;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 资源卡片（ADR-0088 · ResourceRef）
+// ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * shanhai.resource.stat / open / reveal params。
+ *   - path 可以是绝对路径或相对 workspaceRoot 的路径；
+ *   - workspaceRoot 仅作为相对路径的解析基准，主进程会校验它属于已登记项目；
+ *   - 主进程最终用 realpath 做越界 / symlink 校验，不信任渲染进程。
+ */
+export interface ResourceStatParams {
+  path: string;
+  workspaceRoot?: string;
+}
+
+export type ResourceStatReason = 'nonexistent' | 'outside_workspace' | 'not_file' | 'denied';
+
+/** shanhai.resource.stat result（不抛错；exists=false 时带 reason） */
+export interface ResourceStatResult {
+  exists: boolean;
+  /** 解析后的绝对路径；无法解析时回填入参 */
+  path: string;
+  name: string;
+  bytes: number;
+  mime: string;
+  kind: ResourceKind;
+  mtimeMs: number;
+  reason?: ResourceStatReason;
+}
+
+/** shanhai.resource.open / reveal params */
+export type ResourceActionParams = ResourceStatParams;
+
+/** shanhai.resource.open / reveal result */
+export interface ResourceActionResult {
   opened: boolean;
 }
 

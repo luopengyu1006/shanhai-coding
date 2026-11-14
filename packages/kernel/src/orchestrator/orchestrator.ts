@@ -44,6 +44,7 @@ import {
   newMessageId,
   newRunId,
   newToolCallId,
+  parseResourceBlocks,
   parseToolArgsText,
   ShanhaiError,
   stripInlineThinking,
@@ -3687,6 +3688,10 @@ export class Orchestrator {
       //   避免巨型 read_file / grep 结果占满上下文窗口。
       return { text: truncateToolResultText(payload.text), status: 'ok' };
     }
+    if (payload.kind === 'view') {
+      // ADR-0088：view 只影响 UI；模型仍然只读 text（与 inline 同样的截断策略）。
+      return { text: truncateToolResultText(payload.text), status: 'ok' };
+    }
     if (payload.kind === 'externalized') {
       const preview =
         payload.preview.length > 500 ? `${payload.preview.slice(0, 500)}…` : payload.preview;
@@ -3760,6 +3765,16 @@ export class Orchestrator {
     toolCalls: Array<{ id: ToolCallId; name: string; args: unknown }>,
     reasoning = '',
   ): Message {
+    // ADR-0088：把正文里的 resource 围栏块落成结构化 part。
+    //   显示层仍从正文解析（历史回放同一条路径），part 只是稳定标识，
+    //   供压缩 / 导出 / 未来插件消费；prompt 侧序列化为空串，不增加 token。
+    const seen = new Set<string>();
+    const resourceRefs = parseResourceBlocks(text).filter((ref) => {
+      const key = `${ref.kind}:${ref.path}`;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
     return {
       id: newMessageId(),
       role: 'assistant',
@@ -3768,6 +3783,7 @@ export class Orchestrator {
       parts: [
         ...(reasoning ? ([{ type: 'reasoning', text: reasoning }] as const) : []),
         ...(text ? ([{ type: 'text', text }] as const) : []),
+        ...resourceRefs.map((ref) => ({ type: 'resource_ref', ref }) as const),
         ...toolCalls.map(
           (c) => ({ type: 'tool_use', id: c.id, name: c.name, input: c.args }) as const,
         ),
@@ -4330,6 +4346,17 @@ export function collectExplicitCandidates(
 }
 
 function toolCallResultPayload(out: PipelineRunOutput) {
+  if (out.view) {
+    // ADR-0088：view 与 text 并存。
+    //   - text 走原有的「给模型看」路径（externalized 时只给摘要 + preview，避免爆 token）
+    //   - envelope 只给 UI，prompt 侧 serializePart 只读 text
+    const text = out.artifactRef
+      ? `[artifact ${out.artifactRef.artifactId}] ${out.artifactRef.summary}\n${out.artifactRef.preview}`
+      : out.value != null
+        ? JSON.stringify(out.value)
+        : '';
+    return { kind: 'view' as const, text: truncateToolResultText(text), envelope: out.view };
+  }
   return out.artifactRef
     ? {
         kind: 'externalized' as const,
