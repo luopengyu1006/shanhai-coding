@@ -57,10 +57,7 @@ export function boundaryRootsOf(plan: ExecutionPlan, binder: WorkspaceBinder): s
     // cwd / cd / git / workspaceRoot 的路径本身就是目录；
     //   其它路径（文件）取所在目录，避免把「允许这个文件」放大成「允许整个父目录」以外的误差。
     const isDirLike =
-      p.source === 'cwd' ||
-      p.source === 'cd' ||
-      p.source === 'git' ||
-      p.source === 'workspaceRoot';
+      p.source === 'cwd' || p.source === 'cd' || p.source === 'git' || p.source === 'workspaceRoot';
     roots.add(isDirLike ? abs : normalizePath(dirname(abs)));
   }
   // 越界脚本本身必须进入作用域：`python run.py`（cwd 在工作区外）这类

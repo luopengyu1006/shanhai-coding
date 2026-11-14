@@ -51,10 +51,7 @@ import {
   summarizeViolations,
   workspaceBusyMessage,
 } from '@shanhai/kernel';
-import {
-  resolveActiveCatalogEntry,
-  resolveWindowTokensFromCatalog,
-} from '@shanhai/plugins';
+import { resolveActiveCatalogEntry, resolveWindowTokensFromCatalog } from '@shanhai/plugins';
 import { OpenAiCompatibleProvider } from '@shanhai/providers';
 import { loadConfig, mergeEnvOverrides, resolveEffectiveProfile } from './config.ts';
 import { displayPath, loadMissionPlan } from './mission.ts';
@@ -1868,8 +1865,7 @@ async function runAgentWithRuntime(
   req: AgentRunRequest,
   opts: { dataDir: string; timeoutSec: number; catalogDir: string | null },
 ): Promise<AgentRunResult> {
-  const catalogCard =
-    opts.catalogDir !== null ? resolveActiveCatalogEntry(opts.catalogDir) : null;
+  const catalogCard = opts.catalogDir !== null ? resolveActiveCatalogEntry(opts.catalogDir) : null;
   const windowTokens =
     opts.catalogDir !== null ? resolveWindowTokensFromCatalog(opts.catalogDir) : undefined;
   let model: string;

@@ -403,7 +403,8 @@ export class Guard {
    */
   private outsideBoundary(plan: ExecutionPlan, binder: WorkspaceBinder): boolean {
     return plan.paths.some(
-      (p) => !isWorkingDirPath(p) && !binder.contains(p.absolute) && !this.isTrustedDeclaredWrite(p),
+      (p) =>
+        !isWorkingDirPath(p) && !binder.contains(p.absolute) && !this.isTrustedDeclaredWrite(p),
     );
   }
 

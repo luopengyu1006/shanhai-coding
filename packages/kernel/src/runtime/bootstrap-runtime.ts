@@ -79,8 +79,8 @@ import {
   FilePermissionRuleStore,
   Guard,
   HeuristicPermissionClassifier,
-  resolveTrustedSystemRoots,
   type PermissionClassifier,
+  resolveTrustedSystemRoots,
   type SnapshotSelector,
 } from '@shanhai/guard';
 import {
@@ -1462,9 +1462,7 @@ async function buildGuardAndYolo(
     onDecision: (event) => audit.record(event),
     // 规则持久化：<dataDir>/permission-rules.json（session / project / global scope）
     ruleStore: new FilePermissionRuleStore({ dataDir: opts.dataDir }),
-    ...(opts.trustedSystemRoots === true
-      ? { additionalRoots: resolveTrustedSystemRoots() }
-      : {}),
+    ...(opts.trustedSystemRoots === true ? { additionalRoots: resolveTrustedSystemRoots() } : {}),
     ...(opts.onPermissionRulesChanged !== undefined
       ? { onRulesChanged: opts.onPermissionRulesChanged }
       : {}),

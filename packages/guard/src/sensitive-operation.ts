@@ -8,8 +8,8 @@ import type {
   SensitivityKind,
   SensitivitySeverity,
 } from '@shanhai/contracts';
-import { analyzeCommand, tokenize } from './command-analyzer.ts';
 import { isWorkingDirPath } from './boundary-scope.ts';
+import { analyzeCommand, tokenize } from './command-analyzer.ts';
 import { type ExecutionPlan, nearestExistingAncestor, type PlannedPath } from './execution-plan.ts';
 import type { PathGuard } from './path-guard.ts';
 import { isPathInside, normalizePath } from './paths.ts';

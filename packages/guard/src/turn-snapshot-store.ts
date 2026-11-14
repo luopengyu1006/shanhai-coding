@@ -117,7 +117,8 @@ const DEFAULT_MAX_MERGE_BYTES = 2 * 1024 * 1024;
  *   - insufficient permission for adding an object ...
  * 命中即说明 index 没有真正刷新，快照树不可信。
  */
-const ADD_INDEX_ERROR = /unable to index file|failed to insert into database|insufficient permission/i;
+const ADD_INDEX_ERROR =
+  /unable to index file|failed to insert into database|insufficient permission/i;
 
 class Mutex {
   private tail: Promise<void> = Promise.resolve();

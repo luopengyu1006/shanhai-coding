@@ -8,10 +8,7 @@
  *   · run 在跑且距上次刷回退点 ≥ 4s → 刷回退点
  */
 import { describe, expect, it } from 'vitest';
-import {
-  decideRightPaneLive,
-  RIGHT_PANE_CHECKPOINT_INTERVAL_MS,
-} from './right-pane-live.ts';
+import { decideRightPaneLive, RIGHT_PANE_CHECKPOINT_INTERVAL_MS } from './right-pane-live.ts';
 
 describe('§C-rightpane-live decideRightPaneLive', () => {
   it('无激活会话 → 两块都不刷（空闲 0 IPC）', () => {
