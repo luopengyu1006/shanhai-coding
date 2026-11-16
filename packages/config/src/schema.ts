@@ -113,6 +113,8 @@ export const RemoteFeishuConfigSchema = z.object({
   allowSessionScope: z.boolean(),
   groupMode: z.enum(['topic', 'off']),
   historyExportFormat: z.literal('markdown'),
+  /** run 结果里的图片 / 视频是否作为飞书媒体消息下发（缺省 = 开启）。 */
+  deliverMedia: z.boolean().optional(),
 });
 
 export const RemoteConfigSchema = z.object({

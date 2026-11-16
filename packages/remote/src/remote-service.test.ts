@@ -1,4 +1,4 @@
-import { mkdtempSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { RemoteRepository } from '@shanhai/storage';
@@ -30,6 +30,7 @@ const SETTINGS: RemoteFeishuSettings = {
   sessionSyncChatId: null,
   streamMode: 'summary',
   allowBroadScope: false,
+  deliverMedia: true,
 };
 
 const MESSAGE: FeishuInboundMessage = {
@@ -119,8 +120,9 @@ class FakeRuntime implements RemoteRuntimePort {
   sessionTitle(): string {
     return '测试会话';
   }
+  workspaceRoot = 'D:/codeL';
   workspaceOf(): string {
-    return 'D:/codeL';
+    return this.workspaceRoot;
   }
   async send(sessionId: string, text: string, mode: 'auto' | 'steer') {
     this.sent.push({ sessionId, text, mode });
@@ -173,6 +175,29 @@ class FakeApi {
   patches: Array<{ messageId: string; card: FeishuCard }> = [];
 
   files: Array<{ chatId: string; fileName: string; content: string }> = [];
+  images: Array<{ chatId: string; fileName: string; content: Uint8Array }> = [];
+  medias: Array<{ chatId: string; fileName: string; content: Uint8Array }> = [];
+  failImage = false;
+  failMedia = false;
+
+  async sendImage(input: {
+    chatId: string;
+    fileName: string;
+    content: Uint8Array;
+  }): Promise<{ messageId: string }> {
+    if (this.failImage) throw new Error('image upload failed');
+    this.images.push({ chatId: input.chatId, fileName: input.fileName, content: input.content });
+    return { messageId: `om_image_${this.images.length}` };
+  }
+  async sendMedia(input: {
+    chatId: string;
+    fileName: string;
+    content: Uint8Array;
+  }): Promise<{ messageId: string }> {
+    if (this.failMedia) throw new Error('media upload failed');
+    this.medias.push({ chatId: input.chatId, fileName: input.fileName, content: input.content });
+    return { messageId: `om_media_${this.medias.length}` };
+  }
 
   async sendCard(input: { chatId: string; card: FeishuCard }) {
     this.cards.push({ chatId: input.chatId, card: input.card });
@@ -216,6 +241,35 @@ function makeService(overrides: Partial<RemoteFeishuSettings> = {}) {
     logger: () => undefined,
   });
   return { service, repo, runtime, api };
+}
+
+function makeMediaWorkspace(): string {
+  const root = mkdtempSync(join(tmpdir(), 'shanhai-remote-media-'));
+  mkdirSync(join(root, 'image-out'), { recursive: true });
+  mkdirSync(join(root, 'video-out'), { recursive: true });
+  writeFileSync(join(root, 'image-out', 'a.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+  writeFileSync(join(root, 'video-out', 'v.mp4'), Buffer.from([0, 0, 0, 0x18, 0x66, 0x74, 0x79]));
+  return root;
+}
+
+/** 把一段 assistant 正文送进 run 事件链（message.completed → run.completed）。 */
+function emitRun(service: RemoteService, text: string): void {
+  const raw = service as unknown as {
+    appendLine: (sessionId: string, line: string) => void;
+    onRuntimeEvent: (sessionId: string, event: unknown) => void;
+  };
+  raw.appendLine('s-1', '▶ 开始运行');
+  raw.onRuntimeEvent('s-1', {
+    kind: 'message.completed',
+    runId: 'r-1',
+    message: { parts: [{ type: 'text', text }] },
+  });
+  raw.onRuntimeEvent('s-1', {
+    kind: 'run.completed',
+    runId: 'r-1',
+    status: 'completed',
+    usage: { promptTokens: 1, completionTokens: 2, costUsd: 0 },
+  });
 }
 
 describe('splitThinking', () => {
@@ -602,5 +656,87 @@ describe('RemoteService', () => {
     const json = JSON.stringify(api.cards[0]?.card);
     expect(json).toContain('s-desktop');
     expect(json).not.toContain('s-other');
+  });
+
+  it('run 结束：resource 图片 fence → 发图片消息，卡片里不再出现代码块', async () => {
+    const { service, repo, api, runtime } = makeService();
+    repo.sessions.set('s-1', { sessionId: 's-1', chatId: 'chat_1', threadKey: 'chat_1' });
+    runtime.workspaceRoot = makeMediaWorkspace();
+    emitRun(
+      service,
+      [
+        '图片已生成。',
+        '',
+        '```resource',
+        'kind: image',
+        'path: image-out/a.png',
+        'title: 图一',
+        '```',
+      ].join('\n'),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 30));
+
+    expect(api.images).toHaveLength(1);
+    expect(api.images[0]?.fileName).toBe('a.png');
+    expect(api.medias).toHaveLength(0);
+    const allCards = api.cards.map((entry) => JSON.stringify(entry.card)).join('\n');
+    expect(allCards).toContain('图片已生成。');
+    expect(allCards).not.toContain('```resource');
+    expect(allCards).not.toContain('path: image-out/a.png');
+  });
+
+  it('run 结束：视频 fence → 发 media 消息', async () => {
+    const { service, repo, api, runtime } = makeService();
+    repo.sessions.set('s-1', { sessionId: 's-1', chatId: 'chat_1', threadKey: 'chat_1' });
+    runtime.workspaceRoot = makeMediaWorkspace();
+    emitRun(
+      service,
+      [
+        '视频已生成。',
+        '',
+        '```resource',
+        'kind: video',
+        'path: video-out/v.mp4',
+        'title: 视频一',
+        '```',
+      ].join('\n'),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 30));
+
+    expect(api.medias).toHaveLength(1);
+    expect(api.medias[0]?.fileName).toBe('v.mp4');
+    expect(api.images).toHaveLength(0);
+  });
+
+  it('图片消息失败 → 自动降级为文件消息，不影响结果卡', async () => {
+    const { service, repo, api, runtime } = makeService();
+    repo.sessions.set('s-1', { sessionId: 's-1', chatId: 'chat_1', threadKey: 'chat_1' });
+    runtime.workspaceRoot = makeMediaWorkspace();
+    api.failImage = true;
+    emitRun(
+      service,
+      ['降级测试。', '', '```resource', 'kind: image', 'path: image-out/a.png', '```'].join('\n'),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 30));
+
+    expect(api.images).toHaveLength(0);
+    expect(api.files.some((entry) => entry.fileName === 'a.png')).toBe(true);
+    expect(api.cards.map((entry) => JSON.stringify(entry.card)).join('')).toContain('降级测试。');
+  });
+
+  it('deliverMedia=false → 保持改造前行为（只发卡片，fence 原样保留）', async () => {
+    const { service, repo, api, runtime } = makeService({ deliverMedia: false });
+    repo.sessions.set('s-1', { sessionId: 's-1', chatId: 'chat_1', threadKey: 'chat_1' });
+    runtime.workspaceRoot = makeMediaWorkspace();
+    emitRun(
+      service,
+      ['关闭开关。', '', '```resource', 'kind: image', 'path: image-out/a.png', '```'].join('\n'),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 30));
+
+    expect(api.images).toHaveLength(0);
+    expect(api.files).toHaveLength(0);
+    const allCards = api.cards.map((entry) => JSON.stringify(entry.card)).join('\n');
+    expect(allCards).toContain('```resource');
   });
 });

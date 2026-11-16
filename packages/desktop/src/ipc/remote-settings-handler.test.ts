@@ -40,6 +40,7 @@ describe('remote-settings-handler', () => {
       sessionSyncChatId: '',
       streamMode: 'summary',
       allowBroadScope: false,
+      deliverMedia: true,
       ...overrides,
     };
   }

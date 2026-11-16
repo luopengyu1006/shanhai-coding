@@ -35,6 +35,8 @@ export interface RemoteSettingsView {
   streamMode: 'off' | 'summary';
   /** 审批卡是否提供「本项目允许 / 全局允许」 */
   allowBroadScope: boolean;
+  /** run 结果里的图片 / 视频是否作为飞书媒体消息下发 */
+  deliverMedia: boolean;
   /** 当前配置为何未能启动远程桥（null = 配置完整且已启用） */
   issue: string | null;
 }
@@ -56,6 +58,7 @@ export interface RemoteSettingsSaveParams {
   sessionSyncChatId: string;
   streamMode: 'off' | 'summary';
   allowBroadScope: boolean;
+  deliverMedia: boolean;
 }
 
 /** shanhai.remoteSettings.status result */

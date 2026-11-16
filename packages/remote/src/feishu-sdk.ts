@@ -27,6 +27,12 @@ interface LarkFileUploadResponse {
   file_key?: string;
 }
 
+/** im.image.create 同样存在顶层 / data 两种返回形状。 */
+interface LarkImageUploadResponse {
+  data?: { image_key?: string };
+  image_key?: string;
+}
+
 interface LarkMessageResponse {
   data?: { message_id?: string; thread_id?: string };
 }
@@ -45,6 +51,10 @@ interface LarkClientLike {
     };
     file: {
       create(args: unknown): Promise<LarkFileUploadResponse>;
+    };
+    /** im/v1/images：发图片消息前必须先上传拿 image_key。 */
+    image?: {
+      create(args: unknown): Promise<LarkImageUploadResponse>;
     };
   };
 }
@@ -162,7 +172,8 @@ export async function createFeishuSdkPorts(opts: FeishuSdkOptions): Promise<Feis
       }
       const res = await client.im.messageResource.get({
         path: { message_id: input.messageId, file_key: input.fileKey },
-        params: { type: input.kind },
+        // 飞书只接受 image / file：音频、视频都按 file 下载
+        params: { type: input.kind === 'image' ? 'image' : 'file' },
       });
       if (typeof res.writeFile !== 'function') {
         throw new Error('飞书资源下载失败：SDK 未返回 writeFile');
@@ -198,6 +209,71 @@ export async function createFeishuSdkPorts(opts: FeishuSdkOptions): Promise<Feis
       const res = await client.im.message.create({
         params: { receive_id_type: 'chat_id' },
         data: { receive_id: input.chatId, msg_type: 'file', content },
+      });
+      return { messageId: String(res.data?.message_id ?? '') };
+    },
+    async sendImage(input) {
+      if (!client.im.image) throw new Error('飞书 SDK 不支持 im.image.create');
+      const uploaded = await client.im.image.create({
+        data: { image_type: 'message', image: Buffer.from(input.content) },
+      });
+      const imageKey = uploaded.data?.image_key ?? uploaded.image_key;
+      if (!imageKey) {
+        throw new Error(
+          `飞书图片上传失败：未返回 image_key（${JSON.stringify(uploaded).slice(0, 200)}）`,
+        );
+      }
+      const content = JSON.stringify({ image_key: imageKey });
+      if (input.replyTo && input.replyTo.length > 0) {
+        const res = await client.im.message.reply({
+          path: { message_id: input.replyTo },
+          data: { msg_type: 'image', content },
+        });
+        return { messageId: String(res.data?.message_id ?? '') };
+      }
+      const res = await client.im.message.create({
+        params: { receive_id_type: 'chat_id' },
+        data: { receive_id: input.chatId, msg_type: 'image', content },
+      });
+      return { messageId: String(res.data?.message_id ?? '') };
+    },
+    async sendMedia(input) {
+      // 视频消息要求 file_type=mp4；非 mp4 由上层降级成 file 发送。
+      const uploaded = await client.im.file.create({
+        data: {
+          file_type: 'mp4',
+          file_name: input.fileName,
+          file: Buffer.from(input.content),
+        },
+      });
+      const fileKey = uploaded.data?.file_key ?? uploaded.file_key;
+      if (!fileKey) {
+        throw new Error(
+          `飞书视频上传失败：未返回 file_key（${JSON.stringify(uploaded).slice(0, 200)}）`,
+        );
+      }
+      let coverKey: string | undefined;
+      if (input.cover !== undefined && input.cover.length > 0 && client.im.image) {
+        const cover = await client.im.image.create({
+          data: { image_type: 'message', image: Buffer.from(input.cover) },
+        });
+        coverKey = cover.data?.image_key ?? cover.image_key;
+      }
+      const content = JSON.stringify({
+        file_key: fileKey,
+        ...(coverKey !== undefined ? { image_key: coverKey } : {}),
+        ...(input.durationMs !== undefined ? { duration: Math.round(input.durationMs) } : {}),
+      });
+      if (input.replyTo && input.replyTo.length > 0) {
+        const res = await client.im.message.reply({
+          path: { message_id: input.replyTo },
+          data: { msg_type: 'media', content },
+        });
+        return { messageId: String(res.data?.message_id ?? '') };
+      }
+      const res = await client.im.message.create({
+        params: { receive_id_type: 'chat_id' },
+        data: { receive_id: input.chatId, msg_type: 'media', content },
       });
       return { messageId: String(res.data?.message_id ?? '') };
     },
@@ -336,9 +412,13 @@ function parseAttachments(messageType: string, rawContent: unknown): FeishuAttac
     if (key.length > 0) {
       out.push({ kind: 'file', key, name: String(parsed['file_name'] ?? 'file.bin') });
     }
-  } else if (messageType === 'audio' || messageType === 'media') {
+  } else if (messageType === 'audio') {
     const key = String(parsed['file_key'] ?? '');
     if (key.length > 0) out.push({ kind: 'audio', key, name: 'audio.opus' });
+  } else if (messageType === 'media') {
+    const key = String(parsed['file_key'] ?? '');
+    if (key.length > 0)
+      out.push({ kind: 'video', key, name: String(parsed['file_name'] ?? 'video.mp4') });
   }
   return out;
 }

@@ -51,6 +51,8 @@ export interface RemoteSettingsFile {
   sessionSyncChatId?: string;
   streamMode?: 'off' | 'summary';
   allowBroadScope?: boolean;
+  /** run 结果里的图片 / 视频是否作为飞书媒体消息下发（缺省 = true）。 */
+  deliverMedia?: boolean;
 }
 
 export interface LoadedRemoteSettings {
@@ -111,6 +113,7 @@ export async function loadRemoteSettings(dataDir: string): Promise<LoadedRemoteS
         : null,
     streamMode: raw.streamMode === 'off' ? 'off' : 'summary',
     allowBroadScope: raw.allowBroadScope === true,
+    deliverMedia: raw.deliverMedia !== false,
   };
   return { settings, reason: null, filePath };
 }
@@ -167,6 +170,7 @@ export interface SaveRemoteSettingsInput {
   sessionSyncChatId?: string | null;
   streamMode?: 'off' | 'summary';
   allowBroadScope?: boolean;
+  deliverMedia?: boolean;
 }
 
 /**
@@ -213,6 +217,7 @@ export async function saveRemoteSettingsFile(
       : {}),
     ...(input.streamMode !== undefined ? { streamMode: input.streamMode } : {}),
     ...(input.allowBroadScope !== undefined ? { allowBroadScope: input.allowBroadScope } : {}),
+    ...(input.deliverMedia !== undefined ? { deliverMedia: input.deliverMedia } : {}),
   };
   mkdirSync(dirname(filePath), { recursive: true });
   writeFileSync(filePath, JSON.stringify(payload, null, 2), 'utf-8');

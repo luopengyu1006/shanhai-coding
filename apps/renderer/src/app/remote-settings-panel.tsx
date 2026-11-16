@@ -67,6 +67,7 @@ interface RemoteForm {
   sessionSyncChatId: string;
   streamMode: 'off' | 'summary';
   allowBroadScope: boolean;
+  deliverMedia: boolean;
 }
 
 function formFromView(view: RemoteSettingsView): RemoteForm {
@@ -84,6 +85,7 @@ function formFromView(view: RemoteSettingsView): RemoteForm {
     sessionSyncChatId: view.sessionSyncChatId,
     streamMode: view.streamMode,
     allowBroadScope: view.allowBroadScope,
+    deliverMedia: view.deliverMedia,
   };
 }
 
@@ -216,6 +218,7 @@ export function RemoteSettingsPanel({ visible }: RemoteSettingsPanelProps): Reac
           sessionSyncChatId: form.sessionSyncChatId.trim(),
           streamMode: form.streamMode,
           allowBroadScope: form.allowBroadScope,
+          deliverMedia: form.deliverMedia,
         },
         rid('remote-set'),
       );
@@ -628,6 +631,16 @@ export function RemoteSettingsPanel({ visible }: RemoteSettingsPanelProps): Reac
           onChange={(e) => patch({ allowBroadScope: e.currentTarget.checked })}
         />
         <span>允许在卡片上选择「本次运行 / 本项目 / 全局允许」（范围更大，谨慎开启）</span>
+      </label>
+
+      <label className="remote-field remote-field--switch">
+        <input
+          type="checkbox"
+          checked={form.deliverMedia}
+          onChange={(e) => patch({ deliverMedia: e.currentTarget.checked })}
+          data-testid="zh-remote-deliver-media"
+        />
+        <span>结果里的图片 / 视频直接发到飞书（关闭则只保留正文与文件）</span>
       </label>
 
       <p className="remote-hint">

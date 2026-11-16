@@ -40,6 +40,8 @@ export interface RemoteFeishuSettings {
   streamMode: 'off' | 'summary';
   /** 审批卡是否允许「本项目允许 / 全局允许」。 */
   allowBroadScope: boolean;
+  /** run 结果里的图片 / 视频是否作为飞书媒体消息下发（默认 true）。 */
+  deliverMedia: boolean;
 }
 
 // ── 飞书入站事件（与 SDK 解耦的最小形状） ──
@@ -51,9 +53,9 @@ export interface FeishuUser {
   name?: string;
 }
 
-/** 入站附件（图片 / 文件 / 语音）。语音暂不转写，仅提示。 */
+/** 入站附件（图片 / 文件 / 语音 / 视频）。语音暂不转写，仅提示。 */
 export interface FeishuAttachment {
-  kind: 'image' | 'file' | 'audio';
+  kind: 'image' | 'file' | 'audio' | 'video';
   key: string;
   name?: string;
 }
@@ -121,11 +123,35 @@ export interface FeishuApiPort {
     replyTo?: string;
     threadKey?: string;
   }): Promise<{ messageId: string }>;
-  /** 下载入站消息里的资源（图片 / 文件 / 语音）到本地路径。 */
+  /**
+   * 发图片消息（msg_type: image）。
+   *   可选能力：未实现时上层自动降级为 uploadFile（消息类型 file）。
+   */
+  sendImage?(input: {
+    chatId: string;
+    fileName: string;
+    content: Uint8Array;
+    replyTo?: string;
+    threadKey?: string;
+  }): Promise<{ messageId: string }>;
+  /**
+   * 发视频消息（msg_type: media）。
+   *   可选能力：未实现 / 失败时上层自动降级为 uploadFile。
+   */
+  sendMedia?(input: {
+    chatId: string;
+    fileName: string;
+    content: Uint8Array;
+    durationMs?: number;
+    cover?: Uint8Array;
+    replyTo?: string;
+    threadKey?: string;
+  }): Promise<{ messageId: string }>;
+  /** 下载入站消息里的资源（图片 / 文件 / 语音 / 视频）到本地路径。 */
   downloadResource?(input: {
     messageId: string;
     fileKey: string;
-    kind: 'image' | 'file' | 'audio';
+    kind: 'image' | 'file' | 'audio' | 'video';
     targetPath: string;
   }): Promise<void>;
 }

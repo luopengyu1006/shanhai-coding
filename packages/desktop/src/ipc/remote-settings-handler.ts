@@ -98,6 +98,7 @@ export function attachRemoteSettingsIpc(deps: RemoteSettingsHandlerDeps): Remote
         typeof raw.file.sessionSyncChatId === 'string' ? raw.file.sessionSyncChatId : '',
       streamMode: raw.file.streamMode === 'off' ? 'off' : 'summary',
       allowBroadScope: raw.file.allowBroadScope === true,
+      deliverMedia: raw.file.deliverMedia !== false,
       issue: loaded.reason,
     };
   }
@@ -196,6 +197,7 @@ export function attachRemoteSettingsIpc(deps: RemoteSettingsHandlerDeps): Remote
         sessionSyncChatId: String(params?.sessionSyncChatId ?? '').trim(),
         streamMode: params?.streamMode === 'off' ? 'off' : 'summary',
         allowBroadScope: params?.allowBroadScope === true,
+        deliverMedia: params?.deliverMedia !== false,
       });
 
       return restart();

@@ -5,6 +5,7 @@ export * from './feishu-sdk.ts';
 export * from './intents.ts';
 export * from './lease.ts';
 export * from './markdown.ts';
+export * from './outbound-media.ts';
 export * from './permission-broker.ts';
 export * from './remote-service.ts';
 export * from './runtime-adapter.ts';

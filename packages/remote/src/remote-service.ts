@@ -31,6 +31,11 @@ import {
 import { parseRemoteIntent, type RemoteRuleScope } from './intents.ts';
 import { RemoteLease } from './lease.ts';
 import { buildSessionMarkdown, splitThinking } from './markdown.ts';
+import {
+  type CollectMediaResult,
+  collectMediaDeliverables,
+  type MediaDeliverable,
+} from './outbound-media.ts';
 import { readUiState, writeUiState } from './settings.ts';
 import type {
   FeishuActionResponse,
@@ -1240,8 +1245,11 @@ export class RemoteService {
     const context = this.contextOf(input.sessionId);
     // 兜底：正文里若还残留  thinking 块（模型把推理写进正文），这里再剥一次
     const parsed = splitThinking(input.content);
-    const content = parsed.text;
     const thinking = input.thinking.length > 0 ? input.thinking : parsed.thinking;
+    // §remote-media：把 resource fence 翻译成媒体消息，并从正文里剥离；
+    //   没有可投递项时 text 与 parsed.text 完全一致（改造前行为）。
+    const media = this.collectOutboundMedia(input.sessionId, parsed.text);
+    const content = media.text;
     // 只有正文超长才走文件；思考太长时在卡片的折叠面板里截断，不影响正文呈现
     const needFile = content.length > RESULT_CARD_MAX_CHARS;
     if (!needFile) {
@@ -1256,23 +1264,89 @@ export class RemoteService {
         ...reply,
       });
       this.logger(`[remote] result delivered as card (${content.length} chars)`);
+    } else {
+      // 文件里只放最终回答（思考过程不上飞书文件，避免把内部推理外发）；
+      // 附件清单保留在 .md 内，保证长回答导出后仍能定位媒体文件。
+      const markdown = [
+        `# ${input.sessionTitle || '回答'}`,
+        '',
+        ...(context !== null ? [`> 上下文 ${context.used} / ${context.total} tokens`, ''] : []),
+        content,
+        ...attachmentSection(media.items),
+        '',
+      ].join('\n');
+      await this.deps.api.uploadFile({
+        chatId: input.chatId,
+        fileName: `${safeFileName(input.sessionTitle) || 'answer'}.md`,
+        content: markdown,
+        ...reply,
+      });
+      this.logger(`[remote] result delivered as file (${markdown.length} chars)`);
+    }
+    // 媒体消息放在结果卡 / .md 之后，逐条发送且失败不影响正文（hard rule 10）
+    await this.deliverMedia(input.chatId, media.items, input.replyTo);
+  }
+
+  /** 解析正文里可投递的图片 / 视频；开关关闭或拿不到工作区时原样返回。 */
+  private collectOutboundMedia(sessionId: string, text: string): CollectMediaResult {
+    if (this.deps.settings.deliverMedia === false) return { text, items: [], skipped: 0 };
+    const workspace = this.deps.runtime.workspaceOf(sessionId);
+    if (workspace === null || workspace.trim().length === 0) {
+      return { text, items: [], skipped: 0 };
+    }
+    const result = collectMediaDeliverables(text, workspace);
+    if (result.skipped > 0) {
+      this.logger(`[remote] outbound media skipped: ${result.skipped}`);
+    }
+    return result;
+  }
+
+  /** 逐条下发媒体；单个失败先降级为文件，再失败只记日志。 */
+  private async deliverMedia(
+    chatId: string,
+    items: readonly MediaDeliverable[],
+    replyTo?: string,
+  ): Promise<void> {
+    if (items.length === 0) return;
+    const reply = replyTo !== undefined ? { replyTo } : {};
+    let sent = 0;
+    for (const item of items) {
+      try {
+        await this.sendMediaItem(chatId, item, reply);
+        sent += 1;
+      } catch (e) {
+        this.logger(`[remote] media send failed: ${item.fileName}`, e);
+        try {
+          await this.deps.api.uploadFile({
+            chatId,
+            fileName: item.fileName,
+            content: readFileSync(item.absPath),
+            ...reply,
+          });
+          sent += 1;
+        } catch (fallbackError) {
+          this.logger(`[remote] media fallback failed: ${item.fileName}`, fallbackError);
+        }
+      }
+    }
+    this.logger(`[remote] media delivered ${sent}/${items.length}`);
+  }
+
+  private async sendMediaItem(
+    chatId: string,
+    item: MediaDeliverable,
+    reply: { replyTo?: string },
+  ): Promise<void> {
+    const content = readFileSync(item.absPath);
+    if (item.deliverAs === 'image' && this.deps.api.sendImage) {
+      await this.deps.api.sendImage({ chatId, fileName: item.fileName, content, ...reply });
       return;
     }
-    // 文件里只放最终回答（思考过程不上飞书文件，避免把内部推理外发）
-    const markdown = [
-      `# ${input.sessionTitle || '回答'}`,
-      '',
-      ...(context !== null ? [`> 上下文 ${context.used} / ${context.total} tokens`, ''] : []),
-      content,
-      '',
-    ].join('\n');
-    await this.deps.api.uploadFile({
-      chatId: input.chatId,
-      fileName: `${safeFileName(input.sessionTitle) || 'answer'}.md`,
-      content: markdown,
-      ...reply,
-    });
-    this.logger(`[remote] result delivered as file (${markdown.length} chars)`);
+    if (item.deliverAs === 'video' && this.deps.api.sendMedia) {
+      await this.deps.api.sendMedia({ chatId, fileName: item.fileName, content, ...reply });
+      return;
+    }
+    await this.deps.api.uploadFile({ chatId, fileName: item.fileName, content, ...reply });
   }
 
   private async ensureAskCard(pending: RemoteAskPending): Promise<void> {
@@ -2059,8 +2133,23 @@ function sanitizeAttachmentName(name: string): string {
   return `${safeBase}${safeExt}`;
 }
 
-function fallbackName(kind: 'image' | 'file'): string {
-  return kind === 'image' ? 'image.png' : 'file.bin';
+function fallbackName(kind: FeishuAttachment['kind']): string {
+  switch (kind) {
+    case 'image':
+      return 'image.png';
+    case 'audio':
+      return 'audio.opus';
+    case 'video':
+      return 'video.mp4';
+    default:
+      return 'file.bin';
+  }
+}
+
+/** .md 导出时追加的附件清单（媒体正文已剥离 fence，路径信息保留在这里）。 */
+function attachmentSection(items: readonly MediaDeliverable[]): string[] {
+  if (items.length === 0) return [];
+  return ['', '## 附件', ...items.map((item) => `- ${item.fileName}（${item.ref.path}）`)];
 }
 
 function threadId(chatId: string, threadKey: string): string {
