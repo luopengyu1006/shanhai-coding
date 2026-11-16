@@ -76,6 +76,21 @@ packages/desktop/release-verify/
 /工时评估/
 /需求方案/
 
+# ── 本地生成产物与临时脚本（不入版本控制）──
+# 出图 / 视频 / 故事包产物目录
+/image-out/
+/output/
+/story-out/
+/resign-out/
+/_story-pack-demo/
+# Python 缓存与临时驱动脚本
+__pycache__/
+/.tmp_*.py
+# ComfyUI 隧道与本地端口映射脚本（个人环境用）
+/comfy_start.cmd
+/comfy_tunnel.cmd
+/remote
+
 # F-2：shanhai run 真跑后的运行时产物（SQLite + backup manifest JSON）
 /.shanhai/
 # 桌面端 dev 模式的 userData（Electron userData 被重定向到这里，见 main.ts bootstrapElectronEntry）
