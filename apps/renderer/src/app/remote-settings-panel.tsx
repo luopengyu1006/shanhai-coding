@@ -383,7 +383,13 @@ export function RemoteSettingsPanel({ visible }: RemoteSettingsPanelProps): Reac
           {notice}
         </p>
       ) : null}
-      {view?.issue && view.enabled ? (
+      {view !== null && !view.exists ? (
+        <p className="remote-settings-warn" data-testid="zh-remote-missing">
+          未找到配置文件 <code>{view.filePath}</code>
+          —— 重装 / 清理时可能被删除，飞书远程因此不会启动（也不会有托盘与关窗隐藏）。 请重新填写
+          App ID 与 App Secret 后保存。
+        </p>
+      ) : view?.issue ? (
         <p className="remote-settings-warn" data-testid="zh-remote-issue">
           当前未能启动：{view.issue}
         </p>

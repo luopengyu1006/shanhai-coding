@@ -52,7 +52,7 @@ import {
   defaultDshSearchDirs,
   SkillsLoaderRuntime,
 } from '@shanhai/plugins';
-import { loadRemoteSettings, registerAutoProject } from '@shanhai/remote';
+import { loadRemoteSettings, readRemoteSettingsFile, registerAutoProject } from '@shanhai/remote';
 import { locateRipgrep } from '@shanhai/retrieval';
 import type { BrowserWindow, WebContents } from 'electron';
 import { wireCheckpointRestoreObserver } from '../ipc/checkpoint-restore-handler.ts';
@@ -164,6 +164,9 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
 
   // §remote-v1：托盘常驻开关 —— 飞书远程启用时，关窗只隐藏窗口，不退出进程。
   let keepInTray = false;
+  // §remote-resident：最近一次「配置已启用但桥未装配」的原因（托盘菜单 / 主窗口提示用）。
+  //   打包版没有控制台，只写 remote.log 等于用户看不到。
+  let remoteIssue: string | null = null;
   let isQuitting = false;
   let tray: InstanceType<typeof Tray> | null = null;
   let trayTimer: NodeJS.Timeout | null = null;
@@ -1394,7 +1397,9 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
   // 关窗只隐藏：托盘常驻期间 run / 飞书审核不能被窗口关闭打断。
   //   常驻开关是 keepInTray —— 设置页停用远程后恢复"关窗即退出"。
   window.on('close', (event: unknown) => {
-    if (isQuitting || !keepInTray || remote === null) return;
+    // 只看 keepInTray（= 远程配置已启用）；不再要求 remote !== null，
+    //   否则一次装配失败就会把「关闭」静默变成「退出」。
+    if (isQuitting || !keepInTray) return;
     const ev = event as { preventDefault?: () => void };
     ev.preventDefault?.();
     window.hide();
@@ -1404,10 +1409,15 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
     if (tray !== null || windowIcon === undefined) return;
     try {
       tray = new Tray(windowIcon);
-      tray.setToolTip('shanhai · 飞书远程已启用');
+      const trayTooltip = (): string =>
+        remote !== null
+          ? 'shanhai · 飞书远程已启用'
+          : `shanhai · 飞书远程未启动${remoteIssue !== null ? `：${remoteIssue}` : ''}`;
+      tray.setToolTip(trayTooltip());
       const refreshTray = (): void => {
         if (tray === null) return;
         const s = remote?.status();
+        tray.setToolTip(trayTooltip());
         tray.setContextMenu(
           Menu.buildFromTemplate([
             {
@@ -1420,14 +1430,31 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
               },
             },
             { type: 'separator' },
-            { label: `飞书远程：${s?.connected === true ? '已连接' : '未连接'}`, enabled: false },
-            { label: `待处理：${s?.pending ?? 0}`, enabled: false },
             {
-              label: '停用飞书远程',
-              click: () => {
-                void stopRemote();
-              },
+              label:
+                remote === null
+                  ? '飞书远程：未启动'
+                  : `飞书远程：${s?.connected === true ? '已连接' : '未连接'}`,
+              enabled: false,
             },
+            // 未启动时把原因直接摆在菜单里：打包版没有控制台，只写日志等于不可见
+            ...(remote === null && remoteIssue !== null
+              ? [{ label: `原因：${clipTrayLabel(remoteIssue)}`, enabled: false }]
+              : []),
+            { label: `待处理：${s?.pending ?? 0}`, enabled: false },
+            remote === null
+              ? {
+                  label: '重试连接',
+                  click: () => {
+                    void restartRemote();
+                  },
+                }
+              : {
+                  label: '停用飞书远程',
+                  click: () => {
+                    void stopRemote();
+                  },
+                },
             { type: 'separator' },
             {
               label: '退出 shanhai',
@@ -1457,6 +1484,8 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
     const current = remote;
     remote = null;
     keepInTray = false;
+    // 主动停用不是「启动失败」：清掉原因，避免托盘继续显示上一次的报错
+    remoteIssue = null;
     if (current !== null) await current.dispose().catch(() => undefined);
     if (trayTimer !== null) {
       clearInterval(trayTimer);
@@ -1472,6 +1501,15 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
 
   const startRemote = async (): Promise<{ ok: boolean; error: string | null }> => {
     if (remote !== null) return { ok: true, error: null };
+    // §remote-resident：常驻与「桥是否装配成功」解耦。
+    //   配置层启用（remote.json enabled=true）即保持托盘常驻 + 关窗隐藏；
+    //   装配失败只降级为「未启动」，不静默把「关闭」变成「退出」。
+    const configured = readRemoteSettingsFile(opts.dataDir).file.enabled === true;
+    const retainTrayIfConfigured = (): void => {
+      if (!configured) return;
+      keepInTray = true;
+      ensureRemoteTray();
+    };
     try {
       remote = await attachRemote({
         runtime,
@@ -1507,12 +1545,17 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
         }),
       });
     } catch (e) {
-      return { ok: false, error: (e as Error).message };
+      remoteIssue = (e as Error).message;
+      retainTrayIfConfigured();
+      return { ok: false, error: remoteIssue };
     }
     if (remote === null) {
       const loaded = await loadRemoteSettings(opts.dataDir);
-      return { ok: false, error: loaded.reason ?? '远程配置未启用' };
+      remoteIssue = loaded.reason ?? '远程配置未启用';
+      retainTrayIfConfigured();
+      return { ok: false, error: remoteIssue };
     }
+    remoteIssue = null;
     keepInTray = true;
     ensureRemoteTray();
     return { ok: true, error: null };
@@ -1527,6 +1570,7 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
   const remoteSettingsHandler = attachRemoteSettingsIpc({
     dataDir: opts.dataDir,
     status: () => (remote === null ? null : remote.status()),
+    issue: () => remoteIssue,
     restart: restartRemote,
   });
   ipcMain.handle(
@@ -1707,6 +1751,11 @@ async function resolveWindowIcon(metaUrl: string): Promise<string | undefined> {
     }
   }
   return undefined;
+}
+
+/** 托盘菜单项不宜过长：Windows 菜单会截断，超长原因只保留开头。 */
+function clipTrayLabel(text: string): string {
+  return text.length > 40 ? `${text.slice(0, 40)}…` : text;
 }
 
 /**

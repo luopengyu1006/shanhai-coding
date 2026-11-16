@@ -46,6 +46,11 @@ export interface RemoteSettingsHandlerDeps {
   dataDir: string;
   /** 远程桥未装配时返回 null */
   status: () => RemoteStatusSnapshot | null;
+  /**
+   * 「配置已启用但桥未装配」的原因（与 status 独立：未装配时 status 为 null，
+   *   但用户仍需要看到为什么没起来）。
+   */
+  issue?: () => string | null;
   /** 停掉旧桥（若在跑）并按磁盘配置重新装配；返回是否装配成功 */
   restart: () => Promise<{ ok: boolean; error: string | null }>;
 }
@@ -114,6 +119,7 @@ export function attachRemoteSettingsIpc(deps: RemoteSettingsHandlerDeps): Remote
       projects: snap?.projects ?? 0,
       boundSessions: snap?.boundSessions ?? 0,
       pending: snap?.pending ?? 0,
+      issue: deps.issue?.() ?? null,
     };
   }
 

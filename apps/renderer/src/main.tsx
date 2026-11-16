@@ -39,6 +39,7 @@ import { ProjectSwitcher, type WorkspaceProjectItem } from './app/project-switch
 import type { SkillCatalogView, SkillsOriginFilter } from './app/skills-catalog.tsx';
 import type { ScheduledTaskView, TaskKind, TaskRunView } from './app/task-panel.tsx';
 import { type SpanDetailView, type SpanView, TracePanel } from './app/trace.tsx';
+import { RemoteBridgePill } from './components/banners/RemoteBridgePill.tsx';
 import { AskUserDialog } from './components/chat/AskUserDialog.tsx';
 import {
   RunBubble,
@@ -903,6 +904,8 @@ function ZhTopbar({
       <div className="zh-topbar-spacer" />
       <div className="zh-topbar-meta">
         <ChannelStatusBar status={channelStatus} />
+        {/* §remote-resident：配置已启用但飞书桥未装配时点亮（原因见 title / 设置页） */}
+        <RemoteBridgePill />
         <span className="zh-topbar-session" data-state={activeSessionId ? 'active' : 'idle'}>
           {activeSessionId ?? '等候会话'}
         </span>

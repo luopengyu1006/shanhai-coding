@@ -1529,6 +1529,32 @@
   padding: 2px 0;
 }
 
+/* §remote-resident：顶栏「飞书未连接」常驻提示
+ *   仅当 remote.json 已启用但桥未装配时出现（status.issue != null）；
+ *   打包版没有控制台，没有这个入口就只能去 remote.log 找原因。 */
+.remote-bridge-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-family: var(--zh-font-serif);
+  font-size: 10px;
+  letter-spacing: 0.18em;
+  padding: 2px 8px;
+  background: var(--zh-bg-elevated);
+  border: 1px solid var(--zh-danger, #dc2626);
+  border-radius: 3px;
+  color: var(--zh-danger, #dc2626);
+  cursor: help;
+}
+
+.remote-bridge-pill::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
 .channel-status-pill {
   display: inline-flex;
   align-items: center;

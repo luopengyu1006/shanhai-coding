@@ -72,6 +72,11 @@ export interface RemoteStatusView {
   projects: number;
   boundSessions: number;
   pending: number;
+  /**
+   * 「配置已启用但桥未装配」的原因；已装配或配置未启用时为 null。
+   *   用于主窗口常驻提示 —— 配置文件丢失 / 密钥缺失不能只写进 remote.log。
+   */
+  issue: string | null;
 }
 
 /** shanhai.remoteSettings.set / restart result */
