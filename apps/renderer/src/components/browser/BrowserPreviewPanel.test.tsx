@@ -17,6 +17,7 @@ function controller(overrides: Partial<BrowserPreviewController> = {}): BrowserP
     error: null,
     frame: null,
     lastAck: null,
+    activeDevice: null,
     downloads: [],
     onStart: () => undefined,
     onStop: () => undefined,
@@ -110,5 +111,22 @@ describe('BrowserPreviewView (Wave 3c / ADR-0092)', () => {
       <BrowserPreviewView preview={controller({ busy: true })} onAskAgent={onAskAgent} />,
     );
     expect(html).toContain('disabled');
+  });
+
+  it('当前生效预设高亮（data-active）；无预设时全部不亮', () => {
+    const active = renderToStaticMarkup(
+      <BrowserPreviewView
+        preview={controller({ running: true, activeDevice: 'mobile' })}
+        onAskAgent={onAskAgent}
+      />,
+    );
+    expect(active).toContain('data-device="mobile" data-active="true"');
+    expect(active).not.toContain('data-device="desktop" data-active="true"');
+    expect(active).not.toContain('data-device="tablet" data-active="true"');
+
+    const none = renderToStaticMarkup(
+      <BrowserPreviewView preview={controller()} onAskAgent={onAskAgent} />,
+    );
+    expect(none).not.toContain('data-active');
   });
 });

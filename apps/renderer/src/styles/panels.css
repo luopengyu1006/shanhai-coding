@@ -3572,6 +3572,13 @@
   border-color: var(--zh-bronze);
 }
 
+/* 选中态（视觉验证补）：铜金描边 + 印泥底 —— 与右栏 hover 风格同源但持久高亮 */
+.browser-preview-device[data-active="true"] {
+  color: var(--zh-bronze-strong);
+  border-color: var(--zh-bronze);
+  background: rgba(176, 138, 85, 0.12);
+}
+
 .browser-preview-device:disabled {
   opacity: 0.45;
   cursor: not-allowed;

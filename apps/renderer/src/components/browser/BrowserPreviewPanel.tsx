@@ -143,6 +143,7 @@ export function BrowserPreviewView({ preview, onAskAgent }: BrowserPreviewViewPr
                 onClick={() => preview.onStart(device)}
                 title="切换设备视口并开始投屏（真实改变浏览器视口；任务运行中切换会扰动程序坐标）"
                 data-device={device}
+                data-active={preview.activeDevice === device ? 'true' : undefined}
               >
                 {DEVICE_LABEL[device]}
               </button>

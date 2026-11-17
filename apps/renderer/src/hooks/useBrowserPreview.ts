@@ -31,6 +31,8 @@ export interface BrowserPreviewController {
   frame: { src: string; width: number; height: number; at: number } | null;
   /** 最近一次 start 的回执文本（含设备预设信息） */
   lastAck: string | null;
+  /** 当前生效的设备预设（start 无 device / stop 后为 null = 配置视口原样） */
+  activeDevice: BrowserPreviewDevice | null;
   /** 最近几条下载事件（新在前，最多 MAX_DOWNLOADS 条）；seq = 到达序号，渲染 key 用 */
   downloads: readonly BrowserDownloadEventItem[];
   onStart(device?: BrowserPreviewDevice): void;
@@ -58,6 +60,7 @@ export function useBrowserPreview(): BrowserPreviewController {
   const [error, setError] = useState<string | null>(null);
   const [frame, setFrame] = useState<BrowserPreviewController['frame']>(null);
   const [lastAck, setLastAck] = useState<string | null>(null);
+  const [activeDevice, setActiveDevice] = useState<BrowserPreviewDevice | null>(null);
   const [downloads, setDownloads] = useState<BrowserDownloadEventItem[]>([]);
   // 控制请求序号：慢响应回来时若已有更新的控制请求，丢弃旧结果
   const controlSeq = useRef(0);
@@ -106,6 +109,9 @@ export function useBrowserPreview(): BrowserPreviewController {
         const result = envelope.result as { text?: unknown } | undefined;
         setLastAck(typeof result?.text === 'string' ? result.text : null);
         setRunning(params.action === 'start');
+        setActiveDevice(
+          params.action === 'start' && params.device !== undefined ? params.device : null,
+        );
       } catch (e: unknown) {
         if (seq !== controlSeq.current) return;
         setError(e instanceof Error ? e.message : String(e));
@@ -138,6 +144,7 @@ export function useBrowserPreview(): BrowserPreviewController {
     error,
     frame,
     lastAck,
+    activeDevice,
     downloads,
     onStart,
     onStop,
