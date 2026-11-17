@@ -4,11 +4,56 @@ import { z } from 'zod';
 import type { BrowserHost, FrameInfo } from '../host/browser-host.ts';
 import { BrowserAgentError, isBrowserAgentError } from '../util/errors.ts';
 
+type ToolResultContentItem =
+  | { type: 'text'; text: string }
+  | { type: 'image'; data: string; mimeType: string };
+
 type ToolResult = {
-  content: Array<{ type: 'text'; text: string }>;
+  content: ToolResultContentItem[];
   structuredContent?: Record<string, unknown>;
   isError?: boolean;
 };
+
+/** ADR-0091：从工具返回值里提取随附图片（host.screenshot 等返回 {text, images}）。 */
+function extractValueImages(value: unknown): {
+  images: Array<{ mimeType: string; data: string }>;
+  value: unknown;
+} {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    return { images: [], value };
+  }
+  const record = value as Record<string, unknown>;
+  const raw = record['images'];
+  if (
+    raw === undefined ||
+    !Array.isArray(raw) ||
+    raw.every((i) => i === null || typeof i !== 'object')
+  ) {
+    return { images: [], value };
+  }
+  const images = raw.filter(
+    (i): i is { mimeType: string; data: string } =>
+      i !== null &&
+      typeof i === 'object' &&
+      typeof (i as { data?: unknown }).data === 'string' &&
+      typeof (i as { mimeType?: unknown }).mimeType === 'string',
+  );
+  const rest = { ...record };
+  delete rest['images'];
+  return { images, value: rest };
+}
+
+/** ADR-0091：失败自截图的任务键（与 vision.maxFailureShotsPerTask 计数对齐）。 */
+function visionTaskKeyFromArgs(name: string, args: unknown): string {
+  if (args !== null && typeof args === 'object' && !Array.isArray(args)) {
+    const a = args as Record<string, unknown>;
+    for (const key of ['taskKey', 'task', 'url']) {
+      const v = a[key];
+      if (typeof v === 'string' && v.length > 0) return v.slice(0, 120);
+    }
+  }
+  return name;
+}
 
 const BROWSER_WORKFLOW_TEXT = `BROWSER WORKFLOW (follow in order)
 1. browser_status — confirm connection + learned origins.
@@ -17,12 +62,13 @@ const BROWSER_WORKFLOW_TEXT = `BROWSER WORKFLOW (follow in order)
 4. browser_plan {program} — fix every warning first. Bare {role, name} steps are first-run friendly; opId/stateId anchors (browser_memory inspect) make later replays more stable; refs are session-scoped only.
 5. browser_task {task, taskKey?, program} — deterministic execution; success is cached so the same task replays next time with zero LLM (browser_run = execute once without cache).
 6. Testing assertions: assertState / assertNode / assertUrl verify outcomes of each step; soft:true records a failure into the report without aborting the run.
-7. On failure read {code, suggestion}:
+7. On failure read {code, suggestion} — recoverable failures may carry a screenshot (screenshotPath + image) showing what the page actually looked like:
    - NO_KNOWN_PATH → browser_learn {url} is a LOCAL gap-filler for the missing region only (bounded BFS, skips destructive ops). It is NOT a prerequisite — most first-run programs never need it;
    - PROGRAM_STUCK → the same click changed nothing after bounded retries; snapshot the page and roll back to details.lastVerifiedStateId, then re-synthesize that step;
    - ORIGIN_MISMATCH → navigate to the program origin before running;
    - TRANSITION_MISMATCH / REPAIR_REQUIRED → browser_snapshot + browser_memory inspect, adjust the failing step, rerun.
    Do not invent selectors; do not add while/for.
+Visual fallback: when the snapshot has no actionable nodes (canvas / WebGL / image captcha), call browser_screenshot to SEE the page instead of guessing selectors.
 Uploads: only files under security.allowedUploadDirs may be attached via browser_upload.
 Secrets: register with browser_vault {action:"register", origin, name, envVar}; use secretRef "{{NAME}}" in fill; never put plaintext in the program.`;
 
@@ -94,6 +140,37 @@ export function createBrowserMcpServer(host: BrowserHost): McpServer {
         text: result.text,
       };
     },
+  });
+
+  register(server, host, {
+    name: 'browser_screenshot',
+    description:
+      '截取当前页面（jpeg，clip 可选）。快照无语义节点时（canvas/验证码/图片渲染）用它“看”页面；失败自截图也会随可恢复错误返回。截图落盘 vision.artifactsDir，超限时仅返回路径。',
+    schema: z.object({
+      clip: z
+        .object({
+          x: z.number().min(0),
+          y: z.number().min(0),
+          width: z.number().min(1),
+          height: z.number().min(1),
+        })
+        .optional()
+        .describe('可选裁剪区域（视口坐标）；会被 vision.maxWidth/maxHeight 钳制'),
+    }),
+    annotations: { readOnlyHint: true },
+    handler: (args) =>
+      host.screenshot({
+        ...(args.clip === undefined
+          ? {}
+          : {
+              clip: {
+                x: args.clip.x,
+                y: args.clip.y,
+                width: args.clip.width,
+                height: args.clip.height,
+              },
+            }),
+      }),
   });
 
   register(server, host, {
@@ -327,10 +404,22 @@ function register<TArgs>(
     async (args: TArgs): Promise<ToolResult> => {
       try {
         const value = await options.handler(args);
-        const formatted = options.format ? options.format(value) : formatValue(value);
-        const structured = toStructured(value);
+        // ADR-0091：提取随附图片（{text, images} 形态），剩余字段走既有文本/结构化路径。
+        const { images: rawImages, value: modelValue } = extractValueImages(value);
+        const formatted = options.format ? options.format(modelValue) : formatValue(modelValue);
+        const structured = toStructured(modelValue);
+        const capped = rawImages.slice(0, host.config.vision.maxImagesPerResult);
         return {
-          content: [{ type: 'text', text: host.redactor.redact(formatted) }],
+          content: [
+            { type: 'text', text: host.redactor.redact(formatted) },
+            ...capped.map(
+              (img): ToolResultContentItem => ({
+                type: 'image',
+                data: img.data,
+                mimeType: img.mimeType,
+              }),
+            ),
+          ],
           ...(structured === null
             ? {}
             : {
@@ -338,7 +427,8 @@ function register<TArgs>(
               }),
         };
       } catch (error) {
-        const payload = isBrowserAgentError(error)
+        const isAgentError = isBrowserAgentError(error);
+        const payload = isAgentError
           ? {
               code: error.code,
               message: error.message,
@@ -350,10 +440,32 @@ function register<TArgs>(
               message: error instanceof Error ? error.message : String(error),
               recoverable: false,
             };
-        const redacted = host.redactor.redactDeep(payload);
+        // ADR-0091：可恢复失败 → 自截图（每任务键 ≤maxFailureShotsPerTask）。
+        //   截图失败静默跳过 —— 它是修复信号，不能成为新的失败源。
+        let shot: { mimeType: string; data: string; path: string } | null = null;
+        if (isAgentError && error.recoverable && host.config.vision.onFailure) {
+          try {
+            shot = await host.failureScreenshot(visionTaskKeyFromArgs(options.name, args));
+          } catch {
+            shot = null;
+          }
+        }
+        const withShot = shot === null ? payload : { ...payload, screenshotPath: shot.path };
+        const redacted = host.redactor.redactDeep(withShot);
         return {
           isError: true,
-          content: [{ type: 'text', text: JSON.stringify(redacted) }],
+          content: [
+            { type: 'text', text: JSON.stringify(redacted) },
+            ...(shot === null
+              ? []
+              : [
+                  {
+                    type: 'image',
+                    data: shot.data,
+                    mimeType: shot.mimeType,
+                  } satisfies ToolResultContentItem,
+                ]),
+          ],
           structuredContent: redacted as Record<string, unknown>,
         };
       }

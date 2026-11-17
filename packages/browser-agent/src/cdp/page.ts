@@ -943,6 +943,54 @@ export class BrowserPage {
     });
   }
 
+  /**
+   * ADR-0091：页面截图（jpeg + clip 钳制，crop 不 resize —— 零依赖纪律）。
+   *   - 调用方 clip 先钳制到 vision.maxWidth/maxHeight；
+   *   - 未给 clip 时截取视口（同样受 max* 钳制）；
+   *   - 返回 base64（无 data: 前缀）与实际截取尺寸。
+   */
+  async captureScreenshot(opts: {
+    clip?: { x: number; y: number; width: number; height: number };
+  }): Promise<{ data: string; mimeType: 'image/jpeg'; width: number; height: number }> {
+    const limits = this.config.vision;
+    const viewport = this.config.browser.viewport;
+    const clip =
+      opts.clip !== undefined
+        ? {
+            x: Math.max(0, Math.round(opts.clip.x)),
+            y: Math.max(0, Math.round(opts.clip.y)),
+            // 显式 clip：同时受 vision.max* 与视口约束（超出视口的区域不可见，无意义）
+            width: Math.max(
+              1,
+              Math.min(Math.round(opts.clip.width), limits.maxWidth, viewport.width),
+            ),
+            height: Math.max(
+              1,
+              Math.min(Math.round(opts.clip.height), limits.maxHeight, viewport.height),
+            ),
+          }
+        : {
+            x: 0,
+            y: 0,
+            width: Math.max(1, Math.min(viewport.width, limits.maxWidth)),
+            height: Math.max(1, Math.min(viewport.height, limits.maxHeight)),
+          };
+    const result = await this.send<{ data?: string }>('Page.captureScreenshot', {
+      format: 'jpeg',
+      quality: Math.max(1, Math.min(100, limits.jpegQuality)),
+      clip: { ...clip, scale: 1 },
+    });
+    if (typeof result?.data !== 'string' || result.data.length === 0) {
+      throw new Error('Page.captureScreenshot returned no data');
+    }
+    return {
+      data: result.data,
+      mimeType: 'image/jpeg',
+      width: clip.width,
+      height: clip.height,
+    };
+  }
+
   private send<T = unknown>(
     method: string,
     params: Record<string, unknown> = {},

@@ -1,4 +1,4 @@
-import { existsSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   attachChrome,
@@ -64,6 +64,17 @@ export interface FrameInfo {
   sessionId: string;
 }
 
+export interface ScreenshotOutput {
+  text: string;
+  path: string;
+  width: number;
+  height: number;
+  /** 落盘文件的原始字节（非 base64 长度）。 */
+  bytes: number;
+  /** 随结果返回的图片（base64）；超限/超数时为空数组，仅落盘。 */
+  images: Array<{ mimeType: string; data: string }>;
+}
+
 export interface BrowserHostOptions {
   config: BrowserAgentConfig;
   logger?: Logger;
@@ -98,6 +109,8 @@ export class BrowserHost {
   private starting: Promise<void> | null = null;
   private lastStateId: string | null = null;
   private lastProbe: ProbeResult | null = null;
+  /** ADR-0091：每任务键的失败自截图计数（成本闸门，配置上限后不再附图）。 */
+  private readonly failureShotCounts = new Map<string, number>();
 
   constructor(options: BrowserHostOptions) {
     this.config = options.config;
@@ -460,6 +473,80 @@ export class BrowserHost {
       throw new BrowserAgentError('PROGRAM_INVALID', 'browser_wait 需要 ms 或 state');
     }
     return this.snapshot({ full: true });
+  }
+
+  /**
+   * ADR-0091：页面截图（browser_screenshot 工具入口）。
+   *   - clip 经 vision.maxWidth/maxHeight 钳制（crop 不 resize，零依赖纪律）；
+   *   - 落盘 artifacts 目录；base64 超过 maxImageBytes 时仅返回路径 + hint（显式降级）。
+   */
+  async screenshot(
+    options: { clip?: { x: number; y: number; width: number; height: number } | undefined } = {},
+  ): Promise<ScreenshotOutput> {
+    const page = await this.getPage();
+    const shot = await page.captureScreenshot({
+      ...(options.clip === undefined ? {} : { clip: options.clip }),
+    });
+    const saved = this.saveScreenshot(shot.data);
+    const overBytes = shot.data.length > this.config.vision.maxImageBytes;
+    const images = overBytes ? [] : [{ mimeType: shot.mimeType, data: shot.data }];
+    const text =
+      `[screenshot ${saved.path}] ${shot.width}x${shot.height} jpeg ${saved.bytes}B` +
+      (overBytes
+        ? ` — base64 超过 maxImageBytes(${this.config.vision.maxImageBytes})，未随结果携带图片，请按路径查看`
+        : '');
+    return {
+      text,
+      path: saved.path,
+      width: shot.width,
+      height: shot.height,
+      bytes: saved.bytes,
+      images,
+    };
+  }
+
+  /**
+   * ADR-0091：可恢复失败后的自截图（MCP server 错误路径调用，修复链路输入）。
+   *   - 每任务键受 maxFailureShotsPerTask 闸门（成本控制）；
+   *   - 浏览器未启动 / 已断开时静默跳过：截图是增强信号，不能成为新的失败源；
+   *   - 不走 getPage()（会自动拉起浏览器）。
+   */
+  async failureScreenshot(taskKey: string): Promise<{
+    mimeType: string;
+    data: string;
+    path: string;
+  } | null> {
+    if (!this.config.vision.onFailure) return null;
+    const used = this.failureShotCounts.get(taskKey) ?? 0;
+    if (used >= this.config.vision.maxFailureShotsPerTask) return null;
+    this.failureShotCounts.set(taskKey, used + 1);
+    if (this.failureShotCounts.size > 256) {
+      const first = this.failureShotCounts.keys().next();
+      if (!first.done) this.failureShotCounts.delete(first.value);
+    }
+    const page = this.page;
+    if (page === null) return null;
+    try {
+      const shot = await page.captureScreenshot({});
+      const saved = this.saveScreenshot(shot.data);
+      return { mimeType: shot.mimeType, data: shot.data, path: saved.path };
+    } catch (error) {
+      this.logger.warn('失败自截图未产出（忽略，不影响原错误）', {
+        error: errorMessage(error),
+      });
+      return null;
+    }
+  }
+
+  /** 落盘截图到 vision.artifactsDir；返回 {path, bytes}。 */
+  private saveScreenshot(base64: string): { path: string; bytes: number } {
+    const dir = this.config.vision.artifactsDir;
+    mkdirSync(dir, { recursive: true });
+    const name = `screenshot-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.jpeg`;
+    const path = join(dir, name);
+    const buffer = Buffer.from(base64, 'base64');
+    writeFileSync(path, buffer);
+    return { path, bytes: buffer.byteLength };
   }
 
   async learn(options: {

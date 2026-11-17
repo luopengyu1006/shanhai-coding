@@ -72,6 +72,28 @@ export interface BrowserAgentConfig {
     /** Linux 无 secret-tool 时是否允许退化到 0600 明文文件；默认关闭，改为拒绝写入。 */
     allowPlaintextFallback: boolean;
   };
+  /**
+   * ADR-0091 视觉链路：截图产出与上限。
+   *   - 缩放策略 = CDP clip 钳制（crop 不 resize，零依赖纪律）；
+   *   - 截图是新增泄漏面：redactor 无法扫描图片，开附件门控前自行确认目标页面敏感度。
+   */
+  vision: {
+    /** 截图落盘目录（browser_screenshot / 失败自截图共用）。 */
+    artifactsDir: string;
+    /** jpeg 质量（1-100）。 */
+    jpegQuality: number;
+    /** 单图最大宽/高（px）——clip 钳制上限。 */
+    maxWidth: number;
+    maxHeight: number;
+    /** 单图 base64 字节上限；超限返回 path-only + hint（数据仍落盘）。 */
+    maxImageBytes: number;
+    /** 单条工具结果最多携带图片数；超出仅落盘并提示路径。 */
+    maxImagesPerResult: number;
+    /** 可恢复失败时是否自动附截图（修复链路输入）。 */
+    onFailure: boolean;
+    /** 每任务键失败截图上限（成本闸门，超出后不再附图）。 */
+    maxFailureShotsPerTask: number;
+  };
   logging: {
     level: LogLevel;
   };
@@ -153,6 +175,16 @@ export function defaultConfig(homeDir = homedir()): BrowserAgentConfig {
       dir: join(codel, 'browser-vault'),
       serviceName: 'codel-browser',
       allowPlaintextFallback: false,
+    },
+    vision: {
+      artifactsDir: join(codel, 'browser-artifacts'),
+      jpegQuality: 80,
+      maxWidth: 1280,
+      maxHeight: 1280,
+      maxImageBytes: 1_500_000,
+      maxImagesPerResult: 2,
+      onFailure: true,
+      maxFailureShotsPerTask: 2,
     },
     logging: {
       level: 'info',
@@ -525,6 +557,67 @@ export function mergeConfig(
     );
   }
 
+  // ADR-0091：vision 段（截图产出与上限）
+  const vision = section(raw, 'vision', warnings);
+  if (vision) {
+    out.vision.artifactsDir = readString(
+      vision,
+      'artifactsDir',
+      out.vision.artifactsDir,
+      'vision.artifactsDir',
+      warnings,
+    );
+    out.vision.jpegQuality = readPositive(
+      vision,
+      'jpegQuality',
+      out.vision.jpegQuality,
+      'vision.jpegQuality',
+      warnings,
+    );
+    out.vision.maxWidth = readPositive(
+      vision,
+      'maxWidth',
+      out.vision.maxWidth,
+      'vision.maxWidth',
+      warnings,
+    );
+    out.vision.maxHeight = readPositive(
+      vision,
+      'maxHeight',
+      out.vision.maxHeight,
+      'vision.maxHeight',
+      warnings,
+    );
+    out.vision.maxImageBytes = readPositive(
+      vision,
+      'maxImageBytes',
+      out.vision.maxImageBytes,
+      'vision.maxImageBytes',
+      warnings,
+    );
+    out.vision.maxImagesPerResult = readPositive(
+      vision,
+      'maxImagesPerResult',
+      out.vision.maxImagesPerResult,
+      'vision.maxImagesPerResult',
+      warnings,
+    );
+    out.vision.onFailure = readBool(
+      vision,
+      'onFailure',
+      out.vision.onFailure,
+      'vision.onFailure',
+      warnings,
+    );
+    out.vision.maxFailureShotsPerTask = readPositive(
+      vision,
+      'maxFailureShotsPerTask',
+      out.vision.maxFailureShotsPerTask,
+      'vision.maxFailureShotsPerTask',
+      warnings,
+    );
+  }
+
   const logging = section(raw, 'logging', warnings);
   if (logging) {
     out.logging.level = readEnum(
@@ -613,6 +706,12 @@ function applyEnvOverrides(
   bool('VAULT_ALLOW_PLAINTEXT', (value) => {
     config.vault.allowPlaintextFallback = value;
   });
+  str('VISION_ARTIFACTS_DIR', (value) => {
+    config.vision.artifactsDir = value;
+  });
+  bool('VISION_ON_FAILURE', (value) => {
+    config.vision.onFailure = value;
+  });
   num(
     'ACTION_TIMEOUT_MS',
     (value) => {
@@ -644,6 +743,7 @@ function expandPaths(config: BrowserAgentConfig, homeDir: string): void {
   config.browser.crawlProfileDir = expandPath(config.browser.crawlProfileDir, homeDir);
   config.memory.dir = expandPath(config.memory.dir, homeDir);
   config.vault.dir = expandPath(config.vault.dir, homeDir);
+  config.vision.artifactsDir = expandPath(config.vision.artifactsDir, homeDir);
   config.security.allowedUploadDirs = config.security.allowedUploadDirs.map((dir) =>
     expandPath(dir, homeDir),
   );

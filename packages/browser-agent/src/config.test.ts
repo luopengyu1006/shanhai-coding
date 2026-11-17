@@ -20,6 +20,14 @@ describe('config', () => {
     expect(loaded.config.browser.mode).toBe('managed');
     expect(loaded.config.perception.quietMs).toBe(120);
     expect(loaded.config.memory.dir).toBe(join(home, '.codel', 'browser-memory'));
+    expect(loaded.config.vision.artifactsDir).toBe(join(home, '.codel', 'browser-artifacts'));
+    expect(loaded.config.vision.jpegQuality).toBe(80);
+    expect(loaded.config.vision.maxWidth).toBe(1280);
+    expect(loaded.config.vision.maxHeight).toBe(1280);
+    expect(loaded.config.vision.maxImageBytes).toBe(1_500_000);
+    expect(loaded.config.vision.maxImagesPerResult).toBe(2);
+    expect(loaded.config.vision.onFailure).toBe(true);
+    expect(loaded.config.vision.maxFailureShotsPerTask).toBe(2);
     expect(loaded.warnings).toEqual([]);
   });
 
@@ -30,6 +38,7 @@ describe('config', () => {
       JSON.stringify({
         browser: { headless: true, viewport: { width: 1440 } },
         perception: { quietMs: 50 },
+        vision: { jpegQuality: 60, onFailure: false },
         unknownSection: { a: 1 },
       }),
       'utf8',
@@ -39,6 +48,10 @@ describe('config', () => {
     expect(loaded.config.browser.viewport.width).toBe(1440);
     expect(loaded.config.browser.viewport.height).toBe(800);
     expect(loaded.config.perception.quietMs).toBe(50);
+    // ADR-0091：vision 段合并，未给字段保持默认
+    expect(loaded.config.vision.jpegQuality).toBe(60);
+    expect(loaded.config.vision.onFailure).toBe(false);
+    expect(loaded.config.vision.maxWidth).toBe(1280);
     expect(loaded.warnings).toEqual([]);
   });
 
@@ -72,6 +85,8 @@ describe('config', () => {
         CODEL_BROWSER_VAULT_ALLOW_PLAINTEXT: '1',
         CODEL_BROWSER_ACTION_TIMEOUT_MS: '2500',
         CODEL_BROWSER_LOG_LEVEL: 'debug',
+        CODEL_BROWSER_VISION_ARTIFACTS_DIR: join(home, 'shots'),
+        CODEL_BROWSER_VISION_ON_FAILURE: '0',
       },
     });
     expect(loaded.config.browser.headless).toBe(true);
@@ -81,6 +96,8 @@ describe('config', () => {
     expect(loaded.config.vault.allowPlaintextFallback).toBe(true);
     expect(loaded.config.execution.actionTimeoutMs).toBe(2500);
     expect(loaded.config.logging.level).toBe('debug');
+    expect(loaded.config.vision.artifactsDir).toBe(join(home, 'shots'));
+    expect(loaded.config.vision.onFailure).toBe(false);
   });
 
   it('expands ~ in paths', () => {

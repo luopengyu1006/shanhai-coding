@@ -249,24 +249,27 @@ W10 端到端验收 ────────────────────
 - **验收**：①「2MB 以上自动压缩」断言；②「vision token 受控」断言；③ 粘贴事件测试
 - **边界**：**不碰 `contracts`**——`ContentPart`/`ImageSource` 已定义好（这是本卡成本低的原因）
 
-#### M4-14-a · provider 侧 image 序列化 · **2.5 人日** · [已验证：contract 有 type，provider 未接]
+#### M4-14-a · provider 侧 image 序列化 · **2.5 人日** · [已完成（2026-11-17，ADR-0091）]
 
 - **交付物**：OpenAI-compatible 与 Anthropic 两个 provider 把 `LlmMessagePart{type:'image'}` 映射到各自线格式（`image_url` / source block）
 - **验收**：**两个 provider 各一组序列化快照测试** + 「不支持 vision 的模型收到 image part 时显式报错而非静默丢弃」（呼应 ADR-0018「消除静默假实现」纪律）
 - **依赖**：M4-18-a（先有真实 image part 流）
 - **边界**：不做截图产出（属 M4-14-b）
+- **实际落地**：openai-compatible 侧 §M4-18-a 已先行接线；本波补齐 **tool 角色带图展开**（`[tool(纯文本), user(image_url)]`，线格式层 flatMap，不进 messageLog）与 **Anthropic user/tool_result image block**（tool_result content 数组原生内嵌）。vision 能力探测以 `attachToolImages` 门控替代（默认关，`SHANHAI_TOOL_IMAGES=1`；关闭时 `[screenshot <path>]` 标记保留 —— 显式降级，见 ADR-0091 决策 5）。
 
-#### M4-14-b · 截图产出 + 截图缩放/上限 · **2 人日**
+#### M4-14-b · 截图产出 + 截图缩放/上限 · **2 人日** · [已完成（2026-11-17，ADR-0091）]
 
 - **交付物**：`packages/browser-agent` 新增 `browser_screenshot`（`Page.captureScreenshot` + clip，落 `~/.codel/browser-artifacts`）→ `ImageSource:'screenshot'` → 落 `ContentPart`；缩放与每轮上限
 - **验收**：缩放比例测试 + 每轮上限截断测试 + 超限时走 artifact 外置
 - **依赖**：M4-12-a；工具结果携带图片需先补 `ToolResultContent` image kind（见 M4-14-c）
+- **实际落地**：缩放策略 = **CDP clip 钳制（crop 不 resize）+ jpeg quality**（零依赖纪律，不引入图像处理库）；上限 = `vision.maxImagesPerResult`（默认 2）/ `maxImageBytes`（默认 1.5MB，超限返回 path-only + hint）；**失败自截图**：可恢复错误自动附图，每任务键 ≤ `maxFailureShotsPerTask`（默认 2）。真实 Chrome 集成测试覆盖落盘 + jpeg 魔数 + 闸门。
 
-#### M4-14-c · §14.4 七步流程回路编排 · **3 人日**
+#### M4-14-c · §14.4 七步流程回路编排 · **3 人日** · [已完成（v1 = 诊断增强，2026-11-17，ADR-0091）]
 
 - **交付物**：`orchestrator` 接线「修改代码 → 截图 → vision 路由 → 模型判断 → 迭代」；同时补 `ToolResultContent` image kind、MCP 工具结果图片透传、Anthropic image 映射（工具来源截图与用户上传是两条链路）
 - **验收**：**七步流程端到端测试（MockProvider 驱动）** + vision 模型路由选择测试 + 工具结果图片不被静默丢弃
 - **依赖**：M4-14-a、M4-14-b
+- **实际落地**：v1 范围 = **vision 修复诊断**（失败 + 截图 → `providers.chat({role:'vision'})` 一次诊断 → `[vision-repair]` 文本回灌，每任务键 ≤2 次；`SHANHAI_VISION_REPAIR=1` 开启）+ 全链路图片回传（MCP `callToolWithMedia` → `Ok/Err.media` → pipeline → `kind:'image'` → tool 消息 parts）。**不做自动重执行**（vision-patched 程序的权限复审留给 v2，见 ADR-0091 决策 8）；transcript 落盘剥离 tool 图片 parts。
 
 #### M4-16 · 视觉 oscillation LoopGuard · **1.5 人日** · [已验证：oscillation 机制已存在]
 

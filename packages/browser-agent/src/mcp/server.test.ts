@@ -154,4 +154,108 @@ describe('MCP server', () => {
       await server.close();
     }
   });
+
+  // ─── ADR-0091：截图产出 + 失败自截图 ───────────────────────────────
+
+  it('browser_screenshot 注册为 readOnly 并随结果返回 image content', async () => {
+    const host = fakeHost();
+    host.screenshot = async () => ({
+      text: '[screenshot /tmp/shots/a.jpeg] 1280x800 jpeg 12B',
+      path: '/tmp/shots/a.jpeg',
+      width: 1280,
+      height: 800,
+      bytes: 12,
+      images: [{ mimeType: 'image/jpeg', data: 'QUJD' }],
+    });
+    const { client, server } = await connect(host);
+    try {
+      const tools = (await client.listTools()).tools;
+      const shot = tools.find((tool) => tool.name === 'browser_screenshot');
+      expect(shot?.annotations?.readOnlyHint).toBe(true);
+
+      const result = (await client.callTool({
+        name: 'browser_screenshot',
+        arguments: {},
+      })) as {
+        content: Array<{ type: string; text?: string; data?: string; mimeType?: string }>;
+        structuredContent?: Record<string, unknown>;
+      };
+      const image = result.content.find((item) => item.type === 'image');
+      expect(image?.data).toBe('QUJD');
+      expect(image?.mimeType).toBe('image/jpeg');
+      expect(result.content[0]?.text).toContain('[screenshot /tmp/shots/a.jpeg]');
+      // structuredContent 不携带 base64（images 已被剥出 value）
+      expect(JSON.stringify(result.structuredContent)).not.toContain('QUJD');
+      expect(result.structuredContent).toMatchObject({ path: '/tmp/shots/a.jpeg' });
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
+  it('可恢复失败 → 附自截图 + screenshotPath；上限后不再附图', async () => {
+    const host = fakeHost();
+    let shots = 0;
+    host.task = async () => {
+      throw new BrowserAgentError('PROGRAM_STUCK', 'stuck after retries', { recoverable: true });
+    };
+    host.failureScreenshot = async (taskKey: string) => {
+      expect(taskKey).toBe('login');
+      shots += 1;
+      // MCP SDK 校验 base64：用合法编码
+      return {
+        mimeType: 'image/jpeg',
+        data: Buffer.from(`shot${shots}`).toString('base64'),
+        path: `/tmp/shots/f${shots}.jpeg`,
+      };
+    };
+    const { client, server } = await connect(host);
+    try {
+      const call = () =>
+        client.callTool({
+          name: 'browser_task',
+          arguments: { task: 'login', program: {} },
+        }) as Promise<{
+          isError?: boolean;
+          content: Array<{ type: string; text?: string; data?: string }>;
+        }>;
+
+      const first = await call();
+      expect(first.isError).toBe(true);
+      const payload = JSON.parse(first.content[0]?.text ?? '{}') as Record<string, unknown>;
+      expect(payload['code']).toBe('PROGRAM_STUCK');
+      expect(payload['screenshotPath']).toBe('/tmp/shots/f1.jpeg');
+      expect(first.content.some((item) => item.type === 'image')).toBe(true);
+
+      // 任务键相同 → 计数推进；伪 host 直接返回（真实 host 有 maxFailureShotsPerTask 闸门）
+      const second = await call();
+      expect(second.content.some((item) => item.type === 'image')).toBe(true);
+      expect(shots).toBe(2);
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
+  it('不可恢复失败（recoverable=false）不触发自截图', async () => {
+    const host = fakeHost();
+    host.task = async () => {
+      throw new BrowserAgentError('PROGRAM_INVALID', 'bad program');
+    };
+    host.failureScreenshot = async () => {
+      throw new Error('must not be called');
+    };
+    const { client, server } = await connect(host);
+    try {
+      const result = (await client.callTool({
+        name: 'browser_task',
+        arguments: { task: 'x' },
+      })) as { isError?: boolean; content: Array<{ type: string }> };
+      expect(result.isError).toBe(true);
+      expect(result.content.every((item) => item.type === 'text')).toBe(true);
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
 });

@@ -274,4 +274,42 @@ describe.skipIf(CHROME_PATH === null)('BrowserHost integration (real Chrome)', (
     expect(snapshot.text).toContain('Inner Frame Content');
     expect(snapshot.text).toContain('button "Inner Button"');
   }, 120_000);
+
+  // ─── ADR-0091：截图产出 + 失败自截图（真实 Chrome） ──────────────────
+
+  it('browser_screenshot: 真实截图落盘 + clip 钳制 + base64 可解码', async () => {
+    const base = `http://127.0.0.1:${appPort}`;
+    await host.navigate(`${base}/`);
+    const shot = await host.screenshot({
+      clip: { x: 0, y: 0, width: 5000, height: 4000 },
+    });
+    // defaultConfig：viewport 1280x800；clip 被 maxWidth/maxHeight=1280 钳制
+    expect(shot.width).toBe(1280);
+    expect(shot.height).toBe(800);
+    expect(shot.path.startsWith(home)).toBe(true);
+    expect(shot.bytes).toBeGreaterThan(0);
+    // 落盘文件存在且与 base64 解码一致（jpeg 魔数 FF D8）
+    const file = await import('node:fs/promises').then((fs) => fs.readFile(shot.path));
+    expect(file[0]).toBe(0xff);
+    expect(file[1]).toBe(0xd8);
+    expect(Buffer.from(shot.images[0]?.data ?? '', 'base64').subarray(0, 2)).toEqual(
+      file.subarray(0, 2),
+    );
+    expect(shot.text).toContain(`[screenshot ${shot.path}]`);
+  }, 120_000);
+
+  it('失败自截图：PROGRAM_STUCK 类可恢复错误附图且受每任务上限约束', async () => {
+    const base = `http://127.0.0.1:${appPort}`;
+    await host.navigate(`${base}/`);
+    // 用 host.failureScreenshot 直接验证真实链路（浏览器存活 → 截图产出）
+    const first = await host.failureScreenshot('it-vision-key');
+    expect(first).not.toBeNull();
+    expect(first?.path.startsWith(home)).toBe(true);
+    expect(Buffer.from(first?.data ?? '', 'base64').length).toBeGreaterThan(0);
+    // 默认 maxFailureShotsPerTask=2：第三张起被闸门拦下（显式降级）
+    const second = await host.failureScreenshot('it-vision-key');
+    expect(second).not.toBeNull();
+    const third = await host.failureScreenshot('it-vision-key');
+    expect(third).toBeNull();
+  }, 120_000);
 });
