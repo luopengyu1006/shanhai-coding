@@ -91,7 +91,14 @@ export type SessionEvent =
             preview: string;
             totalBytes: number;
           }
-        | { kind: 'view'; text: string; envelope: ViewEnvelope };
+        | { kind: 'view'; text: string; envelope: ViewEnvelope }
+        // ADR-0091：带图片的工具结果（截图）；text 始终含 [screenshot <path>] 标记。
+        | {
+            kind: 'image';
+            text: string;
+            images: Array<{ mimeType: string; data: string }>;
+            path?: string;
+          };
       isError: boolean;
       durationMs: number;
       at: IsoTimestamp;

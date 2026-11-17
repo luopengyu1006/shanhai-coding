@@ -568,8 +568,18 @@ export interface ToolExecutionContext {
   startTime: number;
 }
 
-export type Ok<T> = { ok: true; value: T };
-export type Err<E> = { ok: false; error: E };
+/**
+ * ADR-0091：工具结果随附媒体（当前仅图片）。
+ *   data 为 base64（无 data: 前缀）。MCP isError 错误结果同样可携带
+ *   （浏览器失败自截图），因此 Ok / Err 两个分支都有可选 media。
+ */
+export interface ToolResultMedia {
+  mimeType: string;
+  data: string;
+}
+
+export type Ok<T> = { ok: true; value: T; media?: ToolResultMedia[] };
+export type Err<E> = { ok: false; error: E; media?: ToolResultMedia[] };
 export type ToolResult<T> = Ok<T> | Err<Error>;
 
 export interface Tool<I = unknown, O = unknown> {

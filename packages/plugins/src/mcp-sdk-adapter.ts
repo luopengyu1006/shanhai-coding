@@ -26,6 +26,7 @@ import type {
   McpToolInfo,
 } from '@shanhai/contracts';
 import type { McpTransportAdapter } from './mcp-bridge.ts';
+import { type McpToolMediaOutput, parseMcpCallResult } from './mcp-media.ts';
 
 export interface McpSdkAdapterOptions {
   /** SDK 默认 fetch（默认 = globalThis.fetch）；测试可注入 fake */
@@ -117,24 +118,19 @@ export abstract class McpSdkAdapter implements McpTransportAdapter {
     return out;
   }
 
-  async callTool(name: string, args: unknown): Promise<unknown> {
+  /** ADR-0091：带媒体（图片）的工具调用；isError 抛 McpToolError（携带 media）。 */
+  async callToolWithMedia(name: string, args: unknown): Promise<McpToolMediaOutput> {
     const result = (await this.client.callTool({ name, arguments: args as never })) as {
-      content?: Array<{ type?: string; text?: string }>;
+      content?: Array<{ type?: string; text?: string; data?: string; mimeType?: string }>;
       structuredContent?: unknown;
       isError?: boolean;
     };
-    if (result.isError === true) {
-      const msg = (result.content ?? [])
-        .filter((c) => c.type === 'text' && typeof c.text === 'string')
-        .map((c) => c.text as string)
-        .join('\n');
-      throw new Error(`mcp tool ${this.config.id}:${name} failed: ${msg || 'unknown'}`);
-    }
-    if (result.structuredContent !== undefined) return result.structuredContent;
-    const texts = (result.content ?? [])
-      .filter((c) => c.type === 'text' && typeof c.text === 'string')
-      .map((c) => c.text as string);
-    return texts.length > 0 ? texts.join('\n') : (result.content ?? null);
+    return parseMcpCallResult(this.config.id, name, result);
+  }
+
+  async callTool(name: string, args: unknown): Promise<unknown> {
+    const out = await this.callToolWithMedia(name, args);
+    return out.value;
   }
 
   async readResource(uri: string): Promise<{ content: string; mimeType?: string }> {

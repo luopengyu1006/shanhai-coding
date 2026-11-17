@@ -232,8 +232,42 @@ function buildAnthropicAssistantMessage(obj: Record<string, unknown>): Record<st
   return { role: 'assistant', content: blocks };
 }
 
+// ADR-0091：LlmMessagePart[] → Anthropic content blocks（text / image）。
+//   Anthropic image block：{ type:'image', source:{ type:'base64', media_type, data } }。
+function anthropicContentBlocks(parts: unknown): Array<Record<string, unknown>> | null {
+  if (!Array.isArray(parts) || parts.length === 0) return null;
+  return parts.map((raw) => {
+    const part = raw as { type?: string; text?: string; mimeType?: string; data?: string };
+    if (part?.type === 'image' && typeof part.data === 'string') {
+      return {
+        type: 'image',
+        source: {
+          type: 'base64',
+          media_type: typeof part.mimeType === 'string' ? part.mimeType : 'image/png',
+          data: part.data,
+        },
+      };
+    }
+    return { type: 'text', text: typeof part?.text === 'string' ? part.text : '' };
+  });
+}
+
 function buildAnthropicToolResultMessage(obj: Record<string, unknown>): Record<string, unknown> {
   // OpenAI tool 消息 → Anthropic user message（含 tool_result block）
+  // ADR-0091：tool_result.content 数组原生支持 image block —— 工具结果截图直接内嵌。
+  const blocks = anthropicContentBlocks(obj['parts']);
+  if (blocks !== null) {
+    return {
+      role: 'user',
+      content: [
+        {
+          type: 'tool_result',
+          tool_use_id: obj['toolCallId'] ?? '',
+          content: blocks,
+        },
+      ],
+    };
+  }
   return {
     role: 'user',
     content: [
@@ -247,6 +281,11 @@ function buildAnthropicToolResultMessage(obj: Record<string, unknown>): Record<s
 }
 
 function buildAnthropicUserMessage(obj: Record<string, unknown>): Record<string, unknown> {
+  // §M4-18-a / ADR-0091：parts 优先 → content blocks（text / image）。
+  const blocks = anthropicContentBlocks(obj['parts']);
+  if (blocks !== null) {
+    return { role: 'user', content: blocks };
+  }
   return {
     role: 'user',
     content: typeof obj['content'] === 'string' ? obj['content'] : '',

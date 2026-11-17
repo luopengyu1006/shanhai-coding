@@ -28,6 +28,7 @@ import type {
   ToolManifest,
   ToolResult,
 } from '@shanhai/contracts';
+import { McpToolError, type McpToolMediaOutput } from './mcp-media.ts';
 import { createMcpSdkAdapter } from './mcp-sdk-adapter.ts';
 import { StdioMcpClient, type StdioSpawnFn } from './mcp-stdio-client.ts';
 
@@ -44,6 +45,11 @@ export interface McpTransportAdapter {
   listResources(): Promise<McpResourceInfo[]>;
   listPrompts(): Promise<McpPromptInfo[]>;
   callTool(name: string, args: unknown): Promise<unknown>;
+  /** ADR-0091：带媒体（图片）的调用；未实现的适配器由 bridge 兜底（media=[]）。 */
+  callToolWithMedia?(
+    name: string,
+    args: unknown,
+  ): Promise<import('./mcp-media.ts').McpToolMediaOutput>;
   readResource?(uri: string): Promise<{ content: string; mimeType?: string }>;
   // H-3 / ADR-0030：§9.5 规则 6 prompts → 斜杠命令映射需要按名渲染
   getPrompt?(
@@ -92,6 +98,9 @@ export class StdioMcpAdapter implements McpTransportAdapter {
   }
   async callTool(name: string, args: unknown): Promise<unknown> {
     return this.client.callTool(name, args);
+  }
+  async callToolWithMedia(name: string, args: unknown): Promise<McpToolMediaOutput> {
+    return this.client.callToolWithMedia(name, args);
   }
   async readResource(uri: string): Promise<{ content: string; mimeType?: string }> {
     // H-3 / ADR-0030：stdio 路径真接 JSON-RPC `resources/read` —— 与 SDK 路径（SSE/streamable_http）
@@ -341,8 +350,26 @@ export class McpBridge {
 
   async callTool(serverId: string, name: string, args: unknown): Promise<unknown> {
     const adapter = this.adapters.get(serverId);
-    if (!adapter) throw new Error(`mcp server not connected: ${serverId}`);
+    if (!adapter) {
+      throw new Error(`mcp server not attached: ${serverId}`);
+    }
     return adapter.callTool(name, args);
+  }
+
+  /** ADR-0091：带媒体的调用。适配器未实现时退田 callTool（media=[]，显式无图）。 */
+  async callToolWithMedia(
+    serverId: string,
+    name: string,
+    args: unknown,
+  ): Promise<McpToolMediaOutput> {
+    const adapter = this.adapters.get(serverId);
+    if (!adapter) {
+      throw new Error(`mcp server not attached: ${serverId}`);
+    }
+    if (adapter.callToolWithMedia !== undefined) {
+      return adapter.callToolWithMedia(name, args);
+    }
+    return { value: await adapter.callTool(name, args), media: [] };
   }
 
   // §9.5 规则 6 + §9.8：prompts/get —— 斜杠命令触发时调
@@ -470,9 +497,22 @@ export class McpBridge {
         _ctx: ToolExecutionContext,
       ): Promise<ToolResult<unknown>> {
         try {
-          const result = await self.callTool(serverId, originalName, input);
-          return { ok: true, value: result };
+          // ADR-0091：走带媒体路径；media 进 ToolResult.Ok.media（单向可选字段）。
+          const out = await self.callToolWithMedia(serverId, originalName, input);
+          return {
+            ok: true,
+            value: out.value,
+            ...(out.media.length > 0 ? { media: out.media } : {}),
+          };
         } catch (e) {
+          // isError 的 MCP 结果（如浏览器失败自截图）携带 media，不能只丢文本。
+          if (e instanceof McpToolError) {
+            return {
+              ok: false,
+              error: e,
+              ...(e.media.length > 0 ? { media: e.media } : {}),
+            };
+          }
           return { ok: false, error: e as Error };
         }
       },

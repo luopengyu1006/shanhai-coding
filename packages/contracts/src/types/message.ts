@@ -80,6 +80,19 @@ export type ToolResultContent =
       text: string;
       /** 给人看的结构化视图；不进 prompt。 */
       envelope: ViewEnvelope;
+    }
+  /**
+   * ADR-0091：带图片的工具结果（浏览器截图等）。
+   *   - text 与 inline 同语义（模型可见、受截断策略约束），且始终含
+   *     `[screenshot <path>]` 标记 —— 关闭图片附件门控时模型仍被告知；
+   *   - images 为 base64（无 data: 前缀），由工具源头按上限裁剪；
+   *   - path 为落盘路径（artifacts 目录），供 UI 预览 / 人工核查。
+   */
+  | {
+      kind: 'image';
+      text: string;
+      images: Array<{ mimeType: string; data: string }>;
+      path?: string;
     };
 
 export interface MessageMeta {

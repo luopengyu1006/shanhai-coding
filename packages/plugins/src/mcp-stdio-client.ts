@@ -23,6 +23,7 @@ import type {
   McpServerStatus,
   McpToolInfo,
 } from '@shanhai/contracts';
+import { type McpToolMediaOutput, parseMcpCallResult } from './mcp-media.ts';
 
 export const MCP_PROTOCOL_VERSION = '2024-11-05' as const;
 export const MCP_CLIENT_NAME = 'shanhai-cli';
@@ -323,7 +324,11 @@ export class StdioMcpClient {
     return (await this._request('prompts/get', { name, arguments: args })) as McpGetPromptResult;
   }
 
-  async callTool(name: string, args: unknown): Promise<unknown> {
+  /**
+   * ADR-0091：带媒体（图片）的工具调用。isError 结果抛 McpToolError（携带 media）。
+   *   新代码优先用本方法；旧 callTool 保持原签名与语义（media 被丢弃）。
+   */
+  async callToolWithMedia(name: string, args: unknown): Promise<McpToolMediaOutput> {
     if (this._status !== 'connected') {
       throw new Error(`mcp server not connected: ${this.config.id} (status=${this._status})`);
     }
@@ -331,24 +336,12 @@ export class StdioMcpClient {
       name,
       arguments: args,
     })) as McpCallToolResult;
-    if (result.isError === true) {
-      const msg = (result.content ?? [])
-        .filter(
-          (c): c is { type: string; text: string; data?: string; mimeType?: string } =>
-            c.type === 'text' && typeof c.text === 'string',
-        )
-        .map((c) => c.text)
-        .join('\n');
-      throw new Error(`mcp tool ${this.config.id}:${name} failed: ${msg || 'unknown'}`);
-    }
-    // 返回结构化结果（若有 structuredContent）或文本连接
-    if (result.structuredContent !== undefined) return result.structuredContent;
-    const texts = (result.content ?? [])
-      .filter(
-        (c): c is { type: string; text: string } => c.type === 'text' && typeof c.text === 'string',
-      )
-      .map((c) => c.text);
-    return texts.length > 0 ? texts.join('\n') : (result.content ?? null);
+    return parseMcpCallResult(this.config.id, name, result);
+  }
+
+  async callTool(name: string, args: unknown): Promise<unknown> {
+    const out = await this.callToolWithMedia(name, args);
+    return out.value;
   }
 
   // §9.5 状态查询

@@ -46,6 +46,25 @@ describe('token estimator', () => {
     expect(t).toBeGreaterThan(0);
   });
 
+  // ADR-0091：图片按 IMAGE_TOKEN_ESTIMATE 计数（此前计 0 → 预算低估）
+  it('estimateMessageTokens: image part 按固定估算，base64 不当文本折算', () => {
+    const textOnly = estimateMessagesTokens([
+      { role: 'user', content: '', parts: [{ type: 'text', text: 'see this' }] },
+    ]);
+    const withImage = estimateMessagesTokens([
+      {
+        role: 'user',
+        content: '',
+        parts: [
+          { type: 'text', text: 'see this' },
+          { type: 'image', mimeType: 'image/jpeg', data: 'A'.repeat(400_000) },
+        ],
+      },
+    ]);
+    // 同文本 + 多一张图：差值恰好为固定估算（base64 字符数不参与）
+    expect(withImage - textOnly).toBe(258);
+  });
+
   it('estimateToolsTokens counts descriptions and schemas', () => {
     const tools: LlmToolSchema[] = [
       {

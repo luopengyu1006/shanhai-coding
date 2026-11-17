@@ -319,4 +319,69 @@ describe('AnthropicProvider unit tests (L4.1 / ADR-0033 §2 L4.1)', () => {
     expect(headers['anthropic-version']).toBe('2023-06-01');
     expect(headers['content-type']).toBe('application/json');
   });
+
+  // ─── ADR-0091：image parts → Anthropic content blocks ────────────────
+
+  it('user 消息 parts（text+image）→ content blocks（image source base64）', () => {
+    const body = _internals.buildAnthropicMessagesBody(
+      {
+        role: 'executor',
+        messages: [
+          {
+            role: 'user',
+            parts: [
+              { type: 'text', text: '看这张图' },
+              { type: 'image', mimeType: 'image/jpeg', data: 'QUJD' },
+            ],
+          },
+        ] as LlmMessage[],
+        meta: chatMeta(),
+      },
+      'claude-sonnet-4-5',
+    );
+    const blocks = body.messages[0]?.['content'] as Array<Record<string, unknown>>;
+    expect(blocks).toHaveLength(2);
+    expect(blocks[0]).toEqual({ type: 'text', text: '看这张图' });
+    expect(blocks[1]?.['type']).toBe('image');
+    const source = blocks[1]?.['source'] as Record<string, unknown>;
+    expect(source).toEqual({ type: 'base64', media_type: 'image/jpeg', data: 'QUJD' });
+  });
+
+  it('tool_result parts（text+image）→ tool_result content 数组内嵌 image block', () => {
+    const body = _internals.buildAnthropicMessagesBody(
+      {
+        role: 'executor',
+        messages: [
+          { role: 'user', content: 'go' },
+          {
+            role: 'tool',
+            content: '[screenshot /tmp/s.jpeg] done',
+            toolCallId: 'tu1' as never,
+            name: 'browser_screenshot' as never,
+            parts: [
+              { type: 'text', text: '[screenshot /tmp/s.jpeg] done' },
+              { type: 'image', mimeType: 'image/jpeg', data: 'REVG' },
+            ],
+          },
+        ] as LlmMessage[],
+        meta: chatMeta(),
+      },
+      'claude-sonnet-4-5',
+    );
+    const toolUserMsg = body.messages[1];
+    expect(toolUserMsg?.['role']).toBe('user');
+    const outer = toolUserMsg?.['content'] as Array<Record<string, unknown>>;
+    const toolResult = outer.find((b) => b['type'] === 'tool_result');
+    expect(toolResult).toBeDefined();
+    const inner = toolResult?.['content'] as Array<Record<string, unknown>>;
+    expect(inner).toHaveLength(2);
+    expect(inner.find((b) => b['type'] === 'text')).toMatchObject({
+      type: 'text',
+      text: '[screenshot /tmp/s.jpeg] done',
+    });
+    expect(inner.find((b) => b['type'] === 'image')).toMatchObject({
+      type: 'image',
+      source: { type: 'base64', media_type: 'image/jpeg', data: 'REVG' },
+    });
+  });
 });

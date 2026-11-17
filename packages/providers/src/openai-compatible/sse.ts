@@ -463,7 +463,14 @@ export function buildOpenAiChatBody(
   //   同步把 LlmMessage 形状的 toolCalls / toolCallId 翻译为 OpenAI 协议
   //   tool_calls / tool_call_id（J-2 契约字段 vs OpenAI 协议字段）。role:'tool'
   //   消息 OpenAI 要求 tool_call_id + 必填 name，本函数都补齐。
-  const normalizedMessages = r.messages.map(normalizeLlmMessageToOpenAI);
+  // ADR-0091：normalizeLlmMessageToOpenAI 对 tool+parts(含图) 会返回两条消息
+  //   （[tool(纯文本), user(image_url)]），这里必须 flatMap 展开。展开点必在稳定
+  //   system 前缀之后的 history 区（system 消息不带图片 parts），cache breakpoint
+  //   索引不受影响。
+  const normalizedMessages = r.messages.flatMap((m) => {
+    const out = normalizeLlmMessageToOpenAI(m);
+    return Array.isArray(out) ? out : [out];
+  });
   const messages = applyCacheBreakpoints(normalizedMessages, r.cacheControl?.breakpoints);
   const body: OpenAiChatRequestBody = {
     model: modelId,
@@ -543,16 +550,47 @@ function normalizeLlmMessageToOpenAI(m: unknown): unknown {
   //   契约里的 `parts` 不是 OpenAI 字段，必须搬进 `content` 且从消息上移除。
   if (Array.isArray(obj['parts']) && obj['parts'].length > 0) {
     const { parts, ...rest } = obj;
+    const mappedParts = parts as LlmMessagePart[];
+    const mapped = mappedParts.map((part) =>
+      part.type === 'text'
+        ? { type: 'text', text: part.text }
+        : {
+            type: 'image_url',
+            image_url: { url: `data:${part.mimeType};base64,${part.data}` },
+          },
+    );
+    // ADR-0091：OpenAI 协议 tool 角色带 image_url 非标准（多数兼容端拒收）。
+    //   图片改搭来后的 user 合成消息（短标记，不重复 tool 全文）；tool 本体保持纯文本。
+    if (role === 'tool') {
+      const images = mapped.filter((p) => p['type'] === 'image_url');
+      const toolText =
+        typeof obj['content'] === 'string' && obj['content'].length > 0
+          ? obj['content']
+          : mappedParts
+              .filter((p) => p.type === 'text')
+              .map((p) => p.text)
+              .join('\n');
+      if (images.length === 0) {
+        // 纯文本 parts：折回 content 字符串，走标准 tool 映射（tool_call_id / name）
+        const out: Record<string, unknown> = { role: 'tool', content: toolText };
+        if (typeof obj['toolCallId'] === 'string') out['tool_call_id'] = obj['toolCallId'];
+        if (typeof obj['name'] === 'string') out['name'] = obj['name'];
+        return out;
+      }
+      const toolMsg: Record<string, unknown> = { role: 'tool', content: toolText };
+      if (typeof obj['toolCallId'] === 'string') toolMsg['tool_call_id'] = obj['toolCallId'];
+      if (typeof obj['name'] === 'string') toolMsg['name'] = obj['name'];
+      return [
+        toolMsg,
+        {
+          role: 'user',
+          content: [{ type: 'text', text: '[screenshots from the tool result above]' }, ...images],
+        },
+      ];
+    }
     return {
       ...rest,
-      content: (parts as LlmMessagePart[]).map((part) =>
-        part.type === 'text'
-          ? { type: 'text', text: part.text }
-          : {
-              type: 'image_url',
-              image_url: { url: `data:${part.mimeType};base64,${part.data}` },
-            },
-      ),
+      content: mapped,
     };
   }
   if (role === 'assistant' && Array.isArray(obj['toolCalls']) && obj['toolCalls'].length > 0) {

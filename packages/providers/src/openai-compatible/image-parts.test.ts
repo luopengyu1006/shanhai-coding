@@ -48,6 +48,81 @@ describe('buildOpenAiChatBody — image parts', () => {
     const msg = body.messages[0] as { content: unknown };
     expect(msg.content).toBe('hi');
   });
+
+  // ─── ADR-0091：tool 角色带图 → [tool(纯文本), user(image_url)] 展开 ──
+
+  it('tool + parts(含图) 展开为 tool + user 两条（tool 保持纯文本）', () => {
+    const body = buildOpenAiChatBody(
+      req([
+        { role: 'user', content: 'go' },
+        {
+          role: 'tool',
+          content: '[screenshot /tmp/s.jpeg] 1280x800',
+          toolCallId: 'tu1' as never,
+          name: 'browser_screenshot' as never,
+          parts: [
+            { type: 'text', text: '[screenshot /tmp/s.jpeg] 1280x800' },
+            { type: 'image', mimeType: 'image/jpeg', data: 'QUJD' },
+          ],
+        },
+      ]),
+      'gpt-4o-mini',
+    );
+    // user, tool, user(synthetic) = 3
+    expect(body.messages).toHaveLength(3);
+    const toolMsg = body.messages[1] as {
+      role: string;
+      content: unknown;
+      tool_call_id?: string;
+      name?: string;
+    };
+    expect(toolMsg.role).toBe('tool');
+    expect(toolMsg.content).toBe('[screenshot /tmp/s.jpeg] 1280x800');
+    expect(toolMsg.tool_call_id).toBe('tu1');
+    expect(toolMsg.name).toBe('browser_screenshot');
+
+    const userMsg = body.messages[2] as {
+      role: string;
+      content: Array<Record<string, unknown>>;
+    };
+    expect(userMsg.role).toBe('user');
+    expect(userMsg.content[0]).toEqual({
+      type: 'text',
+      text: '[screenshots from the tool result above]',
+    });
+    expect(userMsg.content[1]).toEqual({
+      type: 'image_url',
+      image_url: { url: 'data:image/jpeg;base64,QUJD' },
+    });
+  });
+
+  it('tool + 纯文本 parts → 折回标准 tool 映射（单条，不展开）', () => {
+    const body = buildOpenAiChatBody(
+      req([
+        {
+          role: 'tool',
+          content: '',
+          toolCallId: 'tu2' as never,
+          name: 't' as never,
+          parts: [{ type: 'text', text: 'plain result' }],
+        },
+      ]),
+      'gpt-4o-mini',
+    );
+    expect(body.messages).toHaveLength(1);
+    const toolMsg = body.messages[0] as { role: string; content: unknown; tool_call_id?: string };
+    expect(toolMsg.role).toBe('tool');
+    expect(toolMsg.content).toBe('plain result');
+    expect(toolMsg.tool_call_id).toBe('tu2');
+  });
+
+  it('tool 无 parts 时保持旧映射不变（不展开、不报错）', () => {
+    const body = buildOpenAiChatBody(
+      req([{ role: 'tool', content: 'ok', toolCallId: 'tu3' as never, name: 't' as never }]),
+      'gpt-4o-mini',
+    );
+    expect(body.messages).toHaveLength(1);
+  });
 });
 
 describe('estimatePromptTokensFromRequest — image parts', () => {
