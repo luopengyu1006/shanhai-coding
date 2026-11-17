@@ -10,7 +10,7 @@ import { createSocket } from 'node:dgram';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { asProviderId, type LlmMessage, type LlmRequestMeta } from '@shanhai/contracts';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { OpenAiCompatibleProvider } from './provider.ts';
 
 interface RecordedRequest {
@@ -180,7 +180,7 @@ describe('OpenAiCompatibleProvider HTTP-recording E2E (J-5 / ADR-0033 §6)', () 
     }
     expect(recorded.length).toBe(1);
     const body = recorded[0]?.body as {
-      tools: Array<{ function: { strict?: boolean; parameters?: unknown } }>;
+      tools: Array<{ function: { name: string; strict?: boolean; parameters?: unknown } }>;
     };
     expect(body.tools?.[0]?.function.strict).toBe(true);
     const params = body.tools?.[0]?.function.parameters as {
@@ -192,6 +192,98 @@ describe('OpenAiCompatibleProvider HTTP-recording E2E (J-5 / ADR-0033 §6)', () 
     // OpenAI strict 兼容：additionalProperties=false + required 全列
     expect(params.additionalProperties).toBe(false);
     expect(params.required).toEqual([]);
+  });
+
+  // ─── ADR-0093：不可转换 schema 按工具级降级（不再整体失败） ──────────────
+  //   真实会话教训：browser_plan 的 program: z.unknown()（无 type 节点）曾把
+  //   MiniMax-M3.1-Flash 整个 run 在 0 token 处打死（E_INTERNAL）。
+
+  it('ADR-0093：单个不可转换工具降级为非 strict（参数透传 + warn），其余工具保持 strict', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      const provider = makeProvider(baseUrl);
+      const looseSchema = {
+        type: 'object',
+        properties: {
+          program: { description: 'Program IR（free-form，服务端宽容校验）' },
+          origin: { type: 'string' },
+        },
+      };
+      for await (const _ of provider.chatStream({
+        role: 'executor',
+        messages: [
+          { role: 'system', content: '你是测试助手' },
+          { role: 'user', content: 'hi' },
+        ],
+        tools: [
+          {
+            name: 'read_file',
+            description: 'read a file',
+            parameters: { type: 'object', properties: { path: { type: 'string' } } },
+          },
+          {
+            // browser_plan 实测失败形状：$.program 无 type / enum / const
+            name: 'mcp__browser__browser_plan',
+            description: 'validate program IR',
+            parameters: looseSchema,
+          },
+        ],
+        meta: chatMeta(),
+      })) {
+        // drain（此前这里直接抛 ToolSchemaIncompatibleError，请求都发不出去）
+      }
+      expect(recorded.length).toBe(1);
+      const body = recorded[0]?.body as {
+        tools: Array<{ function: { name: string; strict?: boolean; parameters?: unknown } }>;
+      };
+      expect(body.tools).toHaveLength(2);
+      const good = body.tools?.find((t) => t.function.name === 'read_file');
+      expect(good?.function.strict).toBe(true);
+      const bad = body.tools?.find((t) => t.function.name === 'mcp__browser__browser_plan');
+      // strict 字段缺省 = OpenAI 标准函数调用（非 strict）
+      expect(bad?.function.strict).toBeUndefined();
+      // 参数原样透传（不被转换器改写）
+      expect(bad?.function.parameters).toEqual(looseSchema);
+      // 显式降级可见：一次性 warn 日志（ADR-0018 不静默）
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+      expect(String(warnSpy.mock.calls[0]?.[0])).toContain('browser_plan');
+      expect(String(warnSpy.mock.calls[0]?.[0])).toContain('ADR-0093');
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it('ADR-0093：parameters 缺失时透传兜底为 {type:"object"}；请求仍可发出', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      const provider = makeProvider(baseUrl);
+      for await (const _ of provider.chatStream({
+        role: 'executor',
+        messages: [
+          { role: 'system', content: '你是测试助手' },
+          { role: 'user', content: 'hi' },
+        ],
+        tools: [
+          {
+            name: 'no_params_tool',
+            description: 'tool without parameters',
+            parameters: null,
+          },
+        ],
+        meta: chatMeta(),
+      })) {
+        // drain
+      }
+      expect(recorded.length).toBe(1);
+      const body = recorded[0]?.body as {
+        tools: Array<{ function: { name: string; strict?: boolean; parameters?: unknown } }>;
+      };
+      expect(body.tools?.[0]?.function.name).toBe('no_params_tool');
+      expect(body.tools?.[0]?.function.strict).toBeUndefined();
+      expect(body.tools?.[0]?.function.parameters).toEqual({ type: 'object' });
+    } finally {
+      warnSpy.mockRestore();
+    }
   });
 
   it('tool_calls and tool_call_id fields are translated to OpenAI shape (J-4)', async () => {

@@ -13,7 +13,7 @@ import {
   type Result,
   type ToolCallId,
 } from '@shanhai/contracts';
-import { convertToolSchemaForOpenAiStrict } from './strict-schema.ts';
+import { convertToolSchemaForOpenAiStrict, ToolSchemaIncompatibleError } from './strict-schema.ts';
 import {
   describeCachedTokens,
   extractUsage,
@@ -482,17 +482,51 @@ export function buildOpenAiChatBody(
     stream_options: { include_usage: true },
   };
   if (r.tools && r.tools.length > 0) {
-    // J-5 / PROGRESS §81 / §34.4.1 L4.2：OpenAI strict mode 接真 — tools
+    // J-5 / PROGRESS §81 / §34.4.1 L4.2：OpenAI strict mode 接真 — 可转换的 tools
     //   全量走 strict: true（gpt-4o+ / gpt-4-turbo-2024-04-09+ / gpt-3.5-turbo-0125+
     //   均原生支持）。SPEC §5.5 / OpenAI 官方文档：strict 模式要求 schema
     //   满足 additionalProperties:false + 全 required 字段显式列 + 嵌套
-    //   对象/数组递归满足；本项目所有 tools-builtin schema（fs-tools /
+    //   对象/数组递归满足；本项目 tools-builtin schema（fs-tools /
     //   retrieval-search-tool / MCP tools）经 [PROGRESS §81] [ADR-0063] 改造
     //   适配层（convertToolSchemaForOpenAiStrict）后已兼容 strict 模式。
-    //   strict: true 失败时不降级（QQ-0006(b) 教训）—— 抛 ToolSchemaIncompatibleError；
-    //   caller (Layer @shanhai/providers) 经 §0.4 fail-loud 默认透传。
+    //
+    //   ADR-0093（2026-11-17，真实会话教训）：单工具 schema 不可转换时**不再整体失败**。
+    //   根因链：browser_plan / browser_run / browser_task 的 program 参数是
+    //   z.unknown()（free-form Program IR，服务端宽容校验——这是有意设计），JSON
+    //   Schema 里该节点无 type；strict 模式在协议上就无法表达「任意值」。此前该
+    //   情况抛 ToolSchemaIncompatibleError → 整个 run 在 0 token 处 E_INTERNAL
+    //   （MiniMax-M3.1-Flash + browser_plan 实测），一个松散工具（含第三方 MCP
+    //   server 的外部 schema）打死全部工具，代价不成比例。
+    //   现行为：仅该工具按非 strict 下发（strict 字段缺省 = OpenAI 标准函数调用，
+    //   兼容端忽略该字段），参数原样透传（缺 parameters 时兜底 {type:'object'}），
+    //   打 warn 日志；其余工具保持 strict: true。
+    //   与 QQ-0006(b)「不静默降级」的边界：QQ-0006(b) 针对的是输出面
+    //   （response_format / JSON schema）—— 那里仍 fail-loud；这里是输入面（tools）
+    //   按工具级、带日志的显式降级（ADR-0018 纪律：可见，不静默）。
     const sanitized = r.tools.map((t) => {
-      const fn = convertToolSchemaForOpenAiStrict(t);
+      let fn: ReturnType<typeof convertToolSchemaForOpenAiStrict>;
+      try {
+        fn = convertToolSchemaForOpenAiStrict(t);
+      } catch (e) {
+        if (!(e instanceof ToolSchemaIncompatibleError)) throw e;
+        // eslint-disable-next-line no-console
+        console.warn(
+          `[shanhai:strict-schema] tool ${t.name} 无法转 OpenAI strict 模式` +
+            `（${e.reason}）——按非 strict 下发，参数原样透传（ADR-0093）`,
+        );
+        const passthroughParams =
+          t.parameters !== null && typeof t.parameters === 'object' && !Array.isArray(t.parameters)
+            ? t.parameters
+            : { type: 'object' };
+        return {
+          type: 'function' as const,
+          function: {
+            name: t.name,
+            description: t.description,
+            parameters: passthroughParams as unknown,
+          },
+        };
+      }
       // re-cast through OpenAiChatRequestBody type — body.tools accepts unknown params
       return {
         type: 'function' as const,

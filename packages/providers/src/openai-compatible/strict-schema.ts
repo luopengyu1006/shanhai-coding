@@ -13,12 +13,14 @@
 //   本适配层目标：把 SPEC §5.5 / §9 tool schema 输入（Zod 风格 / 简化 JSON Schema）
 //   转成 OpenAI strict 兼容对象。**不**声称能翻译所有复杂 `$ref` / `discriminator`，
 //   仅在本仓库核心工具真实用到（`fs-tools` / `retrieval-search-tool` / `mcp`）的子集内
-//   行为正确；遇复杂 schema 直接在 `convertObjectNode` 返回原节点 + stderr 警告，
-//   caller 由 ModelCapabilities.strictJsonSchema=false 路径兜底走 non-strict（ADR-0018）。
+//   行为正确；遇不可转换 schema 抛 `ToolSchemaIncompatibleError`（本模块保持 fail-loud
+//   契约，§3.2 / §0.4）。
+//   ADR-0093：caller（sse.ts buildOpenAiChatBody）按工具级 catch 该错误 —— 仅该工具
+//   按 non-strict 下发（参数透传 + warn 日志），其余工具保持 strict: true，请求不整体
+//   失败。free-form 参数（如 browser_plan 的 program: z.unknown()）在协议上无法用
+//   strict 表达，「服务端宽容校验」类工具就该走 non-strict。
 //
 //   §0.1 硬规则 9：本卡做窄；不引入新依赖、不扩展 §5.5 规范定义（仅实现适配器）。
-//   §3.2 / §0.4：守门 + 显式失败语义 — `convertStrictSchema` 失败时抛
-//   `ToolSchemaIncompatibleError` 而非吞错走兼容路径（与 J-4 cacheControl 走法一致）。
 
 import type { LlmToolSchema } from '@shanhai/contracts';
 
