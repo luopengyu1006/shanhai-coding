@@ -1057,9 +1057,34 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
   //   2) 启动时读 dataDir/mcp.json，把 enabled servers 全部 connectAll
   //   3) attachToRegistry 把 MCP tool 注册到 runtime 的 ToolRegistry
   //   4) 注入到 IpcRouter 让 8 channel handler 可用
-  const { McpBridge, loadMcpConfigAt } = await import('@shanhai/plugins');
+  const {
+    McpBridge,
+    loadMcpConfigAt,
+    saveMcpConfigAt,
+    ensureBrowserServer,
+    resolveBrowserHostLaunch,
+  } = await import('@shanhai/plugins');
   const mcpBridge = new McpBridge();
-  const mcpConfig = loadMcpConfigAt(opts.dataDir);
+  let mcpConfig = loadMcpConfigAt(opts.dataDir);
+  // ADR-0090：首次启动注入 Browser Host（已存在 id="browser" 时原样保留）。
+  //   dev 指向 packages/browser-agent/dist/mcp/main.js；
+  //   打包态指向 resources/browser-host/main.mjs（extraResources，asar 外）。
+  //   vitest 环境不注入：测试不应真实拉起 Browser Host 子进程。
+  const browserLaunch =
+    process.env['VITEST'] === undefined
+      ? resolveBrowserHostLaunch({
+          isElectron: true,
+          resourcesPath: (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath,
+        })
+      : null;
+  const ensuredBrowser = ensureBrowserServer(mcpConfig, browserLaunch);
+  if (ensuredBrowser.changed) {
+    mcpConfig = ensuredBrowser.config;
+    saveMcpConfigAt(opts.dataDir, mcpConfig);
+    console.warn('[shanhai] browser server 已写入 mcp.json（可在 MCP 设置中禁用）');
+  } else if (ensuredBrowser.reason === 'no-launch') {
+    console.warn('[shanhai] browser server 未注入：未找到 Browser Host 入口');
+  }
   const mcpEnabled = mcpConfig.servers.filter((s) => s.enabled);
   if (mcpEnabled.length > 0) {
     await mcpBridge.connectAll(mcpEnabled);

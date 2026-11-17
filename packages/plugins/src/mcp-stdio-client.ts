@@ -124,6 +124,12 @@ export interface StdioMcpClientOptions {
   timeoutMs?: number;
   // 测试用：直接传入已启动的进程（跳过实际 spawn）
   child?: ChildProcess;
+  /** 已连接过的子进程异常退出后自动重启；默认 true。 */
+  autoRestart?: boolean;
+  /** 最大重启次数（每次成功连接后重置预算）；默认 3。 */
+  maxRestarts?: number;
+  /** 首次重启退避，后续按 2^n 递增；默认 1000ms。 */
+  restartBackoffMs?: number;
 }
 
 export class StdioMcpClient {
@@ -155,6 +161,15 @@ export class StdioMcpClient {
   private _stdoutBuf = '';
   private _stderrBuf = '';
 
+  // ADR-0090：已连接过的子进程异常退出后的自愈预算。
+  private readonly _autoRestart: boolean;
+  private readonly _maxRestarts: number;
+  private readonly _restartBackoffMs: number;
+  private _restartCount = 0;
+  private _hasConnectedOnce = false;
+  private _stopRequested = false;
+  private _restartTimer: NodeJS.Timeout | undefined;
+
   // 并发请求互斥（MCP stdio 是单流）
   private _chain: Promise<unknown> = Promise.resolve();
 
@@ -165,6 +180,9 @@ export class StdioMcpClient {
       ((cmd, args, env) =>
         spawn(cmd, args as string[], { env: { ...env }, stdio: ['pipe', 'pipe', 'pipe'] }));
     this.timeoutMs = opts.timeoutMs ?? opts.config.timeoutMs ?? 30000;
+    this._autoRestart = opts.autoRestart ?? true;
+    this._maxRestarts = Math.max(0, opts.maxRestarts ?? 3);
+    this._restartBackoffMs = Math.max(0, opts.restartBackoffMs ?? 1000);
     if (opts.child) {
       this._child = opts.child;
       this._wireStreams(this._child);
@@ -177,6 +195,10 @@ export class StdioMcpClient {
     // 想再次 connect，请显式 stop() + start()
     if (this._started) return;
     this._started = true;
+    this._stopRequested = false;
+    this._clearRestartTimer();
+    this._stdoutBuf = '';
+    this._stderrBuf = '';
     if (!this.config.command) {
       this._status = 'error';
       this._error = 'stdio transport requires command';
@@ -238,25 +260,26 @@ export class StdioMcpClient {
         this._prompts = [];
       }
       this._status = 'connected';
+      this._error = undefined;
+      this._hasConnectedOnce = true;
+      this._restartCount = 0;
     } catch (e) {
       this._status = 'error';
       this._error = (e as Error).message;
+      this._started = false;
+      this._killChild();
+      this._scheduleRestart();
     }
   }
 
   async stop(): Promise<void> {
-    if (!this._child) {
-      this._status = 'disabled';
-      return;
-    }
-    try {
-      this._child.kill();
-    } catch {
-      // ignore
-    }
-    this._child = undefined;
+    this._stopRequested = true;
+    this._clearRestartTimer();
+    this._killChild();
     this._started = false;
     this._status = 'disabled';
+    this._hasConnectedOnce = false;
+    this._restartCount = 0;
   }
 
   async listTools(): Promise<McpToolInfo[]> {
@@ -354,15 +377,56 @@ export class StdioMcpClient {
     child.stderr.setEncoding('utf-8');
     child.stderr.on('data', (chunk: string) => this._onStderr(chunk));
     child.on('exit', (code: number | null, signal: NodeJS.Signals | null) => {
+      // 旧子进程的 exit 不能覆盖已重启的新子进程状态。
+      if (this._child !== child) return;
+      this._child = undefined;
       this._status = 'error';
-      this._error = `mcp child exited (code=${code ?? 'null'}, signal=${signal ?? 'null'})`;
+      const message = `mcp child exited (code=${code ?? 'null'}, signal=${signal ?? 'null'})`;
+      this._error = message;
+      this._started = false;
       // 拒绝所有挂起的请求
       for (const [id, p] of this._pending) {
         clearTimeout(p.timer);
-        p.reject(new Error(this._error));
+        p.reject(new Error(message));
         this._pending.delete(id);
       }
+      this._scheduleRestart();
     });
+  }
+
+  private _killChild(): void {
+    const child = this._child;
+    this._child = undefined;
+    if (child === undefined) return;
+    try {
+      child.kill();
+    } catch {
+      // ignore
+    }
+  }
+
+  private _clearRestartTimer(): void {
+    if (this._restartTimer === undefined) return;
+    clearTimeout(this._restartTimer);
+    this._restartTimer = undefined;
+  }
+
+  private _scheduleRestart(): void {
+    if (!this._autoRestart || this._stopRequested) return;
+    // 初始启动失败不重试（避免每次 connect 都多等 3 轮退避）；只在曾经连上过之后自愈。
+    if (!this._hasConnectedOnce) return;
+    if (this._restartTimer !== undefined) return;
+    if (this._restartCount >= this._maxRestarts) return;
+
+    this._restartCount += 1;
+    this._status = 'reconnecting';
+    const delayMs = this._restartBackoffMs * 2 ** (this._restartCount - 1);
+    this._restartTimer = setTimeout(() => {
+      this._restartTimer = undefined;
+      if (this._stopRequested) return;
+      void this.start();
+    }, delayMs);
+    this._restartTimer.unref?.();
   }
 
   private _onStdout(chunk: string): void {

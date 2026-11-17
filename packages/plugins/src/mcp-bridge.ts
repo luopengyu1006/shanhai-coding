@@ -281,7 +281,7 @@ export class McpBridge {
     for (const conn of this.connections.values()) {
       out.push({
         id: conn.serverId,
-        status: conn.status,
+        status: this.liveStatus(conn),
         toolCount: conn.tools.length,
         ...(conn.connectedAt ? { connectedAt: conn.connectedAt } : {}),
         ...(conn.errorMessage ? { errorMessage: conn.errorMessage } : {}),
@@ -290,14 +290,23 @@ export class McpBridge {
     return out;
   }
 
+  // ADR-0090：连接对象保存的是 connect 时的快照；适配器可能已在后台重启，
+  //   status 必须读实时状态，否则 watchdog 的 reconnecting/connected 对 UI 不可见。
+  private liveStatus(conn: McpConnection): McpServerStatus {
+    return this.adapters.get(conn.serverId)?.status() ?? conn.status;
+  }
+
   getConnection(connId: string): McpConnection | undefined {
-    return this.connections.get(connId);
+    const conn = this.connections.get(connId);
+    return conn === undefined ? undefined : { ...conn, status: this.liveStatus(conn) };
   }
 
   // §19 M4-04 / ADR-0062：按 serverId 查 connection（IPC handler 用）
   getConnectionByServerId(serverId: string): McpConnection | undefined {
     for (const conn of this.connections.values()) {
-      if (conn.serverId === serverId) return conn;
+      if (conn.serverId === serverId) {
+        return { ...conn, status: this.liveStatus(conn) };
+      }
     }
     return undefined;
   }

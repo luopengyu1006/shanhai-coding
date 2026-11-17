@@ -1,5 +1,6 @@
 export const VERSION = '0.0.0';
 
+export * from './browser-host-launch.ts';
 export * from './hook-registry.ts';
 export * from './mcp-bridge.ts';
 export * from './mcp-config.ts';

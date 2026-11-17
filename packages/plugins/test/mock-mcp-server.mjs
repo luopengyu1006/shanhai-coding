@@ -96,6 +96,10 @@ function handleToolsList(id) {
           },
         ];
   send({ jsonrpc: '2.0', id, result: { tools } });
+  if (scenario === 'crash-after-ready') {
+    // 让客户端完成 handshake + tools/list + resources/prompts 后再退出，用于测 watchdog 自动重启。
+    setTimeout(() => process.exit(3), 80);
+  }
   return null;
 }
 

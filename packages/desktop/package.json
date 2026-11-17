@@ -16,7 +16,7 @@
     "build": "tsc -b",
     "typecheck": "tsc -b",
     "dev": "node ./scripts/dev.mjs",
-    "bundle": "node ./scripts/bundle-main.mjs",
+    "bundle": "node ./scripts/bundle-main.mjs && node ./scripts/bundle-browser-host.mjs",
     "dist": "pnpm build && pnpm bundle && node ./scripts/rebuild-electron.cjs && electron-builder --publish never",
     "prebuild": "node ./scripts/prebuild.mjs",
     "prebuild:whitelist": "node ./scripts/sync-preload-whitelist.mjs",
@@ -65,8 +65,15 @@
       "preload.js",
       "package.json",
       "resources/**",
+      "!resources/browser-host/**",
       "!**/*.map",
       "!**/*.tsbuildinfo"
+    ],
+    "extraResources": [
+      {
+        "from": "resources/browser-host",
+        "to": "browser-host"
+      }
     ],
     "npmRebuild": false,
     "afterPack": "./scripts/after-pack.cjs",

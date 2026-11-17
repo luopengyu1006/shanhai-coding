@@ -2,14 +2,17 @@
 
 export type { BuildServerInput, McpConfigFile } from '@shanhai/plugins';
 export {
+  BROWSER_SERVER_ID,
   buildServerConfig,
   defaultMcpConfig,
   describeServer,
+  ensureBrowserServer,
   findServer,
   loadMcpConfig,
   MCP_CONFIG_VERSION,
   mcpConfigPath,
   removeServer,
+  resolveBrowserHostLaunch,
   saveMcpConfig,
   splitCommand,
   upsertServer,

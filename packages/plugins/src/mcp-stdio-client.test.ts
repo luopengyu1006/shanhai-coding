@@ -104,6 +104,34 @@ describe('StdioMcpClient（真实 stdio + JSON-RPC 2.0）', () => {
     expect(await client.listTools()).toEqual([]); // cached empty
     await client.stop();
   });
+
+  it('已连接后子进程退出 → status=reconnecting（watchdog 已排程）', async () => {
+    const cfg = makeConfig('crash-after-ready', 'mock-crash-after-ready');
+    const client = new StdioMcpClient({
+      config: cfg,
+      autoRestart: true,
+      maxRestarts: 1,
+      restartBackoffMs: 500,
+    });
+    await client.start();
+    expect(client.status()).toBe('connected');
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(client.status()).toBe('reconnecting');
+    await client.stop();
+  });
+
+  it('autoRestart=false 时已连接后退出直接 error', async () => {
+    const cfg = makeConfig('crash-after-ready', 'mock-crash-no-restart');
+    const client = new StdioMcpClient({
+      config: cfg,
+      autoRestart: false,
+      restartBackoffMs: 500,
+    });
+    await client.start();
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(client.status()).toBe('error');
+    await client.stop();
+  });
 });
 
 describe('McpBridge（§9.5 接线）', () => {

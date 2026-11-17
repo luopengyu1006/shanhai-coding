@@ -72,10 +72,12 @@ import { runDoctor } from './doctor.ts';
 import {
   buildServerConfig,
   describeServer,
+  ensureBrowserServer,
   findServer,
   loadMcpConfig,
   type McpConfigFile,
   removeServer,
+  resolveBrowserHostLaunch,
   saveMcpConfig,
   upsertServer,
 } from './mcp-config.ts';
@@ -1116,20 +1118,47 @@ async function attachMcpAndResolvePrompt(
   rawPrompt: string,
   printEvent: (kind: string, data: unknown) => void,
 ): Promise<string> {
-  const mcpCfg = loadMcpConfig();
+  let mcpCfg = loadMcpConfig();
+  // ADR-0090：CLI 默认注入 Browser Host（已存在则保留；未构建时静默跳过）。
+  //   - vitest 环境不注入：CLI 测试没有隔离 MCP 配置，注入会改写用户主目录并真实拉起子进程；
+  //   - 写盘失败（mcp.json 只读/被占用/路径异常）按 §9.5 规则 4 降级为 warning，不阻塞 run。
+  let browserSummary = 'browser:test-skip';
+  if (process.env['VITEST'] === undefined) {
+    const ensuredBrowser = ensureBrowserServer(
+      mcpCfg,
+      resolveBrowserHostLaunch({ isElectron: false }),
+    );
+    if (ensuredBrowser.changed) {
+      try {
+        saveMcpConfig(ensuredBrowser.config);
+        mcpCfg = ensuredBrowser.config;
+        browserSummary = ensuredBrowser.reason === 'updated' ? 'browser:updated' : 'browser:seeded';
+      } catch (e) {
+        printEvent('mcp.browser', {
+          status: 'seed-failed',
+          message: (e as Error).message,
+        });
+        browserSummary = 'browser:seed-failed';
+      }
+    } else {
+      browserSummary =
+        ensuredBrowser.reason === 'no-launch' ? 'browser:no-entry' : 'browser:present';
+    }
+  }
+
   let mcpBridge: McpBridge | null = null;
   let attachedCount = 0;
-  let summary = 'mcp:skipped (no ~/.shanhai/mcp.json)';
+  let summary = `mcp:skipped (no ~/.shanhai/mcp.json); ${browserSummary}`;
   if (mcpCfg.servers.length > 0) {
     try {
       mcpBridge = new McpBridge();
       const conns = await mcpBridge.connectAll(mcpCfg.servers);
       attachedCount = mcpBridge.attachToRegistry(rt.toolRegistry);
       const ok = conns.filter((c) => c.status === 'connected').length;
-      summary = `mcp:${ok}/${mcpCfg.servers.length} connected, ${attachedCount} tools attached`;
+      summary = `mcp:${ok}/${mcpCfg.servers.length} connected, ${attachedCount} tools attached; ${browserSummary}`;
     } catch (e) {
       mcpBridge = null;
-      summary = `mcp:error ${(e as Error).message}`;
+      summary = `mcp:error ${(e as Error).message}; ${browserSummary}`;
     }
   }
   printEvent('mcp.boot', { summary, attachedTools: attachedCount });
