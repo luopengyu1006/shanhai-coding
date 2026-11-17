@@ -277,11 +277,12 @@ W10 端到端验收 ────────────────────
 - **验收**：「连续 3 次无变化 → nudge → rollback」触发测试
 - **边界**：不改既有 A→B→A 文件判据
 
-#### M4-15 · 浏览器预览面板 · **4 人日**
+#### M4-15 · 浏览器预览面板 · **4 人日** · [已完成（2026-11-17，ADR-0092）]
 
 - **交付物**：renderer `<webview>` 或 CDP `Page.startScreencast` 预览 + 工具栏 + 设备尺寸预设 + 「让 Agent 看这一屏」+ Console/Network 面板
 - **验收**：**webview 安全项逐条断言**（对应 DoD「符合 §11.7」：nodeIntegration 关闭、contextIsolation、sandbox、CSP、禁止远程脚本）
 - **依赖**：M4-12-b
+- **实际落地**：原卡 `<webview>` 路线在 ADR-0090（外部 Chrome）架构下语义失效 —— 内嵌 webview 是「另一个会话的另一个 URL」，attach 模式不可行。改走 **CDP screencast 投屏**（ADR-0092）：帧走 browser MCP server 自定义 notification（`notifications/codel/browser_preview_frame`）→ plugins 通知路由（`McpBridge.onNotification`，SSE/SDK 路径 no-op 降级）→ desktop `shanhai.browser.preview.event` 专用推送通道（不进 shanhai.event 信封、不落 SQLite）→ renderer 右栏面板（只读镜像 + 启停 + 桌面/平板/手机预设【真实改视口】+ 下载事件回流）。控制走窄通道 `shanhai.browser.preview`（action/device 枚举白名单校验，绕开通用 `shanhai.tool.invoke`）。「让 Agent 看这一屏」= 注入用户消息引导模型调 `browser_screenshot`（走 ADR-0091 视觉链路，意图可审计）。**Console/Network 面板 v1 明确砍掉**（ADR-0092 决策 6）；**WSL 检测项移除**（决策 8：文档说明即可，不写代码）。验收 = 通知路由 / screencast / 窄通道 handler / 面板视图测试 + 真实 Chrome preview start/stop 集成用例。
 
 #### M4-19 · Eval 扩充至 50 · **2 人日**
 
