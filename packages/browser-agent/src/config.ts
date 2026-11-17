@@ -69,6 +69,8 @@ export interface BrowserAgentConfig {
   vault: {
     dir: string;
     serviceName: string;
+    /** Linux 无 secret-tool 时是否允许退化到 0600 明文文件；默认关闭，改为拒绝写入。 */
+    allowPlaintextFallback: boolean;
   };
   logging: {
     level: LogLevel;
@@ -150,6 +152,7 @@ export function defaultConfig(homeDir = homedir()): BrowserAgentConfig {
     vault: {
       dir: join(codel, 'browser-vault'),
       serviceName: 'codel-browser',
+      allowPlaintextFallback: false,
     },
     logging: {
       level: 'info',
@@ -513,6 +516,13 @@ export function mergeConfig(
       'vault.serviceName',
       warnings,
     );
+    out.vault.allowPlaintextFallback = readBool(
+      vault,
+      'allowPlaintextFallback',
+      out.vault.allowPlaintextFallback,
+      'vault.allowPlaintextFallback',
+      warnings,
+    );
   }
 
   const logging = section(raw, 'logging', warnings);
@@ -599,6 +609,9 @@ function applyEnvOverrides(
   });
   bool('ALLOW_DOWNLOADS', (value) => {
     config.security.allowDownloads = value;
+  });
+  bool('VAULT_ALLOW_PLAINTEXT', (value) => {
+    config.vault.allowPlaintextFallback = value;
   });
   num(
     'ACTION_TIMEOUT_MS',

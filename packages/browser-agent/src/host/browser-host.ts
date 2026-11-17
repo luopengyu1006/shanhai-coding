@@ -1,3 +1,4 @@
+import { join } from 'node:path';
 import {
   attachChrome,
   type ChromeEndpoint,
@@ -11,14 +12,16 @@ import type { BrowserAgentConfig } from '../config.ts';
 import { Crawler, type CrawlReport } from '../crawl/crawler.ts';
 import { ProgramRunner, type RunReport } from '../execution/runner.ts';
 import { LoopGuard } from '../loop/guard.ts';
-import { findState } from '../memory/graph.ts';
+import { findOperation, findState } from '../memory/graph.ts';
 import { MemoryLearner } from '../memory/learner.ts';
 import { MemoryStore } from '../memory/store.ts';
 import { emptyMemory, type StateMachineMemory } from '../memory/types.ts';
 import { fingerprintOf, semanticSignature } from '../perception/fingerprint.ts';
 import { formatSnapshot } from '../perception/format.ts';
 import type { ProbeResult, SettleResult } from '../perception/types.ts';
+import { isRepairClassFailure, ProgramCacheStore, resolveTaskCacheKey } from '../planning/cache.ts';
 import { type Program, parseProgram } from '../planning/program.ts';
+import { UploadPolicy } from '../security/upload-policy.ts';
 import { UrlPolicy } from '../security/url-policy.ts';
 import { BrowserAgentError, errorMessage } from '../util/errors.ts';
 import { urlPatternOf } from '../util/hash.ts';
@@ -64,6 +67,7 @@ export interface BrowserHostOptions {
   redactor?: Redactor;
   memoryStore?: MemoryStore;
   vault?: Vault;
+  programCache?: ProgramCacheStore;
 }
 
 /**
@@ -75,10 +79,14 @@ export class BrowserHost {
   readonly logger: Logger;
   readonly redactor: Redactor;
   private readonly memoryStore: MemoryStore;
+  private readonly programCache: ProgramCacheStore;
+  private readonly uploadPolicy: UploadPolicy;
   private readonly urlPolicy: UrlPolicy;
   private readonly originMemory = new Map<string, OriginMemory>();
   private readonly frames = new Map<string, FrameInfo>();
   private readonly framePages = new Map<string, BrowserPage>();
+  /** OOPIF frame 上一次已知状态（按 targetId），用于在同一 frame 内记录转移。 */
+  private readonly frameStateIds = new Map<string, string | null>();
   private readonly unsubscribers: Array<() => void> = [];
   private client: CdpClient | null = null;
   private endpoint: ChromeEndpoint | null = null;
@@ -99,6 +107,13 @@ export class BrowserHost {
         keepVersions: this.config.memory.keepVersions,
         logger: this.logger,
       });
+    this.programCache =
+      options.programCache ??
+      new ProgramCacheStore({
+        dir: join(this.config.memory.dir, 'programs'),
+        logger: this.logger,
+      });
+    this.uploadPolicy = new UploadPolicy(this.config.security.allowedUploadDirs);
     this.urlPolicy = new UrlPolicy(this.config.security);
     this.vaultInstance = options.vault ?? null;
   }
@@ -267,6 +282,7 @@ export class BrowserHost {
       typeof event.params['targetId'] === 'string' ? event.params['targetId'] : undefined;
     if (targetId === undefined) return;
     this.frames.delete(targetId);
+    this.frameStateIds.delete(targetId);
     void this.framePages.get(targetId)?.dispose();
     this.framePages.delete(targetId);
   }
@@ -381,6 +397,25 @@ export class BrowserHost {
     };
   }
 
+  /** 上传文件到 input[type=file]；白名单校验先于任何页面动作。 */
+  async upload(
+    target: TargetSpec & {
+      opId?: string | undefined;
+      frameId?: string | undefined;
+      files: string[];
+    },
+  ): Promise<ActionOutput> {
+    this.uploadPolicy.assertAllowed(target.files);
+    const page = await this.getPage(target.frameId);
+    const resolvedTarget = await this.resolveTarget(target);
+    const result = await page.uploadFiles(resolvedTarget, target.files);
+    const summary = await this.observe(result.probe, null, page);
+    return {
+      ...this.snapshotOutput(result.probe.url, result.diff.text, summary, result.settle),
+      diff: result.diff.text,
+    };
+  }
+
   async press(key: string): Promise<ActionOutput> {
     const page = await this.getPage();
     const result = await page.press(key);
@@ -463,6 +498,12 @@ export class BrowserHost {
         ...(options.maxActions === undefined ? {} : { maxActions: options.maxActions }),
       });
       const report = await crawler.crawl();
+      // 探索是否完整必须落盘：后续 Execution 会据此提示“记忆不完整，需要局部补图”。
+      const memory = learner.getMemory();
+      if (memory.partial !== report.partial) {
+        memory.partial = report.partial;
+        await this.memoryStore.save(memory);
+      }
       return { ...report, origin };
     } finally {
       await crawlPage.dispose();
@@ -481,6 +522,18 @@ export class BrowserHost {
     }
     const { memory, learner } = await this.memoryFor(origin);
     const parsed = parseProgram(raw, { memory, maxSteps: this.config.execution.maxProgramSteps });
+    const report = await this.executeProgram(page, memory, learner, parsed.program);
+    this.lastProbe = page.currentProbe;
+    this.lastStateId = report.finalState?.stateId ?? this.lastStateId;
+    return { report, text: formatRunReport(report, parsed.warnings) };
+  }
+
+  private async executeProgram(
+    page: BrowserPage,
+    memory: StateMachineMemory,
+    learner: MemoryLearner,
+    program: Program,
+  ): Promise<RunReport> {
     const runner = new ProgramRunner({
       page,
       memory,
@@ -490,10 +543,129 @@ export class BrowserHost {
       logger: this.logger,
       vault: this.vault,
     });
-    const report = await runner.run(parsed.program);
+    const report = await runner.run(program);
     this.lastProbe = page.currentProbe;
     this.lastStateId = report.finalState?.stateId ?? this.lastStateId;
-    return { report, text: formatRunReport(report, parsed.warnings) };
+    return report;
+  }
+
+  /**
+   * 任务级入口（ADR-0090 后续增量 1）：`(origin, taskKey/taskSignature) → Program`。
+   * - 命中有效缓存 → 直接确定性执行（零 LLM）；
+   * - 提供 program → 校验后执行，成功即缓存（第二次同任务零 LLM）；
+   * - 未命中且无 program → 返回合成指引，让上层 LLM 只合成一次。
+   */
+  async task(options: {
+    task: string;
+    taskKey?: string | undefined;
+    program?: unknown;
+    mode?: 'auto' | 'synthesize' | undefined;
+    origin?: string | undefined;
+  }): Promise<{
+    decision: 'cached' | 'synthesized' | 'cache-miss';
+    text: string;
+    report?: RunReport;
+  }> {
+    const key = resolveTaskCacheKey({ taskKey: options.taskKey, task: options.task });
+    if (key === null) {
+      throw new BrowserAgentError('PROGRAM_INVALID', 'browser_task 需要非空 task 描述');
+    }
+
+    const page = await this.getPage();
+    const probe = await page.probe();
+    const origin = options.origin ?? safeOrigin(probe.url);
+    if (origin === null) {
+      throw new BrowserAgentError('INVALID_URL', `当前页面无有效 origin：${probe.url}`);
+    }
+    const { memory, learner } = await this.memoryFor(origin);
+
+    if (options.mode !== 'synthesize') {
+      const entry = await this.programCache.get(origin, key);
+      if (entry !== null) {
+        const problems = this.programCache.validateEntry(entry, memory);
+        if (problems.length === 0) {
+          const report = await this.executeProgram(page, memory, learner, entry.program);
+          const outcome = await this.programCache.recordResult(origin, key, {
+            ok: report.ok,
+            repair: isRepairClassFailure(report.error?.code),
+          });
+          const cacheLine =
+            outcome === 'invalidated'
+              ? 'cache=invalidated（连续修复失败，下次需重新合成）'
+              : `cache=kept runs=${entry.runCount + (report.ok ? 1 : 0)}`;
+          return {
+            decision: 'cached',
+            report,
+            text: `decision=cached key=${key} ${cacheLine}\n${formatRunReport(report, [])}`,
+          };
+        }
+        await this.programCache.invalidate(origin, key, problems.join('; '));
+        this.logger.info('缓存程序与当前记忆不一致，转到重新合成', {
+          origin,
+          key,
+          problems,
+        });
+      }
+    }
+
+    if (options.program !== undefined) {
+      const parsed = parseProgram(options.program, {
+        memory,
+        maxSteps: this.config.execution.maxProgramSteps,
+      });
+      const report = await this.executeProgram(page, memory, learner, parsed.program);
+      let cacheLine = 'cache=stored';
+      if (report.ok) {
+        // ref 是会话级锚点：含 ref 的程序跨会话回放会失效，不进缓存。
+        const usesSessionRef = parsed.program.steps.some(
+          (step) => 'ref' in step && step.ref !== undefined,
+        );
+        if (usesSessionRef) {
+          cacheLine =
+            'cache=not-stored（程序包含会话级 ref，无法跨会话回放；建议用 role+name 重新表达该步骤）';
+        } else {
+          await this.programCache.put(origin, {
+            key,
+            description: options.task,
+            program: parsed.program,
+          });
+        }
+      } else if (isRepairClassFailure(report.error?.code)) {
+        const outcome = await this.programCache.recordResult(origin, key, {
+          ok: false,
+          repair: true,
+        });
+        cacheLine =
+          outcome === 'invalidated'
+            ? 'cache=invalidated（连续修复失败）'
+            : 'cache=not-stored（本次失败，未新增缓存）';
+      } else {
+        cacheLine = 'cache=not-stored（本次失败，未新增缓存）';
+      }
+      return {
+        decision: 'synthesized',
+        report,
+        text: `decision=synthesized key=${key} ${cacheLine}\n${formatRunReport(report, parsed.warnings)}`,
+      };
+    }
+
+    const programs = await this.programCache.count(origin);
+    const states = Object.keys(memory.states).length;
+    const lines = [
+      `decision=cache-miss key=${key} origin=${origin}`,
+      `memory states=${states} partial=${memory.partial} programs=${programs}`,
+      '缓存未命中。首次任务无需预学习，直接按当前快照合成（成功后自动缓存，同任务第二次零 LLM）：',
+      '1) browser_snapshot 查看当前页面元素（role/name/ref），直接用 role+name 写步骤；执行时会被动记录状态与转移',
+      '2) 需要跨页导航（ensureState）或状态断言（assertState）时：browser_memory {action:"inspect"} 查 stateId/opId 锚点；缺边时对缺失区域局部 browser_learn',
+      '3) 按 browser_guide {topic:"program-schema"} 合成 Program IR，browser_plan {program} 校验警告',
+      '4) 再调用 browser_task {task, taskKey?, program}',
+    ];
+    if (memory.partial) {
+      lines.push(
+        '注意：当前记忆 partial=true，部分边可能缺失；ensureState 可能返回 NO_KNOWN_PATH，需要局部补图。',
+      );
+    }
+    return { decision: 'cache-miss', text: lines.join('\n') };
   }
 
   async plan(
@@ -541,20 +713,31 @@ export class BrowserHost {
     if (options.action === 'clear') {
       const removed = await this.memoryStore.clear(origin);
       this.originMemory.delete(origin);
-      return { text: `cleared ${removed} memory file(s) for ${origin}` };
+      this.frameStateIds.clear();
+      const removedPrograms = await this.programCache.clear(origin);
+      return {
+        text: `cleared ${removed} memory file(s) and ${removedPrograms} cached program(s) for ${origin}`,
+      };
     }
 
     const { memory } = await this.memoryFor(origin);
     const states = Object.values(memory.states);
+    const programs = await this.programCache.count(origin);
     const lines = [
-      `origin=${memory.origin} version=${memory.version} partial=${memory.partial}`,
+      `origin=${memory.origin} version=${memory.version} partial=${memory.partial} programs=${programs}`,
       `states=${states.length} transitions=${memory.transitions.length} updatedAt=${memory.updatedAt}`,
     ];
     for (const state of states.slice(0, 50)) {
       lines.push(`- state ${state.id} url=${state.urlPattern} ops=${state.operations.length}`);
       for (const operation of state.operations.slice(0, 30)) {
+        const risk =
+          operation.destructive === true
+            ? ' destructive'
+            : operation.sensitive === true
+              ? ' sensitive'
+              : '';
         lines.push(
-          `    ${operation.opId} [${operation.action}] ${operation.target.role} "${operation.target.name}"${operation.destructive === true ? ' destructive' : ''}`,
+          `    ${operation.opId} [${operation.action}] ${operation.target.role} "${operation.target.name}"${risk}`,
         );
       }
     }
@@ -609,7 +792,11 @@ export class BrowserHost {
       `frames=${this.frames.size} memoryOrigins=${(await this.memoryStore.listOrigins()).length}`,
     ];
     if (this.page !== null) {
-      lines.push(`targetId=${this.page.targetId} lastState=${this.lastStateId ?? 'unknown'}`);
+      const origin = this.currentOrigin();
+      const programs = origin === null ? 0 : await this.programCache.count(origin);
+      lines.push(
+        `targetId=${this.page.targetId} lastState=${this.lastStateId ?? 'unknown'} programs=${programs}`,
+      );
     }
     const current = this.page?.currentProbe;
     if (current !== null && current !== undefined) {
@@ -715,15 +902,41 @@ export class BrowserHost {
     const fingerprint = fingerprintOf(current, signature);
     const origin = safeOrigin(current.url);
 
-    // OOPIF frame 的感知不写入主页面记忆，也不覆盖 lastProbe/lastStateId。
+    // OOPIF frame 的感知写入「frame 自己 origin」的记忆（跨域 iframe 有独立站点身份），
+    // 但不覆盖主页面的 lastProbe/lastStateId。
     if (page !== this.page) {
-      return {
-        stateId: null,
-        fingerprint,
-        urlPattern,
-        ops: 0,
-        transitions: 0,
-      };
+      let stateId: string | null = null;
+      let ops = 0;
+      let transitions = 0;
+      if (origin !== null) {
+        const { memory, learner } = await this.memoryFor(origin);
+        const previousStateId = this.frameStateIds.get(page.targetId) ?? null;
+        const validPrevious =
+          previousStateId !== null && memory.states[previousStateId] !== undefined
+            ? previousStateId
+            : null;
+        // 跨 origin 的 opId 不能在本 origin 记转移（点击属于父页面记忆），只在同 origin 命中时才记。
+        const frameActionOpId =
+          actionOpId !== null && findOperation(memory, actionOpId) !== null ? actionOpId : null;
+        try {
+          const result = await learner.observe({
+            probe: current,
+            urlPattern,
+            fingerprint,
+            signature,
+            previousStateId: validPrevious,
+            actionOpId: frameActionOpId,
+          });
+          stateId = result.state.id;
+          this.frameStateIds.set(page.targetId, stateId);
+        } catch (error) {
+          this.logger.warn('frame observe failed', { error: errorMessage(error) });
+          stateId = findState(memory, { urlPattern, fingerprint, signature })?.id ?? null;
+        }
+        ops = stateId === null ? 0 : (memory.states[stateId]?.operations.length ?? 0);
+        transitions = memory.transitions.length;
+      }
+      return { stateId, fingerprint, urlPattern, ops, transitions };
     }
 
     let stateId: string | null = null;

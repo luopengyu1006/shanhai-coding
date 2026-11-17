@@ -64,7 +64,16 @@ export function redactRecord(
       out[key] = REDACTED;
       continue;
     }
-    out[key] = redactor.redactDeep(value);
+    out[key] = redactValue(value, redactor);
   }
   return out;
+}
+
+/** 递归处理：secret 类字段名在任意嵌套层级都会被打码，其余值交给已注册凭证脱敏。 */
+function redactValue(value: unknown, redactor: Redactor): unknown {
+  if (Array.isArray(value)) return value.map((item) => redactValue(item, redactor));
+  if (value !== null && typeof value === 'object') {
+    return redactRecord(value as Record<string, unknown>, redactor);
+  }
+  return redactor.redactDeep(value);
 }

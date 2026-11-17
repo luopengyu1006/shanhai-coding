@@ -296,21 +296,77 @@ export class FileSecretStore implements SecretStore {
   }
 }
 
+export interface SecretStoreFactoryOptions {
+  /** 测试可注入；默认 process.platform。 */
+  platform?: NodeJS.Platform;
+  /** Linux 无 secret-tool 时是否允许 0600 明文兜底；默认 false（拒绝写入）。 */
+  allowPlaintextFallback?: boolean;
+  /** 测试可注入；默认 process.env。 */
+  env?: NodeJS.ProcessEnv;
+}
+
+/**
+ * 无可用 OS 凭证后端时的拒绝型存储：list/get 返回空（读旧数据不报错），
+ * 任何写入都显式失败并给出可操作指引，绝不静默降级到明文。
+ */
+export class DeniedSecretStore implements SecretStore {
+  readonly kind = 'unavailable';
+  private readonly reason: string;
+
+  constructor(reason: string) {
+    this.reason = reason;
+  }
+
+  async get(_key: string): Promise<string | null> {
+    return null;
+  }
+
+  async set(_key: string, _value: string): Promise<void> {
+    throw new BrowserAgentError(
+      'VAULT_FAILED',
+      `没有可用的 OS 凭证后端，已拒绝写入凭证。${this.reason}`,
+    );
+  }
+
+  async delete(_key: string): Promise<void> {
+    // no-op：无后端可删。
+  }
+
+  async list(): Promise<string[]> {
+    return [];
+  }
+}
+
 export function createPlatformSecretStore(
   dir: string,
   serviceName: string,
   logger: Logger,
+  options: SecretStoreFactoryOptions = {},
 ): SecretStore {
-  if (process.platform === 'win32') return new DpapiSecretStore(dir, logger);
-  if (process.platform === 'darwin') return new KeychainSecretStore(serviceName, logger);
-  const hasSecretTool = process.env['PATH']
-    ?.split(':')
-    .some((part) => existsSync(join(part, 'secret-tool')));
-  if (process.platform === 'linux' && hasSecretTool === true) {
-    return new SecretToolStore(serviceName, logger);
+  const platform = options.platform ?? process.platform;
+  if (platform === 'win32') return new DpapiSecretStore(dir, logger);
+  if (platform === 'darwin') return new KeychainSecretStore(serviceName, logger);
+
+  const env = options.env ?? process.env;
+  const hasSecretTool =
+    platform === 'linux' &&
+    env['PATH']
+      ?.split(':')
+      .some((part) => part.length > 0 && existsSync(join(part, 'secret-tool'))) === true;
+  if (hasSecretTool) return new SecretToolStore(serviceName, logger);
+
+  if (options.allowPlaintextFallback === true) {
+    logger.warn('未找到 OS 凭证后端，使用 0600 明文文件存储（已显式开启 allowPlaintextFallback）', {
+      platform,
+    });
+    return new FileSecretStore(dir, logger);
   }
-  logger.warn('未找到 OS 凭证后端，回退到明文文件存储', { platform: process.platform });
-  return new FileSecretStore(dir, logger);
+  logger.warn('未找到 OS 凭证后端，Vault 写操作将被拒绝', { platform });
+  return new DeniedSecretStore(
+    platform === 'linux'
+      ? '请安装 libsecret 的 secret-tool，或在配置中设置 vault.allowPlaintextFallback=true（或环境变量 CODEL_BROWSER_VAULT_ALLOW_PLAINTEXT=1）显式接受明文存储风险。'
+      : `当前平台 ${platform} 没有受支持的 keychain 后端；可设置 vault.allowPlaintextFallback=true 显式接受明文存储风险。`,
+  );
 }
 
 async function runPowerShell(script: string, stdin: string): Promise<string> {

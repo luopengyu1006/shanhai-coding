@@ -15,6 +15,8 @@ export interface OperationTemplate {
   secretRef?: string;
   /** Crawling 不自动执行不可逆操作。 */
   destructive?: boolean;
+  /** 会改变会话/后端状态但可恢复（登录/提交/保存）；探索可执行，回放时供上层提示。 */
+  sensitive?: boolean;
 }
 
 export interface AppState {

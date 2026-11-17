@@ -2,13 +2,37 @@ import { shortHash, urlPatternOf } from '../util/hash.ts';
 import type { ProbeNode, ProbeResult } from './types.ts';
 
 /**
+ * 指纹用动态值归一化：把 UUID / 邮箱 / 日期时间 / 长 hex / 数字替换为占位符，
+ * 让「同一页面的动态文本」（用户名、时间戳、计数、订单号）不改变语义指纹。
+ * 只影响指纹材料，不改变快照/日志里的原始文本。
+ */
+const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/giu;
+const EMAIL_RE = /[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/giu;
+const DATETIME_RE =
+  /\d{4}[-/]\d{1,2}[-/]\d{1,2}(?:[t\s]\d{1,2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:z|[+-]\d{2}:?\d{2})?)?/giu;
+const TIME_RE = /\d{1,2}:\d{2}(?::\d{2})?/gu;
+const HASH_RE = /\b[0-9a-f]{8,}\b/giu;
+const NUM_RE = /\d+/gu;
+
+export function normalizeNameForFingerprint(name: string): string {
+  return name
+    .replace(UUID_RE, '<uuid>')
+    .replace(EMAIL_RE, '<email>')
+    .replace(DATETIME_RE, '<date>')
+    .replace(TIME_RE, '<time>')
+    .replace(HASH_RE, '<hash>')
+    .replace(NUM_RE, '<n>');
+}
+
+/**
  * 语义指纹的材料：只看「可交互元素集合 + 标题/区域结构」，不看几何与滚动位置。
  * 相比整棵 AX 树 hash，本签名对布局、动态文本节点、广告位更稳定。
+ * name / title 均先做动态值归一化，避免「订单 12345」和「订单 67890」被当成两个状态。
  */
 export function semanticSignature(probe: ProbeResult, maxNameLength = 200): string[] {
   const out: string[] = [];
   for (const node of probe.nodes) {
-    const name = node.name.slice(0, maxNameLength);
+    const name = normalizeNameForFingerprint(node.name).slice(0, maxNameLength);
     if (node.kind === 'interactive') {
       const flags = [
         node.actionable ? 'A' : 'N',
@@ -32,7 +56,7 @@ export function semanticSignature(probe: ProbeResult, maxNameLength = 200): stri
 
 export function fingerprintOf(probe: ProbeResult, signature?: string[]): string {
   const material = signature ?? semanticSignature(probe);
-  const header = `${urlPatternOf(probe.url)}|${probe.title}`;
+  const header = `${urlPatternOf(probe.url)}|${normalizeNameForFingerprint(probe.title)}`;
   return shortHash(`${header}|${material.join(';')}`, 16);
 }
 

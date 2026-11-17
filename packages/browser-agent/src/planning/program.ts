@@ -79,6 +79,26 @@ export const programStepSchema = z.discriminatedUnion('op', [
     targetState: z.string().min(1),
     description: z.string().optional(),
   }),
+  z.object({
+    op: z.literal('assertNode'),
+    ...targetShape,
+    nameIncludes: z.string().min(1).optional(),
+    exists: z.boolean().optional(),
+    checked: z.boolean().optional(),
+    hasValue: z.boolean().optional(),
+    visible: z.boolean().optional(),
+    minMatches: z.number().int().nonnegative().optional(),
+    maxMatches: z.number().int().nonnegative().optional(),
+    soft: z.boolean().optional(),
+    description: z.string().optional(),
+  }),
+  z.object({
+    op: z.literal('assertUrl'),
+    includes: z.string().min(1).optional(),
+    equals: z.string().optional(),
+    soft: z.boolean().optional(),
+    description: z.string().optional(),
+  }),
 ]);
 
 export type ProgramStep = z.infer<typeof programStepSchema>;
@@ -192,8 +212,49 @@ function validateStep(
       }
     }
     if (step.opId === undefined && options.memory !== null) {
-      warnings.push(`step ${index} 未使用 opId，回放稳定性低于记忆锚点`);
+      const hint =
+        options.memory.states !== undefined && Object.keys(options.memory.states).length >= 1
+          ? '首次任务可直接用 role+name；后续同任务建议用 opId 锚点提升回放稳定性'
+          : '';
+      // 首跑没有记忆是正常路径，不再劝导性告警；仅在有记忆时提示可升级为锚点。
+      if (hint.length > 0) warnings.push(`step ${index} ${hint}`);
     }
+    if (step.ref !== undefined) {
+      warnings.push(
+        `step ${index} 使用 ref 定位（仅本次会话有效，跨会话回放会失效）；建议改用 role+name 建立稳定目标`,
+      );
+    }
+  }
+
+  if (step.op === 'assertNode') {
+    const hasTarget = step.ref !== undefined || step.role !== undefined;
+    if (!hasTarget) {
+      throw new BrowserAgentError(
+        'PROGRAM_INVALID',
+        `step ${index} assertNode 需要 ref 或 role 作为目标`,
+      );
+    }
+    const min = step.minMatches ?? (step.exists === false ? 0 : 1);
+    const max = step.maxMatches ?? (step.exists === false ? 0 : Number.POSITIVE_INFINITY);
+    if (min > max) {
+      throw new BrowserAgentError(
+        'PROGRAM_INVALID',
+        `step ${index} assertNode 的匹配数区间无效（min ${min} > max ${max}）`,
+      );
+    }
+    if (step.exists === false && step.minMatches !== undefined && step.minMatches > 0) {
+      throw new BrowserAgentError(
+        'PROGRAM_INVALID',
+        `step ${index} assertNode exists=false 与 minMatches>0 互斥`,
+      );
+    }
+  }
+
+  if (step.op === 'assertUrl' && step.includes === undefined && step.equals === undefined) {
+    throw new BrowserAgentError(
+      'PROGRAM_INVALID',
+      `step ${index} assertUrl 需要 includes 或 equals`,
+    );
   }
 
   if (step.op === 'ensureState' || step.op === 'assertState') {

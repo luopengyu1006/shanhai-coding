@@ -36,6 +36,13 @@ export interface LearnerOptions {
   logger: Logger;
 }
 
+/**
+ * 两级操作分级（方案 §13 安全边界）：
+ *  - destructive：不可逆或改变外部世界状态（支付/删除/发布/发送/登出）。Crawling 不自动执行；
+ *  - sensitive：会改变会话/后端状态但可恢复（登录/提交/保存/确认/重置）。允许探索与回放，
+ *    但会在记忆里打上 sensitive 标记，供上层在审批与提示时区别对待。
+ * 单个 ASCII 词用词边界匹配（避免 pay 命中 PayPal）；短语与中文用子串匹配。
+ */
 const DESTRUCTIVE_KEYWORDS = [
   'delete',
   'remove',
@@ -45,19 +52,11 @@ const DESTRUCTIVE_KEYWORDS = [
   'buy',
   'checkout',
   'place order',
-  'submit',
   'send',
   'publish',
-  'post',
-  'confirm',
-  'reset',
   'unsubscribe',
   'sign out',
   'log out',
-  'login',
-  'sign in',
-  'save',
-  'delete account',
   '注销',
   '删除',
   '移除',
@@ -65,20 +64,64 @@ const DESTRUCTIVE_KEYWORDS = [
   '付款',
   '购买',
   '下单',
-  '提交',
-  '发送',
   '发布',
-  '确认',
-  '重置',
+  '发送',
   '退订',
-  '退出',
-  '登录',
-  '保存',
+  '退出登录',
+  '清空',
 ];
 
-export function isDestructiveOperation(node: ProbeNode): boolean {
+const SENSITIVE_KEYWORDS = [
+  'login',
+  'log in',
+  'sign in',
+  'submit',
+  'save',
+  'post',
+  'confirm',
+  'reset',
+  '登录',
+  '提交',
+  '保存',
+  '确认',
+  '重置',
+];
+
+function escapeRegExp(input: string): string {
+  return input.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
+}
+
+function isSingleAsciiWord(keyword: string): boolean {
+  return /^[\x20-\x7e]+$/u.test(keyword) && !keyword.includes(' ');
+}
+
+function matchesKeywords(haystack: string, keywords: readonly string[]): boolean {
+  for (const keyword of keywords) {
+    if (isSingleAsciiWord(keyword)) {
+      if (new RegExp(`\\b${escapeRegExp(keyword)}\\b`, 'iu').test(haystack)) return true;
+    } else if (haystack.includes(keyword)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export type OperationRisk = 'destructive' | 'sensitive' | null;
+
+/** 判定节点风险等级：destructive 优先于 sensitive。 */
+export function classifyOperation(node: ProbeNode): OperationRisk {
   const haystack = `${node.name} ${node.role}`.toLowerCase();
-  return DESTRUCTIVE_KEYWORDS.some((keyword) => haystack.includes(keyword));
+  if (matchesKeywords(haystack, DESTRUCTIVE_KEYWORDS)) return 'destructive';
+  if (matchesKeywords(haystack, SENSITIVE_KEYWORDS)) return 'sensitive';
+  return null;
+}
+
+export function isDestructiveOperation(node: ProbeNode): boolean {
+  return classifyOperation(node) === 'destructive';
+}
+
+export function isSensitiveOperation(node: ProbeNode): boolean {
+  return classifyOperation(node) === 'sensitive';
 }
 
 /**
@@ -192,6 +235,8 @@ function buildOperations(probe: ProbeResult): {
     if (isDestructiveOperation(node)) {
       operation.destructive = true;
       destructiveOps.push(opId);
+    } else if (isSensitiveOperation(node)) {
+      operation.sensitive = true;
     }
     operations.push(operation);
   }

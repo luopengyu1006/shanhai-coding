@@ -69,6 +69,7 @@ describe('config', () => {
         CODEL_BROWSER_MODE: 'attach',
         CODEL_BROWSER_CDP_ENDPOINT: 'http://127.0.0.1:9222',
         CODEL_BROWSER_ALLOW_DOWNLOADS: '1',
+        CODEL_BROWSER_VAULT_ALLOW_PLAINTEXT: '1',
         CODEL_BROWSER_ACTION_TIMEOUT_MS: '2500',
         CODEL_BROWSER_LOG_LEVEL: 'debug',
       },
@@ -77,6 +78,7 @@ describe('config', () => {
     expect(loaded.config.browser.mode).toBe('attach');
     expect(loaded.config.browser.cdpEndpoint).toBe('http://127.0.0.1:9222');
     expect(loaded.config.security.allowDownloads).toBe(true);
+    expect(loaded.config.vault.allowPlaintextFallback).toBe(true);
     expect(loaded.config.execution.actionTimeoutMs).toBe(2500);
     expect(loaded.config.logging.level).toBe('debug');
   });

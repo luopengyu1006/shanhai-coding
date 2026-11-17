@@ -171,18 +171,22 @@ W10 端到端验收 ────────────────────
 
 ---
 
-### W2 · M4-12 Playwright + BrowserService
+### W2 · M4-12 Browser Host 接线（路线修正：ADR-0090）
 
-#### M4-12-a · 引入 Playwright 依赖 + 能力探测 · **1 人日** · [已验证：全仓无 playwright]
+> **2026-11-17 路线修正**：原 M4-12「Playwright + BrowserService」不再执行。
+> `packages/browser-agent` 已实现 raw CDP + 状态机记忆 + 确定性执行（20 个测试文件 / 109 用例，含真实 Chrome 集成测试）。
+> 本波次改为「把已有 Browser Host 接进产品」；Playwright 仅保留为测试工具链（如未来需要），不进入产品运行时。
 
-- **交付物**：`packages/desktop/package.json` 加 `playwright`；新增 `BrowserService` 接口与三平台启动探测
-- **验收**：**三平台启动探测测试**（对应 DoD「三平台可启动」）；CI 三矩阵跑通
-- **边界**：不写工具、不写面板
+#### M4-12-a · 默认 MCP 注册 + 启动解析 · **1.5 人日** · ✅ 已完成
 
-#### M4-12-b · 页面池与生命周期 · **3 人日** · [文档推断]
+- **交付物**：`ensureBrowserServer()` + `resolveBrowserHostLaunch()`（`packages/plugins`）；desktop / CLI 读取 `mcp.json` 后自动注入 `id: "browser"`（已存在则原样保留）；dev 指向 `packages/browser-agent/dist/mcp/main.js`，打包态指向 `resources/browser-host/main.mjs`；Electron 用 `process.execPath + ELECTRON_RUN_AS_NODE=1` 启动
+- **验收**：① 全新 `mcp.json` 自动出现 browser server；② 用户已有配置不被覆盖；③ 打包产物可启动 Browser Host
+- **边界**：不做进程内 `BrowserService`（保持 MCP 子进程边界）
 
-- **交付物**：`BrowserService` 实现——页面池、并发上限、崩溃回收、session 隔离、关闭语义
-- **验收**：页面池并发/回收/隔离测试 + 一个「浏览器崩溃后可自愈」的测试
+#### M4-12-b · Watchdog + 权限分级 + 状态可见 · **2 人日** · ✅ 已完成
+
+- **交付物**：`StdioMcpClient` 对已连接过的子进程异常退出做最多 3 次退避重启（1s/2s/4s），状态 `reconnecting`；`McpBridge.status()` 读实时状态；`browser_click/type` → network、`browser_run/learn` → destructive、只读工具 → readonly
+- **验收**：① 子进程崩溃后自动恢复；② 预算耗尽转 `error` 且 UI 可见；③ 权限映射回归断言
 - **依赖**：M4-12-a
 
 ---
@@ -200,11 +204,31 @@ W10 端到端验收 ────────────────────
 - **交付物**：两个工具；`web_fetch` 复用 artifact 外置机制防上下文爆炸
 - **验收**：大页面走 artifact 外置、返回 `truncatedMeta` 的测试
 
-#### M4-13-c · `browser_*` 九个工具 · **3 人日**
+#### M4-13-c · `browser_*` 工具面与工作流入口 · **1.5 人日** · ✅ 已完成
 
-- **交付物**：九工具（导航/点击/输入/截图/取文本/取HTML/等待/执行JS/滚动等）
-- **验收**：九个工具各自 manifest + execute 测试；**所有写操作过 Guard 权限层**（回归断言）
+- **交付物**：`packages/browser-agent` 共 17 个 MCP 工具（guide/task/upload/navigate/snapshot/click/type/press/scroll/wait/learn/frames/plan/run/memory/vault/status）；`browser_guide` 返回标准工作流与程序 IR schema；工具注解按 M4-12-b 分级
+- **验收**：① `browser_guide` 可被模型读取；② 工具注解与权限映射一致；③ 所有写操作过 Guard 权限层
 - **依赖**：M4-12-b
+- **边界**：不在本卡实现程序缓存 / 视觉修复
+
+#### M4-13-d · 核心闭环：程序缓存 + 三维循环检测 + 安全硬化 · **✅ 已完成（2026-11-17）**
+
+- **程序缓存**：`ProgramCacheStore`（per-origin `programs.json`，key=taskKey/taskSignature，成功自动缓存；失效=opId/stateId 消失、连续 2 次修复类失败、用户 clear）+ `browser_task` 入口（cached / synthesized / cache-miss 三态，命中时零 LLM 回放）
+- **循环检测**：`LoopGuard.recordStep` 接线——invoke 有界重试（仅记忆锚定且非 destructive 的目标，防重复提交）→ `PROGRAM_STUCK` + `lastVerifiedStateId` 供上层回退；stall 维度只统计首轮视觉动作，修复「连续 fill 误报 PAGE_STALLED」
+- **点击 fallback 链**（coordinate → DOM → keyboard）与**指纹 name/title 归一化**（uuid/email/日期/时间/hash/数字）
+- **上传白名单** `UploadPolicy` + `browser_upload`（`DOM.setFileInputFiles`，realpath 防符号链接逃逸）
+- **Vault 硬化**：Linux 无 secret-tool 默认拒绝写入（`vault.allowPlaintextFallback` 显式开启）；`redactRecord` 接入 logger（含嵌套 secret 字段名）
+- **记忆与安全**：OOPIF frame 状态写入自身 origin 记忆；crawl 后 `partial` 落盘；程序 origin 与页面不一致**硬失败**；仅主 frame 违规才 `Page.stopLoading`；点击触发的主 frame 阻断导航硬失败
+- **Crawler 分级**：destructive=不可逆（支付/删除/发布/登出）、sensitive=可恢复（登录/提交/保存），英文关键词词边界匹配（`pay` 不再命中 `PayPal`）
+- **验收**：browser-agent 20 测试文件 / 109 用例（含 5 个真实 Chrome 集成测试）全绿；typecheck 与 biome 通过
+
+#### M4-13-e · 首跑体验修正 + 断言 IR · **✅ 已完成（2026-11-17，用户反馈驱动）**
+
+- **背景**：用户指出「第一次必须学习一遍」的引导很笨，且工作流文案埋没了"快照驱动直接合成"这条本已可行的路径
+- **首跑路线修正**：`browser_guide` 工作流改为「navigate → 快照 → 直接按 ref/role+name 合成 → 执行时被动学习」；`browser_learn` 降级为 NO_KNOWN_PATH 后的**局部补图工具**（不再是前置）；`browser_task` cache-miss 指引同步改为快照优先
+- **断言 IR**：新增 `assertNode`（exists/checked/hasValue/visible/nameIncludes/minMatches/maxMatches，ref 或 role+name 定位）与 `assertUrl`（includes/equals）两类步骤，供自动化测试断言页面结果；均支持 `soft:true` 软断言（失败记入报告与警告但不中断，供测试报告汇总）；失败码 `ASSERT_FAILED`（可恢复 + 结构化 details）
+- **回放正确性**：`ref` 是会话级锚点——`parseProgram` 对 ref 步骤给出警告；`browser_task` **拒绝缓存含 ref 的程序**（防跨会话回放悄悄失效）；移除「未使用 opId」劝导性警告（仅在记忆已存在时提示可升级为锚点）
+- **验收**：program/runner/server/host 新增 9 用例，browser-agent 20 文件 / 118 用例全绿；typecheck、biome 通过
 
 ---
 
@@ -225,13 +249,14 @@ W10 端到端验收 ────────────────────
 
 #### M4-14-b · 截图产出 + 截图缩放/上限 · **2 人日**
 
-- **交付物**：浏览器截图 → `ImageSource:'screenshot'` → 落 `ContentPart`；缩放与每轮上限
+- **交付物**：`packages/browser-agent` 新增 `browser_screenshot`（`Page.captureScreenshot` + clip，落 `~/.codel/browser-artifacts`）→ `ImageSource:'screenshot'` → 落 `ContentPart`；缩放与每轮上限
 - **验收**：缩放比例测试 + 每轮上限截断测试 + 超限时走 artifact 外置
+- **依赖**：M4-12-a；工具结果携带图片需先补 `ToolResultContent` image kind（见 M4-14-c）
 
 #### M4-14-c · §14.4 七步流程回路编排 · **3 人日**
 
-- **交付物**：`orchestrator` 接线「修改代码 → 截图 → vision 路由 → 模型判断 → 迭代」
-- **验收**：**七步流程端到端测试（MockProvider 驱动）** + vision 模型路由选择测试
+- **交付物**：`orchestrator` 接线「修改代码 → 截图 → vision 路由 → 模型判断 → 迭代」；同时补 `ToolResultContent` image kind、MCP 工具结果图片透传、Anthropic image 映射（工具来源截图与用户上传是两条链路）
+- **验收**：**七步流程端到端测试（MockProvider 驱动）** + vision 模型路由选择测试 + 工具结果图片不被静默丢弃
 - **依赖**：M4-14-a、M4-14-b
 
 #### M4-16 · 视觉 oscillation LoopGuard · **1.5 人日** · [已验证：oscillation 机制已存在]
@@ -242,13 +267,13 @@ W10 端到端验收 ────────────────────
 
 #### M4-15 · 浏览器预览面板 · **4 人日**
 
-- **交付物**：renderer `<webview>` + 工具栏 + 设备尺寸预设 + 「让 Agent 看这一屏」+ Console/Network 面板
+- **交付物**：renderer `<webview>` 或 CDP `Page.startScreencast` 预览 + 工具栏 + 设备尺寸预设 + 「让 Agent 看这一屏」+ Console/Network 面板
 - **验收**：**webview 安全项逐条断言**（对应 DoD「符合 §11.7」：nodeIntegration 关闭、contextIsolation、sandbox、CSP、禁止远程脚本）
 - **依赖**：M4-12-b
 
 #### M4-19 · Eval 扩充至 50 · **2 人日**
 
-- **交付物**：`eval/` 新增 `safety` 与视觉类用例，60 → 50+ 规模对齐
+- **交付物**：`eval/` 新增 `safety`、视觉类与浏览器闭环用例（登录 / 搜索 / 表单 / SPA 同 URL 状态 / OOPIF），60 → 50+ 规模对齐
 - **验收**：报告完整 + **基线对比不回退**（接现有 `--baseline` 机制，回退 >5% 阻断）
 
 ---
@@ -396,3 +421,5 @@ SPEC §19 对应卡已勾选 + §21.4 变更行已补 + 文档版本已递增
 | M5 组 6 张的实际缺陷量 | **低** | 性质是「验收卡」但可能触发大量缺陷修复。**建议先跑 S-1/S-4 各 1 天探底**再排期 |
 | M6-04 降级链复杂度 | **中** | 四级降级（下载/校验/onnx 缺失/断网）交叉组合多，易漏 |
 | 性能类估算（M6-15 / A-3） | **低** | 取决于 M6-03/M6-04 打包后的实际体积，当前无数据 |
+
+> AI生成

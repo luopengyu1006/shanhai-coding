@@ -65,6 +65,7 @@ export class Vault implements SecretFillPort {
         options.config.vault.dir,
         options.config.vault.serviceName,
         options.logger,
+        { allowPlaintextFallback: options.config.vault.allowPlaintextFallback },
       );
     this.dir = options.config.vault.dir;
   }
@@ -109,7 +110,10 @@ export class Vault implements SecretFillPort {
     const env = input.env ?? process.env;
     const value = env[input.envVar];
     if (value === undefined || value.length === 0) {
-      throw new BrowserAgentError('VAULT_FAILED', `环境变量 ${input.envVar} 不存在或为空`);
+      throw new BrowserAgentError(
+        'VAULT_FAILED',
+        `环境变量 ${input.envVar} 不存在或为空。请在启动 Browser Host 的环境里设置该变量后重启，或用 ${input.envVar}=... 启动一次再重试；MCP 工具不接受裸明文参数。`,
+      );
     }
     return this.register({ origin: input.origin, name: input.name, value });
   }

@@ -1,4 +1,4 @@
-import type { BrowserAgentConfig } from '../config.ts';
+import type { BrowserAgentConfig, ClickStrategy } from '../config.ts';
 import { fingerprintOf, semanticSignature } from '../perception/fingerprint.ts';
 import {
   type DiffResult,
@@ -9,7 +9,7 @@ import {
 import { PROBE_RUNTIME_SOURCE, PROBE_RUNTIME_VERSION } from '../perception/runtime-source.ts';
 import type { ProbeNode, ProbeResult, SettleResult } from '../perception/types.ts';
 import type { UrlPolicy } from '../security/url-policy.ts';
-import { BrowserAgentError, errorMessage } from '../util/errors.ts';
+import { BrowserAgentError, errorMessage, isBrowserAgentError } from '../util/errors.ts';
 import { normalizeWhitespace, urlPatternOf } from '../util/hash.ts';
 import type { Logger } from '../util/logger.ts';
 import type { CdpClient, CdpEvent } from './client.ts';
@@ -38,6 +38,23 @@ export interface TargetSpec {
   role?: string | undefined;
   name?: string | undefined;
   selector?: string | undefined;
+}
+
+export type ClickAttempt = 'coordinate' | 'dom' | 'keyboard';
+
+/** 点击 fallback 链顺序（ADR-0090 后续增量 3）：主策略失败后依次降级。 */
+export function clickFallbackOrder(strategy: ClickStrategy): ClickAttempt[] {
+  return strategy === 'dom-first'
+    ? ['dom', 'coordinate', 'keyboard']
+    : ['coordinate', 'dom', 'keyboard'];
+}
+
+/** 键盘 fallback 的按键：复选框/开关类用空格，其余用 Enter。 */
+export function keyboardFallbackKey(role: string): string {
+  const normalized = role.toLowerCase();
+  return normalized === 'checkbox' || normalized === 'switch' || normalized === 'radio'
+    ? 'Space'
+    : 'Enter';
 }
 
 export interface BrowserPageOptions {
@@ -114,6 +131,11 @@ export class BrowserPage {
     await this.send('Page.enable');
     await this.send('Runtime.enable');
     try {
+      await this.send('DOM.enable');
+    } catch (error) {
+      this.logger.debug('DOM.enable failed', { error: errorMessage(error) });
+    }
+    try {
       await this.send('Emulation.setDeviceMetricsOverride', {
         width: this.config.browser.viewport.width,
         height: this.config.browser.viewport.height,
@@ -156,13 +178,17 @@ export class BrowserPage {
         const check = this.urlPolicy.check(frame.url);
         if (!check.allowed) {
           const isMainFrame = frame.parentId === undefined;
-          if (isMainFrame) this.blockedUrl = frame.url;
           this.logger.warn('blocked frame navigation', {
             url: frame.url,
             reason: check.reason,
             mainFrame: isMainFrame,
           });
-          void this.send('Page.stopLoading').catch(() => undefined);
+          // 只有主 frame 违规才阻断整个加载；子 frame 违规只记录——
+          // Page.stopLoading 是整页级的，会把主 frame 正在进行的加载一起杀掉。
+          if (isMainFrame) {
+            this.blockedUrl = frame.url;
+            void this.send('Page.stopLoading').catch(() => undefined);
+          }
         }
       }),
     );
@@ -412,13 +438,7 @@ export class BrowserPage {
     await this.evaluate<number>('window.__codelRuntime.markAction()');
     const previousProbe = this.lastProbe;
 
-    if (this.config.execution.clickStrategy === 'dom-first') {
-      await this.domClick(node);
-    } else {
-      const x = node.bbox.x + node.bbox.width / 2;
-      const y = node.bbox.y + node.bbox.height / 2;
-      await this.mouseClick(x, y);
-    }
+    await this.clickWithFallback(node);
 
     if (this.config.execution.postActionDelayMs > 0) {
       await delay(this.config.execution.postActionDelayMs);
@@ -430,7 +450,68 @@ export class BrowserPage {
       maxNameLength: this.config.perception.maxNameLength,
     });
     this.applyProbe(probe, diff.refs);
+    // 点击触发的主动导航同样受 URL 策略约束：主 frame 被阻断时硬失败，
+    // 而不是把被拦页面当成正常结果继续跑程序。
+    if (this.blockedUrl !== null) {
+      throw new BrowserAgentError(
+        'URL_BLOCKED',
+        `点击触发了被安全策略阻断的导航：${this.blockedUrl}`,
+        { details: { url: this.blockedUrl } },
+      );
+    }
     return { diff, node, probe, settle };
+  }
+
+  private async clickWithFallback(node: ProbeNode): Promise<void> {
+    const order = clickFallbackOrder(this.config.execution.clickStrategy);
+    let lastError: unknown = null;
+    for (const strategy of order) {
+      try {
+        await this.dispatchClick(strategy, node);
+        return;
+      } catch (error) {
+        lastError = error;
+        // 目标消失/不可操作不是点击方式的问题，换策略也无效。
+        if (
+          isBrowserAgentError(error) &&
+          (error.code === 'TARGET_NOT_FOUND' || error.code === 'NOT_ACTIONABLE')
+        ) {
+          throw error;
+        }
+        this.logger.debug('click strategy failed, trying fallback', {
+          strategy,
+          error: errorMessage(error),
+        });
+      }
+    }
+    throw lastError instanceof Error
+      ? lastError
+      : new BrowserAgentError('CDP_ERROR', '所有点击策略均失败');
+  }
+
+  private async dispatchClick(strategy: ClickAttempt, node: ProbeNode): Promise<void> {
+    if (strategy === 'coordinate') {
+      const x = node.bbox.x + node.bbox.width / 2;
+      const y = node.bbox.y + node.bbox.height / 2;
+      await this.mouseClick(x, y);
+      return;
+    }
+    if (strategy === 'dom') {
+      await this.domClick(node);
+      return;
+    }
+    // keyboard fallback：先聚焦，再按 Enter/Space；适用于响应键盘事件的按钮/链接。
+    const objectId = await this.elementObjectId(node.id);
+    if (objectId === null) {
+      throw new BrowserAgentError('TARGET_NOT_FOUND', '点击目标已从页面移除', {
+        recoverable: true,
+      });
+    }
+    await this.callOn(
+      objectId,
+      'function(){ if (typeof this.focus === "function") this.focus(); }',
+    );
+    await this.pressKey(keyboardFallbackKey(node.role));
   }
 
   async type(
@@ -578,6 +659,47 @@ export class BrowserPage {
     });
     this.applyProbe(probe, diff.refs);
     return { diff, probe, settle };
+  }
+
+  /**
+   * 向 input[type=file] 设置本地文件（DOM.setFileInputFiles）。
+   * 白名单校验在 BrowserHost.upload() 里完成；这里只负责机制与页面契约。
+   */
+  async uploadFiles(
+    target: TargetSpec,
+    files: readonly string[],
+  ): Promise<{
+    diff: DiffResult;
+    node: ProbeNode;
+    probe: ProbeResult;
+    settle: SettleResult | null;
+  }> {
+    const node = this.resolveNode(target);
+    const inputType = typeof node.attrs['inputType'] === 'string' ? node.attrs['inputType'] : '';
+    if (node.tag.toLowerCase() !== 'input' || inputType.toLowerCase() !== 'file') {
+      throw new BrowserAgentError(
+        'NOT_ACTIONABLE',
+        `${node.role} "${node.name}" 不是文件输入控件（input[type=file]）`,
+        { details: { tag: node.tag, inputType } },
+      );
+    }
+    const objectId = await this.elementObjectId(node.id);
+    if (objectId === null) {
+      throw new BrowserAgentError('TARGET_NOT_FOUND', '上传目标已从页面移除', {
+        recoverable: true,
+      });
+    }
+    await this.evaluate<number>('window.__codelRuntime.markAction()');
+    const previousProbe = this.lastProbe;
+    await this.send('DOM.setFileInputFiles', { files: [...files], objectId });
+    const settle = await this.settleSafe();
+    const probe = await this.probe();
+    const diff = formatDiff(previousProbe?.nodes ?? null, probe, settle, {
+      maxNodes: this.config.perception.maxNodes,
+      maxNameLength: this.config.perception.maxNameLength,
+    });
+    this.applyProbe(probe, diff.refs);
+    return { diff, node, probe, settle };
   }
 
   async waitForState(

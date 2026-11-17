@@ -1,4 +1,4 @@
-import { REDACTED, Redactor } from './redact.ts';
+import { REDACTED, Redactor, redactRecord } from './redact.ts';
 
 export type LogLevel = 'debug' | 'info' | 'warn' | 'error';
 
@@ -58,7 +58,8 @@ export function createLogger(options: LoggerOptions = {}): Logger {
 }
 
 function redactMeta(meta: Record<string, unknown>, redactor: Redactor): unknown {
-  return redactor.redactDeep(meta);
+  // 两层防护：已注册凭证的深度替换 + secret 类字段名的模式化打码（password/token/cookie 等）。
+  return redactRecord(meta, redactor);
 }
 
 /** 测试与工具用：收集日志行。 */

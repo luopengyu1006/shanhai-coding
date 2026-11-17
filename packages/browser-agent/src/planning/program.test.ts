@@ -119,6 +119,62 @@ describe('program IR', () => {
     ).toThrowError(expect.objectContaining({ code: 'PROGRAM_INVALID' }));
   });
 
+  it('accepts first-run snapshot-driven programs with assert steps (no memory required)', () => {
+    const memory = emptyMemory('https://app.example.com'); // 零状态 = 真正的首跑，不应有任何劝导性告警
+    const result = parseProgram(
+      {
+        programId: 'p1',
+        origin: 'https://app.example.com',
+        steps: [
+          { op: 'fill', role: 'textbox', name: 'Email', text: 'a@b.com' },
+          { op: 'invoke', role: 'button', name: 'Submit' },
+          { op: 'assertNode', role: 'button', name: 'Done', nameIncludes: '完成' },
+          { op: 'assertNode', role: 'button', name: 'Legacy', exists: false },
+          { op: 'assertNode', role: 'button', name: '提交', minMatches: 2, maxMatches: 2 },
+          { op: 'assertUrl', includes: '/orders' },
+        ],
+      },
+      { memory, maxSteps: 40 },
+    );
+    expect(result.program.steps).toHaveLength(6);
+    expect(result.warnings).toEqual([]);
+  });
+
+  it('warns about session-scoped refs and hints at anchors when memory already exists', () => {
+    const { memory } = memoryWithState();
+    const result = parseProgram(
+      {
+        programId: 'p1',
+        origin: 'https://app.example.com',
+        steps: [
+          { op: 'invoke', role: 'button', name: 'Go' },
+          { op: 'invoke', ref: 'e1' },
+        ],
+      },
+      { memory, maxSteps: 40 },
+    );
+    expect(result.warnings.join('\n')).toContain('opId 锚点');
+    expect(result.warnings.join('\n')).toContain('ref 定位');
+  });
+
+  it('rejects invalid assert steps', () => {
+    const { memory } = memoryWithState();
+    const cases: unknown[] = [
+      { op: 'assertNode', name: 'NoRoleOrRef' },
+      { op: 'assertUrl' },
+      { op: 'assertNode', role: 'button', exists: false, minMatches: 1 },
+      { op: 'assertNode', role: 'button', minMatches: 3, maxMatches: 1 },
+    ];
+    for (const step of cases) {
+      expect(() =>
+        parseProgram(
+          { programId: 'p1', origin: 'https://app.example.com', steps: [step] },
+          { memory, maxSteps: 40 },
+        ),
+      ).toThrowError(expect.objectContaining({ code: 'PROGRAM_INVALID' }));
+    }
+  });
+
   it('normalizes task signatures by removing parameters', () => {
     const a = taskSignatureOf('Open order 12345 for user@example.com at https://x.test/a');
     const b = taskSignatureOf('open order 99999 for user@example.com at https://y.test/b');
