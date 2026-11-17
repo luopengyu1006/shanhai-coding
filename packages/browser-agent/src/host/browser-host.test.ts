@@ -178,6 +178,15 @@ describe('BrowserHost.task', () => {
     expect(await programCache.get(ORIGIN, 'tasks.stale')).toBeNull();
   });
 
+  it('reloads memory when the file is cleared outside the host (memoryFor cache invalidation)', async () => {
+    const before = await host.memoryAction({ action: 'inspect', origin: ORIGIN });
+    expect(before.text).toContain('states=1');
+    await memoryStore.clear(ORIGIN);
+    const after = await host.memoryAction({ action: 'inspect', origin: ORIGIN });
+    expect(after.text).toContain('states=0');
+    expect(after.text).toContain('version=0');
+  });
+
   it('does not cache programs that rely on session-scoped refs', async () => {
     const refProgram = {
       programId: 'p3',

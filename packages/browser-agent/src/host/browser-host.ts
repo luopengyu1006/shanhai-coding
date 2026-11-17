@@ -1,3 +1,4 @@
+import { existsSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   attachChrome,
@@ -32,6 +33,8 @@ import { Vault, type VaultListEntry } from '../vault/vault.ts';
 interface OriginMemory {
   memory: StateMachineMemory;
   learner: MemoryLearner;
+  /** 载入时记忆文件的 mtime；文件被外部删除/回滚时用于丢弃缓存。 */
+  loadedMtimeMs: number;
 }
 
 export interface StateSummary {
@@ -877,7 +880,18 @@ export class BrowserHost {
 
   private async memoryFor(origin: string): Promise<OriginMemory> {
     const cached = this.originMemory.get(origin);
-    if (cached !== undefined) return cached;
+    if (
+      cached !== undefined &&
+      !isMemoryFileStale(this.memoryStore.pathFor(origin), cached.loadedMtimeMs)
+    ) {
+      return cached;
+    }
+    if (cached !== undefined) {
+      // 磁盘记忆被外部移除/替换（如直接调 MemoryStore.clear）：内存缓存与磁盘不一致，
+      // 必须丢弃重载，否则程序缓存校验会拿陈旧记忆误判「锚点仍在」。
+      this.logger.info('memory file changed on disk outside host, reloading', { origin });
+      this.originMemory.delete(origin);
+    }
     const loaded = await this.memoryStore.load(origin);
     for (const warning of loaded.warnings) this.logger.warn(warning, { origin });
     const memory = loaded.memory ?? emptyMemory(origin);
@@ -887,7 +901,11 @@ export class BrowserHost {
       maxStates: this.config.memory.maxStates,
       logger: this.logger,
     });
-    const entry: OriginMemory = { memory, learner };
+    const entry: OriginMemory = {
+      memory,
+      learner,
+      loadedMtimeMs: memoryFileMtimeMs(this.memoryStore.pathFor(origin)),
+    };
     this.originMemory.set(origin, entry);
     return entry;
   }
@@ -1038,6 +1056,27 @@ function safeOrigin(url: string): string | null {
     return origin === 'null' ? null : origin;
   } catch {
     return null;
+  }
+}
+
+function memoryFileMtimeMs(path: string): number {
+  try {
+    return statSync(path).mtimeMs;
+  } catch {
+    return 0;
+  }
+}
+
+/**
+ * 记忆文件是否被 host 之外移除/回滚（如直接调 MemoryStore.clear）。
+ * mtime 前进不视为外部改动——learner 每次 observe 都会保存，正常写入必然前进。
+ */
+function isMemoryFileStale(path: string, loadedMtimeMs: number): boolean {
+  try {
+    if (!existsSync(path)) return true;
+    return statSync(path).mtimeMs < loadedMtimeMs;
+  } catch {
+    return true;
   }
 }
 
