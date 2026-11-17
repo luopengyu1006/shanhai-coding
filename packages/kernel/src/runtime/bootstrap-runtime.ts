@@ -185,6 +185,7 @@ import {
   type TaskQueue,
   type TaskScheduler,
 } from '../task/index.ts';
+import { createVisionRepair } from '../tools/vision-repair.ts';
 import { type PoolSessionHandle, RuntimePool, type RuntimePoolOptions } from './runtime-pool.ts';
 
 export type RuntimeState = 'init' | 'boot' | 'ready' | 'shutdown' | 'exited';
@@ -901,6 +902,13 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
     metrics: undefined,
   };
 
+  // ADR-0091 §14.4：vision 修复诊断（默认关；SHANHAI_VISION_REPAIR=1 且配置了
+  //   providers 时装配；每任务键 ≤2 次，失败/超限 → null 降级为仅标记文本）。
+  const visionRepair = createVisionRepair({
+    enabled: process.env['SHANHAI_VISION_REPAIR'] === '1',
+    chat: opts.providers?.chat,
+  });
+
   const orchestrator = new Orchestrator({
     eventStore,
     // OrchestratorDeps.tools 契约是 ReadonlyMap<name, Tool>；
@@ -908,6 +916,10 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
     tools: new Map(toolRegistry.all().map((t) => [t.manifest.name, t] as const)),
     pipeline,
     snapshot: kernelSnapshotPort,
+    // ADR-0091：图片工具结果附件门控（默认关；SHANHAI_TOOL_IMAGES=1 开启）。
+    //   关闭时 text 里的 [screenshot <path>] 标记保留 —— 显式降级，不静默。
+    attachToolImages: () => process.env['SHANHAI_TOOL_IMAGES'] === '1',
+    ...(visionRepair !== undefined ? { visionRepair } : {}),
     // §human-input：注入桥 + resume store；ask_user 真挂起等 UI 提交，
     //   resumeHuman() 把答案回灌新一轮 run。未注入时 §0.4 fail-loud 记 error 并按 allow 兜底。
     humanInput,

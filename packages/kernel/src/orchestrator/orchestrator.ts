@@ -1,12 +1,14 @@
 import type {
   AgentEvent,
   AgentStage,
+  ArtifactId,
   CacheControlHint,
   FinishReason,
   HumanInputBridge,
   HumanInputRequestId,
   IsoTimestamp,
   LlmMessage,
+  LlmMessagePart,
   LlmRequest,
   LlmStreamChunk,
   MemoryEntry,
@@ -31,6 +33,8 @@ import type {
   TokenCount,
   Tool,
   ToolCallId,
+  ToolResultContent,
+  ToolResultMedia,
   Tracer,
 } from '@shanhai/contracts';
 import {
@@ -87,6 +91,7 @@ import {
   type PromptTranscriptPort,
   sanitizeTranscriptMessages,
   stripInlineThinkingFromMessages,
+  stripToolImagePartsForPersistence,
   trimTranscriptForPersistence,
 } from './prompt-transcript.ts';
 import type { StageDetector } from './stage-detector.ts';
@@ -192,6 +197,25 @@ type RunLimitBreach = {
   reason: string;
 };
 
+/**
+ * ADR-0091 §14.4（修复编排 v1）：vision 修复诊断端口。
+ *   - 触发：工具失败且结果携带截图（kind:'image'）；
+ *   - 实现（bootstrap）：providers.chat({role:'vision'}) + 每任务键 ≤2 次计数；
+ *   - 返回 null = 不诊断（超限 / vision 调用失败 / 未装配），调用方保持仅标记文本。
+ */
+export interface VisionRepairPort {
+  diagnose(input: {
+    toolName: string;
+    args: unknown;
+    errorCode?: string;
+    errorText: string;
+    images: ToolResultMedia[];
+    /** 供 vision 调用 meta 透传（遥测 / 用量归属）；可选。 */
+    sessionId?: SessionId;
+    runId?: RunId;
+  }): Promise<string | null>;
+}
+
 export interface OrchestratorDeps {
   eventStore: EventStore;
   tools: ReadonlyMap<string, Tool>;
@@ -243,6 +267,19 @@ export interface OrchestratorDeps {
   // §19 M5-?：tool-recovery —— 在工具 pipeline 失败时自动补救（如 precondition_failed
   //   → 自动调 read_file 把当前内容附在错误文本后）。未注入时不做事。
   recovery?: 'auto';
+  /**
+   * ADR-0091：图片工具结果附件门控（默认 false = 关闭）。
+   *   开启：tool_result 消息携带 parts（text + image），下一轮 LLM 直接看图；
+   *   关闭：不产生 parts，但 text 里的 `[screenshot <path>]` 标记保留（显式降级）。
+   *   runtime 从 env / 设置注入（SHANHAI_TOOL_IMAGES=1）；模型 vision 能力由用户自查。
+   */
+  attachToolImages?: () => boolean;
+  /**
+   * ADR-0091 §14.4：vision 修复诊断端口 —— 失败 + 截图时的一次独立 vision 调用。
+   *   由 bootstrap 用 providers.chat({role:'vision'}) 构造实现（含每任务 ≤2 次计数）；
+   *   未注入时跳过（仅标记文本，不静默假实现）。
+   */
+  visionRepair?: VisionRepairPort;
   // J-3 / ADR-0033 · L3.1 / L3.2：上下文溢出保护。
   //   - windowTokens：LLM 上下文窗口（tokens），可为常量或按 session 现取（模型切换后
   //     下一次 run 生效）；未注入/非法时默认 120000（与 gpt-4o 对齐）
@@ -2452,7 +2489,8 @@ export class Orchestrator {
   private persistPromptTranscript(sessionId: SessionId, messages: readonly LlmMessage[]): void {
     if (!this.deps.promptTranscript || messages.length === 0) return;
     try {
-      const sanitized = sanitizeTranscriptMessages(messages);
+      // ADR-0091：落盘副本先剥离 tool 消息的图片 parts（执行期 messageLog 不动）。
+      const sanitized = sanitizeTranscriptMessages(stripToolImagePartsForPersistence(messages));
       const trimmed = trimTranscriptForPersistence(sanitized, {
         maxTokens: Math.max(20_000, Math.floor(this.resolveWindowTokens(sessionId) * 0.6)),
       });
@@ -2818,16 +2856,19 @@ export class Orchestrator {
   }
 
   // J-2 / ADR-0033 · L2.2：构造 role:'tool' 消息（含 toolCallId + name）。
+  //   ADR-0091：可选 parts 携带图片（attachToolImages 门控开启时），provider 侧透传。
   private buildToolResultLlmMessage(
     toolCallId: ToolCallId,
     name: string,
     text: string,
+    parts?: LlmMessagePart[],
   ): LlmMessage {
     return {
       role: 'tool',
       content: text,
       toolCallId,
       name,
+      ...(parts !== undefined && parts.length > 0 ? { parts } : {}),
     };
   }
 
@@ -3287,7 +3328,12 @@ export class Orchestrator {
         }
         const toolResultText = outcome.text;
         if (toolResultText !== null) {
-          const toolMsg = this.buildToolResultLlmMessage(c.id, c.name, toolResultText);
+          const toolMsg = this.buildToolResultLlmMessage(
+            c.id,
+            c.name,
+            toolResultText,
+            outcome.parts,
+          );
           this.assertInvariantBeforePush(messageLog, toolMsg);
           messageLog.push(toolMsg);
         }
@@ -3541,7 +3587,29 @@ export class Orchestrator {
       //   与 assistant.tool_calls 一致（resumeHuman 稍后原地替换为真实 answers）。
       return { text: ASK_USER_SUSPENDED_PLACEHOLDER, status: 'ok' };
     }
-    const payload = toolCallResultPayload(out);
+    let payload = toolCallResultPayload(out);
+    // ADR-0091 §14.4（⑥ 修复编排）：失败且携带截图 → 一次 vision 诊断
+    //   （每 任务键 ≤2 次，bootstrap 装配计数），诊断文本追加进事件与 LLM 可见文本。
+    //   vision 调用失败 / 超限 → null（显式降级为仅标记文本，不静默）。
+    let visionDiagnosis: string | null = null;
+    if (out.status !== 'ok' && payload.kind === 'image' && this.deps.visionRepair) {
+      try {
+        visionDiagnosis = await this.deps.visionRepair.diagnose({
+          toolName: c.name,
+          args: c.args,
+          ...(out.error?.code !== undefined ? { errorCode: out.error.code } : {}),
+          errorText: out.error?.humanHint ?? out.error?.message ?? '',
+          images: payload.images,
+          sessionId,
+          runId,
+        });
+      } catch {
+        visionDiagnosis = null;
+      }
+      if (visionDiagnosis !== null) {
+        payload = { ...payload, text: `${payload.text}\n[vision-repair] ${visionDiagnosis}` };
+      }
+    }
     await this.appendEventAndEmit(
       sessionId,
       {
@@ -3647,11 +3715,17 @@ export class Orchestrator {
           text = `${baseText}${recovery.toolResultText}`;
         }
       }
+      // ADR-0091：失败 + 截图 → 标记 + vision 诊断进 LLM 可见文本；
+      //   附件门控（attachToolImages）开启时同时产出 parts（下一轮 LLM 直接看图）。
+      if (payload.kind === 'image') {
+        text = `${text}\n${payload.text}`;
+      }
       return {
         text,
         status: out.status === 'denied' ? 'denied' : 'error',
         errorCode: code,
         ...(errInfo?.toolErrorCode ? { toolErrorCode: errInfo.toolErrorCode } : {}),
+        ...this.toolResultLlmParts(payload, text),
       };
     }
     if (payload.kind === 'inline') {
@@ -3673,7 +3747,35 @@ export class Orchestrator {
         status: 'ok',
       };
     }
+    // ADR-0091：image kind —— text 进 content，门控开启时 parts 带图。
+    if (payload.kind === 'image') {
+      const text = truncateToolResultText(payload.text);
+      return { text, status: 'ok', ...this.toolResultLlmParts(payload, text) };
+    }
     return { text: null, status: 'ok' };
+  }
+
+  /**
+   * ADR-0091：图片工具结果 → LLM parts（门控关闭时返回 undefined，显式降级：
+   *   text 里的 `[screenshot <path>]` 标记已保证模型被"告知"而非静默丢弃）。
+   */
+  private toolResultLlmParts(
+    payload: ToolResultContent,
+    text: string,
+  ): { parts: LlmMessagePart[] } | Record<string, never> {
+    if (payload.kind !== 'image' || payload.images.length === 0) return {};
+    const enabled = this.deps.attachToolImages ? this.deps.attachToolImages() : false;
+    if (!enabled) return {};
+    return {
+      parts: [
+        { type: 'text', text },
+        ...payload.images.map((img) => ({
+          type: 'image' as const,
+          mimeType: img.mimeType,
+          data: img.data,
+        })),
+      ],
+    };
   }
 
   // docs/PLAN-multi-session-parallel P8：appendEvent 同时负责 emit，把 seq 透传。
@@ -3955,6 +4057,8 @@ type ToolCallOutcome = {
   status: 'ok' | 'error' | 'denied';
   errorCode?: string;
   toolErrorCode?: string;
+  /** ADR-0091：图片工具结果在门控开启时携带的 LLM parts（text + image）。 */
+  parts?: LlmMessagePart[];
 };
 type RunMessageRole = 'user' | 'assistant' | 'system' | 'tool';
 type RunMessage = { role: RunMessageRole; content: string };
@@ -4226,11 +4330,15 @@ function recordUsageChunk(
 //   - 其他 role：content + parts 透传
 function toProviderLlmMessage(m: LlmMessage): LlmMessage {
   if (m.role === 'tool') {
+    // ADR-0091：tool 角色 parts（工具结果截图）透传 —— 门控关闭时 parts 为空，
+    //   与旧行为逐字节一致；Anthropic 内嵌 tool_result image block，
+    //   openai-compatible 展开为 [tool, user(image_url)]。
     return {
       role: 'tool',
       content: m.content ?? '',
       ...(m.toolCallId ? { toolCallId: m.toolCallId } : {}),
       ...(m.name ? { name: m.name } : {}),
+      ...(m.parts && m.parts.length > 0 ? { parts: m.parts } : {}),
     };
   }
   if (m.role === 'assistant' && m.toolCalls && m.toolCalls.length > 0) {
@@ -4316,7 +4424,35 @@ export function collectExplicitCandidates(
   }
 }
 
-function toolCallResultPayload(out: PipelineRunOutput) {
+function toolCallResultPayload(out: PipelineRunOutput): ToolResultContent {
+  // ADR-0091：携带媒体（图片）的结果升级为 image kind。
+  //   - text 语义与既有分支一致（模型可见 / UI 预览），且**始终**带
+  //     `[screenshot <path>]` 标记 —— 关闭附件门控时模型仍被告知，不静默；
+  //   - 失败结果无 value/view/artifact，text = 错误摘要（此前是空串）。
+  if (out.media !== undefined && out.media.length > 0) {
+    let text: string;
+    if (out.view) {
+      text = out.artifactRef
+        ? `[artifact ${out.artifactRef.artifactId}] ${out.artifactRef.summary}\n${out.artifactRef.preview}`
+        : out.value != null
+          ? JSON.stringify(out.value)
+          : '';
+    } else if (out.artifactRef) {
+      text = `[artifact ${out.artifactRef.artifactId}] ${out.artifactRef.summary}\n${out.artifactRef.preview}`;
+    } else if (out.status !== 'ok') {
+      text = `tool failed: ${out.error?.humanHint ?? out.error?.message ?? 'unknown error'}`;
+    } else {
+      text = out.value != null ? JSON.stringify(out.value) : '';
+    }
+    const path = extractScreenshotPath(out.value);
+    const marker = `[screenshot ${path ?? 'browser artifacts'}]`;
+    return {
+      kind: 'image',
+      text: truncateToolResultText(`${text}\n${marker}`),
+      images: out.media,
+      ...(path !== undefined ? { path } : {}),
+    };
+  }
   if (out.view) {
     // ADR-0088：view 与 text 并存。
     //   - text 走原有的「给模型看」路径（externalized 时只给摘要 + preview，避免爆 token）
@@ -4331,12 +4467,24 @@ function toolCallResultPayload(out: PipelineRunOutput) {
   return out.artifactRef
     ? {
         kind: 'externalized' as const,
-        artifactId: out.artifactRef.artifactId,
+        // PipelineOutput.artifactRef.artifactId 是裸 string；契约要求品牌 ArtifactId
+        artifactId: out.artifactRef.artifactId as ArtifactId,
         summary: out.artifactRef.summary,
         preview: out.artifactRef.preview,
         totalBytes: out.artifactRef.totalBytes,
       }
     : { kind: 'inline' as const, text: out.value != null ? JSON.stringify(out.value) : '' };
+}
+
+/** ADR-0091：从工具 value 提取截图落盘路径（browser_screenshot / 失败自截图都会带）。 */
+function extractScreenshotPath(value: unknown): string | undefined {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const v = value as Record<string, unknown>;
+  for (const key of ['path', 'screenshotPath', 'artifactPath']) {
+    const raw = v[key];
+    if (typeof raw === 'string' && raw.length > 0) return raw;
+  }
+  return undefined;
 }
 
 // 零值常量：空 byRole 全局共享同一引用（稳定零值）。

@@ -151,6 +151,12 @@ export interface PipelineOutput {
    *   - 校验失败一律丢弃，不阻断工具结果。
    */
   view?: ViewEnvelope;
+  /**
+   * ADR-0091：工具结果随附媒体（图片，base64）。失败结果同样可携带
+   *   （浏览器失败自截图是修复链路的核心输入），由 orchestrator 组装进
+   *   ToolResultContent{kind:'image'} 与 LLM parts（受 attachToolImages 门控）。
+   */
+  media?: import('@shanhai/contracts').ToolResultMedia[];
   snapshotId?: string;
   durationMs: number;
   record: ToolCallRecord;
@@ -243,6 +249,7 @@ export class ToolPipeline {
         start,
         'failed',
         unwrapped.toolError,
+        unwrapped.media,
       );
     }
     const value = unwrapped.value;
@@ -262,6 +269,7 @@ export class ToolPipeline {
       snapshotId,
       start,
       view ?? deriveImplicitFileView(input),
+      unwrapped.media,
     );
   }
 
@@ -480,6 +488,7 @@ export class ToolPipeline {
     snapshotId: string | undefined,
     start: number,
     view?: ViewEnvelope,
+    media?: PipelineOutput['media'],
   ): PipelineOutput {
     const durationMs = Date.now() - start;
     const record: ToolCallRecord = {
@@ -506,6 +515,7 @@ export class ToolPipeline {
       durationMs,
       ...(artifactRef ? { artifactRef } : {}),
       ...(view ? { view } : {}),
+      ...(media && media.length > 0 ? { media } : {}),
       ...(snapshotId ? { snapshotId } : {}),
     };
   }
@@ -517,6 +527,7 @@ export class ToolPipeline {
     start: number,
     status: 'failed' | 'denied' = 'failed',
     toolError?: ToolErrorPayload,
+    media?: PipelineOutput['media'],
   ): PipelineOutput {
     const durationMs = Date.now() - start;
     const errorBody = toolError
@@ -543,6 +554,8 @@ export class ToolPipeline {
       status,
       error: errorBody,
       durationMs,
+      // ADR-0091：失败结果同样可携带媒体（MCP isError + 失败自截图）
+      ...(media && media.length > 0 ? { media } : {}),
       record: {
         id: input.ctx.toolCallId,
         sessionId: input.ctx.sessionId,
@@ -703,21 +716,35 @@ function deriveImplicitFileView(input: PipelineInput): ViewEnvelope | undefined 
 // ToolResult 信封解包：{ok:true,value} → value；{ok:false,error} → 失败；
 // 非信封（历史/宽松实现直接返回裸值）→ 原样透传。
 // §19 M5-?：失败路径同时提取 error.details.toolError（tools-builtin 注入的
-//   ToolErrorPayload），让上层把 toolErrorCode/nextAction/suggestedTool 拼进
-//   LLM 可见的错误消息（避免模型盲调同一工具浪费 token）。
+// ToolErrorPayload），让上层把 toolErrorCode/nextAction/suggestedTool 拼进
+// LLM 可见的错误消息（避免模型盲调同一工具浪费 token）。
+// ADR-0091：Ok/Err 均可携带 media（浏览器失败自截图走 Err 分支），一并透传。
 function unwrapToolResult(result: unknown):
   | {
       ok: true;
       value: unknown;
+      media?: import('@shanhai/contracts').ToolResultMedia[];
     }
-  | { ok: false; message: string; toolError?: ToolErrorPayload } {
+  | {
+      ok: false;
+      message: string;
+      toolError?: ToolErrorPayload;
+      media?: import('@shanhai/contracts').ToolResultMedia[];
+    } {
   if (result !== null && typeof result === 'object' && 'ok' in result) {
     const r = result as {
       ok: unknown;
       value?: unknown;
       error?: { message?: string; details?: Record<string, unknown> };
+      media?: import('@shanhai/contracts').ToolResultMedia[];
     };
-    if (r.ok === true) return { ok: true, value: r.value };
+    if (r.ok === true) {
+      return {
+        ok: true,
+        value: r.value,
+        ...(Array.isArray(r.media) && r.media.length > 0 ? { media: r.media } : {}),
+      };
+    }
     if (r.ok === false) {
       const details = r.error?.details;
       const te = details?.['toolError'];
@@ -727,6 +754,7 @@ function unwrapToolResult(result: unknown):
         ok: false,
         message: r.error?.message ?? 'tool returned a failure result',
         ...(toolError ? { toolError } : {}),
+        ...(Array.isArray(r.media) && r.media.length > 0 ? { media: r.media } : {}),
       };
     }
   }

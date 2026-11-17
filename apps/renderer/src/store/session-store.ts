@@ -860,6 +860,17 @@ function reduceEvent(state: SessionState, sessionId: SessionId, ev: AgentEvent):
                   view: ev.result.envelope,
                 };
               }
+              // ADR-0091：图片工具结果（截图）——文本预览；缩略图渲染属 M4-15 预览面板。
+              if (ev.result.kind === 'image') {
+                return {
+                  ...t,
+                  status: (ev.isError ? 'failed' : 'succeeded') as RunToolCall['status'],
+                  isError: ev.isError,
+                  durationMs: ev.durationMs,
+                  resultPreview: ev.result.text.slice(-500),
+                  resultFull: ev.result.text,
+                };
+              }
               const extText = `[externalized] ${ev.result.preview}`;
               return {
                 ...t,
@@ -892,10 +903,16 @@ function reduceEvent(state: SessionState, sessionId: SessionId, ev: AgentEvent):
                         resultFull: ev.result.text,
                         view: ev.result.envelope,
                       }
-                    : {
-                        resultPreview: ev.result.preview,
-                        resultFull: `[externalized] ${ev.result.preview}`,
-                      }),
+                    : ev.result.kind === 'image'
+                      ? {
+                          // ADR-0091：截图结果降级为文本预览（text 已含 [screenshot <path>] 标记）
+                          resultPreview: ev.result.text.slice(-500),
+                          resultFull: ev.result.text,
+                        }
+                      : {
+                          resultPreview: ev.result.preview,
+                          resultFull: `[externalized] ${ev.result.preview}`,
+                        }),
               },
             ];
         return {

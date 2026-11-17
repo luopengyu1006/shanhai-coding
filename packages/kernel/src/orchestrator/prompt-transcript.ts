@@ -362,6 +362,31 @@ function isPlainAssistant(m: LlmMessage): boolean {
 }
 
 /**
+ * ADR-0091：落盘前把 tool 消息 parts 里的 image 项替换为文本标记。
+ *   - 执行期 messageLog 不动（下一轮修复必须看得到图）；
+ *   - 落盘副本剥离：跨 run 的旧截图对本 run 无价值，且每张 jpeg base64 数百 KB
+ *     会让 transcript 与 token 计数（serialize 计数按 JSON.stringify）膨胀；
+ *   - user 消息的图片（用户上传）**保留** —— 那是用户意图的一部分，不由本层裁决。
+ */
+export function stripToolImagePartsForPersistence(messages: readonly LlmMessage[]): LlmMessage[] {
+  const out: LlmMessage[] = [];
+  for (const m of messages) {
+    if (m.role !== 'tool' || m.parts === undefined || m.parts.length === 0) {
+      out.push({ ...m });
+      continue;
+    }
+    let changed = false;
+    const parts = m.parts.map((p) => {
+      if (p.type !== 'image') return p;
+      changed = true;
+      return { type: 'text' as const, text: '[image omitted: stale screenshot]' };
+    });
+    out.push(changed ? { ...m, parts } : { ...m });
+  }
+  return out;
+}
+
+/**
  * 落盘裁剪：只按 token 水位触发（不再按条数）。
  *
  * 不变量（「不聪明的操作」不得进入这里）：
