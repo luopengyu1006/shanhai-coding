@@ -9,6 +9,7 @@
  *  测试用 createStubBridge() 注入 fake 实现。
  */
 import type {
+  BrowserPreviewEventPayload,
   IpcChannel,
   IpcEventEnvelope,
   IpcRequestEnvelope,
@@ -48,6 +49,12 @@ export interface ShanhaiApi {
    *   旧装配 / 单测未实现时缺省 → 不订阅（面板仍可通过最终结果刷新）。
    */
   onMissionEvent?: (handler: (event: MissionEventView) => void) => () => void;
+  /**
+   * 浏览器预览投屏事件订阅（Wave 3c / ADR-0092）；preload 端监听
+   * shanhai.browser.preview.event（投屏帧 / 下载事件）。
+   *   旧装配 / 单测未实现时缺省 → 面板显示「预览未开启」。
+   */
+  onBrowserPreviewEvent?: (handler: (payload: BrowserPreviewEventPayload) => void) => () => void;
   /**
    * 权限规则变化订阅（Guard addRule/removeRule 后由 main 推 shanhai.permission.changed）。
    *   旧装配缺失时缺省 → 仅依赖「打开设置时刷新」。
@@ -132,6 +139,7 @@ export function createStubBridge(): ShanhaiApi & {
   const eventListeners = new Set<(env: IpcEventEnvelope) => void>();
   const windowStateListeners = new Set<(payload: { isMaximized: boolean }) => void>();
   const missionListeners = new Set<(event: MissionEventView) => void>();
+  const browserPreviewListeners = new Set<(payload: BrowserPreviewEventPayload) => void>();
   const permissionChangedListeners = new Set<() => void>();
   return {
     invocations,
@@ -176,12 +184,21 @@ export function createStubBridge(): ShanhaiApi & {
         missionListeners.delete(handler);
       };
     },
+    onBrowserPreviewEvent(handler) {
+      browserPreviewListeners.add(handler);
+      return () => {
+        browserPreviewListeners.delete(handler);
+      };
+    },
     // §P2-AUTO 测试用：手动派发一次窗口状态变化
     __emitWindowState(payload) {
       for (const l of windowStateListeners) l(payload);
     },
     __emitPermissionChanged() {
       for (const l of permissionChangedListeners) l();
+    },
+    __emitBrowserPreviewEvent(payload) {
+      for (const l of browserPreviewListeners) l(payload);
     },
   } as ShanhaiApi & {
     setInvokeHandler: (
@@ -192,5 +209,6 @@ export function createStubBridge(): ShanhaiApi & {
     invocations: Array<{ channel: IpcChannel; params: unknown; requestId: string }>;
     __emitWindowState: (payload: { isMaximized: boolean }) => void;
     __emitPermissionChanged: () => void;
+    __emitBrowserPreviewEvent: (payload: BrowserPreviewEventPayload) => void;
   };
 }

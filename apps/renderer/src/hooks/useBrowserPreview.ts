@@ -1,0 +1,146 @@
+// BrowserPreview（浏览器预览投屏）renderer 控制器 — Wave 3c / ADR-0092
+//
+//   - 控制：shanhai.browser.preview 窄通道（action: start/stop + 设备预设）
+//   - 推送：preload 的 onBrowserPreviewEvent（shanhai.browser.preview.event）
+//     - frame：投屏帧（base64 jpeg，高频流，只保最新一帧）
+//     - download：下载事件（begin/completed/canceled/interrupted，保最近几条）
+//   - 显式降级（ADR-0018）：preload 未实现订阅（旧装配 / 浏览器环境）→
+//     supported=false，面板显示「投屏不可用」而非假画面。
+//
+//   数据量小，直接 useState，不引入 store；面板隐藏（右栏折叠）时组件卸载，
+//   退订即可 —— 投屏开关状态由 browser host 真值决定，重挂载后重新拉起。
+
+import type {
+  BrowserDownloadEventPayload,
+  BrowserPreviewDevice,
+  BrowserPreviewFramePayload,
+} from '@shanhai/contracts';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { createWindowBridge, type ShanhaiApi } from '../ipc/bridge.ts';
+
+export interface BrowserPreviewController {
+  /** preload 是否提供投屏事件订阅（旧装配 / 浏览器 dev 环境为 false） */
+  supported: boolean;
+  /** 预览是否已开启（最近一次 start/stop 控制成功后的期望态） */
+  running: boolean;
+  /** 控制请求在途 */
+  busy: boolean;
+  /** 最近一次控制失败的用户可读信息（成功后清空） */
+  error: string | null;
+  /** 最新一帧（null = 尚未收到帧）；src 可直接给 <img> */
+  frame: { src: string; width: number; height: number; at: number } | null;
+  /** 最近一次 start 的回执文本（含设备预设信息） */
+  lastAck: string | null;
+  /** 最近几条下载事件（新在前，最多 MAX_DOWNLOADS 条）；seq = 到达序号，渲染 key 用 */
+  downloads: readonly BrowserDownloadEventItem[];
+  onStart(device?: BrowserPreviewDevice): void;
+  onStop(): void;
+  onClearError(): void;
+}
+
+/** 下载事件 + 到达序号（渲染 key 不能用数组下标，biome noArrayIndexKey）。 */
+export interface BrowserDownloadEventItem extends BrowserDownloadEventPayload {
+  seq: number;
+}
+
+const CH_PREVIEW = 'shanhai.browser.preview' as const;
+const MAX_DOWNLOADS = 6;
+
+function rid(prefix: string): string {
+  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+}
+
+export function useBrowserPreview(): BrowserPreviewController {
+  const [api] = useState<ShanhaiApi | null>(() => createWindowBridge());
+  const supported = api?.onBrowserPreviewEvent !== undefined;
+  const [running, setRunning] = useState<boolean>(false);
+  const [busy, setBusy] = useState<boolean>(false);
+  const [error, setError] = useState<string | null>(null);
+  const [frame, setFrame] = useState<BrowserPreviewController['frame']>(null);
+  const [lastAck, setLastAck] = useState<string | null>(null);
+  const [downloads, setDownloads] = useState<BrowserDownloadEventItem[]>([]);
+  // 控制请求序号：慢响应回来时若已有更新的控制请求，丢弃旧结果
+  const controlSeq = useRef(0);
+  // 下载事件到达序号（渲染 key；区别于数组下标）
+  const downloadSeq = useRef(0);
+
+  // 推送订阅：帧只保最新一帧；下载事件追加（新在前）。
+  useEffect(() => {
+    if (!api || api.onBrowserPreviewEvent === undefined) return;
+    return api.onBrowserPreviewEvent((payload) => {
+      if (payload.kind === 'frame') {
+        const f = payload as BrowserPreviewFramePayload;
+        setFrame({
+          src: `data:${f.mimeType};base64,${f.data}`,
+          width: f.width,
+          height: f.height,
+          at: f.timestamp,
+        });
+      } else {
+        downloadSeq.current += 1;
+        const item: BrowserDownloadEventItem = {
+          ...(payload as BrowserDownloadEventPayload),
+          seq: downloadSeq.current,
+        };
+        setDownloads((prev) => [item, ...prev].slice(0, MAX_DOWNLOADS));
+      }
+    });
+  }, [api]);
+
+  const control = useCallback(
+    async (params: { action: 'start' | 'stop'; device?: BrowserPreviewDevice }): Promise<void> => {
+      if (api === null) {
+        setError('桌面 IPC 未就绪');
+        return;
+      }
+      const seq = ++controlSeq.current;
+      setBusy(true);
+      setError(null);
+      try {
+        const envelope = await api.invoke(CH_PREVIEW, params, rid('browser-preview'));
+        if (seq !== controlSeq.current) return;
+        if (!envelope.ok) {
+          setError(envelope.error?.userMessage ?? '预览控制调用失败');
+          return;
+        }
+        const result = envelope.result as { text?: unknown } | undefined;
+        setLastAck(typeof result?.text === 'string' ? result.text : null);
+        setRunning(params.action === 'start');
+      } catch (e: unknown) {
+        if (seq !== controlSeq.current) return;
+        setError(e instanceof Error ? e.message : String(e));
+      } finally {
+        if (seq === controlSeq.current) setBusy(false);
+      }
+    },
+    [api],
+  );
+
+  const onStart = useCallback(
+    (device?: BrowserPreviewDevice): void => {
+      void control({ action: 'start', ...(device !== undefined ? { device } : {}) });
+    },
+    [control],
+  );
+
+  const onStop = useCallback((): void => {
+    void control({ action: 'stop' });
+  }, [control]);
+
+  const onClearError = useCallback((): void => {
+    setError(null);
+  }, []);
+
+  return {
+    supported,
+    running,
+    busy,
+    error,
+    frame,
+    lastAck,
+    downloads,
+    onStart,
+    onStop,
+    onClearError,
+  };
+}

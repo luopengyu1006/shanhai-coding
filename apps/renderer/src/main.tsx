@@ -40,6 +40,8 @@ import type { SkillCatalogView, SkillsOriginFilter } from './app/skills-catalog.
 import type { ScheduledTaskView, TaskKind, TaskRunView } from './app/task-panel.tsx';
 import { type SpanDetailView, type SpanView, TracePanel } from './app/trace.tsx';
 import { RemoteBridgePill } from './components/banners/RemoteBridgePill.tsx';
+// Wave 3c / ADR-0092：右栏浏览器预览投屏面板
+import { BrowserPreviewPanel } from './components/browser/BrowserPreviewPanel.tsx';
 import { AskUserDialog } from './components/chat/AskUserDialog.tsx';
 import {
   RunBubble,
@@ -1288,6 +1290,8 @@ function ZhRightSidebar(props: {
   busy: boolean;
   onRefreshCheckpoints(): void;
   onRollbackCheckpoint(checkpointId: string): void;
+  /** ADR-0092 决策 4：「让 Agent 看这一屏」注入用户消息（App 的 wrappedOnSend） */
+  onSend: AppProps['onSend'];
 }): ReactNode {
   // §Dashboard-v2-relocate：右栏只展示 per-session runtime 指标（legacy Dashboard）；
   //   全局聚合（byRole / byModel / cacheHitSeries / 预算熔断）已迁到设置弹窗的 usage tab。
@@ -1310,6 +1314,8 @@ function ZhRightSidebar(props: {
             onRollback={props.onRollbackCheckpoint}
           />
         ) : null}
+        {/* Wave 3c / ADR-0092：浏览器预览投屏（只读镜像 + 设备预设 + 「让 Agent 看这一屏」） */}
+        <BrowserPreviewPanel onAskAgent={props.onSend} />
       </div>
     </aside>
   );
@@ -1542,6 +1548,7 @@ export function App(props: AppProps): ReactNode {
             busy={props.busy}
             onRefreshCheckpoints={() => props.onRefreshCheckpoints?.()}
             onRollbackCheckpoint={openRollbackDialog}
+            onSend={wrappedOnSend}
           />
         ) : null}
       </div>
@@ -1879,6 +1886,7 @@ function AppRightSidebar(props: {
   busy: boolean;
   onRefreshCheckpoints(): void;
   onRollbackCheckpoint(checkpointId: string): void;
+  onSend: AppProps['onSend'];
 }): ReactNode {
   return (
     <ZhRightSidebar
@@ -1890,6 +1898,7 @@ function AppRightSidebar(props: {
       busy={props.busy}
       onRefreshCheckpoints={props.onRefreshCheckpoints}
       onRollbackCheckpoint={props.onRollbackCheckpoint}
+      onSend={props.onSend}
     />
   );
 }

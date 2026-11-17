@@ -6,6 +6,7 @@
 //   无需为每条 channel 加独立 method 形态（向后兼容：invoke 接受任何 IpcChannel）。
 
 import type {
+  BrowserPreviewEventPayload,
   IpcChannel,
   IpcEventEnvelope,
   IpcRequestEnvelope,
@@ -47,6 +48,12 @@ export interface PreloadBridge {
    * 推送；返回 unsubscribe。
    */
   onMissionEvent(handler: (event: MissionEventView) => void): () => void;
+  /**
+   * 浏览器预览投屏（Wave 3c / ADR-0092）：main 进程通过
+   *   webContents.send('shanhai.browser.preview.event', payload) 推投屏帧 / 下载事件；
+   *   返回 unsubscribe。
+   */
+  onBrowserPreviewEvent(handler: (payload: BrowserPreviewEventPayload) => void): () => void;
   getWhitelistedChannels(): readonly IpcChannel[];
 }
 
@@ -57,6 +64,10 @@ export interface PreloadBridgeOptions {
   ipcSubscribe: <TPayload>(handler: (payload: TPayload) => void) => () => void;
   /** 任务书事件订阅（缺省 noop，保证旧装配 / 单测向后兼容） */
   ipcMissionSubscribe?: (handler: (payload: MissionEventView) => void) => () => void;
+  /** 浏览器预览投屏事件订阅（缺省 noop，保证旧装配 / 单测向后兼容） */
+  ipcBrowserPreviewSubscribe?: (
+    handler: (payload: BrowserPreviewEventPayload) => void,
+  ) => () => void;
 }
 
 export function createPreloadBridge(opts: PreloadBridgeOptions): PreloadBridge {
@@ -92,6 +103,11 @@ export function createPreloadBridge(opts: PreloadBridgeOptions): PreloadBridge {
     },
     onMissionEvent(handler) {
       const subscribe = opts.ipcMissionSubscribe;
+      if (subscribe === undefined) return () => undefined;
+      return subscribe(handler);
+    },
+    onBrowserPreviewEvent(handler) {
+      const subscribe = opts.ipcBrowserPreviewSubscribe;
       if (subscribe === undefined) return () => undefined;
       return subscribe(handler);
     },
@@ -138,6 +154,8 @@ export interface WindowShanhaiApi {
   onWindowState: (handler: (payload: { isMaximized: boolean }) => void) => () => void;
   /** 任务书（Mission）过程事件订阅 */
   onMissionEvent: (handler: (event: MissionEventView) => void) => () => void;
+  /** 浏览器预览投屏事件订阅（Wave 3c / ADR-0092） */
+  onBrowserPreviewEvent: (handler: (payload: BrowserPreviewEventPayload) => void) => () => void;
   getWhitelistedChannels: () => readonly IpcChannel[];
 }
 
@@ -148,6 +166,8 @@ export interface ElectronBridgeBindings {
   onEvent: (handler: (env: IpcEventEnvelope) => void) => () => void;
   /** ipcRenderer.on('shanhai.mission.event', handler) → unsubscribe（可选） */
   onMissionEvent?: (handler: (event: MissionEventView) => void) => () => void;
+  /** ipcRenderer.on('shanhai.browser.preview.event', handler) → unsubscribe（可选） */
+  onBrowserPreviewEvent?: (handler: (payload: BrowserPreviewEventPayload) => void) => () => void;
 }
 
 /**
@@ -178,6 +198,12 @@ export function buildContextBridgeExpose(bindings: ElectronBridgeBindings): Wind
             bindings.onMissionEvent?.(handler) ?? (() => undefined),
         }
       : {}),
+    ...(bindings.onBrowserPreviewEvent !== undefined
+      ? {
+          ipcBrowserPreviewSubscribe: (handler: (payload: BrowserPreviewEventPayload) => void) =>
+            bindings.onBrowserPreviewEvent?.(handler) ?? (() => undefined),
+        }
+      : {}),
   });
   return {
     invoke: bridge.invoke,
@@ -187,6 +213,7 @@ export function buildContextBridgeExpose(bindings: ElectronBridgeBindings): Wind
     subscribeSession: bridge.subscribeSession,
     onWindowState: bridge.onWindowState,
     onMissionEvent: bridge.onMissionEvent,
+    onBrowserPreviewEvent: bridge.onBrowserPreviewEvent,
     getWhitelistedChannels: bridge.getWhitelistedChannels,
   };
 }

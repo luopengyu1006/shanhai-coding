@@ -17,6 +17,8 @@ import type {
   AgentEvent,
   AllowScope,
   AttachmentSummary,
+  BrowserPreviewControlParams,
+  BrowserPreviewControlResult,
   BudgetStatusResult,
   CacheHitSeriesResult,
   EmbeddingConsentCheckResult,
@@ -509,6 +511,8 @@ export class IpcRouter {
       channel !== 'shanhai.mcp.setEnabled' &&
       channel !== 'shanhai.mcp.reconnect' &&
       channel !== 'shanhai.mcp.tools' &&
+      // Wave 3c / ADR-0092：浏览器预览投屏控制（转发 MCP browser_preview 工具，不需 pool）
+      channel !== 'shanhai.browser.preview' &&
       // §C+.7 — 标题生成：纯计算（截断 / 后续接 LLM），不持有 session 锁，不需 pool
       channel !== 'shanhai.session.title.generate' &&
       // P2-9 — todo 快照：直接读 working_memory 表，不需 pool
@@ -702,6 +706,9 @@ export class IpcRouter {
         return this.handleMcpReconnect((params as { serverId?: string }).serverId);
       case 'shanhai.mcp.tools':
         return this.handleMcpTools((params as { serverId?: string }).serverId);
+      // Wave 3c / ADR-0092：浏览器预览投屏控制（窄通道 → browser server 的 browser_preview 工具）
+      case 'shanhai.browser.preview':
+        return this.handleBrowserPreview(envObj);
       // §B.6 阶段：补齐白名单中尚未实现的 6 个 case（返回 E_NOT_READY）
       //   后续 §B 后续 PR 把这些 case 接到真实 runtime handler。
       case 'shanhai.session.create':
@@ -4572,6 +4579,68 @@ export class IpcRouter {
     });
     const out: McpToolsResult = { serverId, tools };
     return { ok: true, result: out };
+  }
+
+  // ─── Wave 3c / ADR-0092：浏览器预览投屏控制（窄通道） ───────────────────
+
+  /** 窄通道枚举白名单：防止 renderer 把任意参数透传给 MCP 工具。 */
+  private static readonly BROWSER_PREVIEW_ACTIONS = new Set(['start', 'stop']);
+  private static readonly BROWSER_PREVIEW_DEVICES = new Set(['desktop', 'tablet', 'mobile']);
+
+  private async handleBrowserPreview(envObj: { params?: unknown }): Promise<unknown> {
+    const params = (
+      envObj.params && typeof envObj.params === 'object' ? envObj.params : {}
+    ) as Partial<BrowserPreviewControlParams>;
+    const action = params.action;
+    if (action === undefined || !IpcRouter.BROWSER_PREVIEW_ACTIONS.has(action)) {
+      return {
+        ok: false,
+        error: makeError(
+          'E_BAD_REQUEST',
+          'browser.preview: action 必须是 "start" 或 "stop"',
+          false,
+        ),
+      };
+    }
+    const device = params.device;
+    if (device !== undefined && !IpcRouter.BROWSER_PREVIEW_DEVICES.has(device)) {
+      return {
+        ok: false,
+        error: makeError(
+          'E_BAD_REQUEST',
+          'browser.preview: device 必须是 "desktop" | "tablet" | "mobile"',
+          false,
+        ),
+      };
+    }
+    const ready = this.requireMcpBridge();
+    if (!ready.ready) return { ok: false, error: ready.error };
+    const conn = ready.bridge.getConnectionByServerId('browser');
+    if (!conn) {
+      return {
+        ok: false,
+        error: makeError('E_NOT_FOUND', 'browser mcp server 未连接（预览面板不可用）', false),
+      };
+    }
+    try {
+      const value = (await ready.bridge.callTool('browser', 'browser_preview', {
+        action,
+        ...(device !== undefined ? { device } : {}),
+      })) as unknown;
+      const out: BrowserPreviewControlResult = {
+        text: typeof value === 'string' ? value : JSON.stringify(value),
+      };
+      return { ok: true, result: out };
+    } catch (e) {
+      return {
+        ok: false,
+        error: makeError(
+          'E_INTERNAL',
+          `browser.preview failed: ${(e as Error)?.message ?? String(e)}`,
+          false,
+        ),
+      };
+    }
   }
 }
 

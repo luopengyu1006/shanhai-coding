@@ -210,6 +210,8 @@ const IPC_WHITELIST = Object.freeze([
   'shanhai.mcp.setEnabled',
   'shanhai.mcp.reconnect',
   'shanhai.mcp.tools',
+  // Wave 3c / ADR-0092 — 浏览器预览投屏控制（窄通道）
+  'shanhai.browser.preview',
   // v1.83+ 阶段 D — 自定义标题栏：renderer 接管 OS 标题栏（titleBarStyle:'hidden'）
   'shanhai.window.minimize',
   'shanhai.window.unmaximize',
@@ -287,6 +289,15 @@ try {
     return () => ipcRenderer.removeListener('shanhai.permission.changed', wrapped);
   }
 
+  // 浏览器预览投屏（Wave 3c / ADR-0092）：main 进程通过
+  //   webContents.send('shanhai.browser.preview.event', payload) 推投屏帧 / 下载事件。
+  //   帧是高频流，不走 shanhai.event 信封；与 onMissionEvent 同型专用推送通道。
+  function onBrowserPreviewEvent(handler) {
+    const wrapped = (_event, payload) => handler(payload);
+    ipcRenderer.on('shanhai.browser.preview.event', wrapped);
+    return () => ipcRenderer.removeListener('shanhai.browser.preview.event', wrapped);
+  }
+
   // 双名同体：subscribe 是历史名，onEvent 是 §C.1 renderer 契约名
   const subscribe = (handler) => onEventRaw(handler);
   const subscribeSession = (sessionId, handler) =>
@@ -311,6 +322,7 @@ try {
     onWindowState,
     onMissionEvent,
     onPermissionChanged,
+    onBrowserPreviewEvent,
     getWhitelistedChannels: () => IPC_WHITELIST,
     getFilePath,
   };
@@ -336,6 +348,7 @@ try {
       onWindowState: noopUnsubscribe,
       onMissionEvent: noopUnsubscribe,
       onPermissionChanged: noopUnsubscribe,
+      onBrowserPreviewEvent: noopUnsubscribe,
       getWhitelistedChannels: () => [],
       getFilePath: () => '',
     });

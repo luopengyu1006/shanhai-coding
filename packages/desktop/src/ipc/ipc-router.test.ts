@@ -3149,6 +3149,93 @@ describe('IpcRouter MCP 8 channel (M4-04 / ADR-0062)', () => {
   });
 });
 
+// ───── Wave 3c / ADR-0092 — shanhai.browser.preview 窄通道 ───────────────
+//   覆盖：枚举白名单校验（防 renderer 透传任意参数）/ 未注入 bridge → E_NOT_READY /
+//         browser server 未连接 → E_NOT_FOUND / 合法 start+device 转发 callTool。
+//   注：makeMcpCtx 不注入 pool —— 同时验证本通道已进 needPool 豁免清单。
+
+describe('shanhai.browser.preview (Wave 3c / ADR-0092)', () => {
+  it('未注入 mcpBridge → E_NOT_READY；非法 action / device → E_BAD_REQUEST（先于 bridge 检查）', async () => {
+    const { router, dataDir } = makeMcpCtx();
+    try {
+      const noBridge = (await router.handle('shanhai.browser.preview', {
+        params: { action: 'start' },
+      })) as { ok: boolean; error?: { code: string } };
+      expect(noBridge.ok).toBe(false);
+      expect(noBridge.error?.code).toBe('E_NOT_READY');
+
+      const badAction = (await router.handle('shanhai.browser.preview', {
+        params: { action: 'reboot' },
+      })) as { ok: boolean; error?: { code: string } };
+      expect(badAction.ok).toBe(false);
+      expect(badAction.error?.code).toBe('E_BAD_REQUEST');
+
+      const missingAction = (await router.handle('shanhai.browser.preview', {
+        params: {},
+      })) as { ok: boolean; error?: { code: string } };
+      expect(missingAction.ok).toBe(false);
+      expect(missingAction.error?.code).toBe('E_BAD_REQUEST');
+
+      const badDevice = (await router.handle('shanhai.browser.preview', {
+        params: { action: 'start', device: 'foldable' },
+      })) as { ok: boolean; error?: { code: string } };
+      expect(badDevice.ok).toBe(false);
+      expect(badDevice.error?.code).toBe('E_BAD_REQUEST');
+    } finally {
+      await router.dispose();
+      cleanupMcpCtx({ dataDir });
+    }
+  });
+
+  it('browser server 未连接 → E_NOT_FOUND', async () => {
+    const bridge = new McpBridge();
+    const { router, dataDir } = makeMcpCtx({ mcpBridge: bridge });
+    try {
+      const r = (await router.handle('shanhai.browser.preview', {
+        params: { action: 'start' },
+      })) as { ok: boolean; error?: { code: string } };
+      expect(r.ok).toBe(false);
+      expect(r.error?.code).toBe('E_NOT_FOUND');
+    } finally {
+      await router.dispose();
+      cleanupMcpCtx({ dataDir });
+    }
+  });
+
+  it('合法 start/device → 转发 browser_preview 工具并返回 text；stop 不带 device', async () => {
+    const bridge = new McpBridge();
+    const toolCalls: Array<{ serverId: string; name: string; args: unknown }> = [];
+    bridge.getConnectionByServerId = () => ({
+      id: 'c1',
+      serverId: 'browser',
+      status: 'connected',
+      tools: [],
+    });
+    bridge.callTool = async (serverId: string, name: string, args: unknown) => {
+      toolCalls.push({ serverId, name, args });
+      return 'preview started (device=mobile 390x844)';
+    };
+    const { router, dataDir } = makeMcpCtx({ mcpBridge: bridge });
+    try {
+      const r = (await router.handle('shanhai.browser.preview', {
+        params: { action: 'start', device: 'mobile' },
+      })) as { ok: boolean; result?: { text?: string } };
+      expect(r.ok).toBe(true);
+      expect(r.result?.text).toContain('device=mobile');
+      expect(toolCalls).toEqual([
+        {
+          serverId: 'browser',
+          name: 'browser_preview',
+          args: { action: 'start', device: 'mobile' },
+        },
+      ]);
+    } finally {
+      await router.dispose();
+      cleanupMcpCtx({ dataDir });
+    }
+  });
+});
+
 // ───── §C+.7 — 标题截断 + 标题生成 stub handler ──────────────────────────
 
 describe('truncateForTitle（§C+.7）', () => {

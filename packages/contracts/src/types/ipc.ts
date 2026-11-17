@@ -269,6 +269,10 @@ export type IpcChannel =
   | 'shanhai.mission.report'
   | 'shanhai.mission.history'
   | 'shanhai.mission.pickDoc'
+  // Wave 3c / ADR-0092 — 浏览器预览投屏控制（窄通道：仅 start/stop + 设备预设；
+  //   绕开通用 shanhai.tool.invoke，避免 renderer 绕过 Guard 任意调工具）。
+  //   投屏帧 / 下载事件走独立推送通道 shanhai.browser.preview.event（mission.event 同型）。
+  | 'shanhai.browser.preview'
   // §remote-settings — 飞书远程机器人配置（desktop 主进程直挂，IPC_ROUTER_SKIPLIST）
   | 'shanhai.remoteSettings.get'
   | 'shanhai.remoteSettings.set'
@@ -1045,6 +1049,8 @@ export const IPC_WHITELIST: readonly IpcChannel[] = [
   'shanhai.mcp.setEnabled',
   'shanhai.mcp.reconnect',
   'shanhai.mcp.tools',
+  // Wave 3c / ADR-0092 — 浏览器预览投屏控制（窄通道）
+  'shanhai.browser.preview',
   // v1.83+ 阶段 D — 自定义标题栏窗口控制（白名单内仍允许 preload invoke 校验 + 类型安全）
   'shanhai.window.minimize',
   'shanhai.window.unmaximize',
@@ -1550,6 +1556,52 @@ export interface McpToolsResult {
   serverId: string;
   tools: McpToolForUi[];
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 浏览器预览投屏（Wave 3c / ADR-0092）—— desktop 右栏「浏览器预览」面板
+//
+//   控制：invoke 'shanhai.browser.preview'（窄通道；desktop 主进程转发给
+//         MCP browser server 的 browser_preview 工具）；
+//   推送：webContents.send('shanhai.browser.preview.event', payload)
+//         —— mission.event 同型专用推送通道，不进 shanhai.event 信封、不落 SQLite
+//         （投屏帧是高频 UI 流，见 ADR-0092 决策 1）。
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** 设备预设：desktop = 配置视口原样；tablet 768×1024；mobile 390×844（真实改浏览器视口）。 */
+export type BrowserPreviewDevice = 'desktop' | 'tablet' | 'mobile';
+
+/** 'shanhai.browser.preview' params */
+export interface BrowserPreviewControlParams {
+  action: 'start' | 'stop';
+  device?: BrowserPreviewDevice;
+}
+
+/** 'shanhai.browser.preview' result */
+export interface BrowserPreviewControlResult {
+  text: string;
+}
+
+/** 投屏帧（'shanhai.browser.preview.event' 推送负载）：base64 jpeg，帧不落盘。 */
+export interface BrowserPreviewFramePayload {
+  kind: 'frame';
+  data: string;
+  mimeType: 'image/jpeg';
+  width: number;
+  height: number;
+  timestamp: number;
+}
+
+/** 下载事件（'shanhai.browser.preview.event' 推送负载）：CDP 下载生命周期归并上报。 */
+export interface BrowserDownloadEventPayload {
+  kind: 'download';
+  state: 'begin' | 'completed' | 'canceled' | 'interrupted';
+  guid?: string;
+  filename?: string;
+  url?: string;
+  totalBytes?: number;
+}
+
+export type BrowserPreviewEventPayload = BrowserPreviewFramePayload | BrowserDownloadEventPayload;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // 工作区（项目目录）绑定 —— 选择目录 / 多项目切换

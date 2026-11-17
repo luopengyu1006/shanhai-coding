@@ -1,0 +1,114 @@
+// BrowserPreviewPanel 测试 —— Wave 3c / ADR-0092
+//
+//   面板拆为 Panel（接 hook）+ View（纯视图）两层：node 测试环境无 window，
+//   用 fake controller 直接渲染 View（与 CheckpointPanel 的 props-only 惯例一致）。
+//   覆盖：不支持降级 / 空态 / 帧镜像 + 「让 Agent 看这一屏」/ 错误条 / 下载事件。
+
+import { renderToStaticMarkup } from 'react-dom/server';
+import { describe, expect, it } from 'vitest';
+import type { BrowserPreviewController } from '../../hooks/useBrowserPreview.ts';
+import { BrowserPreviewView } from './BrowserPreviewPanel.tsx';
+
+function controller(overrides: Partial<BrowserPreviewController> = {}): BrowserPreviewController {
+  return {
+    supported: true,
+    running: false,
+    busy: false,
+    error: null,
+    frame: null,
+    lastAck: null,
+    downloads: [],
+    onStart: () => undefined,
+    onStop: () => undefined,
+    onClearError: () => undefined,
+    ...overrides,
+  };
+}
+
+const onAskAgent = () => undefined;
+
+describe('BrowserPreviewView (Wave 3c / ADR-0092)', () => {
+  it('不支持（旧 preload）→ 显示降级提示，不渲染开关与设备预设', () => {
+    const html = renderToStaticMarkup(
+      <BrowserPreviewView preview={controller({ supported: false })} onAskAgent={onAskAgent} />,
+    );
+    expect(html).toContain('投屏通道不可用');
+    expect(html).not.toContain('browser-preview-toggle');
+    expect(html).not.toContain('browser-preview-devices');
+  });
+
+  it('支持但未开启 → 空态提示 + 启停开关 + 三个设备预设', () => {
+    const html = renderToStaticMarkup(
+      <BrowserPreviewView preview={controller()} onAskAgent={onAskAgent} />,
+    );
+    expect(html).toContain('预览未开启');
+    expect(html).toContain('data-testid="browser-preview-toggle"');
+    expect(html).toContain('启');
+    expect(html).toContain('桌面');
+    expect(html).toContain('平板');
+    expect(html).toContain('手机');
+    expect(html).toContain('真实改变浏览器视口');
+    // 无帧 → 不出现「让 Agent 看这一屏」
+    expect(html).not.toContain('browser-preview-ask');
+  });
+
+  it('开启中未收到帧 → 等待画面提示', () => {
+    const html = renderToStaticMarkup(
+      <BrowserPreviewView preview={controller({ running: true })} onAskAgent={onAskAgent} />,
+    );
+    expect(html).toContain('投屏已开启，等待浏览器画面');
+    expect(html).toContain('data-running="on"');
+  });
+
+  it('有帧 → 镜像 img（data URL）+ 尺寸 + 「让 Agent 看这一屏」按钮', () => {
+    const html = renderToStaticMarkup(
+      <BrowserPreviewView
+        preview={controller({
+          running: true,
+          frame: { src: 'data:image/jpeg;base64,ZnJhbWU=', width: 390, height: 844, at: 1 },
+        })}
+        onAskAgent={onAskAgent}
+      />,
+    );
+    expect(html).toContain('src="data:image/jpeg;base64,ZnJhbWU="');
+    expect(html).toContain('390×844');
+    expect(html).toContain('data-testid="browser-preview-ask"');
+    expect(html).toContain('让 Agent 看这一屏');
+  });
+
+  it('控制失败 → 错误条展示（显式降级，不静默）', () => {
+    const html = renderToStaticMarkup(
+      <BrowserPreviewView
+        preview={controller({ error: 'browser mcp server 未连接（预览面板不可用）' })}
+        onAskAgent={onAskAgent}
+      />,
+    );
+    expect(html).toContain('browser-preview-error');
+    expect(html).toContain('browser mcp server 未连接');
+  });
+
+  it('下载事件按状态渲染（completed 着色 / 中断与取消错误色）', () => {
+    const html = renderToStaticMarkup(
+      <BrowserPreviewView
+        preview={controller({
+          downloads: [
+            { kind: 'download', state: 'completed', guid: 'g1', totalBytes: 100, seq: 1 },
+            { kind: 'download', state: 'interrupted', seq: 2 },
+          ],
+        })}
+        onAskAgent={onAskAgent}
+      />,
+    );
+    expect(html).toContain('下载完成');
+    expect(html).toContain('已中断');
+    expect(html).toContain('data-state="completed"');
+    expect(html).toContain('data-state="interrupted"');
+  });
+
+  it('busy 时开关与设备预设禁用（防止并发控制请求）', () => {
+    const html = renderToStaticMarkup(
+      <BrowserPreviewView preview={controller({ busy: true })} onAskAgent={onAskAgent} />,
+    );
+    expect(html).toContain('disabled');
+  });
+});

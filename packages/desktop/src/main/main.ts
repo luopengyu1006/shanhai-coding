@@ -1347,6 +1347,59 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
       pickMissionDoc(window, workspaces.getActiveRoot(), params),
   });
 
+  // ─── Wave 3c / ADR-0092：浏览器预览投屏推送链路 ────────────────────────
+  //   browser MCP server（CDP screencast 帧 / 下载事件）→ 自定义 notification
+  //   → mcpBridge.onNotification → webContents.send('shanhai.browser.preview.event')。
+  //   帧是高频 UI 流：不进 shanhai.event 信封、不落 SQLite（ADR-0092 决策 1）。
+  //   browser server 未连接 / SDK 传输未实现 onNotification 时返回 no-op 退订，
+  //   面板无帧自然显示「预览未开启」，不产生任何错误（显式降级，ADR-0018）。
+  mcpBridge.onNotification('browser', 'notifications/codel/browser_preview_frame', (params) => {
+    if (window.isDestroyed()) return;
+    try {
+      const p = (params ?? {}) as {
+        data?: unknown;
+        mimeType?: unknown;
+        width?: unknown;
+        height?: unknown;
+        timestamp?: unknown;
+      };
+      if (typeof p.data !== 'string' || p.data.length === 0) return;
+      window.webContents.send('shanhai.browser.preview.event', {
+        kind: 'frame',
+        data: p.data,
+        mimeType: 'image/jpeg',
+        width: typeof p.width === 'number' ? p.width : 0,
+        height: typeof p.height === 'number' ? p.height : 0,
+        timestamp: typeof p.timestamp === 'number' ? p.timestamp : Date.now(),
+      });
+    } catch {
+      /* 窗口关闭路径上 webContents 可能不可用 */
+    }
+  });
+  mcpBridge.onNotification('browser', 'notifications/codel/browser_download', (params) => {
+    if (window.isDestroyed()) return;
+    try {
+      const p = (params ?? {}) as {
+        state?: unknown;
+        guid?: unknown;
+        filename?: unknown;
+        url?: unknown;
+        totalBytes?: unknown;
+      };
+      if (typeof p.state !== 'string') return;
+      window.webContents.send('shanhai.browser.preview.event', {
+        kind: 'download',
+        state: p.state,
+        ...(typeof p.guid === 'string' ? { guid: p.guid } : {}),
+        ...(typeof p.filename === 'string' ? { filename: p.filename } : {}),
+        ...(typeof p.url === 'string' ? { url: p.url } : {}),
+        ...(typeof p.totalBytes === 'number' ? { totalBytes: p.totalBytes } : {}),
+      });
+    } catch {
+      /* 窗口关闭路径上 webContents 可能不可用 */
+    }
+  });
+
   // §B.3.c：用 webContents 装一个真 sink（替代原 console-like 占位）。
   //   链路：runtime 事件 → IpcRouter.route → this.sink.send → webContents.send('shanhai.event', env)。
   const sink = webContentsSink(window.webContents);
