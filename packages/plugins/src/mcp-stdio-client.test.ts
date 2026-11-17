@@ -134,6 +134,94 @@ describe('StdioMcpClient（真实 stdio + JSON-RPC 2.0）', () => {
   });
 });
 
+// ADR-0092：server 主动推送的自定义 notification 路由（投屏帧链路的 plugins 端）
+describe('StdioMcpClient onNotification（ADR-0092 自定义通知路由）', () => {
+  const FRAME_METHOD = 'notifications/codel/test_frame';
+
+  it('订阅者收到 server 推送的自定义 notification；多次调用 seq 递增', async () => {
+    const cfg = makeConfig('notify', 'mock-notify-basic');
+    const client = new StdioMcpClient({ config: cfg });
+    const received: Array<{ seq: number }> = [];
+    const off = client.onNotification(FRAME_METHOD, (params) => {
+      received.push(params as { seq: number });
+    });
+    await client.start();
+    try {
+      expect(await client.callTool('echo', { text: 'one' })).toEqual({ text: 'one' });
+      expect(await client.callTool('echo', { text: 'two' })).toEqual({ text: 'two' });
+      expect(received).toEqual([{ seq: 1 }, { seq: 2 }]);
+    } finally {
+      off();
+      await client.stop();
+    }
+  });
+
+  it('退订后同一 method 不再分发；未订阅 method 静默忽略（MCP 规范向后兼容）', async () => {
+    const cfg = makeConfig('notify', 'mock-notify-unsub');
+    const client = new StdioMcpClient({ config: cfg });
+    const received: Array<{ seq: number }> = [];
+    const off = client.onNotification(FRAME_METHOD, (params) => {
+      received.push(params as { seq: number });
+    });
+    await client.start();
+    try {
+      await client.callTool('echo', {});
+      off();
+      // 退订后再调：server 仍会推 notification，但 client 静默忽略（不抛错、不影响响应）
+      expect(await client.callTool('echo', {})).toBeDefined();
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      expect(received).toEqual([{ seq: 1 }]);
+    } finally {
+      await client.stop();
+    }
+  });
+
+  it('单个订阅者抛错不中断其它订阅者与请求-响应主流程', async () => {
+    const cfg = makeConfig('notify', 'mock-notify-error');
+    const client = new StdioMcpClient({ config: cfg });
+    const good: Array<{ seq: number }> = [];
+    const offBad = client.onNotification(FRAME_METHOD, () => {
+      throw new Error('subscriber blew up');
+    });
+    const offGood = client.onNotification(FRAME_METHOD, (params) => {
+      good.push(params as { seq: number });
+    });
+    await client.start();
+    try {
+      expect(await client.callTool('echo', { text: 'ok' })).toEqual({ text: 'ok' });
+      expect(good).toEqual([{ seq: 1 }]);
+    } finally {
+      offBad();
+      offGood();
+      await client.stop();
+    }
+  });
+
+  it('McpBridge.onNotification：透传到 stdio 适配层；未连接的 server 返回 no-op 退订', async () => {
+    const bridge = new McpBridge();
+    // 未连接：no-op 退订（订阅方自行降级，ADR-0092 决策 1）
+    const offNoop = bridge.onNotification('missing', FRAME_METHOD, () => undefined);
+    expect(typeof offNoop).toBe('function');
+    offNoop();
+
+    const received: Array<{ seq: number }> = [];
+    const cfg = makeConfig('notify', 'bridge-notify');
+    await bridge.connect(cfg);
+    try {
+      const off = bridge.onNotification(cfg.id, FRAME_METHOD, (params) => {
+        received.push(params as { seq: number });
+      });
+      expect(await bridge.callTool(cfg.id, 'echo', { text: 'via-bridge' })).toEqual({
+        text: 'via-bridge',
+      });
+      expect(received).toEqual([{ seq: 1 }]);
+      off();
+    } finally {
+      await bridge.disconnect(cfg.id);
+    }
+  });
+});
+
 describe('McpBridge（§9.5 接线）', () => {
   it('connect + discoverTools：前缀命名 + permission 映射', async () => {
     const bridge = createMcpBridge();

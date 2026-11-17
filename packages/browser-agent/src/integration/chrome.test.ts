@@ -312,4 +312,46 @@ describe.skipIf(CHROME_PATH === null)('BrowserHost integration (real Chrome)', (
     const third = await host.failureScreenshot('it-vision-key');
     expect(third).toBeNull();
   }, 120_000);
+
+  // ─── ADR-0092：预览投屏（真实 Chrome CDP screencast） ──────────────
+
+  it('browser_preview: start 后收到真实帧（mobile 预设改视口），stop 后静默', async () => {
+    const base = `http://127.0.0.1:${appPort}`;
+    await host.navigate(`${base}/`);
+    const frames: Array<{ data: string; mimeType: string; width: number; height: number }> = [];
+    host.onPreviewFrame((frame) => {
+      frames.push(frame);
+    });
+
+    // 设备预设会真实改视口（mobile = 390x844）并开启投屏
+    const start = await host.previewControl({ action: 'start', device: 'mobile' });
+    expect(start.text).toContain('preview started');
+    expect(start.text).toContain('device=mobile');
+    expect(start.text).toContain('390x844');
+
+    // 导航触发页面变化 → Chrome 推帧（轮询等待，上限 10s）
+    await host.navigate(`${base}/form`);
+    const deadline = Date.now() + 10_000;
+    while (frames.length === 0 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    }
+    expect(frames.length).toBeGreaterThan(0);
+    const frame = frames[0];
+    expect(frame?.mimeType).toBe('image/jpeg');
+    // 帧宽高 = 投屏启动时的视口（mobile 预设）
+    expect(frame?.width).toBe(390);
+    expect(frame?.height).toBe(844);
+    const bytes = Buffer.from(frame?.data ?? '', 'base64');
+    expect(bytes.length).toBeGreaterThan(0);
+    // jpeg 魔数 FF D8（真实帧，非空串）
+    expect(bytes[0]).toBe(0xff);
+    expect(bytes[1]).toBe(0xd8);
+
+    // stop：停投屏（未启动时也静默不抛 —— 幂等）
+    const stop = await host.previewControl({ action: 'stop' });
+    expect(stop.text).toContain('preview stopped');
+    await expect(host.previewControl({ action: 'stop' })).resolves.toMatchObject({
+      text: 'preview stopped',
+    });
+  }, 120_000);
 });

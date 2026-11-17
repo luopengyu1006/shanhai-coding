@@ -50,6 +50,11 @@ export interface McpTransportAdapter {
     name: string,
     args: unknown,
   ): Promise<import('./mcp-media.ts').McpToolMediaOutput>;
+  /**
+   * ADR-0092：订阅 server 主动推送的自定义 notification（如投屏帧）。
+   *   未实现的传输由 bridge 返回 no-op 退订（订阅方自行降级）。
+   */
+  onNotification?(method: string, handler: (params: unknown) => void): () => void;
   readResource?(uri: string): Promise<{ content: string; mimeType?: string }>;
   // H-3 / ADR-0030：§9.5 规则 6 prompts → 斜杠命令映射需要按名渲染
   getPrompt?(
@@ -101,6 +106,9 @@ export class StdioMcpAdapter implements McpTransportAdapter {
   }
   async callToolWithMedia(name: string, args: unknown): Promise<McpToolMediaOutput> {
     return this.client.callToolWithMedia(name, args);
+  }
+  onNotification(method: string, handler: (params: unknown) => void): () => void {
+    return this.client.onNotification(method, handler);
   }
   async readResource(uri: string): Promise<{ content: string; mimeType?: string }> {
     // H-3 / ADR-0030：stdio 路径真接 JSON-RPC `resources/read` —— 与 SDK 路径（SSE/streamable_http）
@@ -370,6 +378,17 @@ export class McpBridge {
       return adapter.callToolWithMedia(name, args);
     }
     return { value: await adapter.callTool(name, args), media: [] };
+  }
+
+  /**
+   * ADR-0092：订阅 server 主动推送的自定义 notification（如投屏帧）。
+   *   server 未连接、或传输适配器未实现 onNotification（SSE/streamable_http SDK 路径）时，
+   *   返回 no-op 退订函数 —— 订阅方自行降级（预览面板显示「投屏不可用」）。
+   */
+  onNotification(serverId: string, method: string, handler: (params: unknown) => void): () => void {
+    const adapter = this.adapters.get(serverId);
+    if (!adapter?.onNotification) return () => {};
+    return adapter.onNotification(method, handler);
   }
 
   // §9.5 规则 6 + §9.8：prompts/get —— 斜杠命令触发时调

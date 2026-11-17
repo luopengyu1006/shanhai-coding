@@ -4,6 +4,7 @@
 //     scenario = 'echo'（默认）：tools/list 返两个工具（echo / add）；call 时直接 echo 入参
 //     scenario = 'slow'           ：tools/list 返 echo_slow（每次响应 sleep 200ms），用于测超时
 //     scenario = 'crash'          ：tools/list 后立即 exit（不送任何响应）→ 测 child.on('exit')
+//     scenario = 'notify'          ：echo 工具响应前先推自定义 notification（ADR-0092 通知路由测试）
 //
 //   H-3 加：resources/list + resources/read + prompts/list + prompts/get
 //   实现最小 MCP JSON-RPC over stdio 子集。
@@ -13,6 +14,9 @@
 import { createInterface } from 'node:readline';
 
 const scenario = process.argv[2] ?? 'echo';
+
+// ADR-0092：notify 场景的自定义 notification 序号
+let notifySeq = 0;
 
 function send(obj) {
   process.stdout.write(`${JSON.stringify(obj)}\n`);
@@ -108,6 +112,15 @@ async function handleToolsCall(id, params) {
     await sleep(200);
   }
   const args = params?.arguments ?? {};
+  if (scenario === 'notify' && params?.name === 'echo') {
+    // ADR-0092：响应前先推自定义 notification（带递增 seq，测试可断言订阅/退订/异常隔离）
+    notifySeq += 1;
+    send({
+      jsonrpc: '2.0',
+      method: 'notifications/codel/test_frame',
+      params: { seq: notifySeq },
+    });
+  }
   if (params?.name === 'add') {
     const sum = Number(args.a ?? 0) + Number(args.b ?? 0);
     send({

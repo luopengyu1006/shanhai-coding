@@ -1,5 +1,6 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import type { ServerNotification } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
 import type { BrowserHost, FrameInfo } from '../host/browser-host.ts';
 import { BrowserAgentError, isBrowserAgentError } from '../util/errors.ts';
@@ -105,6 +106,43 @@ export function createBrowserMcpServer(host: BrowserHost): McpServer {
         '凭证只能通过 browser_vault 从环境变量注册。',
     },
   );
+
+  // ADR-0092：投屏帧 / 下载事件 → 自定义 MCP notification（stdio 通知路由由 plugins 端透传；
+  //   未识别通知的客户端必须忽略 —— MCP 规范向后兼容）。发送失败静默（面板是增强，不阻断）。
+  host.onPreviewFrame((frame) => {
+    void server.server
+      .notification({
+        method: 'notifications/codel/browser_preview_frame',
+        params: {
+          data: frame.data,
+          mimeType: frame.mimeType,
+          width: frame.width,
+          height: frame.height,
+          timestamp: frame.timestamp,
+        },
+      } as unknown as ServerNotification)
+      .catch(() => undefined);
+  });
+  host.onDownloadEvent((ev) => {
+    void server.server
+      .notification({
+        method: 'notifications/codel/browser_download',
+        params: ev,
+      } as unknown as ServerNotification)
+      .catch(() => undefined);
+  });
+
+  register(server, host, {
+    name: 'browser_preview',
+    description:
+      '预览面板控制（ADR-0092）：start=开启页面投屏（帧经通知推给桌面预览面板，不落盘）；stop=停止。device 预设会真实改变浏览器视口（desktop/tablet/mobile，测响应式布局用）——正在执行任务时切换会扰动程序坐标，任务运行中勿切。',
+    schema: z.object({
+      action: z.enum(['start', 'stop']),
+      device: z.enum(['desktop', 'tablet', 'mobile']).optional(),
+    }),
+    annotations: { readOnlyHint: true },
+    handler: (args) => host.previewControl(args),
+  });
 
   register(server, host, {
     name: 'browser_guide',

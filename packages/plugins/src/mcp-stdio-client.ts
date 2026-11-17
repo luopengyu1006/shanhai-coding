@@ -49,7 +49,6 @@ interface JsonRpcNotification {
   method: string;
   params?: unknown;
 }
-
 // MCP initialize 响应（camelCase，与 OpenAI 等 lowercase 不同）
 interface McpInitializeResult {
   protocolVersion: string;
@@ -148,6 +147,9 @@ export class StdioMcpClient {
   private _resources: McpResourceInfo[] = [];
   private _prompts: McpPromptInfo[] = [];
   private _serverInfo: { name: string; version: string } | undefined;
+  // ADR-0092：server 主动推送的自定义 notification 订阅者（此前 notification 被直接忽略）。
+  //   订阅与 client 实例同生命周期 —— 子进程重启（autoRestart）后 handler 仍然生效。
+  private readonly _notificationHandlers = new Map<string, Set<(params: unknown) => void>>();
 
   // JSON-RPC 状态
   private _nextId = 1;
@@ -344,6 +346,24 @@ export class StdioMcpClient {
     return out.value;
   }
 
+  /**
+   * ADR-0092：订阅 server 主动推送的自定义 notification（method 全名，如
+   *   'notifications/codel/browser_preview_frame'）。返回退订函数。
+   *   - 未订阅的 method 静默忽略（MCP 规范向后兼容）；
+   *   - handler 与 client 实例同生命周期：子进程 autoRestart 后仍然生效。
+   */
+  onNotification(method: string, handler: (params: unknown) => void): () => void {
+    let set = this._notificationHandlers.get(method);
+    if (set === undefined) {
+      set = new Set();
+      this._notificationHandlers.set(method, set);
+    }
+    set.add(handler);
+    return () => {
+      set?.delete(handler);
+    };
+  }
+
   // §9.5 状态查询
   status(): McpServerStatus {
     return this._status;
@@ -453,8 +473,21 @@ export class StdioMcpClient {
       } else {
         p.resolve((msg as JsonRpcResponse).result);
       }
+      return;
     }
-    // notification：忽略（MCP server 在 ready 后不会主动推）
+    // ADR-0092：server 主动推送的自定义 notification —— 分发给订阅者；
+    //   未订阅的 method 静默忽略（此前一律丢弃，投屏帧流由此打通）。
+    if ('method' in msg && typeof msg.method === 'string') {
+      const set = this._notificationHandlers.get(msg.method);
+      if (set === undefined || set.size === 0) return;
+      for (const handler of set) {
+        try {
+          handler(msg.params);
+        } catch {
+          // 单个订阅者抛错不能中断其它订阅者 / 主流程
+        }
+      }
+    }
   }
 
   private _onStderr(chunk: string): void {

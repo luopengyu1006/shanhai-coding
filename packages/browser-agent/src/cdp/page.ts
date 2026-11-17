@@ -66,6 +66,24 @@ export interface BrowserPageOptions {
   urlPolicy: UrlPolicy;
 }
 
+/** ADR-0092：投屏帧（base64 jpeg，不落盘）。 */
+export interface ScreencastFrame {
+  data: string;
+  mimeType: 'image/jpeg';
+  width: number;
+  height: number;
+  timestamp: number;
+}
+
+/** ADR-0092：下载事件（Page.downloadWillBegin / downloadProgress 归并）。 */
+export interface DownloadEventPayload {
+  state: 'begin' | 'completed' | 'canceled' | 'interrupted';
+  guid?: string;
+  filename?: string;
+  url?: string;
+  totalBytes?: number;
+}
+
 const KEY_MAP: Record<string, { key: string; code: number; codeName: string }> = {
   Enter: { key: 'Enter', code: 13, codeName: 'Enter' },
   Tab: { key: 'Tab', code: 9, codeName: 'Tab' },
@@ -100,6 +118,11 @@ export class BrowserPage {
   private blockedUrl: string | null = null;
   private lastDialog: string | null = null;
   private readonly unsubscribers: Array<() => void> = [];
+  // ADR-0092：投屏订阅退订函数（start/stopScreencast 管理）；下载事件监听器。
+  private screencastUnsub: (() => void) | null = null;
+  private downloadListener: ((ev: DownloadEventPayload) => void) | null = null;
+  // ADR-0092：当前视口（设备预设切换后更新；截图钳制读这里而不是 config 快照）。
+  private currentViewport: { width: number; height: number };
 
   constructor(options: BrowserPageOptions) {
     this.client = options.client;
@@ -108,6 +131,10 @@ export class BrowserPage {
     this.config = options.config;
     this.logger = options.logger.child('page');
     this.urlPolicy = options.urlPolicy;
+    this.currentViewport = {
+      width: options.config.browser.viewport.width,
+      height: options.config.browser.viewport.height,
+    };
   }
 
   get currentProbe(): ProbeResult | null {
@@ -137,8 +164,8 @@ export class BrowserPage {
     }
     try {
       await this.send('Emulation.setDeviceMetricsOverride', {
-        width: this.config.browser.viewport.width,
-        height: this.config.browser.viewport.height,
+        width: this.currentViewport.width,
+        height: this.currentViewport.height,
         deviceScaleFactor: 1,
         mobile: false,
       });
@@ -153,6 +180,39 @@ export class BrowserPage {
     } catch (error) {
       this.logger.debug('setDownloadBehavior failed', { error: errorMessage(error) });
     }
+
+    // ADR-0092 下载回流：Page.downloadWillBegin / downloadProgress（completed/canceled/interrupted）
+    //   归并上报给 host 监听器；begin/inProgress 不上报（帧率无意义）。
+    this.unsubscribers.push(
+      this.client.onMethod('Page.downloadWillBegin', (event) => {
+        if (!this.isOurs(event)) return;
+        const p = event.params as { guid?: string; suggestedFilename?: string; url?: string };
+        if (this.downloadListener === null) return;
+        this.downloadListener({
+          state: 'begin',
+          ...(typeof p.guid === 'string' ? { guid: p.guid } : {}),
+          ...(typeof p.suggestedFilename === 'string' ? { filename: p.suggestedFilename } : {}),
+          ...(typeof p.url === 'string' ? { url: p.url } : {}),
+        });
+      }),
+    );
+    this.unsubscribers.push(
+      this.client.onMethod('Page.downloadProgress', (event) => {
+        if (!this.isOurs(event)) return;
+        const p = event.params as { guid?: string; state?: string; totalBytes?: number };
+        if (
+          this.downloadListener === null ||
+          (p.state !== 'completed' && p.state !== 'canceled' && p.state !== 'interrupted')
+        ) {
+          return;
+        }
+        this.downloadListener({
+          state: p.state,
+          ...(typeof p.guid === 'string' ? { guid: p.guid } : {}),
+          ...(typeof p.totalBytes === 'number' ? { totalBytes: p.totalBytes } : {}),
+        });
+      }),
+    );
 
     this.unsubscribers.push(
       this.client.onMethod('Page.javascriptDialogOpening', (event) => {
@@ -601,8 +661,8 @@ export class BrowserPage {
     await this.send('Page.bringToFront');
     await this.evaluate<number>('window.__codelRuntime.markAction()');
     const previousProbe = this.lastProbe;
-    const x = Math.round(this.config.browser.viewport.width / 2);
-    const y = Math.round(this.config.browser.viewport.height / 2);
+    const x = Math.round(this.currentViewport.width / 2);
+    const y = Math.round(this.currentViewport.height / 2);
     await this.send('Input.dispatchMouseEvent', {
       type: 'mouseWheel',
       x,
@@ -775,6 +835,8 @@ export class BrowserPage {
   }
 
   async dispose(): Promise<void> {
+    this.screencastUnsub?.();
+    this.screencastUnsub = null;
     for (const unsubscribe of this.unsubscribers) unsubscribe();
     this.unsubscribers.length = 0;
   }
@@ -944,6 +1006,73 @@ export class BrowserPage {
   }
 
   /**
+   * ADR-0092：投屏 —— CDP Page.startScreencast，帧回调 + 每帧 ack（不 ack Chrome 发 2 帧即停）。
+   *   - 帧不落盘（与截图不同）；宽高钳到 vision.max*；
+   *   - 幂等：重复 start 先退订旧流再重启。
+   */
+  async startScreencast(
+    handler: (frame: ScreencastFrame) => void,
+    opts: { everyNthFrame?: number } = {},
+  ): Promise<void> {
+    this.screencastUnsub?.();
+    this.screencastUnsub = null;
+    const limits = this.config.vision;
+    const width = Math.max(1, Math.min(this.currentViewport.width, limits.maxWidth));
+    const height = Math.max(1, Math.min(this.currentViewport.height, limits.maxHeight));
+    this.screencastUnsub = this.client.onMethod('Page.screencastFrame', (event) => {
+      if (!this.isOurs(event)) return;
+      const params = event.params as { sessionId?: number; data?: string; timestamp?: number };
+      // ack 与帧消费解耦：ack 失败不能中断帧流
+      if (typeof params.sessionId === 'number') {
+        void this.send('Page.screencastFrameAck', { sessionId: params.sessionId }).catch(
+          () => undefined,
+        );
+      }
+      if (typeof params.data !== 'string' || params.data.length === 0) return;
+      handler({
+        data: params.data,
+        mimeType: 'image/jpeg',
+        width,
+        height,
+        timestamp: typeof params.timestamp === 'number' ? params.timestamp : Date.now(),
+      });
+    });
+    await this.send('Page.startScreencast', {
+      format: 'jpeg',
+      quality: Math.max(1, Math.min(100, limits.jpegQuality)),
+      maxWidth: width,
+      maxHeight: height,
+      ...(opts.everyNthFrame !== undefined ? { everyNthFrame: opts.everyNthFrame } : {}),
+    });
+  }
+
+  /** ADR-0092：停投屏（未启动时静默）。 */
+  async stopScreencast(): Promise<void> {
+    this.screencastUnsub?.();
+    this.screencastUnsub = null;
+    await this.send('Page.stopScreencast').catch(() => undefined);
+  }
+
+  /** ADR-0092：设备预设 —— 真实改浏览器视口（这是特性：测响应式布局）。 */
+  async applyViewport(width: number, height: number): Promise<void> {
+    this.currentViewport = {
+      width: Math.max(1, Math.round(width)),
+      height: Math.max(1, Math.round(height)),
+    };
+    await this.send('Emulation.setDeviceMetricsOverride', {
+      width: this.currentViewport.width,
+      height: this.currentViewport.height,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+  }
+
+  /** ADR-0092：下载事件监听器（host 挂接转发给 MCP 通知）。 */
+  onDownloadEvent(listener: (ev: DownloadEventPayload) => void): void {
+    this.downloadListener = listener;
+  }
+
+  /**
    * ADR-0091：页面截图（jpeg + clip 钳制，crop 不 resize —— 零依赖纪律）。
    *   - 调用方 clip 先钳制到 vision.maxWidth/maxHeight；
    *   - 未给 clip 时截取视口（同样受 max* 钳制）；
@@ -953,7 +1082,7 @@ export class BrowserPage {
     clip?: { x: number; y: number; width: number; height: number };
   }): Promise<{ data: string; mimeType: 'image/jpeg'; width: number; height: number }> {
     const limits = this.config.vision;
-    const viewport = this.config.browser.viewport;
+    const viewport = this.currentViewport;
     const clip =
       opts.clip !== undefined
         ? {

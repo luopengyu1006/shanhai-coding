@@ -1,6 +1,7 @@
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { describe, expect, it } from 'vitest';
+import type { DownloadEventPayload, ScreencastFrame } from '../cdp/page.ts';
 import { defaultConfig } from '../config.ts';
 import { BrowserHost } from '../host/browser-host.ts';
 import { BrowserAgentError } from '../util/errors.ts';
@@ -253,6 +254,95 @@ describe('MCP server', () => {
       })) as { isError?: boolean; content: Array<{ type: string }> };
       expect(result.isError).toBe(true);
       expect(result.content.every((item) => item.type === 'text')).toBe(true);
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
+  // ─── ADR-0092：预览投屏工具 + 自定义 notification ──────────────────
+
+  it('browser_preview 注册为 readOnly 并转发参数给 host.previewControl', async () => {
+    const host = fakeHost();
+    const seen: Array<{ action: string; device?: 'desktop' | 'tablet' | 'mobile' | undefined }> =
+      [];
+    host.previewControl = async (options: {
+      action: 'start' | 'stop';
+      device?: 'desktop' | 'tablet' | 'mobile';
+    }) => {
+      seen.push({ action: options.action, device: options.device });
+      if (options.action === 'stop') return { text: 'preview stopped' };
+      return { text: `preview started (device=${options.device ?? 'current'})` };
+    };
+    const { client, server } = await connect(host);
+    try {
+      const tools = (await client.listTools()).tools;
+      const preview = tools.find((tool) => tool.name === 'browser_preview');
+      expect(preview?.annotations?.readOnlyHint).toBe(true);
+      expect(preview?.annotations?.destructiveHint).toBeUndefined();
+
+      const start = (await client.callTool({
+        name: 'browser_preview',
+        arguments: { action: 'start', device: 'mobile' },
+      })) as { content: Array<{ text?: string }> };
+      expect(start.content[0]?.text).toContain('device=mobile');
+
+      const stop = (await client.callTool({
+        name: 'browser_preview',
+        arguments: { action: 'stop' },
+      })) as { content: Array<{ text?: string }> };
+      expect(stop.content[0]?.text).toContain('preview stopped');
+      expect(seen).toEqual([
+        { action: 'start', device: 'mobile' },
+        { action: 'stop', device: undefined },
+      ]);
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
+  it('投屏帧 / 下载事件以自定义 notification 推给客户端（SDK 未知方法透传）', async () => {
+    const host = fakeHost();
+    // 拦截 server 在 createBrowserMcpServer 时注册的监听器（host.onPreviewFrame/onDownloadEvent 只存引用）。
+    // 初始化为可调用 no-op：赋值发生在闭包内，TS 的 CFA 看不到，不能再声明为 | null。
+    let registered = 0;
+    let frameListener: (frame: ScreencastFrame) => void = () => undefined;
+    let downloadListener: (ev: DownloadEventPayload) => void = () => undefined;
+    host.onPreviewFrame = (listener) => {
+      frameListener = listener;
+      registered += 1;
+    };
+    host.onDownloadEvent = (listener) => {
+      downloadListener = listener;
+      registered += 1;
+    };
+    const { client, server } = await connect(host);
+    const notifications: Array<{ method: string; params?: unknown }> = [];
+    client.fallbackNotificationHandler = (notification) => {
+      notifications.push({ method: notification.method, params: notification.params });
+      return Promise.resolve();
+    };
+    try {
+      expect(registered).toBe(2);
+      frameListener({
+        data: Buffer.from('jpeg-bytes').toString('base64'),
+        mimeType: 'image/jpeg',
+        width: 390,
+        height: 844,
+        timestamp: 123,
+      });
+      downloadListener({ state: 'completed', guid: 'g1', totalBytes: 42 });
+
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      const frame = notifications.find(
+        (n) => n.method === 'notifications/codel/browser_preview_frame',
+      );
+      expect(frame?.params).toMatchObject({ width: 390, height: 844, mimeType: 'image/jpeg' });
+      const download = notifications.find(
+        (n) => n.method === 'notifications/codel/browser_download',
+      );
+      expect(download?.params).toEqual({ state: 'completed', guid: 'g1', totalBytes: 42 });
     } finally {
       await client.close();
       await server.close();

@@ -8,7 +8,12 @@ import {
   terminateChrome,
 } from '../cdp/chrome.ts';
 import { CdpClient, type CdpEvent } from '../cdp/client.ts';
-import { BrowserPage, type TargetSpec } from '../cdp/page.ts';
+import {
+  BrowserPage,
+  type DownloadEventPayload,
+  type ScreencastFrame,
+  type TargetSpec,
+} from '../cdp/page.ts';
 import type { BrowserAgentConfig } from '../config.ts';
 import { Crawler, type CrawlReport } from '../crawl/crawler.ts';
 import { ProgramRunner, type RunReport } from '../execution/runner.ts';
@@ -35,6 +40,21 @@ interface OriginMemory {
   learner: MemoryLearner;
   /** 载入时记忆文件的 mtime；文件被外部删除/回滚时用于丢弃缓存。 */
   loadedMtimeMs: number;
+}
+
+/** ADR-0092：设备预设视口（desktop 档跟随配置视口）。 */
+export function previewDeviceSize(
+  device: 'desktop' | 'tablet' | 'mobile',
+  fallbackViewport: { width: number; height: number },
+): { width: number; height: number } {
+  switch (device) {
+    case 'tablet':
+      return { width: 768, height: 1024 };
+    case 'mobile':
+      return { width: 390, height: 844 };
+    default:
+      return { width: fallbackViewport.width, height: fallbackViewport.height };
+  }
 }
 
 export interface StateSummary {
@@ -111,6 +131,10 @@ export class BrowserHost {
   private lastProbe: ProbeResult | null = null;
   /** ADR-0091：每任务键的失败自截图计数（成本闸门，配置上限后不再附图）。 */
   private readonly failureShotCounts = new Map<string, number>();
+  /** ADR-0092：投屏帧监听器（MCP server 挂接 → 自定义 notification 推给 desktop）。 */
+  private previewListener: ((frame: ScreencastFrame) => void) | null = null;
+  /** ADR-0092：下载事件监听器（同上转发）。 */
+  private downloadListener: ((ev: DownloadEventPayload) => void) | null = null;
 
   constructor(options: BrowserHostOptions) {
     this.config = options.config;
@@ -242,6 +266,10 @@ export class BrowserHost {
     this.page = page;
     this.lastProbe = null;
     this.lastStateId = null;
+    // ADR-0092：主 page 的下载事件转发给 host 监听器（page 换目标后重新挂接）。
+    page.onDownloadEvent((ev) => {
+      if (this.downloadListener !== null) this.downloadListener(ev);
+    });
   }
 
   /**
@@ -547,6 +575,49 @@ export class BrowserHost {
     const buffer = Buffer.from(base64, 'base64');
     writeFileSync(path, buffer);
     return { path, bytes: buffer.byteLength };
+  }
+
+  // ─── ADR-0092：预览投屏（只读镜像，帧不落盘） ──────────────────────
+
+  /** 投屏帧监听（MCP server 挂接后经自定义 notification 推给 desktop 面板）。 */
+  onPreviewFrame(listener: (frame: ScreencastFrame) => void): void {
+    this.previewListener = listener;
+  }
+
+  /** 下载事件监听（Page.downloadWillBegin / Progress 归并）。 */
+  onDownloadEvent(listener: (ev: DownloadEventPayload) => void): void {
+    this.downloadListener = listener;
+  }
+
+  /**
+   * ADR-0092：预览控制（browser_preview 工具入口）。
+   *   - start：设备预设会**真实改浏览器视口**（测响应式是特性）；正在执行任务时
+   *     切换会扰动程序坐标，工具描述已明示；帧不落盘。
+   *   - stop：停投屏并清监听流。
+   */
+  async previewControl(options: {
+    action: 'start' | 'stop';
+    device?: 'desktop' | 'tablet' | 'mobile' | undefined;
+  }): Promise<{ text: string }> {
+    if (options.action === 'stop') {
+      const page = this.page;
+      if (page !== null) await page.stopScreencast();
+      return { text: 'preview stopped' };
+    }
+    const page = await this.getPage();
+    let presetLine = 'device=current';
+    if (options.device !== undefined) {
+      const size = previewDeviceSize(options.device, this.config.browser.viewport);
+      await page.applyViewport(size.width, size.height);
+      presetLine = `device=${options.device} ${size.width}x${size.height}`;
+    }
+    await page.startScreencast(
+      (frame) => {
+        if (this.previewListener !== null) this.previewListener(frame);
+      },
+      { everyNthFrame: 1 },
+    );
+    return { text: `preview started (${presetLine})` };
   }
 
   async learn(options: {
