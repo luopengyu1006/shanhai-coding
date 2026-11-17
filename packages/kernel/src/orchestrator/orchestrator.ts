@@ -1366,15 +1366,7 @@ export class Orchestrator {
         //   §Bug1 §multi-session：从 per-runId Map 里查本 run 的挂起记录 —— 不再
         //     用单实例字段，避免多 session 并发覆盖。
         const suspended = this.pendingHumanInputs.get(runId) ?? null;
-        // eslint-disable-next-line no-console
-        console.log(
-          `[shanhai:human-input] runLoop: executeTools done, pendingHumanInputs has runId? ${
-            suspended !== null
-          }`,
-        );
         if (suspended !== null) {
-          // eslint-disable-next-line no-console
-          console.log('[shanhai:human-input] runLoop: → handleAwaitingUserExit, return');
           await this.handleAwaitingUserExit(input, runId, runStartMs, runUsage, runCtx);
           // 方案 A：ask_user 挂起也先落 transcript（去掉悬空 tool 后仍可续跑）；
           //   注意：**不能删 pendingHumanInputs** —— resumeHuman 还要从里面取
@@ -1526,21 +1518,14 @@ export class Orchestrator {
     args: unknown;
     detail: unknown;
   }): Promise<unknown> {
-    // §human-input 诊断：走 desktop stderr，让 dev 一眼看出走到哪一步。
-    // eslint-disable-next-line no-console
-    console.log(`[shanhai:human-input] forwardRequestPermission tool=${input.toolName}`);
     if (input.toolName !== 'ask_user') {
       return { effect: 'allow', scope: 'once', remembered: false };
     }
     const ctx = this.runCtxs.get(input.runId);
     if (!ctx) {
-      // eslint-disable-next-line no-console
-      console.log('[shanhai:human-input] no run context → allow 兜底');
       return { effect: 'allow', scope: 'once', remembered: false };
     }
     if (!this.deps.humanInput) {
-      // eslint-disable-next-line no-console
-      console.log('[shanhai:human-input] no humanInput bridge → allow 兜底');
       this.deps.publish({
         kind: 'error',
         runId: ctx.runId,
@@ -1563,10 +1548,6 @@ export class Orchestrator {
       toolCallId: input.toolCallId,
       questions,
     });
-    // eslint-disable-next-line no-console
-    console.log(
-      `[shanhai:human-input] registered requestId=${req.requestId} questions=${questions.length}（不 await wait）`,
-    );
 
     // 2) 设 per-runId 挂起记录到 Map，让 runLoop 在 executeTools 后看到挂起。
     //   §Bug1 §multi-session：多 session 并发时按 runId 隔离 —— 第二个 session
@@ -1673,8 +1654,6 @@ export class Orchestrator {
       }
     }
     this.finalizeRun(runCtx, 'awaiting_user', awaitingUsage);
-    // eslint-disable-next-line no-console
-    console.log(`[shanhai:human-input] emit run.completed status=awaiting_user runId=${runId}`);
     // 方案 B：先把「提问那一刻」落成回退点（文件树 + messageLog + 事件 seq），
     //   再弹卡片 —— 用户看到问题时回退点已经可用，回退后能重新选答案。
     //   * 捕获包含提问之前本轮已写入的文件（回退到该点不会撤销它们）；
@@ -1712,10 +1691,6 @@ export class Orchestrator {
         multiSelect: q.multiSelect,
       })),
     });
-    // eslint-disable-next-line no-console
-    console.log(
-      `[shanhai:human-input] emit question.asked requestId=${pending.requestId} count=${pending.questions.length}`,
-    );
   }
 
   // 方案 B：回退到提问点后重新发问。
@@ -1786,10 +1761,6 @@ export class Orchestrator {
         multiSelect: q.multiSelect,
       })),
     });
-    // eslint-disable-next-line no-console
-    console.log(
-      `[shanhai:human-input] reopen question requestId=${req.requestId} runId=${input.runId}`,
-    );
     return { requestId: req.requestId };
   }
 
@@ -3547,7 +3518,7 @@ export class Orchestrator {
           toolCallId: tcid,
           result: {
             kind: 'inline',
-            text: '{"suspended":true,"requestId":"' + pendingRecord.requestId + '"}',
+            text: `{"suspended":true,"requestId":"${pendingRecord.requestId}"}`,
           },
           isError: false,
           durationMs: 0,
@@ -3559,7 +3530,7 @@ export class Orchestrator {
           toolCallId: tcid,
           result: {
             kind: 'inline',
-            text: '{"suspended":true,"requestId":"' + pendingRecord.requestId + '"}',
+            text: `{"suspended":true,"requestId":"${pendingRecord.requestId}"}`,
           },
           isError: false,
           durationMs: 0,

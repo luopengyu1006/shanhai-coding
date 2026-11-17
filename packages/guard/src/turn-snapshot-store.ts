@@ -725,7 +725,7 @@ export class TurnSnapshotStore {
     const r = await this.runGit(['check-ignore', '--no-index', '-z', '--stdin'], {
       gitDir: repo,
       workTree: workspaceRoot,
-      input: Buffer.from(paths.map(gitPath).join('\0') + '\0', 'utf8'),
+      input: Buffer.from(`${paths.map(gitPath).join('\0')}\0`, 'utf8'),
     });
     // exit 1 = 没有任何路径命中忽略规则，属于正常结果
     if (r.code !== 0 && r.code !== 1) return empty;
