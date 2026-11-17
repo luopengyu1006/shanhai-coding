@@ -27,6 +27,11 @@ import {
   readCommitSha,
   writeBaselineJson,
 } from './baseline-io.ts';
+import {
+  BrowserEvalConfigError,
+  type BrowserEvalReport,
+  runBrowserClosureEvalWithTempDir,
+} from './browser-eval.ts';
 import { EvalConfigError, type EvalMode } from './mode.ts';
 import { type EvalReport, runEval } from './runner.ts';
 
@@ -43,6 +48,8 @@ interface ParsedArgs {
   readonly outputPath: string;
   readonly mode: EvalMode;
   readonly recordingDir: string;
+  /** true = 只跑浏览器闭环场景（真实 Chrome，指标含二次任务零 LLM），跳过 baseline diff。 */
+  readonly browser: boolean;
   readonly openAiConfig?: {
     readonly apiKey: string;
     readonly baseUrl: string;
@@ -67,7 +74,11 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
   const mode = parseMode(argv);
   const recordingDir = parseRecordingDir(argv);
   const openAiConfig = parseOpenAiConfig(argv);
+  const browser = argv.includes('--browser');
   assertCaptureConsistency(subcommand, baselineMode, baselinePath);
+  if (browser && subcommand === 'baseline') {
+    throw new CliConfigError('--browser 只能搭配 `run` 子命令');
+  }
   return {
     subcommand,
     baselineMode,
@@ -76,6 +87,7 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
     outputPath,
     mode,
     recordingDir,
+    browser,
     ...(openAiConfig ? { openAiConfig } : {}),
   };
 }
@@ -269,6 +281,9 @@ function printOk(total: number, passed: number, thresholdPct: number): void {
 
 async function main(argv: readonly string[]): Promise<number> {
   const args = parseArgs(argv);
+  if (args.browser) {
+    return handleBrowser();
+  }
   const dataDir = mkdtempSync(join(tmpdir(), 'shanhai-eval-'));
   let result: EvalRunResult;
   try {
@@ -281,6 +296,36 @@ async function main(argv: readonly string[]): Promise<number> {
     return handleCapture(args, result);
   }
   return handleDiff(args, result);
+}
+
+/** --browser：真实 Chrome 上的浏览器闭环 eval，报告逐场景打印，不进 baseline。 */
+async function handleBrowser(): Promise<number> {
+  let run: Awaited<ReturnType<typeof runBrowserClosureEvalWithTempDir>>;
+  try {
+    run = await runBrowserClosureEvalWithTempDir();
+  } catch (err) {
+    if (err instanceof BrowserEvalConfigError) {
+      process.stderr.write(`[shanhai-eval] ${err.message}\n`);
+      return 3;
+    }
+    throw err;
+  }
+  try {
+    for (const report of run.reports) {
+      const head =
+        `[browser-eval] ${report.passed ? 'PASS' : 'FAIL'} ${report.scenarioId} ${report.name}` +
+        ` synthesis=${report.metrics.synthesisCalls} learn=${report.metrics.learnCalls} task=${report.metrics.taskCalls}`;
+      process.stdout.write(`${head}\n`);
+      for (const error of report.errors) {
+        process.stderr.write(`  - ${error}\n`);
+      }
+    }
+    const passed = run.reports.filter((r: BrowserEvalReport) => r.passed).length;
+    process.stdout.write(`[browser-eval] ${passed}/${run.reports.length} scenarios passed\n`);
+    return passed === run.reports.length ? 0 : 1;
+  } finally {
+    await run.cleanup();
+  }
 }
 
 function isEntrypoint(): boolean {

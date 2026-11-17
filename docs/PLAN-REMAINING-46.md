@@ -230,6 +230,15 @@ W10 端到端验收 ────────────────────
 - **回放正确性**：`ref` 是会话级锚点——`parseProgram` 对 ref 步骤给出警告；`browser_task` **拒绝缓存含 ref 的程序**（防跨会话回放悄悄失效）；移除「未使用 opId」劝导性警告（仅在记忆已存在时提示可升级为锚点）
 - **验收**：program/runner/server/host 新增 9 用例，browser-agent 20 文件 / 118 用例全绿；typecheck、biome 通过
 
+#### M4-13-f · 浏览器闭环 eval（Wave 3a）· **✅ 已完成（2026-11-17）**
+
+- **交付物**：`eval/src/browser-eval.ts` + `browser-fixtures.ts` —— 真实 Chrome + 本地 fixture 站点上端到端验证闭环承诺；Host / ProgramCache / MemoryStore 全真，仅「上层 LLM 合成」替换为计数探针（CountingSynthesizer），使 synthesisCalls 能诚实度量「二次任务零 LLM」
+- **四场景**：① 快照驱动首跑 + 二次任务零合成（synthesisCalls=1，learnCalls=0，被动学习记录锚点）② 断言报告（软断言不中断 / 硬断言 ASSERT_FAILED）③ 缓存失效（引用 opId 的条目随记忆清除自动失效；**无锚点程序不受影响**——eval 发现的行为特性，已固化为断言）④ PROGRAM_STUCK 有界回退（attempts=3 + lastVerifiedStateId）
+- **CLI**：`shanhai-eval run --browser` 一条命令出指标（PASS/FAIL + synthesis/learn/task 计数），exit code 语义沿用
+- **顺带修掉 eval 抓到的真实 bug**：`BrowserHost.memoryFor` 的内存缓存对「外部直调 MemoryStore.clear」无感知 → 缓存校验拿陈旧记忆误判「锚点仍在」。修复：按记忆文件 mtime/存在性失效缓存（learner 正常保存的 mtime 前进不触发重载，零性能损耗）
+- **边界**：check-boundaries 白名单 `eval += browser-agent` + tsconfig references 补齐（棘轮测试零违规）
+- **验收**：eval 5 文件 / 63 用例全绿（含真实 Chrome 闭环 2.9s）；CLI `--browser` 4/4 scenarios passed；全仓 4703 用例中 browser-agent(119) + eval(63) + scripts 全绿
+
 ---
 
 ### W3 · 视觉闭环（**最高价值波次**）

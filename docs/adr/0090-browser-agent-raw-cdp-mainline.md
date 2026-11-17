@@ -93,6 +93,10 @@
 > 新增断言 IR：`assertNode`（存在性/checked/hasValue/visible/nameIncludes/匹配数，`soft:true` 软断言）与 `assertUrl`（includes/equals），失败码 `ASSERT_FAILED`，支撑自动化测试闭环的「预期结果断言」环节。
 > `ref` 步骤被识别为会话级锚点：解析时告警、`browser_task` 拒绝缓存含 ref 的程序。测试更新至 20 文件 / 118 用例全绿。
 
+> **Wave 3a 浏览器闭环 eval（2026-11-17）**：`eval` 新增 4 场景真实 Chrome 闭环（快照驱动首跑 + 二次零合成 / 断言报告 / 缓存随记忆失效 / PROGRAM_STUCK 回退），
+> `shanhai-eval run --browser` 出指标。eval 抓到并修复 `memoryFor` 缓存对「外部清除记忆」无感知的链路 bug（按文件 mtime/存在性失效）；
+> 并固化行为特性：**无锚点（role+name）程序不依赖记忆，记忆清除后仍可缓存回放**。剩余：4（截图+视觉链路）与预览面板/WSL 等产品化项。
+
 ## 6. 关联
 
 - `packages/browser-agent/` — 本决策保留并接线的主体。

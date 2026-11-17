@@ -71,7 +71,9 @@ const ALLOWED_DEPS: Record<string, readonly string[]> = {
   //   以免把主进程/内核依赖带进浏览器进程，破坏进程隔离边界。
   'browser-agent': [],
   // ADR-0015（QQ-0005(b) 裁决）：eval 是顶层评测基建项目，允许依赖其装配所需的任意内部包
-  eval: ['contracts', 'kernel', 'providers', 'storage', 'tools-builtin'],
+  //   browser-agent：M4-13-f 浏览器闭环 eval 需要 BrowserHost / ProgramCacheStore / MemoryStore
+  //   在真实 Chrome 上度量「二次任务零 LLM」指标（ADR-0090 后续增量 6）。
+  eval: ['contracts', 'kernel', 'providers', 'storage', 'tools-builtin', 'browser-agent'],
 };
 
 interface PackageInfo {

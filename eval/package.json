@@ -22,6 +22,7 @@
     "lint": "biome check ."
   },
   "dependencies": {
+    "@shanhai/browser-agent": "workspace:*",
     "@shanhai/contracts": "workspace:*",
     "@shanhai/kernel": "workspace:*",
     "@shanhai/providers": "workspace:*",

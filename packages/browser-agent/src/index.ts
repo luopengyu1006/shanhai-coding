@@ -23,6 +23,14 @@ export {
   type RunReport,
   type StepReport,
 } from './execution/runner.ts';
+export {
+  type ActionOutput,
+  BrowserHost,
+  type BrowserHostOptions,
+  type FrameInfo,
+  type SnapshotOutput,
+  type StateSummary,
+} from './host/browser-host.ts';
 export { actionHash, LoopGuard } from './loop/guard.ts';
 export {
   createState,

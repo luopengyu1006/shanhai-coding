@@ -63,6 +63,14 @@ describe('parseArgs (L6.1.b / ADR-0036 §2.2)', () => {
       /use --output\/-o/,
     );
   });
+
+  it('--browser 只能搭配 run 子命令', () => {
+    expect(parseArgs(['run', '--browser']).browser).toBe(true);
+    expect(parseArgs(['run']).browser).toBe(false);
+    expect(() => parseArgs(['baseline', 'capture', '--browser'])).toThrow(
+      /--browser 只能搭配 `run`/,
+    );
+  });
 });
 
 describe('parseArgs — L6.1.a mode 三模式', () => {
