@@ -5,15 +5,26 @@
 //  输出流并行实时更新 —— onOutputChunk 是多订阅 emitter、controller 是单例，
 //  两实例各自订阅即可（与浏览器浮层复用同一份 frame 同型）。
 //
-//  - 实体：activeId 变化 → 惰性动态 import xterm + fit → 创建实例 open 到 hostRef
-//    → fetchSnapshot 补齐历史（重挂载 / 切换不丢内容）→ 订阅原始输出流 → fit。
-//  - 接管：attached 时 focus + onData 键盘写回 stdin + 窗口 resize 同步 PTY 列行
-//    （vim / htop 类 TUI 不花屏）。activeId / xtermReady 进 deps 防静默失效。
-//  - 测试：node 环境 renderToStaticMarkup 不跑 effects → 惰性 import 不触发，
-//    组件模块零 xterm 依赖（同 TerminalMirrorPanel 既有约定）。
+//  尺寸权威唯一化（2026-11-19 闪烁/错乱根因修复）：
+//    * PTY 只有一组 (cols, rows)，两个尺寸不同的视口若都向它同步 resize，
+//      会互踩互搏 —— 远端 TUI 每次 SIGWINCH 全屏重绘，肉眼即「一闪一闪 +
+//      排版错乱」。ownsResize=true 的实例（浮层打开时=浮层，否则=面板）是
+//      唯一权威：只有它 fit→resize 同步 PTY、挂载即同步（未接管也对齐显示
+//      宽度）、响应窗口 resize、接管时 focus + 键盘写回。非权威实例仅持续
+//      write 显示。浮层关闭 → 面板重新成为权威 → resize 回面板尺寸。
+//    * 接管键盘（onData）只从聚焦实例触发；focus 收敛到权威实例，避免
+//      面板在浮层背后抢焦点（键盘写进看不见的实例）。
 //
-// 惰性动态 import 的根因（既有）：@xterm/addon-fit 的 UMD 头访问 self，node 测试
-//  环境无 self，顶层静态 import 直接炸；生产环境 vite 正常 code-split。
+//  deps 稳定化（同根因）：controller 对象每次渲染都是新引用（useTerminalMirror
+//    未 memo 返回值），若把 controller 整体放进 deps，任何一次 re-render 都会
+//    cleanup+重建 xterm → setXtermReady 再触发渲染 → 自激重建循环（放大浮层
+//    里肉眼可见的全量重刷闪烁）。因此 deps 只用 hook 的**稳定函数引用**
+//    （fetchSnapshot / onOutputChunk / writeInput / resize 均为 useCallback 产物）
+//    + activeId / attached / xtermReady / ownsResize。
+//
+//  惰性动态 import 的根因（既有）：@xterm/addon-fit 的 UMD 头访问 self，node 测试
+//    环境无 self，顶层静态 import 直接炸；生产环境 vite 正常 code-split。
+//  测试：renderToStaticMarkup 不跑 effects → 惰性 import 不触发，组件模块零 xterm 依赖。
 
 import type { TerminalOutputEventPayload } from '@shanhai/contracts';
 import { type RefObject, useEffect, useRef, useState } from 'react';
@@ -22,8 +33,17 @@ import type { TerminalMirrorController } from './useTerminalMirror.ts';
 export interface TerminalXtermHost {
   /** 挂载点 ref —— 调用方把它绑到自己的 host <div>（面板固定高 / 浮层撑满） */
   hostRef: RefObject<HTMLDivElement>;
-  /** 实体异步加载完成标志（接管键盘等依赖实体存在） */
+  /** 实体异步加载完成标志（尺寸同步 / 接管键盘依赖实体存在） */
   xtermReady: boolean;
+}
+
+export interface UseTerminalXtermOptions {
+  /**
+   * 本实例是否是 PTY 尺寸权威（浮层打开时浮层为权威，关闭后面板为权威）。
+   * 非权威实例：持续渲染输出流，但不 fit→resize 同步、不响应窗口 resize、
+   * 不 focus / 不接管键盘 —— 保证 PTY 尺寸与焦点唯一，杜绝双视口互踩。
+   */
+  ownsResize: boolean;
 }
 
 // xterm 实例与 fit addon 的最小类型面（实体惰性动态 import 后赋值，避免顶层依赖）
@@ -43,15 +63,23 @@ interface FitInstance {
 export function useTerminalXterm(
   controller: TerminalMirrorController,
   activeId: string | null,
+  opts: UseTerminalXtermOptions,
 ): TerminalXtermHost {
   const hostRef = useRef<HTMLDivElement>(null);
   const xtermRef = useRef<XtermInstance | null>(null);
   const fitRef = useRef<FitInstance | null>(null);
   const [xtermReady, setXtermReady] = useState(false);
+  const ownsResize = opts.ownsResize;
+
+  // 稳定函数引用（useCallback 产物，跨渲染不变；controller 对象本身每渲染是新引用，
+  //   绝不能整体进 deps —— 见头注释「deps 稳定化」）
+  const fetchSnapshot = controller.fetchSnapshot;
+  const onOutputChunk = controller.onOutputChunk;
+  const writeInput = controller.writeInput;
+  const resize = controller.resize;
+  const attached = controller.attached;
 
   // 实体生命周期：active 终端切换 → 异步加载实体 + 重建实例 + snapshot 补齐 + 输出订阅。
-  //   controller 的 fetchSnapshot / onOutput 是稳定函数属性，订阅语义由 activeId
-  //   （终端切换）决定；把属性逐一进 deps 会让每次 render 重建 xterm。
   useEffect(() => {
     if (activeId === null || !hostRef.current) return;
     let disposed = false;
@@ -77,11 +105,11 @@ export function useTerminalXterm(
       fitRef.current = fit;
       setXtermReady(true);
       // 初始同步：重挂载 / 切换终端时重建内容（清洗文本，丢颜色但内容完整）
-      void controller.fetchSnapshot(activeId).then((data) => {
+      void fetchSnapshot(activeId).then((data) => {
         if (data !== null && xtermRef.current === term) term.write(data);
       });
       // 原始输出流订阅（含 ANSI）
-      off = controller.onOutputChunk((e: TerminalOutputEventPayload) => {
+      off = onOutputChunk((e: TerminalOutputEventPayload) => {
         if (e.terminalId !== activeId) return;
         term.write(e.data);
       });
@@ -99,34 +127,46 @@ export function useTerminalXterm(
       fitRef.current = null;
       setXtermReady(false);
     };
-  }, [controller, activeId]);
+    // deps：稳定函数引用 + activeId —— 不含 controller 对象（见头注释）
+  }, [fetchSnapshot, onOutputChunk, activeId]);
 
-  // 接管 → 键盘写回 + resize 同步；交还 → 解除。
-  //   xtermReady 进依赖：实体异步加载完成前接管不应静默失效。
-  //   writeInput / resize 同为 controller 稳定函数属性，不逐一进 deps（同上）。
+  // 尺寸权威：fit → 把本实例 cols/rows 同步给 PTY（唯一权威实例；未接管也对齐，
+  //   浮层打开 / 关闭切换权威时由 ownsResize 变化触发重跑）。
   useEffect(() => {
-    if (!xtermReady) return;
+    if (!xtermReady || activeId === null || !ownsResize) return;
     const term = xtermRef.current;
-    if (term === null || activeId === null) return;
-    if (!controller.attached) return;
-    term.focus();
-    const disposer = term.onData((data) => controller.writeInput(data));
-    const onWindowResize = (): void => {
+    if (term === null) return;
+    const syncSize = (): void => {
       try {
         fitRef.current?.fit();
-        controller.resize(term.cols, term.rows);
+        resize(term.cols, term.rows);
       } catch {
         /* ignore */
       }
     };
-    window.addEventListener('resize', onWindowResize);
-    // attach 时把宿主尺寸同步给 PTY（列行一致，vim / htop 类 TUI 才不花屏）
-    controller.resize(term.cols, term.rows);
+    // 成为权威即同步（打开浮层 → 大尺寸；浮层关闭 → 面板尺寸恢复）
+    syncSize();
+    window.addEventListener('resize', syncSize);
+    return () => {
+      window.removeEventListener('resize', syncSize);
+    };
+    // resize 为稳定函数引用（useCallback 产物）
+  }, [resize, activeId, xtermReady, ownsResize]);
+
+  // 接管键盘（仅权威实例）：focus + onData 写回 stdin。
+  //   focus 收敛到权威：浮层打开时面板不 focus，避免键盘写进被 scrim 盖住的实例。
+  useEffect(() => {
+    if (!xtermReady || activeId === null || !attached || !ownsResize) return;
+    const term = xtermRef.current;
+    if (term === null) return;
+    term.focus();
+    const disposer = term.onData((data) => writeInput(data));
     return () => {
       disposer.dispose();
-      window.removeEventListener('resize', onWindowResize);
     };
-  }, [controller, activeId, controller.attached, xtermReady]);
+    // writeInput 为稳定函数引用（useCallback 产物；其内部依赖 attached 变化时
+    //   attached 已在本 deps 中，行为一致）
+  }, [writeInput, attached, activeId, xtermReady, ownsResize]);
 
   return { hostRef, xtermReady };
 }

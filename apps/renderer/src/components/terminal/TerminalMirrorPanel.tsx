@@ -55,8 +55,9 @@ export function TerminalMirrorView({ controller, onAskAgent }: TerminalMirrorVie
   const [expanded, setExpanded] = useState(false);
 
   const activeId = controller.activeTerminalId;
-  // 面板 xterm 实体：惰性动态构建 + 输出流订阅 + 接管键盘（见 useTerminalXterm）
-  const { hostRef } = useTerminalXterm(controller, activeId);
+  // 面板 xterm 实体：输出流持续渲染；尺寸权威仅在浮层关闭时归面板
+  //   （ownsResize 唯一化 —— 浮层打开时浮层是唯一 resize/focus/接管权威）
+  const { hostRef } = useTerminalXterm(controller, activeId, { ownsResize: !expanded });
 
   const handleAskAgent = useCallback((): void => {
     if (activeId === null) return;
@@ -232,8 +233,9 @@ export function TerminalMirrorOverlay({
 
   const activeId = controller.activeTerminalId;
   const active = controller.activeTerminal;
-  // 浮层独立 xterm 实例（复用实体生命周期 hook；`expanded` 条件渲染保证 activeId 非空）
-  const { hostRef } = useTerminalXterm(controller, activeId);
+  // 浮层独立 xterm 实例；浮层打开期间是唯一尺寸/接管权威（PTY 尺寸随浮层大视口，
+  //   关闭后由面板重新接管权威 —— 见 useTerminalXterm 尺寸权威唯一化）
+  const { hostRef } = useTerminalXterm(controller, activeId, { ownsResize: true });
 
   const handleAskAgent = useCallback((): void => {
     if (activeId === null) return;
