@@ -79,6 +79,16 @@ export const PROTECTED_MCP_TOOL_PATTERN =
  */
 export const PROTECTED_ARTIFACT_TOOL_PATTERN = /^artifact_(read|stat|find|list)$/u;
 
+/**
+ * 2026-11-19（终端实测）：终端交互链同样不允许被 schema 预算裁掉。
+ *   背景：run_command 的 whenToUse / blocking=false 提示 / suggestedTool 全程引导
+ *   terminal_create —— 被裁 = 引导指向不存在的工具，与 artifact 事故同构；
+ *   MCP 浏览器工具在场时（十几件受保护工具挤占预算）必然复现。
+ *   只保 create/send/read 三件链路刚需（建、写、读）；
+ *   status/kill/list 是辅助面（状态查询/清理/找回），被裁不断链，允许预算竞争。
+ */
+export const PROTECTED_TERMINAL_TOOL_PATTERN = /^terminal_(create|send|read)$/u;
+
 export const INTENT_TOOL_MAP: Record<string, readonly string[]> = {
   explore_code: [
     'retrieval_search',
@@ -189,7 +199,10 @@ export class ToolRegistry {
             !PROTECTED_MCP_TOOL_PATTERN.test(t.manifest.name) &&
             // 2026-11-18：artifact 读取链同理 —— 裁掉后所有外部化内容（附件/长结果）
             //   都读不到，模型会退化成 read_file 全盘找文件。
-            !PROTECTED_ARTIFACT_TOOL_PATTERN.test(t.manifest.name),
+            !PROTECTED_ARTIFACT_TOOL_PATTERN.test(t.manifest.name) &&
+            // 2026-11-19：终端交互链同理 —— run_command 全程引导 terminal_create，
+            //   被裁 = 引导指向不存在的工具（见 PROTECTED_TERMINAL_TOOL_PATTERN）。
+            !PROTECTED_TERMINAL_TOOL_PATTERN.test(t.manifest.name),
         )
         .map((t) => ({ tool: t, score: scoreIntent(t.manifest, criteria.intent, criteria.stage) }))
         .sort((a, b) => a.score - b.score);

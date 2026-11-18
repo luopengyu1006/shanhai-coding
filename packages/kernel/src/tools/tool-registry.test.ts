@@ -4,6 +4,7 @@ import {
   CORE_TOOL_NAMES,
   makeDefaultCriteria,
   PROTECTED_MCP_TOOL_PATTERN,
+  PROTECTED_TERMINAL_TOOL_PATTERN,
   ToolRegistry,
   toolsToLlmSchemas,
 } from './tool-registry.ts';
@@ -317,5 +318,33 @@ describe('2026-11-18：浏览器交互链工具不被 schema 预算裁剪', () =
     expect(names).not.toContain('filler_b');
     expect(PROTECTED_MCP_TOOL_PATTERN.test('mcp__browser__browser_plan')).toBe(false);
     expect(PROTECTED_MCP_TOOL_PATTERN.test('mcp__browser__browser_preview')).toBe(false);
+  });
+});
+
+describe('2026-11-19：终端交互链工具不被 schema 预算裁剪', () => {
+  it('预算极小时 filler 被裁，terminal_create/send/read 仍保留', () => {
+    const r = new ToolRegistry();
+    const big = {
+      inputSchema: { type: 'object', description: 'x'.repeat(20_000) },
+    } as Partial<ToolManifest>;
+    const stages = ['explore', 'implement', 'verify'];
+    for (const name of ['terminal_create', 'terminal_send', 'terminal_read', 'terminal_status']) {
+      r.register(tool(name, 'read', stages, [], big));
+    }
+    r.register(tool('filler_a', 'read', stages, [], big));
+    r.register(tool('filler_b', 'read', stages, [], big));
+
+    const res = r.select(makeDefaultCriteria({ maxSchemaTokens: 1_000 as never }));
+    const names = res.tools.map((t) => t.manifest.name);
+    expect(names).toContain('terminal_create');
+    expect(names).toContain('terminal_send');
+    expect(names).toContain('terminal_read');
+    // 辅助面（status/kill/list）允许预算竞争，被裁不断链
+    expect(names).not.toContain('terminal_status');
+    expect(names).not.toContain('filler_a');
+    expect(names).not.toContain('filler_b');
+    expect(PROTECTED_TERMINAL_TOOL_PATTERN.test('terminal_status')).toBe(false);
+    expect(PROTECTED_TERMINAL_TOOL_PATTERN.test('terminal_kill')).toBe(false);
+    expect(PROTECTED_TERMINAL_TOOL_PATTERN.test('terminal_list')).toBe(false);
   });
 });

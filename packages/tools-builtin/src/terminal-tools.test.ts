@@ -402,3 +402,20 @@ describe('terminal tools (M2-14)', () => {
     await runTool(terminalKillTool, { terminalId: b.value.terminalId }, ctx());
   });
 });
+
+describe('2026-11-19：工具面阶段可见性（explore 下整组消失事故的防回退断言）', () => {
+  it('六件套 stages 必须全阶段 —— ssh / dev server / REPL 恰是 explore 高频需求', () => {
+    const ALL_STAGES = ['explore', 'plan', 'implement', 'verify', 'review', 'cleanup'] as const;
+    const six = [
+      terminalCreateTool,
+      terminalSendTool,
+      terminalReadTool,
+      terminalStatusTool,
+      terminalKillTool,
+      terminalListTool,
+    ];
+    for (const t of six) {
+      expect(t.manifest.stages).toEqual([...ALL_STAGES]);
+    }
+  });
+});

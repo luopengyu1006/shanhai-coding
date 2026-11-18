@@ -155,7 +155,11 @@ export const terminalCreateTool: Tool<TerminalCreateInput, TerminalCreateOutput>
       '需要交互式运行 shell / ssh 远程登录 / REPL / dev server（区别于 run_command：长连接、可写 stdin、状态连续）',
     whenNotToUse: '单次执行且不需要交互用 run_command；找已有会话用 terminal_list',
     permission: 'execute',
-    stages: ['implement', 'verify'],
+    // 2026-11-19（实测修正）：六件套 stages 必须全阶段。声明 ['implement','verify'] 时
+    //   explore 阶段 select() 直接整组裁掉 —— 模型看得到 run_command 的引导文案
+    //   （"Persistent interactive sessions → use terminal_create"）却调不到工具，
+    //   与 artifact 被裁事故同构（ae0631b）。ssh / dev server / REPL 恰是 explore 高频需求。
+    stages: ['explore', 'plan', 'implement', 'verify', 'review', 'cleanup'],
     tags: ['terminal'],
     concurrencySafe: true,
     externalizesResult: false,
@@ -249,7 +253,7 @@ export const terminalSendTool: Tool<TerminalSendInput, TerminalSendOutput> = {
     permission: 'execute',
     // ADR-0094：data 是命令文本，副作用写在 data 里 —— Guard execution-plan
     //   对本工具做逐行命令语义解析（与 run_command 同规），不按 in_process 放行。
-    stages: ['implement', 'verify'],
+    stages: ['explore', 'plan', 'implement', 'verify', 'review', 'cleanup'],
     tags: ['terminal'],
     concurrencySafe: true,
     externalizesResult: false,
@@ -337,7 +341,7 @@ export const terminalReadTool: Tool<TerminalReadInput, TerminalReadOutput> = {
     whenToUse: '读取 shell / ssh / REPL / dev server 的新增输出（send 后取响应）',
     whenNotToUse: '查进程状态用 terminal_status；列会话用 terminal_list',
     permission: 'read',
-    stages: ['implement', 'verify'],
+    stages: ['explore', 'plan', 'implement', 'verify', 'review', 'cleanup'],
     tags: ['terminal'],
     concurrencySafe: true,
     externalizesResult: false,
@@ -471,7 +475,7 @@ export const terminalStatusTool: Tool<TerminalStatusInput, TerminalStatusOutput>
     whenToUse: '检查 ssh / dev server / REPL 是否存活、是否被用户接管、有多少未读',
     whenNotToUse: '要看实际输出用 terminal_read',
     permission: 'read',
-    stages: ['implement', 'verify'],
+    stages: ['explore', 'plan', 'implement', 'verify', 'review', 'cleanup'],
     tags: ['terminal'],
     concurrencySafe: true,
     externalizesResult: false,
@@ -525,7 +529,7 @@ export const terminalKillTool: Tool<TerminalKillInput, TerminalKillOutput> = {
     whenToUse: 'ssh / dev server 跑完需要关停 / 失控进程',
     whenNotToUse: '不要用 kill 去尝试关闭一个没起的 terminal',
     permission: 'execute',
-    stages: ['implement', 'verify', 'cleanup'],
+    stages: ['explore', 'plan', 'implement', 'verify', 'review', 'cleanup'],
     tags: ['terminal'],
     concurrencySafe: true,
     externalizesResult: false,
@@ -581,7 +585,7 @@ export const terminalListTool: Tool<TerminalListInput, TerminalListOutput> = {
     whenNotToUse: '知道 terminalId 且只要状态时用 terminal_status',
     permission: 'read',
     effects: [{ kind: 'in_process', scope: 'workspace' }],
-    stages: ['explore', 'implement', 'verify', 'cleanup'],
+    stages: ['explore', 'plan', 'implement', 'verify', 'review', 'cleanup'],
     tags: ['terminal'],
     concurrencySafe: true,
     externalizesResult: false,
