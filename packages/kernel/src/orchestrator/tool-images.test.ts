@@ -175,6 +175,35 @@ describe('ADR-0091 tool result images (orchestrator wiring)', () => {
     expect(toolMsg?.content).toContain('C:/artifacts/shot.jpeg');
   });
 
+  it('门控关闭：明确告知模型看不到图，并给出替代手段（不再连拍截图）', async () => {
+    const captured: CapturedRun = { requests: [], savedTranscripts: [] };
+    const o = build(screenshotTool(), captured);
+    const handle = await o.start({
+      sessionId,
+      trigger: 'user',
+      history: [{ role: 'user', content: '请截图' }],
+    });
+    await handle.done;
+
+    const toolMsg = lastToolMsg(captured.requests[1] as LlmRequest);
+    expect(toolMsg?.content).toContain('截图没有随本轮下发给模型');
+    expect(toolMsg?.content).toContain('browser_snapshot');
+  });
+
+  it('门控开启：不追加「看不到图」的提示', async () => {
+    const captured: CapturedRun = { requests: [], savedTranscripts: [] };
+    const o = build(screenshotTool(), captured, { attachToolImages: () => true });
+    const handle = await o.start({
+      sessionId,
+      trigger: 'user',
+      history: [{ role: 'user', content: '请截图' }],
+    });
+    await handle.done;
+
+    const toolMsg = lastToolMsg(captured.requests[1] as LlmRequest);
+    expect(toolMsg?.content).not.toContain('截图没有随本轮下发给模型');
+  });
+
   it('transcript 落盘剥离 tool 图片 parts（执行期 messageLog 不受影响）', async () => {
     const captured: CapturedRun = { requests: [], savedTranscripts: [] };
     const o = build(screenshotTool(), captured, { attachToolImages: () => true });

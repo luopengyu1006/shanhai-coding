@@ -307,6 +307,14 @@ export class PromptBuilder {
       //   这段是全局策略（不是逐工具描述），体积固定且进 cache 前缀，不会造成 hash 漂移。
       '- 互不依赖的读取/搜索/查看应在**同一次回复里一并发起**（一条消息多个 tool call），有依赖时再串行。',
     ];
+    // 2026-11-18（bilibili 实测）：模型在含遗留自动化脚本的工作区里会绕开浏览器工具，
+    //   用 run_command + 直连 CDP 端口写脚本 —— 画面不进预览面板、无会话恢复与投屏保障。
+    //   仅在浏览器工具实际可用时注入（工具集不变 → 文本稳定，不破坏 cache 前缀）。
+    if (sorted.some((t) => t.name.startsWith('mcp__browser__'))) {
+      lines.push(
+        '- 浏览器任务（打开网页/点击/输入/截图/播放视频）一律使用 `mcp__browser__*` 工具；标准路径：`browser_navigate` 打开页面（返回全部可操作元素快照）→ 用快照里的 `[eN]` ref 直接 `browser_click` / `browser_type` / `browser_press`（不需要先合成程序 IR）。不要用 run_command 写 CDP/Playwright 脚本或直连调试端口 —— 那样不会出现在应用的预览面板，也拿不到会话恢复与投屏保障。页面内容一律从 `browser_snapshot` / `browser_screenshot` 获取；不要用 run_command 调 curl/API 抓页面数据，也不要直接读取 ~/.codel/browser-memory 下的文件（那是内部状态，不是页面内容）。',
+      );
+    }
     for (const t of sorted) {
       lines.push(`- \`${t.name}\` [${t.permission}] — ${t.description ?? ''}`);
     }

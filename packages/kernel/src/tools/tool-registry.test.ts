@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import {
   CORE_TOOL_NAMES,
   makeDefaultCriteria,
+  PROTECTED_MCP_TOOL_PATTERN,
   ToolRegistry,
   toolsToLlmSchemas,
 } from './tool-registry.ts';
@@ -258,5 +259,37 @@ describe('ToolRegistry.select — requiredCapabilities gate', () => {
       makeDefaultCriteria({ stage: 'implement', availableCapabilities: ['working'] }),
     );
     expect(res.tools.map((t) => t.manifest.name).sort()).toEqual(['read_file', 'todo_write']);
+  });
+});
+
+describe('2026-11-18：浏览器交互链工具不被 schema 预算裁剪', () => {
+  it('预算极小时 filler 被裁，navigate/snapshot/click 仍保留', () => {
+    const r = new ToolRegistry();
+    // 预算估算基于 schema JSON 长度：给每个工具塞一个大 schema 逼出裁剪
+    const big = {
+      inputSchema: { type: 'object', description: 'x'.repeat(20_000) },
+    } as Partial<ToolManifest>;
+    const stages = ['explore', 'implement', 'verify'];
+    for (const name of [
+      'mcp__browser__browser_navigate',
+      'mcp__browser__browser_snapshot',
+      'mcp__browser__browser_click',
+      'mcp__browser__browser_plan',
+    ]) {
+      r.register(tool(name, 'read', stages, [], big));
+    }
+    r.register(tool('filler_a', 'read', stages, [], big));
+    r.register(tool('filler_b', 'read', stages, [], big));
+
+    const res = r.select(makeDefaultCriteria({ maxSchemaTokens: 1_000 as never }));
+    const names = res.tools.map((t) => t.manifest.name);
+    expect(names).toContain('mcp__browser__browser_navigate');
+    expect(names).toContain('mcp__browser__browser_snapshot');
+    expect(names).toContain('mcp__browser__browser_click');
+    // 次要能力（plan）与普通工具可被裁剪
+    expect(names).not.toContain('filler_a');
+    expect(names).not.toContain('filler_b');
+    expect(PROTECTED_MCP_TOOL_PATTERN.test('mcp__browser__browser_plan')).toBe(false);
+    expect(PROTECTED_MCP_TOOL_PATTERN.test('mcp__browser__browser_preview')).toBe(false);
   });
 });

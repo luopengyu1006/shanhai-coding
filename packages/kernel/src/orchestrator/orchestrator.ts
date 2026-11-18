@@ -218,7 +218,16 @@ export interface VisionRepairPort {
 
 export interface OrchestratorDeps {
   eventStore: EventStore;
-  tools: ReadonlyMap<string, Tool>;
+  /**
+   * 工具源（2026-11-17 修订）：结构化最小面 get + values，且必须是**活视图**。
+   *   背景：bootstrapRuntime 曾用 `new Map(toolRegistry.all().map(...))` 传快照拷贝 ——
+   *   MCP 工具在 bootstrap 之后才 attachToRegistry → 执行期 deps.tools.get() 永远
+   *   查不到；而请求侧 toolSchemas 走活注册表 select() 却包含它们 → 模型按目录调用
+   *   → E_TOOL_NOT_FOUND → tool_calls 无配对结果 → MiniMax 400 (2013)，整 run 失败
+   *   （真实会话实测：mcp__browser__browser_status / browser_guide）。
+   *   Map<string, Tool> 天然满足该结构（单测继续用 Map）；bootstrap 传注册表适配器。
+   */
+  tools: { get(name: string): Tool | undefined; values(): Iterable<Tool> };
   pipeline: ToolPipeline;
   snapshot: SnapshotPort;
   // M5-02：可选快照时机调度器；未提供则不触发 snapshot capture
@@ -3395,10 +3404,19 @@ export class Orchestrator {
   ): Promise<ToolCallOutcome> {
     const tool = this.deps.tools.get(c.name);
     if (!tool) {
-      // J-2 / ADR-0033 · L2.2：tool 不存在时不回灌 messageLog（避免污染 OpenAI tool schema）；
-      //   错误已通过 error.occurred / kind:error 广播；模型下一轮可改用别的工具。
+      // J-2 / ADR-0033 · L2.2（2026-11-17 修订）：tool 不存在时**必须**回灌配对的
+      //   role:'tool' 消息 —— OpenAI 协议要求 assistant.tool_calls 的每个 call 后紧跟
+      //   同 toolCallId 的 tool 消息；缺配对时 MiniMax 直接 400（invalid params, tool
+      //   call result does not follow tool call (2013)），OpenAI 官方端同样拒绝。
+      //   旧注释「不回灌避免污染 schema」方向反了：真正破坏协议的是「有 tool_calls
+      //   无 tool 结果」——与 3548 行 ask_user 顺序修复同族问题。
+      //   error.occurred / kind:error 照旧广播；错误文本进 tool 消息让模型下一轮自行纠正。
       await this.emitToolNotFound(sessionId, runId, c.name);
-      return { text: null, status: 'error', errorCode: 'E_TOOL_NOT_FOUND' };
+      return {
+        text: `工具未注册：${c.name}（本次调用已跳过）。请改用本轮请求 tools 列表中实际存在的工具。`,
+        status: 'error',
+        errorCode: 'E_TOOL_NOT_FOUND',
+      };
     }
     // ADR-0085 / P1-4：precondition-gate 提前检查。
     //   - 不阻断工具调用（工具内部已实现 read-first 等深度校验）；
@@ -3742,17 +3760,28 @@ export class Orchestrator {
         payload.preview.length > 500 ? `${payload.preview.slice(0, 500)}…` : payload.preview;
       return {
         text: truncateToolResultText(
-          `[artifact ${payload.artifactId}] ${payload.summary}\n${preview}`,
+          `[artifact ${payload.artifactId}] ${payload.summary}\n${preview}\n${artifactReadHint(payload.artifactId)}`,
         ),
         status: 'ok',
       };
     }
     // ADR-0091：image kind —— text 进 content，门控开启时 parts 带图。
     if (payload.kind === 'image') {
-      const text = truncateToolResultText(payload.text);
+      const text = truncateToolResultText(`${payload.text}${this.imageNoteForModel()}`);
       return { text, status: 'ok', ...this.toolResultLlmParts(payload, text) };
     }
-    return { text: null, status: 'ok' };
+    // 防御分支也要保「每个 tool_call 必有配对 tool 消息」的协议不变量
+    //   （否则未知 kind 会以与 tool-not-found 同样的方式在下一轮打出 400）。
+    return { text: '[tool result: unsupported content kind]', status: 'ok' };
+  }
+
+  /**
+   * 2026-11-18（bilibili 实测）：图片门控关闭时模型只看到 `[screenshot path]`，
+   *   误以为能"看图"，于是连拍 10 张截图、试图用文件大小判断画面是否变化
+   *   （甚至 run_command dir 列截图目录）。必须明说看不见，并给出替代手段。
+   */
+  private imageNoteForModel(): string {
+    return imageDeliveryNote(this.deps.attachToolImages ? this.deps.attachToolImages() : false);
   }
 
   /**
@@ -3974,11 +4003,7 @@ export class Orchestrator {
   }): Promise<{ invoked: boolean; toolResultText: string } | null> {
     try {
       const toolsMap = new Map<string, Tool>();
-      // OrchestratorDeps.tools 是 Map<string, Tool>；从 deps 拿
-      const tools = (this.deps as unknown as { tools: Map<string, Tool> }).tools;
-      if (tools instanceof Map) {
-        for (const [name, tool] of tools.entries()) toolsMap.set(name, tool);
-      }
+      for (const tool of this.deps.tools.values()) toolsMap.set(tool.manifest.name, tool);
       const { defaultRecoveryHook } = await import('./tool-recovery.ts');
       const result = await defaultRecoveryHook({
         primary: { toolName: args.toolName, args: args.args, out: args.out },
@@ -4424,7 +4449,26 @@ export function collectExplicitCandidates(
   }
 }
 
-function toolCallResultPayload(out: PipelineRunOutput): ToolResultContent {
+/**
+ * 2026-11-18（bilibili 实测）：externalized 结果只给 id+预览时，模型会去
+ *   artifact_find 空转（4 次调用、0 结果）。必须直接写明读全文用哪个工具、传什么。
+ */
+export function artifactReadHint(artifactId: string): string {
+  return `读取全文：artifact_read {artifactId:"${artifactId}"}（不要用 artifact_find 搜，id 已在上面给出）`;
+}
+
+/**
+ * 2026-11-18（bilibili 实测）：图片附件门控关闭时，模型只看到 `[screenshot <path>]`，
+ *   误以为能"看图" → 连拍 10 张截图、用文件大小猜画面、甚至 run_command 列截图目录。
+ *   这里显式告知「看不见」并给替代手段（ADR-0091 的"不静默降级"补齐语义）。
+ *   纯函数，便于单测。
+ */
+export function imageDeliveryNote(imagesEnabled: boolean): string {
+  if (imagesEnabled) return '';
+  return '\nNOTE: 截图没有随本轮下发给模型（图片附件关闭）。不要再用 browser_screenshot 判断页面状态 —— 改用 browser_snapshot 的 URL/节点文本；需要人工看图请让用户在预览面板查看。';
+}
+
+export function toolCallResultPayload(out: PipelineRunOutput): ToolResultContent {
   // ADR-0091：携带媒体（图片）的结果升级为 image kind。
   //   - text 语义与既有分支一致（模型可见 / UI 预览），且**始终**带
   //     `[screenshot <path>]` 标记 —— 关闭附件门控时模型仍被告知，不静默；
@@ -4473,7 +4517,17 @@ function toolCallResultPayload(out: PipelineRunOutput): ToolResultContent {
         preview: out.artifactRef.preview,
         totalBytes: out.artifactRef.totalBytes,
       }
-    : { kind: 'inline' as const, text: out.value != null ? JSON.stringify(out.value) : '' };
+    : {
+        kind: 'inline' as const,
+        // 2026-11-18：失败结果必须带可读错误 —— 此前 text='' 时模型只看到
+        //   「isError + 空内容」，无法判断原因，实测反复盲猜重试（bilibili 会话）。
+        text:
+          out.status !== 'ok'
+            ? `tool failed: ${out.error?.humanHint ?? out.error?.message ?? 'unknown error'}`
+            : out.value != null
+              ? JSON.stringify(out.value)
+              : '',
+      };
 }
 
 /** ADR-0091：从工具 value 提取截图落盘路径（browser_screenshot / 失败自截图都会带）。 */

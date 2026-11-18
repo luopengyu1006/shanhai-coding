@@ -11,12 +11,14 @@ import { TracerImpl } from '@shanhai/telemetry';
 import { readFileTool, todoWriteTool } from '@shanhai/tools-builtin';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { makeNoopSnapshot, ToolPipeline } from './../tools/tool-pipeline.ts';
+import { ToolRegistry } from './../tools/tool-registry.ts';
 import {
   emptyByRole,
   emptyUsage,
   isOverflowProviderMessage,
   Orchestrator,
   resolveEffectiveFinishReason,
+  toolCallResultPayload,
   tryExtractOutermostJsonObject,
 } from './orchestrator.ts';
 
@@ -649,6 +651,139 @@ describe('Orchestrator multi-turn LLM-tool message log (J-2 / ADR-0033 L2.1 / L2
       (m) => m.role === 'assistant' && Array.isArray(m.toolCalls) && m.toolCalls.length > 0,
     );
     expect(assistant).toBeDefined();
+  });
+
+  // ─── 2026-11-17 真实会话回归（MiniMax 400 / E_TOOL_NOT_FOUND 链） ────────
+
+  it('tool 不存在时也回灌配对 role:tool 消息（协议不变量；此前缺配对 → MiniMax 400 (2013)）', async () => {
+    const p = new MockProvider({
+      scenario: {
+        id: 'ghost-tool',
+        steps: [
+          {
+            kind: 'tool_calls',
+            calls: [{ id: 'call_ghost', name: 'ghost_tool', args: {} }],
+            text: 'trying',
+          },
+          { kind: 'text', text: 'done' },
+        ],
+      },
+    });
+    const store = new EventStore(db);
+    // 工具表里只有 read_file —— ghost_tool 未注册
+    const tools = new Map([['read_file', readFileTool as never]]);
+    const pipeline = new ToolPipeline({
+      authorize: {
+        async authorize() {
+          return { allowed: true };
+        },
+      },
+      snapshot: makeNoopSnapshot(),
+    });
+    const recordHistory: Array<unknown[]> = [];
+    const o = new Orchestrator({
+      eventStore: store,
+      tools,
+      pipeline,
+      snapshot: makeNoopSnapshot(),
+      chat: (req) => {
+        recordHistory.push(req.messages);
+        return p.chatStream(req);
+      },
+      now: () => '2026-09-23T10:00:00.000Z',
+      stateOf: async () => 'await_input',
+      publish: () => undefined,
+    });
+    const handle = await o.start({
+      sessionId,
+      history: [{ role: 'user', content: 'go' }],
+    });
+    await handle.done;
+
+    expect(recordHistory.length).toBeGreaterThanOrEqual(2);
+    const secondCallMessages = recordHistory[1] as Array<{
+      role: string;
+      toolCallId?: string;
+      content?: string;
+      toolCalls?: unknown[];
+    }>;
+    // assistant(tool_calls) 之后必须紧跟配对 tool 消息（OpenAI 协议要求）
+    const assistantIdx = secondCallMessages.findIndex(
+      (m) => m.role === 'assistant' && Array.isArray(m.toolCalls) && m.toolCalls.length > 0,
+    );
+    expect(assistantIdx).toBeGreaterThanOrEqual(0);
+    const toolMsg = secondCallMessages[assistantIdx + 1];
+    expect(toolMsg?.role).toBe('tool');
+    expect(toolMsg?.toolCallId).toBe('call_ghost');
+    // 错误文本进 tool 消息 → 模型下一轮可见并自行纠正
+    expect(toolMsg?.content).toContain('工具未注册');
+  });
+
+  it('deps.tools 活视图：orchestrator 构造后注册的工具也能执行（bootstrap 快照 bug 回归）', async () => {
+    // 复刻 desktop 装配顺序：先构造 orchestrator（活视图指向注册表），
+    // 之后才把工具注册进注册表（模拟 MCP attachToRegistry 在 bootstrap 之后）。
+    const registry = new ToolRegistry();
+    const p = new MockProvider({
+      scenario: {
+        id: 'late-tool',
+        steps: [
+          {
+            kind: 'tool_calls',
+            calls: [{ id: 'call_late', name: 'read_file', args: { path: '/tmp/a.txt' } }],
+            text: 'reading',
+          },
+          { kind: 'text', text: 'done' },
+        ],
+      },
+    });
+    const store = new EventStore(db);
+    const pipeline = new ToolPipeline({
+      authorize: {
+        async authorize() {
+          return { allowed: true };
+        },
+      },
+      snapshot: makeNoopSnapshot(),
+    });
+    const recordHistory: Array<unknown[]> = [];
+    const o = new Orchestrator({
+      eventStore: store,
+      // 活视图：get/values 委托注册表（与 bootstrapRuntime 同构）
+      tools: {
+        get: (name: string) => registry.get(name),
+        values: () => registry.all()[Symbol.iterator](),
+      },
+      pipeline,
+      snapshot: makeNoopSnapshot(),
+      chat: (req) => {
+        recordHistory.push(req.messages);
+        return p.chatStream(req);
+      },
+      now: () => '2026-09-23T10:00:00.000Z',
+      stateOf: async () => 'await_input',
+      publish: () => undefined,
+    });
+    // 构造之后注册 —— 旧实现（快照 Map）这里必然 E_TOOL_NOT_FOUND
+    registry.register(readFileTool as never);
+
+    const handle = await o.start({
+      sessionId,
+      history: [{ role: 'user', content: '请读 a.txt' }],
+    });
+    await handle.done;
+
+    expect(recordHistory.length).toBeGreaterThanOrEqual(2);
+    const secondCallMessages = recordHistory[1] as Array<{
+      role: string;
+      toolCallId?: string;
+      content?: string;
+    }>;
+    const toolMsg = secondCallMessages.find(
+      (m) => m.role === 'tool' && m.toolCallId === 'call_late',
+    );
+    expect(toolMsg).toBeDefined();
+    // 工具被真实执行（readFileTool 对 /tmp/a.txt 报错也是“执行过的结果”，不是“未注册”）
+    expect(toolMsg?.content).not.toContain('工具未注册');
   });
 
   // P2-9 / P1-8：todo_write 成功 → 广播 todo.updated（携带全量清单 + 统计）。
@@ -2221,5 +2356,23 @@ describe('parseToolArgs non-spec provider fallback', () => {
     //   嵌套未完全闭合，但内层 `{"a":1, "b":2}` 是完整对象
     const accumulated = '{"a":1{"a":1, "b":2{"a":1, "b":2}';
     expect(tryExtractOutermostJsonObject(accumulated)).toEqual({ a: 1, b: 2 });
+  });
+});
+
+describe('2026-11-18：失败工具结果必须带可读错误文本', () => {
+  it('非媒体失败（inline）→ text 带 humanHint，不再是空串', () => {
+    const payload = toolCallResultPayload({
+      status: 'failed',
+      error: {
+        code: 'E_TOOL_VALIDATION',
+        message: 'bad args',
+        humanHint: '[browser_plan] E_TOOL_VALIDATION: bad args',
+      },
+    } as never);
+    expect(payload.kind).toBe('inline');
+    if (payload.kind === 'inline') {
+      expect(payload.text).toContain('tool failed');
+      expect(payload.text).toContain('bad args');
+    }
   });
 });

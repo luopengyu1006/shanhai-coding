@@ -138,6 +138,49 @@ describe('PromptBuilder', () => {
     expect(o1.cachePrefixHash).not.toBe(o2.cachePrefixHash);
   });
 
+  it('有 mcp__browser__ 工具 → capabilities 注入「浏览器任务优先用浏览器工具」指引（2026-11-18）', () => {
+    const b = new PromptBuilder();
+    const base = {
+      session: buildSession(),
+      now: '2026-09-23T10:00:00.000Z',
+      tools: buildTools(),
+      memories: { renderedBlock: '' },
+      projectKnowledge: { renderedBlock: '' },
+      workingMemory: { renderedBlock: '' },
+      history: [],
+      currentTurn: {
+        role: 'user' as const,
+        parts: [{ type: 'text', text: 'hi' }],
+        createdAt: '2026-09-23T10:00:00.000Z',
+      },
+      stage: 'explore' as const,
+      activeSkill: null,
+      loopGuardNudges: [],
+      workspaceRoot: '/tmp/ws',
+      platform: 'linux' as const,
+      shellType: 'bash',
+      profileId: 'p1',
+      yoloActive: false,
+      budgetRemaining: 100_000,
+    };
+    const without = b.build(base).sections.find((s) => s.name === 'system.capabilities');
+    expect(without?.text ?? '').not.toContain('mcp__browser__');
+
+    const browserTools = [
+      ...buildTools(),
+      {
+        ...buildTools()[0]!,
+        name: 'mcp__browser__browser_navigate',
+        description: '导航到 URL',
+        permission: 'write' as const,
+      },
+    ];
+    const withBrowser = b
+      .build({ ...base, tools: browserTools })
+      .sections.find((s) => s.name === 'system.capabilities');
+    expect(withBrowser?.text ?? '').toContain('一律使用 `mcp__browser__*` 工具');
+  });
+
   it('does not include now() in cache prefix (section 5 is in the prefix slice but the section content is rebuilt; expect exact hash only when only session-independent things change)', () => {
     // 因为 session 段不参与 cachePrefixHash（第 0..5 段不含 system.session）
     const b = new PromptBuilder();

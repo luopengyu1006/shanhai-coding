@@ -58,6 +58,15 @@ export const CORE_TOOL_NAMES = [
   'subagent',
 ] as const;
 
+/**
+ * 2026-11-18（bilibili 实测）：浏览器「交互链」工具永不因 schema 预算被裁剪。
+ *   实测模型拿到的工具列表只剩 frames/guide/memory/plan/screenshot/scroll/snapshot/
+ *   status/wait —— navigate/click/type/press 全被裁掉，模型只能去写 CDP 脚本绕路，
+ *   15 轮打不开页面。plan/run/task/learn/upload/memory/vault 仍可被裁剪（次要能力）。
+ */
+export const PROTECTED_MCP_TOOL_PATTERN =
+  /^mcp__browser__browser_(navigate|snapshot|click|type|press|scroll|wait|screenshot|status|guide|frames)$/u;
+
 export const INTENT_TOOL_MAP: Record<string, readonly string[]> = {
   explore_code: [
     'retrieval_search',
@@ -161,7 +170,12 @@ export class ToolRegistry {
     if (tokens > criteria.maxSchemaTokens) {
       const protectedNames = new Set<string>(forced.map((t) => t.manifest.name));
       const ranked = candidate
-        .filter((t) => !protectedNames.has(t.manifest.name))
+        .filter(
+          (t) =>
+            !protectedNames.has(t.manifest.name) &&
+            // 2026-11-18：浏览器交互链工具不允许被预算裁掉（见 PROTECTED_MCP_TOOL_PATTERN）
+            !PROTECTED_MCP_TOOL_PATTERN.test(t.manifest.name),
+        )
         .map((t) => ({ tool: t, score: scoreIntent(t.manifest, criteria.intent, criteria.stage) }))
         .sort((a, b) => a.score - b.score);
       while (tokens > criteria.maxSchemaTokens && ranked.length > 0) {

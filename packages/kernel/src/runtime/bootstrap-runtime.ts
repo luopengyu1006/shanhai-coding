@@ -911,9 +911,16 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
 
   const orchestrator = new Orchestrator({
     eventStore,
-    // OrchestratorDeps.tools 契约是 ReadonlyMap<name, Tool>；
-    //   传 all() 数组会让 tool_execute 阶段 this.deps.tools.get() 抛 TypeError
-    tools: new Map(toolRegistry.all().map((t) => [t.manifest.name, t] as const)),
+    // OrchestratorDeps.tools 契约（2026-11-17 修订）：**活视图** —— get/values 直接
+    //   委托 toolRegistry，绝不能做快照拷贝。旧实现 `new Map(toolRegistry.all().map(...))`
+    //   是构造时刻的静态副本：MCP 工具在 bootstrap 之后才 attachToRegistry（desktop
+    //   main.ts 装配顺序决定），执行期 deps.tools.get() 永远查不到 → 请求工具表
+    //   （活注册表 select()）与执行查找（冻结 Map）分裂 → 真实会话模型按目录调用
+    //   browser 工具全部 E_TOOL_NOT_FOUND，且无配对 tool 消息触发 MiniMax 400 (2013)。
+    tools: {
+      get: (name: string) => toolRegistry.get(name),
+      values: () => toolRegistry.all()[Symbol.iterator](),
+    },
     pipeline,
     snapshot: kernelSnapshotPort,
     // ADR-0091：图片工具结果附件门控（默认关；SHANHAI_TOOL_IMAGES=1 开启）。
@@ -2633,7 +2640,10 @@ export function buildAssembleContext(opts: {
     try {
       const selection = toolRegistry.select({
         stage: stageDetector.getCurrentStage(),
-        permissions: ['read', 'write', 'execute'],
+        // 2026-11-18（根因）：必须包含 network —— MCP 浏览器工具 navigate/click/type/press
+        //   带 openWorldHint → tier=network；缺了它会在「基础集过滤」阶段被删，模型只剩
+        //   readonly 的 snapshot/status/guide，导航无从谈起（实测模型被迫直连 CDP 端点）。
+        permissions: ['read', 'write', 'execute', 'network'],
         enabledCapabilities: [],
         // P1-8：按实际装配的服务裁剪目录（未装配 memory / semantic / skills 等不出现）
         ...(availableCapabilities ? { availableCapabilities } : {}),
