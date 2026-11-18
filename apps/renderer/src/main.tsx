@@ -1329,9 +1329,6 @@ function ZhRightSidebar(props: {
         {/* ADR-0094：终端镜像（xterm.js 实时输出 + 接管/交还 + 「让 Agent 看这一屏」）
             与浏览器面板并列；handleAskAgent 复用 steer 链路，终端快照走文本（frame 恒 null） */}
         <TerminalMirrorPanel sessionId={props.activeSessionId} onAskAgent={handleAskAgent} />
-        {/* ADR-0094：终端镜像（xterm.js 实时输出 + 接管/交还 + 「让 Agent 看这一屏」）
-            与浏览器面板并列；handleAskAgent 复用 steer 链路，终端快照是文本（frame 恒 null） */}
-        <TerminalMirrorPanel sessionId={props.activeSessionId} onAskAgent={handleAskAgent} />
         {/* §Cache-diag：逐轮命中（最近 2 条；从 Dashboard 拆出以调整右栏顺序） */}
         <PerTurnCacheHits requests={props.dashboard.sessionDashboard?.cacheHitRequests} />
         {/* 回退点固定在最下面（2026-11-18）：低频但重要，避免挤占常用区域 */}

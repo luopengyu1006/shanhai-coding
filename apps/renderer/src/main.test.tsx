@@ -63,6 +63,20 @@ describe('App composition', () => {
     expect(html).not.toContain('dashboard-v2');
     expect(html).toContain('dashboard');
   });
+
+  // 2026-11-19：右栏终端镜像面板曾被重复粘贴挂载两次（用户实测发现两个 Mirror）。
+  //   按 data-testid 计数防回退；浏览器预览面板同断言。
+  it('终端镜像 / 浏览器预览面板各只挂载一次（右栏重复挂载防回退）', () => {
+    const html = renderToStaticMarkup(
+      <App
+        {...baseProps}
+        sessions={[{ id: 'a', title: 'A', updatedAt: '2026-09-23T10:00:00.000Z' }]}
+        activeSessionId="a"
+      />,
+    );
+    expect((html.match(/data-testid="terminal-mirror-panel"/g) ?? []).length).toBe(1);
+    expect((html.match(/data-testid="browser-preview-panel"/g) ?? []).length).toBe(1);
+  });
 });
 
 describe('§19 M5-08 — 多 session 切片（selectVisibleMessages 跨域 helper）', () => {
