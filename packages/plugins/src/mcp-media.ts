@@ -59,8 +59,10 @@ export function joinMcpText(content: McpContentItem[] | undefined): string {
 /**
  * 统一的 tools/call 结果 → {value, media} 解析。
  *   - isError → throw McpToolError（携带 media + structured payload）；
- *   - 有 structuredContent → value = structuredContent（旧语义）；
- *   - 否则 value = 文本拼接；文本为空 → 原始 content 数组（旧语义兜底）。
+ *   - 文本优先（2026-11-18 bilibili 实测）：content[].text 是面向模型的完整输出
+ *     （如 browser_snapshot 的节点清单），structuredContent 往往只是摘要 ——
+ *     旧逻辑优先 structured 会让模型永远拿不到节点，只能反复重试/绕路；
+ *   - 无文本 → structuredContent；再空 → 原始 content 数组（旧语义兜底）。
  */
 export function parseMcpCallResult(
   serverId: string,
@@ -76,9 +78,8 @@ export function parseMcpCallResult(
       result.structuredContent,
     );
   }
+  const text = joinMcpText(result.content);
+  if (text.length > 0) return { value: text, media };
   if (result.structuredContent !== undefined) return { value: result.structuredContent, media };
-  const texts = (result.content ?? [])
-    .filter((c) => c?.type === 'text' && typeof c.text === 'string')
-    .map((c) => c.text as string);
-  return { value: texts.length > 0 ? texts.join('\n') : (result.content ?? null), media };
+  return { value: result.content ?? null, media };
 }

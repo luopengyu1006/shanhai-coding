@@ -58,20 +58,20 @@ describe('StdioMcpClient（真实 stdio + JSON-RPC 2.0）', () => {
     await client.start();
     try {
       const result = await client.callTool('echo', { text: 'hi' });
-      // structuredContent 优先
-      expect(result).toEqual({ text: 'hi' });
+      // 2026-11-18 文本优先（content[].text 是模型实际读到的完整输出）
+      expect(result).toBe('{"text":"hi"}');
     } finally {
       await client.stop();
     }
   });
 
-  it('tools/call（add）返回 structuredContent.sum', async () => {
+  it('tools/call（add）返回文本 "5"（文本优先，2026-11-18）', async () => {
     const cfg = makeConfig('echo');
     const client = new StdioMcpClient({ config: cfg });
     await client.start();
     try {
       const result = await client.callTool('add', { a: 2, b: 3 });
-      expect(result).toEqual({ sum: 5 });
+      expect(result).toBe('5');
     } finally {
       await client.stop();
     }
@@ -147,8 +147,8 @@ describe('StdioMcpClient onNotification（ADR-0092 自定义通知路由）', ()
     });
     await client.start();
     try {
-      expect(await client.callTool('echo', { text: 'one' })).toEqual({ text: 'one' });
-      expect(await client.callTool('echo', { text: 'two' })).toEqual({ text: 'two' });
+      expect(await client.callTool('echo', { text: 'one' })).toBe('{"text":"one"}');
+      expect(await client.callTool('echo', { text: 'two' })).toBe('{"text":"two"}');
       expect(received).toEqual([{ seq: 1 }, { seq: 2 }]);
     } finally {
       off();
@@ -188,7 +188,7 @@ describe('StdioMcpClient onNotification（ADR-0092 自定义通知路由）', ()
     });
     await client.start();
     try {
-      expect(await client.callTool('echo', { text: 'ok' })).toEqual({ text: 'ok' });
+      expect(await client.callTool('echo', { text: 'ok' })).toBe('{"text":"ok"}');
       expect(good).toEqual([{ seq: 1 }]);
     } finally {
       offBad();
@@ -211,9 +211,9 @@ describe('StdioMcpClient onNotification（ADR-0092 自定义通知路由）', ()
       const off = bridge.onNotification(cfg.id, FRAME_METHOD, (params) => {
         received.push(params as { seq: number });
       });
-      expect(await bridge.callTool(cfg.id, 'echo', { text: 'via-bridge' })).toEqual({
-        text: 'via-bridge',
-      });
+      expect(await bridge.callTool(cfg.id, 'echo', { text: 'via-bridge' })).toBe(
+        '{"text":"via-bridge"}',
+      );
       expect(received).toEqual([{ seq: 1 }]);
       off();
     } finally {
@@ -287,13 +287,13 @@ describe('McpBridge（§9.5 接线）', () => {
     // 不抛错即是 §9.5 规则 4 通过
   });
 
-  it('callTool 透传：bridge.callTool(id, name, args) 直接拿到 structuredContent', async () => {
+  it('callTool 透传：bridge.callTool(id, name, args) 拿到文本（2026-11-18 文本优先）', async () => {
     const bridge = createMcpBridge();
     const cfg = makeConfig('echo', 'bridge-call');
     try {
       await bridge.connect(cfg);
       const result = await bridge.callTool('bridge-call', 'add', { a: 10, b: 5 });
-      expect(result).toEqual({ sum: 15 });
+      expect(result).toBe('15');
     } finally {
       await bridge.disconnect('bridge-call');
     }
@@ -357,7 +357,7 @@ describe('McpBridge → ToolRegistry 接线', () => {
     }
   });
 
-  it('Tool.execute 透传 callTool → structuredContent', async () => {
+  it('Tool.execute 透传 callTool → 文本（2026-11-18 文本优先）', async () => {
     const bridge = createMcpBridge();
     const cfg = makeConfig('echo', 'reg-exec');
     const reg = makeFakeRegistry();
@@ -383,7 +383,7 @@ describe('McpBridge → ToolRegistry 接线', () => {
       };
       const out = await tool.execute({ a: 4, b: 6 }, ctx);
       expect(out.ok).toBe(true);
-      if (out.ok) expect(out.value).toEqual({ sum: 10 });
+      if (out.ok) expect(out.value).toBe('10');
     } finally {
       await bridge.disconnect('reg-exec');
     }

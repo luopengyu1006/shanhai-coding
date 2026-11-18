@@ -36,6 +36,13 @@ import { StdioMcpClient, type StdioSpawnFn } from './mcp-stdio-client.ts';
 //   registry 没有直接依赖，但下游 runtime/CLI/Hooks 都消费 contracts.Tool 接口。
 //   此处仅做最小面适配：导入 Tool / ToolExecutionContext / ToolResult。
 
+/**
+ * 2026-11-18：MCP 工具中「面向 UI、不注册给模型」的名单。
+ *   browser_preview 是桌面预览面板的控制通道（IPC 直连 bridge.callTool，不经过本名单），
+ *   暴露给模型会让它随意启停投屏，与用户面板状态不一致（实测「面板运行中但画面空白」）。
+ */
+const MODEL_HIDDEN_MCP_TOOLS = new Set(['browser_preview']);
+
 // ─── 1. 传输抽象 ──────────────────────────────────────
 export interface McpTransportAdapter {
   readonly kind: McpTransport;
@@ -470,6 +477,10 @@ export class McpBridge {
       for (const manifest of conn.tools) {
         const idx = this.toolIndex.get(manifest.name);
         if (!idx) continue;
+        // 2026-11-18：browser_preview 是桌面预览面板的 UI 控制通道（IPC 直连
+        //   bridge.callTool，不受本过滤器影响）。暴露给模型会让它随意启停投屏，
+        //   与用户面板状态不一致 —— 实测导致「面板显示运行中但画面空白」。
+        if (MODEL_HIDDEN_MCP_TOOLS.has(idx.originalName)) continue;
         registry.register(this.buildTool(manifest, idx.serverId, idx.originalName), {
           replace: true,
         });

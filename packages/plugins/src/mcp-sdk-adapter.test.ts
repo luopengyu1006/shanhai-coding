@@ -336,7 +336,8 @@ describe('StreamableHttpMcpAdapter（§9.5 / H-2）', () => {
     await adapter.start();
     try {
       const result = await adapter.callTool('add', { a: 4, b: 7 });
-      expect(result).toEqual({ sum: 11 });
+      // 2026-11-18：文本优先（content[].text 是模型实际读到的输出）
+      expect(result).toBe('11');
     } finally {
       await adapter.stop();
     }
@@ -498,7 +499,7 @@ describe('McpBridge → SSE / streamable_http 调度（§9.5）', () => {
       const ctx = makeFakeCtx();
       const out = await tool.execute({ a: 100, b: 23 }, ctx);
       expect(out.ok).toBe(true);
-      if (out.ok) expect(out.value).toEqual({ sum: 123 });
+      if (out.ok) expect(out.value).toBe('123');
     } finally {
       await bridge.disconnect('br-exec');
     }

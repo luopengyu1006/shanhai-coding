@@ -11,13 +11,21 @@ import { McpToolError, parseMcpCallResult } from './mcp-media.ts';
 const IMG = { type: 'image', data: 'QUJD', mimeType: 'image/jpeg' };
 
 describe('parseMcpCallResult（ADR-0091）', () => {
-  it('structuredContent 优先为 value；image content 提取为 media', () => {
+  it('文本优先为 value（浏览器快照节点清单在 text 里）；image content 提取为 media', () => {
     const out = parseMcpCallResult('srv', 'shot', {
       structuredContent: { path: '/tmp/a.jpeg' },
       content: [{ type: 'text', text: 'unused' }, IMG],
     });
-    expect(out.value).toEqual({ path: '/tmp/a.jpeg' });
+    expect(out.value).toBe('unused');
     expect(out.media).toEqual([{ mimeType: 'image/jpeg', data: 'QUJD' }]);
+  });
+
+  it('无文本 → structuredContent 作为 value（旧语义保留）', () => {
+    const out = parseMcpCallResult('srv', 't', {
+      structuredContent: { ok: true },
+      content: [IMG],
+    });
+    expect(out.value).toEqual({ ok: true });
   });
 
   it('无 structuredContent → 文本拼接为 value；畸形图片项被跳过', () => {
