@@ -65,8 +65,7 @@ function ctxWithArtifacts(workspaceRoot: string, metas: FakeArtifactMeta[]): Too
         find: (query: Record<string, unknown>) => {
           const text = typeof query['text'] === 'string' ? query['text'].toLowerCase() : '';
           return metas.filter(
-            (m) =>
-              m.path.toLowerCase().includes(text) || m.scope.toLowerCase().includes(text),
+            (m) => m.path.toLowerCase().includes(text) || m.scope.toLowerCase().includes(text),
           );
         },
       },
@@ -135,11 +134,7 @@ describe('read_file / edit_file not-found 反查附件（2026-11-18）', () => {
 
   it('完整 artifactId（uuid）当路径同样被 stat 命中', async () => {
     const ctx = ctxWithArtifacts(tmpDir, [ATTACHMENT]);
-    const r = await runTool(
-      readFileTool,
-      { path: '01a1ed74-e0c7-7998-8b48-8c55ab5fea74' },
-      ctx,
-    );
+    const r = await runTool(readFileTool, { path: '01a1ed74-e0c7-7998-8b48-8c55ab5fea74' }, ctx);
     expect(r.ok).toBe(false);
     if (!r.ok) {
       expect(toolErrorPayload(r.error).suggestedTool).toBe('artifact_read');
