@@ -18,6 +18,10 @@ export interface BrowserAgentConfig {
     viewport: { width: number; height: number };
     launchTimeoutMs: number;
     extraArgs: string[];
+    /** 空闲 N 毫秒后自动关闭受管浏览器（释放内存；0 = 不自动关闭）。 */
+    idleShutdownMs: number;
+    /** 只保留主页面 tab：每次工具调用前关闭站点弹窗/脚本留下的多余 page target。 */
+    singleTab: boolean;
   };
   perception: {
     quietMs: number;
@@ -117,13 +121,21 @@ export function defaultConfig(homeDir = homedir()): BrowserAgentConfig {
     browser: {
       mode: 'managed',
       browserPath: null,
-      headless: false,
+      // 2026-11-17：默认静默执行（无窗口）——浏览器只通过右栏预览面板可见（ADR-0092 投屏）。
+      //   需要人工介入（扫码/短信验证/肉眼排查）时用 CODEL_BROWSER_HEADLESS=0 或
+      //   ~/.codel/browser.json 里 {"browser":{"headless":false}} 临时切回可见窗口。
+      headless: true,
       cdpEndpoint: null,
       profileDir: join(codel, 'browser-profile'),
       crawlProfileDir: join(codel, 'browser-profile-crawl'),
       viewport: { width: 1280, height: 800 },
       launchTimeoutMs: 20_000,
       extraArgs: [],
+      // 2026-11-18：用户反馈「一个 tab 开着不影响性能」→ 默认不自动关闭浏览器；
+      //   需要内存回收时设 idleShutdownMs > 0（如 600000 = 空闲 10 分钟关闭）。
+      //   多 tab 只会白占内存（Agent 无法切 tab，预览也只镜像主页面），默认只保留 1 个。
+      idleShutdownMs: 0,
+      singleTab: true,
     },
     perception: {
       quietMs: 120,
@@ -284,6 +296,20 @@ export function mergeConfig(
       'extraArgs',
       out.browser.extraArgs,
       'browser.extraArgs',
+      warnings,
+    );
+    out.browser.idleShutdownMs = readNonNegative(
+      browser,
+      'idleShutdownMs',
+      out.browser.idleShutdownMs,
+      'browser.idleShutdownMs',
+      warnings,
+    );
+    out.browser.singleTab = readBool(
+      browser,
+      'singleTab',
+      out.browser.singleTab,
+      'browser.singleTab',
       warnings,
     );
     const viewport = section(browser, 'viewport', warnings);
@@ -690,6 +716,12 @@ function applyEnvOverrides(
   });
   bool('HEADLESS', (value) => {
     config.browser.headless = value;
+  });
+  bool('SINGLE_TAB', (value) => {
+    config.browser.singleTab = value;
+  });
+  num('IDLE_SHUTDOWN_MS', (value) => {
+    config.browser.idleShutdownMs = value;
   });
   bool('ALLOW_LOCALHOST', (value) => {
     config.security.allowLocalhost = value;

@@ -17,6 +17,8 @@ const HOME_HTML = `<!doctype html>
   <h1>Fixture Home</h1>
   <button id="show">Show Dialog</button>
   <a href="/form">Form page</a>
+  <a href="/form" target="_blank">Popup Form</a>
+  <button id="blankpop" onclick="window.open('about:blank')">Blank Popup</button>
   <label for="email">Email</label>
   <input id="email" name="email" type="text" />
   <button id="disabled" disabled>Disabled Action</button>
@@ -43,6 +45,16 @@ const HOME_HTML = `<!doctype html>
       document.getElementById('overlay').style.display = 'none';
     });
   </script>
+</body></html>`;
+
+const CARDS_HTML = `<!doctype html>
+<html><head><title>Fixture Cards</title></head>
+<body>
+  <h1>Fixture Cards</h1>
+  <a href="/" id="card" style="display:block;width:400px;height:120px">
+    <h2>Card Title</h2>
+    <span>12万 03:00</span>
+  </a>
 </body></html>`;
 
 const FORM_HTML = `<!doctype html>
@@ -124,6 +136,7 @@ describe.skipIf(CHROME_PATH === null)('BrowserHost integration (real Chrome)', (
     const app = await startServer((path) => {
       if (path === '/') return { html: HOME_HTML };
       if (path === '/form') return { html: FORM_HTML };
+      if (path === '/cards') return { html: CARDS_HTML };
       if (path === '/frame-host') {
         return {
           // 用 localhost 而非 127.0.0.1：端口不同仍是同 site，不会产生 OOPIF；
@@ -200,6 +213,39 @@ describe.skipIf(CHROME_PATH === null)('BrowserHost integration (real Chrome)', (
     expect(memory.text).toContain('textbox.email');
     expect(memory.text).toContain('button.show-dialog');
     expect(memory.text).toContain('destructive');
+  }, 120_000);
+
+  it('selector 兜底定位：role+name 不匹配时按 CSS 选择器点击，并返回跳转后的新页快照', async () => {
+    const base = `http://127.0.0.1:${appPort}`;
+    await host.navigate(`${base}/form`);
+    // 故意给一个不存在的 role+name，只留 selector —— 旧实现直接 TARGET_NOT_FOUND。
+    const back = await host.click({ role: 'button', name: '不存在的按钮', selector: 'a' });
+    expect(back.url).toBe(`${base}/`);
+    // 跳转后必须带回新页内容，而不是空状态（否则模型会判定点击失败）。
+    expect(back.title).toBe('Fixture Home');
+    expect(back.text).toContain('button "Show Dialog"');
+    expect(back.diff).toContain('Show Dialog');
+  }, 120_000);
+
+  it('点标题（heading）不可交互时，直接告诉模型该点的 ref', async () => {
+    const base = `http://127.0.0.1:${appPort}`;
+    await host.navigate(`${base}/cards`);
+    let error: unknown = null;
+    try {
+      await host.click({ role: 'heading', name: 'Card Title' });
+    } catch (e) {
+      error = e;
+    }
+    const err = error as {
+      code?: string;
+      details?: { clickableVia?: { ref?: string } };
+    } | null;
+    expect(err?.code).toBe('NOT_ACTIONABLE');
+    const via = err?.details?.clickableVia;
+    expect(via?.ref).toBeDefined();
+    // 按提示的 ref 再点一次必须成功（回到首页）。
+    const clicked = await host.click({ ref: via?.ref });
+    expect(clicked.url).toBe(`${base}/`);
   }, 120_000);
 
   it('runs a deterministic program by opId', async () => {
@@ -353,5 +399,120 @@ describe.skipIf(CHROME_PATH === null)('BrowserHost integration (real Chrome)', (
     await expect(host.previewControl({ action: 'stop' })).resolves.toMatchObject({
       text: 'preview stopped',
     });
+
+    // 停→再启（用户实测场景）：不应再出现 -32000 already active / -32001 session not found
+    const frames2: Array<{ data: string }> = [];
+    host.onPreviewFrame((frame) => {
+      frames2.push(frame);
+    });
+    const restart = await host.previewControl({ action: 'start', device: 'desktop' });
+    expect(restart.text).toContain('preview started');
+    await host.navigate(`${base}/form`);
+    const deadline2 = Date.now() + 10_000;
+    while (frames2.length === 0 && Date.now() < deadline2) {
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    }
+    expect(frames2.length).toBeGreaterThan(0);
+    await host.previewControl({ action: 'stop' });
+  }, 120_000);
+
+  // ─── 2026-11-17：主页面 target 丢失 → 自动重建（-32001 恢复） ─────────
+
+  it('主页面 target 被关闭后自动重建（快照/导航不再 -32001）', async () => {
+    const base = `http://127.0.0.1:${appPort}`;
+    await host.navigate(`${base}/`);
+    const internal = host as unknown as {
+      page: { targetId: string } | null;
+      client: { send: (method: string, params: Record<string, unknown>) => Promise<unknown> };
+    };
+    const targetId = internal.page?.targetId;
+    expect(targetId).toBeDefined();
+    if (targetId === undefined) return;
+    // 模拟用户关掉 tab / 页面崩溃：直接销毁 target，session 随之失效
+    await internal.client.send('Target.closeTarget', { targetId });
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    // 自动重建：快照正常返回，且能继续导航
+    const snapshot = await host.snapshot({});
+    expect(typeof snapshot.text).toBe('string');
+    const nav = await host.navigate(`${base}/form`);
+    expect(nav.text).toContain('Form Page');
+  }, 120_000);
+
+  // ─── 2026-11-18：单 tab 约束 + 空闲自动关闭（内存治理） ─────────────────
+
+  it('多余 tab 自动关闭（singleTab 默认开启）', async () => {
+    const base = `http://127.0.0.1:${appPort}`;
+    await host.navigate(`${base}/`);
+    const internal = host as unknown as {
+      client: { send: (m: string, p: Record<string, unknown>) => Promise<unknown> };
+    };
+    const created = (await internal.client.send('Target.createTarget', {
+      url: 'about:blank',
+    })) as { targetId?: string };
+    expect(created.targetId).toBeDefined();
+    // 触发一次工具调用 → ensureStarted 清理多余 tab（closeTarget 异步，轮询确认）
+    await host.snapshot({});
+    const deadline = Date.now() + 5_000;
+    let extras = 1;
+    while (extras > 0 && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 150));
+      const targets = (await internal.client.send('Target.getTargets', {})) as {
+        targetInfos?: Array<{ targetId?: string; type?: string }>;
+      };
+      extras = (targets.targetInfos ?? []).filter(
+        (t) => t.type === 'page' && t.targetId === created.targetId,
+      ).length;
+    }
+    expect(extras).toBe(0);
+    const all = (await internal.client.send('Target.getTargets', {})) as {
+      targetInfos?: Array<{ type?: string }>;
+    };
+    expect((all.targetInfos ?? []).filter((t) => t.type === 'page').length).toBeLessThanOrEqual(1);
+  }, 120_000);
+
+  it('空闲超时自动关闭浏览器，下次调用自动重建', async () => {
+    const base = `http://127.0.0.1:${appPort}`;
+    await host.navigate(`${base}/`);
+    const internal = host as unknown as {
+      page: unknown;
+      config: { browser: { idleShutdownMs: number } };
+    };
+    const before = internal.config.browser.idleShutdownMs;
+    internal.config.browser.idleShutdownMs = 300;
+    try {
+      await host.snapshot({});
+      const deadline = Date.now() + 8_000;
+      while (internal.page !== null && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 150));
+      }
+      expect(internal.page).toBeNull();
+      // 下次调用自动重建（无需重启 MCP 进程）
+      const nav = await host.navigate(`${base}/form`);
+      expect(nav.text).toContain('Form Page');
+    } finally {
+      internal.config.browser.idleShutdownMs = before;
+    }
+  }, 120_000);
+
+  // ─── 2026-11-18：target=_blank 点击接管新标签页 ───────────────────────
+
+  it('点击 target=_blank 链接 → 自动接管新标签页（不再被 singleTab 关掉）', async () => {
+    const base = `http://127.0.0.1:${appPort}`;
+    await host.navigate(`${base}/`);
+    const out = await host.click({ role: 'link', name: 'Popup Form' });
+    // 新页被接管：返回的文本来自新页（Form Page），而不是旧页的 diff
+    expect(out.text).toContain('Form Page');
+    const internal = host as unknown as { page: { targetId: string } | null };
+    expect(internal.page?.targetId).toBeDefined();
+  }, 120_000);
+
+  it('点击打开 about:blank 新窗口 → 不接管空白页（保留当前页）', async () => {
+    const base = `http://127.0.0.1:${appPort}`;
+    await host.navigate(`${base}/`);
+    const out = await host.click({ role: 'button', name: 'Blank Popup' });
+    // 空窗口不接管：返回的仍是当前页（127.0.0.1），而不是 about:blank
+    expect(out.url).toContain('127.0.0.1');
+    expect(out.url).not.toContain('about:blank');
+    expect(out.text).not.toContain('about:blank');
   }, 120_000);
 });

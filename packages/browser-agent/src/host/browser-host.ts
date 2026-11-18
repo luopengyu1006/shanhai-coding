@@ -29,7 +29,7 @@ import { isRepairClassFailure, ProgramCacheStore, resolveTaskCacheKey } from '..
 import { type Program, parseProgram } from '../planning/program.ts';
 import { UploadPolicy } from '../security/upload-policy.ts';
 import { UrlPolicy } from '../security/url-policy.ts';
-import { BrowserAgentError, errorMessage } from '../util/errors.ts';
+import { BrowserAgentError, errorMessage, isBrowserAgentError } from '../util/errors.ts';
 import { urlPatternOf } from '../util/hash.ts';
 import { createLogger, type Logger } from '../util/logger.ts';
 import { Redactor } from '../util/redact.ts';
@@ -108,6 +108,76 @@ export interface BrowserHostOptions {
  * Browser Host：进程内的编排层，MCP 工具只是它的一层薄壳。
  * 浏览器生命周期、记忆、执行器、Vault 都在这里装配，便于单元测试与 CLI 复用。
  */
+/**
+ * 主页面 frame 别名归一：'main' / 'page' / 'top' / 空串 / 纯空白 → undefined（主页面）。
+ *   模型常按 Playwright/CDP 惯例把主页面 frame 传成这些值；OOPIF targetId 是 opaque
+ *   id，不会与别名冲突 —— 归一到主页面，避免“未知 frameId”错误拖进重试循环。
+ */
+export function normalizeMainFrameAlias(frameId: string | undefined): string | undefined {
+  if (frameId === undefined) return undefined;
+  const alias = frameId.trim().toLowerCase();
+  if (alias === '' || alias === 'main' || alias === 'page' || alias === 'top') return undefined;
+  return frameId;
+}
+
+/**
+ * 2026-11-18：可选目标字段的「空串归一」—— 模型常把未用字段传成 ""（如 opId:""）。
+ *   空串必须视为未提供，否则会被当成有效 opId 去记忆里查并报 TARGET_NOT_FOUND。
+ */
+interface TargetFieldPatch {
+  opId?: string | undefined;
+  ref?: string | undefined;
+  role?: string | undefined;
+  name?: string | undefined;
+  selector?: string | undefined;
+}
+
+export function normalizeTargetFields<T extends TargetFieldPatch>(target: T): T {
+  const out = { ...target } as Record<string, unknown>;
+  for (const key of ['opId', 'ref', 'role', 'name', 'selector']) {
+    const value = out[key];
+    // 空串/纯空白 → 删除该键（等价于「未提供」；exactOptionalPropertyTypes 下不能写 undefined）
+    if (typeof value === 'string' && value.trim().length === 0) delete out[key];
+  }
+  return out as T;
+}
+
+type NavigateResult = Awaited<ReturnType<BrowserPage['navigate']>>;
+
+/**
+ * 判定「标签已坏」：导航已提交、readyState 在期限内始终没完成，且文档一个元素都没有。
+ *   - 文档有元素但没完成 → 只是慢站点，可以正常返回内容，不能重建（会丢用户会话状态）。
+ *   - 文档零元素 + 未完成 → 响应体没下来/标签卡死，实测重建标签可立即恢复。
+ */
+export function isWedgedNavigation(result: NavigateResult): boolean {
+  if (result.ready) return false;
+  return (result.diagnostics?.elementCount ?? 0) === 0;
+}
+
+/**
+ * 导航阶段的可重建错误：渲染进程无响应 / 执行上下文反复销毁 / 标签已不存在。
+ *   URL 策略类错误（URL_BLOCKED、NAVIGATION_FAILED）绝不能重建 —— 那是策略结论。
+ */
+export function isRecyclableNavigationError(error: unknown): boolean {
+  if (!isBrowserAgentError(error)) return false;
+  return (
+    error.code === 'CDP_TIMEOUT' || error.code === 'CDP_ERROR' || error.code === 'TARGET_NOT_FOUND'
+  );
+}
+
+/** 卡死时给模型的可执行结论（避免它继续在同一个坏标签上重试）。 */
+function describeStall(result: NavigateResult, recycled: boolean): string {
+  const d = result.diagnostics;
+  const state =
+    d === null
+      ? '文档状态读取失败（渲染进程无响应）'
+      : `readyState=${d.readyState}、元素数=${d.elementCount}、视口=${d.viewport.width}x${d.viewport.height}`;
+  if (recycled) {
+    return `已自动重建标签页重试，页面仍然没有可解析内容（${state}）。这说明是站点侧拒绝/拦截，不是标签状态问题：请停止重试本 URL，改用其它入口（如站内搜索 URL）或告知用户需要人工登录/验证。`;
+  }
+  return `页面未解析到任何可操作元素（${state}）。若重试一次仍为空，请换入口 URL 或改用可见模式（CODEL_BROWSER_HEADLESS=0）排查。`;
+}
+
 export class BrowserHost {
   readonly config: BrowserAgentConfig;
   readonly logger: Logger;
@@ -135,6 +205,12 @@ export class BrowserHost {
   private previewListener: ((frame: ScreencastFrame) => void) | null = null;
   /** ADR-0092：下载事件监听器（同上转发）。 */
   private downloadListener: ((ev: DownloadEventPayload) => void) | null = null;
+  /** 2026-11-18：空闲自动关浏览器定时器（每次工具调用重置）。 */
+  private idleTimer: NodeJS.Timeout | null = null;
+  /** 2026-11-18：关闭流程互斥 —— 工具调用先等 shutdown 结束再重建，避免半关闭态 attach。 */
+  private stopping: Promise<void> | null = null;
+  /** 2026-11-18：投屏期望状态（面板启动 = true）；主页面重建后自动重新挂接。 */
+  private screencastDesired = false;
 
   constructor(options: BrowserHostOptions) {
     this.config = options.config;
@@ -172,16 +248,213 @@ export class BrowserHost {
   }
 
   async ensureStarted(): Promise<void> {
-    if (this.page !== null && this.client?.connected === true) return;
+    this.touchActivity();
+    // 若上一次（空闲/退出）关闭尚在进行，先等它尘埃落定，再决定重建。
+    if (this.stopping !== null) await this.stopping;
+    const connected = this.client?.connected === true;
+    if (connected && this.page !== null) {
+      // 会话活性校验：page 指向的 target 可能已被关闭（后续命令报 -32001
+      //   Session with given id not found；投屏则表现为永久空白）。
+      if (await this.isMainPageAlive()) {
+        // 2026-11-18：每次调用顺手清理多余 tab（站点弹窗/脚本残留）。
+        await this.enforceSingleTab();
+        return;
+      }
+      this.logger.warn('main page target lost; re-attaching', {
+        targetId: this.page.targetId,
+      });
+      this.resetMainPage();
+    }
     if (this.starting !== null) {
       await this.starting;
       return;
     }
-    this.starting = this.startBrowser();
+    // 连接仍在 → 只重建 page（同一浏览器进程里重 attach / 新建 about:blank）；
+    // 连接已断 → 走完整启动。
+    this.starting = connected ? this.attachMainPage() : this.startBrowser();
     try {
       await this.starting;
     } finally {
       this.starting = null;
+    }
+  }
+
+  /** 连接仍在但 page 丢失：复用现有浏览器，仅重建 page（不重新 launch）。 */
+  private async attachMainPage(): Promise<void> {
+    const targetId = await this.findOrCreatePageTarget();
+    await this.ensureMainPage(targetId);
+    await this.enforceSingleTab();
+  }
+
+  /**
+   * 2026-11-18：只保留主页面 —— 关闭站点弹窗 / 脚本留下的多余 page target。
+   *   Agent 没有切 tab 能力（frame 列表只含 OOPIF），预览面板也只镜像主页面，
+   *   多余 tab 纯占内存。失败不阻断主流程（清理是增强）。
+   */
+  private async enforceSingleTab(): Promise<void> {
+    if (this.config.browser.singleTab === false) return;
+    const page = this.page;
+    if (page === null) return;
+    try {
+      const client = this.requireClient();
+      const targets = await this.pageTargetIdSet(client);
+      for (const targetId of targets) {
+        if (targetId === page.targetId) continue;
+        this.logger.debug('closing extra tab', { targetId });
+        void client.send('Target.closeTarget', { targetId }).catch(() => undefined);
+      }
+    } catch {
+      // 清理失败不影响本次调用
+    }
+  }
+
+  /** 当前所有 page target id（adopt/enforce 共用）。 */
+  private async pageTargetIdSet(client = this.client): Promise<Set<string>> {
+    if (client === null || !client.connected) return new Set();
+    try {
+      const { targetInfos } = await client.send<{
+        targetInfos?: Array<{ targetId?: string; type?: string }>;
+      }>('Target.getTargets');
+      return new Set(
+        (targetInfos ?? [])
+          .filter((t) => t.type === 'page' && t.targetId !== undefined)
+          .map((t) => t.targetId as string),
+      );
+    } catch {
+      return new Set();
+    }
+  }
+
+  /**
+   * 2026-11-18：点击/程序可能打开新标签页（target=_blank）—— 把新页接管为主 page。
+   *   旧行为：新 tab 被 singleTab 当多余页关掉，视频永远打不开（实测 B 站视频卡）。
+   *   2026-11-18 修订：点联想词时站点会先开一个 about:blank 空窗口 —— 必须等新页
+   *   真正加载出 URL 再接管；一直空白则不接管（原页往往已完成跳转）。
+   */
+  private async adoptNewPage(known: Set<string>): Promise<BrowserPage | null> {
+    try {
+      const client = this.requireClient();
+      let fresh: Array<{ targetId: string; url: string }> = [];
+      for (let attempt = 0; attempt < 8; attempt += 1) {
+        const { targetInfos } = await client.send<{
+          targetInfos?: Array<{ targetId?: string; type?: string; url?: string }>;
+        }>('Target.getTargets');
+        fresh = (targetInfos ?? [])
+          .filter((t) => t.type === 'page' && t.targetId !== undefined && !known.has(t.targetId))
+          .map((t) => ({ targetId: t.targetId as string, url: t.url ?? '' }));
+        if (fresh.length === 0) return null;
+        const useful = fresh.filter(
+          (t) => t.url.length > 0 && !/^(about:blank|chrome:|edge:|devtools:)/u.test(t.url),
+        );
+        if (useful.length > 0) {
+          const adopted = useful[useful.length - 1]!.targetId;
+          this.logger.info('new tab opened by action; adopting as main page', {
+            targetId: adopted,
+          });
+          await this.ensureMainPage(adopted);
+          return this.page;
+        }
+        // 全是无 URL 的新页（about:blank）：等它完成首个导航再判断
+        await new Promise((resolve) => setTimeout(resolve, 120));
+      }
+      this.logger.info('fresh tab stayed blank; keeping current page', {
+        blankTabs: fresh.length,
+      });
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** 每次工具调用重置空闲计时（0 = 策略关闭）。 */
+  private touchActivity(): void {
+    const ms = this.config.browser.idleShutdownMs;
+    if (!(ms > 0)) return;
+    if (this.idleTimer !== null) clearTimeout(this.idleTimer);
+    this.idleTimer = setTimeout(() => {
+      this.idleTimer = null;
+      void this.idleShutdown();
+    }, ms);
+    this.idleTimer.unref?.();
+  }
+
+  /** 空闲超时：关闭受管浏览器释放内存（MCP 进程保留，下次调用自动重建）。 */
+  private async idleShutdown(): Promise<void> {
+    if (this.page === null && this.client === null) return;
+    this.logger.info('browser idle; shutting down managed browser', {
+      idleShutdownMs: this.config.browser.idleShutdownMs,
+    });
+    this.stopping = this.shutdown();
+    try {
+      await this.stopping;
+    } finally {
+      this.stopping = null;
+    }
+  }
+
+  /** page 指向的 target 是否仍存在（Target.getTargetInfo 报错 = 已消失）。 */
+  private async isMainPageAlive(): Promise<boolean> {
+    if (this.page === null) return false;
+    try {
+      await this.requireClient().send('Target.getTargetInfo', {
+        targetId: this.page.targetId,
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** 主页面 target 已消失：清空 page 与探针缓存（下次 ensureStarted 自动重建）。 */
+  private resetMainPage(): void {
+    const page = this.page;
+    this.page = null;
+    this.lastProbe = null;
+    this.lastStateId = null;
+    void page?.dispose();
+  }
+
+  /**
+   * 2026-11-18（bilibili 实测）：重建主标签页 —— 坏标签的唯一可靠解法。
+   *   现象：Page.navigate 返回成功、URL 已提交，但 readyState 永远 loading、
+   *   文档零元素、Page.captureScreenshot 永不返回；此时在同一条 CDP 连接上
+   *   换 URL 也没用（example.com 反而正常），只能换 target。
+   *   流程：stopLoading → 关闭旧 target → 等它真的消失 → 新建 about:blank 并接管。
+   *   浏览器进程与登录态都复用（不重新 launch），所以不会丢 cookie。
+   *   任何一步失败都返回 null，调用方按原结果继续，不额外抛错。
+   */
+  private async recycleMainPage(): Promise<BrowserPage | null> {
+    const stale = this.page;
+    const client = this.client;
+    if (stale === null || client === null || !client.connected) return null;
+    const oldTarget = stale.targetId;
+    this.logger.warn('main page wedged; recycling tab', { targetId: oldTarget });
+    try {
+      await stale.stopLoading();
+    } catch {
+      // 标签已无响应也继续：关掉重建才是目的。
+    }
+    // 先主动清空，避免 closeTarget 的 detached 事件重复 reset 一次。
+    this.resetMainPage();
+    await client.send('Target.closeTarget', { targetId: oldTarget }).catch(() => undefined);
+    // 等旧 target 真正从列表消失，否则 findOrCreatePageTarget 会把它又选回来。
+    for (let attempt = 0; attempt < 20; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      try {
+        await client.send('Target.getTargetInfo', { targetId: oldTarget });
+      } catch {
+        break;
+      }
+    }
+    try {
+      const targetId = await this.findOrCreatePageTarget();
+      await this.ensureMainPage(targetId);
+      await this.enforceSingleTab();
+      this.logger.info('main page recycled', { targetId });
+      return this.page;
+    } catch (error) {
+      this.logger.warn('recycle main page failed', { error: errorMessage(error) });
+      return null;
     }
   }
 
@@ -208,6 +481,8 @@ export class BrowserHost {
     this.unsubscribers.push(
       client.onMethod('Target.attachedToTarget', (event) => this.handleAttached(event)),
       client.onMethod('Target.detachedFromTarget', (event) => this.handleDetached(event)),
+      // renderer 崩溃同样会让 session 失效 → 同一失效路径（主页面时重置 page）。
+      client.onMethod('Target.targetCrashed', (event) => this.handleDetached(event)),
       client.onClose(() => {
         this.logger.warn('browser host connection closed');
         this.page = null;
@@ -263,13 +538,21 @@ export class BrowserHost {
     });
     await page.initialize();
     await this.enableChildAutoAttach(page.sessionId);
+    const previous = this.page;
     this.page = page;
     this.lastProbe = null;
     this.lastStateId = null;
+    // 2026-11-18：换页（含新 tab 接管）时释放旧 page，避免监听器/memory 泄漏。
+    if (previous !== null && previous !== page) void previous.dispose();
     // ADR-0092：主 page 的下载事件转发给 host 监听器（page 换目标后重新挂接）。
     page.onDownloadEvent((ev) => {
       if (this.downloadListener !== null) this.downloadListener(ev);
     });
+    // 2026-11-18：投屏期望仍在（用户开着预览）→ 页面重建后自动重新挂接，
+    //   避免预览停在下线前的最后一帧（面板显示运行中但画面不再更新）。
+    if (this.screencastDesired) {
+      await this.attachScreencast(page);
+    }
   }
 
   /**
@@ -325,6 +608,11 @@ export class BrowserHost {
     const targetId =
       typeof event.params['targetId'] === 'string' ? event.params['targetId'] : undefined;
     if (targetId === undefined) return;
+    // 主页面 target 被关闭/崩溃：必须立即失效 page 对象，否则 this.page 指向的
+    //   session 已不存在，后续所有命令都会 -32001（预览也就一直空白）。
+    if (this.page !== null && this.page.targetId === targetId) {
+      this.resetMainPage();
+    }
     this.frames.delete(targetId);
     this.frameStateIds.delete(targetId);
     void this.framePages.get(targetId)?.dispose();
@@ -347,15 +635,20 @@ export class BrowserHost {
 
   async getPage(frameId?: string): Promise<BrowserPage> {
     await this.ensureStarted();
-    if (frameId === undefined) return this.requirePage();
-    const cached = this.framePages.get(frameId);
+    const normalized = normalizeMainFrameAlias(frameId);
+    if (normalized === undefined) return this.requirePage();
+    const cached = this.framePages.get(normalized);
     if (cached !== undefined) return cached;
-    const info = this.frames.get(frameId);
+    const info = this.frames.get(normalized);
     if (info === undefined) {
-      throw new BrowserAgentError('TARGET_NOT_FOUND', `未知 frameId：${frameId}`, {
-        recoverable: true,
-        details: { knownFrames: [...this.frames.keys()] },
-      });
+      throw new BrowserAgentError(
+        'TARGET_NOT_FOUND',
+        `未知 frameId：${normalized}（主页面请省略 frameId；OOPIF 子 frame 用 browser_frames 列出）`,
+        {
+          recoverable: true,
+          details: { knownFrames: [...this.frames.keys()] },
+        },
+      );
     }
     const page = new BrowserPage({
       client: this.requireClient(),
@@ -366,7 +659,7 @@ export class BrowserHost {
       urlPolicy: this.urlPolicy,
     });
     await page.initialize();
-    this.framePages.set(frameId, page);
+    this.framePages.set(normalized, page);
     return page;
   }
 
@@ -376,10 +669,53 @@ export class BrowserHost {
 
   async navigate(url: string): Promise<SnapshotOutput> {
     const page = await this.getPage();
-    const result = await page.navigate(url);
-    const probe = await page.probe();
-    const summary = await this.observe(probe, null, page);
-    return this.snapshotOutput(result.url, result.snapshot.text, summary, result.settle);
+    let target = page;
+    let recycled = false;
+    let result: NavigateResult;
+    try {
+      result = await page.navigate(url);
+    } catch (error) {
+      // 渲染进程无响应/上下文反复销毁时 Page.navigate 或探针会直接抛错 ——
+      //   和「提交了但零元素」是同一类坏标签，同样重建后重试一次。
+      if (!isRecyclableNavigationError(error)) throw error;
+      const fresh = await this.recycleMainPage();
+      if (fresh === null) throw error;
+      recycled = true;
+      target = fresh;
+      result = await fresh.navigate(url);
+    }
+
+    // 2026-11-18（bilibili 实测）：坏标签的典型症状是「导航已提交、readyState 永远
+    //   loading、文档零元素」。此时模型无法自行判断，只能原地 wait/snapshot/
+    //   screenshot 反复重试（实测 13 分钟、0 op 有效产出）。同一浏览器内新建标签
+    //   可立即恢复（失败实例里实测 1.1s 出 3682 个节点），所以直接重建标签重试一次。
+    if (!recycled && isWedgedNavigation(result)) {
+      const fresh = await this.recycleMainPage();
+      if (fresh !== null) {
+        recycled = true;
+        target = fresh;
+        result = await fresh.navigate(url);
+      }
+    }
+
+    const probe = await target.probe();
+    const summary = await this.observe(probe, null, target);
+    const out = this.snapshotOutput(result.url, result.snapshot.text, summary, result.settle);
+
+    if (probe.nodes.length === 0) {
+      // 2026-11-18（bilibili 实测）：页面已提交但无可解析元素 → 多半是反爬/未渲染。
+      //   明确诊断，避免模型反复「wait + snapshot + screenshot」空转（实测 245s）。
+      const note = describeStall(result, recycled);
+      return { ...out, text: `${out.text}\nNOTE: ${note}` };
+    }
+    if (!result.ready) {
+      // 文档仍在加载但已经有内容（慢站点）：提示一次，不阻断。
+      return {
+        ...out,
+        text: `${out.text}\nNOTE: 页面仍在加载（readyState=${result.diagnostics?.readyState ?? 'unknown'}），内容可能不完整；如需最新状态请再调用一次 browser_snapshot。`,
+      };
+    }
+    return out;
   }
 
   async snapshot(
@@ -401,16 +737,48 @@ export class BrowserHost {
       maxNameLength: this.config.perception.maxNameLength,
     });
     const summary = await this.observe(probe, null, page);
-    return this.snapshotOutput(probe.url, formatted.text, summary, null);
+    const out = this.snapshotOutput(probe.url, formatted.text, summary, null);
+    if (probe.nodes.length === 0) {
+      // 同一类坏标签：快照为空时给出可执行结论，别让模型继续「快照 → 等待 → 快照」空转。
+      const diag = await page.readDiagnostics().catch(() => null);
+      const state =
+        diag === null
+          ? '文档状态读取失败（渲染进程无响应）'
+          : `readyState=${diag.readyState}、元素数=${diag.elementCount}`;
+      return {
+        ...out,
+        text: `${out.text}\nNOTE: 当前页没有可解析元素（${state}）。如果是刚导航过来，直接重试一次 browser_navigate（会自动重建标签页）；仍为空则说明站点拦截，请换入口或告知用户。`,
+      };
+    }
+    return out;
   }
 
   async click(
     target: TargetSpec & { opId?: string | undefined; frameId?: string | undefined },
   ): Promise<ActionOutput> {
-    const page = await this.getPage(target.frameId);
-    const resolvedTarget = await this.resolveTarget(target);
-    const actionOpId = target.opId ?? this.findOpIdForTarget(resolvedTarget);
+    // 2026-11-18：模型常把可选字段传成空串（opId:""）—— 空串必须视为未提供，
+    //   否则 resolveTarget 会拿 "" 去记忆里查并招 TARGET_NOT_FOUND（实测 click 全失败）。
+    const spec = normalizeTargetFields(target);
+    const page = await this.getPage(spec.frameId);
+    const resolvedTarget = await this.resolveTarget(spec);
+    const actionOpId = spec.opId ?? this.findOpIdForTarget(resolvedTarget);
+    // 2026-11-18：点击可能开新标签页（target=_blank，B 站视频卡就是）——
+    //   先记下当前 page targets，点击后把新页接管为主 page。
+    const known = await this.pageTargetIdSet();
     const result = await page.click(resolvedTarget);
+    const adopted = await this.adoptNewPage(known);
+    if (adopted !== null) {
+      const probe = await adopted.probe();
+      const formatted = formatSnapshot(probe, {
+        maxNodes: this.config.perception.maxNodes,
+        maxNameLength: this.config.perception.maxNameLength,
+      });
+      const summary = await this.observe(probe, null, adopted);
+      return {
+        ...this.snapshotOutput(probe.url, formatted.text, summary, null),
+        diff: result.diff.text,
+      };
+    }
     const summary = await this.observe(result.probe, actionOpId, page);
     return {
       ...this.snapshotOutput(result.probe.url, result.diff.text, summary, result.settle),
@@ -427,9 +795,10 @@ export class BrowserHost {
       clear?: boolean | undefined;
     },
   ): Promise<ActionOutput> {
-    const page = await this.getPage(target.frameId);
-    const resolvedTarget = await this.resolveTarget(target);
-    const actionOpId = target.opId ?? this.findOpIdForTarget(resolvedTarget);
+    const spec = normalizeTargetFields(target);
+    const page = await this.getPage(spec.frameId);
+    const resolvedTarget = await this.resolveTarget(spec);
+    const actionOpId = spec.opId ?? this.findOpIdForTarget(resolvedTarget);
     const result = await page.type(resolvedTarget, target.text, {
       ...(target.submitKey === undefined ? {} : { submitKey: target.submitKey }),
       ...(target.clear === undefined ? {} : { clear: target.clear }),
@@ -450,8 +819,9 @@ export class BrowserHost {
     },
   ): Promise<ActionOutput> {
     this.uploadPolicy.assertAllowed(target.files);
-    const page = await this.getPage(target.frameId);
-    const resolvedTarget = await this.resolveTarget(target);
+    const spec = normalizeTargetFields(target);
+    const page = await this.getPage(spec.frameId);
+    const resolvedTarget = await this.resolveTarget(spec);
     const result = await page.uploadFiles(resolvedTarget, target.files);
     const summary = await this.observe(result.probe, null, page);
     return {
@@ -486,11 +856,28 @@ export class BrowserHost {
     timeoutMs?: number | undefined;
   }): Promise<SnapshotOutput> {
     const page = await this.getPage();
-    if (options.ms !== undefined && options.state === undefined) {
+    // 空串 state 视为未提供（模型常传 state:'' 又带 ms；旧逻辑会去等一个不存在的
+    //   空名状态直到超时）。
+    const state =
+      typeof options.state === 'string' && options.state.trim().length > 0
+        ? options.state.trim()
+        : undefined;
+    if (options.ms !== undefined && state === undefined) {
       await new Promise((resolve) => setTimeout(resolve, options.ms));
-    } else if (options.state !== undefined) {
+    } else if (state !== undefined) {
       const timeoutMs = options.timeoutMs ?? 5_000;
-      const state = options.state;
+      // 2026-11-18：未知 stateId 直接失败 —— 旧行为会空等到 timeout（实测一次白等 15s）。
+      //   记忆里没有该 id 时永远等不到，早失败并给出可执行的下一步。
+      const origin = this.currentOrigin();
+      if (origin !== null) {
+        const mem = await this.memoryFor(origin);
+        if (mem.memory.states[state] === undefined) {
+          throw new BrowserAgentError(
+            'PROGRAM_INVALID',
+            `未知状态：${state}（该 origin 已学 ${Object.keys(mem.memory.states).length} 个状态）。先用 browser_snapshot 查看当前 state，或改用 ms 延时`,
+          );
+        }
+      }
       const result = await page.waitForState((probe) => this.matchesState(probe, state), timeoutMs);
       if (!result.matched) {
         throw new BrowserAgentError('ACTION_TIMEOUT', `等待状态 ${state} 超时（${timeoutMs}ms）`, {
@@ -600,6 +987,7 @@ export class BrowserHost {
     device?: 'desktop' | 'tablet' | 'mobile' | undefined;
   }): Promise<{ text: string }> {
     if (options.action === 'stop') {
+      this.screencastDesired = false;
       const page = this.page;
       if (page !== null) await page.stopScreencast();
       return { text: 'preview stopped' };
@@ -611,13 +999,25 @@ export class BrowserHost {
       await page.applyViewport(size.width, size.height);
       presetLine = `device=${options.device} ${size.width}x${size.height}`;
     }
+    // 后台标签页不产帧（Page.startScreencast 只对前台可见页生效）——浏览器里可能
+    //   同时开着多个 tab（模型导航会留下数个），先把目标页激活，否则预览永久空白。
+    await this.requireClient()
+      .send('Target.activateTarget', { targetId: page.targetId })
+      .catch(() => undefined);
+    this.screencastDesired = true;
+    await this.attachScreencast(page);
+    return { text: `preview started (${presetLine})` };
+  }
+
+  /** ADR-0092：在指定页上挂接投屏（previewControl start 与页面重建共用）。 */
+  private async attachScreencast(page: BrowserPage): Promise<void> {
     await page.startScreencast(
       (frame) => {
         if (this.previewListener !== null) this.previewListener(frame);
       },
+      // 2026-11-18：保持逐帧（everyNthFrame=1）——降帧会让静态页首帧长期不到。
       { everyNthFrame: 1 },
     );
-    return { text: `preview started (${presetLine})` };
   }
 
   async learn(options: {
@@ -683,7 +1083,10 @@ export class BrowserHost {
     }
     const { memory, learner } = await this.memoryFor(origin);
     const parsed = parseProgram(raw, { memory, maxSteps: this.config.execution.maxProgramSteps });
+    // 2026-11-18：程序里的 invoke 也可能开新标签页（target=_blank）—— 执行后接管新页。
+    const known = await this.pageTargetIdSet();
     const report = await this.executeProgram(page, memory, learner, parsed.program);
+    await this.adoptNewPage(known);
     this.lastProbe = page.currentProbe;
     this.lastStateId = report.finalState?.stateId ?? this.lastStateId;
     return { report, text: formatRunReport(report, parsed.warnings) };
@@ -965,6 +1368,18 @@ export class BrowserHost {
     }
     for (const frame of this.frames.values()) {
       lines.push(`frame ${frame.targetId} ${frame.url}`);
+    }
+    // 2026-11-18：tabs=N —— 观测后台 tab 占用（singleTab 清理后的实际值）
+    if (this.client?.connected === true) {
+      try {
+        const targets = await this.client.send<{ targetInfos?: Array<{ type?: string }> }>(
+          'Target.getTargets',
+        );
+        const tabs = (targets.targetInfos ?? []).filter((t) => t.type === 'page').length;
+        lines.push(`tabs=${tabs}`);
+      } catch {
+        // 读取失败不阻断状态输出
+      }
     }
     return lines.join('\n');
   }

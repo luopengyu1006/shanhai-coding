@@ -14,7 +14,12 @@ import { ProgramCacheStore } from '../planning/cache.ts';
 import type { Program } from '../planning/program.ts';
 import { urlPatternOf } from '../util/hash.ts';
 import { createLogger } from '../util/logger.ts';
-import { BrowserHost } from './browser-host.ts';
+import {
+  BrowserHost,
+  isWedgedNavigation,
+  normalizeMainFrameAlias,
+  normalizeTargetFields,
+} from './browser-host.ts';
 
 const ORIGIN = 'https://app.example.com';
 
@@ -88,6 +93,118 @@ class FakePage {
     };
   }
 }
+
+describe('BrowserHost.navigate 坏标签自愈', () => {
+  let dir: string;
+  let host: BrowserHost;
+
+  /** 只实现 navigate/probe/fingerprint 的最小页面替身。 */
+  class NavPage extends FakePage {
+    readonly pages: Array<Record<string, unknown>>;
+
+    constructor(pages: Array<Record<string, unknown>>) {
+      super();
+      this.pages = pages;
+    }
+
+    async navigate(): Promise<Record<string, unknown>> {
+      const next = this.pages.shift();
+      if (next === undefined) throw new Error('no more navigate results');
+      this.current = (next['probe'] as ProbeResult | undefined) ?? this.current;
+      return next;
+    }
+  }
+
+  function navResult(nodes: ProbeNode[], ready: boolean, elementCount: number) {
+    const probe: ProbeResult = { ...probeA, nodes };
+    return {
+      url: probeA.url,
+      settle: null,
+      snapshot: {
+        text:
+          nodes.length > 0
+            ? nodes.map((n) => `${n.role} "${n.name}"`).join('\n')
+            : 'URL https://x/',
+        refs: new Map(),
+        outputNodes: [],
+      },
+      ready,
+      diagnostics: {
+        readyState: ready ? 'complete' : 'loading',
+        elementCount,
+        viewport: { width: 1280, height: 800 },
+        title: '',
+      },
+      probe,
+    };
+  }
+
+  beforeEach(async () => {
+    dir = await mkdtemp(join(tmpdir(), 'codel-nav-'));
+    const logger = createLogger({ level: 'error', sink: () => undefined });
+    const config = defaultConfig(dir);
+    config.memory.dir = join(dir, 'memory');
+    config.vault.dir = join(dir, 'vault');
+    host = new BrowserHost({
+      config,
+      logger,
+      memoryStore: new MemoryStore({ dir: config.memory.dir, keepVersions: 1, logger }),
+      programCache: new ProgramCacheStore({ dir: join(dir, 'memory', 'programs'), logger }),
+    });
+  });
+
+  afterEach(async () => {
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  it('文档零元素且未就绪 → 判定为坏标签', () => {
+    expect(isWedgedNavigation(navResult([], false, 0) as never)).toBe(true);
+  });
+
+  it('文档有元素但未就绪 → 只算慢站点，不能重建（会丢会话）', () => {
+    expect(isWedgedNavigation(navResult([button(1, 'Go')], false, 900) as never)).toBe(false);
+  });
+
+  it('坏标签时重建并重试一次，成功后返回新页面内容', async () => {
+    const wedged = new NavPage([
+      navResult([], false, 0),
+      navResult([button(7, 'Search')], true, 3680),
+    ]);
+    const fresh = new NavPage([navResult([button(8, 'Video')], true, 1200)]);
+    host.getPage = async () => wedged as unknown as BrowserPage;
+    (host as unknown as { recycleMainPage: () => Promise<BrowserPage> }).recycleMainPage =
+      async () => fresh as unknown as BrowserPage;
+
+    const out = await host.navigate('https://search.bilibili.com/all?keyword=x');
+    expect(out.text).toContain('Video');
+    expect(wedged.pages).toHaveLength(1); // 只走了第一次 navigate
+  });
+
+  it('重建后仍为空 → 明确告知模型停止重试', async () => {
+    const wedged = new NavPage([navResult([], false, 0)]);
+    const fresh = new NavPage([navResult([], false, 0)]);
+    host.getPage = async () => wedged as unknown as BrowserPage;
+    (host as unknown as { recycleMainPage: () => Promise<BrowserPage> }).recycleMainPage =
+      async () => fresh as unknown as BrowserPage;
+
+    const out = await host.navigate('https://blocked.example.com/');
+    expect(out.text).toContain('已自动重建标签页重试');
+    expect(out.text).toContain('请停止重试本 URL');
+  });
+
+  it('页面正常时不做任何重建', async () => {
+    const ok = new NavPage([navResult([button(1, 'Go')], true, 1400)]);
+    host.getPage = async () => ok as unknown as BrowserPage;
+    let recycled = false;
+    (host as unknown as { recycleMainPage: () => Promise<null> }).recycleMainPage = async () => {
+      recycled = true;
+      return null;
+    };
+
+    await host.navigate('https://www.example.com/');
+    expect(recycled).toBe(false);
+  });
+});
 
 describe('BrowserHost.task', () => {
   let dir: string;
@@ -199,5 +316,36 @@ describe('BrowserHost.task', () => {
     expect(result.text).toContain('cache=not-stored');
     expect(result.text).toContain('role+name');
     expect(await programCache.count(ORIGIN)).toBe(0);
+  });
+});
+
+describe('normalizeMainFrameAlias（主页面 frame 别名归一）', () => {
+  it("'main' / 'page' / 'top' / 空串 / 纯空白 → 主页面（undefined）", () => {
+    for (const alias of ['main', 'MAIN', 'page', 'Page', 'top', '', '   ']) {
+      expect(normalizeMainFrameAlias(alias)).toBeUndefined();
+    }
+    expect(normalizeMainFrameAlias(undefined)).toBeUndefined();
+  });
+
+  it('OOPIF targetId 原样返回', () => {
+    expect(normalizeMainFrameAlias('ABC123')).toBe('ABC123');
+    expect(normalizeMainFrameAlias('frame-7')).toBe('frame-7');
+  });
+});
+
+describe('normalizeTargetFields（目标字段空串归一，2026-11-18）', () => {
+  it('opId:"" / role:"" / name:"" / selector:"" → undefined，ref 保留', () => {
+    const out = normalizeTargetFields({
+      opId: '',
+      ref: 'e25',
+      role: '',
+      name: '  ',
+      selector: '',
+    });
+    expect(out.opId).toBeUndefined();
+    expect(out.ref).toBe('e25');
+    expect(out.role).toBeUndefined();
+    expect(out.name).toBeUndefined();
+    expect(out.selector).toBeUndefined();
   });
 });

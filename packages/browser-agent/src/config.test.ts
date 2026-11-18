@@ -67,7 +67,7 @@ describe('config', () => {
       'utf8',
     );
     const loaded = loadConfig({ homeDir: home, env: {}, filePath: path });
-    expect(loaded.config.browser.headless).toBe(false);
+    expect(loaded.config.browser.headless).toBe(true);
     expect(loaded.config.browser.mode).toBe('managed');
     expect(loaded.config.browser.viewport.width).toBe(1280);
     expect(loaded.config.perception.quietMs).toBe(120);
@@ -108,10 +108,23 @@ describe('config', () => {
     expect(loaded.config.browser.profileDir).toBe(join(home, 'custom-profile'));
   });
 
+  it('2026-11-18：默认单 tab + 不自动关闭（idleShutdownMs=0，env 可开启）', () => {
+    const base = loadConfig({ homeDir: home, env: {} });
+    expect(base.config.browser.singleTab).toBe(true);
+    expect(base.config.browser.idleShutdownMs).toBe(0);
+
+    const overridden = loadConfig({
+      homeDir: home,
+      env: { CODEL_BROWSER_SINGLE_TAB: '0', CODEL_BROWSER_IDLE_SHUTDOWN_MS: '120000' },
+    });
+    expect(overridden.config.browser.singleTab).toBe(false);
+    expect(overridden.config.browser.idleShutdownMs).toBe(120_000);
+  });
+
   it('defaultConfig is not shared across loads', () => {
     const a = defaultConfig(home);
     const b = defaultConfig(home);
-    a.browser.headless = true;
-    expect(b.browser.headless).toBe(false);
+    a.browser.headless = false;
+    expect(b.browser.headless).toBe(true);
   });
 });
