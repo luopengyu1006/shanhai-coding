@@ -95,7 +95,10 @@ export function useTerminalXterm(
         fontFamily: 'var(--zh-font-mono, monospace)',
         cursorBlink: true,
         convertEol: false,
-        scrollback: 2000,
+        // 5000 行（2026-11-19「历史消失」修复）：浮层/面板重连快照最多补 512KB
+        //   清洗历史（约数千行），2000 行 scrollback 会把它顶掉大半 —— 调大让
+        //   补全的历史真正可回看（面板/浮层两实例同受益）
+        scrollback: 5000,
         theme: { background: '#0b0c10' },
       });
       const fit = new FitAddonCtor();

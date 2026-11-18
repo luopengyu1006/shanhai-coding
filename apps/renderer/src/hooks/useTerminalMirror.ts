@@ -56,6 +56,13 @@ export interface TerminalMirrorController {
 /** 每终端清洗 ring buffer 上限（快照取尾部，超出滚动丢弃头部）。 */
 const SNAPSHOT_RING_CHARS = 24 * 1024;
 
+/**
+ * 重连快照补传上限：与服务端清洗 buffer（terminal-service MAX_BUFFER_CHARS=512KB）
+ * 对齐 —— 面板/浮层重挂载时重建**完整历史**（而非默认 8000 尾部，放大浮层
+ * 「历史消失」根因）。模型「看这一屏」仍走 8000 节流（快照缺省语义）。
+ */
+const SNAPSHOT_FETCH_MAX_CHARS = 512 * 1024;
+
 function rid(prefix: string): string {
   return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
 }
@@ -223,6 +230,8 @@ export function useTerminalMirror(activeSessionId: string | null): TerminalMirro
           action: 'snapshot',
           sessionId: activeSessionId,
           terminalId,
+          // 重连重建完整历史（服务端按此截尾部，行首对齐）
+          maxChars: SNAPSHOT_FETCH_MAX_CHARS,
         } satisfies TerminalControlParams,
         rid('terminal-snap'),
       )) as IpcResponseEnvelope<TerminalControlResult>;

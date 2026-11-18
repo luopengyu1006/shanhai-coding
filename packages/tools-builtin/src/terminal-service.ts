@@ -193,7 +193,13 @@ export class AnsiStreamFilter {
 
 // ── 会话状态 ───────────────────────────────────────────────────────────
 
-const MAX_BUFFER_CHARS = 64 * 1024;
+// 清洗 buffer 上限：滚动截断，超出丢弃头部。
+// 512KB（2026-11-19 放大浮层「历史消失」修复）：原 64KB 只够最近几万字符，
+//   长任务（dev server 日志 / build 输出）超 64KB 后早期过程即不可回看；
+//   放大浮层重连快照只拿到尾部 8000，用户看到的执行过程不完整。提到 512KB
+//   与渲染端 snapshot 补传（maxChars=512KB）+ xterm scrollback 5000 对齐，
+//   让「完整执行过程」在可接受内存下成立（每终端 ≤512KB，~3 终端 1.5MB）。
+const MAX_BUFFER_CHARS = 512 * 1024;
 
 interface TerminalState {
   terminalId: string;

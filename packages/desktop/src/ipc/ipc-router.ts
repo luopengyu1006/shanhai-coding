@@ -4787,7 +4787,9 @@ export class IpcRouter {
           const st = terminals.status(sessionId, terminalId);
           if (!st.ok)
             return { ok: false, error: makeError('E_NOT_FOUND', st.error.message, false) };
-          const snap = terminals.snapshot(sessionId, terminalId, 8000);
+          // maxChars 透传：缺省 8000（模型「看这一屏」节流）；面板/浮层重连补传大值
+          //   以重建完整历史（服务端 buffer 上限见 terminal-service MAX_BUFFER_CHARS）
+          const snap = terminals.snapshot(sessionId, terminalId, params.maxChars ?? 8000);
           if (!snap.ok)
             return { ok: false, error: makeError('E_INTERNAL', snap.error.message, false) };
           const out: TerminalControlResult = {

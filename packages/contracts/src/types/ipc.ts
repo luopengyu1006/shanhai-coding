@@ -1628,6 +1628,12 @@ export interface TerminalControlParams {
   data?: string;
   cols?: number;
   rows?: number;
+  /**
+   * action='snapshot'：最多返回多少字符（服务端按行首对齐截尾部）。
+   * 缺省 8000（模型「看这一屏」节流语义）；面板/浮层重挂载补全传大值
+   * （如 512KB，对应服务端 MAX_BUFFER_CHARS）以重建完整历史。
+   */
+  maxChars?: number;
 }
 
 /** 'shanhai.terminal.control' result */
