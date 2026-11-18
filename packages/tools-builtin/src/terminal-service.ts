@@ -38,7 +38,6 @@ import {
   type TerminalsServiceHandle,
   ToolExecutionError,
   ToolNotFoundError,
-  terminalSnapshotTail,
 } from '@shanhai/contracts';
 import { buildChildEnv } from '@shanhai/guard';
 import { type ResolvedShell, resolveShell } from './shell-tools.ts';
@@ -201,6 +200,65 @@ export class AnsiStreamFilter {
 //   让「完整执行过程」在可接受内存下成立（每终端 ≤512KB，~3 终端 1.5MB）。
 const MAX_BUFFER_CHARS = 512 * 1024;
 
+// 原始流历史 buffer（面板/浮层重连重建 xterm 用）：保留完整 ANSI 序列（颜色/光标/
+// 全屏重绘），否则快照只是清洗纯文本、TUI 排版全丢（放大浮层「历史格式乱」根因）。
+// 与清洗 buffer 同量级：每终端 1MB（512KB raw + 512KB clean），~3 终端 3MB 可接受。
+const MAX_RAW_CHARS = 512 * 1024;
+
+/** 判定 s 处（必为 ESC）起一个转义序列的终结位置（其后字节）；未终结返回 -1。 */
+function escapeSeqEnd(s: string, start: number): number {
+  const c1 = s.charCodeAt(start + 1);
+  if (c1 === 0x5b /* [ */) {
+    // CSI：找 [\x40-\x7e] 终结
+    let j = start + 2;
+    while (j < s.length && !(s.charCodeAt(j) >= 0x40 && s.charCodeAt(j) <= 0x7e)) j += 1;
+    return j < s.length ? j + 1 : -1;
+  }
+  if (c1 === 0x5d /* ] */) {
+    // OSC：BEL 或 ESC-\ 终结
+    let j = start + 2;
+    while (j < s.length) {
+      if (s.charCodeAt(j) === 0x07) return j + 1;
+      if (s.charCodeAt(j) === 0x1b && s.charCodeAt(j + 1) === 0x5c) return j + 2;
+      j += 1;
+    }
+    return -1;
+  }
+  if (c1 >= 0x40 && c1 <= 0x5f) return start + 2; // 两字节 ESC @ ~ _
+  return start + 1; // 单字节 ESC 序列
+}
+
+/** 丢弃 raw 开头**不完整**的转义序列（滚动截断残留），避免 xterm 吞后续；完整序列保留。 */
+function ensureSafeRawHead(s: string): string {
+  let i = 0;
+  while (i < s.length && s.charCodeAt(i) === 0x1b) {
+    const end = escapeSeqEnd(s, i);
+    if (end < 0) {
+      // 残缺序列：丢弃这一个 ESC 字节，往后可能仍是 ESC（多序列残缺）继续判定
+      i += 1;
+      continue;
+    }
+    // 第一个完整序列（如 \x1b[31m 颜色）：从它保留，不能剥掉（否则历史丢排版）
+    return s.slice(i);
+  }
+  return s.slice(i);
+}
+
+/**
+ * raw 历史的尾部快照：行首对齐 + 剥尾换行，但**保留 ANSI**。
+ *   terminalSnapshotTail 首行 stripAnsi —— 只适用于清洗文本（read 数据源）；
+ *   raw 是给面板/浮层重建 xterm 的，必须保留排版序列（否则放大浮层历史格式乱）。
+ */
+function rawSnapshotTail(raw: string, maxChars: number): string {
+  if (raw.length <= maxChars) return raw.replace(/[\r\n]+$/, '');
+  let start = raw.length - maxChars;
+  if (start > 0) {
+    const nl = raw.lastIndexOf('\n', start - 1);
+    start = nl + 1;
+  }
+  return raw.slice(start).replace(/[\r\n]+$/, '');
+}
+
 interface TerminalState {
   terminalId: string;
   command: string;
@@ -209,6 +267,8 @@ interface TerminalState {
   pty: PtyProcess | null;
   filter: AnsiStreamFilter;
   buffer: string;
+  /** 原始输出流历史（含 ANSI 排版序列），面板重连重建 xterm 用（快照数据源）。 */
+  raw: string;
   lastReadOffset: number;
   alive: boolean;
   exitCode: number | null;
@@ -399,6 +459,7 @@ export class TerminalService implements TerminalsServiceHandle {
       pty: null,
       filter: new AnsiStreamFilter(),
       buffer: '',
+      raw: '',
       lastReadOffset: 0,
       alive: true,
       exitCode: null,
@@ -666,9 +727,11 @@ export class TerminalService implements TerminalsServiceHandle {
       );
     }
     const limit = maxChars ?? 8000;
-    // 复用 contracts 的快照尾部算法（行首对齐 + 剥尾换行）：
-    //   与 renderer「让 Agent 看这一屏」的 ring buffer 快照同一份语义，不各自漂移。
-    return ok({ data: terminalSnapshotTail(st.buffer, limit) });
+    // 返回**原始 ANSI 历史**（含颜色/光标/全屏重绘）而非清洗纯文本 —— xterm 直接
+    //   重建后排版才正确（放大浮层「历史格式乱」根因：清洗文本把 TUI 的 \r 原地刷新 /
+    //   全屏重绘 / 光标定位全丢，只剩裸文本叠行）。行首对齐 + 剥尾换行复用 contracts
+    //   尾部算法；头部残缺转义序列（滚动截断残留）由 ensureSafeRawHead 剥掉，防 xterm 吞后续。
+    return ok({ data: ensureSafeRawHead(rawSnapshotTail(st.raw, limit)) });
   }
 
   onOutput(listener: (e: TerminalOutputEvent) => void): () => void {
@@ -718,6 +781,8 @@ export class TerminalService implements TerminalsServiceHandle {
   private handleOutput(sessionId: SessionId, st: TerminalState, chunk: string): void {
     const clean = st.filter.push(chunk);
     if (clean.length > 0) this.appendClean(st, clean);
+    // 原始流同时入 raw 历史（供面板重连重建；含 ANSI 排版）
+    this.appendRaw(st, chunk);
     this.emitOutput(sessionId, st, chunk);
   }
 
@@ -728,6 +793,14 @@ export class TerminalService implements TerminalsServiceHandle {
       st.buffer = st.buffer.slice(-MAX_BUFFER_CHARS);
       // 滚动截断时锚点同步下移，保证增量读不越过、不重复
       st.lastReadOffset = Math.max(0, st.lastReadOffset - dropped);
+    }
+  }
+
+  private appendRaw(st: TerminalState, chunk: string): void {
+    st.raw += chunk;
+    if (st.raw.length > MAX_RAW_CHARS) {
+      // 滚动截断：丢弃头部，切点可能在转义序列中间 —— snapshot 时 ensureSafeRawHead 兜底
+      st.raw = st.raw.slice(-MAX_RAW_CHARS);
     }
   }
 

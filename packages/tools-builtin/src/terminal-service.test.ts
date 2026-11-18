@@ -177,4 +177,26 @@ describe('TerminalService (subprocess backend)', () => {
     const st = svc.status(SID, tid);
     expect(st.ok).toBe(false);
   });
+
+  it('snapshot 保留原始 ANSI 序列（放大浮层历史排版修复）', async () => {
+    const svc = new TerminalService(null);
+    const r = svc.create({
+      sessionId: SID,
+      command:
+        'node -e "process.stdout.write(\'\\x1b[31mred\\x1b[0m\\nplain\\n\')"',
+    });
+    if (!r.ok) throw new Error('create failed');
+    const tid = r.value.terminalId;
+    await waitFor(() => {
+      const snap = svc.snapshot(SID, tid);
+      return snap.ok && snap.value.data.includes('plain');
+    });
+    // 清洗 buffer 会剥掉 ANSI；snapshot 现在返回 raw —— 颜色序列必须保留，
+    //   xterm 重建后排版才正确（否则历史只剩裸文本叠行）。
+    const snap = svc.snapshot(SID, tid);
+    expect(snap.ok && snap.value.data).toContain('\x1b[31m');
+    expect(snap.ok && snap.value.data).toContain('red');
+    expect(snap.ok && snap.value.data).toContain('\x1b[0m');
+    svc.releaseSession(SID);
+  });
 });
