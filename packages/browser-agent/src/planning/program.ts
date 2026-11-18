@@ -143,15 +143,19 @@ export function parseProgram(
 ): ProgramValidationResult {
   const parsed = programSchema.safeParse(raw);
   if (!parsed.success) {
-    throw new BrowserAgentError('PROGRAM_INVALID', '程序 IR 结构非法', {
-      details: {
-        issues: parsed.error.issues.map((issue) => ({
-          path: issue.path.join('.'),
-          message: issue.message,
-          code: issue.code,
-        })),
+    throw new BrowserAgentError(
+      'PROGRAM_INVALID',
+      '程序 IR 结构非法（op 只能是 ensureState|invoke|fill|select|press|scroll|wait|branch|assertState|assertNode|assertUrl；导航请用 browser_navigate，IR 无 navigate 步骤）',
+      {
+        details: {
+          issues: parsed.error.issues.map((issue) => ({
+            path: issue.path.join('.'),
+            message: issue.message,
+            code: issue.code,
+          })),
+        },
       },
-    });
+    );
   }
 
   const program = parsed.data;
@@ -197,7 +201,7 @@ function validateStep(
     if (!hasTarget) {
       throw new BrowserAgentError(
         'PROGRAM_INVALID',
-        `step ${index} ${step.op} 需要 opId / ref / role+name 中的一种目标`,
+        `step ${index} ${step.op} 需要 opId / ref / role+name 中的一种目标（首次访问：先 browser_navigate + browser_snapshot，用快照里的 role+name 定位）`,
       );
     }
     if (step.opId !== undefined && options.memory !== null) {
@@ -261,7 +265,7 @@ function validateStep(
     if (options.memory === null || options.memory.states[step.targetState] === undefined) {
       throw new BrowserAgentError(
         'PROGRAM_INVALID',
-        `step ${index} 引用了记忆里不存在的目标状态：${step.targetState}`,
+        `step ${index} 引用了记忆里不存在的目标状态：${step.targetState}（首次任务不要引用 stateId，改用 role+name 步骤；或先 browser_learn 建立状态记忆）`,
         { details: { targetState: step.targetState } },
       );
     }

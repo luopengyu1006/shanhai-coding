@@ -77,6 +77,32 @@ describe('MCP server', () => {
     }
   });
 
+  it('browser_status / browser_guide 返回文本（不因只返 text 而下发空 structuredContent）', async () => {
+    const host = fakeHost();
+    const { client, server } = await connect(host);
+    try {
+      const status = (await client.callTool({
+        name: 'browser_status',
+        arguments: {},
+      })) as {
+        content: Array<{ type: string; text?: string }>;
+        structuredContent?: unknown;
+      };
+      // 2026-11-18 实测：以前 structuredContent={} 优先 → 模型只看到 "{}"，弃用浏览器工具。
+      expect(status.content[0]?.text).toContain('mode=managed');
+      expect(status.structuredContent).toBeUndefined();
+
+      const guide = (await client.callTool({
+        name: 'browser_guide',
+        arguments: {},
+      })) as { content: Array<{ text?: string }> };
+      expect(guide.content[0]?.text).toContain('BROWSER WORKFLOW');
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
   it('returns isError with a stable code when the host throws', async () => {
     const host = fakeHost();
     host.navigate = async () => {
@@ -137,10 +163,10 @@ describe('MCP server', () => {
       })) as { content: Array<{ text?: string }> };
       expect(workflow.content[0]?.text).toContain('BROWSER WORKFLOW');
       expect(workflow.content[0]?.text).toContain('browser_task');
-      // 首跑路线修正：快照驱动直合成，不再引导预学习
-      expect(workflow.content[0]?.text).toContain('FIRST RUN');
-      expect(workflow.content[0]?.text).toContain('No pre-learning is required');
-      expect(workflow.content[0]?.text).toContain('NOT a prerequisite');
+      // 2026-11-18：首次交互优先直接操作（navigate→snapshot→click/type），IR 仅用于缓存回放
+      expect(workflow.content[0]?.text).toContain('Work DIRECTLY');
+      expect(workflow.content[0]?.text).toContain('browser_click');
+      expect(workflow.content[0]?.text).toContain('ONLY for flows you want cached');
 
       const schema = (await client.callTool({
         name: 'browser_guide',
@@ -215,7 +241,15 @@ describe('MCP server', () => {
       const call = () =>
         client.callTool({
           name: 'browser_task',
-          arguments: { task: 'login', program: {} },
+          arguments: {
+            task: 'login',
+            // 2026-11-17：program 改为结构化 schema（programParamSchema），需传完整形状
+            program: {
+              programId: 'p1',
+              origin: 'https://example.com',
+              steps: [{ op: 'invoke' }],
+            },
+          },
         }) as Promise<{
           isError?: boolean;
           content: Array<{ type: string; text?: string; data?: string }>;
@@ -232,6 +266,58 @@ describe('MCP server', () => {
       const second = await call();
       expect(second.content.some((item) => item.type === 'image')).toBe(true);
       expect(shots).toBe(2);
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
+  it('browser_plan 的 program 具结构化 schema：传非对象直接被拒（形状反馈给模型）', async () => {
+    const host = fakeHost();
+    const { client, server } = await connect(host);
+    try {
+      const result = (await client.callTool({
+        name: 'browser_plan',
+        arguments: { program: '' },
+      })) as { isError?: boolean; content: Array<{ text?: string }> };
+      expect(result.isError).toBe(true);
+      expect(result.content[0]?.text ?? '').toContain('expected object');
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
+  it('browser_plan 接受 {item:[...]} 包装与字符串数字（模型实况形状归一）', async () => {
+    const host = fakeHost();
+    const seen: unknown[] = [];
+    host.plan = (async (raw: unknown) => {
+      seen.push(raw);
+      return { program: raw as never, warnings: [], text: 'ok' };
+    }) as never;
+    const { client, server } = await connect(host);
+    try {
+      const result = (await client.callTool({
+        name: 'browser_plan',
+        arguments: {
+          program: {
+            programId: 'p1',
+            origin: 'https://www.bilibili.com',
+            steps: {
+              item: [
+                { op: 'wait', ms: '3000' },
+                { op: 'press', key: 'Enter' },
+              ],
+            },
+          },
+        },
+      })) as { isError?: boolean };
+      expect(result.isError).toBeUndefined();
+      expect(seen).toHaveLength(1);
+      const program = seen[0] as { steps: Array<{ op: string; ms?: number }> };
+      expect(Array.isArray(program.steps)).toBe(true);
+      expect(program.steps).toHaveLength(2);
+      expect(program.steps[0]?.ms).toBe(3000);
     } finally {
       await client.close();
       await server.close();

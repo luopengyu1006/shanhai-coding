@@ -57,21 +57,22 @@ function visionTaskKeyFromArgs(name: string, args: unknown): string {
 }
 
 const BROWSER_WORKFLOW_TEXT = `BROWSER WORKFLOW (follow in order)
-1. browser_status — confirm connection + learned origins.
-2. browser_navigate {url} — returns a compact snapshot: element role/name, [eN] refs, ACTIONABLE flags.
-3. FIRST RUN: synthesize the program directly from that snapshot using ref or role+name targets. No pre-learning is required — execution records states/transitions passively while it runs.
-4. browser_plan {program} — fix every warning first. Bare {role, name} steps are first-run friendly; opId/stateId anchors (browser_memory inspect) make later replays more stable; refs are session-scoped only.
-5. browser_task {task, taskKey?, program} — deterministic execution; success is cached so the same task replays next time with zero LLM (browser_run = execute once without cache).
-6. Testing assertions: assertState / assertNode / assertUrl verify outcomes of each step; soft:true records a failure into the report without aborting the run.
-7. On failure read {code, suggestion} — recoverable failures may carry a screenshot (screenshotPath + image) showing what the page actually looked like:
-   - NO_KNOWN_PATH → browser_learn {url} is a LOCAL gap-filler for the missing region only (bounded BFS, skips destructive ops). It is NOT a prerequisite — most first-run programs never need it;
-   - PROGRAM_STUCK → the same click changed nothing after bounded retries; snapshot the page and roll back to details.lastVerifiedStateId, then re-synthesize that step;
-   - ORIGIN_MISMATCH → navigate to the program origin before running;
-   - TRANSITION_MISMATCH / REPAIR_REQUIRED → browser_snapshot + browser_memory inspect, adjust the failing step, rerun.
-   Do not invent selectors; do not add while/for.
-Visual fallback: when the snapshot has no actionable nodes (canvas / WebGL / image captcha), call browser_screenshot to SEE the page instead of guessing selectors.
+1. browser_status — confirm connection.
+2. browser_navigate {url} — loads the page AND returns the full actionable snapshot: every element with role/name, [eN] ref, bbox and ACTIONABLE flags. Treat that list as your map of the page.
+3. Work DIRECTLY on that snapshot — this is the normal path, 3-5 calls, NO program needed:
+   - browser_click {ref:"e12"} or {role:"button", name:"登录"}
+   - browser_type {ref:"e25", text:"辉耀计划主播", submitKey:"Enter"}
+   - browser_press {key:"Enter"} / browser_scroll {deltaY:800}
+    Snapshot again after actions that navigate or re-render the page.
+   - If browser_type + Enter leaves the URL unchanged, the site needs a submit control: do NOT hunt for the icon/suggestion. Call browser_navigate straight to the site's own search URL (e.g. https://search.bilibili.com/all?keyword=KEYWORD). One call, deterministic.
+
+4. If the element you need is missing from the snapshot: browser_snapshot {full:true, maxNodes:200}; if the page has no semantic nodes (canvas / 验证码 / image only), browser_screenshot to SEE it instead of guessing.
+5. browser_plan / browser_task / browser_run — ONLY for flows you want cached for zero-LLM replay on repeat visits. Do NOT use them for first-time interaction. The IR has NO navigate step; navigation is always browser_navigate.
+6. On failure the result carries {code, message}; recoverable failures may include a screenshot. Read the error and adjust the arguments — never retry the identical call.
+7. Testing assertions (assertState / assertNode / assertUrl, soft:true) exist for repeatable cached flows only.
+Visual fallback: browser_screenshot when the snapshot has no actionable nodes.
 Uploads: only files under security.allowedUploadDirs may be attached via browser_upload.
-Secrets: register with browser_vault {action:"register", origin, name, envVar}; use secretRef "{{NAME}}" in fill; never put plaintext in the program.`;
+Secrets: register with browser_vault {action:"register", origin, name, envVar}; use secretRef "{{NAME}}" in program fill steps; never put plaintext in the program.`;
 
 const BROWSER_PROGRAM_SCHEMA_TEXT = `Program IR schema
 Program = { programId: string, origin: string, taskSignature?: string, steps: Step[] }
@@ -88,6 +89,8 @@ Step =
   | { op:"assertNode", ref?, role?, name?, nameIncludes?, exists?, checked?, hasValue?, visible?, minMatches?, maxMatches?, soft? }
   | { op:"assertUrl", includes?, equals?, soft? }
 Rules:
+- 本 IR 不含 navigate 步骤：换页请先单独调用 browser_navigate（一次），再基于当前页快照合成步骤；
+- invoke = 点击动作，参数只有 opId 或 ref/role+name，没有 action/url 字段；
 - action steps (invoke/fill/select) accept either opId OR explicit targets (ref / role+name) from the current snapshot; first-run programs normally use role+name directly;
 - opIds and stateIds must exist in browser_memory for the current origin when referenced;
 - ref targets are session-scoped: they will not replay in a later session — prefer role+name in programs meant to be cached;
@@ -95,14 +98,79 @@ Rules:
 - linear sequence + finite branch only (no while/for); max 40 steps by default;
 - origin must match the current page; taskSignature is a stable intent key for caching.`;
 
+/**
+ * Program IR 参数的「形状」schema（2026-11-17 实机排障）：原来是 z.unknown()，
+ * 模型看不到任何结构 —— 实测把 program 传成 ""、steps 传成字符串或 {item:...}。
+ * 这里只约束形状（programId/origin 字符串 + steps 是对象数组），语义校验仍由
+ * program.ts 完成（PROGRAM_INVALID 带 op 集合与「导航用 browser_navigate」指引）。
+ */
+const programParamSchema = z.object({
+  programId: z.string().min(1).describe('程序标识，如 p1'),
+  origin: z.string().min(1).describe('页面 origin，如 https://www.autodl.com'),
+  taskSignature: z.string().optional().describe('稳定任务键（可选，用于缓存）'),
+  steps: z
+    .array(z.record(z.string(), z.unknown()))
+    .min(1)
+    .describe(
+      '线性步骤数组；每步是对象且必有 op 字段，op ∈ ensureState|invoke|fill|select|press|scroll|wait|branch|assertState|assertNode|assertUrl（没有 navigate —— 换页用 browser_navigate）',
+    ),
+});
+
+/**
+ * 2026-11-18（bilibili 实测）：模型常把数组/对象包成 {item: ...}、把数字写成字符串。
+ *   SDK 的 zod 校验在 handler 之前就会拒绝这些形状 —— 在 schema 边界统一解包/强转，
+ *   否则模型只能看到「参数校验失败」并反复盲猜重试。
+ */
+function unwrapItemWrappers(raw: unknown): unknown {
+  let cur = raw;
+  for (let i = 0; i < 4; i += 1) {
+    if (cur !== null && typeof cur === 'object' && !Array.isArray(cur) && 'item' in cur) {
+      cur = (cur as { item: unknown }).item;
+    } else {
+      break;
+    }
+  }
+  return cur;
+}
+
+function normalizeStepList(raw: unknown): unknown {
+  const unwrapped = unwrapItemWrappers(raw);
+  if (unwrapped === undefined) return raw;
+  const list = Array.isArray(unwrapped) ? unwrapped : [unwrapped];
+  return list.map((step) => {
+    if (step === null || typeof step !== 'object' || Array.isArray(step)) return step;
+    const out = { ...(step as Record<string, unknown>) };
+    for (const key of ['ms', 'timeoutMs', 'deltaY', 'deltaX']) {
+      const value = out[key];
+      if (typeof value === 'string' && /^-?\d+(?:\.\d+)?$/u.test(value.trim())) {
+        out[key] = Number(value);
+      }
+    }
+    for (const key of ['clear', 'soft']) {
+      const value = out[key];
+      if (value === 'true') out[key] = true;
+      else if (value === 'false') out[key] = false;
+    }
+    return out;
+  });
+}
+
+/** Program 参数的形状归一（在 SDK 校验前执行）。 */
+function normalizeProgramArgs(raw: unknown): unknown {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return raw;
+  const program = { ...(raw as Record<string, unknown>) };
+  if ('steps' in program) program['steps'] = normalizeStepList(program['steps']);
+  return program;
+}
+
 export function createBrowserMcpServer(host: BrowserHost): McpServer {
   const server = new McpServer(
     { name: 'codel-browser-host', version: '0.1.0' },
     {
       instructions:
-        'CodeL Browser Host：raw CDP 浏览器操作。先 browser_status / browser_memory，必要时 browser_learn；' +
-        '任务执行优先走 browser_task（命中缓存时零 LLM 回放）；' +
-        '用 browser_guide 获取工作流与程序 IR schema；browser_plan 校验后 browser_task/browser_run 确定性执行。' +
+        'CodeL Browser Host：raw CDP 浏览器操作。先 browser_status，再 browser_navigate（返回页面全部可操作元素快照）；' +
+        '首次交互默认直接操作（navigate → snapshot → browser_click / browser_type / browser_press），不需要合成程序；' +
+        '需要缓存回放的重复任务才用 browser_task；用 browser_guide 获取工作流与 IR schema。' +
         '凭证只能通过 browser_vault 从环境变量注册。',
     },
   );
@@ -158,11 +226,16 @@ export function createBrowserMcpServer(host: BrowserHost): McpServer {
   register(server, host, {
     name: 'browser_task',
     description:
-      '任务级入口：按 (origin, taskKey/taskSignature) 查程序缓存。命中 → 直接确定性回放（零 LLM）；未命中且提供 program → 校验执行并缓存；未命中且无 program → 返回合成指引。',
+      '任务级入口：按 (origin, taskKey/taskSignature) 查程序缓存。命中 → 直接确定性回放（零 LLM）；未命中且提供 program → 校验执行并缓存；未命中且无 program → 返回合成指引。程序 IR 不含 navigate 步骤：任务起始页先用 browser_navigate 打开。仅用于需要缓存回放的重复任务；首次交互请直接用 browser_click / browser_type / browser_press。',
     schema: z.object({
       task: z.string().min(1).describe('自然语言任务描述，用于生成 taskSignature'),
       taskKey: z.string().optional().describe('显式稳定任务键；同一业务任务的多次执行建议显式提供'),
-      program: z.unknown().optional().describe('首次合成时提供 Program IR；缓存命中时可省略'),
+      program: z
+        .preprocess(
+          (raw) => (raw === '' || raw === null ? undefined : normalizeProgramArgs(raw)),
+          programParamSchema.optional(),
+        )
+        .describe('首次合成时提供 Program IR；缓存命中时可省略'),
       mode: z
         .enum(['auto', 'synthesize'])
         .optional()
@@ -230,7 +303,8 @@ export function createBrowserMcpServer(host: BrowserHost): McpServer {
 
   register(server, host, {
     name: 'browser_navigate',
-    description: '导航到 URL，返回页面紧凑语义快照。URL 会经过安全策略校验。',
+    description:
+      '唯一导航入口（Program IR 不含 navigate 步骤）：导航到 URL，返回页面紧凑语义快照。URL 会经过安全策略校验。',
     schema: z.object({ url: z.string().min(1) }),
     annotations: { openWorldHint: true },
     handler: (args) => host.navigate(args.url),
@@ -239,10 +313,13 @@ export function createBrowserMcpServer(host: BrowserHost): McpServer {
   register(server, host, {
     name: 'browser_snapshot',
     description:
-      '获取页面紧凑快照。包含元素 role/name、视口坐标、ACTIONABLE/NOT_ACTIONABLE 判定与 [eN] ref。',
+      '获取页面紧凑快照。包含元素 role/name、视口坐标、ACTIONABLE/NOT_ACTIONABLE 判定与 [eN] ref。主页面直接调用（省略 frameId，不要传 main 或空串）。',
     schema: z.object({
       full: z.boolean().optional().describe('true=完整快照；false=与上次快照的语义增量'),
-      frameId: z.string().optional().describe('OOPIF frame targetId；先调用 browser_frames'),
+      frameId: z
+        .string()
+        .optional()
+        .describe('仅 OOPIF 子 frame 需要（先调 browser_frames）；主页面省略本参数'),
       maxNodes: z.number().int().positive().optional(),
     }),
     annotations: { readOnlyHint: true },
@@ -252,13 +329,16 @@ export function createBrowserMcpServer(host: BrowserHost): McpServer {
   register(server, host, {
     name: 'browser_click',
     description:
-      '点击元素。优先用快照 ref；也可用 opId（状态机记忆锚点）或 role+name。动作后返回增量与状态。',
+      '点击元素。优先用快照 ref；ref 取不到时可用 selector（CSS）直接定位（适用于自定义组件/未进入快照的元素）；也可用 role+name。动作后返回增量与状态。',
     schema: z.object({
       ref: z.string().optional(),
       opId: z.string().optional(),
       role: z.string().optional(),
       name: z.string().optional(),
-      selector: z.string().optional().describe('role+name 多匹配时的消歧 CSS 片段'),
+      selector: z
+        .string()
+        .optional()
+        .describe('CSS 选择器。ref/role+name 都取不到时作为兜底定位器使用'),
       frameId: z.string().optional(),
     }),
     // ADR-0090：单次点击属网络动作；程序级审批放在 browser_run，避免每次点击都弹审批。
@@ -345,9 +425,9 @@ export function createBrowserMcpServer(host: BrowserHost): McpServer {
   register(server, host, {
     name: 'browser_plan',
     description:
-      '校验程序 IR（不执行）。程序只能引用记忆中的 opId/stateId，或显式 ref/role+name；不生成 while/for。',
+      '校验程序 IR（不执行）。仅用于需要缓存回放的重复流程 —— 首次交互直接基于快照 [eN] ref 用 browser_click / browser_type / browser_press，不必合成 IR。op 仅限 ensureState|invoke|fill|select|press|scroll|wait|branch|assertState|assertNode|assertUrl；IR 不含 navigate 步骤——跨页导航先用 browser_navigate，再用 browser_snapshot 观察当前页。完整结构见 browser_guide{topic:"program-schema"}。示例：{"programId":"p1","origin":"https://example.com","steps":[{"op":"invoke","role":"button","name":"登录"}]}',
     schema: z.object({
-      program: z.unknown(),
+      program: z.preprocess((raw) => normalizeProgramArgs(raw), programParamSchema),
       origin: z.string().optional(),
     }),
     annotations: { readOnlyHint: true },
@@ -363,8 +443,10 @@ export function createBrowserMcpServer(host: BrowserHost): McpServer {
   register(server, host, {
     name: 'browser_run',
     description:
-      '确定性执行程序 IR。执行期间不调用 LLM；失败返回结构化 code/suggestion，供上层修复或补图。',
-    schema: z.object({ program: z.unknown() }),
+      '确定性执行程序 IR。执行期间不调用 LLM；失败返回结构化 code/suggestion，供上层修复或补图。IR 不含 navigate 步骤：执行前先用 browser_navigate 到起始页。仅用于缓存回放流程；首次交互直接用 browser_click / browser_type / browser_press。',
+    schema: z.object({
+      program: z.preprocess((raw) => normalizeProgramArgs(raw), programParamSchema),
+    }),
     annotations: { openWorldHint: true, destructiveHint: true },
     handler: async (args) => {
       const result = await host.runProgram(args.program);
@@ -536,7 +618,10 @@ function toStructured(value: unknown): Record<string, unknown> | null {
   if (isToolOutput(value)) {
     const record = { ...(value as Record<string, unknown>) };
     delete record['text'];
-    return record;
+    // 2026-11-18：只返回 {text} 的工具（browser_status / browser_guide …）剥掉 text 后
+    //   只剩空对象 —— 若继续下发 structuredContent={}，客户端（parseMcpCallResult
+    //   structuredContent 优先）拿到的就是 "{}"，模型会误判工具无输出而弃用。
+    return Object.keys(record).length > 0 ? record : null;
   }
   return value as Record<string, unknown>;
 }

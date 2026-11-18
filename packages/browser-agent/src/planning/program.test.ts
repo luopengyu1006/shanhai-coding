@@ -66,6 +66,16 @@ describe('program IR', () => {
     ).toThrowError(expect.objectContaining({ code: 'PROGRAM_INVALID' }));
   });
 
+  it('结构非法时 message 指引导航走 browser_navigate（IR 无 navigate op）', () => {
+    const { memory } = memoryWithState();
+    expect(() =>
+      parseProgram(
+        { steps: [{ action: 'navigate', url: 'https://app.example.com/login' }] },
+        { memory, maxSteps: 40 },
+      ),
+    ).toThrowError(/browser_navigate/u);
+  });
+
   it('rejects free-form loops and oversized programs', () => {
     const { memory } = memoryWithState();
     expect(() =>
