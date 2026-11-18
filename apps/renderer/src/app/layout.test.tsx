@@ -9,6 +9,7 @@ import {
   InputBox,
   NON_WAIVABLE_PRESETS,
   PermissionDialog,
+  PerTurnCacheHits,
   SessionList,
   ToolCard,
   UncommittedSnapshotBanner,
@@ -300,6 +301,34 @@ describe('Renderer UI components', () => {
     expect(html).toContain('提示');
     expect(html).toContain('命中');
     expect(html).toContain('补全');
+  });
+
+  it('PerTurnCacheHits 只显示最近 2 条，标题标注累计次数（2026-11-18）', () => {
+    const requests = [1, 2, 3, 4].map((seq) => ({
+      seq,
+      at: new Date(Date.UTC(2026, 10, 18, 0, 0, seq)).toISOString(),
+      runId: null,
+      promptTokens: 100,
+      cachedTokens: 50,
+      cacheableTokens: 80,
+      coverageRatio: 0.5,
+      prevPromptTokens: 90,
+      isChainBreak: seq === 2,
+      isColdStart: seq === 1,
+    }));
+    const html = renderToStaticMarkup(<PerTurnCacheHits requests={requests} />);
+    // 最近 2 条 = #3 #4；更早的条目被裁掉
+    expect(html).toContain('#3');
+    expect(html).toContain('#4');
+    expect(html).not.toContain('#1');
+    expect(html).not.toContain('#2');
+    expect(html).toContain('共 4 次');
+    expect(html).toContain('data-testid="per-turn-cache-hits"');
+  });
+
+  it('PerTurnCacheHits 无数据 → 不渲染', () => {
+    expect(renderToStaticMarkup(<PerTurnCacheHits requests={[]} />)).toBe('');
+    expect(renderToStaticMarkup(<PerTurnCacheHits requests={undefined} />)).toBe('');
   });
 
   it('YoloBanner hidden when inactive', () => {

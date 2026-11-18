@@ -29,7 +29,7 @@ export { TodoStrip } from '../components/chat/TodoStrip.tsx';
 export type { ToolCardProps } from '../components/chat/ToolCard.tsx';
 export { ToolCard } from '../components/chat/ToolCard.tsx';
 export type { DashboardProps } from '../components/dashboard/Dashboard.tsx';
-export { Dashboard } from '../components/dashboard/Dashboard.tsx';
+export { Dashboard, PerTurnCacheHits } from '../components/dashboard/Dashboard.tsx';
 export type { PermissionDialogProps } from '../components/permission/PermissionDialog.tsx';
 export { PermissionDialog } from '../components/permission/PermissionDialog.tsx';
 export type { SessionListProps } from '../components/session/SessionList.tsx';

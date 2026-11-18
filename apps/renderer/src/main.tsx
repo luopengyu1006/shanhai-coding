@@ -20,6 +20,7 @@ import {
   Dashboard,
   InputBox,
   PermissionDialog,
+  PerTurnCacheHits,
   TodoStrip,
   UncommittedSnapshotBanner,
   YoloPanel,
@@ -1304,6 +1305,12 @@ function ZhRightSidebar(props: {
           <div className="zh-right-section-title">会话运行时 · Runtime</div>
           <Dashboard {...props.dashboard} />
         </section>
+        {/* Wave 3c / ADR-0092：浏览器预览投屏（只读镜像 + 设备预设 + 「让 Agent 看这一屏」）
+            2026-11-18：上移到逐轮命中之前 —— 预览是本栏最需实时关注的内容 */}
+        <BrowserPreviewPanel onAskAgent={props.onSend} />
+        {/* §Cache-diag：逐轮命中（最近 2 条；从 Dashboard 拆出以调整右栏顺序） */}
+        <PerTurnCacheHits requests={props.dashboard.sessionDashboard?.cacheHitRequests} />
+        {/* 回退点固定在最下面（2026-11-18）：低频但重要，避免挤占常用区域 */}
         {props.hasSession ? (
           <CheckpointPanel
             checkpoints={props.checkpoints}
@@ -1314,8 +1321,6 @@ function ZhRightSidebar(props: {
             onRollback={props.onRollbackCheckpoint}
           />
         ) : null}
-        {/* Wave 3c / ADR-0092：浏览器预览投屏（只读镜像 + 设备预设 + 「让 Agent 看这一屏」） */}
-        <BrowserPreviewPanel onAskAgent={props.onSend} />
       </div>
     </aside>
   );

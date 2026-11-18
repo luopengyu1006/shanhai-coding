@@ -110,9 +110,7 @@ export function Dashboard(props: DashboardProps): ReactNode {
   const cacheHitRatio =
     sd?.cacheHitRatio ??
     (typeof props.cachedRatio === 'number' && props.cachedRatio > 0 ? props.cachedRatio : null);
-  // §Cache-diag / P1：逐次明细（最多展示最近 8 次）
-  const cacheHitRequests = sd?.cacheHitRequests ?? [];
-  const shownRequests = cacheHitRequests.slice(-8);
+  // §Cache-diag / P1：逐次明细（2026-11-18 拆到 PerTurnCacheHits，右栏顺序：预览 → 逐轮 → 回退点）
   const contextUsedTokens = sd?.contextUsedTokens ?? promptTokens;
   const contextWindowTokens = sd?.contextWindowTokens ?? 120_000;
   const ratio =
@@ -191,39 +189,6 @@ export function Dashboard(props: DashboardProps): ReactNode {
         </div>
       </div>
 
-      {/* ── §Cache-diag / P1：逐轮命中率（定位断链发生在第几次请求） ── */}
-      {shownRequests.length > 0 ? (
-        <div className="dashboard-block">
-          <div className="dashboard-block-head">
-            <span className="dashboard-block-title">逐轮命中</span>
-            <span className="dashboard-block-meta dashboard-block-meta-sub">
-              共 {cacheHitRequests.length} 次
-            </span>
-          </div>
-          <ul className="dashboard-stat-list">
-            {shownRequests.map((p) => (
-              <li className="dashboard-stat-row" key={String(p.seq)}>
-                <span>
-                  #{p.seq}
-                  {p.isColdStart ? ' · 冷启动' : ''}
-                </span>
-                <span
-                  className="dashboard-stat-val"
-                  title={`prompt=${p.promptTokens} cached=${p.cachedTokens} cacheable=${p.cacheableTokens} prev=${p.prevPromptTokens ?? '—'}`}
-                >
-                  覆盖 {p.coverageRatio === null ? '—' : (p.coverageRatio * 100).toFixed(1)}%{' · '}
-                  {p.isChainBreak
-                    ? '⚠ 断链'
-                    : p.prevPromptTokens !== null && p.prevPromptTokens > 0
-                      ? `复用上轮 ${((p.cachedTokens / p.prevPromptTokens) * 100).toFixed(1)}%`
-                      : '—'}
-                </span>
-              </li>
-            ))}
-          </ul>
-        </div>
-      ) : null}
-
       {/* ── 费用（token 累计，单位格式化） ─────────── */}
       <div className="dashboard-block">
         <div className="dashboard-block-head">
@@ -258,3 +223,47 @@ export function Dashboard(props: DashboardProps): ReactNode {
 export const DEFAULT_DASHBOARD_PROPS: DashboardProps = {
   sessionDashboard: EMPTY_SESSION_DASHBOARD,
 };
+
+/**
+ * §Cache-diag / P1：逐轮命中率（2026-11-18 从 Dashboard 拆出）——
+ *   右栏顺序：浏览器预览 → 逐轮命中 → 回退点；只显示最近 2 条
+ *   （标题右侧保留累计次数，定位断链时仍能看到总轮数）。
+ */
+export function PerTurnCacheHits(props: {
+  requests: NonNullable<DashboardProps['sessionDashboard']>['cacheHitRequests'];
+}): ReactNode {
+  const requests = props.requests ?? [];
+  if (requests.length === 0) return null;
+  const shown = requests.slice(-2);
+  return (
+    <section className="zh-right-section" data-testid="per-turn-cache-hits">
+      <div className="zh-right-section-title">
+        <span>逐轮命中</span>
+        <span className="dashboard-block-meta dashboard-block-meta-sub">
+          共 {requests.length} 次
+        </span>
+      </div>
+      <ul className="dashboard-stat-list">
+        {shown.map((p) => (
+          <li className="dashboard-stat-row" key={String(p.seq)}>
+            <span>
+              #{p.seq}
+              {p.isColdStart ? ' · 冷启动' : ''}
+            </span>
+            <span
+              className="dashboard-stat-val"
+              title={`prompt=${p.promptTokens} cached=${p.cachedTokens} cacheable=${p.cacheableTokens} prev=${p.prevPromptTokens ?? '—'}`}
+            >
+              覆盖 {p.coverageRatio === null ? '—' : (p.coverageRatio * 100).toFixed(1)}%{' · '}
+              {p.isChainBreak
+                ? '⚠ 断链'
+                : p.prevPromptTokens !== null && p.prevPromptTokens > 0
+                  ? `复用上轮 ${((p.cachedTokens / p.prevPromptTokens) * 100).toFixed(1)}%`
+                  : '—'}
+            </span>
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+}
