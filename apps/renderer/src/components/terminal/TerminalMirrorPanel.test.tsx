@@ -9,7 +9,7 @@ import type { TerminalSessionInfo } from '@shanhai/contracts';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import type { TerminalMirrorController } from '../../hooks/useTerminalMirror.ts';
-import { TerminalMirrorView } from './TerminalMirrorPanel.tsx';
+import { TerminalMirrorOverlay, TerminalMirrorView } from './TerminalMirrorPanel.tsx';
 
 function info(overrides: Partial<TerminalSessionInfo> = {}): TerminalSessionInfo {
   return {
@@ -136,5 +136,83 @@ describe('TerminalMirrorView (ADR-0094)', () => {
     );
     expect(html).toContain('data-testid="terminal-mirror-error"');
     expect(html).toContain('终端控制失败');
+  });
+});
+
+describe('TerminalMirrorView 放大入口（2026-11-19）', () => {
+  it('有存活终端 → 放大按钮可见；闭合态不渲染浮层', () => {
+    const t = info();
+    const html = renderToStaticMarkup(
+      <TerminalMirrorView
+        controller={controller({
+          terminals: [t],
+          activeTerminalId: t.terminalId,
+          activeTerminal: t,
+        })}
+        onAskAgent={onAskAgent}
+      />,
+    );
+    expect(html).toContain('data-testid="terminal-mirror-expand"');
+    expect(html).not.toContain('data-testid="terminal-mirror-overlay"');
+  });
+
+  it('已退出终端 → 无放大按钮', () => {
+    const t = info({ alive: false });
+    const html = renderToStaticMarkup(
+      <TerminalMirrorView
+        controller={controller({
+          terminals: [t],
+          activeTerminalId: t.terminalId,
+          activeTerminal: t,
+        })}
+        onAskAgent={onAskAgent}
+      />,
+    );
+    expect(html).not.toContain('data-testid="terminal-mirror-expand"');
+  });
+});
+
+describe('TerminalMirrorOverlay（放大浮层 / 2026-11-19）', () => {
+  it('SSR fallback 直挂 → 终端宿主 + 头部状态/关闭 + 接管 + 让 Agent 看这一屏 + 背景点击层', () => {
+    const t = info();
+    const html = renderToStaticMarkup(
+      <TerminalMirrorOverlay
+        controller={controller({
+          terminals: [t],
+          activeTerminalId: t.terminalId,
+          activeTerminal: t,
+        })}
+        onAskAgent={onAskAgent}
+        onClose={() => undefined}
+      />,
+    );
+    expect(html).toContain('data-testid="terminal-mirror-overlay"');
+    expect(html).toContain('role="dialog"');
+    expect(html).toContain('data-testid="terminal-mirror-overlay-host"');
+    expect(html).toContain('data-testid="terminal-mirror-overlay-backdrop"');
+    expect(html).toContain('data-testid="terminal-mirror-overlay-close"');
+    expect(html).toContain('data-testid="terminal-mirror-overlay-toggle"');
+    expect(html).toContain('>接管</button>');
+    expect(html).toContain('data-testid="terminal-mirror-overlay-ask"');
+    expect(html).toContain('终端镜像 · 放大');
+    expect(html).toContain('输出继续实时更新');
+  });
+
+  it('已接管 → 按钮变「交还」+ 尺寸角标带「已接管」', () => {
+    const t = info({ owner: 'user' });
+    const html = renderToStaticMarkup(
+      <TerminalMirrorOverlay
+        controller={controller({
+          terminals: [t],
+          activeTerminalId: t.terminalId,
+          activeTerminal: t,
+          attached: true,
+        })}
+        onAskAgent={onAskAgent}
+        onClose={() => undefined}
+      />,
+    );
+    expect(html).toContain('>交还</button>');
+    expect(html).toContain('已接管');
   });
 });
