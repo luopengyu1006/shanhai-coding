@@ -61,6 +61,40 @@ interface CdpMessage {
 const WS_OPEN = 1;
 
 /**
+ * 全局 WebSocket 缺失时的 ws 包兜底（ADR-0090 架构必需）：
+ *   browser-host 以 `process.execPath + ELECTRON_RUN_AS_NODE=1` 运行（不依赖用户
+ *   机器的全局 Node）——Electron 33 内嵌 Node 20.18，无全局 WebSocket（Node 22+ 才有）
+ *   → 桌面 / 打包态 CDP 连接一律走此兜底（2026-11-17 真实会话实测：预览面板
+ *   browser_preview 报 CDP_CONNECT_FAILED 才暴露）。ws 为纯 JS、无构建脚本，
+ *   事件形状与既有 helpers 兼容（message.data Buffer / close.code+reason / error.message）。
+ */
+let wsFallback: WebSocketCtor | null | undefined;
+
+async function resolveWebSocketCtor(): Promise<WebSocketCtor> {
+  const globalCtor = (globalThis as { WebSocket?: WebSocketCtor }).WebSocket;
+  if (globalCtor !== undefined) return globalCtor;
+  if (wsFallback === undefined) {
+    try {
+      // ESM（dist 编译产物）与 CJS 互操作都要兼容：ws 是 CJS，ESM 导入挂 default
+      const mod = (await import('ws')) as unknown as {
+        default?: WebSocketCtor;
+        WebSocket?: WebSocketCtor;
+      };
+      wsFallback = mod.default ?? mod.WebSocket ?? null;
+    } catch {
+      wsFallback = null;
+    }
+  }
+  if (wsFallback === null) {
+    throw new BrowserAgentError(
+      'CDP_CONNECT_FAILED',
+      '当前运行时无全局 WebSocket（Node < 22，如 Electron-as-node）且 ws 兜底包不可用，CDP 无法连接',
+    );
+  }
+  return wsFallback;
+}
+
+/**
  * raw CDP over WebSocket。
  *
  * 设计要点（对应方案 C-01/C-02/§5.2）：
@@ -97,13 +131,7 @@ export class CdpClient {
       throw new BrowserAgentError('CDP_CONNECT_FAILED', 'CDP client already connected');
     }
     this.socket = null;
-    const Ctor = (globalThis as { WebSocket?: WebSocketCtor }).WebSocket;
-    if (Ctor === undefined) {
-      throw new BrowserAgentError(
-        'CDP_CONNECT_FAILED',
-        '当前 Node 运行时不提供全局 WebSocket（需要 Node >= 22）',
-      );
-    }
+    const Ctor = await resolveWebSocketCtor();
 
     const socket = new Ctor(wsUrl);
     this.socket = socket;

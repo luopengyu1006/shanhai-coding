@@ -205,8 +205,8 @@ describe('ADR-0092 screencast / download events', () => {
     expect(frames.map((f) => f.data)).toEqual(['AAA=']);
   });
 
-  it('重复 start 幂等：旧流退订，同一帧只投递一次', async () => {
-    const { page, emit } = fakeEmittingPage();
+  it('重复 start 幂等：旧流退订，同一帧只投递一次；同尺寸不重发 CDP start', async () => {
+    const { page, emit, calls } = fakeEmittingPage();
     const frames: Array<{ data: string }> = [];
     await page.startScreencast((frame) => {
       frames.push(frame);
@@ -216,6 +216,42 @@ describe('ADR-0092 screencast / download events', () => {
     });
     emit('Page.screencastFrame', { sessionId: 1, data: 'AAA=' });
     expect(frames).toHaveLength(1);
+    // 幂等：第二次同尺寸 start 不应再发 CDP Page.startScreencast（否则 Chrome -32000 already active）
+    expect(calls.filter((c) => c.method === 'Page.startScreencast')).toHaveLength(1);
+  });
+
+  it('视口变化后重复 start → 先 stop 再 start（应用新 maxWidth/maxHeight）', async () => {
+    const { page, calls } = fakeEmittingPage();
+    await page.startScreencast(() => undefined);
+    await page.applyViewport(390, 844);
+    await page.startScreencast(() => undefined);
+    const starts = calls.filter((c) => c.method === 'Page.startScreencast');
+    expect(starts).toHaveLength(2);
+    expect(starts[1]?.params['maxWidth']).toBe(390);
+    expect(starts[1]?.params['maxHeight']).toBe(844);
+    expect(calls.filter((c) => c.method === 'Page.stopScreencast')).toHaveLength(1);
+  });
+
+  it('start 时 CDP 报 already active（竞态）→ 视为成功不抛', async () => {
+    const client = {
+      send: async (method: string) => {
+        if (method === 'Page.startScreencast') {
+          throw new Error('Page.startScreencast failed (-32000): Screencast is already active');
+        }
+        return { result: { value: true } };
+      },
+      onMethod: () => () => undefined,
+    };
+    const config = defaultConfig();
+    const page = new BrowserPage({
+      client: client as never,
+      sessionId: 'sess',
+      targetId: 't',
+      config,
+      logger: createLogger({ level: 'error', sink: () => undefined }),
+      urlPolicy: new UrlPolicy(config.security),
+    });
+    await expect(page.startScreencast(() => undefined)).resolves.toBeUndefined();
   });
 
   it('下载事件：begin + 终态（completed/canceled/interrupted）上报，inProgress 不上报', async () => {

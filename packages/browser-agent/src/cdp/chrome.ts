@@ -93,6 +93,57 @@ export function findChromeExecutable(configuredPath: string | null): string {
 }
 
 export async function launchChrome(options: LaunchChromeOptions): Promise<ChromeEndpoint> {
+  try {
+    return await launchChromeOnce(options);
+  } catch (error) {
+    // 2026-11-18（实测 code=21）：上次异常退出的 Chrome 仍占着 profile 锁
+    //   （RESULT_CODE_PROFILE_IN_USE），新实例直接退出。此时 DevToolsActivePort 已被
+    //   launchChromeOnce 清理，attach 也无从下手 —— 清理本 profile 的残留 Chrome 后重试一次。
+    if (!isProfileInUseError(error)) throw error;
+    options.logger.warn('chrome profile in use; terminating leftover chrome and retrying');
+    await killChromeByProfileDir(options.userDataDir);
+    await sleep(300);
+    return await launchChromeOnce(options);
+  }
+}
+
+function isProfileInUseError(error: unknown): boolean {
+  return (
+    error instanceof BrowserAgentError &&
+    error.code === 'BROWSER_NOT_FOUND' &&
+    /exited \(code=21\b/u.test(error.message)
+  );
+}
+
+/**
+ * 终止使用指定 profile 的残留 Chrome（仅限本应用的专用 profile，不会碰用户日常浏览器）。
+ *   Windows: PowerShell + Get-CimInstance 按命令行匹配；POSIX: pkill -f。失败静默。
+ */
+async function killChromeByProfileDir(userDataDir: string): Promise<void> {
+  await new Promise<void>((resolve) => {
+    try {
+      if (process.platform === 'win32') {
+        const pattern = userDataDir.replace(/'/gu, "''");
+        const script =
+          `$p = Get-CimInstance Win32_Process -Filter "Name = 'chrome.exe'" | ` +
+          `Where-Object { $_.CommandLine -like '*${pattern}*' }; ` +
+          `if ($p) { $p | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue } }`;
+        execFile(
+          'powershell.exe',
+          ['-NoProfile', '-NonInteractive', '-Command', script],
+          { windowsHide: true },
+          () => resolve(),
+        );
+        return;
+      }
+      execFile('pkill', ['-f', `--user-data-dir=${userDataDir}`], () => resolve());
+    } catch {
+      resolve();
+    }
+  });
+}
+
+async function launchChromeOnce(options: LaunchChromeOptions): Promise<ChromeEndpoint> {
   const { logger } = options;
   await mkdir(options.userDataDir, { recursive: true });
   const activePortFile = join(options.userDataDir, 'DevToolsActivePort');
@@ -142,9 +193,12 @@ export async function launchChrome(options: LaunchChromeOptions): Promise<Chrome
   let devtoolsPort: number | null = null;
   while (Date.now() < deadline) {
     if (exitReason !== null) {
+      const hint = /code=21\b/u.test(exitReason)
+        ? '（profile 被其他 Chrome 实例占用：可能是上次异常退出残留的浏览器进程）'
+        : '';
       throw new BrowserAgentError(
         'BROWSER_NOT_FOUND',
-        `Chrome 启动失败：${exitReason}${stderr.length > 0 ? `\n${stderr}` : ''}`,
+        `Chrome 启动失败：${exitReason}${hint}${stderr.length > 0 ? `\n${stderr}` : ''}`,
       );
     }
     if (existsSync(activePortFile)) {

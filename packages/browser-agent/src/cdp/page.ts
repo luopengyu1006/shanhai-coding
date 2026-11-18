@@ -75,6 +75,27 @@ export interface ScreencastFrame {
   timestamp: number;
 }
 
+/** 目标解析类错误（可以尝试 selector 兜底）：ref 失效 / role+name 没匹配。 */
+function isTargetResolveError(error: unknown): boolean {
+  return isBrowserAgentError(error) && error.code === 'TARGET_NOT_FOUND';
+}
+
+/**
+ * 2026-11-18（bilibili 实测）：导航提交后等 readyState 的上限。
+ *   坏标签会出现「URL 已提交、readyState 永远 loading、文档零元素」的状态，
+ *   此时等满 navigationTimeoutMs（30s）只是白白拖死一次工具调用；
+ *   真正判定卡死看的是探针节点数，不是这里等多久。
+ */
+const READY_WAIT_CEILING_MS = 12_000;
+
+/** 页面文档级诊断（导航卡死时用来区分「还在加载」和「已渲染但无元素」）。 */
+export interface PageDiagnostics {
+  readyState: string;
+  elementCount: number;
+  viewport: { width: number; height: number };
+  title: string;
+}
+
 /** ADR-0092：下载事件（Page.downloadWillBegin / downloadProgress 归并）。 */
 export interface DownloadEventPayload {
   state: 'begin' | 'completed' | 'canceled' | 'interrupted';
@@ -117,9 +138,21 @@ export class BrowserPage {
   private initialized = false;
   private blockedUrl: string | null = null;
   private lastDialog: string | null = null;
+  /**
+   * 主 frame 导航计数。2026-11-18（bilibili 实测）：点击/回车触发的跳转会让
+   *   settle 落在「旧文档已销毁、新文档还没解析」的窗口里，probe 返回 0 节点，
+   *   模型看到的结果只有「△ -1 removed」→ 误判点击失败 → 反复重试。
+   *   用计数判断「这一动作引发了导航」，然后等新文档就绪再探针。
+   */
+  private navigationSeq = 0;
   private readonly unsubscribers: Array<() => void> = [];
   // ADR-0092：投屏订阅退订函数（start/stopScreencast 管理）；下载事件监听器。
   private screencastUnsub: (() => void) | null = null;
+  // ADR-0092：CDP 侧投屏是否在跑 + 上次 start 的钳制尺寸（幂等 start 的依据：
+  //   同尺寸只换监听器；尺寸变了才 stop+start —— 重复 startScreencast 会被
+  //   Chrome 以 -32000 "Screencast is already active" 拒绝）。
+  private screencastActive = false;
+  private screencastSize: { width: number; height: number } | null = null;
   private downloadListener: ((ev: DownloadEventPayload) => void) | null = null;
   // ADR-0092：当前视口（设备预设切换后更新；截图钳制读这里而不是 config 快照）。
   private currentViewport: { width: number; height: number };
@@ -235,6 +268,8 @@ export class BrowserPage {
         ) {
           return;
         }
+        // 主 frame 提交了真实文档 → 记一次导航，供动作后的「等新文档就绪」判断。
+        if (frame.parentId === undefined) this.navigationSeq += 1;
         const check = this.urlPolicy.check(frame.url);
         if (!check.allowed) {
           const isMainFrame = frame.parentId === undefined;
@@ -311,6 +346,9 @@ export class BrowserPage {
     url: string;
     settle: SettleResult | null;
     snapshot: FormattedSnapshot;
+    /** readyState 在期限内进入 interactive/complete。false ≠ 失败，见 diagnostics。 */
+    ready: boolean;
+    diagnostics: PageDiagnostics | null;
   }> {
     const url = this.urlPolicy.assertNavigable(rawUrl);
     this.blockedUrl = null;
@@ -326,7 +364,18 @@ export class BrowserPage {
       });
     }
 
-    const ready = await this.waitForReady(timeoutMs);
+    const ceiling = Math.min(timeoutMs, READY_WAIT_CEILING_MS);
+    let ready = await this.waitForReady(ceiling);
+    let diagnostics: PageDiagnostics | null = null;
+    if (!ready) {
+      diagnostics = await this.readDiagnostics();
+      const hasContent = (diagnostics?.elementCount ?? 0) > 0;
+      // 有内容说明只是慢站点（大页面/慢子资源），保持原来的长等待；
+      // 零元素才是「提交了但没下来 / 标签已坏」，提前收工交给上层重建。
+      if (hasContent && ceiling < timeoutMs) {
+        ready = await this.waitForReady(timeoutMs - ceiling);
+      }
+    }
     await this.ensureRuntime();
     const settle = ready ? await this.settle() : null;
     const probe = await this.probe();
@@ -338,7 +387,52 @@ export class BrowserPage {
     if (this.blockedUrl !== null) {
       throw new BrowserAgentError('URL_BLOCKED', `导航被安全策略阻断：${this.blockedUrl}`);
     }
-    return { url: probe.url, settle, snapshot };
+    return { url: probe.url, settle, snapshot, ready, diagnostics };
+  }
+
+  /**
+   * 卡死诊断：文档是否真的还在解析（elementCount=0 → 响应体没下来/标签已坏）。
+   * 只读，不抛错；读不到就返回 null。
+   */
+  async readDiagnostics(): Promise<PageDiagnostics | null> {
+    try {
+      const value = await this.evaluate<PageDiagnostics>(
+        `({
+          readyState: document.readyState,
+          elementCount: document.querySelectorAll('*').length,
+          viewport: { width: window.innerWidth || 0, height: window.innerHeight || 0 },
+          title: document.title || '',
+        })`,
+        { timeoutMs: 5_000 },
+      );
+      return value ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** 中止当前导航（卡死时先断开在途请求，再决定是否重建标签）。 */
+  async stopLoading(): Promise<void> {
+    await this.send('Page.stopLoading').catch(() => undefined);
+  }
+
+  /**
+   * 动作若引发了主 frame 导航，等新文档就绪再继续 —— 否则 probe 会落进
+   *   「旧文档已销毁 / 新文档未解析」的窗口，返回 0 节点，让模型误判失败。
+   */
+  private async settleAfterAction(navBefore: number): Promise<void> {
+    if (this.navigationSeq === navBefore) return;
+    const ceiling = Math.min(this.config.execution.navigationTimeoutMs, READY_WAIT_CEILING_MS);
+    const ready = await this.waitForReady(ceiling);
+    if (!ready) {
+      const diag = await this.readDiagnostics();
+      // 有内容就继续（慢站点）；零元素说明还在下载，交给上层诊断。
+      this.logger.warn('action navigation not ready', {
+        readyState: diag?.readyState ?? 'unknown',
+        elements: diag?.elementCount ?? -1,
+      });
+    }
+    await this.ensureRuntime().catch(() => undefined);
   }
 
   async probe(): Promise<ProbeResult> {
@@ -445,6 +539,17 @@ export class BrowserPage {
       return node;
     }
     if (matches.length === 0) {
+      // 2026-11-18（bilibili 实测）：标题类节点（heading/region）不是 interactive，
+      //   旧实现直接报「未找到」——模型无法得知「其实存在，只是该点旁边的链接」。
+      //   这里放宽到任意 kind：命中后由 click() 抛出带 clickableVia 的 NOT_ACTIONABLE。
+      const nonInteractive = probe.nodes.filter(
+        (node) =>
+          node.role.toLowerCase() === role && normalizeWhitespace(node.name).toLowerCase() === name,
+      );
+      if (nonInteractive.length === 1) {
+        const only = nonInteractive[0];
+        if (only !== undefined) return only;
+      }
       throw new BrowserAgentError('TARGET_NOT_FOUND', `未找到 ${target.role} "${target.name}"`, {
         recoverable: true,
         details: { role: target.role, name: target.name },
@@ -460,15 +565,156 @@ export class BrowserPage {
     );
   }
 
+  /**
+   * 2026-11-18（bilibili 实测）：CSS selector 兜底定位。
+   *   场景：元素不在感知树里（closed shadow DOM 宿主之外、被 maxNodes 裁掉、
+   *   或站点用自定义组件），模型只能给 selector。命中后构造一个合成节点并走
+   *   坐标点击；命中不了返回 null，由调用方抛原始错误。
+   */
+  private async resolveBySelector(selector: string): Promise<ProbeNode | null> {
+    const trimmed = selector.trim();
+    if (trimmed.length === 0) return null;
+    let info: {
+      found?: boolean;
+      tag?: string;
+      text?: string;
+      error?: string;
+      bbox?: { x: number; y: number; width: number; height: number };
+    };
+    try {
+      info = await this.evaluate(
+        `(() => {
+          let el = null;
+          try { el = document.querySelector(${JSON.stringify(trimmed)}); } catch (e) { return { error: String(e && e.message || e) }; }
+          if (!el) return { found: false };
+          try { el.scrollIntoView({ block: 'center', inline: 'center' }); } catch (e) {}
+          const r = el.getBoundingClientRect();
+          const text = String(el.innerText || el.value || el.getAttribute('aria-label') || el.getAttribute('title') || '').trim().replace(/\\s+/g, ' ').slice(0, 60);
+          return { found: true, tag: el.tagName ? el.tagName.toLowerCase() : 'element', text, bbox: { x: r.x, y: r.y, width: r.width, height: r.height } };
+        })()`,
+        { timeoutMs: this.config.execution.actionTimeoutMs },
+      );
+    } catch {
+      return null;
+    }
+    if (info.error !== undefined || info.found !== true || info.bbox === undefined) return null;
+    if (info.bbox.width <= 0 || info.bbox.height <= 0) return null;
+    // 合成节点：viewport='full' 跳过 scrollIntoView（已经滚过），id 用负数避免与探针 id 冲突。
+    return {
+      id: -1,
+      kind: 'interactive',
+      role: info.tag ?? 'element',
+      name: (info.text ?? '').length > 0 ? (info.text as string) : trimmed,
+      tag: info.tag ?? 'element',
+      path: trimmed,
+      bbox: info.bbox,
+      actionable: true,
+      reason: null,
+      coveredBy: null,
+      viewport: 'full',
+      attrs: { selector: trimmed },
+    };
+  }
+
+  /**
+   * 找一个「真正可点」的邻近节点：
+   *   1) 路径前缀（快照 path 是 CSS 路径，祖先通常是前缀）—— 精确、优先；
+   *   2) 几何包含 —— 标题被整张卡片的链接包住时，两者路径不是前缀关系，
+   *      但可点节点的 bbox 一定包含标题中心点（取面积最小的那个）。
+   */
+  private findClickableNeighbor(node: ProbeNode): ProbeNode | null {
+    const probe = this.lastProbe;
+    if (probe === null) return null;
+    const candidates = probe.nodes.filter(
+      (item) => item.kind === 'interactive' && item.actionable && item.id !== node.id,
+    );
+    if (candidates.length === 0) return null;
+    const trimShadow = (path: string): string =>
+      path.startsWith('>>>') ? (path.split('>>>').pop() ?? path) : path;
+
+    const selector = trimShadow(node.path);
+    const ancestor = candidates.find((item) => {
+      const own = trimShadow(item.path);
+      return own.length > 0 && selector.startsWith(own);
+    });
+    if (ancestor !== undefined) return ancestor;
+    const descendant = candidates.find((item) => {
+      const own = trimShadow(item.path);
+      return selector.length > 0 && own.startsWith(selector);
+    });
+    if (descendant !== undefined) return descendant;
+
+    // 几何包含：点击落点必然在可点节点的盒子里，取面积最小（最贴近标题）的那个。
+    const cx = node.bbox.x + node.bbox.width / 2;
+    const cy = node.bbox.y + node.bbox.height / 2;
+    let best: ProbeNode | null = null;
+    let bestArea = Number.POSITIVE_INFINITY;
+    for (const item of candidates) {
+      const { x, y, width, height } = item.bbox;
+      if (width <= 0 || height <= 0) continue;
+      if (cx < x || cx > x + width || cy < y || cy > y + height) continue;
+      const area = width * height;
+      if (area < bestArea) {
+        bestArea = area;
+        best = item;
+      }
+    }
+    return best;
+  }
+
+  /** 节点 → 可直接回传模型的三元组（ref/role/name）。 */
+  private describeRef(node: ProbeNode): { ref: string; role: string; name: string } | null {
+    for (const [ref, candidate] of this.refs) {
+      if (candidate.id === node.id) return { ref, role: node.role, name: node.name };
+    }
+    return null;
+  }
+
   async click(target: TargetSpec): Promise<{
     diff: DiffResult;
     node: ProbeNode;
     probe: ProbeResult;
     settle: SettleResult | null;
   }> {
-    const resolved = this.resolveNode(target);
+    let resolved: ProbeNode;
+    try {
+      resolved = this.resolveNode(target);
+    } catch (error) {
+      // 2026-11-18（bilibili 实测）：模型拿不到 ref 时会退化成传 CSS selector
+      //   （播放器控件等）。旧实现只在「多匹配」时才看 selector，其余情况直接
+      //   TARGET_NOT_FOUND —— 模型连续 3 次换 selector 全部失败。
+      //   这里把 selector 升级为兜底定位器：只有 ref/role+name 都失败才用，
+      //   命中后走坐标点击（不依赖探针 refs）。
+      const viaSelector =
+        target.selector !== undefined && isTargetResolveError(error)
+          ? await this.resolveBySelector(target.selector)
+          : null;
+      if (viaSelector === null) throw error;
+      resolved = viaSelector;
+    }
     if (resolved.kind !== 'interactive') {
-      throw new BrowserAgentError('NOT_ACTIONABLE', `${resolved.role} 不是可交互节点`);
+      // 2026-11-18（bilibili 实测）：搜索结果里的标题是 heading，真正能点的是包着
+      //   它的 link。旧实现只说「不是可交互节点」，模型只能自己猜 DOM 结构
+      //   （实测点了 heading 失败，再猜第 3 个 link 才对）。这里直接把可点的
+      //   邻居（祖先优先）告诉它。
+      const neighbor = this.findClickableNeighbor(resolved);
+      const via = neighbor === null ? null : this.describeRef(neighbor);
+      throw new BrowserAgentError(
+        'NOT_ACTIONABLE',
+        `${resolved.role} "${resolved.name}" 不是可交互节点${
+          via === null
+            ? ''
+            : `；可点击的是它的邻近节点 ${via.role} "${via.name}"，请改用 ref="${via.ref}"`
+        }`,
+        {
+          recoverable: true,
+          details: {
+            role: resolved.role,
+            name: resolved.name,
+            ...(via === null ? {} : { clickableVia: via }),
+          },
+        },
+      );
     }
     if (!resolved.actionable) {
       throw new BrowserAgentError(
@@ -497,6 +743,7 @@ export class BrowserPage {
     await this.send('Page.bringToFront');
     await this.evaluate<number>('window.__codelRuntime.markAction()');
     const previousProbe = this.lastProbe;
+    const navBefore = this.navigationSeq;
 
     await this.clickWithFallback(node);
 
@@ -504,6 +751,8 @@ export class BrowserPage {
       await delay(this.config.execution.postActionDelayMs);
     }
     const settle = await this.settleSafe();
+    // 点击引发了跳转 → 等新文档就绪，否则 probe 返回 0 节点，模型会误判「点击失败」。
+    await this.settleAfterAction(navBefore);
     const probe = await this.probe();
     const diff = formatDiff(previousProbe?.nodes ?? null, probe, settle, {
       maxNodes: this.config.perception.maxNodes,
@@ -530,6 +779,16 @@ export class BrowserPage {
         await this.dispatchClick(strategy, node);
         return;
       } catch (error) {
+        // 2026-11-18（bilibili 实测）：DOM 点击常触发导航 —— awaitPromise 的
+        //   Runtime.callFunctionOn 会因执行上下文销毁而超时，但点击其实已生效。
+        //   视为「已派发」直接返回，交给随后的 settle/probe 验证真实页面；
+        //   旧行为会继续串行试键盘策略（各 5s），一次点击白等 25s 并报失败。
+        if (isBrowserAgentError(error) && error.code === 'CDP_TIMEOUT') {
+          this.logger.warn('click dispatched but evaluation timed out (likely navigation)', {
+            strategy,
+          });
+          return;
+        }
         lastError = error;
         // 目标消失/不可操作不是点击方式的问题，换策略也无效。
         if (
@@ -615,6 +874,7 @@ export class BrowserPage {
     if (options.clear !== false) await this.clearFocused();
     await this.evaluate<number>('window.__codelRuntime.markAction()');
     const previousProbe = this.lastProbe;
+    const navBefore = this.navigationSeq;
 
     for (const char of Array.from(text)) {
       await this.typeChar(char);
@@ -624,6 +884,8 @@ export class BrowserPage {
     }
 
     const settle = await this.settleSafe();
+    // submitKey 可能直接提交表单/跳转：等新文档就绪，避免返回 0 节点。
+    await this.settleAfterAction(navBefore);
     const probe = await this.probe();
     const diff = formatDiff(previousProbe?.nodes ?? null, probe, settle, {
       maxNodes: this.config.perception.maxNodes,
@@ -639,8 +901,11 @@ export class BrowserPage {
     await this.send('Page.bringToFront');
     await this.evaluate<number>('window.__codelRuntime.markAction()');
     const previousProbe = this.lastProbe;
+    const navBefore = this.navigationSeq;
     await this.pressKey(key);
     const settle = await this.settleSafe();
+    // Enter 常常就是「提交」：等新文档就绪再探针，避免 0 节点被当成失败。
+    await this.settleAfterAction(navBefore);
     const probe = await this.probe();
     const diff = formatDiff(previousProbe?.nodes ?? null, probe, settle, {
       maxNodes: this.config.perception.maxNodes,
@@ -1008,7 +1273,9 @@ export class BrowserPage {
   /**
    * ADR-0092：投屏 —— CDP Page.startScreencast，帧回调 + 每帧 ack（不 ack Chrome 发 2 帧即停）。
    *   - 帧不落盘（与截图不同）；宽高钳到 vision.max*；
-   *   - 幂等：重复 start 先退订旧流再重启。
+   *   - 幂等：重复 start 先退订旧流；CDP 侧仍活跃且尺寸未变时只换监听器（直接
+   *     再发 startScreencast 会被 Chrome 拒绝：Screencast is already active）；
+   *     视口变化（设备预设切换）时 stop+start 以应用新的 maxWidth/maxHeight。
    */
   async startScreencast(
     handler: (frame: ScreencastFrame) => void,
@@ -1037,19 +1304,45 @@ export class BrowserPage {
         timestamp: typeof params.timestamp === 'number' ? params.timestamp : Date.now(),
       });
     });
-    await this.send('Page.startScreencast', {
-      format: 'jpeg',
-      quality: Math.max(1, Math.min(100, limits.jpegQuality)),
-      maxWidth: width,
-      maxHeight: height,
-      ...(opts.everyNthFrame !== undefined ? { everyNthFrame: opts.everyNthFrame } : {}),
-    });
+    if (
+      this.screencastActive &&
+      this.screencastSize?.width === width &&
+      this.screencastSize?.height === height
+    ) {
+      return;
+    }
+    if (this.screencastActive) {
+      await this.send('Page.stopScreencast').catch(() => undefined);
+      this.screencastActive = false;
+    }
+    try {
+      await this.send('Page.startScreencast', {
+        format: 'jpeg',
+        quality: Math.max(1, Math.min(100, limits.jpegQuality)),
+        maxWidth: width,
+        maxHeight: height,
+        ...(opts.everyNthFrame !== undefined ? { everyNthFrame: opts.everyNthFrame } : {}),
+      });
+      this.screencastActive = true;
+      this.screencastSize = { width, height };
+    } catch (error) {
+      // 竞态：另一路已 start → 视为活跃（监听器已挂好），不报错。
+      const message = error instanceof Error ? error.message : String(error);
+      if (message.includes('already active')) {
+        this.screencastActive = true;
+        this.screencastSize = { width, height };
+        return;
+      }
+      throw error;
+    }
   }
 
   /** ADR-0092：停投屏（未启动时静默）。 */
   async stopScreencast(): Promise<void> {
     this.screencastUnsub?.();
     this.screencastUnsub = null;
+    this.screencastActive = false;
+    this.screencastSize = null;
     await this.send('Page.stopScreencast').catch(() => undefined);
   }
 
