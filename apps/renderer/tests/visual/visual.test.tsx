@@ -31,6 +31,8 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
+import { BrowserPreviewOverlayPreview } from '../../src/previews/browser-preview-overlay.tsx';
+import { BrowserPreviewPanelPreview } from '../../src/previews/browser-preview-panel.tsx';
 import { ChatMessagePreview } from '../../src/previews/chat-message.tsx';
 import { CheckpointDiffPreviewPreview } from '../../src/previews/checkpoint-diff-preview.tsx';
 import { CheckpointTimelinePreview } from '../../src/previews/checkpoint-timeline.tsx';
@@ -58,6 +60,35 @@ interface PreviewCase {
 }
 
 const CASES: PreviewCase[] = [
+  {
+    name: 'browser-preview-panel',
+    Component: BrowserPreviewPanelPreview,
+    // Wave 3c / 2026-11-17 点帧放大：帧外包「放大」按钮（browser-preview-expand）
+    mustContain: [
+      'browser-preview-panel',
+      'data-testid="browser-preview-expand"',
+      'browser-preview-frame',
+      'data-device="desktop" data-active="true"',
+      '1280×800',
+      '让 Agent 看这一屏',
+      'data-state="completed"',
+      'data-state="interrupted"',
+    ],
+  },
+  {
+    name: 'browser-preview-overlay',
+    Component: BrowserPreviewOverlayPreview,
+    // 2026-11-17 放大浮层（SSR fallback 直挂）：dialog 契约 + 实时角标
+    mustContain: [
+      'browser-preview-overlay',
+      'role="dialog"',
+      'data-testid="browser-preview-overlay-frame"',
+      '浏览器预览 · 放大',
+      '1280×800 · 实时',
+      '让 Agent 看这一屏',
+      '投屏继续实时更新',
+    ],
+  },
   {
     name: 'chat-message',
     Component: ChatMessagePreview,
@@ -257,8 +288,8 @@ describe('A.11 visual / contract regression', () => {
     });
   }
 
-  it('snapshot 数量 = 15', () => {
-    // 不强制每张快照都存在（基线可能未生成），但若全生成应有 15
+  it('snapshot 数量 = 17', () => {
+    // 不强制每张快照都存在（基线可能未生成），但若全生成应有 17
     // 提示信息，不阻断
     if (!existsSync(SNAPSHOT_DIR)) {
       expect(SNAPSHOT_DIR).toBeTruthy();

@@ -2,12 +2,13 @@
 //
 //   面板拆为 Panel（接 hook）+ View（纯视图）两层：node 测试环境无 window，
 //   用 fake controller 直接渲染 View（与 CheckpointPanel 的 props-only 惯例一致）。
-//   覆盖：不支持降级 / 空态 / 帧镜像 + 「让 Agent 看这一屏」/ 错误条 / 下载事件。
+//   覆盖：不支持降级 / 空态 / 帧镜像 + 「让 Agent 看这一屏」/ 错误条 / 下载事件 /
+//   点帧放大按钮（闭合态不渲染浮层）/ BrowserPreviewOverlay 直挂（SSR fallback）。
 
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import type { BrowserPreviewController } from '../../hooks/useBrowserPreview.ts';
-import { BrowserPreviewView } from './BrowserPreviewPanel.tsx';
+import { BrowserPreviewOverlay, BrowserPreviewView } from './BrowserPreviewPanel.tsx';
 
 function controller(overrides: Partial<BrowserPreviewController> = {}): BrowserPreviewController {
   return {
@@ -77,6 +78,21 @@ describe('BrowserPreviewView (Wave 3c / ADR-0092)', () => {
     expect(html).toContain('让 Agent 看这一屏');
   });
 
+  it('有帧（闭合态）→ 帧包进「放大」按钮；浮层不渲染', () => {
+    const html = renderToStaticMarkup(
+      <BrowserPreviewView
+        preview={controller({
+          running: true,
+          frame: { src: 'data:image/jpeg;base64,ZnJhbWU=', width: 390, height: 844, at: 1 },
+        })}
+        onAskAgent={onAskAgent}
+      />,
+    );
+    expect(html).toContain('data-testid="browser-preview-expand"');
+    expect(html).toContain('aria-label="放大浏览器预览"');
+    expect(html).not.toContain('browser-preview-overlay');
+  });
+
   it('控制失败 → 错误条展示（显式降级，不静默）', () => {
     const html = renderToStaticMarkup(
       <BrowserPreviewView
@@ -128,5 +144,49 @@ describe('BrowserPreviewView (Wave 3c / ADR-0092)', () => {
       <BrowserPreviewView preview={controller()} onAskAgent={onAskAgent} />,
     );
     expect(none).not.toContain('data-active');
+  });
+});
+
+describe('BrowserPreviewOverlay（放大浮层 / 2026-11-17）', () => {
+  const frame: NonNullable<BrowserPreviewController['frame']> = {
+    src: 'data:image/jpeg;base64,ZnJhbWU=',
+    width: 390,
+    height: 844,
+    at: 1,
+  };
+
+  it('SSR fallback 直挂 → 大图 + 头部尺寸/关闭 + 让 Agent 看这一屏 + 背景点击层', () => {
+    const html = renderToStaticMarkup(
+      <BrowserPreviewOverlay
+        frame={frame}
+        running
+        onAskAgent={onAskAgent}
+        onClose={() => undefined}
+      />,
+    );
+    expect(html).toContain('data-testid="browser-preview-overlay"');
+    expect(html).toContain('role="dialog"');
+    expect(html).toContain('data-testid="browser-preview-overlay-frame"');
+    expect(html).toContain('src="data:image/jpeg;base64,ZnJhbWU="');
+    expect(html).toContain('390×844 · 实时');
+    expect(html).toContain('data-testid="browser-preview-overlay-close"');
+    expect(html).toContain('data-testid="browser-preview-overlay-backdrop"');
+    expect(html).toContain('data-testid="browser-preview-overlay-ask"');
+    expect(html).toContain('让 Agent 看这一屏');
+    expect(html).toContain('投屏继续实时更新');
+  });
+
+  it('running=false → 尺寸不带「实时」角标（footer 提示文案不受影响）', () => {
+    const html = renderToStaticMarkup(
+      <BrowserPreviewOverlay
+        frame={frame}
+        running={false}
+        onAskAgent={onAskAgent}
+        onClose={() => undefined}
+      />,
+    );
+    expect(html).toContain('390×844');
+    expect(html).not.toContain(' · 实时');
+    expect(html).toContain('投屏继续实时更新');
   });
 });

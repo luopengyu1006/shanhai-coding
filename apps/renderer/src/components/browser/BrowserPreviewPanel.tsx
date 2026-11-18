@@ -11,7 +11,8 @@
 // 风格：沿用 zh 右栏「小节标题 + 细线 + 印章式小按钮」，与 CheckpointPanel 一致。
 
 import type { BrowserPreviewDevice } from '@shanhai/contracts';
-import type { ReactNode } from 'react';
+import { type ReactNode, useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import type { BrowserPreviewController } from '../../hooks/useBrowserPreview.ts';
 import { useBrowserPreview } from '../../hooks/useBrowserPreview.ts';
 
@@ -54,6 +55,10 @@ export interface BrowserPreviewViewProps {
 }
 
 export function BrowserPreviewView({ preview, onAskAgent }: BrowserPreviewViewProps): ReactNode {
+  // 点帧放大（2026-11-17 用户反馈：右栏仅 ~300px 宽，预览太小）。
+  //   浮层与面板共享同一份 controller —— 帧继续实时刷新；
+  //   纯 UI 态放 View 内（SSR 测试可直挂 BrowserPreviewOverlay 单测开态）。
+  const [expanded, setExpanded] = useState(false);
   return (
     <section className="zh-right-section browser-preview-panel" data-testid="browser-preview-panel">
       <div className="zh-right-section-title browser-preview-title">
@@ -98,14 +103,23 @@ export function BrowserPreviewView({ preview, onAskAgent }: BrowserPreviewViewPr
             data-testid="browser-preview-viewport"
           >
             {preview.frame !== null ? (
-              <img
-                className="browser-preview-frame"
-                src={preview.frame.src}
-                alt="浏览器页面投屏"
-                width={preview.frame.width}
-                height={preview.frame.height}
-                data-testid="browser-preview-frame"
-              />
+              <button
+                type="button"
+                className="browser-preview-frame-btn"
+                onClick={() => setExpanded(true)}
+                data-testid="browser-preview-expand"
+                title="点击放大（投屏继续实时更新，ESC / 点背景关闭）"
+                aria-label="放大浏览器预览"
+              >
+                <img
+                  className="browser-preview-frame"
+                  src={preview.frame.src}
+                  alt="浏览器页面投屏"
+                  width={preview.frame.width}
+                  height={preview.frame.height}
+                  data-testid="browser-preview-frame"
+                />
+              </button>
             ) : (
               <p className="browser-preview-empty">
                 {preview.running
@@ -169,6 +183,109 @@ export function BrowserPreviewView({ preview, onAskAgent }: BrowserPreviewViewPr
           ) : null}
         </>
       )}
+      {expanded && preview.frame !== null ? (
+        <BrowserPreviewOverlay
+          frame={preview.frame}
+          running={preview.running}
+          onAskAgent={onAskAgent}
+          onClose={() => setExpanded(false)}
+        />
+      ) : null}
     </section>
   );
+}
+
+/**
+ * 放大预览浮层（2026-11-17）：右栏仅 ~300px，点帧后以大图浮层展示当前投屏。
+ *   - portal 到 document.body（§Settings-portal 同因：逃离 .zh-app 的 stacking
+ *     context，backdrop-filter 才能命中页面像素）；SSR 测试环境无 document →
+ *     fallback 直接返回节点（renderToStaticMarkup 可断言，SettingsDialog 同型）。
+ *   - 帧引用来自 View 的同一份 controller —— 新帧到达时父组件重渲，浮层同步刷新。
+ *   - 关闭：× 按钮 / 点背景 / ESC（挂载即聚焦 card，keydown 从卡内冒泡到 card 捕获）。
+ */
+export interface BrowserPreviewOverlayProps {
+  frame: NonNullable<BrowserPreviewController['frame']>;
+  running: boolean;
+  onAskAgent(text: string): void;
+  onClose(): void;
+}
+
+export function BrowserPreviewOverlay({
+  frame,
+  running,
+  onAskAgent,
+  onClose,
+}: BrowserPreviewOverlayProps): ReactNode {
+  const cardRef = useRef<HTMLDivElement>(null);
+  // 挂载即聚焦卡片：ESC 依赖「卡内聚焦元素」的 keydown 冒泡到 card ——
+  // autofocus 属性对动态插入的 div 在 Chromium 上不可靠，显式 focus() 保证可达。
+  // （handler 不放 root：静态 div 挂 keydown 会触发 a11y/noStaticElementInteractions）
+  useEffect(() => {
+    cardRef.current?.focus();
+  }, []);
+  const portalRoot = typeof document !== 'undefined' ? document.body : null;
+  const node = (
+    <div className="browser-preview-overlay" data-open="true" data-testid="browser-preview-overlay">
+      <div className="browser-preview-overlay-scrim" aria-hidden="true" />
+      <button
+        type="button"
+        className="browser-preview-overlay-backdrop"
+        aria-label="关闭放大预览"
+        onClick={onClose}
+        data-testid="browser-preview-overlay-backdrop"
+      />
+      <div
+        ref={cardRef}
+        className="browser-preview-overlay-card"
+        role="dialog"
+        aria-label="浏览器放大预览"
+        aria-modal="true"
+        tabIndex={-1}
+        onKeyDown={(e) => {
+          if (e.key === 'Escape') onClose();
+        }}
+        data-testid="browser-preview-overlay-card"
+      >
+        <header className="browser-preview-overlay-head">
+          <span className="browser-preview-overlay-title">浏览器预览 · 放大</span>
+          <span className="browser-preview-overlay-size">
+            {frame.width}×{frame.height}
+            {running ? ' · 实时' : ''}
+          </span>
+          <button
+            type="button"
+            className="browser-preview-overlay-close"
+            onClick={onClose}
+            aria-label="关闭放大预览"
+            title="关闭（ESC）"
+            data-testid="browser-preview-overlay-close"
+          >
+            ×
+          </button>
+        </header>
+        <div className="browser-preview-overlay-viewport">
+          <img
+            className="browser-preview-overlay-frame-img"
+            src={frame.src}
+            alt="浏览器页面投屏（放大）"
+            data-testid="browser-preview-overlay-frame"
+          />
+        </div>
+        <footer className="browser-preview-overlay-foot">
+          <button
+            type="button"
+            className="browser-preview-ask"
+            onClick={() => onAskAgent(ASK_AGENT_TEXT)}
+            data-testid="browser-preview-overlay-ask"
+            title="把「看这一屏」的请求发给 Agent（注入用户消息）"
+          >
+            让 Agent 看这一屏
+          </button>
+          <span className="browser-preview-overlay-hint">投屏继续实时更新 · ESC / 点背景关闭</span>
+        </footer>
+      </div>
+    </div>
+  );
+  if (!portalRoot) return node;
+  return createPortal(node, portalRoot);
 }

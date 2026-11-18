@@ -3431,6 +3431,11 @@
   color: var(--zh-ink-soft);
   width: 22px;
   height: 22px;
+  /* 单字按钮：清掉 UA 默认 padding:1px 6px（会把「启/停」挤向右侧），
+     用 grid 居中保证水平与垂直都落在方块正中（比 text-align/line-height 稳）。 */
+  padding: 0;
+  display: grid;
+  place-items: center;
   line-height: 1;
   font-family: var(--zh-font-serif);
   cursor: pointer;
@@ -3496,6 +3501,34 @@
   max-height: 320px;
   height: auto;
   border-radius: calc(var(--zh-r-1) - 1px);
+}
+
+/* 帧点击放大（2026-11-17）：img 包进 <button> —— max-width:100% 必须上移到按钮：
+   flex item 的自动最小尺寸只被「自身」max-width 钳制，宽帧（1280px 投屏）若由
+   img 单独钳制，包裹按钮会以内容宽撑破右栏（overflow:hidden 裁掉画面）。 */
+.browser-preview-frame-btn {
+  display: block;
+  max-width: 100%;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: none;
+  border-radius: calc(var(--zh-r-1) - 1px);
+  background: transparent;
+  line-height: 0;
+  cursor: zoom-in;
+  transition: box-shadow var(--zh-motion-fast) var(--zh-ease);
+}
+
+.browser-preview-frame-btn:hover {
+  /* 全局 button:hover 会刷不透明底色 —— 重置透明；青玉环用实色：视觉验证证明
+     2px 的 --zh-jade-soft（16% alpha）几乎不可见，换 var(--zh-jade) + 画面微亮 */
+  background: transparent;
+  box-shadow: 0 0 0 2px var(--zh-jade);
+}
+
+.browser-preview-frame-btn:hover .browser-preview-frame {
+  filter: brightness(1.08);
 }
 
 .browser-preview-empty {
@@ -3630,4 +3663,195 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* ─── 放大预览浮层（2026-11-17：右栏仅 ~300px，点帧放大）──────────────────
+   根节点 portal 到 document.body（§Settings-portal 同因：避开 .zh-app 的
+   stacking context，scrim 的 backdrop-filter 才能采样到真实页面像素）。
+   条件渲染（expanded 才挂载），无 data-open 过渡开关态。 */
+.browser-preview-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: var(--zh-z-dialog);
+  pointer-events: none;
+}
+
+.browser-preview-overlay[data-open="true"] {
+  pointer-events: auto;
+}
+
+/* 视觉层：只暗化 + 模糊，不参与点击（§Settings-scrim 同型） */
+.browser-preview-overlay-scrim {
+  position: absolute;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.78);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  pointer-events: none;
+}
+
+/* 点击层：捕获背景点击关闭。<button> 样式重置（§Settings-backdrop 同因：
+   全局 button:hover 会刷成不透明 --zh-bg-overlay，盖住 scrim 的真实模糊）。 */
+.browser-preview-overlay-backdrop {
+  position: absolute;
+  inset: 0;
+  margin: 0;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: transparent;
+  font-size: 0;
+  cursor: pointer;
+}
+
+.browser-preview-overlay-backdrop:hover:not(:disabled),
+.browser-preview-overlay-backdrop:active:not(:disabled) {
+  background: transparent;
+  transform: none;
+}
+
+.browser-preview-overlay-card {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  /* 2026-11-18：接近全屏太大（用户反馈）——收到 88vw × 86vh，留出上下文可见性 */
+  width: min(88vw, 1500px);
+  height: min(86vh, 900px);
+  /* 不能加 overflow:hidden：::after 朱砂辉光在 top:-40px 卡片外，裁掉即丢 */
+  background: var(--zh-bg-elevated);
+  border: 1px solid var(--zh-ink-dim);
+  border-radius: var(--zh-r-3);
+  box-shadow:
+    var(--zh-shadow-3),
+    inset 0 1px 0 rgba(176, 138, 85, 0.18);
+  animation: browser-preview-overlay-in var(--zh-motion-medium) var(--zh-ease);
+}
+
+/* 顶部铜金亮线 + 烛瞳辉光（与 settings / permission dialog 卡片同型） */
+.browser-preview-overlay-card::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 12px;
+  right: 12px;
+  height: 1px;
+  background: linear-gradient(
+    90deg,
+    transparent,
+    var(--zh-bronze) 20%,
+    var(--zh-bronze-strong) 50%,
+    var(--zh-bronze) 80%,
+    transparent
+  );
+  opacity: 0.8;
+  pointer-events: none;
+}
+
+.browser-preview-overlay-card::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: -40px;
+  width: 320px;
+  height: 80px;
+  transform: translateX(-50%);
+  background: radial-gradient(
+    ellipse 50% 100% at 50% 100%,
+    rgba(226, 59, 43, 0.3),
+    transparent 70%
+  );
+  pointer-events: none;
+}
+
+@keyframes browser-preview-overlay-in {
+  from {
+    opacity: 0;
+    transform: translate(-50%, -50%) scale(0.96);
+  }
+}
+
+.browser-preview-overlay-head {
+  display: flex;
+  align-items: center;
+  gap: var(--zh-s-2);
+  padding: 7px 12px;
+  border-bottom: 1px solid var(--zh-ink-faint);
+}
+
+.browser-preview-overlay-title {
+  font-family: var(--zh-font-serif);
+  font-size: 13px;
+  letter-spacing: 0.12em;
+  color: var(--zh-vermilion);
+  text-shadow: 0 0 12px var(--zh-vermilion-glow);
+}
+
+.browser-preview-overlay-size {
+  margin-right: auto;
+  font-family: var(--zh-font-mono);
+  font-size: 10px;
+  letter-spacing: 0.04em;
+  color: var(--zh-ink-mute);
+}
+
+.browser-preview-overlay-close {
+  width: 28px;
+  height: 28px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 1px solid var(--zh-ink-dim);
+  border-radius: 50%;
+  background: transparent;
+  color: var(--zh-ink-soft);
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+  transition: all var(--zh-motion-fast) var(--zh-ease);
+}
+
+.browser-preview-overlay-close:hover {
+  color: var(--zh-vermilion);
+  border-color: var(--zh-vermilion);
+  background: var(--zh-vermilion-tint);
+}
+
+/* 中段弹性伸缩：card 高度触顶 92vh 时由这里吸收（min-height:0 放开收缩） */
+.browser-preview-overlay-viewport {
+  display: flex;
+  flex: 1 1 auto;
+  align-items: center;
+  justify-content: center;
+  min-height: 0;
+  padding: 6px;
+  overflow: hidden;
+  background: var(--zh-bg-canvas);
+}
+
+.browser-preview-overlay-frame-img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  border-radius: var(--zh-r-1);
+}
+
+.browser-preview-overlay-foot {
+  display: flex;
+  align-items: center;
+  gap: var(--zh-s-2);
+  padding: 7px 12px;
+  border-top: 1px solid var(--zh-ink-faint);
+}
+
+.browser-preview-overlay-hint {
+  margin-left: auto;
+  font-size: 10px;
+  line-height: 1.6;
+  color: var(--zh-ink-mute);
 }
