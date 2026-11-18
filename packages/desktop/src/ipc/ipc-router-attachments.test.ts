@@ -21,6 +21,7 @@ const IMAGE = { kind: 'image', name: 'shot.png', mimeType: 'image/png', data: 'Q
 function makeRouter(
   opts: { activeRunId?: string | null } = {},
   runtimeExtra: Record<string, unknown> = {},
+  orchestratorExtra: Record<string, unknown> = {},
 ) {
   const appendUserMessage = vi.fn(() => 1);
   const start = vi.fn(() => ({
@@ -35,6 +36,7 @@ function makeRouter(
       subscribe: vi.fn(() => () => undefined),
       getState: vi.fn(() => 'await_input' as const),
       getActiveRunId: vi.fn(() => opts.activeRunId ?? null),
+      ...orchestratorExtra,
     },
     eventStore: { lastSeq: () => -1 },
     turnCheckpoints: {
@@ -259,5 +261,81 @@ describe('IpcRouter — 附件正文与用户消息分离', () => {
 
     const call = ctx.appendUserMessage.mock.calls[0] as unknown as [string, string];
     expect(call[1]).toBe('总结要点');
+  });
+});
+
+describe('IpcRouter — 2026-11-18 steer 带图片（让 Agent 看这一屏 / Ctrl+Enter 附件）', () => {
+  function makeSteerRouter(activeRunId: string | null, steerResult: boolean) {
+    const steer = vi.fn(() => steerResult);
+    const ctx = makeRouter(
+      { activeRunId },
+      {},
+      // orchestrator duck-type：注入 steer（steerRun 会透传图片）
+      { steer },
+    );
+    return { ...ctx, steer };
+  }
+
+  it('运行中 steer 带图片 → 放行并透传给 orchestrator.steer（不再拒绝）', async () => {
+    const ctx = makeSteerRouter('run-active', true);
+    const r = (await ctx.router.handle('shanhai.session.send', {
+      params: {
+        sessionId: SID,
+        text: '请看这一屏',
+        mode: 'steer',
+        attachments: [
+          {
+            kind: 'image',
+            name: '浏览器画面.jpeg',
+            mimeType: 'image/jpeg',
+            data: 'QUJD',
+            source: 'browser_preview',
+          },
+        ],
+      },
+    } as never)) as { ok: boolean; result?: { steered?: boolean } };
+    expect(r.ok).toBe(true);
+    expect(r.result?.steered).toBe(true);
+    // 图片透传到 orchestrator（含 source 标注）
+    expect(ctx.steer).toHaveBeenCalledWith('run-active', '请看这一屏', [
+      { mimeType: 'image/jpeg', data: 'QUJD', source: 'browser_preview' },
+    ]);
+    // 不起 run、不落普通消息（由 steer.applied 事件落气泡）
+    expect(ctx.start).not.toHaveBeenCalled();
+    void ctx.router.dispose();
+  });
+
+  it('运行中普通发送（auto）带图片 → 仍拒绝并引导 Ctrl+Enter', async () => {
+    const ctx = makeSteerRouter('run-active', true);
+    const r = (await ctx.router.handle('shanhai.session.send', {
+      params: { sessionId: SID, text: '看图', attachments: [IMAGE] },
+    } as never)) as { ok: boolean; error?: { code?: string; userMessage?: string } };
+    expect(r.ok).toBe(false);
+    expect(r.error?.code).toBe('E_BAD_REQUEST');
+    expect(r.error?.userMessage).toContain('Ctrl+Enter');
+    expect(ctx.start).not.toHaveBeenCalled();
+    void ctx.router.dispose();
+  });
+
+  it('steer 注入失败（run 恰好收尾）+ 带图 → 显式提示重发，不等同排队', async () => {
+    const ctx = makeSteerRouter('run-active', false);
+    const r = (await ctx.router.handle('shanhai.session.send', {
+      params: { sessionId: SID, text: '看图', mode: 'steer', attachments: [IMAGE] },
+    } as never)) as { ok: boolean; error?: { code?: string; userMessage?: string } };
+    expect(r.ok).toBe(false);
+    expect(r.error?.code).toBe('E_BAD_REQUEST');
+    expect(r.error?.userMessage).toContain('重新发送');
+    void ctx.router.dispose();
+  });
+
+  it('空闲时 steer 退化为普通发送（带图走 dispatch，不起 steer）', async () => {
+    const ctx = makeSteerRouter(null, true);
+    const r = (await ctx.router.handle('shanhai.session.send', {
+      params: { sessionId: SID, text: '看图', mode: 'steer', attachments: [IMAGE] },
+    } as never)) as { ok: boolean };
+    expect(r.ok).toBe(true);
+    expect(ctx.steer).not.toHaveBeenCalled();
+    expect(ctx.start).toHaveBeenCalled();
+    void ctx.router.dispose();
   });
 });

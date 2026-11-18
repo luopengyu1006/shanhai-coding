@@ -239,6 +239,17 @@ export type AgentEvent =
       kind: 'steer.applied';
       runId: RunId;
       text: string;
+      /**
+       * 2026-11-18（让 Agent 看这一屏）：插话携带的图片附件（base64 dataUrl）。
+       *   renderer 据此在气泡上显示缩略图；无附件时不带该字段。
+       */
+      attachments?: ReadonlyArray<{
+        kind: 'image';
+        name: string;
+        mimeType: string;
+        /** data:<mime>;base64,... —— 直接给 <img src>。 */
+        dataUrl: string;
+      }>;
       at: IsoTimestamp;
     };
 

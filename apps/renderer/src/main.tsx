@@ -65,7 +65,7 @@ import { useSkillsCatalogPanelProps } from './hooks/panels/use-skills-catalog-pa
 import { useTaskPanelProps } from './hooks/panels/use-task-panel-props.ts';
 import { useTracePanelProps } from './hooks/panels/use-trace-panel-props.ts';
 import type { ShanhaiApi } from './ipc/bridge.ts';
-import type { InputAttachment } from './lib/attachments.ts';
+import { type InputAttachment, makeBrowserPreviewFrameAttachment } from './lib/attachments.ts';
 import { useDensity } from './lib/use-density.ts';
 
 export interface YoloRiskItem {
@@ -1294,6 +1294,19 @@ function ZhRightSidebar(props: {
   /** ADR-0092 决策 4：「让 Agent 看这一屏」注入用户消息（App 的 wrappedOnSend） */
   onSend: AppProps['onSend'];
 }): ReactNode {
+  // 「让 Agent 看这一屏」（2026-11-18）：当前帧转图片附件，走 steer 模式发送。
+  //   - 运行中：Ctrl+Enter 同款插话逻辑 —— 图片进多模态 parts，任务的下一次 LLM
+  //     调用直接看到画面（不再让模型自己 browser_screenshot —— 门控关闭时它看不到）。
+  //   - 空闲：steer 自然退化为普通发送（带图），下一轮正常消耗。
+  //   - 无帧（未开启投屏）：纯文本发送。
+  const handleAskAgent = useCallback(
+    (text: string, frame: { src: string; width: number; height: number } | null) => {
+      const attachments: InputAttachment[] =
+        frame !== null ? [makeBrowserPreviewFrameAttachment(frame)] : [];
+      props.onSend(text, 'steer', attachments);
+    },
+    [props.onSend],
+  );
   // §Dashboard-v2-relocate：右栏只展示 per-session runtime 指标（legacy Dashboard）；
   //   全局聚合（byRole / byModel / cacheHitSeries / 预算熔断）已迁到设置弹窗的 usage tab。
   // §C-rightpane-session-agg：Dashboard 接受全 dashboard props，
@@ -1306,8 +1319,9 @@ function ZhRightSidebar(props: {
           <Dashboard {...props.dashboard} />
         </section>
         {/* Wave 3c / ADR-0092：浏览器预览投屏（只读镜像 + 设备预设 + 「让 Agent 看这一屏」）
-            2026-11-18：上移到逐轮命中之前 —— 预览是本栏最需实时关注的内容 */}
-        <BrowserPreviewPanel onAskAgent={props.onSend} />
+            2026-11-18：上移到逐轮命中之前 —— 预览是本栏最需实时关注的内容；
+            「看这一屏」携带当前帧走 steer 插话（看 handleAskAgent） */}
+        <BrowserPreviewPanel onAskAgent={handleAskAgent} />
         {/* §Cache-diag：逐轮命中（最近 2 条；从 Dashboard 拆出以调整右栏顺序） */}
         <PerTurnCacheHits requests={props.dashboard.sessionDashboard?.cacheHitRequests} />
         {/* 回退点固定在最下面（2026-11-18）：低频但重要，避免挤占常用区域 */}

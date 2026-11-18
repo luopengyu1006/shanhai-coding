@@ -564,10 +564,12 @@ export function useShanhaiActions(
         //   被当成已发生的对话。空闲时（含 steer 退化为普通发送）仍走乐观插入。
         const before = store?.getState();
         const running = (before?.runsBySession[sid] ?? []).some((r) => r.status === 'running');
-        //   §M4-18-a：带图片时主进程不做排队（会显式报错），这里乐观插入气泡，
+        //   2026-11-18：steer 带附件也能生效（图片走多模态 parts 注入）→ 同样 defer，
+        //   steer.applied 事件落气泡并回显缩略图。
+        //   auto + 运行中 + 附件：主进程会拒绝（图片不排队），这里乐观插入气泡，
         //   让用户能看到「自己发了什么 + 为什么失败」。
         const deferBubble =
-          running && (mode === 'auto' || mode === 'steer') && sendPayload.length === 0;
+          running && (mode === 'steer' || (mode === 'auto' && sendPayload.length === 0));
         if (!deferBubble) appendMessage(sid, makeMessage('user', displayText, attachmentList));
         // §C+.7：取首条 user 文本（这里实际上就是 `value`，但走 store 读以防后续扩展），
         //   触发一次「标题生成」—— IPC 成功用回返的标题；失败走 renderer stub fallback。
@@ -626,14 +628,15 @@ export function useShanhaiActions(
               res,
             );
             // 竞态兜底：renderer 判定空闲但主进程已有 run（E_CONFLICT）→ 强制入队重试。
-            //   §M4-18-a：排队通道不承载图片附件，这里改为显式提示，避免图片静默丢失。
+            //   2026-11-18：steer 带附件已被主进程放行；这里只剩 auto/queue 撞上运行中的
+            //   场景 —— 图片仍不排队（PendingInput 纯文本），显式提示改用 Ctrl+Enter 插话。
             if (errCode === 'E_CONFLICT' && sendPayload.length > 0) {
               appendMessage(
                 sid,
                 makeMessage(
                   'system',
                   '**附件未能发送**：当前会话仍在运行中。\n\n' +
-                    '请等本轮任务结束后重新发送附件（运行中的普通文本仍可排队）。',
+                    '请用 **Ctrl+Enter 插话**发送（支持图片，会并入当前任务），或等本轮结束后重新发送。',
                 ),
               );
               return;

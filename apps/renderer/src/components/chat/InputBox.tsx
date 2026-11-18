@@ -47,8 +47,8 @@ export interface InputBoxProps {
   placeholder: string;
   /**
    * 发送回调。
-   *   - 普通 Enter / 点击：mode 省略（等价 'auto'）—— 空闲直接发、运行中自动排队
-   *   - Ctrl/Cmd+Enter（运行中）：mode='steer' —— 插话进当前 run，不打断
+   *   - 普通 Enter / 点击：mode 省略（等价 'auto'）—— 空闲直接发、运行中自动排队（图片不排队）
+   *   - Ctrl/Cmd+Enter（运行中）：mode='steer' —— 插话进当前 run，不打断；支持图片附件
    *   - attachments：图片 / 文本附件（可为空数组）
    */
   onSend(text: string, mode?: SendMode, attachments?: readonly InputAttachment[]): void;
@@ -370,7 +370,7 @@ export function InputBox({
                     {multiLine ? (
                       <div className="input-help-row">
                         <kbd>Ctrl / ⌘ + Enter</kbd>
-                        <span>插话，不打断当前任务</span>
+                        <span>插话，不打断当前任务（支持携带图片附件）</span>
                       </div>
                     ) : null}
                     <div className="input-help-row">
@@ -386,7 +386,12 @@ export function InputBox({
                     {busy ? (
                       <p className="input-help-note">运行中发送会先排队，当前任务结束后自动发出</p>
                     ) : null}
-                    {busy && attachments.some(isImageAttachment) ? (
+                    {busy && multiLine && attachments.some(isImageAttachment) ? (
+                      <p className="input-help-note">
+                        运行中发图片请用 Ctrl+Enter 插话（直接进上下文）；普通发送会在任务结束后发出
+                      </p>
+                    ) : null}
+                    {busy && !multiLine && attachments.some(isImageAttachment) ? (
                       <p className="input-help-note">运行中暂不能发送图片，请等当前任务结束</p>
                     ) : null}
                   </div>

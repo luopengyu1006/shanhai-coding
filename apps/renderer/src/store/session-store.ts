@@ -1104,6 +1104,8 @@ function reduceEvent(state: SessionState, sessionId: SessionId, ev: AgentEvent):
     }
     // P2：插话已注入当前 run → 作为一条正式 user 气泡落进消息流。
     //   与 pending_input.updated(dispatched) 同型，但语义是「并进当前 run」。
+    //   2026-11-18：插话可带图片（Ctrl+Enter 附件 / 「让 Agent 看这一屏」）→
+    //   事件 attachments 直接转气泡回显（缩略图 dataUrl 已随事件携带）。
     case 'steer.applied': {
       const list = state.messagesBySession[sessionId] ?? [];
       const last = list[list.length - 1];
@@ -1114,6 +1116,16 @@ function reduceEvent(state: SessionState, sessionId: SessionId, ev: AgentEvent):
       if (isDuplicate) {
         return { ...state, lastAction: 'event:steer.applied(dup)' };
       }
+      const attachments: StoreMessageAttachment[] | undefined =
+        ev.attachments && ev.attachments.length > 0
+          ? ev.attachments.map((a) => ({
+              kind: a.kind as StoreMessageAttachment['kind'],
+              name: a.name,
+              mimeType: a.mimeType,
+              dataUrl: a.dataUrl,
+              status: 'ready' as const,
+            }))
+          : undefined;
       return {
         ...state,
         messagesBySession: {
@@ -1126,6 +1138,7 @@ function reduceEvent(state: SessionState, sessionId: SessionId, ev: AgentEvent):
               text: ev.text,
               timestamp: ev.at,
               steerRunId: ev.runId,
+              ...(attachments !== undefined ? { attachments } : {}),
             },
           ],
         },

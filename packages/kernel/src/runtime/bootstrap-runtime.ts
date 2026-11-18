@@ -1100,7 +1100,18 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
     //   闭包绑 historyService.appendUserChoice（构造在本块前）。
     appendUserChoice: appendUserChoiceForRuntime,
     // P2 steer：插话消息真正注入 run 时落 EventStore，保证历史回放可见。
-    appendUserMessage: (input) => {
+    //   2026-11-18：插话可带图片（「让 Agent 看这一屏」）——转成 image ContentPart
+    //   落库，历史回放 / 气泡渲染才能显示缩略图。
+    appendUserMessage: (input: {
+      sessionId: import('@shanhai/contracts').SessionId;
+      runId: import('@shanhai/contracts').RunId;
+      text: string;
+      images?: readonly {
+        mimeType: string;
+        data: string;
+        source?: import('@shanhai/contracts').ImageSource;
+      }[];
+    }) => {
       try {
         const at = (opts.now?.() ?? new Date()).toISOString();
         historyService.appendUserMessage(
@@ -1109,6 +1120,15 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
           at as import('@shanhai/contracts').IsoTimestamp,
           // P2 steer：带上 runId，历史重放时可识别「插话」并渲染在原输入下方
           input.runId,
+          input.images && input.images.length > 0
+            ? input.images.map((img) => ({
+                type: 'image' as const,
+                mimeType: img.mimeType,
+                data: img.data,
+                // browser_preview（让 Agent 看这一屏）→ 历史回放可区分来源
+                source: img.source ?? ('user_upload' as const),
+              }))
+            : undefined,
         );
       } catch {
         // §0.1 hard rule 10：落库失败不阻断 run

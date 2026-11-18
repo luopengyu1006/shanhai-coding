@@ -17,8 +17,13 @@ import type { BrowserPreviewController } from '../../hooks/useBrowserPreview.ts'
 import { useBrowserPreview } from '../../hooks/useBrowserPreview.ts';
 
 export interface BrowserPreviewPanelProps {
-  /** 「让 Agent 看这一屏」：注入用户消息（由 App 层接 onSend；决策 4） */
-  onAskAgent(text: string): void;
+  /**
+   * 「让 Agent 看这一屏」：携带当前投屏帧直接注入消息（由 App 层接 onSend）。
+   *   2026-11-18：改为把当前帧作为图片附件随消息发出（多模态）——此前只发
+   *   文本让模型自己调 browser_screenshot，而截图门控关闭时模型永远看不到图。
+   *   frame 为 null（未开启投屏/尚无帧）时回退为纯文本。
+   */
+  onAskAgent(text: string, frame: BrowserPreviewController['frame']): void;
 }
 
 const DEVICE_LABEL: Record<BrowserPreviewDevice, string> = {
@@ -36,9 +41,10 @@ const DOWNLOAD_LABEL: Record<'begin' | 'completed' | 'canceled' | 'interrupted',
   interrupted: '已中断',
 };
 
-/** 决策 4：固定文案 —— 意图可审计，模型收到后调 browser_screenshot 走 ADR-0091 视觉链路。 */
+/** 决策 4：固定文案 —— 意图可审计；当前帧已随消息作为图片附件直达（不再依赖
+ *   模型自己调 browser_screenshot —— 图片门控关闭时它根本看不到）。 */
 const ASK_AGENT_TEXT =
-  '请调用 browser_screenshot 截取当前浏览器页面截图，基于截图检查页面状态后继续。';
+  '【让 Agent 看这一屏】消息附带了当前浏览器画面的截图，请直接基于这张截图检查页面状态后继续当前任务。';
 
 export function BrowserPreviewPanel({ onAskAgent }: BrowserPreviewPanelProps): ReactNode {
   const preview = useBrowserPreview();
@@ -51,7 +57,7 @@ export function BrowserPreviewPanel({ onAskAgent }: BrowserPreviewPanelProps): R
  */
 export interface BrowserPreviewViewProps {
   preview: BrowserPreviewController;
-  onAskAgent(text: string): void;
+  onAskAgent(text: string, frame: BrowserPreviewController['frame']): void;
 }
 
 export function BrowserPreviewView({ preview, onAskAgent }: BrowserPreviewViewProps): ReactNode {
@@ -137,9 +143,9 @@ export function BrowserPreviewView({ preview, onAskAgent }: BrowserPreviewViewPr
               <button
                 type="button"
                 className="browser-preview-ask"
-                onClick={() => onAskAgent(ASK_AGENT_TEXT)}
+                onClick={() => onAskAgent(ASK_AGENT_TEXT, preview.frame)}
                 data-testid="browser-preview-ask"
-                title="把「看这一屏」的请求发给 Agent（注入用户消息）"
+                title="把当前画面截图作为附件发给 Agent（运行中会插话进当前任务）"
               >
                 让 Agent 看这一屏
               </button>
@@ -206,7 +212,7 @@ export function BrowserPreviewView({ preview, onAskAgent }: BrowserPreviewViewPr
 export interface BrowserPreviewOverlayProps {
   frame: NonNullable<BrowserPreviewController['frame']>;
   running: boolean;
-  onAskAgent(text: string): void;
+  onAskAgent(text: string, frame: NonNullable<BrowserPreviewController['frame']>): void;
   onClose(): void;
 }
 
@@ -275,9 +281,9 @@ export function BrowserPreviewOverlay({
           <button
             type="button"
             className="browser-preview-ask"
-            onClick={() => onAskAgent(ASK_AGENT_TEXT)}
+            onClick={() => onAskAgent(ASK_AGENT_TEXT, frame)}
             data-testid="browser-preview-overlay-ask"
-            title="把「看这一屏」的请求发给 Agent（注入用户消息）"
+            title="把当前画面截图作为附件发给 Agent（运行中会插话进当前任务）"
           >
             让 Agent 看这一屏
           </button>

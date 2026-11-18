@@ -1172,24 +1172,34 @@ export class IpcRouter {
     const activeRunId = this.activeRunIdOf(sessionId);
     // P2 steer：运行中插话 —— 不打断当前 run，注入下一次 LLM 调用。
     //   没有活跃 run 时退化为普通发送（走下面的排队 / 直接派发）。
-    if (
-      mode === 'steer' &&
-      images.length === 0 &&
-      documents.length === 0 &&
-      activeRunId !== null &&
-      this.steerRun(activeRunId, value)
-    ) {
-      this.steerPending.add(sessionId);
-      this.ensureQueueWatcher(sessionId);
-      return {
-        ok: true,
-        result: { runId: activeRunId, messageId: '', steered: true },
-      };
+    //   2026-11-18：steer 支持图片附件（Ctrl+Enter 附件 / 「让 Agent 看这一屏」）；
+    //   文本附件（documents）仍只在空闲时派发 ——PendingInput 不持久化附件。
+    if (mode === 'steer' && documents.length === 0 && activeRunId !== null) {
+      if (this.steerRun(activeRunId, value, images)) {
+        this.steerPending.add(sessionId);
+        this.ensureQueueWatcher(sessionId);
+        return {
+          ok: true,
+          result: { runId: activeRunId, messageId: '', steered: true },
+        };
+      }
+      // steer 注入失败（run 恰好收尾）→ 带附件时不走纯文本排队，走下面的拒绝分支
+      if (images.length > 0) {
+        return {
+          ok: false,
+          error: makeError(
+            'E_BAD_REQUEST',
+            'session.send: 插话未生效（任务刚结束），附件不会被排队；请重新发送',
+            false,
+          ),
+        };
+      }
     }
     // ask_user 挂起时 run 已经收尾（activeRunId=null），但用户应先回答问题卡。
     //   此时新消息入队，等 resume / cancel / timeout 后再派发。
     const awaitingUser = this.orchestratorStateOf(sessionId) === 'awaiting_user';
-    // 排队 / 插话通道只承载文本（PendingInput 未持久化附件）。
+    // 排队通道只承载文本（PendingInput 未持久化附件）。仅剩这一种路径会拒绝附件：
+    //   运行中普通发送 / queue / ask_user 挂起 —— steer 带图在上面已经单独放行。
     //   带任何附件时显式拒绝，避免用户以为附件已排队、实际被静默丢弃。
     if (
       (images.length > 0 || documents.length > 0) &&
@@ -1199,7 +1209,9 @@ export class IpcRouter {
         ok: false,
         error: makeError(
           'E_BAD_REQUEST',
-          'session.send: 当前会话正在运行，暂不支持发送附件；请等本轮结束后再发送',
+          mode === 'queue' || (activeRunId !== null && mode !== 'steer')
+            ? 'session.send: 当前会话正在运行，暂不支持排队发送附件；请用 Ctrl+Enter 插话（支持图片），或等本轮结束后再发送'
+            : 'session.send: 当前会话正在等待用户回答，暂不支持发送附件；请先回答问题卡',
           false,
         ),
       };
@@ -1336,13 +1348,32 @@ export class IpcRouter {
     return typeof orch.getActiveRunId === 'function' ? orch.getActiveRunId(sessionId) : null;
   }
 
-  /** P2：向活跃 run 插话；orchestrator 不支持时返回 false（调用方退化到排队）。 */
-  private steerRun(runId: RunId, text: string): boolean {
+  /** P2：向活跃 run 插话；orchestrator 不支持时返回 false（调用方退化到排队）。
+   *    2026-11-18：支持携带图片（「让 Agent 看这一屏」/ Ctrl+Enter 附件）。 */
+  private steerRun(
+    runId: RunId,
+    text: string,
+    images: readonly IncomingImageAttachment[],
+  ): boolean {
     const orch = this.runtime.orchestrator as unknown as {
-      steer?: (rid: RunId, text: string) => boolean;
+      steer?: (
+        rid: RunId,
+        text: string,
+        images?: readonly { mimeType: string; data: string; source?: string }[],
+      ) => boolean;
     };
     try {
-      return typeof orch.steer === 'function' ? orch.steer(runId, text) : false;
+      return typeof orch.steer === 'function'
+        ? orch.steer(
+            runId,
+            text,
+            images.map((img) => ({
+              mimeType: img.mimeType,
+              data: img.data,
+              ...(img.source !== undefined ? { source: img.source } : {}),
+            })),
+          )
+        : false;
     } catch {
       return false;
     }
@@ -1351,12 +1382,16 @@ export class IpcRouter {
   /**
    * P2：run 收尾时收回「插话了但没来得及生效」的消息，转成该会话的排队消息。
    *   避免用户消息静默丢失。
+   *   2026-11-18：带图片的插话无法进 PendingInput（纯文本）——文本照常回收，
+   *   并显式标注图片已丢弃（绝不静默丢图）。
    */
   private recoverUndeliveredSteers(sessionId: SessionId, runId: RunId): void {
     const orch = this.runtime.orchestrator as unknown as {
-      takeUndeliveredSteers?: (rid: RunId) => string[];
+      takeUndeliveredSteers?: (
+        rid: RunId,
+      ) => Array<{ text: string; images?: Array<{ mimeType: string; data: string }> }>;
     };
-    let leftover: string[] = [];
+    let leftover: Array<{ text: string; images?: Array<{ mimeType: string; data: string }> }> = [];
     try {
       leftover =
         typeof orch.takeUndeliveredSteers === 'function' ? orch.takeUndeliveredSteers(runId) : [];
@@ -1364,7 +1399,15 @@ export class IpcRouter {
       leftover = [];
     }
     if (leftover.length === 0) return;
-    for (const item of leftover) this.inputQueue.enqueue(sessionId, item);
+    for (const item of leftover) {
+      const hadImages = (item.images?.length ?? 0) > 0;
+      this.inputQueue.enqueue(
+        sessionId,
+        hadImages && item.text.length > 0
+          ? `${item.text}\n（注：这条插话在生效前任务已结束，附带的图片没有送达；请重新发送带图消息）`
+          : item.text,
+      );
+    }
     this.emitPendingInputs(sessionId);
   }
 
@@ -4738,7 +4781,9 @@ interface IncomingImageAttachment {
   kind: 'image';
   name: string;
   mimeType: string;
-  /** 纯 base64（不含 `data:` 前缀） */
+  /** 2026-11-18：图片来源（让 Agent 看这一屏 = browser_preview）；缺省 user_upload。 */
+  source?: 'user_upload' | 'clipboard' | 'screenshot' | 'browser_preview';
+  /** 纯 base64（不含 `data:` 前缀）、但 */
   data: string;
 }
 
@@ -4759,16 +4804,27 @@ function normalizeSendAttachments(raw: unknown): IncomingImageAttachment[] {
   for (const item of raw) {
     if (out.length >= MAX_SEND_IMAGES) break;
     if (!item || typeof item !== 'object') continue;
-    const a = item as { kind?: unknown; name?: unknown; mimeType?: unknown; data?: unknown };
+    const a = item as {
+      kind?: unknown;
+      name?: unknown;
+      mimeType?: unknown;
+      data?: unknown;
+      source?: unknown;
+    };
     if (a.kind !== 'image') continue;
     if (typeof a.mimeType !== 'string' || !SEND_IMAGE_MIME_RE.test(a.mimeType)) continue;
     if (typeof a.data !== 'string' || a.data.length === 0) continue;
     if (a.data.length > MAX_SEND_IMAGE_BASE64) continue;
+    const source =
+      a.source === 'browser_preview' || a.source === 'clipboard' || a.source === 'screenshot'
+        ? a.source
+        : undefined;
     out.push({
       kind: 'image',
       name: typeof a.name === 'string' && a.name.length > 0 ? a.name : `图片 ${out.length + 1}`,
       mimeType: a.mimeType,
       data: a.data,
+      ...(source !== undefined ? { source } : {}),
     });
   }
   return out;

@@ -403,11 +403,14 @@ export interface OrchestratorDeps {
   /**
    * P2 steer：插话消息真正注入 run 时，把它作为一条正式 user message 落 EventStore，
    *   保证重启 / 切会话后的历史回放也能看到。不注入时只进 prompt transcript。
+   *   2026-11-18：images 非空 = 插话带图（「让 Agent 看这一屏」），落库时要带上
+   *   image parts（历史回放才能显示缩略图）。
    */
   appendUserMessage?: (input: {
     sessionId: import('@shanhai/contracts').SessionId;
     runId: import('@shanhai/contracts').RunId;
     text: string;
+    images?: readonly SteerImage[];
   }) => void;
 }
 
@@ -444,20 +447,58 @@ export function buildSteerPromptContent(texts: readonly string[]): string {
   return `[运行中插话 · 对当前任务的补充或修正，请以最新指令为准]\n${body}`;
 }
 
+/** 插话携带的图片（base64，不含 data: 前缀）；source 影响 message 落库标注。 */
+export interface SteerImage {
+  mimeType: string;
+  data: string;
+  source?: import('@shanhai/contracts').ImageSource;
+}
+
+/** 一条插话：文本（可空但有图）+ 可选图片附件。2026-11-18「让 Agent 看这一屏」。 */
+export interface SteerEntry {
+  text: string;
+  images?: readonly SteerImage[];
+}
+
+/** entry 是否带图片（决定注入与落库走哪条路径）。 */
+function steerHasImages(entry: SteerEntry): boolean {
+  return (entry.images?.length ?? 0) > 0;
+}
+
 /**
  * P2 steer：把插话并入 messageLog。
- *   - 末尾已经是纯文本 user 消息（首轮注入常见）→ 直接拼接，避免连续 user；
- *     改动只发生在最尾部，已发送过的前缀不受影响，缓存仍然命中
- *   - 否则新起一条 user 消息
+ *   - 纯文本批量 → 末尾是纯文本 user 时直接拼接（避免连续 user；改动只在最尾部，
+ *     已发送过的前缀不受影响，缓存仍然命中），否则新起一条 user 消息
+ *   - 带图片的 entry → 单独推送一条带 parts 的 user 消息（多模态语义：
+ *     content 是文本 + parts 是 [text, image...]；图片不能并入拼接逻辑）
  */
-export function appendSteerToMessageLog(messageLog: LlmMessage[], texts: readonly string[]): void {
-  const content = buildSteerPromptContent(texts);
-  const last = messageLog[messageLog.length - 1];
-  if (last && last.role === 'user' && typeof last.content === 'string') {
-    last.content = `${last.content}\n\n${content}`;
-    return;
+export function appendSteerToMessageLog(
+  messageLog: LlmMessage[],
+  entries: readonly SteerEntry[],
+): void {
+  const plain = entries.filter((e) => !steerHasImages(e));
+  if (plain.length > 0) {
+    const content = buildSteerPromptContent(plain.map((e) => e.text));
+    const last = messageLog[messageLog.length - 1];
+    if (last && last.role === 'user' && typeof last.content === 'string') {
+      last.content = `${last.content}\n\n${content}`;
+    } else {
+      messageLog.push({ role: 'user', content });
+    }
   }
-  messageLog.push({ role: 'user', content });
+  for (const entry of entries) {
+    if (!steerHasImages(entry)) continue;
+    const content = buildSteerPromptContent([entry.text]);
+    const parts: LlmMessagePart[] = [
+      { type: 'text', text: content },
+      ...(entry.images ?? []).map((img) => ({
+        type: 'image' as const,
+        mimeType: img.mimeType,
+        data: img.data,
+      })),
+    ];
+    messageLog.push({ role: 'user', content, parts });
+  }
 }
 
 export class Orchestrator {
@@ -478,9 +519,10 @@ export class Orchestrator {
    *   - steer() 只写入，不打断当前 run
    *   - runLoop 在「每次 LLM 调用前」取出全部并 append 到 messageLog
    *   - run 收尾仍有剩余 → 移入 undeliveredSteers，由 IPC 层回收成新的排队消息
+   *   - 2026-11-18：entry 可带图片（「让 Agent 看这一屏」）——注入时走多模态 parts
    */
-  private readonly steers = new Map<RunId, string[]>();
-  private readonly undeliveredSteers = new Map<RunId, string[]>();
+  private readonly steers = new Map<RunId, SteerEntry[]>();
+  private readonly undeliveredSteers = new Map<RunId, SteerEntry[]>();
   // docs/PLAN-multi-session-parallel P8：handler 可选收 seq 第二参数（向后兼容）。
   private readonly handlers = new Map<SessionId, Set<(e: AgentEvent, seq?: number) => void>>();
   private readonly runCtxs = new Map<RunId, RunContext>();
@@ -713,14 +755,20 @@ export class Orchestrator {
    *   - 消息进入该 run 的 steer 队列，在**下一次 LLM 调用前**注入 messageLog
    *   - 不打断正在执行的工具、不重启 run
    *   - runId 不再 active（已结束 / 未知）→ 返 false，caller 决定改走排队或直接发送
+   *   - 2026-11-18：支持携带图片（浏览器预览「让 Agent 看这一屏」）——
+   *     文本可空但有图时同样入队
    */
-  steer(runId: RunId, text: string): boolean {
+  steer(runId: RunId, text: string, images?: readonly SteerImage[]): boolean {
     const value = text.trim();
-    if (value.length === 0) return false;
+    const imgs = (images ?? []).filter(
+      (img) => typeof img.data === 'string' && img.data.length > 0,
+    );
+    if (value.length === 0 && imgs.length === 0) return false;
     if (!this.aborts.has(runId)) return false;
     const list = this.steers.get(runId);
-    if (list) list.push(value);
-    else this.steers.set(runId, [value]);
+    const entry: SteerEntry = { text: value, ...(imgs.length > 0 ? { images: imgs } : {}) };
+    if (list) list.push(entry);
+    else this.steers.set(runId, [entry]);
     return true;
   }
 
@@ -729,7 +777,7 @@ export class Orchestrator {
    *   IPC 层在 run.completed 后调用，把它们回收成该会话的排队消息，
    *   避免用户消息静默丢失。
    */
-  takeUndeliveredSteers(runId: RunId): string[] {
+  takeUndeliveredSteers(runId: RunId): SteerEntry[] {
     const leftover = this.undeliveredSteers.get(runId);
     if (!leftover) return [];
     this.undeliveredSteers.delete(runId);
@@ -902,8 +950,8 @@ export class Orchestrator {
   /**
    * P2：把该 run 的插话队列注入 messageLog。
    *   - 在每次 LLM 调用前调用一次；一次取走全部（FIFO 顺序）
-   *   - 同批多条合并成一条 user 消息（编号 + 「插话」标注），避免连续 user
-   *     打断注意力；内容只落在最尾部，不影响前缀缓存
+   *   - 同批多条**纯文本**合并成一条 user 消息（编号 + 「插话」标注），避免连续 user
+   *     打断注意力；内容只落在最尾部，不影响前缀缓存；带图片的 entry 单独成一条
    *   - 落库 / UI 仍按用户原始条目录入（逐条 append + 逐条 steer.applied）
    */
   private applyPendingSteers(
@@ -914,19 +962,34 @@ export class Orchestrator {
   ): void {
     const queued = this.steers.get(runId);
     if (!queued || queued.length === 0) return;
-    const texts = queued.splice(0, queued.length);
+    const entries = queued.splice(0, queued.length);
     this.steers.delete(runId);
-    appendSteerToMessageLog(messageLog, texts);
-    for (const text of texts) {
+    appendSteerToMessageLog(messageLog, entries);
+    for (const entry of entries) {
       try {
-        this.deps.appendUserMessage?.({ sessionId, runId, text });
+        this.deps.appendUserMessage?.({
+          sessionId,
+          runId,
+          text: entry.text,
+          ...(entry.images && entry.images.length > 0 ? { images: entry.images } : {}),
+        });
       } catch {
         // §0.1 hard rule 10：历史落库失败不影响本轮 run
       }
       this.emit(sessionId, {
         kind: 'steer.applied',
         runId,
-        text,
+        text: entry.text,
+        ...(entry.images && entry.images.length > 0
+          ? {
+              attachments: entry.images.map((img, i) => ({
+                kind: 'image' as const,
+                name: `插话截图-${i + 1}`,
+                mimeType: img.mimeType,
+                dataUrl: `data:${img.mimeType};base64,${img.data}`,
+              })),
+            }
+          : {}),
         at: this.deps.now(),
       });
     }

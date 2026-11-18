@@ -34,6 +34,8 @@ export interface ImageAttachment {
   size: number;
   /** data:image/png;base64,... —— 直接给 <img src> 预览 */
   dataUrl: string;
+  /** 图片来源（2026-11-17「让 Agent 看这一屏」）；缺省按用户上传处理 */
+  source?: 'user_upload' | 'clipboard' | 'screenshot' | 'browser_preview';
 }
 
 export interface TextAttachment {
@@ -71,6 +73,8 @@ export interface SendImageAttachment {
   name: string;
   mimeType: string;
   data: string;
+  /** 图片来源：browser_preview（让 Agent 看这一屏）落库时区分标注 */
+  source?: 'user_upload' | 'clipboard' | 'screenshot' | 'browser_preview';
 }
 
 export type SendDocumentAttachment =
@@ -412,7 +416,35 @@ export function toSendImagePayload(attachments: readonly InputAttachment[]): Sen
     const comma = a.dataUrl.indexOf(',');
     const data = comma >= 0 ? a.dataUrl.slice(comma + 1) : a.dataUrl;
     if (data.length === 0) continue;
-    out.push({ kind: 'image', name: a.name, mimeType: a.mimeType, data });
+    out.push({
+      kind: 'image',
+      name: a.name,
+      mimeType: a.mimeType,
+      data,
+      ...(a.source !== undefined ? { source: a.source } : {}),
+    });
   }
   return out;
+}
+
+/**
+ * 浏览器预览帧 → 图片附件（ADR-0092「让 Agent 看这一屏」）。
+ *   frame.src 已是 data:image/jpeg;base64,... 直接复用；size 按 base64 长度估算。
+ */
+export function makeBrowserPreviewFrameAttachment(
+  frame: { src: string; width: number; height: number },
+  index = 0,
+): ImageAttachment {
+  const comma = frame.src.indexOf(',');
+  const base64 = comma >= 0 ? frame.src.slice(comma + 1) : frame.src;
+  return {
+    id: nextAttachmentId('preview'),
+    kind: 'image',
+    name: index > 0 ? `浏览器画面 ${index + 1}.jpeg` : '浏览器画面.jpeg',
+    mimeType: 'image/jpeg',
+    // base64 字符数 × 0.75 ≈ 原始字节（估算，仅显示用）
+    size: Math.round(base64.length * 0.75),
+    dataUrl: frame.src,
+    source: 'browser_preview',
+  };
 }

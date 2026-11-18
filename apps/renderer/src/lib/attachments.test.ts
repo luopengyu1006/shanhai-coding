@@ -5,6 +5,7 @@ import {
   formatAttachmentBytes,
   type ImageAttachment,
   isTextLikeFile,
+  makeBrowserPreviewFrameAttachment,
   makePastedTextAttachment,
   PASTE_TEXT_ATTACH_THRESHOLD,
   type TextAttachment,
@@ -69,6 +70,37 @@ describe('lib/attachments', () => {
     expect(payload).toEqual([
       { kind: 'image', name: 'shot.png', mimeType: 'image/png', data: 'QUJD' },
     ]);
+  });
+
+  it('makeBrowserPreviewFrameAttachment：预览帧 → 浏览器画面附件（让 Agent 看这一屏）', () => {
+    const frame = {
+      src: 'data:image/jpeg;base64,QUJD',
+      width: 1280,
+      height: 800,
+      at: 1,
+    };
+    const a = makeBrowserPreviewFrameAttachment(frame, 0);
+    expect(a.kind).toBe('image');
+    expect(a.mimeType).toBe('image/jpeg');
+    expect(a.dataUrl).toBe(frame.src);
+    expect(a.name).toContain('浏览器画面');
+    // source 落库时区分「浏览器预览帧」与普通上传
+    expect(a.source).toBe('browser_preview');
+  });
+
+  it('toSendImagePayload 透传 source（browser_preview / clipboard）', () => {
+    const frame = {
+      src: 'data:image/jpeg;base64,QUJD',
+      width: 1280,
+      height: 800,
+      at: 1,
+    };
+    const payload = toSendImagePayload([
+      makeBrowserPreviewFrameAttachment(frame),
+      img('data:image/png;base64,QUJD'),
+    ]);
+    expect(payload[0]?.source).toBe('browser_preview');
+    expect(payload[1]?.source).toBeUndefined();
   });
 
   it('estimateDataUrlBytes 计算 base64 原始字节数', () => {
