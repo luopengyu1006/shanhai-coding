@@ -273,6 +273,9 @@ export type IpcChannel =
   //   绕开通用 shanhai.tool.invoke，避免 renderer 绕过 Guard 任意调工具）。
   //   投屏帧 / 下载事件走独立推送通道 shanhai.browser.preview.event（mission.event 同型）。
   | 'shanhai.browser.preview'
+  // ADR-0094 — 终端镜像控制（窄通道：list/attach/detach/input/resize/kill/snapshot；
+  //   接管仲裁 owner=user 时 terminal_send 被拒。输出流走 shanhai.terminal.event 推送）。
+  | 'shanhai.terminal.control'
   // §remote-settings — 飞书远程机器人配置（desktop 主进程直挂，IPC_ROUTER_SKIPLIST）
   | 'shanhai.remoteSettings.get'
   | 'shanhai.remoteSettings.set'
@@ -1051,6 +1054,8 @@ export const IPC_WHITELIST: readonly IpcChannel[] = [
   'shanhai.mcp.tools',
   // Wave 3c / ADR-0092 — 浏览器预览投屏控制（窄通道）
   'shanhai.browser.preview',
+  // ADR-0094 — 终端镜像面板控制（窄通道：list/attach/detach/input/resize/kill/snapshot）
+  'shanhai.terminal.control',
   // v1.83+ 阶段 D — 自定义标题栏窗口控制（白名单内仍允许 preload invoke 校验 + 类型安全）
   'shanhai.window.minimize',
   'shanhai.window.unmaximize',
@@ -1602,6 +1607,57 @@ export interface BrowserDownloadEventPayload {
 }
 
 export type BrowserPreviewEventPayload = BrowserPreviewFramePayload | BrowserDownloadEventPayload;
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 终端镜像（ADR-0094）—— desktop 右栏「终端镜像」面板
+//
+//   控制：invoke 'shanhai.terminal.control'（窄通道；desktop 主进程直调
+//         kernel 的 TerminalsServiceHandle，不经 pool、不进 MCP）；
+//   推送：webContents.send('shanhai.terminal.event', payload)
+//         —— 与 shanhai.browser.preview.event 同型专用推送通道，不进
+//         shanhai.event 信封、不落 SQLite（输出流是高频 UI 流）。
+//   接管（决策 3）：attach → owner='user'，terminal_send 被拒；detach 交还。
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** 'shanhai.terminal.control' params */
+export interface TerminalControlParams {
+  action: 'list' | 'attach' | 'detach' | 'input' | 'resize' | 'kill' | 'snapshot';
+  sessionId: string;
+  terminalId?: string;
+  /** action='input'：键盘写回 stdin 的原始按键序列（含控制字符，如 \r / \x03） */
+  data?: string;
+  cols?: number;
+  rows?: number;
+}
+
+/** 'shanhai.terminal.control' result */
+export interface TerminalControlResult {
+  ok: true;
+  /** 人读回执（与 BrowserPreviewControlResult.text 同型） */
+  text: string;
+  /** list / attach / detach 后的活跃终端视图（面板据此刷新标签与状态） */
+  terminals?: import('./tool.ts').TerminalSessionInfo[];
+  /** snapshot 后的清洗尾部文本（面板重挂载时重建 xterm 内容） */
+  snapshot?: { terminalId: string; data: string; backend: string };
+}
+
+/** 输出流（'shanhai.terminal.event' 推送）：原始 ANSI 流，xterm.js 直吃。 */
+export interface TerminalOutputEventPayload {
+  kind: 'output';
+  sessionId: string;
+  terminalId: string;
+  data: string;
+  at: number;
+}
+
+/** 状态变化（'shanhai.terminal.event' 推送）：alive/exit/owner 变化后的全量视图。 */
+export interface TerminalStateEventPayload {
+  kind: 'state';
+  sessionId: string;
+  terminal: import('./tool.ts').TerminalSessionInfo;
+}
+
+export type TerminalEventPayload = TerminalOutputEventPayload | TerminalStateEventPayload;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // 工作区（项目目录）绑定 —— 选择目录 / 多项目切换

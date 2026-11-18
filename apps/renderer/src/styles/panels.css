@@ -3855,3 +3855,123 @@
   line-height: 1.6;
   color: var(--zh-ink-mute);
 }
+
+/* ─── ADR-0094：终端镜像面板（与浏览器预览同风格：标题 + 印章式小按钮） ─── */
+
+.terminal-mirror-title {
+  color: var(--zh-bronze-strong);
+}
+
+.terminal-mirror-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+/* 印章式小按钮：与 .browser-preview-toggle 同型（grid 居中单字） */
+.terminal-mirror-btn {
+  background: transparent;
+  border: 1px solid var(--zh-ink-dim);
+  border-radius: var(--zh-r-1);
+  color: var(--zh-ink-soft);
+  height: 22px;
+  padding: 0 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  line-height: 1;
+  font-family: var(--zh-font-serif);
+  font-size: 11px;
+  cursor: pointer;
+  transition:
+    color var(--zh-motion-fast) var(--zh-ease),
+    border-color var(--zh-motion-fast) var(--zh-ease);
+}
+
+.terminal-mirror-btn:hover:not(:disabled) {
+  color: var(--zh-bronze-strong);
+  border-color: var(--zh-bronze);
+}
+
+.terminal-mirror-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+/* 接管中：印章点亮（朱砂）—— 模型写入被拒的视觉状态 */
+.terminal-mirror-owner--user {
+  color: var(--zh-vermilion);
+  border-color: var(--zh-vermilion);
+  background: var(--zh-vermilion-tint);
+}
+
+.terminal-mirror-kill:hover:not(:disabled) {
+  color: var(--zh-err);
+  border-color: rgba(229, 122, 107, 0.6);
+}
+
+.terminal-mirror-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-bottom: var(--zh-s-2);
+}
+
+.terminal-mirror-tab {
+  background: transparent;
+  border: 1px solid var(--zh-ink-faint);
+  border-radius: var(--zh-r-1);
+  color: var(--zh-ink-mute);
+  font-size: 10px;
+  padding: 2px 6px;
+  cursor: pointer;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.terminal-mirror-tab.active {
+  color: var(--zh-bronze-strong);
+  border-color: var(--zh-bronze);
+}
+
+.terminal-mirror-tab[data-owner="user"] {
+  color: var(--zh-vermilion);
+  border-color: var(--zh-vermilion);
+}
+
+.terminal-mirror-viewport {
+  border: 1px solid var(--zh-ink-faint);
+  border-radius: var(--zh-r-1);
+  background: #0b0c10;
+  padding: 4px;
+  overflow: hidden;
+  margin-bottom: var(--zh-s-2);
+}
+
+/* 接管中：边框点亮，接管态一眼可辨 */
+.terminal-mirror-viewport[data-attached="on"] {
+  border-color: var(--zh-vermilion);
+}
+
+.terminal-mirror-host .xterm {
+  height: 100%;
+  padding: 2px;
+}
+
+.terminal-mirror-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.terminal-mirror-meta {
+  font-size: 10px;
+}
+
+/* 「让 Agent 看这一屏」：与 .browser-preview-ask 同型宽按钮 */
+.terminal-mirror-ask {
+  flex: none;
+}

@@ -22,92 +22,106 @@ function isPackagedApp() {
   return __dirname.includes('app.asar');
 }
 
-// §19 M6-02 / ADR-0074：better-sqlite3 Electron ABI 覆盖。
+// §19 M6-02 / ADR-0074 + ADR-0094：原生模块 Electron ABI 覆盖（better-sqlite3 + node-pty）。
 //
-//   pnpm 11 isolated linker 把 better-sqlite3 物理放在 .pnpm 共享目录，
-//   desktop 与 storage 都通过 symlink 引用同一份 .node。
-//   storage 单测要 Node ABI (127)，desktop 进程要 Electron ABI (130) ——
+//   pnpm 11 isolated linker 把原生模块物理放在 .pnpm 共享目录，
+//   多个包通过 symlink 引用同一份 .node。
+//   Node 侧（CLI / pnpm test）要 Node ABI (127)，Electron 主进程要 Electron ABI (130) ——
 //   不可能一份 .node 同时满足。
 //
 //   解决：Electron 进程内（仅 Electron 进程）启动最早期把共享 .pnpm 目录里的
-//     build/Release/better_sqlite3.node
+//     build/Release/<bin>.node
 //   临时覆盖成 Electron ABI 版本（rebuild-electron.cjs 已编好并落到
-//   desktop/.cache/electron-rebuild/）。Node 进程下 storage 单测看到的还是
+//   desktop/.cache/electron-rebuild/）。Node 进程下单测看到的还是
 //   原版 Node ABI .node，互不影响。
 //
 //   进程退出前恢复（包含 SIGINT / uncaughtException）—— 否则下次 pnpm verify
-//   storage 单测会因 ABI 不匹配全部挂掉。
-(function installBetterSqlite3AbiSwap() {
+//   单测会因 ABI 不匹配全部挂掉。
+//
+//   模块清单（ADR-0094 起）：
+//     · better-sqlite3（硬依赖，从 storage 包解析）—— 缺失时跳过，启动后真 require 再报；
+//     · node-pty（tools-builtin optionalDependencies，ADR-0094 终端 PTY backend）
+//       —— optional=true：缺 Electron ABI cache 时静默跳过，TerminalService
+//       动态 require 失败自动降级子进程 backend，不阻塞启动。
+(function installNativeAbiSwap() {
   // 仅 Electron 主进程做这件事（utility / renderer 不需要，原生模块只在主进程加载）
   if (process.type !== 'browser') return;
-  // 打包态直接跳过：这只是开发期 hack（让 storage 单测的 Node ABI 与 Electron ABI
+  // 打包态直接跳过：这只是开发期 hack（让 Node 侧单测的 Node ABI 与 Electron ABI
   // 共用一份 .pnpm 产物）。安装目录通常不可写，且 asar 内也没有 .cache/ 与兄弟包，
-  // 跑下去只会在用户机器上抛 EPERM。
+  // 跑下去只会在用户机器上抛 EPERM。打包期 ABI 对齐由 after-pack.cjs 负责。
   if (isPackagedApp()) return;
   const path = require('node:path');
   const fs = require('node:fs');
   const { createRequire } = require('node:module');
   const desktopDir = __dirname;
-  const electronAbiCache = path.join(
-    desktopDir,
-    '.cache',
-    'electron-rebuild',
-    'better_sqlite3.node.electron-33.0.0',
-  );
-  if (!fs.existsSync(electronAbiCache)) {
-    // 还没跑过 rebuild-electron.cjs：放过（让 .pnpm 的 Node ABI 仍可用，
-    // 后续 require 时再 ERR_DLOPEN_FAILED 由 main 逻辑报错）
-    return;
-  }
-  // 解析 .pnpm 共享目录里的 better-sqlite3 物理路径
-  //   从 storage 包目录（直接依赖 better-sqlite3）起 createRequire；
-  //   从 desktop 包起会失败（desktop 不直接依赖 better-sqlite3）。
-  const storagePkg = path.join(desktopDir, '..', 'storage', 'package.json');
-  const req = createRequire(storagePkg);
-  let bsPkgPath;
-  try {
-    bsPkgPath = req.resolve('better-sqlite3/package.json');
-  } catch {
-    return;
-  }
-  const bsDir = path.dirname(bsPkgPath);
-  const sharedNodeFile = path.join(bsDir, 'build', 'Release', 'better_sqlite3.node');
-  if (!fs.existsSync(sharedNodeFile)) return;
-  const backup = `${sharedNodeFile}.node-abi.bak`;
-  //   备份必须取自权威的 Node-ABI 源（.cache/electron-rebuild/*.node-abi.bak），
-  //   不能直接拷 sharedNodeFile —— pnpm 11 isolated linker 下 desktop 与 storage
-  //   的 node_modules/better-sqlite3 都是 .pnpm 共享目录的 junction（同一物理文件），
-  //   rebuild-electron.cjs 把 Electron ABI 写进去后，sharedNodeFile 已经是 Electron ABI。
-  //   直接拷它会把 Electron ABI 当成"备份"，退出时还原回去后 Node 侧
-  //   require('better-sqlite3') 必然 NODE_MODULE_VERSION 错配（130 vs 127）。
-  const nodeAbiBackup = path.join(
-    desktopDir,
-    '.cache',
-    'electron-rebuild',
-    'better_sqlite3.node.node-abi.bak',
-  );
-  if (fs.existsSync(nodeAbiBackup)) {
-    fs.copyFileSync(nodeAbiBackup, backup);
-  } else if (!fs.existsSync(backup)) {
-    fs.copyFileSync(sharedNodeFile, backup);
-  }
-  fs.copyFileSync(electronAbiCache, sharedNodeFile);
-  console.error(
-    `[shanhai:bs-swap] better-sqlite3 → Electron ABI (${fs.statSync(sharedNodeFile).size} bytes)`,
-  );
-  const restore = () => {
-    try {
-      if (fs.existsSync(backup)) fs.copyFileSync(backup, sharedNodeFile);
-    } catch {
-      // 静默：shell 退出会重置工作区
+  const cacheDir = path.join(desktopDir, '.cache', 'electron-rebuild');
+  const electronVersion = process.versions.electron;
+  if (!electronVersion) return;
+
+  // 模块清单：ownerPkg = 声明该依赖的 workspace 包（从其 package.json 起解析物理路径）
+  const MODULES = [
+    {
+      ownerPkg: 'storage',
+      moduleId: 'better-sqlite3',
+      bin: 'better_sqlite3.node',
+      optional: false,
+    },
+    { ownerPkg: 'tools-builtin', moduleId: 'node-pty', bin: 'pty.node', optional: true },
+  ];
+
+  for (const mod of MODULES) {
+    const electronAbiCache = path.join(cacheDir, `${mod.bin}.electron-${electronVersion}`);
+    if (!fs.existsSync(electronAbiCache)) {
+      // 还没跑过 rebuild-electron.cjs：放过（让 .pnpm 的 Node ABI 仍可用）。
+      //   node-pty 是 optional —— PTY backend 降级子进程，不打印错误；
+      //   better-sqlite3 后续 require 时再 ERR_DLOPEN_FAILED 由 main 逻辑报错。
+      if (mod.optional) continue;
+      return;
     }
-  };
-  process.on('exit', restore);
-  for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP', 'SIGBREAK']) {
-    process.on(sig, () => {
-      restore();
-      process.exit(130);
-    });
+    // 解析 .pnpm 共享目录里的物理路径：从声明依赖的包（ownerPkg）起 createRequire。
+    const ownerPkgJson = path.join(desktopDir, '..', mod.ownerPkg, 'package.json');
+    if (!fs.existsSync(ownerPkgJson)) continue;
+    const req = createRequire(ownerPkgJson);
+    let modPkgPath;
+    try {
+      modPkgPath = req.resolve(`${mod.moduleId}/package.json`);
+    } catch {
+      continue; // 未安装（node-pty optional 场景）
+    }
+    const modDir = path.dirname(modPkgPath);
+    const sharedNodeFile = path.join(modDir, 'build', 'Release', mod.bin);
+    if (!fs.existsSync(sharedNodeFile)) continue;
+    const backup = `${sharedNodeFile}.node-abi.bak`;
+    //   备份必须取自权威的 Node-ABI 源（.cache/electron-rebuild/*.node-abi.bak），
+    //   不能直接拷 sharedNodeFile —— pnpm 11 isolated linker 下引用方看到的都是
+    //   .pnpm 共享目录的 junction（同一物理文件），rebuild-electron.cjs 把
+    //   Electron ABI 写进去后 sharedNodeFile 可能已经是 Electron ABI。
+    //   直接拷它会把 Electron ABI 当成"备份"，退出时还原回去后 Node 侧
+    //   require 必然 NODE_MODULE_VERSION 错配（130 vs 127）。
+    const nodeAbiBackup = path.join(cacheDir, `${mod.bin}.node-abi.bak`);
+    if (fs.existsSync(nodeAbiBackup)) {
+      fs.copyFileSync(nodeAbiBackup, backup);
+    } else if (!fs.existsSync(backup)) {
+      fs.copyFileSync(sharedNodeFile, backup);
+    }
+    fs.copyFileSync(electronAbiCache, sharedNodeFile);
+    console.error(
+      `[shanhai:native-swap] ${mod.moduleId} → Electron ABI (${fs.statSync(sharedNodeFile).size} bytes)`,
+    );
+    const restore = () => {
+      try {
+        if (fs.existsSync(backup)) fs.copyFileSync(backup, sharedNodeFile);
+      } catch {
+        // 静默：shell 退出会重置工作区
+      }
+    };
+    process.on('exit', restore);
+    for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP', 'SIGBREAK']) {
+      process.on(sig, () => {
+        restore();
+        process.exit(130);
+      });
+    }
   }
 })();
 

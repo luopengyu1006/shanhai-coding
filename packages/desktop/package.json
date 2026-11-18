@@ -25,7 +25,8 @@
     "lint": "biome check ."
   },
   "dependencies": {
-    "better-sqlite3": "^11.3.0"
+    "better-sqlite3": "^11.3.0",
+    "node-pty": "^1.1.0-beta34"
   },
   "devDependencies": {
     "@shanhai/cli": "workspace:*",
@@ -56,6 +57,7 @@
       "resources/models/**",
       "node_modules/web-tree-sitter/**",
       "node_modules/better-sqlite3/**",
+      "node_modules/node-pty/**",
       "node_modules/sqlite-vec/**"
     ],
     "files": [

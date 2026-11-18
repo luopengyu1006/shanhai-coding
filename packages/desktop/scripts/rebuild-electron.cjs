@@ -1,19 +1,22 @@
 #!/usr/bin/env node
-// §19 M6-02 / ADR-0073 · 原生模块 rebuild 流水线（最小单模块落地版）
+// §19 M6-02 / ADR-0073 + ADR-0094 · 原生模块 rebuild 流水线
 //
-// 范围：仅 better-sqlite3（仓库唯一真接的 native module）。
-//       其它（node-pty / sqlite-vec / onnxruntime）SPEC 列出但仓库未装，留后续卡。
+// 范围：better-sqlite3（硬依赖）+ node-pty（ADR-0094 终端 PTY，optional）。
+//       sqlite-vec / onnxruntime SPEC 列出但仓库未装，留后续卡。
 //
 // 策略（避免 Node/Electron 双 ABI 互毁）：
-//   1) Node ABI 版本 (127) 的 .node 留在 storage 包的依赖里 —— CLI / pnpm test 用；
-//   2) 用 prebuild-install 在隔离 cwd 拉 Electron ABI (130) 预编版；
-//   3) 把 Electron ABI 版落点改到 packages/desktop/node_modules/better-sqlite3/build/Release/
-//      —— Node module resolution 解析时 desktop 端 nested copy 优先被命中
-//        （pnpm isolated linker 行为：require('better-sqlite3') from packages/desktop/*
-//         解析路径为 packages/desktop/node_modules/better-sqlite3/...）
-//   4) 整个过程幂等：cache 命中时跳过 prebuild-install 网络请求。
+//   1) Node ABI 版本 (127) 的 .node 留在依赖包的 .pnpm 共享目录里 —— CLI / pnpm test 用；
+//   2) 用 @electron/rebuild 真实本地编译 Electron ABI (130) 版（需 MSVC + Electron headers）；
+//   3) Electron ABI 版落点 .cache/electron-rebuild/<bin>.electron-<version>；
+//      dev 态运行时由 electron-main.cjs 的 swap hook 覆盖到共享目录，
+//      打包态由 after-pack.cjs 覆盖到 app.asar.unpacked；
+//   4) 编完立刻从权威 backup 还原共享目录为 Node ABI，保证 pnpm verify 不动 Node ABI；
+//   5) 整个过程幂等：cache 命中时跳过编译。
 //
-// §0.1 hard rule 9：不接 sqlite-vec / onnxruntime / node-pty（未装）。
+// node-pty 差异（ADR-0094）：声明在 tools-builtin optionalDependencies，
+//       未安装 / 编译失败时 warn + 跳过（TerminalService 动态 require 失败自动
+//       降级子进程 backend），不阻塞 better-sqlite3 主流程。
+//
 // §0.1 hard rule 5 严格类型：写 JSON 校验 manifest。
 // §0.1 hard rule 10 实证：编完真跑 `pnpm dev` 验启动 + `pnpm verify` 验不动 Node ABI。
 
@@ -144,7 +147,69 @@ async function main() {
     log(`installed Electron-ABI .node -> ${desktopBsBuild}`);
   }
 
-  // 7) 写 manifest
+  // 7) ADR-0094：node-pty（终端 PTY backend）—— optional，失败不阻塞
+  const toolsBuiltinPkg = resolve(desktopDir, '..', 'tools-builtin');
+  const ptyResult = { status: 'skipped', reason: '' };
+  let ptySharedBuild = null;
+  try {
+    const ptyPkgPath = requireFromHere.resolve('node-pty/package.json', {
+      paths: [toolsBuiltinPkg],
+    });
+    const ptyDir = dirname(ptyPkgPath);
+    ptySharedBuild = join(ptyDir, 'build', 'Release', 'pty.node');
+    if (!existsSync(ptySharedBuild)) {
+      ptyResult.reason = `node-pty installed but ${ptySharedBuild} missing (build skipped?)`;
+      log(`[node-pty] ${ptyResult.reason} — PTY backend degrades to subprocess`);
+    } else {
+      const ptyElectronCached = join(cacheDir, `pty.node.electron-${electronVersion}`);
+      const ptyNodeAbiBackup = join(cacheDir, `pty.node.node-abi.bak`);
+      if (!existsSync(ptyNodeAbiBackup)) {
+        copyFileSync(ptySharedBuild, ptyNodeAbiBackup);
+        log(`[node-pty] backup Node-ABI .node -> ${ptyNodeAbiBackup}`);
+      }
+      if (!existsSync(ptyElectronCached)) {
+        log('[node-pty] no prebuilt — fallback to @electron/rebuild (MSVC + Electron headers)');
+        const { rebuild } = requireFromHere('@electron/rebuild');
+        const ptyStart = Date.now();
+        await rebuild({
+          buildPath: toolsBuiltinPkg,
+          electronVersion,
+          onlyModules: ['node-pty'],
+          force: true,
+          headerURL: 'https://www.electronjs.org/headers',
+          mode: 'sequential',
+        });
+        // rebuild 把产物覆盖到 .pnpm 共享目录 —— 立刻 cache + 还原 Node ABI
+        copyFileSync(ptySharedBuild, ptyElectronCached);
+        copyFileSync(ptyNodeAbiBackup, ptySharedBuild);
+        log(
+          `[node-pty] @electron/rebuild produced Electron-ABI pty.node in ${Date.now() - ptyStart}ms`,
+        );
+      } else {
+        log(`[node-pty] Electron-ABI .node cache hit: ${ptyElectronCached}`);
+      }
+      ptyResult.status = 'ok';
+    }
+  } catch (e) {
+    // optional：node-pty 未装 / 编译失败 → 降级子进程 backend，不阻塞主流程
+    ptyResult.status = 'degraded';
+    ptyResult.reason = e?.message ?? String(e);
+    log(
+      `[node-pty] rebuild skipped/degraded: ${ptyResult.reason} — TerminalService falls back to subprocess`,
+    );
+    // 若 rebuild 中途覆盖了共享目录，立刻还原 Node ABI
+    try {
+      const ptyNodeAbiBackup = join(cacheDir, `pty.node.node-abi.bak`);
+      if (ptySharedBuild !== null && existsSync(ptyNodeAbiBackup) && existsSync(ptySharedBuild)) {
+        copyFileSync(ptyNodeAbiBackup, ptySharedBuild);
+        log('[node-pty] restored Node-ABI .node after failure');
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+
+  // 8) 写 manifest
   const manifest = {
     rebuiltAt: new Date().toISOString(),
     electronVersion,
@@ -158,6 +223,17 @@ async function main() {
         electronAbiInstalled: desktopBsBuild,
         sizeBytes: readFileSync(electronBsCached).byteLength,
       },
+      'node-pty':
+        ptyResult.status === 'ok'
+          ? {
+              status: 'ok',
+              electronAbiSource: join(cacheDir, `pty.node.electron-${electronVersion}`),
+            }
+          : {
+              status: ptyResult.status,
+              reason: ptyResult.reason,
+              note: 'ADR-0094: PTY backend degrades to subprocess; terminal tools still work',
+            },
     },
     nodeAbiPreserved: true,
     status: 'ok',
@@ -186,6 +262,7 @@ async function restoreNodeAbi() {
   }
   //   Electron 进程刚被强杀时，Windows 上 .node 可能还被占用（EBUSY / EPERM）。
   //   重试一小段时间，等句柄释放。
+  let restored = false;
   let lastErr;
   for (let i = 0; i < 20; i++) {
     try {
@@ -193,13 +270,36 @@ async function restoreNodeAbi() {
       log(
         `restored Node-ABI .node -> ${sharedNodeFile} (${readFileSync(sharedNodeFile).byteLength} bytes) from ${source}`,
       );
-      return;
+      restored = true;
+      break;
     } catch (e) {
       lastErr = e;
       await new Promise((r) => setTimeout(r, 250));
     }
   }
-  log(`FAILED to restore Node-ABI .node -> ${sharedNodeFile}: ${lastErr?.message ?? lastErr}`);
+  if (!restored) {
+    log(`FAILED to restore Node-ABI .node -> ${sharedNodeFile}: ${lastErr?.message ?? lastErr}`);
+  }
+  // ADR-0094：node-pty 同型还原（optional —— 缺 backup 静默跳过）
+  try {
+    const toolsBuiltinPkg = resolve(desktopDir, '..', 'tools-builtin');
+    const ptyPkgPath = req.resolve('node-pty/package.json', { paths: [toolsBuiltinPkg] });
+    const ptyShared = join(dirname(ptyPkgPath), 'build', 'Release', 'pty.node');
+    const ptyBackup = join(cacheDir, 'pty.node.node-abi.bak');
+    if (existsSync(ptyShared) && existsSync(ptyBackup)) {
+      for (let i = 0; i < 20; i++) {
+        try {
+          copyFileSync(ptyBackup, ptyShared);
+          log(`restored Node-ABI pty.node -> ${ptyShared}`);
+          break;
+        } catch {
+          await new Promise((r) => setTimeout(r, 250));
+        }
+      }
+    }
+  } catch {
+    /* node-pty 未装：跳过 */
+  }
 }
 
 if (process.argv[2] === 'restore-node-abi') {

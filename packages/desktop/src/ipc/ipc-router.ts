@@ -67,6 +67,8 @@ import type {
   SpanView,
   TaskId,
   TaskRun,
+  TerminalControlParams,
+  TerminalControlResult,
   ToolCallId,
   TraceGetResult,
   TraceListResult,
@@ -513,6 +515,8 @@ export class IpcRouter {
       channel !== 'shanhai.mcp.tools' &&
       // Wave 3c / ADR-0092：浏览器预览投屏控制（转发 MCP browser_preview 工具，不需 pool）
       channel !== 'shanhai.browser.preview' &&
+      // ADR-0094：终端镜像控制（直调 runtime.terminals 服务，不需 pool —— 面板随时可查）
+      channel !== 'shanhai.terminal.control' &&
       // §C+.7 — 标题生成：纯计算（截断 / 后续接 LLM），不持有 session 锁，不需 pool
       channel !== 'shanhai.session.title.generate' &&
       // P2-9 — todo 快照：直接读 working_memory 表，不需 pool
@@ -709,6 +713,9 @@ export class IpcRouter {
       // Wave 3c / ADR-0092：浏览器预览投屏控制（窄通道 → browser server 的 browser_preview 工具）
       case 'shanhai.browser.preview':
         return this.handleBrowserPreview(envObj);
+      // ADR-0094：终端镜像控制（窄通道 → runtime.terminals 服务：list/attach/detach/input/resize/kill/snapshot）
+      case 'shanhai.terminal.control':
+        return this.handleTerminalControl(envObj);
       // §B.6 阶段：补齐白名单中尚未实现的 6 个 case（返回 E_NOT_READY）
       //   后续 §B 后续 PR 把这些 case 接到真实 runtime handler。
       case 'shanhai.session.create':
@@ -4622,6 +4629,190 @@ export class IpcRouter {
     });
     const out: McpToolsResult = { serverId, tools };
     return { ok: true, result: out };
+  }
+
+  // ─── ADR-0094：终端镜像控制（窄通道） ─────────────────────────────
+
+  /** 窄通道动作白名单：防 renderer 透传任意动作。 */
+  private static readonly TERMINAL_CONTROL_ACTIONS = new Set([
+    'list',
+    'attach',
+    'detach',
+    'input',
+    'resize',
+    'kill',
+    'snapshot',
+  ] as const);
+
+  /**
+   * ADR-0094：终端面板控制入口（list / attach 接管 / detach 交还 / input 键盘写回 /
+   *   resize / kill / snapshot 初始同步）。
+   *   直调 runtime.terminals（kernel bootstrap 装配的 TerminalService）—— 不经 pool、
+   *   不进 MCP。接管仲裁核心：attach → owner=user（terminal_send 被拒），detach 交还。
+   *   input 仅在 owner=user 时放行（未接管时面板不应写入；防呆双保险）。
+   */
+  private async handleTerminalControl(envObj: { params?: unknown }): Promise<unknown> {
+    const params = (
+      envObj.params && typeof envObj.params === 'object' ? envObj.params : {}
+    ) as Partial<TerminalControlParams>;
+    const action = params.action;
+    if (typeof action !== 'string' || !IpcRouter.TERMINAL_CONTROL_ACTIONS.has(action as never)) {
+      return {
+        ok: false,
+        error: makeError(
+          'E_BAD_REQUEST',
+          'terminal.control: action 必须是 list/attach/detach/input/resize/kill/snapshot',
+          false,
+        ),
+      };
+    }
+    const terminals = this.runtime.terminals;
+    if (terminals === undefined || typeof (terminals as { list?: unknown }).list !== 'function') {
+      return {
+        ok: false,
+        error: makeError('E_NOT_READY', 'runtime 未装配终端服务（旧版内核）', false),
+      };
+    }
+    const sid = params.sessionId;
+    if (typeof sid !== 'string' || sid.length === 0) {
+      return {
+        ok: false,
+        error: makeError('E_BAD_REQUEST', 'terminal.control: sessionId required', false),
+      };
+    }
+    const sessionId = sid as SessionId;
+    const terminalId = params.terminalId;
+
+    const listResult = (): TerminalControlResult => ({
+      ok: true,
+      text: `terminals: ${terminals.list(sessionId).length}`,
+      terminals: [...terminals.list(sessionId)],
+    });
+
+    try {
+      switch (action) {
+        case 'list':
+          return { ok: true, result: listResult() };
+        case 'attach': {
+          if (typeof terminalId !== 'string') {
+            return { ok: false, error: makeError('E_BAD_REQUEST', 'terminalId required', false) };
+          }
+          const r = terminals.setOwner(sessionId, terminalId, 'user');
+          if (!r.ok) return { ok: false, error: makeError('E_NOT_FOUND', r.error.message, false) };
+          return {
+            ok: true,
+            result: {
+              ok: true,
+              text: `已接管终端 ${terminalId}（模型写入被拒绝）`,
+              terminals: [...terminals.list(sessionId)],
+            } satisfies TerminalControlResult,
+          };
+        }
+        case 'detach': {
+          if (typeof terminalId !== 'string') {
+            return { ok: false, error: makeError('E_BAD_REQUEST', 'terminalId required', false) };
+          }
+          const r = terminals.setOwner(sessionId, terminalId, 'agent');
+          if (!r.ok) return { ok: false, error: makeError('E_NOT_FOUND', r.error.message, false) };
+          return {
+            ok: true,
+            result: {
+              ok: true,
+              text: `已交还终端 ${terminalId}（模型恢复写入）`,
+              terminals: [...terminals.list(sessionId)],
+            } satisfies TerminalControlResult,
+          };
+        }
+        case 'input': {
+          if (typeof terminalId !== 'string' || typeof params.data !== 'string') {
+            return {
+              ok: false,
+              error: makeError('E_BAD_REQUEST', 'terminalId + data required', false),
+            };
+          }
+          // 仅用户接管期间放行键盘写回：面板未接管时不该有键盘输入路径
+          const st = terminals.status(sessionId, terminalId);
+          if (st.ok && st.value.owner === 'user') {
+            const r = terminals.send(sessionId, terminalId, params.data);
+            if (!r.ok) return { ok: false, error: makeError('E_INTERNAL', r.error.message, false) };
+            return { ok: true, result: { ok: true, text: 'ok' } satisfies TerminalControlResult };
+          }
+          return {
+            ok: false,
+            error: makeError(
+              'E_PERMISSION_DENIED',
+              '未接管终端，键盘写回被拒绝（先 attach）',
+              false,
+            ),
+          };
+        }
+        case 'resize': {
+          if (typeof terminalId !== 'string') {
+            return { ok: false, error: makeError('E_BAD_REQUEST', 'terminalId required', false) };
+          }
+          const cols = Number(params.cols);
+          const rows = Number(params.rows);
+          if (!Number.isFinite(cols) || !Number.isFinite(rows) || cols < 2 || rows < 2) {
+            return {
+              ok: false,
+              error: makeError('E_BAD_REQUEST', 'cols/rows 必须是 >=2 的整数', false),
+            };
+          }
+          const r = terminals.resize(sessionId, terminalId, Math.floor(cols), Math.floor(rows));
+          if (!r.ok) return { ok: false, error: makeError('E_NOT_FOUND', r.error.message, false) };
+          return {
+            ok: true,
+            result: { ok: true, text: 'resized' } satisfies TerminalControlResult,
+          };
+        }
+        case 'kill': {
+          if (typeof terminalId !== 'string') {
+            return { ok: false, error: makeError('E_BAD_REQUEST', 'terminalId required', false) };
+          }
+          const r = terminals.kill(sessionId, terminalId, 'SIGTERM');
+          if (!r.ok) return { ok: false, error: makeError('E_NOT_FOUND', r.error.message, false) };
+          return {
+            ok: true,
+            result: {
+              ok: true,
+              text: `已终止终端 ${terminalId}`,
+              terminals: [...terminals.list(sessionId)],
+            } satisfies TerminalControlResult,
+          };
+        }
+        case 'snapshot': {
+          if (typeof terminalId !== 'string') {
+            return { ok: false, error: makeError('E_BAD_REQUEST', 'terminalId required', false) };
+          }
+          const st = terminals.status(sessionId, terminalId);
+          if (!st.ok)
+            return { ok: false, error: makeError('E_NOT_FOUND', st.error.message, false) };
+          const snap = terminals.snapshot(sessionId, terminalId, 8000);
+          if (!snap.ok)
+            return { ok: false, error: makeError('E_INTERNAL', snap.error.message, false) };
+          const out: TerminalControlResult = {
+            ok: true,
+            text: 'snapshot',
+            snapshot: { terminalId, data: snap.value.data, backend: st.value.backend },
+          };
+          return { ok: true, result: out };
+        }
+        default:
+          return {
+            ok: false,
+            error: makeError('E_BAD_REQUEST', `unknown action: ${action}`, false),
+          };
+      }
+    } catch (e) {
+      return {
+        ok: false,
+        error: makeError(
+          'E_INTERNAL',
+          `terminal.control failed: ${(e as Error)?.message ?? String(e)}`,
+          false,
+        ),
+      };
+    }
   }
 
   // ─── Wave 3c / ADR-0092：浏览器预览投屏控制（窄通道） ───────────────────

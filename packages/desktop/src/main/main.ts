@@ -1400,6 +1400,78 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
     }
   });
 
+  // ─── ADR-0094：终端镜像推送链路（与浏览器投屏并列的专用推送通道）──────
+  //   TerminalService.onOutput/onState（main 进程内，kernel bootstrap 装配）
+  //   → 16ms 微批合并 → webContents.send('shanhai.terminal.event', payload)。
+  //   输出流是高频 UI 流（cat 大文件 / 构建日志洪峰）：不进 shanhai.event 信封、
+  //   不落 SQLite（同 ADR-0092 决策 1）；洪峰保护 = 微批窗口 + 单终端 512KB
+  //   强制冲刷。runtime 未暴露 terminals（旧内核）时整段跳过，面板显式降级。
+  const terminalService = runtime.terminals;
+  if (terminalService !== undefined) {
+    // 双层 Map 而非 `${sessionId}|${terminalId}` 字符串 key：id 含分隔符时不会解析错位
+    const terminalOutputBuf = new Map<string, Map<string, string[]>>();
+    let terminalFlushTimer: NodeJS.Timeout | null = null;
+    const flushTerminalOutput = (): void => {
+      terminalFlushTimer = null;
+      if (window.isDestroyed()) {
+        terminalOutputBuf.clear();
+        return;
+      }
+      for (const [sessionId, byTerminal] of terminalOutputBuf) {
+        for (const [terminalId, chunks] of byTerminal) {
+          const data = chunks.join('');
+          if (data.length === 0) continue;
+          try {
+            window.webContents.send('shanhai.terminal.event', {
+              kind: 'output',
+              sessionId,
+              terminalId,
+              data,
+              at: Date.now(),
+            });
+          } catch {
+            /* 窗口关闭路径上 webContents 可能不可用 */
+          }
+        }
+      }
+      terminalOutputBuf.clear();
+    };
+    terminalService.onOutput((e) => {
+      if (e.data.length === 0) return;
+      let byTerminal = terminalOutputBuf.get(String(e.sessionId));
+      if (byTerminal === undefined) {
+        byTerminal = new Map<string, string[]>();
+        terminalOutputBuf.set(String(e.sessionId), byTerminal);
+      }
+      const chunks = byTerminal.get(e.terminalId) ?? [];
+      chunks.push(e.data);
+      byTerminal.set(e.terminalId, chunks);
+      const queued = chunks.reduce((n, c) => n + c.length, 0);
+      if (queued >= 512 * 1024) {
+        // 单终端积压超 512KB：立即冲刷，防止洪峰撑爆内存 / IPC
+        flushTerminalOutput();
+        return;
+      }
+      if (terminalFlushTimer === null) {
+        terminalFlushTimer = setTimeout(flushTerminalOutput, 16);
+      }
+    });
+    terminalService.onState((e) => {
+      if (window.isDestroyed()) return;
+      try {
+        window.webContents.send('shanhai.terminal.event', {
+          kind: 'state',
+          sessionId: String(e.sessionId),
+          terminal: e.terminal,
+        });
+      } catch {
+        /* 同上 */
+      }
+    });
+  } else {
+    console.warn('[shanhai] runtime 未暴露终端服务，终端镜像面板不可用（旧内核装配）');
+  }
+
   // §B.3.c：用 webContents 装一个真 sink（替代原 console-like 占位）。
   //   链路：runtime 事件 → IpcRouter.route → this.sink.send → webContents.send('shanhai.event', env)。
   const sink = webContentsSink(window.webContents);

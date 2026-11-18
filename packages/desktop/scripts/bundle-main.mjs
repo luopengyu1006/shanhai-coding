@@ -14,9 +14,10 @@
 //     · 不要把 bundle 做成「dev 也优先加载」——那会让改完 TS 后 dev 读到陈旧快照。
 //
 //   externals：
-//     · electron      —— 运行时由 Electron 注入，不能内联
+//     · electron       —— 运行时由 Electron 注入，不能内联
 //     · better-sqlite3 —— 原生模块（.node），必须保持外置并在 asarUnpack 中解包
-//     · node:*        —— platform=node 时 esbuild 自动外置
+//     · node-pty       —— ADR-0094：终端 PTY backend（动态 require，缺失时服务层降级子进程）
+//     · node:*         —— platform=node 时 esbuild 自动外置
 
 import { existsSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
@@ -56,7 +57,7 @@ try {
     format: 'esm',
     target: 'node20',
     // 原生/运行时注入的模块保持外置
-    external: ['electron', 'better-sqlite3'],
+    external: ['electron', 'better-sqlite3', 'node-pty'],
     alias: {
       // ONNX 本地向量通道（§5.6 / ADR-0005）：模型与推理引擎按需下载，不入包。
       //   transformers 是被 onnx.ts 静态 import 的，只能换成可加载的 shim：

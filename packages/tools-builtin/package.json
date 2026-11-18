@@ -24,5 +24,8 @@
     "@shanhai/guard": "workspace:*",
     "@shanhai/retrieval": "workspace:*",
     "@shanhai/storage": "workspace:*"
+  },
+  "optionalDependencies": {
+    "node-pty": "^1.1.0-beta34"
   }
 }

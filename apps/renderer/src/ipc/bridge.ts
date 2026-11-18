@@ -17,6 +17,7 @@ import type {
   MissionEventView,
   RendererEvent,
   SessionId,
+  TerminalEventPayload,
 } from '@shanhai/contracts';
 
 export interface ShanhaiApi {
@@ -55,6 +56,11 @@ export interface ShanhaiApi {
    *   旧装配 / 单测未实现时缺省 → 面板显示「预览未开启」。
    */
   onBrowserPreviewEvent?: (handler: (payload: BrowserPreviewEventPayload) => void) => () => void;
+  /**
+   * 终端镜像事件订阅（ADR-0094）；preload 端监听 shanhai.terminal.event
+   * （终端原始输出流 / 状态变化）。旧装配 / 单测未实现时缺省 → 面板显示「镜像不可用」。
+   */
+  onTerminalEvent?: (handler: (payload: TerminalEventPayload) => void) => () => void;
   /**
    * 权限规则变化订阅（Guard addRule/removeRule 后由 main 推 shanhai.permission.changed）。
    *   旧装配缺失时缺省 → 仅依赖「打开设置时刷新」。
@@ -140,6 +146,7 @@ export function createStubBridge(): ShanhaiApi & {
   const windowStateListeners = new Set<(payload: { isMaximized: boolean }) => void>();
   const missionListeners = new Set<(event: MissionEventView) => void>();
   const browserPreviewListeners = new Set<(payload: BrowserPreviewEventPayload) => void>();
+  const terminalListeners = new Set<(payload: TerminalEventPayload) => void>();
   const permissionChangedListeners = new Set<() => void>();
   return {
     invocations,
@@ -190,6 +197,12 @@ export function createStubBridge(): ShanhaiApi & {
         browserPreviewListeners.delete(handler);
       };
     },
+    onTerminalEvent(handler) {
+      terminalListeners.add(handler);
+      return () => {
+        terminalListeners.delete(handler);
+      };
+    },
     // §P2-AUTO 测试用：手动派发一次窗口状态变化
     __emitWindowState(payload) {
       for (const l of windowStateListeners) l(payload);
@@ -199,6 +212,9 @@ export function createStubBridge(): ShanhaiApi & {
     },
     __emitBrowserPreviewEvent(payload) {
       for (const l of browserPreviewListeners) l(payload);
+    },
+    __emitTerminalEvent(payload) {
+      for (const l of terminalListeners) l(payload);
     },
   } as ShanhaiApi & {
     setInvokeHandler: (
@@ -210,5 +226,6 @@ export function createStubBridge(): ShanhaiApi & {
     __emitWindowState: (payload: { isMaximized: boolean }) => void;
     __emitPermissionChanged: () => void;
     __emitBrowserPreviewEvent: (payload: BrowserPreviewEventPayload) => void;
+    __emitTerminalEvent: (payload: TerminalEventPayload) => void;
   };
 }

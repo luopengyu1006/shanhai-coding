@@ -69,11 +69,13 @@ describe('@shanhai/contracts schemas', () => {
   });
 
   // ───── §19 M5-?：面向模型的工具语义错误码 ─────
-  it('TOOL_ERROR_CODES 列出 10 个稳定码（含 invalid_input / conflict / service_unavailable）', () => {
-    expect(TOOL_ERROR_CODES.length).toBe(10);
+  it('TOOL_ERROR_CODES 列出 11 个稳定码（含 invalid_input / conflict / user_controlled）', () => {
+    // ADR-0094：新增 user_controlled（终端被用户接管，模型写入被拒）
+    expect(TOOL_ERROR_CODES.length).toBe(11);
     expect(TOOL_ERROR_CODES).toContain('invalid_input');
     expect(TOOL_ERROR_CODES).toContain('conflict');
     expect(TOOL_ERROR_CODES).toContain('service_unavailable');
+    expect(TOOL_ERROR_CODES).toContain('user_controlled');
   });
 
   it('isToolErrorCode 区分有效 / 未知字符串', () => {

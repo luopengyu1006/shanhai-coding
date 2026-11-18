@@ -4,6 +4,7 @@ import { describe, expect, it } from 'vitest';
 import {
   terminalCreateTool,
   terminalKillTool,
+  terminalListTool,
   terminalReadTool,
   terminalSendTool,
   terminalStatusTool,
@@ -58,14 +59,95 @@ describe('terminal tools (M2-14)', () => {
     }
   });
 
-  it('terminal_send writes to stdin and terminal_read captures echo', async () => {
-    const create = await runTool(terminalCreateTool, { command: 'cat' }, ctx());
+  it('terminal_send writes to stdin and terminal_read captures echo (increment)', async () => {
+    // 原命令 `cat` 在 Windows cmd 下不存在（报「不是内部或外部命令」，旧断言只查
+    //   read.ok = 假通过）；改用 node 管道回显，跨平台真实回显。
+    const create = await runTool(
+      terminalCreateTool,
+      { command: 'node -e "process.stdin.on(\'data\',d=>process.stdout.write(d))"' },
+      ctx(),
+    );
     if (!create.ok) throw new Error('create failed');
     const tid = create.value.terminalId;
     await runTool(terminalSendTool, { terminalId: tid, data: 'hello-shanghai\n' }, ctx());
-    await new Promise((r) => setTimeout(r, 100));
-    const read = await runTool(terminalReadTool, { terminalId: tid }, ctx());
-    expect(read.ok).toBe(true);
+    await waitFor(
+      async () => {
+        const r = await runTool(terminalReadTool, { terminalId: tid }, ctx());
+        return r.ok && r.value.data.includes('hello-shanghai');
+      },
+      { timeoutMs: 5000, intervalMs: 50 },
+    );
+    await runTool(terminalKillTool, { terminalId: tid, signal: 'SIGKILL' }, ctx());
+  });
+
+  it('terminal_read increment advances anchor: second read only returns new output', async () => {
+    // ADR-0094：增量锚点 —— send → read 配对成请求-响应；第二次读不重复旧段
+    const create = await runTool(
+      terminalCreateTool,
+      {
+        command:
+          "node -e \"process.stdin.on('data',d=>process.stdout.write('['+d.toString().trim()+']'))\"",
+      },
+      ctx(),
+    );
+    if (!create.ok) throw new Error('create failed');
+    const tid = create.value.terminalId;
+    await runTool(terminalSendTool, { terminalId: tid, data: 'first\n' }, ctx());
+    await waitFor(
+      async () => {
+        const r = await runTool(terminalReadTool, { terminalId: tid }, ctx());
+        return r.ok && r.value.data.includes('[first]');
+      },
+      { timeoutMs: 5000, intervalMs: 50 },
+    );
+    await runTool(terminalSendTool, { terminalId: tid, data: 'second\n' }, ctx());
+    await waitFor(
+      async () => {
+        const r = await runTool(terminalReadTool, { terminalId: tid }, ctx());
+        return r.ok && r.value.data.includes('[second]');
+      },
+      { timeoutMs: 5000, intervalMs: 50 },
+    );
+    // 第三次读：增量段应为空（已全部消费）
+    const third = await runTool(terminalReadTool, { terminalId: tid }, ctx());
+    expect(third.ok).toBe(true);
+    if (third.ok) {
+      expect(third.value.data).toBe('');
+      expect(third.value.remainingChars).toBe(0);
+    }
+    await runTool(terminalKillTool, { terminalId: tid, signal: 'SIGKILL' }, ctx());
+  });
+
+  it('terminal_read from=start pages history without touching the anchor', async () => {
+    const create = await runTool(
+      terminalCreateTool,
+      {
+        command:
+          'node -e "process.stdout.write(\'one\\ntwo\\nthree\\n\'); setInterval(()=>{},1000)"',
+      },
+      ctx(),
+    );
+    if (!create.ok) throw new Error('create failed');
+    const tid = create.value.terminalId;
+    await waitFor(
+      async () => {
+        const r = await runTool(terminalReadTool, { terminalId: tid, from: 'start' }, ctx());
+        return r.ok && r.value.data.includes('three');
+      },
+      { timeoutMs: 5000, intervalMs: 50 },
+    );
+    // from=start 不动锚点：同样的全量内容再读一次仍完整
+    const again = await runTool(terminalReadTool, { terminalId: tid, from: 'start' }, ctx());
+    expect(again.ok).toBe(true);
+    if (again.ok) {
+      expect(again.value.data).toContain('one');
+      expect(again.value.data).toContain('three');
+    }
+    // 增量读此刻应为空（锚点未被 start 模式推进过，但全部已写入内容都还没被增量消费过——
+    //   增量锚点只在 from=increment 时推进，这里 first increment read 返回全部未读段）
+    const inc = await runTool(terminalReadTool, { terminalId: tid }, ctx());
+    expect(inc.ok).toBe(true);
+    if (inc.ok) expect(inc.value.remainingChars).toBe(0);
     await runTool(terminalKillTool, { terminalId: tid, signal: 'SIGKILL' }, ctx());
   });
 
@@ -77,15 +159,19 @@ describe('terminal tools (M2-14)', () => {
     );
     if (!create.ok) throw new Error('create failed');
     const tid = create.value.terminalId;
-    // 等到 output 包含 'two' 才读（取代固定 200ms sleep，CI 并行负载下稳定）
+    // 等到 output 包含 'two' 才读（from=start 不动锚点，回看语义）
     await waitFor(
       async () => {
-        const r = await runTool(terminalReadTool, { terminalId: tid }, ctx());
+        const r = await runTool(terminalReadTool, { terminalId: tid, from: 'start' }, ctx());
         return r.ok && r.value.data.includes('two');
       },
       { timeoutMs: 5000, intervalMs: 50 },
     );
-    const read = await runTool(terminalReadTool, { terminalId: tid, filter: '^t' }, ctx());
+    const read = await runTool(
+      terminalReadTool,
+      { terminalId: tid, from: 'start', filter: '^t' },
+      ctx(),
+    );
     expect(read.ok).toBe(true);
     if (read.ok) {
       expect(read.value.data).toContain('two');
@@ -94,7 +180,7 @@ describe('terminal tools (M2-14)', () => {
     await runTool(terminalKillTool, { terminalId: tid, signal: 'SIGKILL' }, ctx());
   });
 
-  it('terminal_read outputPriority=bottom keeps last 30 lines', async () => {
+  it('terminal_read outputPriority=bottom keeps last 30 lines (from=start)', async () => {
     const create = await runTool(
       terminalCreateTool,
       {
@@ -104,12 +190,12 @@ describe('terminal tools (M2-14)', () => {
     );
     if (!create.ok) throw new Error('create failed');
     const tid = create.value.terminalId;
-    // 等到 L99 出现（轮询取代固定 200ms sleep，CI 并行负载下也稳定）
+    // 等到 L99 出现（轮询取代固定 sleep；from=start 回看模式不消费锚点）
     await waitFor(
       async () => {
         const r = await runTool(
           terminalReadTool,
-          { terminalId: tid, outputPriority: 'bottom' },
+          { terminalId: tid, from: 'start', outputPriority: 'bottom' },
           ctx(),
         );
         return r.ok && r.value.data.includes('L99');
@@ -118,7 +204,7 @@ describe('terminal tools (M2-14)', () => {
     );
     const read = await runTool(
       terminalReadTool,
-      { terminalId: tid, outputPriority: 'bottom' },
+      { terminalId: tid, from: 'start', outputPriority: 'bottom' },
       ctx(),
     );
     expect(read.ok).toBe(true);
@@ -200,5 +286,119 @@ describe('terminal tools (M2-14)', () => {
   it('terminal_create rejects missing command', async () => {
     const r = await runTool(terminalCreateTool, { command: '' }, ctx());
     expect(r.ok).toBe(false);
+  });
+
+  it('terminal_list returns session terminals (ADR-0094)', async () => {
+    const create = await runTool(
+      terminalCreateTool,
+      { command: 'node -e "setInterval(()=>{},60000)"' },
+      ctx(),
+    );
+    if (!create.ok) throw new Error('create failed');
+    const list = await runTool(terminalListTool, {}, ctx());
+    expect(list.ok).toBe(true);
+    if (list.ok) {
+      expect(list.value.terminals.length).toBeGreaterThanOrEqual(1);
+      const found = list.value.terminals.find((t) => t.terminalId === create.value.terminalId);
+      expect(found).toBeDefined();
+      expect(found?.owner).toBe('agent');
+    }
+    await runTool(terminalKillTool, { terminalId: create.value.terminalId }, ctx());
+  });
+
+  it('terminal_list aliveOnly filters dead terminals', async () => {
+    const create = await runTool(
+      terminalCreateTool,
+      { command: 'node -e "process.exit(0)"' },
+      ctx(),
+    );
+    if (!create.ok) throw new Error('create failed');
+    // 等待退出
+    let status = await runTool(terminalStatusTool, { terminalId: create.value.terminalId }, ctx());
+    for (let i = 0; i < 200 && status.ok && status.value.alive; i += 1) {
+      await new Promise((r) => setTimeout(r, 50));
+      status = await runTool(terminalStatusTool, { terminalId: create.value.terminalId }, ctx());
+    }
+    const list = await runTool(terminalListTool, { aliveOnly: true }, ctx());
+    expect(list.ok).toBe(true);
+    if (list.ok) {
+      expect(
+        list.value.terminals.find((t) => t.terminalId === create.value.terminalId),
+      ).toBeUndefined();
+    }
+  });
+
+  it('terminal_send is rejected while user owns the terminal (ADR-0094 takeover)', async () => {
+    // 用户接管期间模型写入被拒 —— 双写会破坏用户输入（如密码行被插入字符）。
+    //   经 ctx.services.terminals 注入专用服务实例（不动模块级 fallback 的全局态）。
+    const { TerminalService } = await import('./terminal-service.ts');
+    const svc = new TerminalService(null); // 子进程 backend（测试环境无 node-pty ABI 保证）
+    const c: ToolExecutionContext = {
+      ...ctx(),
+      services: { terminals: svc } as unknown as ToolExecutionContext['services'],
+    };
+    const create = await runTool(
+      terminalCreateTool,
+      { command: 'node -e "setInterval(()=>{},60000)"' },
+      c,
+    );
+    if (!create.ok) throw new Error('create failed');
+    const tid = create.value.terminalId;
+
+    const takeOver = svc.setOwner(c.sessionId, tid, 'user');
+    expect(takeOver.ok).toBe(true);
+
+    const rejected = await runTool(terminalSendTool, { terminalId: tid, data: 'ls\n' }, c);
+    expect(rejected.ok).toBe(false);
+
+    // 交还后恢复写入
+    const giveBack = svc.setOwner(c.sessionId, tid, 'agent');
+    expect(giveBack.ok).toBe(true);
+    const accepted = await runTool(terminalSendTool, { terminalId: tid, data: 'x' }, c);
+    expect(accepted.ok).toBe(true);
+
+    svc.releaseSession(c.sessionId);
+  });
+
+  it('terminal_status reports owner/backend/unreadChars', async () => {
+    const create = await runTool(
+      terminalCreateTool,
+      { command: 'node -e "setInterval(()=>{},60000)"' },
+      ctx(),
+    );
+    if (!create.ok) throw new Error('create failed');
+    const status = await runTool(
+      terminalStatusTool,
+      { terminalId: create.value.terminalId },
+      ctx(),
+    );
+    expect(status.ok).toBe(true);
+    if (status.ok) {
+      expect(status.value.owner).toBe('agent');
+      expect(['pty', 'subprocess']).toContain(status.value.backend);
+      expect(typeof status.value.unreadChars).toBe('number');
+    }
+    await runTool(terminalKillTool, { terminalId: create.value.terminalId }, ctx());
+  });
+
+  it('terminal_create echoes active terminal count to discourage duplicate logins', async () => {
+    const a = await runTool(
+      terminalCreateTool,
+      { command: 'node -e "setInterval(()=>{},60000)"' },
+      ctx(),
+    );
+    if (!a.ok) throw new Error('create failed');
+    const b = await runTool(
+      terminalCreateTool,
+      { command: 'node -e "setInterval(()=>{},60000)"' },
+      ctx(),
+    );
+    if (!b.ok) throw new Error('create failed');
+    expect(b.value.activeTerminals).toBeGreaterThanOrEqual(2);
+    if (b.value.activeTerminals > 1) {
+      expect(b.value.meta.nextAction).toBeTruthy();
+    }
+    await runTool(terminalKillTool, { terminalId: a.value.terminalId }, ctx());
+    await runTool(terminalKillTool, { terminalId: b.value.terminalId }, ctx());
   });
 });

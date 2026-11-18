@@ -16,3 +16,6 @@ export * from './services/semantic-search.ts';
 //   与 memory_* 同型经本转出口暴露给 kernel。
 //   只导出 helper（不用 export *）：shell-tools 的同名 tool 由 registry.ts 提供 withRun 包装版。
 export { getWorkingMemoryService, toCanonicalTodoStatus } from './shell-tools.ts';
+// ADR-0094：持久终端会话服务（kernel bootstrap 实例化并注入 ctx.services.terminals；
+//   terminal_* 工具与 desktop 面板共用）。
+export * from './terminal-service.ts';

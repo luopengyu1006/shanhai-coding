@@ -90,6 +90,28 @@ async function afterPack(context) {
   }
 
   log(`better-sqlite3 → Electron ABI ${version} (${statSync(target).size} bytes)`);
+
+  // ADR-0094：node-pty 同型覆盖 —— optional：
+  //   缺 cache（本地没编）或打包产物没带上（未装）都只 warn，不 throw ——
+  //   TerminalService 动态 require 失败自动降级子进程 backend，终端工具照常可用。
+  const ptySrc = join(desktopDir, '.cache', 'electron-rebuild', `pty.node.electron-${version}`);
+  const ptyTarget = join(
+    resourcesDir,
+    'app.asar.unpacked',
+    'node_modules',
+    'node-pty',
+    'build',
+    'Release',
+    'pty.node',
+  );
+  if (existsSync(ptySrc) && existsSync(ptyTarget)) {
+    copyFileSync(ptySrc, ptyTarget);
+    log(`node-pty → Electron ABI ${version} (${statSync(ptyTarget).size} bytes)`);
+  } else {
+    log(
+      `node-pty Electron ABI skipped (src=${existsSync(ptySrc)}, target=${existsSync(ptyTarget)}) — PTY backend will degrade to subprocess in package`,
+    );
+  }
 }
 
 module.exports = { afterPack };

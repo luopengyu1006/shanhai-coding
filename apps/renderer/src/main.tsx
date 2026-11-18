@@ -56,6 +56,8 @@ import { MissionDrawer } from './components/overlays/MissionDrawer.tsx';
 import { SettingsDialog, type SettingsTab } from './components/overlays/SettingsDialog.tsx';
 import { TaskDrawer } from './components/overlays/TaskDrawer.tsx';
 import { SessionList } from './components/session/SessionList.tsx';
+// ADR-0094：右栏终端镜像面板（xterm.js + 接管/交还）
+import { TerminalMirrorPanel } from './components/terminal/TerminalMirrorPanel.tsx';
 import { CheckpointPanel } from './components/trace/CheckpointPanel.tsx';
 import { RollbackDialog } from './components/trace/RollbackDialog.tsx';
 import { useDashboardPanelProps } from './hooks/panels/use-dashboard-panel-props.ts';
@@ -1285,6 +1287,8 @@ function ZhRightSidebar(props: {
   dashboard: AppProps['dashboard'];
   /** 当前是否有活动会话；无会话（草稿态）不展示回退点，避免空面板干扰 */
   hasSession: boolean;
+  /** ADR-0094：终端镜像按 session 隔离（终端 registry 挂在 session 上） */
+  activeSessionId: string | null;
   checkpoints: readonly TurnCheckpointView[];
   checkpointsLoading: boolean;
   checkpointsError: string | null;
@@ -1322,6 +1326,12 @@ function ZhRightSidebar(props: {
             2026-11-18：上移到逐轮命中之前 —— 预览是本栏最需实时关注的内容；
             「看这一屏」携带当前帧走 steer 插话（看 handleAskAgent） */}
         <BrowserPreviewPanel onAskAgent={handleAskAgent} />
+        {/* ADR-0094：终端镜像（xterm.js 实时输出 + 接管/交还 + 「让 Agent 看这一屏」）
+            与浏览器面板并列；handleAskAgent 复用 steer 链路，终端快照走文本（frame 恒 null） */}
+        <TerminalMirrorPanel sessionId={props.activeSessionId} onAskAgent={handleAskAgent} />
+        {/* ADR-0094：终端镜像（xterm.js 实时输出 + 接管/交还 + 「让 Agent 看这一屏」）
+            与浏览器面板并列；handleAskAgent 复用 steer 链路，终端快照是文本（frame 恒 null） */}
+        <TerminalMirrorPanel sessionId={props.activeSessionId} onAskAgent={handleAskAgent} />
         {/* §Cache-diag：逐轮命中（最近 2 条；从 Dashboard 拆出以调整右栏顺序） */}
         <PerTurnCacheHits requests={props.dashboard.sessionDashboard?.cacheHitRequests} />
         {/* 回退点固定在最下面（2026-11-18）：低频但重要，避免挤占常用区域 */}
@@ -1561,6 +1571,7 @@ export function App(props: AppProps): ReactNode {
           <AppRightSidebar
             dashboard={props.dashboard}
             hasSession={Boolean(props.activeSessionId)}
+            activeSessionId={props.activeSessionId}
             checkpoints={props.checkpoints ?? []}
             checkpointsLoading={props.checkpointsLoading ?? false}
             checkpointsError={props.checkpointsError ?? null}
@@ -1899,6 +1910,7 @@ function AppLeftSidebar(props: AppProps): ReactNode {
 function AppRightSidebar(props: {
   dashboard: AppProps['dashboard'];
   hasSession: boolean;
+  activeSessionId: string | null;
   checkpoints: readonly TurnCheckpointView[];
   checkpointsLoading: boolean;
   checkpointsError: string | null;
@@ -1911,6 +1923,7 @@ function AppRightSidebar(props: {
     <ZhRightSidebar
       dashboard={props.dashboard}
       hasSession={props.hasSession}
+      activeSessionId={props.activeSessionId}
       checkpoints={props.checkpoints}
       checkpointsLoading={props.checkpointsLoading}
       checkpointsError={props.checkpointsError}

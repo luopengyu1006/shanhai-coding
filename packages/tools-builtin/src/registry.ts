@@ -45,6 +45,7 @@ import { skillTool } from './skill-tools.ts';
 import {
   terminalCreateTool,
   terminalKillTool,
+  terminalListTool,
   terminalReadTool,
   terminalSendTool,
   terminalStatusTool,
@@ -118,6 +119,8 @@ const _terminalSendTool = withRun(terminalSendTool);
 const _terminalReadTool = withRun(terminalReadTool);
 const _terminalStatusTool = withRun(terminalStatusTool);
 const _terminalKillTool = withRun(terminalKillTool);
+// ADR-0094：活跃终端清单（上下文截断后找回已有会话，避免重复登录）
+const _terminalListTool = withRun(terminalListTool);
 const _retrievalSearchTool = withRun(retrievalSearchTool);
 // DeepSeek Harness 式 Skills：模型按需加载 skill 正文
 const _skillTool = withRun(skillTool);
@@ -158,6 +161,7 @@ export {
   _skillTool as skillTool,
   _terminalCreateTool as terminalCreateTool,
   _terminalKillTool as terminalKillTool,
+  _terminalListTool as terminalListTool,
   _terminalReadTool as terminalReadTool,
   _terminalSendTool as terminalSendTool,
   _terminalStatusTool as terminalStatusTool,
@@ -198,6 +202,7 @@ export const ALL_M1_TOOLS: readonly Tool[] = [
   _terminalReadTool,
   _terminalStatusTool,
   _terminalKillTool,
+  _terminalListTool,
 ];
 
 // A-2 / ADR-0023：retrieval_search 工具已落地；归 ALL_M3_TOOLS（语义通道属 M3 范畴）

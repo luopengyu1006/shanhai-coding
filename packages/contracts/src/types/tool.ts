@@ -526,6 +526,106 @@ export interface ToolServices {
   browser: unknown;
   config: unknown;
   metrics: unknown;
+  // ADR-0094：持久终端会话服务。runtime（kernel bootstrap）实例化 TerminalService
+  //   并挂上；terminal_* 六件套直接消费。未注入时工具侧回退到模块级 fallback 实例
+  //   （同 TerminalService 类，session 隔离仍在，但生命周期不随 runtime 管理）。
+  terminals?: TerminalsServiceHandle;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 持久终端会话（SPEC §9.3.2 + ADR-0094）—— terminal_* 六件套与 desktop 面板共用
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** 终端归属：agent = 模型可写 stdin；user = 用户已在面板接管（terminal_send 被拒绝）。 */
+export type TerminalOwner = 'agent' | 'user';
+
+/** 后端实现：pty = node-pty/ConPTY（真终端，回显/控制字符/交互程序可用）；
+ *  subprocess = child_process 管道 fallback（node-pty 不可用或 SHANHAI_TERMINAL_PTY=0）。 */
+export type TerminalBackendKind = 'pty' | 'subprocess';
+
+/** 终端会话视图（terminal_status / terminal_list / 面板共用）。 */
+export interface TerminalSessionInfo {
+  terminalId: string;
+  /** create 时的完整命令行（审计与面板标题用）。 */
+  command: string;
+  pid: number | null;
+  alive: boolean;
+  exitCode: number | null;
+  owner: TerminalOwner;
+  backend: TerminalBackendKind;
+  cols: number;
+  rows: number;
+  /** 清洗后 buffer 总字符数（滚动上限内）。 */
+  bufferedChars: number;
+  /** 自上次增量读取以来未读的字符数（terminal_read from='increment' 的待读量）。 */
+  unreadChars: number;
+  createdAt: number;
+}
+
+/** 面板订阅的原始输出事件（含 ANSI，xterm.js 直吃；不进模型上下文）。 */
+export interface TerminalOutputEvent {
+  sessionId: SessionId;
+  terminalId: string;
+  data: string;
+  at: number;
+}
+
+/** 面板订阅的状态变化事件（alive/exit/owner 变化后推全量视图）。 */
+export interface TerminalStateEvent {
+  sessionId: SessionId;
+  terminal: TerminalSessionInfo;
+}
+
+/**
+ * TerminalsServiceHandle —— kernel bootstrap 与 tools-builtin 的 TerminalService
+ *   的契约面（duck-type）。工具层 / desktop 面板只依赖此接口。
+ *
+ * 读写语义（ADR-0094 决策 4）：
+ *   - read 默认增量（from='increment'，从 lastReadOffset 起），读后推进 lastReadOffset；
+ *   - send 在 owner='user' 时返回 E_USER_CONTROLLED 错误（接管仲裁，防双写）；
+ *   - releaseSession 在 session released 时整批回收（RuntimePool onSessionReleased 钩子）。
+ */
+export interface TerminalsServiceHandle {
+  create(input: {
+    sessionId: SessionId;
+    command: string;
+    cwd?: string;
+    env?: Record<string, string>;
+    cols?: number;
+    rows?: number;
+  }): Result<TerminalSessionInfo>;
+  send(sessionId: SessionId, terminalId: string, data: string): Result<{ accepted: boolean }>;
+  read(
+    sessionId: SessionId,
+    terminalId: string,
+    opts?: { from?: 'increment' | 'start'; skipCharCount?: number; filter?: string },
+  ): Result<{ data: string; remainingChars: number }>;
+  status(sessionId: SessionId, terminalId: string): Result<TerminalSessionInfo>;
+  list(sessionId: SessionId): readonly TerminalSessionInfo[];
+  kill(
+    sessionId: SessionId,
+    terminalId: string,
+    signal?: 'SIGTERM' | 'SIGKILL',
+  ): Result<{ killed: boolean }>;
+  resize(
+    sessionId: SessionId,
+    terminalId: string,
+    cols: number,
+    rows: number,
+  ): Result<{ resized: boolean }>;
+  /** 接管仲裁：owner='user' 期间模型 send 被拒；交还 owner='agent' 恢复。 */
+  setOwner(
+    sessionId: SessionId,
+    terminalId: string,
+    owner: TerminalOwner,
+  ): Result<TerminalSessionInfo>;
+  /** 清洗后 buffer 的尾部快照（面板重挂载时重建 xterm 内容用）。 */
+  snapshot(sessionId: SessionId, terminalId: string, maxChars?: number): Result<{ data: string }>;
+  onOutput(listener: (e: TerminalOutputEvent) => void): () => void;
+  onState(listener: (e: TerminalStateEvent) => void): () => void;
+  /** session released 钩子入口：杀掉该 session 全部活终端并清 registry。 */
+  releaseSession(sessionId: SessionId): void;
+  backendKind(): TerminalBackendKind;
 }
 
 /**
@@ -629,6 +729,8 @@ export const TOOL_ERROR_CODES = [
   'output_truncated',
   /** 业务级拒绝（V4A 解析错、命令破坏性指令）。 */
   'rejected',
+  /** ADR-0094：终端被用户接管（owner=user）；模型写入被拒。等交还或询问，不要重试。 */
+  'user_controlled',
 ] as const;
 
 export type ToolErrorCode = (typeof TOOL_ERROR_CODES)[number];

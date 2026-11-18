@@ -14,6 +14,8 @@
  * 阶段 A.2：原 styles.css（1230 行）按职责切分到 styles/ 子文件。
  * 严禁在组件 CSS / TS 中硬编码颜色 / 间距字面量；所有引用统一走 --zh-* 变量。
  * ========================================================================== */
+/* ADR-0094：终端镜像面板的 xterm.js 基础样式（最先载入，zh 主题段可覆盖） */
+@import "@xterm/xterm/css/xterm.css";
 @import "./styles/tokens.css";
 @import "./styles/reset.css";
 @import "./styles/motifs.css";

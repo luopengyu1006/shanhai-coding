@@ -60,12 +60,10 @@ const BOUNDARY_SENSITIVITY_KINDS: ReadonlySet<SensitiveFinding['kind']> = new Se
   'external_script',
 ]);
 
-/** 带 shell 命令的工具：副作用写在命令文本里，不能按 manifest.effects 声明放行 */
-const SHELL_TOOL_NAMES: ReadonlySet<string> = new Set([
-  'run_command',
-  'terminal_exec',
-  'terminal_send',
-]);
+/** 带 shell 命令的工具：副作用写在命令文本里，不能按 manifest.effects 声明放行。
+ *  ADR-0094 修订：移除 'terminal_exec'（SPEC 旧名，五件套里不存在；
+ *  terminal_create 走 args.command 兜底分支，terminal_send 走 data 逐行解析）。 */
+const SHELL_TOOL_NAMES: ReadonlySet<string> = new Set(['run_command', 'terminal_send']);
 
 export interface GuardState {
   rules: PermissionRule[];

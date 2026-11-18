@@ -56,6 +56,7 @@ import type {
   SkillCatalogEntry,
   SkillServiceHandle,
   SnapshotConfig,
+  TerminalsServiceHandle,
   TodoListItem,
   TodoStatus,
   ToolManifest,
@@ -136,6 +137,9 @@ import {
   getReadState,
   // §gate-compaction-fix：压缩后让 read-tracker 的读取区间失效
   invalidateReadSlices,
+  // ADR-0094：持久终端会话服务（PTY 优先 / 子进程 fallback）—— 实例化后注入
+  //   ctx.services.terminals（terminal_* 工具消费）并暴露到 RuntimeHandle（desktop 面板订阅）
+  TerminalService,
   // ADR-0019 / P0-5：工具侧与 kernel 侧的 TodoStatus 契约桥接（completed ↔ done）只保留一份实现
   toCanonicalTodoStatus,
 } from '@shanhai/tools-builtin';
@@ -215,6 +219,9 @@ export interface RuntimeHandle {
   humanInput: SQLiteHumanInputBridge;
   // §human-input：SQLite-backed 的 human_input_pending 行 repo，给 IPC 路由直接读。
   humanInputRepo: HumanInputPendingRepository;
+  // ADR-0094：持久终端会话服务（desktop 面板经 onOutput/onState 订阅输出流与状态；
+  //   terminal.control 窄通道直调；session released 时 releaseSession 回收全部终端）。
+  terminals: TerminalsServiceHandle;
   /** §remote-v1：飞书远程控制层（绑定 / 待办映射 / 事件幂等）持久化句柄。 */
   remoteRepo: RemoteRepository;
   // P2：运行中排队消息持久化 repo（desktop IPC 队列的落盘适配器）
@@ -882,6 +889,9 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
   //   后续（A-3）会再扩 working / memory / guard 等面的类型。
   // P1-8：同一份对象既交给 Orchestrator，也用于工具目录的能力门禁
   //   （availableServiceCapabilities 只统计非 undefined 的键）。
+  // ADR-0094：持久终端会话服务 —— PTY（node-pty/ConPTY）优先，加载失败自动降级子进程；
+  //   生命周期随 session released 回收（见 onSessionReleased）。
+  const terminalService = new TerminalService();
   const toolServices: ToolServices = {
     guard,
     artifacts: artifactStore,
@@ -894,6 +904,9 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
     working: workingMemoryHandle,
     // DeepSeek Harness 式 Skills：模型可调用 `skill` 工具按需加载正文
     ...(opts.skills ? { skills: opts.skills } : {}),
+    // ADR-0094：持久终端会话（terminal_* 工具经此访问；未注入时工具回退模块级实例，
+    //   但那样生命周期不随 session released 回收 —— runtime 装配后以本实例为准）
+    terminals: terminalService,
     shadowGit: undefined,
     snapshot: kernelSnapshotPort,
     shell: undefined,
@@ -1282,6 +1295,13 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
     } catch {
       // §0.1 hard rule 10：clearReadTracker 抛错不阻塞 release
     }
+    // ADR-0094：session 释放时回收该 session 的全部持久终端（kill + 清 registry），
+    //   防止 ssh / dev server 会话在 session 关闭后继续占用资源。跨 run（同 session）不回收。
+    try {
+      terminalService.releaseSession(sid);
+    } catch {
+      // 同上：终端回收失败不阻塞 release
+    }
   };
   // §Bug5 §timeout-cleanup：在 orchestrator 构造完之后 wire bridge.onTimeout
   //   钩子（构造时 humanInput 还没拿到 orchestrator 引用，所以这里后置装配）。
@@ -1338,6 +1358,8 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
     // §human-input §cross-restart-recovery：暴露 SQLite bridge + repo 给 desktop IPC。
     humanInput,
     humanInputRepo,
+    // ADR-0094：终端服务暴露（desktop main 反射消费：订阅推送 + terminal.control 窄通道）
+    terminals: terminalService,
     remoteRepo,
     pendingInputRepo,
     snapshotSelector,

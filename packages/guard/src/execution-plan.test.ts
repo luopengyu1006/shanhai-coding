@@ -352,3 +352,43 @@ describe('Windows 命令行：开关 / 重定向 / 正则参数不再误判为�
     expect(findings.every((f) => f.kind !== 'outside_workspace')).toBe(true);
   });
 });
+
+describe('terminal_send 命令审查（ADR-0094：data 逐行解析，堵 create 后 send 零审查缺口）', () => {
+  it('rm -rf 经 terminal_send 升格 destructive（与 run_command 同规）', () => {
+    // 缺口复现：旧实现 terminal_send 无分支 + planShell 只读 args.command →
+    //   data 完全不进解析，同一命令在 run_command 是 destructive、在 send 是 execute。
+    const p = plan('terminal_send', 'execute', { terminalId: 't_x', data: 'rm -rf build\n' });
+    expect(p.commands.length).toBeGreaterThan(0);
+    expect(p.commands[0]?.riskFlags).toContain('destructive_rm');
+    expect(p.effectiveTier).toBe('destructive');
+  });
+
+  it('多行 data 逐行解析（换行符不吞掉后续命令）', () => {
+    const p = plan('terminal_send', 'execute', {
+      terminalId: 't_x',
+      data: 'ls\ngit status\nrm -rf out',
+    });
+    expect(p.commands.length).toBe(3);
+    expect(p.commands[0]?.readonly).toBe(true);
+    expect(p.commands[2]?.riskFlags).toContain('destructive_rm');
+  });
+
+  it('只读命令不惩罚性升格（ssh 会话内 ls 免确认）', () => {
+    const p = plan('terminal_send', 'execute', { terminalId: 't_x', data: 'ls -la\n' });
+    expect(p.commands[0]?.readonly).toBe(true);
+    expect(p.effectiveTier).toBe('read');
+  });
+
+  it('空 data / 非命令回答不产生 unknownSemantics 噪音（REPL 回答行不炸）', () => {
+    const empty = plan('terminal_send', 'execute', { terminalId: 't_x', data: '' });
+    expect(empty.commands).toHaveLength(0);
+    const answer = plan('terminal_send', 'execute', { terminalId: 't_x', data: 'y\n' });
+    // 'y' 解析为可执行名未知 → commands 有条目但风险按内容判（不额外惩罚）
+    expect(answer.commands.length).toBeLessThanOrEqual(1);
+  });
+
+  it('terminal_create 的 command 仍走兜底命令解析（args.command）', () => {
+    const p = plan('terminal_create', 'execute', { command: 'ssh user@host' });
+    expect(p.commands[0]?.executable).toBe('ssh');
+  });
+});

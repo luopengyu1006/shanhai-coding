@@ -281,6 +281,13 @@ export function buildExecutionPlan(input: BuildPlanInput): ExecutionPlan {
   if (toolName === 'run_command' || toolName === 'terminal_exec') {
     return planShell(toolName, tier, args, binder, base);
   }
+  // ADR-0094：terminal_send 的载荷在 args.data（可多行），逐行过命令语义解析。
+  //   修复缺口：carriesShellCommand 把 terminal_send 列入「携带 shell 命令」名单，
+  //   但旧实现没有分支处理它，planShell 只读 args.command → data 完全不进解析，
+  //   rm -rf / 经 send 发送零审查零升格（run_command 同命令却升 destructive）。
+  if (toolName === 'terminal_send') {
+    return planTerminalSend(toolName, tier, args, binder, base);
+  }
   // 未知工具但携带 shell 命令（MCP 包装 / 兼容层）：按命令语义解析，而不是直接放行
   if ((tier === 'execute' || tier === 'destructive') && typeof args?.['command'] === 'string') {
     return planShell(toolName, tier, args, binder, base);
@@ -498,6 +505,34 @@ function planShell(
   }
   const commands = buildShellCommands(raw, cwd, binder);
   return finishPlan({ toolName, tier, paths, commands, unknownSemantics: false });
+}
+
+/**
+ * ADR-0094：terminal_send 的命令计划。
+ *   data 可能是命令（通常）、REPL 表达式或交互程序回答；逐行尝试解析，
+ *   解析不出的行不产生 command（不会误报），能解析的行与 run_command 同规 ——
+ *   destructive riskFlags 正常升格（rm -rf / 必弹窗），只读命令（ls / tail -f）不惩罚。
+ */
+function planTerminalSend(
+  toolName: string,
+  tier: PermissionTier,
+  args: Record<string, unknown> | undefined,
+  binder: WorkspaceBinder,
+  base: string,
+): ExecutionPlan {
+  const raw = typeof args?.['data'] === 'string' ? (args['data'] as string) : '';
+  // 会话 cwd 由 terminal_create 决定，Guard 拿不到会话历史；保守以工作区根为基准。
+  const cwd = base;
+  const paths: PlannedPath[] = [plannedPath(cwd, base, 'read', 'cwd', binder)];
+  if (raw.trim() === '') {
+    return finishPlan({ toolName, tier, paths, commands: [], unknownSemantics: true });
+  }
+  const commands: PlannedCommand[] = [];
+  for (const line of raw.split(/\r?\n/)) {
+    if (line.trim() === '') continue;
+    commands.push(...buildShellCommands(line, cwd, binder));
+  }
+  return finishPlan({ toolName, tier, paths, commands, unknownSemantics: commands.length === 0 });
 }
 
 function buildShellCommands(raw: string, cwd: string, binder: WorkspaceBinder): PlannedCommand[] {
