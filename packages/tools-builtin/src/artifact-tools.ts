@@ -147,6 +147,14 @@ export const artifactStatTool: Tool<ArtifactStatInput, ArtifactStatOutput> = {
       source: meta.source,
       scope: meta.scope,
       ...(meta.coverage !== undefined ? { coverage: meta.coverage } : {}),
+      // 2026-11-18（附件实测）：粘贴/上传附件的 path 只是原始文件名 —— 模型曾把它
+      //   当磁盘路径，read_file/glob/全盘搜索找不到后误报「读不到附件正文」。
+      //   对附件来源显式声明存储位置与正确读法。
+      ...(meta.source === 'attachment'
+        ? {
+            note: '用户附件：仅存在于 artifact 存储，path 是原始文件名（文件系统里没有这个文件）。不要 read_file / glob / run_command 找它；正文用 artifact_read(artifactId, section) 读取。',
+          }
+        : {}),
       tokens: meta.tokens,
       lines: meta.lines,
       bytes: meta.bytes,
@@ -155,10 +163,32 @@ export const artifactStatTool: Tool<ArtifactStatInput, ArtifactStatOutput> = {
       state: meta.state,
       sections: collectSections(meta),
       sectionsTruncated: meta.sectionsTruncated || meta.sections.length > 40,
+      // 2026-11-18（MiniMax 实测）：给出「读取计划」——它按 120~500 行碎片乱跳读了 6-7 次、
+      //   还两次 section+offset 越界空洞；deepseek 同样任务只读 3 次。明确的步长与总次数
+      //   能减少盲目试探（单次预算 32k 字符 ≈ 8k tokens）。
+      readPlan: buildReadPlan(meta),
       meta: emptyMeta(),
     });
   },
 };
+
+/**
+ * 2026-11-18：把「多少行 / 单次建议多少行 / 约几次 / 怎么读」算成一句话。
+ *   按实测中文 ≈4 字符/token、单次预算 32k 字符（8k tokens）推导每行平均字符数。
+ */
+function buildReadPlan(meta: ArtifactMetaLike): string {
+  const lines = Math.max(1, meta.lines || 1);
+  const charsPerLine = Math.max(4, Math.round(((meta.bytes || 0) / lines) * 0.85));
+  const linesPerCall = Math.max(20, Math.floor(32_000 / charsPerLine));
+  const calls = Math.ceil(lines / linesPerCall);
+  if (calls <= 1) {
+    return `共 ${lines} 行，单次即可读完：artifact_read {"artifactId":"${meta.alias ?? meta.artifactId}","whole":true}`;
+  }
+  return (
+    `共 ${lines} 行；单次建议约 ${linesPerCall} 行（≈8k tokens），约需 ${calls} 次。` +
+    `顺序读：offset=0 → ${linesPerCall} → ${linesPerCall * 2} …（每个 offset 用上一次返回的 endLine，不要跳读）`
+  );
+}
 
 export const artifactFindTool: Tool<ArtifactFindInput, ArtifactFindOutput> = {
   manifest: makeManifest({

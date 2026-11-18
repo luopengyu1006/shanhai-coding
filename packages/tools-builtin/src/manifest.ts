@@ -403,6 +403,12 @@ export interface ArtifactReadInput {
   limit?: number;
   section?: string;
   expectSha8?: string;
+  /**
+   * 2026-11-18：一次读完整个 artifact（按 token 预算自动截断）。
+   *   实测模型对 4592 行 / 54k tokens 的附件会碎片式读 7-10 次（每次 40-950 行），
+   *   还乱跳 offset；给出「whole」让它一次拿全，减少轮次与重复。
+   */
+  whole?: boolean;
 }
 
 export interface ArtifactReadOutput {
@@ -410,6 +416,17 @@ export interface ArtifactReadOutput {
   startLine: number;
   endLine: number;
   totalLines: number;
+  /**
+   * 2026-11-18：本次返回的 token 估算 + 读完还差多少。
+   *   实测模型对「行数」没有 token 直觉（950 行 ≈ 24k tokens），
+   *   读 7-10 次把 120k tokens 灌进上下文。这里直接给预算信息。
+   */
+  tokensThisCall?: number;
+  tokensRemaining?: number;
+  /** whole=true 时是否因单次上限被截断（需要继续 offset 读）。 */
+  truncatedByBudget?: boolean;
+  /** 2026-11-18：section 与 offset 冲突被忽略时的说明。 */
+  note?: string;
   digestOk: boolean;
   /** 当前 artifact 的真实 sha8；调用方下次可直接作为 expectSha8。 */
   sha8?: string;
@@ -465,6 +482,14 @@ export interface ArtifactStatOutput {
   source: string;
   scope: string;
   coverage?: string;
+  /**
+   * 2026-11-18（附件实测）：source=attachment 时 path 只是原始文件名（display 用），
+   * 模型曾据此去文件系统全盘找文件、最后误报「读不到附件」。
+   * note 显式声明「不在文件系统、只能 artifact_read」，消除歧义。
+   */
+  note?: string;
+  /** 2026-11-18：读取计划（多少行 / 单次建议多少行 / 约几次 / 顺序读的 offset）。 */
+  readPlan?: string;
   tokens: number;
   lines: number;
   bytes: number;

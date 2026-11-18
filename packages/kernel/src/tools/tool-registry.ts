@@ -67,6 +67,18 @@ export const CORE_TOOL_NAMES = [
 export const PROTECTED_MCP_TOOL_PATTERN =
   /^mcp__browser__browser_(navigate|snapshot|click|type|press|scroll|wait|screenshot|status|guide|frames)$/u;
 
+/**
+ * 2026-11-18（附件实测）：artifact 读取链同样不允许被 schema 预算裁掉。
+ *   背景：maxSchemaTokens=6000，60 个工具按 intent 分数裁剪时 artifact_read /
+ *   artifact_stat / artifact_find 会被整组删掉（复现：6000 预算下三者全不在）。
+ *   后果比浏览器那次更隐蔽 —— 模型读不到任何「外部化内容」（粘贴/上传附件、
+ *   超长工具结果、大文本附件），提示里写的 artifact_read 变成不存在的工具，
+ *   实测模型说「artifact_read 在当前会话不可用」，转而 read_file / 全盘搜磁盘
+ *   上的同名旧文件，答案基于错误内容。
+ *   这三个 schema 很小（各几十 token），常驻成本可接受。
+ */
+export const PROTECTED_ARTIFACT_TOOL_PATTERN = /^artifact_(read|stat|find|list)$/u;
+
 export const INTENT_TOOL_MAP: Record<string, readonly string[]> = {
   explore_code: [
     'retrieval_search',
@@ -174,7 +186,10 @@ export class ToolRegistry {
           (t) =>
             !protectedNames.has(t.manifest.name) &&
             // 2026-11-18：浏览器交互链工具不允许被预算裁掉（见 PROTECTED_MCP_TOOL_PATTERN）
-            !PROTECTED_MCP_TOOL_PATTERN.test(t.manifest.name),
+            !PROTECTED_MCP_TOOL_PATTERN.test(t.manifest.name) &&
+            // 2026-11-18：artifact 读取链同理 —— 裁掉后所有外部化内容（附件/长结果）
+            //   都读不到，模型会退化成 read_file 全盘找文件。
+            !PROTECTED_ARTIFACT_TOOL_PATTERN.test(t.manifest.name),
         )
         .map((t) => ({ tool: t, score: scoreIntent(t.manifest, criteria.intent, criteria.stage) }))
         .sort((a, b) => a.score - b.score);

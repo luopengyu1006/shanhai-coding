@@ -3749,6 +3749,14 @@ export class Orchestrator {
     if (payload.kind === 'inline') {
       // J-3 / ADR-0033 §2 L3.5：工具结果 > 8KB 截断 + 注脚。
       //   避免巨型 read_file / grep 结果占满上下文窗口。
+      // 2026-11-18（附件实测）：artifact_read 是「按需取回原文」的分页读工具，
+      //   绝不能套用「头 30% + 尾 70%」——中间整段丢失后模型按 endLine 续读会跳过
+      //   被丢弃的行（实测：落库 14012 字符 → 模型只见 8268，「truncated at 5820
+      //   chars」），于是 4592 行读 7-12 次仍不完整，且上下文只有 29k。
+      //   这里改为「保留完整头部 + 明确告知省略行数与续读 offset」。
+      if (c.name === 'artifact_read') {
+        return { text: clipArtifactReadText(payload.text), status: 'ok' };
+      }
       return { text: truncateToolResultText(payload.text), status: 'ok' };
     }
     if (payload.kind === 'view') {
@@ -4250,6 +4258,58 @@ function truncateToolResultText(text: string): string {
   const marker = TOOL_RESULT_TRUNCATION_MARKER.replace('{BYTES}', String(omitted));
   return `${text.slice(0, headChars)}${marker}${text.slice(text.length - tailChars)}`;
 }
+
+/**
+ * 2026-11-18（附件实测）：artifact_read 结果的专属裁剪。
+ *   - 不用「头 30% + 尾 70%」：分页读丢中间 = 数据丢失，模型按 endLine 续读会跳行
+ *     （实测落库 14012 → 模型只见 8268，「truncated at 5820 chars」→ 读 7-12 次仍不全）。
+ *   - 改为「保留完整头部 + 明确告知省略行数与续读 offset」，并把 endLine/hasMore 一起修正，
+ *     保证「读到的行号 ↔ 实际返回的内容」始终一致。
+ *   - 单次上限按实测标定：usage_record 显示 68937 字符只让 prompt 涨 16674 tokens
+ *     （中文 ≈4 字符/token）→ 32k 字符 ≈ 8k tokens，单次增量与 8KB 时代（+2k）同量级，
+ *     又不会丢内容。190KB 附件（≈66k 字符）约需 3 次，而不是 2 次灌 33k tokens。
+ */
+const ARTIFACT_READ_MAX_CHARS = 32_000;
+
+function clipArtifactReadText(text: string): string {
+  if (text.length <= ARTIFACT_READ_MAX_CHARS) return text;
+  try {
+    const obj = JSON.parse(text) as Record<string, unknown>;
+    const content = typeof obj['content'] === 'string' ? obj['content'] : '';
+    if (content.length > 0) {
+      const overhead = text.length - content.length;
+      const budget = Math.max(2_000, ARTIFACT_READ_MAX_CHARS - overhead);
+      const cut = content.lastIndexOf('\n', budget);
+      const safeCut = cut > 0 ? cut : budget;
+      const kept = content.slice(0, safeCut);
+      const droppedLines = content.slice(safeCut).split('\n').length - 1;
+      const keptLines = kept.split('\n').length;
+      const startLine = typeof obj['startLine'] === 'number' ? obj['startLine'] : 1;
+      const nextOffset = startLine + keptLines - 1;
+      obj['content'] =
+        `${kept}\n\n…[本次返回达到字符上限，已按行边界省略后续 ${droppedLines} 行；正文自第 1 行连续未丢失。` +
+        `继续读请用 offset=${nextOffset}${typeof obj['section'] === 'string' ? ` + section="${String(obj['section'])}"` : ''}]`;
+      obj['endLine'] = nextOffset;
+      obj['hasMore'] = true;
+      const meta = obj['meta'];
+      if (meta !== null && typeof meta === 'object') {
+        (meta as Record<string, unknown>)['truncated'] = true;
+        (meta as Record<string, unknown>)['nextAction'] = `Pass offset=${nextOffset} to continue.`;
+      }
+      return JSON.stringify(obj);
+    }
+  } catch {
+    // 非 JSON 形态：退化为纯尾部截断（仍保留完整头部）
+  }
+  const cut = text.lastIndexOf('\n', ARTIFACT_READ_MAX_CHARS);
+  const safeCut = cut > 0 ? cut : ARTIFACT_READ_MAX_CHARS;
+  return `${text.slice(0, safeCut)}\n…[本次返回达到字符上限，内容按行边界截断]`;
+}
+
+// 单测入口（行为契约见 tool-result-clip.test.ts）：两个裁剪函数是纯函数，
+// 但只在本模块内部使用，导出别名避免扩大公共 API 面。
+export const clipArtifactReadTextForTest = clipArtifactReadText;
+export const truncateToolResultTextForTest = truncateToolResultText;
 
 // §Cache-diag / P4：请求对象 → 前缀快照（弱引用；请求对象短命，不会泄漏）。
 const cacheDiagSnapshots = new WeakMap<object, CacheDiagSnapshot>();

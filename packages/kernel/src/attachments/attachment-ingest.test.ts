@@ -156,10 +156,12 @@ describe('附件 ingest + 提示词预算', () => {
     expect(textIngested.summary.tables).toBe(1);
   });
 
-  it('大文本附件：只给清单，正文不进入 prompt', async () => {
+  it('大文本附件：只给清单，正文完全不进入 prompt', async () => {
     const { store, dataDir } = makeStore();
-    const marker = 'MARKER_SHOULD_NOT_APPEAR_IN_PROMPT';
-    const body = `${marker}\n${'内容'.repeat(20_000)}`;
+    const head = 'HEAD_MARKER_VISIBLE_IN_EXCERPT';
+    const tail = 'TAIL_MARKER_VISIBLE_IN_EXCERPT';
+    const middle = 'MIDDLE_MARKER_MUST_NOT_BE_INLINED';
+    const body = `${head}\n${'内容'.repeat(10_000)}\n${middle}\n${'内容'.repeat(10_000)}\n${tail}`;
     const ingested = await ingestAttachment(
       { name: 'huge.md', mimeType: 'text/markdown', text: body },
       { sessionId: 's1', dataDir, artifacts: store },
@@ -167,7 +169,13 @@ describe('附件 ingest + 提示词预算', () => {
     expect((ingested.summary.tokens ?? 0) > MAX_INLINE_TOKENS_PER_ATTACHMENT).toBe(true);
     const prompt = buildAttachmentPrompt({ userText: '总结一下', attachments: [ingested] });
     expect(prompt.inlineAttachmentIds).toEqual([]);
-    expect(prompt.promptText).not.toContain(marker);
+    // 2026-11-18：外部化附件不再内联任何正文（含开头/结尾节选）——
+    //   节选只覆盖头尾，中段仍需读，却先花掉约 6k tokens。
+    expect(prompt.promptText).not.toContain(head);
+    expect(prompt.promptText).not.toContain(tail);
+    expect(prompt.promptText).not.toContain(middle);
+    // 清单必须可执行：先 stat 定位，再按 section 读
+    expect(prompt.promptText).toContain('artifact_stat');
     expect(prompt.promptText).toContain('artifact_read');
   });
 

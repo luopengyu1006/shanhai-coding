@@ -53,6 +53,71 @@ function shortHash(content: string): string {
   return sha256Hex(content).slice(0, 16);
 }
 
+/**
+ * 2026-11-18（附件实测）：read_file/edit_file 找不到文件时，把输入反查 artifact 存储。
+ *   背景：粘贴/上传附件只存于 ArtifactStore（path 只是原始文件名）；模型会把
+ *   ①原始文件名（粘贴文本.txt）②短别名（a1）③完整 artifactId 当路径传给 read_file，
+ *   失败后按 glob / 全盘搜索，几轮后被中断并误报「读不到附件」。
+ *   查法（两步，任一命中即返回）：
+ *     1. 直接把输入当 artifactId/别名 stat 一次 —— 别名路径（"a1"）的精确解；
+ *     2. 按 basename 在附件来源里 find —— 文件名/带目录前缀路径的解。
+ *   查不到 / 服务不可用返回 null（调用方保持原提示）。
+ */
+async function findAttachmentNameHint(
+  ctx: { services?: { artifacts?: unknown } },
+  input: string,
+): Promise<{ artifactId: string; name: string } | null> {
+  const services = ctx.services as
+    | {
+        artifacts?: {
+          stat?: (id: string, sessionId?: string) => Promise<ArtifactMetaLike> | ArtifactMetaLike;
+          find?: (
+            query: Record<string, unknown>,
+            sessionId?: string,
+          ) => Promise<ArtifactMetaLike[]> | ArtifactMetaLike[];
+        };
+      }
+    | undefined;
+  const store = services?.artifacts;
+  const sessionId = (ctx as { sessionId?: string }).sessionId;
+
+  // 1) 输入本身是 artifactId / 别名（如 "a1"、uuid）——stat 直中。
+  //    限定短别名形态与 uuid 形态，避免把任意文件名当 id 白查一次。
+  const trimmed = input.trim();
+  if (
+    typeof store?.stat === 'function' &&
+    (/^a\d{1,4}$/iu.test(trimmed) || /^[0-9a-f]{8}-[0-9a-f]{4}/iu.test(trimmed))
+  ) {
+    try {
+      const meta = await Promise.resolve(store.stat(trimmed, sessionId));
+      if (meta && typeof meta.artifactId === 'string') {
+        return { artifactId: meta.artifactId, name: meta.path || trimmed };
+      }
+    } catch {
+      // 非 id / 别名（应是 ArtifactNotFoundError）→ 走文件名匹配
+    }
+  }
+
+  // 2) 文件名匹配（basename，支持带目录前缀）。
+  const base = input.replace(/[\\/]/gu, '/').split('/').pop() ?? '';
+  if (base.length === 0) return null;
+  const find = store?.find;
+  if (typeof find !== 'function') return null;
+  try {
+    const metas = await Promise.resolve(find({ text: base, limit: 5 }, sessionId));
+    const hit = (Array.isArray(metas) ? metas : []).find(
+      (m) =>
+        m?.source === 'attachment' &&
+        typeof m.path === 'string' &&
+        (m.path === base || (m.path ?? '').replace(/[\\/]/gu, '/').endsWith(`/${base}`)),
+    );
+    if (!hit || typeof hit.artifactId !== 'string') return null;
+    return { artifactId: hit.artifactId, name: hit.path };
+  } catch {
+    return null;
+  }
+}
+
 /** 统一按 LF 做匹配 / 展示；写回时再用 restoreEol 还原原文件行尾。 */
 function toLf(text: string): string {
   return text.includes('\r\n') ? text.replace(/\r\n/g, '\n') : text;
@@ -411,6 +476,26 @@ export const readFileTool: Tool<ReadFileInput, ReadFileOutput> = {
   async execute(input, ctx): Promise<Result<ReadFileOutput>> {
     const abs = isAbsolute(input.path) ? input.path : resolve(ctx.workspaceRoot, input.path);
     if (!existsSync(abs)) {
+      // 2026-11-18（附件实测）：文件不在磁盘但它可能是用户粘贴/上传的附件
+      //   （只存于 artifact 存储，path 只是原始文件名）。反查附件表命中时，
+      //   用 artifact_read 指引替换默认的「去 glob / list_dir」——后者会把模型
+      //   引向全盘搜索（实测扫了 AppData/Downloads/D:\ 后被中断并误报读不到）。
+      const attachment = await findAttachmentNameHint(ctx, input.path);
+      if (attachment !== null) {
+        return err(
+          withToolError(
+            new ToolExecutionError({ message: `not found: ${abs}` }),
+            mkToolError({
+              toolErrorCode: 'resource_not_found',
+              message: `file not found: ${abs} —— 但「${attachment.name}」是用户附件（只存于 artifact 存储，不在文件系统）`,
+              retryable: false,
+              nextAction: `read_file 不能读用户附件。读正文：artifact_read {"artifactId":"${attachment.artifactId}","offset":0,"limit":400}（分页读取；section 用 artifact_stat 看目录）。不要在文件系统里找它`,
+              suggestedTool: 'artifact_read',
+              details: { path: abs, attachmentArtifactId: attachment.artifactId },
+            }),
+          ),
+        );
+      }
       return err(
         withToolError(
           new ToolExecutionError({ message: `not found: ${abs}` }),
@@ -1908,18 +1993,25 @@ export const artifactReadTool: Tool<ArtifactReadInput, ArtifactReadOutput> = {
         },
         section: {
           type: 'string',
-          description: '段落锚点（artifact_stat 的 sections[].name），优先于 offset',
+          description:
+            '段落锚点（artifact_stat 的 sections[].name）。只给 section 时读整段；与 offset 同时给时 section 被忽略（offset 按全文行号）',
         },
         offset: {
           type: 'number',
           minimum: 0,
-          description: 'section 内或全文内的起始行（0-based）',
+          description: '全文起始行（0-based）。续读时用上次返回的 endLine，不要跳读',
         },
         limit: {
           type: 'number',
           minimum: 1,
           maximum: 2000,
-          description: '最多取多少行（默认 400；超出会返回 hasMore）',
+          description:
+            '最多取多少行（默认 400）。注意：950 行 ≈ 24k tokens —— 要读全文请改用 whole=true',
+        },
+        whole: {
+          type: 'boolean',
+          description:
+            '一次读完整个 artifact（按单次 token 预算自动截断，超出时返回 truncatedByBudget + 继续用的 offset）。适合「通读/逐题作答」；只想看某段请用 section',
         },
         expectSha8: {
           type: 'string',
@@ -1960,53 +2052,117 @@ export const artifactReadTool: Tool<ArtifactReadInput, ArtifactReadOutput> = {
       return err(new ToolValidationError({ message: 'section must be string' }));
     if (i['expectSha8'] !== undefined && typeof i['expectSha8'] !== 'string')
       return err(new ToolValidationError({ message: 'expectSha8 must be string' }));
+    if (i['whole'] !== undefined && typeof i['whole'] !== 'boolean')
+      return err(new ToolValidationError({ message: 'whole must be boolean' }));
     return ok({
       artifactId: i['artifactId'],
       ...(i['offset'] !== undefined ? { offset: i['offset'] as number } : {}),
       ...(i['limit'] !== undefined ? { limit: i['limit'] as number } : {}),
       ...(i['section'] !== undefined ? { section: i['section'] as string } : {}),
       ...(i['expectSha8'] !== undefined ? { expectSha8: i['expectSha8'] as string } : {}),
+      ...(i['whole'] === true ? { whole: true } : {}),
     });
   },
   async execute(input, ctx): Promise<Result<ArtifactReadOutput>> {
     const artifacts = ctx.services.artifacts as ArtifactReadStore | undefined;
     if (!artifacts) return artifactServiceError('artifact_read');
-    const maxLines = input.limit ?? DEFAULT_ARTIFACT_READ_LINES;
+    // 2026-11-18：whole=true → 一次拿满单次预算（32k 字符 ≈ 8k tokens），
+    //   超出部分按字符预算截断并给继续 offset。普通调用保持默认 400 行。
+    const maxLines =
+      input.whole === true ? Number.MAX_SAFE_INTEGER : (input.limit ?? DEFAULT_ARTIFACT_READ_LINES);
+    // 2026-11-18（MiniMax 实测）：section + offset 同时给时，store 里 offset 是「相对
+    //   section 起点」的 → section 很短（如「第 1 部分」82 行）而 offset=4450 就会越界，
+    //   静默返回 1 行 / 0 tokens（实测连读 2 次空洞，白烧两轮）。模型显然把 offset 当
+    //   全文行号。这里改为：只有「单独给 section」才按段落锚点读；两者同时给时忽略
+    //   section，offset 按全文行号解释（符合直觉），并在结果里说明。
+    const sectionOnly = input.section !== undefined && input.offset === undefined;
+    const sectionIgnored = input.section !== undefined && input.offset !== undefined;
     try {
       if (typeof artifacts.read === 'function') {
         const r = await artifacts.read(input.artifactId, {
           ...(input.offset !== undefined ? { offset: input.offset } : {}),
           limit: maxLines,
-          ...(input.section !== undefined ? { section: input.section } : {}),
+          ...(sectionOnly ? { section: input.section } : {}),
           ...(input.expectSha8 !== undefined ? { expectSha8: input.expectSha8 } : {}),
         });
-        const hasMore = r.hasMore ?? r.endLine < r.totalLines;
+        // 空区间保护：越界 offset / 空文件不再静默返回 0 tokens（模型会以为读到了）
+        if (r.content.length === 0) {
+          return err(
+            withToolError(
+              new ToolExecutionError({ message: 'empty range' }),
+              mkToolError({
+                toolErrorCode: 'invalid_input',
+                message: `读取范围为空：offset=${input.offset ?? 0}${input.section ? ` section="${input.section}"` : ''} 超出内容（共 ${r.totalLines} 行）`,
+                retryable: false,
+                nextAction: `改用合法范围：offset 取 0~${Math.max(0, r.totalLines - 1)}（全文行号，0-based）；或只给 section 读整段；或 whole:true 从头读`,
+                details: {
+                  offset: input.offset ?? 0,
+                  section: input.section ?? null,
+                  totalLines: r.totalLines,
+                },
+              }),
+            ),
+          );
+        }
+        // whole 模式：按字符预算截断（中文 ≈ 2 字符/token，60k tokens ≈ 120k 字符）
+        let content = r.content;
+        let endLine = r.endLine;
+        let truncatedByBudget = false;
+        if (input.whole === true && content.length > MAX_WHOLE_READ_CHARS) {
+          const cut = content.lastIndexOf('\n', MAX_WHOLE_READ_CHARS);
+          const safeCut = cut > 0 ? cut : MAX_WHOLE_READ_CHARS;
+          const droppedLines = content.slice(safeCut).split('\n').length - 1;
+          content = content.slice(0, safeCut);
+          endLine = Math.max(r.startLine, r.endLine - droppedLines);
+          truncatedByBudget = true;
+        }
+        const hasMore = truncatedByBudget || r.hasMore === true || endLine < r.totalLines;
         // section 场景下 offset 是「相对 section 起点」的；直接用绝对 endLine 会跳行。
         const nextOffset =
-          r.section?.startLine != null ? r.endLine - r.section.startLine + 1 : r.endLine;
+          r.section?.startLine != null ? endLine - r.section.startLine + 1 : endLine;
+        // 2026-11-18 实测标定（usage_record）：中文约 4 字符/token（68937 字符 → 16674 tokens）。
+        //   取 3.5 略偏保守，避免模型低估占用而连续大批量读取。
+        const charsPerToken = 3.5;
+        const tokensThisCall = Math.ceil(content.length / charsPerToken);
+        const linesLeft = Math.max(0, r.totalLines - endLine);
+        const remainingRatio = r.totalLines > 0 ? linesLeft / r.totalLines : 0;
+        const tokensRemaining =
+          remainingRatio > 0
+            ? Math.ceil(tokensThisCall * (remainingRatio / Math.max(1e-6, 1 - remainingRatio)))
+            : 0;
         const digestWarning = r.digestOk
           ? ''
           : `Digest mismatch: expectSha8 is stale or the artifact changed. Current sha8=${r.actualSha8 ?? 'unknown'}; call artifact_stat to refresh it before relying on line numbers.`;
         const meta = hasMore
           ? truncatedMeta({
               totalItems: r.totalLines,
-              returnedItems: r.endLine - r.startLine + 1,
+              returnedItems: endLine - r.startLine + 1,
               nextAction:
-                `Pass offset=${nextOffset}${r.section ? ' with the same section' : ''} to continue.` +
+                `本次返回 ≈${tokensThisCall} tokens；还有 ${linesLeft} 行（≈${Math.round(tokensRemaining / 1000)}k tokens）。` +
+                `Pass offset=${nextOffset}${r.section ? ' with the same section' : ''} to continue. ` +
+                `每次调用控制在 ~8k tokens，避免上下文膨胀。` +
                 (digestWarning ? ` ${digestWarning}` : ''),
             })
           : digestWarning
             ? { truncated: false, nextAction: digestWarning }
             : emptyMeta();
         return ok({
-          content: r.content,
+          content,
           startLine: r.startLine,
-          endLine: r.endLine,
+          endLine,
           totalLines: r.totalLines,
           digestOk: r.digestOk,
           ...(r.actualSha8 ? { sha8: r.actualSha8 } : {}),
           ...(r.section ? { section: r.section.name } : {}),
           hasMore,
+          tokensThisCall,
+          ...(hasMore ? { tokensRemaining } : {}),
+          ...(truncatedByBudget ? { truncatedByBudget: true } : {}),
+          ...(sectionIgnored
+            ? {
+                note: `忽略 section="${input.section}"：与 offset 同时给时 offset 按全文行号解释（避免 section 内相对越界）。要读整段请只给 section、不传 offset。`,
+              }
+            : {}),
           meta,
         });
       }
@@ -2031,6 +2187,13 @@ export const artifactReadTool: Tool<ArtifactReadInput, ArtifactReadOutput> = {
 };
 
 const DEFAULT_ARTIFACT_READ_LINES = 400;
+/**
+ * artifact_read 单次字符上限：32k 字符 ≈ 8k tokens（实测中文 ≈4 字符/token）。
+ *   标定依据：usage_record 实测 68937 字符 → prompt 涨 16674 tokens；单次 32k 字符时
+ *   增量约 +8k tokens，与历史 8KB 截断时代（+2k）同量级且不丢内容。
+ *   kernel 侧 clipArtifactReadText 用同一预算，二者取齐避免二次截断。
+ */
+const MAX_WHOLE_READ_CHARS = 32_000;
 
 interface ArtifactReadStore {
   read?(
@@ -2367,6 +2530,24 @@ export const editFileTool: Tool<EditFileInput, EditFileOutput> = {
   async execute(input, ctx): Promise<Result<EditFileOutput>> {
     const abs = isAbsolute(input.path) ? input.path : resolve(ctx.workspaceRoot, input.path);
     if (!existsSync(abs)) {
+      // 2026-11-18：同 read_file —— 附件名误传时引导回 artifact（附件正文不可编辑，
+      //   但至少提示它存在于 artifact 存储，避免模型转去全盘搜文件）。
+      const attachment = await findAttachmentNameHint(ctx, input.path);
+      if (attachment !== null) {
+        return err(
+          withToolError(
+            new ToolExecutionError({ message: `not found: ${abs}` }),
+            mkToolError({
+              toolErrorCode: 'resource_not_found',
+              message: `file not found: ${abs} —— 但「${attachment.name}」是用户附件（只存于 artifact 存储，不在文件系统）`,
+              retryable: false,
+              nextAction: `用户附件正文不可直接编辑。读正文：artifact_read {"artifactId":"${attachment.artifactId}","offset":0,"limit":400}；如需修改请让用户把文件放进工作区`,
+              suggestedTool: 'artifact_read',
+              details: { path: abs, attachmentArtifactId: attachment.artifactId },
+            }),
+          ),
+        );
+      }
       return err(
         withToolError(
           new ToolExecutionError({ message: `not found: ${abs}` }),

@@ -52,6 +52,23 @@ describe('artifact_stat', () => {
     expect(r.value.coverage).toContain('不完整');
   });
 
+  it('2026-11-18：附件来源（source=attachment）带去歧义 note —— path 只是原始文件名', async () => {
+    const attachmentMeta = { ...META, source: 'attachment', path: '粘贴文本.txt' };
+    const r = await artifactStatTool.execute(
+      { artifactId: 'a1' },
+      ctx({ stat: () => attachmentMeta }),
+    );
+    expect(r.ok).toBe(true);
+    if (!r.ok) return;
+    expect(r.value.note).toContain('文件系统里没有这个文件');
+    expect(r.value.note).toContain('artifact_read');
+    expect(r.value.note).toContain('原始文件名');
+    // 非附件来源不带 note（工具结果外部化的 path 落盘在 artifacts 目录，无歧义）
+    const r2 = await artifactStatTool.execute({ artifactId: 'a1' }, ctx({ stat: () => META }));
+    expect(r2.ok).toBe(true);
+    if (r2.ok) expect(r2.value.note).toBeUndefined();
+  });
+
   it('returns a structured not-found error', async () => {
     const e = new Error('artifact not found: nope');
     e.name = 'ArtifactNotFoundError';
@@ -69,6 +86,165 @@ describe('artifact_stat', () => {
   it('fails loudly when the store is absent', async () => {
     const r = await artifactStatTool.execute({ artifactId: 'a1' }, ctx(undefined));
     expect(r.ok).toBe(false);
+  });
+});
+
+describe('artifact_read — 2026-11-18 whole 一次读完（减少碎片分页）', () => {
+  /** 模拟 4592 行 / 190KB 中文附件（约 14.5 字符/行 → 66k 字符，未超单次上限）。 */
+  function bigStore(lines = 4592) {
+    const all = Array.from({ length: lines }, (_, i) => `第${i + 1}题边缘推理选项甲乙丙丁`).join(
+      '\n',
+    );
+    const rows = all.split('\n');
+    return {
+      read: (id: string, opts?: { offset?: number; limit?: number }) => {
+        const start = opts?.offset ?? 0;
+        const limit = opts?.limit ?? 400;
+        const end = Math.min(rows.length, start + limit);
+        return {
+          content: rows.slice(start, end).join('\n'),
+          startLine: start + 1,
+          endLine: end,
+          totalLines: rows.length,
+          digestOk: true,
+          actualSha8: 'deadbeef',
+          hasMore: end < rows.length,
+        };
+      },
+    };
+  }
+
+  it('whole=true 一次取满单次预算（32k 字符），并标记 tokensThisCall / 剩余 offset', async () => {
+    const r = await artifactReadTool.execute({ artifactId: 'a1', whole: true }, ctx(bigStore()));
+    expect(r.ok).toBe(true);
+    if (!r.ok) return;
+    expect(r.value.startLine).toBe(1);
+    // 32k 字符预算下，66k 字符的附件只覆盖一部分（约一半）
+    expect(r.value.endLine).toBeGreaterThan(1000);
+    expect(r.value.endLine).toBeLessThan(4592);
+    expect(r.value.hasMore).toBe(true);
+    expect(r.value.content.length).toBeLessThanOrEqual(32_000);
+    // 单次增量可控：≈8k tokens（不是 30k+）
+    expect(r.value.tokensThisCall).toBeLessThanOrEqual(10_000);
+    expect(r.value.tokensThisCall).toBeGreaterThan(5_000);
+    expect(String(r.value.meta.nextAction)).toContain('Pass offset=');
+  });
+
+  it('普通调用（不传 limit）仍是 400 行，并给出剩余量提示', async () => {
+    const r = await artifactReadTool.execute({ artifactId: 'a1' }, ctx(bigStore()));
+    expect(r.ok).toBe(true);
+    if (!r.ok) return;
+    expect(r.value.endLine).toBe(400);
+    expect(r.value.hasMore).toBe(true);
+    expect(r.value.tokensThisCall).toBeGreaterThan(0);
+    expect(r.value.tokensRemaining).toBeGreaterThan(r.value.tokensThisCall ?? 0);
+    expect(String(r.value.meta.nextAction)).toContain('还有');
+    expect(String(r.value.meta.nextAction)).toContain('Pass offset=400');
+  });
+
+  it('whole=true 超过单次预算 → truncatedByBudget + 可继续的 offset', async () => {
+    // 造 15 万字符，远超 32k 单次上限
+    const long = Array.from({ length: 4000 }, (_, i) => `第${i}行 ${'长'.repeat(40)}`).join('\n');
+    const store = {
+      read: () => ({
+        content: long,
+        startLine: 1,
+        endLine: 4000,
+        totalLines: 4000,
+        digestOk: true,
+        hasMore: false,
+      }),
+    };
+    const r = await artifactReadTool.execute({ artifactId: 'a1', whole: true }, ctx(store));
+    expect(r.ok).toBe(true);
+    if (!r.ok) return;
+    expect(r.value.truncatedByBudget).toBe(true);
+    expect(r.value.hasMore).toBe(true);
+    expect(r.value.content.length).toBeLessThanOrEqual(32_000);
+    expect(String(r.value.meta.nextAction)).toContain('Pass offset=');
+  });
+
+  // 2026-11-18（MiniMax 实测）：两次「section + 越界 offset」静默返回 1 行 / 0 tokens，
+  //   白烧两轮。下面锁住修复后的两个契约。
+  it('section + offset 同时给 → 忽略 section，offset 按全文行号解释（不再空洞读）', async () => {
+    const calls: Array<Record<string, unknown>> = [];
+    const rows = Array.from({ length: 4592 }, (_, i) => `第${i + 1}行 题目内容`);
+    const store = {
+      read: (_id: string, opts?: Record<string, unknown>) => {
+        calls.push(opts ?? {});
+        const start = typeof opts?.['offset'] === 'number' ? (opts['offset'] as number) : 0;
+        const limit = typeof opts?.['limit'] === 'number' ? (opts['limit'] as number) : 400;
+        const end = Math.min(rows.length, start + limit);
+        return {
+          content: rows.slice(start, end).join('\n'),
+          startLine: start + 1,
+          endLine: end,
+          totalLines: rows.length,
+          digestOk: true,
+          hasMore: end < rows.length,
+        };
+      },
+    };
+    // 复刻 MiniMax 的真实调用：section="第 1 部分" + offset=4450（section 内相对会越界）
+    const r = await artifactReadTool.execute(
+      { artifactId: 'a1', section: '第 1 部分', offset: 4450, limit: 150 },
+      ctx(store),
+    );
+    expect(r.ok).toBe(true);
+    if (!r.ok) return;
+    // 传给 store 的 opts 不带 section（被忽略），offset 保持 4450 → 读到真实内容
+    expect(calls[0]?.['section']).toBeUndefined();
+    expect(calls[0]?.['offset']).toBe(4450);
+    expect(r.value.startLine).toBe(4451);
+    expect(r.value.content.length).toBeGreaterThan(0);
+    expect(r.value.tokensThisCall).toBeGreaterThan(0);
+    expect(String(r.value.note)).toContain('忽略 section');
+  });
+
+  it('只给 section → 仍按段落锚点读（行为不变）', async () => {
+    const calls: Array<Record<string, unknown>> = [];
+    const store = {
+      read: (_id: string, opts?: Record<string, unknown>) => {
+        calls.push(opts ?? {});
+        return {
+          content: '第3行\n第4行',
+          startLine: 3,
+          endLine: 4,
+          totalLines: 100,
+          digestOk: true,
+          hasMore: true,
+        };
+      },
+    };
+    const r = await artifactReadTool.execute({ artifactId: 'a1', section: '套餐对比' }, ctx(store));
+    expect(r.ok).toBe(true);
+    expect(calls[0]?.['section']).toBe('套餐对比');
+    expect(calls[0]?.['offset']).toBeUndefined();
+  });
+
+  it('空区间（offset 越界）→ 明确报错，不再静默返回 0 tokens', async () => {
+    const store = {
+      read: () => ({
+        content: '',
+        startLine: 4453,
+        endLine: 4453,
+        totalLines: 84,
+        digestOk: true,
+        hasMore: false,
+      }),
+    };
+    const r = await artifactReadTool.execute(
+      { artifactId: 'a1', offset: 9999, limit: 150 },
+      ctx(store),
+    );
+    expect(r.ok).toBe(false);
+    if (r.ok) return;
+    const tool = (r.error as { details?: Record<string, unknown> }).details?.['toolError'] as
+      | { message?: string; nextAction?: string; details?: Record<string, unknown> }
+      | undefined;
+    expect(String(tool?.message)).toContain('读取范围为空');
+    expect(String(tool?.nextAction)).toContain('offset 取 0~');
+    expect(tool?.details?.['totalLines']).toBe(84);
   });
 });
 

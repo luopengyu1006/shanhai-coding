@@ -99,6 +99,32 @@ describe('ToolRegistry.select', () => {
     }
   });
 
+  it('2026-11-18：artifact 读取链永不被预算裁掉（否则附件/外部化内容读不到）', () => {
+    // 注册大量高分工具，把预算压到极限，逼出裁剪路径
+    const r = buildRegistry();
+    for (const t of ['artifact_read', 'artifact_stat', 'artifact_find', 'artifact_list']) {
+      if (!r.all().some((x) => x.manifest.name === t)) {
+        r.register(tool(t, 'read', ['explore', 'implement', 'verify'], []));
+      }
+    }
+    // 再塞 30 个无关工具制造压力
+    for (let i = 0; i < 30; i++) {
+      r.register(tool(`noise_tool_${i}`, 'read', ['explore', 'implement', 'verify'], []));
+    }
+    const result = r.select(
+      makeDefaultCriteria({
+        // buildRegistry 里 artifact_read 只注册在 explore 阶段
+        stage: 'explore',
+        permissions: ['read', 'write', 'execute', 'network'],
+        maxSchemaTokens: 200,
+      }),
+    );
+    const names = result.schemas.map((s) => s.name);
+    for (const t of ['artifact_read', 'artifact_stat', 'artifact_find', 'artifact_list']) {
+      expect(names).toContain(t);
+    }
+  });
+
   it('returns stage-filtered tools for explore stage', () => {
     const r = buildRegistry();
     const result = r.select(

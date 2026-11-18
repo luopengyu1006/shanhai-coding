@@ -46,6 +46,10 @@ export const MAX_ATTACHMENT_BYTES = 200 * 1024 * 1024;
 export const MAX_TEXT_ATTACHMENT_CHARS = 8 * 1024 * 1024;
 export const MAX_INLINE_TOKENS_PER_ATTACHMENT = 4_000;
 export const MAX_INLINE_TOKENS_TOTAL = 8_000;
+// 2026-11-18：外部化附件不再内联任何正文（含「开头+结尾」节选）。
+//   节选的假设是「头尾能覆盖答案」，但 190KB 表单一类的文件内容集中在中段，
+//   首轮贴 21k 字符既看不到目标段，又多花约 6k tokens；模型仍要 artifact_read。
+//   改为只给可执行元数据（id/别名/大小/tokens/章节数/读法），正文一律按需读取。
 export const NEED_DECISION_TOKENS = 60_000;
 export const NEED_DECISION_MEDIA = 20;
 export const NEED_DECISION_TABLES = 50;
@@ -505,7 +509,14 @@ function manifestLine(summary: AttachmentSummary, index: number): string {
   if (summary.artifactAlias || summary.artifactId) {
     const ref = summary.artifactAlias ?? summary.artifactId;
     lines.push(
-      `   读取：artifact_stat(artifactId="${ref}") 看目录；artifact_read(artifactId="${ref}", section="…") 按需读正文`,
+      // 2026-11-18：正文不再内联到 prompt —— 先 stat 定位章节与行号，再按 section 读；
+      //   直接 whole 会按单次 32k 字符上限截断，等于换个方式盲读。
+      `   读取：先 artifact_stat {"artifactId":"${ref}"} 看章节与行号，` +
+        `再 artifact_read {"artifactId":"${ref}","section":"…"} 只读相关段；` +
+        `确实要全文才用 {"artifactId":"${ref}","whole":true}`,
+    );
+    lines.push(
+      `   注意：${ref} 不是文件路径，read_file / grep / glob / run_command 都读不到它；不要用 limit 逐段碎片式读`,
     );
   }
   if (summary.sectionNames && summary.sectionNames.length > 0) {
@@ -558,6 +569,7 @@ export function buildAttachmentPrompt(input: AttachmentPromptInput): AttachmentP
       );
       return;
     }
+    // 外部化附件：只给清单（可执行元数据），正文一律由 artifact_stat / artifact_read 按需读取。
     blocks.push(`【附件清单 ${index + 1}】\n${manifestLine(s, index)}`);
   });
 
@@ -581,10 +593,11 @@ export function buildAttachmentPrompt(input: AttachmentPromptInput): AttachmentP
   const rules = [
     '【附件使用规则】',
     '1. 只根据清单和实际读取到的内容作答，不要臆测附件内容。',
-    '2. 未内联的正文必须先 artifact_stat 看目录，再 artifact_read 按 section/offset 读取；一次读取不要超过 20k tokens。',
-    '3. 图片仅登记、未转文字；需要看图或 OCR 时先问用户。',
-    '4. 状态 unsupported/failed 的附件不要用 read_file 直接读（会得到乱码），先 ask_user。',
-    '5. 已经内联的小文本可直接使用，不需要再调 artifact_read。',
+    '2. 读附件正文的**唯一**工具是 artifact_read（artifactId 支持短别名 a1/a2）；先 artifact_stat 看章节与行号，再按 section 只读相关段；确实要全文再用 whole 或 offset+limit 分页。一次读取不要超过 20k tokens。',
+    '3. 粘贴/上传的附件**只存在于 artifact 存储，不在磁盘上**：清单里的 id 和文件名都不是文件系统路径——不要用 read_file / grep / glob / list_dir / run_command 去读或找附件；也不要去工作区碰巧同名的旧文件——它们与本次附件无关。',
+    '4. 图片仅登记、未转文字；需要看图或 OCR 时先问用户。',
+    '5. 状态 unsupported/failed 的附件不要用 read_file 直接读（会得到乱码），先 ask_user。',
+    '6. 已经内联的小文本可直接使用，不需要再调 artifact_read。',
   ].join('\n');
 
   const promptText = [
