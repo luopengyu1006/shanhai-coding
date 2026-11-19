@@ -363,7 +363,8 @@ export const terminalReadTool: Tool<TerminalReadInput, TerminalReadOutput> = {
         },
         skipCharCount: {
           type: 'number',
-          description: '仅 from=start 生效：跳过 buffer 前 N 个字符（分页回看）',
+          description:
+            '仅 from=start 生效：跳过 buffer 前 N 个字符（分页回看）。N 必须 >0；0 与不传等价',
         },
         filter: { type: 'string', description: '正则（每行匹配）；命中保留' },
       },

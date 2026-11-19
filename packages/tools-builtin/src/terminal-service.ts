@@ -620,7 +620,11 @@ export class TerminalService implements TerminalsServiceHandle {
     }
     // 增量读推进锚点；from='start' 是回看，不动锚点。
     // filter 不影响锚点 —— 过滤掉的行视为已读（模型显式选择只看命中行）。
-    if (from === 'increment' && typeof opts?.skipCharCount !== 'number') {
+    // skipCharCount>0 才是显式跳读（页码语义，不推进锚点）；**=0 与不传等价** ——
+    //   2026-11-19 打包版实测复盘：模型 37 次 from=increment + skipCharCount=0，
+    //   旧判定（typeof number 即视为显式跳读）导致锚点永不推进，增量读每次回放
+    //   全量旧内容、新输出永远读不到 → 模型误判终端失灵、连开新终端绕路。
+    if (from === 'increment' && !(typeof opts?.skipCharCount === 'number' && opts.skipCharCount > 0)) {
       st.lastReadOffset = st.buffer.length;
     }
     return ok({ data, remainingChars: Math.max(0, st.buffer.length - st.lastReadOffset) });
