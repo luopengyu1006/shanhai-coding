@@ -419,3 +419,31 @@ describe('2026-11-19：工具面阶段可见性（explore 下整组消失事故�
     }
   });
 });
+
+describe('2026-11-19：run 级终端生命周期（旧 run 终端自动清场 / 决策 7 修订）', () => {
+  it('新 run 首次碰终端 → 旧 run 的 agent 终端被清；同 run 内保留', async () => {
+    const run1 = { ...ctx(), runId: asRunId('run-a') };
+    const run2 = { ...ctx(), runId: asRunId('run-b') };
+    const a = await runTool(
+      terminalCreateTool,
+      { command: 'node -e "setInterval(()=>{},60000)"' },
+      run1,
+    );
+    if (!a.ok) throw new Error('create failed');
+
+    // 同一 run 内 list 可见
+    const same = await runTool(terminalListTool, {}, run1);
+    expect(same.ok && same.value.terminals.some((t) => t.terminalId === a.value.terminalId)).toBe(
+      true,
+    );
+
+    // 新 run 首次碰终端 → 旧 run 的终端清场（模型看不到、也不能复用）
+    const next = await runTool(terminalListTool, {}, run2);
+    expect(next.ok && next.value.terminals.some((t) => t.terminalId === a.value.terminalId)).toBe(
+      false,
+    );
+    // 旧 terminalId 已不存在：read 报 not found（引导模型重建新终端）
+    const r = await runTool(terminalReadTool, { terminalId: a.value.terminalId }, run2);
+    expect(r.ok).toBe(false);
+  });
+});

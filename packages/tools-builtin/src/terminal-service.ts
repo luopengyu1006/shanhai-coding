@@ -269,6 +269,8 @@ interface TerminalState {
   buffer: string;
   /** 原始输出流历史（含 ANSI 排版序列），面板重连重建 xterm 用（快照数据源）。 */
   raw: string;
+  /** 出生 runId（run 级生命周期：releaseRun 按此判定过期，ADR-0094 决策 7 修订）。 */
+  bornRun: string;
   lastReadOffset: number;
   alive: boolean;
   exitCode: number | null;
@@ -417,6 +419,8 @@ export interface TerminalCreateInput {
   env?: Record<string, string>;
   cols?: number;
   rows?: number;
+  /** 出生 runId（工具层从 ctx.runId 传入；run 级生命周期判定用，缺省 'legacy'）。 */
+  runId?: string;
 }
 
 let terminalCounter = 0;
@@ -460,6 +464,7 @@ export class TerminalService implements TerminalsServiceHandle {
       filter: new AnsiStreamFilter(),
       buffer: '',
       raw: '',
+      bornRun: input.runId ?? 'legacy',
       lastReadOffset: 0,
       alive: true,
       exitCode: null,
@@ -624,7 +629,10 @@ export class TerminalService implements TerminalsServiceHandle {
     //   2026-11-19 打包版实测复盘：模型 37 次 from=increment + skipCharCount=0，
     //   旧判定（typeof number 即视为显式跳读）导致锚点永不推进，增量读每次回放
     //   全量旧内容、新输出永远读不到 → 模型误判终端失灵、连开新终端绕路。
-    if (from === 'increment' && !(typeof opts?.skipCharCount === 'number' && opts.skipCharCount > 0)) {
+    if (
+      from === 'increment' &&
+      !(typeof opts?.skipCharCount === 'number' && opts.skipCharCount > 0)
+    ) {
       st.lastReadOffset = st.buffer.length;
     }
     return ok({ data, remainingChars: Math.max(0, st.buffer.length - st.lastReadOffset) });
@@ -762,6 +770,27 @@ export class TerminalService implements TerminalsServiceHandle {
       }
     }
     this.registry.delete(sessionId);
+  }
+
+  /**
+   * run 级清场（ADR-0094 决策 7 修订 / 2026-11-19）：每个 terminal_* 工具入口调用。
+   * 把「出生 run ≠ 当前 run 且 owner=agent」的终端 kill 并从 registry 删除；
+   * owner=user（用户接管中）保留。新任务第一次碰终端即获得干净世界，
+   * 旧任务终端对模型不可见（list 不返回、read/send 报 not found → 引导重建）。
+   */
+  releaseRun(sessionId: SessionId, currentRunId: string): void {
+    const reg = this.registry.get(sessionId);
+    if (reg === undefined) return;
+    for (const [tid, st] of [...reg.entries()]) {
+      if (st.bornRun === currentRunId) continue;
+      if (st.owner === 'user') continue; // 用户接管中的终端是用户的责任物，不自动关
+      if (st.alive) {
+        killByPid(st.pid, 'SIGKILL');
+        st.alive = false;
+        this.emitState(sessionId, st);
+      }
+      reg.delete(tid);
+    }
   }
 
   // ── 内部 ───────────────────────────────────────────────────────────

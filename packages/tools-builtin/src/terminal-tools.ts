@@ -16,6 +16,7 @@ import {
   err,
   ok,
   type Result,
+  type SessionId,
   type TerminalOwner,
   type TerminalSessionInfo,
   type TerminalsServiceHandle,
@@ -42,7 +43,7 @@ export interface TerminalCreateOutput {
   rows: number;
   alive: boolean;
   backend: 'pty' | 'subprocess';
-  /** 本 session 已有（含本次）的活跃终端数 —— 引导模型复用已有会话（如已登录的 ssh）。 */
+  /** 当前任务（run）内已有的活跃终端数（含本次；旧任务的终端已自动清场，无需关注）。 */
   activeTerminals: number;
   meta: ToolOutputMeta;
 }
@@ -118,11 +119,22 @@ const MAX_INCREMENT_CHARS = 8000;
 
 let fallbackService: TerminalService | null = null;
 
-function serviceOf(ctx: { services: unknown }): TerminalsServiceHandle {
+/**
+ * 服务解析 + **run 级清场**（ADR-0094 决策 7 修订 / 2026-11-19）：
+ * 每个 terminal_* 工具入口调用 —— 旧 run 的 agent 终端（含已退出）被 kill 并
+ * 从 registry 删除（owner=user 用户接管中的保留）。效果：新任务第一次碰
+ * 终端即获得干净世界；旧任务的 terminalId 对模型不再存在（read/send 报 not
+ * found），引导重建。同 run 内的终端不动。
+ */
+function serviceOf(ctx: {
+  services: unknown;
+  sessionId: SessionId;
+  runId: string;
+}): TerminalsServiceHandle {
   const injected = (ctx.services as { terminals?: TerminalsServiceHandle }).terminals;
-  if (injected !== undefined) return injected;
-  if (fallbackService === null) fallbackService = new TerminalService();
-  return fallbackService;
+  const svc = injected !== undefined ? injected : (fallbackService ??= new TerminalService());
+  svc.releaseRun(ctx.sessionId, ctx.runId);
+  return svc;
 }
 
 // ── 错误语义转换 ─────────────────────────────────────────────────────
@@ -150,10 +162,10 @@ export const terminalCreateTool: Tool<TerminalCreateInput, TerminalCreateOutput>
     name: 'terminal_create',
     title: 'Create Terminal',
     description:
-      '创建持久终端会话（PTY 优先；交互式 shell、ssh 登录、REPL、dev server）。同 session 内已有活跃终端时优先 terminal_list 复用，避免重复登录 / 重复启动。',
+      '创建终端会话（PTY 优先；交互式 shell、ssh 登录、REPL、dev server）。终端随当前任务（run）结束自动清理，任务结束无需手动关闭；每个任务开始时都是全新终端，不存在可复用的旧任务终端。同一任务内需要并存多个终端（如 ssh + dev server）时可多次 create。',
     whenToUse:
       '需要交互式运行 shell / ssh 远程登录 / REPL / dev server（区别于 run_command：长连接、可写 stdin、状态连续）',
-    whenNotToUse: '单次执行且不需要交互用 run_command；找已有会话用 terminal_list',
+    whenNotToUse: '单次执行且不需要交互用 run_command；同一任务内找已建终端用 terminal_list',
     permission: 'execute',
     // 2026-11-19（实测修正）：六件套 stages 必须全阶段。声明 ['implement','verify'] 时
     //   explore 阶段 select() 直接整组裁掉 —— 模型看得到 run_command 的引导文案
@@ -208,6 +220,7 @@ export const terminalCreateTool: Tool<TerminalCreateInput, TerminalCreateOutput>
       sessionId: ctx.sessionId,
       command: input.command,
       cwd,
+      runId: ctx.runId,
       ...(input.env !== undefined ? { env: input.env } : {}),
       ...(input.cols !== undefined ? { cols: input.cols } : {}),
       ...(input.rows !== undefined ? { rows: input.rows } : {}),
@@ -228,7 +241,7 @@ export const terminalCreateTool: Tool<TerminalCreateInput, TerminalCreateOutput>
     const active = svc.list(ctx.sessionId).filter((t) => t.alive).length;
     const meta = emptyMeta();
     if (active > 1) {
-      meta.nextAction = `本 session 已有 ${active} 个活跃终端；复用已有会话（如已登录的 ssh）请先 terminal_list 查 id`;
+      meta.nextAction = `当前任务内已有 ${active} 个活跃终端；如可复用（如已登录的 ssh）请先 terminal_list 查 id`;
     }
     return ok({
       terminalId: r.value.terminalId,
@@ -581,8 +594,8 @@ export const terminalListTool: Tool<TerminalListInput, TerminalListOutput> = {
     name: 'terminal_list',
     title: 'List Terminals',
     description:
-      '列出本 session 全部持久终端会话（id、命令、存活、owner、未读量）。上下文被压缩 / 新 run 开始后 terminalId 丢失时，先查这里复用已有会话（如已登录的 ssh），不要重复登录。',
-    whenToUse: 'run 开始 / 上下文截断后找回已有终端；决定是否需要 terminal_create',
+      '列出当前任务（run）内的终端（id、命令、存活、owner、未读量）与用户接管的终端。旧任务的 agent 终端已自动清理，不存在可复用的旧任务终端；同一任务内 terminalId 丢失（上下文压缩）时用本工具找回。',
+    whenToUse: '同一任务内找回已建终端（上下文截断后）；确认用户接管的终端',
     whenNotToUse: '知道 terminalId 且只要状态时用 terminal_status',
     permission: 'read',
     effects: [{ kind: 'in_process', scope: 'workspace' }],
@@ -598,7 +611,7 @@ export const terminalListTool: Tool<TerminalListInput, TerminalListOutput> = {
       },
     },
     origin: 'builtin',
-    examples: [{ description: '找回已有会话', input: {} }],
+    examples: [{ description: '找回本任务已建的终端', input: {} }],
   }),
   validate(input) {
     if (input !== undefined && input !== null && typeof input !== 'object') {
@@ -615,7 +628,7 @@ export const terminalListTool: Tool<TerminalListInput, TerminalListOutput> = {
     const meta = emptyMeta();
     if (terminals.length > 0) {
       meta.nextAction =
-        '复用已有终端用 terminal_send（owner=user 的除外）；不需要的用 terminal_kill 关闭';
+        '同一任务内复用终端用 terminal_send（owner=user 的除外）；不需要的用 terminal_kill 关闭（任务结束也会自动清理）';
     }
     return ok({ terminals: [...terminals], meta });
   },

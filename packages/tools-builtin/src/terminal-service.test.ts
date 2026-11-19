@@ -182,8 +182,7 @@ describe('TerminalService (subprocess backend)', () => {
     const svc = new TerminalService(null);
     const r = svc.create({
       sessionId: SID,
-      command:
-        'node -e "process.stdout.write(\'\\x1b[31mred\\x1b[0m\\nplain\\n\')"',
+      command: 'node -e "process.stdout.write(\'\\x1b[31mred\\x1b[0m\\nplain\\n\')"',
     });
     if (!r.ok) throw new Error('create failed');
     const tid = r.value.terminalId;
@@ -197,6 +196,28 @@ describe('TerminalService (subprocess backend)', () => {
     expect(snap.ok && snap.value.data).toContain('\x1b[31m');
     expect(snap.ok && snap.value.data).toContain('red');
     expect(snap.ok && snap.value.data).toContain('\x1b[0m');
+    svc.releaseSession(SID);
+  });
+
+  it('releaseRun 清旧 run 的 agent 终端，保留同 run 与 owner=user 终端（run 级生命周期）', () => {
+    const svc = new TerminalService(null);
+    const cmd = 'node -e "setInterval(()=>{},60000)"';
+    const a = svc.create({ sessionId: SID, command: cmd, runId: 'run-1' });
+    const b = svc.create({ sessionId: SID, command: cmd, runId: 'run-1' });
+    const c = svc.create({ sessionId: SID, command: cmd, runId: 'run-2' });
+    if (!a.ok || !b.ok || !c.ok) throw new Error('create failed');
+    // b 被用户接管：即便属于旧 run，也不该被清场误杀（用户责任物）
+    svc.setOwner(SID, b.value.terminalId, 'user');
+
+    // run-2 视角清场
+    svc.releaseRun(SID, 'run-2');
+    const ids = svc.list(SID).map((t) => t.terminalId);
+    expect(ids).not.toContain(a.value.terminalId); // 旧 run + agent → 清掉
+    expect(ids).toContain(b.value.terminalId); // 旧 run + owner=user → 保留
+    expect(ids).toContain(c.value.terminalId); // 同 run → 不动
+    // a 已从 registry 删除（read/send 会 not found，引导模型重建）
+    expect(svc.status(SID, a.value.terminalId).ok).toBe(false);
+
     svc.releaseSession(SID);
   });
 });

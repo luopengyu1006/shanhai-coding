@@ -583,7 +583,8 @@ export interface TerminalStateEvent {
  * 读写语义（ADR-0094 决策 4）：
  *   - read 默认增量（from='increment'，从 lastReadOffset 起），读后推进 lastReadOffset；
  *   - send 在 owner='user' 时返回 E_USER_CONTROLLED 错误（接管仲裁，防双写）；
- *   - releaseSession 在 session released 时整批回收（RuntimePool onSessionReleased 钩子）。
+ *   - releaseSession 在 session released 时整批回收（RuntimePool onSessionReleased 钩子）；
+ *   - releaseRun 在每个 terminal_* 工具入口清场（生命周期 = 单个 run，决策 7 修订）。
  */
 export interface TerminalsServiceHandle {
   create(input: {
@@ -593,6 +594,8 @@ export interface TerminalsServiceHandle {
     env?: Record<string, string>;
     cols?: number;
     rows?: number;
+    /** 出生 runId（工具层从 ctx.runId 传入；run 级生命周期判定用，缺省 'legacy'）。 */
+    runId?: string;
   }): Result<TerminalSessionInfo>;
   send(sessionId: SessionId, terminalId: string, data: string): Result<{ accepted: boolean }>;
   read(
@@ -625,6 +628,13 @@ export interface TerminalsServiceHandle {
   onState(listener: (e: TerminalStateEvent) => void): () => void;
   /** session released 钩子入口：杀掉该 session 全部活终端并清 registry。 */
   releaseSession(sessionId: SessionId): void;
+  /**
+   * run 级清场（ADR-0094 决策 7 修订 / 2026-11-19）：每个 terminal_* 工具入口调用 ——
+   * 把该 session 下「出生 run ≠ 当前 run 且 owner=agent」的终端 kill 并从 registry
+   * 删除，owner=user（用户接管中）的保留。效果：新任务第一次碰终端即获得干净世界，
+   * 旧任务的终端对模型不可见、不可复用（生命周期 = 单个 run）。
+   */
+  releaseRun(sessionId: SessionId, currentRunId: string): void;
   backendKind(): TerminalBackendKind;
 }
 
