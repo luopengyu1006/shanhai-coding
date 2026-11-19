@@ -21,6 +21,7 @@ import {
   type TerminalSessionInfo,
   type TerminalsServiceHandle,
   type Tool,
+  ToolExecutionError,
   ToolNotFoundError,
   type ToolOutputMeta,
   ToolValidationError,
@@ -115,6 +116,15 @@ export interface TerminalListOutput {
 /** 增量读回的单次返回上限（字符）。超出截取头部并推进锚点，remainingChars 提示续读。 */
 const MAX_INCREMENT_CHARS = 8000;
 
+/**
+ * 同 run 活跃终端上限（硬闸门，2026-11-19 实测：模型单 run 建 19 个终端——
+ *   每条 ssh 一次性命令 create 一个、activeTerminals 软提示全程无效）。
+ *   达到上限后 create 直接拒绝（limit_exceeded），引导 terminal_send 复用 /
+ *   terminal_kill 关闭 / 一次性远程命令改用 run_command。
+ *   （run 级清场不覆盖单 run 内的堆积，故需要硬约束；owner=user 终端计入存活数。）
+ */
+export const MAX_ALIVE_TERMINALS_PER_RUN = 3;
+
 // ── 服务解析：runtime 注入优先，模块级 fallback 单测可用 ─────────────
 
 let fallbackService: TerminalService | null = null;
@@ -162,9 +172,9 @@ export const terminalCreateTool: Tool<TerminalCreateInput, TerminalCreateOutput>
     name: 'terminal_create',
     title: 'Create Terminal',
     description:
-      '创建终端会话（PTY 优先；交互式 shell、ssh 登录、REPL、dev server）。终端随当前任务（run）结束自动清理，任务结束无需手动关闭；每个任务开始时都是全新终端，不存在可复用的旧任务终端。同一任务内需要并存多个终端（如 ssh + dev server）时可多次 create。',
+      '创建终端会话（PTY 优先；交互式 shell、ssh 登录、REPL、dev server）。终端随当前任务（run）结束自动清理，任务结束后无需手动关闭；每个任务开始时都是全新终端，不存在可复用的旧任务终端。**ssh 交互会话只需 create 一次**，后续命令用 terminal_send 送到同一终端（不要为每条命令 create 新终端）；一次性远程命令（ssh host "cmd" / scp）直接改用 run_command。同任务内最多 3 个活跃终端（硬上限）。',
     whenToUse:
-      '需要交互式运行 shell / ssh 远程登录 / REPL / dev server（区别于 run_command：长连接、可写 stdin、状态连续）',
+      '需要交互式运行 shell / ssh 远程登录 / REPL / dev server（区别于 run_command：长连接、可写 stdin、状态连续）。首次连接新主机会有 host-key 确认：交互终端里 send "yes"，或一次性命令加 -o StrictHostKeyChecking=accept-new',
     whenNotToUse: '单次执行且不需要交互用 run_command；同一任务内找已建终端用 terminal_list',
     permission: 'execute',
     // 2026-11-19（实测修正）：六件套 stages 必须全阶段。声明 ['implement','verify'] 时
@@ -214,6 +224,26 @@ export const terminalCreateTool: Tool<TerminalCreateInput, TerminalCreateOutput>
   },
   async execute(input, ctx): Promise<Result<TerminalCreateOutput>> {
     const svc = serviceOf(ctx);
+    // 硬闸门（2026-11-19 实测）：同一 run 活跃终端达上限时直接拒绝 —— 软提示
+    //   （activeTerminals / meta.nextAction）已被证明无效（单 run 建 19 个）。
+    //   releaseRun 已在 serviceOf 内执行，此处统计的就是当前 run 的存活终端。
+    const aliveNow = svc.list(ctx.sessionId).filter((t) => t.alive).length;
+    if (aliveNow >= MAX_ALIVE_TERMINALS_PER_RUN) {
+      return err(
+        withToolError(
+          new ToolExecutionError({
+            message: `alive terminal limit reached (${aliveNow}/${MAX_ALIVE_TERMINALS_PER_RUN})`,
+          }),
+          mkToolError({
+            toolErrorCode: 'limit_exceeded',
+            message: `当前任务已有 ${aliveNow} 个活跃终端（上限 ${MAX_ALIVE_TERMINALS_PER_RUN}）`,
+            retryable: false,
+            nextAction: `不要再 create：复用请 terminal_send 到已有终端（terminal_list 查 id），不需要的用 terminal_kill 关闭；一次性远程命令（ssh host "cmd" / scp）改用 run_command`,
+            suggestedTool: 'terminal_send',
+          }),
+        ),
+      );
+    }
     // 相对 cwd 以 workspaceRoot 为基准：直接透传会落到宿主进程 cwd，跑错项目
     const cwd = resolvePath(ctx.workspaceRoot, input.cwd ?? '.');
     const r = svc.create({

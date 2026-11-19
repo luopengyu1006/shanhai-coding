@@ -2,6 +2,7 @@ import type { ToolExecutionContext } from '@shanhai/contracts';
 import { asRunId, asSessionId, asToolCallId, runTool } from '@shanhai/contracts';
 import { describe, expect, it } from 'vitest';
 import {
+  MAX_ALIVE_TERMINALS_PER_RUN,
   terminalCreateTool,
   terminalKillTool,
   terminalListTool,
@@ -445,5 +446,27 @@ describe('2026-11-19：run 级终端生命周期（旧 run 终端自动清场 / 
     // 旧 terminalId 已不存在：read 报 not found（引导模型重建新终端）
     const r = await runTool(terminalReadTool, { terminalId: a.value.terminalId }, run2);
     expect(r.ok).toBe(false);
+  });
+});
+
+describe('2026-11-19：同 run 活跃终端硬上限（单 run 建 19 个事故防回退）', () => {
+  it(`活跃终端达到 ${MAX_ALIVE_TERMINALS_PER_RUN} 上限 → create 被拒并引导复用/清理`, async () => {
+    const c = { ...ctx(), runId: asRunId('limit-run') };
+    const cmd = 'node -e "setInterval(()=>{},60000)"';
+    for (let i = 0; i < MAX_ALIVE_TERMINALS_PER_RUN; i += 1) {
+      const r = await runTool(terminalCreateTool, { command: cmd }, c);
+      expect(r.ok).toBe(true);
+    }
+    const over = await runTool(terminalCreateTool, { command: cmd }, c);
+    expect(over.ok).toBe(false);
+    if (!over.ok) {
+      // 硬闸门的引导载荷：limit_exceeded + 复用/kill/run_command 三条出路
+      const detailsText = JSON.stringify((over.error as { details?: unknown }).details ?? {});
+      expect(detailsText).toContain('limit_exceeded');
+      expect(detailsText).toContain('terminal_send');
+      expect(detailsText).toContain('run_command');
+    }
+    // 换 run 清场（避免污染后续测试；同 run 终端不清理）
+    await runTool(terminalListTool, {}, { ...ctx(), runId: asRunId('limit-cleanup') });
   });
 });

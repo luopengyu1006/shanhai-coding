@@ -739,6 +739,8 @@ export const TOOL_ERROR_CODES = [
   'output_truncated',
   /** 业务级拒绝（V4A 解析错、命令破坏性指令）。 */
   'rejected',
+  /** 2026-11-19：资源上限（如单 run 活跃终端数）；应复用现有资源或清理后重试。 */
+  'limit_exceeded',
   /** ADR-0094：终端被用户接管（owner=user）；模型写入被拒。等交还或询问，不要重试。 */
   'user_controlled',
 ] as const;

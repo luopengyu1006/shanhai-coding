@@ -185,7 +185,7 @@ export const runCommandTool: Tool<RunCommandInput, RunCommandOutput> = {
     description:
       'Run a shell command. blocking=true (default) waits and returns stdout/stderr (truncated to 32 KiB, then externalized to an artifact with an artifact_read hint appended to stdout). blocking=false starts the process in background and returns processId (use OS tools like ps / taskkill to manage it, or use terminal_create instead for an inspectable session). On Windows the default shell is cmd.exe: use cmd syntax (dir / findstr) or pass shell="powershell" / shell="bash". Prefer the cwd argument over `cd` inside the command. For destructive commands or tier=execute without an allow rule, the user is asked to allow — call ask_user first to confirm intent.',
     whenToUse:
-      'Run shell commands (tests, builds, linters, one-off scripts) when no dedicated tool fits (e.g. git_*, test_analyze, project_verify)',
+      'Run shell commands (tests, builds, linters, one-off scripts) when no dedicated tool fits (e.g. git_*, test_analyze, project_verify). 一次性远程执行（ssh host "cmd" / scp）也直接用 run_command —— 管道模式下命令结束即退出并返回输出，不会产生需要管理的终端会话',
     whenNotToUse:
       'Persistent interactive sessions (REPL, dev server) → use terminal_create; multi-step or structured verification → use project_verify / test_analyze; read-only file content → use read_file / grep',
     permission: 'execute',
