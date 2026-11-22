@@ -4,6 +4,11 @@ import { describe, expect, it } from 'vitest';
 import type { DownloadEventPayload, ScreencastFrame } from '../cdp/page.ts';
 import { defaultConfig } from '../config.ts';
 import { BrowserHost } from '../host/browser-host.ts';
+import {
+  currentSessionKey,
+  DEFAULT_SESSION_KEY,
+  MCP_SESSION_META_KEY,
+} from '../host/session-context.ts';
 import { BrowserAgentError } from '../util/errors.ts';
 import { createLogger } from '../util/logger.ts';
 import { createBrowserMcpServer } from './server.ts';
@@ -71,6 +76,50 @@ describe('MCP server', () => {
       const text = result.content[0]?.text ?? '';
       expect(text).toContain('button "Go"');
       expect(result.structuredContent).toMatchObject({ url: 'https://example.com' });
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
+  it('§browser-session：请求 _meta 里的会话 id 透传到 host（模型侧工具按会话路由）', async () => {
+    const host = fakeHost();
+    // 记录每次工具调用看到的会话 id（host 侧从 ALS 上下文读）。
+    const seen: string[] = [];
+    host.navigate = async (url: string) => {
+      seen.push(currentSessionKey());
+      return {
+        text: `URL ${url}`,
+        state: {
+          stateId: null,
+          fingerprint: 'deadbeef',
+          urlPattern: '/',
+          ops: 0,
+          transitions: 0,
+        },
+        url,
+        title: 'Fake',
+        settle: null,
+      };
+    };
+    const { client, server } = await connect(host);
+    try {
+      await client.callTool({
+        name: 'browser_navigate',
+        arguments: { url: 'https://a.example.com' },
+        _meta: { [MCP_SESSION_META_KEY]: 's-session-a' },
+      });
+      await client.callTool({
+        name: 'browser_navigate',
+        arguments: { url: 'https://b.example.com' },
+        _meta: { [MCP_SESSION_META_KEY]: 's-session-b' },
+      });
+      // 不带 _meta → 落到默认会话（单会话语义，向后兼容）。
+      await client.callTool({
+        name: 'browser_navigate',
+        arguments: { url: 'https://c.example.com' },
+      });
+      expect(seen).toEqual(['s-session-a', 's-session-b', DEFAULT_SESSION_KEY]);
     } finally {
       await client.close();
       await server.close();
@@ -393,8 +442,8 @@ describe('MCP server', () => {
     // 拦截 server 在 createBrowserMcpServer 时注册的监听器（host.onPreviewFrame/onDownloadEvent 只存引用）。
     // 初始化为可调用 no-op：赋值发生在闭包内，TS 的 CFA 看不到，不能再声明为 | null。
     let registered = 0;
-    let frameListener: (frame: ScreencastFrame) => void = () => undefined;
-    let downloadListener: (ev: DownloadEventPayload) => void = () => undefined;
+    let frameListener: (frame: ScreencastFrame, sessionKey: string) => void = () => undefined;
+    let downloadListener: (ev: DownloadEventPayload, sessionKey: string) => void = () => undefined;
     host.onPreviewFrame = (listener) => {
       frameListener = listener;
       registered += 1;
@@ -411,24 +460,38 @@ describe('MCP server', () => {
     };
     try {
       expect(registered).toBe(2);
-      frameListener({
-        data: Buffer.from('jpeg-bytes').toString('base64'),
-        mimeType: 'image/jpeg',
-        width: 390,
-        height: 844,
-        timestamp: 123,
-      });
-      downloadListener({ state: 'completed', guid: 'g1', totalBytes: 42 });
+      frameListener(
+        {
+          data: Buffer.from('jpeg-bytes').toString('base64'),
+          mimeType: 'image/jpeg',
+          width: 390,
+          height: 844,
+          timestamp: 123,
+        },
+        's-session-a',
+      );
+      downloadListener({ state: 'completed', guid: 'g1', totalBytes: 42 }, 's-session-a');
 
       await new Promise((resolve) => setTimeout(resolve, 50));
       const frame = notifications.find(
         (n) => n.method === 'notifications/codel/browser_preview_frame',
       );
-      expect(frame?.params).toMatchObject({ width: 390, height: 844, mimeType: 'image/jpeg' });
+      expect(frame?.params).toMatchObject({
+        width: 390,
+        height: 844,
+        mimeType: 'image/jpeg',
+        // §browser-session：帧必须带会话 id，desktop 侧靠它过滤。
+        sessionId: 's-session-a',
+      });
       const download = notifications.find(
         (n) => n.method === 'notifications/codel/browser_download',
       );
-      expect(download?.params).toEqual({ state: 'completed', guid: 'g1', totalBytes: 42 });
+      expect(download?.params).toEqual({
+        state: 'completed',
+        guid: 'g1',
+        totalBytes: 42,
+        sessionId: 's-session-a',
+      });
     } finally {
       await client.close();
       await server.close();

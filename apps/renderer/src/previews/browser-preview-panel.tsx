@@ -27,13 +27,14 @@ const controller: BrowserPreviewController = {
   downloads: [
     {
       kind: 'download',
+      sessionId: 's-preview-session',
       state: 'completed',
       guid: 'g1',
       filename: '报表.xlsx',
       totalBytes: 1_048_576,
       seq: 1,
     },
-    { kind: 'download', state: 'interrupted', seq: 2 },
+    { kind: 'download', sessionId: 's-preview-session', state: 'interrupted', seq: 2 },
   ],
   onStart: () => undefined,
   onStop: () => undefined,

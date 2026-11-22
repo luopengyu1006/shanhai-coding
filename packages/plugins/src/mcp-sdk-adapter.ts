@@ -118,9 +118,21 @@ export abstract class McpSdkAdapter implements McpTransportAdapter {
     return out;
   }
 
-  /** ADR-0091：带媒体（图片）的工具调用；isError 抛 McpToolError（携带 media）。 */
-  async callToolWithMedia(name: string, args: unknown): Promise<McpToolMediaOutput> {
-    const result = (await this.client.callTool({ name, arguments: args as never })) as {
+  /**
+   * ADR-0091：带媒体（图片）的工具调用；isError 抛 McpToolError（携带 media）。
+   *
+   *   §browser-session（ADR-0095）：`meta` 进请求 `_meta`（会话 id 走这条路）。
+   */
+  async callToolWithMedia(
+    name: string,
+    args: unknown,
+    meta?: Record<string, unknown>,
+  ): Promise<McpToolMediaOutput> {
+    const result = (await this.client.callTool({
+      name,
+      arguments: args as never,
+      ...(meta === undefined ? {} : { _meta: meta }),
+    })) as {
       content?: Array<{ type?: string; text?: string; data?: string; mimeType?: string }>;
       structuredContent?: unknown;
       isError?: boolean;
@@ -128,8 +140,8 @@ export abstract class McpSdkAdapter implements McpTransportAdapter {
     return parseMcpCallResult(this.config.id, name, result);
   }
 
-  async callTool(name: string, args: unknown): Promise<unknown> {
-    const out = await this.callToolWithMedia(name, args);
+  async callTool(name: string, args: unknown, meta?: Record<string, unknown>): Promise<unknown> {
+    const out = await this.callToolWithMedia(name, args, meta);
     return out.value;
   }
 

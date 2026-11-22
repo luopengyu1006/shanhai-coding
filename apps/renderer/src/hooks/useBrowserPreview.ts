@@ -52,7 +52,7 @@ function rid(prefix: string): string {
   return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
 }
 
-export function useBrowserPreview(): BrowserPreviewController {
+export function useBrowserPreview(activeSessionId: string | null): BrowserPreviewController {
   const [api] = useState<ShanhaiApi | null>(() => createWindowBridge());
   const supported = api?.onBrowserPreviewEvent !== undefined;
   const [running, setRunning] = useState<boolean>(false);
@@ -67,10 +67,31 @@ export function useBrowserPreview(): BrowserPreviewController {
   // 下载事件到达序号（渲染 key；区别于数组下标）
   const downloadSeq = useRef(0);
 
+  // §browser-session（ADR-0095）：会话切换时清空本面板的全部状态。
+  //   浏览器预览是**会话级资源** —— 旧会话的最后一帧、投屏开关、下载记录都不能
+  //   泄漏到新会话（那会让用户以为新会话在投屏别人的页面，
+  //   且「让 Agent 看这一屏」会把别的会话的截图注入当前会话）。
+  useEffect(() => {
+    if (activeSessionId === null) {
+      // 无活动会话：面板本就不该持有任何会话的状态。
+      setFrame(null);
+      setRunning(false);
+      return;
+    }
+    setFrame(null);
+    setRunning(false);
+    setDownloads([]);
+    setActiveDevice(null);
+    setLastAck(null);
+    setError(null);
+  }, [activeSessionId]);
+
   // 推送订阅：帧只保最新一帧；下载事件追加（新在前）。
+  //   §browser-session：只接受**当前会话**的推送（对齐终端镜像的过滤范式）。
   useEffect(() => {
     if (!api || api.onBrowserPreviewEvent === undefined) return;
     return api.onBrowserPreviewEvent((payload) => {
+      if (payload.sessionId !== activeSessionId) return;
       if (payload.kind === 'frame') {
         const f = payload as BrowserPreviewFramePayload;
         setFrame({
@@ -88,7 +109,7 @@ export function useBrowserPreview(): BrowserPreviewController {
         setDownloads((prev) => [item, ...prev].slice(0, MAX_DOWNLOADS));
       }
     });
-  }, [api]);
+  }, [api, activeSessionId]);
 
   const control = useCallback(
     async (params: { action: 'start' | 'stop'; device?: BrowserPreviewDevice }): Promise<void> => {
@@ -96,11 +117,20 @@ export function useBrowserPreview(): BrowserPreviewController {
         setError('桌面 IPC 未就绪');
         return;
       }
+      if (activeSessionId === null) {
+        setError('没有活动会话，无法控制浏览器预览');
+        return;
+      }
       const seq = ++controlSeq.current;
       setBusy(true);
       setError(null);
       try {
-        const envelope = await api.invoke(CH_PREVIEW, params, rid('browser-preview'));
+        const envelope = await api.invoke(
+          CH_PREVIEW,
+          // §browser-session：带上会话 id —— 投屏作用在**本会话**的标签页上。
+          { ...params, sessionId: activeSessionId },
+          rid('browser-preview'),
+        );
         if (seq !== controlSeq.current) return;
         if (!envelope.ok) {
           setError(envelope.error?.userMessage ?? '预览控制调用失败');
@@ -119,7 +149,7 @@ export function useBrowserPreview(): BrowserPreviewController {
         if (seq === controlSeq.current) setBusy(false);
       }
     },
-    [api],
+    [api, activeSessionId],
   );
 
   const onStart = useCallback(

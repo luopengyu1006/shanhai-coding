@@ -172,7 +172,8 @@ describe('BrowserHost.navigate 坏标签自愈', () => {
     ]);
     const fresh = new NavPage([navResult([button(8, 'Video')], true, 1200)]);
     host.getPage = async () => wedged as unknown as BrowserPage;
-    (host as unknown as { recycleMainPage: () => Promise<BrowserPage> }).recycleMainPage =
+    // §browser-session（ADR-0095）：重建方法改为 recycleSessionPage（按会话）。
+    (host as unknown as { recycleSessionPage: () => Promise<BrowserPage> }).recycleSessionPage =
       async () => fresh as unknown as BrowserPage;
 
     const out = await host.navigate('https://search.bilibili.com/all?keyword=x');
@@ -184,7 +185,7 @@ describe('BrowserHost.navigate 坏标签自愈', () => {
     const wedged = new NavPage([navResult([], false, 0)]);
     const fresh = new NavPage([navResult([], false, 0)]);
     host.getPage = async () => wedged as unknown as BrowserPage;
-    (host as unknown as { recycleMainPage: () => Promise<BrowserPage> }).recycleMainPage =
+    (host as unknown as { recycleSessionPage: () => Promise<BrowserPage> }).recycleSessionPage =
       async () => fresh as unknown as BrowserPage;
 
     const out = await host.navigate('https://blocked.example.com/');
@@ -196,10 +197,11 @@ describe('BrowserHost.navigate 坏标签自愈', () => {
     const ok = new NavPage([navResult([button(1, 'Go')], true, 1400)]);
     host.getPage = async () => ok as unknown as BrowserPage;
     let recycled = false;
-    (host as unknown as { recycleMainPage: () => Promise<null> }).recycleMainPage = async () => {
-      recycled = true;
-      return null;
-    };
+    (host as unknown as { recycleSessionPage: () => Promise<null> }).recycleSessionPage =
+      async () => {
+        recycled = true;
+        return null;
+      };
 
     await host.navigate('https://www.example.com/');
     expect(recycled).toBe(false);

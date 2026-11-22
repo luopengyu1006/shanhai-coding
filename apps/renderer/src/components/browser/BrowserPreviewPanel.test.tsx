@@ -109,8 +109,15 @@ describe('BrowserPreviewView (Wave 3c / ADR-0092)', () => {
       <BrowserPreviewView
         preview={controller({
           downloads: [
-            { kind: 'download', state: 'completed', guid: 'g1', totalBytes: 100, seq: 1 },
-            { kind: 'download', state: 'interrupted', seq: 2 },
+            {
+              kind: 'download',
+              sessionId: 's-session-a',
+              state: 'completed',
+              guid: 'g1',
+              totalBytes: 100,
+              seq: 1,
+            },
+            { kind: 'download', sessionId: 's-session-a', state: 'interrupted', seq: 2 },
           ],
         })}
         onAskAgent={onAskAgent}

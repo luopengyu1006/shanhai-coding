@@ -34,12 +34,50 @@ import { urlPatternOf } from '../util/hash.ts';
 import { createLogger, type Logger } from '../util/logger.ts';
 import { Redactor } from '../util/redact.ts';
 import { Vault, type VaultListEntry } from '../vault/vault.ts';
+import { currentSessionKey } from './session-context.ts';
 
 interface OriginMemory {
   memory: StateMachineMemory;
   learner: MemoryLearner;
   /** 载入时记忆文件的 mtime；文件被外部删除/回滚时用于丢弃缓存。 */
   loadedMtimeMs: number;
+}
+
+/**
+ * §browser-session（ADR-0095）：同时存活的浏览器会话数上限。
+ *
+ *   超出时按 LRU 驱逐（关掉最老会话的标签页）。
+ *   attach 模式下标签页开在**用户的真实浏览器**里 —— 不设上限就会在用户浏览器里
+ *   无限堆标签页。默认 4 足够覆盖「同时跑几个任务」的常见场景。
+ */
+const MAX_LIVE_SESSIONS = 4;
+
+/**
+ * §browser-session（ADR-0095）：单个会话在浏览器里的**运行时状态**。
+ *
+ *   隔离的是浏览器运行时（标签页 / 探针 / 当前状态 id / 投屏开关 / OOPIF 子 frame）。
+ *   状态机记忆（originMemory）与程序缓存仍按 origin **全局共享** —— 见 ADR-0095 决策 3：
+ *   那是「站点知识」，跨会话复用才有价值；隔离它等于每个会话重新学一遍同一个站。
+ */
+interface SessionState {
+  /** 会话 id（= 请求 _meta 里的 shanhai/sessionId）。 */
+  key: string;
+  /** 该会话独占的主标签页。 */
+  page: BrowserPage | null;
+  /** 最近一次探针（增量快照用）。 */
+  lastProbe: ProbeResult | null;
+  /** 最近一次观察到的状态 id（记忆图里的锚点）。 */
+  lastStateId: string | null;
+  /** 该会话主页面下的 OOPIF 子 frame。 */
+  frames: Map<string, FrameInfo>;
+  /** OOPIF 子 frame 的 BrowserPage 句柄。 */
+  framePages: Map<string, BrowserPage>;
+  /** OOPIF frame 上一次已知状态（按 targetId）。 */
+  frameStateIds: Map<string, string | null>;
+  /** 投屏期望状态（面板「启」= true）。 */
+  screencastDesired: boolean;
+  /** 最近一次工具调用时间（LRU 驱逐用）。 */
+  lastUsedAt: number;
 }
 
 /** ADR-0092：设备预设视口（desktop 档跟随配置视口）。 */
@@ -187,30 +225,39 @@ export class BrowserHost {
   private readonly uploadPolicy: UploadPolicy;
   private readonly urlPolicy: UrlPolicy;
   private readonly originMemory = new Map<string, OriginMemory>();
-  private readonly frames = new Map<string, FrameInfo>();
-  private readonly framePages = new Map<string, BrowserPage>();
-  /** OOPIF frame 上一次已知状态（按 targetId），用于在同一 frame 内记录转移。 */
-  private readonly frameStateIds = new Map<string, string | null>();
+  /**
+   * §browser-session（ADR-0095）：按会话隔离的浏览器运行时状态。
+   *   键 = 会话 id。记忆与程序缓存不在此列（全局共享，见 ADR-0095 决策 3）。
+   */
+  private readonly sessions = new Map<string, SessionState>();
+  /** CDP page session id → 会话键：把 OOPIF 事件路由回所属会话。 */
+  private readonly cdpSessionToKey = new Map<string, string>();
+  /** targetId → CDP session id（CDP 层事实，与会话无关）。 */
+  private readonly cdpSessionByTarget = new Map<string, string>();
   private readonly unsubscribers: Array<() => void> = [];
   private client: CdpClient | null = null;
   private endpoint: ChromeEndpoint | null = null;
-  private page: BrowserPage | null = null;
   private vaultInstance: Vault | null = null;
   private starting: Promise<void> | null = null;
-  private lastStateId: string | null = null;
-  private lastProbe: ProbeResult | null = null;
+  /**
+   * §browser-session：刚创建、尚未接管到会话的 target（防竞态）。
+   *   enforceSingleTab 清理孤儿标签页时必须跳过它们 —— 否则并发会话下，
+   *   一个会话会把另一个会话刚建好、还没接管的标签页当成垃圾关掉。
+   */
+  private readonly reservedTargets = new Set<string>();
   /** ADR-0091：每任务键的失败自截图计数（成本闸门，配置上限后不再附图）。 */
   private readonly failureShotCounts = new Map<string, number>();
-  /** ADR-0092：投屏帧监听器（MCP server 挂接 → 自定义 notification 推给 desktop）。 */
-  private previewListener: ((frame: ScreencastFrame) => void) | null = null;
-  /** ADR-0092：下载事件监听器（同上转发）。 */
-  private downloadListener: ((ev: DownloadEventPayload) => void) | null = null;
+  /**
+   * ADR-0092：投屏帧监听器（MCP server 挂接 → 自定义 notification 推给 desktop）。
+   * §browser-session：附带会话 id —— 同浏览器进程会同时产出多个会话的帧。
+   */
+  private previewListener: ((frame: ScreencastFrame, sessionKey: string) => void) | null = null;
+  /** ADR-0092：下载事件监听器（同上转发，附带会话 id）。 */
+  private downloadListener: ((ev: DownloadEventPayload, sessionKey: string) => void) | null = null;
   /** 2026-11-18：空闲自动关浏览器定时器（每次工具调用重置）。 */
   private idleTimer: NodeJS.Timeout | null = null;
   /** 2026-11-18：关闭流程互斥 —— 工具调用先等 shutdown 结束再重建，避免半关闭态 attach。 */
   private stopping: Promise<void> | null = null;
-  /** 2026-11-18：投屏期望状态（面板启动 = true）；主页面重建后自动重新挂接。 */
-  private screencastDesired = false;
 
   constructor(options: BrowserHostOptions) {
     this.config = options.config;
@@ -247,65 +294,217 @@ export class BrowserHost {
     return this.vaultInstance;
   }
 
+  // ─── §browser-session（ADR-0095）：会话状态存取 ────────────────────────────
+
+  /**
+   * 取（或建）指定会话的运行时状态。
+   *
+   *   创建即意味着「这个会话要独占一个标签页」—— 惰性创建，模型不碰浏览器时
+   *   不会凭空开标签页。
+   */
+  private sessionState(key: string): SessionState {
+    const existing = this.sessions.get(key);
+    if (existing !== undefined) {
+      existing.lastUsedAt = Date.now();
+      return existing;
+    }
+    const created: SessionState = {
+      key,
+      page: null,
+      lastProbe: null,
+      lastStateId: null,
+      frames: new Map(),
+      framePages: new Map(),
+      frameStateIds: new Map(),
+      screencastDesired: false,
+      lastUsedAt: Date.now(),
+    };
+    this.sessions.set(key, created);
+    this.evictSessionsIfNeeded();
+    return created;
+  }
+
+  /** 当前 ALS 会话的状态（工具调用路径）。 */
+  private get current(): SessionState {
+    return this.sessionState(currentSessionKey());
+  }
+
+  // 以下 getter/setter 把原全局字段映射到「当前会话」——
+  //   host 内部有 30+ 处 this.page / this.lastProbe 引用，用访问器收敛比逐个改签名
+  //   改动面小一个数量级，且语义等价（每个调用点都在某个会话上下文里）。
+
+  private get page(): BrowserPage | null {
+    return this.current.page;
+  }
+
+  private set page(value: BrowserPage | null) {
+    this.current.page = value;
+  }
+
+  private get lastProbe(): ProbeResult | null {
+    return this.current.lastProbe;
+  }
+
+  private set lastProbe(value: ProbeResult | null) {
+    this.current.lastProbe = value;
+  }
+
+  private get lastStateId(): string | null {
+    return this.current.lastStateId;
+  }
+
+  private set lastStateId(value: string | null) {
+    this.current.lastStateId = value;
+  }
+
+  private get frames(): Map<string, FrameInfo> {
+    return this.current.frames;
+  }
+
+  private get framePages(): Map<string, BrowserPage> {
+    return this.current.framePages;
+  }
+
+  private get frameStateIds(): Map<string, string | null> {
+    return this.current.frameStateIds;
+  }
+
+  private get screencastDesired(): boolean {
+    return this.current.screencastDesired;
+  }
+
+  private set screencastDesired(value: boolean) {
+    this.current.screencastDesired = value;
+  }
+
+  /**
+   * 会话数超上限时按 LRU 驱逐最老的会话（关掉它的标签页）。
+   *
+   *   上限存在的原因：attach 模式下标签页开在**用户的真实浏览器**里，
+   *   不驱逐就会在用户浏览器里无限堆标签页。
+   */
+  private evictSessionsIfNeeded(): void {
+    while (this.sessions.size > MAX_LIVE_SESSIONS) {
+      let oldestKey: string | null = null;
+      let oldestAt = Number.POSITIVE_INFINITY;
+      for (const [key, state] of this.sessions) {
+        if (state.lastUsedAt < oldestAt) {
+          oldestAt = state.lastUsedAt;
+          oldestKey = key;
+        }
+      }
+      if (oldestKey === null) return;
+      const victim = this.sessions.get(oldestKey);
+      this.sessions.delete(oldestKey);
+      if (victim === undefined) return;
+      this.logger.info('evicting least-recently-used browser session', { sessionKey: oldestKey });
+      if (victim.page !== null) {
+        const targetId = victim.page.targetId;
+        void victim.page.dispose();
+        void this.client?.send('Target.closeTarget', { targetId }).catch(() => undefined);
+      }
+      for (const page of victim.framePages.values()) void page.dispose();
+    }
+  }
+
   async ensureStarted(): Promise<void> {
+    await this.ensureStartedFor(this.current);
+  }
+
+  /**
+   * §browser-session（ADR-0095）：确保**指定会话**有可用的主标签页。
+   *
+   *   浏览器进程是**全局共享**的（一个 Chrome），但标签页是**每会话一个**。
+   */
+  private async ensureStartedFor(state: SessionState): Promise<void> {
     this.touchActivity();
     // 若上一次（空闲/退出）关闭尚在进行，先等它尘埃落定，再决定重建。
     if (this.stopping !== null) await this.stopping;
     const connected = this.client?.connected === true;
-    if (connected && this.page !== null) {
-      // 会话活性校验：page 指向的 target 可能已被关闭（后续命令报 -32001
-      //   Session with given id not found；投屏则表现为永久空白）。
-      if (await this.isMainPageAlive()) {
-        // 2026-11-18：每次调用顺手清理多余 tab（站点弹窗/脚本残留）。
-        await this.enforceSingleTab();
-        return;
+    if (!connected) {
+      // 浏览器未启动 → 串行启动（全局一次，多会话共享同一浏览器进程）。
+      if (this.starting === null) {
+        this.starting = this.startBrowser();
       }
-      this.logger.warn('main page target lost; re-attaching', {
-        targetId: this.page.targetId,
-      });
-      this.resetMainPage();
+      try {
+        await this.starting;
+      } finally {
+        this.starting = null;
+      }
     }
-    if (this.starting !== null) {
-      await this.starting;
+    const page = state.page;
+    if (page !== null && (await this.isPageAlive(page))) {
+      // 2026-11-18：每次调用顺手清理多余 tab（站点弹窗/脚本残留）。
+      await this.enforceSingleTab(state);
       return;
     }
-    // 连接仍在 → 只重建 page（同一浏览器进程里重 attach / 新建 about:blank）；
-    // 连接已断 → 走完整启动。
-    this.starting = connected ? this.attachMainPage() : this.startBrowser();
-    try {
-      await this.starting;
-    } finally {
-      this.starting = null;
+    if (page !== null) {
+      this.logger.warn('session page target lost; re-attaching', {
+        targetId: page.targetId,
+        sessionKey: state.key,
+      });
     }
-  }
-
-  /** 连接仍在但 page 丢失：复用现有浏览器，仅重建 page（不重新 launch）。 */
-  private async attachMainPage(): Promise<void> {
-    const targetId = await this.findOrCreatePageTarget();
-    await this.ensureMainPage(targetId);
-    await this.enforceSingleTab();
+    state.page = null;
+    state.lastProbe = null;
+    state.lastStateId = null;
+    await this.attachSessionPage(state);
   }
 
   /**
-   * 2026-11-18：只保留主页面 —— 关闭站点弹窗 / 脚本留下的多余 page target。
-   *   Agent 没有切 tab 能力（frame 列表只含 OOPIF），预览面板也只镜像主页面，
-   *   多余 tab 纯占内存。失败不阻断主流程（清理是增强）。
+   * §browser-session（ADR-0095）：为会话**新建**一个标签页并接管。
+   *
+   *   与旧实现的关键差别：旧 `findOrCreatePageTarget` 会**复用**任意已存在的
+   *   page target —— 那是「全局单页」的根因（两个会话抢同一个标签页）。
+   *   现在每个会话都新开一个 target，互不干扰。
    */
-  private async enforceSingleTab(): Promise<void> {
+  private async attachSessionPage(state: SessionState): Promise<void> {
+    const client = this.requireClient();
+    const created = await client.send<{ targetId?: string }>('Target.createTarget', {
+      url: 'about:blank',
+    });
+    if (created.targetId === undefined) {
+      throw new BrowserAgentError('CDP_CONNECT_FAILED', '无法创建浏览器标签页');
+    }
+    // 预留：防并发下被别的会话的孤儿清理误关（接管完成后自动释放）。
+    this.reservedTargets.add(created.targetId);
+    try {
+      await this.ensureSessionPage(state, created.targetId);
+    } finally {
+      this.reservedTargets.delete(created.targetId);
+    }
+  }
+
+  /**
+   * 2026-11-18：只保留各会话自己的主页面 —— 关闭**无主**的 page target
+   *   （站点弹窗 / 脚本残留）。
+   *   §browser-session：其他会话的标签页**必须保留**（那是它们的运行时），
+   *   否则两个会话并行时会被互相清场。
+   */
+  private async enforceSingleTab(state: SessionState): Promise<void> {
     if (this.config.browser.singleTab === false) return;
-    const page = this.page;
-    if (page === null) return;
     try {
       const client = this.requireClient();
       const targets = await this.pageTargetIdSet(client);
+      const owned = this.ownedTargetIds();
       for (const targetId of targets) {
-        if (targetId === page.targetId) continue;
-        this.logger.debug('closing extra tab', { targetId });
+        if (owned.has(targetId)) continue;
+        if (this.reservedTargets.has(targetId)) continue;
+        this.logger.debug('closing orphan tab', { targetId });
         void client.send('Target.closeTarget', { targetId }).catch(() => undefined);
       }
     } catch {
       // 清理失败不影响本次调用
     }
+    void state;
+  }
+
+  /** 所有会话占用的 targetId 集合（供 enforceSingleTab 保留）。 */
+  private ownedTargetIds(): Set<string> {
+    const out = new Set<string>();
+    for (const state of this.sessions.values()) {
+      if (state.page !== null) out.add(state.page.targetId);
+    }
+    return out;
   }
 
   /** 当前所有 page target id（adopt/enforce 共用）。 */
@@ -331,7 +530,7 @@ export class BrowserHost {
    *   2026-11-18 修订：点联想词时站点会先开一个 about:blank 空窗口 —— 必须等新页
    *   真正加载出 URL 再接管；一直空白则不接管（原页往往已完成跳转）。
    */
-  private async adoptNewPage(known: Set<string>): Promise<BrowserPage | null> {
+  private async adoptNewPage(state: SessionState, known: Set<string>): Promise<BrowserPage | null> {
     try {
       const client = this.requireClient();
       let fresh: Array<{ targetId: string; url: string }> = [];
@@ -348,11 +547,12 @@ export class BrowserHost {
         );
         if (useful.length > 0) {
           const adopted = useful[useful.length - 1]!.targetId;
-          this.logger.info('new tab opened by action; adopting as main page', {
+          this.logger.info('new tab opened by action; adopting as session page', {
             targetId: adopted,
+            sessionKey: state.key,
           });
-          await this.ensureMainPage(adopted);
-          return this.page;
+          await this.ensureSessionPage(state, adopted);
+          return state.page;
         }
         // 全是无 URL 的新页（about:blank）：等它完成首个导航再判断
         await new Promise((resolve) => setTimeout(resolve, 120));
@@ -393,11 +593,10 @@ export class BrowserHost {
   }
 
   /** page 指向的 target 是否仍存在（Target.getTargetInfo 报错 = 已消失）。 */
-  private async isMainPageAlive(): Promise<boolean> {
-    if (this.page === null) return false;
+  private async isPageAlive(page: BrowserPage): Promise<boolean> {
     try {
       await this.requireClient().send('Target.getTargetInfo', {
-        targetId: this.page.targetId,
+        targetId: page.targetId,
       });
       return true;
     } catch {
@@ -405,12 +604,20 @@ export class BrowserHost {
     }
   }
 
-  /** 主页面 target 已消失：清空 page 与探针缓存（下次 ensureStarted 自动重建）。 */
-  private resetMainPage(): void {
-    const page = this.page;
-    this.page = null;
-    this.lastProbe = null;
-    this.lastStateId = null;
+  /**
+   * 会话主页面 target 已消失：清空该会话的 page 与探针缓存
+   *   （下次 ensureStarted 自动重建）。
+   *   §browser-session：只清**本会话**的 —— 别的会话的标签页不受影响。
+   */
+  private resetSessionPage(state: SessionState): void {
+    const page = state.page;
+    state.page = null;
+    state.lastProbe = null;
+    state.lastStateId = null;
+    if (page !== null) {
+      this.cdpSessionToKey.delete(page.sessionId);
+      this.cdpSessionByTarget.delete(page.targetId);
+    }
     void page?.dispose();
   }
 
@@ -422,22 +629,27 @@ export class BrowserHost {
    *   流程：stopLoading → 关闭旧 target → 等它真的消失 → 新建 about:blank 并接管。
    *   浏览器进程与登录态都复用（不重新 launch），所以不会丢 cookie。
    *   任何一步失败都返回 null，调用方按原结果继续，不额外抛错。
+   *
+   *   §browser-session：重建只影响**本会话**的标签页（不复用其他会话的 target）。
    */
-  private async recycleMainPage(): Promise<BrowserPage | null> {
-    const stale = this.page;
+  private async recycleSessionPage(state: SessionState): Promise<BrowserPage | null> {
+    const stale = state.page;
     const client = this.client;
     if (stale === null || client === null || !client.connected) return null;
     const oldTarget = stale.targetId;
-    this.logger.warn('main page wedged; recycling tab', { targetId: oldTarget });
+    this.logger.warn('session page wedged; recycling tab', {
+      targetId: oldTarget,
+      sessionKey: state.key,
+    });
     try {
       await stale.stopLoading();
     } catch {
       // 标签已无响应也继续：关掉重建才是目的。
     }
     // 先主动清空，避免 closeTarget 的 detached 事件重复 reset 一次。
-    this.resetMainPage();
+    this.resetSessionPage(state);
     await client.send('Target.closeTarget', { targetId: oldTarget }).catch(() => undefined);
-    // 等旧 target 真正从列表消失，否则 findOrCreatePageTarget 会把它又选回来。
+    // 等旧 target 真正从列表消失，否则新建时可能撞上同一个 target。
     for (let attempt = 0; attempt < 20; attempt += 1) {
       await new Promise((resolve) => setTimeout(resolve, 100));
       try {
@@ -447,13 +659,12 @@ export class BrowserHost {
       }
     }
     try {
-      const targetId = await this.findOrCreatePageTarget();
-      await this.ensureMainPage(targetId);
-      await this.enforceSingleTab();
-      this.logger.info('main page recycled', { targetId });
-      return this.page;
+      await this.attachSessionPage(state);
+      await this.enforceSingleTab(state);
+      this.logger.info('session page recycled', { sessionKey: state.key });
+      return state.page;
     } catch (error) {
-      this.logger.warn('recycle main page failed', { error: errorMessage(error) });
+      this.logger.warn('recycle session page failed', { error: errorMessage(error) });
       return null;
     }
   }
@@ -485,7 +696,15 @@ export class BrowserHost {
       client.onMethod('Target.targetCrashed', (event) => this.handleDetached(event)),
       client.onClose(() => {
         this.logger.warn('browser host connection closed');
-        this.page = null;
+        // §browser-session：连接断了，所有会话的页面句柄一并失效
+        //   （否则各会话会拿着死 session 反复报 -32001）。
+        for (const state of this.sessions.values()) {
+          state.page = null;
+          state.lastProbe = null;
+          state.lastStateId = null;
+        }
+        this.cdpSessionToKey.clear();
+        this.cdpSessionByTarget.clear();
       }),
     );
 
@@ -495,39 +714,21 @@ export class BrowserHost {
       flatten: true,
     });
 
-    const pageTarget = await this.findOrCreatePageTarget();
-    await this.ensureMainPage(pageTarget);
+    // §browser-session：**不**在这里建标签页 —— 标签页按会话惰性创建
+    //   （每个会话独占一个；见 attachSessionPage）。
     this.logger.info('browser host started', {
       mode: this.config.browser.mode,
       port: this.endpoint.port,
-      targetId: this.page?.targetId,
     });
   }
 
-  private async findOrCreatePageTarget(): Promise<string> {
+  /**
+   * §browser-session（ADR-0095）：把某个 target 接管为**指定会话**的主页面。
+   */
+  private async ensureSessionPage(state: SessionState, targetId: string): Promise<void> {
+    if (state.page !== null && state.page.targetId === targetId) return;
     const client = this.requireClient();
-    const targets = await client.send<{
-      targetInfos?: Array<{ targetId?: string; type?: string; url?: string }>;
-    }>('Target.getTargets');
-    const infos = targets.targetInfos ?? [];
-    const existing = infos.find(
-      (info) =>
-        info.type === 'page' && info.targetId !== undefined && !info.url?.startsWith('devtools://'),
-    );
-    if (existing?.targetId !== undefined) return existing.targetId;
-    const created = await client.send<{ targetId?: string }>('Target.createTarget', {
-      url: 'about:blank',
-    });
-    if (created.targetId === undefined) {
-      throw new BrowserAgentError('CDP_CONNECT_FAILED', '无法创建浏览器标签页');
-    }
-    return created.targetId;
-  }
-
-  private async ensureMainPage(targetId: string): Promise<void> {
-    if (this.page !== null && this.page.targetId === targetId) return;
-    const client = this.requireClient();
-    const sessionId = await this.ensureSession(targetId);
+    const sessionId = await this.ensureSession(state, targetId);
     const page = new BrowserPage({
       client,
       sessionId,
@@ -538,20 +739,29 @@ export class BrowserHost {
     });
     await page.initialize();
     await this.enableChildAutoAttach(page.sessionId);
-    const previous = this.page;
-    this.page = page;
-    this.lastProbe = null;
-    this.lastStateId = null;
+    const previous = state.page;
+    state.page = page;
+    state.lastProbe = null;
+    state.lastStateId = null;
+    // CDP session → 会话键映射：OOPIF 事件据此路由回所属会话。
+    this.cdpSessionToKey.set(page.sessionId, state.key);
+    this.cdpSessionByTarget.set(targetId, page.sessionId);
     // 2026-11-18：换页（含新 tab 接管）时释放旧 page，避免监听器/memory 泄漏。
-    if (previous !== null && previous !== page) void previous.dispose();
+    if (previous !== null && previous !== page) {
+      this.cdpSessionToKey.delete(previous.sessionId);
+      this.cdpSessionByTarget.delete(previous.targetId);
+      void previous.dispose();
+    }
     // ADR-0092：主 page 的下载事件转发给 host 监听器（page 换目标后重新挂接）。
+    //   §browser-session：带上会话 id —— 同浏览器进程会同时有多个会话在下载。
+    const sessionKey = state.key;
     page.onDownloadEvent((ev) => {
-      if (this.downloadListener !== null) this.downloadListener(ev);
+      if (this.downloadListener !== null) this.downloadListener(ev, sessionKey);
     });
     // 2026-11-18：投屏期望仍在（用户开着预览）→ 页面重建后自动重新挂接，
     //   避免预览停在下线前的最后一帧（面板显示运行中但画面不再更新）。
-    if (this.screencastDesired) {
-      await this.attachScreencast(page);
+    if (state.screencastDesired) {
+      await this.attachScreencast(state, page);
     }
   }
 
@@ -571,11 +781,19 @@ export class BrowserHost {
       });
   }
 
-  private async ensureSession(targetId: string): Promise<string> {
-    const existing = [...this.frames.values()].find((frame) => frame.targetId === targetId);
+  /**
+   * 取得 target 的 CDP session id（已 attach 过就复用，不重复 attach）。
+   *
+   *   §browser-session：映射是**全局**的（CDP 层事实），但记录了归属会话，
+   *   以便把 OOPIF 事件路由回去。
+   */
+  private async ensureSession(state: SessionState, targetId: string): Promise<string> {
+    const existing = [...state.frames.values()].find((frame) => frame.targetId === targetId);
     if (existing !== undefined) return existing.sessionId;
-    const main = this.page;
+    const main = state.page;
     if (main !== null && main.targetId === targetId) return main.sessionId;
+    const known = this.cdpSessionByTarget.get(targetId);
+    if (known !== undefined) return known;
     const client = this.requireClient();
     const attached = await client.send<{ sessionId?: string }>('Target.attachToTarget', {
       targetId,
@@ -584,9 +802,19 @@ export class BrowserHost {
     if (attached.sessionId === undefined) {
       throw new BrowserAgentError('CDP_CONNECT_FAILED', `无法 attach 到 target ${targetId}`);
     }
+    this.cdpSessionByTarget.set(targetId, attached.sessionId);
+    this.cdpSessionToKey.set(attached.sessionId, state.key);
     return attached.sessionId;
   }
 
+  /**
+   * OOPIF 子 target attach 事件。
+   *
+   *   §browser-session（ADR-0095）：flatten 模式下 `Target.attachedToTarget` 事件
+   *   走在**父 target 的 session 通道**上 —— event.sessionId 即父 session id，
+   *   据此反查归属会话，把子 frame 记到**那个会话**名下。
+   *   （不这样做的话，A 会话里的跨域 iframe 会跑到 B 会话的 frame 列表里。）
+   */
   private handleAttached(event: CdpEvent): void {
     const sessionId =
       typeof event.params['sessionId'] === 'string' ? event.params['sessionId'] : undefined;
@@ -595,28 +823,58 @@ export class BrowserHost {
       | undefined;
     if (sessionId === undefined || targetInfo?.targetId === undefined) return;
     if (targetInfo.type !== 'iframe') return;
-    this.frames.set(targetInfo.targetId, {
+    // flatten 模式下事件走**父 session 通道** → event.sessionId 即父 session id。
+    const parentCdpSessionId = event.sessionId;
+    if (parentCdpSessionId === undefined) return;
+    const ownerKey = this.cdpSessionToKey.get(parentCdpSessionId);
+    if (ownerKey === undefined) {
+      this.logger.debug('oopif attached to unknown session; ignored', {
+        targetId: targetInfo.targetId,
+        cdpSessionId: event.sessionId,
+      });
+      return;
+    }
+    const owner = this.sessions.get(ownerKey);
+    if (owner === undefined) return;
+    owner.frames.set(targetInfo.targetId, {
       targetId: targetInfo.targetId,
       url: targetInfo.url ?? '',
       title: targetInfo.title ?? '',
       sessionId,
     });
-    this.logger.debug('oopif attached', { targetId: targetInfo.targetId, url: targetInfo.url });
+    this.cdpSessionToKey.set(sessionId, ownerKey);
+    this.logger.debug('oopif attached', {
+      targetId: targetInfo.targetId,
+      url: targetInfo.url,
+      sessionKey: ownerKey,
+    });
   }
 
+  /**
+   * target detach / crash 事件。
+   *
+   *   §browser-session：只失效**归属该 target 的那个会话**的 page ——
+   *   别的会话的标签页不受影响。
+   */
   private handleDetached(event: CdpEvent): void {
     const targetId =
       typeof event.params['targetId'] === 'string' ? event.params['targetId'] : undefined;
     if (targetId === undefined) return;
-    // 主页面 target 被关闭/崩溃：必须立即失效 page 对象，否则 this.page 指向的
+    // 主页面 target 被关闭/崩溃：必须立即失效 page 对象，否则指向的
     //   session 已不存在，后续所有命令都会 -32001（预览也就一直空白）。
-    if (this.page !== null && this.page.targetId === targetId) {
-      this.resetMainPage();
+    for (const state of this.sessions.values()) {
+      if (state.page !== null && state.page.targetId === targetId) {
+        this.resetSessionPage(state);
+      }
+      // OOPIF 子 frame：同样只清归属会话的那份。
+      if (state.frames.has(targetId)) {
+        state.frames.delete(targetId);
+        state.frameStateIds.delete(targetId);
+        void state.framePages.get(targetId)?.dispose();
+        state.framePages.delete(targetId);
+      }
     }
-    this.frames.delete(targetId);
-    this.frameStateIds.delete(targetId);
-    void this.framePages.get(targetId)?.dispose();
-    this.framePages.delete(targetId);
+    this.cdpSessionByTarget.delete(targetId);
   }
 
   private requireClient(): CdpClient {
@@ -678,7 +936,7 @@ export class BrowserHost {
       // 渲染进程无响应/上下文反复销毁时 Page.navigate 或探针会直接抛错 ——
       //   和「提交了但零元素」是同一类坏标签，同样重建后重试一次。
       if (!isRecyclableNavigationError(error)) throw error;
-      const fresh = await this.recycleMainPage();
+      const fresh = await this.recycleSessionPage(this.current);
       if (fresh === null) throw error;
       recycled = true;
       target = fresh;
@@ -690,7 +948,7 @@ export class BrowserHost {
     //   screenshot 反复重试（实测 13 分钟、0 op 有效产出）。同一浏览器内新建标签
     //   可立即恢复（失败实例里实测 1.1s 出 3682 个节点），所以直接重建标签重试一次。
     if (!recycled && isWedgedNavigation(result)) {
-      const fresh = await this.recycleMainPage();
+      const fresh = await this.recycleSessionPage(this.current);
       if (fresh !== null) {
         recycled = true;
         target = fresh;
@@ -766,7 +1024,7 @@ export class BrowserHost {
     //   先记下当前 page targets，点击后把新页接管为主 page。
     const known = await this.pageTargetIdSet();
     const result = await page.click(resolvedTarget);
-    const adopted = await this.adoptNewPage(known);
+    const adopted = await this.adoptNewPage(this.current, known);
     if (adopted !== null) {
       const probe = await adopted.probe();
       const formatted = formatSnapshot(probe, {
@@ -966,13 +1224,18 @@ export class BrowserHost {
 
   // ─── ADR-0092：预览投屏（只读镜像，帧不落盘） ──────────────────────
 
-  /** 投屏帧监听（MCP server 挂接后经自定义 notification 推给 desktop 面板）。 */
-  onPreviewFrame(listener: (frame: ScreencastFrame) => void): void {
+  /**
+   * 投屏帧监听（MCP server 挂接后经自定义 notification 推给 desktop 面板）。
+   *
+   *   §browser-session（ADR-0095）：回调带**会话 id** —— 同一浏览器进程会同时
+   *   产出多个会话的帧，desktop 侧靠它把帧路由到对应会话的面板。
+   */
+  onPreviewFrame(listener: (frame: ScreencastFrame, sessionKey: string) => void): void {
     this.previewListener = listener;
   }
 
-  /** 下载事件监听（Page.downloadWillBegin / Progress 归并）。 */
-  onDownloadEvent(listener: (ev: DownloadEventPayload) => void): void {
+  /** 下载事件监听（Page.downloadWillBegin / Progress 归并）；§browser-session 带会话 id。 */
+  onDownloadEvent(listener: (ev: DownloadEventPayload, sessionKey: string) => void): void {
     this.downloadListener = listener;
   }
 
@@ -985,14 +1248,26 @@ export class BrowserHost {
   async previewControl(options: {
     action: 'start' | 'stop';
     device?: 'desktop' | 'tablet' | 'mobile' | undefined;
+    /** §browser-session：显式指定会话（缺省 = 当前 ALS 会话）。 */
+    sessionKey?: string | undefined;
   }): Promise<{ text: string }> {
+    const state = this.sessionState(options.sessionKey ?? currentSessionKey());
     if (options.action === 'stop') {
-      this.screencastDesired = false;
-      const page = this.page;
+      state.screencastDesired = false;
+      const page = state.page;
       if (page !== null) await page.stopScreencast();
       return { text: 'preview stopped' };
     }
-    const page = await this.getPage();
+    // §browser-session：投屏针对**指定会话**的标签页（可能需要先建）。
+    if (state.page === null) {
+      await this.ensureStartedFor(state);
+    }
+    const page = state.page;
+    if (page === null) {
+      throw new BrowserAgentError('CDP_DISCONNECTED', '预览启动失败：浏览器页面未就绪', {
+        recoverable: true,
+      });
+    }
     let presetLine = 'device=current';
     if (options.device !== undefined) {
       const size = previewDeviceSize(options.device, this.config.browser.viewport);
@@ -1004,16 +1279,22 @@ export class BrowserHost {
     await this.requireClient()
       .send('Target.activateTarget', { targetId: page.targetId })
       .catch(() => undefined);
-    this.screencastDesired = true;
-    await this.attachScreencast(page);
+    state.screencastDesired = true;
+    await this.attachScreencast(state, page);
     return { text: `preview started (${presetLine})` };
   }
 
-  /** ADR-0092：在指定页上挂接投屏（previewControl start 与页面重建共用）。 */
-  private async attachScreencast(page: BrowserPage): Promise<void> {
+  /**
+   * ADR-0092：在指定页上挂接投屏（previewControl start 与页面重建共用）。
+   *
+   *   §browser-session：帧回调带上**会话 id** —— desktop 侧据此把帧投到
+   *   对应会话的面板（否则切会话会看到别的会话的画面）。
+   */
+  private async attachScreencast(state: SessionState, page: BrowserPage): Promise<void> {
+    const sessionKey = state.key;
     await page.startScreencast(
       (frame) => {
-        if (this.previewListener !== null) this.previewListener(frame);
+        if (this.previewListener !== null) this.previewListener(frame, sessionKey);
       },
       // 2026-11-18：保持逐帧（everyNthFrame=1）——降帧会让静态页首帧长期不到。
       { everyNthFrame: 1 },
@@ -1086,7 +1367,7 @@ export class BrowserHost {
     // 2026-11-18：程序里的 invoke 也可能开新标签页（target=_blank）—— 执行后接管新页。
     const known = await this.pageTargetIdSet();
     const report = await this.executeProgram(page, memory, learner, parsed.program);
-    await this.adoptNewPage(known);
+    await this.adoptNewPage(this.current, known);
     this.lastProbe = page.currentProbe;
     this.lastStateId = report.finalState?.stateId ?? this.lastStateId;
     return { report, text: formatRunReport(report, parsed.warnings) };
@@ -1387,10 +1668,22 @@ export class BrowserHost {
   async shutdown(): Promise<void> {
     for (const unsubscribe of this.unsubscribers) unsubscribe();
     this.unsubscribers.length = 0;
-    for (const page of this.framePages.values()) await page.dispose();
-    this.framePages.clear();
-    await this.page?.dispose();
-    this.page = null;
+    // §browser-session（ADR-0095）：释放**所有**会话的页面句柄 ——
+    //   只清当前会话会让其它会话拿着死句柄（后续命令 -32001）。
+    for (const state of this.sessions.values()) {
+      for (const page of state.framePages.values()) await page.dispose();
+      state.framePages.clear();
+      state.frames.clear();
+      state.frameStateIds.clear();
+      await state.page?.dispose();
+      state.page = null;
+      state.lastProbe = null;
+      state.lastStateId = null;
+    }
+    this.sessions.clear();
+    this.cdpSessionToKey.clear();
+    this.cdpSessionByTarget.clear();
+    this.reservedTargets.clear();
     if (this.client !== null) {
       // Attach 模式绝不能关闭用户的浏览器，只断开自己的 WebSocket。
       if (this.endpoint?.launched === true) {
@@ -1403,12 +1696,11 @@ export class BrowserHost {
       await terminateChrome(this.endpoint);
       this.endpoint = null;
     }
-    this.frames.clear();
   }
 
   private async createPage(targetId: string): Promise<BrowserPage> {
     const client = this.requireClient();
-    const sessionId = await this.ensureSession(targetId);
+    const sessionId = await this.ensureSession(this.current, targetId);
     const page = new BrowserPage({
       client,
       sessionId,

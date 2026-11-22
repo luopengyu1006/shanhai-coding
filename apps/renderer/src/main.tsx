@@ -1333,7 +1333,7 @@ function ZhRightSidebar(props: {
         {/* Wave 3c / ADR-0092：浏览器预览投屏（只读镜像 + 设备预设 + 「让 Agent 看这一屏」）
             2026-11-18：上移到逐轮命中之前 —— 预览是本栏最需实时关注的内容；
             「看这一屏」携带当前帧走 steer 插话（看 handleAskAgent） */}
-        <BrowserPreviewPanel onAskAgent={handleAskAgent} />
+        <BrowserPreviewPanel sessionId={props.activeSessionId} onAskAgent={handleAskAgent} />
         {/* ADR-0094：终端镜像（xterm.js 实时输出 + 接管/交还 + 「让 Agent 看这一屏」）
             与浏览器面板并列；handleAskAgent 复用 steer 链路，终端快照走文本（frame 恒 null） */}
         <TerminalMirrorPanel sessionId={props.activeSessionId} onAskAgent={handleAskAgent} />

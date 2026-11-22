@@ -3,6 +3,7 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import type { ServerNotification } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
 import type { BrowserHost, FrameInfo } from '../host/browser-host.ts';
+import { DEFAULT_SESSION_KEY, runInSession, sessionKeyFromMeta } from '../host/session-context.ts';
 import { BrowserAgentError, isBrowserAgentError } from '../util/errors.ts';
 
 type ToolResultContentItem =
@@ -177,11 +178,14 @@ export function createBrowserMcpServer(host: BrowserHost): McpServer {
 
   // ADR-0092：投屏帧 / 下载事件 → 自定义 MCP notification（stdio 通知路由由 plugins 端透传；
   //   未识别通知的客户端必须忽略 —— MCP 规范向后兼容）。发送失败静默（面板是增强，不阻断）。
-  host.onPreviewFrame((frame) => {
+  host.onPreviewFrame((frame, sessionKey) => {
     void server.server
       .notification({
         method: 'notifications/codel/browser_preview_frame',
         params: {
+          // §browser-session（ADR-0095）：帧必须带会话 id —— 同浏览器进程会同时
+          //   产出多个会话的帧，desktop 侧靠它把帧投到对应会话的面板。
+          sessionId: sessionKey,
           data: frame.data,
           mimeType: frame.mimeType,
           width: frame.width,
@@ -191,11 +195,11 @@ export function createBrowserMcpServer(host: BrowserHost): McpServer {
       } as unknown as ServerNotification)
       .catch(() => undefined);
   });
-  host.onDownloadEvent((ev) => {
+  host.onDownloadEvent((ev, sessionKey) => {
     void server.server
       .notification({
         method: 'notifications/codel/browser_download',
-        params: ev,
+        params: { ...ev, sessionId: sessionKey },
       } as unknown as ServerNotification)
       .catch(() => undefined);
   });
@@ -509,6 +513,14 @@ interface RegisterOptions<TArgs> {
   format?: (value: unknown) => string;
 }
 
+/**
+ * §browser-session（ADR-0095）：MCP handler 的 `extra` 形参。
+ *   只用到 `_meta`（请求元数据）—— 会话 id 就藏在那里。
+ */
+interface ToolExtra {
+  _meta?: unknown;
+}
+
 function register<TArgs>(
   server: McpServer,
   host: BrowserHost,
@@ -521,9 +533,13 @@ function register<TArgs>(
       inputSchema: options.schema,
       ...(options.annotations === undefined ? {} : { annotations: options.annotations }),
     },
-    async (args: TArgs): Promise<ToolResult> => {
+    async (args: TArgs, extra: ToolExtra): Promise<ToolResult> => {
       try {
-        const value = await options.handler(args);
+        // §browser-session（ADR-0095）：把会话 id 从请求 `_meta` 注入 ALS 上下文。
+        //   host 内部据此按会话隔离标签页 / 投屏帧 / 探针缓存。
+        //   模型看不见这个值（不在工具入参 schema 里）。
+        const sessionKey = sessionKeyFromMeta(extra?._meta) ?? DEFAULT_SESSION_KEY;
+        const value = await runInSession(sessionKey, () => options.handler(args));
         // ADR-0091：提取随附图片（{text, images} 形态），剩余字段走既有文本/结构化路径。
         const { images: rawImages, value: modelValue } = extractValueImages(value);
         const formatted = options.format ? options.format(modelValue) : formatValue(modelValue);

@@ -18,6 +18,11 @@ import { useBrowserPreview } from '../../hooks/useBrowserPreview.ts';
 
 export interface BrowserPreviewPanelProps {
   /**
+   * 当前活动会话（浏览器预览是**会话级资源**，§browser-session / ADR-0095）。
+   *   null = 无活动会话 → 面板不控制投屏，且不展示任何会话的画面。
+   */
+  sessionId: string | null;
+  /**
    * 「让 Agent 看这一屏」：携带当前投屏帧直接注入消息（由 App 层接 onSend）。
    *   2026-11-18：改为把当前帧作为图片附件随消息发出（多模态）——此前只发
    *   文本让模型自己调 browser_screenshot，而截图门控关闭时模型永远看不到图。
@@ -46,8 +51,11 @@ const DOWNLOAD_LABEL: Record<'begin' | 'completed' | 'canceled' | 'interrupted',
 const ASK_AGENT_TEXT =
   '【让 Agent 看这一屏】消息附带了当前浏览器画面的截图，请直接基于这张截图检查页面状态后继续当前任务。';
 
-export function BrowserPreviewPanel({ onAskAgent }: BrowserPreviewPanelProps): ReactNode {
-  const preview = useBrowserPreview();
+export function BrowserPreviewPanel({
+  sessionId,
+  onAskAgent,
+}: BrowserPreviewPanelProps): ReactNode {
+  const preview = useBrowserPreview(sessionId);
   return <BrowserPreviewView preview={preview} onAskAgent={onAskAgent} />;
 }
 

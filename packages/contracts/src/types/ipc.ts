@@ -1611,10 +1611,29 @@ export interface McpToolsResult {
 /** 设备预设：desktop = 配置视口原样；tablet 768×1024；mobile 390×844（真实改浏览器视口）。 */
 export type BrowserPreviewDevice = 'desktop' | 'tablet' | 'mobile';
 
+/**
+ * §browser-session（ADR-0095）：MCP 请求 `_meta` 里携带会话 id 的键名。
+ *
+ *   调用方（plugins 的 McpBridge）注入 → MCP server 侧读取 → browser host 按会话
+ *   隔离标签页与投屏帧。
+ *
+ *   刻意**不进工具入参 schema**：模型看不见它，也就无法伪造别人的会话 id；
+ *   工具 schema 多个字段还会挤占模型的工具预算（ADR-0093 严格 schema 纪律）。
+ *
+ *   注意：browser-agent 包不依赖 contracts（边界纪律），那边有一份**同名常量**
+ *   （packages/browser-agent/src/host/session-context.ts）—— 两处必须保持一致。
+ */
+export const MCP_SESSION_META_KEY = 'shanhai/sessionId';
+
 /** 'shanhai.browser.preview' params */
 export interface BrowserPreviewControlParams {
   action: 'start' | 'stop';
   device?: BrowserPreviewDevice;
+  /**
+   * §browser-session：投屏归属会话（ADR-0095）。
+   *   缺省时主进程按「当前激活会话」补齐；显式传则以传入值为准。
+   */
+  sessionId?: string;
 }
 
 /** 'shanhai.browser.preview' result */
@@ -1622,9 +1641,17 @@ export interface BrowserPreviewControlResult {
   text: string;
 }
 
-/** 投屏帧（'shanhai.browser.preview.event' 推送负载）：base64 jpeg，帧不落盘。 */
+/**
+ * 投屏帧（'shanhai.browser.preview.event' 推送负载）：base64 jpeg，帧不落盘。
+ *
+ * §browser-session（ADR-0095）：`sessionId` = 该帧归属的会话。
+ *   浏览器按会话隔离标签页后，同一浏览器进程会同时产出多个会话的帧；
+ *   renderer 靠它过滤 —— 否则切会话会看到别的会话的画面（且「让 Agent 看这一屏」
+ *   会把别的会话的截图注入当前会话）。
+ */
 export interface BrowserPreviewFramePayload {
   kind: 'frame';
+  sessionId: string;
   data: string;
   mimeType: 'image/jpeg';
   width: number;
@@ -1632,9 +1659,14 @@ export interface BrowserPreviewFramePayload {
   timestamp: number;
 }
 
-/** 下载事件（'shanhai.browser.preview.event' 推送负载）：CDP 下载生命周期归并上报。 */
+/**
+ * 下载事件（'shanhai.browser.preview.event' 推送负载）：CDP 下载生命周期归并上报。
+ *
+ * §browser-session（ADR-0095）：`sessionId` = 该下载归属的会话（同投屏帧）。
+ */
 export interface BrowserDownloadEventPayload {
   kind: 'download';
+  sessionId: string;
   state: 'begin' | 'completed' | 'canceled' | 'interrupted';
   guid?: string;
   filename?: string;

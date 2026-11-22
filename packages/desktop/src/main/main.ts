@@ -1357,6 +1357,7 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
     if (window.isDestroyed()) return;
     try {
       const p = (params ?? {}) as {
+        sessionId?: unknown;
         data?: unknown;
         mimeType?: unknown;
         width?: unknown;
@@ -1366,6 +1367,9 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
       if (typeof p.data !== 'string' || p.data.length === 0) return;
       window.webContents.send('shanhai.browser.preview.event', {
         kind: 'frame',
+        // §browser-session（ADR-0095）：帧必须带会话 id —— renderer 靠它过滤，
+        //   否则切会话会看到别的会话的浏览器画面。
+        sessionId: typeof p.sessionId === 'string' ? p.sessionId : '',
         data: p.data,
         mimeType: 'image/jpeg',
         width: typeof p.width === 'number' ? p.width : 0,
@@ -1380,6 +1384,7 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
     if (window.isDestroyed()) return;
     try {
       const p = (params ?? {}) as {
+        sessionId?: unknown;
         state?: unknown;
         guid?: unknown;
         filename?: unknown;
@@ -1389,6 +1394,8 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
       if (typeof p.state !== 'string') return;
       window.webContents.send('shanhai.browser.preview.event', {
         kind: 'download',
+        // §browser-session（ADR-0095）：下载事件同样带会话 id（renderer 按会话过滤）。
+        sessionId: typeof p.sessionId === 'string' ? p.sessionId : '',
         state: p.state,
         ...(typeof p.guid === 'string' ? { guid: p.guid } : {}),
         ...(typeof p.filename === 'string' ? { filename: p.filename } : {}),

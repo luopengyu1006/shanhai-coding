@@ -28,6 +28,8 @@ import type {
   ToolManifest,
   ToolResult,
 } from '@shanhai/contracts';
+// §browser-session（ADR-0095）：会话 id 在 MCP 请求 `_meta` 里的键名（值导出，非类型）。
+import { MCP_SESSION_META_KEY } from '@shanhai/contracts';
 import { McpToolError, type McpToolMediaOutput } from './mcp-media.ts';
 import { createMcpSdkAdapter } from './mcp-sdk-adapter.ts';
 import { StdioMcpClient, type StdioSpawnFn } from './mcp-stdio-client.ts';
@@ -51,11 +53,12 @@ export interface McpTransportAdapter {
   listTools(): Promise<McpToolInfo[]>;
   listResources(): Promise<McpResourceInfo[]>;
   listPrompts(): Promise<McpPromptInfo[]>;
-  callTool(name: string, args: unknown): Promise<unknown>;
+  callTool(name: string, args: unknown, meta?: Record<string, unknown>): Promise<unknown>;
   /** ADR-0091：带媒体（图片）的调用；未实现的适配器由 bridge 兜底（media=[]）。 */
   callToolWithMedia?(
     name: string,
     args: unknown,
+    meta?: Record<string, unknown>,
   ): Promise<import('./mcp-media.ts').McpToolMediaOutput>;
   /**
    * ADR-0092：订阅 server 主动推送的自定义 notification（如投屏帧）。
@@ -108,11 +111,15 @@ export class StdioMcpAdapter implements McpTransportAdapter {
   async listPrompts(): Promise<McpPromptInfo[]> {
     return this.client.listPrompts();
   }
-  async callTool(name: string, args: unknown): Promise<unknown> {
-    return this.client.callTool(name, args);
+  async callTool(name: string, args: unknown, meta?: Record<string, unknown>): Promise<unknown> {
+    return this.client.callTool(name, args, meta);
   }
-  async callToolWithMedia(name: string, args: unknown): Promise<McpToolMediaOutput> {
-    return this.client.callToolWithMedia(name, args);
+  async callToolWithMedia(
+    name: string,
+    args: unknown,
+    meta?: Record<string, unknown>,
+  ): Promise<McpToolMediaOutput> {
+    return this.client.callToolWithMedia(name, args, meta);
   }
   onNotification(method: string, handler: (params: unknown) => void): () => void {
     return this.client.onNotification(method, handler);
@@ -363,12 +370,17 @@ export class McpBridge {
     return adapter.listPrompts();
   }
 
-  async callTool(serverId: string, name: string, args: unknown): Promise<unknown> {
+  async callTool(
+    serverId: string,
+    name: string,
+    args: unknown,
+    meta?: Record<string, unknown>,
+  ): Promise<unknown> {
     const adapter = this.adapters.get(serverId);
     if (!adapter) {
       throw new Error(`mcp server not attached: ${serverId}`);
     }
-    return adapter.callTool(name, args);
+    return adapter.callTool(name, args, meta);
   }
 
   /** ADR-0091：带媒体的调用。适配器未实现时退田 callTool（media=[]，显式无图）。 */
@@ -376,15 +388,16 @@ export class McpBridge {
     serverId: string,
     name: string,
     args: unknown,
+    meta?: Record<string, unknown>,
   ): Promise<McpToolMediaOutput> {
     const adapter = this.adapters.get(serverId);
     if (!adapter) {
       throw new Error(`mcp server not attached: ${serverId}`);
     }
     if (adapter.callToolWithMedia !== undefined) {
-      return adapter.callToolWithMedia(name, args);
+      return adapter.callToolWithMedia(name, args, meta);
     }
-    return { value: await adapter.callTool(name, args), media: [] };
+    return { value: await adapter.callTool(name, args, meta), media: [] };
   }
 
   /**
@@ -524,11 +537,17 @@ export class McpBridge {
       },
       async execute(
         input: Record<string, unknown>,
-        _ctx: ToolExecutionContext,
+        ctx: ToolExecutionContext,
       ): Promise<ToolResult<unknown>> {
         try {
           // ADR-0091：走带媒体路径；media 进 ToolResult.Ok.media（单向可选字段）。
-          const out = await self.callToolWithMedia(serverId, originalName, input);
+          // §browser-session（ADR-0095）：把当前会话 id 放进请求 `_meta` ——
+          //   browser host 据此按会话隔离标签页与投屏帧。
+          //   模型看不见这个值（不在工具入参 schema 里）。
+          const meta: Record<string, unknown> = {
+            [MCP_SESSION_META_KEY]: ctx.sessionId,
+          };
+          const out = await self.callToolWithMedia(serverId, originalName, input, meta);
           return {
             ok: true,
             value: out.value,

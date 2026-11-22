@@ -329,20 +329,28 @@ export class StdioMcpClient {
   /**
    * ADR-0091：带媒体（图片）的工具调用。isError 结果抛 McpToolError（携带 media）。
    *   新代码优先用本方法；旧 callTool 保持原签名与语义（media 被丢弃）。
+   *
+   *   §browser-session（ADR-0095）：`meta` 会被放进请求的 `_meta` 字段 ——
+   *   会话 id 就走这条路（模型看不见，也伪造不了）。
    */
-  async callToolWithMedia(name: string, args: unknown): Promise<McpToolMediaOutput> {
+  async callToolWithMedia(
+    name: string,
+    args: unknown,
+    meta?: Record<string, unknown>,
+  ): Promise<McpToolMediaOutput> {
     if (this._status !== 'connected') {
       throw new Error(`mcp server not connected: ${this.config.id} (status=${this._status})`);
     }
     const result = (await this._request('tools/call', {
       name,
       arguments: args,
+      ...(meta === undefined ? {} : { _meta: meta }),
     })) as McpCallToolResult;
     return parseMcpCallResult(this.config.id, name, result);
   }
 
-  async callTool(name: string, args: unknown): Promise<unknown> {
-    const out = await this.callToolWithMedia(name, args);
+  async callTool(name: string, args: unknown, meta?: Record<string, unknown>): Promise<unknown> {
+    const out = await this.callToolWithMedia(name, args, meta);
     return out.value;
   }
 

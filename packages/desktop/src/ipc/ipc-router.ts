@@ -79,6 +79,8 @@ import {
   EMPTY_RUN_USAGE,
   IPC_ROUTER_SKIPLIST,
   IPC_WHITELIST,
+  // §browser-session（ADR-0095）：会话 id 在 MCP 请求 `_meta` 里的键名（值导出）。
+  MCP_SESSION_META_KEY,
   tallyTodoProgress,
 } from '@shanhai/contracts';
 import { deriveProjectKeyId } from '@shanhai/contracts/utils/project-key';
@@ -4895,6 +4897,11 @@ export class IpcRouter {
       envObj.params && typeof envObj.params === 'object' ? envObj.params : {}
     ) as Partial<BrowserPreviewControlParams>;
     const action = params.action;
+    // §browser-session（ADR-0095）：投屏归属会话。
+    //   renderer 会话切换时必须带上当前会话 id —— 否则投屏会作用在别的会话上，
+    //   且帧会回流到错误的面板（跨会话污染）。
+    const sessionId =
+      typeof params.sessionId === 'string' && params.sessionId.length > 0 ? params.sessionId : null;
     if (action === undefined || !IpcRouter.BROWSER_PREVIEW_ACTIONS.has(action)) {
       return {
         ok: false,
@@ -4926,10 +4933,17 @@ export class IpcRouter {
       };
     }
     try {
-      const value = (await ready.bridge.callTool('browser', 'browser_preview', {
-        action,
-        ...(device !== undefined ? { device } : {}),
-      })) as unknown;
+      // §browser-session（ADR-0095）：会话 id 走 MCP 请求 `_meta`（不进工具入参
+      //   schema —— 模型看不见，也伪造不了）。
+      const value = (await ready.bridge.callTool(
+        'browser',
+        'browser_preview',
+        {
+          action,
+          ...(device !== undefined ? { device } : {}),
+        },
+        sessionId === null ? undefined : { [MCP_SESSION_META_KEY]: sessionId },
+      )) as unknown;
       const out: BrowserPreviewControlResult = {
         text: typeof value === 'string' ? value : JSON.stringify(value),
       };
