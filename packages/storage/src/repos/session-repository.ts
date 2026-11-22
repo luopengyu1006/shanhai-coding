@@ -129,6 +129,43 @@ export class SessionRepository extends Repository {
   }
 
   /**
+   * §branch — 复制「与 session 绑定的非事件状态」到另一个 session。
+   *
+   *   复制内容：
+   *     - working_memory（todo / scratchpad / open_question）—— 会话的任务条与草稿；
+   *     - session_file_touch（文件账本）—— 本会话读过 / 写过哪些文件。
+   *
+   *   为什么必须复制：分支的语义是「把上下文完整复刻到新会话」。只复制事件流
+   *   会让新会话的任务条凭空消失、模型也以为没碰过那些文件 —— 复刻就不完整了。
+   *
+   *   注意：session_event 不在这里复制（由 EventStore 逐条 append，seq 需重排）。
+   */
+  copySessionScopedData(sourceSessionId: SessionId, targetSessionId: SessionId): void {
+    const tx = this.db.transaction(() => {
+      this.run(
+        `INSERT INTO working_memory (session_id, component, item_key, payload, updated_at)
+         SELECT $target, component, item_key, payload, updated_at
+         FROM working_memory WHERE session_id = $source
+         ON CONFLICT(session_id, component, item_key) DO UPDATE SET
+           payload = excluded.payload,
+           updated_at = excluded.updated_at`,
+        { $target: targetSessionId, $source: sourceSessionId },
+      );
+      this.run(
+        `INSERT INTO session_file_touch (session_id, path, op, count, last_at, summary)
+         SELECT $target, path, op, count, last_at, summary
+         FROM session_file_touch WHERE session_id = $source
+         ON CONFLICT(session_id, path, op) DO UPDATE SET
+           count = excluded.count,
+           last_at = excluded.last_at,
+           summary = excluded.summary`,
+        { $target: targetSessionId, $source: sourceSessionId },
+      );
+    });
+    tx();
+  }
+
+  /**
    * §P2-D — 删除单条 session 主表行。
    *   注意：仅删 sessions 行；session_event 等关联表行由 caller 单独删（事务控制）。
    *   返回被删的行数（0 = 不存在；1 = 已删）。

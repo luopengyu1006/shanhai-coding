@@ -321,3 +321,61 @@ describe('components/chat/RunBubble', () => {
     expect(html).toContain('href="https://example.com"');
   });
 });
+
+// ─── §branch — 分支按钮 ──────────────────────────────────────────────────────
+describe('components/chat/RunBubble — §branch 分支按钮', () => {
+  it('不传 onBranch → 不渲染分支按钮', () => {
+    const html = renderToStaticMarkup(
+      <RunBubble
+        runId="r1"
+        status="completed"
+        streaming={false}
+        text="final answer"
+        reasoning=""
+        turns={[]}
+        toolCalls={[]}
+        startedAt="2026-10-13T10:00:00.000Z"
+      />,
+    );
+    expect(html).not.toContain('run-branch-button');
+  });
+
+  it('传 onBranch → 渲染分支按钮且可用', () => {
+    const html = renderToStaticMarkup(
+      <RunBubble
+        runId="r1"
+        status="completed"
+        streaming={false}
+        text="final answer"
+        reasoning=""
+        turns={[]}
+        toolCalls={[]}
+        startedAt="2026-10-13T10:00:00.000Z"
+        onBranch={() => undefined}
+      />,
+    );
+    expect(html).toContain('run-branch-button');
+    expect(html).toContain('data-branchable="true"');
+    expect(html).not.toContain('disabled');
+  });
+
+  it('branchable=false → 按钮禁用（运行中的 run 不可分支）', () => {
+    const html = renderToStaticMarkup(
+      <RunBubble
+        runId="r1"
+        status="running"
+        streaming
+        text=""
+        reasoning=""
+        turns={[]}
+        toolCalls={[]}
+        startedAt="2026-10-13T10:00:00.000Z"
+        onBranch={() => undefined}
+        branchable={false}
+      />,
+    );
+    expect(html).toContain('run-branch-button');
+    expect(html).toContain('data-branchable="false"');
+    expect(html).toContain('disabled');
+  });
+});

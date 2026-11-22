@@ -1540,6 +1540,10 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
       onInterrupt: actions.onInterrupt,
       onCancelPendingInput: actions.onCancelPendingInput,
       onSelectSession: actions.onSelectSession,
+      // §branch — 会话分支：从某条结论复刻上下文到新会话（并自动切过去）
+      onBranch: (input: { sourceSessionId: string; runId: string }) => {
+        void actions.onBranch(input);
+      },
       // §human-input：ask_user 卡片回调（IPC 'shanhai.question.answer' +
       //   'shanhai.session.interrupt'）。把 useShanhaiActions.onAnswerQuestion/onCancelQuestion
       //   透传给 AppProps，让 main.tsx 喂给 AskUserDialog。

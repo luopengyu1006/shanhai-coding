@@ -177,6 +177,8 @@ export type IpcChannel =
   | 'shanhai.session.history.appendUserChoice'
   // §P2-D — 单条 / 批量删除会话（点 sidebar 删除按钮触发）
   | 'shanhai.session.delete'
+  // §branch — 会话分支：把「截至某个 run 结论」的上下文完整复刻到新会话
+  | 'shanhai.session.branch'
   // §19 M5-18 / ADR-0048 — 仪表盘 v2：按 role / 按模型 / 缓存命中率 / 预算熔断
   | 'shanhai.usage.byRole'
   | 'shanhai.usage.byModel'
@@ -912,6 +914,38 @@ export interface SessionDeleteResult {
 }
 
 /**
+ * §branch — 会话分支参数。
+ *
+ *   语义：把源会话「截至 runId 这个 run 的结论」为止的全部上下文，
+ *   完整复刻到一个新会话（parent_session_id 指向源会话）。
+ *
+ *   切点语义（重要）：
+ *     - 切点 = **整个 run**（不是单条气泡、也不是 run 内部的某个 tool 中途）。
+ *       一个 assistant 气泡 = 一个 run，内部可能含多条 assistant message
+ *       与成对的 tool 结果；切在 run 中间会产出「tool 消息没有配对的
+ *       assistant(tool_calls)」的非法序列 → provider 直接 400。
+ *     - 切点**包含**该 run 的结论本身（用户要在结论之上继续追问）。
+ */
+export interface SessionBranchParams {
+  /** 源会话 id */
+  sourceSessionId: SessionId;
+  /** 分支点：目标 run 的 id（通常是用户 hover 的那条结论气泡所属 run） */
+  runId: string;
+}
+
+/** §branch — 会话分支结果。 */
+export interface SessionBranchResult {
+  /** 新建（复刻）出来的会话 id */
+  sessionId: SessionId;
+  /** 新会话标题（默认 `${源标题} · 分支`） */
+  title: string;
+  /** 父会话 id（新会话的血缘来源 = 源会话） */
+  parentSessionId: SessionId;
+  /** 复刻的事件条数（调试 / UI 提示用） */
+  copiedEvents: number;
+}
+
+/**
  * 一轮输入回退点（§turn-checkpoint）IPC 参数
  *   - list / plan / rollback 共用 sessionId + checkpointId 的定位方式
  *   - force 仅用于「预检发现三方合并冲突」时由用户显式二次确认后重试；
@@ -1014,6 +1048,8 @@ export const IPC_WHITELIST: readonly IpcChannel[] = [
   'shanhai.session.history.load',
   'shanhai.session.history.appendUserChoice',
   'shanhai.session.delete',
+  // §branch — 会话分支（复制事件前缀 + 重建 LLM 上下文到新会话）
+  'shanhai.session.branch',
   // §19 M5-18 / ADR-0048 — 仪表盘 v2
   'shanhai.usage.byRole',
   'shanhai.usage.byModel',

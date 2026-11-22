@@ -139,6 +139,9 @@ export interface RouterOptions {
   //   session.archive / session.export 五条 channel 路由可用
   //   （不注入时 5 条返 E_NOT_READY，向后兼容）。
   history?: SessionHistoryService;
+  // §branch：可选 sessionBranch 句柄。注入后 shanhai.session.branch channel 路由可用
+  //   （不注入时该 channel 返 E_NOT_READY，向后兼容）。
+  sessionBranch?: import('@shanhai/kernel').SessionBranchService;
   // §19 M5-18 / ADR-0048：可选 usage 句柄。注入后 shanhai.usage.* 4 条 channel 路由可用
   //   （不注入时 4 条返 E_NOT_READY，向后兼容）。
   usage?: UsageRepositoryHandle;
@@ -284,6 +287,8 @@ export class IpcRouter {
 
   // §19 M5-09 / ADR-0046：可选 history（会话历史管理 UI）。注入后 5 条 channel 路由可用
   private readonly history: SessionHistoryService | undefined;
+  // §branch：可选 sessionBranch（会话分支）。注入后 shanhai.session.branch 路由可用
+  private readonly sessionBranch: import('@shanhai/kernel').SessionBranchService | undefined;
 
   // §19 M5-18 / ADR-0048：可选 usage 句柄（仪表盘 v2）。注入后 shanhai.usage.* 4 条 channel 路由可用
   private readonly usage: UsageRepositoryHandle | undefined;
@@ -346,6 +351,8 @@ export class IpcRouter {
     this.taskQueue = opts.taskQueue;
     this.guard = opts.guard;
     this.history = opts.history;
+    // §branch
+    this.sessionBranch = opts.sessionBranch;
     this.usage = opts.usage;
     this.globalCostCap = opts.globalCostCap;
     // §human-input §cross-restart-recovery
@@ -636,6 +643,9 @@ export class IpcRouter {
       // §P2-D — 删除（单条 / 批量 / 全清）
       case 'shanhai.session.delete':
         return this.handleSessionDelete(envObj);
+      // §branch — 会话分支（把「截至某个 run 结论」的上下文复刻到新会话）
+      case 'shanhai.session.branch':
+        return this.handleSessionBranch(envObj);
       case 'shanhai.session.tags.set':
         return this.handleSessionTagsSet(envObj);
       case 'shanhai.session.archive':
@@ -1147,6 +1157,63 @@ export class IpcRouter {
         error: makeError(
           'E_INTERNAL',
           `session.delete failed: ${(e as Error)?.message ?? String(e)}`,
+          false,
+        ),
+      };
+    }
+  }
+
+  /**
+   * §branch — 会话分支：把源会话「截至 runId 这个 run 结论」的上下文完整复刻到新会话。
+   *
+   *   参数：{ sourceSessionId, runId }
+   *   返回：{ sessionId, title, parentSessionId, copiedEvents }
+   *
+   *   错误语义：
+   *     - sessionBranch 未注入 → E_NOT_READY（向后兼容：旧装配不返崩）
+   *     - 缺 sourceSessionId / runId → E_BAD_REQUEST
+   *     - 源会话不存在 / run 未结束 → E_BAD_REQUEST（显式失败，不静默产出空会话）
+   */
+  private handleSessionBranch(envObj: { params?: unknown }): unknown {
+    if (!this.sessionBranch) {
+      return { ok: false, error: makeError('E_NOT_READY', 'sessionBranch not bound', false) };
+    }
+    const p = (envObj.params && typeof envObj.params === 'object' ? envObj.params : {}) as {
+      sourceSessionId?: unknown;
+      runId?: unknown;
+    };
+    const sourceSessionId =
+      typeof p.sourceSessionId === 'string' && p.sourceSessionId.length > 0
+        ? (p.sourceSessionId as SessionId)
+        : null;
+    const runId = typeof p.runId === 'string' && p.runId.length > 0 ? p.runId : null;
+    if (!sourceSessionId || !runId) {
+      return {
+        ok: false,
+        error: makeError(
+          'E_BAD_REQUEST',
+          'session.branch: sourceSessionId and runId required',
+          false,
+        ),
+      };
+    }
+    try {
+      const outcome = this.sessionBranch.branch({ sourceSessionId, runId });
+      return {
+        ok: true,
+        result: {
+          sessionId: outcome.sessionId,
+          title: outcome.title,
+          parentSessionId: outcome.parentSessionId,
+          copiedEvents: outcome.copiedEvents,
+        },
+      };
+    } catch (e) {
+      return {
+        ok: false,
+        error: makeError(
+          'E_BAD_REQUEST',
+          `session.branch failed: ${(e as Error)?.message ?? String(e)}`,
           false,
         ),
       };

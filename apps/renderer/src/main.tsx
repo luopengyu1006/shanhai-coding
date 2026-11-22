@@ -411,6 +411,11 @@ export interface AppProps {
   onCancelQuestion?(input: { sessionId: string; requestId: string; runId: string }): void;
   onSelectSession(id: string): void;
   onCreateSession(): void;
+  /**
+   * §branch — 会话分支：把「截至某个 run 结论」的上下文完整复刻到新会话，
+   *   并自动切换过去。不传 → 不渲染分支按钮。
+   */
+  onBranch?(input: { sourceSessionId: string; runId: string }): void;
   // §19 M5+ / v1.92+ Models-rescue：模型切换回调（chat 头部 ModelSwitcher.onChanged）。
   //   不传 → ModelSwitcher 不会触发回写，但 useShanhaiActions 仍可独立跑（只是
   //   session.create 时拿不到 modelId，落 echo fallback —— 旧行为兼容）。
@@ -1190,6 +1195,8 @@ function ZhCenterColumn(props: {
   quickLaunchSlot?: ReactNode;
   /** 当前会话工作区根：资源卡片的相对路径基准 */
   workspaceRoot?: string;
+  /** §branch — 会话分支回调（runId → 复刻上下文到新会话）；不传则不渲染分支按钮 */
+  onBranch?: (runId: string) => void;
 }): ReactNode {
   return (
     <main className="zh-center">
@@ -1221,6 +1228,7 @@ function ZhCenterColumn(props: {
             runs={props.runsBySession}
             activeSessionId={props.activeSessionId}
             {...(props.workspaceRoot ? { workspaceRoot: props.workspaceRoot } : {})}
+            {...(props.onBranch ? { onBranch: props.onBranch } : {})}
           />
         </div>
       )}
@@ -1560,6 +1568,18 @@ export function App(props: AppProps): ReactNode {
           //   透传到 ZhCenterColumn → ModelSwitcher.onChanged → setCurrentModelId。
           //   条件展开（exactOptionalPropertyTypes 不允许显式 undefined 赋值）
           {...(props.onModelChanged ? { onModelChanged: props.onModelChanged } : {})}
+          // §branch — 分支回调（从某条结论复刻上下文到新会话并切过去）。
+          //   AppProps.onBranch 需要 { sourceSessionId, runId }；气泡层只传 runId，
+          //   源会话由当前激活会话补齐（气泡只会在当前会话里渲染）。
+          {...(props.onBranch
+            ? {
+                onBranch: (runId: string) => {
+                  const sourceSessionId = props.activeSessionId ?? '';
+                  if (sourceSessionId.length === 0) return;
+                  props.onBranch?.({ sourceSessionId, runId });
+                },
+              }
+            : {})}
         />
 
         {rightVisible ? (
@@ -1644,6 +1664,8 @@ function InterleavedConversation(props: {
   runs: NonNullable<AppProps['runsBySession']>;
   activeSessionId: string | null;
   workspaceRoot?: string;
+  /** §branch — 分支回调（runId → 复刻上下文到新会话） */
+  onBranch?: (runId: string) => void;
 }): ReactNode {
   if (typeof window !== 'undefined') {
     const sid = props.activeSessionId ?? '';
@@ -1753,6 +1775,10 @@ function InterleavedConversation(props: {
         ...(x.r.finishedAt !== undefined ? { finishedAt: x.r.finishedAt } : {}),
         ...(x.r.errorMessage !== undefined ? { errorMessage: x.r.errorMessage } : {}),
         ...(props.workspaceRoot ? { workspaceRoot: props.workspaceRoot } : {}),
+        // §branch — 分支按钮：只在**已结束**的 run 上可用（运行中结论尚未成形，
+        //   切点不合法 —— 切在工具链中间会产出非法 LLM 序列）。
+        ...(props.onBranch ? { onBranch: props.onBranch } : {}),
+        branchable: x.r.status !== 'running',
       } satisfies {
         runId: string;
         status: NonNullable<AppProps['runsBySession']>[string][number]['status'];
@@ -1765,6 +1791,8 @@ function InterleavedConversation(props: {
         finishedAt?: string;
         errorMessage?: string;
         workspaceRoot?: string;
+        onBranch?: (runId: string) => void;
+        branchable?: boolean;
       };
       return {
         kind: 'run',

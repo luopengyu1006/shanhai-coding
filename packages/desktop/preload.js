@@ -142,6 +142,8 @@ const IPC_WHITELIST = Object.freeze([
   'shanhai.session.setWorkspace',
   'shanhai.session.pending.cancel',
   'shanhai.session.pending.list',
+  'shanhai.session.branch',
+
 
   // § permission / question
   'shanhai.permission.decide',

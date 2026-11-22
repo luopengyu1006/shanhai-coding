@@ -352,6 +352,13 @@ export interface RunBubbleProps {
   finishedAt?: string;
   /** 当前会话工作区根：资源卡片的相对路径基准 */
   workspaceRoot?: string;
+  /**
+   * §branch — 分支回调：把「截至本 run 结论」的上下文复刻到新会话。
+   *   不传 → 不渲染分支按钮（例如历史回放 / 无主进程的纯预览场景）。
+   */
+  onBranch?: (runId: string) => void;
+  /** §branch — 分支按钮是否可用；false 时禁用（运行中 / 未结束的 run 不可分支） */
+  branchable?: boolean;
 }
 
 const STATUS_GLYPH: Record<RunBubbleProps['status'], string> = {
@@ -507,6 +514,27 @@ export function RunBubble(props: RunBubbleProps): ReactNode {
           </span>
           {durationMs !== null ? (
             <span className="message-run-duration">{formatDuration(durationMs)}</span>
+          ) : null}
+          {/* §branch — 分支按钮：hover 气泡时出现，点击把「截至本结论」的上下文
+              复刻到新会话。运行中不提供（结论还没成形，切点不合法）。 */}
+          {props.onBranch ? (
+            <button
+              type="button"
+              className="zh-run-branch-btn"
+              data-testid="run-branch-button"
+              data-branchable={props.branchable === false ? 'false' : 'true'}
+              disabled={props.branchable === false}
+              title={props.branchable === false ? '本轮尚未结束，无法分支' : '从此结论分支出新会话'}
+              aria-label="从此结论分支出新会话"
+              onClick={(e) => {
+                e.stopPropagation();
+                props.onBranch?.(props.runId);
+              }}
+            >
+              <span className="zh-run-branch-glyph" aria-hidden="true">
+                ⑂
+              </span>
+            </button>
           ) : null}
         </div>
 

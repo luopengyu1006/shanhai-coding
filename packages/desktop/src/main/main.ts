@@ -1491,6 +1491,8 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
     pendingInputRepo: runtime.pendingInputRepo,
     guard: runtime.guard,
     history: runtime.historyService,
+    // §branch — 会话分支路由依赖（SessionBranchService）
+    ...(runtime.sessionBranchService ? { sessionBranch: runtime.sessionBranchService } : {}),
     // §19 M5-18 / ADR-0048：仪表盘 v2 路由依赖（usage 句柄 + GlobalCostCap）
     usage: runtime.usageRepo,
     globalCostCap: runtime.costCap,

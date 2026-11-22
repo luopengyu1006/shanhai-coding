@@ -163,6 +163,7 @@ import {
   NodeFileSystem,
   Orchestrator,
   RecoveryService,
+  SessionBranchService,
   SessionHistoryService,
   SnapshotTimingScheduler,
   SQLiteHumanInputBridge,
@@ -338,6 +339,11 @@ export interface RuntimeHandle {
    *   IpcRouter RouterOptions.history 显式 bind 后 5 channel 路由可用。
    */
   historyService: SessionHistoryService;
+  /**
+   * §branch — 会话分支服务：把「截至某个 run 结论」的上下文完整复刻到新会话。
+   *   注入到 IpcRouter（RouterOptions.sessionBranch）后 shanhai.session.branch 可用。
+   */
+  sessionBranchService: SessionBranchService;
   /** pool.acquire(sessionId) 的薄壳，方便 caller 不必直接 import pool。 */
   attachSession: (sessionId: SessionId) => PoolSessionHandle;
   /** pool.release(sessionId) 的薄壳。 */
@@ -578,6 +584,12 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
   const sessionLockRepo = new SessionLockRepository(db);
   // §19 M5-09 / ADR-0046：构造 SessionHistoryService（鸭子类型依赖 repo / eventStore）
   const historyService = new SessionHistoryService({ repo: sessionRepo, events: eventStore });
+  // §branch：会话分支服务（复制事件前缀 + 从事件重建 LLM 上下文到新会话）
+  const sessionBranchService = new SessionBranchService({
+    sessions: sessionRepo,
+    events: eventStore,
+    transcript: promptTranscriptRepo,
+  });
   const toolRegistry = buildBuiltinToolRegistry(opts.skills !== undefined);
 
   // 「一键回退到某次输入之前」：轮次回退点服务（文件快照 + 事件锚点）
@@ -1413,6 +1425,8 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
     detachSession: (sessionId) => pool.release(sessionId),
     // §19 M5-09 / ADR-0046
     historyService,
+    // §branch — 会话分支（desktop IPC → shanhai.session.branch）
+    sessionBranchService,
     async shutdown() {
       state = 'shutdown';
       if (heartbeatTimer) clearInterval(heartbeatTimer);

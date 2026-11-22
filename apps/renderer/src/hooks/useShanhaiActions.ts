@@ -67,6 +67,13 @@ export interface ShanhaiActions {
   onCreateSession(): Promise<void>;
   onSelectSession(id: string): void;
   /**
+   * §branch — 会话分支：把「截至 runId 这个 run 结论」的上下文完整复刻到新会话。
+   *
+   *   成功后：新会话入 sidebar，并**自动切换过去**（用户可以直接在结论之上追问）。
+   *   返回新会话 id；失败返回 null（不抛，调用方按 null 处理）。
+   */
+  onBranch(input: { sourceSessionId: string; runId: string }): Promise<string | null>;
+  /**
    * §P2-C2 — 启动时拉历史会话列表 → store.sessions；同时按 localStorage
    *   恢复 lastActiveSessionId。C2 阶段 caller 调一次即可；幂等。
    */
@@ -967,6 +974,62 @@ export function useShanhaiActions(
   );
 
   /**
+   * §branch — 会话分支：把「截至 runId 这个 run 结论」的上下文完整复刻到新会话，
+   *   并**自动切换过去**（用户可以直接在结论之上继续追问）。
+   *
+   *   流程：
+   *     1. IPC 'shanhai.session.branch' → 主进程复制事件前缀 + 重建 LLM 上下文
+   *     2. 新会话入 sidebar（标题来自主进程）
+   *     3. 切到新会话（onSelectSession 会做 history.load 回放 → 气泡可见）
+   *     4. 订阅新会话事件（后续发消息的实时流）
+   *
+   *   失败一律返 null（不抛）：UI 层只需要知道「没成」。
+   */
+  const onBranch = useCallback(
+    async (input: { sourceSessionId: string; runId: string }): Promise<string | null> => {
+      if (!api) return null;
+      if (!input.sourceSessionId || !input.runId) return null;
+      try {
+        const env = await api.invoke(
+          'shanhai.session.branch',
+          { sourceSessionId: input.sourceSessionId, runId: input.runId },
+          cryptoRandomId(),
+        );
+        if (!env.ok) {
+          // eslint-disable-next-line no-console
+          console.warn('[shanhai:onBranch] session.branch failed:', env);
+          return null;
+        }
+        const result = (env.result ?? {}) as {
+          sessionId?: string;
+          title?: string;
+        };
+        const newSid = result.sessionId;
+        if (!newSid) return null;
+        // 入 sidebar：继承源会话的项目目录（分支必然在同一目录内）
+        const cur = store?.getState();
+        const source = cur?.sessions.find((s) => s.id === input.sourceSessionId);
+        addSessionToStore(
+          store,
+          newSid as SessionId,
+          result.title ?? '分支会话',
+          source?.workspaceRoot,
+        );
+        // 切到新会话（触发 history.load → 回放已复制的气泡）
+        onSelectSession(newSid);
+        // 订阅新会话事件（后续发消息的实时流）
+        ensureSubscribed(api, newSid as SessionId);
+        return newSid;
+      } catch (e) {
+        // eslint-disable-next-line no-console
+        console.warn('[shanhai:onBranch] session.branch failed:', e);
+        return null;
+      }
+    },
+    [api, store, onSelectSession],
+  );
+
+  /**
    * §P2-D — 调 IPC 删会话；成功后立即本地 dispatch removeSession。
    *   - dev 模式：直接清 store（后端没东西可删）
    *   - 成功数 = backend 返的 deletedCount；本地同步清掉的条数未必一致
@@ -1323,6 +1386,8 @@ export function useShanhaiActions(
       onCancelPendingInput,
       onCreateSession,
       onSelectSession,
+      // §branch — 会话分支（复刻上下文到新会话并切过去）
+      onBranch,
       bootstrapSessionList,
       refreshSessionList,
       catchUpSession,
@@ -1342,6 +1407,8 @@ export function useShanhaiActions(
       onCancelPendingInput,
       onCreateSession,
       onSelectSession,
+      // §branch
+      onBranch,
       bootstrapSessionList,
       refreshSessionList,
       catchUpSession,
