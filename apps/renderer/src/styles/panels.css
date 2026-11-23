@@ -3489,10 +3489,70 @@
   border-radius: var(--zh-r-1);
   background: var(--zh-bg-canvas);
   overflow: hidden;
+  /* §mirror-collapse：收起/展开用 max-height 过渡（auto 高度不可过渡） */
+  max-height: 360px;
+  opacity: 1;
+  transition:
+    max-height var(--zh-motion-medium) var(--zh-ease),
+    opacity var(--zh-motion-medium) var(--zh-ease),
+    margin-bottom var(--zh-motion-medium) var(--zh-ease),
+    padding var(--zh-motion-medium) var(--zh-ease);
+}
+
+/* §mirror-collapse：未启用（投屏未开）→ 窗口完全收起，不占高度 */
+.browser-preview-viewport[data-running="off"] {
+  max-height: 0;
+  min-height: 0;
+  opacity: 0;
+  margin-bottom: 0;
+  padding: 0;
+  border-width: 0;
+  pointer-events: none;
 }
 
 .browser-preview-viewport[data-running="on"] {
   border-color: var(--zh-jade-soft);
+}
+
+/* §mirror-collapse：内部内容层 —— 与外层分离，避免动画作用在 flex 布局上 */
+.browser-preview-viewport-inner {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+}
+
+/* §mirror-collapse：详情区（启用后才挂载）—— 挂载即播放展开动画（淡入 + 下滑） */
+.browser-preview-detail {
+  animation: mirror-detail-in var(--zh-motion-medium) var(--zh-ease) both;
+}
+
+@keyframes mirror-detail-in {
+  from {
+    opacity: 0;
+    transform: translateY(-6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+/* §mirror-collapse：启用时播放入场动画（淡入 + 轻微下滑）；
+   动画放在内层，外层的 max-height/opacity 过渡负责「展开」本身 —— 两者不打架 */
+.browser-preview-viewport[data-running="on"] .browser-preview-viewport-inner {
+  animation: mirror-viewport-in var(--zh-motion-medium) var(--zh-ease) both;
+}
+
+@keyframes mirror-viewport-in {
+  from {
+    opacity: 0;
+    transform: translateY(-6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
 }
 
 .browser-preview-frame {
@@ -3621,6 +3681,16 @@
   margin: 6px 0 0;
   font-size: 10px;
   line-height: 1.6;
+  color: var(--zh-ink-mute);
+}
+
+/* §mirror-collapse：未启用时的提示行（视口收起后仍可见） */
+.browser-preview-hint--collapsed {
+  margin: 0;
+  padding: 8px 6px;
+  text-align: center;
+  font-size: 11px;
+  line-height: 1.7;
   color: var(--zh-ink-mute);
 }
 
@@ -3948,6 +4018,35 @@
   padding: 4px;
   overflow: hidden;
   margin-bottom: var(--zh-s-2);
+  /* §mirror-collapse：收起/展开用 max-height 过渡（auto 高度不可过渡） */
+  max-height: 260px;
+  opacity: 1;
+  transition:
+    max-height var(--zh-motion-medium) var(--zh-ease),
+    opacity var(--zh-motion-medium) var(--zh-ease),
+    margin-bottom var(--zh-motion-medium) var(--zh-ease),
+    padding var(--zh-motion-medium) var(--zh-ease);
+}
+
+/* §mirror-collapse：未启用（无选中终端）→ 终端窗口完全收起，不占高度 */
+.terminal-mirror-viewport[data-open="off"] {
+  max-height: 0;
+  opacity: 0;
+  margin-bottom: 0;
+  padding: 0;
+  border-width: 0;
+  pointer-events: none;
+}
+
+/* §mirror-collapse：启用时播放入场动画（淡入 + 轻微下滑）——
+   动画作用在 xterm 宿主上，外层的 max-height/opacity 过渡负责「展开」本身 */
+.terminal-mirror-viewport[data-open="on"] .terminal-mirror-host {
+  animation: mirror-viewport-in var(--zh-motion-medium) var(--zh-ease) both;
+}
+
+/* §mirror-collapse：详情区（选中终端后才挂载）—— 挂载即播放展开动画 */
+.terminal-mirror-detail {
+  animation: mirror-detail-in var(--zh-motion-medium) var(--zh-ease) both;
 }
 
 /* 接管中：边框点亮，接管态一眼可辨 */

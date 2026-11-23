@@ -111,90 +111,108 @@ export function BrowserPreviewView({ preview, onAskAgent }: BrowserPreviewViewPr
         </p>
       ) : (
         <>
+          {/* §mirror-collapse：未启用（投屏未开）→ 视口整体收起（高度归零 + 淡出），
+              启用时展开并播放入场动画；内容仍在 DOM 里（可测），只是被裁掉。 */}
           <div
             className="browser-preview-viewport"
             data-running={preview.running ? 'on' : 'off'}
             data-testid="browser-preview-viewport"
           >
-            {preview.frame !== null ? (
-              <button
-                type="button"
-                className="browser-preview-frame-btn"
-                onClick={() => setExpanded(true)}
-                data-testid="browser-preview-expand"
-                title="点击放大（投屏继续实时更新，ESC / 点背景关闭）"
-                aria-label="放大浏览器预览"
-              >
-                <img
-                  className="browser-preview-frame"
-                  src={preview.frame.src}
-                  alt="浏览器页面投屏"
-                  width={preview.frame.width}
-                  height={preview.frame.height}
-                  data-testid="browser-preview-frame"
-                />
-              </button>
-            ) : (
-              <p className="browser-preview-empty">
-                {preview.running
-                  ? '投屏已开启，等待浏览器画面…（浏览器静止时可先操作页面）'
-                  : '预览未开启。点「启」开启页面投屏，画面实时镜像到此处。'}
-              </p>
-            )}
-          </div>
-
-          {preview.frame !== null ? (
-            <div className="browser-preview-meta">
-              <span className="browser-preview-size">
-                {preview.frame.width}×{preview.frame.height}
-              </span>
-              <button
-                type="button"
-                className="browser-preview-ask"
-                onClick={() => onAskAgent(ASK_AGENT_TEXT, preview.frame)}
-                data-testid="browser-preview-ask"
-                title="把当前画面截图作为附件发给 Agent（运行中会插话进当前任务）"
-              >
-                让 Agent 看这一屏
-              </button>
-            </div>
-          ) : null}
-
-          <div className="browser-preview-devices" data-testid="browser-preview-devices">
-            <span className="browser-preview-devices-label">视口：</span>
-            {DEVICE_ORDER.map((device) => (
-              <button
-                key={device}
-                type="button"
-                className="browser-preview-device"
-                disabled={preview.busy}
-                onClick={() => preview.onStart(device)}
-                title="切换设备视口并开始投屏（真实改变浏览器视口；任务运行中切换会扰动程序坐标）"
-                data-device={device}
-                data-active={preview.activeDevice === device ? 'true' : undefined}
-              >
-                {DEVICE_LABEL[device]}
-              </button>
-            ))}
-          </div>
-          <p className="browser-preview-hint">设备预设会真实改变浏览器视口；任务运行中请勿切换。</p>
-
-          {preview.downloads.length > 0 ? (
-            <ul className="browser-preview-downloads" data-testid="browser-preview-downloads">
-              {preview.downloads.map((ev) => (
-                <li
-                  key={ev.guid ?? `dl-${ev.seq}`}
-                  className="browser-preview-download"
-                  data-state={ev.state}
+            <div className="browser-preview-viewport-inner">
+              {preview.frame !== null ? (
+                <button
+                  type="button"
+                  className="browser-preview-frame-btn"
+                  onClick={() => setExpanded(true)}
+                  data-testid="browser-preview-expand"
+                  title="点击放大（投屏继续实时更新，ESC / 点背景关闭）"
+                  aria-label="放大浏览器预览"
                 >
-                  <span className="browser-preview-download-state">{DOWNLOAD_LABEL[ev.state]}</span>
-                  {ev.filename ? (
-                    <span className="browser-preview-download-name">{ev.filename}</span>
-                  ) : null}
-                </li>
-              ))}
-            </ul>
-          ) : null}
+                  <img
+                    className="browser-preview-frame"
+                    src={preview.frame.src}
+                    alt="浏览器页面投屏"
+                    width={preview.frame.width}
+                    height={preview.frame.height}
+                    data-testid="browser-preview-frame"
+                  />
+                </button>
+              ) : (
+                <p className="browser-preview-empty">
+                  {preview.running
+                    ? '投屏已开启，等待浏览器画面…（浏览器静止时可先操作页面）'
+                    : '等待投屏画面…'}
+                </p>
+              )}
+            </div>
+          </div>
+
+          {/* §mirror-collapse：未启用 → 只保留一行简短提示，详细说明与按钮全部隐藏；
+              启用后才展开下方详情区。 */}
+          {!preview.running ? (
+            <p className="browser-preview-hint browser-preview-hint--collapsed">
+              预览未开启 · 点「启」开启页面投屏
+            </p>
+          ) : (
+            <div className="browser-preview-detail" data-testid="browser-preview-detail">
+              {preview.frame !== null ? (
+                <div className="browser-preview-meta">
+                  <span className="browser-preview-size">
+                    {preview.frame.width}×{preview.frame.height}
+                  </span>
+                  <button
+                    type="button"
+                    className="browser-preview-ask"
+                    onClick={() => onAskAgent(ASK_AGENT_TEXT, preview.frame)}
+                    data-testid="browser-preview-ask"
+                    title="把当前画面截图作为附件发给 Agent（运行中会插话进当前任务）"
+                  >
+                    让 Agent 看这一屏
+                  </button>
+                </div>
+              ) : null}
+
+              <div className="browser-preview-devices" data-testid="browser-preview-devices">
+                <span className="browser-preview-devices-label">视口：</span>
+                {DEVICE_ORDER.map((device) => (
+                  <button
+                    key={device}
+                    type="button"
+                    className="browser-preview-device"
+                    disabled={preview.busy}
+                    onClick={() => preview.onStart(device)}
+                    title="切换设备视口并开始投屏（真实改变浏览器视口；任务运行中切换会扰动程序坐标）"
+                    data-device={device}
+                    data-active={preview.activeDevice === device ? 'true' : undefined}
+                  >
+                    {DEVICE_LABEL[device]}
+                  </button>
+                ))}
+              </div>
+              <p className="browser-preview-hint">
+                设备预设会真实改变浏览器视口；任务运行中请勿切换。
+              </p>
+
+              {preview.downloads.length > 0 ? (
+                <ul className="browser-preview-downloads" data-testid="browser-preview-downloads">
+                  {preview.downloads.map((ev) => (
+                    <li
+                      key={ev.guid ?? `dl-${ev.seq}`}
+                      className="browser-preview-download"
+                      data-state={ev.state}
+                    >
+                      <span className="browser-preview-download-state">
+                        {DOWNLOAD_LABEL[ev.state]}
+                      </span>
+                      {ev.filename ? (
+                        <span className="browser-preview-download-name">{ev.filename}</span>
+                      ) : null}
+                    </li>
+                  ))}
+                </ul>
+              ) : null}
+            </div>
+          )}
         </>
       )}
       {expanded && preview.frame !== null ? (

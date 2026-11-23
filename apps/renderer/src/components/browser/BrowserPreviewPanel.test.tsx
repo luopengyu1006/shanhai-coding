@@ -39,17 +39,19 @@ describe('BrowserPreviewView (Wave 3c / ADR-0092)', () => {
     expect(html).not.toContain('browser-preview-devices');
   });
 
-  it('支持但未开启 → 空态提示 + 启停开关 + 三个设备预设', () => {
+  it('支持但未开启 → 只留一行简短提示 + 启停开关（设备预设与详细说明全部隐藏）', () => {
     const html = renderToStaticMarkup(
       <BrowserPreviewView preview={controller()} onAskAgent={onAskAgent} />,
     );
     expect(html).toContain('预览未开启');
     expect(html).toContain('data-testid="browser-preview-toggle"');
     expect(html).toContain('启');
-    expect(html).toContain('桌面');
-    expect(html).toContain('平板');
-    expect(html).toContain('手机');
-    expect(html).toContain('真实改变浏览器视口');
+    // §mirror-collapse：未启用 → 详细区不渲染（设备预设 / 说明 / 下载列表）
+    expect(html).not.toContain('桌面');
+    expect(html).not.toContain('平板');
+    expect(html).not.toContain('手机');
+    expect(html).not.toContain('真实改变浏览器视口');
+    expect(html).not.toContain('browser-preview-detail');
     // 无帧 → 不出现「让 Agent 看这一屏」
     expect(html).not.toContain('browser-preview-ask');
   });
@@ -60,6 +62,27 @@ describe('BrowserPreviewView (Wave 3c / ADR-0092)', () => {
     );
     expect(html).toContain('投屏已开启，等待浏览器画面');
     expect(html).toContain('data-running="on"');
+  });
+
+  // §mirror-collapse：未启用时视口收起（data-running=off → CSS 高度归零），
+  //   只留一行简短提示；启用后才展开详细区。
+  it('未启用 → 视口 data-running=off（收起）+ 一行简短提示 + 无详细区', () => {
+    const html = renderToStaticMarkup(
+      <BrowserPreviewView preview={controller()} onAskAgent={onAskAgent} />,
+    );
+    expect(html).toContain('data-running="off"');
+    expect(html).toContain('browser-preview-hint--collapsed');
+    expect(html).toContain('预览未开启');
+    expect(html).not.toContain('browser-preview-detail');
+  });
+
+  it('已启用 → 视口 data-running=on（展开）+ 详细区出现 + 收起提示消失', () => {
+    const html = renderToStaticMarkup(
+      <BrowserPreviewView preview={controller({ running: true })} onAskAgent={onAskAgent} />,
+    );
+    expect(html).toContain('data-running="on"');
+    expect(html).toContain('browser-preview-detail');
+    expect(html).not.toContain('browser-preview-hint--collapsed');
   });
 
   it('有帧 → 镜像 img（data URL）+ 尺寸 + 「让 Agent 看这一屏」按钮', () => {
@@ -108,6 +131,8 @@ describe('BrowserPreviewView (Wave 3c / ADR-0092)', () => {
     const html = renderToStaticMarkup(
       <BrowserPreviewView
         preview={controller({
+          // §mirror-collapse：下载列表在详细区内 → 需已启用才渲染
+          running: true,
           downloads: [
             {
               kind: 'download',

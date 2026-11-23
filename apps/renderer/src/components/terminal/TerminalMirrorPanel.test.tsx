@@ -137,6 +137,44 @@ describe('TerminalMirrorView (ADR-0094)', () => {
     expect(html).toContain('data-testid="terminal-mirror-error"');
     expect(html).toContain('终端控制失败');
   });
+
+  // §mirror-collapse：无选中终端 → 只留一行简短提示，终端窗口与详细按钮全部隐藏；
+  //   选中终端后才展开详情区。
+  it('未选中终端 → 只留一行简短提示 + 无终端窗口与详情区', () => {
+    const t = info();
+    const html = renderToStaticMarkup(
+      <TerminalMirrorView
+        controller={controller({
+          terminals: [t],
+          activeTerminalId: null,
+          activeTerminal: null,
+        })}
+        onAskAgent={onAskAgent}
+      />,
+    );
+    expect(html).toContain('browser-preview-hint--collapsed');
+    expect(html).toContain('未选择终端');
+    expect(html).not.toContain('terminal-mirror-viewport');
+    expect(html).not.toContain('terminal-mirror-detail');
+    expect(html).not.toContain('terminal-mirror-ask');
+  });
+
+  it('已选中终端 → 详情区出现 + 终端窗口 data-open=on（展开）', () => {
+    const t = info();
+    const html = renderToStaticMarkup(
+      <TerminalMirrorView
+        controller={controller({
+          terminals: [t],
+          activeTerminalId: t.terminalId,
+          activeTerminal: t,
+        })}
+        onAskAgent={onAskAgent}
+      />,
+    );
+    expect(html).toContain('terminal-mirror-detail');
+    expect(html).toContain('data-open="on"');
+    expect(html).toContain('terminal-mirror-ask');
+  });
 });
 
 describe('TerminalMirrorView 放大入口（2026-11-19）', () => {

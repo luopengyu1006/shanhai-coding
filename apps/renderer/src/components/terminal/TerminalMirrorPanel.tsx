@@ -136,8 +136,8 @@ export function TerminalMirrorView({ controller, onAskAgent }: TerminalMirrorVie
           镜像通道不可用（旧版桌面端 preload，重启新版后可用）。
         </p>
       ) : controller.terminals.length === 0 ? (
-        <p className="browser-preview-empty">
-          无持久终端。模型 terminal_create（ssh / dev server / REPL）后在此实时可见。
+        <p className="browser-preview-empty browser-preview-hint--collapsed">
+          无持久终端 · 模型 terminal_create 后在此实时可见
         </p>
       ) : (
         <>
@@ -159,35 +159,46 @@ export function TerminalMirrorView({ controller, onAskAgent }: TerminalMirrorVie
               </button>
             ))}
           </div>
-          <div
-            className="terminal-mirror-viewport"
-            data-attached={controller.attached ? 'on' : 'off'}
-            data-testid="terminal-mirror-viewport"
-          >
-            <div
-              ref={hostRef}
-              className="terminal-mirror-host"
-              data-testid="terminal-mirror-host"
-              style={{ height: activeId !== null ? 220 : 0 }}
-            />
-          </div>
-          <div className="terminal-mirror-footer">
-            <span className="browser-preview-meta terminal-mirror-meta">
-              {active !== null
-                ? `${active.backend === 'pty' ? 'PTY' : '管道'} · ${active.alive ? '运行中' : `退出 ${active.exitCode ?? '?'}`}`
-                : '未选择终端'}
-            </span>
-            <button
-              type="button"
-              className="terminal-mirror-btn terminal-mirror-ask"
-              onClick={handleAskAgent}
-              disabled={activeId === null}
-              data-testid="terminal-mirror-ask"
-              title="把当前终端输出快照注入对话（steer）"
-            >
-              让 Agent 看这一屏
-            </button>
-          </div>
+          {/* §mirror-collapse：未启用（无选中终端）→ 只保留一行简短提示，
+              终端窗口与详细按钮全部隐藏；选中终端后才展开。 */}
+          {activeId === null ? (
+            <p className="browser-preview-hint browser-preview-hint--collapsed">
+              未选择终端 · 点上方标签查看输出
+            </p>
+          ) : (
+            <div className="terminal-mirror-detail" data-testid="terminal-mirror-detail">
+              <div
+                className="terminal-mirror-viewport"
+                data-attached={controller.attached ? 'on' : 'off'}
+                data-open="on"
+                data-testid="terminal-mirror-viewport"
+              >
+                <div
+                  ref={hostRef}
+                  className="terminal-mirror-host"
+                  data-testid="terminal-mirror-host"
+                  style={{ height: 220 }}
+                />
+              </div>
+              <div className="terminal-mirror-footer">
+                <span className="browser-preview-meta terminal-mirror-meta">
+                  {active !== null
+                    ? `${active.backend === 'pty' ? 'PTY' : '管道'} · ${active.alive ? '运行中' : `退出 ${active.exitCode ?? '?'}`}`
+                    : '未选择终端'}
+                </span>
+                <button
+                  type="button"
+                  className="terminal-mirror-btn terminal-mirror-ask"
+                  onClick={handleAskAgent}
+                  disabled={activeId === null}
+                  data-testid="terminal-mirror-ask"
+                  title="把当前终端输出快照注入对话（steer）"
+                >
+                  让 Agent 看这一屏
+                </button>
+              </div>
+            </div>
+          )}
         </>
       )}
 
