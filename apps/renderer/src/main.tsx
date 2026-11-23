@@ -66,8 +66,10 @@ import { usePermissionRulesPanelProps } from './hooks/panels/use-permission-rule
 import { useSkillsCatalogPanelProps } from './hooks/panels/use-skills-catalog-panel-props.ts';
 import { useTaskPanelProps } from './hooks/panels/use-task-panel-props.ts';
 import { useTracePanelProps } from './hooks/panels/use-trace-panel-props.ts';
+import { useStickToBottom } from './hooks/use-stick-to-bottom.ts';
 import type { ShanhaiApi } from './ipc/bridge.ts';
 import { type InputAttachment, makeBrowserPreviewFrameAttachment } from './lib/attachments.ts';
+import { copyText } from './lib/resource-client.ts';
 import { useDensity } from './lib/use-density.ts';
 
 export interface YoloRiskItem {
@@ -728,6 +730,59 @@ function buildConsentDialogNode(props: AppProps): ReactNode {
 //   MCP/权限/Skills 合并为设置弹窗 —— 5 tab 移除。
 //   「山海烛龙」主题：玄黑夜息 + 朱砂赤瞳 + 思源宋体 + 3 栏布局
 
+// ─── ZhTopbarSessionBadge — 顶栏右侧会话 ID（点击即复制） ────────────────────
+//
+//   - 有会话：渲染完整 sessionId（等宽字体 + title 提示），点击复制到剪贴板，
+//     成功后短暂显示「已复制」并回落。
+//   - 无会话：显示「等候会话」，不可点。
+//   - 复用 lib/resource-client.ts 的 copyText（Clipboard API → textarea 兜底）。
+function ZhTopbarSessionBadge({ activeSessionId }: { activeSessionId: string | null }): ReactNode {
+  const [copied, setCopied] = useState(false);
+  const timerRef = useRef<number | null>(null);
+
+  useEffect(
+    () => () => {
+      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+    },
+    [],
+  );
+
+  const handleCopy = useCallback(async (): Promise<void> => {
+    if (!activeSessionId) return;
+    const ok = await copyText(activeSessionId);
+    if (!ok) return;
+    setCopied(true);
+    if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+    timerRef.current = window.setTimeout(() => {
+      timerRef.current = null;
+      setCopied(false);
+    }, 1200);
+  }, [activeSessionId]);
+
+  if (!activeSessionId) {
+    return (
+      <span className="zh-topbar-session" data-state="idle">
+        等候会话
+      </span>
+    );
+  }
+
+  return (
+    <button
+      type="button"
+      className="zh-topbar-session"
+      data-state="active"
+      data-copied={copied ? 'true' : 'false'}
+      data-testid="zh-topbar-session-id"
+      title={`点击复制会话 ID：${activeSessionId}`}
+      aria-label={`复制会话 ID：${activeSessionId}`}
+      onClick={() => void handleCopy()}
+    >
+      {copied ? '已复制' : activeSessionId}
+    </button>
+  );
+}
+
 function ZhTopbar({
   activeSessionId,
   channelStatus,
@@ -916,9 +971,7 @@ function ZhTopbar({
         <ChannelStatusBar status={channelStatus} />
         {/* §remote-resident：配置已启用但飞书桥未装配时点亮（原因见 title / 设置页） */}
         <RemoteBridgePill />
-        <span className="zh-topbar-session" data-state={activeSessionId ? 'active' : 'idle'}>
-          {activeSessionId ?? '等候会话'}
-        </span>
+        <ZhTopbarSessionBadge activeSessionId={activeSessionId} />
       </div>
       {/* v1.83+ 阶段 D — 自定义标题栏窗口控制：min / max(或 restore) / close。
        *   macOS 上 OS 自带的红黄绿三色圆点仍走 titleBarStyle:'hidden' 默认行为
@@ -1198,6 +1251,13 @@ function ZhCenterColumn(props: {
   /** §branch — 会话分支回调（runId → 复刻上下文到新会话）；不传则不渲染分支按钮 */
   onBranch?: (runId: string) => void;
 }): ReactNode {
+  // §Scroll-sticky — 对话流贴底跟随。
+  //   - resetKey = 会话 id → 切会话强制回到底部（解决「切过去停在中间」）。
+  //   - 内容变高（流式文本 / 思考折叠块展开 / 图片加载完）时，仅在用户本来就贴底
+  //     时才跟随（用户上滚阅读时绝不抢滚动）。高度变化由 hook 内的 ResizeObserver
+  //     感知，不需要在这里算内容签名。
+  const messagesRef = useRef<HTMLDivElement | null>(null);
+  useStickToBottom(messagesRef, props.activeSessionId);
   return (
     <main className="zh-center">
       {props.showTraceBar ? (
@@ -1222,7 +1282,7 @@ function ZhCenterColumn(props: {
           </ul>
         </div>
       ) : (
-        <div className="zh-messages">
+        <div className="zh-messages" ref={messagesRef}>
           <InterleavedConversation
             messages={props.visibleMessages}
             runs={props.runsBySession}
@@ -1691,16 +1751,20 @@ function InterleavedConversation(props: {
     const ms = Date.parse(ts);
     return Number.isFinite(ms) ? ms : 0;
   };
-  const userMsgs = (props.messages ?? []).map((m, i) => {
+  const userMsgs = (props.messages ?? []).map((m) => {
     const steerStart = m.steerRunId ? runStartMs.get(m.steerRunId) : undefined;
     return {
-      key: `m-${m.id}-${i}`,
+      // §Fold-state-memory：key 只用消息 id，**不带数组下标**。
+      //   带下标时，只要前面插入一条消息，后面所有消息的 key 都会变 →
+      //   组件 remount → 局部状态（如折叠开合）被重置。
+      key: `m-${m.id}`,
       ms: steerStart ?? toMs(m.timestamp),
       m,
     };
   });
-  const runs = rawRuns.map((r, i) => ({
-    key: `r-${r.runId}-${i}`,
+  const runs = rawRuns.map((r) => ({
+    // §Fold-state-memory：key 只用 runId，**不带数组下标**（同上，避免 remount）。
+    key: `r-${r.runId}`,
     ms: toMs(r.startedAt),
     r,
   }));

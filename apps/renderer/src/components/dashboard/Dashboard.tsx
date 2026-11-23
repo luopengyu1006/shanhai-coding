@@ -137,13 +137,13 @@ export function Dashboard(props: DashboardProps): ReactNode {
                 —/—
               </span>
             ) : (
+              // §ctx-line-compact：只去掉 "tokens" 这个单位词，保留数值（已用 / 上限）与百分比。
               <>
                 <span className="dashboard-context-used">{formatTokens(contextUsedTokens)}</span>
                 <span className="dashboard-context-sep"> / </span>
                 <span className="dashboard-context-window">
                   {formatTokens(contextWindowTokens)}
                 </span>
-                <span className="dashboard-context-unit"> tokens</span>
                 <span className="dashboard-context-pct"> · {usagePct.toFixed(1)}%</span>
               </>
             )}

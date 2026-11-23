@@ -2081,6 +2081,13 @@
   animation: zh-fade-up-stagger 360ms var(--zh-ease) both;
 }
 
+/* §ctx-line-compact：上下文块去掉多余留白 —— 标题行单行后底部不再空一行 */
+.dashboard-block:first-child {
+  padding-top: 4px;
+  padding-bottom: 6px;
+  gap: 5px;
+}
+
 .dashboard-block:nth-child(1) {
   animation-delay: 0ms;
 }
@@ -2095,6 +2102,9 @@
   display: flex;
   justify-content: space-between;
   align-items: baseline;
+  /* §ctx-line-compact：标题 + 百分比保持单行，不换行 */
+  white-space: nowrap;
+  gap: 8px;
 }
 
 .dashboard-block-title {
@@ -2121,6 +2131,15 @@
   color: var(--zh-ink-mute);
   font-variant-numeric: tabular-nums;
   letter-spacing: 0.02em;
+  /* §ctx-line-compact：meta 侧不换行 */
+  white-space: nowrap;
+  flex: 0 0 auto;
+}
+
+/* §ctx-line-compact：上下文百分比数字（标题行唯一数值） */
+.dashboard-context-pct {
+  color: var(--zh-ink);
+  font-weight: 500;
 }
 
 .dashboard-block-meta.accent {
@@ -2502,9 +2521,15 @@
   display: flex;
   flex-direction: column;
   gap: 8px;
-  max-height: 46vh;
+  /* §Fold-height — 展开的折叠块不撑高对话流：
+   *   46vh 在长会话里会把正文顶到屏幕外 → 逼用户一直下拉。
+   *   压到 34vh，且**只有这一层滚动**（思考正文不再自带 max-height，
+   *   否则形成「列表里套滚动条」的双滚动区，滚轮行为很难受）。 */
+  max-height: 34vh;
   overflow-y: auto;
   scrollbar-color: rgba(226, 59, 43, 0.24) transparent;
+  /* 内容变高时不让浏览器自行调整滚动锚点（会与贴底跟随打架） */
+  overflow-anchor: none;
 }
 
 /* 每一轮：头部（第 N 轮 + 该轮统计）→ 思考 → 该轮工具 */
@@ -2585,8 +2610,8 @@
   color: color-mix(in srgb, var(--zh-ink) 88%, var(--zh-jade-strong));
   white-space: pre-wrap;
   word-break: break-word;
-  max-height: 220px;
-  overflow: auto;
+  /* §Fold-height：不再自带 max-height / overflow —— 思考正文由外层
+   *   .zh-run-process-list 统一限高 + 滚动（单一滚动区，避免嵌套滚动）。 */
 }
 .zh-run-tools-item {
   border-left: 2px solid color-mix(in srgb, var(--zh-bronze-strong) 40%, transparent);

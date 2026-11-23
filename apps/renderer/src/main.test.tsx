@@ -386,3 +386,27 @@ describe('§19 M5-15 — YOLO TTL 实时刷新（fake timers）', () => {
     expect(html).toContain('YOLO 已到期');
   });
 });
+
+describe('顶栏会话 ID 点击复制', () => {
+  it('有活跃会话 → 渲染为可点 button，展示完整 sessionId + 复制提示', () => {
+    const html = renderToStaticMarkup(
+      <App
+        {...baseProps}
+        sessions={[{ id: 'sess-abc-123', title: 'A', updatedAt: '2026-09-23T10:00:00.000Z' }]}
+        activeSessionId="sess-abc-123"
+      />,
+    );
+    expect(html).toContain('data-testid="zh-topbar-session-id"');
+    expect(html).toContain('sess-abc-123');
+    // 点击提示：title 里有完整 ID（复制的是完整值，不是截断显示）
+    expect(html).toContain('点击复制会话 ID');
+    expect(html).toContain('data-state="active"');
+  });
+
+  it('无活跃会话 → 渲染为不可点 span（等候会话），不出现复制按钮', () => {
+    const html = renderToStaticMarkup(<App {...baseProps} />);
+    expect(html).not.toContain('data-testid="zh-topbar-session-id"');
+    expect(html).toContain('等候会话');
+    expect(html).toContain('data-state="idle"');
+  });
+});

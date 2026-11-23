@@ -230,7 +230,9 @@
   }
 }
 
-/* zh-topbar-session 标签 */
+/* zh-topbar-session 标签
+ *   - 有会话时渲染为 <button>：点击复制 sessionId。
+ *   - 无会话时渲染为 <span>（idle）：纯展示，不可点。 */
 .zh-topbar-session {
   font-family: var(--zh-font-serif);
   font-size: 11px;
@@ -244,10 +246,35 @@
   transition: all var(--zh-motion-fast) var(--zh-ease);
 }
 
+/* button 复位：去掉浏览器默认按钮外观（继承 .zh-topbar 的 no-drag 规则） */
+button.zh-topbar-session {
+  appearance: none;
+  -webkit-appearance: none;
+  line-height: inherit;
+  text-align: inherit;
+  cursor: pointer;
+  -webkit-app-region: no-drag;
+}
+
+button.zh-topbar-session:hover {
+  border-color: var(--zh-ink-soft);
+  color: var(--zh-ink);
+}
+
 .zh-topbar-session[data-state="active"] {
   color: var(--zh-vermilion);
   border-color: rgba(226, 59, 43, 0.32);
   box-shadow: 0 0 8px rgba(226, 59, 43, 0.2);
+}
+
+button.zh-topbar-session[data-state="active"]:hover {
+  border-color: var(--zh-vermilion);
+  box-shadow: 0 0 10px rgba(226, 59, 43, 0.32);
+}
+
+button.zh-topbar-session[data-copied="true"] {
+  color: var(--zh-jade, #6fbfa0);
+  border-color: rgba(111, 191, 160, 0.45);
 }
 
 /* ─── v1.83+ 阶段 D — 自定义标题栏窗口控制（min / max / close） ─────────

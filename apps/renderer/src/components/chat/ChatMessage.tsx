@@ -19,7 +19,7 @@
 // ============================================================================
 
 import type { RunStatus, ViewEnvelope } from '@shanhai/contracts';
-import { type ReactNode, useEffect, useMemo, useState } from 'react';
+import { type ReactNode, useCallback, useEffect, useMemo, useState } from 'react';
 import { Markdown } from '../../lib/markdown.tsx';
 import { splitThinkTags } from '../../lib/think-tags.ts';
 import { ViewErrorBoundary, ViewRenderer } from '../views/ViewRenderer.tsx';
@@ -568,6 +568,7 @@ export function RunBubble(props: RunBubbleProps): ReactNode {
           {/* 收据 / 折叠：按 LLM 轮次展示「思考 → 该轮工具」（懒挂载，失败自动展开） */}
           {showProcess ? (
             <RunProcessFold
+              runId={props.runId}
               turns={displayTurns}
               toolCalls={toolCalls}
               thinkingLength={thinkingLength}
@@ -668,7 +669,29 @@ function ReasoningTail({ text }: { text: string }): ReactNode {
 
 // ─── 收据 / 折叠：按 LLM 轮次展示「思考 → 该轮工具」（正文懒挂载） ──────
 
+/**
+ * §Fold-state-memory — 折叠开合状态按 runId 记忆（模块级）。
+ *
+ *   背景：开合状态原本是 RunProcessFold 的局部 useState。而调用方给的 React key
+ *   曾带数组下标（`r-${runId}-${i}`）→ 一旦前面插入元素，key 就变 → 组件 remount
+ *   → 用户的开合状态被重置。改为按 runId 记忆后，即使组件重挂载也能恢复。
+ *
+ *   规模：每个会话的 run 数量有限（几十条），Map 体积可忽略；
+ *   不做上限裁剪 —— 裁剪会让「回到很久以前的会话」时状态丢失。
+ */
+const FOLD_OPEN_STATE = new Map<string, boolean>();
+
+function readFoldOpenState(runId: string, fallback: boolean): boolean {
+  const v = FOLD_OPEN_STATE.get(runId);
+  return v === undefined ? fallback : v;
+}
+
+function writeFoldOpenState(runId: string, open: boolean): void {
+  FOLD_OPEN_STATE.set(runId, open);
+}
+
 function RunProcessFold(props: {
+  runId: string;
   turns: RunTurnView[];
   toolCalls: RunToolCallLite[];
   thinkingLength: number;
@@ -676,12 +699,23 @@ function RunProcessFold(props: {
   workspaceRoot?: string;
 }): ReactNode {
   const { turns, toolCalls, thinkingLength } = props;
-  const [open, setOpen] = useState<boolean>(props.defaultOpen);
+  // §Fold-state-memory：初始值从按 runId 记忆的表里取（组件重挂载也能恢复）。
+  const [open, setOpen] = useState<boolean>(() =>
+    readFoldOpenState(props.runId, props.defaultOpen),
+  );
   const [expandedTool, setExpandedTool] = useState<string | null>(null);
   useEffect(() => {
     // 运行结束转为失败时自动摊开证据
     if (props.defaultOpen) setOpen(true);
   }, [props.defaultOpen]);
+
+  const toggleOpen = useCallback(
+    (next: boolean): void => {
+      setOpen(next);
+      writeFoldOpenState(props.runId, next);
+    },
+    [props.runId],
+  );
 
   const toolById = useMemo(
     () => new Map(toolCalls.map((t) => [t.toolCallId, t] as const)),
@@ -702,7 +736,7 @@ function RunProcessFold(props: {
       className="zh-run-process"
       data-kind={toolCount > 0 ? 'tool' : 'thinking'}
       open={open}
-      onToggle={(e) => setOpen(e.currentTarget.open)}
+      onToggle={(e) => toggleOpen(e.currentTarget.open)}
     >
       <summary>
         <span className="zh-run-process-glyph" aria-hidden="true">
