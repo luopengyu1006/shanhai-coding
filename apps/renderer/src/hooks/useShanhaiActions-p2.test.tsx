@@ -106,7 +106,7 @@ describe('useShanhaiActions — PLAN P2 多会话并行', () => {
     expect(params?.sessionId).toBe(sid);
   });
 
-  it('P2: 切到同一 sid 不重复 subscribe（模块级 SUBSCRIBED_SIDS 去重）', () => {
+  it('§Self-heal-subscribe: 切到同一 sid 仍会重新 subscribe（幂等性由 main 端保证）', () => {
     const api = makeStubApi();
     const a = captureActions(api);
     const sid = asSessionId('sess_a_000000000000000000000000000000');
@@ -122,9 +122,12 @@ describe('useShanhaiActions — PLAN P2 多会话并行', () => {
     const countAfterSecond = api.invokes.filter(
       (x) => x.channel === 'shanhai.session.subscribe',
     ).length;
-    // 去重：第二次切到同一 sid 不应再触发新的 subscribe 请求
-    expect(countAfterSecond).toBe(countAfterFirst);
-    void countAfterFirst;
+    // §Self-heal-subscribe：renderer 不再用 window 级集合跳过重订 ——
+    //   main 端的路由可能在 did-start-loading 时被清掉，而 renderer 的集合还
+    //   认为「已订阅」→ 实时事件永久收不到（只有点侧栏拉历史才有数据）。
+    //   现在每次都重订，幂等性由 main 端（同一 sid 返回同一 subscriptionId）保证。
+    expect(countAfterFirst).toBeGreaterThan(0);
+    expect(countAfterSecond).toBe(countAfterFirst + 1);
   });
 
   it('P2: dev sid 切走不调 unsubscribe（dev sid 不在 IPC）', async () => {

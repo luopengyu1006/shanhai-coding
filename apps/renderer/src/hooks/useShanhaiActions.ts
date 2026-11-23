@@ -183,7 +183,20 @@ const SID_TO_SUBSCRIPTION = (() => {
 
 function ensureSubscribed(api: ShanhaiApi | null, sid: SessionId): void {
   if (!api) return;
-  if (SUBSCRIBED_SIDS.has(sid)) return;
+  // §Self-heal-subscribe：**不再用 window 级 SUBSCRIBED_SIDS 跳过重订**。
+  //   修前：SUBSCRIBED_SIDS 挂在 window 上，跨 renderer 重载 / dev HMR 存活；
+  //   而 main 端在 `did-start-loading` 时会 `resetRendererSubscriptions()` 清掉
+  //   所有事件路由（防同一事件被 forward 多次）。两边状态因此会**不一致**：
+  //   renderer 认为「已订阅」而 main 端路由已不存在 → 实时事件永久收不到，
+  //   只有点侧栏走 history 拉取才有数据（用户看到的正是这个现象）。
+  //   重启服务 / 重开窗口能好，是因为 window 级集合被重置了。
+  //
+  //   现在：每次都调 main 的 subscribe —— main 端已改为**按 sessionId 幂等**
+  //   （同一 sid 重复 subscribe 返回同一个 subscriptionId，不新建路由），
+  //   所以重复调用无副作用，同时能在 main 端路由被清掉后自愈重建。
+  //
+  //   SUBSCRIBED_SIDS 仍然保留，但语义从「是否需要订阅」变成「是否已尝试订阅」——
+  //   同步写入（不等 IPC 返回），让 releaseSubscribed 能正确判断要不要退订。
   SUBSCRIBED_SIDS.add(sid);
   void api
     .invoke('shanhai.session.subscribe', { sessionId: sid }, cryptoRandomId())
@@ -1345,8 +1358,11 @@ export function useShanhaiActions(
     if (!api || !store) return false;
     try {
       const items = await fetchSessionItems(api);
-      if (sameSessionList(store.getState().sessions, items)) return false;
-      store.dispatch({ type: 'setSessions', sessions: items });
+      // §sidebar-order-stability：id 集合不变时保持当前顺序（只刷新字段），
+      //   避免运行中会话因 updatedAt 抖动被顶到列表最上 → 侧栏看起来在跳。
+      const merged = mergeSessionList(store.getState().sessions, items);
+      if (!merged.changed) return false;
+      store.dispatch({ type: 'setSessions', sessions: merged.sessions });
       return true;
     } catch {
       // §0.1 hard rule 10：静默
@@ -1457,6 +1473,61 @@ function compareSessionItems(a: SessionListItem, b: SessionListItem): number {
   return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
 }
 
+/**
+ * §sidebar-order-stability — 轮询刷新时的列表合并（保持顺序稳定）。
+ *
+ *   背景（真实问题）：运行中的会话，其 updated_at 会被每个 delta 刷新 →
+ *     每 3s 轮询判定「列表变了」→ setSessions → 按 updatedAt DESC 重排 →
+ *     **运行中的会话被顶到列表最上，整个侧栏看起来在跳**。
+ *
+ *   语义拆解：侧栏顺序表达的是「会话的相对位置」，不是「最后活动时间的实时排名」。
+ *   updatedAt 的高频抖动不应该驱动重排 —— 只有会话**新增 / 删除**才改变顺序。
+ *
+ *   规则：
+ *     - id 集合不同（新增 / 删除）→ 采用新顺序（incoming 已按 updatedAt DESC 排好）。
+ *     - id 集合相同 → **保持当前顺序**，只更新 title / updatedAt / workspaceRoot。
+ *       （日期标签仍会刷新，但列表不会跳动。）
+ *
+ *   @returns changed = 是否需要 dispatch（字段无变化则不触发重渲染）
+ */
+export function mergeSessionList(
+  current: readonly SessionListItem[],
+  incoming: readonly SessionListItem[],
+): { changed: boolean; sessions: SessionListItem[] } {
+  if (current.length === 0) {
+    return { changed: incoming.length > 0, sessions: [...incoming] };
+  }
+  const incomingById = new Map(incoming.map((s) => [s.id, s] as const));
+  // id 集合不同 → 顺序需要重排（新增 / 删除会话）
+  const sameIdSet =
+    incoming.length === current.length && current.every((c) => incomingById.has(c.id));
+  if (!sameIdSet) {
+    return { changed: true, sessions: [...incoming] };
+  }
+  // id 集合相同 → 保持当前顺序，只刷新字段
+  let changed = false;
+  const next = current.map((c) => {
+    const fresh = incomingById.get(c.id);
+    if (!fresh) return c;
+    const sameTitle = fresh.title === c.title;
+    const sameUpdatedAt = fresh.updatedAt === c.updatedAt;
+    const sameRoot = (fresh.workspaceRoot ?? '') === (c.workspaceRoot ?? '');
+    if (sameTitle && sameUpdatedAt && sameRoot) return c;
+    changed = true;
+    return {
+      ...c,
+      title: fresh.title,
+      updatedAt: fresh.updatedAt,
+      ...(fresh.workspaceRoot !== undefined
+        ? { workspaceRoot: fresh.workspaceRoot }
+        : c.workspaceRoot !== undefined
+          ? { workspaceRoot: c.workspaceRoot }
+          : {}),
+    };
+  });
+  return { changed, sessions: changed ? next : [...current] };
+}
+
 /** §P2-C2 — 拉后端 history.list → SessionListItem[] */
 async function fetchSessionItems(api: ShanhaiApi): Promise<SessionListItem[]> {
   const res = await api.invoke(
@@ -1478,22 +1549,6 @@ async function fetchSessionItems(api: ShanhaiApi): Promise<SessionListItem[]> {
         : {}),
     }))
     .sort(compareSessionItems);
-}
-
-/**
- * §remote-sync-list — 列表等价判断（id / 标题 / 更新时间 / 工作区）。
- *   轮询回查时用它做 diff，避免无变化也 setSessions 触发重渲染。
- */
-function sameSessionList(a: readonly SessionListItem[], b: readonly SessionListItem[]): boolean {
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i += 1) {
-    const x = a[i];
-    const y = b[i];
-    if (x === undefined || y === undefined) return false;
-    if (x.id !== y.id || x.title !== y.title || x.updatedAt !== y.updatedAt) return false;
-    if ((x.workspaceRoot ?? '') !== (y.workspaceRoot ?? '')) return false;
-  }
-  return true;
 }
 
 /**

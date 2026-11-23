@@ -535,36 +535,36 @@ describe('IpcRouter — §19 M5-08 多 session 路由', () => {
     }
   });
 
-  // §dedupe-fix：renderer 重载（Ctrl+R / dev HMR）后旧订阅 route 不会被窗口 closed 清理，
-  //   新 renderer 再 subscribe 会导致同一事件被 forward 多次。resetRendererSubscriptions
-  //   负责在重载时清掉上一代 route（不动后台 run）。
-  it('resetRendererSubscriptions 清掉旧订阅路由 → 事件只 forward 一次', async () => {
+  // §Idempotent-subscribe：renderer 侧改为「每次都调 subscribe 以便自愈」，
+  //   所以 main 端必须按 sessionId 幂等 —— 否则同一 sid 订阅两次 → 两条 route
+  //   → 同一 AgentEvent 被 forward 多次（重复渲染）。
+  it('同一 sid 重复 subscribe → 返回同一 subscriptionId，不新建 route', async () => {
     const ctx = makePoolRouter();
     try {
       await ctx.router.handle('shanhai.session.open', {
         params: { sessionId: SID_A },
       } as never);
-      await ctx.router.handle('shanhai.session.subscribe', {
+      const first = (await ctx.router.handle('shanhai.session.subscribe', {
         params: { sessionId: SID_A },
-      } as never);
-      // 模拟「重载后的新 renderer 又订阅了一次」而旧 route 还在
-      await ctx.router.handle('shanhai.session.subscribe', {
-        params: { sessionId: SID_A },
-      } as never);
-      expect(ctx.subscribed).toHaveLength(2);
+      } as never)) as { ok: boolean; result?: { subscriptionId: number } };
+      expect(first.ok).toBe(true);
+      const firstId = first.result?.subscriptionId;
+      expect(typeof firstId).toBe('number');
 
-      ctx.router.resetRendererSubscriptions();
-      expect(ctx.subscribed).toHaveLength(0);
-
-      // 新 renderer 重新订阅 → 只留一条 route，事件只 forward 一次
-      await ctx.router.handle('shanhai.session.subscribe', {
+      // 重复 subscribe → 幂等：同一个 id，且只建了一条 route
+      const second = (await ctx.router.handle('shanhai.session.subscribe', {
         params: { sessionId: SID_A },
-      } as never);
+      } as never)) as { ok: boolean; result?: { subscriptionId: number } };
+      expect(second.ok).toBe(true);
+      expect(second.result?.subscriptionId).toBe(firstId);
+      expect(ctx.subscribed).toHaveLength(1);
+
+      // 事件只 forward 一次
       const handler = ctx.subscribed[0]?.fn;
       expect(handler).toBeDefined();
       handler?.({
         kind: 'run.started',
-        runId: 'r-reset-test',
+        runId: 'r-idem-test',
         at: '2026-09-23T10:00:00.000Z',
       } as AgentEvent);
       const hits = ctx.sent.filter((e) => e.event.kind === 'run.started');

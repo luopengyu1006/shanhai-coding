@@ -2148,6 +2148,21 @@ export class IpcRouter {
   private handleSessionSubscribe(sessionId: SessionId | undefined): unknown {
     if (!sessionId) return notFoundSessionError('session.subscribe');
     let bucket = this.subsBySession.get(sessionId);
+    // §Idempotent-subscribe：**同一 sessionId 重复 subscribe 返回同一个
+    //   subscriptionId，不新建路由**。
+    //   理由：renderer 侧改为「每次都调 subscribe 以便自愈」（main 端路由可能在
+    //   did-start-loading 时被 resetRendererSubscriptions 清掉，而 renderer 的
+    //   window 级去重集合还认为「已订阅」→ 实时事件永久收不到）。
+    //   幂等性收到 main 端后，renderer 可以放心重复调用。
+    //   副作用（修前）：同一 sid 订阅两次 → 两条 route → 同一 AgentEvent 被
+    //   forward 多次（不带 seq 的 user.choice.recorded / run.completed 会重复渲染）。
+    //   现在直接返回已有 subscriptionId，从根上杜绝重复下发。
+    if (bucket && bucket.size > 0) {
+      const existing = bucket.values().next().value as SessionSubscription | undefined;
+      if (existing) {
+        return { ok: true, result: { subscriptionId: existing.id } };
+      }
+    }
     // docs/PLAN-multi-session-parallel P1：订阅路由与 pool slot 解耦。
     //   subscribe 只注册事件路由 callback，不 acquire pool；
     //   pool slot 生命周期由 send (acquire) → run.done (release) 决定。

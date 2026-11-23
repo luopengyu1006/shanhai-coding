@@ -12,6 +12,7 @@ import {
   cryptoRandomId,
   DEV_FAKE_REPLY,
   makeMessage,
+  mergeSessionList,
   useShanhaiActions,
 } from './useShanhaiActions.ts';
 
@@ -484,6 +485,128 @@ describe('useShanhaiActions.refreshSessionList（§remote-sync-list）', () => {
     expect(store.getState().sessions).toHaveLength(2);
     expect(store.getState().sessions[0]?.id).toBe('s2');
     expect(store.getState().activeSessionId).toBe('s1');
+  });
+
+  // §sidebar-order-stability（真实 bug 回归）：
+  //   运行中会话的 updatedAt 每 3s 被刷新 → 旧逻辑每次轮询都判定「列表变了」
+  //   → setSessions → 按 updatedAt DESC 重排 → 运行中的会话被顶到最上，
+  //   整个侧栏看起来在跳。
+  //   修复：id 集合不变时保持当前顺序，只刷新字段。
+  it('运行中会话 updatedAt 抖动 → 列表顺序保持不变（侧栏不跳）', async () => {
+    const store = createSessionStore();
+    const bridge = createStubBridge();
+    // 后端按 updated_at DESC 返回 → 初始顺序 s2 在前、s1 在后
+    let sessions = [
+      { id: 's1', title: '会话 1', updatedAt: '2026-01-01T00:00:00.000Z' },
+      { id: 's2', title: '会话 2', updatedAt: '2026-01-02T00:00:00.000Z' },
+    ];
+    bridge.setInvokeHandler(async (channel, _params, requestId) => {
+      if (channel === 'shanhai.session.history.list') {
+        return {
+          channel,
+          requestId: requestId as never,
+          ok: true,
+          result: { sessions } as never,
+          at: new Date().toISOString() as never,
+        };
+      }
+      return {
+        channel,
+        requestId: requestId as never,
+        ok: true,
+        result: { stub: true, channel } as never,
+        at: new Date().toISOString() as never,
+      };
+    });
+    const ref = captureActionsWithStore(store, bridge);
+    expect(await ref.current?.refreshSessionList()).toBe(true);
+    expect(store.getState().sessions.map((s) => s.id)).toEqual(['s2', 's1']);
+
+    // s1 开始跑 → updatedAt 被刷新成最新 → incoming 顺序变成 [s1, s2]
+    sessions = [
+      { id: 's1', title: '会话 1', updatedAt: '2026-01-03T00:00:00.000Z' },
+      { id: 's2', title: '会话 2', updatedAt: '2026-01-02T00:00:00.000Z' },
+    ];
+    expect(await ref.current?.refreshSessionList()).toBe(true);
+    // 关键：顺序不变（s1 仍在原位，**没有被顶到最上**），但 updatedAt 已刷新
+    expect(store.getState().sessions.map((s) => s.id)).toEqual(['s2', 's1']);
+    expect(store.getState().sessions[1]?.updatedAt).toBe('2026-01-03T00:00:00.000Z');
+  });
+
+  it('新增会话 → 采用新顺序（id 集合变了才重排）', async () => {
+    const store = createSessionStore();
+    const bridge = createStubBridge();
+    let sessions = [{ id: 's1', title: '会话 1', updatedAt: '2026-01-01T00:00:00.000Z' }];
+    bridge.setInvokeHandler(async (channel, _params, requestId) => {
+      if (channel === 'shanhai.session.history.list') {
+        return {
+          channel,
+          requestId: requestId as never,
+          ok: true,
+          result: { sessions } as never,
+          at: new Date().toISOString() as never,
+        };
+      }
+      return {
+        channel,
+        requestId: requestId as never,
+        ok: true,
+        result: { stub: true, channel } as never,
+        at: new Date().toISOString() as never,
+      };
+    });
+    const ref = captureActionsWithStore(store, bridge);
+    await ref.current?.refreshSessionList();
+    sessions = [
+      { id: 's2', title: '新会话', updatedAt: '2026-01-05T00:00:00.000Z' },
+      { id: 's1', title: '会话 1', updatedAt: '2026-01-01T00:00:00.000Z' },
+    ];
+    expect(await ref.current?.refreshSessionList()).toBe(true);
+    expect(store.getState().sessions.map((s) => s.id)).toEqual(['s2', 's1']);
+  });
+});
+
+describe('mergeSessionList（§sidebar-order-stability 纯函数）', () => {
+  const mk = (id: string, updatedAt: string, title = `T-${id}`) =>
+    ({ id, title, updatedAt }) as never;
+
+  it('id 集合相同 → 保持当前顺序，只更新字段', () => {
+    const current = [mk('a', '2026-01-01T00:00:00.000Z'), mk('b', '2026-01-02T00:00:00.000Z')];
+    const incoming = [mk('b', '2026-01-09T00:00:00.000Z'), mk('a', '2026-01-08T00:00:00.000Z')];
+    const r = mergeSessionList(current, incoming);
+    expect(r.sessions.map((s) => s.id)).toEqual(['a', 'b']);
+    expect(r.changed).toBe(true);
+    expect(r.sessions[0]?.updatedAt).toBe('2026-01-08T00:00:00.000Z');
+  });
+
+  it('id 集合相同且字段无变化 → changed=false（不触发重渲染）', () => {
+    const current = [mk('a', '2026-01-01T00:00:00.000Z')];
+    const incoming = [mk('a', '2026-01-01T00:00:00.000Z')];
+    const r = mergeSessionList(current, incoming);
+    expect(r.changed).toBe(false);
+  });
+
+  it('id 集合不同（新增）→ 采用 incoming 顺序', () => {
+    const current = [mk('a', '2026-01-01T00:00:00.000Z')];
+    const incoming = [mk('b', '2026-01-02T00:00:00.000Z'), mk('a', '2026-01-01T00:00:00.000Z')];
+    const r = mergeSessionList(current, incoming);
+    expect(r.sessions.map((s) => s.id)).toEqual(['b', 'a']);
+    expect(r.changed).toBe(true);
+  });
+
+  it('id 集合不同（删除）→ 采用 incoming 顺序', () => {
+    const current = [mk('a', '2026-01-01T00:00:00.000Z'), mk('b', '2026-01-02T00:00:00.000Z')];
+    const incoming = [mk('b', '2026-01-02T00:00:00.000Z')];
+    const r = mergeSessionList(current, incoming);
+    expect(r.sessions.map((s) => s.id)).toEqual(['b']);
+    expect(r.changed).toBe(true);
+  });
+
+  it('current 为空 → 直接采用 incoming', () => {
+    const incoming = [mk('a', '2026-01-01T00:00:00.000Z')];
+    const r = mergeSessionList([], incoming);
+    expect(r.sessions.map((s) => s.id)).toEqual(['a']);
+    expect(r.changed).toBe(true);
   });
 });
 
