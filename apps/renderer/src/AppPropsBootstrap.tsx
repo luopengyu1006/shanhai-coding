@@ -47,7 +47,7 @@ import { decideRightPaneLive, RIGHT_PANE_DASHBOARD_INTERVAL_MS } from './lib/rig
 import { App, type AppProps } from './main.tsx';
 import { createPermissionActions } from './store/permission-actions.ts';
 import { createPermissionModeActions } from './store/permission-mode-actions.ts';
-import { selectRunningSessionIds } from './store/session-store.ts';
+import { orderSessionsForSidebar, selectRunningSessionIds } from './store/session-store.ts';
 import { projectPendingPermission } from './store/store-to-props.ts';
 import { computeSyntheticBudget, syntheticBudgetRunIdFallback } from './store/synthetic-budget.ts';
 import {
@@ -1498,7 +1498,9 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
       // §C+.6：把 store.sessions 投影进 AppProps.sessions，让 SessionList 看到
       //   真实新建的 session（之前 store 没管 → 永远是 emptyProps.sessions=[]，
       //   点「+ 新建」看不到任何变化）。
-      sessions: state.sessions,
+      // §Sidebar-running-first：运行中的会话置顶（按 run 启动时间倒序），
+      //   其余会话保持 store 里的稳定顺序（D1 的 mergeSessionList 维护）。
+      sessions: orderSessionsForSidebar(state.sessions, state.runsBySession),
       dashboard: {
         // 旧字段（向后兼容）—— SessionDashboardStore 没就位时由 store.state.dashboard 兜底
         contextUsageRatio: state.dashboard.contextUsageRatio,

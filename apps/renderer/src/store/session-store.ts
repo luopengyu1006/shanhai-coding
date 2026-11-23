@@ -453,6 +453,31 @@ function advanceTurn(turns: RunTurn[]): RunTurn[] {
   return turns;
 }
 
+/**
+ * §Reasoning-dedupe — 归一化包含判断。
+ *
+ *   背景（真实 bug）：同一段思考有两条写入路径，格式却不同 ——
+ *     - 实时 reasoning.delta：纯拼接（无分隔符）→ "abcdef"
+ *     - 轮次累加 appendTurnReasoning：每 chunk 之间插 "\n\n" → "abc\n\ndef"
+ *     - 收尾 message.completed 的 fromParts：整段原文 → "abcdef"
+ *   于是 `last.reasoning.includes(fromParts)` 判 "abc\n\ndef".includes("abcdef")
+ *   为 false → 同一段思考在折叠块里被完整写两遍，字数也跟着翻倍
+ *   （折叠块显示的正是 turn.reasoning）。
+ *
+ *   解法：比较时去掉所有空白再判包含 —— "abc\n\ndef" 与 "abcdef" 视为同一段。
+ *   只用于「是否已存在」的判定，不影响实际存储文本。
+ */
+function normalizeForCompare(s: string): string {
+  return s.replace(/\s+/g, '');
+}
+
+/** 归一化后判断 haystack 是否已包含 needle（needle 视为非空才有意义）。 */
+function containsNormalized(haystack: string, needle: string): boolean {
+  const n = normalizeForCompare(needle);
+  if (n.length === 0) return true;
+  return normalizeForCompare(haystack).includes(n);
+}
+
 /** 把一段完整思考并入"当前轮"（不推进轮次；空串/重复内容安全）。 */
 function mergeTurnReasoning(turns: RunTurn[], text: string): RunTurn[] {
   const trimmed = text.trim();
@@ -462,15 +487,26 @@ function mergeTurnReasoning(turns: RunTurn[], text: string): RunTurn[] {
   if (!last.reasoning) {
     return [...base.slice(0, -1), { ...last, reasoning: trimmed }];
   }
-  // 实时 delta 已累加 → 命中即跳过，避免同一段思考写两遍
-  if (last.reasoning.includes(trimmed)) return base;
+  // 实时 delta 已累加 → 命中即跳过，避免同一段思考写两遍。
+  //   §Reasoning-dedupe：归一化比较（delta 之间可能插了 "\n\n" 分隔符）。
+  if (containsNormalized(last.reasoning, trimmed)) return base;
+  // 这里是「两个独立 part 之间」的合并（非 delta 续写）→ 用空行分隔。
   return [...base.slice(0, -1), { ...last, reasoning: `${last.reasoning}\n\n${trimmed}` }];
 }
 
-/** 实时推理增量：并入当前轮（必要时先开新轮）。 */
+/**
+ * 实时推理增量：并入当前轮（必要时先开新轮）。
+ *
+ *   §Reasoning-dedupe：delta 是同一段思考的**连续原文**，chunk 之间不能插分隔符
+ *   （插了就会把原文切碎，并让后续「整段包含」判断失配）。
+ *   这里直接无分隔拼接，且不做包含判断 —— delta 本身是 append-only 语义，
+ *   事件级去重由 reducer 的 seq 守卫负责。
+ */
 function appendTurnReasoning(turns: RunTurn[], text: string): RunTurn[] {
   if (text.length === 0) return turns;
-  return mergeTurnReasoning(advanceTurn(turns), text);
+  const base = advanceTurn(turns);
+  const last = base[base.length - 1]!;
+  return [...base.slice(0, -1), { ...last, reasoning: last.reasoning + text }];
 }
 
 /** 工具调用挂到当前轮（即刚刚结束的那次 LLM 调用所请求的工具）。 */
@@ -785,7 +821,7 @@ function reduceEvent(state: SessionState, sessionId: SessionId, ev: AgentEvent):
             ? {}
             : cur.reasoning.length === 0
               ? { reasoning: fromParts }
-              : cur.reasoning.includes(fromParts)
+              : containsNormalized(cur.reasoning, fromParts)
                 ? {}
                 : { reasoning: `${cur.reasoning}\n\n${fromParts}` }),
           // 一轮只推进一次，随后把两路思考都并入本轮（merge 内部去重）
@@ -1347,6 +1383,61 @@ export function selectRunningSessionIds(state: SessionState): SessionId[] {
     if (runs.some((r) => r.status === 'running')) out.push(sid as SessionId);
   }
   return out;
+}
+
+/**
+ * §Sidebar-running-first — 侧栏排序：运行中的会话置顶，按 run 启动时间倒序。
+ *
+ *   背景（D1 的补齐）：D1 让「updatedAt 抖动不再驱动重排」，解决了侧栏跳动，
+ *   但副作用是运行中的会话不再自动冒到顶部 —— 只靠一个小圆点徽标提示太弱。
+ *   多任务并行时，用户需要一眼看到「现在有哪些在跑」。
+ *
+ *   排序规则：
+ *     1. 运行中的会话（存在 status==='running' 的 run）排在最前；
+ *     2. 运行中的会话之间，按**当前 run 的 startedAt 倒序**（最新启动的在最上）；
+ *     3. 非运行中的会话，**保持原有相对顺序不变**（D1 的稳定序）。
+ *
+ *   为什么用 run.startedAt 而不是 session.updatedAt：
+ *     updatedAt 会被每个 delta 刷新 → 用它排序就等于回到 D1 修掉的老问题
+ *     （运行中的会话每 3s 顶到最上 / 顺序乱跳）。startedAt 在 run 生命周期内
+ *     恒定，是稳定的排序信号。
+ *
+ *   注：本函数是**派生排序**，不改动 store 里的 sessions 数组顺序 ——
+ *     store 顺序仍由 D1 的 mergeSessionList 维护（增删时才重排），
+ *     两者互不打架。
+ */
+export function orderSessionsForSidebar<T extends { id: string }>(
+  sessions: readonly T[],
+  runsBySession: Record<string, readonly RunRecord[]> | undefined,
+): T[] {
+  if (!runsBySession) return [...sessions];
+  // 运行中会话 → 其当前 run 的 startedAt（取最晚的一个 run）
+  const runningStartedAt = new Map<string, number>();
+  for (const [sid, runs] of Object.entries(runsBySession)) {
+    let latest: number | null = null;
+    for (const r of runs) {
+      if (r.status !== 'running') continue;
+      const ms = Date.parse(r.startedAt);
+      const v = Number.isFinite(ms) ? ms : 0;
+      if (latest === null || v > latest) latest = v;
+    }
+    if (latest !== null) runningStartedAt.set(sid, latest);
+  }
+  if (runningStartedAt.size === 0) return [...sessions];
+
+  const decorated = sessions.map((s, index) => {
+    const ms = runningStartedAt.get(s.id);
+    return { s, index, running: ms !== undefined, ms: ms ?? 0 };
+  });
+  decorated.sort((a, b) => {
+    // 运行中优先
+    if (a.running !== b.running) return a.running ? -1 : 1;
+    // 运行中之间：启动时间倒序（最新启动的排最上）
+    if (a.running && a.ms !== b.ms) return b.ms - a.ms;
+    // 其余：保持原有相对顺序（D1 的稳定序）
+    return a.index - b.index;
+  });
+  return decorated.map((d) => d.s);
 }
 
 /**

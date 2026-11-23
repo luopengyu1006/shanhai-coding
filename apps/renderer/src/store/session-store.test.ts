@@ -18,6 +18,7 @@ import { asRunId, asSessionId } from '@shanhai/contracts';
 import { describe, expect, it } from 'vitest';
 import {
   initialSessionState,
+  orderSessionsForSidebar,
   type SessionState,
   selectRunningSessionIds,
   sessionReducer,
@@ -302,6 +303,49 @@ describe('sessionReducer — Run 聚合 (v1.83 §B)', () => {
       },
     });
     expect(getRecord(s).reasoning).toBe('先看文件再回答');
+  });
+
+  // §Reasoning-dedupe（真实 bug 回归）：
+  //   实时 reasoning.delta 分多块到达 → 轮次里原本被插 "\n\n" 分隔符，
+  //   收尾 message.completed 的 fromParts 是整段原文 → includes 判失配 →
+  //   同一段思考在 turns[].reasoning 里被完整写两遍（折叠块显示的正是它）。
+  //   修复：比较时归一化去空白。
+  it('分块 reasoning.delta + message.completed 不重复累加（跨 chunk 边界）', () => {
+    let s = sessionReducer(initialSessionState, {
+      type: 'event',
+      sessionId: SID_A,
+      event: { kind: 'run.started', runId: RID_R1, at: '2026-01-01T00:00:00.000Z' as never },
+    });
+    // 三块 delta 拼成一段连续原文「先看文件再回答」
+    s = sessionReducer(s, { type: 'event', sessionId: SID_A, event: reasoningEv('先看文') });
+    s = sessionReducer(s, { type: 'event', sessionId: SID_A, event: reasoningEv('件再回') });
+    s = sessionReducer(s, { type: 'event', sessionId: SID_A, event: reasoningEv('答') });
+    s = sessionReducer(s, {
+      type: 'event',
+      sessionId: SID_A,
+      event: {
+        kind: 'message.completed',
+        runId: RID_R1,
+        message: {
+          id: 'm1' as never,
+          role: 'assistant',
+          parts: [
+            { type: 'reasoning', text: '先看文件再回答' },
+            { type: 'text', text: '好了' },
+          ],
+          tokens: 0 as never,
+          createdAt: '2026-01-01T00:00:01.000Z' as never,
+          compactionLevel: 0 as never,
+          meta: {},
+        },
+      },
+    });
+    const rec = getRecord(s);
+    // 顶层 reasoning：不能重复
+    expect(rec.reasoning).toBe('先看文件再回答');
+    // 轮次 reasoning：不能重复（这是折叠块实际显示的内容）
+    const turnReasoning = rec.turns.map((t) => t.reasoning).join('');
+    expect(turnReasoning).toBe('先看文件再回答');
   });
 
   it('多轮 run 的 reasoning parts 按轮次追加（不互相覆盖）', () => {
@@ -1300,6 +1344,73 @@ describe('selectRunningSessionIds — PLAN P5 侧栏并行徽标', () => {
       event: runCompletedEv(),
     });
     expect(selectRunningSessionIds(s)).toEqual([SID_B]);
+  });
+});
+
+// §Sidebar-running-first —— 侧栏排序：运行中置顶（按 run 启动时间倒序）
+describe('orderSessionsForSidebar（§Sidebar-running-first）', () => {
+  const S = (id: string) => ({ id });
+
+  const run = (startedAt: string, status: 'running' | 'completed' = 'running') =>
+    ({
+      runId: `r-${startedAt}` as never,
+      sessionId: 's' as never,
+      text: '',
+      reasoning: '',
+      turns: [],
+      streaming: status === 'running',
+      status,
+      toolCalls: [],
+      startedAt: startedAt as never,
+    }) as never;
+
+  it('无运行中会话 → 顺序完全不变', () => {
+    const sessions = [S('a'), S('b'), S('c')];
+    const out = orderSessionsForSidebar(sessions, {
+      a: [run('2026-01-01T00:00:00.000Z', 'completed')],
+    });
+    expect(out.map((s) => s.id)).toEqual(['a', 'b', 'c']);
+  });
+
+  it('运行中会话置顶，其余保持原相对顺序', () => {
+    const sessions = [S('a'), S('b'), S('c')];
+    const out = orderSessionsForSidebar(sessions, {
+      a: [run('2026-01-01T00:00:00.000Z', 'completed')],
+      b: [run('2026-01-05T00:00:00.000Z')],
+    });
+    // b 置顶；a、c 保持原相对顺序
+    expect(out.map((s) => s.id)).toEqual(['b', 'a', 'c']);
+  });
+
+  it('多个运行中会话：按 startedAt 倒序（最新启动的排最上）', () => {
+    const sessions = [S('a'), S('b'), S('c')];
+    const out = orderSessionsForSidebar(sessions, {
+      a: [run('2026-01-03T00:00:00.000Z')],
+      b: [run('2026-01-09T00:00:00.000Z')],
+      c: [run('2026-01-06T00:00:00.000Z')],
+    });
+    expect(out.map((s) => s.id)).toEqual(['b', 'c', 'a']);
+  });
+
+  it('runsBySession 缺省 → 顺序不变', () => {
+    const sessions = [S('a'), S('b')];
+    expect(orderSessionsForSidebar(sessions, undefined).map((s) => s.id)).toEqual(['a', 'b']);
+  });
+
+  it('不修改入参数组（原数组顺序不变）', () => {
+    const sessions = [S('a'), S('b')];
+    orderSessionsForSidebar(sessions, { a: [run('2026-01-05T00:00:00.000Z')] });
+    expect(sessions.map((s) => s.id)).toEqual(['a', 'b']);
+  });
+
+  it('同一会话有多个 run 时取运行中那个的 startedAt', () => {
+    const sessions = [S('a'), S('b')];
+    const out = orderSessionsForSidebar(sessions, {
+      a: [run('2026-01-01T00:00:00.000Z', 'completed'), run('2026-01-09T00:00:00.000Z')],
+      b: [run('2026-01-05T00:00:00.000Z')],
+    });
+    // a 的运行中 run 更晚 → a 在 b 之上
+    expect(out.map((s) => s.id)).toEqual(['a', 'b']);
   });
 });
 

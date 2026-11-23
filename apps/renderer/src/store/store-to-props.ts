@@ -33,7 +33,7 @@ import type {
   StoreDashboard,
   StoreMessage,
 } from './session-store.ts';
-import { selectRunningSessionIds } from './session-store.ts';
+import { orderSessionsForSidebar, selectRunningSessionIds } from './session-store.ts';
 import type { SkillsState } from './skills-store.ts';
 import type { TaskState } from './task-store.ts';
 import type { TraceState } from './trace-store.ts';
@@ -97,7 +97,10 @@ function mergeSessionStore(merged: AppProps, sessionStore: SessionState): AppPro
   const activeSid = sessionStore.activeSessionId;
   return {
     ...merged,
-    sessions: deriveSessionsFromStore(sessionStore, merged.sessions),
+    sessions: orderSessionsForSidebar(
+      deriveSessionsFromStore(sessionStore, merged.sessions),
+      sessionStore.runsBySession,
+    ),
     activeSessionId: sessionStore.activeSessionId ?? merged.activeSessionId,
     busy: sessionStore.busy,
     // P0：per-session 运行态（多会话并行时不再互相禁用输入框）
