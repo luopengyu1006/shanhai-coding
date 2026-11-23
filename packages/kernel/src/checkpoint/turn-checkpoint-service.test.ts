@@ -92,6 +92,7 @@ function fakeRepo(): {
   listBySession(sid: SessionId, opts?: { includeInactive?: boolean; limit?: number }): Row[];
   latestWithFiles(sid: SessionId): Row | null;
   listTurnsAtOrAfter(sid: SessionId, at: string): Row[];
+  listOverlappingOtherTurns(pk: string, sid: SessionId, from: string, to: string): Row[];
   updateCapture(id: string, v: Record<string, unknown>): void;
   updateFinalize(
     id: string,
@@ -222,6 +223,16 @@ function fakeRepo(): {
     },
     listTurnsAtOrAfter(sid, at) {
       return bySession(sid).filter((r) => r.created_at >= at);
+    },
+    // 与真实 repo 同语义：时间窗重叠的「其它会话」轮次（用于共享工作区判定）
+    listOverlappingOtherTurns(pk, sid, from, to) {
+      return [...rows.values()].filter(
+        (r) =>
+          r.project_key === pk &&
+          r.session_id !== sid &&
+          r.created_at <= to &&
+          (r.finalized_at === null || r.finalized_at >= from),
+      );
     },
     updateCapture(id, v) {
       const row = rows.get(id);
@@ -859,6 +870,444 @@ describe('TurnCheckpointService', () => {
     expect(plan.conflicts).toEqual([]);
     expect(plan.degraded).toBe(false);
     expect(plan.canRollback).toBe(true);
+  });
+
+  // ─── 回归：不该产生 checkpoint 的场景（卡死治理） ─────────────────────
+
+  it('effects 全是 in_process（memory_* 等）→ 不触发任何文件快照', async () => {
+    const ws = temp('sh-turn-ws-');
+    const dataDir = temp('sh-turn-data-');
+    write(ws, 'a.txt', 'a0');
+    const events = fakeEvents();
+    let captureCalls = 0;
+    const { service } = makeService({
+      dataDir,
+      events,
+      git: {
+        isAvailable: async () => true,
+        capture: async () => {
+          captureCalls += 1;
+          return { commit: 'c0', tree: 't0', fileCount: 1, reused: false };
+        },
+      },
+    });
+    const sid = asSessionId('s_inproc');
+    const seqBefore = events.lastSeq(sid);
+    const seqUser = appendUser(events, sid, '写记忆');
+    service.beginTurn({
+      sessionId: sid,
+      workspaceRoot: ws,
+      promptAnchorSeq: seqUser,
+      truncateToSeq: seqBefore,
+      inputText: '写记忆',
+    });
+
+    const gate = await service.barrier.beforeWrite({
+      sessionId: sid,
+      runId: 'r1' as never,
+      workspaceRoot: ws,
+      toolName: 'memory_write',
+      permission: 'write',
+      args: { layer: 'longterm', kind: 'user_preference', content: 'x' },
+      effects: [{ kind: 'in_process', scope: 'workspace' }],
+    });
+    expect(gate.ok).toBe(true);
+    // 内存/DB 写入不动工作区 → 不该有任何快照
+    expect(captureCalls).toBe(0);
+  });
+
+  it('写目标全在工作区外 → 跳过文件快照（仅提示词回退）', async () => {
+    const ws = temp('sh-turn-ws-');
+    const dataDir = temp('sh-turn-data-');
+    const events = fakeEvents();
+    let captureCalls = 0;
+    const { service } = makeService({
+      dataDir,
+      events,
+      git: {
+        isAvailable: async () => true,
+        capture: async () => {
+          captureCalls += 1;
+          return { commit: 'c0', tree: 't0', fileCount: 1, reused: false };
+        },
+      },
+    });
+    const sid = asSessionId('s_outside');
+    const seqBefore = events.lastSeq(sid);
+    const seqUser = appendUser(events, sid, '写外部文件');
+    service.beginTurn({
+      sessionId: sid,
+      workspaceRoot: ws,
+      promptAnchorSeq: seqUser,
+      truncateToSeq: seqBefore,
+      inputText: '写外部文件',
+    });
+
+    const outside = join(tmpdir(), `sh-outside-${Date.now()}.txt`);
+    const gate = await service.barrier.beforeWrite({
+      sessionId: sid,
+      runId: 'r1' as never,
+      workspaceRoot: ws,
+      toolName: 'write_file',
+      permission: 'write',
+      args: { path: outside },
+    });
+    expect(gate.ok).toBe(true);
+    // 越界文件根本不在影子仓库里 → 为它做全仓扫描毫无价值
+    expect(captureCalls).toBe(0);
+  });
+
+  it('写目标在工作区内 → 仍然正常触发文件快照（不被上面的跳过规则误伤）', async () => {
+    const ws = temp('sh-turn-ws-');
+    const dataDir = temp('sh-turn-data-');
+    write(ws, 'a.txt', 'a0');
+    const events = fakeEvents();
+    let captureCalls = 0;
+    const { service } = makeService({
+      dataDir,
+      events,
+      git: {
+        isAvailable: async () => true,
+        capture: async () => {
+          captureCalls += 1;
+          return { commit: 'c0', tree: 't0', fileCount: 1, reused: false };
+        },
+      },
+    });
+    const sid = asSessionId('s_inside');
+    const seqBefore = events.lastSeq(sid);
+    const seqUser = appendUser(events, sid, '改 a');
+    service.beginTurn({
+      sessionId: sid,
+      workspaceRoot: ws,
+      promptAnchorSeq: seqUser,
+      truncateToSeq: seqBefore,
+      inputText: '改 a',
+    });
+
+    const gate = await service.barrier.beforeWrite({
+      sessionId: sid,
+      runId: 'r1' as never,
+      workspaceRoot: ws,
+      toolName: 'write_file',
+      permission: 'write',
+      args: { path: join(ws, 'a.txt') },
+    });
+    expect(gate.ok).toBe(true);
+    expect(captureCalls).toBe(1);
+  });
+
+  it('effects 声明越界、但 args 路径在工作区内 → 仍然触发快照（混合场景不误伤）', async () => {
+    const ws = temp('sh-turn-ws-');
+    const dataDir = temp('sh-turn-data-');
+    write(ws, 'a.txt', 'a0');
+    const events = fakeEvents();
+    let captureCalls = 0;
+    const { service } = makeService({
+      dataDir,
+      events,
+      git: {
+        isAvailable: async () => true,
+        capture: async () => {
+          captureCalls += 1;
+          return { commit: 'c0', tree: 't0', fileCount: 1, reused: false };
+        },
+      },
+    });
+    const sid = asSessionId('s_mixed');
+    const seqBefore = events.lastSeq(sid);
+    const seqUser = appendUser(events, sid, '写 a');
+    service.beginTurn({
+      sessionId: sid,
+      workspaceRoot: ws,
+      promptAnchorSeq: seqUser,
+      truncateToSeq: seqBefore,
+      inputText: '写 a',
+    });
+
+    const gate = await service.barrier.beforeWrite({
+      sessionId: sid,
+      runId: 'r1' as never,
+      workspaceRoot: ws,
+      toolName: 'write_file',
+      permission: 'write',
+      args: { path: join(ws, 'a.txt') },
+      effects: [
+        { kind: 'write', scope: 'home', path: '$home/.dsh/x' },
+        { kind: 'write', scope: 'workspace', path: '$workspace/a.txt' },
+      ],
+    });
+    expect(gate.ok).toBe(true);
+    // 工作区内也有写目标 → 不能跳过快照
+    expect(captureCalls).toBe(1);
+  });
+
+  it('effects.when 不匹配的越界分支不生效 → 仍按工作区内处理', async () => {
+    const ws = temp('sh-turn-ws-');
+    const dataDir = temp('sh-turn-data-');
+    write(ws, 'a.txt', 'a0');
+    const events = fakeEvents();
+    let captureCalls = 0;
+    const { service } = makeService({
+      dataDir,
+      events,
+      git: {
+        isAvailable: async () => true,
+        capture: async () => {
+          captureCalls += 1;
+          return { commit: 'c0', tree: 't0', fileCount: 1, reused: false };
+        },
+      },
+    });
+    const sid = asSessionId('s_when');
+    const seqBefore = events.lastSeq(sid);
+    const seqUser = appendUser(events, sid, '建项目级 skill');
+    service.beginTurn({
+      sessionId: sid,
+      workspaceRoot: ws,
+      promptAnchorSeq: seqUser,
+      truncateToSeq: seqBefore,
+      inputText: '建项目级 skill',
+    });
+
+    const gate = await service.barrier.beforeWrite({
+      sessionId: sid,
+      runId: 'r1' as never,
+      workspaceRoot: ws,
+      toolName: 'create_skill',
+      permission: 'write',
+      args: { scope: 'project', name: 'demo' },
+      effects: [
+        {
+          kind: 'write',
+          scope: 'workspace',
+          path: '$workspace/.dsh/skills',
+          when: [
+            { key: 'scope', equals: null },
+            { key: 'scope', equals: 'project' },
+          ],
+        },
+        {
+          kind: 'write',
+          scope: 'home',
+          path: '$home/.dsh/skills',
+          when: [{ key: 'scope', equals: 'user' }],
+        },
+      ],
+    });
+    expect(gate.ok).toBe(true);
+    // user 分支未生效 → 目标是工作区内 → 照常快照
+    expect(captureCalls).toBe(1);
+  });
+
+  it('不透明写入但工作区无变化 → post 复用 pre，不再做全量扫描', async () => {
+    const ws = temp('sh-turn-ws-');
+    const dataDir = temp('sh-turn-data-');
+    write(ws, 'a.txt', 'a0');
+    const events = fakeEvents();
+    const captureMessages: string[] = [];
+    let changedPathsCalls = 0;
+    const { service, repo } = makeService({
+      dataDir,
+      events,
+      git: {
+        isAvailable: async () => true,
+        capture: async (_root: string, opts: { message: string }) => {
+          captureMessages.push(opts.message);
+          const n = captureMessages.length;
+          return { commit: `c${n}`, tree: `t${n}`, fileCount: 1, reused: false };
+        },
+        changedPaths: async () => {
+          changedPathsCalls += 1;
+          return [];
+        },
+        diffTrees: async () => [],
+      },
+    });
+    const sid = asSessionId('s_opaque');
+    const seqBefore = events.lastSeq(sid);
+    const seqUser = appendUser(events, sid, '跑个构建命令');
+    const cpId = service.beginTurn({
+      sessionId: sid,
+      workspaceRoot: ws,
+      promptAnchorSeq: seqUser,
+      truncateToSeq: seqBefore,
+      inputText: '跑个构建命令',
+    });
+
+    await service.barrier.beforeWrite({
+      sessionId: sid,
+      runId: 'r1' as never,
+      workspaceRoot: ws,
+      toolName: 'run_command',
+      permission: 'execute',
+      // 只读命令（ls / git status）现在由 L1 判定为「不写文件」→ 不进不透明分支；
+      //   这里必须用真正会写盘的构建命令，才能覆盖「不透明写入」语义。
+      args: { command: 'pnpm build' },
+    });
+    await service.finalizeTurn({ sessionId: sid, runId: 'r1' as never, workspaceRoot: ws });
+
+    // 只做了 pre 一次捕获；post 不再退化成全量 `git add -A`
+    expect(captureMessages).toEqual([`turn pre ${cpId}`]);
+    expect(changedPathsCalls).toBe(1);
+    const row = repo.getById(cpId);
+    expect(row?.status).toBe('ready');
+    // post 复用 pre 的 commit/tree
+    expect(row?.post_commit).toBe(row?.pre_commit);
+    expect(row?.post_tree).toBe(row?.pre_tree);
+    expect(row?.file_count).toBe(0);
+  });
+
+  it('严格只读的 shell 调用（ls / git status）→ 完全不触发文件快照（零磁盘成本）', async () => {
+    const ws = temp('sh-turn-ws-');
+    const dataDir = temp('sh-turn-data-');
+    write(ws, 'a.txt', 'a0');
+    const events = fakeEvents();
+    const captureMessages: string[] = [];
+    let changedPathsCalls = 0;
+    const { service, repo } = makeService({
+      dataDir,
+      events,
+      git: {
+        isAvailable: async () => true,
+        capture: async (_root: string, opts: { message: string }) => {
+          captureMessages.push(opts.message);
+          const n = captureMessages.length;
+          return { commit: `c${n}`, tree: `t${n}`, fileCount: 1, reused: false };
+        },
+        changedPaths: async () => {
+          changedPathsCalls += 1;
+          return ['a.txt'];
+        },
+        diffTrees: async () => [],
+      },
+    });
+    const sid = asSessionId('s_readonly');
+    const seqBefore = events.lastSeq(sid);
+    const seqUser = appendUser(events, sid, '看下目录');
+    const cpId = service.beginTurn({
+      sessionId: sid,
+      workspaceRoot: ws,
+      promptAnchorSeq: seqUser,
+      truncateToSeq: seqBefore,
+      inputText: '看下目录',
+    });
+
+    for (const command of ['ls', 'git status']) {
+      await service.barrier.beforeWrite({
+        sessionId: sid,
+        runId: 'r1' as never,
+        workspaceRoot: ws,
+        toolName: 'run_command',
+        permission: 'execute',
+        args: { command },
+      });
+    }
+    await service.finalizeTurn({ sessionId: sid, runId: 'r1' as never, workspaceRoot: ws });
+
+    // 关键：只读轮次既不做 pre 捕获，也不做工作区 diff → 真正的零磁盘成本
+    expect(captureMessages).toEqual([]);
+    expect(changedPathsCalls).toBe(0);
+    const row = repo.getById(cpId);
+    // 仍保留提示词回退能力（status=ready，无文件锚点）
+    expect(row?.status).toBe('ready');
+    expect(row?.post_commit).toBeNull();
+    expect(row?.file_count).toBe(0);
+  });
+
+  it('共享工作区 + 不透明写入：回退 A 不覆盖 B 的并发改动（静默数据丢失回归）', async () => {
+    const ws = temp('sh-turn-ws-');
+    const dataDir = temp('sh-turn-data-');
+    write(ws, 'shared.txt', '1\n2\n3\n');
+    write(ws, 'build.txt', 'v0');
+    const events = fakeEvents();
+    const { service } = makeService({ dataDir, events });
+    const sidA = asSessionId('s_ov_a');
+    const sidB = asSessionId('s_ov_b');
+
+    // A 开始：不透明写入（模拟构建脚本，无法枚举它改了哪些文件）
+    const aSeqBefore = events.append(sidA, { type: 'session.created', at: ts() });
+    const aUser = appendUser(events, sidA, '跑构建');
+    const cpA = service.beginTurn({
+      sessionId: sidA,
+      workspaceRoot: ws,
+      promptAnchorSeq: aUser,
+      truncateToSeq: aSeqBefore,
+      inputText: '跑构建',
+    });
+    await service.barrier.beforeWrite({
+      sessionId: sidA,
+      runId: 'ra' as never,
+      workspaceRoot: ws,
+      toolName: 'run_command',
+      permission: 'execute',
+      args: { command: 'pnpm build' },
+    });
+
+    // B 在 A 的轮次期间并发改同一文件（共享工作区）
+    const bSeqBefore = events.append(sidB, { type: 'session.created', at: ts() });
+    const bUser = appendUser(events, sidB, '改中间行');
+    service.beginTurn({
+      sessionId: sidB,
+      workspaceRoot: ws,
+      promptAnchorSeq: bUser,
+      truncateToSeq: bSeqBefore,
+      inputText: '改中间行',
+    });
+    await service.barrier.beforeWrite({
+      sessionId: sidB,
+      runId: 'rb' as never,
+      workspaceRoot: ws,
+      toolName: 'write_file',
+      permission: 'write',
+      args: { path: 'shared.txt' },
+    });
+    write(ws, 'shared.txt', '1\nB\n3\n');
+    write(ws, 'build.txt', 'v1');
+    await service.finalizeTurn({ sessionId: sidB, runId: 'rb' as never, workspaceRoot: ws });
+
+    // A 结束：它的 post 树会把 B 的改动一并纳入（这就是污染来源）
+    await service.finalizeTurn({ sessionId: sidA, runId: 'ra' as never, workspaceRoot: ws });
+
+    await service.rollback({ sessionId: sidA, checkpointId: cpA, confirm: true });
+
+    // 核心：B 的并发改动必须保留。修复前这里会被静默覆盖回 '1\n2\n3\n'。
+    expect(read(ws, 'shared.txt')).toBe('1\nB\n3\n');
+  });
+
+  it('单会话（独占工作区）：跑完构建再回退 → 构建产物照常回滚（防止误伤）', async () => {
+    const ws = temp('sh-turn-ws-');
+    const dataDir = temp('sh-turn-data-');
+    write(ws, 'src.txt', 'code');
+    write(ws, 'dist.txt', 'v0');
+    const events = fakeEvents();
+    const { service } = makeService({ dataDir, events });
+    const sid = asSessionId('s_solo');
+
+    const seqBefore = events.append(sid, { type: 'session.created', at: ts() });
+    const seqUser = appendUser(events, sid, '跑构建');
+    const cpId = service.beginTurn({
+      sessionId: sid,
+      workspaceRoot: ws,
+      promptAnchorSeq: seqUser,
+      truncateToSeq: seqBefore,
+      inputText: '跑构建',
+    });
+    await service.barrier.beforeWrite({
+      sessionId: sid,
+      runId: 'r1' as never,
+      workspaceRoot: ws,
+      toolName: 'run_command',
+      permission: 'execute',
+      args: { command: 'pnpm build' },
+    });
+    write(ws, 'dist.txt', 'v1');
+    await service.finalizeTurn({ sessionId: sid, runId: 'r1' as never, workspaceRoot: ws });
+
+    await service.rollback({ sessionId: sid, checkpointId: cpId, confirm: true });
+
+    // 独占工作区不做归属裁剪 → 回退能力与修改前完全一致
+    expect(read(ws, 'dist.txt')).toBe('v0');
   });
 });
 

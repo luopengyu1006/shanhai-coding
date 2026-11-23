@@ -13,6 +13,7 @@
 // 失败语义（§0.4）：所有错误都带稳定 code，IPC 层映射成用户可读文案。
 
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
 import path from 'node:path';
 import type {
   CheckpointAskQuestionView,
@@ -27,12 +28,13 @@ import type {
   RunId,
   SessionId,
   ToolCallId,
+  ToolEffect,
   TurnCheckpointKind,
   TurnCheckpointStatus,
   TurnCheckpointView,
 } from '@shanhai/contracts';
 import { deriveProjectKeyId, normalizeWorkspaceRoot } from '@shanhai/contracts/utils/project-key';
-import { TurnSnapshotStore } from '@shanhai/guard';
+import { isStrictlyReadonlyShellCall, TurnSnapshotStore } from '@shanhai/guard';
 import type {
   EventStore,
   SessionRepository,
@@ -83,6 +85,8 @@ export interface BeforeWriteInput {
   toolName: string;
   permission: PermissionTier;
   args: unknown;
+  /** 工具自述的副作用；用于识别「不碰文件系统」（in_process）与「只写工作区外」 */
+  effects?: readonly ToolEffect[];
 }
 
 export interface FinalizeTurnInput {
@@ -140,6 +144,10 @@ interface ActiveTurn {
   fileCount: number;
   writtenPaths: Set<string>;
   opaqueWrite: boolean;
+  /** 本轮是否发生过「真正会改动文件」的调用（严格只读的命令不算） */
+  sawFileWrite: boolean;
+  /** 轮次起始时刻（ISO）：用于与其它会话的轮次做时间窗重叠判定 */
+  createdAt: string;
   failed: boolean;
   error: string | null;
 }
@@ -157,6 +165,59 @@ interface JournalRecord {
 
 const PREVIEW_LEN = 160;
 const WRITE_PERMISSIONS: ReadonlySet<PermissionTier> = new Set(['write', 'destructive', 'execute']);
+
+/**
+ * 快照自带的归属元信息（写在影子仓库的 commit message 里，不改 DB schema）。
+ *
+ * 格式：`shanhai-meta: v1 turn=<turnId> owned=<逗号分隔的工作区相对路径>`
+ *
+ * 用途：多会话并发时，回退需要知道「某个文件到底归谁改的」。
+ *   * owned = 本轮明确写过的路径（write_file / apply_patch 等能解析出路径的工具）；
+ *   * 解析不出路径的（shell）改动无法归属 → 不进 owned。
+ * 读回时用 turn id 校验，避免「树未变化 → 复用了父 commit」导致读到别的轮次的元信息。
+ */
+const SNAPSHOT_META_PREFIX = 'shanhai-meta:';
+
+function encodeSnapshotMeta(
+  turnId: string,
+  ownedPaths: readonly string[],
+  shared: boolean,
+  opaque: boolean,
+): string {
+  const owned = [...new Set(ownedPaths)].sort().join(',');
+  return `${SNAPSHOT_META_PREFIX} v1 turn=${turnId} shared=${shared ? '1' : '0'} opaque=${opaque ? '1' : '0'} owned=${owned}`;
+}
+
+interface SnapshotMeta {
+  shared: boolean;
+  opaque: boolean;
+  owned: string[];
+}
+
+/**
+ * 解析快照元信息。
+ *   * turn id 不匹配 → null（不复用别的轮次的归属信息）；
+ *   * 没有元信息（旧快照）→ null → 调用方按「独占工作区」处理，保持历史行为。
+ */
+function decodeSnapshotMeta(message: string, turnId: string): SnapshotMeta | null {
+  for (const line of message.split('\n')) {
+    const t = line.trim();
+    if (!t.startsWith(SNAPSHOT_META_PREFIX)) continue;
+    const parts = t.slice(SNAPSHOT_META_PREFIX.length).trim().split(/\s+/);
+    const turnPart = parts.find((p) => p.startsWith('turn='));
+    if (!turnPart || turnPart.slice('turn='.length) !== turnId) return null;
+    const sharedPart = parts.find((p) => p.startsWith('shared='));
+    const opaquePart = parts.find((p) => p.startsWith('opaque='));
+    const ownedPart = parts.find((p) => p.startsWith('owned='));
+    const owned = ownedPart ? ownedPart.slice('owned='.length) : '';
+    return {
+      shared: sharedPart?.slice('shared='.length) === '1',
+      opaque: opaquePart?.slice('opaque='.length) === '1',
+      owned: owned === '' ? [] : owned.split(',').filter((s) => s.length > 0),
+    };
+  }
+  return null;
+}
 
 class Mutex {
   private tail: Promise<void> = Promise.resolve();
@@ -226,6 +287,7 @@ export class TurnCheckpointService {
       this.active.delete(input.sessionId);
     }
     const id = this.idFactory();
+    const createdAt = this.isoNow();
     try {
       this.repo.create({
         id,
@@ -237,7 +299,7 @@ export class TurnCheckpointService {
         truncateToSeq: input.truncateToSeq,
         promptMessageId: null,
         inputPreview: makePreview(input.inputText),
-        createdAt: this.isoNow(),
+        createdAt,
       });
     } catch (e) {
       // 登记失败不阻塞发送（提示词回退不可用），但必须留痕
@@ -259,6 +321,8 @@ export class TurnCheckpointService {
       fileCount: 0,
       writtenPaths: new Set(),
       opaqueWrite: false,
+      sawFileWrite: false,
+      createdAt,
       failed: false,
       error: null,
     });
@@ -455,14 +519,37 @@ export class TurnCheckpointService {
             active.preCommit,
             active.sessionId,
           );
-          // 空集合退回全量：增量 add 空路径不会更新 index，写出的树会缺文件
-          paths = changed.length > 0 ? changed : undefined;
+          if (changed.length === 0) {
+            // 本轮没有任何可跟踪文件变动 → post 树 ≡ pre 树。
+            //   过去这里退回全量 `git add -A` 扫穿工作区（只读命令也扫盘，
+            //   是「程序卡死」的主要来源之一）。既然没有变化，直接复用 pre。
+            this.repo.updateFinalize(active.id, {
+              postCommit: active.preCommit,
+              postTree: active.preTree,
+              status: 'ready',
+              finalizedAt: this.isoNow(),
+              error: null,
+            });
+            this.repo.setFileCount(active.id, 0);
+            return;
+          }
+          paths = changed;
         }
       } else if (active.writtenPaths.size > 0) {
         paths = [...active.writtenPaths];
       }
+      // L4：把归属信息写进 commit message（不改 DB schema）。
+      //   owned = 本轮明确写过的路径；解析不出路径的（shell）改动不在其中。
+      //   shared = 本轮是否与其它会话在同一工作区并发（并发时归属不可靠 → 回退更保守）。
+      const shared = this.detectSharedWorkspace(active);
+      const meta = encodeSnapshotMeta(
+        active.id,
+        [...active.writtenPaths],
+        shared,
+        active.opaqueWrite,
+      );
       const post = await this.git.capture(active.workspaceRoot, {
-        message: `turn post ${active.id}`,
+        message: `turn post ${active.id}\n${meta}`,
         ...(paths ? { paths } : {}),
         parent: active.preCommit,
         sessionId: active.sessionId,
@@ -514,6 +601,20 @@ export class TurnCheckpointService {
     input: BeforeWriteInput,
   ): Promise<{ ok: true } | { ok: false; message: string }> {
     if (!WRITE_PERMISSIONS.has(input.permission)) return { ok: true };
+    // 工具自述「完全不碰文件系统」（effects 全是 in_process，如 memory_*）：
+    //   工作区一个字节都不会变 → 无文件可回退，不应触发任何快照。
+    //   （ToolPipeline 已先拦一道；这里是第二道，防止其他调用方绕过它。）
+    if (isInProcessOnly(input.effects)) return { ok: true };
+    // 写目标全在工作区外（home / 外部路径）：
+    //   影子仓库的 `git add -A -- .` 只覆盖 worktree 内的文件，
+    //   越界文件既不会被快照、也不会被回退 → 为它做一次全仓扫描毫无价值。
+    //   这里跳过文件快照（保留提示词回退）。
+    if (writesOnlyOutsideWorkspace(input)) {
+      this.logger(
+        `[turn-checkpoint] ${input.toolName}: 写目标全在工作区外，跳过文件快照（仅提示词回退）`,
+      );
+      return { ok: true };
+    }
     // git 缺失不再 fail-closed：降级为「仅提示词回退」，写操作照常放行。
     //   桌面端在用户发消息时已由 IPC 调 beginTurn 建好回退点行，
     //   plan() 在 pre_commit 为空时只提供提示词回退（见 plan()）。
@@ -550,7 +651,13 @@ export class TurnCheckpointService {
         message: `回退点创建失败：${active.error ?? '未知错误'}（为安全起见已阻止本次写入）`,
       };
     }
-    this.recordWrite(active, input);
+    const isRealWrite = this.recordWrite(active, input);
+    // L1：本轮只发生「严格只读」的调用 → 没改任何文件 → 不需要文件快照。
+    //   只读轮次真正做到「零磁盘成本」（过去也会触发一次全量 pre 捕获）。
+    //   若本轮后续出现真正的写操作，那时才捕获 pre（仍在该次写入之前）。
+    if (!isRealWrite) {
+      return { ok: true };
+    }
     if (!active.capturePromise) {
       active.capturePromise = this.capturePre(active).catch((e: unknown) => {
         // capturePre 内部已写 row；这里仅防止 unhandled rejection
@@ -567,7 +674,28 @@ export class TurnCheckpointService {
     return { ok: true };
   }
 
-  private recordWrite(active: ActiveTurn, input: BeforeWriteInput): void {
+  private recordWrite(active: ActiveTurn, input: BeforeWriteInput): boolean {
+    // L1：严格只读的 shell 调用（ls / git status / cat …）确定不会改动任何文件。
+    //   这类调用过去会被当成「不透明写入」→ 白白触发一次全工作区 diff（扫盘），
+    //   而且会让归属判定退化成「说不清谁改的」。
+    //   必须在提取写路径之前判定：只读命令的 args 里可能有 target 等字段，
+    //   但它并不会真的写这些文件。
+    if (input.permission === 'execute' || input.permission === 'destructive') {
+      const args = (
+        input.args && typeof input.args === 'object'
+          ? (input.args as Record<string, unknown>)
+          : undefined
+      ) as Record<string, unknown> | undefined;
+      if (
+        isStrictlyReadonlyShellCall(input.toolName, input.permission, args, active.workspaceRoot)
+      ) {
+        // 只读命令：本轮没有任何文件改动 → 不进入不透明分支。
+        //   注意：不能把 sawFileWrite 置回 false —— 本轮若先有写操作、
+        //   后有只读命令，整体仍算「写过文件」。
+        return false;
+      }
+    }
+    active.sawFileWrite = true;
     const paths = extractWritePaths(input.args);
     let recognized = 0;
     for (const raw of paths) {
@@ -582,6 +710,7 @@ export class TurnCheckpointService {
     if (input.permission !== 'write' || recognized === 0) {
       active.opaqueWrite = true;
     }
+    return true;
   }
 
   private async capturePre(active: ActiveTurn): Promise<void> {
@@ -914,11 +1043,104 @@ export class TurnCheckpointService {
    *   * 提问点锚点自身要跳过：它的 post 恒等于 pre（不是「之后的完整轮」），
    *     若被当成 base，三方合并会把所有改动都判定为 unchanged。
    */
-  private baseCommitOf(cp: TurnCheckpoint): string | null {
+  /**
+   * 读取某一轮的归属元信息（写在 post commit 的 message 里）。
+   *   * 读不到 / turn id 不匹配 → null（无法判定，按历史行为处理）。
+   */
+  private async readTurnMeta(turn: TurnCheckpoint, ws: string): Promise<SnapshotMeta | null> {
+    if (!turn.post_commit) return null;
+    try {
+      const message = await this.git.readCommitMessage(ws, turn.post_commit);
+      if (!message) return null;
+      return decodeSnapshotMeta(message, turn.id);
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * 某一轮「明确归属自己的路径」；null = 无法判定（调用方按历史行为处理）。
+   *
+   * 判定规则：
+   *   * 无元信息（旧快照）→ null；
+   *   * 独占工作区（shared=false）→ null（保持原有「diff 归属」行为，
+   *     单会话下 build 产物的回退能力不受影响）；
+   *   * 共享 + opaque（shell 写入）→ []（无法区分自己的产物与别人的改动
+   *     → 一律不归属，宁可不回退也不覆盖别人）；
+   *   * 共享 + 路径明确 → 明确写过的那些路径。
+   */
+  private async ownedPathsOfTurn(
+    turn: TurnCheckpoint,
+    ws: string,
+    shared: boolean,
+  ): Promise<string[] | null> {
+    // 非共享 → 不读 meta（保持原 diff 归属行为，零额外开销）
+    if (!shared) return null;
+    const meta = await this.readTurnMeta(turn, ws);
+    if (meta === null) return null;
+    if (!meta.shared) return null;
+    if (meta.opaque) return [];
+    return meta.owned;
+  }
+
+  /**
+   * 该轮是否「不可信」——它的 post 树可能混入别的会话的改动。
+   *   * 共享工作区 + opaque（shell 写入）→ 不可信。
+   * 不可信的轮次不能用作合并基线（否则 base 会带着别人的内容，
+   * mergeThreeWay 命中 base==ours → 静默覆盖别人的改动）。
+   */
+  private async isUntrustedTurn(
+    turn: TurnCheckpoint,
+    ws: string,
+    shared: boolean,
+  ): Promise<boolean> {
+    // 非共享 → 不可能混入他人改动，不读 meta
+    if (!shared) return false;
+    const meta = await this.readTurnMeta(turn, ws);
+    if (meta === null) return false;
+    return meta.shared && meta.opaque;
+  }
+
+  /** 该回退点所在的工作区是否曾与其它会话并发（共享） */
+  private async isSharedWorkspace(cp: TurnCheckpoint): Promise<boolean> {
+    const meta = await this.readTurnMeta(cp, cp.workspace_root);
+    if (meta !== null) return meta.shared;
+    // 没有元信息 → 查数据库：时间窗内是否有其它会话在同一项目开工
+    try {
+      const projectKey =
+        (cp as unknown as { project_key?: string }).project_key ??
+        deriveProjectKeyId(cp.workspace_root);
+      const others = this.repo.listOverlappingOtherTurns(
+        projectKey,
+        cp.session_id,
+        cp.created_at,
+        this.isoNow(),
+      );
+      return others.length > 0;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * 三方合并基线：目标点及之后「最近一次完整轮」的 post 快照。
+   *   * 不能用 latestWithFiles(session) 兜底到目标点之前：目标轮快照不完整
+   *     （有 pre 无 post）时，上一轮的 post 往往正好等于目标轮的 pre，
+   *     合并会判定「无需变更」→ 回退静默不还原任何文件。
+   *   * 目标点之后没有任何完整轮 → 返回 null，调用方退化为直接还原。
+   *   * 提问点锚点自身要跳过：它的 post 恒等于 pre（不是「之后的完整轮」），
+   *     若被当成 base，三方合并会把所有改动都判定为 unchanged。
+   *   * 「不可信」的轮次（共享工作区 + shell 写入）要跳过：
+   *     它们的 post 树可能混入别的会话的改动，用作基线会覆盖别人的修改。
+   */
+  private async baseCommitOf(cp: TurnCheckpoint, shared: boolean): Promise<string | null> {
     let base: string | null = null;
     for (const turn of this.repo.listTurnsAtOrAfter(cp.session_id, cp.created_at)) {
       if (turn.id === cp.id && turn.kind === 'ask') continue;
-      if (turn.post_commit !== null && turn.post_tree !== null) base = turn.post_commit;
+      if (turn.post_commit !== null && turn.post_tree !== null) {
+        if (await this.isUntrustedTurn(turn, cp.workspace_root, shared)) continue;
+        base = turn.post_commit;
+      }
     }
     return base;
   }
@@ -929,7 +1151,13 @@ export class TurnCheckpointService {
     degraded: boolean;
   }> {
     const ws = cp.workspace_root;
-    const current = await this.git.writeWorkingTree(ws, 'verify');
+    // 方案 A（性能）：先一次性算出「本回退点是否曾与他人共享工作区」。
+    //   非共享（绝大多数单会话场景）→ 完全跳过逐轮读 meta，保持原有零额外开销；
+    //   只有共享时才逐轮读（每轮 1 次 git log）。
+    const sharedWs = await this.isSharedWorkspace(cp);
+    // 预检用的 verify 索引：先复制一份热的 pre 索引（复用 stat 缓存），
+    //   否则每次点「回退预览」都要对全仓重新 hash（本仓实测 697ms → 79ms）。
+    const current = await this.git.writeWorkingTree(ws, 'verify', { copyFromIndexKey: 'pre' });
     const turns = this.repo.listTurnsAtOrAfter(cp.session_id, cp.created_at);
     let degraded = false;
     const attributed = new Set<string>();
@@ -942,15 +1170,33 @@ export class TurnCheckpointService {
         continue;
       }
       if (turn.pre_tree === turn.post_tree) continue;
+      // L0/L3：共享工作区时，只承认「本轮明确写过的路径」。
+      //
+      // 为什么必须裁剪：opaque 轮（shell 写入）的 post 树是用「工作区当前状态」
+      // 建的，若另一个会话在本轮期间改了文件，那份改动也会进 post 树 →
+      //   * 归属集合被污染（把别人的改动当成自己的）；
+      //   * 更致命的是合并基线（base = 本会话最近完整轮的 post）也带着别人的内容
+      //     → mergeThreeWay 命中 base==ours → 直接返回 theirs → 静默覆盖别人的改动。
+      // 裁剪后，别人的改动既不进归属集合、也不进基线 → 不会被覆盖。
+      const owned = await this.ownedPathsOfTurn(turn, ws, sharedWs);
+      if (owned !== null) {
+        for (const p of owned) attributed.add(p);
+        continue;
+      }
       const diff = await this.git.diffTrees(turn.pre_tree, turn.post_tree, ws);
       for (const d of diff) attributed.add(d.path);
     }
     // 只有「归属信息不完整」时才退化为全量差异；否则「本轮没有改动」就是空集合。
     if (degraded) {
-      const fallback = await this.git.diffTrees(cp.pre_tree as string, current.tree, ws);
-      for (const d of fallback) attributed.add(d.path);
+      // L0：共享工作区下不能用全量差异兜底 —— 那会把别的会话的改动
+      //   一并算成「本会话的」，回退时就会覆盖对方的修改。
+      //   此时只保留 degraded 提示（用户知道归属不完整），不扩大回退范围。
+      if (!sharedWs) {
+        const fallback = await this.git.diffTrees(cp.pre_tree as string, current.tree, ws);
+        for (const d of fallback) attributed.add(d.path);
+      }
     }
-    const baseCommit = this.baseCommitOf(cp);
+    const baseCommit = await this.baseCommitOf(cp, sharedWs);
     const files: CheckpointPlanFile[] = [];
     const conflicts: string[] = [];
     for (const relPath of attributed) {
@@ -998,7 +1244,8 @@ export class TurnCheckpointService {
     counters: { restored: number; deleted: number; merged: number; conflicts: string[] },
   ): Promise<void> {
     const ws = cp.workspace_root;
-    const baseCommit = this.baseCommitOf(cp);
+    const sharedWs = await this.isSharedWorkspace(cp);
+    const baseCommit = await this.baseCommitOf(cp, sharedWs);
     const restorePaths: string[] = [];
     for (const f of files) {
       if (f.action === 'restore') restorePaths.push(f.path);
@@ -1151,6 +1398,42 @@ export class TurnCheckpointService {
       if (normalizeWorkspaceRoot(turn.workspaceRoot) === key) return true;
     }
     return false;
+  }
+
+  /**
+   * L3：本轮是否与其它会话「共享」了同一个工作区。
+   *
+   * 共享 = 同一时间窗内，另一个会话也在这个项目上开工。
+   *   * 同进程内：看 this.active（另一个会话的活动轮次）；
+   *   * 跨进程 / 已结束的会话：查数据库里时间窗重叠的其它会话轮次。
+   *
+   * 为什么重要：
+   *   工作区共享时，shell 产生的改动无法区分归属（既可能是本会话的构建产物，
+   *   也可能是对方的编辑）。此时若还按「全部归属本会话」去回退，
+   *   就会静默覆盖对方的改动。
+   *   判定为 shared 后，回退会只处理「本会话明确写过的路径」，
+   *   其余路径一律不动。
+   */
+  private detectSharedWorkspace(active: ActiveTurn): boolean {
+    const key = normalizeWorkspaceRoot(active.workspaceRoot);
+    // 同进程内：另一个会话正在同一工作区活动
+    for (const t of this.active.values()) {
+      if (t.sessionId === active.sessionId) continue;
+      if (normalizeWorkspaceRoot(t.workspaceRoot) === key) return true;
+    }
+    // 跨会话：数据库里时间窗重叠的其它会话轮次
+    try {
+      const others = this.repo.listOverlappingOtherTurns(
+        deriveProjectKeyId(active.workspaceRoot),
+        active.sessionId,
+        active.createdAt,
+        this.isoNow(),
+      );
+      return others.length > 0;
+    } catch {
+      // 查不到就按「不共享」处理（保持旧的独占行为，不阻断写入）
+      return false;
+    }
   }
 
   private withWorkspaceLock<T>(workspaceRoot: string, fn: () => Promise<T>): Promise<T> {
@@ -1329,6 +1612,80 @@ function toRelPath(workspaceRoot: string, p: string): string | null {
   const rel = path.relative(root, abs);
   if (rel.length === 0 || rel.startsWith('..') || path.isAbsolute(rel)) return null;
   return rel.replace(/\\/g, '/');
+}
+
+/** effects 全是 in_process → 工具不碰文件系统（内存 / DB / 进程内服务）。 */
+function isInProcessOnly(effects: readonly ToolEffect[] | undefined): boolean {
+  return (
+    effects !== undefined && effects.length > 0 && effects.every((e) => e.kind === 'in_process')
+  );
+}
+
+/**
+ * 写目标是否「全部在工作区外」。
+ *
+ * 判定依据（两者取并集）：
+ *   * effects 里声明的写路径（scope 明确为 home / external，或 $home / 绝对外部路径）；
+ *   * args 里解析出的 path / paths 等写目标。
+ *
+ * 只有在「能确定至少一个写目标」且「它们全在工作区外」时才返回 true：
+ *   * 解析不出任何路径（如 run_command 的命令文本）→ 返回 false（照常快照），
+ *     不能因为「不知道」就跳过回退能力；
+ *   * 混合内外（部分在工作区内）→ 返回 false。
+ */
+function writesOnlyOutsideWorkspace(input: BeforeWriteInput): boolean {
+  const root = path.resolve(input.workspaceRoot);
+  const args = (
+    input.args && typeof input.args === 'object'
+      ? (input.args as Record<string, unknown>)
+      : undefined
+  ) as Record<string, unknown> | undefined;
+  const candidates: string[] = [];
+
+  for (const effect of input.effects ?? []) {
+    if (effect.kind === 'in_process') continue;
+    if (effect.kind === 'read') continue;
+    // effects.when 条件不满足 → 该条声明本次不生效（如 create_skill 的
+    //   project / user 两分支），不能拿未生效的声明做判定。
+    if (!effectApplies(effect, args)) continue;
+    candidates.push(effect.path);
+  }
+
+  candidates.push(...extractWritePaths(input.args));
+
+  const resolved: string[] = [];
+  for (const raw of candidates) {
+    if (raw === '$home' || raw.startsWith('$home/') || raw.startsWith('$home\\')) {
+      resolved.push(path.resolve(homedir(), raw.slice('$home'.length).replace(/^[\\/]+/, '')));
+      continue;
+    }
+    if (raw === '$workspace' || raw.startsWith('$workspace/') || raw.startsWith('$workspace\\')) {
+      resolved.push(path.resolve(root, raw.slice('$workspace'.length).replace(/^[\\/]+/, '')));
+      continue;
+    }
+    if (!path.isAbsolute(raw)) {
+      // 相对路径 → 按工作区根解析（落在工作区内）
+      resolved.push(path.resolve(root, raw));
+      continue;
+    }
+    resolved.push(path.resolve(raw));
+  }
+
+  // 一个写目标都确定不了（如 run_command 的命令文本）→ 不能因为「不知道」
+  //   就放弃回退能力，仍然照常快照。
+  if (resolved.length === 0) return false;
+  // 只要有一个写目标在工作区内，就不能跳过快照。
+  return resolved.every((abs) => toRelPath(root, abs) === null);
+}
+
+/** effects.when 条件判定（与 guard/execution-plan 语义一致）：缺省恒真；多条件为「或」；equals:null 表示参数缺省 */
+function effectApplies(effect: ToolEffect, args: Record<string, unknown> | undefined): boolean {
+  if (effect.when === undefined || effect.when.length === 0) return true;
+  return effect.when.some((cond) => {
+    const actual = args?.[cond.key];
+    if (cond.equals === null) return actual === undefined || actual === null;
+    return actual === cond.equals;
+  });
 }
 
 function bufEqual(a: Buffer | null, b: Buffer | null): boolean {

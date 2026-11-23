@@ -69,6 +69,14 @@ export interface TurnSnapshotStoreOptions {
   excludes?: readonly string[];
   /** 单文件参与三方合并的上限（字节）；超过则视为冲突，避免大文件卡住 */
   maxMergeBytes?: number;
+  /** 单条 git 子进程的超时（毫秒）；超时即 kill，避免整个程序被 git 卡死 */
+  gitTimeoutMs?: number;
+  /** 触发对象回收的松散对象数量阈值（超过才做） */
+  gcLooseObjectThreshold?: number;
+  /** 触发对象回收的松散对象体积阈值（字节，超过才做） */
+  gcLooseSizeThresholdBytes?: number;
+  /** 对象回收的宽限期（分钟）：保护「正在捕获中、尚未建立 ref」的对象 */
+  gcGraceMinutes?: number;
   logger?: (line: string) => void;
 }
 
@@ -111,6 +119,37 @@ const STALE_LOCK_MS = 10 * 60 * 1000;
 const DEFAULT_MAX_MERGE_BYTES = 2 * 1024 * 1024;
 
 /**
+ * 单条 git 子进程的超时上限（毫秒）。
+ *   没有超时的话，git 一旦卡住（巨量文件 / 网络盘 / 残留 index.lock），
+ *   Promise 永不 resolve → 整个程序表现为「直接卡死」，且所有排队中的
+ *   快照请求都被同一把 mutex 堵住。
+ */
+const DEFAULT_GIT_TIMEOUT_MS = 120_000;
+
+/**
+ * 对象回收的默认阈值。
+ *   * count-objects -v 实测只要 32ms → 可以每次启动都跑（便宜）。
+ *   * 只有松散对象真的堆积到阈值以上才做回收（真正吃 IO 的那一步）。
+ */
+const DEFAULT_GC_LOOSE_OBJECT_THRESHOLD = 500;
+const DEFAULT_GC_LOOSE_SIZE_THRESHOLD_BYTES = 100 * 1024 * 1024;
+
+/**
+ * 对象回收的默认宽限期（分钟）。
+ *
+ * 为什么需要宽限期（这是 gc → prune 的核心收益）：
+ *   一次 capture 的中途状态是「blob 已写进对象库，但还没 write-tree / update-ref」，
+ *   这些对象只被 index 引用、没有任何 ref 指向 → 对 gc 而言是「不可达」。
+ *   `git gc --prune=now` 会把它们直接删掉（实测确认），于是并发的另一轮捕获
+ *   会在 write-tree 时找不到 blob → 该轮 checkpoint 失败（fail-closed 阻断写入）。
+ *
+ *   改用 `git prune --expire=<N>.minutes.ago` 后：
+ *   刚刚写入（仍在宽限期内）的对象一律保留 → 并发捕获安全；
+ *   只有「早已不可达」的对象（被删除的回退点残留）才会被回收。
+ */
+const DEFAULT_GC_GRACE_MINUTES = 10;
+
+/**
  * `git add -A --ignore-errors` 的「静默失败」特征：
  *   - unable to index file <path>
  *   - failed to insert into database
@@ -144,6 +183,10 @@ export class TurnSnapshotStore {
   private readonly gitBinary: string;
   private readonly excludes: readonly string[];
   private readonly maxMergeBytes: number;
+  private readonly gitTimeoutMs: number;
+  private readonly gcLooseObjectThreshold: number;
+  private readonly gcLooseSizeThresholdBytes: number;
+  private readonly gcGraceMinutes: number;
   private readonly logger: (line: string) => void;
   private readonly locks = new Map<string, Mutex>();
   private readonly readyRepos = new Set<string>();
@@ -156,6 +199,11 @@ export class TurnSnapshotStore {
     this.gitBinary = opts.gitBinary ?? resolveGitBinary();
     this.excludes = [...DEFAULT_EXCLUDES, ...(opts.excludes ?? [])];
     this.maxMergeBytes = opts.maxMergeBytes ?? DEFAULT_MAX_MERGE_BYTES;
+    this.gitTimeoutMs = opts.gitTimeoutMs ?? DEFAULT_GIT_TIMEOUT_MS;
+    this.gcLooseObjectThreshold = opts.gcLooseObjectThreshold ?? DEFAULT_GC_LOOSE_OBJECT_THRESHOLD;
+    this.gcLooseSizeThresholdBytes =
+      opts.gcLooseSizeThresholdBytes ?? DEFAULT_GC_LOOSE_SIZE_THRESHOLD_BYTES;
+    this.gcGraceMinutes = opts.gcGraceMinutes ?? DEFAULT_GC_GRACE_MINUTES;
     this.logger = opts.logger ?? (() => undefined);
   }
 
@@ -230,14 +278,41 @@ export class TurnSnapshotStore {
     });
   }
 
+  /**
+   * 读取某个 commit 的完整 message（用于读回快照自带的元信息标记）。
+   *   快照的 message 里携带「共享工作区 / 明确写过的路径」等标记，
+   *   回退时据此判断「这个文件的改动到底归谁」——不改 DB schema。
+   */
+  async readCommitMessage(workspaceRoot: string, commit: string): Promise<string> {
+    const repo = this.repoPath(workspaceRoot);
+    return this.withLock(repo, async () => {
+      const r = await this.runGit(['log', '-1', '--format=%B', commit], { gitDir: repo });
+      if (r.code !== 0) return '';
+      return r.stdout.toString('utf8');
+    });
+  }
+
   /** 只写 tree、不建 commit（用于计算「当前工作区」的树，供预检/校验） */
   async writeWorkingTree(
     workspaceRoot: string,
     indexKey: string,
+    opts?: {
+      /**
+       * 先把该索引复制给 indexKey（复用 stat 缓存）。
+       *
+       * 为什么重要（实测）：预检（plan）每次都算「当前工作区树」，
+       *   若用独立冷索引 → 本仓 697ms；先复制一份热的 pre 索引 → 79ms（快 8.8 倍）。
+       *   复制的收益来自 git 的 stat 缓存：未改动的文件无需重新 hash。
+       */
+      copyFromIndexKey?: string;
+    },
   ): Promise<{ tree: string; fileCount: number }> {
     const repo = this.repoPath(workspaceRoot);
     return this.withLock(repo, async () => {
       await this.ensureRepo(repo);
+      if (opts?.copyFromIndexKey) {
+        this.copyIndex(repo, opts.copyFromIndexKey, indexKey);
+      }
       await this.add(workspaceRoot, repo, null, indexKey);
       const tree = await this.writeTree(repo, indexKey);
       const fileCount = await this.countTree(repo, tree);
@@ -551,19 +626,68 @@ export class TurnSnapshotStore {
   }
 
   /**
-   * 清理影子仓库：pack 掉松散对象并删除不可达对象。
-   *   `gc.auto=0` 只关闭自动 gc（避免与捕获抢锁），显式 gc 仍然需要，
-   *   否则被删除的会话 ref 对应对象会永久占盘。
+   * 清理影子仓库：删除不可达的松散对象。
+   *
+   * 为什么不用 `git gc --prune=now`（旧行为）：
+   *   * gc 会 repack 全部可达对象 → 实测 1291 个松散对象耗时 1019ms、
+   *     并重写 4.4MB 磁盘 → 这就是「创建 checkpoint 时电脑卡几十秒」的元凶；
+   *   * prune 只删「不可达」的松散对象 → 实测 96ms，且不做大块写入。
+   *   影子仓库的体积增长来源就是「被删除的回退点留下的不可达对象」，
+   *   prune 正好回收它们；对象是否打包成 pack 只影响磁盘布局，不影响正确性。
+   *
+   * 阈值触发（§C）：
+   *   count-objects -v 实测仅 32ms，可以每次维护都跑；
+   *   只有松散对象真的堆积到阈值以上才做回收（那一步才吃 IO）。
+   *
+   * 宽限期（并发安全）：
+   *   一次 capture 的中途态是「blob 已进对象库、但还没有 ref 指向」，
+   *   对 prune 而言是不可达的 → `--expire=now` 会把它们删掉，
+   *   于是并发捕获的另一轮会在 write-tree 时找不到 blob 而失败。
+   *   `--expire=<N>.minutes.ago` 保留仍在宽限期内的对象 → 并发安全。
    */
   async gcProject(projectKey: string): Promise<void> {
     const repo = join(this.storageDir, sanitizeKey(projectKey), 'repo.git');
     if (!existsSync(repo)) return;
     await this.withLock(repo, async () => {
-      const r = await this.runGit(['gc', '--prune=now', '--quiet'], { gitDir: repo });
-      if (r.code !== 0) {
-        this.logger(`[turn-snapshot] gc failed for ${projectKey}: ${r.stderr.trim()}`);
+      const stats = await this.looseObjectStats(repo);
+      if (!stats) return;
+      const overCount = stats.count > this.gcLooseObjectThreshold;
+      const overSize = stats.sizeBytes > this.gcLooseSizeThresholdBytes;
+      if (!overCount && !overSize) {
+        this.logger(
+          `[turn-snapshot] gc skipped for ${projectKey}: loose=${stats.count} (${stats.sizeBytes}B) below threshold`,
+        );
+        return;
       }
+      const expire = `${this.gcGraceMinutes}.minutes.ago`;
+      const r = await this.runGit(['prune', `--expire=${expire}`], { gitDir: repo });
+      if (r.code !== 0) {
+        this.logger(`[turn-snapshot] prune failed for ${projectKey}: ${r.stderr.trim()}`);
+        return;
+      }
+      this.logger(
+        `[turn-snapshot] pruned unreachable objects for ${projectKey} (loose=${stats.count}, expire=${expire})`,
+      );
     });
+  }
+
+  /** 松散对象数量与体积（count-objects -v；实测 32ms） */
+  private async looseObjectStats(
+    repo: string,
+  ): Promise<{ count: number; sizeBytes: number } | null> {
+    const r = await this.runGit(['count-objects', '-v'], { gitDir: repo });
+    if (r.code !== 0) {
+      this.logger(`[turn-snapshot] count-objects failed: ${r.stderr.trim()}`);
+      return null;
+    }
+    let count = 0;
+    let sizeKiB = 0;
+    for (const line of r.stdout.toString('utf8').split('\n')) {
+      const t = line.trim();
+      if (t.startsWith('count:')) count = parseInt(t.slice('count:'.length).trim(), 10) || 0;
+      else if (t.startsWith('size:')) sizeKiB = parseInt(t.slice('size:'.length).trim(), 10) || 0;
+    }
+    return { count, sizeBytes: sizeKiB * 1024 };
   }
 
   /**
@@ -907,12 +1031,42 @@ export class TurnSnapshotStore {
       });
       const out: Buffer[] = [];
       let err = '';
+      let settled = false;
+      // 超时兜底：git 卡死时必须主动 kill，否则 Promise 永不 resolve，
+      //   整个 checkpoint 链路（同一把 workspace mutex）会被永久堵死。
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        this.logger(
+          `[turn-snapshot] git ${args[0] ?? '?'} timed out after ${this.gitTimeoutMs}ms, killing`,
+        );
+        try {
+          child.kill('SIGKILL');
+        } catch {
+          /* ignore */
+        }
+        resolvePromise({
+          code: 124,
+          stdout: Buffer.concat(out),
+          stderr: `${err}\ngit timed out after ${this.gitTimeoutMs}ms: ${args.join(' ')}`.trim(),
+        });
+      }, this.gitTimeoutMs);
+      // 不让超时定时器拖住进程退出
+      if (typeof timer.unref === 'function') timer.unref();
       child.stdout.on('data', (d: Buffer) => out.push(d));
       child.stderr.on('data', (d: Buffer) => {
         err += d.toString();
       });
-      child.on('error', (e) => reject(e));
+      child.on('error', (e) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(e);
+      });
       child.on('close', (code) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
         resolvePromise({
           code: code ?? 1,
           stdout: Buffer.concat(out),

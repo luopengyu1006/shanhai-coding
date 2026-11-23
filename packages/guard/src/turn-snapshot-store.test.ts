@@ -1,7 +1,9 @@
+import { spawnSync } from 'node:child_process';
 import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   utimesSync,
@@ -9,6 +11,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { deriveProjectKeyId } from '@shanhai/contracts/utils/project-key';
 import { afterEach, describe, expect, it } from 'vitest';
 import { TurnSnapshotStore } from './turn-snapshot-store.ts';
 
@@ -30,10 +33,75 @@ function read(root: string, rel: string): string {
   return readFileSync(join(root, rel), 'utf8');
 }
 
+/** 影子仓库里的松散对象数量（count-objects -v） */
+function looseObjectCount(repo: string): number {
+  const r = spawnSync('git', ['--git-dir', repo, 'count-objects', '-v'], { encoding: 'utf8' });
+  if (r.status !== 0) return -1;
+  for (const line of r.stdout.split('\n')) {
+    const t = line.trim();
+    if (t.startsWith('count:')) return parseInt(t.slice('count:'.length).trim(), 10) || 0;
+  }
+  return -1;
+}
+
+/**
+ * 在影子仓库里写一个「不可达」的松散对象（hash-object 不建 ref）。
+ *   这正是「被删除的回退点残留」和「并发捕获中途态」两类对象的形态。
+ */
+function writeUnreachableObject(repo: string, content: string): void {
+  const r = spawnSync('git', ['--git-dir', repo, 'hash-object', '-w', '--stdin'], {
+    input: content,
+    encoding: 'utf8',
+  });
+  if (r.status !== 0) throw new Error(`hash-object failed: ${r.stderr}`);
+}
+
+/** 把影子仓库里所有松散对象的 mtime 往前推（模拟「早已不可达」的老对象） */
+function ageLooseObjects(repo: string, minutes: number): void {
+  const root = join(repo, 'objects');
+  const stack = [root];
+  const old = new Date(Date.now() - minutes * 60 * 1000);
+  while (stack.length > 0) {
+    const dir = stack.pop() as string;
+    let entries: import('node:fs').Dirent[] = [];
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const e of entries) {
+      const p = join(dir, e.name);
+      if (e.isDirectory()) stack.push(p);
+      else {
+        try {
+          utimesSync(p, old, old);
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+  }
+}
+
 afterEach(() => {
   while (cleanup.length > 0) {
     const dir = cleanup.pop();
-    if (dir) rmSync(dir, { recursive: true, force: true });
+    if (!dir) continue;
+    // Windows 上被 kill 的 git 子进程可能仍短暂占用 index-*.lock，
+    //   一次 rmSync 会 EBUSY → 重试几次，仍失败则忽略（临时目录残留不影响断言）。
+    for (let attempt = 0; attempt < 5; attempt++) {
+      try {
+        rmSync(dir, { recursive: true, force: true });
+        break;
+      } catch {
+        try {
+          rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+          break;
+        } catch {
+          /* ignore */
+        }
+      }
+    }
   }
 });
 
@@ -216,5 +284,153 @@ describe('TurnSnapshotStore（影子 git，隔离用户仓库）', () => {
     const post = await store2.capture(ws, { message: 'post', indexKey: 's', parent: pre.commit });
     expect(existsSync(lock)).toBe(false);
     expect(post.commit).not.toBe(pre.commit);
+  });
+
+  it('git 子进程卡死 → 超时 kill，不让快照永久挂起', async () => {
+    const ws = makeTemp('sh-ws-');
+    const storage = makeTemp('sh-store-');
+    write(ws, 'a.txt', 'v1');
+    // 让 `git add` 走一个会挂起的 filter 进程（模拟巨量文件 / 网络盘 / 卡死的 git）
+    write(ws, '.gitattributes', '*.txt filter=hang\n');
+    const store = new TurnSnapshotStore({ storageDir: storage, gitTimeoutMs: 2_000 });
+    const repo = store.repoPath(ws);
+    // 先建影子仓库，再把 filter 指向一个会挂起的命令（模拟巨量文件 / 网络盘 / 卡死的 git）
+    mkdirSync(repo, { recursive: true });
+    spawnSync('git', ['init', '--bare', repo], { stdio: 'ignore' });
+    spawnSync('git', ['--git-dir', repo, 'config', 'filter.hang.process', 'ping -n 30 127.0.0.1'], {
+      stdio: 'ignore',
+    });
+
+    const started = Date.now();
+    // 不设外部超时：若内部超时机制失效，这条用例会一直挂着（测试框架会超时报错）
+    await expect(store.capture(ws, { message: 'hang', indexKey: 's' })).rejects.toThrow(
+      /git add failed|timeout/i,
+    );
+    const elapsed = Date.now() - started;
+    // 必须在超时窗口内返回（留足余量给 filter 子进程回收）
+    expect(elapsed).toBeLessThan(25_000);
+  });
+
+  // ─── §A：verify 索引复用 ──────────────────────────────────────
+
+  it('writeWorkingTree 复用来源索引的 stat 缓存 → 结果与冷索引一致', async () => {
+    const ws = makeTemp('sh-ws-');
+    const storage = makeTemp('sh-store-');
+    write(ws, 'a.txt', 'v1');
+    write(ws, 'b.txt', 'keep');
+    const store = new TurnSnapshotStore({ storageDir: storage });
+
+    // 先做一次 pre 捕获（index-pre 变热）
+    const pre = await store.capture(ws, { message: 'pre', indexKey: 'pre' });
+    write(ws, 'a.txt', 'v2');
+
+    // 冷 verify（独立索引）
+    const cold = await store.writeWorkingTree(ws, 'verify-cold');
+    // 热 verify（复制自 pre）
+    const warm = await store.writeWorkingTree(ws, 'verify-warm', { copyFromIndexKey: 'pre' });
+
+    // 两者必须得到完全相同的树（复用只影响速度，不影响结果）
+    expect(warm.tree).toBe(cold.tree);
+    expect(warm.fileCount).toBe(cold.fileCount);
+    // 且与 pre 的差异正确反映本轮改动
+    const diff = await store.diffTrees(pre.tree, warm.tree, ws);
+    expect(diff.map((d) => d.path)).toEqual(['a.txt']);
+  });
+
+  // ─── §B+§C：阈值触发 + 宽限期 ────────────────────────────────
+
+  it('松散对象未超阈值 → 跳过回收（不做 IO）', async () => {
+    const ws = makeTemp('sh-ws-');
+    const storage = makeTemp('sh-store-');
+    write(ws, 'a.txt', 'v1');
+    const store = new TurnSnapshotStore({
+      storageDir: storage,
+      gcLooseObjectThreshold: 10_000,
+      gcLooseSizeThresholdBytes: 1024 * 1024 * 1024,
+    });
+    await store.capture(ws, { message: 'pre', indexKey: 's' });
+    const repo = store.repoPath(ws);
+    const before = looseObjectCount(repo);
+
+    await store.gcProject(deriveProjectKeyId(ws));
+
+    // 阈值远未达到 → 不做回收，对象数不变
+    expect(looseObjectCount(repo)).toBe(before);
+  });
+
+  it('松散对象超阈值但仍在宽限期内 → 不删（保护并发捕获中的对象）', async () => {
+    const ws = makeTemp('sh-ws-');
+    const storage = makeTemp('sh-store-');
+    write(ws, 'a.txt', 'v1');
+    const store = new TurnSnapshotStore({
+      storageDir: storage,
+      gcLooseObjectThreshold: 1,
+      gcLooseSizeThresholdBytes: 1,
+      gcGraceMinutes: 60,
+    });
+    await store.capture(ws, { message: 'pre', indexKey: 's' });
+    const repo = store.repoPath(ws);
+    // 造一个「不可达但刚写入」的对象（= 并发捕获中途态的形态）
+    writeUnreachableObject(repo, 'in-flight-object');
+    const before = looseObjectCount(repo);
+    expect(before).toBeGreaterThan(1);
+
+    await store.gcProject(deriveProjectKeyId(ws));
+
+    // 宽限期内 → 刚写入的对象必须保留
+    expect(looseObjectCount(repo)).toBe(before);
+  });
+
+  it('松散对象超阈值且已超宽限期 → 被回收', async () => {
+    const ws = makeTemp('sh-ws-');
+    const storage = makeTemp('sh-store-');
+    write(ws, 'a.txt', 'v1');
+    const store = new TurnSnapshotStore({
+      storageDir: storage,
+      gcLooseObjectThreshold: 1,
+      gcLooseSizeThresholdBytes: 1,
+      gcGraceMinutes: 10,
+    });
+    await store.capture(ws, { message: 'pre', indexKey: 's' });
+    const repo = store.repoPath(ws);
+    writeUnreachableObject(repo, 'ancient-unreachable-object');
+    const before = looseObjectCount(repo);
+    expect(before).toBeGreaterThan(1);
+    // 把所有松散对象改成 30 分钟前 → 超出 10 分钟宽限期
+    ageLooseObjects(repo, 30);
+
+    await store.gcProject(deriveProjectKeyId(ws));
+
+    // 早已不可达的对象被回收
+    expect(looseObjectCount(repo)).toBeLessThan(before);
+  });
+
+  it('回收后仍可正常捕获与还原（prune 不破坏可用快照）', async () => {
+    const ws = makeTemp('sh-ws-');
+    const storage = makeTemp('sh-store-');
+    write(ws, 'a.txt', 'v1');
+    const store = new TurnSnapshotStore({
+      storageDir: storage,
+      gcLooseObjectThreshold: 1,
+      gcLooseSizeThresholdBytes: 1,
+      gcGraceMinutes: 10,
+    });
+    const pre = await store.capture(ws, { message: 'pre', indexKey: 'pre' });
+    writeUnreachableObject(store.repoPath(ws), 'garbage');
+    ageLooseObjects(store.repoPath(ws), 30);
+
+    await store.gcProject(deriveProjectKeyId(ws));
+
+    // pre 快照（可达）必须完好，回退仍然可用
+    write(ws, 'a.txt', 'v2');
+    const plan = await store.diffTrees(
+      pre.tree,
+      (await store.writeWorkingTree(ws, 'verify', { copyFromIndexKey: 'pre' })).tree,
+      ws,
+    );
+    expect(plan.map((d) => d.path)).toEqual(['a.txt']);
+    const restored = await store.restorePaths(ws, pre.commit, ['a.txt'], 's1');
+    expect(restored.restored).toEqual(['a.txt']);
+    expect(read(ws, 'a.txt')).toBe('v1');
   });
 });

@@ -4,6 +4,7 @@ export * from './child-env.ts';
 export * from './classifier.ts';
 export * from './command-analyzer.ts';
 export * from './decision-cache.ts';
+export * from './execution-plan.ts';
 export * from './file-backup-snapshot.ts';
 export * from './git-locator.ts';
 export * from './guard.ts';

@@ -4,7 +4,7 @@ import { dirname, isAbsolute, resolve as resolvePath } from 'node:path';
 import type { CommandRiskFlag, PermissionTier, ToolEffect } from '@shanhai/contracts';
 import { analyzeCommand, tokenize } from './command-analyzer.ts';
 import { normalizePath } from './paths.ts';
-import type { WorkspaceBinder } from './workspace.ts';
+import { WorkspaceBinder } from './workspace.ts';
 
 export type PlannedIntent = 'read' | 'write' | 'delete';
 
@@ -300,6 +300,132 @@ function carriesShellCommand(toolName: string, args: Record<string, unknown> | u
     return true;
   }
   return typeof args?.['command'] === 'string' && args['command'].trim() !== '';
+}
+
+/**
+ * 「严格只读」命令白名单（比 Guard 的常规只读判定更保守）。
+ *
+ * 为什么需要比 Guard 更严的一层：
+ *   Guard 的 STRICT_READONLY 含 `pnpm` / `npm` / `vitest` / `tsc` / `node` / `python` 等，
+ *   它们在具体子命令下可能写盘（`pnpm build` 写 dist/、`vitest --update` 写快照）。
+ *   而「本轮到底改了哪些文件」的判定要求「确实一个字节都没改」，
+ *   因此这里只收录「无论怎么传参都不写盘」的纯读取命令。
+ *
+ * 明确排除：find（可 -delete/-exec）、sed（可 -i）、awk（可写文件）、
+ *   包管理器与解释器（node/python/pnpm/npm/yarn/bun/npx）、tsc/biome/eslint/vitest/jest。
+ */
+const STRICTLY_READONLY_EXECUTABLES = new Set([
+  'ls',
+  'll',
+  'dir',
+  'pwd',
+  'cat',
+  'type',
+  'head',
+  'tail',
+  'wc',
+  'file',
+  'stat',
+  'which',
+  'where',
+  'echo',
+  'printf',
+  'date',
+  'sort',
+  'uniq',
+  'cut',
+  'tr',
+  'grep',
+  'rg',
+  'fd',
+  'findstr',
+  'more',
+  'less',
+]);
+
+/**
+ * 判断一次 execute 类工具调用是否「严格只读」（确定不会改动任何文件）。
+ *
+ * 判定复用 buildExecutionPlan 的命令语义解析（步骤 3 的只读白名单、危险标记等），
+ *   保证「Guard 认为是只读的」与「快照也认为是只读的」是同一套标准；
+ *   再叠加上面的严格白名单，把「可能写盘」的包管理器 / 解释器排除掉。
+ *
+ * 保守原则：解析不出命令、任何写意图、任何不确定的情况 → 一律返回 false。
+ */
+export function isStrictlyReadonlyShellCall(
+  toolName: string,
+  tier: PermissionTier,
+  args: Record<string, unknown> | undefined,
+  workspaceRoot: string,
+): boolean {
+  if (tier !== 'execute' && tier !== 'destructive') return false;
+  let binder: WorkspaceBinder;
+  try {
+    // requireExisting 缺省 false → 纯词法绑定，不触碰文件系统
+    binder = new WorkspaceBinder({ root: workspaceRoot });
+  } catch {
+    return false;
+  }
+  let plan: ExecutionPlan;
+  try {
+    plan = buildExecutionPlan({ toolName, tier, args, binder });
+  } catch {
+    return false;
+  }
+  // 解析不出任何命令（如 project_verify / 未知工具）→ 无法证明只读
+  if (plan.commands.length === 0) return false;
+  // 有任何写/删意图（重定向、rm、cp 等）→ 不是只读
+  if (plan.paths.some((p) => p.intent !== 'read')) return false;
+  for (const cmd of plan.commands) {
+    if (!cmd.readonly) return false;
+    const exe = cmd.executable ? stripWindowsExeSuffix(cmd.executable).toLowerCase() : '';
+    if (exe === '') return false;
+    // git：其只读子命令由 guard 的 isReadonlyGit 判定（已排除 commit/checkout 等）
+    if (exe === 'git') continue;
+    if (!STRICTLY_READONLY_EXECUTABLES.has(exe)) return false;
+  }
+  return true;
+}
+
+/**
+ * 判断一次工具调用是否「完全只读」（不会改动任何文件）。
+ *
+ * 用途（轮次快照的归属判定）：
+ *   execute 类工具（run_command / terminal_*）的副作用写在命令文本里，
+ *   无法枚举出「改了哪些文件」。若命令其实只读（ls / git status / pnpm test），
+ *   本轮其实一个字节都没改 → 不应被当成「不透明写入」：
+ *     * 否则会白白触发一次全工作区 diff（扫盘）；
+ *     * 而且回退时的归属判定会因为「说不清谁改的」而退化成不可靠。
+ *
+ * 判定复用 buildExecutionPlan 的同一套命令语义解析（步骤 3 的只读白名单等），
+ *   保证「Guard 认为是只读的」与「快照也认为是只读的」是同一套标准。
+ *
+ * 保守原则：解析不出任何命令、路径解析失败、任何写意图 → 一律返回 false。
+ */
+export function isReadonlyToolCall(
+  toolName: string,
+  tier: PermissionTier,
+  args: Record<string, unknown> | undefined,
+  workspaceRoot: string,
+): boolean {
+  let binder: WorkspaceBinder;
+  try {
+    // requireExisting 缺省 false → 纯词法绑定，不触碰文件系统
+    binder = new WorkspaceBinder({ root: workspaceRoot });
+  } catch {
+    return false;
+  }
+  let plan: ExecutionPlan;
+  try {
+    plan = buildExecutionPlan({ toolName, tier, args, binder });
+  } catch {
+    return false;
+  }
+  // 有任何写/删意图 → 不是只读
+  if (plan.paths.some((p) => p.intent !== 'read')) return false;
+  // 解析不出命令（如 project_verify / 未知工具）→ 无法证明只读
+  if (plan.commands.length === 0) return false;
+  return plan.commands.every((c) => c.readonly);
 }
 
 /**

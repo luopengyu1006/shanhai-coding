@@ -194,6 +194,33 @@ export class TurnCheckpointRepository extends Repository {
     );
   }
 
+  /**
+   * 同一项目里、轮次时间窗与 [from, to] 重叠的「其它会话」的轮次。
+   *
+   * 用途（多会话并发下的归属判定）：
+   *   一个会话的轮次窗口内，若另一个会话也在同一项目上开工 → 工作区是「共享」的，
+   *   此时 shell 产生的改动无法区分归属（既可能是本会话的构建产物，
+   *   也可能是对方的编辑）→ 回退时必须更保守。
+   *
+   * 时间窗语义：
+   *   本会话轮次 [created_at, finalized_at?] 与对方轮次 [created_at', finalized_at'?] 重叠
+   *   ⇔ created_at' <= 本轮结束 且 (finalized_at' 为空 或 finalized_at' >= 本轮开始)
+   */
+  listOverlappingOtherTurns(
+    projectKey: string,
+    sessionId: SessionId,
+    fromIso: string,
+    toIso: string,
+  ): TurnCheckpoint[] {
+    return this.all<TurnCheckpointRow>(
+      `SELECT * FROM turn_checkpoint
+       WHERE project_key = $pk AND session_id <> $sid
+         AND created_at <= $to
+         AND (finalized_at IS NULL OR finalized_at >= $from)`,
+      { $pk: projectKey, $sid: sessionId, $from: fromIso, $to: toIso },
+    ).map(rowToCheckpoint);
+  }
+
   /** 该会话最近一条成功建立文件锚点的回退点（用于 base 树定位） */
   latestWithFiles(sessionId: SessionId): TurnCheckpoint | null {
     const row = this.get<TurnCheckpointRow>(
