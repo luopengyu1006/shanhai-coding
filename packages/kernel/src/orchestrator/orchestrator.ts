@@ -607,13 +607,24 @@ export class Orchestrator {
     this.aborts.set(runId, ac);
     this.activeRunBySession.set(input.sessionId, runId);
     this.states.set(input.sessionId, 'run_start');
-    await this.appendEvent(input.sessionId, {
-      type: 'run.started',
-      runId,
-      sessionId: input.sessionId,
-      trigger: input.trigger ?? 'user',
-      at: this.deps.now(),
-    });
+    // §Live-run-started：run.started 必须**既落库又实时 emit**。
+    //   修前只 appendEvent（落库）→ 实时事件流里没有 run.started → renderer
+    //   的 runsBySession 拿不到该 run（status 停在非 running）→ 侧栏「正在运行」
+    //   徽标不亮、中栏在首个 token 到达前不出现 run 气泡。
+    //   落库的那份仍会被历史回放投影（所以「点侧栏能看见」而「实时看不见」）。
+    //   appendEventAndEmit 保证 seq 与 emit 同步（单入口）。
+    const startedAt = this.deps.now();
+    await this.appendEventAndEmit(
+      input.sessionId,
+      {
+        type: 'run.started',
+        runId,
+        sessionId: input.sessionId,
+        trigger: input.trigger ?? 'user',
+        at: startedAt,
+      },
+      { kind: 'run.started', runId, at: startedAt },
+    );
     // 方案 B：新用户消息开启新的计划代际 —— 旧代际未完成项归档，不再注入 / 展示。
     //   resume（ask_user 回来）/ schedule / subagent 继续同一计划，不切换。
     //   归档失败不阻塞 run（观测事件不能阻断主链路）。
@@ -1398,6 +1409,55 @@ export class Orchestrator {
             `sawFinishChunk=${chatResult.sawFinishChunk}, sawDeltaChunks=${chatResult.sawDeltaChunks}, ` +
             `promptTokens=${turnUsage.promptTokens}）`,
           userMessage: '模型没有返回任何内容，请重试；若持续出现请检查模型配置或上下文长度',
+          retryable: true,
+        });
+        await this.appendRunCompletedEvent(
+          sessionId,
+          runId,
+          toolCallCount,
+          runStartMs,
+          runUsage,
+          'failed',
+          turnIndex + 1,
+        );
+        this.persistPromptTranscript(sessionId, messageLog);
+        transcriptSaved = true;
+        this.finalizeRun(
+          runCtx,
+          'failed',
+          buildRunUsage(runUsage, {
+            llmCalls: turnIndex + 1,
+            toolCalls: toolCallCount,
+            durationMs: Date.now() - runStartMs,
+          }),
+        );
+        this.cleanupRun(runId, { keepPendingHumanInput: false });
+        return;
+      }
+
+      // §stream-truncation：流被截断（上游干净关闭但从未发 finish）→ 绝不能当成功。
+      //   finishReason 初值就是 'stop'（见 consumeChatStream 开头），sawFinishChunk
+      //   才是「provider 真的声明了结束」的唯一证据。旧实现把该标记只用于日志，
+      //   于是「半截文本 + 无 finish」被当成正常完成写进 message.completed 进入下一轮：
+      //   模型以为自己已经说完，用户也看不到任何错误 —— 典型的静默截断。
+      //   全空场景已由上面的 §empty-guard 处理（会重试），这里只兜「有内容但没收尾」。
+      //   注：'error' finish 已在上面单独收尾并 break，此处 finishReason 类型已收窄为
+      //   'length' | 'stop' | 'tool_calls'，无需再判。
+      if (
+        !signal.aborted &&
+        !chatResult.sawFinishChunk &&
+        (fullText.length > 0 || fullReasoning.length > 0 || toolCalls.length > 0)
+      ) {
+        this.states.set(sessionId, 'failed');
+        finishRoot('error', { attrs: { reason: 'stream_truncated' } });
+        this.emit(sessionId, {
+          kind: 'error',
+          runId,
+          code: 'E_LLM_STREAM_TRUNCATED',
+          message:
+            `上游流在未发送 finish 的情况下结束（sawDeltaChunks=${chatResult.sawDeltaChunks}, ` +
+            `textLen=${fullText.length}, toolCalls=${toolCalls.length}）`,
+          userMessage: '模型输出被中断，本轮内容不完整，可直接重发继续',
           retryable: true,
         });
         await this.appendRunCompletedEvent(
