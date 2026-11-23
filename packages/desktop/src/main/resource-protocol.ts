@@ -12,7 +12,7 @@
 // ============================================================================
 
 import { createReadStream, realpathSync, statSync } from 'node:fs';
-import { basename, isAbsolute, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, resolve } from 'node:path';
 import { Readable } from 'node:stream';
 import type { ResourceStatReason, ResourceStatResult } from '@shanhai/contracts';
 import { inferResourceKind, mimeFromPath } from '@shanhai/contracts';
@@ -68,9 +68,38 @@ export function pickBaseRoot(
 }
 
 /**
+ * 相对路径的候选基准（按优先级排列）。
+ *
+ *   正常情形：只有 base 一个候选。
+ *
+ *   特例（ADR-0088 修 bug）：模型有时把「工作区目录名」又写进 path，
+ *   例如工作区 = d:/x/临时目录、path = 临时目录/诗.md → 拼成
+ *   d:/x/临时目录/临时目录/诗.md，不存在。此时若 path 的第一段恰好
+ *   等于 base 的目录名，就再用 base 的父目录试一次（d:/x/临时目录/诗.md）。
+ *
+ *   刻意收窄：只在「首段 == base 目录名」时回溯，且只回溯一层，
+ *   避免误命中别的项目目录；其余相对路径行为完全不变。
+ */
+function buildCandidates(cleaned: string, base: string): string[] {
+  if (isAbsolute(cleaned)) return [resolve(cleaned)];
+  const out: string[] = [resolve(base, cleaned)];
+  const firstSegment = cleaned.replace(/\\/g, '/').split('/')[0] ?? '';
+  const baseName = basename(base);
+  if (
+    firstSegment.length > 0 &&
+    baseName.length > 0 &&
+    normalizeForCompare(firstSegment) === normalizeForCompare(baseName)
+  ) {
+    const parent = dirname(base);
+    if (parent !== base) out.push(resolve(parent, cleaned));
+  }
+  return out;
+}
+
+/**
  * 把 ResourceRef.path 解析成可服务的真实文件。
  *   - 绝对路径：直接校验；
- *   - 相对路径：先按 baseRoot 解析；
+ *   - 相对路径：先按 baseRoot 解析（必要时回溯一层，见 buildCandidates）；
  *   - 统一 realpath + 根目录包含判定（symlink escape 在这一步被挡住）。
  */
 export function resolveResourcePath(
@@ -84,34 +113,56 @@ export function resolveResourcePath(
   }
   const base = baseRoot !== undefined && baseRoot.length > 0 ? baseRoot : roots[0];
   if (base === undefined) return { ok: false, reason: 'nonexistent', candidate: rawPath };
-  const candidate = isAbsolute(cleaned) ? resolve(cleaned) : resolve(base, cleaned);
 
-  let real: string;
-  try {
-    real = realpathSync(candidate);
-  } catch {
-    return { ok: false, reason: 'nonexistent', candidate };
-  }
-  let stats: ReturnType<typeof statSync>;
-  try {
-    stats = statSync(real);
-  } catch {
-    return { ok: false, reason: 'nonexistent', candidate };
-  }
-  if (!stats.isFile()) return { ok: false, reason: 'not_file', candidate: real };
+  const candidates = buildCandidates(cleaned, base);
+  // 命中但不是文件（目录等）→ not_file；存在但越界 → outside_workspace。
+  let notFileCandidate: string | null = null;
+  let outsideCandidate: string | null = null;
 
-  for (const root of roots) {
-    let realRoot: string;
+  for (const candidate of candidates) {
+    let real: string;
     try {
-      realRoot = realpathSync(root);
+      real = realpathSync(candidate);
     } catch {
-      realRoot = root;
+      continue;
     }
-    if (isInside(realRoot, real)) {
-      return { ok: true, file: real, root: realRoot, bytes: stats.size, mtimeMs: stats.mtimeMs };
+    let stats: ReturnType<typeof statSync>;
+    try {
+      stats = statSync(real);
+    } catch {
+      continue;
     }
+    if (!stats.isFile()) {
+      if (notFileCandidate === null) notFileCandidate = real;
+      continue;
+    }
+    for (const root of roots) {
+      let realRoot: string;
+      try {
+        realRoot = realpathSync(root);
+      } catch {
+        realRoot = root;
+      }
+      if (isInside(realRoot, real)) {
+        return {
+          ok: true,
+          file: real,
+          root: realRoot,
+          bytes: stats.size,
+          mtimeMs: stats.mtimeMs,
+        };
+      }
+    }
+    if (outsideCandidate === null) outsideCandidate = real;
   }
-  return { ok: false, reason: 'outside_workspace', candidate: real };
+
+  if (outsideCandidate !== null) {
+    return { ok: false, reason: 'outside_workspace', candidate: outsideCandidate };
+  }
+  if (notFileCandidate !== null) {
+    return { ok: false, reason: 'not_file', candidate: notFileCandidate };
+  }
+  return { ok: false, reason: 'nonexistent', candidate: candidates[0] ?? rawPath };
 }
 
 export function statResource(

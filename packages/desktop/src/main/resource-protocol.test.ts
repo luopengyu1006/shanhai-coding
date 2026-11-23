@@ -69,4 +69,54 @@ describe('main/resource-protocol', () => {
     const root = makeRoot();
     expect(statResource('', [root]).reason).toBe('nonexistent');
   });
+
+  // ─── ADR-0088 修 bug：模型把工作区目录名又写进 path ──────────────────────
+  it('path 首段等于工作区目录名时回溯父目录并命中真实文件', () => {
+    const parent = makeRoot();
+    const base = join(parent, 'ws');
+    mkdirSync(base, { recursive: true });
+    const file = join(base, 'poem.md');
+    writeFileSync(file, 'poem');
+
+    // path 冗余了工作区目录名：ws/poem.md
+    const resolved = resolveResourcePath('ws/poem.md', [parent], base);
+    expect(resolved.ok).toBe(true);
+    if (resolved.ok) {
+      expect(resolved.file.endsWith(join('ws', 'poem.md'))).toBe(true);
+      expect(resolved.bytes).toBe(4);
+    }
+  });
+
+  it('path 首段不等于工作区目录名时不回溯（行为不变）', () => {
+    const parent = makeRoot();
+    const base = join(parent, 'ws');
+    mkdirSync(base, { recursive: true });
+    // 陷阱：同名目录在父层级存在，但首段不匹配 → 不得回溯命中
+    mkdirSync(join(parent, 'out'), { recursive: true });
+    writeFileSync(join(parent, 'out', 'x.txt'), 'trap');
+
+    const resolved = resolveResourcePath('out/x.txt', [parent], base);
+    expect(resolved.ok).toBe(false);
+    if (!resolved.ok) expect(resolved.reason).toBe('nonexistent');
+  });
+
+  it('回溯命中若越出所有已登记根仍判 outside_workspace', () => {
+    const outside = makeRoot();
+    const base = join(outside, 'ws');
+    mkdirSync(base, { recursive: true });
+    writeFileSync(join(base, 'x.txt'), 'x');
+    const registered = makeRoot();
+
+    const resolved = resolveResourcePath('ws/x.txt', [registered], base);
+    expect(resolved.ok).toBe(false);
+    if (!resolved.ok) expect(resolved.reason).toBe('outside_workspace');
+  });
+
+  it('绝对路径不受回溯影响', () => {
+    const root = makeRoot();
+    const file = join(root, 'a.txt');
+    writeFileSync(file, 'a');
+    const resolved = resolveResourcePath(file, [root], join(root, 'ws'));
+    expect(resolved.ok).toBe(true);
+  });
 });
