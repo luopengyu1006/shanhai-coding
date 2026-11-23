@@ -671,6 +671,10 @@ export const memoryFeedbackTool: Tool<
     description: '记录一条记忆是否有用（仅在用户明确认可 / 否定时调用，不要自行猜测）',
     whenToUse: '用户明确说「这条对」「以后就这样」或「这条不对」时',
     permission: 'write',
+    // 与其它 memory_* 同型：走内存/DB 服务，不触碰工作区文件系统。
+    //   缺这条声明时 Guard 走「猜 args 键名」路径 → 解析不出路径 →
+    //   unknownSemantics → 风险被判为 high（比兄弟工具更严，不合理）。
+    effects: [{ kind: 'in_process', scope: 'workspace' }],
     stages: ['explore', 'plan', 'implement', 'verify', 'review', 'cleanup'],
     tags: ['memory'],
     concurrencySafe: false,

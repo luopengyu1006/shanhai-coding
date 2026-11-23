@@ -892,3 +892,61 @@ describe('ToolPipeline args normalization', () => {
     expect(r.record.args).toEqual({ command: 'ls -la' });
   });
 });
+
+describe('ToolPipeline preWriteBarrier', () => {
+  function makeBarrierPipeline(): {
+    p: ToolPipeline;
+    calls: Array<{ toolName: string; effects?: unknown }>;
+  } {
+    const calls: Array<{ toolName: string; effects?: unknown }> = [];
+    const p = new ToolPipeline({
+      authorize: {
+        async authorize() {
+          return { allowed: true };
+        },
+      },
+      snapshot: makeNoopSnapshot(),
+      preWriteBarrier: {
+        async beforeWrite(input) {
+          calls.push({ toolName: input.toolName, effects: input.effects });
+          return { ok: true };
+        },
+      },
+    });
+    return { p, calls };
+  }
+
+  it('effects 全是 in_process（memory_* 等）→ 不触发写前栅栏', async () => {
+    const { p, calls } = makeBarrierPipeline();
+    const ac = new AbortController();
+    const tool = buildTool('memory_write', 'write', async () => ({ ok: true as const, value: 'x' }));
+    tool.manifest.effects = [{ kind: 'in_process', scope: 'workspace' }];
+    const r = await p.run({ tool, args: { text: 'x' }, ctx: ctx(ac.signal) });
+    expect(r.status).toBe('ok');
+    // 内存/DB 写入不动工作区 → 不该产生任何快照
+    expect(calls).toEqual([]);
+  });
+
+  it('普通 write 工具 → 触发写前栅栏，并把 effects 透传下去', async () => {
+    const { p, calls } = makeBarrierPipeline();
+    const ac = new AbortController();
+    const tool = buildTool('write_file', 'write', async () => ({ ok: true as const, value: 'x' }));
+    const r = await p.run({ tool, args: { path: '/tmp/x' }, ctx: ctx(ac.signal) });
+    expect(r.status).toBe('ok');
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.toolName).toBe('write_file');
+  });
+
+  it('effects 混合 in_process 与 write → 仍然触发写前栅栏', async () => {
+    const { p, calls } = makeBarrierPipeline();
+    const ac = new AbortController();
+    const tool = buildTool('mixed', 'write', async () => ({ ok: true as const, value: 'x' }));
+    tool.manifest.effects = [
+      { kind: 'in_process', scope: 'workspace' },
+      { kind: 'write', scope: 'workspace', path: '$workspace/a.txt' },
+    ];
+    const r = await p.run({ tool, args: {}, ctx: ctx(ac.signal) });
+    expect(r.status).toBe('ok');
+    expect(calls).toHaveLength(1);
+  });
+});

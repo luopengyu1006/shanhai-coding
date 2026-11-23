@@ -51,6 +51,8 @@ export interface PreWriteSnapshotBarrier {
     toolName: string;
     permission: import('@shanhai/contracts').PermissionTier;
     args: unknown;
+    /** 工具自述的副作用；用于识别「不碰文件系统」的调用（in_process） */
+    effects?: import('@shanhai/contracts').ToolEffect[];
   }): Promise<{ ok: true } | { ok: false; message: string }>;
 }
 
@@ -367,6 +369,15 @@ export class ToolPipeline {
       permission === 'write' || permission === 'destructive' || permission === 'execute';
     if (!mutating) return {};
 
+    // 工具自述「完全不碰文件系统」（effects 全是 in_process，如 memory_* / todo_*）：
+    //   这类工具改的是内存 / DB，工作区一个字节都不会变。
+    //   过去它们照样走 write 栅栏 → 每次都触发一次全工作区 `git add -A` 快照，
+    //   既无回退价值（无文件可回退），又是卡死的主要来源之一。
+    const effects = input.tool.manifest.effects;
+    if (effects !== undefined && effects.length > 0 && effects.every((e) => e.kind === 'in_process')) {
+      return {};
+    }
+
     if (this.opts.preWriteBarrier) {
       const gate = await this.opts.preWriteBarrier.beforeWrite({
         sessionId: input.ctx.sessionId,
@@ -375,6 +386,7 @@ export class ToolPipeline {
         toolName: input.tool.manifest.name,
         permission,
         args: input.args,
+        ...(effects !== undefined ? { effects } : {}),
       });
       if (!gate.ok) return { error: gate.message };
       return {};
