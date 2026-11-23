@@ -57,6 +57,44 @@ export function keyboardFallbackKey(role: string): string {
     : 'Enter';
 }
 
+/** DOM click 失败的固定文案（用于区分「策略失败」与「目标不可操作」）。 */
+const DOM_CLICK_FAILED = 'DOM click 失败';
+
+/**
+ * 2026-11-21（outside-viewport 高频报错复盘）：这些 reason 不应该直接判死。
+ *   - covered：命中栈顶是遮罩/浮层，但 DOM click / 键盘事件仍能命中真实目标；
+ *   - pointer-events-none：鼠标点不到，但程序化事件照样派发；
+ *   - outside-viewport：滚动进视口后可点。
+ *   disabled / not-rendered 则是真的点了没用，仍硬失败。
+ */
+export function isDomFallbackReason(reason: string | null): boolean {
+  return reason === 'covered' || reason === 'pointer-events-none' || reason === 'outside-viewport';
+}
+
+/**
+ * 2026-11-21：不可操作错误信息里带上「下一步怎么做」，
+ *   避免模型拿到一个纯否定结论后反复用同样的参数重试。
+ */
+export function notActionableMessage(node: ProbeNode, verb: string): string {
+  const base = `${node.role} "${node.name}" 不可${verb}：${node.reason ?? 'unknown'}${
+    node.coveredBy === null ? '' : `（被 ${node.coveredBy} 覆盖）`
+  }`;
+  switch (node.reason) {
+    case 'outside-viewport':
+      return `${base}；目标在视口外，已尝试自动滚动仍不可见，请改用 browser_scroll 或 browser_navigate 直接进入对应页面`;
+    case 'covered':
+      return `${base}；请先关闭遮挡它的浮层/弹窗，或改点它内部可见的子元素`;
+    case 'pointer-events-none':
+      return `${base}；该元素被设置为不接收指针事件，请改点其内部可交互子元素`;
+    case 'disabled':
+      return `${base}；该控件当前禁用，需先完成前置操作`;
+    case 'not-rendered':
+      return `${base}；该元素当前未渲染（可能已隐藏），请重新 browser_snapshot 确认`;
+    default:
+      return base;
+  }
+}
+
 export interface BrowserPageOptions {
   client: CdpClient;
   sessionId: string;
@@ -662,6 +700,53 @@ export class BrowserPage {
     return best;
   }
 
+  /**
+   * 2026-11-21（outside-viewport 高频报错复盘）：点击前用实时探针刷新目标几何。
+   *   快照与点击之间页面可能自滚动/重排，旧 bbox 会让目标凭空「变成视口外」。
+   *   探针失败时回退到快照节点（不因为刷新失败而阻断点击）。
+   */
+  private async refreshNode(node: ProbeNode): Promise<ProbeNode> {
+    if (node.id < 0) return node; // selector 兜底合成节点，无 probe id
+    try {
+      const probe = await this.probe();
+      const refreshed = probe.nodes.find((item) => item.id === node.id);
+      if (refreshed === undefined) return node;
+      // 只更新 lastProbe（几何/角色的事实来源），不动 refs：
+      //   中途重建 refs 会让模型手里的 eN 静默指向另一个元素，而失败时模型
+      //   并不会收到新快照 —— ref 只能在动作完成后统一刷新。
+      this.lastProbe = probe;
+      return refreshed;
+    } catch (error) {
+      this.logger.debug('refresh node probe failed, using snapshot node', {
+        error: errorMessage(error),
+      });
+      return node;
+    }
+  }
+
+  /**
+   * 把节点滚进视口并返回滚动后的最新几何。
+   *   - 目标已消失 → 返回 null（调用方保留原节点）
+   *   - 滚动后仍不在视口内 → 返回刷新后的节点，由后续判定决定是否失败
+   */
+  private async scrollNodeIntoView(node: ProbeNode): Promise<ProbeNode | null> {
+    if (node.id < 0) return node;
+    try {
+      await this.evaluate<unknown>(`window.__codelRuntime.scrollIntoView(${node.id})`, {
+        timeoutMs: this.config.execution.actionTimeoutMs,
+      });
+    } catch (error) {
+      this.logger.debug('scrollIntoView failed', { error: errorMessage(error) });
+      return null;
+    }
+    await this.settleSafe();
+    const probe = await this.probe();
+    const refreshed = probe.nodes.find((item) => item.id === node.id);
+    // 同 refreshNode：滚动期间不改 refs，避免中途失败时模型 ref 静默漂移。
+    this.lastProbe = probe;
+    return refreshed ?? null;
+  }
+
   /** 节点 → 可直接回传模型的三元组（ref/role/name）。 */
   private describeRef(node: ProbeNode): { ref: string; role: string; name: string } | null {
     for (const [ref, candidate] of this.refs) {
@@ -716,36 +801,38 @@ export class BrowserPage {
         },
       );
     }
-    if (!resolved.actionable) {
-      throw new BrowserAgentError(
-        'NOT_ACTIONABLE',
-        `${resolved.role} "${resolved.name}" 不可点击：${resolved.reason ?? 'unknown'}${
-          resolved.coveredBy === null ? '' : `（被 ${resolved.coveredBy} 覆盖）`
-        }`,
-        { recoverable: true, details: { ref: target.ref ?? null, node: resolved } },
-      );
+    // 2026-11-21（outside-viewport 高频报错复盘）：点击判定必须基于「点击瞬间」的
+    //   实时几何，而不是快照时的旧 bbox —— 页面自滚动、懒加载重排、sticky 头部收起
+    //   都会让元素在快照后瞬间变成 outside-viewport，用旧数据判定必然误杀。
+    //   注意：差分基线必须在刷新之前抓取，否则滚动/刷新后的探针会顶掉
+    //   「模型看到的那个快照」，增量里就看不到本次动作造成的变化了。
+    const previousProbe = this.lastProbe;
+    let node = await this.refreshNode(resolved);
+
+    // 视口外 / 半可见 → 自动滚动到目标再判定。
+    //   旧实现只覆盖 partial（半可见），outside（完全不可见）在上面的判定阶段
+    //   就被直接抛错 —— 而工具本来就有 scrollIntoView 能力，白白浪费。
+    if (node.viewport !== 'full') {
+      const scrolled = await this.scrollNodeIntoView(node);
+      if (scrolled !== null) node = scrolled;
     }
 
-    let node = resolved;
-    if (node.viewport !== 'full') {
-      await this.evaluate<unknown>(`window.__codelRuntime.scrollIntoView(${node.id})`, {
-        timeoutMs: this.config.execution.actionTimeoutMs,
+    // covered / pointer-events:none → 鼠标坐标点击不可靠（会点到遮罩层），
+    //   但 DOM click / 键盘事件仍可能命中真实目标 → 交给 fallback 链尝试，
+    //   而不是直接失败。disabled / not-rendered 仍硬失败（点了也没用）。
+    const useDomFallback = !node.actionable && isDomFallbackReason(node.reason);
+    if (!node.actionable && !useDomFallback) {
+      throw new BrowserAgentError('NOT_ACTIONABLE', notActionableMessage(node, '点击'), {
+        recoverable: true,
+        details: { ref: target.ref ?? null, node },
       });
-      await this.settle();
-      const probe = await this.probe();
-      const refreshed = probe.nodes.find((item) => item.id === node.id);
-      if (refreshed !== undefined) {
-        this.applyProbe(probe, this.refsFor(probe));
-        node = refreshed;
-      }
     }
 
     await this.send('Page.bringToFront');
     await this.evaluate<number>('window.__codelRuntime.markAction()');
-    const previousProbe = this.lastProbe;
     const navBefore = this.navigationSeq;
 
-    await this.clickWithFallback(node);
+    await this.clickWithFallback(node, useDomFallback ? ['dom', 'keyboard'] : undefined);
 
     if (this.config.execution.postActionDelayMs > 0) {
       await delay(this.config.execution.postActionDelayMs);
@@ -771,8 +858,19 @@ export class BrowserPage {
     return { diff, node, probe, settle };
   }
 
-  private async clickWithFallback(node: ProbeNode): Promise<void> {
-    const order = clickFallbackOrder(this.config.execution.clickStrategy);
+  private async clickWithFallback(
+    node: ProbeNode,
+    allowed?: readonly ClickAttempt[],
+  ): Promise<void> {
+    const order = clickFallbackOrder(this.config.execution.clickStrategy).filter(
+      (strategy) => allowed === undefined || allowed.includes(strategy),
+    );
+    if (order.length === 0) {
+      throw new BrowserAgentError('NOT_ACTIONABLE', '当前节点没有可用的点击策略', {
+        recoverable: true,
+        details: { node },
+      });
+    }
     let lastError: unknown = null;
     for (const strategy of order) {
       try {
@@ -791,9 +889,12 @@ export class BrowserPage {
         }
         lastError = error;
         // 目标消失/不可操作不是点击方式的问题，换策略也无效。
+        //   但「DOM click 失败」是策略自身的问题（元素上 click() 不可用），
+        //   仍应继续尝试键盘策略，故不纳入直接 rethrow 的集合。
         if (
           isBrowserAgentError(error) &&
-          (error.code === 'TARGET_NOT_FOUND' || error.code === 'NOT_ACTIONABLE')
+          (error.code === 'TARGET_NOT_FOUND' ||
+            (error.code === 'NOT_ACTIONABLE' && error.message !== DOM_CLICK_FAILED))
         ) {
           throw error;
         }
@@ -843,24 +944,33 @@ export class BrowserPage {
     probe: ProbeResult;
     settle: SettleResult | null;
   }> {
-    const node = this.resolveNode(target);
-    if (node.kind !== 'interactive') {
-      throw new BrowserAgentError('NOT_ACTIONABLE', `${node.role} 不是可输入节点`);
+    const resolved = this.resolveNode(target);
+    if (resolved.kind !== 'interactive') {
+      throw new BrowserAgentError('NOT_ACTIONABLE', `${resolved.role} 不是可输入节点`);
     }
     const inputRoles = new Set(['textbox', 'searchbox', 'combobox', 'spinbutton']);
-    if (!inputRoles.has(node.role.toLowerCase())) {
+    if (!inputRoles.has(resolved.role.toLowerCase())) {
       throw new BrowserAgentError(
         'NOT_ACTIONABLE',
-        `${node.role} "${node.name}" 不是文本输入控件`,
-        { details: { role: node.role } },
+        `${resolved.role} "${resolved.name}" 不是文本输入控件`,
+        { details: { role: resolved.role } },
       );
     }
+    // 2026-11-21（outside-viewport 高频报错复盘）：输入框同样可能因为页面自滚动
+    //   而落到视口外。先用实时探针刷新，必要时滚进视口，再做可操作性判定。
+    //   差分基线必须在刷新之前抓取（与 click 路径一致），否则增量会丢掉
+    //   「模型看到的那个快照」，输入后的变化就体现不出来。
+    const previousProbe = this.lastProbe;
+    let node = await this.refreshNode(resolved);
+    if (node.viewport !== 'full') {
+      const scrolled = await this.scrollNodeIntoView(node);
+      if (scrolled !== null) node = scrolled;
+    }
     if (!node.actionable) {
-      throw new BrowserAgentError(
-        'NOT_ACTIONABLE',
-        `${node.role} "${node.name}" 不可输入：${node.reason ?? 'unknown'}`,
-        { recoverable: true, details: { node } },
-      );
+      throw new BrowserAgentError('NOT_ACTIONABLE', notActionableMessage(node, '输入'), {
+        recoverable: true,
+        details: { node },
+      });
     }
 
     const objectId = await this.elementObjectId(node.id);
@@ -873,7 +983,6 @@ export class BrowserPage {
     await this.callOn(objectId, 'function(){ this.focus(); }');
     if (options.clear !== false) await this.clearFocused();
     await this.evaluate<number>('window.__codelRuntime.markAction()');
-    const previousProbe = this.lastProbe;
     const navBefore = this.navigationSeq;
 
     for (const char of Array.from(text)) {
@@ -1204,7 +1313,7 @@ export class BrowserPage {
       }`,
     );
     if (clicked !== true) {
-      throw new BrowserAgentError('NOT_ACTIONABLE', 'DOM click 失败');
+      throw new BrowserAgentError('NOT_ACTIONABLE', DOM_CLICK_FAILED);
     }
   }
 

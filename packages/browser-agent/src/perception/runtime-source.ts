@@ -299,9 +299,21 @@ export const PROBE_RUNTIME_SOURCE = String.raw`
       points.push([rect.left + rect.width * 0.3, rect.top + rect.height * 0.7]);
       points.push([rect.left + rect.width * 0.7, rect.top + rect.height * 0.7]);
     }
+    // 2026-11-21（outside-viewport 高频报错复盘）：elementsFromPoint 在视口外
+    //   坐标上返回空栈，旧实现会把「采样点全部落在视口外」的元素误标成 covered，
+    //   于是半可见元素报「被覆盖」而不是「在视口外」。先过滤掉视口外的采样点，
+    //   一个可用点都没有时按视口外处理（点击路径会先自动滚动）。
+    const vw = window.innerWidth || 0;
+    const vh = window.innerHeight || 0;
+    const visiblePoints = points.filter(
+      (point) => point[0] >= 0 && point[0] < vw && point[1] >= 0 && point[1] < vh,
+    );
+    if (visiblePoints.length === 0) {
+      return { actionable: false, reason: 'outside-viewport', coveredBy: null, view: view };
+    }
     let coveredBy = null;
-    for (let i = 0; i < points.length; i += 1) {
-      const point = points[i];
+    for (let i = 0; i < visiblePoints.length; i += 1) {
+      const point = visiblePoints[i];
       const stack = deepElementsFromPoint(point[0], point[1]);
       if (stack.length === 0) continue;
       const top = stack[0];

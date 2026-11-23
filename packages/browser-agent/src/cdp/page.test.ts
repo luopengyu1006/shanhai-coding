@@ -1,8 +1,15 @@
 import { describe, expect, it } from 'vitest';
 import { defaultConfig } from '../config.ts';
+import type { ProbeNode, ProbeResult } from '../perception/types.ts';
 import { UrlPolicy } from '../security/url-policy.ts';
 import { createLogger } from '../util/logger.ts';
-import { BrowserPage, clickFallbackOrder, keyboardFallbackKey } from './page.ts';
+import {
+  BrowserPage,
+  clickFallbackOrder,
+  isDomFallbackReason,
+  keyboardFallbackKey,
+  notActionableMessage,
+} from './page.ts';
 
 interface FakeCdpCall {
   method: string;
@@ -274,5 +281,200 @@ describe('ADR-0092 screencast / download events', () => {
       { state: 'completed', guid: 'g1', totalBytes: 100 },
       { state: 'interrupted', guid: 'g2' },
     ]);
+  });
+});
+
+// 2026-11-21（outside-viewport 高频报错复盘）：视口外/被遮挡的目标不应该直接判死，
+//   应该先自动滚动 + 刷新几何，仍不可用才报错，且错误信息要带「下一步怎么做」。
+describe('2026-11-21 outside-viewport 点击恢复', () => {
+  function makeProbe(nodes: ProbeNode[]): ProbeResult {
+    return {
+      version: 3,
+      url: 'https://docs.example.com/api',
+      origin: 'https://docs.example.com',
+      title: 'API 文档',
+      viewport: { width: 1280, height: 800, scrollX: 0, scrollY: 0 },
+      nodes,
+      frames: [],
+      ts: 1,
+    };
+  }
+
+  function link(overrides: Partial<ProbeNode> = {}): ProbeNode {
+    return {
+      id: 23,
+      kind: 'interactive',
+      role: 'link',
+      name: 'GET 实时天气',
+      tag: 'a',
+      path: 'ul > li > a',
+      bbox: { x: 36, y: -142.3, width: 143, height: 26 },
+      actionable: false,
+      reason: 'outside-viewport',
+      coveredBy: null,
+      viewport: 'outside',
+      attrs: {},
+      ...overrides,
+    };
+  }
+
+  /** fake CDP client：按 expression 分发，probe 响应可按顺序排队。 */
+  function fakeClickPage(probes: ProbeResult[]) {
+    const calls: FakeCdpCall[] = [];
+    const queue = [...probes];
+    const client = {
+      send: async (method: string, params: Record<string, unknown>) => {
+        calls.push({ method, params });
+        if (method === 'Runtime.evaluate') {
+          const expr = String(params['expression'] ?? '');
+          if (expr.includes('__codelRuntime.probe()')) {
+            const next = queue.length > 1 ? queue.shift()! : queue[0]!;
+            return { result: { value: next } };
+          }
+          if (expr.includes('version ===')) return { result: { value: true } };
+          if (expr.includes('waitSettled')) {
+            return {
+              result: { value: { settled: true, elapsed: 1, hitMaxWait: false, mutations: 0 } },
+            };
+          }
+          if (expr.includes('markAction')) return { result: { value: 1 } };
+          if (expr.includes('scrollIntoView')) return { result: { value: null } };
+          if (expr.includes('getElement')) return { result: { objectId: 'obj-1' } };
+          return { result: { value: null } };
+        }
+        if (method === 'Runtime.callFunctionOn') return { result: { value: true } };
+        return { result: { value: true } };
+      },
+      onMethod: () => () => undefined,
+    };
+    const config = defaultConfig();
+    const page = new BrowserPage({
+      client: client as never,
+      sessionId: 'sess',
+      targetId: 't',
+      config,
+      logger: createLogger({ level: 'error', sink: () => undefined }),
+      urlPolicy: new UrlPolicy(config.security),
+    });
+    return { page, calls };
+  }
+
+  it('目标在视口外 → 自动 scrollIntoView 后点击成功（不再抛 outside-viewport）', async () => {
+    const outside = link();
+    const visible = link({
+      bbox: { x: 36, y: 400, width: 143, height: 26 },
+      actionable: true,
+      reason: null,
+      viewport: 'full',
+    });
+    // probe 调用序：snapshot → refreshNode → scroll 后 → 点击后
+    const { page, calls } = fakeClickPage([
+      makeProbe([outside]),
+      makeProbe([outside]),
+      makeProbe([visible]),
+      makeProbe([visible]),
+    ]);
+    await page.snapshot();
+    await expect(page.click({ ref: 'e1' })).resolves.toBeDefined();
+
+    const scrolled = calls.some(
+      (c) =>
+        c.method === 'Runtime.evaluate' &&
+        String(c.params['expression'] ?? '').includes('scrollIntoView'),
+    );
+    expect(scrolled).toBe(true);
+    // 点击真的派发了坐标事件
+    expect(calls.some((c) => c.method === 'Input.dispatchMouseEvent')).toBe(true);
+  });
+
+  it('目标被遮挡（covered）→ 走 DOM fallback，不再直接失败', async () => {
+    const covered = link({
+      bbox: { x: 36, y: 400, width: 143, height: 26 },
+      actionable: false,
+      reason: 'covered',
+      coveredBy: 'div.modal-overlay',
+      viewport: 'full',
+    });
+    const { page, calls } = fakeClickPage([makeProbe([covered]), makeProbe([covered])]);
+    await page.snapshot();
+    await expect(page.click({ ref: 'e1' })).resolves.toBeDefined();
+
+    // covered → 只走 dom/keyboard，不做坐标点击（坐标会点到遮罩层）
+    expect(calls.some((c) => c.method === 'Input.dispatchMouseEvent')).toBe(false);
+    expect(calls.some((c) => c.method === 'Runtime.callFunctionOn')).toBe(true);
+  });
+
+  it('disabled 仍然硬失败，且错误信息带可操作建议', async () => {
+    const disabled = link({
+      bbox: { x: 36, y: 400, width: 143, height: 26 },
+      actionable: false,
+      reason: 'disabled',
+      viewport: 'full',
+    });
+    const { page } = fakeClickPage([makeProbe([disabled]), makeProbe([disabled])]);
+    await page.snapshot();
+    await expect(page.click({ ref: 'e1' })).rejects.toThrow(/不可点击：disabled/);
+  });
+
+  it('滚动后仍不可见 → 降级为 DOM click 成功（而不是直接报错）', async () => {
+    const stillOutside = link();
+    const { page, calls } = fakeClickPage([
+      makeProbe([stillOutside]),
+      makeProbe([stillOutside]),
+      makeProbe([stillOutside]),
+      makeProbe([stillOutside]),
+    ]);
+    await page.snapshot();
+    await expect(page.click({ ref: 'e1' })).resolves.toBeDefined();
+
+    const scrolled = calls.some(
+      (c) =>
+        c.method === 'Runtime.evaluate' &&
+        String(c.params['expression'] ?? '').includes('scrollIntoView'),
+    );
+    expect(scrolled).toBe(true);
+    // 视口外不能靠坐标点击（会点到别处），但 DOM click 与视口无关，可以生效。
+    expect(calls.some((c) => c.method === 'Input.dispatchMouseEvent')).toBe(false);
+    expect(calls.some((c) => c.method === 'Runtime.callFunctionOn')).toBe(true);
+  });
+
+  it('输入框在视口外且无法滚动 → 报错信息提示改用 browser_scroll / browser_navigate', async () => {
+    const outsideBox = link({
+      role: 'textbox',
+      tag: 'input',
+      name: '搜索框',
+    });
+    const { page } = fakeClickPage([
+      makeProbe([outsideBox]),
+      makeProbe([outsideBox]),
+      makeProbe([outsideBox]),
+    ]);
+    await page.snapshot();
+    await expect(page.type({ ref: 'e1' }, 'hello')).rejects.toThrow(
+      /browser_scroll|browser_navigate/,
+    );
+  });
+
+  it('isDomFallbackReason 只放行可救回的三种原因', () => {
+    expect(isDomFallbackReason('covered')).toBe(true);
+    expect(isDomFallbackReason('pointer-events-none')).toBe(true);
+    expect(isDomFallbackReason('outside-viewport')).toBe(true);
+    expect(isDomFallbackReason('disabled')).toBe(false);
+    expect(isDomFallbackReason('not-rendered')).toBe(false);
+    expect(isDomFallbackReason(null)).toBe(false);
+  });
+
+  it('notActionableMessage 对每种 reason 都给出下一步动作', () => {
+    expect(notActionableMessage(link({ reason: 'outside-viewport' }), '点击')).toContain(
+      'browser_navigate',
+    );
+    expect(notActionableMessage(link({ reason: 'covered' }), '点击')).toContain('浮层');
+    expect(notActionableMessage(link({ reason: 'pointer-events-none' }), '点击')).toContain(
+      '子元素',
+    );
+    expect(notActionableMessage(link({ reason: 'disabled' }), '点击')).toContain('前置操作');
+    expect(notActionableMessage(link({ reason: 'not-rendered' }), '点击')).toContain(
+      'browser_snapshot',
+    );
   });
 });

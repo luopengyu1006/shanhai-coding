@@ -42,6 +42,14 @@ export function describeNode(node: ProbeNode, maxNameLength = 200, ref?: string)
       parts.push(`NOT_ACTIONABLE(${detail})`);
     }
     if (node.viewport === 'partial') parts.push('partially-visible');
+    // 2026-11-21（outside-viewport 高频报错复盘）：把「点了会发生什么」写进快照，
+    //   模型就不用靠撞错来发现「其实会自动滚动」。
+    if (!node.actionable && node.reason === 'outside-viewport') {
+      parts.push('click-auto-scrolls');
+    }
+    if (!node.actionable && node.reason === 'covered') {
+      parts.push('click-via-dom-fallback');
+    }
   }
 
   const flags: string[] = [];
