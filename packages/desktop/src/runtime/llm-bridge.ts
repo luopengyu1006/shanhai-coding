@@ -244,6 +244,12 @@ export function createSessionAwareChatAdapter(
       let n = 0;
       let bytes = 0;
       let firstKind = '';
+      // §stream-observe：记录流总时长与最大 chunk 间隔。
+      //   断流排障的关键缺失数据 —— 旧日志只有「after N chunks」，连流跑了多久、
+      //   断前沉默了多久都不知道，无法区分「网关固定时长扳断」与「随机网络抖动」。
+      const streamStartMs = Date.now();
+      let lastChunkAt = streamStartMs;
+      let maxGapMs = 0;
       // §provider-error-diag：error finish 时记录 status / 正文，避免日志只剩
       //   「chunks=1 first=finish bytes=0」——那无法区分 401 / 429 / 5xx / 序列非法。
       let errStatus: number | undefined;
@@ -251,6 +257,12 @@ export function createSessionAwareChatAdapter(
       try {
         for await (const chunk of link.provider.chatStream(req)) {
           n++;
+          const nowMs = Date.now();
+          if (n > 1) {
+            const gap = nowMs - lastChunkAt;
+            if (gap > maxGapMs) maxGapMs = gap;
+          }
+          lastChunkAt = nowMs;
           if (firstKind === '' && chunk.type) firstKind = chunk.type;
           if (chunk.type === 'text_delta' && typeof chunk.text === 'string')
             bytes += chunk.text.length;
@@ -264,7 +276,7 @@ export function createSessionAwareChatAdapter(
         process.stderr.write(
           `[shanhai:chatAdapter] provider.chat threw after ${n} chunks: ${
             (e as Error).message ?? String(e)
-          }\n`,
+          } | elapsedMs=${Date.now() - streamStartMs} maxGapMs=${maxGapMs}\n`,
         );
         // §llm-resilience P3：只有「尚未产出任何 chunk」才允许降级。
         //   已出内容再切模型 → 用户会看到两段不同回答拼在一起，比直接报错更糟。
@@ -276,6 +288,7 @@ export function createSessionAwareChatAdapter(
       }
       process.stderr.write(
         `[shanhai:chatAdapter] done role=${role} chunks=${n} first=${firstKind} bytes=${bytes}` +
+          ` elapsedMs=${Date.now() - streamStartMs} maxGapMs=${maxGapMs}` +
           (errStatus !== undefined ? ` http=${errStatus}` : '') +
           (errMessage !== undefined ? ` msg=${errMessage.slice(0, 300)}` : '') +
           '\n',

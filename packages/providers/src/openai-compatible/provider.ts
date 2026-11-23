@@ -178,7 +178,7 @@ function buildChatRequestInit(
 ): RequestInit {
   return {
     method: 'POST',
-    headers: jsonHeaders(config),
+    headers: chatStreamHeaders(config),
     body: JSON.stringify(body),
     ...(signal ? { signal } : {}),
   };
@@ -334,7 +334,29 @@ export class OpenAiCompatibleProvider implements ModelProvider {
     //   看不到任何累积的 text/reasoning/tool_calls → §Usage-fallback 永远 emit 0 tokens。
     //   修法：state 在 chatStream 里 new 一次，传给两个 helper。
     const state = createSseState();
-    yield* this.streamParsedChunks(res.body, state, startMs);
+    try {
+      yield* this.streamParsedChunks(res.body, state, startMs);
+    } catch (e) {
+      // §stream-mid-error：**流已开始下发之后**的传输层故障（ECONNRESET / 对端
+      //   重置 / TLS 中断）。重试边界不变 —— 已 yield 过 chunk 就绝不重发，
+      //   否则 UI 会把两段回答拼在一起。
+      //
+      //   旧实现把裸 Error 直接冒泡：orchestrator 判 `e instanceof ShanhaiError`
+      //   为 false → 上报 E_INTERNAL + retryable:false + 「Orchestrator 内部错误」，
+      //   厂商抖动一次任务就死且不可重试，日志里也看不出真实原因。
+      //   现在走 toUpstreamError → ECONNRESET 归类为 ProviderUnavailableError
+      //   （E_PROVIDER_UNAVAILABLE / retryable:true），提示文案与重试策略都正确。
+      if (isAbortError(e, req.signal)) throw e;
+      // §circuit-mid-stream：中途断流同样是「该模型此刻不可用」的证据。
+      //   旧实现只在建连失败时记熔断，拿到 200 后先 recordSuccess，之后断流
+      //   永不计数 → 同一模型反复中途断也不会触发保护。
+      this.circuitBreaker.recordFailure(circuitKey);
+      throw toUpstreamError(e, {
+        providerId: circuitKey.providerId,
+        modelId: circuitKey.modelId,
+        attempts,
+      });
+    }
     yield* this.finalizeStream(state, body.model, promptTokensEstimate, startMs);
   }
 
@@ -348,14 +370,27 @@ export class OpenAiCompatibleProvider implements ModelProvider {
     const lineBuffer = new SseLineBuffer();
     const reader = body.getReader();
 
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      for (const line of lineBuffer.push(decoder.decode(value, { stream: true }))) {
-        for (const c of parseSseLine({ rawLine: line, state }).chunks) {
-          trackFirstDelta(timing, c, startMs);
-          yield c;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        for (const line of lineBuffer.push(decoder.decode(value, { stream: true }))) {
+          for (const c of parseSseLine({ rawLine: line, state }).chunks) {
+            trackFirstDelta(timing, c, startMs);
+            yield c;
+          }
         }
+      }
+    } finally {
+      // §stream-cleanup：正常读完 / 上游断流 / 看门狗 abort / 消费方提前 break
+      //   四种退出都必须放掉 body，否则 socket 停在「已读一半」不归还连接池 ——
+      //   长会话反复断流会持续泄漏连接。
+      //   不 await：abort 场景下 cancel 可能排在卡住的 read() 之后，await 会把
+      //   新的等待点重新引入（与 kernel stream-watchdog 的退出纪律一致）。
+      try {
+        void reader.cancel().catch(() => undefined);
+      } catch {
+        /* swallow —— 清理失败不能盖住真正的上游错误 */
       }
     }
   }
@@ -444,6 +479,24 @@ function jsonHeaders(c: ProviderConfig): Record<string, string> {
   if (c.apiKey) h['authorization'] = `Bearer ${c.apiKey}`;
   if (c.headers) Object.assign(h, c.headers);
   return h;
+}
+
+/**
+ * §sse-accept：chat 流式请求头。
+ *
+ *   请求体恒为 `stream: true`（见 sse.ts buildOpenAiChatBody），但旧实现只发
+ *   content-type + authorization，**没有声明 `accept: text/event-stream`**。
+ *   中间层（ALB / CDN / 反向代理）据此可能按「普通 HTTP 响应」处理 —— 缓冲与
+ *   超时策略都和事件流不同，属于我方可以主动消除的一个干扰变量。
+ *   本仓库 anthropic/provider.ts:314 早已发送该头，此处与之一致。
+ *
+ *   刻意**不复用** jsonHeaders：后者还被 embed()（非流式 embeddings）共用，
+ *   在那里塞 SSE accept 语义错误。listModels / healthCheck 走裸 GET，不涉及。
+ *
+ *   config.headers 若显式设了 accept，以用户配置为准（spread 在后）。
+ */
+function chatStreamHeaders(c: ProviderConfig): Record<string, string> {
+  return { accept: 'text/event-stream', ...jsonHeaders(c) };
 }
 
 function classifyHttpError(status: number): FinishReason {
