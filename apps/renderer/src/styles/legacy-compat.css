@@ -147,6 +147,44 @@
   font-style: normal;
 }
 
+/* §Sidebar-result-badge — 「结果未读」静态徽标。
+   语义：这条会话跑完了，结果你还没看（点进去即消失）。
+
+   视觉：与运行中的呼吸红点同位置（meta 行内），但**静态**、更小、无光晕
+   —— 它是「余韵」，不该抢正在跑的会话的注意力。
+   颜色沿用既有语义令牌：
+     completed   → --zh-ok（绿，完成）
+     failed      → --zh-err（红，失败）
+     interrupted → --zh-ink-mute（灰，中断）
+     attention   → --zh-warn（琥珀，等你回答）
+   形态：小圆点 + 淡色底环，静态不闪。 */
+.session-list .session-result-badge {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  margin-left: 6px;
+  vertical-align: middle;
+  flex-shrink: 0;
+  border-radius: 50%;
+  background: var(--zh-ink-mute);
+}
+.session-list .session-result-badge[data-badge="completed"] {
+  background: var(--zh-ok);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--zh-ok) 22%, transparent);
+}
+.session-list .session-result-badge[data-badge="failed"] {
+  background: var(--zh-err);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--zh-err) 22%, transparent);
+}
+.session-list .session-result-badge[data-badge="interrupted"] {
+  background: var(--zh-ink-mute);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--zh-ink-mute) 18%, transparent);
+}
+.session-list .session-result-badge[data-badge="attention"] {
+  background: var(--zh-warn);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--zh-warn) 24%, transparent);
+}
+
 /* §running-bar-glow — 运行态指示：最左侧 2px 竖杠呼吸式忽明忽暗（朱砂）。
    放在 [data-active] 规则之后，保证「运行中且被选中」的条目也闪烁；
    与 meta 行小红点互补：竖杠负责远处扫视时快速定位哪条在跑。 */

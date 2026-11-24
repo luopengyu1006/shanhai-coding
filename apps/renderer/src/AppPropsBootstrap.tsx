@@ -47,6 +47,7 @@ import { decideRightPaneLive, RIGHT_PANE_DASHBOARD_INTERVAL_MS } from './lib/rig
 import { App, type AppProps } from './main.tsx';
 import { createPermissionActions } from './store/permission-actions.ts';
 import { createPermissionModeActions } from './store/permission-mode-actions.ts';
+import type { SessionResultBadge } from './store/session-store.ts';
 import { orderSessionsForSidebar, selectRunningSessionIds } from './store/session-store.ts';
 import { projectPendingPermission } from './store/store-to-props.ts';
 import { computeSyntheticBudget, syntheticBudgetRunIdFallback } from './store/synthetic-budget.ts';
@@ -1486,6 +1487,9 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
       // §multi-session P5：侧栏运行徽标 / 呼吸竖条依赖 runningSessionIds。
       //   本对象是手工投影，漏掉它 → SessionList 永远拿不到 data-running。
       runningSessionIds: selectRunningSessionIds(state),
+      // §Sidebar-result-badge：结果未读徽标（sessionId → 种类）
+      //   漏掉它 → SessionList 拿不到 resultBadges，完成标识就不显示。
+      sessionResultBadges: state.unreadResults as Readonly<Record<string, SessionResultBadge>>,
       // §human-input §Bug2 §Bug3：把 reducer 已投影的 pendingQuestion 直传给 AppProps。
       //   - reducer 已保证「仅 activeSessionId 匹配时进 projected 字段」
       //   - PendingQuestion.sessionId 字段是真值（来自 question.asked 时所在 session）
@@ -1498,9 +1502,10 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
       // §C+.6：把 store.sessions 投影进 AppProps.sessions，让 SessionList 看到
       //   真实新建的 session（之前 store 没管 → 永远是 emptyProps.sessions=[]，
       //   点「+ 新建」看不到任何变化）。
-      // §Sidebar-running-first：运行中的会话置顶（按 run 启动时间倒序），
-      //   其余会话保持 store 里的稳定顺序（D1 的 mergeSessionList 维护）。
-      sessions: orderSessionsForSidebar(state.sessions, state.runsBySession),
+      // §Sidebar-order-v2：**单一排序键** = 用户可见活跃时间（updatedAt）倒序。
+      //   旧规则「运行中单独置顶」已移除 —— 它会让会话在 run 结束时从顶部掉回原位，
+      //   用户观感是"上下乱跳 / 跑完找不到"。运行态改由红点徽标表达。
+      sessions: orderSessionsForSidebar(state.sessions),
       dashboard: {
         // 旧字段（向后兼容）—— SessionDashboardStore 没就位时由 store.state.dashboard 兜底
         contextUsageRatio: state.dashboard.contextUsageRatio,

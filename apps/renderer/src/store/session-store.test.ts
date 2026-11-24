@@ -19,6 +19,7 @@ import { describe, expect, it } from 'vitest';
 import {
   initialSessionState,
   orderSessionsForSidebar,
+  resultBadgeFromStatus,
   type SessionState,
   selectRunningSessionIds,
   sessionReducer,
@@ -1347,70 +1348,207 @@ describe('selectRunningSessionIds — PLAN P5 侧栏并行徽标', () => {
   });
 });
 
-// §Sidebar-running-first —— 侧栏排序：运行中置顶（按 run 启动时间倒序）
-describe('orderSessionsForSidebar（§Sidebar-running-first）', () => {
-  const S = (id: string) => ({ id });
+// §Sidebar-order-v2 —— 侧栏排序：单一排序键（用户可见活跃时间 updatedAt 倒序）
+describe('orderSessionsForSidebar（§Sidebar-order-v2）', () => {
+  const S = (id: string, updatedAt: string) => ({ id, updatedAt });
 
-  const run = (startedAt: string, status: 'running' | 'completed' = 'running') =>
-    ({
-      runId: `r-${startedAt}` as never,
-      sessionId: 's' as never,
-      text: '',
-      reasoning: '',
-      turns: [],
-      streaming: status === 'running',
-      status,
-      toolCalls: [],
-      startedAt: startedAt as never,
-    }) as never;
-
-  it('无运行中会话 → 顺序完全不变', () => {
-    const sessions = [S('a'), S('b'), S('c')];
-    const out = orderSessionsForSidebar(sessions, {
-      a: [run('2026-01-01T00:00:00.000Z', 'completed')],
-    });
-    expect(out.map((s) => s.id)).toEqual(['a', 'b', 'c']);
-  });
-
-  it('运行中会话置顶，其余保持原相对顺序', () => {
-    const sessions = [S('a'), S('b'), S('c')];
-    const out = orderSessionsForSidebar(sessions, {
-      a: [run('2026-01-01T00:00:00.000Z', 'completed')],
-      b: [run('2026-01-05T00:00:00.000Z')],
-    });
-    // b 置顶；a、c 保持原相对顺序
-    expect(out.map((s) => s.id)).toEqual(['b', 'a', 'c']);
-  });
-
-  it('多个运行中会话：按 startedAt 倒序（最新启动的排最上）', () => {
-    const sessions = [S('a'), S('b'), S('c')];
-    const out = orderSessionsForSidebar(sessions, {
-      a: [run('2026-01-03T00:00:00.000Z')],
-      b: [run('2026-01-09T00:00:00.000Z')],
-      c: [run('2026-01-06T00:00:00.000Z')],
-    });
+  it('按 updatedAt 倒序：最近活跃的排最上', () => {
+    const sessions = [
+      S('a', '2026-01-01T00:00:00.000Z'),
+      S('b', '2026-01-09T00:00:00.000Z'),
+      S('c', '2026-01-05T00:00:00.000Z'),
+    ];
+    const out = orderSessionsForSidebar(sessions);
     expect(out.map((s) => s.id)).toEqual(['b', 'c', 'a']);
   });
 
-  it('runsBySession 缺省 → 顺序不变', () => {
-    const sessions = [S('a'), S('b')];
-    expect(orderSessionsForSidebar(sessions, undefined).map((s) => s.id)).toEqual(['a', 'b']);
+  it('不因「运行中」而置顶 —— 运行态由徽标表达，位置只由活跃时间决定', () => {
+    // 回归：旧规则「运行中置顶」会让会话在 run 结束时从顶部掉回原位。
+    // 现在 a 的活跃时间最新 → 它就在最上，与是否在跑无关。
+    const sessions = [S('a', '2026-01-09T00:00:00.000Z'), S('b', '2026-01-05T00:00:00.000Z')];
+    const out = orderSessionsForSidebar(sessions);
+    expect(out.map((s) => s.id)).toEqual(['a', 'b']);
+  });
+
+  it('同一毫秒 → 按 id 升序兜底（确定性，不抖动）', () => {
+    const same = '2026-01-01T00:00:00.000Z';
+    const sessions = [S('c', same), S('a', same), S('b', same)];
+    const out = orderSessionsForSidebar(sessions);
+    expect(out.map((s) => s.id)).toEqual(['a', 'b', 'c']);
+  });
+
+  it('updatedAt 缺失 / 非法 → 排在有时间的之后', () => {
+    const sessions = [
+      S('a', '2026-01-01T00:00:00.000Z'),
+      S('b', 'not-a-date'),
+      S('c', '2026-01-05T00:00:00.000Z'),
+    ];
+    const out = orderSessionsForSidebar(sessions);
+    expect(out.map((s) => s.id)).toEqual(['c', 'a', 'b']);
   });
 
   it('不修改入参数组（原数组顺序不变）', () => {
-    const sessions = [S('a'), S('b')];
-    orderSessionsForSidebar(sessions, { a: [run('2026-01-05T00:00:00.000Z')] });
+    const sessions = [S('a', '2026-01-01T00:00:00.000Z'), S('b', '2026-01-09T00:00:00.000Z')];
+    orderSessionsForSidebar(sessions);
     expect(sessions.map((s) => s.id)).toEqual(['a', 'b']);
   });
+});
 
-  it('同一会话有多个 run 时取运行中那个的 startedAt', () => {
-    const sessions = [S('a'), S('b')];
-    const out = orderSessionsForSidebar(sessions, {
-      a: [run('2026-01-01T00:00:00.000Z', 'completed'), run('2026-01-09T00:00:00.000Z')],
-      b: [run('2026-01-05T00:00:00.000Z')],
+// §Sidebar-order-v2 —— touchSession：刷新「用户可见活跃时间」
+describe('sessionReducer — touchSession（§Sidebar-order-v2）', () => {
+  const SID_B: SessionId = asSessionId('sess_b_00000000000000000000000000000');
+  const base = (): SessionState => ({
+    ...initialSessionState,
+    sessions: [
+      { id: SID_A, title: '甲', updatedAt: '2026-01-01T00:00:00.000Z' as never },
+      { id: SID_B, title: '乙', updatedAt: '2026-01-02T00:00:00.000Z' as never },
+    ],
+  });
+
+  it('刷新目标会话的 updatedAt，其余不变', () => {
+    const next = sessionReducer(base(), {
+      type: 'touchSession',
+      sessionId: SID_A,
+      at: '2026-01-10T00:00:00.000Z' as never,
     });
-    // a 的运行中 run 更晚 → a 在 b 之上
-    expect(out.map((s) => s.id)).toEqual(['a', 'b']);
+    expect(next.sessions.find((s) => s.id === SID_A)?.updatedAt).toBe('2026-01-10T00:00:00.000Z');
+    expect(next.sessions.find((s) => s.id === SID_B)?.updatedAt).toBe('2026-01-02T00:00:00.000Z');
+  });
+
+  it('刷新后该会话排到最前（最近活跃在顶部）', () => {
+    const next = sessionReducer(base(), {
+      type: 'touchSession',
+      sessionId: SID_A,
+      at: '2026-01-10T00:00:00.000Z' as never,
+    });
+    const ordered = orderSessionsForSidebar(next.sessions);
+    expect(ordered.map((s) => s.id)).toEqual([SID_A, SID_B]);
+  });
+
+  it('同值 → 列表内容不变（不制造无意义渲染）', () => {
+    const s0 = base();
+    const next = sessionReducer(s0, {
+      type: 'touchSession',
+      sessionId: SID_A,
+      at: '2026-01-01T00:00:00.000Z' as never,
+    });
+    expect(next.sessions).toEqual(s0.sessions);
+  });
+
+  it('orphan（会话不在列表）→ no-op，不崩', () => {
+    const s0 = base();
+    const next = sessionReducer(s0, {
+      type: 'touchSession',
+      sessionId: asSessionId('__missing__'),
+      at: '2026-01-10T00:00:00.000Z' as never,
+    });
+    expect(next.sessions).toEqual(s0.sessions);
+  });
+});
+
+// §Sidebar-result-badge — 「结果未读」徽标：标记 / 清除 / 终态映射
+describe('§Sidebar-result-badge — 结果未读徽标', () => {
+  const SID_B: SessionId = asSessionId('sess_b_00000000000000000000000000000');
+
+  describe('resultBadgeFromStatus', () => {
+    it('completed → completed', () => {
+      expect(resultBadgeFromStatus('completed')).toBe('completed');
+    });
+    it('failed / timeout → failed', () => {
+      expect(resultBadgeFromStatus('failed')).toBe('failed');
+      expect(resultBadgeFromStatus('timeout')).toBe('failed');
+    });
+    it('interrupted / budget_exceeded → interrupted', () => {
+      expect(resultBadgeFromStatus('interrupted')).toBe('interrupted');
+      expect(resultBadgeFromStatus('budget_exceeded')).toBe('interrupted');
+    });
+    it('awaiting_user → attention（等你回答，不能静默）', () => {
+      expect(resultBadgeFromStatus('awaiting_user')).toBe('attention');
+    });
+    it('未知 / undefined → null（不猜）', () => {
+      expect(resultBadgeFromStatus(undefined)).toBeNull();
+      expect(resultBadgeFromStatus('whatever' as never)).toBeNull();
+    });
+  });
+
+  describe('sessionResult', () => {
+    it('标记非活跃会话 → 写入 unreadResults', () => {
+      const s = sessionReducer(initialSessionState, {
+        type: 'sessionResult',
+        sessionId: SID_A,
+        badge: 'completed',
+      });
+      expect(s.unreadResults[SID_A]).toBe('completed');
+    });
+
+    it('标记当前正在查看的会话 → 跳过（用户已经看到结果）', () => {
+      let s = sessionReducer(initialSessionState, { type: 'setActive', sessionId: SID_A });
+      s = sessionReducer(s, { type: 'sessionResult', sessionId: SID_A, badge: 'completed' });
+      expect(s.unreadResults[SID_A]).toBeUndefined();
+    });
+
+    it('同值重复标记 → 不制造无意义的新状态', () => {
+      let s = sessionReducer(initialSessionState, {
+        type: 'sessionResult',
+        sessionId: SID_A,
+        badge: 'completed',
+      });
+      const before = s.unreadResults;
+      s = sessionReducer(s, { type: 'sessionResult', sessionId: SID_A, badge: 'completed' });
+      expect(s.unreadResults).toBe(before);
+    });
+
+    it('不同 kind 覆盖旧值（失败覆盖完成）', () => {
+      let s = sessionReducer(initialSessionState, {
+        type: 'sessionResult',
+        sessionId: SID_A,
+        badge: 'completed',
+      });
+      s = sessionReducer(s, { type: 'sessionResult', sessionId: SID_A, badge: 'failed' });
+      expect(s.unreadResults[SID_A]).toBe('failed');
+    });
+  });
+
+  describe('清除时机', () => {
+    it('setActive（用户点进会话）→ 清除该会话的徽标', () => {
+      let s = sessionReducer(initialSessionState, {
+        type: 'sessionResult',
+        sessionId: SID_A,
+        badge: 'completed',
+      });
+      s = sessionReducer(s, { type: 'setActive', sessionId: SID_A });
+      expect(s.unreadResults[SID_A]).toBeUndefined();
+    });
+
+    it('点进别的会话 → 本会话的徽标保留', () => {
+      let s = sessionReducer(initialSessionState, {
+        type: 'sessionResult',
+        sessionId: SID_A,
+        badge: 'completed',
+      });
+      s = sessionReducer(s, { type: 'setActive', sessionId: SID_B });
+      expect(s.unreadResults[SID_A]).toBe('completed');
+    });
+
+    it('sessionResult/clear → 清除指定会话', () => {
+      let s = sessionReducer(initialSessionState, {
+        type: 'sessionResult',
+        sessionId: SID_A,
+        badge: 'completed',
+      });
+      s = sessionReducer(s, { type: 'sessionResult/clear', sessionId: SID_A });
+      expect(s.unreadResults[SID_A]).toBeUndefined();
+    });
+
+    it('removeSession → 一并清掉该会话的徽标', () => {
+      let s = sessionReducer(initialSessionState, {
+        type: 'sessionResult',
+        sessionId: SID_A,
+        badge: 'completed',
+      });
+      s = sessionReducer(s, { type: 'removeSession', sessionId: SID_A });
+      expect(s.unreadResults[SID_A]).toBeUndefined();
+    });
   });
 });
 

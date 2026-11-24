@@ -9,7 +9,13 @@
  *   main.test.tsx 的 <App {...props}/> 直接渲染路径仍可用（store=null 时退化为 props）。
  */
 
-import type { AgentEvent, IpcEventEnvelope, SessionId } from '@shanhai/contracts';
+import type {
+  AgentEvent,
+  IpcEventEnvelope,
+  IsoTimestamp,
+  RunStatus,
+  SessionId,
+} from '@shanhai/contracts';
 import {
   createContext,
   type ReactNode,
@@ -23,6 +29,7 @@ import type { ShanhaiApi } from '../ipc/bridge.ts';
 import {
   createSessionStore,
   initialSessionState,
+  resultBadgeFromStatus,
   type SessionAction,
   type SessionState,
   type SessionStore,
@@ -69,6 +76,43 @@ export function StoreProvider({ api, children }: StoreProviderProps): ReactNode 
           event: env.event as AgentEvent,
           ...(typeof env.seq === 'number' ? { seq: env.seq } : {}),
         });
+        // §Sidebar-order-v2：刷新该会话的「用户可见活跃时间」。
+        //   只在**实时**事件流里做 —— 历史回放 / catch-up 走的是另一条路径
+        //   （useShanhaiActions.loadOnePage 直接 dispatch），不会走到这里。
+        //   这很关键：翻旧账（点开一个老会话拉历史）不应该把老会话顶到列表最上。
+        //
+        //   触发时机（只挑用户能感知的里程碑）：
+        //     - run.completed：这一轮有结论了（无论成功/失败/等待输入）
+        //     - question.asked：需要人类回答 → 该会话"有事要办"
+        //     - error：出错了 → 同上
+        //   **不**在 text.delta / reasoning.delta / tool.call.* 上触发 ——
+        //     那是流式中间态，触发会让侧栏每秒重排一次。
+        const kind = env.event?.kind;
+        if (kind === 'run.completed' || kind === 'question.asked' || kind === 'error') {
+          dispatch({
+            type: 'touchSession',
+            sessionId: env.sessionId,
+            at: env.at as IsoTimestamp,
+          });
+        }
+        // §Sidebar-result-badge：run 结束 → 侧栏出现「结果未读」静态徽标。
+        //   reducer 会自行跳过「当前正在查看的会话」（用户已经看到结果了）。
+        //
+        //   **只走实时事件流** —— 历史回放 / catch-up 走的是另一条路径
+        //   （useShanhaiActions.loadOnePage），不会到这里。
+        //   这很关键：用户点进一个老会话翻历史，不应该让它突然冒出「未读」徽标。
+        if (kind === 'run.completed') {
+          const status = (env.event as { status?: RunStatus }).status;
+          const badge = resultBadgeFromStatus(status);
+          if (badge) {
+            dispatch({ type: 'sessionResult', sessionId: env.sessionId, badge });
+          }
+        }
+        // 新一轮 run 开始 → 上一轮的「未读结果」徽标失效（会话正在跑，
+        //   呼吸红点已经表达状态了，再挂个静态徽标是噪音）。
+        if (kind === 'run.started') {
+          dispatch({ type: 'sessionResult/clear', sessionId: env.sessionId });
+        }
       } catch (e) {
         // eslint-disable-next-line no-console
         console.error('[shanhai:store] 事件处理失败（已隔离，后续事件继续）', env.event?.kind, e);

@@ -29,6 +29,7 @@ import type { McpState } from './mcp-store.ts';
 import type { PermissionState } from './permission-store.ts';
 import type {
   PendingPermission,
+  SessionResultBadge,
   SessionState,
   StoreDashboard,
   StoreMessage,
@@ -97,10 +98,7 @@ function mergeSessionStore(merged: AppProps, sessionStore: SessionState): AppPro
   const activeSid = sessionStore.activeSessionId;
   return {
     ...merged,
-    sessions: orderSessionsForSidebar(
-      deriveSessionsFromStore(sessionStore, merged.sessions),
-      sessionStore.runsBySession,
-    ),
+    sessions: orderSessionsForSidebar(deriveSessionsFromStore(sessionStore, merged.sessions)),
     activeSessionId: sessionStore.activeSessionId ?? merged.activeSessionId,
     busy: sessionStore.busy,
     // P0：per-session 运行态（多会话并行时不再互相禁用输入框）
@@ -123,6 +121,8 @@ function mergeSessionStore(merged: AppProps, sessionStore: SessionState): AppPro
     dashboard: projectDashboard(sessionStore.dashboard, merged.dashboard),
     // docs/PLAN-multi-session-parallel P5：侧栏并行运行徽标——只派生 sid 集合
     runningSessionIds: selectRunningSessionIds(sessionStore),
+    // §Sidebar-result-badge：结果未读徽标（sessionId → 种类）
+    sessionResultBadges: sessionStore.unreadResults as Readonly<Record<string, SessionResultBadge>>,
     // 人工审核：store 的 projected pendingPermission 覆盖 AppProps 基线
     pendingPermission: projectPendingPermission(
       sessionStore.pendingPermission,
@@ -285,13 +285,16 @@ function deriveSessionsFromStore(
   store: SessionState,
   fallback: AppProps['sessions'],
 ): AppProps['sessions'] {
-  const ids = Object.keys(store.messagesBySession) as SessionId[];
-  if (ids.length === 0) return fallback;
+  // §Sidebar-order-v2：**以 store.sessions 为唯一事实源**。
+  //   之前这里取的是 Object.keys(store.messagesBySession) —— 即「哪些会话加载过
+  //   消息」的插入序，与侧栏实际渲染用的 store.sessions 是两套来源，两条投影路径
+  //   会给出不同的会话集合与顺序。
+  if (store.sessions.length === 0) return fallback;
   // 已知 sessionId：保留 fallback 中的 title / updatedAt；fallback 中缺则用占位
   const lookup = new Map(fallback.map((s) => [s.id, s]));
-  return ids.map((id) => {
-    const existing = lookup.get(id);
-    return existing ?? { id, title: id, updatedAt: new Date().toISOString() };
+  return store.sessions.map((s) => {
+    const existing = lookup.get(s.id);
+    return existing ?? { id: s.id, title: s.title, updatedAt: s.updatedAt };
   });
 }
 

@@ -5,9 +5,24 @@
 // ============================================================================
 
 import { type ReactNode, useCallback, useEffect, useRef, useState } from 'react';
+import type { SessionResultBadge } from '../../store/session-store.ts';
 import { HoverTip } from '../overlays/HoverTip.tsx';
 
 const EMPTY_RUNNING_SET: ReadonlySet<string> = new Set();
+
+/** §Sidebar-result-badge：无徽标时的空映射（避免每次渲染新建对象） */
+const EMPTY_BADGE_MAP: Readonly<Record<string, SessionResultBadge>> = {};
+
+/**
+ * §Sidebar-result-badge：徽标种类 → 中文说明（悬浮提示 / aria-label）。
+ *   语义：“这条会话有结果，你还没看”。
+ */
+const RESULT_BADGE_LABEL: Readonly<Record<SessionResultBadge, string>> = {
+  completed: '已完成',
+  failed: '执行失败',
+  interrupted: '已中断',
+  attention: '待你回答',
+};
 
 /** 悬浮提示延迟（ms）。原生 title 在多数平台约 1000ms 才出现，过于迟钝；
  *  这里压到 140ms —— 扫视列表时几乎无感，但移动鼠标路过不会误触发。 */
@@ -25,6 +40,10 @@ export interface SessionListProps {
   /** docs/PLAN-multi-session-parallel P5：并行运行中 sessionId 集合；
    *   渲染侧栏运行中徽标（朱砂小圆点 + 流动光环）。不传视为空集合。 */
   runningIds?: readonly string[];
+  /** §Sidebar-result-badge — sessionId → 结果徽标种类。
+   *   语义：“这条会话有结果，你还没看”。不传视为无徽标。
+   *   - 运行中的会话不显示它（呼吸红点已表达状态） */
+  resultBadges?: Readonly<Record<string, SessionResultBadge>>;
 }
 
 /**
@@ -86,6 +105,7 @@ export function SessionList({
   onDelete,
   onClearAll,
   runningIds,
+  resultBadges,
 }: SessionListProps): ReactNode {
   /** 待确认删除的会话 id（null = 弹窗关闭） */
   const [pendingDeleteId, setPendingDeleteId] = useState<string | null>(null);
@@ -118,9 +138,12 @@ export function SessionList({
   // docs/PLAN-multi-session-parallel P5：把数组转 Set 让 O(1) 查找，
   //   避免大列表 N² 次线性扫描；与 reducer 自然去重的语义对齐（不依赖引用相等）。
   const runningSet: ReadonlySet<string> = runningIds ? new Set(runningIds) : EMPTY_RUNNING_SET;
+  /** §Sidebar-result-badge：结果未读徽标（sessionId → 种类） */
+  const badgeMap = resultBadges ?? EMPTY_BADGE_MAP;
   /** 悬浮提示的内容源 */
   const tipSession = tip ? sessions.find((s) => s.id === tip.sessionId) : undefined;
   const tipRunning = tipSession ? runningSet.has(tipSession.id) : false;
+  const tipBadge = tipSession ? badgeMap[tipSession.id] : undefined;
 
   const handleDeleteConfirm = (): void => {
     if (pendingDeleteId !== null && onDelete) {
@@ -163,6 +186,8 @@ export function SessionList({
       <ul>
         {sessions.map((s) => {
           const isRunning = runningSet.has(s.id);
+          // §Sidebar-result-badge：该会话的「结果未读」徽标（运行中不显示）
+          const resultBadge = badgeMap[s.id];
           return (
             <li
               key={s.id}
@@ -215,6 +240,17 @@ export function SessionList({
                     >
                       <span className="session-running-dot" />
                     </span>
+                  ) : null}
+                  {/* §Sidebar-result-badge：运行结束后的静态「结果未读」标识。
+                      运行中不显示（呼吸红点已表达状态，两者共存是噪音）。 */}
+                  {!isRunning && resultBadge ? (
+                    <span
+                      className="session-result-badge"
+                      data-testid="session-result-badge"
+                      data-badge={resultBadge}
+                      role="img"
+                      aria-label={RESULT_BADGE_LABEL[resultBadge]}
+                    />
                   ) : null}
                   <span className="updated">{formatSessionDate(s.updatedAt)}</span>
                 </span>
@@ -312,6 +348,9 @@ export function SessionList({
               <span className="zh-hover-tip-meta">
                 {formatFullLocalDateTime(tipSession.updatedAt)}
                 {tipRunning ? <span className="zh-hover-tip-running"> · 正在生成</span> : null}
+                {!tipRunning && tipBadge ? (
+                  <span className="zh-hover-tip-running"> · {RESULT_BADGE_LABEL[tipBadge]}</span>
+                ) : null}
               </span>
             ) : null}
           </>

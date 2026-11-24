@@ -64,14 +64,27 @@ describe('applyStoreToProps — store=null fallback', () => {
 });
 
 describe('applyStoreToProps — sessions / activeSessionId 覆盖', () => {
-  it('store 有 messagesBySession → sessions 由 store sessionId 派生', () => {
+  it('store 有 sessions → sessions 由 store.sessions 派生（唯一事实源）', () => {
+    // §Sidebar-order-v2：侧栏的会话集合与顺序只来自 store.sessions。
+    //   之前这里取的是 messagesBySession 的 key（“加载过消息的会话”），
+    //   与实际渲染用的 store.sessions 是两套来源 → 两条投影路径结果不一致。
     const base = makeBaseProps();
     const store = makeStore({
-      messagesBySession: { [SID_A]: [], [SID_B]: [] },
+      sessions: [
+        { id: SID_A, title: '甲', updatedAt: '2026-10-12T10:00:00.000Z' as never },
+        { id: SID_B, title: '乙', updatedAt: '2026-10-12T11:00:00.000Z' as never },
+      ],
     });
     const merged = applyStoreToProps(base, store);
     expect(merged.sessions.length).toBe(2);
     expect(merged.sessions.map((s) => s.id).sort()).toEqual([SID_A, SID_B].sort());
+  });
+
+  it('store.sessions 为空 → 回退到 base.sessions', () => {
+    const base = makeBaseProps();
+    const store = makeStore({ messagesBySession: { [SID_A]: [], [SID_B]: [] } });
+    const merged = applyStoreToProps(base, store);
+    expect(merged.sessions).toEqual(base.sessions);
   });
 
   it('store.activeSessionId 覆盖 base.activeSessionId', () => {

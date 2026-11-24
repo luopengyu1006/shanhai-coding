@@ -591,6 +591,10 @@ export function useShanhaiActions(
         const deferBubble =
           running && (mode === 'steer' || (mode === 'auto' && sendPayload.length === 0));
         if (!deferBubble) appendMessage(sid, makeMessage('user', displayText, attachmentList));
+        // §Sidebar-order-v2：用户发消息 → 刷新该会话的「用户可见活跃时间」
+        //   → 它在侧栏排到最前（最近活跃的会话在顶部）。
+        //   配合 run.completed 的刷新，跑完后它仍在顶部附近，**不会掉回下面**。
+        store?.dispatch({ type: 'touchSession', sessionId: sid });
         // §C+.7：取首条 user 文本（这里实际上就是 `value`，但走 store 读以防后续扩展），
         //   触发一次「标题生成」—— IPC 成功用回返的标题；失败走 renderer stub fallback。
         const sidState = store?.getState();
@@ -1457,11 +1461,22 @@ function useMemoRef<T>(value: T): { current: T } {
 type SessionStoreLike = ReturnType<typeof useSessionStoreHandle>;
 
 /**
+ * §Sidebar-order-v2：会话列表单页上限（后端 history.list 的 limit）。
+ *   作用：mergeSessionList 判断「后端这一页是否被截断」——
+ *   拉满 limit 时，不能把「没出现在这一页」的会话当成已删除。
+ */
+const SESSION_LIST_LIMIT = 200;
+
+/**
  * §sidebar-order — 侧栏排序的稳定比较器：updatedAt DESC，id ASC 兜底。
  *
+ *   仅用于**新发现**的会话之间的相对次序（它们要插到列表头部）。
+ *   注意：不用它给整个列表排序 —— 列表的排序键是本地维护的
+ *   「用户可见活跃时间」（见 SessionListItem.updatedAt），
+ *   后端 updated_at 每个 delta 都变，不能直接当排序键。
+ *
  *   后端 `ORDER BY updated_at DESC` 没有第二排序键：同一毫秒创建（远程同步 /
- *   批量恢复）的会话在多次查询间相对顺序不保证稳定，轮询时会来回互换。
- *   这里在 renderer 再排一次，用 id 做确定性兜底，彻底消除同位抖动。
+ *   批量恢复）的会话在多次查询间相对顺序不保证稳定 → 用 id 做确定性兜底。
  */
 function compareSessionItems(a: SessionListItem, b: SessionListItem): number {
   const ta = Date.parse(a.updatedAt);
@@ -1474,19 +1489,21 @@ function compareSessionItems(a: SessionListItem, b: SessionListItem): number {
 }
 
 /**
- * §sidebar-order-stability — 轮询刷新时的列表合并（保持顺序稳定）。
+ * §Sidebar-order-v2 — 轮询刷新时的列表合并（**字段补丁，绝不重排**）。
  *
- *   背景（真实问题）：运行中的会话，其 updated_at 会被每个 delta 刷新 →
- *     每 3s 轮询判定「列表变了」→ setSessions → 按 updatedAt DESC 重排 →
- *     **运行中的会话被顶到列表最上，整个侧栏看起来在跳**。
+ *   背景（两个真实问题）：
+ *     1. 运行中的会话，其 updated_at 会被每个 delta 刷新 → 每 3s 轮询都判定
+ *        「列表变了」→ setSessions 整数组替换 → 侧栏重渲染 + 日期闪烁 +
+ *        **主区跟着重渲染**（用户观感：当前会话「重新加载了一下」）。
+ *     2. 旧规则在 id 集合变化时直接采用后端顺序（updated_at DESC），
+ *        与本地「活跃时间」是两套排序规则 → 侧栏顺序与显示日期互相打架。
  *
- *   语义拆解：侧栏顺序表达的是「会话的相对位置」，不是「最后活动时间的实时排名」。
- *   updatedAt 的高频抖动不应该驱动重排 —— 只有会话**新增 / 删除**才改变顺序。
- *
- *   规则：
- *     - id 集合不同（新增 / 删除）→ 采用新顺序（incoming 已按 updatedAt DESC 排好）。
- *     - id 集合相同 → **保持当前顺序**，只更新 title / updatedAt / workspaceRoot。
- *       （日期标签仍会刷新，但列表不会跳动。）
+ *   现在的规则：
+ *     - 新增会话 → 插到**头部**（不采用后端整体顺序）
+ *     - 删除会话 → 移除（列表被 limit 截断时除外 —— 那不是删除）
+ *     - 其余会话 → **保持当前相对顺序**，只刷新 title / workspaceRoot
+ *     - **不写 updatedAt** → 排序键只由 touchSession 驱动（用户可见里程碑），
+ *       轮询不再制造排序抖动，也不再触发无意义 dispatch。
  *
  *   @returns changed = 是否需要 dispatch（字段无变化则不触发重渲染）
  */
@@ -1498,33 +1515,55 @@ export function mergeSessionList(
     return { changed: incoming.length > 0, sessions: [...incoming] };
   }
   const incomingById = new Map(incoming.map((s) => [s.id, s] as const));
-  // id 集合不同 → 顺序需要重排（新增 / 删除会话）
-  const sameIdSet =
-    incoming.length === current.length && current.every((c) => incomingById.has(c.id));
-  if (!sameIdSet) {
-    return { changed: true, sessions: [...incoming] };
-  }
-  // id 集合相同 → 保持当前顺序，只刷新字段
-  let changed = false;
-  const next = current.map((c) => {
+  const currentIds = new Set(current.map((s) => s.id));
+
+  // §Sidebar-order-v2：轮询是「字段补丁」，不是「重排」。
+  //   增：新会话插到头部（彼此按后端 updatedAt 倒序）
+  //   删：后端不再返回的会话移除（但列表可能被 limit 截断 → 那不是删除，见下）
+  //   改：只刷新 title / workspaceRoot
+  //   **不动 updatedAt** —— 后端 updated_at 每个 delta 都变（流式输出时每 3s 变一次），
+  //   把它写回本地会让排序键高频抖动 → 侧栏看起来在跳、且整数组替换导致主区重渲染。
+  //   本地 updatedAt 的唯一写入方是 touchSession（用户可见的里程碑）。
+  const added = incoming.filter((s) => !currentIds.has(s.id));
+  // 后端 list 有 limit → 拉满时不能把「没出现在这一页」的会话当成已删除。
+  const listTruncated = incoming.length >= SESSION_LIST_LIMIT;
+
+  let changed = added.length > 0;
+  const next: SessionListItem[] = [];
+
+  // 新会话插到头部（彼此按后端 updatedAt 倒序）
+  for (const s of [...added].sort(compareSessionItems)) next.push(s);
+
+  // 已有会话：保持当前相对顺序，只刷新字段
+  for (const c of current) {
     const fresh = incomingById.get(c.id);
-    if (!fresh) return c;
+    if (!fresh) {
+      // 后端这一页没返回它 —— 可能是真被删了，也可能是被 limit 截断。
+      // 截断时**保留**（宁可列表里多一条旧的，也不能让用户的会话凭空消失）。
+      if (!listTruncated) {
+        changed = true;
+        continue;
+      }
+      next.push(c);
+      continue;
+    }
     const sameTitle = fresh.title === c.title;
-    const sameUpdatedAt = fresh.updatedAt === c.updatedAt;
     const sameRoot = (fresh.workspaceRoot ?? '') === (c.workspaceRoot ?? '');
-    if (sameTitle && sameUpdatedAt && sameRoot) return c;
+    if (sameTitle && sameRoot) {
+      next.push(c);
+      continue;
+    }
     changed = true;
-    return {
+    next.push({
       ...c,
       title: fresh.title,
-      updatedAt: fresh.updatedAt,
       ...(fresh.workspaceRoot !== undefined
         ? { workspaceRoot: fresh.workspaceRoot }
         : c.workspaceRoot !== undefined
           ? { workspaceRoot: c.workspaceRoot }
           : {}),
-    };
-  });
+    });
+  }
   return { changed, sessions: changed ? next : [...current] };
 }
 
@@ -1532,7 +1571,7 @@ export function mergeSessionList(
 async function fetchSessionItems(api: ShanhaiApi): Promise<SessionListItem[]> {
   const res = await api.invoke(
     'shanhai.session.history.list',
-    { includeArchived: false, limit: 200 },
+    { includeArchived: false, limit: SESSION_LIST_LIMIT },
     cryptoRandomId(),
   );
   if (!res.ok || !res.result) return [];

@@ -41,6 +41,17 @@ import type {
 import { splitThinkTags } from '../lib/think-tags.ts';
 
 /**
+ * §Sidebar-result-badge — 从一个 Record 里删掉某个 key，返回新对象（不改原对象）。
+ *   不存在该 key 时返回原引用（避免制造无意义的新对象 / 重渲染）。
+ */
+function omitKey<T>(rec: Record<string, T>, key: string): Record<string, T> {
+  if (!(key in rec)) return rec;
+  const { [key]: _dropped, ...rest } = rec;
+  void _dropped;
+  return rest;
+}
+
+/**
  * §M4-18-a：用户消息携带的附件视图（仅用于气泡回显）。
  *   - image：dataUrl 直接给 <img>（历史回放时从 message.parts 还原）
  *   - text：文本附件不回显全文（text 附件已内联进 StoreMessage.text）
@@ -110,13 +121,56 @@ export interface StoreMessage {
 export interface SessionListItem {
   id: SessionId;
   title: string;
-  /** ISO 字符串，最近一次活动（创建 / 用户消息 / assistant 完成） */
+  /**
+   * ISO 字符串，**用户可见活跃时间** —— 侧栏唯一的排序键，也是列表里显示的日期。
+   *
+   *   §Sidebar-order-v2 语义（重要，别再当"最后写入时间"用）：
+   *   - 只在**用户能感知的里程碑**被刷新：发消息 / run 完成 / 需要人类输入。
+   *   - **不**在 delta 流式、工具调用中间态、轮询读回的 updated_at 上刷新。
+   *   - 排序与显示都用它 → 侧栏顺序 = "最近活跃"，且不会因流式输出而抖动。
+   */
   updatedAt: IsoTimestamp;
   /**
    * 会话绑定的项目目录（多项目并行：每条会话一个目录）。
    *   缺失 = 旧数据 / 尚未绑定（UI 显示「未绑定」）。
    */
   workspaceRoot?: string;
+}
+
+/**
+ * §Sidebar-result-badge — 侧栏「结果徽标」的种类。
+ *
+ *   - 'completed'  : 正常跑完
+ *   - 'failed'     : 失败 / 超时
+ *   - 'interrupted': 被中断 / 预算超限
+ *   - 'attention'  : 跑完但卡在「等你回答」（awaiting_user）
+ *
+ *   语义：徽标 = “这条会话有结果，你还没看”。
+ *   运行中不算在内（运行中已有呼吸红点，见 runningIds）。
+ */
+export type SessionResultBadge = 'completed' | 'failed' | 'interrupted' | 'attention';
+
+/**
+ * §Sidebar-result-badge — 把 run 终态映射成侧栏徽标种类。
+ *   - 未知值 → null（不猜，宁可不给标识）
+ */
+export function resultBadgeFromStatus(status: RunStatus | undefined): SessionResultBadge | null {
+  switch (status) {
+    case 'completed':
+      return 'completed';
+    case 'failed':
+    case 'timeout':
+      return 'failed';
+    case 'interrupted':
+    case 'budget_exceeded':
+      return 'interrupted';
+    case 'awaiting_user':
+      // run 暂停等人类输入 —— 不是“完成”，但也不能静默：
+      // 用户需要知道这条会话在等他回答。
+      return 'attention';
+    default:
+      return null;
+  }
 }
 
 /** §v1.83：单次工具调用累计（按 toolCallId 合并 started → progress → completed） */
@@ -285,6 +339,16 @@ export interface SessionState {
    */
   todosBySession: Record<SessionId, readonly TodoListItem[]>;
   /**
+   * §Sidebar-result-badge — 各会话「有未读结果」的徽标状态。
+   *
+   *   语义：徽标 = “这条会话跑完了，结果你还没看”。
+   *   - 写入：实时 run 结束，且该会话**不是**当前查看的会话
+   *   - 清除：用户点进该会话（setActive）/ 新一轮 run 开始 / 会话被删
+   *
+   *   真相源在 renderer 进程内（不落库）—— 重启后未读标记自然消失。
+   */
+  unreadResults: Record<SessionId, SessionResultBadge>;
+  /**
    * 工作区入口闸门——顶栏项目切换器的可用态。
    *   'open'   = 无活动会话，可选目录给下一个新会话
    *   'locked' = 有活动会话，会话已绑定项目目录；顶栏只让看不让切
@@ -318,6 +382,23 @@ export type SessionAction =
   | { type: 'addSession'; item: SessionListItem }
   | { type: 'removeSession'; sessionId: SessionId }
   | { type: 'setSessions'; sessions: SessionListItem[] }
+  /**
+   * §Sidebar-order-v2：刷新会话的「用户可见活跃时间」。
+   *   - 调用方只在**用户能感知的里程碑**调它（发消息 / run 完成 / 需要人类输入）。
+   *   - delta 流式、轮询读回 → **不调**（否则侧栏会被高频抖动驱动重排）。
+   *   - 会话不在列表里（orphan）→ no-op，等下次 list 同步。
+   */
+  | { type: 'touchSession'; sessionId: SessionId; at?: IsoTimestamp }
+  /**
+   * §Sidebar-result-badge — 标记某会话「有未读结果」。
+   *   只由**实时**事件流调用（use-session-store.tsx 的 api.onEvent）——
+   *   历史回放 / catch-up 走另一条路径，不会误标
+   *   （否则用户点进会话翻历史，徽标又冒出来）。
+   *   reducer 会自行跳过「当前正在查看的会话」（用户已经看到结果）。
+   */
+  | { type: 'sessionResult'; sessionId: SessionId; badge: SessionResultBadge }
+  /** §Sidebar-result-badge — 清除某会话的未读结果徽标 */
+  | { type: 'sessionResult/clear'; sessionId: SessionId }
   | { type: 'updateSessionTitle'; patch: SessionTitleUpdate }
   /** 会话改绑项目目录（session.setWorkspace 成功后同步侧栏 / 顶栏） */
   | {
@@ -374,6 +455,7 @@ export const initialSessionState: SessionState = {
   pendingPermission: null,
   pendingInputsBySession: {},
   todosBySession: {},
+  unreadResults: {},
   workspaceGate: 'open',
   lastAction: null,
 };
@@ -549,6 +631,9 @@ export function sessionReducer(state: SessionState, action: SessionAction): Sess
       //   切回 null（无可用会话 / 全部删除）⇒ open。
       //   reducer 同步翻转比 useEffect 包一层 reactivity 更稳：
       //   store subscribe 直接覆盖 useState，避免切会话瞬间输入框 / 切换器闪烁。
+      //
+      // §Sidebar-result-badge：用户点进某会话 → 该会话的「未读结果」徽标清除。
+      //   （用户已经看到结果了，继续挂着就是噪音。）
       return {
         ...state,
         activeSessionId: action.sessionId,
@@ -560,9 +645,40 @@ export function sessionReducer(state: SessionState, action: SessionAction): Sess
           action.sessionId !== null
             ? (state.pendingPermissionsBySession[action.sessionId] ?? null)
             : null,
+        unreadResults:
+          action.sessionId !== null && state.unreadResults[action.sessionId] !== undefined
+            ? omitKey(state.unreadResults, action.sessionId)
+            : state.unreadResults,
         workspaceGate: action.sessionId !== null ? 'locked' : 'open',
         lastAction: 'setActive',
       };
+    case 'sessionResult': {
+      // §Sidebar-result-badge：标记「有未读结果」。
+      //   - 当前正在查看的会话 → 不标（用户已经看着呢）
+      //   - 同值 → no-op（不制造无意义渲染）
+      if (state.activeSessionId === action.sessionId) {
+        return { ...state, lastAction: 'sessionResult(active-skip)' };
+      }
+      if (state.unreadResults[action.sessionId] === action.badge) {
+        return { ...state, lastAction: 'sessionResult(noop)' };
+      }
+      return {
+        ...state,
+        unreadResults: { ...state.unreadResults, [action.sessionId]: action.badge },
+        lastAction: 'sessionResult',
+      };
+    }
+    case 'sessionResult/clear': {
+      // §Sidebar-result-badge：清除未读标记。
+      if (state.unreadResults[action.sessionId] === undefined) {
+        return { ...state, lastAction: 'sessionResult/clear(noop)' };
+      }
+      return {
+        ...state,
+        unreadResults: omitKey(state.unreadResults, action.sessionId),
+        lastAction: 'sessionResult/clear',
+      };
+    }
     case 'addSession': {
       // §C+.6：按 id 去重（同 sid 重复 addSession 仅更新时间戳）
       // §sidebar-order：新会话插到**头部**。后端 list 按 updated_at DESC 排序，
@@ -600,6 +716,8 @@ export function sessionReducer(state: SessionState, action: SessionAction): Sess
         pendingPermissionsBySession: restPermPending,
         pendingInputsBySession: restPendingInputs,
         todosBySession: restTodos,
+        // §Sidebar-result-badge：会话删除 → 一并清掉它的未读结果标记
+        unreadResults: omitKey(state.unreadResults, action.sessionId),
         pendingQuestion: becomingActive ? null : state.pendingQuestion,
         pendingPermission: becomingActive ? null : state.pendingPermission,
         workspaceGate: becomingActive ? 'open' : state.workspaceGate,
@@ -636,6 +754,20 @@ export function sessionReducer(state: SessionState, action: SessionAction): Sess
     }
     case 'setSessions':
       return { ...state, sessions: [...action.sessions], lastAction: 'setSessions' };
+    case 'touchSession': {
+      // §Sidebar-order-v2：刷新用户可见活跃时间（侧栏排序键 + 显示日期）。
+      //   - 只改 updatedAt，**不动 sessions 数组顺序** —— 顺序由 orderSessionsForSidebar
+      //     派生排序（见该函数），reducer 保持"插入序稳定"这一不变式。
+      //   - 同值 → no-op（不 dispatch，避免无意义重渲染）。
+      //   - orphan（会话不在列表里）→ no-op，等下次 list 同步时带上真实时间。
+      const idx = state.sessions.findIndex((s) => s.id === action.sessionId);
+      if (idx < 0) return { ...state, lastAction: 'touchSession(orphan)' };
+      const cur = state.sessions[idx] as SessionListItem;
+      const at = action.at ?? (new Date().toISOString() as IsoTimestamp);
+      if (cur.updatedAt === at) return { ...state, lastAction: 'touchSession(noop)' };
+      const next = state.sessions.map((s, i) => (i === idx ? { ...s, updatedAt: at } : s));
+      return { ...state, sessions: next, lastAction: 'touchSession' };
+    }
     case 'updateSessionTitle': {
       // §C+.7：标题生成回写（保留 updatedAt 不动，仅替换 title）
       const idx = state.sessions.findIndex((s) => s.id === action.patch.sessionId);
@@ -1386,56 +1518,44 @@ export function selectRunningSessionIds(state: SessionState): SessionId[] {
 }
 
 /**
- * §Sidebar-running-first — 侧栏排序：运行中的会话置顶，按 run 启动时间倒序。
+ * §Sidebar-order-v2 — 侧栏排序：**单一排序键** = 用户可见活跃时间（updatedAt）倒序。
  *
- *   背景（D1 的补齐）：D1 让「updatedAt 抖动不再驱动重排」，解决了侧栏跳动，
- *   但副作用是运行中的会话不再自动冒到顶部 —— 只靠一个小圆点徽标提示太弱。
- *   多任务并行时，用户需要一眼看到「现在有哪些在跑」。
+ *   为什么去掉「运行中单独置顶」分组（§Sidebar-running-first 的老规则）：
+ *     老规则让运行中的会话跳到最前，run 一结束又落回原位 —— 用户观感是
+ *     「会话上下乱跳 / 跑完就找不到了」。根因是**存在两套互相打架的排序规则**：
+ *       规则 A：运行中 → 置顶
+ *       规则 B：其余 → 按 store 的冻结顺序
+ *     现在只剩一条规则（按活跃时间），位置变化就一定对应「真的活跃了」，
+ *     不会再出现"为了置顶而置顶"的上→下位移。
  *
- *   排序规则：
- *     1. 运行中的会话（存在 status==='running' 的 run）排在最前；
- *     2. 运行中的会话之间，按**当前 run 的 startedAt 倒序**（最新启动的在最上）；
- *     3. 非运行中的会话，**保持原有相对顺序不变**（D1 的稳定序）。
+ *   运行态改由**已有的红点徽标**表达（session-running-badge），不参与排序 ——
+ *     徽标是"状态"，位置是"顺序"，两者分离后互不干扰。
  *
- *   为什么用 run.startedAt 而不是 session.updatedAt：
- *     updatedAt 会被每个 delta 刷新 → 用它排序就等于回到 D1 修掉的老问题
- *     （运行中的会话每 3s 顶到最上 / 顺序乱跳）。startedAt 在 run 生命周期内
- *     恒定，是稳定的排序信号。
+ *   排序键 updatedAt 的刷新时机（见 SessionListItem.updatedAt 注释）：
+ *     只在发消息 / run 完成 / 需要人类输入时刷新 → 稳定且符合直觉。
  *
  *   注：本函数是**派生排序**，不改动 store 里的 sessions 数组顺序 ——
- *     store 顺序仍由 D1 的 mergeSessionList 维护（增删时才重排），
- *     两者互不打架。
+ *     reducer 侧的 sessions 保持"插入序稳定"这一不变式，排序只在这里发生。
+ *
+ *   @param sessions 会话条目（需带 updatedAt）
+ *   @returns 按 updatedAt 倒序的新数组；时间相同/缺失时按 id 升序兜底（确定性）
  */
-export function orderSessionsForSidebar<T extends { id: string }>(
+export function orderSessionsForSidebar<T extends { id: string; updatedAt?: string }>(
   sessions: readonly T[],
-  runsBySession: Record<string, readonly RunRecord[]> | undefined,
 ): T[] {
-  if (!runsBySession) return [...sessions];
-  // 运行中会话 → 其当前 run 的 startedAt（取最晚的一个 run）
-  const runningStartedAt = new Map<string, number>();
-  for (const [sid, runs] of Object.entries(runsBySession)) {
-    let latest: number | null = null;
-    for (const r of runs) {
-      if (r.status !== 'running') continue;
-      const ms = Date.parse(r.startedAt);
-      const v = Number.isFinite(ms) ? ms : 0;
-      if (latest === null || v > latest) latest = v;
-    }
-    if (latest !== null) runningStartedAt.set(sid, latest);
-  }
-  if (runningStartedAt.size === 0) return [...sessions];
-
   const decorated = sessions.map((s, index) => {
-    const ms = runningStartedAt.get(s.id);
-    return { s, index, running: ms !== undefined, ms: ms ?? 0 };
+    const ms = Date.parse(s.updatedAt ?? '');
+    return { s, index, ms: Number.isFinite(ms) ? ms : null };
   });
   decorated.sort((a, b) => {
-    // 运行中优先
-    if (a.running !== b.running) return a.running ? -1 : 1;
-    // 运行中之间：启动时间倒序（最新启动的排最上）
-    if (a.running && a.ms !== b.ms) return b.ms - a.ms;
-    // 其余：保持原有相对顺序（D1 的稳定序）
-    return a.index - b.index;
+    // 有时间的排在无时间的前面
+    if (a.ms === null && b.ms === null) return a.index - b.index;
+    if (a.ms === null) return 1;
+    if (b.ms === null) return -1;
+    // 时间倒序（最近活跃的在上）
+    if (a.ms !== b.ms) return b.ms - a.ms;
+    // 同一毫秒 → 按 id 升序兜底（确定性，避免同位抖动）
+    return a.s.id < b.s.id ? -1 : a.s.id > b.s.id ? 1 : a.index - b.index;
   });
   return decorated.map((d) => d.s);
 }

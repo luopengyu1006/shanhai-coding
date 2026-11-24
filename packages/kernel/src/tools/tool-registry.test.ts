@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import {
   CORE_TOOL_NAMES,
   makeDefaultCriteria,
+  PROTECTED_HUMAN_INPUT_TOOL_PATTERN,
   PROTECTED_MCP_TOOL_PATTERN,
   PROTECTED_TERMINAL_TOOL_PATTERN,
   ToolRegistry,
@@ -346,5 +347,61 @@ describe('2026-11-19：终端交互链工具不被 schema 预算裁剪', () => {
     expect(PROTECTED_TERMINAL_TOOL_PATTERN.test('terminal_status')).toBe(false);
     expect(PROTECTED_TERMINAL_TOOL_PATTERN.test('terminal_kill')).toBe(false);
     expect(PROTECTED_TERMINAL_TOOL_PATTERN.test('terminal_list')).toBe(false);
+  });
+});
+
+describe('2026-11-20：人机交互链工具不被 schema 预算裁剪', () => {
+  it('预算极小时 filler 被裁，ask_user/finish_run 仍保留', () => {
+    const r = new ToolRegistry();
+    const big = {
+      inputSchema: { type: 'object', description: 'x'.repeat(20_000) },
+    } as Partial<ToolManifest>;
+    const stages = ['explore', 'implement', 'verify'];
+    for (const name of ['ask_user', 'finish_run']) {
+      r.register(tool(name, 'read', stages, [], big));
+    }
+    r.register(tool('filler_a', 'read', stages, [], big));
+    r.register(tool('filler_b', 'read', stages, [], big));
+
+    const res = r.select(makeDefaultCriteria({ maxSchemaTokens: 1_000 as never }));
+    const names = res.tools.map((t) => t.manifest.name);
+    expect(names).toContain('ask_user');
+    expect(names).toContain('finish_run');
+    expect(names).not.toContain('filler_a');
+    expect(names).not.toContain('filler_b');
+  });
+
+  it('MCP 工具挤占预算时 ask_user 仍保留（回归：ask_user 缺失事故）', () => {
+    // 事故复现：maxSchemaTokens=6000，内置工具 + 11 个 MCP 浏览器工具
+    //   → schema tokens 4984 → 5948 → ask_user/finish_run 被裁。
+    //   本例用「大 schema 的 MCP 工具」模拟挤占者，断言内置交互链不受影响。
+    const r = new ToolRegistry();
+    const big = {
+      inputSchema: { type: 'object', description: 'x'.repeat(4_000) },
+    } as Partial<ToolManifest>;
+    const stages = ['explore', 'implement', 'verify'];
+    for (const name of ['ask_user', 'finish_run']) {
+      r.register(tool(name, 'read', stages, [], big));
+    }
+    for (const name of [
+      'mcp__browser__browser_navigate',
+      'mcp__browser__browser_snapshot',
+      'mcp__browser__browser_click',
+    ]) {
+      r.register(tool(name, 'read', stages, ['mcp'], big));
+    }
+
+    const res = r.select(makeDefaultCriteria({ maxSchemaTokens: 1_000 as never }));
+    const names = res.tools.map((t) => t.manifest.name);
+    expect(names).toContain('ask_user');
+    expect(names).toContain('finish_run');
+  });
+
+  it('保护名单精确匹配，不误伤其他工具', () => {
+    expect(PROTECTED_HUMAN_INPUT_TOOL_PATTERN.test('ask_user')).toBe(true);
+    expect(PROTECTED_HUMAN_INPUT_TOOL_PATTERN.test('finish_run')).toBe(true);
+    expect(PROTECTED_HUMAN_INPUT_TOOL_PATTERN.test('ask_user_helper')).toBe(false);
+    expect(PROTECTED_HUMAN_INPUT_TOOL_PATTERN.test('report_progress')).toBe(false);
+    expect(PROTECTED_HUMAN_INPUT_TOOL_PATTERN.test('todo_write')).toBe(false);
   });
 });

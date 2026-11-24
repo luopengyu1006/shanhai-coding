@@ -99,6 +99,68 @@ describe('components/session/SessionList', () => {
     );
     expect(html).not.toContain('session-running-badge');
   });
+
+  // §Sidebar-result-badge：运行结束后的静态「结果未读」标识
+  it('resultBadges 内会话渲染静态徽标 + data-badge', () => {
+    const html = renderToStaticMarkup(
+      <SessionList
+        sessions={sessions}
+        activeSessionId="a"
+        onSelect={() => undefined}
+        onCreate={() => undefined}
+        resultBadges={{ b: 'completed' }}
+      />,
+    );
+    expect(html).toContain('session-result-badge');
+    expect(html).toContain('data-badge="completed"');
+    // 只有 b 有徽标，a 没有
+    expect(html.match(/data-testid="session-result-badge"/g)).toHaveLength(1);
+  });
+
+  it('resultBadges 未传 → 无结果徽标', () => {
+    const html = renderToStaticMarkup(
+      <SessionList
+        sessions={sessions}
+        activeSessionId="a"
+        onSelect={() => undefined}
+        onCreate={() => undefined}
+      />,
+    );
+    expect(html).not.toContain('session-result-badge');
+  });
+
+  it('运行中的会话不显示结果徽标（呼吸红点已表达状态）', () => {
+    const html = renderToStaticMarkup(
+      <SessionList
+        sessions={sessions}
+        activeSessionId="a"
+        onSelect={() => undefined}
+        onCreate={() => undefined}
+        runningIds={['b']}
+        resultBadges={{ b: 'completed' }}
+      />,
+    );
+    // b 正在跑 → 只有呼吸徽标，没有静态结果徽标
+    expect(html).toContain('session-running-badge');
+    expect(html).not.toContain('session-result-badge');
+  });
+
+  it('四种徽标 kind 各自带 data-badge', () => {
+    const html = renderToStaticMarkup(
+      <SessionList
+        sessions={[
+          { id: 'a', title: 'A', updatedAt: '2026-10-13T10:00:00.000Z' },
+          { id: 'b', title: 'B', updatedAt: '2026-10-13T11:00:00.000Z' },
+        ]}
+        activeSessionId={null}
+        onSelect={() => undefined}
+        onCreate={() => undefined}
+        resultBadges={{ a: 'completed', b: 'failed' }}
+      />,
+    );
+    expect(html).toContain('data-badge="completed"');
+    expect(html).toContain('data-badge="failed"');
+  });
 });
 
 // ─── §C+.7 — formatSessionDate（紧凑日期格式） ───────────────────────────

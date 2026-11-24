@@ -71,6 +71,7 @@ import type { ShanhaiApi } from './ipc/bridge.ts';
 import { type InputAttachment, makeBrowserPreviewFrameAttachment } from './lib/attachments.ts';
 import { copyText } from './lib/resource-client.ts';
 import { useDensity } from './lib/use-density.ts';
+import type { SessionResultBadge } from './store/session-store.ts';
 
 export interface YoloRiskItem {
   key: string;
@@ -92,6 +93,16 @@ export interface AppProps {
   // docs/PLAN-multi-session-parallel P5：并行运行中 sessionId 集合（侧栏徽标 + tab 状态）；
   //   由 store-to-props.mergeSessionStore 从 runsBySession.streaming 派生。
   runningSessionIds?: readonly string[];
+  /**
+   * §Sidebar-result-badge — sessionId → 结果徽标种类。
+   *   语义：“这条会话有结果，你还没看”（点进会话即清除）。
+   *   - completed：正常跑完
+   *   - failed：失败 / 超时
+   *   - interrupted：被中断 / 预算超限
+   *   - attention：跑完但卡在等你回答
+   *   由 store.unreadResults 投影（见 store-to-props / AppPropsBootstrap）。
+   */
+  sessionResultBadges?: Readonly<Record<string, SessionResultBadge>>;
   /**
    * P0/P1：当前 active session 是否有 run 在跑（per-session，不是全局 busy）。
    *   InputBox / ModelSwitcher 用它 —— 多会话并行时 A 在跑不影响 B 的输入。
@@ -1104,6 +1115,8 @@ function ZhLeftSidebar(props: {
   onDeleteSession?: ((id: string) => void) | undefined;
   onClearAllSessions?: (() => void) | undefined;
   runningSessionIds?: readonly string[];
+  /** §Sidebar-result-badge — 结果未读徽标（透传给 SessionList） */
+  sessionResultBadges?: Readonly<Record<string, SessionResultBadge>>;
 }): ReactNode {
   return (
     <aside className="zh-sidebar zh-sidebar--left">
@@ -1159,6 +1172,7 @@ function ZhLeftSidebar(props: {
           {...(props.onDeleteSession ? { onDelete: props.onDeleteSession } : {})}
           {...(props.onClearAllSessions ? { onClearAll: props.onClearAllSessions } : {})}
           {...(props.runningSessionIds ? { runningIds: props.runningSessionIds } : {})}
+          {...(props.sessionResultBadges ? { resultBadges: props.sessionResultBadges } : {})}
         />
       </div>
     </aside>
@@ -1992,6 +2006,7 @@ function AppLeftSidebar(props: AppProps): ReactNode {
       onDeleteSession={props.onDeleteSession}
       onClearAllSessions={props.onClearAllSessions}
       {...(props.runningSessionIds ? { runningSessionIds: props.runningSessionIds } : {})}
+      {...(props.sessionResultBadges ? { sessionResultBadges: props.sessionResultBadges } : {})}
     />
   );
 }

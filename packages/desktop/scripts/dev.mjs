@@ -13,8 +13,9 @@
 //     · 可由 SHANHAI_RENDERER_URL 整体覆盖（最高优先级；含 scheme + host + port）
 
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { dirname, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -126,6 +127,51 @@ async function syncPreloadWhitelist() {
   }
 }
 await syncPreloadWhitelist();
+
+// ── 0.55 编译 packages（增量）────────────────────────────────
+//   背景（2026-11-23 事故）：Electron 主进程走 `import('./dist/index.js')`
+//   （见 electron-main.cjs 头注释），跑的是**编译产物**；renderer 走 vite
+//   dev server，改源码即生效。但 packages/* 原本**没有任何编译步骤**——
+//   dev.mjs 只拉 vite + electron，packages 的 dist 停留在上次手动 build
+//   的快照。结果：改了 packages 的源码（如 tool-registry.ts），
+//   `npm run dev` 起来后跑的还是旧 dist，修复完全不生效，且现象极具迷惑性
+//   （单测全绿、直连 dist 也验证通过，唯独 dev 链路看不见改动）。
+//
+//   对策：dev 启动前先 `tsc -b` 增量编译。
+//     · desktop/tsconfig.json 的 references 覆盖 contracts / kernel /
+//       plugins / tools-builtin / cli 等全部依赖包 → 一次 tsc -b 全链重建；
+//     · browser-agent 不在 desktop 的 references 里（边界纪律），单独构建
+//       （Browser Host 是独立 MCP stdio 子进程，跑的是它的 dist/mcp/main.js）。
+//   tsc -b 是增量的（靠 .tsbuildinfo），无改动时几乎瞬时完成。
+function buildPackages() {
+  const tsc = join(
+    repoRoot,
+    'node_modules',
+    '.bin',
+    process.platform === 'win32' ? 'tsc.cmd' : 'tsc',
+  );
+  if (!existsSync(tsc)) {
+    console.warn('[shanhai] dev: 未找到 tsc —— 跳过 packages 编译（请先 pnpm install）');
+    return;
+  }
+  const targets = [
+    { cwd: join(repoRoot, 'packages', 'desktop'), label: 'desktop(+deps)' },
+    { cwd: join(repoRoot, 'packages', 'browser-agent'), label: 'browser-agent' },
+  ];
+  for (const t of targets) {
+    const r = spawnSync(tsc, ['-b'], {
+      cwd: t.cwd,
+      stdio: 'inherit',
+      shell: process.platform === 'win32',
+    });
+    if (r.status !== 0) {
+      console.error(
+        `[shanhai] dev: packages 编译失败（${t.label}，exit ${r.status}）—— 继续启动，但可能跑的是陈旧 dist`,
+      );
+    }
+  }
+}
+buildPackages();
 
 // 启动前先回收"上次被强杀"遗留的 Electron ABI 状态：
 // 共享 .node 若停在 Electron ABI，Node 侧 require('better-sqlite3') 会

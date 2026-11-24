@@ -89,6 +89,23 @@ export const PROTECTED_ARTIFACT_TOOL_PATTERN = /^artifact_(read|stat|find|list)$
  */
 export const PROTECTED_TERMINAL_TOOL_PATTERN = /^terminal_(create|send|read)$/u;
 
+/**
+ * 2026-11-20（ask_user 缺失实测）：人机交互链同样不允许被 schema 预算裁掉。
+ *   背景：maxSchemaTokens=6000 是「只有内置工具」时代标定的额度；MCP 工具
+ *   （Browser Host 默认 enabled=true，启动即 connectAll + attachToRegistry
+ *   全量注册）是后加的挤占者，且携带 server 端完整 inputSchema —— 单件成本
+ *   远高于内置工具。实测「内置 + 11 个 MCP 浏览器工具」时 schema tokens
+ *   4984 → 5948，ask_user / finish_run 被预算裁掉（与该会话实际可见的
+ *   工具清单完全吻合）。
+ *   后果：模型完全丧失提问手段 —— 系统提示要求「歧义即问，先 ask_user」，
+ *   但工具不在目录里，模型只能退化为在正文里手写问题（无法阻塞等待）。
+ *   ask_user 是会话级阻塞能力，finish_run 是 run 收尾契约，二者都不该
+ *   因 server 数量增加而消失；schema 很小，常驻成本可接受。
+ *   同型事故谱系：2026-11-18 附件链、2026-11-19 终端链 —— 本条补齐第三条。
+ *   根治方案见 ADR-0096（渐进披露 + 预算分池），本条为 Phase 0 止血。
+ */
+export const PROTECTED_HUMAN_INPUT_TOOL_PATTERN = /^(ask_user|finish_run)$/u;
+
 export const INTENT_TOOL_MAP: Record<string, readonly string[]> = {
   explore_code: [
     'retrieval_search',
@@ -202,7 +219,10 @@ export class ToolRegistry {
             !PROTECTED_ARTIFACT_TOOL_PATTERN.test(t.manifest.name) &&
             // 2026-11-19：终端交互链同理 —— run_command 全程引导 terminal_create，
             //   被裁 = 引导指向不存在的工具（见 PROTECTED_TERMINAL_TOOL_PATTERN）。
-            !PROTECTED_TERMINAL_TOOL_PATTERN.test(t.manifest.name),
+            !PROTECTED_TERMINAL_TOOL_PATTERN.test(t.manifest.name) &&
+            // 2026-11-20：人机交互链同理 —— ask_user 被裁 = 模型丧失提问手段，
+            //   finish_run 被裁 = run 无收尾契约（见 PROTECTED_HUMAN_INPUT_TOOL_PATTERN）。
+            !PROTECTED_HUMAN_INPUT_TOOL_PATTERN.test(t.manifest.name),
         )
         .map((t) => ({ tool: t, score: scoreIntent(t.manifest, criteria.intent, criteria.stage) }))
         .sort((a, b) => a.score - b.score);
