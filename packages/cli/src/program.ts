@@ -50,6 +50,12 @@ import {
   resolveActiveCatalogEntry,
   resolveWindowTokensFromCatalog,
 } from '@shanhai/plugins';
+import {
+  attachMcpTools,
+  buildSkillsWiring,
+  type McpPromptSourceLike,
+  resolveMcpPromptPrefix,
+} from './runtime-wiring.ts';
 import { OpenAiCompatibleProvider } from '@shanhai/providers';
 import { closeDb, openDb, SessionRepository } from '@shanhai/storage';
 import { runExportBundle } from './bundle.ts';
@@ -217,6 +223,16 @@ async function executeRun(input: {
 
   // 装配 runtime
   const startMs = Date.now();
+  // §19 M4-10 / ADR-0055：Skills 装配（与桌面端 main.ts 同型）。
+  //   缺省 → skill/create_skill 工具不注册、system prompt 无 <available_skills>。
+  //   装配失败 → 能力降级但不阻塞 run（§0.1 hard rule 10）。
+  const skillsWiring = await buildSkillsWiring({ dataDir, workspaceRoot: workspace });
+  if (skillsWiring !== null) {
+    printEvent('skills.boot', {
+      scanned: skillsWiring.scanned.length,
+      catalog: skillsWiring.catalog().length,
+    });
+  }
   const rt: RuntimeHandle = await bootstrapRuntime({
     dataDir,
     workspaceRoot: workspace,
@@ -225,6 +241,18 @@ async function executeRun(input: {
     },
     // §M5-13.3：按模型卡的 maxContext 设定上下文窗口；缺省 → kernel 回退 120000。
     ...(windowTokens !== undefined ? { windowTokens } : {}),
+    // §19 M4-10 / ADR-0055：Skill 自动激活 classifier + <available_skills> 目录 + skill 工具。
+    ...(skillsWiring
+      ? {
+          skillClassifier: skillsWiring.classifier,
+          skillCatalog: skillsWiring.catalog,
+          skills: skillsWiring.handle,
+          // 用户级技能根作为受信任写根：create_skill(scope=user) 免审核。
+          ...(skillsWiring.trustedWriteRoots.length > 0
+            ? { trustedWriteRoots: skillsWiring.trustedWriteRoots }
+            : {}),
+        }
+      : {}),
     // P0-1 / ADR-0032：headless YOLO + 默认 ask → allow_once（详见 runtime-bootstrap.ts 注释）
     ...(yolo
       ? {
@@ -1031,83 +1059,10 @@ function buildBudgetInput(
 }
 
 // ─── v1.80 / ADR-0072：§9.5 规则 6 —— CLI `/mcp__<server>__<promptName>` 前缀解析 ───
-//   §9.8 规定 slash 语义在内核/renderer；CLI headless 复用同一「前缀 → prompt 渲染」语义：
-//     命中 → listPrompts 取声明参数 → parsePromptTokens(argv key=value) → getPrompt → 渲染文本
-//   形如：/mcp__mock-server__review path=src/a.ts focus=perf
-//   非 MCP 前缀 → null（caller 原样使用 prompt）；命中前缀但 server 未配置 / prompt 不存在
-//   → { kind: 'not_found' }（§0.4 不静默失败，caller 报错事件）。
-const MCP_PROMPT_PREFIX_RE = /^\/?mcp__([a-zA-Z0-9_-]+)__([a-zA-Z0-9_-]+)(?:\s+([\s\S]*))?$/;
-
-// 只取 bridge 上需要的两个方法（duck-type；便于单测注入 fake，不依赖完整 McpBridge）
-export interface McpPromptSourceLike {
-  listPrompts(serverId: string): Promise<
-    Array<{
-      name: string;
-      description?: string;
-      arguments?: Array<{ name: string; required?: boolean; description?: string }>;
-    }>
-  >;
-  getPrompt(
-    serverId: string,
-    name: string,
-    args: Record<string, unknown>,
-  ): Promise<{ description?: string; messages: Array<{ role: string; content: unknown }> } | null>;
-}
-
-export type McpPromptResolution =
-  | { kind: 'resolved'; text: string; serverId: string; promptName: string }
-  | { kind: 'not_found'; serverId: string; promptName: string };
-
-export async function resolveMcpPromptPrefix(
-  rawPrompt: string,
-  bridge: McpPromptSourceLike,
-  cfg: { servers: ReadonlyArray<{ id: string }> },
-): Promise<McpPromptResolution | null> {
-  const m = MCP_PROMPT_PREFIX_RE.exec(rawPrompt.trim());
-  if (m === null) return null;
-  const serverId = m[1] ?? '';
-  const promptName = m[2] ?? '';
-  const tokens = (m[3] ?? '').split(/\s+/).filter((t) => t.length > 0);
-
-  // serverId 与 McpBridge 的 conn.serverId 同源（均由 McpServerConfig.id 派生，见 §9.5 规则 1）
-  if (!cfg.servers.some((s) => s.id === serverId)) {
-    return { kind: 'not_found', serverId, promptName };
-  }
-
-  let declared: Array<{ name: string; required: boolean; description: string }> = [];
-  try {
-    const prompts = await bridge.listPrompts(serverId);
-    const found = prompts.find((p) => p.name === promptName);
-    declared = (found?.arguments ?? []).map((a) => ({
-      name: a.name,
-      required: a.required === true,
-      description: a.description ?? '',
-    }));
-  } catch {
-    // listPrompts 失败 → 空声明集合；仍尝试 getPrompt（§0.1 硬规则 10：不静默吞错，行为可观测）
-  }
-
-  const args = parsePromptTokens(tokens, declared);
-  const result = await bridge.getPrompt(serverId, promptName, args);
-  if (result === null) return { kind: 'not_found', serverId, promptName };
-
-  const body = result.messages
-    .map((msg) => {
-      const c = msg.content;
-      if (typeof c === 'object' && c !== null && 'text' in c) {
-        return `[${msg.role}] ${String((c as { text: unknown }).text)}`;
-      }
-      return `[${msg.role}] ${JSON.stringify(c)}`;
-    })
-    .join('\n\n');
-  const describe = formatDescribe({ description: result.description });
-  return {
-    kind: 'resolved',
-    text: describe.length > 0 ? `${describe}\n\n${body}` : body,
-    serverId,
-    promptName,
-  };
-}
+//   实现已迁至 runtime-wiring.ts（run / mission / serve 三条路径共用）。
+//   这里保留 re-export：program.test.ts 直接 import 自 program.ts。
+export type { McpPromptResolution, McpPromptSourceLike } from './runtime-wiring.ts';
+export { resolveMcpPromptPrefix } from './runtime-wiring.ts';
 
 // v1.89 / ADR-0071 + v1.80 / ADR-0072：executeRun 的 MCP 装配 helper（避免主函数认知复杂度超限）。
 //   读 mcp.json → connectAll → attachToRegistry（§9.5 规则 4）→
@@ -1118,54 +1073,17 @@ async function attachMcpAndResolvePrompt(
   rawPrompt: string,
   printEvent: (kind: string, data: unknown) => void,
 ): Promise<string> {
-  let mcpCfg = loadMcpConfig();
   // ADR-0090：CLI 默认注入 Browser Host（已存在则保留；未构建时静默跳过）。
-  //   - vitest 环境不注入：CLI 测试没有隔离 MCP 配置，注入会改写用户主目录并真实拉起子进程；
-  //   - 写盘失败（mcp.json 只读/被占用/路径异常）按 §9.5 规则 4 降级为 warning，不阻塞 run。
-  let browserSummary = 'browser:test-skip';
-  if (process.env['VITEST'] === undefined) {
-    const ensuredBrowser = ensureBrowserServer(
-      mcpCfg,
-      resolveBrowserHostLaunch({ isElectron: false }),
-    );
-    if (ensuredBrowser.changed) {
-      try {
-        saveMcpConfig(ensuredBrowser.config);
-        mcpCfg = ensuredBrowser.config;
-        browserSummary = ensuredBrowser.reason === 'updated' ? 'browser:updated' : 'browser:seeded';
-      } catch (e) {
-        printEvent('mcp.browser', {
-          status: 'seed-failed',
-          message: (e as Error).message,
-        });
-        browserSummary = 'browser:seed-failed';
-      }
-    } else {
-      browserSummary =
-        ensuredBrowser.reason === 'no-launch' ? 'browser:no-entry' : 'browser:present';
-    }
-  }
-
-  let mcpBridge: McpBridge | null = null;
-  let attachedCount = 0;
-  let summary = `mcp:skipped (no ~/.shanhai/mcp.json); ${browserSummary}`;
-  if (mcpCfg.servers.length > 0) {
-    try {
-      mcpBridge = new McpBridge();
-      const conns = await mcpBridge.connectAll(mcpCfg.servers);
-      attachedCount = mcpBridge.attachToRegistry(rt.toolRegistry);
-      const ok = conns.filter((c) => c.status === 'connected').length;
-      summary = `mcp:${ok}/${mcpCfg.servers.length} connected, ${attachedCount} tools attached; ${browserSummary}`;
-    } catch (e) {
-      mcpBridge = null;
-      summary = `mcp:error ${(e as Error).message}; ${browserSummary}`;
-    }
-  }
-  printEvent('mcp.boot', { summary, attachedTools: attachedCount });
-
-  if (mcpBridge === null) return rawPrompt;
+  //   vitest 环境不注入：CLI 测试没有隔离 MCP 配置，注入会改写用户主目录并真实拉起子进程。
+  const wiring = await attachMcpTools({
+    runtime: rt,
+    printEvent,
+    ensureBrowser: process.env['VITEST'] === undefined,
+  });
+  if (wiring.bridge === null) return rawPrompt;
+  const mcpCfg = loadMcpConfig();
   try {
-    const resolved = await resolveMcpPromptPrefix(rawPrompt, mcpBridge, mcpCfg);
+    const resolved = await resolveMcpPromptPrefix(rawPrompt, wiring.bridge, mcpCfg);
     if (resolved === null) return rawPrompt;
     if (resolved.kind === 'resolved') {
       printEvent('mcp.prompt', {
@@ -4059,6 +3977,93 @@ const program: CommandSpec[] = [
   //
   //   不引入 systemd / pm2 等第三方依赖（§3.5 白名单）。
   //   按 §13.4 纪律：每个 dispatcher 拆 helper 保持 cognitive complexity ≤ 15。
+  // ─── §19 M5-20：`serve` 命令组 —— 本地 HTTP REST 服务面 ─────────────────
+  //   供外部程序（cron / CI / 自建调度器）定时调用 codeL 处理任务。
+  //
+  //   路由：
+  //     POST /run         提交任务 → 202 { runId }
+  //     GET  /runs/{id}   查询状态与结果
+  //     GET  /runs        列出近期任务
+  //     GET  /health      健康检查
+  //
+  //   每个任务用独立子进程跑 `shanhai run --format ndjson` —— 能力自动与
+  //   CLI/桌面端对齐（skills + MCP 同一套装配），且互不干扰。
+  {
+    name: 'serve',
+    description: '本地 HTTP REST 服务面（供外部程序调用；默认 127.0.0.1）',
+    flags: {
+      '--host': { type: 'string', description: '监听地址（默认 127.0.0.1）' },
+      '--port': { type: 'string', description: '监听端口（默认 8787；0 = 系统分配）' },
+      '--workspace': { type: 'string', description: '默认工作区根（请求未指定时用）' },
+      '--token': { type: 'string', description: '鉴权 token（请求头 X-Shanhai-Token）' },
+      '--permission-mode': {
+        type: 'string',
+        description: '审批模式：strict | balanced | open（透传给子进程）',
+      },
+      '--yolo': { type: 'boolean', description: '子进程启用 headless YOLO 模式' },
+    },
+    async run(cmd) {
+      const host = (cmd.flags['--host'] as string | undefined) ?? '127.0.0.1';
+      const portRaw = (cmd.flags['--port'] as string | undefined) ?? '8787';
+      const port = Number.parseInt(portRaw, 10);
+      if (!Number.isFinite(port) || port < 0 || port > 65535) {
+        return emitError(
+          { code: 'E_BAD_ARGS', message: `--port must be 0..65535 (got ${portRaw})` },
+          EXIT.USAGE_ERROR,
+        );
+      }
+      const workspace = (cmd.flags['--workspace'] as string | undefined) ?? cmd.globals.cwd;
+      const dataDir = cmd.globals.dataDir ?? join(workspace, '.shanhai');
+      const tokenRaw = (cmd.flags['--token'] as string | undefined) ?? process.env['SHANHAI_SERVE_TOKEN'];
+      const token = tokenRaw !== undefined && tokenRaw.length > 0 ? tokenRaw : null;
+      const permissionModeRaw = cmd.flags['--permission-mode'] as string | undefined;
+      const permissionMode =
+        permissionModeRaw === 'strict' ||
+        permissionModeRaw === 'balanced' ||
+        permissionModeRaw === 'open'
+          ? permissionModeRaw
+          : undefined;
+      if (permissionModeRaw !== undefined && permissionMode === undefined) {
+        return emitError(
+          {
+            code: 'E_BAD_ARGS',
+            message: `--permission-mode 只接受 strict | balanced | open（收到 ${permissionModeRaw}）`,
+          },
+          EXIT.USAGE_ERROR,
+        );
+      }
+      const { startServeServer } = await import('./serve.ts');
+      try {
+        const handle = await startServeServer({
+          host,
+          port,
+          workspace,
+          dataDir,
+          token,
+          yolo: cmd.flags['--yolo'] === true,
+          ...(permissionMode !== undefined ? { permissionMode } : {}),
+        });
+        // 关键：main.ts 看到这个标记后不会 process.exit（服务继续监听）。
+        markDaemonRunning(handle.close);
+        return emit({
+          command: 'serve',
+          status: 'listening',
+          host,
+          port: handle.port,
+          workspace,
+          dataDir,
+          auth: token !== null ? 'token' : 'none',
+          routes: ['POST /run', 'GET /runs/{id}', 'GET /runs', 'GET /health'],
+          hint: 'POST /run 提交任务（{prompt, workspace?}）→ 202 {runId}；轮询 GET /runs/{id}',
+        });
+      } catch (e) {
+        return emitError(
+          { code: 'E_SERVE_START', message: (e as Error).message },
+          EXIT.TASK_FAILED,
+        );
+      }
+    },
+  },
   {
     name: 'daemon',
     description: '常驻运行以支撑 cron 任务（§10.6 / §19 M5-12）',

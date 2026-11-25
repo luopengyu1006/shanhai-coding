@@ -52,6 +52,7 @@ import {
   workspaceBusyMessage,
 } from '@shanhai/kernel';
 import { resolveActiveCatalogEntry, resolveWindowTokensFromCatalog } from '@shanhai/plugins';
+import { attachMcpTools, buildSkillsWiring } from './runtime-wiring.ts';
 import { OpenAiCompatibleProvider } from '@shanhai/providers';
 import { loadConfig, mergeEnvOverrides, resolveEffectiveProfile } from './config.ts';
 import { displayPath, loadMissionPlan } from './mission.ts';
@@ -728,6 +729,8 @@ async function execute(input: MissionRunInput): Promise<MissionRunExecution> {
         dataDir: input.dataDir,
         timeoutSec,
         catalogDir: input.catalogDir ?? null,
+        // 能力装配事件（MCP / skills）回传给平台，便于诊断 headless 与桌面端的能力差异。
+        ...(input.onEvent !== undefined ? { onEvent: input.onEvent } : {}),
       }));
 
   // P0 门禁：验收资产（命令引用的脚本/目录）+ 构建清单 + CHANGELOG 台账都纳入保护
@@ -1863,7 +1866,12 @@ function uniquePaths(paths: readonly string[]): string[] {
 /** 真实执行：bootstrap runtime + 当前 profile 的模型（mission 不接受 mock provider） */
 async function runAgentWithRuntime(
   req: AgentRunRequest,
-  opts: { dataDir: string; timeoutSec: number; catalogDir: string | null },
+  opts: {
+    dataDir: string;
+    timeoutSec: number;
+    catalogDir: string | null;
+    onEvent?: MissionEventListener;
+  },
 ): Promise<AgentRunResult> {
   const catalogCard = opts.catalogDir !== null ? resolveActiveCatalogEntry(opts.catalogDir) : null;
   const windowTokens =
@@ -1923,11 +1931,49 @@ async function runAgentWithRuntime(
   }
 
   await mkdir(opts.dataDir, { recursive: true });
+  // §19 M4-10 / ADR-0055：Skills 装配（与桌面端 main.ts 同型）。
+  //   缺省 → skill/create_skill 工具不注册、system prompt 无 <available_skills>。
+  //   这条路径是 AgentHub 托管生成的入口 —— 不装配则能力弱于桌面端输入框。
+  const skillsWiring = await buildSkillsWiring({
+    dataDir: opts.dataDir,
+    workspaceRoot: req.workspace,
+    // 技能激活状态与桌面端同源：catalogDir 就是桌面数据目录（含 skills.json）。
+    //   不传的话，隔离的 attempt 目录里没有 skills.json → 模型看不到任何技能。
+    stateDir: opts.catalogDir,
+  });
+  if (skillsWiring !== null) {
+    emitMissionEvent(opts.onEvent, 'mission.skills.boot', req.task.id, {
+      scanned: skillsWiring.scanned.length,
+      catalog: skillsWiring.catalog().length,
+    });
+  }
   const rt = await bootstrapRuntime({
     dataDir: opts.dataDir,
     workspaceRoot: req.workspace,
     providers: { chat },
     ...(windowTokens !== undefined ? { windowTokens } : {}),
+    // §19 M4-10 / ADR-0055：Skill 自动激活 classifier + <available_skills> 目录 + skill 工具。
+    ...(skillsWiring
+      ? {
+          skillClassifier: skillsWiring.classifier,
+          skillCatalog: skillsWiring.catalog,
+          skills: skillsWiring.handle,
+          ...(skillsWiring.trustedWriteRoots.length > 0
+            ? { trustedWriteRoots: skillsWiring.trustedWriteRoots }
+            : {}),
+        }
+      : {}),
+  });
+  // §9.5 规则 4 / ADR-0071：MCP 真接 —— 把 MCP server 的工具挂到 toolRegistry，
+  //   使 mission 任务的模型可用工具集与桌面端输入框一致。
+  //   失败不阻塞（仅事件报错），与 run 路径同型。
+  await attachMcpTools({
+    runtime: rt,
+    printEvent: (kind, data) => {
+      emitMissionEvent(opts.onEvent, `mission.${kind}`, req.task.id, data as Record<string, unknown>);
+    },
+    // vitest 环境不注入 Browser Host（会真实拉起子进程并改写用户主目录）。
+    ensureBrowser: process.env['VITEST'] === undefined,
   });
   try {
     const sessionId = asSessionId(`mission-${randomUUID()}`);

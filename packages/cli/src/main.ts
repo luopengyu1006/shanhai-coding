@@ -28,6 +28,13 @@ import {
   run,
   setInterruptRequested,
 } from './index.ts';
+import { ensureBundledToolEnv } from './bundled-tools.ts';
+
+// 随包二进制 → env（SHANHAI_RG_PATH / SHANHAI_GIT_PATH）。
+//   桌面端由 Electron main 进程在启动期做（main.ts ensureBundledRipgrepEnv），
+//   但随包 CLI 走 ELECTRON_RUN_AS_NODE=1，不经过 Electron main → 必须自己找。
+//   幂等；找不到只提示一次，不阻塞启动。
+ensureBundledToolEnv(import.meta.url);
 
 let sigintCount = 0;
 process.on('SIGINT', () => {
