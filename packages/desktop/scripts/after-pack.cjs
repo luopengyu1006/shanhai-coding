@@ -91,6 +91,33 @@ async function afterPack(context) {
 
   log(`better-sqlite3 → Electron ABI ${version} (${statSync(target).size} bytes)`);
 
+  // ─── 随包 CLI 的原生模块同样需要 Electron ABI ────────────────────────────
+  //
+  //   resources/cli/ 是随包分发的 CLI（bundle-cli.mjs 产出），它通过
+  //   ELECTRON_RUN_AS_NODE=1 跑在 Electron 的 Node 里（ABI 130）。
+  //   bundle-cli.mjs 复制的是 pnpm 源目录里的那份（Node ABI 127），
+  //   直接打包会在 CLI 启动时报 NODE_MODULE_VERSION 127 vs 130。
+  //   这里覆盖成同一份 Electron ABI 缓存 —— CLI 与桌面端共用一份原生模块。
+  const cliDir = join(resourcesDir, 'cli');
+  if (existsSync(cliDir)) {
+    const cliSqliteTarget = join(
+      cliDir,
+      'node_modules',
+      'better-sqlite3',
+      'build',
+      'Release',
+      'better_sqlite3.node',
+    );
+    if (existsSync(cliSqliteTarget)) {
+      copyFileSync(src, cliSqliteTarget);
+      log(`cli better-sqlite3 → Electron ABI ${version} (${statSync(cliSqliteTarget).size} bytes)`);
+    } else {
+      log('cli better-sqlite3 native module not found (skipped)');
+    }
+  } else {
+    log('cli resources not present (skipped)');
+  }
+
   // ADR-0094：node-pty 同型覆盖 —— optional：
   //   缺 cache（本地没编）或打包产物没带上（未装）都只 warn，不 throw ——
   //   TerminalService 动态 require 失败自动降级子进程 backend，终端工具照常可用。
@@ -107,6 +134,20 @@ async function afterPack(context) {
   if (existsSync(ptySrc) && existsSync(ptyTarget)) {
     copyFileSync(ptySrc, ptyTarget);
     log(`node-pty → Electron ABI ${version} (${statSync(ptyTarget).size} bytes)`);
+    // 随包 CLI 的 node-pty 同理（Electron Node → ABI 130）。
+    const cliPtyTarget = join(
+      resourcesDir,
+      'cli',
+      'node_modules',
+      'node-pty',
+      'build',
+      'Release',
+      'pty.node',
+    );
+    if (existsSync(cliPtyTarget)) {
+      copyFileSync(ptySrc, cliPtyTarget);
+      log(`cli node-pty → Electron ABI ${version} (${statSync(cliPtyTarget).size} bytes)`);
+    }
   } else {
     log(
       `node-pty Electron ABI skipped (src=${existsSync(ptySrc)}, target=${existsSync(ptyTarget)}) — PTY backend will degrade to subprocess in package`,

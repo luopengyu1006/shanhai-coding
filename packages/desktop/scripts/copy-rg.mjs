@@ -12,12 +12,16 @@
 //   1) SHANHAI_RG_SRC（显式指定，CI / 内网镜像用）
 //   2) node_modules/@vscode/ripgrep/bin/rg
 //   3) node_modules/ripgrep/bin/rg
+//   4) fetch-rg.mjs（本地没有 → 从官方源下载；见下）
 //
 // 失败语义：缺资源不阻断打包（§0.1 hard rule 10），只 warning + exit 0；
 //   安装包退化为「grep 内置扫描」。发布流水线可自行把二进制放进 resources/bin/rg/。
 //
+// 与 fetch-rg.mjs 的分工：copy 优先（离线可用），本地没有再 fetch（联网兜底）。
+//
 // 用法：node packages/desktop/scripts/copy-rg.mjs [--force]
 
+import { spawnSync } from 'node:child_process';
 import { copyFileSync, existsSync, mkdirSync, statSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -54,6 +58,16 @@ function main() {
   }
   const source = findSource();
   if (source === null) {
+    // 本地没有可复制的二进制 → 回退到官方源下载（fetch-rg.mjs）。
+    log('本地无可复制的 rg，回退到 fetch-rg.mjs（官方源下载）');
+    const fetchScript = join(here, 'fetch-rg.mjs');
+    if (existsSync(fetchScript)) {
+      const r = spawnSync(process.execPath, [fetchScript, ...(force ? ['--force'] : [])], {
+        stdio: 'inherit',
+      });
+      if (r.status === 0) return;
+      warn(`fetch-rg.mjs exited with code ${r.status}`);
+    }
     warn('未找到可复制的 rg（可设 SHANHAI_RG_SRC 指向二进制）。安装包将退化为 grep 内置扫描。');
     return;
   }

@@ -57,6 +57,8 @@ desktop.ini
 packages/desktop/resources/renderer/
 # ADR-0090：Browser Host 的 esbuild 单文件产物（生成物，不入版本控制）
 packages/desktop/resources/browser-host/
+# §19 M5-20：随包 CLI 的 esbuild 单文件产物 + 运行期依赖（生成物，不入版本控制）
+packages/desktop/resources/cli/
 
 eval/reports/
 
