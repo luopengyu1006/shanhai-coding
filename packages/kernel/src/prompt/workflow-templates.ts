@@ -25,7 +25,8 @@ const TEMPLATES: Readonly<Record<AgentStage, string>> = {
   explore: `# 工作流：探索代码（explore）
 - 优先 grep / codeintel_symbols 定位可疑位置（不要盲 read_file）
 - 找到关键文件后 read_file 拿内容
-- 不确定时 ask_user 澄清，不要硬猜`,
+- 不确定时 ask_user 澄清，不要硬猜
+- 已定位充分 → 直接动手实现；连续多轮无新发现 → ask_user 汇报进展，不要无限 grep`,
   plan: `# 工作流：规划（plan）
 - 用 todo_write 列出子任务；之后用 todo_patch 按 id 增量改状态
 - 改代码前必 read_file（write_file 不允许未读先写）

@@ -140,6 +140,16 @@ describe('ToolRegistry.select', () => {
 
   it('drops tools until within budget', () => {
     const r = buildRegistry();
+    // 2026-11-27（方案 A）：stage 不再参与裁剪（见 tool-registry.ts 的 stageSet 注释），
+    //   原断言靠 stage 裁剪制造预算压力 → 压力源消失 → 预算裁剪路径不再触发。
+    //   本测试的本意是「预算裁剪仍然工作」，故改为显式注入大 schema 的 filler 工具制造压力，
+    //   不依赖 stage 行为。
+    const big = {
+      inputSchema: { type: 'object', description: 'x'.repeat(20_000) },
+    } as Partial<ToolManifest>;
+    for (const name of ['filler_a', 'filler_b', 'filler_c']) {
+      r.register(tool(name, 'read', ['explore', 'implement', 'verify'], [], big));
+    }
     const result = r.select(
       makeDefaultCriteria({
         stage: 'explore',

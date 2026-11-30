@@ -187,9 +187,22 @@ export class ToolRegistry {
       (CORE_TOOL_NAMES as readonly string[]).includes(t.manifest.name),
     );
 
-    // §9.2 步骤 3 / 3.1：阶段集；复合态时对全部 stage 取并集
-    const stages = new Set<AgentStage>([criteria.stage, ...(criteria.compoundStages ?? [])]);
-    const stageSet = base.filter((t) => t.manifest.stages.some((s) => stages.has(s)));
+    // 2026-11-27（方案 A · 根因修复）：stage 不再参与工具裁剪。
+    //   背景：StageDetector.detect() 在生产路径上无调用方 → stage 恒为 'explore'
+    //   （orchestrator.ts:2520 兜底也是 'explore'）。于是「按 stage 裁工具」退化成
+    //   一张写死的白名单，并与 SYSTEM_CORE_TEMPLATE 的无条件引导直接冲突 ——
+    //   core 要求「结束调用 finish_run」「语义/跨文件用 codeintel_*」，而 explore 面里
+    //   这两个工具根本不存在（实测：模型被指向不存在的工具）。
+    //   这类事故此前已用 PROTECTED_* 模式逐个打补丁（终端链 ADR-0094 / 浏览器链 ADR-0096
+    //   / artifact 链 / 人机交互链），根因未动 → 补丁永远打不完。本改动一次性移除来源。
+    //
+    //   stage 参数保留，仅用于预算超限时 scoreIntent() 的排序打分（tie-break），
+    //   不再决定「某个工具是否出现」。
+    //
+    //   预算兜底不变：maxSchemaTokens 超限时仍按分数裁剪；PROTECTED_* 名单保证
+    //   ask_user / finish_run / 终端链 / 浏览器链 / artifact 链不会被裁掉。
+    //   实测：43 个内置工具全开 = 5559 tokens（预算 6000 内，不触发裁剪）。
+    const stageSet = base;
 
     // §9.2：sessionAllowlist 强制包含 + intent→工具集追加。
     //   两者都只能从基础集里取，否则会绕过 permission / requires 过滤造成越权
