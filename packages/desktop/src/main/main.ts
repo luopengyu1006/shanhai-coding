@@ -1101,10 +1101,13 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
   //   [DEV] center:true 让窗口强制居中主屏（避免多屏场景窗口被推到屏幕外）
   //   titleBarStyle: 'hidden' 隐藏 OS 默认标题栏；renderer 接管整套楣头
   //     （朱砂品牌条 + 自定义 min/max/close），与 §14.4 调色板完全统一。
-  //   icon: 走 @shanhai/desktop/resources/icons/icon.png（build:icon 生成的 1024x1024），
+  //   icon: 走 @shanhai/desktop/resources/icons/icon.ico（build:icon 生成的多分辨率 ICO），
   //     dev 模式启动即生效（Windows 任务栏 / Alt-Tab / 标题栏左上角小图）。
+  //     必须是 ICO **路径**而不是 PNG：Electron 把 PNG/ICO 读成位图只会取最大的一档，
+  //     交给 Windows 自己按任务栏尺寸挑分辨率才够清晰（同 shanhai-bestiary 的做法）。
   //   backgroundColor 设为玄夜（§14.4 / tokens.css --zh-bg），避免首屏白闪。
   const windowIcon = await resolveWindowIcon(import.meta.url);
+  const trayIcon = await resolveTrayIcon(import.meta.url);
   const window = new BrowserWindowCtor({
     width: 1280,
     height: 800,
@@ -1565,9 +1568,9 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
   });
 
   const ensureRemoteTray = (): void => {
-    if (tray !== null || windowIcon === undefined) return;
+    if (tray !== null || trayIcon === undefined) return;
     try {
-      tray = new Tray(windowIcon);
+      tray = new Tray(trayIcon);
       const trayTooltip = (): string =>
         remote !== null
           ? 'shanhai · 飞书远程已启用'
@@ -1895,12 +1898,47 @@ export const IS_ELECTRON_ENTRY =
  */
 async function resolveWindowIcon(metaUrl: string): Promise<string | undefined> {
   const hereDir = dirname(fileURLToPath(metaUrl));
+  // 优先 ICO：Windows 会自己按任务栏尺寸挑分辨率，PNG 只会被强缩 → 糊
+  // 打包后图标在 process.resourcesPath/icons（electron-builder extraResources 拷过去的）
+  const packaged = process.resourcesPath ? join(process.resourcesPath, 'icons') : null;
   const candidates = [
-    join(hereDir, '..', '..', 'resources', 'icons', 'icon.png'),
+    packaged ? join(packaged, 'icon.ico') : null,
     join(hereDir, '..', '..', 'resources', 'icons', 'icon.ico'),
-    join(hereDir, '..', 'resources', 'icons', 'icon.png'),
     join(hereDir, '..', 'resources', 'icons', 'icon.ico'),
-  ];
+    join(hereDir, '..', '..', 'resources', 'icons', 'icon.png'),
+    join(hereDir, '..', 'resources', 'icons', 'icon.png'),
+  ].filter((x): x is string => x !== null);
+  const fs = await import('node:fs');
+  for (const candidate of candidates) {
+    try {
+      if (fs.existsSync(candidate)) return candidate;
+    } catch {
+      /* swallow */
+    }
+  }
+  return undefined;
+}
+
+/**
+ * 托盘图标：直接用 32px 的 PNG 位图。
+ *
+ * 托盘格子只有 16~24px，挂 ICO 路径没意义（Electron 只会取最大一档再缩），
+ * 直接给一张为托盘尺寸专门排版的位图才清晰（同 shanhai-bestiary 的做法）。
+ * 候选顺序：32px → 16px → 通用 icon.png。
+ */
+async function resolveTrayIcon(metaUrl: string): Promise<string | undefined> {
+  const hereDir = dirname(fileURLToPath(metaUrl));
+  const packaged = process.resourcesPath ? join(process.resourcesPath, 'icons') : null;
+  const candidates = [
+    packaged ? join(packaged, 'icon-32.png') : null,
+    join(hereDir, '..', '..', 'resources', 'icons', 'icon-32.png'),
+    join(hereDir, '..', 'resources', 'icons', 'icon-32.png'),
+    packaged ? join(packaged, 'icon-16.png') : null,
+    join(hereDir, '..', '..', 'resources', 'icons', 'icon-16.png'),
+    join(hereDir, '..', 'resources', 'icons', 'icon-16.png'),
+    packaged ? join(packaged, 'icon.png') : null,
+    join(hereDir, '..', '..', 'resources', 'icons', 'icon.png'),
+  ].filter((x): x is string => x !== null);
   const fs = await import('node:fs');
   for (const candidate of candidates) {
     try {

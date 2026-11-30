@@ -81,6 +81,10 @@
       {
         "from": "resources/cli",
         "to": "cli"
+      },
+      {
+        "from": "resources/icons",
+        "to": "icons"
       }
     ],
     "npmRebuild": false,
