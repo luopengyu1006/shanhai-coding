@@ -82,6 +82,17 @@ export type SessionEvent =
   | {
       type: 'tool.call.completed';
       toolCallId: ToolCallId;
+      /**
+       * §Run-process：所属 run。
+       *
+       *   之前本事件**不携带 runId** → EventStore.append 落库时 run_id 列为 NULL，
+       *   后果有二：
+       *     1) 无法按 run 拉「运行过程」明细（懒加载的前提）；
+       *     2) 历史回放时 renderer 的 projectSessionEventToAgentEvent 因缺 runId
+       *        直接丢弃 → 老会话里所有工具结果都丢失，工具永远停在「运行中」。
+       *   现补上 runId（tool.call.requested 本来就有）→ 两个问题一并解决。
+       */
+      runId: RunId;
       result:
         | { kind: 'inline'; text: string }
         | {

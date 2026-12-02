@@ -1,5 +1,5 @@
 import type { BudgetAction } from './context.ts';
-import type { IsoTimestamp, ProjectKeyId, SessionId, TokenCount, Usd } from './ids.ts';
+import type { IsoTimestamp, ProjectKeyId, RunId, SessionId, TokenCount, Usd } from './ids.ts';
 import type { RunUsage } from './run.ts';
 
 export type SessionStatus =
@@ -66,6 +66,13 @@ export interface RecoveryPoint {
   danglingToolCalls: string[];
   pendingPermission: string | null;
   suggestedAction: RecoveryAction;
+  /**
+   * §Run-process：dangling toolCallId → 所属 runId（从 tool.call.requested 追溯）。
+   *   合成「执行中断」结果时需要带上 runId（否则落库 run_id 列为 NULL，
+   *   历史回放丢工具结果、按 run 懒加载也定位不到）。
+   *   缺省（undefined）时按空 runId 处理 —— 不影响旧数据。
+   */
+  danglingRunIds?: ReadonlyMap<string, RunId>;
 }
 
 // [PROGRESS §84] / ADR-0066 / §34.4.2 L5.2 — ProjectKey 完整契约

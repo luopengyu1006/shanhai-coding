@@ -118,6 +118,8 @@ function mkToolCompleted(tcid: string): SessionEvent {
   return {
     type: 'tool.call.completed',
     toolCallId: tcid as ToolCallId,
+    // §Run-process：tool.call.completed 现在带 runId（落库 run_id 列不再为 NULL）
+    runId: 'r1' as never,
     result: { kind: 'inline', text: 'ok' },
     isError: false,
     durationMs: 100,

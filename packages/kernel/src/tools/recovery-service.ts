@@ -133,6 +133,8 @@ export class RecoveryService {
       danglingToolCalls: danglingToolCalls as string[],
       pendingPermission,
       suggestedAction,
+      // §Run-process：把 dangling 工具的 runId 一并带出（合成结果时要落 run_id 列）。
+      danglingRunIds: collectDanglingRunIds(scan.runIdByToolCall, danglingToolCalls),
     };
     return recoveryPoint;
   }
@@ -156,7 +158,11 @@ export class RecoveryService {
         }
         if (rp.danglingToolCalls.length > 0) {
           // §10.4 规则 2：合成 tool_result
-          this.synthesizeDanglingResults(sid, rp.danglingToolCalls as ToolCallId[]);
+          this.synthesizeDanglingResults(
+            sid,
+            rp.danglingToolCalls as ToolCallId[],
+            rp.danglingRunIds ?? new Map<string, RunId>(),
+          );
           danglingToolCalls += rp.danglingToolCalls.length;
         }
         // 标记 interrupted
@@ -188,11 +194,18 @@ export class RecoveryService {
   }
 
   // §10.4 规则 2：合成 dangling tool_result（isError: true）
-  private synthesizeDanglingResults(sessionId: SessionId, dangling: ToolCallId[]): void {
+  private synthesizeDanglingResults(
+    sessionId: SessionId,
+    dangling: ToolCallId[],
+    runIds: ReadonlyMap<string, RunId>,
+  ): void {
     for (const tcid of dangling) {
       this.eventStore.append(sessionId, {
         type: 'tool.call.completed',
         toolCallId: tcid,
+        // §Run-process：带上 runId（从 tool.call.requested 追溯）→ 落库 run_id 列
+        //   不再为 NULL，按 run 懒加载明细与历史回放都能定位到这条结果。
+        runId: runIds.get(tcid) ?? ('' as RunId),
         result: {
           kind: 'inline',
           text: '[execution interrupted] result unknown; please re-run to confirm',
@@ -294,6 +307,8 @@ interface RecoveryScan {
   permissionsPending: Set<string>;
   permissionsDecided: Set<string>;
   lastSeq: number;
+  /** §Run-process：toolCallId → runId（从 tool.call.requested 采集） */
+  runIdByToolCall: Map<string, RunId>;
 }
 
 function trackEventId(e: SessionEvent, set: Set<string>, key: 'toolCallId' | 'requestId'): void {
@@ -307,12 +322,17 @@ function scanRecoveryEvents(events: SessionEvent[]): RecoveryScan {
   const completed = new Set<string>();
   const permissionsPending = new Set<string>();
   const permissionsDecided = new Set<string>();
+  const runIdByToolCall = new Map<string, RunId>();
   let lastSeq = 0;
 
   for (const e of events) {
     lastSeq = Math.max(lastSeq, eventSeq(e));
     if (e.type === 'tool.call.requested') {
       trackEventId(e, requested, 'toolCallId');
+      // §Run-process：记下 toolCallId → runId，供合成结果时补 runId。
+      if (typeof e.runId === 'string' && e.runId.length > 0) {
+        runIdByToolCall.set(e.toolCallId, e.runId);
+      }
     } else if (e.type === 'tool.call.completed') {
       trackEventId(e, completed, 'toolCallId');
     } else if (e.type === 'permission.requested') {
@@ -322,7 +342,20 @@ function scanRecoveryEvents(events: SessionEvent[]): RecoveryScan {
     }
   }
 
-  return { requested, completed, permissionsPending, permissionsDecided, lastSeq };
+  return { requested, completed, permissionsPending, permissionsDecided, lastSeq, runIdByToolCall };
+}
+
+/** §Run-process：只保留 dangling 工具对应的 runId（其他不进 map）。 */
+function collectDanglingRunIds(
+  runIdByToolCall: ReadonlyMap<string, RunId>,
+  dangling: readonly ToolCallId[],
+): ReadonlyMap<string, RunId> {
+  const out = new Map<string, RunId>();
+  for (const tcid of dangling) {
+    const rid = runIdByToolCall.get(tcid);
+    if (rid !== undefined) out.set(tcid, rid);
+  }
+  return out;
 }
 
 function collectDanglingToolCalls(requested: Set<string>, completed: Set<string>): ToolCallId[] {

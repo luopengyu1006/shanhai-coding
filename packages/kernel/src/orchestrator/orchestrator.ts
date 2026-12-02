@@ -3584,6 +3584,9 @@ export class Orchestrator {
             {
               type: 'tool.call.completed',
               toolCallId: tcid,
+              // §Run-process：带上 runId → 落库时 run_id 列不再为 NULL，
+              //   历史回放能还原工具结果，「运行过程」也能按 run 懒加载。
+              runId,
               result: { kind: 'inline', text: decision.hint },
               isError: true,
               durationMs: 0,
@@ -3703,6 +3706,8 @@ export class Orchestrator {
         {
           type: 'tool.call.completed',
           toolCallId: tcid,
+          // §Run-process：带 runId（ask_user 挂起占位结果也要归属到本 run）。
+          runId,
           result: {
             kind: 'inline',
             text: `{"suspended":true,"requestId":"${pendingRecord.requestId}"}`,
@@ -3756,6 +3761,8 @@ export class Orchestrator {
       {
         type: 'tool.call.completed',
         toolCallId: tcid,
+        // §Run-process：带 runId → 落库 run_id 列有值（按 run 懒加载明细的前提）。
+        runId,
         result: payload,
         isError: out.status !== 'ok',
         durationMs: out.durationMs,
