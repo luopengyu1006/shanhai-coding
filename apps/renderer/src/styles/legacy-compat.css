@@ -1188,6 +1188,9 @@
   margin-left: 6px;
   flex-shrink: 0;
 }
+.session-list .zh-project-sessions > li.zh-project-session-row .session-running-badge--inline {
+  flex-shrink: 0;
+}
 
 /* 组内行 hover / active 边框覆盖（选择器优先级高于基础规则） */
 .session-list .zh-project-sessions > li.zh-project-session-row:hover {

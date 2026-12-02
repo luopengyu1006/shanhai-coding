@@ -301,16 +301,30 @@ export function SessionList({
               ) : null}
               <span className="updated">{formatSessionDate(s.updatedAt)}</span>
             </span>
-          ) : /* compact 模式：只保留结果徽标（运行态在项目行，会话数在项目行） */
-          !isRunning && resultBadge ? (
-            <span
-              className="session-result-badge session-result-badge--inline"
-              data-testid="session-result-badge"
-              data-badge={resultBadge}
-              role="img"
-              aria-label={RESULT_BADGE_LABEL[resultBadge]}
-            />
-          ) : null}
+          ) : (
+            /* compact 模式：运行态呼吸红点 + 结果徽标 */
+            <>
+              {isRunning ? (
+                <span
+                  className="session-running-badge session-running-badge--inline"
+                  data-testid="session-running-badge"
+                  role="img"
+                  aria-label="正在生成"
+                >
+                  <span className="session-running-dot" />
+                </span>
+              ) : null}
+              {!isRunning && resultBadge ? (
+                <span
+                  className="session-result-badge session-result-badge--inline"
+                  data-testid="session-result-badge"
+                  data-badge={resultBadge}
+                  role="img"
+                  aria-label={RESULT_BADGE_LABEL[resultBadge]}
+                />
+              ) : null}
+            </>
+          )}
           {onDelete ? (
             <button
               type="button"
