@@ -48,6 +48,17 @@
   pointer-events: none;
 }
 
+/* 右侧展示时：铜金亮线改为左侧竖线 */
+.zh-hover-tip[data-side="right"]::before {
+  top: 10px;
+  bottom: 10px;
+  left: 0;
+  right: auto;
+  width: 1px;
+  height: auto;
+  background: linear-gradient(180deg, transparent, var(--zh-bronze-strong) 50%, transparent);
+}
+
 @keyframes zh-hover-tip-in {
   from {
     opacity: 0;
@@ -69,6 +80,19 @@
   to {
     opacity: 1;
     transform: translateY(0) scale(1);
+  }
+}
+.zh-hover-tip[data-side="right"] {
+  animation-name: zh-hover-tip-in-right;
+}
+@keyframes zh-hover-tip-in-right {
+  from {
+    opacity: 0;
+    transform: translateX(-3px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0) scale(1);
   }
 }
 

@@ -432,6 +432,8 @@ export interface AppProps {
   onCancelQuestion?(input: { sessionId: string; requestId: string; runId: string }): void;
   onSelectSession(id: string): void;
   onCreateSession(): void;
+  /** v1.84+ 在指定项目目录下新建会话（侧栏 hover「+」按钮触发） */
+  onCreateInProject?(workspaceRoot: string): void;
   /**
    * §branch — 会话分支：把「截至某个 run 结论」的上下文完整复刻到新会话，
    *   并自动切换过去。不传 → 不渲染分支按钮。
@@ -1131,6 +1133,18 @@ function ZhLeftSidebar(props: {
   runningSessionIds?: readonly string[];
   /** §Sidebar-result-badge — 结果未读徽标（透传给 SessionList） */
   sessionResultBadges?: Readonly<Record<string, SessionResultBadge>>;
+  /** v1.84+ 项目折叠分组：已注册项目元数据 */
+  workspaceProjects?: readonly {
+    root: string;
+    name: string;
+    lastOpenedAt: string;
+    active: boolean;
+    missing: boolean;
+  }[];
+  /** v1.84+ 当前激活项目根路径 */
+  activeRoot?: string | null;
+  /** v1.84+ 在指定项目下新建会话 */
+  onCreateInProject?(workspaceRoot: string): void;
 }): ReactNode {
   return (
     <aside className="zh-sidebar zh-sidebar--left">
@@ -1187,6 +1201,9 @@ function ZhLeftSidebar(props: {
           {...(props.onClearAllSessions ? { onClearAll: props.onClearAllSessions } : {})}
           {...(props.runningSessionIds ? { runningIds: props.runningSessionIds } : {})}
           {...(props.sessionResultBadges ? { resultBadges: props.sessionResultBadges } : {})}
+          {...(props.workspaceProjects ? { workspaceProjects: props.workspaceProjects } : {})}
+          {...(props.activeRoot !== undefined ? { activeRoot: props.activeRoot } : {})}
+          {...(props.onCreateInProject ? { onCreateInProject: props.onCreateInProject } : {})}
         />
       </div>
     </aside>
@@ -2057,6 +2074,9 @@ function AppLeftSidebar(props: AppProps): ReactNode {
       onClearAllSessions={props.onClearAllSessions}
       {...(props.runningSessionIds ? { runningSessionIds: props.runningSessionIds } : {})}
       {...(props.sessionResultBadges ? { sessionResultBadges: props.sessionResultBadges } : {})}
+      {...(props.workspace ? { workspaceProjects: props.workspace.projects } : {})}
+      {...(props.workspace ? { activeRoot: props.workspace.activeRoot } : {})}
+      {...(props.onCreateInProject ? { onCreateInProject: props.onCreateInProject } : {})}
     />
   );
 }

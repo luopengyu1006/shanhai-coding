@@ -17,7 +17,7 @@
 import { type ReactNode, useCallback, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 
-export type HoverTipPlacement = 'top' | 'bottom';
+export type HoverTipPlacement = 'top' | 'bottom' | 'right';
 
 export interface HoverTipProps {
   /** 触发元素；null = 关闭浮层 */
@@ -56,6 +56,20 @@ function computePosition(
 ): TipPosition {
   const vw = window.innerWidth;
   const vh = window.innerHeight;
+
+  if (placement === 'right') {
+    // 右侧：左边缘贴锚点右沿 + 间距，垂直居中对齐锚点，夹紧视口
+    const left = Math.min(
+      anchorRect.right + TIP_GAP,
+      Math.max(VIEWPORT_PAD, vw - VIEWPORT_PAD - width),
+    );
+    const top = Math.min(
+      Math.max(anchorRect.top + anchorRect.height / 2 - height / 2, VIEWPORT_PAD),
+      Math.max(VIEWPORT_PAD, vh - VIEWPORT_PAD - height),
+    );
+    return { left, top, side: 'right' };
+  }
+
   // 水平：与锚点中心对齐，并夹紧在视口内
   const left = Math.min(
     Math.max(anchorRect.left + anchorRect.width / 2 - width / 2, VIEWPORT_PAD),

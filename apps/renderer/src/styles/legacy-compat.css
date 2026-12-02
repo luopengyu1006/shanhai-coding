@@ -27,19 +27,14 @@
   position: relative;
   width: 100%;
   min-width: 0;
-  padding: 12px 42px 12px 16px;
+  padding: 10px 42px 10px 16px;
   border-radius: var(--zh-r-2);
   cursor: pointer;
   background: transparent;
-  border: 1px solid transparent;
+  border: 1px solid rgba(176, 138, 85, 0.08);
   transition:
     background var(--zh-motion-fast) var(--zh-ease),
     border-color var(--zh-motion-fast) var(--zh-ease);
-}
-.session-list .session-item {
-  width: 100%;
-  min-width: 0;
-  text-align: left;
 }
 .session-list li::before {
   content: "";
@@ -183,6 +178,12 @@
 .session-list .session-result-badge[data-badge="attention"] {
   background: var(--zh-warn);
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--zh-warn) 24%, transparent);
+}
+
+/* compact 模式内联结果徽标（紧跟标题右侧） */
+.session-list .session-result-badge--inline {
+  margin-left: 5px;
+  vertical-align: baseline;
 }
 
 /* §running-bar-glow — 运行态指示：最左侧 2px 竖杠呼吸式忽明忽暗（朱砂）。
@@ -921,4 +922,344 @@
 }
 .session-list li[data-active="true"] .session-item-project-lock {
   color: var(--zh-vermilion-strong);
+}
+
+/* ═══════════════════════════════════════════════════════════════════════
+ * v1.84+ 项目折叠分组 —— 烛照篇暗色主题
+ *   原生 <details>/<summary> 折叠，宋体项目名 + 铜金分隔 + 青玉激活点
+ * ═══════════════════════════════════════════════════════════════════════ */
+
+/* 分组容器 */
+.zh-project-group {
+  margin-bottom: 2px;
+}
+
+/* 分组头（summary） */
+.zh-project-group > summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 9px 10px;
+  cursor: pointer;
+  list-style: none;
+  border-radius: var(--zh-r-2);
+  border: 1px solid transparent;
+  transition:
+    background var(--zh-motion-fast) var(--zh-ease),
+    border-color var(--zh-motion-fast) var(--zh-ease);
+  user-select: none;
+}
+
+.zh-project-group > summary::-webkit-details-marker {
+  display: none;
+}
+
+.zh-project-group > summary:hover {
+  background: rgba(176, 138, 85, 0.05);
+  border-color: var(--zh-ink-dim);
+}
+
+/* 展开时底部铜金渐变线 */
+.zh-project-group[open] > summary {
+  border-bottom: 1px solid var(--zh-ink-faint);
+  border-radius: var(--zh-r-2) var(--zh-r-2) 0 0;
+}
+
+/* 折叠箭头 */
+.zh-project-caret {
+  font-size: 9px;
+  color: var(--zh-ink-mute);
+  transition: transform var(--zh-motion-fast) var(--zh-ease);
+  flex-shrink: 0;
+  line-height: 1;
+}
+
+.zh-project-group[open] > summary .zh-project-caret {
+  transform: rotate(0deg);
+}
+
+.zh-project-group:not([open]) > summary .zh-project-caret {
+  transform: rotate(-90deg);
+}
+
+/* 项目图标（目印） */
+.zh-project-glyph {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  font-family: var(--zh-font-serif);
+  font-size: 10px;
+  color: var(--zh-bronze-strong);
+  background: var(--zh-bg-inset);
+  border: 1px solid var(--zh-bronze-soft);
+  border-radius: 2px;
+  flex-shrink: 0;
+}
+
+.zh-project-group[data-active="true"] > summary .zh-project-glyph {
+  color: var(--zh-vermilion);
+  border-color: var(--zh-vermilion-soft);
+  background: var(--zh-vermilion-tint);
+}
+
+/* 项目名（允许换行，尽量展示全名） */
+.zh-project-name {
+  flex: 1;
+  min-width: 0;
+  font-family: var(--zh-font-serif);
+  font-size: 14px;
+  font-weight: 500;
+  letter-spacing: 0.04em;
+  color: var(--zh-ink-strong);
+  overflow-wrap: break-word;
+  word-break: break-all;
+  line-height: 1.35;
+}
+
+.zh-project-group[data-missing="true"] > summary .zh-project-name {
+  color: var(--zh-ink-mute);
+  font-style: italic;
+}
+
+.zh-project-group[data-active="true"] > summary .zh-project-name {
+  color: var(--zh-vermilion);
+}
+
+/* 项目行右侧：+ 按钮 + 计数（固定高度紧贴对齐） */
+.zh-project-tail {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+  height: 20px;
+}
+
+/* 项目行「+」新建按钮（参考 zh-sidebar-create，缩小版，hover 浮现） */
+.zh-project-add {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  color: var(--zh-vermilion);
+  background: transparent;
+  border: 1px solid rgba(226, 59, 43, 0.28);
+  border-radius: 3px;
+  cursor: pointer;
+  opacity: 0;
+  transition:
+    opacity var(--zh-motion-fast) var(--zh-ease),
+    background var(--zh-motion-fast) var(--zh-ease),
+    color var(--zh-motion-fast) var(--zh-ease),
+    border-color var(--zh-motion-fast) var(--zh-ease),
+    box-shadow var(--zh-motion-fast) var(--zh-ease);
+}
+.zh-project-group > summary:hover .zh-project-add,
+.zh-project-group > summary:focus-within .zh-project-add {
+  opacity: 1;
+}
+.zh-project-add:hover {
+  background: var(--zh-vermilion-soft);
+  color: var(--zh-vermilion-strong);
+  border-color: var(--zh-vermilion);
+  box-shadow: 0 0 6px var(--zh-vermilion-glow);
+}
+.zh-project-add:focus-visible {
+  outline: 2px solid var(--zh-vermilion);
+  outline-offset: 1px;
+}
+
+/* 会话计数（固定宽度，能撑下 2 位数） */
+.zh-project-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 20px;
+  min-width: 22px;
+  font-family: var(--zh-font-sans);
+  font-size: 10px;
+  color: var(--zh-ink-mute);
+  background: var(--zh-bg-inset);
+  border: 1px solid var(--zh-ink-faint);
+  border-radius: 2px;
+  padding: 0 5px;
+  box-sizing: border-box;
+}
+
+.zh-project-group[data-active="true"] > summary .zh-project-count {
+  color: var(--zh-vermilion-strong);
+  border-color: var(--zh-vermilion-soft);
+}
+
+/* 项目行运行态呼吸红点（有会话正在运行时显示） */
+.zh-project-running-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 12px;
+  height: 12px;
+  flex-shrink: 0;
+}
+.zh-project-running-dot {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--zh-accent, #c8443a);
+  box-shadow: 0 0 0 0 var(--zh-accent, #c8443a);
+  animation: zh-running-pulse 1.6s ease-out infinite;
+}
+
+/* 项目行完成态绿点（有未读结果时显示，与运行态互斥） */
+.zh-project-done-badge {
+  flex-shrink: 0;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--zh-ok);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--zh-ok) 22%, transparent);
+}
+
+/* 分组体（会话列表容器） */
+.zh-project-group-body {
+  overflow: hidden;
+}
+
+.zh-project-group[open] .zh-project-group-body {
+  animation: zh-group-expand 180ms var(--zh-ease);
+}
+
+@keyframes zh-group-expand {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+/* 组内会话列表 —— 缩进对齐 summary 内容 */
+.zh-project-sessions {
+  list-style: none;
+  margin: 0;
+  padding: 4px 0 6px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+/* 组内 session-item 左缩进（卷宗脊对齐 summary 内容区） */
+.zh-project-sessions > li {
+  padding-left: 16px;
+}
+
+/* 组内 compact 会话项：行高，脊对齐，标题占满宽度，浅边框区分 */
+.session-list .zh-project-sessions > li.zh-project-session-row {
+  padding: 8px 28px 8px 16px;
+  border: 1px solid rgba(176, 138, 85, 0.08);
+  border-radius: var(--zh-r-2);
+}
+.session-list .zh-project-sessions > li.zh-project-session-row::before {
+  top: 8px;
+  bottom: 8px;
+}
+/* compact 模式 li 用 flex，标题占满 + 徽标靠右同行 */
+.session-list .zh-project-sessions > li.zh-project-session-row {
+  display: flex;
+  align-items: center;
+  padding: 8px 28px 8px 16px;
+}
+.session-list .zh-project-sessions > li.zh-project-session-row .title {
+  margin-bottom: 0;
+  font-size: 14px;
+  letter-spacing: 0.04em;
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.session-list .zh-project-sessions > li.zh-project-session-row .session-result-badge--inline {
+  margin-left: 6px;
+  flex-shrink: 0;
+}
+
+/* 组内行 hover / active 边框覆盖（选择器优先级高于基础规则） */
+.session-list .zh-project-sessions > li.zh-project-session-row:hover {
+  border-color: var(--zh-ink-dim);
+}
+.session-list .zh-project-sessions > li.zh-project-session-row[data-active="true"] {
+  border-color: rgba(226, 59, 43, 0.32);
+}
+
+/* 组内删除按钮：更小，放入卡片内 */
+.session-list .zh-project-sessions > li .session-item-delete {
+  width: 22px;
+  height: 22px;
+  right: 4px;
+  border-radius: 5px;
+}
+.session-list .zh-project-sessions > li .session-item-delete-icon {
+  width: 13px;
+  height: 13px;
+}
+
+/* 空项目提示 */
+.zh-project-empty-hint {
+  margin: 0;
+  padding: 8px 12px 10px 12px;
+  font-family: var(--zh-font-serif);
+  font-size: 11px;
+  font-style: italic;
+  color: var(--zh-ink-mute);
+  letter-spacing: 0.08em;
+}
+
+/* 未分组区（不可折叠，始终展开） */
+.zh-project-group--ungrouped {
+  margin-top: 4px;
+}
+
+.zh-project-group-head--static {
+  cursor: default;
+  border-bottom: 1px solid var(--zh-ink-faint);
+  border-radius: var(--zh-r-2);
+}
+
+.zh-project-group-head--static:hover {
+  background: transparent;
+  border-color: var(--zh-ink-faint);
+}
+
+/* missing 项目半透明 */
+.zh-project-group[data-missing="true"] {
+  opacity: 0.55;
+}
+
+.zh-project-group[data-missing="true"] > summary {
+  cursor: default;
+}
+
+/* prefers-reduced-motion：禁用展开动画 */
+@media (prefers-reduced-motion: reduce) {
+  .zh-project-group[open] .zh-project-group-body {
+    animation: none;
+  }
+  .zh-project-caret {
+    transition: none;
+  }
+}
+
+/* 分组模式下 session-list 容器调整 */
+.session-list--grouped {
+  gap: 0;
+}
+
+.session-list--grouped > header {
+  margin-bottom: 6px;
 }

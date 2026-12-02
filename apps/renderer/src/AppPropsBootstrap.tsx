@@ -1306,6 +1306,15 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
     void actions.onCreateSession();
   }, [store, actions, draftRoot]);
 
+  /** v1.84+ 在指定项目目录下新建会话：设置 draftRoot 后走 onCreateSession */
+  const onCreateInProject = useCallback(
+    (workspaceRoot: string): void => {
+      setDraftRoot(workspaceRoot);
+      void actions.onCreateSession();
+    },
+    [actions],
+  );
+
   /**
    * 锁态提示：locked 时点击触发器调用此回调。
    *   现在先 console.warn + 让 toast 系统接入更自然；定义在外层以进 useMemo deps。
@@ -1613,6 +1622,7 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
       onRevealWorkspace,
       workspaceLaunchError,
       onCreateSession,
+      onCreateInProject,
       onWorkspaceLockedHint,
       // 人工审核：store 的 pendingPermission 投影 + 决策回传 IPC
       pendingPermission: projectPendingPermission(state.pendingPermission),
@@ -1660,6 +1670,7 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
     onRevealWorkspace,
     workspaceLaunchError,
     onCreateSession,
+    onCreateInProject,
     onWorkspaceLockedHint,
     onDecidePermission,
     permissionProps,
