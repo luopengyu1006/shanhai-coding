@@ -269,6 +269,51 @@ function releaseSubscribed(api: ShanhaiApi | null, sid: SessionId): void {
     });
 }
 
+/**
+ * §human-input §cross-session-recovery：拉取 bridge 里仍挂起的 ask_user 请求，
+ *   dispatch 为 question.asked 事件 → store.pendingQuestionsBySession 填充。
+ *   - sessionId 可选（不传 = 跨 session 全部；传 = 仅该 session）
+ *   - 失败静默（§0.1 hard rule 10）
+ *   - 用途：① bootstrapSessionList 启动恢复 ② onSelectSession 切换会话时恢复
+ *     （question.asked 是实时事件不落库，若订阅断/事件丢失则 pendingQuestionsBySession
+ *     为空 → 切过去看不到弹窗、activeSessionBusy=false → 会话看起来"中断"）
+ */
+async function recoverPendingQuestions(
+  api: ShanhaiApi | null,
+  store: ReturnType<typeof useSessionStoreHandle> | null,
+  sessionId?: SessionId,
+): Promise<void> {
+  if (!api || !store) return;
+  try {
+    const env = (await api.invoke(
+      'shanhai.humanInput.listPending',
+      sessionId ? { sessionId } : {},
+      cryptoRandomId(),
+    )) as {
+      ok: boolean;
+      result?: { pending?: HumanInputPending[] };
+      error?: { code: string };
+    };
+    if (env.ok && env.result?.pending) {
+      for (const p of env.result.pending) {
+        if (sessionId && p.sessionId !== sessionId) continue;
+        store.dispatch({
+          type: 'event',
+          sessionId: p.sessionId,
+          event: {
+            kind: 'question.asked',
+            runId: p.runId as never,
+            requestId: p.requestId,
+            questions: p.questions as never,
+          },
+        });
+      }
+    }
+  } catch {
+    // §0.1 hard rule 10：dev fallback / 老 backend 不带 listPending 时静默
+  }
+}
+
 export function makeDevSessionId(): string {
   return `dev-${cryptoRandomId()}`;
 }
@@ -992,6 +1037,11 @@ export function useShanhaiActions(
       //   切过来只能看到点击那一刻的历史快照，后续事件（思考/工具/回复）全部收不到。
       //   这里补一次订阅（幂等；P2 之后订阅不再占 pool slot，多订几个也没有代价）。
       ensureSubscribed(api, sid);
+      // §human-input §cross-session-recovery：question.asked 是实时事件不落库，
+      //   若订阅断/事件丢失则 pendingQuestionsBySession[sid] 为空 → 切过去看不到
+      //   弹窗、activeSessionBusy=false → 会话看起来"中断"。切会话时补一次 listPending
+      //   恢复挂起的 ask_user（与 bootstrapSessionList 启动恢复同模式）。
+      void recoverPendingQuestions(api, store, sid);
       const cur = store?.getState();
       const lastSeq = cur?.lastSeqBySession[sid] ?? 0;
       void loadAndSeedSession(store, api, sid, lastSeq).catch(() => undefined);
@@ -1335,31 +1385,8 @@ export function useShanhaiActions(
     }
     // §human-input §cross-restart-recovery：list 完 session 后立刻拉一次
     //   listPending —— 把 SQLite-backed bridge 里仍挂起的 ask_user 推到 UI。
-    //   失败静默（key=v1 IPC backend 未升级时本地 dev 不报错）。
-    try {
-      const env = (await api.invoke('shanhai.humanInput.listPending', {}, cryptoRandomId())) as {
-        ok: boolean;
-        result?: { pending?: HumanInputPending[] };
-        error?: { code: string };
-      };
-      if (env.ok && env.result?.pending && store) {
-        // 把每条 pending 直接 dispatch 到 store.pendingQuestion 全量缓存。
-        for (const p of env.result.pending) {
-          store.dispatch({
-            type: 'event',
-            sessionId: p.sessionId,
-            event: {
-              kind: 'question.asked',
-              runId: p.runId as never,
-              requestId: p.requestId,
-              questions: p.questions as never,
-            },
-          });
-        }
-      }
-    } catch {
-      // §0.1 hard rule 10：dev fallback / 老 backend 不带 listPending 时静默
-    }
+    //   失败静默（§0.1 hard rule 10）。
+    await recoverPendingQuestions(api, store);
     // onSelectSessionRef 由 useMemoRef 在每次 onSelectSession 变时同步 .current；
     //   放 deps 列表里既无意义又会让 lint 持续报（ref 不该进 hook deps）。
     // eslint-disable-next-line react-hooks/exhaustive-deps

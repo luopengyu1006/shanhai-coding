@@ -756,6 +756,65 @@ describe('useShanhaiActions.onSelectSession（§P2-D：按需加载历史 events
     expect(store.getState().lastSeqBySession[asSessionId('s_existing')]).toBe(7);
   });
 
+  // §human-input §cross-session-recovery：切会话时调 listPending 恢复挂起的 ask_user
+  it('IPC 路径：切到 session → 调 humanInput.listPending → 恢复 pendingQuestion', async () => {
+    const store = createSessionStore();
+    const bridge = createStubBridge();
+    let listPendingParams: unknown = null;
+    bridge.setInvokeHandler(async (channel, params, requestId) => {
+      if (channel === 'shanhai.humanInput.listPending') {
+        listPendingParams = params;
+        return {
+          channel,
+          requestId: requestId as never,
+          ok: true,
+          result: {
+            pending: [
+              {
+                requestId: 'req-ask-1',
+                sessionId: 's_ask' as never,
+                runId: asRunId('r-ask-1'),
+                toolCallId: 'tc-1' as never,
+                questions: [
+                  {
+                    question: '选哪个方案？',
+                    header: '方案',
+                    options: [
+                      { label: 'A', description: '方案A' },
+                      { label: 'B', description: '方案B' },
+                    ],
+                    multiSelect: false,
+                  },
+                ],
+                createdAt: '2026-01-01T00:00:00.000Z' as never,
+              },
+            ],
+          } as never,
+          at: new Date().toISOString() as never,
+        };
+      }
+      return {
+        channel,
+        requestId: requestId as never,
+        ok: true,
+        result: { stub: true, channel } as never,
+        at: new Date().toISOString() as never,
+      };
+    });
+    const ref = captureActionsWithStore(store, bridge);
+    ref.current?.onSelectSession('s_ask');
+    await new Promise((r) => setTimeout(r, 20));
+    // listPending 带了 sessionId 参数（仅拉该会话的挂起提问）
+    expect(listPendingParams).toEqual({ sessionId: 's_ask' });
+    // pendingQuestionsBySession[s_ask] 被填充
+    const pending = store.getState().pendingQuestionsBySession[asSessionId('s_ask')];
+    expect(pending).toBeDefined();
+    expect(pending?.requestId).toBe('req-ask-1');
+    expect(pending?.questions[0]?.question).toBe('选哪个方案？');
+    // activeSessionId === s_ask → pendingQuestion 投影为该挂起项
+    expect(store.getState().pendingQuestion?.requestId).toBe('req-ask-1');
+  });
+
   it('dev 路径（api=null）：只切 activeSessionId，不发 IPC', () => {
     const store = createSessionStore();
     const ref = captureActionsWithStore(store, null);
