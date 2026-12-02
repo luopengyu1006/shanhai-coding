@@ -25,11 +25,13 @@ import type {
   HumanInputPending,
   IsoTimestamp,
   RunId,
+  RunStatus,
   SendMode,
   SessionId,
   TodoListItem,
   TodoProgress,
   TurnCheckpointView,
+  ViewEnvelope,
 } from '@shanhai/contracts';
 import { type asMessageId, asRunId, asToolCallId, EMPTY_RUN_USAGE } from '@shanhai/contracts';
 import { useCallback, useMemo, useRef } from 'react';
@@ -46,6 +48,7 @@ import type {
   StoreMessage,
   StoreMessageAttachment,
 } from '../store/session-store.ts';
+import { assembleRunProcessDetail } from '../store/session-store.ts';
 import { useSessionStoreHandle } from '../store/use-session-store.tsx';
 
 export interface ShanhaiActions {
@@ -88,6 +91,15 @@ export interface ShanhaiActions {
    *   返回补齐的新事件条数；真在跑 / 无变化时为 0。
    */
   catchUpSession(sessionId: string): Promise<number>;
+  /**
+   * §Run-process — 懒加载某个 run 的「运行过程」明细（思考全文 + 工具结果）。
+   *
+   *   历史会话以 summary 模式加载 → 折叠块里只有「N 轮 / N 次工具 / 思考 N 字」；
+   *   用户点开折叠块时才调本方法拉明细，写回 store 后折叠块渲染完整时间线。
+   *
+   *   幂等：已加载过（processLoaded=true）直接返回，不重复拉。
+   */
+  loadRunProcess(input: { sessionId: string; runId: string }): Promise<void>;
   /**
    * §P2-D — 删除会话（单条 / 批量 / 全清）。
    *   - ids 不为空 → 删指定 sid 列表
@@ -1399,6 +1411,68 @@ export function useShanhaiActions(
     [api, store],
   );
 
+  /**
+   * §Run-process — 懒加载某个 run 的「运行过程」明细。
+   *
+   *   历史会话以 summary 模式加载 → 思维链正文与工具输出已被主进程裁掉，
+   *   折叠块里只有「N 轮对话 / N 次工具 / 思考 N 字」。
+   *   用户点开折叠块时调本方法 → 按 runId 拉明细 → 写回 store。
+   *
+   *   幂等：已加载过（processLoaded=true）直接返回，不重复拉。
+   *   失败：dispatch runProcess/failed → 折叠块显示「加载失败，点击重试」。
+   */
+  const loadRunProcess = useCallback(
+    async (input: { sessionId: string; runId: string }): Promise<void> => {
+      if (!api || !store) return;
+      const sid = input.sessionId as SessionId;
+      const rid = input.runId as RunId;
+      // 已加载 → 不重复拉（幂等）
+      const runs = store.getState().runsBySession[sid] ?? [];
+      const existing = runs.find((r) => r.runId === rid);
+      if (existing?.processLoaded === true) return;
+      // 在途中 → 不重复发 IPC。
+      //   折叠块的懒加载 effect 会在每次渲染后重新触发（回调引用变化 → deps 变化），
+      //   若不加这层守卫，会在首个 IPC 返回前就重复发一串相同请求。
+      //   processLoading 由下面的 dispatch 同步置位，所以能覆盖「并发重入」。
+      if (existing?.processLoading === true) return;
+      // 标记加载中（折叠块显示提示；避免重复点触发多次 IPC）
+      store.dispatch({ type: 'runProcess/loading', sessionId: sid, runId: rid });
+
+      const res = await api.invoke(
+        'shanhai.session.run.process',
+        { sessionId: input.sessionId, runId: input.runId },
+        cryptoRandomId(),
+      );
+      if (!res.ok || !res.result) {
+        store.dispatch({ type: 'runProcess/failed', sessionId: sid, runId: rid });
+        return;
+      }
+      const detail = res.result as {
+        sessionId: string;
+        runId: string;
+        events: HistoryEventLite[];
+      };
+      // §Run-process-simplify：主进程只回**原始事件**，装配统一走 reducer。
+      //   把该 run 的事件投影成 AgentEvent → 用与实时对话 / 历史回放
+      //   **完全同一条** reduceEvent 路径装配出 turns / toolCalls。
+      //   （不再由主进程另写一份装配逻辑 —— 两份实现迟早漂移。）
+      const agentEvents: AgentEvent[] = [];
+      for (const ev of detail.events) {
+        const proj = projectRunProcessEvent(ev, rid);
+        if (proj) agentEvents.push(proj);
+      }
+      const assembled = assembleRunProcessDetail(sid, rid, agentEvents);
+      store.dispatch({
+        type: 'runProcess/loaded',
+        sessionId: sid,
+        runId: rid,
+        turns: assembled.turns,
+        toolCalls: assembled.toolCalls,
+      });
+    },
+    [api, store],
+  );
+
   return useMemo(
     () => ({
       onSend,
@@ -1411,6 +1485,8 @@ export function useShanhaiActions(
       bootstrapSessionList,
       refreshSessionList,
       catchUpSession,
+      // §Run-process — 懒加载运行过程明细
+      loadRunProcess,
       deleteSessions,
       // §human-input：ask_user 卡片回调；AppPropsBootstrap 注入到 AppProps。
       onAnswerQuestion,
@@ -1432,6 +1508,7 @@ export function useShanhaiActions(
       bootstrapSessionList,
       refreshSessionList,
       catchUpSession,
+      loadRunProcess,
       deleteSessions,
       onAnswerQuestion,
       onCancelQuestion,
@@ -1784,7 +1861,9 @@ async function loadOnePage(
 ): Promise<{ newLastSeq: number; eventsFetched: number } | null> {
   const res = await api.invoke(
     'shanhai.session.history.load',
-    { sessionId, fromSeq, limit: PAGE_LIMIT },
+    // §Run-process：默认 summary 模式 —— 主进程裁掉思维链 / 工具输出明细，
+    //   只回正文 + 「思考 N 字」等摘要；明细等用户点开折叠块时按 runId 懒加载。
+    { sessionId, fromSeq, limit: PAGE_LIMIT, mode: 'summary' },
     cryptoRandomId(),
   );
   if (!res.ok || !res.result) return null;
@@ -1799,6 +1878,8 @@ async function loadOnePage(
     }>;
     lastSeq: number;
     meta: { title: string; createdAt: string; updatedAt: string } | null;
+    /** §Run-process：每个 run 的思考字数（跨页由调用方求和） */
+    runSummaries?: Array<{ runId: string; reasoningChars: number }>;
   };
   const sid = sessionId;
   // §P2-D-fix：历史回放分两路写 store：
@@ -1907,6 +1988,11 @@ async function loadOnePage(
     for (const e of agentEvents) {
       store.dispatch({ type: 'event', sessionId: sid, event: e.event, seq: e.seq });
     }
+    // §Run-process：历史以 summary 模式加载 → 思维链正文被主进程裁掉。
+    //   把「思维链正文缺失」的 run 标记为明细未加载，
+    //   否则折叠块会以为明细已在内存里 → 点开时不触发懒加载（一片空白）。
+    //   必须在事件投影**之后**（run record 先建好，标记才落得到）。
+    store.dispatch({ type: 'runProcess/markUnloaded', sessionId: sid });
     // 历史回放完成：清掉 busy（reduceEvent.run.completed 会清，但保险起见显式兜底）
     const cur1 = store.getState();
     if (cur1.busy) {
@@ -1944,6 +2030,21 @@ async function loadOnePage(
   //   下次切回该 sid 时 fromSeq=lastSeq 拿增量。reducer 的 setLastSeq 已做 max 守卫。
   if (r.lastSeq > 0) {
     store.dispatch({ type: 'setLastSeq', sessionId: sid, lastSeq: r.lastSeq });
+  }
+  // ③ §Run-process：回填「思考 N 字」摘要。
+  //   必须在事件投影**之后**（run record 先建好，摘要才能挂上去）；
+  //   全量重放（fromSeq=0）前先清零累加器，避免字数重复累加。
+  if (fromSeq === 0) {
+    store.dispatch({ type: 'runProcess/resetSummary', sessionId: sid });
+  }
+  for (const s of r.runSummaries ?? []) {
+    if (s.reasoningChars <= 0) continue;
+    store.dispatch({
+      type: 'runProcess/summary',
+      sessionId: sid,
+      runId: s.runId as RunId,
+      reasoningChars: s.reasoningChars,
+    });
   }
   return { newLastSeq: r.lastSeq, eventsFetched: r.events.length };
 }
@@ -2165,6 +2266,131 @@ function projectAssistantMessageEvent(
   return { event, runId: rid };
 }
 
+/**
+ * §Run-process-simplify — 把持久化的 run 状态字符串归一化为完整的 RunStatus。
+ *
+ *   背景（修法 B）：旧实现把状态三值收敛成
+ *     completed | failed | interrupted
+ *   → `awaiting_user`（等用户回答，**不是失败**）与 `budget_exceeded`
+ *     都被降级成 `interrupted` → 而 `interrupted` 在 FAILURE_STATUSES 里
+ *     → 历史回放的折叠块全部被判为「失败」→ 自动展开 → 每个都触发懒加载 IPC。
+ *
+ *   现在保留完整枚举（RunStatus 有 6 个值），未知值才收敛为 'interrupted'。
+ */
+function normalizeRunStatus(raw: string | undefined): RunStatus {
+  switch (raw) {
+    case 'completed':
+    case 'failed':
+    case 'interrupted':
+    case 'budget_exceeded':
+    case 'awaiting_user':
+    case 'timeout':
+      return raw;
+    default:
+      // 'aborted' / 未知值 → 'interrupted'（最贴近语义）
+      return 'interrupted';
+  }
+}
+
+/**
+ * §Run-process-simplify — 把单个 run 的**原始持久化事件**投影成 AgentEvent。
+ *
+ *   与 projectSessionEventToAgentEvent 同源，但只处理「运行过程」需要的几类事件，
+ *   且**保留完整的工具结果形态**（inline / externalized / view / image）——
+ *   历史回放路径不需要 view（折叠块只渲染文本），但懒加载明细要。
+ *
+ *   注意：message.appended(assistant) 走 projectAssistantMessageEvent，
+ *   它会把 reasoning part 一起带过去 —— 思维链全文就在那里面。
+ */
+function projectRunProcessEvent(ev: HistoryEventLite, runId: RunId): AgentEvent | null {
+  if (ev.type === 'message.appended') {
+    const proj = projectAssistantMessageEvent(ev, runId);
+    // projectAssistantMessageEvent 会用 payload.runId ?? ev.runId，
+    // 而这里已知 runId（按 run 拉取）→ 强制对齐到目标 run。
+    if (!proj) return null;
+    // 显式收窄到 message.completed（projectAssistantMessageEvent 只产这一种），
+    // 直接 spread AgentEvent 联合类型会被 TS 摊成更宽的形状而报错。
+    const msgEv = proj.event as Extract<AgentEvent, { kind: 'message.completed' }>;
+    return { ...msgEv, runId };
+  }
+  if (ev.type === 'run.started') {
+    return { kind: 'run.started', runId, at: ev.at as IsoTimestamp };
+  }
+  if (ev.type === 'run.completed' || ev.type === 'run.interrupted') {
+    const p = ev.payload as { runId?: string; status?: string } | null;
+    return {
+      kind: 'run.completed',
+      runId,
+      status: normalizeRunStatus(p?.status),
+      usage: EMPTY_RUN_USAGE,
+      at: ev.at as IsoTimestamp,
+    };
+  }
+  if (ev.type === 'tool.call.requested') {
+    const p = ev.payload as {
+      toolCallId?: string;
+      name?: string;
+      input?: unknown;
+      tier?: string;
+    } | null;
+    if (!p?.toolCallId) return null;
+    return {
+      kind: 'tool.call.started',
+      runId,
+      toolCallId: asToolCallId(p.toolCallId),
+      name: p.name ?? '',
+      args: p.input,
+      tier: p.tier ?? 'normal',
+      at: ev.at as IsoTimestamp,
+    };
+  }
+  if (ev.type === 'tool.call.completed') {
+    const p = ev.payload as {
+      toolCallId?: string;
+      result?: {
+        kind?: string;
+        text?: string;
+        preview?: string;
+        envelope?: unknown;
+        images?: unknown;
+      };
+      isError?: boolean;
+      durationMs?: number;
+    } | null;
+    if (!p?.toolCallId) return null;
+    const r = p.result;
+    const kind = r?.kind ?? 'inline';
+    const result: Extract<AgentEvent, { kind: 'tool.call.completed' }>['result'] =
+      kind === 'view'
+        ? { kind: 'view', text: r?.text ?? '', envelope: (r?.envelope ?? {}) as ViewEnvelope }
+        : kind === 'externalized'
+          ? {
+              kind: 'externalized',
+              artifactId: '',
+              summary: '',
+              preview: r?.preview ?? '',
+              totalBytes: 0,
+            }
+          : kind === 'image'
+            ? {
+                kind: 'image',
+                text: r?.text ?? '',
+                images: Array.isArray(r?.images) ? (r.images as never) : [],
+              }
+            : { kind: 'inline', text: r?.text ?? '' };
+    return {
+      kind: 'tool.call.completed',
+      runId,
+      toolCallId: asToolCallId(p.toolCallId),
+      result,
+      isError: p.isError === true,
+      durationMs: typeof p.durationMs === 'number' ? p.durationMs : 0,
+      at: ev.at as IsoTimestamp,
+    };
+  }
+  return null;
+}
+
 // §P2-D-fix：把非 message 的 SessionEvent 投影成等价 AgentEvent。
 //   - run.started / run.completed / run.interrupted → 透传（注意：run.completed 需要 at）
 //   - tool.call.requested → tool.call.started
@@ -2204,14 +2430,10 @@ function projectSessionEventToAgentEvent(
     const p = ev.payload as { runId?: string; status?: string; at?: string } | null;
     const rid = (p?.runId ?? ev.runId) as string | null | undefined;
     if (!rid) return null;
-    // RunStatus 实际枚举：completed | failed | interrupted | budget_exceeded | awaiting_user
-    //   'aborted' / 未知值都收敛为 'interrupted'，最贴近语义。
-    const status: 'completed' | 'failed' | 'interrupted' =
-      p?.status === 'failed' ? 'failed' : p?.status === 'completed' ? 'completed' : 'interrupted';
     return {
       kind: 'run.completed',
       runId: asRunId(rid),
-      status,
+      status: normalizeRunStatus(p?.status),
       usage: EMPTY_RUN_USAGE,
       // §P2-D-fix：把历史 ev.at 透传出去，reducer 据此设置 RunRecord.finishedAt
       at: (p?.at ?? ev.at) as IsoTimestamp,

@@ -246,6 +246,87 @@ export class EventStore extends Repository {
     return row?.seq ?? 0;
   }
 
+  /**
+   * §Run-process — 拉单个 run 的全部事件（按 run_id 列过滤）。
+   *
+   *   用途：用户点开「运行过程」时懒加载该 run 的明细（思考全文 + 工具结果）。
+   *   走 idx_event_run (session_id, run_id, seq) 索引 → 与会话总长度无关。
+   *
+   *   兼容老数据：老版本落的 tool.call.completed **没有 runId** → run_id 列为 NULL
+   *   → 按 run_id 查不到。因此这里额外做一次「本 run 的 tool.call.requested 里的
+   *   toolCallId → 找 run_id IS NULL 的 tool.call.completed」的补查，
+   *   让老会话的工具结果也能懒加载出来。
+   */
+  readEventsForRun(
+    sessionId: SessionId,
+    runId: string,
+  ): Array<{
+    seq: number;
+    type: string;
+    payload: unknown;
+    runId: string | null;
+    at: string;
+  }> {
+    const decode = (
+      r: EventRow,
+    ): {
+      seq: number;
+      type: string;
+      payload: unknown;
+      runId: string | null;
+      at: string;
+    } => {
+      let payload: unknown = null;
+      try {
+        payload = JSON.parse(r.payload) as unknown;
+      } catch {
+        payload = null; // §0.1 hard rule 10：坏 payload 静默
+      }
+      return { seq: r.seq, type: r.type, payload, runId: r.run_id, at: r.at };
+    };
+
+    const rows = this.db
+      .prepare<[string, string], EventRow>(
+        `SELECT session_id, seq, event_id, type, run_id, at, payload
+         FROM session_event
+         WHERE session_id = ? AND run_id = ?
+         ORDER BY seq ASC`,
+      )
+      .all(sessionId, runId);
+
+    // 补查：老数据的 tool.call.completed（run_id IS NULL）——按 toolCallId 配对本 run。
+    const toolCallIds = rows
+      .filter((r) => r.type === 'tool.call.requested')
+      .map((r) => {
+        try {
+          const p = JSON.parse(r.payload) as { toolCallId?: unknown };
+          return typeof p.toolCallId === 'string' ? p.toolCallId : null;
+        } catch {
+          return null;
+        }
+      })
+      .filter((v): v is string => v !== null);
+
+    if (toolCallIds.length > 0) {
+      const placeholders = toolCallIds.map(() => '?').join(',');
+      const legacy = this.db
+        .prepare<unknown[], EventRow>(
+          `SELECT session_id, seq, event_id, type, run_id, at, payload
+           FROM session_event
+           WHERE session_id = ? AND type = 'tool.call.completed' AND run_id IS NULL
+             AND json_extract(payload, '$.toolCallId') IN (${placeholders})
+           ORDER BY seq ASC`,
+        )
+        .all(sessionId, ...toolCallIds);
+      for (const r of legacy) {
+        if (!rows.some((x) => x.seq === r.seq)) rows.push(r);
+      }
+      rows.sort((a, b) => a.seq - b.seq);
+    }
+
+    return rows.map(decode);
+  }
+
   fold(sessionId: SessionId, toSeq?: number): SessionState {
     const seqs = toSeq ?? Number.MAX_SAFE_INTEGER;
     const rows = this.db

@@ -256,6 +256,14 @@ export interface AppProps {
       startedAt: string;
       finishedAt?: string;
       errorMessage?: string;
+      /** §Run-process：思考总字数（历史会话 summary 模式下来自主进程摘要） */
+      reasoningChars?: number;
+      /** §Run-process：运行过程明细是否已懒加载 */
+      processLoaded?: boolean;
+      /** §Run-process：运行过程明细懒加载进行中 */
+      processLoading?: boolean;
+      /** §Run-process：本 run 来自历史事件流（折叠块一律默认折叠） */
+      fromHistory?: boolean;
       toolCalls: Array<{
         toolCallId: string;
         name: string;
@@ -429,6 +437,12 @@ export interface AppProps {
    *   并自动切换过去。不传 → 不渲染分支按钮。
    */
   onBranch?(input: { sourceSessionId: string; runId: string }): void;
+  /**
+   * §Run-process — 懒加载某个 run 的「运行过程」明细（思考全文 + 工具结果）。
+   *   历史会话以 summary 模式加载 → 折叠块里只有摘要计数；
+   *   用户点开折叠块时才调本回调拉明细。不传 → 不懒加载。
+   */
+  onLoadProcess?(input: { sessionId: string; runId: string }): void;
   // §19 M5+ / v1.92+ Models-rescue：模型切换回调（chat 头部 ModelSwitcher.onChanged）。
   //   不传 → ModelSwitcher 不会触发回写，但 useShanhaiActions 仍可独立跑（只是
   //   session.create 时拿不到 modelId，落 echo fallback —— 旧行为兼容）。
@@ -1264,6 +1278,11 @@ function ZhCenterColumn(props: {
   workspaceRoot?: string;
   /** §branch — 会话分支回调（runId → 复刻上下文到新会话）；不传则不渲染分支按钮 */
   onBranch?: (runId: string) => void;
+  /**
+   * §Run-process — 懒加载某个 run 的「运行过程」明细（思考全文 + 工具结果）。
+   *   用户点开折叠块时才调；不传则不做懒加载（实时对话）。
+   */
+  onLoadProcess?: (runId: string) => void;
 }): ReactNode {
   // §Scroll-sticky — 对话流贴底跟随。
   //   - resetKey = 会话 id → 切会话强制回到底部（解决「切过去停在中间」）。
@@ -1301,6 +1320,7 @@ function ZhCenterColumn(props: {
             messages={props.visibleMessages}
             runs={props.runsBySession}
             activeSessionId={props.activeSessionId}
+            {...(props.onLoadProcess ? { onLoadProcess: props.onLoadProcess } : {})}
             {...(props.workspaceRoot ? { workspaceRoot: props.workspaceRoot } : {})}
             {...(props.onBranch ? { onBranch: props.onBranch } : {})}
           />
@@ -1567,6 +1587,22 @@ export function App(props: AppProps): ReactNode {
     [props],
   );
 
+  // §Run-process — 懒加载运行过程明细（点开折叠块时才拉）。
+  //   气泡层只传 runId，源会话由当前激活会话补齐（气泡只在当前会话里渲染）。
+  //
+  //   用 useCallback 固定引用：若写成内联箭头，它会随每次渲染换新引用 →
+  //   下游折叠块的懒加载 effect deps 变化 → 每次 store 变化都重新触发 →
+  //   dispatch → useSyncExternalStore 通知 → 重渲染 → 无限循环
+  //   （React「Maximum update depth exceeded」）。
+  const handleLoadProcess = useCallback(
+    (runId: string): void => {
+      const sessionId = props.activeSessionId ?? '';
+      if (sessionId.length === 0) return;
+      props.onLoadProcess?.({ sessionId, runId });
+    },
+    [props.activeSessionId, props.onLoadProcess],
+  );
+
   // 浮层：YOLO / Uncommitted / Permission / Consent（位置脱离 grid 流动）
   const overlayNodes = buildOverlayNodes(props);
 
@@ -1654,6 +1690,7 @@ export function App(props: AppProps): ReactNode {
                 },
               }
             : {})}
+          {...(props.onLoadProcess ? { onLoadProcess: handleLoadProcess } : {})}
         />
 
         {rightVisible ? (
@@ -1740,6 +1777,8 @@ function InterleavedConversation(props: {
   workspaceRoot?: string;
   /** §branch — 分支回调（runId → 复刻上下文到新会话） */
   onBranch?: (runId: string) => void;
+  /** §Run-process — 懒加载运行过程明细 */
+  onLoadProcess?: (runId: string) => void;
 }): ReactNode {
   if (typeof window !== 'undefined') {
     const sid = props.activeSessionId ?? '';
@@ -1852,10 +1891,17 @@ function InterleavedConversation(props: {
         startedAt: x.r.startedAt,
         ...(x.r.finishedAt !== undefined ? { finishedAt: x.r.finishedAt } : {}),
         ...(x.r.errorMessage !== undefined ? { errorMessage: x.r.errorMessage } : {}),
+        // §Run-process：思考字数摘要 + 明细懒加载状态
+        ...(x.r.reasoningChars !== undefined ? { reasoningChars: x.r.reasoningChars } : {}),
+        ...(x.r.processLoaded !== undefined ? { processLoaded: x.r.processLoaded } : {}),
+        ...(x.r.processLoading !== undefined ? { processLoading: x.r.processLoading } : {}),
+        ...(x.r.fromHistory !== undefined ? { fromHistory: x.r.fromHistory } : {}),
         ...(props.workspaceRoot ? { workspaceRoot: props.workspaceRoot } : {}),
         // §branch — 分支按钮：只在**已结束**的 run 上可用（运行中结论尚未成形，
         //   切点不合法 —— 切在工具链中间会产出非法 LLM 序列）。
         ...(props.onBranch ? { onBranch: props.onBranch } : {}),
+        // §Run-process — 展开折叠块时懒加载该 run 的明细
+        ...(props.onLoadProcess ? { onLoadProcess: props.onLoadProcess } : {}),
         branchable: x.r.status !== 'running',
       } satisfies {
         runId: string;
@@ -1868,8 +1914,12 @@ function InterleavedConversation(props: {
         startedAt: string;
         finishedAt?: string;
         errorMessage?: string;
+        reasoningChars?: number;
+        processLoaded?: boolean;
+        processLoading?: boolean;
         workspaceRoot?: string;
         onBranch?: (runId: string) => void;
+        onLoadProcess?: (runId: string) => void;
         branchable?: boolean;
       };
       return {

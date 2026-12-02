@@ -230,6 +230,36 @@ export interface RunRecord {
   status: 'running' | RunStatus | 'aborted';
   /** 工具调用累计 */
   toolCalls: RunToolCall[];
+  /**
+   * §Run-process — 本 run 的思考总字数（摘要）。
+   *
+   *   历史会话以 summary 模式加载时，思维链正文被主进程裁掉（体积大头），
+   *   只回「思考 N 字」这个数 → 存在这里供折叠块 summary 渲染。
+   *   实时对话 / 明细已加载时，也能用它做快读。
+   */
+  reasoningChars?: number;
+  /**
+   * §Run-process — 「运行过程」明细是否已懒加载。
+   *   false = 只有摘要（历史会话默认态）；点开折叠块时拉明细 → true。
+   */
+  processLoaded?: boolean;
+  /**
+   * §Run-process — 明细懒加载进行中（折叠块显示「正在加载运行过程…」）。
+   */
+  processLoading?: boolean;
+  /**
+   * §Run-process — 本 run 是从**历史事件流**回放出来的（不是实时对话）。
+   *
+   *   产品语义：历史 run 的「运行过程」折叠块**一律默认折叠**。
+   *   展开时再懒加载明细。
+   *
+   *   为什么需要这个标记：
+   *     失败态自动展开（defaultOpen=isFailure）是给**实时对话**的排障便利，
+   *     但历史会话里一个 awaiting_user / budget_exceeded 的 run 会被误判为
+   *     「失败」→ 全部自动展开 → 每个展开都触发一次懒加载 IPC。
+   *   用这个标记把「历史」与「实时」区分开。
+   */
+  fromHistory?: boolean;
   /** 错误信息（若有） */
   errorMessage?: string;
   /**
@@ -339,6 +369,14 @@ export interface SessionState {
    */
   todosBySession: Record<SessionId, readonly TodoListItem[]>;
   /**
+   * §Run-process — 各会话的「思考字数」累加器（runId → 字数）。
+   *
+   *   历史会话以 summary 模式加载：思维链正文被主进程裁掉，只回字数。
+   *   摘要按 seq 分页返回，同一 run 的思考可能跨页 → 按 runId 累加。
+   *   全量重载（fromSeq=0）前清零，否则字数会重复累加。
+   */
+  runSummaryCharsBySession: Record<SessionId, Record<string, number>>;
+  /**
    * §Sidebar-result-badge — 各会话「有未读结果」的徽标状态。
    *
    *   语义：徽标 = “这条会话跑完了，结果你还没看”。
@@ -430,7 +468,52 @@ export type SessionAction =
    *   - 清该会话的挂起（回退只允许在 idle 时执行，这里只做兜底）
    * 随后 caller 用 history.load(fromSeq=0) 重新 seed。
    */
-  | { type: 'history/reset'; sessionId: SessionId };
+  | { type: 'history/reset'; sessionId: SessionId }
+  /**
+   * §Run-process — 回填某个 run 的「运行过程」明细（懒加载结果）。
+   *   明细包含：按轮次的思考全文 + 该轮工具调用 + 工具输出。
+   *   reducer 把它们写回 RunRecord.turns / RunRecord.toolCalls，
+   *   并置 processLoaded=true（避免重复拉取）。
+   */
+  | {
+      type: 'runProcess/loaded';
+      sessionId: SessionId;
+      runId: RunId;
+      turns: RunTurn[];
+      toolCalls: RunToolCall[];
+    }
+  /**
+   * §Run-process — 懒加载失败标记（折叠块显示「加载失败，点击重试」）。
+   *   不动已有内容（可能已有部分数据）。
+   */
+  | { type: 'runProcess/failed'; sessionId: SessionId; runId: RunId }
+  /**
+   * §Run-process — 明细懒加载开始（折叠块显示加载中，避免用户重复点）。
+   */
+  | { type: 'runProcess/loading'; sessionId: SessionId; runId: RunId }
+  /**
+   * §Run-process — 把某会话的历史 run 标记为「明细未加载」。
+   *
+   *   历史会话以 summary 模式加载 → 思维链正文与工具输出已被主进程裁掉，
+   *   run record 里只有摘要。此时必须置 processLoaded=false，
+   *   否则折叠块会以为明细已在内存里 → 点开时不触发懒加载（一片空白）。
+   */
+  | { type: 'runProcess/markUnloaded'; sessionId: SessionId }
+  /**
+   * §Run-process — 回填某个 run 的思考字数摘要。
+   *   历史会话以 summary 模式加载时，明细被裁掉，只回「思考 N 字」→ 写进 RunRecord。
+   */
+  | {
+      type: 'runProcess/summary';
+      sessionId: SessionId;
+      runId: RunId;
+      reasoningChars: number;
+    }
+  /**
+   * §Run-process — 清空某会话的思考字数累加器。
+   *   fromSeq=0 的全量重载前调一次（否则增量累加会把字数算重）。
+   */
+  | { type: 'runProcess/resetSummary'; sessionId: SessionId };
 
 export const initialSessionState: SessionState = {
   messagesBySession: {},
@@ -455,6 +538,7 @@ export const initialSessionState: SessionState = {
   pendingPermission: null,
   pendingInputsBySession: {},
   todosBySession: {},
+  runSummaryCharsBySession: {},
   unreadResults: {},
   workspaceGate: 'open',
   lastAction: null,
@@ -597,6 +681,69 @@ function attachToolToTurn(turns: RunTurn[], toolCallId: ToolCallId): RunTurn[] {
   const last = base[base.length - 1]!;
   if (last.toolCallIds.includes(toolCallId)) return base;
   return [...base.slice(0, -1), { ...last, toolCallIds: [...last.toolCallIds, toolCallId] }];
+}
+
+/**
+ * §Run-process — 合并懒加载回来的工具明细。
+ *
+ *   摘要模式已建了工具条目（只有名字 / 参数，结果被裁掉了）；
+ *   明细里带完整结果 → 用明细覆盖同名条目，保留摘要里的其它条目。
+ *   明细里没有的（摘要多出来的）→ 保留原样。
+ */
+function mergeToolCalls(
+  existing: readonly RunToolCall[],
+  incoming: readonly RunToolCall[],
+): RunToolCall[] {
+  if (incoming.length === 0) return [...existing];
+  const byId = new Map(existing.map((t) => [t.toolCallId, t] as const));
+  for (const t of incoming) {
+    const prev = byId.get(t.toolCallId);
+    byId.set(
+      t.toolCallId,
+      prev
+        ? {
+            ...prev,
+            ...t,
+            // 摘要里没有的名字 / 参数保留明细里的（明细更权威）
+            name: t.name.length > 0 ? t.name : prev.name,
+            argsSummary: t.argsSummary.length > 0 ? t.argsSummary : prev.argsSummary,
+          }
+        : t,
+    );
+  }
+  // 顺序：以摘要里的顺序为主，新出现的追加到末尾
+  const order = existing.map((t) => t.toolCallId);
+  for (const t of incoming) {
+    if (!order.includes(t.toolCallId)) order.push(t.toolCallId);
+  }
+  return order.map((id) => byId.get(id)).filter((t): t is RunToolCall => t !== undefined);
+}
+
+/**
+ * §Run-process-simplify — 用**与历史回放同一条 reducer 路径**装配单个 run 的明细。
+ *
+ *   背景：主进程曾经自己实现了一份「轮次装配」逻辑（advanceTurn 等），
+ *     与 renderer 的 reducer 各写一份 → 迟早漂移。
+ *     现在主进程只回**原始事件**，装配统一在这里做。
+ *
+ *   做法：把该 run 的事件投影成 AgentEvent 后，喂给 reduceEvent
+ *     （与实时对话、历史回放完全同一条路径）→ 直接读出 turns / toolCalls。
+ *     这样「轮次边界」「思考归并」「工具回填」只有一份实现。
+ *
+ *   @param agentEvents 已投影好的 AgentEvent 序列（按 seq 升序）
+ */
+export function assembleRunProcessDetail(
+  sessionId: SessionId,
+  runId: RunId,
+  agentEvents: readonly AgentEvent[],
+): { turns: RunTurn[]; toolCalls: RunToolCall[] } {
+  let state = initialSessionState;
+  for (const ev of agentEvents) {
+    state = reduceEvent(state, sessionId, ev);
+  }
+  const rec = getRun(state, sessionId, runId);
+  if (!rec) return { turns: [], toolCalls: [] };
+  return { turns: rec.turns, toolCalls: rec.toolCalls };
 }
 
 /** 简短摘要工具参数 */
@@ -750,6 +897,129 @@ export function sessionReducer(state: SessionState, action: SessionAction): Sess
         pendingQuestion: isActive ? null : state.pendingQuestion,
         pendingPermission: isActive ? null : state.pendingPermission,
         lastAction: 'history/reset',
+      };
+    }
+    case 'runProcess/loaded': {
+      // §Run-process：把懒加载回来的明细写回 run。
+      //   - turns：整轮替换（明细是完整的轮次结构，比摘要准）
+      //   - toolCalls：按 toolCallId 合并（摘要模式已建了工具条目，明细补上结果）
+      const r = getRun(state, action.sessionId, action.runId);
+      if (!r) return { ...state, lastAction: `runProcess/loaded(orphan, ${action.runId})` };
+      const mergedTools = mergeToolCalls(r.toolCalls, action.toolCalls);
+      const reasoningChars = action.turns.reduce((n, t) => n + t.reasoning.trim().length, 0);
+      return {
+        ...patchRun(state, action.sessionId, action.runId, (cur) => ({
+          ...cur,
+          turns: action.turns.length > 0 ? action.turns : cur.turns,
+          toolCalls: mergedTools,
+          // exactOptionalPropertyTypes：可选字段不能显式赋 undefined → 条件展开
+          ...(reasoningChars > 0
+            ? { reasoningChars }
+            : cur.reasoningChars !== undefined
+              ? { reasoningChars: cur.reasoningChars }
+              : {}),
+          processLoaded: true,
+        })),
+        lastAction: `runProcess/loaded(${action.runId})`,
+      };
+    }
+    case 'runProcess/summary': {
+      // §Run-process：只回填字数（明细未加载）。
+      //   累加器：摘要按页返回，同一 run 的思考可能分到多页 → 按 runId 累加。
+      const sid = action.sessionId;
+      const acc = state.runSummaryCharsBySession[sid] ?? {};
+      const nextAcc = {
+        ...acc,
+        [action.runId]: (acc[action.runId] ?? 0) + action.reasoningChars,
+      };
+      const total = nextAcc[action.runId] ?? 0;
+      const base: SessionState = {
+        ...state,
+        runSummaryCharsBySession: { ...state.runSummaryCharsBySession, [sid]: nextAcc },
+      };
+      const r = getRun(base, sid, action.runId);
+      if (!r) {
+        // run 还没建（事件还没到）→ 字数先存累加器，后续建 run 时再回填
+        return { ...base, lastAction: `runProcess/summary(orphan, ${action.runId})` };
+      }
+      return {
+        ...patchRun(base, sid, action.runId, (cur) => ({
+          ...cur,
+          reasoningChars: total,
+        })),
+        lastAction: `runProcess/summary(${action.runId})`,
+      };
+    }
+    case 'runProcess/resetSummary': {
+      const sid = action.sessionId;
+      const { [sid]: _drop, ...rest } = state.runSummaryCharsBySession;
+      void _drop;
+      return {
+        ...state,
+        runSummaryCharsBySession: rest,
+        lastAction: 'runProcess/resetSummary',
+      };
+    }
+    case 'runProcess/failed': {
+      const r = getRun(state, action.sessionId, action.runId);
+      if (!r) return { ...state, lastAction: `runProcess/failed(orphan, ${action.runId})` };
+      // 失败不改内容，只标记未加载成功（折叠块显示「加载失败，点击重试」）。
+      return {
+        ...patchRun(state, action.sessionId, action.runId, (cur) => ({
+          ...cur,
+          processLoaded: false,
+          processLoading: false,
+        })),
+        lastAction: `runProcess/failed(${action.runId})`,
+      };
+    }
+    case 'runProcess/markUnloaded': {
+      // §Run-process：历史会话摘要态 → 全部 run 的明细视为未加载。
+      const sid = action.sessionId;
+      const list = state.runsBySession[sid];
+      if (!list || list.length === 0) {
+        return { ...state, lastAction: 'runProcess/markUnloaded(empty)' };
+      }
+      return {
+        ...state,
+        runsBySession: {
+          ...state.runsBySession,
+          [sid]: list.map((r) => {
+            // 全部标记为「来自历史」→ 折叠块一律默认折叠（失败也不例外）。
+            const marked: RunRecord = { ...r, fromHistory: true };
+            // 只有「思维链正文缺失」的 run 才需要懒加载。
+            //   判据用 reasoning 而非 turns：summary 模式裁掉的是**思维链正文**，
+            //   轮次边界(turns)仍然保留 —— 所以 turns 非空 ≠ 明细齐全。
+            //   reasoning 非空 = 明细已在内存里（实时对话 / 已懒加载过）
+            //   → 不能标成未加载，否则点开会多发一次没必要的 IPC。
+            if (r.processLoaded === true) return marked;
+            if ((r.reasoning ?? '').length > 0) return marked;
+            return { ...marked, processLoaded: false };
+          }),
+        },
+        lastAction: 'runProcess/markUnloaded',
+      };
+    }
+    case 'runProcess/loading': {
+      const r = getRun(state, action.sessionId, action.runId);
+      // orphan：run 还没建出来 → 不改 state。
+      //   注意：不能返回 `{...state, lastAction}` —— 那会造出新 state 引用，
+      //   dispatch 层 `next === state` 守卫失效 → 通知所有订阅者 → 触发重渲染。
+      //   本动作可能在渲染期 effect 里被反复派发，返回新引用会直接构成
+      //   「dispatch → 通知 → 重渲染 → effect 再 dispatch」的无限循环。
+      if (!r) return state;
+      // 幂等：已经在加载中 → 原样返回 state（不通知订阅者）。
+      //   折叠块的懒加载 effect 会在每次渲染后重新触发（回调引用变化 → deps 变化），
+      //   若这里每次都造新 state，就会形成
+      //   dispatch → useSyncExternalStore 通知 → forceStoreRerender →
+      //   effect 再 dispatch → React 「Maximum update depth exceeded」。
+      if (r.processLoading === true) return state;
+      return {
+        ...patchRun(state, action.sessionId, action.runId, (cur) => ({
+          ...cur,
+          processLoading: true,
+        })),
+        lastAction: `runProcess/loading(${action.runId})`,
       };
     }
     case 'setSessions':

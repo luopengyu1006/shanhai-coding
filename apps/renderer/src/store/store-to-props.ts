@@ -339,6 +339,11 @@ function projectRuns(
       startedAt: r.startedAt,
       ...(r.finishedAt !== undefined ? { finishedAt: r.finishedAt } : {}),
       ...(r.errorMessage !== undefined ? { errorMessage: r.errorMessage } : {}),
+      // §Run-process：思考字数摘要 + 明细是否已懒加载 + 是否来自历史
+      ...(r.reasoningChars !== undefined ? { reasoningChars: r.reasoningChars } : {}),
+      ...(r.processLoaded !== undefined ? { processLoaded: r.processLoaded } : {}),
+      ...(r.processLoading !== undefined ? { processLoading: r.processLoading } : {}),
+      ...(r.fromHistory !== undefined ? { fromHistory: r.fromHistory } : {}),
       toolCalls: r.toolCalls.map((t) => ({
         toolCallId: t.toolCallId,
         name: t.name,

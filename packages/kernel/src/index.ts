@@ -36,6 +36,8 @@ export * from './runtime/bootstrap-runtime.ts';
 // P2.5：AgentHub 控制面租约（只读）—— 避免手动任务与托管任务抢同一工作区
 export * from './runtime/control-plane-lease.ts';
 export * from './runtime/runtime-pool.ts';
+// §Run-process — 「运行过程」折叠块的数据装配（摘要裁剪 + 按 run 拉明细）
+export * from './services/run-process.ts';
 // §branch — 会话分支（把「截至某个 run 结论」的上下文完整复刻到新会话）
 export * from './services/session-branch.ts';
 // §19 M5-09 / ADR-0046 — 会话历史管理（搜索 / 标签 / 归档 / 导出）

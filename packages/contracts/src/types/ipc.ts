@@ -172,6 +172,8 @@ export type IpcChannel =
   | 'shanhai.session.export'
   // §P2-C — 重启恢复 / 切到历史 session 时的按需加载：从 EventStore 全量拉 events
   | 'shanhai.session.history.load'
+  // §Run-process — 按 runId 懒加载「运行过程」明细（思考全文 + 工具结果）
+  | 'shanhai.session.run.process'
   // §human-input §cross-restart-recovery — 写「用户选项」message：让历史回放能
   //   在主对话气泡里展示 ask_user 当时的提问 + 用户选的选项。
   | 'shanhai.session.history.appendUserChoice'
@@ -846,6 +848,58 @@ export interface SessionHistoryLoadParams {
   sessionId: SessionId;
   limit?: number;
   fromSeq?: number;
+  /**
+   * §Run-process — 加载模式：
+   *   - 'full'（缺省）：全量事件（老行为，保留兼容）
+   *   - 'summary'：**裁剪明细** —— 思考正文与工具结果只留摘要（字数 / 个数），
+   *     明细等用户点开「运行过程」时再按 runId 懒加载（shanhai.session.run.process）。
+   *
+   *   动机：会话越大，跨 IPC 的思维链 + 工具输出越占带宽（27MB 会话实测秒级打开）。
+   *   折叠态只需要「N 轮对话 / N 次工具 / 思考 N 字」这三个数。
+   */
+  mode?: 'full' | 'summary';
+}
+
+/**
+ * §Run-process — 单个 run 的摘要（mode='summary' 时随 history.load 一起返回）。
+ *
+ *   明细被裁剪后，renderer 无法从事件里算出「思考 N 字」——
+ *   唯一可靠来源是主进程在裁剪前统计好的字数。
+ */
+export interface RunProcessSummary {
+  runId: string;
+  /** 本 run 全部轮次的思考总字数（裁剪后的明细为空时用它渲染摘要） */
+  reasoningChars: number;
+}
+
+/** §Run-process — 按 runId 拉「运行过程」明细（思考全文 + 工具结果）。 */
+export interface SessionRunProcessParams {
+  sessionId: SessionId;
+  runId: string;
+}
+
+/**
+ * §Run-process — 单个 run 的原始事件（与 EventStore.readEventsForRun 同形）。
+ *
+ *   §Run-process-simplify：这里**不再**由主进程装配「轮次 / 工具明细」。
+ *   主进程只负责把该 run 的原始事件回传，装配（轮次边界、思考归并、工具回填）
+ *   统一由 renderer 的 reducer 完成 —— 避免主进程与 renderer 各写一份
+ *   装配逻辑而迟早漂移。
+ */
+export interface SessionRunProcessEvent {
+  seq: number;
+  type: string;
+  payload: unknown;
+  runId: string | null;
+  at: string;
+}
+
+/** §Run-process — 单个 run 的「运行过程」明细（原始事件）。 */
+export interface SessionRunProcessResult {
+  sessionId: string;
+  runId: string;
+  /** 该 run 的全部原始事件（按 seq 升序） */
+  events: SessionRunProcessEvent[];
 }
 
 /**
@@ -893,6 +947,11 @@ export interface SessionHistoryLoadResult {
     createdAt: string;
     updatedAt: string;
   } | null;
+  /**
+   * §Run-process — mode='summary' 时给出每个 run 的思考字数（明细已裁剪）。
+   *   mode='full' 时缺省（undefined）。
+   */
+  runSummaries?: RunProcessSummary[];
 }
 
 /**
@@ -1046,6 +1105,8 @@ export const IPC_WHITELIST: readonly IpcChannel[] = [
   'shanhai.session.export',
   // §P2-C — 按 sessionId 全量 / 增量拉 events
   'shanhai.session.history.load',
+  // §Run-process — 按 runId 懒加载运行过程明细
+  'shanhai.session.run.process',
   'shanhai.session.history.appendUserChoice',
   'shanhai.session.delete',
   // §branch — 会话分支（复制事件前缀 + 重建 LLM 上下文到新会话）

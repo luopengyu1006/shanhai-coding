@@ -19,7 +19,7 @@
 // ============================================================================
 
 import type { RunStatus, ViewEnvelope } from '@shanhai/contracts';
-import { type ReactNode, useCallback, useEffect, useMemo, useState } from 'react';
+import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Markdown } from '../../lib/markdown.tsx';
 import { splitThinkTags } from '../../lib/think-tags.ts';
 import { ViewErrorBoundary, ViewRenderer } from '../views/ViewRenderer.tsx';
@@ -359,6 +359,28 @@ export interface RunBubbleProps {
   onBranch?: (runId: string) => void;
   /** §branch — 分支按钮是否可用；false 时禁用（运行中 / 未结束的 run 不可分支） */
   branchable?: boolean;
+  /**
+   * §Run-process — 思考总字数（摘要）。
+   *   历史会话以 summary 模式加载时，思维链正文已被主进程裁掉 → 只剩字数。
+   */
+  reasoningChars?: number;
+  /**
+   * §Run-process — 运行过程明细是否已懒加载。
+   *   false = 只有摘要（历史会话默认态）→ 展开时先拉明细再渲染。
+   */
+  processLoaded?: boolean;
+  /**
+   * §Run-process — 懒加载该 run 的明细（思考全文 + 工具结果）。
+   *   不传 → 不懒加载（实时对话，明细本来就在内存里）。
+   */
+  onLoadProcess?: (runId: string) => void;
+  /** §Run-process — 明细加载中（折叠块显示「加载中…」） */
+  processLoading?: boolean;
+  /**
+   * §Run-process — 本 run 来自历史事件流（不是实时对话）。
+   *   历史 run 的折叠块**一律默认折叠**（失败也不例外），展开时再懒加载明细。
+   */
+  fromHistory?: boolean;
 }
 
 const STATUS_GLYPH: Record<RunBubbleProps['status'], string> = {
@@ -415,6 +437,11 @@ export function RunBubble(props: RunBubbleProps): ReactNode {
   const startedTime = formatTime(startedAt);
   const running = status === 'running';
   const isFailure = errorMessage !== undefined || FAILURE_STATUSES.has(status);
+  // §Run-process：历史 run 的折叠块**一律默认折叠**（失败也不例外）。
+  //   失败自动展开是给实时对话的排障便利；历史会话里「失败」会被误判
+  //   （awaiting_user / budget_exceeded 曾被降级成 interrupted），
+  //   导致全部历史 run 展开 → 每个都触发一次懒加载 IPC。
+  const defaultOpen = isFailure && props.fromHistory !== true;
 
   // 从 text 中分离 <think>…</think> 块，并合到 reasoning。
   //   - provider 通过 reasoning 通道 emit 的内容 + 内联 think 块文本一并折叠展示。
@@ -455,7 +482,10 @@ export function RunBubble(props: RunBubbleProps): ReactNode {
   }, [turns, combinedReasoning, toolCalls]);
   const thinkingLength = displayTurns.reduce((n, t) => n + t.reasoning.trim().length, 0);
   const turnCount = displayTurns.length;
-  const hasReasoning = thinkingLength > 0 || combinedReasoning.length > 0;
+  // §Run-process：历史会话以 summary 模式加载 → 明细被裁掉（thinkingLength=0），
+  //   但主进程回了「思考 N 字」→ 用它当字数，避免折叠块不显示思考摘要。
+  const summaryChars = props.reasoningChars ?? 0;
+  const hasReasoning = thinkingLength > 0 || combinedReasoning.length > 0 || summaryChars > 0;
   // 过程入口：只要有思考或有工具就渲染（运行中也保留，用户可随时点开看实时全文）。
   const showProcess = hasReasoning || hasToolCalls;
   // 尾巴取"当前这几轮"的聚合文本；兼容只有 turns 没有 reasoning 的旧数据。
@@ -572,7 +602,12 @@ export function RunBubble(props: RunBubbleProps): ReactNode {
               turns={displayTurns}
               toolCalls={toolCalls}
               thinkingLength={thinkingLength}
-              defaultOpen={isFailure}
+              defaultOpen={defaultOpen}
+              // §Run-process：明细未加载时（历史会话摘要态）用摘要字数当计数
+              summaryChars={summaryChars}
+              processLoaded={props.processLoaded !== false}
+              processLoading={props.processLoading === true}
+              {...(props.onLoadProcess ? { onLoadProcess: props.onLoadProcess } : {})}
               {...(workspaceRoot ? { workspaceRoot } : {})}
             />
           ) : null}
@@ -697,6 +732,14 @@ function RunProcessFold(props: {
   thinkingLength: number;
   defaultOpen: boolean;
   workspaceRoot?: string;
+  /** §Run-process：历史会话摘要态下的思考字数（明细未加载时用） */
+  summaryChars?: number;
+  /** §Run-process：明细是否已加载 */
+  processLoaded?: boolean;
+  /** §Run-process：明细加载中 */
+  processLoading?: boolean;
+  /** §Run-process：懒加载回调 */
+  onLoadProcess?: (runId: string) => void;
 }): ReactNode {
   const { turns, toolCalls, thinkingLength } = props;
   // §Fold-state-memory：初始值从按 runId 记忆的表里取（组件重挂载也能恢复）。
@@ -708,6 +751,26 @@ function RunProcessFold(props: {
     // 运行结束转为失败时自动摊开证据
     if (props.defaultOpen) setOpen(true);
   }, [props.defaultOpen]);
+
+  // §Run-process：展开且明细未加载 → 触发懒加载（拉该 run 的思考全文 + 工具结果）。
+  //   失败时 processLoaded 仍为 false → 会再次触发（用户可重试）。
+  //
+  //   回调走 ref 读取，**不进 deps**：
+  //     上层传下来的 onLoadProcess 是内联箭头（每次渲染新引用），
+  //     若进 deps → 每次 store 变化都会重新触发本 effect →
+  //     dispatch → useSyncExternalStore 通知 → 重渲染 → effect 再跑 →
+  //     React 「Maximum update depth exceeded」。
+  const processLoaded = props.processLoaded !== false;
+  const onLoadProcessRef = useRef(props.onLoadProcess);
+  useEffect(() => {
+    onLoadProcessRef.current = props.onLoadProcess;
+  }, [props.onLoadProcess]);
+  useEffect(() => {
+    if (!open || processLoaded) return;
+    const fn = onLoadProcessRef.current;
+    if (!fn) return;
+    fn(props.runId);
+  }, [open, processLoaded, props.runId]);
 
   const toggleOpen = useCallback(
     (next: boolean): void => {
@@ -724,11 +787,13 @@ function RunProcessFold(props: {
   const toolCount = toolCalls.length;
   const turnCount = turns.length;
   const label = toolCount > 0 ? '运行过程' : '思考过程';
+  // §Run-process：字数 = 明细里的实际字数（已加载）或摘要字数（未加载）。
+  const chars = thinkingLength > 0 ? thinkingLength : (props.summaryChars ?? 0);
   // 「几轮对话」= 模型被调用了几次 = 思考了几次（无思考的轮次也计入）
   const meta = [
     `${turnCount} 轮对话`,
     ...(toolCount > 0 ? [`${toolCount} 次工具`] : []),
-    ...(thinkingLength > 0 ? [`思考 ${thinkingLength} 字`] : []),
+    ...(chars > 0 ? [`思考 ${chars} 字`] : []),
   ].join(' · ');
 
   return (
@@ -791,6 +856,14 @@ function RunProcessFold(props: {
               </li>
             );
           })}
+          {/* §Run-process：明细未加载时的占位（加载中 / 已加载但无内容） */}
+          {!processLoaded && turns.length === 0 ? (
+            <li className="zh-run-turn" data-testid="zh-run-process-placeholder">
+              <span className="zh-run-turn-meta">
+                {props.processLoading === true ? '正在加载运行过程…' : '展开以加载运行过程'}
+              </span>
+            </li>
+          ) : null}
         </ol>
       ) : null}
     </details>

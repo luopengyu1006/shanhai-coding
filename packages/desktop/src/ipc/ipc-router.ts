@@ -631,6 +631,9 @@ export class IpcRouter {
       // §P2-C — 重启恢复 / 切到历史 session 时的按需加载：拉 events + meta
       case 'shanhai.session.history.load':
         return this.handleSessionHistoryLoad(envObj);
+      // §Run-process — 展开「运行过程」折叠块时懒加载该 run 的明细
+      case 'shanhai.session.run.process':
+        return this.handleSessionRunProcess(envObj);
       // §human-input §cross-restart-recovery — 写「用户选项」message。
       //   kernel resumeHuman 提交答案成功后调本通道。
       case 'shanhai.session.history.appendUserChoice':
@@ -3215,6 +3218,7 @@ export class IpcRouter {
       sessionId?: unknown;
       limit?: number;
       fromSeq?: number;
+      mode?: unknown;
     };
     if (typeof p.sessionId !== 'string' || p.sessionId.length === 0) {
       return {
@@ -3222,9 +3226,12 @@ export class IpcRouter {
         error: makeError('E_BAD_REQUEST', 'session.history.load: sessionId required', false),
       };
     }
-    const opts: { fromSeq?: number; limit?: number } = {};
+    const opts: { fromSeq?: number; limit?: number; mode?: 'full' | 'summary' } = {};
     if (typeof p.limit === 'number' && p.limit > 0) opts.limit = p.limit;
     if (typeof p.fromSeq === 'number' && p.fromSeq >= 0) opts.fromSeq = p.fromSeq;
+    // §Run-process：mode='summary' → 主进程裁掉思维链 / 工具输出明细，
+    //   只回正文 + 摘要计数；明细等用户点开折叠块时按 runId 单独拉。
+    if (p.mode === 'summary') opts.mode = 'summary';
     try {
       // §P2.6 §orphan-run：外部进程（AgentHub 托管 worker）被杀后只剩 run.started，
       //   先补终态再回放，否则侧栏/聊天头会一直显示「执行中」且停止按钮无效。
@@ -3237,6 +3244,7 @@ export class IpcRouter {
           events: r.events,
           lastSeq: r.lastSeq,
           meta: r.meta,
+          ...(r.runSummaries !== undefined ? { runSummaries: r.runSummaries } : {}),
         },
       };
     } catch (e) {
@@ -3245,6 +3253,55 @@ export class IpcRouter {
         error: makeError(
           'E_INTERNAL',
           `session.history.load failed: ${(e as Error)?.message ?? String(e)}`,
+          false,
+        ),
+      };
+    }
+  }
+
+  /**
+   * §Run-process — 拉单个 run 的「运行过程」明细（思考全文 + 工具结果）。
+   *
+   *   用户点开折叠块时才调；走 idx_event_run 索引 → 与会话总长度无关。
+   *   history 未注入 → E_NOT_READY（向后兼容，与其它 session.history.* 一致）。
+   */
+  private handleSessionRunProcess(envObj: { params?: unknown }): unknown {
+    if (!this.history) {
+      return { ok: false, error: makeError('E_NOT_READY', 'history not bound', false) };
+    }
+    const p = (envObj.params && typeof envObj.params === 'object' ? envObj.params : {}) as {
+      sessionId?: unknown;
+      runId?: unknown;
+    };
+    if (typeof p.sessionId !== 'string' || p.sessionId.length === 0) {
+      return {
+        ok: false,
+        error: makeError('E_BAD_REQUEST', 'session.run.process: sessionId required', false),
+      };
+    }
+    if (typeof p.runId !== 'string' || p.runId.length === 0) {
+      return {
+        ok: false,
+        error: makeError('E_BAD_REQUEST', 'session.run.process: runId required', false),
+      };
+    }
+    try {
+      const detail = this.history.loadRunProcess(p.sessionId as SessionId, p.runId);
+      return {
+        ok: true,
+        result: {
+          sessionId: p.sessionId,
+          runId: p.runId,
+          // §Run-process-simplify：只回原始事件；装配由 renderer reducer 做。
+          events: detail.events,
+        },
+      };
+    } catch (e) {
+      return {
+        ok: false,
+        error: makeError(
+          'E_INTERNAL',
+          `session.run.process failed: ${(e as Error)?.message ?? String(e)}`,
           false,
         ),
       };

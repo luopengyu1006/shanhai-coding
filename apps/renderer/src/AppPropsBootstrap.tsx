@@ -1443,6 +1443,20 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
     ],
   );
 
+  // §Run-process — 懒加载运行过程明细（点开折叠块时才拉）。
+  //   会话 id 由当前激活会话补齐（气泡只在当前会话里渲染）。
+  //
+  //   用 useCallback 固定引用：若写成内联箭头，它会随 `merged` 的 useMemo 重建
+  //   （deps 含整个 state）而每次渲染都换新引用 → 下游折叠块的懒加载 effect
+  //   deps 变化 → 每次 store 变化都重新触发 → dispatch → 通知订阅者 →
+  //   重渲染 → 无限循环（React「Maximum update depth exceeded」）。
+  const onLoadProcess = useCallback(
+    (input: { sessionId: string; runId: string }): void => {
+      void actions.loadRunProcess(input);
+    },
+    [actions],
+  );
+
   const merged = useMemo<AppProps>(() => {
     if (!state) {
       // 没 store：维持基线
@@ -1551,6 +1565,9 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
       onBranch: (input: { sourceSessionId: string; runId: string }) => {
         void actions.onBranch(input);
       },
+      // §Run-process — 懒加载运行过程明细（点开折叠块时才拉）。
+      //   引用由上面的 useCallback 固定（见那里的循环说明）。
+      onLoadProcess,
       // §human-input：ask_user 卡片回调（IPC 'shanhai.question.answer' +
       //   'shanhai.session.interrupt'）。把 useShanhaiActions.onAnswerQuestion/onCancelQuestion
       //   透传给 AppProps，让 main.tsx 喂给 AskUserDialog。
@@ -1655,6 +1672,8 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
     // §Models-rescue：onModelChanged 引用稳定（useCallback []），可放可不放；
     //   显式列入更稳妥。
     onModelChanged,
+    // §Run-process — 懒加载回调（引用固定，避免下游 effect 反复重触发）。
+    onLoadProcess,
     // §工作区入口闸门：state?.workspaceGate 投影；locked 时 ZhTopbar 锁触发器。
     workspaceGate,
   ]);

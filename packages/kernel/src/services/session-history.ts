@@ -26,6 +26,12 @@ import {
   type RunId,
   type SessionId,
 } from '@shanhai/contracts';
+import {
+  computeRunSummaries,
+  type RunProcessEvent,
+  type RunProcessSummary,
+  trimEventsForSummary,
+} from './run-process.ts';
 
 // ───── 公共类型 ────────────────────────────────────────────────────────────────
 
@@ -215,6 +221,20 @@ export interface SessionHistoryEventStoreLike {
     at: IsoTimestamp;
   }>;
   /**
+   * §Run-process — 拉单个 run 的全部事件（按 run_id 列过滤 + 老数据补查）。
+   *   用于「运行过程」折叠块展开时的懒加载。
+   */
+  readEventsForRun?(
+    sessionId: SessionId,
+    runId: string,
+  ): Array<{
+    seq: number;
+    type: string;
+    payload: unknown;
+    runId: string | null;
+    at: IsoTimestamp;
+  }>;
+  /**
    * §P2-D-fix — 追加一条 session event。
    *   用于 IPC 入口处把 user 文本落库（assistant 文本由 orchestrator 内部落）。
    *   鸭子类型：对应 EventStore.append(sid, event, opts?)。
@@ -302,11 +322,13 @@ export class SessionHistoryService {
    */
   loadSessionWithMeta(
     sessionId: SessionId,
-    opts: { fromSeq?: number; limit?: number } = {},
+    opts: { fromSeq?: number; limit?: number; mode?: 'full' | 'summary' } = {},
   ): {
     events: ReturnType<SessionHistoryService['loadBySession']>['events'];
     lastSeq: number;
     meta: { title: string; createdAt: string; updatedAt: string } | null;
+    /** §Run-process：mode='summary' 时给出每个 run 的思考字数 */
+    runSummaries?: RunProcessSummary[];
   } {
     const { events, lastSeq } = this.loadBySession(sessionId, opts);
     let meta: { title: string; createdAt: string; updatedAt: string } | null = null;
@@ -331,7 +353,41 @@ export class SessionHistoryService {
         meta = null;
       }
     }
+    // §Run-process：摘要模式 → 统计思考字数后裁掉明细（体积大头）。
+    if (opts.mode === 'summary') {
+      return {
+        events: trimEventsForSummary(events),
+        lastSeq,
+        meta,
+        runSummaries: computeRunSummaries(events),
+      };
+    }
     return { events, lastSeq, meta };
+  }
+
+  /**
+   * §Run-process — 拉单个 run 的「运行过程」明细（原始事件）。
+   *
+   *   用户点开折叠块时调用。走 idx_event_run 索引 → 与会话总长度无关。
+   *   eventStore 未实现 readEventsForRun（老 EventStore / stub）→ 返空明细。
+   *
+   *   §Run-process-simplify：**只回原始事件**，不做装配。
+   *     装配（轮次边界 / 思考归并 / 工具回填）统一由 renderer 的 reducer 完成，
+   *     避免主进程与 renderer 各写一份而漂移。
+   */
+  loadRunProcess(
+    sessionId: SessionId,
+    runId: string,
+  ): {
+    runId: string;
+    events: RunProcessEvent[];
+  } {
+    const read = this.events.readEventsForRun;
+    if (typeof read !== 'function') {
+      return { runId, events: [] };
+    }
+    const events = read.call(this.events, sessionId, runId);
+    return { runId, events };
   }
 
   /**
