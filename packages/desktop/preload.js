@@ -75,6 +75,13 @@ const IPC_WHITELIST = Object.freeze([
   'shanhai.session.tags.set',
   'shanhai.session.archive',
   'shanhai.session.export',
+  'shanhai.skin.delete',
+  'shanhai.skin.get',
+  'shanhai.skin.list',
+  'shanhai.skin.save',
+  'shanhai.skin.setActive',
+  'shanhai.skin.setDefault',
+
   'shanhai.remoteSettings.get',
   'shanhai.remoteSettings.restart',
   'shanhai.remoteSettings.set',

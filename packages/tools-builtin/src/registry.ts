@@ -42,6 +42,7 @@ import {
   todoWriteTool,
 } from './shell-tools.ts';
 import { skillTool } from './skill-tools.ts';
+import { ALL_SKIN_TOOLS } from './skin-tools.ts';
 import {
   terminalCreateTool,
   terminalKillTool,
@@ -215,10 +216,14 @@ export const ALL_M5_TOOLS: readonly Tool[] = [..._ALL_CHECKPOINT_TOOLS];
 // DeepSeek Harness 式 Skills 工具（list / load / create）
 export const ALL_SKILL_TOOLS: readonly Tool[] = [_skillTool, _createSkillTool];
 
-// 全部 builtin 工具 = M1 + M2 + M3 + M5 + Skills 工具集合
+// 皮肤系统工具（generate_skin / save_skin / list_skins / delete_skin）
+export const ALL_SKIN_TOOLS_WRAPPED: readonly Tool[] = ALL_SKIN_TOOLS.map((t) => withRun(t));
+
+// 全部 builtin 工具 = M1 + M2 + M3 + M5 + Skills + Skin 工具集合
 export const ALL_TOOLS: readonly Tool[] = [
   ...ALL_M1_TOOLS,
   ...ALL_M3_TOOLS,
   ...ALL_M5_TOOLS,
   ...ALL_SKILL_TOOLS,
+  ...ALL_SKIN_TOOLS_WRAPPED,
 ];

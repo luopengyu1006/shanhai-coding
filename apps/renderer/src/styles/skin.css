@@ -1,0 +1,206 @@
+/* ============================================================================
+ * 皮肤系统 —— SkinPanel + SkinPreviewBanner 样式
+ * ========================================================================== */
+
+/* ─── 预览横幅 ─── */
+.skin-preview-banner {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: var(--zh-z-banner);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 16px;
+  background: linear-gradient(90deg, var(--zh-vermilion-soft), transparent 80%);
+  border-bottom: 1px solid var(--zh-vermilion);
+  font-family: var(--zh-font-serif);
+  font-size: 11px;
+  letter-spacing: 0.16em;
+  color: var(--zh-vermilion-strong);
+  animation: skin-banner-in 220ms var(--zh-ease);
+}
+
+.skin-preview-banner__text {
+  flex: 1;
+}
+
+.skin-preview-banner__actions {
+  display: flex;
+  gap: 8px;
+}
+
+@keyframes skin-banner-in {
+  from {
+    opacity: 0;
+    transform: translateY(-100%);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+/* ─── 皮肤面板 ─── */
+.skin-panel {
+  display: flex;
+  flex-direction: column;
+  gap: var(--zh-s-6);
+  padding: var(--zh-s-2) 0;
+}
+
+.skin-panel__section {
+  display: flex;
+  flex-direction: column;
+  gap: var(--zh-s-3);
+}
+
+.skin-panel__eyebrow {
+  font-family: var(--zh-font-serif);
+  font-size: 11px;
+  letter-spacing: 0.32em;
+  color: var(--zh-bronze);
+  padding-bottom: var(--zh-s-1);
+  border-bottom: 1px solid var(--zh-ink-faint);
+}
+
+.skin-panel__loading,
+.skin-panel__empty {
+  font-family: var(--zh-font-sans);
+  font-size: 13px;
+  color: var(--zh-ink-mute);
+  padding: var(--zh-s-4) 0;
+  text-align: center;
+}
+
+/* ─── 色卡网格 ─── */
+.skin-panel__grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+  gap: var(--zh-s-3);
+}
+
+/* ─── 单个皮肤卡片 ─── */
+.skin-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--zh-s-2);
+  padding: var(--zh-s-3);
+  background: var(--zh-bg-elevated);
+  border: 1px solid var(--zh-ink-dim);
+  border-radius: var(--zh-r-2);
+  transition: border-color var(--zh-motion-fast) var(--zh-ease);
+}
+
+.skin-card--active {
+  border-color: var(--zh-vermilion);
+  box-shadow: 0 0 0 1px var(--zh-vermilion-soft);
+}
+
+.skin-card--preview {
+  border-color: var(--zh-jade);
+  box-shadow: 0 0 0 1px var(--zh-jade-soft);
+}
+
+.skin-card__colors {
+  display: flex;
+  gap: 2px;
+  height: 28px;
+  border-radius: var(--zh-r-1);
+  overflow: hidden;
+}
+
+.skin-card__color {
+  flex: 1;
+}
+
+.skin-card__info {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+}
+
+.skin-card__name {
+  font-family: var(--zh-font-serif);
+  font-size: 13px;
+  color: var(--zh-ink);
+}
+
+.skin-card__meta {
+  font-family: var(--zh-font-sans);
+  font-size: 10px;
+  color: var(--zh-ink-mute);
+  letter-spacing: 0.08em;
+}
+
+.skin-card__actions {
+  display: flex;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+/* ─── 手动保存区 ─── */
+.skin-panel__textarea {
+  width: 100%;
+  font-family: var(--zh-font-mono);
+  font-size: 12px;
+  color: var(--zh-ink);
+  background: var(--zh-bg-inset);
+  border: 1px solid var(--zh-ink-dim);
+  border-radius: var(--zh-r-2);
+  padding: var(--zh-s-3);
+  resize: vertical;
+  outline: none;
+  transition: border-color var(--zh-motion-fast) var(--zh-ease);
+}
+
+.skin-panel__textarea:focus {
+  border-color: var(--zh-vermilion);
+  box-shadow: 0 0 0 3px var(--zh-vermilion-soft);
+}
+
+.skin-panel__actions {
+  display: flex;
+  gap: var(--zh-s-2);
+}
+
+.skin-panel__status {
+  font-family: var(--zh-font-sans);
+  font-size: 12px;
+  color: var(--zh-ink-soft);
+}
+
+.skin-panel__reset {
+  align-self: flex-start;
+  color: var(--zh-ink-mute);
+}
+
+.skin-panel__reset:hover {
+  color: var(--zh-vermilion);
+  border-color: var(--zh-vermilion);
+}
+
+/* ─── 按钮变体 ─── */
+.zh-seal--sm {
+  min-width: auto;
+  height: 26px;
+  padding: 0 10px;
+  font-size: 11px;
+}
+
+.zh-ghost--sm {
+  min-width: auto;
+  height: 26px;
+  padding: 0 10px;
+  font-size: 11px;
+}
+
+.zh-ghost--danger {
+  color: var(--zh-err);
+}
+
+.zh-ghost--danger:hover {
+  color: var(--zh-vermilion-strong);
+  border-color: var(--zh-vermilion);
+}

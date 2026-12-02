@@ -186,6 +186,8 @@ export interface RouterOptions {
    *   只读通知，不改变 session.create 的返回值 / 错误语义。
    */
   onSessionCreated?: (info: { sessionId: SessionId; workspaceRoot: string; title: string }) => void;
+  /** 皮肤系统：SkinRepository 句柄（shanhai.skin.* 通道路由） */
+  skinRepo?: import('@shanhai/storage').SkinRepository;
   sink?: RouterSink;
   onRateLimit?: (channel: string) => void;
   textBatchMs?: number;
@@ -307,6 +309,7 @@ export class IpcRouter {
   private readonly dataDir: string | undefined;
   // §19 M4-04 / ADR-0062：可选 mcpBridge（McpBridge 单例）。注入后 shanhai.mcp.* 8 条 channel 路由可用
   private readonly mcpBridge: import('@shanhai/plugins').McpBridge | undefined;
+  private readonly skinRepo: import('@shanhai/storage').SkinRepository | undefined;
   // 当前激活项目目录 + 人工审核闸门
   private readonly getActiveWorkspace: (() => string | null) | undefined;
   private readonly recordWorkspace: ((root: string) => void) | undefined;
@@ -369,6 +372,7 @@ export class IpcRouter {
     this.dataDir = opts.dataDir;
     // §19 M4-04 / ADR-0062
     this.mcpBridge = opts.mcpBridge;
+    this.skinRepo = opts.skinRepo;
     this.getActiveWorkspace = opts.getActiveWorkspace;
     this.recordWorkspace = opts.recordWorkspace;
     this.permissionBroker = opts.permissionBroker;
@@ -536,7 +540,15 @@ export class IpcRouter {
       //   不依赖 pool 持有（否则用户切到其它会话后无法回退本会话）
       channel !== 'shanhai.checkpoint.list' &&
       channel !== 'shanhai.checkpoint.plan' &&
-      channel !== 'shanhai.checkpoint.rollback';
+      channel !== 'shanhai.checkpoint.rollback' &&
+      // 皮肤系统：直接读 SkinRepository，不需 pool
+      channel !== 'shanhai.skin.list' &&
+      channel !== 'shanhai.skin.get' &&
+      channel !== 'shanhai.skin.save' &&
+      channel !== 'shanhai.skin.delete' &&
+      channel !== 'shanhai.skin.setDefault' &&
+      channel !== 'shanhai.skin.setActive' &&
+      channel !== 'shanhai.skin.reset';
     if (needPool && !this.pool) {
       return {
         ok: false,
@@ -752,6 +764,21 @@ export class IpcRouter {
       //   本通道拉所有仍挂起的 ask_user（desktop 重启后立即弹卡）。
       case 'shanhai.humanInput.listPending':
         return this.handleHumanInputListPending(envObj);
+      // ─── 皮肤系统 ───
+      case 'shanhai.skin.list':
+        return this.handleSkinList();
+      case 'shanhai.skin.get':
+        return this.handleSkinGet(envObj);
+      case 'shanhai.skin.save':
+        return this.handleSkinSave(envObj);
+      case 'shanhai.skin.delete':
+        return this.handleSkinDelete(envObj);
+      case 'shanhai.skin.setDefault':
+        return this.handleSkinSetDefault(envObj);
+      case 'shanhai.skin.setActive':
+        return this.handleSkinSetActive(envObj);
+      case 'shanhai.skin.reset':
+        return this.handleSkinReset();
       case 'shanhai.config.get':
       case 'shanhai.config.set':
       case 'shanhai.memory.list':
@@ -2916,6 +2943,164 @@ export class IpcRouter {
         ok: false,
         error: makeError('E_INTERNAL', `humanInput.listPending failed: ${msg}`, false),
       };
+    }
+  }
+
+  // ─── 皮肤系统 IPC handlers ──────────────────────────────────────────────
+
+  private requireSkinRepo(): import('@shanhai/storage').SkinRepository {
+    if (!this.skinRepo) {
+      throw new Error('skinRepo not bound');
+    }
+    return this.skinRepo;
+  }
+
+  private handleSkinList(): unknown {
+    try {
+      const repo = this.requireSkinRepo();
+      const skins = repo.list().map((s) => ({
+        id: s.id,
+        name: s.name,
+        description: s.description,
+        isDefault: s.isDefault,
+        isActive: s.isActive,
+        source: s.source,
+        tokens: s.tokens,
+        createdAt: s.createdAt,
+        updatedAt: s.updatedAt,
+      }));
+      return { ok: true, result: { skins } };
+    } catch (e) {
+      return { ok: false, error: makeError('E_INTERNAL', (e as Error).message, false) };
+    }
+  }
+
+  private handleSkinGet(envObj: { params?: unknown }): unknown {
+    try {
+      const repo = this.requireSkinRepo();
+      const p = (envObj.params && typeof envObj.params === 'object' ? envObj.params : {}) as {
+        id?: unknown;
+      };
+      const id = typeof p.id === 'string' ? p.id : '';
+      if (!id) return { ok: false, error: makeError('E_INVALID_PARAMS', 'id is required', false) };
+      const skin = repo.getById(id);
+      if (!skin)
+        return { ok: false, error: makeError('E_NOT_FOUND', `skin not found: ${id}`, false) };
+      return {
+        ok: true,
+        result: {
+          skin: {
+            id: skin.id,
+            name: skin.name,
+            description: skin.description,
+            isDefault: skin.isDefault,
+            isActive: skin.isActive,
+            source: skin.source,
+            tokens: skin.tokens,
+            createdAt: skin.createdAt,
+            updatedAt: skin.updatedAt,
+          },
+        },
+      };
+    } catch (e) {
+      return { ok: false, error: makeError('E_INTERNAL', (e as Error).message, false) };
+    }
+  }
+
+  private handleSkinSave(envObj: { params?: unknown }): unknown {
+    try {
+      const repo = this.requireSkinRepo();
+      const p = (envObj.params && typeof envObj.params === 'object' ? envObj.params : {}) as {
+        id?: string;
+        name?: string;
+        description?: string;
+        source?: string;
+        tokens?: Record<string, string>;
+      };
+      if (!p.name)
+        return { ok: false, error: makeError('E_INVALID_PARAMS', 'name is required', false) };
+      if (!p.tokens || typeof p.tokens !== 'object')
+        return { ok: false, error: makeError('E_INVALID_PARAMS', 'tokens is required', false) };
+      const skin = repo.create({
+        id: p.id ?? `skin-${Date.now()}`,
+        name: p.name,
+        ...(p.description ? { description: p.description } : {}),
+        source: (p.source as never) ?? 'user',
+        tokens: p.tokens,
+      });
+      return {
+        ok: true,
+        result: {
+          skin: {
+            id: skin.id,
+            name: skin.name,
+            description: skin.description,
+            isDefault: skin.isDefault,
+            isActive: skin.isActive,
+            source: skin.source,
+            tokens: skin.tokens,
+            createdAt: skin.createdAt,
+            updatedAt: skin.updatedAt,
+          },
+        },
+      };
+    } catch (e) {
+      return { ok: false, error: makeError('E_INTERNAL', (e as Error).message, false) };
+    }
+  }
+
+  private handleSkinDelete(envObj: { params?: unknown }): unknown {
+    try {
+      const repo = this.requireSkinRepo();
+      const p = (envObj.params && typeof envObj.params === 'object' ? envObj.params : {}) as {
+        id?: unknown;
+      };
+      const id = typeof p.id === 'string' ? p.id : '';
+      if (!id) return { ok: false, error: makeError('E_INVALID_PARAMS', 'id is required', false) };
+      const deleted = repo.delete(id);
+      return { ok: true, result: { deleted } };
+    } catch (e) {
+      return { ok: false, error: makeError('E_INTERNAL', (e as Error).message, false) };
+    }
+  }
+
+  private handleSkinSetDefault(envObj: { params?: unknown }): unknown {
+    try {
+      const repo = this.requireSkinRepo();
+      const p = (envObj.params && typeof envObj.params === 'object' ? envObj.params : {}) as {
+        id?: unknown;
+      };
+      const id = typeof p.id === 'string' ? p.id : '';
+      if (!id) return { ok: false, error: makeError('E_INVALID_PARAMS', 'id is required', false) };
+      repo.setDefault(id);
+      return { ok: true, result: { ok: true } };
+    } catch (e) {
+      return { ok: false, error: makeError('E_INTERNAL', (e as Error).message, false) };
+    }
+  }
+
+  private handleSkinSetActive(envObj: { params?: unknown }): unknown {
+    try {
+      const repo = this.requireSkinRepo();
+      const p = (envObj.params && typeof envObj.params === 'object' ? envObj.params : {}) as {
+        id?: unknown;
+      };
+      const id = typeof p.id === 'string' ? p.id : '';
+      if (!id) return { ok: false, error: makeError('E_INVALID_PARAMS', 'id is required', false) };
+      repo.setActive(id);
+      return { ok: true, result: { ok: true } };
+    } catch (e) {
+      return { ok: false, error: makeError('E_INTERNAL', (e as Error).message, false) };
+    }
+  }
+
+  private handleSkinReset(): unknown {
+    try {
+      const repo = this.requireSkinRepo();
+      repo.clearActive();
+      return { ok: true, result: { ok: true } };
+    } catch (e) {
+      return { ok: false, error: makeError('E_INTERNAL', (e as Error).message, false) };
     }
   }
 

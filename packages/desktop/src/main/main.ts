@@ -295,6 +295,24 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
   };
   registerResourceProtocol(protocol as unknown as ProtocolLike, resourceRoots);
 
+  // 皮肤系统 skill：首次运行时把打包的内置 skill 复制到 <dataDir>/skills/builtin/
+  {
+    const fs = await import('node:fs');
+    const builtinSrc = app.isPackaged
+      ? join(process.resourcesPath, 'skills', 'builtin')
+      : join(process.cwd(), 'resources', 'skills', 'builtin');
+    const builtinDest = join(opts.dataDir, 'skills', 'builtin');
+    try {
+      if (fs.existsSync(builtinSrc) && !fs.existsSync(builtinDest)) {
+        fs.mkdirSync(builtinDest, { recursive: true });
+        fs.cpSync(builtinSrc, builtinDest, { recursive: true });
+        console.warn(`[shanhai] copied builtin skills to ${builtinDest}`);
+      }
+    } catch (e) {
+      console.warn(`[shanhai] builtin skills copy skipped: ${(e as Error).message}`);
+    }
+  }
+
   // §19 M4-09 / ADR-0052 + DeepSeek Harness 兼容：
   //   搜索目录（低 → 高优先级）：builtin → ~/.agents/skills → ~/.dsh/skills →
   //   <workspace>/.shanhai/skills → <workspace>/.agents/skills → <workspace>/.dsh/skills。
@@ -1540,6 +1558,8 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
         console.warn(`[shanhai] remote session sync failed: ${(e as Error).message}`);
       });
     },
+    // 皮肤系统：SkinRepository 句柄（shanhai.skin.* 通道路由）
+    ...(runtime.skinRepo ? { skinRepo: runtime.skinRepo } : {}),
     // §B.3.c：注入 webContents sink（IpcRouter.route 推 shanhai.event envelope 时调 send）
     sink,
     onRateLimit: (channel) => {

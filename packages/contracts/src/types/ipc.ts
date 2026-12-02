@@ -284,7 +284,15 @@ export type IpcChannel =
   | 'shanhai.remoteSettings.get'
   | 'shanhai.remoteSettings.set'
   | 'shanhai.remoteSettings.status'
-  | 'shanhai.remoteSettings.restart';
+  | 'shanhai.remoteSettings.restart'
+  // 皮肤系统：AI 生成 / 用户导入的皮肤配色管理
+  | 'shanhai.skin.list'
+  | 'shanhai.skin.get'
+  | 'shanhai.skin.save'
+  | 'shanhai.skin.delete'
+  | 'shanhai.skin.setDefault'
+  | 'shanhai.skin.setActive'
+  | 'shanhai.skin.reset';
 
 export interface IpcRequestEnvelope<TParams = unknown> {
   channel: IpcChannel;
@@ -1202,6 +1210,14 @@ export const IPC_WHITELIST: readonly IpcChannel[] = [
   'shanhai.remoteSettings.set',
   'shanhai.remoteSettings.status',
   'shanhai.remoteSettings.restart',
+  // 皮肤系统
+  'shanhai.skin.list',
+  'shanhai.skin.get',
+  'shanhai.skin.save',
+  'shanhai.skin.delete',
+  'shanhai.skin.setDefault',
+  'shanhai.skin.setActive',
+  'shanhai.skin.reset',
 ];
 
 /**
@@ -1910,4 +1926,88 @@ export interface SessionWorkspaceSetResult {
   workspaceRoot: string;
   /** 由 workspaceRoot 稳定派生的 ProjectKeyId */
   projectKey: string;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 皮肤系统 —— AI 生成 / 用户导入的皮肤配色管理
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** 皮肤视图（IPC 返回给 renderer 的形态） */
+export interface SkinView {
+  id: string;
+  name: string;
+  description: string;
+  isDefault: boolean;
+  isActive: boolean;
+  source: 'builtin' | 'ai-generated' | 'user-imported' | 'user';
+  tokens: Record<string, string>;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** shanhai.skin.list result */
+export interface SkinListResult {
+  skins: SkinView[];
+}
+
+/** shanhai.skin.get params */
+export interface SkinGetParams {
+  id: string;
+}
+
+/** shanhai.skin.get result */
+export interface SkinGetResult {
+  skin: SkinView;
+}
+
+/** shanhai.skin.save params */
+export interface SkinSaveParams {
+  id?: string;
+  name: string;
+  description?: string;
+  source?: 'builtin' | 'ai-generated' | 'user-imported' | 'user';
+  tokens: Record<string, string>;
+}
+
+/** shanhai.skin.save result */
+export interface SkinSaveResult {
+  skin: SkinView;
+}
+
+/** shanhai.skin.delete params */
+export interface SkinDeleteParams {
+  id: string;
+}
+
+/** shanhai.skin.delete result */
+export interface SkinDeleteResult {
+  deleted: boolean;
+}
+
+/** shanhai.skin.setDefault params */
+export interface SkinSetDefaultParams {
+  id: string;
+}
+
+/** shanhai.skin.setDefault result */
+export interface SkinSetDefaultResult {
+  ok: true;
+}
+
+/** shanhai.skin.setActive params */
+export interface SkinSetActiveParams {
+  id: string;
+}
+
+/** shanhai.skin.setActive result */
+export interface SkinSetActiveResult {
+  ok: true;
+}
+
+/** shanhai.skin.reset params（重置为默认皮肤，清除激活状态） */
+export type SkinResetParams = Record<string, never>;
+
+/** shanhai.skin.reset result */
+export interface SkinResetResult {
+  ok: true;
 }

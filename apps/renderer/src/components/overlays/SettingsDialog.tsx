@@ -39,6 +39,7 @@ import type { useDashboardPanelProps } from '../../hooks/panels/use-dashboard-pa
 import type { useMcpSettingsPanelProps } from '../../hooks/panels/use-mcp-settings-panel-props.ts';
 import type { usePermissionRulesPanelProps } from '../../hooks/panels/use-permission-rules-panel-props.ts';
 import type { useSkillsCatalogPanelProps } from '../../hooks/panels/use-skills-catalog-panel-props.ts';
+import { SkinPanel } from '../skin/SkinPanel.tsx';
 
 /** 设置弹窗 tab 之一 */
 export type SettingsTab =
@@ -48,7 +49,8 @@ export type SettingsTab =
   | 'usage'
   | 'memory'
   | 'models'
-  | 'remote';
+  | 'remote'
+  | 'skin';
 
 const TAB_LABELS: ReadonlyArray<{ key: SettingsTab; label: string; sub: string }> = [
   { key: 'mcp', label: 'MCP', sub: '服务器' },
@@ -60,6 +62,7 @@ const TAB_LABELS: ReadonlyArray<{ key: SettingsTab; label: string; sub: string }
   { key: 'models', label: '模型', sub: 'LLM 配置' },
   // §remote-settings：飞书机器人 + 手机远程处理
   { key: 'remote', label: '飞书', sub: '远程控制' },
+  { key: 'skin', label: '皮肤', sub: '配色管理' },
 ];
 
 export interface SettingsDialogProps {
@@ -251,6 +254,15 @@ export function SettingsDialog(props: SettingsDialogProps): ReactNode {
             hidden={props.tab !== 'remote'}
           >
             <RemoteSettingsPanel visible />
+          </div>
+          {/* 皮肤系统：配色管理（色卡列表 + 手动保存） */}
+          <div
+            className="zh-settings-pane"
+            data-tab="skin"
+            data-active={props.tab === 'skin'}
+            hidden={props.tab !== 'skin'}
+          >
+            <SkinPanel />
           </div>
         </div>
       </div>

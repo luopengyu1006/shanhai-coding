@@ -115,6 +115,7 @@ import {
   runMigrations,
   SessionLockRepository,
   SessionRepository,
+  SkinRepository,
   TaskRunRepository,
   TaskScheduleRepository,
   TraceRepository,
@@ -128,6 +129,7 @@ import {
   ALL_M1_TOOLS,
   ALL_M3_TOOLS,
   ALL_SKILL_TOOLS,
+  ALL_SKIN_TOOLS as ALL_SKIN_TOOLS_BUNDLED,
   // §34.4.2 Phase 4 P0 / L5.4 装配 / ADR-0069（v1.77）：§34.4.2 L5.1
   //   writeFileReadTracker LRU 在 session 关闭时显式清（详见 ADR-0065 §6）
   clearReadTracker,
@@ -223,8 +225,10 @@ export interface RuntimeHandle {
   // ADR-0094：持久终端会话服务（desktop 面板经 onOutput/onState 订阅输出流与状态；
   //   terminal.control 窄通道直调；session released 时 releaseSession 回收全部终端）。
   terminals: TerminalsServiceHandle;
-  /** §remote-v1：飞书远程控制层（绑定 / 待办映射 / 事件幂等）持久化句柄。 */
+  // §remote-v1：飞书远程控制层（绑定 / 待办映射 / 事件幂等）持久化句柄。
   remoteRepo: RemoteRepository;
+  // 皮肤系统：SkinRepository 句柄（IPC router + 工具消费）
+  skinRepo: SkinRepository;
   // P2：运行中排队消息持久化 repo（desktop IPC 队列的落盘适配器）
   pendingInputRepo: PendingInputRepository;
   // M5-02.1：快照时机调度器（构造完成待 orchestrator 接入）
@@ -582,6 +586,34 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
   // P2：运行中排队消息持久化（崩溃 / 重启后恢复）
   const pendingInputRepo = new PendingInputRepository(db);
   const sessionLockRepo = new SessionLockRepository(db);
+  // 皮肤系统：SkinRepository（save_skin / list_skins / delete_skin 工具 + IPC 消费）
+  const skinRepo = new SkinRepository(db);
+  // 适配 SkinRepository → SkinServiceHandle（工具侧消费接口）
+  const skinService: import('@shanhai/contracts').SkinServiceHandle = {
+    list: () =>
+      skinRepo.list().map((s) => ({
+        id: s.id,
+        name: s.name,
+        description: s.description,
+        source: s.source,
+        tokens: s.tokens,
+      })),
+    get: (id) => {
+      const s = skinRepo.getById(id);
+      return s ? { id: s.id, name: s.name, tokens: s.tokens } : null;
+    },
+    save: (input) => {
+      const s = skinRepo.create({
+        id: input.id ?? `skin-${Date.now()}`,
+        name: input.name,
+        ...(input.description ? { description: input.description } : {}),
+        source: (input.source ?? 'user') as never,
+        tokens: input.tokens,
+      });
+      return { id: s.id, name: s.name, source: s.source, tokens: s.tokens };
+    },
+    delete: (id) => skinRepo.delete(id),
+  };
   // §19 M5-09 / ADR-0046：构造 SessionHistoryService（鸭子类型依赖 repo / eventStore）
   const historyService = new SessionHistoryService({ repo: sessionRepo, events: eventStore });
   // §branch：会话分支服务（复制事件前缀 + 从事件重建 LLM 上下文到新会话）
@@ -919,6 +951,8 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
     // ADR-0094：持久终端会话（terminal_* 工具经此访问；未注入时工具回退模块级实例，
     //   但那样生命周期不随 session released 回收 —— runtime 装配后以本实例为准）
     terminals: terminalService,
+    // 皮肤系统：save_skin / list_skins / delete_skin 工具消费
+    skin: skinService,
     shadowGit: undefined,
     snapshot: kernelSnapshotPort,
     shell: undefined,
@@ -1373,6 +1407,7 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
     // ADR-0094：终端服务暴露（desktop main 反射消费：订阅推送 + terminal.control 窄通道）
     terminals: terminalService,
     remoteRepo,
+    skinRepo,
     pendingInputRepo,
     snapshotSelector,
     snapshotTiming,
@@ -1518,6 +1553,8 @@ function buildBuiltinToolRegistry(includeSkills: boolean): ToolRegistry {
   if (includeSkills) {
     for (const tool of ALL_SKILL_TOOLS) registry.register(tool);
   }
+  // 皮肤系统工具（generate_skin / save_skin / list_skins / delete_skin）
+  for (const tool of ALL_SKIN_TOOLS_BUNDLED) registry.register(tool);
   return registry;
 }
 

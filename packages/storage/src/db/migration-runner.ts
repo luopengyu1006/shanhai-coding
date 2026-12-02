@@ -17,6 +17,7 @@ import { MIGRATION_015_PENDING_INPUT_SQL } from './migrations/015_pending_input.
 import { MIGRATION_016_USAGE_CACHEABLE_TOKENS_SQL } from './migrations/016_usage_cacheable_tokens.ts';
 import { MIGRATION_017_TURN_CHECKPOINT_ASK_SQL } from './migrations/017_turn_checkpoint_ask.ts';
 import { MIGRATION_018_REMOTE_SQL } from './migrations/018_remote.ts';
+import { MIGRATION_019_SKIN_SQL } from './migrations/019_skin.ts';
 
 export interface Migration {
   version: number;
@@ -129,6 +130,12 @@ export const MIGRATIONS: readonly Migration[] = [
     version: 18,
     description: 'remote_control',
     sql: MIGRATION_018_REMOTE_SQL,
+  },
+  // 皮肤系统：AI 生成 / 用户导入的皮肤配色方案持久化
+  {
+    version: 19,
+    description: 'skin',
+    sql: MIGRATION_019_SKIN_SQL,
   },
 ];
 

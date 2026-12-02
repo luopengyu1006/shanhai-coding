@@ -19,6 +19,7 @@ export * from './repos/remote-repository.ts';
 export * from './repos/repository.ts';
 export * from './repos/session-lock-repository.ts';
 export * from './repos/session-repository.ts';
+export * from './repos/skin-repository.ts';
 export * from './repos/task-run-repository.ts';
 export * from './repos/task-schedule-repository.ts';
 export * from './repos/trace-repository.ts';

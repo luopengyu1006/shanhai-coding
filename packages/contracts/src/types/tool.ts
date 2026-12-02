@@ -530,6 +530,29 @@ export interface ToolServices {
   //   并挂上；terminal_* 六件套直接消费。未注入时工具侧回退到模块级 fallback 实例
   //   （同 TerminalService 类，session 隔离仍在，但生命周期不随 runtime 管理）。
   terminals?: TerminalsServiceHandle;
+  // 皮肤系统：SkinRepository 句柄。save_skin / list_skins / delete_skin 工具消费。
+  //   未注入时工具按 §0.4 显式报错。
+  skin?: SkinServiceHandle;
+}
+
+/** 皮肤服务句柄（工具侧消费 SkinRepository 的最小接口） */
+export interface SkinServiceHandle {
+  list(): Array<{
+    id: string;
+    name: string;
+    description: string;
+    source: string;
+    tokens: Record<string, string>;
+  }>;
+  get(id: string): { id: string; name: string; tokens: Record<string, string> } | null;
+  save(input: {
+    id?: string;
+    name: string;
+    description?: string;
+    source?: string;
+    tokens: Record<string, string>;
+  }): { id: string; name: string; source: string; tokens: Record<string, string> };
+  delete(id: string): boolean;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
