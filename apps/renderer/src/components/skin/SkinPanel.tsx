@@ -8,7 +8,7 @@
 
 import type { SkinView } from '@shanhai/contracts';
 import type { ReactNode } from 'react';
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { useSkin } from '../../hooks/use-skin.ts';
 import { getSkinPreviewColors } from '../../lib/skin.ts';
 
@@ -26,6 +26,41 @@ export function SkinPanel(): ReactNode {
   } = useSkin();
   const [genInput, setGenInput] = useState('');
   const [genStatus, setGenStatus] = useState('');
+  const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const handleFileImport = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setGenStatus(`导入 ${file.name}…`);
+    try {
+      const text = await file.text();
+      const data = JSON.parse(text) as {
+        id?: string;
+        name: string;
+        description?: string;
+        source?: string;
+        tokens: Record<string, string>;
+      };
+      if (!data.name || !data.tokens || Object.keys(data.tokens).length === 0) {
+        setGenStatus('JSON 格式错误：缺少 name 或 tokens');
+        return;
+      }
+      const result = await saveSkin(data.name, data.tokens, data.description, {
+        ...(data.id ? { id: data.id } : {}),
+        source: data.source ?? 'user-imported',
+      });
+      if ('skin' in result) {
+        setGenStatus(`已导入：${result.skin.name}`);
+        await refresh();
+      } else {
+        setGenStatus(`导入失败：${result.error}`);
+      }
+    } catch {
+      setGenStatus('JSON 格式错误');
+    }
+    // 重置 input 以便重复选同一文件
+    if (fileInputRef.current) fileInputRef.current.value = '';
+  };
 
   const handleManualSave = async () => {
     if (!genInput.trim()) return;
@@ -36,13 +71,13 @@ export function SkinPanel(): ReactNode {
         setGenStatus('token JSON 为空');
         return;
       }
-      const skin = await saveSkin('自定义皮肤', tokens);
-      if (skin) {
-        setGenStatus(`已保存：${skin.name}`);
+      const result = await saveSkin('自定义皮肤', tokens);
+      if ('skin' in result) {
+        setGenStatus(`已保存：${result.skin.name}`);
         setGenInput('');
         await refresh();
       } else {
-        setGenStatus('保存失败');
+        setGenStatus(`保存失败：${result.error}`);
       }
     } catch {
       setGenStatus('JSON 格式错误');
@@ -57,7 +92,7 @@ export function SkinPanel(): ReactNode {
           <div className="skin-panel__loading">加载中…</div>
         ) : skins.length === 0 ? (
           <div className="skin-panel__empty">
-            暂无保存的皮肤。在对话中让 AI 生成，或在下方手动保存。
+            暂无保存的皮肤。在对话中让 AI 生成，或从下方导入 JSON 文件。
           </div>
         ) : (
           <div className="skin-panel__grid">
@@ -77,7 +112,14 @@ export function SkinPanel(): ReactNode {
       </div>
 
       <div className="skin-panel__section">
-        <div className="skin-panel__eyebrow">手动保存 token JSON</div>
+        <div className="skin-panel__eyebrow">导入 / 手动保存</div>
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept=".json"
+          className="skin-panel__file-input"
+          onChange={handleFileImport}
+        />
         <textarea
           className="skin-panel__textarea"
           placeholder='粘贴 token JSON，例如：{"--zh-bg":"#0a0a0f","--zh-vermilion":"#00f5ff"}'
@@ -88,6 +130,13 @@ export function SkinPanel(): ReactNode {
         <div className="skin-panel__actions">
           <button type="button" className="zh-seal zh-seal--sm" onClick={handleManualSave}>
             保存
+          </button>
+          <button
+            type="button"
+            className="zh-ghost zh-ghost--sm"
+            onClick={() => fileInputRef.current?.click()}
+          >
+            导入文件
           </button>
         </div>
         {genStatus && <div className="skin-panel__status">{genStatus}</div>}

@@ -58,7 +58,7 @@ export class SkinRepository extends Repository {
   }
 
   getById(id: string): SkinRecord | undefined {
-    const row = this.get<SkinRow>('SELECT * FROM skin WHERE id = ?', { id });
+    const row = this.get<SkinRow>('SELECT * FROM skin WHERE id = :id', { id });
     return row ? rowToSkin(row) : undefined;
   }
 
@@ -76,7 +76,7 @@ export class SkinRepository extends Repository {
     const now = new Date().toISOString();
     this.run(
       `INSERT INTO skin (id, name, description, is_default, is_active, source, tokens_json, created_at, updated_at)
-       VALUES (?, ?, ?, 0, 0, ?, ?, ?, ?)`,
+       VALUES (:id, :name, :description, 0, 0, :source, :tokens_json, :created_at, :updated_at)`,
       {
         id: input.id,
         name: input.name,
@@ -101,7 +101,7 @@ export class SkinRepository extends Repository {
     const description = patch.description ?? existing.description;
     const tokens = patch.tokens ?? existing.tokens;
     this.run(
-      'UPDATE skin SET name = ?, description = ?, tokens_json = ?, updated_at = ? WHERE id = ?',
+      'UPDATE skin SET name = :name, description = :description, tokens_json = :tokens_json, updated_at = :updated_at WHERE id = :id',
       {
         name,
         description,
@@ -114,18 +114,18 @@ export class SkinRepository extends Repository {
   }
 
   delete(id: string): boolean {
-    const result = this.run('DELETE FROM skin WHERE id = ?', { id });
+    const result = this.run('DELETE FROM skin WHERE id = :id', { id });
     return result.changes > 0;
   }
 
   setDefault(id: string): void {
     this.run('UPDATE skin SET is_default = 0', {});
-    this.run('UPDATE skin SET is_default = 1 WHERE id = ?', { id });
+    this.run('UPDATE skin SET is_default = 1 WHERE id = :id', { id });
   }
 
   setActive(id: string): void {
     this.run('UPDATE skin SET is_active = 0', {});
-    this.run('UPDATE skin SET is_active = 1 WHERE id = ?', { id });
+    this.run('UPDATE skin SET is_active = 1 WHERE id = :id', { id });
   }
 
   clearActive(): void {

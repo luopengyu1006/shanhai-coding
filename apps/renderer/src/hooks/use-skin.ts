@@ -19,11 +19,18 @@ import {
   writeActiveSkinId,
 } from '../lib/skin.ts';
 
-function invoke<T>(channel: IpcChannel, params: unknown): Promise<T | null> {
+function invoke<T>(
+  channel: IpcChannel,
+  params: unknown,
+): Promise<{ ok: true; result: T } | { ok: false; error: string }> {
   const api = createWindowBridge();
-  if (!api) return Promise.resolve(null);
+  if (!api) return Promise.resolve({ ok: false, error: 'bridge not available (not in Electron)' });
   const rid = globalThis.crypto?.randomUUID?.() ?? Math.random().toString(36).slice(2);
-  return api.invoke(channel, params, rid).then((env) => (env.ok ? (env.result as T) : null));
+  return api.invoke(channel, params, rid).then((env) => {
+    if (env.ok) return { ok: true as const, result: env.result as T };
+    const msg = env.error as { userMessage?: string; message?: string } | undefined;
+    return { ok: false as const, error: msg?.userMessage ?? msg?.message ?? 'unknown error' };
+  });
 }
 
 export function useSkin() {
@@ -39,11 +46,11 @@ export function useSkin() {
   // 启动时拉取皮肤列表 + 应用激活皮肤
   useEffect(() => {
     void (async () => {
-      const result = await invoke<{ skins: SkinView[] }>('shanhai.skin.list', {});
-      if (result) {
-        setSkins(result.skins);
+      const res = await invoke<{ skins: SkinView[] }>('shanhai.skin.list', {});
+      if (res.ok) {
+        setSkins(res.result.skins);
         const active =
-          result.skins.find((s) => s.isActive) ?? result.skins.find((s) => s.isDefault);
+          res.result.skins.find((s) => s.isActive) ?? res.result.skins.find((s) => s.isDefault);
         if (active) {
           setSkinState({
             mode: 'active',
@@ -65,8 +72,8 @@ export function useSkin() {
   }, []);
 
   const refresh = useCallback(async () => {
-    const result = await invoke<{ skins: SkinView[] }>('shanhai.skin.list', {});
-    if (result) setSkins(result.skins);
+    const res = await invoke<{ skins: SkinView[] }>('shanhai.skin.list', {});
+    if (res.ok) setSkins(res.result.skins);
   }, []);
 
   const previewSkin = useCallback((skinId: string, tokens: Record<string, string>) => {
@@ -108,20 +115,25 @@ export function useSkin() {
   );
 
   const saveSkin = useCallback(
-    async (name: string, tokens: Record<string, string>, description?: string) => {
-      const id = generateSkinId();
-      const result = await invoke<{ skin: SkinView }>('shanhai.skin.save', {
+    async (
+      name: string,
+      tokens: Record<string, string>,
+      description?: string,
+      opts?: { id?: string; source?: string },
+    ) => {
+      const id = opts?.id ?? generateSkinId();
+      const res = await invoke<{ skin: SkinView }>('shanhai.skin.save', {
         id,
         name,
         description,
-        source: 'ai-generated',
+        source: opts?.source ?? 'ai-generated',
         tokens,
       });
-      if (result) {
+      if (res.ok) {
         await refresh();
-        return result.skin;
+        return { skin: res.result.skin };
       }
-      return null;
+      return { error: res.error };
     },
     [refresh],
   );
