@@ -1123,24 +1123,18 @@
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--zh-ok) 22%, transparent);
 }
 
-/* 分组体（会话列表容器） */
-.zh-project-group-body {
+/* 分组体 —— 丝滑展开/折叠动画（interpolate-size + ::details-content） */
+.zh-project-group {
+  interpolate-size: allow-keywords;
+}
+
+.zh-project-group::details-content {
+  transition: block-size 220ms var(--zh-ease);
+}
+
+.zh-project-group:not([open])::details-content {
+  block-size: 0;
   overflow: hidden;
-}
-
-.zh-project-group[open] .zh-project-group-body {
-  animation: zh-group-expand 180ms var(--zh-ease);
-}
-
-@keyframes zh-group-expand {
-  from {
-    opacity: 0;
-    transform: translateY(-4px);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0);
-  }
 }
 
 /* 组内会话列表 —— 缩进对齐 summary 内容 */
@@ -1250,8 +1244,8 @@
 
 /* prefers-reduced-motion：禁用展开动画 */
 @media (prefers-reduced-motion: reduce) {
-  .zh-project-group[open] .zh-project-group-body {
-    animation: none;
+  .zh-project-group::details-content {
+    transition: none;
   }
   .zh-project-caret {
     transition: none;
