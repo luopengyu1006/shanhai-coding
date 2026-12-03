@@ -469,6 +469,18 @@ button.zh-topbar-session[data-copied="true"] {
   grid-template-columns: var(--zh-col-left, 216px) minmax(0, 1fr) 0;
 }
 
+/* 含卷态：右栏隐藏后中栏变宽，栏内内容 max-width 同步放宽，尽量占满 */
+.zh-app[data-right-sidebar="hidden"] .message,
+.zh-app[data-right-sidebar="hidden"] .zh-message {
+  max-width: min(1200px, 100%);
+}
+.zh-app[data-right-sidebar="hidden"] .zh-tools {
+  max-width: 1200px;
+}
+.zh-app[data-right-sidebar="hidden"] .zh-input-wrap {
+  max-width: min(1200px, 100%);
+}
+
 /* 用户折叠某 sidebar 时，对应元素彻底消失（不留白） */
 .zh-app[data-left-sidebar="hidden"] .zh-sidebar--left,
 .zh-app[data-right-sidebar="hidden"] .zh-sidebar--right {
