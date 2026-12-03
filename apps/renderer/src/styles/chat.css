@@ -326,6 +326,11 @@
   gap: 6px;
 }
 
+/* 用户消息：限制 body 宽度，避免红色气泡拉满 */
+.message-user .message-body {
+  max-width: 600px;
+}
+
 /* 元信息：角色名 + 时间 */
 .message-meta {
   display: flex;
@@ -507,6 +512,8 @@
 
 /* 用户：朱砂印纸 */
 .message-user .text {
+  min-width: 200px;
+  max-width: 600px;
   background:
     radial-gradient(120% 100% at 0% 0%, rgba(255, 200, 180, 0.08), transparent 50%),
     linear-gradient(180deg, var(--zh-vermilion), var(--zh-vermilion-deep));
@@ -566,7 +573,7 @@
 /* ============================================================================
  * user_choice 气泡 — §human-input §cross-restart-recovery（实时下发补齐）
  *   与 AskUserDialog 同型风格（青铜 + 烛瞳辉光 + 素宣底），但去掉交互元素（不可改
- *   答过的选项，仅做 audit 回显）。layout 走 .message-user（右侧 row-reverse）
+ *   答过的选项，仅做 audit 回显）。layout 走 .message-user（右侧 row + justify-end）
  *   与其它 user 消息对齐；card 用 bronze 主题与 AskUserDialog 视觉呼应。
  * ========================================================================== */
 .message-user-choice {
