@@ -960,7 +960,7 @@
 }
 
 /* 展开时底部铜金渐变线 */
-.zh-project-group[open] > summary {
+.zh-project-group[data-expanded="true"] > summary {
   border-bottom: 1px solid var(--zh-ink-faint);
   border-radius: var(--zh-r-2) var(--zh-r-2) 0 0;
 }
@@ -974,11 +974,11 @@
   line-height: 1;
 }
 
-.zh-project-group[open] > summary .zh-project-caret {
+.zh-project-group[data-expanded="true"] > summary .zh-project-caret {
   transform: rotate(0deg);
 }
 
-.zh-project-group:not([open]) > summary .zh-project-caret {
+.zh-project-group[data-expanded="false"] > summary .zh-project-caret {
   transform: rotate(-90deg);
 }
 
@@ -1123,18 +1123,20 @@
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--zh-ok) 22%, transparent);
 }
 
-/* 分组体 —— 丝滑展开/折叠动画（interpolate-size + ::details-content） */
-.zh-project-group {
-  interpolate-size: allow-keywords;
+/* 分组体 —— 丝滑展开/折叠动画（grid-template-rows 0fr→1fr，Chromium 130+ 原生支持） */
+.zh-project-group-body {
+  display: grid;
+  grid-template-rows: 0fr;
+  transition: grid-template-rows 220ms var(--zh-ease);
 }
 
-.zh-project-group::details-content {
-  transition: block-size 220ms var(--zh-ease);
+.zh-project-group[data-expanded="true"] .zh-project-group-body {
+  grid-template-rows: 1fr;
 }
 
-.zh-project-group:not([open])::details-content {
-  block-size: 0;
+.zh-project-group-body > * {
   overflow: hidden;
+  min-height: 0;
 }
 
 /* 组内会话列表 —— 缩进对齐 summary 内容 */
@@ -1244,7 +1246,7 @@
 
 /* prefers-reduced-motion：禁用展开动画 */
 @media (prefers-reduced-motion: reduce) {
-  .zh-project-group::details-content {
+  .zh-project-group-body {
     transition: none;
   }
   .zh-project-caret {

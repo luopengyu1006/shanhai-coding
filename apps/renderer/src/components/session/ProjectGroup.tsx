@@ -57,10 +57,17 @@ export function ProjectGroup({
       data-project-root={group.root}
       data-active={group.active ? 'true' : 'false'}
       data-missing={group.missing ? 'true' : 'false'}
-      open={expanded}
-      onToggle={(e) => onToggle(e.currentTarget.open)}
+      data-expanded={expanded ? 'true' : 'false'}
+      open
     >
-      <summary className="zh-project-group-head">
+      {/* biome-ignore lint/a11y/noStaticElementInteractions: summary 在 details 内天然可交互，此处接管 toggle 做 CSS 动画 */}
+      <summary
+        className="zh-project-group-head"
+        onClick={(e) => {
+          e.preventDefault();
+          onToggle(!expanded);
+        }}
+      >
         <span className="zh-project-caret" aria-hidden="true">
           ▾
         </span>
