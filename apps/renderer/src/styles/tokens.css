@@ -88,6 +88,16 @@
   --zh-shadow-seal: 0 0 0 1px rgba(176, 138, 85, 0.4), 0 4px 14px rgba(226, 59, 43, 0.32);
   --zh-shadow-glow: 0 0 24px rgba(226, 59, 43, 0.28);
 
+  /* ── 导航条（MessageNavigator）· 皮肤可覆盖 ──────────────────────── */
+  --zh-nav-strip-bg: transparent;
+  --zh-nav-mark: var(--zh-vermilion);
+  --zh-nav-mark-active: var(--zh-vermilion-strong);
+  --zh-nav-mark-w: 16px;
+  --zh-nav-mark-h: 2px;
+  --zh-nav-panel-bg: var(--zh-bg-elevated);
+  --zh-nav-panel-border: var(--zh-ink-dim);
+  --zh-nav-row-active-bg: var(--zh-vermilion-tint);
+
   /* ── 层级 ─────────────────────────────────────────────────────── */
   --zh-z-base: 0;
   --zh-z-banner: 10;

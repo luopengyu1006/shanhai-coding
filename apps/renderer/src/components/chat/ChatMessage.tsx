@@ -248,6 +248,7 @@ function attachmentStatusLabel(status: UserMessageAttachmentView['status']): str
 }
 
 export function UserMessageBubble({
+  id,
   senderRole,
   text,
   timestamp,
@@ -260,6 +261,7 @@ export function UserMessageBubble({
     <div
       className={`message message-${senderRole}`}
       data-role={senderRole}
+      data-message-id={id}
       data-streaming={false}
       data-steer={steer === true ? 'true' : undefined}
     >

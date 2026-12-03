@@ -51,6 +51,7 @@ import {
   UserChoiceBubble,
   UserMessageBubble,
 } from './components/chat/ChatMessage.tsx';
+import { MessageNavigator } from './components/chat/MessageNavigator.tsx';
 import { QuickLaunch } from './components/chat/QuickLaunch.tsx';
 import { MissionDrawer } from './components/overlays/MissionDrawer.tsx';
 import { SettingsDialog, type SettingsTab } from './components/overlays/SettingsDialog.tsx';
@@ -1332,15 +1333,18 @@ function ZhCenterColumn(props: {
           </ul>
         </div>
       ) : (
-        <div className="zh-messages" ref={messagesRef}>
-          <InterleavedConversation
-            messages={props.visibleMessages}
-            runs={props.runsBySession}
-            activeSessionId={props.activeSessionId}
-            {...(props.onLoadProcess ? { onLoadProcess: props.onLoadProcess } : {})}
-            {...(props.workspaceRoot ? { workspaceRoot: props.workspaceRoot } : {})}
-            {...(props.onBranch ? { onBranch: props.onBranch } : {})}
-          />
+        <div className="zh-messages-wrap">
+          <div className="zh-messages" ref={messagesRef}>
+            <InterleavedConversation
+              messages={props.visibleMessages}
+              runs={props.runsBySession}
+              activeSessionId={props.activeSessionId}
+              {...(props.onLoadProcess ? { onLoadProcess: props.onLoadProcess } : {})}
+              {...(props.workspaceRoot ? { workspaceRoot: props.workspaceRoot } : {})}
+              {...(props.onBranch ? { onBranch: props.onBranch } : {})}
+            />
+          </div>
+          <MessageNavigator scrollRef={messagesRef} messages={props.visibleMessages} />
         </div>
       )}
       <div className="zh-input-area">
