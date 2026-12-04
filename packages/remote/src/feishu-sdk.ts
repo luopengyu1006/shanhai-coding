@@ -442,11 +442,18 @@ function normalizeAction(data: unknown): FeishuInboundAction | null {
   const messageId = String(context['open_message_id'] ?? '');
   const chatId = String(context['open_chat_id'] ?? '');
   if (messageId.length === 0 || chatId.length === 0) return null;
-  // 卡片回调上下文不携带 chat_type；群聊限制只对入站文本消息生效。
+  // §remote-card-action：卡片回调上下文不携带 chat_type。
+  //   chatType 仅用于日志展示与 isP2pCommandsOnly 判断（后者只在 onMessage 路径用），
+  //   卡片回调路径不依赖它做安全决策，故保守标为 'p2p'。
   const chatType: FeishuChatType = 'p2p';
+  // §remote-card-thread：open_thread_id 在话题群回调中携带；缺失时回退 chatId
+  //   （私聊正确；非话题群无 thread 概念也正确；话题群缺失属罕见边缘情况）。
   const threadKey = String(context['open_thread_id'] ?? chatId);
+  // §remote-card-idempotent：eventId 用 messageId 做确定性键（回调重试时幂等），
+  //   不再用 Date.now() 导致每次重试都被当作新事件。
+  const eventId = `act:${messageId}`;
   return {
-    eventId: `act:${messageId}:${Date.now()}`,
+    eventId,
     messageId,
     chatId,
     chatType,

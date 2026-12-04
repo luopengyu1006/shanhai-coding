@@ -14,6 +14,7 @@ import { type AgentEvent, newUuidV7 } from '@shanhai/contracts';
 import type { RemotePendingRecord, RemoteRepository } from '@shanhai/storage';
 import {
   buildAskCard,
+  buildCardTransferredCard,
   buildEntryCard,
   buildHelpCard,
   buildLauncherCard,
@@ -73,6 +74,10 @@ interface ProgressState {
   streamThinking: string;
   /** 本轮 run 的完整思考内容（run 结束时随结果一起给出） */
   finalThinking: string;
+  /** §remote-user-input：最近一条用户输入文本（卡片上展示，让用户确认「我发的话被收到了」） */
+  lastUserInput: string;
+  /** §remote-queue：排队中的消息条数 */
+  queuedCount: number;
   status: string;
   running: boolean;
   timer: NodeJS.Timeout | null;
@@ -109,6 +114,9 @@ export class RemoteService {
   private readonly progress = new Map<string, ProgressState>();
   private readonly partialAnswers = new Map<string, Record<string, string>>();
   private readonly lastMessageByThread = new Map<string, string>();
+  /** §remote-user-input：新会话的首条用户输入（ProgressState 尚未创建时暂存于此，
+   *   首次 ensureProgressState 时取走，保证第一张进度卡就展示「你刚发的内容」）。 */
+  private readonly pendingUserInput = new Map<string, string>();
   /** 已处理的审批 requestId → 结果文案（飞书回调重试时幂等回放） */
   private readonly resolvedPermissions = new Map<string, string>();
   private readonly launcherMessage = new Map<string, string>();
@@ -458,8 +466,29 @@ export class RemoteService {
         await this.answerAskWithText(thread.sessionId, asks, text, message);
         return;
       }
+      // §remote-user-input：把用户本次输入写入进度状态，卡片上展示「你刚发的内容」
+      const st = this.ensureProgressState(thread.sessionId);
+      if (st) {
+        st.lastUserInput = text;
+        st.replyTo = message.messageId;
+        // §remote-card-transfer：已有进度卡时，旧卡标记为「已转移」并清空 messageId，
+        //   让下一次 flushProgress 发一张新卡（reply 到用户最新消息），卡片出现在话题底部。
+        if (st.messageId.length > 0) {
+          const oldMessageId = st.messageId;
+          st.messageId = '';
+          void this.deps.api
+            .updateCard({
+              messageId: oldMessageId,
+              card: buildCardTransferredCard(),
+            })
+            .catch((e: unknown) => this.logger('[remote] transfer old card failed', e));
+        }
+        // 立即发新卡（不等事件）：排队场景下 run 未启动、不会有事件触发 flushProgress
+        this.flushProgress(thread.sessionId, true);
+      }
       const result = await this.deps.runtime.send(thread.sessionId, text, 'auto');
       if (result.queued) {
+        if (st) st.queuedCount = 1;
         await this.replyText(message, '当前任务运行中，已排队；本轮结束后自动执行。');
       } else if (result.steered) {
         await this.replyText(message, '已插入当前任务（下一轮模型调用生效）。');
@@ -531,6 +560,7 @@ export class RemoteService {
     if (!ok) return false;
     writeUiState(this.deps.dataDir, { lastProjectAlias: project.alias });
     if (text.length > 0) {
+      this.pendingUserInput.set(sessionId, text);
       const result = await this.deps.runtime.send(sessionId, text, 'auto');
       this.logger(`[remote] session ${sessionId} started run=${result.runId}`);
     }
@@ -598,6 +628,7 @@ export class RemoteService {
     const { sessionId } = this.deps.runtime.createSession({ workspaceRoot, title });
     this.bindThread(message, sessionId, workspaceRoot, title);
     this.subscribe(sessionId);
+    this.pendingUserInput.set(sessionId, text);
     const result = await this.deps.runtime.send(sessionId, text, 'auto');
     this.logger(`[remote] session ${sessionId} started run=${result.runId}`);
   }
@@ -627,6 +658,7 @@ export class RemoteService {
     this.bindThread(message, sessionId, project.workspaceRoot, title);
     this.subscribe(sessionId);
     if (text.length > 0) {
+      this.pendingUserInput.set(sessionId, text);
       const result = await this.deps.runtime.send(sessionId, text, 'auto');
       this.logger(`[remote] session ${sessionId} started run=${result.runId}`);
       return;
@@ -735,6 +767,7 @@ export class RemoteService {
     this.bindThreadFromAction(action, sessionId, project.workspaceRoot, title);
     this.subscribe(sessionId);
     if (task.length > 0) {
+      this.pendingUserInput.set(sessionId, task);
       void this.deps.runtime.send(sessionId, task, 'auto').catch((e: unknown) => {
         this.logger('[remote] launcher send failed', e);
       });
@@ -1051,6 +1084,29 @@ export class RemoteService {
       }
       return;
     }
+    // §remote-steer：插话已生效 —— 更新卡片上的「你刚发的内容」
+    if (event.kind === 'steer.applied') {
+      const st = this.ensureProgressState(sessionId);
+      if (st) {
+        st.lastUserInput = event.text;
+        this.appendLine(sessionId, `💬 插话已生效：${clip(event.text, 80)}`);
+        this.flushProgress(sessionId, false);
+      }
+      return;
+    }
+    // §remote-queue：排队消息变更 —— 更新卡片上的排队条数
+    if (event.kind === 'pending_input.updated') {
+      const st = this.ensureProgressState(sessionId);
+      if (st) {
+        st.queuedCount = event.pending.length;
+        if (event.dispatched) {
+          st.lastUserInput = event.dispatched.text;
+          this.appendLine(sessionId, `▶ 派发排队消息：${clip(event.dispatched.text, 80)}`);
+        }
+        this.flushProgress(sessionId, false);
+      }
+      return;
+    }
     const st = this.progress.get(sessionId);
     switch (event.kind) {
       case 'run.started':
@@ -1085,6 +1141,7 @@ export class RemoteService {
         if (st) {
           st.running = false;
           st.status = event.status;
+          st.queuedCount = 0;
           if (event.status === 'awaiting_user') {
             st.lines.push('⏸ 已挂起，等待你的回答');
           } else {
@@ -1130,6 +1187,9 @@ export class RemoteService {
     const binding = this.deps.repo.getSession(sessionId);
     if (!binding) return null;
     const replied = this.replyAnchor(binding.chatId, binding.threadKey);
+    // §remote-user-input：取走暂存的用户输入（新会话首条消息），保证第一张卡就展示
+    const pendingInput = this.pendingUserInput.get(sessionId) ?? '';
+    this.pendingUserInput.delete(sessionId);
     const st: ProgressState = {
       messageId: '',
       chatId: binding.chatId,
@@ -1141,6 +1201,8 @@ export class RemoteService {
       streamText: '',
       streamThinking: '',
       finalThinking: '',
+      lastUserInput: pendingInput,
+      queuedCount: 0,
       status: 'running',
       running: true,
       timer: null,
@@ -1216,6 +1278,8 @@ export class RemoteService {
       ...(st.streamThinking.length > 0 ? { streamThinking: st.streamThinking } : {}),
       context: this.contextOf(sessionId),
       running: st.running,
+      ...(st.lastUserInput.length > 0 ? { lastUserInput: st.lastUserInput } : {}),
+      ...(st.queuedCount > 0 ? { queuedCount: st.queuedCount } : {}),
     });
   }
 
@@ -1634,6 +1698,20 @@ export class RemoteService {
       await this.replyText(message, '当前话题还没有绑定会话。');
       return;
     }
+    // §remote-steer-card：与 handleTask 一致，把插话内容写入进度状态并转移旧卡
+    const st = this.ensureProgressState(thread.sessionId);
+    if (st) {
+      st.lastUserInput = text;
+      st.replyTo = message.messageId;
+      if (st.messageId.length > 0) {
+        const oldMessageId = st.messageId;
+        st.messageId = '';
+        void this.deps.api
+          .updateCard({ messageId: oldMessageId, card: buildCardTransferredCard() })
+          .catch((e: unknown) => this.logger('[remote] transfer old card failed', e));
+      }
+      this.flushProgress(thread.sessionId, true);
+    }
     const result = await this.deps.runtime.send(thread.sessionId, text, 'steer');
     await this.replyText(
       message,
@@ -1900,6 +1978,8 @@ export class RemoteService {
       `${saved.map((p) => `- ${p}`).join('\n')}\n` +
       '请读取这些文件并结合需求处理。';
     const combined = text.length > 0 ? `${text}\n\n${hint}` : hint;
+    const stAtt = this.ensureProgressState(sessionId);
+    if (stAtt) stAtt.lastUserInput = combined;
     await this.deps.runtime.send(sessionId, combined, 'auto');
     await this.replyText(message, `已收到 ${saved.length} 个附件，已交给会话处理。`);
   }

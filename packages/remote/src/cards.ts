@@ -413,13 +413,29 @@ export function buildProgressCard(input: {
   /** 上下文占用（与桌面右栏一致：当前 / 上限 tokens） */
   context?: { used: number; total: number } | null;
   running: boolean;
+  /** §remote-user-input：最近一条用户输入（卡片上展示，让用户知道本轮在跑什么） */
+  lastUserInput?: string;
+  /** §remote-queue：排队中的消息条数 */
+  queuedCount?: number;
 }): FeishuCard {
   // §remote-card-simple：结束后只留「会话 + 按钮」，过程信息（阶段/思考/生成中/上下文）全部收起
   const elements: CardElement[] = [
     md(`会话：**${clip(input.title, 80)}**\n项目：\`${clip(input.workspace, 200)}\``),
   ];
+  // §remote-user-input：展示用户最近发的内容，让用户确认「我发的话被收到了」
+  const userInput = input.lastUserInput?.trim() ?? '';
+  if (userInput.length > 0) {
+    elements.push(md(`**你刚发的内容**：\n\`\`\`\n${clip(userInput, 1_000)}\n\`\`\``));
+  }
   if (input.running) {
     elements.push({ tag: 'hr' }, md(clip(input.lines.slice(-14).join('\n'), 2_000)));
+    // §remote-lines-truncate：被截断的早期进度行放进折叠面板，不静默丢弃
+    if (input.lines.length > 14) {
+      const older = input.lines.slice(0, input.lines.length - 14);
+      elements.push(
+        collapsible(`更早的进度（${older.length} 条，点开查看）`, older.join('\n'), false),
+      );
+    }
     const thinking = input.streamThinking?.trim() ?? '';
     if (thinking.length > 0) {
       // 思考过程：默认折叠，点开可见最近一段（尾部窗口，控制整卡体积）
@@ -436,6 +452,11 @@ export function buildProgressCard(input: {
       // 阶段性摘要：最新生成内容（尾部），不刷屏
       elements.push({ tag: 'hr' });
       elements.push(md(`**生成中…**\n\`\`\`\n${clip(streamText.slice(-1_800), 1_800)}\n\`\`\``));
+    }
+    // §remote-queue：排队中的消息条数
+    const queued = input.queuedCount ?? 0;
+    if (queued > 0) {
+      elements.push(note(`📋 排队中：${queued} 条消息等待执行`));
     }
     if (input.context) {
       elements.push(note(contextLine(input.context)));
@@ -667,6 +688,15 @@ export function buildSessionTopicCard(input: {
       ),
       note('提示：/history 导出完整记录 · /stop 停止运行'),
     ],
+  });
+}
+
+/** §remote-card-transfer：旧进度卡被新卡取代时，标记为灰色「已转移」提示。 */
+export function buildCardTransferredCard(): FeishuCard {
+  return card({
+    title: '已转移',
+    template: 'grey',
+    elements: [md('本次进度已转移到下方新卡片，请查看最新消息下方的进度卡。')],
   });
 }
 
