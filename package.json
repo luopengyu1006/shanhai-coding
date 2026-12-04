@@ -8,7 +8,7 @@
     "node": ">=22.0.0"
   },
   "scripts": {
-    "build": "pnpm -r --filter \"./packages/*\" run build && pnpm --filter renderer build && pnpm --filter desktop build",
+    "build": "pnpm -r --filter \"./packages/*\" run build && pnpm --filter renderer build",
     "dev": "pnpm --filter desktop dev",
     "typecheck": "pnpm -r run typecheck",
     "test": "vitest run",
@@ -18,7 +18,7 @@
     "check:boundaries": "tsx scripts/check-boundaries.ts",
     "ci:guard": "tsx scripts/ci-guard.ts",
     "verify": "pnpm lint && pnpm check:boundaries && pnpm ci:guard && pnpm typecheck && pnpm test",
-    "dist": "pnpm build && pnpm --filter desktop dist",
+    "dist": "pnpm build && pnpm --filter desktop run pack",
     "eval": "pnpm --filter @shanhai/eval run eval"
   },
   "devDependencies": {

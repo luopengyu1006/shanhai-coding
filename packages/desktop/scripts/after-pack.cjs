@@ -18,7 +18,15 @@
 // 动作：把 .cache/electron-rebuild/ 下已编好的 Electron ABI 版本覆盖到打包产物的
 //   app.asar.unpacked/.../build/Release/better_sqlite3.node（bindings 真正命中的那个路径）。
 
-const { copyFileSync, existsSync, readFileSync, rmSync, statSync } = require('node:fs');
+const {
+  copyFileSync,
+  existsSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  statSync,
+} = require('node:fs');
+const { spawnSync } = require('node:child_process');
 const { join, resolve } = require('node:path');
 
 const desktopDir = resolve(__dirname, '..');
@@ -47,6 +55,24 @@ function resolveResourcesDir(context) {
     if (existsSync(join(dir, 'app.asar.unpacked'))) return dir;
   }
   return candidates[0];
+}
+
+// ─── Windows 主 exe 图标 ────────────────────────────────────────────────
+//
+//   build.win.signAndEditExecutable = false（为省掉无证书时几百次 signtool
+//   空跑）连带跳过了 electron-builder 对主 exe 的 rcedit 图标嵌入 ——
+//   exe 内嵌图标缺失 → 任务栏/快捷方式显示空白图标。
+//   这里手动补一次 rcedit --set-icon（只对主 exe 一次，成本可忽略）。
+//   失败只 warn 不 throw：图标缺失不影响运行，不能因此中断打包。
+function findRcedit() {
+  const base = join(process.env.LOCALAPPDATA || '', 'electron-builder', 'Cache', 'winCodeSign');
+  if (!existsSync(base)) return null;
+  const versions = readdirSync(base).sort().reverse();
+  for (const v of versions) {
+    const p = join(base, v, 'rcedit-x64.exe');
+    if (existsSync(p)) return p;
+  }
+  return null;
 }
 
 async function afterPack(context) {
@@ -152,6 +178,26 @@ async function afterPack(context) {
     log(
       `node-pty Electron ABI skipped (src=${existsSync(ptySrc)}, target=${existsSync(ptyTarget)}) — PTY backend will degrade to subprocess in package`,
     );
+  }
+
+  // 主 exe 图标（仅 Windows 构建；exe 不存在时自动跳过）。
+  if (process.platform === 'win32') {
+    const productFilename = context?.packager?.appInfo?.productFilename;
+    const exe = productFilename ? join(context.appOutDir, `${productFilename}.exe`) : null;
+    const ico = join(desktopDir, 'resources', 'icons', 'icon.ico');
+    if (exe && existsSync(exe) && existsSync(ico)) {
+      const rcedit = findRcedit();
+      if (rcedit) {
+        const r = spawnSync(rcedit, [exe, '--set-icon', ico], { stdio: 'inherit' });
+        if (r.status === 0) {
+          log(`main exe icon set via rcedit: ${exe}`);
+        } else {
+          log(`rcedit failed (status=${r.status}) — main exe icon NOT set`);
+        }
+      } else {
+        log('rcedit binary not found in winCodeSign cache — main exe icon NOT set');
+      }
+    }
   }
 }
 

@@ -18,7 +18,8 @@
     "dev": "node ./scripts/dev.mjs",
     "bundle": "node ./scripts/bundle-main.mjs && node ./scripts/bundle-browser-host.mjs && node ./scripts/bundle-cli.mjs",
     "bundle:cli": "pnpm --filter @shanhai/cli build && node ./scripts/bundle-cli.mjs",
-    "dist": "pnpm build && pnpm bundle && node ./scripts/rebuild-electron.cjs && electron-builder --publish never",
+    "dist": "pnpm build && pnpm run pack",
+    "pack": "pnpm bundle && node ./scripts/rebuild-electron.cjs && electron-builder --publish never",
     "prebuild": "node ./scripts/prebuild.mjs",
     "prebuild:whitelist": "node ./scripts/sync-preload-whitelist.mjs",
     "build:icon": "node ./scripts/build-icon.mjs",
@@ -104,15 +105,10 @@
           "arch": [
             "x64"
           ]
-        },
-        {
-          "target": "portable",
-          "arch": [
-            "x64"
-          ]
         }
       ],
-      "icon": "resources/icons/icon.ico"
+      "icon": "resources/icons/icon.ico",
+      "signAndEditExecutable": false
     },
     "nsis": {
       "artifactName": "${productName}-Setup-${version}-${arch}.${ext}",
@@ -122,9 +118,6 @@
       "createDesktopShortcut": true,
       "shortcutName": "山海烛龙",
       "differentialPackage": false
-    },
-    "portable": {
-      "artifactName": "${productName}-Portable-${version}-${arch}.${ext}"
     },
     "mac": {
       "target": [
