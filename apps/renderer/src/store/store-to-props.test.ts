@@ -208,11 +208,11 @@ describe('applyStoreToProps — 其它域不被动', () => {
     expect(merged.onInterrupt).toBe(base.onInterrupt);
   });
 
-  it('task / permission / skills / mcp / trace / channel / consent 域 保持 base（store 暂不管理）', () => {
+  it('permission / skills / mcp / trace / channel / consent 域 保持 base（store 暂不管理）', () => {
     const base = makeBaseProps();
     const store = makeStore({ busy: true });
     const merged = applyStoreToProps(base, store);
-    expect(merged.tasks).toBe(base.tasks);
+    // （原 task 域断言已随 §10.6 v1 下线移除 —— AppProps 不再有 tasks 字段）
     expect(merged.permissionRules).toBe(base.permissionRules);
     expect(merged.skillsCatalog).toBe(base.skillsCatalog);
     expect(merged.mcpServers).toBe(base.mcpServers);

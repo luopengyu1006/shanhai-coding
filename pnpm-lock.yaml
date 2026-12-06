@@ -243,6 +243,12 @@ importers:
         specifier: workspace:*
         version: link:../contracts
 
+  packages/plugins-bili-radar:
+    devDependencies:
+      '@shanhai/contracts':
+        specifier: workspace:*
+        version: link:../contracts
+
   packages/providers:
     dependencies:
       '@huggingface/transformers':

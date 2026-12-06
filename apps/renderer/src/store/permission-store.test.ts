@@ -278,7 +278,7 @@ describe('applyStoreToProps — permission 域', () => {
 
   it('permissionStore=null → permission 域保持 base（fallback）', () => {
     const base = makeBaseProps();
-    const merged = applyStoreToProps(base, null, null, null, null);
+    const merged = applyStoreToProps(base, null, null, null);
     expect(merged.permissionRules?.[0]?.id).toBe('seed-1');
     expect(merged.permissionRulesScope).toBe('all');
   });
@@ -289,7 +289,7 @@ describe('applyStoreToProps — permission 域', () => {
       ...initialPermissionState,
       rules: [makeRule({ id: 'live-1' })],
     };
-    const merged = applyStoreToProps(base, null, null, null, ps);
+    const merged = applyStoreToProps(base, null, null, ps);
     expect(merged.permissionRules?.length).toBe(1);
     expect(merged.permissionRules?.[0]?.id).toBe('live-1');
   });
@@ -297,7 +297,7 @@ describe('applyStoreToProps — permission 域', () => {
   it('permissionStore.rules 为空 → 保留 base.rules（fallback）', () => {
     const base = makeBaseProps();
     const ps: PermissionState = { ...initialPermissionState, busy: true };
-    const merged = applyStoreToProps(base, null, null, null, ps);
+    const merged = applyStoreToProps(base, null, null, ps);
     expect(merged.permissionRules?.[0]?.id).toBe('seed-1');
     expect(merged.permissionRulesBusy).toBe(true);
   });
@@ -310,7 +310,7 @@ describe('applyStoreToProps — permission 域', () => {
       busy: true,
       error: 'fail',
     };
-    const merged = applyStoreToProps(base, null, null, null, ps);
+    const merged = applyStoreToProps(base, null, null, ps);
     expect(merged.permissionRulesScope).toBe('session');
     expect(merged.permissionRulesBusy).toBe(true);
     expect(merged.permissionRulesError).toBe('fail');
@@ -323,7 +323,7 @@ describe('applyStoreToProps — permission 域', () => {
       rules: [makeRule({ id: 'live' })],
     };
     // session / task / mcp 用 null（保持 base 行为），只验 permission 覆盖
-    const merged = applyStoreToProps(base, null, null, null, ps);
+    const merged = applyStoreToProps(base, null, null, ps);
     expect(merged.permissionRules?.[0]?.id).toBe('live');
   });
 
@@ -335,7 +335,7 @@ describe('applyStoreToProps — permission 域', () => {
       rules: [makeRule()],
       busy: true,
     };
-    applyStoreToProps(base, null, null, null, ps);
+    applyStoreToProps(base, null, null, ps);
     expect(JSON.stringify(base)).toBe(snapshot);
   });
 });

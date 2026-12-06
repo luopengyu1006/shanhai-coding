@@ -1,7 +1,7 @@
 import type { ResourceKind } from '../utils/resource.ts';
 import type { AgentEvent } from './agent-event.ts';
 import type { AttachmentSummary, SessionSendAttachment } from './attachment.ts';
-import type { IsoTimestamp, ProfileId, RunId, SessionId, TaskId } from './ids.ts';
+import type { IsoTimestamp, ProfileId, RunId, SessionId } from './ids.ts';
 import type { PendingInput, SendMode } from './pending-input.ts';
 import type {
   AllowScope,
@@ -11,7 +11,7 @@ import type {
   UserQuestion,
 } from './permission.ts';
 import type { McpServerStatus, McpTransport } from './plugin.ts';
-import type { EnqueueInput, ScheduledTask, TaskKind } from './task.ts';
+import type { SchedulePayload, ScheduleRule, ScheduleRun, ScheduleStatus } from './schedule.ts';
 import type { TodoListItem, TodoProgress } from './tool.ts';
 import type { SpanView } from './trace.ts';
 
@@ -19,24 +19,16 @@ import type { SpanView } from './trace.ts';
  * RendererEvent — §C+ / ADR-0080：renderer 端通过 `shanhai.event` 信道接收的事件全集
  *
  *  历史上 `IpcEventEnvelope.event` 字段类型为 `AgentEvent`（runtime stream event 联合）；
- *  §C+ 8 域接入后，6 个 request-response 域（task / mcp / permission / history / skills / trace）
+ *  §C+ 8 域接入后，5 个 request-response 域（mcp / permission / history / skills / trace）
  *  的 list / catalog / query 也通过同一 envelope 推送 —— 它们在契约层是 IPC result，不是 AgentEvent。
+ *  （原 task 域已于 §10.6 v1 下线时移除，定时任务统一走 shanhai.schedule.*）
  *
  *  本类型把这些「renderer 端可见的事件形态」合并成一个判别联合：
  *    - AgentEvent 子集（runtime stream event，session reducer 唯一关心的）
- *    - 6 个 list / catalog / query request response event（store 接 invoke result 时消费）
+ *    - 5 个 list / catalog / query request response event（store 接 invoke result 时消费）
  *
  *  §0.4 显式失败：未知 kind 走 store reducer 的「暂不处理」分支。
  */
-// ───── Task 域（§19 M5-11） ──────────────────────────────────────────────────
-export interface RendererTaskListEvent {
-  kind: 'task.list';
-  at: IsoTimestamp;
-  sessionId: SessionId;
-  tasks: readonly ScheduledTask[];
-}
-
-// ───── MCP 域（§19 M4-04） ──────────────────────────────────────────────────
 export interface RendererMcpServerListEvent {
   kind: 'mcp.server.list';
   at: IsoTimestamp;
@@ -85,7 +77,6 @@ export interface RendererTraceQueryEvent {
 export type RendererEvent =
   | AgentEvent
   | (
-      | RendererTaskListEvent
       | RendererMcpServerListEvent
       | RendererPermissionRulesListEvent
       | RendererHistoryListEvent
@@ -157,13 +148,15 @@ export type IpcChannel =
   | 'shanhai.memorySettings.packRollback'
   | 'shanhai.artifact.read'
   | 'shanhai.tool.invoke'
-  | 'shanhai.task.list'
-  | 'shanhai.task.create'
-  | 'shanhai.task.pause'
-  | 'shanhai.task.resume'
-  | 'shanhai.task.cancel'
-  | 'shanhai.task.trigger'
-  | 'shanhai.task.history'
+  // §10.6 v2 — 多规则定时任务（after/at/every/daily/weekly/cron）
+  | 'shanhai.schedule.list'
+  | 'shanhai.schedule.create'
+  | 'shanhai.schedule.update'
+  | 'shanhai.schedule.delete'
+  | 'shanhai.schedule.pause'
+  | 'shanhai.schedule.resume'
+  | 'shanhai.schedule.trigger'
+  | 'shanhai.schedule.history'
   // §19 M5-09 / ADR-0046 — 会话历史管理：列表 / 全文搜索 / 标签 / 归档 / 导出
   | 'shanhai.session.history.list'
   | 'shanhai.session.history.search'
@@ -638,42 +631,77 @@ export interface PoolStatusResult {
   orphans: SessionId[];
 }
 
-// ───── §19 M5-11 任务面板 IPC envelope ─────────────────────
+// ───── §10.6 v2 定时任务 IPC envelope ─────────────────────
 
-/** shanhai.task.list params（可选过滤） */
-export interface TaskListParams {
-  kind?: TaskKind;
+/** shanhai.schedule.list params */
+export interface ScheduleListParams {
+  status?: ScheduleStatus;
+  sessionId?: SessionId;
+  limit?: number;
+}
+
+/** shanhai.schedule.list result（附带规则描述，供 UI 直接展示不用再解析 rule） */
+export interface ScheduleListResult {
+  tasks: ScheduleRecordView[];
+}
+
+/** 任务视图：记录 + 规则可读描述（UI 卡片直接渲染）。 */
+export interface ScheduleRecordView {
+  id: string;
+  title: string;
+  status: ScheduleStatus;
+  rule: ScheduleRule;
+  /** 规则的人类可读描述，如「每天 09:00（Asia/Shanghai）」。 */
+  ruleText: string;
+  scheduledAt: string;
+  sessionId: string | null;
+  lastRunAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+  /** 执行目录（面板展示 / 编辑用）。 */
+  workspaceRoot: string;
+  /** 投递时发送的指令（面板预览用）。 */
+  prompt: string;
+}
+
+/** shanhai.schedule.create params */
+export interface ScheduleCreateParams {
+  title: string;
+  rule: ScheduleRule;
+  payload: SchedulePayload;
+  sessionId?: string | null;
   enabled?: boolean;
+}
+
+/** shanhai.schedule.create / update result */
+export interface ScheduleMutationResult {
+  task: ScheduleRecordView;
+}
+
+/** shanhai.schedule.update params（compare-and-update） */
+export interface ScheduleUpdateParams {
+  id: string;
+  title?: string;
+  rule?: ScheduleRule;
+  payload?: Partial<SchedulePayload>;
+  /** 读取时的快照；不匹配返 schedule_conflict。 */
+  expected?: { scheduledAt: string; updatedAt: string };
+}
+
+/** shanhai.schedule.delete / pause / resume params */
+export interface ScheduleIdParams {
+  id: string;
+}
+
+/** shanhai.schedule.history params */
+export interface ScheduleHistoryParams {
+  id: string;
   limit?: number;
 }
 
-/** shanhai.task.create params：传完整 EnqueueInput（TaskQueue 内部补 id + createdAt） */
-export type TaskCreateParams = EnqueueInput;
-
-/** shanhai.task.create result */
-export interface TaskCreateResult {
-  taskId: TaskId;
-  /** §10.6 / §0.10：cron 任务会同步算首次入队 nextRunAt；queue 任务为 null */
-  nextRunAt: IsoTimestamp | null;
-}
-
-export interface TaskIdParams {
-  taskId: TaskId;
-}
-
-export interface TaskResumeResult {
-  resumed: true;
-  /** resume 后重算的 nextRunAt；queue 任务返 null */
-  nextRunAt: IsoTimestamp | null;
-}
-
-export interface TaskTriggerResult {
-  runId: RunId;
-}
-
-export interface TaskHistoryParams {
-  taskId: TaskId;
-  limit?: number;
+/** shanhai.schedule.history result */
+export interface ScheduleHistoryResult {
+  runs: ScheduleRun[];
 }
 
 export interface QuestionAskedResult {
@@ -1099,13 +1127,15 @@ export const IPC_WHITELIST: readonly IpcChannel[] = [
   'shanhai.memorySettings.packRollback',
   'shanhai.artifact.read',
   'shanhai.tool.invoke',
-  'shanhai.task.list',
-  'shanhai.task.create',
-  'shanhai.task.pause',
-  'shanhai.task.resume',
-  'shanhai.task.cancel',
-  'shanhai.task.trigger',
-  'shanhai.task.history',
+  // §10.6 v2 — 定时任务
+  'shanhai.schedule.list',
+  'shanhai.schedule.create',
+  'shanhai.schedule.update',
+  'shanhai.schedule.delete',
+  'shanhai.schedule.pause',
+  'shanhai.schedule.resume',
+  'shanhai.schedule.trigger',
+  'shanhai.schedule.history',
   'shanhai.session.history.list',
   'shanhai.session.history.search',
   'shanhai.session.tags.set',

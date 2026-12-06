@@ -4,22 +4,23 @@
  *  目标：
  *    1. 替代 e2e/pipeline.test.ts 里手写的 makeFakeWebContents / wireBridgeToStores /
  *       dispatchRendererEvent / makeBaseProps 4 个 fixture
- *    2. 给 6 个 panel hook 单测复用同一套"虚拟 webContents + 8 个 store + bridge 自动桥接"
- *    3. 提供 renderWithProviders(props)：把 6 个 store Provider 套到 React 树外层，
- *       避免 panel 单测每个 it() 都手写 6 层 Provider
+ *    2. 给 panel hook 单测复用同一套"虚拟 webContents + 7 个 store + bridge 自动桥接"
+ *    3. 提供 renderWithProviders(props)：把 store Provider 套到 React 树外层，
+ *       避免 panel 单测每个 it() 都手写多层 Provider
  *
  *  设计原则：
  *    - 不依赖 Electron / Xvfb / display server（与 pipeline.test 同前提，jsdom + node）
- *    - 8 个 store 用 createXxxStore() 构造（与 entry.tsx 装配同型）
- *    - bridge 走 createStubBridge()（已实现），wireStoresToBridge() 桥接到所有 8 store
+ *    - 7 个 store 用 createXxxStore() 构造（与 entry.tsx 装配同型；原 task store 已随
+ *      §10.6 v1 下线移除，定时任务无 store）
+ *    - bridge 走 createStubBridge()（已实现），wireStoresToBridge() 桥接到所有 store
  *    - 虚拟 webContents 仅记录 sent 队列 + isDestroyed 标志
  *    - 暴露 stores / bridge / webContents / dispatch / teardown
  *    - 默认 sessionId 用 'sess-e2e'（与 pipeline.test 一致）
  *
  *  使用模式：
  *    const h = createHarness();
- *    h.bridge.emitEvent(h.sessionId, { kind: 'task.list', ... });
- *    expect(h.stores.taskStore.getState().tasks.length).toBe(1);
+ *    h.bridge.emitEvent(h.sessionId, { kind: 'mcp.server.list', ... });
+ *    expect(h.stores.mcpStore.getState().servers.length).toBe(1);
  *    h.teardown();
  *
  *  §C+ / ADR-0080：7 域 store + bridge 自动桥接的"标准 e2e fixture"
@@ -35,12 +36,10 @@ import { createMcpStore } from '../store/mcp-store.ts';
 import { createPermissionStore, permissionRuleToView } from '../store/permission-store.ts';
 import { createSessionStore } from '../store/session-store.ts';
 import { createSkillsStore } from '../store/skills-store.ts';
-import { createTaskStore } from '../store/task-store.ts';
 import { createTraceStore } from '../store/trace-store.ts';
 import { McpStoreProvider } from '../store/use-mcp-store.tsx';
 import { PermissionStoreProvider } from '../store/use-permission-store.tsx';
 import { SkillsStoreProvider } from '../store/use-skills-store.tsx';
-import { TaskStoreProvider } from '../store/use-task-store.tsx';
 import { TraceStoreProvider } from '../store/use-trace-store.tsx';
 
 /** 虚拟 webContents：记录所有 send 调用 */
@@ -63,11 +62,11 @@ export function makeVirtualWebContents(): VirtualWebContents {
 }
 
 /**
- * 7 个 store 集合（与 ADR-0080 / e2e/pipeline.test 同型；history 域已并入 sessionStore）
+ * 7 个 store 集合（与 ADR-0080 / e2e/pipeline.test 同型；history 域已并入 sessionStore；
+ *   原 taskStore 已随 §10.6 v1 下线移除）
  */
 export interface HarnessStores {
   sessionStore: ReturnType<typeof createSessionStore>;
-  taskStore: ReturnType<typeof createTaskStore>;
   mcpStore: ReturnType<typeof createMcpStore>;
   permissionStore: ReturnType<typeof createPermissionStore>;
   skillsStore: ReturnType<typeof createSkillsStore>;
@@ -119,9 +118,6 @@ function wireStoresToBridge(bridge: ShanhaiApi, stores: HarnessStores): () => vo
           event: ev,
         });
         return;
-      case 'task.list':
-        stores.taskStore.dispatch({ type: 'list/set', tasks: ev.tasks });
-        return;
       case 'mcp.server.list':
         stores.mcpStore.dispatch({ type: 'list/set', servers: ev.servers });
         return;
@@ -152,7 +148,6 @@ function wireStoresToBridge(bridge: ShanhaiApi, stores: HarnessStores): () => vo
 export function createHarness(sessionId: SessionId = 'sess-e2e' as SessionId): Harness {
   const stores: HarnessStores = {
     sessionStore: createSessionStore(),
-    taskStore: createTaskStore(),
     mcpStore: createMcpStore(),
     permissionStore: createPermissionStore(),
     skillsStore: createSkillsStore(),
@@ -173,15 +168,13 @@ export function createHarness(sessionId: SessionId = 'sess-e2e' as SessionId): H
     },
     // Option C：app 级 props 不再经 context 注入，只保留域 store Provider。
     renderWithProviders: (_props, children) => (
-      <TaskStoreProvider>
-        <PermissionStoreProvider>
-          <SkillsStoreProvider>
-            <McpStoreProvider>
-              <TraceStoreProvider>{children}</TraceStoreProvider>
-            </McpStoreProvider>
-          </SkillsStoreProvider>
-        </PermissionStoreProvider>
-      </TaskStoreProvider>
+      <PermissionStoreProvider>
+        <SkillsStoreProvider>
+          <McpStoreProvider>
+            <TraceStoreProvider>{children}</TraceStoreProvider>
+          </McpStoreProvider>
+        </SkillsStoreProvider>
+      </PermissionStoreProvider>
     ),
     teardown: () => {
       unsub();

@@ -16,7 +16,7 @@ import { IpcRouter, isStateChangeEvent, truncateForTitle } from './ipc-router.ts
 //     * channel handle 失败形态
 
 import type { GlobalCostCap } from '@shanhai/kernel';
-import { RuntimePool, SessionHistoryService, TaskQueue } from '@shanhai/kernel';
+import { RuntimePool, SessionHistoryService } from '@shanhai/kernel';
 import {
   InMemorySkillsFileSystem,
   joinFsKey,
@@ -36,8 +36,6 @@ import {
   runMigrations,
   SessionLockRepository,
   SessionRepository,
-  TaskRunRepository,
-  TaskScheduleRepository,
 } from '@shanhai/storage';
 
 function makeRouter(opts: { healthy?: boolean; pending?: number } = {}) {
@@ -1019,78 +1017,6 @@ describe('IpcRouter — §19 M5-08 与 §13.3 背压一致性（多 session 各�
   });
 });
 
-// ───────────────────── §19 M5-11 / ADR-0043：任务面板 IPC ─────────────────────
-
-function makeTaskRouter() {
-  const db = openDb({ readonly: false, filePath: ':memory:' });
-  runMigrations(db);
-  const scheduleRepo = new TaskScheduleRepository(db);
-  const runRepo = new TaskRunRepository(db);
-  const orchestrator = {
-    start: vi.fn(() =>
-      Promise.resolve({
-        sessionId: 'sess_x' as never,
-        runId: 'run_x' as never,
-        abort: async () => undefined,
-        done: Promise.resolve({ status: 'completed', runId: 'run_x' as never }),
-      }),
-    ),
-  };
-  const taskQueue = new TaskQueue({
-    scheduleRepo,
-    runRepo,
-    orchestrator: orchestrator as never,
-    now: () => new Date('2026-10-11T10:00:00.000Z'),
-    idFactory: () => `task_${Math.random().toString(36).slice(2, 10)}`,
-  });
-  const sent: Array<{ channel: string; event: RendererEvent; sessionId: string }> = [];
-  const sink = {
-    isConsumerHealthy: () => true,
-    pendingDeltaCount: () => 0,
-    send: (env: { channel: string; event: RendererEvent; sessionId: string }) => {
-      sent.push(env);
-    },
-  };
-  const router = new IpcRouter({
-    runtime: {} as never,
-    taskQueue,
-    sink,
-  });
-  return {
-    db,
-    scheduleRepo,
-    taskQueue,
-    router,
-    cleanup: () => {
-      void router.dispose();
-      closeDb(db);
-    },
-  };
-}
-
-const VALID_INPUT = {
-  name: 'nightly',
-  kind: 'cron' as const,
-  cron: '0 2 * * *',
-  timezone: 'UTC',
-  payload: {
-    workspaceRoot: '/tmp/ws',
-    profileId: 'default',
-    prompt: 'run lint',
-    yolo: false,
-    budget: {
-      maxTokensPerRun: null,
-      maxCostUsdPerRun: null,
-      maxTokensPerSession: null,
-      maxCostUsdPerSession: null,
-      maxToolCallsPerRun: null,
-      maxWallClockMsPerRun: null,
-      onExceed: 'warn' as const,
-    },
-    outputSink: 'session_only' as const,
-  },
-};
-
 /**
  * §B.3.b：runtime session 事件真实接入 IpcRouter.route()
  *
@@ -1328,167 +1254,6 @@ describe('IpcRouter — §B.3.b session 事件真实接入 route()', () => {
       expect(() =>
         ctx.router.route({ sessionId: SID_A, event: { kind: 'unknown.kind' } as never }),
       ).not.toThrow();
-    } finally {
-      ctx.cleanup();
-    }
-  });
-});
-
-describe('IpcRouter — §19 M5-11 任务面板 IPC', () => {
-  it('shanhai.task.create 合法 cron → ok + taskId + nextRunAt', async () => {
-    const ctx = makeTaskRouter();
-    try {
-      const r = (await ctx.router.handle('shanhai.task.create', {
-        params: VALID_INPUT,
-      } as never)) as { ok: boolean; result?: { taskId: string; nextRunAt: string | null } };
-      expect(r.ok).toBe(true);
-      expect(typeof r.result?.taskId).toBe('string');
-      // nextRunAt: cron 0 2 * * * → 下一 UTC 02:00
-      expect(r.result?.nextRunAt).not.toBeNull();
-    } finally {
-      ctx.cleanup();
-    }
-  });
-
-  it('shanhai.task.create 缺 name/kind/payload → E_BAD_REQUEST', async () => {
-    const ctx = makeTaskRouter();
-    try {
-      const r = (await ctx.router.handle('shanhai.task.create', {
-        params: {},
-      } as never)) as { ok: boolean; error?: { code: string } };
-      expect(r.ok).toBe(false);
-      expect(r.error?.code).toBe('E_BAD_REQUEST');
-    } finally {
-      ctx.cleanup();
-    }
-  });
-
-  it('shanhai.task.create 非法 cron → E_TASK_INVALID_CRON', async () => {
-    const ctx = makeTaskRouter();
-    try {
-      const r = (await ctx.router.handle('shanhai.task.create', {
-        params: { ...VALID_INPUT, cron: '* * * * *' },
-      } as never)) as { ok: boolean; error?: { code: string } };
-      expect(r.ok).toBe(false);
-      expect(r.error?.code).toBe('E_TASK_INVALID_CRON');
-    } finally {
-      ctx.cleanup();
-    }
-  });
-
-  it('shanhai.task.list 返 tasks 数组（filter 可选）', async () => {
-    const ctx = makeTaskRouter();
-    try {
-      const id1 = await ctx.taskQueue.enqueue(VALID_INPUT);
-      await ctx.taskQueue.enqueue({
-        ...VALID_INPUT,
-        kind: 'queue',
-        cron: null,
-        name: 'queue-1',
-      });
-      const all = (await ctx.router.handle('shanhai.task.list', {
-        params: {},
-      } as never)) as { ok: boolean; result: { tasks: Array<{ id: string }> } };
-      expect(all.ok).toBe(true);
-      expect(all.result.tasks.length).toBe(2);
-      const cronOnly = (await ctx.router.handle('shanhai.task.list', {
-        params: { kind: 'cron' },
-      } as never)) as { ok: boolean; result: { tasks: Array<{ id: string }> } };
-      expect(cronOnly.result.tasks.length).toBe(1);
-      expect(cronOnly.result.tasks[0]?.id).toBe(id1);
-    } finally {
-      ctx.cleanup();
-    }
-  });
-
-  it('shanhai.task.pause / resume 切换 enabled', async () => {
-    const ctx = makeTaskRouter();
-    try {
-      const id = await ctx.taskQueue.enqueue(VALID_INPUT);
-      // pause → enabled=false
-      const p = (await ctx.router.handle('shanhai.task.pause', {
-        params: { taskId: id },
-      } as never)) as { ok: boolean; result?: { paused: true } };
-      expect(p.result?.paused).toBe(true);
-      // resume → nextRunAt 重算
-      const r = (await ctx.router.handle('shanhai.task.resume', {
-        params: { taskId: id },
-      } as never)) as {
-        ok: boolean;
-        result?: { resumed: true; nextRunAt: string | null };
-      };
-      expect(r.result?.resumed).toBe(true);
-      expect(r.result?.nextRunAt).not.toBeNull();
-    } finally {
-      ctx.cleanup();
-    }
-  });
-
-  it('shanhai.task.cancel 物理删除', async () => {
-    const ctx = makeTaskRouter();
-    try {
-      const id = await ctx.taskQueue.enqueue(VALID_INPUT);
-      const c = (await ctx.router.handle('shanhai.task.cancel', {
-        params: { taskId: id },
-      } as never)) as { ok: boolean; result?: { cancelled: true } };
-      expect(c.result?.cancelled).toBe(true);
-      // list 应不含已 cancel 的
-      const list = (await ctx.router.handle('shanhai.task.list', {
-        params: {},
-      } as never)) as { ok: boolean; result: { tasks: Array<{ id: string }> } };
-      expect(list.result.tasks.find((t) => t.id === id)).toBeUndefined();
-    } finally {
-      ctx.cleanup();
-    }
-  });
-
-  it('shanhai.task.trigger 调 orchestrator.start + 返 runId', async () => {
-    const ctx = makeTaskRouter();
-    try {
-      const id = await ctx.taskQueue.enqueue({
-        ...VALID_INPUT,
-        kind: 'queue',
-        cron: null,
-        name: 'trigger-me',
-      });
-      const r = (await ctx.router.handle('shanhai.task.trigger', {
-        params: { taskId: id },
-      } as never)) as { ok: boolean; result?: { runId: string } };
-      expect(r.ok).toBe(true);
-      expect(typeof r.result?.runId).toBe('string');
-      // history 应含 1 条
-      const h = (await ctx.router.handle('shanhai.task.history', {
-        params: { taskId: id, limit: 5 },
-      } as never)) as { ok: boolean; result: { runs: Array<{ taskId: string }> } };
-      expect(h.result.runs.length).toBe(1);
-      expect(h.result.runs[0]?.taskId).toBe(id);
-    } finally {
-      ctx.cleanup();
-    }
-  });
-
-  it('shanhai.task.history 缺 taskId → E_BAD_REQUEST', async () => {
-    const ctx = makeTaskRouter();
-    try {
-      const r = (await ctx.router.handle('shanhai.task.history', {
-        params: {},
-      } as never)) as { ok: boolean; error?: { code: string } };
-      expect(r.ok).toBe(false);
-      expect(r.error?.code).toBe('E_BAD_REQUEST');
-    } finally {
-      ctx.cleanup();
-    }
-  });
-
-  it('task.* channel 未注入 taskQueue → E_NOT_READY', async () => {
-    // 不传 taskQueue 直接构造 router → task.* 路径返未就绪
-    const ctx = makePoolRouter();
-    try {
-      const r = (await ctx.router.handle('shanhai.task.list', {
-        params: {},
-      } as never)) as { ok: boolean; error?: { code: string } };
-      expect(r.ok).toBe(false);
-      expect(r.error?.code).toBe('E_NOT_READY');
     } finally {
       ctx.cleanup();
     }

@@ -44,7 +44,6 @@ function makeStubRouter(sink: ReturnType<typeof webContentsSink>) {
   return new IpcRouter({
     runtime: { orchestrator: {} } as never,
     pool: { acquire: () => ({}), release: () => undefined, status: () => ({}) } as never,
-    taskQueue: {} as never,
     guard: {} as never,
     history: {} as never,
     usage: {} as never,

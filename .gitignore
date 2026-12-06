@@ -100,3 +100,8 @@ __pycache__/
 # 桌面端 dev 模式的 userData（Electron userData 被重定向到这里，见 main.ts bootstrapElectronEntry）
 #   含 shanhai.db / models.json（含 apiKey）/ Chromium Cache —— 全部是本机私有数据
 /.shanhai-dev/
+
+# 本地 skill 实验目录（含构建产物，不入版本控制）
+/.dsh/
+# 打包产物（npm pack 生成的 tgz）
+/*.tgz

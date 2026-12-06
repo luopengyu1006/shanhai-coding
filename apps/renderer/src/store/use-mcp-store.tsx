@@ -1,6 +1,7 @@
 /**
  * §C+.3 — MCP store React 适配
- *  与 task-store 的 useTaskStore 同型（useXxxStore / useXxxState / useXxxDispatch / useXxxStoreHandle）
+ *  useXxxStore / useXxxState / useXxxDispatch / useXxxStoreHandle 范式
+ *  （原 task-store 的 useTaskStore 参照系已随 §10.6 v1 下线移除）
  */
 import {
   createContext,

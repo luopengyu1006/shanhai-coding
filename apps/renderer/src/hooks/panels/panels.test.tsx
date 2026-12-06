@@ -4,8 +4,10 @@
  *  三个场景：
  *    1. store 为 null → 走 props-only 投影（main.test.tsx 直渲染用例）
  *    2. store 提供（直接 createXxxStore + dispatch）→ 走 store 投影
- *    3. §P1-C 升级：用 createHarness() 走完整 7 域 e2e 链路（bridge.emitEvent → 7 store）
+ *    3. §P1-C 升级：用 createHarness() 走完整多域 e2e 链路（bridge.emitEvent → 各域 store）
  *       覆盖整链路 → hook 输出
+ *    （schedule 域无 store —— useSchedulePanelProps 是纯 props 投影，§10.6 v2；原
+ *      v1 useTaskPanelProps 已随 §10.6 v1 下线移除，其 store 链路测试一并删除）
  *
  *  范式（Option C）：useSyncExternalStore + selectXxx(props, state)
  *    —— 数据只来自域 store，动作只来自当前 AppProps；不再有 AppProvider / useAppContext。
@@ -20,7 +22,6 @@ import { createDashboardV2Store } from '../../store/dashboard-v2-store.ts';
 import { createMcpStore } from '../../store/mcp-store.ts';
 import { createPermissionStore } from '../../store/permission-store.ts';
 import { createSkillsStore } from '../../store/skills-store.ts';
-import { createTaskStore } from '../../store/task-store.ts';
 import { createTraceStore } from '../../store/trace-store.ts';
 import {
   type DashboardV2Store,
@@ -29,14 +30,13 @@ import {
 import { type McpStore, McpStoreContext } from '../../store/use-mcp-store.tsx';
 import { type PermissionStore, PermissionStoreContext } from '../../store/use-permission-store.tsx';
 import { type SkillsStore, SkillsStoreContext } from '../../store/use-skills-store.tsx';
-import { type TaskStore, TaskStoreContext } from '../../store/use-task-store.tsx';
 import { type TraceStore, TraceStoreContext } from '../../store/use-trace-store.tsx';
-import { createHarness, type Harness } from '../../test-utils/electron-harness.tsx';
+import { createHarness } from '../../test-utils/electron-harness.tsx';
 import { useDashboardPanelProps } from './use-dashboard-panel-props.ts';
 import { useMcpSettingsPanelProps } from './use-mcp-settings-panel-props.ts';
 import { usePermissionRulesPanelProps } from './use-permission-rules-panel-props.ts';
+import { useSchedulePanelProps } from './use-schedule-panel-props.ts';
 import { useSkillsCatalogPanelProps } from './use-skills-catalog-panel-props.ts';
-import { useTaskPanelProps } from './use-task-panel-props.ts';
 import { useTracePanelProps } from './use-trace-panel-props.ts';
 
 /** 构造一个最小可用的 AppProps；只覆盖被测 hook 实际读取的字段 */
@@ -78,79 +78,39 @@ function captureHook<T>(hook: () => T): { current: T | null } {
   return ref;
 }
 
-describe('hooks/panels/useTaskPanelProps — ADR-0082 范式', () => {
-  it('store=null → 走 props-only 投影（兼容 main.test.tsx 直渲染）', () => {
-    const p = { ...baseProps(), tasks: [], taskError: null } as AppProps;
-    const r = captureHook(() => useTaskPanelProps(p));
-    expect(r.current).not.toBeNull();
+describe('hooks/panels/useSchedulePanelProps — §10.6 v2 纯 props 投影', () => {
+  it('onCreateSchedule 未传 → visible=false + 空态数据', () => {
+    const p = { ...baseProps() } as AppProps;
+    const r = captureHook(() => useSchedulePanelProps(p));
     expect(r.current?.visible).toBe(false);
     expect(r.current?.tasks).toEqual([]);
     expect(r.current?.busy).toBe(false);
     expect(r.current?.error).toBeNull();
-    expect(typeof r.current?.onSelectTask).toBe('function');
     expect(typeof r.current?.onCreate).toBe('function');
   });
 
-  it('store 提供（直接构造）→ 走 store 投影', () => {
-    const store: TaskStore = createTaskStore();
-    store.dispatch({ type: 'setWizard', visible: true });
-    const p = { ...baseProps() } as AppProps;
-    function WithStore(): ReactNode {
-      const r = useTaskPanelProps(p);
-      return <div data-visible={String(r.visible)} data-wizard={String(r.wizardVisible)} />;
-    }
-    const html = renderToStaticMarkup(
-      <TaskStoreContext.Provider value={store}>
-        <WithStore />
-      </TaskStoreContext.Provider>,
-    );
-    expect(html).toContain('data-visible="true"');
-    expect(html).toContain('data-wizard="true"');
-  });
-
-  it('§P1-C：bridge → store → hook 整链路', () => {
-    const h: Harness = createHarness();
-    h.dispatch({
-      kind: 'task.list',
-      at: new Date().toISOString(),
-      sessionId: h.sessionId,
-      tasks: [
+  it('onCreateSchedule 已传 → visible=true + scheduleTasks 投影', () => {
+    const p = {
+      ...baseProps(),
+      onCreateSchedule: vi.fn(),
+      scheduleTasks: [
         {
           id: 't1',
-          name: 'nightly',
-          kind: 'cron',
-          cron: '0 2 * * *',
-          timezone: 'Asia/Shanghai',
-          enabled: true,
+          title: 'nightly',
+          status: 'active',
+          ruleText: '每天 09:00（Asia/Shanghai）',
+          scheduledAt: '2026-10-14T01:00:00.000Z',
           lastRunAt: null,
-          nextRunAt: '2026-10-14T02:00:00.000Z',
-          createdAt: '2026-10-01T00:00:00.000Z',
+          workspaceRoot: '/tmp/ws',
+          prompt: 'run lint',
         },
       ],
-    } as never);
-    // 验证 store 收到了 dispatch（sanity）
-    expect(h.stores.taskStore.getState().tasks.length).toBe(1);
-    // 然后让 hook 真正看到 store
-    const p = baseProps();
-    function W(): ReactNode {
-      const r = useTaskPanelProps(p);
-      return (
-        <div
-          data-visible={String(r.visible)}
-          data-count={String(r.tasks.length)}
-          data-name={r.tasks[0]?.name ?? ''}
-        />
-      );
-    }
-    const html = renderToStaticMarkup(
-      <TaskStoreContext.Provider value={h.stores.taskStore}>
-        <W />
-      </TaskStoreContext.Provider>,
-    );
-    expect(html).toContain('data-visible="true"');
-    expect(html).toContain('data-count="1"');
-    expect(html).toContain('data-name="nightly"');
-    h.teardown();
+    } as AppProps;
+    const r = captureHook(() => useSchedulePanelProps(p));
+    expect(r.current?.visible).toBe(true);
+    expect(r.current?.tasks.length).toBe(1);
+    expect(r.current?.tasks[0]?.title).toBe('nightly');
+    expect(typeof r.current?.onCreate).toBe('function');
   });
 });
 

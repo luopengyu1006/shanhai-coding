@@ -24,7 +24,6 @@ import type {
   EmbeddingConsentCheckResult,
   EmbeddingConsentGrantResult,
   EmbeddingConsentRevokeResult,
-  EnqueueInput,
   IpcEventEnvelope,
   IpcRequestEnvelope,
   IpcResponseEnvelope,
@@ -53,7 +52,18 @@ import type {
   PermissionRule,
   PoolStatusResult,
   RunId,
-  ScheduledTask,
+  ScheduleCreateParams,
+  ScheduleHistoryParams,
+  ScheduleIdParams,
+  ScheduleListParams,
+  SchedulePayload,
+  ScheduleRecord,
+  ScheduleRecordView,
+  ScheduleRule,
+  ScheduleRun,
+  ScheduleServiceHandle,
+  ScheduleStatus,
+  ScheduleUpdateParams,
   SendMode,
   SessionAggregateResult,
   SessionCacheHitRequestsResult,
@@ -66,7 +76,6 @@ import type {
   SkillsReloadResult,
   SpanView,
   TaskId,
-  TaskRun,
   TerminalControlParams,
   TerminalControlResult,
   ToolCallId,
@@ -86,7 +95,7 @@ import {
 import { deriveProjectKeyId } from '@shanhai/contracts/utils/project-key';
 import type { Guard } from '@shanhai/guard';
 import { canonicalizeWorkspaceRoot, WorkspaceBinder, WorkspaceBindingError } from '@shanhai/guard';
-import type { GlobalCostCap, RuntimePool, SessionHistoryService, TaskQueue } from '@shanhai/kernel';
+import type { GlobalCostCap, RuntimePool, SessionHistoryService } from '@shanhai/kernel';
 import {
   buildAttachmentPrompt,
   type IngestedAttachment,
@@ -131,9 +140,9 @@ export interface RouterOptions {
   // §19 M5-08 / ADR-0042 Step 1：可选 pool。注入后多 session 并行入口可用
   //   （不注入时 router 仍按旧 runtime 行为；向后兼容）。
   pool?: RuntimePool;
-  // §19 M5-11 / ADR-0043：可选 taskQueue。注入后 task.* 7 条 channel 路由可用
-  //   （不注入时 task.* 返 E_NOT_READY，向后兼容）。
-  taskQueue?: TaskQueue;
+  // §10.6 v2：可选定定时任务服务。注入后 schedule.* 8 条 channel 可用
+  //   （不注入时返回 E_NOT_READY，向前兼容）。
+  scheduleService?: ScheduleServiceHandle;
   // §19 M5-16 / ADR-0045：可选 guard。注入后 permission.rules.* 3 条 channel 路由可用
   //   （不注入时 permission.rules.* 返 E_NOT_READY，向后兼容）。
   guard?: Guard;
@@ -283,8 +292,8 @@ export class IpcRouter {
   // §19 M5-08：可选 pool（多 session 并行）。注入后 router 路由分发可用
   private readonly pool: RuntimePool | undefined;
 
-  // §19 M5-11：可选 taskQueue（任务面板 IPC）。注入后 task.* 7 条 channel 路由可用
-  private readonly taskQueue: TaskQueue | undefined;
+  // §10.6 v2：可选定定时任务服务（schedule.* 8 条 channel）
+  private readonly scheduleService: ScheduleServiceHandle | undefined;
 
   // §19 M5-16：可选 guard（权限规则管理 UI）。注入后 permission.rules.* 3 条 channel 路由可用
   private readonly guard: Guard | undefined;
@@ -353,7 +362,7 @@ export class IpcRouter {
       opts.pendingInputRepo ? { store: opts.pendingInputRepo } : {},
     );
     this.pool = opts.pool;
-    this.taskQueue = opts.taskQueue;
+    this.scheduleService = opts.scheduleService;
     this.guard = opts.guard;
     this.history = opts.history;
     // §branch
@@ -460,18 +469,19 @@ export class IpcRouter {
    */
   async handle(channel: string, envelope: unknown): Promise<unknown> {
     // §19 M5-08：session.* / pool.* / subscribe / unsubscribe → 需 pool
-    // §19 M5-11：task.* → 需 taskQueue（不需 pool）
     // §19 M5-16：permission.rules.* → 需 guard（不需 pool）
     // §19 M5-09 / ADR-0046：session.history.list/search + session.tags.set + session.archive +
     //   session.export → 需 history（不需 pool；读 / 写 session_meta 不影响并发）
     const needPool =
-      channel !== 'shanhai.task.list' &&
-      channel !== 'shanhai.task.create' &&
-      channel !== 'shanhai.task.cancel' &&
-      channel !== 'shanhai.task.pause' &&
-      channel !== 'shanhai.task.resume' &&
-      channel !== 'shanhai.task.trigger' &&
-      channel !== 'shanhai.task.history' &&
+      // §10.6 v2：定时任务 channel 只访问 schedule 服务（不需 pool）
+      channel !== 'shanhai.schedule.list' &&
+      channel !== 'shanhai.schedule.create' &&
+      channel !== 'shanhai.schedule.update' &&
+      channel !== 'shanhai.schedule.delete' &&
+      channel !== 'shanhai.schedule.pause' &&
+      channel !== 'shanhai.schedule.resume' &&
+      channel !== 'shanhai.schedule.trigger' &&
+      channel !== 'shanhai.schedule.history' &&
       channel !== 'shanhai.permission.rules.list' &&
       channel !== 'shanhai.permission.rules.add' &&
       channel !== 'shanhai.permission.rules.remove' &&
@@ -607,21 +617,23 @@ export class IpcRouter {
       // P2-9：todo.updated 只在写入时下发；恢复会话时按需拉一次快照
       case 'shanhai.session.todos':
         return this.handleSessionTodos(sessionId);
-      // §19 M5-11 / ADR-0043：任务面板 7 channel
-      case 'shanhai.task.list':
-        return this.handleTaskList(envObj);
-      case 'shanhai.task.create':
-        return this.handleTaskCreate(envObj);
-      case 'shanhai.task.cancel':
-        return this.handleTaskCancel((params as { taskId?: string }).taskId as TaskId | undefined);
-      case 'shanhai.task.pause':
-        return this.handleTaskPause((params as { taskId?: string }).taskId as TaskId | undefined);
-      case 'shanhai.task.resume':
-        return this.handleTaskResume((params as { taskId?: string }).taskId as TaskId | undefined);
-      case 'shanhai.task.trigger':
-        return this.handleTaskTrigger((params as { taskId?: string }).taskId as TaskId | undefined);
-      case 'shanhai.task.history':
-        return this.handleTaskHistory(envObj);
+      // §10.6 v2：多规则定时任务 8 channel
+      case 'shanhai.schedule.list':
+        return this.handleScheduleList(envObj);
+      case 'shanhai.schedule.create':
+        return this.handleScheduleCreate(envObj);
+      case 'shanhai.schedule.update':
+        return this.handleScheduleUpdate(envObj);
+      case 'shanhai.schedule.delete':
+        return this.handleScheduleDelete((params as Partial<ScheduleIdParams>).id);
+      case 'shanhai.schedule.pause':
+        return this.handleSchedulePause((params as Partial<ScheduleIdParams>).id);
+      case 'shanhai.schedule.resume':
+        return this.handleScheduleResume((params as Partial<ScheduleIdParams>).id);
+      case 'shanhai.schedule.trigger':
+        return this.handleScheduleTrigger((params as Partial<ScheduleIdParams>).id);
+      case 'shanhai.schedule.history':
+        return this.handleScheduleHistory(envObj);
       // §19 M5-16 / ADR-0045：权限规则管理 3 channel
       case 'shanhai.permission.rules.list':
         return this.handlePermissionRulesList(envObj);
@@ -2256,145 +2268,155 @@ export class IpcRouter {
     return { ok: true, result: { items, progress: tallyTodoProgress(items) } };
   }
 
-  // ───── §19 M5-11 / ADR-0043：任务面板 7 channel 私有方法 ─────
+  // ───── §10.6 v2：多规则定时任务 8 channel 私有方法 ─────
 
-  private async handleTaskList(envObj: { params?: unknown }): Promise<unknown> {
-    if (!this.taskQueue) {
-      return { ok: false, error: makeError('E_NOT_READY', 'taskQueue not bound', false) };
-    }
-    const p = (envObj.params && typeof envObj.params === 'object' ? envObj.params : {}) as {
-      kind?: 'cron' | 'queue';
-      enabled?: boolean;
-      limit?: number;
-    };
-    const filter = {
-      ...(p.kind !== undefined ? { kind: p.kind } : {}),
-      ...(p.enabled !== undefined ? { enabled: p.enabled } : {}),
-      ...(p.limit !== undefined ? { limit: p.limit } : {}),
-    };
-    const tasks = await this.taskQueue.list(Object.keys(filter).length === 0 ? undefined : filter);
-    return { ok: true, result: { tasks: tasks satisfies ScheduledTask[] } };
+  private scheduleNotReady(): unknown {
+    return { ok: false, error: makeError('E_NOT_READY', 'scheduleService not bound', false) };
   }
 
-  private async handleTaskCreate(envObj: { params?: unknown }): Promise<unknown> {
-    if (!this.taskQueue) {
-      return { ok: false, error: makeError('E_NOT_READY', 'taskQueue not bound', false) };
-    }
+  /** ScheduleRecord → IPC 视图（附规则可读描述，UI 不用再解析 rule）。 */
+  private toScheduleView(record: ScheduleRecord): ScheduleRecordView {
+    return {
+      id: record.id,
+      title: record.title,
+      status: record.status,
+      rule: record.rule,
+      ruleText: this.scheduleService?.describe(record.id) ?? '',
+      scheduledAt: record.scheduledAt,
+      sessionId: record.sessionId,
+      lastRunAt: record.lastRunAt,
+      createdAt: record.createdAt,
+      updatedAt: record.updatedAt,
+      workspaceRoot: record.payload.workspaceRoot,
+      prompt: record.payload.prompt,
+    };
+  }
+
+  /** 服务错误 → IPC 错误（not_found 单独区分，其余归 E_BAD_REQUEST 并保留原文）。 */
+  private scheduleError(code: string, message: string): unknown {
+    const ipcCode = code === 'schedule_not_found' ? 'E_TASK_NOT_FOUND' : 'E_BAD_REQUEST';
+    return { ok: false, error: makeError(ipcCode, `[${code}] ${message}`, false) };
+  }
+
+  private handleScheduleList(envObj: { params?: unknown }): unknown {
+    if (!this.scheduleService) return this.scheduleNotReady();
     const p = (
       envObj.params && typeof envObj.params === 'object' ? envObj.params : {}
-    ) as Partial<EnqueueInput>;
-    if (!p.name || !p.kind || !p.payload) {
-      return {
-        ok: false,
-        error: makeError('E_BAD_REQUEST', 'task.create: name/kind/payload required', false),
-      };
-    }
-    try {
-      const taskId = await this.taskQueue.enqueue(p as EnqueueInput);
-      // 同步算 nextRunAt（enqueue 内部已落库 + scheduler pollOnce 时已读）
-      //   此处再查一次以返给 caller（renderer 立即显示）
-      // §0.10 守门：EnqueueInput 内含 cron / timezone；§kernel task-queue.ts:enqueueSync 已校验
-      const task = this.taskQueue.listAll().find((t) => t.id === taskId);
-      return {
-        ok: true,
-        result: {
-          taskId,
-          nextRunAt: task?.nextRunAt ?? null,
-        },
-      };
-    } catch (e) {
-      return {
-        ok: false,
-        error: makeError(
-          'E_TASK_INVALID_CRON',
-          `task.create failed: ${(e as Error)?.message ?? String(e)}`,
-          false,
-        ),
-      };
-    }
+    ) as Partial<ScheduleListParams>;
+    const filter: { status?: ScheduleStatus; sessionId?: SessionId; limit?: number } = {};
+    if (p.status !== undefined) filter.status = p.status;
+    if (p.sessionId !== undefined) filter.sessionId = p.sessionId as SessionId;
+    if (p.limit !== undefined) filter.limit = p.limit;
+    const tasks = this.scheduleService.list(Object.keys(filter).length === 0 ? undefined : filter);
+    return { ok: true, result: { tasks: tasks.map((t) => this.toScheduleView(t)) } };
   }
 
-  private async handleTaskCancel(taskId: TaskId | undefined): Promise<unknown> {
-    if (!this.taskQueue) {
-      return { ok: false, error: makeError('E_NOT_READY', 'taskQueue not bound', false) };
-    }
-    if (!taskId) {
+  private handleScheduleCreate(envObj: { params?: unknown }): unknown {
+    if (!this.scheduleService) return this.scheduleNotReady();
+    const p = (
+      envObj.params && typeof envObj.params === 'object' ? envObj.params : {}
+    ) as Partial<ScheduleCreateParams>;
+    if (!p.title || !p.rule || !p.payload) {
       return {
         ok: false,
-        error: makeError('E_BAD_REQUEST', 'task.cancel: taskId required', false),
+        error: makeError('E_BAD_REQUEST', 'schedule.create: title/rule/payload required', false),
       };
     }
-    await this.taskQueue.cancel(taskId);
-    return { ok: true, result: { cancelled: true } };
+    const created = this.scheduleService.create({
+      title: p.title,
+      rule: p.rule as ScheduleRule,
+      payload: p.payload as SchedulePayload,
+      sessionId: (p.sessionId ?? null) as SessionId | null,
+      ...(p.enabled !== undefined ? { enabled: p.enabled } : {}),
+    });
+    if (!created.ok) return this.scheduleError(created.code, created.message);
+    return { ok: true, result: { task: this.toScheduleView(created.value) } };
   }
 
-  private async handleTaskPause(taskId: TaskId | undefined): Promise<unknown> {
-    if (!this.taskQueue) {
-      return { ok: false, error: makeError('E_NOT_READY', 'taskQueue not bound', false) };
+  private handleScheduleUpdate(envObj: { params?: unknown }): unknown {
+    if (!this.scheduleService) return this.scheduleNotReady();
+    const p = (
+      envObj.params && typeof envObj.params === 'object' ? envObj.params : {}
+    ) as Partial<ScheduleUpdateParams>;
+    if (!p.id) {
+      return {
+        ok: false,
+        error: makeError('E_BAD_REQUEST', 'schedule.update: id required', false),
+      };
     }
-    if (!taskId) {
-      return { ok: false, error: makeError('E_BAD_REQUEST', 'task.pause: taskId required', false) };
-    }
-    await this.taskQueue.pause(taskId);
-    return { ok: true, result: { paused: true } };
+    const updated = this.scheduleService.update({
+      id: p.id as TaskId,
+      ...(p.title !== undefined ? { title: p.title } : {}),
+      ...(p.rule !== undefined ? { rule: p.rule } : {}),
+      ...(p.payload !== undefined ? { payload: p.payload } : {}),
+      ...(p.expected !== undefined ? { expected: p.expected } : {}),
+    });
+    if (!updated.ok) return this.scheduleError(updated.code, updated.message);
+    return { ok: true, result: { task: this.toScheduleView(updated.value) } };
   }
 
-  private async handleTaskResume(taskId: TaskId | undefined): Promise<unknown> {
-    if (!this.taskQueue) {
-      return { ok: false, error: makeError('E_NOT_READY', 'taskQueue not bound', false) };
-    }
-    if (!taskId) {
+  private handleScheduleDelete(id: string | undefined): unknown {
+    if (!this.scheduleService) return this.scheduleNotReady();
+    if (!id) {
       return {
         ok: false,
-        error: makeError('E_BAD_REQUEST', 'task.resume: taskId required', false),
+        error: makeError('E_BAD_REQUEST', 'schedule.delete: id required', false),
       };
     }
-    await this.taskQueue.resume(taskId);
-    const task = this.taskQueue.listAll().find((t) => t.id === taskId);
-    return { ok: true, result: { resumed: true, nextRunAt: task?.nextRunAt ?? null } };
+    const r = this.scheduleService.delete(id as TaskId);
+    if (!r.ok) return this.scheduleError(r.code, r.message);
+    return { ok: true, result: { deleted: true } };
   }
 
-  private async handleTaskTrigger(taskId: TaskId | undefined): Promise<unknown> {
-    if (!this.taskQueue) {
-      return { ok: false, error: makeError('E_NOT_READY', 'taskQueue not bound', false) };
+  private handleSchedulePause(id: string | undefined): unknown {
+    if (!this.scheduleService) return this.scheduleNotReady();
+    if (!id) {
+      return { ok: false, error: makeError('E_BAD_REQUEST', 'schedule.pause: id required', false) };
     }
-    if (!taskId) {
-      return {
-        ok: false,
-        error: makeError('E_BAD_REQUEST', 'task.trigger: taskId required', false),
-      };
-    }
-    try {
-      const runId = await this.taskQueue.triggerNow(taskId);
-      return { ok: true, result: { runId } };
-    } catch (e) {
-      return {
-        ok: false,
-        error: makeError(
-          'E_TASK_NOT_FOUND',
-          `task.trigger failed: ${(e as Error)?.message ?? String(e)}`,
-          false,
-        ),
-      };
-    }
+    const r = this.scheduleService.pause(id as TaskId);
+    if (!r.ok) return this.scheduleError(r.code, r.message);
+    return { ok: true, result: { task: this.toScheduleView(r.value) } };
   }
 
-  private async handleTaskHistory(envObj: { params?: unknown }): Promise<unknown> {
-    if (!this.taskQueue) {
-      return { ok: false, error: makeError('E_NOT_READY', 'taskQueue not bound', false) };
-    }
-    const p = (envObj.params && typeof envObj.params === 'object' ? envObj.params : {}) as {
-      taskId?: TaskId;
-      limit?: number;
-    };
-    if (!p.taskId) {
+  private handleScheduleResume(id: string | undefined): unknown {
+    if (!this.scheduleService) return this.scheduleNotReady();
+    if (!id) {
       return {
         ok: false,
-        error: makeError('E_BAD_REQUEST', 'task.history: taskId required', false),
+        error: makeError('E_BAD_REQUEST', 'schedule.resume: id required', false),
       };
     }
-    const runs = await this.taskQueue.history(p.taskId, p.limit ?? 20);
-    return { ok: true, result: { runs: runs satisfies TaskRun[] } };
+    const r = this.scheduleService.resume(id as TaskId);
+    if (!r.ok) return this.scheduleError(r.code, r.message);
+    return { ok: true, result: { task: this.toScheduleView(r.value) } };
+  }
+
+  private handleScheduleTrigger(id: string | undefined): unknown {
+    if (!this.scheduleService) return this.scheduleNotReady();
+    if (!id) {
+      return {
+        ok: false,
+        error: makeError('E_BAD_REQUEST', 'schedule.trigger: id required', false),
+      };
+    }
+    const r = this.scheduleService.triggerNow(id as TaskId);
+    if (!r.ok) return this.scheduleError(r.code, r.message);
+    return { ok: true, result: { runId: r.value.runId } };
+  }
+
+  private handleScheduleHistory(envObj: { params?: unknown }): unknown {
+    if (!this.scheduleService) return this.scheduleNotReady();
+    const p = (
+      envObj.params && typeof envObj.params === 'object' ? envObj.params : {}
+    ) as Partial<ScheduleHistoryParams>;
+    if (!p.id) {
+      return {
+        ok: false,
+        error: makeError('E_BAD_REQUEST', 'schedule.history: id required', false),
+      };
+    }
+    const runs: ScheduleRun[] = this.scheduleService.history(p.id as TaskId, p.limit ?? 20);
+    return { ok: true, result: { runs } };
   }
 
   // ───── §19 M5-16 / ADR-0045：权限规则管理 3 channel 私有方法 ─────

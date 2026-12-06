@@ -37,8 +37,12 @@ import type {
   PermissionScope,
 } from './app/permission-rules.tsx';
 import { ProjectSwitcher, type WorkspaceProjectItem } from './app/project-switcher.tsx';
+import type {
+  ScheduleCreateDraft,
+  ScheduleRunView,
+  ScheduleTaskView,
+} from './app/schedule-panel.tsx';
 import type { SkillCatalogView, SkillsOriginFilter } from './app/skills-catalog.tsx';
-import type { ScheduledTaskView, TaskKind, TaskRunView } from './app/task-panel.tsx';
 import { type SpanDetailView, type SpanView, TracePanel } from './app/trace.tsx';
 import { RemoteBridgePill } from './components/banners/RemoteBridgePill.tsx';
 // Wave 3c / ADR-0092：右栏浏览器预览投屏面板
@@ -54,8 +58,8 @@ import {
 import { MessageNavigator } from './components/chat/MessageNavigator.tsx';
 import { QuickLaunch } from './components/chat/QuickLaunch.tsx';
 import { MissionDrawer } from './components/overlays/MissionDrawer.tsx';
+import { ScheduleDrawer } from './components/overlays/ScheduleDrawer.tsx';
 import { SettingsDialog, type SettingsTab } from './components/overlays/SettingsDialog.tsx';
-import { TaskDrawer } from './components/overlays/TaskDrawer.tsx';
 import { SessionList } from './components/session/SessionList.tsx';
 // ADR-0094：右栏终端镜像面板（xterm.js + 接管/交还）
 import { TerminalMirrorPanel } from './components/terminal/TerminalMirrorPanel.tsx';
@@ -64,8 +68,8 @@ import { RollbackDialog } from './components/trace/RollbackDialog.tsx';
 import { useDashboardPanelProps } from './hooks/panels/use-dashboard-panel-props.ts';
 import { useMcpSettingsPanelProps } from './hooks/panels/use-mcp-settings-panel-props.ts';
 import { usePermissionRulesPanelProps } from './hooks/panels/use-permission-rules-panel-props.ts';
+import { useSchedulePanelProps } from './hooks/panels/use-schedule-panel-props.ts';
 import { useSkillsCatalogPanelProps } from './hooks/panels/use-skills-catalog-panel-props.ts';
-import { useTaskPanelProps } from './hooks/panels/use-task-panel-props.ts';
 import { useTracePanelProps } from './hooks/panels/use-trace-panel-props.ts';
 import { useStickToBottom } from './hooks/use-stick-to-bottom.ts';
 import type { ShanhaiApi } from './ipc/bridge.ts';
@@ -454,38 +458,24 @@ export interface AppProps {
   onDeleteSession?: ((id: string) => void) | undefined;
   /** §P2-D — 清空所有（不传则不显示「清空」按钮） */
   onClearAllSessions?: (() => void) | undefined;
-  // §19 M5-11 / ADR-0043：任务面板数据 + 回调（caller 负责 invoke IPC；App 仅纯展示）
-  //   全部 optional —— 单 session / 不接 task store 的 caller 不传也能渲染
-  tasks?: ScheduledTaskView[];
-  selectedTaskId?: string | null;
-  taskHistory?: TaskRunView[];
-  taskBusy?: boolean;
-  taskError?: string | null;
-  taskWizardVisible?: boolean;
-  onSelectTask?(id: string): void;
-  onOpenTaskWizard?(): void;
-  onCloseTaskWizard?(): void;
-  onCreateTask?(input: {
-    name: string;
-    kind: TaskKind;
-    cron: string | null;
-    timezone: string;
-    payload: {
-      workspaceRoot: string;
-      profileId: string;
-      prompt: string;
-      yolo: boolean;
-      budget: {
-        maxTokensPerRun: number | null;
-        maxCostUsdPerRun: number | null;
-        maxToolCallsPerRun: number | null;
-      };
-    };
-  }): void;
-  onPauseTask?(id: string): void;
-  onResumeTask?(id: string): void;
-  onCancelTask?(id: string): void;
-  onTriggerTask?(id: string): void;
+  // （原 v1 任务面板字段已随 §10.6 v1 下线移除；定时任务统一走下方 schedule 域）
+  // §10.6 v2：定时任务面板数据 + 回调（caller 负责 invoke IPC；App 仅纯展示）
+  //   全部 optional —— 不传 scheduleTasks 的 caller 不渲染该面板（向后兼容）
+  scheduleTasks?: ScheduleTaskView[];
+  scheduleHistory?: ScheduleRunView[];
+  scheduleSelectedId?: string | null;
+  scheduleBusy?: boolean;
+  scheduleError?: string | null;
+  scheduleFormVisible?: boolean;
+  scheduleWorkspaceRoot?: string;
+  onSelectSchedule?(id: string): void;
+  onOpenScheduleForm?(): void;
+  onCloseScheduleForm?(): void;
+  onCreateSchedule?(draft: ScheduleCreateDraft): void;
+  onTriggerSchedule?(id: string): void;
+  onPauseSchedule?(id: string): void;
+  onResumeSchedule?(id: string): void;
+  onDeleteSchedule?(id: string): void;
   // §19 M5-16 / ADR-0045：权限规则管理面板数据 + 回调（caller 负责 invoke IPC）
   //   全部 optional —— 不接 guard store 的 caller 不传也能渲染（向后兼容）
   permissionRules?: readonly PermissionRuleView[];
@@ -706,13 +696,8 @@ function selectVisibleMessages(props: AppProps) {
   return props.messages;
 }
 
-// §P1 / ADR-0082：5 个 panel hook 全部抽到 hooks/panels/，main.tsx 只导入。
-//   5 个文件：
-//     - useTaskPanelProps
-//     - usePermissionRulesPanelProps
-//     - useTracePanelProps
-//     - useSkillsCatalogPanelProps
-//     - useMcpSettingsPanelProps
+// §P1 / ADR-0082：panel hook 全部抽到 hooks/panels/，main.tsx 只导入。
+//   （任务书 Mission 无 panel hook；v1 useTaskPanelProps 已随 §10.6 v1 下线移除）
 //   范式：context nullable + store handle nullable + useSyncExternalStore + selectXxx(ctx ?? props, state)
 
 // §Dashboard-v2-relocate：原 buildDashboardV2Node 已迁到 SettingsDialog 内 UsagePane；
@@ -816,7 +801,6 @@ function ZhTopbar({
   channelStatus,
   leftVisible,
   rightVisible,
-  taskDrawerOpen,
   missionDrawerOpen,
   settingsOpen,
   workspace,
@@ -826,15 +810,15 @@ function ZhTopbar({
   onWorkspaceLockedHint,
   onToggleLeft,
   onToggleRight,
-  onOpenTaskDrawer,
   onOpenMissionDrawer,
+  onOpenScheduleDrawer,
+  scheduleDrawerOpen,
   onOpenSettings,
 }: {
   activeSessionId: string | null;
   channelStatus: ChannelStatus | null;
   leftVisible: boolean;
   rightVisible: boolean;
-  taskDrawerOpen: boolean;
   missionDrawerOpen: boolean;
   settingsOpen: boolean;
   workspace?: AppProps['workspace'];
@@ -844,8 +828,12 @@ function ZhTopbar({
   onWorkspaceLockedHint?: (() => void) | undefined;
   onToggleLeft(): void;
   onToggleRight(): void;
-  onOpenTaskDrawer(): void;
   onOpenMissionDrawer(): void;
+  // 必填（2026-12-06 修复回归后收紧）：这两个曾是可选 prop，v1 下线编辑误删调用点
+  //   传参后 tsc 沉默、按钮 onClick=undefined → 点击「定时」无反应。改为必填后
+  //   任何装配断链直接编译失败。
+  onOpenScheduleDrawer(): void;
+  scheduleDrawerOpen: boolean;
   onOpenSettings(): void;
 }): ReactNode {
   return (
@@ -945,23 +933,8 @@ function ZhTopbar({
         </button>
       </nav>
 
-      {/* v1.83+ 阶段 C：任务抽屉触发按钮 + 设置弹窗触发按钮（顶栏常驻） */}
+      {/* v1.83+ 阶段 C：任务书 / 定时任务 / 设置按钮（顶栏常驻；定时任务 §10.6 v2） */}
       <nav className="zh-topbar-tools" aria-label="工具入口">
-        <button
-          type="button"
-          className="zh-topbar-tool-btn"
-          data-tool="task"
-          data-active={taskDrawerOpen ? 'true' : 'false'}
-          aria-pressed={taskDrawerOpen}
-          onClick={onOpenTaskDrawer}
-          data-testid="zh-topbar-tool-task"
-          title="任务 · 定时 / 队列"
-        >
-          <span className="zh-tool-glyph" aria-hidden="true">
-            历
-          </span>
-          <span className="zh-tool-label">任务</span>
-        </button>
         <button
           type="button"
           className="zh-topbar-tool-btn"
@@ -976,6 +949,22 @@ function ZhTopbar({
             书
           </span>
           <span className="zh-tool-label">任务书</span>
+        </button>
+        {/* §10.6 v2：定时任务抽屉触发（多规则：一次性 / 每天 / 每周 / cron） */}
+        <button
+          type="button"
+          className="zh-topbar-tool-btn"
+          data-tool="schedule"
+          data-active={scheduleDrawerOpen === true ? 'true' : 'false'}
+          aria-pressed={scheduleDrawerOpen === true}
+          onClick={onOpenScheduleDrawer}
+          data-testid="zh-topbar-tool-schedule"
+          title="定时任务 · 每天 / 每周 / cron"
+        >
+          <span className="zh-tool-glyph" aria-hidden="true">
+            时
+          </span>
+          <span className="zh-tool-label">定时</span>
         </button>
         <button
           type="button"
@@ -1482,7 +1471,8 @@ export function App(props: AppProps): ReactNode {
   const toggleRight = () => setRightVisible((v) => !v);
   // v1.83+ 阶段 C：任务抽屉 + 设置弹窗 的开关（顶栏图标按钮触发）。
   // settingsTab 持久化在 App 层 —— 用户切回时定位到上次所在 tab。
-  const [taskDrawerOpen, setTaskDrawerOpen] = useState<boolean>(false);
+  // §10.6 v2：定时任务抽屉（多规则定时任务；原 v1「任务 cron/queue」抽屉已随 §10.6 v1 下线移除）
+  const [scheduleDrawerOpen, setScheduleDrawerOpen] = useState<boolean>(false);
   // 任务书（Mission）抽屉：规格驱动开发（plan / run / batch / approve / report）
   const [missionDrawerOpen, setMissionDrawerOpen] = useState<boolean>(false);
   // §19 M5+ / v1.92+ Models-rescue：mid-run 救援需要"最近一条 user 文本"做 replay。
@@ -1550,13 +1540,11 @@ export function App(props: AppProps): ReactNode {
   );
   const [settingsOpen, setSettingsOpen] = useState<boolean>(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('mcp');
-  const openTaskDrawer = () => setTaskDrawerOpen(true);
-  const closeTaskDrawer = () => setTaskDrawerOpen(false);
   const openSettings = () => setSettingsOpen(true);
   const closeSettings = () => setSettingsOpen(false);
 
   const visibleMessages = selectVisibleMessages(props);
-  const taskPanelProps = useTaskPanelProps(props);
+  const schedulePanelProps = useSchedulePanelProps(props);
   const permissionPanelProps = usePermissionRulesPanelProps(props);
   // §Dashboard-v2-relocate：dashboardPanelProps 不再用于右栏，传给 SettingsDialog 的 usage tab
   const dashboardPanelProps = useDashboardPanelProps(props);
@@ -1646,7 +1634,6 @@ export function App(props: AppProps): ReactNode {
       data-theme="zhulong"
       data-left-sidebar={leftVisible ? 'visible' : 'hidden'}
       data-right-sidebar={rightVisible ? 'visible' : 'hidden'}
-      data-task-drawer={taskDrawerOpen ? 'open' : 'closed'}
       data-settings={settingsOpen ? 'open' : 'closed'}
     >
       <ZhTopbar
@@ -1654,7 +1641,6 @@ export function App(props: AppProps): ReactNode {
         channelStatus={props.channelStatus ?? null}
         leftVisible={leftVisible}
         rightVisible={rightVisible}
-        taskDrawerOpen={taskDrawerOpen}
         missionDrawerOpen={missionDrawerOpen}
         settingsOpen={settingsOpen}
         {...(props.workspace ? { workspace: props.workspace } : {})}
@@ -1663,7 +1649,8 @@ export function App(props: AppProps): ReactNode {
         {...(props.onRemoveWorkspace ? { onRemoveWorkspace: props.onRemoveWorkspace } : {})}
         onToggleLeft={toggleLeft}
         onToggleRight={toggleRight}
-        onOpenTaskDrawer={openTaskDrawer}
+        onOpenScheduleDrawer={() => setScheduleDrawerOpen(true)}
+        scheduleDrawerOpen={scheduleDrawerOpen}
         onOpenMissionDrawer={() => setMissionDrawerOpen(true)}
         onOpenSettings={openSettings}
       />
@@ -1732,8 +1719,12 @@ export function App(props: AppProps): ReactNode {
         ) : null}
       </div>
 
-      {/* v1.83+ 阶段 C：任务抽屉 + 设置弹窗（始终 mount，data-open 控显隐） */}
-      <TaskDrawer open={taskDrawerOpen} taskPanelProps={taskPanelProps} onClose={closeTaskDrawer} />
+      {/* §10.6 v2：定时任务抽屉（始终 mount，data-open 控显隐；v1 任务抽屉已移除） */}
+      <ScheduleDrawer
+        open={scheduleDrawerOpen}
+        schedulePanelProps={schedulePanelProps}
+        onClose={() => setScheduleDrawerOpen(false)}
+      />
       <MissionDrawer
         open={missionDrawerOpen}
         workspaceRoot={props.workspace?.activeRoot ?? null}

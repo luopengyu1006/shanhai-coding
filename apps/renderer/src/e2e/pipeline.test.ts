@@ -1,15 +1,16 @@
 /**
  * §E2E — Full IPC pipeline end-to-end（重写于 §P1-C）
  *
- *  与 ADR-0080 / 0082 配套：7 个域 store + bridge 自动桥接的 e2e 验证。
- *  （history 域已并入 sessionStore，详见 ADR-0046。）
+ *  与 ADR-0080 / 0082 配套：域 store + bridge 自动桥接的 e2e 验证。
+ *  （history 域已并入 sessionStore，详见 ADR-0046；
+ *    原 task 域已随 §10.6 v1 下线移除，定时任务无 store。）
  *  fixture 由 test-utils/electron-harness 提供（替代旧版手写的 makeFakeWebContents /
  *  wireBridgeToStores / dispatchRendererEvent / makeBaseProps）。
  *
  *  验证：
- *    1. 桥接链路：bridge.emitEvent → 7 store dispatch → state 变化
- *    2. 投影链路：7 store state → selectXxx 投影 → 7 selector 全部非空
- *    3. store=null fallback：7 selector 走 props 投影
+ *    1. 桥接链路：bridge.emitEvent → store dispatch → state 变化
+ *    2. 投影链路：store state → selectXxx 投影 → selector 全部非空
+ *    3. store=null fallback：selector 走 props 投影
  *    4. multi-subscriber：bridge.onEvent 多订阅独立 + unsub 后不再收
  *    5. sink 装饰链（passthrough / buffering / throttling）：与 main 端同型
  *
@@ -23,11 +24,9 @@ import type {
   PermissionRule,
   RendererEvent,
   RunId,
-  ScheduledTask,
   SessionId,
   SkillCatalogView,
   SpanView,
-  TaskId,
 } from '@shanhai/contracts';
 import { describe, expect, it } from 'vitest';
 import {
@@ -43,7 +42,6 @@ import {
   selectPermissions,
   selectSession,
   selectSkills,
-  selectTasks,
   selectTrace,
 } from '../hooks/selectors.ts';
 import { createStubBridge } from '../ipc/bridge.ts';
@@ -90,24 +88,7 @@ function makeEvents() {
       messageId: mid,
       text: 'hello world',
     } satisfies AgentEvent,
-    task: {
-      kind: 'task.list',
-      at: new Date().toISOString(),
-      sessionId: sid,
-      tasks: [
-        {
-          id: 't1' as TaskId,
-          name: 'nightly-backup',
-          kind: 'cron',
-          cron: '0 2 * * *',
-          timezone: 'Asia/Shanghai',
-          enabled: true,
-          lastRunAt: null,
-          nextRunAt: '2026-10-14T02:00:00.000Z',
-          createdAt: '2026-10-01T00:00:00.000Z',
-        } as ScheduledTask,
-      ],
-    } satisfies RendererEvent,
+    // （原 task 域 event 已随 §10.6 v1 下线移除；定时任务无 store、无 event 域）
     mcp: {
       kind: 'mcp.server.list',
       at: new Date().toISOString(),
@@ -278,21 +259,18 @@ describe('e2e — full IPC pipeline (main → preload → store → selector)', 
   /**
    * 关键 e2e 验证：7 个 store 全链路（用 harness 一次完成）
    */
-  it('整链路：7 域 runtime event → bridge → 7 store dispatch → 7 selector 投影全非空', () => {
+  it('整链路：6 域 runtime event → bridge → store dispatch → selector 投影全非空', () => {
     const h: Harness = createHarness();
     const events = makeEvents();
-    // 模拟 main 端：把 6 个 envelope 派发到 bridge（与 ADR-0080 范式同型）
+    // 模拟 main 端：把 envelope 派发到 bridge（与 ADR-0080 范式同型）
     h.bridge.emitEvent(h.sessionId, events.session);
-    h.bridge.emitEvent(h.sessionId, events.task);
     h.bridge.emitEvent(h.sessionId, events.mcp);
     h.bridge.emitEvent(h.sessionId, events.permission);
     h.bridge.emitEvent(h.sessionId, events.skills);
     h.bridge.emitEvent(h.sessionId, events.trace);
 
-    // 验证 7 个 store 各自被正确填充
+    // 验证各 store 被正确填充
     expect(h.stores.sessionStore.getState().lastAction).toBe('event:text.delta');
-    expect(h.stores.taskStore.getState().tasks.length).toBe(1);
-    expect(h.stores.taskStore.getState().tasks[0]?.name).toBe('nightly-backup');
     expect(h.stores.mcpStore.getState().servers.length).toBe(1);
     expect(h.stores.mcpStore.getState().servers[0]?.config.id).toBe('fs');
     expect(h.stores.permissionStore.getState().rules.length).toBe(1);
@@ -302,11 +280,10 @@ describe('e2e — full IPC pipeline (main → preload → store → selector)', 
     expect(h.stores.traceStore.getState().spans.length).toBe(1);
     expect(h.stores.traceStore.getState().runId).toBe('run-1');
 
-    // 7 个 selectXxx 投影
+    // 全部 selectXxx 投影
     const merged = applyStoreToProps(
       makeBaseProps(),
       h.stores.sessionStore.getState(),
-      h.stores.taskStore.getState(),
       h.stores.mcpStore.getState(),
       h.stores.permissionStore.getState(),
       h.stores.skillsStore.getState(),
@@ -314,7 +291,6 @@ describe('e2e — full IPC pipeline (main → preload → store → selector)', 
       h.stores.traceStore.getState(),
     );
     const sessionResult = selectSession(merged, h.stores.sessionStore.getState());
-    const tasksResult = selectTasks(merged, h.stores.taskStore.getState());
     const mcpResult = selectMcp(merged, h.stores.mcpStore.getState());
     const permissionResult = selectPermissions(merged, h.stores.permissionStore.getState());
     const skillsResult = selectSkills(merged, h.stores.skillsStore.getState());
@@ -322,7 +298,6 @@ describe('e2e — full IPC pipeline (main → preload → store → selector)', 
     const traceResult = selectTrace(merged, h.stores.traceStore.getState());
 
     expect(sessionResult.data.activeSessionId).toBeDefined();
-    expect(tasksResult.data.tasks?.length).toBe(1);
     expect(mcpResult.data.servers?.length).toBe(1);
     expect(permissionResult.data.rules?.length).toBe(1);
     expect(skillsResult.data.catalog?.length).toBe(1);
@@ -335,10 +310,9 @@ describe('e2e — full IPC pipeline (main → preload → store → selector)', 
   /**
    * store=null fallback 兼容性
    */
-  it('回退：7 store=null 时 7 selector 全部走 fallback', () => {
+  it('回退：全 store=null 时各 selector 全部走 fallback', () => {
     const p = makeBaseProps();
     expect(() => selectSession(p, null)).not.toThrow();
-    expect(() => selectTasks(p, null)).not.toThrow();
     expect(() => selectMcp(p, null)).not.toThrow();
     expect(() => selectPermissions(p, null)).not.toThrow();
     expect(() => selectSkills(p, null)).not.toThrow();
@@ -353,25 +327,25 @@ describe('e2e — full IPC pipeline (main → preload → store → selector)', 
   it('多订阅：harness 默认桥接 + 自定义订阅独立计数 + unsub 后不收', () => {
     const h = createHarness();
     const events = makeEvents();
-    const counters = { task: 0, mcp: 0 };
+    const counters = { mcp: 0, skills: 0 };
     const sub1 = h.bridge.onEvent((env) => {
-      if (env.event.kind === 'task.list') counters.task += 1;
-    });
-    const sub2 = h.bridge.onEvent((env) => {
       if (env.event.kind === 'mcp.server.list') counters.mcp += 1;
     });
+    const sub2 = h.bridge.onEvent((env) => {
+      if (env.event.kind === 'skills.catalog') counters.skills += 1;
+    });
 
-    h.bridge.emitEvent(h.sessionId, events.task);
     h.bridge.emitEvent(h.sessionId, events.mcp);
+    h.bridge.emitEvent(h.sessionId, events.skills);
 
-    expect(counters.task).toBe(1);
     expect(counters.mcp).toBe(1);
+    expect(counters.skills).toBe(1);
 
     sub1();
     sub2();
 
-    h.bridge.emitEvent(h.sessionId, events.task);
-    expect(counters.task).toBe(1); // 取消订阅后不再收到
+    h.bridge.emitEvent(h.sessionId, events.mcp);
+    expect(counters.mcp).toBe(1); // 取消订阅后不再收到
     h.teardown();
   });
 });
@@ -395,7 +369,6 @@ describe('test-utils/electron-harness — fixture 稳定', () => {
   it('createHarness 提供 7 store + bridge + webContents + dispatch + teardown', () => {
     const h = createHarness();
     expect(h.stores.sessionStore).toBeDefined();
-    expect(h.stores.taskStore).toBeDefined();
     expect(h.stores.mcpStore).toBeDefined();
     expect(h.stores.permissionStore).toBeDefined();
     expect(h.stores.skillsStore).toBeDefined();

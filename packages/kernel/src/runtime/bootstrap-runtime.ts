@@ -113,11 +113,11 @@ import {
   PromptTranscriptRepository,
   RemoteRepository,
   runMigrations,
+  ScheduledTaskRepository,
+  ScheduledTaskRunRepository,
   SessionLockRepository,
   SessionRepository,
   SkinRepository,
-  TaskRunRepository,
-  TaskScheduleRepository,
   TraceRepository,
   TurnCheckpointRepository,
   UsageRepository,
@@ -128,6 +128,7 @@ import { TracerImpl } from '@shanhai/telemetry';
 import {
   ALL_M1_TOOLS,
   ALL_M3_TOOLS,
+  ALL_SCHEDULE_TOOLS,
   ALL_SKILL_TOOLS,
   ALL_SKIN_TOOLS as ALL_SKIN_TOOLS_BUNDLED,
   // §34.4.2 Phase 4 P0 / L5.4 装配 / ADR-0069（v1.77）：§34.4.2 L5.1
@@ -186,12 +187,7 @@ import {
 import { loadProjectKnowledge } from '../prompt/project-knowledge-loader.ts';
 import { createLlmPermissionClassifier } from '../security/llm-permission-classifier.ts';
 import { PermissionAuditLog } from '../security/permission-audit.ts';
-import {
-  createTaskQueue,
-  createTaskScheduler,
-  type TaskQueue,
-  type TaskScheduler,
-} from '../task/index.ts';
+import { createScheduleService, type KernelScheduleService } from '../task/index.ts';
 import { createVisionRepair } from '../tools/vision-repair.ts';
 import { type PoolSessionHandle, RuntimePool, type RuntimePoolOptions } from './runtime-pool.ts';
 
@@ -240,9 +236,9 @@ export interface RuntimeHandle {
   // M5-19.1：费用熔断 + UsageRepository
   costCap: GlobalCostCap;
   usageRepo: UsageRepository;
-  // M5-10：TaskQueue + 调度器（headless cron 调度 / 手动 trigger）
-  taskQueue: TaskQueue;
-  taskScheduler: TaskScheduler;
+  // §10.6 v2：多规则定时任务服务（schedule_* 工具 / 桌面面板消费）
+  //   v1 TaskQueue / TaskScheduler 已随 §10.6 v1 下线移除。
+  scheduleService: KernelScheduleService;
   // M3-12.2：完整 MemoryService
   memoryService: MemoryService;
   /**
@@ -483,8 +479,7 @@ export interface RuntimeBootstrapOptions {
   //   （stderr 警告）。CLI / desktop 默认 true（让 shanhai run / 桌面启动可用）；
   //   测试可显式 opt-out 以验证「模型缺失即抛错」分支。
   disableMockEmbeddingFallback?: boolean;
-  // M5-10：TaskScheduler 轮询频率（缺省 60000ms / 1 分钟；测试可缩到 100ms）
-  taskPollIntervalMs?: number;
+  // M5-10 / §10.6 v1 下线：taskPollIntervalMs 已随 TaskScheduler 一并移除
   // M5-10：测试旁路（确定性时间 + ID）
   now?: () => Date;
   idFactory?: () => string;
@@ -658,9 +653,9 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
 
   // M5-19.1：UsageRepository（聚合查询）+ GlobalCostCap（决策）
   const usageRepo = new UsageRepository(db);
-  // M5-10：TaskQueue + croner 调度（§10.6 D13）
-  const taskScheduleRepo = new TaskScheduleRepository(db);
-  const taskRunRepo = new TaskRunRepository(db);
+  // §10.6 v2：多规则定时任务存储
+  const scheduledTaskRepo = new ScheduledTaskRepository(db);
+  const scheduledTaskRunRepo = new ScheduledTaskRunRepository(db);
   // §19 M4-11 / ADR-0054：注入 usageRepo 让 costCap.snapshot() 返真实数据
   //   （slash /budget 命令读取）
   const costCap = new GlobalCostCap({
@@ -1259,23 +1254,20 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
       : {}),
   });
 
-  // M5-10：TaskQueue + TaskScheduler 装配（croner 调度 §10.6 D13）
-  //   TaskQueue.triggerNow 调 orchestrator.start → runId；§3.2 DI 直接传 orchestrator 引用
-  //   Scheduler 在 boot 阶段 start()，每分钟（默认）扫描 listEnabledCron 触发到期任务
-  //   CLI daemon 常驻（`shanhai daemon`）→ cron 才能触发；Electron 由 desktop 持有
-  const taskQueue = createTaskQueue({
-    scheduleRepo: taskScheduleRepo,
-    runRepo: taskRunRepo,
-    orchestrator, // 注入 Pick<Orchestrator,'start'>；构造时已存在
+  // §10.6 v2：多规则定时任务服务（after/at/every/daily/weekly/cron + 显式时区）
+  //   自持精确 timer（非轮询）；投递走 orchestrator.start({trigger:'schedule'})。
+  //   任务集变更后 requestDrive 重算最近的义务。
+  const scheduleService = createScheduleService({
+    taskRepo: scheduledTaskRepo,
+    runRepo: scheduledTaskRunRepo,
+    orchestrator,
     now: opts.now ?? (() => new Date()),
     idFactory: opts.idFactory ?? (() => crypto.randomUUID()),
   });
-  const taskScheduler = createTaskScheduler({
-    taskQueue,
-    pollIntervalMs: opts.taskPollIntervalMs ?? 60_000,
-    now: opts.now ?? (() => new Date()),
-  });
-  taskScheduler.start();
+  // schedule_* 工具经 ctx.services.schedule 消费（contracts 的 ScheduleServiceHandle 面）
+  //   KernelScheduleService implements ScheduleService，直接赋值即可（无需断言）
+  toolServices.schedule = scheduleService;
+  scheduleService.start();
 
   // M5-05.1：RecoveryService — 启动期 selfHealOnBoot
   // §10.4 依赖 duck-type SessionRepoLike：getStatus / setStatus / listByStatus 三方法。
@@ -1443,9 +1435,8 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
     // §10.4 规则 3 / §47：未提交 capture 检测/清除（SIGKILL 残留恢复提示）
     probeUncommittedSnapshot: () => recoveryService.probeUncommittedSnapshot(),
     clearUncommittedSnapshot: () => recoveryService.clearUncommittedSnapshot(),
-    // M5-10：TaskQueue + TaskScheduler（headless 调度路径）
-    taskQueue,
-    taskScheduler,
+    // §10.6 v2：多规则定时任务服务
+    scheduleService,
     guard,
     // 权限决策审计：summary() 给出「反复被打断的类别」与候选规则
     permissionAudit,
@@ -1472,9 +1463,9 @@ export async function bootstrapRuntime(opts: RuntimeBootstrapOptions): Promise<R
       } catch {
         // ignore
       }
-      // M5-10：scheduler 停（与 heartbeat 同级；不抛）
       try {
-        taskScheduler.stop();
+        // §10.6 v2：定时任务 timer 停（已投递的 run 不打断）
+        scheduleService.stop();
       } catch {
         // ignore
       }
@@ -1555,6 +1546,8 @@ function buildBuiltinToolRegistry(includeSkills: boolean): ToolRegistry {
   }
   // 皮肤系统工具（generate_skin / save_skin / list_skins / delete_skin）
   for (const tool of ALL_SKIN_TOOLS_BUNDLED) registry.register(tool);
+  // §10.6 v2 定时任务工具（schedule_create / list / update / delete / history）
+  for (const tool of ALL_SCHEDULE_TOOLS) registry.register(tool);
   return registry;
 }
 

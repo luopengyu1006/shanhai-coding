@@ -1,6 +1,6 @@
 // Mission（规格驱动开发）抽屉
 //
-//   与 TaskDrawer 同型：始终挂载（关闭时 display:none），保留事件订阅与表单状态；
+//   与 ScheduleDrawer 同型：始终挂载（关闭时 display:none），保留事件订阅与表单状态；
 //   面板自身通过 useMission 直连 IPC，不污染 App 的 props / store。
 
 import type { ReactNode } from 'react';

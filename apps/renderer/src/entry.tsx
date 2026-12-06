@@ -20,7 +20,6 @@ import { PermissionStoreProvider } from './store/use-permission-store.tsx';
 import { SessionDashboardStoreProvider } from './store/use-session-dashboard-store.tsx';
 import { StoreProvider } from './store/use-session-store.tsx';
 import { SkillsStoreProvider } from './store/use-skills-store.tsx';
-import { TaskStoreProvider } from './store/use-task-store.tsx';
 import { TraceStoreProvider } from './store/use-trace-store.tsx';
 import './styles.css';
 
@@ -72,14 +71,7 @@ const EMPTY_PROPS: AppProps = {
   onDecidePermission: () => undefined,
   onSelectSession: () => undefined,
   onCreateSession: () => undefined,
-  onSelectTask: () => undefined,
-  onOpenTaskWizard: () => undefined,
-  onCloseTaskWizard: () => undefined,
-  onCreateTask: () => undefined,
-  onPauseTask: () => undefined,
-  onResumeTask: () => undefined,
-  onCancelTask: () => undefined,
-  onTriggerTask: () => undefined,
+  // （原 v1 任务面板 noop 回调已随 §10.6 v1 下线移除；定时任务走 schedule 域）
   onFilterPermissionRules: () => undefined,
   onRemovePermissionRule: () => undefined,
   permissionMode: 'balanced',
@@ -113,23 +105,21 @@ const root = isPreview ? (
   <PreviewHost />
 ) : (
   <StoreProvider api={api}>
-    <TaskStoreProvider>
-      <McpStoreProvider>
-        <PermissionStoreProvider>
-          <SkillsStoreProvider>
-            <DashboardV2StoreProvider>
-              <SessionDashboardStoreProvider>
-                <TraceStoreProvider>
-                  <DensityBridge>
-                    <AppPropsBootstrap api={api} emptyProps={EMPTY_PROPS} />
-                  </DensityBridge>
-                </TraceStoreProvider>
-              </SessionDashboardStoreProvider>
-            </DashboardV2StoreProvider>
-          </SkillsStoreProvider>
-        </PermissionStoreProvider>
-      </McpStoreProvider>
-    </TaskStoreProvider>
+    <McpStoreProvider>
+      <PermissionStoreProvider>
+        <SkillsStoreProvider>
+          <DashboardV2StoreProvider>
+            <SessionDashboardStoreProvider>
+              <TraceStoreProvider>
+                <DensityBridge>
+                  <AppPropsBootstrap api={api} emptyProps={EMPTY_PROPS} />
+                </DensityBridge>
+              </TraceStoreProvider>
+            </SessionDashboardStoreProvider>
+          </DashboardV2StoreProvider>
+        </SkillsStoreProvider>
+      </PermissionStoreProvider>
+    </McpStoreProvider>
   </StoreProvider>
 );
 

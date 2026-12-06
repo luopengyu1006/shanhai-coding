@@ -3,9 +3,10 @@
  *
  *  设计动机：
  *    - 阶段 A.5 的 useXxx hooks 全部走 selectXxx(p: AppProps) 派生；
- *    - 阶段 C 引入了 store，但 hooks API 表面要保持稳定（避免大改 8 个 hook + 12 个 panel 测）。
- *    - 折中：把 store 状态投影成"session / task 域" AppProps 字段，merge 进原 AppProps；
- *      然后 selectSession(merged) / selectTasks(merged) 走旧路径工作。
+ *    - 阶段 C 引入了 store，但 hooks API 表面要保持稳定（避免大改 hook + panel 测）。
+ *    - 折中：把 store 状态投影成"session 等域"的 AppProps 字段，merge 进原 AppProps；
+ *      然后 selectSession(merged) 各 selector 走旧路径工作。
+ *      （原 task 域投影已随 §10.6 v1 下线移除；定时任务无 store）
  *
  *  原则（§0.1 硬规则 9：loud-fail）：
  *    - store 提供的字段永远覆盖 AppProps 中同名字段（store 是 source of truth）
@@ -36,11 +37,10 @@ import type {
 } from './session-store.ts';
 import { orderSessionsForSidebar, selectRunningSessionIds } from './session-store.ts';
 import type { SkillsState } from './skills-store.ts';
-import type { TaskState } from './task-store.ts';
 import type { TraceState } from './trace-store.ts';
 
 /**
- * §C+：把 store 维护的 session / task / mcp / permission / skills / dashboard v2 / trace
+ * §C+：把 store 维护的 session / mcp / permission / skills / dashboard v2 / trace
  *   域状态叠加到 AppProps 上。
  *   字段覆盖关系（session 域）：
  *     - sessions：从 store.messagesBySession 提取 sessionId → 构造 session meta
@@ -50,9 +50,6 @@ import type { TraceState } from './trace-store.ts';
  *     - messages / messagesBySession：store 全权
  *     - tools：当前 activeSessionId 的 tools（兼容单 session view）
  *     - dashboard：store 全权
- *   字段覆盖关系（task 域）：
- *     - tasks / selectedTaskId / taskHistory / taskBusy / taskError / taskWizardVisible
- *       全权从 task store；store 缺位时保留 base。
  *   字段覆盖关系（mcp 域）：
  *     - mcpServers / mcpShowAdd / mcpExpandedServerId / mcpToolsByServer /
  *       mcpBusy / mcpError / mcpAddBusy / mcpAddError / mcpToolsBusyByServer /
@@ -75,7 +72,6 @@ import type { TraceState } from './trace-store.ts';
 export function applyStoreToProps(
   props: AppProps,
   sessionStore: SessionState | null,
-  taskStore: TaskState | null = null,
   mcpStore: McpState | null = null,
   permissionStore: PermissionState | null = null,
   skillsStore: SkillsState | null = null,
@@ -84,7 +80,6 @@ export function applyStoreToProps(
 ): AppProps {
   let merged: AppProps = props;
   if (sessionStore !== null) merged = mergeSessionStore(merged, sessionStore);
-  if (taskStore !== null) merged = mergeTaskStore(merged, taskStore);
   if (mcpStore !== null) merged = mergeMcpStore(merged, mcpStore);
   if (permissionStore !== null) merged = mergePermissionStore(merged, permissionStore);
   if (skillsStore !== null) merged = mergeSkillsStore(merged, skillsStore);
@@ -158,25 +153,6 @@ export function projectPendingPermission(
     ...(d.reversible !== undefined ? { reversible: d.reversible } : {}),
     ...(d.mode !== undefined ? { mode: d.mode } : {}),
     ...(d.classKey !== undefined ? { classKey: d.classKey } : {}),
-  };
-}
-
-/** §C+.2：task 域投影 — tasks / selectedTaskId / taskHistory / busy / error / wizardVisible */
-function mergeTaskStore(merged: AppProps, taskStore: TaskState): AppProps {
-  // AppProps.tasks 形态为 mutable[]，store 维护的是 readonly[]；
-  //   投影时复制成 mutable（不修改 store 内部引用）
-  const tasks = taskStore.tasks.length > 0 ? [...taskStore.tasks] : merged.tasks;
-  const taskHistory =
-    taskStore.taskHistory.length > 0 ? [...taskStore.taskHistory] : (merged.taskHistory ?? []);
-  const selectedTaskId = taskStore.selectedTaskId ?? merged.selectedTaskId ?? null;
-  return {
-    ...merged,
-    ...(tasks !== undefined ? { tasks } : {}),
-    ...(selectedTaskId !== undefined ? { selectedTaskId } : {}),
-    ...(taskHistory !== undefined ? { taskHistory } : {}),
-    taskBusy: taskStore.busy,
-    taskError: taskStore.error,
-    taskWizardVisible: taskStore.wizardVisible,
   };
 }
 

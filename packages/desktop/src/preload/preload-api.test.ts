@@ -10,8 +10,8 @@ import { assertWhitelisted, createPreloadBridge } from './preload-api.ts';
 //     3) 缺 sessionId / 非对象 envelope → 跳过（不抛）
 //     4) unsubscribe 函数仍由底层 ipcSubscribe 返回 → 调用方控制
 
-// §19 M5-11 / ADR-0043：白名单新增 7 条 channel（task.*）后端 preload 仍走通用 invoke
-//   —— 这里只需断言 IPC_WHITELIST 包含新 7 条 channel（向后兼容：invoke 接受任何 IpcChannel）。
+// §19 M5-11：原 task.* 7 条 channel 已随 §10.6 v1 下线移除；preload 仍走通用 invoke，
+//   白名单收敛为 schedule.* 8 条（定时任务 v2），invoke 接受任何 IpcChannel。
 
 describe('Preload bridge', () => {
   it('assertWhitelisted throws on unknown channel', () => {

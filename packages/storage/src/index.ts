@@ -17,11 +17,11 @@ export * from './repos/pending-input-repository.ts';
 export * from './repos/prompt-transcript-repository.ts';
 export * from './repos/remote-repository.ts';
 export * from './repos/repository.ts';
+// §10.6 v2：多规则定时任务（scheduled_task / scheduled_task_run）
+export * from './repos/scheduled-task-repository.ts';
 export * from './repos/session-lock-repository.ts';
 export * from './repos/session-repository.ts';
 export * from './repos/skin-repository.ts';
-export * from './repos/task-run-repository.ts';
-export * from './repos/task-schedule-repository.ts';
 export * from './repos/trace-repository.ts';
 export * from './repos/turn-checkpoint-repository.ts';
 export * from './repos/usage-repository.ts';

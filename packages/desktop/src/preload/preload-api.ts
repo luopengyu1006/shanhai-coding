@@ -1,9 +1,10 @@
 // SPEC §13.1 + §11.7：contextBridge 暴露 §13 白名单方法，禁止暴露 ipcRenderer 原始对象。
 // 仅暴露白名单方法 + 通道校验。
 //
-// §19 M5-11 / ADR-0043 + §19 M5-16 / ADR-0045：白名单新增 task.* 7 条 + permission.rules.* 3 条；
-//   preload bridge 仍走通用 invoke<TParams, TResult>(channel, params)，
+// §19 M5-16 / ADR-0045：白名单含 permission.rules.* 3 条；
+//   preload bridge 走通用 invoke<TParams, TResult>(channel, params)，
 //   无需为每条 channel 加独立 method 形态（向后兼容：invoke 接受任何 IpcChannel）。
+//   （原 task.* 7 条已随 §10.6 v1 下线移除，白名单由 contracts 自动收敛。）
 
 import type {
   BrowserPreviewEventPayload,

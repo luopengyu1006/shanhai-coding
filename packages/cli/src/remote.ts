@@ -73,11 +73,8 @@ export async function startRemoteService(opts: StartRemoteOptions): Promise<Remo
     requestPermissionDecision: (detail, ctx) => broker.request(detail, ctx),
     providers: { chat },
   });
-  try {
-    runtime.taskScheduler.start();
-  } catch {
-    // cron 调度失败不阻塞远程会话
-  }
+  // §10.6 v2 定时任务服务由 bootstrapRuntime 内部启动（scheduleService.start()）；
+  //   原 v1 taskScheduler 已随 §10.6 v1 下线移除，这里无需再显式启动调度器。
   const ports = await createFeishuSdkPorts({
     appId: settings.appId,
     appSecret: settings.appSecret,

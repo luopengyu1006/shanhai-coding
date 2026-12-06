@@ -29,11 +29,12 @@ export * from './types/provider.ts';
 export * from './types/remote.ts';
 export * from './types/retrieval-search.ts';
 export * from './types/run.ts';
+// §10.6 v2：多规则定时任务（after/at/every/daily/weekly/cron + 显式时区）
+export * from './types/schedule.ts';
 export * from './types/semantic-index.ts';
 export * from './types/session.ts';
 export * from './types/session-event.ts';
 export * from './types/snapshot.ts';
-export * from './types/task.ts';
 export * from './types/tool.ts';
 export * from './types/trace.ts';
 export * from './types/turn-checkpoint.ts';

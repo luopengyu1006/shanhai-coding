@@ -2331,3 +2331,472 @@
 .permission-verdict-risk[data-risk="high"] {
   color: var(--zh-vermilion);
 }
+
+/* ============================================================================
+ * SchedulePanel（定时任务面板）— §10.6 v2
+ *   烛照篇语汇：玄夜底 + 朱砂强调 + 铜金描边 + 青玉状态条
+ *   抽屉内渲染：h2 隐藏（抽屉头已有标题），header 仅保留「+ 新建」按钮
+ * ========================================================================== */
+
+.schedule-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  animation: zh-panel-in 320ms var(--zh-ease) both;
+}
+
+/* 抽屉内：h2 与抽屉头标题重复，隐藏；header 右对齐保留「+ 新建」 */
+.schedule-panel h2 {
+  display: none;
+}
+
+.schedule-panel header {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+}
+
+/* 「+ 新建」按钮：铜金描边小印 */
+.schedule-open-form {
+  font-family: var(--zh-font-serif);
+  font-size: 11px;
+  letter-spacing: 0.16em;
+  padding: 4px 12px;
+  color: var(--zh-ink-soft);
+  background: var(--zh-bg-elevated);
+  border: 1px solid var(--zh-ink-dim);
+  border-radius: var(--zh-r-1);
+  cursor: pointer;
+  transition:
+    color var(--zh-motion-fast) var(--zh-ease),
+    border-color var(--zh-motion-fast) var(--zh-ease),
+    background var(--zh-motion-fast) var(--zh-ease);
+}
+
+.schedule-open-form:hover:not(:disabled) {
+  color: var(--zh-vermilion);
+  border-color: var(--zh-vermilion);
+  background: var(--zh-vermilion-tint);
+}
+
+.schedule-open-form:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+/* 错误提示：朱砂底 */
+.schedule-error {
+  margin: 0;
+  padding: 8px 12px;
+  font-size: 12px;
+  color: var(--zh-vermilion);
+  background: rgba(226, 59, 43, 0.1);
+  border: 1px solid rgba(226, 59, 43, 0.28);
+  border-radius: var(--zh-r-1);
+  line-height: 1.5;
+}
+
+/* ── 表单 ─────────────────────────────────────────────── */
+
+.schedule-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  background: var(--zh-bg-elevated);
+  border: 1px solid var(--zh-ink-dim);
+  border-radius: var(--zh-r-2);
+  animation: zh-panel-in 280ms var(--zh-ease) both;
+}
+
+.schedule-form > label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--zh-ink-soft);
+  letter-spacing: 0.06em;
+}
+
+.schedule-form input[type="text"],
+.schedule-form input[type="number"],
+.schedule-form select,
+.schedule-form textarea {
+  width: 100%;
+  font-family: var(--zh-font-sans);
+  font-size: 13px;
+  color: var(--zh-ink);
+  background: var(--zh-bg-inset);
+  border: 1px solid var(--zh-ink-dim);
+  border-radius: var(--zh-r-1);
+  padding: 6px 10px;
+  transition:
+    border-color var(--zh-motion-fast) var(--zh-ease),
+    box-shadow var(--zh-motion-fast) var(--zh-ease);
+}
+
+.schedule-form textarea {
+  resize: vertical;
+  min-height: 60px;
+  line-height: 1.6;
+}
+
+.schedule-form input:focus,
+.schedule-form select:focus,
+.schedule-form textarea:focus {
+  outline: none;
+  border-color: var(--zh-vermilion);
+  box-shadow: 0 0 0 2px var(--zh-vermilion-soft);
+}
+
+.schedule-form input[type="checkbox"] {
+  width: 14px;
+  height: 14px;
+  accent-color: var(--zh-vermilion);
+  cursor: pointer;
+}
+
+/* 规则 fieldset */
+.schedule-rule {
+  border: 1px solid var(--zh-ink-dim);
+  border-radius: var(--zh-r-1);
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.schedule-rule legend {
+  font-family: var(--zh-font-serif);
+  font-size: 11px;
+  letter-spacing: 0.18em;
+  color: var(--zh-vermilion);
+  padding: 0 6px;
+}
+
+.schedule-rule > label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--zh-ink-soft);
+}
+
+/* 星期选择 */
+.schedule-weekdays {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  font-size: 11px;
+  color: var(--zh-ink-soft);
+}
+
+.schedule-weekdays label {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 11px;
+}
+
+/* 操作按钮行（schedule / task 共用） */
+.wizard-actions {
+  display: flex;
+  gap: 8px;
+  justify-content: flex-end;
+  padding-top: 4px;
+}
+
+.wizard-actions button {
+  font-family: var(--zh-font-serif);
+  font-size: 12px;
+  letter-spacing: 0.12em;
+  padding: 5px 16px;
+  border-radius: var(--zh-r-1);
+  cursor: pointer;
+  transition:
+    color var(--zh-motion-fast) var(--zh-ease),
+    border-color var(--zh-motion-fast) var(--zh-ease),
+    background var(--zh-motion-fast) var(--zh-ease);
+}
+
+.wizard-actions button[type="submit"] {
+  color: #fff5e8;
+  background: radial-gradient(
+    120% 120% at 30% 20%,
+    var(--zh-vermilion-strong),
+    var(--zh-vermilion) 60%,
+    var(--zh-vermilion-deep)
+  );
+  border: 1px solid var(--zh-vermilion-deep);
+  box-shadow:
+    0 2px 8px rgba(226, 59, 43, 0.32),
+    inset 0 1px 0 rgba(255, 220, 200, 0.25);
+}
+
+.wizard-actions button[type="submit"]:hover:not(:disabled) {
+  box-shadow:
+    0 3px 12px rgba(226, 59, 43, 0.45),
+    inset 0 1px 0 rgba(255, 220, 200, 0.3);
+}
+
+.wizard-actions button[type="button"] {
+  color: var(--zh-ink-soft);
+  background: transparent;
+  border: 1px solid var(--zh-ink-dim);
+}
+
+.wizard-actions button[type="button"]:hover:not(:disabled) {
+  color: var(--zh-ink);
+  border-color: var(--zh-ink-mute);
+  background: var(--zh-bg-overlay);
+}
+
+.wizard-actions button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+/* ── 任务列表 ────────────────────────────────────────── */
+
+.schedule-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.schedule-item {
+  position: relative;
+  padding: 10px 12px 10px 16px;
+  background: var(--zh-bg-elevated);
+  border: 1px solid var(--zh-ink-dim);
+  border-radius: var(--zh-r-2);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  transition:
+    border-color var(--zh-motion-fast) var(--zh-ease),
+    transform var(--zh-motion-fast) var(--zh-ease);
+  animation: zh-row-in 320ms var(--zh-ease) both;
+}
+
+.schedule-item::before {
+  content: "";
+  position: absolute;
+  left: 2px;
+  top: 10px;
+  bottom: 10px;
+  width: 2px;
+  background: var(--zh-ink-faint);
+  border-radius: 2px;
+  transition: background var(--zh-motion-fast) var(--zh-ease);
+}
+
+.schedule-item[data-status="active"]::before {
+  background: var(--zh-jade);
+  box-shadow: 0 0 6px rgba(95, 164, 156, 0.4);
+}
+
+.schedule-item[data-status="paused"]::before {
+  background: var(--zh-warn);
+}
+
+.schedule-item[data-status="inactive"]::before {
+  background: var(--zh-ink-mute);
+}
+
+.schedule-item[data-selected="true"] {
+  border-color: var(--zh-vermilion);
+  background:
+    linear-gradient(90deg, var(--zh-vermilion-tint), transparent 80%), var(--zh-bg-elevated);
+}
+
+.schedule-item[data-selected="true"]::before {
+  background: var(--zh-vermilion);
+  box-shadow: 0 0 8px var(--zh-vermilion-glow);
+}
+
+.schedule-item:hover {
+  border-color: var(--zh-ink-mute);
+  transform: translateX(2px);
+}
+
+.schedule-item-main {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  width: 100%;
+  text-align: left;
+  background: transparent;
+  border: none;
+  padding: 0;
+  cursor: pointer;
+}
+
+.schedule-item-title {
+  font-family: var(--zh-font-serif);
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--zh-ink);
+  letter-spacing: 0.04em;
+}
+
+.schedule-item[data-selected="true"] .schedule-item-title {
+  color: var(--zh-vermilion);
+}
+
+.schedule-item-rule {
+  font-family: var(--zh-font-mono);
+  font-size: 10px;
+  color: var(--zh-ink-mute);
+  letter-spacing: 0.02em;
+}
+
+.schedule-item-when {
+  font-family: var(--zh-font-mono);
+  font-size: 10px;
+  color: var(--zh-ink-dim);
+  font-variant-numeric: tabular-nums;
+}
+
+.schedule-item-status {
+  display: inline-block;
+  font-family: var(--zh-font-serif);
+  font-size: 10px;
+  letter-spacing: 0.14em;
+  padding: 1px 6px;
+  border-radius: 3px;
+  align-self: flex-start;
+}
+
+.schedule-item[data-status="active"] .schedule-item-status {
+  color: var(--zh-jade);
+  background: var(--zh-jade-soft);
+}
+
+.schedule-item[data-status="paused"] .schedule-item-status {
+  color: var(--zh-warn);
+  background: rgba(224, 162, 58, 0.12);
+}
+
+.schedule-item[data-status="inactive"] .schedule-item-status {
+  color: var(--zh-ink-mute);
+  background: var(--zh-bg-inset);
+}
+
+.schedule-item-actions {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.schedule-item-actions button {
+  font-family: var(--zh-font-serif);
+  font-size: 11px;
+  letter-spacing: 0.1em;
+  padding: 3px 10px;
+  color: var(--zh-ink-soft);
+  background: transparent;
+  border: 1px solid var(--zh-ink-dim);
+  border-radius: var(--zh-r-1);
+  cursor: pointer;
+  transition:
+    color var(--zh-motion-fast) var(--zh-ease),
+    border-color var(--zh-motion-fast) var(--zh-ease),
+    background var(--zh-motion-fast) var(--zh-ease);
+}
+
+.schedule-item-actions button:hover:not(:disabled) {
+  color: var(--zh-ink);
+  border-color: var(--zh-ink-mute);
+  background: var(--zh-bg-overlay);
+}
+
+.schedule-item-actions button[data-testid$="delete"]:hover:not(:disabled) {
+  color: var(--zh-vermilion);
+  border-color: var(--zh-vermilion);
+  background: var(--zh-vermilion-tint);
+}
+
+.schedule-item-actions button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.schedule-empty {
+  padding: 24px 12px;
+  text-align: center;
+  color: var(--zh-ink-mute);
+  font-size: 12px;
+  font-family: var(--zh-font-serif);
+  letter-spacing: 0.1em;
+}
+
+/* ── 投递历史 ────────────────────────────────────────── */
+
+.schedule-history-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.schedule-history-section h3 {
+  margin: 0;
+  font-family: var(--zh-font-serif);
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0.18em;
+  color: var(--zh-ink-soft);
+}
+
+.schedule-history {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 11px;
+}
+
+.schedule-history th,
+.schedule-history td {
+  padding: 6px 8px;
+  text-align: left;
+  border-bottom: 1px solid var(--zh-ink-faint);
+}
+
+.schedule-history th {
+  font-family: var(--zh-font-serif);
+  font-weight: 500;
+  color: var(--zh-ink-mute);
+  letter-spacing: 0.08em;
+  font-size: 10px;
+}
+
+.schedule-history td {
+  font-family: var(--zh-font-mono);
+  color: var(--zh-ink-soft);
+  font-variant-numeric: tabular-nums;
+}
+
+.schedule-history tr[data-status="completed"] td:nth-child(3) {
+  color: var(--zh-jade);
+}
+
+.schedule-history tr[data-status="failed"] td:nth-child(3) {
+  color: var(--zh-vermilion);
+}
+
+.schedule-history tr[data-status="failed"] td:nth-child(4) {
+  color: var(--zh-err);
+}
+
+.schedule-history-empty {
+  padding: 16px 12px;
+  text-align: center;
+  color: var(--zh-ink-mute);
+  font-size: 11px;
+  font-style: italic;
+  font-family: var(--zh-font-serif);
+  letter-spacing: 0.08em;
+}

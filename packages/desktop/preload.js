@@ -75,6 +75,15 @@ const IPC_WHITELIST = Object.freeze([
   'shanhai.session.tags.set',
   'shanhai.session.archive',
   'shanhai.session.export',
+  'shanhai.schedule.create',
+  'shanhai.schedule.delete',
+  'shanhai.schedule.history',
+  'shanhai.schedule.list',
+  'shanhai.schedule.pause',
+  'shanhai.schedule.resume',
+  'shanhai.schedule.trigger',
+  'shanhai.schedule.update',
+
   'shanhai.skin.delete',
   'shanhai.skin.get',
   'shanhai.skin.list',
@@ -82,7 +91,6 @@ const IPC_WHITELIST = Object.freeze([
   'shanhai.skin.setActive',
   'shanhai.skin.setDefault',
   'shanhai.skin.reset',
-
 
   'shanhai.remoteSettings.get',
   'shanhai.remoteSettings.restart',

@@ -50,6 +50,8 @@ import {
   createBuiltinSlashCommandRegistry,
   createSkillsWatcher,
   defaultDshSearchDirs,
+  type MountedPluginRuntime,
+  mountPlugins,
   SkillsLoaderRuntime,
 } from '@shanhai/plugins';
 import { loadRemoteSettings, readRemoteSettingsFile, registerAutoProject } from '@shanhai/remote';
@@ -386,6 +388,20 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
       ? { timeoutMs: remotePreview.settings.permissionTimeoutMs }
       : {},
   );
+
+  // §19 M4 插件体系：本地插件挂载（<dataDir>/plugins/config.json 的 enabled 名单）。
+  //   无配置/未启用 → null，零副作用；加载的插件工具经 onAfterBoot 注入 toolRegistry。
+  let pluginMount: MountedPluginRuntime | null = null;
+  try {
+    pluginMount = await mountPlugins({
+      dataDir: opts.dataDir,
+      workspaceRoot: activeWorkspaceRoot,
+      hostVersion: app.getVersion(),
+    });
+  } catch (e) {
+    console.warn('[shanhai] plugin mount failed:', (e as Error).message);
+  }
+
   // 审批模式：启动时从 <dataDir>/permission-settings.json 读取（缺省 balanced）
   const initialPermissionMode = readPermissionMode(opts.dataDir);
 
@@ -431,9 +447,16 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
     //   kernel 通过 PromptBuilder 跑 classifyAndActivate。
     ...(skillsLoader ? { skillClassifier: skillsLoader } : {}),
     // DeepSeek Harness 式：目录进 system prompt（<available_skills>），
-    //   正文由模型按需调用 `skill` 工具加载（ctx.services.skills）。
+    // 正文由模型按需调用 `skill` 工具加载（ctx.services.skills）。
     ...(skillsLoader
       ? { skillCatalog: () => skillsLoader.catalogForInjection(), skills: skillsLoader }
+      : {}),
+    // §19 M4 插件体系：插件工具注入（与 MCP 同钩位 —— builtin 工具就绪、
+    //   orchestrator 尚未消费任何事件时挂上，select() 立即可见）
+    ...(pluginMount
+      ? {
+          onAfterBoot: (rt: import('@shanhai/kernel').ToolRegistry) => void pluginMount?.attach(rt),
+        }
       : {}),
   });
 
@@ -1050,7 +1073,6 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
   };
 
   // IPC 路由（§19 M5-08 / ADR-0042 Step 1：注入 pool 以启用多 session 入口；
-  //   §19 M5-11 / ADR-0043：注入 taskQueue 以启用任务面板 7 channel；
   //   §19 M5-16 / ADR-0045：注入 guard 以启用权限规则管理 3 channel；
   //   §19 M5-09 / ADR-0046：注入 history 以启用会话历史管理 5 channel）
 
@@ -1514,7 +1536,8 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
     //   shanhai.humanInput.listPending 路由可用（desktop 重启后立刻弹卡）。
     ...(runtime.humanInput ? { humanInput: runtime.humanInput } : {}),
     ...(runtime.pool ? { pool: runtime.pool } : {}),
-    ...(runtime.taskQueue ? { taskQueue: runtime.taskQueue } : {}),
+    // §10.6 v2：多规则定时任务服务（schedule.* 8 条 channel）
+    ...(runtime.scheduleService ? { scheduleService: runtime.scheduleService } : {}),
     // P2：运行中排队消息持久化（崩溃 / 重启后恢复）
     pendingInputRepo: runtime.pendingInputRepo,
     guard: runtime.guard,
@@ -1813,6 +1836,8 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
       // ignore
     }
     void remote?.dispose().catch(() => undefined);
+    // 插件生命周期：unregister 工具 + deactivate（清 timer，如 bili-radar 采集循环）
+    void pluginMount?.dispose().catch(() => undefined);
     try {
       skillsWatcher?.stop();
     } catch {

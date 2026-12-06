@@ -46,8 +46,6 @@ describe('storage / migrations', () => {
       'index_chunk',
       'usage_record',
       'run',
-      'task_schedule',
-      'task_run',
       'session_lock',
       'config_profile',
       'trace',

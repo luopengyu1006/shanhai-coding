@@ -45,7 +45,7 @@ export * from './services/session-history.ts';
 // [PROGRESS §84] / ADR-0066 / §34.4.2 L5.2 — projectKey 来源
 //   workspaceRoot 哈希归一化；导出供 CLI / desktop / storage / retrieval 消费
 export * from './session/project-key.ts';
-// M5-10：TaskQueue + croner 调度（§10.6 / §19）
+// §10.6 v2：多规则定时任务（原 v1 TaskQueue 已于 2026-12 下线）
 export * from './task/index.ts';
 export * from './tools/recovery-service.ts';
 export * from './tools/snapshot-timing.ts';

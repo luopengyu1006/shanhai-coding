@@ -3,7 +3,6 @@ import { describe, expect, it, vi } from 'vitest';
 import type { McpServerListEntryView, McpToolView } from '../app/mcp-settings-panel.tsx';
 import type { PermissionRuleView } from '../app/permission-rules.tsx';
 import type { SkillCatalogView } from '../app/skills-catalog.tsx';
-import type { ScheduledTaskView, TaskRunView } from '../app/task-panel.tsx';
 import type { SpanDetailView } from '../app/trace.tsx';
 import type { AppProps } from '../main.tsx';
 import { type DashboardV2State, initialDashboardV2State } from '../store/dashboard-v2-store.ts';
@@ -11,7 +10,6 @@ import { initialMcpState, type McpState } from '../store/mcp-store.ts';
 import { initialPermissionState, type PermissionState } from '../store/permission-store.ts';
 import { initialSessionState } from '../store/session-store.ts';
 import { initialSkillsState, type SkillsState } from '../store/skills-store.ts';
-import { initialTaskState, type TaskState } from '../store/task-store.ts';
 import { initialTraceState, type TraceState } from '../store/trace-store.ts';
 import {
   selectDashboard,
@@ -19,7 +17,6 @@ import {
   selectPermissions,
   selectSession,
   selectSkills,
-  selectTasks,
   selectTrace,
   selectYoloSnapshotConsentChannel,
 } from './selectors.ts';
@@ -145,90 +142,6 @@ describe('hooks/selectors/selectPermissions', () => {
     expect(r.data.scope).toBe('session');
     expect(r.busy).toBe(true);
     expect(r.error).toBe('fail');
-  });
-});
-
-describe('hooks/selectors/selectTasks', () => {
-  it('data.busy / data.error 与 props 同步', () => {
-    const p = { ...baseProps(), taskBusy: true, taskError: 'oops' } as AppProps;
-    const r = selectTasks(p);
-    expect(r.busy).toBe(true);
-    expect(r.error).toBe('oops');
-    expect(r.data.tasks).toEqual([]);
-  });
-
-  it('§C+.2：taskStore=null → fallback 到 base（main.test.tsx 兼容）', () => {
-    const task: ScheduledTaskView = {
-      id: 't1',
-      name: 'seed',
-      kind: 'cron',
-      cron: '0 2 * * *',
-      timezone: 'Asia/Shanghai',
-      enabled: true,
-      lastRunAt: null,
-      nextRunAt: null,
-      createdAt: 't0',
-    };
-    const p = { ...baseProps(), tasks: [task] } as AppProps;
-    const r = selectTasks(p, null);
-    expect(r.data.tasks?.length).toBe(1);
-    expect(r.data.tasks?.[0]?.id).toBe('t1');
-  });
-
-  it('§C+.2：taskStore 提供 tasks → 覆盖 base', () => {
-    const live: ScheduledTaskView = {
-      id: 'live',
-      name: 'live',
-      kind: 'queue',
-      cron: null,
-      timezone: 'Asia/Shanghai',
-      enabled: true,
-      lastRunAt: null,
-      nextRunAt: null,
-      createdAt: 't0',
-    };
-    const seed: ScheduledTaskView = {
-      ...live,
-      id: 'seed',
-    };
-    const p = { ...baseProps(), tasks: [seed] } as AppProps;
-    const ts: TaskState = { ...initialTaskState, tasks: [live] };
-    const r = selectTasks(p, ts);
-    expect(r.data.tasks?.[0]?.id).toBe('live');
-  });
-
-  it('§C+.2：taskStore 提供 taskHistory / taskBusy / taskWizardVisible', () => {
-    const run: TaskRunView = {
-      id: 'r1',
-      taskId: 't1',
-      runId: null,
-      sessionId: null,
-      startedAt: 't0',
-      finishedAt: null,
-      status: 'running',
-      error: null,
-      usage: {
-        promptTokens: 0,
-        completionTokens: 0,
-        cachedTokens: 0,
-        totalTokens: 0,
-        costUsd: 0,
-        llmCalls: 0,
-        toolCalls: 0,
-        durationMs: 0,
-      },
-    };
-    const ts: TaskState = {
-      ...initialTaskState,
-      taskHistory: [run],
-      busy: true,
-      wizardVisible: true,
-    };
-    const p = { ...baseProps() } as AppProps;
-    const r = selectTasks(p, ts);
-    expect(r.data.history?.length).toBe(1);
-    expect(r.busy).toBe(true);
-    expect(r.data.wizardVisible).toBe(true);
   });
 });
 

@@ -203,7 +203,7 @@ describe('applyStoreToProps — mcp 域', () => {
 
   it('mcpStore=null → mcp 域保持 base（fallback）', () => {
     const base = makeBaseProps();
-    const merged = applyStoreToProps(base, null, null, null);
+    const merged = applyStoreToProps(base, null);
     expect(merged.mcpServers?.[0]?.config.id).toBe('seed');
     expect(merged.mcpShowAdd).toBe(false);
   });
@@ -214,7 +214,7 @@ describe('applyStoreToProps — mcp 域', () => {
       ...initialMcpState,
       servers: [makeServer({ config: { ...makeServer().config, id: 'live' } })],
     };
-    const merged = applyStoreToProps(base, null, null, ms);
+    const merged = applyStoreToProps(base, null, ms);
     expect(merged.mcpServers?.length).toBe(1);
     expect(merged.mcpServers?.[0]?.config.id).toBe('live');
   });
@@ -222,7 +222,7 @@ describe('applyStoreToProps — mcp 域', () => {
   it('mcpStore.servers 为空 → 保留 base.servers（fallback）', () => {
     const base = makeBaseProps();
     const ms: McpState = { ...initialMcpState, busy: true };
-    const merged = applyStoreToProps(base, null, null, ms);
+    const merged = applyStoreToProps(base, null, ms);
     expect(merged.mcpServers?.[0]?.config.id).toBe('seed');
     expect(merged.mcpBusy).toBe(true);
   });
@@ -238,7 +238,7 @@ describe('applyStoreToProps — mcp 域', () => {
       addBusy: true,
       addError: 'add-fail',
     };
-    const merged = applyStoreToProps(base, null, null, ms);
+    const merged = applyStoreToProps(base, null, ms);
     expect(merged.mcpShowAdd).toBe(true);
     expect(merged.mcpExpandedServerId).toBe('s1');
     expect(merged.mcpBusy).toBe(true);
@@ -255,27 +255,23 @@ describe('applyStoreToProps — mcp 域', () => {
       toolsBusyByServer: { s1: true },
       toolsErrorByServer: { s1: 'oops' },
     };
-    const merged = applyStoreToProps(base, null, null, ms);
+    const merged = applyStoreToProps(base, null, ms);
     expect(merged.mcpToolsByServer?.['s1']?.length).toBe(1);
     expect(merged.mcpToolsBusyByServer?.['s1']).toBe(true);
     expect(merged.mcpToolsErrorByServer?.['s1']).toBe('oops');
   });
 
-  it('sessionStore + taskStore + mcpStore 同时传 → 三域都覆盖', () => {
+  it('sessionStore=null + mcpStore 提供 → mcp 覆盖、session 域保持 base', () => {
     const base = makeBaseProps();
-    const session = { ...initialMcpState, busy: true } as never; // 简化：用 mcp state 形态代理
-    const task: McpState = { ...initialMcpState, showAdd: true }; // 简化
     const mcp: McpState = {
       ...initialMcpState,
       servers: [makeServer({ config: { ...makeServer().config, id: 'live' } })],
     };
-    // 真实意义上 session / task 类型不同；这里只验证 mcp 投影 + 其它两个 null
-    const merged = applyStoreToProps(base, null, null, mcp);
+    // （原 taskStore 维度已随 §10.6 v1 下线移除；applyStoreToProps 不再有 task 参数）
+    const merged = applyStoreToProps(base, null, mcp);
     expect(merged.busy).toBe(false); // sessionStore=null → 不动 base.busy
-    expect(merged.mcpShowAdd).toBe(false); // taskStore=null → 不动 base
+    expect(merged.mcpShowAdd).toBe(false); // base 未提供 → 初始态
     expect(merged.mcpServers?.[0]?.config.id).toBe('live'); // mcpStore 覆盖
-    void session;
-    void task;
   });
 
   it('不可变：原 props 不被修改', () => {
@@ -286,7 +282,7 @@ describe('applyStoreToProps — mcp 域', () => {
       servers: [makeServer()],
       busy: true,
     };
-    applyStoreToProps(base, null, null, ms);
+    applyStoreToProps(base, null, ms);
     expect(JSON.stringify(base)).toBe(snapshot);
   });
 });

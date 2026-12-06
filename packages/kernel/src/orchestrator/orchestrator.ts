@@ -1124,7 +1124,7 @@ export class Orchestrator {
       runId,
       messageLog,
       // P0：memory_* 工具与归因使用的默认 scope。
-      //   caller（desktop / CLI / task-queue）会传 reflectProjectKey/UserId；
+      //   caller（desktop / CLI / schedule-service）会传 reflectProjectKey/UserId；
       //   缺省时按 workspaceRoot 派生 projectKey + 单机用户 'local'，避免 fail-closed 召回为空。
       memoryScope: {
         projectKey: input.reflectProjectKey ?? deriveProjectKeyId(this.getWorkspaceRoot(input)),

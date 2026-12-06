@@ -1,7 +1,8 @@
 // SPEC §10.6 / §17.1 / §19 M5-12 — `shanhai daemon` 常驻模式
 //   设计要点：
-//     1) daemon 进程内调 `bootstrapRuntime()` → 拿到 RuntimeHandle（含 taskScheduler）；
-//        调 `taskScheduler.start()` 启动 cron 调度循环（§10.6「Runtime 进程存活」）
+//     1) daemon 进程内调 `bootstrapRuntime()` → 拿到 RuntimeHandle；
+//        定时任务由 runtime 内部的 §10.6 v2 scheduleService 投递（精确 timer，
+//        bootstrap 时即 start，无需显式开启）
 //     2) daemon 进程监听 SIGTERM / SIGINT → 调 `rt.shutdown()` 优雅收口 → 删 state file
 //     3) `shanhai daemon start` 后台 spawn 一条 `shanhai daemon run` 子进程（detached
 //        父子脱钩，父进程退出不影响子进程）；子进程写 state file 含 pid / startTime
@@ -347,7 +348,7 @@ export async function runDaemon(opts: {
     `[shanhai daemon] started pid=${pid} workspace=${opts.workspace} dataDir=${opts.dataDir} profile=${opts.profileName}\n`,
   );
 
-  // 装配 runtime（bootstrapRuntime 已集成 TaskQueue + TaskScheduler）
+  // 装配 runtime（bootstrapRuntime 内部已启动 §10.6 v2 定时任务服务 scheduleService）
   let rt: Awaited<ReturnType<typeof bootstrapRuntime>>;
   try {
     rt = await bootstrapRuntime({
@@ -360,18 +361,8 @@ export async function runDaemon(opts: {
     return 1;
   }
 
-  // 启动 cron 调度循环
-  try {
-    rt.taskScheduler.start();
-  } catch (e) {
-    process.stderr.write(`[shanhai daemon] taskScheduler.start failed: ${(e as Error).message}\n`);
-    clearDaemonState(opts.dataDir);
-    await rt.shutdown();
-    return 1;
-  }
-
   // §remote-v1：远程桥（飞书）。启用时由 remote.ts 自行 bootstrap 一份带 provider 的
-  //   runtime；这里的 rt 只负责 cron。两者共享同一 SQLite（WAL + session_lock）。
+  //   runtime；这里的 rt 只负责定时任务投递。两者共享同一 SQLite（WAL + session_lock）。
   let remoteHandle: { stop: () => Promise<void> } | null = null;
   if (opts.remote === true) {
     try {
@@ -401,11 +392,11 @@ export async function runDaemon(opts: {
     process.stderr.write(`[shanhai daemon] ${signal} received, graceful shutdown\n`);
     shutdownPromise = (async () => {
       try {
-        rt.taskScheduler.stop();
         if (remoteHandle !== null) {
           // remote.stop 内部会 shutdown 它自己的 runtime
           await remoteHandle.stop();
         } else {
+          // rt.shutdown 内部停 §10.6 v2 scheduleService timer
           await rt.shutdown();
         }
       } finally {

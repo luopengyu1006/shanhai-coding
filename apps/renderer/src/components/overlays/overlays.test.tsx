@@ -1,5 +1,8 @@
 /**
- * overlays.test.tsx — 任务抽屉 + 设置弹窗 的最小渲染断言
+ * overlays.test.tsx — 定时任务抽屉 + 设置弹窗 的最小渲染断言
+ *
+ * （原 v1「任务抽屉 TaskDrawer」测试已随 §10.6 v1 下线移除；
+ *   同型覆盖由 ScheduleDrawer 承接 —— 结构断言一致：root / backdrop / panel。）
  *
  * 不重测各 panel 自身的渲染（panels.test.tsx 已覆盖 hook 层）；
  * 这里只验证：
@@ -10,66 +13,50 @@
  */
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
+import { ScheduleDrawer } from './ScheduleDrawer.tsx';
 import { SettingsDialog } from './SettingsDialog.tsx';
-import { TaskDrawer } from './TaskDrawer.tsx';
 
-describe('TaskDrawer — 任务抽屉', () => {
+function makeScheduleProps() {
+  return {
+    visible: false,
+    tasks: [],
+    selectedId: null,
+    history: [],
+    busy: false,
+    error: null,
+    formVisible: false,
+    onSelect: () => undefined,
+    onOpenForm: () => undefined,
+    onCloseForm: () => undefined,
+    onCreate: () => undefined,
+    onTrigger: () => undefined,
+    onPause: () => undefined,
+    onResume: () => undefined,
+    onDelete: () => undefined,
+  } as Parameters<typeof ScheduleDrawer>[0]['schedulePanelProps'];
+}
+
+describe('ScheduleDrawer — 定时任务抽屉（§10.6 v2）', () => {
   it('关闭态：节点在 DOM，data-open="false"，backdrop 不可点', () => {
     const html = renderToStaticMarkup(
-      <TaskDrawer
+      <ScheduleDrawer
         open={false}
-        taskPanelProps={{
-          visible: false,
-          tasks: [],
-          selectedTaskId: null,
-          history: [],
-          busy: false,
-          error: null,
-          wizardVisible: false,
-          onSelectTask: () => undefined,
-          onOpenWizard: () => undefined,
-          onCloseWizard: () => undefined,
-          onCreate: () => undefined,
-          onPause: () => undefined,
-          onResume: () => undefined,
-          onCancel: () => undefined,
-          onTrigger: () => undefined,
-        }}
+        schedulePanelProps={makeScheduleProps()}
         onClose={() => undefined}
       />,
     );
     expect(html).toContain('zh-drawer-root');
     expect(html).toContain('zh-drawer-backdrop');
-    expect(html).toContain('zh-task-drawer-panel');
+    expect(html).toContain('zh-schedule-drawer-panel');
     expect(html).toMatch(/data-open="false"/);
   });
 
   it('打开态：data-open="true"；visible=false 时显示 empty 提示', () => {
     const html = renderToStaticMarkup(
-      <TaskDrawer
-        open
-        taskPanelProps={{
-          visible: false,
-          tasks: [],
-          selectedTaskId: null,
-          history: [],
-          busy: false,
-          error: null,
-          wizardVisible: false,
-          onSelectTask: () => undefined,
-          onOpenWizard: () => undefined,
-          onCloseWizard: () => undefined,
-          onCreate: () => undefined,
-          onPause: () => undefined,
-          onResume: () => undefined,
-          onCancel: () => undefined,
-          onTrigger: () => undefined,
-        }}
-        onClose={() => undefined}
-      />,
+      <ScheduleDrawer open schedulePanelProps={makeScheduleProps()} onClose={() => undefined} />,
     );
     expect(html).toMatch(/data-open="true"/);
-    expect(html).toContain('zh-task-drawer-empty');
+    expect(html).toContain('zh-schedule-drawer-empty');
   });
 });
 

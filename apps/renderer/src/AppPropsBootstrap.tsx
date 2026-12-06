@@ -40,6 +40,12 @@ import {
   useSyncExternalStore,
 } from 'react';
 import type { PermissionMode, PermissionScope } from './app/permission-rules.tsx';
+import {
+  ruleDraftToRule,
+  type ScheduleCreateDraft,
+  type ScheduleRunView,
+  type ScheduleTaskView,
+} from './app/schedule-panel.tsx';
 import type { SkillsOriginFilter } from './app/skills-catalog.tsx';
 import { useShanhaiActions } from './hooks/useShanhaiActions.ts';
 import type { ShanhaiApi } from './ipc/bridge.ts';
@@ -67,6 +73,29 @@ export interface AppPropsBootstrapProps {
   api: ShanhaiApi | null;
   emptyProps: AppProps;
 }
+
+/**
+ * §10.6 v2：定时任务域注入 AppProps 的字段集合。
+ *   固定全部提供（回调在 api 缺位时内部 no-op），避开 Partial<AppProps> 展开时
+ *   的 `T | undefined` 与 exactOptionalPropertyTypes 冲突。
+ */
+type SchedulePropsBundle = {
+  scheduleTasks: ScheduleTaskView[];
+  scheduleHistory: ScheduleRunView[];
+  scheduleSelectedId: string | null;
+  scheduleBusy: boolean;
+  scheduleError: string | null;
+  scheduleFormVisible: boolean;
+  scheduleWorkspaceRoot?: string;
+  onSelectSchedule(id: string): void;
+  onOpenScheduleForm(): void;
+  onCloseScheduleForm(): void;
+  onCreateSchedule(draft: ScheduleCreateDraft): void;
+  onTriggerSchedule(id: string): void;
+  onPauseSchedule(id: string): void;
+  onResumeSchedule(id: string): void;
+  onDeleteSchedule(id: string): void;
+};
 
 /**
  * 基线 props（结构 + 空态数据）；运行时会被 store 投影覆盖 messages / busy / 等。
@@ -1466,12 +1495,152 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
     [actions],
   );
 
+  // ─── §10.6 v2：定时任务域（schedule.* 8 条 IPC）───────────────
+  //   与 skills / workspace 同型：mount 时拉一次列表，写操作后重拉。
+  //   数据源唯一 = scheduled_task 表（不在 renderer 另存 store，避免两套状态漂移）。
+  const [scheduleTasks, setScheduleTasks] = useState<readonly ScheduleTaskView[]>([]);
+  const [scheduleRuns, setScheduleRuns] = useState<readonly ScheduleRunView[]>([]);
+  const [scheduleSelectedId, setScheduleSelectedId] = useState<string | null>(null);
+  const [scheduleBusy, setScheduleBusy] = useState(false);
+  const [scheduleError, setScheduleError] = useState<string | null>(null);
+  const [scheduleFormVisible, setScheduleFormVisible] = useState(false);
+
+  const refreshSchedules = useCallback(async (): Promise<void> => {
+    if (!api) return;
+    try {
+      const env = await api.invoke('shanhai.schedule.list', {}, cryptoRid());
+      if (!env.ok) {
+        setScheduleError(env.error?.userMessage ?? 'schedule.list 失败');
+        return;
+      }
+      const result = env.result as { tasks?: ScheduleTaskView[] } | undefined;
+      setScheduleTasks(result?.tasks ?? []);
+      setScheduleError(null);
+    } catch (e) {
+      setScheduleError((e as Error).message);
+    }
+  }, [api]);
+
+  const loadScheduleHistory = useCallback(
+    async (id: string): Promise<void> => {
+      if (!api) return;
+      try {
+        const env = await api.invoke('shanhai.schedule.history', { id, limit: 20 }, cryptoRid());
+        if (!env.ok) return;
+        const result = env.result as { runs?: ScheduleRunView[] } | undefined;
+        setScheduleRuns(result?.runs ?? []);
+      } catch {
+        // 历史拉取失败不阻塞主流程（列表仍可用）
+      }
+    },
+    [api],
+  );
+
+  /**
+   * 统一的写操作跑法：置 busy → invoke → 失败写 error → 成功后重拉列表。
+   *   返回是否成功，供 create 决定是否关闭表单。
+   */
+  const runScheduleMutation = useCallback(
+    async (
+      channel:
+        | 'shanhai.schedule.create'
+        | 'shanhai.schedule.update'
+        | 'shanhai.schedule.delete'
+        | 'shanhai.schedule.pause'
+        | 'shanhai.schedule.resume'
+        | 'shanhai.schedule.trigger',
+      params: Record<string, unknown>,
+    ): Promise<boolean> => {
+      if (!api) return false;
+      setScheduleBusy(true);
+      try {
+        const env = await api.invoke(channel, params, cryptoRid());
+        if (!env.ok) {
+          setScheduleError(env.error?.userMessage ?? `${channel} 失败`);
+          return false;
+        }
+        setScheduleError(null);
+        await refreshSchedules();
+        return true;
+      } catch (e) {
+        setScheduleError((e as Error).message);
+        return false;
+      } finally {
+        setScheduleBusy(false);
+      }
+    },
+    [api, refreshSchedules],
+  );
+
+  const scheduleWsRoot = boundWorkspaceRoot ?? draftRoot;
+  const scheduleProps = useMemo<SchedulePropsBundle>(
+    () => ({
+      scheduleTasks: [...scheduleTasks],
+      scheduleHistory: [...scheduleRuns],
+      scheduleSelectedId,
+      scheduleBusy,
+      scheduleError,
+      scheduleFormVisible,
+      ...(scheduleWsRoot ? { scheduleWorkspaceRoot: scheduleWsRoot } : {}),
+      onSelectSchedule: (id: string): void => {
+        setScheduleSelectedId(id);
+        void loadScheduleHistory(id);
+      },
+      onOpenScheduleForm: (): void => setScheduleFormVisible(true),
+      onCloseScheduleForm: (): void => setScheduleFormVisible(false),
+      onCreateSchedule: (draft: ScheduleCreateDraft): void => {
+        void (async () => {
+          const ok = await runScheduleMutation('shanhai.schedule.create', {
+            title: draft.title,
+            rule: ruleDraftToRule(draft.rule),
+            payload: {
+              workspaceRoot: draft.workspaceRoot,
+              profileId: 'default',
+              prompt: draft.prompt,
+              yolo: draft.yolo,
+              outputSink: 'session_only',
+            },
+          });
+          if (ok) setScheduleFormVisible(false);
+        })();
+      },
+      onTriggerSchedule: (id: string): void => {
+        void runScheduleMutation('shanhai.schedule.trigger', { id });
+      },
+      onPauseSchedule: (id: string): void => {
+        void runScheduleMutation('shanhai.schedule.pause', { id });
+      },
+      onResumeSchedule: (id: string): void => {
+        void runScheduleMutation('shanhai.schedule.resume', { id });
+      },
+      onDeleteSchedule: (id: string): void => {
+        void runScheduleMutation('shanhai.schedule.delete', { id });
+      },
+    }),
+    [
+      scheduleTasks,
+      scheduleRuns,
+      scheduleSelectedId,
+      scheduleBusy,
+      scheduleError,
+      scheduleFormVisible,
+      scheduleWsRoot,
+      loadScheduleHistory,
+      runScheduleMutation,
+    ],
+  );
+
+  useEffect(() => {
+    void refreshSchedules();
+  }, [refreshSchedules]);
+
   const merged = useMemo<AppProps>(() => {
     if (!state) {
       // 没 store：维持基线
       return {
         ...emptyProps,
         ...permissionProps,
+        ...scheduleProps,
         onSend: () => undefined,
         onSelectSession: () => undefined,
         onCreateSession: () => undefined,
@@ -1487,6 +1656,7 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
         : null;
     return {
       ...emptyProps,
+      ...scheduleProps,
       activeSessionId: activeId,
       busy: state.busy,
       // P0：per-session 运行态（InputBox / ModelSwitcher 用这个，不用全局 busy）
@@ -1650,6 +1820,8 @@ export function AppPropsBootstrap({ api, emptyProps }: AppPropsBootstrapProps): 
   }, [
     emptyProps,
     actions,
+    // §10.6 v2：定时任务域注入字段（新值 → 需重算 merged）
+    scheduleProps,
     state,
     sessionDashboardState,
     checkpoints,

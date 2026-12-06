@@ -18,7 +18,6 @@ import type { PermissionState } from '../store/permission-store.ts';
 import type { SessionState } from '../store/session-store.ts';
 import type { SkillsState } from '../store/skills-store.ts';
 import { applyStoreToProps } from '../store/store-to-props.ts';
-import type { TaskState } from '../store/task-store.ts';
 import type { TraceState } from '../store/trace-store.ts';
 
 /** §0.1 hard rule 9：空操作兜底（防止 reducer / hook callback 抛错） */
@@ -52,7 +51,7 @@ export function selectPermissions(p: AppProps, permissionStore: PermissionState 
   //   pendingPermission + actions 保持 AppProps。
   //   pendingPermission 是 session 域的 runtime 事件（permission.requested）；
   //   留 C+ 后续卡按需扩展 session reducer。
-  const merged = applyStoreToProps(p, null, null, null, permissionStore);
+  const merged = applyStoreToProps(p, null, null, permissionStore);
   return {
     data: {
       pendingPermission: p.pendingPermission,
@@ -83,37 +82,10 @@ export function selectPermissions(p: AppProps, permissionStore: PermissionState 
   };
 }
 
-export function selectTasks(p: AppProps, taskStore: TaskState | null = null) {
-  // §C+.2：task 域（tasks / selectedTaskId / taskHistory / taskBusy / taskError /
-  //   taskWizardVisible）走 store 投影；actions / 其它保持 AppProps。
-  //   session 域由 selectSession 处理；这里不传 sessionStore（null）。
-  const merged = applyStoreToProps(p, null, taskStore);
-  return {
-    data: {
-      tasks: merged.tasks ?? [],
-      selectedTaskId: merged.selectedTaskId ?? null,
-      history: merged.taskHistory ?? [],
-      wizardVisible: merged.taskWizardVisible ?? false,
-    },
-    busy: merged.taskBusy ?? false,
-    error: merged.taskError ?? null,
-    actions: {
-      onSelect: p.onSelectTask,
-      onOpenWizard: p.onOpenTaskWizard,
-      onCloseWizard: p.onCloseTaskWizard,
-      onCreate: p.onCreateTask,
-      onPause: p.onPauseTask,
-      onResume: p.onResumeTask,
-      onCancel: p.onCancelTask,
-      onTrigger: p.onTriggerTask,
-    },
-  };
-}
-
 export function selectSkills(p: AppProps, skillsStore: SkillsState | null = null) {
   // §C+.6：skills 域（catalog / originFilter / counts / busy / error）走 store 投影；
   //   actions 保持 AppProps。
-  const merged = applyStoreToProps(p, null, null, null, null, skillsStore);
+  const merged = applyStoreToProps(p, null, null, null, skillsStore);
   return {
     data: {
       catalog: merged.skillsCatalog ?? [],
@@ -137,7 +109,7 @@ export function selectMcp(p: AppProps, mcpStore: McpState | null = null) {
   // §C+.3：mcp 域（servers / showAdd / expandedServerId / toolsByServer / busy / error /
   //   addBusy / addError / toolsBusyByServer / toolsErrorByServer）走 mcp store 投影；
   //   actions 保持 AppProps。
-  const merged = applyStoreToProps(p, null, null, mcpStore);
+  const merged = applyStoreToProps(p, null, mcpStore);
   return {
     data: {
       servers: merged.mcpServers ?? [],
@@ -169,7 +141,7 @@ export function selectDashboard(p: AppProps, dashboardV2Store: DashboardV2State 
   // §C+.7：dashboard v2 域（scope / byRole / byModel / cacheHitSeries / budgetStatus /
   //   busy / error）走 store 投影；legacy dashboard 保持 AppProps。
   //   actions 保持 AppProps。
-  const merged = applyStoreToProps(p, null, null, null, null, null, dashboardV2Store);
+  const merged = applyStoreToProps(p, null, null, null, null, dashboardV2Store);
   return {
     data: {
       legacy: p.dashboard,
@@ -187,7 +159,7 @@ export function selectDashboard(p: AppProps, dashboardV2Store: DashboardV2State 
 export function selectTrace(p: AppProps, traceStore: TraceState | null = null) {
   // §C+.8：trace 域（runId / spans / selectedSpanId / detail / busy / error）走 trace store 投影；
   //   actions 保持 AppProps。
-  const merged = applyStoreToProps(p, null, null, null, null, null, null, traceStore);
+  const merged = applyStoreToProps(p, null, null, null, null, null, traceStore);
   return {
     data: {
       runId: merged.traceRunId ?? '',
@@ -239,7 +211,7 @@ export type YoloRiskItemAlias = YoloRiskItem;
 // 别名：useXxx.ts 中 export type { UseXxxResult } 需要
 export type UseSessionResult = ReturnType<typeof selectSession>;
 export type UsePermissionsResult = ReturnType<typeof selectPermissions>;
-export type UseTasksResult = ReturnType<typeof selectTasks>;
+// （原 UseTasksResult 已随 §10.6 v1 task 域下线移除；定时任务无 store、无 selector）
 export type UseSkillsResult = ReturnType<typeof selectSkills>;
 export type UseMcpResult = ReturnType<typeof selectMcp>;
 export type UseDashboardResult = ReturnType<typeof selectDashboard>;

@@ -3,8 +3,8 @@
  *
  * 目标：
  *   - 不依赖第三方 commander/yargs（无网络安装的纯净环境）
- *   - 暴露 `version` / `help` / `doctor --dry-run` / `run` / `session` / `task`
- *     六个最小可运行子命令（SPEC §17.1 共 16 个；本卡先落地 3 个高频骨架）
+ *   - 暴露 `version` / `help` / `doctor --dry-run` / `run` / `session` 等
+ *     最小可运行子命令（SPEC §17.1；`task` 骨架已随 §10.6 v1 下线移除）
  *   - 子命令解析遵守 SPEC §17.1「四种输出格式」与退出码约定
  *
  * 用法：
@@ -14,7 +14,6 @@
  *   $ shanhai doctor --dry-run  # 环境自检（不写盘、不调用网络）
  *   $ shanhai run "实现 xxx"
  *   $ shanhai session list
- *   $ shanhai task list
  */
 
 import { createHash, randomUUID } from 'node:crypto';
@@ -44,18 +43,9 @@ import {
   workspaceBusyMessage,
 } from '@shanhai/kernel';
 import {
-  formatDescribe,
-  McpBridge,
-  parsePromptTokens,
   resolveActiveCatalogEntry,
   resolveWindowTokensFromCatalog,
 } from '@shanhai/plugins';
-import {
-  attachMcpTools,
-  buildSkillsWiring,
-  type McpPromptSourceLike,
-  resolveMcpPromptPrefix,
-} from './runtime-wiring.ts';
 import { OpenAiCompatibleProvider } from '@shanhai/providers';
 import { closeDb, openDb, SessionRepository } from '@shanhai/storage';
 import { runExportBundle } from './bundle.ts';
@@ -78,12 +68,10 @@ import { runDoctor } from './doctor.ts';
 import {
   buildServerConfig,
   describeServer,
-  ensureBrowserServer,
   findServer,
   loadMcpConfig,
   type McpConfigFile,
   removeServer,
-  resolveBrowserHostLaunch,
   saveMcpConfig,
   upsertServer,
 } from './mcp-config.ts';
@@ -99,6 +87,11 @@ import {
   runMissionTask,
 } from './mission-run.ts';
 import { createStdioPermissionBroker } from './permission-control.ts';
+import {
+  attachMcpTools,
+  buildSkillsWiring,
+  resolveMcpPromptPrefix,
+} from './runtime-wiring.ts';
 import { MISSION_PROTOCOL_VERSION, MISSION_RESULT_SCHEMA_VERSION, VERSION } from './version.ts';
 
 // §19 M5-04：onCheckpointRestore 钩子的项目键（CLI 旧固定 'default'，
@@ -1438,18 +1431,6 @@ function parseSessionStatus(
   ] as const;
   if ((allowed as readonly string[]).includes(input)) return input as never;
   return undefined;
-}
-
-async function runTaskList(): Promise<{
-  command: string;
-  tasks: Array<unknown>;
-  hint: string;
-}> {
-  return {
-    command: 'task list',
-    tasks: [],
-    hint: 'task schema awaits M5-10; shanhai task list stays skeleton until then',
-  };
 }
 
 // ─── §44 status 命令实现 ─────────────────────────────────────────────────
@@ -3589,33 +3570,6 @@ const program: CommandSpec[] = [
       }
     },
   },
-  {
-    name: 'task',
-    description: '任务管理（list/create/cancel）',
-    flags: {
-      '--cron': { type: 'string', description: 'cron 表达式（create 时必填）' },
-    },
-    async run(cmd) {
-      // M5-13.1：dispatch 子动作 list/create/cancel/trigger
-      const sub = cmd.args[0];
-      const cron = (cmd.flags['--cron'] as string | undefined) ?? null;
-      switch (sub) {
-        case 'list': {
-          const out = await runTaskList();
-          return emit(out);
-        }
-        default:
-          return emit({
-            command: 'task',
-            status: 'skeleton',
-            sub: sub ?? null,
-            supported: ['list'],
-            cron,
-            hint: 'only "task list" wired in M5-13.1; create/cancel/trigger await M5-13.2',
-          });
-      }
-    },
-  },
   // ─── §19 M5-13 + §44：status 命令 ─────────────────────────────────────
   //   显示运行时状态：index 计数 / provider / budget / 默认 profile
   //   实现要点：不 bootstrap runtime；只读 DB + config + env
@@ -3971,9 +3925,9 @@ const program: CommandSpec[] = [
   //   daemon status：读 state file + 探活 pid → running/stopped + stale
   //   daemon run：内部子命令——daemon 进程入口（不暴露给普通用户）
   //
-  //   §10.6 「cron 任务由内核 croner 调度器驱动，要求 Runtime 进程存活
+  //   §10.6 v2「定时任务由内核 scheduleService 驱动，要求 Runtime 进程存活
   //   （Electron 应用运行中，或 CLI 以 shanhai daemon 常驻）」—— daemon run 子进程
-  //   启动 bootstrapRuntime + taskScheduler.start()，并监听 SIGTERM/SIGINT 优雅收口。
+  //   启动 bootstrapRuntime（内部即启动 scheduleService），并监听 SIGTERM/SIGINT 优雅收口。
   //
   //   不引入 systemd / pm2 等第三方依赖（§3.5 白名单）。
   //   按 §13.4 纪律：每个 dispatcher 拆 helper 保持 cognitive complexity ≤ 15。
@@ -4014,7 +3968,8 @@ const program: CommandSpec[] = [
       }
       const workspace = (cmd.flags['--workspace'] as string | undefined) ?? cmd.globals.cwd;
       const dataDir = cmd.globals.dataDir ?? join(workspace, '.shanhai');
-      const tokenRaw = (cmd.flags['--token'] as string | undefined) ?? process.env['SHANHAI_SERVE_TOKEN'];
+      const tokenRaw =
+        (cmd.flags['--token'] as string | undefined) ?? process.env['SHANHAI_SERVE_TOKEN'];
       const token = tokenRaw !== undefined && tokenRaw.length > 0 ? tokenRaw : null;
       const permissionModeRaw = cmd.flags['--permission-mode'] as string | undefined;
       const permissionMode =

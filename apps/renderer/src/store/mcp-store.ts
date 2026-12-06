@@ -16,8 +16,9 @@
  *    - 'setToolsBusy' / 'setToolsError': 切某 serverId 的 tools busy / error
  *    - 'reset'
  *
- *  与 task-store 的差异：mcp 数据是 nested（servers / toolsByServer / busyByServer），
+ *  mcp 数据是 nested（servers / toolsByServer / busyByServer），
  *  reducer 内部维护 keyed Map 形态以避免 N² 更新。
+ *  （原 task-store 已随 §10.6 v1 下线移除，不再有对照域。）
  */
 import type { McpServerListEntryView, McpToolView } from '../app/mcp-settings-panel.tsx';
 import { createDomainStore, type DomainStore } from './create-domain-store.ts';

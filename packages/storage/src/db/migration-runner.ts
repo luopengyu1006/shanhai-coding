@@ -18,6 +18,8 @@ import { MIGRATION_016_USAGE_CACHEABLE_TOKENS_SQL } from './migrations/016_usage
 import { MIGRATION_017_TURN_CHECKPOINT_ASK_SQL } from './migrations/017_turn_checkpoint_ask.ts';
 import { MIGRATION_018_REMOTE_SQL } from './migrations/018_remote.ts';
 import { MIGRATION_019_SKIN_SQL } from './migrations/019_skin.ts';
+import { MIGRATION_020_SCHEDULE_V2_SQL } from './migrations/020_schedule_v2.ts';
+import { MIGRATION_021_DROP_TASK_QUEUE_V1_SQL } from './migrations/021_drop_task_queue_v1.ts';
 
 export interface Migration {
   version: number;
@@ -136,6 +138,19 @@ export const MIGRATIONS: readonly Migration[] = [
     version: 19,
     description: 'skin',
     sql: MIGRATION_019_SKIN_SQL,
+  },
+  // §10.6 v2：多规则定时任务（after/at/every/daily/weekly/cron + 显式时区 + 交付历史）
+  {
+    version: 20,
+    description: 'schedule_v2',
+    sql: MIGRATION_020_SCHEDULE_V2_SQL,
+  },
+  // §10.6 v1 下线：DROP 旧 TaskQueue 两张表（task_schedule / task_run）。
+  //   v2 已覆盖全部能力；删除前两库实测 0 行、生产入口全部不可达。
+  {
+    version: 21,
+    description: 'drop_task_queue_v1',
+    sql: MIGRATION_021_DROP_TASK_QUEUE_V1_SQL,
   },
 ];
 

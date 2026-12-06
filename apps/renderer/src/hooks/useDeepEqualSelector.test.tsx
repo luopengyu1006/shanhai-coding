@@ -1,35 +1,35 @@
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
-import { createTaskStore, type TaskState } from '../store/task-store.ts';
+import { createMcpStore, type McpState } from '../store/mcp-store.ts';
 import { useDeepEqualSelector } from './useDeepEqualSelector.ts';
 
 describe('hooks/useDeepEqualSelector', () => {
   it('store=null + fallbackState → 走 selector(fallbackState)，并缓存派生值', () => {
-    const fallback: TaskState = { ...createTaskStore().getState() };
+    const fallback: McpState = { ...createMcpStore().getState() };
     const Probe = () => {
-      const tasks = useDeepEqualSelector<TaskState, TaskState['tasks']>(
+      const servers = useDeepEqualSelector<McpState, McpState['servers']>(
         null,
-        (s) => s.tasks,
+        (s) => s.servers,
         fallback,
       );
-      return <div data-len={String(tasks.length)} />;
+      return <div data-len={String(servers.length)} />;
     };
     const html = renderToStaticMarkup(<Probe />);
     expect(html).toContain('data-len="0"');
   });
 
   it('store 提供 + selector 派生相同内容 → 返同引用（引用稳定）', () => {
-    const store = createTaskStore();
+    const store = createMcpStore();
     // store 一次 dispatch 后 selector 派生的内容就稳定
-    store.dispatch({ type: 'list/set', tasks: [] });
-    const lastSelectedRef: { current: TaskState['tasks'] | null } = { current: null };
+    store.dispatch({ type: 'list/set', servers: [] });
+    const lastSelectedRef: { current: McpState['servers'] | null } = { current: null };
     const Probe = () => {
-      const tasks = useDeepEqualSelector<TaskState, TaskState['tasks']>(store, (s) => s.tasks, {
+      const servers = useDeepEqualSelector<McpState, McpState['servers']>(store, (s) => s.servers, {
         ...store.getState(),
       });
       // 多次"重渲染"模拟：ref 缓存应该稳定返旧引用
-      lastSelectedRef.current = tasks;
-      return <div data-len={String(tasks.length)} />;
+      lastSelectedRef.current = servers;
+      return <div data-len={String(servers.length)} />;
     };
     // 第一次 render
     const html1 = renderToStaticMarkup(<Probe />);
@@ -48,14 +48,15 @@ describe('hooks/useDeepEqualSelector', () => {
     //   listener（因为 store 内部 Object.is 比较 state 必新对象）。
     //   派生层"渲染跳过"是 useSyncExternalStore getSnapshot 返同引用让 React 跳过 re-render。
     //   这单测仅 smoke test useSyncExternalStore 仍能拿到 store 状态。
-    const store = createTaskStore();
-    store.dispatch({ type: 'setWizard', visible: true });
+    //   （原 task-store 素材已随 §10.6 v1 下线移除，换 mcp-store 同型覆盖。）
+    const store = createMcpStore();
+    store.dispatch({ type: 'setShowAdd', visible: true });
     let observed: boolean | null = null;
     const Probe = () => {
-      const wizard = useDeepEqualSelector<TaskState, boolean>(store, (s) => s.wizardVisible, {
+      const showAdd = useDeepEqualSelector<McpState, boolean>(store, (s) => s.showAdd, {
         ...store.getState(),
       });
-      observed = wizard;
+      observed = showAdd;
       return null;
     };
     renderToStaticMarkup(<Probe />);
