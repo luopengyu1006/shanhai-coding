@@ -104,6 +104,21 @@ export const PROTECTED_TERMINAL_TOOL_PATTERN = /^terminal_(create|send|read)$/u;
  *   同型事故谱系：2026-11-18 附件链、2026-11-19 终端链 —— 本条补齐第三条。
  *   根治方案见 ADR-0096（渐进披露 + 预算分池），本条为 Phase 0 止血。
  */
+/**
+ * 2026-12-06（bili-radar 插件实测）：用户显式启用的插件工具（origin='plugin'）
+ *   不允许被 schema 预算静默裁掉。
+ *   背景：maxSchemaTokens=6000 下，19 个受保护的 MCP 浏览器工具（约三千 token）
+ *   + 内置工具即逼近上限；插件工具经 onAfterBoot 后注册、无 INTENT_TOOL_MAP
+ *   加成，按分数排序落在裁剪区 —— 实测 bili-radar 六件工具被裁掉五件，
+ *   且因同分按注册顺序从前往后砍，恰好只剩最后注册的 bili_creator_list
+ *   （两个会话复现同一指纹）。模型在会话中反复自述 "The tool only has
+ *   bili_creator_list"，转而 grep 磁盘 / 解 app.asar 找数据。
+ *   与浏览器链同论：插件是用户在 config.json 里显式 enabled 的 opt-in 能力，
+ *   被裁 = 功能凭空消失且零信号。根治仍是 ADR-0096（渐进披露 + 预算分池），
+ *   本条为 Phase 0 止血（同型事故谱系第五条）。
+ */
+export const isProtectedPluginTool = (t: Tool): boolean => t.manifest.origin === 'plugin';
+
 export const PROTECTED_HUMAN_INPUT_TOOL_PATTERN = /^(ask_user|finish_run)$/u;
 
 export const INTENT_TOOL_MAP: Record<string, readonly string[]> = {
@@ -235,7 +250,10 @@ export class ToolRegistry {
             !PROTECTED_TERMINAL_TOOL_PATTERN.test(t.manifest.name) &&
             // 2026-11-20：人机交互链同理 —— ask_user 被裁 = 模型丧失提问手段，
             //   finish_run 被裁 = run 无收尾契约（见 PROTECTED_HUMAN_INPUT_TOOL_PATTERN）。
-            !PROTECTED_HUMAN_INPUT_TOOL_PATTERN.test(t.manifest.name),
+            !PROTECTED_HUMAN_INPUT_TOOL_PATTERN.test(t.manifest.name) &&
+            // 2026-12-06：用户显式启用的插件工具同理 —— 被裁 = 插件功能凭空消失
+            //   且零信号（见 isProtectedPluginTool 注释）。
+            !isProtectedPluginTool(t),
         )
         .map((t) => ({ tool: t, score: scoreIntent(t.manifest, criteria.intent, criteria.stage) }))
         .sort((a, b) => a.score - b.score);

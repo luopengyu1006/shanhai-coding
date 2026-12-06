@@ -414,4 +414,64 @@ describe('2026-11-20：人机交互链工具不被 schema 预算裁剪', () => {
     expect(PROTECTED_HUMAN_INPUT_TOOL_PATTERN.test('report_progress')).toBe(false);
     expect(PROTECTED_HUMAN_INPUT_TOOL_PATTERN.test('todo_write')).toBe(false);
   });
+
+  it('插件工具（origin=plugin）在预算裁剪下全量保留（回归：bili-radar 五件被裁事故）', () => {
+    // 事故复现（2026-12-06）：内置 + 19 个 MCP 浏览器工具逼近 6000 预算，
+    //   插件工具（后注册、无 INTENT 加成）按同分注册序被从前往后裁 ——
+    //   bili-radar 六件只剩最后注册的 bili_creator_list，模型自述
+    //   “The tool only has bili_creator_list”。
+    const r = new ToolRegistry();
+    const big = {
+      inputSchema: { type: 'object', description: 'x'.repeat(4_000) },
+    } as Partial<ToolManifest>;
+    const stages = ['explore', 'implement', 'verify'];
+    // 挤占者：受保护的大 schema MCP 工具（不可裁，纯占预算）
+    for (const name of [
+      'mcp__browser__browser_navigate',
+      'mcp__browser__browser_snapshot',
+      'mcp__browser__browser_click',
+      'mcp__browser__browser_type',
+      'mcp__browser__browser_press',
+    ]) {
+      r.register(tool(name, 'read', stages, ['mcp'], big));
+    }
+    // 同分干扰项（builtin origin、可裁）
+    for (const name of ['filler_a', 'filler_b', 'filler_c']) {
+      r.register(tool(name, 'read', stages, [], big));
+    }
+    // 当事人：插件工具（先注册的反而先被裁 —— 断言全保留）
+    for (const name of [
+      'bili_creator_add',
+      'bili_sync',
+      'bili_trending_scan',
+      'bili_content_search',
+      'bili_creator_discover',
+      'bili_creator_list',
+    ]) {
+      r.register(
+        tool(name, 'read', stages, [], {
+          ...big,
+          origin: 'plugin',
+        }),
+      );
+    }
+
+    const res = r.select(makeDefaultCriteria({ maxSchemaTokens: 1_000 as never }));
+    const names = res.tools.map((t) => t.manifest.name);
+    // 六件插件工具一件不落
+    for (const name of [
+      'bili_creator_add',
+      'bili_sync',
+      'bili_trending_scan',
+      'bili_content_search',
+      'bili_creator_discover',
+      'bili_creator_list',
+    ]) {
+      expect(names).toContain(name);
+    }
+    // 而无保护的 filler 允许被裁（保护是有边界的，不是全体放行）
+    expect(names).not.toContain('filler_a');
+    expect(names).not.toContain('filler_b');
+    expect(names).not.toContain('filler_c');
+  });
 });
