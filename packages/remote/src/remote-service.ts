@@ -114,6 +114,8 @@ export class RemoteService {
   private readonly progress = new Map<string, ProgressState>();
   private readonly partialAnswers = new Map<string, Record<string, string>>();
   private readonly lastMessageByThread = new Map<string, string>();
+  /** §remote-tool-name：toolCallId → 工具名（completed 事件不带 name，需从 started 查） */
+  private readonly toolNames = new Map<string, string>();
   /** §remote-user-input：新会话的首条用户输入（ProgressState 尚未创建时暂存于此，
    *   首次 ensureProgressState 时取走，保证第一张进度卡就展示「你刚发的内容」）。 */
   private readonly pendingUserInput = new Map<string, string>();
@@ -1113,9 +1115,18 @@ export class RemoteService {
         this.appendLine(sessionId, '▶ 开始运行');
         break;
       case 'tool.call.started':
-      case 'tool.call.completed':
-        // §remote-card-clean：卡片不展示工具调用细节（避免刷屏），只保留阶段与待办
+        this.toolNames.set(event.toolCallId, event.name);
+        this.appendLine(sessionId, `🔧 ${event.name}`);
         break;
+      case 'tool.call.completed': {
+        const name = this.toolNames.get(event.toolCallId) ?? 'tool';
+        this.toolNames.delete(event.toolCallId);
+        this.appendLine(
+          sessionId,
+          `${event.isError ? '❌' : '✅'} ${name}${event.durationMs > 0 ? ` (${Math.round(event.durationMs / 1000)}s)` : ''}`,
+        );
+        break;
+      }
       case 'todo.updated': {
         const done = event.items.filter((i) => String(i.status) === 'completed').length;
         this.appendLine(sessionId, `☑ 待办 ${done}/${event.items.length}`);

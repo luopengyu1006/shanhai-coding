@@ -6,6 +6,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { asSessionId, type IsoTimestamp, type SessionId } from '@shanhai/contracts';
+import { TurnSnapshotStore } from '@shanhai/guard';
 import { afterEach, describe, expect, it } from 'vitest';
 import { TurnCheckpointService } from './turn-checkpoint-service.ts';
 
@@ -1308,6 +1309,63 @@ describe('TurnCheckpointService', () => {
 
     // 独占工作区不做归属裁剪 → 回退能力与修改前完全一致
     expect(read(ws, 'dist.txt')).toBe('v0');
+  });
+
+  it('L2：本轮新产生的超大文件 → 预检标注 conflict、如实披露，回退后保持当前内容（不静默丢失）', async () => {
+    const ws = temp('sh-turn-ws-');
+    const dataDir = temp('sh-turn-data-');
+    write(ws, 'a.txt', 'a0');
+    const events = fakeEvents();
+    // 真实影子仓库 + 极小阈值（64B），让「超大文件」在测试里可控出现
+    const store = new TurnSnapshotStore({
+      storageDir: join(dataDir, 'checkpoints'),
+      largeFileThresholdBytes: 64,
+    });
+    const { service } = makeService({ dataDir, events, git: store });
+    const sid = asSessionId('s_oversize');
+
+    const seqBefore = events.append(sid, { type: 'session.created', at: ts() });
+    const seqUser = appendUser(events, sid, '生成一个大模型文件');
+    const cpId = service.beginTurn({
+      sessionId: sid,
+      workspaceRoot: ws,
+      promptAnchorSeq: seqUser,
+      truncateToSeq: seqBefore,
+      inputText: '生成一个大模型文件',
+    });
+    // 不透明写入（生成脚本）→ 触发 pre 捕获
+    await service.barrier.beforeWrite({
+      sessionId: sid,
+      runId: 'r1' as never,
+      workspaceRoot: ws,
+      toolName: 'run_command',
+      permission: 'execute',
+      args: { command: 'python gen.py' },
+    });
+    const big = 'X'.repeat(200);
+    write(ws, 'model.bin', big);
+    await service.finalizeTurn({ sessionId: sid, runId: 'r1' as never, workspaceRoot: ws });
+
+    // 预检：如实标注 conflict（保持当前内容），不把它算成可正常回退的路径
+    const plan = await service.plan(sid, cpId);
+    expect(plan.canRollback).toBe(true);
+    expect(plan.files).toEqual([{ path: 'model.bin', action: 'conflict' }]);
+    expect(plan.conflicts).toEqual(['model.bin']);
+    expect(plan.blockedReason).toMatch(/合并冲突/);
+    expect(plan.blockedReason).toMatch(/超大\/异常文件内容未纳入快照/);
+
+    // 不勾风险确认不能回退；强制回退保留该文件（内容未快照，绝不自动还原/删除）
+    await expect(
+      service.rollback({ sessionId: sid, checkpointId: cpId, confirm: true }),
+    ).rejects.toThrow(/存在冲突/);
+    const result = await service.rollback({
+      sessionId: sid,
+      checkpointId: cpId,
+      confirm: true,
+      force: true,
+    });
+    expect(result.conflicts).toEqual(['model.bin']);
+    expect(read(ws, 'model.bin')).toBe(big);
   });
 });
 

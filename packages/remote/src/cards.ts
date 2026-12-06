@@ -419,39 +419,39 @@ export function buildProgressCard(input: {
   queuedCount?: number;
 }): FeishuCard {
   // §remote-card-simple：结束后只留「会话 + 按钮」，过程信息（阶段/思考/生成中/上下文）全部收起
-  const elements: CardElement[] = [
-    md(`会话：**${clip(input.title, 80)}**\n项目：\`${clip(input.workspace, 200)}\``),
-  ];
-  // §remote-user-input：展示用户最近发的内容，让用户确认「我发的话被收到了」
+  const elements: CardElement[] = [];
+  // §remote-dynamic-title：有用户最近输入时，用它做标题（而非创建时的会话标题）
   const userInput = input.lastUserInput?.trim() ?? '';
   if (userInput.length > 0) {
-    elements.push(md(`**你刚发的内容**：\n\`\`\`\n${clip(userInput, 1_000)}\n\`\`\``));
+    elements.push(md(`**${clip(userInput, 80)}**\n项目：\`${clip(input.workspace, 200)}\``));
+  } else {
+    elements.push(
+      md(`会话：**${clip(input.title, 80)}**\n项目：\`${clip(input.workspace, 200)}\``),
+    );
   }
   if (input.running) {
-    elements.push({ tag: 'hr' }, md(clip(input.lines.slice(-14).join('\n'), 2_000)));
+    elements.push({ tag: 'hr' }, md(clip(input.lines.slice(-10).join('\n'), 1_200)));
     // §remote-lines-truncate：被截断的早期进度行放进折叠面板，不静默丢弃
-    if (input.lines.length > 14) {
-      const older = input.lines.slice(0, input.lines.length - 14);
+    if (input.lines.length > 10) {
+      const older = input.lines.slice(0, input.lines.length - 10);
       elements.push(
         collapsible(`更早的进度（${older.length} 条，点开查看）`, older.join('\n'), false),
       );
     }
     const thinking = input.streamThinking?.trim() ?? '';
     if (thinking.length > 0) {
-      // 思考过程：默认折叠，点开可见最近一段（尾部窗口，控制整卡体积）
       elements.push(
         collapsible(
-          `思考中…（已生成 ${thinking.length} 字，点开查看最近内容）`,
-          `\`\`\`\n${tail(thinking, 1_200)}\n\`\`\``,
+          `思考中…（${thinking.length} 字）`,
+          `\`\`\`\n${tail(thinking, 600)}\n\`\`\``,
           false,
         ),
       );
     }
     const streamText = input.streamText?.trim() ?? '';
     if (streamText.length > 0) {
-      // 阶段性摘要：最新生成内容（尾部），不刷屏
       elements.push({ tag: 'hr' });
-      elements.push(md(`**生成中…**\n\`\`\`\n${clip(streamText.slice(-1_800), 1_800)}\n\`\`\``));
+      elements.push(md(`**生成中…**\n\`\`\`\n${clip(streamText.slice(-1_000), 1_000)}\n\`\`\``));
     }
     // §remote-queue：排队中的消息条数
     const queued = input.queuedCount ?? 0;

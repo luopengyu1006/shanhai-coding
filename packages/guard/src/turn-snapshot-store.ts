@@ -47,6 +47,23 @@ export interface TurnSnapshotCommit {
   fileCount: number;
   /** true = 与父提交树完全相同，复用了父 commit（没有新对象） */
   reused: boolean;
+  /**
+   * 本次捕获中被排除、内容未入库的路径（如实披露，不静默）。
+   *   * oversize   — 新增/变更文件超过 largeFileThresholdBytes，内容不入对象库；
+   *     已跟踪文件树里保留最后一次入库的旧版本，新文件则完全不进树。
+   *   * index_error — 路径无法被 git 索引（典型：嵌套的空壳 git 仓库），
+   *     自动排除后重试成功（P1 自愈）。
+   */
+  excluded: SnapshotExclusion[];
+}
+
+/** 快照捕获中的「诚实降级」条目：内容没进快照，但路径/大小/原因要交代清楚 */
+export interface SnapshotExclusion {
+  /** 工作区相对路径（git 风格 `/` 分隔，末尾不带 `/`） */
+  path: string;
+  /** 文件当前体积（未知 = null，如目录/异常路径） */
+  bytes: number | null;
+  reason: 'oversize' | 'index_error';
 }
 
 export interface SnapshotPathDiff {
@@ -69,6 +86,12 @@ export interface TurnSnapshotStoreOptions {
   excludes?: readonly string[];
   /** 单文件参与三方合并的上限（字节）；超过则视为冲突，避免大文件卡住 */
   maxMergeBytes?: number;
+  /**
+   * L2 大文件阈值（字节）：新增/变更文件 ≥ 阈值时内容不入对象库，
+   *   登记 excluded、回退计划如实标注（未变的大文件零成本，不受影响）。
+   *   0 = 禁用（行为与旧版完全一致）。默认 100MB。
+   */
+  largeFileThresholdBytes?: number;
   /** 单条 git 子进程的超时（毫秒）；超时即 kill，避免整个程序被 git 卡死 */
   gitTimeoutMs?: number;
   /** 触发对象回收的松散对象数量阈值（超过才做） */
@@ -118,6 +141,9 @@ const STALE_LOCK_MS = 10 * 60 * 1000;
 
 const DEFAULT_MAX_MERGE_BYTES = 2 * 1024 * 1024;
 
+/** L2 默认阈值：100MB。模型/数据集/打包产物级；正常源码与文档永远够不到 */
+const DEFAULT_LARGE_FILE_THRESHOLD_BYTES = 100 * 1024 * 1024;
+
 /**
  * 单条 git 子进程的超时上限（毫秒）。
  *   没有超时的话，git 一旦卡住（巨量文件 / 网络盘 / 残留 index.lock），
@@ -159,6 +185,41 @@ const DEFAULT_GC_GRACE_MINUTES = 10;
 const ADD_INDEX_ERROR =
   /unable to index file|failed to insert into database|insufficient permission/i;
 
+/**
+ * P1（2026-12 tela 事故）：`git add` 对「无法索引的路径」的硬错误特征。
+ *   典型形态：工作区里有嵌套的空壳 git 仓库（git init 后零提交、HEAD 指向
+ *   不存在的分支），`git add -A` 无法解析出 gitlink SHA → exit 1 →
+ *   写前栅栏 fail-closed → 该会话所有写操作被永久阻断（实测连续失败 112 次）。
+ *   自愈策略：解析出问题路径 → pathspec 排除后重试 → 成功则如实登记 exclusions。
+ */
+const NESTED_REPO_CHECKED_OUT = /'([^']+)' does not have a commit checked out/;
+const UNABLE_TO_INDEX = /unable to index file '([^']+)'/;
+
+/** 从 stderr 解析「无法索引」的路径（去重、去尾部斜杠、归一化 `/`） */
+function parseUnindexablePaths(stderr: string): string[] {
+  const out = new Set<string>();
+  for (const re of [NESTED_REPO_CHECKED_OUT, UNABLE_TO_INDEX]) {
+    const rx = new RegExp(re.source, 'g');
+    let m: RegExpExecArray | null = rx.exec(stderr);
+    while (m !== null) {
+      const p = (m[1] ?? '').replace(/\\/g, '/').replace(/\/+$/, '').trim();
+      if (p.length > 0) out.add(p);
+      m = rx.exec(stderr);
+    }
+  }
+  return [...out];
+}
+
+/** pathspec 排除语法：按字面处理路径（不展开 glob），git 1.9+ 支持 */
+function excludePathspec(path: string): string {
+  return `:(exclude,literal)${path}`;
+}
+
+/** 归一化为「可在 excluded/pathspec 之间互相比较」的相对路径（去尾部 `/`） */
+function normRel(path: string): string {
+  return normalizeGitPath(path).replace(/\/+$/, '');
+}
+
 class Mutex {
   private tail: Promise<void> = Promise.resolve();
   run<T>(fn: () => Promise<T>): Promise<T> {
@@ -183,6 +244,7 @@ export class TurnSnapshotStore {
   private readonly gitBinary: string;
   private readonly excludes: readonly string[];
   private readonly maxMergeBytes: number;
+  private readonly largeFileThresholdBytes: number;
   private readonly gitTimeoutMs: number;
   private readonly gcLooseObjectThreshold: number;
   private readonly gcLooseSizeThresholdBytes: number;
@@ -199,6 +261,10 @@ export class TurnSnapshotStore {
     this.gitBinary = opts.gitBinary ?? resolveGitBinary();
     this.excludes = [...DEFAULT_EXCLUDES, ...(opts.excludes ?? [])];
     this.maxMergeBytes = opts.maxMergeBytes ?? DEFAULT_MAX_MERGE_BYTES;
+    this.largeFileThresholdBytes =
+      opts.largeFileThresholdBytes === undefined
+        ? DEFAULT_LARGE_FILE_THRESHOLD_BYTES
+        : opts.largeFileThresholdBytes;
     this.gitTimeoutMs = opts.gitTimeoutMs ?? DEFAULT_GIT_TIMEOUT_MS;
     this.gcLooseObjectThreshold = opts.gcLooseObjectThreshold ?? DEFAULT_GC_LOOSE_OBJECT_THRESHOLD;
     this.gcLooseSizeThresholdBytes =
@@ -239,6 +305,12 @@ export class TurnSnapshotStore {
       /** 索引隔离键：同一工作区的不同会话各用一份 index（避免互相污染归属） */
       indexKey: string;
       /**
+       * 树与父提交相同时仍强制新建 commit。
+       *   上层在「本轮发生过大文件排除」时置 true：即使树没变也要新建 commit，
+       *   才能把 exclusions 元信息写进 commit message（回退预检要读它）。
+       */
+      forceNew?: boolean;
+      /**
        * 捕获完成后把 index 复制到另一个 key。
        *   pre 捕获共用 'pre' 索引（跨会话复用 stat 缓存，省掉重复 hash），
        *   再复制给会话自己的索引，供本轮 post 增量捕获使用。
@@ -250,14 +322,14 @@ export class TurnSnapshotStore {
     return this.withLock(repo, async () => {
       await this.ensureRepo(repo);
       const parent = opts.parent === undefined ? await this.head(repo) : opts.parent;
-      await this.add(workspaceRoot, repo, opts.paths ?? null, opts.indexKey);
+      const excluded = await this.add(workspaceRoot, repo, opts.paths ?? null, opts.indexKey);
       if (opts.copyIndexTo) this.copyIndex(repo, opts.indexKey, opts.copyIndexTo);
       const tree = await this.writeTree(repo, opts.indexKey);
       const fileCount = await this.countTree(repo, tree);
-      if (parent) {
+      if (parent && !opts.forceNew) {
         const parentTree = await this.commitTree(repo, parent);
         if (parentTree === tree) {
-          return { commit: parent, tree, fileCount, reused: true };
+          return { commit: parent, tree, fileCount, reused: true, excluded };
         }
       }
       const args = ['commit-tree', tree, '-m', opts.message];
@@ -274,7 +346,7 @@ export class TurnSnapshotStore {
           { gitDir: repo },
         );
       }
-      return { commit, tree, fileCount, reused: false };
+      return { commit, tree, fileCount, reused: false, excluded };
     });
   }
 
@@ -313,7 +385,10 @@ export class TurnSnapshotStore {
       if (opts?.copyFromIndexKey) {
         this.copyIndex(repo, opts.copyFromIndexKey, indexKey);
       }
-      await this.add(workspaceRoot, repo, null, indexKey);
+      const excluded = await this.add(workspaceRoot, repo, null, indexKey);
+      if (excluded.length > 0) {
+        this.logger(`[turn-snapshot] verify 树排除 ${excluded.length} 个路径（不参与比对基线）`);
+      }
       const tree = await this.writeTree(repo, indexKey);
       const fileCount = await this.countTree(repo, tree);
       return { tree, fileCount };
@@ -762,39 +837,152 @@ export class TurnSnapshotStore {
     repo: string,
     paths: readonly string[] | null,
     indexKey: string,
-  ): Promise<void> {
+  ): Promise<SnapshotExclusion[]> {
     this.repairStaleIndexLocks(repo);
-    const args = ['add', '-A', '--ignore-errors'];
-    if (paths && paths.length > 0) {
-      args.push('--', ...paths.map(gitPath));
-    } else if (paths && paths.length === 0) {
-      return;
-    } else {
-      args.push('--', '.');
+    const exclusions: SnapshotExclusion[] = [];
+    const excludedPaths = new Set<string>();
+    const record = (list: readonly SnapshotExclusion[]): void => {
+      for (const e of list) {
+        if (excludedPaths.has(e.path)) continue;
+        excludedPaths.add(e.path);
+        exclusions.push(e);
+      }
+    };
+
+    // ── L2 大文件预筛：新增/变更且 ≥ 阈值 → 内容不入对象库，登记后如实披露。
+    //    未变的旧大文件零成本（stat 缓存），不受影响；已删除的路径不参与、照常处理。
+    if (this.largeFileThresholdBytes > 0) {
+      const candidates =
+        paths !== null
+          ? paths.map(normRel)
+          : (await this.changedCandidates(workspaceRoot, repo, indexKey)).map(normRel);
+      record(this.pickOversize(workspaceRoot, candidates));
     }
-    const full = paths === null;
-    const r = await this.runGit(args, { gitDir: repo, workTree: workspaceRoot, indexKey });
+
+    /** 构造并执行 add；extraExcludes = 无法索引的异常路径（P1 自愈重试用） */
+    const run = async (
+      extraExcludes: readonly string[],
+      ignoreErrors: boolean,
+    ): Promise<GitResult> => {
+      const args = ['add', '-A'];
+      if (ignoreErrors) args.push('--ignore-errors');
+      if (paths !== null) {
+        if (paths.length === 0) return { code: 0, stdout: Buffer.alloc(0), stderr: '' };
+        const skip = new Set([...excludedPaths, ...extraExcludes.map(normRel)]);
+        const kept = paths.filter((p) => !skip.has(normRel(p)));
+        if (kept.length === 0) return { code: 0, stdout: Buffer.alloc(0), stderr: '' };
+        args.push('--', ...kept.map(gitPath));
+      } else {
+        const all = [...excludedPaths, ...extraExcludes.map(normRel)];
+        args.push('--', '.', ...all.map(excludePathspec));
+      }
+      return this.runGit(args, { gitDir: repo, workTree: workspaceRoot, indexKey });
+    };
+
+    let r = await run([], true);
     if (r.code !== 0) {
-      throw new Error(`git add failed: ${r.stderr.trim()}`);
-    }
-    if (r.stderr.trim().length > 0) {
+      // P1：解析「无法索引的嵌套仓库/异常路径」→ 排除后严格重试一次（不再吞错误）。
+      //   这是 tela 事故的根因路径：单个空壳仓库毒化整个 add，让该会话所有
+      //   写操作被写前栅栏持续阻断（实测连续失败 112 次）。
+      const bad = parseUnindexablePaths(r.stderr);
+      if (bad.length === 0) {
+        throw new Error(`git add failed: ${r.stderr.trim()}`);
+      }
+      const strict = await run(bad, false);
+      if (strict.code !== 0) {
+        throw new Error(
+          `git add failed: ${strict.stderr.trim() || r.stderr.trim()}` +
+            `；已尝试自动排除异常路径仍失败: ${bad.join(', ')}（请检查工作区是否包含损坏/空壳的嵌套 git 仓库）`,
+        );
+      }
+      record(bad.map((p) => ({ path: p, bytes: null, reason: 'index_error' as const })));
+      this.logger(
+        `[turn-snapshot] 自动排除无法索引的路径并重试成功: ${bad.join(', ')}` +
+          '（通常是工作区里的空壳/损坏嵌套 git 仓库，建议修复或删除）',
+      );
+      r = strict;
+    } else if (r.stderr.trim().length > 0) {
       this.logger(`[turn-snapshot] git add warnings: ${r.stderr.trim().slice(0, 400)}`);
       // --ignore-errors 会把「有文件没能写进对象库」也吞成 exit=0：
       //   这时 index 里仍是旧内容，write-tree 得到的树看起来「没变化」，
       //   capture 会误判 reused（复用父提交），后续回退就拿着过期基线比对。
       //   全量快照遇到这种情况改为严格重试，失败则抛错（上层 fail-closed）。
-      if (full && ADD_INDEX_ERROR.test(r.stderr)) {
-        const strict = await this.runGit(['add', '-A', '--', '.'], {
-          gitDir: repo,
-          workTree: workspaceRoot,
-          indexKey,
-        });
+      //   严格重试也失败时，再做一次「解析异常路径 → 排除重试」的自愈（同 P1）。
+      if (paths === null && ADD_INDEX_ERROR.test(r.stderr)) {
+        let strict = await run([], false);
         if (strict.code !== 0) {
-          throw new Error(`git add failed: ${strict.stderr.trim() || r.stderr.trim()}`);
+          const bad = parseUnindexablePaths(strict.stderr);
+          if (bad.length > 0) {
+            strict = await run(bad, false);
+            if (strict.code === 0) {
+              record(bad.map((p) => ({ path: p, bytes: null, reason: 'index_error' as const })));
+              this.logger(
+                `[turn-snapshot] 严格重试失败，自动排除异常路径后成功: ${bad.join(', ')}`,
+              );
+            }
+          }
+          if (strict.code !== 0) {
+            throw new Error(`git add failed: ${strict.stderr.trim() || r.stderr.trim()}`);
+          }
         }
       }
     }
-    if (full) await this.pruneIgnoredTracked(workspaceRoot, repo, indexKey);
+    if (paths === null) await this.pruneIgnoredTracked(workspaceRoot, repo, indexKey);
+    return exclusions;
+  }
+
+  /**
+   * L2：按阈值筛出「候选中超大的文件」。公开给上层在 post 捕获前预筛，保证排除
+   *   信息能在构建 commit message 之前就位（回退预检靠 message 里的元信息读回）。
+   *   只做 lstat，不读内容。
+   */
+  pickOversize(workspaceRoot: string, candidates: readonly string[]): SnapshotExclusion[] {
+    const out: SnapshotExclusion[] = [];
+    if (this.largeFileThresholdBytes <= 0) return out;
+    for (const p of candidates) {
+      const rel = normRel(p);
+      if (rel === '' || rel === '.' || rel === './') continue;
+      const abs = safeJoin(workspaceRoot, rel);
+      if (!abs) continue;
+      try {
+        const st = statSync(abs);
+        if (st.isFile() && st.size >= this.largeFileThresholdBytes) {
+          out.push({ path: rel, bytes: st.size, reason: 'oversize' });
+        }
+      } catch {
+        // 文件可能刚好被删除/正被重写：不参与排除，交给 add 的正常流程处理
+      }
+    }
+    return out;
+  }
+
+  /**
+   * 全量 add 前枚举「add 将要重新 hash 的路径」= 索引内已跟踪的变更 + 全部未跟踪文件。
+   *   全部走 -z + stat 缓存，不做内容 hash（与 changedPaths 同一套枚举原语）。
+   */
+  private async changedCandidates(
+    workspaceRoot: string,
+    repo: string,
+    indexKey: string,
+  ): Promise<string[]> {
+    const out = new Set<string>();
+    const diff = await this.runGit(
+      ['diff', '--name-only', '-z', '--no-renames', '--ignore-submodules=all', '--'],
+      { gitDir: repo, workTree: workspaceRoot, indexKey },
+    );
+    if (diff.code === 0) {
+      for (const p of splitNulPaths(diff.stdout)) out.add(p);
+    } else {
+      this.logger(`[turn-snapshot] oversize 枚举 diff 失败: ${diff.stderr.trim().slice(0, 200)}`);
+    }
+    const untracked = await this.runGit(
+      ['ls-files', '--others', '--exclude-standard', '-z', '--', '.'],
+      { gitDir: repo, workTree: workspaceRoot, indexKey },
+    );
+    if (untracked.code === 0) {
+      for (const p of splitNulPaths(untracked.stdout)) out.add(p);
+    }
+    return [...out];
   }
 
   /**

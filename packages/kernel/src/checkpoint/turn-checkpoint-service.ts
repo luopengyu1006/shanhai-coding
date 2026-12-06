@@ -34,6 +34,7 @@ import type {
   TurnCheckpointView,
 } from '@shanhai/contracts';
 import { deriveProjectKeyId, normalizeWorkspaceRoot } from '@shanhai/contracts/utils/project-key';
+import type { SnapshotExclusion } from '@shanhai/guard';
 import { isStrictlyReadonlyShellCall, TurnSnapshotStore } from '@shanhai/guard';
 import type {
   EventStore,
@@ -146,6 +147,12 @@ interface ActiveTurn {
   opaqueWrite: boolean;
   /** 本轮是否发生过「真正会改动文件」的调用（严格只读的命令不算） */
   sawFileWrite: boolean;
+  /**
+   * L2：本轮所有「内容未纳入快照」的路径（pre/post 捕获累计）。
+   *   会随 post commit 的 shanhai-meta 行落库，回退预检据此把它们标为 conflict
+   *   （保持当前内容、不自动回退），绝不静默丢失。
+   */
+  exclusions: SnapshotExclusion[];
   /** 轮次起始时刻（ISO）：用于与其它会话的轮次做时间窗重叠判定 */
   createdAt: string;
   failed: boolean;
@@ -169,11 +176,14 @@ const WRITE_PERMISSIONS: ReadonlySet<PermissionTier> = new Set(['write', 'destru
 /**
  * 快照自带的归属元信息（写在影子仓库的 commit message 里，不改 DB schema）。
  *
- * 格式：`shanhai-meta: v1 turn=<turnId> owned=<逗号分隔的工作区相对路径>`
+ * 格式：`shanhai-meta: v1 turn=<turnId> owned=<逗号分隔的工作区相对路径>
+ *                       shared=0|1 opaque=0|1 excluded=<URI 编码的 JSON 数组>`
  *
  * 用途：多会话并发时，回退需要知道「某个文件到底归谁改的」。
  *   * owned = 本轮明确写过的路径（write_file / apply_patch 等能解析出路径的工具）；
- *   * 解析不出路径的（shell）改动无法归属 → 不进 owned。
+ *     解析不出路径的（shell）改动无法归属 → 不进 owned。
+ *   * excluded = 本轮内容未入快照的路径（L2 大文件 / 索引异常）。
+ *     用 URI 编码 JSON 承载，不受逗号/空格/中文路径影响。
  * 读回时用 turn id 校验，避免「树未变化 → 复用了父 commit」导致读到别的轮次的元信息。
  */
 const SNAPSHOT_META_PREFIX = 'shanhai-meta:';
@@ -183,21 +193,26 @@ function encodeSnapshotMeta(
   ownedPaths: readonly string[],
   shared: boolean,
   opaque: boolean,
+  excludedPaths: readonly string[],
 ): string {
   const owned = [...new Set(ownedPaths)].sort().join(',');
-  return `${SNAPSHOT_META_PREFIX} v1 turn=${turnId} shared=${shared ? '1' : '0'} opaque=${opaque ? '1' : '0'} owned=${owned}`;
+  const excluded = encodeURIComponent(JSON.stringify([...new Set(excludedPaths)].sort()));
+  return `${SNAPSHOT_META_PREFIX} v1 turn=${turnId} shared=${shared ? '1' : '0'} opaque=${opaque ? '1' : '0'} owned=${owned} excluded=${excluded}`;
 }
 
 interface SnapshotMeta {
   shared: boolean;
   opaque: boolean;
   owned: string[];
+  /** L2：该轮内容未入快照的路径（旧快照无此字段 → 空数组） */
+  excluded: string[];
 }
 
 /**
  * 解析快照元信息。
  *   * turn id 不匹配 → null（不复用别的轮次的归属信息）；
- *   * 没有元信息（旧快照）→ null → 调用方按「独占工作区」处理，保持历史行为。
+ *   * 没有元信息（旧快照）→ null → 调用方按「独占工作区」处理，保持历史行为；
+ *   * excluded 不存在/损坏 → 空数组（不影响其它字段）。
  */
 function decodeSnapshotMeta(message: string, turnId: string): SnapshotMeta | null {
   for (const line of message.split('\n')) {
@@ -210,13 +225,48 @@ function decodeSnapshotMeta(message: string, turnId: string): SnapshotMeta | nul
     const opaquePart = parts.find((p) => p.startsWith('opaque='));
     const ownedPart = parts.find((p) => p.startsWith('owned='));
     const owned = ownedPart ? ownedPart.slice('owned='.length) : '';
+    const excludedPart = parts.find((p) => p.startsWith('excluded='));
+    let excluded: string[] = [];
+    if (excludedPart) {
+      try {
+        const parsed = JSON.parse(decodeURIComponent(excludedPart.slice('excluded='.length)));
+        if (Array.isArray(parsed)) {
+          excluded = parsed.filter((s): s is string => typeof s === 'string');
+        }
+      } catch {
+        /* 损坏的 excluded 不影响其它字段 */
+      }
+    }
     return {
       shared: sharedPart?.slice('shared='.length) === '1',
       opaque: opaquePart?.slice('opaque='.length) === '1',
       owned: owned === '' ? [] : owned.split(',').filter((s) => s.length > 0),
+      excluded,
     };
   }
   return null;
+}
+
+function describeExclusions(list: readonly SnapshotExclusion[]): string {
+  const fmt = (b: number | null): string =>
+    b === null ? '未知大小' : b >= 1024 * 1024 ? `${(b / 1024 / 1024).toFixed(1)}MB` : `${b}B`;
+  return list.map((e) => `${e.path}(${fmt(e.bytes)}, ${e.reason})`).join(', ');
+}
+
+/** 预检提示文案：合并冲突与「内容未快照」两大类如实施告（措辞与既有 UI 文案保持一致） */
+function buildPlanBlockedReason(conflictCount: number, excludedCount: number): string | null {
+  const notes: string[] = [];
+  if (conflictCount > 0) {
+    notes.push(
+      `有 ${conflictCount} 个文件存在合并冲突，需勾选确认后强制回退（冲突文件保持当前内容）`,
+    );
+  }
+  if (excludedCount > 0) {
+    notes.push(
+      `另有 ${excludedCount} 个超大/异常文件内容未纳入快照，回退时同样保持当前内容（不会自动还原或删除），请自行确认`,
+    );
+  }
+  return notes.length > 0 ? notes.join('；') : null;
 }
 
 class Mutex {
@@ -322,6 +372,7 @@ export class TurnCheckpointService {
       writtenPaths: new Set(),
       opaqueWrite: false,
       sawFileWrite: false,
+      exclusions: [],
       createdAt,
       failed: false,
       error: null,
@@ -447,6 +498,11 @@ export class TurnCheckpointService {
         questionJson: JSON.stringify(snapshot),
         createdAt: this.isoNow(),
       });
+      if (snap.excluded.length > 0) {
+        this.logger(
+          `[turn-checkpoint] ask anchor ${id} 排除 ${snap.excluded.length} 个路径: ${describeExclusions(snap.excluded)}`,
+        );
+      }
       this.logger(`[turn-checkpoint] ask anchor ${id} captured (${snap.fileCount} files)`);
       return id;
     } catch (e) {
@@ -538,6 +594,23 @@ export class TurnCheckpointService {
       } else if (active.writtenPaths.size > 0) {
         paths = [...active.writtenPaths];
       }
+      // L2 预筛：post 只 add 没超过阈值的路径；超大的从 paths 里剔除并登记 exclusions。
+      //   必须在编码 meta 之前做，否则路径还没来得及写进 message，预检就丢证据了。
+      //   剩余 paths 为空时也要捕获：forceNew 会建一个携带 meta 的空提交，
+      //   让回退预检能把这笔「说清楚但快照不了」的账挂在 commit 里。
+      if (paths) {
+        const oversize = this.git.pickOversize(active.workspaceRoot, paths);
+        if (oversize.length > 0) {
+          const skip = new Set(oversize.map((e) => e.path));
+          const kept: string[] = [];
+          for (const p of paths) {
+            if (skip.has(p.replace(/\\/g, '/'))) continue;
+            kept.push(p);
+          }
+          paths = kept;
+          this.recordExclusions(active, oversize, 'turn post 预筛');
+        }
+      }
       // L4：把归属信息写进 commit message（不改 DB schema）。
       //   owned = 本轮明确写过的路径；解析不出路径的（shell）改动不在其中。
       //   shared = 本轮是否与其它会话在同一工作区并发（并发时归属不可靠 → 回退更保守）。
@@ -547,6 +620,7 @@ export class TurnCheckpointService {
         [...active.writtenPaths],
         shared,
         active.opaqueWrite,
+        active.exclusions.map((e) => e.path),
       );
       const post = await this.git.capture(active.workspaceRoot, {
         message: `turn post ${active.id}\n${meta}`,
@@ -555,7 +629,14 @@ export class TurnCheckpointService {
         sessionId: active.sessionId,
         checkpointId: `${active.id}-post`,
         indexKey: active.sessionId,
+        // L2：有排除记录时强制新建 commit —— 即使树没变，也要让 meta（含 excluded）
+        //   落在一个属于本轮的 commit message 上，回退预检才能读到（否则被
+        //   reused 复用父 commit，元信息丢失）。
+        forceNew: active.exclusions.length > 0,
       });
+      // 兜底：post 捕获期间在 add 内部另外发现并排除的路径（如未跟踪目录里的大文件），
+      //   此时 message 已定型，只能记日志。预筛已覆盖主流场景，这里只是保险绳。
+      this.recordExclusions(active, post.excluded, 'turn post add 兜底');
       let changed = active.fileCount;
       if (active.preTree) {
         const diff = await this.git.diffTrees(active.preTree, post.tree, active.workspaceRoot);
@@ -713,6 +794,21 @@ export class TurnCheckpointService {
     return true;
   }
 
+  /** L2：把捕获期产生的排除记录累进本轮状态（去重），并留日志 */
+  private recordExclusions(
+    active: ActiveTurn,
+    excluded: readonly SnapshotExclusion[] | undefined,
+    phase: string,
+  ): void {
+    if (!excluded || excluded.length === 0) return;
+    for (const e of excluded) {
+      if (!active.exclusions.some((x) => x.path === e.path)) active.exclusions.push(e);
+    }
+    this.logger(
+      `[turn-checkpoint] ${phase} 捕获排除 ${excluded.length} 个路径（内容未入快照）: ${describeExclusions(excluded)}`,
+    );
+  }
+
   private async capturePre(active: ActiveTurn): Promise<void> {
     const started = this.now();
     try {
@@ -732,6 +828,7 @@ export class TurnCheckpointService {
       active.preTree = res.tree;
       active.fileCount = res.fileCount;
       active.captured = true;
+      this.recordExclusions(active, res.excluded, 'turn pre');
       this.repo.updateCapture(active.id, {
         preCommit: res.commit,
         preTree: res.tree,
@@ -804,7 +901,12 @@ export class TurnCheckpointService {
         degraded: false,
       };
     }
-    let analysis: { files: CheckpointPlanFile[]; conflicts: string[]; degraded: boolean };
+    let analysis: {
+      files: CheckpointPlanFile[];
+      conflicts: string[];
+      degraded: boolean;
+      excluded: string[];
+    };
     try {
       analysis = await this.analyzeFiles(cp);
     } catch (e) {
@@ -831,10 +933,7 @@ export class TurnCheckpointService {
       // （冲突文件保持当前内容，不会被覆盖）。canRollback 只表达
       // 「环境是否允许执行回退」（busy / 目录缺失 / 预检失败）。
       canRollback: true,
-      blockedReason:
-        analysis.conflicts.length > 0
-          ? `有 ${analysis.conflicts.length} 个文件存在合并冲突，需勾选确认后强制回退（冲突文件保持当前内容）`
-          : null,
+      blockedReason: buildPlanBlockedReason(analysis.conflicts.length, analysis.excluded.length),
       degraded: analysis.degraded,
     };
   }
@@ -865,10 +964,15 @@ export class TurnCheckpointService {
       }
       const promptText = this.readPromptText(cp);
       const isAsk = cp.kind === 'ask';
-      let analysis: { files: CheckpointPlanFile[]; conflicts: string[]; degraded: boolean };
+      let analysis: {
+        files: CheckpointPlanFile[];
+        conflicts: string[];
+        degraded: boolean;
+        excluded: string[];
+      };
       try {
         analysis = !cp.pre_commit
-          ? { files: [], conflicts: [], degraded: false }
+          ? { files: [], conflicts: [], degraded: false, excluded: [] }
           : await this.analyzeFiles(cp);
       } catch (e) {
         throw new CheckpointError(
@@ -1149,6 +1253,8 @@ export class TurnCheckpointService {
     files: CheckpointPlanFile[];
     conflicts: string[];
     degraded: boolean;
+    /** L2：因「内容未纳入快照」而以 conflict 形式披露的路径（保持当前内容） */
+    excluded: string[];
   }> {
     const ws = cp.workspace_root;
     // 方案 A（性能）：先一次性算出「本回退点是否曾与他人共享工作区」。
@@ -1161,7 +1267,18 @@ export class TurnCheckpointService {
     const turns = this.repo.listTurnsAtOrAfter(cp.session_id, cp.created_at);
     let degraded = false;
     const attributed = new Set<string>();
+    // L2：窗口内任一轮「内容未入快照」的路径 → 回退时一律按 conflict 处理：
+    //   保持当前内容、需用户确认，绝不自动还原/删除我们手里没有的版本。
+    const excludedByMeta = new Set<string>();
     for (const turn of turns) {
+      // 元信息读取必须在树相等短路之前：只有大文件排除的轮次树往往没变，
+      //   短路后就再也读不到它的 excluded 记录了。
+      if (turn.post_commit) {
+        const m = await this.readTurnMeta(turn, ws);
+        if (m) {
+          for (const p of m.excluded) excludedByMeta.add(p);
+        }
+      }
       if (!turn.pre_tree || !turn.post_tree) {
         // 有 pre 无 post = 该轮确实写过文件，但结束时没能留下 post 树 →
         // 无法精确归属，退化到全量差异并显式提示用户。
@@ -1199,7 +1316,25 @@ export class TurnCheckpointService {
     const baseCommit = await this.baseCommitOf(cp, sharedWs);
     const files: CheckpointPlanFile[] = [];
     const conflicts: string[] = [];
+    const excludedShown: string[] = [];
+    // 未在归属集合里但真实存在的排除路径（典型：本轮新创建的超大文件——
+    //   它从未进过任何树，diff 自然看不见它）也要展示，否则回退静默保留
+    //   一个 agent 生成的大文件，用户却毫不知情。
+    for (const p of [...excludedByMeta].sort()) {
+      if (attributed.has(p)) continue;
+      if (this.git.readWorkFile(ws, p) === null) continue;
+      files.push({ path: p, action: 'conflict' });
+      conflicts.push(p);
+      excludedShown.push(p);
+    }
     for (const relPath of attributed) {
+      if (excludedByMeta.has(relPath)) {
+        // 内容未入快照：没有可信基线可还原，按 conflict 处理（保持当前内容）
+        files.push({ path: relPath, action: 'conflict' });
+        conflicts.push(relPath);
+        excludedShown.push(relPath);
+        continue;
+      }
       const theirs = await this.git.readBlob(ws, cp.pre_commit as string, relPath);
       const ours = this.git.readWorkFile(ws, relPath);
       const base = baseCommit ? await this.git.readBlob(ws, baseCommit, relPath) : null;
@@ -1235,7 +1370,7 @@ export class TurnCheckpointService {
       }
     }
     files.sort((a, b) => a.path.localeCompare(b.path));
-    return { files, conflicts, degraded };
+    return { files, conflicts, degraded, excluded: [...new Set(excludedShown)].sort() };
   }
 
   private async applyFiles(

@@ -29,6 +29,12 @@ function write(root: string, rel: string, content: string): void {
   writeFileSync(abs, content, 'utf8');
 }
 
+function writeBin(root: string, rel: string, buf: Buffer): void {
+  const abs = join(root, rel);
+  mkdirSync(dirname(abs), { recursive: true });
+  writeFileSync(abs, buf);
+}
+
 function read(root: string, rel: string): string {
   return readFileSync(join(root, rel), 'utf8');
 }
@@ -432,5 +438,113 @@ describe('TurnSnapshotStore（影子 git，隔离用户仓库）', () => {
     const restored = await store.restorePaths(ws, pre.commit, ['a.txt'], 's1');
     expect(restored.restored).toEqual(['a.txt']);
     expect(read(ws, 'a.txt')).toBe('v1');
+  });
+
+  // ─── P1 + L2：快照韧性（嵌套空仓库 / 超大文件） ───────────────
+  //   背景：2026-12 tela 事故 —— 工作区里出现一个 git init 后零提交的空壳仓库，
+  //   `git add -A` 无法解析 gitlink SHA → exit 1 → 写前栅栏 fail-closed，
+  //   该会话 112 次写操作全部被 E_CHECKPOINT_REQUIRED 拦死。
+
+  /** 在工作区内嵌套一个「git init 后零提交」的空壳仓库（= tela 事故形态） */
+  function initEmptyNestedRepo(root: string, rel: string): void {
+    const dir = join(root, rel);
+    mkdirSync(dir, { recursive: true });
+    const r = spawnSync('git', ['-C', dir, 'init', '-q'], { stdio: 'ignore' });
+    if (r.status !== 0) throw new Error(`git init failed: ${r.stderr}`);
+  }
+
+  it('嵌套的空壳 git 仓库：自动排除后捕获成功，如实登记，连续捕获稳定（tela 回归）', async () => {
+    const ws = makeTemp('sh-ws-');
+    const storage = makeTemp('sh-store-');
+    write(ws, 'a.txt', 'v1');
+    write(ws, 'src/b.txt', 'b1');
+    initEmptyNestedRepo(ws, 'github/tela');
+    const logs: string[] = [];
+    const store = new TurnSnapshotStore({ storageDir: storage, logger: (l) => logs.push(l) });
+
+    const cap = await store.capture(ws, { message: 'pre', indexKey: 's' });
+    // 不再抛错；异常路径被如实登记（不静默）
+    expect(cap.excluded).toEqual([{ path: 'github/tela', bytes: null, reason: 'index_error' }]);
+    expect(cap.commit).toBeTruthy();
+    // 正常文件照常入树
+    const blobA = await store.readBlob(ws, cap.commit, 'a.txt');
+    expect(blobA?.toString('utf8')).toBe('v1');
+    expect(logs.some((l) => l.includes('自动排除无法索引的路径'))).toBe(true);
+
+    // 第二次捕获同样稳定（实时判定、无持久化状态；树未变 → 复用父提交）
+    const cap2 = await store.capture(ws, {
+      message: 'post',
+      indexKey: 's',
+      parent: cap.commit,
+    });
+    expect(cap2.excluded.map((e) => e.path)).toEqual(['github/tela']);
+    expect(cap2.reused).toBe(true);
+  });
+
+  it('嵌套空仓库 + 未跟踪目录里的超大文件同时存在：两类排除互不干扰', async () => {
+    const ws = makeTemp('sh-ws-');
+    const storage = makeTemp('sh-store-');
+    write(ws, 'code/app.js', 'app');
+    initEmptyNestedRepo(ws, 'vendor/broken');
+    writeBin(ws, 'models/weights.bin', Buffer.alloc(2048, 1));
+    const store = new TurnSnapshotStore({ storageDir: storage, largeFileThresholdBytes: 1024 });
+
+    const cap = await store.capture(ws, { message: 'pre', indexKey: 's' });
+    const byPath = Object.fromEntries(cap.excluded.map((e) => [e.path, e.reason]));
+    expect(byPath['models/weights.bin']).toBe('oversize');
+    expect(byPath['vendor/broken']).toBe('index_error');
+    const blob = await store.readBlob(ws, cap.commit, 'code/app.js');
+    expect(blob?.toString('utf8')).toBe('app');
+  });
+
+  it('L2 新增的超大文件不进树；同批小文件照常入树', async () => {
+    const ws = makeTemp('sh-ws-');
+    const storage = makeTemp('sh-store-');
+    write(ws, 'small.txt', 'tiny');
+    writeBin(ws, 'artifact/model.bin', Buffer.alloc(2048, 1));
+    const store = new TurnSnapshotStore({ storageDir: storage, largeFileThresholdBytes: 1024 });
+
+    const cap = await store.capture(ws, { message: 'pre', indexKey: 's' });
+    expect(cap.excluded).toEqual([{ path: 'artifact/model.bin', bytes: 2048, reason: 'oversize' }]);
+    expect(await store.readBlob(ws, cap.commit, 'small.txt')).not.toBeNull();
+    expect(await store.readBlob(ws, cap.commit, 'artifact/model.bin')).toBeNull();
+  });
+
+  it('L2 已跟踪文件改成超大内容：树保留最后入库的旧版本，捕获不失败', async () => {
+    const ws = makeTemp('sh-ws-');
+    const storage = makeTemp('sh-store-');
+    write(ws, 'big.txt', 'small-v1');
+    const store = new TurnSnapshotStore({ storageDir: storage, largeFileThresholdBytes: 1024 });
+
+    const pre = await store.capture(ws, { message: 'pre', indexKey: 's' });
+    writeBin(ws, 'big.txt', Buffer.alloc(2048, 1));
+
+    const post = await store.capture(ws, {
+      message: 'post',
+      indexKey: 's',
+      parent: pre.commit,
+    });
+    expect(post.excluded.map((e) => e.path)).toEqual(['big.txt']);
+    // 树里是旧版本（未吞新内容、也未静默当没变化处理失败）
+    expect((await store.readBlob(ws, post.commit, 'big.txt'))?.toString('utf8')).toBe('small-v1');
+    expect(await store.diffTrees(pre.tree, post.tree, ws)).toEqual([]);
+    // 还原语义仍成立：把旧版本写回去
+    const restored = await store.restorePaths(ws, pre.commit, ['big.txt'], 's');
+    expect(restored.restored).toEqual(['big.txt']);
+    expect(read(ws, 'big.txt')).toBe('small-v1');
+  });
+
+  it('阈值=0：完全关闭 L2，大文件照常入树（旧行为兼容）', async () => {
+    const ws = makeTemp('sh-ws-');
+    const storage = makeTemp('sh-store-');
+    writeBin(ws, 'artifact/model.bin', Buffer.alloc(2048, 1));
+    const store = new TurnSnapshotStore({
+      storageDir: storage,
+      largeFileThresholdBytes: 0,
+    });
+
+    const cap = await store.capture(ws, { message: 'pre', indexKey: 's' });
+    expect(cap.excluded).toEqual([]);
+    expect(await store.readBlob(ws, cap.commit, 'artifact/model.bin')).not.toBeNull();
   });
 });
