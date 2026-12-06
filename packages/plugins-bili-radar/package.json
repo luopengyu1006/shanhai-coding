@@ -1,0 +1,22 @@
+{
+  "name": "@shanhai/plugins-bili-radar",
+  "private": true,
+  "version": "0.1.0",
+  "description": "B站雷达插件：订阅对标 UP 主，采集投稿列表与数据曲线，计算爆款信号，供视频选题检索",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -b",
+    "typecheck": "tsc -b",
+    "test": "vitest run",
+    "lint": "biome check ."
+  },
+  "devDependencies": {
+    "@shanhai/contracts": "workspace:*"
+  }
+}

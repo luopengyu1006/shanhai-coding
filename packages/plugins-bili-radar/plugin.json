@@ -1,0 +1,59 @@
+{
+  "name": "bili-radar",
+  "version": "0.1.0",
+  "displayName": "B站雷达 · 对标博主采集与爆款信号",
+  "description": "订阅B站UP主，持续采集投稿与播放曲线，按「播放量相对自身基线的倍数」发现爆款候选，为视频选题提供素材依据。工具：bili_creator_add / bili_sync / bili_trending_scan / bili_content_search",
+  "entry": "dist/index.js",
+  "permissions": ["read", "write", "network"],
+  "capabilities": ["tools", "timer", "storage"],
+  "minHostVersion": "0.1.0",
+  "configSchema": {
+    "type": "object",
+    "properties": {
+      "cookie": {
+        "type": "string",
+        "description": "登录态 cookie（从已登录浏览器复制，含 SESSDATA）。匿名下 view/搜索/粉丝数可用；arc/search（投稿列表）会被B站 -352 风控拦截，必须配置"
+      },
+      "directions": {
+        "type": "array",
+        "description": "内容方向：bili_creator_discover 按方向搜索并推荐候选UP主（用户只定方向，程序替你找博主）",
+        "items": {
+          "type": "object",
+          "required": ["name", "keywords", "category"],
+          "properties": {
+            "name": { "type": "string", "description": "方向名，如 history / zhiguai / ai-story" },
+            "keywords": {
+              "type": "array",
+              "items": { "type": "string" },
+              "description": "搜索关键词（最多取前 3 个，每词一页）"
+            },
+            "category": {
+              "type": "string",
+              "description": "推荐条目建议归入的垂类",
+              "enum": ["history", "zhiguai", "ai-story"]
+            },
+            "aiContent": { "type": "boolean", "description": "AI 内容同行方向（推荐归 peers 层）" }
+          }
+        }
+      },
+      "seedCreators": {
+        "type": "array",
+        "description": "种子博主；首次启动写入订阅库",
+        "items": {
+          "type": "object",
+          "required": ["mid", "name", "category", "tier"],
+          "properties": {
+            "mid": { "type": "string" },
+            "name": { "type": "string" },
+            "category": { "type": "string", "enum": ["history", "zhiguai", "ai-story"] },
+            "tier": { "type": "string", "enum": ["heads", "mid", "peers"] }
+          }
+        }
+      },
+      "syncIntervalMinutes": { "type": "number", "description": "自动采集间隔分钟；<=0 关闭" },
+      "burstMultipleThreshold": { "type": "number", "description": "爆款判定倍数阈值（默认 3.0）" },
+      "baselineWindow": { "type": "number", "description": "基线窗口条数（默认 10）" },
+      "requestBudget": { "type": "number", "description": "单轮请求预算（默认 240）" }
+    }
+  }
+}
