@@ -13,6 +13,7 @@ import type {
   TodoSource,
 } from './memory.ts';
 import type { PermissionTier } from './permission.ts';
+import type { ScheduleServiceHandle } from './schedule.ts';
 
 export type ToolStatus =
   | 'pending'
@@ -533,6 +534,9 @@ export interface ToolServices {
   // 皮肤系统：SkinRepository 句柄。save_skin / list_skins / delete_skin 工具消费。
   //   未注入时工具按 §0.4 显式报错。
   skin?: SkinServiceHandle;
+  // §10.6 v2：定时任务服务句柄。schedule_* 工具消费；未注入时按 §0.4 显式报
+  //   service_unavailable（不静默返回空列表）。
+  schedule?: ScheduleServiceHandle;
 }
 
 /** 皮肤服务句柄（工具侧消费 SkinRepository 的最小接口） */

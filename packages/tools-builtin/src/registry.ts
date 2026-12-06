@@ -31,6 +31,7 @@ import {
 } from './fs-tools.ts';
 import { ALL_MEMORY_TOOLS } from './memory-tools.ts';
 import { retrievalSearchTool } from './retrieval-search-tool.ts';
+import { ALL_SCHEDULE_TOOLS } from './schedule-tools.ts';
 import {
   askUserTool,
   finishRunTool,
@@ -219,11 +220,17 @@ export const ALL_SKILL_TOOLS: readonly Tool[] = [_skillTool, _createSkillTool];
 // 皮肤系统工具（generate_skin / save_skin / list_skins / delete_skin）
 export const ALL_SKIN_TOOLS_WRAPPED: readonly Tool[] = ALL_SKIN_TOOLS.map((t) => withRun(t));
 
-// 全部 builtin 工具 = M1 + M2 + M3 + M5 + Skills + Skin 工具集合
+// §10.6 v2 定时任务工具（schedule_create / list / update / delete / history）
+export const ALL_SCHEDULE_TOOLS_WRAPPED: readonly Tool[] = ALL_SCHEDULE_TOOLS.map((t) =>
+  withRun(t),
+);
+
+// 全部 builtin 工具 = M1 + M2 + M3 + M5 + Skills + Skin + Schedule 工具集合
 export const ALL_TOOLS: readonly Tool[] = [
   ...ALL_M1_TOOLS,
   ...ALL_M3_TOOLS,
   ...ALL_M5_TOOLS,
   ...ALL_SKILL_TOOLS,
   ...ALL_SKIN_TOOLS_WRAPPED,
+  ...ALL_SCHEDULE_TOOLS_WRAPPED,
 ];
