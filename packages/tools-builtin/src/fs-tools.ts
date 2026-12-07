@@ -503,7 +503,7 @@ export const readFileTool: Tool<ReadFileInput, ReadFileOutput> = {
             toolErrorCode: 'resource_not_found',
             message: `file not found: ${abs}`,
             retryable: false,
-            nextAction: 'Run list_dir or glob on the parent path to verify the file exists',
+            nextAction: '确认路径相对于工作区根是否正确；不要搜索工作区外的目录',
             suggestedTool: 'list_dir',
             details: { path: abs },
           }),
@@ -1094,7 +1094,7 @@ export const listDirTool: Tool<ListDirInput, ListDirOutput> = {
             toolErrorCode: 'resource_not_found',
             message: `directory not found: ${abs}`,
             retryable: false,
-            nextAction: 'Verify path; check workspaceRoot',
+            nextAction: '确认路径相对于工作区根是否正确；不要搜索工作区外的目录',
             details: { path: abs },
           }),
         ),
@@ -1941,7 +1941,7 @@ export const fileInfoTool: Tool<FileInfoInput, FileInfoOutput> = {
             toolErrorCode: 'resource_not_found',
             message: `file not found: ${abs}`,
             retryable: false,
-            nextAction: 'Use list_dir / glob to verify path',
+            nextAction: '确认路径相对于工作区根是否正确；不要搜索工作区外的目录',
             details: { path: abs },
           }),
         ),
@@ -2084,7 +2084,7 @@ export const artifactReadTool: Tool<ArtifactReadInput, ArtifactReadOutput> = {
           limit: maxLines,
           ...(sectionOnly ? { section: input.section } : {}),
           ...(input.expectSha8 !== undefined ? { expectSha8: input.expectSha8 } : {}),
-        });
+        }, ctx.sessionId);
         // 空区间保护：越界 offset / 空文件不再静默返回 0 tokens（模型会以为读到了）
         if (r.content.length === 0) {
           return err(
@@ -2169,6 +2169,7 @@ export const artifactReadTool: Tool<ArtifactReadInput, ArtifactReadOutput> = {
       const content = await artifacts.get(
         input.artifactId,
         input.offset != null ? { offset: input.offset, limit: maxLines } : undefined,
+        ctx.sessionId,
       );
       const totalLines = content.split('\n').length;
       return ok({
@@ -2199,6 +2200,7 @@ interface ArtifactReadStore {
   read?(
     id: string,
     opts?: { offset?: number; limit?: number; section?: string; expectSha8?: string },
+    sessionId?: string,
   ): Promise<{
     content: string;
     startLine: number;
@@ -2209,7 +2211,7 @@ interface ArtifactReadStore {
     hasMore?: boolean;
     section?: { name: string; startLine?: number; endLine?: number };
   }>;
-  get(id: string, range?: { offset: number; limit: number }): Promise<string>;
+  get(id: string, range?: { offset: number; limit: number }, sessionId?: string): Promise<string>;
 }
 
 interface ArtifactListStore {
@@ -2555,7 +2557,7 @@ export const editFileTool: Tool<EditFileInput, EditFileOutput> = {
             toolErrorCode: 'resource_not_found',
             message: `file not found: ${abs}`,
             retryable: false,
-            nextAction: 'Run list_dir or glob on the parent path',
+            nextAction: '确认路径相对于工作区根是否正确；不要搜索工作区外的目录',
             suggestedTool: 'list_dir',
             details: { path: abs },
           }),
