@@ -1961,6 +1961,9 @@ async function runAgentWithRuntime(
           ...(skillsWiring.trustedWriteRoots.length > 0
             ? { trustedWriteRoots: skillsWiring.trustedWriteRoots }
             : {}),
+          ...(skillsWiring.additionalRoots.length > 0
+            ? { additionalRoots: skillsWiring.additionalRoots }
+            : {}),
         }
       : {}),
   });

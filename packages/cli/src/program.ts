@@ -244,6 +244,10 @@ async function executeRun(input: {
           ...(skillsWiring.trustedWriteRoots.length > 0
             ? { trustedWriteRoots: skillsWiring.trustedWriteRoots }
             : {}),
+          // 用户级技能根作为受信任读根：read_file / grep 读技能资源不再越界弹窗。
+          ...(skillsWiring.additionalRoots.length > 0
+            ? { additionalRoots: skillsWiring.additionalRoots }
+            : {}),
         }
       : {}),
     // P0-1 / ADR-0032：headless YOLO + 默认 ask → allow_once（详见 runtime-bootstrap.ts 注释）

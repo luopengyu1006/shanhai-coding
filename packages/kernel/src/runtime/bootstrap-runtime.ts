@@ -441,6 +441,13 @@ export interface RuntimeBootstrapOptions {
    */
   trustedSystemRoots?: boolean;
   /**
+   * 额外的受信任根（绝对路径）—— 读 + 写都豁免越界判定。
+   *   与 trustedSystemRoots 的关系：trustedSystemRoots=true 时自动加上系统临时目录
+   *   / 构建缓存；本字段在此基础上追加（如用户级技能目录 ~/.dsh/skills）。
+   *   合并后传入 Guard.additionalRoots，binder.contains() 对这些路径返回 true。
+   */
+  additionalRoots?: string[];
+  /**
    * 受信任写根（技能 / 用户级配置目录，绝对路径）。
    *   仅对声明了 effects 的写入生效：create_skill(scope=user) 写 ~/.dsh/skills
    *   不再被判越界弹窗；run_command / write_file 仍按工作区边界审核。
@@ -1567,7 +1574,14 @@ async function buildGuardAndYolo(
     onDecision: (event) => audit.record(event),
     // 规则持久化：<dataDir>/permission-rules.json（session / project / global scope）
     ruleStore: new FilePermissionRuleStore({ dataDir: opts.dataDir }),
-    ...(opts.trustedSystemRoots === true ? { additionalRoots: resolveTrustedSystemRoots() } : {}),
+    ...(opts.trustedSystemRoots === true || (opts.additionalRoots?.length ?? 0) > 0
+      ? {
+          additionalRoots: [
+            ...(opts.trustedSystemRoots === true ? resolveTrustedSystemRoots() : []),
+            ...(opts.additionalRoots ?? []),
+          ],
+        }
+      : {}),
     ...(opts.onPermissionRulesChanged !== undefined
       ? { onRulesChanged: opts.onPermissionRulesChanged }
       : {}),

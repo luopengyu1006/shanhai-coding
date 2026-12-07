@@ -323,9 +323,15 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
     dataDir: opts.dataDir,
     workspaceRoot: activeWorkspaceRoot,
   });
-  // 用户级技能根（工作区外）→ 受信任写根：create_skill(scope=user) 声明式写入免审核。
-  //   只放行声明了 effects 的写入，run_command / write_file 仍按工作区边界审核。
-  const trustedWriteRoots = skillSearchDirs.filter((d) => d.origin === 'user').map((d) => d.path);
+  // 用户级技能根（工作区外）→ 受信任写根 + 受信任读根：
+  //   trustedWriteRoots：create_skill(scope=user) 声明式写入免审核。
+  //   additionalRoots：read_file / grep / list_dir 等工具读取技能资源文件时
+  //     不再被判 outside_workspace（~/.dsh/skills 在工作区外，必须显式声明）。
+  const userSkillDirs = skillSearchDirs.filter((d) => d.origin === 'user');
+  const trustedWriteRoots = userSkillDirs.map((d) => d.path);
+  const additionalSkillRoots = userSkillDirs
+    .filter((d) => !activeWorkspaceRoot || !d.path.startsWith(activeWorkspaceRoot))
+    .map((d) => d.path);
   const skillsLoader = await (async (): Promise<SkillsLoaderRuntime | null> => {
     try {
       const slr = new SkillsLoaderRuntime({
@@ -413,6 +419,8 @@ export async function startDesktop(opts: ShanhaiDesktopOptions): Promise<Shanhai
     // 桌面端把系统临时目录 / 构建缓存视为常规可写范围：
     //   %TEMP%、.m2、.gradle 等不再因「工作区外」反复要求审核。
     trustedSystemRoots: true,
+    // 用户级技能目录（~/.dsh/skills 等）加入受信任根：read_file / grep 读技能资源不再越界弹窗
+    ...(additionalSkillRoots.length > 0 ? { additionalRoots: additionalSkillRoots } : {}),
     // 技能目录（用户级）作为受信任写根：声明式写入不弹窗，其它工具照旧审核
     trustedWriteRoots,
     // §remote-v1：ask_user 挂起默认 24h（远程审核场景）；本地可用 remote.json 覆盖

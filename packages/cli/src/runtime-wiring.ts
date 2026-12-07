@@ -45,6 +45,8 @@ export interface SkillsWiring {
   handle: SkillsLoaderRuntime;
   /** 用户级技能根（受信任写根）—— create_skill(scope=user) 写入免审核 */
   trustedWriteRoots: string[];
+  /** 用户级技能根（受信任读根）—— read_file / grep 读技能资源不再越界弹窗 */
+  additionalRoots: string[];
   /** 已扫描到的技能名（诊断用） */
   scanned: string[];
 }
@@ -92,11 +94,15 @@ export async function buildSkillsWiring(opts: {
       state: new SkillStateStore(readSkillStateAt(stateDir)),
     });
     const loaded = await loader.scan();
+    const userDirs = searchDirs.filter((d) => d.origin === 'user');
     return {
       classifier: loader,
       catalog: () => loader.catalogForInjection(),
       handle: loader,
-      trustedWriteRoots: searchDirs.filter((d) => d.origin === 'user').map((d) => d.path),
+      trustedWriteRoots: userDirs.map((d) => d.path),
+      additionalRoots: userDirs
+        .filter((d) => !opts.workspaceRoot || !d.path.startsWith(opts.workspaceRoot))
+        .map((d) => d.path),
       scanned: loaded.map((s) => s.name),
     };
   } catch {
