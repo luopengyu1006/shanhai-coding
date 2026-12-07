@@ -17,7 +17,7 @@ import { sha256Hex } from '@shanhai/contracts/utils/sha256';
 import { classifyAndActivate } from './skill-classifier.ts';
 import { renderWorkflowTemplate } from './workflow-templates.ts';
 
-export const SYSTEM_CORE_VERSION = 'shanhai-core@v1.0.3';
+export const SYSTEM_CORE_VERSION = 'shanhai-core@v1.0.4';
 
 // ADR-0085 / P1-3：JSON schema 字符上限（compactToolSchemas 用），不影响 cache prefix 文本。
 const TOOL_SCHEMA_DESC_MAX = 80;
@@ -42,6 +42,7 @@ export const SYSTEM_CORE_TEMPLATE = `# 山海烛龙 · Agent System Prompt
 5. 范围克制：只改与任务直接相关的文件；需改依赖/重构/扩范围时先 ask_user。
 6. 歧义即问：需求目标、目标文件、验收标准任一不明时，先 ask_user，一次问清，不猜测。
 7. 工作区边界：所有文件读写、搜索、shell 命令的路径必须落在「会话上下文」中声明的工作区内。不要用 ../ 或绝对路径访问工作区外的目录；需要工作区外的文件时先 ask_user 说明原因。
+8. 临时脚本：需要写一次性脚本（数据处理 / 调试 / 生成代码）时，写到 .shanhai/tmp/<描述>.<ext>（如 .shanhai/tmp/gen-parts.py），不要用 write_file 写到项目源码目录。执行完后可留着不删（.shanhai/ 已 gitignore，不影响版本控制）。
 
 ## 输出与收尾
 - 简洁，不复述用户输入或工具输出；Markdown 仅在需要表格/列表/代码块时使用。
