@@ -30,7 +30,9 @@ describe('scanMemoryContent — 正则模式', () => {
   });
 
   it('Slack token (xoxb/xoxp/...)', () => {
-    const r = scanMemoryContent('slack: ' + ['xox','b-','1234567890-abcdefghijklmn'].join(''));
+    // 字面量拆分拼接：运行时仍是合法假 token（供本扫描器识别），
+    // 但源码中不出现连续字面量，避免 GitHub push protection 误报拦截开源推送
+    const r = scanMemoryContent('slack: ' + ['xox', 'b-', '1234567890-abcdefghijklmn'].join(''));
     expect(r.kinds).toContain('slack');
   });
 
