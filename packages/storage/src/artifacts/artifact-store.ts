@@ -181,8 +181,12 @@ export class ArtifactStore {
     return { handle, externalized, meta };
   }
 
-  async get(artifactId: string, range?: { offset: number; limit: number }): Promise<string> {
-    const meta = this.loadMeta(artifactId);
+  async get(
+    artifactId: string,
+    range?: { offset: number; limit: number },
+    sessionId?: string,
+  ): Promise<string> {
+    const meta = this.loadMeta(artifactId, sessionId);
     const file = meta ? this.fileFor(meta) : this.findArtifactFile(artifactId);
     if (!file) throw new ArtifactNotFoundError(artifactId);
     const content = readFileSync(file, 'utf-8');
@@ -191,8 +195,12 @@ export class ArtifactStore {
     return lines.slice(range.offset, range.offset + range.limit).join('\n');
   }
 
-  async read(artifactId: string, opts?: ArtifactReadOptions): Promise<ArtifactReadResult> {
-    const meta = this.requireMeta(artifactId);
+  async read(
+    artifactId: string,
+    opts?: ArtifactReadOptions,
+    sessionId?: string,
+  ): Promise<ArtifactReadResult> {
+    const meta = this.requireMeta(artifactId, sessionId);
     const file = this.fileFor(meta);
     if (!existsSync(file)) throw new ArtifactNotFoundError(artifactId);
     const full = readFileSync(file, 'utf-8');
@@ -244,8 +252,9 @@ export class ArtifactStore {
     artifactId: string,
     pattern: string,
     maxHits: number,
+    sessionId?: string,
   ): Promise<Array<{ line: number; text: string }>> {
-    const content = await this.get(artifactId);
+    const content = await this.get(artifactId, undefined, sessionId);
     const re = new RegExp(pattern, 'gm');
     const out: Array<{ line: number; text: string }> = [];
     let line = 1;

@@ -103,5 +103,10 @@ __pycache__/
 
 # 本地 skill 实验目录（含构建产物，不入版本控制）
 /.dsh/
+# 开源准备：内部规划文档本地保留但不提交（PLAN/QUESTIONS/GAP/复盘等）
+/docs/internal/
+# 沙箱写探针与项目笔记（临时文件，不入版本控制）
+/.sandbox-write-probe
+/.dsh-project-notes.json
 # 打包产物（npm pack 生成的 tgz）
 /*.tgz
